@@ -36,7 +36,8 @@ vi.mock('../../src/utils/timezone.js', async (importOriginal) => {
 import {
   getClosedSpxBound,
   readPanelRowInBound,
-} from '../_lib/closed-spx-bound.js';
+  readPanelRowSince,
+} from '../_lib/gexbot-panel-rows.js';
 import logger from '../_lib/logger.js';
 import { etWallClockToUtcIso } from '../../src/utils/timezone.js';
 
@@ -231,5 +232,68 @@ describe('readPanelRowInBound', () => {
     const error = new Error('panel read failed');
     mockSql.mockRejectedValue(error);
     await expect(readPanelRowInBound('gamma', BOUND)).rejects.toBe(error);
+  });
+});
+
+describe('readPanelRowSince', () => {
+  const CUTOFF = '2026-11-20T20:55:00.000Z';
+  const ROW = { captured_at: new Date(SPX_ANCHOR), raw_response: { a: 1 } };
+
+  function sqlText(): string {
+    return (mockSql.mock.calls[0]![0] as readonly string[]).join('?');
+  }
+
+  it.each([
+    ['gamma', 'gamma_zero'],
+    ['charm', 'charm_zero'],
+    ['vanna', 'vanna_zero'],
+  ] as const)(
+    "reads SPX's newest %s row since the cutoff, binding the ticker, category and cutoff",
+    async (panel, category) => {
+      mockSql.mockResolvedValue([ROW]);
+
+      const row = await readPanelRowSince(panel, CUTOFF);
+
+      expect(row).toBe(ROW);
+      expect(mockSql).toHaveBeenCalledTimes(1);
+      expect(mockSql.mock.calls[0]!.slice(1)).toEqual([
+        'SPX',
+        category,
+        CUTOFF,
+      ]);
+    },
+  );
+
+  it("reads the 'state' endpoint as a literal, not a bound value", async () => {
+    mockSql.mockResolvedValue([]);
+    await readPanelRowSince('gamma', CUTOFF);
+    expect(sqlText()).toContain("endpoint = 'state'");
+    expect(mockSql.mock.calls[0]!.slice(1)).not.toContain('state');
+  });
+
+  it('takes the newest row at or after the cutoff, with no upper bound', async () => {
+    mockSql.mockResolvedValue([]);
+    await readPanelRowSince('gamma', CUTOFF);
+    expect(sqlText()).toContain('captured_at >= ?');
+    expect(sqlText()).not.toContain('captured_at <');
+    expect(sqlText()).toContain('ORDER BY captured_at DESC');
+    expect(sqlText()).toContain('LIMIT 1');
+  });
+
+  it('returns the first row of the result', async () => {
+    const older = { captured_at: new Date(NDX_ANCHOR), raw_response: {} };
+    mockSql.mockResolvedValue([ROW, older]);
+    await expect(readPanelRowSince('gamma', CUTOFF)).resolves.toBe(ROW);
+  });
+
+  it('returns undefined when no row is newer than the cutoff', async () => {
+    mockSql.mockResolvedValue([]);
+    await expect(readPanelRowSince('gamma', CUTOFF)).resolves.toBeUndefined();
+  });
+
+  it('a rejected read reaches the caller unchanged', async () => {
+    const error = new Error('panel read failed');
+    mockSql.mockRejectedValue(error);
+    await expect(readPanelRowSince('gamma', CUTOFF)).rejects.toBe(error);
   });
 });

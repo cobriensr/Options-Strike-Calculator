@@ -1,8 +1,15 @@
 /**
- * The closed market's read plan for the SPX-only live Periscope / GEX readers
- * (`/api/gex-landscape`, `/api/periscope-map`): one session, and how each panel
- * read is confined to it. One rule in one place, so the two endpoints cannot
- * drift on which session they serve or on the instants that bound it.
+ * The panel-row reads of the SPX-only live Periscope / GEX readers
+ * (`/api/gex-landscape`, `/api/periscope-map`), and the closed market's read
+ * plan: one session, and how each panel read is confined to it. One rule in one
+ * place, so the two endpoints cannot drift on which session they serve, on the
+ * instants that bound it, or on the query itself.
+ *
+ * Two reads of one SPX panel in `gexbot_api_capture`:
+ * - `readPanelRowSince`, the live read: the newest row at or after a cutoff
+ *   (the endpoints' staleness window), so a stalled feed is not shown as "now".
+ * - `readPanelRowInBound`, the closed and scrub read: the newest row inside a
+ *   bound, with no staleness floor.
  *
  * After the cash close nothing new lands, and "the newest row within the
  * staleness window" is empty minutes later. The reply is the last session's
@@ -49,6 +56,33 @@ export interface PanelBound {
 export interface CaptureRow {
   captured_at: Date | string;
   raw_response: unknown;
+}
+
+/**
+ * The newest SPX capture of one panel at or after `cutoffIso`, or undefined
+ * when none is that fresh (a stalled feed, or a cron gap). The live read: the
+ * caller passes `now - STALENESS_CUTOFF_MS`, so a multi-hour-old slice from a
+ * stalled cron is not rendered as "now". It has no upper bound.
+ */
+export async function readPanelRowSince(
+  panel: PanelName,
+  cutoffIso: string,
+): Promise<CaptureRow | undefined> {
+  const sql = getDb();
+  const category = PANEL_TO_CATEGORY[panel];
+  const rows = (await withDbRetry(
+    () => sql`
+      SELECT captured_at, raw_response
+      FROM gexbot_api_capture
+      WHERE ticker = ${TICKER}
+        AND endpoint = 'state'
+        AND category = ${category}
+        AND captured_at >= ${cutoffIso}
+      ORDER BY captured_at DESC
+      LIMIT 1
+    `,
+  )) as CaptureRow[];
+  return rows[0];
 }
 
 /**

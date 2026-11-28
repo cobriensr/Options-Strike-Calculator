@@ -84,9 +84,10 @@ import { fetchAvailableSlots, fetchSpxSpot } from './_lib/periscope-query.js';
 import {
   getClosedSpxBound,
   readPanelRowInBound,
+  readPanelRowSince,
   type CaptureRow,
   type PanelBound,
-} from './_lib/closed-spx-bound.js';
+} from './_lib/gexbot-panel-rows.js';
 import { getETDateStr } from '../src/utils/timezone.js';
 import logger from './_lib/logger.js';
 import {
@@ -116,12 +117,11 @@ async function fetchLatestGexbotSlot(
   date: string,
   bound: PanelBound | null,
 ): Promise<PeriscopeSlot | null> {
-  const sql = getDb();
-  // Only an in-session read has a staleness floor (see the doc above).
-  const stalenessCutoff =
-    bound == null
-      ? new Date(Date.now() - STALENESS_CUTOFF_MS).toISOString()
-      : null;
+  // One cutoff for the three panels. Only an in-session read (no bound) has a
+  // staleness floor and reads with it (see the doc above).
+  const stalenessCutoff = new Date(
+    Date.now() - STALENESS_CUTOFF_MS,
+  ).toISOString();
 
   const panelRows: Record<PanelName, PeriscopeRow[] | null> = {
     gamma: null,
@@ -131,25 +131,10 @@ async function fetchLatestGexbotSlot(
   let latestCapturedAt: Date | null = null;
 
   for (const panel of PANELS) {
-    let row: CaptureRow | undefined;
-    if (bound != null) {
-      row = await readPanelRowInBound(panel, bound);
-    } else {
-      const category = PANEL_TO_CATEGORY[panel];
-      const rows = (await withDbRetry(
-        () => sql`
-        SELECT captured_at, raw_response
-        FROM gexbot_api_capture
-        WHERE ticker = ${TICKER}
-          AND endpoint = 'state'
-          AND category = ${category}
-          AND captured_at >= ${stalenessCutoff}
-        ORDER BY captured_at DESC
-        LIMIT 1
-      `,
-      )) as CaptureRow[];
-      row = rows[0];
-    }
+    const row =
+      bound != null
+        ? await readPanelRowInBound(panel, bound)
+        : await readPanelRowSince(panel, stalenessCutoff);
 
     if (row === undefined) {
       // Surface which panel had no row so on-call can find the gap fast.

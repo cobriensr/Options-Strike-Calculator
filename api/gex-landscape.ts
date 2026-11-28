@@ -85,14 +85,14 @@ import { fetchSpxSpot } from './_lib/periscope-query.js';
 import {
   getClosedSpxBound,
   readPanelRowInBound,
+  readPanelRowSince,
   type CaptureRow,
   type PanelBound,
-} from './_lib/closed-spx-bound.js';
+} from './_lib/gexbot-panel-rows.js';
 import { etWallClockToUtcIso, getETDateStr } from '../src/utils/timezone.js';
 import logger from './_lib/logger.js';
 import {
   PANELS,
-  PANEL_TO_CATEGORY,
   STALENESS_CUTOFF_MS,
   TICKER,
   decodeStrikesWithHistory,
@@ -224,24 +224,10 @@ async function fetchPanelSlot(
   } else {
     // Live mode: enforce the staleness window so we don't render a
     // multi-hour-old slice from a stalled cron as if it were "now".
-    const sql = getDb();
-    const category = PANEL_TO_CATEGORY[panel];
     const stalenessCutoff = new Date(
       Date.now() - STALENESS_CUTOFF_MS,
     ).toISOString();
-    const rows = (await withDbRetry(
-      () => sql`
-        SELECT captured_at, raw_response
-        FROM gexbot_api_capture
-        WHERE ticker = ${TICKER}
-          AND endpoint = 'state'
-          AND category = ${category}
-          AND captured_at >= ${stalenessCutoff}
-        ORDER BY captured_at DESC
-        LIMIT 1
-      `,
-    )) as CaptureRow[];
-    row = rows[0];
+    row = await readPanelRowSince(panel, stalenessCutoff);
   }
 
   if (row === undefined) {
