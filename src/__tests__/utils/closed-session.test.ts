@@ -1,15 +1,37 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   asOfFrom,
   closedLabelOrNull,
   formatClosedLabel,
   HttpStatusError,
   isCarriedOver,
+  isCashSessionOpen,
   isIsoDateTimeWithOffset,
   isTransientStatus,
   nextFinalFetchMs,
   sessionOpenMs,
 } from '../../utils/closed-session';
+
+// [instant, whether the cash session is open then]. Shared by the plain table
+// and the non-US machine timezone block, which must give the same answers.
+const CASH_SESSION_ROWS: [string, boolean][] = [
+  ['2026-11-25T14:29:59Z', false], // Wed 8:29:59 AM CT, before the open
+  ['2026-11-25T14:30:00Z', true], // 8:30 AM CT open
+  ['2026-11-25T20:59:59Z', true], // 2:59:59 PM CT
+  ['2026-11-25T21:00:00Z', false], // 3:00 PM CT close
+  ['2026-11-27T17:59:59Z', true], // half day, 11:59:59 AM CT
+  ['2026-11-27T18:00:00Z', false], // half day close, 12:00 PM CT
+  ['2026-11-26T17:00:00Z', false], // Thanksgiving
+  ['2026-11-28T17:00:00Z', false], // Saturday
+  ['2026-07-15T13:30:00Z', true], // EDT: 8:30 AM CT open
+  ['2026-07-15T20:00:00Z', false], // EDT: 3:00 PM CT close
+];
+
+describe('isCashSessionOpen', () => {
+  it.each(CASH_SESSION_ROWS)('isCashSessionOpen(%s) is %s', (iso, open) => {
+    expect(isCashSessionOpen(new Date(iso))).toBe(open);
+  });
+});
 
 describe('sessionOpenMs', () => {
   it.each([
@@ -384,4 +406,55 @@ describe('isTransientStatus', () => {
       expect(isTransientStatus(status)).toBe(false);
     },
   );
+});
+
+// The helpers name their own zones (ET for the calendar, CT for the label), so
+// the machine's zone must not move any answer. A read of the local clock would
+// pass on the owner's Central box and fail here: 17:59:59Z on the half-day
+// Friday is already Saturday in Tokyo. The setup follows `useLocalZone` in
+// api/__tests__/yesterday.test.ts: it captures the zone before it sets TZ, and
+// puts it back by setting TZ, never by deleting it (on this host a delete
+// leaves the zone where it was set).
+describe('on a non-US machine timezone', () => {
+  let restoreTo: string;
+  beforeEach(() => {
+    restoreTo =
+      process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    process.env.TZ = 'Asia/Tokyo';
+  });
+  afterEach(() => {
+    process.env.TZ = restoreTo;
+  });
+
+  // Without this the block passes even when the zone never changed.
+  it('runs in Asia/Tokyo', () => {
+    expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe('Asia/Tokyo');
+  });
+
+  it.each(CASH_SESSION_ROWS)('isCashSessionOpen(%s) is %s', (iso, open) => {
+    expect(isCashSessionOpen(new Date(iso))).toBe(open);
+  });
+
+  it('isCarriedOver takes today from the ET date, as on a Central box', () => {
+    // 21:00 EST Sun 11-22 is 11:00 Mon 11-23 in Tokyo: ET says Sunday, no
+    // session, so nothing is carried over.
+    const lateSunday = new Date('2026-11-23T02:00:00Z');
+    expect(isCarriedOver('2026-11-20T21:00:49Z', true, lateSunday)).toBe(false);
+  });
+
+  it('nextFinalFetchMs lands 3 minutes after the ET close, as on a Central box', () => {
+    expect(nextFinalFetchMs(new Date('2026-11-20T20:00:00Z'))).toBe(
+      Date.parse('2026-11-20T21:03:00Z'),
+    );
+  });
+
+  it('formatClosedLabel gives the Central time, as on a Central box', () => {
+    // 21:00:49Z is 06:00 Sat in Tokyo; the label stays Fri 3:00 PM CT.
+    expect(
+      formatClosedLabel(
+        '2026-11-20T21:00:49Z',
+        new Date('2026-11-21T15:00:00Z'),
+      ),
+    ).toBe('Fri 3:00 PM CT');
+  });
 });

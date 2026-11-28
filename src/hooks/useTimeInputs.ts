@@ -21,8 +21,8 @@
 
 import { useState, type Dispatch, type SetStateAction } from 'react';
 
-import { isCashSessionOpen } from '../lib/sw-update-policy.js';
 import type { AmPm, Timezone } from '../types/index.js';
+import { isCashSessionOpen } from '../utils/closed-session.js';
 import { getCTTime } from '../utils/timezone.js';
 
 /**

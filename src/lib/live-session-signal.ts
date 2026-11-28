@@ -53,9 +53,9 @@
  */
 
 import { getAccessMode } from '../utils/auth';
+import { isCashSessionOpen } from '../utils/closed-session';
 import { isLiveSaveDevice, subscribeLiveSaveDevice } from './live-save-device';
 import { captureUnlessAuth } from './sentry-helpers';
-import { isCashSessionOpen } from './sw-update-policy';
 
 const SIGNAL_URL = '/api/snapshot-close';
 

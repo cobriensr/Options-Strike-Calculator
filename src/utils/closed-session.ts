@@ -1,7 +1,7 @@
 /**
  * Client clock helpers for the GEXBot panels' after-close behavior: when the
- * session opens and closes, when the one final fetch of a session is due, and
- * how a carried-over capture is labelled.
+ * session opens and closes, whether it is open now, when the one final fetch of
+ * a session is due, and how a carried-over capture is labelled.
  *
  * Imported by `api/` too: the analyze schema takes its date-time rule from
  * `isIsoDateTimeWithOffset` here (this folder is in `API_COMPILED_SRC`), so
@@ -16,7 +16,12 @@ import {
   isTradingDay,
 } from '../data/marketHours.js';
 import { formatSchwabExpiryCt } from './schwab-expiry.js';
-import { etWallClockToUtcIso, getETDateStr } from './timezone.js';
+import {
+  etWallClockToUtcIso,
+  getETDateStr,
+  getETDayOfWeek,
+  getETTotalMinutes,
+} from './timezone.js';
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
@@ -51,6 +56,27 @@ export function sessionOpenMs(etDate: string): number | null {
 function sessionCloseMs(etDate: string): number | null {
   const closeHour = getMarketCloseHourET(etDate);
   return closeHour == null ? null : tradingDayInstantMs(etDate, closeHour * 60);
+}
+
+/**
+ * True from the open until the day's close in ET, on a trading day. Works in
+ * ET so a DST change can't move the window: 08:30 CT is always 09:30 ET.
+ * `getMarketCloseHourET` knows holidays (null) and half-days (13), but not
+ * weekends, so the weekday is checked here. Holidays outside the years listed
+ * in marketHours.ts read as trading days, which errs toward not reloading an
+ * update.
+ * Used by `sw-update-policy.ts` (a waiting update is not applied while this is
+ * true), `live-session-signal.ts` (its open signal gates on the same window)
+ * and `useTimeInputs.ts` (it seeds the calculator's entry time from the clock
+ * only while this is true).
+ */
+export function isCashSessionOpen(now: Date): boolean {
+  const weekday = getETDayOfWeek(now);
+  if (weekday === 0 || weekday === 6) return false;
+  const closeHour = getMarketCloseHourET(getETDateStr(now));
+  if (closeHour === null) return false;
+  const minutes = getETTotalMinutes(now);
+  return minutes >= CASH_OPEN_MIN_ET && minutes < closeHour * 60;
 }
 
 /**
