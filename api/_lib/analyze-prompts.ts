@@ -818,8 +818,12 @@ futures — context only; when it disagrees with the live ratio, weight the live
 - FLAT = elevated vol, not a calm regime. Since 2009, next-day VIX moves on these
   days averaged about 1.5x those of CONTANGO days. No structure rule by itself —
   do not read it as CONTANGO.
-- BACKWARDATION = market expects vol to peak TODAY (spot above 3-month). Straddle
-  cones may be understated. Widen IC strikes by 5-10 pts or avoid IC entirely.
+- BACKWARDATION = spot VIX at or above 3-month VIX. These days run wide: since 2009,
+  40% reached 1.25× the VIX-implied move (16% of other days); since 2022, 37% vs 18%.
+  Since 2022 most of that excess comes with the high VIX these days carry, so treat it
+  as range risk, not a direction or confidence signal: reduce size by one tier. If you
+  sell an IC, put both short strikes farther out than you would at the same VIX in
+  contango, or skip it.
 - A "Shift:" line (prior close band → live band) toward backwardation (CONTANGO →
   FLAT, FLAT → BACKWARDATION, or CONTANGO → BACKWARDATION) = regime transition in
   progress. Treat as high-uncertainty — reduce to MODERATE confidence regardless of

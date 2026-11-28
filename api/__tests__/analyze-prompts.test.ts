@@ -162,6 +162,45 @@ describe('analyze system prompt — VIX term structure from VIX/VIX3M', () => {
   });
 });
 
+// The four band bullets of the VIX Term Structure block, each on one line
+// (the prompt wraps them; the tests compare with whitespace collapsed).
+const CONTANGO_BULLET =
+  '- CONTANGO = vol expected to mean-revert. Favorable for premium selling. Straddle cones are reliably sized. IC structures viable.';
+const FLAT_BULLET =
+  '- FLAT = elevated vol, not a calm regime. Since 2009, next-day VIX moves on these days averaged about 1.5x those of CONTANGO days. No structure rule by itself — do not read it as CONTANGO.';
+const BACKWARDATION_BULLET =
+  '- BACKWARDATION = spot VIX at or above 3-month VIX. These days run wide: since 2009, 40% reached 1.25× the VIX-implied move (16% of other days); since 2022, 37% vs 18%. Since 2022 most of that excess comes with the high VIX these days carry, so treat it as range risk, not a direction or confidence signal: reduce size by one tier. If you sell an IC, put both short strikes farther out than you would at the same VIX in contango, or skip it.';
+const SHIFT_BULLET =
+  '- A "Shift:" line (prior close band → live band) toward backwardation (CONTANGO → FLAT, FLAT → BACKWARDATION, or CONTANGO → BACKWARDATION) = regime transition in progress. Treat as high-uncertainty — reduce to MODERATE confidence regardless of other signals. A shift the other way (vol easing) adds no rule; apply the live band\'s rule.';
+
+describe('analyze system prompt — the BACKWARDATION bullet sizes down as range risk', () => {
+  const collapsed = PROMPT.replace(/\s+/g, ' ');
+
+  it('states the measured rates and the one-tier size cut, word for word', () => {
+    expect(collapsed).toContain(BACKWARDATION_BULLET);
+  });
+
+  it('appears once, so the old bullet is not left beside it', () => {
+    expect(PROMPT.match(/^- BACKWARDATION =/gm)).toHaveLength(1);
+  });
+
+  it('leaves the CONTANGO, FLAT and Shift bullets unchanged, in order around it', () => {
+    expect(collapsed).toContain(
+      `${CONTANGO_BULLET} ${FLAT_BULLET} ${BACKWARDATION_BULLET} ${SHIFT_BULLET}`,
+    );
+  });
+
+  it.each([
+    'market expects vol to peak TODAY',
+    'Straddle cones may be understated',
+    'Widen IC strikes by 5-10 pts',
+  ])('no longer says "%s"', (phrase) => {
+    // Collapsed: the old bullet wrapped inside "Straddle / cones", so a
+    // raw-text check on that phrase could never fail.
+    expect(collapsed).not.toContain(phrase);
+  });
+});
+
 describe('analyze system prompt — Periscope rules run on UW data only (D1 revised)', () => {
   // Owner decision 2026-10-29: GEXBot is a classified taker-flow imbalance,
   // UW Periscope was a market-maker position estimate (per-strike Spearman
@@ -819,10 +858,13 @@ describe('analyze system prompt — the two entry gates no longer ask for 7/9 fl
     expect(PROMPT).not.toContain('7/9');
   });
 
-  it('keeps the BACKWARDATION widening advice, without its agreement sentence', () => {
-    expect(PROMPT).toContain(
-      '  cones may be understated. Widen IC strikes by 5-10 pts or avoid IC entirely.\n- A "Shift:" line',
+  it('keeps the BACKWARDATION bullet free of any flow-agreement sentence', () => {
+    const bullet = PROMPT.slice(
+      PROMPT.indexOf('- BACKWARDATION ='),
+      PROMPT.indexOf('- A "Shift:" line'),
     );
+    expect(bullet).toContain('reduce size by one tier');
+    expect(bullet).not.toMatch(/agree/i);
     expect(PROMPT).not.toContain('Require flow agreement');
   });
 
