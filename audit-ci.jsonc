@@ -33,6 +33,52 @@
     "GHSA-2g4f-4pwh-qvx6", // ajv ReDoS via $data — build-time JSON schema only
     "GHSA-9wv6-86v2-598j", // path-to-regexp backtracking — build-time routing
 
+    // tar (node-tar): 17 advisories published 2026-12-01 and 12-02, all
+    // fixed only in tar 8.0.0 or later (GHSA-7c32 in 8.0.2). The one path
+    // is @vercel/node 5.10.2 > @vercel/nft 1.10.0 > @mapbox/node-pre-gyp
+    // 2.0.3 > tar `^7.4.0`, dev-only. 7.5.24, the last 7.x release and the
+    // installed one, fixes the 18th advisory (GHSA-ph3c-p786-j4rp), which
+    // is why it is not listed. No fix exists (checked 2026-12-02):
+    // - Parent upgrade: @vercel/node 34.0.0 (the latest) still pins
+    //   @vercel/nft 1.10.0, and no nft (through 1.11.18) or
+    //   @mapbox/node-pre-gyp (through 2.0.3) range admits tar 8.
+    // - Override: unsafe. tar 8 needs Node >=22 and drops the callback and
+    //   Node-stream API. node-pre-gyp's install.js, package.js and
+    //   testpackage.js call tar.extract() and tar.create() that way. Unlike
+    //   the undici and glob overrides, the used call shape would not be
+    //   verified compatible, it would be one nothing ever runs.
+    // Reachability: tar is never loaded. nft requires node-pre-gyp's main
+    // module for its `find` getter, a lazy `require('./pre-binding')`, and
+    // pre-binding.js requires neither tar nor those three files. They load
+    // only through `require('./' + command)` when someone runs
+    // `node-pre-gyp install|package|testpackage` (or prints its usage). No
+    // lifecycle script in the tree does, and `allowScripts` in package.json
+    // names only @sentry/cli, esbuild and unrs-resolver. The inputs would
+    // be tarballs this repo chooses, never request data, and the deployed
+    // functions do not load tar (see the @vercel/node note above).
+    // tar is releasing fast (8.0.1 to 8.0.5 in four days), so expect more
+    // IDs: each new one fails CI and needs the same check. Remove these
+    // entries once @vercel/node's nft moves to a node-pre-gyp that depends
+    // on tar >=8 (`npm view @mapbox/node-pre-gyp dependencies.tar`), or
+    // nft drops node-pre-gyp.
+    "GHSA-25mm-r35j-6hgm", // UnpackSync never completes after a failing entry
+    "GHSA-3wwj-8j6r-q339", // symlink containment bypass via chained symlinks
+    "GHSA-4pf9-5fpx-xmr6", // symlink target escapes via an in-archive chain
+    "GHSA-6wwr-g865-f46r", // nested symlink target escapes the extraction root
+    "GHSA-72fp-85cc-g945", // uncaught exception on a zstd magic header
+    "GHSA-7c32-79xj-j3jp", // small archive exhausts memory or CPU (path reservations)
+    "GHSA-98v3-7xjr-fg83", // async extraction deadlock on a relative linkpath
+    "GHSA-ffhw-4r4q-5cwv", // global PAX header injects a linkpath
+    "GHSA-gvrf-jx37-rjv5", // lexical symlink linkpath escape check
+    "GHSA-hqgx-p3r3-2cfg", // symlink escape via a backslash separator
+    "GHSA-jmj2-9c5q-vw73", // symlink containment bypass via entry paths ending in '/.'
+    "GHSA-mhqm-9wj8-w7r4", // symlink containment bypass via nested symlink and '..'
+    "GHSA-mpg7-vg3p-wc3m", // newline injection in PAX header records
+    "GHSA-p96f-8xj2-g85p", // pending PAX size reapplication (medium)
+    "GHSA-qv2w-fc3h-pm27", // archive framing differential from PAX size
+    "GHSA-rgjp-p5j7-w36x", // PAX headers parsed by newline-splitting
+    "GHSA-wpwg-r92p-fjjh", // incomplete NUL-byte truncation in names
+
     // undici is NOT allowlisted: package.json `overrides` forces undici onto
     // the patched 6.x line (`^6.29.1`) under both of its 6.x users. Nested
     // overrides only apply inside the named package, so each needs an entry.
@@ -65,28 +111,37 @@
     // the override and the Dependabot ignore.
 
     // glob is NOT allowlisted: package.json `overrides` forces glob onto
-    // the patched 14.x line (`^14.0.2`, GHSA-3g3m-2fjr-6pw4: an aborted
-    // async walk keeps reading directories) under each of its three users.
+    // the patched 14.x line (`^14.0.6`) under each of its three users.
+    // 14.0.2 fixed GHSA-3g3m-2fjr-6pw4 (an aborted async walk keeps reading
+    // directories) and 14.0.6 fixed GHSA-qxr8-q827-836c (published
+    // 2026-12-01; affects 13.0.5 through 14.0.5), so the floor is 14.0.6.
     // Nested overrides only apply inside the named package, so each needs
-    // an entry. No parent upgrade exists (checked 2026-11-03): the latest
-    // @sentry/bundler-plugin-core 5.3.0 (and @sentry/bundler-plugins 11.10.0
-    // behind @sentry/vite-plugin 11.x) and @vercel/nft 1.11.0 depend on
-    // `glob ^13`, and workbox-build 7.4.1 (the latest) on `glob ^11`.
+    // an entry. No parent upgrade exists (checked 2026-12-02): the latest
+    // @sentry/bundler-plugin-core 5.3.0 depends on `glob ^13.0.6`,
+    // workbox-build 7.4.1 (the latest) on `glob ^11.0.1`, and the
+    // @vercel/nft 1.10.0 that @vercel/node pins (also in 34.0.0, the
+    // latest) on `glob ^13.0.0`. @sentry/bundler-plugins 11.22.0 (behind
+    // @sentry/vite-plugin 11.x) and @vercel/nft 1.11.18 do ask for
+    // `^14.0.6`, but the first is a 5 to 11 major bump and @vercel/node
+    // still pins the older nft.
     // The jump is safe for all three. glob 14 removes the `debug` option,
     // renames Pattern/Processor internals, makes walk() return arrays and
     // roots an `ignore` pattern that starts with `/` at the cwd root. Each
     // parent calls only glob()/globSync() with cwd, absolute, nodir,
     // ignore, dot, mark and follow, and none passes `signal`. For those
-    // call shapes glob 11.1.0, 13.0.6 and 14.0.3 return identical file sets
-    // on this repo's dist/ and on a tree with node_modules and dot
-    // directories. All three are build-time tools: the Sentry plugin and
-    // workbox-build run in `vite build`, nft inside @vercel/node. glob 14
-    // also depends on minimatch ^11.0.2, which clears GHSA-g3hv-75wg-m249
-    // on these three paths. Remove each entry once
-    // `npm view <parent> dependencies.glob` reports >=14.0.2; for
-    // @vercel/nft, check the exact version @vercel/node pins, not nft's
-    // latest. If @sentry/vite-plugin moves to 11.x, re-key the Sentry entry
-    // to @sentry/bundler-plugins, or glob 13 comes back (audit-ci flags it).
+    // call shapes glob 11.1.0, 13.0.6, 14.0.3 and 14.0.7 return identical
+    // file sets on this repo's dist/ (44 files for workbox's pattern), on
+    // api/ and node_modules subtrees, and on a tree with dot directories
+    // (re-run for 14.0.3 against 14.0.7 on 2026-12-02), so the service
+    // worker's precache list cannot change. All three are build-time tools:
+    // the Sentry plugin and workbox-build run in `vite build`, nft inside
+    // @vercel/node. glob 14.0.7 also depends on minimatch ^11.0.5, which
+    // clears GHSA-g3hv-75wg-m249 and GHSA-cf2h-pxjq-68xw on these three
+    // paths. Remove each entry once `npm view <parent> dependencies.glob`
+    // reports >=14.0.6; for @vercel/nft, check the exact version
+    // @vercel/node pins, not nft's latest. If @sentry/vite-plugin moves to
+    // 11.x, re-key the Sentry entry to @sentry/bundler-plugins, or glob 13
+    // comes back (audit-ci flags it).
 
     // ── minimatch (dev and build tooling only) ────────────────────────────
     // GHSA-g3hv-75wg-m249: at `optimizationLevel >= 2` a crafted glob
@@ -103,34 +158,54 @@
     // - 5.1.9 under filelist (jake, ejs, workbox-build's off-main-thread
     //   plugin): never loaded, since ejs's lib does not require jake.
     //
-    // No fix exists (re-checked 2026-11-07):
-    // - Parent upgrade: the latest eslint 10.14.0, eslint-plugin-sonarjs
-    //   4.2.2, typescript-estree 8.72.1, @eslint/config-array 0.23.5 and
-    //   @ts-morph/common 0.29.0 all still depend on `minimatch ^10`, and
-    //   @vercel/node 30.0.0 still pins ts-morph 12.0.0. Only
-    //   eslint-plugin-import-x has moved: 4.18.0 accepts `^11.0.1` and
-    //   imports the Minimatch class instead of makeRe.
+    // A parent upgrade now exists but is not applied yet (re-checked
+    // 2026-12-02; on 2026-11-07 only import-x had moved). The lint chain
+    // is on minimatch 11 from eslint 10.15.0, @eslint/config-array 0.23.6,
+    // @typescript-eslint/typescript-estree 8.73.0, eslint-plugin-import-x
+    // 4.18.0 (it imports the Minimatch class instead of makeRe) and
+    // eslint-plugin-sonarjs 4.2.3 (4.2.2 still wants `^10.2.6`). Their
+    // carets in package.json already admit these versions, but the five
+    // must move together: an import-x left on 4.16.2 keeps its own
+    // minimatch 10 under it. sonarjs 4.2.3 also changes its `recommended`
+    // set (35 rules on, 8 off), so the bump is a separate change that
+    // fixes the lint fallout.
     // - Override: unsafe. minimatch 11 drops makeRe(), and the installed
     //   import-x 4.16.2's ESM entry does `import { makeRe } from 'minimatch'`
-    //   (rules/no-internal-modules.js), a SyntaxError at load, so the root
-    //   copy must stay on 10.x until import-x is on 4.18.0 or later and the
-    //   rest of the lint chain accepts 11. @ts-morph/common and filelist call
-    //   `require('minimatch')` as a function, which is an object in 11
-    //   (TypeError). Moving only eslint, config-array, typescript-estree
-    //   and sonarjs to 11 would not remove this entry, and would run every
-    //   lint on a major eslint has not adopted: its file walk calls
-    //   Minimatch#match(path, partial), whose `**` handling 11 changes.
+    //   (rules/no-internal-modules.js), a SyntaxError at load. @ts-morph/common
+    //   and filelist call `require('minimatch')` as a function, which is an
+    //   object in 11 (TypeError); both copies sit below 7.0.0, outside this
+    //   advisory's range, and need no change.
     //
     // Reachability: the vulnerable code runs only when `optimizationLevel`
     // is 2 or more, and the default is 1. None of the lint packages sets
     // it (grepped in node_modules). The one level-2 caller in the tree is
     // glob, whose default entry bundles its own patched minimatch 11.x
-    // (the nested 11.0.4 serves only `glob/raw`). 3.1.5 and 5.1.9 predate
+    // (the nested 11.0.10 serves only `glob/raw`). 3.1.5 and 5.1.9 predate
     // the code: they have no firstPhasePreProcess, secondPhasePreProcess or
     // optimizationLevel. The patterns are this repo's own lint globs, rule
     // options and dependency names, never request input, and nothing here
     // ships to production. Remove this entry once `npm ls minimatch` shows
-    // no copy below 11.0.1.
+    // no copy in `[7.0.0, 11.0.1)`.
     "GHSA-g3hv-75wg-m249", // minimatch globparts amplification
+
+    // GHSA-c859-jr93-m5j4 (medium, published 2026-12-01): the output of
+    // `minimatch.escape()` matches more or less than its literal input.
+    // Affects `>=7.4.0 <=11.0.7`, fixed in 11.0.8 with no 7.x to 10.x
+    // backport, so the root 10.2.6 copy (the lint chain above) cannot be
+    // patched in place. Every other copy is clear: the three glob users
+    // run 11.0.10 and 3.1.5 and 5.1.9 are below the range.
+    // Reachability: only `escape()` is affected, and nothing in the lint
+    // chain calls it. eslint, @eslint/config-array,
+    // @typescript-eslint/typescript-estree, eslint-plugin-import-x and
+    // eslint-plugin-sonarjs use only `minimatch()`, `Minimatch` and
+    // `makeRe()` (grepped in node_modules 2026-12-02; the `escape` in
+    // eslint's spaced-comment rule is its own regex helper). The inputs
+    // are this repo's own lint globs, never request data, and nothing
+    // ships to production. Same removal as GHSA-g3hv above: the lint
+    // toolchain bump (eslint >=10.15.0, typescript-estree >=8.73.0,
+    // eslint-plugin-import-x >=4.18.0 and eslint-plugin-sonarjs 4.2.3
+    // together) retires both. Remove this entry once `npm ls minimatch`
+    // shows no copy in `[7.4.0, 11.0.8)`.
+    "GHSA-c859-jr93-m5j4", // minimatch.escape() mismatch
   ],
 }
