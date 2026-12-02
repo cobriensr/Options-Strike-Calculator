@@ -18,6 +18,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { list, get } from '@vercel/blob';
 import Anthropic from '@anthropic-ai/sdk';
+import { ANTHROPIC_CLIENT_DEFAULTS } from '../_lib/anthropic-call.js';
 import { reportSecretMismatch } from '../_lib/auth-failure.js';
 import { getDb } from '../_lib/db.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
@@ -31,6 +32,7 @@ export const config = { maxDuration: 780 };
 
 // Module-level Anthropic singleton — reused across requests
 const anthropic = new Anthropic({
+  ...ANTHROPIC_CLIENT_DEFAULTS,
   timeout: 120_000,
   maxRetries: 2,
 });

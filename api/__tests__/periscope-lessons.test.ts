@@ -30,8 +30,12 @@ vi.mock('../_lib/sentry.js', () => ({
 }));
 
 const mockMessagesCreate = vi.fn();
+const mockAnthropicCtor = vi.fn();
 vi.mock('@anthropic-ai/sdk', () => {
   class MockAnthropic {
+    constructor(opts?: unknown) {
+      mockAnthropicCtor(opts);
+    }
     messages = { create: mockMessagesCreate };
   }
   return { default: MockAnthropic };
@@ -41,6 +45,7 @@ vi.mock('@anthropic-ai/sdk', () => {
 // IMPORTS (after mocks)
 // ============================================================
 
+import { ANTHROPIC_CLIENT_DEFAULTS } from '../_lib/anthropic-call.js';
 import {
   cosineSimilarity,
   dedupCandidatesInBatch,
@@ -174,6 +179,22 @@ describe('extractCandidatesViaLLM', () => {
     const out = await extractCandidatesViaLLM('some prose');
     expect(out).toEqual(['lesson 1', 'lesson 2']);
     expect(mockMessagesCreate).toHaveBeenCalledOnce();
+  });
+
+  it('builds its Anthropic client with ANTHROPIC_CLIENT_DEFAULTS and the API key', async () => {
+    mockMessagesCreate.mockResolvedValueOnce({
+      content: [{ type: 'text', text: '["lesson 1"]' }],
+    });
+
+    await extractCandidatesViaLLM('some prose');
+
+    expect(mockAnthropicCtor).toHaveBeenCalledOnce();
+    expect(mockAnthropicCtor.mock.calls[0]![0]).toMatchObject({
+      ...ANTHROPIC_CLIENT_DEFAULTS,
+      apiKey: 'test-anthropic-key',
+      timeout: 60_000,
+      maxRetries: 1,
+    });
   });
 
   it('strips markdown fences when Sonnet adds them', async () => {

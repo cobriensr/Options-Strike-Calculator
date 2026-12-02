@@ -25,13 +25,21 @@ vi.mock('../_lib/plot-analysis-prompts.js', () => ({
   PLOT_ANALYSIS_SYSTEM_PROMPT: 'You are a plot analyst.',
 }));
 
-const { mockList, mockBlobGet, mockStream, mockReportSecretMismatch } =
-  vi.hoisted(() => ({
-    mockList: vi.fn(),
-    mockBlobGet: vi.fn(),
-    mockStream: vi.fn(),
-    mockReportSecretMismatch: vi.fn(),
-  }));
+const {
+  mockList,
+  mockBlobGet,
+  mockStream,
+  mockReportSecretMismatch,
+  anthropicCtorOptions,
+} = vi.hoisted(() => ({
+  mockList: vi.fn(),
+  mockBlobGet: vi.fn(),
+  mockStream: vi.fn(),
+  mockReportSecretMismatch: vi.fn(),
+  // The handler's client is built once, at import. A plain array, unlike a
+  // vi.fn(), survives the resets between tests.
+  anthropicCtorOptions: [] as unknown[],
+}));
 
 // The handler reports a failed secret check through this module; what it
 // reports is covered in auth-failure.test.ts.
@@ -46,6 +54,9 @@ vi.mock('@vercel/blob', () => ({
 
 vi.mock('@anthropic-ai/sdk', () => ({
   default: class Anthropic {
+    constructor(opts?: unknown) {
+      anthropicCtorOptions.push(opts);
+    }
     messages = {
       stream: mockStream,
     };
@@ -53,6 +64,7 @@ vi.mock('@anthropic-ai/sdk', () => ({
 }));
 
 import handler from '../ml/analyze-plots.js';
+import { ANTHROPIC_CLIENT_DEFAULTS } from '../_lib/anthropic-call.js';
 import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
 
@@ -130,6 +142,15 @@ describe('POST /api/ml/analyze-plots', () => {
   afterEach(() => {
     process.env.CRON_SECRET = savedEnv.CRON_SECRET;
     process.env.ANTHROPIC_API_KEY = savedEnv.ANTHROPIC_API_KEY;
+  });
+
+  it('builds its Anthropic client with ANTHROPIC_CLIENT_DEFAULTS', () => {
+    expect(anthropicCtorOptions).toHaveLength(1);
+    expect(anthropicCtorOptions[0]).toMatchObject({
+      ...ANTHROPIC_CLIENT_DEFAULTS,
+      timeout: 120_000,
+      maxRetries: 2,
+    });
   });
 
   // ── Method check ──────────────────────────────────────────

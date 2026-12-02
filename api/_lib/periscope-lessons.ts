@@ -17,6 +17,7 @@
  */
 
 import Anthropic from '@anthropic-ai/sdk';
+import { ANTHROPIC_CLIENT_DEFAULTS } from './anthropic-call.js';
 import { getDb } from './db.js';
 import { MAX_LESSON_CHARS_EACH } from './lessons.js';
 import logger from './logger.js';
@@ -229,7 +230,12 @@ export async function extractCandidatesViaLLM(
   }
 
   try {
-    const anthropic = new Anthropic({ apiKey, timeout: 60_000, maxRetries: 1 });
+    const anthropic = new Anthropic({
+      ...ANTHROPIC_CLIENT_DEFAULTS,
+      apiKey,
+      timeout: 60_000,
+      maxRetries: 1,
+    });
     const response = await anthropic.messages.create({
       model: 'claude-sonnet-4-6',
       max_tokens: 2048,
