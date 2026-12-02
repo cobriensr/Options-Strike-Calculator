@@ -69,7 +69,11 @@ export interface ConeBar {
   close: number;
 }
 
-export interface ConeBreach {
+/**
+ * One event `firstConeBreaches` returns. Not `ConeBreach`: periscope-format.ts
+ * exports that name for the stored `cone_breach_events` shape.
+ */
+export interface FirstConeBreach {
   side: 'upper' | 'lower';
   /** The breaching bar's CLOSE time (its start + 60 s). */
   breachTime: Date;
@@ -96,20 +100,34 @@ const round2 = (n: number): number => Math.round(n * 100) / 100;
  * gives the same answer as bars that arrived one a minute. The breach is
  * stamped with the bar's close time, the moment the close was known. A close
  * exactly on a bound is not past it.
+ *
+ * Throws a RangeError on an Invalid Date `calcTime` or a non-finite bound,
+ * before it looks at the bars. Those make every comparison false, so the
+ * rule would return no events and a caller that replaces a day's stored
+ * events with the result (the history rebuild) would erase them on bad data
+ * without any error.
  */
 export function firstConeBreaches(
   bars: readonly ConeBar[],
   calcTime: Date,
   cone: { upper: number; lower: number },
-): ConeBreach[] {
+): FirstConeBreach[] {
   const calcMs = calcTime.getTime();
+  if (!Number.isFinite(calcMs)) {
+    throw new RangeError('firstConeBreaches: calcTime is not a valid date');
+  }
+  if (!Number.isFinite(cone.upper) || !Number.isFinite(cone.lower)) {
+    throw new RangeError(
+      `firstConeBreaches: cone bounds must be finite (upper ${cone.upper}, lower ${cone.lower})`,
+    );
+  }
   const regular = bars
     .filter((b) => b.market_time === 'r')
     .map((b) => ({ closeMs: b.timestamp.getTime() + BAR_MS, close: b.close }))
     .filter((b) => b.closeMs > calcMs)
     .sort((a, b) => a.closeMs - b.closeMs);
 
-  const found: ConeBreach[] = [];
+  const found: FirstConeBreach[] = [];
   let upperDone = false;
   let lowerDone = false;
   for (const { closeMs, close } of regular) {

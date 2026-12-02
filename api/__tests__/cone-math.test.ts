@@ -6,6 +6,7 @@ import {
   computeCone,
   conePassesParity,
   firstConeBreaches,
+  type FirstConeBreach,
 } from '../_lib/cone-math.js';
 
 describe('computeCone', () => {
@@ -342,6 +343,61 @@ describe('firstConeBreaches', () => {
       spot: 7316.46,
       bound: 7315.65,
       ptsPast: 0.8,
+    });
+  });
+
+  it('returns its events under the FirstConeBreach type', () => {
+    // periscope-format.ts exports its own ConeBreach for stored events; this
+    // is the rule's output, so it has its own name.
+    const out: FirstConeBreach[] = firstConeBreaches(
+      [bar('2026-11-27T15:00:00.000Z', 7316)],
+      CALC,
+      CONE,
+    );
+    expect(out.map((e) => e.side)).toEqual(['upper']);
+  });
+
+  // A rebuild that read bad stored data would otherwise get [] back, delete
+  // the day's events and report nothing wrong. Better to fail loudly.
+  describe('bad inputs', () => {
+    const breaching = [bar('2026-11-27T15:00:00.000Z', 7400)];
+
+    it('throws a RangeError when calcTime is an Invalid Date', () => {
+      expect(() =>
+        firstConeBreaches(breaching, new Date('not a date'), CONE),
+      ).toThrow(RangeError);
+      expect(() =>
+        firstConeBreaches(breaching, new Date('not a date'), CONE),
+      ).toThrow(/calcTime/);
+    });
+
+    it.each([
+      ['upper is NaN', { upper: Number.NaN, lower: 7214.35 }],
+      ['lower is NaN', { upper: 7315.65, lower: Number.NaN }],
+      [
+        'upper is Infinity',
+        { upper: Number.POSITIVE_INFINITY, lower: 7214.35 },
+      ],
+      [
+        'lower is -Infinity',
+        { upper: 7315.65, lower: Number.NEGATIVE_INFINITY },
+      ],
+    ])('throws a RangeError when %s', (_label, cone) => {
+      expect(() => firstConeBreaches(breaching, CALC, cone)).toThrow(
+        RangeError,
+      );
+      expect(() => firstConeBreaches(breaching, CALC, cone)).toThrow(
+        /cone bounds/,
+      );
+    });
+
+    it('throws before looking at the bars, so an empty day cannot hide it', () => {
+      expect(() => firstConeBreaches([], new Date('not a date'), CONE)).toThrow(
+        RangeError,
+      );
+      expect(() =>
+        firstConeBreaches([], CALC, { upper: Number.NaN, lower: 7214.35 }),
+      ).toThrow(RangeError);
     });
   });
 
