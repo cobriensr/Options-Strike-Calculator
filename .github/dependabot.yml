@@ -27,6 +27,17 @@ updates:
     open-pull-requests-limit: 5
     cooldown:
       default-days: 7
+    ignore:
+      # scikit-learn==1.8.0: the Take-It calibrators exported here are loaded by
+      # the sidecar, so the two pins move together, by hand (/sidecar ignores it
+      # too).
+      - dependency-name: 'scikit-learn'
+        update-types:
+          [
+            'version-update:semver-patch',
+            'version-update:semver-minor',
+            'version-update:semver-major',
+          ]
 
   # The three Railway services (sidecar, uw-stream, nightly) edit requirements.in and
   # install requirements.txt, which `uv pip compile` writes with every package pinned.
@@ -35,8 +46,9 @@ updates:
   #   - `ignore` mirrors every cap and deliberate exact pin in the folder's
   #     requirements.in, so an update past one never gets a PR. A cap below the next
   #     minor ignores minor and major updates; a cap below the next major ignores major
-  #     updates; an exact pin ignores minor and major updates. Add one when a
-  #     requirements.in line gains a cap; delete it when the cap goes.
+  #     updates; an exact pin ignores every update, patches included, so it moves only
+  #     by hand. Add one when a requirements.in line gains a cap or an exact pin;
+  #     delete it when that line goes.
   #   - one group takes the routine minor and patch updates, so a service gets one
   #     weekly PR. A major update is its own PR, and so is a ruff bump, because the dev
   #     files promise that new lint findings arrive in a ruff bump, not in another change.
@@ -58,12 +70,20 @@ updates:
       # duckdb==1.5.6 (2.0 binds the archive's ns timestamps as TIMESTAMPTZ_NS).
       - dependency-name: 'duckdb'
         update-types:
-          ['version-update:semver-minor', 'version-update:semver-major']
+          [
+            'version-update:semver-patch',
+            'version-update:semver-minor',
+            'version-update:semver-major',
+          ]
       # scikit-learn==1.8.0 (the Take-It calibrators are pickled on 1.8.0; moves
-      # with /ml).
+      # with /ml, which ignores it too).
       - dependency-name: 'scikit-learn'
         update-types:
-          ['version-update:semver-minor', 'version-update:semver-major']
+          [
+            'version-update:semver-patch',
+            'version-update:semver-minor',
+            'version-update:semver-major',
+          ]
 
   - package-ecosystem: 'uv'
     directory: '/uw-stream'
@@ -80,7 +100,11 @@ updates:
       # asyncpg==0.32.0 (src/db.py's pool-floor fix is checked against its pool.py).
       - dependency-name: 'asyncpg'
         update-types:
-          ['version-update:semver-minor', 'version-update:semver-major']
+          [
+            'version-update:semver-patch',
+            'version-update:semver-minor',
+            'version-update:semver-major',
+          ]
       # sentry-sdk>=2.0.0,<3 (3.0 rejects the include_local_variables option).
       - dependency-name: 'sentry-sdk'
         update-types: ['version-update:semver-major']

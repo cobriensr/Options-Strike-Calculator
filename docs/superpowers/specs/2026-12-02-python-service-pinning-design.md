@@ -115,7 +115,9 @@ that matter here: uw-stream `websockets 17.4`, `pydantic 2.14.4`,
      `version-update:semver-major`. An exact pin with a rationale comment
      (`scikit-learn==1.8.0` in `/sidecar`, which moves with `/ml` because the
      calibrators are pickled on 1.8.0; `duckdb==1.5.6`; `asyncpg==0.32.0`)
-     ignores minor and major updates. The builder lists the ignores from the
+     ignores patch, minor and major updates, so it moves only by hand; `/ml`
+     ignores `scikit-learn` the same way, so neither folder's pin moves alone.
+     The builder lists the ignores from the
      files as they are and adds no cap that the file doesn't have. With these,
      the caps and the nightly image-layout test (Phase 3) stay as they are.
    - One group per directory for minor and patch updates
@@ -164,6 +166,12 @@ outside 07:15–12:30 UTC (its Dockerfile is a watch path).
    itself, which is untracked in the main folder until this phase commits it.
    Delete the main folder's untracked copy before pushing, or the post-push
    fast-forward of the main folder stops on it.
+   **Review fixes** (two commits, added by the code review): the exact-pin
+   ignores also take patch updates, and `/ml` ignores `scikit-learn`
+   (`.github/dependabot.yml`, this spec); comments that still sent readers to
+   the generated `sidecar/requirements.txt` point at `requirements.in`
+   (`sidecar/src/archive_query.py`, `ml/README.md`, `ml/requirements.txt`),
+   and the `uw-stream/Dockerfile` comment on wheels is corrected.
 6. **After push (no files):** verify (below), close the 9 PRs with a comment
    naming the commits, remove the `.worktrees/dependabot-batch` worktree, and
    delete its branch `chore/dependabot-batch-2026-12-02`, whose two unpushed
