@@ -3824,6 +3824,66 @@ describe('upsertFeatures: the options-volume columns', () => {
   );
 });
 
+describe('upsertFeatures: the PCR columns as of 10:00 CT', () => {
+  const PCR_10CT = [
+    'pcr_max_10ct',
+    'pcr_min_10ct',
+    'pcr_range_10ct',
+    'pcr_spike_count_10ct',
+  ];
+
+  /** A row whose four values differ from each other and from their twins. */
+  const row = (): FeatureRow => ({
+    date: '2026-03-24',
+    pcr_max: 1.9,
+    pcr_min: 0.5,
+    pcr_range: 1.4,
+    pcr_spike_count: 7,
+    pcr_max_10ct: 1.2,
+    pcr_min_10ct: 0.7,
+    pcr_range_10ct: 0.5,
+    pcr_spike_count_10ct: 3,
+  });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSql.mockResolvedValue([]);
+  });
+
+  it('binds each of the four values to its own column, and its twin to the twin', async () => {
+    const features = row();
+
+    await upsertFeatures(features);
+
+    for (const name of [
+      ...PCR_10CT,
+      'pcr_max',
+      'pcr_min',
+      'pcr_range',
+      'pcr_spike_count',
+    ]) {
+      expect(featureUpsertValue(name), name).toBe(features[name]);
+    }
+  });
+
+  it('keeps the stored value on a conflict, with COALESCE, for each', async () => {
+    await upsertFeatures(row());
+
+    const sql = sqlText(featureUpserts()[0]!);
+    for (const name of PCR_10CT) {
+      expect(sql).toContain(
+        `${name} = COALESCE(EXCLUDED.${name}, training_features.${name})`,
+      );
+    }
+  });
+
+  it.each(PCR_10CT)('does not count %s toward feature_completeness', (name) => {
+    // One filled feature and one PCR key left null: if the key counted, the
+    // fraction would be 1 of 2.
+    expect(computeCompleteness({ vix: 18, [name]: null })).toBe(1);
+  });
+});
+
 // ── upsertFeatures overwrite option ─────────────────────────
 // The default statement keeps the stored value whenever the new one is NULL.
 // `overwrite` names the columns a rebuild may replace, NULLs included. Each

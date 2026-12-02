@@ -36,10 +36,11 @@ import type { FeatureRow } from '../_lib/build-features-types.js';
 // Every migration that creates training_features (#9) or adds a column the
 // INSERT writes. Each stands alone, so they apply in order. Add the id of any
 // migration that adds a training_features column the INSERT writes; until then
-// this file's INSERT fails on the missing column. #214 adds only columns the
-// INSERT does not write yet, so it is left out.
+// this file's INSERT fails on the missing column. #214's 23 columns are only
+// partly written yet (the PCR four), but the table has all of them, as in
+// production.
 const TRAINING_FEATURES_MIGRATIONS = [
-  9, 11, 21, 22, 24, 26, 29, 31, 33, 61, 213,
+  9, 11, 21, 22, 24, 26, 29, 31, 33, 61, 213, 214,
 ];
 
 beforeAll(async () => {
@@ -169,11 +170,89 @@ describe('DP_COLUMNS against the real table', () => {
     const tableDp = rows.map((r) => r.column_name);
 
     expect(tableDp.filter((c) => DP_COLUMNS.includes(c))).toEqual(DP_COLUMNS);
-    // The three the upsert never writes (migration #21 added them).
+    // The ones the upsert does not write yet: the three of migration #21, then
+    // the seven dark-pool columns of #214.
     expect(tableDp.filter((c) => !DP_COLUMNS.includes(c))).toEqual([
       'dp_buyer_initiated',
       'dp_seller_initiated',
       'dp_net_bias',
+      'dp_total_premium_10ct',
+      'dp_cluster_count_10ct',
+      'dp_top_cluster_dist_10ct',
+      'dp_support_premium_10ct',
+      'dp_resistance_premium_10ct',
+      'dp_support_resistance_ratio_10ct',
+      'dp_concentration_10ct',
     ]);
+  });
+});
+
+describe('the PCR columns as of 10:00 CT against the real table', () => {
+  const PCR_10CT = [
+    'pcr_max_10ct',
+    'pcr_min_10ct',
+    'pcr_range_10ct',
+    'pcr_spike_count_10ct',
+  ];
+
+  /** Every PCR column of the row, NUMERIC read as a number. */
+  async function storedPcr(): Promise<Record<string, number | null>> {
+    const selected = ['pcr_open', 'pcr_max', 'pcr_spike_count', ...PCR_10CT]
+      .map((c) => c + '::float8 AS ' + c)
+      .join(', ');
+    const { rows } = await pg.query<Record<string, number | null>>(
+      `SELECT ${selected} FROM training_features WHERE date = $1`,
+      [DATE],
+    );
+    return rows[0]!;
+  }
+
+  it('stores each value in its own column, and its twin in the twin', async () => {
+    await upsertFeatures({
+      date: DATE,
+      pcr_open: 0.85,
+      pcr_max: 1.9,
+      pcr_spike_count: 7,
+      pcr_max_10ct: 1.2,
+      pcr_min_10ct: 0.7,
+      pcr_range_10ct: 0.5,
+      pcr_spike_count_10ct: 3,
+    });
+
+    expect(await storedPcr()).toEqual({
+      pcr_open: 0.85,
+      pcr_max: 1.9,
+      pcr_spike_count: 7,
+      pcr_max_10ct: 1.2,
+      pcr_min_10ct: 0.7,
+      pcr_range_10ct: 0.5,
+      pcr_spike_count_10ct: 3,
+    });
+  });
+
+  it('keeps the stored values when a later rebuild has none', async () => {
+    await upsertFeatures({
+      date: DATE,
+      pcr_max_10ct: 1.2,
+      pcr_min_10ct: 0.7,
+      pcr_range_10ct: 0.5,
+      pcr_spike_count_10ct: 3,
+    });
+    // A later rebuild whose PCR read failed, or whose morning had under 30
+    // readings: all four are NULL.
+    await upsertFeatures({
+      date: DATE,
+      pcr_max_10ct: null,
+      pcr_min_10ct: null,
+      pcr_range_10ct: null,
+      pcr_spike_count_10ct: null,
+    });
+
+    expect(await storedPcr()).toMatchObject({
+      pcr_max_10ct: 1.2,
+      pcr_min_10ct: 0.7,
+      pcr_range_10ct: 0.5,
+      pcr_spike_count_10ct: 3,
+    });
   });
 });

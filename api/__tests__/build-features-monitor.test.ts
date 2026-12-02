@@ -1,6 +1,10 @@
 // @vitest-environment node
 
-vi.mock('../../src/utils/timezone.js', () => ({
+// Only the two clock readers are replaced with the crude UTC-4 versions below.
+// The rest is the real module: the 10:00 CT cut comes from the real
+// ctWallClockToUtcIso, so the DST dates in these tests are checked against it.
+vi.mock('../../src/utils/timezone.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/utils/timezone.js')>()),
   getETTime: vi.fn((date: Date) => {
     const hours = date.getUTCHours() - 4;
     return {
@@ -13,9 +17,29 @@ vi.mock('../../src/utils/timezone.js', () => ({
   }),
 }));
 
+vi.mock('../_lib/logger.js', () => ({
+  default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+// Only captureException is spied on; the rest of the Sentry surface stays real.
+const mockCaptureException = vi.hoisted(() => vi.fn());
+vi.mock('../_lib/sentry.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../_lib/sentry.js')>();
+  return {
+    ...actual,
+    Sentry: { ...actual.Sentry, captureException: mockCaptureException },
+  };
+});
+
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { engineerMonitorFeatures } from '../_lib/build-features-monitor.js';
+import {
+  engineerMonitorFeatures,
+  MIN_PCR_ROWS_10CT,
+  pcrFeaturesAt10ct,
+  type RatioRow as MonitorRatioRow,
+} from '../_lib/build-features-monitor.js';
 import type { FeatureRow } from '../_lib/build-features-types.js';
+import logger from '../_lib/logger.js';
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -27,7 +51,7 @@ interface IvRow {
 
 interface RatioRow {
   timestamp: string;
-  ratio: string;
+  ratio: string | null;
 }
 
 // ── Helpers ─────────────────────────────────────────────────
@@ -65,6 +89,80 @@ function makeRatioRow(minutesET: number, ratio: number): RatioRow {
   const ts = `2026-04-02T${utcH}:${utcM}:00Z`;
   return { timestamp: ts, ratio: String(ratio) };
 }
+
+// ── 10:00 CT helpers ────────────────────────────────────────
+
+const MINUTE = 60_000;
+
+/**
+ * 10:00 CT as the instant it is: 15:00Z on a CDT date, 16:00Z on a CST date.
+ * Each date is a trading day, and 2026-03-06 is two days before the spring
+ * change.
+ */
+const CUTS = [
+  { label: 'CDT', date: '2026-06-15', cutIso: '2026-06-15T15:00:00.000Z' },
+  { label: 'CST', date: '2026-03-06', cutIso: '2026-03-06T16:00:00.000Z' },
+] as const;
+
+/** A flow_ratio_monitor row at an exact instant, as the driver returns it. */
+function ratioAt(ms: number, ratio: number | null): RatioRow {
+  return {
+    timestamp: new Date(ms).toISOString(),
+    ratio: ratio == null ? null : String(ratio),
+  };
+}
+
+/**
+ * 40 readings, one every 2 minutes, the last exactly AT the cut. Reading i
+ * (0 to 38) is 0.80 + 0.01 * i, so 0.80 to 1.18; the one at the cut is 1.40,
+ * the highest, so a cut that drops the reading AT 10:00:00 changes the max.
+ * `overrides` replaces the ratio at a reading index.
+ *
+ * With no override there is no spike (0.7 from the reading 5 back): the last
+ * is 1.40 - 1.14 = 0.26 from its one, every other 0.05.
+ */
+function morningRows(
+  cutMs: number,
+  overrides: Record<number, number | null> = {},
+): RatioRow[] {
+  return Array.from({ length: 40 }, (_, i) => {
+    const ratio = i === 39 ? 1.4 : Math.round((0.8 + 0.01 * i) * 100) / 100;
+    return ratioAt(
+      cutMs - (39 - i) * 2 * MINUTE,
+      i in overrides ? overrides[i]! : ratio,
+    );
+  });
+}
+
+/**
+ * `count` readings a minute apart that end a minute before the cut. Reading i
+ * is 1 + 0.01 * (i mod 10), so the first is 1.00 and, from 10 readings on, the
+ * highest is 1.09. No two 5 apart differ by 0.7.
+ */
+function flatRows(cutMs: number, count: number): RatioRow[] {
+  return Array.from({ length: count }, (_, i) =>
+    ratioAt(
+      cutMs - (count - i) * MINUTE,
+      Math.round((1 + 0.01 * (i % 10)) * 100) / 100,
+    ),
+  );
+}
+
+/** The first query answers `iv`, the second `ratios`, or rejects with it. */
+function mockMonitorSql(iv: IvRow[], ratios: MonitorRatioRow[] | Error) {
+  const mockSql = vi.fn();
+  mockSql.mockResolvedValueOnce(iv);
+  if (ratios instanceof Error) mockSql.mockRejectedValueOnce(ratios);
+  else mockSql.mockResolvedValueOnce(ratios);
+  return mockSql;
+}
+
+const PCR_10CT_KEYS = [
+  'pcr_max_10ct',
+  'pcr_min_10ct',
+  'pcr_range_10ct',
+  'pcr_spike_count_10ct',
+] as const;
 
 describe('engineerMonitorFeatures', () => {
   beforeEach(() => {
@@ -403,6 +501,353 @@ describe('engineerMonitorFeatures', () => {
       await engineerMonitorFeatures(mockSql as never, DATE_STR, features);
 
       expect(features.pcr_spike_count).toBe(0);
+    });
+  });
+
+  // ── PCR as of 10:00 CT ────────────────────────────────────
+
+  describe.each(CUTS)('PCR features as of 10:00 CT ($label)', (cut) => {
+    const cutMs = Date.parse(cut.cutIso);
+
+    it('uses only readings at or before 10:00 CT', async () => {
+      // 40 readings up to and AT 10:00:00.000 (the last is the highest, 1.40),
+      // then one 30 s later at 9.9.
+      const ratios = [...morningRows(cutMs), ratioAt(cutMs + 30_000, 9.9)];
+      const mockSql = mockMonitorSql([], ratios);
+
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(mockSql as never, cut.date, features);
+
+      expect(features.pcr_max_10ct).toBe(1.4);
+      expect(features.pcr_min_10ct).toBe(0.8);
+      // 1.40 - 0.80, the float 0.5999999999999999, stored to 4 places.
+      expect(features.pcr_range_10ct).toBe(0.6);
+      expect(features.pcr_spike_count_10ct).toBe(0);
+      // The end-of-day columns are not cut: they still see the 9.9.
+      expect(features.pcr_max).toBe(9.9);
+      expect(features.pcr_spike_count).toBe(1);
+    });
+
+    it('bounds pcr_open to the cut', async () => {
+      // The day's first reading is at 10:01 CT, a minute after the cut.
+      const ratios = [
+        ratioAt(cutMs + MINUTE, 0.9),
+        ratioAt(cutMs + 2 * MINUTE, 0.95),
+      ];
+      const mockSql = mockMonitorSql([], ratios);
+
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(mockSql as never, cut.date, features);
+
+      expect(features.pcr_open).toBeNull();
+      // Rows exist, none by the cut: set to null, not left unset.
+      for (const key of PCR_10CT_KEYS) expect(features[key], key).toBeNull();
+      // The end-of-day open is the first reading, as it was.
+      expect(features.pcr_max).toBe(0.95);
+      // No open by the cut is no value, not a value that does not fit.
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('PCR features as of 10:00 CT', () => {
+    const cutMs = Date.parse('2026-06-15T15:00:00.000Z');
+    const DATE = '2026-06-15';
+
+    it('is null with 29 readings and set with 30', async () => {
+      const features29: FeatureRow = {};
+      await engineerMonitorFeatures(
+        mockMonitorSql([], flatRows(cutMs, 29)) as never,
+        DATE,
+        features29,
+      );
+      const features30: FeatureRow = {};
+      await engineerMonitorFeatures(
+        mockMonitorSql([], flatRows(cutMs, 30)) as never,
+        DATE,
+        features30,
+      );
+
+      expect(MIN_PCR_ROWS_10CT).toBe(30);
+      for (const key of PCR_10CT_KEYS) {
+        expect(features29[key], `${key} with 29`).toBeNull();
+      }
+      // 30 readings: 1.00 to 1.09, three runs of the same ten.
+      expect(features30.pcr_max_10ct).toBe(1.09);
+      expect(features30.pcr_min_10ct).toBe(1);
+      expect(features30.pcr_range_10ct).toBe(0.09);
+      expect(features30.pcr_spike_count_10ct).toBe(0);
+      // The open is not held back by the count.
+      expect(features29.pcr_open).toBe(1);
+      expect(features30.pcr_open).toBe(1);
+    });
+
+    it('counts only the readings that have a ratio toward the 30', async () => {
+      // 31 readings by the cut, two of them with no ratio: 29 that count.
+      const ratios = flatRows(cutMs, 31);
+      ratios[3] = ratioAt(Date.parse(ratios[3]!.timestamp), null);
+      ratios[17] = ratioAt(Date.parse(ratios[17]!.timestamp), null);
+
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(
+        mockMonitorSql([], ratios) as never,
+        DATE,
+        features,
+      );
+
+      for (const key of PCR_10CT_KEYS) expect(features[key], key).toBeNull();
+    });
+
+    it('takes the first reading with a ratio as pcr_open', async () => {
+      const ratios = [
+        ratioAt(cutMs - 3 * MINUTE, null),
+        ratioAt(cutMs - 2 * MINUTE, 0.9),
+        ratioAt(cutMs - MINUTE, 0.7),
+      ];
+
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(
+        mockMonitorSql([], ratios) as never,
+        DATE,
+        features,
+      );
+
+      expect(features.pcr_open).toBe(0.9);
+    });
+
+    it('counts spikes only before the cut', async () => {
+      // Two spikes before it: reading 30 (2.00) is 0.95 over reading 25, and
+      // reading 35 (1.15) is 0.85 under reading 30. Four readings after the
+      // cut, then a fifth at 10:05 of 3.00, 1.60 over the one at 10:00.
+      const ratios = [
+        ...morningRows(cutMs, { 30: 2 }),
+        ratioAt(cutMs + MINUTE, 1.4),
+        ratioAt(cutMs + 2 * MINUTE, 1.4),
+        ratioAt(cutMs + 3 * MINUTE, 1.4),
+        ratioAt(cutMs + 4 * MINUTE, 1.4),
+        ratioAt(cutMs + 5 * MINUTE, 3),
+      ];
+
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(
+        mockMonitorSql([], ratios) as never,
+        DATE,
+        features,
+      );
+
+      expect(features.pcr_spike_count_10ct).toBe(2);
+      // The end-of-day count has the 10:05 one too.
+      expect(features.pcr_spike_count).toBe(3);
+    });
+
+    it('keeps null ratios in the spike window', async () => {
+      // 32 readings by the cut, none 0.7 from the one 5 back, except: reading
+      // 10 has no ratio and reading 15 is 1.80 (reading 20 is 1.00).
+      //  - With every reading kept, reading 15 has no valid reading 5 back
+      //    (10 is null) and is skipped, and reading 20 is 0.80 under reading
+      //    15: one spike.
+      //  - With the null dropped first, the windows shift by one from there:
+      //    1.80 is then 0.71 over the reading 5 back (1.09), and the 1.00 five
+      //    on is 0.80 under it: two spikes.
+      const ratios = flatRows(cutMs, 32);
+      ratios[10] = ratioAt(Date.parse(ratios[10]!.timestamp), null);
+      ratios[15] = ratioAt(Date.parse(ratios[15]!.timestamp), 1.8);
+
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(
+        mockMonitorSql([], ratios) as never,
+        DATE,
+        features,
+      );
+
+      expect(features.pcr_spike_count_10ct).toBe(1);
+    });
+
+    it('orders the readings by time before it takes the open and the spikes', () => {
+      const inOrder = morningRows(cutMs, { 30: 2 });
+      const shuffled = [...inOrder].reverse();
+
+      const sorted = pcrFeaturesAt10ct(inOrder, cutMs);
+
+      expect(sorted.pcr_open).toBe(0.8);
+      expect(sorted.pcr_spike_count_10ct).toBe(2);
+      expect(pcrFeaturesAt10ct(shuffled, cutMs)).toEqual(sorted);
+    });
+
+    it('neither counts nor sorts in a reading whose timestamp does not parse', () => {
+      // Three readings with a ratio of 9.9 and no usable time, ahead of the
+      // good ones in the array. An unparseable time is NaN: no cut keeps it,
+      // so it is not a reading by the cut, and it is not in the sort.
+      const unparseable: MonitorRatioRow[] = [
+        { timestamp: 'not a time', ratio: '9.9' },
+        { timestamp: new Date('nope'), ratio: '9.9' },
+        { timestamp: '', ratio: '9.9' },
+      ];
+      const good = flatRows(cutMs, 30);
+
+      const withThem = pcrFeaturesAt10ct([...unparseable, ...good], cutMs);
+
+      expect(withThem).toEqual(pcrFeaturesAt10ct(good, cutMs));
+      // Not the 9.9, and the open is the first good reading.
+      expect(withThem.pcr_max_10ct).toBe(1.09);
+      expect(withThem.pcr_open).toBe(1);
+      // Not counted toward the 30: 29 good readings and 3 of these stay null.
+      expect(
+        pcrFeaturesAt10ct([...unparseable, ...flatRows(cutMs, 29)], cutMs)
+          .pcr_max_10ct,
+      ).toBeNull();
+    });
+
+    it('reads timestamps as the Date objects the driver returns', async () => {
+      // Neon returns timestamptz as a Date. One reading is 400 ms after the
+      // cut: parsing the Date's text would drop the milliseconds and keep it.
+      const ratios: MonitorRatioRow[] = [
+        ...morningRows(cutMs),
+        ratioAt(cutMs + 400, 9.9),
+      ].map((row) => ({ ...row, timestamp: new Date(row.timestamp) }));
+
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(
+        mockMonitorSql([], ratios) as never,
+        DATE,
+        features,
+      );
+
+      expect(features.pcr_max_10ct).toBe(1.4);
+    });
+
+    it('sets nothing it cannot fit, and still sets the rest', async () => {
+      // A first ratio of 12,345 does not fit DECIMAL(8,4). It is also the max,
+      // and the range is 12,344. The min and the count do fit.
+      const date = '2026-06-16'; // its own date: each misfit logs once per date
+      const cut = Date.parse('2026-06-16T15:00:00.000Z');
+      const ratios = flatRows(cut, 30).map((row, i) =>
+        i === 0 ? ratioAt(Date.parse(row.timestamp), 12_345) : row,
+      );
+
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(
+        mockMonitorSql([], ratios) as never,
+        date,
+        features,
+      );
+
+      expect(features.pcr_open).toBeNull();
+      expect(features.pcr_max_10ct).toBeNull();
+      expect(features.pcr_range_10ct).toBeNull();
+      expect(features.pcr_min_10ct).toBe(1);
+      // Reading 5 (1.05) against reading 0 (12,345): the one spike.
+      expect(features.pcr_spike_count_10ct).toBe(1);
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ date, column: 'pcr_max_10ct' }),
+        'feature value does not fit its column',
+      );
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ date, column: 'pcr_range_10ct' }),
+        'feature value does not fit its column',
+      );
+    });
+
+    it('logs a pcr_open that does not fit, once, and sets it to null', async () => {
+      // Three readings: too few for the _10ct values (null, nothing to log
+      // for them), so the misfit is the open's alone.
+      const date = '2026-06-17';
+      const cut = Date.parse('2026-06-17T15:00:00.000Z');
+      const ratios = [
+        ratioAt(cut - 3 * MINUTE, 12_345),
+        ratioAt(cut - 2 * MINUTE, 1),
+        ratioAt(cut - MINUTE, 1.1),
+      ];
+
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(
+        mockMonitorSql([], ratios) as never,
+        date,
+        features,
+      );
+
+      expect(features.pcr_open).toBeNull();
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(
+        { date, column: 'pcr_open', value: 12_345 },
+        'feature value does not fit its column',
+      );
+    });
+
+    it('logs nothing for a pcr_open that fits', async () => {
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(
+        mockMonitorSql([], flatRows(cutMs, 30)) as never,
+        DATE,
+        features,
+      );
+
+      expect(features.pcr_open).toBe(1);
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('reports morningReadOk true when the read works, whatever it holds', async () => {
+      const withRows = await engineerMonitorFeatures(
+        mockMonitorSql([], flatRows(cutMs, 30)) as never,
+        DATE,
+        {},
+      );
+      const empty = await engineerMonitorFeatures(
+        mockMonitorSql([], []) as never,
+        DATE,
+        {},
+      );
+
+      expect(withRows).toEqual({ morningReadOk: true });
+      expect(empty).toEqual({ morningReadOk: true });
+      expect(mockCaptureException).not.toHaveBeenCalled();
+    });
+
+    it('leaves the PCR group unset when its read rejects, and says so', async () => {
+      const failure = new Error('flow_ratio_monitor read failed');
+      const iv = [makeIvRow(570, 0.22), makeIvRow(575, 0.26)];
+      const mockSql = mockMonitorSql(iv, failure);
+
+      const features: FeatureRow = {};
+      const result = await engineerMonitorFeatures(
+        mockSql as never,
+        DATE,
+        features,
+      );
+
+      // No pcr key at all: the end-of-day ones come from the same rows.
+      expect(Object.keys(features).filter((k) => k.startsWith('pcr_'))).toEqual(
+        [],
+      );
+      expect(mockCaptureException).toHaveBeenCalledTimes(1);
+      expect(mockCaptureException).toHaveBeenCalledWith(
+        failure,
+        expect.objectContaining({
+          fingerprint: ['build-features-10ct-read', 'pcr'],
+          tags: { feature_group: 'pcr' },
+        }),
+      );
+      // The function returns normally, with the flag false: no throw.
+      expect(result).toEqual({ morningReadOk: false });
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ date: DATE, err: failure }),
+        expect.stringContaining('PCR'),
+      );
+      // The IV group of the same call is untouched.
+      expect(features.iv_open).toBeCloseTo(0.22, 4);
+      expect(features.iv_max).toBeCloseTo(0.26, 4);
+    });
+
+    it('throws, and sets no PCR key, for a date with no 10:00 CT instant', async () => {
+      // The cut is never quietly the epoch: the date fails loudly.
+      const mockSql = mockMonitorSql([], flatRows(cutMs, 30));
+
+      const features: FeatureRow = {};
+      await expect(
+        engineerMonitorFeatures(mockSql as never, 'not-a-date', features),
+      ).rejects.toThrow('no 10:00 CT instant for not-a-date');
+      expect(Object.keys(features).filter((k) => k.startsWith('pcr_'))).toEqual(
+        [],
+      );
     });
   });
 

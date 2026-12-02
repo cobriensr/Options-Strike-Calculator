@@ -8,9 +8,18 @@
 
 import type { NeonQueryFunction } from '@neondatabase/serverless';
 import type { FeatureRow } from './build-features-types.js';
-import { CHECKPOINTS, TOLERANCE_MINUTES, num } from './build-features-types.js';
+import {
+  CHECKPOINTS,
+  TOLERANCE_MINUTES,
+  cutAt10ct,
+  fitDecimal,
+  num,
+  setFitted,
+} from './build-features-types.js';
 import { getETTime, getETDateStr } from '../../src/utils/timezone.js';
 import { ALERT_THRESHOLDS } from './alert-thresholds.js';
+import logger from './logger.js';
+import { Sentry } from './sentry.js';
 
 // ── Types ──────────────────────────────────────────────────
 
@@ -20,15 +29,16 @@ interface IvRow {
   spx_price: string | null;
 }
 
-interface RatioRow {
-  timestamp: string;
+export interface RatioRow {
+  /** A Date, as Neon returns timestamptz; ISO text also reads. */
+  timestamp: string | Date;
   ratio: string | null;
 }
 
 // ── Helpers ────────────────────────────────────────────────
 
 /** Find the row closest to a target ET minute, within tolerance. */
-function findNearest<T extends { timestamp: string }>(
+function findNearest<T extends { timestamp: string | Date }>(
   rows: T[],
   targetMinutes: number,
   dateStr: string,
@@ -106,13 +116,91 @@ function countRatioSpikes(rows: RatioRow[]): number {
   return count;
 }
 
+// ── PCR as of 10:00 CT ─────────────────────────────────────
+
+/**
+ * The fewest readings with a ratio, by the cut, that the `_10ct` PCR values
+ * need. Below it the day's morning has too little flow to say anything.
+ */
+export const MIN_PCR_ROWS_10CT = 30;
+
+export interface Pcr10ct {
+  /** The day's first ratio by the cut. Not held back by the count. */
+  pcr_open: number | null;
+  pcr_max_10ct: number | null;
+  pcr_min_10ct: number | null;
+  pcr_range_10ct: number | null;
+  pcr_spike_count_10ct: number | null;
+}
+
+/**
+ * The PCR features from the readings known at `cutMs`: the open, and the max,
+ * min, range and spike count over the readings by the cut. Raw numbers: the
+ * caller fits them to their columns.
+ *
+ * A reading AT the cut counts (`<=`). `timestamp` is read with `new Date`
+ * whether it is a Date, as Neon returns it, or ISO text, and compared in
+ * milliseconds: the reading is the write time, with milliseconds.
+ *
+ * The spike count runs over the cut readings with their null ratios, as the
+ * end-of-day count does: it compares reading i with reading i - 5, so dropping
+ * the nulls first would shift the pairs. The other values use the readings
+ * that have a ratio, and the four `_10ct` ones are null below
+ * `MIN_PCR_ROWS_10CT` of them.
+ */
+export function pcrFeaturesAt10ct(
+  rows: readonly RatioRow[],
+  cutMs: number,
+): Pcr10ct {
+  // Sorted here, not trusted to the caller's query: the open is the first
+  // reading, and the spike pairs are 5 apart in time order. A reading whose
+  // timestamp does not parse is NaN, and no cut keeps it.
+  const cut = rows
+    .map((row) => ({ row, ms: new Date(row.timestamp).getTime() }))
+    .filter(({ ms }) => ms <= cutMs)
+    .sort((a, b) => a.ms - b.ms)
+    .map(({ row }) => row);
+  const ratios = cut
+    .map((row) => num(row.ratio))
+    .filter((v): v is number => v != null);
+  const pcr_open = ratios[0] ?? null;
+
+  if (ratios.length < MIN_PCR_ROWS_10CT) {
+    return {
+      pcr_open,
+      pcr_max_10ct: null,
+      pcr_min_10ct: null,
+      pcr_range_10ct: null,
+      pcr_spike_count_10ct: null,
+    };
+  }
+
+  const max = Math.max(...ratios);
+  const min = Math.min(...ratios);
+  return {
+    pcr_open,
+    pcr_max_10ct: max,
+    pcr_min_10ct: min,
+    pcr_range_10ct: max - min,
+    pcr_spike_count_10ct: countRatioSpikes(cut),
+  };
+}
+
 // ── Main ───────────────────────────────────────────────────
 
+/**
+ * Sets the IV and PCR features of `dateStr` on `features`.
+ *
+ * `morningReadOk` is false when a read of the 10:00 CT features failed (the
+ * flow_ratio_monitor one): that group is left unset, Sentry has the error, and
+ * the cron reports the date `partial` instead of `success`. The date is still
+ * written with the rest of its features.
+ */
 export async function engineerMonitorFeatures(
   sql: NeonQueryFunction<false, false>,
   dateStr: string,
   features: FeatureRow,
-): Promise<void> {
+): Promise<{ morningReadOk: boolean }> {
   // ── IV monitor features ────────────────────────────────
   const ivRows = (await sql`
     SELECT timestamp, volatility, spx_price
@@ -154,20 +242,66 @@ export async function engineerMonitorFeatures(
   }
 
   // ── Flow ratio monitor features ────────────────────────
-  const ratioRows = (await sql`
-    SELECT timestamp, ratio
-    FROM flow_ratio_monitor
-    WHERE date = ${dateStr}
-    ORDER BY timestamp ASC
-  `) as RatioRow[];
+  // Never null: a date with no 10:00 CT instant throws here, before the read,
+  // and fails the date, rather than cutting at 1970.
+  const cutMs = cutAt10ct(dateStr).getTime();
+
+  // A failed read clears this and falls through: a group added below this one
+  // still runs, and the function returns the flag once at the end.
+  let morningReadOk = true;
+
+  // Stays empty when the read fails. Every pcr_* column is computed from these
+  // rows, the end-of-day ones too, so none is set.
+  let ratioRows: RatioRow[] = [];
+  try {
+    ratioRows = (await sql`
+      SELECT timestamp, ratio
+      FROM flow_ratio_monitor
+      WHERE date = ${dateStr}
+      ORDER BY timestamp ASC
+    `) as RatioRow[];
+  } catch (err) {
+    Sentry.captureException(err, {
+      tags: { feature_group: 'pcr' },
+      fingerprint: ['build-features-10ct-read', 'pcr'],
+    });
+    logger.warn(
+      { err, date: dateStr },
+      'build-features: PCR read failed, the pcr columns are left unset',
+    );
+    morningReadOk = false;
+  }
 
   if (ratioRows.length > 0) {
     const ratios = ratioRows
       .map((r) => num(r.ratio))
       .filter((v): v is number => v != null);
 
+    // pcr_open is the first reading by the cut, so a day whose first reading
+    // comes after 10:00 CT has none. It is an existing DECIMAL(8,4) column
+    // (migration #26), not one of the 23 that `setFitted` knows.
+    const pcr = pcrFeaturesAt10ct(ratioRows, cutMs);
+    features.pcr_open = fitDecimal(pcr.pcr_open, 8, 4);
+    if (pcr.pcr_open != null && features.pcr_open == null) {
+      // The text and fields of setFitted's log. One call, one date: this runs
+      // once per date, so it logs once per date and run.
+      logger.warn(
+        { date: dateStr, column: 'pcr_open', value: pcr.pcr_open },
+        'feature value does not fit its column',
+      );
+    }
+    setFitted(features, 'pcr_max_10ct', pcr.pcr_max_10ct, dateStr);
+    setFitted(features, 'pcr_min_10ct', pcr.pcr_min_10ct, dateStr);
+    setFitted(features, 'pcr_range_10ct', pcr.pcr_range_10ct, dateStr);
+    setFitted(
+      features,
+      'pcr_spike_count_10ct',
+      pcr.pcr_spike_count_10ct,
+      dateStr,
+    );
+
+    // The end-of-day extremes keep the whole day.
     if (ratios.length > 0) {
-      features.pcr_open = ratios[0]!;
       features.pcr_max = Math.max(...ratios);
       features.pcr_min = Math.min(...ratios);
       features.pcr_range = Math.max(...ratios) - Math.min(...ratios);
@@ -189,4 +323,6 @@ export async function engineerMonitorFeatures(
     // PCR spike count
     features.pcr_spike_count = countRatioSpikes(ratioRows);
   }
+
+  return { morningReadOk };
 }
