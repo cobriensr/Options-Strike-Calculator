@@ -723,6 +723,30 @@ describe('compute-cone handler', () => {
     expect(Sentry.captureMessage).toHaveBeenCalledOnce();
   });
 
+  it('judges parity on the spot it stores, the 2-dp one, as the repair does', async () => {
+    // K 5800, C 20, P 10, spot 5799.996. On the raw spot the error is
+    // |10 - (5799.996 - 5800)| = 10.004, past the line. The row stores spot
+    // 5800.00, whose error is exactly 10.00, and the repair recomputes from the
+    // stored row, so it would call this row right. The cron must write it.
+    vi.mocked(schwabFetch).mockResolvedValueOnce({
+      ok: true,
+      data: makeChain({
+        spot: 5799.996,
+        callStrikes: [[5800, 20]],
+        putStrikes: [[5800, 10]],
+      }),
+    });
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(res._json).toMatchObject({ status: 'success' });
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    const values = mockSql.mock.calls[0]!.slice(1) as unknown[];
+    expect(values[1]).toBe(5800);
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+  });
+
   // A trading day with no cone must not look green (R4): the wrapper answers a
   // returned `error` with a red check-in only, so each of these is also the
   // run's one Sentry event.

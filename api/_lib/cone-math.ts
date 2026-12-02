@@ -98,12 +98,14 @@ export const FIXED2_LIMIT = 1e9;
  *
  * `Math.round(n * 100) / 100` does not always: it rounds the binary value, so
  * it gives 1.00 for 1.005 and 8520.00 for 8500 + 20.005, where the decimal
- * rounds up. On the strikes tried (SPX 6900 to 7500) it agrees on every tie,
- * and it starts to fail above 8192. The cone is built from marks of at most 4
- * decimals, so `toFixed(6)` first recovers the exact decimal that float
- * arithmetic blurred (7265 + 50.65 is 7315.650000000001), and the rounding to
- * 2 is then done on that text. No negative zero. Throws a RangeError for a
- * value that is not finite or is {@link FIXED2_LIMIT} or more.
+ * rounds up. Tried on every X.YY5 tie, it misrounds some below 5243 (1.005 is
+ * the first) and some from 8192 to about 10486, and it agrees on all of them
+ * from about 5243 to 8192, SPX 6900 to 7500 included. The cone is built from
+ * marks of at most 4 decimals, so `toFixed(6)` first recovers the exact
+ * decimal that float arithmetic blurred (7265 + 50.65 is 7315.650000000001),
+ * and the rounding to 2 is then done on that text. No negative zero. Throws a
+ * RangeError for a value that is not finite or is {@link FIXED2_LIMIT} or
+ * more.
  */
 export function fixed2Text(n: number): string {
   if (!Number.isFinite(n) || Math.abs(n) >= FIXED2_LIMIT) {
