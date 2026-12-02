@@ -12,14 +12,18 @@
  *
  * Permission/prohibition framework for directional execution:
  *   LONG safe when:    no near-spot +γ wall above (no mechanical cap),
- *                      OR cone has been breached upward (vol extension)
+ *                      OR cone has been breached upward
  *   LONG avoid when:   +γ ceiling sits within ~15 pts above spot
  *   SHORT safe when:   −γ acceleration zone below spot (fuels selling)
  *   SHORT avoid when:  +γ floor sits within ~15 pts below spot
  *
  * Cone-breach overrides:
- *   UPPER breach → chase the breakout, do NOT fade
+ *   UPPER breach → the cone-breach-up plan: long-only, the next +γ ceiling
+ *                  as the target
  *   LOWER breach → mirror
+ * The plan's text states the breach and the next +γ level. It claims nothing
+ * about what price does next: "breaches extend, don't fade" was untested, and
+ * on the full-width cone at least 46% of breach days closed back inside it.
  *
  * All numeric thresholds below are deliberately loose — this is a
  * directional read, not a precise signal. The panel renders the verdict
@@ -55,7 +59,7 @@ export type Verdict = 'safe' | 'conditional' | 'avoid';
 
 export interface DirectionalPlan {
   verdict: Verdict;
-  /** Short tag, e.g. "chase the breakout" or "fights +γ ceiling". */
+  /** Short tag, e.g. "cone breached" or "fights +γ ceiling". */
   reason: string;
   /** Specific price level whose break confirms the trade, when known. */
   trigger: number | null;
@@ -283,23 +287,21 @@ function tradePlanForUpperBreach(args: {
   // cone unknown). Stops on a chase trade go a few pts inside that.
   const reclaimBound = cone?.coneUpper ?? spot - 2;
   const ceilingClause = ceiling != null ? ` at ${ceiling.strike}` : '';
-  const summary = `Cone upper bound breached — vol-extension regime. UW empirical: breakouts beyond the 0DTE straddle cone tend to extend, not fade. Chase the move; the next mechanical cap is the +γ ceiling${ceilingClause}.`;
+  const summary = `Cone upper bound breached — price closed beyond the straddle breakeven. The next mechanical cap is the +γ ceiling${ceilingClause}.`;
   return {
     regime: 'cone-breach-up',
     bias: 'long-only',
     summary,
     long: {
       verdict: 'safe',
-      reason:
-        'cone breached — vol-extension setup, MM hedging fuels continuation',
+      reason: 'cone breached — price closed above the straddle breakeven',
       trigger: spot,
       stop: reclaimBound - 2,
       target: ceiling?.strike ?? null,
     },
     short: {
       verdict: 'avoid',
-      reason:
-        'fading a confirmed cone breach is the highest-loss-rate trade per the skill — short-vol sellers will buy back hedges and extend the move further',
+      reason: 'short against a close above the straddle breakeven',
       trigger: null,
       stop: null,
       target: null,
@@ -322,16 +324,14 @@ function tradePlanForLowerBreach(args: {
     summary: buildLowerBreachSummary(floor),
     long: {
       verdict: 'avoid',
-      reason:
-        'fading a downside cone breach fights both vol expansion and the procyclical −γ hedge below spot',
+      reason: 'long against a close below the straddle breakeven',
       trigger: null,
       stop: null,
       target: null,
     },
     short: {
       verdict: 'safe',
-      reason:
-        'cone breached — vol-extension setup, MM hedging accelerates the move',
+      reason: 'cone breached — price closed below the straddle breakeven',
       trigger: spot,
       stop: reclaimBound + 2,
       target: floor?.strike ?? null,
@@ -344,7 +344,7 @@ function buildLowerBreachSummary(
   floor: PeriscopeView['gamma']['floor'],
 ): string {
   const floorClause = floor != null ? ` at ${floor.strike}` : '';
-  return `Cone lower bound breached — downside vol-extension regime. The next mechanical floor is the +γ floor${floorClause}; expect MM put-side hedging to amplify the move there.`;
+  return `Cone lower bound breached — price closed beyond the straddle breakeven. The next mechanical floor is the +γ floor${floorClause}.`;
 }
 
 function pickMagnet(view: PeriscopeView): number | null {

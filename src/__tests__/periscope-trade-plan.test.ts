@@ -77,7 +77,47 @@ describe('computeTradePlan', () => {
     expect(plan.long.verdict).toBe('safe');
     expect(plan.long.target).toBe(7420);
     expect(plan.short.verdict).toBe('avoid');
-    expect(plan.summary).toMatch(/Cone upper bound breached/);
+    // The plan states the breach and the next +γ level. It does not say
+    // breaches extend or that fading one loses: that was untested, and on the
+    // full-width cone at least 46% of breach days closed back inside it.
+    expect(plan.summary).toBe(
+      'Cone upper bound breached — price closed beyond the straddle breakeven. The next mechanical cap is the +γ ceiling at 7420.',
+    );
+    expect(plan.long.reason).toBe(
+      'cone breached — price closed above the straddle breakeven',
+    );
+    expect(plan.short.reason).toBe(
+      'short against a close above the straddle breakeven',
+    );
+    expect(JSON.stringify(plan)).not.toMatch(
+      /fade|chase|extend|vol-extension|amplify|continuation|accelerat/i,
+    );
+  });
+
+  it('names no +γ ceiling in an upper-breach summary when there is none', () => {
+    const view = makeView({
+      spot: 7390,
+      gamma: { ceiling: null, floor: null, accelTop: [], topByAbsNear: [] },
+      cone: {
+        coneUpper: 7388,
+        coneLower: 7360,
+        coneWidth: 28,
+        asymmetryPts: 0,
+        spotAtCalc: 7374,
+      },
+      breaches: [
+        {
+          direction: 'upper',
+          breachTime: '2026-05-08T14:00:00Z',
+          spotAtBreach: 7389,
+          ptsPastBound: 1,
+        },
+      ],
+    });
+
+    expect(computeTradePlan(view).summary).toBe(
+      'Cone upper bound breached — price closed beyond the straddle breakeven. The next mechanical cap is the +γ ceiling.',
+    );
   });
 
   it('reads a clean drift-and-cap setup: +γ ceiling far above, charm positive', () => {
@@ -169,6 +209,18 @@ describe('computeTradePlan', () => {
     expect(plan.short.verdict).toBe('safe');
     expect(plan.short.target).toBe(7000);
     expect(plan.long.verdict).toBe('avoid');
+    expect(plan.summary).toBe(
+      'Cone lower bound breached — price closed beyond the straddle breakeven. The next mechanical floor is the +γ floor at 7000.',
+    );
+    expect(plan.short.reason).toBe(
+      'cone breached — price closed below the straddle breakeven',
+    );
+    expect(plan.long.reason).toBe(
+      'long against a close below the straddle breakeven',
+    );
+    expect(JSON.stringify(plan)).not.toMatch(
+      /fade|chase|extend|vol-extension|amplify|continuation|accelerat/i,
+    );
   });
 
   it('handles no-data: no walls + no cone', () => {

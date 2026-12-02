@@ -986,6 +986,7 @@ describe('buildAnalysisContext', () => {
     expect(block).toContain('not validated here');
     expect(block).not.toMatch(UW_USAGE);
     expect(block).not.toMatch(PERISCOPE_TITLE);
+    expect(block).not.toMatch(/do not fade|vol-extension/i);
     expect(block).not.toMatch(/act as a wall|Rule 1\b/);
     expect(block).not.toMatch(
       /MM-attributed|structured equivalent|Market Maker Exposures Table|negated/,
@@ -1008,6 +1009,13 @@ describe('buildAnalysisContext', () => {
     expect(block).toContain(
       'Use this for the UW Periscope structural read: +γ floor / ceiling near spot frame stops and targets, charm tally signs the EoD /ES drift',
     );
+    // A breach is stated as a fact, with no advice about what price does next:
+    // the claim that breaches extend was untested, and on the full-width cone
+    // at least 46% of breach days closed back inside it.
+    expect(block).toContain(
+      'sign flips mark regime changes, and a cone breach means price closed beyond the straddle breakeven. Quote magnitudes directly',
+    );
+    expect(block).not.toMatch(/do not fade|vol-extension/i);
     expect(block).not.toContain('periscope skill');
     expect(block).not.toContain('CONTEXT ONLY');
     vi.unstubAllGlobals();
