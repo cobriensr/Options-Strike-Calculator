@@ -1,10 +1,20 @@
 /**
  * GET /api/cron/check-cone-breach
  *
- * Every minute during RTH, compares the latest SPX 1-min close against
- * today's `cone_levels` row and records the FIRST breach per direction
- * per session into `cone_breach_events`. Cron repeats are idempotent
- * via UNIQUE (date, direction) — re-runs after a breach are no-ops.
+ * Every minute during RTH, reads today's SPX 1-min bars, applies
+ * `firstConeBreaches` (api/_lib/cone-math.ts) against today's
+ * `cone_levels` row and records the FIRST breach per direction per session
+ * into `cone_breach_events`. Cron repeats are idempotent via
+ * UNIQUE (date, direction) — re-runs after a breach are no-ops.
+ *
+ * The rule, not the SQL, decides what counts: only regular-session bars
+ * (`market_time = 'r'`) that closed after the cone's `calc_time`, in time
+ * order. The cron reads every bar for the day, so a candle cron that caught
+ * up several minutes in one batch still records the first breach rather than
+ * judging only the newest bar, and the history rebuild, which applies the
+ * same rule to stored bars, agrees with live by construction. `breach_time`
+ * is the breaching bar's CLOSE time (its `timestamp`, the bar start, plus
+ * 60 s): the moment the close was known.
  *
  * Per UW: SPX exceeding the 0DTE straddle breakeven cone tends to
  * EXTEND, not fade — short-vol sellers facing convex losses re-hedge
@@ -24,12 +34,14 @@
  *     cron's market gate opens at 09:25 ET, so for the first few minutes
  *     it correctly does nothing).
  *
- * Errors: an unparseable cone bound or SPX close returns `error` (a red
- * check-in) and sends a fingerprinted Sentry warning, since the wrapper
- * captures only thrown errors.
+ * Errors: an unparseable cone bound, cone calc time or SPX close returns
+ * `error` (a red check-in) and sends a fingerprinted Sentry warning, since
+ * the wrapper captures only thrown errors.
  *
  * Spec: docs/superpowers/specs/periscope-html-ingestion-2026-05-07.md
- *       (Phase 1 — cone breach detection)
+ *       (Phase 1 — cone breach detection) and
+ *       docs/superpowers/specs/2026-11-28-cone-width-fix-design.md
+ *       (Phase 1c — the shared breach rule)
  */
 
 import { getDb, withDbRetry } from '../_lib/db.js';
@@ -37,6 +49,7 @@ import {
   withCronInstrumentation,
   type CronResult,
 } from '../_lib/cron-instrumentation.js';
+import { firstConeBreaches, type ConeBar } from '../_lib/cone-math.js';
 import { Sentry } from '../_lib/sentry.js';
 
 const JOB = 'check-cone-breach';
@@ -44,11 +57,13 @@ const JOB = 'check-cone-breach';
 interface ConeRow {
   cone_upper: string | number;
   cone_lower: string | number;
+  calc_time: string | Date;
 }
 
-interface SpotRow {
+interface BarRow {
   close: string | number;
   timestamp: string | Date;
+  market_time: string;
 }
 
 function num(v: string | number | null | undefined): number | null {
@@ -65,7 +80,7 @@ export default withCronInstrumentation(
 
     const coneRows = (await withDbRetry(
       () => sql`
-        SELECT cone_upper, cone_lower
+        SELECT cone_upper, cone_lower, calc_time
         FROM cone_levels
         WHERE date = ${today}
         LIMIT 1
@@ -85,7 +100,15 @@ export default withCronInstrumentation(
 
     const coneUpper = num(coneRows[0]!.cone_upper);
     const coneLower = num(coneRows[0]!.cone_lower);
-    if (coneUpper == null || coneLower == null) {
+    // calc_time is NOT NULL TIMESTAMPTZ, so this only fails on a driver or
+    // schema surprise; without it the rule can't tell a bar from before the
+    // cone from one after it, so it must not run.
+    const calcTime = new Date(coneRows[0]!.calc_time);
+    if (
+      coneUpper == null ||
+      coneLower == null ||
+      Number.isNaN(calcTime.getTime())
+    ) {
       logger.warn({ today }, 'check-cone-breach: cone bounds unparseable');
       // The wrapper answers a returned `error` with a red check-in only; this
       // is the Sentry event. One fingerprint: the bad row stays all day and
@@ -98,6 +121,7 @@ export default withCronInstrumentation(
           today,
           coneUpper: coneRows[0]!.cone_upper,
           coneLower: coneRows[0]!.cone_lower,
+          calcTime: coneRows[0]!.calc_time,
         },
       });
       return {
@@ -106,20 +130,23 @@ export default withCronInstrumentation(
       };
     }
 
-    const spotRows = (await withDbRetry(
+    // Every SPX bar stored for today, oldest first. The SQL leaves the
+    // boundary to firstConeBreaches (regular session, after calc_time), so
+    // the rule has one definition and one test. A trading day holds at most
+    // about a thousand rows here, so this stays one small read per minute.
+    const barRows = (await withDbRetry(
       () => sql`
-        SELECT close, timestamp
+        SELECT close, timestamp, market_time
         FROM index_candles_1m
         WHERE symbol = 'SPX'
           AND date = ${today}
-        ORDER BY timestamp DESC
-        LIMIT 1
+        ORDER BY timestamp ASC
       `,
       2,
       10_000,
-    )) as SpotRow[];
+    )) as BarRow[];
 
-    if (spotRows.length === 0) {
+    if (barRows.length === 0) {
       // No SPX bar yet for today — too early in the session, or the SPX
       // candle cron hasn't filled this minute yet. Silent skip; the next
       // tick will retry.
@@ -129,56 +156,38 @@ export default withCronInstrumentation(
       };
     }
 
-    const spot = num(spotRows[0]!.close);
-    if (spot == null) {
-      logger.warn({ today }, 'check-cone-breach: SPX close unparseable');
-      Sentry.captureMessage(`${JOB}: SPX close unparseable`, {
-        level: 'warning',
-        fingerprint: [JOB, 'spx-close-unparseable'],
-        tags: { 'cron.anomaly': 'spx-close-unparseable' },
-        extra: {
-          today,
-          close: spotRows[0]!.close,
-          timestamp: spotRows[0]!.timestamp,
-        },
+    const bars: ConeBar[] = [];
+    for (const row of barRows) {
+      const close = num(row.close);
+      if (close == null) {
+        logger.warn({ today }, 'check-cone-breach: SPX close unparseable');
+        Sentry.captureMessage(`${JOB}: SPX close unparseable`, {
+          level: 'warning',
+          fingerprint: [JOB, 'spx-close-unparseable'],
+          tags: { 'cron.anomaly': 'spx-close-unparseable' },
+          extra: { today, close: row.close, timestamp: row.timestamp },
+        });
+        return {
+          status: 'error',
+          metadata: { reason: 'spx_close_unparseable' },
+        };
+      }
+      bars.push({
+        timestamp: new Date(row.timestamp),
+        market_time: row.market_time,
+        close,
       });
-      return {
-        status: 'error',
-        metadata: { reason: 'spx_close_unparseable' },
-      };
     }
 
-    const breachTs =
-      spotRows[0]!.timestamp instanceof Date
-        ? spotRows[0]!.timestamp.toISOString()
-        : new Date(spotRows[0]!.timestamp).toISOString();
-
-    const round2 = (n: number): number => Math.round(n * 100) / 100;
-
-    // Resolve which side (if any) breached. Single INSERT path keeps the
-    // direction as an interpolated value, which both keeps the SQL DRY
-    // and lets tests verify the chosen direction from the call args.
-    let breach: {
-      direction: 'upper' | 'lower';
-      bound: number;
-      pts: number;
-    } | null = null;
-    if (spot > coneUpper) {
-      breach = {
-        direction: 'upper',
-        bound: round2(coneUpper),
-        pts: round2(spot - coneUpper),
-      };
-    } else if (spot < coneLower) {
-      breach = {
-        direction: 'lower',
-        bound: round2(coneLower),
-        pts: round2(coneLower - spot),
-      };
-    }
-
-    let recorded = false;
-    if (breach != null) {
+    // At most two events, one per side. The single-row INSERT keeps the
+    // direction an interpolated value, so tests can read it from the call
+    // args, and ON CONFLICT keeps the first row if a side already breached.
+    const breaches = firstConeBreaches(bars, calcTime, {
+      upper: coneUpper,
+      lower: coneLower,
+    });
+    let recorded = 0;
+    for (const breach of breaches) {
       const inserted = (await withDbRetry(
         () => sql`
           INSERT INTO cone_breach_events (
@@ -186,8 +195,8 @@ export default withCronInstrumentation(
             spot_at_breach, cone_bound_at_breach, pts_past_bound
           )
           VALUES (
-            ${today}, ${breach.direction}, ${breachTs},
-            ${round2(spot)}, ${breach.bound}, ${breach.pts}
+            ${today}, ${breach.side}, ${breach.breachTime.toISOString()},
+            ${breach.spot}, ${breach.bound}, ${breach.ptsPast}
           )
           ON CONFLICT (date, direction) DO NOTHING
           RETURNING id
@@ -196,14 +205,15 @@ export default withCronInstrumentation(
         10_000,
       )) as Array<{ id: number }>;
       if (inserted.length > 0) {
-        recorded = true;
+        recorded += 1;
         logger.info(
           {
             today,
-            direction: breach.direction,
-            spot: round2(spot),
+            direction: breach.side,
+            breachTime: breach.breachTime.toISOString(),
+            spot: breach.spot,
             bound: breach.bound,
-            ptsPast: breach.pts,
+            ptsPast: breach.ptsPast,
           },
           'check-cone-breach: first breach recorded',
         );
@@ -214,12 +224,11 @@ export default withCronInstrumentation(
       status: 'success',
       metadata: {
         date: today,
-        spot: round2(spot),
-        coneUpper: round2(coneUpper),
-        coneLower: round2(coneLower),
-        direction: breach?.direction ?? null,
+        coneUpper,
+        coneLower,
+        bars: bars.length,
+        breaches: breaches.length,
         recorded,
-        insideCone: breach == null,
       },
     };
   },
