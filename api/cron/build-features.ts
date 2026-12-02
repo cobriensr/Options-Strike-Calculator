@@ -572,7 +572,8 @@ async function buildFeaturesForDate(dateStr: string): Promise<BuiltDate> {
   await engineerGexFeatures(sql, dateStr, features);
 
   // 6-9. Phase 2: prev day, realized vol, events, max pain, dark pool, options
-  const { dpReadOk } = await engineerPhase2Features(sql, dateStr, features);
+  const { dpReadOk, morningReadOk: phase2MorningReadOk } =
+    await engineerPhase2Features(sql, dateStr, features);
   // The same test the dark-pool step applies before it reads the open.
   const dp = await darkPoolWrite(
     sql,
@@ -582,7 +583,7 @@ async function buildFeaturesForDate(dateStr: string): Promise<BuiltDate> {
   );
 
   // 10. Monitor features: IV dynamics + flow ratio dynamics
-  const { morningReadOk } = await engineerMonitorFeatures(
+  const { morningReadOk: monitorMorningReadOk } = await engineerMonitorFeatures(
     sql,
     dateStr,
     features,
@@ -607,7 +608,14 @@ async function buildFeaturesForDate(dateStr: string): Promise<BuiltDate> {
   features.feature_completeness =
     noPick == null ? computeCompleteness(features) : 0;
 
-  return { features, noPick, dp, morningReadOk };
+  return {
+    features,
+    noPick,
+    dp,
+    // A failed read in any group makes the date partial, so every group's flag
+    // is in this one.
+    morningReadOk: phase2MorningReadOk && monitorMorningReadOk,
+  };
 }
 
 // Wrapped main cron.

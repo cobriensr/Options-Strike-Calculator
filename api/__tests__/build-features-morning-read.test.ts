@@ -7,8 +7,9 @@
  * the run is `partial`, never `success`. The engineers' own handling of the
  * reject (nothing set, a Sentry event) is tested with each of them.
  *
- * The monitor's flow_ratio_monitor read is the one that can fail here; each
- * group added to the build gets its own case below.
+ * Each group added to the build gets its own case below: the monitor's
+ * flow_ratio_monitor read, the realized-vol settlements read and the previous
+ * day's vol_realized read.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -50,17 +51,33 @@ const OTHER_DATE = '2026-03-23';
  * enough to write its row), except:
  *  - `flowDates` is the flow_data date list a backfill reads;
  *  - the flow_ratio_monitor read of each date in `ratioFailures` rejects;
+ *  - the settlements read of each date in `settlementFailures` rejects;
+ *  - the previous-day vol_realized read of each date in `ivRankFailures`
+ *    rejects (the day's own vol_realized read, `date = D`, still works);
  *  - the training_features INSERT rejects with `insertFailure`.
  */
 function mockRun({
   flowDates = [],
   ratioFailures = {},
+  settlementFailures = {},
+  ivRankFailures = {},
   insertFailure,
 }: {
   flowDates?: string[];
   ratioFailures?: Record<string, Error>;
+  settlementFailures?: Record<string, Error>;
+  ivRankFailures?: Record<string, Error>;
   insertFailure?: Error;
 } = {}) {
+  /** The failure queued for the date this query is bound to, if any. */
+  const failureFor = (
+    failures: Record<string, Error>,
+    values: unknown[],
+  ): Error | undefined =>
+    values
+      .map((v) => (typeof v === 'string' ? failures[v] : undefined))
+      .find((err) => err !== undefined);
+
   mockSql.mockImplementation(
     (strings: TemplateStringsArray, ...values: unknown[]) => {
       const text = strings.join(' ');
@@ -68,9 +85,15 @@ function mockRun({
         return Promise.resolve(flowDates.map((date) => ({ date })));
       }
       if (text.includes('FROM flow_ratio_monitor')) {
-        const failure = values
-          .map((v) => (typeof v === 'string' ? ratioFailures[v] : undefined))
-          .find((err) => err !== undefined);
+        const failure = failureFor(ratioFailures, values);
+        if (failure) return Promise.reject(failure);
+      }
+      if (text.includes('settlement IS NOT NULL')) {
+        const failure = failureFor(settlementFailures, values);
+        if (failure) return Promise.reject(failure);
+      }
+      if (text.includes('FROM vol_realized') && text.includes('WHERE date <')) {
+        const failure = failureFor(ivRankFailures, values);
         if (failure) return Promise.reject(failure);
       }
       if (insertFailure && text.includes('INSERT INTO training_features')) {
@@ -178,6 +201,89 @@ describe('build-features: a failed 10:00 CT read', () => {
       morningReadFailed: [DATE],
     });
     expect(featureUpserts()).toHaveLength(2);
+  });
+
+  it('is partial, not success, when the realized-vol settlements read fails, and still writes the date', async () => {
+    const failure = new Error('outcomes read failed');
+    mockRun({ settlementFailures: { [DATE]: failure } });
+
+    const res = await run({ date: DATE });
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      featuresBuilt: 1,
+      errors: 0,
+      morningReadFailed: [DATE],
+    });
+    expect(featureUpserts()).toHaveLength(1);
+    expect(mockCaptureException).toHaveBeenCalledTimes(1);
+    expect(mockCaptureException).toHaveBeenCalledWith(
+      failure,
+      expect.objectContaining({
+        fingerprint: ['build-features-10ct-read', 'realized_vol'],
+      }),
+    );
+  });
+
+  it('is partial, not success, when the previous-day vol_realized read fails, and still writes the date', async () => {
+    const failure = new Error('vol_realized read failed');
+    mockRun({ ivRankFailures: { [DATE]: failure } });
+
+    const res = await run({ date: DATE });
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      featuresBuilt: 1,
+      errors: 0,
+      morningReadFailed: [DATE],
+    });
+    expect(featureUpserts()).toHaveLength(1);
+    expect(mockCaptureException).toHaveBeenCalledTimes(1);
+    expect(mockCaptureException).toHaveBeenCalledWith(
+      failure,
+      expect.objectContaining({
+        fingerprint: ['build-features-10ct-read', 'vol_realized'],
+      }),
+    );
+  });
+
+  it('names only the date whose settlements read failed, over several dates', async () => {
+    mockRun({
+      flowDates: [OTHER_DATE, DATE],
+      settlementFailures: { [OTHER_DATE]: new Error('outcomes read failed') },
+    });
+
+    const res = await run({ backfill: 'true' });
+
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      dates: 2,
+      featuresBuilt: 2,
+      errors: 0,
+      morningReadFailed: [OTHER_DATE],
+    });
+  });
+
+  it('lists a date once when two groups fail on it, and reports each group to Sentry', async () => {
+    mockRun({
+      ratioFailures: { [DATE]: new Error('flow_ratio_monitor read failed') },
+      settlementFailures: { [DATE]: new Error('outcomes read failed') },
+      ivRankFailures: { [DATE]: new Error('vol_realized read failed') },
+    });
+
+    const res = await run({ date: DATE });
+
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      featuresBuilt: 1,
+      morningReadFailed: [DATE],
+    });
+    const groups = mockCaptureException.mock.calls
+      .map((call) => (call[1] as { fingerprint: string[] }).fingerprint[1])
+      .sort();
+    expect(groups).toEqual(['pcr', 'realized_vol', 'vol_realized']);
   });
 
   it('does not lift an error to partial: a failed read, then a failed write, is error', async () => {
