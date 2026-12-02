@@ -8,8 +8,11 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends gcc libc-dev libpq-dev && \
     rm -rf /var/lib/apt/lists/*
 
+# requirements.txt is compiled from requirements.in and pins every package, so
+# install exactly that file: --no-deps resolves nothing, and `pip check` in the
+# final stage fails the build if the file is missing a dependency.
 COPY requirements.txt ./
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+RUN pip install --no-cache-dir --no-deps --prefix=/install -r requirements.txt
 
 FROM python:3.12-slim
 
@@ -24,6 +27,7 @@ RUN addgroup --system --gid 1001 sidecar && \
 WORKDIR /app
 
 COPY --from=builder /install /usr/local
+RUN python -m pip check
 COPY --chown=sidecar:sidecar src/ ./src/
 
 ENV PYTHONUNBUFFERED=1
