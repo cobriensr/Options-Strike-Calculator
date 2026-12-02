@@ -22,6 +22,7 @@ import {
   withCronCheckin,
 } from '../_lib/cron-instrumentation.js';
 import Anthropic from '@anthropic-ai/sdk';
+import { ANTHROPIC_CLIENT_DEFAULTS } from '../_lib/anthropic-call.js';
 import { getDb, withDbRetry } from '../_lib/db.js';
 import { Sentry } from '../_lib/sentry.js';
 import {
@@ -205,6 +206,7 @@ export default withCronCheckin('curate-lessons', async (req, res) => {
 
     // Initialize Anthropic client
     const anthropic = new Anthropic({
+      ...ANTHROPIC_CLIENT_DEFAULTS,
       apiKey: process.env.ANTHROPIC_API_KEY,
     });
 

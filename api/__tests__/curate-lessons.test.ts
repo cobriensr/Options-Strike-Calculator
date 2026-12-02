@@ -38,8 +38,12 @@ vi.mock('../_lib/logger.js', () => ({
 
 const mockCreate = vi.fn();
 const mockStream = vi.fn();
+const mockAnthropicCtor = vi.fn();
 vi.mock('@anthropic-ai/sdk', () => {
   class MockAnthropic {
+    constructor(opts?: unknown) {
+      mockAnthropicCtor(opts);
+    }
     messages = {
       create: mockCreate,
       stream: mockStream,
@@ -69,6 +73,7 @@ vi.mock('../_lib/axiom.js', () => ({
 // ============================================================
 
 import handler from '../cron/curate-lessons.js';
+import { ANTHROPIC_CLIENT_DEFAULTS } from '../_lib/anthropic-call.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import { upsertReport, updateReport } from '../_lib/lessons.js';
 import { generateEmbedding, findSimilarLessons } from '../_lib/embeddings.js';
@@ -269,6 +274,31 @@ describe('GET /api/cron/curate-lessons', () => {
     expect(getCompleteEvent(res)).toEqual(
       expect.objectContaining({ reviewsProcessed: 1, lessonsAdded: 1 }),
     );
+  });
+
+  // ── Anthropic client options ───────────────────────────────
+
+  it('builds its Anthropic client with ANTHROPIC_CLIENT_DEFAULTS and the API key', async () => {
+    let callCount = 0;
+    mockSql.mockImplementation(async () => {
+      callCount++;
+      if (callCount === 1) return [{ count: 5 }]; // active count
+      if (callCount === 2) return [makeReview()]; // reviews query
+      if (callCount === 3) return [{ id: 10 }]; // snapshot
+      if (callCount === 4) return [{ id: 42 }]; // nextval
+      return [];
+    });
+    mockStreamResponse(makeCurationResponse(makeAddDecision()));
+
+    const res = mockResponse();
+    await handler(makeAuthedRequest(), res);
+
+    expect(res._status).toBe(200);
+    expect(mockAnthropicCtor).toHaveBeenCalledOnce();
+    expect(mockAnthropicCtor.mock.calls[0]![0]).toMatchObject({
+      ...ANTHROPIC_CLIENT_DEFAULTS,
+      apiKey: 'test-key',
+    });
   });
 
   // ── Full processing — ADD action ───────────────────────────
