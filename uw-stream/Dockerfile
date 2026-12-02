@@ -2,8 +2,8 @@ FROM python:3.12-slim AS builder
 
 WORKDIR /app
 
-# asyncpg + aiohttp wheels are pure-Python on Linux, so no system build
-# deps needed beyond what python:3.12-slim ships with.
+# asyncpg and aiohttp ship compiled manylinux wheels, so pip builds nothing
+# and needs no build tools beyond what python:3.12-slim ships with.
 # requirements.txt is compiled from requirements.in and pins every package, so
 # install exactly that file: --no-deps resolves nothing, and `pip check` in the
 # final stage fails the build if the file is missing a dependency.

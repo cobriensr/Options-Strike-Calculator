@@ -147,7 +147,7 @@ def _connection() -> duckdb.DuckDBPyConnection:
         #
         # Validating the TZ name requires the `pytz` package in DuckDB's
         # native path, which is why it is an explicit sidecar dep —
-        # see `sidecar/requirements.txt`. There is a TZ-boundary
+        # see `sidecar/requirements.in`. There is a TZ-boundary
         # regression test at `tests/test_archive_query.py` that runs
         # under `TZ=America/Chicago` and would fail loudly if this SET
         # is ever removed.

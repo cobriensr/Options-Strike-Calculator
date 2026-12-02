@@ -354,4 +354,4 @@ The daily research refresh lives in the repo-root `Makefile`: `make nightly` (EO
 ml/.venv/bin/pip install -r ml/requirements.txt   # Windows: ml/.venv/Scripts/pip install -r ml/requirements.txt
 ```
 
-Includes the test and lint tools (pytest, pytest-cov, hypothesis, ruff) and `shap`. `scikit-learn` is pinned to the same version as `sidecar/requirements.txt`, because the Take-It bundles pickle sklearn objects: bump both together and re-export.
+Includes the test and lint tools (pytest, pytest-cov, hypothesis, ruff) and `shap`. `scikit-learn` is pinned to the same version as `sidecar/requirements.in`, because the Take-It bundles pickle sklearn objects. Dependabot ignores it in both folders, so bump both by hand together: edit both pins, re-run the compile command in `sidecar/requirements.txt`'s header, and re-export.
