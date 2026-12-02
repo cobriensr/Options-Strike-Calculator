@@ -652,37 +652,93 @@ describe('compute-cone handler', () => {
     expect(Sentry.captureMessage).toHaveBeenCalledOnce();
   });
 
-  it('does not INSERT when underlying.last is invalid', async () => {
-    vi.mocked(schwabFetch).mockResolvedValueOnce({
-      ok: true,
-      data: {
-        symbol: '$SPX',
-        status: 'SUCCESS',
-        underlying: { symbol: '$SPX', last: 0, close: 0 },
-        callExpDateMap: {},
-        putExpDateMap: {},
-      },
-    });
+  // A trading day with no cone must not look green (R4): the wrapper answers a
+  // returned `error` with a red check-in only, so each of these is also the
+  // run's one Sentry event.
 
-    const res = mockResponse();
-    await handler(authedReq(), res);
+  it.each([
+    ['zero', 0],
+    ['negative', -5],
+    ['NaN', Number.NaN],
+  ])(
+    'writes no row, returns error and warns Sentry when underlying.last is %s',
+    async (_label, last) => {
+      vi.mocked(schwabFetch).mockResolvedValueOnce({
+        ok: true,
+        data: {
+          symbol: '$SPX',
+          status: 'SUCCESS',
+          underlying: { symbol: '$SPX', last, close: 0 },
+          callExpDateMap: {},
+          putExpDateMap: {},
+        },
+      });
 
-    expect(mockSql).not.toHaveBeenCalled();
-  });
+      const res = mockResponse();
+      await handler(authedReq(), res);
 
-  it('does not INSERT when ATM contracts are missing', async () => {
-    vi.mocked(schwabFetch).mockResolvedValueOnce({
-      ok: true,
-      data: makeChain({
+      expect(res._json).toMatchObject({
+        job: 'compute-cone',
+        status: 'error',
+        reason: 'invalid_spot',
+      });
+      expect(mockSql).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'compute-cone: invalid underlying.last, no cone written',
+        expect.objectContaining({
+          level: 'warning',
+          fingerprint: ['compute-cone', 'invalid-spot'],
+          tags: { 'cron.anomaly': 'invalid-spot' },
+          extra: { today: TODAY, spot: last },
+        }),
+      );
+    },
+  );
+
+  it.each([
+    [
+      'the chain has no ATM strikes',
+      () => makeChain({ spot: 5800, callStrikes: [], putStrikes: [] }),
+    ],
+    [
+      "the chain has no expiry for today's date",
+      () =>
+        makeChain({
+          spot: 5800,
+          callStrikes: [[5800, 10]],
+          putStrikes: [[5800, 10]],
+          expiry: '2026-05-09',
+        }),
+    ],
+  ])(
+    'writes no row, returns error and warns Sentry when %s',
+    async (_label, build) => {
+      vi.mocked(schwabFetch).mockResolvedValueOnce({
+        ok: true,
+        data: build(),
+      });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(res._json).toMatchObject({
+        job: 'compute-cone',
+        status: 'error',
+        reason: 'atm_extraction_failed',
         spot: 5800,
-        callStrikes: [], // empty chain
-        putStrikes: [],
-      }),
-    });
-
-    const res = mockResponse();
-    await handler(authedReq(), res);
-
-    expect(mockSql).not.toHaveBeenCalled();
-  });
+      });
+      expect(mockSql).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'compute-cone: could not extract ATM call+put marks, no cone written',
+        expect.objectContaining({
+          level: 'warning',
+          fingerprint: ['compute-cone', 'atm-extraction-failed'],
+          tags: { 'cron.anomaly': 'atm-extraction-failed' },
+          extra: { today: TODAY, spot: 5800 },
+        }),
+      );
+    },
+  );
 });

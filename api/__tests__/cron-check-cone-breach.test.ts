@@ -453,16 +453,32 @@ describe('check-cone-breach handler', () => {
 
     expect(res._json).toMatchObject({
       status: 'error',
-      reason: 'cone_bounds_unparseable',
+      reason: 'calc_time_unparseable',
     });
     expect(mockSql).toHaveBeenCalledTimes(1);
     expect(Sentry.captureMessage).toHaveBeenCalledOnce();
     expect(Sentry.captureMessage).toHaveBeenCalledWith(
-      'check-cone-breach: cone bounds unparseable',
+      'check-cone-breach: cone calc_time unparseable',
       expect.objectContaining({
-        extra: expect.objectContaining({ calcTime: 'garbage' }),
+        level: 'warning',
+        fingerprint: ['check-cone-breach', 'calc-time-unparseable'],
+        tags: { 'cron.anomaly': 'calc-time-unparseable' },
+        extra: { today: TODAY, calcTime: 'garbage' },
       }),
     );
+  });
+
+  it('reports a bad bound as a bound problem even when the calc_time is also bad', async () => {
+    queueConeAndBars({ ...CONE, cone_lower: 'nope', calc_time: 'garbage' }, []);
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(res._json).toMatchObject({
+      status: 'error',
+      reason: 'cone_bounds_unparseable',
+    });
+    expect(Sentry.captureMessage).toHaveBeenCalledOnce();
   });
 
   it('returns error and warns Sentry when a SPX close is unparseable', async () => {

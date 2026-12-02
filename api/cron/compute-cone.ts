@@ -50,10 +50,13 @@
  * NOTHING` so a same-day re-fire (e.g. accidental backfill) is a no-op
  * rather than overwriting the morning's cone with later marks.
  *
- * Errors: a Schwab chain failure other than logged-out, and a parity failure,
- * each return `error` (a red check-in) and send a fingerprinted Sentry
- * warning, since the wrapper captures only thrown errors. The cron fires once
- * a day, so a parity failure leaves that session with no cone and no retry.
+ * Errors: every run that writes no cone for a trading day returns `error` (a
+ * red check-in) and sends a fingerprinted Sentry warning, since the wrapper
+ * captures only thrown errors: a Schwab chain failure other than logged-out,
+ * an invalid `underlying.last`, no ATM call+put for today's expiry, and a
+ * parity failure. Only a logged-out Schwab session is `skipped`, as expected
+ * until a manual re-auth. The cron fires once a day, so each of these leaves
+ * that session with no cone and no retry.
  *
  * Spec: docs/superpowers/specs/periscope-html-ingestion-2026-05-07.md
  *       (Phase 1 — cone auto-compute)
@@ -188,6 +191,25 @@ function extractAtmMarks(
   };
 }
 
+/**
+ * The run's Sentry event when it writes no cone for a trading day. The
+ * wrapper answers a returned `error` with a red check-in only and captures
+ * just thrown errors, so without this the day passes unseen (R4). One
+ * fingerprint per anomaly: the cron fires once a day.
+ */
+function warnNoCone(
+  anomaly: string,
+  message: string,
+  extra: Record<string, unknown>,
+): void {
+  Sentry.captureMessage(`compute-cone: ${message}`, {
+    level: 'warning',
+    fingerprint: ['compute-cone', anomaly],
+    tags: { 'cron.anomaly': anomaly },
+    extra,
+  });
+}
+
 export default withCronInstrumentation(
   'compute-cone',
   async (ctx): Promise<CronResult> => {
@@ -243,8 +265,12 @@ export default withCronInstrumentation(
     const spot = chain.underlying?.last;
     if (!Number.isFinite(spot) || spot <= 0) {
       logger.warn({ today }, 'compute-cone: invalid underlying.last');
+      warnNoCone('invalid-spot', 'invalid underlying.last, no cone written', {
+        today,
+        spot,
+      });
       return {
-        status: 'skipped',
+        status: 'error',
         metadata: { reason: 'invalid_spot' },
       };
     }
@@ -255,8 +281,13 @@ export default withCronInstrumentation(
         { today, spot },
         'compute-cone: could not extract ATM call+put marks',
       );
+      warnNoCone(
+        'atm-extraction-failed',
+        'could not extract ATM call+put marks, no cone written',
+        { today, spot },
+      );
       return {
-        status: 'skipped',
+        status: 'error',
         metadata: { reason: 'atm_extraction_failed', spot },
       };
     }
@@ -279,21 +310,12 @@ export default withCronInstrumentation(
         { today, ...parityValues },
         'compute-cone: chain marks fail put-call parity, no cone written',
       );
-      // The wrapper answers a returned `error` with a red check-in only, so
-      // this is the run's Sentry event. One fingerprint: the cron fires once
-      // a day, and a retry would likely see the same stale marks.
-      Sentry.captureMessage(
-        'compute-cone: chain marks fail put-call parity, no cone written',
-        {
-          level: 'warning',
-          fingerprint: ['compute-cone', 'stale-chain-marks'],
-          tags: { 'cron.anomaly': 'stale-chain-marks' },
-          extra: {
-            today,
-            ...parityValues,
-            maxErrPts: CONE_PARITY_MAX_ERR_PTS,
-          },
-        },
+      // No retry: on both known bad days the stale marks repeated minute
+      // after minute, so a second slot would likely see the same ones.
+      warnNoCone(
+        'stale-chain-marks',
+        'chain marks fail put-call parity, no cone written',
+        { today, ...parityValues, maxErrPts: CONE_PARITY_MAX_ERR_PTS },
       );
       return {
         status: 'error',

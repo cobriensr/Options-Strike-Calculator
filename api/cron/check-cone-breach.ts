@@ -100,15 +100,7 @@ export default withCronInstrumentation(
 
     const coneUpper = num(coneRows[0]!.cone_upper);
     const coneLower = num(coneRows[0]!.cone_lower);
-    // calc_time is NOT NULL TIMESTAMPTZ, so this only fails on a driver or
-    // schema surprise; without it the rule can't tell a bar from before the
-    // cone from one after it, so it must not run.
-    const calcTime = new Date(coneRows[0]!.calc_time);
-    if (
-      coneUpper == null ||
-      coneLower == null ||
-      Number.isNaN(calcTime.getTime())
-    ) {
+    if (coneUpper == null || coneLower == null) {
       logger.warn({ today }, 'check-cone-breach: cone bounds unparseable');
       // The wrapper answers a returned `error` with a red check-in only; this
       // is the Sentry event. One fingerprint: the bad row stays all day and
@@ -121,12 +113,29 @@ export default withCronInstrumentation(
           today,
           coneUpper: coneRows[0]!.cone_upper,
           coneLower: coneRows[0]!.cone_lower,
-          calcTime: coneRows[0]!.calc_time,
         },
       });
       return {
         status: 'error',
         metadata: { reason: 'cone_bounds_unparseable' },
+      };
+    }
+
+    // calc_time is NOT NULL TIMESTAMPTZ, so this only fails on a driver or
+    // schema surprise. Without it the rule can't tell a bar from before the
+    // cone from one after it, so the rule must not run.
+    const calcTime = new Date(coneRows[0]!.calc_time);
+    if (Number.isNaN(calcTime.getTime())) {
+      logger.warn({ today }, 'check-cone-breach: cone calc_time unparseable');
+      Sentry.captureMessage(`${JOB}: cone calc_time unparseable`, {
+        level: 'warning',
+        fingerprint: [JOB, 'calc-time-unparseable'],
+        tags: { 'cron.anomaly': 'calc-time-unparseable' },
+        extra: { today, calcTime: coneRows[0]!.calc_time },
+      });
+      return {
+        status: 'error',
+        metadata: { reason: 'calc_time_unparseable' },
       };
     }
 
