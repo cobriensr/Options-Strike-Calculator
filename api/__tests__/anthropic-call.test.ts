@@ -12,7 +12,10 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import Anthropic from '@anthropic-ai/sdk';
-import { runCachedAnthropicCall } from '../_lib/anthropic-call.js';
+import {
+  ANTHROPIC_CLIENT_DEFAULTS,
+  runCachedAnthropicCall,
+} from '../_lib/anthropic-call.js';
 import { metrics } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
 
@@ -548,5 +551,18 @@ describe('runCachedAnthropicCall', () => {
       thinking: false,
     });
     expect(capturedParams()!.thinking).toBeUndefined();
+  });
+});
+
+describe('ANTHROPIC_CLIENT_DEFAULTS', () => {
+  // A header check can't pin this: with no propagator registered (the Sentry
+  // mock here, and most tests) the SDK injects no trace headers either way.
+  // So read the setting the real SDK settled on from a real client instead.
+  it('turns the SDK trace-header injection off and keeps its spans on', () => {
+    const client = new Anthropic({ apiKey: 'k', ...ANTHROPIC_CLIENT_DEFAULTS });
+
+    expect(client.openTelemetry.propagation).toBe(false);
+    expect(client.openTelemetry.traces.enabled).toBe(true);
+    expect(client.openTelemetry.traces.contentMode).toBe('metadata_only');
   });
 });

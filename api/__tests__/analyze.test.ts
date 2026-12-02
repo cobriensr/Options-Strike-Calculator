@@ -113,6 +113,9 @@ vi.mock('@sentry/node', () => mockSentry);
 // The handler uses `anthropic.messages.stream(params).finalMessage()`
 const mockFinalMessage = vi.fn();
 const mockStream = vi.fn().mockReturnValue({ finalMessage: mockFinalMessage });
+// The handler's client is built once, at import. A plain array, unlike a
+// vi.fn(), survives the clearAllMocks/resetAllMocks calls between tests.
+const anthropicCtorOptions = vi.hoisted(() => [] as unknown[]);
 
 vi.mock('@anthropic-ai/sdk', () => {
   class APIError extends Error {
@@ -164,6 +167,9 @@ vi.mock('@anthropic-ai/sdk', () => {
   (globalThis as Record<string, unknown>).__mockCreate = mockCreate;
 
   class MockAnthropic {
+    constructor(opts?: unknown) {
+      anthropicCtorOptions.push(opts);
+    }
     get messages() {
       return { stream: mockStream, create: mockCreate };
     }
@@ -219,6 +225,7 @@ import {
 import { formatNopeForClaude } from '../_lib/db-nope.js';
 import { metrics, Sentry } from '../_lib/sentry.js';
 import { runAnalysisPreCheck } from '../_lib/analyze-precheck.js';
+import { ANTHROPIC_CLIENT_DEFAULTS } from '../_lib/anthropic-call.js';
 
 /** Parse the final NDJSON line from the response chunks (skips keepalive pings). */
 function parseNdjsonResponse(res: {
@@ -413,6 +420,15 @@ describe('POST /api/analyze', () => {
     expect(params.messages[0].content[0].type).toBe('text');
     expect(params.messages[0].content[1].type).toBe('image');
     expect(params.messages[0].content[2].type).toBe('text');
+  });
+
+  it('builds its Anthropic client with ANTHROPIC_CLIENT_DEFAULTS', () => {
+    expect(anthropicCtorOptions).toHaveLength(1);
+    expect(anthropicCtorOptions[0]).toMatchObject({
+      ...ANTHROPIC_CLIENT_DEFAULTS,
+      timeout: 720_000,
+      maxRetries: 3,
+    });
   });
 
   it('handles multiple images', async () => {

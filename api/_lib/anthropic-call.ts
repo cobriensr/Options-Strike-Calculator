@@ -19,10 +19,27 @@
  * Phase 1f of the refactor.
  */
 
-import Anthropic from '@anthropic-ai/sdk';
+import Anthropic, { type ClientOptions } from '@anthropic-ai/sdk';
 import type { MessageParam } from '@anthropic-ai/sdk/resources/messages/messages.js';
 import logger from './logger.js';
 import { Sentry, metrics } from './sentry.js';
+
+/**
+ * Constructor options every Anthropic client in `api/` spreads in:
+ * `new Anthropic({ ...ANTHROPIC_CLIENT_DEFAULTS, ... })`.
+ *
+ * SDK 1.x turns OpenTelemetry on by default. Each call becomes an
+ * `anthropic.messages.*` span (metadata only, no prompt text), and the SDK
+ * also writes trace headers onto the request through the app's global
+ * propagator. Sentry's fetch instrumentation already sends the same headers,
+ * so `propagation: false` (the SDK's documented setting for that case) stops
+ * the second write. The spans stay on, which puts Claude latency inside the
+ * analyze transaction. One constant because four clients need the same
+ * setting.
+ */
+export const ANTHROPIC_CLIENT_DEFAULTS = {
+  openTelemetry: { propagation: false },
+} satisfies Pick<ClientOptions, 'openTelemetry'>;
 
 /**
  * Anthropic system block with optional ephemeral cache control. Re-export

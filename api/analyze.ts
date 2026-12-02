@@ -54,7 +54,10 @@ import {
 } from './_lib/embeddings.js';
 import { runAnalysisPreCheck } from './_lib/analyze-precheck.js';
 import { getETDateStr } from '../src/utils/timezone.js';
-import { runCachedAnthropicCall } from './_lib/anthropic-call.js';
+import {
+  ANTHROPIC_CLIENT_DEFAULTS,
+  runCachedAnthropicCall,
+} from './_lib/anthropic-call.js';
 
 // Allow up to 13 minutes for Opus with adaptive thinking
 export const config = { maxDuration: 780 };
@@ -94,6 +97,7 @@ function withTimeout<T>(
 // Module-level singleton — reads ANTHROPIC_API_KEY from env on first API call.
 // Reused across requests for connection pooling.
 const anthropic = new Anthropic({
+  ...ANTHROPIC_CLIENT_DEFAULTS,
   timeout: 720_000, // 12 minutes — Opus with adaptive thinking can take 5+ min
   maxRetries: 3, // SDK retries with exponential backoff (0.5s → 1s → 2s)
 });
