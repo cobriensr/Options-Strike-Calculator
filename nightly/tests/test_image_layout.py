@@ -23,10 +23,15 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
+from packaging.requirements import Requirement
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = REPO_ROOT / "nightly" / "Dockerfile"
 DOCKERIGNORE = REPO_ROOT / ".dockerignore"
 README = REPO_ROOT / "nightly" / "README.md"
+# requirements.in is the edited file (ranges and caps); requirements.txt is its uv-compiled
+# lock, which the Dockerfile installs with --no-deps.
+REQUIREMENTS_IN = REPO_ROOT / "nightly" / "requirements.in"
 REQUIREMENTS = REPO_ROOT / "nightly" / "requirements.txt"
 
 NIGHTLY_SRC = REPO_ROOT / "nightly" / "src"
@@ -55,8 +60,9 @@ IMAGE_FILES: tuple[str, ...] = (
     "ml/src/takeit_drift_monitor.py",
     "ml/src/score_components.py",
 )
-# What the report scripts need beyond the phase 1 and 2 requirements, pinned as the
-# nightly image installs them (the ml pins; nightly/requirements.txt says why).
+# What the report scripts need beyond the phase 1 and 2 requirements, capped as
+# nightly/requirements.in has them (the ml pins; that file says why). requirements.txt pins
+# each exactly, inside its cap.
 REPORT_REQUIREMENTS: tuple[str, ...] = ("duckdb>=1.5.6,<1.6", "matplotlib>=3.10.8,<3.11")
 # The ml stack the image leaves out. The report scripts never need it, and each costs
 # image size and build time.
@@ -162,10 +168,10 @@ def test_dockerfile_sets_matplotlib_env():
     assert env.get("MPLCONFIGDIR") == "/tmp/matplotlib"
 
 
-def _requirement_lines() -> list[str]:
+def _requirement_lines(path: Path) -> list[str]:
     return [
         line.strip()
-        for line in REQUIREMENTS.read_text(encoding="utf-8").splitlines()
+        for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
 
@@ -178,17 +184,35 @@ def _package_name(requirement: str) -> str:
 
 
 def test_requirements_carry_no_sklearn_stack():
-    names = {_package_name(line) for line in _requirement_lines()}
+    # The lock lists the transitive packages too, so it also catches one a dependency pulls in.
+    for path in (REQUIREMENTS_IN, REQUIREMENTS):
+        names = {_package_name(line) for line in _requirement_lines(path)}
 
-    assert not names & set(ABSENT_PACKAGES), sorted(names & set(ABSENT_PACKAGES))
+        assert not names & set(ABSENT_PACKAGES), (path.name, sorted(names & set(ABSENT_PACKAGES)))
 
 
-def test_requirements_pin_the_report_dependencies():
-    lines = _requirement_lines()
+def test_requirements_cap_the_report_dependencies():
+    lines = _requirement_lines(REQUIREMENTS_IN)
 
-    missing = [pin for pin in REPORT_REQUIREMENTS if pin not in lines]
+    missing = [cap for cap in REPORT_REQUIREMENTS if cap not in lines]
 
-    assert not missing, f"nightly/requirements.txt lacks {missing}"
+    assert not missing, f"nightly/requirements.in lacks {missing}"
+
+
+def test_lock_pins_the_report_dependencies_exactly_inside_their_caps():
+    lock_lines = _requirement_lines(REQUIREMENTS)
+
+    for cap in REPORT_REQUIREMENTS:
+        capped = Requirement(cap)
+        # compile writes `name==version`, plus a `; marker` for a platform-specific package.
+        pins = [
+            Requirement(line) for line in lock_lines if _package_name(line) == _package_name(cap)
+        ]
+
+        assert len(pins) == 1, f"nightly/requirements.txt has {len(pins)} lines for {cap}"
+        specs = list(pins[0].specifier)
+        assert [s.operator for s in specs] == ["=="], f"{pins[0]} is not an exact pin"
+        assert specs[0].version in capped.specifier, f"{pins[0]} is outside {cap}"
 
 
 def test_package_name_normalises_and_ignores_extras_and_markers():

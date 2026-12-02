@@ -13,8 +13,11 @@ FROM python:3.12-slim AS builder
 
 WORKDIR /app
 
+# requirements.txt is compiled from requirements.in and pins every package, so
+# install exactly that file: --no-deps resolves nothing, and `pip check` in the
+# final stage fails the build if the file is missing a dependency.
 COPY nightly/requirements.txt ./
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+RUN pip install --no-cache-dir --no-deps --prefix=/install -r requirements.txt
 
 FROM python:3.12-slim
 
@@ -24,6 +27,7 @@ RUN addgroup --system --gid 1001 nightly && \
 WORKDIR /app
 
 COPY --from=builder /install /usr/local
+RUN python -m pip check
 COPY --chown=nightly:nightly nightly/src/ ./src/
 COPY --chown=nightly:nightly \
     scripts/_tape_reader.py \
