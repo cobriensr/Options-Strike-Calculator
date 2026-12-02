@@ -46,6 +46,8 @@
     "scripts/_lib/options-volume-repair.test.ts",
     "scripts/_lib/options-volume-repair-pglite.test.ts",
     "scripts/_lib/options-volume-repair-cli.test.ts",
+    "scripts/_lib/morning-features-repair.ts",
+    "scripts/_lib/morning-features-repair.test.ts",
     "scripts/repair-cone-levels.ts",
     "scripts/_lib/cone-levels-repair.ts",
     "scripts/_lib/cone-levels-repair.test.ts",

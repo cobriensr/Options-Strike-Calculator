@@ -188,9 +188,10 @@ export function computeStrikeFeatures(
 /**
  * The spot a snapshot's ladder is measured from: the price on its first row,
  * or 0 for no rows or no price (which `computeStrikeFeatures` turns into no
- * ladder).
+ * ladder). The history repair calls it too, to find the ladder values that did
+ * not fit their column.
  */
-function snapshotSpot(strikes: readonly StrikeRow[]): number {
+export function snapshotSpot(strikes: readonly StrikeRow[]): number {
   return strikes.length > 0 ? (num(strikes[0]!.price) ?? 0) : 0;
 }
 
