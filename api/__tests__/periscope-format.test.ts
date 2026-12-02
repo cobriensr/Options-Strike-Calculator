@@ -23,6 +23,7 @@ import {
   formatPeriscopeForClaude,
   fetchLatestPeriscopeSlot,
   buildPeriscopeContextBlock,
+  buildPeriscopeView,
   type PeriscopeSlot,
 } from '../_lib/periscope-format.js';
 
@@ -677,5 +678,93 @@ describe('buildPeriscopeContextBlock', () => {
     expect(out!.source).toBe('scraper');
     expect(out!.text).toMatch(/Straddle cone/);
     expect(out!.text).toMatch(/\+γ ceiling: 7350/);
+  });
+});
+
+describe('buildPeriscopeView: the cone is read as of the slice being replayed', () => {
+  // The cone is computed at about 08:32 CT. A slice replayed from before that
+  // must not be handed it, so the cone read takes the same cutoff as the slot
+  // read and the breach read. `calc_time <= asOf` is SQL, which
+  // cone-levels-pglite.test.ts runs; this pins that the cutoff reaches it.
+  function queueOneSlotNoPriorNoCone() {
+    mockSql
+      .mockResolvedValueOnce([{ captured_at: '2026-05-07T13:40:00Z' }]) // latest slot
+      .mockResolvedValueOnce([
+        { panel: 'gamma', strike: 7300, value: '420.00' },
+      ])
+      .mockResolvedValueOnce([{ captured_at: null }]) // prior slot: none
+      .mockResolvedValueOnce([]) // cone_levels
+      .mockResolvedValueOnce([]); // cone_breach_events
+  }
+
+  /** The values bound into the SQL call that reads `cone_levels`. */
+  function coneReadValues(): unknown[] {
+    const call = mockSql.mock.calls.find((c) =>
+      (c[0] as readonly string[]).join('?').includes('cone_levels'),
+    );
+    if (call == null) throw new Error('no cone_levels read was made');
+    return call.slice(1);
+  }
+
+  it('hands the cutoff to the cone read', async () => {
+    queueOneSlotNoPriorNoCone();
+    const asOf = '2026-05-07T13:40:59.000Z';
+
+    await buildPeriscopeView({
+      date: '2026-05-07',
+      expiry: '2026-05-07',
+      spot: 7337,
+      asOf,
+    });
+
+    const values = coneReadValues();
+    expect(values).toContain('2026-05-07');
+    expect(values).toContain(asOf);
+  });
+
+  it('binds no cutoff when the view has none', async () => {
+    queueOneSlotNoPriorNoCone();
+
+    await buildPeriscopeView({
+      date: '2026-05-07',
+      expiry: '2026-05-07',
+      spot: 7337,
+    });
+
+    expect(coneReadValues()).toContain(null);
+  });
+
+  it('carries the cone it is given into the view', async () => {
+    mockSql
+      .mockResolvedValueOnce([{ captured_at: '2026-05-07T13:40:00Z' }])
+      .mockResolvedValueOnce([
+        { panel: 'gamma', strike: 7300, value: '420.00' },
+      ])
+      .mockResolvedValueOnce([{ captured_at: null }])
+      .mockResolvedValueOnce([
+        {
+          cone_upper: '7395.00',
+          cone_lower: '7280.00',
+          cone_width: '115.00',
+          asymmetry_pts: '-2.50',
+          spot_at_calc: '7337.50',
+        },
+      ])
+      .mockResolvedValueOnce([]);
+
+    const view = await buildPeriscopeView({
+      date: '2026-05-07',
+      expiry: '2026-05-07',
+      spot: 7337,
+      asOf: '2026-05-07T20:00:59.000Z',
+    });
+
+    expect(view?._formatterArgs.cone).toEqual({
+      coneUpper: 7395,
+      coneLower: 7280,
+      coneWidth: 115,
+      asymmetryPts: -2.5,
+      spotAtCalc: 7337.5,
+    });
   });
 });

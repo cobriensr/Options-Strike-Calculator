@@ -29,6 +29,7 @@
  */
 
 import { getDb } from './db.js';
+import { fetchConeLevels, type ConeLevels } from './cone-levels.js';
 import {
   PERISCOPE_GEXBOT_CUTOVER,
   PERISCOPE_SOURCE,
@@ -114,14 +115,6 @@ export interface PeriscopeSlot {
   gamma: PeriscopeRow[];
   charm: PeriscopeRow[];
   vanna: PeriscopeRow[];
-}
-
-export interface ConeLevels {
-  coneUpper: number;
-  coneLower: number;
-  coneWidth: number;
-  asymmetryPts: number;
-  spotAtCalc: number;
 }
 
 export interface ConeBreach {
@@ -227,37 +220,6 @@ async function loadSlot(
     gamma,
     charm,
     vanna,
-  };
-}
-
-/**
- * Fetch today's cone bounds from `cone_levels` (populated by the
- * compute-cone cron at 09:32 ET). Returns null if the cron hasn't run
- * yet for the day.
- */
-export async function fetchConeLevels(
-  date: string,
-): Promise<ConeLevels | null> {
-  const sql = getDb();
-  const rows = (await sql`
-    SELECT cone_upper, cone_lower, cone_width, asymmetry_pts, spot_at_calc
-    FROM cone_levels
-    WHERE date = ${date}
-  `) as Array<{
-    cone_upper: string | number;
-    cone_lower: string | number;
-    cone_width: string | number;
-    asymmetry_pts: string | number;
-    spot_at_calc: string | number;
-  }>;
-  if (rows.length === 0) return null;
-  const r = rows[0]!;
-  return {
-    coneUpper: Number(r.cone_upper),
-    coneLower: Number(r.cone_lower),
-    coneWidth: Number(r.cone_width),
-    asymmetryPts: Number(r.asymmetry_pts),
-    spotAtCalc: Number(r.spot_at_calc),
   };
 }
 
@@ -761,7 +723,9 @@ export async function buildPeriscopeView(args: {
   if (latest == null) return null;
   const [prior, cone, breaches] = await Promise.all([
     fetchPriorPeriscopeSlot(expiry, latest.capturedAt),
-    fetchConeLevels(date),
+    // The cone and the breaches take the same cutoff as the slot: a slice
+    // replayed from before the 08:32 CT calc has no cone yet.
+    fetchConeLevels(date, asOf),
     fetchConeBreaches(date, asOf),
   ]);
   const view = computePeriscopeView({ latest, prior, spot, cone, breaches });
