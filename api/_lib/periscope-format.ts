@@ -682,15 +682,15 @@ export function formatPeriscopeForClaude(args: {
     }
   }
 
-  // Cone bounds + breach status. asymmetry_pts = ATM put mark − ATM call
-  // mark (compute-cone.ts). By put-call parity (C − P = F − K) that is about
-  // K − F, so it tracks where the ATM strike sits against spot at calc time.
-  // It is not put/call skew, and the line must not read as a vol view.
+  // Cone bounds + breach status. cone.asymmetryPts (ATM put mark − call mark,
+  // compute-cone.ts) is deliberately not printed: by put-call parity it is
+  // about K − F, the strike's distance from spot, and the cone's midpoint is
+  // K, so lower and upper already carry it. It is not put/call skew, and a
+  // number the model could misread as a vol view earns no place in the prompt.
   if (cone != null) {
-    const asymmetrySign = cone.asymmetryPts >= 0 ? '+' : '';
     lines.push(
       '',
-      `Straddle cone (calc spot ${cone.spotAtCalc.toFixed(2)}): lower ${cone.coneLower.toFixed(1)} | upper ${cone.coneUpper.toFixed(1)} | width ${cone.coneWidth.toFixed(0)} pts | ATM put − call ${asymmetrySign}${cone.asymmetryPts.toFixed(1)} pts (tracks strike vs spot, not skew)`,
+      `Straddle cone (calc spot ${cone.spotAtCalc.toFixed(2)}): lower ${cone.coneLower.toFixed(1)} | upper ${cone.coneUpper.toFixed(1)} | width ${cone.coneWidth.toFixed(0)} pts`,
     );
     if (breaches.length === 0) {
       const distUp = cone.coneUpper - spot;
@@ -700,6 +700,8 @@ export function formatPeriscopeForClaude(args: {
       );
     } else {
       for (const b of breaches) {
+        // breachTime is the breaching 1-minute bar's close (bar start + 60 s,
+        // check-cone-breach), so the line says so rather than "at".
         const breachCT = new Date(b.breachTime).toLocaleTimeString('en-US', {
           timeZone: 'America/Chicago',
           hour: '2-digit',
@@ -707,7 +709,7 @@ export function formatPeriscopeForClaude(args: {
           hour12: false,
         });
         lines.push(
-          `  ${b.direction.toUpperCase()} BREACH at ${breachCT} CT — spot ${b.spotAtBreach.toFixed(2)} (${b.ptsPastBound.toFixed(1)} pts past bound). Vol-extension setup; do not fade.`,
+          `  ${b.direction.toUpperCase()} BREACH (1-min close ${breachCT} CT) — spot ${b.spotAtBreach.toFixed(2)} (${b.ptsPastBound.toFixed(1)} pts past bound). Vol-extension setup; do not fade.`,
         );
       }
     }

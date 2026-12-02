@@ -191,15 +191,11 @@ describe('formatPeriscopeForClaude', () => {
     // Top -γ acceleration includes 7365 and 7375.
     expect(out).toMatch(/−γ acceleration/);
     expect(out).toMatch(/7365|7375/);
-    // Cone block. asymmetryPts is ATM put - call (compute-cone.ts), printed
-    // as that difference. By put-call parity it tracks the strike's distance
-    // from spot, so the line must not call it skew.
-    expect(out).toMatch(/Straddle cone/);
-    expect(out).toMatch(/upper 7395\.0/);
-    expect(out).toMatch(
-      /ATM put − call -2\.5 pts \(tracks strike vs spot, not skew\)/,
+    // Cone block: the bounds and the width, as one whole line. The stored
+    // asymmetryPts (-2.5 here) stays out of it.
+    expect(out.split('\n')).toContain(
+      'Straddle cone (calc spot 7337.50): lower 7280.0 | upper 7395.0 | width 115 pts',
     );
-    expect(out).not.toMatch(/upper-skewed|upside priced richer/);
     // No-breach distance reporting.
     expect(out).toMatch(/No breach yet/);
     // A scraper-era slice says what it is: UW's market-maker estimate.
@@ -330,18 +326,15 @@ describe('formatPeriscopeForClaude', () => {
     expect(out).toContain('Vanna pressure (vol-shock sensitivity):');
   });
 
-  it.each([
-    [5.0, '+5.0'],
-    [-2.5, '-2.5'],
-    [0, '+0.0'],
-  ])(
-    'prints asymmetry %s as the ATM put minus call, not as skew',
-    (asymmetryPts, shown) => {
+  it.each([5.0, -2.5, 0])(
+    'leaves a stored asymmetry of %s off the cone line the model reads',
+    (asymmetryPts) => {
       // compute-cone.ts stores asymmetry_pts = put_mark - call_mark. By
       // put-call parity that is about K - F, so it says where the ATM strike
-      // sits against spot. It says nothing about skew, and the line must not
-      // claim it does: the old "lower-skewed (downside priced richer)" label
-      // read a strike-vs-spot offset as a vol view.
+      // sits against spot, and says nothing about skew. The old "lower-skewed
+      // (downside priced richer)" label read it as a vol view. The line shows
+      // lower and upper, and their midpoint is the strike, so the number adds
+      // nothing: it stays in the DB and the types, not in the prompt.
       const latest = makeSlot(
         '2026-05-07T19:50:00Z',
         '2026-05-07',
@@ -362,11 +355,10 @@ describe('formatPeriscopeForClaude', () => {
         },
         breaches: [],
       });
-      expect(out).toContain(
-        `ATM put − call ${shown} pts (tracks strike vs spot, not skew)`,
+      expect(out.split('\n')).toContain(
+        'Straddle cone (calc spot 7300.00): lower 7250.0 | upper 7330.0 | width 80 pts',
       );
-      expect(out).not.toMatch(/skewed|priced richer|\(symmetric\)/);
-      expect(out).not.toContain('asymmetry');
+      expect(out).not.toMatch(/asymmetr|skew|priced richer|put − call/i);
     },
   );
 
@@ -479,8 +471,14 @@ describe('formatPeriscopeForClaude', () => {
         },
       ],
     });
-    expect(out).toMatch(/LOWER BREACH/);
-    expect(out).toMatch(/UPPER BREACH/);
+    // The time is the breaching 1-minute bar's close, not a tick: 15:30Z is
+    // 10:30 CT and 19:00Z is 14:00 CT in May (CDT).
+    expect(out).toContain(
+      '  LOWER BREACH (1-min close 10:30 CT) — spot 7245.00 (5.0 pts past bound).',
+    );
+    expect(out).toContain(
+      '  UPPER BREACH (1-min close 14:00 CT) — spot 7335.00 (5.0 pts past bound).',
+    );
   });
 
   it('reports cone breach when present', () => {
@@ -511,8 +509,9 @@ describe('formatPeriscopeForClaude', () => {
         },
       ],
     });
-    expect(out).toMatch(/UPPER BREACH/);
-    expect(out).toMatch(/Vol-extension setup; do not fade/);
+    expect(out).toContain(
+      '  UPPER BREACH (1-min close 13:30 CT) — spot 7398.50 (3.5 pts past bound). Vol-extension setup; do not fade.',
+    );
   });
 
   it('reports gamma sign flips when prior slice is provided', () => {
