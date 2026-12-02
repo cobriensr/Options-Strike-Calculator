@@ -45,6 +45,7 @@ import {
   addVvixPercentileFeatures,
   addMaxPainFeatures,
   addDarkPoolFeatures,
+  addPrevDayRealizedVolFeatures,
   addOiChangeFeatures,
   addOptionsVolumeFeatures,
   addVolSurfaceFeatures,
@@ -530,17 +531,39 @@ describe('engineerPhase2Features', () => {
       expect(features.realized_vol_5d).toBeCloseTo(0, 5);
     });
 
-    it("sets the previous-day vol and rv_iv_ratio_10ct from the settlements before the day's own", async () => {
-      // D's settlement is a 5% outlier, then six alternating prices.
-      const before = alternatingPrices(6);
-      const features = makeFeatures({ vix: 20 });
+    // The settlements are read twice: the day's own (`SELECT settlement`, the
+    // end-of-day columns) and the previous day's (`SELECT date, settlement`, the
+    // 10:00 CT columns). Answered by SQL text, as they are not in the queue's
+    // order: the previous day's read runs last.
+    function mockOutcomes(
+      rows: unknown[],
+      failures: { endOfDay?: Error; previousDay?: Error } = {},
+    ) {
+      mockSql.mockImplementation((strings: TemplateStringsArray) => {
+        const text = strings.join(' ');
+        if (text.includes('SELECT settlement FROM outcomes')) {
+          return failures.endOfDay
+            ? Promise.reject(failures.endOfDay)
+            : Promise.resolve(rows);
+        }
+        if (text.includes('SELECT date, settlement FROM outcomes')) {
+          return failures.previousDay
+            ? Promise.reject(failures.previousDay)
+            : Promise.resolve(rows);
+        }
+        return Promise.resolve([]);
+      });
+    }
 
-      mockSql.mockResolvedValueOnce([]); // prevDayRows
-      mockSql.mockResolvedValueOnce(
-        settlementRows([before[0]! * 1.05, ...before], DATE_STR),
-      ); // settlements
-      mockSql.mockResolvedValueOnce([]); // eventRows
-      mockSql.mockResolvedValueOnce([]); // nextEventRow
+    // D's settlement is a 5% outlier, then six alternating prices.
+    const withOutlier = () => {
+      const before = alternatingPrices(6);
+      return settlementRows([before[0]! * 1.05, ...before], DATE_STR);
+    };
+
+    it("sets the previous-day vol and rv_iv_ratio_10ct from the settlements before the day's own", async () => {
+      const features = makeFeatures({ vix: 20 });
+      mockOutcomes(withOutlier());
 
       await engineerPhase2Features(mockSql as never, DATE_STR, features);
 
@@ -548,6 +571,7 @@ describe('engineerPhase2Features', () => {
       // 17.389652 / 20 = 0.8694826, rounded to the 4 decimals of (6,4).
       expect(features.rv_iv_ratio_10ct).toBe(0.8695);
       // The end-of-day ratio keeps the day's own vol, the outlier included.
+      expect(features.realized_vol_5d).toBeGreaterThan(30);
       expect(features.rv_iv_ratio).toBeCloseTo(
         (features.realized_vol_5d as number) / 20,
         6,
@@ -555,11 +579,23 @@ describe('engineerPhase2Features', () => {
       expect(features.rv_iv_ratio).not.toBeCloseTo(0.8695, 2);
     });
 
-    it('reports morningReadOk false, and sets no realized-vol column, when the settlements read rejects', async () => {
-      const features = makeFeatures({ vix: 20 });
+    it('lets a reject of the end-of-day settlements read through, so the date fails, as before', async () => {
+      mockOutcomes([], { endOfDay: new Error('connection terminated') });
 
-      mockSql.mockResolvedValueOnce([]); // prevDayRows
-      mockSql.mockRejectedValueOnce(new Error('connection terminated')); // settlements
+      await expect(
+        engineerPhase2Features(
+          mockSql as never,
+          DATE_STR,
+          makeFeatures({ vix: 20 }),
+        ),
+      ).rejects.toThrow('connection terminated');
+    });
+
+    it('reports morningReadOk false, and leaves only the three 10:00 CT keys unset, when the previous-day settlements read rejects', async () => {
+      const features = makeFeatures({ vix: 20 });
+      mockOutcomes(withOutlier(), {
+        previousDay: new Error('connection terminated'),
+      });
 
       await expect(
         engineerPhase2Features(mockSql as never, DATE_STR, features),
@@ -568,6 +604,34 @@ describe('engineerPhase2Features', () => {
       expect(features.prev_day_realized_vol_5d).toBeUndefined();
       expect(features.prev_day_realized_vol_10d).toBeUndefined();
       expect(features.rv_iv_ratio_10ct).toBeUndefined();
+      // The day's own columns come from the other read, which worked.
+      expect(features.realized_vol_5d).toBeGreaterThan(30);
+      expect(features.rv_iv_ratio).toBeGreaterThan(1);
+    });
+
+    it('does not change feature_completeness when the previous-day settlements read rejects', async () => {
+      // realized_vol_5d/10d and rv_iv_ratio count toward completeness (the
+      // 10:00 CT keys do not), so a reject that took them down would move the
+      // stored value across the 0.80 training gate.
+      const rows = settlementRows(alternatingPrices(12), DATE_STR);
+      const base = { vix: 20, spx_open: 5800, vvix: 95 };
+
+      const worked = makeFeatures(base);
+      mockOutcomes(rows);
+      await engineerPhase2Features(mockSql as never, DATE_STR, worked);
+
+      const failed = makeFeatures(base);
+      mockOutcomes(rows, { previousDay: new Error('connection terminated') });
+      await engineerPhase2Features(mockSql as never, DATE_STR, failed);
+
+      // Both have the three end-of-day keys the read feeds.
+      for (const features of [worked, failed]) {
+        expect(features.realized_vol_5d).toEqual(expect.any(Number));
+        expect(features.realized_vol_10d).toEqual(expect.any(Number));
+        expect(features.rv_iv_ratio).toEqual(expect.any(Number));
+      }
+      expect(failed.prev_day_realized_vol_5d).toBeUndefined();
+      expect(computeCompleteness(failed)).toBe(computeCompleteness(worked));
     });
   });
 
@@ -694,14 +758,15 @@ describe('engineerPhase2Features', () => {
       mockSql.mockResolvedValueOnce([]); // ivMonRow
       mockSql.mockResolvedValueOnce([]); // rvRow
       mockSql.mockResolvedValueOnce([]); // previous day's vol_realized rows
+      mockSql.mockResolvedValueOnce([]); // previous day's settlements
 
       await engineerPhase2Features(mockSql as never, DATE_STR, features);
 
       expect(features.vvix_percentile).toBeUndefined();
-      // 11 SQL calls: prevDay, settlements, eventRows, nextEvent, dpRows,
+      // 12 SQL calls: prevDay, settlements, eventRows, nextEvent, dpRows,
       // dpRows as of 10:00 CT, oicRows, tsRows, ivMonRow, rvRow, previous
-      // vol_realized (no vvix query)
-      expect(mockSql).toHaveBeenCalledTimes(11);
+      // vol_realized, previous settlements (no vvix query)
+      expect(mockSql).toHaveBeenCalledTimes(12);
     });
 
     it('computes percentile = 1.0 when vvix is highest', async () => {
@@ -2407,80 +2472,60 @@ describe('addRealizedVolFeatures (isolated)', () => {
     expect(features.realized_vol_5d).toBeUndefined();
     expect(features.realized_vol_10d).toBeUndefined();
   });
+
+  it('asks for the 11 newest settlements dated D or earlier, as it always has', async () => {
+    await addRealizedVolFeatures(mockSql as never, DATE_STR, {});
+
+    const call = mockSql.mock.calls[0]!;
+    const text = (call[0] as TemplateStringsArray).join(' ');
+    expect(text).toMatch(/SELECT\s+settlement\s+FROM\s+outcomes/);
+    expect(text).toContain('date <=');
+    expect(text).toContain('LIMIT 11');
+    expect(call[1]).toBe(DATE_STR);
+  });
+
+  it('lets a reject of its read through, so the date fails, as it did before the 10:00 CT features', async () => {
+    // Not a morning read: the day's own columns count toward completeness, and
+    // a date written without them would move its stored feature_completeness.
+    const failure = new Error('connection terminated');
+    mockSql.mockRejectedValueOnce(failure);
+
+    const features: FeatureRow = {};
+    await expect(
+      addRealizedVolFeatures(mockSql as never, DATE_STR, features),
+    ).rejects.toBe(failure);
+    expect(features).toEqual({});
+    expect(vi.mocked(Sentry.captureException)).not.toHaveBeenCalled();
+  });
 });
 
 describe('addRealizedIvRatioFeatures (isolated, pure)', () => {
-  const DATE_STR = '2026-03-24';
-
-  beforeEach(() => {
-    vi.resetAllMocks();
-  });
-
   it('computes rv_iv_ratio = realized_vol_5d / vix when both present', () => {
     const features: FeatureRow = { vix: 20, realized_vol_5d: 30 };
-    addRealizedIvRatioFeatures(features, DATE_STR);
+    addRealizedIvRatioFeatures(features);
     expect(features.rv_iv_ratio).toBe(1.5);
   });
 
   it('leaves rv_iv_ratio undefined when realized_vol_5d missing', () => {
     const features: FeatureRow = { vix: 20 };
-    addRealizedIvRatioFeatures(features, DATE_STR);
+    addRealizedIvRatioFeatures(features);
     expect(features.rv_iv_ratio).toBeUndefined();
   });
 
   it('leaves rv_iv_ratio undefined when vix is 0', () => {
     const features: FeatureRow = { vix: 0, realized_vol_5d: 30 };
-    addRealizedIvRatioFeatures(features, DATE_STR);
+    addRealizedIvRatioFeatures(features);
     expect(features.rv_iv_ratio).toBeUndefined();
   });
 
-  describe('rv_iv_ratio_10ct', () => {
-    it("uses the previous day's realized vol over the same VIX, not the day's own", () => {
-      // The day's own 5-day vol is 30 and the previous day's is 12: only the
-      // second gives 0.6.
-      const features: FeatureRow = {
-        vix: 20,
-        realized_vol_5d: 30,
-        prev_day_realized_vol_5d: 12,
-      };
-      addRealizedIvRatioFeatures(features, DATE_STR);
-      expect(features.rv_iv_ratio).toBe(1.5);
-      expect(features.rv_iv_ratio_10ct).toBe(0.6);
-    });
-
-    it('rounds to the 4 decimals of its (6,4) column', () => {
-      const features: FeatureRow = { vix: 3, prev_day_realized_vol_5d: 10 };
-      addRealizedIvRatioFeatures(features, DATE_STR);
-      expect(features.rv_iv_ratio_10ct).toBe(3.3333);
-    });
-
-    it.each([
-      [
-        'the previous-day vol is null',
-        { vix: 20, prev_day_realized_vol_5d: null },
-      ],
-      ['the previous-day vol is unset', { vix: 20 }],
-      ['vix is 0', { vix: 0, prev_day_realized_vol_5d: 12 }],
-      ['vix is null', { vix: null, prev_day_realized_vol_5d: 12 }],
-    ])('leaves it unset when %s', (_label, row) => {
-      const features: FeatureRow = { ...row };
-      addRealizedIvRatioFeatures(features, DATE_STR);
-      expect(features.rv_iv_ratio_10ct).toBeUndefined();
-    });
-
-    it('is null, and logged once, when the ratio does not fit (6,4)', () => {
-      // 5000 / 0.1 = 50,000: past 99.9999.
-      const features: FeatureRow = { vix: 0.1, prev_day_realized_vol_5d: 5000 };
-      addRealizedIvRatioFeatures(features, DATE_STR);
-      expect(features.rv_iv_ratio_10ct).toBeNull();
-      expect(logger.warn).toHaveBeenCalledWith(
-        expect.objectContaining({
-          date: DATE_STR,
-          column: 'rv_iv_ratio_10ct',
-        }),
-        'feature value does not fit its column',
-      );
-    });
+  it('does not touch rv_iv_ratio_10ct, which the previous-day read sets', () => {
+    const features: FeatureRow = {
+      vix: 20,
+      realized_vol_5d: 30,
+      prev_day_realized_vol_5d: 12,
+    };
+    addRealizedIvRatioFeatures(features);
+    expect(features.rv_iv_ratio_10ct).toBeUndefined();
   });
 });
 
@@ -2567,7 +2612,7 @@ describe('settlementsBefore (pure)', () => {
   });
 });
 
-describe('addRealizedVolFeatures: the previous day (isolated)', () => {
+describe('addPrevDayRealizedVolFeatures (isolated)', () => {
   const DATE_STR = '2026-03-24';
 
   beforeEach(() => {
@@ -2587,15 +2632,13 @@ describe('addRealizedVolFeatures: the previous day (isolated)', () => {
     );
 
     const features: FeatureRow = {};
-    await addRealizedVolFeatures(mockSql as never, DATE_STR, features);
+    await addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, features);
 
     // The value from D-1 back, as the pure function and the hand sum give it.
     expect(features.prev_day_realized_vol_5d).toBe(
       fitDecimal(realizedVolFromSettlements(before).rv5, 10, 6),
     );
     expect(features.prev_day_realized_vol_5d).toBeCloseTo(ALTERNATING_RV5, 3);
-    // The day's own vol does take the 5% move in.
-    expect(features.realized_vol_5d).toBeGreaterThan(30);
   });
 
   it("prev_day_realized_vol_10d is set when D's settlement exists", async () => {
@@ -2605,15 +2648,13 @@ describe('addRealizedVolFeatures: the previous day (isolated)', () => {
     mockSql.mockResolvedValueOnce(rows);
 
     const features: FeatureRow = {};
-    await addRealizedVolFeatures(mockSql as never, DATE_STR, features);
+    await addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, features);
 
     expect(features.prev_day_realized_vol_10d).not.toBeNull();
     expect(features.prev_day_realized_vol_10d).toBe(
       fitDecimal(realizedVolFromSettlements(before).rv10, 10, 6),
     );
     expect(features.prev_day_realized_vol_10d).toBeCloseTo(ALTERNATING_RV10, 3);
-    // The day's own 10-day vol uses the first 11 rows, D included.
-    expect(features.realized_vol_10d).not.toBeCloseTo(ALTERNATING_RV10, 1);
   });
 
   it('uses the 11 newest rows before D when D has no settlement yet', async () => {
@@ -2624,23 +2665,23 @@ describe('addRealizedVolFeatures: the previous day (isolated)', () => {
     );
 
     const features: FeatureRow = {};
-    await addRealizedVolFeatures(mockSql as never, DATE_STR, features);
+    await addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, features);
 
     expect(features.prev_day_realized_vol_5d).toBeCloseTo(ALTERNATING_RV5, 3);
     expect(features.prev_day_realized_vol_10d).toBeCloseTo(ALTERNATING_RV10, 3);
   });
 
-  it('sets both to null, and the day own values stay unset, with fewer than 6 prices before D', async () => {
+  it('sets both to null, and leaves rv_iv_ratio_10ct unset, with fewer than 6 prices before D', async () => {
     mockSql.mockResolvedValueOnce(
       settlementRows([5900, 5810, 5820, 5830], DATE_STR),
     );
 
-    const features: FeatureRow = {};
-    await addRealizedVolFeatures(mockSql as never, DATE_STR, features);
+    const features: FeatureRow = { vix: 20 };
+    await addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, features);
 
     expect(features.prev_day_realized_vol_5d).toBeNull();
     expect(features.prev_day_realized_vol_10d).toBeNull();
-    expect(features.realized_vol_5d).toBeUndefined();
+    expect(features.rv_iv_ratio_10ct).toBeUndefined();
   });
 
   it('reads the dates as a Date at UTC midnight, as Neon returns a DATE', async () => {
@@ -2650,7 +2691,7 @@ describe('addRealizedVolFeatures: the previous day (isolated)', () => {
     );
 
     const features: FeatureRow = {};
-    await addRealizedVolFeatures(mockSql as never, DATE_STR, features);
+    await addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, features);
 
     // A Date compared with the string 'D' would keep D's own row, or drop
     // every one: the value must still be the one from D-1 back.
@@ -2658,7 +2699,7 @@ describe('addRealizedVolFeatures: the previous day (isolated)', () => {
   });
 
   it('asks for the 12 newest settlements dated D or earlier, with their dates', async () => {
-    await addRealizedVolFeatures(mockSql as never, DATE_STR, {});
+    await addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, {});
 
     const call = mockSql.mock.calls[0]!;
     const text = (call[0] as TemplateStringsArray).join(' ');
@@ -2675,32 +2716,109 @@ describe('addRealizedVolFeatures: the previous day (isolated)', () => {
     );
 
     await expect(
-      addRealizedVolFeatures(mockSql as never, DATE_STR, {}),
+      addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, {}),
     ).resolves.toEqual({ morningReadOk: true });
   });
 
-  it('reports morningReadOk false, sets none of the realized-vol columns, and names the group in Sentry, when the read rejects', async () => {
+  it('reports morningReadOk false, leaves only its three keys unset, and names the group in Sentry, when the read rejects', async () => {
     const failure = new Error('connection terminated');
     mockSql.mockRejectedValueOnce(failure);
 
-    const features: FeatureRow = {};
+    // The day's own values, set by the end-of-day read before this one.
+    const features: FeatureRow = {
+      vix: 20,
+      realized_vol_5d: 30,
+      realized_vol_10d: 25,
+      rv_iv_ratio: 1.5,
+    };
     await expect(
-      addRealizedVolFeatures(mockSql as never, DATE_STR, features),
+      addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, features),
     ).resolves.toEqual({ morningReadOk: false });
 
     expect(features.prev_day_realized_vol_5d).toBeUndefined();
     expect(features.prev_day_realized_vol_10d).toBeUndefined();
-    // The day's own two values come from the same rows, so they are unset too.
-    expect(features.realized_vol_5d).toBeUndefined();
-    expect(features.realized_vol_10d).toBeUndefined();
+    expect(features.rv_iv_ratio_10ct).toBeUndefined();
+    // The end-of-day columns are not its to take down.
+    expect(features).toEqual({
+      vix: 20,
+      realized_vol_5d: 30,
+      realized_vol_10d: 25,
+      rv_iv_ratio: 1.5,
+    });
     expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledWith(failure, {
       tags: { feature_group: 'realized_vol' },
       fingerprint: ['build-features-10ct-read', 'realized_vol'],
     });
     expect(logger.warn).toHaveBeenCalledWith(
       expect.objectContaining({ err: failure, date: DATE_STR }),
-      expect.stringContaining('settlements read failed'),
+      expect.stringContaining('previous-day settlements read failed'),
     );
+  });
+
+  describe('rv_iv_ratio_10ct', () => {
+    // Six alternating prices before D: a previous-day 5-day vol of 17.389652
+    // (fitted to (10,6)).
+    const readsAlternating = () =>
+      mockSql.mockResolvedValueOnce(
+        settlementRows(alternatingPrices(6), priorTradingDay(DATE_STR)),
+      );
+
+    it("is the previous day's realized vol over the snapshot VIX, not the day's own", async () => {
+      readsAlternating();
+      // The day's own 5-day vol and ratio are other numbers: only the
+      // previous day's vol, 17.389652 / 20 = 0.8694826, gives 0.8695.
+      const features: FeatureRow = {
+        vix: 20,
+        realized_vol_5d: 30,
+        rv_iv_ratio: 1.5,
+      };
+
+      await addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, features);
+
+      expect(features.rv_iv_ratio_10ct).toBe(0.8695);
+      expect(features.rv_iv_ratio).toBe(1.5);
+    });
+
+    it('rounds to the 4 decimals of its (6,4) column', async () => {
+      readsAlternating();
+      const features: FeatureRow = { vix: 3 };
+
+      await addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, features);
+
+      // 17.389652 / 3 = 5.7965507
+      expect(features.rv_iv_ratio_10ct).toBe(5.7966);
+    });
+
+    it.each([
+      ['vix is 0', { vix: 0 }],
+      ['vix is null', { vix: null }],
+      ['vix is unset', {}],
+    ])('is left unset when %s', async (_label, row) => {
+      readsAlternating();
+      const features: FeatureRow = { ...row };
+
+      await addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, features);
+
+      expect(features.prev_day_realized_vol_5d).toBeCloseTo(ALTERNATING_RV5, 3);
+      expect(features.rv_iv_ratio_10ct).toBeUndefined();
+    });
+
+    it('is null, and logged once, when the ratio does not fit (6,4)', async () => {
+      readsAlternating();
+      // 17.389652 / 0.1 = 173.9: past 99.9999.
+      const features: FeatureRow = { vix: 0.1 };
+
+      await addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, features);
+
+      expect(features.rv_iv_ratio_10ct).toBeNull();
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          date: DATE_STR,
+          column: 'rv_iv_ratio_10ct',
+        }),
+        'feature value does not fit its column',
+      );
+    });
   });
 
   it('is null, and logged, when the value does not fit (10,6)', async () => {
@@ -2709,7 +2827,7 @@ describe('addRealizedVolFeatures: the previous day (isolated)', () => {
     mockSql.mockResolvedValueOnce(settlementRows([5800, ...wild], DATE_STR));
 
     const features: FeatureRow = {};
-    await addRealizedVolFeatures(mockSql as never, DATE_STR, features);
+    await addPrevDayRealizedVolFeatures(mockSql as never, DATE_STR, features);
 
     expect(features.prev_day_realized_vol_5d).toBeNull();
     expect(logger.warn).toHaveBeenCalledWith(

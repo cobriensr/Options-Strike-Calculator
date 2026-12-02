@@ -267,22 +267,57 @@ export function settlementsBefore(
 }
 
 /**
- * Realized volatility from the settlements of `outcomes`: the day's own
- * 5-day and 10-day values (`realized_vol_5d`, `realized_vol_10d`) from the
- * newest 11 rows dated `dateStr` or earlier, and the 10:00 CT values
- * (`prev_day_realized_vol_5d`, `prev_day_realized_vol_10d`) from the rows
- * dated before `dateStr` only (`settlementsBefore`), each fitted to its
- * DECIMAL(10,6) column. One read of 12 rows gives both: the 11 rows before
- * `dateStr` that the 10-day value needs, with `dateStr`'s own row beside them
- * when it exists.
+ * Realized volatility from log returns of settlement prices. Computes
+ * 5-day and 10-day annualized RV (252-trading-day basis) via population
+ * variance over `n-1` (sample) — same convention as numpy.std(ddof=1). The
+ * prices are the newest 11 settlements dated `dateStr` or earlier, so the
+ * day's own is among them when it is known (`realizedVolFromSettlements`).
  *
- * `morningReadOk` is false when that read rejects: Sentry has the error, none
- * of the four columns is set, and the cron reports the date `partial` instead
- * of `success`. The date is still written with the rest of its features. (The
- * day's own two values come from the same rows, so they are unset too; before
- * this read was guarded, a reject failed the date.)
+ * The read is not guarded: a reject goes up and fails the date, as it always
+ * has. `realized_vol_5d`, `realized_vol_10d` and `rv_iv_ratio` count toward
+ * `feature_completeness`, so a date written without them would store a lower
+ * completeness over its old one (80/100 to 77/97 is under the 0.80 training
+ * gate), with no error to say so. The 10:00 CT values of the previous day have
+ * a read of their own, `addPrevDayRealizedVolFeatures`.
  */
 export async function addRealizedVolFeatures(
+  sql: Sql,
+  dateStr: string,
+  features: FeatureRow,
+): Promise<void> {
+  const settlements = await sql`
+    SELECT settlement FROM outcomes
+    WHERE date <= ${dateStr} AND settlement IS NOT NULL
+    ORDER BY date DESC
+    LIMIT 11
+  `;
+
+  const { rv5, rv10 } = realizedVolFromSettlements(
+    settlements.map((r) => Number(r.settlement)),
+  );
+  if (rv5 !== null) features.realized_vol_5d = rv5;
+  if (rv10 !== null) features.realized_vol_10d = rv10;
+}
+
+/**
+ * The previous day's realized vol, as of 10:00 CT: `prev_day_realized_vol_5d`
+ * and `prev_day_realized_vol_10d` from the settlements dated before `dateStr`
+ * only (`settlementsBefore`, over a read of the 12 newest rows dated `dateStr`
+ * or earlier: the 11 before it that the 10-day value needs, and its own row
+ * when it exists), each fitted to its DECIMAL(10,6) column; then
+ * `rv_iv_ratio_10ct`, the 5-day one over the snapshot's `vix` (`rvIvRatio`,
+ * fitted to DECIMAL(6,4)), set only when `vix` is above 0 and the vol is a
+ * number. A history of fewer than 6 settlements before `dateStr` gives null for
+ * the first and leaves the ratio unset.
+ *
+ * `morningReadOk` is false when the read rejects: Sentry has the error, the
+ * three columns are left unset, and the cron reports the date `partial` instead
+ * of `success`. The date is still written, and nothing else moves with it: the
+ * day's own columns come from `addRealizedVolFeatures`, a read of its own, so
+ * `feature_completeness` is what it would be with this read working (none of
+ * these three counts toward it).
+ */
+export async function addPrevDayRealizedVolFeatures(
   sql: Sql,
   dateStr: string,
   features: FeatureRow,
@@ -304,29 +339,32 @@ export async function addRealizedVolFeatures(
       'realized_vol',
       error_,
       dateStr,
-      'build-features: settlements read failed, the realized-vol columns are left unset',
+      'build-features: previous-day settlements read failed, the prev_day_realized_vol and rv_iv_ratio_10ct columns are left unset',
     );
     return { morningReadOk: false };
   }
 
-  const ownDay = realizedVolFromSettlements(
-    rows.slice(0, 11).map((row) => row.settlement),
-  );
-  if (ownDay.rv5 !== null) features.realized_vol_5d = ownDay.rv5;
-  if (ownDay.rv10 !== null) features.realized_vol_10d = ownDay.rv10;
-
-  const previousDay = realizedVolFromSettlements(
+  const { rv5, rv10 } = realizedVolFromSettlements(
     settlementsBefore(rows, dateStr),
   );
-  setFitted(features, 'prev_day_realized_vol_5d', previousDay.rv5, dateStr);
-  setFitted(features, 'prev_day_realized_vol_10d', previousDay.rv10, dateStr);
+  setFitted(features, 'prev_day_realized_vol_5d', rv5, dateStr);
+  setFitted(features, 'prev_day_realized_vol_10d', rv10, dateStr);
+
+  const vix = typeof features.vix === 'number' ? features.vix : null;
+  const fittedRv5 =
+    typeof features.prev_day_realized_vol_5d === 'number'
+      ? features.prev_day_realized_vol_5d
+      : null;
+  const ratio = rvIvRatio(fittedRv5, vix);
+  if (ratio !== null) setFitted(features, 'rv_iv_ratio_10ct', ratio, dateStr);
   return { morningReadOk: true };
 }
 
 /**
  * `rv` over `vix`, or null when either is missing or `vix` is not above 0.
  * Raw: the caller fits it. `rv_iv_ratio` and `rv_iv_ratio_10ct` are this over
- * different `rv`, and the history repair calls it for the second.
+ * different `rv`, and the history repair calls it for the second (over the
+ * fitted `prev_day_realized_vol_5d`, as stored).
  */
 export function rvIvRatio(
   rv: number | null | undefined,
@@ -336,36 +374,18 @@ export function rvIvRatio(
 }
 
 /**
- * RV/IV ratios: realized vol divided by VIX. Derived features that depend on
- * `addRealizedVolFeatures` having run first, and on the snapshot's `vix`.
- *
- * - `rv_iv_ratio`: the day's own 5-day vol over VIX.
- * - `rv_iv_ratio_10ct`: the previous day's 5-day vol
- *   (`prev_day_realized_vol_5d`, as fitted) over the same VIX, fitted to its
- *   DECIMAL(6,4) column. Set only when that vol is a number, so a failed read
- *   (the vol is unset) and a short history (it is null) both leave it unset.
+ * RV/IV ratio: 5-day realized vol divided by VIX. Pure derived feature
+ * that depends on `addRealizedVolFeatures` having run first. (The 10:00 CT
+ * ratio, `rv_iv_ratio_10ct`, is set by `addPrevDayRealizedVolFeatures`.)
  */
-export function addRealizedIvRatioFeatures(
-  features: FeatureRow,
-  dateStr: string,
-): void {
-  const vix = typeof features.vix === 'number' ? features.vix : null;
-
+export function addRealizedIvRatioFeatures(features: FeatureRow): void {
   const rv5 =
     typeof features.realized_vol_5d === 'number'
       ? features.realized_vol_5d
       : null;
+  const vix = typeof features.vix === 'number' ? features.vix : null;
   const ratio = rvIvRatio(rv5, vix);
   if (ratio !== null) features.rv_iv_ratio = ratio;
-
-  const prevRv5 =
-    typeof features.prev_day_realized_vol_5d === 'number'
-      ? features.prev_day_realized_vol_5d
-      : null;
-  const ratio10ct = rvIvRatio(prevRv5, vix);
-  if (ratio10ct !== null) {
-    setFitted(features, 'rv_iv_ratio_10ct', ratio10ct, dateStr);
-  }
 }
 
 /**
@@ -1266,9 +1286,10 @@ export interface Phase2Result {
   dpReadOk: boolean;
   /**
    * False when a read of a 10:00 CT feature group of this phase failed (the
-   * realized-vol settlements, the dark-pool read as of 10:00 CT, the previous
-   * day's `vol_realized` row): its columns are left unset and the cron reports
-   * the date `partial`. Here for the same reason as `dpReadOk`.
+   * previous day's settlements, the dark-pool read as of 10:00 CT, the
+   * previous day's `vol_realized` row): its columns are left unset and the cron
+   * reports the date `partial`. Here for the same reason as `dpReadOk`. The
+   * day's own settlements read is not one of them: its reject fails the date.
    */
   morningReadOk: boolean;
 }
@@ -1277,7 +1298,9 @@ export interface Phase2Result {
  * Engineer Phase 2 features by sequencing the per-phase helpers above.
  * Order matters: realized_vol must precede rv/iv ratio; spx_open must be
  * already populated (caller writes it from market_snapshots) before max
- * pain / dark pool / OI change run.
+ * pain / dark pool / OI change run. The previous day's realized vol reads
+ * on its own and needs only the snapshot's vix, so it goes last, after the
+ * end-of-day reads.
  *
  * Mutates `features` in place. Output is identical to the legacy
  * monolithic implementation — verified by the orchestrator tests.
@@ -1288,8 +1311,8 @@ export async function engineerPhase2Features(
   features: FeatureRow,
 ): Promise<Phase2Result> {
   await addPrevDayFeatures(sql, dateStr, features);
-  const realizedVol = await addRealizedVolFeatures(sql, dateStr, features);
-  addRealizedIvRatioFeatures(features, dateStr);
+  await addRealizedVolFeatures(sql, dateStr, features);
+  addRealizedIvRatioFeatures(features);
   addTermSlopeFeatures(features);
   await addVvixPercentileFeatures(sql, dateStr, features);
   await addEventFeatures(sql, dateStr, features);
@@ -1298,10 +1321,15 @@ export async function engineerPhase2Features(
   await addOptionsVolumeFeatures(dateStr, features);
   await addOiChangeFeatures(sql, dateStr, features);
   const volSurface = await addVolSurfaceFeatures(sql, dateStr, features);
+  const prevDayVol = await addPrevDayRealizedVolFeatures(
+    sql,
+    dateStr,
+    features,
+  );
   return {
     dpReadOk: darkPool.dpReadOk,
     morningReadOk:
-      realizedVol.morningReadOk &&
+      prevDayVol.morningReadOk &&
       darkPool.morningReadOk &&
       volSurface.morningReadOk,
   };

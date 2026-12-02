@@ -8,8 +8,10 @@
  * reject (nothing set, a Sentry event) is tested with each of them.
  *
  * Each group added to the build gets its own case below: the monitor's
- * flow_ratio_monitor read, the realized-vol settlements read and the previous
- * day's vol_realized read.
+ * flow_ratio_monitor read, the previous day's settlements read (the realized
+ * vol of the previous day) and the previous day's vol_realized read. The day's
+ * own settlements read is not one of them: its reject fails the date, as it
+ * always did, because its columns count toward feature_completeness.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -51,7 +53,11 @@ const OTHER_DATE = '2026-03-23';
  * enough to write its row), except:
  *  - `flowDates` is the flow_data date list a backfill reads;
  *  - the flow_ratio_monitor read of each date in `ratioFailures` rejects;
- *  - the settlements read of each date in `settlementFailures` rejects;
+ *  - both settlements reads answer `settlements` (the day's own,
+ *    `SELECT settlement`, and the previous day's, `SELECT date, settlement`);
+ *  - the day's own settlements read of each date in `endOfDayFailures` rejects;
+ *  - the previous day's settlements read of each date in `settlementFailures`
+ *    rejects;
  *  - the previous-day vol_realized read of each date in `ivRankFailures`
  *    rejects (the day's own vol_realized read, `date = D`, still works);
  *  - the training_features INSERT rejects with `insertFailure`.
@@ -59,14 +65,18 @@ const OTHER_DATE = '2026-03-23';
 function mockRun({
   flowDates = [],
   ratioFailures = {},
+  endOfDayFailures = {},
   settlementFailures = {},
   ivRankFailures = {},
+  settlements = [],
   insertFailure,
 }: {
   flowDates?: string[];
   ratioFailures?: Record<string, Error>;
+  endOfDayFailures?: Record<string, Error>;
   settlementFailures?: Record<string, Error>;
   ivRankFailures?: Record<string, Error>;
+  settlements?: unknown[];
   insertFailure?: Error;
 } = {}) {
   /** The failure queued for the date this query is bound to, if any. */
@@ -88,9 +98,13 @@ function mockRun({
         const failure = failureFor(ratioFailures, values);
         if (failure) return Promise.reject(failure);
       }
-      if (text.includes('settlement IS NOT NULL')) {
+      if (text.includes('SELECT settlement FROM outcomes')) {
+        const failure = failureFor(endOfDayFailures, values);
+        return failure ? Promise.reject(failure) : Promise.resolve(settlements);
+      }
+      if (text.includes('SELECT date, settlement FROM outcomes')) {
         const failure = failureFor(settlementFailures, values);
-        if (failure) return Promise.reject(failure);
+        return failure ? Promise.reject(failure) : Promise.resolve(settlements);
       }
       if (text.includes('FROM vol_realized') && text.includes('WHERE date <')) {
         const failure = failureFor(ivRankFailures, values);
@@ -121,6 +135,12 @@ function sqlText(call: unknown[]): string {
   return (call[0] as TemplateStringsArray).join(' ');
 }
 
+/** 12 settlements, newest first, dated from DATE back: enough for every vol. */
+const SETTLEMENTS = Array.from({ length: 12 }, (_, i) => ({
+  date: new Date(Date.UTC(2026, 2, 24 - i)).toISOString().slice(0, 10),
+  settlement: String(5800 + (i % 3) * 7),
+}));
+
 /** The training_features INSERTs the run made. */
 function featureUpserts(): unknown[][] {
   return mockSql.mock.calls.filter(
@@ -128,6 +148,24 @@ function featureUpserts(): unknown[][] {
       Array.isArray(call[0]) &&
       sqlText(call).includes('INSERT INTO training_features'),
   );
+}
+
+/**
+ * The value the first training_features INSERT binds for `column`, found by the
+ * column's place in the INSERT's own list (call[0] is the strings array, so
+ * value n sits at call[n + 1]).
+ */
+function featureUpsertValue(column: string): unknown {
+  const call = featureUpserts()[0]!;
+  const list = /INSERT INTO training_features\s*\(([^)]*)\)/.exec(
+    sqlText(call),
+  )![1]!;
+  const index = list
+    .split(',')
+    .map((c) => c.trim())
+    .indexOf(column);
+  expect(index).toBeGreaterThanOrEqual(0);
+  return call[index + 1];
 }
 
 describe('build-features: a failed 10:00 CT read', () => {
@@ -203,7 +241,7 @@ describe('build-features: a failed 10:00 CT read', () => {
     expect(featureUpserts()).toHaveLength(2);
   });
 
-  it('is partial, not success, when the realized-vol settlements read fails, and still writes the date', async () => {
+  it("is partial, not success, when the previous day's settlements read fails, and still writes the date", async () => {
     const failure = new Error('outcomes read failed');
     mockRun({ settlementFailures: { [DATE]: failure } });
 
@@ -224,6 +262,58 @@ describe('build-features: a failed 10:00 CT read', () => {
         fingerprint: ['build-features-10ct-read', 'realized_vol'],
       }),
     );
+  });
+
+  it("leaves feature_completeness as it is when the previous day's settlements read fails", async () => {
+    // The day's own realized vol and rv_iv_ratio count toward completeness and
+    // come from the other read. Had the failed read taken them down, the
+    // stored value would drop (80/100 to 77/97 is under the 0.80 training
+    // gate) with the date reported only `partial`.
+    mockRun({ settlements: SETTLEMENTS });
+    await run({ date: DATE });
+    const worked = featureUpsertValue('feature_completeness');
+    expect(worked).toEqual(expect.any(Number));
+    expect(featureUpsertValue('realized_vol_5d')).toEqual(expect.any(Number));
+    expect(featureUpsertValue('realized_vol_10d')).toEqual(expect.any(Number));
+    expect(featureUpsertValue('prev_day_realized_vol_5d')).toEqual(
+      expect.any(Number),
+    );
+
+    mockSql.mockClear();
+    mockRun({
+      settlements: SETTLEMENTS,
+      settlementFailures: { [DATE]: new Error('outcomes read failed') },
+    });
+    const res = await run({ date: DATE });
+
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      morningReadFailed: [DATE],
+    });
+    // Only the previous day's keys are gone.
+    expect(featureUpsertValue('prev_day_realized_vol_5d') ?? null).toBeNull();
+    expect(featureUpsertValue('prev_day_realized_vol_10d') ?? null).toBeNull();
+    expect(featureUpsertValue('rv_iv_ratio_10ct') ?? null).toBeNull();
+    expect(featureUpsertValue('realized_vol_5d')).toEqual(expect.any(Number));
+    expect(featureUpsertValue('realized_vol_10d')).toEqual(expect.any(Number));
+    expect(featureUpsertValue('feature_completeness')).toBe(worked);
+  });
+
+  it("fails the date, as before, when the day's own settlements read fails", async () => {
+    const failure = new Error('outcomes read failed');
+    mockRun({ endOfDayFailures: { [DATE]: failure } });
+
+    const res = await run({ date: DATE });
+
+    // Not a morning read: nothing is written and the run is an error.
+    expect(res._json).toMatchObject({
+      status: 'error',
+      featuresBuilt: 0,
+      errors: 1,
+      morningReadFailed: [],
+    });
+    expect(featureUpserts()).toHaveLength(0);
+    expect(mockCaptureException).toHaveBeenCalledWith(failure);
   });
 
   it('is partial, not success, when the previous-day vol_realized read fails, and still writes the date', async () => {
