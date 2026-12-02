@@ -6,14 +6,27 @@
  * with an auto-computed pair derived from the ATM call+put marks on the
  * SPX 0DTE chain.
  *
- * Math (per the Periscope / UW convention):
+ * Math (the long-straddle breakevens, per the Periscope / UW convention;
+ * `api/_lib/cone-math.ts` holds the formulas):
  *   atm_strike   = strike closest to underlying.last in the chain
- *   cone_upper   = atm_strike + call_mark
- *   cone_lower   = atm_strike - put_mark
- *   cone_width   = cone_upper - cone_lower         (≈ 2 × atm_straddle)
- *   asymmetry    = (atm_strike - cone_lower) - (cone_upper - atm_strike)
- *                = put_mark - call_mark
- *                  positive = downside-skewed (puts richer than calls).
+ *   straddle     = call_mark + put_mark
+ *   cone_upper   = atm_strike + straddle
+ *   cone_lower   = atm_strike - straddle
+ *   cone_width   = cone_upper - cone_lower         (= 2 × straddle)
+ *   asymmetry    = put_mark - call_mark
+ *                  By put-call parity (C - P = F - K) this is about
+ *                  atm_strike - spot: where the strike sits against spot.
+ *                  It is NOT put/call skew.
+ *
+ * Rows written before this formula (from 2026-05-08) hold
+ * atm_strike + call_mark / atm_strike - put_mark, half this width, until
+ * the history repair recomputes them (owner decision Q8, 2026-10-27).
+ *
+ * Parity guard: the marks must satisfy |(C - P) - (spot - K)| <= 10 pts. A
+ * stale mark on either leg breaks that (2026-10-19 was 45 pts off, and
+ * 2026-08-25 26 pts). Then no row is written, since a wrong cone does more
+ * harm than none, and the run returns `error` with reason
+ * `stale_chain_marks`.
  *
  * Cone is then anchored at calc_time and rendered as diagonals converging
  * toward the breakeven prices at the close (frontend concern). For the
@@ -37,9 +50,10 @@
  * NOTHING` so a same-day re-fire (e.g. accidental backfill) is a no-op
  * rather than overwriting the morning's cone with later marks.
  *
- * Errors: a Schwab chain failure other than logged-out returns `error` (a
- * red check-in) and sends a fingerprinted Sentry warning, since the wrapper
- * captures only thrown errors.
+ * Errors: a Schwab chain failure other than logged-out, and a parity failure,
+ * each return `error` (a red check-in) and send a fingerprinted Sentry
+ * warning, since the wrapper captures only thrown errors. The cron fires once
+ * a day, so a parity failure leaves that session with no cone and no retry.
  *
  * Spec: docs/superpowers/specs/periscope-html-ingestion-2026-05-07.md
  *       (Phase 1 — cone auto-compute)
@@ -52,6 +66,11 @@ import {
   withCronInstrumentation,
   type CronResult,
 } from '../_lib/cron-instrumentation.js';
+import {
+  CONE_PARITY_MAX_ERR_PTS,
+  computeCone,
+  conePassesParity,
+} from '../_lib/cone-math.js';
 import { Sentry } from '../_lib/sentry.js';
 
 interface SchwabOptionContract {
@@ -242,16 +261,45 @@ export default withCronInstrumentation(
       };
     }
 
-    const coneUpper = atm.atmStrike + atm.callMark;
-    const coneLower = atm.atmStrike - atm.putMark;
-    const coneWidth = coneUpper - coneLower;
-    // (atm - lower) - (upper - atm) simplifies to put - call.
-    // Positive = downside-skewed (put richer than call).
-    const asymmetryPts = atm.putMark - atm.callMark;
-
     // Round to 2dp for the NUMERIC(10,2) columns; premium kept at 4dp.
     const round2 = (n: number): number => Math.round(n * 100) / 100;
     const round4 = (n: number): number => Math.round(n * 10000) / 10000;
+
+    const { coneUpper, coneLower, coneWidth, asymmetryPts, parityErrPts } =
+      computeCone({ ...atm, spot });
+    if (!conePassesParity(parityErrPts)) {
+      const parityValues = {
+        spot: round2(spot),
+        atmStrike: atm.atmStrike,
+        callMark: round4(atm.callMark),
+        putMark: round4(atm.putMark),
+        parityErrPts: round2(parityErrPts),
+      };
+      logger.warn(
+        { today, ...parityValues },
+        'compute-cone: chain marks fail put-call parity, no cone written',
+      );
+      // The wrapper answers a returned `error` with a red check-in only, so
+      // this is the run's Sentry event. One fingerprint: the cron fires once
+      // a day, and a retry would likely see the same stale marks.
+      Sentry.captureMessage(
+        'compute-cone: chain marks fail put-call parity, no cone written',
+        {
+          level: 'warning',
+          fingerprint: ['compute-cone', 'stale-chain-marks'],
+          tags: { 'cron.anomaly': 'stale-chain-marks' },
+          extra: {
+            today,
+            ...parityValues,
+            maxErrPts: CONE_PARITY_MAX_ERR_PTS,
+          },
+        },
+      );
+      return {
+        status: 'error',
+        metadata: { reason: 'stale_chain_marks', ...parityValues },
+      };
+    }
 
     await withDbRetry(
       () => sql`

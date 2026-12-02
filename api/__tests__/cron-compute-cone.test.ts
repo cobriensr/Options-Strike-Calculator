@@ -279,10 +279,39 @@ describe('compute-cone handler', () => {
     expect(values[2]).toBe(5800); // atm_strike
     expect(values[3]).toBe(10); // call_premium
     expect(values[4]).toBe(10); // put_premium
-    expect(values[5]).toBe(5810); // cone_upper = 5800 + 10
-    expect(values[6]).toBe(5790); // cone_lower = 5800 - 10
-    expect(values[7]).toBe(20); // cone_width
+    expect(values[5]).toBe(5820); // cone_upper = 5800 + (10 + 10)
+    expect(values[6]).toBe(5780); // cone_lower = 5800 - (10 + 10)
+    expect(values[7]).toBe(40); // cone_width = 2 x the straddle
     expect(values[8]).toBe(0); // asymmetry = put - call = 0
+  });
+
+  it('stores the full-width cone for the 2026-11-27 marks', async () => {
+    // K 7265, C 24.90, P 25.75: straddle 50.65. The old K + C / K - P
+    // formula stored 7239.25 / 7289.90.
+    vi.mocked(schwabFetch).mockResolvedValueOnce({
+      ok: true,
+      data: makeChain({
+        spot: 7264.4,
+        callStrikes: [[7265, 24.9]],
+        putStrikes: [[7265, 25.75]],
+      }),
+    });
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    const values = mockSql.mock.calls[0]!.slice(1) as unknown[];
+    expect(values[2]).toBe(7265); // atm_strike
+    expect(values[5]).toBe(7315.65); // cone_upper
+    expect(values[6]).toBe(7214.35); // cone_lower
+    expect(values[7]).toBe(101.3); // cone_width
+    expect(values[8]).toBe(0.85); // asymmetry = put - call
+    expect(res._json).toMatchObject({
+      status: 'success',
+      coneUpper: 7315.65,
+      coneLower: 7214.35,
+      coneWidth: 101.3,
+    });
   });
 
   it('records positive asymmetry when put mark > call mark', async () => {
@@ -299,10 +328,10 @@ describe('compute-cone handler', () => {
     await handler(authedReq(), res);
 
     const values = mockSql.mock.calls[0]!.slice(1) as unknown[];
-    expect(values[5]).toBe(5808); // cone_upper
-    expect(values[6]).toBe(5788); // cone_lower
-    expect(values[7]).toBe(20); // cone_width
-    expect(values[8]).toBe(4); // asymmetry = 12 - 8 = +4 (downside-skewed)
+    expect(values[5]).toBe(5820); // cone_upper = 5800 + (8 + 12)
+    expect(values[6]).toBe(5780); // cone_lower = 5800 - (8 + 12)
+    expect(values[7]).toBe(40); // cone_width
+    expect(values[8]).toBe(4); // asymmetry = put - call = +4
   });
 
   it('falls back to the put at the call ATM strike when sides disagree', async () => {
@@ -536,6 +565,91 @@ describe('compute-cone handler', () => {
     expect(res._status).toBe(500);
     expect(res._json).toEqual({ job: 'compute-cone', error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalledWith(insertError);
+  });
+
+  // ── Put-call parity guard: stale chain marks ──────────────
+
+  it('writes no row, returns error and warns Sentry when the marks break parity (2026-10-19)', async () => {
+    // C 10.70, P 55.50 at K 7705 with spot 7705.52: C - P is -44.80 against
+    // spot - K of 0.52, a 45.32 pt parity error, so the put mark is stale.
+    vi.mocked(schwabFetch).mockResolvedValueOnce({
+      ok: true,
+      data: makeChain({
+        spot: 7705.52,
+        callStrikes: [[7705, 10.7]],
+        putStrikes: [[7705, 55.5]],
+      }),
+    });
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(res._status).toBe(200);
+    // `error`, not `partial`: partial maps to an ok check-in, and a day with
+    // no cone would go unnoticed.
+    expect(res._json).toMatchObject({
+      job: 'compute-cone',
+      status: 'error',
+      reason: 'stale_chain_marks',
+      parityErrPts: 45.32,
+    });
+    expect(mockSql).not.toHaveBeenCalled();
+    // The wrapper captures only throws, so this message is the run's Sentry
+    // event (R4).
+    expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'compute-cone: chain marks fail put-call parity, no cone written',
+      expect.objectContaining({
+        level: 'warning',
+        fingerprint: ['compute-cone', 'stale-chain-marks'],
+        tags: { 'cron.anomaly': 'stale-chain-marks' },
+        extra: {
+          today: TODAY,
+          spot: 7705.52,
+          atmStrike: 7705,
+          callMark: 10.7,
+          putMark: 55.5,
+          parityErrPts: 45.32,
+          maxErrPts: 10,
+        },
+      }),
+    );
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+
+  it('writes the row at a parity error of exactly 10 and none at 10.01', async () => {
+    // K = spot, so the error is |C - P|.
+    vi.mocked(schwabFetch).mockResolvedValueOnce({
+      ok: true,
+      data: makeChain({
+        spot: 5800,
+        callStrikes: [[5800, 20]],
+        putStrikes: [[5800, 10]],
+      }),
+    });
+    const atLine = mockResponse();
+    await handler(authedReq(), atLine);
+    expect(atLine._json).toMatchObject({ status: 'success' });
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+
+    mockSql.mockClear();
+    vi.mocked(schwabFetch).mockResolvedValueOnce({
+      ok: true,
+      data: makeChain({
+        spot: 5800,
+        callStrikes: [[5800, 20.01]],
+        putStrikes: [[5800, 10]],
+      }),
+    });
+    const pastLine = mockResponse();
+    await handler(authedReq(), pastLine);
+    expect(pastLine._json).toMatchObject({
+      status: 'error',
+      reason: 'stale_chain_marks',
+    });
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledOnce();
   });
 
   it('does not INSERT when underlying.last is invalid', async () => {
