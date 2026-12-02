@@ -30,15 +30,20 @@ vi.mock('../_lib/db.js', () => ({
   getDb: () => neonOverPglite(pg),
 }));
 
-import { DP_COLUMNS, upsertFeatures } from '../_lib/build-features-upsert.js';
+import {
+  computeCompleteness,
+  DP_10CT_COLUMNS,
+  DP_COLUMNS,
+  upsertFeatures,
+} from '../_lib/build-features-upsert.js';
 import type { FeatureRow } from '../_lib/build-features-types.js';
 
 // Every migration that creates training_features (#9) or adds a column the
 // INSERT writes. Each stands alone, so they apply in order. Add the id of any
 // migration that adds a training_features column the INSERT writes; until then
 // this file's INSERT fails on the missing column. #214's 23 columns are only
-// partly written yet (the PCR four), but the table has all of them, as in
-// production.
+// partly written yet (the PCR four, the realized-vol and iv_rank four and the
+// dark-pool seven), but the table has all of them, as in production.
 const TRAINING_FEATURES_MIGRATIONS = [
   9, 11, 21, 22, 24, 26, 29, 31, 33, 61, 213, 214,
 ];
@@ -161,6 +166,13 @@ describe('upsertFeatures real SQL', () => {
 });
 
 describe('DP_COLUMNS against the real table', () => {
+  /** The three of migration #21 that nothing writes: the upsert has no column. */
+  const NOT_WRITTEN = [
+    'dp_buyer_initiated',
+    'dp_seller_initiated',
+    'dp_net_bias',
+  ];
+
   it('are columns of training_features, in table order', async () => {
     const { rows } = await pg.query<{ column_name: string }>(
       `SELECT column_name FROM information_schema.columns
@@ -170,20 +182,110 @@ describe('DP_COLUMNS against the real table', () => {
     const tableDp = rows.map((r) => r.column_name);
 
     expect(tableDp.filter((c) => DP_COLUMNS.includes(c))).toEqual(DP_COLUMNS);
-    // The ones the upsert does not write yet: the three of migration #21, then
-    // the seven dark-pool columns of #214.
-    expect(tableDp.filter((c) => !DP_COLUMNS.includes(c))).toEqual([
-      'dp_buyer_initiated',
-      'dp_seller_initiated',
-      'dp_net_bias',
-      'dp_total_premium_10ct',
-      'dp_cluster_count_10ct',
-      'dp_top_cluster_dist_10ct',
-      'dp_support_premium_10ct',
-      'dp_resistance_premium_10ct',
-      'dp_support_resistance_ratio_10ct',
-      'dp_concentration_10ct',
-    ]);
+    expect(tableDp.filter((c) => DP_10CT_COLUMNS.includes(c))).toEqual(
+      DP_10CT_COLUMNS,
+    );
+    // Every dp_ column of the table is one the cron may overwrite, or one of
+    // the three nothing writes: a new dp_ column that is in neither list
+    // fails here.
+    expect(
+      tableDp.filter(
+        (c) => !DP_COLUMNS.includes(c) && !DP_10CT_COLUMNS.includes(c),
+      ),
+    ).toEqual(NOT_WRITTEN);
+  });
+});
+
+describe('the dark-pool columns as of 10:00 CT against the real table', () => {
+  /** A row whose 14 dark-pool values differ from each other. */
+  const FIRST_14: FeatureRow = {
+    date: DATE,
+    dp_total_premium: 1500000,
+    dp_cluster_count: 3,
+    dp_top_cluster_dist: -12.5,
+    dp_support_premium: 900000,
+    dp_resistance_premium: 600000,
+    dp_support_resistance_ratio: 1.5,
+    dp_concentration: 0.4,
+    dp_total_premium_10ct: 400000,
+    dp_cluster_count_10ct: 2,
+    dp_top_cluster_dist_10ct: -7.5,
+    dp_support_premium_10ct: 250000,
+    dp_resistance_premium_10ct: 150000,
+    dp_support_resistance_ratio_10ct: 1.6667,
+    dp_concentration_10ct: 0.55,
+  };
+
+  /** Every dark-pool column of the row, NUMERIC read as a number. */
+  async function storedDp(): Promise<Record<string, number | null>> {
+    const selected = [...DP_COLUMNS, ...DP_10CT_COLUMNS]
+      .map((c) => c + '::float8 AS ' + c)
+      .join(', ');
+    const { rows } = await pg.query<Record<string, number | null>>(
+      `SELECT ${selected} FROM training_features WHERE date = $1`,
+      [DATE],
+    );
+    return rows[0]!;
+  }
+
+  /** What `storedDp` reads back for it: the row without its date. */
+  const FIRST_14_STORED = Object.fromEntries(
+    Object.entries(FIRST_14).filter(([column]) => column !== 'date'),
+  );
+
+  it('stores each value in its own column, and its twin in the twin', async () => {
+    await upsertFeatures(FIRST_14);
+
+    expect(await storedDp()).toEqual(FIRST_14_STORED);
+  });
+
+  it('keeps the stored values when a later rebuild has none', async () => {
+    await upsertFeatures(FIRST_14);
+    // A rebuild whose dark-pool reads failed, or found no levels: all NULL.
+    await upsertFeatures({ date: DATE });
+
+    expect(await storedDp()).toEqual(FIRST_14_STORED);
+  });
+
+  it('replaces only the seven as-of-10:00 values, NULL and unset included, with DP_10CT_COLUMNS', async () => {
+    await upsertFeatures(FIRST_14);
+    await upsertFeatures(
+      { date: DATE, dp_total_premium: 2500000, dp_total_premium_10ct: 450000 },
+      { overwrite: DP_10CT_COLUMNS },
+    );
+
+    const stored = await storedDp();
+    expect(stored.dp_total_premium_10ct).toBe(450000);
+    // The six unset ones are replaced with NULL.
+    for (const column of DP_10CT_COLUMNS.filter(
+      (c) => c !== 'dp_total_premium_10ct',
+    )) {
+      expect(stored[column], column).toBeNull();
+    }
+    // The end-of-day ones are not in the list: the new total lands (it is a
+    // value), and the others are kept.
+    expect(stored).toMatchObject({
+      dp_total_premium: 2500000,
+      dp_cluster_count: 3,
+      dp_concentration: 0.4,
+    });
+  });
+
+  it('replaces all 14 with both lists', async () => {
+    await upsertFeatures(FIRST_14);
+    await upsertFeatures(
+      { date: DATE },
+      { overwrite: [...DP_COLUMNS, ...DP_10CT_COLUMNS] },
+    );
+
+    expect(Object.values(await storedDp())).toEqual(Array(14).fill(null));
+  });
+
+  it('does not count any of the seven toward feature_completeness', () => {
+    // One filled feature and the seven left null: if a key counted, the
+    // fraction would be 1 of 8.
+    const nulls = Object.fromEntries(DP_10CT_COLUMNS.map((c) => [c, null]));
+    expect(computeCompleteness({ vix: 18, ...nulls })).toBe(1);
   });
 });
 

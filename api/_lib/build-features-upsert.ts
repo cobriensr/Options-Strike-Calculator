@@ -15,7 +15,8 @@
  * clobber a previously-fetched value with NULL.
  *
  * The cost of that rule: a rebuild can never clear a stored value. A caller
- * that knows its read succeeded passes `overwrite` (see `DP_COLUMNS`), and
+ * that knows its read succeeded passes `overwrite` (see `DP_COLUMNS` and
+ * `DP_10CT_COLUMNS`), and
  * those columns take the new value as it is, NULL included.
  */
 import { getDb } from './db.js';
@@ -47,6 +48,14 @@ export const NULLABLE_FEATURE_KEYS = new Set([
   'dp_resistance_premium',
   'dp_support_resistance_ratio',
   'dp_concentration',
+  // The dark-pool levels as of 10:00 CT.
+  'dp_total_premium_10ct',
+  'dp_cluster_count_10ct',
+  'dp_top_cluster_dist_10ct',
+  'dp_support_premium_10ct',
+  'dp_resistance_premium_10ct',
+  'dp_support_resistance_ratio_10ct',
+  'dp_concentration_10ct',
   'max_pain_0dte',
   'max_pain_dist',
   'opt_call_volume',
@@ -178,9 +187,7 @@ export function computeCompleteness(features: FeatureRow): number {
  * adds dp_support_resistance_ratio and dp_concentration. #21 also adds
  * dp_buyer_initiated, dp_seller_initiated and dp_net_bias, which nothing
  * writes (the upsert has no such column), so they are not listed. #214's seven
- * dp_*_10ct columns are left out on purpose, until the morning-features plan
- * (docs/superpowers/plans/2026-11-27-ml-morning-features.md) adds them as
- * DP_10CT_COLUMNS.
+ * dp_*_10ct columns are in `DP_10CT_COLUMNS`.
  */
 export const DP_COLUMNS: readonly string[] = Object.freeze([
   'dp_total_premium',
@@ -190,6 +197,22 @@ export const DP_COLUMNS: readonly string[] = Object.freeze([
   'dp_resistance_premium',
   'dp_support_resistance_ratio',
   'dp_concentration',
+]);
+
+/**
+ * The seven `dp_*_10ct` columns of migration #214, in table order: the
+ * dark-pool levels as of 10:00 CT, each beside its end-of-day twin in
+ * `DP_COLUMNS`. The cron overwrites them together with `DP_COLUMNS`, and only
+ * when the dark-pool reads of both kinds worked and the day is complete.
+ */
+export const DP_10CT_COLUMNS: readonly string[] = Object.freeze([
+  'dp_total_premium_10ct',
+  'dp_cluster_count_10ct',
+  'dp_top_cluster_dist_10ct',
+  'dp_support_premium_10ct',
+  'dp_resistance_premium_10ct',
+  'dp_support_resistance_ratio_10ct',
+  'dp_concentration_10ct',
 ]);
 
 export interface UpsertFeaturesOptions {
@@ -292,6 +315,9 @@ export async function upsertFeatures(
       dp_total_premium, dp_cluster_count, dp_top_cluster_dist,
       dp_support_premium, dp_resistance_premium,
       dp_support_resistance_ratio, dp_concentration,
+      dp_total_premium_10ct, dp_cluster_count_10ct, dp_top_cluster_dist_10ct,
+      dp_support_premium_10ct, dp_resistance_premium_10ct,
+      dp_support_resistance_ratio_10ct, dp_concentration_10ct,
       max_pain_0dte, max_pain_dist,
       opt_call_volume, opt_put_volume, opt_call_oi, opt_put_oi,
       opt_call_premium, opt_put_premium,
@@ -358,6 +384,9 @@ export async function upsertFeatures(
       ${f.dp_total_premium}, ${f.dp_cluster_count}, ${f.dp_top_cluster_dist},
       ${f.dp_support_premium}, ${f.dp_resistance_premium},
       ${f.dp_support_resistance_ratio}, ${f.dp_concentration},
+      ${f.dp_total_premium_10ct}, ${f.dp_cluster_count_10ct}, ${f.dp_top_cluster_dist_10ct},
+      ${f.dp_support_premium_10ct}, ${f.dp_resistance_premium_10ct},
+      ${f.dp_support_resistance_ratio_10ct}, ${f.dp_concentration_10ct},
       ${f.max_pain_0dte}, ${f.max_pain_dist},
       ${f.opt_call_volume}, ${f.opt_put_volume},
       ${f.opt_call_oi}, ${f.opt_put_oi},
@@ -515,6 +544,13 @@ export async function upsertFeatures(
       dp_resistance_premium = COALESCE(EXCLUDED.dp_resistance_premium, training_features.dp_resistance_premium),
       dp_support_resistance_ratio = COALESCE(EXCLUDED.dp_support_resistance_ratio, training_features.dp_support_resistance_ratio),
       dp_concentration = COALESCE(EXCLUDED.dp_concentration, training_features.dp_concentration),
+      dp_total_premium_10ct = COALESCE(EXCLUDED.dp_total_premium_10ct, training_features.dp_total_premium_10ct),
+      dp_cluster_count_10ct = COALESCE(EXCLUDED.dp_cluster_count_10ct, training_features.dp_cluster_count_10ct),
+      dp_top_cluster_dist_10ct = COALESCE(EXCLUDED.dp_top_cluster_dist_10ct, training_features.dp_top_cluster_dist_10ct),
+      dp_support_premium_10ct = COALESCE(EXCLUDED.dp_support_premium_10ct, training_features.dp_support_premium_10ct),
+      dp_resistance_premium_10ct = COALESCE(EXCLUDED.dp_resistance_premium_10ct, training_features.dp_resistance_premium_10ct),
+      dp_support_resistance_ratio_10ct = COALESCE(EXCLUDED.dp_support_resistance_ratio_10ct, training_features.dp_support_resistance_ratio_10ct),
+      dp_concentration_10ct = COALESCE(EXCLUDED.dp_concentration_10ct, training_features.dp_concentration_10ct),
       max_pain_0dte = COALESCE(EXCLUDED.max_pain_0dte, training_features.max_pain_0dte),
       max_pain_dist = COALESCE(EXCLUDED.max_pain_dist, training_features.max_pain_dist),
       opt_call_volume = COALESCE(EXCLUDED.opt_call_volume, training_features.opt_call_volume),
