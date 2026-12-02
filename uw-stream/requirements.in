@@ -1,0 +1,18 @@
+# 14.0 made top-level websockets.connect the asyncio client, whose connection
+# has the .protocol (close frames) that connector.py reads; 12/13 return the legacy one.
+websockets>=14.0
+# Exact pin: the pool-floor fix in src/db.py is checked against 0.32.0's pool.py
+# (docs/superpowers/specs/2026-11-16-uw-stream-pool-floor.md).
+asyncpg==0.32.0
+aiohttp>=3.9.0
+pydantic>=2.7.0
+pydantic-settings>=2.3.0
+# Below 3: sentry-sdk 3.0 rejects the include_local_variables option that
+# src/sentry_setup.py passes to init ("Unknown option"). The init is wrapped in
+# try/except, so a rebuild on 3.x would run with no Sentry, including the
+# must-reach alerts. Move to 3.x deliberately, after changing that call.
+sentry-sdk>=2.0.0,<3
+python-dotenv>=1.0.0
+orjson>=3.10.0
+# Windows has no system IANA tz database; CI and python:3.12-slim (Linux) do.
+tzdata; sys_platform == "win32"
