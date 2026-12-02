@@ -183,13 +183,18 @@ export interface MainDataResult {
 }
 
 /**
- * Runs the 17-way Promise.all to fetch all DB-backed flow/greek/internal
+ * Runs the 16-way Promise.all to fetch all DB-backed flow/greek/internal
  * data in parallel and formats each block. The straddle-cone half-width
  * (when known) is fed through to zero-gamma formatting so the distance
- * is normalized into cone fractions. The cone is the one the caller passed,
- * else the one stored for `analysisDate` as of `asOf`; the stored read is this
- * fetcher's own, because it runs beside `fetchPreMarketContext` and must not
- * wait for it (AUD-M5). With no cone the fraction is null.
+ * is normalized into cone fractions.
+ *
+ * The cone is only one the caller passed, and src/ never passes one, so the
+ * fraction is null in production. The stored cone is deliberately not read
+ * here: owner decision (2026-12-02), the fraction stays off until a study tests
+ * the 0.5 and 1.0 cut-offs in analyze-prompts.ts, which have never fired and
+ * would change sizing and stop advice. To turn it on, read the cone as
+ * `fetchPreMarketContext` does (`readStoredCone`, as of `asOf`) and merge it
+ * with `coneBounds`.
  */
 export async function fetchMainData(
   analysisDate: string,
@@ -237,7 +242,6 @@ export async function fetchMainData(
       netGexRows,
       nopeRows,
       marketInternalsRows,
-      storedCone,
     ] = await Promise.all([
       getFlowData(analysisDate, 'market_tide', asOf),
       getFlowData(analysisDate, 'market_tide_otm', asOf),
@@ -255,7 +259,6 @@ export async function fetchMainData(
       getNetGexHeatmap(analysisDate, asOf),
       getRecentNope('SPY', 60, asOf),
       getMarketInternalsToday(analysisDate),
-      readStoredCone(analysisDate, asOf),
     ]);
 
     const result: MainDataResult = { ...empty };
@@ -327,15 +330,12 @@ export async function fetchMainData(
     }
 
     // Zero-gamma (GEX flip) analysis — ENH-SIGNAL-001. Uses the same
-    // strikeRows already fetched; the cone is the one read beside them.
+    // strikeRows already fetched; no extra DB round-trip.
     if (strikeRows.length > 0) {
       const spot = strikeRows[0]!.price;
-      // The cone is K ± (call + put), so half its width is the straddle price:
-      // the fraction reads "how many expected moves from the flip".
-      const cone = coneBounds(straddleConeUpper, straddleConeLower, storedCone);
       const coneHalfWidth =
-        cone.upper != null && cone.lower != null
-          ? (cone.upper - cone.lower) / 2
+        straddleConeUpper != null && straddleConeLower != null
+          ? (straddleConeUpper - straddleConeLower) / 2
           : null;
       const zeroGamma = analyzeZeroGamma(
         strikeRows.map((r) => ({ strike: r.strike, netGamma: r.netGamma })),

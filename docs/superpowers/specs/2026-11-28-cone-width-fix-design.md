@@ -169,6 +169,11 @@ It's always null in production. `fetchMainData` reads only a client-sent cone, a
   - **`asOf` before `calc_time` gives null**, in both reads.
 - The analyze-prompt-reviewer runs on it.
 
+**As built (2026-12-02).**
+- **The as-of gate shipped** on the `fetchPreMarketContext` cone read and on the Periscope read (`buildPeriscopeView`). The analyze and Periscope reads go through one reader, `api/_lib/cone-levels.ts` (`fetchConeLevels(date, asOf?)`, `calc_time <= asOf`), tested against real SQL in `api/__tests__/cone-levels-pglite.test.ts`. `periscope-map.ts` reads the latest capture and has no replay cutoff, so it is ungated.
+- **Routing the stored cone into the zero-gamma fraction was built, then removed on the owner's decision of 2026-12-02.** The fraction stays off until a study tests the 0.5 and 1.0 cut-offs in `analyze-prompts.ts` (~:315-319). Those rules have never fired in production, and turning them on changes sizing and stop advice.
+- **So the fraction stays null in production, as before:** `fetchMainData` makes no `cone_levels` read, and zero-gamma's half-width comes only from a cone the caller sends, which `src/` never does. Turning it on later is a small change (read the cone as of `asOf`, merge it with a sent one) and is described in the comment on `fetchMainData`.
+
 ### Not repaired, recorded only
 
 - **`periscope_analyses`,** 2026-05-08 → 05-26 (scraper-era auto playbooks, 345 rows with our cone; the other 10 rows, dated 05-06/05-07, hold cones read from UW screenshots). Their prose and regime calls were reasoned on the half cone, and only regenerating them could fix that. This spec records the era.

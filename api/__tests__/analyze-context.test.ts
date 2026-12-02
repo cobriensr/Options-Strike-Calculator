@@ -714,7 +714,9 @@ describe('buildAnalysisContext', () => {
         )
         .map((call) => call.slice(1));
 
-    it('hands the entry time to both reads: the zero-gamma one and the pre-market one', async () => {
+    // One read: pre-market's. Zero-gamma's cone fraction is kept off (owner
+    // decision 2026-12-02), so fetchMainData reads no cone.
+    it('hands the entry time to the pre-market read, the only one', async () => {
       mockSql.mockClear();
 
       await buildAnalysisContext([], {
@@ -728,11 +730,9 @@ describe('buildAnalysisContext', () => {
       const asOf = parseEntryTimeAsUtc('8:15 AM CT', '2026-04-06');
       expect(asOf).toBe('2026-04-06T13:15:59.000Z');
       const reads = coneReads();
-      expect(reads).toHaveLength(2);
-      for (const values of reads) {
-        expect(values).toContain('2026-04-06');
-        expect(values).toContain(asOf);
-      }
+      expect(reads).toHaveLength(1);
+      expect(reads[0]).toContain('2026-04-06');
+      expect(reads[0]).toContain(asOf);
       vi.unstubAllGlobals();
     });
 
@@ -746,8 +746,8 @@ describe('buildAnalysisContext', () => {
       });
 
       const reads = coneReads();
-      expect(reads).toHaveLength(2);
-      for (const values of reads) expect(values).toContain(null);
+      expect(reads).toHaveLength(1);
+      expect(reads[0]).toContain(null);
       vi.unstubAllGlobals();
     });
   });
@@ -2323,7 +2323,6 @@ describe('buildAnalysisContext: vol realized context', () => {
 
   it('formats vol realized context with elevated IV rank (>70)', async () => {
     mockSql
-      .mockResolvedValueOnce([]) // cone_levels, fetchMainData's read: it starts first
       .mockResolvedValueOnce([
         {
           iv_30d: 0.18,
@@ -2354,7 +2353,6 @@ describe('buildAnalysisContext: vol realized context', () => {
 
   it('formats vol realized context with low IV rank (<30)', async () => {
     mockSql
-      .mockResolvedValueOnce([]) // cone_levels, fetchMainData's read: it starts first
       .mockResolvedValueOnce([
         {
           iv_30d: 0.12,
@@ -2383,7 +2381,6 @@ describe('buildAnalysisContext: vol realized context', () => {
 
   it('formats vol realized context with mid-range IV rank (30-70)', async () => {
     mockSql
-      .mockResolvedValueOnce([]) // cone_levels, fetchMainData's read: it starts first
       .mockResolvedValueOnce([
         {
           iv_30d: 0.15,
@@ -2412,7 +2409,6 @@ describe('buildAnalysisContext: vol realized context', () => {
 
   it('handles vol_realized DB error gracefully', async () => {
     mockSql
-      .mockResolvedValueOnce([]) // cone_levels, fetchMainData's read: it starts first
       .mockRejectedValueOnce(new Error('vol_realized table missing')) // vol_realized
       .mockResolvedValueOnce([]) // cone_levels
       .mockResolvedValueOnce([]); // pre_market_data
@@ -2781,12 +2777,10 @@ describe('buildAnalysisContext: coverage-fill', () => {
       'OVERNIGHT GAP: +24.5 pts from prior close',
     );
 
-    // mockSql call order: cone_levels (fetchMainData, which starts first) →
-    // vol_realized → cone_levels (pre-market) → pre_market_data
+    // mockSql call order: vol_realized → cone_levels → pre_market_data
     // pre_market_data row must have `pre_market_data` field (the JSON column);
     // the fetcher unpacks it into preMarketRow when present.
     mockSql
-      .mockResolvedValueOnce([]) // cone_levels, fetchMainData's read
       .mockResolvedValueOnce([]) // vol_realized
       .mockResolvedValueOnce([]) // cone_levels
       .mockResolvedValueOnce([
