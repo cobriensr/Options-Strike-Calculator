@@ -3432,6 +3432,15 @@ describe('NUMERIC(8,4) ratio overflow guard', () => {
     // 2026-11-05: a legitimate dark-pool ratio of this size.
     { ratio: 1471, numerator: 1_471, denominator: 1, expected: 1471 },
     { ratio: 0.5, numerator: 1, denominator: 2, expected: 0.5 },
+    // An exact 5th-decimal tie rounds half away from zero, as the column does.
+    // The multiply-and-round this replaced gave 0.0001 and -1.2345 here.
+    { ratio: 0.00015, numerator: 15, denominator: 100_000, expected: 0.0002 },
+    {
+      ratio: -1.23455,
+      numerator: -123_455,
+      denominator: 100_000,
+      expected: -1.2346,
+    },
     // Not numbers. Infinity over Infinity is NaN, which no comparison against
     // the limit rejects; the guard has to say it is not finite.
     {

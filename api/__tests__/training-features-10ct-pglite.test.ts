@@ -20,6 +20,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
+import { COLUMN_TYPES_10CT } from '../_lib/build-features-types.js';
 import { applyMigration } from './pglite-migrations';
 
 /**
@@ -170,6 +171,25 @@ describe('migration #214: the 23 morning-safe columns', () => {
         byName.get(twin),
       );
     }
+  });
+
+  it('has each column’s type in COLUMN_TYPES_10CT, the table setFitted fits values by', async () => {
+    await apply214();
+
+    const catalog = Object.fromEntries(
+      (await columns(NEW_NAMES)).map((c) => [c.name, c.type]),
+    );
+
+    // The same names and the same types as the catalog prints them: a wrong
+    // precision there would round or reject a value the column holds.
+    expect(
+      Object.fromEntries(
+        Object.entries(COLUMN_TYPES_10CT).map(([name, type]) => [
+          name,
+          typeof type === 'string' ? type : `numeric(${type[0]},${type[1]})`,
+        ]),
+      ),
+    ).toEqual(catalog);
   });
 
   it('makes every one nullable with no default', async () => {

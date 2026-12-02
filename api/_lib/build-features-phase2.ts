@@ -15,7 +15,7 @@
  */
 
 import type { NeonQueryFunction } from '@neondatabase/serverless';
-import type { FeatureRow } from './build-features-types.js';
+import { fitDecimal, type FeatureRow } from './build-features-types.js';
 import { getDarkPoolLevels } from './dark-pool-query.js';
 import { nextEventGap, summarizeDayEvents } from './economic-event-features.js';
 import { fetchMaxPain } from './max-pain.js';
@@ -98,25 +98,23 @@ export function isWithinUWWindow(
 
 type Sql = NeonQueryFunction<false, false>;
 
-/** What rounds a value to the 4 decimals (the scale) of a NUMERIC(8,4): 10^4. */
-const NUMERIC_8_4_SCALE_FACTOR = 10 ** 4;
-
-/**
- * The first |value| a NUMERIC(8,4) cannot hold: its 8 digits less the 4
- * decimals leave 4 integer digits, so the limit is 10^(8 - 4) = 10,000.
- */
-const NUMERIC_8_4_LIMIT = 10 ** (8 - 4);
-
 /**
  * Round a ratio to the 4 decimals of a NUMERIC(8,4) column, or return null
  * when the rounded value has more than 4 integer digits (|value| >= 10000) or
  * is not a number (NaN, or an infinity).
  *
- * Postgres rounds to the column's scale first and then checks the range, so
- * this does the same: 9999.99996 rounds to 10000 and is out of range. An
- * out-of-range value fails the whole row's upsert, not just its own column
- * (dp_support_resistance_ratio was 35,853 on 2026-03-26 and that date's
- * features never rebuilt).
+ * This is `fitDecimal(value, 8, 4)`. Postgres rounds to the column's scale
+ * first and then checks the range, so that does the same: 9999.99996 rounds to
+ * 10000 and is out of range. An out-of-range value fails the whole row's
+ * upsert, not just its own column (dp_support_resistance_ratio was 35,853 on
+ * 2026-03-26 and that date's features never rebuilt).
+ *
+ * A tie rounds half away from zero on the value's shortest decimal text, as
+ * Postgres does. The multiply-and-round this replaces could differ from that
+ * by 0.0001 at an exact 5th-decimal tie: 0.00015 gave 0.0001 (the product is
+ * 1.4999999999999998) where it now gives 0.0002, and -1.23455 gave -1.2345
+ * (Math.round rounds a negative tie toward +Infinity) where it now gives
+ * -1.2346.
  *
  * This only prevents the overflow. A null here does not always clear the
  * stored value, because the upsert keeps the existing value over a null
@@ -127,11 +125,7 @@ const NUMERIC_8_4_LIMIT = 10 ** (8 - 4);
  *   are, so the null replaces the stored value (dpDayComplete, below).
  */
 function roundToNumeric84(value: number): number | null {
-  const rounded =
-    Math.round(value * NUMERIC_8_4_SCALE_FACTOR) / NUMERIC_8_4_SCALE_FACTOR;
-  return !Number.isFinite(rounded) || Math.abs(rounded) >= NUMERIC_8_4_LIMIT
-    ? null
-    : rounded;
+  return fitDecimal(value, 8, 4);
 }
 
 /**
