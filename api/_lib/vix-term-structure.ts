@@ -27,6 +27,7 @@
  */
 
 import { z } from 'zod';
+import { getETToday } from '../../src/utils/timezone.js';
 import { isMarketOpen } from './cron-helpers.js';
 import logger from './logger.js';
 import { limiterRedis, safeRedis, safeRedisVoid } from './redis.js';
@@ -168,6 +169,46 @@ function quoteAsOf(nowMs: number, a?: number, b?: number): string {
   return new Date(ms).toISOString();
 }
 
+/**
+ * ET date of the last missing-`$VIX3M` Sentry warning this instance sent.
+ * The endpoint is polled every 30 s, so a missing quote would otherwise send
+ * an event per poll. It holds one value, so it needs no eviction; a new
+ * instance sends once more for the same date.
+ */
+let lastVix3mMissingReport: string | null = null;
+
+/** What the missing-`$VIX3M` event carries: symbol names and issue paths. */
+type Vix3mMissingDetails = {
+  schwabErrors: unknown;
+  issues: z.ZodError['issues'];
+  keys: string[];
+};
+
+/**
+ * Sentry's logs are mostly dropped, so the `logger.warn` for a missing
+ * `$VIX3M` alone left no trace of the term-structure rules never firing. Sends
+ * once per ET date per instance, and only while the cash session is open:
+ * before the open and after the close a missing quote is routine, so it
+ * neither alarms nor uses up the day's one event. The metric and the log line
+ * still fire on every poll. A lapsed Schwab login is a separate, known state
+ * (`vix_term.live_logged_out`) and never reaches this.
+ */
+function reportVix3mMissing(details: Vix3mMissingDetails): void {
+  if (!isMarketOpen()) return;
+  const today = getETToday();
+  if (lastVix3mMissingReport === today) return;
+  // Recorded before the send, so a Sentry that throws loses this one event,
+  // not one per poll. The throw reaches fetchSchwabQuotes's catch, which
+  // counts `live_unavailable` and returns the same NO_QUOTES as a miss.
+  lastVix3mMissingReport = today;
+  Sentry.captureMessage('vix term: Schwab returned no usable $VIX3M quote', {
+    level: 'warning',
+    fingerprint: ['vix-term-vix3m-missing'],
+    tags: { feature: 'vix_term' },
+    extra: details,
+  });
+}
+
 function liveUnavailable(
   details: Record<string, unknown>,
   msg: string,
@@ -222,11 +263,18 @@ async function fetchSchwabQuotes(): Promise<SchwabVixQuotes> {
     }
     const vix3m = schwabIndexQuoteSchema.safeParse(data[SCHWAB_VIX3M]);
     if (!vix3m.success) {
+      const schwabErrors = data.errors ?? null;
       metrics.increment('vix_term.vix3m_quote_missing');
       logger.warn(
-        { schwabErrors: data.errors ?? null },
+        { schwabErrors },
         'vix term: Schwab returned no usable $VIX3M quote — no VIX/VIX3M ratio',
       );
+      // After the log, so a Sentry that throws cannot skip it.
+      reportVix3mMissing({
+        schwabErrors,
+        issues: vix3m.error.issues,
+        keys: Object.keys(data),
+      });
       return NO_QUOTES;
     }
     const v = vix.data.quote;

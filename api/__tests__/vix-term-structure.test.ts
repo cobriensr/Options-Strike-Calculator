@@ -299,6 +299,195 @@ describe('fetchVixTermStructure', () => {
     );
   });
 
+  // The once-per-ET-date guard is module state that outlives a test, so each
+  // test here runs on its own ET dates, and a silent test starts on a date
+  // the previous test did not use. Otherwise a test could pass on the guard
+  // alone, without the path it names. Every date is in the cash session
+  // unless the test is about the hours.
+  describe('a missing $VIX3M quote raises one Sentry warning per ET date, in session', () => {
+    const MESSAGE = 'vix term: Schwab returned no usable $VIX3M quote';
+    /** `vix3mMissing()`'s response: $VIX there, $VIX3M absent, one error. */
+    const CONTEXT = {
+      level: 'warning',
+      fingerprint: ['vix-term-vix3m-missing'],
+      tags: { feature: 'vix_term' },
+      extra: {
+        schwabErrors: { invalidSymbols: ['$VIX3M'] },
+        issues: [expect.objectContaining({ code: 'invalid_type', path: [] })],
+        keys: ['$VIX', 'errors'],
+      },
+    };
+
+    /** $VIX present, $VIX3M rejected: Schwab's partial response. */
+    function vix3mMissing() {
+      mockSchwabFetch.mockResolvedValueOnce(
+        schwabOk({
+          $VIX: schwabQuote(16.5, VIX_TRADE_MS, 16.39),
+          errors: { invalidSymbols: ['$VIX3M'] },
+        }),
+      );
+      uwReturns(uwWrapped(UW_MARKET));
+    }
+
+    it('sends one warning with the stable fingerprint and the feature tag', async () => {
+      vi.setSystemTime(new Date('2026-11-02T15:00:00.000Z'));
+      vix3mMissing();
+
+      const result = await fetchVixTermStructure();
+
+      expect(result.live).toBeNull();
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(MESSAGE, CONTEXT);
+    });
+
+    it('sends nothing for a second miss on the same ET date, and again on the next date', async () => {
+      vi.setSystemTime(new Date('2026-11-03T15:00:00.000Z')); // 10 AM ET
+      vix3mMissing();
+      await fetchVixTermStructure();
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(new Date('2026-11-03T20:00:00.000Z')); // 3 PM ET
+      vix3mMissing();
+      await fetchVixTermStructure();
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(new Date('2026-11-04T15:00:00.000Z'));
+      vix3mMissing();
+      await fetchVixTermStructure();
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(2);
+      expect(Sentry.captureMessage).toHaveBeenLastCalledWith(MESSAGE, CONTEXT);
+
+      // Only the Sentry event is once a day: every miss still counts and logs.
+      expect(metrics.increment).toHaveBeenCalledTimes(3);
+      expect(metrics.increment).toHaveBeenCalledWith(
+        'vix_term.vix3m_quote_missing',
+      );
+      expect(logger.warn).toHaveBeenCalledTimes(3);
+    });
+
+    it('carries the zod issues of a $VIX3M entry with no lastPrice, and the response keys', async () => {
+      vi.setSystemTime(new Date('2026-11-05T15:00:00.000Z'));
+      mockSchwabFetch.mockResolvedValueOnce(
+        schwabOk({
+          $VIX: schwabQuote(16.5, VIX_TRADE_MS),
+          $VIX3M: { quote: {} },
+        }),
+      );
+      uwReturns(uwWrapped(UW_MARKET));
+
+      await fetchVixTermStructure();
+
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(MESSAGE, {
+        level: 'warning',
+        fingerprint: ['vix-term-vix3m-missing'],
+        tags: { feature: 'vix_term' },
+        extra: {
+          schwabErrors: null,
+          issues: [
+            expect.objectContaining({
+              code: 'invalid_type',
+              path: ['quote', 'lastPrice'],
+            }),
+          ],
+          keys: ['$VIX', '$VIX3M'],
+        },
+      });
+    });
+
+    it('sends nothing before the open, and leaves that ET date unspent for the session', async () => {
+      vi.setSystemTime(new Date('2026-11-17T12:00:00.000Z')); // 7 AM ET
+      vix3mMissing();
+      await fetchVixTermStructure();
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      // The metric still counts the miss: only the Sentry event is gated.
+      expect(metrics.increment).toHaveBeenCalledWith(
+        'vix_term.vix3m_quote_missing',
+      );
+
+      vi.setSystemTime(new Date('2026-11-17T15:00:00.000Z')); // 10 AM ET
+      vix3mMissing();
+      await fetchVixTermStructure();
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['after the close', '2026-11-18T22:00:00.000Z'], // 5 PM ET
+      ['on a weekend', '2026-11-14T15:00:00.000Z'], // Saturday
+    ])('sends nothing %s', async (_when, at) => {
+      vi.setSystemTime(new Date(at));
+      vix3mMissing();
+
+      const result = await fetchVixTermStructure();
+
+      expect(result.live).toBeNull();
+      expect(metrics.increment).toHaveBeenCalledWith(
+        'vix_term.vix3m_quote_missing',
+      );
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('keeps the result and the log when Sentry itself throws, and still spends the date', async () => {
+      vi.setSystemTime(new Date('2026-11-16T15:00:00.000Z'));
+      const boom = new Error('sentry transport down');
+      vi.mocked(Sentry.captureMessage).mockImplementationOnce(() => {
+        throw boom;
+      });
+      vix3mMissing();
+
+      const result = await fetchVixTermStructure();
+
+      expect(result.live).toBeNull();
+      expect(result.priorClose).toBeNull();
+      expect(result.futuresRegime).toBe('CONTANGO');
+      // The missing-quote log is written before the send, so the throw
+      // cannot skip it.
+      expect(logger.warn).toHaveBeenCalledWith(
+        { schwabErrors: { invalidSymbols: ['$VIX3M'] } },
+        expect.stringContaining('no usable $VIX3M quote'),
+      );
+      // The throw lands in fetchSchwabQuotes's catch.
+      expect(Sentry.captureException).toHaveBeenCalledWith(boom);
+      expect(metrics.increment).toHaveBeenCalledWith(
+        'vix_term.live_unavailable',
+      );
+
+      // The date was recorded before the send: the next poll does not retry.
+      vix3mMissing();
+      await fetchVixTermStructure();
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('sends nothing when both quotes are valid', async () => {
+      vi.setSystemTime(new Date('2026-11-12T15:00:00.000Z'));
+      liveQuotes();
+      uwReturns(uwWrapped(UW_MARKET));
+
+      const result = await fetchVixTermStructure();
+
+      expect(result.live).not.toBeNull();
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('sends nothing when the Schwab login has lapsed', async () => {
+      vi.setSystemTime(new Date('2026-11-13T15:00:00.000Z'));
+      mockSchwabFetch.mockResolvedValueOnce({
+        ok: false,
+        error: '[SCHWAB_TOKEN_EXPIRED] re-auth',
+        status: 401,
+        code: 'SCHWAB_TOKEN_EXPIRED',
+      });
+      uwReturns(uwWrapped(UW_MARKET));
+
+      const result = await fetchVixTermStructure();
+
+      expect(result.live).toBeNull();
+      expect(metrics.increment).toHaveBeenCalledWith(
+        'vix_term.live_logged_out',
+      );
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+  });
+
   it('reports live_unavailable and warns when the Schwab call fails', async () => {
     mockSchwabFetch.mockResolvedValueOnce({
       ok: false,
