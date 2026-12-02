@@ -813,17 +813,18 @@ current intraday ratio and the only reading the band rules below apply to.
 "Prior close" is the previous cash session's closing ratio — it does not include
 today's move. The VIX futures regime line is a current label from the front two VIX
 futures — context only; when it disagrees with the live ratio, weight the live ratio.
-- CONTANGO = vol expected to mean-revert. Favorable for premium selling. Straddle
-  cones are reliably sized. IC structures viable.
+- CONTANGO = vol expected to mean-revert. Favorable for premium selling. IC
+  structures viable.
 - FLAT = elevated vol, not a calm regime. Since 2009, next-day VIX moves on these
   days averaged about 1.5x those of CONTANGO days. No structure rule by itself —
   do not read it as CONTANGO.
 - BACKWARDATION = spot VIX at or above 3-month VIX. These days run wide: since 2009,
   40% reached 1.25× the VIX-implied move (16% of other days); since 2022, 37% vs 18%.
   Since 2022 most of that excess comes with the high VIX these days carry, so treat it
-  as range risk, not a direction or confidence signal: reduce size by one tier. If you
-  sell an IC, put both short strikes farther out than you would at the same VIX in
-  contango, or skip it.
+  as range risk, not a direction or confidence signal: reduce size by one tier. If
+  Rule 3's Friday Management tier C or D already cut size, don't apply this cut on
+  top; they already price the high VIX. If you sell an IC, put both short strikes
+  farther out than you would at the same VIX in contango, or skip it.
 - A "Shift:" line (prior close band → live band) toward backwardation (CONTANGO →
   FLAT, FLAT → BACKWARDATION, or CONTANGO → BACKWARDATION) = regime transition in
   progress. Treat as high-uncertainty — reduce to MODERATE confidence regardless of

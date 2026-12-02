@@ -165,11 +165,12 @@ describe('analyze system prompt — VIX term structure from VIX/VIX3M', () => {
 // The four band bullets of the VIX Term Structure block, each on one line
 // (the prompt wraps them; the tests compare with whitespace collapsed).
 const CONTANGO_BULLET =
-  '- CONTANGO = vol expected to mean-revert. Favorable for premium selling. Straddle cones are reliably sized. IC structures viable.';
+  '- CONTANGO = vol expected to mean-revert. Favorable for premium selling. IC structures viable.';
 const FLAT_BULLET =
   '- FLAT = elevated vol, not a calm regime. Since 2009, next-day VIX moves on these days averaged about 1.5x those of CONTANGO days. No structure rule by itself — do not read it as CONTANGO.';
-const BACKWARDATION_BULLET =
-  '- BACKWARDATION = spot VIX at or above 3-month VIX. These days run wide: since 2009, 40% reached 1.25× the VIX-implied move (16% of other days); since 2022, 37% vs 18%. Since 2022 most of that excess comes with the high VIX these days carry, so treat it as range risk, not a direction or confidence signal: reduce size by one tier. If you sell an IC, put both short strikes farther out than you would at the same VIX in contango, or skip it.';
+const RULE3_SENTENCE =
+  "If Rule 3's Friday Management tier C or D already cut size, don't apply this cut on top; they already price the high VIX.";
+const BACKWARDATION_BULLET = `- BACKWARDATION = spot VIX at or above 3-month VIX. These days run wide: since 2009, 40% reached 1.25× the VIX-implied move (16% of other days); since 2022, 37% vs 18%. Since 2022 most of that excess comes with the high VIX these days carry, so treat it as range risk, not a direction or confidence signal: reduce size by one tier. ${RULE3_SENTENCE} If you sell an IC, put both short strikes farther out than you would at the same VIX in contango, or skip it.`;
 const SHIFT_BULLET =
   '- A "Shift:" line (prior close band → live band) toward backwardation (CONTANGO → FLAT, FLAT → BACKWARDATION, or CONTANGO → BACKWARDATION) = regime transition in progress. Treat as high-uncertainty — reduce to MODERATE confidence regardless of other signals. A shift the other way (vol easing) adds no rule; apply the live band\'s rule.';
 
@@ -184,16 +185,45 @@ describe('analyze system prompt — the BACKWARDATION bullet sizes down as range
     expect(PROMPT.match(/^- BACKWARDATION =/gm)).toHaveLength(1);
   });
 
-  it('leaves the CONTANGO, FLAT and Shift bullets unchanged, in order around it', () => {
+  it('keeps the four band bullets in order, with FLAT and Shift as they were', () => {
     expect(collapsed).toContain(
       `${CONTANGO_BULLET} ${FLAT_BULLET} ${BACKWARDATION_BULLET} ${SHIFT_BULLET}`,
     );
+  });
+
+  it("skips the backwardation cut only where Rule 3's tier C or D already cut size", () => {
+    const bullet = collapsed.slice(
+      collapsed.indexOf('- BACKWARDATION ='),
+      collapsed.indexOf('- A "Shift:" line'),
+    );
+    expect(bullet).toContain(RULE3_SENTENCE);
+    expect(bullet).toContain('tier C or D');
+  });
+
+  it('points at Rule 3 words that are still the real ones: tiers C and D cut size, the others do not', () => {
+    expect(PROMPT).toContain('RULE 3: Friday Management\n');
+    const rule3 = PROMPT.slice(
+      PROMPT.indexOf('RULE 3: Friday Management\n'),
+      PROMPT.indexOf('RULE 4:'),
+    );
+    const tier = (letter: string) =>
+      rule3.split('\n').find((l) => l.startsWith(`${letter}) `)) ?? '';
+
+    expect(tier('C')).toContain('VIX1D extreme inversion IS present');
+    expect(tier('C')).toContain('Reduce size by one tier');
+    expect(tier('D')).toContain('VIX1D extreme inversion IS present');
+    expect(tier('D')).toContain('Reduce size by two tiers');
+    for (const letter of ['A', 'B', 'E']) {
+      expect(tier(letter)).not.toBe('');
+      expect(tier(letter)).not.toMatch(/reduce size/i);
+    }
   });
 
   it.each([
     'market expects vol to peak TODAY',
     'Straddle cones may be understated',
     'Widen IC strikes by 5-10 pts',
+    'reliably sized',
   ])('no longer says "%s"', (phrase) => {
     // Collapsed: the old bullet wrapped inside "Straddle / cones", so a
     // raw-text check on that phrase could never fail.
