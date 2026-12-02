@@ -4195,6 +4195,78 @@ describe('upsertFeatures: the realized-vol and iv_rank columns as of 10:00 CT', 
   );
 });
 
+describe('upsertFeatures: the strike-ladder columns as of 10:00 CT', () => {
+  /** Each new column, with the end-of-day twin it sits beside. */
+  const TWINS: ReadonlyArray<readonly [string, string]> = [
+    ['charm_slope_10ct', 'charm_slope'],
+    ['gamma_wall_above_dist_10ct', 'gamma_wall_above_dist'],
+    ['gamma_wall_below_dist_10ct', 'gamma_wall_below_dist'],
+    ['neg_gamma_nearest_dist_10ct', 'neg_gamma_nearest_dist'],
+    ['gamma_asymmetry_10ct', 'gamma_asymmetry'],
+    ['charm_max_pos_dist_10ct', 'charm_max_pos_dist'],
+    ['charm_max_neg_dist_10ct', 'charm_max_neg_dist'],
+    ['charm_pattern_10ct', 'charm_pattern'],
+  ];
+  const NEW_COLUMNS = TWINS.map(([name]) => name);
+
+  /** A row whose sixteen values differ from each other. */
+  const row = (): FeatureRow => ({
+    date: '2026-03-24',
+    charm_slope: 12.5,
+    gamma_wall_above_dist: 35,
+    gamma_wall_below_dist: 20,
+    neg_gamma_nearest_dist: 15,
+    gamma_asymmetry: 1.25,
+    charm_max_pos_dist: 40,
+    charm_max_neg_dist: -30,
+    charm_pattern: 'mixed',
+    charm_slope_10ct: -7.75,
+    gamma_wall_above_dist_10ct: 45,
+    gamma_wall_below_dist_10ct: 25,
+    neg_gamma_nearest_dist_10ct: 10,
+    gamma_asymmetry_10ct: 0.8,
+    charm_max_pos_dist_10ct: 55,
+    charm_max_neg_dist_10ct: -35,
+    charm_pattern_10ct: 'all_negative',
+  });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSql.mockResolvedValue([]);
+  });
+
+  it('binds each new value to its own column, and its twin to the twin', async () => {
+    const features = row();
+
+    await upsertFeatures(features);
+
+    for (const [name, twin] of TWINS) {
+      expect(featureUpsertValue(name), name).toBe(features[name]);
+      expect(featureUpsertValue(twin), twin).toBe(features[twin]);
+    }
+  });
+
+  it('keeps the stored value on a conflict, with COALESCE, for each', async () => {
+    await upsertFeatures(row());
+
+    const sql = sqlText(featureUpserts()[0]!);
+    for (const name of NEW_COLUMNS) {
+      expect(sql).toContain(
+        `${name} = COALESCE(EXCLUDED.${name}, training_features.${name})`,
+      );
+    }
+  });
+
+  it.each(NEW_COLUMNS)(
+    'does not count %s toward feature_completeness',
+    (name) => {
+      // One filled feature and one key left null: if the key counted, the
+      // fraction would be 1 of 2.
+      expect(computeCompleteness({ vix: 18, [name]: null })).toBe(1);
+    },
+  );
+});
+
 // ── upsertFeatures overwrite option ─────────────────────────
 // The default statement keeps the stored value whenever the new one is NULL.
 // `overwrite` names the columns a rebuild may replace, NULLs included. Each

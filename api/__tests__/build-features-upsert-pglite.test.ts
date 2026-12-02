@@ -41,9 +41,10 @@ import type { FeatureRow } from '../_lib/build-features-types.js';
 // Every migration that creates training_features (#9) or adds a column the
 // INSERT writes. Each stands alone, so they apply in order. Add the id of any
 // migration that adds a training_features column the INSERT writes; until then
-// this file's INSERT fails on the missing column. #214's 23 columns are only
-// partly written yet (the PCR four, the realized-vol and iv_rank four and the
-// dark-pool seven), but the table has all of them, as in production.
+// this file's INSERT fails on the missing column. #214's 23 columns are all
+// written (the PCR four, the realized-vol and iv_rank four, the dark-pool
+// seven and the strike-ladder eight), and the table has all of them, as in
+// production.
 const TRAINING_FEATURES_MIGRATIONS = [
   9, 11, 21, 22, 24, 26, 29, 31, 33, 61, 213, 214,
 ];
@@ -356,5 +357,74 @@ describe('the PCR columns as of 10:00 CT against the real table', () => {
       pcr_range_10ct: 0.5,
       pcr_spike_count_10ct: 3,
     });
+  });
+});
+
+describe('the strike-ladder columns as of 10:00 CT against the real table', () => {
+  /** Each numeric twin and its `_10ct` column; the two text ones follow. */
+  const NUMERIC_COLUMNS = [
+    'charm_slope',
+    'gamma_wall_above_dist',
+    'gamma_wall_below_dist',
+    'neg_gamma_nearest_dist',
+    'gamma_asymmetry',
+    'charm_max_pos_dist',
+    'charm_max_neg_dist',
+  ].flatMap((twin) => [twin, `${twin}_10ct`]);
+
+  async function storedStrike(): Promise<
+    Record<string, number | string | null>
+  > {
+    const selected = [
+      ...NUMERIC_COLUMNS.map((c) => c + '::float8 AS ' + c),
+      'charm_pattern',
+      'charm_pattern_10ct',
+    ].join(', ');
+    const { rows } = await pg.query<Record<string, number | string | null>>(
+      `SELECT ${selected} FROM training_features WHERE date = $1`,
+      [DATE],
+    );
+    return rows[0]!;
+  }
+
+  /** Sixteen values that differ from each other: the stored row, read back. */
+  const VALUES: Record<string, number | string> = {
+    charm_slope: 12.5,
+    gamma_wall_above_dist: 35,
+    gamma_wall_below_dist: 20,
+    neg_gamma_nearest_dist: 15,
+    gamma_asymmetry: 1.25,
+    charm_max_pos_dist: 40,
+    charm_max_neg_dist: -30,
+    charm_pattern: 'mixed',
+    // Too wide for a DECIMAL(10,x): it needs the NUMERIC(20,4) of its twin.
+    charm_slope_10ct: -1234567890123.45,
+    gamma_wall_above_dist_10ct: 45,
+    gamma_wall_below_dist_10ct: 25,
+    neg_gamma_nearest_dist_10ct: 10,
+    gamma_asymmetry_10ct: 0.8,
+    charm_max_pos_dist_10ct: 55,
+    charm_max_neg_dist_10ct: -35,
+    charm_pattern_10ct: 'all_negative',
+  };
+
+  it('stores each value in its own column, and its twin in the twin', async () => {
+    await upsertFeatures({ date: DATE, ...VALUES });
+
+    expect(await storedStrike()).toEqual(VALUES);
+  });
+
+  it('keeps the stored values when a later rebuild has none', async () => {
+    await upsertFeatures({ date: DATE, ...VALUES });
+    // A later rebuild with no snapshot in the window, or a failed read: the
+    // eight are unset or NULL.
+    await upsertFeatures({
+      date: DATE,
+      charm_slope_10ct: null,
+      gamma_wall_above_dist_10ct: null,
+      charm_pattern_10ct: null,
+    });
+
+    expect(await storedStrike()).toEqual(VALUES);
   });
 });
