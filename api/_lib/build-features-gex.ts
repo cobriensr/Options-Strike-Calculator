@@ -20,8 +20,7 @@ import {
   setFitted,
   strikeWindowStart,
 } from './build-features-types.js';
-import logger from './logger.js';
-import { Sentry } from './sentry.js';
+import { reportFailedMorningRead } from './build-features-report.js';
 
 /** Classify charm pattern from per-strike data. */
 function classifyCharmPattern(
@@ -268,23 +267,6 @@ export function strikeFeaturesAt10ct(
 }
 
 /**
- * A read of the strike snapshot as of 10:00 CT failed. Sentry gets the error
- * with the group's tag and fingerprint (one issue however many dates fail),
- * and the log a warning. The caller leaves the eight columns unset and returns
- * `morningReadOk: false`.
- */
-function reportFailedStrikeRead(err: unknown, dateStr: string): void {
-  Sentry.captureException(err, {
-    tags: { feature_group: 'strike' },
-    fingerprint: ['build-features-10ct-read', 'strike'],
-  });
-  logger.warn(
-    { err, date: dateStr },
-    'build-features: strike snapshot read failed, the strike _10ct columns are left unset',
-  );
-}
-
-/**
  * Sets the strike-ladder features of `dateStr` as of 10:00 CT on `features`:
  * the ladder of the day's last SPX 0DTE snapshot stamped from 08:30 CT up to
  * before 10:00 CT (`strikeSnapshotAt10ct`), measured from that snapshot's own
@@ -311,7 +293,12 @@ export async function engineerStrikeFeatures10ct(
       ORDER BY timestamp ASC
     `) as { timestamp: string | Date }[];
   } catch (err) {
-    reportFailedStrikeRead(err, dateStr);
+    reportFailedMorningRead(
+      'strike',
+      err,
+      dateStr,
+      'build-features: strike snapshot stamps read failed, the strike _10ct columns are left unset',
+    );
     return { morningReadOk: false };
   }
 
@@ -333,7 +320,12 @@ export async function engineerStrikeFeatures10ct(
       ORDER BY strike ASC
     `) as StrikeRow[];
   } catch (err) {
-    reportFailedStrikeRead(err, dateStr);
+    reportFailedMorningRead(
+      'strike',
+      err,
+      dateStr,
+      'build-features: strike snapshot rows read failed, the strike _10ct columns are left unset',
+    );
     return { morningReadOk: false };
   }
 

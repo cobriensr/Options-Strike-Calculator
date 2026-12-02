@@ -18,8 +18,8 @@ import {
 } from './build-features-types.js';
 import { getETTime, getETDateStr } from '../../src/utils/timezone.js';
 import { ALERT_THRESHOLDS } from './alert-thresholds.js';
+import { reportFailedMorningRead } from './build-features-report.js';
 import logger from './logger.js';
-import { Sentry } from './sentry.js';
 
 // ── Types ──────────────────────────────────────────────────
 
@@ -261,12 +261,10 @@ export async function engineerMonitorFeatures(
       ORDER BY timestamp ASC
     `) as RatioRow[];
   } catch (err) {
-    Sentry.captureException(err, {
-      tags: { feature_group: 'pcr' },
-      fingerprint: ['build-features-10ct-read', 'pcr'],
-    });
-    logger.warn(
-      { err, date: dateStr },
+    reportFailedMorningRead(
+      'pcr',
+      err,
+      dateStr,
       'build-features: PCR read failed, the pcr columns are left unset',
     );
     morningReadOk = false;

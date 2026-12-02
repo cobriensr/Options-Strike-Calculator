@@ -20,6 +20,7 @@ import {
   setFitted,
   type FeatureRow,
 } from './build-features-types.js';
+import { reportFailedMorningRead } from './build-features-report.js';
 import { neonDateStr } from './db-date.js';
 import {
   getDarkPoolLevels,
@@ -173,26 +174,6 @@ export async function addPrevDayFeatures(
       features.prev_day_vix_change = vixNow - Number(prev.vix_close);
     }
   }
-}
-
-/**
- * A read of a 10:00 CT feature group failed. Sentry gets the error with the
- * group's tag and fingerprint (one issue per group, however many dates fail),
- * and the log a warning. The caller leaves the group's columns unset and
- * returns `morningReadOk: false`, which makes the cron report the date
- * `partial` rather than `success`.
- */
-function reportFailedMorningRead(
-  group: string,
-  err: unknown,
-  dateStr: string,
-  message: string,
-): void {
-  Sentry.captureException(err, {
-    tags: { feature_group: group },
-    fingerprint: ['build-features-10ct-read', group],
-  });
-  logger.warn({ err, date: dateStr }, message);
 }
 
 /** The newest `returns + 1` prices' log returns as an annualized vol, in percent. */
