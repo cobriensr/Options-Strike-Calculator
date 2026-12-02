@@ -30,7 +30,8 @@ sidecar/          Railway Python service (NOT Vercel). Ingests no market data (D
                   queries over the frozen archive on the /data volume. Writes nothing to Neon: DATABASE_URL
                   (psycopg2) backs only the /health db check, and the boot DB check is non-fatal.
                   Theta Data Terminal + /takeit/multileg-classify fallback removed 2026-10-02.
-                  Own requirements.txt (runtime) + requirements-dev.txt (test/lint), Dockerfile. Sentry SDK for error tracking
+                  Own requirements.in (runtime ranges, the file to edit) + requirements.txt (its uv-compiled lock, every package pinned,
+                  installed as is by the Dockerfile) + requirements-dev.txt (test/lint), Dockerfile. Sentry SDK for error tracking
                   vercel.json ignoreCommand skips deploys for sidecar/, uw-stream/, nightly/, ml/, scripts/, pine/, docs/, *.md changes
 
 uw-stream/        UnusualWhales websocket consumer (Python, Railway, NOT Vercel)
@@ -49,7 +50,8 @@ uw-stream/        UnusualWhales websocket consumer (Python, Railway, NOT Vercel)
                   volume, only moves forward, and is stored in futures_front_month; every bar records its `contract`.
                   No DX, VX, ES options or TBBO/OFI (VIX term structure: VIX/VIX3M).
                   Sentry tagged server_name=uw-stream; UW_API_KEY required (Advanced tier for WS access).
-                  Own Dockerfile, README.md, requirements.txt (runtime) + requirements-dev.txt (test/lint), conftest.py — own pytest suite under tests/.
+                  Own Dockerfile, README.md, requirements.in (runtime ranges, the file to edit) + requirements.txt (its uv-compiled lock,
+                  every package pinned) + requirements-dev.txt (test/lint), conftest.py — own pytest suite under tests/.
 
 nightly/          Full Tape lander and post-tape steps (Python, Railway cron service `nightly`, NOT Vercel). Tue–Sat 07:15 UTC
                   (a cron set on the Railway service, the morning after each session) it downloads each missing session's UW options Full Tape, converts it
@@ -68,7 +70,8 @@ nightly/          Full Tape lander and post-tape steps (Python, Railway cron ser
                   `takeit-drift` also writes `ml_`-prefixed metric rows to `takeit_health_daily`; the other research steps only read Neon.
                   Runs once and exits: 0 ok, 1 a day did not land or a step failed or was skipped, 2 bad config, 3 watchdog, 143 SIGTERM.
                   Sentry server_name=nightly plus the `nightly-tape` cron monitor. Env: UW_API_KEY, R2_*, DATABASE_URL, SENTRY_DSN.
-                  Own Dockerfile, README.md (runbook and alert meanings), requirements.txt + requirements-dev.txt,
+                  Own Dockerfile, README.md (runbook and alert meanings), requirements.in (the file to edit) + requirements.txt
+                  (its uv-compiled lock, every package pinned) + requirements-dev.txt,
                   conftest.py — own pytest suite under tests/. Spec: docs/superpowers/specs/2026-10-28-nightly-pipeline-automation-design.md
                   (interval-ba-tape: 2026-11-24-interval-ba-rebuild-design.md).
 

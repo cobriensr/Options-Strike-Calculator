@@ -70,6 +70,15 @@ Sidecar is the canonical owner of these in **Railway**, not Vercel. `.env.exampl
 
 `DATABASE_URL` now exists only for the `/health` db check: since Theta was removed, no sidecar route reads or writes Neon. It is still required at boot; removing it is a separate decision.
 
+## Dependencies
+
+`requirements.in` is the file to edit: the ranges, the caps and the pins, each with the reason on its line. `requirements.txt` is generated from it and pins every package, transitive ones included, so a Railway build installs exactly what the file names and only a commit changes a version. Do not edit it by hand.
+
+- To change a range, edit `requirements.in`, then run the command in the first lines of `requirements.txt` (`uv pip compile --universal --python-version 3.12 requirements.in -o requirements.txt`, from `sidecar/`). Every other pin stays. To move one package within its range, add `-P <package>` to that command.
+- Run the tests (`make test-cov`). The Dockerfile installs the file with `--no-deps`, and a `pip check` step fails the build when the file is missing a dependency or holds a pair that does not fit, in which case Railway keeps the current deployment.
+- `requirements-dev.txt` keeps plain ranges: it affects only CI and local tests.
+- A push redeploys the service and briefly takes Take-It scoring down, so land a change on main after 15:00 CT. That holds for an applied Dependabot PR too: this repo applies those on main rather than merging them on GitHub, and the pre-push hook guards only local pushes.
+
 ## Deployment
 
 Railway auto-deploys on push to `main` for this service. `vercel.json`'s `ignoreCommand` skips Vercel deploys for changes confined to `sidecar/`, so Vercel and Railway are independent.

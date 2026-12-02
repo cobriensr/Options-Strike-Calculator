@@ -465,7 +465,7 @@ curl http://localhost:8080/healthz
 curl -H "X-Metrics-Token: $INTERNAL_METRICS_TOKEN" http://localhost:8080/metrics | jq
 ```
 
-`requirements.txt` pulls `tzdata` on Windows for the CT and ET time
+`requirements.in` pulls `tzdata` on Windows for the CT and ET time
 zones. Use a separate UW token for local runs: UW's websocket docs say a
 token connected from more than one machine at a time gets dropped
 connections, so the production key here would knock production's sockets
@@ -482,6 +482,26 @@ ruff check src/ tests/ conftest.py
 ruff format --check src/ tests/ conftest.py
 pytest --cov=src --cov-report=term-missing
 ```
+
+## Dependencies
+
+`requirements.in` is the file to edit: the ranges, the caps and the pins, each with
+the reason on its line. `requirements.txt` is generated from it and pins every
+package, transitive ones included, so a Railway build installs exactly what the file
+names and only a commit changes a version. Do not edit it by hand.
+
+- To change a range, edit `requirements.in`, then run the command in the first lines
+  of `requirements.txt` (`uv pip compile --universal --python-version 3.12
+  requirements.in -o requirements.txt`, from `uw-stream/`). Every other pin stays. To
+  move one package within its range, add `-P <package>` to that command.
+- Run the tests. The Dockerfile installs the file with `--no-deps`, and a `pip check`
+  step fails the build when the file is missing a dependency or holds a pair that does
+  not fit, in which case Railway keeps the current deployment.
+- `requirements-dev.txt` keeps plain ranges: it affects only CI and local tests.
+- A push redeploys the service, so land a change on main after 15:00 CT, when the
+  market is closed. That holds for an applied Dependabot PR too: this repo applies
+  those on main rather than merging them on GitHub, and the pre-push hook guards only
+  local pushes.
 
 ## Deploy
 

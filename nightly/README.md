@@ -1635,6 +1635,28 @@ names, which `enrich-outcomes` and `interval-ba-tape` update, and `lottery-refit
 It uses `/tmp/nightly` as its work dir, which is a Unix path. The one-time seed has its own
 command, under "Seeding `research/` once".
 
+## Dependencies
+
+`requirements.in` is the file to edit: the ranges, the caps and the pins, each with
+the reason on its line. `requirements.txt` is generated from it and pins every
+package, transitive ones included, so a Railway build installs exactly what the file
+names and only a commit changes a version. Do not edit it by hand.
+
+- To change a range, edit `requirements.in`, then run the command in the first lines
+  of `requirements.txt` (`uv pip compile --universal --python-version 3.12
+  requirements.in -o requirements.txt`, from `nightly/`). Every other pin stays. To
+  move one package within its range, add `-P <package>` to that command.
+- Run the tests, including `tests/test_image_layout.py`, which holds the report
+  dependencies' caps in `requirements.in` and their exact pins in `requirements.txt`.
+  The Dockerfile installs the file with `--no-deps`, and a `pip check` step fails the
+  build when the file is missing a dependency or holds a pair that does not fit, in
+  which case Railway keeps the current deployment.
+- `requirements-dev.txt` keeps plain ranges: it affects only CI and local tests.
+- A push redeploys the service, so land a change on main after 15:00 CT and outside
+  07:15 to 12:30 UTC, when the nightly run is going. That holds for an applied
+  Dependabot PR too: this repo applies those on main rather than merging them on
+  GitHub, and the pre-push hook guards only local pushes.
+
 ## Tests
 
 ```bash
