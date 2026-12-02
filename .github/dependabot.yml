@@ -28,21 +28,107 @@ updates:
     cooldown:
       default-days: 7
 
-  - package-ecosystem: 'pip'
+  # The three Railway services (sidecar, uw-stream, nightly) edit requirements.in and
+  # install requirements.txt, which `uv pip compile` writes with every package pinned.
+  # The `uv` ecosystem regenerates that file from the options in its header. Each
+  # entry below has the same shape:
+  #   - `ignore` mirrors every cap and deliberate exact pin in the folder's
+  #     requirements.in, so an update past one never gets a PR. A cap below the next
+  #     minor ignores minor and major updates; a cap below the next major ignores major
+  #     updates; an exact pin ignores minor and major updates. Add one when a
+  #     requirements.in line gains a cap; delete it when the cap goes.
+  #   - one group takes the routine minor and patch updates, so a service gets one
+  #     weekly PR. A major update is its own PR, and so is a ruff bump, because the dev
+  #     files promise that new lint findings arrive in a ruff bump, not in another change.
+  - package-ecosystem: 'uv'
     directory: '/sidecar'
     schedule:
       interval: 'weekly'
     open-pull-requests-limit: 5
     cooldown:
       default-days: 7
+    groups:
+      sidecar-minor-patch:
+        update-types: ['minor', 'patch']
+        exclude-patterns: ['ruff']
+    ignore:
+      # sentry-sdk>=2.0.0,<3 (3.0 rejects the include_local_variables option).
+      - dependency-name: 'sentry-sdk'
+        update-types: ['version-update:semver-major']
+      # duckdb==1.5.6 (2.0 binds the archive's ns timestamps as TIMESTAMPTZ_NS).
+      - dependency-name: 'duckdb'
+        update-types:
+          ['version-update:semver-minor', 'version-update:semver-major']
+      # scikit-learn==1.8.0 (the Take-It calibrators are pickled on 1.8.0; moves
+      # with /ml).
+      - dependency-name: 'scikit-learn'
+        update-types:
+          ['version-update:semver-minor', 'version-update:semver-major']
 
-  - package-ecosystem: 'pip'
+  - package-ecosystem: 'uv'
     directory: '/uw-stream'
     schedule:
       interval: 'weekly'
     open-pull-requests-limit: 5
     cooldown:
       default-days: 7
+    groups:
+      uw-stream-minor-patch:
+        update-types: ['minor', 'patch']
+        exclude-patterns: ['ruff']
+    ignore:
+      # asyncpg==0.32.0 (src/db.py's pool-floor fix is checked against its pool.py).
+      - dependency-name: 'asyncpg'
+        update-types:
+          ['version-update:semver-minor', 'version-update:semver-major']
+      # sentry-sdk>=2.0.0,<3 (3.0 rejects the include_local_variables option).
+      - dependency-name: 'sentry-sdk'
+        update-types: ['version-update:semver-major']
+
+  - package-ecosystem: 'uv'
+    directory: '/nightly'
+    schedule:
+      interval: 'weekly'
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    groups:
+      nightly-minor-patch:
+        update-types: ['minor', 'patch']
+        exclude-patterns: ['ruff']
+    ignore:
+      # Caps below the next major.
+      - dependency-name: 'polars'
+        update-types: ['version-update:semver-major']
+      - dependency-name: 'boto3'
+        update-types: ['version-update:semver-major']
+      - dependency-name: 'sentry-sdk'
+        update-types: ['version-update:semver-major']
+      - dependency-name: 'pydantic'
+        update-types: ['version-update:semver-major']
+      - dependency-name: 'pydantic-settings'
+        update-types: ['version-update:semver-major']
+      - dependency-name: 'pyarrow'
+        update-types: ['version-update:semver-major']
+      # Caps below the next minor.
+      - dependency-name: 'httpx'
+        update-types:
+          ['version-update:semver-minor', 'version-update:semver-major']
+      - dependency-name: 'pandas'
+        update-types:
+          ['version-update:semver-minor', 'version-update:semver-major']
+      - dependency-name: 'numpy'
+        update-types:
+          ['version-update:semver-minor', 'version-update:semver-major']
+      - dependency-name: 'psycopg2-binary'
+        update-types:
+          ['version-update:semver-minor', 'version-update:semver-major']
+      - dependency-name: 'duckdb'
+        update-types:
+          ['version-update:semver-minor', 'version-update:semver-major']
+      - dependency-name: 'matplotlib'
+        update-types:
+          ['version-update:semver-minor', 'version-update:semver-major']
 
   - package-ecosystem: 'github-actions'
     directory: '/'
