@@ -37,8 +37,10 @@
  * an existing file is never overwritten, and the run stops before any write) and
  * does every write in one transaction, 500 dates to a statement, each only where
  * the row still holds the values the read found, the inputs included. A row
- * that changed since is listed and left alone. A failure rolls the whole
- * transaction back and says so, with the backup and the undo command.
+ * that changed since is listed and left alone. The transaction commits all of
+ * its writes or none. A failure says the outcome is not known (a connection
+ * can drop after the commit), how a dry run tells, and that running the apply
+ * again is safe, with the backup and the undo command.
  * `--undo-file F --apply` restores a backup, each bound only where the row still
  * holds the repaired values, and re-inserts a deleted row and its events with
  * their original ids and timestamps. It refuses a backup written for another
@@ -1047,7 +1049,7 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
         plan,
         scope,
         backupFile: null,
-        planFile: opts.planFile,
+        planFile: resolve(opts.planFile ?? ''),
         applied: null,
         database,
       };
@@ -1062,7 +1064,7 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
       plan,
       scope,
       backupFile: applied.backupFile,
-      planFile: opts.planFile,
+      planFile: resolve(opts.planFile ?? ''),
       applied,
       database,
     };
@@ -1097,8 +1099,10 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
 
 /**
  * The backup first, then every write in one transaction. Nothing to write
- * writes no backup. A failure rolls the whole transaction back, and throws with
- * what is and is not done, the backup and the undo command.
+ * writes no backup. The writes are one transaction, which commits all of them
+ * or none. A failure throws with the backup and the undo command, and says the
+ * outcome is not known (the connection can drop after the commit), how a dry
+ * run tells, and that running the apply again is safe.
  */
 async function applyPlan(
   sql: Sql,
@@ -1141,7 +1145,7 @@ async function applyPlan(
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `${why}. The apply's outcome is not known: its ${expected.length} planned writes are one transaction, which commits all of them or none, and this error does not say which (a connection can drop after the commit). Run a dry run to see: it plans nothing to write if the apply committed. Running the apply again is safe, since every write is guarded on the values it expects. Backup: ${backupFile}. To undo what was written: npx tsx scripts/repair-cone-levels.ts --undo-file "${backupFile}" --apply`,
+      `${why}. The apply's outcome is not known: its ${expected.length} planned writes are one transaction, which commits all of them or none, and this error does not say which (a connection can drop after the commit). Run the same command without --apply (and without --all, which only goes with --apply) to see: it plans nothing to write if the apply committed. Running the apply again is safe, since every write is guarded on the values it expects. Backup: ${backupFile}. To undo what was written: npx tsx scripts/repair-cone-levels.ts --undo-file "${backupFile}" --apply`,
       { cause: err },
     );
   }
