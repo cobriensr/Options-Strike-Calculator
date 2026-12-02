@@ -49,13 +49,16 @@
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { resolve } from 'node:path';
 import { z } from 'zod';
 
 import {
   CONE_PARITY_MAX_ERR_PTS,
+  FIXED2_LIMIT,
   computeCone,
   conePassesParity,
+  fixed2,
+  fixed2Text,
 } from '../../api/_lib/cone-math.js';
 import { getDb, withDbRetry } from '../../api/_lib/db.js';
 import { databaseOf, NO_DATABASE } from './db-host.js';
@@ -74,38 +77,14 @@ export type StaleMode = 'skip' | 'delete';
 // ── Values as text ──────────────────────────────────────────────────────────
 
 /** NUMERIC(10,2) holds below 10^8; cone_width's NUMERIC(8,2) below 10^6. */
-const BOUND = { precision: 10, label: 'NUMERIC(10,2)' } as const;
-const WIDTH = { precision: 8, label: 'NUMERIC(8,2)' } as const;
+const BOUND = { limit: 1e8, label: 'NUMERIC(10,2)' } as const;
+const WIDTH = { limit: 1e6, label: 'NUMERIC(8,2)' } as const;
 
 /**
- * `abs` in hundredths, rounded half away from zero on its decimal text. The
- * inputs have at most 4 decimals, so rounding to 4 first recovers the exact
- * decimal that float arithmetic blurred (7265 + 50.65 is 7315.650000000001);
- * `Math.round` or `toFixed(2)` on the binary value would round 2.675 down.
+ * A computed bound as the text its column stores, rounded by `fixed2Text`:
+ * the same rule the compute-cone cron uses, so a row the cron wrote is a row
+ * this finds right. Throws on a value its column cannot hold.
  */
-function hundredths(abs: number): bigint {
-  const [whole = '0', fraction = ''] = (Math.round(abs * 1e4) / 1e4)
-    .toFixed(4)
-    .split('.');
-  return (
-    BigInt(whole + fraction.slice(0, 2)) +
-    ((fraction[2] ?? '0') >= '5' ? 1n : 0n)
-  );
-}
-
-function hundredthsText(units: bigint, negative: boolean): string {
-  const digits = units.toString().padStart(3, '0');
-  const body = `${digits.slice(0, -2)}.${digits.slice(-2)}`;
-  return negative && units !== 0n ? `-${body}` : body;
-}
-
-/**
- * Past this a number's `toFixed` is in exponent form, which `hundredths` cannot
- * read. Far beyond either column, so it only has to be larger than they are.
- */
-const TOO_BIG = 1e12;
-
-/** A computed bound as the text its column stores. Throws on one it cannot hold. */
 function renderBound(
   name: string,
   value: number,
@@ -114,14 +93,12 @@ function renderBound(
   if (!Number.isFinite(value)) {
     throw new RangeError(`${name}: ${value} is not a value a column holds`);
   }
-  if (Math.abs(value) >= TOO_BIG) {
+  const text = Math.abs(value) < column.limit ? fixed2Text(value) : null;
+  // Rounding can carry a value up to the limit (99999999.995 to 100000000.00).
+  if (text == null || Math.abs(Number(text)) >= column.limit) {
     throw new RangeError(`${name}: ${value} does not fit ${column.label}`);
   }
-  const units = hundredths(Math.abs(value));
-  if (units >= 10n ** BigInt(column.precision)) {
-    throw new RangeError(`${name}: ${value} does not fit ${column.label}`);
-  }
-  return hundredthsText(units, value < 0);
+  return text;
 }
 
 /**
@@ -132,10 +109,14 @@ function renderBound(
 function canonical(raw: string): string {
   const text = raw.trim();
   const value = Number(text);
-  if (text === '' || !Number.isFinite(value) || Math.abs(value) >= TOO_BIG) {
+  if (
+    text === '' ||
+    !Number.isFinite(value) ||
+    Math.abs(value) >= FIXED2_LIMIT
+  ) {
     return text;
   }
-  return hundredthsText(hundredths(Math.abs(value)), value < 0);
+  return fixed2Text(value);
 }
 
 function numberOf(date: string, name: string, text: string): number {
@@ -147,8 +128,6 @@ function numberOf(date: string, name: string, text: string): number {
   }
   return value;
 }
-
-const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 // ── Rows ────────────────────────────────────────────────────────────────────
 
@@ -313,7 +292,7 @@ export function planRepair(
     };
     const base = {
       date: row.date,
-      parityErrPts: round2(cone.parityErrPts),
+      parityErrPts: fixed2(cone.parityErrPts),
       inputs: inputsOf(row),
       before,
       row,
@@ -766,9 +745,13 @@ export function writeNewFile(
   payload: object,
   now: Date,
 ): string {
-  mkdirSync(dir, { recursive: true });
+  // Absolute, so every report and error names a file that can be opened from
+  // anywhere, whatever the working directory was when the run started, and
+  // the file written is the file named.
+  const folder = resolve(dir);
+  mkdirSync(folder, { recursive: true });
   const stamp = now.toISOString().replaceAll(':', '-');
-  const file = join(dir, `${prefix}-${scope}-${stamp}.json`);
+  const file = resolve(folder, `${prefix}-${scope}-${stamp}.json`);
   try {
     writeFileSync(file, JSON.stringify(payload), { flag: 'wx', flush: true });
   } catch (err) {
@@ -789,11 +772,12 @@ export function readFileAs<T>(
   schema: z.ZodType<T>,
   what: string,
 ): T {
+  const path = resolve(file);
   try {
-    return schema.parse(JSON.parse(readFileSync(file, 'utf8')));
+    return schema.parse(JSON.parse(readFileSync(path, 'utf8')));
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
-    throw new Error(`${file} is not a ${what} this script wrote: ${why}`, {
+    throw new Error(`${path} is not a ${what} this script wrote: ${why}`, {
       cause: err,
     });
   }
@@ -806,14 +790,15 @@ export function readFileAs<T>(
  * records no usable name, or a DATABASE_URL that gives none, never matches.
  */
 export function requireSameDatabase(file: string, recorded: string): void {
+  const where = resolve(file);
   if (recorded === NO_DATABASE) {
     throw new Error(
-      `${file} records no usable database name, so it cannot be matched to DATABASE_URL. Nothing was written.`,
+      `${where} records no usable database name, so it cannot be matched to DATABASE_URL. Nothing was written.`,
     );
   }
   if (databaseOf(process.env.DATABASE_URL) !== recorded) {
     throw new Error(
-      `${file} was written for the database ${recorded}, and DATABASE_URL names a different database or is not a usable URL. Nothing was written.`,
+      `${where} was written for the database ${recorded}, and DATABASE_URL names a different database or is not a usable URL. Nothing was written.`,
     );
   }
 }
@@ -874,6 +859,8 @@ export interface ApplyResult {
   written: number;
   /** Planned items no statement wrote: they changed since the read. */
   changedSinceRead: string[];
+  /** Stale rows left as they are (`--stale=skip`): listed, and not written. */
+  skipped: number;
 }
 
 export interface RunResult {
@@ -1024,7 +1011,7 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
     coversManyDates(reviewed.scope)
   ) {
     throw new Error(
-      `${opts.planFile} covers more than one date (${scopeLabel(reviewed.scope)}). Apply one date first: dry-run with --date <date> and apply that plan. To apply every date in this plan, add --all. Nothing was written.`,
+      `${resolve(opts.planFile ?? '')} covers more than one date (${scopeLabel(reviewed.scope)}). Apply one date first: dry-run with --date <date> and apply that plan. To apply every date in this plan, add --all. Nothing was written.`,
     );
   }
   const scope: Scope = reviewed?.scope ?? {
@@ -1051,7 +1038,7 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
       const more =
         problems.length > 10 ? `\n  ... and ${problems.length - 10} more` : '';
       throw new Error(
-        `A fresh plan is not the plan in ${opts.planFile}. Nothing was written.\n  ${shown}${more}`,
+        `A fresh plan is not the plan in ${resolve(opts.planFile ?? '')}. Nothing was written.\n  ${shown}${more}`,
       );
     }
     if (!opts.apply) {
@@ -1121,8 +1108,18 @@ async function applyPlan(
   const updates = updatesOf(plan);
   const deletes = deletesOf(plan);
   const expected = expectedLabels(updates, deletes);
+  const skipped =
+    plan.stale === 'skip'
+      ? plan.dates.filter((d) => d.status === 'stale').length
+      : 0;
   if (expected.length === 0) {
-    return { backupFile: null, planned: 0, written: 0, changedSinceRead: [] };
+    return {
+      backupFile: null,
+      planned: 0,
+      written: 0,
+      changedSinceRead: [],
+      skipped,
+    };
   }
   const backupFile = writeNewFile(
     ctx.backupDir,
@@ -1144,7 +1141,7 @@ async function applyPlan(
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `${why}. The apply did not complete: the ${expected.length} planned writes are made in one transaction, so none of them was made by it. Backup: ${backupFile}. If a dry run shows otherwise, undo with: npx tsx scripts/repair-cone-levels.ts --undo-file ${backupFile} --apply`,
+      `${why}. The apply's outcome is not known: its ${expected.length} planned writes are one transaction, which commits all of them or none, and this error does not say which (a connection can drop after the commit). Run a dry run to see: it plans nothing to write if the apply committed. Running the apply again is safe, since every write is guarded on the values it expects. Backup: ${backupFile}. To undo what was written: npx tsx scripts/repair-cone-levels.ts --undo-file "${backupFile}" --apply`,
       { cause: err },
     );
   }
@@ -1154,6 +1151,7 @@ async function applyPlan(
     planned: expected.length,
     written: expected.length - missing.length,
     changedSinceRead: missing.map((m) => m.label),
+    skipped,
   };
 }
 
@@ -1199,7 +1197,7 @@ export async function runUndo(opts: {
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `${why}. The undo did not complete: the rows are restored in one transaction, so none of them was restored by it. Run the same command again.`,
+      `${why}. The undo's outcome is not known: its writes are one transaction, which commits all of them or none, and this error does not say which. Run the same command again: each restore is guarded, so one that already happened is not repeated (if the first run committed, this one restores 0).`,
       { cause: err },
     );
   }
@@ -1275,6 +1273,16 @@ still holds the repaired values, each deleted row and event with its original id
 One date first: a plan whose scope covers more than one date (a dry run with no
 --date, or a --since and --until range of more than one day) is applied only
 with --all as well. Dry-run one date with --date, apply that plan, then the rest.
+
+Files: the plan and the backup are written under --backup-dir, and every report
+and error prints their absolute paths. The default is relative to the working
+directory and git ignores it, so pass --backup-dir <a durable folder> for a
+production run: the backup is what an undo reads.
+
+Undo order: if scripts/rebuild-cone-breaches.ts has also been applied, undo the
+rebuild first, then this repair. The rebuild's events were found against the
+repaired bounds, so undoing the repair first leaves them judged against a cone
+that is no longer there.
 
 Options:
   --date <D>         only this date, YYYY-MM-DD
@@ -1501,12 +1509,20 @@ export function formatReport(
 
 export function formatApplyReport(applied: ApplyResult): string {
   if (applied.planned === 0) {
-    return 'Nothing to write: every date is already right.';
+    // "Already right" is only true of the dates it did not skip.
+    return applied.skipped > 0
+      ? `Nothing to write; ${applied.skipped} dates skipped (listed above).`
+      : 'Nothing to write: every date is already right.';
   }
   const lines = [
     `Wrote ${applied.written} of ${applied.planned} planned writes.`,
     `Backup: ${applied.backupFile ?? 'none'}`,
   ];
+  if (applied.skipped > 0) {
+    lines.push(
+      `${applied.skipped} dates skipped and left as they are (listed above).`,
+    );
+  }
   if (applied.changedSinceRead.length > 0) {
     lines.push(
       ...listLine(

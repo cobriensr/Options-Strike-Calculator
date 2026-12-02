@@ -177,6 +177,32 @@ describe('planRepair', () => {
     });
   });
 
+  it('rounds the tie as the cron does above SPX 8192, where float rounding of 8520.005 gives 8520.00: K 8500, C = P = 10.0025', () => {
+    // compute-cone's test pins the same three values from the same inputs.
+    const d = only(
+      planRepair(
+        [
+          row({
+            atm_strike: '8500',
+            spot_at_calc: '8500.00',
+            call_premium: '10.0025',
+            put_premium: '10.0025',
+            cone_upper: '8510.00',
+            cone_lower: '8490.00',
+            cone_width: '20.00',
+          }),
+        ],
+        'skip',
+      ),
+    );
+
+    expect(d.after).toEqual({
+      cone_upper: '8520.01',
+      cone_lower: '8480.00',
+      cone_width: '40.01',
+    });
+  });
+
   it('is exact where float arithmetic blurs: 7265 + 50.65 is 7315.65, not 7315.650000000001', () => {
     expect(only(planRepair([row()], 'skip')).after.cone_upper).toBe('7315.65');
   });
@@ -571,6 +597,12 @@ describe('parseArgs', () => {
     expect(parseArgs(['-h']).help).toBe(true);
     expect(USAGE).toContain('--stale=<mode>');
     expect(USAGE).toContain('over 10 pts');
+    // A production run needs a durable folder, and the undo order matters.
+    expect(USAGE).toContain('pass --backup-dir <a durable folder>');
+    expect(USAGE).toContain(
+      'every report\nand error prints their absolute paths',
+    );
+    expect(USAGE).toContain('undo the\nrebuild first, then this repair');
   });
 });
 
@@ -659,6 +691,7 @@ describe('the apply and undo reports and the exit codes', () => {
     planned: 3,
     written: 3,
     changedSinceRead: [],
+    skipped: 0,
     ...over,
   });
   const result = (a: RunResult['applied']): RunResult => ({
@@ -676,10 +709,19 @@ describe('the apply and undo reports and the exit codes', () => {
     expect(exitCodeOf(result(applied({})))).toBe(0);
   });
 
-  it('says there is nothing to write when there is not', () => {
-    expect(
-      formatApplyReport(applied({ planned: 0, written: 0, backupFile: null })),
-    ).toBe('Nothing to write: every date is already right.');
+  it('says there is nothing to write when there is not, and that dates were skipped when they were', () => {
+    const nothing = { planned: 0, written: 0, backupFile: null };
+
+    expect(formatApplyReport(applied(nothing))).toBe(
+      'Nothing to write: every date is already right.',
+    );
+    // "Already right" would be false of a skipped stale row.
+    expect(formatApplyReport(applied({ ...nothing, skipped: 2 }))).toBe(
+      'Nothing to write; 2 dates skipped (listed above).',
+    );
+    expect(formatApplyReport(applied({ skipped: 2 }))).toBe(
+      'Wrote 3 of 3 planned writes.\nBackup: b.json\n2 dates skipped and left as they are (listed above).',
+    );
   });
 
   it('names what changed since the read, and exits 1 when fewer were written than planned', () => {

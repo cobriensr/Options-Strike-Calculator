@@ -31,7 +31,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 
 import {
   afterAll,
@@ -470,6 +470,52 @@ describe('a dry run', () => {
     expect(text).toContain('These rows are left as they are.');
   });
 
+  it('names its plan and backup files by absolute path, a relative --backup-dir included', async () => {
+    await seed();
+    // `--backup-dir plans`, run from `dir`: the files go to <dir>/plans, and
+    // every report and error says where, not "plans/...".
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const { result, planFile } = await dryRun({ backupDir: 'plans' });
+      const applied = await runRepair(
+        options({ backupDir: 'plans', apply: true, planFile, all: true }),
+      );
+
+      expect(isAbsolute(planFile)).toBe(true);
+      expect(planFile).toBe(
+        join(dir, 'plans', planFile.split(/[\\/]/).at(-1) ?? ''),
+      );
+      expect(readdirSync(join(dir, 'plans')).length).toBe(2);
+      expect(formatReport(result)).toContain(`Plan file: ${planFile}`);
+      expect(isAbsolute(applied.backupFile ?? '')).toBe(true);
+      expect(formatApplyReport(applied.applied!)).toContain(
+        `Backup: ${applied.backupFile}`,
+      );
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
+  it('prints absolute paths in a refusal that names a plan file, however it was given', async () => {
+    await seed();
+    const { planFile } = await dryRun();
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const relative = planFile.slice(dir.length + 1);
+
+      await expect(
+        runRepair(options({ apply: true, planFile: relative })),
+      ).rejects.toThrow(`${planFile} covers more than one date (all)`);
+      const bogus = join(dir, 'bogus.json');
+      writeFileSync(bogus, '{"updates":[]}');
+      await expect(
+        runRepair(options({ planFile: 'bogus.json' })),
+      ).rejects.toThrow(`${bogus} is not a dry-run plan this script wrote`);
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
   it('narrows to one date with --date, and to a range with --since and --until', async () => {
     await seed();
 
@@ -634,10 +680,13 @@ describe('an apply', () => {
       planned: 0,
       written: 0,
       changedSinceRead: [],
+      // The two stale rows are left as they are, under --stale=skip.
+      skipped: 2,
     });
     expect(exitCodeOf(again)).toBe(0);
+    // Not "every date is already right": two were skipped, not right.
     expect(formatApplyReport(again.applied!)).toBe(
-      'Nothing to write: every date is already right.',
+      'Nothing to write; 2 dates skipped (listed above).',
     );
 
     const fresh = await dryRun();
@@ -813,12 +862,43 @@ describe('--stale=delete', () => {
     await expect(
       runRepair(options({ apply: true, planFile, all: true })),
     ).rejects.toThrow(
-      /connection reset by peer\. The apply did not complete: the 6 planned writes are made in one transaction, so none of them was made by it\. Backup: .*backup-all-.*\.json\. .*--undo-file .*backup-all-/,
+      /connection reset by peer\. The apply's outcome is not known: its 6 planned writes are one transaction, which commits all of them or none, and this error does not say which/,
     );
 
     expect(await table()).toEqual(before);
     expect(await events()).toEqual(eventsBefore);
     expect(files('backup-all')).toHaveLength(1);
+  });
+
+  it('does not claim none was written when the outcome of the commit is unknown, and names an absolute backup path and the undo command', async () => {
+    await seed();
+    const { planFile } = await dryRun({ stale: 'delete' });
+    failWhen = (text) =>
+      /DELETE FROM cone_levels/.test(text)
+        ? new Error('connection reset by peer')
+        : null;
+
+    const failure = await runRepair(
+      options({ apply: true, planFile, all: true }),
+    ).then(
+      () => {
+        throw new Error('the apply was expected to fail');
+      },
+      (err: unknown) => err as Error,
+    );
+
+    const message = failure.message;
+    // What it must not say: the run cannot know the transaction rolled back.
+    expect(message).not.toMatch(/none of them was made|did not complete/);
+    // What it tells the owner to do instead.
+    expect(message).toContain('Run a dry run to see');
+    expect(message).toContain('plans nothing to write if the apply committed');
+    expect(message).toContain('Running the apply again is safe');
+    const [backup] = files('backup-all');
+    const backupPath = join(dir, backup as string);
+    expect(isAbsolute(backupPath)).toBe(true);
+    expect(message).toContain(`Backup: ${backupPath}.`);
+    expect(message).toContain(`--undo-file "${backupPath}" --apply`);
   });
 
   it('refuses the plan when the events of a stale row changed since the dry run', async () => {
@@ -1058,7 +1138,7 @@ describe('many rows', () => {
     await expect(
       runRepair(options({ apply: true, planFile, all: true })),
     ).rejects.toThrow(
-      /connection reset by peer\. The apply did not complete: the 501 planned writes are made in one transaction/,
+      /connection reset by peer\. The apply's outcome is not known: its 501 planned writes are one transaction/,
     );
 
     const { rows } = await db.query<{ n: number }>(
@@ -1157,7 +1237,7 @@ describe('an undo', () => {
     ]);
   });
 
-  it('says an undo did not complete, and restores nothing, when its write is rejected', async () => {
+  it('says the outcome of an undo is not known, and to run it again, when its write is rejected', async () => {
     const result = await applied();
     const written = await table();
     failWhen = (text) =>
@@ -1168,7 +1248,7 @@ describe('an undo', () => {
     await expect(
       runUndo({ file: result.backupFile as string, apply: true }),
     ).rejects.toThrow(
-      /connection reset by peer\. The undo did not complete: the rows are restored in one transaction, so none of them was restored by it\. Run the same command again\./,
+      /connection reset by peer\. The undo's outcome is not known: its writes are one transaction, which commits all of them or none, and this error does not say which\. Run the same command again: each restore is guarded, so one that already happened is not repeated \(if the first run committed, this one restores 0\)\./,
     );
 
     expect(await table()).toEqual(written);

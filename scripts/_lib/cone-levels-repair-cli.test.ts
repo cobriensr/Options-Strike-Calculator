@@ -202,6 +202,7 @@ describe('repair-cone-levels CLI', () => {
         planned: 1,
         written: 1,
         changedSinceRead: [],
+        skipped: 0,
       },
     });
 
@@ -235,6 +236,7 @@ describe('repair-cone-levels CLI', () => {
         planned: 1,
         written: 0,
         changedSinceRead: ['2026-11-27'],
+        skipped: 0,
       },
     });
 

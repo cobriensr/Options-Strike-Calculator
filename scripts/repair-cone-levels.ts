@@ -35,6 +35,13 @@
  * values the read found. A second apply writes nothing. `--undo-file F --apply`
  * restores a backup and refuses one written for another database.
  *
+ * The plan and the backup go under --backup-dir (default
+ * docs/tmp/cone-levels-repair/, relative to the working directory and ignored
+ * by git). Pass a durable folder for a production run: the backup is what an
+ * undo reads. Every report and error prints the files' absolute paths. If
+ * scripts/rebuild-cone-breaches.ts has also been applied, undo it first, then
+ * this repair.
+ *
  * A "Redis not configured" log line at start is expected: the env file loads
  * after the imports, and this script never uses Redis.
  *
