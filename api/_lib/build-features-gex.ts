@@ -273,9 +273,11 @@ export function strikeFeaturesAt10ct(
  * spot. It reads the day's distinct stamps, picks one, then reads its rows.
  * With no stamp in the window nothing is set.
  *
- * `morningReadOk` is false when either read rejects: the eight columns are
- * left unset, Sentry has the error, and the cron reports the date `partial`
- * instead of `success`. The date is still written. A date with no CT instant
+ * `morningReadOk` is false when either read rejects, or when the rows read of
+ * the picked stamp returns no rows: the eight columns are left unset, Sentry
+ * has the error, and the cron reports the date `partial` instead of `success`.
+ * The date is still written. A snapshot with rows but no spot is a data state,
+ * not a failed read: the eight are null. A date with no CT instant
  * throws before the pick instead, and fails the date, as the other 10:00 CT
  * cuts do.
  */
@@ -325,6 +327,21 @@ export async function engineerStrikeFeatures10ct(
       err,
       dateStr,
       'build-features: strike snapshot rows read failed, the strike _10ct columns are left unset',
+    );
+    return { morningReadOk: false };
+  }
+
+  // A stamp the first read just returned has rows. None means this read missed
+  // it (a stamp that differs by a millisecond, a row deleted in between), so it
+  // is a failed read, not a snapshot with no ladder: setting eight nulls would
+  // pass for one, and the cron would report the date `success`.
+  if (strikes.length === 0) {
+    const stamp = snapshot.toISOString();
+    reportFailedMorningRead(
+      'strike',
+      new Error(`no rows for the strike snapshot ${stamp} on ${dateStr}`),
+      dateStr,
+      `build-features: strike snapshot ${stamp} on ${dateStr} has no rows, the strike _10ct columns are left unset`,
     );
     return { morningReadOk: false };
   }

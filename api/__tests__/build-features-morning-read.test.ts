@@ -554,6 +554,35 @@ describe('build-features: a failed 10:00 CT read', () => {
     }
   });
 
+  it('is partial, not success, when the picked strike snapshot has no rows, and still writes the date', async () => {
+    mockRun({
+      strikeEodRows: ladderRows(5800),
+      strikeStamps: [STRIKE_STAMP],
+      strikeRows: [],
+    });
+
+    const res = await run({ date: DATE });
+
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      featuresBuilt: 1,
+      errors: 0,
+      morningReadFailed: [DATE],
+    });
+    expect(featureUpserts()).toHaveLength(1);
+    expect(mockCaptureException).toHaveBeenCalledTimes(1);
+    expect(mockCaptureException).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining(DATE) }),
+      expect.objectContaining({
+        fingerprint: ['build-features-10ct-read', 'strike'],
+      }),
+    );
+    expect(featureUpsertValue('gamma_wall_above_dist')).toBe(30);
+    for (const column of STRIKE_10CT_COLUMNS) {
+      expect(featureUpsertValue(column) ?? null, column).toBeNull();
+    }
+  });
+
   it('names only the date whose strike read failed, over several dates', async () => {
     mockRun({
       flowDates: [OTHER_DATE, DATE],

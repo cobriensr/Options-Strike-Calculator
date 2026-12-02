@@ -884,14 +884,29 @@ describe('engineerStrikeFeatures10ct', () => {
     );
 
     expect(result).toEqual({ morningReadOk: true });
-    // The second read is asked for 09:55 CT, on the date and its 0DTE expiry.
     expect(mockSql).toHaveBeenCalledTimes(2);
-    const [strings, ...values] = mockSql.mock.calls[1] as [
+    // The first read is the day's SPX stamps, on its 0DTE expiry (the date
+    // bound twice: the day and the expiry).
+    const [stampStrings, ...stampValues] = mockSql.mock.calls[0] as [
       TemplateStringsArray,
       ...unknown[],
     ];
-    expect(strings.join(' ')).toContain('FROM strike_exposures');
-    expect(values).toEqual([DATE, DATE, STAMPS.late]);
+    const stampSql = stampStrings.join(' ');
+    expect(stampSql).toContain('FROM strike_exposures');
+    expect(stampSql).toContain("ticker = 'SPX'");
+    expect(stampSql).toContain('expiry');
+    expect(stampValues).toEqual([DATE, DATE]);
+    // The second read is asked for 09:55 CT, on the date, SPX and its 0DTE
+    // expiry.
+    const [rowStrings, ...rowValues] = mockSql.mock.calls[1] as [
+      TemplateStringsArray,
+      ...unknown[],
+    ];
+    const rowSql = rowStrings.join(' ');
+    expect(rowSql).toContain('FROM strike_exposures');
+    expect(rowSql).toContain("ticker = 'SPX'");
+    expect(rowSql).toContain('expiry');
+    expect(rowValues).toEqual([DATE, DATE, STAMPS.late]);
     // The wall distances are from the spot of the 09:55 rows.
     expect(features).toEqual(LADDER_AT_5812);
   });
@@ -925,7 +940,10 @@ describe('engineerStrikeFeatures10ct', () => {
     expect(features).toEqual({});
   });
 
-  it('sets the eight to null, and reads ok, when the snapshot has no rows', async () => {
+  it('is a failed read, with no _10ct key set, when the picked snapshot has no rows', async () => {
+    // A stamp the first read just returned has rows: none means the second
+    // read missed it (a stamp that does not match to the millisecond, a row
+    // deleted between the reads), not a snapshot with no ladder.
     const features = makeFeatures();
     mockSql.mockResolvedValueOnce(stampRows(STAMPS.late));
     mockSql.mockResolvedValueOnce([]);
@@ -936,9 +954,48 @@ describe('engineerStrikeFeatures10ct', () => {
       features,
     );
 
+    expect(result).toEqual({ morningReadOk: false });
+    // No key at all: not the eight nulls of a snapshot with no spot.
+    expect(tenCtKeys(features)).toEqual([]);
+    expect(features).toEqual({});
+    // Sentry has an error that names the date and the stamp, under the group's
+    // fingerprint, and the log a warning that names them too.
+    expect(mockCaptureException).toHaveBeenCalledTimes(1);
+    const [error, options] = mockCaptureException.mock.calls[0] as [
+      Error,
+      unknown,
+    ];
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain(DATE);
+    expect(error.message).toContain(STAMPS.late);
+    expect(options).toEqual({
+      tags: { feature_group: 'strike' },
+      fingerprint: ['build-features-10ct-read', 'strike'],
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: error, date: DATE }),
+      expect.stringContaining(STAMPS.late),
+    );
+  });
+
+  it('sets the eight to null, and reads ok, when the picked snapshot has rows but no spot', async () => {
+    // A data state, not a failed read: the snapshot is there with no price.
+    const features = makeFeatures();
+    mockSql.mockResolvedValueOnce(stampRows(STAMPS.late));
+    mockSql.mockResolvedValueOnce(
+      ladderRows(5812).map((row) => ({ ...row, price: null })),
+    );
+
+    const result = await engineerStrikeFeatures10ct(
+      mockSql as never,
+      DATE,
+      features,
+    );
+
     expect(result).toEqual({ morningReadOk: true });
     expect(tenCtKeys(features)).toEqual(TEN_CT_COLUMNS);
     expect(Object.values(features).every((v) => v === null)).toBe(true);
+    expect(mockCaptureException).not.toHaveBeenCalled();
   });
 
   it('never sets a _mag value: only the eight _10ct keys exist', async () => {

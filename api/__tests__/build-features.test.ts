@@ -376,20 +376,22 @@ describe('build-features handler', () => {
     mockSql.mockResolvedValueOnce([{ date: '2026-03-24' }]);
     // Call 2 (buildFeaturesForDate): SELECT from market_snapshots → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 3: SELECT from flow_data → empty
+    // Call 3: fallback (outcomes.day_open — spx_open is null)
     mockSql.mockResolvedValueOnce([]);
-    // Call 4: SELECT from spot_exposures → empty
+    // Call 4: SELECT from flow_data → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 5: SELECT from greek_exposure → empty
+    // Call 5: SELECT from spot_exposures → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 6: SELECT from strike_exposures (0dte) → empty
+    // Call 6: SELECT from greek_exposure → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 7: SELECT from strike_exposures (all-exp) → empty
+    // Call 7: SELECT from strike_exposures (0dte) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 8: SELECT DISTINCT stamps from strike_exposures (as of 10:00 CT) → empty
+    // Call 8: SELECT from strike_exposures (all-exp) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Every later call (the rest of the build, the upsert, the labels read)
-    // resolves to the default [].
+    // Call 9: SELECT DISTINCT stamps from strike_exposures (as of 10:00 CT) → empty
+    mockSql.mockResolvedValueOnce([]);
+    // Every later call (the rest of the build from phase 2 on, the upsert, the
+    // labels read) resolves to the default [].
 
     const req = mockRequest({
       method: 'GET',
@@ -1612,7 +1614,8 @@ describe('build-features handler', () => {
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
 
     // Call 2 (buildFeaturesForDate): market_snapshots (the date's rows,
-    // chosen in TypeScript; this one is its 10:00 AM CT sample)
+    // chosen in TypeScript; this one is its 10:00 AM CT sample). It has an
+    // spx_open, so the outcomes.day_open fallback read does not follow.
     mockSql.mockResolvedValueOnce([
       {
         ...trustedColumns('10:00 AM CT'),
