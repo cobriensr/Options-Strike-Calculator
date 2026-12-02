@@ -6266,4 +6266,15 @@ export const MIGRATIONS: Migration[] = [
       `,
     ],
   },
+  {
+    id: 215,
+    description:
+      'Add vix3m_close DECIMAL(6,2) to outcomes: the VIX3M close of the session, beside vix_close and of its type (spec: docs/superpowers/specs/2026-11-28-vix3m-close-design.md, phase 1). fetch-outcomes writes it from its own $VIX3M quote call (phase 2), and a local script fills the history from the Cboe VIX3M_History.csv (phase 3). Nullable, no default: NULL means no close was stored. After the live writer ships, a NULL on a trading day is a missing Schwab quote, and a row inserted by the ?backfill=true repair stays NULL by design. The phase 2 upsert names the column on every call, so apply this migration before phase 2 is deployed.',
+    statements: (sql) => [
+      sql`SET LOCAL lock_timeout = '5s'`,
+      // vix_close's type (Cboe closes are exact at 2 decimals, 11.85 to 72.98).
+      // A nullable column with no default only touches the catalog.
+      sql`ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS vix3m_close DECIMAL(6,2)`,
+    ],
+  },
 ];
