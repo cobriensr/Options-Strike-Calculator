@@ -1831,19 +1831,21 @@ describe('build-features handler', () => {
     mockSql.mockResolvedValueOnce([]);
     // Call 17: rvRow (vol_realized)
     mockSql.mockResolvedValueOnce([]);
-
-    // Call 18: iv_monitor (monitor)
-    mockSql.mockResolvedValueOnce([]);
-    // Call 19: flow_ratio_monitor (monitor)
+    // Call 18: the previous trading day's vol_realized rows (prev_day_iv_rank)
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 20: nope_ticks (NOPE engineer)
+    // Call 19: iv_monitor (monitor)
+    mockSql.mockResolvedValueOnce([]);
+    // Call 20: flow_ratio_monitor (monitor)
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 21: upsertFeatures INSERT
+    // Call 21: nope_ticks (NOPE engineer)
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 22: extractLabelsForDate — analyses (no review found)
+    // Call 22: upsertFeatures INSERT
+    mockSql.mockResolvedValueOnce([]);
+
+    // Call 23: extractLabelsForDate — analyses (no review found)
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -1862,9 +1864,10 @@ describe('build-features handler', () => {
       errors: 0,
     });
 
-    // 1 preamble + 1 distinct dates + 6 buildFeatures + 10 phase2 (with vvix,
-    // incl. oicRows/tsRows/ivMonRow/rvRow) + 2 monitor + 1 nope + 1 upsert + 1 labels = 23
-    expect(mockSql).toHaveBeenCalledTimes(23);
+    // 1 preamble + 1 distinct dates + 6 buildFeatures + 11 phase2 (with vvix,
+    // incl. oicRows/tsRows/ivMonRow/rvRow and the previous vol_realized rows)
+    // + 2 monitor + 1 nope + 1 upsert + 1 labels = 24
+    expect(mockSql).toHaveBeenCalledTimes(24);
   });
 
   it('extracts labels from review analyses with outcomes', async () => {
@@ -1876,10 +1879,10 @@ describe('build-features handler', () => {
     // Call 1 (handler): SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
 
-    // Calls 2-18 (buildFeaturesForDate): all empty
-    // (7 original + fallback + 5 Phase 2 + 4 phase2 new + 2 monitor;
+    // Calls 2-19 (buildFeaturesForDate): all empty
+    // (7 original + fallback + 5 Phase 2 + 5 phase2 new + 2 monitor;
     //  vvixHistory skipped when vvix is null)
-    for (let i = 0; i < 18; i++) mockSql.mockResolvedValueOnce([]);
+    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
 
     // Call 19: upsertFeatures INSERT
     mockSql.mockResolvedValueOnce([]);
@@ -1949,10 +1952,10 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-18: buildFeaturesForDate queries → empty
-    // (7 original + fallback + 5 Phase 2 + 4 phase2 new + 2 monitor;
+    // Calls 2-19: buildFeaturesForDate queries → empty
+    // (7 original + fallback + 5 Phase 2 + 5 phase2 new + 2 monitor;
     //  vvixHistory skipped when vvix is null)
-    for (let i = 0; i < 18; i++) mockSql.mockResolvedValueOnce([]);
+    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
     // Call 19: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
@@ -2005,8 +2008,8 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-18: buildFeaturesForDate queries → empty
-    for (let i = 0; i < 18; i++) mockSql.mockResolvedValueOnce([]);
+    // Calls 2-19: buildFeaturesForDate queries → empty
+    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
     // Call 19: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
@@ -2052,8 +2055,8 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-18: buildFeaturesForDate queries → empty
-    for (let i = 0; i < 18; i++) mockSql.mockResolvedValueOnce([]);
+    // Calls 2-19: buildFeaturesForDate queries → empty
+    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
     // Call 19: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
@@ -2139,15 +2142,17 @@ describe('build-features handler', () => {
     mockSql.mockResolvedValueOnce([]);
     // Call 17: rvRow (vol_realized) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 18: iv_monitor (monitor) → empty
+    // Call 18: the previous trading day's vol_realized rows → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 19: flow_ratio_monitor (monitor) → empty
+    // Call 19: iv_monitor (monitor) → empty
+    mockSql.mockResolvedValueOnce([]);
+    // Call 20: flow_ratio_monitor (monitor) → empty
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 20: nope_ticks (NOPE engineer) → empty
+    // Call 21: nope_ticks (NOPE engineer) → empty
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 21: upsertFeatures INSERT — capture the features being upserted
+    // Call 22: upsertFeatures INSERT — capture the features being upserted
     let upsertedFeatures: Record<string, unknown> | null = null;
     mockSql.mockImplementationOnce((...args: unknown[]) => {
       // The tagged template literal passes strings as first arg, values as rest
@@ -2160,7 +2165,7 @@ describe('build-features handler', () => {
       return Promise.resolve([]);
     });
 
-    // Call 22: extractLabelsForDate — analyses → empty
+    // Call 23: extractLabelsForDate — analyses → empty
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2428,11 +2433,11 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-18: buildFeaturesForDate → empty (no vvix → no vvixHistory)
+    // Calls 2-19: buildFeaturesForDate → empty (no vvix → no vvixHistory)
     // snapshots, fallback, flow, spot, greek, strike0dte, strikeAll,
     // prevDay, settlements, events, nextEvent, dpRows,
-    // oicRows, tsRows, ivMonRow, rvRow, iv_monitor(mon), flow_ratio(mon)
-    for (let i = 0; i < 18; i++) mockSql.mockResolvedValueOnce([]);
+    // oicRows, tsRows, ivMonRow, rvRow, prevVolRealized, iv_monitor(mon), flow_ratio(mon)
+    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
     // Call 20: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
@@ -2493,8 +2498,8 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-19: buildFeaturesForDate → empty (no vvix → no vvixHistory)
-    for (let i = 0; i < 18; i++) mockSql.mockResolvedValueOnce([]);
+    // Calls 2-20: buildFeaturesForDate → empty (no vvix → no vvixHistory)
+    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
     // Call 20: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
@@ -2556,8 +2561,8 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-19: buildFeaturesForDate → empty (no vvix → no vvixHistory)
-    for (let i = 0; i < 18; i++) mockSql.mockResolvedValueOnce([]);
+    // Calls 2-20: buildFeaturesForDate → empty (no vvix → no vvixHistory)
+    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
     // Call 20: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
@@ -3882,6 +3887,66 @@ describe('upsertFeatures: the PCR columns as of 10:00 CT', () => {
     // fraction would be 1 of 2.
     expect(computeCompleteness({ vix: 18, [name]: null })).toBe(1);
   });
+});
+
+describe('upsertFeatures: the realized-vol and iv_rank columns as of 10:00 CT', () => {
+  /** Each new column, with the end-of-day twin it sits beside. */
+  const TWINS: ReadonlyArray<readonly [string, string]> = [
+    ['prev_day_realized_vol_5d', 'realized_vol_5d'],
+    ['prev_day_realized_vol_10d', 'realized_vol_10d'],
+    ['rv_iv_ratio_10ct', 'rv_iv_ratio'],
+    ['prev_day_iv_rank', 'iv_rank'],
+  ];
+  const NEW_COLUMNS = TWINS.map(([name]) => name);
+
+  /** A row whose eight values differ from each other. */
+  const row = (): FeatureRow => ({
+    date: '2026-03-24',
+    realized_vol_5d: 21.5,
+    realized_vol_10d: 19.25,
+    rv_iv_ratio: 1.1,
+    iv_rank: 55,
+    prev_day_realized_vol_5d: 17.5,
+    prev_day_realized_vol_10d: 16.25,
+    rv_iv_ratio_10ct: 0.9,
+    prev_day_iv_rank: 41.5,
+  });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSql.mockResolvedValue([]);
+  });
+
+  it('binds each new value to its own column, and its twin to the twin', async () => {
+    const features = row();
+
+    await upsertFeatures(features);
+
+    for (const [name, twin] of TWINS) {
+      expect(featureUpsertValue(name), name).toBe(features[name]);
+      expect(featureUpsertValue(twin), twin).toBe(features[twin]);
+    }
+  });
+
+  it('keeps the stored value on a conflict, with COALESCE, for each', async () => {
+    await upsertFeatures(row());
+
+    const sql = sqlText(featureUpserts()[0]!);
+    for (const name of NEW_COLUMNS) {
+      expect(sql).toContain(
+        `${name} = COALESCE(EXCLUDED.${name}, training_features.${name})`,
+      );
+    }
+  });
+
+  it.each(NEW_COLUMNS)(
+    'does not count %s toward feature_completeness',
+    (name) => {
+      // One filled feature and one key left null: if the key counted, the
+      // fraction would be 1 of 2.
+      expect(computeCompleteness({ vix: 18, [name]: null })).toBe(1);
+    },
+  );
 });
 
 // ── upsertFeatures overwrite option ─────────────────────────

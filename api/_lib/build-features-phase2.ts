@@ -15,7 +15,12 @@
  */
 
 import type { NeonQueryFunction } from '@neondatabase/serverless';
-import { fitDecimal, type FeatureRow } from './build-features-types.js';
+import {
+  fitDecimal,
+  setFitted,
+  type FeatureRow,
+} from './build-features-types.js';
+import { neonDateStr } from './db-date.js';
 import { getDarkPoolLevels } from './dark-pool-query.js';
 import { nextEventGap, summarizeDayEvents } from './economic-event-features.js';
 import { fetchMaxPain } from './max-pain.js';
@@ -168,66 +173,195 @@ export async function addPrevDayFeatures(
 }
 
 /**
- * Realized volatility from log returns of settlement prices. Computes
- * 5-day and 10-day annualized RV (252-trading-day basis) via population
- * variance over `n-1` (sample) — same convention as numpy.std(ddof=1).
+ * A read of a 10:00 CT feature group failed. Sentry gets the error with the
+ * group's tag and fingerprint (one issue per group, however many dates fail),
+ * and the log a warning. The caller leaves the group's columns unset and
+ * returns `morningReadOk: false`, which makes the cron report the date
+ * `partial` rather than `success`.
+ */
+function reportFailedMorningRead(
+  group: string,
+  err: unknown,
+  dateStr: string,
+  message: string,
+): void {
+  Sentry.captureException(err, {
+    tags: { feature_group: group },
+    fingerprint: ['build-features-10ct-read', group],
+  });
+  logger.warn({ err, date: dateStr }, message);
+}
+
+/** The newest `returns + 1` prices' log returns as an annualized vol, in percent. */
+function annualizedVol(
+  settlementsNewestFirst: readonly number[],
+  returns: number,
+): number {
+  const logReturns: number[] = [];
+  for (let i = 0; i < returns; i++) {
+    logReturns.push(
+      Math.log(settlementsNewestFirst[i]! / settlementsNewestFirst[i + 1]!),
+    );
+  }
+  const mean = logReturns.reduce((a, b) => a + b, 0) / logReturns.length;
+  const variance =
+    logReturns.reduce((a, b) => a + (b - mean) ** 2, 0) /
+    (logReturns.length - 1);
+  return Math.sqrt(variance) * Math.sqrt(252) * 100;
+}
+
+/**
+ * Realized volatility from the log returns of settlement prices, newest
+ * first: the 5-day value from the 6 newest prices and the 10-day value from the
+ * 11 newest, each annualized (252-trading-day basis) from the sample standard
+ * deviation (`n - 1`, as numpy.std(ddof=1)). A value is null without enough
+ * prices, and a price past the 11th is never read.
+ *
+ * Raw: the caller fits a value to its column. The daily build and the history
+ * repair both call this, over the prices their own selection gives.
+ */
+export function realizedVolFromSettlements(
+  settlementsNewestFirst: readonly number[],
+): { rv5: number | null; rv10: number | null } {
+  return {
+    rv5:
+      settlementsNewestFirst.length >= 6
+        ? annualizedVol(settlementsNewestFirst, 5)
+        : null,
+    rv10:
+      settlementsNewestFirst.length >= 11
+        ? annualizedVol(settlementsNewestFirst, 10)
+        : null,
+  };
+}
+
+/**
+ * The settlements of the rows dated before `dateStr`, newest first. A row
+ * dated `dateStr` itself is left out: at 10:00 CT the day's own settlement is
+ * not known. The rows may come in any order, and from a read of more than is
+ * needed: this decides which count, not the SQL.
+ *
+ * A row's date may be a string or, as the Neon driver returns a DATE column, a
+ * Date at UTC midnight; both read as the calendar date.
+ *
+ * The daily build and the history repair both call this.
+ */
+export function settlementsBefore(
+  rows: readonly { date: string | Date; settlement: number }[],
+  dateStr: string,
+): number[] {
+  return (
+    rows
+      .map((row) => ({
+        date: neonDateStr(row.date),
+        settlement: row.settlement,
+      }))
+      .filter((row) => row.date < dateStr)
+      // Descending by date: a later date sorts first.
+      .sort((a, b) => Number(a.date < b.date) - Number(a.date > b.date))
+      .map((row) => row.settlement)
+  );
+}
+
+/**
+ * Realized volatility from the settlements of `outcomes`: the day's own
+ * 5-day and 10-day values (`realized_vol_5d`, `realized_vol_10d`) from the
+ * newest 11 rows dated `dateStr` or earlier, and the 10:00 CT values
+ * (`prev_day_realized_vol_5d`, `prev_day_realized_vol_10d`) from the rows
+ * dated before `dateStr` only (`settlementsBefore`), each fitted to its
+ * DECIMAL(10,6) column. One read of 12 rows gives both: the 11 rows before
+ * `dateStr` that the 10-day value needs, with `dateStr`'s own row beside them
+ * when it exists.
+ *
+ * `morningReadOk` is false when that read rejects: Sentry has the error, none
+ * of the four columns is set, and the cron reports the date `partial` instead
+ * of `success`. The date is still written with the rest of its features. (The
+ * day's own two values come from the same rows, so they are unset too; before
+ * this read was guarded, a reject failed the date.)
  */
 export async function addRealizedVolFeatures(
   sql: Sql,
   dateStr: string,
   features: FeatureRow,
-): Promise<void> {
-  const settlements = await sql`
-    SELECT settlement FROM outcomes
-    WHERE date <= ${dateStr} AND settlement IS NOT NULL
-    ORDER BY date DESC
-    LIMIT 11
-  `;
-
-  const prices = settlements.map((r) => Number(r.settlement));
-
-  if (prices.length >= 6) {
-    const logReturns5: number[] = [];
-    for (let i = 0; i < 5 && i + 1 < prices.length; i++) {
-      logReturns5.push(Math.log(prices[i]! / prices[i + 1]!));
-    }
-    if (logReturns5.length >= 5) {
-      const mean5 = logReturns5.reduce((a, b) => a + b, 0) / logReturns5.length;
-      const variance5 =
-        logReturns5.reduce((a, b) => a + (b - mean5) ** 2, 0) /
-        (logReturns5.length - 1);
-      features.realized_vol_5d = Math.sqrt(variance5) * Math.sqrt(252) * 100;
-    }
+): Promise<{ morningReadOk: boolean }> {
+  let rows: { date: string | Date; settlement: number }[];
+  try {
+    const result = await sql`
+      SELECT date, settlement FROM outcomes
+      WHERE date <= ${dateStr} AND settlement IS NOT NULL
+      ORDER BY date DESC
+      LIMIT 12
+    `;
+    rows = result.map((r) => ({
+      date: r.date as string | Date,
+      settlement: Number(r.settlement),
+    }));
+  } catch (error_) {
+    reportFailedMorningRead(
+      'realized_vol',
+      error_,
+      dateStr,
+      'build-features: settlements read failed, the realized-vol columns are left unset',
+    );
+    return { morningReadOk: false };
   }
 
-  if (prices.length >= 11) {
-    const logReturns10: number[] = [];
-    for (let i = 0; i < 10 && i + 1 < prices.length; i++) {
-      logReturns10.push(Math.log(prices[i]! / prices[i + 1]!));
-    }
-    if (logReturns10.length >= 10) {
-      const mean10 =
-        logReturns10.reduce((a, b) => a + b, 0) / logReturns10.length;
-      const variance10 =
-        logReturns10.reduce((a, b) => a + (b - mean10) ** 2, 0) /
-        (logReturns10.length - 1);
-      features.realized_vol_10d = Math.sqrt(variance10) * Math.sqrt(252) * 100;
-    }
-  }
+  const ownDay = realizedVolFromSettlements(
+    rows.slice(0, 11).map((row) => row.settlement),
+  );
+  if (ownDay.rv5 !== null) features.realized_vol_5d = ownDay.rv5;
+  if (ownDay.rv10 !== null) features.realized_vol_10d = ownDay.rv10;
+
+  const previousDay = realizedVolFromSettlements(
+    settlementsBefore(rows, dateStr),
+  );
+  setFitted(features, 'prev_day_realized_vol_5d', previousDay.rv5, dateStr);
+  setFitted(features, 'prev_day_realized_vol_10d', previousDay.rv10, dateStr);
+  return { morningReadOk: true };
 }
 
 /**
- * RV/IV ratio: 5-day realized vol divided by VIX. Pure derived feature
- * that depends on `addRealizedVolFeatures` having run first.
+ * `rv` over `vix`, or null when either is missing or `vix` is not above 0.
+ * Raw: the caller fits it. `rv_iv_ratio` and `rv_iv_ratio_10ct` are this over
+ * different `rv`, and the history repair calls it for the second.
  */
-export function addRealizedIvRatioFeatures(features: FeatureRow): void {
+export function rvIvRatio(
+  rv: number | null | undefined,
+  vix: number | null | undefined,
+): number | null {
+  return rv != null && vix != null && vix > 0 ? rv / vix : null;
+}
+
+/**
+ * RV/IV ratios: realized vol divided by VIX. Derived features that depend on
+ * `addRealizedVolFeatures` having run first, and on the snapshot's `vix`.
+ *
+ * - `rv_iv_ratio`: the day's own 5-day vol over VIX.
+ * - `rv_iv_ratio_10ct`: the previous day's 5-day vol
+ *   (`prev_day_realized_vol_5d`, as fitted) over the same VIX, fitted to its
+ *   DECIMAL(6,4) column. Set only when that vol is a number, so a failed read
+ *   (the vol is unset) and a short history (it is null) both leave it unset.
+ */
+export function addRealizedIvRatioFeatures(
+  features: FeatureRow,
+  dateStr: string,
+): void {
+  const vix = typeof features.vix === 'number' ? features.vix : null;
+
   const rv5 =
     typeof features.realized_vol_5d === 'number'
       ? features.realized_vol_5d
       : null;
-  const vix = typeof features.vix === 'number' ? features.vix : null;
-  if (rv5 !== null && vix !== null && vix > 0) {
-    features.rv_iv_ratio = rv5 / vix;
+  const ratio = rvIvRatio(rv5, vix);
+  if (ratio !== null) features.rv_iv_ratio = ratio;
+
+  const prevRv5 =
+    typeof features.prev_day_realized_vol_5d === 'number'
+      ? features.prev_day_realized_vol_5d
+      : null;
+  const ratio10ct = rvIvRatio(prevRv5, vix);
+  if (ratio10ct !== null) {
+    setFitted(features, 'rv_iv_ratio_10ct', ratio10ct, dateStr);
   }
 }
 
@@ -902,6 +1036,28 @@ export async function addOiChangeFeatures(
 }
 
 /**
+ * The IV rank of the `vol_realized` row of the trading day before
+ * `dateStr` (`priorTradingDay`), or null when no row has that date or its rank
+ * is empty. The row is found by its own date, never by its position: across
+ * Thanksgiving, 2026-11-27's previous trading day is 11-25, and a row dated
+ * 11-26 is not it.
+ *
+ * A row's date may be a string or, as the Neon driver returns a DATE column, a
+ * Date at UTC midnight. The rows may be any read of more than the one needed.
+ * Raw: the caller fits it to its DECIMAL(6,2) column.
+ *
+ * The daily build and the history repair both call this.
+ */
+export function prevDayIvRank10ct(
+  rows: readonly { date: string | Date; iv_rank: unknown }[],
+  dateStr: string,
+): number | null {
+  const previous = priorTradingDay(dateStr);
+  const row = rows.find((r) => neonDateStr(r.date) === previous);
+  return row === undefined ? null : num(row.iv_rank);
+}
+
+/**
  * Vol surface features: 0DTE→30D term structure slope/spread/contango
  * pulled from `vol_term_structure` + `iv_monitor`, plus realized vol +
  * IV rank from `vol_realized`. Errors logged, never propagated.
@@ -911,12 +1067,19 @@ export async function addOiChangeFeatures(
  * end we use iv_monitor (from /interpolated-iv which includes 0DTE).
  * Combining the two gives the full 0DTE-to-30D slope that defines
  * contango/inversion.
+ *
+ * `prev_day_iv_rank` is the rank of the previous trading day's row, an
+ * as-of-10:00-CT value (today's row is written after the close). Its read is
+ * separate from the catch-all above: `morningReadOk` is false when it
+ * rejects, Sentry has the error, the column is left unset, and the cron
+ * reports the date `partial`. With the read working, the column is the
+ * fitted rank, or null when the previous trading day has no row.
  */
 export async function addVolSurfaceFeatures(
   sql: Sql,
   dateStr: string,
   features: FeatureRow,
-): Promise<void> {
+): Promise<{ morningReadOk: boolean }> {
   try {
     const tsRows = await sql`
       SELECT days, volatility FROM vol_term_structure
@@ -978,6 +1141,37 @@ export async function addVolSurfaceFeatures(
     logger.warn({ err: error_ }, 'Vol surface feature extraction failed');
     Sentry.captureException(error_);
   }
+
+  // The newest rows before the day are a superset of the one wanted: the pure
+  // function picks it by its own date.
+  let previousRows: { date: string | Date; iv_rank: unknown }[];
+  try {
+    const result = await sql`
+      SELECT date, iv_rank FROM vol_realized
+      WHERE date < ${dateStr}
+      ORDER BY date DESC
+      LIMIT 5
+    `;
+    previousRows = result.map((r) => ({
+      date: r.date as string | Date,
+      iv_rank: r.iv_rank,
+    }));
+  } catch (error_) {
+    reportFailedMorningRead(
+      'vol_realized',
+      error_,
+      dateStr,
+      'build-features: previous-day vol_realized read failed, prev_day_iv_rank is left unset',
+    );
+    return { morningReadOk: false };
+  }
+  setFitted(
+    features,
+    'prev_day_iv_rank',
+    prevDayIvRank10ct(previousRows, dateStr),
+    dateStr,
+  );
+  return { morningReadOk: true };
 }
 
 // ── Orchestrator ────────────────────────────────────────────────
@@ -990,6 +1184,13 @@ export interface Phase2Result {
    * would count in `computeCompleteness`.
    */
   dpReadOk: boolean;
+  /**
+   * False when a read of a 10:00 CT feature group of this phase failed (the
+   * realized-vol settlements, the previous day's `vol_realized` row): its
+   * columns are left unset and the cron reports the date `partial`. Here for
+   * the same reason as `dpReadOk`.
+   */
+  morningReadOk: boolean;
 }
 
 /**
@@ -1007,8 +1208,8 @@ export async function engineerPhase2Features(
   features: FeatureRow,
 ): Promise<Phase2Result> {
   await addPrevDayFeatures(sql, dateStr, features);
-  await addRealizedVolFeatures(sql, dateStr, features);
-  addRealizedIvRatioFeatures(features);
+  const realizedVol = await addRealizedVolFeatures(sql, dateStr, features);
+  addRealizedIvRatioFeatures(features, dateStr);
   addTermSlopeFeatures(features);
   await addVvixPercentileFeatures(sql, dateStr, features);
   await addEventFeatures(sql, dateStr, features);
@@ -1016,8 +1217,11 @@ export async function engineerPhase2Features(
   const dpReadOk = await addDarkPoolFeatures(sql, dateStr, features);
   await addOptionsVolumeFeatures(dateStr, features);
   await addOiChangeFeatures(sql, dateStr, features);
-  await addVolSurfaceFeatures(sql, dateStr, features);
-  return { dpReadOk };
+  const volSurface = await addVolSurfaceFeatures(sql, dateStr, features);
+  return {
+    dpReadOk,
+    morningReadOk: realizedVol.morningReadOk && volSurface.morningReadOk,
+  };
 }
 
 // ── Internals ───────────────────────────────────────────────────

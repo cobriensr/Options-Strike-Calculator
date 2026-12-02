@@ -113,6 +113,12 @@ export const NULLABLE_FEATURE_KEYS = new Set([
   'uw_iv_rv_spread',
   'uw_iv_overpricing_pct',
   'iv_rank',
+  // The realized-vol and iv_rank features as of 10:00 CT (null with a short
+  // history or no row, unset after a failed read).
+  'prev_day_realized_vol_5d',
+  'prev_day_realized_vol_10d',
+  'rv_iv_ratio_10ct',
+  'prev_day_iv_rank',
   // Futures features — nullable until sidecar is live
   'es_momentum_t1',
   'es_momentum_t2',
@@ -280,6 +286,7 @@ export async function upsertFeatures(
       feature_completeness,
       prev_day_range_pts, prev_day_direction, prev_day_vix_change, prev_day_range_cat,
       realized_vol_5d, realized_vol_10d, rv_iv_ratio,
+      prev_day_realized_vol_5d, prev_day_realized_vol_10d, rv_iv_ratio_10ct,
       vix_term_slope, vvix_percentile,
       event_type, is_fomc, is_opex, days_to_next_event, event_count,
       dp_total_premium, dp_cluster_count, dp_top_cluster_dist,
@@ -307,6 +314,7 @@ export async function upsertFeatures(
       oic_ask_ratio, oic_multi_leg_pct, oic_top_strike_dist, oic_concentration,
       iv_ts_slope_0d_30d, iv_ts_contango, iv_ts_spread,
       uw_rv_30d, uw_iv_rv_spread, uw_iv_overpricing_pct, iv_rank,
+      prev_day_iv_rank,
       nope_t1, nope_t2, nope_t3, nope_t4,
       nope_am_mean, nope_am_sign_flips, nope_am_cum_delta
     ) VALUES (
@@ -344,6 +352,7 @@ export async function upsertFeatures(
       ${f.feature_completeness},
       ${f.prev_day_range_pts}, ${f.prev_day_direction}, ${f.prev_day_vix_change}, ${f.prev_day_range_cat},
       ${f.realized_vol_5d}, ${f.realized_vol_10d}, ${f.rv_iv_ratio},
+      ${f.prev_day_realized_vol_5d}, ${f.prev_day_realized_vol_10d}, ${f.rv_iv_ratio_10ct},
       ${f.vix_term_slope}, ${f.vvix_percentile},
       ${f.event_type}, ${f.is_fomc}, ${f.is_opex}, ${f.days_to_next_event}, ${f.event_count},
       ${f.dp_total_premium}, ${f.dp_cluster_count}, ${f.dp_top_cluster_dist},
@@ -376,6 +385,7 @@ export async function upsertFeatures(
       ${f.oic_top_strike_dist}, ${f.oic_concentration},
       ${f.iv_ts_slope_0d_30d}, ${f.iv_ts_contango}, ${f.iv_ts_spread},
       ${f.uw_rv_30d}, ${f.uw_iv_rv_spread}, ${f.uw_iv_overpricing_pct}, ${f.iv_rank},
+      ${f.prev_day_iv_rank},
       ${f.nope_t1}, ${f.nope_t2}, ${f.nope_t3}, ${f.nope_t4},
       ${f.nope_am_mean}, ${f.nope_am_sign_flips}, ${f.nope_am_cum_delta}
     )
@@ -488,6 +498,9 @@ export async function upsertFeatures(
       realized_vol_5d = COALESCE(EXCLUDED.realized_vol_5d, training_features.realized_vol_5d),
       realized_vol_10d = COALESCE(EXCLUDED.realized_vol_10d, training_features.realized_vol_10d),
       rv_iv_ratio = COALESCE(EXCLUDED.rv_iv_ratio, training_features.rv_iv_ratio),
+      prev_day_realized_vol_5d = COALESCE(EXCLUDED.prev_day_realized_vol_5d, training_features.prev_day_realized_vol_5d),
+      prev_day_realized_vol_10d = COALESCE(EXCLUDED.prev_day_realized_vol_10d, training_features.prev_day_realized_vol_10d),
+      rv_iv_ratio_10ct = COALESCE(EXCLUDED.rv_iv_ratio_10ct, training_features.rv_iv_ratio_10ct),
       vix_term_slope = COALESCE(EXCLUDED.vix_term_slope, training_features.vix_term_slope),
       vvix_percentile = COALESCE(EXCLUDED.vvix_percentile, training_features.vvix_percentile),
       event_type = COALESCE(EXCLUDED.event_type, training_features.event_type),
@@ -568,6 +581,7 @@ export async function upsertFeatures(
       uw_iv_rv_spread = COALESCE(EXCLUDED.uw_iv_rv_spread, training_features.uw_iv_rv_spread),
       uw_iv_overpricing_pct = COALESCE(EXCLUDED.uw_iv_overpricing_pct, training_features.uw_iv_overpricing_pct),
       iv_rank = COALESCE(EXCLUDED.iv_rank, training_features.iv_rank),
+      prev_day_iv_rank = COALESCE(EXCLUDED.prev_day_iv_rank, training_features.prev_day_iv_rank),
       nope_t1 = COALESCE(EXCLUDED.nope_t1, training_features.nope_t1),
       nope_t2 = COALESCE(EXCLUDED.nope_t2, training_features.nope_t2),
       nope_t3 = COALESCE(EXCLUDED.nope_t3, training_features.nope_t3),
