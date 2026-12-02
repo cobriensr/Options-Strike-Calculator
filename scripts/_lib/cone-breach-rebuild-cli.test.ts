@@ -71,6 +71,7 @@ const DRY_RESULT: RunResult = {
             pts_past_bound: '0.75',
           },
         ],
+        bars: 390,
       },
     ],
     excluded: ['2026-12-05'],
@@ -162,7 +163,9 @@ describe('rebuild-cone-breaches CLI', () => {
     expect(out.indexOf('Database:')).toBeLessThan(out.indexOf('Scope:'));
     expect(out).toContain('cone_levels dates read: 2 (1 today or later');
     expect(out).toContain(`Plan file: ${PLAN_FILE}`);
-    expect(out).toContain('rebuilt [upper 08:33 CT spot 7316.40]');
+    expect(out).toContain(
+      'rebuilt [upper 08:33 CT spot 7316.40]  (390 regular bars after the calc)',
+    );
     expect(out).not.toContain('s3cret');
     expect(out).not.toContain('owner');
     expect(error).not.toHaveBeenCalled();
@@ -204,6 +207,7 @@ describe('rebuild-cone-breaches CLI', () => {
         planned: 1,
         written: 1,
         changedSinceRead: [],
+        skipped: 0,
       },
     });
 
@@ -235,6 +239,7 @@ describe('rebuild-cone-breaches CLI', () => {
         planned: 2,
         written: 1,
         changedSinceRead: ['2026-11-24 upper event 62'],
+        skipped: 0,
       },
     });
 
@@ -259,6 +264,7 @@ describe('rebuild-cone-breaches CLI', () => {
             note: 'firstConeBreaches: calcTime is not a valid date',
             before: [],
             after: [],
+            bars: 0,
           },
         ],
       },

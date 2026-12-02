@@ -40,7 +40,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 
 import {
   afterAll,
@@ -604,10 +604,10 @@ describe('a dry run', () => {
     );
     // 14:33Z is 08:33 CT in November; the stored 11-30 event was stamped at the bar start, 10:05.
     expect(text).toContain(
-      '  2026-11-27  change  stored [none] -> rebuilt [upper 08:33 CT spot 7316.40; lower 11:11 CT spot 7210.00]',
+      '  2026-11-27  change  stored [none] -> rebuilt [upper 08:33 CT spot 7316.40; lower 11:11 CT spot 7210.00]  (3 regular bars after the calc)',
     );
     expect(text).toContain(
-      '  2026-11-30  change  stored [upper 10:05 CT spot 7361.00] -> rebuilt [upper 10:06 CT spot 7361.00]',
+      '  2026-11-30  change  stored [upper 10:05 CT spot 7361.00] -> rebuilt [upper 10:06 CT spot 7361.00]  (1 regular bar after the calc)',
     );
     expect(text).toContain('  2026-08-25: stale, parity error 26.07, over 10');
     expect(text).toContain(
@@ -631,6 +631,50 @@ describe('a dry run', () => {
       '2026-12-07',
     ]);
     expect(files('dry-run')).toHaveLength(1);
+  });
+
+  it('names its plan and backup files by absolute path, a relative --backup-dir included', async () => {
+    await seed();
+    // `--backup-dir plans`, run from `dir`: the files go to <dir>/plans, and
+    // every report and error says where, not "plans/...".
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const { result, planFile } = await dryRun({
+        backupDir: 'plans',
+        date: '2026-11-27',
+      });
+      const applied = await runRebuild(
+        options({ backupDir: 'plans', apply: true, planFile }),
+      );
+
+      expect(isAbsolute(planFile)).toBe(true);
+      expect(planFile).toBe(
+        join(dir, 'plans', planFile.split(/[\\/]/).at(-1) ?? ''),
+      );
+      expect(readdirSync(join(dir, 'plans')).length).toBe(2);
+      expect(formatReport(result)).toContain(`Plan file: ${planFile}`);
+      expect(isAbsolute(applied.backupFile ?? '')).toBe(true);
+      expect(formatApplyReport(applied.applied!)).toContain(
+        `Backup: ${applied.backupFile}`,
+      );
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
+  it('prints an absolute path in a refusal that names a plan file, however it was given', async () => {
+    await seed();
+    const { planFile } = await dryRun();
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const relative = planFile.slice(dir.length + 1);
+
+      await expect(
+        runRebuild(options({ apply: true, planFile: relative })),
+      ).rejects.toThrow(`${planFile} covers more than one date (all)`);
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
   });
 
   it('narrows to one date, and says so when there is no row in the range', async () => {
@@ -658,6 +702,7 @@ describe('a dry run', () => {
       planned: 0,
       written: 0,
       changedSinceRead: [],
+      skipped: 0,
     });
     expect((await events()).some((e) => e.date === '2026-12-05')).toBe(false);
   });
@@ -790,9 +835,11 @@ describe('an apply', () => {
       planned: 0,
       written: 0,
       changedSinceRead: [],
+      // 08-25 stale, 10-01 unrepaired, 11-13 an error: left alone, not "right".
+      skipped: 3,
     });
     expect(formatApplyReport(again.applied!)).toBe(
-      'Nothing to write: every date is already right.',
+      'Nothing to write; 3 dates skipped (listed above).',
     );
 
     const fresh = await dryRun();
@@ -941,6 +988,58 @@ describe('a date whose stored data cannot be read', () => {
     expect(after.some((e) => e.id === '53')).toBe(true);
     expect(after.some((e) => e.date === '2026-11-27')).toBe(true);
     expect(after.some((e) => e.date === '2026-11-23')).toBe(false);
+  });
+
+  it('keeps the events of a date with no bars at all, lists it, and exits 1', async () => {
+    // A session the candle feed never filled. The rule finds no breach in no
+    // bars, and used to plan the stored event deleted; it must stay.
+    await seed();
+    await addCone({
+      date: '2026-11-18',
+      calc: '2026-11-18 14:32:10+00',
+      atm: 7240,
+      call: '30.0000',
+      put: '28.5000',
+      spot: '7241.60',
+      upper: '7298.50',
+      lower: '7181.50',
+    });
+    await addEvent(
+      70,
+      '2026-11-18',
+      'upper',
+      '2026-11-18 15:01:00+00',
+      '7299.00',
+      '7298.50',
+      '0.50',
+    );
+    const { result, planFile } = await dryRun({
+      since: '2026-11-18',
+      until: '2026-11-27',
+    });
+
+    const applied = await runRebuild(
+      options({ apply: true, planFile, all: true }),
+    );
+
+    expect(result.plan.dates.map((d) => [d.date, d.status])).toEqual([
+      ['2026-11-18', 'error'],
+      ['2026-11-23', 'change'],
+      ['2026-11-24', 'change'],
+      ['2026-11-27', 'change'],
+    ]);
+    expect(result.plan.dates[0]?.note).toBe(
+      'no regular-session SPX bar after calc_time',
+    );
+    expect(formatReport(result)).toContain(
+      '  2026-11-18: no regular-session SPX bar after calc_time',
+    );
+    // The other three are written (2 deleted, 2 inserted); the empty date is not.
+    expect(applied.applied).toMatchObject({ planned: 4, written: 4 });
+    expect(exitCodeOf(applied)).toBe(1);
+    const after = await events();
+    expect(after.filter((e) => e.date === '2026-11-18')).toHaveLength(1);
+    expect(after.some((e) => e.id === '70')).toBe(true);
   });
 
   it('is an error when a bar’s close is not a number, and the others still plan', async () => {
@@ -1099,11 +1198,41 @@ describe('a database error', () => {
     await expect(
       runRebuild(options({ apply: true, planFile, all: true })),
     ).rejects.toThrow(
-      /connection reset by peer\. The apply did not complete: the 7 planned writes are made in one transaction, so none of them was made by it\. Backup: .*backup-all-.*\.json\. .*--undo-file .*backup-all-/,
+      /connection reset by peer\. The apply's outcome is not known: its 7 planned writes are one transaction, which commits all of them or none, and this error does not say which/,
     );
 
     expect(await events()).toEqual(before);
     expect(files('backup-all')).toHaveLength(1);
+  });
+
+  it('does not claim none was written when the outcome of the commit is unknown, and names an absolute backup path and the undo command', async () => {
+    await seed();
+    const { planFile } = await dryRun();
+    failWhen = (text) =>
+      /INSERT INTO cone_breach_events/.test(text)
+        ? new Error('connection reset by peer')
+        : null;
+
+    const failure = await runRebuild(
+      options({ apply: true, planFile, all: true }),
+    ).then(
+      () => {
+        throw new Error('the apply was expected to fail');
+      },
+      (err: unknown) => err as Error,
+    );
+
+    const message = failure.message;
+    // What it must not say: the run cannot know the transaction rolled back.
+    expect(message).not.toMatch(/none of them was made|did not complete/);
+    expect(message).toContain('Run a dry run to see');
+    expect(message).toContain('plans nothing to write if the apply committed');
+    expect(message).toContain('Running the apply again is safe');
+    const [backup] = files('backup-all');
+    const backupPath = join(dir, backup as string);
+    expect(isAbsolute(backupPath)).toBe(true);
+    expect(message).toContain(`Backup: ${backupPath}.`);
+    expect(message).toContain(`--undo-file "${backupPath}" --apply`);
   });
 
   it('reports a failure in a read as it is, and writes nothing', async () => {
@@ -1217,7 +1346,7 @@ describe('an undo', () => {
     expect(after.some((e) => e.id === '61')).toBe(true);
   });
 
-  it('says an undo did not complete, and restores nothing, when its write is rejected', async () => {
+  it('says the outcome of an undo is not known, and to run it again, when its write is rejected', async () => {
     const result = await applied();
     const written = await events();
     failWhen = (text) =>
@@ -1228,7 +1357,7 @@ describe('an undo', () => {
     await expect(
       runUndo({ file: result.backupFile as string, apply: true }),
     ).rejects.toThrow(
-      /connection reset by peer\. The undo did not complete: the events are restored in one transaction, so none of them was restored by it\. Run the same command again\./,
+      /connection reset by peer\. The undo's outcome is not known: its writes are one transaction, which commits all of them or none, and this error does not say which\. Run the same command again: each restore is guarded, so one that already happened is not repeated \(if the first run committed, this one restores 0\)\./,
     );
 
     expect(await events()).toEqual(written);

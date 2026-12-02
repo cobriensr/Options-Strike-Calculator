@@ -52,6 +52,7 @@
  * `databaseOf` in db-host.ts) until a query on it has succeeded.
  */
 
+import { resolve } from 'node:path';
 import { z } from 'zod';
 
 import {
@@ -59,11 +60,12 @@ import {
   computeCone,
   conePassesParity,
   firstConeBreaches,
+  regularBarsAfterCalc,
   type ConeBar,
   type FirstConeBreach,
 } from '../../api/_lib/cone-math.js';
 import { getDb, withDbRetry } from '../../api/_lib/db.js';
-import { getETDateStr } from '../../src/utils/timezone.js';
+import { getETToday } from '../../src/utils/timezone.js';
 import {
   EventSchema,
   ScopeSchema,
@@ -243,7 +245,15 @@ export interface DateRebuild {
   before: EventRowText[];
   /** What the rule gives. Empty for a date that was skipped or failed. */
   after: RebuiltEvent[];
+  /**
+   * The regular-session bars after the calc the rule judged: a whole session
+   * is about 390. 0 for a date that was skipped or failed.
+   */
+  bars: number;
 }
+
+/** A session with no regular bar after the calc is not a session with no breach. */
+const NO_BAR_NOTE = 'no regular-session SPX bar after calc_time';
 
 export interface RebuildPlan {
   dates: DateRebuild[];
@@ -335,14 +345,15 @@ export function planRebuild(
       status: DateStatus,
       note: string,
       after: RebuiltEvent[] = [],
-    ) => dates.push({ date: row.date, status, note, before, after });
+      bars = 0,
+    ) => dates.push({ date: row.date, status, note, before, after, bars });
     const e = eligibility(row);
     if (e.kind !== 'ok') {
       done(e.kind, e.note);
       continue;
     }
     try {
-      const bars: ConeBar[] = [];
+      const barList: ConeBar[] = [];
       for (const b of barsByDate.get(row.date) ?? []) {
         const timestamp = pgInstant(b.timestamp);
         const close = Number(b.close);
@@ -351,13 +362,24 @@ export function planRebuild(
             `a SPX bar at ${JSON.stringify(b.timestamp)} has no readable start or close (${JSON.stringify(b.close)})`,
           );
         }
-        bars.push({ timestamp, market_time: b.market_time, close });
+        barList.push({ timestamp, market_time: b.market_time, close });
       }
-      const after = firstConeBreaches(bars, e.calcTime, {
+      // The rule first: it refuses an Invalid Date calc_time with its own
+      // message, which says more than "no bars" would.
+      const after = firstConeBreaches(barList, e.calcTime, {
         upper: e.upper,
         lower: e.lower,
       }).map((found) => rebuiltOf(row.date, found));
-      done(sameEvents(before, after) ? 'same' : 'change', '', after);
+      // With no regular bar after the calc the rule returns no events, the
+      // same as for a quiet session. A date whose feed never filled would then
+      // look like one with no breach, and plan its stored events deleted. It
+      // is an error instead, and its events stay.
+      const regular = regularBarsAfterCalc(barList, e.calcTime).length;
+      if (regular === 0) {
+        done('error', NO_BAR_NOTE);
+        continue;
+      }
+      done(sameEvents(before, after) ? 'same' : 'change', '', after, regular);
     } catch (err) {
       // The rule throws a RangeError for an Invalid Date calc_time or a bound
       // that is not finite. That is this date's problem, not the run's.
@@ -612,6 +634,8 @@ export interface ApplyResult {
   written: number;
   /** Planned items no statement wrote: they changed since the read. */
   changedSinceRead: string[];
+  /** Dates left alone (stale, unrepaired or failed): listed, and not written. */
+  skipped: number;
 }
 
 export interface RunResult {
@@ -725,7 +749,7 @@ export async function runRebuild(opts: RunOptions): Promise<RunResult> {
     coversManyDates(reviewed.scope)
   ) {
     throw new Error(
-      `${opts.planFile} covers more than one date (${scopeLabel(reviewed.scope)}). Apply one date first: dry-run with --date <date> and apply that plan. To apply every date in this plan, add --all. Nothing was written.`,
+      `${resolve(opts.planFile ?? '')} covers more than one date (${scopeLabel(reviewed.scope)}). Apply one date first: dry-run with --date <date> and apply that plan. To apply every date in this plan, add --all. Nothing was written.`,
     );
   }
   const scope: Scope = reviewed?.scope ?? {
@@ -738,7 +762,7 @@ export async function runRebuild(opts: RunOptions): Promise<RunResult> {
   const plan = await planFromDatabase(
     sql,
     { since: scope.date ?? scope.since, until: scope.date ?? scope.until },
-    getETDateStr(new Date()),
+    getETToday(),
   );
   // Queries on this URL have succeeded (the reads): from here its name may be
   // printed and written, and not before.
@@ -751,7 +775,7 @@ export async function runRebuild(opts: RunOptions): Promise<RunResult> {
       const more =
         problems.length > 10 ? `\n  ... and ${problems.length - 10} more` : '';
       throw new Error(
-        `A fresh plan is not the plan in ${opts.planFile}. Nothing was written.\n  ${shown}${more}`,
+        `A fresh plan is not the plan in ${resolve(opts.planFile ?? '')}. Nothing was written.\n  ${shown}${more}`,
       );
     }
     if (!opts.apply) {
@@ -818,8 +842,18 @@ async function applyPlan(
 ): Promise<ApplyResult> {
   const moves = movesOf(plan);
   const expected = expectedLabels(moves);
+  const skipped = plan.dates.filter(
+    (d) =>
+      d.status === 'stale' || d.status === 'unrepaired' || d.status === 'error',
+  ).length;
   if (expected.length === 0) {
-    return { backupFile: null, planned: 0, written: 0, changedSinceRead: [] };
+    return {
+      backupFile: null,
+      planned: 0,
+      written: 0,
+      changedSinceRead: [],
+      skipped,
+    };
   }
   const backupFile = writeNewFile(
     ctx.backupDir,
@@ -840,7 +874,7 @@ async function applyPlan(
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `${why}. The apply did not complete: the ${expected.length} planned writes are made in one transaction, so none of them was made by it. Backup: ${backupFile}. If a dry run shows otherwise, undo with: npx tsx scripts/rebuild-cone-breaches.ts --undo-file ${backupFile} --apply`,
+      `${why}. The apply's outcome is not known: its ${expected.length} planned writes are one transaction, which commits all of them or none, and this error does not say which (a connection can drop after the commit). Run a dry run to see: it plans nothing to write if the apply committed. Running the apply again is safe, since every write is guarded on the values it expects. Backup: ${backupFile}. To undo what was written: npx tsx scripts/rebuild-cone-breaches.ts --undo-file "${backupFile}" --apply`,
       { cause: err },
     );
   }
@@ -850,6 +884,7 @@ async function applyPlan(
     planned: expected.length,
     written: expected.length - missing.length,
     changedSinceRead: missing.map((m) => m.label),
+    skipped,
   };
 }
 
@@ -893,7 +928,7 @@ export async function runUndo(opts: {
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `${why}. The undo did not complete: the events are restored in one transaction, so none of them was restored by it. Run the same command again.`,
+      `${why}. The undo's outcome is not known: its writes are one transaction, which commits all of them or none, and this error does not say which. Run the same command again: each restore is guarded, so one that already happened is not repeated (if the first run committed, this one restores 0).`,
       { cause: err },
     );
   }
@@ -907,9 +942,16 @@ export async function runUndo(opts: {
 
 export function exitCodeOf(result: RunResult): 0 | 1 {
   const a = result.applied;
-  // A date that errored, or a guarded write that matched nothing, is a run
-  // that did not do what it planned.
-  if (result.plan.dates.some((d) => d.status === 'error')) return 1;
+  // A date that errored or is not repaired yet, or a guarded write that
+  // matched nothing, is a run that did not do what it planned. A stale-mark
+  // date is the exception: the repair deliberately left it, and so do we.
+  if (
+    result.plan.dates.some(
+      (d) => d.status === 'error' || d.status === 'unrepaired',
+    )
+  ) {
+    return 1;
+  }
   return a != null && (a.changedSinceRead.length > 0 || a.written < a.planned)
     ? 1
     : 0;
@@ -969,6 +1011,20 @@ events and puts the stored ones back with their original ids.
 One date first: a plan whose scope covers more than one date (a dry run with no
 --date, or a --since and --until range of more than one day) is applied only
 with --all as well. Dry-run one date with --date, apply that plan, then the rest.
+
+Files: the plan and the backup are written under --backup-dir, and every report
+and error prints their absolute paths. The default is relative to the working
+directory and git ignores it, so pass --backup-dir <a durable folder> for a
+production run: the backup is what an undo reads.
+
+Undo order: if scripts/repair-cone-levels.ts has also been applied, undo this
+rebuild first, then the repair. The events written here were found against the
+repaired bounds, so undoing the repair first leaves them judged against a cone
+that is no longer there.
+
+Exit code: 1 for a date listed as an error or as not repaired yet (a stale-mark
+date is skipped without one), and for an apply or undo that wrote fewer than it
+planned.
 
 Options:
   --date <D>         only this date, YYYY-MM-DD
@@ -1103,7 +1159,7 @@ export function formatReport(
   for (const d of plan.dates) {
     const detail =
       d.status === 'change'
-        ? `  stored [${d.before.map(storedLine).join('; ') || 'none'}] -> rebuilt [${d.after.map(rebuiltLine).join('; ') || 'none'}]`
+        ? `  stored [${d.before.map(storedLine).join('; ') || 'none'}] -> rebuilt [${d.after.map(rebuiltLine).join('; ') || 'none'}]  (${d.bars} regular bar${d.bars === 1 ? '' : 's'} after the calc)`
         : d.status === 'same'
           ? ''
           : `  ${d.note}`;
@@ -1137,12 +1193,20 @@ export function formatReport(
 
 export function formatApplyReport(applied: ApplyResult): string {
   if (applied.planned === 0) {
-    return 'Nothing to write: every date is already right.';
+    // "Already right" is only true of the dates it did not skip.
+    return applied.skipped > 0
+      ? `Nothing to write; ${applied.skipped} dates skipped (listed above).`
+      : 'Nothing to write: every date is already right.';
   }
   const lines = [
     `Wrote ${applied.written} of ${applied.planned} planned writes.`,
     `Backup: ${applied.backupFile ?? 'none'}`,
   ];
+  if (applied.skipped > 0) {
+    lines.push(
+      `${applied.skipped} dates skipped and left as they are (listed above).`,
+    );
+  }
   if (applied.changedSinceRead.length > 0) {
     lines.push(
       ...listLine(

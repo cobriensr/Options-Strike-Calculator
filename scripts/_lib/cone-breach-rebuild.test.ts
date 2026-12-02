@@ -251,12 +251,90 @@ describe('planRebuild', () => {
     expect(d.after).toEqual([]);
   });
 
-  it('plans a date with no bars at all as no breach', () => {
-    expect(only(planRebuild([cone()], new Map(), none, TODAY)).status).toBe(
-      'same',
-    );
+  it('counts the regular bars after the calc for each date it rebuilds', () => {
+    // BARS: the 14:31 bar closes before the calc and the post-market bar is
+    // not regular, so three bars are judged.
+    expect(only(planRebuild([cone()], barsOf(BARS), none, TODAY)).bars).toBe(3);
+  });
+});
+
+describe('a date with no regular bar after the calc', () => {
+  const stale = new Map([['2026-11-27', [stored()]]]);
+  const NO_BAR_NOTE = 'no regular-session SPX bar after calc_time';
+
+  it.each([
+    ['no bar at all', new Map<string, BarText[]>()],
+    [
+      'only pre-market and post-market bars',
+      barsOf([
+        bar('2026-11-27 14:40:00+00', '7400.00', 'pr'),
+        bar('2026-11-27 21:00:00+00', '7500.00', 'po'),
+      ]),
+    ],
+    [
+      'only a bar that closed before the calc',
+      barsOf([bar('2026-11-27 14:31:00+00', '7300.00')]),
+    ],
+  ])('is an error and keeps its stored events, with %s', (_label, bars) => {
+    // The rule returns no events for such a date, which, with events stored,
+    // used to plan them deleted: a session the feed never filled looked like
+    // a session with no breach.
+    const plan = planRebuild([cone()], bars, stale, TODAY);
+
+    const d = only(plan);
+    expect(d.status).toBe('error');
+    expect(d.note).toBe(NO_BAR_NOTE);
+    expect(d.before).toEqual([stored()]);
+    expect(d.after).toEqual([]);
+    expect(d.bars).toBe(0);
+    expect(changesOf(plan)).toEqual([]);
   });
 
+  it('exits 1 for it, even when it has no stored events', () => {
+    const plan = planRebuild([cone()], new Map(), none, TODAY);
+
+    expect(only(plan).status).toBe('error');
+    expect(
+      exitCodeOf({
+        plan,
+        apply: false,
+        scope: { date: null, since: null, until: null },
+        backupFile: null,
+        planFile: 'p.json',
+        applied: null,
+        database: 'ep-test.neon.tech/db',
+      }),
+    ).toBe(1);
+  });
+
+  it('is still judged by the rule first: an Invalid Date calc_time says so, not that there are no bars', () => {
+    const d = only(
+      planRebuild([cone({ calc_time: 'infinity' })], new Map(), none, TODAY),
+    );
+
+    expect(d.status).toBe('error');
+    expect(d.note).toBe('firstConeBreaches: calcTime is not a valid date');
+  });
+
+  it('does not touch a date that has at least one such bar, however few', () => {
+    const d = only(
+      planRebuild(
+        [cone()],
+        barsOf([bar('2026-11-27 15:00:00+00', '7290.00')]),
+        stale,
+        TODAY,
+      ),
+    );
+
+    // One regular bar after the calc, inside the cone: a session, with no
+    // breach. Its stored event is the rule's to delete.
+    expect(d.status).toBe('change');
+    expect(d.bars).toBe(1);
+    expect(d.after).toEqual([]);
+  });
+});
+
+describe('planRebuild, the dates around it', () => {
   it('never rebuilds today or a later date, and lists them', () => {
     const plan = planRebuild(
       [
@@ -327,9 +405,10 @@ describe('a date it skips', () => {
       cone_lower: '5780.00',
     });
 
-    expect(only(planRebuild([tie], new Map(), none, TODAY)).status).toBe(
-      'same',
-    );
+    // A bar inside the cone after the calc: a quiet session, so it is judged.
+    const inside = barsOf([bar('2026-11-27 15:00:00+00', '5800.00')]);
+
+    expect(only(planRebuild([tie], inside, none, TODAY)).status).toBe('same');
     expect(
       only(
         planRebuild([cone({ cone_upper: '7315.66' })], new Map(), none, TODAY),
@@ -707,6 +786,15 @@ describe('parseArgs', () => {
     expect(parseArgs(['--help', '--apply']).help).toBe(true);
     expect(USAGE).toContain('13:00 to 22:59 UTC');
     expect(USAGE).toContain('Today and later dates are never rebuilt');
+    // A production run needs a durable folder, and the undo order matters.
+    expect(USAGE).toContain('pass --backup-dir <a durable folder>');
+    expect(USAGE).toContain(
+      'every report\nand error prints their absolute paths',
+    );
+    expect(USAGE).toContain('undo this\nrebuild first, then the repair');
+    expect(USAGE).toContain(
+      '1 for a date listed as an error or as not repaired yet',
+    );
   });
 });
 
@@ -759,7 +847,7 @@ describe('formatReport', () => {
     expect(text).toContain('Per date (times are the bar close, CT):');
     // 14:33Z is 08:33 CT (CST); the stored one was stamped at the bar start, 08:32.
     expect(text).toContain(
-      '  2026-11-27  change  stored [upper 08:32 CT spot 7316.40] -> rebuilt [upper 08:33 CT spot 7316.40; lower 11:11 CT spot 7210.00]',
+      '  2026-11-27  change  stored [upper 08:32 CT spot 7316.40] -> rebuilt [upper 08:33 CT spot 7316.40; lower 11:11 CT spot 7210.00]  (3 regular bars after the calc)',
     );
     expect(text).toContain(
       'Plan file: docs/tmp/cone-breach-rebuild/dry-run-all-x.json',
@@ -790,6 +878,7 @@ describe('the apply and undo reports and the exit codes', () => {
     planned: 4,
     written: 4,
     changedSinceRead: [],
+    skipped: 0,
     ...over,
   });
   const clean: RebuildPlan = { dates: [], excluded: [] };
@@ -808,9 +897,21 @@ describe('the apply and undo reports and the exit codes', () => {
       'Wrote 4 of 4 planned writes.\nBackup: b.json',
     );
     expect(exitCodeOf(result(applied({})))).toBe(0);
-    expect(
-      formatApplyReport(applied({ planned: 0, written: 0, backupFile: null })),
-    ).toBe('Nothing to write: every date is already right.');
+  });
+
+  it('says there is nothing to write when there is not, and that dates were skipped when they were', () => {
+    const nothing = { planned: 0, written: 0, backupFile: null };
+
+    expect(formatApplyReport(applied(nothing))).toBe(
+      'Nothing to write: every date is already right.',
+    );
+    // "Already right" would be false of a stale, unrepaired or failed date.
+    expect(formatApplyReport(applied({ ...nothing, skipped: 3 }))).toBe(
+      'Nothing to write; 3 dates skipped (listed above).',
+    );
+    expect(formatApplyReport(applied({ skipped: 3 }))).toBe(
+      'Wrote 4 of 4 planned writes.\nBackup: b.json\n3 dates skipped and left as they are (listed above).',
+    );
   });
 
   it('exits 1 when fewer were written than planned, naming what changed since the read', () => {
@@ -831,6 +932,26 @@ describe('the apply and undo reports and the exit codes', () => {
     expect(exitCodeOf({ ...result(null, REPORT_PLAN()), apply: false })).toBe(
       1,
     );
+  });
+
+  it('exits 1 for a date that is not repaired yet, and 0 for a stale-mark date the repair left on purpose', () => {
+    const only1 = (row: ConeRowText) =>
+      planRebuild([row], barsOf(BARS), none, TODAY);
+    const unrepaired = only1(
+      cone({ cone_upper: '7289.90', cone_lower: '7239.25' }),
+    );
+    const staleMarks = only1(
+      cone({ call_premium: '10.7000', put_premium: '55.5000' }),
+    );
+    const dry = (plan: RebuildPlan): RunResult => ({
+      ...result(null, plan),
+      apply: false,
+    });
+
+    expect(only(unrepaired).status).toBe('unrepaired');
+    expect(exitCodeOf(dry(unrepaired))).toBe(1);
+    expect(only(staleMarks).status).toBe('stale');
+    expect(exitCodeOf(dry(staleMarks))).toBe(0);
   });
 
   it('reports an undo, and exits 1 when it restored fewer than the file holds', () => {

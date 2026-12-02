@@ -39,14 +39,21 @@
  * stored ones back with their ids, and refuses a backup written for another
  * database.
  *
+ * The plan and the backup go under --backup-dir (default
+ * docs/tmp/cone-breach-rebuild/, relative to the working directory and ignored
+ * by git). Pass a durable folder for a production run: the backup is what an
+ * undo reads. Every report and error prints the files' absolute paths. Undo
+ * this rebuild before scripts/repair-cone-levels.ts, if both were applied.
+ *
  * A "Redis not configured" log line at start is expected: the env file loads
  * after the imports, and this script never uses Redis.
  *
  * Options: see --help. Exit codes: 0 done (or nothing to change), 1 any error
  * (bad argument, no env file, a plan that is not F, a DB error, an existing
- * backup file, a write in the live window), a date whose stored data could not be
- * read (listed, the others still done) and an apply or an undo that wrote fewer
- * than it planned. The code is set on `process.exitCode`, never with
+ * backup file, a write in the live window), a date listed as an error (stored
+ * data it could not read, or no regular-session bar after the calc; the others
+ * are still done), a date not repaired yet (a stale-mark date is skipped
+ * without one) and an apply or an undo that wrote fewer than it planned. The code is set on `process.exitCode`, never with
  * `process.exit`, so a piped stdout is flushed before the process ends.
  */
 
