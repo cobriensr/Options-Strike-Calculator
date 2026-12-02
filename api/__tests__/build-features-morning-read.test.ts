@@ -9,9 +9,11 @@
  *
  * Each group added to the build gets its own case below: the monitor's
  * flow_ratio_monitor read, the previous day's settlements read (the realized
- * vol of the previous day) and the previous day's vol_realized read. The day's
- * own settlements read is not one of them: its reject fails the date, as it
- * always did, because its columns count toward feature_completeness.
+ * vol of the previous day), the previous day's vol_realized read and the two
+ * strike_exposures reads of the ladder as of 10:00 CT (its stamps, then its
+ * rows). The day's own settlements read is not one of them: its reject fails
+ * the date, as it always did, because its columns count toward
+ * feature_completeness.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -60,6 +62,13 @@ const OTHER_DATE = '2026-03-23';
  *    rejects;
  *  - the previous-day vol_realized read of each date in `ivRankFailures`
  *    rejects (the day's own vol_realized read, `date = D`, still works);
+ *  - `snapshots` answers the market_snapshots read of every date;
+ *  - the end-of-day 0DTE strike read answers `strikeEodRows`, and the stamps
+ *    read of the 10:00 CT ladder `strikeStamps`, then its rows read
+ *    `strikeRows` (all-expiry strikes stay empty);
+ *  - the stamps read of each date in `strikeStampFailures` rejects, and the
+ *    rows read of each date in `strikeRowFailures` (end-of-day strikes still
+ *    work);
  *  - the training_features INSERT rejects with `insertFailure`.
  */
 function mockRun({
@@ -68,7 +77,13 @@ function mockRun({
   endOfDayFailures = {},
   settlementFailures = {},
   ivRankFailures = {},
+  strikeStampFailures = {},
+  strikeRowFailures = {},
   settlements = [],
+  snapshots = [],
+  strikeEodRows = [],
+  strikeStamps = [],
+  strikeRows = [],
   insertFailure,
 }: {
   flowDates?: string[];
@@ -76,7 +91,13 @@ function mockRun({
   endOfDayFailures?: Record<string, Error>;
   settlementFailures?: Record<string, Error>;
   ivRankFailures?: Record<string, Error>;
+  strikeStampFailures?: Record<string, Error>;
+  strikeRowFailures?: Record<string, Error>;
   settlements?: unknown[];
+  snapshots?: unknown[];
+  strikeEodRows?: unknown[];
+  strikeStamps?: unknown[];
+  strikeRows?: unknown[];
   insertFailure?: Error;
 } = {}) {
   /** The failure queued for the date this query is bound to, if any. */
@@ -110,6 +131,30 @@ function mockRun({
         const failure = failureFor(ivRankFailures, values);
         if (failure) return Promise.reject(failure);
       }
+      if (text.includes('FROM market_snapshots')) {
+        return Promise.resolve(snapshots);
+      }
+      // The ladder as of 10:00 CT: its stamps, then the picked snapshot's rows.
+      if (text.includes('SELECT DISTINCT timestamp')) {
+        const failure = failureFor(strikeStampFailures, values);
+        return failure
+          ? Promise.reject(failure)
+          : Promise.resolve(strikeStamps);
+      }
+      if (
+        text.includes('FROM strike_exposures') &&
+        text.includes('AND timestamp =')
+      ) {
+        const failure = failureFor(strikeRowFailures, values);
+        return failure ? Promise.reject(failure) : Promise.resolve(strikeRows);
+      }
+      // The end-of-day 0DTE strikes: the latest snapshot's own read.
+      if (
+        text.includes('FROM strike_exposures s, latest l') &&
+        !text.includes('1970-01-01')
+      ) {
+        return Promise.resolve(strikeEodRows);
+      }
       if (insertFailure && text.includes('INSERT INTO training_features')) {
         return Promise.reject(insertFailure);
       }
@@ -140,6 +185,61 @@ const SETTLEMENTS = Array.from({ length: 12 }, (_, i) => ({
   date: new Date(Date.UTC(2026, 2, 24 - i)).toISOString().slice(0, 10),
   settlement: String(5800 + (i % 3) * 7),
 }));
+
+/**
+ * A market_snapshots row the date's 10:00 view can be taken from: saved on
+ * time, SPX inside its range, with a VIX of 18 (so `rv_iv_ratio_10ct` has a
+ * denominator). NUMERIC columns are text, as the Neon driver returns them.
+ */
+const SNAPSHOT_ROW = {
+  entry_time: '10:00 AM CT',
+  spx: '5700',
+  spx_low: '5690',
+  spx_high: '5710',
+  is_backtest: false,
+  flag_reliable: true,
+  missing_yesterday: false,
+  saved_day_offset: 0,
+  saved_minutes_ct: 600,
+  vix: '18',
+  spx_open: '5700',
+  is_event_day: false,
+};
+
+/** 09:55 CT on DATE (CDT): the last stamp before the 10:00 CT cut. */
+const STRIKE_STAMP = { timestamp: '2026-03-24T14:55:00.000Z' };
+
+/**
+ * 11 strikes from 5780 to 5880 with gamma walls at 5790 and 5830, as the
+ * Neon driver returns them (text), every row priced at `spot`. From 5800 the
+ * walls are 10 below and 30 above; from 5812, 22 below and 18 above.
+ */
+function ladderRows(spot: number) {
+  const gamma: Record<number, number> = { 5790: 4000, 5830: 5000 };
+  return Array.from({ length: 11 }, (_, i) => {
+    const strike = 5780 + i * 10;
+    return {
+      strike: String(strike),
+      price: String(spot),
+      call_gamma_oi: String(gamma[strike] ?? 0),
+      put_gamma_oi: '0',
+      call_charm_oi: String(strike - 5800),
+      put_charm_oi: '0',
+    };
+  });
+}
+
+/** The eight columns of the ladder as of 10:00 CT. */
+const STRIKE_10CT_COLUMNS = [
+  'charm_slope_10ct',
+  'gamma_wall_above_dist_10ct',
+  'gamma_wall_below_dist_10ct',
+  'neg_gamma_nearest_dist_10ct',
+  'gamma_asymmetry_10ct',
+  'charm_max_pos_dist_10ct',
+  'charm_max_neg_dist_10ct',
+  'charm_pattern_10ct',
+];
 
 /** The training_features INSERTs the run made. */
 function featureUpserts(): unknown[][] {
@@ -269,7 +369,11 @@ describe('build-features: a failed 10:00 CT read', () => {
     // come from the other read. Had the failed read taken them down, the
     // stored value would drop (80/100 to 77/97 is under the 0.80 training
     // gate) with the date reported only `partial`.
-    mockRun({ settlements: SETTLEMENTS });
+    //
+    // The snapshot row gives the date a VIX: without it `rv_iv_ratio_10ct` is
+    // unset whether or not the read worked, and its null below would prove
+    // nothing.
+    mockRun({ settlements: SETTLEMENTS, snapshots: [SNAPSHOT_ROW] });
     await run({ date: DATE });
     const worked = featureUpsertValue('feature_completeness');
     expect(worked).toEqual(expect.any(Number));
@@ -278,10 +382,12 @@ describe('build-features: a failed 10:00 CT read', () => {
     expect(featureUpsertValue('prev_day_realized_vol_5d')).toEqual(
       expect.any(Number),
     );
+    expect(featureUpsertValue('rv_iv_ratio_10ct')).toEqual(expect.any(Number));
 
     mockSql.mockClear();
     mockRun({
       settlements: SETTLEMENTS,
+      snapshots: [SNAPSHOT_ROW],
       settlementFailures: { [DATE]: new Error('outcomes read failed') },
     });
     const res = await run({ date: DATE });
@@ -356,11 +462,123 @@ describe('build-features: a failed 10:00 CT read', () => {
     });
   });
 
-  it('lists a date once when two groups fail on it, and reports each group to Sentry', async () => {
+  it('is success, and writes the ladder as of 10:00 CT from its own snapshot, when the strike reads work', async () => {
+    // The end-of-day ladder is from the last snapshot of the day (a spot of
+    // 5800); the 10:00 CT one from the 09:55 CT snapshot (a spot of 5812).
+    mockRun({
+      strikeEodRows: ladderRows(5800),
+      strikeStamps: [STRIKE_STAMP],
+      strikeRows: ladderRows(5812),
+    });
+
+    const res = await run({ date: DATE });
+
+    expect(res._json).toMatchObject({
+      status: 'success',
+      featuresBuilt: 1,
+      errors: 0,
+      morningReadFailed: [],
+    });
+    expect(mockCaptureException).not.toHaveBeenCalled();
+    expect(featureUpsertValue('gamma_wall_above_dist')).toBe(30);
+    expect(featureUpsertValue('gamma_wall_below_dist')).toBe(10);
+    expect(featureUpsertValue('gamma_wall_above_dist_10ct')).toBe(18);
+    expect(featureUpsertValue('gamma_wall_below_dist_10ct')).toBe(22);
+    expect(featureUpsertValue('charm_slope_10ct')).toBe(55);
+    expect(featureUpsertValue('charm_pattern_10ct')).toBe('ccs_confirming');
+  });
+
+  it('is partial, not success, when the strike stamps read fails, and still writes the date with its end-of-day ladder', async () => {
+    const failure = new Error('strike_exposures stamps read failed');
+    mockRun({
+      strikeEodRows: ladderRows(5800),
+      strikeStamps: [STRIKE_STAMP],
+      strikeRows: ladderRows(5812),
+      strikeStampFailures: { [DATE]: failure },
+    });
+
+    const res = await run({ date: DATE });
+
+    // The row was written and nothing failed to write: partial, not error.
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      featuresBuilt: 1,
+      errors: 0,
+      morningReadFailed: [DATE],
+    });
+    expect(featureUpserts()).toHaveLength(1);
+    expect(mockCaptureException).toHaveBeenCalledTimes(1);
+    expect(mockCaptureException).toHaveBeenCalledWith(
+      failure,
+      expect.objectContaining({
+        fingerprint: ['build-features-10ct-read', 'strike'],
+      }),
+    );
+    // The end-of-day ladder is set, and none of the eight _10ct columns is:
+    // the run above, with the same rows, sets them.
+    expect(featureUpsertValue('gamma_wall_above_dist')).toBe(30);
+    for (const column of STRIKE_10CT_COLUMNS) {
+      expect(featureUpsertValue(column) ?? null, column).toBeNull();
+    }
+  });
+
+  it('is partial, not success, when the strike snapshot rows read fails, and still writes the date', async () => {
+    const failure = new Error('strike_exposures rows read failed');
+    mockRun({
+      strikeEodRows: ladderRows(5800),
+      strikeStamps: [STRIKE_STAMP],
+      strikeRows: ladderRows(5812),
+      strikeRowFailures: { [DATE]: failure },
+    });
+
+    const res = await run({ date: DATE });
+
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      featuresBuilt: 1,
+      errors: 0,
+      morningReadFailed: [DATE],
+    });
+    expect(featureUpserts()).toHaveLength(1);
+    expect(mockCaptureException).toHaveBeenCalledTimes(1);
+    expect(mockCaptureException).toHaveBeenCalledWith(
+      failure,
+      expect.objectContaining({
+        fingerprint: ['build-features-10ct-read', 'strike'],
+      }),
+    );
+    expect(featureUpsertValue('gamma_wall_above_dist')).toBe(30);
+    for (const column of STRIKE_10CT_COLUMNS) {
+      expect(featureUpsertValue(column) ?? null, column).toBeNull();
+    }
+  });
+
+  it('names only the date whose strike read failed, over several dates', async () => {
+    mockRun({
+      flowDates: [OTHER_DATE, DATE],
+      strikeStamps: [STRIKE_STAMP],
+      strikeRows: ladderRows(5812),
+      strikeStampFailures: { [OTHER_DATE]: new Error('stamps read failed') },
+    });
+
+    const res = await run({ backfill: 'true' });
+
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      dates: 2,
+      featuresBuilt: 2,
+      errors: 0,
+      morningReadFailed: [OTHER_DATE],
+    });
+  });
+
+  it('lists a date once when several groups fail on it, and reports each group to Sentry', async () => {
     mockRun({
       ratioFailures: { [DATE]: new Error('flow_ratio_monitor read failed') },
       settlementFailures: { [DATE]: new Error('outcomes read failed') },
       ivRankFailures: { [DATE]: new Error('vol_realized read failed') },
+      strikeStampFailures: { [DATE]: new Error('stamps read failed') },
     });
 
     const res = await run({ date: DATE });
@@ -373,7 +591,7 @@ describe('build-features: a failed 10:00 CT read', () => {
     const groups = mockCaptureException.mock.calls
       .map((call) => (call[1] as { fingerprint: string[] }).fingerprint[1])
       .sort();
-    expect(groups).toEqual(['pcr', 'realized_vol', 'vol_realized']);
+    expect(groups).toEqual(['pcr', 'realized_vol', 'strike', 'vol_realized']);
   });
 
   it('does not lift an error to partial: a failed read, then a failed write, is error', async () => {

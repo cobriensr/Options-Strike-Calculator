@@ -3,7 +3,8 @@
  *
  * Extracts checkpoint GEX values (gamma OI, volume, direction, charm),
  * GEX trend slope, aggregate gamma, 0DTE charm, and per-strike features
- * (gamma walls, charm slope, charm pattern, 0DTE/all-expiry agreement).
+ * (gamma walls, charm slope, charm pattern, 0DTE/all-expiry agreement), the
+ * last also as of 10:00 CT (`engineerStrikeFeatures10ct`).
  */
 
 import type { NeonQueryFunction } from '@neondatabase/serverless';
@@ -13,9 +14,14 @@ import {
   type StrikeRow,
   type GreekRow,
   CHECKPOINTS,
+  cutAt10ct,
   num,
   findNearestSpot,
+  setFitted,
+  strikeWindowStart,
 } from './build-features-types.js';
+import logger from './logger.js';
+import { Sentry } from './sentry.js';
 
 /** Classify charm pattern from per-strike data. */
 function classifyCharmPattern(
@@ -58,7 +64,7 @@ function classifyCharmPattern(
 }
 
 /** Engineer per-strike features: gamma walls, charm slope, etc. */
-function computeStrikeFeatures(
+export function computeStrikeFeatures(
   strikes: StrikeRow[],
   atmPrice: number,
 ): FeatureRow {
@@ -181,15 +187,174 @@ function computeStrikeFeatures(
 }
 
 /**
+ * The spot a snapshot's ladder is measured from: the price on its first row,
+ * or 0 for no rows or no price (which `computeStrikeFeatures` turns into no
+ * ladder).
+ */
+function snapshotSpot(strikes: readonly StrikeRow[]): number {
+  return strikes.length > 0 ? (num(strikes[0]!.price) ?? 0) : 0;
+}
+
+// ── The strike ladder as of 10:00 CT ───────────────────────
+
+/**
+ * The ladder values that have a `_10ct` column, each with its column. The
+ * three `_mag` values (the wall and negative-gamma sizes) have none, so they
+ * are not here and are never copied.
+ */
+const STRIKE_10CT_COPIES = [
+  ['charm_slope', 'charm_slope_10ct'],
+  ['gamma_wall_above_dist', 'gamma_wall_above_dist_10ct'],
+  ['gamma_wall_below_dist', 'gamma_wall_below_dist_10ct'],
+  ['neg_gamma_nearest_dist', 'neg_gamma_nearest_dist_10ct'],
+  ['gamma_asymmetry', 'gamma_asymmetry_10ct'],
+  ['charm_max_pos_dist', 'charm_max_pos_dist_10ct'],
+  ['charm_max_neg_dist', 'charm_max_neg_dist_10ct'],
+  ['charm_pattern', 'charm_pattern_10ct'],
+] as const;
+
+/**
+ * The latest of `stamps` from 08:30 CT up to, not including, 10:00 CT on
+ * `dateStr`, or null when none is. The cut is exclusive: strike snapshots are
+ * stamped at their floored 5 minutes, so one stamped 10:00:00 was taken from
+ * 10:00 CT on. A stamp that is not a time is no stamp. The one home of the
+ * strike window: the daily build and the history repair both call it.
+ *
+ * Throws, as `strikeWindowStart` and `cutAt10ct` do, for a date with no CT
+ * instant, rather than reading a window at 1970.
+ */
+export function strikeSnapshotAt10ct(
+  stamps: readonly Date[],
+  dateStr: string,
+): Date | null {
+  const start = strikeWindowStart(dateStr).getTime();
+  const cut = cutAt10ct(dateStr).getTime();
+  let latest: Date | null = null;
+  for (const stamp of stamps) {
+    const ms = stamp.getTime();
+    // NaN (an unreadable stamp) fails both comparisons.
+    if (ms >= start && ms < cut && (latest === null || ms > latest.getTime())) {
+      latest = stamp;
+    }
+  }
+  return latest;
+}
+
+/**
+ * The eight strike-ladder features of one 0DTE snapshot at their `_10ct`
+ * columns, each fitted to its column (`setFitted`): the ladder of
+ * `computeStrikeFeatures`, measured from the snapshot's own spot. All eight are
+ * null when the snapshot has no rows or no spot. The `_mag` values are not
+ * copied.
+ *
+ * The daily build and the history repair both call this.
+ */
+export function strikeFeaturesAt10ct(
+  strikes: StrikeRow[],
+  dateStr: string,
+): FeatureRow {
+  const ladder = computeStrikeFeatures(strikes, snapshotSpot(strikes));
+  const features: FeatureRow = {};
+  for (const [source, column] of STRIKE_10CT_COPIES) {
+    const value = ladder[source];
+    setFitted(
+      features,
+      column,
+      typeof value === 'number' || typeof value === 'string' ? value : null,
+      dateStr,
+    );
+  }
+  return features;
+}
+
+/**
+ * A read of the strike snapshot as of 10:00 CT failed. Sentry gets the error
+ * with the group's tag and fingerprint (one issue however many dates fail),
+ * and the log a warning. The caller leaves the eight columns unset and returns
+ * `morningReadOk: false`.
+ */
+function reportFailedStrikeRead(err: unknown, dateStr: string): void {
+  Sentry.captureException(err, {
+    tags: { feature_group: 'strike' },
+    fingerprint: ['build-features-10ct-read', 'strike'],
+  });
+  logger.warn(
+    { err, date: dateStr },
+    'build-features: strike snapshot read failed, the strike _10ct columns are left unset',
+  );
+}
+
+/**
+ * Sets the strike-ladder features of `dateStr` as of 10:00 CT on `features`:
+ * the ladder of the day's last SPX 0DTE snapshot stamped from 08:30 CT up to
+ * before 10:00 CT (`strikeSnapshotAt10ct`), measured from that snapshot's own
+ * spot. It reads the day's distinct stamps, picks one, then reads its rows.
+ * With no stamp in the window nothing is set.
+ *
+ * `morningReadOk` is false when either read rejects: the eight columns are
+ * left unset, Sentry has the error, and the cron reports the date `partial`
+ * instead of `success`. The date is still written. A date with no CT instant
+ * throws before the pick instead, and fails the date, as the other 10:00 CT
+ * cuts do.
+ */
+export async function engineerStrikeFeatures10ct(
+  sql: NeonQueryFunction<false, false>,
+  dateStr: string,
+  features: FeatureRow,
+): Promise<{ morningReadOk: boolean }> {
+  let stamps: { timestamp: string | Date }[];
+  try {
+    stamps = (await sql`
+      SELECT DISTINCT timestamp
+      FROM strike_exposures
+      WHERE date = ${dateStr} AND ticker = 'SPX' AND expiry = ${dateStr}::date
+      ORDER BY timestamp ASC
+    `) as { timestamp: string | Date }[];
+  } catch (err) {
+    reportFailedStrikeRead(err, dateStr);
+    return { morningReadOk: false };
+  }
+
+  // Outside the try on purpose: a date with no CT instant is not a failed read.
+  const snapshot = strikeSnapshotAt10ct(
+    stamps.map((row) => new Date(row.timestamp)),
+    dateStr,
+  );
+  if (snapshot === null) return { morningReadOk: true };
+
+  let strikes: StrikeRow[];
+  try {
+    strikes = (await sql`
+      SELECT strike, price, call_gamma_oi, put_gamma_oi,
+             call_charm_oi, put_charm_oi
+      FROM strike_exposures
+      WHERE date = ${dateStr} AND ticker = 'SPX'
+        AND expiry = ${dateStr}::date AND timestamp = ${snapshot.toISOString()}
+      ORDER BY strike ASC
+    `) as StrikeRow[];
+  } catch (err) {
+    reportFailedStrikeRead(err, dateStr);
+    return { morningReadOk: false };
+  }
+
+  Object.assign(features, strikeFeaturesAt10ct(strikes, dateStr));
+  return { morningReadOk: true };
+}
+
+/**
  * Engineer GEX checkpoint features, Greek exposure features,
- * and per-strike features (gamma walls, charm, 0DTE agreement).
- * Mutates `features` in place.
+ * and per-strike features (gamma walls, charm, 0DTE agreement), the last also
+ * as of 10:00 CT. Mutates `features` in place.
+ *
+ * `morningReadOk` is the strike ladder's (`engineerStrikeFeatures10ct`): false
+ * when its read failed. The end-of-day reads here are not guarded: a reject
+ * fails the date, as it always has.
  */
 export async function engineerGexFeatures(
   sql: NeonQueryFunction<false, false>,
   dateStr: string,
   features: FeatureRow,
-): Promise<void> {
+): Promise<{ morningReadOk: boolean }> {
   // GEX checkpoint features (from spot_exposures)
   const spotRows = (await sql`
     SELECT timestamp, gamma_oi, gamma_vol, gamma_dir, charm_oi, price
@@ -280,8 +445,10 @@ export async function engineerGexFeatures(
     ORDER BY s.strike ASC
   `) as StrikeRow[];
 
-  const atmPrice = strikeRows.length > 0 ? (num(strikeRows[0]!.price) ?? 0) : 0;
-  const strikeFeatures = computeStrikeFeatures(strikeRows, atmPrice);
+  const strikeFeatures = computeStrikeFeatures(
+    strikeRows,
+    snapshotSpot(strikeRows),
+  );
   Object.assign(features, strikeFeatures);
 
   // 0DTE vs all-expiry gamma agreement
@@ -321,4 +488,7 @@ export async function engineerGexFeatures(
     );
     features.gamma_0dte_allexp_agree = agrees;
   }
+
+  // The ladder as of 10:00 CT: two reads of its own, after the end-of-day ones.
+  return engineerStrikeFeatures10ct(sql, dateStr, features);
 }

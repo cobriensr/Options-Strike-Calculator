@@ -575,8 +575,12 @@ async function buildFeaturesForDate(dateStr: string): Promise<BuiltDate> {
   // 2. Flow checkpoint features
   await engineerFlowFeatures(sql, dateStr, features);
 
-  // 3-5. GEX, Greek exposure, per-strike features
-  await engineerGexFeatures(sql, dateStr, features);
+  // 3-5. GEX, Greek exposure, per-strike features (the last also as of 10:00 CT)
+  const { morningReadOk: gexMorningReadOk } = await engineerGexFeatures(
+    sql,
+    dateStr,
+    features,
+  );
 
   // 6-9. Phase 2: prev day, realized vol, events, max pain, dark pool, options
   const { dpReadOk, morningReadOk: phase2MorningReadOk } =
@@ -621,7 +625,8 @@ async function buildFeaturesForDate(dateStr: string): Promise<BuiltDate> {
     dp,
     // A failed read in any group makes the date partial, so every group's flag
     // is in this one.
-    morningReadOk: phase2MorningReadOk && monitorMorningReadOk,
+    morningReadOk:
+      gexMorningReadOk && phase2MorningReadOk && monitorMorningReadOk,
   };
 }
 

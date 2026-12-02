@@ -386,10 +386,10 @@ describe('build-features handler', () => {
     mockSql.mockResolvedValueOnce([]);
     // Call 7: SELECT from strike_exposures (all-exp) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 8 (upsertFeatures): INSERT → ok
+    // Call 8: SELECT DISTINCT stamps from strike_exposures (as of 10:00 CT) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 9 (extractLabelsForDate): SELECT from analyses → empty (returns null, no upsert)
-    mockSql.mockResolvedValueOnce([]);
+    // Every later call (the rest of the build, the upsert, the labels read)
+    // resolves to the default [].
 
     const req = mockRequest({
       method: 'GET',
@@ -408,6 +408,11 @@ describe('build-features handler', () => {
       errors: 0,
     });
     expect(mockCaptureException).not.toHaveBeenCalled();
+    // With every read empty: 1 preamble + 1 distinct dates + 23 reads of
+    // buildFeaturesForDate (the 7 inputs with the fallback, the strike stamps
+    // as of 10:00 CT, 12 of phase 2, 2 of the monitor and the NOPE one) + 1
+    // upsert + 1 labels = 27. The "all empty" loops below queue those 23.
+    expect(mockSql).toHaveBeenCalledTimes(27);
   });
 
   // ── Error counting ────────────────────────────────────────
@@ -1811,47 +1816,62 @@ describe('build-features handler', () => {
       { strike: '5700', call_gamma_oi: '100000', put_gamma_oi: '80000' },
     ]);
 
-    // Call 8: prev day outcomes
+    // Call 8: strike_exposures stamps (the ladder as of 10:00 CT). 2026-03-24 is
+    // CDT, so the window is 13:30Z to before 15:00Z: the 08:25 CT stamp and the
+    // 10:00:00 CT one are out, and 09:55 CT (14:55Z) is the pick.
+    mockSql.mockResolvedValueOnce([
+      { timestamp: ts(13, 25) },
+      { timestamp: ts(13, 30) },
+      { timestamp: ts(14, 55) },
+      { timestamp: ts(15, 0) },
+    ]);
+    // Call 9: the 09:55 CT snapshot's rows, from a spot of 5710 (the end-of-day
+    // ladder above is from 5700)
+    mockSql.mockResolvedValueOnce(
+      strikes.map((strike) => ({ ...strike, price: '5710' })),
+    );
+
+    // Call 10: prev day outcomes
     mockSql.mockResolvedValueOnce([]);
-    // Call 9: settlements (realized vol)
+    // Call 11: settlements (realized vol)
     mockSql.mockResolvedValueOnce([]);
-    // Call 10: vvixHistory (runs because snapshot has vvix)
+    // Call 12: vvixHistory (runs because snapshot has vvix)
     mockSql.mockResolvedValueOnce([]);
-    // Call 11: economic events
+    // Call 13: economic events
     mockSql.mockResolvedValueOnce([]);
-    // Call 12: next event
+    // Call 14: next event
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 13: dark_pool_snapshots
+    // Call 15: dark_pool_snapshots
     mockSql.mockResolvedValueOnce([]);
-    // Call 14: dark_pool_snapshots as of 10:00 CT
+    // Call 16: dark_pool_snapshots as of 10:00 CT
     mockSql.mockResolvedValueOnce([]);
-    // Call 15: oicRows (oi_changes)
+    // Call 17: oicRows (oi_changes)
     mockSql.mockResolvedValueOnce([]);
-    // Call 16: tsRows (vol_term_structure)
+    // Call 18: tsRows (vol_term_structure)
     mockSql.mockResolvedValueOnce([]);
-    // Call 17: ivMonRow (iv_monitor — phase2 vol surface)
+    // Call 19: ivMonRow (iv_monitor — phase2 vol surface)
     mockSql.mockResolvedValueOnce([]);
-    // Call 18: rvRow (vol_realized)
+    // Call 20: rvRow (vol_realized)
     mockSql.mockResolvedValueOnce([]);
-    // Call 19: the previous trading day's vol_realized rows (prev_day_iv_rank)
-    mockSql.mockResolvedValueOnce([]);
-
-    // Call 20: the previous day's settlements
+    // Call 21: the previous trading day's vol_realized rows (prev_day_iv_rank)
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 21: iv_monitor (monitor)
-    mockSql.mockResolvedValueOnce([]);
-    // Call 22: flow_ratio_monitor (monitor)
+    // Call 22: the previous day's settlements
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 23: nope_ticks (NOPE engineer)
+    // Call 23: iv_monitor (monitor)
+    mockSql.mockResolvedValueOnce([]);
+    // Call 24: flow_ratio_monitor (monitor)
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 24: upsertFeatures INSERT
+    // Call 25: nope_ticks (NOPE engineer)
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 25: extractLabelsForDate — analyses (no review found)
+    // Call 26: upsertFeatures INSERT
+    mockSql.mockResolvedValueOnce([]);
+
+    // Call 27: extractLabelsForDate — analyses (no review found)
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -1864,17 +1884,36 @@ describe('build-features handler', () => {
 
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({
+      status: 'success',
       dates: 1,
       featuresBuilt: 1,
       labelsExtracted: 0,
       errors: 0,
+      morningReadFailed: [],
     });
 
-    // 1 preamble + 1 distinct dates + 6 buildFeatures + 13 phase2 (with vvix,
-    // incl. the two dark-pool reads, oicRows/tsRows/ivMonRow/rvRow, the
+    // 1 preamble + 1 distinct dates + 6 buildFeatures + 2 of the ladder as of
+    // 10:00 CT (the stamps, then the picked snapshot's rows) + 13 phase2 (with
+    // vvix, incl. the two dark-pool reads, oicRows/tsRows/ivMonRow/rvRow, the
     // previous vol_realized rows and the previous settlements) + 2 monitor
-    // + 1 nope + 1 upsert + 1 labels = 26
-    expect(mockSql).toHaveBeenCalledTimes(26);
+    // + 1 nope + 1 upsert + 1 labels = 28
+    expect(mockSql).toHaveBeenCalledTimes(28);
+
+    // The end-of-day wall distances are from the last snapshot's spot of 5700:
+    // the walls at 5725 and 5680 are 25 and 20 away. The _10ct ones are from the
+    // 09:55 CT snapshot's spot of 5710: 15 and 30 away.
+    expect(featureUpsertValue('gamma_wall_above_dist')).toBe(25);
+    expect(featureUpsertValue('gamma_wall_below_dist')).toBe(20);
+    expect(featureUpsertValue('gamma_wall_above_dist_10ct')).toBe(15);
+    expect(featureUpsertValue('gamma_wall_below_dist_10ct')).toBe(30);
+    expect(featureUpsertValue('charm_pattern_10ct')).toEqual(
+      expect.any(String),
+    );
+    // The size of a wall has no _10ct column: the statement does not list one.
+    const columns = /INSERT INTO training_features\s*\(([^)]*)\)/.exec(
+      sqlText(featureUpserts()[0]!),
+    )![1]!;
+    expect(columns).not.toContain('_mag_10ct');
   });
 
   it('extracts labels from review analyses with outcomes', async () => {
@@ -1886,15 +1925,16 @@ describe('build-features handler', () => {
     // Call 1 (handler): SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
 
-    // Calls 2-23 (buildFeaturesForDate): all empty. 22 reads: the 7 inputs (with
-    // the fallback), 12 of phase 2 (no vvixHistory without a vvix), the 2 of the
+    // Calls 2-24 (buildFeaturesForDate): all empty. 23 reads: the 7 inputs (with
+    // the fallback), the stamps of the strike ladder as of 10:00 CT (empty: no
+    // rows read), 12 of phase 2 (no vvixHistory without a vvix), the 2 of the
     // monitor and the NOPE one.
-    for (let i = 0; i < 22; i++) mockSql.mockResolvedValueOnce([]);
+    for (let i = 0; i < 23; i++) mockSql.mockResolvedValueOnce([]);
 
-    // Call 24: upsertFeatures INSERT
+    // Call 25: upsertFeatures INSERT
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 25 (extractLabelsForDate): SELECT from analyses
+    // Call 26 (extractLabelsForDate): SELECT from analyses
     mockSql.mockResolvedValueOnce([
       {
         id: 42,
@@ -1915,7 +1955,7 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 26 (extractLabelsForDate): SELECT from outcomes
+    // Call 27 (extractLabelsForDate): SELECT from outcomes
     mockSql.mockResolvedValueOnce([
       {
         settlement: 5720,
@@ -1926,14 +1966,14 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 27 (extractLabelsForDate): SELECT from flow_data (for flow_was_directional)
+    // Call 28 (extractLabelsForDate): SELECT from flow_data (for flow_was_directional)
     mockSql.mockResolvedValueOnce([
       { timestamp: ts(14, 30), source: 'market_tide', ncp: '500000' },
       { timestamp: ts(14, 30), source: 'spx_flow', ncp: '300000' },
       { timestamp: ts(14, 30), source: 'spy_flow', ncp: '200000' },
     ]);
 
-    // Call 28: upsertLabels INSERT
+    // Call 29: upsertLabels INSERT
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -1959,14 +1999,15 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-23: buildFeaturesForDate queries → empty. 22 reads: the 7 inputs (with
-    // the fallback), 12 of phase 2 (no vvixHistory without a vvix), the 2 of the
-    // monitor and the NOPE one.
-    for (let i = 0; i < 22; i++) mockSql.mockResolvedValueOnce([]);
-    // Call 24: upsertFeatures
+    // Calls 2-24: buildFeaturesForDate queries → empty. 23 reads: the 7 inputs
+    // (with the fallback), the stamps of the strike ladder as of 10:00 CT, 12 of
+    // phase 2 (no vvixHistory without a vvix), the 2 of the monitor and the NOPE
+    // one.
+    for (let i = 0; i < 23; i++) mockSql.mockResolvedValueOnce([]);
+    // Call 25: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 25: analyses — full_response is already an object (not a string)
+    // Call 26: analyses — full_response is already an object (not a string)
     mockSql.mockResolvedValueOnce([
       {
         id: 99,
@@ -1980,7 +2021,7 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 26: outcomes — settlement < open → DOWN
+    // Call 27: outcomes — settlement < open → DOWN
     mockSql.mockResolvedValueOnce([
       {
         settlement: 5680,
@@ -1991,10 +2032,10 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 27: flow_data for flow_was_directional
+    // Call 28: flow_data for flow_was_directional
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 28: upsertLabels
+    // Call 29: upsertLabels
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2015,12 +2056,12 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-23: buildFeaturesForDate queries (22 reads) → empty
-    for (let i = 0; i < 22; i++) mockSql.mockResolvedValueOnce([]);
-    // Call 24: upsertFeatures
+    // Calls 2-24: buildFeaturesForDate queries (23 reads) → empty
+    for (let i = 0; i < 23; i++) mockSql.mockResolvedValueOnce([]);
+    // Call 25: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 25: analyses — invalid JSON in full_response
+    // Call 26: analyses — invalid JSON in full_response
     mockSql.mockResolvedValueOnce([{ id: 55, full_response: '{invalid json' }]);
 
     const req = mockRequest({
@@ -2062,12 +2103,12 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-23: buildFeaturesForDate queries (22 reads) → empty
-    for (let i = 0; i < 22; i++) mockSql.mockResolvedValueOnce([]);
-    // Call 24: upsertFeatures
+    // Calls 2-24: buildFeaturesForDate queries (23 reads) → empty
+    for (let i = 0; i < 23; i++) mockSql.mockResolvedValueOnce([]);
+    // Call 25: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 25: analyses with minimal review
+    // Call 26: analyses with minimal review
     mockSql.mockResolvedValueOnce([
       {
         id: 10,
@@ -2075,7 +2116,7 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 26: outcomes — EXTREME range (120 pts), FLAT settlement
+    // Call 27: outcomes — EXTREME range (120 pts), FLAT settlement
     mockSql.mockResolvedValueOnce([
       {
         settlement: 5700,
@@ -2086,10 +2127,10 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 27: flow_data
+    // Call 28: flow_data
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 28: upsertLabels
+    // Call 29: upsertLabels
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2128,42 +2169,44 @@ describe('build-features handler', () => {
     mockSql.mockResolvedValueOnce([]);
     // Call 8: strike_exposures (all-exp) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 9: prev day outcomes → empty
+    // Call 9: strike_exposures stamps (the ladder as of 10:00 CT) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 10: settlements (realized vol) → empty
+    // Call 10: prev day outcomes → empty
+    mockSql.mockResolvedValueOnce([]);
+    // Call 11: settlements (realized vol) → empty
     mockSql.mockResolvedValueOnce([]);
     // (vvixHistory skipped — no vvix in snapshot)
-    // Call 11: economic events → return an event so is_opex is set inside event block
+    // Call 12: economic events → return an event so is_opex is set inside event block
     mockSql.mockResolvedValueOnce([
       { event_name: 'OpEx', event_type: 'OTHER', event_time: '09:30' },
     ]);
-    // Call 12: next event → empty
+    // Call 13: next event → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 13: dark_pool_snapshots → empty
+    // Call 14: dark_pool_snapshots → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 14: dark_pool_snapshots as of 10:00 CT → empty
+    // Call 15: dark_pool_snapshots as of 10:00 CT → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 15: oicRows (oi_changes) → empty
+    // Call 16: oicRows (oi_changes) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 16: tsRows (vol_term_structure) → empty
+    // Call 17: tsRows (vol_term_structure) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 17: ivMonRow (iv_monitor — phase2 vol surface) → empty
+    // Call 18: ivMonRow (iv_monitor — phase2 vol surface) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 18: rvRow (vol_realized) → empty
+    // Call 19: rvRow (vol_realized) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 19: the previous trading day's vol_realized rows → empty
+    // Call 20: the previous trading day's vol_realized rows → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 20: the previous day's settlements → empty
+    // Call 21: the previous day's settlements → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 21: iv_monitor (monitor) → empty
+    // Call 22: iv_monitor (monitor) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 22: flow_ratio_monitor (monitor) → empty
-    mockSql.mockResolvedValueOnce([]);
-
-    // Call 23: nope_ticks (NOPE engineer) → empty
+    // Call 23: flow_ratio_monitor (monitor) → empty
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 24: upsertFeatures INSERT — capture the features being upserted
+    // Call 24: nope_ticks (NOPE engineer) → empty
+    mockSql.mockResolvedValueOnce([]);
+
+    // Call 25: upsertFeatures INSERT — capture the features being upserted
     let upsertedFeatures: Record<string, unknown> | null = null;
     mockSql.mockImplementationOnce((...args: unknown[]) => {
       // The tagged template literal passes strings as first arg, values as rest
@@ -2176,7 +2219,7 @@ describe('build-features handler', () => {
       return Promise.resolve([]);
     });
 
-    // Call 25: extractLabelsForDate — analyses → empty
+    // Call 26: extractLabelsForDate — analyses → empty
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2201,18 +2244,18 @@ describe('build-features handler', () => {
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
 
-    // Calls 2-10: the nine buildFeaturesForDate queries before the events
+    // Calls 2-11: the ten buildFeaturesForDate queries before the events
     // lookup → empty (no vvix → no vvixHistory)
-    for (let i = 0; i < 9; i++) mockSql.mockResolvedValueOnce([]);
-    // Call 11: economic events → has events (so is_opex gets set inside block then overridden)
+    for (let i = 0; i < 10; i++) mockSql.mockResolvedValueOnce([]);
+    // Call 12: economic events → has events (so is_opex gets set inside block then overridden)
     mockSql.mockResolvedValueOnce([
       { event_name: 'GDP', event_type: 'GDP', event_time: '08:30' },
     ]);
-    // Call 12: next event → empty
+    // Call 13: next event → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 13: dark_pool_snapshots → empty
+    // Call 14: dark_pool_snapshots → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 14: dark_pool_snapshots as of 10:00 CT → empty
+    // Call 15: dark_pool_snapshots as of 10:00 CT → empty
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2234,16 +2277,16 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-10: the nine queries before the events lookup → empty (no
+    // Calls 2-11: the ten queries before the events lookup → empty (no
     // vvix → no vvixHistory)
-    for (let i = 0; i < 9; i++) mockSql.mockResolvedValueOnce([]);
-    // Call 11: economic events → empty (is_opex never enters events block)
+    for (let i = 0; i < 10; i++) mockSql.mockResolvedValueOnce([]);
+    // Call 12: economic events → empty (is_opex never enters events block)
     mockSql.mockResolvedValueOnce([]);
-    // Call 12: next event → empty
+    // Call 13: next event → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 13: dark_pool_snapshots → empty
+    // Call 14: dark_pool_snapshots → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 14: dark_pool_snapshots as of 10:00 CT → empty
+    // Call 15: dark_pool_snapshots as of 10:00 CT → empty
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2280,20 +2323,20 @@ describe('build-features handler', () => {
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
 
-    // Calls 2-10: the nine buildFeaturesForDate queries before the events
+    // Calls 2-11: the ten buildFeaturesForDate queries before the events
     // lookup → empty (no vvix → no vvixHistory)
-    for (let i = 0; i < 9; i++) mockSql.mockResolvedValueOnce([]);
+    for (let i = 0; i < 10; i++) mockSql.mockResolvedValueOnce([]);
 
-    // Call 11: economic events → empty
+    // Call 12: economic events → empty
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 12: next event → the query returns the gap, 10 calendar days
+    // Call 13: next event → the query returns the gap, 10 calendar days
     mockSql.mockResolvedValueOnce([{ days_to_next: 10 }]);
 
-    // Call 13: dark_pool_snapshots → empty
+    // Call 14: dark_pool_snapshots → empty
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 14: dark_pool_snapshots as of 10:00 CT → empty
+    // Call 15: dark_pool_snapshots as of 10:00 CT → empty
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2317,15 +2360,15 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-10: the nine queries before the events lookup → empty
-    for (let i = 0; i < 9; i++) mockSql.mockResolvedValueOnce([]);
-    // Call 11: economic events → empty
+    // Calls 2-11: the ten queries before the events lookup → empty
+    for (let i = 0; i < 10; i++) mockSql.mockResolvedValueOnce([]);
+    // Call 12: economic events → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 12: next event → returns a row but days_to_next is null
+    // Call 13: next event → returns a row but days_to_next is null
     mockSql.mockResolvedValueOnce([{ days_to_next: null }]);
-    // Call 13: dark_pool_snapshots → empty
+    // Call 14: dark_pool_snapshots → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 14: dark_pool_snapshots as of 10:00 CT → empty
+    // Call 15: dark_pool_snapshots as of 10:00 CT → empty
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2348,11 +2391,11 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-10: the nine queries before the events lookup → empty (no
+    // Calls 2-11: the ten queries before the events lookup → empty (no
     // vvix → no vvixHistory)
-    for (let i = 0; i < 9; i++) mockSql.mockResolvedValueOnce([]);
+    for (let i = 0; i < 10; i++) mockSql.mockResolvedValueOnce([]);
 
-    // Call 11: economic events → multiple events including FOMC
+    // Call 12: economic events → multiple events including FOMC
     mockSql.mockResolvedValueOnce([
       { event_name: 'CPI Report', event_type: 'CPI', event_time: '08:30' },
       {
@@ -2367,11 +2410,11 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 12: next event → empty
+    // Call 13: next event → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 13: dark_pool_snapshots → empty
+    // Call 14: dark_pool_snapshots → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 14: dark_pool_snapshots as of 10:00 CT → empty
+    // Call 15: dark_pool_snapshots as of 10:00 CT → empty
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2395,10 +2438,10 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-10: the nine queries before the events lookup → empty
-    for (let i = 0; i < 9; i++) mockSql.mockResolvedValueOnce([]);
+    // Calls 2-11: the ten queries before the events lookup → empty
+    for (let i = 0; i < 10; i++) mockSql.mockResolvedValueOnce([]);
 
-    // Call 11: economic events → only low-priority types
+    // Call 12: economic events → only low-priority types
     mockSql.mockResolvedValueOnce([
       {
         event_name: 'Consumer Sentiment',
@@ -2412,11 +2455,11 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 12: next event → empty
+    // Call 13: next event → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 13: dark_pool_snapshots → empty
+    // Call 14: dark_pool_snapshots → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 14: dark_pool_snapshots as of 10:00 CT → empty
+    // Call 15: dark_pool_snapshots as of 10:00 CT → empty
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2444,15 +2487,16 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-23: buildFeaturesForDate → empty (no vvix → no vvixHistory)
+    // Calls 2-24: buildFeaturesForDate → empty (no vvix → no vvixHistory)
     // snapshots, fallback, flow, spot, greek, strike0dte, strikeAll,
-    // prevDay, settlements, events, nextEvent, 2 dark pool, oicRows,
-    // tsRows, ivMonRow, rvRow, prevVolRealized, prevSettlements, 2 monitor, nope
-    for (let i = 0; i < 22; i++) mockSql.mockResolvedValueOnce([]);
-    // Call 24: upsertFeatures
+    // strike stamps (10:00 CT), prevDay, settlements, events, nextEvent,
+    // 2 dark pool, oicRows, tsRows, ivMonRow, rvRow, prevVolRealized,
+    // prevSettlements, 2 monitor, nope
+    for (let i = 0; i < 23; i++) mockSql.mockResolvedValueOnce([]);
+    // Call 25: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 25: extractLabelsForDate — analyses with review
+    // Call 26: extractLabelsForDate — analyses with review
     mockSql.mockResolvedValueOnce([
       {
         id: 70,
@@ -2463,7 +2507,7 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 26: outcomes — settlement > open → UP
+    // Call 27: outcomes — settlement > open → UP
     mockSql.mockResolvedValueOnce([
       {
         settlement: 5750,
@@ -2474,7 +2518,7 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 27: flow_data — majority of AGREEMENT_SOURCES have positive ncp → bullish
+    // Call 28: flow_data — majority of AGREEMENT_SOURCES have positive ncp → bullish
     mockSql.mockResolvedValueOnce([
       { timestamp: t2, source: 'market_tide', ncp: '500000' },
       { timestamp: t2, source: 'market_tide_otm', ncp: '300000' },
@@ -2487,7 +2531,7 @@ describe('build-features handler', () => {
       { timestamp: t2, source: 'zero_dte_greek_flow', ncp: '150000' },
     ]);
 
-    // Call 28: upsertLabels
+    // Call 29: upsertLabels
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2509,12 +2553,12 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-23: buildFeaturesForDate queries (22 reads) → empty
-    for (let i = 0; i < 22; i++) mockSql.mockResolvedValueOnce([]);
-    // Call 24: upsertFeatures
+    // Calls 2-24: buildFeaturesForDate queries (23 reads) → empty
+    for (let i = 0; i < 23; i++) mockSql.mockResolvedValueOnce([]);
+    // Call 25: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 25: analyses with review
+    // Call 26: analyses with review
     mockSql.mockResolvedValueOnce([
       {
         id: 71,
@@ -2525,7 +2569,7 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 26: outcomes — settlement > open → UP
+    // Call 27: outcomes — settlement > open → UP
     mockSql.mockResolvedValueOnce([
       {
         settlement: 5720,
@@ -2536,7 +2580,7 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 27: flow_data — equal bullish and bearish counts → tie → null direction
+    // Call 28: flow_data — equal bullish and bearish counts → tie → null direction
     // 4 positive, 4 negative, 1 zero (ignored) → tie
     mockSql.mockResolvedValueOnce([
       { timestamp: t2, source: 'market_tide', ncp: '500000' },
@@ -2550,7 +2594,7 @@ describe('build-features handler', () => {
       { timestamp: t2, source: 'zero_dte_greek_flow', ncp: '0' },
     ]);
 
-    // Call 28: upsertLabels
+    // Call 29: upsertLabels
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2572,12 +2616,12 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-23: buildFeaturesForDate queries (22 reads) → empty
-    for (let i = 0; i < 22; i++) mockSql.mockResolvedValueOnce([]);
-    // Call 24: upsertFeatures
+    // Calls 2-24: buildFeaturesForDate queries (23 reads) → empty
+    for (let i = 0; i < 23; i++) mockSql.mockResolvedValueOnce([]);
+    // Call 25: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 25: analyses with review
+    // Call 26: analyses with review
     mockSql.mockResolvedValueOnce([
       {
         id: 72,
@@ -2588,7 +2632,7 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 26: outcomes — settlement > open → UP
+    // Call 27: outcomes — settlement > open → UP
     mockSql.mockResolvedValueOnce([
       {
         settlement: 5730,
@@ -2599,7 +2643,7 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 27: flow_data — majority bearish (DOWN flow) but settlement is UP → disagreement
+    // Call 28: flow_data — majority bearish (DOWN flow) but settlement is UP → disagreement
     mockSql.mockResolvedValueOnce([
       { timestamp: t2, source: 'market_tide', ncp: '-500000' },
       { timestamp: t2, source: 'market_tide_otm', ncp: '-300000' },
@@ -2612,7 +2656,7 @@ describe('build-features handler', () => {
       { timestamp: t2, source: 'zero_dte_greek_flow', ncp: '-150000' },
     ]);
 
-    // Call 28: upsertLabels
+    // Call 29: upsertLabels
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({

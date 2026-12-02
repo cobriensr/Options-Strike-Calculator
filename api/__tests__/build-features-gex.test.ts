@@ -14,8 +14,25 @@ vi.mock('../_lib/logger.js', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { engineerGexFeatures } from '../_lib/build-features-gex.js';
+// Only captureException is spied on; the rest of the Sentry surface stays real.
+const mockCaptureException = vi.hoisted(() => vi.fn());
+vi.mock('../_lib/sentry.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../_lib/sentry.js')>();
+  return {
+    ...actual,
+    Sentry: { ...actual.Sentry, captureException: mockCaptureException },
+  };
+});
+
+import {
+  computeStrikeFeatures,
+  engineerGexFeatures,
+  engineerStrikeFeatures10ct,
+  strikeFeaturesAt10ct,
+  strikeSnapshotAt10ct,
+} from '../_lib/build-features-gex.js';
 import type { FeatureRow, StrikeRow } from '../_lib/build-features-types.js';
+import logger from '../_lib/logger.js';
 
 // ── Helpers ─────────────────────────────────────────────────
 
@@ -609,5 +626,472 @@ describe('engineerGexFeatures', () => {
       // balloon and this would collapse toward ~0.077; the collapse keeps 0.5.
       expect(features.dte0_charm_pct).toBe(0.5);
     });
+  });
+});
+
+// ── The strike ladder as of 10:00 CT ──────────────────────────
+
+/**
+ * The instant of a CT wall-clock time, built from the UTC offset of the date
+ * (5 hours in CDT, 6 in CST) rather than from the code under test.
+ */
+function ctInstant(
+  dateStr: string,
+  utcOffsetHours: number,
+  time: string,
+): Date {
+  const [year = 0, month = 1, day = 1] = dateStr.split('-').map(Number);
+  const [hour = 0, minute = 0, second = 0] = time.split(':').map(Number);
+  return new Date(
+    Date.UTC(year, month - 1, day, hour + utcOffsetHours, minute, second),
+  );
+}
+
+const TEN_CT_COLUMNS = [
+  'charm_max_neg_dist_10ct',
+  'charm_max_pos_dist_10ct',
+  'charm_pattern_10ct',
+  'charm_slope_10ct',
+  'gamma_asymmetry_10ct',
+  'gamma_wall_above_dist_10ct',
+  'gamma_wall_below_dist_10ct',
+  'neg_gamma_nearest_dist_10ct',
+];
+
+/** The `_10ct` keys of a feature row, sorted. */
+function tenCtKeys(features: FeatureRow): string[] {
+  return Object.keys(features)
+    .filter((key) => key.endsWith('_10ct'))
+    .sort();
+}
+
+describe('strikeSnapshotAt10ct', () => {
+  describe.each([
+    { zone: 'CDT', date: '2026-06-15', offset: 5 },
+    { zone: 'CST', date: '2026-03-06', offset: 6 },
+  ])('on a $zone date ($date)', ({ date, offset }) => {
+    const at = (time: string) => ctInstant(date, offset, time);
+
+    it('takes the latest stamp from 08:30 CT up to, not including, 10:00 CT', () => {
+      const stamps = [at('08:25'), at('08:30'), at('09:55'), at('10:00:00')];
+
+      expect(strikeSnapshotAt10ct(stamps, date)).toEqual(at('09:55'));
+    });
+
+    it('does not take a stamp at exactly 10:00:00, the cut', () => {
+      expect(strikeSnapshotAt10ct([at('10:00:00')], date)).toBeNull();
+    });
+
+    it('takes a stamp at exactly 08:30:00, the start of the window', () => {
+      expect(strikeSnapshotAt10ct([at('08:30:00')], date)).toEqual(at('08:30'));
+    });
+
+    it('does not take a stamp before 08:30 CT', () => {
+      expect(strikeSnapshotAt10ct([at('08:25')], date)).toBeNull();
+    });
+
+    it('takes a stamp one second before the cut', () => {
+      expect(strikeSnapshotAt10ct([at('09:59:59')], date)).toEqual(
+        at('09:59:59'),
+      );
+    });
+
+    it('takes the latest whatever the order of the stamps', () => {
+      const stamps = [at('09:55'), at('08:30'), at('09:30')];
+
+      expect(strikeSnapshotAt10ct(stamps, date)).toEqual(at('09:55'));
+    });
+
+    it('returns null with no stamps', () => {
+      expect(strikeSnapshotAt10ct([], date)).toBeNull();
+    });
+
+    it('ignores a stamp that is not a time', () => {
+      expect(
+        strikeSnapshotAt10ct([new Date('not a time'), at('09:00')], date),
+      ).toEqual(at('09:00'));
+      expect(strikeSnapshotAt10ct([new Date('not a time')], date)).toBeNull();
+    });
+  });
+
+  it('does not take 09:55 CT of another day', () => {
+    const stamps = [ctInstant('2026-06-12', 5, '09:55')];
+
+    expect(strikeSnapshotAt10ct(stamps, '2026-06-15')).toBeNull();
+  });
+
+  it('throws, rather than cutting at 1970, for a date with no CT instant', () => {
+    expect(() => strikeSnapshotAt10ct([], 'not-a-date')).toThrow(
+      'no 08:30 CT instant for not-a-date',
+    );
+  });
+});
+
+/**
+ * 11 strikes from 5780 to 5880. Gamma walls at 5790 (4000) and 5830 (5000),
+ * charm equal to the strike less 5800. With a spot of 5812, which every row
+ * carries as its price, the ladder is, by hand:
+ * - wall above 5830: 18 away; wall below 5790: 22 away;
+ * - no negative gamma;
+ * - asymmetry 5000 / 4000 = 1.25;
+ * - charm above (5820-5880: 20..80) averages 50, below (5780-5810: -20, -10,
+ *   0, 10) averages -5: slope 55;
+ * - the most positive charm, 80 at 5880: 68 away; the most negative, -20 at
+ *   5780: -32 away;
+ * - nine strikes within 50 points, five positive above and three of four
+ *   non-positive below: ccs_confirming.
+ */
+function ladderRows(spot: number): StrikeRow[] {
+  const gamma: Record<number, number> = { 5790: 4000, 5830: 5000 };
+  return Array.from({ length: 11 }, (_, i) => {
+    const strike = 5780 + i * 10;
+    return makeStrike(strike, {
+      callGamma: gamma[strike] ?? 0,
+      callCharm: strike - 5800,
+      price: spot,
+    });
+  });
+}
+
+/** The ladder of `ladderRows(5812)`, by hand, at its `_10ct` names. */
+const LADDER_AT_5812 = {
+  charm_slope_10ct: 55,
+  gamma_wall_above_dist_10ct: 18,
+  gamma_wall_below_dist_10ct: 22,
+  neg_gamma_nearest_dist_10ct: null,
+  gamma_asymmetry_10ct: 1.25,
+  charm_max_pos_dist_10ct: 68,
+  charm_max_neg_dist_10ct: -32,
+  charm_pattern_10ct: 'ccs_confirming',
+};
+
+describe('strikeFeaturesAt10ct', () => {
+  it('sets the eight ladder values at their _10ct names, measured from the rows spot', () => {
+    expect(strikeFeaturesAt10ct(ladderRows(5812), '2026-06-15')).toEqual(
+      LADDER_AT_5812,
+    );
+  });
+
+  it('measures the walls from the spot of the rows it is given', () => {
+    // The same strikes with a spot of 5800: the walls are 30 and 10 away.
+    const features = strikeFeaturesAt10ct(ladderRows(5800), '2026-06-15');
+
+    expect(features.gamma_wall_above_dist_10ct).toBe(30);
+    expect(features.gamma_wall_below_dist_10ct).toBe(10);
+  });
+
+  it('copies the eight and nothing else: no _mag value is a key', () => {
+    const features = strikeFeaturesAt10ct(ladderRows(5812), '2026-06-15');
+
+    expect(Object.keys(features).sort()).toEqual(TEN_CT_COLUMNS);
+    expect(features).not.toHaveProperty('gamma_wall_above_mag_10ct');
+    expect(features).not.toHaveProperty('gamma_wall_below_mag_10ct');
+    expect(features).not.toHaveProperty('neg_gamma_nearest_mag_10ct');
+  });
+
+  it('sets all eight to null for rows with no spot, or no rows', () => {
+    const noSpot = ladderRows(5812).map((row) => ({ ...row, price: null }));
+    const allNull = Object.fromEntries(TEN_CT_COLUMNS.map((c) => [c, null]));
+
+    expect(strikeFeaturesAt10ct(noSpot, '2026-06-15')).toEqual(allNull);
+    expect(strikeFeaturesAt10ct([], '2026-06-15')).toEqual(allNull);
+  });
+
+  it.each([
+    ['1e17, past the DECIMAL(20,4) range', 1e17, null],
+    ['9e15, inside it', 9e15, 9e15],
+  ])('fits charm_slope_10ct: %s', (_label, charm, expected) => {
+    // Charm of `charm` on the two strikes above the spot and none below: the
+    // slope is the above average, `charm`.
+    const rows = [5780, 5790, 5810, 5820].map((strike) =>
+      makeStrike(strike, { callCharm: strike > 5800 ? charm : 0 }),
+    );
+
+    const features = strikeFeaturesAt10ct(rows, '2026-06-16');
+
+    expect(features.charm_slope_10ct).toBe(expected);
+  });
+
+  it('logs the charm_slope_10ct that does not fit, with its date', () => {
+    const rows = [5790, 5810].map((strike) =>
+      makeStrike(strike, { callCharm: strike > 5800 ? 1e17 : 0 }),
+    );
+
+    strikeFeaturesAt10ct(rows, '2026-06-17');
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        date: '2026-06-17',
+        column: 'charm_slope_10ct',
+      }),
+      'feature value does not fit its column',
+    );
+  });
+});
+
+describe('computeStrikeFeatures', () => {
+  it('is the end-of-day ladder, with its _mag values, from the first row spot', () => {
+    const features = computeStrikeFeatures(ladderRows(5812), 5812);
+
+    expect(features).toMatchObject({
+      gamma_wall_above_dist: 18,
+      gamma_wall_above_mag: 5000,
+      gamma_wall_below_dist: 22,
+      gamma_wall_below_mag: 4000,
+      charm_slope: 55,
+      charm_pattern: 'ccs_confirming',
+    });
+    expect(computeStrikeFeatures([], 5812)).toEqual({});
+    expect(computeStrikeFeatures(ladderRows(5812), 0)).toEqual({});
+  });
+});
+
+describe('engineerStrikeFeatures10ct', () => {
+  // A CDT date, so the window is 13:30Z to 15:00Z.
+  const DATE = '2026-06-15';
+  const STAMPS = {
+    early: '2026-06-15T13:25:00.000Z', // 08:25 CT
+    open: '2026-06-15T13:30:00.000Z', // 08:30 CT
+    late: '2026-06-15T14:55:00.000Z', // 09:55 CT
+    cut: '2026-06-15T15:00:00.000Z', // 10:00:00 CT
+  };
+
+  /** What the stamps query returns: a Date, as Neon does, or ISO text. */
+  const stampRows = (...stamps: (string | Date)[]) =>
+    stamps.map((timestamp) => ({ timestamp }));
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSql.mockResolvedValue([]);
+  });
+
+  it('reads the 09:55 snapshot of the four stamps, and sets the ladder from its spot', async () => {
+    const features = makeFeatures();
+    mockSql.mockResolvedValueOnce(
+      stampRows(
+        STAMPS.early,
+        new Date(STAMPS.open),
+        new Date(STAMPS.late),
+        STAMPS.cut,
+      ),
+    );
+    mockSql.mockResolvedValueOnce(ladderRows(5812));
+
+    const result = await engineerStrikeFeatures10ct(
+      mockSql as never,
+      DATE,
+      features,
+    );
+
+    expect(result).toEqual({ morningReadOk: true });
+    // The second read is asked for 09:55 CT, on the date and its 0DTE expiry.
+    expect(mockSql).toHaveBeenCalledTimes(2);
+    const [strings, ...values] = mockSql.mock.calls[1] as [
+      TemplateStringsArray,
+      ...unknown[],
+    ];
+    expect(strings.join(' ')).toContain('FROM strike_exposures');
+    expect(values).toEqual([DATE, DATE, STAMPS.late]);
+    // The wall distances are from the spot of the 09:55 rows.
+    expect(features).toEqual(LADDER_AT_5812);
+  });
+
+  it('sets nothing, and reads no rows, when no snapshot is from 08:30 to before 10:00 CT', async () => {
+    const features = makeFeatures();
+    mockSql.mockResolvedValueOnce(stampRows(STAMPS.early, STAMPS.cut));
+
+    const result = await engineerStrikeFeatures10ct(
+      mockSql as never,
+      DATE,
+      features,
+    );
+
+    expect(result).toEqual({ morningReadOk: true });
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    expect(features).toEqual({});
+    expect(mockCaptureException).not.toHaveBeenCalled();
+  });
+
+  it('sets nothing for a day with no stamps', async () => {
+    const features = makeFeatures();
+
+    const result = await engineerStrikeFeatures10ct(
+      mockSql as never,
+      DATE,
+      features,
+    );
+
+    expect(result).toEqual({ morningReadOk: true });
+    expect(features).toEqual({});
+  });
+
+  it('sets the eight to null, and reads ok, when the snapshot has no rows', async () => {
+    const features = makeFeatures();
+    mockSql.mockResolvedValueOnce(stampRows(STAMPS.late));
+    mockSql.mockResolvedValueOnce([]);
+
+    const result = await engineerStrikeFeatures10ct(
+      mockSql as never,
+      DATE,
+      features,
+    );
+
+    expect(result).toEqual({ morningReadOk: true });
+    expect(tenCtKeys(features)).toEqual(TEN_CT_COLUMNS);
+    expect(Object.values(features).every((v) => v === null)).toBe(true);
+  });
+
+  it('never sets a _mag value: only the eight _10ct keys exist', async () => {
+    const features = makeFeatures();
+    mockSql.mockResolvedValueOnce(stampRows(STAMPS.late));
+    mockSql.mockResolvedValueOnce(ladderRows(5812));
+
+    await engineerStrikeFeatures10ct(mockSql as never, DATE, features);
+
+    expect(tenCtKeys(features)).toEqual(TEN_CT_COLUMNS);
+    expect(Object.keys(features).sort()).toEqual(TEN_CT_COLUMNS);
+    expect(features).not.toHaveProperty('gamma_wall_above_mag_10ct');
+  });
+
+  it('sets no _10ct key, and reports it, when the stamps query rejects', async () => {
+    const features = makeFeatures();
+    const failure = new Error('strike stamps read failed');
+    mockSql.mockRejectedValueOnce(failure);
+
+    const result = await engineerStrikeFeatures10ct(
+      mockSql as never,
+      DATE,
+      features,
+    );
+
+    expect(result).toEqual({ morningReadOk: false });
+    expect(tenCtKeys(features)).toEqual([]);
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    expect(mockCaptureException).toHaveBeenCalledTimes(1);
+    expect(mockCaptureException).toHaveBeenCalledWith(
+      failure,
+      expect.objectContaining({
+        tags: { feature_group: 'strike' },
+        fingerprint: ['build-features-10ct-read', 'strike'],
+      }),
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: failure, date: DATE }),
+      expect.stringContaining('strike'),
+    );
+  });
+
+  it('sets no _10ct key, and reports it, when the snapshot rows query rejects', async () => {
+    const features = makeFeatures();
+    const failure = new Error('strike rows read failed');
+    mockSql.mockResolvedValueOnce(stampRows(STAMPS.late));
+    mockSql.mockRejectedValueOnce(failure);
+
+    const result = await engineerStrikeFeatures10ct(
+      mockSql as never,
+      DATE,
+      features,
+    );
+
+    expect(result).toEqual({ morningReadOk: false });
+    expect(tenCtKeys(features)).toEqual([]);
+    expect(mockCaptureException).toHaveBeenCalledTimes(1);
+    expect(mockCaptureException).toHaveBeenCalledWith(
+      failure,
+      expect.objectContaining({
+        fingerprint: ['build-features-10ct-read', 'strike'],
+      }),
+    );
+  });
+
+  it('fails the date, with no Sentry read error, for a date with no CT instant', async () => {
+    const features = makeFeatures();
+
+    await expect(
+      engineerStrikeFeatures10ct(mockSql as never, 'not-a-date', features),
+    ).rejects.toThrow('no 08:30 CT instant for not-a-date');
+
+    expect(mockCaptureException).not.toHaveBeenCalled();
+    expect(tenCtKeys(features)).toEqual([]);
+  });
+});
+
+describe('engineerGexFeatures: the strike ladder as of 10:00 CT', () => {
+  const DATE = '2026-06-15';
+  const LATE_STAMP = '2026-06-15T14:55:00.000Z'; // 09:55 CT
+
+  /** One greek_exposure row that sets agg_net_gamma. */
+  const GREEK_ROWS = [
+    {
+      expiry: '1970-01-01',
+      dte: '-1',
+      call_gamma: '5000000',
+      put_gamma: '-3000000',
+      call_charm: '1',
+      put_charm: '1',
+    },
+  ];
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSql.mockResolvedValue([]);
+  });
+
+  /** The four end-of-day reads, with the end-of-day ladder at a spot of 5800. */
+  function queueEndOfDayReads() {
+    mockSql.mockResolvedValueOnce([]); // spot_exposures
+    mockSql.mockResolvedValueOnce(GREEK_ROWS); // greek_exposure
+    mockSql.mockResolvedValueOnce(ladderRows(5800)); // strike_exposures (0DTE)
+    mockSql.mockResolvedValueOnce([]); // strike_exposures (all-expiry)
+  }
+
+  it('sets the _10ct ladder from the 09:55 snapshot beside the end-of-day one', async () => {
+    const features = makeFeatures();
+    queueEndOfDayReads();
+    mockSql.mockResolvedValueOnce([{ timestamp: LATE_STAMP }]); // stamps
+    mockSql.mockResolvedValueOnce(ladderRows(5812)); // the 09:55 rows
+
+    const result = await engineerGexFeatures(mockSql as never, DATE, features);
+
+    expect(result).toEqual({ morningReadOk: true });
+    expect(features).toMatchObject(LADDER_AT_5812);
+    // The end-of-day columns keep the last snapshot of the day, and its spot.
+    expect(features).toMatchObject({
+      gamma_wall_above_dist: 30,
+      gamma_wall_below_dist: 10,
+      gamma_wall_above_mag: 5000,
+    });
+  });
+
+  it('still sets the end-of-day strike and greek features, and returns morningReadOk false, when the stamps query rejects', async () => {
+    const features = makeFeatures();
+    queueEndOfDayReads();
+    mockSql.mockRejectedValueOnce(new Error('strike stamps read failed'));
+
+    const result = await engineerGexFeatures(mockSql as never, DATE, features);
+
+    // The call resolves, so the date is not failed ...
+    expect(result).toEqual({ morningReadOk: false });
+    // ... the end-of-day features are all set ...
+    expect(features.agg_net_gamma).toBe(2000000);
+    expect(features).toMatchObject({
+      gamma_wall_above_dist: 30,
+      gamma_wall_below_dist: 10,
+      charm_pattern: 'ccs_confirming',
+    });
+    // ... and no _10ct key is.
+    expect(tenCtKeys(features)).toEqual([]);
+    expect(mockCaptureException).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns morningReadOk true with no snapshot in the window', async () => {
+    const features = makeFeatures();
+    queueEndOfDayReads();
+
+    const result = await engineerGexFeatures(mockSql as never, DATE, features);
+
+    expect(result).toEqual({ morningReadOk: true });
+    expect(tenCtKeys(features)).toEqual([]);
+    expect(features.gamma_wall_above_dist).toBe(30);
   });
 });
