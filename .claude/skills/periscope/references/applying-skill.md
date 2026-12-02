@@ -10,7 +10,7 @@ When the user pastes a Periscope chart or asks about exits / stops / direction w
 3. **Tally charm flow** across visible strikes — sum the signed magnitudes to get the day's net mechanical drift direction.
 4. **Check Positions for the day's gravitational center** — usually the largest Positions bar marks the strike price wants to drift into.
 5. **Check for orange bars** at any structural level — flag flipped regimes, downgrade conviction at those strikes.
-6. **Check for cone breach** if straddle lines are shown — signals vol extension, not mean reversion.
+6. **Check for cone breach** if straddle lines are shown — note it as a fact (price closed beyond the straddle breakeven) and weigh it with the rest of the read. It does not say the move extends: at least 46% of full-width breach days closed back inside (checked 2026-12-02).
 7. **State the direction call** based on the charm tally; flag if symmetric / no-trade.
 8. **Quote specific stop and target strikes**, not "support area." The chart gives per-strike resolution; use it.
 9. **Apply mode-specific weighting** (pre-trade is open-of-day positioning; intraday weighting tilts after 12:30 CT; debrief uses full-session perspective).

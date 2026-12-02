@@ -89,7 +89,7 @@ At 9:31 AM ET, Periscope computes the theoretical 0DTE straddle (nearest ATM cal
 
 **Cone asymmetry is not put/call skew.** The cone this app stores in `cone_levels` (and prints in the Periscope context block) is the ATM strike plus and minus the full straddle (call + put), so it is centered on the strike, not on spot. That describes the stored cone, not necessarily the one drawn on a pasted UW chart. At calculation time the stored center sits a few points from spot, only because the strike grid is coarse. By put-call parity the ATM put minus call mark approximates that offset (strike − spot) to within a couple of points, so an off-center stored cone, or a nonzero `asymmetry_pts`, says where the strike sits against spot and nothing about how richly puts are priced. Don't read a vol view from it. Later in the day, uneven room to the two bounds is spot's drift from the calc-time center.
 
-**Why the cone matters for trading:** when SPX exceeds the breakeven cone intraday, short-straddle sellers must buy back their short options to limit convex losses, and that buying _reflexively extends the move_. UW's empirical observation — confirmed by their first-minute volume data — is that breakouts beyond the cone tend to expand, not mean-revert. Treat a cone breach as a vol-acceleration setup, not a fade.
+**Why the cone matters for trading:** a cone breach is a fact to weigh against the rest of the read, not a signal on its own. UW describes a mechanism: when SPX exceeds the breakeven cone intraday, short-straddle sellers buy back their short options to limit convex losses, and that buying can extend the move. It has not held up as a rule here: on the full-width cone, at least 46% of the days that breached it closed back inside it (checked 2026-12-02). So don't read a breach as a vol-acceleration setup, and don't read it as a reason never to fade. Weigh it with the gamma structure, the charm tally and the flow, like any other level.
 
 **Trade-thesis framing with the cone:**
 
@@ -242,7 +242,7 @@ Don't confuse them. A profit target is where the directional flow runs out, not 
 
 - **Primary target: nearest large +Gamma strike above spot.** This is where suppressive MM hedging caps the move ("sell the rip"). Take partials there.
 - **Secondary signal: charm flow turns net-sell.** If you re-tally the charm contributions across visible strikes and the net flips from buy to sell, the EoD drift just turned against you — exit even if you haven't hit the +γ ceiling.
-- **Cone breach signal:** if SPX has already exceeded the 0DTE straddle breakeven cone, expect the move to extend, not fade. Trail stops looser, take partials further out.
+- **Cone breach:** if SPX has already closed beyond the 0DTE straddle breakeven cone, that is one fact to weigh with the rest of the read. It does not say the move extends: at least 46% of full-width breach days closed back inside (checked 2026-12-02). Don't loosen stops or push partials further out on the breach alone.
 - **Same-strike confluence** (large +γ AND positive charm bar both near the target) is the highest-confidence partial; dealers will both defend the level and see flows decay there.
 
 ### Exit targets — shorts
@@ -251,7 +251,7 @@ Symmetric:
 
 - **Primary target: nearest large +Gamma strike below spot.** Cover partials there.
 - **Secondary signal: charm flow turns net-buy.** Decoder sum flips → cover.
-- **Cone breach below the lower breakeven** = bearish vol-extension setup; trail looser.
+- **Cone breach below the lower breakeven** is a fact to weigh, not a continuation signal (see the note for longs): don't trail looser on the breach alone.
 - **Vanna warning: rising IV on a down-move with a large negative-Vanna strike below spot** means dealers are buying into the puts mechanically; that flow becomes a floor.
 
 ### Direction call for the rest of the day

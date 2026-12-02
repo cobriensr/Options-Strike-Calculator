@@ -16,12 +16,12 @@
  * is the breaching bar's CLOSE time (its `timestamp`, the bar start, plus
  * 60 s): the moment the close was known.
  *
- * Per UW: SPX exceeding the 0DTE straddle breakeven cone tends to
- * EXTEND, not fade — short-vol sellers facing convex losses re-hedge
- * by buying back their shorts (calls on upside breaches, puts on
- * downside breaches), and that flow extends the move beyond the
- * breakeven rather than letting it fade. So the breach event is the
- * "chase the breakout, don't fade" trigger surface for /ES execution.
+ * What it records is a fact: the first 1-minute close beyond each cone bound.
+ * It claims nothing about what price does next. The earlier reading, that a
+ * breach tends to extend rather than fade (short-vol sellers buying back their
+ * shorts), was untested, and on the full-width cone at least 46% of breach
+ * days closed back inside it (checked 2026-12-02). The Periscope block, the
+ * trade plan and the skill state the breach as a fact for the same reason.
  *
  * Schedule: `* 13-21 * * 1-5` — every minute during the same RTH window
  * the rest of the cron fleet uses (DST-tuned UTC, M-F).
