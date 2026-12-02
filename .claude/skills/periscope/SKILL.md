@@ -87,7 +87,7 @@ At 9:31 AM ET, Periscope computes the theoretical 0DTE straddle (nearest ATM cal
 
 **Cone width = market's expected daily move.** Half-width (distance from cone midpoint to one bound) ≈ ATM straddle premium. A 71-pt-wide cone on SPX prices in a ±35 pt expected move; a 30-pt-wide cone prices in tight chop.
 
-**Cone asymmetry reflects put/call skew.** When the cone is roughly symmetric around its calculation-time spot, vol is balanced. When the lower bound is farther from spot than the upper bound (more downside room), the market is paying more for puts than calls — already pricing in downside skew. Trade thesis should respect that: long-side reward is capped at the upper cone, downside risk extends to the lower cone.
+**Cone asymmetry is not put/call skew.** The cone is the ATM strike plus and minus the full straddle (call + put), so it is centered on the strike, not on spot. At calculation time the center sits a few points from spot, only because the strike grid is coarse. By put-call parity the ATM put minus call mark equals that offset (strike − spot), so an off-center cone, or a nonzero `asymmetry_pts`, says where the strike sits against spot and nothing about how richly puts are priced. Don't read a vol view from it. Later in the day, uneven room to the two bounds is spot's drift from the calc-time center.
 
 **Why the cone matters for trading:** when SPX exceeds the breakeven cone intraday, short-straddle sellers must buy back their short options to limit convex losses, and that buying _reflexively extends the move_. UW's empirical observation — confirmed by their first-minute volume data — is that breakouts beyond the cone tend to expand, not mean-revert. Treat a cone breach as a vol-acceleration setup, not a fade.
 
@@ -95,7 +95,7 @@ At 9:31 AM ET, Periscope computes the theoretical 0DTE straddle (nearest ATM cal
 
 - **Inside-cone targets** (e.g. a +γ magnet at +$15 from spot when cone is ±$35) = high-probability but low-reward. The market already expects the move; the trade is paying you for vol you could have collected by selling the straddle.
 - **Outside-cone targets** = low-probability but high-reward (vol extension). The trade pays when the market under-priced vol.
-- **Asymmetric cone** (e.g. lower bound twice as far from spot as upper) = setup is structurally favoring the side with more room. Don't fight the skew — if puts are priced richer, the path of least resistance has a downside skew.
+- **Uneven room to the bounds** (e.g. spot twice as far from the lower bound as from the upper) = the far side has more room to run before a cone breach. That is spot's drift from the calc-time center, not a skew read.
 
 ### Reading historical / replay charts — discipline
 

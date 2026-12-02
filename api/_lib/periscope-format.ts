@@ -682,21 +682,15 @@ export function formatPeriscopeForClaude(args: {
     }
   }
 
-  // Cone bounds + breach status. Asymmetry sign convention from
-  // compute-cone.ts: asymmetry_pts = put_mark − call_mark, so
-  // POSITIVE = puts richer = downside-skewed (lower bound farther from
-  // calc spot), NEGATIVE = calls richer = upside-skewed.
+  // Cone bounds + breach status. asymmetry_pts = ATM put mark − ATM call
+  // mark (compute-cone.ts). By put-call parity (C − P = F − K) that is about
+  // K − F, so it tracks where the ATM strike sits against spot at calc time.
+  // It is not put/call skew, and the line must not read as a vol view.
   if (cone != null) {
-    const asymmetryLabel =
-      cone.asymmetryPts > 0
-        ? 'lower-skewed (downside priced richer)'
-        : cone.asymmetryPts < 0
-          ? 'upper-skewed (upside priced richer)'
-          : 'symmetric';
     const asymmetrySign = cone.asymmetryPts >= 0 ? '+' : '';
     lines.push(
       '',
-      `Straddle cone (calc spot ${cone.spotAtCalc.toFixed(2)}): lower ${cone.coneLower.toFixed(1)} | upper ${cone.coneUpper.toFixed(1)} | width ${cone.coneWidth.toFixed(0)} pts | asymmetry ${asymmetrySign}${cone.asymmetryPts.toFixed(1)} pts (${asymmetryLabel})`,
+      `Straddle cone (calc spot ${cone.spotAtCalc.toFixed(2)}): lower ${cone.coneLower.toFixed(1)} | upper ${cone.coneUpper.toFixed(1)} | width ${cone.coneWidth.toFixed(0)} pts | ATM put − call ${asymmetrySign}${cone.asymmetryPts.toFixed(1)} pts (tracks strike vs spot, not skew)`,
     );
     if (breaches.length === 0) {
       const distUp = cone.coneUpper - spot;

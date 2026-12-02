@@ -191,11 +191,15 @@ describe('formatPeriscopeForClaude', () => {
     // Top -γ acceleration includes 7365 and 7375.
     expect(out).toMatch(/−γ acceleration/);
     expect(out).toMatch(/7365|7375/);
-    // Cone block. asymmetryPts: -2.5 = call_mark > put_mark = upside-skewed
-    // (the convention from compute-cone.ts: asymmetry = put_mark - call_mark).
+    // Cone block. asymmetryPts is ATM put - call (compute-cone.ts), printed
+    // as that difference. By put-call parity it tracks the strike's distance
+    // from spot, so the line must not call it skew.
     expect(out).toMatch(/Straddle cone/);
     expect(out).toMatch(/upper 7395\.0/);
-    expect(out).toMatch(/upper-skewed \(upside priced richer\)/);
+    expect(out).toMatch(
+      /ATM put − call -2\.5 pts \(tracks strike vs spot, not skew\)/,
+    );
+    expect(out).not.toMatch(/upper-skewed|upside priced richer/);
     // No-breach distance reporting.
     expect(out).toMatch(/No breach yet/);
     // A scraper-era slice says what it is: UW's market-maker estimate.
@@ -326,37 +330,45 @@ describe('formatPeriscopeForClaude', () => {
     expect(out).toContain('Vanna pressure (vol-shock sensitivity):');
   });
 
-  it('labels positive asymmetry as lower-skewed (downside priced richer)', () => {
-    // Source-of-truth convention from compute-cone.ts:
-    //   asymmetry_pts = put_mark - call_mark
-    //   POSITIVE = puts richer = downside priced richer = lower bound
-    //              farther from calc spot than upper bound.
-    // Locks the corrected mapping so a future inversion regression is
-    // caught by the test, not by Claude misreading the cone in prod.
-    const latest = makeSlot(
-      '2026-05-07T19:50:00Z',
-      '2026-05-07',
-      [[7300, 100]],
-      [],
-      [],
-    );
-    const out = formatPeriscopeForClaude({
-      latest,
-      prior: null,
-      spot: 7300,
-      cone: {
-        coneUpper: 7330,
-        coneLower: 7250,
-        coneWidth: 80,
-        asymmetryPts: 5.0,
-        spotAtCalc: 7300,
-      },
-      breaches: [],
-    });
-    expect(out).toMatch(
-      /asymmetry \+5\.0 pts \(lower-skewed \(downside priced richer\)\)/,
-    );
-  });
+  it.each([
+    [5.0, '+5.0'],
+    [-2.5, '-2.5'],
+    [0, '+0.0'],
+  ])(
+    'prints asymmetry %s as the ATM put minus call, not as skew',
+    (asymmetryPts, shown) => {
+      // compute-cone.ts stores asymmetry_pts = put_mark - call_mark. By
+      // put-call parity that is about K - F, so it says where the ATM strike
+      // sits against spot. It says nothing about skew, and the line must not
+      // claim it does: the old "lower-skewed (downside priced richer)" label
+      // read a strike-vs-spot offset as a vol view.
+      const latest = makeSlot(
+        '2026-05-07T19:50:00Z',
+        '2026-05-07',
+        [[7300, 100]],
+        [],
+        [],
+      );
+      const out = formatPeriscopeForClaude({
+        latest,
+        prior: null,
+        spot: 7300,
+        cone: {
+          coneUpper: 7330,
+          coneLower: 7250,
+          coneWidth: 80,
+          asymmetryPts,
+          spotAtCalc: 7300,
+        },
+        breaches: [],
+      });
+      expect(out).toContain(
+        `ATM put − call ${shown} pts (tracks strike vs spot, not skew)`,
+      );
+      expect(out).not.toMatch(/skewed|priced richer|\(symmetric\)/);
+      expect(out).not.toContain('asymmetry');
+    },
+  );
 
   it('produces a coherent block when no strikes are near spot', () => {
     // All gamma strikes >100 pts from spot — ceiling/floor branches

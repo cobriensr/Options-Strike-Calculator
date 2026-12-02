@@ -3,7 +3,6 @@ import {
   fmtSigned,
   fmtPts,
   colorForValue,
-  asymmetryLabel,
   verdictColor,
   regimeColor,
   fmtLevel,
@@ -65,18 +64,6 @@ describe('colorForValue', () => {
   });
   it('returns textSecondary for zero', () => {
     expect(colorForValue(0)).toBe(theme.textSecondary);
-  });
-});
-
-describe('asymmetryLabel', () => {
-  it('labels positive pts as lower-skewed', () => {
-    expect(asymmetryLabel(3)).toBe('lower-skewed (downside priced richer)');
-  });
-  it('labels negative pts as upper-skewed', () => {
-    expect(asymmetryLabel(-3)).toBe('upper-skewed (upside priced richer)');
-  });
-  it('labels zero as symmetric', () => {
-    expect(asymmetryLabel(0)).toBe('symmetric');
   });
 });
 

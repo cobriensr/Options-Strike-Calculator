@@ -32,13 +32,6 @@ export function colorForValue(v: number): string {
   return theme.textSecondary;
 }
 
-/** Describe straddle-cone asymmetry direction in plain English. */
-export function asymmetryLabel(pts: number): string {
-  if (pts > 0) return 'lower-skewed (downside priced richer)';
-  if (pts < 0) return 'upper-skewed (upside priced richer)';
-  return 'symmetric';
-}
-
 /** Trade-plan verdict → theme color (safe=green, conditional=caution,
  *  avoid=red). */
 export function verdictColor(v: Verdict): string {
