@@ -482,6 +482,12 @@ interface BuiltDate {
   features: FeatureRow;
   noPick: NoPickDate | null;
   dp: DarkPoolWrite;
+  /**
+   * False when a read of a 10:00 CT feature group failed. Its columns are left
+   * unset and Sentry has the error; the date is still written, and the run is
+   * `partial`.
+   */
+  morningReadOk: boolean;
 }
 
 async function buildFeaturesForDate(dateStr: string): Promise<BuiltDate> {
@@ -576,7 +582,11 @@ async function buildFeaturesForDate(dateStr: string): Promise<BuiltDate> {
   );
 
   // 10. Monitor features: IV dynamics + flow ratio dynamics
-  await engineerMonitorFeatures(sql, dateStr, features);
+  const { morningReadOk } = await engineerMonitorFeatures(
+    sql,
+    dateStr,
+    features,
+  );
 
   // 11. NOPE features: SPY hedging-pressure checkpoints + AM aggregates
   const nopeRows = (await withDbRetry(
@@ -597,7 +607,7 @@ async function buildFeaturesForDate(dateStr: string): Promise<BuiltDate> {
   features.feature_completeness =
     noPick == null ? computeCompleteness(features) : 0;
 
-  return { features, noPick, dp };
+  return { features, noPick, dp, morningReadOk };
 }
 
 // Wrapped main cron.
@@ -715,10 +725,14 @@ const wrappedCron = withCronInstrumentation(
     // in neither.
     const dpKeptDates: string[] = [];
     const dpReadFailedDates: string[] = [];
+    // Dates written with a 10:00 CT feature group unset because its read
+    // failed. As above, a date whose features write failed is not here.
+    const morningReadFailedDates: string[] = [];
 
     for (const dateStr of dates) {
       try {
-        const { features, noPick, dp } = await buildFeaturesForDate(dateStr);
+        const { features, noPick, dp, morningReadOk } =
+          await buildFeaturesForDate(dateStr);
         await upsertFeatures(features, {
           overwrite: dp === 'overwrite' ? DP_COLUMNS : [],
         });
@@ -729,6 +743,7 @@ const wrappedCron = withCronInstrumentation(
         if (noPick != null) noPickDates.push(noPick);
         if (dp === 'keep') dpKeptDates.push(dateStr);
         if (dp === 'read-failed') dpReadFailedDates.push(dateStr);
+        if (!morningReadOk) morningReadFailedDates.push(dateStr);
 
         const labels = await extractLabelsForDate(dateStr);
         if (labels) {
@@ -747,9 +762,11 @@ const wrappedCron = withCronInstrumentation(
 
     if (noPickDates.length > 0) reportNoPickDates(noPickDates, mode);
 
-    // The run's summary is a warning when a dark-pool read failed (the status
-    // is then `partial`); the failure itself is logged and captured as it
-    // happens.
+    // The run's summary is a warning when a dark-pool read or a 10:00 CT read
+    // failed (the status is then `partial`); the failure itself is logged and
+    // captured as it happens.
+    const readFailed =
+      dpReadFailedDates.length > 0 || morningReadFailedDates.length > 0;
     const completed = {
       dates: dates.length,
       featuresBuilt,
@@ -758,8 +775,9 @@ const wrappedCron = withCronInstrumentation(
       noPickDates: noPickDates.length,
       dpKept: dpKeptDates.length,
       dpReadFailed: dpReadFailedDates.length,
+      morningReadFailed: morningReadFailedDates.length,
     };
-    if (dpReadFailedDates.length > 0) {
+    if (readFailed) {
       log.warn(completed, 'build-features: completed');
     } else {
       log.info(completed, 'build-features: completed');
@@ -767,15 +785,14 @@ const wrappedCron = withCronInstrumentation(
 
     // Every date failing is 'error' (red Sentry monitor), not 'partial'; no
     // dates to process is 'success'. A no-pick date is a data state, not a
-    // failure, so it never moves the status. A dark-pool read that failed
-    // does: the row was written, so it is not an `errors` count (one date of
-    // one would read as a failed write, and `error`), and it is set here, by
-    // hand, to lower a success to 'partial' and never to lift an 'error'.
+    // failure, so it never moves the status. A dark-pool read or a 10:00 CT
+    // read that failed does: the row was written, so it is not an `errors`
+    // count (one date of one would read as a failed write, and `error`), and
+    // it is set here, by hand, to lower a success to 'partial' and never to
+    // lift an 'error'.
     const derived = deriveCronStatus(errors, dates.length);
     const status: CronStatus =
-      derived === 'success' && dpReadFailedDates.length > 0
-        ? 'partial'
-        : derived;
+      derived === 'success' && readFailed ? 'partial' : derived;
 
     return {
       status,
@@ -796,6 +813,10 @@ const wrappedCron = withCronInstrumentation(
         // The dates whose dark-pool read, or check of the day, failed; why the
         // status is 'partial' with no errors.
         dpReadFailed: dpReadFailedDates,
+        // The dates written with a 10:00 CT feature group unset because its
+        // read failed; the other reason the status is 'partial' with no
+        // errors. Inside `meta` in Axiom, like dpKept.
+        morningReadFailed: morningReadFailedDates,
       },
     };
   },
