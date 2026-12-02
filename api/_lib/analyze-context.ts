@@ -255,13 +255,13 @@ export async function buildAnalysisContext(
   let straddleConeLower = numOrUndef(context.straddleConeLower);
 
   // These four fetches are mutually independent — fire them concurrently
-  // (AUD-M5). `main` uses the pre-update cone boundaries (same as before:
-  // pre-market's cone updates are applied below and consumed only by the SPX
-  // candles fetch). Each fetcher owns its DB/UW calls; none reads another's
-  // result, so parallelizing changes latency only, not behavior.
+  // (AUD-M5). Each fetcher owns its DB/UW calls; none reads another's result,
+  // so parallelizing changes latency only, not behavior. That is why the stored
+  // cone is read twice: `main` reads it for its zero-gamma fraction and
+  // pre-market reads it for the bounds below, each as of the entry time.
   const [main, ivTermStructureContext, volRealizedRow, preMarket] =
     await Promise.all([
-      // Core flow/greek/internals fetch (16-way Promise.all inside)
+      // Core flow/greek/internals fetch (17-way Promise.all inside)
       fetchMainData(analysisDate, asOf, straddleConeUpper, straddleConeLower),
       // IV term structure — direct UW API call
       fetchIvTermContext(analysisDate, context.sigma as string | undefined),
@@ -273,6 +273,7 @@ export async function buildAnalysisContext(
         context,
         straddleConeUpper,
         straddleConeLower,
+        asOf,
       ),
     ]);
 

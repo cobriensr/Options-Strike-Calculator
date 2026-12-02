@@ -185,6 +185,9 @@ import {
   fetchRangeForecastContext,
 } from '../_lib/analyze-context-fetchers.js';
 import { getFlowData, getDb } from '../_lib/db.js';
+import { getStrikeExposures } from '../_lib/db-strike-helpers.js';
+import { analyzeZeroGamma } from '../../src/utils/zero-gamma.js';
+import logger from '../_lib/logger.js';
 import { getOiChangeData } from '../_lib/db-oi-change.js';
 import { fetchDarkPoolBlocks } from '../_lib/darkpool.js';
 import { fetchMaxPain } from '../_lib/max-pain.js';
@@ -216,8 +219,11 @@ beforeEach(() => {
   vi.clearAllMocks();
   // clearAllMocks keeps implementations, and many tests below point getDb at a
   // sql mock of their own with mockReturnValue. Without this a later test would
-  // inherit the last one's database.
-  vi.mocked(getDb).mockImplementation(() => vi.fn() as never);
+  // inherit the last one's database. The default database holds no rows, as a
+  // real one answers a query that matches none.
+  vi.mocked(getDb).mockImplementation(
+    () => vi.fn().mockResolvedValue([]) as never,
+  );
 });
 
 afterEach(() => {
@@ -262,7 +268,13 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
       .mockRejectedValueOnce(new Error('cone_levels boom'))
       .mockResolvedValueOnce([]);
     vi.mocked(getDb).mockReturnValue(sql as never);
-    const result = await fetchPreMarketContext('2026-04-29', {}, 6610, 6600);
+    const result = await fetchPreMarketContext(
+      '2026-04-29',
+      {},
+      6610,
+      6600,
+      undefined,
+    );
     expect(result.preMarketRow).toBeNull();
     expect(result.overnightGapContext).toBeNull();
     // Initial cone values pass through unchanged when cone_levels read fails
@@ -279,7 +291,13 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
       .mockResolvedValueOnce([])
       .mockRejectedValueOnce(new Error('pre_market_data boom'));
     vi.mocked(getDb).mockReturnValue(sql as never);
-    const result = await fetchPreMarketContext('2026-04-29', {}, 6610, 6600);
+    const result = await fetchPreMarketContext(
+      '2026-04-29',
+      {},
+      6610,
+      6600,
+      undefined,
+    );
     expect(result.preMarketRow).toBeNull();
     expect(result.overnightGapContext).toBeNull();
     expect(result.straddleConeUpper).toBe(6610);
@@ -1516,6 +1534,209 @@ describe('analyze-context-fetchers — previous session (outcomes)', () => {
       expect(formatPrevSessionForClaude).not.toHaveBeenCalled();
     },
   );
+});
+
+// ── The stored cone: zero-gamma's fraction and the pre-market read ─────
+//
+// compute-cone stores the day's cone at about 08:32 CT. Two fetchers read it,
+// each with a query of its own because the batch runs them in parallel
+// (AUD-M5), and both read it as of the entry time, so a backtest at 08:15 CT is
+// not handed a cone that did not exist yet. The comparison `calc_time <= asOf`
+// is SQL, and cone-levels-pglite.test.ts runs it; these tests pin what each
+// fetcher hands the reader and what it does with the answer.
+
+describe('analyze-context-fetchers — the stored cone', () => {
+  /** 2026-11-27, K 7265, C 24.90, P 25.75: the full-width cone, 2 x 50.65. */
+  const CONE_ROW = {
+    cone_upper: '7315.65',
+    cone_lower: '7214.35',
+    cone_width: '101.30',
+    asymmetry_pts: '0.85',
+    spot_at_calc: '7264.40',
+  };
+  /** 08:32 CT on 2026-11-27, as an entry-time cutoff (its :59 second). */
+  const ASOF = '2026-11-27T14:32:59.000Z';
+  const STRIKES = [
+    { strike: 7240, netGamma: 1, price: 7264.4 },
+    { strike: 7280, netGamma: -1, price: 7264.4 },
+  ];
+
+  /** A sql mock that answers the cone_levels read with `rows`, then nothing. */
+  function coneSql(rows: unknown[]) {
+    const sql = vi.fn().mockResolvedValueOnce(rows).mockResolvedValue([]);
+    vi.mocked(getDb).mockReturnValue(sql as never);
+    return sql;
+  }
+
+  /** The values bound into call `i` of a sql mock, in placeholder order. */
+  const boundValues = (sql: ReturnType<typeof vi.fn>, i = 0): unknown[] =>
+    sql.mock.calls[i]!.slice(1);
+
+  /** The third argument of the one `analyzeZeroGamma` call: the half-width. */
+  const halfWidthGiven = (): unknown =>
+    vi.mocked(analyzeZeroGamma).mock.calls[0]![2];
+
+  describe('fetchMainData, the zero-gamma cone fraction', () => {
+    beforeEach(async () => {
+      const { getGreekExposure, getSpotExposures } =
+        await import('../_lib/db.js');
+      const { getAllExpiryStrikeExposures, getNetGexHeatmap } =
+        await import('../_lib/db-strike-helpers.js');
+      const { getRecentNope } = await import('../_lib/db-nope.js');
+      const { getMarketInternalsToday } = await import('../_lib/db-flow.js');
+      vi.mocked(getFlowData).mockResolvedValue([] as never);
+      vi.mocked(getGreekExposure).mockResolvedValue([] as never);
+      vi.mocked(getSpotExposures).mockResolvedValue([] as never);
+      vi.mocked(getStrikeExposures).mockResolvedValue(STRIKES as never);
+      vi.mocked(getAllExpiryStrikeExposures).mockResolvedValue([] as never);
+      vi.mocked(getNetGexHeatmap).mockResolvedValue([] as never);
+      vi.mocked(getRecentNope).mockResolvedValue([] as never);
+      vi.mocked(getMarketInternalsToday).mockResolvedValue([] as never);
+    });
+
+    it('gives zero-gamma half the stored cone, so the fraction is in units of the straddle', async () => {
+      coneSql([CONE_ROW]);
+
+      const result = await fetchMainData(
+        '2026-11-27',
+        ASOF,
+        undefined,
+        undefined,
+      );
+
+      expect(analyzeZeroGamma).toHaveBeenCalledOnce();
+      expect(vi.mocked(analyzeZeroGamma).mock.calls[0]![0]).toEqual([
+        { strike: 7240, netGamma: 1 },
+        { strike: 7280, netGamma: -1 },
+      ]);
+      expect(vi.mocked(analyzeZeroGamma).mock.calls[0]![1]).toBe(7264.4);
+      // (7315.65 - 7214.35) / 2, the straddle price.
+      expect(halfWidthGiven()).toBeCloseTo(50.65, 6);
+      expect(result.zeroGammaContext).toBe('zero-gamma-block');
+    });
+
+    it.each([
+      ['today', '2026-11-27', ASOF],
+      ['a past date', '2026-11-24', '2026-11-24T20:00:59.000Z'],
+      ['no entry time', '2026-11-27', undefined],
+    ])(
+      'reads the row of the date it analyses, as of the entry time: %s',
+      async (_label, date, asOf) => {
+        const sql = coneSql([CONE_ROW]);
+
+        await fetchMainData(date, asOf, undefined, undefined);
+
+        expect(sql).toHaveBeenCalledOnce();
+        const values = boundValues(sql);
+        expect(values).toContain(date);
+        // The reader binds a missing entry time as NULL, which opens the gate.
+        expect(values).toContain(asOf ?? null);
+      },
+    );
+
+    it('gives zero-gamma no cone when none is stored', async () => {
+      coneSql([]);
+
+      await fetchMainData('2026-11-27', ASOF, undefined, undefined);
+
+      expect(halfWidthGiven()).toBeNull();
+    });
+
+    it('keeps the other blocks, and reports it, when the cone read fails', async () => {
+      const failure = new Error('connection reset by peer');
+      const sql = vi.fn().mockRejectedValue(failure);
+      vi.mocked(getDb).mockReturnValue(sql as never);
+
+      const result = await fetchMainData(
+        '2026-11-27',
+        ASOF,
+        undefined,
+        undefined,
+      );
+
+      // A cone that could not be read costs the fraction, not the whole result.
+      expect(halfWidthGiven()).toBeNull();
+      expect(result.zeroGammaContext).toBe('zero-gamma-block');
+      expect(result.marketTideContext).toBe('flow');
+      expect(Sentry.captureException).toHaveBeenCalledWith(failure);
+      expect(logger.error).toHaveBeenCalledWith(
+        { err: failure },
+        'Failed to fetch cone_levels',
+      );
+    });
+
+    it('uses the cone the client sent, not the stored one', async () => {
+      coneSql([CONE_ROW]);
+
+      await fetchMainData('2026-11-27', ASOF, 7330, 7230);
+
+      expect(halfWidthGiven()).toBe(50);
+    });
+  });
+
+  describe('fetchPreMarketContext', () => {
+    it('reads the stored cone as of the entry time, and passes its bounds on', async () => {
+      const sql = coneSql([CONE_ROW]);
+
+      const result = await fetchPreMarketContext(
+        '2026-11-27',
+        {},
+        undefined,
+        undefined,
+        ASOF,
+      );
+
+      expect(result.straddleConeUpper).toBe(7315.65);
+      expect(result.straddleConeLower).toBe(7214.35);
+      const values = boundValues(sql);
+      expect(values).toContain('2026-11-27');
+      expect(values).toContain(ASOF);
+    });
+
+    it('binds no cutoff when there is no entry time', async () => {
+      const sql = coneSql([CONE_ROW]);
+
+      await fetchPreMarketContext(
+        '2026-11-27',
+        {},
+        undefined,
+        undefined,
+        undefined,
+      );
+
+      expect(boundValues(sql)).toContain(null);
+    });
+
+    it('keeps a bound the client sent over the stored one', async () => {
+      coneSql([CONE_ROW]);
+
+      const result = await fetchPreMarketContext(
+        '2026-11-27',
+        {},
+        6610,
+        6600,
+        ASOF,
+      );
+
+      expect(result.straddleConeUpper).toBe(6610);
+      expect(result.straddleConeLower).toBe(6600);
+    });
+
+    it('has no cone when none is stored for the date as of then', async () => {
+      coneSql([]);
+
+      const result = await fetchPreMarketContext(
+        '2026-11-27',
+        {},
+        undefined,
+        undefined,
+        '2026-11-27T14:15:59.000Z',
+      );
+
+      expect(result.straddleConeUpper).toBeUndefined();
+      expect(result.straddleConeLower).toBeUndefined();
+    });
+  });
 });
 
 // ── getDb mock isolation ───────────────────────────────────────────────

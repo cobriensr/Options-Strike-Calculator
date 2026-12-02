@@ -87,6 +87,7 @@ import {
   type VolRealizedRow,
 } from './analyze-context-formatters.js';
 import { numOrUndef } from './analyze-context-helpers.js';
+import { fetchConeLevels, type ConeLevels } from './cone-levels.js';
 import { neonDateStr } from './db-date.js';
 import { numOrNull } from './numeric-coercion.js';
 import {
@@ -114,6 +115,49 @@ interface SchwabChainData {
   callExpDateMap: Record<string, Record<string, SchwabContract[]>>;
 }
 
+// ── The stored straddle cone ──────────────────────────────────────────
+
+/**
+ * The cone stored for `analysisDate`, read as of `asOf`: null when there is no
+ * row, or when the cone was computed after `asOf` (see cone-levels.ts). It
+ * never rejects. A cone that cannot be read costs the cone, and not the
+ * flow blocks or the pre-market context that are fetched beside it.
+ */
+async function readStoredCone(
+  analysisDate: string,
+  asOf: string | undefined,
+): Promise<ConeLevels | null> {
+  try {
+    return await withDbRetry(
+      () => fetchConeLevels(analysisDate, asOf),
+      2,
+      10_000,
+    );
+  } catch (error_) {
+    logger.error({ err: error_ }, 'Failed to fetch cone_levels');
+    Sentry.captureException(error_);
+    return null;
+  }
+}
+
+/**
+ * The cone's two bounds: one the caller was given wins, and the stored one
+ * fills a bound it was not given. Each bound is judged alone, and a stored
+ * value that is not finite is no value.
+ */
+function coneBounds(
+  upper: number | undefined,
+  lower: number | undefined,
+  stored: ConeLevels | null,
+): { upper: number | undefined; lower: number | undefined } {
+  const finite = (n: number | undefined): number | undefined =>
+    n != null && Number.isFinite(n) ? n : undefined;
+  return {
+    upper: upper ?? finite(stored?.coneUpper),
+    lower: lower ?? finite(stored?.coneLower),
+  };
+}
+
 // ── Main flow + greeks fetch (the Promise.all block) ──────────────────
 
 export interface MainDataResult {
@@ -139,10 +183,13 @@ export interface MainDataResult {
 }
 
 /**
- * Runs the 16-way Promise.all to fetch all DB-backed flow/greek/internal
+ * Runs the 17-way Promise.all to fetch all DB-backed flow/greek/internal
  * data in parallel and formats each block. The straddle-cone half-width
  * (when known) is fed through to zero-gamma formatting so the distance
- * is normalized into cone fractions.
+ * is normalized into cone fractions. The cone is the one the caller passed,
+ * else the one stored for `analysisDate` as of `asOf`; the stored read is this
+ * fetcher's own, because it runs beside `fetchPreMarketContext` and must not
+ * wait for it (AUD-M5). With no cone the fraction is null.
  */
 export async function fetchMainData(
   analysisDate: string,
@@ -190,6 +237,7 @@ export async function fetchMainData(
       netGexRows,
       nopeRows,
       marketInternalsRows,
+      storedCone,
     ] = await Promise.all([
       getFlowData(analysisDate, 'market_tide', asOf),
       getFlowData(analysisDate, 'market_tide_otm', asOf),
@@ -207,6 +255,7 @@ export async function fetchMainData(
       getNetGexHeatmap(analysisDate, asOf),
       getRecentNope('SPY', 60, asOf),
       getMarketInternalsToday(analysisDate),
+      readStoredCone(analysisDate, asOf),
     ]);
 
     const result: MainDataResult = { ...empty };
@@ -278,12 +327,15 @@ export async function fetchMainData(
     }
 
     // Zero-gamma (GEX flip) analysis — ENH-SIGNAL-001. Uses the same
-    // strikeRows already fetched; no extra DB round-trip.
+    // strikeRows already fetched; the cone is the one read beside them.
     if (strikeRows.length > 0) {
       const spot = strikeRows[0]!.price;
+      // The cone is K ± (call + put), so half its width is the straddle price:
+      // the fraction reads "how many expected moves from the flip".
+      const cone = coneBounds(straddleConeUpper, straddleConeLower, storedCone);
       const coneHalfWidth =
-        straddleConeUpper != null && straddleConeLower != null
-          ? (straddleConeUpper - straddleConeLower) / 2
+        cone.upper != null && cone.lower != null
+          ? (cone.upper - cone.lower) / 2
           : null;
       const zeroGamma = analyzeZeroGamma(
         strikeRows.map((r) => ({ strike: r.strike, netGamma: r.netGamma })),
@@ -374,9 +426,8 @@ export async function fetchPreMarketContext(
   context: Record<string, unknown>,
   initialConeUpper: number | undefined,
   initialConeLower: number | undefined,
+  asOf: string | undefined,
 ): Promise<PreMarketContext> {
-  let straddleConeUpper = initialConeUpper;
-  let straddleConeLower = initialConeLower;
   let overnightGapContext: string | null = null;
   let preMarketRow: PreMarketData | null = null;
 
@@ -384,30 +435,13 @@ export async function fetchPreMarketContext(
 
   // The 0DTE ATM straddle cone is auto-computed by the `compute-cone` cron
   // at 9:32 ET and persisted to `cone_levels` (date PK). Read it here so
-  // the analyze pipeline has cone bounds without any manual input.
-  try {
-    const coneRows = await withDbRetry(
-      () => db`
-        SELECT cone_upper, cone_lower FROM cone_levels
-        WHERE date = ${analysisDate}
-        LIMIT 1
-      `,
-      2,
-      10_000,
-    );
-    if (coneRows.length > 0 && coneRows[0] != null) {
-      const r = coneRows[0];
-      const cu = Number.parseFloat(String(r.cone_upper));
-      const cl = Number.parseFloat(String(r.cone_lower));
-      if (Number.isFinite(cu) && straddleConeUpper == null)
-        straddleConeUpper = cu;
-      if (Number.isFinite(cl) && straddleConeLower == null)
-        straddleConeLower = cl;
-    }
-  } catch (error_) {
-    logger.error({ err: error_ }, 'Failed to fetch cone_levels');
-    Sentry.captureException(error_);
-  }
+  // the analyze pipeline has cone bounds without any manual input. It is read
+  // as of the entry time: at 08:15 CT the cone does not exist yet.
+  const { upper: straddleConeUpper, lower: straddleConeLower } = coneBounds(
+    initialConeUpper,
+    initialConeLower,
+    await readStoredCone(analysisDate, asOf),
+  );
 
   try {
     const pmRows = await withDbRetry(
