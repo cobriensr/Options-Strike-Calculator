@@ -66,7 +66,7 @@
   "overrides": {
     "@opentelemetry/instrumentation-http": "0.214.0",
     "@sentry/bundler-plugin-core": {
-      "glob": "^14.0.2"
+      "glob": "^14.0.6"
     },
     "@vercel/blob": {
       "undici": "^6.29.1"
@@ -75,7 +75,7 @@
       "zod": "^4.6.6"
     },
     "@vercel/nft": {
-      "glob": "^14.0.2"
+      "glob": "^14.0.6"
     },
     "@vercel/node": {
       "undici": "^6.29.1"
@@ -84,7 +84,7 @@
       "uuid": "^11.1.1"
     },
     "workbox-build": {
-      "glob": "^14.0.2"
+      "glob": "^14.0.6"
     }
   },
   "devDependencies": {
