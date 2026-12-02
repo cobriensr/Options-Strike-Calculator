@@ -40,13 +40,19 @@ vi.mock('../_lib/logger.js', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-// Spy on captureException only; the rest of the Sentry surface stays real.
+// Spy on captureException and captureMessage only (the missing-$VIX3M
+// warning); the rest of the Sentry surface stays real.
 const mockCaptureException = vi.hoisted(() => vi.fn());
+const mockCaptureMessage = vi.hoisted(() => vi.fn());
 vi.mock('../_lib/sentry.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../_lib/sentry.js')>();
   return {
     ...actual,
-    Sentry: { ...actual.Sentry, captureException: mockCaptureException },
+    Sentry: {
+      ...actual.Sentry,
+      captureException: mockCaptureException,
+      captureMessage: mockCaptureMessage,
+    },
   };
 });
 
@@ -113,6 +119,29 @@ function makeQuotesResponse(vix = 18, vix1d = 15) {
   };
 }
 
+const VIX3M_PATH = '/quotes?symbols=$VIX3M&fields=quote';
+const VIX_PATH = '/quotes?symbols=$VIX,$VIX1D&fields=quote';
+
+/**
+ * The $VIX3M quote call's answer. Its trade time is 45 minutes before the
+ * (fake) clock, which is 4:15 PM ET at the 5:00 PM ET runs here: the last print
+ * of an index, on today's ET date.
+ */
+function makeVix3mResponse(lastPrice: unknown = 21.5, tradeTime?: unknown) {
+  return {
+    ok: true as const,
+    data: {
+      $VIX3M: {
+        quote: {
+          lastPrice,
+          tradeTime:
+            tradeTime === undefined ? Date.now() - 45 * 60_000 : tradeTime,
+        },
+      },
+    },
+  };
+}
+
 describe('fetch-outcomes handler', () => {
   const originalEnv = process.env;
 
@@ -120,6 +149,14 @@ describe('fetch-outcomes handler', () => {
     vi.resetAllMocks();
     // Restore mockSql default (resetAllMocks clears it)
     mockSql.mockResolvedValue([{ settlement: 5700 }]);
+    // The $VIX3M call is the third Schwab call of a main run, after the
+    // intraday history and the VIX/VIX1D quotes that each test queues. A call
+    // past the queue gets a good $VIX3M quote (and undefined for any other).
+    mockedSchwabFetch.mockImplementation((path: string) =>
+      path === VIX3M_PATH ? makeVix3mResponse() : undefined,
+    );
+    // The row as saved: it holds a $VIX3M close.
+    mockSaveOutcome.mockResolvedValue({ vix3mClose: 21.5 });
     process.env = { ...originalEnv };
     vi.setSystemTime(CLOSE_WINDOW_TIME);
     process.env.CRON_SECRET = 'test-secret';
@@ -158,7 +195,6 @@ describe('fetch-outcomes handler', () => {
     process.env.CRON_SECRET = 'my-secret';
     mockedSchwabFetch.mockResolvedValueOnce(makeIntradayResponse());
     mockedSchwabFetch.mockResolvedValueOnce(makeQuotesResponse());
-    mockSaveOutcome.mockResolvedValueOnce(undefined);
 
     const req = mockRequest({
       method: 'GET',
@@ -207,7 +243,6 @@ describe('fetch-outcomes handler', () => {
     vi.setSystemTime(OUTSIDE_WINDOW_TIME);
     mockedSchwabFetch.mockResolvedValueOnce(makeIntradayResponse());
     mockedSchwabFetch.mockResolvedValueOnce(makeQuotesResponse());
-    mockSaveOutcome.mockResolvedValueOnce(undefined);
 
     const req = mockRequest({
       method: 'GET',
@@ -218,7 +253,8 @@ describe('fetch-outcomes handler', () => {
     await handler(req, res);
     expect(res._status).toBe(200);
     expect(res._json).toHaveProperty('settlement');
-    expect(mockedSchwabFetch).toHaveBeenCalledTimes(2);
+    // Intraday history, VIX/VIX1D quotes and the $VIX3M quote.
+    expect(mockedSchwabFetch).toHaveBeenCalledTimes(3);
   });
 
   // ── Trading-day gate (BE-CRON-009) ────────────────────────
@@ -266,7 +302,6 @@ describe('fetch-outcomes handler', () => {
     ];
     mockedSchwabFetch.mockResolvedValueOnce(makeIntradayResponse(mlkCandles));
     mockedSchwabFetch.mockResolvedValueOnce(makeQuotesResponse());
-    mockSaveOutcome.mockResolvedValueOnce(undefined);
 
     const req = mockRequest({
       method: 'GET',
@@ -277,7 +312,7 @@ describe('fetch-outcomes handler', () => {
     await handler(req, res);
 
     expect(res._status).toBe(200);
-    expect(mockedSchwabFetch).toHaveBeenCalledTimes(2);
+    expect(mockedSchwabFetch).toHaveBeenCalledTimes(3);
     expect(res._json).toMatchObject({ date: '2026-01-19' });
   });
 
@@ -286,7 +321,6 @@ describe('fetch-outcomes handler', () => {
   it('fetches intraday candles and VIX quotes, saves outcome, returns 200', async () => {
     mockedSchwabFetch.mockResolvedValueOnce(makeIntradayResponse());
     mockedSchwabFetch.mockResolvedValueOnce(makeQuotesResponse(20, 16));
-    mockSaveOutcome.mockResolvedValueOnce(undefined);
 
     const req = mockRequest({
       method: 'GET',
@@ -306,6 +340,7 @@ describe('fetch-outcomes handler', () => {
       rangePts: 40,
       vixClose: 20,
       vix1dClose: 16,
+      vix3mClose: 21.5,
     });
 
     expect(mockSaveOutcome).toHaveBeenCalledOnce();
@@ -317,6 +352,461 @@ describe('fetch-outcomes handler', () => {
       dayLow: 5695,
       vixClose: 20,
       vix1dClose: 16,
+      vix3mClose: 21.5,
+    });
+    expect(mockCaptureMessage).not.toHaveBeenCalled();
+  });
+
+  // ── The $VIX3M close ──────────────────────────────────────
+
+  describe('$VIX3M close', () => {
+    /** A main run with these answers; each Schwab path answers on its own. */
+    function mockSchwab(
+      vix3m: unknown,
+      quotes: unknown = makeQuotesResponse(20, 16),
+      intraday: unknown = makeIntradayResponse(),
+    ) {
+      mockedSchwabFetch.mockImplementation(async (path: string) => {
+        if (path.startsWith('/pricehistory')) return intraday;
+        if (path === VIX_PATH) return quotes;
+        if (path === VIX3M_PATH) {
+          if (vix3m instanceof Error) throw vix3m;
+          return vix3m;
+        }
+        throw new Error(`unexpected Schwab path ${path}`);
+      });
+    }
+
+    async function run(query: Record<string, string> = {}) {
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          query,
+          headers: { authorization: 'Bearer test-secret' },
+        }),
+        res,
+      );
+      return res;
+    }
+
+    const WARNING = 'fetch-outcomes: no $VIX3M close';
+
+    it('asks for $VIX3M in a call of its own, and leaves the VIX/VIX1D call as it was', async () => {
+      mockSchwab(makeVix3mResponse());
+
+      await run();
+
+      expect(mockedSchwabFetch).toHaveBeenCalledTimes(3);
+      expect(mockedSchwabFetch).toHaveBeenCalledWith(VIX_PATH);
+      expect(mockedSchwabFetch).toHaveBeenCalledWith(VIX3M_PATH);
+      expect(VIX_PATH).toBe('/quotes?symbols=$VIX,$VIX1D&fields=quote');
+      expect(VIX3M_PATH).toBe('/quotes?symbols=$VIX3M&fields=quote');
+    });
+
+    it('starts both quote calls before either answers: a hung $VIX3M call cannot hold up the VIX call, nor the reverse', async () => {
+      const release: Array<() => void> = [];
+      const hold = (answer: unknown) =>
+        new Promise((resolve) => {
+          release.push(() => resolve(answer));
+        });
+      mockedSchwabFetch.mockImplementation((path: string) => {
+        if (path.startsWith('/pricehistory')) {
+          return Promise.resolve(makeIntradayResponse());
+        }
+        if (path === VIX_PATH) return hold(makeQuotesResponse(20, 16));
+        return hold(makeVix3mResponse());
+      });
+
+      const res = mockResponse();
+      const done = handler(
+        mockRequest({
+          method: 'GET',
+          query: {},
+          headers: { authorization: 'Bearer test-secret' },
+        }),
+        res,
+      );
+
+      // Neither quote call has answered, and both are on the wire.
+      await vi.waitFor(() => expect(release).toHaveLength(2));
+      expect(mockSaveOutcome).not.toHaveBeenCalled();
+      for (const answer of release) answer();
+      await done;
+
+      expect(res._status).toBe(200);
+      expect(mockSaveOutcome).toHaveBeenCalledWith(
+        expect.objectContaining({ vixClose: 20, vix3mClose: 21.5 }),
+      );
+    });
+
+    it('writes the close when it is finite, above zero and stamped on today’s ET date', async () => {
+      mockSchwab(makeVix3mResponse(25.47));
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: 25.47 });
+
+      const res = await run();
+
+      expect(mockSaveOutcome).toHaveBeenCalledWith(
+        expect.objectContaining({ vix3mClose: 25.47 }),
+      );
+      expect(res._json).toMatchObject({ status: 'success', vix3mClose: 25.47 });
+      expect(mockCaptureMessage).not.toHaveBeenCalled();
+    });
+
+    it('saves VIX and VIX1D, warns once, and reports partial when $VIX3M is absent from a 200 that names it under errors', async () => {
+      mockSchwab({
+        ok: true,
+        data: { errors: { invalidSymbols: ['$VIX3M'] } },
+      });
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: null });
+
+      const res = await run();
+
+      expect(res._status).toBe(200);
+      expect(mockSaveOutcome).toHaveBeenCalledWith(
+        expect.objectContaining({
+          vixClose: 20,
+          vix1dClose: 16,
+          vix3mClose: undefined,
+        }),
+      );
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        reason: 'vix3m_missing',
+        vixClose: 20,
+        vix1dClose: 16,
+        vix3mClose: null,
+      });
+      expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        WARNING,
+        expect.objectContaining({
+          level: 'warning',
+          fingerprint: ['fetch-outcomes-vix3m-missing'],
+          extra: expect.objectContaining({
+            date: '2026-03-24',
+            why: 'no_quote',
+            errors: { invalidSymbols: ['$VIX3M'] },
+            keys: ['errors'],
+          }),
+        }),
+      );
+    });
+
+    it('does the same when the $VIX3M call fails: the status and the error text go to the warning', async () => {
+      mockSchwab({
+        ok: false,
+        error: '[SCHWAB_API_400] Schwab API error (400): invalid symbol',
+        status: 400,
+        code: 'SCHWAB_API_400',
+      });
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: null });
+
+      const res = await run();
+
+      expect(mockSaveOutcome).toHaveBeenCalledWith(
+        expect.objectContaining({ vixClose: 20, vix3mClose: undefined }),
+      );
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        reason: 'vix3m_missing',
+      });
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        WARNING,
+        expect.objectContaining({
+          extra: expect.objectContaining({
+            why: 'call_failed',
+            status: 400,
+            code: 'SCHWAB_API_400',
+            error: '[SCHWAB_API_400] Schwab API error (400): invalid symbol',
+          }),
+        }),
+      );
+      expect(logger.warn).toHaveBeenCalled();
+    });
+
+    it('does the same when the $VIX3M call rejects, and still saves the rest of the row', async () => {
+      mockSchwab(new SyntaxError('Unexpected token < in JSON'));
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: null });
+
+      const res = await run();
+
+      expect(res._status).toBe(200);
+      expect(mockSaveOutcome).toHaveBeenCalledWith(
+        expect.objectContaining({
+          settlement: 5730,
+          vixClose: 20,
+          vix3mClose: undefined,
+        }),
+      );
+      expect(res._json).toMatchObject({ status: 'partial' });
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        WARNING,
+        expect.objectContaining({
+          extra: expect.objectContaining({
+            why: 'call_threw',
+            thrown: 'Unexpected token < in JSON',
+          }),
+        }),
+      );
+    });
+
+    it.each([
+      ['zero', 0],
+      ['negative', -1.5],
+      ['NaN', Number.NaN],
+      ['infinite', Number.POSITIVE_INFINITY],
+      ['a string', '21.5'],
+      ['null', null],
+      ['too big for the DECIMAL(6,2) column', 10_000],
+    ])('stores no close from a %s lastPrice', async (_name, lastPrice) => {
+      mockSchwab(makeVix3mResponse(lastPrice));
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: null });
+
+      const res = await run();
+
+      expect(mockSaveOutcome).toHaveBeenCalledWith(
+        expect.objectContaining({ vix3mClose: undefined }),
+      );
+      expect(res._json).toMatchObject({ status: 'partial' });
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        WARNING,
+        expect.objectContaining({
+          extra: expect.objectContaining({ why: 'unusable_price' }),
+        }),
+      );
+    });
+
+    it.each([
+      // 4:15 PM ET the session before.
+      ['an earlier ET date', new Date('2026-03-23T20:15:00.000Z').getTime()],
+      // 9:00 AM ET the next day.
+      ['a later ET date', new Date('2026-03-25T13:00:00.000Z').getTime()],
+      ['no trade time', undefined],
+      ['a trade time that is a string', '1774383300000'],
+      ['a trade time that is NaN', Number.NaN],
+      ['a zero trade time', 0],
+      ['a trade time past the Date range', 9e15],
+    ])('stores no close from a quote with %s', async (_name, tradeTime) => {
+      mockSchwab({
+        ok: true,
+        data: { $VIX3M: { quote: { lastPrice: 21.5, tradeTime } } },
+      });
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: null });
+
+      const res = await run();
+
+      expect(mockSaveOutcome).toHaveBeenCalledWith(
+        expect.objectContaining({ vix3mClose: undefined }),
+      );
+      expect(res._json).toMatchObject({ status: 'partial' });
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        WARNING,
+        expect.objectContaining({
+          extra: expect.objectContaining({ why: 'stale_quote', tradeTime }),
+        }),
+      );
+    });
+
+    it('compares the quote’s date in ET, not UTC: 8:00 PM ET is 03-25 in UTC and still 03-24 for a run at 8:15 PM ET', async () => {
+      vi.setSystemTime(new Date('2026-03-25T00:15:00.000Z'));
+      mockSchwab(
+        makeVix3mResponse(21.5, new Date('2026-03-25T00:00:00.000Z').getTime()),
+      );
+
+      await run({ force: 'true' });
+
+      expect(mockSaveOutcome).toHaveBeenCalledWith(
+        expect.objectContaining({ date: '2026-03-24', vix3mClose: 21.5 }),
+      );
+    });
+
+    // The ET date of a quote moves with the clock: EST is UTC-5 and EDT is
+    // UTC-4, so midnight ET is 05:00Z in winter and 04:00Z in summer. A UTC
+    // comparison, or a fixed offset, gets one season's evenings or midnights
+    // wrong. The run is forced, since it is not in the 4:15-5:30 PM ET window.
+    it.each([
+      // 7:30 PM EST on 01-20 is 00:30Z on 01-21.
+      [
+        'EST evening, already the next day in UTC',
+        '2026-01-21T01:15:00Z',
+        '2026-01-21T00:30:00Z',
+        '2026-01-20',
+        true,
+      ],
+      // 8:30 PM EDT on 07-20 is 00:30Z on 07-21.
+      [
+        'EDT evening, already the next day in UTC',
+        '2026-07-21T01:15:00Z',
+        '2026-07-21T00:30:00Z',
+        '2026-07-20',
+        true,
+      ],
+      // 11:59 PM EST on 01-20, the evening before the run's date.
+      [
+        'EST, one minute before midnight',
+        '2026-01-21T14:00:00Z',
+        '2026-01-21T04:59:00Z',
+        '2026-01-21',
+        false,
+      ],
+      [
+        'EST, at midnight',
+        '2026-01-21T14:00:00Z',
+        '2026-01-21T05:00:00Z',
+        '2026-01-21',
+        true,
+      ],
+      // 11:59 PM EDT on 07-20.
+      [
+        'EDT, one minute before midnight',
+        '2026-07-21T14:00:00Z',
+        '2026-07-21T03:59:00Z',
+        '2026-07-21',
+        false,
+      ],
+      [
+        'EDT, at midnight',
+        '2026-07-21T14:00:00Z',
+        '2026-07-21T04:00:00Z',
+        '2026-07-21',
+        true,
+      ],
+    ])(
+      'compares a quote’s date in ET: %s',
+      async (_name, now, quotedAt, date, accepted) => {
+        vi.setSystemTime(new Date(now));
+        mockSchwab(
+          makeVix3mResponse(21.5, new Date(quotedAt).getTime()),
+          undefined,
+          makeIntradayResponse([
+            {
+              open: 5700,
+              high: 5720,
+              low: 5695,
+              close: 5710,
+              volume: 100,
+              datetime: new Date(`${date}T15:00:00.000Z`).getTime(),
+            },
+          ]),
+        );
+        mockSaveOutcome.mockResolvedValue({
+          vix3mClose: accepted ? 21.5 : null,
+        });
+
+        await run({ force: 'true' });
+
+        expect(mockSaveOutcome).toHaveBeenCalledWith(
+          expect.objectContaining({
+            date,
+            vix3mClose: accepted ? 21.5 : undefined,
+          }),
+        );
+        expect(mockCaptureMessage).toHaveBeenCalledTimes(accepted ? 0 : 1);
+      },
+    );
+
+    it('reads a 200 whose body is null as no quote, not as a thrown error', async () => {
+      mockSchwab({ ok: true, data: null });
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: null });
+
+      const res = await run();
+
+      expect(res._json).toMatchObject({ status: 'partial' });
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        WARNING,
+        expect.objectContaining({
+          extra: expect.objectContaining({ why: 'no_quote', body: 'null' }),
+        }),
+      );
+    });
+
+    it('stays quiet and reports success when the call misses but the row still holds an earlier run’s close', async () => {
+      mockSchwab({ ok: true, data: {} });
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: 21.5 });
+
+      const res = await run();
+
+      expect(mockSaveOutcome).toHaveBeenCalledWith(
+        expect.objectContaining({ vix3mClose: undefined }),
+      );
+      expect(res._json).toMatchObject({ status: 'success', vix3mClose: 21.5 });
+      expect(res._json).not.toHaveProperty('reason');
+      expect(mockCaptureMessage).not.toHaveBeenCalled();
+    });
+
+    it('warns when the call read a close but the saved row holds none', async () => {
+      mockSchwab(makeVix3mResponse());
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: null });
+
+      const res = await run();
+
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        reason: 'vix3m_missing',
+      });
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        WARNING,
+        expect.objectContaining({
+          extra: expect.objectContaining({ why: 'not_stored' }),
+        }),
+      );
+    });
+
+    it('leaves the VIX/VIX1D failure path as it was: VIX and VIX1D NULL, the $VIX3M close saved, status success', async () => {
+      mockSchwab(makeVix3mResponse(), {
+        ok: false,
+        error: 'VIX unavailable',
+        status: 502,
+      });
+
+      const res = await run();
+
+      expect(res._status).toBe(200);
+      expect(mockSaveOutcome).toHaveBeenCalledWith(
+        expect.objectContaining({
+          vixClose: undefined,
+          vix1dClose: undefined,
+          vix3mClose: 21.5,
+        }),
+      );
+      expect(res._json).toMatchObject({
+        status: 'success',
+        vixClose: null,
+        vix1dClose: null,
+        vix3mClose: 21.5,
+      });
+      expect(mockCaptureMessage).not.toHaveBeenCalled();
+    });
+
+    it('still warns about $VIX3M when both quote calls fail', async () => {
+      mockSchwab(
+        { ok: false, error: 'down', status: 502 },
+        { ok: false, error: 'down', status: 502 },
+      );
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: null });
+
+      const res = await run();
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({ status: 'partial' });
+      expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not report success, and sends no $VIX3M warning, when the save itself fails', async () => {
+      mockSchwab({ ok: true, data: {} });
+      mockSaveOutcome.mockRejectedValue(new Error('DB connection lost'));
+
+      const res = await run();
+
+      expect(res._status).toBe(500);
+      expect(res._json).toMatchObject({ error: 'Internal error' });
+      // The wrapper captures the failure: that is the run's surfacing.
+      expect(mockCaptureException).toHaveBeenCalledTimes(1);
+      expect(mockCaptureException).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'DB connection lost' }),
+      );
+      expect(mockCaptureMessage).not.toHaveBeenCalled();
     });
   });
 
@@ -430,7 +920,6 @@ describe('fetch-outcomes handler', () => {
       error: 'VIX unavailable',
       status: 502,
     });
-    mockSaveOutcome.mockResolvedValueOnce(undefined);
 
     const req = mockRequest({
       method: 'GET',

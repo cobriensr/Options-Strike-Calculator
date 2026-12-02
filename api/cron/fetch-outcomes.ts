@@ -3,15 +3,22 @@
  *
  * End-of-day cron that populates the outcomes table with public market data:
  *   - SPX settlement (close), day OHLC, range
- *   - VIX close, VIX1D close
+ *   - VIX close, VIX1D close, VIX3M close
  *
  * Runs after market close (~4:20-4:30 PM ET). Only executes between
  * 4:15 PM and 5:30 PM ET to avoid stale or unavailable data.
  *
  * Uses the Schwab pricehistory endpoint for SPX OHLC (5-min candles)
- * and the quotes endpoint for VIX/VIX1D close.
+ * and the quotes endpoint for VIX/VIX1D close. `$VIX3M` is a quote call of
+ * its own, run beside the VIX/VIX1D one (spec:
+ * docs/superpowers/specs/2026-11-28-vix3m-close-design.md): how Schwab answers
+ * a symbol it does not serve is unverified, and sharing the call could null
+ * every VIX and VIX1D close. A missing `$VIX3M` close never loses the row: it
+ * is saved without it, and when the saved row holds none the run warns once
+ * and reports `partial` (an ok check-in: the NULL in the table is the signal).
  *
  * Idempotent: ON CONFLICT (date) DO UPDATE — safe to run multiple times.
+ * `vix3m_close` is the one column a re-save without a value keeps.
  *
  * `?backfill=true` is the other mode (see handleBackfill below). It FILLS
  * history and never rewrites it: it inserts only the days that have no
@@ -29,6 +36,7 @@ import {
   withRetry,
   cronGuard,
   checkDataQuality,
+  type ApiResult,
 } from '../_lib/api-helpers.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 import { saveOutcome, insertOutcomeIfMissing, getDb } from '../_lib/db.js';
@@ -90,6 +98,103 @@ interface QuoteData {
 
 interface QuotesResponse {
   [symbol: string]: QuoteData;
+}
+
+/**
+ * Schwab's answer for `$VIX3M` alone. A symbol it does not serve is named under
+ * `errors` (in a 200) or fails the call, and which one is unverified, so every
+ * field is read as unknown.
+ */
+interface Vix3mQuotesResponse {
+  $VIX3M?: { quote?: { lastPrice?: unknown; tradeTime?: unknown } };
+  errors?: unknown;
+}
+
+// ── $VIX3M close ───────────────────────────────────────────
+
+/** outcomes.vix3m_close is DECIMAL(6,2): a value at 10^4 or more fails the save. */
+const VIX3M_COLUMN_LIMIT = 10_000;
+
+interface Vix3mRead {
+  /** The close to store, or null when there is no usable one. */
+  close: number | null;
+  /** What the warning carries when there is none; null when there is a close. */
+  miss: Record<string, unknown> | null;
+}
+
+const noVix3m = (miss: Record<string, unknown>): Vix3mRead => ({
+  close: null,
+  miss,
+});
+
+/** Whether `tradeTime` (Schwab's epoch ms) falls on `dateStr`, an ET date. */
+function isOnEtDate(tradeTime: unknown, dateStr: string): boolean {
+  if (typeof tradeTime !== 'number' || !Number.isFinite(tradeTime)) {
+    return false;
+  }
+  const at = new Date(tradeTime);
+  return (
+    tradeTime > 0 && !Number.isNaN(at.getTime()) && getETDateStr(at) === dateStr
+  );
+}
+
+/**
+ * The close in Schwab's `$VIX3M` answer, or why there is none. It must be a
+ * finite price above zero that the column can hold, from a quote whose trade
+ * time is on today's ET date: a price from an earlier session is no close for
+ * today. `keys` and `errors` are what a moved key or a rejected symbol shows.
+ */
+function interpretVix3m(
+  result: ApiResult<Vix3mQuotesResponse | null>,
+  dateStr: string,
+): Vix3mRead {
+  if (!result.ok) {
+    return noVix3m({
+      why: 'call_failed',
+      status: result.status,
+      code: result.code,
+      error: result.error,
+    });
+  }
+  const { data } = result;
+  // A 200 whose body is JSON null is a missing quote, not a thrown TypeError.
+  if (data === null) return noVix3m({ why: 'no_quote', body: 'null' });
+  const seen = { keys: Object.keys(data), errors: data.errors };
+  const quote = data.$VIX3M?.quote;
+  if (quote == null) return noVix3m({ why: 'no_quote', ...seen });
+  const { lastPrice, tradeTime } = quote;
+  if (
+    typeof lastPrice !== 'number' ||
+    !Number.isFinite(lastPrice) ||
+    lastPrice <= 0 ||
+    lastPrice >= VIX3M_COLUMN_LIMIT
+  ) {
+    return noVix3m({ why: 'unusable_price', lastPrice, tradeTime, ...seen });
+  }
+  if (!isOnEtDate(tradeTime, dateStr)) {
+    return noVix3m({ why: 'stale_quote', lastPrice, tradeTime, ...seen });
+  }
+  return { close: lastPrice, miss: null };
+}
+
+/**
+ * The `$VIX3M` quote call, best-effort: it never rejects, because a failure
+ * here must not lose the SPX, VIX and VIX1D values of the row.
+ */
+async function readVix3mClose(dateStr: string): Promise<Vix3mRead> {
+  try {
+    const result = await withRetry(() =>
+      schwabFetch<Vix3mQuotesResponse | null>(
+        '/quotes?symbols=$VIX3M&fields=quote',
+      ),
+    );
+    return interpretVix3m(result, dateStr);
+  } catch (err) {
+    return noVix3m({
+      why: 'call_threw',
+      thrown: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 // ── Upstream-failure sentinel ──────────────────────────────
@@ -165,10 +270,17 @@ const mainCron = withCronInstrumentation(
     const dayLow = Math.min(...candles.map((c) => c.low));
     const settlement = candles.at(-1)!.close;
 
-    // Fetch VIX and VIX1D quotes (best-effort; VIX failure is non-fatal)
-    const quotesResult = await withRetry(() =>
-      schwabFetch<QuotesResponse>('/quotes?symbols=$VIX,$VIX1D&fields=quote'),
-    );
+    // Fetch VIX and VIX1D quotes (best-effort; VIX failure is non-fatal) and,
+    // beside them, the $VIX3M quote in a call of its own. Together, not one
+    // after the other: schwabFetch can take about 94 s a call in the worst
+    // case, and a hung $VIX3M call must not hold the row past the function
+    // limit, which would lose the SPX, VIX and VIX1D values too.
+    const [quotesResult, vix3m] = await Promise.all([
+      withRetry(() =>
+        schwabFetch<QuotesResponse>('/quotes?symbols=$VIX,$VIX1D&fields=quote'),
+      ),
+      readVix3mClose(dateStr),
+    ]);
 
     let vixClose: number | undefined;
     let vix1dClose: number | undefined;
@@ -183,8 +295,10 @@ const mainCron = withCronInstrumentation(
       vix1dClose = quotesResult.data['$VIX1D']?.quote?.lastPrice;
     }
 
-    // Save to outcomes table (upserts on date)
-    await saveOutcome({
+    // Save to outcomes table (upserts on date). A run with no $VIX3M close
+    // keeps the one an earlier run stored (COALESCE), so what counts as
+    // missing is what the saved row holds, not what this run read.
+    const saved = await saveOutcome({
       date: dateStr,
       settlement,
       dayOpen,
@@ -192,7 +306,23 @@ const mainCron = withCronInstrumentation(
       dayLow,
       vixClose,
       vix1dClose,
+      vix3mClose: vix3m.close ?? undefined,
     });
+    const vix3mMissing = saved.vix3mClose === null;
+    if (vix3mMissing) {
+      // One grouped warning, a record to search: it does not page (a partial
+      // run is an ok check-in), and the NULL in the table is the signal.
+      const details = {
+        date: dateStr,
+        ...(vix3m.miss ?? { why: 'not_stored' }),
+      };
+      log.warn(details, 'fetch-outcomes: no $VIX3M close saved');
+      Sentry.captureMessage('fetch-outcomes: no $VIX3M close', {
+        level: 'warning',
+        fingerprint: ['fetch-outcomes-vix3m-missing'],
+        extra: details,
+      });
+    }
 
     // Re-embed analyses from today with outcome data (fire-and-forget).
     // This upgrades the pre-trade embedding to include settlement +
@@ -222,13 +352,15 @@ const mainCron = withCronInstrumentation(
         range: rangePts,
         vixClose,
         vix1dClose,
+        vix3mClose: saved.vix3mClose,
         candles: candles.length,
       },
       'fetch-outcomes: saved',
     );
 
     return {
-      status: 'success',
+      status: vix3mMissing ? 'partial' : 'success',
+      ...(vix3mMissing && { message: 'No $VIX3M close saved' }),
       metadata: {
         date: dateStr,
         settlement,
@@ -238,6 +370,8 @@ const mainCron = withCronInstrumentation(
         rangePts,
         vixClose: vixClose ?? null,
         vix1dClose: vix1dClose ?? null,
+        vix3mClose: saved.vix3mClose,
+        ...(vix3mMissing && { reason: 'vix3m_missing' }),
       },
     };
   },

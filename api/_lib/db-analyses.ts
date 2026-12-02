@@ -74,6 +74,7 @@ export interface OutcomeInput {
   dayLow: number;
   vixClose?: number;
   vix1dClose?: number;
+  vix3mClose?: number;
 }
 
 /** The three columns an outcome row derives from its day's OHLC. */
@@ -88,25 +89,35 @@ function deriveOutcomeColumns(input: OutcomeInput) {
 
 /**
  * Save a day's outcome, replacing the stored row for that date (every
- * column, `vix1d_close` included). The end-of-day run uses it to re-save
- * today. Never use it to fill history: a caller without a VIX1D close would
- * blank the stored one. That is `insertOutcomeIfMissing`.
+ * column, `vix1d_close` included, except `vix3m_close`: see below). The
+ * end-of-day run uses it to re-save today. Never use it to fill history: a
+ * caller without a VIX1D close would blank the stored one. That is
+ * `insertOutcomeIfMissing`.
+ *
+ * `vix3m_close` is the one column a re-save without a value keeps: a run whose
+ * $VIX3M quote missed must not blank the close an earlier run stored, so the
+ * conflict takes the new value only when there is one. The row's close after
+ * the write is returned (null when it holds none), so the caller can tell a
+ * day with no close from a day whose first run stored one.
  */
-export async function saveOutcome(input: OutcomeInput) {
+export async function saveOutcome(
+  input: OutcomeInput,
+): Promise<{ vix3mClose: number | null }> {
   const sql = getDb();
   const { rangePts, rangePct, closeVsOpen } = deriveOutcomeColumns(input);
 
-  await withDbRetry(
+  const rows = await withDbRetry(
     () => sql`
     INSERT INTO outcomes (
       date, settlement, day_open, day_high, day_low,
       day_range_pts, day_range_pct, close_vs_open,
-      vix_close, vix1d_close
+      vix_close, vix1d_close, vix3m_close
     ) VALUES (
       ${input.date}, ${input.settlement},
       ${input.dayOpen}, ${input.dayHigh}, ${input.dayLow},
       ${rangePts}, ${rangePct}, ${closeVsOpen},
-      ${input.vixClose ?? null}, ${input.vix1dClose ?? null}
+      ${input.vixClose ?? null}, ${input.vix1dClose ?? null},
+      ${input.vix3mClose ?? null}
     )
     ON CONFLICT (date) DO UPDATE SET
       settlement = EXCLUDED.settlement,
@@ -117,11 +128,15 @@ export async function saveOutcome(input: OutcomeInput) {
       day_range_pct = EXCLUDED.day_range_pct,
       close_vs_open = EXCLUDED.close_vs_open,
       vix_close = EXCLUDED.vix_close,
-      vix1d_close = EXCLUDED.vix1d_close
+      vix1d_close = EXCLUDED.vix1d_close,
+      vix3m_close = COALESCE(EXCLUDED.vix3m_close, outcomes.vix3m_close)
+    RETURNING vix3m_close::float8 AS vix3m_close
   `,
     2,
     10_000,
   );
+  const stored = rows[0] as { vix3m_close: number | null } | undefined;
+  return { vix3mClose: stored?.vix3m_close ?? null };
 }
 
 /**
