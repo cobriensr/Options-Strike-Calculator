@@ -263,9 +263,10 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
   it('fetchPreMarketContext returns defaults when cone_levels query throws', async () => {
     // First sql call is the cone_levels SELECT; reject it and resolve the
     // pre_market_data call empty so we exercise only the cone-side catch.
+    const failure = new Error('cone_levels boom');
     const sql = vi
       .fn()
-      .mockRejectedValueOnce(new Error('cone_levels boom'))
+      .mockRejectedValueOnce(failure)
       .mockResolvedValueOnce([]);
     vi.mocked(getDb).mockReturnValue(sql as never);
     const result = await fetchPreMarketContext(
@@ -280,7 +281,8 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
     // Initial cone values pass through unchanged when cone_levels read fails
     expect(result.straddleConeUpper).toBe(6610);
     expect(result.straddleConeLower).toBe(6600);
-    expect(Sentry.captureException).toHaveBeenCalled();
+    // The very error the read threw, not just some capture.
+    expect(Sentry.captureException).toHaveBeenCalledWith(failure);
   });
 
   it('fetchPreMarketContext returns defaults when pre_market_data query throws', async () => {
@@ -1722,17 +1724,64 @@ describe('analyze-context-fetchers — the stored cone', () => {
       expect(result.straddleConeLower).toBe(6600);
     });
 
-    it('has no cone when none is stored for the date as of then', async () => {
-      coneSql([]);
+    it('fills only the bound the client did not send from the stored cone', async () => {
+      coneSql([CONE_ROW]);
+
+      const upperSent = await fetchPreMarketContext(
+        '2026-11-27',
+        {},
+        6610,
+        undefined,
+        ASOF,
+      );
+      coneSql([CONE_ROW]);
+      const lowerSent = await fetchPreMarketContext(
+        '2026-11-27',
+        {},
+        undefined,
+        6600,
+        ASOF,
+      );
+
+      expect(upperSent.straddleConeUpper).toBe(6610);
+      expect(upperSent.straddleConeLower).toBe(7214.35);
+      expect(lowerSent.straddleConeUpper).toBe(7315.65);
+      expect(lowerSent.straddleConeLower).toBe(6600);
+    });
+
+    it('takes no bound from a stored value that is not a number', async () => {
+      // NUMERIC can hold NaN; the driver hands it over as the text 'NaN'.
+      coneSql([{ ...CONE_ROW, cone_upper: 'NaN' }]);
 
       const result = await fetchPreMarketContext(
         '2026-11-27',
         {},
         undefined,
         undefined,
-        '2026-11-27T14:15:59.000Z',
+        ASOF,
       );
 
+      expect(result.straddleConeUpper).toBeUndefined();
+      // The other bound is judged alone, and is good.
+      expect(result.straddleConeLower).toBe(7214.35);
+    });
+
+    it('has no cone when none is stored for the date as of then', async () => {
+      // 08:15 CT: before the 08:32 calc. The SQL answers no row; the test is
+      // that the cutoff was handed to the query, so it cannot pass if asOf is
+      // dropped on the way.
+      const asOf = '2026-11-27T14:15:59.000Z';
+      const sql = coneSql([]);
+
+      const result = await fetchPreMarketContext(
+        '2026-11-27',
+        {},
+        undefined,
+        undefined,
+        asOf,
+      );
+
+      expect(boundValues(sql)).toContain(asOf);
       expect(result.straddleConeUpper).toBeUndefined();
       expect(result.straddleConeLower).toBeUndefined();
     });
