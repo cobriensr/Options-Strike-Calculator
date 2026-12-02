@@ -265,7 +265,10 @@ export default defineConfig({
     ],
     coverage: {
       provider: 'v8',
-      reporter: ['text', 'lcov', 'html', 'json'],
+      // No HTML reports: 'lcov' and 'html' each write one page per source
+      // file, thousands per run in every worktree, and nothing reads them.
+      // scripts/check-coverage-floor.mjs only needs coverage/lcov.info.
+      reporter: ['text', 'lcovonly', 'json'],
       reportsDirectory: './coverage',
       // Three layers of coverage floors; dropping below any one fails
       // `npm run review`:
