@@ -314,6 +314,77 @@ describe('compute-cone handler', () => {
     });
   });
 
+  it('rounds a tie half away from zero on the decimal, as the repair does: K 5800, C = P = 10.0025', async () => {
+    // The straddle is 20.005, so the bounds are 5820.005 and 5779.995, both
+    // ties. scripts/_lib/cone-levels-repair.test.ts pins the same three
+    // values, 5820.01 / 5780.00 / 40.01, from the same stored premiums.
+    vi.mocked(schwabFetch).mockResolvedValueOnce({
+      ok: true,
+      data: makeChain({
+        spot: 5800,
+        callStrikes: [[5800, 10.0025]],
+        putStrikes: [[5800, 10.0025]],
+      }),
+    });
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    const values = mockSql.mock.calls[0]!.slice(1) as unknown[];
+    expect(values[3]).toBe(10.0025); // call_premium
+    expect(values[4]).toBe(10.0025); // put_premium
+    expect(values[5]).toBe(5820.01); // cone_upper
+    expect(values[6]).toBe(5780); // cone_lower
+    expect(values[7]).toBe(40.01); // cone_width
+  });
+
+  it('keeps the tie right above SPX 8192, where Math.round(n * 100) / 100 stops being: K 8500, C = P = 10.0025', async () => {
+    // 8500 + 20.005 is 8520.005. Float rounding of it gives 8520.00; the
+    // decimal rounds up to 8520.01, which is what Postgres and the repair
+    // store. The lower bound, 8479.995, rounds up to 8480.00 either way.
+    vi.mocked(schwabFetch).mockResolvedValueOnce({
+      ok: true,
+      data: makeChain({
+        spot: 8500,
+        callStrikes: [[8500, 10.0025]],
+        putStrikes: [[8500, 10.0025]],
+      }),
+    });
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    const values = mockSql.mock.calls[0]!.slice(1) as unknown[];
+    expect(values[5]).toBe(8520.01); // cone_upper
+    expect(values[6]).toBe(8480); // cone_lower
+    expect(values[7]).toBe(40.01); // cone_width
+  });
+
+  it('computes the cone from the premiums it stores, not from the raw marks', async () => {
+    // 10.002499 each is stored as 10.0025 (4 dp). Computed from the raw marks
+    // the upper bound would be 5820.004998 and round to 5820.00, while the
+    // repair, recomputing from the stored 10.0025, writes 5820.01. The cron
+    // must store what the repair would, so the repaired history and the cron's
+    // rows are the same rows.
+    vi.mocked(schwabFetch).mockResolvedValueOnce({
+      ok: true,
+      data: makeChain({
+        spot: 5800,
+        callStrikes: [[5800, 10.002499]],
+        putStrikes: [[5800, 10.002499]],
+      }),
+    });
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    const values = mockSql.mock.calls[0]!.slice(1) as unknown[];
+    expect(values[3]).toBe(10.0025);
+    expect(values[5]).toBe(5820.01);
+    expect(values[6]).toBe(5780);
+    expect(values[7]).toBe(40.01);
+  });
+
   it('records positive asymmetry when put mark > call mark', async () => {
     vi.mocked(schwabFetch).mockResolvedValueOnce({
       ok: true,

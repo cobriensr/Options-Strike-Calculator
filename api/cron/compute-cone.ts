@@ -73,6 +73,7 @@ import {
   CONE_PARITY_MAX_ERR_PTS,
   computeCone,
   conePassesParity,
+  fixed2,
 } from '../_lib/cone-math.js';
 import { Sentry } from '../_lib/sentry.js';
 
@@ -292,18 +293,26 @@ export default withCronInstrumentation(
       };
     }
 
-    // Round to 2dp for the NUMERIC(10,2) columns; premium kept at 4dp.
-    const round2 = (n: number): number => Math.round(n * 100) / 100;
+    // The columns' precision: 2 dp for the spot and the cone (rounded the way
+    // Postgres rounds a NUMERIC(10,2), see fixed2Text), 4 dp for the premiums.
+    const round2 = fixed2;
     const round4 = (n: number): number => Math.round(n * 10000) / 10000;
 
+    // The cone is computed from the values this row stores beside it, not from
+    // the raw marks. The repair script recomputes every row from its stored
+    // premiums, so a row built any other way could differ from its own repair
+    // by a cent at a rounding tie.
+    const stored = {
+      atmStrike: atm.atmStrike,
+      callMark: round4(atm.callMark),
+      putMark: round4(atm.putMark),
+      spot: round2(spot),
+    };
     const { coneUpper, coneLower, coneWidth, asymmetryPts, parityErrPts } =
-      computeCone({ ...atm, spot });
+      computeCone(stored);
     if (!conePassesParity(parityErrPts)) {
       const parityValues = {
-        spot: round2(spot),
-        atmStrike: atm.atmStrike,
-        callMark: round4(atm.callMark),
-        putMark: round4(atm.putMark),
+        ...stored,
         parityErrPts: round2(parityErrPts),
       };
       logger.warn(
@@ -331,8 +340,8 @@ export default withCronInstrumentation(
           cone_upper, cone_lower, cone_width, asymmetry_pts
         )
         VALUES (
-          ${today}, NOW(), ${round2(spot)}, ${atm.atmStrike},
-          ${round4(atm.callMark)}, ${round4(atm.putMark)},
+          ${today}, NOW(), ${stored.spot}, ${stored.atmStrike},
+          ${stored.callMark}, ${stored.putMark},
           ${round2(coneUpper)}, ${round2(coneLower)},
           ${round2(coneWidth)}, ${round2(asymmetryPts)}
         )
@@ -345,10 +354,7 @@ export default withCronInstrumentation(
     logger.info(
       {
         today,
-        spot: round2(spot),
-        atmStrike: atm.atmStrike,
-        callMark: round4(atm.callMark),
-        putMark: round4(atm.putMark),
+        ...stored,
         coneUpper: round2(coneUpper),
         coneLower: round2(coneLower),
         coneWidth: round2(coneWidth),
@@ -361,8 +367,8 @@ export default withCronInstrumentation(
       status: 'success',
       metadata: {
         date: today,
-        spot: round2(spot),
-        atmStrike: atm.atmStrike,
+        spot: stored.spot,
+        atmStrike: stored.atmStrike,
         coneUpper: round2(coneUpper),
         coneLower: round2(coneLower),
         coneWidth: round2(coneWidth),

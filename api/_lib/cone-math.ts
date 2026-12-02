@@ -86,6 +86,61 @@ const BAR_MS = 60_000;
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
+/** `fixed2Text` reads |n| below this; far beyond any column the cone is stored in. */
+export const FIXED2_LIMIT = 1e9;
+
+/**
+ * `n` at 2 decimals as text, rounded half away from zero on its decimal value.
+ * This is how Postgres rounds a NUMERIC(_,2), so the compute-cone cron, which
+ * writes the cone, and the repair script, which recomputes it from the stored
+ * premiums, agree to the cent on every tie: K 5800 with a call and put of
+ * 10.0025 each gives 5820.01 / 5780.00 / 40.01 from both.
+ *
+ * `Math.round(n * 100) / 100` does not always: it rounds the binary value, so
+ * it gives 1.00 for 1.005 and 8520.00 for 8500 + 20.005, where the decimal
+ * rounds up. On the strikes tried (SPX 6900 to 7500) it agrees on every tie,
+ * and it starts to fail above 8192. The cone is built from marks of at most 4
+ * decimals, so `toFixed(6)` first recovers the exact decimal that float
+ * arithmetic blurred (7265 + 50.65 is 7315.650000000001), and the rounding to
+ * 2 is then done on that text. No negative zero. Throws a RangeError for a
+ * value that is not finite or is {@link FIXED2_LIMIT} or more.
+ */
+export function fixed2Text(n: number): string {
+  if (!Number.isFinite(n) || Math.abs(n) >= FIXED2_LIMIT) {
+    throw new RangeError(`fixed2Text: ${n} is not a value it can read`);
+  }
+  const [whole = '0', fraction = ''] = Math.abs(n).toFixed(6).split('.');
+  const hundredths =
+    BigInt(whole + fraction.slice(0, 2)) +
+    ((fraction[2] ?? '0') >= '5' ? 1n : 0n);
+  const digits = hundredths.toString().padStart(3, '0');
+  const body = `${digits.slice(0, -2)}.${digits.slice(-2)}`;
+  return n < 0 && hundredths !== 0n ? `-${body}` : body;
+}
+
+/** The number `fixed2Text` renders: what a NUMERIC(_,2) column holds for `n`. */
+export const fixed2 = (n: number): number => Number(fixed2Text(n));
+
+/**
+ * The regular-session bars the rule judges, oldest first: `market_time = 'r'`
+ * and a close (the bar's start + 60 s) after `calcTime`. A bar still open at
+ * the calc (the 08:32 bar for a 08:32:03 calc) counts, because its close is
+ * information the cone did not have. One definition, so a caller that counts
+ * the bars (the rebuild asks whether a session has any) cannot disagree with
+ * the rule about which ones there are.
+ */
+export function regularBarsAfterCalc(
+  bars: readonly ConeBar[],
+  calcTime: Date,
+): Array<{ closeMs: number; close: number }> {
+  const calcMs = calcTime.getTime();
+  return bars
+    .filter((b) => b.market_time === 'r')
+    .map((b) => ({ closeMs: b.timestamp.getTime() + BAR_MS, close: b.close }))
+    .filter((b) => b.closeMs > calcMs)
+    .sort((a, b) => a.closeMs - b.closeMs);
+}
+
 /**
  * The first close past each cone bound, per side, for one session.
  *
@@ -121,11 +176,7 @@ export function firstConeBreaches(
       `firstConeBreaches: cone bounds must be finite (upper ${cone.upper}, lower ${cone.lower})`,
     );
   }
-  const regular = bars
-    .filter((b) => b.market_time === 'r')
-    .map((b) => ({ closeMs: b.timestamp.getTime() + BAR_MS, close: b.close }))
-    .filter((b) => b.closeMs > calcMs)
-    .sort((a, b) => a.closeMs - b.closeMs);
+  const regular = regularBarsAfterCalc(bars, calcTime);
 
   const found: FirstConeBreach[] = [];
   let upperDone = false;

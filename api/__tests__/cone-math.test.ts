@@ -6,6 +6,10 @@ import {
   computeCone,
   conePassesParity,
   firstConeBreaches,
+  fixed2,
+  fixed2Text,
+  FIXED2_LIMIT,
+  regularBarsAfterCalc,
   type FirstConeBreach,
 } from '../_lib/cone-math.js';
 
@@ -413,4 +417,93 @@ describe('firstConeBreaches', () => {
     expect(out).toHaveLength(1);
     expect(out[0]?.breachTime.toISOString()).toBe('2026-11-27T15:02:00.000Z');
   });
+});
+
+describe('regularBarsAfterCalc', () => {
+  const at = (iso: string, close: number, market = 'r') => ({
+    timestamp: new Date(iso),
+    market_time: market,
+    close,
+  });
+  const CALC = new Date('2026-11-27T14:32:03.000Z');
+
+  it('keeps the regular-session bars that close after the calc, oldest first', () => {
+    const out = regularBarsAfterCalc(
+      [
+        at('2026-11-27T15:00:00.000Z', 7290),
+        at('2026-11-27T14:31:00.000Z', 7270), // closes 14:32:00, before the calc
+        at('2026-11-27T14:32:00.000Z', 7300), // open at the calc, closes 14:33:00
+        at('2026-11-27T14:40:00.000Z', 7400, 'pr'),
+        at('2026-11-27T21:00:00.000Z', 7500, 'po'),
+      ],
+      CALC,
+    );
+
+    expect(out).toEqual([
+      { closeMs: Date.parse('2026-11-27T14:33:00.000Z'), close: 7300 },
+      { closeMs: Date.parse('2026-11-27T15:01:00.000Z'), close: 7290 },
+    ]);
+  });
+
+  it('is empty for no bars, for only pre- and post-market bars, and for bars all before the calc', () => {
+    expect(regularBarsAfterCalc([], CALC)).toEqual([]);
+    expect(
+      regularBarsAfterCalc(
+        [
+          at('2026-11-27T15:00:00.000Z', 7290, 'pr'),
+          at('2026-11-27T16:00:00.000Z', 7290, 'po'),
+        ],
+        CALC,
+      ),
+    ).toEqual([]);
+    expect(
+      regularBarsAfterCalc([at('2026-11-27T14:31:00.000Z', 7270)], CALC),
+    ).toEqual([]);
+  });
+
+  it('does not count a bar that closes exactly at the calc time', () => {
+    expect(
+      regularBarsAfterCalc(
+        [at('2026-11-27T14:31:00.000Z', 7270)],
+        new Date('2026-11-27T14:32:00.000Z'),
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe('fixed2Text and fixed2', () => {
+  it.each([
+    [0, '0.00'],
+    [100.1, '100.10'],
+    [7315.65, '7315.65'],
+    // Float arithmetic blurs these: the decimal value is what is rounded.
+    [7265 + 50.65, '7315.65'], // 7315.650000000001
+    [5800 + 20.005, '5820.01'], // a tie, half away from zero
+    [5800 - 20.005, '5780.00'], // 5779.995, a tie: away from zero is up here
+    // Where Math.round(n * 100) / 100 is wrong: it gives 8520.00 and 1.00.
+    [8500 + 20.005, '8520.01'],
+    [1.005, '1.01'],
+    [2.675, '2.68'],
+    [-2.675, '-2.68'],
+    [0.005, '0.01'],
+    [0.004, '0.00'],
+    [-0.004, '0.00'], // no negative zero
+    [99999999.995, '100000000.00'],
+  ])('renders %s as %s', (n, text) => {
+    expect(fixed2Text(n)).toBe(text);
+  });
+
+  it('gives the number of that text', () => {
+    expect(fixed2(5800 + 20.005)).toBe(5820.01);
+    expect(fixed2(2.675)).toBe(2.68);
+    expect(fixed2(-0.004)).toBe(0);
+    expect(Object.is(fixed2(-0.004), 0)).toBe(true);
+  });
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, FIXED2_LIMIT, -FIXED2_LIMIT])(
+    'throws a RangeError for %s, which it cannot read',
+    (n) => {
+      expect(() => fixed2Text(n)).toThrow(RangeError);
+    },
+  );
 });
