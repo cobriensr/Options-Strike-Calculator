@@ -479,6 +479,11 @@ describe('check-cone-breach handler', () => {
       reason: 'cone_bounds_unparseable',
     });
     expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+    // The reason alone would not show which warning went out.
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'check-cone-breach: cone bounds unparseable',
+      expect.anything(),
+    );
   });
 
   it('returns error and warns Sentry when a SPX close is unparseable', async () => {

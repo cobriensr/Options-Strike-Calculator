@@ -473,10 +473,12 @@ describe('formatPeriscopeForClaude', () => {
     });
     // The time is the breaching 1-minute bar's close, not a tick: 15:30Z is
     // 10:30 CT and 19:00Z is 14:00 CT in May (CDT).
-    expect(out).toContain(
+    // Whole lines, so a trailing clause cannot slip in unseen.
+    const lines = out.split('\n');
+    expect(lines).toContain(
       '  LOWER BREACH (1-min close 10:30 CT) — spot 7245.00 (5.0 pts past bound).',
     );
-    expect(out).toContain(
+    expect(lines).toContain(
       '  UPPER BREACH (1-min close 14:00 CT) — spot 7335.00 (5.0 pts past bound).',
     );
   });
@@ -509,9 +511,15 @@ describe('formatPeriscopeForClaude', () => {
         },
       ],
     });
-    expect(out).toContain(
-      '  UPPER BREACH (1-min close 13:30 CT) — spot 7398.50 (3.5 pts past bound). Vol-extension setup; do not fade.',
+    // The whole line, and nothing after "past bound)." The line states the
+    // breach and how far past the bound it is; it gives no trading advice.
+    // "Vol-extension setup; do not fade." was dropped (owner, 2026-12-02): at
+    // least 46% of full-cone breach days closed back inside the cone, and the
+    // advice contradicted the stored lessons.
+    expect(out.split('\n')).toContain(
+      '  UPPER BREACH (1-min close 13:30 CT) — spot 7398.50 (3.5 pts past bound).',
     );
+    expect(out).not.toMatch(/do not fade|vol-extension/i);
   });
 
   it('reports gamma sign flips when prior slice is provided', () => {

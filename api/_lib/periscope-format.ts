@@ -709,7 +709,7 @@ export function formatPeriscopeForClaude(args: {
           hour12: false,
         });
         lines.push(
-          `  ${b.direction.toUpperCase()} BREACH (1-min close ${breachCT} CT) — spot ${b.spotAtBreach.toFixed(2)} (${b.ptsPastBound.toFixed(1)} pts past bound). Vol-extension setup; do not fade.`,
+          `  ${b.direction.toUpperCase()} BREACH (1-min close ${breachCT} CT) — spot ${b.spotAtBreach.toFixed(2)} (${b.ptsPastBound.toFixed(1)} pts past bound).`,
         );
       }
     }
