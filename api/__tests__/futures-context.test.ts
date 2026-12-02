@@ -596,7 +596,12 @@ describe('formatFuturesForClaude', () => {
       );
 
       expect(result).toContain('= 1.120 (BACKWARDATION)');
-      expect(result).toContain('Near-term stress priced in');
+      // The whole line, not a substring: a prefix match would also pass on
+      // the old line that went on to claim the straddle cones understate.
+      expect(result!.split('\n')).toContain(
+        '  Signal: Near-term stress priced in.',
+      );
+      expect(result).not.toContain('cones may understate');
       expect(result).not.toContain('premium selling');
     });
 

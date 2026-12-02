@@ -204,9 +204,7 @@ const renderVix: Renderer = (_bySymbol, derived) => {
 
   // Band signals describe today's regime, so only a live reading gives one.
   if (live?.band === 'BACKWARDATION') {
-    lines.push(
-      `  Signal: Near-term stress priced in. Straddle cones may understate range.`,
-    );
+    lines.push(`  Signal: Near-term stress priced in.`);
   } else if (live?.band === 'CONTANGO') {
     lines.push(`  Signal: Normal vol regime. Favorable for premium selling.`);
   }
