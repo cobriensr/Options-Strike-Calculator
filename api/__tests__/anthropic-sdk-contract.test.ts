@@ -36,7 +36,10 @@ import {
   it,
   vi,
 } from 'vitest';
-import { runCachedAnthropicCall } from '../_lib/anthropic-call.js';
+import {
+  ANTHROPIC_CLIENT_DEFAULTS,
+  runCachedAnthropicCall,
+} from '../_lib/anthropic-call.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 
 vi.mock('../_lib/sentry.js', () => ({
@@ -153,6 +156,7 @@ function makeClient(): Anthropic {
   // logLevel 'off' keeps the SDK's own console.error for the malformed-SSE
   // test out of the run output.
   return new Anthropic({
+    ...ANTHROPIC_CLIENT_DEFAULTS,
     apiKey: 'k',
     baseURL,
     maxRetries: 0,
@@ -451,10 +455,19 @@ describe('stream accumulation through runCachedAnthropicCall', () => {
     expect(result.stopReason).toBe('tool_use');
   });
 
-  it('rejects with an AnthropicError when an SSE event is not JSON', async () => {
+  it('rejects with an AnthropicError, not an APIError, when an SSE event is not JSON', async () => {
     replies.push({ kind: 'sse-garbage' });
 
-    await expect(call({})).rejects.toBeInstanceOf(Anthropic.AnthropicError);
+    const err = await call({}).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    // An HTTP 500 is an AnthropicError too (APIError extends it), so also
+    // rule out an APIError and a second request.
+    expect(err).toBeInstanceOf(Anthropic.AnthropicError);
+    expect(err).not.toBeInstanceOf(Anthropic.APIError);
+    expect(requests).toHaveLength(1);
   });
 });
 

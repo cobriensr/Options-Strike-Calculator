@@ -558,7 +558,7 @@ describe('ANTHROPIC_CLIENT_DEFAULTS', () => {
   // A header check can't pin this: with no propagator registered (the Sentry
   // mock here, and most tests) the SDK injects no trace headers either way.
   // So read the setting the real SDK settled on from a real client instead.
-  it('turns the SDK trace-header injection off and keeps its spans on', () => {
+  it('settles propagation off, spans on, metadata-only content', () => {
     const client = new Anthropic({ apiKey: 'k', ...ANTHROPIC_CLIENT_DEFAULTS });
 
     expect(client.openTelemetry.propagation).toBe(false);

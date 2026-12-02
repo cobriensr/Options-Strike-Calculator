@@ -1,6 +1,6 @@
 # Upgrade @anthropic-ai/sdk from 0.102.0 to 1.12.0
 
-**Status:** Proposed 2026-12-02. Applies Dependabot PR #286. The owner left the
+**Status:** Built 2026-12-02. Applies Dependabot PR #286. The owner left the
 upgrade order to the author ("whichever you prefer") and approved a few live
 API calls with the owner's key before the push (13:30 CT). Analyze runs on
 this SDK, so nothing pushes before 15:00 CT. One spec review (2026-12-02);

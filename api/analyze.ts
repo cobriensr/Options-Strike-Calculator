@@ -94,8 +94,8 @@ function withTimeout<T>(
   });
 }
 
-// Module-level singleton — reads ANTHROPIC_API_KEY from env on first API call.
-// Reused across requests for connection pooling.
+// Module-level singleton — the constructor reads ANTHROPIC_API_KEY from env
+// when this module loads. Reused across requests for connection pooling.
 const anthropic = new Anthropic({
   ...ANTHROPIC_CLIENT_DEFAULTS,
   timeout: 720_000, // 12 minutes — Opus with adaptive thinking can take 5+ min

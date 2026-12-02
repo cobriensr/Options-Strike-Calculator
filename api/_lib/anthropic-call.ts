@@ -34,8 +34,11 @@ import { Sentry, metrics } from './sentry.js';
  * propagator. Sentry's fetch instrumentation already sends the same headers,
  * so `propagation: false` (the SDK's documented setting for that case) stops
  * the second write. The spans stay on, which puts Claude latency inside the
- * analyze transaction. One constant because four clients need the same
- * setting.
+ * analyze transaction. A client given an `openTelemetry` option no longer
+ * reads the `ANTHROPIC_OPEN_TELEMETRY*` env vars (SDK
+ * `src/internal/tracing.ts`: `option ?? optionFromEnv()`), so turning the
+ * spans off takes a code change here, not a Vercel env var. One constant
+ * because four clients need the same setting.
  */
 export const ANTHROPIC_CLIENT_DEFAULTS = {
   openTelemetry: { propagation: false },
