@@ -643,8 +643,13 @@ describe('a dry run', () => {
         backupDir: 'plans',
         date: '2026-11-27',
       });
+      // `--plan plans/<file>` as typed: relative to the working directory.
+      const typed = join('plans', planFile.split(/[\\/]/).at(-1) ?? '');
+      const checked = await runRebuild(
+        options({ backupDir: 'plans', planFile: typed }),
+      );
       const applied = await runRebuild(
-        options({ backupDir: 'plans', apply: true, planFile }),
+        options({ backupDir: 'plans', apply: true, planFile: typed }),
       );
 
       expect(isAbsolute(planFile)).toBe(true);
@@ -653,6 +658,12 @@ describe('a dry run', () => {
       );
       expect(readdirSync(join(dir, 'plans')).length).toBe(2);
       expect(formatReport(result)).toContain(`Plan file: ${planFile}`);
+      // The check and the apply name the file they read by its absolute path,
+      // not as it was typed.
+      expect(checked.planFile).toBe(planFile);
+      expect(formatReport(checked)).toContain(`Plan file: ${planFile}`);
+      expect(applied.planFile).toBe(planFile);
+      expect(formatReport(applied)).toContain(`Plan file: ${planFile}`);
       expect(isAbsolute(applied.backupFile ?? '')).toBe(true);
       expect(formatApplyReport(applied.applied!)).toContain(
         `Backup: ${applied.backupFile}`,
@@ -841,6 +852,12 @@ describe('an apply', () => {
     expect(formatApplyReport(again.applied!)).toBe(
       'Nothing to write; 3 dates skipped (listed above).',
     );
+
+    // What a failed apply's message tells the reader to run: the same command
+    // without --apply and --all. Once the apply has committed it plans nothing.
+    const checked = await runRebuild(options({ planFile }));
+    expect(checked.apply).toBe(false);
+    expect(checked.plan.dates.filter((d) => d.status === 'change')).toEqual([]);
 
     const fresh = await dryRun();
     expect(
@@ -1225,8 +1242,10 @@ describe('a database error', () => {
     const message = failure.message;
     // What it must not say: the run cannot know the transaction rolled back.
     expect(message).not.toMatch(/none of them was made|did not complete/);
-    expect(message).toContain('Run a dry run to see');
-    expect(message).toContain('plans nothing to write if the apply committed');
+    // `--all` only goes with `--apply`, so the check command drops both.
+    expect(message).toContain(
+      'Run the same command without --apply (and without --all, which only goes with --apply) to see: it plans nothing to write if the apply committed',
+    );
     expect(message).toContain('Running the apply again is safe');
     const [backup] = files('backup-all');
     const backupPath = join(dir, backup as string);

@@ -316,7 +316,7 @@ describe('a date with no regular bar after the calc', () => {
     expect(d.note).toBe('firstConeBreaches: calcTime is not a valid date');
   });
 
-  it('does not touch a date that has at least one such bar, however few', () => {
+  it('judges a date with at least one such bar, however few, and plans its stored event replaced', () => {
     const d = only(
       planRebuild(
         [cone()],
@@ -869,6 +869,68 @@ describe('formatReport', () => {
       '  2026-11-13: firstConeBreaches: calcTime is not a valid date',
     );
     expect(text).toContain('Today or later, left alone (1): 2026-12-05');
+  });
+
+  describe('thin sessions', () => {
+    const THIN_HEADING =
+      'Thin sessions (fewer than 200 regular bars after the calc; a full day has about 388, a half day about 208), planned all the same:';
+    // `n` one-minute bars from the calc on, all inside the cone: no breach.
+    const session = (n: number): BarText[] =>
+      Array.from({ length: n }, (_, i) =>
+        bar(
+          new Date(Date.UTC(2026, 10, 27, 14, 32 + i))
+            .toISOString()
+            .replace('T', ' ')
+            .replace('.000Z', '+00'),
+          '7290.00',
+        ),
+      );
+    const report = (bars: BarText[]) =>
+      formatReport({
+        plan: planRebuild(
+          [cone()],
+          barsOf(bars),
+          new Map([['2026-11-27', [stored()]]]),
+          TODAY,
+        ),
+        scope: { date: null, since: null, until: null },
+        planFile: null,
+      });
+
+    it('lists a date rebuilt from one bar, so an --all apply does not rest on reading every line', () => {
+      const text = report([bar('2026-11-27 15:00:00+00', '7290.00')]);
+
+      expect(
+        text.endsWith(`\n\n${THIN_HEADING}\n  2026-11-27: 1 regular bar`),
+      ).toBe(true);
+      // Said once in the list, and still in the date's own line.
+      expect(text).toContain('(1 regular bar after the calc)');
+    });
+
+    it('lists a date from 3 bars, with the plural', () => {
+      const text = formatReport(REPORT());
+
+      expect(text).toContain(`${THIN_HEADING}\n  2026-11-27: 3 regular bars`);
+    });
+
+    it('lists 199 bars and not 200', () => {
+      expect(report(session(199))).toContain('  2026-11-27: 199 regular bars');
+      const full = report(session(200));
+      expect(full).not.toContain('Thin sessions');
+      // The date is still planned: only the list is absent.
+      expect(full).toContain('(200 regular bars after the calc)');
+    });
+
+    it('lists only the dates it is going to rewrite: not a skipped, a failed or a right one', () => {
+      const text = formatReport(REPORT());
+
+      // 2026-11-13 is an error with 0 bars; 10-19 and 10-01 are skipped.
+      expect(text).not.toMatch(/\n {2}\d{4}-\d{2}-\d{2}: 0 regular bars/);
+      const thin = text.slice(text.indexOf(THIN_HEADING));
+      expect(thin.split('\n\n')[0]).toBe(
+        `${THIN_HEADING}\n  2026-11-27: 3 regular bars`,
+      );
+    });
   });
 });
 

@@ -23,10 +23,13 @@
  * - the stored bounds are not the repaired ones (the cone repair has not run on
  *   the date): skipped and listed, since the rule would judge the bars against
  *   the half-width cone.
- * - an input that is not a number, a bar with no readable close, or a RangeError
- *   from the rule (an Invalid Date calc_time, a bound that is not finite): the
- *   date is listed as an error and left alone, and the run goes on with the
- *   others. One bad stored row must not stop it after other dates are written.
+ * - an input that is not a number, a bar with no readable close, a RangeError
+ *   from the rule (an Invalid Date calc_time, a bound that is not finite), or no
+ *   regular-session SPX bar after calc_time (a session the candle feed never
+ *   filled: the rule finds no breach in no bars, and reading that as "no
+ *   breach" would delete the date's stored events): the date is listed as an
+ *   error and left alone, and the run goes on with the others. One bad stored
+ *   row must not stop it after other dates are written. The run exits 1.
  * - otherwise the rule's events replace the date's stored ones, and a date whose
  *   events already are those is "same" and written no more. A date is replaced
  *   whole: its stored events deleted and its rebuilt ones inserted.
@@ -784,7 +787,7 @@ export async function runRebuild(opts: RunOptions): Promise<RunResult> {
         plan,
         scope,
         backupFile: null,
-        planFile: opts.planFile,
+        planFile: resolve(opts.planFile ?? ''),
         applied: null,
         database,
       };
@@ -799,7 +802,7 @@ export async function runRebuild(opts: RunOptions): Promise<RunResult> {
       plan,
       scope,
       backupFile: applied.backupFile,
-      planFile: opts.planFile,
+      planFile: resolve(opts.planFile ?? ''),
       applied,
       database,
     };
@@ -832,8 +835,10 @@ export async function runRebuild(opts: RunOptions): Promise<RunResult> {
 
 /**
  * The backup first, then every write in one transaction. Nothing to write
- * writes no backup. A failure rolls the whole transaction back, and throws with
- * what is and is not done, the backup and the undo command.
+ * writes no backup. The writes are one transaction, which commits all of them
+ * or none. A failure throws with the backup and the undo command, and says the
+ * outcome is not known (the connection can drop after the commit), how a dry
+ * run tells, and that running the apply again is safe.
  */
 async function applyPlan(
   sql: Sql,
@@ -874,7 +879,7 @@ async function applyPlan(
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `${why}. The apply's outcome is not known: its ${expected.length} planned writes are one transaction, which commits all of them or none, and this error does not say which (a connection can drop after the commit). Run a dry run to see: it plans nothing to write if the apply committed. Running the apply again is safe, since every write is guarded on the values it expects. Backup: ${backupFile}. To undo what was written: npx tsx scripts/rebuild-cone-breaches.ts --undo-file "${backupFile}" --apply`,
+      `${why}. The apply's outcome is not known: its ${expected.length} planned writes are one transaction, which commits all of them or none, and this error does not say which (a connection can drop after the commit). Run the same command without --apply (and without --all, which only goes with --apply) to see: it plans nothing to write if the apply committed. Running the apply again is safe, since every write is guarded on the values it expects. Backup: ${backupFile}. To undo what was written: npx tsx scripts/rebuild-cone-breaches.ts --undo-file "${backupFile}" --apply`,
       { cause: err },
     );
   }
@@ -1142,6 +1147,16 @@ export function parseArgs(argv: readonly string[]): CliArgs {
 
 // ── The report ──────────────────────────────────────────────────────────────
 
+/**
+ * A session with fewer regular bars after the calc than this is listed apart:
+ * a full day has about 388 after an 08:32 calc and a half day about 208, so a
+ * date below it had a feed gap, and its rebuilt events rest on part of a day.
+ */
+const THIN_SESSION_BARS = 200;
+
+const regularBars = (n: number): string =>
+  `${n} regular bar${n === 1 ? '' : 's'}`;
+
 export function formatReport(
   result: Pick<RunResult, 'plan' | 'scope' | 'planFile'>,
 ): string {
@@ -1159,7 +1174,7 @@ export function formatReport(
   for (const d of plan.dates) {
     const detail =
       d.status === 'change'
-        ? `  stored [${d.before.map(storedLine).join('; ') || 'none'}] -> rebuilt [${d.after.map(rebuiltLine).join('; ') || 'none'}]  (${d.bars} regular bar${d.bars === 1 ? '' : 's'} after the calc)`
+        ? `  stored [${d.before.map(storedLine).join('; ') || 'none'}] -> rebuilt [${d.after.map(rebuiltLine).join('; ') || 'none'}]  (${regularBars(d.bars)} after the calc)`
         : d.status === 'same'
           ? ''
           : `  ${d.note}`;
@@ -1178,6 +1193,16 @@ export function formatReport(
       '',
       'Errors (the date is left alone; the run went on):',
       ...by('error').map((d) => `  ${d.date}: ${d.note}`),
+    );
+  }
+  // Only the dates about to be rewritten: a skipped or failed date writes
+  // nothing, and a date already right is not changed by its bars.
+  const thin = by('change').filter((d) => d.bars < THIN_SESSION_BARS);
+  if (thin.length > 0) {
+    lines.push(
+      '',
+      `Thin sessions (fewer than ${THIN_SESSION_BARS} regular bars after the calc; a full day has about 388, a half day about 208), planned all the same:`,
+      ...thin.map((d) => `  ${d.date}: ${regularBars(d.bars)}`),
     );
   }
   if (plan.excluded.length > 0) {
