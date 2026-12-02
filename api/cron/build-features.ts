@@ -16,11 +16,12 @@
  * no snapshot features and feature_completeness 0, so it does not train.
  *
  * Every column keeps its stored value over a NULL, except the seven dark-pool
- * columns (DP_COLUMNS) of a date whose dark-pool read worked and whose day is
- * complete (dpDayComplete) and has an spx_open: they take the rebuilt value as
- * it is. A date with no prints, short bars or no spx_open is listed in
- * `dpKept`; a failed read lists it in `dpReadFailed` and makes the run
- * `partial`.
+ * columns (DP_COLUMNS) and the seven as of 10:00 CT (DP_10CT_COLUMNS) of a date
+ * whose two dark-pool reads (the day's and the day as of 10:00 CT) worked and
+ * whose day is complete (dpDayComplete) and has an spx_open: they take the
+ * rebuilt value as it is. A date with no prints, short bars or no spx_open is
+ * listed in `dpKept`; a failed read, of either kind, lists it in
+ * `dpReadFailed` and makes the run `partial`.
  *
  * Feature engineering is split into focused modules:
  *   build-features-flow.ts   - flow checkpoint NCP/NPP + agreement
@@ -67,6 +68,7 @@ import {
   type NopeTickRow,
 } from '../_lib/build-features-nope.js';
 import {
+  DP_10CT_COLUMNS,
   DP_COLUMNS,
   upsertFeatures,
   computeCompleteness,
@@ -429,16 +431,21 @@ function snapshotFeatures(s: SnapshotRow | undefined): FeatureRow {
 // Build features for a single date
 
 /**
- * What the write does with a date's dark-pool columns (`dp_*`):
- * - `overwrite`: the dark-pool read worked and the day is complete
- *   (`dpDayComplete`), so the columns take the rebuilt value as it is, NULL
+ * What the write does with a date's dark-pool columns (`dp_*` and
+ * `dp_*_10ct`):
+ * - `overwrite`: both dark-pool reads worked and the day is complete
+ *   (`dpDayComplete`), so the 14 columns take the rebuilt value as it is, NULL
  *   included;
- * - `keep`: the read worked but the day has no prints or short bars, or the
+ * - `keep`: the reads worked but the day has no prints or short bars, or the
  *   date has no `spx_open`. A data state, not a failure: the columns keep
  *   their stored value (the COALESCE every column has), and the date is listed
  *   in `dpKept`;
- * - `read-failed`: the dark-pool read, or the check of the day, failed. The
- *   columns keep their stored value too, and the run is `partial`.
+ * - `read-failed`: a dark-pool read (either one), or the check of the day,
+ *   failed. Nothing is overwritten and the run is `partial`. One failed read
+ *   overwrites none of the 14: no column takes a NULL over its stored value,
+ *   not even those of the read that worked. A rebuilt value that is not NULL
+ *   still lands through the COALESCE every column has, the day's and the
+ *   morning's alike.
  */
 type DarkPoolWrite = 'overwrite' | 'keep' | 'read-failed';
 
@@ -742,7 +749,8 @@ const wrappedCron = withCronInstrumentation(
         const { features, noPick, dp, morningReadOk } =
           await buildFeaturesForDate(dateStr);
         await upsertFeatures(features, {
-          overwrite: dp === 'overwrite' ? DP_COLUMNS : [],
+          overwrite:
+            dp === 'overwrite' ? [...DP_COLUMNS, ...DP_10CT_COLUMNS] : [],
         });
         featuresBuilt++;
         latestCompleteness = features.feature_completeness as

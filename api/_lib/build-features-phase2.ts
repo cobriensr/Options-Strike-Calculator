@@ -21,7 +21,10 @@ import {
   type FeatureRow,
 } from './build-features-types.js';
 import { neonDateStr } from './db-date.js';
-import { getDarkPoolLevels } from './dark-pool-query.js';
+import {
+  getDarkPoolLevels,
+  type DarkPoolLevelsResult,
+} from './dark-pool-query.js';
 import { nextEventGap, summarizeDayEvents } from './economic-event-features.js';
 import { fetchMaxPain } from './max-pain.js';
 import { uwFetch } from './api-helpers.js';
@@ -513,17 +516,87 @@ export async function addMaxPainFeatures(
 }
 
 /**
+ * The seven dark-pool features of one read of the SPX levels, every name ending
+ * in `suffix`: `''` for the day's own, `'_10ct'` for the levels as of 10:00 CT.
+ * Pure, and the same arithmetic for both, so the daily build and the history
+ * repair cannot diverge.
+ *
+ * - dp_total_premium: the premium of all levels; dp_cluster_count: how many;
+ * - dp_top_cluster_dist: the top level (the first) less `spxOpen`;
+ * - dp_support_premium / dp_resistance_premium: the premium of the levels at or
+ *   below `spxOpen`, and of those above it; dp_support_resistance_ratio: the
+ *   first over the second, null with no resistance;
+ * - dp_concentration: the top level's premium over the total, null at a total
+ *   of 0.
+ *
+ * With no levels nothing is set, and with no `spxOpen` the four that are
+ * measured from it (distance, support, resistance, ratio) are left out.
+ *
+ * Raw: the ratio and the concentration are not rounded or fitted. The caller
+ * rounds the day's, as it always has, and fits the others to their columns
+ * (`setFitted`), which is also where an out-of-range ratio is logged.
+ */
+export function darkPoolFeaturesFromLevels(
+  result: DarkPoolLevelsResult,
+  spxOpen: number | null,
+  suffix: '' | '_10ct',
+): FeatureRow {
+  const { levels } = result;
+  const features: FeatureRow = {};
+  if (levels.length === 0) return features;
+
+  const totalPremium = levels.reduce((s, l) => s + l.totalPremium, 0);
+  const topLevel = levels[0]!;
+
+  features[`dp_total_premium${suffix}`] = totalPremium;
+  features[`dp_cluster_count${suffix}`] = levels.length;
+
+  if (spxOpen != null) {
+    features[`dp_top_cluster_dist${suffix}`] = topLevel.level - spxOpen;
+
+    // Support = premium at levels AT or BELOW SPX; resistance = above
+    let support = 0;
+    let resistance = 0;
+    for (const l of levels) {
+      if (l.level <= spxOpen) {
+        support += l.totalPremium;
+      } else {
+        resistance += l.totalPremium;
+      }
+    }
+    features[`dp_support_premium${suffix}`] = support;
+    features[`dp_resistance_premium${suffix}`] = resistance;
+    features[`dp_support_resistance_ratio${suffix}`] =
+      resistance > 0 ? support / resistance : null;
+  }
+
+  // Concentration: how much of total premium is at the single top level
+  features[`dp_concentration${suffix}`] =
+    totalPremium > 0 ? topLevel.totalPremium / totalPremium : null;
+  return features;
+}
+
+/**
  * Dark pool features for daily SPX clusters: total premium, cluster
  * count, top-cluster distance, support/resistance premium split
  * (around spx_open), and concentration of premium at the single top
- * level. Reads via the shared dark-pool-query helper, which aggregates
- * the uw-stream daemon's dark_pool_prints. Errors are logged but never
- * propagated.
+ * level (`darkPoolFeaturesFromLevels`). Reads via the shared dark-pool-query
+ * helper, which aggregates the uw-stream daemon's dark_pool_prints. Errors are
+ * logged but never propagated.
  *
- * Returns whether the read went through: false when an error was caught (the
- * dp_* features are then left as they were, which says nothing about the day),
- * true otherwise, a read with no rows included. The cron overwrites the stored
- * dp_* columns only after a true.
+ * Two reads, each on its own: the day's levels (`dp_*`) and the levels of the
+ * prints executed by 10:00 CT (`dp_*_10ct`, `asOfTimeCT: '10:00'`), the second
+ * fitted to its columns with `setFitted`.
+ *
+ * Returns:
+ * - `dpReadOk`: false when either read caught an error. The dp_* features of a
+ *   failed read are then left as they were, which says nothing about the day,
+ *   and the cron overwrites no stored dp_* or dp_*_10ct column. True otherwise,
+ *   a read with no rows included.
+ * - `morningReadOk`: false when the read as of 10:00 CT caught an error: Sentry
+ *   has it with the group's fingerprint, the seven dp_*_10ct features are left
+ *   unset, and the cron reports the date `partial`. (A failed day read is
+ *   `dpReadOk` only, which makes the date `partial` as well.)
  *
  * The `sql` parameter is preserved for signature compatibility with
  * the caller's transaction context, but unused — the helper opens its
@@ -535,59 +608,65 @@ export async function addDarkPoolFeatures(
   _sql: Sql,
   dateStr: string,
   features: FeatureRow,
-): Promise<boolean> {
+): Promise<{ dpReadOk: boolean; morningReadOk: boolean }> {
+  const spxOpen = (features.spx_open as number | undefined) ?? null;
+
+  let dayReadOk = true;
   try {
     const result = await getDarkPoolLevels({ date: dateStr, symbol: 'SPX' });
-    const levels = result.levels;
-
-    if (levels.length > 0) {
-      const totalPremium = levels.reduce((s, l) => s + l.totalPremium, 0);
-
-      features.dp_total_premium = totalPremium;
-      features.dp_cluster_count = levels.length;
-
-      const spxPrice = (features.spx_open as number | undefined) ?? null;
-      const topLevel = levels[0]!;
-
-      if (spxPrice != null) {
-        features.dp_top_cluster_dist = topLevel.level - spxPrice;
-
-        // Support = premium at levels AT or BELOW SPX; resistance = above
-        let support = 0;
-        let resistance = 0;
-        for (const l of levels) {
-          if (l.level <= spxPrice) {
-            support += l.totalPremium;
-          } else {
-            resistance += l.totalPremium;
-          }
-        }
-        features.dp_support_premium = support;
-        features.dp_resistance_premium = resistance;
-        features.dp_support_resistance_ratio =
-          resistance > 0 ? roundToNumeric84(support / resistance) : null;
-      }
-
-      // Concentration: how much of total premium is at the single top level
-      features.dp_concentration =
-        totalPremium > 0
-          ? Math.round((topLevel.totalPremium / totalPremium) * 10000) / 10000
-          : null;
+    const day = darkPoolFeaturesFromLevels(result, spxOpen, '');
+    // The day's ratio and concentration keep the rounding they have always had.
+    if (typeof day.dp_support_resistance_ratio === 'number') {
+      day.dp_support_resistance_ratio = roundToNumeric84(
+        day.dp_support_resistance_ratio,
+      );
     }
-    return true;
+    if (typeof day.dp_concentration === 'number') {
+      day.dp_concentration = Math.round(day.dp_concentration * 10000) / 10000;
+    }
+    Object.assign(features, day);
   } catch (error_) {
     logger.warn(
       { err: error_, date: dateStr },
       'Dark pool feature extraction failed',
     );
     Sentry.captureException(error_);
-    return false;
+    dayReadOk = false;
   }
+
+  let morningReadOk = true;
+  try {
+    const result = await getDarkPoolLevels({
+      date: dateStr,
+      symbol: 'SPX',
+      asOfTimeCT: '10:00',
+    });
+    const morning = darkPoolFeaturesFromLevels(result, spxOpen, '_10ct');
+    for (const [column, value] of Object.entries(morning)) {
+      setFitted(
+        features,
+        column,
+        typeof value === 'number' ? value : null,
+        dateStr,
+      );
+    }
+  } catch (error_) {
+    reportFailedMorningRead(
+      'dark_pool',
+      error_,
+      dateStr,
+      'build-features: dark-pool read as of 10:00 CT failed, the dp_*_10ct columns are left unset',
+    );
+    morningReadOk = false;
+  }
+
+  return { dpReadOk: dayReadOk && morningReadOk, morningReadOk };
 }
 
 /**
  * Whether `dateStr` has all the data the dark-pool levels read stands on, so a
- * rebuild may overwrite its stored dp_* columns, NULLs included. All three:
+ * rebuild may overwrite its stored dp_* and dp_*_10ct columns, NULLs included.
+ * All three:
  * 1. at least one `dark_pool_prints` row with `symbol = 'SPY'` (the levels
  *    query reads SPY and scales it to SPX) executed in the regular session,
  *    09:30 ET <= `executed_at` < the close (13:00 ET on a half day). The
@@ -1179,16 +1258,17 @@ export async function addVolSurfaceFeatures(
 /** What `engineerPhase2Features` returns besides the features it fills in. */
 export interface Phase2Result {
   /**
-   * True when the dark-pool read resolved with no caught error (no rows is
-   * still true). It sits here and not in `features` because a FeatureRow key
-   * would count in `computeCompleteness`.
+   * True when both dark-pool reads (the day's and the day as of 10:00 CT)
+   * resolved with no caught error (no rows is still true). It sits here and not
+   * in `features` because a FeatureRow key would count in
+   * `computeCompleteness`.
    */
   dpReadOk: boolean;
   /**
    * False when a read of a 10:00 CT feature group of this phase failed (the
-   * realized-vol settlements, the previous day's `vol_realized` row): its
-   * columns are left unset and the cron reports the date `partial`. Here for
-   * the same reason as `dpReadOk`.
+   * realized-vol settlements, the dark-pool read as of 10:00 CT, the previous
+   * day's `vol_realized` row): its columns are left unset and the cron reports
+   * the date `partial`. Here for the same reason as `dpReadOk`.
    */
   morningReadOk: boolean;
 }
@@ -1214,13 +1294,16 @@ export async function engineerPhase2Features(
   await addVvixPercentileFeatures(sql, dateStr, features);
   await addEventFeatures(sql, dateStr, features);
   await addMaxPainFeatures(dateStr, features);
-  const dpReadOk = await addDarkPoolFeatures(sql, dateStr, features);
+  const darkPool = await addDarkPoolFeatures(sql, dateStr, features);
   await addOptionsVolumeFeatures(dateStr, features);
   await addOiChangeFeatures(sql, dateStr, features);
   const volSurface = await addVolSurfaceFeatures(sql, dateStr, features);
   return {
-    dpReadOk,
-    morningReadOk: realizedVol.morningReadOk && volSurface.morningReadOk,
+    dpReadOk: darkPool.dpReadOk,
+    morningReadOk:
+      realizedVol.morningReadOk &&
+      darkPool.morningReadOk &&
+      volSurface.morningReadOk,
   };
 }
 

@@ -48,6 +48,7 @@ import {
   addOiChangeFeatures,
   addOptionsVolumeFeatures,
   addVolSurfaceFeatures,
+  darkPoolFeaturesFromLevels,
   optionsVolumeFeaturesFromRow,
   dpDayComplete,
   prevDayIvRank10ct,
@@ -63,6 +64,7 @@ import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
 import { fitDecimal } from '../_lib/build-features-types.js';
 import type { FeatureRow } from '../_lib/build-features-types.js';
+import type { DarkPoolLevel } from '../_lib/dark-pool-query.js';
 
 // ── Helpers ───────────────────────────────────────────────
 
@@ -686,6 +688,7 @@ describe('engineerPhase2Features', () => {
       mockSql.mockResolvedValueOnce([]); // eventRows
       mockSql.mockResolvedValueOnce([]); // nextEventRow
       mockSql.mockResolvedValueOnce([]); // dpRows
+      mockSql.mockResolvedValueOnce([]); // dpRows as of 10:00 CT
       mockSql.mockResolvedValueOnce([]); // oicRows
       mockSql.mockResolvedValueOnce([]); // tsRows
       mockSql.mockResolvedValueOnce([]); // ivMonRow
@@ -695,9 +698,10 @@ describe('engineerPhase2Features', () => {
       await engineerPhase2Features(mockSql as never, DATE_STR, features);
 
       expect(features.vvix_percentile).toBeUndefined();
-      // 10 SQL calls: prevDay, settlements, eventRows, nextEvent, dpRows,
-      // oicRows, tsRows, ivMonRow, rvRow, previous vol_realized (no vvix query)
-      expect(mockSql).toHaveBeenCalledTimes(10);
+      // 11 SQL calls: prevDay, settlements, eventRows, nextEvent, dpRows,
+      // dpRows as of 10:00 CT, oicRows, tsRows, ivMonRow, rvRow, previous
+      // vol_realized (no vvix query)
+      expect(mockSql).toHaveBeenCalledTimes(11);
     });
 
     it('computes percentile = 1.0 when vvix is highest', async () => {
@@ -1337,6 +1341,21 @@ describe('engineerPhase2Features', () => {
       expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledWith(failure);
     });
 
+    it('reports dpReadOk and morningReadOk false when only the read as of 10:00 CT rejects', async () => {
+      const features = makeFeatures({ spx_open: 5800 });
+      const failure = new Error('connection lost');
+      for (let i = 0; i < 4; i++) mockSql.mockResolvedValueOnce([]);
+      mockSql.mockResolvedValueOnce([makeDpRow()]); // dpRows
+      mockSql.mockRejectedValueOnce(failure); // dpRows as of 10:00 CT fails
+
+      await expect(
+        engineerPhase2Features(mockSql as never, DATE_STR, features),
+      ).resolves.toEqual({ dpReadOk: false, morningReadOk: false });
+      // The day's own values are there, the morning ones are not.
+      expect(features.dp_cluster_count).toBe(1);
+      expect(features.dp_cluster_count_10ct).toBeUndefined();
+    });
+
     it('completeness is unchanged by the signal', async () => {
       // The signal comes back beside the features, never inside them: a key
       // in `features` would count in computeCompleteness. The three reads
@@ -1394,13 +1413,14 @@ describe('engineerPhase2Features', () => {
       avg_30_day_put_volume: '180000',
     };
 
-    /** Set up all preceding SQL mocks (prevDay, settlements, events, nextEvent, dpRows). */
+    /** Set up all preceding SQL mocks (prevDay, settlements, events, nextEvent, dpRows twice). */
     function prefillSqlMocks() {
       mockSql.mockResolvedValueOnce([]); // prevDayRows
       mockSql.mockResolvedValueOnce([]); // settlements
       mockSql.mockResolvedValueOnce([]); // eventRows
       mockSql.mockResolvedValueOnce([]); // nextEventRow
       mockSql.mockResolvedValueOnce([]); // dpRows
+      mockSql.mockResolvedValueOnce([]); // dpRows as of 10:00 CT
     }
 
     /**
@@ -1661,7 +1681,7 @@ describe('engineerPhase2Features', () => {
   describe('OI change features', () => {
     /**
      * Set up all preceding SQL mocks (prevDay, settlements, events,
-     * nextEvent, dpRows) so the OI change section runs next.
+     * nextEvent, dpRows twice) so the OI change section runs next.
      * No UW_API_KEY → skips max pain & options volume fetches.
      */
     function prefillForOic() {
@@ -1671,6 +1691,7 @@ describe('engineerPhase2Features', () => {
       mockSql.mockResolvedValueOnce([]); // eventRows
       mockSql.mockResolvedValueOnce([]); // nextEventRow
       mockSql.mockResolvedValueOnce([]); // dpRows
+      mockSql.mockResolvedValueOnce([]); // dpRows as of 10:00 CT
     }
 
     /** Suffix SQL mocks for vol surface (tsRows, ivMonRow, rvRow). */
@@ -1905,6 +1926,7 @@ describe('engineerPhase2Features', () => {
       mockSql.mockResolvedValueOnce([]); // eventRows
       mockSql.mockResolvedValueOnce([]); // nextEventRow
       mockSql.mockResolvedValueOnce([]); // dpRows
+      mockSql.mockResolvedValueOnce([]); // dpRows as of 10:00 CT
       mockSql.mockResolvedValueOnce([]); // oicRows
     }
 
@@ -3025,6 +3047,296 @@ describe('addDarkPoolFeatures (isolated)', () => {
     const features: FeatureRow = { spx_open: 5800 };
     await addDarkPoolFeatures(mockSql as never, DATE_STR, features);
     expect(features.dp_total_premium).toBeUndefined();
+  });
+});
+
+/** A level as getDarkPoolLevels returns it. */
+function darkPoolLevel(price: number, totalPremium: number): DarkPoolLevel {
+  return {
+    level: price,
+    totalPremium,
+    tradeCount: 1,
+    totalShares: 1,
+    latestTime: '2026-03-24T15:00:00.000Z',
+    updatedAt: null,
+  };
+}
+
+describe('darkPoolFeaturesFromLevels (pure)', () => {
+  const result = (levels: DarkPoolLevel[]) => ({ levels, lastUpdated: null });
+  // Top level first, as the read orders them. Support (<= 5800): 1m + 600k.
+  // Resistance (> 5800): 400k.
+  const LEVELS = [
+    darkPoolLevel(5800, 1_000_000),
+    darkPoolLevel(5790, 600_000),
+    darkPoolLevel(5810, 400_000),
+  ];
+
+  it('gives the seven values, a level at the open counting as support', () => {
+    expect(darkPoolFeaturesFromLevels(result(LEVELS), 5800, '')).toEqual({
+      dp_total_premium: 2_000_000,
+      dp_cluster_count: 3,
+      dp_top_cluster_dist: 0,
+      dp_support_premium: 1_600_000,
+      dp_resistance_premium: 400_000,
+      dp_support_resistance_ratio: 4,
+      dp_concentration: 0.5,
+    });
+  });
+
+  it('gives the same values with _10ct on every name', () => {
+    expect(darkPoolFeaturesFromLevels(result(LEVELS), 5800, '_10ct')).toEqual({
+      dp_total_premium_10ct: 2_000_000,
+      dp_cluster_count_10ct: 3,
+      dp_top_cluster_dist_10ct: 0,
+      dp_support_premium_10ct: 1_600_000,
+      dp_resistance_premium_10ct: 400_000,
+      dp_support_resistance_ratio_10ct: 4,
+      dp_concentration_10ct: 0.5,
+    });
+  });
+
+  it('measures the top level from the open', () => {
+    const features = darkPoolFeaturesFromLevels(result(LEVELS), 5795, '');
+    expect(features.dp_top_cluster_dist).toBe(5);
+    // 5790 is at or below 5795; 5800 and 5810 are above it.
+    expect(features.dp_support_premium).toBe(600_000);
+    expect(features.dp_resistance_premium).toBe(1_400_000);
+  });
+
+  it('sets only the total, the count and the concentration without an open', () => {
+    expect(darkPoolFeaturesFromLevels(result(LEVELS), null, '_10ct')).toEqual({
+      dp_total_premium_10ct: 2_000_000,
+      dp_cluster_count_10ct: 3,
+      dp_concentration_10ct: 0.5,
+    });
+  });
+
+  it('sets nothing for no levels', () => {
+    expect(darkPoolFeaturesFromLevels(result([]), 5800, '_10ct')).toEqual({});
+  });
+
+  it('has a null ratio when nothing is above the open', () => {
+    const features = darkPoolFeaturesFromLevels(
+      result([darkPoolLevel(5800, 1_000_000)]),
+      5805,
+      '_10ct',
+    );
+    expect(features.dp_support_resistance_ratio_10ct).toBeNull();
+    expect(features.dp_resistance_premium_10ct).toBe(0);
+  });
+
+  it('has a null concentration when the premium is 0', () => {
+    const features = darkPoolFeaturesFromLevels(
+      result([darkPoolLevel(5800, 0)]),
+      5800,
+      '_10ct',
+    );
+    expect(features.dp_concentration_10ct).toBeNull();
+  });
+
+  it('returns raw values: the ratio and the concentration are not rounded or fitted', () => {
+    // The top level, the first, is the one with 2m of premium.
+    const features = darkPoolFeaturesFromLevels(
+      result([darkPoolLevel(5810, 2_000_000), darkPoolLevel(5800, 1_000_000)]),
+      5800,
+      '_10ct',
+    );
+    // 1m / 2m = 0.5, and the top level (2m) over the total (3m).
+    expect(features.dp_support_resistance_ratio_10ct).toBe(0.5);
+    expect(features.dp_concentration_10ct).toBe(2_000_000 / 3_000_000);
+    // A ratio past (8,4) comes back as it is: the caller fits and logs it.
+    const wide = darkPoolFeaturesFromLevels(
+      result([
+        darkPoolLevel(5800, 5_000_000_000),
+        darkPoolLevel(5810, 100_000),
+      ]),
+      5800,
+      '_10ct',
+    );
+    expect(wide.dp_support_resistance_ratio_10ct).toBe(50_000);
+  });
+});
+
+describe('addDarkPoolFeatures: the levels as of 10:00 CT (isolated)', () => {
+  const DATE_STR = '2026-03-24';
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSql.mockResolvedValue([]);
+    process.env.DATABASE_URL = 'postgresql://test/test';
+  });
+
+  /** A row of the levels query, as Neon returns it. */
+  const row = (level: number, totalPremium: number) => ({
+    level,
+    total_premium: String(totalPremium),
+    trade_count: 1,
+    total_shares: 1,
+  });
+
+  // The day's levels, and the levels as of 10:00 CT: different values in every
+  // field, so a value on the wrong key cannot match.
+  const END_OF_DAY = [row(5800, 1_000_000), row(5810, 500_000)];
+  const MORNING = [row(5795, 300_000), row(5805, 100_000)];
+
+  it('reads the day, then the day as of 10:00 CT', async () => {
+    mockSql.mockResolvedValueOnce(END_OF_DAY);
+    mockSql.mockResolvedValueOnce(MORNING);
+
+    await addDarkPoolFeatures(mockSql as never, DATE_STR, { spx_open: 5800 });
+
+    expect(mockSql).toHaveBeenCalledTimes(2);
+    const text = (call: unknown[]) =>
+      (call[0] as TemplateStringsArray).join(' ');
+    // The first read has no time bound: getDarkPoolLevels without asOfTimeCT.
+    expect(text(mockSql.mock.calls[0]!)).not.toContain('executed_at <=');
+    expect(mockSql.mock.calls[0]!.slice(1)).not.toContain(
+      '2026-03-24 10:00:00',
+    );
+    // The second is cut at 10:00 CT: asOfTimeCT '10:00' binds '<date> 10:00:00'.
+    expect(text(mockSql.mock.calls[1]!)).toContain('executed_at <=');
+    expect(mockSql.mock.calls[1]!.slice(1)).toContain('2026-03-24 10:00:00');
+  });
+
+  it('feeds the end-of-day levels to the plain keys and the morning levels only to the _10ct keys', async () => {
+    mockSql.mockResolvedValueOnce(END_OF_DAY);
+    mockSql.mockResolvedValueOnce(MORNING);
+
+    const features: FeatureRow = { spx_open: 5800 };
+    await addDarkPoolFeatures(mockSql as never, DATE_STR, features);
+
+    expect(features).toMatchObject({
+      dp_total_premium: 1_500_000,
+      dp_cluster_count: 2,
+      dp_top_cluster_dist: 0,
+      dp_support_premium: 1_000_000,
+      dp_resistance_premium: 500_000,
+      dp_support_resistance_ratio: 2,
+      dp_concentration: 0.6667,
+      // Top level 5795 (300k of 400k) against the open at 5800: 5 below it.
+      dp_total_premium_10ct: 400_000,
+      dp_cluster_count_10ct: 2,
+      dp_top_cluster_dist_10ct: -5,
+      dp_support_premium_10ct: 300_000,
+      dp_resistance_premium_10ct: 100_000,
+      dp_support_resistance_ratio_10ct: 3,
+      dp_concentration_10ct: 0.75,
+    });
+  });
+
+  it('keeps the end-of-day keys as they were: concentration to 4 decimals, the open unrounded', async () => {
+    mockSql.mockResolvedValueOnce(END_OF_DAY);
+    mockSql.mockResolvedValueOnce(MORNING);
+
+    const features: FeatureRow = { spx_open: 5800.123 };
+    await addDarkPoolFeatures(mockSql as never, DATE_STR, features);
+
+    // 5800 - 5800.123 as the subtraction gives it (the old code did not fit it).
+    expect(features.dp_top_cluster_dist).toBe(5800 - 5800.123);
+    expect(features.dp_concentration).toBe(0.6667);
+    // The _10ct distance is fitted to its (10,2) column: 5795 - 5800.123 =
+    // -5.123, kept to 2 decimals.
+    expect(features.dp_top_cluster_dist_10ct).toBe(-5.12);
+  });
+
+  it('is null for a ratio past (8,4), logs it, and still sets the other _10ct values', async () => {
+    mockSql.mockResolvedValueOnce(END_OF_DAY);
+    // Support 5e9 at or below the open, resistance 1e5 above it: 50,000.
+    mockSql.mockResolvedValueOnce([
+      row(5800, 5_000_000_000),
+      row(5810, 100_000),
+    ]);
+
+    const features: FeatureRow = { spx_open: 5800 };
+    await expect(
+      addDarkPoolFeatures(mockSql as never, DATE_STR, features),
+    ).resolves.toEqual({ dpReadOk: true, morningReadOk: true });
+
+    expect(features.dp_support_resistance_ratio_10ct).toBeNull();
+    expect(features.dp_total_premium_10ct).toBe(5_000_100_000);
+    expect(features.dp_support_premium_10ct).toBe(5_000_000_000);
+    expect(features.dp_resistance_premium_10ct).toBe(100_000);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        date: DATE_STR,
+        column: 'dp_support_resistance_ratio_10ct',
+      }),
+      'feature value does not fit its column',
+    );
+  });
+
+  it('reports both flags true when both reads work', async () => {
+    mockSql.mockResolvedValueOnce(END_OF_DAY);
+    mockSql.mockResolvedValueOnce(MORNING);
+
+    await expect(
+      addDarkPoolFeatures(mockSql as never, DATE_STR, { spx_open: 5800 }),
+    ).resolves.toEqual({ dpReadOk: true, morningReadOk: true });
+  });
+
+  it('reports both flags true, and sets nothing, when both reads return no rows', async () => {
+    const features: FeatureRow = { spx_open: 5800 };
+
+    await expect(
+      addDarkPoolFeatures(mockSql as never, DATE_STR, features),
+    ).resolves.toEqual({ dpReadOk: true, morningReadOk: true });
+
+    expect(features).toEqual({ spx_open: 5800 });
+  });
+
+  it('morning read throws, end-of-day read succeeds: dpReadOk false, morningReadOk false, no _10ct key set', async () => {
+    const failure = new Error('connection terminated');
+    mockSql.mockResolvedValueOnce(END_OF_DAY);
+    mockSql.mockRejectedValueOnce(failure);
+
+    const features: FeatureRow = { spx_open: 5800 };
+    await expect(
+      addDarkPoolFeatures(mockSql as never, DATE_STR, features),
+    ).resolves.toEqual({ dpReadOk: false, morningReadOk: false });
+
+    // The end-of-day values are there: its read worked.
+    expect(features.dp_total_premium).toBe(1_500_000);
+    // None of the seven morning ones: unset, not null.
+    for (const key of Object.keys(features)) {
+      expect(key.endsWith('_10ct'), key).toBe(false);
+    }
+    expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledWith(failure, {
+      tags: { feature_group: 'dark_pool' },
+      fingerprint: ['build-features-10ct-read', 'dark_pool'],
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: failure, date: DATE_STR }),
+      expect.stringContaining('dp_*_10ct'),
+    );
+  });
+
+  it('end-of-day read throws, morning read succeeds: dpReadOk false, morningReadOk true, the _10ct keys set', async () => {
+    const failure = new Error('connection terminated');
+    mockSql.mockRejectedValueOnce(failure);
+    mockSql.mockResolvedValueOnce(MORNING);
+
+    const features: FeatureRow = { spx_open: 5800 };
+    await expect(
+      addDarkPoolFeatures(mockSql as never, DATE_STR, features),
+    ).resolves.toEqual({ dpReadOk: false, morningReadOk: true });
+
+    expect(features.dp_total_premium).toBeUndefined();
+    expect(features.dp_total_premium_10ct).toBe(400_000);
+    // The end-of-day read keeps its own, plain, report.
+    expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledWith(failure);
+  });
+
+  it('both reads throw: dpReadOk false, morningReadOk false, each reported', async () => {
+    mockSql.mockRejectedValueOnce(new Error('first'));
+    mockSql.mockRejectedValueOnce(new Error('second'));
+
+    await expect(
+      addDarkPoolFeatures(mockSql as never, DATE_STR, { spx_open: 5800 }),
+    ).resolves.toEqual({ dpReadOk: false, morningReadOk: false });
+    expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -4497,5 +4809,137 @@ describe('dpDayComplete (real SQL, pglite)', () => {
     await expect(dpDayComplete(sql as never, EDT_DAY.date)).rejects.toThrow(
       'connection lost',
     );
+  });
+});
+
+describe('addDarkPoolFeatures as of 10:00 CT (real SQL, pglite)', () => {
+  let pg: PGlite;
+
+  // #52 creates spx_candles_1m, #54 adds the column #112's compat view reads,
+  // and #112 renames it to index_candles_1m and adds `symbol`. #94 is
+  // etf_candles_1m and #116 is dark_pool_prints.
+  const MIGRATIONS = [52, 54, 112, 94, 116];
+
+  beforeAll(async () => {
+    pg = await PGlite.create();
+    for (const id of MIGRATIONS) await applyMigration(pg, id);
+  }, 60_000);
+
+  afterAll(async () => {
+    await pg.close();
+  });
+
+  beforeEach(async () => {
+    vi.resetAllMocks();
+    process.env.DATABASE_URL = 'postgresql://test/test';
+    // getDarkPoolLevels reads through getDb(), the mocked neon client: hand
+    // it pglite, so its SQL, the time cut included, is the real thing.
+    const client = neonOverPglite(pg);
+    mockSql.mockImplementation(
+      (strings: TemplateStringsArray, ...p: unknown[]) => client(strings, ...p),
+    );
+    await pg.query(
+      'TRUNCATE index_candles_1m, etf_candles_1m, dark_pool_prints RESTART IDENTITY',
+    );
+  });
+
+  /**
+   * One minute of both candles, SPY at 580 and SPX at 5800: a print at 580
+   * lands on level 5800, and one at 581 on level 5810.
+   */
+  async function candlesAt(date: string, minuteIso: string): Promise<void> {
+    await pg.query(
+      `INSERT INTO index_candles_1m
+         (symbol, date, timestamp, open, high, low, close, volume, market_time)
+       VALUES ('SPX', $1::date, $2::timestamptz, 5800, 5800, 5800, 5800, 1, 'r')`,
+      [date, minuteIso],
+    );
+    await pg.query(
+      `INSERT INTO etf_candles_1m
+         (ticker, timestamp, open, high, low, close, volume)
+       VALUES ('SPY', $1::timestamptz, 580, 580, 580, 580, 1)`,
+      [minuteIso],
+    );
+  }
+
+  async function print(
+    date: string,
+    executedAt: string,
+    price: number,
+    premium: number,
+  ): Promise<void> {
+    await pg.query(
+      `INSERT INTO dark_pool_prints
+         (date, symbol, executed_at, price, size, premium)
+       VALUES ($1::date, 'SPY', $2::timestamptz, $3, 100, $4)`,
+      [date, executedAt, price, premium],
+    );
+  }
+
+  // 10:00 CT is 16:00Z on a CST date and 15:00Z on a CDT date. The 09:59 and
+  // 10:00 CT minutes hold the candles the prints below join to.
+  const DAYS = [
+    {
+      label: 'a CST date',
+      date: '2026-03-06',
+      before: '2026-03-06T15:59:59Z',
+      cut: '2026-03-06T16:00:00Z',
+      after: '2026-03-06T16:00:01Z',
+      minutes: ['2026-03-06T15:59:00Z', '2026-03-06T16:00:00Z'],
+    },
+    {
+      label: 'a CDT date',
+      date: '2026-06-15',
+      before: '2026-06-15T14:59:59Z',
+      cut: '2026-06-15T15:00:00Z',
+      after: '2026-06-15T15:00:01Z',
+      minutes: ['2026-06-15T14:59:00Z', '2026-06-15T15:00:00Z'],
+    },
+  ];
+
+  describe.each(DAYS)('on $label ($date)', (day) => {
+    beforeEach(async () => {
+      for (const minute of day.minutes) await candlesAt(day.date, minute);
+    });
+
+    it('counts only the print at 09:59:59 CT toward dp_total_premium_10ct', async () => {
+      await print(day.date, day.before, 580, 1_000_000);
+      await print(day.date, day.after, 581, 2_000_000);
+
+      const features: FeatureRow = { spx_open: 5805 };
+      await addDarkPoolFeatures(mockSql as never, day.date, features);
+
+      expect(features.dp_total_premium_10ct).toBe(1_000_000);
+      expect(features.dp_cluster_count_10ct).toBe(1);
+      // The print at 5800 is below the open, the one the cut left out is not
+      // in the levels at all.
+      expect(features.dp_support_premium_10ct).toBe(1_000_000);
+      expect(features.dp_resistance_premium_10ct).toBe(0);
+      // The end-of-day read has both.
+      expect(features.dp_total_premium).toBe(3_000_000);
+      expect(features.dp_cluster_count).toBe(2);
+    });
+
+    it('counts a print exactly at 10:00:00 CT', async () => {
+      await print(day.date, day.cut, 580, 700_000);
+      await print(day.date, day.after, 581, 2_000_000);
+
+      const features: FeatureRow = { spx_open: 5805 };
+      await addDarkPoolFeatures(mockSql as never, day.date, features);
+
+      expect(features.dp_total_premium_10ct).toBe(700_000);
+    });
+
+    it('sets no _10ct value when every print comes after 10:00 CT', async () => {
+      await print(day.date, day.after, 581, 2_000_000);
+
+      const features: FeatureRow = { spx_open: 5805 };
+      await expect(
+        addDarkPoolFeatures(mockSql as never, day.date, features),
+      ).resolves.toEqual({ dpReadOk: true, morningReadOk: true });
+
+      expect(features.dp_total_premium_10ct).toBeUndefined();
+      expect(features.dp_total_premium).toBe(2_000_000);
+    });
   });
 });

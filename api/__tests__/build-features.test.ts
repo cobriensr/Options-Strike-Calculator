@@ -71,6 +71,7 @@ import handler, {
 } from '../cron/build-features.js';
 import {
   computeCompleteness,
+  DP_10CT_COLUMNS,
   DP_COLUMNS,
   upsertFeatures,
 } from '../_lib/build-features-upsert.js';
@@ -1823,29 +1824,31 @@ describe('build-features handler', () => {
 
     // Call 13: dark_pool_snapshots
     mockSql.mockResolvedValueOnce([]);
-    // Call 14: oicRows (oi_changes)
+    // Call 14: dark_pool_snapshots as of 10:00 CT
     mockSql.mockResolvedValueOnce([]);
-    // Call 15: tsRows (vol_term_structure)
+    // Call 15: oicRows (oi_changes)
     mockSql.mockResolvedValueOnce([]);
-    // Call 16: ivMonRow (iv_monitor — phase2 vol surface)
+    // Call 16: tsRows (vol_term_structure)
     mockSql.mockResolvedValueOnce([]);
-    // Call 17: rvRow (vol_realized)
+    // Call 17: ivMonRow (iv_monitor — phase2 vol surface)
     mockSql.mockResolvedValueOnce([]);
-    // Call 18: the previous trading day's vol_realized rows (prev_day_iv_rank)
+    // Call 18: rvRow (vol_realized)
     mockSql.mockResolvedValueOnce([]);
-
-    // Call 19: iv_monitor (monitor)
-    mockSql.mockResolvedValueOnce([]);
-    // Call 20: flow_ratio_monitor (monitor)
+    // Call 19: the previous trading day's vol_realized rows (prev_day_iv_rank)
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 21: nope_ticks (NOPE engineer)
+    // Call 20: iv_monitor (monitor)
+    mockSql.mockResolvedValueOnce([]);
+    // Call 21: flow_ratio_monitor (monitor)
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 22: upsertFeatures INSERT
+    // Call 22: nope_ticks (NOPE engineer)
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 23: extractLabelsForDate — analyses (no review found)
+    // Call 23: upsertFeatures INSERT
+    mockSql.mockResolvedValueOnce([]);
+
+    // Call 24: extractLabelsForDate — analyses (no review found)
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -1864,10 +1867,11 @@ describe('build-features handler', () => {
       errors: 0,
     });
 
-    // 1 preamble + 1 distinct dates + 6 buildFeatures + 11 phase2 (with vvix,
-    // incl. oicRows/tsRows/ivMonRow/rvRow and the previous vol_realized rows)
-    // + 2 monitor + 1 nope + 1 upsert + 1 labels = 24
-    expect(mockSql).toHaveBeenCalledTimes(24);
+    // 1 preamble + 1 distinct dates + 6 buildFeatures + 12 phase2 (with vvix,
+    // incl. the two dark-pool reads, oicRows/tsRows/ivMonRow/rvRow and the
+    // previous vol_realized rows) + 2 monitor + 1 nope + 1 upsert + 1 labels
+    // = 25
+    expect(mockSql).toHaveBeenCalledTimes(25);
   });
 
   it('extracts labels from review analyses with outcomes', async () => {
@@ -1879,10 +1883,10 @@ describe('build-features handler', () => {
     // Call 1 (handler): SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
 
-    // Calls 2-19 (buildFeaturesForDate): all empty
-    // (7 original + fallback + 5 Phase 2 + 5 phase2 new + 2 monitor;
+    // Calls 2-20 (buildFeaturesForDate): all empty
+    // (7 original + fallback + 5 Phase 2 + 6 phase2 new + 2 monitor;
     //  vvixHistory skipped when vvix is null)
-    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
+    for (let i = 0; i < 20; i++) mockSql.mockResolvedValueOnce([]);
 
     // Call 19: upsertFeatures INSERT
     mockSql.mockResolvedValueOnce([]);
@@ -1952,10 +1956,10 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-19: buildFeaturesForDate queries → empty
-    // (7 original + fallback + 5 Phase 2 + 5 phase2 new + 2 monitor;
+    // Calls 2-20: buildFeaturesForDate queries → empty
+    // (7 original + fallback + 5 Phase 2 + 6 phase2 new + 2 monitor;
     //  vvixHistory skipped when vvix is null)
-    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
+    for (let i = 0; i < 20; i++) mockSql.mockResolvedValueOnce([]);
     // Call 19: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
@@ -2008,8 +2012,8 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-19: buildFeaturesForDate queries → empty
-    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
+    // Calls 2-20: buildFeaturesForDate queries → empty
+    for (let i = 0; i < 20; i++) mockSql.mockResolvedValueOnce([]);
     // Call 19: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
@@ -2055,8 +2059,8 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-19: buildFeaturesForDate queries → empty
-    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
+    // Calls 2-20: buildFeaturesForDate queries → empty
+    for (let i = 0; i < 20; i++) mockSql.mockResolvedValueOnce([]);
     // Call 19: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
@@ -2134,25 +2138,27 @@ describe('build-features handler', () => {
     mockSql.mockResolvedValueOnce([]);
     // Call 13: dark_pool_snapshots → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 14: oicRows (oi_changes) → empty
+    // Call 14: dark_pool_snapshots as of 10:00 CT → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 15: tsRows (vol_term_structure) → empty
+    // Call 15: oicRows (oi_changes) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 16: ivMonRow (iv_monitor — phase2 vol surface) → empty
+    // Call 16: tsRows (vol_term_structure) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 17: rvRow (vol_realized) → empty
+    // Call 17: ivMonRow (iv_monitor — phase2 vol surface) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 18: the previous trading day's vol_realized rows → empty
+    // Call 18: rvRow (vol_realized) → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 19: iv_monitor (monitor) → empty
+    // Call 19: the previous trading day's vol_realized rows → empty
     mockSql.mockResolvedValueOnce([]);
-    // Call 20: flow_ratio_monitor (monitor) → empty
+    // Call 20: iv_monitor (monitor) → empty
+    mockSql.mockResolvedValueOnce([]);
+    // Call 21: flow_ratio_monitor (monitor) → empty
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 21: nope_ticks (NOPE engineer) → empty
+    // Call 22: nope_ticks (NOPE engineer) → empty
     mockSql.mockResolvedValueOnce([]);
 
-    // Call 22: upsertFeatures INSERT — capture the features being upserted
+    // Call 23: upsertFeatures INSERT — capture the features being upserted
     let upsertedFeatures: Record<string, unknown> | null = null;
     mockSql.mockImplementationOnce((...args: unknown[]) => {
       // The tagged template literal passes strings as first arg, values as rest
@@ -2165,7 +2171,7 @@ describe('build-features handler', () => {
       return Promise.resolve([]);
     });
 
-    // Call 23: extractLabelsForDate — analyses → empty
+    // Call 24: extractLabelsForDate — analyses → empty
     mockSql.mockResolvedValueOnce([]);
 
     const req = mockRequest({
@@ -2433,11 +2439,11 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-19: buildFeaturesForDate → empty (no vvix → no vvixHistory)
+    // Calls 2-20: buildFeaturesForDate → empty (no vvix → no vvixHistory)
     // snapshots, fallback, flow, spot, greek, strike0dte, strikeAll,
     // prevDay, settlements, events, nextEvent, dpRows,
-    // oicRows, tsRows, ivMonRow, rvRow, prevVolRealized, iv_monitor(mon), flow_ratio(mon)
-    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
+    // dpRows10ct, oicRows, tsRows, ivMonRow, rvRow, prevVolRealized, iv_monitor(mon), flow_ratio(mon)
+    for (let i = 0; i < 20; i++) mockSql.mockResolvedValueOnce([]);
     // Call 20: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
@@ -2498,8 +2504,8 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-20: buildFeaturesForDate → empty (no vvix → no vvixHistory)
-    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
+    // Calls 2-21: buildFeaturesForDate → empty (no vvix → no vvixHistory)
+    for (let i = 0; i < 20; i++) mockSql.mockResolvedValueOnce([]);
     // Call 20: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
@@ -2561,8 +2567,8 @@ describe('build-features handler', () => {
 
     // Call 1: SELECT DISTINCT date
     mockSql.mockResolvedValueOnce([{ date: DATE }]);
-    // Calls 2-20: buildFeaturesForDate → empty (no vvix → no vvixHistory)
-    for (let i = 0; i < 19; i++) mockSql.mockResolvedValueOnce([]);
+    // Calls 2-21: buildFeaturesForDate → empty (no vvix → no vvixHistory)
+    for (let i = 0; i < 20; i++) mockSql.mockResolvedValueOnce([]);
     // Call 20: upsertFeatures
     mockSql.mockResolvedValueOnce([]);
 
@@ -2617,10 +2623,11 @@ describe('build-features handler', () => {
   });
 
   // ── Dark-pool overwrite signal ────────────────────────────
-  // The 7 dp_* columns take the rebuilt value as it is, NULL included, only
-  // when the dark-pool read succeeded and dpDayComplete says the day's prints
-  // and bars are all there. Otherwise they keep their stored value, as every
-  // column does by default. dpDayComplete is mocked here (its SQL is tested in
+  // The 7 dp_* columns and the 7 dp_*_10ct ones take the rebuilt value as it
+  // is, NULL included, only when both dark-pool reads (the day's and the day as
+  // of 10:00 CT) succeeded and dpDayComplete says the day's prints and bars are
+  // all there. Otherwise they keep their stored value, as every column does by
+  // default. dpDayComplete is mocked here (its SQL is tested in
   // build-features-phase2.test.ts), so each test sets its answer.
 
   describe('dark-pool overwrite signal', () => {
@@ -2639,6 +2646,22 @@ describe('build-features handler', () => {
         total_shares: 60000,
       },
     ];
+    // The levels as of 10:00 CT: other values than LEVELS in every field, so a
+    // value read from the wrong query cannot match.
+    const MORNING_LEVELS = [
+      {
+        level: 5795,
+        total_premium: '200000',
+        trade_count: 20,
+        total_shares: 40000,
+      },
+      {
+        level: 5815,
+        total_premium: '100000',
+        trade_count: 10,
+        total_shares: 20000,
+      },
+    ];
 
     afterEach(() => {
       overwriteNames.value = undefined;
@@ -2646,12 +2669,15 @@ describe('build-features handler', () => {
 
     /**
      * Answer the dark-pool read of each date with `read(date)`: levels, or an
-     * Error to reject with. `dates` is the flow_data date list a backfill
-     * reads, `insertFailure` makes the training_features INSERT reject, and
-     * `labelsFailure` makes the label extraction that follows it reject.
-     * There is no snapshot row, so the date's `spx_open` is `dayOpen`, read
-     * from outcomes (5805, between the two LEVELS; null for no open at all).
-     * Every other query resolves to [].
+     * Error to reject with. The read as of 10:00 CT (its SQL has the
+     * `executed_at <=` cut) is answered by `morning(date)`, MORNING_LEVELS by
+     * default, so a test about the day's read does not also fail it.
+     * `dates` is the flow_data date list a backfill reads, `insertFailure`
+     * makes the training_features INSERT reject, and `labelsFailure` makes the
+     * label extraction that follows it reject. There is no snapshot row, so
+     * the date's `spx_open` is `dayOpen`, read from outcomes (5805, between
+     * the two LEVELS; null for no open at all). Every other query resolves to
+     * [].
      */
     function mockRun(
       read: (date: string) => unknown[] | Error,
@@ -2660,11 +2686,13 @@ describe('build-features handler', () => {
         insertFailure,
         labelsFailure,
         dayOpen = '5805',
+        morning = () => MORNING_LEVELS,
       }: {
         dates?: string[];
         insertFailure?: Error;
         labelsFailure?: Error;
         dayOpen?: string | null;
+        morning?: (date: string) => unknown[] | Error;
       } = {},
     ) {
       mockSql.mockImplementation(
@@ -2686,7 +2714,10 @@ describe('build-features handler', () => {
             const date = values.find(
               (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v),
             ) as string;
-            const result = read(date);
+            // The read as of 10:00 CT is the one with the time cut.
+            const result = text.includes('executed_at <=')
+              ? morning(date)
+              : read(date);
             return result instanceof Error
               ? Promise.reject(result)
               : Promise.resolve(result);
@@ -2724,7 +2755,10 @@ describe('build-features handler', () => {
       const res = await buildDate(DATE);
 
       expect(featureUpserts()).toHaveLength(1);
-      expect(overwritten(featureUpserts()[0]!)).toEqual([...DP_COLUMNS]);
+      expect(overwritten(featureUpserts()[0]!)).toEqual([
+        ...DP_COLUMNS,
+        ...DP_10CT_COLUMNS,
+      ]);
       expect(featureUpsertValue('dp_total_premium')).toBe(800000);
       // The open (5805) puts the 5800 level below it: all seven columns hold a
       // value, so the overwrite replaces none of them with NULL.
@@ -2735,6 +2769,15 @@ describe('build-features handler', () => {
         500000 / 300000,
         4,
       );
+      // The seven as of 10:00 CT come from the morning levels (5795 below the
+      // open, 5815 above it), none of them from the day's.
+      expect(featureUpsertValue('dp_total_premium_10ct')).toBe(300000);
+      expect(featureUpsertValue('dp_cluster_count_10ct')).toBe(2);
+      expect(featureUpsertValue('dp_top_cluster_dist_10ct')).toBe(-10);
+      expect(featureUpsertValue('dp_support_premium_10ct')).toBe(200000);
+      expect(featureUpsertValue('dp_resistance_premium_10ct')).toBe(100000);
+      expect(featureUpsertValue('dp_support_resistance_ratio_10ct')).toBe(2);
+      expect(featureUpsertValue('dp_concentration_10ct')).toBe(0.6667);
       // Asked once for the date, over the same client the run reads with.
       expect(mockDpDayComplete).toHaveBeenCalledTimes(1);
       expect(mockDpDayComplete).toHaveBeenCalledWith(mockSql, DATE);
@@ -2841,6 +2884,81 @@ describe('build-features handler', () => {
       expect(mockDpDayComplete).not.toHaveBeenCalled();
     });
 
+    it('keeps all 14 dp columns, reports partial and names the date, when only the read as of 10:00 CT rejects', async () => {
+      const failure = new Error('morning dark pool read failed');
+      mockRun(() => LEVELS, { morning: () => failure });
+      // The day is complete and its own read worked, and still nothing is
+      // overwritten: the stored dp_*_10ct must not turn into the NULL this
+      // read left, and dpReadOk is the AND of both reads.
+      mockDpDayComplete.mockResolvedValue(true);
+
+      const res = await buildDate(DATE);
+
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        featuresBuilt: 1,
+        errors: 0,
+        dpKept: [],
+        dpReadFailed: [DATE],
+        morningReadFailed: [DATE],
+      });
+      expect(featureUpserts()).toHaveLength(1);
+      expect(overwritten(featureUpserts()[0]!)).toEqual([]);
+      // The day's values still go to the statement, for COALESCE to decide;
+      // the seven as of 10:00 CT are unset.
+      expect(featureUpsertValue('dp_total_premium')).toBe(800000);
+      expect(featureUpsertValue('dp_total_premium_10ct') ?? null).toBeNull();
+      expect(mockCaptureException).toHaveBeenCalledTimes(1);
+      expect(mockCaptureException).toHaveBeenCalledWith(
+        failure,
+        expect.objectContaining({
+          fingerprint: ['build-features-10ct-read', 'dark_pool'],
+        }),
+      );
+      // Nothing to check the day against once a read has failed.
+      expect(mockDpDayComplete).not.toHaveBeenCalled();
+    });
+
+    it('keeps all 14 dp columns, and reports partial, when only the day read rejects', async () => {
+      const failure = new Error('dark pool read failed');
+      mockRun(() => failure);
+      mockDpDayComplete.mockResolvedValue(true);
+
+      const res = await buildDate(DATE);
+
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        featuresBuilt: 1,
+        errors: 0,
+        dpReadFailed: [DATE],
+        // The group as of 10:00 CT was read: only the day's read failed.
+        morningReadFailed: [],
+      });
+      expect(overwritten(featureUpserts()[0]!)).toEqual([]);
+      expect(featureUpsertValue('dp_total_premium_10ct')).toBe(300000);
+      expect(mockCaptureException).toHaveBeenCalledTimes(1);
+      expect(mockCaptureException).toHaveBeenCalledWith(failure);
+    });
+
+    it('overwrites the seven as of 10:00 CT with NULL when the day has no print by then', async () => {
+      // Both reads worked and the day is complete: no print by 10:00 CT is a
+      // data state, and the stored values give way to it, as the day's do.
+      mockRun(() => LEVELS, { morning: () => [] });
+      mockDpDayComplete.mockResolvedValue(true);
+
+      const res = await buildDate(DATE);
+
+      expect(overwritten(featureUpserts()[0]!)).toEqual([
+        ...DP_COLUMNS,
+        ...DP_10CT_COLUMNS,
+      ]);
+      expect(featureUpsertValue('dp_total_premium')).toBe(800000);
+      for (const column of DP_10CT_COLUMNS) {
+        expect(featureUpsertValue(column) ?? null, column).toBeNull();
+      }
+      expect(res._json).toMatchObject({ status: 'success', dpReadFailed: [] });
+    });
+
     it('keeps dp and reports partial when the completeness check rejects', async () => {
       const failure = new Error('completeness read failed');
       mockRun(() => LEVELS);
@@ -2914,7 +3032,10 @@ describe('build-features handler', () => {
 
       // The statement that failed was the overwrite one.
       expect(featureUpserts()).toHaveLength(1);
-      expect(overwritten(featureUpserts()[0]!)).toEqual([...DP_COLUMNS]);
+      expect(overwritten(featureUpserts()[0]!)).toEqual([
+        ...DP_COLUMNS,
+        ...DP_10CT_COLUMNS,
+      ]);
       expect(res._status).toBe(200);
       expect(res._json).toMatchObject({
         status: 'error',
@@ -2962,7 +3083,7 @@ describe('build-features handler', () => {
       ]);
       expect(featureUpserts().map((call) => overwritten(call))).toEqual([
         [],
-        [...DP_COLUMNS],
+        [...DP_COLUMNS, ...DP_10CT_COLUMNS],
       ]);
       expect(res._json).toMatchObject({
         status: 'success',
@@ -2992,7 +3113,7 @@ describe('build-features handler', () => {
         dpReadFailed: ['2026-03-24'],
       });
       expect(featureUpserts().map((call) => overwritten(call))).toEqual([
-        [...DP_COLUMNS],
+        [...DP_COLUMNS, ...DP_10CT_COLUMNS],
         [],
       ]);
       // Only the date whose read worked was checked for completeness.
@@ -3004,13 +3125,14 @@ describe('build-features handler', () => {
       // The three outcomes: overwritten, kept and read failed. The signal is
       // not a feature, so none of them moves feature_completeness (rounded to
       // 2 decimals, so too coarse alone to see a stray key), adds a column to
-      // the INSERT, or changes the value bound to a column outside DP_COLUMNS.
+      // the INSERT, or changes the value bound to a column outside DP_COLUMNS
+      // and DP_10CT_COLUMNS.
       const scenarios: Array<[read: unknown[] | Error, complete: boolean]> = [
         [LEVELS, true],
         [LEVELS, false],
         [new Error('dark pool read failed'), true],
       ];
-      const dpColumns = new Set<string>(DP_COLUMNS);
+      const dpColumns = new Set<string>([...DP_COLUMNS, ...DP_10CT_COLUMNS]);
       const runs: Array<{
         completeness: unknown;
         columns: string[];
@@ -3889,6 +4011,73 @@ describe('upsertFeatures: the PCR columns as of 10:00 CT', () => {
   });
 });
 
+describe('upsertFeatures: the dark-pool columns as of 10:00 CT', () => {
+  /** Each dp_*_10ct column, with the end-of-day twin it sits beside. */
+  const TWINS: ReadonlyArray<readonly [string, string]> = DP_10CT_COLUMNS.map(
+    (name) => [name, name.replace(/_10ct$/, '')],
+  );
+
+  /** A row whose 14 values differ from each other. */
+  const row = (): FeatureRow => ({
+    date: '2026-03-24',
+    dp_total_premium: 1500000,
+    dp_cluster_count: 3,
+    dp_top_cluster_dist: -12.5,
+    dp_support_premium: 900000,
+    dp_resistance_premium: 600000,
+    dp_support_resistance_ratio: 1.5,
+    dp_concentration: 0.4,
+    dp_total_premium_10ct: 400000,
+    dp_cluster_count_10ct: 2,
+    dp_top_cluster_dist_10ct: -7.5,
+    dp_support_premium_10ct: 250000,
+    dp_resistance_premium_10ct: 150000,
+    dp_support_resistance_ratio_10ct: 1.6667,
+    dp_concentration_10ct: 0.55,
+  });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSql.mockResolvedValue([]);
+  });
+
+  it('are the seven columns, with the seven end-of-day ones beside them', () => {
+    expect(TWINS.map(([, twin]) => twin)).toEqual([...DP_COLUMNS]);
+    expect(Object.isFrozen(DP_10CT_COLUMNS)).toBe(true);
+  });
+
+  it('binds each value to its own column, and its twin to the twin', async () => {
+    const features = row();
+
+    await upsertFeatures(features);
+
+    for (const [name, twin] of TWINS) {
+      expect(featureUpsertValue(name), name).toBe(features[name]);
+      expect(featureUpsertValue(twin), twin).toBe(features[twin]);
+    }
+  });
+
+  it('keeps the stored value on a conflict, with COALESCE, for each', async () => {
+    await upsertFeatures(row());
+
+    const sql = sqlText(featureUpserts()[0]!);
+    for (const [name] of TWINS) {
+      expect(sql).toContain(
+        `${name} = COALESCE(EXCLUDED.${name}, training_features.${name})`,
+      );
+    }
+  });
+
+  it.each(DP_10CT_COLUMNS)(
+    'does not count %s toward feature_completeness',
+    (name) => {
+      // One filled feature and one key left null: if the key counted, the
+      // fraction would be 1 of 2.
+      expect(computeCompleteness({ vix: 18, [name]: null })).toBe(1);
+    },
+  );
+});
+
 describe('upsertFeatures: the realized-vol and iv_rank columns as of 10:00 CT', () => {
   /** Each new column, with the end-of-day twin it sits beside. */
   const TWINS: ReadonlyArray<readonly [string, string]> = [
@@ -4145,6 +4334,27 @@ describe('upsertFeatures overwrite option', () => {
     expect(
       setLines(text).filter((l) => l.includes('= EXCLUDED.')),
     ).toHaveLength(7);
+  });
+
+  it('DP_10CT_COLUMNS lists the seven dp_*_10ct columns, and both lists overwrite fourteen', async () => {
+    // Table order: migration #214 adds them in the order of their twins.
+    expect(DP_10CT_COLUMNS).toEqual([
+      'dp_total_premium_10ct',
+      'dp_cluster_count_10ct',
+      'dp_top_cluster_dist_10ct',
+      'dp_support_premium_10ct',
+      'dp_resistance_premium_10ct',
+      'dp_support_resistance_ratio_10ct',
+      'dp_concentration_10ct',
+    ]);
+    expect(Object.isFrozen(DP_10CT_COLUMNS)).toBe(true);
+
+    const both = [...DP_COLUMNS, ...DP_10CT_COLUMNS];
+    const text = rendered(await sentStatement({ overwrite: both }));
+    expect(setLines(text)).toEqual(expectedSet(text, both));
+    expect(
+      setLines(text).filter((l) => l.includes('= EXCLUDED.')),
+    ).toHaveLength(14);
   });
 
   it.each([
