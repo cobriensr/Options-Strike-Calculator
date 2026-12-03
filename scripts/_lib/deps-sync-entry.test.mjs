@@ -163,21 +163,26 @@ const linesOf = (text) => text.split(/\r?\n/).filter((line) => line !== '');
 /** What the CLI and the globalSetup print for a result's lines. */
 const prefixed = (prefix, lines) => lines.map((line) => `${prefix}${line}`);
 
+// The CLI writes to stdout, not stderr. The gate is started from Windows
+// PowerShell 5.1, which turns each stderr line of a native command into an
+// error record: it prefixes `node.exe : ` and wraps the line at about 110
+// characters onto continuation lines that carry no `deps-sync:` prefix, so the
+// review summary would drop them. Stdout passes through unwrapped.
 describe('check-deps-sync CLI', () => {
-  it('prints the failing lines on stderr with the prefix, and exits 1', () => {
+  it('prints the failing lines on stdout with the prefix, nothing on stderr, and exits 1', () => {
     const root = ownCheckout(LOCK_B, LOCK_A);
     installCheck(root);
 
     const { status, stdout, stderr } = runCli(root);
 
     expect(status).toBe(1);
-    expect(stdout).toBe('');
+    expect(stderr).toBe('');
     const expected = prefixed(FAIL_PREFIX, checkDepsSync(root).lines);
-    expect(linesOf(stderr)).toEqual(expected);
-    expect(stderr).toContain(
+    expect(linesOf(stdout)).toEqual(expected);
+    expect(stdout).toContain(
       'x: installed 1.0.0, package-lock.json wants 2.0.0',
     );
-    expect(stderr).toContain(`run \`npm ci\` in ${root}`);
+    expect(stdout).toContain(`run \`npm ci\` in ${root}`);
   });
 
   it('is silent and exits 0 when the install matches the lock', () => {
@@ -202,10 +207,11 @@ describe('check-deps-sync CLI', () => {
     mkdirSync(path.join(root, 'node_modules', 'x'), { recursive: true });
     installCheck(root);
 
-    const { status, stderr } = runCli(root);
+    const { status, stdout, stderr } = runCli(root);
 
     expect(status).toBe(1);
-    expect(stderr).toContain(
+    expect(stderr).toBe('');
+    expect(stdout).toContain(
       `${FAIL_PREFIX}${path.join(root, 'node_modules', '.package-lock.json')} is missing. The install is incomplete`,
     );
   });
@@ -215,10 +221,10 @@ describe('check-deps-sync CLI', () => {
     installCheck(stale);
     const inSync = ownCheckout(LOCK_A, LOCK_A);
 
-    const { status, stderr } = runCli(stale, inSync);
+    const { status, stdout } = runCli(stale, inSync);
 
     expect(status).toBe(1);
-    expect(stderr).toContain(`root:  ${stale}`);
+    expect(stdout).toContain(`root:  ${stale}`);
   });
 });
 
