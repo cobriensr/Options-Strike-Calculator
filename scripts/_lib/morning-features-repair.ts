@@ -1,10 +1,13 @@
 /**
- * The planning half of the morning-features history repair (spec:
+ * The morning-features history repair (spec:
  * docs/superpowers/specs/2026-11-26-ml-morning-features-design.md; plan:
- * docs/superpowers/plans/2026-11-27-ml-morning-features.md, Task 6). It lives
- * here so vitest covers it (scripts/_lib/**). Task 7 adds the database side to
- * this file: the reads that fill `RepairSources` and the pin queries, the
- * guarded writes, the backup and the undo.
+ * docs/superpowers/plans/2026-11-27-ml-morning-features.md, Tasks 6 and 7), the
+ * logic of scripts/repair-morning-features.ts. It lives here so vitest covers
+ * it (scripts/_lib/**). The first half plans, from sources it is given
+ * (`planRepair`, `comparePlan`, the report). The second half is the database
+ * side: `readSources` (the reads that fill `RepairSources`, and the pin
+ * queries), `runRepair` (dry run, check and apply), the guarded write, the
+ * backup and `runUndo`.
  *
  * Why. Migration #214 added 23 columns to `training_features` that the daily
  * build now fills with the value known by 10:00 CT (`_10ct`, cut at 10:00 CT)
@@ -50,7 +53,33 @@
  * candles or prints are incomplete too, and lists those days. That is what the
  * daily build's 'keep' path does (it writes non-null values into empty columns
  * through COALESCE), so history ends up as the build would have left it.
+ *
+ * The run. A dry run is the default: it reads the database, writes a plan file
+ * under the backup directory (with the scope it was given, and the pin of every
+ * date it would write) and nothing to the database. `--apply --plan F`
+ * refuses at once if F was written for another database (host and name), or if
+ * F's scope covers more than one date and `--all` is not also given
+ * (`checkApplyScope`). It plans afresh over F's scope alone, never the command
+ * line's, and refuses unless every date's stored values, new values and pin are
+ * F's (`comparePlan`; a date F lists that already holds F's new values is fine:
+ * a second apply writes nothing). It then writes a backup file (with `wx`: an
+ * existing file is never overwritten, and the run stops before any write) and
+ * the dates, 500 to a statement, in one transaction, each only where it still
+ * holds the values the read found in all 24 columns, and its `vix` and
+ * `spx_open` (inputs of the values; they are not written). A date that changed
+ * since is listed and left alone, and the run exits 1. A failure rolls the whole
+ * transaction back, so nothing is half written, and says so, with the backup
+ * and the undo command. `--undo-file F --apply` restores a backup, each date
+ * only where it still holds the repaired values, and refuses a backup written
+ * for another database.
+ *
+ * The tool prints or writes no name derived from DATABASE_URL (`host/name`, see
+ * `databaseOf` in db-host.ts) until a query on it has succeeded.
  */
+
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { z } from 'zod';
 
 import {
   computeStrikeFeatures,
@@ -64,6 +93,7 @@ import {
 } from '../../api/_lib/build-features-monitor.js';
 import {
   darkPoolFeaturesFromLevels,
+  dpDayComplete,
   prevDayIvRank10ct,
   realizedVolFromSettlements,
   rvIvRatio,
@@ -79,10 +109,15 @@ import {
   type FeatureValue,
   type StrikeRow,
 } from '../../api/_lib/build-features-types.js';
-import type { DarkPoolLevelsResult } from '../../api/_lib/dark-pool-query.js';
+import {
+  getDarkPoolLevels,
+  type DarkPoolLevelsResult,
+} from '../../api/_lib/dark-pool-query.js';
 import { neonDateStr, neonIso } from '../../api/_lib/db-date.js';
+import { getDb, withDbRetry } from '../../api/_lib/db.js';
 import { priorTradingDay } from '../../src/data/marketHours.js';
 import { ctWallClockToUtcIso } from '../../src/utils/timezone.js';
+import { databaseOf, NO_DATABASE } from './db-host.js';
 
 /** Where the plan and backup files go, relative to the working directory. */
 export const BACKUP_DIR = 'docs/tmp/morning-features-repair';
@@ -1031,5 +1066,932 @@ export function formatReport(result: ReportInput): string {
     }
   }
   if (result.planFile != null) lines.push('', `Plan file: ${result.planFile}`);
+  return lines.join('\n');
+}
+
+// ── Reading the database ────────────────────────────────────────────────────
+
+type Sql = ReturnType<typeof getDb>;
+
+/** Dates per batched read, so no response grows with the history (R5). */
+const READ_CHUNK = 25;
+/**
+ * Dates whose dark-pool levels are read at once. `getDarkPoolLevels` and
+ * `dpDayComplete` take one date, as the daily build calls them, and the repair
+ * calls those same two (Ruling 6), so they run per date, a few at a time.
+ */
+const LEVELS_BATCH = 10;
+/** Dates per UPDATE (R5). */
+export const WRITE_CHUNK = 500;
+
+function chunksOf<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+const textOrNull = (value: unknown): string | null =>
+  value == null ? null : String(value);
+
+/** The SQL type a column is cast to: its own, so the cast checks the fit. */
+const sqlType = (column: Column): string =>
+  typeof column.type === 'string'
+    ? column.type
+    : `numeric(${column.type[0]},${column.type[1]})`;
+
+/** The 24 columns as text, so NUMERIC digits reach `storedText` unrounded. */
+const SELECT_COLUMNS = COLUMNS.map((c) => `${c.name}::text AS ${c.name}`).join(
+  ', ',
+);
+
+interface StoredDate {
+  date: string;
+  stored: Values;
+  vix: string | null;
+  spxOpen: string | null;
+  featureCompleteness: number | null;
+}
+
+/** The `training_features` dates in a scope, oldest first, with what they hold. */
+async function readStored(sql: Sql, scope: Scope): Promise<StoredDate[]> {
+  const rows = (await withDbRetry(() =>
+    sql.query(
+      `SELECT to_char(date, 'YYYY-MM-DD') AS date,
+              vix::text AS vix, spx_open::text AS spx_open,
+              feature_completeness::float8 AS feature_completeness,
+              ${SELECT_COLUMNS}
+         FROM training_features
+        WHERE ($1::date IS NULL OR date >= $1::date)
+          AND ($2::date IS NULL OR date <= $2::date)
+        ORDER BY date`,
+      [scope.date ?? scope.since, scope.date ?? scope.until],
+    ),
+  )) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    date: String(r.date),
+    stored: Object.fromEntries(
+      COLUMNS.map((c) => [c.name, textOrNull(r[c.name])]),
+    ),
+    vix: textOrNull(r.vix),
+    spxOpen: textOrNull(r.spx_open),
+    featureCompleteness:
+      r.feature_completeness == null ? null : Number(r.feature_completeness),
+  }));
+}
+
+/** Every `outcomes` row with a settlement: the pure functions pick the 11 that count. */
+async function readSettlements(
+  sql: Sql,
+): Promise<RepairSources['settlements']> {
+  const rows = (await withDbRetry(() =>
+    sql.query(
+      `SELECT date::text AS date, settlement::text AS settlement
+         FROM outcomes
+        WHERE settlement IS NOT NULL
+        ORDER BY date`,
+      [],
+    ),
+  )) as Array<{ date: string; settlement: string }>;
+  return rows.map((r) => ({ date: r.date, settlement: Number(r.settlement) }));
+}
+
+/** Every `vol_realized` row's date and rank: the pure function picks one by its own date. */
+async function readVolRealized(
+  sql: Sql,
+): Promise<RepairSources['volRealized']> {
+  const rows = (await withDbRetry(() =>
+    sql.query(
+      `SELECT date::text AS date, iv_rank FROM vol_realized ORDER BY date`,
+      [],
+    ),
+  )) as Array<{ date: string; iv_rank: unknown }>;
+  return rows.map((r) => ({ date: r.date, iv_rank: r.iv_rank }));
+}
+
+/** The date's `flow_ratio_monitor` rows, as the build reads them. */
+async function readRatioRows(
+  sql: Sql,
+  dates: readonly string[],
+): Promise<Map<string, RatioRow[]>> {
+  const byDate = new Map<string, RatioRow[]>();
+  for (const chunk of chunksOf(dates, READ_CHUNK)) {
+    const rows = (await withDbRetry(() =>
+      sql.query(
+        `SELECT date::text AS date, timestamp, ratio
+           FROM flow_ratio_monitor
+          WHERE date = ANY($1::date[])
+          ORDER BY date, timestamp ASC`,
+        [chunk],
+      ),
+    )) as Array<RatioRow & { date: string }>;
+    for (const { date, timestamp, ratio } of rows) {
+      const list = byDate.get(date) ?? [];
+      list.push({ timestamp, ratio });
+      byDate.set(date, list);
+    }
+  }
+  return byDate;
+}
+
+interface StrikeRead {
+  stamps: Instant[];
+  /** The snapshot `strikeSnapshotAt10ct` picks from the stamps, null for none. */
+  picked: Date | null;
+  /** The rows of the picked snapshot, read for exactly that stamp. */
+  rows: StrikeRow[];
+}
+
+/**
+ * The date's distinct SPX 0DTE snapshot stamps, the snapshot the build's own
+ * pick (`strikeSnapshotAt10ct`) takes from them, and that snapshot's rows. Rows
+ * are read for the stamp to the millisecond, as the build reads them, so a
+ * stamp a `Date` cannot hold exactly finds none and the date is skipped.
+ */
+async function readStrikes(
+  sql: Sql,
+  dates: readonly string[],
+): Promise<Map<string, StrikeRead>> {
+  const byDate = new Map<string, StrikeRead>();
+  for (const chunk of chunksOf(dates, READ_CHUNK)) {
+    const stampRows = (await withDbRetry(() =>
+      sql.query(
+        `SELECT DISTINCT date::text AS date, timestamp
+           FROM strike_exposures
+          WHERE date = ANY($1::date[]) AND ticker = 'SPX' AND expiry = date
+          ORDER BY date, timestamp ASC`,
+        [chunk],
+      ),
+    )) as Array<{ date: string; timestamp: Instant }>;
+    const stamps = new Map<string, Instant[]>();
+    for (const { date, timestamp } of stampRows) {
+      stamps.set(date, [...(stamps.get(date) ?? []), timestamp]);
+    }
+    const picks: Array<{ date: string; stamp: string }> = [];
+    for (const date of chunk) {
+      const list = stamps.get(date) ?? [];
+      const picked = strikeSnapshotAt10ct(
+        list.map((stamp) => new Date(stamp)),
+        date,
+      );
+      byDate.set(date, { stamps: list, picked, rows: [] });
+      if (picked !== null) picks.push({ date, stamp: picked.toISOString() });
+    }
+    if (picks.length === 0) continue;
+    const rows = (await withDbRetry(() =>
+      sql.query(
+        `SELECT p.d::text AS date, s.strike, s.price, s.call_gamma_oi,
+                s.put_gamma_oi, s.call_charm_oi, s.put_charm_oi
+           FROM unnest($1::date[], $2::timestamptz[]) AS p(d, stamp)
+           JOIN strike_exposures s
+             ON s.date = p.d AND s.ticker = 'SPX' AND s.expiry = p.d
+            AND s.timestamp = p.stamp
+          ORDER BY p.d, s.strike ASC`,
+        [picks.map((p) => p.date), picks.map((p) => p.stamp)],
+      ),
+    )) as Array<StrikeRow & { date: string }>;
+    for (const { date, ...row } of rows) byDate.get(date)?.rows.push(row);
+  }
+  return byDate;
+}
+
+/** What the dark-pool levels of a date stand on, besides the levels themselves. */
+interface DarkPoolPin {
+  prints: number;
+  newest: Instant | null;
+  spxMd5: string | null;
+  spyMd5: string | null;
+}
+
+/**
+ * md5 of a table's `close` values over a window, each with its timestamp as
+ * epoch seconds (`extract(epoch ...)`, rendered with `::text`), so no session
+ * TimeZone can move the hash. It sees a changed close under the same count and
+ * newest timestamp, which the candle refit does by deleting and re-inserting the
+ * same minutes.
+ *
+ * The order is the timestamp and then the close. `index_candles_1m` is unique
+ * on (symbol, date, timestamp), so rows dated another day can share a minute,
+ * and rows of one minute sorted on the timestamp alone come out in an order that
+ * depends on how they were stored and scanned. The string carries no date, so
+ * two such rows with one close are interchangeable and the close is enough to
+ * make the string the same every time.
+ */
+const CLOSES_MD5 = `md5(string_agg(extract(epoch from c.timestamp)::text || ':' || c.close::text, ',' ORDER BY c.timestamp, c.close))`;
+
+/**
+ * The SPY prints of each date (count and newest `executed_at`, the table the
+ * SPX levels read) and the md5 of the SPX and SPY candles over `candlePinWindow`,
+ * filtered by `timestamp` (the ETF table has no date column). `c.date` bounds
+ * only the SPX scan to an index range, a day either side of the window, which
+ * holds any candle whose timestamp is inside it; the timestamps decide.
+ */
+async function readDarkPoolPins(
+  sql: Sql,
+  dates: readonly string[],
+): Promise<Map<string, DarkPoolPin>> {
+  const pins = new Map<string, DarkPoolPin>();
+  for (const chunk of chunksOf(dates, READ_CHUNK)) {
+    const windows = chunk.map((date) => candlePinWindow(date));
+    const prints = (await withDbRetry(() =>
+      sql.query(
+        `SELECT date::text AS date, count(*)::int AS prints,
+                max(executed_at) AS newest
+           FROM dark_pool_prints
+          WHERE symbol = 'SPY' AND date = ANY($1::date[])
+          GROUP BY date`,
+        [chunk],
+      ),
+    )) as Array<{ date: string; prints: number; newest: Instant }>;
+    const candles = (await withDbRetry(() =>
+      sql.query(
+        `SELECT w.d::text AS date,
+                (SELECT ${CLOSES_MD5}
+                   FROM index_candles_1m c
+                  WHERE c.symbol = 'SPX'
+                    AND c.date BETWEEN w.d - 1 AND w.d + 1
+                    AND c.timestamp >= w.lo AND c.timestamp <= w.hi) AS spx_md5,
+                (SELECT ${CLOSES_MD5}
+                   FROM etf_candles_1m c
+                  WHERE c.ticker = 'SPY'
+                    AND c.timestamp >= w.lo AND c.timestamp <= w.hi) AS spy_md5
+           FROM unnest($1::date[], $2::timestamptz[], $3::timestamptz[])
+                  AS w(d, lo, hi)`,
+        [chunk, windows.map((w) => w.from), windows.map((w) => w.to)],
+      ),
+    )) as Array<{
+      date: string;
+      spx_md5: string | null;
+      spy_md5: string | null;
+    }>;
+    const printsOf = new Map(prints.map((r) => [r.date, r]));
+    for (const row of candles) {
+      const day = printsOf.get(row.date);
+      pins.set(row.date, {
+        prints: day == null ? 0 : Number(day.prints),
+        newest: day?.newest ?? null,
+        spxMd5: row.spx_md5,
+        spyMd5: row.spy_md5,
+      });
+    }
+  }
+  return pins;
+}
+
+const pinKey = (pin: DarkPoolPin | undefined): string =>
+  JSON.stringify(
+    pin == null
+      ? null
+      : [
+          pin.prints,
+          pin.newest == null ? null : neonIso(pin.newest),
+          pin.spxMd5,
+          pin.spyMd5,
+        ],
+  );
+
+interface DarkPoolRead {
+  levels: DarkPoolLevelsResult;
+  complete: boolean;
+}
+
+/** The morning levels and the complete-day check of each date, by the builders' own reads. */
+async function readDarkPoolDays(
+  sql: Sql,
+  dates: readonly string[],
+): Promise<Map<string, DarkPoolRead>> {
+  const byDate = new Map<string, DarkPoolRead>();
+  for (const batch of chunksOf(dates, LEVELS_BATCH)) {
+    await Promise.all(
+      batch.map(async (date) => {
+        const levels = await withDbRetry(() =>
+          getDarkPoolLevels({ date, symbol: 'SPX', asOfTimeCT: '10:00' }),
+        );
+        const complete = await withDbRetry(() => dpDayComplete(sql, date));
+        byDate.set(date, { levels, complete });
+      }),
+    );
+  }
+  return byDate;
+}
+
+export interface SourceRead {
+  /** The `training_features` dates in the scope, oldest first. */
+  dates: string[];
+  sources: RepairSources;
+}
+
+/**
+ * Read every input the plan stands on for the dates of a scope: the stored row,
+ * the same rows each builder reads (batched by date, but selected as the build
+ * selects them), and the pin queries. A read that rejects rejects the run, with
+ * the driver's own error: nothing is guessed for a date whose inputs are not
+ * read. `readSources` writes nothing.
+ *
+ * The dark-pool inputs are pinned before the levels are read and again after,
+ * and a date whose prints or candles moved in between throws: the levels it
+ * read and the pin it records would be of two different states (a candle refit
+ * deletes and re-inserts minutes while the levels join them).
+ */
+export async function readSources(sql: Sql, scope: Scope): Promise<SourceRead> {
+  const stored = await readStored(sql, scope);
+  const dates = stored.map((s) => s.date);
+  const days = new Map<string, DaySources>();
+  if (dates.length === 0) {
+    return { dates, sources: { settlements: [], volRealized: [], days } };
+  }
+  const settlements = await readSettlements(sql);
+  const volRealized = await readVolRealized(sql);
+  const ratios = await readRatioRows(sql, dates);
+  const strikes = await readStrikes(sql, dates);
+  const pinsBefore = await readDarkPoolPins(sql, dates);
+  const darkPool = await readDarkPoolDays(sql, dates);
+  const pinsAfter = await readDarkPoolPins(sql, dates);
+
+  for (const row of stored) {
+    const pin = pinsBefore.get(row.date);
+    if (pinKey(pin) !== pinKey(pinsAfter.get(row.date))) {
+      throw new Error(
+        `${row.date}: its dark-pool inputs changed while they were read (a print or a candle moved). Nothing was written. Run it again.`,
+      );
+    }
+    const strike = strikes.get(row.date);
+    const levels = darkPool.get(row.date);
+    if (pin == null || strike == null || levels == null) {
+      throw new Error(`${row.date}: a read returned nothing for it`);
+    }
+    days.set(row.date, {
+      stored: row.stored,
+      featureCompleteness: row.featureCompleteness,
+      vix: row.vix,
+      spxOpen: row.spxOpen,
+      ratioRows: ratios.get(row.date) ?? [],
+      strikeStamps: strike.stamps,
+      strikeRowsStamp: strike.picked,
+      strikeRows: strike.rows,
+      darkPoolLevels: levels.levels,
+      darkPoolDayComplete: levels.complete,
+      darkPoolPrints: pin.prints,
+      darkPoolMaxExecutedAt: pin.newest,
+      spxCandlesMd5: pin.spxMd5,
+      spyCandlesMd5: pin.spyMd5,
+    });
+  }
+  return { dates, sources: { settlements, volRealized, days } };
+}
+
+// ── Writes ──────────────────────────────────────────────────────────────────
+
+/** One date of a backup: what the guarded UPDATE moves. */
+export interface MoveRow {
+  date: string;
+  before: Values;
+  after: Values;
+}
+
+/**
+ * The stored `vix` and `spx_open` the values were planned from. They are not
+ * written, but an apply moves a date only where both still hold what the read
+ * found: a change to either would leave the new values stale.
+ */
+interface Inputs {
+  vix: string | null;
+  spxOpen: string | null;
+}
+
+/** A date an apply writes: its move, and the inputs it stood on. */
+interface ApplyRow extends MoveRow {
+  inputs: Inputs;
+}
+
+/** A date's move as a statement reads it: from the values it holds to the ones it gets. */
+interface Move {
+  date: string;
+  from: Values;
+  to: Values;
+}
+
+/**
+ * The pieces of the guarded UPDATE that do not depend on the rows. The column
+ * names are code constants (never request data), so splicing them is safe. The
+ * statement takes one array of dates, then one array per column of the values
+ * the date holds (`f0`..`f23`), then one per column of the values it moves to
+ * (`t0`..`t23`). Each is text, cast to the column's own type in SQL.
+ */
+const SET_CLAUSE = COLUMNS.map(
+  (c, i) => `${c.name} = v.t${i}::${sqlType(c)}`,
+).join(', ');
+const GUARD = COLUMNS.map(
+  (c, i) => `t.${c.name} IS NOT DISTINCT FROM v.f${i}::${sqlType(c)}`,
+).join('\n       AND ');
+const ARRAYS = [
+  '$1::date[]',
+  ...COLUMNS.map((_, i) => `$${i + 2}::text[]`),
+  ...COLUMNS.map((_, i) => `$${COLUMNS.length + i + 2}::text[]`),
+].join(', ');
+const ALIASES = [
+  'date',
+  ...COLUMNS.map((_, i) => `f${i}`),
+  ...COLUMNS.map((_, i) => `t${i}`),
+].join(', ');
+/**
+ * An apply's two extra arrays, `vix` and `spx_open`, after the 49 above, and
+ * the guard on them (the types of their columns, #9: DECIMAL(6,2) and
+ * DECIMAL(10,2)). An undo has neither: its backup holds the 24 columns only.
+ */
+const INPUT_ARRAYS = `$${COLUMNS.length * 2 + 2}::text[], $${COLUMNS.length * 2 + 3}::text[]`;
+const INPUT_GUARD = `AND t.vix IS NOT DISTINCT FROM v.vix::numeric(6,2)
+       AND t.spx_open IS NOT DISTINCT FROM v.spx_open::numeric(10,2)`;
+
+/**
+ * The guarded UPDATE of one chunk of dates. Each date moves from its `from`
+ * values to its `to` values only where it still holds `from` in all 24 columns
+ * (compared with `IS NOT DISTINCT FROM`, so NULL matches NULL and a stored NaN
+ * matches a planned NaN). With `inputs` (one per date, an apply's) it also
+ * holds only where `vix` and `spx_open` are still what they were read as. Only
+ * the 24 columns are set.
+ */
+function updateStatement(
+  chunk: readonly Move[],
+  inputs: readonly Inputs[] | null,
+): { text: string; params: unknown[] } {
+  const params: unknown[] = [
+    chunk.map((r) => r.date),
+    ...COLUMNS.map((c) => chunk.map((r) => r.from[c.name] ?? null)),
+    ...COLUMNS.map((c) => chunk.map((r) => r.to[c.name] ?? null)),
+  ];
+  let arrays = ARRAYS;
+  let aliases = ALIASES;
+  let guard = GUARD;
+  if (inputs != null) {
+    params.push(
+      inputs.map((i) => i.vix),
+      inputs.map((i) => i.spxOpen),
+    );
+    arrays = `${ARRAYS}, ${INPUT_ARRAYS}`;
+    aliases = `${ALIASES}, vix, spx_open`;
+    guard = `${GUARD}\n       ${INPUT_GUARD}`;
+  }
+  const text = `
+    UPDATE training_features AS t
+       SET ${SET_CLAUSE}
+      FROM unnest(${arrays}) AS v(${aliases})
+     WHERE t.date = v.date
+       AND ${guard}
+    RETURNING to_char(t.date, 'YYYY-MM-DD') AS day`;
+  return { text, params };
+}
+
+type Statement = ReturnType<typeof updateStatement>;
+
+/** An apply: before to after, each date guarded on its inputs as well. */
+function applyStatements(rows: readonly ApplyRow[]): Statement[] {
+  return chunksOf(rows, WRITE_CHUNK).map((chunk) =>
+    updateStatement(
+      chunk.map((r) => ({ date: r.date, from: r.before, to: r.after })),
+      chunk.map((r) => r.inputs),
+    ),
+  );
+}
+
+/** An undo: after back to before, on the 24 columns alone. */
+function undoStatements(rows: readonly MoveRow[]): Statement[] {
+  return chunksOf(rows, WRITE_CHUNK).map((chunk) =>
+    updateStatement(
+      chunk.map((r) => ({ date: r.date, from: r.after, to: r.before })),
+      null,
+    ),
+  );
+}
+
+/**
+ * All the statements in one transaction, so a failure part-way leaves nothing
+ * written. Returns the dates a statement moved. A transaction is not retried: if
+ * its answer were lost after a commit, the retry would match nothing and call
+ * the dates changed.
+ */
+async function commit(
+  sql: Sql,
+  statements: readonly Statement[],
+): Promise<Set<string>> {
+  const results = (await sql.transaction((txn) =>
+    statements.map(({ text, params }) => txn.query(text, params)),
+  )) as unknown as Array<Array<{ day: string }>>;
+  const moved = new Set<string>();
+  for (const done of results) for (const r of done) moved.add(r.day);
+  return moved;
+}
+
+const ValuesSchema = z.strictObject(
+  Object.fromEntries(COLUMNS.map((c) => [c.name, z.string().nullable()])),
+);
+const DateText = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+/** Typed as `Pin`, so a field added to it without one here fails the type-check. */
+const PinSchema: z.ZodType<Pin> = z.strictObject({
+  vix: z.string().nullable(),
+  spxOpen: z.string().nullable(),
+  ratioRows: z.number().int().nonnegative(),
+  ratioMaxTimestamp: z.string().nullable(),
+  strikeStamp: z.string().nullable(),
+  strikeRows: z.number().int().nonnegative(),
+  darkPoolPrints: z.number().int().nonnegative(),
+  darkPoolMaxExecutedAt: z.string().nullable(),
+  spxCandlesMd5: z.string().nullable(),
+  spyCandlesMd5: z.string().nullable(),
+  settlements: z.string(),
+  ivRank: z.string().nullable(),
+});
+const PlanRowsSchema = z.array(
+  z.strictObject({
+    date: DateText,
+    before: ValuesSchema,
+    after: ValuesSchema,
+    pin: PinSchema,
+  }),
+);
+const BackupRowsSchema = z.array(
+  z.strictObject({ date: DateText, before: ValuesSchema, after: ValuesSchema }),
+);
+const ScopeSchema = z.strictObject({
+  date: DateText.nullable(),
+  since: DateText.nullable(),
+  until: DateText.nullable(),
+});
+const PlanSchema = z.strictObject({
+  note: z.string(),
+  createdAt: z.string(),
+  database: z.string(),
+  scope: ScopeSchema,
+  summary: z.string(),
+  rows: PlanRowsSchema,
+});
+const BackupSchema = z.strictObject({
+  note: z.string(),
+  createdAt: z.string(),
+  database: z.string(),
+  scope: z.string(),
+  rows: BackupRowsSchema,
+});
+
+const BACKUP_NOTE =
+  'Backup of the morning-features columns a repair replaced. `--undo-file <this file> --apply` restores them, each date only where it still holds the new values.';
+const PLAN_NOTE =
+  "What a dry run would write. `--apply --plan <this file>` plans afresh over this file's scope and writes only if the file was written for this database and every date, the values it holds now, its new values and the inputs they stand on, is the same as here. A plan that covers more than one date also needs `--all`: apply one date first.";
+
+/**
+ * A new JSON file, written with `wx`: a file already there is never
+ * overwritten (a backup is the only record of an earlier run), and `flush` puts
+ * it on disk before anything can need it.
+ */
+function writeNewFile(
+  dir: string,
+  prefix: string,
+  scope: string,
+  payload: object,
+  now: Date,
+): string {
+  mkdirSync(dir, { recursive: true });
+  const stamp = now.toISOString().replaceAll(':', '-');
+  const file = join(dir, `${prefix}-${scope}-${stamp}.json`);
+  try {
+    writeFileSync(file, JSON.stringify(payload), { flag: 'wx', flush: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error(
+        `Refusing to overwrite ${file}. Nothing was written to the database.`,
+        { cause: err },
+      );
+    }
+    throw err;
+  }
+  return file;
+}
+
+/** Read a JSON file this script wrote, or say it is not one. */
+function readFileAs<T>(file: string, schema: z.ZodType<T>, what: string): T {
+  try {
+    return schema.parse(JSON.parse(readFileSync(file, 'utf8')));
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err);
+    throw new Error(`${file} is not a ${what} this script wrote: ${why}`, {
+      cause: err,
+    });
+  }
+}
+
+/**
+ * Refuse a file written for another database than DATABASE_URL names, before
+ * any connection. The message carries the name the file recorded and never the
+ * one derived from DATABASE_URL, which no query has confirmed yet. A file that
+ * records no usable name, or a DATABASE_URL that gives none, never matches.
+ */
+function requireSameDatabase(file: string, recorded: string): void {
+  if (recorded === NO_DATABASE) {
+    throw new Error(
+      `${file} records no usable database name, so it cannot be matched to DATABASE_URL. Nothing was written.`,
+    );
+  }
+  if (databaseOf(process.env.DATABASE_URL) !== recorded) {
+    throw new Error(
+      `${file} was written for the database ${recorded}, and DATABASE_URL names a different database or is not a usable URL. Nothing was written.`,
+    );
+  }
+}
+
+/** Refuse a dry run, before `getDb()`, when DATABASE_URL names no usable database. */
+function requireUsableDatabase(): void {
+  if (databaseOf(process.env.DATABASE_URL) === NO_DATABASE) {
+    throw new Error(
+      'DATABASE_URL is missing or is not a usable database URL. Nothing was read or written.',
+    );
+  }
+}
+
+// ── Run ─────────────────────────────────────────────────────────────────────
+
+export interface RunOptions {
+  /** `YYYY-MM-DD`: only this date. */
+  date: string | null;
+  since: string | null;
+  until: string | null;
+  /**
+   * Write. Needs `planFile`, whose scope replaces `date`, `since` and `until`.
+   * Without it, `planFile` only checks the file against a fresh plan.
+   */
+  apply: boolean;
+  planFile: string | null;
+  /**
+   * The owner's one-date-first rule: an apply of a plan whose file scope covers
+   * more than one date needs this as a confirmation. A single-date plan does not.
+   */
+  all: boolean;
+  backupDir: string;
+}
+
+export interface RunResult {
+  apply: boolean;
+  plan: RepairPlan;
+  scope: Scope;
+  backupFile: string | null;
+  /** The plan file a dry run wrote, or the one `--plan` named. */
+  planFile: string | null;
+  applied: ApplyResult | null;
+  /**
+   * The database it read, `host/name`, derived from DATABASE_URL only after the
+   * reads succeeded. The CLI prints this, not a name of its own taken earlier.
+   */
+  database: string;
+}
+
+const writesOf = (plan: RepairPlan): PlanRow[] =>
+  plan.dates
+    .filter((d) => d.changed.length > 0)
+    .map((d) => ({
+      date: d.date,
+      before: d.before,
+      after: d.after,
+      pin: d.pin,
+    }));
+
+function planSummary(plan: RepairPlan): string {
+  const writes = writesOf(plan).length;
+  return `Planned ${writes} dates to write, ${plan.dates.length - writes} already right, ${plan.skipped.length} skipped.`;
+}
+
+/**
+ * Read, plan and, with `apply`, write. A dry run reads the database, writes a
+ * plan file and nothing to the database. `--plan F` plans afresh over F's scope
+ * (never the options') and refuses unless the plan is F's; without `apply` it
+ * only says so.
+ */
+export async function runRepair(opts: RunOptions): Promise<RunResult> {
+  if (opts.apply && opts.planFile == null) {
+    throw new Error(
+      'Refusing to apply without --plan <dry-run file>: the dry run names what will be written.',
+    );
+  }
+  const review =
+    opts.planFile == null
+      ? null
+      : {
+          file: opts.planFile,
+          plan: readFileAs(opts.planFile, PlanSchema, 'dry-run plan'),
+        };
+  if (review == null) requireUsableDatabase();
+  else requireSameDatabase(review.file, review.plan.database);
+  if (opts.apply && review != null) {
+    checkApplyScope(review.plan, { all: opts.all, planFile: review.file });
+  }
+  const scope: Scope = review?.plan.scope ?? {
+    date: opts.date,
+    since: opts.since,
+    until: opts.until,
+  };
+
+  const sql = getDb();
+  const { dates, sources } = await readSources(sql, scope);
+  if (dates.length === 0) {
+    throw new Error('no training_features rows in that range');
+  }
+  const plan = planRepair(dates, sources);
+  // Queries on this URL have succeeded (the reads): from here its name may be
+  // printed and written, and not before.
+  const database = databaseOf(process.env.DATABASE_URL);
+
+  if (review != null) {
+    const problems = comparePlan(review.plan, plan);
+    if (problems.length > 0) {
+      const shownProblems = problems.slice(0, 10).join('\n  ');
+      const more =
+        problems.length > 10 ? `\n  ... and ${problems.length - 10} more` : '';
+      throw new Error(
+        `A fresh plan is not the plan in ${review.file}. Nothing was written.\n  ${shownProblems}${more}`,
+      );
+    }
+    const applied = opts.apply
+      ? await applyPlan(sql, plan, {
+          backupDir: opts.backupDir,
+          scope: scopeLabel(scope),
+          database,
+        })
+      : null;
+    return {
+      apply: opts.apply,
+      plan,
+      scope,
+      backupFile: applied?.backupFile ?? null,
+      planFile: review.file,
+      applied,
+      database,
+    };
+  }
+
+  const planFile = writeNewFile(
+    opts.backupDir,
+    'dry-run',
+    scopeLabel(scope),
+    {
+      note: PLAN_NOTE,
+      createdAt: new Date().toISOString(),
+      database,
+      scope,
+      summary: planSummary(plan),
+      rows: writesOf(plan),
+    } satisfies z.infer<typeof PlanSchema>,
+    new Date(),
+  );
+  return {
+    apply: false,
+    plan,
+    scope,
+    backupFile: null,
+    planFile,
+    applied: null,
+    database,
+  };
+}
+
+/**
+ * The backup first, then every date in one transaction. Nothing to write writes
+ * no backup. A failure rolls the whole transaction back, and throws with what is
+ * and is not done, the backup and the undo command.
+ */
+async function applyPlan(
+  sql: Sql,
+  plan: RepairPlan,
+  ctx: { backupDir: string; scope: string; database: string },
+): Promise<ApplyResult> {
+  const rows: ApplyRow[] = writesOf(plan).map(
+    ({ date, before, after, pin }) => ({
+      date,
+      before,
+      after,
+      inputs: { vix: pin.vix, spxOpen: pin.spxOpen },
+    }),
+  );
+  if (rows.length === 0) {
+    return { backupFile: null, planned: 0, written: 0, changedSinceRead: [] };
+  }
+  const backupFile = writeNewFile(
+    ctx.backupDir,
+    'backup',
+    ctx.scope,
+    {
+      note: BACKUP_NOTE,
+      createdAt: new Date().toISOString(),
+      database: ctx.database,
+      scope: ctx.scope,
+      // The 24 columns only: an undo restores them, and the inputs are not its.
+      rows: rows.map(({ date, before, after }) => ({ date, before, after })),
+    } satisfies z.infer<typeof BackupSchema>,
+    new Date(),
+  );
+  let moved: Set<string>;
+  try {
+    moved = await commit(sql, applyStatements(rows));
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `${why}. The apply did not complete: the ${rows.length} planned dates are written in one transaction, so none of them was written by it. Backup: ${backupFile}. If a dry run shows otherwise, undo with: npx tsx scripts/repair-morning-features.ts --undo-file ${backupFile} --apply`,
+      { cause: err },
+    );
+  }
+  return {
+    backupFile,
+    planned: rows.length,
+    written: moved.size,
+    changedSinceRead: rows.filter((r) => !moved.has(r.date)).map((r) => r.date),
+  };
+}
+
+export interface UndoResult {
+  apply: boolean;
+  rows: number;
+  restored: number;
+  changedSince: string[];
+  /**
+   * The database the backup was written for, as the file recorded it. It
+   * matched DATABASE_URL's, so it is the one named, and it is not taken from
+   * the URL.
+   */
+  database: string;
+}
+
+/**
+ * Restore a backup in one transaction: each date only where it still holds the
+ * values the repair wrote. Without `apply` it only counts what the file holds. A
+ * backup written for another database is refused, counting or not.
+ */
+export async function runUndo(opts: {
+  file: string;
+  apply: boolean;
+}): Promise<UndoResult> {
+  const parsed = readFileAs(opts.file, BackupSchema, 'backup');
+  requireSameDatabase(opts.file, parsed.database);
+  const base = {
+    apply: opts.apply,
+    rows: parsed.rows.length,
+    database: parsed.database,
+  };
+  if (!opts.apply) return { ...base, restored: 0, changedSince: [] };
+  let moved: Set<string>;
+  try {
+    moved = await commit(getDb(), undoStatements(parsed.rows));
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `${why}. The undo did not complete: the dates are restored in one transaction, so none of them was restored by it. Run the same command again.`,
+      { cause: err },
+    );
+  }
+  return {
+    ...base,
+    restored: moved.size,
+    changedSince: parsed.rows
+      .filter((r) => !moved.has(r.date))
+      .map((r) => r.date),
+  };
+}
+
+export function exitCodeOfUndo(result: UndoResult): 0 | 1 {
+  return result.apply &&
+    (result.changedSince.length > 0 || result.restored < result.rows)
+    ? 1
+    : 0;
+}
+
+export function formatApplyReport(applied: ApplyResult): string {
+  if (applied.planned === 0) {
+    return 'Nothing to write: every date is already right.';
+  }
+  const lines = [
+    `Wrote ${applied.written} of ${applied.planned} planned dates.`,
+    `Backup: ${applied.backupFile ?? 'none'}`,
+  ];
+  if (applied.changedSinceRead.length > 0) {
+    lines.push(
+      ...listLine(
+        'Changed since the read, not written',
+        applied.changedSinceRead,
+      ),
+    );
+  }
+  return lines.join('\n');
+}
+
+export function formatUndoReport(result: UndoResult): string {
+  if (!result.apply) {
+    return `The backup holds ${result.rows} dates. Add --apply to restore them, each only where it still holds the repaired values.`;
+  }
+  const lines = [`Restored ${result.restored} of ${result.rows} dates.`];
+  if (result.changedSince.length > 0) {
+    lines.push(
+      ...listLine(
+        'Changed since the repair, not restored',
+        result.changedSince,
+      ),
+    );
+  }
   return lines.join('\n');
 }
