@@ -10,10 +10,11 @@
  * Weekends and NYSE holidays are never built, whatever selects the date.
  *
  * A date's static features (VIX, regime, SPX open, ...) come from its
- * market_snapshots row nearest 10:00 AM CT (pickFeatureSnapshot) among the
- * rows that can be trusted (featureSnapshotRejection), and is_event_day is
- * true when any of its rows says so. A date with rows but none trusted stores
- * no snapshot features and feature_completeness 0, so it does not train.
+ * market_snapshots row nearest 10:00 AM CT, never after it (pickFeatureSnapshot),
+ * among the rows that can be trusted (featureSnapshotRejection), and
+ * is_event_day is true when any of its rows says so. A date with rows but none
+ * trusted, a date whose only trusted rows are after 10:00 included, stores no
+ * snapshot features and feature_completeness 0, so it does not train.
  *
  * Every column keeps its stored value over a NULL, except the seven dark-pool
  * columns (DP_COLUMNS) and the seven as of 10:00 CT (DP_10CT_COLUMNS) of a date
@@ -115,13 +116,20 @@ function toDateStr(val: unknown): string {
 
 /**
  * Every date's static features come from the snapshot nearest this clock time,
- * in minutes after midnight CT: 10:00 AM CT (owner decision 2026-11-12).
+ * in minutes after midnight CT: 10:00 AM CT (owner decision 2026-11-12). It is
+ * also the cut: a slot after it is a view from after the decision time, and is
+ * rejected as `after-cut`.
  */
 const FEATURE_SAMPLE_MINUTES_CT = 600;
 
 /**
  * A row is a candidate only when its slot is within this many minutes of the
  * sample time: 9:00 to 11:00 AM CT, both ends in (owner decision 2026-11-22).
+ * The ML morning features (spec 2026-11-26-ml-morning-features-design.md,
+ * phase 5) keep the 9:00 end and cut the 11:00 one at the sample time: a slot
+ * after 10:00 is rejected as `after-cut`, so the usable window is 9:00 to
+ * 10:00, both ends in. The window test comes first, so a slot past 11:00 is
+ * still `outside-window`.
  */
 const FEATURE_SAMPLE_WINDOW_MINUTES = 60;
 /**
@@ -222,6 +230,7 @@ type SnapshotCandidate = Pick<SnapshotRow, 'spx_open'> & SnapshotTrustRow;
 export type FeatureSnapshotRejection =
   | 'no-slot'
   | 'outside-window'
+  | 'after-cut'
   | 'saved-before-date'
   | 'saved-before-slot'
   | 'saved-late'
@@ -235,6 +244,10 @@ export type FeatureSnapshotRejection =
  * 10:00 view. The tests, in order:
  * 1. its `entry_time` reads as a clock time (`no-slot`);
  * 2. the slot is within an hour of 10:00 AM CT (`outside-window`);
+ * 2b. the slot is not after 10:00 AM CT (`after-cut`): the date's features are
+ *    read as of 10:00, so a later slot is a lookahead. Judged after the window
+ *    test, so a slot past 11:00 stays `outside-window`; no row, a reliable
+ *    backtest included, is exempt;
  * 3. it was not saved before its own date (`saved-before-date`);
  * 4. saved the same day, it was not saved before its slot
  *    (`saved-before-slot`);
@@ -266,6 +279,7 @@ export function featureSnapshotRejection(
   ) {
     return 'outside-window';
   }
+  if (slot > FEATURE_SAMPLE_MINUTES_CT) return 'after-cut';
 
   const offset = row.saved_day_offset;
   const lag = row.saved_minutes_ct - slot;
@@ -290,7 +304,11 @@ export function featureSnapshotRejection(
   return null;
 }
 
-/** The first of `rows` nearest the sample time; a tie goes to the earlier. */
+/**
+ * The first of `rows` nearest the sample time; a tie goes to the earlier. The
+ * rows it is given are trusted ones, which no slot after the sample time is, so
+ * a tie is two rows at one slot: the first in id order.
+ */
 function nearestToSampleTime<T extends { entry_time: string }>(
   rows: readonly T[],
 ): T | undefined {
@@ -316,12 +334,14 @@ function nearestToSampleTime<T extends { entry_time: string }>(
 
 /**
  * The snapshot a date's static features are read from. Among the trusted rows
- * (`featureSnapshotRejection`), those with a usable `spx_open` (not NULL, not
- * NaN: early snapshots store NaN before the cash open) first: the one nearest
- * 10:00 AM CT, the earlier on a tie. When none has an open, the same rule over
- * every trusted row. When no row is trusted, undefined: the date has no 10:00
- * view. `rows` must be in id order, and `entry_time` is compared as a clock
- * time: as text "10:00 AM CT" sorts before "8:30 AM CT".
+ * (`featureSnapshotRejection`, which turns away every slot after 10:00 AM CT),
+ * those with a usable `spx_open` (not NULL, not NaN: early snapshots store NaN
+ * before the cash open) first: the one nearest 10:00 AM CT, the earlier on a
+ * tie, so the latest slot at or before 10:00 and within the hour. When none has
+ * an open, the same rule over every trusted row. When no row is trusted,
+ * undefined: the date has no 10:00 view, and a date whose only trusted rows are
+ * after 10:00 has none either. `rows` must be in id order, and `entry_time` is
+ * compared as a clock time: as text "10:00 AM CT" sorts before "8:30 AM CT".
  */
 export function pickFeatureSnapshot<T extends SnapshotCandidate>(
   rows: readonly T[],

@@ -751,12 +751,14 @@ describe('build-features handler', () => {
   });
 
   it('samples the nearest row that has an SPX open', async () => {
-    // The 10:00 row saved before the open data arrived (NaN), so the 10:05
-    // row stands in; the pre-market row has no usable time or open.
+    // The 10:00 row saved before the open data arrived (NaN), so the 9:55
+    // row stands in; the pre-market row has no usable time or open, and the
+    // 10:05 row, with an open too, is after the cut.
     mockSnapshotRows([
       snapshotRow('pre-market', { vix: '16', spx_open: 'NaN' }),
       snapshotRow('10:00 AM CT', { vix: '18', spx_open: 'NaN' }),
-      snapshotRow('10:05 AM CT', { vix: '19', spx_open: '5712.5' }),
+      snapshotRow('9:55 AM CT', { vix: '19', spx_open: '5712.5' }),
+      snapshotRow('10:05 AM CT', { vix: '20', spx_open: '5713' }),
     ]);
 
     const req = mockRequest({
@@ -861,7 +863,7 @@ describe('build-features handler', () => {
 
   it('skips a nearer row saved without yesterday’s fields and reads the next trusted one', async () => {
     // The 10:00 row was saved while the app had no current yesterday: its
-    // multiplier would be a fake 1.0 in the day's features. The 10:05 row has
+    // multiplier would be a fake 1.0 in the day's features. The 9:55 row has
     // them, and is within the hour.
     mockSnapshotRows([
       snapshotRow('10:00 AM CT', {
@@ -869,7 +871,7 @@ describe('build-features handler', () => {
         spx_open: '7571.72',
         missing_yesterday: true,
       }),
-      snapshotRow('10:05 AM CT', { vix: '15.90', spx_open: '7571.72' }),
+      snapshotRow('9:55 AM CT', { vix: '15.90', spx_open: '7571.72' }),
     ]);
 
     await buildDate('2026-11-25');
@@ -1020,13 +1022,15 @@ describe('build-features handler', () => {
       mockSnapshotRows([
         ...untrustedRows(),
         // A second stale tab, two days late.
-        snapshotRow('10:05 AM CT', {
+        snapshotRow('9:50 AM CT', {
           ...FILLED,
           saved_day_offset: 2,
-          saved_minutes_ct: 606,
+          saved_minutes_ct: 590,
         }),
         // A row the window rules out: 8:30 AM CT.
         snapshotRow('8:30 AM CT', { ...FILLED }),
+        // A row after the 10:00 AM CT cut, otherwise sound.
+        snapshotRow('10:05 AM CT', { ...FILLED }),
       ]);
 
       await buildDate();
@@ -1039,8 +1043,49 @@ describe('build-features handler', () => {
       expect(warns).toHaveLength(1);
       expect(warns[0]![0]).toEqual({
         date: '2026-03-24',
-        rows: 4,
-        rejected: { 'stale-tab': 2, 'saved-late': 1, 'outside-window': 1 },
+        rows: 5,
+        rejected: {
+          'stale-tab': 2,
+          'saved-late': 1,
+          'outside-window': 1,
+          'after-cut': 1,
+        },
+      });
+    });
+
+    it('has no 10:00 view when every sound row is after the cut, and says so (after-cut)', async () => {
+      // Two live saves, on time and inside their ranges, one 5 and one 30
+      // minutes after 10:00: the date leaves training rather than train on a
+      // view from after the decision time.
+      mockSnapshotRows(
+        [
+          snapshotRow('10:05 AM CT', FILLED),
+          snapshotRow('10:30 AM CT', FILLED),
+        ],
+        '5712.5',
+      );
+
+      const res = await buildDate();
+
+      for (const column of COPIED_FIELDS) {
+        expect(featureUpsertValue(column), column).toBeNull();
+      }
+      expect(featureUpsertValue('spx_open')).toBe(5712.5);
+      expect(featureUpsertValue('feature_completeness')).toBe(0);
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ rejected: { 'after-cut': 2 } }),
+        expect.stringContaining(NO_TRUSTED_ROW),
+      );
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        'build-features: no trusted snapshot row',
+        expect.objectContaining({
+          extra: expect.objectContaining({ rejected: { 'after-cut': 2 } }),
+        }),
+      );
+      expect(res._json).toMatchObject({
+        status: 'success',
+        featuresBuilt: 1,
+        noPickDates: 1,
       });
     });
 
@@ -3345,14 +3390,51 @@ describe('featureSnapshotRejection', () => {
       {},
       null,
     ],
-    [
-      '11:00 AM CT, the last minute of the window, passes',
-      '11:00 AM CT',
-      {},
-      null,
-    ],
     ['8:55 AM CT is outside the window', '8:55 AM CT', {}, 'outside-window'],
     ['11:05 AM CT is outside the window', '11:05 AM CT', {}, 'outside-window'],
+    [
+      'a 2:00 PM CT slot is outside the window',
+      '2:00 PM CT',
+      {},
+      'outside-window',
+    ],
+    [
+      'the window is judged before the cut: 11:30 AM CT is outside-window, not after-cut',
+      '11:30 AM CT',
+      {},
+      'outside-window',
+    ],
+
+    // 2b. the cut: a slot after 10:00 AM CT is a view from after the decision
+    // time (ML morning features, spec 2026-11-26), whatever its save time
+    ['9:55 AM CT, before the cut, passes', '9:55 AM CT', {}, null],
+    ['10:00 AM CT, the cut itself, passes', '10:00 AM CT', {}, null],
+    ['10:01 AM CT is after the cut', '10:01 AM CT', {}, 'after-cut'],
+    ['10:05 AM CT is after the cut', '10:05 AM CT', {}, 'after-cut'],
+    [
+      '11:00 AM CT, the old last minute of the window, is after the cut',
+      '11:00 AM CT',
+      {},
+      'after-cut',
+    ],
+    [
+      'an ET label is cut on the CT clock (11:05 AM ET is 10:05 AM CT)',
+      '11:05 AM ET',
+      {},
+      'after-cut',
+    ],
+    [
+      'the cut is judged before the save time and the price',
+      '10:05 AM CT',
+      { saved_day_offset: -1, spx: null },
+      'after-cut',
+    ],
+    [
+      'a reliable backtest row after the cut is rejected too',
+      '10:05 AM CT',
+      { is_backtest: true, flag_reliable: true, saved_minutes_ct: 1238 },
+      'after-cut',
+    ],
 
     // 3. not saved before its own date
     [
@@ -3684,13 +3766,26 @@ describe('featureSnapshotRejection', () => {
       'no-price-range',
     ],
     [
-      '2026-03-27 row 367, 40 points under the day low as of 10:10',
+      // 40 points under the day low as of 10:10: spx-outside-range before the
+      // cut existed, and after-cut now, which is judged first.
+      '2026-03-27 row 367, the 10:10 slot, is after the cut',
       {
         ...trustedColumns('10:10 AM CT'),
         spx: '6369',
         spx_low: '6408.95',
         spx_high: '6453.89',
         saved_minutes_ct: 613,
+      },
+      'after-cut',
+    ],
+    [
+      '2026-03-27 row 367 read at a 10:00 slot is 40 points under the day low',
+      {
+        ...trustedColumns('10:00 AM CT'),
+        spx: '6369',
+        spx_low: '6408.95',
+        spx_high: '6453.89',
+        saved_minutes_ct: 600,
       },
       'spx-outside-range',
     ],
@@ -3737,13 +3832,46 @@ describe('pickFeatureSnapshot', () => {
     [
       'the later row when it is closer to 10:00 than the earlier one',
       [
-        ['9:57 AM CT', '5700'],
-        ['10:01 AM CT', '5701'],
+        ['9:50 AM CT', '5700'],
+        ['9:58 AM CT', '5701'],
+      ],
+      1,
+    ],
+    // Task 14: a slot after 10:00 is never picked, nearer or not.
+    [
+      'trusted slots 9:45 and 10:05 pick 9:45, not the nearer 10:05',
+      [
+        ['9:45 AM CT', '5700'],
+        ['10:05 AM CT', '5701'],
+      ],
+      0,
+    ],
+    [
+      'trusted slots 10:05 and 9:45 pick 9:45, with the 10:05 listed first',
+      [
+        ['10:05 AM CT', '5701'],
+        ['9:45 AM CT', '5700'],
       ],
       1,
     ],
     [
-      'the earlier row on a tie, with the later one listed first',
+      'trusted slots 10:00 and 9:55 pick 10:00',
+      [
+        ['9:55 AM CT', '5700'],
+        ['10:00 AM CT', '5701'],
+      ],
+      1,
+    ],
+    [
+      'the first of two rows at the same slot (the tie rule, earlier id)',
+      [
+        ['9:55 AM CT', '5700'],
+        ['9:55 AM CT', '5701'],
+      ],
+      0,
+    ],
+    [
+      'the 9:55 row, not the 10:05 one that sits as near to 10:00, with the later one listed first',
       [
         ['10:05 AM CT', '5702'],
         ['9:55 AM CT', '5701'],
@@ -3751,7 +3879,7 @@ describe('pickFeatureSnapshot', () => {
       1,
     ],
     [
-      'the earlier row on a tie, with the earlier one listed first',
+      'the 9:55 row, not the 10:05 one that sits as near to 10:00, with the earlier one listed first',
       [
         ['9:55 AM CT', '5701'],
         ['10:05 AM CT', '5702'],
@@ -3759,7 +3887,7 @@ describe('pickFeatureSnapshot', () => {
       0,
     ],
     [
-      'the clock-earlier row on a tie that text order would reverse',
+      'the clock-earlier 9:30 row, not the 10:30 one text order would put after it',
       [
         ['10:30 AM CT', '5702'],
         ['9:30 AM CT', '5701'],
@@ -3767,18 +3895,18 @@ describe('pickFeatureSnapshot', () => {
       1,
     ],
     [
-      'the next row when the 10:00 one has a NaN open',
+      'the 9:55 row with an open when the 10:00 one has a NaN open',
       [
         ['10:00 AM CT', 'NaN'],
-        ['10:05 AM CT', '5702'],
+        ['9:55 AM CT', '5702'],
       ],
       1,
     ],
     [
-      'the next row when the 10:00 one has a null open',
+      'the earlier row when the 10:00 one has a null open',
       [
         ['10:00 AM CT', null],
-        ['10:55 AM CT', '5702'],
+        ['9:05 AM CT', '5702'],
       ],
       1,
     ],
@@ -3791,11 +3919,19 @@ describe('pickFeatureSnapshot', () => {
       0,
     ],
     [
+      'the 10:00 row with no open when the only row with an open is after the cut (10:05)',
+      [
+        ['10:00 AM CT', null],
+        ['10:05 AM CT', '5702'],
+      ],
+      0,
+    ],
+    [
       'a usable row far from 10:00 over closer ones with no open',
       [
         ['10:00 AM CT', 'NaN'],
-        ['10:05 AM CT', 'NaN'],
-        ['10:55 AM CT', '5702'],
+        ['9:55 AM CT', 'NaN'],
+        ['9:05 AM CT', '5702'],
       ],
       2,
     ],
@@ -3803,7 +3939,7 @@ describe('pickFeatureSnapshot', () => {
       'the nearest row with no open when the only row with an open is outside the window (1:30 PM)',
       [
         ['10:00 AM CT', 'NaN'],
-        ['10:05 AM CT', 'NaN'],
+        ['9:55 AM CT', 'NaN'],
         ['1:30 PM CT', '5702'],
       ],
       0,
@@ -3817,6 +3953,20 @@ describe('pickFeatureSnapshot', () => {
       null,
     ],
     [
+      'no row when the only trusted slot is 10:05, after the cut',
+      [['10:05 AM CT', '5702']],
+      null,
+    ],
+    [
+      'no row when every trusted slot is after the cut (10:05, 10:30, 11:00)',
+      [
+        ['10:05 AM CT', '5700'],
+        ['10:30 AM CT', '5701'],
+        ['11:00 AM CT', '5702'],
+      ],
+      null,
+    ],
+    [
       'an ET label read on the CT clock (11:00 AM ET is 10:00 AM CT)',
       [
         ['10:05 AM CT', '5700'],
@@ -3825,19 +3975,32 @@ describe('pickFeatureSnapshot', () => {
       1,
     ],
     [
+      'no row for an ET label past the cut (11:05 AM ET is 10:05 AM CT)',
+      [['11:05 AM ET', '5701']],
+      null,
+    ],
+    [
       'a bare label read as CT',
+      [
+        ['9:00 AM', '5700'],
+        ['9:58 AM', '5701'],
+      ],
+      1,
+    ],
+    [
+      'a bare label after the cut is not picked (10:02 AM is read as CT)',
       [
         ['9:00 AM', '5700'],
         ['10:02 AM', '5701'],
       ],
-      1,
+      0,
     ],
     [
       'the nearest parseable row when none has an open',
       [
         ['pre-market', 'NaN'],
         ['8:30 AM CT', 'NaN'],
-        ['10:05 AM CT', null],
+        ['9:55 AM CT', null],
         ['2:00 PM CT', 'NaN'],
       ],
       2,
@@ -3898,7 +4061,7 @@ describe('pickFeatureSnapshot', () => {
   });
 
   it('prefers a trusted row with no open to an untrusted row with one', () => {
-    const rows = [row('10:00 AM CT', STALE_TAB), row('10:30 AM CT', {}, null)];
+    const rows = [row('10:00 AM CT', STALE_TAB), row('9:30 AM CT', {}, null)];
 
     expect(pickFeatureSnapshot(rows)).toBe(rows[1]);
   });
@@ -3906,14 +4069,14 @@ describe('pickFeatureSnapshot', () => {
   it('keeps the open preference among trusted rows', () => {
     const rows = [
       row('10:00 AM CT', {}, null),
-      row('10:30 AM CT'),
+      row('9:35 AM CT'),
       row('9:55 AM CT', STALE_TAB),
     ];
 
     expect(pickFeatureSnapshot(rows)).toBe(rows[1]);
   });
 
-  it('sends a tie among trusted rows to the earlier slot, whatever sits between', () => {
+  it('takes the trusted 9:55 row over the after-cut 10:05 one and the stale-tab 10:00 one between them', () => {
     const rows = [
       row('10:05 AM CT'),
       row('10:00 AM CT', STALE_TAB),
@@ -3930,6 +4093,12 @@ describe('pickFeatureSnapshot', () => {
       row('10:05 AM CT', { spx_low: null }),
       row('11:05 AM CT'),
     ];
+
+    expect(pickFeatureSnapshot(rows)).toBeUndefined();
+  });
+
+  it('returns undefined when the only trusted rows are after the cut', () => {
+    const rows = [row('10:05 AM CT'), row('10:30 AM CT', {}, null)];
 
     expect(pickFeatureSnapshot(rows)).toBeUndefined();
   });
