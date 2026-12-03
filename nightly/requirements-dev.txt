@@ -1,7 +1,7 @@
 # Test and lint tools for local dev and CI, layered on the runtime deps.
 # The Dockerfile installs only requirements.txt, so none of these ship in the image.
 -r requirements.txt
-pytest>=8
+pytest>=9.2.0
 pytest-cov>=6
 respx>=0.21
 moto[s3]>=5
