@@ -148,7 +148,8 @@ function readPackages(file) {
  * is not a folder (ENOTDIR: a file) is skipped, as Node's resolver skips it. A
  * folder that exists but can't be listed (EACCES, EPERM, EBUSY, EMFILE) counts
  * as the install: skipping it would judge a different install than the one
- * Node uses, and the steps after this one then name the read error.
+ * Node uses, and the check then fails naming the read error (step 2, or the
+ * failed `realpath` of the folder in checkDepsSync).
  */
 function holdsPackage(folder) {
   try {
@@ -239,7 +240,9 @@ function npmCiFix(owner) {
  * root has no node_modules at all, or it holds a real folder of tool caches
  * (Node walked up past it to the shared folder). `unlink` and
  * Directory.Delete both fail on a real folder that holds files; `npm ci`
- * clears it itself. A link whose target is gone is still a link.
+ * clears it itself. A link whose target is gone is still a link. A
+ * node_modules that is a file is skipped as ENOTDIR and gets this "Run `npm
+ * ci`" too, which can't replace a file: that state is out of scope.
  */
 function ownInstallLines(root) {
   const link = path.join(root, NODE_MODULES);
@@ -357,7 +360,8 @@ function whichSideIsNewer(where, rootStale) {
  * the cases below (git failures included); a root that does not exist does,
  * and so does an error that is a bug in this module, not a failure of git.
  *
- * 1. No install: fail.
+ * 1. No install: fail. So is an install whose real path can't be resolved (a
+ *    folder kept because listing it failed): the read error, root and a fix.
  * 2. No usable hidden lockfile in the install (missing, unreadable, not JSON,
  *    no packages map, a malformed entry): fail (it is incomplete, or being
  *    replaced).
@@ -382,7 +386,19 @@ export function checkDepsSync(root) {
       `Fix: run \`npm ci\` in ${rootReal}.`,
     ]);
   }
-  const owner = path.dirname(realpathSync.native(install));
+  let installReal;
+  try {
+    installReal = realpathSync.native(install);
+  } catch (err) {
+    // A folder that holdsPackage kept because listing it failed (EPERM, EACCES,
+    // EBUSY) can fail here too. The owner is not known, so there is no owner line.
+    return fail([
+      `${install} can't be read: ${err.message}`,
+      `  root:  ${rootReal}`,
+      `Fix: make ${install} readable (its permissions, or a process that holds it open), then run again.`,
+    ]);
+  }
+  const owner = path.dirname(installReal);
   const where = { root: rootReal, owner };
 
   const recordFile = path.join(install, RECORD_FILE);

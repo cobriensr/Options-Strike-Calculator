@@ -18,6 +18,7 @@
 import {
   mkdirSync,
   readdirSync,
+  realpathSync,
   rmdirSync,
   symlinkSync,
   writeFileSync,
@@ -36,15 +37,21 @@ vi.mock('./git-run.mjs', async (importOriginal) => {
   return { ...actual, runGit: vi.fn(actual.runGit) };
 });
 
-// Wraps the real readdirSync, so every test lists real folders. A test makes
-// it throw for one folder (listingFails), for what a test box won't produce on
-// demand: an EPERM or EBUSY on a folder that exists.
+// Wraps the real readdirSync and realpathSync.native, so every test lists and
+// resolves real folders. A test makes one throw for one folder (listingFails,
+// resolveFails), for what a test box won't produce on demand: an EPERM or EBUSY
+// on a folder that exists. The module calls `realpathSync.native`, so the
+// wrapper carries one.
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal();
-  return { ...actual, readdirSync: vi.fn(actual.readdirSync) };
+  const realpathSync = Object.assign(vi.fn(actual.realpathSync), {
+    native: vi.fn(actual.realpathSync.native),
+  });
+  return { ...actual, readdirSync: vi.fn(actual.readdirSync), realpathSync };
 });
 
-const { readdirSync: realReaddirSync } = await vi.importActual('node:fs');
+const { readdirSync: realReaddirSync, realpathSync: realRealpathSync } =
+  await vi.importActual('node:fs');
 
 setupScratchGit();
 
@@ -52,6 +59,7 @@ afterEach(() => {
   // Back to the wrapped real functions, whatever a failed test left queued.
   vi.mocked(runGit).mockReset();
   vi.mocked(readdirSync).mockReset();
+  vi.mocked(realpathSync.native).mockReset();
 });
 
 /** One `packages` entry. */
@@ -939,4 +947,32 @@ describe('checkDepsSync: a node_modules that cannot be listed', () => {
 
     expect(checkDepsSync(wt)).toEqual({ level: 'ok', lines: [] });
   });
+
+  /** realpathSync.native fails with `code` for `folder`; every other path resolves for real. */
+  function resolveFails(folder, code) {
+    vi.mocked(realpathSync.native).mockImplementation((target, ...rest) => {
+      if (path.resolve(String(target)) !== folder) {
+        return realRealpathSync.native(target, ...rest);
+      }
+      throw Object.assign(new Error(`${code}: realpath '${folder}'`), { code });
+    });
+  }
+
+  it.each(['EPERM', 'EACCES', 'EBUSY'])(
+    'fails naming the read error, instead of throwing, when the install kept for a %s listing cannot be resolved',
+    (code) => {
+      const { wt, folder } = worktreeWithEmptyFolder();
+      listingFails(folder, code);
+      resolveFails(folder, code);
+
+      const result = checkDepsSync(wt);
+
+      expect(result.level).toBe('fail');
+      expect(result.lines[0]).toBe(
+        `${folder} can't be read: ${code}: realpath '${folder}'`,
+      );
+      expect(text(result)).toContain(`root:  ${wt}`);
+      expect(result.lines.at(-1)).toMatch(/^Fix: /);
+    },
+  );
 });
