@@ -2,9 +2,11 @@
 
 /**
  * Tests for scripts/_lib/git-run.mjs, the git runner shared by the commit
- * gate and prune-worktrees. Real git against a throwaway repo, with git
- * config isolated from the developer's. The spawn failure is real too: a
- * PATH with no git on it, not a mock.
+ * gate, prune-worktrees, session-status and deps-sync, and `gitEnv`, the env
+ * the last three pass (process.env without the vars that tie git to one
+ * repository). Real git against a throwaway repo, with git config isolated
+ * from the developer's. The spawn failure is real too: a PATH with no git on
+ * it, not a mock.
  */
 
 import { spawnSync } from 'node:child_process';

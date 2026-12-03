@@ -514,6 +514,38 @@ describe('vitest output', () => {
     expect(detailOf(log, 'vitest')).toEqual([]);
   });
 
+  // The globalSetup (scripts/_lib/deps-sync-global-setup.mjs) prints this
+  // warning once per run, right after vitest's RUN line, when the worktree's
+  // lock is behind the shared install. It is a warning: the run goes on and
+  // the tests pass. PowerShell 5.1 puts `npm : ` in front of the first line it
+  // merges from stderr with `2>&1`.
+  const DEPS_SYNC_WARNING = [
+    "deps-sync: warning: This checkout's package-lock.json differs from the shared node_modules in F:\\dev\\strike-calculator, but F:\\dev\\strike-calculator is ahead of this branch. The tests ran on its newer packages, the ones CI will use once this branch is rebased.",
+    'deps-sync: warning:   root:  F:\\dev\\strike-calculator\\.worktrees\\feature',
+    'deps-sync: warning:   owner: F:\\dev\\strike-calculator',
+    'deps-sync: warning:   @anthropic-ai/sdk: installed 1.12.3, package-lock.json wants 0.102.0',
+  ];
+
+  it.each([
+    ['plain', (lines) => lines],
+    [
+      'behind the PowerShell "npm : " prefix',
+      ([first, ...rest]) => [`npm : ${first}`, ...rest],
+    ],
+  ])(
+    'leaves the vitest stage passing for a deps-sync warning in its zone (%s)',
+    (_label, shape) => {
+      const lines = fixture('pass.txt').split('\n');
+      const run = lines.findIndex((l) => l.startsWith(' RUN'));
+      lines.splice(run + 1, 0, '', ...shape(DEPS_SYNC_WARNING));
+      const log = lines.join('\n');
+
+      expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+      expect(summarizeReviewLog(log).ok).toBe(true);
+      expect(detailOf(log, 'vitest')).toEqual([]);
+    },
+  );
+
   it('lists a failed test once even when vitest prints it twice', () => {
     const log = fixture('fail-vitest.txt');
     const failLine = log.split('\n').find((l) => l.startsWith(' FAIL '));

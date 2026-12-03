@@ -40,6 +40,7 @@ export const SPAWN_TEST_FILES = [
   'scripts/_lib/build-output.test.mjs',
   'scripts/_lib/candles-backfill.test.mjs',
   'scripts/_lib/coverage-floor.test.mjs',
+  'scripts/_lib/deps-sync-entry.test.mjs',
   'scripts/_lib/deps-sync.test.mjs',
   'scripts/_lib/flow-data-backfill.test.mjs',
   'scripts/_lib/gate-lock.test.mjs',
@@ -210,6 +211,17 @@ export default defineConfig({
     // sets 600 s).
     hookTimeout: 60_000,
     setupFiles: ['./src/__tests__/setup.ts'],
+    // Stops every Vitest run, `npx vitest run <file>` included, when
+    // node_modules is out of step with package-lock.json (the `deps-sync:`
+    // lines say what to do; docs/superpowers/specs/deps-sync-2026-12-02.md).
+    // A bare path, with no leading dot-slash, on purpose: Vitest resolves it
+    // against the root, and the two guard tests that read the dot-slash
+    // literals in this file would misread it. vercel-build-file-set.test.mjs
+    // takes a dot-slash literal for a path Vercel strips (scripts/ is one),
+    // and spawn-test-group.test.mjs follows each one and demands that a file
+    // reaching node:child_process (deps-sync.mjs runs git) be listed in
+    // SPAWN_TEST_FILES.
+    globalSetup: ['scripts/_lib/deps-sync-global-setup.mjs'],
     // No `include` here, on purpose: a project that extends this config gets
     // its own `include` concatenated onto the root one (vite's mergeConfig
     // joins arrays), so a root list would put every test file in `spawn` too.
