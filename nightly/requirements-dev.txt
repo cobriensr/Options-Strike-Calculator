@@ -6,4 +6,4 @@ pytest-cov>=6
 respx>=0.21
 moto[s3]>=5
 # Capped at the minor: ruff adds/promotes stable rules only in minor releases.
-ruff>=0.17,<0.18
+ruff>=0.17.6,<0.18
