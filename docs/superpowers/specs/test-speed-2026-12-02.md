@@ -242,6 +242,34 @@ fixture dominates a file, also cut its CPU.
 - **Cost.** Each part pays its own collect (about 11 s) and computes the
   control once (about 8 s): about 20 s more CPU per part, in exchange for
   taking the file off the critical path.
+- **As measured (2026-12-02, 23:15 CT).** The file ran alone with coverage:
+  - 1004 s `duration`, 96/96 passed, `cpuBefore` 89%
+  - so N = ceil(1004 / 200) = 6
+  - the timings are in `docs/tmp/test-speed/timing-recompute-solo.json`
+
+  Time per part. "Solo" is the planned split's share of the solo run;
+  "together" is each part's `duration` when the six ran as one Vitest run
+  after the split (203 s wall, `docs/tmp/test-speed/timing-recompute-parts.json`;
+  `cpuBefore` not recorded, so not comparable to a measured run):
+
+  | Part | `describe` blocks (titles unchanged) | Solo | Together |
+  | --- | --- | --- | --- |
+  | 1 | `dry run on real SQL (pglite)`; `the pre-market recompute is the cron's own method`; `the snapshot recompute is the cron's own method in daylight time` | 173 s | 200 s |
+  | 2 | `--apply on real SQL (pglite)` | 159 s | 159 s |
+  | 3 | `the check before each step writes, on every step (pglite)`; `--delete-junk-stale on real SQL (pglite)` | 163 s | 153 s |
+  | 4 | `--apply refuses before any write`; `--rewrite-stale-at-write on real SQL (pglite)` › `the frozen-run clause` | 153 s | 180 s |
+  | 5 | `--rewrite-stale-at-write on real SQL (pglite)`: its direct tests and `a step that dies after some of its batches committed` | 186 s | 182 s |
+  | 6 | `--rewrite-stale-at-write on real SQL (pglite)` › `after a partial apply` | 168 s | 155 s |
+
+  Still owed: the measured full-suite "after" run, the one the 300 s
+  ceiling and the re-split rule apply to.
+
+  The `--rewrite-stale-at-write` block (433 s) is the one that must be split.
+  - It has no hooks of its own, only helpers at its own level (`frozenDay`,
+    `at`, `seedStale`, `detector`, `run20`, `applyDetector`, `staleRun`,
+    `price`, about lines 2459–2582). These move to the fixtures module.
+  - Parts 4–6 each wrap their tests in a `describe` with the same title, so
+    every test's full name stays the same.
 
 **2.2 The next three files: cut CPU only where the fixture dominates.**
 

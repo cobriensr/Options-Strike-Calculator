@@ -13,10 +13,11 @@
  * The suite is six files so that they run in parallel, one file being about a
  * sixth of the time (docs/superpowers/specs/test-speed-2026-12-02.md, Phase
  * 2.1). Vitest hoists `vi.mock` and `vi.hoisted` per file, so each part keeps
- * its own hooks, its six mocks and its beforeAll, beforeEach and afterEach; the
- * mock bodies are in futures-derived-recompute.mocks.ts and the fixtures in
- * futures-derived-recompute.fixtures.ts. getDb() emulates production, with the
- * session in UTC like Neon, because computeSnapshot groups days with DATE(ts).
+ * its own hooks, its six mocks and its beforeAll, afterAll, beforeEach and
+ * afterEach; the mock bodies are in futures-derived-recompute.mocks.ts and the
+ * fixtures in futures-derived-recompute.fixtures.ts. getDb() emulates
+ * production, with the session in UTC like Neon, because computeSnapshot
+ * groups days with DATE(ts).
  */
 
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
