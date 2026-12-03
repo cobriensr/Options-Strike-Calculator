@@ -36,6 +36,11 @@ const CHECKED = Symbol.for('deps-sync.checked');
  * chain from the `review` script, with the environment inherited, rather than
  * through `npm run review:steps`, whose event would be `review:steps`. A
  * failure is never skipped: only the warning is.
+ *
+ * Except under `npm --ignore-scripts run review`: no `prereview` ran, yet the
+ * chain still sees `review`. npm (11.19.1) exports
+ * `npm_config_ignore_scripts=true` into the chain then, so the warning is
+ * printed after all.
  */
 const GATE_EVENT = 'review';
 
@@ -56,7 +61,10 @@ export default async function setup(project) {
 
   const { level, lines } = checkDepsSync(project.config.root);
   if (level === 'warn') {
-    if (process.env.npm_lifecycle_event !== GATE_EVENT) {
+    const prereviewPrinted =
+      process.env.npm_lifecycle_event === GATE_EVENT &&
+      process.env.npm_config_ignore_scripts !== 'true';
+    if (!prereviewPrinted) {
       await printLines('deps-sync: warning: ', lines);
     }
   } else if (level === 'fail') {

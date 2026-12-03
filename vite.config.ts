@@ -41,6 +41,7 @@ export const SPAWN_TEST_FILES = [
   'scripts/_lib/candles-backfill.test.mjs',
   'scripts/_lib/coverage-floor.test.mjs',
   'scripts/_lib/deps-sync-entry.test.mjs',
+  'scripts/_lib/deps-sync-global-setup.test.mjs',
   'scripts/_lib/deps-sync.test.mjs',
   'scripts/_lib/flow-data-backfill.test.mjs',
   'scripts/_lib/gate-lock.test.mjs',
