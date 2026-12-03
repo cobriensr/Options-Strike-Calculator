@@ -422,6 +422,30 @@ def test_characterize_clusters_prints_profiles(capsys):
     assert "Cluster 2" in captured.out
 
 
+def test_characterize_clusters_labels_the_morning_features_10_00_ct(capsys):
+    """The dark-pool and charm-pattern lines are the 10:00 CT versions, and a
+    reader of the profile should not take them for whole-day figures."""
+    n = 12
+    dates = pd.date_range("2026-01-05", periods=n, freq="B")
+    df = pd.DataFrame(
+        {
+            "day_of_week": [d.weekday() for d in dates],
+            "dp_total_premium_10ct": np.linspace(1e8, 9e8, n),
+            "dp_support_resistance_ratio_10ct": np.linspace(0.5, 1.5, n),
+            "charm_pattern_10ct": ["mixed", "all_negative"] * (n // 2),
+        },
+        index=dates,
+    )
+    labels = np.array([0] * 6 + [1] * 6)
+
+    characterize_clusters(df, labels, 2, "K-Means")
+
+    out = capsys.readouterr().out
+    assert out.count("Dark Pool Premium (10:00 CT): $") == 2
+    assert out.count("DP Support/Resistance (10:00 CT): ") == 2
+    assert out.count("Charm (10:00 CT): ") == 2
+
+
 def test_stability_check_returns_float():
     """stability_check should return a float between 0.0 and 1.0."""
     rng = np.random.default_rng(42)

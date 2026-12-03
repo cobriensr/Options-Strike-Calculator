@@ -470,11 +470,11 @@ def characterize_clusters(
             dp = cluster["dp_total_premium_10ct"].dropna().astype(float)
             if len(dp) > 0:
                 dp_m = dp / 1e6
-                print(f"  Dark Pool Premium: ${dp_m.mean():.1f}M avg")
+                print(f"  Dark Pool Premium (10:00 CT): ${dp_m.mean():.1f}M avg")
         if "dp_support_resistance_ratio_10ct" in cluster.columns:
             sr = cluster["dp_support_resistance_ratio_10ct"].dropna().astype(float)
             if len(sr) > 0:
-                print(f"  DP Support/Resistance: {sr.mean():.2f} avg")
+                print(f"  DP Support/Resistance (10:00 CT): {sr.mean():.2f} avg")
         # Options volume profile: the previous day's PCR, which is what was
         # known that morning. The same day's `opt_vol_pcr` is an end-of-day
         # total and would describe a morning cluster with hindsight.
@@ -489,7 +489,7 @@ def characterize_clusters(
             if len(cp) > 0:
                 dist = cp.value_counts()
                 parts = [f"{v}={c}" for v, c in dist.items()]
-                print(f"  Charm: {', '.join(parts)}")
+                print(f"  Charm (10:00 CT): {', '.join(parts)}")
 
         # Calendar
         dow = cluster["day_of_week"].dropna().astype(int)
