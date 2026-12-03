@@ -15,7 +15,13 @@
  * same-tree commits with equal messages would share a SHA.
  */
 
-import { mkdirSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  readdirSync,
+  rmdirSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { checkDepsSync, compareInstall } from './deps-sync.mjs';
@@ -30,11 +36,22 @@ vi.mock('./git-run.mjs', async (importOriginal) => {
   return { ...actual, runGit: vi.fn(actual.runGit) };
 });
 
+// Wraps the real readdirSync, so every test lists real folders. A test makes
+// it throw for one folder (listingFails), for what a test box won't produce on
+// demand: an EPERM or EBUSY on a folder that exists.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, readdirSync: vi.fn(actual.readdirSync) };
+});
+
+const { readdirSync: realReaddirSync } = await vi.importActual('node:fs');
+
 setupScratchGit();
 
 afterEach(() => {
-  // Back to the wrapped real runGit, whatever a failed test left queued.
+  // Back to the wrapped real functions, whatever a failed test left queued.
   vi.mocked(runGit).mockReset();
+  vi.mocked(readdirSync).mockReset();
 });
 
 /** One `packages` entry. */
@@ -310,12 +327,13 @@ describe('checkDepsSync: a checkout that holds its own install', () => {
     writeLock(root, LOCK_A);
     const result = checkDepsSync(root);
     expect(result.level).toBe('fail');
-    expect(text(result)).toContain(root);
-    expect(text(result)).toContain('node_modules');
+    expect(text(result)).toContain(
+      `No installed packages in a node_modules at or above ${root}.`,
+    );
     expect(text(result)).toContain(`run \`npm ci\` in ${root}`);
   });
 
-  it('fails with the "No node_modules" message when the only node_modules holds nothing but dot entries (tool caches)', () => {
+  it('fails with the "No installed packages" message when the only node_modules holds nothing but dot entries (tool caches)', () => {
     const root = makeTempDir('deps-sync-dots-');
     writeLock(root, LOCK_A);
     // What Vite and Vitest write into a checkout that has no install of its
@@ -327,7 +345,7 @@ describe('checkDepsSync: a checkout that holds its own install', () => {
     const result = checkDepsSync(root);
     expect(result.level).toBe('fail');
     expect(text(result)).toContain(
-      `No node_modules folder at or above ${root}`,
+      `No installed packages in a node_modules at or above ${root}.`,
     );
     expect(text(result)).toContain(`run \`npm ci\` in ${root}`);
     expect(text(result)).not.toContain('.package-lock.json');
@@ -743,6 +761,53 @@ describe('checkDepsSync: a shared install, which side is newer', () => {
     expect(text(result)).not.toContain('Then run');
   });
 
+  it.each([
+    [
+      'this branch changes the lock',
+      'This branch changes dependencies',
+      (wt) => commitLock(wt, LOCK_B, 'branch bumps x'),
+    ],
+    [
+      'the owner lags origin/main',
+      'is behind origin/main',
+      (wt) => {
+        commitLock(wt, LOCK_B, 'bump on origin/main');
+        git(wt, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+      },
+    ],
+  ])(
+    'gives no removal step for a node_modules of tool caches, a real folder and not a link (%s): npm ci clears it',
+    (_label, message, change) => {
+      const { wt } = makeRepoFixture({ link: false });
+      addToolCaches(wt);
+      change(wt);
+
+      const result = checkDepsSync(wt);
+
+      expect(result.level).toBe('fail');
+      expect(text(result)).toContain(message);
+      // `unlink` and Directory.Delete both fail on a folder that holds files.
+      expect(text(result)).not.toContain('unlink');
+      expect(text(result)).not.toContain('Directory]::Delete');
+      expect(text(result)).not.toContain('Then run');
+      expect(result.lines.at(-1)).toBe(`Run \`npm ci\` in ${wt}.`);
+    },
+  );
+
+  it('keeps the removal step for a link whose target is gone: a dangling junction is still a link', () => {
+    const { wt } = makeRepoFixture({ link: false });
+    const gone = makeTempDir('deps-sync-gone-');
+    symlinkSync(gone, path.join(wt, 'node_modules'), 'junction');
+    rmdirSync(gone);
+    commitLock(wt, LOCK_B, 'branch bumps x');
+
+    const result = checkDepsSync(wt);
+
+    expect(result.level).toBe('fail');
+    expect(result.lines.at(-2)).toContain('unlink node_modules');
+    expect(result.lines.at(-1)).toBe(`Then run \`npm ci\` in ${wt}.`);
+  });
+
   it("fails with git's error when the owner is not a git repository", () => {
     const { owner, root } = makePlainShared({
       ownerLock: LOCK_A,
@@ -820,5 +885,58 @@ describe('checkDepsSync: a shared install, which side is newer', () => {
     expect(result.level).toBe('fail');
     expect(text(result)).toContain('could not say which side is newer');
     expect(text(result)).toContain('diff --quiet origin/main');
+  });
+});
+
+describe('checkDepsSync: a node_modules that cannot be listed', () => {
+  /** readdirSync fails with `code` for `folder`; every other folder lists for real. */
+  function listingFails(folder, code) {
+    vi.mocked(readdirSync).mockImplementation((target, ...rest) => {
+      if (path.resolve(String(target)) !== folder) {
+        return realReaddirSync(target, ...rest);
+      }
+      throw Object.assign(new Error(`${code}: scandir '${folder}'`), { code });
+    });
+  }
+
+  /** A worktree under a main folder with a good install, and its own empty node_modules. */
+  function worktreeWithEmptyFolder() {
+    const { wt } = makeRepoFixture({ link: false });
+    const folder = path.join(wt, 'node_modules');
+    mkdirSync(folder);
+    return { wt, folder };
+  }
+
+  it.each(['EPERM', 'EACCES', 'EBUSY', 'EMFILE'])(
+    'counts a folder that fails with %s as the install, so the check judges the one Node uses and does not walk up past it',
+    (code) => {
+      const { wt, folder } = worktreeWithEmptyFolder();
+      listingFails(folder, code);
+
+      const result = checkDepsSync(wt);
+
+      // Walking up would find the main folder's good install and pass.
+      expect(result.level).toBe('fail');
+      expect(text(result)).toContain(path.join(folder, '.package-lock.json'));
+      expect(text(result)).toContain(`root:  ${wt}`);
+      expect(text(result)).toContain(`owner: ${wt}`);
+    },
+  );
+
+  it.each(['ENOENT', 'ENOTDIR'])(
+    'skips a folder that fails with %s (nothing there, or not a folder) and walks up to the shared install',
+    (code) => {
+      const { wt, folder } = worktreeWithEmptyFolder();
+      listingFails(folder, code);
+
+      expect(checkDepsSync(wt)).toEqual({ level: 'ok', lines: [] });
+    },
+  );
+
+  it('skips a node_modules that is a file, and walks up to the shared install', () => {
+    const { wt } = makeRepoFixture({ link: false });
+    writeFileSync(path.join(wt, 'node_modules'), 'not a folder');
+
+    expect(checkDepsSync(wt)).toEqual({ level: 'ok', lines: [] });
   });
 });

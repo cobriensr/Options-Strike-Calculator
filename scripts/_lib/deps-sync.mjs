@@ -20,7 +20,7 @@
  * - owner: the checkout holding the install, the folder that contains
  *   `realpath(install)`. Root itself for the main folder, CI and a worktree
  *   with its own install; the main folder for a junction worktree or one with
- *   no node_modules.
+ *   no node_modules of its own (none, or a real folder of tool caches).
  */
 import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -143,15 +143,18 @@ function readPackages(file) {
  * Package names can't, so a folder with only dot entries (`.vite`,
  * `.vite-temp` and `.cache`, which Vite and Vitest write into a worktree that
  * has no install of its own) is no install, and Node resolves past it. A
- * half-deleted install still holds a package folder, so it counts. A folder
- * that can't be listed (a link whose target is gone, a file) is skipped, as
- * Node's resolver skips it.
+ * half-deleted install still holds a package folder, so it counts. Only a
+ * folder that is not there (ENOENT: absent, or a link whose target is gone) or
+ * is not a folder (ENOTDIR: a file) is skipped, as Node's resolver skips it. A
+ * folder that exists but can't be listed (EACCES, EPERM, EBUSY, EMFILE) counts
+ * as the install: skipping it would judge a different install than the one
+ * Node uses, and the steps after this one then name the read error.
  */
 function holdsPackage(folder) {
   try {
     return readdirSync(folder).some((name) => !name.startsWith('.'));
-  } catch {
-    return false;
+  } catch (err) {
+    return err.code !== 'ENOENT' && err.code !== 'ENOTDIR';
   }
 }
 
@@ -232,12 +235,15 @@ function npmCiFix(owner) {
 /**
  * Give this worktree its own install. The junction goes first, and only the
  * link: `npm ci` through it would rewrite the shared folder. With no link in
- * root (Node walked up to the shared folder), there is no removal step, so the
- * install step is not a "Then".
+ * root, there is no removal step, so the install step is not a "Then": either
+ * root has no node_modules at all, or it holds a real folder of tool caches
+ * (Node walked up past it to the shared folder). `unlink` and
+ * Directory.Delete both fail on a real folder that holds files; `npm ci`
+ * clears it itself. A link whose target is gone is still a link.
  */
 function ownInstallLines(root) {
   const link = path.join(root, NODE_MODULES);
-  if (lstatOrNull(link) === null) {
+  if (lstatOrNull(link)?.isSymbolicLink() !== true) {
     return [`Run \`npm ci\` in ${root}.`];
   }
   const quoted = link.replaceAll("'", "''");
@@ -372,7 +378,7 @@ export function checkDepsSync(root) {
   const install = findInstall(rootReal);
   if (install === null) {
     return fail([
-      `No node_modules folder at or above ${rootReal}.`,
+      `No installed packages in a node_modules at or above ${rootReal}.`,
       `Fix: run \`npm ci\` in ${rootReal}.`,
     ]);
   }
