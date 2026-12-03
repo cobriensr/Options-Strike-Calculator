@@ -110,8 +110,9 @@ const GATE_WAITING = /^(?:\S+ : )?review-gate: waiting for the gate\b/;
 const GATE_RUN_FAILED = /^(?:\S+ : )?review-gate run(?: failed)?: /;
 // The install check, `prereview` (scripts/check-deps-sync.mjs), runs before
 // `run` and prints a `deps-sync: <line>` for each line of its failure. A
-// `deps-sync: warning: ` line is the Vitest globalSetup's warning, which fails
-// nothing.
+// `deps-sync: warning: ` line fails nothing. One before the type-check banner
+// is the `prereview` CLI's warning; the Vitest globalSetup's lands in the
+// Vitest zone, after it.
 const INSTALL_CHECK_FAILED = /^(?:\S+ : )?deps-sync: (?!warning: )/;
 // The line that names a crash of the check in the stack Node prints:
 // `TypeError: Cannot read properties of undefined (reading 'status')`, or

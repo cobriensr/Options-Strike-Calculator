@@ -1014,6 +1014,58 @@ describe('a gate that stopped at the install check (the `prereview` script)', ()
       expect(summarizeReviewLog(prefixed).lines[2]).toBe(`  ${CRASH_ERROR}`);
     });
 
+    // The shapes Node prints for an error that carries a code. Each must come
+    // out as the second detail, not be missed for its bracket or its colon.
+    it.each([
+      [
+        'a module that cannot be found',
+        "Error [ERR_MODULE_NOT_FOUND]: Cannot find module 'x'",
+      ],
+      [
+        'an argument of the wrong type',
+        'TypeError [ERR_INVALID_ARG_TYPE]: The "path" argument must be of type string. Received null',
+      ],
+      [
+        'a system call that failed',
+        "Error: ENOENT: no such file or directory, open 'x'",
+      ],
+    ])('names the error line for %s', (_label, error) => {
+      const swapped = crash.replace(CRASH_ERROR, error);
+      expect(swapped).not.toBe(crash);
+
+      expect(summarizeReviewLog(swapped).lines.slice(0, 3)).toEqual([
+        'install check       fail',
+        `  ${CRASH_DETAIL}`,
+        `  ${error}`,
+      ]);
+    });
+
+    it('shows no second detail when the log holds only the PowerShell error block and npm error lines', () => {
+      // What PowerShell 5.1 and npm print after a check that wrote to stderr or
+      // exited 1 with nothing else: none of it names the error.
+      const trailer = [
+        'node.exe : ',
+        'At line:1 char:1',
+        '+ & "C:\\Program Files\\nodejs/node.exe" "F:\\dev\\strike-calculator\\scripts\\check-deps-sync.mjs"',
+        '+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~',
+        '    + CategoryInfo          : NotSpecified: (:String) [], RemoteException',
+        '    + FullyQualifiedErrorId : NativeCommandError',
+        ' ',
+        'npm error code 1',
+        'npm error path F:\\dev\\strike-calculator',
+        '',
+      ].join('\n');
+      const bare = `\n${PREREVIEW_BANNER}\n> node scripts/check-deps-sync.mjs\n\n${trailer}`;
+      const summary = summarizeReviewLog(bare);
+
+      expect(summary.ok).toBe(false);
+      expect(summary.lines.slice(0, 2)).toEqual([
+        'install check       fail',
+        `  ${CRASH_DETAIL}`,
+      ]);
+      expect(summary.lines[2]).toMatch(/^type-check\s+not reached/);
+    });
+
     it('shows the first error line only, and cuts a long one', () => {
       const second = crash.replace(
         '\n    at whichSideIsNewer',
