@@ -1,0 +1,401 @@
+/**
+ * Does the installed node_modules match this checkout's package-lock.json?
+ * And when it doesn't, whose install is it and which side is behind?
+ * Design: docs/superpowers/specs/deps-sync-2026-12-02.md ("Phase 1: the
+ * check").
+ *
+ * Why it exists: on 2026-12-02 the main folder's install lagged the lock by a
+ * major SDK version, and the failures it caused looked like code bugs. The
+ * main folder's node_modules is shared: every worktree under `.worktrees/`
+ * reaches it through a junction or by Node's walk up the parent folders.
+ *
+ * Node builtins and ./git-run.mjs (which is builtin-only) only: it must run
+ * when node_modules is half deleted.
+ *
+ * Terms:
+ * - root: the checkout being checked.
+ * - install: the nearest node_modules at or above root, the one Node resolves
+ *   packages from.
+ * - owner: the checkout holding the install, the folder that contains
+ *   `realpath(install)`. Root itself for the main folder, CI and a worktree
+ *   with its own install; the main folder for a junction worktree or one with
+ *   no node_modules.
+ */
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+import { GitError, runGit } from './git-run.mjs';
+
+/** Stale packages named in one message; the rest are counted. */
+const MAX_NAMED = 10;
+
+const LOCK_FILE = 'package-lock.json';
+
+/** npm's hidden lockfile: what it installed, in the lock's own format. */
+const RECORD_FILE = '.package-lock.json';
+
+const NODE_MODULES = 'node_modules';
+
+/**
+ * Env vars a git hook exports that tie git to one repository or index. This
+ * check runs `git -C <dir>` on other folders, and GIT_DIR (set in a linked
+ * worktree's hook) would override that `-C`. The three that hooks set; config
+ * variables stay, so a caller's config isolation holds.
+ */
+const REPO_TYING_VARS = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']);
+
+/** A key of a `packages` map, as a package name: without the leading folder. */
+function nameOf(key) {
+  const prefix = `${NODE_MODULES}/`;
+  return key.startsWith(prefix) ? key.slice(prefix.length) : key;
+}
+
+/**
+ * Compare the lock's `packages` map with the installed one (npm's hidden
+ * lockfile), both keyed by path (`node_modules/a`, `node_modules/a/node_modules/b`).
+ * Pure; the root project (key '') is not a package.
+ *
+ * Stale: an installed version that differs from the lock; a lock entry that
+ * isn't installed and isn't `optional` or `devOptional`; an installed entry
+ * the lock doesn't have. A missing optional or devOptional entry is skipped
+ * and counted: platform fields can't tell "other platform" from "missing"
+ * (five wasm fallbacks carry none), only those flags can. The lock's entries
+ * come first, in lock order, then the installed extras.
+ *
+ * @param {Record<string, { version?: string, optional?: boolean, devOptional?: boolean }>} lockPackages
+ * @param {Record<string, { version?: string }>} installedPackages
+ * @returns {{
+ *   stale: Array<{ name: string, installed: string | null, wanted: string | null }>,
+ *   skipped: number,
+ * }} `installed` is null for a package that isn't installed, `wanted` for one
+ *   the lock doesn't have.
+ */
+export function compareInstall(lockPackages, installedPackages) {
+  const stale = [];
+  let skipped = 0;
+  for (const [key, wanted] of Object.entries(lockPackages)) {
+    if (key === '') continue;
+    const installed = installedPackages[key];
+    if (installed === undefined) {
+      if (wanted.optional || wanted.devOptional) {
+        skipped += 1;
+      } else {
+        stale.push({
+          name: nameOf(key),
+          installed: null,
+          wanted: wanted.version,
+        });
+      }
+    } else if (installed.version !== wanted.version) {
+      stale.push({
+        name: nameOf(key),
+        installed: installed.version,
+        wanted: wanted.version,
+      });
+    }
+  }
+  for (const [key, installed] of Object.entries(installedPackages)) {
+    if (key !== '' && lockPackages[key] === undefined) {
+      stale.push({
+        name: nameOf(key),
+        installed: installed.version,
+        wanted: null,
+      });
+    }
+  }
+  return { stale, skipped };
+}
+
+/**
+ * Read a lockfile's `packages` map.
+ *
+ * @param {string} file
+ * @returns {{ packages: Record<string, object> } | { problem: string }}
+ *   `problem` completes "<file> ...": is missing, can't be read, can't be
+ *   parsed (with the parse error), or has no packages map.
+ */
+function readPackages(file) {
+  let body;
+  try {
+    body = readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return { problem: 'is missing' };
+    return { problem: `can't be read: ${err.message}` };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(body);
+  } catch (err) {
+    return { problem: `can't be parsed: ${err.message}` };
+  }
+  const packages = parsed?.packages;
+  if (
+    packages === null ||
+    typeof packages !== 'object' ||
+    Array.isArray(packages)
+  ) {
+    return { problem: 'has no packages map' };
+  }
+  return { packages };
+}
+
+/** The nearest node_modules at or above `dir`, or null. */
+function findInstall(dir) {
+  for (let at = dir; ; at = path.dirname(at)) {
+    const candidate = path.join(at, NODE_MODULES);
+    // existsSync follows a link, so a junction whose target is gone is not
+    // an install (Node's resolver skips it too).
+    if (existsSync(candidate)) return candidate;
+    if (path.dirname(at) === at) return null;
+  }
+}
+
+/**
+ * Same folder, from two `realpathSync.native` results. Windows paths differ in
+ * case without differing in place, so they compare lowercased there (as
+ * gatePipeName does). The native call already returns the on-disk case for
+ * every part, so no fixture can make this the deciding line; it is the spec's
+ * guard against a spelling that slips through.
+ */
+function sameFolder(a, b) {
+  return process.platform === 'win32'
+    ? a.toLowerCase() === b.toLowerCase()
+    : a === b;
+}
+
+/** process.env without the vars that aim git at another repository. */
+function gitEnv() {
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!REPO_TYING_VARS.has(key.toUpperCase())) env[key] = value;
+  }
+  return env;
+}
+
+/**
+ * Run `git -C <dir> <args>`. Returns the exit status and trimmed stdout when
+ * the exit is one of `okStatuses` (an answer, as `diff --quiet`'s 1 is);
+ * throws a GitError, whose message names the command, when git cannot run,
+ * times out or exits with any other status.
+ *
+ * @param {string} dir
+ * @param {string[]} args
+ * @param {number[]} [okStatuses]
+ * @returns {{ status: number, stdout: string }}
+ */
+function gitAt(dir, args, okStatuses = [0]) {
+  const full = ['-C', dir, ...args];
+  const { status, stdout, stderr } = runGit(full, gitEnv());
+  if (!okStatuses.includes(status)) {
+    throw new GitError(full, stderr.trim() || `exit code ${status}`);
+  }
+  return { status, stdout: stdout.trim() };
+}
+
+function fail(lines) {
+  return { level: 'fail', lines };
+}
+
+/** `a: installed 0.102.0, package-lock.json wants 1.12.3`, one per package. */
+function describeStale(stale) {
+  const lines = stale.slice(0, MAX_NAMED).map(({ name, installed, wanted }) => {
+    if (installed === null) {
+      return `  ${name}: not installed, package-lock.json wants ${wanted}`;
+    }
+    if (wanted === null) {
+      return `  ${name}: installed ${installed}, not in package-lock.json`;
+    }
+    return `  ${name}: installed ${installed}, package-lock.json wants ${wanted}`;
+  });
+  if (stale.length > MAX_NAMED) {
+    lines.push(`  ... and ${stale.length - MAX_NAMED} more`);
+  }
+  return lines;
+}
+
+function whereLines({ root, owner }) {
+  return [`  root:  ${root}`, `  owner: ${owner}`];
+}
+
+/** The fix for an install that is stale for the folder that holds it. */
+function npmCiFix(owner) {
+  return `run \`npm ci\` in ${owner}, once no other test run, dev server or gate uses that install`;
+}
+
+/**
+ * Give this worktree its own install. The junction goes first, and only the
+ * link: `npm ci` through it would rewrite the shared folder.
+ */
+function ownInstallLines(root) {
+  const link = path.join(root, NODE_MODULES);
+  const lines = [];
+  if (lstatOrNull(link) !== null) {
+    const quoted = link.replaceAll("'", "''");
+    lines.push(
+      'Remove the link first, without touching the shared folder: `unlink node_modules` in Git Bash, ' +
+        `or [System.IO.Directory]::Delete('${quoted}', $false) in PowerShell. Never \`rm -r\` or \`rmdir\`.`,
+    );
+  }
+  lines.push(`Then run \`npm ci\` in ${root}.`);
+  return lines;
+}
+
+/** lstat without following a link, or null when nothing is there. */
+function lstatOrNull(file) {
+  try {
+    return lstatSync(file);
+  } catch {
+    return null;
+  }
+}
+
+/** Steps 6a and 6b: root's lock differs from a shared install. */
+function checkSharedInstall(where, installed, rootStale) {
+  const ownerLockFile = path.join(where.owner, LOCK_FILE);
+  const ownerLock = readPackages(ownerLockFile);
+  if ('problem' in ownerLock) {
+    return fail([
+      `${ownerLockFile} ${ownerLock.problem}, so the shared install can't be checked against it.`,
+      ...whereLines(where),
+      `Fix: restore ${ownerLockFile}, then run again.`,
+    ]);
+  }
+  const vsOwner = compareInstall(ownerLock.packages, installed);
+  if (vsOwner.stale.length > 0) {
+    return fail([
+      `The shared node_modules in ${where.owner} is out of step with ${ownerLockFile}.`,
+      ...whereLines(where),
+      ...describeStale(vsOwner.stale),
+      `Fix: ${npmCiFix(where.owner)}.`,
+    ]);
+  }
+  try {
+    return whichSideIsNewer(where, rootStale);
+  } catch (err) {
+    // Every git call in there fails the same way: with a GitError naming the
+    // command. Anything else would be a bug, and its message is as plain.
+    return fail([
+      `This checkout's package-lock.json differs from the shared node_modules in ${where.owner}, and git could not say which side is newer: ${err.message}`,
+      ...whereLines(where),
+      ...describeStale(rootStale),
+      'Fix: resolve the git error above, then run again.',
+    ]);
+  }
+}
+
+/**
+ * Step 6b: the shared install matches its owner and root's lock differs.
+ * Which side is newer comes from the commit the install came from, the
+ * owner's HEAD, not from origin/main. Throws a GitError when git can't say.
+ */
+function whichSideIsNewer(where, rootStale) {
+  const head = gitAt(where.owner, ['rev-parse', 'HEAD']).stdout;
+  const base = gitAt(where.root, ['merge-base', 'HEAD', head]).stdout;
+  // `diff --quiet` exits 0 for no difference and 1 for one; both are answers.
+  const sinceBase = gitAt(
+    where.root,
+    ['diff', '--quiet', base, '--', LOCK_FILE],
+    [0, 1],
+  );
+  if (sinceBase.status === 0) {
+    // Root's lock, uncommitted changes included, is the one at the shared
+    // base: the owner moved on, and the tests ran on its newer packages.
+    return {
+      level: 'warn',
+      lines: [
+        `This checkout's package-lock.json differs from the shared node_modules in ${where.owner}, ` +
+          `but ${where.owner} is ahead of this branch. The tests ran on its newer packages, the ones CI will use once this branch is rebased.`,
+        ...whereLines(where),
+        ...describeStale(rootStale),
+      ],
+    };
+  }
+
+  const sinceOrigin = gitAt(
+    where.root,
+    ['diff', '--quiet', 'origin/main', '--', LOCK_FILE],
+    [0, 1],
+  );
+  if (sinceOrigin.status === 0) {
+    return fail([
+      `${where.owner}'s checkout is behind origin/main: this checkout's package-lock.json is newer than the shared node_modules in ${where.owner}.`,
+      ...whereLines(where),
+      ...describeStale(rootStale),
+      `Fix: once ${where.owner} has caught up with origin/main, ${npmCiFix(where.owner)}.`,
+      `${where.owner} normally catches up at the next push from any session. The post-push hook skips a main folder that is dirty, on another branch, mid-merge or diverged, so if it stays behind, look for a \`skip:\` line in .claude/main-ff.log.`,
+      'To test before that, give this worktree its own install:',
+      ...ownInstallLines(where.root),
+    ]);
+  }
+  return fail([
+    `This branch changes dependencies: its package-lock.json differs from the shared node_modules in ${where.owner}, and ${where.owner} is not behind origin/main.`,
+    ...whereLines(where),
+    ...describeStale(rootStale),
+    'Fix: give this worktree its own install.',
+    ...ownInstallLines(where.root),
+  ]);
+}
+
+/**
+ * Check root's node_modules against its package-lock.json. Never throws for
+ * the cases below (git failures included); a root that does not exist does.
+ *
+ * 1. No install: fail.
+ * 2. No readable hidden lockfile in the install: fail (it is incomplete, or
+ *    being replaced).
+ * 3. No readable root lock: fail, naming the file and the parse error.
+ * 4. Install vs root's lock. In step: `ok`, whoever owns the install.
+ * 5. Stale and root owns the install: fail.
+ * 6. Stale and the install is shared: fail when it is stale for its owner too
+ *    (6a); otherwise git says which side is newer (6b): `warn` when the owner
+ *    has moved on past root, fail when root's lock is newer.
+ *
+ * `lines` are plain text, one per line, with no prefix; empty when `ok`.
+ *
+ * @param {string} root
+ * @returns {{ level: 'ok' | 'warn' | 'fail', lines: string[] }}
+ */
+export function checkDepsSync(root) {
+  const rootReal = realpathSync.native(path.resolve(root));
+  const install = findInstall(rootReal);
+  if (install === null) {
+    return fail([
+      `No node_modules folder at or above ${rootReal}.`,
+      `Fix: run \`npm ci\` in ${rootReal}.`,
+    ]);
+  }
+  const owner = path.dirname(realpathSync.native(install));
+  const where = { root: rootReal, owner };
+
+  const recordFile = path.join(install, RECORD_FILE);
+  const record = readPackages(recordFile);
+  if ('problem' in record) {
+    return fail([
+      `${recordFile} ${record.problem}. The install is incomplete, or a sync is replacing it right now.`,
+      ...whereLines(where),
+      `Fix: if no sync is running, ${npmCiFix(owner)}.`,
+    ]);
+  }
+
+  const lockFile = path.join(rootReal, LOCK_FILE);
+  const lock = readPackages(lockFile);
+  if ('problem' in lock) {
+    return fail([
+      `${lockFile} ${lock.problem}.`,
+      ...whereLines(where),
+      'Fix: restore it (finish or abort the rebase or merge that left it broken), then run again.',
+    ]);
+  }
+
+  const { stale } = compareInstall(lock.packages, record.packages);
+  if (stale.length === 0) return { level: 'ok', lines: [] };
+
+  if (sameFolder(rootReal, owner)) {
+    return fail([
+      `node_modules in ${rootReal} is out of step with package-lock.json: this checkout holds its own install.`,
+      ...whereLines(where),
+      ...describeStale(stale),
+      `Fix: ${npmCiFix(owner)}.`,
+    ]);
+  }
+  return checkSharedInstall(where, record.packages, stale);
+}

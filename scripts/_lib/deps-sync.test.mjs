@@ -1,0 +1,684 @@
+// @vitest-environment node
+
+/**
+ * Tests for scripts/_lib/deps-sync.mjs: does the installed node_modules match
+ * the checkout's package-lock.json, and if not, whose fault is it.
+ *
+ * compareInstall is a table over plain objects. checkDepsSync runs on fixture
+ * folders under the OS temp dir, never the real node_modules: a checkout that
+ * holds its own install, then a "main folder" repo whose install a worktree
+ * reaches through a junction (`fs.symlinkSync(..., 'junction')`, an ordinary
+ * symlink on Linux) or by Node's walk up the parent folders. The steps that
+ * need git run real git against throwaway repos, with git config isolated
+ * from the developer's (see scratch-git.fixtures.mjs). Every fixture commit
+ * gets its own message: the fixtures pin one commit date, so same-parent,
+ * same-tree commits with equal messages would share a SHA.
+ */
+
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { checkDepsSync, compareInstall } from './deps-sync.mjs';
+import { git, makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
+
+setupScratchGit();
+
+/** One `packages` entry. */
+const pkg = (version, flags = {}) => ({ version, ...flags });
+
+/** The lock's `packages` map (it also holds the root project as ''). */
+const lockText = (packages) =>
+  JSON.stringify({
+    name: 'fixture',
+    lockfileVersion: 3,
+    requires: true,
+    packages: { '': { name: 'fixture' }, ...packages },
+  });
+
+/** npm's hidden lockfile: the same map, with no root entry. */
+const recordText = (packages) =>
+  JSON.stringify({
+    name: 'fixture',
+    lockfileVersion: 3,
+    requires: true,
+    packages,
+  });
+
+function writeLock(dir, packages) {
+  writeFileSync(path.join(dir, 'package-lock.json'), lockText(packages));
+}
+
+function writeRecord(dir, packages) {
+  mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
+  writeFileSync(
+    path.join(dir, 'node_modules', '.package-lock.json'),
+    recordText(packages),
+  );
+}
+
+/** A folder with its own lock and its own install. */
+function ownCheckout(lock, installed) {
+  const dir = makeTempDir('deps-sync-own-');
+  writeLock(dir, lock);
+  writeRecord(dir, installed);
+  return dir;
+}
+
+/** The result's lines as one string, for `toContain`. */
+const text = (result) => result.lines.join('\n');
+
+let commits = 0;
+
+/** Write the lock, commit it, with a message no other commit shares. */
+function commitLock(dir, packages, what) {
+  writeLock(dir, packages);
+  git(dir, 'add', '--', 'package-lock.json');
+  commits += 1;
+  git(dir, 'commit', '-q', '-m', `${what} (${commits})`);
+}
+
+// Lock A is what the shared install holds; lock B is a dependency bump.
+const LOCK_A = {
+  'node_modules/x': pkg('1.0.0'),
+  'node_modules/y': pkg('1.0.0'),
+};
+const LOCK_B = {
+  'node_modules/x': pkg('2.0.0'),
+  'node_modules/y': pkg('1.0.0'),
+};
+/** Installed for a lock: every entry except the other platforms' builds. */
+const INSTALLED_A = { ...LOCK_A };
+const INSTALLED_B = { ...LOCK_B };
+
+/**
+ * The main folder, a git repo holding lock A and an install that matches it,
+ * with origin/main at that commit and a worktree `wt` on branch `feature`
+ * below it (the layout the real repo has). `link` puts a junction to the main
+ * folder's node_modules in the worktree; without it the worktree has none and
+ * Node's walk up the parents finds the main folder's.
+ */
+function makeRepoFixture({ link, prefix = 'deps-sync-main-' }) {
+  const main = makeTempDir(prefix);
+  git(main, 'init', '-q', '-b', 'main');
+  writeRecord(main, INSTALLED_A);
+  commitLock(main, LOCK_A, 'base lock');
+  git(main, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  const wt = path.join(main, '.worktrees', 'wt');
+  git(main, 'worktree', 'add', '-q', '-b', 'feature', wt);
+  if (link) {
+    symlinkSync(
+      path.join(main, 'node_modules'),
+      path.join(wt, 'node_modules'),
+      'junction',
+    );
+  }
+  return { main, wt };
+}
+
+/**
+ * The same, with no git: an owner folder holding `ownerLock` and an install
+ * for `installed`, and a separate folder `root` with its own lock, linked to
+ * that install. git here would fail, so a result that needs none proves it
+ * asked for none.
+ */
+function makePlainShared({ ownerLock, installed, rootLock }) {
+  const owner = makeTempDir('deps-sync-owner-');
+  if (ownerLock) writeLock(owner, ownerLock);
+  writeRecord(owner, installed);
+  const root = makeTempDir('deps-sync-root-');
+  writeLock(root, rootLock);
+  symlinkSync(
+    path.join(owner, 'node_modules'),
+    path.join(root, 'node_modules'),
+    'junction',
+  );
+  return { owner, root };
+}
+
+/** Run `fn` with PATH replaced, then put the old value back. */
+function withPath(value, fn) {
+  const before = process.env.PATH;
+  vi.stubEnv('PATH', value);
+  try {
+    return fn();
+  } finally {
+    vi.stubEnv('PATH', before);
+  }
+}
+
+describe('compareInstall', () => {
+  it('finds nothing when the install matches the lock', () => {
+    const lock = { '': { name: 'fixture' }, ...LOCK_A };
+    expect(compareInstall(lock, INSTALLED_A)).toEqual({
+      stale: [],
+      skipped: 0,
+    });
+  });
+
+  it('names an installed version that differs from the lock', () => {
+    const result = compareInstall(
+      { 'node_modules/a': pkg('1.12.3') },
+      { 'node_modules/a': pkg('0.102.0') },
+    );
+    expect(result).toEqual({
+      stale: [{ name: 'a', installed: '0.102.0', wanted: '1.12.3' }],
+      skipped: 0,
+    });
+  });
+
+  it('names a lock entry that is not installed and not optional', () => {
+    const result = compareInstall({ 'node_modules/b': pkg('2.0.0') }, {});
+    expect(result.stale).toEqual([
+      { name: 'b', installed: null, wanted: '2.0.0' },
+    ]);
+  });
+
+  it('still names a missing dev dependency: only optional flags excuse an absence', () => {
+    const result = compareInstall(
+      { 'node_modules/d': pkg('2.0.0', { dev: true }) },
+      {},
+    );
+    expect(result.stale).toEqual([
+      { name: 'd', installed: null, wanted: '2.0.0' },
+    ]);
+  });
+
+  it.each(['optional', 'devOptional'])(
+    'skips a missing entry flagged %s, and counts it',
+    (flag) => {
+      const result = compareInstall(
+        {
+          'node_modules/other-os': pkg('1.0.0', {
+            [flag]: true,
+            os: ['sunos'],
+          }),
+          'node_modules/wasm-fallback': pkg('1.0.0', { [flag]: true }),
+        },
+        {},
+      );
+      expect(result).toEqual({ stale: [], skipped: 2 });
+    },
+  );
+
+  it('names an optional entry that is installed at another version', () => {
+    const result = compareInstall(
+      { 'node_modules/o': pkg('2.0.0', { optional: true }) },
+      { 'node_modules/o': pkg('1.0.0') },
+    );
+    expect(result).toEqual({
+      stale: [{ name: 'o', installed: '1.0.0', wanted: '2.0.0' }],
+      skipped: 0,
+    });
+  });
+
+  it('names an installed entry that the lock does not have', () => {
+    const result = compareInstall({}, { 'node_modules/c': pkg('1.0.0') });
+    expect(result.stale).toEqual([
+      { name: 'c', installed: '1.0.0', wanted: null },
+    ]);
+  });
+
+  it('does not count the lock root entry as a missing package', () => {
+    expect(compareInstall({ '': { name: 'fixture' } }, {})).toEqual({
+      stale: [],
+      skipped: 0,
+    });
+  });
+
+  it('compares nested paths by their whole key and names them without the leading node_modules/', () => {
+    const result = compareInstall(
+      {
+        'node_modules/a': pkg('1.0.0'),
+        'node_modules/a/node_modules/b': pkg('2.0.0'),
+        'node_modules/a/node_modules/gone': pkg('1.0.0'),
+        'node_modules/a/node_modules/skipped': pkg('1.0.0', { optional: true }),
+      },
+      {
+        'node_modules/a': pkg('1.0.0'),
+        // The top-level b is a different package from a's nested b.
+        'node_modules/b': pkg('2.0.0'),
+        'node_modules/a/node_modules/b': pkg('1.0.0'),
+      },
+    );
+    expect(result).toEqual({
+      stale: [
+        { name: 'a/node_modules/b', installed: '1.0.0', wanted: '2.0.0' },
+        { name: 'a/node_modules/gone', installed: null, wanted: '1.0.0' },
+        { name: 'b', installed: '2.0.0', wanted: null },
+      ],
+      skipped: 1,
+    });
+  });
+
+  it('lists the lock entries in lock order, then the installed extras', () => {
+    const result = compareInstall(
+      {
+        'node_modules/m': pkg('1.0.0'),
+        'node_modules/n': pkg('1.0.0'),
+      },
+      {
+        'node_modules/z-extra': pkg('1.0.0'),
+        'node_modules/m': pkg('9.0.0'),
+      },
+    );
+    expect(result.stale.map((entry) => entry.name)).toEqual([
+      'm',
+      'n',
+      'z-extra',
+    ]);
+  });
+});
+
+describe('checkDepsSync: a checkout that holds its own install', () => {
+  it('fails when there is no node_modules at or above the root', () => {
+    const root = makeTempDir('deps-sync-bare-');
+    writeLock(root, LOCK_A);
+    const result = checkDepsSync(root);
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain(root);
+    expect(text(result)).toContain('node_modules');
+    expect(text(result)).toContain(`run \`npm ci\` in ${root}`);
+  });
+
+  it.each([
+    ['is missing (an install being replaced)', undefined, 'is missing'],
+    ['is not JSON', 'not json at all', "can't be parsed"],
+    ['has no packages map', '{"lockfileVersion":3}', 'has no packages map'],
+    ['has a null packages map', '{"packages":null}', 'has no packages map'],
+    ['has an array for packages', '{"packages":[]}', 'has no packages map'],
+  ])(
+    'fails when the hidden lockfile %s, and says a sync may be replacing the install',
+    (_label, body, reason) => {
+      const root = makeTempDir('deps-sync-norecord-');
+      writeLock(root, LOCK_A);
+      mkdirSync(path.join(root, 'node_modules'));
+      if (body !== undefined) {
+        writeFileSync(
+          path.join(root, 'node_modules', '.package-lock.json'),
+          body,
+        );
+      }
+      const result = checkDepsSync(root);
+      expect(result.level).toBe('fail');
+      expect(text(result)).toContain('.package-lock.json');
+      expect(text(result)).toContain(reason);
+      expect(text(result)).toContain('sync is replacing it right now');
+      expect(text(result)).toContain(`run \`npm ci\` in ${root}`);
+    },
+  );
+
+  it("fails when the root's lock is missing, naming the file", () => {
+    const root = makeTempDir('deps-sync-nolock-');
+    writeRecord(root, INSTALLED_A);
+    const result = checkDepsSync(root);
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain(path.join(root, 'package-lock.json'));
+    expect(text(result)).toContain('is missing');
+  });
+
+  it("fails when the root's lock cannot be read, naming the file", () => {
+    const root = makeTempDir('deps-sync-lockdir-');
+    writeRecord(root, INSTALLED_A);
+    // A folder where the file should be: EISDIR, not ENOENT.
+    mkdirSync(path.join(root, 'package-lock.json'));
+    const result = checkDepsSync(root);
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain(path.join(root, 'package-lock.json'));
+    expect(text(result)).toContain("can't be read");
+  });
+
+  it("fails when the root's lock has conflict markers, naming the file and the parse error", () => {
+    const root = makeTempDir('deps-sync-conflict-');
+    writeRecord(root, INSTALLED_A);
+    const conflicted = `<<<<<<< HEAD\n${lockText(LOCK_A)}\n=======\n${lockText(LOCK_B)}\n>>>>>>> feature\n`;
+    writeFileSync(path.join(root, 'package-lock.json'), conflicted);
+    let parseError = '';
+    try {
+      JSON.parse(conflicted);
+    } catch (err) {
+      parseError = err.message;
+    }
+    expect(parseError).not.toBe('');
+    const result = checkDepsSync(root);
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain(path.join(root, 'package-lock.json'));
+    expect(text(result)).toContain(`can't be parsed: ${parseError}`);
+  });
+
+  it('passes, with no lines, when the install matches the lock; optional entries that are not installed do not count', () => {
+    const lock = {
+      ...LOCK_A,
+      'node_modules/@native/other-os': pkg('1.0.0', {
+        optional: true,
+        os: ['sunos'],
+      }),
+    };
+    const root = ownCheckout(lock, INSTALLED_A);
+    expect(checkDepsSync(root)).toEqual({ level: 'ok', lines: [] });
+  });
+
+  it('fails on a stale install, naming root, owner, the package and the fix', () => {
+    const root = ownCheckout(
+      { 'node_modules/@anthropic-ai/sdk': pkg('1.12.3') },
+      { 'node_modules/@anthropic-ai/sdk': pkg('0.102.0') },
+    );
+    const result = checkDepsSync(root);
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain(`root:  ${root}`);
+    expect(text(result)).toContain(`owner: ${root}`);
+    expect(text(result)).toContain(
+      '@anthropic-ai/sdk: installed 0.102.0, package-lock.json wants 1.12.3',
+    );
+    expect(text(result)).toContain(
+      `run \`npm ci\` in ${root}, once no other test run, dev server or gate uses that install`,
+    );
+  });
+
+  it('names a missing package and an extra one as well as a version that differs', () => {
+    const root = ownCheckout(
+      { 'node_modules/a': pkg('2.0.0'), 'node_modules/b': pkg('1.0.0') },
+      { 'node_modules/a': pkg('1.0.0'), 'node_modules/c': pkg('3.0.0') },
+    );
+    const result = checkDepsSync(root);
+    expect(text(result)).toContain(
+      'a: installed 1.0.0, package-lock.json wants 2.0.0',
+    );
+    expect(text(result)).toContain(
+      'b: not installed, package-lock.json wants 1.0.0',
+    );
+    expect(text(result)).toContain(
+      'c: installed 3.0.0, not in package-lock.json',
+    );
+  });
+
+  it.each([
+    [10, 10, false],
+    [11, 10, '... and 1 more'],
+    [12, 10, '... and 2 more'],
+  ])(
+    'with %i stale packages, names %i and says what is left',
+    (stale, named, more) => {
+      const lock = {};
+      const installed = {};
+      for (let i = 0; i < stale; i += 1) {
+        const name = `node_modules/p${String(i).padStart(2, '0')}`;
+        lock[name] = pkg('2.0.0');
+        installed[name] = pkg('1.0.0');
+      }
+      const result = checkDepsSync(ownCheckout(lock, installed));
+      const namedLines = result.lines.filter((line) =>
+        line.includes('installed 1.0.0, package-lock.json wants 2.0.0'),
+      );
+      expect(namedLines).toHaveLength(named);
+      if (more) expect(text(result)).toContain(more);
+      else expect(text(result)).not.toContain('... and');
+    },
+  );
+
+  it('is still its own owner when the root is spelled with forward slashes and another drive-letter case', () => {
+    const root = ownCheckout(
+      { 'node_modules/a': pkg('2.0.0') },
+      { 'node_modules/a': pkg('1.0.0') },
+    );
+    // On Linux there is no drive letter: a path with a `.` step instead.
+    const spelled =
+      process.platform === 'win32'
+        ? `${root[0] === root[0].toUpperCase() ? root[0].toLowerCase() : root[0].toUpperCase()}${root.slice(1)}`.replaceAll(
+            '\\',
+            '/',
+          )
+        : `${root}/./`;
+    expect(spelled).not.toBe(root);
+    const result = checkDepsSync(spelled);
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain('holds its own install');
+    expect(text(result)).not.toContain('shared');
+    expect(text(result)).toContain(`root:  ${root}`);
+  });
+});
+
+describe('checkDepsSync: a shared install, no git needed', () => {
+  it("passes when the shared install matches the root's lock, and the root is not even a git repo", () => {
+    const { root } = makePlainShared({
+      ownerLock: LOCK_A,
+      installed: INSTALLED_A,
+      rootLock: LOCK_A,
+    });
+    expect(checkDepsSync(root)).toEqual({ level: 'ok', lines: [] });
+  });
+
+  it("passes when the shared install matches the root's lock although the owner's own lock has moved on", () => {
+    const { root } = makePlainShared({
+      ownerLock: LOCK_B,
+      installed: INSTALLED_A,
+      rootLock: LOCK_A,
+    });
+    expect(checkDepsSync(root)).toEqual({ level: 'ok', lines: [] });
+  });
+
+  it("fails when the shared install is stale for its owner, listing its differences from the owner's lock", () => {
+    const { owner, root } = makePlainShared({
+      ownerLock: { 'node_modules/x': pkg('2.0.0') },
+      installed: { 'node_modules/x': pkg('1.0.0') },
+      rootLock: { 'node_modules/x': pkg('3.0.0') },
+    });
+    const result = checkDepsSync(root);
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain(`shared node_modules in ${owner}`);
+    expect(text(result)).toContain(`root:  ${root}`);
+    expect(text(result)).toContain(`owner: ${owner}`);
+    expect(text(result)).toContain(
+      'x: installed 1.0.0, package-lock.json wants 2.0.0',
+    );
+    expect(text(result)).not.toContain('wants 3.0.0');
+    expect(text(result)).toContain(
+      `run \`npm ci\` in ${owner}, once no other test run, dev server or gate uses that install`,
+    );
+  });
+
+  it.each([
+    ['is missing', undefined, 'is missing'],
+    ['cannot be parsed', '{ nope', "can't be parsed"],
+  ])(
+    'fails, naming the file, when the owner lock %s',
+    (_label, body, reason) => {
+      const { owner, root } = makePlainShared({
+        installed: INSTALLED_A,
+        rootLock: LOCK_B,
+      });
+      if (body !== undefined) {
+        writeFileSync(path.join(owner, 'package-lock.json'), body);
+      }
+      const result = checkDepsSync(root);
+      expect(result.level).toBe('fail');
+      expect(text(result)).toContain(path.join(owner, 'package-lock.json'));
+      expect(text(result)).toContain(reason);
+    },
+  );
+});
+
+describe('checkDepsSync: a shared install, which side is newer', () => {
+  it('warns and runs when the owner has moved on past the root (the tests ran on the newer packages)', () => {
+    const { main, wt } = makeRepoFixture({ link: true });
+    commitLock(main, LOCK_B, 'owner moves on');
+    writeRecord(main, INSTALLED_B);
+
+    const result = checkDepsSync(wt);
+
+    expect(result.level).toBe('warn');
+    expect(text(result)).toContain(`root:  ${wt}`);
+    expect(text(result)).toContain(`owner: ${main}`);
+    expect(text(result)).toContain(
+      'x: installed 2.0.0, package-lock.json wants 1.0.0',
+    );
+    expect(text(result)).toContain('newer packages');
+  });
+
+  it.each(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'])(
+    'asks git about the folders it was given, not the repository a hook points %s at',
+    (name) => {
+      const { main, wt } = makeRepoFixture({ link: true });
+      commitLock(main, LOCK_B, 'owner moves on');
+      writeRecord(main, INSTALLED_B);
+      const decoy = makeTempDir('deps-sync-decoy-');
+      git(decoy, 'init', '-q');
+      const decoyValue =
+        name === 'GIT_INDEX_FILE'
+          ? path.join(decoy, '.git', 'no-such-index')
+          : name === 'GIT_DIR'
+            ? path.join(decoy, '.git')
+            : decoy;
+      const before = process.env[name];
+      vi.stubEnv(name, decoyValue);
+      try {
+        expect(checkDepsSync(wt).level).toBe('warn');
+      } finally {
+        vi.stubEnv(name, before);
+      }
+    },
+  );
+
+  it('fails with the "behind origin/main" message when the root is rebased past an owner that lags', () => {
+    const { main, wt } = makeRepoFixture({ link: true });
+    commitLock(wt, LOCK_B, 'bump on origin/main');
+    git(wt, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+
+    const result = checkDepsSync(wt);
+
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain(`${main}'s checkout is behind origin/main`);
+    expect(text(result)).toContain(`root:  ${wt}`);
+    expect(text(result)).toContain(`owner: ${main}`);
+    expect(text(result)).toContain(
+      'x: installed 1.0.0, package-lock.json wants 2.0.0',
+    );
+    expect(text(result)).toContain('skip:');
+    expect(text(result)).toContain('.claude/main-ff.log');
+    expect(text(result)).toContain(`run \`npm ci\` in ${main}`);
+    expect(text(result)).toContain('own install');
+  });
+
+  it.each([
+    ['committed', (wt) => commitLock(wt, LOCK_B, 'branch bumps x')],
+    ['uncommitted', (wt) => writeLock(wt, LOCK_B)],
+  ])(
+    'fails with the "own install" message when this branch changes the lock (%s), with the junction removal first',
+    (_label, change) => {
+      const { main, wt } = makeRepoFixture({ link: true });
+      change(wt);
+
+      const result = checkDepsSync(wt);
+
+      expect(result.level).toBe('fail');
+      expect(text(result)).toContain('This branch changes dependencies');
+      expect(text(result)).not.toContain(`${main}'s checkout is behind`);
+      expect(text(result)).toContain(`root:  ${wt}`);
+      expect(text(result)).toContain(`owner: ${main}`);
+      expect(text(result)).toContain('unlink node_modules');
+      expect(text(result)).toContain(
+        `[System.IO.Directory]::Delete('${path.join(wt, 'node_modules')}', $false)`,
+      );
+      expect(text(result)).toContain('Never `rm -r` or `rmdir`');
+      expect(text(result)).toContain(`run \`npm ci\` in ${wt}`);
+    },
+  );
+
+  it("doubles an apostrophe in the PowerShell command, so a folder named o'brien stays one string", () => {
+    const { wt } = makeRepoFixture({ link: true, prefix: "deps-sync-o'b-" });
+    commitLock(wt, LOCK_B, 'branch bumps x');
+
+    const result = checkDepsSync(wt);
+
+    const doubled = path.join(wt, 'node_modules').replaceAll("'", "''");
+    expect(doubled).toContain("o''b");
+    expect(text(result)).toContain(
+      `[System.IO.Directory]::Delete('${doubled}', $false)`,
+    );
+  });
+
+  it('finds a shared install by walking up from a worktree with no node_modules, and passes when the lock matches', () => {
+    const { wt } = makeRepoFixture({ link: false });
+    expect(checkDepsSync(wt)).toEqual({ level: 'ok', lines: [] });
+  });
+
+  it('walks up too when the branch changes the lock, and leaves the junction removal out of the message', () => {
+    const { main, wt } = makeRepoFixture({ link: false });
+    commitLock(wt, LOCK_B, 'branch bumps x');
+
+    const result = checkDepsSync(wt);
+
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain(`owner: ${main}`);
+    expect(text(result)).toContain('This branch changes dependencies');
+    expect(text(result)).not.toContain('unlink');
+    expect(text(result)).not.toContain('Directory]::Delete');
+    expect(text(result)).toContain(`run \`npm ci\` in ${wt}`);
+  });
+
+  it("fails with git's error when the owner is not a git repository", () => {
+    const { owner, root } = makePlainShared({
+      ownerLock: LOCK_A,
+      installed: INSTALLED_A,
+      rootLock: LOCK_B,
+    });
+    // Without a ceiling, git looks above the temp dir for a repository.
+    const before = process.env.GIT_CEILING_DIRECTORIES;
+    vi.stubEnv('GIT_CEILING_DIRECTORIES', path.dirname(owner));
+    try {
+      const result = checkDepsSync(root);
+      expect(result.level).toBe('fail');
+      expect(text(result)).toContain('could not say which side is newer');
+      expect(text(result)).toContain(`git -C ${owner} rev-parse HEAD`);
+      expect(text(result)).toContain('not a git repository');
+    } finally {
+      vi.stubEnv('GIT_CEILING_DIRECTORIES', before);
+    }
+  });
+
+  it("fails with git's error when the owner's commit is not in the root's repository", () => {
+    const { main } = makeRepoFixture({ link: true });
+    // A separate repo that shares main's install: main's HEAD is an unknown
+    // object to it, so merge-base cannot run.
+    const lone = makeTempDir('deps-sync-lone-');
+    git(lone, 'init', '-q', '-b', 'main');
+    commitLock(lone, LOCK_B, 'unrelated history');
+    symlinkSync(
+      path.join(main, 'node_modules'),
+      path.join(lone, 'node_modules'),
+      'junction',
+    );
+
+    const result = checkDepsSync(lone);
+
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain('could not say which side is newer');
+    expect(text(result)).toContain(`git -C ${lone} merge-base HEAD`);
+    expect(text(result)).toContain(`root:  ${lone}`);
+    expect(text(result)).toContain(`owner: ${main}`);
+  });
+
+  it('fails when git cannot be started', () => {
+    const { main, wt } = makeRepoFixture({ link: true });
+    commitLock(main, LOCK_B, 'owner moves on');
+    writeRecord(main, INSTALLED_B);
+    const noGit = makeTempDir('deps-sync-no-git-');
+
+    const result = withPath(noGit, () => checkDepsSync(wt));
+
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain('could not say which side is newer');
+    expect(text(result)).toContain('ENOENT');
+  });
+
+  it("fails with git's error when origin/main cannot be read", () => {
+    const { wt } = makeRepoFixture({ link: true });
+    commitLock(wt, LOCK_B, 'branch bumps x');
+    git(wt, 'update-ref', '-d', 'refs/remotes/origin/main');
+
+    const result = checkDepsSync(wt);
+
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain('could not say which side is newer');
+    expect(text(result)).toContain('diff --quiet origin/main');
+  });
+});
