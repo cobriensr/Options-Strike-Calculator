@@ -2,7 +2,7 @@
 # The Dockerfile deliberately installs only requirements.txt, so none of
 # the tools below ship in the production image.
 -r requirements.txt
-pytest>=8.0.0
+pytest>=9.2.0
 pytest-cov>=6.0
 # Writes the archive test fixtures in the production Parquet type,
 # timestamp[ns, tz=UTC] (what ml/src/archive_convert.py wrote via pyarrow).
