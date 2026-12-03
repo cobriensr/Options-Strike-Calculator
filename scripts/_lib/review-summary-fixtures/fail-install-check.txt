@@ -1,0 +1,9 @@
+
+> 0dte-strike-calculator@1.0.0 prereview
+> node scripts/check-deps-sync.mjs
+
+deps-sync: node_modules in F:\dev\strike-calculator is out of step with package-lock.json: this checkout holds its own install.
+deps-sync:   root:  F:\dev\strike-calculator
+deps-sync:   owner: F:\dev\strike-calculator
+deps-sync:   @anthropic-ai/sdk: installed 0.102.0, package-lock.json wants 1.12.3
+deps-sync: Fix: run `npm ci` in F:\dev\strike-calculator, once no other test run, dev server or gate uses that install.

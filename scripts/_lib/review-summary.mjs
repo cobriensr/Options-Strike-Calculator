@@ -10,6 +10,12 @@
  * the log ends in, without a result line, counts as failed: a killed or
  * truncated run must not read as a pass.
  *
+ * Before either, npm's `prereview` script checks node_modules against
+ * package-lock.json (scripts/check-deps-sync.mjs). When it fails, the gate
+ * stops there and the log holds only its `deps-sync: ` lines. They are shown
+ * as an `install check` line ahead of everything else, and only for a log that
+ * has such lines; a `deps-sync: warning: ` line fails nothing.
+ *
  * Before the chain starts, `npm run review` takes the machine-wide gate lock
  * (scripts/review-gate.mjs `run`) and may wait for it. What it prints then,
  * and nothing printed after the type-check banner, is a zone of its own in
@@ -94,6 +100,11 @@ const SHELL_PREFIX = /^\S+ : /;
 // `review-gate run: ...` (a usage problem, such as no review:steps).
 const GATE_WAITING = /^(?:\S+ : )?review-gate: waiting for the gate\b/;
 const GATE_RUN_FAILED = /^(?:\S+ : )?review-gate run(?: failed)?: /;
+// The install check, `prereview` (scripts/check-deps-sync.mjs), runs before
+// `run` and prints a `deps-sync: <line>` for each line of its failure. A
+// `deps-sync: warning: ` line is the Vitest globalSetup's warning, which fails
+// nothing.
+const INSTALL_CHECK_FAILED = /^(?:\S+ : )?deps-sync: (?!warning: )/;
 // The runner (gate-runner.mjs) prints this when the chain outlives the hold
 // cap. It is matched by the start of the line only: the wait-cap message says
 // "hold cap" too, and so can any test.
@@ -187,6 +198,7 @@ function emptyScan() {
     sealLine: '',
     gateWaiting: [],
     gateFailure: '',
+    installCheck: [],
     /** @type {{ id: string, line: string } | null} */
     holdCap: null,
   };
@@ -323,6 +335,10 @@ function scanLine(scan, line, state, root) {
     return;
   }
   if (state.zone < ZONE['type-check']) {
+    if (INSTALL_CHECK_FAILED.test(line)) {
+      scan.installCheck.push(withoutShellPrefix(line));
+      return;
+    }
     if (GATE_WAITING.test(line)) {
       scan.gateWaiting.push(withoutShellPrefix(line));
       return;
@@ -433,6 +449,21 @@ function capped(list) {
   ];
 }
 
+/**
+ * The `install check` line: null unless the log holds a failure of the
+ * `prereview` script, whose first lines are the details.
+ *
+ * @returns {{ status: 'fail', details: string[], note: string } | null}
+ */
+function settleInstallCheck(scan) {
+  if (scan.installCheck.length === 0) return null;
+  return {
+    status: 'fail',
+    details: capped(scan.installCheck.map(clip)),
+    note: '',
+  };
+}
+
 /** The detail lines for a stage that failed on evidence. */
 function detailsFor(id, scan) {
   switch (id) {
@@ -505,6 +536,7 @@ export function parseReviewLog(text, { root } = {}) {
   const chainStarted =
     state.zone >= ZONE['type-check'] || scan.clearFailed !== '';
   const gate = settleGate(scan, chainStarted);
+  const installCheck = settleInstallCheck(scan);
   // The review banner alone makes type-check "seen". A log that ends in the
   // gate zone never started the chain, so type-check was not reached.
   if (gate !== null && !chainStarted) scan.evidence['type-check'].seen = false;
@@ -546,10 +578,11 @@ export function parseReviewLog(text, { root } = {}) {
   });
 
   return {
-    recognised: reached >= 0 || gate !== null,
+    recognised: reached >= 0 || gate !== null || installCheck !== null,
     stages,
     sealLine: scan.sealLine,
     gate,
+    installCheck,
   };
 }
 
@@ -560,10 +593,16 @@ export function parseReviewLog(text, { root } = {}) {
  * @param {ReturnType<typeof parseReviewLog>} parsed
  * @returns {string[]}
  */
-function formatSummary({ stages, sealLine, gate }) {
+function formatSummary({ stages, sealLine, gate, installCheck }) {
   const lines = [];
-  const all =
-    gate === null ? stages : [{ label: 'gate lock', ...gate }, ...stages];
+  // The install check runs before the gate lock, so it comes first.
+  const all = [
+    ...(installCheck === null
+      ? []
+      : [{ label: 'install check', ...installCheck }]),
+    ...(gate === null ? [] : [{ label: 'gate lock', ...gate }]),
+    ...stages,
+  ];
   for (const { label, status, details, note } of all) {
     const suffix = note ? `  ${note}` : '';
     lines.push(`${label.padEnd(LABEL_WIDTH)}${status}${suffix}`);
@@ -584,6 +623,7 @@ export function summarizeReviewLog(text, options) {
   const parsed = parseReviewLog(text, options);
   const ok =
     parsed.recognised &&
+    parsed.installCheck === null &&
     (parsed.gate === null || parsed.gate.status === 'pass') &&
     parsed.stages.every((stage) => stage.status === 'pass');
   return {

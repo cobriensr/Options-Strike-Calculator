@@ -84,6 +84,15 @@ function afterTypeCheck(extra) {
   return `${lines.slice(0, banner + 1).join('\n')}\n\n${extra}\n`;
 }
 
+/** `log` with `lines` inserted before the first line that starts `before`. */
+function insertBefore(log, before, ...lines) {
+  const all = log.split('\n');
+  const at = all.findIndex((l) => l.startsWith(before));
+  expect(at, `no line starts with ${before}`).toBeGreaterThanOrEqual(0);
+  all.splice(at, 0, ...lines);
+  return all.join('\n');
+}
+
 describe('STAGES', () => {
   it('lists the eight stages of `npm run review`, in chain order', () => {
     expect(STAGES.map((s) => s.id)).toEqual(IDS);
@@ -615,15 +624,6 @@ describe('the machine-wide gate lock (the `run` header, waiting, and the two cap
       (l) => !l.startsWith(' ') && !l.startsWith('review-gate: sealed'),
     );
 
-  /** `log` with `lines` inserted before the first line that starts `before`. */
-  function insertBefore(log, before, ...lines) {
-    const all = log.split('\n');
-    const at = all.findIndex((l) => l.startsWith(before));
-    expect(at, `no line starts with ${before}`).toBeGreaterThanOrEqual(0);
-    all.splice(at, 0, ...lines);
-    return all.join('\n');
-  }
-
   describe('a run that waited its turn and then passed', () => {
     const log = fixture('pass-after-wait.txt');
 
@@ -845,6 +845,106 @@ describe('the machine-wide gate lock (the `run` header, waiting, and the two cap
   });
 });
 
+describe('a gate that stopped at the install check (the `prereview` script)', () => {
+  // `prereview` runs `node scripts/check-deps-sync.mjs` before the gate takes
+  // its lock or starts the chain. On a stale or half-deleted install it prints
+  // `deps-sync: <line>` lines and npm stops: no gate lock line, no type-check
+  // banner. A `deps-sync: warning:` line is not a failure.
+  const log = fixture('fail-install-check.txt');
+  const DEPS_LINES = log.split('\n').filter((l) => l.startsWith('deps-sync: '));
+  const TYPECHECK_BANNER = '> 0dte-strike-calculator@1.0.0 type-check';
+
+  it('fails an `install check` line, first, with the deps-sync lines under it, and reaches no stage', () => {
+    expect(DEPS_LINES).toHaveLength(5);
+    const summary = summarizeReviewLog(log);
+
+    expect(summary.recognised).toBe(true);
+    expect(summary.ok).toBe(false);
+    expect(statusesOf(log)).toEqual(expectedStatuses(0, false));
+    expect(summary.lines[0]).toBe('install check       fail');
+    expect(summary.lines.slice(1, 6)).toEqual(DEPS_LINES.map((l) => `  ${l}`));
+  });
+
+  it('reads the lines the same behind the PowerShell "npm : " prefix', () => {
+    const prefixed = log.replace(
+      'deps-sync: node_modules',
+      'npm : deps-sync: node_modules',
+    );
+    expect(prefixed).not.toBe(log);
+
+    expect(summarizeReviewLog(prefixed)).toEqual(summarizeReviewLog(log));
+    expect(summarizeReviewLog(prefixed).lines.join('\n')).not.toContain(
+      'npm :',
+    );
+  });
+
+  it('caps the detail at five lines and counts the rest', () => {
+    const more = Array.from(
+      { length: 4 },
+      (_, i) =>
+        `deps-sync:   p${i}: installed 1.0.0, package-lock.json wants 2.0.0`,
+    );
+    const long = insertBefore(log, 'deps-sync: Fix:', ...more);
+
+    const { lines } = summarizeReviewLog(long);
+    expect(lines.slice(0, 7)).toEqual([
+      'install check       fail',
+      ...DEPS_LINES.slice(0, 4).map((l) => `  ${l}`),
+      `  ${more[0]}`,
+      '  ... and 4 more',
+    ]);
+    expect(lines).toHaveLength(7 + STAGES.length);
+  });
+
+  it('is not fooled by a warning line, which is no failure', () => {
+    const warned = insertBefore(
+      fixture('pass.txt'),
+      TYPECHECK_BANNER,
+      'deps-sync: warning: This checkout lock is behind the shared install',
+    );
+
+    expect(statusesOf(warned)).toEqual(expectedStatuses(8, false));
+    expect(summarizeReviewLog(warned).ok).toBe(true);
+    expect(summarizeReviewLog(warned).lines[0]).toMatch(/^type-check\s+pass$/);
+  });
+
+  it('is not recognised from a warning line alone', () => {
+    const summary = summarizeReviewLog(
+      'deps-sync: warning: This checkout lock is behind the shared install\n',
+    );
+    expect(summary.recognised).toBe(false);
+    expect(summary.lines).toEqual([]);
+  });
+
+  it('ignores deps-sync text that a test prints inside the chain', () => {
+    // Vitest output can say anything. Once type-check has started, the install
+    // check is long over.
+    const noisy = insertBefore(
+      fixture('pass.txt'),
+      ' RUN',
+      'deps-sync: a test printing this',
+    );
+
+    expect(statusesOf(noisy)).toEqual(expectedStatuses(8, false));
+    expect(summarizeReviewLog(noisy).ok).toBe(true);
+    expect(summarizeReviewLog(noisy).lines[0]).toMatch(/^type-check\s+pass$/);
+  });
+
+  it('is not ok when the install check failed, even if every stage after it passed', () => {
+    // Not a log `npm run review` makes (a failed `prereview` starts no chain),
+    // but two logs run together must not read as a pass.
+    const both = insertBefore(
+      fixture('pass.txt'),
+      TYPECHECK_BANNER,
+      'deps-sync: node_modules in F:\\x is out of step with package-lock.json',
+    );
+
+    expect(statusesOf(both)).toEqual(expectedStatuses(8, false));
+    expect(summarizeReviewLog(both).lines[0]).toBe('install check       fail');
+    expect(summarizeReviewLog(both).ok).toBe(false);
+  });
+});
+
 describe('the "npm : " prefix Windows PowerShell 5.1 puts on the first stderr line', () => {
   /** `log` with `npm : ` in front of its first line that starts with `start`. */
   function prefixed(log, start) {
@@ -922,6 +1022,16 @@ describe('review-summary CLI', { timeout: CHILD_TEST_TIMEOUT }, () => {
     expect(result.status).toBe(1);
     expect(result.stdout.split('\n')[0]).toMatch(/^gate lock\s+fail$/);
     expect(result.stdout).toContain('gave up after waiting 120 min');
+  });
+
+  it('exits 1 for a gate that stopped at the install check, and prints why first', () => {
+    const result = run([fixturePath('fail-install-check.txt')]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBe('');
+    const lines = result.stdout.split('\n');
+    expect(lines[0]).toMatch(/^install check\s+fail$/);
+    expect(lines[1]).toContain('deps-sync: node_modules in ');
   });
 
   it('exits 1 for a run killed at the hold cap, and says which stage', () => {
