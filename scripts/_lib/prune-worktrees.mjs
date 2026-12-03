@@ -71,6 +71,7 @@ import path from 'node:path';
 import {
   GitError,
   git as gitWithEnv,
+  gitEnv,
   runGit as runGitWithEnv,
 } from './git-run.mjs';
 
@@ -102,41 +103,10 @@ const HOUR_MS = 60 * 60 * 1000;
 const MAX_NAMED = 3;
 
 /**
- * Env vars that tie git to one repository, index or object store: the list
- * `git rev-parse --local-env-vars` prints. A git hook exports some of them
- * (GIT_DIR, GIT_INDEX_FILE), and inherited they would aim every `-C <dir>`
- * call below at the hook's repository instead of the worktree named.
+ * Shared runGit, always with gitEnv() (git-run.mjs): a hook's GIT_DIR would
+ * aim every `-C <dir>` call here at the hook's repository instead of the
+ * worktree named, and no call here can pass another env.
  */
-const LOCAL_ENV_VARS = Object.freeze([
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_CONFIG',
-  'GIT_CONFIG_PARAMETERS',
-  'GIT_CONFIG_COUNT',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_IMPLICIT_WORK_TREE',
-  'GIT_GRAFT_FILE',
-  'GIT_INDEX_FILE',
-  'GIT_NO_REPLACE_OBJECTS',
-  'GIT_REPLACE_REF_BASE',
-  'GIT_PREFIX',
-  'GIT_SHALLOW_FILE',
-  'GIT_COMMON_DIR',
-]);
-
-/**
- * The env for every git call here: process.env without LOCAL_ENV_VARS, read
- * at call time. Exported for scripts/_lib/session-status.mjs, which runs git
- * asynchronously and so cannot use this module's runGit and git.
- */
-export function gitEnv() {
-  const env = { ...process.env };
-  for (const name of LOCAL_ENV_VARS) delete env[name];
-  return env;
-}
-
-/** Shared runGit, always with gitEnv(): no call here can pass another env. */
 function runGit(args) {
   return runGitWithEnv(args, gitEnv());
 }

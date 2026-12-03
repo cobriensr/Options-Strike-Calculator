@@ -23,7 +23,7 @@
  */
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { GitError, runGit } from './git-run.mjs';
+import { GitError, gitEnv, runGit } from './git-run.mjs';
 
 /** Stale packages named in one message; the rest are counted. */
 const MAX_NAMED = 10;
@@ -34,14 +34,6 @@ const LOCK_FILE = 'package-lock.json';
 const RECORD_FILE = '.package-lock.json';
 
 const NODE_MODULES = 'node_modules';
-
-/**
- * Env vars a git hook exports that tie git to one repository or index. This
- * check runs `git -C <dir>` on other folders, and GIT_DIR (set in a linked
- * worktree's hook) would override that `-C`. The three that hooks set; config
- * variables stay, so a caller's config isolation holds.
- */
-const REPO_TYING_VARS = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']);
 
 /** A key of a `packages` map, as a package name: without the leading folder. */
 function nameOf(key) {
@@ -111,7 +103,9 @@ export function compareInstall(lockPackages, installedPackages) {
  * @param {string} file
  * @returns {{ packages: Record<string, object> } | { problem: string }}
  *   `problem` completes "<file> ...": is missing, can't be read, can't be
- *   parsed (with the parse error), or has no packages map.
+ *   parsed (with the parse error), has no packages map, or has a malformed
+ *   entry (the first value in the map that is not an object, named by its
+ *   key), so that compareInstall only ever reads object entries.
  */
 function readPackages(file) {
   let body;
@@ -134,6 +128,11 @@ function readPackages(file) {
     Array.isArray(packages)
   ) {
     return { problem: 'has no packages map' };
+  }
+  for (const [key, entry] of Object.entries(packages)) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { problem: `has a malformed entry "${key}"` };
+    }
   }
   return { packages };
 }
@@ -162,17 +161,10 @@ function sameFolder(a, b) {
     : a === b;
 }
 
-/** process.env without the vars that aim git at another repository. */
-function gitEnv() {
-  const env = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (!REPO_TYING_VARS.has(key.toUpperCase())) env[key] = value;
-  }
-  return env;
-}
-
 /**
- * Run `git -C <dir> <args>`. Returns the exit status and trimmed stdout when
+ * Run `git -C <dir> <args>`, with git-run.mjs's gitEnv(): this check aims git
+ * at other folders, and a hook's GIT_DIR (set in a linked worktree's hook)
+ * would override that `-C`. Returns the exit status and trimmed stdout when
  * the exit is one of `okStatuses` (an answer, as `diff --quiet`'s 1 is);
  * throws a GitError, whose message names the command, when git cannot run,
  * times out or exits with any other status.
@@ -223,20 +215,21 @@ function npmCiFix(owner) {
 
 /**
  * Give this worktree its own install. The junction goes first, and only the
- * link: `npm ci` through it would rewrite the shared folder.
+ * link: `npm ci` through it would rewrite the shared folder. With no link in
+ * root (Node walked up to the shared folder), there is no removal step, so the
+ * install step is not a "Then".
  */
 function ownInstallLines(root) {
   const link = path.join(root, NODE_MODULES);
-  const lines = [];
-  if (lstatOrNull(link) !== null) {
-    const quoted = link.replaceAll("'", "''");
-    lines.push(
-      'Remove the link first, without touching the shared folder: `unlink node_modules` in Git Bash, ' +
-        `or [System.IO.Directory]::Delete('${quoted}', $false) in PowerShell. Never \`rm -r\` or \`rmdir\`.`,
-    );
+  if (lstatOrNull(link) === null) {
+    return [`Run \`npm ci\` in ${root}.`];
   }
-  lines.push(`Then run \`npm ci\` in ${root}.`);
-  return lines;
+  const quoted = link.replaceAll("'", "''");
+  return [
+    'Remove the link first, without touching the shared folder: `unlink node_modules` in Git Bash, ' +
+      `or [System.IO.Directory]::Delete('${quoted}', $false) in PowerShell. Never \`rm -r\` or \`rmdir\`.`,
+    `Then run \`npm ci\` in ${root}.`,
+  ];
 }
 
 /** lstat without following a link, or null when nothing is there. */
@@ -272,7 +265,9 @@ function checkSharedInstall(where, installed, rootStale) {
     return whichSideIsNewer(where, rootStale);
   } catch (err) {
     // Every git call in there fails the same way: with a GitError naming the
-    // command. Anything else would be a bug, and its message is as plain.
+    // command. Anything else is a bug, and reporting it as "git could not say"
+    // would send the reader to git: let it throw.
+    if (!(err instanceof GitError)) throw err;
     return fail([
       `This checkout's package-lock.json differs from the shared node_modules in ${where.owner}, and git could not say which side is newer: ${err.message}`,
       ...whereLines(where),
@@ -337,12 +332,14 @@ function whichSideIsNewer(where, rootStale) {
 
 /**
  * Check root's node_modules against its package-lock.json. Never throws for
- * the cases below (git failures included); a root that does not exist does.
+ * the cases below (git failures included); a root that does not exist does,
+ * and so does an error that is a bug in this module, not a failure of git.
  *
  * 1. No install: fail.
- * 2. No readable hidden lockfile in the install: fail (it is incomplete, or
- *    being replaced).
- * 3. No readable root lock: fail, naming the file and the parse error.
+ * 2. No usable hidden lockfile in the install (missing, unreadable, not JSON,
+ *    no packages map, a malformed entry): fail (it is incomplete, or being
+ *    replaced).
+ * 3. No usable root lock, by the same test: fail, naming the file and why.
  * 4. Install vs root's lock. In step: `ok`, whoever owns the install.
  * 5. Stale and root owns the install: fail.
  * 6. Stale and the install is shared: fail when it is stale for its owner too

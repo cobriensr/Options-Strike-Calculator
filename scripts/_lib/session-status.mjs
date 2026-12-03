@@ -36,11 +36,15 @@
 import { execFile } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { parseArgs as parseNodeArgs } from 'node:util';
-import { GIT_TIMEOUT_MS, GitError, gitTimeoutError } from './git-run.mjs';
+import {
+  GIT_TIMEOUT_MS,
+  GitError,
+  gitEnv,
+  gitTimeoutError,
+} from './git-run.mjs';
 import {
   checkInUse,
   checkSettled,
-  gitEnv,
   parseWorktreeList,
   pruneName,
 } from './prune-worktrees.mjs';
@@ -586,9 +590,9 @@ export function formatReport(report) {
  * stuck git (a credential prompt under `--fetch`, an index lock) would hang
  * the command for good. One killed at the limit rejects with a GitError whose
  * detail says it timed out, and not with what it had printed by then, which
- * says nothing about the cause. The env is prune-worktrees.mjs's `gitEnv()`: a
- * git hook exports GIT_DIR and GIT_INDEX_FILE, which would aim every
- * `-C <dir>` call here at the hook's repository.
+ * says nothing about the cause. The env is git-run.mjs's `gitEnv()`: a git
+ * hook exports GIT_DIR and GIT_INDEX_FILE, which would aim every `-C <dir>`
+ * call here at the hook's repository.
  *
  * @param {string[]} args
  * @returns {Promise<string>}

@@ -11,7 +11,14 @@ import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { GIT_TIMEOUT_MS, GitError, git, runGit } from './git-run.mjs';
+import {
+  GIT_TIMEOUT_MS,
+  GitError,
+  LOCAL_ENV_VARS,
+  git,
+  gitEnv,
+  runGit,
+} from './git-run.mjs';
 import {
   FIXTURE_TIMEOUT,
   cleanEnv,
@@ -233,6 +240,66 @@ describe('runGit', () => {
 
   it('throws a TypeError when env is missing, instead of using process.env', () => {
     expectMissingEnv(thrownBy(() => runGit(['--version'], undefined)));
+  });
+});
+
+describe('gitEnv', () => {
+  /** The same name as an env may spell it: upper, lower and mixed case. */
+  const spellings = (name) => [
+    name,
+    name.toLowerCase(),
+    `${name[0]}${name.slice(1).toLowerCase()}`,
+  ];
+
+  /** The keys of `env` that spell `name`, in any letter case. */
+  const spelled = (env, name) =>
+    Object.keys(env).filter((key) => key.toUpperCase() === name);
+
+  it('lists every variable that git itself says is local to one repository', () => {
+    const printed = git(
+      ['-C', repo, 'rev-parse', '--local-env-vars'],
+      cleanEnv(),
+    )
+      .split(/\r?\n/)
+      .filter((line) => line !== '');
+    expect(printed.length).toBeGreaterThan(0);
+    // A newer git may list more; ours must hold every one it prints.
+    expect(LOCAL_ENV_VARS).toEqual(expect.arrayContaining(printed));
+  });
+
+  it.each(LOCAL_ENV_VARS)('removes %s, whatever its letter case', (name) => {
+    // One spelling at a time: Windows folds the three into one variable, and
+    // with the upper-case one set first, a lower-case key would never show up.
+    for (const spelling of spellings(name)) {
+      const env = withEnv({ [spelling]: '/decoy' }, () => {
+        // The stub took: the removal below is not a vacuous pass.
+        expect(spelled(process.env, name), spelling).not.toEqual([]);
+        return gitEnv();
+      });
+      expect(spelled(env, name), spelling).toEqual([]);
+    }
+  });
+
+  it('keeps every other variable with its value, a GIT_ one and a near miss of a listed name included', () => {
+    const vars = {
+      GIT_CONFIG_GLOBAL: '/probe/gitconfig',
+      GIT_CEILING_DIRECTORIES: '/probe',
+      GIT_DIR_PROBE: 'near miss',
+      GITRUN_KEEP_PROBE: 'kept',
+    };
+    const env = withEnv(vars, () => gitEnv());
+    for (const [name, value] of Object.entries(vars)) {
+      expect(env[name], name).toBe(value);
+    }
+  });
+
+  it('builds a copy and leaves process.env as it was', () => {
+    withEnv({ GIT_DIR: '/decoy/.git' }, () => {
+      const env = gitEnv();
+      expect(spelled(env, 'GIT_DIR')).toEqual([]);
+      expect(process.env.GIT_DIR).toBe('/decoy/.git');
+      expect(env).not.toBe(process.env);
+    });
   });
 });
 

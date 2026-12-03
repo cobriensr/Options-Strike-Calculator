@@ -2,9 +2,10 @@
  * The git runner shared by scripts/_lib: spawnSync without a shell, in the
  * current directory (pass `-C <dir>` for another), with the env the caller
  * gives. `env` has no default because the callers need different ones:
- * prune-worktrees.mjs strips the vars that tie git to one repository, and
- * review-gate.mjs passes process.env through. Each module says why where it
- * builds its env.
+ * prune-worktrees.mjs, session-status.mjs and deps-sync.mjs, which aim git at
+ * other folders with `-C`, pass gitEnv() (below) to strip the vars that tie git
+ * to one repository, and review-gate.mjs passes process.env through. Each
+ * module says why where it builds its env.
  *
  * Node builtins only: .githooks/pre-commit runs scripts/review-gate.mjs,
  * whose _lib module imports this, in worktrees with no node_modules.
@@ -28,6 +29,49 @@ const MAX_GIT_OUTPUT = 64 * 1024 * 1024;
  * fails with the command named, not as a hook timeout that names nothing.
  */
 export const GIT_TIMEOUT_MS = 300_000;
+
+/**
+ * Env vars that tie git to one repository, index or object store: the list
+ * `git rev-parse --local-env-vars` prints. A git hook exports some of them
+ * (GIT_DIR, GIT_INDEX_FILE), and inherited they would aim every `-C <dir>`
+ * call at the hook's repository instead of the folder named. Config variables
+ * that are not on git's list (GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM) stay, so
+ * a caller's config isolation holds.
+ */
+export const LOCAL_ENV_VARS = Object.freeze([
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_CONFIG',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_IMPLICIT_WORK_TREE',
+  'GIT_GRAFT_FILE',
+  'GIT_INDEX_FILE',
+  'GIT_NO_REPLACE_OBJECTS',
+  'GIT_REPLACE_REF_BASE',
+  'GIT_PREFIX',
+  'GIT_SHALLOW_FILE',
+  'GIT_COMMON_DIR',
+]);
+
+const LOCAL_ENV_VAR_SET = new Set(LOCAL_ENV_VARS);
+
+/**
+ * process.env without LOCAL_ENV_VARS, as a copy, read at call time. Names match
+ * in any letter case: Windows treats env names as case-insensitive, and a copy
+ * of process.env keeps the case each name was set with.
+ *
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function gitEnv() {
+  const env = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (!LOCAL_ENV_VAR_SET.has(name.toUpperCase())) env[name] = value;
+  }
+  return env;
+}
 
 /**
  * A git command that could not run, timed out, or exited non-zero. `timedOut`

@@ -19,7 +19,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   FIXTURE_TIMEOUT,
   addWorktree,
@@ -43,7 +43,6 @@ import {
   findRepoRoot,
   formatResult,
   formatSummary,
-  gitEnv,
   parseWorktreeList,
   pruneName,
   pruneWorktrees,
@@ -987,34 +986,6 @@ describe('the checks pruneWorktrees shares', () => {
       expect(checkInUse(entry, repo)).toEqual({ keep: null });
       expect(checkInUse(entry, `${wts.settled}-copy`)).toEqual({ keep: null });
     });
-  });
-});
-
-describe('gitEnv', () => {
-  const names = [
-    'GIT_DIR',
-    'GIT_INDEX_FILE',
-    'GIT_WORK_TREE',
-    'PRUNE_TEST_KEEP',
-  ];
-
-  it('drops the variables that tie git to one repository and keeps the rest', () => {
-    const before = Object.fromEntries(names.map((n) => [n, process.env[n]]));
-    vi.stubEnv('GIT_DIR', '/decoy/.git');
-    vi.stubEnv('GIT_INDEX_FILE', '/decoy/.git/index');
-    vi.stubEnv('GIT_WORK_TREE', '/decoy');
-    vi.stubEnv('PRUNE_TEST_KEEP', 'yes');
-    try {
-      const env = gitEnv();
-      expect(env).not.toHaveProperty('GIT_DIR');
-      expect(env).not.toHaveProperty('GIT_INDEX_FILE');
-      expect(env).not.toHaveProperty('GIT_WORK_TREE');
-      expect(env.PRUNE_TEST_KEEP).toBe('yes');
-    } finally {
-      // Only these: unstubAllEnvs would also drop the file's GIT_CONFIG
-      // stubs. Stubbing undefined deletes the var.
-      for (const name of names) vi.stubEnv(name, before[name]);
-    }
   });
 });
 

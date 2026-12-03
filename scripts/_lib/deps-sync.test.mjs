@@ -17,11 +17,25 @@
 
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { checkDepsSync, compareInstall } from './deps-sync.mjs';
+import { runGit } from './git-run.mjs';
 import { git, makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
 
+// Wraps the real runGit, so every test runs real git. A test queues one
+// failing call (mockImplementationOnce) for what real git won't produce on
+// demand: a throw that is not a GitError.
+vi.mock('./git-run.mjs', async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, runGit: vi.fn(actual.runGit) };
+});
+
 setupScratchGit();
+
+afterEach(() => {
+  // Back to the wrapped real runGit, whatever a failed test left queued.
+  vi.mocked(runGit).mockReset();
+});
 
 /** One `packages` entry. */
 const pkg = (version, flags = {}) => ({ version, ...flags });
@@ -66,6 +80,22 @@ function ownCheckout(lock, installed) {
 
 /** The result's lines as one string, for `toContain`. */
 const text = (result) => result.lines.join('\n');
+
+/**
+ * Lockfile bodies whose `packages` map holds a value that is not an object.
+ * Every row's bad entry is `node_modules/a`, which readPackages must name; the
+ * last row has a good entry before it. The label completes "the lockfile ...".
+ */
+const MALFORMED_ENTRY_ROWS = [
+  ['has a null entry', '{"packages":{"node_modules/a":null}}'],
+  ['has a string entry', '{"packages":{"node_modules/a":"1.0.0"}}'],
+  ['has an array entry', '{"packages":{"node_modules/a":[]}}'],
+  [
+    'has a bad entry after a good one',
+    '{"packages":{"node_modules/x":{"version":"1.0.0"},"node_modules/a":null}}',
+  ],
+];
+const MALFORMED_ENTRY = 'has a malformed entry "node_modules/a"';
 
 let commits = 0;
 
@@ -286,6 +316,11 @@ describe('checkDepsSync: a checkout that holds its own install', () => {
     ['has no packages map', '{"lockfileVersion":3}', 'has no packages map'],
     ['has a null packages map', '{"packages":null}', 'has no packages map'],
     ['has an array for packages', '{"packages":[]}', 'has no packages map'],
+    ...MALFORMED_ENTRY_ROWS.map(([label, body]) => [
+      label,
+      body,
+      MALFORMED_ENTRY,
+    ]),
   ])(
     'fails when the hidden lockfile %s, and says a sync may be replacing the install',
     (_label, body, reason) => {
@@ -315,6 +350,20 @@ describe('checkDepsSync: a checkout that holds its own install', () => {
     expect(text(result)).toContain(path.join(root, 'package-lock.json'));
     expect(text(result)).toContain('is missing');
   });
+
+  it.each(MALFORMED_ENTRY_ROWS)(
+    "fails, naming the file and the entry, instead of throwing, when the root's lock %s",
+    (_label, body) => {
+      const root = makeTempDir('deps-sync-badentry-');
+      writeRecord(root, INSTALLED_A);
+      writeFileSync(path.join(root, 'package-lock.json'), body);
+      const result = checkDepsSync(root);
+      expect(result.level).toBe('fail');
+      expect(text(result)).toContain(
+        `${path.join(root, 'package-lock.json')} ${MALFORMED_ENTRY}`,
+      );
+    },
+  );
 
   it("fails when the root's lock cannot be read, naming the file", () => {
     const root = makeTempDir('deps-sync-lockdir-');
@@ -479,6 +528,11 @@ describe('checkDepsSync: a shared install, no git needed', () => {
   it.each([
     ['is missing', undefined, 'is missing'],
     ['cannot be parsed', '{ nope', "can't be parsed"],
+    ...MALFORMED_ENTRY_ROWS.map(([label, body]) => [
+      label,
+      body,
+      MALFORMED_ENTRY,
+    ]),
   ])(
     'fails, naming the file, when the owner lock %s',
     (_label, body, reason) => {
@@ -556,6 +610,8 @@ describe('checkDepsSync: a shared install, which side is newer', () => {
     expect(text(result)).toContain('.claude/main-ff.log');
     expect(text(result)).toContain(`run \`npm ci\` in ${main}`);
     expect(text(result)).toContain('own install');
+    // The junction is there: its removal comes first, and `Then` says so.
+    expect(result.lines.at(-1)).toBe(`Then run \`npm ci\` in ${wt}.`);
   });
 
   it.each([
@@ -579,7 +635,9 @@ describe('checkDepsSync: a shared install, which side is newer', () => {
         `[System.IO.Directory]::Delete('${path.join(wt, 'node_modules')}', $false)`,
       );
       expect(text(result)).toContain('Never `rm -r` or `rmdir`');
-      expect(text(result)).toContain(`run \`npm ci\` in ${wt}`);
+      // The removal line first, then the install step that follows it.
+      expect(result.lines.at(-2)).toContain('unlink node_modules');
+      expect(result.lines.at(-1)).toBe(`Then run \`npm ci\` in ${wt}.`);
     },
   );
 
@@ -612,7 +670,9 @@ describe('checkDepsSync: a shared install, which side is newer', () => {
     expect(text(result)).toContain('This branch changes dependencies');
     expect(text(result)).not.toContain('unlink');
     expect(text(result)).not.toContain('Directory]::Delete');
-    expect(text(result)).toContain(`run \`npm ci\` in ${wt}`);
+    // Nothing printed before it to follow: a plain instruction, not "Then".
+    expect(result.lines.at(-1)).toBe(`Run \`npm ci\` in ${wt}.`);
+    expect(text(result)).not.toContain('Then run');
   });
 
   it("fails with git's error when the owner is not a git repository", () => {
@@ -668,6 +728,18 @@ describe('checkDepsSync: a shared install, which side is newer', () => {
     expect(result.level).toBe('fail');
     expect(text(result)).toContain('could not say which side is newer');
     expect(text(result)).toContain('ENOENT');
+  });
+
+  it('rethrows an error that is not a GitError, instead of reporting it as a git failure', () => {
+    const { main, wt } = makeRepoFixture({ link: true });
+    commitLock(main, LOCK_B, 'owner moves on');
+    writeRecord(main, INSTALLED_B);
+    // A bug in the code that asks git, not a failure of git: report it loudly.
+    vi.mocked(runGit).mockImplementationOnce(() => {
+      throw new TypeError('unexpected bug');
+    });
+
+    expect(() => checkDepsSync(wt)).toThrow(new TypeError('unexpected bug'));
   });
 
   it("fails with git's error when origin/main cannot be read", () => {
