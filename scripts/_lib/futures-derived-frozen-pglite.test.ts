@@ -9,7 +9,7 @@
  *
  * The step runs alone, so the only other table is futures_bars: a query of
  * market_snapshots or ws_gamma_setup_fires would reject, because neither exists
- * here. getDb() emulates production as in futures-derived-recompute-pglite.test.ts:
+ * here. getDb() emulates production as in futures-derived-recompute.mocks.ts:
  * a plain query is a read-only transaction, a transaction honours `readOnly`,
  * and every write is counted.
  */

@@ -4,7 +4,7 @@
  * Unit tests for the Phase 4 recompute tool: argument parsing, the scope
  * ranges, the control-set rules, the apply gate, the PCS gate-flip list and the
  * market-hours refusal. Everything that touches SQL runs against pglite in
- * futures-derived-recompute-pglite.test.ts.
+ * futures-derived-recompute-pglite.part1..part6.test.ts.
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';

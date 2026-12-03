@@ -14,7 +14,7 @@
  * module is mocked for its backup pins (a fixture run id and totals); the span and the
  * end of the write run are the real ones.
  *
- * getDb() emulates production as in futures-derived-recompute-pglite.test.ts: a plain
+ * getDb() emulates production as in futures-derived-recompute.mocks.ts: a plain
  * query is a read-only transaction, a transaction honours `readOnly`, and every write
  * is counted. An UPDATE trigger logs each row it touches.
  */
