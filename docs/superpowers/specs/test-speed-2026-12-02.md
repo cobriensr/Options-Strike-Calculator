@@ -302,6 +302,70 @@ saves CPU, which shortens the saturated window.
     the clone in `afterEach`.
 - **Out of scope:** the files under 100 s (`front-month-july`, `autovac`,
   `front-month-blank`).
+- **As measured (2026-12-03, 08:53–09:03 CT).** Each file ran alone with
+  coverage, under the gate lock, in a copy of the file with a `performance.now()`
+  timer around its `beforeEach` body, summed and written out in `afterAll`
+  (the copies were deleted, nothing of them is committed). `cpuBefore` was
+  66% (futures-bars), 72% (thin-roots) and 76% (front-month), so the three are
+  comparable. Test counts were unchanged: 53, 52 and 11, all passed.
+
+  | File | `duration` alone | `beforeEach` total | Share | Qualifies (50%) |
+  | --- | --- | --- | --- | --- |
+  | `futures-bars-pglite` | 71.7 s | 70.0 s | 97.6% | yes |
+  | `futures-derived-thin-roots-pglite` | 151.1 s | 45.7 s | 30.3% | no |
+  | `futures-derived-front-month-pglite` | 64.9 s | 3.0 s | 4.6% | no |
+
+  The baseline durations (151, 275 and 122 s) came from the saturated full run;
+  alone, the files take about half as long. All three are far under the 300 s
+  ceiling either way.
+
+  - **`futures-bars-pglite`: the fixture dominates, but the change is not
+    made.**
+    - Of its 70.0 s `beforeEach`, `new PGlite()` becoming ready is 69.5 s (1.31 s
+      per test) and migrations 42, 193 and 204 are 0.5 s (10 ms per test).
+      `afterEach`'s `close()` is another 0.08 s. The test bodies are the other
+      1.6 s.
+    - The precondition check fails. Three tests change the schema, so a shared
+      instance that `TRUNCATE` resets would break them or the tests after them:
+      - `migration #204 › re-runs cleanly…` closes `pg.db` and builds its own
+        `PGlite` at the pre-#204 state (migrations 42 and 193, one row), then
+        applies #204 twice;
+      - `fetchFuturesBars › a rejected SELECT propagates` runs
+        `DROP TABLE futures_bars`;
+      - `deleteFuturesBars › a rejected DELETE propagates` runs
+        `DROP TABLE futures_bars`.
+    - No test adds a trigger or changes a session setting, and nothing else
+      depends on state a `TRUNCATE … RESTART IDENTITY` leaves behind.
+    - So the file is unchanged, per the rule that a failed check stops the
+      change rather than being worked around. **Open (owner):** if the saving is
+      wanted, those three tests would need an instance of their own (the
+      remaining 50 share one), which is a change to the file's structure. By
+      the per-start figures it would cut the file to about 7–8 s alone (4 or 5
+      instance starts at 1.31 s, plus 1.6 s of test bodies), a saving of about
+      64 s of CPU. That figure is an estimate, not a measurement.
+  - **`thin-roots`: no change.**
+    - The 45.7 s is all `reset()`: 52 calls from `beforeEach`, 0.88 s each. 15
+      more calls come from inside tests (13 call sites, mostly
+      `reset({ leftBar: true })`), so 67 calls cost 57.2 s in all. A per-test
+      clone of the default world removes none of those 15.
+    - One `reset()` is below one fresh instance's startup, not well above it
+      (probe, first test only, `cpuBefore` 70%): startup 1178, 1411, 1350 ms
+      (mean 1313 ms); `reset()` 1112, 619, 1447 ms (mean 1059 ms; 879 ms over
+      the whole suite).
+    - A clone, for completeness: 455, 330, 638 ms (mean 474 ms), which is 54%
+      of the suite-mean `reset()` against the 25% bar. Not adopted.
+  - **`front-month`: no change.**
+    - `reset()` is 2.97 s over 11 calls (0.27 s each; the first call alone is
+      about 2 s in the probe run, and the other ten about 0.1 s each). The test
+      bodies take the rest of the 64.9 s: 5.8 s per test on average (that
+      figure includes each test's `beforeEach`), 9.5 s for the slowest.
+    - Probe (first test only, `cpuBefore` 74%): startup 1111, 1793, 1443 ms
+      (mean 1449 ms); `reset()` after the first call 77, 154, 70 ms (mean
+      100 ms); clone 334, 738, 346 ms (mean 473 ms), about 4.7 times a
+      `reset()` against the 25% bar. Not adopted.
+    - The probe run's own test failed on an `hooks.calls` assertion, because the
+      probe's extra `reset()` calls recorded reads there. A clean run of the
+      same file passed 11 of 11, and its numbers are the ones above.
 
 ### Phase 3: per-file fixed costs (medium, mechanical)
 
@@ -451,7 +515,9 @@ Two adversarial reviews (2026-12-02), both settled in this text. Left
 unverified, because each needs a test run:
 
 - the recompute file's solo per-test times;
-- the cost of `clone()` against `reset()`;
+- the cost of `clone()` against `reset()` (measured 2026-12-03 for the two
+  files in 2.2: a clone costs 54% of a `reset()` in thin-roots and 4.7 times
+  one in front-month);
 - whether the 80 `src/` candidates pass under node;
 - the exact failure mode of the mock import cycle that Phase 2.1's
   two-module layout avoids;
