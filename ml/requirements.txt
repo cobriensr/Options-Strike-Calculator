@@ -45,7 +45,7 @@ ruff==0.17.3
 anthropic>=2.8.0
 yfinance>=1.2.1
 smartmoneyconcepts==0.0.27
-hypothesis>=6.0
+hypothesis>=6.170.17
 PyYAML>=6.0
 optuna>=4.0
 joblib>=1.3
