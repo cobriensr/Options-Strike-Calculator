@@ -42,7 +42,7 @@ python-dotenv==1.2.4
     # via
     #   -r requirements.in
     #   pydantic-settings
-sentry-sdk==2.76.0
+sentry-sdk==2.77.0
     # via -r requirements.in
 typing-extensions==4.16.0
     # via
