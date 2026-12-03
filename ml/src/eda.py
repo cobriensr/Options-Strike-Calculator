@@ -28,6 +28,8 @@ from utils import (
     DARK_POOL_FEATURES,
     IV_PCR_FEATURES,
     OPTIONS_VOLUME_EOD_FEATURES,
+    POST_CUT_COLUMNS,
+    RETIRED_COLUMNS,
     load_data,
     save_section_findings,
     section,
@@ -36,6 +38,24 @@ from utils import (
     validate_dataframe,
     verdict,
 )
+
+# The IV monitor (iv_monitor) has had no writer since this date.
+IV_RETIRED = "retired (source stopped 2026-04-30)"
+
+
+def _timing_tag(col: str) -> str:
+    """What to print after a column's name when no 10:00 CT model may read it.
+
+    A column built from data after 10:00 CT, or one whose source stopped, is
+    still fair research against the day's outcome, as long as the output says
+    so. A morning column gets no tag.
+    """
+    if col in RETIRED_COLUMNS:
+        return f" [{IV_RETIRED}]"
+    if col in POST_CUT_COLUMNS:
+        return " [after 10:00 CT]"
+    return ""
+
 
 # ── Data Loading ─────────────────────────────────────────────
 
@@ -137,8 +157,11 @@ def rule_validation(df: pd.DataFrame) -> None:
                     )
                 )
 
-    # Charm pattern → range
-    subsection("All-Negative Charm: Should produce larger ranges (trending days)")
+    # Charm pattern → range. charm_pattern is the day's last 0DTE ladder, so
+    # this compares a pattern known only after the close with that day's range.
+    subsection(
+        "All-Negative Charm (end of day): Should produce larger ranges (trending days)"
+    )
     if "charm_pattern" in dr.columns:
         patterns = {}
         for pattern in sorted(dr["charm_pattern"].dropna().unique()):
@@ -326,7 +349,7 @@ def structure_analysis(df: pd.DataFrame) -> None:
     # Failure analysis
     failures = labeled[labeled["structure_correct"] == False]
     if len(failures) > 0:
-        subsection("What went wrong on failure days?")
+        subsection("What went wrong on failure days? (charm pattern: end of day)")
 
         for _, row in failures.iterrows():
             date = row.name
@@ -368,7 +391,7 @@ def structure_analysis(df: pd.DataFrame) -> None:
             if len(common_charm) > 0 and common_charm.iloc[0] >= 2:
                 print(
                     f"  PATTERN: {common_charm.iloc[0]}/{len(failures)} failures had "
-                    f"charm_pattern = '{common_charm.index[0]}'"
+                    f"charm_pattern (end of day) = '{common_charm.index[0]}'"
                 )
             fail_range = failures["range_category"].dropna()
             if (fail_range == "WIDE").all() or (fail_range == "EXTREME").all():
@@ -466,14 +489,16 @@ def feature_importance(df: pd.DataFrame) -> None:
         p_adj = item[4] if len(item) > 4 else p_raw
         sig = " **" if p_adj < 0.05 else " *" if p_adj < 0.10 else ""
         direction = "higher = MORE correct" if r > 0 else "higher = LESS correct"
+        tagged = col + _timing_tag(col)
         print(
-            f"  {col:35s}  r={r:+.3f}  p={p_raw:.3f}  q={p_adj:.3f}  ({direction}){sig}"
+            f"  {tagged:35s}  r={r:+.3f}  p={p_raw:.3f}  q={p_adj:.3f}  ({direction}){sig}"
         )
 
     sig_features = [c[0] for c in correlations if (c[4] if len(c) > 4 else c[2]) < 0.10]
     if sig_features:
+        named = ", ".join(c + _timing_tag(c) for c in sig_features[:5])
         takeaway(
-            f"Pay attention to: {', '.join(sig_features[:5])}.\n"
+            f"Pay attention to: {named}.\n"
             "            These had statistically suggestive correlations with getting the structure right."
         )
 
@@ -527,12 +552,14 @@ def feature_importance(df: pd.DataFrame) -> None:
         col, h_stat, p_raw = item[0], item[1], item[2]
         p_adj = item[3] if len(item) > 3 else p_raw
         sig = " **" if p_adj < 0.05 else " *" if p_adj < 0.10 else ""
-        print(f"  {col:35s}  H={h_stat:6.2f}  p={p_raw:.3f}  q={p_adj:.3f}{sig}")
+        tagged = col + _timing_tag(col)
+        print(f"  {tagged:35s}  H={h_stat:6.2f}  p={p_raw:.3f}  q={p_adj:.3f}{sig}")
 
     strong = [c[0] for c in f_scores if (c[3] if len(c) > 3 else c[2]) < 0.05]
     if strong:
+        named = ", ".join(c + _timing_tag(c) for c in strong[:4])
         takeaway(
-            f"Strongest range predictors: {', '.join(strong[:4])}.\n"
+            f"Strongest range predictors: {named}.\n"
             "            These features meaningfully separate NORMAL/WIDE/EXTREME days.\n"
             "            Use these to gauge expected range before entering."
         )
@@ -542,8 +569,12 @@ def feature_importance(df: pd.DataFrame) -> None:
 
 
 def charm_analysis(df: pd.DataFrame) -> None:
-    section("5. CHARM PATTERN DEEP DIVE")
-    print("  How does naive charm pattern relate to outcomes?\n")
+    section("5. CHARM PATTERN DEEP DIVE (END OF DAY)")
+    print("  How does naive charm pattern relate to outcomes?")
+    print(
+        "  After-the-fact research: charm_pattern comes from the day's last 0DTE "
+        "ladder, so it is not known at 10:00 CT.\n"
+    )
 
     has_charm = df[df["charm_pattern"].notna()].copy()
     if len(has_charm) < 5:
@@ -611,7 +642,9 @@ def charm_analysis(df: pd.DataFrame) -> None:
             )
 
     # Charm x GEX interaction
-    subsection("Charm + GEX Interaction (which combos produce the widest ranges?)")
+    subsection(
+        "Charm + GEX Interaction (end of day; which combos produce the widest ranges?)"
+    )
     if "gex_oi_t1" in has_charm.columns:
         has_both = has_charm[has_charm["gex_oi_t1"].notna()].copy()
         has_both["neg_gex"] = has_both["gex_oi_t1"].astype(float) < 0
@@ -741,12 +774,22 @@ def flow_analysis(df: pd.DataFrame) -> None:
 
 
 def dark_pool_analysis(df: pd.DataFrame) -> None:
-    section("7. DARK POOL SIGNAL")
-    print("  Does dark pool activity predict range or settlement direction?\n")
+    """Compare a day's dark-pool prints with that day's outcome.
+
+    After-the-fact research: the `dp_*` columns hold every print of the day, so
+    they are not known at 10:00 CT and no model reads them (the models read the
+    `dp_*_10ct` columns). The analysis says "end of day" wherever it prints.
+    """
+    section("7. DARK POOL SIGNAL (END OF DAY)")
+    print("  Does a day's end-of-day dark pool activity relate to range or direction?")
+    print(
+        "  After-the-fact research: the dp_* columns hold every print of the day, "
+        "so they are not known at 10:00 CT.\n"
+    )
 
     dp_cols = [c for c in DARK_POOL_FEATURES if c in df.columns]
     if not dp_cols:
-        print("  No dark pool features available yet")
+        print("  No end-of-day dark pool features available yet")
         return
 
     has_dp = (
@@ -755,11 +798,14 @@ def dark_pool_analysis(df: pd.DataFrame) -> None:
         else df.head(0)
     )
     if len(has_dp) < 5:
-        print(f"  Only {len(has_dp)} days with dark pool data -- need at least 5")
+        print(
+            f"  Only {len(has_dp)} days with end-of-day dark pool data "
+            "-- need at least 5"
+        )
         return
 
     # Support/resistance ratio vs range
-    subsection("DP Support/Resistance Ratio vs Range")
+    subsection("DP Support/Resistance Ratio (end of day) vs Range")
     if (
         "dp_support_resistance_ratio" in has_dp.columns
         and "day_range_pts" in has_dp.columns
@@ -778,7 +824,7 @@ def dark_pool_analysis(df: pd.DataFrame) -> None:
                 )
 
     # DP concentration vs range
-    subsection("DP Concentration vs Range")
+    subsection("DP Concentration (end of day) vs Range")
     if "dp_concentration" in has_dp.columns and "day_range_pts" in has_dp.columns:
         conc = has_dp[["dp_concentration", "day_range_pts"]].dropna().astype(float)
         if len(conc) >= 5:
@@ -901,8 +947,13 @@ def options_volume_analysis(df: pd.DataFrame) -> None:
 
 
 def iv_pcr_analysis(df: pd.DataFrame) -> None:
-    section("9. IV & PCR DYNAMICS")
-    print("  How do intraday IV and PCR patterns relate to outcomes?\n")
+    section("9. IV & PCR DYNAMICS (IV MONITOR RETIRED)")
+    print("  How do intraday IV and PCR patterns relate to outcomes?")
+    print(f"  The IV monitor is {IV_RETIRED}, so every day below is from before then.")
+    print(
+        "  iv_crush_rate and iv_spike_count are end-of-day figures, not known at "
+        "10:00 CT.\n"
+    )
 
     iv_cols = [c for c in IV_PCR_FEATURES if c in df.columns]
     if not iv_cols:
@@ -911,11 +962,14 @@ def iv_pcr_analysis(df: pd.DataFrame) -> None:
 
     has_iv = df[df["iv_open"].notna()].copy() if "iv_open" in df.columns else df.head(0)
     if len(has_iv) < 5:
-        print(f"  Only {len(has_iv)} days with IV monitor data -- need at least 5")
+        print(
+            f"  Only {len(has_iv)} days with IV monitor data ({IV_RETIRED}) "
+            "-- need at least 5"
+        )
         return
 
     # IV crush rate vs structure correctness
-    subsection("IV Crush Rate vs Structure Correctness")
+    subsection(f"IV Crush Rate (end of day) vs Structure Correctness: {IV_RETIRED}")
     if "iv_crush_rate" in has_iv.columns and "structure_correct" in has_iv.columns:
         has_both = has_iv[["iv_crush_rate", "structure_correct"]].dropna()
         has_both["iv_crush_rate"] = has_both["iv_crush_rate"].astype(float)
@@ -934,7 +988,7 @@ def iv_pcr_analysis(df: pd.DataFrame) -> None:
                 )
 
     # IV spike count vs range
-    subsection("IV Spike Count vs Range")
+    subsection(f"IV Spike Count (end of day) vs Range: {IV_RETIRED}")
     if "iv_spike_count" in has_iv.columns and "day_range_pts" in has_iv.columns:
         spikes = has_iv[["iv_spike_count", "day_range_pts"]].dropna().astype(float)
         if len(spikes) >= 5:

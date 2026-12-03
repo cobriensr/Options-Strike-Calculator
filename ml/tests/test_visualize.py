@@ -9,6 +9,8 @@ Run:
     cd ml && .venv/Scripts/python -m pytest test_visualize.py -v
 """
 
+from typing import Any
+
 import matplotlib
 
 matplotlib.use("Agg")
@@ -275,7 +277,7 @@ def saved(monkeypatch):
     """
     import visualize
 
-    seen: dict[str, dict[str, list[str]]] = {}
+    seen: dict[str, dict[str, Any]] = {}
     original = visualize.save
 
     def spy(fig, name):
@@ -286,6 +288,8 @@ def saved(monkeypatch):
                 ).strip()
                 for ax in fig.axes
             ],
+            "suptitle": fig.get_suptitle(),
+            "xlabels": [ax.get_xlabel() for ax in fig.axes],
             "ylabels": [ax.get_ylabel() for ax in fig.axes],
             "ticks": [
                 tick.get_text()
@@ -341,3 +345,87 @@ class TestEndOfDayLabels:
             if title
         ]
         assert titled == ["Options PCR (end of day)"]
+
+
+# ── Dark pool, charm and IV labels ────────────────────────────
+
+
+def _make_viz_df_with_dark_pool_and_iv(n: int = 20) -> pd.DataFrame:
+    """_make_viz_df plus the dark-pool and IV columns the research plots show."""
+    df = _make_viz_df(n)
+    rng = np.random.default_rng(13)
+    df["dp_total_premium"] = rng.uniform(1e8, 9e8, n)
+    df["dp_support_resistance_ratio"] = np.where(np.arange(n) % 2 == 0, 1.5, 0.6)
+    df["dp_concentration"] = rng.uniform(0.1, 0.9, n)
+    df["iv_open"] = rng.uniform(10, 30, n)
+    df["iv_crush_rate"] = rng.uniform(-1, 1, n)
+    return df
+
+
+class TestEndOfDayAndRetiredLabels:
+    """The dark-pool prints, the charm pattern and slope, and the IV crush rate
+    are built from the whole day, and iv_open comes from a monitor that stopped
+    on 2026-04-30. The research plots may show them against the day's outcome,
+    but each says so."""
+
+    def test_correlation_heatmap_labels_each_column(self, saved):
+        from visualize import plot_correlation_heatmap
+
+        plot_correlation_heatmap(_make_viz_df_with_dark_pool_and_iv())
+
+        ticks = saved["correlations.png"]["ticks"]
+        for label in (
+            "Charm Slope (EOD)",
+            "DP Premium (EOD)",
+            "DP S/R Ratio (EOD)",
+            "DP Conc. (EOD)",
+            "IV Crush (EOD, retired)",
+            "IV Open (retired)",
+        ):
+            assert label in ticks
+        for bare in (
+            "Charm Slope",
+            "DP Premium",
+            "DP S/R Ratio",
+            "DP Conc.",
+            "IV Open",
+        ):
+            assert bare not in ticks
+
+    def test_range_by_regime_says_the_charm_pattern_is_eod(self, saved):
+        from visualize import plot_range_by_regime
+
+        plot_range_by_regime(_make_viz_df(20))
+
+        assert "Range by Charm Pattern (EOD)" in saved["range_by_regime.png"]["titles"]
+
+    def test_gex_vs_range_says_the_charm_pattern_is_eod(self, saved):
+        from visualize import plot_gex_vs_range
+
+        plot_gex_vs_range(_make_viz_df(20))
+
+        titles = saved["gex_vs_range.png"]["titles"]
+        assert "GEX vs Range, by Charm Pattern (EOD)" in titles
+
+    def test_stationarity_panels_for_the_dark_pool_and_iv_say_so(self, saved):
+        from visualize import plot_stationarity
+
+        plot_stationarity(_make_viz_df_with_dark_pool_and_iv())
+
+        info = saved["stationarity.png"]
+        panels = dict(zip(info["ylabels"], info["titles"], strict=True))
+        assert "End-of-day total" in panels["DP Premium (EOD)"]
+        assert "10:00 CT" in panels["DP Premium (EOD)"]
+        assert "2026-04-30" in panels["IV Open (retired)"]
+        assert panels["VIX"] == ""
+
+    def test_dark_pool_plot_says_end_of_day_on_every_axis_and_title(self, saved):
+        from visualize import plot_dark_pool_vs_range
+
+        plot_dark_pool_vs_range(_make_viz_df_with_dark_pool_and_iv())
+
+        info = saved["dark_pool_vs_range.png"]
+        assert "End of Day" in info["suptitle"]
+        assert len(info["titles"]) == 2
+        assert all("EOD" in title for title in info["titles"])
+        assert all("end of day" in label for label in info["xlabels"])

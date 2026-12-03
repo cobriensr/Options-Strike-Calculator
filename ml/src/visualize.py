@@ -30,7 +30,8 @@ from statsmodels.stats.proportion import proportion_confint
 
 from utils import (
     ML_ROOT,
-    OPTIONS_VOLUME_EOD_FEATURES,
+    POST_CUT_COLUMNS,
+    RETIRED_COLUMNS,
     load_data,
     save_section_findings,
     validate_dataframe,
@@ -158,7 +159,11 @@ def plot_correlation_heatmap(df: pd.DataFrame) -> None:
         "gex_dir_t1": "GEX Dir",
         "gex_vol_t1": "GEX Vol",
         "agg_net_gamma": "Agg Gamma",
-        "charm_slope": "Charm Slope",
+        # Built from the day's last 0DTE ladder, the whole day's dark-pool
+        # prints, and the IV monitor's full-day figures: known only after the
+        # close, or from a source that stopped. After-the-fact research, so the
+        # labels say so.
+        "charm_slope": "Charm Slope (EOD)",
         "dte0_charm_pct": "0DTE Charm%",
         "flow_agreement_t1": "Flow Agree",
         "mt_ncp_t1": "Mkt Tide",
@@ -166,15 +171,15 @@ def plot_correlation_heatmap(df: pd.DataFrame) -> None:
         "spy_ncp_t1": "SPY Flow",
         "qqq_ncp_t1": "QQQ Flow",
         "spy_etf_ncp_t1": "SPY ETF",
-        "dp_total_premium": "DP Premium",
-        "dp_support_resistance_ratio": "DP S/R Ratio",
-        "dp_concentration": "DP Conc.",
+        "dp_total_premium": "DP Premium (EOD)",
+        "dp_support_resistance_ratio": "DP S/R Ratio (EOD)",
+        "dp_concentration": "DP Conc. (EOD)",
         # The same day's totals, known only after the close: after-the-fact
         # research, so the labels say so.
         "opt_vol_pcr": "Opt PCR (EOD)",
         "opt_premium_ratio": "Prem Ratio (EOD)",
-        "iv_open": "IV Open",
-        "iv_crush_rate": "IV Crush",
+        "iv_open": "IV Open (retired)",
+        "iv_crush_rate": "IV Crush (EOD, retired)",
         "max_pain_dist": "Max Pain Dist",
         "day_range_pts": "Day Range",
     }
@@ -200,7 +205,7 @@ def plot_correlation_heatmap(df: pd.DataFrame) -> None:
         cbar_kws={"shrink": 0.8},
     )
     ax.set_title(
-        "Feature Correlations (incl. Dark Pool, End-of-Day Options, IV)",
+        "Feature Correlations (incl. End-of-Day Dark Pool, Options, Charm Slope, IV)",
         fontsize=14,
         pad=15,
     )
@@ -262,7 +267,7 @@ def plot_range_by_regime(df: pd.DataFrame) -> None:
         _add_n_labels(ax, charm_data, "charm_pattern", order)
         ax.set_xlabel("")
         ax.set_ylabel("Day Range (pts)")
-        ax.set_title("Range by Charm Pattern")
+        ax.set_title("Range by Charm Pattern (EOD)")
         ax.tick_params(axis="x", rotation=30)
 
     # By VIX regime
@@ -814,7 +819,7 @@ def plot_gex_vs_range(df: pd.DataFrame) -> None:
     ax.axvline(x=0, color="#555", linestyle="--", alpha=0.5)
     ax.set_xlabel("GEX OI at T1 (billions)")
     ax.set_ylabel("Day Range (pts)")
-    ax.set_title("GEX vs Range, by Charm Pattern")
+    ax.set_title("GEX vs Range, by Charm Pattern (EOD)")
     ax.legend(fontsize=8, loc="upper right")
 
     # Right: colored by structure correctness
@@ -1233,9 +1238,9 @@ def plot_stationarity(df: pd.DataFrame) -> None:
         "gex_oi_t1": ("GEX OI (B)", COLORS["green"]),
         "day_range_pts": ("Day Range (pts)", COLORS["blue"]),
         "flow_agreement_t1": ("Flow Agreement", COLORS["orange"]),
-        "dp_total_premium": ("DP Premium", COLORS["purple"]),
+        "dp_total_premium": ("DP Premium (EOD)", COLORS["purple"]),
         "opt_vol_pcr": ("Options PCR (end of day)", COLORS["cyan"]),
-        "iv_open": ("IV Open", COLORS["pink"]),
+        "iv_open": ("IV Open (retired)", COLORS["pink"]),
     }
 
     available = {k: v for k, v in features.items() if k in df.columns}
@@ -1289,9 +1294,16 @@ def plot_stationarity(df: pd.DataFrame) -> None:
         )
 
         ax.set_ylabel(label, fontsize=10)
-        if col in OPTIONS_VOLUME_EOD_FEATURES:
+        if col in POST_CUT_COLUMNS:
             ax.set_title(
                 "End-of-day total: not known at 10:00 CT",
+                fontsize=9,
+                loc="left",
+                color="#aaa",
+            )
+        elif col in RETIRED_COLUMNS:
+            ax.set_title(
+                "Retired: source stopped 2026-04-30",
                 fontsize=9,
                 loc="left",
                 color="#aaa",
@@ -1452,9 +1464,9 @@ def plot_dark_pool_vs_range(df: pd.DataFrame) -> None:
             alpha=0.8,
             edgecolors="white",
         )
-    ax.set_xlabel("Dark Pool Total Premium ($B)")
+    ax.set_xlabel("Dark Pool Total Premium, end of day ($B)")
     ax.set_ylabel("Day Range (pts)")
-    ax.set_title("DP Premium vs Range, by S/R Ratio")
+    ax.set_title("DP Premium (EOD) vs Range, by S/R Ratio")
 
     # Right: colored by structure correctness
     ax = axes[1]
@@ -1493,12 +1505,14 @@ def plot_dark_pool_vs_range(df: pd.DataFrame) -> None:
             alpha=0.8,
             edgecolors="white",
         )
-    ax.set_xlabel("Dark Pool Total Premium ($B)")
+    ax.set_xlabel("Dark Pool Total Premium, end of day ($B)")
     ax.set_ylabel("")
-    ax.set_title("DP Premium vs Range, by Correctness")
+    ax.set_title("DP Premium (EOD) vs Range, by Correctness")
 
     fig.suptitle(
-        "Dark Pool Institutional Activity and Day Outcomes", fontsize=14, y=1.02
+        "Dark Pool Institutional Activity (End of Day) and Day Outcomes",
+        fontsize=14,
+        y=1.02,
     )
     fig.tight_layout()
     save(fig, "dark_pool_vs_range.png")

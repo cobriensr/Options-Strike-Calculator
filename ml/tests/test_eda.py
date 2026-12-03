@@ -15,8 +15,10 @@ import pytest
 from eda import (
     charm_analysis,
     confidence_calibration,
+    dark_pool_analysis,
     feature_importance,
     flow_analysis,
+    iv_pcr_analysis,
     key_findings,
     options_volume_analysis,
     rule_validation,
@@ -974,3 +976,209 @@ class TestOptionsVolumeAnalysis:
         out = capsys.readouterr().out
         assert "Only 3 days with end-of-day options volume data" in out
         assert "---" not in out
+
+
+# ── dark pool, IV, charm and feature importance: timing labels ─────────────
+#
+# These analyses compare a day's own end-of-day columns (the dark-pool prints of
+# the whole day, the day's last charm pattern, the IV monitor's full-day
+# figures) with that day's outcome, or read a retired source. That is
+# after-the-fact research: each one says so where it prints.
+
+IV_RETIRED = "retired (source stopped 2026-04-30)"
+
+
+def _subsection_lines(out: str) -> list[str]:
+    return [
+        line.strip()
+        for line in out.splitlines()
+        if line.strip().startswith("---") and line.strip().endswith("---")
+    ]
+
+
+def _line_with(out: str, text: str) -> str:
+    return next(line for line in out.splitlines() if text in line)
+
+
+def _make_dark_pool_df(n: int = 20) -> pd.DataFrame:
+    rng = np.random.default_rng(8)
+    return pd.DataFrame(
+        {
+            "day_range_pts": rng.uniform(15, 80, n),
+            "dp_total_premium": rng.uniform(1e8, 9e8, n),
+            "dp_support_resistance_ratio": np.where(np.arange(n) % 2 == 0, 1.5, 0.6),
+            "dp_concentration": rng.uniform(0.1, 0.9, n),
+        },
+        index=pd.date_range("2026-03-23", periods=n, freq="B"),
+    )
+
+
+def _make_iv_df(n: int = 20) -> pd.DataFrame:
+    rng = np.random.default_rng(9)
+    return pd.DataFrame(
+        {
+            "iv_open": rng.uniform(10, 30, n),
+            "iv_crush_rate": rng.uniform(-1, 1, n),
+            "iv_spike_count": np.arange(n) % 3,
+            "pcr_trend_t1_t2": np.where(np.arange(n) % 2 == 0, 0.3, -0.3),
+            "structure_correct": np.arange(n) % 2 == 0,
+            "day_range_pts": rng.uniform(15, 80, n),
+            "settlement_direction": rng.choice(["UP", "DOWN"], n),
+        },
+        index=pd.date_range("2026-04-01", periods=n, freq="B"),
+    )
+
+
+class TestDarkPoolAnalysisSaysEndOfDay:
+    def test_section_and_every_subsection_say_end_of_day(self, capsys):
+        dark_pool_analysis(_make_dark_pool_df())
+
+        out = capsys.readouterr().out
+        assert "END OF DAY" in _line_with(out, "7. DARK POOL SIGNAL")
+        assert "not known at 10:00 CT" in out
+        subsections = _subsection_lines(out)
+        assert len(subsections) == 2
+        assert all("end of day" in line for line in subsections)
+
+    def test_prints_the_results_it_has_always_printed(self, capsys):
+        dark_pool_analysis(_make_dark_pool_df())
+
+        out = capsys.readouterr().out
+        assert "Support > Resistance" in out
+        assert "High concentration" in out
+
+    def test_no_data_and_too_few_days_say_end_of_day(self, capsys):
+        no_dark_pool_columns = _make_dark_pool_df()[["day_range_pts"]]
+        dark_pool_analysis(no_dark_pool_columns)
+        no_data = capsys.readouterr().out
+        dark_pool_analysis(_make_dark_pool_df(n=3))
+        too_few = capsys.readouterr().out
+
+        assert "No end-of-day dark pool features available yet" in no_data
+        assert "Only 3 days with end-of-day dark pool data" in too_few
+        assert "---" not in too_few
+
+
+class TestIvPcrAnalysisSaysRetired:
+    def test_section_and_intro_say_the_iv_monitor_is_retired(self, capsys):
+        iv_pcr_analysis(_make_iv_df())
+
+        out = capsys.readouterr().out
+        assert "IV MONITOR RETIRED" in _line_with(out, "9. IV & PCR DYNAMICS")
+        assert IV_RETIRED in out.split("---")[0]
+
+    def test_each_iv_subsection_says_end_of_day_and_retired(self, capsys):
+        iv_pcr_analysis(_make_iv_df())
+
+        out = capsys.readouterr().out
+        iv_subsections = [s for s in _subsection_lines(out) if s.startswith("--- IV ")]
+        assert len(iv_subsections) == 2
+        assert all("end of day" in s and IV_RETIRED in s for s in iv_subsections)
+
+    def test_the_pcr_trend_is_a_morning_column_and_carries_no_label(self, capsys):
+        iv_pcr_analysis(_make_iv_df())
+
+        out = capsys.readouterr().out
+        (pcr,) = [s for s in _subsection_lines(out) if "PCR Trend" in s]
+        assert "end of day" not in pcr
+        assert "retired" not in pcr
+
+    def test_prints_the_results_it_has_always_printed(self, capsys):
+        iv_pcr_analysis(_make_iv_df())
+
+        out = capsys.readouterr().out
+        assert "IV crush rate" in out
+        assert "Days with IV spikes" in out
+        assert "Rising PCR" in out
+
+    def test_too_few_days_says_retired(self, capsys):
+        iv_pcr_analysis(_make_iv_df(n=3))
+
+        out = capsys.readouterr().out
+        assert f"Only 3 days with IV monitor data ({IV_RETIRED})" in out
+        assert "---" not in out
+
+
+class TestCharmSectionsSayEndOfDay:
+    """`charm_pattern` is the day's last 0DTE ladder, known only after the close."""
+
+    def test_charm_deep_dive_says_end_of_day(self, capsys):
+        charm_analysis(_make_eda_df())
+
+        out = capsys.readouterr().out
+        assert "END OF DAY" in _line_with(out, "CHARM PATTERN DEEP DIVE")
+        assert "not known at 10:00 CT" in out
+        (interaction,) = _subsection_lines(out)
+        assert "end of day" in interaction
+
+    def test_rule_validation_charm_subsection_says_end_of_day(self, capsys):
+        rule_validation(_make_eda_df())
+
+        out = capsys.readouterr().out
+        (charm,) = [s for s in _subsection_lines(out) if "All-Negative Charm" in s]
+        assert "end of day" in charm
+
+    def test_failure_days_say_the_charm_pattern_is_end_of_day(self, capsys):
+        df = _make_eda_df()
+        df["structure_correct"] = False
+        df["charm_pattern"] = "all_negative"
+
+        structure_analysis(df)
+
+        out = capsys.readouterr().out
+        (failures,) = [s for s in _subsection_lines(out) if "failure days" in s]
+        assert "end of day" in failures
+        assert "charm_pattern (end of day) = 'all_negative'" in out
+
+
+def _make_importance_df(n: int = 40) -> pd.DataFrame:
+    """Two columns that track the target (one post-cut, one retired) and one
+    that is noise."""
+    rng = np.random.default_rng(21)
+    correct = rng.random(n) < 0.5
+    return pd.DataFrame(
+        {
+            "structure_correct": correct,
+            "range_category": np.where(
+                correct, "NORMAL", rng.choice(["WIDE", "XL"], n)
+            ),
+            "dp_total_premium": correct * 1.0 + rng.normal(0, 0.1, n),
+            "iv_open": -(correct * 1.0) + rng.normal(0, 0.1, n),
+            "vix": rng.uniform(12, 35, n),
+        },
+        index=pd.date_range("2026-03-02", periods=n, freq="B"),
+    )
+
+
+class TestFeatureImportanceTagsTheTiming:
+    """The ranking lists every numeric column, the end-of-day ones among the
+    morning ones, so each one that is not known at 10:00 CT says so."""
+
+    def test_correlation_rows_tag_post_cut_and_retired_columns(self, capsys):
+        feature_importance(_make_importance_df())
+
+        out = capsys.readouterr().out
+        rows = [line for line in out.splitlines() if "r=" in line]
+        (dp,) = [r for r in rows if "dp_total_premium" in r]
+        (iv,) = [r for r in rows if "iv_open" in r]
+        (vix,) = [r for r in rows if r.strip().startswith("vix")]
+        assert "[after 10:00 CT]" in dp
+        assert f"[{IV_RETIRED}]" in iv
+        assert "[" not in vix
+
+    def test_range_rows_tag_them_too(self, capsys):
+        feature_importance(_make_importance_df())
+
+        out = capsys.readouterr().out
+        rows = [line for line in out.splitlines() if "H=" in line]
+        (dp,) = [r for r in rows if "dp_total_premium" in r]
+        (vix,) = [r for r in rows if r.strip().startswith("vix")]
+        assert "[after 10:00 CT]" in dp
+        assert "[" not in vix
+
+    def test_the_takeaway_names_carry_the_tag(self, capsys):
+        feature_importance(_make_importance_df())
+
+        out = capsys.readouterr().out
+        attention = _line_with(out, "Pay attention to:")
+        assert "dp_total_premium [after 10:00 CT]" in attention
