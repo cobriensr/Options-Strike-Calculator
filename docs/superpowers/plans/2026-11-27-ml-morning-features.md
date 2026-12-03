@@ -515,7 +515,7 @@
   - **Which snapshot the stored row came from.** `training_features` doesn't store its pick, so the script finds it by matching. A trusted `market_snapshots` row of that date matches when its `vix`, `vix1d`, `spx_open` and `sigma` equal the stored values exactly, using the trust filter `SNAPSHOT_TRUST_COLUMNS_SQL`.
     - A date whose match is a slot after 10:00 CT is affected.
     - A date with no match, or with matches that disagree, goes to a "check by hand" list and is never written. A read-only mirror on 2026-11-26 matched all 167 picked dates exactly.
-  - **The new pick:** the slot the new rule would take, or "no pick" (owner rule A: completeness about 0.08, so the date leaves training). It is computed with the cron's exported rule, never a copy of the old one;
+  - **The new pick:** the slot the new rule would take, or "no pick" (owner rule A: completeness 0, so the date leaves training). It is computed with the cron's exported rule, never a copy of the old one;
   - the 23 columns to blank: the precedent's 22 plus `rv_iv_ratio_10ct`;
   - the up-to-20 later dates whose `vvix_percentile` will be recomputed.
 - **The apply** follows `2026-11-22-feature-snapshot-trust-design.md:440-470`, one date at a time:
@@ -550,6 +550,26 @@
 - [ ] **Step 4:** Mutant: `<= 600` → `<= 630`, which must fail. Run `npm run review`.
 - [ ] **Step 5: Commit** in two commits: the pick (2 files), then the repair (4 files). Push after the close.
 - [ ] **Step 6: Production run (main session):** dry run, hand-check one date, the owner's OK, one date, then the rest, then a re-run showing 0.
+
+### Task 15: Re-run the models and replace the leaky outputs (added 2026-12-02, owner: "lets make sure we cover that step")
+
+Tasks 9–13 switch the models' code. Without this task, the outputs the old, leaky columns produced stay in place and still look current. Those outputs are:
+- the PNGs in `ml/plots/` (served by the public ML carousel);
+- `ml/findings.json` and the `ml_findings` row it upserts;
+- the `ml/experiments/phase2_early_*.json` runs.
+
+**Prerequisites:** Tasks 9–13 on main. Task 8 applied, so the 10:00 CT columns hold history. Task 14's push decision settled, because it changes which dates train.
+
+- [ ] **Step 1: Baseline.** Before re-running, record the current phase2_early metrics (accuracy and AUC per target, from the newest experiment JSON) and the cluster count and sizes. These are the leaky numbers to compare against.
+- [ ] **Step 2: Re-run on the switched code.** Run phase2_early, clustering, EDA and visualize with `ml/.venv`, per `ml/README.md`. `save_section_findings` upserts the `ml_findings` row in whatever database the repo-root `.env` names, which is production on this workstation. That production write needs the owner's OK at run time.
+- [ ] **Step 3: Compare and report.** Put the before/after metrics side by side in `docs/tmp/ml-morning-rerun-<date>.md`.
+  - A drop in accuracy or AUC is the expected, honest effect of removing the lookahead. It is not a regression.
+  - Bring any result that moves more than the run-to-run noise to the owner, with the per-feature importance change.
+- [ ] **Step 4: Replace the stale outputs.**
+  - Commit the regenerated plots and `findings.json`. Plots stay tracked in git.
+  - Retire any plot or finding that no longer has a generator, or that was built from an end-of-day column now labeled research-only. Delete it from git, or relabel it "end of day (research)".
+  - No leaky output may remain presented as a model result.
+- [ ] **Step 5: Gate.** Run `npm run review:ml` and `npm run review`, then commit. No push to the nightly watch paths between 07:15 and 12:30 UTC.
 
 ## What the plan review changed (2026-11-27)
 

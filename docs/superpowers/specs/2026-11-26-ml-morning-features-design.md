@@ -262,7 +262,7 @@ Local groups stay where they are. The guard is per column, not per group.
     - A full rebuild recomputes every column of those dates from today's sources, not only the snapshot ones, and its values can't be predicted without running it. `buildFeaturesForDate` is private, and it calls UW inside the 30-day window.
     - So the dry run lists, per date, the stored and the new pick and the 23 columns it will blank. The stored pick is found by matching the stored `vix`, `vix1d`, `spx_open` and `sigma` to a trusted snapshot row.
     - The apply keeps a full-row backup. It checks the cron's JSON `status === 'success'` (the cron answers 200 even on a failed date), and restores and stops on any failure. After each rebuild it prints every column that moved against the backup. The plan's Task 14 has the details.
-    - A date with no trusted slot by 10:00 becomes a no-pick date (owner rule A). Its `feature_completeness` falls to about 0.08, so it leaves the 147 trainable dates. The dry run lists these dates by name.
+    - A date with no trusted slot by 10:00 becomes a no-pick date (owner rule A). Its `feature_completeness` is 0 (the cron sets it so for a date with snapshot rows but none it trusts, `api/cron/build-features.ts`), so it leaves the 147 trainable dates. The dry run lists these dates by name.
 
 Order: 1 → apply #214 → base branch lands → 2a → 2b → 2c → 3a → 3b → production repair → 4a → 4b → 4c → 4d. 5 can follow 2c at any point.
 
@@ -341,3 +341,8 @@ Order: 1 → apply #214 → base branch lands → 2a → 2b → 2c → 3a → 3b
 - **Builder details:** the PCR row rule; no `_mag` copies; health drops `iv_open`.
 - **New known limits:** late-reported dark-pool prints, `vol_realized`'s date, build time.
 - **The suffix:** its premise is corrected, and it becomes an owner question.
+
+## As built (2026-12-02)
+
+- **The previous-day settlements are a read of their own (Ruling 14).** `prev_day_realized_vol_5d`, `prev_day_realized_vol_10d` and `rv_iv_ratio_10ct` come from `addPrevDayRealizedVolFeatures` (`api/_lib/build-features-phase2.ts`), which reads the 12 newest settlements dated on or before the day and keeps those dated before it (`settlementsBefore`). The day's own read, `addRealizedVolFeatures`, stays as it was before this work: it is not guarded, and a rejected read still fails the date. Why: `realized_vol_5d`, `realized_vol_10d` and `rv_iv_ratio` count toward `feature_completeness`, so a date written without them would store a lower completeness over its old one (80/100 to 77/97 is under the 0.80 training gate) with no error to say so. The new read is guarded, because a failed new read must never fail the date: a reject leaves the three columns unset, sends the error to Sentry, and the cron reports the date `partial`. Nothing else moves with it, since none of the three counts toward completeness. So the design's single "settlements dated `< D`" read became two reads. The cost is one extra query per date.
+- **`api/_lib/analyze-prompts.ts:461` (phase 4d) was dropped, not listed.** Commit 907cda31f had already removed the IV spike paragraph that stood there. Checked on 2026-12-02: no `iv_spike`, `iv_open` or other IV-monitor figure is left in the prompt, and the dark-pool line says the stored full-day versions include prints after entry.

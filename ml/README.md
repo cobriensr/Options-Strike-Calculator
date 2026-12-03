@@ -80,6 +80,51 @@ The `build-features.ts` cron job populates `training_features` daily post-close 
 
 Features are defined as shared constants in `ml/src/utils/__init__.py` and composed into `ALL_NUMERIC_FEATURES` in each script. This prevents drift between scripts.
 
+### When each feature is known: the 10:00 CT rule
+
+The two models (`phase2_early.py`, `clustering.py`) decide at 10:00 CT, so every column they read must hold what was known by then. The nightly build computes some features from the whole day, so each of those has a morning version beside it:
+
+- a **`_10ct` column**: the same figure cut at 10:00 CT;
+- a **`prev_day_*` column**: the previous trading day's value.
+
+The models read the morning versions. The old columns stay in the table, with their values unchanged, as the **end-of-day** record for research: `eda.py`, `visualize.py` and the plot-analysis prompt may set them against the same day's outcome, and each says "end of day" where it does. The 23 morning columns were added by migration #214. A column that is not known at 10:00 CT must not reach a model's feature list, and `ml/tests/test_feature_timing.py` fails when one does (see "The guard" below).
+
+| Group                  | Models read (morning)                                                                                                                                                                                                         | End-of-day twin (research only)                                                                                                                                          | How the morning value is cut                                                                                                                                                                                   |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| PCR                    | `PCR_10CT_FEATURES`: `pcr_open`, `pcr_trend_t1_t2`, `pcr_max_10ct`, `pcr_min_10ct`, `pcr_range_10ct`, `pcr_spike_count_10ct`                                                                                                  | `pcr_max`, `pcr_min`, `pcr_range`, `pcr_spike_count`                                                                                                                     | `flow_ratio_monitor` readings made by 10:00 CT. The four `_10ct` are null with fewer than 30 readings that have a ratio (`MIN_PCR_ROWS_10CT`). `pcr_open` is the first reading of the day, bounded to the cut                    |
+| Greek exposure         | `GREEK_10CT_FEATURES`: `agg_net_gamma`, `dte0_net_charm`, `dte0_charm_pct`, `charm_slope_10ct`                                                                                                                                | `charm_slope`                                                                                                                                                            | `charm_slope_10ct` comes from the strike ladder below. The other three are read from the day's last snapshot, which equals the 10:00 CT one on every multi-snapshot date, so the guard allows them by name     |
+| 0DTE strike ladder     | `STRIKE_10CT_FEATURES` (phase2 only): `gamma_wall_above_dist_10ct`, `gamma_wall_below_dist_10ct`, `neg_gamma_nearest_dist_10ct`, `gamma_asymmetry_10ct`, `charm_max_pos_dist_10ct`, `charm_max_neg_dist_10ct`; `charm_pattern_10ct` (categorical, both models) | the same names without `_10ct`, and `charm_pattern`                                                                                                                       | The latest SPX 0DTE snapshot stamped from 08:30 CT up to, not including, 10:00 CT (stamps are floored to 5 minutes, so the 10:00 stamp holds a later fetch). The end-of-day twins are the day's last ladder     |
+| Dark pool              | `DARK_POOL_10CT_FEATURES`: the seven `dp_*_10ct` columns                                                                                                                                                                      | `DARK_POOL_FEATURES`: the seven `dp_*` columns                                                                                                                           | Prints executed by 10:00 CT, SPY prints scaled to SPX (`getDarkPoolLevels` with `asOfTimeCT: '10:00'`). The end-of-day twins use every print of the day                                                       |
+| Realized vol           | `REALIZED_VOL_PREV_DAY_FEATURES` (phase2 only): `prev_day_realized_vol_5d`, `prev_day_realized_vol_10d`, `rv_iv_ratio_10ct`                                                                                                   | `realized_vol_5d`, `realized_vol_10d`, `rv_iv_ratio`                                                                                                                     | Settlements dated before the day. `rv_iv_ratio_10ct` is the 5-day figure over the snapshot VIX. The end-of-day twins include the day's own settlement                                                         |
+| Vol surface            | `VOL_SURFACE_PREV_DAY_FEATURES`: `prev_day_iv_rank`                                                                                                                                                                           | `VOL_SURFACE_FEATURES`: `iv_rank`, `iv_ts_slope_0d_30d`, `iv_ts_contango`, `iv_ts_spread`, `uw_rv_30d`, `uw_iv_rv_spread`, `uw_iv_overpricing_pct`                      | The previous trading day's `vol_realized` row. The other six have no morning version (their sources are dead or nearly empty), so no model reads them                                                         |
+| IV monitor             | none                                                                                                                                                                                                                          | `iv_max`, `iv_range`, `iv_spike_count`, `iv_crush_rate` (end of day); `iv_open`, `iv_at_t2` (retired)                                                                    | `iv_monitor` has had no writer since 2026-04-30, so these columns stop there. The models no longer read any of them                                                                                            |
+| Options volume         | `OPTIONS_VOLUME_FEATURES`: see the next section                                                                                                                                                                               | `OPTIONS_VOLUME_EOD_FEATURES`                                                                                                                                            | Today's open interest, and the previous trading day's figures                                                                                                                                                  |
+
+The columns of the end-of-day twins that no model reads are listed in `POST_CUT_COLUMNS` (`utils`), together with the other columns that hold data from after 10:00 CT: the `*_t3` and `*_t4` flow and GEX checkpoint columns, `nope_t3`, `nope_t4`, `nope_am_*`, `gex_oi_slope`, the three `_mag` columns of the strike ladder and `gamma_0dte_allexp_agree`. `RETIRED_COLUMNS` holds `iv_open` and `iv_at_t2`. `OUTCOME_COLUMNS` holds the results and labels the loaders join in (`settlement`, `day_high`, `day_low`, `day_range_pts`, `recommended_structure`, and so on); `day_open` is left out because it is known at the open.
+
+#### The guard
+
+`ml/tests/test_feature_timing.py` fails the run when:
+
+- either model's `INPUT_COLUMNS` (every numeric and categorical column it reads) meets `POST_CUT_COLUMNS`, `RETIRED_COLUMNS` or `OUTCOME_COLUMNS`;
+- the real `prepare_features` or `preprocess`, run on a frame holding every column of those sets, selects a column outside `INPUT_COLUMNS` (clustering's one-hot columns map back to their source through `dummy_prefix(source) + "_"`);
+- `POST_CUT_COLUMNS` misses a `*_t3` or `*_t4` column that `training_features` has (the test reads `api/_lib/db-migrations.ts`) or one of the other named families;
+- the morning groups are not exactly the 23 columns of migration #214, or one has no end-of-day twin in `POST_CUT_COLUMNS`;
+- `characterize_clusters` or the heatmap in `save_plots` reads a post-cut or retired column (the test hands them a `DataFrame` that records every key asked of it).
+
+A new feature that holds data from after 10:00 CT goes in `POST_CUT_COLUMNS`. A new model input needs a morning version first.
+
+#### Repairing history
+
+The daily build writes the 23 morning columns going forward. `scripts/repair-morning-features.ts` (library: `scripts/_lib/morning-features-repair.ts`) filled them for the dates already built, and re-set `pcr_open` to the first reading by 10:00 CT. It reads the same tables as the build, through the same functions, and never calls UW. It was applied to production history on 2026-12-02. Its safety shape is that of `scripts/repair-options-volume.ts`:
+
+- the default is a dry run, which writes nothing to the database it reads (`DATABASE_URL`, production in `.env.local`) and writes a plan file under its backup folder;
+- `--apply --plan <file>` plans again and refuses unless every date, its stored values and its inputs match the file; it writes a backup first, then every date in one transaction;
+- a plan that covers more than one date needs `--all`, so one date goes first;
+- `--undo-file <backup> --apply` restores a backup.
+
+`npx tsx scripts/repair-morning-features.ts --help` has the options. Spec: `docs/superpowers/specs/2026-11-26-ml-morning-features-design.md`.
+
 ### Volatility (4 features)
 
 `vix`, `vix1d`, `vix1d_vix_ratio`, `vix_vix9d_ratio`
@@ -90,7 +135,9 @@ Features are defined as shared constants in `ml/src/utils/__init__.py` and compo
 
 ### Greek Exposure (4 core + 2 charm OI in clustering)
 
-`agg_net_gamma`, `dte0_net_charm`, `dte0_charm_pct`, `charm_slope`, `charm_oi_t1/t2`
+`agg_net_gamma`, `dte0_net_charm`, `dte0_charm_pct`, `charm_slope_10ct` (`GREEK_10CT_FEATURES`), `charm_oi_t1/t2`
+
+`GREEK_FEATURES_CORE` keeps its four members, with the end-of-day `charm_slope`, for research readers.
 
 ### Flow Checkpoints (32 features in clustering, 20 in phase2)
 
@@ -100,13 +147,17 @@ Market Tide, SPX/SPY/QQQ net flow, ETF Tide, 0DTE flow, delta flow at T1-T2 (and
 
 `flow_agreement_t1/t2`, `etf_tide_divergence_t1/t2`, `ncp_npp_gap_spx_t1/t2`
 
-### Per-Strike Greek Features (6 features, phase2 only)
+### Per-Strike Greek Features (6 features, phase2 only; plus the charm pattern in both models)
 
-`gamma_wall_above_dist`, `gamma_wall_below_dist`, `neg_gamma_nearest_dist`, `gamma_asymmetry`, `charm_max_pos_dist`, `charm_max_neg_dist`
+`gamma_wall_above_dist_10ct`, `gamma_wall_below_dist_10ct`, `neg_gamma_nearest_dist_10ct`, `gamma_asymmetry_10ct`, `charm_max_pos_dist_10ct`, `charm_max_neg_dist_10ct` (`STRIKE_10CT_FEATURES`), and the categorical `charm_pattern_10ct` (`CHARM_PATTERN_COL` in clustering, `CATEGORICAL_FEATURES` in phase2). Clustering one-hot encodes it as `charm_10ct_<value>` (`dummy_prefix`).
+
+The unsuffixed columns (`gamma_wall_above_dist` and the rest, `charm_pattern`) are the day's last ladder: end of day, read by `eda.py` and `visualize.py` only.
 
 ### Dark Pool (7 features)
 
-`dp_total_premium`, `dp_cluster_count`, `dp_top_cluster_dist`, `dp_support_premium`, `dp_resistance_premium`, `dp_support_resistance_ratio`, `dp_concentration`
+`dp_total_premium_10ct`, `dp_cluster_count_10ct`, `dp_top_cluster_dist_10ct`, `dp_support_premium_10ct`, `dp_resistance_premium_10ct`, `dp_support_resistance_ratio_10ct`, `dp_concentration_10ct` (`DARK_POOL_10CT_FEATURES`)
+
+`DARK_POOL_FEATURES` is the same seven names without the suffix, over every print of the day: end of day, for `eda.py` analysis 7 and the dark-pool plots.
 
 Source: `dark_pool_prints` (SPY and QQQ off-lit prints from the uw-stream `off_lit_trades` channel; SPX levels are scaled from SPY), read through `api/_lib/dark-pool-query.ts` and aggregated daily by `build-features.ts`.
 
@@ -131,9 +182,11 @@ Notes:
 
 Source: Unusual Whales `/stock/SPX/options-volume` via `build-features.ts`, which writes both groups from one reply (the day's row and the previous trading day's). Spec: `docs/superpowers/specs/2026-11-26-options-volume-prev-day-design.md`.
 
-### IV & PCR Dynamics (12 features)
+### PCR (6 features), IV Dynamics (no model reads them)
 
-`iv_open`, `iv_max`, `iv_range`, `iv_crush_rate`, `iv_spike_count`, `iv_at_t2`, `pcr_open`, `pcr_max`, `pcr_min`, `pcr_range`, `pcr_trend_t1_t2`, `pcr_spike_count`
+The models read `PCR_10CT_FEATURES`: `pcr_open`, `pcr_trend_t1_t2`, `pcr_max_10ct`, `pcr_min_10ct`, `pcr_range_10ct`, `pcr_spike_count_10ct`.
+
+`IV_PCR_FEATURES` (12) is unchanged, for research readers: `iv_open`, `iv_max`, `iv_range`, `iv_crush_rate`, `iv_spike_count`, `iv_at_t2`, `pcr_open`, `pcr_max`, `pcr_min`, `pcr_range`, `pcr_trend_t1_t2`, `pcr_spike_count`. Of these, `pcr_max`, `pcr_min`, `pcr_range` and `pcr_spike_count` are end of day. `iv_open` and `iv_at_t2` are retired (source stopped 2026-04-30), and `iv_max`, `iv_range`, `iv_spike_count` and `iv_crush_rate` are end-of-day figures from the same dead source. `eda.py` analysis 9 and the plots label them so.
 
 Source: `iv_monitor` and `flow_ratio_monitor`, aggregated by `api/_lib/build-features-monitor.ts`. `flow_ratio_monitor` is written by `api/cron/monitor-flow-ratio.ts`. `iv_monitor` has had no live writer since 2026-04-30; only `scripts/backfill-iv-monitor.mjs` fills it.
 
@@ -143,9 +196,11 @@ Source: `iv_monitor` and `flow_ratio_monitor`, aggregated by `api/_lib/build-fea
 
 Source: `oi_per_strike` table via max pain calculation in `build-features.ts`.
 
-### OI Change (11 features), Vol Surface (7 features)
+### OI Change (11 features), Vol Surface (1 feature)
 
-`oic_*` open-interest change and premium features; IV term structure (`iv_ts_slope_0d_30d`, `iv_ts_contango`, `iv_ts_spread`), realized vol (`uw_rv_30d`, `uw_iv_rv_spread`, `uw_iv_overpricing_pct`) and `iv_rank`. Both are used by clustering and phase2.
+`oic_*` open-interest change and premium features, used by clustering and phase2.
+
+The models read one vol-surface feature, `prev_day_iv_rank` (`VOL_SURFACE_PREV_DAY_FEATURES`). `VOL_SURFACE_FEATURES` (7) keeps the day's own figures for research readers: IV term structure (`iv_ts_slope_0d_30d`, `iv_ts_contango`, `iv_ts_spread`), realized vol (`uw_rv_30d`, `uw_iv_rv_spread`, `uw_iv_overpricing_pct`) and `iv_rank`. They are read after the close, and the six besides `iv_rank` have no morning version.
 
 ### NOPE (7 features, nope_eda.py only)
 
@@ -157,7 +212,9 @@ ES/NQ/VX/ZN/RTY/CL/ES-options groups exist in `utils` and as nullable `training_
 
 ### Phase 2 Temporal Features (10 features, phase2 only)
 
-`prev_day_range_pts`, `prev_day_vix_change`, `realized_vol_5d`, `realized_vol_10d`, `rv_iv_ratio`, `vix_term_slope`, `vvix_percentile`, `is_fomc`, `is_opex`, `days_to_next_event`
+`prev_day_range_pts`, `prev_day_vix_change`, `prev_day_realized_vol_5d`, `prev_day_realized_vol_10d`, `rv_iv_ratio_10ct` (`REALIZED_VOL_PREV_DAY_FEATURES`), `vix_term_slope`, `vvix_percentile`, `is_fomc`, `is_opex`, `days_to_next_event`
+
+`realized_vol_5d`, `realized_vol_10d` and `rv_iv_ratio` include the day's own settlement, so they are end of day.
 
 ### Regime & Calendar (6-8 features)
 
@@ -177,15 +234,17 @@ Pulls all data from `training_features` + `outcomes` + `day_labels` and prints s
 
 Nine analysis sections:
 
-1. **Rule Validation** -- tests trading rules (GEX -> range, VIX1D inversion, charm patterns, flow agreement)
+1. **Rule Validation** -- tests trading rules (GEX -> range, VIX1D inversion, charm patterns, flow agreement). The charm-pattern rule reads the end-of-day `charm_pattern` and says so
 2. **Confidence Calibration** -- is Claude's confidence predictive of accuracy?
-3. **Structure Outcomes** -- which structures work, failure pattern analysis
-4. **Feature Importance** -- point-biserial correlation with correctness, Kruskal-Wallis for range category, FDR correction
-5. **Charm Pattern Deep Dive** -- charm x GEX interaction effects
+3. **Structure Outcomes** -- which structures work, failure pattern analysis (its failure-day table shows the end-of-day charm pattern and says so)
+4. **Feature Importance** -- point-biserial correlation with correctness, Kruskal-Wallis for range category, FDR correction. It ranks every numeric column, so each name that is not known at 10:00 CT carries `[after 10:00 CT]`, or the retired note, in its rows and takeaways
+5. **Charm Pattern Deep Dive (end of day)** -- charm x GEX interaction effects, over the day's last ladder
 6. **Flow Source Reliability** -- per-source direction prediction accuracy with Wilson CIs
-7. **Dark Pool Signal** -- support/resistance ratio vs range, concentration analysis
+7. **Dark Pool Signal (end of day)** -- support/resistance ratio vs range, concentration analysis, over every print of the day
 8. **Options Volume & Premium (end of day)** -- the same day's end-of-day totals: PCR vs settlement, bullish/bearish premium splits, unusual volume detection. After-the-fact research; these totals are not known at 10:00 CT
-9. **IV & PCR Dynamics** -- IV crush rate vs correctness, spike count vs range, PCR trend vs settlement
+9. **IV & PCR Dynamics (IV monitor retired)** -- IV crush rate vs correctness, spike count vs range, PCR trend vs settlement. The IV subsections say "end of day" and "retired (source stopped 2026-04-30)", and only cover days up to then
+
+These analyses compare a day's own end-of-day columns with that day's outcome, which is after-the-fact research, and none of them changes the columns it reads.
 
 ### clustering.py
 
@@ -197,7 +256,8 @@ Phase 1 unsupervised analysis:
 - Leave-one-out stability check
 - Permutation test (is clustering better than chance?)
 - Chi-squared outcome association tests
-- Cluster profiles include: volatility, GEX, flow, dark pool, options PCR, IV, charm, calendar, outcomes
+- Cluster profiles include: volatility, GEX, flow, dark pool and charm pattern (the 10:00 CT versions, labeled "(10:00 CT)"), previous-day options PCR, calendar, outcomes. The profile and the cluster heatmap read no end-of-day or retired column, and a test spies on them
+- Reads no end-of-day or retired column. `charm_pattern_10ct` is one-hot encoded, and clustering has no strike-ladder or realized-vol group
 
 ### phase2_early.py
 
@@ -206,6 +266,7 @@ Phase 2 supervised classification:
 - Walk-forward expanding-window validation (no lookahead bias)
 - 5 models compared: XGBoost, Logistic Regression, Random Forest, Naive Bayes, Decision Tree
 - 3-class target: CCS / PCS / IC
+- Reads only what was known by 10:00 CT: the morning groups above, with the six strike-ladder `_10ct` columns and the previous day's realized vol that clustering does not use. `INPUT_COLUMNS` lists every numeric and categorical column it reads
 - Per-class F1, log loss, majority-class and previous-day baselines
 - XGBoost feature importance; SHAP beeswarm plots with `make early-shap` (`--shap`)
 - Experiment results saved to `ml/experiments/`
@@ -225,19 +286,19 @@ Simulates 0DTE credit spread trading:
 
 Seventeen plots saved to `ml/plots/`:
 
-1. **correlations.png** -- feature correlation heatmap (incl. dark pool, options, IV features)
-2. **range_by_regime.png** -- range by charm pattern, VIX regime, GEX regime
+1. **correlations.png** -- feature correlation heatmap (incl. end-of-day dark pool, options, charm slope and IV columns, labeled `(EOD)` or `(retired)`)
+2. **range_by_regime.png** -- range by charm pattern (`(EOD)`), VIX regime, GEX regime
 3. **flow_reliability.png** -- flow source direction accuracy with Wilson CIs
 4. **structure_by_vix.png** -- structure accuracy per VIX regime
 5. **rolling_accuracy.png** -- 10-day rolling model accuracy with a drift indicator
 6. **flow_by_vix.png** -- flow signal reliability by VIX regime bucket
-7. **gex_vs_range.png** -- GEX scatter colored by charm pattern and correctness
+7. **gex_vs_range.png** -- GEX scatter colored by charm pattern (`(EOD)`) and correctness
 8. **timeline.png** -- 4-panel daily overview (range, VIX, GEX, flow agreement)
 9. **structure_confidence.png** -- structure accuracy and confidence calibration
 10. **day_of_week.png** -- range distribution by day of week
-11. **stationarity.png** -- rolling means for VIX, GEX, flow, dark pool premium, options PCR, IV
+11. **stationarity.png** -- rolling means for VIX, GEX, flow, dark pool premium (EOD), options PCR (end of day), IV open (retired). Each end-of-day panel is titled "End-of-day total: not known at 10:00 CT" and the retired one "Retired: source stopped 2026-04-30"
 12. **failure_heatmap.png** -- GEX vs VIX heatmap colored by accuracy rate
-13. **dark_pool_vs_range.png** -- dark pool premium vs range, colored by support/resistance ratio
+13. **dark_pool_vs_range.png** -- dark pool premium (end of day) vs range, colored by support/resistance ratio
 14. **cone_consumption.png** -- opening range cone consumption vs structure correctness
 15. **prev_day_transition.png** -- previous day range/VIX change vs current day outcomes
 16. **confidence_over_time.png** -- rolling accuracy by confidence level, for calibration drift
@@ -250,8 +311,8 @@ Five pipeline health checks:
 1. **Data Freshness** -- are training_features, outcomes, day_labels current?
 2. **Feature Completeness Trend** -- is completeness stable or declining?
 3. **Label Extraction Health** -- label coverage vs feature coverage
-4. **Column Coverage** -- null rates for key features (incl. dark pool, options PCR, IV, max pain)
-5. **Stationarity Alerts** -- regime shift detection via z-scores on rolling means
+4. **Column Coverage** -- null rates for the key features the models read (charm pattern, previous-day realized vol, the 10:00 CT dark pool columns, max pain), plus the options-volume PCR feed. `iv_open` is no longer watched: its source stopped on 2026-04-30
+5. **Stationarity Alerts** -- regime shift detection via z-scores on rolling means (VIX, GEX, flow agreement, the 10:00 CT dark pool premium, both options PCR columns)
 
 ### pin_analysis.py
 
@@ -330,10 +391,11 @@ These tables contain data that could be engineered into future features:
 4. Scripts that compose that group (clustering, phase2_early, eda) pick it up automatically.
 5. For a categorical feature, add it to `CATEGORICAL_FEATURES` in `ml/src/clustering.py` and `ml/src/phase2_early.py`.
 6. Optionally add it to `KEY_FEATURE_COLUMNS` in `ml/src/health.py` for monitoring.
+7. Ask when it is known. If the column holds data from after 10:00 CT (a whole-day total, a checkpoint after T2, the day's last snapshot), add it to `POST_CUT_COLUMNS` in `ml/src/utils/__init__.py`, and give the models a `_10ct` or `prev_day_*` version instead: `ml/tests/test_feature_timing.py` fails when a post-cut, retired or outcome column reaches a model.
 
 ## Tests
 
-`make test` (pytest over `ml/tests/`), `make test-cov` (70% floor; the run-once research scripts are omitted from coverage, see `pyproject.toml`), `make review` (ruff auto-fix + test-cov). CI's ML Quality Gate runs `ruff format --check .` (ruff is pinned in `requirements.txt`, so bump it with a reformat), then `make review`, on Python 3.13 whenever `ml/**` changes. `make lint` and `make format` run `ruff format .` over all of `ml/`, the same scope as the CI check. On Windows add `PYTHON=.venv/Scripts/python`.
+`ml/tests/test_feature_timing.py` is the guard for the 10:00 CT rule (see "When each feature is known"); `ml/tests/test_options_volume_groups.py` guards the options-volume groups. `make test` (pytest over `ml/tests/`), `make test-cov` (70% floor; the run-once research scripts are omitted from coverage, see `pyproject.toml`), `make review` (ruff auto-fix + test-cov). CI's ML Quality Gate runs `ruff format --check .` (ruff is pinned in `requirements.txt`, so bump it with a reformat), then `make review`, on Python 3.13 whenever `ml/**` changes. `make lint` and `make format` run `ruff format .` over all of `ml/`, the same scope as the CI check. On Windows add `PYTHON=.venv/Scripts/python`.
 
 ## Automation
 
