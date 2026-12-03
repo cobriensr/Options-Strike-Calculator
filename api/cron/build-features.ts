@@ -272,6 +272,27 @@ export type FeatureSnapshotRejection =
 export function featureSnapshotRejection(
   row: SnapshotTrustRow,
 ): FeatureSnapshotRejection | null {
+  return judgeSnapshot(row, true);
+}
+
+/**
+ * `featureSnapshotRejection` with test 2b left out: the verdict the rule gave
+ * before `after-cut` existed, so a 10:05 row that was saved on time is null, and
+ * one saved late is `saved-late`. It never returns `after-cut`. The one-off
+ * repair of the dates picked after 10:00 reads it
+ * (scripts/_lib/late-snapshot-picks.ts), to find the slot a stored row came
+ * from: the build that wrote the row trusted such a slot. Nothing else does.
+ */
+export function featureSnapshotRejectionBeforeCut(
+  row: SnapshotTrustRow,
+): FeatureSnapshotRejection | null {
+  return judgeSnapshot(row, false);
+}
+
+function judgeSnapshot(
+  row: SnapshotTrustRow,
+  judgeCut: boolean,
+): FeatureSnapshotRejection | null {
   const slot = parseEntryTimeMinutes(row.entry_time);
   if (Number.isNaN(slot)) return 'no-slot';
   if (
@@ -279,7 +300,7 @@ export function featureSnapshotRejection(
   ) {
     return 'outside-window';
   }
-  if (slot > FEATURE_SAMPLE_MINUTES_CT) return 'after-cut';
+  if (judgeCut && slot > FEATURE_SAMPLE_MINUTES_CT) return 'after-cut';
 
   const offset = row.saved_day_offset;
   const lag = row.saved_minutes_ct - slot;
