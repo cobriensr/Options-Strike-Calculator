@@ -40,15 +40,15 @@ except ImportError:
     sys.exit(1)
 
 from utils import (
-    DARK_POOL_FEATURES,
+    DARK_POOL_10CT_FEATURES,
     GEX_FEATURES_T1T2,
-    GREEK_FEATURES_CORE,
-    IV_PCR_FEATURES,
+    GREEK_10CT_FEATURES,
     MAX_PAIN_FEATURES,
     ML_ROOT,
     OI_CHANGE_FEATURES,
     OPTIONS_VOLUME_FEATURES,
-    VOL_SURFACE_FEATURES,
+    PCR_10CT_FEATURES,
+    VOL_SURFACE_PREV_DAY_FEATURES,
     VOLATILITY_FEATURES,
     load_data,
     save_section_findings,
@@ -58,6 +58,9 @@ from utils import (
 # ── Feature Groups ───────────────────────────────────────────
 
 # T1-T2 features only (first hour). Grouped by category for interpretability.
+# The model decides at 10:00 CT, so it reads only what was known by then: the
+# morning-safe groups from utils (the `_10ct` and `prev_day_*` columns), never
+# their end-of-day twins. ml/tests/test_feature_timing.py guards that.
 # VOLATILITY_FEATURES and GEX_FEATURES_T1T2 imported from utils.
 
 REGIME_FEATURES = [
@@ -125,9 +128,9 @@ FLOW_AGGREGATE_T1T2 = [
 ]
 
 # Clustering extends core greeks with charm OI features
-GREEK_FEATURES = GREEK_FEATURES_CORE + ["charm_oi_t1", "charm_oi_t2"]
+GREEK_FEATURES = GREEK_10CT_FEATURES + ["charm_oi_t1", "charm_oi_t2"]
 
-CHARM_PATTERN_COL = "charm_pattern"
+CHARM_PATTERN_COL = "charm_pattern_10ct"
 
 # Minimum members required for a cluster to be considered a "real" regime.
 # Set to 5 because the smallest meaningful trading regime is roughly one
@@ -147,12 +150,18 @@ ALL_NUMERIC_FEATURES = (
     + FLOW_AGGREGATE_T1T2
     + GEX_FEATURES_T1T2
     + GREEK_FEATURES
-    + DARK_POOL_FEATURES
+    + DARK_POOL_10CT_FEATURES
     + OPTIONS_VOLUME_FEATURES  # morning-safe group only (see utils)
-    + IV_PCR_FEATURES
+    + PCR_10CT_FEATURES
     + MAX_PAIN_FEATURES
     + OI_CHANGE_FEATURES
-    + VOL_SURFACE_FEATURES
+    + VOL_SURFACE_PREV_DAY_FEATURES
+)
+
+# Every source column the model reads, numeric and categorical. The guard in
+# ml/tests/test_feature_timing.py holds these to what was known by 10:00 CT.
+INPUT_COLUMNS: tuple[str, ...] = (
+    tuple(ALL_NUMERIC_FEATURES) + (CHARM_PATTERN_COL,) + tuple(CATEGORICAL_FEATURES)
 )
 
 
@@ -176,6 +185,15 @@ def load_data_clustering() -> pd.DataFrame:
 # ── Preprocessing ────────────────────────────────────────────
 
 
+def dummy_prefix(cat_col: str) -> str:
+    """The prefix of a categorical column's one-hot columns.
+
+    `charm_pattern_10ct` gives `charm_10ct`, so its dummies are
+    `charm_10ct_<value>`, and `regime_zone` gives `regime`.
+    """
+    return cat_col.replace("_pattern", "").replace("_zone", "")
+
+
 def preprocess(df: pd.DataFrame) -> tuple[np.ndarray, list[str], pd.DataFrame]:
     """
     Preprocess features for clustering.
@@ -192,8 +210,7 @@ def preprocess(df: pd.DataFrame) -> tuple[np.ndarray, list[str], pd.DataFrame]:
     # One-hot encode categorical columns
     for cat_col in [CHARM_PATTERN_COL] + CATEGORICAL_FEATURES:
         if cat_col in df.columns:
-            prefix = cat_col.replace("_pattern", "").replace("_zone", "")
-            dummies = pd.get_dummies(df[cat_col], prefix=prefix)
+            dummies = pd.get_dummies(df[cat_col], prefix=dummy_prefix(cat_col))
             df_feat = pd.concat([df_feat, dummies], axis=1)
 
     # Drop columns that are >50% null (too sparse to impute reliably)

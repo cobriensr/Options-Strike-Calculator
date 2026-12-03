@@ -47,15 +47,17 @@ except ImportError:
     sys.exit(1)
 
 from utils import (
-    DARK_POOL_FEATURES,
+    DARK_POOL_10CT_FEATURES,
     GEX_FEATURES_T1T2,
-    GREEK_FEATURES_CORE,
-    IV_PCR_FEATURES,
+    GREEK_10CT_FEATURES,
     MAX_PAIN_FEATURES,
     ML_ROOT,
     OI_CHANGE_FEATURES,
     OPTIONS_VOLUME_FEATURES,
-    VOL_SURFACE_FEATURES,
+    PCR_10CT_FEATURES,
+    REALIZED_VOL_PREV_DAY_FEATURES,
+    STRIKE_10CT_FEATURES,
+    VOL_SURFACE_PREV_DAY_FEATURES,
     VOLATILITY_FEATURES,
     load_data,
     save_section_findings,
@@ -68,9 +70,12 @@ from utils import (
 
 # ── Feature Groups ───────────────────────────────────────────
 
+# The model decides at 10:00 CT, so it reads only what was known by then: the
+# morning-safe groups from utils (the `_10ct` and `prev_day_*` columns), never
+# their end-of-day twins. ml/tests/test_feature_timing.py guards that.
 # VOLATILITY_FEATURES and GEX_FEATURES_T1T2 imported from utils.
 # Phase2 uses core greeks only (no charm OI).
-GREEK_FEATURES = GREEK_FEATURES_CORE
+GREEK_FEATURES = GREEK_10CT_FEATURES
 
 FLOW_FEATURES_T1T2 = [
     "mt_ncp_t1",
@@ -103,14 +108,7 @@ FLOW_AGGREGATE = [
     "ncp_npp_gap_spx_t1",
 ]
 
-PER_STRIKE_FEATURES = [
-    "gamma_wall_above_dist",
-    "gamma_wall_below_dist",
-    "neg_gamma_nearest_dist",
-    "gamma_asymmetry",
-    "charm_max_pos_dist",
-    "charm_max_neg_dist",
-]
+PER_STRIKE_FEATURES = STRIKE_10CT_FEATURES
 
 CALCULATOR_FEATURES = [
     "ic_ceiling",
@@ -128,9 +126,7 @@ CALENDAR_FEATURES = [
 PHASE2_FEATURES = [
     "prev_day_range_pts",
     "prev_day_vix_change",
-    "realized_vol_5d",
-    "realized_vol_10d",
-    "rv_iv_ratio",
+    *REALIZED_VOL_PREV_DAY_FEATURES,
     "vix_term_slope",
     "vvix_percentile",
     "is_fomc",
@@ -140,7 +136,7 @@ PHASE2_FEATURES = [
 
 # Categorical features that need one-hot encoding
 CATEGORICAL_FEATURES = [
-    "charm_pattern",
+    "charm_pattern_10ct",
     "regime_zone",
     "prev_day_direction",
     "prev_day_range_cat",
@@ -156,12 +152,18 @@ ALL_NUMERIC_FEATURES = (
     + CALCULATOR_FEATURES
     + CALENDAR_FEATURES
     + PHASE2_FEATURES
-    + DARK_POOL_FEATURES
+    + DARK_POOL_10CT_FEATURES
     + OPTIONS_VOLUME_FEATURES  # morning-safe group only (see utils)
-    + IV_PCR_FEATURES
+    + PCR_10CT_FEATURES
     + MAX_PAIN_FEATURES
     + OI_CHANGE_FEATURES
-    + VOL_SURFACE_FEATURES
+    + VOL_SURFACE_PREV_DAY_FEATURES
+)
+
+# Every source column the model reads, numeric and categorical. The guard in
+# ml/tests/test_feature_timing.py holds these to what was known by 10:00 CT.
+INPUT_COLUMNS: tuple[str, ...] = tuple(ALL_NUMERIC_FEATURES) + tuple(
+    CATEGORICAL_FEATURES
 )
 
 # Structure label mapping

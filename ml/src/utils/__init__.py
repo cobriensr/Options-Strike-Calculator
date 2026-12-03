@@ -171,6 +171,71 @@ VOL_SURFACE_FEATURES: list[str] = [
     "iv_rank",
 ]
 
+# ── Morning-safe groups (what the models read) ───────────────
+# The models decide at 10:00 CT. The groups above, IV_PCR_FEATURES,
+# DARK_POOL_FEATURES, VOL_SURFACE_FEATURES and GREEK_FEATURES_CORE, hold
+# columns the nightly build computes from the whole day, so they stay as the
+# end-of-day record that eda.py and the research readers read. The models read
+# these instead. Each new column holds the value known by 10:00 CT (a `_10ct`
+# column, cut at 10:00 CT) or the previous trading day's value (`prev_day_*`).
+# Spec: docs/superpowers/specs/2026-11-26-ml-morning-features-design.md.
+# ml/tests/test_feature_timing.py guards them against the sets further down.
+
+# pcr_open is the first reading of the day (bounded to the cut) and
+# pcr_trend_t1_t2 runs T1 to T2: both are morning values already.
+PCR_10CT_FEATURES: list[str] = [
+    "pcr_open",
+    "pcr_trend_t1_t2",
+    "pcr_max_10ct",
+    "pcr_min_10ct",
+    "pcr_range_10ct",
+    "pcr_spike_count_10ct",
+]
+
+# The first three are read from the day's last greek snapshot. On every
+# multi-snapshot date that snapshot equals the one at 10:00 CT (values stop
+# moving by 09:15 CT), so they stay, allowed by name.
+GREEK_10CT_FEATURES: list[str] = [
+    "agg_net_gamma",
+    "dte0_net_charm",
+    "dte0_charm_pct",
+    "charm_slope_10ct",
+]
+
+# The 0DTE strike ladder as of the last snapshot before the cut. Its
+# charm_slope_10ct is in GREEK_10CT_FEATURES and its charm_pattern_10ct is the
+# one categorical (clustering.CHARM_PATTERN_COL, phase2_early's categoricals).
+STRIKE_10CT_FEATURES: list[str] = [
+    "gamma_wall_above_dist_10ct",
+    "gamma_wall_below_dist_10ct",
+    "neg_gamma_nearest_dist_10ct",
+    "gamma_asymmetry_10ct",
+    "charm_max_pos_dist_10ct",
+    "charm_max_neg_dist_10ct",
+]
+
+DARK_POOL_10CT_FEATURES: list[str] = [
+    "dp_total_premium_10ct",
+    "dp_cluster_count_10ct",
+    "dp_top_cluster_dist_10ct",
+    "dp_support_premium_10ct",
+    "dp_resistance_premium_10ct",
+    "dp_support_resistance_ratio_10ct",
+    "dp_concentration_10ct",
+]
+
+# Realized vol over settlements dated before the day, and its ratio to the
+# snapshot VIX.
+REALIZED_VOL_PREV_DAY_FEATURES: list[str] = [
+    "prev_day_realized_vol_5d",
+    "prev_day_realized_vol_10d",
+    "rv_iv_ratio_10ct",
+]
+
+VOL_SURFACE_PREV_DAY_FEATURES: list[str] = [
+    "prev_day_iv_rank",
+]
+
 # ── NOPE (Net Options Pricing Effect) Features ───────────
 # SPY NOPE tracks intraday dealer hedging pressure from options delta
 # flow per unit of underlying stock volume. Positive = dealers buying
@@ -250,6 +315,110 @@ FUTURES_FEATURES: list[str] = (
     + RTY_FEATURES
     + CL_FEATURES
     + ES_OPTIONS_FEATURES
+)
+
+# ── Columns no 10:00 CT model may read ────────────────────
+# Three sets. ml/tests/test_feature_timing.py fails when either model's
+# INPUT_COLUMNS meets their union, when a model selects a column outside its
+# INPUT_COLUMNS, and when a set misses a column its name pattern names.
+
+# Data from after 10:00 CT, whether a model reads it today or not. Listing the
+# ones neither model reads (checked 2026-11-26) keeps a later edit from adding
+# them unseen.
+POST_CUT_COLUMNS: frozenset[str] = frozenset(
+    {
+        # IV monitor: the whole day. iv_crush_rate runs 14:30 ET to the close.
+        "iv_max",
+        "iv_range",
+        "iv_spike_count",
+        "iv_crush_rate",
+        # PCR monitor: the whole day.
+        "pcr_max",
+        "pcr_min",
+        "pcr_range",
+        "pcr_spike_count",
+        # 0DTE strike ladder: the last ladder of the day, distances measured
+        # from about the closing spot.
+        "charm_slope",
+        "gamma_wall_above_dist",
+        "gamma_wall_below_dist",
+        "neg_gamma_nearest_dist",
+        "gamma_asymmetry",
+        "charm_max_pos_dist",
+        "charm_max_neg_dist",
+        "charm_pattern",
+        # The last ladder's other outputs, and the all-expiry agreement.
+        "gamma_wall_above_mag",
+        "gamma_wall_below_mag",
+        "neg_gamma_nearest_mag",
+        "gamma_0dte_allexp_agree",
+        # Realized vol: settlements up to and including the day itself.
+        "realized_vol_5d",
+        "realized_vol_10d",
+        "rv_iv_ratio",
+        # Dark pool: every print of the day.
+        "dp_total_premium",
+        "dp_cluster_count",
+        "dp_top_cluster_dist",
+        "dp_support_premium",
+        "dp_resistance_premium",
+        "dp_support_resistance_ratio",
+        "dp_concentration",
+        # Vol surface: read after the close.
+        "iv_ts_slope_0d_30d",
+        "iv_ts_contango",
+        "iv_ts_spread",
+        "uw_rv_30d",
+        "uw_iv_rv_spread",
+        "uw_iv_overpricing_pct",
+        "iv_rank",
+        # The T3 (10:00 CT, up to 10:05 with its tolerance) and T4 (10:30 CT)
+        # checkpoint columns.
+        "mt_ncp_t3",
+        "mt_npp_t3",
+        "mt_ncp_t4",
+        "mt_npp_t4",
+        "spx_ncp_t3",
+        "spx_npp_t3",
+        "spx_ncp_t4",
+        "spx_npp_t4",
+        "gex_oi_t3",
+        "gex_oi_t4",
+        "nope_t3",
+        "nope_t4",
+        # NOPE over the 09:30-11:30 ET window, and the GEX slope from T1 to T4.
+        "nope_am_mean",
+        "nope_am_sign_flips",
+        "nope_am_cum_delta",
+        "gex_oi_slope",
+        # The same-day options-volume totals, known at the close.
+        *OPTIONS_VOLUME_EOD_FEATURES,
+    }
+)
+
+# Morning values whose source stopped: iv_monitor has had no writer since
+# 2026-04-30.
+RETIRED_COLUMNS: frozenset[str] = frozenset({"iv_open", "iv_at_t2"})
+
+# The end-of-day results and labels the loaders join to training_features
+# (load_phase2_data in phase2_early.py, load_data_clustering in clustering.py).
+# day_open is not here: it is known at the open.
+OUTCOME_COLUMNS: frozenset[str] = frozenset(
+    {
+        "settlement",
+        "day_high",
+        "day_low",
+        "day_range_pts",
+        "day_range_pct",
+        "close_vs_open",
+        "vix_close",
+        "vix1d_close",
+        "recommended_structure",
+        "structure_correct",
+        "label_confidence",
+        "range_category",
+        "settlement_direction",
+    }
 )
 
 

@@ -59,7 +59,7 @@ def sample_df(numeric_feature_subset: list[str]) -> pd.DataFrame:
         data[feat] = rng.standard_normal(n)
 
     # Categorical columns
-    data["charm_pattern"] = rng.choice(["pos_dom", "neg_dom", "mixed"], size=n)
+    data["charm_pattern_10ct"] = rng.choice(["pos_dom", "neg_dom", "mixed"], size=n)
     data["regime_zone"] = rng.choice(["call", "put", "neutral"], size=n)
     data["prev_day_direction"] = rng.choice(["up", "down", "flat"], size=n)
     data["prev_day_range_cat"] = rng.choice(["narrow", "average", "wide"], size=n)
@@ -156,9 +156,9 @@ class TestConstants:
         assert all(isinstance(f, str) for f in ALL_NUMERIC_FEATURES)
 
     def test_categorical_features_has_expected_entries(self):
-        """CATEGORICAL_FEATURES must include the five known categoricals."""
+        """CATEGORICAL_FEATURES must include the four known categoricals."""
         expected = {
-            "charm_pattern",
+            "charm_pattern_10ct",
             "regime_zone",
             "prev_day_direction",
             "prev_day_range_cat",
@@ -605,7 +605,7 @@ class TestBuildModelConfigs:
             n_classes=3,
             xgb_params=xgb_params,
             numeric_cols=["vix", "sigma"],
-            categorical_cols=["charm_pattern"],
+            categorical_cols=["charm_pattern_10ct"],
         )
 
     def test_returns_five_models(self, configs: dict):
@@ -1713,7 +1713,7 @@ class TestMain:
         mock_df = _build_mock_df(40)
         # Add a fully-null column using a name from ALL_NUMERIC_FEATURES
         # so prepare_features() actually picks it up
-        mock_df["realized_vol_5d"] = np.nan
+        mock_df["prev_day_realized_vol_5d"] = np.nan
         self._setup_mocks(monkeypatch, mock_df, tmp_path)
 
         main()
