@@ -15,7 +15,7 @@
  * same-tree commits with equal messages would share a SHA.
  */
 
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { checkDepsSync, compareInstall } from './deps-sync.mjs';
@@ -63,6 +63,11 @@ function writeLock(dir, packages) {
 }
 
 function writeRecord(dir, packages) {
+  // A real install holds a folder per package, and the check only takes a
+  // node_modules for the install when it holds one.
+  for (const key of Object.keys(packages)) {
+    mkdirSync(path.join(dir, key), { recursive: true });
+  }
   mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
   writeFileSync(
     path.join(dir, 'node_modules', '.package-lock.json'),
@@ -310,6 +315,24 @@ describe('checkDepsSync: a checkout that holds its own install', () => {
     expect(text(result)).toContain(`run \`npm ci\` in ${root}`);
   });
 
+  it('fails with the "No node_modules" message when the only node_modules holds nothing but dot entries (tool caches)', () => {
+    const root = makeTempDir('deps-sync-dots-');
+    writeLock(root, LOCK_A);
+    // What Vite and Vitest write into a checkout that has no install of its
+    // own. Package names can't start with ".", so Node never resolves from here.
+    mkdirSync(path.join(root, 'node_modules', '.vite', 'vitest'), {
+      recursive: true,
+    });
+    mkdirSync(path.join(root, 'node_modules', '.vite-temp'));
+    const result = checkDepsSync(root);
+    expect(result.level).toBe('fail');
+    expect(text(result)).toContain(
+      `No node_modules folder at or above ${root}`,
+    );
+    expect(text(result)).toContain(`run \`npm ci\` in ${root}`);
+    expect(text(result)).not.toContain('.package-lock.json');
+  });
+
   it.each([
     ['is missing (an install being replaced)', undefined, 'is missing'],
     ['is not JSON', 'not json at all', "can't be parsed"],
@@ -326,7 +349,10 @@ describe('checkDepsSync: a checkout that holds its own install', () => {
     (_label, body, reason) => {
       const root = makeTempDir('deps-sync-norecord-');
       writeLock(root, LOCK_A);
-      mkdirSync(path.join(root, 'node_modules'));
+      // A package folder and no usable hidden lockfile: a half-deleted install.
+      mkdirSync(path.join(root, 'node_modules', 'some-package'), {
+        recursive: true,
+      });
       if (body !== undefined) {
         writeFileSync(
           path.join(root, 'node_modules', '.package-lock.json'),
@@ -656,6 +682,48 @@ describe('checkDepsSync: a shared install, which side is newer', () => {
 
   it('finds a shared install by walking up from a worktree with no node_modules, and passes when the lock matches', () => {
     const { wt } = makeRepoFixture({ link: false });
+    expect(checkDepsSync(wt)).toEqual({ level: 'ok', lines: [] });
+  });
+
+  /**
+   * What Vite and Vitest write into a worktree that has no install of its own:
+   * a node_modules that holds only tool caches. Node resolves packages by
+   * walking up past it (a package name can't start with ".").
+   */
+  function addToolCaches(wt) {
+    mkdirSync(path.join(wt, 'node_modules', '.vite', 'vitest'), {
+      recursive: true,
+    });
+    mkdirSync(path.join(wt, 'node_modules', '.vite-temp'));
+  }
+
+  it('walks up past a worktree node_modules that holds only tool caches, and passes when the lock matches', () => {
+    const { wt } = makeRepoFixture({ link: false });
+    addToolCaches(wt);
+    expect(checkDepsSync(wt)).toEqual({ level: 'ok', lines: [] });
+  });
+
+  it('walks up past tool caches to the shared install, and warns when the worktree lock is behind it', () => {
+    const { main, wt } = makeRepoFixture({ link: false });
+    commitLock(main, LOCK_B, 'owner moves on');
+    writeRecord(main, INSTALLED_B);
+    addToolCaches(wt);
+
+    const result = checkDepsSync(wt);
+
+    expect(result.level).toBe('warn');
+    expect(text(result)).toContain(`root:  ${wt}`);
+    expect(text(result)).toContain(`owner: ${main}`);
+    expect(text(result)).toContain(
+      'x: installed 2.0.0, package-lock.json wants 1.0.0',
+    );
+  });
+
+  it('skips a node_modules link whose target is gone and walks up to the shared install', () => {
+    const { wt } = makeRepoFixture({ link: false });
+    const gone = makeTempDir('deps-sync-gone-');
+    symlinkSync(gone, path.join(wt, 'node_modules'), 'junction');
+    rmdirSync(gone);
     expect(checkDepsSync(wt)).toEqual({ level: 'ok', lines: [] });
   });
 

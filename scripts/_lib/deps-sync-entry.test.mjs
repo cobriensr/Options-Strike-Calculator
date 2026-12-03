@@ -10,7 +10,7 @@
  * the real node_modules or the repo's config:
  * - the CLI takes its root from its own path, so each case copies it and the
  *   modules it imports into the fixture, next to a fake install (a lock and
- *   node_modules/.package-lock.json, nothing else);
+ *   node_modules/.package-lock.json, and a folder per package);
  * - the globalSetup runs in the repo's own Vitest, started on a fixture folder
  *   with a small config of its own. The fixture holds no packages, so its
  *   test files take `describe`, `it` and `expect` from `globals` instead of
@@ -76,8 +76,14 @@ function writeLock(dir, packages) {
   );
 }
 
-/** npm's hidden lockfile: what the install holds. */
+/**
+ * npm's hidden lockfile: what the install holds, with a folder per package (the
+ * check takes a node_modules for the install only when it holds one).
+ */
 function writeRecord(dir, packages) {
+  for (const key of Object.keys(packages)) {
+    mkdirSync(path.join(dir, key), { recursive: true });
+  }
   mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
   writeFileSync(
     path.join(dir, 'node_modules', '.package-lock.json'),

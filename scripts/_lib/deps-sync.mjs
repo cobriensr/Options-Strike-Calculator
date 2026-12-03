@@ -14,14 +14,15 @@
  *
  * Terms:
  * - root: the checkout being checked.
- * - install: the nearest node_modules at or above root, the one Node resolves
+ * - install: the nearest node_modules at or above root that holds a package
+ *   (an entry whose name doesn't start with "."), the one Node resolves
  *   packages from.
  * - owner: the checkout holding the install, the folder that contains
  *   `realpath(install)`. Root itself for the main folder, CI and a worktree
  *   with its own install; the main folder for a junction worktree or one with
  *   no node_modules.
  */
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { GitError, gitEnv, runGit } from './git-run.mjs';
 
@@ -137,13 +138,28 @@ function readPackages(file) {
   return { packages };
 }
 
-/** The nearest node_modules at or above `dir`, or null. */
+/**
+ * Does `folder` hold a package: an entry whose name doesn't start with "."?
+ * Package names can't, so a folder with only dot entries (`.vite`,
+ * `.vite-temp` and `.cache`, which Vite and Vitest write into a worktree that
+ * has no install of its own) is no install, and Node resolves past it. A
+ * half-deleted install still holds a package folder, so it counts. A folder
+ * that can't be listed (a link whose target is gone, a file) is skipped, as
+ * Node's resolver skips it.
+ */
+function holdsPackage(folder) {
+  try {
+    return readdirSync(folder).some((name) => !name.startsWith('.'));
+  } catch {
+    return false;
+  }
+}
+
+/** The nearest node_modules at or above `dir` that holds a package, or null. */
 function findInstall(dir) {
   for (let at = dir; ; at = path.dirname(at)) {
     const candidate = path.join(at, NODE_MODULES);
-    // existsSync follows a link, so a junction whose target is gone is not
-    // an install (Node's resolver skips it too).
-    if (existsSync(candidate)) return candidate;
+    if (holdsPackage(candidate)) return candidate;
     if (path.dirname(at) === at) return null;
   }
 }
