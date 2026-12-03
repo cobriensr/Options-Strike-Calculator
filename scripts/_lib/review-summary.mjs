@@ -20,7 +20,8 @@
  * `deps-sync: warning: ` line fails nothing. A check that crashes prints a
  * stack and no `deps-sync: ` line, so the `prereview` banner is the marker: a
  * log that reaches it and then ends, with no review banner and no gate or chain
- * output after it, fails the same line, as a log that ends inside a stage does.
+ * output after it, fails the same line, as a log that ends inside a stage does,
+ * with the first error line of the stack under it.
  *
  * Before the chain starts, `npm run review` takes the machine-wide gate lock
  * (scripts/review-gate.mjs `run`) and may wait for it. What it prints then,
@@ -112,6 +113,10 @@ const GATE_RUN_FAILED = /^(?:\S+ : )?review-gate run(?: failed)?: /;
 // `deps-sync: warning: ` line is the Vitest globalSetup's warning, which fails
 // nothing.
 const INSTALL_CHECK_FAILED = /^(?:\S+ : )?deps-sync: (?!warning: )/;
+// The line that names a crash of the check in the stack Node prints:
+// `TypeError: Cannot read properties of undefined (reading 'status')`, or
+// `Error [ERR_MODULE_NOT_FOUND]: Cannot find module ...`.
+const INSTALL_CHECK_ERROR = /^(?:\S+ : )?\w*Error\b.*:/;
 // The runner (gate-runner.mjs) prints this when the chain outlives the hold
 // cap. It is matched by the start of the line only: the wait-cap message says
 // "hold cap" too, and so can any test.
@@ -207,6 +212,7 @@ function emptyScan() {
     gateFailure: '',
     installCheck: [],
     installCheckStarted: false,
+    installCheckError: '',
     /** @type {{ id: string, line: string } | null} */
     holdCap: null,
   };
@@ -351,6 +357,16 @@ function scanLine(scan, line, state, root) {
       scan.installCheck.push(withoutShellPrefix(line));
       return;
     }
+    // The first error line after the banner: what the crash was, kept for the
+    // `install check` line if the log ends there.
+    if (
+      scan.installCheckStarted &&
+      scan.installCheckError === '' &&
+      INSTALL_CHECK_ERROR.test(line)
+    ) {
+      scan.installCheckError = clip(withoutShellPrefix(line));
+      return;
+    }
     if (GATE_WAITING.test(line)) {
       scan.gateWaiting.push(withoutShellPrefix(line));
       return;
@@ -470,7 +486,9 @@ function capped(list) {
  *
  * With no such line, the log still fails here when it reached the check's
  * banner and ended there (`endedHere`: nothing of the review run came after
- * it): the check crashed, or the run was killed in it.
+ * it): the check crashed, or the run was killed in it. A crash adds the first
+ * error line of its stack as a second detail, so the cause is on the screen
+ * and not only in a log the reader has to open.
  *
  * @param {boolean} endedHere no review banner, gate lock output or stage
  *   output in the log
@@ -481,11 +499,9 @@ function settleInstallCheck(scan, endedHere) {
     return { status: 'fail', details: scan.installCheck, note: '' };
   }
   if (scan.installCheckStarted && endedHere) {
-    return {
-      status: 'fail',
-      details: ['no result: the log ends in the install check'],
-      note: '',
-    };
+    const details = ['no result: the log ends in the install check'];
+    if (scan.installCheckError !== '') details.push(scan.installCheckError);
+    return { status: 'fail', details, note: '' };
   }
   return null;
 }

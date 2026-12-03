@@ -854,6 +854,7 @@ describe('a gate that stopped at the install check (the `prereview` script)', ()
   const log = fixture('fail-install-check.txt');
   const DEPS_LINES = log.split('\n').filter((l) => l.startsWith('deps-sync: '));
   const TYPECHECK_BANNER = '> 0dte-strike-calculator@1.0.0 type-check';
+  const PREREVIEW_BANNER = '> 0dte-strike-calculator@1.0.0 prereview';
 
   it('fails an `install check` line, first, with the deps-sync lines under it, and reaches no stage', () => {
     expect(DEPS_LINES).toHaveLength(5);
@@ -918,6 +919,33 @@ describe('a gate that stopped at the install check (the `prereview` script)', ()
     expect(summarizeReviewLog(warned).lines[0]).toMatch(/^type-check\s+pass$/);
   });
 
+  it('is ok for a prereview warning followed by a passing gate, with no install check line', () => {
+    // `prereview` (scripts/check-deps-sync.mjs) prints the warning on stdout
+    // when this worktree's lock is behind the shared install, then npm goes on
+    // to the gate. The warning is no failure, and the banner it follows must
+    // not make the summary claim the check crashed.
+    const warned = [
+      '',
+      PREREVIEW_BANNER,
+      '> node scripts/check-deps-sync.mjs',
+      '',
+      "deps-sync: warning: This checkout's package-lock.json differs from the shared node_modules in F:\\dev\\strike-calculator, but F:\\dev\\strike-calculator is ahead of this branch.",
+      'deps-sync: warning:   root:  F:\\dev\\strike-calculator\\.worktrees\\feature',
+      'deps-sync: warning:   owner: F:\\dev\\strike-calculator',
+      'deps-sync: warning:   @anthropic-ai/sdk: installed 1.12.3, package-lock.json wants 0.102.0',
+      '',
+      fixture('pass.txt'),
+    ].join('\n');
+
+    const summary = summarizeReviewLog(warned);
+
+    expect(summary.ok).toBe(true);
+    expect(statusesOf(warned)).toEqual(expectedStatuses(8, false));
+    expect(parseReviewLog(warned).installCheck).toBeNull();
+    expect(summary.lines.join('\n')).not.toContain('install check');
+    expect(summary.lines.join('\n')).not.toContain('deps-sync');
+  });
+
   it('is not recognised from a warning line alone', () => {
     const summary = summarizeReviewLog(
       'deps-sync: warning: This checkout lock is behind the shared install\n',
@@ -960,26 +988,70 @@ describe('a gate that stopped at the install check (the `prereview` script)', ()
     // summary knows, and the answer would be "no `npm run review` output
     // found", which looks like a wrong file.
     const crash = fixture('fail-install-check-crash.txt');
-    const PREREVIEW_BANNER = '> 0dte-strike-calculator@1.0.0 prereview';
     const CRASH_DETAIL = 'no result: the log ends in the install check';
+    // The fixture's stack, as Node prints it: the error is the line to show.
+    const CRASH_ERROR =
+      "TypeError: Cannot read properties of undefined (reading 'status')";
 
-    it('fails an `install check` line that says the log ends there, and reaches no stage', () => {
+    it('fails an `install check` line that says the log ends there and names the error, and reaches no stage', () => {
       const summary = summarizeReviewLog(crash);
 
       expect(summary.recognised).toBe(true);
       expect(summary.ok).toBe(false);
       expect(statusesOf(crash)).toEqual(expectedStatuses(0, false));
-      expect(summary.lines.slice(0, 2)).toEqual([
+      expect(summary.lines.slice(0, 3)).toEqual([
+        'install check       fail',
+        `  ${CRASH_DETAIL}`,
+        `  ${CRASH_ERROR}`,
+      ]);
+      expect(summary.lines).toHaveLength(3 + STAGES.length);
+    });
+
+    it('reads the error through the PowerShell "<command> : " prefix, and shows it without', () => {
+      const prefixed = crash.replace(CRASH_ERROR, `node.exe : ${CRASH_ERROR}`);
+      expect(prefixed).not.toBe(crash);
+
+      expect(summarizeReviewLog(prefixed).lines[2]).toBe(`  ${CRASH_ERROR}`);
+    });
+
+    it('shows the first error line only, and cuts a long one', () => {
+      const second = crash.replace(
+        '\n    at whichSideIsNewer',
+        '\nError: a second error line\n    at whichSideIsNewer',
+      );
+      expect(summarizeReviewLog(second).lines[2]).toBe(`  ${CRASH_ERROR}`);
+      expect(summarizeReviewLog(second).lines[3]).toMatch(
+        /^type-check\s+not reached/,
+      );
+
+      const long = crash.replace(CRASH_ERROR, `Error: ${'x'.repeat(300)}`);
+      const [, , detail] = summarizeReviewLog(long).lines;
+      expect(detail).toHaveLength(2 + 200);
+      expect(detail).toMatch(/^ {2}Error: x+\.\.\.$/);
+    });
+
+    it('shows no error line for text before the prereview banner', () => {
+      const earlier = `Error: from an earlier run\n${crash}`.replace(
+        CRASH_ERROR,
+        'something else was thrown',
+      );
+
+      expect(summarizeReviewLog(earlier).lines.slice(0, 2)).toEqual([
         'install check       fail',
         `  ${CRASH_DETAIL}`,
       ]);
-      expect(summary.lines).toHaveLength(2 + STAGES.length);
+      expect(summarizeReviewLog(earlier).lines[2]).toMatch(
+        /^type-check\s+not reached/,
+      );
     });
 
     it('is a failure of the log when a banner is all there is (a run killed in the check)', () => {
       const banner = `\n${PREREVIEW_BANNER}\n> node scripts/check-deps-sync.mjs\n\n`;
 
       expect(summarizeReviewLog(banner).lines[1]).toBe(`  ${CRASH_DETAIL}`);
+      expect(summarizeReviewLog(banner).lines[2]).toMatch(
+        /^type-check\s+not reached/,
+      );
       expect(summarizeReviewLog(banner).ok).toBe(false);
     });
 
@@ -1099,6 +1171,9 @@ describe('review-summary CLI', { timeout: CHILD_TEST_TIMEOUT }, () => {
     const lines = result.stdout.split('\n');
     expect(lines[0]).toMatch(/^install check\s+fail$/);
     expect(lines[1]).toBe('  no result: the log ends in the install check');
+    expect(lines[2]).toBe(
+      "  TypeError: Cannot read properties of undefined (reading 'status')",
+    );
   });
 
   it('exits 1 for a run killed at the hold cap, and says which stage', () => {
