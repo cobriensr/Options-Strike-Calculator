@@ -28,6 +28,23 @@ from health import (
     most_recent_business_day,
     print_summary,
 )
+from utils import POST_CUT_COLUMNS, RETIRED_COLUMNS
+
+# The key features the models read, in their 10:00 CT versions, and the
+# end-of-day or retired columns they replace.
+MORNING_KEY_COLUMNS = [
+    "charm_pattern_10ct",
+    "prev_day_realized_vol_5d",
+    "dp_total_premium_10ct",
+    "dp_support_resistance_ratio_10ct",
+]
+REPLACED_KEY_COLUMNS = [
+    "charm_pattern",
+    "realized_vol_5d",
+    "dp_total_premium",
+    "dp_support_resistance_ratio",
+    "iv_open",
+]
 
 # ── Helpers ───────────────────────────────────────────────────
 
@@ -58,13 +75,14 @@ def _make_features_df(
             "vix": rng.uniform(12, 30, n),
             "gex_oi_t1": rng.uniform(-5e10, 5e10, n),
             "flow_agreement_t1": rng.uniform(-1, 1, n),
-            "charm_pattern": rng.choice(["all_negative", "all_positive", "mixed"], n),
+            "charm_pattern_10ct": rng.choice(
+                ["all_negative", "all_positive", "mixed"], n
+            ),
             "prev_day_range_pts": rng.uniform(5, 80, n),
-            "realized_vol_5d": rng.uniform(5, 40, n),
-            "dp_total_premium": rng.uniform(1e6, 5e7, n),
-            "dp_support_resistance_ratio": rng.uniform(0.5, 2.0, n),
+            "prev_day_realized_vol_5d": rng.uniform(5, 40, n),
+            "dp_total_premium_10ct": rng.uniform(1e6, 5e7, n),
+            "dp_support_resistance_ratio_10ct": rng.uniform(0.5, 2.0, n),
             "opt_vol_pcr": rng.uniform(0.5, 1.5, n),
-            "iv_open": rng.uniform(10, 40, n),
             "max_pain_dist": rng.uniform(-20, 20, n),
             "prev_day_opt_vol_pcr": rng.uniform(0.5, 1.5, n),
         },
@@ -797,6 +815,80 @@ class TestCheckColumnCoverage:
         assert "Column 'opt_vol_pcr' missing from training_features" in warnings
         assert len(warnings) == 2
 
+    def test_key_columns_are_the_10_00_ct_versions(self):
+        """Health watches the columns the models read, not their end-of-day twins."""
+        for column in MORNING_KEY_COLUMNS:
+            assert column in health.KEY_FEATURE_COLUMNS
+        for column in REPLACED_KEY_COLUMNS:
+            assert column not in health.KEY_FEATURE_COLUMNS
+
+    def test_the_only_end_of_day_key_column_is_the_data_health_pcr(self):
+        """opt_vol_pcr is watched on purpose, as a check of the options-volume
+        feed. No other post-cut or retired column is in the list."""
+        late = [
+            c
+            for c in health.KEY_FEATURE_COLUMNS
+            if c in POST_CUT_COLUMNS | RETIRED_COLUMNS
+        ]
+
+        assert late == ["opt_vol_pcr"]
+
+    @patch("health.load_data")
+    def test_the_query_asks_for_the_morning_columns_and_not_iv_open(
+        self, mock_load, capsys
+    ):
+        mock_load.return_value = _make_features_df(n=10)
+
+        check_column_coverage([], [])
+
+        sql = mock_load.call_args.args[0]
+        for column in MORNING_KEY_COLUMNS:
+            assert re.search(rf"\b{column}\b", sql), column
+        for column in REPLACED_KEY_COLUMNS:
+            assert not re.search(rf"\b{column}\b", sql), column
+
+    @patch("health.load_data")
+    def test_the_longest_column_name_fits_its_field_and_every_row_lines_up(
+        self, mock_load, capsys
+    ):
+        """dp_support_resistance_ratio_10ct is 32 characters, more than the old
+        25-wide name field, which pushed its counts out of line."""
+        mock_load.return_value = _make_features_df(n=10)
+
+        check_column_coverage([], [])
+
+        rows = [
+            line
+            for line in capsys.readouterr().out.splitlines()
+            if re.search(r"\d+/\d+ null", line)
+        ]
+        assert len(rows) == len(health.KEY_FEATURE_COLUMNS)
+        # An indent of 2, the name padded to 34, then 2 spaces.
+        assert {re.search(r"\d+/\d+ null", row).start() for row in rows} == {38}
+
+    @pytest.mark.parametrize("column", MORNING_KEY_COLUMNS)
+    @patch("health.load_data")
+    def test_a_null_heavy_morning_column_warns(self, mock_load, column, capsys):
+        df = _make_features_df(n=10)
+        df.iloc[:5, df.columns.get_loc(column)] = np.nan
+        mock_load.return_value = df
+
+        warnings: list[str] = []
+        check_column_coverage(warnings, [])
+
+        assert warnings == [f"'{column}' is 50% null in last 10 days"]
+        assert re.search(rf"^\s*{column}\s.*<< HIGH", capsys.readouterr().out, re.M)
+
+    @pytest.mark.parametrize("column", MORNING_KEY_COLUMNS)
+    @patch("health.load_data")
+    def test_a_missing_morning_column_warns(self, mock_load, column, capsys):
+        mock_load.return_value = _make_features_df(n=10).drop(columns=[column])
+
+        warnings: list[str] = []
+        check_column_coverage(warnings, [])
+
+        assert warnings == [f"Column '{column}' missing from training_features"]
+
 
 # ── check_stationarity ────────────────────────────────────────
 
@@ -953,6 +1045,60 @@ class TestCheckStationarity:
         assert f"'{column}' regime shift" in flagged[0]
         assert "above" in flagged[0]
         assert f"{column}" in capsys.readouterr().out
+
+    @patch("health.load_data")
+    def test_the_query_asks_for_the_10_00_ct_dark_pool_and_not_iv_open(
+        self, mock_load, capsys
+    ):
+        mock_load.return_value = self._make_stationary_df(30)
+
+        check_stationarity([], [])
+
+        sql = mock_load.call_args.args[0]
+        assert re.search(r"\bdp_total_premium_10ct\b", sql)
+        assert not re.search(r"\bdp_total_premium\b", sql)
+        assert not re.search(r"\biv_open\b", sql)
+
+    @patch("health.load_data")
+    def test_every_monitored_row_lines_up_in_the_same_wide_name_field(
+        self, mock_load, capsys
+    ):
+        """The coverage check and this one share a 34-wide name field."""
+        df = self._make_stationary_df(30)
+        df["opt_vol_pcr"] = 1.0 + np.arange(30) % 3 * 0.1
+        df["prev_day_opt_vol_pcr"] = 1.0 + np.arange(30) % 5 * 0.1
+        df["dp_total_premium_10ct"] = 1e7 + np.arange(30) % 7 * 1e6
+        mock_load.return_value = df
+
+        check_stationarity([], [])
+
+        rows = [
+            line
+            for line in capsys.readouterr().out.splitlines()
+            if "overall" in line and "SD" in line
+        ]
+        assert len(rows) == 6
+        # An indent of 2, the name padded to 34, then 2 spaces.
+        assert {row.index("overall") for row in rows} == {38}
+
+    @patch("health.load_data")
+    def test_a_regime_shift_in_the_10_00_ct_dark_pool_is_flagged_by_name(
+        self, mock_load, capsys
+    ):
+        df = self._make_stationary_df(100)
+        df["dp_total_premium_10ct"] = np.random.default_rng(4).normal(1e7, 1e6, 100)
+        column = df["dp_total_premium_10ct"]
+        df.iloc[-10:, df.columns.get_loc("dp_total_premium_10ct")] = (
+            column.mean() + 10 * column.std()
+        )
+        mock_load.return_value = df
+
+        warnings: list[str] = []
+        check_stationarity(warnings, [])
+
+        flagged = [w for w in warnings if "regime shift" in w]
+        assert len(flagged) == 1
+        assert "'dp_total_premium_10ct' regime shift" in flagged[0]
 
     @patch("health.load_data")
     def test_sparse_recent_data_skipped(self, mock_load, capsys):

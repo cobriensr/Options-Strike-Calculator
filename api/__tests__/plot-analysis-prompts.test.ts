@@ -31,6 +31,43 @@ vi.mock('../_lib/plot-analysis-calibration.js', () => ({
 
 import { PLOT_ANALYSIS_SYSTEM_PROMPT } from '../_lib/plot-analysis-prompts.js';
 
+/** One feature group's text: its heading line to the blank line after it. */
+function featureGroup(name: string): string {
+  const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(`\n${name} (`);
+  expect(start, name).toBeGreaterThan(-1);
+  const end = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf('\n\n', start + 1);
+  expect(end).toBeGreaterThan(start);
+  return PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, end);
+}
+
+/** Whether `column` is named in `text`, not just as the tail of another name. */
+function names(text: string, column: string): boolean {
+  return new RegExp(`(?<![A-Za-z0-9_])${column}(?![A-Za-z0-9_])`).test(text);
+}
+
+/** One plot_reference block: its opening tag to its closing tag. */
+function plotBlock(name: string): string {
+  const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
+    `<plot_reference name="${name}">`,
+  );
+  expect(start, name).toBeGreaterThan(-1);
+  const end = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf('</plot_reference>', start);
+  return PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, end);
+}
+
+/** The text of one XML-style tag inside a plot block. */
+function tagText(block: string, tag: string): string {
+  const open = block.indexOf(`<${tag}>`);
+  const close = block.indexOf(`</${tag}>`);
+  expect(open, tag).toBeGreaterThan(-1);
+  return block.slice(open + tag.length + 2, close);
+}
+
+/** Every match of `pattern` in `text`, sorted, so a repeat shows as a repeat. */
+function tokens(text: string, pattern: RegExp): string[] {
+  return (text.match(pattern) ?? []).sort();
+}
+
 describe('plot-analysis-prompts.ts', () => {
   // ============================================================
   // PLOT_ANALYSIS_SYSTEM_PROMPT — structural checks
@@ -149,34 +186,6 @@ describe('plot-analysis-prompts.ts', () => {
       'opt_put_vol_vs_avg30',
     ];
 
-    /** One feature group's text: its heading line to the blank line after it. */
-    function featureGroup(name: string): string {
-      const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(`\n${name} (`);
-      expect(start).toBeGreaterThan(-1);
-      const end = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf('\n\n', start + 1);
-      expect(end).toBeGreaterThan(start);
-      return PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, end);
-    }
-
-    /** Whether `column` is named in `text`, not just as the tail of another name. */
-    function names(text: string, column: string): boolean {
-      return new RegExp(`(?<![A-Za-z0-9_])${column}(?![A-Za-z0-9_])`).test(
-        text,
-      );
-    }
-
-    function plotBlock(name: string): string {
-      const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
-        `<plot_reference name="${name}">`,
-      );
-      expect(start).toBeGreaterThan(-1);
-      const end = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
-        '</plot_reference>',
-        start,
-      );
-      return PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, end);
-    }
-
     it('names both groups, each once as a heading', () => {
       for (const group of [
         'OPTIONS_VOLUME_FEATURES',
@@ -281,28 +290,28 @@ describe('plot-analysis-prompts.ts', () => {
       ).toEqual([
         'VOLATILITY_FEATURES',
         'GEX_FEATURES_T1T2',
+        'GREEK_10CT_FEATURES',
         'GREEK_FEATURES_CORE',
+        'DARK_POOL_10CT_FEATURES',
         'DARK_POOL_FEATURES',
         'OPTIONS_VOLUME_FEATURES',
         'OPTIONS_VOLUME_EOD_FEATURES',
+        'PCR_10CT_FEATURES',
         'IV_PCR_FEATURES',
         'MAX_PAIN_FEATURES',
         'OI_CHANGE_FEATURES',
+        'VOL_SURFACE_PREV_DAY_FEATURES',
         'VOL_SURFACE_FEATURES',
       ]);
-      // Every heading but the two options-volume ones, word for word.
-      expect(
-        headings.filter((line) => !line.startsWith('OPTIONS_VOLUME')),
-      ).toEqual([
+      // The groups the 10:00 CT work left alone, word for word.
+      for (const heading of [
         'VOLATILITY_FEATURES:',
         'GEX_FEATURES_T1T2 (Gamma Exposure at checkpoint 1 and 2):',
-        'GREEK_FEATURES_CORE:',
-        'DARK_POOL_FEATURES:',
-        'IV_PCR_FEATURES:',
         'MAX_PAIN_FEATURES:',
         'OI_CHANGE_FEATURES:',
-        'VOL_SURFACE_FEATURES:',
-      ]);
+      ]) {
+        expect(headings).toContain(heading);
+      }
     });
 
     // The plot source blocks are hand-copied from ml/src/visualize.py and
@@ -330,20 +339,7 @@ describe('plot-analysis-prompts.ts', () => {
         expect(block).toContain('"opt_premium_ratio": "Prem Ratio (EOD)"');
         expect(block).not.toContain('"Opt PCR"');
         expect(block).not.toContain('"Prem Ratio"');
-        expect(block).toContain('End-of-Day Options');
-      });
-
-      it('correlations says the two same-day columns are research columns and their correlation with the range is hindsight', () => {
-        const block = plotBlock('correlations');
-
-        expect(block).toContain('Of the 24 columns, 21 are model features');
-        expect(block).toContain('day_range_pts is the outcome');
-        expect(block).toContain(
-          'opt_vol_pcr and opt_premium_ratio (labeled EOD) are same-day end-of-day totals that no ML model reads',
-        );
-        expect(block).toContain(
-          'That is hindsight, not a relationship a model or a 10:00 CT trade can exploit.',
-        );
+        expect(block).toContain('End-of-Day Dark Pool, Options');
       });
 
       it('stationarity labels the PCR panel end of day and titles it, as visualize.py does', () => {
@@ -351,10 +347,470 @@ describe('plot-analysis-prompts.ts', () => {
 
         expect(block).toContain('"opt_vol_pcr": ("Options PCR (end of day)"');
         expect(block).toContain('End-of-day total: not known at 10:00 CT');
-        // The description sentence, in the plot's feature_context.
-        expect(block).toContain(
-          'end-of-day total, so it carries its own title saying it is not known at 10:00 CT',
+      });
+    });
+  });
+
+  // ============================================================
+  // The 10:00 CT feature groups: what the ML models read, and the end-of-day
+  // or retired columns they replaced
+  // (docs/superpowers/specs/2026-11-26-ml-morning-features-design.md)
+  // ============================================================
+  describe('10:00 CT feature groups', () => {
+    // [morning group, its columns, end-of-day group, its columns, pattern that
+    // finds the family's names in a group's text]
+    const FAMILIES = [
+      {
+        label: 'greek',
+        morning: 'GREEK_10CT_FEATURES',
+        morningColumns: [
+          'agg_net_gamma',
+          'dte0_net_charm',
+          'dte0_charm_pct',
+          'charm_slope_10ct',
+        ],
+        endOfDay: 'GREEK_FEATURES_CORE',
+        endOfDayColumns: ['charm_slope'],
+        family:
+          /(?<!\w)(?:agg_net_gamma|dte0_net_charm|dte0_charm_pct|charm_slope(?:_10ct)?)(?!\w)/g,
+      },
+      {
+        label: 'dark pool',
+        morning: 'DARK_POOL_10CT_FEATURES',
+        morningColumns: [
+          'dp_total_premium_10ct',
+          'dp_cluster_count_10ct',
+          'dp_top_cluster_dist_10ct',
+          'dp_support_premium_10ct',
+          'dp_resistance_premium_10ct',
+          'dp_support_resistance_ratio_10ct',
+          'dp_concentration_10ct',
+        ],
+        endOfDay: 'DARK_POOL_FEATURES',
+        endOfDayColumns: [
+          'dp_total_premium',
+          'dp_cluster_count',
+          'dp_top_cluster_dist',
+          'dp_support_premium',
+          'dp_resistance_premium',
+          'dp_support_resistance_ratio',
+          'dp_concentration',
+        ],
+        family: /(?<!\w)dp_[a-z0-9_]+/g,
+      },
+      {
+        label: 'PCR and IV',
+        morning: 'PCR_10CT_FEATURES',
+        morningColumns: [
+          'pcr_open',
+          'pcr_trend_t1_t2',
+          'pcr_max_10ct',
+          'pcr_min_10ct',
+          'pcr_range_10ct',
+          'pcr_spike_count_10ct',
+        ],
+        endOfDay: 'IV_PCR_FEATURES',
+        endOfDayColumns: [
+          'iv_open',
+          'iv_max',
+          'iv_range',
+          'iv_crush_rate',
+          'iv_spike_count',
+          'iv_at_t2',
+          'pcr_max',
+          'pcr_min',
+          'pcr_range',
+          'pcr_spike_count',
+        ],
+        family: /(?<!\w)(?:iv|pcr)_[a-z0-9_]+/g,
+      },
+      {
+        label: 'vol surface',
+        morning: 'VOL_SURFACE_PREV_DAY_FEATURES',
+        morningColumns: ['prev_day_iv_rank'],
+        endOfDay: 'VOL_SURFACE_FEATURES',
+        endOfDayColumns: [
+          'iv_ts_slope_0d_30d',
+          'iv_ts_contango',
+          'iv_ts_spread',
+          'uw_rv_30d',
+          'uw_iv_rv_spread',
+          'uw_iv_overpricing_pct',
+          'iv_rank',
+        ],
+        family:
+          /(?<!\w)(?:iv_ts_[a-z0-9_]+|uw_[a-z0-9_]+|(?:prev_day_)?iv_rank)(?!\w)/g,
+      },
+    ];
+
+    it.each(FAMILIES)(
+      '$label: the morning group names exactly its model columns, each once',
+      ({ morning, morningColumns, family }) => {
+        expect(tokens(featureGroup(morning), family)).toEqual(
+          [...morningColumns].sort(),
         );
+      },
+    );
+
+    it.each(FAMILIES)(
+      '$label: the end-of-day group names exactly the old columns, each once',
+      ({ endOfDay, endOfDayColumns, family }) => {
+        expect(tokens(featureGroup(endOfDay), family)).toEqual(
+          [...endOfDayColumns].sort(),
+        );
+      },
+    );
+
+    it.each(FAMILIES)(
+      '$label: each morning group is morning-safe and read by the ML models, each old group is research only',
+      ({ morning, endOfDay }) => {
+        const morningGroup = featureGroup(morning);
+        expect(morningGroup).toContain('morning-safe');
+        expect(morningGroup).toContain('the ML models read');
+        expect(morningGroup).not.toContain('no ML model reads');
+
+        const oldGroup = featureGroup(endOfDay);
+        expect(oldGroup).toContain('no ML model reads');
+        expect(oldGroup).toContain('after-the-fact research only');
+        expect(oldGroup).toContain('not a signal anyone had at 10:00 CT');
+        expect(oldGroup).not.toContain('morning-safe');
+      },
+    );
+
+    it('says in each morning heading that the columns are cut at 10:00 CT, or the previous trading day’s', () => {
+      // The slice starts at the newline before the heading: '' then the heading.
+      const heading = (name: string) => featureGroup(name).split('\n')[1];
+
+      for (const name of [
+        'DARK_POOL_10CT_FEATURES',
+        'PCR_10CT_FEATURES',
+        'GREEK_10CT_FEATURES',
+      ]) {
+        expect(heading(name), name).toMatch(/(?:cut at|known by) 10:00 CT/);
+      }
+      expect(heading('VOL_SURFACE_PREV_DAY_FEATURES')).toContain(
+        "the previous trading day's value",
+      );
+    });
+
+    it('calls the old IV columns retired, with the date the monitor stopped', () => {
+      const group = featureGroup('IV_PCR_FEATURES');
+
+      expect(group).toContain('retired IV monitor');
+      for (const column of ['iv_open', 'iv_at_t2']) {
+        const line = group.split('\n').find((l) => names(l, column));
+        expect(line, column).toContain('Retired (source stopped 2026-04-30)');
+      }
+    });
+
+    it('keeps the three morning-safe greek columns out of the end-of-day group, and says why they stay', () => {
+      expect(featureGroup('GREEK_10CT_FEATURES')).toContain(
+        'equals the 10:00 CT snapshot on every multi-snapshot date',
+      );
+      expect(featureGroup('GREEK_FEATURES_CORE')).toContain(
+        'other greek columns are known by 10:00 CT and sit in the group above',
+      );
+    });
+
+    it('opens the feature groups with the naming convention: _10ct, prev_day_, and an unsuffixed end-of-day twin', () => {
+      const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf('<feature_groups>');
+      const firstGroup = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
+        '\nVOLATILITY_FEATURES:',
+      );
+      expect(start).toBeGreaterThan(-1);
+      expect(firstGroup).toBeGreaterThan(start);
+
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, firstGroup)).toContain(
+        "Column naming: a _10ct suffix means the value was cut at 10:00 CT, a prev_day_ prefix means the previous trading day's value, and a column with neither whose twin has one is the end-of-day version.",
+      );
+    });
+
+    it('leaves the old group names in the prompt, so a reader of the Python finds them', () => {
+      for (const name of [
+        'GREEK_FEATURES_CORE',
+        'DARK_POOL_FEATURES',
+        'IV_PCR_FEATURES',
+        'VOL_SURFACE_FEATURES',
+      ]) {
+        expect(PLOT_ANALYSIS_SYSTEM_PROMPT.split(`\n${name} (`)).toHaveLength(
+          2,
+        );
+      }
+    });
+  });
+
+  // ============================================================
+  // The plot blocks follow the Python of tasks 9 to 11
+  // (ml/src/visualize.py, clustering.py): the labels they print
+  // ============================================================
+  describe('plot source blocks track the 10:00 CT labels', () => {
+    // The 24 columns of plot_correlation_heatmap, by what they are.
+    const MODEL_FEATURES = [
+      'vix',
+      'vix1d',
+      'vix1d_vix_ratio',
+      'gex_oi_t1',
+      'gex_dir_t1',
+      'gex_vol_t1',
+      'agg_net_gamma',
+      'dte0_charm_pct',
+      'flow_agreement_t1',
+      'mt_ncp_t1',
+      'spx_ncp_t1',
+      'spy_ncp_t1',
+      'qqq_ncp_t1',
+      'spy_etf_ncp_t1',
+      'max_pain_dist',
+    ];
+    const RESEARCH_COLUMNS = [
+      'charm_slope',
+      'dp_total_premium',
+      'dp_support_resistance_ratio',
+      'dp_concentration',
+      'opt_vol_pcr',
+      'opt_premium_ratio',
+      'iv_open',
+      'iv_crush_rate',
+    ];
+    const OUTCOME = 'day_range_pts';
+
+    /** The quoted names in the Python list that starts at `opener`. */
+    function pythonList(block: string, opener: string): string[] {
+      const start = block.indexOf(opener);
+      expect(start, opener).toBeGreaterThan(-1);
+      const end = block.indexOf(']', start);
+      return [...block.slice(start, end).matchAll(/"([a-z0-9_]+)"/g)].map(
+        (m) => m[1] as string,
+      );
+    }
+
+    /** The columns of `candidates` that `text` names. */
+    function named(text: string, candidates: string[]): string[] {
+      return candidates.filter((c) => names(text, c)).sort();
+    }
+
+    describe('correlations', () => {
+      it('plots the 24 columns, which are the model features, the research columns and the outcome', () => {
+        const plotted = pythonList(plotBlock('correlations'), 'features = [');
+
+        expect([...plotted].sort()).toEqual(
+          [...MODEL_FEATURES, ...RESEARCH_COLUMNS, OUTCOME].sort(),
+        );
+        expect(plotted).toHaveLength(24);
+      });
+
+      it('labels the end-of-day and retired columns, as visualize.py does', () => {
+        const block = plotBlock('correlations');
+
+        for (const label of [
+          '"charm_slope": "Charm Slope (EOD)"',
+          '"dp_total_premium": "DP Premium (EOD)"',
+          '"dp_support_resistance_ratio": "DP S/R Ratio (EOD)"',
+          '"dp_concentration": "DP Conc. (EOD)"',
+          '"iv_open": "IV Open (retired)"',
+          '"iv_crush_rate": "IV Crush (EOD, retired)"',
+        ]) {
+          expect(block).toContain(label);
+        }
+        for (const bare of [
+          '"Charm Slope"',
+          '"DP Premium"',
+          '"DP S/R Ratio"',
+          '"DP Conc."',
+          '"IV Open"',
+          '"IV Crush"',
+        ]) {
+          expect(block, bare).not.toContain(bare);
+        }
+        expect(block).toContain(
+          'ax.set_title("Feature Correlations (incl. End-of-Day Dark Pool, Options, Charm Slope, IV)")',
+        );
+      });
+
+      it('names exactly the 15 model features, and exactly the 8 research columns, in its description', () => {
+        const context = tagText(plotBlock('correlations'), 'feature_context');
+        const modelSentence = context.slice(
+          context.indexOf('Of the 24 columns, '),
+          context.indexOf('day_range_pts is the outcome'),
+        );
+        const researchSentence = context.slice(
+          context.indexOf('no ML model reads:'),
+          context.indexOf('Their correlation'),
+        );
+        const everyColumn = [...MODEL_FEATURES, ...RESEARCH_COLUMNS, OUTCOME];
+
+        expect(modelSentence).toContain('15 are model features');
+        expect(named(modelSentence, everyColumn)).toEqual(
+          [...MODEL_FEATURES].sort(),
+        );
+        expect(context).toContain(
+          'the other 8 are research columns that no ML model reads',
+        );
+        expect(named(researchSentence, everyColumn)).toEqual(
+          [...RESEARCH_COLUMNS].sort(),
+        );
+      });
+
+      it('says the research columns are end-of-day or retired, and that their correlation with the range is hindsight', () => {
+        const context = tagText(plotBlock('correlations'), 'feature_context');
+
+        expect(context).toContain('(labeled EOD) are end-of-day figures');
+        expect(context).toContain(
+          'iv_open (labeled retired) comes from the IV monitor, which stopped on 2026-04-30',
+        );
+        expect(context).toContain(
+          'That is hindsight, not a relationship a model or a 10:00 CT trade can exploit.',
+        );
+        expect(context).not.toContain('21 are model features');
+      });
+
+      it('says which columns the models read in place of each research column, and that no model reads an IV column', () => {
+        const context = tagText(plotBlock('correlations'), 'feature_context');
+
+        expect(context).toContain(
+          "For the charm slope and the dark-pool columns the models read the _10ct versions; for the two options-volume columns they read the previous day's values (prev_day_opt_vol_pcr, prev_day_opt_premium_ratio); no model reads an IV column.",
+        );
+        // iv_open and iv_crush_rate have no morning version, so the old blanket
+        // claim was false for four of the eight.
+        expect(context).not.toContain(
+          'The models read the 10:00 CT versions of those instead.',
+        );
+        expect(context).toContain('24 key columns');
+        expect(context).not.toContain('24 key ML features');
+      });
+    });
+
+    describe('range_by_regime and gex_vs_range', () => {
+      it.each([
+        ['range_by_regime', 'ax.set_title("Range by Charm Pattern (EOD)")'],
+        [
+          'gex_vs_range',
+          'ax.set_title("GEX vs Range, by Charm Pattern (EOD)")',
+        ],
+      ])(
+        '%s titles the charm panel EOD and says the pattern is end of day',
+        (name, title) => {
+          const block = plotBlock(name);
+          const context = tagText(block, 'feature_context');
+
+          expect(block).toContain(title);
+          expect(context).toContain('end-of-day charm_pattern');
+          expect(context).toContain('known only after the close');
+          expect(context).toContain('the models read charm_pattern_10ct');
+        },
+      );
+    });
+
+    describe('stationarity', () => {
+      it('labels the dark pool and IV panels, and titles the retired one, as visualize.py does', () => {
+        const block = plotBlock('stationarity');
+
+        expect(block).toContain('"dp_total_premium": ("DP Premium (EOD)"');
+        expect(block).toContain('"iv_open": ("IV Open (retired)"');
+        expect(block).toContain('Retired: source stopped 2026-04-30');
+        expect(block).not.toContain('"DP Premium"');
+        expect(block).not.toContain('"IV Open"');
+      });
+
+      it('describes the three panels that carry a timing note', () => {
+        const context = tagText(plotBlock('stationarity'), 'feature_context');
+
+        expect(context).toContain(
+          'The DP Premium and Options PCR panels are each a same-day end-of-day total, so each carries its own title saying it is not known at 10:00 CT',
+        );
+        expect(context).toContain(
+          'The IV Open panel is titled as retired: its source stopped on 2026-04-30',
+        );
+      });
+    });
+
+    describe('dark_pool_vs_range', () => {
+      it('says end of day on its axes and titles, as visualize.py does', () => {
+        const block = plotBlock('dark_pool_vs_range');
+
+        expect(block).toContain(
+          'ax.set_xlabel("Dark Pool Total Premium, end of day ($B)")',
+        );
+        expect(block).toContain(
+          'ax.set_title("DP Premium (EOD) vs Range, by S/R Ratio")',
+        );
+        expect(block).toContain(
+          'ax.set_title("DP Premium (EOD) vs Range, by Correctness")',
+        );
+        expect(block).toContain(
+          'fig.suptitle("Dark Pool Institutional Activity (End of Day) and Day Outcomes")',
+        );
+        expect(block).not.toContain('"Dark Pool Total Premium ($B)"');
+      });
+
+      it('says the figures are the day’s whole-day prints, hindsight and not a 10:00 CT signal', () => {
+        const context = tagText(
+          plotBlock('dark_pool_vs_range'),
+          'feature_context',
+        );
+
+        expect(context).toContain('end-of-day dark pool figures');
+        expect(context).toContain('known only after the close');
+        expect(context).toContain(
+          'hindsight, not a signal anyone had at 10:00 CT',
+        );
+        expect(context).toContain('the models read the _10ct versions');
+      });
+    });
+
+    describe('feature_importance_comparison', () => {
+      it('says the left panel ranks every numeric column, hindsight columns included, and that the cyan match is by exact name', () => {
+        const context = tagText(
+          plotBlock('feature_importance_comparison'),
+          'feature_context',
+        );
+
+        expect(context).toContain(
+          'The left panel ranks every numeric column of the table, including end-of-day columns with no _10ct or prev_day_ suffix; a high rank for one of those is hindsight, not a signal anyone had at 10:00 CT.',
+        );
+        expect(context).toContain(
+          'The cyan border matches by exact column name, so an end-of-day column never matches its _10ct twin in the XGBoost list.',
+        );
+      });
+    });
+
+    describe('clusters_heatmap', () => {
+      it('plots exactly the eight summary features clustering.py does, with the 10:00 CT twins and no iv_open', () => {
+        const summary = pythonList(
+          plotBlock('clusters_heatmap'),
+          'summary_features = [',
+        );
+
+        expect([...summary].sort()).toEqual(
+          [
+            'vix',
+            'vix1d_vix_ratio',
+            'gex_oi_t1',
+            'flow_agreement_t1',
+            'charm_slope_10ct',
+            'agg_net_gamma',
+            'dp_support_resistance_ratio_10ct',
+            'prev_day_opt_vol_pcr',
+          ].sort(),
+        );
+        expect(summary).toHaveLength(8);
+      });
+
+      it('describes eight features, the two 10:00 CT ones named, and no IV Open', () => {
+        const context = tagText(
+          plotBlock('clusters_heatmap'),
+          'feature_context',
+        );
+
+        expect(context).toContain('for 8 interpretive features');
+        expect(context).toContain(
+          'Charm Slope (charm_slope_10ct, the ladder as of 10:00 CT)',
+        );
+        expect(context).toContain(
+          'DP Support/Resistance Ratio (dp_support_resistance_ratio_10ct, the prints made by 10:00 CT)',
+        );
+        expect(context).not.toContain('IV Open');
+        expect(context).not.toContain('9 interpretive features');
       });
     });
   });
@@ -364,16 +820,8 @@ describe('plot-analysis-prompts.ts', () => {
   // (docs/tmp/prompt-check-pcr-2026-11-27.md)
   // ============================================================
   describe('PCR trend and pipeline claims', () => {
-    /** The IV_PCR_FEATURES group: its heading line to the blank line after. */
-    function ivPcrGroup(): string {
-      const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf('\nIV_PCR_FEATURES:\n');
-      expect(start).toBeGreaterThan(-1);
-      const end = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf('\n\n', start + 1);
-      return PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, end);
-    }
-
     it('says the pcr_trend_t1_t2 split did not hold, and gives no direction', () => {
-      const line = ivPcrGroup()
+      const line = featureGroup('PCR_10CT_FEATURES')
         .split('\n')
         .find((l) => l.includes('pcr_trend_t1_t2'));
 
@@ -384,23 +832,6 @@ describe('plot-analysis-prompts.ts', () => {
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
         'Rising PCR associated',
       );
-    });
-
-    it('leaves the other IV_PCR_FEATURES lines as they were', () => {
-      // The slice starts at the newline before the heading: '' then the heading.
-      const lines = ivPcrGroup().split('\n').slice(2);
-
-      expect(lines.map((l) => l.split(' — ')[0])).toEqual([
-        '  iv_open',
-        '  iv_max',
-        '  iv_range',
-        '  iv_crush_rate',
-        '  iv_spike_count',
-        '  iv_at_t2',
-        '  pcr_open through pcr_spike_count',
-        '  pcr_trend_t1_t2',
-      ]);
-      expect(lines[0]).toBe('  iv_open — Implied volatility at market open.');
     });
 
     it('no longer says the pipeline feeds the live prompt as calibration data', () => {
@@ -457,7 +888,7 @@ describe('plot-analysis-prompts.ts', () => {
       const g = guidance('feature_importance_comparison');
 
       expect(g).toContain(
-        'which features rank at the top, and whether gamma_asymmetry and gex_vol (which the live system prompt treats as context only) deserve more weight than that',
+        'which features rank at the top, and whether gamma_asymmetry_10ct and gex_vol (which the live system prompt treats as context only) deserve more weight than that',
       );
       expect(g).toContain('do not assume either belongs near the top');
       expect(g).not.toContain('signal hierarchy in the live system prompt');

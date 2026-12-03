@@ -17,6 +17,8 @@ import { PLOT_CALIBRATIONS } from './plot-analysis-calibration.js';
 
 const FEATURE_GROUPS = `
 <feature_groups>
+Column naming: a _10ct suffix means the value was cut at 10:00 CT, a prev_day_ prefix means the previous trading day's value, and a column with neither whose twin has one is the end-of-day version.
+
 VOLATILITY_FEATURES:
   vix — CBOE Volatility Index (30-day implied vol of SPX options). Higher = wider expected ranges, more premium but more risk.
   vix1d — 1-day VIX. Measures expected move for today only. When vix1d << vix, market expects today to be calmer than the 30-day average (VIX1D inversion = favorable for premium selling).
@@ -28,20 +30,28 @@ GEX_FEATURES_T1T2 (Gamma Exposure at checkpoint 1 and 2):
   gex_vol_t1, gex_vol_t2 — Net gamma from intraday volume. Divergence from OI gamma signals regime change mid-session.
   gex_dir_t1, gex_dir_t2 — Directionalized volume gamma. Combines volume gamma with the direction of the underlying move.
 
-GREEK_FEATURES_CORE:
-  agg_net_gamma — Aggregate net gamma across all expirations. The macro regime context for per-strike walls.
-  dte0_net_charm — Net charm exposure for 0DTE options. Measures how gamma walls evolve with time.
-  dte0_charm_pct — Charm as percentage of gamma. High values mean walls are decaying rapidly.
-  charm_slope — Slope of charm across strikes. Positive slope below ATM + negative above = CCS-confirming pattern.
+GREEK_10CT_FEATURES (morning-safe, known by 10:00 CT; the greek features the ML models read):
+  agg_net_gamma — Aggregate net gamma across all expirations. The macro regime context for per-strike walls. It is read from the day's last greek snapshot, which equals the 10:00 CT snapshot on every multi-snapshot date, so it is known by 10:00 CT.
+  dte0_net_charm — Net charm exposure for 0DTE options. Measures how gamma walls evolve with time. Read from the day's last snapshot, as above.
+  dte0_charm_pct — Charm as percentage of gamma. High values mean walls are decaying rapidly. Read from the day's last snapshot, as above.
+  charm_slope_10ct — Slope of charm across strikes, from the 0DTE ladder as of 10:00 CT. Positive slope below ATM + negative above = CCS-confirming pattern.
 
-DARK_POOL_FEATURES:
-  dp_total_premium — Total dark pool block trade premium ($). Large values indicate heavy institutional positioning.
-  dp_cluster_count — Number of distinct dark pool price clusters. More clusters = more institutional consensus on levels.
-  dp_top_cluster_dist — Distance (pts) from price to the largest dark pool cluster. Close clusters act as immediate support/resistance.
-  dp_support_premium — Premium at buyer-initiated dark pool levels (structural support).
-  dp_resistance_premium — Premium at seller-initiated dark pool levels (structural resistance).
-  dp_support_resistance_ratio — Support / Resistance premium ratio. Values > 1 = more support than resistance (bullish structure).
-  dp_concentration — Fraction of total dark pool premium in the top cluster. High concentration = single dominant institutional level.
+GREEK_FEATURES_CORE (the end-of-day record, known only after the close, so no ML model reads it; after-the-fact research only):
+  charm_slope — The same slope, from the day's last 0DTE ladder. That ladder also gives the end-of-day charm_pattern that the range and GEX plots use. The other greek columns are known by 10:00 CT and sit in the group above.
+  A plot that sets it against the same day's outcome compares that day's final ladder with how the day ended. That describes the day after the fact. It is not a signal anyone had at 10:00 CT, so do not present it as one.
+
+DARK_POOL_10CT_FEATURES (morning-safe, cut at 10:00 CT; the dark pool features the ML models read):
+  dp_total_premium_10ct — Total dark pool block trade premium ($) printed by 10:00 CT. Large values indicate heavy institutional positioning.
+  dp_cluster_count_10ct — Number of distinct dark pool price clusters among those prints. More clusters = more institutional consensus on levels.
+  dp_top_cluster_dist_10ct — Distance (pts) from price to the largest dark pool cluster. Close clusters act as immediate support/resistance.
+  dp_support_premium_10ct — Premium at buyer-initiated dark pool levels (structural support).
+  dp_resistance_premium_10ct — Premium at seller-initiated dark pool levels (structural resistance).
+  dp_support_resistance_ratio_10ct — Support / Resistance premium ratio. Values > 1 = more support than resistance (bullish structure).
+  dp_concentration_10ct — Fraction of the premium in the top cluster. High concentration = single dominant institutional level.
+
+DARK_POOL_FEATURES (the SAME seven figures over every print of the day, known only after the close, so no ML model reads them; after-the-fact research only):
+  dp_total_premium, dp_cluster_count, dp_top_cluster_dist, dp_support_premium, dp_resistance_premium, dp_support_resistance_ratio, dp_concentration — Each means what its _10ct version means above, over the whole day's prints.
+  A plot that sets one of these against the same day's outcome compares that day's own prints with how it ended. That describes the day after the fact. It is not a signal anyone had at 10:00 CT, so do not present it as one.
 
 OPTIONS_VOLUME_FEATURES (morning-safe, all known at 10:00 CT; the only options-volume features the ML models read):
   opt_call_oi, opt_put_oi — Today's open interest for calls and puts, as of today's open.
@@ -64,15 +74,21 @@ OPTIONS_VOLUME_EOD_FEATURES (the SAME day's end-of-day totals, known only after 
   opt_call_vol_vs_avg30, opt_put_vol_vs_avg30 — The day's volume relative to its 30-day average. Values > 2 = unusually heavy activity.
   A plot that sets one of these against the same day's outcome compares that day's own totals with how it ended. That describes the day after the fact. It is not a signal anyone had at 10:00 CT, so do not present it as one.
 
-IV_PCR_FEATURES:
-  iv_open — Implied volatility at market open.
+PCR_10CT_FEATURES (morning-safe, cut at 10:00 CT; the put/call ratio features the ML models read):
+  pcr_open — The first put/call ratio reading of the day, taken by 10:00 CT.
+  pcr_trend_t1_t2 — the PCR direction from checkpoint 1 to 2. A 64%/31% UP split on the first 27 days did not hold on 175 days (57% vs 52%, p = 0.65), so it carries no directional signal.
+  pcr_max_10ct, pcr_min_10ct, pcr_range_10ct, pcr_spike_count_10ct — The highest and lowest put/call ratio, their range, and the number of PCR spikes, over the readings made by 10:00 CT.
+
+IV_PCR_FEATURES (end-of-day figures and the retired IV monitor, so no ML model reads any of them; after-the-fact research only):
+  iv_open — Implied volatility at market open. Retired (source stopped 2026-04-30).
   iv_max — Peak IV during the session.
   iv_range — IV high minus low. Wide range = volatile IV regime.
   iv_crush_rate — Rate of IV decline from peak. Fast crush = favorable for premium sellers.
   iv_spike_count — Number of IV spikes during the session.
-  iv_at_t2 — IV level at checkpoint 2 (mid-morning).
-  pcr_open through pcr_spike_count — Put/call ratio dynamics throughout the session.
-  pcr_trend_t1_t2 — the PCR direction from checkpoint 1 to 2. A 64%/31% UP split on the first 27 days did not hold on 175 days (57% vs 52%, p = 0.65), so it carries no directional signal.
+  iv_at_t2 — IV level at checkpoint 2 (mid-morning). Retired (source stopped 2026-04-30).
+  pcr_max, pcr_min, pcr_range, pcr_spike_count — The same four put/call ratio figures over every reading of the day, known only after the close.
+  Every IV column comes from the IV monitor, which has had no writer since 2026-04-30, so it has values only up to then. Apart from the two morning values, the IV figures cover the whole session.
+  A plot that sets one of these against the same day's outcome compares that day's own figures with how it ended. That describes the day after the fact. It is not a signal anyone had at 10:00 CT, so do not present it as one.
 
 MAX_PAIN_FEATURES:
   max_pain_0dte — The strike where total option holder losses are maximized. Settlement gravitates here in the final 2 hours.
@@ -88,14 +104,18 @@ OI_CHANGE_FEATURES:
   oic_top_strike_dist — Distance to the strike with the largest OI change.
   oic_concentration — How concentrated OI changes are at a single strike.
 
-VOL_SURFACE_FEATURES:
+VOL_SURFACE_PREV_DAY_FEATURES (morning-safe, the previous trading day's value; the vol surface feature the ML models read):
+  prev_day_iv_rank — IV percentile rank over 52 weeks, as of the previous trading day. High rank = elevated vol environment.
+
+VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML model reads it; after-the-fact research only):
   iv_ts_slope_0d_30d — IV term structure slope (0DTE vs 30DTE). Steep slope = market expects near-term vol.
   iv_ts_contango — Whether the IV term structure is in contango (normal) or backwardation (stressed).
   iv_ts_spread — Spread between 0DTE and 30DTE IV.
   uw_rv_30d — 30-day realized volatility.
   uw_iv_rv_spread — IV minus RV spread. Positive = IV-rich (premium sellers overcompensated).
   uw_iv_overpricing_pct — How much IV exceeds RV as a percentage. Higher = better for premium selling.
-  iv_rank — IV percentile rank over 52 weeks. High rank = elevated vol environment.
+  iv_rank — IV percentile rank over 52 weeks, for the day itself. High rank = elevated vol environment.
+  A plot that sets one of these against the same day's outcome compares that day's own figures with how it ended. That describes the day after the fact. It is not a signal anyone had at 10:00 CT, so do not present it as one.
 </feature_groups>
 `;
 
@@ -106,10 +126,18 @@ VOL_SURFACE_FEATURES:
 // phase2_early.py, flow_eda.py, nope_eda.py and pin_analysis.py), and nothing
 // checks them against those files. When a plot changes there, change its block
 // here too, or the analysis reads code that no longer produced the picture.
-// Last synced for the options-volume features (phase 3a/3b, 2026-11-26): the
-// cluster heatmap reads prev_day_opt_vol_pcr; the same-day PCR is labeled end
-// of day in both the correlation heatmap and the stationarity plot, and the
-// same-day premium ratio only in the correlation heatmap.
+// Last synced for the 10:00 CT features (tasks 9 to 11 of the morning-features
+// plan, 2026-12-02), on top of the options-volume sync (phase 3a/3b,
+// 2026-11-26):
+//   - the cluster heatmap reads prev_day_opt_vol_pcr, charm_slope_10ct and
+//     dp_support_resistance_ratio_10ct, and no iv_open;
+//   - the same-day PCR is labeled end of day in both the correlation heatmap
+//     and the stationarity plot, and the same-day premium ratio only in the
+//     correlation heatmap;
+//   - the correlation heatmap also labels the charm slope, the dark-pool
+//     columns and the IV crush rate (EOD), and iv_open (retired);
+//   - the charm-pattern panels, the stationarity panels for the dark pool and
+//     iv_open, and the dark-pool plot carry the same notes.
 
 const SRC_CORRELATIONS = `def plot_correlation_heatmap(df: pd.DataFrame) -> None:
     features = [
@@ -133,15 +161,15 @@ const SRC_CORRELATIONS = `def plot_correlation_heatmap(df: pd.DataFrame) -> None
         "vix1d_vix_ratio": "VIX1D/VIX",
         "gex_oi_t1": "GEX OI", "gex_dir_t1": "GEX Dir",
         "gex_vol_t1": "GEX Vol", "agg_net_gamma": "Agg Gamma",
-        "charm_slope": "Charm Slope", "dte0_charm_pct": "0DTE Charm%",
+        "charm_slope": "Charm Slope (EOD)", "dte0_charm_pct": "0DTE Charm%",
         "flow_agreement_t1": "Flow Agree", "mt_ncp_t1": "Mkt Tide",
         "spx_ncp_t1": "SPX Flow", "spy_ncp_t1": "SPY Flow",
         "qqq_ncp_t1": "QQQ Flow", "spy_etf_ncp_t1": "SPY ETF",
-        "dp_total_premium": "DP Premium",
-        "dp_support_resistance_ratio": "DP S/R Ratio",
-        "dp_concentration": "DP Conc.",
+        "dp_total_premium": "DP Premium (EOD)",
+        "dp_support_resistance_ratio": "DP S/R Ratio (EOD)",
+        "dp_concentration": "DP Conc. (EOD)",
         "opt_vol_pcr": "Opt PCR (EOD)", "opt_premium_ratio": "Prem Ratio (EOD)",
-        "iv_open": "IV Open", "iv_crush_rate": "IV Crush",
+        "iv_open": "IV Open (retired)", "iv_crush_rate": "IV Crush (EOD, retired)",
         "max_pain_dist": "Max Pain Dist", "day_range_pts": "Day Range",
     }
 
@@ -154,7 +182,7 @@ const SRC_CORRELATIONS = `def plot_correlation_heatmap(df: pd.DataFrame) -> None
                 center=0, vmin=-1, vmax=1, square=True, ax=ax,
                 linewidths=0.5, annot_kws={"size": 8},
                 cbar_kws={"shrink": 0.8})
-    ax.set_title("Feature Correlations (incl. Dark Pool, End-of-Day Options, IV)")`;
+    ax.set_title("Feature Correlations (incl. End-of-Day Dark Pool, Options, Charm Slope, IV)")`;
 
 const SRC_RANGE_BY_REGIME = `def plot_range_by_regime(df: pd.DataFrame) -> None:
     has_range = df[df["day_range_pts"].notna()].copy()
@@ -171,6 +199,7 @@ const SRC_RANGE_BY_REGIME = `def plot_range_by_regime(df: pd.DataFrame) -> None:
                 order=order, ...)
     sns.swarmplot(data=charm_data, x="charm_pattern", y="day_range_pts",
                   order=order, color="white", ...)
+    ax.set_title("Range by Charm Pattern (EOD)")
 
     # Panel 2: By VIX regime
     has_vix["VIX Regime"] = pd.cut(has_vix["vix_f"],
@@ -228,6 +257,7 @@ const SRC_GEX_VS_RANGE = `def plot_gex_vs_range(df: pd.DataFrame) -> None:
         ax.scatter(subset.loc[mask, "gex_b"],
                    subset.loc[mask, "range"], c=color, ...)
     ax.axvline(x=0, color="#555", linestyle="--")
+    ax.set_title("GEX vs Range, by Charm Pattern (EOD)")
 
     # Right: colored by structure correctness
     # Green dots = correct, Red X = incorrect
@@ -305,9 +335,9 @@ const SRC_STATIONARITY = `def plot_stationarity(df: pd.DataFrame) -> None:
         "gex_oi_t1": ("GEX OI (B)", green),       # scaled /1e9
         "day_range_pts": ("Day Range (pts)", blue),
         "flow_agreement_t1": ("Flow Agreement", orange),
-        "dp_total_premium": ("DP Premium", purple), # scaled /1e6
+        "dp_total_premium": ("DP Premium (EOD)", purple), # scaled /1e6
         "opt_vol_pcr": ("Options PCR (end of day)", cyan),
-        "iv_open": ("IV Open", pink),
+        "iv_open": ("IV Open (retired)", pink),
     }
 
     # One panel per feature, all sharing x-axis
@@ -315,8 +345,11 @@ const SRC_STATIONARITY = `def plot_stationarity(df: pd.DataFrame) -> None:
     #   - Raw values (light, with dots)
     #   - Rolling mean (bold line, window=min(10, n//3))
     #   - Overall mean reference (dotted horizontal)
-    #   - For a column in OPTIONS_VOLUME_EOD_FEATURES (here opt_vol_pcr), a
-    #     panel title: "End-of-day total: not known at 10:00 CT"
+    #   - For a column in POST_CUT_COLUMNS (here dp_total_premium and
+    #     opt_vol_pcr), a panel title:
+    #     "End-of-day total: not known at 10:00 CT"
+    #   - For a column in RETIRED_COLUMNS (here iv_open), a panel title:
+    #     "Retired: source stopped 2026-04-30"
     # X-axis: date labels
 
     fig.suptitle("Feature Stationarity Check (Rolling Means)")`;
@@ -347,14 +380,15 @@ const SRC_DARK_POOL_VS_RANGE = `def plot_dark_pool_vs_range(df: pd.DataFrame) ->
     # Left: colored by support/resistance ratio
     # Green = support > resistance (S/R ratio > 1.0)
     # Red = resistance >= support (S/R ratio <= 1.0)
-    ax.set_xlabel("Dark Pool Total Premium ($B)")
-    ax.set_title("DP Premium vs Range, by S/R Ratio")
+    ax.set_xlabel("Dark Pool Total Premium, end of day ($B)")
+    ax.set_title("DP Premium (EOD) vs Range, by S/R Ratio")
 
     # Right: colored by structure correctness
     # Green dots = correct, Red X = incorrect
-    ax.set_title("DP Premium vs Range, by Correctness")
+    ax.set_xlabel("Dark Pool Total Premium, end of day ($B)")
+    ax.set_title("DP Premium (EOD) vs Range, by Correctness")
 
-    fig.suptitle("Dark Pool Institutional Activity and Day Outcomes")`;
+    fig.suptitle("Dark Pool Institutional Activity (End of Day) and Day Outcomes")`;
 
 const SRC_CONE_CONSUMPTION = String.raw`def plot_cone_consumption(df: pd.DataFrame) -> None:
     # Uses "opening_range_pct_consumed" feature
@@ -494,8 +528,8 @@ const SRC_CLUSTERS_HEATMAP = `def save_plots(X_pca, labels, k, df) -> None:
     # Cluster feature heatmap
     summary_features = [
         "vix", "vix1d_vix_ratio", "gex_oi_t1",
-        "flow_agreement_t1", "charm_slope", "agg_net_gamma",
-        "dp_support_resistance_ratio", "prev_day_opt_vol_pcr", "iv_open",
+        "flow_agreement_t1", "charm_slope_10ct", "agg_net_gamma",
+        "dp_support_resistance_ratio_10ct", "prev_day_opt_vol_pcr",
     ]
 
     means = df_c.groupby("cluster")[available].mean().astype(float)
@@ -889,14 +923,14 @@ ${FEATURE_GROUPS}
 ${plotRefBlock(
   'correlations',
   SRC_CORRELATIONS,
-  'Pearson correlation matrix of 24 key ML features selected to represent each feature group. Features are renamed to short labels for readability. The lower triangle is shown (upper masked). High within-group correlation is expected (e.g., gex_oi_t1 and gex_vol_t1 measure related gamma dynamics). Cross-group correlations reveal hidden relationships between market microstructure dimensions — for instance, if VIX correlates strongly with dark pool premium, institutional hedging behavior may be vol-driven. Of the 24 columns, 21 are model features, day_range_pts is the outcome, and opt_vol_pcr and opt_premium_ratio (labeled EOD) are same-day end-of-day totals that no ML model reads: they are research columns. Their correlation with day_range_pts compares the totals of a day with how that same day ended. That is hindsight, not a relationship a model or a 10:00 CT trade can exploit.',
+  "Pearson correlation matrix of 24 key columns selected to represent each feature group. Features are renamed to short labels for readability. The lower triangle is shown (upper masked). High within-group correlation is expected (e.g., gex_oi_t1 and gex_vol_t1 measure related gamma dynamics). Cross-group correlations reveal hidden relationships between market microstructure dimensions — for instance, if VIX correlates strongly with dark pool premium, institutional hedging behavior may be vol-driven. Of the 24 columns, 15 are model features (vix, vix1d, vix1d_vix_ratio, gex_oi_t1, gex_dir_t1, gex_vol_t1, agg_net_gamma, dte0_charm_pct, flow_agreement_t1, mt_ncp_t1, spx_ncp_t1, spy_ncp_t1, qqq_ncp_t1, spy_etf_ncp_t1, max_pain_dist), day_range_pts is the outcome, and the other 8 are research columns that no ML model reads: charm_slope, dp_total_premium, dp_support_resistance_ratio, dp_concentration, opt_vol_pcr, opt_premium_ratio and iv_crush_rate (labeled EOD) are end-of-day figures built from the whole day, and iv_open (labeled retired) comes from the IV monitor, which stopped on 2026-04-30. For the charm slope and the dark-pool columns the models read the _10ct versions; for the two options-volume columns they read the previous day's values (prev_day_opt_vol_pcr, prev_day_opt_premium_ratio); no model reads an IV column. Their correlation with day_range_pts compares the figures of a day with how that same day ended. That is hindsight, not a relationship a model or a 10:00 CT trade can exploit.",
   'Focus on: (1) cross-group correlations above |0.5| — these reveal structural relationships the ML model can exploit, (2) features with LOW correlation to everything — these are independent signals and candidates for ensemble diversification, (3) surprising decorrelations within groups (e.g., if two GEX features are uncorrelated, they carry distinct information), (4) multicollinearity clusters that might cause instability in the Phase 2 classifiers — groups of 3+ features with r > 0.8 should be reduced. Note: day_range_pts is the outcome variable — its correlations with features are the most directly actionable.',
 )}
 
 ${plotRefBlock(
   'range_by_regime',
   SRC_RANGE_BY_REGIME,
-  'Three box plots showing how SPX day range (in points) varies across charm pattern regime, VIX level regime, and GEX OI regime. Each box shows median, IQR, whiskers, and individual day swarm overlay. Sample sizes (n=) are annotated below each box. The charm patterns come from the naive Net Charm classification: all_negative (trending day signal), mixed, ccs_confirming, pcs_confirming, all_positive.',
+  "Three box plots showing how SPX day range (in points) varies across charm pattern regime, VIX level regime, and GEX OI regime. Each box shows median, IQR, whiskers, and individual day swarm overlay. Sample sizes (n=) are annotated below each box. The charm patterns come from the naive Net Charm classification: all_negative (trending day signal), mixed, ccs_confirming, pcs_confirming, all_positive. The pattern is the end-of-day charm_pattern, the classification of the day's last 0DTE ladder, known only after the close, so the first panel sets a pattern that was only known after the close against that same day's range (the panel title says EOD). That is hindsight, not a signal at 10:00 CT: the models read charm_pattern_10ct, the pattern as of 10:00 CT.",
   'Focus on: (1) which regime produces the widest ranges (risk factor for credit spreads), (2) whether all_negative charm days truly have wider ranges (validates the trending day protocol), (3) whether deep negative GEX days cluster with wide ranges (validates Rule 16 acceleration regime), (4) the spread of individual dots — a tight cluster means the regime is predictive, a wide spread means noise dominates. Pay attention to sample sizes — regimes with n < 5 cannot draw reliable conclusions.',
 )}
 
@@ -910,7 +944,7 @@ ${plotRefBlock(
 ${plotRefBlock(
   'gex_vs_range',
   SRC_GEX_VS_RANGE,
-  'Dual scatter plot of GEX OI (in billions, x-axis) vs day range (in points, y-axis). Left panel colored by charm pattern (each pattern gets a distinct color from CHARM_COLORS). Right panel colored by structure correctness (green = correct, red X = incorrect). Vertical dashed line at x=0 separates positive GEX (dealer suppression) from negative GEX (dealer acceleration).',
+  'Dual scatter plot of GEX OI (in billions, x-axis) vs day range (in points, y-axis). Left panel colored by charm pattern (each pattern gets a distinct color from CHARM_COLORS); the pattern is the end-of-day charm_pattern, known only after the close, so the left panel title says EOD and the panel is hindsight, not a 10:00 CT signal: the models read charm_pattern_10ct. Right panel colored by structure correctness (green = correct, red X = incorrect). Vertical dashed line at x=0 separates positive GEX (dealer suppression) from negative GEX (dealer acceleration).',
   'Focus on: (1) whether negative GEX days systematically produce wider ranges — this validates the core Rule 16 premise, (2) where the structure failures cluster — are they concentrated in negative GEX territory? In specific charm patterns? (3) whether there is a clear GEX threshold below which range explodes (the system uses -50B as "deep negative" — is that the right cutoff?), (4) the interaction between charm pattern and GEX — do all_negative charm days in negative GEX territory produce the most extreme ranges?',
 )}
 
@@ -938,7 +972,7 @@ ${plotRefBlock(
 ${plotRefBlock(
   'stationarity',
   SRC_STATIONARITY,
-  "Multi-panel time series showing raw values (light dots) and rolling means (bold lines) for 7 key features: VIX, GEX OI (billions), Day Range (pts), Flow Agreement, DP Premium ($M), Options PCR (end of day), and IV Open. The Options PCR panel is the same day's end-of-day total, so it carries its own title saying it is not known at 10:00 CT. Each panel includes an overall mean reference line (dotted). The rolling window is min(10, n//3) days.",
+  'Multi-panel time series showing raw values (light dots) and rolling means (bold lines) for 7 key features: VIX, GEX OI (billions), Day Range (pts), Flow Agreement, DP Premium (EOD, $M), Options PCR (end of day), and IV Open (retired). The DP Premium and Options PCR panels are each a same-day end-of-day total, so each carries its own title saying it is not known at 10:00 CT. The IV Open panel is titled as retired: its source stopped on 2026-04-30. Each panel includes an overall mean reference line (dotted). The rolling window is min(10, n//3) days.',
   'Focus on: (1) which features show drift (rolling mean departing from overall mean) — drifting features mean the training data is non-stationary and ML models trained on early data may not generalize to recent data, (2) regime shifts — does any feature show a clear level change mid-dataset? (3) mean reversion — does the rolling mean oscillate around the overall mean (stationary) or trend away from it? (4) implications for ML model validity — if VIX drifts significantly, models trained during low-VIX periods may fail during high-VIX periods. With only 39 days, a 10-day rolling window smooths heavily — note this limitation.',
 )}
 
@@ -952,7 +986,7 @@ ${plotRefBlock(
 ${plotRefBlock(
   'dark_pool_vs_range',
   SRC_DARK_POOL_VS_RANGE,
-  'Dual scatter plot of dark pool total premium ($B, x-axis) vs day range (pts, y-axis). Left panel colored by support/resistance ratio (green = support-heavy with S/R > 1.0, red = resistance-heavy). Right panel colored by structure correctness (green = correct, red X = incorrect). Shows whether institutional dark pool activity levels predict range or correctness.',
+  "Dual scatter plot of dark pool total premium ($B, x-axis) vs day range (pts, y-axis). Left panel colored by support/resistance ratio (green = support-heavy with S/R > 1.0, red = resistance-heavy). Right panel colored by structure correctness (green = correct, red X = incorrect). Shows whether institutional dark pool activity levels predict range or correctness. The premium and the S/R ratio are the end-of-day dark pool figures, over every print of the day and known only after the close, so the plot sets a day's whole-day prints against how that day ended: hindsight, not a signal anyone had at 10:00 CT. The axes and titles say end of day; the models read the _10ct versions, which cover only the prints made by 10:00 CT.",
   'Focus on: (1) whether higher dark pool premium correlates with narrower ranges (institutional positioning creates structural support/resistance), (2) whether the S/R ratio matters — do support-heavy days produce different ranges than resistance-heavy days? (3) where failures cluster in the dark pool space — do they occur when dark pool activity is low (no structural anchors) or high? (4) IMPORTANT CAVEAT: dark pool features have shown no statistically significant effect on range or correctness in EDA. This plot is exploratory — look for emerging patterns but do not overfit to noise with n=39.',
 )}
 
@@ -980,8 +1014,8 @@ ${plotRefBlock(
 ${plotRefBlock(
   'feature_importance_comparison',
   SRC_FEATURE_IMPORTANCE_COMPARISON,
-  'Side-by-side comparison of two feature ranking methods. Left: EDA point-biserial correlation with structure correctness (normalized |r|, top 15 features). Right: XGBoost gain from the Phase 2 classifier (normalized gain, top 10 features from the latest experiment file). Features that appear in both top lists have cyan borders in the right panel, indicating strong agreement between statistical correlation and ML-learned importance.',
-  'Focus on: (1) features with cyan borders — these are the highest-confidence predictors because both statistical and ML methods agree, (2) features that rank high in EDA but low in XGBoost (or vice versa) — these may have non-linear effects that one method captures but not the other, (3) which features rank at the top, and whether gamma_asymmetry and gex_vol (which the live system prompt treats as context only) deserve more weight than that — judge from the plot, and do not assume either belongs near the top, (4) any surprising features in the top 5 — features that were not expected to be predictive may reveal new trading signals, (5) whether dark pool or max pain features appear — their absence would confirm the EDA finding that they lack standalone predictive power.',
+  'Side-by-side comparison of two feature ranking methods. Left: EDA point-biserial correlation with structure correctness (normalized |r|, top 15 features). Right: XGBoost gain from the Phase 2 classifier (normalized gain, top 10 features from the latest experiment file). Features that appear in both top lists have cyan borders in the right panel, indicating strong agreement between statistical correlation and ML-learned importance. The left panel ranks every numeric column of the table, including end-of-day columns with no _10ct or prev_day_ suffix; a high rank for one of those is hindsight, not a signal anyone had at 10:00 CT. The cyan border matches by exact column name, so an end-of-day column never matches its _10ct twin in the XGBoost list.',
+  'Focus on: (1) features with cyan borders — these are the highest-confidence predictors because both statistical and ML methods agree, (2) features that rank high in EDA but low in XGBoost (or vice versa) — these may have non-linear effects that one method captures but not the other, (3) which features rank at the top, and whether gamma_asymmetry_10ct and gex_vol (which the live system prompt treats as context only) deserve more weight than that — judge from the plot, and do not assume either belongs near the top, (4) any surprising features in the top 5 — features that were not expected to be predictive may reveal new trading signals, (5) whether dark pool or max pain features appear — their absence would confirm the EDA finding that they lack standalone predictive power.',
 )}
 
 ${plotRefBlock(
@@ -1001,7 +1035,7 @@ ${plotRefBlock(
 ${plotRefBlock(
   'clusters_heatmap',
   SRC_CLUSTERS_HEATMAP,
-  'Z-scored heatmap of mean feature values per cluster for 9 interpretive features: VIX, VIX1D/VIX ratio, GEX OI, Flow Agreement, Charm Slope, Aggregate Net Gamma, DP Support/Resistance Ratio, previous-day Options PCR (prev_day_opt_vol_pcr, the PCR known at 10:00 CT), and IV Open. Values are z-scored within each feature column, displayed on a RdBu_r colormap from -2 (blue) to +2 (red). This enables visual identification of what makes each cluster distinctive.',
+  'Z-scored heatmap of mean feature values per cluster for 8 interpretive features: VIX, VIX1D/VIX ratio, GEX OI, Flow Agreement, Charm Slope (charm_slope_10ct, the ladder as of 10:00 CT), Aggregate Net Gamma, DP Support/Resistance Ratio (dp_support_resistance_ratio_10ct, the prints made by 10:00 CT), and previous-day Options PCR (prev_day_opt_vol_pcr, the PCR known at 10:00 CT). All eight are known by 10:00 CT. Values are z-scored within each feature column, displayed on a RdBu_r colormap from -2 (blue) to +2 (red). This enables visual identification of what makes each cluster distinctive.',
   'Focus on: (1) the defining features of each cluster — which features show extreme z-scores (> |1.5|)? These are the cluster signatures, (2) whether clusters map to interpretable trading regimes — e.g., one cluster with high VIX + negative GEX = "stress regime," another with low VIX + positive GEX = "calm regime," (3) whether flow agreement and charm slope co-vary with VIX/GEX — this reveals whether microstructure features carry independent information beyond the volatility regime, (4) clusters with mixed signals (e.g., high VIX but positive GEX) — these edge cases may be where the trading system struggles most.',
 )}
 

@@ -27,21 +27,24 @@ from utils import (
 
 # ── Constants ──────────────────────────────────────────────────
 
+# The columns the 10:00 CT models read. Where a feature has an end-of-day twin
+# (charm_pattern, realized_vol_5d, the dp_* columns), the list holds the morning
+# version, so a failed morning build shows here. iv_open is not watched: its
+# source stopped on 2026-04-30.
 KEY_FEATURE_COLUMNS = [
     "vix",
     "gex_oi_t1",
     "flow_agreement_t1",
-    "charm_pattern",
+    "charm_pattern_10ct",
     "prev_day_range_pts",
-    "realized_vol_5d",
-    "dp_total_premium",
-    "dp_support_resistance_ratio",
+    "prev_day_realized_vol_5d",
+    "dp_total_premium_10ct",
+    "dp_support_resistance_ratio_10ct",
     # Data-health checks of the options-volume feed, not model inputs: the
     # same day's PCR (an end-of-day total) and the previous day's, which is
     # what the morning models read.
     "opt_vol_pcr",
     "prev_day_opt_vol_pcr",
-    "iv_open",
     "max_pain_dist",
 ]
 
@@ -307,7 +310,7 @@ def check_column_coverage(warnings: list[str], _failures: list[str]) -> None:
         null_count = df[col].isnull().sum()
         null_pct = null_count / n_rows
         flag = " << HIGH" if null_pct > 0.20 else ""
-        print(f"  {col:25s}  {null_count}/{n_rows} null ({null_pct:.0%}){flag}")
+        print(f"  {col:34s}  {null_count}/{n_rows} null ({null_pct:.0%}){flag}")
 
         if null_pct > 0.20:
             msg = f"'{col}' is {null_pct:.0%} null in last {n_rows} days"
@@ -324,10 +327,12 @@ def check_stationarity(warnings: list[str], _failures: list[str]) -> None:
         "vix",
         "gex_oi_t1",
         "flow_agreement_t1",
-        "dp_total_premium",
+        "dp_total_premium_10ct",
+        # opt_vol_pcr is an end-of-day total that no model reads. It stays on
+        # purpose, as a data-health check of the options-volume feed beside the
+        # previous day's PCR, which is what the morning models read.
         "opt_vol_pcr",
         "prev_day_opt_vol_pcr",
-        "iv_open",
     ]
 
     cols_sql = ", ".join(monitor_cols)
@@ -355,7 +360,7 @@ def check_stationarity(warnings: list[str], _failures: list[str]) -> None:
         recent_vals = df_recent[col].dropna().astype(float)
 
         if len(all_vals) < 10 or len(recent_vals) < 3:
-            print(f"  {col:25s}  insufficient data")
+            print(f"  {col:34s}  insufficient data")
             continue
 
         overall_mean = all_vals.mean()
@@ -363,7 +368,7 @@ def check_stationarity(warnings: list[str], _failures: list[str]) -> None:
         recent_mean = recent_vals.mean()
 
         if overall_std == 0:
-            print(f"  {col:25s}  zero variance (all identical)")
+            print(f"  {col:34s}  zero variance (all identical)")
             continue
 
         z_score = (recent_mean - overall_mean) / overall_std
@@ -379,7 +384,7 @@ def check_stationarity(warnings: list[str], _failures: list[str]) -> None:
             flag = " << REGIME SHIFT"
 
         print(
-            f"  {col:25s}  overall {overall_mean:>8.2f} (SD {overall_std:.2f})"
+            f"  {col:34s}  overall {overall_mean:>8.2f} (SD {overall_std:.2f})"
             f"  recent {recent_mean:>8.2f}  z={z_score:+.1f}{flag}"
         )
 
