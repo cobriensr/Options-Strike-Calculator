@@ -147,12 +147,21 @@ function installCheck(root) {
   }
 }
 
-/** The fixture's CLI, started in `cwd` (the real repo unless told otherwise). */
-function runCli(root, cwd = REPO) {
+/**
+ * The fixture's CLI, started in `cwd` (the real repo unless told otherwise).
+ * `event` is the `npm_lifecycle_event` the CLI sees, unset by default: the
+ * inherited one (`review` inside the gate) must not decide a case.
+ */
+function runCli(root, cwd = REPO, event = undefined) {
   const { status, stdout, stderr } = spawnChild(
     process.execPath,
     [path.join(root, 'scripts', 'check-deps-sync.mjs')],
-    { cwd, env: cleanEnv(), encoding: 'utf8', windowsHide: true },
+    {
+      cwd,
+      env: cleanEnv({ npm_lifecycle_event: event }, ['npm_lifecycle_event']),
+      encoding: 'utf8',
+      windowsHide: true,
+    },
   );
   return { status, stdout, stderr };
 }
@@ -164,10 +173,11 @@ const linesOf = (text) => text.split(/\r?\n/).filter((line) => line !== '');
 const prefixed = (prefix, lines) => lines.map((line) => `${prefix}${line}`);
 
 // The CLI writes to stdout, not stderr. The gate is started from Windows
-// PowerShell 5.1, which turns each stderr line of a native command into an
-// error record: it prefixes `node.exe : ` and wraps the line at about 110
-// characters onto continuation lines that carry no `deps-sync:` prefix, so the
-// review summary would drop them. Stdout passes through unwrapped.
+// PowerShell 5.1, which turns the stderr of a native command into error
+// records: it prefixes the first line with `<command> : ` (`npm : ` under npm)
+// and wraps every line at the console width onto continuation lines that carry
+// no `deps-sync:` prefix, so the review summary would drop them. Stdout passes
+// through unwrapped.
 describe('check-deps-sync CLI', () => {
   it('prints the failing lines on stdout with the prefix, nothing on stderr, and exits 1', () => {
     const root = ownCheckout(LOCK_B, LOCK_A);
@@ -192,13 +202,45 @@ describe('check-deps-sync CLI', () => {
     expect(runCli(root)).toEqual({ status: 0, stdout: '', stderr: '' });
   });
 
-  it('is silent and exits 0 on a warning: the owner has moved on past this worktree', () => {
-    const { wt } = ownerAheadOfWorktree();
-    installCheck(wt);
-    // The case really is a warning, not an `ok`.
-    expect(checkDepsSync(wt).level).toBe('warn');
+  // The owner has moved on past this worktree: a warning, the run goes on. Who
+  // prints it depends on the npm script that started the CLI. `prelint` and
+  // `prereview` start no Vitest run the globalSetup could print it in (lint
+  // stops at ESLint, and the gate's own Vitest keeps quiet), so the CLI prints
+  // it, or a worktree behind the shared install shows only type errors from the
+  // newer packages. The `pretest*` scripts start a Vitest run, which prints it.
+  describe('on a warning: the owner has moved on past this worktree', () => {
+    it.each(['prelint', 'prereview'])(
+      'prints the warning lines on stdout under %s, nothing on stderr, and exits 0',
+      (event) => {
+        const { wt } = ownerAheadOfWorktree();
+        installCheck(wt);
+        const { level, lines } = checkDepsSync(wt);
+        // The case really is a warning, not an `ok`.
+        expect(level).toBe('warn');
 
-    expect(runCli(wt)).toEqual({ status: 0, stdout: '', stderr: '' });
+        const { status, stdout, stderr } = runCli(wt, REPO, event);
+
+        expect(status).toBe(0);
+        expect(stderr).toBe('');
+        expect(linesOf(stdout)).toEqual(prefixed(WARN_PREFIX, lines));
+        expect(stdout).toContain('is ahead of this branch');
+      },
+    );
+
+    it.each(['pretest', 'pretest:run', 'pretest:coverage'])(
+      'is silent under %s: the Vitest globalSetup prints it, once',
+      (event) => {
+        const { wt } = ownerAheadOfWorktree();
+        installCheck(wt);
+        expect(checkDepsSync(wt).level).toBe('warn');
+
+        expect(runCli(wt, REPO, event)).toEqual({
+          status: 0,
+          stdout: '',
+          stderr: '',
+        });
+      },
+    );
   });
 
   it('fails on a half-deleted install with no hidden lockfile, and says the install is incomplete', () => {
@@ -272,12 +314,14 @@ function writeVitestProject(root, { names, coverage = false }) {
 /**
  * The repo's Vitest on a fixture project, as the gate runs it (`run`, plus
  * whatever `args` add). The env drops VITEST* and NODE_OPTIONS, so the nested
- * run does not think it is a worker of this one, and colour. The run's cwd is
- * the repo root, with the project passed by absolute path: a process that
- * outlives spawnSync would otherwise hold the fixture as its cwd, and Windows
- * refuses to delete it.
+ * run does not think it is a worker of this one, and colour. `event` is the
+ * `npm_lifecycle_event` the run sees, unset by default (inside the gate the
+ * inherited one is `review`, which the globalSetup treats as the gate's own
+ * run). The run's cwd is the repo root, with the project passed by absolute
+ * path: a process that outlives spawnSync would otherwise hold the fixture as
+ * its cwd, and Windows refuses to delete it.
  */
-function runVitest(root, args = []) {
+function runVitest(root, args = [], event = undefined) {
   const inherited = Object.keys(process.env).filter((name) =>
     name.toUpperCase().startsWith('VITEST'),
   );
@@ -294,10 +338,10 @@ function runVitest(root, args = []) {
     ],
     {
       cwd: REPO,
-      env: cleanEnv({ NO_COLOR: '1', FORCE_COLOR: undefined }, [
-        ...inherited,
-        'NODE_OPTIONS',
-      ]),
+      env: cleanEnv(
+        { NO_COLOR: '1', FORCE_COLOR: undefined, npm_lifecycle_event: event },
+        [...inherited, 'NODE_OPTIONS', 'npm_lifecycle_event'],
+      ),
       encoding: 'utf8',
       timeout: VITEST_TIMEOUT,
       windowsHide: true,
@@ -329,20 +373,54 @@ describe('the Vitest globalSetup, in a spawned run', () => {
     expect(output).not.toContain('Test Files');
   });
 
-  it('prints the warning once for two projects, and runs their tests', () => {
+  // `pretest:run` leaves the warning to this run, so it prints it under that
+  // event as it does with none (`npx vitest run <file>`).
+  it.each([
+    ['with no npm event (a direct `npx vitest run`)', undefined],
+    ['under `test:run`, whose `pretest:run` stays silent', 'test:run'],
+  ])(
+    'prints the warning once for two projects, and runs their tests, %s',
+    (_label, event) => {
+      const { wt } = ownerAheadOfWorktree();
+      writeVitestProject(wt, { names: ['one', 'two'] });
+      const { lines, level } = checkDepsSync(wt);
+      expect(level).toBe('warn');
+
+      const { status, stdout, stderr, output } = runVitest(wt, [], event);
+
+      expect(status, output).toBe(0);
+      // Once: the whole list, in order, and not a second copy of it.
+      expect(linesOf(stderr).filter((l) => l.startsWith('deps-sync:'))).toEqual(
+        prefixed(WARN_PREFIX, lines),
+      );
+      expect(stdout).toMatch(/Test Files\s+2 passed/);
+    },
+  );
+
+  it("is silent about the warning inside the gate (`npm run review`'s own Vitest), where `prereview` printed it, and runs the tests", () => {
     const { wt } = ownerAheadOfWorktree();
     writeVitestProject(wt, { names: ['one', 'two'] });
-    const { lines, level } = checkDepsSync(wt);
-    expect(level).toBe('warn');
+    expect(checkDepsSync(wt).level).toBe('warn');
 
-    const { status, stdout, stderr, output } = runVitest(wt);
+    // The chain is spawned by gate-runner.mjs from the `review` script, so its
+    // Vitest inherits `review`.
+    const { status, stdout, output } = runVitest(wt, [], 'review');
 
     expect(status, output).toBe(0);
-    // Once: the whole list, in order, and not a second copy of it.
-    expect(linesOf(stderr).filter((l) => l.startsWith('deps-sync:'))).toEqual(
-      prefixed(WARN_PREFIX, lines),
-    );
+    expect(output).not.toContain('deps-sync:');
     expect(stdout).toMatch(/Test Files\s+2 passed/);
+  });
+
+  it('still stops a stale install inside the gate: only the warning is left to `prereview`', () => {
+    const root = ownCheckout(LOCK_B, LOCK_A);
+    writeVitestProject(root, { names: ['one'] });
+
+    const { status, stderr, output } = runVitest(root, [], 'review');
+
+    expect(status, output).toBe(1);
+    expect(linesOf(stderr).filter((l) => l.startsWith(FAIL_PREFIX))).toEqual(
+      prefixed(FAIL_PREFIX, checkDepsSync(root).lines),
+    );
   });
 
   it('prints nothing when the install matches the lock, and runs the tests', () => {

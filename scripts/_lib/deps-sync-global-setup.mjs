@@ -29,6 +29,17 @@ import { checkDepsSync } from './deps-sync.mjs';
 const CHECKED = Symbol.for('deps-sync.checked');
 
 /**
+ * The Vitest run inside `npm run review` prints no warning: the `prereview`
+ * script did, before the chain started (scripts/check-deps-sync.mjs), and a
+ * second copy would land in the middle of the Vitest output. That run's
+ * `npm_lifecycle_event` is `review`: gate-runner.mjs spawns the `review:steps`
+ * chain from the `review` script, with the environment inherited, rather than
+ * through `npm run review:steps`, whose event would be `review:steps`. A
+ * failure is never skipped: only the warning is.
+ */
+const GATE_EVENT = 'review';
+
+/**
  * @param {string} prefix
  * @param {string[]} lines
  * @returns {Promise<void>} resolves once stderr has taken the text
@@ -45,7 +56,9 @@ export default async function setup(project) {
 
   const { level, lines } = checkDepsSync(project.config.root);
   if (level === 'warn') {
-    await printLines('deps-sync: warning: ', lines);
+    if (process.env.npm_lifecycle_event !== GATE_EVENT) {
+      await printLines('deps-sync: warning: ', lines);
+    }
   } else if (level === 'fail') {
     // Flushed before the exit: a pipe may take the text asynchronously.
     await printLines('deps-sync: ', lines);
