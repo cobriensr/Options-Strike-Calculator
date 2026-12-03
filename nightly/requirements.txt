@@ -4,9 +4,9 @@ annotated-types==0.8.0
     # via pydantic
 anyio==4.16.0
     # via httpx
-boto3==1.44.11
+boto3==1.44.12
     # via -r requirements.in
-botocore==1.44.11
+botocore==1.44.18
     # via
     #   boto3
     #   s3transfer
@@ -80,7 +80,7 @@ python-dotenv==1.2.4
     # via pydantic-settings
 s3transfer==0.19.3
     # via boto3
-sentry-sdk==2.76.0
+sentry-sdk==2.77.0
     # via -r requirements.in
 six==1.17.0
     # via python-dateutil
