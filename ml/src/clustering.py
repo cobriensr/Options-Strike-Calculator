@@ -463,14 +463,16 @@ def characterize_clusters(
             if len(fa) > 0:
                 print(f"  Flow Agreement (T1): {fa.mean():.1f} avg")
 
-        # Dark pool profile
-        if "dp_total_premium" in cluster.columns:
-            dp = cluster["dp_total_premium"].dropna().astype(float)
+        # Dark pool profile: the prints made by 10:00 CT. The unsuffixed
+        # `dp_*` columns hold the whole day and would describe a morning
+        # cluster with hindsight.
+        if "dp_total_premium_10ct" in cluster.columns:
+            dp = cluster["dp_total_premium_10ct"].dropna().astype(float)
             if len(dp) > 0:
                 dp_m = dp / 1e6
                 print(f"  Dark Pool Premium: ${dp_m.mean():.1f}M avg")
-        if "dp_support_resistance_ratio" in cluster.columns:
-            sr = cluster["dp_support_resistance_ratio"].dropna().astype(float)
+        if "dp_support_resistance_ratio_10ct" in cluster.columns:
+            sr = cluster["dp_support_resistance_ratio_10ct"].dropna().astype(float)
             if len(sr) > 0:
                 print(f"  DP Support/Resistance: {sr.mean():.2f} avg")
         # Options volume profile: the previous day's PCR, which is what was
@@ -481,15 +483,9 @@ def characterize_clusters(
             if len(pcr) > 0:
                 print(f"  Options PCR (prev day): {pcr.mean():.2f} avg")
 
-        # IV profile
-        if "iv_open" in cluster.columns:
-            iv = cluster["iv_open"].dropna().astype(float)
-            if len(iv) > 0:
-                print(f"  IV Open: {iv.mean():.1f} avg")
-
-        # Charm pattern distribution
-        if "charm_pattern" in cluster.columns:
-            cp = cluster["charm_pattern"].dropna()
+        # Charm pattern distribution, from the ladder as of 10:00 CT
+        if "charm_pattern_10ct" in cluster.columns:
+            cp = cluster["charm_pattern_10ct"].dropna()
             if len(cp) > 0:
                 dist = cp.value_counts()
                 parts = [f"{v}={c}" for v, c in dist.items()]
@@ -898,11 +894,10 @@ def save_plots(X_pca: np.ndarray, labels: np.ndarray, k: int, df: pd.DataFrame) 
         "vix1d_vix_ratio",
         "gex_oi_t1",
         "flow_agreement_t1",
-        "charm_slope",
+        "charm_slope_10ct",
         "agg_net_gamma",
-        "dp_support_resistance_ratio",
+        "dp_support_resistance_ratio_10ct",
         "prev_day_opt_vol_pcr",  # not `opt_vol_pcr`: that is an end-of-day total
-        "iv_open",
     ]
     available = [f for f in summary_features if f in df_c.columns]
 

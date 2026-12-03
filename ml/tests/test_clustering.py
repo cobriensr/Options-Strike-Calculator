@@ -402,7 +402,9 @@ def test_characterize_clusters_prints_profiles(capsys):
             "vix1d_vix_ratio": rng.uniform(0.8, 1.2, n),
             "gex_oi_t1": rng.uniform(-50e9, 50e9, n),
             "flow_agreement_t1": rng.uniform(-1, 1, n),
-            "charm_pattern": rng.choice(["all_negative", "all_positive", "mixed"], n),
+            "charm_pattern_10ct": rng.choice(
+                ["all_negative", "all_positive", "mixed"], n
+            ),
             "day_of_week": [d.weekday() for d in dates],
             "range_category": rng.choice(["narrow", "normal", "wide"], n),
             "recommended_structure": rng.choice(["IC", "PCS", "CCS"], n),

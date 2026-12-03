@@ -12,7 +12,10 @@ cannot move after the open. Three sets of columns must never be a model input:
 
 The tests read the columns each model selects from a frame holding every
 column of the three sets, not a copy of its feature lists, so a new list that
-pulls a forbidden column in fails here whatever name it goes by. Spec:
+pulls a forbidden column in fails here whatever name it goes by. The cluster
+profile and the heatmap in save_plots describe a morning cluster, so they must
+not read a post-cut or retired column either; they read a frame by name, so a
+spy on the frame catches them. Spec:
 docs/superpowers/specs/2026-11-26-ml-morning-features-design.md, "ML constants
 and the guard".
 """
@@ -334,3 +337,106 @@ def test_outcome_columns_cover_what_the_loaders_join_in():
     # day_open is known at the open, so it is the one joined column a model may
     # read.
     assert sorted(joined - OUTCOME_COLUMNS - {"day_open"}) == []
+
+
+# ── The cluster profile and heatmap reads ───────────────────────────────────
+
+
+class _SpyLoc:
+    """Wraps a frame's `.loc`, recording the keys it is indexed with."""
+
+    def __init__(self, loc):
+        self._loc = loc
+
+    def __getitem__(self, key):
+        _ColumnSpy.keys_read.append(key)
+        return self._loc[key]
+
+    def __setitem__(self, key, value):
+        self._loc[key] = value
+
+
+class _ColumnSpy(pd.DataFrame):
+    """A DataFrame that records every key given to `[]`, `.get` and `.loc`.
+
+    `_constructor` returns the subclass, so the spy survives `df.copy()` (both
+    functions under test start with one), a boolean mask and
+    `groupby(...)[columns]`. A plain subclass loses the spy at the copy, and the
+    test would pass on code that reads a forbidden column. All instances append
+    to one class-level list, so a frame the code derives records into it too.
+    """
+
+    keys_read: list[object] = []
+
+    @property
+    def _constructor(self):
+        return _ColumnSpy
+
+    def __getitem__(self, key):
+        _ColumnSpy.keys_read.append(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        _ColumnSpy.keys_read.append(key)
+        return super().get(key, default)
+
+    @property
+    def loc(self):
+        return _SpyLoc(super().loc)
+
+
+def _names_in(key: object) -> list[str]:
+    """The column names in one recorded key.
+
+    A key is a name, a list of names (`df[cols]`, `groupby(...)[cols]`), or a
+    tuple of keys (a `.loc` row and column pair). A read hidden inside a list
+    must be seen, so lists are flattened. A boolean mask or a slice names no
+    column.
+    """
+    if isinstance(key, str):
+        return [key]
+    if isinstance(key, list | tuple | pd.Index):
+        return [name for part in key for name in _names_in(part)]
+    return []
+
+
+def _describe(frame: pd.DataFrame, labels: np.ndarray) -> None:
+    clustering.characterize_clusters(frame, labels, 2, "K-Means")
+
+
+def _plot(frame: pd.DataFrame, labels: np.ndarray) -> None:
+    X_pca = np.random.default_rng(3).standard_normal((len(frame), 2))
+    clustering.save_plots(X_pca, labels, 2, frame)
+
+
+@pytest.mark.parametrize(
+    ("run", "morning_reads"),
+    [
+        (
+            _describe,
+            {
+                "vix",
+                "dp_total_premium_10ct",
+                "dp_support_resistance_ratio_10ct",
+                "charm_pattern_10ct",
+            },
+        ),
+        (_plot, {"vix", "charm_slope_10ct", "dp_support_resistance_ratio_10ct"}),
+    ],
+    ids=["characterize_clusters", "save_plots_heatmap"],
+)
+def test_cluster_reads_touch_no_post_cut_column(
+    run, morning_reads, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(clustering, "ML_ROOT", tmp_path)  # save_plots writes here
+    monkeypatch.setattr(_ColumnSpy, "keys_read", [])
+    frame = _ColumnSpy(_full_frame(12))
+    labels = np.array([0] * 6 + [1] * 6)
+
+    run(frame, labels)
+
+    read = {name for key in _ColumnSpy.keys_read for name in _names_in(key)}
+    assert sorted(read & (POST_CUT_COLUMNS | RETIRED_COLUMNS)) == []
+    # The spy saw the reads it must: the morning twins, and a plain `vix`. A
+    # spy lost at the copy would see none of them and let a forbidden read pass.
+    assert sorted(morning_reads - read) == []
