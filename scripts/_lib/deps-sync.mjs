@@ -392,10 +392,14 @@ export function checkDepsSync(root) {
   } catch (err) {
     // A folder that holdsPackage kept because listing it failed (EPERM, EACCES,
     // EBUSY) can fail here too. The owner is not known, so there is no owner line.
+    // ENOENT is a race (`npm ci` deleted the folder after the listing), not a
+    // permissions problem.
     return fail([
       `${install} can't be read: ${err.message}`,
       `  root:  ${rootReal}`,
-      `Fix: make ${install} readable (its permissions, or a process that holds it open), then run again.`,
+      err.code === 'ENOENT'
+        ? 'Fix: run again (a sync may be replacing it).'
+        : `Fix: make ${install} readable (its permissions, or a process that holds it open), then run again.`,
     ]);
   }
   const owner = path.dirname(installReal);

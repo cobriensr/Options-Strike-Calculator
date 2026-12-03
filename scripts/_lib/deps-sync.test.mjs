@@ -972,7 +972,27 @@ describe('checkDepsSync: a node_modules that cannot be listed', () => {
         `${folder} can't be read: ${code}: realpath '${folder}'`,
       );
       expect(text(result)).toContain(`root:  ${wt}`);
-      expect(result.lines.at(-1)).toMatch(/^Fix: /);
+      expect(result.lines.at(-1)).toMatch(/^Fix: make .* readable/);
     },
   );
+
+  // A race, not a permissions problem: `npm ci` deletes the folder between the
+  // listing that kept it and the resolve that follows.
+  it('tells the reader to run again, not to fix permissions, when the folder is gone by the time it is resolved (ENOENT)', () => {
+    const { wt, folder } = worktreeWithEmptyFolder();
+    listingFails(folder, 'EPERM');
+    resolveFails(folder, 'ENOENT');
+
+    const result = checkDepsSync(wt);
+
+    expect(result.level).toBe('fail');
+    expect(result.lines[0]).toBe(
+      `${folder} can't be read: ENOENT: realpath '${folder}'`,
+    );
+    expect(text(result)).toContain(`root:  ${wt}`);
+    expect(result.lines.at(-1)).toBe(
+      'Fix: run again (a sync may be replacing it).',
+    );
+    expect(text(result)).not.toContain('readable');
+  });
 });
