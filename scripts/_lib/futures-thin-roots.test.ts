@@ -16,7 +16,6 @@ import {
   ctTradingDay,
   inThinWindow,
   isThinDeleteBar,
-  isThinRoot,
 } from './futures-thin-roots.js';
 
 const ms = (iso: string): number => Date.parse(iso);
@@ -40,9 +39,6 @@ describe('ctTradingDay', () => {
 describe('the D1 constants', () => {
   it('names the four roots without a rebuild source', () => {
     expect([...THIN_ROOTS]).toEqual(['RTY', 'CL', 'GC', 'ZN']);
-    expect(isThinRoot('GC')).toBe(true);
-    expect(isThinRoot('ES')).toBe(false);
-    expect(isThinRoot('NQ')).toBe(false);
   });
 
   it('keeps the seven clean days the Phase 1 detector found', () => {
@@ -67,9 +63,8 @@ describe('the D1 constants', () => {
     });
   });
 
-  // Phase 2 deleted the junk bars of all six roots in this window. Both tools
-  // read it from here (the repair tool's Phase 2 plan and the recompute tool's
-  // 5a backup check), so one literal pin stands for both.
+  // Phase 2 deleted the junk bars of all six roots in this window. The repair
+  // tool's Phase 2 plan reads it from here, so one literal pin stands for it.
   it("runs from Friday's close to the Sunday open, end exclusive, and ends where the clean days begin", () => {
     expect(JUNK_WINDOW.startMs).toBe(ms('2026-04-10T21:00:00Z')); // Fri 16:00 CDT
     expect(JUNK_WINDOW.endMs).toBe(ms('2026-04-12T22:00:00Z')); // Sun 17:00 CDT

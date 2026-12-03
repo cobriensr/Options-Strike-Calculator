@@ -3,9 +3,9 @@
  * futures-contract-mix-repair-2026-11-06.md. RTY, CL, GC and ZN have no rebuild
  * source (the archive and the ticks hold ES and NQ only), so their bars in the
  * contract-mix window are deleted, except the seven days the Phase 1 detector
- * found clean. The bar delete (futures-contract-repair.ts, `--thin-roots`) and
- * the snapshot follow-up (futures-derived-recompute.ts, which lifts ruling 9
- * once no such bar is left) read the scope from here.
+ * found clean. The bar delete (futures-contract-repair.ts, `--thin-roots`)
+ * reads the scope from here, and so did the snapshot follow-up (the
+ * derived-data recompute, retired 2026-12-03 and kept in git history).
  */
 
 import { getCTDateStr } from '../../src/utils/timezone.js';
@@ -13,9 +13,6 @@ import { getCTDateStr } from '../../src/utils/timezone.js';
 /** The roots with no rebuild source. */
 export const THIN_ROOTS = ['RTY', 'CL', 'GC', 'ZN'] as const;
 export type ThinRoot = (typeof THIN_ROOTS)[number];
-
-export const isThinRoot = (symbol: string): symbol is ThinRoot =>
-  (THIN_ROOTS as readonly string[]).includes(symbol);
 
 /** The first bad evening: Sunday 2026-04-05 17:00 CDT. Bars before it were never mixed. */
 export const THIN_WINDOW_START_MS = Date.UTC(2026, 3, 5, 22, 0);
@@ -47,7 +44,7 @@ export const CLEAN_TRADING_DAYS: readonly string[] = [
  * 17:00 CDT (b-forensics.md 1.4). Phase 2 deleted the junk bars of all six roots
  * in it, so its backup holds thin-root deletes here too, but only here: a
  * thin-root delete outside it can only be Phase 5a's. The repair tool plans the
- * Phase 2 delete from it and the recompute tool tells the two backups apart by it.
+ * Phase 2 delete from it.
  */
 export const JUNK_WINDOW = {
   startMs: Date.UTC(2026, 3, 10, 21, 0),

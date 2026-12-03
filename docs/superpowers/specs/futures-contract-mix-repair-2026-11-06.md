@@ -1,5 +1,7 @@
 # Futures bars: repair the April–June contract-month mix
 
+Retired 2026-12-03: the derived-data recompute tool (`scripts/_lib/futures-derived-recompute.ts`, CLI `scripts/recompute-futures-derived.ts`) and its tests were removed after every step was applied and verified; restore from git if a future repair needs it: 5d198ec7715affdcc1fd54e9957c4dee6602fcd1 is a commit that still contains it.
+
 ## Goal
 
 Replace the `futures_bars` rows that merged several contract months (2026-04-05 evening to 2026-06-15 09:10 CT) with true front-month bars wherever a source exists. Recompute what was saved from them. The live roll fix (the December ESZ6 → ESH7 roll) moved to `2026-11-06-futures-session-front-month.md`; see Phase 6.

@@ -101,7 +101,6 @@ vi.mock('../../api/_lib/db.js', async (importOriginal) => {
 
 import { neonOverPglite } from '../../api/__tests__/pglite-migrations';
 import { MIGRATIONS } from '../../api/_lib/db-migrations.js';
-import { parseBackup } from './futures-derived-attribution.js';
 import { dayDigest, markerPath, runRepair } from './futures-contract-repair.js';
 
 // ── Schema and seed helpers ─────────────────────────────────────────────────
@@ -1549,7 +1548,7 @@ describe('--thin-roots on real SQL (pglite)', () => {
     expect(errored()).not.toMatch(/manifest/);
   });
 
-  it('backs up every row it deletes before the first write, in the format parseBackup reads', async () => {
+  it('backs up every row it deletes before the first write', async () => {
     let backups: string[] | null = null;
     hooks.beforeWrite = () => {
       backups ??= readdirSync(workDir)
@@ -1590,17 +1589,13 @@ describe('--thin-roots on real SQL (pglite)', () => {
       },
     });
 
-    // 5b passes this file as --backup, so Phase 4's reader must take every line.
-    const parsed = parseBackup(text, 'thin-backup');
-    expect(parsed).toHaveLength(THIN_DELETES);
-    expect(parsed.every((b) => b.op === 'delete')).toBe(true);
-    expect(parsed.filter((b) => b.symbol === 'ZN')).toHaveLength(9);
-    expect(
-      parsed.find(
-        (b) =>
-          b.symbol === 'CL' && b.tsMs === Date.parse('2026-06-15T14:10:00Z'),
-      ),
-    ).toMatchObject({ close: 70, volume: 10 });
+    // Every thin ZN row is in the file, and a row carries its values as stored.
+    expect(entries.filter((e) => e.row.symbol === 'ZN')).toHaveLength(9);
+    const cl = entries.find(
+      (e) => e.row.symbol === 'CL' && e.row.ts === '2026-06-15T14:10:00Z',
+    );
+    expect(Number(cl?.row.close)).toBe(70);
+    expect(Number(cl?.row.volume)).toBe(10);
   });
 
   it('refuses, before any write, when --expect-deletes is not the fresh plan', async () => {
@@ -1667,7 +1662,7 @@ describe('--thin-roots on real SQL (pglite)', () => {
       expect(existsSync(markerPath(workDir, day)), day).toBe(true);
     }
     // One backup file across both runs, every deleted row exactly once, so the
-    // file 5b takes as --backup is always complete.
+    // file is always complete.
     expect(readdirSync(workDir).filter((f) => f.startsWith('backup-'))).toEqual(
       ['backup-thin-roots.jsonl'],
     );
@@ -1678,7 +1673,6 @@ describe('--thin-roots on real SQL (pglite)', () => {
       (l) => (JSON.parse(l) as { row: { id: string } }).row.id,
     );
     expect(new Set(ids).size).toBe(THIN_DELETES);
-    expect(parseBackup(text, 'thin-backup')).toHaveLength(THIN_DELETES);
     // The first run wrote all of it before its first write; the resume added nothing.
     expect(logged()).toContain(
       `(+${THIN_DELETES} rows, ${THIN_DELETES} in the file)`,
@@ -1707,7 +1701,6 @@ describe('--thin-roots on real SQL (pglite)', () => {
     const lines = text.split('\n').filter((l) => l !== '');
     expect(lines).toHaveLength(THIN_DELETES + 1);
     expect(text.startsWith(first)).toBe(true); // appended; nothing rewritten
-    expect(parseBackup(text, 'thin-backup')).toHaveLength(THIN_DELETES + 1);
     expect(logged()).toContain(`(+1 rows, ${THIN_DELETES + 1} in the file)`);
   });
 
@@ -2070,7 +2063,6 @@ describe('--thin-roots on real SQL (pglite)', () => {
       expect(text.split('\n').filter((l) => l !== '')).toHaveLength(
         THIN_DELETES,
       );
-      expect(parseBackup(text, 'thin-backup')).toHaveLength(THIN_DELETES);
       expect((await table(pg)).has('CL 2026-04-06T15:00:00Z')).toBe(false);
     });
 

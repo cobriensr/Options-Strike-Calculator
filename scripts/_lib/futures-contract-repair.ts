@@ -1525,7 +1525,7 @@ function writeBackup(workDir: string, days: DayPlan[]): string {
 /**
  * The one backup a `--thin-roots` apply keeps across runs. A run that stops
  * (a failed day, the open) is finished by another, so a file per run would
- * split the deleted rows between files and 5b takes a single `--backup`.
+ * split the deleted rows between files.
  */
 export const THIN_BACKUP_FILE = 'backup-thin-roots.jsonl';
 
@@ -1998,7 +1998,7 @@ async function runThinRoots(opts: RepairOptions): Promise<number> {
       `Refusing to --apply: the fresh plan has ${plan.deletes.length} deletes, ` +
         `but --expect-deletes ${opts.expectDeletes ?? 'missing'} was given. ` +
         'Nothing was written. Review a fresh dry run (after a partial --apply it reports only the days left) and pass its total. ' +
-        `The backup for 5b is the one file ${join(opts.workDir, THIN_BACKUP_FILE)}, kept across runs.`,
+        `The backup is the one file ${join(opts.workDir, THIN_BACKUP_FILE)}, kept across runs.`,
     );
   }
   const planned = days.map((day) => ({
@@ -2145,7 +2145,7 @@ async function applyPlanned(
   if (stoppedAtOpen(0)) return 2;
 
   // Phase 2 writes a backup per run; `--thin-roots` keeps one cumulative file
-  // that 5b takes as --backup, so a resumed apply never splits the deleted rows.
+  // so a resumed apply never splits the deleted rows.
   let backup: string;
   if (opts.thinRoots) {
     const kept = appendThinBackup(opts.workDir, pendingDays);
@@ -2176,7 +2176,7 @@ async function applyPlanned(
       `${JSON.stringify({ ...stamp, appliedAt: new Date().toISOString() })}\n`,
     );
   }
-  if (opts.thinRoots) console.log(`done. Backup for 5b --backup: ${backup}`);
+  if (opts.thinRoots) console.log(`done. Backup: ${backup}`);
   return 0;
 }
 

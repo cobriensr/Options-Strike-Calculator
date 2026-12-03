@@ -74,7 +74,7 @@ export const FUTURES_SYMBOLS = ['ES', 'NQ', 'ZN', 'RTY', 'CL', 'GC'] as const;
  * no snapshot for that symbol — the pre-close price is not the price
  * "at" a moment when nothing trades.
  */
-export const MAX_BAR_AGE_MS = 15 * 60 * 1000;
+const MAX_BAR_AGE_MS = 15 * 60 * 1000;
 
 /**
  * A 1-minute bar stamped `ts` covers [ts, ts + 1 min), so it has closed, and
@@ -82,10 +82,10 @@ export const MAX_BAR_AGE_MS = 15 * 60 * 1000;
  * `ts <= at - 60 s` admits the bar of the previous minute and never the bar
  * of the minute `at` falls in.
  */
-export const BAR_CLOSE_LAG_MS = 60 * 1000;
+const BAR_CLOSE_LAG_MS = 60 * 1000;
 
 /** The volume baseline reaches back this far from `at`. */
-export const VOLUME_WINDOW_MS = 20 * 24 * 60 * 60 * 1000;
+const VOLUME_WINDOW_MS = 20 * 24 * 60 * 60 * 1000;
 
 export type FuturesSymbol = (typeof FUTURES_SYMBOLS)[number];
 
@@ -215,9 +215,8 @@ export async function computeSnapshot(
   // 1H change: bar at or before (at - 60m), and no more than
   // MAX_BAR_AGE_MS before it — otherwise, after a feed gap, the
   // "hour-ago" bar would be from before the outage. Deliberately not shifted
-  // by BAR_CLOSE_LAG_MS: it is the bound the cron has always used and the
-  // Phase 4 recompute reproduces stored rows with it, so the 1h change spans
-  // about 59 minutes.
+  // by BAR_CLOSE_LAG_MS: it is the bound the cron has always used, so the 1h
+  // change spans about 59 minutes.
   const oneHourAgoMs = atMs - 60 * 60 * 1000;
   const hourAgoRows = await sql`
     SELECT close, ts FROM futures_bars

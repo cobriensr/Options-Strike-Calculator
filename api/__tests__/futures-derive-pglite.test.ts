@@ -164,4 +164,15 @@ describe('computeSnapshot on real SQL (pglite): closed bars only', () => {
 
     expect(result).toEqual({ kind: 'missing' });
   });
+
+  it('averages the daily volume over the 20 days before `at`: a bar 30 s outside the window is left out, one 30 s inside is kept', async () => {
+    // at - 20 days is 2026-03-25T14:31:30Z, and both bars fall on that date.
+    await bar('2026-03-25T14:31:00Z', 6900, 5000);
+    await bar('2026-03-25T14:32:00Z', 6900, 200);
+
+    const snap = await snapshotAt('2026-04-14T14:31:30.000Z');
+
+    // Daily sums: 03-25 is 200, 04-13 is 1000, today is 300.
+    expect(snap.volumeRatio).toBeCloseTo(300 / 500, 10);
+  });
 });

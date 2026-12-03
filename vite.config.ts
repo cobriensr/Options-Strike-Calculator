@@ -200,9 +200,9 @@ export default defineConfig({
     // fixture world), and a loaded machine stretches that. Measured
     // 2026-11-13, one full `vitest run --coverage` with other sessions holding
     // the CPU at 65-100%: 2373 hooks in the 62 PGlite files, p99 2.2 s,
-    // slowest 8.4 s (futures-derived-recompute beforeEach), then 5.4 s
-    // (wave2-backfill beforeAll). The same day a review failed with "Hook
-    // timed out in 10000ms" in futures-derived-thin-roots, whose beforeAll
+    // slowest 8.4 s (the futures recompute suite's beforeEach, since retired),
+    // then 5.4 s (wave2-backfill beforeAll). The same day a review failed with
+    // "Hook timed out in 10000ms" in a futures thin-roots suite, whose beforeAll
     // already passes 120 s, so a hook with no timeout of its own was the one
     // that ran over. 60 s is about 7x the slowest measured hook and equals
     // the shortest explicit PGlite beforeAll timeout. An explicit timeout

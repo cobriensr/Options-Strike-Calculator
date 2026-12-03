@@ -27,8 +27,7 @@
  * command. Its backup is one file across every run, backup-thin-roots.jsonl in the
  * work dir: each --apply adds the pending rows whose id it does not hold yet before
  * its first write, and refuses if an id is there with other values. It is in this
- * tool's format, and recompute-futures-derived.ts reads it as its --backup (Phase 5b).
- * Pass that one file, never a copy of part of it.
+ * tool's format. Keep that one file whole, never a copy of part of it.
  *
  * An --apply leaves the dry run's report.txt and delete-list.csv alone (they are
  * what the owner approved) and writes apply-<time>-report.txt and

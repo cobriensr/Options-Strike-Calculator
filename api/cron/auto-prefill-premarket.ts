@@ -92,8 +92,7 @@ export interface Globex {
 
 /**
  * Globex H/L/C/VWAP of the overnight ES bars for `tradeDate`, or null when the
- * window holds no bars. The cron and scripts/recompute-futures-derived.ts both
- * read the window through this, so the stored numbers cannot drift apart.
+ * window holds no bars.
  */
 export async function queryGlobex(
   sql: ReturnType<typeof getDb>,
