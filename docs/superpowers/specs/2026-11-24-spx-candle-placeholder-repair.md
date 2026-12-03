@@ -339,6 +339,51 @@ Phases 2, 2a and 3 don't depend on Phase 1. Phase 3b depends on 2c, 2d, 2e and 2
 7. **Include the summer backfill (07-22 → 09-04) in the refit** (owner, 2026-11-26). It gets the same fit, gates and checks. The summer's derived values, 99 lottery fires and 07-22's features, embedding and gamma fire, are corrected with the rest.
 8. **Fix the day context of the 262 gamma fires after each hole in place** (owner, 2026-11-26): a new `--context-only` flag on the gamma backfill script (decision 7), run in Phase 4 after the refit (decision 8).
 
+## As built (2026-11-25 → 11-28)
+
+- **Runbook A (11-25/26):** the close-ratio repair of every list; the residual placeholder SQL returns 0 rows.
+- **Runbook A2 (11-27/28), the refit:**
+  - SPX: all 79 days. That is the 32 repair days, the 14 gap days and the 33 summer days. Every fitted ratio is within 1e-6 of the 11-26 tuning; the summer days are within 5.3e-6 of prior × k. The tape `--fitted` check passes on all 79, with median |d| ≤ 0.43.
+  - NDX: 29 + 18 + 14 + 32 days, fitted to same-day NDXP parity. 07-29 keeps the 11-06 rows (scatter 6.66), as planned.
+  - `--check` passes on every refit date.
+  - Against Schwab's real 1-minute bars (available back to 10-12), the SPX refit gap days have median 0.00, |d| ~0.2 and p95 ≤ 1.0. The NDX parity fit leaves a level bias of up to ~4 pt on a day (10-14: +4.1).
+- **Runbook B (11-28):** 2,097 Periscope lottery fires corrected (1,998 gap-day and 99 summer). 613 no longer pass their filter and are kept (owner decision 2). `no_bar` and `stale_bar` are both 0.
+- **Push (11-28, about 09:09 CT):** the branch landed as a fast-forward at `842096357`. Vercel was Ready at 09:28 CT. No Railway service redeployed.
+- **Runbook C (11-28), each step after a backup in the main checkout's `docs/tmp/spx-candle-repair/rebuild/`:**
+  - **Features:** `build-features?date=` ran for all 29 dates. Every answer was `success`, with empty `dpKept` and `dpReadFailed`.
+    - The no-pick dates were exactly the 10 expected ones. Their Sentry warnings form one issue, resolved with a note.
+    - The dark-pool values are hand-checked on 03-26: they equal the current prints and repaired candles exactly. The old 03-26 total, 16.97 B, came from a larger print set; today's prints sum to 7.20 B, in line with the days around it.
+    - 09-21's old total was short of today's prints (2.41 B against 5.67 B) because of the hole. The 13 gap days had NULL dp values.
+  - **Gamma:**
+    - 193 fires from 02-26 → 04-17, detected 05-23 on placeholder bars 12–26 pt low, were replaced by 181 re-detected fires. The owner saw the counts first. The control week 04-13 → 04-17, whose candles were not repaired, came out identical.
+    - The returns of 09-21 (12 fires) and 07-22 (1 fire) were refilled. 09-21's `ret_eod` rose 20.04 pt on every fire, because the old close was the last bar before the hole.
+    - The day context of 262 fires after the holes was recomputed, matching every expectation in the plan.
+  - **Regime:** 09-21 kept its gate and GEX, and its `oc%` went from 0.68 to 0.94 on the real close. A new row was added for 07-22 (gate `big_move`).
+  - **Embeddings:** all 47 rows are present with day OHLC equal to their bars. That includes 32 new summer rows, and 07-22 rebuilt from 390 bars (its old summary stopped at the stale bars).
+
+## Follow-ups
+
+1. **The lottery-spot lookup reads up to one minute ahead on history** (owner: make sure this is fixed).
+   - UW stamps 1-minute bars by their start time. So `timestamp <= fire_time` picks the bar that is still forming at the fire, and its close comes up to 60 s later.
+   - Live is unaffected: the cron writes only closed bars, about 50 s late.
+   - The 2,097 spots Runbook B wrote carry this, about 1–2 SPX pt on the strike distance.
+   - **The ratio-cleanup spec must:**
+     - switch history price-at-time lookups to closed bars (`timestamp + 1 min <= t`): the lottery-spot repair, the finder's backfill re-detection (`detect*AllForDate`) and readers like them;
+     - then re-run the lottery-spot correction, using its undo and re-run.
+2. **The ratio-cleanup spec** (owner, 2026-11-27: write it now; history approach B; keep the records that were decided live).
+   - **The live problem.** The live cron's per-run Schwab ratio is wrong at the close bar every session, and sometimes mid-session (on 11-02 the `$NDX` quote froze for 39 minutes).
+   - **The history problem.** The live bars from before 10-26 are frozen partials.
+   - **What's on hand.** Schwab's real 1-minute `$SPX`/`$NDX` bars from 10-12 → 11-27 are saved in the main checkout's `docs/tmp/spx-candle-repair/schwab-1m/`. The measurements are in `docs/tmp/spx-candle-repair/tuning/wick-and-ratio-2026-11-27.txt`.
+   - **Still open with the owner:** Schwab's bars as the record, mapped bars, or the live cron on Schwab's bars.
+   - The spec lists, per day it changes, which of Runbook C's derived rows to redo.
+3. **Before the refit tool is reused:**
+   - `readSpots` refuses a zero, negative or NaN price;
+   - split `scripts/_lib/index-candle-repair.mjs` (1,901 lines) into repair, refit and shared backup/manifest.
+4. **`capture-regime-0dte`.** It writes NULL outcomes, reporting success, when its day-OHLC read fails. The backfill now uses the throwing reader; the cron needs the same treatment (R4).
+5. **`archive-gexbot`'s date check** goes into `api/_lib/cron-target-date.ts`. Keep its second message, or update its pinned test. `rollup-ws-gex-strike-expiry` accepts today on purpose and stays.
+6. **A `scripts/_lib/gate-runner.test.mjs` flake.** The hold-cap test named `conhost.exe` instead of the marker under load.
+7. **Migration #214's `dp_*_10ct` columns.** The morning-features plan decides whether a complete-day dark-pool rebuild overwrites them (`DP_COLUMNS`), and adds #214 to `build-features-upsert-pglite`'s migration list.
+
 ## Review history
 
 - Three spec-reviewer passes, each "revise". All author findings are settled in this doc. The last pass's owner-marked items became decisions 1–4.

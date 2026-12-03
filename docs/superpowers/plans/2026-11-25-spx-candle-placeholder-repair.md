@@ -674,6 +674,7 @@ export const LOTTERY_SPOT_SCOPE; // { dates: string[], partials: [{ date, after 
 6. Tasks 7–11. *As built:* done 2026-11-27/28 (Tasks 7–11 run while A2's summer step waited on the Schwab window).
 7. Push (needs the owner's OK; api/ + scripts/, and Task 3's `src/components/PeriscopeLottery/` change).
 8. Runbook C, after 15:00 CT.
+   - *As built (2026-11-28):* pushed as `842096357` (Ready 09:28 CT), and Runbook C was done the same day: steps 0–4 all passed. Results and follow-ups are in the spec's "As built" and "Follow-ups" sections.
 
 **Which steps have no dry run:** `build-features?date=`, `embed-yesterday?date=` and `fetch-day-ohlc?date=`. For those, the Task 11 backup taken just before is the safety net.
 
@@ -726,10 +727,10 @@ export const LOTTERY_SPOT_SCOPE; // { dates: string[], partials: [{ date, after 
 
 **Runbook C: the rebuilds,** after the push and after 15:00 CT. Each step comes after a Task 11 backup.
 - Run the scripts from the worktree with `--env-file=F:/dev/strike-calculator/.env.local` (the TS ones as `node --import tsx --env-file=… scripts/<name>.ts`). Pass `--backup-file` the absolute path the `--backup` run prints; the backups live in the main checkout's `docs/tmp/spx-candle-repair/rebuild/`.
-- A backup covers at most 62 dates and never today or later. A `--delete-gamma-fires` or `--null-gamma-returns` needs a backup whose dates cover its whole window.
-- For the `?date=` crons, check every response's `status`: a weekend or holiday date answers HTTP 200 with `status: 'skipped'`. Check the date list locally before the loop, because a malformed date answers 500 and turns the production monitor red until its next run.
+- A backup covers at most 62 dates and never today or later. A `--delete-gamma-fires` or `--null-gamma-returns` needs a backup of exactly its window: the live fires in the window must equal the backup's rows, so a backup that also holds fires outside the window is refused.
+- For the `?date=` crons, check every response's `status`: on `embed-yesterday` and `fetch-day-ohlc` a weekend or holiday date answers HTTP 200 with `status: 'skipped'`. Check the date list locally before the loop. A malformed date answers 500 on those two and turns the production monitor red until its next run. `build-features` answers 400 before its wrapper, with no monitor effect, and does not skip weekends.
 - The ratio-cleanup spec that follows this repair (owner decision 2026-11-27) will list the days whose candles it changes; those days' steps below get redone then.
-0. **Before any Vercel call.** Confirm that the production deployment for the pushed SHA is Ready (its commit is the pushed one, and it is the deployment the production domain serves). The three `?date=` crons run the deployed code: a call that lands on the previous deployment rebuilds with the old logic (no `dpKept` and `dpReadFailed` in its answer, the old pick rule), writes the rows anyway, and answers `status: 'success'`.
+0. **Before any Vercel call.** Confirm that the production deployment for the pushed SHA is Ready (for example the Vercel `list_deployments` filtered by `sha`, which gives `state: READY` and the production aliases, or `gh api repos/<owner>/<repo>/commits/<sha>/status` with the `Vercel` context `success`) (its commit is the pushed one, and it is the deployment the production domain serves). The three `?date=` crons run the deployed code: a call that lands on the previous deployment rebuilds with the old logic (no `dpKept` and `dpReadFailed` in its answer, the old pick rule), writes the rows anyway, and answers `status: 'success'`.
 1. **Features.**
    - Read-only pre-check: every one of the 29 dates (03-23 → 04-10, 09-21, the 13 gap days, and 07-22) has `cashSessionMinutes` SPX `r` bars, the same number of SPY ETF bars, SPY prints (`dark_pool_prints`, symbol SPY, from 08:30 CT = 09:30 ET to the close, which is the window `dpDayComplete` counts: prints outside it do not make the day complete), and an open (`outcomes.day_open`, when no trusted snapshot row has one). A date that fails goes to the owner before the rebuild. 07-22 has no `outcomes` row; its open comes from its trusted snapshot rows (`spx_open` 7,497.47 on all 25 rows between 09:00 and 11:00 CT, checked 2026-11-26).
    - Back up `training_features` and `day_labels` for the 29 dates.
