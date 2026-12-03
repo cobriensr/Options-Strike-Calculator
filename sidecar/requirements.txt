@@ -59,7 +59,7 @@ scipy==1.18.1
     #   scikit-learn
     #   shap
     #   xgboost
-sentry-sdk==2.76.0
+sentry-sdk==2.77.0
     # via -r requirements.in
 shap==0.54.1
     # via -r requirements.in
