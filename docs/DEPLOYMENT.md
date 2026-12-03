@@ -186,7 +186,7 @@ make -C ml test-cov   # same, failing under 70% coverage
 | `npm test`                                               | Vitest watch mode                                                                                            |
 | `npm run test:ui`                                        | Vitest UI                                                                                                    |
 | `npm run test:run`                                       | Single test run                                                                                              |
-| `npm run test:coverage`                                  | v8 coverage report                                                                                           |
+| `npm run test:coverage`                                  | v8 coverage report in `coverage-manual/`, no queue; written even if a test fails (numbers then read low)     |
 | `npm run type-check`                                     | tsc for src, api and scripts                                                                                 |
 | `npm run lint`                                           | Type-check + ESLint                                                                                          |
 | `npm run review`                                         | Type-check + ESLint + Prettier (write) + vite build + build-output check + Vitest coverage + coverage floors |
@@ -200,6 +200,8 @@ make -C ml test-cov   # same, failing under 70% coverage
 | `npm run db:up` / `db:down` / `db:reset`                 | Local Postgres via `docker-compose.dev.yml`                                                                  |
 
 Coverage floors: global 90/80/90/90 (statements/branches/functions/lines); per folder, branches and lines for `api/cron`, `api/_lib`, the other `api/` endpoints, `src/components`, `src/hooks` and `src/utils` (`vite.config.ts`); per file, 50% branches / 50% functions / 60% lines (`scripts/_lib/coverage-floor.mjs`).
+
+`npm run test:coverage` runs whenever it is started and writes `coverage-manual/` (not `coverage/`, which `npm run review` owns). After a failed test it still writes its report: the numbers can read low, and the threshold lines it prints may name misses the failed tests caused.
 
 ### ML Pipeline
 

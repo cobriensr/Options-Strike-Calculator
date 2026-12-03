@@ -21,6 +21,8 @@ Thumbs.db
 
 # Testing
 coverage/
+# `npm run test:coverage` writes here, so it never touches the gate's coverage/
+coverage-manual/
 
 # Python service artifacts (sidecar/, uw-stream/, ml/)
 .venv/

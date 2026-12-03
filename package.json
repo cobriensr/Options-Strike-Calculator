@@ -16,7 +16,7 @@
     "test": "vitest",
     "test:ui": "vitest --ui",
     "test:run": "vitest run",
-    "test:coverage": "vitest run --coverage",
+    "test:coverage": "vitest run --coverage --coverage.reportOnFailure --coverage.reportsDirectory=coverage-manual",
     "test:e2e": "npx playwright test",
     "test:e2e:ui": "npx playwright test --ui",
     "type-check": "tsc --noEmit && tsc --noEmit -p tsconfig.api.json && tsc --noEmit -p tsconfig.scripts.json",
