@@ -11,7 +11,8 @@
  * failed stage is followed by its first few error lines, and the seal line
  * ends the output when the log has one. An `install check` line comes first
  * when the gate stopped at the `prereview` script (node_modules out of step
- * with package-lock.json), with its `deps-sync:` lines under it. A `gate lock`
+ * with package-lock.json, or the check crashed), with every `deps-sync:` line
+ * under it, uncut. A `gate lock`
  * line comes next when the log has output from the machine-wide gate lock (a
  * wait for it, or a failure of `run` before the chain), and a hold-cap kill
  * fails the stage the log was in.

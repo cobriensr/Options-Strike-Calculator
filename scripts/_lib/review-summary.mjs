@@ -12,9 +12,15 @@
  *
  * Before either, npm's `prereview` script checks node_modules against
  * package-lock.json (scripts/check-deps-sync.mjs). When it fails, the gate
- * stops there and the log holds only its `deps-sync: ` lines. They are shown
- * as an `install check` line ahead of everything else, and only for a log that
- * has such lines; a `deps-sync: warning: ` line fails nothing.
+ * stops there and the log holds only its `deps-sync: ` lines (the check writes
+ * them to stdout, so Windows PowerShell 5.1 does not wrap them). They are shown
+ * all, uncut, as an `install check` line ahead of everything else: the check
+ * bounds its own output, and its last lines carry the commands that fix the
+ * install. The zone is the part of the log before the type-check banner; a
+ * `deps-sync: warning: ` line fails nothing. A check that crashes prints a
+ * stack and no `deps-sync: ` line, so the `prereview` banner is the marker: a
+ * log that reaches it and then ends, with no review banner and no gate or chain
+ * output after it, fails the same line, as a log that ends inside a stage does.
  *
  * Before the chain starts, `npm run review` takes the machine-wide gate lock
  * (scripts/review-gate.mjs `run`) and may wait for it. What it prints then,
@@ -59,6 +65,7 @@ const ZONE = Object.freeze(
 // purpose; they are never gate output.
 const PINO = /^\{"level":/;
 
+const PREREVIEW_BANNER = /^> \S+ prereview$/;
 const REVIEW_BANNER = /^> \S+ review$/;
 const TYPECHECK_BANNER = /^> \S+ type-check$/;
 const TSC_ERROR = /\berror TS\d+:/;
@@ -199,6 +206,7 @@ function emptyScan() {
     gateWaiting: [],
     gateFailure: '',
     installCheck: [],
+    installCheckStarted: false,
     /** @type {{ id: string, line: string } | null} */
     holdCap: null,
   };
@@ -335,6 +343,10 @@ function scanLine(scan, line, state, root) {
     return;
   }
   if (state.zone < ZONE['type-check']) {
+    if (PREREVIEW_BANNER.test(line)) {
+      scan.installCheckStarted = true;
+      return;
+    }
     if (INSTALL_CHECK_FAILED.test(line)) {
       scan.installCheck.push(withoutShellPrefix(line));
       return;
@@ -451,17 +463,31 @@ function capped(list) {
 
 /**
  * The `install check` line: null unless the log holds a failure of the
- * `prereview` script, whose first lines are the details.
+ * `prereview` script. Its details are every `deps-sync:` line, not clipped or
+ * capped, as `settleGate` leaves `run`'s failure: the check bounds its own
+ * output (about 19 lines), and the lines that say how to fix the install are
+ * the last ones and the longest.
  *
+ * With no such line, the log still fails here when it reached the check's
+ * banner and ended there (`endedHere`: nothing of the review run came after
+ * it): the check crashed, or the run was killed in it.
+ *
+ * @param {boolean} endedHere no review banner, gate lock output or stage
+ *   output in the log
  * @returns {{ status: 'fail', details: string[], note: string } | null}
  */
-function settleInstallCheck(scan) {
-  if (scan.installCheck.length === 0) return null;
-  return {
-    status: 'fail',
-    details: capped(scan.installCheck.map(clip)),
-    note: '',
-  };
+function settleInstallCheck(scan, endedHere) {
+  if (scan.installCheck.length > 0) {
+    return { status: 'fail', details: scan.installCheck, note: '' };
+  }
+  if (scan.installCheckStarted && endedHere) {
+    return {
+      status: 'fail',
+      details: ['no result: the log ends in the install check'],
+      note: '',
+    };
+  }
+  return null;
 }
 
 /** The detail lines for a stage that failed on evidence. */
@@ -536,7 +562,6 @@ export function parseReviewLog(text, { root } = {}) {
   const chainStarted =
     state.zone >= ZONE['type-check'] || scan.clearFailed !== '';
   const gate = settleGate(scan, chainStarted);
-  const installCheck = settleInstallCheck(scan);
   // The review banner alone makes type-check "seen". A log that ends in the
   // gate zone never started the chain, so type-check was not reached.
   if (gate !== null && !chainStarted) scan.evidence['type-check'].seen = false;
@@ -546,6 +571,7 @@ export function parseReviewLog(text, { root } = {}) {
     const { seen, failed, passed } = scan.evidence[id];
     if (seen || failed || passed) reached = index;
   }
+  const installCheck = settleInstallCheck(scan, reached < 0 && gate === null);
 
   const stages = STAGES.map(({ id, label }, index) => {
     const { failed, passed } = scan.evidence[id];

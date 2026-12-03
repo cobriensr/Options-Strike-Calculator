@@ -1,0 +1,13 @@
+
+> 0dte-strike-calculator@1.0.0 prereview
+> node scripts/check-deps-sync.mjs
+
+deps-sync: This branch changes dependencies: its package-lock.json differs from the shared node_modules in F:\dev\strike-calculator, and F:\dev\strike-calculator is not behind origin/main.
+deps-sync:   root:  F:\dev\strike-calculator\.worktrees\feature
+deps-sync:   owner: F:\dev\strike-calculator
+deps-sync:   @anthropic-ai/sdk: installed 0.102.0, package-lock.json wants 1.12.3
+deps-sync:   zod: installed 4.1.0, package-lock.json wants 4.2.0
+deps-sync:   left-pad: not installed, package-lock.json wants 1.3.0
+deps-sync: Fix: give this worktree its own install.
+deps-sync: Remove the link first, without touching the shared folder: `unlink node_modules` in Git Bash, or [System.IO.Directory]::Delete('F:\dev\strike-calculator\.worktrees\feature\node_modules', $false) in PowerShell. Never `rm -r` or `rmdir`.
+deps-sync: Then run `npm ci` in F:\dev\strike-calculator\.worktrees\feature.

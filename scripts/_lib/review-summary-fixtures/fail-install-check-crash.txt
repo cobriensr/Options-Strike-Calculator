@@ -1,0 +1,15 @@
+
+> 0dte-strike-calculator@1.0.0 prereview
+> node scripts/check-deps-sync.mjs
+
+file:///F:/dev/strike-calculator/scripts/_lib/deps-sync.mjs:293
+    if (!(err instanceof GitError)) throw err;
+                                    ^
+
+TypeError: Cannot read properties of undefined (reading 'status')
+    at whichSideIsNewer (file:///F:/dev/strike-calculator/scripts/_lib/deps-sync.mjs:310:27)
+    at checkSharedInstall (file:///F:/dev/strike-calculator/scripts/_lib/deps-sync.mjs:288:12)
+    at checkDepsSync (file:///F:/dev/strike-calculator/scripts/_lib/deps-sync.mjs:420:10)
+    at file:///F:/dev/strike-calculator/scripts/check-deps-sync.mjs:25:30
+
+Node.js v24.11.0

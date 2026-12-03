@@ -849,7 +849,8 @@ describe('a gate that stopped at the install check (the `prereview` script)', ()
   // `prereview` runs `node scripts/check-deps-sync.mjs` before the gate takes
   // its lock or starts the chain. On a stale or half-deleted install it prints
   // `deps-sync: <line>` lines and npm stops: no gate lock line, no type-check
-  // banner. A `deps-sync: warning:` line is not a failure.
+  // banner. A `deps-sync: warning:` line is not a failure. The check writes to
+  // stdout (PowerShell 5.1 would wrap stderr), so its lines come through whole.
   const log = fixture('fail-install-check.txt');
   const DEPS_LINES = log.split('\n').filter((l) => l.startsWith('deps-sync: '));
   const TYPECHECK_BANNER = '> 0dte-strike-calculator@1.0.0 type-check';
@@ -878,22 +879,31 @@ describe('a gate that stopped at the install check (the `prereview` script)', ()
     );
   });
 
-  it('caps the detail at five lines and counts the rest', () => {
-    const more = Array.from(
-      { length: 4 },
-      (_, i) =>
-        `deps-sync:   p${i}: installed 1.0.0, package-lock.json wants 2.0.0`,
-    );
-    const long = insertBefore(log, 'deps-sync: Fix:', ...more);
+  it('shows every deps-sync line, uncut: the commands that fix it are in the last lines, and the check bounds its own output', () => {
+    // The "branch changes dependencies" message: three stale packages, and a
+    // remove-link line longer than the 200 characters other stages are cut at.
+    const branch = fixture('fail-install-check-branch.txt');
+    const all = branch.split('\n').filter((l) => l.startsWith('deps-sync: '));
+    expect(all.length).toBeGreaterThan(5);
+    expect(all.some((l) => l.length > 200)).toBe(true);
 
-    const { lines } = summarizeReviewLog(long);
-    expect(lines.slice(0, 7)).toEqual([
+    const parsed = parseReviewLog(branch);
+    expect(parsed.installCheck.status).toBe('fail');
+    expect(parsed.installCheck.details).toEqual(all);
+    expect(parsed.installCheck.details.at(-1)).toMatch(
+      /^deps-sync: Then run `npm ci` in /,
+    );
+    expect(parsed.installCheck.details.join('\n')).toContain(
+      '$false) in PowerShell. Never `rm -r` or `rmdir`.',
+    );
+
+    const { lines } = summarizeReviewLog(branch);
+    expect(lines.filter((l) => /^\s*\.\.\. and /.test(l))).toEqual([]);
+    expect(lines.slice(0, 1 + all.length)).toEqual([
       'install check       fail',
-      ...DEPS_LINES.slice(0, 4).map((l) => `  ${l}`),
-      `  ${more[0]}`,
-      '  ... and 4 more',
+      ...all.map((l) => `  ${l}`),
     ]);
-    expect(lines).toHaveLength(7 + STAGES.length);
+    expect(lines).toHaveLength(1 + all.length + STAGES.length);
   });
 
   it('is not fooled by a warning line, which is no failure', () => {
@@ -942,6 +952,53 @@ describe('a gate that stopped at the install check (the `prereview` script)', ()
     expect(statusesOf(both)).toEqual(expectedStatuses(8, false));
     expect(summarizeReviewLog(both).lines[0]).toBe('install check       fail');
     expect(summarizeReviewLog(both).ok).toBe(false);
+  });
+
+  describe('a check that crashed: the prereview banner and a stack, no deps-sync line', () => {
+    // deps-sync.mjs rethrows an error that is a bug rather than a failure of
+    // git, and Node prints a stack. Without a marker the log holds nothing the
+    // summary knows, and the answer would be "no `npm run review` output
+    // found", which looks like a wrong file.
+    const crash = fixture('fail-install-check-crash.txt');
+    const PREREVIEW_BANNER = '> 0dte-strike-calculator@1.0.0 prereview';
+    const CRASH_DETAIL = 'no result: the log ends in the install check';
+
+    it('fails an `install check` line that says the log ends there, and reaches no stage', () => {
+      const summary = summarizeReviewLog(crash);
+
+      expect(summary.recognised).toBe(true);
+      expect(summary.ok).toBe(false);
+      expect(statusesOf(crash)).toEqual(expectedStatuses(0, false));
+      expect(summary.lines.slice(0, 2)).toEqual([
+        'install check       fail',
+        `  ${CRASH_DETAIL}`,
+      ]);
+      expect(summary.lines).toHaveLength(2 + STAGES.length);
+    });
+
+    it('is a failure of the log when a banner is all there is (a run killed in the check)', () => {
+      const banner = `\n${PREREVIEW_BANNER}\n> node scripts/check-deps-sync.mjs\n\n`;
+
+      expect(summarizeReviewLog(banner).lines[1]).toBe(`  ${CRASH_DETAIL}`);
+      expect(summarizeReviewLog(banner).ok).toBe(false);
+    });
+
+    it('is not claimed for a log that went on past the check: the check passed in silence', () => {
+      const passed = `\n${PREREVIEW_BANNER}\n> node scripts/check-deps-sync.mjs\n${fixture('pass.txt')}`;
+      const summary = summarizeReviewLog(passed);
+
+      expect(summary.ok).toBe(true);
+      expect(summary.lines[0]).toMatch(/^type-check\s+pass$/);
+      expect(summary.lines.join('\n')).not.toContain('install check');
+    });
+
+    it('is not claimed for a log that reached the gate lock, either', () => {
+      const waited = `\n${PREREVIEW_BANNER}\n> node scripts/check-deps-sync.mjs\n${fixture('fail-wait-cap.txt')}`;
+      const summary = summarizeReviewLog(waited);
+
+      expect(summary.lines[0]).toMatch(/^gate lock\s+fail$/);
+      expect(summary.lines.join('\n')).not.toContain('install check');
+    });
   });
 });
 
@@ -1032,6 +1089,16 @@ describe('review-summary CLI', { timeout: CHILD_TEST_TIMEOUT }, () => {
     const lines = result.stdout.split('\n');
     expect(lines[0]).toMatch(/^install check\s+fail$/);
     expect(lines[1]).toContain('deps-sync: node_modules in ');
+  });
+
+  it('exits 1 for a check that crashed, and says the log ends in it (not "no review output")', () => {
+    const result = run([fixturePath('fail-install-check-crash.txt')]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBe('');
+    const lines = result.stdout.split('\n');
+    expect(lines[0]).toMatch(/^install check\s+fail$/);
+    expect(lines[1]).toBe('  no result: the log ends in the install check');
   });
 
   it('exits 1 for a run killed at the hold cap, and says which stage', () => {
