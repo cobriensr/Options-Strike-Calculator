@@ -203,15 +203,20 @@ describe('check-deps-sync CLI', () => {
   });
 
   // The owner has moved on past this worktree: a warning, the run goes on. Who
-  // prints it depends on the npm script that started the CLI. `prelint` and
-  // `prereview` start no Vitest run the globalSetup could print it in (lint
-  // stops at ESLint, and the gate's own Vitest keeps quiet), so the CLI prints
-  // it, or a worktree behind the shared install shows only type errors from the
-  // newer packages. The `pretest*` scripts start a Vitest run, which prints it.
+  // prints it depends on the npm script that started the CLI. Only the three
+  // `pretest*` scripts leave it out: each starts a Vitest run, whose
+  // globalSetup prints it. Every other start prints it from the CLI: `prelint`
+  // (lint stops at ESLint), `prereview` (the gate's own Vitest keeps quiet), a
+  // hand run, and any pre-script added later. Otherwise a worktree behind the
+  // shared install shows only type errors from the newer packages.
   describe('on a warning: the owner has moved on past this worktree', () => {
-    it.each(['prelint', 'prereview'])(
-      'prints the warning lines on stdout under %s, nothing on stderr, and exits 0',
-      (event) => {
+    it.each([
+      ['under prelint', 'prelint'],
+      ['under prereview', 'prereview'],
+      ['by hand, with no npm event', undefined],
+    ])(
+      'prints the warning lines on stdout, nothing on stderr, and exits 0, %s',
+      (_label, event) => {
         const { wt } = ownerAheadOfWorktree();
         installCheck(wt);
         const { level, lines } = checkDepsSync(wt);
