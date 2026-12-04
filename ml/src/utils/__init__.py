@@ -403,6 +403,11 @@ POST_CUT_COLUMNS: frozenset[str] = frozenset(
     }
 )
 
+# The `timing` a saved ranked-feature or result entry carries when it is built
+# from a POST_CUT_COLUMNS column: fair research against the day's outcome, never
+# a morning predictor.
+EOD_TIMING = "end of day (research)"
+
 # Morning values whose source stopped: iv_monitor has had no writer since
 # 2026-04-30.
 RETIRED_COLUMNS: frozenset[str] = frozenset({"iv_open", "iv_at_t2"})

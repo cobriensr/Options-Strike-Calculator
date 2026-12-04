@@ -26,6 +26,7 @@ except ImportError:
 
 from utils import (
     DARK_POOL_FEATURES,
+    EOD_TIMING,
     IV_PCR_FEATURES,
     OPTIONS_VOLUME_EOD_FEATURES,
     POST_CUT_COLUMNS,
@@ -56,6 +57,23 @@ def _timing_tag(col: str) -> str:
     if col in POST_CUT_COLUMNS:
         return " [after 10:00 CT]"
     return ""
+
+
+def _saved_predictor(entry: dict) -> dict:
+    """Tag a saved ranked-feature entry whose column no 10:00 CT model may read.
+
+    The printed report tags such a column (`_timing_tag`); the saved JSON gets
+    the same fact as a `timing` field, so a reader of findings.json cannot take
+    an end-of-day predictor for a morning one. A morning column is left as is.
+    """
+    if entry["feature"] in POST_CUT_COLUMNS:
+        entry["timing"] = EOD_TIMING
+    return entry
+
+
+def _not_enough_labeled(n: int) -> str:
+    """What a predictor table with no rows prints, and its saved list's note."""
+    return f"Not enough labeled days for this test ({n} labeled)."
 
 
 # ── Data Loading ─────────────────────────────────────────────
@@ -503,6 +521,8 @@ def feature_importance(df: pd.DataFrame) -> None:
         print(
             f"  {tagged:35s}  r={r:+.3f}  p={p_raw:.3f}  q={p_adj:.3f}  ({direction}){sig}"
         )
+    if not correlations:
+        print(f"  {_not_enough_labeled(len(labeled))}")
 
     sig_features = [c[0] for c in correlations if (c[4] if len(c) > 4 else c[2]) < 0.10]
     if sig_features:
@@ -516,7 +536,7 @@ def feature_importance(df: pd.DataFrame) -> None:
     subsection("Top predictors of RANGE CATEGORY (narrow vs wide vs extreme)")
     has_range = df[df["range_category"].notna()].copy()
     if len(has_range) < 10:
-        print("  Not enough range data")
+        print(f"  {_not_enough_labeled(len(has_range))}")
         return
 
     categories = has_range["range_category"].unique()
@@ -564,6 +584,8 @@ def feature_importance(df: pd.DataFrame) -> None:
         sig = " **" if p_adj < 0.05 else " *" if p_adj < 0.10 else ""
         tagged = col + _timing_tag(col)
         print(f"  {tagged:35s}  H={h_stat:6.2f}  p={p_raw:.3f}  q={p_adj:.3f}{sig}")
+    if not f_scores:
+        print(f"  {_not_enough_labeled(len(has_range))}")
 
     strong = [c[0] for c in f_scores if (c[3] if len(c) > 3 else c[2]) < 0.05]
     if strong:
@@ -1285,9 +1307,11 @@ def save_findings(df: pd.DataFrame, labeled: pd.DataFrame) -> None:
 
     correlations.sort(key=lambda x: abs(x[1]), reverse=True)
     eda_data["top_correctness_predictors"] = [
-        {"feature": col, "r": round(r, 3), "p": round(p, 3)}
+        _saved_predictor({"feature": col, "r": round(r, 3), "p": round(p, 3)})
         for col, r, p in correlations[:10]
     ]
+    if not correlations:
+        eda_data["top_correctness_predictors_note"] = _not_enough_labeled(n_labeled)
 
     # Top range predictors (Kruskal-Wallis H)
     has_range = df[df["range_category"].notna()].copy()
@@ -1315,9 +1339,11 @@ def save_findings(df: pd.DataFrame, labeled: pd.DataFrame) -> None:
 
     f_scores.sort(key=lambda x: x[1], reverse=True)
     eda_data["top_range_predictors"] = [
-        {"feature": col, "H": round(h, 2), "p": round(p, 3)}
+        _saved_predictor({"feature": col, "H": round(h, 2), "p": round(p, 3)})
         for col, h, p in f_scores[:10]
     ]
+    if not f_scores:
+        eda_data["top_range_predictors_note"] = _not_enough_labeled(len(has_range))
 
     # ── Save dataset metadata as top-level key ─────────────
     dataset_data = {

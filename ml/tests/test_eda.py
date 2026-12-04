@@ -29,6 +29,28 @@ from eda import (
 # ── Helper ────────────────────────────────────────────────────
 
 
+def _table_lines(out: str, header_text: str) -> list[str]:
+    """The non-blank lines printed under the subsection whose header has
+    header_text, up to the next subsection or section."""
+    lines = out.splitlines()
+    start = next(i for i, line in enumerate(lines) if header_text in line) + 1
+    body: list[str] = []
+    for line in lines[start:]:
+        if line.strip().startswith(("---", "===")) or line.startswith("="):
+            break
+        if line.strip():
+            body.append(line.strip())
+    return body
+
+
+def _correctness_table_lines(out: str) -> list[str]:
+    return _table_lines(out, "Top predictors of whether the structure call")
+
+
+def _range_table_lines(out: str) -> list[str]:
+    return _table_lines(out, "Top predictors of RANGE CATEGORY")
+
+
 def _make_eda_df(n: int = 30) -> pd.DataFrame:
     """Build a realistic DataFrame with all columns required by eda.py.
 
@@ -673,12 +695,15 @@ class TestFeatureImportance:
         assert "FEATURE IMPORTANCE" in out
 
     def test_too_few_range_rows(self, capsys):
-        """Should print 'Not enough range data' when range_category is sparse."""
+        """A sparse range_category prints the not-enough line with its own count."""
         df = _make_eda_df(n=5)
         df["range_category"] = np.nan
         feature_importance(df)
         out = capsys.readouterr().out
-        assert "Not enough range data" in out or "FEATURE IMPORTANCE" in out
+        assert "Not enough range data" not in out
+        assert _range_table_lines(out) == [
+            "Not enough labeled days for this test (0 labeled)."
+        ]
 
     def test_single_structure_correct_value(self, capsys):
         """Should handle zero-variance target (all True or all False)."""
@@ -1183,6 +1208,167 @@ class TestFeatureImportanceTagsTheTiming:
         out = capsys.readouterr().out
         attention = _line_with(out, "Pay attention to:")
         assert "dp_total_premium [after 10:00 CT]" in attention
+
+
+# ── An empty predictor table says why ─────────────────────────
+
+
+def _not_enough(n: int) -> str:
+    return f"Not enough labeled days for this test ({n} labeled)."
+
+
+class TestEmptyPredictorTableSaysWhy:
+    def test_both_printed_tables_give_their_own_count(self, capsys):
+        # 12 structure-labeled days enough to rank; 8 of them carry a range label.
+        df = _make_eda_df(12)
+        df.loc[df.index[8:], "range_category"] = np.nan
+
+        feature_importance(df)
+
+        out = capsys.readouterr().out
+        assert _range_table_lines(out) == [_not_enough(8)]
+        assert not any(
+            "Not enough labeled" in line for line in _correctness_table_lines(out)
+        )
+
+    def test_the_correctness_table_counts_the_structure_labeled_days(self, capsys):
+        df = _make_eda_df(6)
+
+        feature_importance(df)
+
+        out = capsys.readouterr().out
+        assert _correctness_table_lines(out) == [_not_enough(6)]
+
+    def test_a_table_that_ranks_nothing_says_so_even_with_enough_days(self, capsys):
+        # 30 range-labeled days in one category leave Kruskal-Wallis one group.
+        df = _make_eda_df(30)
+        df["range_category"] = "NORMAL"
+
+        feature_importance(df)
+
+        assert _range_table_lines(capsys.readouterr().out) == [_not_enough(30)]
+
+    def test_a_table_with_rows_prints_no_such_line(self, capsys):
+        feature_importance(_make_eda_df(40))
+
+        out = capsys.readouterr().out
+        assert "Not enough labeled" not in out
+
+
+def _make_findings_df(n: int = 40) -> pd.DataFrame:
+    """_make_eda_df plus a post-cut and a morning column that both track the
+    target and the range label, so each tops both saved lists."""
+    rng = np.random.default_rng(31)
+    df = _make_eda_df(n)
+    signal = np.arange(n) % 2 == 0
+    df["structure_correct"] = signal
+    df["range_category"] = np.where(signal, "NORMAL", "WIDE")
+    df["dp_total_premium"] = signal * 1.0 + rng.normal(0, 0.1, n)  # POST_CUT
+    df["morning_signal"] = signal * 1.0 + rng.normal(0, 0.1, n)  # in no set
+    return df
+
+
+@pytest.fixture()
+def saved_sections(monkeypatch):
+    """What save_findings handed to save_section_findings, by section name.
+
+    The real one writes ml/findings.json and the ml_findings table.
+    """
+    sections: dict[str, dict] = {}
+    monkeypatch.setattr(
+        eda, "save_section_findings", lambda name, data: sections.update({name: data})
+    )
+    return sections
+
+
+def _save(df: pd.DataFrame) -> None:
+    eda.save_findings(df, df[df["structure_correct"].notna()].copy())
+
+
+class TestSavedPredictorsSayWhenTheyAreKnown:
+    """top_correctness_predictors and top_range_predictors rank every numeric
+    column, so each entry built from data after 10:00 CT says it is end of day."""
+
+    @pytest.mark.parametrize(
+        "key", ["top_correctness_predictors", "top_range_predictors"]
+    )
+    def test_post_cut_entry_is_tagged_and_morning_entry_is_not(
+        self, saved_sections, key
+    ):
+        _save(_make_findings_df())
+
+        entries = {e["feature"]: e for e in saved_sections["eda"][key]}
+        assert entries["dp_total_premium"]["timing"] == "end of day (research)"
+        assert entries["morning_signal"].get("timing") is None
+
+    @pytest.mark.parametrize(
+        "key", ["top_correctness_predictors", "top_range_predictors"]
+    )
+    def test_timing_matches_the_post_cut_set_for_every_entry(self, saved_sections, key):
+        from utils import POST_CUT_COLUMNS
+
+        _save(_make_findings_df())
+
+        entries = saved_sections["eda"][key]
+        assert len(entries) == 10
+        for entry in entries:
+            if entry["feature"] in POST_CUT_COLUMNS:
+                assert entry["timing"] == "end of day (research)", entry["feature"]
+            else:
+                assert entry.get("timing") is None, entry["feature"]
+
+    def test_the_other_saved_fields_are_unchanged(self, saved_sections):
+        _save(_make_findings_df())
+
+        def entry(key: str) -> dict:
+            return next(
+                e
+                for e in saved_sections["eda"][key]
+                if e["feature"] == "dp_total_premium"
+            )
+
+        assert set(entry("top_correctness_predictors")) == {
+            "feature",
+            "r",
+            "p",
+            "timing",
+        }
+        assert set(entry("top_range_predictors")) == {"feature", "H", "p", "timing"}
+
+
+class TestSavedEmptyPredictorListsCarryANote:
+    def test_empty_lists_are_saved_empty_with_the_same_sentence(self, saved_sections):
+        df = _make_eda_df(12)
+        df.loc[df.index[8:], "range_category"] = np.nan
+        df["structure_correct"] = df["structure_correct"].astype(object)
+        df.loc[df.index[4:], "structure_correct"] = np.nan  # 4 labeled days
+
+        _save(df)
+
+        eda_section = saved_sections["eda"]
+        assert eda_section["top_correctness_predictors"] == []
+        assert eda_section["top_correctness_predictors_note"] == _not_enough(4)
+        assert eda_section["top_range_predictors"] == []
+        assert eda_section["top_range_predictors_note"] == _not_enough(8)
+
+    def test_a_list_with_rows_has_no_note(self, saved_sections):
+        _save(_make_findings_df())
+
+        eda_section = saved_sections["eda"]
+        assert eda_section.get("top_correctness_predictors_note") is None
+        assert eda_section.get("top_range_predictors_note") is None
+
+    def test_only_the_empty_list_gets_the_note(self, saved_sections):
+        df = _make_findings_df(40)
+        df["range_category"] = "NORMAL"  # one category: nothing to rank
+
+        _save(df)
+
+        eda_section = saved_sections["eda"]
+        assert len(eda_section["top_correctness_predictors"]) == 10
+        assert eda_section.get("top_correctness_predictors_note") is None
+        assert eda_section["top_range_predictors"] == []
+        assert eda_section["top_range_predictors_note"] == _not_enough(40)
 
 
 # ── Data loading keeps only complete days ───────────────────────────
