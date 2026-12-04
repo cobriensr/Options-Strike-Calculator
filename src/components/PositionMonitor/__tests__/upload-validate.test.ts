@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { MAX_CSV_UPLOAD_BYTES, validateUploadFile } from '../upload-validate';
 

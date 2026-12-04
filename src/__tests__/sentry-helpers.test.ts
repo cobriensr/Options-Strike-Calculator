@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as Sentry from '@sentry/react';
 import { captureUnlessAuth } from '../lib/sentry-helpers';

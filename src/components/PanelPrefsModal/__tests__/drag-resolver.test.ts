@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import type { PanelRegistryEntry } from '../../../constants/panel-registry';
 import { resolveDragEnd } from '../drag-resolver';

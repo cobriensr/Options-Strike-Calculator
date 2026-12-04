@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * netflow-time-grid unit tests.
  *

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { groupIntoSpreads } from '../../components/PositionMonitor/statement-parser/spread-builder';
 import type {

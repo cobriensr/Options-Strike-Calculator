@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Unit tests for StrikeBox bars math. Pure functions — no React, no DOM.
  *

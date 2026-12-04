@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Phase 2Q follow-up — direct unit tests for the newly-public hedge
  * submodule exports. The pre-split `hedge.ts` exposed only

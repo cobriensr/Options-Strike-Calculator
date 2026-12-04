@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { describeSpread } from '../utils/spread-badge';
 import type { SpreadLeg, SpreadShape } from '../types/spread-legs';

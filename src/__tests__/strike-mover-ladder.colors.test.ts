@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 
 import { changeSignClasses } from '../components/Gexbot/strike-mover-ladder/colors';
