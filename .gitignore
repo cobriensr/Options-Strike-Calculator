@@ -104,7 +104,7 @@ ml/experiments/phase2_early_*.json
 tsconfig.tsbuildinfo
 
 # Gate caches: tsc buildinfo, ESLint and Prettier (npm run review)
-.cache/
+/.cache/
 
 # Superpowers
 .superpowers/

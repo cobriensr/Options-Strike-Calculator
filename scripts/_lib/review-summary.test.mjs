@@ -167,6 +167,10 @@ describe('a passing run on a warm Prettier cache', () => {
   // pass-cached.txt is pass.txt with every Prettier line in that form.
   const log = fixture('pass-cached.txt');
 
+  // This is the acceptance check and the guard on the fixture. It does not
+  // guard the Prettier regex: a whole log reads as passing even with the
+  // old one, because every stage before the last one reached counts as a
+  // pass. The truncated-log table below is the regression guard for it.
   it('reads the same as the cold run: every stage pass and the run ok', () => {
     // Guard the fixture itself: it must keep the form this test is about.
     const prettier = log
