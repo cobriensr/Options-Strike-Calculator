@@ -1826,6 +1826,19 @@ def plot_confidence_over_time(df: pd.DataFrame) -> None:
 NO_MORNING_SAFE_RUN = "No morning-safe model run yet"
 
 
+def plain_feature_name(saved_name: str) -> str:
+    """A saved XGBoost importance name without its ColumnTransformer prefix.
+
+    phase2_early.py saves what its ColumnTransformer names the columns:
+    `num__<col>` for a numeric column and `cat__<col>_<value>` for a one-hot
+    column (or `f<j>` when get_feature_names_out fails). Cutting at the first
+    "__" gives the name the left panel uses; a name with no "__", or nothing
+    after it, is returned as is.
+    """
+    _prefix, _sep, plain = saved_name.partition("__")
+    return plain or saved_name
+
+
 def newest_morning_safe_experiment() -> dict | None:
     """The phase 2 run with the latest `timestamp` among those saved with
     `"morning_safe": true`, or None when there is none.
@@ -1936,7 +1949,7 @@ def plot_feature_importance_comparison(df: pd.DataFrame) -> None:
     run = newest_morning_safe_experiment()
     xgb_top = run.get("feature_importance_top10") if run else None
     if xgb_top:
-        xgb_features = [f[0] for f in xgb_top]
+        xgb_features = [plain_feature_name(f[0]) for f in xgb_top]
         xgb_values = [f[1] for f in xgb_top]
         xgb_max = max(xgb_values)
         xgb_norm = [v / xgb_max for v in xgb_values]
@@ -1986,15 +1999,16 @@ def plot_feature_importance_comparison(df: pd.DataFrame) -> None:
     ax.set_title("XGBoost: Feature Importance (Gain)")
 
     fig.suptitle("Where Do Statistics and ML Agree?", fontsize=14, y=1.02)
-    # Legend note
-    fig.text(
-        0.5,
-        -0.02,
-        "Cyan border = feature appears in both top lists (high-signal agreement)",
-        ha="center",
-        fontsize=9,
-        color="#888",
-    )
+    # Legend note: only with bars on the right, where a border can show
+    if xgb_top:
+        fig.text(
+            0.5,
+            -0.02,
+            "Cyan border = feature appears in both top lists (high-signal agreement)",
+            ha="center",
+            fontsize=9,
+            color="#888",
+        )
     fig.tight_layout()
     save(fig, "feature_importance_comparison.png")
 

@@ -275,6 +275,8 @@ def saved(monkeypatch):
     `save` closes the figure, so the text is read off the open one first. The
     real `save` still runs, into the tmp PLOT_DIR.
     """
+    from matplotlib.colors import to_hex
+
     import visualize
 
     seen: dict[str, dict[str, Any]] = {}
@@ -302,6 +304,16 @@ def saved(monkeypatch):
             ],
             "texts": [[t.get_text() for t in ax.texts] for ax in fig.axes],
             "bar_counts": [len(ax.patches) for ax in fig.axes],
+            "fig_texts": [t.get_text() for t in fig.texts],
+            # The bars drawn with the cyan "in both lists" border, by tick label.
+            "cyan_bars": [
+                [
+                    label.get_text()
+                    for label, bar in zip(ax.get_yticklabels(), ax.patches)
+                    if to_hex(bar.get_edgecolor()) == "#1abc9c"
+                ]
+                for ax in fig.axes
+            ],
         }
         original(fig, name)
 
@@ -441,6 +453,8 @@ class TestEndOfDayAndRetiredLabels:
 
 _ABSENT = object()
 _PLACEHOLDER = "No morning-safe model run yet"
+_FOOTNOTE = "Cyan border = feature appears in both top lists (high-signal agreement)"
+_STAMP = "2026-12-05T15:00:00+00:00"
 
 
 def _write_run(
@@ -574,7 +588,7 @@ class TestFeatureImportanceComparison:
 
         info = self._draw(saved)
 
-        assert info["yticklabels"][1] == ["num__new_safe_a", "num__new_safe_b"]
+        assert info["yticklabels"][1] == ["new_safe_a", "new_safe_b"]
         assert info["bar_counts"][1] == 2
         assert _PLACEHOLDER not in info["texts"][1]
 
@@ -590,7 +604,7 @@ class TestFeatureImportanceComparison:
             ml_root, "phase2_early_b.json", "2026-12-05T22:00:00-05:00", ["num__late"]
         )
 
-        assert self._draw(saved)["yticklabels"][1] == ["num__late"]
+        assert self._draw(saved)["yticklabels"][1] == ["late"]
 
     def test_a_corrupt_experiment_file_is_skipped_not_fatal(
         self, saved, ml_root, capsys
@@ -602,7 +616,7 @@ class TestFeatureImportanceComparison:
 
         info = self._draw(saved)
 
-        assert info["yticklabels"][1] == ["num__ok"]
+        assert info["yticklabels"][1] == ["ok"]
         assert "phase2_early_bad.json" in capsys.readouterr().out
 
     @pytest.mark.parametrize("stamp", ["not a time", "", None, 20261205])
@@ -625,13 +639,74 @@ class TestFeatureImportanceComparison:
             ml_root, "phase2_early_b.json", "2026-12-06T04:00:00", ["num__naive"]
         )
 
-        assert self._draw(saved)["yticklabels"][1] == ["num__naive"]
+        assert self._draw(saved)["yticklabels"][1] == ["naive"]
 
     def test_only_a_corrupt_file_leaves_the_placeholder(self, saved, ml_root):
         (ml_root / "experiments").mkdir()
         (ml_root / "experiments" / "phase2_early_bad.json").write_text("[1, 2")
 
         assert _PLACEHOLDER in self._draw(saved)["texts"][1]
+
+    # phase2_early.py saves the names its ColumnTransformer writes: `num__<col>`
+    # for a numeric column, `cat__<col>_<value>` for a one-hot column, and `f<j>`
+    # when get_feature_names_out fails. No feature name contains "__" itself.
+    @pytest.mark.parametrize(
+        ("saved_name", "shown"),
+        [
+            ("num__qqq_ncp_t1", "qqq_ncp_t1"),
+            ("cat__regime_zone_NORMAL", "regime_zone_NORMAL"),
+            ("f3", "f3"),
+            ("vix", "vix"),
+            ("num__a__b", "a__b"),  # only the first "__" ends the prefix
+            ("num__", "num__"),  # nothing after the prefix: keep the name
+        ],
+    )
+    def test_right_panel_shows_the_name_without_its_transformer_prefix(
+        self, saved, ml_root, saved_name, shown
+    ):
+        _write_run(ml_root, "phase2_early_a.json", _STAMP, [saved_name])
+
+        assert self._draw(saved)["yticklabels"][1] == [shown]
+
+    @pytest.mark.parametrize("saved_name", ["num__vix", "cat__vix", "vix"])
+    def test_a_saved_name_that_is_a_ranked_column_gets_the_cyan_border(
+        self, saved, ml_root, saved_name
+    ):
+        # vix tops the left panel. The other bars match nothing there.
+        _write_run(
+            ml_root,
+            "phase2_early_a.json",
+            _STAMP,
+            [saved_name, "num__not_ranked", "f3"],
+        )
+
+        info = self._draw(saved)
+
+        assert info["yticklabels"][1] == ["vix", "not_ranked", "f3"]
+        assert info["cyan_bars"] == [[], ["vix"]]
+
+    def test_the_footnote_is_drawn_when_the_right_panel_has_bars(self, saved, ml_root):
+        _write_run(ml_root, "phase2_early_a.json", _STAMP, ["num__vix"])
+
+        assert _FOOTNOTE in self._draw(saved)["fig_texts"]
+
+    def test_the_footnote_is_left_out_with_no_morning_safe_run(self, saved, ml_root):
+        info = self._draw(saved)
+
+        assert _PLACEHOLDER in info["texts"][1]
+        assert _FOOTNOTE not in info["fig_texts"]
+
+    def test_the_footnote_is_left_out_when_only_unflagged_runs_exist(
+        self, saved, ml_root
+    ):
+        _write_run(
+            ml_root, "phase2_early_a.json", _STAMP, ["num__vix"], morning_safe=False
+        )
+
+        info = self._draw(saved)
+
+        assert _PLACEHOLDER in info["texts"][1]
+        assert _FOOTNOTE not in info["fig_texts"]
 
 
 # ── Data loading keeps only complete days ───────────────────────────
