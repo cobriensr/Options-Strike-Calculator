@@ -126,8 +126,8 @@ describe('matchesPath', () => {
     ['.githooks/pre-commit', '.githooks/pre-commit', true],
     ['ml/data/takeit/a.json', 'ml/data/takeit/*', true],
     ['ml/data/takeit/sub/a.json', 'ml/data/takeit/*', false],
-  ])('%s against %s is %s', (path, pattern, expected) => {
-    expect(matchesPath(path, pattern)).toBe(expected);
+  ])('%s against %s is %s', (filePath, pattern, expected) => {
+    expect(matchesPath(filePath, pattern)).toBe(expected);
   });
 });
 
@@ -242,8 +242,8 @@ describe('classifyPath', () => {
     ['./api/x.ts', 'app'],
     ['.\\scripts\\_lib\\gate-plan.mjs', 'global'],
     ['scripts\\_lib\\fixture.json', 'scripts'],
-  ])('%s is %s', (path, area) => {
-    expect(classifyPath(path)).toBe(area);
+  ])('%s is %s', (filePath, area) => {
+    expect(classifyPath(filePath)).toBe(area);
   });
 
   it('keeps one top-level global file from catching a nested namesake', () => {
@@ -449,16 +449,34 @@ describe('the guarded area and RULES', () => {
   });
 
   it('names test files that exist', () => {
-    const missing = RULES.flatMap(({ tests }) => tests).filter((test) => {
-      try {
-        readFileSync(new URL(`../../${test}`, import.meta.url));
-        return false;
-      } catch {
-        return true;
-      }
-    });
+    const missing = RULES.flatMap(({ tests }) => tests).filter(
+      (test) => !existsSync(new URL(`../../${test}`, import.meta.url)),
+    );
     expect(missing).toEqual([]);
   });
+
+  it.each(RULES.map((rule) => [rule.pattern, rule]))(
+    'sends %s to an area whose plan runs vitest, so its rule can run',
+    (pattern, rule) => {
+      // a glob pattern gets a concrete file in the folder it names
+      const sample = pattern.replace('*', 'sample.json');
+      expect(matchesPath(sample, rule.pattern), sample).toBe(true);
+      expect(SEALED_AREAS, `${sample} is ${classifyPath(sample)}`).toContain(
+        classifyPath(sample),
+      );
+    },
+  );
+
+  it.each(RULES.map((rule) => [rule.pattern, rule]))(
+    'keeps the rule for %s read-only, tests included',
+    (_pattern, rule) => {
+      expect(Object.isFrozen(rule)).toBe(true);
+      expect(Object.isFrozen(rule.tests)).toBe(true);
+      expect(() => rule.tests.push('api/__tests__/x.test.ts')).toThrow(
+        TypeError,
+      );
+    },
+  );
 });
 
 describe('rulesFor', () => {

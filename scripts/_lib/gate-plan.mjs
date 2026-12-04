@@ -221,7 +221,9 @@ export const RULES = Object.freeze(
       tests: ['scripts/_lib/deploy-gate.test.mjs'],
       why: "deploy-gate.test.mjs pins the Deploy Gate job's name and if: in it",
     },
-  ].map((rule) => Object.freeze(rule)),
+  ].map((rule) =>
+    Object.freeze({ ...rule, tests: Object.freeze([...rule.tests]) }),
+  ),
 );
 
 /** What the `scripts` area adds to the vitest filters: every scripts/_lib test. */
