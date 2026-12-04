@@ -11,8 +11,18 @@
  * docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design 1 and 2.
  */
 
-import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   AREAS,
   AREA_PATTERNS,
@@ -156,6 +166,16 @@ describe('classifyPath', () => {
     ['scripts/_lib/deps-sync-global-setup.mjs', 'global'],
     ['scripts/_lib/review-summary-fixtures/pass.txt', 'global'],
     ['scripts/_lib/gate-changes.git.test.mjs', 'global'],
+    // the _lib modules the global gate scripts import
+    ['scripts/_lib/gate-lock.mjs', 'global'],
+    ['scripts/_lib/gate-lock.test.mjs', 'global'],
+    ['scripts/_lib/gate-lock.fixtures.mjs', 'global'],
+    ['scripts/_lib/git-run.mjs', 'global'],
+    ['scripts/_lib/git-run.test.mjs', 'global'],
+    ['scripts/_lib/npm-sweep.mjs', 'global'],
+    ['scripts/_lib/npm-sweep.test.mjs', 'global'],
+    ['scripts/_lib/sync-spawn.mjs', 'global'],
+    ['scripts/_lib/sync-deps.test.mjs', 'global'],
     // guarded: files outside the JS tree that a JS test reads
     ['nightly/src/constants.py', 'guarded'],
     ['nightly/src/main.py', 'guarded'],
@@ -230,6 +250,183 @@ describe('classifyPath', () => {
     expect(classifyPath('docs/package.json')).toBe('docs');
     expect(classifyPath('sidecar/vite.config.ts')).toBe('python');
     expect(classifyPath('ml/.gitignore')).toBe('python');
+  });
+});
+
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
+
+/** A relative import in source: `from './x'`, `import './x'`, `import('./x')`. */
+const RELATIVE_IMPORT = /\b(?:from|import)[\s(]+['"](\.{1,2}\/[^'"]+)['"]/g;
+
+/** A file the walk reads for imports of its own. */
+const SOURCE_FILE = /\.(?:mjs|cjs|js|mts|ts)$/;
+
+/**
+ * The files reached from `entries` (repo-relative, forward slashes) by
+ * relative imports, followed through every file they import. Lines that are
+ * only a comment are skipped, and an import is read wherever it ends, so a
+ * multi-line `import {\n a,\n} from './x.mjs'` counts.
+ *
+ * @param {string} root
+ * @param {string[]} entries
+ * @returns {{ reached: string[], edges: Array<{ importer: string, target: string }>, missing: string[] }}
+ */
+function walkImports(root, entries) {
+  const seen = new Set();
+  const edges = [];
+  const missing = [];
+  const queue = [...entries];
+  while (queue.length > 0) {
+    const file = queue.shift();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const code = readFileSync(path.join(root, file), 'utf8')
+      .split(/\r?\n/)
+      .filter((line) => !/^\s*(?:\*|\/\/|\/\*)/.test(line))
+      .join('\n');
+    for (const [, specifier] of code.matchAll(RELATIVE_IMPORT)) {
+      const target = path.posix.join(path.posix.dirname(file), specifier);
+      edges.push({ importer: file, target });
+      if (!existsSync(path.join(root, target))) missing.push(target);
+      else if (SOURCE_FILE.test(target)) queue.push(target);
+    }
+  }
+  return { reached: [...seen].sort(), edges, missing };
+}
+
+describe('the _lib modules the global gate scripts import', () => {
+  const scratch = [];
+  afterEach(() => {
+    for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true });
+  });
+
+  it('are all global, so a change to one runs the full gate', () => {
+    const gateScripts = AREA_PATTERNS.global.filter(
+      (pattern) =>
+        /^scripts\/[^*/]+\.mjs$/.test(pattern) &&
+        existsSync(path.join(REPO_ROOT, pattern)),
+    );
+    const { reached, edges, missing } = walkImports(REPO_ROOT, gateScripts);
+    // the walk found the gate: a regex that read no imports would pass below
+    expect(gateScripts).toEqual(
+      expect.arrayContaining([
+        'scripts/review-gate.mjs',
+        'scripts/sync-deps.mjs',
+        'scripts/check-deps-sync.mjs',
+      ]),
+    );
+    expect(reached).toEqual(
+      expect.arrayContaining([
+        'scripts/_lib/build-output.mjs',
+        'scripts/_lib/coverage-floor.mjs',
+        'scripts/_lib/deps-sync.mjs',
+        'scripts/_lib/gate-lock.mjs',
+        'scripts/_lib/gate-runner.mjs',
+        'scripts/_lib/git-run.mjs',
+        'scripts/_lib/npm-sweep.mjs',
+        'scripts/_lib/review-gate.mjs',
+        'scripts/_lib/review-summary.mjs',
+        'scripts/_lib/sync-spawn.mjs',
+      ]),
+    );
+    expect(missing).toEqual([]);
+    const offenders = edges
+      .filter(({ target }) => classifyPath(target) !== 'global')
+      .map(
+        ({ importer, target }) =>
+          `${importer} imports ${target}, which is ${classifyPath(target)}`,
+      );
+    expect(offenders).toEqual([]);
+  });
+
+  describe('walkImports', () => {
+    /** A scratch tree: `files` maps repo-relative paths to their text. */
+    function treeOf(files) {
+      const root = mkdtempSync(path.join(os.tmpdir(), 'gate-plan-walk-'));
+      scratch.push(root);
+      for (const [file, text] of Object.entries(files)) {
+        mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+        writeFileSync(path.join(root, file), text);
+      }
+      return root;
+    }
+
+    it('follows imports through every file it reaches', () => {
+      const root = treeOf({
+        'scripts/entry.mjs': "import { a } from './_lib/mid.mjs';\n",
+        'scripts/_lib/mid.mjs': "export * from './deep.mjs';\n",
+        'scripts/_lib/deep.mjs': 'export const deep = 1;\n',
+        'scripts/_lib/unreached.mjs': 'export const unreached = 1;\n',
+      });
+      expect(walkImports(root, ['scripts/entry.mjs'])).toEqual({
+        reached: [
+          'scripts/_lib/deep.mjs',
+          'scripts/_lib/mid.mjs',
+          'scripts/entry.mjs',
+        ],
+        edges: [
+          { importer: 'scripts/entry.mjs', target: 'scripts/_lib/mid.mjs' },
+          { importer: 'scripts/_lib/mid.mjs', target: 'scripts/_lib/deep.mjs' },
+        ],
+        missing: [],
+      });
+    });
+
+    it('reads multi-line, side-effect and dynamic imports, and a parent folder', () => {
+      const root = treeOf({
+        'scripts/_lib/entry.mjs': [
+          'import {',
+          '  one,',
+          '  two,',
+          "} from './multi.mjs';",
+          "import './side.mjs';",
+          "const dyn = await import('./dyn.mjs');",
+          "import { up } from '../top.mjs';",
+        ].join('\n'),
+        'scripts/_lib/multi.mjs': '',
+        'scripts/_lib/side.mjs': '',
+        'scripts/_lib/dyn.mjs': '',
+        'scripts/top.mjs': '',
+      });
+      expect(
+        walkImports(root, ['scripts/_lib/entry.mjs']).edges.map(
+          ({ target }) => target,
+        ),
+      ).toEqual([
+        'scripts/_lib/multi.mjs',
+        'scripts/_lib/side.mjs',
+        'scripts/_lib/dyn.mjs',
+        'scripts/top.mjs',
+      ]);
+    });
+
+    it('skips comment lines and names an import that resolves to no file', () => {
+      const root = treeOf({
+        'scripts/entry.mjs': [
+          "// import { ghost } from './ghost.mjs';",
+          '/**',
+          " * import { ghost } from './ghost-doc.mjs';",
+          ' */',
+          "import { gone } from './absent.mjs';",
+        ].join('\n'),
+      });
+      const { edges, missing } = walkImports(root, ['scripts/entry.mjs']);
+      expect(edges.map(({ target }) => target)).toEqual(['scripts/absent.mjs']);
+      expect(missing).toEqual(['scripts/absent.mjs']);
+    });
+
+    it('does not read a file twice when two files import it', () => {
+      const root = treeOf({
+        'scripts/entry.mjs': "import './a.mjs';\nimport './b.mjs';\n",
+        'scripts/a.mjs': "import './b.mjs';\n",
+        'scripts/b.mjs': "import './a.mjs';\n",
+      });
+      expect(walkImports(root, ['scripts/entry.mjs']).reached).toEqual([
+        'scripts/a.mjs',
+        'scripts/b.mjs',
+        'scripts/entry.mjs',
+      ]);
+    });
   });
 });
 

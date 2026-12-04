@@ -57,7 +57,13 @@ export const SEALED_AREAS = Object.freeze([
   'scripts',
 ]);
 
-/** The prefixes of the `scripts/_lib/` modules that make up the gate. */
+/**
+ * The prefixes of the `scripts/_lib/` modules that make up the gate: the
+ * spec's list, plus the modules the global gate scripts import that it left
+ * out (`gate-lock`, `git-run`, `npm-sweep`, `sync-spawn`) and the test of
+ * scripts/sync-deps.mjs (`sync-deps`). gate-plan.test.mjs reads those
+ * scripts' imports and fails when one isn't global, so the list can't drift.
+ */
 const GATE_LIB_PREFIXES = [
   'review-gate',
   'review-summary',
@@ -65,9 +71,14 @@ const GATE_LIB_PREFIXES = [
   'gate-plan',
   'gate-select',
   'gate-changes',
+  'gate-lock',
   'coverage-floor',
   'build-output',
   'deps-sync',
+  'sync-deps',
+  'sync-spawn',
+  'git-run',
+  'npm-sweep',
 ];
 
 /**
