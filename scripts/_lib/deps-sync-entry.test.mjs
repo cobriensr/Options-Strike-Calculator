@@ -192,7 +192,7 @@ describe('check-deps-sync CLI', () => {
     expect(stdout).toContain(
       'x: installed 1.0.0, package-lock.json wants 2.0.0',
     );
-    expect(stdout).toContain(`run \`npm ci\` in ${root}`);
+    expect(stdout).toContain(`run \`node scripts/sync-deps.mjs\` in ${root}`);
   });
 
   it('is silent and exits 0 when the install matches the lock', () => {

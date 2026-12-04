@@ -228,9 +228,13 @@ function whereLines({ root, owner }) {
   return [`  root:  ${root}`, `  owner: ${owner}`];
 }
 
-/** The fix for an install that is stale for the folder that holds it. */
-function npmCiFix(owner) {
-  return `run \`npm ci\` in ${owner}, once no other test run, dev server or gate uses that install`;
+/**
+ * The fix for an install that is stale for the folder that holds it (or has no
+ * record): the sync script, which takes the gate lock, so a gate or sync that is
+ * running finishes first. Not a bare `npm ci`, which would race it.
+ */
+function syncFix(owner) {
+  return `run \`node scripts/sync-deps.mjs\` in ${owner} (it queues on the gate lock, so it waits for a running gate or sync instead of racing it)`;
 }
 
 /**
@@ -283,7 +287,7 @@ function checkSharedInstall(where, installed, rootStale) {
       `The shared node_modules in ${where.owner} is out of step with ${ownerLockFile}.`,
       ...whereLines(where),
       ...describeStale(vsOwner.stale),
-      `Fix: ${npmCiFix(where.owner)}.`,
+      `Fix: ${syncFix(where.owner)}.`,
     ]);
   }
   try {
@@ -340,8 +344,8 @@ function whichSideIsNewer(where, rootStale) {
       `${where.owner}'s checkout is behind origin/main: this checkout's package-lock.json is newer than the shared node_modules in ${where.owner}.`,
       ...whereLines(where),
       ...describeStale(rootStale),
-      `Fix: once ${where.owner} has caught up with origin/main, ${npmCiFix(where.owner)}.`,
-      `${where.owner} normally catches up at the next push from any session. The post-push hook skips a main folder that is dirty, on another branch, mid-merge or diverged, so if it stays behind, look for a \`skip:\` line in .claude/main-ff.log.`,
+      `Fix: once ${where.owner} has caught up with origin/main, ${syncFix(where.owner)}.`,
+      `The next push from any session catches ${where.owner} up and syncs its node_modules. The post-push hook skips a main folder that is dirty, on another branch, mid-merge or diverged, so if it stays behind, look for a \`skip:\` line in .claude/main-ff.log.`,
       'To test before that, give this worktree its own install:',
       ...ownInstallLines(where.root),
     ]);
@@ -409,9 +413,9 @@ export function checkDepsSync(root) {
   const record = readPackages(recordFile);
   if ('problem' in record) {
     return fail([
-      `${recordFile} ${record.problem}. The install is incomplete, or a sync is replacing it right now.`,
+      `${recordFile} ${record.problem}. The install is incomplete, or a sync is replacing it right now (its log is .claude/main-ff.log in ${owner}).`,
       ...whereLines(where),
-      `Fix: if no sync is running, ${npmCiFix(owner)}.`,
+      `Fix: ${syncFix(owner)}.`,
     ]);
   }
 
@@ -433,7 +437,7 @@ export function checkDepsSync(root) {
       `node_modules in ${rootReal} is out of step with package-lock.json: this checkout holds its own install.`,
       ...whereLines(where),
       ...describeStale(stale),
-      `Fix: ${npmCiFix(owner)}.`,
+      `Fix: ${syncFix(owner)}.`,
     ]);
   }
   return checkSharedInstall(where, record.packages, stale);

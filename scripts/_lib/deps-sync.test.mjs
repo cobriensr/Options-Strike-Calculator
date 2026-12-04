@@ -112,6 +112,13 @@ function ownCheckout(lock, installed) {
 const text = (result) => result.lines.join('\n');
 
 /**
+ * The fix for an install that is stale for the folder that holds it: the sync
+ * script, which queues on the gate lock, not `npm ci` run by hand.
+ */
+const syncFix = (owner) =>
+  `run \`node scripts/sync-deps.mjs\` in ${owner} (it queues on the gate lock, so it waits for a running gate or sync instead of racing it)`;
+
+/**
  * Lockfile bodies whose `packages` map holds a value that is not an object.
  * Every row's bad entry is `node_modules/a`, which readPackages must name; the
  * last row has a good entry before it. The label completes "the lockfile ...".
@@ -389,8 +396,13 @@ describe('checkDepsSync: a checkout that holds its own install', () => {
       expect(result.level).toBe('fail');
       expect(text(result)).toContain('.package-lock.json');
       expect(text(result)).toContain(reason);
-      expect(text(result)).toContain('sync is replacing it right now');
-      expect(text(result)).toContain(`run \`npm ci\` in ${root}`);
+      expect(text(result)).toContain(
+        `a sync is replacing it right now (its log is .claude/main-ff.log in ${root})`,
+      );
+      expect(text(result)).toContain(`Fix: ${syncFix(root)}.`);
+      // The sync queues behind a running one: no "wait until it is done" caveat.
+      expect(text(result)).not.toContain('if no sync is running');
+      expect(text(result)).not.toContain('npm ci');
     },
   );
 
@@ -470,9 +482,8 @@ describe('checkDepsSync: a checkout that holds its own install', () => {
     expect(text(result)).toContain(
       '@anthropic-ai/sdk: installed 0.102.0, package-lock.json wants 1.12.3',
     );
-    expect(text(result)).toContain(
-      `run \`npm ci\` in ${root}, once no other test run, dev server or gate uses that install`,
-    );
+    expect(text(result)).toContain(`Fix: ${syncFix(root)}.`);
+    expect(text(result)).not.toContain('npm ci');
   });
 
   it('names a missing package and an extra one as well as a version that differs', () => {
@@ -572,9 +583,8 @@ describe('checkDepsSync: a shared install, no git needed', () => {
       'x: installed 1.0.0, package-lock.json wants 2.0.0',
     );
     expect(text(result)).not.toContain('wants 3.0.0');
-    expect(text(result)).toContain(
-      `run \`npm ci\` in ${owner}, once no other test run, dev server or gate uses that install`,
-    );
+    expect(text(result)).toContain(`Fix: ${syncFix(owner)}.`);
+    expect(text(result)).not.toContain('npm ci');
   });
 
   it.each([
@@ -658,10 +668,20 @@ describe('checkDepsSync: a shared install, which side is newer', () => {
     expect(text(result)).toContain(
       'x: installed 1.0.0, package-lock.json wants 2.0.0',
     );
+    expect(text(result)).toContain(
+      `The next push from any session catches ${main} up and syncs its node_modules.`,
+    );
     expect(text(result)).toContain('skip:');
     expect(text(result)).toContain('.claude/main-ff.log');
-    expect(text(result)).toContain(`run \`npm ci\` in ${main}`);
+    expect(text(result)).toContain(
+      `Fix: once ${main} has caught up with origin/main, ${syncFix(main)}.`,
+    );
     expect(text(result)).toContain('own install');
+    expect(text(result)).not.toContain('normally catches up');
+    // Only the worktree's own install, further down, still names npm ci.
+    expect(result.lines.filter((line) => line.includes('npm ci'))).toEqual([
+      `Then run \`npm ci\` in ${wt}.`,
+    ]);
     // The junction is there: its removal comes first, and `Then` says so.
     expect(result.lines.at(-1)).toBe(`Then run \`npm ci\` in ${wt}.`);
   });
@@ -680,6 +700,8 @@ describe('checkDepsSync: a shared install, which side is newer', () => {
       expect(result.level).toBe('fail');
       expect(text(result)).toContain('This branch changes dependencies');
       expect(text(result)).not.toContain(`${main}'s checkout is behind`);
+      // The worktree's own install is `npm ci` there, not the owner's sync.
+      expect(text(result)).not.toContain('sync-deps');
       expect(text(result)).toContain(`root:  ${wt}`);
       expect(text(result)).toContain(`owner: ${main}`);
       expect(text(result)).toContain('unlink node_modules');
