@@ -54,7 +54,7 @@
 2. **CI's concurrency group gains the event name for non-PR runs.**
    - Today a manual `workflow_dispatch` on a `main` SHA shares that push's group (`ci.yml:16-18`) and cancels the push's run. That would leave the push's Deploy Gate failed.
    - With its own group, a dispatch no longer touches the push's run.
-   - The Deploy Gate job runs on every non-PR run on `main`, and on any event other than `push` it fails at once (Task 0.1 review, controller ruling). A skipped job would still create a check run (run 47257581554's commit shows `E2E Tests | skipped`), and GitHub counts a skipped required check as passing. How Vercel reads one isn't documented, so a dispatch on a `main` SHA could otherwise release a held build. A failing check can only hold one; the remedy is a push or Force Promote. Dispatches on `main` are rare (none in the last 200 CI runs).
+   - The Deploy Gate job runs on every run that isn't a pull request, and on any event other than `push` it fails at once (Task 0.1 review, controller ruling). CI's `push` trigger fires only on `main`, so the job needs no branch condition. With one, a dispatch on a branch whose tip is `main`'s SHA would leave a skipped check on that SHA (Task 0.1 re-review). A skipped job would still create a check run (run 47257581554's commit shows `E2E Tests | skipped`), and GitHub counts a skipped required check as passing. How Vercel reads one isn't documented, so a dispatch on a `main` SHA could otherwise release a held build. A failing check can only hold one; the remedy is a push or Force Promote. Dispatches on `main` are rare (none in the last 200 CI runs).
    - One case is left: a `[skip ci]` commit pushed with `GITHUB_TOKEN` gets no Deploy Gate at all (`ml-pipeline.yml` does that, and it is disabled today). Task 0.2 records it.
 3. **A nothing-to-check plan seals without the lock.** The preliminary plan is computed before the lock; when it is nothing-to-check, it seals without waiting.
    - Every other plan is recomputed after the lock, as the spec says.
@@ -118,7 +118,8 @@ Phase 0 ships first. It must be live, with the Vercel setting on, before Phase 3
   - `pendingPredecessors(runs: Array<{ id: number, run_number: number, status: string, event: string, head_sha: string }>, own: { id: number, runNumber: number })`. It returns the runs whose `event` is `push`, whose `id` isn't `own.id`, whose `run_number` is below `own.runNumber`, and whose `status` isn't `completed`.
   - `laterPassedGate(runs, own: { runNumber: number }, jobsByRun: Map<number, Array<{ name: string, conclusion: string | null }>>): { run_number: number, head_sha: string } | null`. It returns the earliest `push` run with a higher `run_number` whose "Deploy Gate" job concluded `success` (owner decision A).
   - `runDeployGate(env: NodeJS.ProcessEnv): Promise<0 | 1>`.
-    - Reads `APP_RESULT`, `E2E_RESULT`, `E2E_FILTER`, `GITHUB_API_URL`, `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT` and `GITHUB_TOKEN`.
+    - Reads `APP_RESULT`, `E2E_RESULT`, `E2E_FILTER`, `GITHUB_API_URL`, `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`, `GITHUB_EVENT_NAME` and `GITHUB_TOKEN`.
+    - Checks the event first: on any event other than `push` it returns 1 before the verdict, with no API call, printing `deploy-gate: fail: this is a <event> run; only a push run's Deploy Gate can release a deployment (push again, or use Force Promote)`.
     - Prints `deploy-gate: …` lines.
     - **A re-run** (`GITHUB_RUN_ATTEMPT > 1`) makes one more check after the wait and before passing:
       - For each later `push` run in the list, `GET …/actions/runs/{id}/jobs?filter=all&per_page=100`, paged until `total_count` as the run list is. `filter=all` returns every attempt's jobs, each with its `run_attempt`. `filter=latest` returns only the newest attempt, so a later push whose gate passed on attempt 1 and was then re-run would drop out (checked live on run #2720: 7 jobs with `latest`, 14 with `all`). A later push whose gate passed on any attempt was allowed to go live.
@@ -186,7 +187,7 @@ Phase 0 ships first. It must be live, with the Vercel setting on, before Phase 3
       deploy-gate:
         name: Deploy Gate
         needs: [changes, app, e2e]
-        if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: always() && github.event_name != 'pull_request'
         runs-on: ubuntu-latest
         timeout-minutes: 45
         permissions:

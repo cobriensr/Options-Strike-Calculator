@@ -176,18 +176,23 @@ describe('thresholds', () => {
 });
 
 /**
- * The `name:` of one job in ci.yml, read line by line (this module is
- * builtin-only, so no YAML parser): the first `    name:` line after the
- * job's `  <key>:` line and before the next job key.
+ * One job-level key of a job in ci.yml, read line by line (this module is
+ * builtin-only, so no YAML parser): the value on the first `    <field>:` line
+ * (four spaces, so a step's own `if:` or `name:` never matches) after the
+ * job's `  <key>:` line and before the next job key, with one pair of quotes
+ * stripped. It fails closed: a missing job or field gives `undefined`, and a
+ * value written over several lines (`if: >-`) reads as the `>-`, so a test
+ * that compares it with the expected text fails.
  */
-function ciJobName(jobKey) {
+function ciJobField(jobKey, field) {
+  const prefix = `    ${field}:`;
   const lines = readFileSync(CI_YML, 'utf8').split(/\r?\n/);
   const start = lines.indexOf(`  ${jobKey}:`);
   if (start === -1) return undefined;
   for (const line of lines.slice(start + 1)) {
     if (/^ {2}\S/.test(line)) return undefined;
-    if (line.startsWith('    name:')) {
-      const value = line.slice('    name:'.length).trim();
+    if (line.startsWith(prefix)) {
+      const value = line.slice(prefix.length).trim();
       const quote = value[0];
       const quoted =
         value.length > 1 &&
@@ -203,12 +208,37 @@ describe('the job name', () => {
   it('is the name ci.yml gives the deploy-gate job, which the later-push check looks for', () => {
     // Rename the job in ci.yml and decision A (a re-run must not release an
     // older build over a newer one) would silently stop finding any gate.
-    expect(ciJobName('deploy-gate')).toBe(GATE_JOB);
+    expect(ciJobField('deploy-gate', 'name')).toBe(GATE_JOB);
+  });
+});
+
+describe('the job condition', () => {
+  // CI's `push` trigger fires only on main, so the job needs no branch clause.
+  // With one, a dispatch on a branch whose tip is main's SHA would skip the
+  // job, which leaves a skipped "Deploy Gate" check on that SHA, and GitHub
+  // counts a skipped required check as passing. Without always(), a failed
+  // upstream job would skip the gate the same way. So every run that is not a
+  // pull request runs the job, and the script fails every event but a push.
+  it('is always() on every event but a pull request, with no branch clause', () => {
+    expect(ciJobField('deploy-gate', 'if')).toBe(
+      "always() && github.event_name != 'pull_request'",
+    );
+  });
+});
+
+describe('the ci.yml reader', () => {
+  it('reads a job-level key', () => {
+    expect(ciJobField('audit', 'name')).toBe('Security Audit');
   });
 
-  it('finds a job name in the file at all', () => {
-    expect(ciJobName('audit')).toBe('Security Audit');
-    expect(ciJobName('no-such-job')).toBeUndefined();
+  it('gives undefined for a missing job or a missing key', () => {
+    expect(ciJobField('no-such-job', 'name')).toBeUndefined();
+    expect(ciJobField('deploy-gate', 'no-such-key')).toBeUndefined();
+  });
+
+  it('stops at the next job, so a later job key is never read', () => {
+    // `changes` has no job-level `if:`; `app`, the next job, has one.
+    expect(ciJobField('changes', 'if')).toBeUndefined();
   });
 });
 
