@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
 // Mock the DB layer before importing the SUT — `getLatestSpotsByTicker`

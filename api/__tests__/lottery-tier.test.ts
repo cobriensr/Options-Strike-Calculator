@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { resolveMinQas, tierFromQas } from '../_lib/lottery-tier.js';
 import type { FeedTierCutoffs } from '../_lib/lottery-weights-schema.js';

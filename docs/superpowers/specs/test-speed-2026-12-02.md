@@ -81,6 +81,18 @@ hooks):
 All 88 PGlite files together: 2352 s of test time. The slowest non-PGlite file
 is `src/__tests__/LotteryFinderSection.test.tsx`, 112 s `duration`.
 
+**History (2026-12-03).** The futures derived-data recompute tool was retired
+on main in `975b8042f` (2026-12-03 10:02 CT), and every
+`scripts/_lib/futures-derived-*` test file went with it. That is the recompute
+test (by then split into six parts and two shared modules, Phase 2.1) and the
+front-month, front-month-july, front-month-blank, frozen and thin-roots files,
+so five of the seven rows in the table above are gone (`futures-bars-pglite`
+and `net-flow-index-autovac-pglite` remain). The numbers in this spec for those
+files, here, in the critical-path paragraph and in Phase 2, stay as they were
+measured: they describe a suite that has since lost those files. The 1139 s
+baseline therefore includes work that is no longer in the suite, and a later
+wall time is not like for like with it.
+
 **Per-file fixed costs.** Vitest 4 starts each test file in a fresh worker
 (isolated tasks don't share runners), so these are paid 958 times:
 
@@ -170,6 +182,16 @@ No test: a script and ignore-file change. `test`, `test:run`, the gate and CI
 are unchanged.
 
 ### Phase 2: the futures PGlite critical path (medium)
+
+**History (2026-12-03): what 2.1 and 2.2 measured is retired.** The recompute
+test and the front-month, thin-roots and related `futures-derived-*` files
+were removed in `975b8042f` (see "History" under the baseline table). Everything
+below about them is kept as it was measured and nothing in it is open: 2.1's
+measured full-suite "after" run, still owed then, will not be taken, and 2.2's
+results for thin-roots and front-month (no change) no longer apply. Only
+`api/__tests__/futures-bars-pglite.test.ts` of 2.2's three files remains. Its
+open item (the owner's choice about giving three schema-changing tests an
+instance of their own) is not part of Phase 3 and the file is unchanged.
 
 Goal: no `main`-project file has a `duration` over 300 s in a measured run, so
 none outlasts the CPU-bound span and sets the wall time. Where a per-test
@@ -463,8 +485,8 @@ worktree's first full run is a warm-up that isn't measured.
 | Phase | Files |
 | --- | --- |
 | 1 | `package.json`, `.gitignore`, `CLAUDE.md`, `docs/DEPLOYMENT.md` |
-| 2.1 | `scripts/_lib/futures-derived-recompute-pglite.test.ts` (removed); `scripts/_lib/futures-derived-recompute-pglite.part1.test.ts` to `partN` (new, N ≥ 4); `scripts/_lib/futures-derived-recompute.mocks.ts` and `scripts/_lib/futures-derived-recompute.fixtures.ts` (new); `tsconfig.scripts.json`; comment fixes in `scripts/_lib/futures-derived-front-month-pglite.test.ts` and `scripts/_lib/futures-derived-frozen-pglite.test.ts` |
-| 2.2 | `api/__tests__/futures-bars-pglite.test.ts` if it qualifies; `scripts/_lib/futures-derived-thin-roots-pglite.test.ts` and `scripts/_lib/futures-derived-front-month-pglite.test.ts` only if a clone qualifies; one per commit |
+| 2.1 (history: all of its files were retired in `975b8042f`) | `scripts/_lib/futures-derived-recompute-pglite.test.ts` (removed); `scripts/_lib/futures-derived-recompute-pglite.part1.test.ts` to `partN` (new, N ≥ 4); `scripts/_lib/futures-derived-recompute.mocks.ts` and `scripts/_lib/futures-derived-recompute.fixtures.ts` (new); `tsconfig.scripts.json`; comment fixes in `scripts/_lib/futures-derived-front-month-pglite.test.ts` and `scripts/_lib/futures-derived-frozen-pglite.test.ts` |
+| 2.2 (history: the two `futures-derived-*` files were retired in `975b8042f`) | `api/__tests__/futures-bars-pglite.test.ts` if it qualifies; `scripts/_lib/futures-derived-thin-roots-pglite.test.ts` and `scripts/_lib/futures-derived-front-month-pglite.test.ts` only if a clone qualifies; one per commit |
 | 3 | `src/__tests__/setup.ts`, two new small setup tests, `scripts/_lib/test-environment-lines.test.mjs` (new), about 110 test files (one added line each) |
 | 4 | per experiment; recorded here |
 

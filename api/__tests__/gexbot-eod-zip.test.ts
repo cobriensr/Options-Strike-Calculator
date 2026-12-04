@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { EodZipError, validateEodZip } from '../_lib/gexbot-eod-zip.js';
 import { buildStoredZip } from './helpers/stored-zip.js';

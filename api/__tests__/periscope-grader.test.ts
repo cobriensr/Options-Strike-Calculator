@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Deterministic grader tests — Phase 2 of
  * docs/superpowers/specs/periscope-calibration-grading-2026-05-11.md.

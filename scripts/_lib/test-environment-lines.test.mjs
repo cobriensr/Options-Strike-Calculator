@@ -1,0 +1,124 @@
+// @vitest-environment node
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { describe, it, expect } from 'vitest';
+import { configDefaults } from 'vitest/config';
+import { TEST_INCLUDE } from '../../vite.config.ts';
+
+/**
+ * Guard: every test file under api/ and scripts/_lib/ names its vitest
+ * environment in a comment before its first import.
+ *
+ * The root config's environment is jsdom, and a file with no environment
+ * comment falls back to it. jsdom costs about 3 s of setup per file, the DOM
+ * tooling in src/__tests__/setup.ts loads under it, and no backend test uses
+ * a DOM. So a new backend test must say `node` (or name another environment
+ * on purpose) rather than get jsdom by omission. Without this, the gain from
+ * moving the backend files off jsdom
+ * (docs/superpowers/specs/test-speed-2026-12-02.md, Phase 3) wears away one new
+ * file at a time, and nothing fails when it does.
+ *
+ * The comment sits on a line of its own, `//` or inside a block comment, with
+ * an environment name after it, as vitest reads it. This guard is stricter
+ * than vitest on two points: vitest takes the first match anywhere in a file,
+ * including a trailing comment or a string, and this guard wants the line
+ * before the first import. A file with no import at all counts whole.
+ *
+ * The marker is spliced from parts: vitest takes the first match in a file,
+ * so no other line of this one may spell it with a name after it.
+ */
+
+const MARKER = ['@vitest', 'environment'].join('-');
+const ENVIRONMENT_COMMENT = new RegExp(
+  `^[ \\t]*(?:\\/\\/|\\/\\*+|\\*)[ \\t]*${MARKER}[ \\t]+[\\w-]+`,
+  'm',
+);
+const FIRST_IMPORT = /^[ \t]*import\b/m;
+
+/** @param {string} source a test file's text */
+function hasEnvironmentLine(source) {
+  const firstImport = source.search(FIRST_IMPORT);
+  const head = firstImport === -1 ? source : source.slice(0, firstImport);
+  return ENVIRONMENT_COMMENT.test(head);
+}
+
+describe('hasEnvironmentLine', () => {
+  const body = "import { it } from 'vitest';\nit('x', () => {});\n";
+
+  it.each([
+    ['a line comment on line 1', `// ${MARKER} node\n${body}`],
+    ['another environment name', `// ${MARKER} jsdom\n${body}`],
+    ['a name with a hyphen', `// ${MARKER} happy-dom\n${body}`],
+    ['a block comment on one line', `/** ${MARKER} node */\n${body}`],
+    [
+      'a line inside a block comment',
+      `/**\n * Notes.\n * ${MARKER} node\n */\n${body}`,
+    ],
+    [
+      'a comment after other comments',
+      `// Guard for x.\n\n// ${MARKER} node\n${body}`,
+    ],
+    ['a file with no import at all', `it('x', () => {});\n// ${MARKER} node\n`],
+  ])('accepts %s', (_name, source) => {
+    expect(hasEnvironmentLine(source)).toBe(true);
+  });
+
+  it.each([
+    ['no comment', body],
+    ['an empty file', ''],
+    ['the comment after the first import', `${body}// ${MARKER} node\n`],
+    [
+      'the comment after an indented first import',
+      `  import x from 'y';\n// ${MARKER} node\n`,
+    ],
+    ['a comment with no name', `// ${MARKER}\n${body}`],
+    ['a comment with only a space after it', `// ${MARKER} \n${body}`],
+    ['the marker in a string', `const s = '${MARKER} node';\n${body}`],
+    [
+      'a bare line that is no comment, as in a template string',
+      `const s = \`\n${MARKER} node\n\`;\n${body}`,
+    ],
+    ['the marker in a trailing comment', `setup(); // ${MARKER} node\n${body}`],
+    ['the marker inside a word', `// x${MARKER} node\n${body}`],
+  ])('rejects %s', (_name, source) => {
+    expect(hasEnvironmentLine(source)).toBe(false);
+  });
+});
+
+// vitest runs from the repo root (same convention as spawn-test-group.test.mjs).
+const ROOT = process.cwd();
+
+const { globSync } = createRequire(
+  createRequire(import.meta.url).resolve('vitest/package.json'),
+)('tinyglobby');
+
+/** The api/ and scripts/_lib/ test files, as vitest globs them. */
+const backendTestFiles = globSync(
+  TEST_INCLUDE.filter(
+    (glob) => glob.startsWith('api/') || glob.startsWith('scripts/_lib/'),
+  ),
+  { cwd: ROOT, ignore: configDefaults.exclude, onlyFiles: true },
+)
+  .map((file) => file.split(path.sep).join('/'))
+  .sort((a, b) => a.localeCompare(b));
+
+describe('backend test files', () => {
+  it('are found: a glob that matches nothing would pass the next test silently', () => {
+    expect(backendTestFiles.some((file) => file.startsWith('api/'))).toBe(true);
+    expect(backendTestFiles).toContain(
+      'scripts/_lib/test-environment-lines.test.mjs',
+    );
+  });
+
+  it('each name their environment before the first import', () => {
+    const missing = backendTestFiles.filter(
+      (file) =>
+        !hasEnvironmentLine(readFileSync(path.join(ROOT, file), 'utf8')),
+    );
+    expect(
+      missing,
+      'put an environment comment (node, as in the files beside them) on the first line of these',
+    ).toEqual([]);
+  });
+});

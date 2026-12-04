@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // A RECORDING `sql` mock (not the repo's plain `vi.fn()` result-mock used in

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Coverage for Appendix A — per-structure outcome rules. Each
  * structure name has a happy + miss case.

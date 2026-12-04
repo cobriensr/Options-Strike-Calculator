@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Unit tests for the Take-It scorer (api/_lib/takeit-score.ts) on small,
  * hand-built bundles.

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Take-It scorer parity test — TS predictions must match Python's to 1e-6.
  *

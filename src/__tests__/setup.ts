@@ -1,8 +1,19 @@
-import '@testing-library/jest-dom/vitest';
 import { afterAll, afterEach, vi } from 'vitest';
-import { cleanup } from '@testing-library/react';
 import { assertNoDbAttempts, scrubDbEnv } from './db-guard';
 import { installNetworkBlock } from './net-guard';
+
+// The DOM tooling loads only where there is a DOM: jest-dom's matchers
+// (`toBeInTheDocument` and the rest) and Testing Library's cleanup() cost
+// about 2 s of import per test file, and a node-environment file uses neither
+// (docs/superpowers/specs/test-speed-2026-12-02.md, Phase 3). Awaited here, at
+// the top level, so the matchers are on `expect` before the first test file
+// line runs. The type augmentation of `expect` doesn't depend on this being
+// loaded: tsc reads the package's types from the import.
+let cleanup: (() => void) | undefined;
+if (typeof window !== 'undefined') {
+  await import('@testing-library/jest-dom/vitest');
+  ({ cleanup } = await import('@testing-library/react'));
+}
 
 // No test may connect to or write to a real database (owner rule,
 // 2026-11-04; see ./db-guard.ts and
@@ -82,7 +93,8 @@ vi.mock('@aws-sdk/client-s3', async (importOriginal) => {
 // this, every render()/renderHook() call leaves React roots + JSDOM mounts
 // allocated for the entire test run, accumulating into gigabytes across
 // ~7700 tests and eventually blowing past the Node heap ceiling in CI.
-// See the April 2026 CI OOM investigation.
+// See the April 2026 CI OOM investigation. It runs only where the import
+// above loaded it, the jsdom files.
 //
 // Fourth, an attempt that a best-effort wrapper (safeDb, safeRedis) swallowed
 // still fails the test that made it. The afterAll covers what no afterEach
@@ -90,7 +102,7 @@ vi.mock('@aws-sdk/client-s3', async (importOriginal) => {
 // hooks run in stack order) or by work still running after the last test. A
 // file whose tests are all skipped runs no hooks at all, so it is not covered.
 afterEach(() => {
-  cleanup();
+  cleanup?.();
   assertNoDbAttempts();
 });
 
