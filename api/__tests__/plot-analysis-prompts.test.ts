@@ -790,10 +790,11 @@ describe('plot-analysis-prompts.ts', () => {
         );
       });
 
-      it('says the eda section ranks more columns than the chart, its end-of-day entries not drawn', () => {
+      it('says the eda section may list columns the chart leaves out, its end-of-day entries not drawn', () => {
         expect(context()).toContain(
-          'The eda section of the underlying data ranks more columns than this chart: its entries tagged "end of day (research)" are not drawn.',
+          'The eda section of the underlying data may list columns this chart leaves out: its entries tagged "end of day (research)" are not drawn.',
         );
+        expect(context()).not.toContain('ranks more columns than this chart');
       });
 
       it('tells the analysis to say so and rank the left panel alone when the right panel is the placeholder', () => {
@@ -840,6 +841,41 @@ describe('plot-analysis-prompts.ts', () => {
           );
           expect(context).not.toContain('pre-11:00 ET');
           expect(plotBlock(name)).toContain('then " (end of day, research)"');
+        },
+      );
+
+      // The guidance of an end-of-day plot may not turn it into a live rule.
+      it.each([
+        [
+          'nope_flips_vs_range',
+          [
+            'the system could use high-flip mornings as a caution signal for iron condor risk',
+            'This would become a binary rule for the live system',
+            'validates sign flips as a chop/volatility indicator',
+            'This interaction would compound the risk signal',
+          ],
+        ],
+        [
+          'nope_cumdelta_vs_move',
+          [
+            'This translates directly to strike selection offset',
+            'may be the highest-conviction filter available to the system',
+            'validates the signal for directional trading',
+          ],
+        ],
+      ])(
+        '%s guidance opens as end-of-day research and proposes no live rule',
+        (name, livePhrases) => {
+          const g = tagText(plotBlock(name), 'analysis_guidance');
+
+          expect(
+            g.startsWith(
+              'This plot is end-of-day research: state implications as hypotheses to test with data cut at 10:00 CT, and do not propose any of it as a rule for the live 10:00 CT prompt. Focus on:',
+            ),
+          ).toBe(true);
+          for (const phrase of livePhrases) {
+            expect(g).not.toContain(phrase);
+          }
         },
       );
     });
