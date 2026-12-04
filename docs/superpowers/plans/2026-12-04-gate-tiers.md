@@ -22,6 +22,7 @@
 - **Builtin-only files** (Node builtins plus this repo's builtin `scripts/_lib` modules; never `node_modules`): `scripts/_lib/gate-plan.mjs`, `scripts/_lib/gate-changes.mjs`, `scripts/review-gate.mjs`, `scripts/_lib/review-gate.mjs`, `scripts/_lib/review-summary.mjs`, `scripts/review-summary.mjs`, `scripts/deploy-gate.mjs`, `scripts/_lib/deploy-gate.mjs`. Only `scripts/_lib/gate-select.mjs` and `scripts/gate-select.mjs` may import `vitest/node`, `picomatch` and `typescript` (for `hasRuntimeCode`).
 - **Areas, first match wins:** `global`, `guarded`, `app`, `scripts`, `docs`, `python`, `none`. Anything else is unknown and gives the full plan.
   - The path lists are spec Design 1's table, verbatim, with two additions to `global`'s gate tooling: `scripts/gate-select.mjs`, and `gate-changes*` next to the other `_lib` prefixes.
+  - One addition to `guarded`: `.github/workflows/ci.yml`, with a `RULES` row to `scripts/_lib/deploy-gate.test.mjs`. Since Task 0.1 that test reads `ci.yml` to pin the Deploy Gate job's `name:` and `if:` (controller ruling, Task 2.1 dispatch). The rest of `.github/**` stays `none`.
   - A gate-tooling `_lib` prefix such as `review-summary*` matches the first segment under `scripts/_lib/`, so it covers that module's fixture folder too (`scripts/_lib/review-summary-fixtures/pass.txt`).
 - **Plan line:** `review-gate: plan <full | area+area+…>, <n> changed files since origin/main (merge-base <sha9>); --full runs everything`. With no merge-base (CI, `--full`, a git failure), the part after the comma is `<reason>; --full runs everything`, where `<reason>` is `CI`, `--full` or `git could not list the changes`.
 - **Nothing-to-check line:** `review-gate: nothing to check for this plan; --full runs everything`
@@ -333,7 +334,7 @@ Phase 0 ships first. It must be live, with the Vercel setting on, before Phase 3
     - `e2e/tsconfig.json` → `global`, `scripts/_lib/gate-runner.mjs` → `global`, `.githooks/pre-commit` → `global`, `.githooks/pre-push` → `scripts`
     - `nightly/src/constants.py` → `guarded`, `docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md` → `guarded`
     - `src/x.md` → `app`, `scripts/feature_audit.py` → `python`, `scripts/_lib/fixture.json` → `scripts`, `scripts/data/foo.json` → `python`
-    - `pine/x.pine` → `docs`, `.github/workflows/ci.yml` → `none`, `LICENSE` → `unknown`
+    - `pine/x.pine` → `docs`, `.github/workflows/ci.yml` → `guarded`, `.github/dependabot.yml` → `none`, `LICENSE` → `unknown`
     - `src\\utils\\x.ts` → `app`, `./api/x.ts` → `app`
     - Dot segments: `uw-stream/.gitignore` → `python`, `sidecar/.env.example` → `python`, `ml/plots/periscope-eda/.gitkeep` → `python`, `.claude/skills/periscope/SKILL.md` → `docs`, `scripts/_lib/review-summary-fixtures/pass.txt` → `global`, `scripts/_lib/gate-changes.git.test.mjs` → `global`
   - **`buildPlan`:**

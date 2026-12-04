@@ -435,3 +435,31 @@ Every open question is settled. The owner approved the spec with these answers.
   - The summary reads the plan line, so a left-out stage shows as skipped, not passed.
   - The docs file `cron-schedules` reads joined `guarded`. Deleted modules were added to the known gaps. Today's push-to-live time was corrected to 10–14 min.
 - **No third review.** The spec-review rule allows two. What a builder should still check first: whether Vercel creates its GitHub deployment record before or after promotion (nothing here depends on it now), and the graph-walk timing (Phase 3's stop line).
+
+## As built
+
+### Phase 0 (pushed 2026-12-04 14:17 CT, `7b0e5fb6b..889b2866a`)
+
+- **Deploy Gate job.** It runs on every run that isn't a pull request. Any event other than `push` fails it at once, so a manual dispatch leaves a failing check, never a skipped one. On a re-run it reads every attempt's jobs (`filter=all`, paged) for a later push whose gate passed. Two review fix rounds produced these. The plan's deviation 2 and Task 0.1 record them.
+- **First CI run (#2741, `889b2866a`, all green).** Times are CT.
+  - Push 14:17:28.
+  - App Quality Gate ran on a push that changed no app path: 14:17:49–14:36:12 (18.4 min).
+  - E2E 14:36:14–14:43:55.
+  - Deploy Gate 14:43:57–14:44:09 (12 s), `deploy-gate: pass (app success, e2e success)`.
+  - Vercel, before the Deployment Check was set, built 14:17:31 and finished at 14:27:36.
+  - So from push to gate pass took about 27 min, against about 10 min from push to Vercel ready. While E2E stays in the gate, the hold adds about 17 min to each deploy.
+- **Vercel Deployment Check:** set by the owner on (pending). The first push Vercel builds after that is timed below.
+
+### Phase 1 (pushed 2026-12-04 16:07 CT, `708065aee..35beec5d2`)
+
+- **Caches.** They live in `.cache/` (`/.cache/` in `.gitignore`). `npm run review -- --full`, `CI=true` and npm 11's `npm run review --full` (`npm_config_full`) delete them after the lock is taken. The delete retries up to 5 times and fails closed as `could not clear .cache: …`.
+- **Measured (Task 1.3).** The numbers come from Task 1.1's two gates, 2026-12-04 14:52–15:14 CT, while the owner was still trading, so the box was not quiet. The first run had no `.cache/`, which is what `--full` produces.
+
+  | Stage | Cold | Warm |
+  | --- | --- | --- |
+  | tsc (`type-check`) | 47.7 s | 9.5 s |
+  | ESLint | 170.7 s | 5.5 s |
+  | Prettier | 41.3 s | 2.0 s (2,201 `(cached)` lines) |
+  | Whole gate | 691 s | 380 s |
+
+  About 68 s of the whole-gate difference is Vitest's run-to-run variance; the caches themselves save about 243 s.
