@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { computeSettlement } from '../../utils/settlement';
 import type { HistoryCandle } from '../../types/api';

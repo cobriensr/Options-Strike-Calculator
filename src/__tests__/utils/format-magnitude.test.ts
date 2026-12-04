@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Unit tests for the Greek Heatmap section's compact magnitude
  * formatters. Three flavors share the same scale-and-suffix engine

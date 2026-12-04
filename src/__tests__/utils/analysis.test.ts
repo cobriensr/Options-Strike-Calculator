@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { buildPreviousRecommendation } from '../../utils/analysis';
 import type { AnalysisResult } from '../../components/ChartAnalysis/types';

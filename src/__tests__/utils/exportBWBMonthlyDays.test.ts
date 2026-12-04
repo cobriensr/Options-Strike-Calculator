@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, vi } from 'vitest';
 import * as XLSX from 'xlsx';
 import { exportBWBComparison } from '../../utils/export';

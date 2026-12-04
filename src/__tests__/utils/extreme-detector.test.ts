@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import type { InternalBar } from '../../types/market-internals';
 import { detectExtremes } from '../../utils/extreme-detector';

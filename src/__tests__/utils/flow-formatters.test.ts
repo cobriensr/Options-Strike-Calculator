@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Tests for `flow-formatters` — pure number/currency/pct formatters
  * shared by the options-flow tables.

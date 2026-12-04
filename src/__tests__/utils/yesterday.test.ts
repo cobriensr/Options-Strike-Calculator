@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { resolveYesterday } from '../../utils/yesterday';
 import type { DaySummary } from '../../types/api';
