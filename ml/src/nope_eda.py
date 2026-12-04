@@ -45,6 +45,7 @@ except ImportError:
 from utils import (  # noqa: E402
     ML_ROOT,
     NOPE_FEATURES,
+    filter_by_completeness,
     load_data,
     save_section_findings,
     section,
@@ -89,10 +90,17 @@ MIN_N_FOR_TEST = 10  # Below this, we note "insufficient data" rather than test.
 
 
 def load_data_nope() -> pd.DataFrame:
-    """Join training_features (with NOPE columns) to outcomes."""
-    return load_data(
-        """
-        SELECT f.date,
+    """Join training_features (with NOPE columns) to outcomes.
+
+    Days below 80% completeness are dropped, like every other reader does (the
+    holidays, the days with no 10:00 view and the January 2026 days whose values
+    are leftovers of unknown time of day). The query selects feature_completeness
+    for that: without the column the filter does nothing.
+    """
+    return filter_by_completeness(
+        load_data(
+            """
+        SELECT f.date, f.feature_completeness,
                f.nope_t1, f.nope_t2, f.nope_t3, f.nope_t4,
                f.nope_am_mean, f.nope_am_sign_flips, f.nope_am_cum_delta,
                f.mt_ncp_t1, f.mt_npp_t1,
@@ -101,6 +109,7 @@ def load_data_nope() -> pd.DataFrame:
         LEFT JOIN outcomes o ON o.date = f.date
         ORDER BY f.date ASC
         """
+        )
     )
 
 

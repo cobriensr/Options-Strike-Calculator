@@ -180,3 +180,46 @@ def test_q5_returns_bucket_means(plot_dir) -> None:
         assert bucket["mean_abs_move"] >= 0
         assert bucket["n"] >= 0
     assert (plot_dir / "nope_magnitude_vs_move.png").exists()
+
+
+# ── Data loading keeps only complete days ───────────────────────────
+
+
+class TestLoadDataNopeKeepsCompleteDays:
+    """The NOPE EDA reads days at 80% completeness or more, like every reader."""
+
+    def test_drops_rows_below_080_and_keeps_080(self, monkeypatch, capsys):
+        frame = _make_nope_df(5)
+        frame["feature_completeness"] = [0.08, 0.23, 0.79, 0.80, 0.95]
+        queries: list[str] = []
+        monkeypatch.setattr(
+            nope_eda, "load_data", lambda query: queries.append(query) or frame
+        )
+
+        loaded = nope_eda.load_data_nope()
+
+        # 0.08, 0.23 and 0.79 go; 0.80 stays (the threshold is inclusive).
+        assert list(loaded.index) == list(frame.index[3:])
+        assert len(queries) == 1
+        out = capsys.readouterr().out
+        assert "Dropped 3 day(s) below 80% completeness" in out
+        for day in frame.index[:3]:
+            assert f"{day:%Y-%m-%d}" in out
+
+    def test_the_query_selects_the_completeness_it_filters_on(self, monkeypatch):
+        """Without the column in the SELECT the filter would do nothing."""
+        frame = _make_nope_df(3)
+        frame["feature_completeness"] = 0.95
+        queries: list[str] = []
+        monkeypatch.setattr(
+            nope_eda, "load_data", lambda query: queries.append(query) or frame
+        )
+
+        nope_eda.load_data_nope()
+
+        assert "f.feature_completeness" in queries[0]
+
+    def test_uses_the_shared_filter_not_a_copy_of_it(self):
+        import utils
+
+        assert nope_eda.filter_by_completeness is utils.filter_by_completeness

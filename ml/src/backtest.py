@@ -30,6 +30,7 @@ except ImportError:
 
 from utils import (
     ML_ROOT,
+    filter_by_completeness,
     load_data,
     save_section_findings,
     section,
@@ -83,7 +84,14 @@ CONFIDENCE_SIZING = {
 
 
 def load_data_backtest() -> pd.DataFrame:
-    return load_data("""
+    """The days the backtest trades: those at 80% completeness or more.
+
+    Like every other reader, the backtest drops days below that (the holidays,
+    the days with no 10:00 view and the January 2026 days whose snapshot values
+    are leftovers of unknown time of day) rather than simulate a trade on them.
+    """
+    return filter_by_completeness(
+        load_data("""
         SELECT f.*, o.settlement, o.day_open, o.day_high, o.day_low,
                o.day_range_pts, o.day_range_pct, o.close_vs_open,
                o.vix_close, o.vix1d_close,
@@ -95,6 +103,7 @@ def load_data_backtest() -> pd.DataFrame:
         LEFT JOIN day_labels l ON l.date = f.date
         ORDER BY f.date ASC
     """)
+    )
 
 
 # ── Trade Simulation ─────────────────────────────────────────
@@ -549,9 +558,14 @@ def print_report(
 def main() -> None:
     print("Loading data ...")
     df = load_data_backtest()
-    print(
-        f"  {len(df)} days loaded ({df.index.min():%Y-%m-%d} to {df.index.max():%Y-%m-%d})"
+    # No day at all has no date range to print: validate_dataframe below exits
+    # with its message, and formatting a NaT would raise first.
+    span = (
+        f"{df.index.min():%Y-%m-%d} to {df.index.max():%Y-%m-%d}"
+        if len(df)
+        else "no day complete enough"
     )
+    print(f"  {len(df)} days loaded ({span})")
 
     validate_dataframe(
         df,

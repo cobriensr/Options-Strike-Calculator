@@ -1586,3 +1586,68 @@ class TestPrintReport:
 
         captured = capsys.readouterr()
         assert "calibration is working" in captured.out.lower()
+
+
+# ── Data loading keeps only complete days ───────────────────────────
+
+
+def _completeness_frame(values: list[float]) -> pd.DataFrame:
+    """A backtest frame, one labeled day per completeness value."""
+    dates = pd.date_range("2026-01-05", periods=len(values), freq="B")
+    return pd.DataFrame(
+        {
+            "feature_completeness": values,
+            "structure_correct": True,
+            "recommended_structure": "IRON CONDOR",
+            "label_confidence": "HIGH",
+        },
+        index=dates,
+    )
+
+
+class TestLoadDataBacktestKeepsCompleteDays:
+    """The backtest reads days at 80% completeness or more, like every reader."""
+
+    def test_drops_rows_below_080_and_keeps_080(self, monkeypatch, capsys):
+        import backtest
+
+        frame = _completeness_frame([0.08, 0.23, 0.79, 0.80, 0.95])
+        queries: list[str] = []
+        monkeypatch.setattr(
+            backtest, "load_data", lambda query: queries.append(query) or frame
+        )
+
+        loaded = backtest.load_data_backtest()
+
+        # 0.08, 0.23 and 0.79 go; 0.80 stays (the threshold is inclusive).
+        assert list(loaded.index) == list(frame.index[3:])
+        assert len(queries) == 1
+        assert "FROM training_features" in queries[0]
+        out = capsys.readouterr().out
+        assert "Dropped 3 day(s) below 80% completeness" in out
+        for day in frame.index[:3]:
+            assert f"{day:%Y-%m-%d}" in out
+
+    def test_uses_the_shared_filter_not_a_copy_of_it(self):
+        import backtest
+        import utils
+
+        assert backtest.filter_by_completeness is utils.filter_by_completeness
+
+    def test_main_exits_cleanly_when_no_day_is_complete(self, monkeypatch, capsys):
+        import backtest
+
+        frame = _completeness_frame([0.08] * 10)
+        monkeypatch.setattr(backtest, "load_data", lambda query: frame)
+        monkeypatch.setattr(
+            backtest,
+            "simulate_strategy",
+            lambda *a, **k: pytest.fail("a strategy ran with no complete day"),
+        )
+
+        with pytest.raises(SystemExit):
+            backtest.main()
+
+        out = capsys.readouterr().out
+        assert "Dropped 10 day(s) below 80% completeness" in out
+        assert "Only 0 rows loaded" in out
