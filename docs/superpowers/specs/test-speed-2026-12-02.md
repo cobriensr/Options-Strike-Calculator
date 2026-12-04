@@ -440,6 +440,121 @@ saves CPU, which shortens the saturated window.
    candidates' baseline jsdom time was 299 s), plus the 30 backend files'
    103 s. Summed setup time down by most of the node files' 324 s.
 
+**As built (2026-12-04), three commits, each behind its own `npm run review`:**
+
+| Commit | Content |
+| --- | --- |
+| `aa42761a2` | 3.1 (`setup.ts`, `src/__tests__/setup-environment.node.test.ts` and `.jsdom.test.ts`); batch 1 (the 26 `api/` and 4 `scripts/_lib/` files, and the guard `scripts/_lib/test-environment-lines.test.mjs`); the history notes in this spec |
+| `9beec6456` | batch 2: the 47 files of `src/__tests__/utils` |
+| `76e17c044` | batch 3: 43 more `src/` files |
+
+- **3.1.** The dynamic import keeps jest-dom's matcher types, so no type-only
+  import was needed. Checked with a probe: `setup.ts` plus a file calling
+  `expect(document.body).toBeInTheDocument()`, type-checked alone. With the
+  import line removed tsc reports TS2339; with the dynamic import it is clean.
+  The full `npm run type-check` can't show this, because 17 test files import
+  `@testing-library/jest-dom` themselves.
+  - A node file's `expect` has no jest-dom matchers: reading one throws
+    `Invalid Chai property`, which is how the node test asserts it.
+  - Precondition re-checked before each batch: none of the 537 existing node
+    files, nor any of the 120 that moved, uses a jest-dom matcher, React or
+    Testing Library.
+- **3.2 candidates.** The 80 files of `dom-free-candidates.txt` all still
+  existed. A broader re-derivation of today's tree (`src/` test files with no
+  environment comment and none of the DOM-ish names as whole words, as against
+  the original's substring match) added 10 older pure files the list had
+  missed: `gexbot-ticker-order`, `periscope-trade-plan`, `session-quality`,
+  `utils/bwb`, `utils/component-formatters`, `utils/flow-formatters`,
+  `utils/format-magnitude`, `utils/periscope-formatting`,
+  `utils/portfolio-risk` and `GreekFlowPanel/__tests__/fmt-compact`. So 90
+  `src/` files, 120 in all with the backend's 30. The file counts in the list
+  were not the ones to trust: the batches are 30, 47 and 43.
+- **Every candidate passed under node and keeps the line.** None stayed on
+  jsdom. The borderline ones (`File` in `upload-validate`, `AudioContext` in
+  `audio-utils`, fake timers and `vi.stubGlobal` in `fetchWithRetry`, the
+  `App.*-wiring` files that read `App.tsx` as text) pass unchanged.
+- **Test counts and coverage, per batch** (each batch's files alone, with
+  coverage, before the change on a clean tree and after it; per-file test
+  names and statuses, then the coverage hit maps):
+
+  | Batch | Files | Tests before / after | Coverage before / after |
+  | --- | --- | --- | --- |
+  | 1 | 30 | 755 / 755 (754 passed, 1 skipped, both runs) | branch and function hits identical; statements identical except four `node:` builtin import lines, below |
+  | 2 | 47 | 1524 / 1524, all passed | identical, hit counts included |
+  | 3 | 43 | 1355 / 1355, all passed | identical, hit counts included |
+
+  The four exceptions in batch 1 are the `import ... from 'node:net'` and
+  `'node:crypto'` lines of `api/_lib/client-ip.ts`, `guest-auth.ts`,
+  `schwab.ts` and `secret-compare.ts`. Vite's client transform (jsdom) reports
+  such an import as a covered statement and its ssr transform (node) doesn't,
+  and it puts a call to an imported name at a different column. No executed
+  code changed. The total statement count in the report falls by those 4
+  covered statements (of about 44,000). Coverage covers `src/` and `api/`
+  only, so the four `scripts/_lib/` files are checked by test count alone.
+- **Guard.** `scripts/_lib/test-environment-lines.test.mjs` takes the `api/`
+  and `scripts/_lib/` globs from `TEST_INCLUDE` in `vite.config.ts` and fails
+  on any file with no environment comment, on a line of its own, before the
+  first import. It first failed on exactly the 30 files of batch 1.
+
+**As measured (2026-12-04, 10:06 CT, after `76e17c044`).** One full
+`vitest run --coverage` with `measure-under-lock.mjs`, holding the gate lock,
+in this worktree (`node_modules` the main checkout's, through the junction).
+
+| Measure | Baseline (2026-12-02, 20:52 CT) | After Phase 3 |
+| --- | --- | --- |
+| `cpuBefore` | 69% (5 s per-process sample, 11.1 of 16 cores) | 73% (5 s per-process sample, 11.6 of 16 cores); 76% (the script's 30 s sample, which the baseline run predates) |
+| Wall time | 1139 s | 481 s (vitest `Duration` 478 s) |
+| Files / tests | 958 / 31153 (`spawn` 27 files) | 964 / 31596 (`spawn` 31 files); 963 passed and 1 skipped; 31592 passed and 4 skipped |
+| Summed environment setup | 1809 s (424 jsdom files, median 3.2 s) | 1266 s (305 jsdom files, median 2.9 s; 659 node files, about 0 s) |
+| Summed setup-file time | 1004 s (jsdom median 1.5 s, node median 0.5 s) | 454 s (jsdom median 1.3 s, node median 22 ms) |
+| Summed import | 1020 s | 890 s |
+| Summed tests + hooks | 3817 s | 2487 s |
+| Summed transform | 124 s | 125 s |
+
+- **Not like for like.** The 10 retired `futures-derived-*` and
+  `futures-volume-null` files held 1528 s of tests and hooks in the baseline,
+  the 994 s recompute file among them, and that file was the critical path.
+  16 files were added since (the deps-sync, morning-features-repair and
+  late-snapshot-picks suites, and this phase's three), about 196 s of tests and
+  hooks. The 1139 s to 481 s drop can't be split between the retirement and
+  Phase 3. The sums of the 948 files present in both runs can:
+
+  | Sum over the 948 common files | Baseline | After | Change |
+  | --- | --- | --- | --- |
+  | environment | 1810 s | 1259 s | -551 s |
+  | setup file | 997 s | 451 s | -546 s |
+  | import | 955 s | 854 s | -100 s |
+  | tests + hooks | 2288 s | 2291 s | +3 s |
+
+  The 120 moved files alone (baseline, then after): environment 443 s to 0 s
+  (batch 1 103 s, batch 2 194 s, batch 3 146 s) and setup file 197 s to 3 s.
+  The expected figure was about 400 s of environment; the rest of the 551 s is
+  a faster jsdom median (2.9 s against 3.2 s) under a similar load.
+- **Targets.** Wall time is under the 600 s target at a `cpuBefore` of 73%,
+  within 10 points of the baseline's 69%. No `main`-project file is near the
+  300 s ceiling: the slowest is `futures-bars-pglite.test.ts` at 144 s
+  (`LotteryFinderSection.test.tsx` 112 s). The `main` project's CPU-bound span
+  (samples at 99% or more) is about 315 s, so the ceiling stays at 300 s.
+- **What is left.** The `spawn` project is the first 10 of the run's 32 CPU
+  samples (all below 98%), about 150 s, and its slowest file,
+  `spec-review-check.cli.test.mjs` (142 s), is as slow as the slowest `main`
+  file: open question 1. The costliest
+  imports left (each file's 15 slowest, so a floor): `@sentry/node` 350 s over
+  109 files, `@sentry/react` 139 s over 38, `zod` 136 s over 376, jest-dom 272 s
+  over the 305 jsdom files, Testing Library 154 s over the same, `user-event`
+  42 s over 48. jest-dom was 644 s in the baseline, and Testing Library 311 s.
+- **A first measured run was not clean.** It ran at 09:57 CT from PowerShell,
+  and `api/__tests__/vercel-ignore-command.test.ts` failed 5 tests with
+  `spawnSync sh ENOENT`: that test runs `sh`, and PowerShell's PATH has none.
+  The gate doesn't hit this, because `.npmrc` sets `script-shell` to Git's
+  bash. Run `measure-under-lock.mjs` with `C:\Program Files\Git\usr\bin` on the
+  PATH. That run: wall 460 s, `cpuBefore` 58% (5 s per-process sample) and 80%
+  (30 s sample), environment 1217 s, setup 460 s, import 925 s, tests 2348 s.
+  The table above is the second run, which passed.
+- **Results cache.** Both runs followed a full, passing suite run in this
+  checkout (the commit 3 gate), on `node_modules` shared through the junction.
+  Whether another session's gate wrote the cache in between was not checked.
+
 ### Phase 4: experiments, adopted only on measured gains (each small)
 
 Each is tried, measured with the tools above, and either adopted with
@@ -487,7 +602,7 @@ worktree's first full run is a warm-up that isn't measured.
 | 1 | `package.json`, `.gitignore`, `CLAUDE.md`, `docs/DEPLOYMENT.md` |
 | 2.1 (history: all of its files were retired in `975b8042f`) | `scripts/_lib/futures-derived-recompute-pglite.test.ts` (removed); `scripts/_lib/futures-derived-recompute-pglite.part1.test.ts` to `partN` (new, N ≥ 4); `scripts/_lib/futures-derived-recompute.mocks.ts` and `scripts/_lib/futures-derived-recompute.fixtures.ts` (new); `tsconfig.scripts.json`; comment fixes in `scripts/_lib/futures-derived-front-month-pglite.test.ts` and `scripts/_lib/futures-derived-frozen-pglite.test.ts` |
 | 2.2 (history: the two `futures-derived-*` files were retired in `975b8042f`) | `api/__tests__/futures-bars-pglite.test.ts` if it qualifies; `scripts/_lib/futures-derived-thin-roots-pglite.test.ts` and `scripts/_lib/futures-derived-front-month-pglite.test.ts` only if a clone qualifies; one per commit |
-| 3 | `src/__tests__/setup.ts`, two new small setup tests, `scripts/_lib/test-environment-lines.test.mjs` (new), about 110 test files (one added line each) |
+| 3 | `src/__tests__/setup.ts`, two new small setup tests (`src/__tests__/setup-environment.node.test.ts` and `.jsdom.test.ts`), `scripts/_lib/test-environment-lines.test.mjs` (new), 120 test files as built (one added line each: 30 + 47 + 43) |
 | 4 | per experiment; recorded here |
 
 ## Data dependencies
@@ -509,6 +624,8 @@ devDependency only if Phase 4.2 adopts it.
     650–700 s. That would be a miss, not a blocker.
   - On a miss, record the numbers here and go on to Phase 4, starting with
     4.4 (workers).
+  - Result (2026-12-04, after Phase 3): 481 s at a `cpuBefore` of 73%. Met,
+    but the retired futures files did most of it (Phase 3, "As measured").
 - **`clone()`:** adopted only if one clone costs under 25% of the per-test
   fixture it replaces.
 - **A fixture "dominates"** at 50% or more of its file's `duration`.
@@ -540,10 +657,12 @@ unverified, because each needs a test run:
 - the cost of `clone()` against `reset()` (measured 2026-12-03 for the two
   files in 2.2: a clone costs 54% of a `reset()` in thin-roots and 4.7 times
   one in front-month);
-- whether the 80 `src/` candidates pass under node;
+- whether the 80 `src/` candidates pass under node (checked 2026-12-04: all
+  90 candidates do, with the same tests and coverage);
 - the exact failure mode of the mock import cycle that Phase 2.1's
   two-module layout avoids;
-- whether a dynamic jest-dom import keeps its matcher types;
+- whether a dynamic jest-dom import keeps its matcher types (checked
+  2026-12-04: it does);
 - why the 110 files load `@sentry/node`, and whether happy-dom works with the
   suite.
 
