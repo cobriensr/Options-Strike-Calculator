@@ -231,10 +231,22 @@ function whereLines({ root, owner }) {
 /**
  * The fix for an install that is stale for the folder that holds it (or has no
  * record): the sync script, which takes the gate lock, so a gate or sync that is
- * running finishes first. Not a bare `npm ci`, which would race it.
+ * running finishes first. Not a bare `npm ci`, which would race it. And not a
+ * foreground run: a tool with a timeout (a Claude Bash call has 120 s) would cut
+ * `npm ci` off mid-install and leave the shared install half-written, so it is
+ * started detached, which returns at once and appends to the log.
  */
 function syncFix(owner) {
-  return `run \`node scripts/sync-deps.mjs\` in ${owner} (it queues on the gate lock, so it waits for a running gate or sync instead of racing it)`;
+  return `run \`node scripts/sync-deps.mjs --detach --log .claude/main-ff.log\` in ${owner} (it queues on the gate lock, so it waits for a running gate or sync instead of racing it, returns at once, and logs to that file: wait for \`sync-deps: synced\` or \`sync-deps: deps in sync\` there)`;
+}
+
+/**
+ * Is `folder` a main folder: a checkout whose `.git` is a folder? A linked
+ * worktree's `.git` is a file. Only a main folder has the `.claude/main-ff.log`
+ * that the post-push hook's sync writes to.
+ */
+function isMainFolder(folder) {
+  return lstatOrNull(path.join(folder, '.git'))?.isDirectory() === true;
 }
 
 /**
@@ -409,11 +421,15 @@ export function checkDepsSync(root) {
   const owner = path.dirname(installReal);
   const where = { root: rootReal, owner };
 
-  const recordFile = path.join(install, RECORD_FILE);
+  // By the real path: through a worktree's link, `install` names the root.
+  const recordFile = path.join(installReal, RECORD_FILE);
   const record = readPackages(recordFile);
   if ('problem' in record) {
+    const syncLog = isMainFolder(owner)
+      ? ` (its log is .claude/main-ff.log in ${owner})`
+      : '';
     return fail([
-      `${recordFile} ${record.problem}. The install is incomplete, or a sync is replacing it right now (its log is .claude/main-ff.log in ${owner}).`,
+      `${recordFile} ${record.problem}. The install is incomplete, or a sync is replacing it right now${syncLog}.`,
       ...whereLines(where),
       `Fix: ${syncFix(owner)}.`,
     ]);

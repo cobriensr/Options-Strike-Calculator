@@ -6,4 +6,4 @@ deps-sync: node_modules in F:\dev\strike-calculator is out of step with package-
 deps-sync:   root:  F:\dev\strike-calculator
 deps-sync:   owner: F:\dev\strike-calculator
 deps-sync:   @anthropic-ai/sdk: installed 0.102.0, package-lock.json wants 1.12.3
-deps-sync: Fix: run `npm ci` in F:\dev\strike-calculator, once no other test run, dev server or gate uses that install.
+deps-sync: Fix: run `node scripts/sync-deps.mjs --detach --log .claude/main-ff.log` in F:\dev\strike-calculator (it queues on the gate lock, so it waits for a running gate or sync instead of racing it, returns at once, and logs to that file: wait for `sync-deps: synced` or `sync-deps: deps in sync` there).

@@ -537,7 +537,7 @@ describe('when node_modules is stale', () => {
     expect(stdout).toContain(
       'fake npm ci --no-audit --no-fund --include=dev --color=false',
     );
-    // The check's lines say what was stale; its "Fix:" advice (run npm ci by
+    // The check's lines say what was stale; its "Fix:" advice (run the sync by
     // hand) would only confuse a log that shows the sync doing just that.
     expect(stdout).toContain(
       'x: installed 1.0.0, package-lock.json wants 2.0.0',

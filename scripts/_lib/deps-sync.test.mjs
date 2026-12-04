@@ -21,6 +21,7 @@ import {
   realpathSync,
   rmdirSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -113,10 +114,12 @@ const text = (result) => result.lines.join('\n');
 
 /**
  * The fix for an install that is stale for the folder that holds it: the sync
- * script, which queues on the gate lock, not `npm ci` run by hand.
+ * script, which queues on the gate lock, not `npm ci` run by hand, and started
+ * detached: a foreground run that a tool's timeout cuts off mid-install leaves
+ * the shared install half-written.
  */
 const syncFix = (owner) =>
-  `run \`node scripts/sync-deps.mjs\` in ${owner} (it queues on the gate lock, so it waits for a running gate or sync instead of racing it)`;
+  `run \`node scripts/sync-deps.mjs --detach --log .claude/main-ff.log\` in ${owner} (it queues on the gate lock, so it waits for a running gate or sync instead of racing it, returns at once, and logs to that file: wait for \`sync-deps: synced\` or \`sync-deps: deps in sync\` there)`;
 
 /**
  * Lockfile bodies whose `packages` map holds a value that is not an object.
@@ -382,6 +385,8 @@ describe('checkDepsSync: a checkout that holds its own install', () => {
     (_label, body, reason) => {
       const root = makeTempDir('deps-sync-norecord-');
       writeLock(root, LOCK_A);
+      // A main folder (its .git is a folder): the hook's sync logs here.
+      mkdirSync(path.join(root, '.git'));
       // A package folder and no usable hidden lockfile: a half-deleted install.
       mkdirSync(path.join(root, 'node_modules', 'some-package'), {
         recursive: true,
@@ -403,6 +408,35 @@ describe('checkDepsSync: a checkout that holds its own install', () => {
       // The sync queues behind a running one: no "wait until it is done" caveat.
       expect(text(result)).not.toContain('if no sync is running');
       expect(text(result)).not.toContain('npm ci');
+    },
+  );
+
+  // The hook syncs the main folder only, so only a main folder (its .git is a
+  // folder) has a .claude/main-ff.log that a sync writes. A linked worktree's
+  // .git is a file; a folder with none is no checkout of ours.
+  it.each([
+    ['a folder with no .git', () => ownCheckout(LOCK_A, INSTALLED_A)],
+    [
+      'a linked worktree that has its own install (its .git is a file)',
+      () => {
+        const { wt } = makeRepoFixture({ link: false });
+        writeRecord(wt, INSTALLED_A);
+        return wt;
+      },
+    ],
+  ])(
+    'names no sync log when the owner is not a main folder: %s',
+    (_label, makeRoot) => {
+      const root = makeRoot();
+      unlinkSync(path.join(root, 'node_modules', '.package-lock.json'));
+
+      const result = checkDepsSync(root);
+
+      expect(result.level).toBe('fail');
+      expect(result.lines[0]).toBe(
+        `${path.join(root, 'node_modules', '.package-lock.json')} is missing. The install is incomplete, or a sync is replacing it right now.`,
+      );
+      expect(text(result)).toContain(`Fix: ${syncFix(root)}.`);
     },
   );
 
@@ -585,6 +619,32 @@ describe('checkDepsSync: a shared install, no git needed', () => {
     expect(text(result)).not.toContain('wants 3.0.0');
     expect(text(result)).toContain(`Fix: ${syncFix(owner)}.`);
     expect(text(result)).not.toContain('npm ci');
+  });
+
+  it("names the owner's hidden lockfile, log and fix, not the root's, when the shared install has no record", () => {
+    const { owner, root } = makePlainShared({
+      ownerLock: LOCK_A,
+      installed: INSTALLED_A,
+      rootLock: LOCK_A,
+    });
+    // The owner is a main folder; its install keeps a package folder and loses
+    // the record: a sync is replacing it. The root reaches it through the link.
+    mkdirSync(path.join(owner, '.git'));
+    unlinkSync(path.join(owner, 'node_modules', '.package-lock.json'));
+
+    const result = checkDepsSync(root);
+
+    expect(result.level).toBe('fail');
+    expect(result.lines[0]).toBe(
+      `${path.join(owner, 'node_modules', '.package-lock.json')} is missing. The install is incomplete, or a sync is replacing it right now (its log is .claude/main-ff.log in ${owner}).`,
+    );
+    expect(text(result)).toContain(`root:  ${root}`);
+    expect(text(result)).toContain(`owner: ${owner}`);
+    const fix = result.lines.find((line) => line.startsWith('Fix:'));
+    expect(fix).toBe(`Fix: ${syncFix(owner)}.`);
+    // The root appears on its own line only, never in the line or the fix.
+    expect(result.lines[0]).not.toContain(root);
+    expect(fix).not.toContain(root);
   });
 
   it.each([
