@@ -18,6 +18,7 @@ import { PLOT_CALIBRATIONS } from './plot-analysis-calibration.js';
 const FEATURE_GROUPS = `
 <feature_groups>
 Column naming: a _10ct suffix means the value was cut at 10:00 CT, a prev_day_ prefix means the previous trading day's value, and a column with neither whose twin has one is the end-of-day version.
+Any saved entry whose "timing" is "end of day (research)", and any plot titled "(end of day, research)", is built from a column known only after 10:00 CT. Treat it as after-the-fact research, never as a morning predictor.
 
 VOLATILITY_FEATURES:
   vix — CBOE Volatility Index (30-day implied vol of SPX options). Higher = wider expected ranges, more premium but more risk.
@@ -123,12 +124,18 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 //
 // DRIFT RISK: these blocks are hand-abridged copies of functions in
 // ml/src/visualize.py and ml/src/clustering.py (mostly; also backtest.py,
-// phase2_early.py, flow_eda.py, nope_eda.py and pin_analysis.py), and nothing
-// checks them against those files. When a plot changes there, change its block
-// here too, or the analysis reads code that no longer produced the picture.
-// Last synced for the 10:00 CT features (tasks 9 to 11 of the morning-features
-// plan, 2026-12-02), on top of the options-volume sync (phase 3a/3b,
-// 2026-11-26):
+// flow_eda.py, nope_eda.py and pin_analysis.py), and nothing checks them
+// against those files. When a plot changes there, change its block here too, or
+// the analysis reads code that no longer produced the picture.
+// Last synced for the retired outputs (task 15 of the morning-features plan,
+// 2026-12-04), on top of the 10:00 CT features (tasks 9 to 11, 2026-12-02) and
+// the options-volume sync (phase 3a/3b, 2026-11-26):
+//   - the feature importance chart ranks no post-cut, retired or outcome column
+//     on the left and draws the newest morning-safe run, or a "No morning-safe
+//     model run yet" placeholder, on the right; the phase2_shap block is gone
+//     with its image;
+//   - the two end-of-day NOPE plots (flips and cumulative delta) carry
+//     "(end of day, research)" in their titles;
 //   - the cluster heatmap reads prev_day_opt_vol_pcr, charm_slope_10ct and
 //     dp_support_resistance_ratio_10ct, and no iv_open;
 //   - the same-day PCR is labeled end of day in both the correlation heatmap
@@ -449,6 +456,8 @@ const SRC_CONFIDENCE_OVER_TIME = `def plot_confidence_over_time(df: pd.DataFrame
     ax.set_title("Confidence Calibration Over Time")`;
 
 const SRC_FEATURE_IMPORTANCE_COMPARISON = `def plot_feature_importance_comparison(df: pd.DataFrame) -> None:
+    # Morning columns only: feature_cols leaves out the bookkeeping columns
+    # plus POST_CUT_COLUMNS, RETIRED_COLUMNS and OUTCOME_COLUMNS
     # EDA: point-biserial correlation with structure_correct
     for col in feature_cols:
         r, _p = stats.pointbiserialr(target, vals)
@@ -461,12 +470,17 @@ const SRC_FEATURE_IMPORTANCE_COMPARISON = `def plot_feature_importance_compariso
     # Left: EDA correlation ranking (blue horizontal bars)
     # Normalized |r| values, raw r values as text labels
 
-    # Right: XGBoost gain ranking (orange horizontal bars)
-    # Read from latest ml/experiments/phase2_early_*.json
-    # Cyan border on features that appear in BOTH lists
+    # Right: XGBoost gain ranking (orange horizontal bars) of the run with the
+    # latest timestamp among ml/experiments/phase2_early_*.json saved with
+    # "morning_safe": true; each name is cut at its first "__" (num__x -> x)
+    run = newest_morning_safe_experiment()
+    # No such run: no bars, and the panel says NO_MORNING_SAFE_RUN
+    # ("No morning-safe model run yet")
+    # Cyan border on features that appear in BOTH lists (only with bars)
 
     fig.suptitle("Where Do Statistics and ML Agree?")
-    # Footer: "Cyan border = feature appears in both top lists"`;
+    # Footer, only when the right panel has bars:
+    # "Cyan border = feature appears in both top lists"`;
 
 const SRC_BACKTEST_EQUITY = `def plot_equity_curves(strategies, metrics) -> None:
     fig, ax = plt.subplots(figsize=(14, 7))
@@ -540,29 +554,6 @@ const SRC_CLUSTERS_HEATMAP = `def save_plots(X_pca, labels, k, df) -> None:
     im = ax2.imshow(means_z.values, cmap="RdBu_r", aspect="auto",
                     vmin=-2, vmax=2)
     ax2.set_title("Cluster Feature Profiles (z-scored)")`;
-
-const SRC_PHASE2_SHAP = `def generate_shap_plot(model, X, plot_dir) -> bool:
-    # Uses shap.TreeExplainer on the XGBoost model
-    explainer = shap.TreeExplainer(model)
-    shap_values = explainer.shap_values(X)
-
-    # For multi-class, shap_values is a list of arrays
-    # Select the class with the most variance in SHAP values
-    if isinstance(shap_values, list):
-        variances = [np.var(sv) for sv in shap_values]
-        best_class = int(np.argmax(variances))
-        shap.summary_plot(shap_values[best_class], X,
-                          show=False, max_display=15)
-    else:
-        shap.summary_plot(shap_values, X, show=False, max_display=15)
-
-    # SHAP beeswarm: each dot is one day, x = SHAP value,
-    # color = feature value (blue=low, red=high)
-    # Top 15 features by mean |SHAP|
-
-    # XGBoost multiclass: PCS=0, CCS=1, IC=2
-    # Walk-forward cross-validation (TimeSeriesSplit)
-    # Features: 100+ from ALL_NUMERIC_FEATURES + one-hot charm`;
 
 const SRC_PIN_SETTLEMENT = `# Pin settlement plot generation:
     # Scatter of prox-centroid prediction error vs abs error
@@ -793,9 +784,9 @@ const SRC_NOPE_FLIPS_VS_RANGE = `def q3_flips_vs_range(df: pd.DataFrame) -> dict
 
     fig, ax = plt.subplots(figsize=(8, 5))
     # Scatter: orange dots with blue dashed trendline (polyfit)
-    # X-axis: AM NOPE sign flips (count of sign changes pre-11:00 ET)
+    # X-axis: AM NOPE sign flips (count of sign changes 09:30-11:30 ET)
     # Y-axis: Day range (pts)
-    # Title includes Spearman rho and p-value`;
+    # Title includes Spearman rho and p-value, then " (end of day, research)"`;
 
 const SRC_NOPE_CUMDELTA_VS_MOVE = `def q4_cumdelta_vs_move(df: pd.DataFrame) -> dict:
     cum = d["nope_am_cum_delta"].astype(float)  # sum of signed NOPE readings AM
@@ -808,7 +799,7 @@ const SRC_NOPE_CUMDELTA_VS_MOVE = `def q4_cumdelta_vs_move(df: pd.DataFrame) -> 
     # Gray crosshair lines at x=0 and y=0
     # X-axis: AM cumulative NOPE delta (call_delta - put_delta)
     # Y-axis: Close - Open (pts)
-    # Title includes Pearson r and p-value`;
+    # Title includes Pearson r and p-value, then " (end of day, research)"`;
 
 const SRC_NOPE_MAGNITUDE_VS_MOVE = `def q5_magnitude_vs_move(df: pd.DataFrame) -> dict:
     mag = d["nope_t1"].abs()
@@ -1014,8 +1005,8 @@ ${plotRefBlock(
 ${plotRefBlock(
   'feature_importance_comparison',
   SRC_FEATURE_IMPORTANCE_COMPARISON,
-  'Side-by-side comparison of two feature ranking methods. Left: EDA point-biserial correlation with structure correctness (normalized |r|, top 15 features). Right: XGBoost gain from the Phase 2 classifier (normalized gain, top 10 features from the latest experiment file). Features that appear in both top lists have cyan borders in the right panel, indicating strong agreement between statistical correlation and ML-learned importance. The left panel ranks every numeric column of the table, including end-of-day columns with no _10ct or prev_day_ suffix; a high rank for one of those is hindsight, not a signal anyone had at 10:00 CT. The cyan border matches by exact column name, so an end-of-day column never matches its _10ct twin in the XGBoost list.',
-  'Focus on: (1) features with cyan borders — these are the highest-confidence predictors because both statistical and ML methods agree, (2) features that rank high in EDA but low in XGBoost (or vice versa) — these may have non-linear effects that one method captures but not the other, (3) which features rank at the top, and whether gamma_asymmetry_10ct and gex_vol (which the live system prompt treats as context only) deserve more weight than that — judge from the plot, and do not assume either belongs near the top, (4) any surprising features in the top 5 — features that were not expected to be predictive may reveal new trading signals, (5) whether dark pool or max pain features appear — their absence would confirm the EDA finding that they lack standalone predictive power.',
+  'Side-by-side comparison of two feature ranking methods. Left: EDA point-biserial correlation with structure correctness (normalized |r|, top 15 features). The left panel ranks no column from the end-of-day (post-cut), retired or outcome sets. Right: XGBoost gain (normalized, top 10 features) of the newest morning-safe model run. There may be no such run: then the right panel holds only the text "No morning-safe model run yet", with no bars, and there is no model to compare the left ranking against. When it has bars, features in both top lists have cyan borders, indicating agreement between statistical correlation and ML-learned importance; the border matches by plain column name (the num__ or cat__ prefix of a saved XGBoost name is cut first). The eda section of the underlying data ranks more columns than this chart: its entries tagged "end of day (research)" are not drawn.',
+  'If the right panel is the "No morning-safe model run yet" placeholder, there is no model to compare: say so in one sentence, analyze the left ranking alone, and skip points (1) and (2), which need the right panel. Do not describe an XGBoost ranking from any other source. Focus on: (1) features with cyan borders — these are the highest-confidence predictors because both statistical and ML methods agree, (2) features that rank high in EDA but low in XGBoost (or vice versa) — these may have non-linear effects that one method captures but not the other, (3) which features rank at the top, and whether gamma_asymmetry_10ct and gex_vol (which the live system prompt treats as context only) deserve more weight than that — judge from the plot, and do not assume either belongs near the top, (4) any surprising features in the top 5 — features that were not expected to be predictive may reveal new trading signals, (5) whether dark pool or max pain features appear — their absence would confirm the EDA finding that they lack standalone predictive power.',
 )}
 
 ${plotRefBlock(
@@ -1037,13 +1028,6 @@ ${plotRefBlock(
   SRC_CLUSTERS_HEATMAP,
   'Z-scored heatmap of mean feature values per cluster for 8 interpretive features: VIX, VIX1D/VIX ratio, GEX OI, Flow Agreement, Charm Slope (charm_slope_10ct, the ladder as of 10:00 CT), Aggregate Net Gamma, DP Support/Resistance Ratio (dp_support_resistance_ratio_10ct, the prints made by 10:00 CT), and previous-day Options PCR (prev_day_opt_vol_pcr, the PCR known at 10:00 CT). All eight are known by 10:00 CT. Values are z-scored within each feature column, displayed on a RdBu_r colormap from -2 (blue) to +2 (red). This enables visual identification of what makes each cluster distinctive.',
   'Focus on: (1) the defining features of each cluster — which features show extreme z-scores (> |1.5|)? These are the cluster signatures, (2) whether clusters map to interpretable trading regimes — e.g., one cluster with high VIX + negative GEX = "stress regime," another with low VIX + positive GEX = "calm regime," (3) whether flow agreement and charm slope co-vary with VIX/GEX — this reveals whether microstructure features carry independent information beyond the volatility regime, (4) clusters with mixed signals (e.g., high VIX but positive GEX) — these edge cases may be where the trading system struggles most.',
-)}
-
-${plotRefBlock(
-  'phase2_shap',
-  SRC_PHASE2_SHAP,
-  'SHAP beeswarm plot from the XGBoost multiclass classifier that predicts PCS/CCS/IC. Each dot represents one training day, positioned horizontally by its SHAP value (impact on model output) and colored by feature value (blue = low value, red = high value). Features are ranked top-to-bottom by mean absolute SHAP value. The plot shows the class with the most variance in SHAP values (typically CCS, as it is the majority class). The model uses 100+ features with walk-forward TimeSeriesSplit cross-validation.',
-  'IMPORTANT: Do NOT explain what SHAP values are or how beeswarm plots work generically — assume the reader knows. Focus entirely on TRADING-SPECIFIC findings: (1) name the top 3-5 features and state specifically what each one means for PCS vs CCS vs IC selection — e.g., "high VIX1D pushes SHAP toward CCS, meaning elevated intraday vol expectations favor call-side premium selling," (2) identify which features have MONOTONIC effects (clean red/blue separation) vs NON-LINEAR effects (mixed colors) and state the trading implication of each — monotonic features can be used as simple threshold rules, non-linear ones need interaction terms, (3) cross-reference the SHAP ranking against the live system Rule 8 flow weighting hierarchy and the EDA correlation ranking — name specific disagreements and whether they suggest the live weights should be adjusted, (4) identify features where the model disagrees with the live system — these are the highest-value findings for prompt calibration, (5) features near zero SHAP should be named as removal candidates with the specific token-count savings in the live prompt if they were dropped.',
 )}
 
 ${plotRefBlock(
@@ -1154,14 +1138,14 @@ ${plotRefBlock(
 ${plotRefBlock(
   'nope_flips_vs_range',
   SRC_NOPE_FLIPS_VS_RANGE,
-  'Scatter plot of morning NOPE sign flips (x-axis) vs full-day SPX range in points (y-axis). AM sign flips count how many times NOPE crossed zero during the pre-11:00 ET morning session — frequent sign changes indicate oscillating options flow with no consistent directional pressure. Orange dots with blue trendline. Spearman rho and p-value in the title.',
+  'Scatter plot of morning NOPE sign flips (x-axis) vs full-day SPX range in points (y-axis). AM sign flips count how many times NOPE crossed zero during the 09:30-11:30 ET morning window — frequent sign changes indicate oscillating options flow with no consistent directional pressure. Orange dots with blue trendline. Spearman rho and p-value in the title. The plot title ends "(end of day, research)": the AM window is 09:30-11:30 ET (08:30-10:30 CT), which closes after the 10:00 CT cut, so this sets an aggregate that was not complete at 10:00 CT against how the day ended. It is after-the-fact research, not a morning signal.',
   'Focus on: (1) the Spearman rho sign and significance — a positive rho (more flips → wider range) would validate sign flips as a chop/volatility indicator; the system could use high-flip mornings as a caution signal for iron condor risk, (2) the practical threshold — is there a flip count above which ranges are consistently wider (e.g., >4 flips → range > 30 pts)? This would become a binary rule for the live system, (3) whether the relationship is linear or has a threshold effect — the trendline may be flat for 0-2 flips and steep for 3+, which means a simple correlation underestimates the signal at the extremes, (4) sample size and the flip count distribution — if most days have 0-1 flips and only 3-4 days have 4+ flips, the tail is unreliable, (5) cross-reference with GEX regime: do high-flip + negative-GEX days produce the widest ranges? This interaction would compound the risk signal.',
 )}
 
 ${plotRefBlock(
   'nope_cumdelta_vs_move',
   SRC_NOPE_CUMDELTA_VS_MOVE,
-  'Scatter plot of AM cumulative NOPE delta (x-axis) vs full-session SPX close-minus-open move in points (y-axis). The cumulative delta sums all signed NOPE readings during the morning session — a large positive value means persistent call-delta pressure, large negative means persistent put-delta pressure. Green dots = up days, red dots = down days. Blue trendline. Pearson r and p-value in title.',
+  'Scatter plot of AM cumulative NOPE delta (x-axis) vs full-session SPX close-minus-open move in points (y-axis). The cumulative delta sums all signed NOPE readings during the morning session — a large positive value means persistent call-delta pressure, large negative means persistent put-delta pressure. Green dots = up days, red dots = down days. Blue trendline. Pearson r and p-value in title. The plot title ends "(end of day, research)": the AM window is 09:30-11:30 ET (08:30-10:30 CT), which closes after the 10:00 CT cut, so this sets an aggregate that was not complete at 10:00 CT against how the day ended. It is after-the-fact research, not a morning signal.',
   'Focus on: (1) the Pearson r direction and significance — a positive r means AM cumulative call-delta pressure predicts upward closes (the intuitive direction); state the exact r and p, (2) the trendline slope in practical terms — how many points of close-open move does each unit of cumulative NOPE delta predict? This translates directly to strike selection offset, (3) whether green (up) and red (down) dots separate cleanly along the trendline or intermix — clean separation validates the signal for directional trading; intermixing means the signal carries noise, (4) outliers — any large cumulative delta day with opposite settlement direction is a failure case worth investigating (market override of options flow signal), (5) how this cross-references Market Tide / flow-agreement signals — if cumulative NOPE delta agrees with Market Tide direction, the conjunction may be the highest-conviction filter available to the system.',
 )}
 

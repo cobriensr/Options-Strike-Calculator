@@ -31,7 +31,6 @@ describe('plot-analysis-calibration.ts', () => {
         'backtest_equity',
         'clusters_pca',
         'clusters_heatmap',
-        'phase2_shap',
         'pin_settlement',
         'pin_time_decay',
         'pin_composite',
@@ -56,6 +55,10 @@ describe('plot-analysis-calibration.ts', () => {
         expect(PLOT_CALIBRATIONS).toHaveProperty(name);
       }
       expect(Object.keys(PLOT_CALIBRATIONS)).toHaveLength(expectedPlots.length);
+    });
+
+    it('has no phase2_shap entry: its image and its model section are gone', () => {
+      expect(PLOT_CALIBRATIONS).not.toHaveProperty('phase2_shap');
     });
 
     it('has string values for every key', () => {

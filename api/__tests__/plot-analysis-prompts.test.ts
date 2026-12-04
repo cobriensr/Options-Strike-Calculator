@@ -22,7 +22,6 @@ vi.mock('../_lib/plot-analysis-calibration.js', () => ({
     backtest_equity: '',
     clusters_pca: '',
     clusters_heatmap: '',
-    phase2_shap: '',
     pin_settlement: '',
     pin_time_decay: '',
     pin_composite: '',
@@ -759,19 +758,90 @@ describe('plot-analysis-prompts.ts', () => {
     });
 
     describe('feature_importance_comparison', () => {
-      it('says the left panel ranks every numeric column, hindsight columns included, and that the cyan match is by exact name', () => {
-        const context = tagText(
-          plotBlock('feature_importance_comparison'),
-          'feature_context',
-        );
+      const context = () =>
+        tagText(plotBlock('feature_importance_comparison'), 'feature_context');
 
-        expect(context).toContain(
-          'The left panel ranks every numeric column of the table, including end-of-day columns with no _10ct or prev_day_ suffix; a high rank for one of those is hindsight, not a signal anyone had at 10:00 CT.',
+      it('says the left panel ranks no end-of-day, retired or outcome column, as visualize.py does', () => {
+        expect(context()).toContain(
+          'The left panel ranks no column from the end-of-day (post-cut), retired or outcome sets.',
         );
-        expect(context).toContain(
-          'The cyan border matches by exact column name, so an end-of-day column never matches its _10ct twin in the XGBoost list.',
+        expect(context()).not.toContain(
+          'ranks every numeric column of the table',
         );
       });
+
+      it('says the right panel is the newest morning-safe run, or the placeholder with no model to compare', () => {
+        expect(context()).toContain(
+          'XGBoost gain (normalized, top 10 features) of the newest morning-safe model run',
+        );
+        expect(context()).toContain(
+          'There may be no such run: then the right panel holds only the text "No morning-safe model run yet", with no bars, and there is no model to compare the left ranking against.',
+        );
+        expect(context()).not.toContain('Phase 2 classifier');
+        expect(context()).not.toContain('latest experiment file');
+      });
+
+      it('says the cyan border is drawn only with bars and matches by plain column name', () => {
+        expect(context()).toContain(
+          'When it has bars, features in both top lists have cyan borders',
+        );
+        expect(context()).toContain(
+          'the border matches by plain column name (the num__ or cat__ prefix of a saved XGBoost name is cut first)',
+        );
+      });
+
+      it('says the eda section ranks more columns than the chart, its end-of-day entries not drawn', () => {
+        expect(context()).toContain(
+          'The eda section of the underlying data ranks more columns than this chart: its entries tagged "end of day (research)" are not drawn.',
+        );
+      });
+
+      it('tells the analysis to say so and rank the left panel alone when the right panel is the placeholder', () => {
+        const g = tagText(
+          plotBlock('feature_importance_comparison'),
+          'analysis_guidance',
+        );
+
+        expect(g).toContain(
+          'If the right panel is the "No morning-safe model run yet" placeholder, there is no model to compare: say so in one sentence, analyze the left ranking alone, and skip points (1) and (2), which need the right panel. Do not describe an XGBoost ranking from any other source.',
+        );
+      });
+
+      it('copies the right panel of visualize.py: the newest morning-safe run, the placeholder, bars-only border', () => {
+        const block = plotBlock('feature_importance_comparison');
+
+        expect(block).toContain('newest_morning_safe_experiment()');
+        expect(block).toContain('"morning_safe": true');
+        expect(block).toContain('NO_MORNING_SAFE_RUN');
+        expect(block).toContain('"No morning-safe model run yet"');
+        expect(block).not.toContain('Read from latest ml/experiments');
+      });
+    });
+
+    describe('end-of-day (research) label', () => {
+      it('tells the analysis to treat an entry or plot labeled end of day (research) as after-the-fact research, never a morning predictor', () => {
+        const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf('<feature_groups>');
+        const firstGroup = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
+          '\nVOLATILITY_FEATURES:',
+        );
+
+        expect(PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, firstGroup)).toContain(
+          'Any saved entry whose "timing" is "end of day (research)", and any plot titled "(end of day, research)", is built from a column known only after 10:00 CT. Treat it as after-the-fact research, never as a morning predictor.',
+        );
+      });
+
+      it.each(['nope_flips_vs_range', 'nope_cumdelta_vs_move'])(
+        '%s says its title is end of day, research, over a window that closes after 10:00 CT',
+        (name) => {
+          const context = tagText(plotBlock(name), 'feature_context');
+
+          expect(context).toContain(
+            'The plot title ends "(end of day, research)": the AM window is 09:30-11:30 ET (08:30-10:30 CT), which closes after the 10:00 CT cut, so this sets an aggregate that was not complete at 10:00 CT against how the day ended. It is after-the-fact research, not a morning signal.',
+          );
+          expect(context).not.toContain('pre-11:00 ET');
+          expect(plotBlock(name)).toContain('then " (end of day, research)"');
+        },
+      );
     });
 
     describe('clusters_heatmap', () => {
@@ -915,7 +985,7 @@ describe('plot-analysis-prompts.ts', () => {
   });
 
   // ============================================================
-  // Plot reference blocks — all 21 must be present
+  // Plot reference blocks — all 20 must be present
   // ============================================================
   describe('plot reference blocks', () => {
     const allPlots = [
@@ -936,7 +1006,6 @@ describe('plot-analysis-prompts.ts', () => {
       'backtest_equity',
       'clusters_pca',
       'clusters_heatmap',
-      'phase2_shap',
       'pin_settlement',
       'pin_time_decay',
       'pin_composite',
@@ -948,6 +1017,10 @@ describe('plot-analysis-prompts.ts', () => {
           `<plot_reference name="${name}">`,
         );
       }
+    });
+
+    it('has no phase2_shap block: its image and its model section are gone', () => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain('phase2_shap');
     });
 
     it('each plot_reference block contains source_code', () => {
@@ -1040,9 +1113,9 @@ describe('plot-analysis-prompts.ts', () => {
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('Claude Analysis');
     });
 
-    it('phase2_shap block contains SHAP code', () => {
-      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('generate_shap_plot');
-      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('shap.TreeExplainer');
+    it('carries no SHAP code, since the phase2_shap plot is gone', () => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain('generate_shap_plot');
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain('shap.TreeExplainer');
     });
 
     it('pin_settlement block contains scatter code', () => {
@@ -1084,9 +1157,9 @@ describe('plot-analysis-prompts.ts', () => {
       const matches = PLOT_ANALYSIS_SYSTEM_PROMPT.match(
         /<calibration_example\/>/g,
       );
-      // Should have one per plot (36 total)
+      // Should have one per plot (35 total)
       expect(matches).not.toBeNull();
-      expect(matches!.length).toBe(36);
+      expect(matches!.length).toBe(35);
     });
 
     it('does not contain filled calibration example tags when all empty', () => {
@@ -1139,7 +1212,6 @@ describe('plot-analysis-prompts.ts (with calibration)', () => {
         backtest_equity: '',
         clusters_pca: '',
         clusters_heatmap: '',
-        phase2_shap: '',
         pin_settlement: '',
         pin_time_decay: '',
         pin_composite: '',
@@ -1170,9 +1242,9 @@ describe('plot-analysis-prompts.ts (with calibration)', () => {
     );
 
     // Other plots should still use the self-closing tag
-    // 36 total plots - 1 filled (correlations) = 35 self-closing
+    // 35 total plots - 1 filled (correlations) = 34 self-closing
     const selfClosing = prompt.match(/<calibration_example\/>/g);
     expect(selfClosing).not.toBeNull();
-    expect(selfClosing!.length).toBe(35);
+    expect(selfClosing!.length).toBe(34);
   });
 });

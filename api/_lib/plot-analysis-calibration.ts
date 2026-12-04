@@ -26,7 +26,6 @@ export const PLOT_CALIBRATIONS: Record<string, string> = {
   backtest_equity: '',
   clusters_pca: '',
   clusters_heatmap: '',
-  phase2_shap: '',
   pin_settlement: '',
   pin_time_decay: '',
   pin_composite: '',
