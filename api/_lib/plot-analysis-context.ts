@@ -4,6 +4,12 @@
  * Maps each plot to the relevant sections of findings.json so the
  * user message sent to Claude contains only the data pertinent to
  * the plot being analyzed.
+ *
+ * eda.py saves its structure accuracy, confidence calibration, flow
+ * reliability, majority baseline and two predictor rankings nested under
+ * `eda`. The same names at the top level of the row (and `phase2`) are
+ * retired: no script writes them, so a plot that named one would read frozen
+ * April values. A plot that wants one of those results names `eda`.
  */
 
 export interface PlotReference {
@@ -16,38 +22,38 @@ export interface PlotReference {
 /** Maps plot filename (without .png) to its metadata */
 export const PLOT_REFERENCES: Record<string, PlotReference> = {
   correlations: {
-    findingsKeys: ['eda', 'top_correctness_predictors', 'top_range_predictors'],
+    findingsKeys: ['eda'],
     description:
       'Feature correlation heatmap of 24 key ML features across ' +
       'volatility, GEX, flow, dark pool, options volume, and IV groups',
   },
   range_by_regime: {
-    findingsKeys: ['eda', 'top_range_predictors'],
+    findingsKeys: ['eda'],
     description:
       'Box plots of SPX day range (pts) segmented by charm pattern, ' +
       'VIX regime, and GEX OI regime with individual day swarm overlay',
   },
   flow_reliability: {
-    findingsKeys: ['flow_reliability'],
+    findingsKeys: ['eda'],
     description:
       'Horizontal bar chart ranking 7 flow sources by directional ' +
       'prediction accuracy with Wilson confidence intervals',
   },
   gex_vs_range: {
-    findingsKeys: ['eda', 'top_correctness_predictors'],
+    findingsKeys: ['eda'],
     description:
       'Scatter plot of GEX OI (billions) vs day range (pts), ' +
       'dual-panel colored by charm pattern and structure correctness',
   },
   timeline: {
-    findingsKeys: ['eda', 'structure_accuracy', 'confidence_calibration'],
+    findingsKeys: ['eda'],
     description:
       '4-panel daily timeline: range bars with structure labels, ' +
       'VIX/VIX1D lines, GEX OI bars, and flow agreement bars ' +
       'with red shading on failure days',
   },
   structure_confidence: {
-    findingsKeys: ['structure_accuracy', 'confidence_calibration'],
+    findingsKeys: ['eda'],
     description:
       'Dual-panel: stacked bar of structure accuracy (PCS/CCS/IC) ' +
       'and bar chart of confidence calibration (HIGH/MODERATE/LOW) ' +
@@ -60,50 +66,51 @@ export const PLOT_REFERENCES: Record<string, PlotReference> = {
       'mean/median annotations and individual day swarm overlay',
   },
   stationarity: {
-    findingsKeys: ['eda', 'top_range_predictors'],
+    findingsKeys: ['eda'],
     description:
       'Multi-panel rolling mean chart for VIX, GEX OI, day range, ' +
       'flow agreement, DP premium, options PCR, and IV open to ' +
       'assess feature stationarity over the dataset window',
   },
   failure_heatmap: {
-    findingsKeys: ['eda', 'structure_accuracy', 'top_correctness_predictors'],
+    findingsKeys: ['eda'],
     description:
       '2D heatmap of structure accuracy by GEX OI regime (x) ' +
       'and VIX regime (y) with cell annotations showing accuracy ' +
       'rate and sample size',
   },
   dark_pool_vs_range: {
-    findingsKeys: ['eda', 'top_correctness_predictors'],
+    findingsKeys: ['eda'],
     description:
       'Dual scatter: dark pool total premium ($B) vs day range, ' +
       'colored by support/resistance ratio and by structure correctness',
   },
   cone_consumption: {
-    findingsKeys: ['eda', 'top_correctness_predictors'],
+    findingsKeys: ['eda'],
     description:
       'Dual-panel: histogram of opening range cone % consumed at ' +
       'entry by correctness, and bar chart of accuracy by cone ' +
       'consumption bucket',
   },
   prev_day_transition: {
-    findingsKeys: ['eda', 'top_correctness_predictors'],
+    findingsKeys: ['eda'],
     description:
       'Dual scatter: previous day range vs today range, and ' +
       'previous day VIX change vs today range, with failure markers',
   },
   confidence_over_time: {
-    findingsKeys: ['confidence_calibration', 'structure_accuracy'],
+    findingsKeys: ['eda'],
     description:
       'Rolling accuracy time series (overall, HIGH, MODERATE) ' +
       'with failure markers and 90% target reference line',
   },
   feature_importance_comparison: {
-    findingsKeys: ['top_correctness_predictors', 'phase2'],
+    findingsKeys: ['eda'],
     description:
       'Side-by-side: EDA point-biserial correlation ranking vs ' +
-      'XGBoost gain ranking for top features, with cyan border ' +
-      'highlighting features that appear in both lists',
+      'XGBoost gain ranking of the newest morning-safe model run (or a ' +
+      '"No morning-safe model run yet" placeholder when there is none), ' +
+      'with cyan border highlighting features that appear in both lists',
   },
   backtest_equity: {
     findingsKeys: ['backtest'],
@@ -125,13 +132,6 @@ export const PLOT_REFERENCES: Record<string, PlotReference> = {
       'Z-scored feature heatmap showing mean feature values per ' +
       'cluster for VIX, VIX1D/VIX ratio, GEX OI, flow agreement, ' +
       'charm slope, dark pool S/R ratio, options PCR, and IV open',
-  },
-  phase2_shap: {
-    findingsKeys: ['phase2'],
-    description:
-      'SHAP beeswarm plot from XGBoost multiclass classifier ' +
-      'showing top 15 feature contributions to structure prediction ' +
-      'with color encoding feature value magnitude',
   },
   pin_settlement: {
     findingsKeys: ['pin_analysis'],

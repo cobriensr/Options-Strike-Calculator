@@ -96,7 +96,11 @@ function getPlotFindings(
 ): string {
   if (!findings) return 'No findings data available.';
 
-  // Map plot names to findings sections
+  // Map plot names to findings sections. eda.py saves its accuracy, calibration,
+  // flow-reliability, baseline and predictor results nested under `eda`, so a
+  // plot that reads them names `eda`. The same keys at the top level of the row
+  // (and `phase2`) are retired: no script writes them, so naming one would feed
+  // Claude frozen April values.
   const sectionMap: Record<string, string[]> = {
     correlations: ['eda', 'dataset'],
     timeline: ['eda', 'dataset'],
@@ -106,20 +110,20 @@ function getPlotFindings(
     range_by_regime: ['eda', 'dataset'],
     gex_vs_range: ['eda', 'dataset'],
     day_of_week: ['eda', 'dataset'],
-    structure_confidence: ['eda', 'phase2', 'dataset'],
-    confidence_over_time: ['eda', 'phase2', 'dataset'],
+    structure_confidence: ['eda', 'dataset'],
+    confidence_over_time: ['eda', 'dataset'],
     backtest_equity: ['backtest', 'dataset'],
-    failure_heatmap: ['phase2', 'dataset'],
+    failure_heatmap: ['eda', 'dataset'],
     clusters_pca: ['clustering', 'dataset'],
     clusters_heatmap: ['clustering', 'dataset'],
-    feature_importance_comparison: ['clustering', 'phase2', 'dataset'],
+    feature_importance_comparison: ['clustering', 'eda', 'dataset'],
     pin_settlement: ['pin_analysis', 'dataset'],
     pin_time_decay: ['pin_analysis', 'dataset'],
     pin_composite: ['pin_analysis', 'dataset'],
     prev_day_transition: ['eda', 'dataset'],
     cone_consumption: ['eda', 'dataset'],
     structure_by_vix: ['eda', 'dataset'],
-    rolling_accuracy: ['phase2', 'eda', 'dataset'],
+    rolling_accuracy: ['eda', 'dataset'],
     flow_by_vix: ['eda', 'dataset'],
     pnl_distribution: ['backtest', 'dataset'],
     cluster_transitions: ['clustering', 'dataset'],

@@ -676,4 +676,159 @@ describe('POST /api/ml/analyze-plots', () => {
     expect(errorChunk.error).toBe('Plot analysis failed');
     expect(errorChunk.message).toBe('Unknown error');
   });
+
+  // ── Which findings sections each plot's analysis reads ────
+  // The section map is private to the handler, so these tests read what it
+  // sends to Claude: the <underlying_data> JSON of each plot's user message.
+  describe('findings slice per plot', () => {
+    // Top-level keys of ml/findings.json that no script writes any more
+    // (removed in 7b0e5fb6b). The production row keeps them until the owner's
+    // refresh, so a plot that still named one would read frozen April values.
+    const REMOVED_KEYS = [
+      'phase2',
+      'structure_accuracy',
+      'confidence_calibration',
+      'flow_reliability',
+      'majority_baseline',
+      'top_correctness_predictors',
+      'top_range_predictors',
+    ];
+
+    // Every plot the handler maps, and the sections its analysis reads. The
+    // six nested keys eda.py writes (structure_accuracy, confidence_calibration,
+    // flow_reliability, majority_baseline, top_correctness_predictors,
+    // top_range_predictors) live under `eda`.
+    const EXPECTED_SECTIONS: Record<string, string[]> = {
+      correlations: ['dataset', 'eda'],
+      timeline: ['dataset', 'eda'],
+      stationarity: ['dataset', 'health'],
+      flow_reliability: ['dataset', 'eda'],
+      dark_pool_vs_range: ['dataset', 'eda'],
+      range_by_regime: ['dataset', 'eda'],
+      gex_vs_range: ['dataset', 'eda'],
+      day_of_week: ['dataset', 'eda'],
+      structure_confidence: ['dataset', 'eda'],
+      confidence_over_time: ['dataset', 'eda'],
+      backtest_equity: ['backtest', 'dataset'],
+      failure_heatmap: ['dataset', 'eda'],
+      clusters_pca: ['clustering', 'dataset'],
+      clusters_heatmap: ['clustering', 'dataset'],
+      feature_importance_comparison: ['clustering', 'dataset', 'eda'],
+      pin_settlement: ['dataset', 'pin_analysis'],
+      pin_time_decay: ['dataset', 'pin_analysis'],
+      pin_composite: ['dataset', 'pin_analysis'],
+      prev_day_transition: ['dataset', 'eda'],
+      cone_consumption: ['dataset', 'eda'],
+      structure_by_vix: ['dataset', 'eda'],
+      rolling_accuracy: ['dataset', 'eda'],
+      flow_by_vix: ['dataset', 'eda'],
+      pnl_distribution: ['backtest', 'dataset'],
+      cluster_transitions: ['clustering', 'dataset'],
+      flow_q1_distributions: ['dataset', 'flow_eda'],
+      flow_q2_time_of_day: ['dataset', 'flow_eda'],
+      flow_q3_directional: ['dataset', 'flow_eda'],
+      flow_q4_returns_by_rule: ['dataset', 'flow_eda'],
+      flow_q5_premium_vs_return: ['dataset', 'flow_eda'],
+      nope_direction_by_sign: ['dataset', 'nope_eda'],
+      nope_mt_agreement: ['dataset', 'nope_eda'],
+      nope_flips_vs_range: ['dataset', 'nope_eda'],
+      nope_cumdelta_vs_move: ['dataset', 'nope_eda'],
+      nope_magnitude_vs_move: ['dataset', 'nope_eda'],
+    };
+
+    /** A findings row that holds every section, the removed keys included. */
+    function everySectionFindings(): Record<string, unknown> {
+      const sections = new Set([
+        ...Object.values(EXPECTED_SECTIONS).flat(),
+        ...REMOVED_KEYS,
+      ]);
+      return Object.fromEntries(
+        [...sections].map((name) => [name, { section: name }]),
+      );
+    }
+
+    /** Runs the handler over `plots` and returns the slice each one was sent. */
+    async function slicesSentFor(
+      plots: string[],
+      findings: Record<string, unknown> | null,
+    ): Promise<Record<string, Record<string, unknown>>> {
+      mockList.mockResolvedValueOnce({
+        blobs: plots.map((p) => makeBlobEntry(`ml-plots/latest/${p}.png`)),
+      });
+      // The first query loads the findings row; every later one is an upsert.
+      mockDbFn
+        .mockResolvedValueOnce(findings ? [{ findings }] : [])
+        .mockResolvedValue([]);
+      mockBlobGet.mockImplementation(async () => makeBlobGetResult());
+      mockStream.mockImplementation(() =>
+        mockStreamReturn(makeFinalMessage('{"what_it_means":"ok"}')),
+      );
+
+      const res = mockResponse();
+      await handler(makeAuthRequest(), res);
+
+      const final = JSON.parse(res._chunks.at(-1)!);
+      expect(final.failed).toEqual([]);
+      expect(final.analyzed).toBe(plots.length);
+
+      const sent: Record<string, Record<string, unknown>> = {};
+      for (const call of mockStream.mock.calls) {
+        const request = call[0] as {
+          messages: { content: { type: string; text?: string }[] }[];
+        };
+        const text = request.messages[0]!.content[0]!.text!;
+        const match =
+          /^Analyze the plot: (\S+)\n\n<underlying_data>\n([\s\S]*)\n<\/underlying_data>$/.exec(
+            text,
+          );
+        expect(match, text).not.toBeNull();
+        sent[match![1]!] = JSON.parse(match![2]!);
+      }
+      return sent;
+    }
+
+    it('sends each plot exactly the sections it maps to, never a removed top-level key', async () => {
+      const plots = Object.keys(EXPECTED_SECTIONS);
+      const sent = await slicesSentFor(plots, everySectionFindings());
+
+      expect(Object.keys(sent).sort()).toEqual([...plots].sort());
+      for (const plot of plots) {
+        const keys = Object.keys(sent[plot]!).sort();
+        expect(keys, plot).toEqual(EXPECTED_SECTIONS[plot]);
+        for (const removed of REMOVED_KEYS) {
+          expect(keys, `${plot} must not read ${removed}`).not.toContain(
+            removed,
+          );
+        }
+      }
+    });
+
+    it('reads the nested eda section for the six predictor and accuracy keys', async () => {
+      const eda = {
+        structure_accuracy: { 'IRON CONDOR': { rate: 0.9 } },
+        top_correctness_predictors: [{ feature: 'vix', r: 0.4 }],
+      };
+      const sent = await slicesSentFor(['structure_confidence'], {
+        dataset: { total_days: 150 },
+        eda,
+        structure_accuracy: { frozen: 'april' },
+        phase2: { frozen: 'april' },
+      });
+
+      expect(sent['structure_confidence']).toEqual({
+        dataset: { total_days: 150 },
+        eda,
+      });
+    });
+
+    it('gives a plot with no map entry only the dataset section, so a stale phase2_shap blob reads no phase2', async () => {
+      const sent = await slicesSentFor(
+        ['phase2_shap', 'not_a_plot'],
+        everySectionFindings(),
+      );
+
+      expect(sent['phase2_shap']).toEqual({ dataset: { section: 'dataset' } });
+      expect(sent['not_a_plot']).toEqual({ dataset: { section: 'dataset' } });
+    });
+  });
 });
