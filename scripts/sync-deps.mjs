@@ -30,7 +30,7 @@
  *    Gates in every worktree share the install, so none may run while it is
  *    replaced; they queue behind the holder and print its name.
  * 4. Run `--install` through the gate runner (gate-runner.mjs), so its 75 min
- *    hold cap, its process-tree kill and the lock's release are the gate's
+ *    hold cap, its hold-cap kill and the lock's release are the gate's
  *    own, and what waiting gates are told stays true. `--install`:
  *    - checks again (another sync may have run while this one waited);
  *    - removes the `.npm-ci-moved/` folders earlier syncs left (not when

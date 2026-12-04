@@ -24,7 +24,11 @@ const MINUTE_MS = 60_000;
  */
 export const KILL_WAIT_MS = 10_000;
 
-/** How long reading the process list may take. It only feeds one log line. */
+/**
+ * How long reading the process list may take. The list feeds the cap line and,
+ * on Windows, decides which processes the kill stops: past this limit the
+ * runner stops only the chain's shell and says its children may survive.
+ */
 const LIST_TIMEOUT_MS = 10_000;
 
 /** A process list is a few hundred lines; this is far above any real one. */
@@ -159,8 +163,12 @@ function listProcesses(platform) {
   const windows = platform === 'win32';
   // The system's own tools, by absolute path: nothing here comes from PATH.
   // The fields go pid, parent pid, start time, command line: the command line
-  // stays last, so one that holds a tab still parses whole, and one that holds
-  // a line break still parses up to the break.
+  // stays last, so one that holds a tab still parses whole. A command line
+  // that holds a line break would end its own line there and leave the rest as
+  // a line that could parse as a process of its own, and the listing decides
+  // kills; so the breaks are flattened to a space in the listing command
+  // itself (a missing command line stays empty). The parser still ignores any
+  // line that is not a whole entry, as a second line of defence.
   const [file, args, line] = windows
     ? [
         systemPath('WindowsPowerShell', 'v1.0', 'powershell.exe'),
@@ -168,7 +176,7 @@ function listProcesses(platform) {
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          'Get-CimInstance Win32_Process | ForEach-Object { $created = $null; if ($_.CreationDate) { $created = $_.CreationDate.ToFileTimeUtc() }; ($_.ProcessId, $_.ParentProcessId, $created, $_.CommandLine) -join [char]9 }',
+          "Get-CimInstance Win32_Process | ForEach-Object { $created = $null; if ($_.CreationDate) { $created = $_.CreationDate.ToFileTimeUtc() }; ($_.ProcessId, $_.ParentProcessId, $created, ($_.CommandLine -replace '[\\r\\n]+', ' ')) -join [char]9 }",
         ],
         /^(?<pid>\d+)\t(?<ppid>\d+)\t(?<created>\d*)\t(?<cmd>.*)$/,
       ]

@@ -65,9 +65,17 @@ through a reused parent process ID.
    ticks) to the tab-joined line, and the parser reads it into
    `created: number | null`.
    - The field goes third, before the command line, which stays last:
-     `^(\d+)\t(\d+)\t(\d*)\t(.*)$`. A command line holding a newline then
-     still parses up to the break, as today, instead of dropping its process
-     and that process's subtree.
+     `^(\d+)\t(\d+)\t(\d*)\t(.*)$`. A command line holding a tab then still
+     parses whole.
+   - Line breaks in a command line are flattened to a space in the PowerShell
+     command itself: `($_.CommandLine -replace '[\r\n]+', ' ')`, and a missing
+     command line stays empty. Otherwise the break would end the process's own
+     line, and the rest could parse as an entry of its own (a continuation
+     that starts `<digits>\t<digits>\t<digits>\t`), with a parent of the
+     command line's choosing, in a listing that now decides kills. The parser
+     stays as a second line of defence: a line that is not a whole entry is
+     no process, and a command line holding a break parses up to it instead of
+     dropping its process and that process's subtree.
    - A process whose `CreationDate` is missing yields an empty field. It must
      not break its line or the listing. A bare
      `$_.CreationDate.ToFileTimeUtc()` throws on a null and drops that row, so
@@ -309,11 +317,22 @@ Notes for a later reader:
 - The listing's PowerShell line sets `$created = $null` and fills it only when
   `CreationDate` is set, then joins pid, parent pid, start time and command
   line with a tab. Read on this box it gave 639 parsed lines of 639, none
-  without a start time.
+  without a start time. Line breaks in a command line are flattened to a space
+  there (`-replace '[\r\n]+', ' '`, null staying empty), so a break cannot end
+  a process's line or leave a continuation that parses as a process of its
+  own. A test starts a real process whose command line holds a break followed
+  by text shaped like a listing line, runs the runner's own listing command
+  (taken from the call it makes at the cap) for real, and expects one line for
+  that process holding both halves, no line for the forged entry, and a line
+  for the System process, which has no command line. It runs on Windows only.
 - The listing parser is private. It is tested through `runGate` at the cap
   (CRLF lines, an empty start-time field, a command line holding a tab or a
   line break), where its output decides which pids are killed and what the cap
   line names.
+- The walk compares each child with the parent it names, never with the
+  shell: a process started mid-chain that names a dead parent whose pid a
+  newer process took is older than that parent but newer than the shell. The
+  unit test and the `chainListing` fixture both hold such a process.
 - The Windows kill calls `process.kill` for every pid in the set, the shell
   included and last, as Design 4 reads. The shell-only paths (no listing, no
   checked shell) use `child.kill('SIGKILL')`, as Design 5 reads.

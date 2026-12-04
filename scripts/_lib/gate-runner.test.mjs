@@ -205,7 +205,7 @@ async function hitWindowsCap({
   const error = vi.spyOn(console, 'error').mockImplementation(() => {});
   const kill = vi.spyOn(process, 'kill').mockImplementation(killImplementation);
   const tools = fakeTools({ list, listFails });
-  const { child } = fakeChain(4242);
+  const { child, spawn } = fakeChain(4242);
 
   const run = runGate({
     stepsCmd: 'x',
@@ -224,6 +224,7 @@ async function hitWindowsCap({
     result,
     kill,
     child,
+    spawn,
     tools,
     lines,
     capLine: lines.find((line) => line.includes('hold cap')),
@@ -453,6 +454,10 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     // depth 1, 4244 at 2, 4246 at 3). 5000 says its parent is 4243 but was
     // started before it: the parent pid is a dead process's, reused. The two
     // processes below 5000 are deeper than the chain and newer than it.
+    // 5003 is the late case: it started after the shell (10) but before the
+    // parent it names, 4246 (13), as when a process started mid-chain names a
+    // dead parent whose pid a newer process then took. Only a check against
+    // the named parent, not the shell, leaves it out.
     const chainListing = [
       winLine(4, 0, startedAt(0), 'System'),
       winLine(4242, 1, startedAt(10), 'bash.exe -c "node a.js && echo never"'),
@@ -468,6 +473,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       winLine(5000, 4243, startedAt(5), 'msedgewebview2.exe --foreign-root'),
       winLine(5001, 5000, startedAt(20), 'msedgewebview2.exe --foreign-child'),
       winLine(5002, 5001, startedAt(21), 'msedgewebview2.exe --foreign-leaf'),
+      winLine(5003, 4246, startedAt(12), 'node.exe foreign-late-child'),
       winLine(9999, 1, startedAt(1), 'unrelated'),
     ].join('\n');
 
@@ -504,10 +510,14 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       const spawnSync = vi.spyOn(childProcess, 'spawnSync');
       const execFileSync = vi.spyOn(childProcess, 'execFileSync');
 
-      const { tools } = await hitWindowsCap({ list: chainListing });
+      const { tools, spawn } = await hitWindowsCap({ list: chainListing });
 
       expect(tools.listings).toHaveLength(1);
       expect(tools.others).toEqual([]);
+      // The one spawn is the chain itself: a kill done through a tool started
+      // with spawn would show here.
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(spawn.mock.calls[0][0]).toBe('x');
       expect(spawnSync).not.toHaveBeenCalled();
       expect(execFileSync).not.toHaveBeenCalled();
     });
@@ -1006,11 +1016,14 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
       writeFileSync(trigger, 'go');
     }
 
-    expect(await soon(run, 'the chain to exit', CHILD_TIMEOUT)).toBe(5);
+    const result = await soon(run, 'the chain to exit', CHILD_TIMEOUT);
+    // A chain seen to be gone has its pid forgotten, so the clean-up never
+    // kills whatever Windows hands that pid to next. One still alive stays
+    // recorded, for the clean-up to stop, whatever the assertions below say.
+    if (!isAlive(chainPid)) chainPid = undefined;
+    expect(result).toBe(5);
     expect(aliveAtRelease).toBe(false);
-    // The chain was seen to be gone: its pid is forgotten, so the clean-up
-    // never kills whatever Windows hands that pid to next.
-    chainPid = undefined;
+    expect(chainPid).toBeUndefined();
     expect(lock.release).toHaveBeenCalledTimes(1);
     expectSignalListenersRestored(before);
   });
@@ -1023,7 +1036,17 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
       ]);
       expect(isAlive(gone)).toBe(false);
       const spawnSync = vi.spyOn(childProcess, 'spawnSync');
-      const kill = vi.spyOn(process, 'kill');
+      // Signal 0 (the liveness check) goes to the real kill. Anything else
+      // would send a real signal to a pid that may be somebody else's by now,
+      // so it throws instead; the clean-up swallows that, which the call
+      // record below does not.
+      const realKill = process.kill.bind(process);
+      const kill = vi
+        .spyOn(process, 'kill')
+        .mockImplementation((pid, signal) => {
+          if (signal === 0) return realKill(pid, 0);
+          throw new Error(`clean-up sent ${signal} to ${pid}`);
+        });
 
       killRecorded(gone);
       killRecorded(undefined);
@@ -1129,14 +1152,22 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
     );
 
     expect(result).toBe(1);
+    // Each pid is forgotten the moment it is seen dead, not when both are: if
+    // the outer node dies and the inner one does not (the regression this test
+    // is for), the clean-up must not still hold the outer's pid for the rest
+    // of the wait, when Windows may have handed it to somebody else's process.
     await waitFor(
-      () => !isAlive(tree.outer) && !isAlive(tree.inner),
+      () => {
+        for (const name of ['outer', 'inner']) {
+          if (tree[name] !== undefined && !isAlive(tree[name])) {
+            tree[name] = undefined;
+          }
+        }
+        return tree.outer === undefined && tree.inner === undefined;
+      },
       'the chain and its grandchild to die',
       CHILD_TIMEOUT,
     );
-    // Both were seen to die: their pids are forgotten, so the clean-up never
-    // kills whatever Windows hands those pids to next.
-    tree = undefined;
     expect(lock.release).toHaveBeenCalledTimes(1);
     expectSignalListenersRestored(before);
     const lines = error.mock.calls.map((call) => String(call[0]));
@@ -1144,6 +1175,48 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
     expect(capLine).toContain(`${HOLD_CAP_MS / 60_000} min`);
     expect(capLine).toContain('gate-runner-inner-marker');
   });
+
+  it.runIf(process.platform === 'win32')(
+    'reads one line per process from the real Windows listing: a line break in a command line is flattened, and a process with no command line keeps its line',
+    async () => {
+      // A real process whose command line holds a line break, and after it
+      // text shaped like a listing line (pid, parent pid, start time, command).
+      // Unflattened, the break would end the process's own line and the rest
+      // would parse as an entry of its own, with a parent of the forger's
+      // choosing. 99999 is no pid Windows hands out (pids are multiples of 4).
+      const forged = '99999\t4242\t134000000000000000\tforged-entry';
+      const probe = childProcess.spawn(
+        process.execPath,
+        [
+          '-e',
+          'setTimeout(() => {}, 120000)',
+          `first-half-marker\n${forged} second-half-marker`,
+        ],
+        { stdio: 'ignore', windowsHide: true },
+      );
+      cleanups.push(() => probe.kill());
+
+      // The runner's own listing command, taken from the call it makes at the
+      // cap, and run for real.
+      const { tools } = await hitWindowsCap({ list: '' });
+      const { file, args } = tools.listings[0];
+      const output = childProcess.execFileSync(file, args, {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: CHILD_TIMEOUT,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      const lines = output.split('\n').map((line) => line.replace(/\r$/, ''));
+
+      const own = lines.filter((line) => line.startsWith(`${probe.pid}\t`));
+      expect(own).toHaveLength(1);
+      expect(own[0]).toContain('first-half-marker');
+      expect(own[0]).toContain('second-half-marker');
+      expect(lines.some((line) => line.startsWith('99999\t'))).toBe(false);
+      // The System process has no command line: its line stays, the field empty.
+      expect(lines).toContainEqual(expect.stringMatching(/^4\t0\t\d+\t$/));
+    },
+  );
 });
 
 /** The parent pid alone decides: the rule on every platform but Windows. */
@@ -1154,6 +1227,26 @@ const BY_START_TIME = { checkCreation: true };
 
 /** A listing entry; `created` is a start time, or null when unknown. */
 const proc = (pid, ppid, cmd, created = null) => ({ pid, ppid, cmd, created });
+
+/**
+ * A listing entry whose command line throws if it is read a second time. The
+ * walk reads a process's command once, when it takes the process in, so a walk
+ * that visits one twice (a cycle with no visited set) fails by name at once,
+ * instead of looping until the worker runs out of memory.
+ */
+function readOnce(pid, ppid, created) {
+  let reads = 0;
+  return {
+    pid,
+    ppid,
+    created,
+    get cmd() {
+      reads += 1;
+      if (reads > 1) throw new Error(`process ${pid} was visited twice`);
+      return `p${pid}`;
+    },
+  };
+}
 
 describe('chainProcesses, with start times (the Windows rule)', () => {
   // The chain: 10 (the root) -> 11 -> 12. 50 names 11 as its parent but is
@@ -1253,30 +1346,36 @@ describe('chainProcesses, with start times (the Windows rule)', () => {
     });
   });
 
+  it('compares a child with the parent it names, not with the shell', () => {
+    // A 40 minute chain: 60 started 20 minutes in and names 12, whose pid is a
+    // newer process's (started at 40 minutes) after the real parent died. 60
+    // is newer than the shell (0) and than 11 (1 s), but older than 12.
+    const walk = chainProcesses(
+      10,
+      [
+        proc(10, 1, 'root', startedAt(0)),
+        proc(11, 10, 'a', startedAt(1)),
+        proc(12, 11, 'b', startedAt(2400)),
+        proc(60, 12, 'late impostor', startedAt(1200)),
+      ],
+      BY_START_TIME,
+    );
+
+    expect(walk.descendants.map(({ pid }) => pid)).toEqual([11, 12]);
+  });
+
   it('visits each process once, so a listing that points back at itself ends', () => {
     // Pids are reused, so a listing can hold a cycle: 10's parent is 12, and
-    // 12 is below 10. Each entry throws if its command is read twice, so a
-    // walk that goes round the cycle fails at once instead of running on.
-    const readOnce = (pid, ppid, created) => {
-      let reads = 0;
-      return {
-        pid,
-        ppid,
-        created,
-        get cmd() {
-          reads += 1;
-          if (reads > 1) throw new Error(`process ${pid} was visited twice`);
-          return `p${pid}`;
-        },
-      };
-    };
-
+    // 12 is below 10. Every start time is equal, so the start-time rule lets
+    // each entry through and only the visited set can end the walk. An entry
+    // throws if its command is read twice (readOnce), so a walk that goes
+    // round the cycle fails by name instead of running on.
     const walk = chainProcesses(
       10,
       [
         readOnce(10, 12, startedAt(0)),
-        readOnce(11, 10, startedAt(1)),
-        readOnce(12, 11, startedAt(2)),
+        readOnce(11, 10, startedAt(0)),
+        readOnce(12, 11, startedAt(0)),
       ],
       BY_START_TIME,
     );
@@ -1320,9 +1419,12 @@ describe('chainProcesses, by parent pid alone (every platform but Windows)', () 
   });
 
   it('visits each process once, so a listing that points back at itself ends', () => {
+    // Here nothing but the visited set can end a cycle. Without it the walk
+    // would run until the heap is gone, so each entry throws if its command is
+    // read twice (readOnce) and the failure comes by name.
     const walk = chainProcesses(
       10,
-      [proc(11, 10, 'a'), proc(10, 11, 'b')],
+      [readOnce(11, 10, null), readOnce(10, 11, null)],
       BY_PARENT_PID,
     );
 
