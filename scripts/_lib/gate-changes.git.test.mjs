@@ -1,0 +1,276 @@
+// @vitest-environment node
+
+/**
+ * Tests for scripts/_lib/gate-changes.mjs: `changedPaths`, the git listing
+ * that tells the gate which files changed since origin/main. Real git against
+ * throwaway repos, with git config isolated from the developer's. The module
+ * runs git in the current directory, so each test moves into its own repo.
+ * Spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design 1.
+ */
+
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { changedPaths } from './gate-changes.mjs';
+import { LOCAL_ENV_VARS, git as moduleGit } from './git-run.mjs';
+import { git, makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
+
+// The real git runner, wrapped so that one test can make it throw.
+vi.mock('./git-run.mjs', async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, git: vi.fn(actual.git) };
+});
+
+setupScratchGit();
+
+// A git hook exports GIT_DIR and GIT_INDEX_FILE, and changedPaths runs git
+// with process.env, so they would aim it at the real repository.
+beforeAll(() => {
+  for (const name of LOCAL_ENV_VARS) vi.stubEnv(name, undefined);
+});
+
+const testsDir = process.cwd();
+
+afterEach(() => {
+  process.chdir(testsDir);
+});
+
+/** Write a file under `dir`, with the folders it needs. */
+function put(dir, name, text) {
+  const file = path.join(dir, name);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, text);
+}
+
+/**
+ * A scratch repo whose one commit holds `files`, with refs/remotes/origin/main
+ * on it unless `remote` is false, and the test's directory moved into it.
+ */
+function makeRepo(files, { remote = true } = {}) {
+  const repo = makeTempDir('gate-changes-');
+  git(repo, 'init', '-q', '-b', 'main');
+  for (const [name, text] of Object.entries(files)) put(repo, name, text);
+  git(repo, 'add', '--all');
+  git(repo, 'commit', '-q', '-m', 'the origin/main commit');
+  if (remote) git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  process.chdir(repo);
+  return repo;
+}
+
+/** Commit one file, with a message of its own. */
+function commitFile(repo, name, text, message) {
+  put(repo, name, text);
+  git(repo, 'add', '--', name);
+  git(repo, 'commit', '-q', '-m', message);
+}
+
+describe('changedPaths', () => {
+  it('lists an unpushed commit, a staged file, an unstaged edit and an untracked file, sorted, and leaves out an ignored one', () => {
+    const repo = makeRepo({
+      '.gitignore': 'ignored.log\n',
+      'tracked.txt': 'tracked\n',
+    });
+    const mergeBase = git(repo, 'rev-parse', 'HEAD');
+    commitFile(repo, 'unpushed.txt', 'unpushed\n', 'an unpushed commit');
+    put(repo, 'staged.txt', 'staged\n');
+    git(repo, 'add', '--', 'staged.txt');
+    put(repo, 'tracked.txt', 'edited\n');
+    put(repo, 'Untracked.txt', 'untracked\n');
+    put(repo, 'ignored.log', 'ignored\n');
+
+    // Code-unit order, as gate-plan.mjs sorts: the capital comes first.
+    expect(changedPaths()).toEqual({
+      paths: ['Untracked.txt', 'staged.txt', 'tracked.txt', 'unpushed.txt'],
+      mergeBase,
+    });
+  });
+
+  it('gives no paths, with the merge-base, when nothing changed', () => {
+    const repo = makeRepo({ 'tracked.txt': 'tracked\n' });
+
+    expect(changedPaths()).toEqual({
+      paths: [],
+      mergeBase: git(repo, 'rev-parse', 'HEAD'),
+    });
+  });
+
+  it('uses the merge-base, not origin/main itself, when origin/main has moved on', () => {
+    const repo = makeRepo({ 'base.txt': 'base\n' });
+    const mergeBase = git(repo, 'rev-parse', 'HEAD');
+    commitFile(repo, 'mine.txt', 'mine\n', 'my unpushed commit');
+    git(repo, 'switch', '-q', '-c', 'theirs', mergeBase);
+    commitFile(repo, 'theirs.txt', 'theirs\n', 'a commit pushed meanwhile');
+    git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    git(repo, 'switch', '-q', 'main');
+
+    // diff against origin/main would list theirs.txt, which this branch lacks.
+    expect(changedPaths()).toEqual({ paths: ['mine.txt'], mergeBase });
+  });
+
+  it.each([
+    ['staged', true],
+    ['not staged', false],
+  ])(
+    'lists a file put back to its origin/main content after an unpushed commit changed it, %s',
+    (_label, stage) => {
+      const repo = makeRepo({ 'restored.txt': 'original\n' });
+      commitFile(repo, 'restored.txt', 'changed\n', 'change the file');
+      put(repo, 'restored.txt', 'original\n');
+      if (stage) git(repo, 'add', '--', 'restored.txt');
+
+      // Against the merge-base the file is unchanged. Against HEAD it is not,
+      // and the pre-commit hook sees it as staged.
+      expect(changedPaths().paths).toEqual(['restored.txt']);
+    },
+  );
+
+  it('lists a file that was staged and then put back in the work tree, which the hook still sees as staged', () => {
+    const repo = makeRepo({ 'tracked.txt': 'tracked\n' });
+    put(repo, 'tracked.txt', 'the staged copy\n');
+    git(repo, 'add', '--', 'tracked.txt');
+    put(repo, 'tracked.txt', 'tracked\n');
+
+    expect(changedPaths().paths).toEqual(['tracked.txt']);
+  });
+
+  it('lists a deletion by its path, committed, staged or not staged', () => {
+    const repo = makeRepo({
+      'gone-committed.txt': 'one\n',
+      'gone-staged.txt': 'two\n',
+      'gone-unstaged.txt': 'three\n',
+      'kept.txt': 'four\n',
+    });
+    git(repo, 'rm', '-q', '--', 'gone-committed.txt');
+    git(repo, 'commit', '-q', '-m', 'delete one file');
+    git(repo, 'rm', '-q', '--', 'gone-staged.txt');
+    unlinkSync(path.join(repo, 'gone-unstaged.txt'));
+
+    expect(changedPaths().paths).toEqual([
+      'gone-committed.txt',
+      'gone-staged.txt',
+      'gone-unstaged.txt',
+    ]);
+  });
+
+  it('lists both sides of a rename, committed or staged', () => {
+    const repo = makeRepo({
+      'committed-old.txt':
+        'a file that is long enough for git to see it move\n',
+      'staged-old.txt':
+        'another file, long enough for git to see it move too\n',
+    });
+    git(repo, 'mv', 'committed-old.txt', 'committed-new.txt');
+    git(repo, 'commit', '-q', '-m', 'rename one file');
+    git(repo, 'mv', 'staged-old.txt', 'staged-new.txt');
+
+    expect(changedPaths().paths).toEqual([
+      'committed-new.txt',
+      'committed-old.txt',
+      'staged-new.txt',
+      'staged-old.txt',
+    ]);
+  });
+
+  it('returns a name with a space and non-ASCII letters as it is, never quoted', () => {
+    const repo = makeRepo({ 'base.txt': 'base\n' });
+    commitFile(repo, 'dir é/ü file.md', 'committed\n', 'an awkward name');
+    put(repo, 'a b é.md', 'untracked\n');
+    put(repo, 'staged é.md', 'staged\n');
+    git(repo, 'add', '--', 'staged é.md');
+
+    expect(changedPaths().paths).toEqual([
+      'a b é.md',
+      'dir é/ü file.md',
+      'staged é.md',
+    ]);
+  });
+
+  it.each([
+    ['HEAD', () => 'HEAD'],
+    ['the merge-base', (mergeBase) => mergeBase],
+  ])('lists a file named like %s', (_label, nameFor) => {
+    const repo = makeRepo({ 'base.txt': 'base\n' });
+    const name = nameFor(git(repo, 'rev-parse', 'HEAD'));
+    // Without a `--`, `git diff <rev>` stops at a file of the same name:
+    // "ambiguous argument: both revision and filename".
+    put(repo, name, 'not a revision\n');
+
+    expect(changedPaths().paths).toEqual([name]);
+  });
+
+  it('measures from the base it is given', () => {
+    const repo = makeRepo({ 'base.txt': 'base\n' }, { remote: false });
+    commitFile(repo, 'first.txt', 'first\n', 'the first commit');
+    git(repo, 'branch', 'release');
+    const mergeBase = git(repo, 'rev-parse', 'HEAD');
+    commitFile(repo, 'second.txt', 'second\n', 'the second commit');
+
+    expect(changedPaths({ base: 'release' })).toEqual({
+      paths: ['second.txt'],
+      mergeBase,
+    });
+  });
+
+  it('still works on a detached HEAD, with the same answer as the branch', () => {
+    const repo = makeRepo({ 'base.txt': 'base\n' });
+    commitFile(repo, 'unpushed.txt', 'unpushed\n', 'an unpushed commit');
+    put(repo, 'untracked.txt', 'untracked\n');
+    const onBranch = changedPaths();
+
+    git(repo, 'switch', '-q', '--detach', git(repo, 'rev-parse', 'HEAD'));
+
+    expect(git(repo, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('HEAD');
+    expect(changedPaths()).toEqual(onBranch);
+    expect(onBranch.paths).toEqual(['unpushed.txt', 'untracked.txt']);
+  });
+});
+
+describe('changedPaths when git cannot say', () => {
+  it('gives null when there is no origin/main', () => {
+    const repo = makeRepo({ 'base.txt': 'base\n' }, { remote: false });
+    put(repo, 'untracked.txt', 'untracked\n');
+
+    expect(changedPaths()).toBeNull();
+  });
+
+  it('gives null when the base it is given does not exist', () => {
+    makeRepo({ 'base.txt': 'base\n' });
+
+    expect(changedPaths({ base: 'origin/no-such-branch' })).toBeNull();
+  });
+
+  it('gives null outside a repository', () => {
+    process.chdir(makeTempDir('gate-changes-no-repo-'));
+
+    expect(changedPaths()).toBeNull();
+  });
+
+  it('gives null, not the paths found so far, when a listing after the merge-base fails', () => {
+    const repo = makeRepo({ 'tracked.txt': 'tracked\n' });
+    put(repo, 'tracked.txt', 'edited\n');
+    // The merge-base reads no index, so it succeeds and a later diff fails.
+    writeFileSync(path.join(repo, '.git', 'index'), 'not an index');
+
+    expect(changedPaths()).toBeNull();
+  });
+
+  it('gives null when git cannot be started', () => {
+    makeRepo({ 'base.txt': 'base\n' });
+    const realPath = process.env.PATH;
+    vi.stubEnv('PATH', makeTempDir('gate-changes-empty-path-'));
+    try {
+      expect(changedPaths()).toBeNull();
+    } finally {
+      vi.stubEnv('PATH', realPath);
+    }
+  });
+
+  it('does not hide an error that is not a git failure', () => {
+    makeRepo({ 'base.txt': 'base\n' });
+    vi.mocked(moduleGit).mockImplementationOnce(() => {
+      throw new TypeError('a bug in the caller');
+    });
+
+    expect(() => changedPaths()).toThrow(new TypeError('a bug in the caller'));
+  });
+});
