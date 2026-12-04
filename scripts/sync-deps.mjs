@@ -1,0 +1,334 @@
+#!/usr/bin/env node
+/**
+ * Bring this checkout's node_modules in step with its package-lock.json, under
+ * the machine-wide gate lock. After a push fast-forwards the main folder, the
+ * post-push hook runs it there, so the shared install every worktree resolves
+ * packages from never lags the lock. Design:
+ * docs/superpowers/specs/deps-sync-2026-12-02.md ("Phase 2: sync the main
+ * folder after a push"); the check it starts from is scripts/_lib/deps-sync.mjs.
+ *
+ *   node scripts/sync-deps.mjs                      check, and sync if stale
+ *   node scripts/sync-deps.mjs --detach --log FILE  the same, in the background
+ *   node scripts/sync-deps.mjs --install            the install step only
+ *
+ * Never `npm run`: npm exports the user npmrc's `allow-scripts` into the
+ * commands it starts, and npm 11 rejects it in a project install (EALLOWSCRIPTS).
+ *
+ * The checkout it syncs is the one this file sits in, whatever the working
+ * folder is, so the hook can start the main folder's copy from a worktree.
+ *
+ * 1. Own install only. A `node_modules` that is a link (a worktree's junction
+ *    to the shared install) is refused: `npm ci` through it would rewrite the
+ *    shared folder. An absent one, or a real folder of tool caches, is not a
+ *    link: `npm ci` creates or replaces it.
+ * 2. Quick check (about 8 ms, no lock). In step: log `deps in sync`, exit 0.
+ * 3. Take the gate lock, as holder `<root> (npm ci after a lockfile change)`.
+ *    Gates in every worktree share the install, so none may run while it is
+ *    replaced; they queue behind the holder and print its name.
+ * 4. Run `--install` through the gate runner (gate-runner.mjs), so its 75 min
+ *    hold cap, its process-tree kill and the lock's release are the gate's
+ *    own, and what waiting gates are told stays true. `--install`:
+ *    - checks again (another sync may have run while this one waited);
+ *    - removes the `.npm-ci-moved/` folders earlier syncs left;
+ *    - runs `npm ci --no-audit --no-fund`, up to 3 attempts. A failure whose
+ *      output names EPERM or EBUSY (npm names only the first held file it
+ *      hit, and others may be held too) is followed by a sweep of what is left
+ *      of node_modules (npm-sweep.mjs): files that can be deleted are, and
+ *      each that cannot is moved to `.npm-ci-moved/<timestamp>/`, which works
+ *      on a held file. Any other failure stops at once;
+ *    - checks once more, and exits 0 when in step, 1 when not.
+ * 5. Log `synced` with the number of packages that changed, or the failure
+ *    and the check's lines, and exit with the install step's code.
+ *
+ * Every line it writes is on stdout, timestamped and prefixed `sync-deps: `
+ * the way the hook's own lines in .claude/main-ff.log are (`YYYY-MM-DD
+ * HH:MM:SS message`), so both can share that file. npm's output is echoed
+ * as it comes.
+ *
+ * Exit codes: 0 in step or synced, 1 refused or failed, 2 bad arguments.
+ *
+ * Node builtins and this repo's own scripts/_lib modules only: it must run
+ * when node_modules is half deleted.
+ */
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { checkDepsSync } from './_lib/deps-sync.mjs';
+import { acquireGateLock, gatePipeName } from './_lib/gate-lock.mjs';
+import { runGate } from './_lib/gate-runner.mjs';
+import { git, gitEnv } from './_lib/git-run.mjs';
+import { removeOldMoved, sweepInstall } from './_lib/npm-sweep.mjs';
+import { npmEnv, runShell, startDetached } from './_lib/sync-spawn.mjs';
+
+const SELF = fileURLToPath(import.meta.url);
+const ROOT = path.resolve(path.dirname(SELF), '..');
+
+const NPM_CI = 'npm ci --no-audit --no-fund';
+
+/** Attempts at `npm ci`, each after the first following a sweep. */
+const MAX_ATTEMPTS = 3;
+
+const USAGE =
+  'usage: node scripts/sync-deps.mjs [--install | --detach --log <file>]';
+
+const pad = (n) => String(n).padStart(2, '0');
+
+/** Local time as `date '+%F %T'` prints it: the hook's lines in the log. */
+function timestamp() {
+  const now = new Date();
+  const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  return `${date} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+}
+
+function log(message) {
+  process.stdout.write(`${timestamp()} sync-deps: ${message}\n`);
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/**
+ * The command line, as the mode to run, or null for anything the usage line
+ * does not allow.
+ *
+ * @param {string[]} args
+ * @returns {{ mode: 'sync' | 'install' } | { mode: 'detach', logFile: string } | null}
+ */
+function parseArgs(args) {
+  let install = false;
+  let detach = false;
+  let logFile = null;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--install') {
+      install = true;
+    } else if (arg === '--detach') {
+      detach = true;
+    } else if (arg === '--log') {
+      i += 1;
+      logFile = args[i] ?? null;
+      if (logFile === null) return null;
+    } else {
+      return null;
+    }
+  }
+  if (install) return detach || logFile !== null ? null : { mode: 'install' };
+  if (detach !== (logFile !== null)) return null;
+  return detach ? { mode: 'detach', logFile } : { mode: 'sync' };
+}
+
+/**
+ * Why this checkout's node_modules may not be synced, or null when it may: it
+ * is a link. `npm ci` through a junction would delete and rewrite the shared
+ * install the link points at. A missing node_modules is fine (npm ci creates
+ * it); so is a real folder.
+ */
+function refusal(root) {
+  const modules = path.join(root, 'node_modules');
+  let info;
+  try {
+    info = lstatSync(modules);
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (!info.isSymbolicLink()) return null;
+  try {
+    const target = realpathSync.native(modules);
+    return (
+      `refused: ${modules} is a link to ${target}, and npm ci through it would rewrite that folder. ` +
+      `Run \`node scripts/sync-deps.mjs\` in ${path.dirname(target)}, where the install lives.`
+    );
+  } catch {
+    return (
+      `refused: ${modules} is a link whose target is gone, and npm ci through it ` +
+      'could write anywhere the link used to point. Remove the link first (`unlink node_modules` in Git Bash, never `rm -r`).'
+    );
+  }
+}
+
+/** The installed versions npm recorded: `{ 'node_modules/x': '1.0.0', ... }`. */
+function installedVersions(root) {
+  try {
+    const record = JSON.parse(
+      readFileSync(
+        path.join(root, 'node_modules', '.package-lock.json'),
+        'utf8',
+      ),
+    );
+    return Object.fromEntries(
+      Object.entries(record.packages ?? {}).map(([key, entry]) => [
+        key,
+        entry?.version,
+      ]),
+    );
+  } catch {
+    // Missing or unreadable (a half-deleted install): everything counts as
+    // changed.
+    return {};
+  }
+}
+
+/** Packages added, removed or at another version between two recordings. */
+function countChanged(before, after) {
+  let changed = 0;
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (before[key] !== after[key]) changed += 1;
+  }
+  return changed;
+}
+
+/**
+ * Log the check's lines, one `sync-deps:` line each. Its "Fix:" lines say what
+ * to do by hand, which is what this run is doing, so they are left out.
+ */
+function logLines(lines) {
+  for (const line of lines) {
+    if (!line.startsWith('Fix:')) log(`  ${line}`);
+  }
+}
+
+/** What a sweep did: counts, then the files it moved (up to 10) and the stuck ones. */
+function logSweep({ deleted, moved, movedTo, stuck }) {
+  const to = movedTo === null ? '' : ` to ${movedTo}`;
+  log(
+    `swept node_modules: deleted ${plural(deleted, 'file')}, moved ${moved.length} aside${to}`,
+  );
+  for (const rel of moved.slice(0, 10)) log(`  moved ${rel}`);
+  for (const { file, code } of stuck) log(`  could not clear ${file}: ${code}`);
+}
+
+/** Step 4: the install, with the lock already held by the caller. */
+async function install(root) {
+  const blocked = refusal(root);
+  if (blocked !== null) {
+    log(blocked);
+    return 1;
+  }
+  if (checkDepsSync(root).level === 'ok') {
+    // Another sync ran while this one waited for the lock.
+    log('deps in sync');
+    return 0;
+  }
+  const before = installedVersions(root);
+  const old = removeOldMoved(root);
+  if (old.removed > 0) {
+    log(
+      `removed ${plural(old.removed, 'folder')} an earlier sync moved files to`,
+    );
+  }
+  for (const name of old.kept) log(`kept .npm-ci-moved/${name}: still held`);
+
+  const stamp = new Date().toISOString().replaceAll(':', '-');
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    log(`npm ci, attempt ${attempt} of ${MAX_ATTEMPTS}`);
+    const { code, held } = await runShell(NPM_CI, {
+      cwd: root,
+      env: npmEnv(),
+      onOutput: (text) => process.stdout.write(text),
+    });
+    if (code === 0) break;
+    if (!held) {
+      log(
+        `failed: npm ci exited with code ${code}, and its output names neither EPERM nor EBUSY, so it is not retried`,
+      );
+      return 1;
+    }
+    if (attempt === MAX_ATTEMPTS) {
+      log(`failed: npm ci hit EPERM or EBUSY on all ${MAX_ATTEMPTS} attempts`);
+      return 1;
+    }
+    log('npm ci hit EPERM or EBUSY: a file in node_modules is held open');
+    logSweep(sweepInstall(root, stamp));
+  }
+
+  const after = checkDepsSync(root);
+  if (after.level !== 'ok') {
+    log(
+      'failed: npm ci finished, but node_modules is still out of step with package-lock.json:',
+    );
+    logLines(after.lines);
+    return 1;
+  }
+  const changed = countChanged(before, installedVersions(root));
+  log(`synced, ${plural(changed, 'package')} changed`);
+  return 0;
+}
+
+/** `'...'` on POSIX, `"..."` for cmd.exe: a path as one word of a command. */
+function quote(arg) {
+  if (process.platform === 'win32') return `"${arg}"`;
+  const escaped = arg.replaceAll("'", "'\\''");
+  return `'${escaped}'`;
+}
+
+/** Steps 1 to 5. */
+async function sync(root) {
+  const blocked = refusal(root);
+  if (blocked !== null) {
+    log(blocked);
+    return 1;
+  }
+  const check = checkDepsSync(root);
+  if (check.level === 'ok') {
+    log('deps in sync');
+    return 0;
+  }
+  log(
+    'node_modules is out of step with package-lock.json; waiting for the gate lock, then running npm ci',
+  );
+  logLines(check.lines);
+
+  // Relative to root, which is what `git -C root` prints it relative to.
+  const commonDir = git(
+    ['-C', root, 'rev-parse', '--git-common-dir'],
+    gitEnv(),
+  ).trim();
+  const lock = await acquireGateLock({
+    pipeName: gatePipeName(commonDir, root),
+    holder: { worktree: `${root} (npm ci after a lockfile change)` },
+    onWait: ({ line }) => log(line),
+  });
+  // runGate releases the lock in a `finally`, whatever the install does.
+  const code = await runGate({
+    stepsCmd: `${quote(process.execPath)} ${quote(SELF)} --install`,
+    shell: true,
+    lock,
+  });
+  if (code !== 0) log(`failed: the install step exited with code ${code}`);
+  return code;
+}
+
+/** @param {string[]} args */
+async function main(args) {
+  const parsed = parseArgs(args);
+  if (parsed === null) {
+    process.stdout.write(`${USAGE}\n`);
+    return 2;
+  }
+  try {
+    if (parsed.mode === 'install') return await install(ROOT);
+    if (parsed.mode === 'detach') {
+      const pid = await startDetached(SELF, parsed.logFile, ROOT);
+      log(
+        `started in the background (pid ${pid}), logging to ${parsed.logFile}`,
+      );
+      return 0;
+    }
+    return await sync(ROOT);
+  } catch (err) {
+    log(`failed: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+}
+
+/** Resolve once what was written to `stream` has been handed to the OS. */
+function flushed(stream) {
+  return new Promise((resolve) => stream.write('', resolve));
+}
+
+const code = await main(process.argv.slice(2));
+// After a give-up on an install step that would not die, its ChildProcess
+// handle still holds the event loop open, so the sync ends the process itself,
+// once everything it printed has gone out.
+await Promise.all([flushed(process.stdout), flushed(process.stderr)]);
+process.exit(code);

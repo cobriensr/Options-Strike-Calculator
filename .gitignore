@@ -182,3 +182,7 @@ data/*.parquet
 
 # Git worktrees (isolated workspaces for parallel sessions)
 .worktrees/
+
+# Files scripts/sync-deps.mjs moved aside because a process held them open and
+# npm ci could not delete them (the next sync removes the folders).
+.npm-ci-moved/
