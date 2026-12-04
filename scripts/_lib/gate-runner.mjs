@@ -221,10 +221,15 @@ function runChain({ stepsCmd, shell, platform, onSpawn }) {
     // shell npm itself would use, exactly as `npm run` runs it. On Linux the
     // chain leads a process group of its own, so the whole group can be
     // signalled; the kill and the signal forwarding below match this.
+    // windowsHide: a gate started from a terminal already has a console, so
+    // nothing changes there; one started from a detached process (the sync
+    // after a push, scripts/sync-deps.mjs) has none, and a shell child would
+    // open a visible cmd.exe window for the whole run, which could be closed.
     const child = childProcess.spawn(stepsCmd, {
       shell,
       stdio: 'inherit',
       detached: platform === 'linux',
+      windowsHide: true,
     });
     onSpawn(child);
     let exited = false;

@@ -273,12 +273,15 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       child.emit('exit', 0, null);
       await run;
 
-      // Exactly these options: no env (so process.env is inherited), and the
-      // group leader only where the chain is killed as a group.
+      // Exactly these options: no env (so process.env is inherited), the
+      // group leader only where the chain is killed as a group, and no console
+      // window: started from a detached process (the post-push sync), a shell
+      // child would otherwise open a visible one for the whole run.
       expect(spawn).toHaveBeenCalledWith('echo hi', {
         shell: '/bin/sh',
         stdio: 'inherit',
         detached,
+        windowsHide: true,
       });
     },
   );
