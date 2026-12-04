@@ -16,14 +16,36 @@ import { spawn } from 'node:child_process';
 import { closeSync, mkdirSync, openSync } from 'node:fs';
 import path from 'node:path';
 
-/** What npm prints when it cannot delete a file that a process holds open. */
-const HELD_OUTPUT = /\b(?:EPERM|EBUSY)\b/;
+/**
+ * The codes npm fails with when it cannot delete what is in node_modules and
+ * the cause is likely to be gone after a sweep: EPERM and EBUSY (a file that a
+ * process holds open), and ENOTEMPTY (a folder something writes into while npm
+ * deletes it, an unlocked Vite or Vitest cache: npm's delete is `fs.promises.rm`
+ * with no retries). EACCES is not one of them.
+ */
+const HELD_NPM_CODES = ['EPERM', 'EBUSY', 'ENOTEMPTY'];
 
 /**
- * How much of the end of a chunk the next chunk's scan starts with, so a code
- * split across two chunks is still found: the codes are five letters long.
+ * npm's own failure line, `npm error code EPERM` (`npm ERR! code EPERM` in an
+ * older npm), and nothing else: a warning that merely mentions EPERM is no
+ * failure. npm 11's `ci` deletes node_modules only after it has read the lock
+ * and built the tree, so an early failure that carries such a warning has
+ * deleted nothing, and a sweep after it would empty an intact install.
  */
-const SCAN_OVERLAP = 4;
+const HELD_OUTPUT = new RegExp(
+  `\\bnpm (?:error|ERR!) code (?:${HELD_NPM_CODES.join('|')})\\b`,
+);
+
+/**
+ * How much of the end of what has been scanned the next chunk's scan starts
+ * with, so a failure line split across two chunks is still found: the longest
+ * line the pattern matches, plus the one character before it that `\b` looks
+ * at.
+ */
+const SCAN_OVERLAP =
+  'npm error code '.length +
+  Math.max(...HELD_NPM_CODES.map((code) => code.length)) +
+  1;
 
 /**
  * The environment `npm ci` runs in: this process's, without
@@ -53,8 +75,9 @@ export function npmEnv() {
  * with ENOENT there and `spawnSync('npm.cmd')` with EINVAL.
  *
  * `onOutput` gets every piece of the command's stdout and stderr as it comes.
- * `held` is true when that output named EPERM or EBUSY: npm's way of saying a
- * file it must delete is held open. Rejects when the shell cannot be started.
+ * `held` is true when that output holds npm's failure line for EPERM, EBUSY or
+ * ENOTEMPTY (`npm error code EPERM`): npm's way of saying a file it must
+ * delete is held open. Rejects when the shell cannot be started.
  *
  * @param {string} command
  * @param {{
@@ -77,17 +100,19 @@ export function runShell(command, { cwd, env, onOutput }) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let held = false;
-    let tail = '';
-    const onData = (text) => {
-      onOutput(text);
-      if (!held) {
-        held = HELD_OUTPUT.test(tail + text);
-        tail = text.slice(-SCAN_OVERLAP);
-      }
-    };
     for (const stream of [child.stdout, child.stderr]) {
       stream.setEncoding('utf8');
-      stream.on('data', onData);
+      // One tail per stream: the end of a piece of stdout is not the start of
+      // what stderr says next.
+      let tail = '';
+      stream.on('data', (text) => {
+        onOutput(text);
+        if (!held) {
+          const scanned = tail + text;
+          held = HELD_OUTPUT.test(scanned);
+          tail = scanned.slice(-SCAN_OVERLAP);
+        }
+      });
     }
     child.once('error', reject);
     // 'close', not 'exit': the output has all been read by then.

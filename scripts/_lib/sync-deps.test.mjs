@@ -17,10 +17,14 @@
  *
  * What a test box cannot do is hold a file open so that it cannot be
  * deleted: Node on Windows opens files so they can still be deleted, and
- * Linux deletes open files. So the end-to-end EPERM cases check "the fake npm
- * reports EPERM, the sweep runs, the retry succeeds"; the sweep's move of a
- * file that really cannot be deleted is tested in npm-sweep.test.mjs, with a
- * `node:fs` partial mock.
+ * Linux deletes open files. Most end-to-end EPERM cases therefore check "the
+ * fake npm reports EPERM, the sweep runs, the retry succeeds". The cases that
+ * need a file the sweep cannot delete (its move aside, a stuck file, an old
+ * folder that is still held) preload a small module into the install step's
+ * own process (`NODE_OPTIONS=--import=...`) that makes `unlinkSync` and
+ * `rmSync` throw for named paths; the move itself is the real `renameSync`.
+ * The sweep and the cleanup are also tested one by one in npm-sweep.test.mjs,
+ * with a `node:fs` partial mock.
  *
  * One test at the end is unmocked: the spawn form the script uses for `npm
  * ci` runs the real `npm --version`.
@@ -30,6 +34,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmdirSync,
   rmSync,
@@ -65,8 +70,19 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
 const SCRIPT = path.join(REPO, 'scripts', 'sync-deps.mjs');
 
-/** How long one run of the script may take before the test kills it. */
-const RUN_TIMEOUT = 120_000;
+/**
+ * How long one run of the script may take before the test kills it: a run
+ * takes a second or two, and a regression that hangs it would otherwise hold
+ * the gate's spawn group for as long as this lasts, once per test.
+ */
+const RUN_TIMEOUT = 30_000;
+
+/**
+ * The same, for a test whose pass condition is that the run does NOT wait for
+ * the gate lock the test holds: a run that waits is a failure, and 15 s says
+ * so without the full RUN_TIMEOUT.
+ */
+const NO_WAIT_TIMEOUT = 15_000;
 
 const pkg = (version) => ({ version });
 
@@ -145,15 +161,27 @@ function copyWithImports(file, root, seen = new Set()) {
 //   waitFor  a file the fake waits for (up to 30 s) before it acts
 //   fail     { code, text }: print text on stderr and exit with code
 //   held     paths below node_modules that npm cannot delete while they exist
+//   plant    [{ call, rel, text }]: on its call number `call` (1 is the first),
+//            write `text` to `rel` below node_modules before it looks at `held`
 //   eperm    'always': fail with EPERM whatever is in node_modules
-//   code     EPERM (default) or EBUSY, the code npm names
+//   code     EPERM (default), EBUSY or ENOTEMPTY, the code npm names
 //   record   the packages map a successful `npm ci` installs
+// It removes whole folders (what npm ci does to node_modules), so the first
+// thing it does is refuse to run anywhere but below the OS temp dir (real
+// paths compared): a fixture that ever pointed it at a real checkout would
+// otherwise empty that checkout's install.
 const FAKE_NPM_SOURCE = [
-  "import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';",
+  "import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';",
   "import net from 'node:net';",
+  "import os from 'node:os';",
   "import path from 'node:path';",
   "const config = JSON.parse(readFileSync(process.env.FAKE_NPM_CONFIG, 'utf8'));",
   'const cwd = process.cwd();',
+  'const belowTemp = path.relative(realpathSync.native(os.tmpdir()), realpathSync.native(cwd));',
+  "if (belowTemp === '' || belowTemp === '..' || belowTemp.startsWith('..' + path.sep) || path.isAbsolute(belowTemp)) {",
+  "  process.stderr.write('fake npm: refusing to run in ' + cwd + ', which is not below the temp dir\\n');",
+  '  process.exit(99);',
+  '}',
   "const modules = path.join(cwd, 'node_modules');",
   'function readHolder() {',
   '  return new Promise((resolve) => {',
@@ -181,6 +209,13 @@ const FAKE_NPM_SOURCE = [
   "  process.stderr.write(config.fail.text + '\\n');",
   '  process.exit(config.fail.code);',
   '}',
+  "const callNumber = readFileSync(config.calls, 'utf8').split('\\n').filter((line) => line !== '').length;",
+  'for (const item of config.plant || []) {',
+  '  if (item.call !== callNumber) continue;',
+  '  const planted = path.join(modules, item.rel);',
+  '  mkdirSync(path.dirname(planted), { recursive: true });',
+  '  writeFileSync(planted, item.text);',
+  '}',
   'const heldNow = (config.held || []).map((rel) => path.join(modules, rel)).filter((file) => existsSync(file));',
   "if (config.eperm === 'always' || heldNow.length > 0) {",
   "  const named = heldNow[0] || path.join(modules, 'held.node');",
@@ -193,13 +228,46 @@ const FAKE_NPM_SOURCE = [
   '    }',
   '  }',
   "  const code = config.code || 'EPERM';",
-  "  process.stderr.write(['npm error code ' + code, 'npm error syscall unlink', 'npm error path ' + named, 'npm error ' + code + ': operation not permitted, unlink ' + named, ''].join('\\n'));",
+  "  const syscall = code === 'ENOTEMPTY' ? 'rmdir' : 'unlink';",
+  "  const reason = code === 'ENOTEMPTY' ? 'directory not empty' : 'operation not permitted';",
+  "  process.stderr.write(['npm error code ' + code, 'npm error syscall ' + syscall, 'npm error path ' + named, 'npm error ' + code + ': ' + reason + ', ' + syscall + ' ' + named, ''].join('\\n'));",
   '  process.exit(1);',
   '}',
   'rmSync(modules, { recursive: true, force: true });',
   'for (const key of Object.keys(config.record)) mkdirSync(path.join(cwd, key), { recursive: true });',
   'mkdirSync(modules, { recursive: true });',
   "writeFileSync(path.join(modules, '.package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: config.record }));",
+].join('\n');
+
+// A module the install step preloads (`NODE_OPTIONS=--import=...`) to make a
+// file undeletable, which a test box cannot do for real: Node on Windows opens
+// files so that they can still be deleted, and Linux deletes open files. It
+// patches `unlinkSync` and `rmSync` of the install step's own process only, so
+// everything else the script does (the real `renameSync` that moves the file
+// aside, the real folder removal) runs as in production. Rules come from the
+// JSON in SYNC_TEST_FS_FAULTS:
+//   unlink  [{ endsWith, code }]: unlinkSync of a path ending in `endsWith`
+//           (with `/` for the separator) throws `code`
+//   rm      the same for rmSync
+const FS_FAULTS_SOURCE = [
+  "import fs from 'node:fs';",
+  "import { syncBuiltinESMExports } from 'node:module';",
+  "import path from 'node:path';",
+  "if ((process.argv[1] ?? '').endsWith('sync-deps.mjs') && process.argv.includes('--install')) {",
+  '  const faults = JSON.parse(process.env.SYNC_TEST_FS_FAULTS);',
+  "  const codeFor = (rules, file) => (rules ?? []).find((rule) => String(file).split(path.sep).join('/').endsWith(rule.endsWith))?.code;",
+  '  const patch = (name, rules) => {',
+  '    const real = fs[name];',
+  '    fs[name] = (file, ...rest) => {',
+  '      const code = codeFor(rules, file);',
+  "      if (code) throw Object.assign(new Error(code + ': simulated, ' + name + ' ' + file), { code });",
+  '      return real(file, ...rest);',
+  '    };',
+  '  };',
+  "  patch('unlinkSync', faults.unlink);",
+  "  patch('rmSync', faults.rm);",
+  '  syncBuiltinESMExports();',
+  '}',
 ].join('\n');
 
 /**
@@ -213,6 +281,7 @@ function installFakeNpm(config) {
   const callsFile = path.join(dir, 'calls.jsonl');
   const releaseFile = path.join(dir, 'release');
   writeFileSync(path.join(dir, 'fake-npm.mjs'), FAKE_NPM_SOURCE);
+  writeFileSync(path.join(dir, 'fs-faults.mjs'), FS_FAULTS_SOURCE);
   writeFileSync(
     configFile,
     JSON.stringify({
@@ -237,6 +306,7 @@ function installFakeNpm(config) {
     binDir: dir,
     configFile,
     releaseFile,
+    faultsUrl: pathToFileURL(path.join(dir, 'fs-faults.mjs')).href,
     /** Every call the fake npm has seen, oldest first. */
     calls: () =>
       existsSync(callsFile)
@@ -279,9 +349,14 @@ const pathKey =
 /**
  * Start the fixture's script in `cwd`. Resolves (`done`) with the exit code and
  * what it printed; `output()` is what it has printed so far. Killed, and
- * rejected, after RUN_TIMEOUT.
+ * rejected, after `timeoutMs`. `faults` ({ unlink, rm }, see FS_FAULTS_SOURCE)
+ * makes the install step's `unlinkSync` and `rmSync` fail for the paths named.
  */
-function startSync(fx, args = [], { cwd = fx.root } = {}) {
+function startSync(
+  fx,
+  args = [],
+  { cwd = fx.root, timeoutMs = RUN_TIMEOUT, faults = null } = {},
+) {
   const child = realSpawn(
     process.execPath,
     [path.join(fx.root, 'scripts', 'sync-deps.mjs'), ...args],
@@ -293,6 +368,12 @@ function startSync(fx, args = [], { cwd = fx.root } = {}) {
         // What `npm run` exports into its children: the sync must not hand it
         // to npm ci.
         npm_config_allow_scripts: 'true',
+        ...(faults === null
+          ? {}
+          : {
+              NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${fx.faultsUrl}`,
+              SYNC_TEST_FS_FAULTS: JSON.stringify(faults),
+            }),
       }),
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -311,10 +392,10 @@ function startSync(fx, args = [], { cwd = fx.root } = {}) {
       child.kill();
       reject(
         new Error(
-          `sync-deps did not finish in ${RUN_TIMEOUT / 1000} s; output so far:\n${out}${err}`,
+          `sync-deps did not finish in ${timeoutMs / 1000} s; output so far:\n${out}${err}`,
         ),
       );
-    }, RUN_TIMEOUT);
+    }, timeoutMs);
     child.once('error', reject);
     child.once('close', (code) => {
       clearTimeout(timer);
@@ -390,7 +471,9 @@ describe('when node_modules is in step with the lock', () => {
     const fx = fixture({ lock: LOCK_A, installed: LOCK_A });
     await holdLock(fx);
 
-    const { code, stdout } = await runSync(fx);
+    const { code, stdout } = await runSync(fx, [], {
+      timeoutMs: NO_WAIT_TIMEOUT,
+    });
 
     expect(code).toBe(0);
     expect(stdout).toMatch(logged('deps in sync'));
@@ -400,7 +483,7 @@ describe('when node_modules is in step with the lock', () => {
 });
 
 describe('when node_modules is stale', () => {
-  it('runs `npm ci --no-audit --no-fund` once, in its own root, and logs how many packages changed', async () => {
+  it('runs `npm ci --no-audit --no-fund --include=dev` once, in its own root, and logs how many packages changed', async () => {
     const fx = fixture({ lock: LOCK_B, installed: LOCK_A });
 
     const { code, stdout } = await runSync(fx);
@@ -409,10 +492,18 @@ describe('when node_modules is stale', () => {
     expect(stdout).toMatch(logged('synced, 2 packages changed'));
     const calls = fx.calls();
     expect(calls).toHaveLength(1);
-    expect(calls[0].args).toEqual(['ci', '--no-audit', '--no-fund']);
+    // --include=dev: the install is shared by every worktree's gate, which
+    // needs vitest, eslint and tsc whatever NODE_ENV or `omit` the process
+    // that started the sync had set.
+    expect(calls[0].args).toEqual([
+      'ci',
+      '--no-audit',
+      '--no-fund',
+      '--include=dev',
+    ]);
     expect(path.relative(calls[0].cwd, fx.root)).toBe('');
     // npm's own output is echoed into the log.
-    expect(stdout).toContain('fake npm ci --no-audit --no-fund');
+    expect(stdout).toContain('fake npm ci --no-audit --no-fund --include=dev');
     // The check's lines say what was stale; its "Fix:" advice (run npm ci by
     // hand) would only confuse a log that shows the sync doing just that.
     expect(stdout).toContain(
@@ -532,6 +623,51 @@ describe('when node_modules is stale', () => {
     ).toBe(false);
     expect(stdout).toMatch(logged('removed 1 folder'));
   });
+
+  it('keeps an earlier folder it cannot remove because a file in it is still held, says so, and installs', async () => {
+    const fx = fixture({ lock: LOCK_B, installed: LOCK_A });
+    const heldName = '2026-11-30T10-00-00.000Z';
+    const held = put(fx.root, `.npm-ci-moved/${heldName}/pkg/held.node`);
+    const free = put(
+      fx.root,
+      '.npm-ci-moved/2026-11-29T10-00-00.000Z/pkg/free.node',
+    );
+
+    const { code, stdout } = await runSync(fx, [], {
+      faults: {
+        rm: [{ endsWith: `.npm-ci-moved/${heldName}`, code: 'EBUSY' }],
+      },
+    });
+
+    expect(code).toBe(0);
+    expect(stdout).toMatch(
+      logged(`kept \\.npm-ci-moved/${heldName}: still held`),
+    );
+    expect(stdout).toMatch(logged('removed 1 folder'));
+    expect(existsSync(held)).toBe(true);
+    expect(existsSync(free)).toBe(false);
+    expect(fx.calls()).toHaveLength(1);
+    expect(stdout).toMatch(logged('synced'));
+  });
+
+  it('leaves a .npm-ci-moved that is a link alone, says so, and still installs', async () => {
+    const fx = fixture({ lock: LOCK_B, installed: LOCK_A });
+    const victim = makeTempDir('sync-deps-victim-');
+    const keep = put(victim, 'sub/keep.txt', 'victim data');
+    symlinkSync(victim, path.join(fx.root, '.npm-ci-moved'), 'junction');
+
+    const { code, stdout } = await runSync(fx);
+
+    expect(code).toBe(0);
+    expect(stdout).toMatch(
+      logged('left \\.npm-ci-moved alone: .*\\.npm-ci-moved is a link'),
+    );
+    expect(stdout).not.toMatch(logged('removed '));
+    // What the link points at is as it was.
+    expect(readFileSync(keep, 'utf8')).toBe('victim data');
+    expect(fx.calls()).toHaveLength(1);
+    expect(stdout).toMatch(logged('synced'));
+  });
 });
 
 describe('when npm ci fails on files that are held open', () => {
@@ -557,26 +693,203 @@ describe('when npm ci fails on files that are held open', () => {
     expect(stdout).toContain('npm error code EPERM');
     expect(stdout).toMatch(logged('npm ci, attempt 1 of 3'));
     expect(stdout).toMatch(logged('npm ci, attempt 2 of 3'));
-    expect(stdout).toMatch(logged('npm ci hit EPERM or EBUSY'));
+    expect(stdout).toMatch(logged('npm ci hit EPERM, EBUSY or ENOTEMPTY'));
     expect(stdout).toMatch(logged('swept node_modules: deleted 2 files'));
     expect(stdout).toMatch(logged('synced'));
     expect(checkDepsSync(fx.root).level).toBe('ok');
     await expectLockFree(fx);
   });
 
-  it('treats EBUSY the same way', async () => {
+  // ENOTEMPTY: npm's delete is `fs.promises.rm` with no retries, and a folder
+  // that something writes into while it is deleted (an unlocked Vite or Vitest
+  // cache) fails with it. EACCES is not on the list.
+  it.each(['EBUSY', 'ENOTEMPTY'])('treats %s the same way', async (name) => {
     const fx = fixture({
       lock: LOCK_B,
       installed: LOCK_A,
-      fake: { held: [NATIVE], code: 'EBUSY' },
+      fake: { held: [NATIVE], code: name },
     });
     put(fx.root, `node_modules/${NATIVE}`);
 
     const { code, stdout } = await runSync(fx);
 
     expect(code).toBe(0);
-    expect(stdout).toContain('npm error code EBUSY');
+    expect(stdout).toContain(`npm error code ${name}`);
     expect(fx.calls()).toHaveLength(2);
+    expect(stdout).toMatch(logged('swept node_modules'));
+  });
+
+  it('does not sweep, or retry, when npm only warns about EPERM and then fails for another reason', async () => {
+    const fx = fixture({
+      lock: LOCK_B,
+      installed: LOCK_A,
+      fake: {
+        fail: {
+          code: 1,
+          text: [
+            "npm warn cleanup Failed to remove some directories [ [ 'x', [Error: EPERM: operation not permitted, rmdir 'x'] ] ]",
+            'npm error code EUSAGE',
+          ].join('\n'),
+        },
+      },
+    });
+    const kept = put(fx.root, 'node_modules/x/index.js');
+
+    const { code, stdout } = await runSync(fx);
+
+    expect(code).toBe(1);
+    expect(fx.calls()).toHaveLength(1);
+    expect(stdout).not.toContain('swept node_modules');
+    expect(stdout).toMatch(logged('failed: npm ci exited with code 1'));
+    // An intact install stays intact.
+    expect(existsSync(kept)).toBe(true);
+  });
+
+  // A held file keeps its place in node_modules, the way a real one does,
+  // until the sweep renames it: the real renameSync, on a real file.
+  describe('with a file that cannot be deleted (unlink is made to fail)', () => {
+    it('moves it below .npm-ci-moved/<stamp>-1 with its path and bytes, then retries and syncs', async () => {
+      const fx = fixture({
+        lock: LOCK_B,
+        installed: LOCK_A,
+        fake: { held: [NATIVE] },
+      });
+      put(fx.root, `node_modules/${NATIVE}`, 'native bytes');
+
+      const { code, stdout } = await runSync(fx, [], {
+        faults: {
+          unlink: [{ endsWith: `node_modules/${NATIVE}`, code: 'EPERM' }],
+        },
+      });
+
+      expect(code).toBe(0);
+      expect(fx.calls()).toHaveLength(2);
+      const [folder] = readdirSync(path.join(fx.root, '.npm-ci-moved'));
+      expect(folder).toMatch(/Z-1$/);
+      expect(
+        readFileSync(
+          path.join(fx.root, '.npm-ci-moved', folder, ...NATIVE.split('/')),
+          'utf8',
+        ),
+      ).toBe('native bytes');
+      expect(stdout).toMatch(
+        logged('swept node_modules: deleted 0 files, moved 1 aside to '),
+      );
+      expect(stdout).toContain(path.join(fx.root, '.npm-ci-moved', folder));
+      expect(stdout).toMatch(logged('  moved @rollup[\\\\/]rollup-win32'));
+      expect(stdout).toMatch(logged('synced'));
+    });
+
+    it('gives each sweep a folder of its own, so a second held file at the same path is not renamed over the first', async () => {
+      const fx = fixture({
+        lock: LOCK_B,
+        installed: LOCK_A,
+        fake: {
+          held: [EXE],
+          // Held again on the second attempt, at the same path.
+          plant: [{ call: 2, rel: EXE, text: 'second' }],
+        },
+      });
+      put(fx.root, `node_modules/${EXE}`, 'first');
+
+      const { code } = await runSync(fx, [], {
+        faults: {
+          unlink: [{ endsWith: `node_modules/${EXE}`, code: 'EBUSY' }],
+        },
+      });
+
+      expect(code).toBe(0);
+      expect(fx.calls()).toHaveLength(3);
+      const folders = readdirSync(path.join(fx.root, '.npm-ci-moved')).sort();
+      expect(folders).toHaveLength(2);
+      expect(folders[0]).toMatch(/Z-1$/);
+      expect(folders[1]).toMatch(/Z-2$/);
+      // One stamp for the whole sync, one suffix per sweep.
+      expect(folders[0].replace(/-1$/, '')).toBe(folders[1].replace(/-2$/, ''));
+      const read = (folder) =>
+        readFileSync(
+          path.join(fx.root, '.npm-ci-moved', folder, ...EXE.split('/')),
+          'utf8',
+        );
+      expect(read(folders[0])).toBe('first');
+      expect(read(folders[1])).toBe('second');
+    });
+
+    it('names a file it can neither delete nor move for another reason, and goes on', async () => {
+      const LOCKED = '@rollup/rollup-win32-x64-msvc/locked.js';
+      const fx = fixture({
+        lock: LOCK_B,
+        installed: LOCK_A,
+        // Same top-level folder as the held file, so the fake npm leaves both.
+        fake: { held: [NATIVE] },
+      });
+      put(fx.root, `node_modules/${NATIVE}`);
+      put(fx.root, `node_modules/${LOCKED}`);
+
+      const { code, stdout } = await runSync(fx, [], {
+        faults: {
+          unlink: [
+            { endsWith: `node_modules/${NATIVE}`, code: 'EPERM' },
+            { endsWith: `node_modules/${LOCKED}`, code: 'EACCES' },
+          ],
+        },
+      });
+
+      expect(code).toBe(0);
+      expect(stdout).toMatch(logged('  could not clear .*locked\\.js: EACCES'));
+      expect(stdout).toMatch(
+        logged('swept node_modules: deleted 0 files, moved 1 aside'),
+      );
+      expect(fx.calls()).toHaveLength(2);
+    });
+
+    it('lists the first 10 files it moved and says how many more', async () => {
+      const files = Array.from(
+        { length: 12 },
+        (_, index) => `pkg/f${String(index + 1).padStart(2, '0')}.node`,
+      );
+      const fx = fixture({
+        lock: LOCK_B,
+        installed: LOCK_A,
+        fake: { held: files },
+      });
+      for (const file of files) put(fx.root, `node_modules/${file}`);
+
+      const { code, stdout } = await runSync(fx, [], {
+        faults: { unlink: [{ endsWith: '.node', code: 'EPERM' }] },
+      });
+
+      expect(code).toBe(0);
+      expect(stdout).toMatch(
+        logged('swept node_modules: deleted 0 files, moved 12 aside'),
+      );
+      expect(stdout.match(/sync-deps: {3}moved /g)).toHaveLength(10);
+      expect(stdout).toMatch(logged('  \\.\\.\\. and 2 more'));
+    });
+  });
+
+  it('exits 1 before moving anything when .npm-ci-moved is a link, and leaves the folder behind it alone', async () => {
+    const fx = fixture({
+      lock: LOCK_B,
+      installed: LOCK_A,
+      fake: { held: [NATIVE] },
+    });
+    const held = put(fx.root, `node_modules/${NATIVE}`, 'native bytes');
+    const victim = makeTempDir('sync-deps-victim-');
+    const keep = put(victim, 'sub/keep.txt', 'victim data');
+    symlinkSync(victim, path.join(fx.root, '.npm-ci-moved'), 'junction');
+
+    const { code, stdout } = await runSync(fx);
+
+    expect(code).toBe(1);
+    expect(stdout).toMatch(
+      logged('failed: .*\\.npm-ci-moved is a link: not moving files into it'),
+    );
+    expect(fx.calls()).toHaveLength(1);
+    expect(readFileSync(held, 'utf8')).toBe('native bytes');
+    expect(readFileSync(keep, 'utf8')).toBe('victim data');
+    expect(readdirSync(victim)).toEqual(['sub']);
+    await expectLockFree(fx);
   });
 
   it('gives up after 3 attempts when EPERM comes back every time, logs it, exits 1 and frees the lock', async () => {
@@ -593,7 +906,7 @@ describe('when npm ci fails on files that are held open', () => {
     expect(stdout).toMatch(logged('npm ci, attempt 3 of 3'));
     expect(stdout).not.toContain('attempt 4');
     expect(stdout).toMatch(
-      logged('failed: npm ci hit EPERM or EBUSY on all 3 attempts'),
+      logged('failed: npm ci hit EPERM, EBUSY or ENOTEMPTY on all 3 attempts'),
     );
     expect(stdout).toMatch(
       logged('failed: the install step exited with code 1'),
@@ -642,6 +955,12 @@ describe('when the sync cannot finish', () => {
       'x: installed 1.0.0, package-lock.json wants 2.0.0',
     );
     expect(stdout).not.toMatch(logged('synced'));
+    // The "Fix:" advice is dropped from the log before the install (the sync
+    // is doing it) and kept in the failure log, where it is what is left to do.
+    const failedAt = stdout.search(logged('failed: npm ci finished'));
+    expect(failedAt).toBeGreaterThan(0);
+    expect(stdout.slice(0, failedAt)).not.toContain('Fix:');
+    expect(stdout.slice(failedAt)).toMatch(/^.* sync-deps: {3}Fix: /m);
   });
 
   it('exits 1 and says why when the gate lock cannot be named (no git repository)', async () => {
@@ -669,7 +988,9 @@ describe('a node_modules that is a link', () => {
     // Held by another gate: a refusal that tried the lock first would wait.
     await holdLock(fx);
 
-    const { code, stdout } = await runSync(fx);
+    const { code, stdout } = await runSync(fx, [], {
+      timeoutMs: NO_WAIT_TIMEOUT,
+    });
 
     expect(code).toBe(1);
     expect(stdout).toMatch(logged('refused: .*node_modules is a link to'));
@@ -762,6 +1083,9 @@ describe('--detach --log', () => {
 
       expect(code).toBe(2);
       expect(stdout).toContain('usage: node scripts/sync-deps.mjs');
+      // --install is runGate's step, which assumes the caller holds the gate
+      // lock; the usage line does not offer it to a person.
+      expect(stdout).not.toContain('--install');
       expect(fx.calls()).toEqual([]);
     },
   );
@@ -794,12 +1118,96 @@ describe('the spawn forms', () => {
     });
   });
 
-  it('flags output that names EPERM or EBUSY, even when the code is split across two pieces', async () => {
+  /**
+   * What runShell makes of a command that writes each of `pieces` to stderr,
+   * `gapMs` apart so that the reader gets them as separate chunks (chunks that
+   * arrive together only make a split test weaker, never fail it).
+   */
+  async function scanPieces(pieces, gapMs = 150) {
     const cwd = makeTempDir('sync-deps-held-');
     const script = put(
       cwd,
       'say.mjs',
-      "process.stderr.write('npm error code EP'); setTimeout(() => process.stderr.write('ERM\\n'), 150);",
+      [
+        `const pieces = ${JSON.stringify(pieces)};`,
+        'for (const piece of pieces) {',
+        '  process.stderr.write(piece);',
+        `  await new Promise((resolve) => setTimeout(resolve, ${gapMs}));`,
+        '}',
+      ].join('\n'),
+    );
+    return runShell(`"${process.execPath}" "${script}"`, {
+      cwd,
+      env: npmEnv(),
+      onOutput: () => {},
+    });
+  }
+
+  // EBUSY and ENOTEMPTY are flagged too: the end-to-end cases that retry after
+  // them ("treats %s the same way") fail unless they are.
+  it.each([
+    ['EPERM', 'npm error code EPERM\n'],
+    ["EPERM in an older npm's spelling", 'npm ERR! code EPERM\n'],
+  ])('flags npm failing with %s', async (_label, text) => {
+    const result = await scanPieces([text]);
+
+    expect(result).toMatchObject({ code: 0, held: true });
+  });
+
+  it('does not flag an EPERM that npm only warns about before it fails for another reason', async () => {
+    // npm 11 deletes node_modules only after it has read the lock and built
+    // the tree: an early failure that also carries a warning about a held file
+    // has deleted nothing, and a sweep would empty an intact install.
+    const result = await scanPieces([
+      "npm warn cleanup Failed to remove some directories [ [ 'x', [Error: EPERM: operation not permitted, rmdir 'x'] ] ]\n",
+      'npm error code EUSAGE\n',
+    ]);
+
+    expect(result).toMatchObject({ code: 0, held: false });
+  });
+
+  it.each([
+    ['inside the code', ['npm error code EP', 'ERM\n'], 150],
+    ['inside the first word', ['np', 'm error code EBUSY\n'], 150],
+    [
+      'with a middle piece shorter than the overlap',
+      ['npm error co', 'de EP', 'ERM\n'],
+      150,
+    ],
+    [
+      'into pieces of three characters',
+      'npm error code ENOTEMPTY\n'.match(/[\s\S]{1,3}/g),
+      40,
+    ],
+  ])(
+    'flags the failure line split across chunks %s',
+    async (_label, pieces, gapMs) => {
+      const result = await scanPieces(pieces, gapMs);
+
+      expect(result.held).toBe(true);
+    },
+  );
+
+  it('does not flag a failure line that continues a word from the chunk before it', async () => {
+    // "xnpm error code EPERM" is no failure line: the character before `npm`
+    // has to survive the chunk boundary for the word boundary to see it.
+    const result = await scanPieces(['x', 'npm error code EPERM\n']);
+
+    expect(result.held).toBe(false);
+  });
+
+  it('scans each stream on its own, so the end of one chunk is never joined to the start of the other stream', async () => {
+    // Both halves are written on different streams: joined, they would read as
+    // the failure line.
+    const cwd = makeTempDir('sync-deps-streams-');
+    const script = put(
+      cwd,
+      'say.mjs',
+      [
+        "process.stdout.write('npm error code EP');",
+        'await new Promise((resolve) => setTimeout(resolve, 150));',
+        "process.stderr.write('ERM\\n');",
+      ].join('\n'),
     );
 
     const result = await runShell(`"${process.execPath}" "${script}"`, {
@@ -808,7 +1216,7 @@ describe('the spawn forms', () => {
       onOutput: () => {},
     });
 
-    expect(result).toMatchObject({ code: 0, held: true });
+    expect(result.held).toBe(false);
   });
 
   it('rejects, naming the cause, when the shell cannot be started (no such folder)', async () => {

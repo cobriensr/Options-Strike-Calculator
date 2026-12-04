@@ -151,6 +151,10 @@ export default [
       // trips typescript-eslint's "multiple candidate TSConfigRootDirs" error
       // on every file in the repo.
       '.worktrees',
+      // Files scripts/sync-deps.mjs moved out of node_modules because a process
+      // held them open (gitignored): third-party .js/.mjs that fail lint, and a
+      // gate in the main folder runs `eslint .` over them.
+      '.npm-ci-moved',
       '.agents/skills',
       '.clone',
       'sidecar',

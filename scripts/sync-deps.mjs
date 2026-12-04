@@ -9,7 +9,11 @@
  *
  *   node scripts/sync-deps.mjs                      check, and sync if stale
  *   node scripts/sync-deps.mjs --detach --log FILE  the same, in the background
- *   node scripts/sync-deps.mjs --install            the install step only
+ *   node scripts/sync-deps.mjs --install            internal: runGate's step
+ *
+ * `--install` is not for people and is not in the usage line. It runs the
+ * install step alone and assumes the caller holds the gate lock, which a
+ * direct run does not: it would replace node_modules under a running gate.
  *
  * Never `npm run`: npm exports the user npmrc's `allow-scripts` into the
  * commands it starts, and npm 11 rejects it in a project install (EALLOWSCRIPTS).
@@ -29,13 +33,17 @@
  *    hold cap, its process-tree kill and the lock's release are the gate's
  *    own, and what waiting gates are told stays true. `--install`:
  *    - checks again (another sync may have run while this one waited);
- *    - removes the `.npm-ci-moved/` folders earlier syncs left;
- *    - runs `npm ci --no-audit --no-fund`, up to 3 attempts. A failure whose
- *      output names EPERM or EBUSY (npm names only the first held file it
+ *    - removes the `.npm-ci-moved/` folders earlier syncs left (not when
+ *      `.npm-ci-moved` is a link: it is logged and left alone);
+ *    - runs `npm ci --no-audit --no-fund --include=dev`, up to 3 attempts
+ *      (`--include=dev` so that NODE_ENV=production or `omit=dev` in the
+ *      environment cannot strip vitest, eslint and tsc from the install every
+ *      worktree shares). A failure whose own failure line (`npm error code`)
+ *      names EPERM, EBUSY or ENOTEMPTY (npm names only the first held file it
  *      hit, and others may be held too) is followed by a sweep of what is left
  *      of node_modules (npm-sweep.mjs): files that can be deleted are, and
- *      each that cannot is moved to `.npm-ci-moved/<timestamp>/`, which works
- *      on a held file. Any other failure stops at once;
+ *      each that cannot is moved to `.npm-ci-moved/<timestamp>-<attempt>/`,
+ *      which works on a held file. Any other failure stops at once;
  *    - checks once more, and exits 0 when in step, 1 when not.
  * 5. Log `synced` with the number of packages that changed, or the failure
  *    and the check's lines, and exit with the install step's code.
@@ -63,13 +71,19 @@ import { npmEnv, runShell, startDetached } from './_lib/sync-spawn.mjs';
 const SELF = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(SELF), '..');
 
-const NPM_CI = 'npm ci --no-audit --no-fund';
+// --include=dev: the install is shared by every worktree's gate, which needs
+// the dev dependencies whatever NODE_ENV or `omit` the process that started
+// this sync had in its environment.
+const NPM_CI = 'npm ci --no-audit --no-fund --include=dev';
 
 /** Attempts at `npm ci`, each after the first following a sweep. */
 const MAX_ATTEMPTS = 3;
 
-const USAGE =
-  'usage: node scripts/sync-deps.mjs [--install | --detach --log <file>]';
+/** What the files `logSweep` lists are cut to. */
+const MOVED_LISTED = 10;
+
+// No --install: runGate's step, which a person must not start (see the header).
+const USAGE = 'usage: node scripts/sync-deps.mjs [--detach --log <file>]';
 
 const pad = (n) => String(n).padStart(2, '0');
 
@@ -178,12 +192,14 @@ function countChanged(before, after) {
 }
 
 /**
- * Log the check's lines, one `sync-deps:` line each. Its "Fix:" lines say what
- * to do by hand, which is what this run is doing, so they are left out.
+ * Log the check's lines, one `sync-deps:` line each. Before the install, its
+ * "Fix:" lines (`dropFix`) say what to do by hand, which is what this run is
+ * doing, so they are left out. After a failure they are what is left to do,
+ * so they stay.
  */
-function logLines(lines) {
+function logLines(lines, { dropFix = false } = {}) {
   for (const line of lines) {
-    if (!line.startsWith('Fix:')) log(`  ${line}`);
+    if (!dropFix || !line.startsWith('Fix:')) log(`  ${line}`);
   }
 }
 
@@ -193,7 +209,10 @@ function logSweep({ deleted, moved, movedTo, stuck }) {
   log(
     `swept node_modules: deleted ${plural(deleted, 'file')}, moved ${moved.length} aside${to}`,
   );
-  for (const rel of moved.slice(0, 10)) log(`  moved ${rel}`);
+  for (const rel of moved.slice(0, MOVED_LISTED)) log(`  moved ${rel}`);
+  if (moved.length > MOVED_LISTED) {
+    log(`  ... and ${moved.length - MOVED_LISTED} more`);
+  }
   for (const { file, code } of stuck) log(`  could not clear ${file}: ${code}`);
 }
 
@@ -217,6 +236,9 @@ async function install(root) {
     );
   }
   for (const name of old.kept) log(`kept .npm-ci-moved/${name}: still held`);
+  if (old.refused !== null) {
+    log(`left .npm-ci-moved alone: ${old.refused}`);
+  }
 
   const stamp = new Date().toISOString().replaceAll(':', '-');
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
@@ -229,16 +251,22 @@ async function install(root) {
     if (code === 0) break;
     if (!held) {
       log(
-        `failed: npm ci exited with code ${code}, and its output names neither EPERM nor EBUSY, so it is not retried`,
+        `failed: npm ci exited with code ${code}, and its failure line does not name EPERM, EBUSY or ENOTEMPTY, so it is not retried`,
       );
       return 1;
     }
     if (attempt === MAX_ATTEMPTS) {
-      log(`failed: npm ci hit EPERM or EBUSY on all ${MAX_ATTEMPTS} attempts`);
+      log(
+        `failed: npm ci hit EPERM, EBUSY or ENOTEMPTY on all ${MAX_ATTEMPTS} attempts`,
+      );
       return 1;
     }
-    log('npm ci hit EPERM or EBUSY: a file in node_modules is held open');
-    logSweep(sweepInstall(root, stamp));
+    log(
+      'npm ci hit EPERM, EBUSY or ENOTEMPTY: a file in node_modules is held open, or something writes into it',
+    );
+    // A folder of its own per sweep, so a file held again at the same path
+    // after the retry is not renamed over the one the first sweep moved.
+    logSweep(sweepInstall(root, `${stamp}-${attempt}`));
   }
 
   const after = checkDepsSync(root);
@@ -276,13 +304,15 @@ async function sync(root) {
   log(
     'node_modules is out of step with package-lock.json; waiting for the gate lock, then running npm ci',
   );
-  logLines(check.lines);
+  logLines(check.lines, { dropFix: true });
 
   // Relative to root, which is what `git -C root` prints it relative to.
   const commonDir = git(
     ['-C', root, 'rev-parse', '--git-common-dir'],
     gitEnv(),
   ).trim();
+  // Fails closed: a wait that hits the 120 min cap rejects, which `main` logs
+  // and turns into exit 1, and no npm runs without the lock.
   const lock = await acquireGateLock({
     pipeName: gatePipeName(commonDir, root),
     holder: { worktree: `${root} (npm ci after a lockfile change)` },
