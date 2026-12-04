@@ -32,6 +32,7 @@ from utils import (
     ML_ROOT,
     POST_CUT_COLUMNS,
     RETIRED_COLUMNS,
+    filter_by_completeness,
     load_data,
     save_section_findings,
     validate_dataframe,
@@ -95,7 +96,15 @@ RANGE_COLORS = {
 
 
 def load_data_viz() -> pd.DataFrame:
-    return load_data("""
+    """Every plot here draws this frame: days at 80% completeness or more.
+
+    Like every other reader, the plots drop days below that (the holidays, the
+    days with no 10:00 view and the January 2026 days whose snapshot values are
+    leftovers of unknown time of day) rather than draw them against the day's
+    outcome.
+    """
+    return filter_by_completeness(
+        load_data("""
         SELECT f.*, o.settlement, o.day_open, o.day_high, o.day_low,
                o.day_range_pts, o.day_range_pct, o.close_vs_open,
                o.vix_close, o.vix1d_close,
@@ -107,6 +116,7 @@ def load_data_viz() -> pd.DataFrame:
         LEFT JOIN day_labels l ON l.date = f.date
         ORDER BY f.date ASC
     """)
+    )
 
 
 def save(fig: plt.Figure, name: str) -> None:

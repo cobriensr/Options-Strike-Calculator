@@ -429,3 +429,117 @@ class TestEndOfDayAndRetiredLabels:
         assert len(info["titles"]) == 2
         assert all("EOD" in title for title in info["titles"])
         assert all("end of day" in label for label in info["xlabels"])
+
+
+# ── Data loading keeps only complete days ───────────────────────────
+
+#: Every plot main() draws from the loaded frame, in order.
+_MAIN_PLOTS = [
+    "plot_correlation_heatmap",
+    "plot_range_by_regime",
+    "plot_flow_reliability",
+    "plot_structure_by_vix",
+    "plot_rolling_accuracy",
+    "plot_flow_by_vix",
+    "plot_gex_vs_range",
+    "plot_timeline",
+    "plot_structure_confidence",
+    "plot_day_of_week",
+    "plot_stationarity",
+    "plot_failure_heatmap",
+    "plot_dark_pool_vs_range",
+    "plot_cone_consumption",
+    "plot_prev_day_transition",
+    "plot_confidence_over_time",
+    "plot_feature_importance_comparison",
+]
+
+
+def _viz_with_completeness(values: list[float], n: int = 20) -> pd.DataFrame:
+    """A plot frame whose first rows carry the given completeness."""
+    df = _make_viz_df(n)
+    df["feature_completeness"] = 0.95
+    df.iloc[: len(values), df.columns.get_loc("feature_completeness")] = values
+    return df
+
+
+class TestLoadDataVizKeepsCompleteDays:
+    """The plots draw days at 80% completeness or more, like every other reader."""
+
+    def test_drops_rows_below_080_and_keeps_080(self, monkeypatch, capsys):
+        import visualize
+
+        frame = _viz_with_completeness([0.08, 0.23, 0.79, 0.80])
+        queries: list[str] = []
+        monkeypatch.setattr(
+            visualize, "load_data", lambda query: queries.append(query) or frame
+        )
+
+        loaded = visualize.load_data_viz()
+
+        # 0.08, 0.23 and 0.79 go; 0.80 stays (the threshold is inclusive).
+        assert list(loaded.index) == list(frame.index[3:])
+        assert loaded["feature_completeness"].min() >= 0.80
+        assert len(queries) == 1
+        assert "FROM training_features" in queries[0]
+        out = capsys.readouterr().out
+        assert "Dropped 3 day(s) below 80% completeness" in out
+        for day in frame.index[:3]:
+            assert f"{day:%Y-%m-%d}" in out
+        assert f"{frame.index[3]:%Y-%m-%d}" not in out
+
+    def test_keeps_every_row_when_all_are_complete(self, monkeypatch, capsys):
+        import visualize
+
+        frame = _viz_with_completeness([])
+        monkeypatch.setattr(visualize, "load_data", lambda query: frame)
+
+        loaded = visualize.load_data_viz()
+
+        assert len(loaded) == len(frame)
+        assert "Dropped" not in capsys.readouterr().out
+
+    def test_uses_the_shared_filter_not_a_copy_of_it(self):
+        import utils
+        import visualize
+
+        assert visualize.filter_by_completeness is utils.filter_by_completeness
+
+
+class TestMainDrawsCompleteDaysOnly:
+    def test_every_plot_gets_the_filtered_frame(self, monkeypatch):
+        import visualize
+
+        frame = _viz_with_completeness([0.08, 0.23])
+        monkeypatch.setattr(visualize, "load_data", lambda query: frame)
+        monkeypatch.setattr(visualize, "save_section_findings", lambda *a, **k: None)
+        seen: dict[str, pd.DataFrame] = {}
+        for name in _MAIN_PLOTS:
+            monkeypatch.setattr(
+                visualize, name, lambda df, _name=name: seen.__setitem__(_name, df)
+            )
+
+        visualize.main()
+
+        assert set(seen) == set(_MAIN_PLOTS)
+        for name, df in seen.items():
+            assert len(df) == len(frame) - 2, name
+            assert not df.index.isin(frame.index[:2]).any(), name
+
+    def test_exits_cleanly_when_no_day_is_complete(self, monkeypatch, capsys):
+        import visualize
+
+        frame = _viz_with_completeness([0.08] * 20)
+        monkeypatch.setattr(visualize, "load_data", lambda query: frame)
+        monkeypatch.setattr(
+            visualize,
+            "plot_correlation_heatmap",
+            lambda df: pytest.fail("a plot was drawn with no complete day"),
+        )
+
+        with pytest.raises(SystemExit):
+            visualize.main()
+
+        out = capsys.readouterr().out
+        assert "Dropped 20 day(s) below 80% completeness" in out
+        assert "Only 0 rows loaded" in out
