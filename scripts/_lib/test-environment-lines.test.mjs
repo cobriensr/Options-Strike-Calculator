@@ -35,11 +35,20 @@ const ENVIRONMENT_COMMENT = new RegExp(
   'm',
 );
 const FIRST_IMPORT = /^[ \t]*import\b/m;
+// Built from its code point: a raw U+FEFF in this file's source fails
+// eslint's no-irregular-whitespace.
+const BOM = String.fromCodePoint(0xfeff);
 
-/** @param {string} source a test file's text */
+/**
+ * A leading byte-order mark is dropped first: readFileSync keeps it as U+FEFF,
+ * so the `^`-anchored match would miss line 1, and vitest's own unanchored
+ * match reads the same file as node.
+ * @param {string} source a test file's text
+ */
 function hasEnvironmentLine(source) {
-  const firstImport = source.search(FIRST_IMPORT);
-  const head = firstImport === -1 ? source : source.slice(0, firstImport);
+  const text = source.startsWith(BOM) ? source.slice(BOM.length) : source;
+  const firstImport = text.search(FIRST_IMPORT);
+  const head = firstImport === -1 ? text : text.slice(0, firstImport);
   return ENVIRONMENT_COMMENT.test(head);
 }
 
@@ -60,6 +69,13 @@ describe('hasEnvironmentLine', () => {
       `// Guard for x.\n\n// ${MARKER} node\n${body}`,
     ],
     ['a file with no import at all', `it('x', () => {});\n// ${MARKER} node\n`],
+    // An editor can save a UTF-8 BOM; readFileSync keeps it as U+FEFF, and
+    // vitest's own unanchored match reads the file as node all the same.
+    ['a file saved with a UTF-8 BOM', `${BOM}// ${MARKER} node\n${body}`],
+    [
+      'a file with CRLF line endings',
+      `// ${MARKER} node\r\nimport { it } from 'vitest';\r\n`,
+    ],
   ])('accepts %s', (_name, source) => {
     expect(hasEnvironmentLine(source)).toBe(true);
   });

@@ -89,12 +89,17 @@ vi.mock('@aws-sdk/client-s3', async (importOriginal) => {
   return actual;
 });
 
-// Vitest doesn't auto-run @testing-library's cleanup (unlike Jest). Without
-// this, every render()/renderHook() call leaves React roots + JSDOM mounts
-// allocated for the entire test run, accumulating into gigabytes across
-// ~7700 tests and eventually blowing past the Node heap ceiling in CI.
-// See the April 2026 CI OOM investigation. It runs only where the import
-// above loaded it, the jsdom files.
+// In this config @testing-library/react registers its own afterEach(cleanup)
+// when it is imported: `globals: true` (vite.config.ts) makes afterEach a
+// global, and RTL_SKIP_AUTO_CLEANUP is set nowhere. The explicit cleanup()
+// below is idempotent and is the backstop for when that registration is off:
+// RTL_SKIP_AUTO_CLEANUP, a `@testing-library/react/pure` import, or
+// `isolate: false`, where the module's one-time registration would cover only
+// the first file. Without any cleanup, every render()/renderHook() call leaves
+// React roots + JSDOM mounts allocated for the entire test run, accumulating
+// into gigabytes across ~7700 tests and eventually blowing past the Node heap
+// ceiling in CI. See the April 2026 CI OOM investigation. It runs only where
+// the import above loaded it, the jsdom files.
 //
 // Fourth, an attempt that a best-effort wrapper (safeDb, safeRedis) swallowed
 // still fails the test that made it. The afterAll covers what no afterEach

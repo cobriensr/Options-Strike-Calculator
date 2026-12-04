@@ -83,11 +83,16 @@ is `src/__tests__/LotteryFinderSection.test.tsx`, 112 s `duration`.
 
 **History (2026-12-03).** The futures derived-data recompute tool was retired
 on main in `975b8042f` (2026-12-03 10:02 CT), and every
-`scripts/_lib/futures-derived-*` test file went with it. That is the recompute
-test (by then split into six parts and two shared modules, Phase 2.1) and the
-front-month, front-month-july, front-month-blank, frozen and thin-roots files,
-so five of the seven rows in the table above are gone (`futures-bars-pglite`
-and `net-flow-index-autovac-pglite` remain). The numbers in this spec for those
+`scripts/_lib/futures-derived-*` test file went with it, plus
+`futures-volume-null-pglite`. The ten files of the baseline run:
+`futures-derived-recompute-pglite` (by then split into six parts and two shared
+modules, Phase 2.1), `futures-derived-recompute` (unit),
+`futures-derived-front-month-pglite`, `futures-derived-front-month-july-pglite`,
+`futures-derived-front-month-blank-pglite`, `futures-derived-front-month`
+(unit), `futures-derived-front-month-run`, `futures-derived-frozen-pglite`,
+`futures-derived-thin-roots-pglite` and `futures-volume-null-pglite`. Five of
+the seven rows in the table above are gone (`futures-bars-pglite` and
+`net-flow-index-autovac-pglite` remain). The numbers in this spec for those
 files, here, in the critical-path paragraph and in Phase 2, stay as they were
 measured: they describe a suite that has since lost those files. The 1139 s
 baseline therefore includes work that is no longer in the suite, and a later
