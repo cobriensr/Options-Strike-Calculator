@@ -1,193 +1,14 @@
 {
-  "generated_at": "2026-06-09T20:39:03+00:00",
+  "generated_at": "2026-12-04T17:54:17+00:00",
   "dataset": {
-    "total_days": 73,
-    "labeled_days": 42,
+    "total_days": 150,
+    "labeled_days": 22,
     "date_range": [
-      "2026-01-02",
-      "2026-04-16"
+      "2026-02-11",
+      "2026-12-03"
     ],
-    "overall_accuracy": 0.929
+    "overall_accuracy": 0.955
   },
-  "structure_accuracy": {
-    "PUT CREDIT SPREAD": {
-      "correct": 13,
-      "total": 13,
-      "rate": 1.0
-    },
-    "CALL CREDIT SPREAD": {
-      "correct": 17,
-      "total": 19,
-      "rate": 0.895
-    },
-    "IRON CONDOR": {
-      "correct": 3,
-      "total": 4,
-      "rate": 0.75
-    }
-  },
-  "confidence_calibration": {
-    "HIGH": {
-      "correct": 22,
-      "total": 23,
-      "rate": 0.957
-    },
-    "MODERATE": {
-      "correct": 10,
-      "total": 12,
-      "rate": 0.833
-    },
-    "LOW": {
-      "correct": 1,
-      "total": 1,
-      "rate": 1.0
-    }
-  },
-  "flow_reliability": {
-    "Market Tide": {
-      "correct": 22,
-      "total": 36,
-      "rate": 0.611
-    },
-    "SPX Net Flow": {
-      "correct": 11,
-      "total": 36,
-      "rate": 0.306
-    },
-    "SPY Net Flow": {
-      "correct": 17,
-      "total": 36,
-      "rate": 0.472
-    },
-    "QQQ Net Flow": {
-      "correct": 22,
-      "total": 36,
-      "rate": 0.611
-    },
-    "SPY ETF Tide": {
-      "correct": 19,
-      "total": 32,
-      "rate": 0.594
-    },
-    "QQQ ETF Tide": {
-      "correct": 19,
-      "total": 32,
-      "rate": 0.594
-    },
-    "0DTE Index": {
-      "correct": 14,
-      "total": 28,
-      "rate": 0.5
-    }
-  },
-  "majority_baseline": {
-    "structure": "CALL CREDIT SPREAD",
-    "rate": 0.528
-  },
-  "top_correctness_predictors": [
-    {
-      "feature": "gamma_asymmetry",
-      "r": -0.997,
-      "p": 0.0
-    },
-    {
-      "feature": "spy_ncp_t2",
-      "r": -0.573,
-      "p": 0.0
-    },
-    {
-      "feature": "prev_day_range_pts",
-      "r": -0.441,
-      "p": 0.007
-    },
-    {
-      "feature": "opening_range_pct_consumed",
-      "r": -0.425,
-      "p": 0.011
-    },
-    {
-      "feature": "spy_ncp_t1",
-      "r": -0.385,
-      "p": 0.021
-    },
-    {
-      "feature": "qqq_npp_t1",
-      "r": -0.368,
-      "p": 0.027
-    },
-    {
-      "feature": "dte0_charm_pct",
-      "r": -0.356,
-      "p": 0.039
-    },
-    {
-      "feature": "delta_flow_total_t2",
-      "r": -0.304,
-      "p": 0.109
-    },
-    {
-      "feature": "delta_flow_total_t1",
-      "r": 0.264,
-      "p": 0.166
-    },
-    {
-      "feature": "gex_dir_t2",
-      "r": 0.256,
-      "p": 0.144
-    }
-  ],
-  "top_range_predictors": [
-    {
-      "feature": "gex_dir_t1",
-      "H": 10.67,
-      "p": 0.005
-    },
-    {
-      "feature": "gex_oi_t4",
-      "H": 8.29,
-      "p": 0.016
-    },
-    {
-      "feature": "delta_flow_total_t1",
-      "H": 7.99,
-      "p": 0.018
-    },
-    {
-      "feature": "zero_dte_ncp_t1",
-      "H": 7.65,
-      "p": 0.022
-    },
-    {
-      "feature": "gex_dir_t2",
-      "H": 6.95,
-      "p": 0.031
-    },
-    {
-      "feature": "oic_call_oi_change",
-      "H": 6.43,
-      "p": 0.04
-    },
-    {
-      "feature": "oic_oi_change_pcr",
-      "H": 6.39,
-      "p": 0.041
-    },
-    {
-      "feature": "gex_oi_t2",
-      "H": 6.27,
-      "p": 0.044
-    },
-    {
-      "feature": "oic_call_premium",
-      "H": 5.94,
-      "p": 0.051
-    },
-    {
-      "feature": "gex_oi_t3",
-      "H": 5.78,
-      "p": 0.055
-    }
-  ],
   "health": {
     "status": "WARN",
     "warnings": [
@@ -201,7 +22,6 @@
   },
   "pipeline_sections": [
     "health",
-    "phase2",
     "dataset",
     "eda",
     "clustering",
@@ -218,134 +38,17 @@
     "eod_flow_decomp",
     "eod_flow_singles_only"
   ],
-  "phase2": {
-    "per_model": {
-      "Logistic Reg (L2)": {
-        "accuracy": 0.6111,
-        "log_loss": 3.2346,
-        "per_class_f1": {
-          "CALL CREDIT SPREAD": 0.533,
-          "PUT CREDIT SPREAD": 0.7,
-          "IRON CONDOR": 0.0
-        }
-      },
-      "Random Forest (15)": {
-        "accuracy": 0.6111,
-        "log_loss": 0.9521,
-        "per_class_f1": {
-          "CALL CREDIT SPREAD": 0.632,
-          "PUT CREDIT SPREAD": 0.588,
-          "IRON CONDOR": 0.0
-        }
-      },
-      "Naive Bayes": {
-        "accuracy": 0.7778,
-        "log_loss": 3.7558,
-        "per_class_f1": {
-          "CALL CREDIT SPREAD": 0.778,
-          "PUT CREDIT SPREAD": 0.778,
-          "IRON CONDOR": 0.0
-        }
-      },
-      "Decision Tree (d=2)": {
-        "accuracy": 0.2778,
-        "log_loss": 7.1603,
-        "per_class_f1": {
-          "CALL CREDIT SPREAD": 0.286,
-          "PUT CREDIT SPREAD": 0.429,
-          "IRON CONDOR": 0.0
-        }
-      },
-      "XGBoost": {
-        "accuracy": 0.6111,
-        "log_loss": 0.7674,
-        "per_class_f1": {
-          "CALL CREDIT SPREAD": 0.667,
-          "PUT CREDIT SPREAD": 0.533,
-          "IRON CONDOR": 0.0
-        }
-      }
-    },
-    "best_model": "Naive Bayes",
-    "best_accuracy": 0.7778,
-    "majority_baseline": 0.4444,
-    "walk_forward_folds": 18,
-    "top_features": [
-      {
-        "feature": "num__qqq_ncp_t1",
-        "importance": 0.0613
-      },
-      {
-        "feature": "num__gamma_asymmetry",
-        "importance": 0.0491
-      },
-      {
-        "feature": "num__prev_day_vix_change",
-        "importance": 0.0477
-      },
-      {
-        "feature": "num__gex_vol_t2",
-        "importance": 0.045
-      },
-      {
-        "feature": "num__neg_gamma_nearest_dist",
-        "importance": 0.0401
-      },
-      {
-        "feature": "num__pcr_open",
-        "importance": 0.034
-      },
-      {
-        "feature": "num__mt_ncp_t1",
-        "importance": 0.0334
-      },
-      {
-        "feature": "cat__prev_day_direction_DOWN",
-        "importance": 0.0323
-      },
-      {
-        "feature": "num__mt_ncp_t2",
-        "importance": 0.0312
-      },
-      {
-        "feature": "num__qqq_etf_ncp_t2",
-        "importance": 0.0309
-      },
-      {
-        "feature": "num__dp_top_cluster_dist",
-        "importance": 0.0303
-      },
-      {
-        "feature": "num__charm_max_pos_dist",
-        "importance": 0.0297
-      },
-      {
-        "feature": "num__realized_vol_10d",
-        "importance": 0.0292
-      },
-      {
-        "feature": "num__vix1d",
-        "importance": 0.0281
-      },
-      {
-        "feature": "num__pcr_spike_count",
-        "importance": 0.024
-      }
-    ],
-    "n_labeled_days": 38,
-    "n_features": 119
-  },
   "eda": {
     "structure_accuracy": {
       "PUT CREDIT SPREAD": {
-        "correct": 18,
-        "total": 18,
+        "correct": 6,
+        "total": 6,
         "rate": 1.0
       },
       "CALL CREDIT SPREAD": {
-        "correct": 18,
-        "total": 20,
-        "rate": 0.9
+        "correct": 12,
+        "total": 12,
+        "rate": 1.0
       },
       "IRON CONDOR": {
         "correct": 3,
@@ -355,14 +58,14 @@
     },
     "confidence_calibration": {
       "HIGH": {
-        "correct": 24,
-        "total": 25,
-        "rate": 0.96
+        "correct": 10,
+        "total": 10,
+        "rate": 1.0
       },
       "MODERATE": {
-        "correct": 14,
-        "total": 16,
-        "rate": 0.875
+        "correct": 10,
+        "total": 11,
+        "rate": 0.909
       },
       "LOW": {
         "correct": 1,
@@ -372,166 +75,186 @@
     },
     "flow_reliability": {
       "Market Tide": {
-        "correct": 25,
-        "total": 42,
-        "rate": 0.595
+        "correct": 11,
+        "total": 22,
+        "rate": 0.5
       },
       "SPX Net Flow": {
-        "correct": 15,
-        "total": 42,
-        "rate": 0.357
+        "correct": 6,
+        "total": 22,
+        "rate": 0.273
       },
       "SPY Net Flow": {
-        "correct": 20,
-        "total": 42,
-        "rate": 0.476
+        "correct": 9,
+        "total": 22,
+        "rate": 0.409
       },
       "QQQ Net Flow": {
-        "correct": 25,
-        "total": 42,
-        "rate": 0.595
+        "correct": 15,
+        "total": 22,
+        "rate": 0.682
       },
       "SPY ETF Tide": {
-        "correct": 20,
-        "total": 38,
-        "rate": 0.526
+        "correct": 11,
+        "total": 22,
+        "rate": 0.5
       },
       "QQQ ETF Tide": {
-        "correct": 20,
-        "total": 38,
-        "rate": 0.526
+        "correct": 11,
+        "total": 22,
+        "rate": 0.5
       },
       "0DTE Index": {
-        "correct": 14,
-        "total": 28,
+        "correct": 9,
+        "total": 18,
         "rate": 0.5
       }
     },
     "majority_baseline": {
       "structure": "CALL CREDIT SPREAD",
-      "rate": 0.476
+      "rate": 0.545
     },
     "top_correctness_predictors": [
       {
-        "feature": "gamma_asymmetry",
-        "r": -0.997,
-        "p": 0.0
-      },
-      {
-        "feature": "spy_ncp_t2",
-        "r": -0.499,
+        "feature": "prev_day_range_pts",
+        "r": -0.653,
         "p": 0.001
       },
       {
-        "feature": "opening_range_pct_consumed",
-        "r": -0.427,
-        "p": 0.005
+        "feature": "cluster_mult",
+        "r": -0.513,
+        "p": 0.015
       },
       {
-        "feature": "prev_day_range_pts",
-        "r": -0.411,
-        "p": 0.007
+        "feature": "vix_term_slope",
+        "r": 0.506,
+        "p": 0.027
       },
       {
-        "feature": "qqq_npp_t1",
-        "r": -0.354,
-        "p": 0.022
+        "feature": "vix1d_vix_ratio",
+        "r": -0.474,
+        "p": 0.04
       },
       {
-        "feature": "spy_ncp_t1",
-        "r": -0.339,
-        "p": 0.028
+        "feature": "gex_oi_slope",
+        "r": -0.468,
+        "p": 0.028,
+        "timing": "end of day (research)"
       },
       {
-        "feature": "nope_am_mean",
-        "r": -0.327,
-        "p": 0.11
+        "feature": "put_spread_ceiling",
+        "r": 0.457,
+        "p": 0.032
       },
       {
-        "feature": "delta_flow_total_t2",
-        "r": -0.28,
-        "p": 0.103
+        "feature": "rv_iv_ratio_10ct",
+        "r": -0.452,
+        "p": 0.035
       },
       {
-        "feature": "dte0_charm_pct",
-        "r": -0.275,
-        "p": 0.086
+        "feature": "prev_day_realized_vol_5d",
+        "r": -0.421,
+        "p": 0.051
       },
       {
-        "feature": "delta_flow_total_t1",
-        "r": 0.267,
-        "p": 0.122
+        "feature": "ic_ceiling",
+        "r": 0.378,
+        "p": 0.082
+      },
+      {
+        "feature": "call_spread_ceiling",
+        "r": 0.378,
+        "p": 0.082
       }
     ],
     "top_range_predictors": [
       {
-        "feature": "gex_oi_t4",
-        "H": 11.65,
-        "p": 0.003
-      },
-      {
         "feature": "gex_oi_t2",
-        "H": 9.1,
-        "p": 0.011
+        "H": 9.9,
+        "p": 0.007
       },
       {
-        "feature": "dte0_net_charm",
-        "H": 8.53,
-        "p": 0.014
-      },
-      {
-        "feature": "gex_oi_t3",
-        "H": 8.39,
-        "p": 0.015
-      },
-      {
-        "feature": "gex_oi_t1",
-        "H": 8.26,
-        "p": 0.016
+        "feature": "gex_oi_t4",
+        "H": 8.48,
+        "p": 0.014,
+        "timing": "end of day (research)"
       },
       {
         "feature": "delta_flow_total_t1",
-        "H": 7.93,
-        "p": 0.019
+        "H": 8.33,
+        "p": 0.016
       },
       {
-        "feature": "opening_range_pct_consumed",
-        "H": 7.83,
-        "p": 0.02
+        "feature": "gex_dir_t1",
+        "H": 6.81,
+        "p": 0.033
       },
       {
-        "feature": "zero_dte_ncp_t1",
-        "H": 7.65,
-        "p": 0.022
+        "feature": "gex_oi_t1",
+        "H": 6.62,
+        "p": 0.037
       },
       {
-        "feature": "dp_cluster_count",
-        "H": 7.2,
-        "p": 0.027
+        "feature": "sigma",
+        "H": 6.61,
+        "p": 0.037
       },
       {
-        "feature": "oic_call_oi_change",
-        "H": 6.43,
-        "p": 0.04
+        "feature": "gex_dir_t2",
+        "H": 6.31,
+        "p": 0.043
+      },
+      {
+        "feature": "spy_npp_t1",
+        "H": 6.24,
+        "p": 0.044
+      },
+      {
+        "feature": "dp_total_premium",
+        "H": 6.04,
+        "p": 0.049,
+        "timing": "end of day (research)"
+      },
+      {
+        "feature": "gex_oi_t3",
+        "H": 5.91,
+        "p": 0.052,
+        "timing": "end of day (research)"
       }
     ]
   },
   "clustering": {
-    "best_k": 1,
+    "best_k": 2,
     "algorithm": "KMeans",
-    "fallback_reason": "k=2 rejected (min size 4 < 5), k=3 rejected (min size 4 < 5), k=4 rejected (min size 4 < 5), k=5 rejected (min size 4 < 5), k=6 rejected (min size 1 < 5)",
-    "silhouette": null,
-    "calinski_harabasz": null,
-    "davies_bouldin": null,
-    "cluster_sizes": null,
-    "stability": null,
-    "split_half_holdout_sil": null,
-    "gmm_bic": null,
-    "permutation_p": null,
-    "chi_squared": {},
-    "n_samples": 43,
-    "n_pca_components": 5,
-    "n_features": 120
+    "fallback_reason": null,
+    "silhouette": 0.213,
+    "calinski_harabasz": 24.4,
+    "davies_bouldin": 2.175,
+    "cluster_sizes": [
+      41,
+      109
+    ],
+    "stability": 0.987,
+    "split_half_holdout_sil": 0.196,
+    "gmm_bic": 9830.5,
+    "permutation_p": 0.0,
+    "chi_squared": {
+      "range_category": {
+        "chi2": 4.95,
+        "p": 0.084
+      },
+      "settlement_direction": {
+        "chi2": 0.0,
+        "p": 1.0
+      },
+      "recommended_structure": {
+        "chi2": 0.15,
+        "p": 0.9265
+      }
+    },
+    "n_samples": 150,
+    "n_pca_components": 15,
+    "n_features": 108
   },
   "plots": {
     "files": [
@@ -541,54 +264,79 @@
         "file_size_kb": 179.0
       },
       {
+        "name": "bonus_burst_lf_2026-05-15",
+        "generated": true,
+        "file_size_kb": 33.0
+      },
+      {
+        "name": "bonus_voloi_sb_2026-05-15",
+        "generated": true,
+        "file_size_kb": 30.8
+      },
+      {
+        "name": "cluster_transitions",
+        "generated": true,
+        "file_size_kb": 29.0
+      },
+      {
         "name": "clusters_heatmap",
         "generated": true,
-        "file_size_kb": 45.6
+        "file_size_kb": 50.7
       },
       {
         "name": "clusters_pca",
         "generated": true,
-        "file_size_kb": 146.0
+        "file_size_kb": 226.4
       },
       {
         "name": "cone_consumption",
         "generated": true,
-        "file_size_kb": 92.6
+        "file_size_kb": 78.8
       },
       {
         "name": "confidence_over_time",
         "generated": true,
-        "file_size_kb": 89.0
+        "file_size_kb": 74.6
       },
       {
         "name": "correlations",
         "generated": true,
-        "file_size_kb": 383.5
+        "file_size_kb": 356.1
+      },
+      {
+        "name": "cross_section_eda_summary_2026-05-15",
+        "generated": true,
+        "file_size_kb": 68.6
       },
       {
         "name": "dark_pool_vs_range",
         "generated": true,
-        "file_size_kb": 122.2
+        "file_size_kb": 140.8
       },
       {
         "name": "day_of_week",
         "generated": true,
-        "file_size_kb": 63.7
+        "file_size_kb": 66.6
       },
       {
         "name": "failure_heatmap",
         "generated": true,
-        "file_size_kb": 64.0
+        "file_size_kb": 53.9
       },
       {
         "name": "feature_importance_comparison",
         "generated": true,
-        "file_size_kb": 184.3
+        "file_size_kb": 114.7
+      },
+      {
+        "name": "fire-count-ticker-confound-2026-06-08",
+        "generated": true,
+        "file_size_kb": 188.9
       },
       {
         "name": "flow_by_vix",
         "generated": true,
-        "file_size_kb": 62.4
+        "file_size_kb": 57.5
       },
       {
         "name": "flow_q1_distributions",
@@ -618,12 +366,102 @@
       {
         "name": "flow_reliability",
         "generated": true,
-        "file_size_kb": 107.3
+        "file_size_kb": 92.6
       },
       {
         "name": "gex_vs_range",
         "generated": true,
-        "file_size_kb": 117.3
+        "file_size_kb": 94.9
+      },
+      {
+        "name": "h1_etf_alignment_lf_2026-05-15",
+        "generated": true,
+        "file_size_kb": 27.9
+      },
+      {
+        "name": "h1_etf_alignment_sb_2026-05-15",
+        "generated": true,
+        "file_size_kb": 28.1
+      },
+      {
+        "name": "h2_gamma_flip_lf_2026-05-15",
+        "generated": true,
+        "file_size_kb": 30.4
+      },
+      {
+        "name": "h2_gamma_flip_sb_2026-05-15",
+        "generated": true,
+        "file_size_kb": 35.6
+      },
+      {
+        "name": "h3_range_pos_lf_2026-05-15",
+        "generated": true,
+        "file_size_kb": 34.8
+      },
+      {
+        "name": "h3_range_pos_sb_2026-05-15",
+        "generated": true,
+        "file_size_kb": 36.1
+      },
+      {
+        "name": "h4_day_stack_lf_2026-05-15",
+        "generated": true,
+        "file_size_kb": 27.2
+      },
+      {
+        "name": "h4_day_stack_sb_2026-05-15",
+        "generated": true,
+        "file_size_kb": 27.5
+      },
+      {
+        "name": "h5_chain_seq_lf_2026-05-15",
+        "generated": true,
+        "file_size_kb": 31.1
+      },
+      {
+        "name": "h5_chain_seq_sb_2026-05-15",
+        "generated": true,
+        "file_size_kb": 28.1
+      },
+      {
+        "name": "h7_minute_bucket_lf_2026-05-15",
+        "generated": true,
+        "file_size_kb": 32.1
+      },
+      {
+        "name": "h7_minute_bucket_sb_2026-05-15",
+        "generated": true,
+        "file_size_kb": 32.8
+      },
+      {
+        "name": "microstructure_q1_distributions",
+        "generated": true,
+        "file_size_kb": 233.5
+      },
+      {
+        "name": "microstructure_q2_correlation",
+        "generated": true,
+        "file_size_kb": 179.6
+      },
+      {
+        "name": "microstructure_q3_spread_zero_rate",
+        "generated": true,
+        "file_size_kb": 41.0
+      },
+      {
+        "name": "microstructure_q4_returns",
+        "generated": true,
+        "file_size_kb": 193.8
+      },
+      {
+        "name": "microstructure_q5_feature_vs_return",
+        "generated": true,
+        "file_size_kb": 87.3
+      },
+      {
+        "name": "microstructure_q6_cohorts",
+        "generated": true,
+        "file_size_kb": 58.9
       },
       {
         "name": "nope_cumdelta_vs_move",
@@ -649,6 +487,31 @@
         "name": "nope_mt_agreement",
         "generated": true,
         "file_size_kb": 47.5
+      },
+      {
+        "name": "payoff_eda_distributions",
+        "generated": true,
+        "file_size_kb": 116.5
+      },
+      {
+        "name": "payoff_eda_takeit_vs_peak",
+        "generated": true,
+        "file_size_kb": 295.1
+      },
+      {
+        "name": "periscope_rules_f1_comparison_2026-05-21",
+        "generated": true,
+        "file_size_kb": 54.6
+      },
+      {
+        "name": "periscope_rules_sensitivity_2026-05-21",
+        "generated": true,
+        "file_size_kb": 90.3
+      },
+      {
+        "name": "periscope_target_touch_2026-05-21",
+        "generated": true,
+        "file_size_kb": 57.8
       },
       {
         "name": "phase2_shap",
@@ -678,40 +541,145 @@
       {
         "name": "prev_day_transition",
         "generated": true,
-        "file_size_kb": 149.8
+        "file_size_kb": 156.6
       },
       {
         "name": "range_by_regime",
         "generated": true,
-        "file_size_kb": 132.7
+        "file_size_kb": 133.7
       },
       {
         "name": "rolling_accuracy",
         "generated": true,
-        "file_size_kb": 57.2
+        "file_size_kb": 47.8
       },
       {
         "name": "stationarity",
         "generated": true,
-        "file_size_kb": 539.1
+        "file_size_kb": 705.7
       },
       {
         "name": "structure_by_vix",
         "generated": true,
-        "file_size_kb": 57.8
+        "file_size_kb": 51.0
       },
       {
         "name": "structure_confidence",
         "generated": true,
-        "file_size_kb": 80.6
+        "file_size_kb": 67.9
+      },
+      {
+        "name": "takeit_phase1_class_balance",
+        "generated": true,
+        "file_size_kb": 38.2
+      },
+      {
+        "name": "takeit_phase1_correlation_matrix_lottery",
+        "generated": true,
+        "file_size_kb": 147.6
+      },
+      {
+        "name": "takeit_phase1_correlation_matrix_silentboom",
+        "generated": true,
+        "file_size_kb": 147.6
+      },
+      {
+        "name": "takeit_phase1_missingness",
+        "generated": true,
+        "file_size_kb": 95.6
+      },
+      {
+        "name": "takeit_phase1_winrate_binary_features_lottery",
+        "generated": true,
+        "file_size_kb": 86.9
+      },
+      {
+        "name": "takeit_phase1_winrate_binary_features_silentboom",
+        "generated": true,
+        "file_size_kb": 67.4
+      },
+      {
+        "name": "takeit_phase1_winrate_by_dte",
+        "generated": true,
+        "file_size_kb": 35.5
+      },
+      {
+        "name": "takeit_phase1_winrate_by_session_phase",
+        "generated": true,
+        "file_size_kb": 45.8
+      },
+      {
+        "name": "takeit_phase1_winrate_by_ticker",
+        "generated": true,
+        "file_size_kb": 71.7
+      },
+      {
+        "name": "takeit_phase1_winrate_quantile_features_lottery",
+        "generated": true,
+        "file_size_kb": 72.4
+      },
+      {
+        "name": "takeit_phase1_winrate_quantile_features_silentboom",
+        "generated": true,
+        "file_size_kb": 72.1
       },
       {
         "name": "timeline",
         "generated": true,
-        "file_size_kb": 238.0
+        "file_size_kb": 260.4
+      },
+      {
+        "name": "tod_fire_position_heatmap_2026-06-08",
+        "generated": true,
+        "file_size_kb": 150.3
+      },
+      {
+        "name": "tod_fire_position_lines_2026-06-08",
+        "generated": true,
+        "file_size_kb": 156.8
+      },
+      {
+        "name": "tod_peak_analysis_2026-06-09",
+        "generated": true,
+        "file_size_kb": 213.1
+      },
+      {
+        "name": "tod_realized_r_2026-06-09",
+        "generated": true,
+        "file_size_kb": 183.7
+      },
+      {
+        "name": "vega-spike-confluence-vs-solo",
+        "generated": true,
+        "file_size_kb": 140.1
+      },
+      {
+        "name": "vega-spike-directionality",
+        "generated": true,
+        "file_size_kb": 56.7
+      },
+      {
+        "name": "vega-spike-distribution-comparison",
+        "generated": true,
+        "file_size_kb": 126.9
+      },
+      {
+        "name": "vega-spike-magnitude-scatter",
+        "generated": true,
+        "file_size_kb": 121.5
+      },
+      {
+        "name": "vega-spike-time-to-peak",
+        "generated": true,
+        "file_size_kb": 238.6
+      },
+      {
+        "name": "vega-spike-tod-stratification",
+        "generated": true,
+        "file_size_kb": 97.0
       }
     ],
-    "count": 35
+    "count": 84
   },
   "backtest": {
     "strategies": {
@@ -867,65 +835,86 @@
     }
   },
   "nope_eda": {
-    "n_rows_total": 73,
-    "n_rows_with_nope": 30,
+    "n_rows_total": 150,
+    "n_rows_with_nope": 141,
     "features": [
-      "nope_t1",
-      "nope_t2",
-      "nope_t3",
-      "nope_t4",
-      "nope_am_mean",
-      "nope_am_sign_flips",
-      "nope_am_cum_delta"
+      {
+        "feature": "nope_t1"
+      },
+      {
+        "feature": "nope_t2"
+      },
+      {
+        "feature": "nope_t3",
+        "timing": "end of day (research)"
+      },
+      {
+        "feature": "nope_t4",
+        "timing": "end of day (research)"
+      },
+      {
+        "feature": "nope_am_mean",
+        "timing": "end of day (research)"
+      },
+      {
+        "feature": "nope_am_sign_flips",
+        "timing": "end of day (research)"
+      },
+      {
+        "feature": "nope_am_cum_delta",
+        "timing": "end of day (research)"
+      }
     ],
     "results": {
       "q1": {
         "question": "q1_direction_by_sign",
-        "n": 30,
-        "baseline_up_rate": 0.5333333333333333,
-        "positive_nope_up_rate": 0.6666666666666666,
-        "negative_nope_up_rate": 0.4444444444444444,
-        "p_value": 0.28385281043688676
+        "n": 141,
+        "baseline_up_rate": 0.5460992907801419,
+        "positive_nope_up_rate": 0.6746987951807228,
+        "negative_nope_up_rate": 0.3620689655172414,
+        "p_value": 0.0003026819047485731
       },
       "q2": {
         "question": "q2_mt_agreement",
-        "n": 30,
-        "agree_bull_correct_rate": 0.7,
-        "agree_bear_correct_rate": 0.5,
-        "disagree_up_rate": 0.4,
-        "agree_bull_n": 10,
-        "agree_bear_n": 10,
-        "disagree_n": 10
+        "n": 141,
+        "agree_bull_correct_rate": 0.7068965517241379,
+        "agree_bear_correct_rate": 0.6388888888888888,
+        "disagree_up_rate": 0.48936170212765956,
+        "agree_bull_n": 58,
+        "agree_bear_n": 36,
+        "disagree_n": 47
       },
       "q3": {
         "question": "q3_flips_vs_range",
-        "n": 30,
-        "spearman_rho": -0.11800468674810499,
-        "p_value": 0.5345664856002277
+        "n": 141,
+        "spearman_rho": -0.1806280185132288,
+        "p_value": 0.032080258178140406,
+        "timing": "end of day (research)"
       },
       "q4": {
         "question": "q4_cumdelta_vs_move",
-        "n": 30,
-        "pearson_r": 0.25661969710093957,
-        "p_value": 0.17103334316434174
+        "n": 141,
+        "pearson_r": -0.22438987231175844,
+        "p_value": 0.007473722302492537,
+        "timing": "end of day (research)"
       },
       "q5": {
         "question": "q5_magnitude_vs_move",
-        "n": 30,
-        "spearman_rho": -0.14171301446051168,
-        "p_value": 0.45506675894906623,
+        "n": 141,
+        "spearman_rho": 0.15086920551959226,
+        "p_value": 0.07413787168222515,
         "bucket_means": {
           "low |NOPE|": {
-            "mean_abs_move": 50.051,
-            "n": 10
+            "mean_abs_move": 34.185744680851066,
+            "n": 47
           },
           "mid |NOPE|": {
-            "mean_abs_move": 39.277,
-            "n": 10
+            "mean_abs_move": 33.763829787234044,
+            "n": 47
           },
           "high |NOPE|": {
-            "mean_abs_move": 37.935,
-            "n": 10
+            "mean_abs_move": 46.14808510638298,
+            "n": 47
           }
         }
       }
