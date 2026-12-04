@@ -6,10 +6,12 @@
  *          its turn behind any other gate on this machine), then run the
  *          `review:steps` script, which is the chain below, and give the lock
  *          back. Exits with the chain's code. `--full` (`npm run review --
- *          --full`), or `CI=true` in the environment, first deletes the
- *          `.cache/` folder the chain's tsc, ESLint and Prettier steps reuse,
- *          so nothing is trusted from an earlier gate. It does so once it has
- *          the lock, not while the gate ahead may still be using the caches.
+ *          --full`), `npm run review --full` (npm hands that on as
+ *          `npm_config_full=true`, not as an argument), or `CI=true` in the
+ *          environment, first deletes the `.cache/` folder the chain's tsc,
+ *          ESLint and Prettier steps reuse, so nothing is trusted from an
+ *          earlier gate. It does so once it has the lock, not while the gate
+ *          ahead may still be using the caches.
  *   clear  `review:steps` runs it first: drop this worktree's marker, so a
  *          failed run leaves none.
  *   seal   `review:steps` runs it last: record the working tree the review

@@ -18,7 +18,7 @@ import {
   rmSync,
 } from 'node:fs';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { holderArgv } from './gate-lock.fixtures.mjs';
 import { WAIT_CAP_MS, gatePipeName } from './gate-lock.mjs';
 import {
@@ -764,19 +764,53 @@ describe('review-gate run', () => {
     });
 
     it.each([
-      ['true', 'cache:no', false],
-      ['false', 'cache:yes', true],
-      ['1', 'cache:yes', true],
+      ['CI=true', { CI: 'true' }, 'cache:no', false],
+      ['CI=false', { CI: 'false' }, 'cache:yes', true],
+      ['CI=1', { CI: '1' }, 'cache:yes', true],
+      // `npm run review --full`, without the `--`, reaches the script as this
+      // variable and not as an argument (npm 11 reads --full as its own config).
+      [
+        'npm_config_full=true, as `npm run review --full` sets it',
+        { npm_config_full: 'true' },
+        'cache:no',
+        false,
+      ],
+      [
+        'npm_config_full empty, as `--full=false` sets it',
+        { npm_config_full: '' },
+        'cache:yes',
+        true,
+      ],
     ])(
-      'with CI=%s in the environment the chain sees %s',
-      (ci, seen, cacheKept) => {
-        const result = runCli(repo, { CI: ci });
+      'with %s in the environment the chain sees %s',
+      (_label, env, seen, cacheKept) => {
+        const result = runCli(repo, env);
 
         expect(result.status).toBe(0);
         expect(result.stdout).toContain(seen);
         expect(existsSync(cacheEntry())).toBe(cacheKept);
       },
     );
+
+    describe('the environment the tests hand a gate child', () => {
+      afterEach(() => {
+        vi.unstubAllEnvs();
+      });
+
+      it('leaves out an inherited CI and npm_config_full, so a CI runner or `npm run review --full` does not turn every spawned gate into a full run', () => {
+        vi.stubEnv('CI', 'true');
+        vi.stubEnv('npm_config_full', 'true');
+
+        const names = Object.keys(gateEnv()).map((name) => name.toUpperCase());
+
+        expect(names).not.toContain('CI');
+        expect(names).not.toContain('NPM_CONFIG_FULL');
+      });
+
+      it('still passes a CI the test sets itself', () => {
+        expect(gateEnv({ CI: 'true' }).CI).toBe('true');
+      });
+    });
 
     it('clears only after it has the lock: a --full run waiting its turn leaves .cache to the gate ahead of it', async () => {
       const holder = await startHolder(repo, 'holder-wt');
@@ -835,8 +869,9 @@ describe('review-gate run', () => {
       );
 
       expect(result.status).toBe(1);
-      expect(result.stderr).toContain('review-gate run failed:');
-      expect(result.stderr).toContain('EBUSY: resource busy or locked');
+      expect(result.stderr).toContain(
+        'review-gate run failed: could not clear .cache: EBUSY: resource busy or locked',
+      );
       expect(existsSync(path.join(repo, 'ran.txt'))).toBe(false);
     });
   });

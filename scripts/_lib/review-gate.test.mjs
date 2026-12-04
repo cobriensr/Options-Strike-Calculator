@@ -3,22 +3,24 @@
 /**
  * Tests for the commit gate: scripts/_lib/review-gate.mjs, its CLI
  * scripts/review-gate.mjs, and .githooks/pre-commit. decideCommit and
- * wantsFull get table tests. Everything else runs real git against throwaway
- * repos under the OS temp dir, with the repo's real hook wired in through an
- * absolute core.hooksPath, so a commit here goes through the same sh -> node
- * -> git path a Claude commit does. Spec:
+ * wantsFull get table tests, clearCaches gets unit tests (rmSync wrapped, see
+ * the vi.mock below), and package.json's cache paths are checked against
+ * CACHE_DIR. Everything else runs real git against throwaway repos under the
+ * OS temp dir, with the repo's real hook wired in through an absolute
+ * core.hooksPath, so a commit here goes through the same sh -> node -> git
+ * path a Claude commit does. Spec:
  * docs/superpowers/specs/commit-gate-2026-10-28.md.
  *
  * The suite is split in two so vitest runs the halves on separate workers.
- * This file has decideCommit, wantsFull, the hook's main cases and the hook's
- * file mode; review-gate.cli.test.mjs has the hook's partial-commit and rename
- * cases, linked worktrees and the CLI. Shared helpers are in
- * review-gate.fixtures.mjs.
+ * This file has decideCommit, wantsFull, clearCaches, the cache paths, the
+ * hook's main cases and the hook's file mode; review-gate.cli.test.mjs has the
+ * hook's partial-commit and rename cases, linked worktrees and the CLI. Shared
+ * helpers are in review-gate.fixtures.mjs.
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CHECK_FAILED,
   NO_MARKER,
@@ -32,8 +34,22 @@ import {
   run,
   write,
 } from './review-gate.fixtures.mjs';
-import { decideCommit, wantsFull } from './review-gate.mjs';
+import {
+  CACHE_DIR,
+  clearCaches,
+  decideCommit,
+  wantsFull,
+} from './review-gate.mjs';
 import { makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
+
+// Wraps the real rmSync, so every other test here deletes for real. The
+// clearCaches tests queue one call (mockImplementationOnce) to see what it
+// asks of the file system, and to fail the way a file another process holds
+// open does, which a real disk won't do on demand.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, rmSync: vi.fn(actual.rmSync) };
+});
 
 setupScratchGit();
 
@@ -107,9 +123,114 @@ describe('wantsFull', () => {
     ['CI=1, which is not "true"', [], { CI: '1' }, false],
     ['CI set to undefined', [], { CI: undefined }, false],
     ['an argument that only starts with --full', ['--fullest'], {}, false],
+    // `npm run review --full`, without the `--`, is not passed on as an
+    // argument: npm reads it as its own config and sets this variable.
+    [
+      'npm_config_full=true, as `npm run review --full` sets it',
+      [],
+      { npm_config_full: 'true' },
+      true,
+    ],
+    [
+      'npm_config_full empty, as `--full=false` sets it',
+      [],
+      { npm_config_full: '' },
+      false,
+    ],
+    ['npm_config_full=false', [], { npm_config_full: 'false' }, false],
   ])('is decided as %s', (_label, args, env, expected) => {
     expect(wantsFull({ args, env })).toBe(expected);
   });
+});
+
+describe('clearCaches', () => {
+  const root = path.resolve('some-worktree');
+
+  beforeEach(() => {
+    vi.mocked(rmSync).mockClear();
+  });
+
+  afterEach(() => {
+    // Back to the wrapped real function, whatever a test left queued.
+    vi.mocked(rmSync).mockReset();
+  });
+
+  it('deletes <root>/.cache, entries and all, and retries a file that is briefly busy', () => {
+    vi.mocked(rmSync).mockImplementationOnce(() => undefined);
+
+    clearCaches(root);
+
+    // maxRetries is what rides out an EBUSY, EPERM or ENOTEMPTY from a
+    // scanner or an editor on Windows.
+    expect(rmSync).toHaveBeenCalledTimes(1);
+    expect(rmSync).toHaveBeenCalledWith(
+      path.join(root, CACHE_DIR),
+      expect.objectContaining({ recursive: true, force: true, maxRetries: 5 }),
+    );
+  });
+
+  it('fails closed once the retries run out: the error names the clear and keeps the original text', () => {
+    const original = Object.assign(
+      new Error("EBUSY: resource busy or locked, rmdir 'some-worktree/.cache'"),
+      { code: 'EBUSY' },
+    );
+    vi.mocked(rmSync).mockImplementationOnce(() => {
+      throw original;
+    });
+
+    expect(() => clearCaches(root)).toThrow(
+      `could not clear ${CACHE_DIR}: ${original.message}`,
+    );
+  });
+
+  it('keeps the original error as the cause', () => {
+    const original = Object.assign(
+      new Error('EPERM: operation not permitted'),
+      {
+        code: 'EPERM',
+      },
+    );
+    vi.mocked(rmSync).mockImplementationOnce(() => {
+      throw original;
+    });
+
+    expect(() => clearCaches(root)).toThrow(
+      expect.objectContaining({ cause: original }),
+    );
+  });
+});
+
+describe("package.json's cache paths", () => {
+  // `--full` deletes CACHE_DIR and nothing else. A cache a script keeps
+  // somewhere else would survive it, so every one of these flags must point
+  // under CACHE_DIR, and the scripts must still use them (a renamed flag finds
+  // none, and the check would pass on nothing).
+  const { scripts } = JSON.parse(
+    readFileSync(path.join(ROOT, 'package.json'), 'utf8'),
+  );
+
+  /** Every value given to `flag` in any script, as `{ script, value }`. */
+  function valuesOf(flag) {
+    const given = new RegExp(`${flag}[= ]["']?([^\\s"']+)`, 'g');
+    return Object.entries(scripts).flatMap(([script, command]) =>
+      Array.from(command.matchAll(given), (match) => ({
+        script,
+        value: match[1],
+      })),
+    );
+  }
+
+  it.each(['--cache-location', '--tsBuildInfoFile'])(
+    'every %s is under CACHE_DIR, and at least one is given',
+    (flag) => {
+      const given = valuesOf(flag);
+
+      expect(given.length).toBeGreaterThan(0);
+      expect(
+        given.filter(({ value }) => !value.startsWith(`${CACHE_DIR}/`)),
+      ).toEqual([]);
+    },
+  );
 });
 
 describe('pre-commit hook', () => {

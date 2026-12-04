@@ -35,25 +35,43 @@ export const CACHE_DIR = '.cache';
 
 /**
  * Whether this `run` is a full one that trusts no cache: `--full` is among
- * its arguments, or `CI` is `true` (what a CI runner sets).
+ * its arguments, `CI` is `true` (what a CI runner sets), or `npm_config_full`
+ * is `true`. The last is how `npm run review --full`, written without the
+ * `--`, arrives: npm reads the flag as its own config, sets that variable
+ * and passes no argument on (checked with npm 11).
  *
  * @param {{ args: string[], env: NodeJS.ProcessEnv }} input
  * @returns {boolean}
  */
 export function wantsFull({ args, env }) {
-  return args.includes('--full') || env.CI === 'true';
+  return (
+    args.includes('--full') ||
+    env.CI === 'true' ||
+    env.npm_config_full === 'true'
+  );
 }
 
 /**
  * Delete the gate's caches under `worktreeRoot`, so the next chain
- * recomputes everything. A folder that is not there is fine. Any other
- * failure throws, so the chain does not run on caches that were meant to be
- * gone.
+ * recomputes everything. A folder that is not there is fine. On Windows an
+ * editor, a scanner or a tsc that just exited can hold a file in it for a
+ * moment (EBUSY, EPERM, ENOTEMPTY), so the delete retries before it gives up.
+ * Any failure after that throws, naming the clear and keeping the original
+ * message, so the chain does not run on caches that were meant to be gone.
  *
  * @param {string} worktreeRoot
  */
 export function clearCaches(worktreeRoot) {
-  rmSync(path.join(worktreeRoot, CACHE_DIR), { recursive: true, force: true });
+  try {
+    rmSync(path.join(worktreeRoot, CACHE_DIR), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`could not clear ${CACHE_DIR}: ${detail}`, { cause: err });
+  }
 }
 
 /** A full SHA-1 or SHA-256 object id. */
