@@ -194,7 +194,7 @@ If you're unsure whether a change needs a test: it does. The cost of writing one
 - A Claude hook denies `--no-verify`. The owner makes any unreviewed commit from their own terminal, which isn't gated.
 - **One gate at a time (machine-wide lock).** Every worktree and session shares one lock, so a gate may wait its turn. A queued gate prints `review-gate: waiting for the gate in <worktree> (pid N, running M min)` at once and every minute. Spec: `docs/superpowers/specs/gate-lock-2026-11-21.md`.
   - A gate still waiting after 120 min exits 1. Report that to the owner; never stop another session's process.
-  - A gate whose chain runs past 75 min is killed, whole process tree, and exits 1 with `review-gate: the chain hit the 75 min hold cap`.
+  - A gate whose chain runs past 75 min is killed, its own processes only (on Windows those whose start time fits the chain, never a tree that Windows merely makes look like a child), and exits 1 with `review-gate: the chain hit the 75 min hold cap`. Spec: `docs/superpowers/specs/gate-kill-pid-reuse-2026-12-03.md`.
   - A stuck holder frees the lock the moment its process exits, because the OS holds it: there is no lock file to delete.
   - Known gap: a force-killed runner frees the lock at once while its steps may still run, so two gates can overlap until they end.
   - `npm run review:steps` is the chain alone: it takes no lock and cannot seal. Run `npm run review`.
