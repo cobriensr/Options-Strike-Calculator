@@ -13,6 +13,14 @@
  *   npx tsx scripts/repair-late-snapshot-picks.ts --apply --all --plan docs/tmp/late-snapshot-picks/dry-run-all-<time>.json
  *   npx tsx scripts/repair-late-snapshot-picks.ts --undo-file docs/tmp/late-snapshot-picks/backup-<date>-<time>.json --apply
  *
+ * A date the dry run lists "check by hand" is never written, unless the owner
+ * names it with --by-hand, after checking it. One date first, then the list:
+ *
+ *   npx tsx scripts/repair-late-snapshot-picks.ts --by-hand 2026-03-10     # dry run, those dates only: writes a plan file
+ *   npx tsx scripts/repair-late-snapshot-picks.ts --apply --plan docs/tmp/late-snapshot-picks/dry-run-by-hand-2026-03-10-<time>.json
+ *   npx tsx scripts/repair-late-snapshot-picks.ts --by-hand 2026-01-05,2026-01-06,2026-11-18
+ *   npx tsx scripts/repair-late-snapshot-picks.ts --apply --all --plan docs/tmp/late-snapshot-picks/dry-run-by-hand-2026-01-05-plus-2-<time>.json
+ *
  * The dry run READS the database DATABASE_URL points at (production, in
  * .env.local) and writes a plan file under docs/tmp/late-snapshot-picks/ and
  * nothing to the database. An apply also WRITES it, and calls the deployed cron
@@ -88,6 +96,7 @@ async function main(): Promise<number> {
   }
   const result = await runRepair({
     date: args.date,
+    byHand: args.byHand,
     apply: args.apply,
     planFile: args.planFile,
     all: args.all,

@@ -99,7 +99,9 @@ import { parseEntryTimeMinutes } from '../../src/utils/entry-time.js';
 import { databaseOf } from './db-host.js';
 import {
   BLANK_COLUMNS,
+  USAGE,
   buildPlan,
+  checkApplyScope,
   classifyAll,
   classifyDate,
   comparePlan,
@@ -109,9 +111,12 @@ import {
   formatReport,
   formatUndoReport,
   parseArgs,
+  requireByHandDates,
   runRepair,
   runUndo,
+  scopeLabel,
   type ApplyResult,
+  type RepairPlan,
   type RunOptions,
   type RunResult,
   type SnapshotRow,
@@ -958,6 +963,12 @@ const SUCCESS = {
 const seenByCron: Record<string, Record<string, unknown>> = {};
 /** What had been written to stderr when the cron was called, by date. */
 const stderrAtCall: Record<string, string> = {};
+/**
+ * A date's own stand-in for the cron's rebuild, for a date the world's default
+ * (A takes the 9:45 row, anything else has no pick) does not fit. Cleared with
+ * the cron.
+ */
+const standIns = new Map<string, (date: string) => Promise<void>>();
 
 const cron = {
   /** Whether the stand-in rebuilds the row before it answers. */
@@ -988,6 +999,7 @@ const cron = {
       });
     for (const k of Object.keys(seenByCron)) delete seenByCron[k];
     for (const k of Object.keys(stderrAtCall)) delete stderrAtCall[k];
+    standIns.clear();
     fetchMock.mockImplementation(async (url: URL | string) => {
       const date = new URL(String(url)).searchParams.get('date')!;
       stderrAtCall[date] = stderrLines.join('');
@@ -997,7 +1009,11 @@ const cron = {
           [date],
         )
       ).rows[0] as Record<string, unknown>;
-      if (this.rebuilds) await rebuildStandIn(date, this.pick);
+      if (this.rebuilds) {
+        const standIn = standIns.get(date);
+        if (standIn == null) await rebuildStandIn(date, this.pick);
+        else await standIn(date);
+      }
       if (this.takes > 0) vi.setSystemTime(Date.now() + this.takes);
       if (this.throws != null) throw this.throws;
       return this.answer();
@@ -3081,5 +3097,1013 @@ describe('the rebuild call', () => {
     const result = await dryRunOf(A);
 
     expect(result.database).toBe(databaseOf(DATABASE_URL));
+  });
+});
+
+// ── --by-hand: dates the owner names out of the "check by hand" list ────────
+
+/** What a function threw, as its message ('' when it did not throw). */
+function thrownBy(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  return '';
+}
+
+describe('parseArgs --by-hand', () => {
+  it('parses a list into sorted dates, with no --date', () => {
+    expect(parseArgs(['--by-hand', '2026-11-18,2026-03-10'])).toMatchObject({
+      date: null,
+      byHand: ['2026-03-10', '2026-11-18'],
+      apply: false,
+    });
+    expect(parseArgs(['--by-hand', '2026-03-10']).byHand).toEqual([
+      '2026-03-10',
+    ]);
+  });
+
+  it('leaves the list unset without the flag', () => {
+    expect(parseArgs(['--date', '2026-09-14']).byHand).toBeUndefined();
+    expect(parseArgs([]).byHand).toBeUndefined();
+  });
+
+  it.each([
+    [['--by-hand'], /--by-hand needs a value/],
+    [['--by-hand', '--apply'], /--by-hand needs a value/],
+    [['--by-hand', ''], /at least one date/],
+    [['--by-hand', '2026-3-10'], /--by-hand must be a real date/],
+    [['--by-hand', '2026-02-30'], /--by-hand must be a real date/],
+    [['--by-hand', '2026-03-10,'], /--by-hand must be a real date/],
+    [['--by-hand', '2026-03-10,2026-11-18 '], /--by-hand must be a real date/],
+    [['--by-hand', '2026-03-10,2026-11-18,2026-03-10'], /2026-03-10 twice/],
+    [
+      ['--by-hand', '2026-03-10', '--date', '2026-03-10'],
+      /--by-hand names its own dates: it contradicts --date/,
+    ],
+    [
+      ['--by-hand', '2026-03-10', '--plan', 'p.json'],
+      /--plan names its own scope.*contradicts --by-hand/,
+    ],
+    [
+      ['--apply', '--plan', 'p.json', '--by-hand', '2026-03-10'],
+      /contradicts --by-hand/,
+    ],
+    [
+      ['--by-hand', '2026-03-10', '--undo-file', 'b.json'],
+      /--undo-file restores a backup: it contradicts --by-hand/,
+    ],
+    [['--by-hand', '2026-03-10', '--apply'], /without --plan/],
+    [['--by-hand', '2026-03-10', '--all'], /only confirms --apply/],
+  ])('refuses %j', (argv, message) => {
+    expect(() => parseArgs(argv)).toThrow(message);
+  });
+
+  it('is in the usage, with the one-date-first rule for a list', () => {
+    expect(USAGE).toContain('--by-hand <D[,D...]>');
+    expect(USAGE).toMatch(/more than one --by-hand date/);
+  });
+});
+
+describe('a by-hand date in the planner', () => {
+  const nine45 = snapshot(1, '9:45 AM CT', { vix: '17.00', vix1d: '15.00' });
+  const ten05 = snapshot(2, '10:05 AM CT');
+  const NO_VALUES = { vix: null, vix1d: null, spx_open: null, sigma: null };
+
+  it('carries the pick the build’s rule takes now, or none, and the date’s row count, on every kind of by-hand verdict', () => {
+    // No trusted slot holds the stored values.
+    expect(classifyDate(stored({ vix: '25.55' }), [nine45, ten05])).toEqual({
+      kind: 'by-hand',
+      reason: expect.stringMatching(/^no trusted snapshot/),
+      newPick: { id: 1, entryTime: '9:45 AM CT' },
+      snapshotRows: 2,
+    });
+    // Rows, none trusted by 10:00 CT: the build stores completeness 0.
+    expect(classifyDate(stored({ vix: '25.55' }), [ten05])).toMatchObject({
+      kind: 'by-hand',
+      newPick: null,
+      snapshotRows: 1,
+    });
+    // No row at all: the build leaves the snapshot keys out.
+    expect(classifyDate(stored({ vix: '25.55' }), [])).toMatchObject({
+      kind: 'by-hand',
+      newPick: null,
+      snapshotRows: 0,
+    });
+    // Slots on both sides of 10:00 CT.
+    expect(
+      classifyDate(stored(), [snapshot(4, '9:50 AM CT'), ten05]),
+    ).toMatchObject({
+      kind: 'by-hand',
+      newPick: { id: 4, entryTime: '9:50 AM CT' },
+      snapshotRows: 2,
+    });
+    // What a stopped apply leaves.
+    expect(
+      classifyDate(stored({ ...NO_VALUES, feature_completeness: '0.90' }), [
+        nine45,
+      ]),
+    ).toMatchObject({
+      kind: 'by-hand',
+      newPick: { id: 1, entryTime: '9:45 AM CT' },
+      snapshotRows: 1,
+    });
+  });
+
+  const rows = [
+    stored({ date: '2026-09-01', vix: '25.55', rowMd5: '1'.repeat(32) }),
+    stored({ date: '2026-09-02', vix: '25.55', rowMd5: '2'.repeat(32) }),
+    stored({ date: '2026-09-03', rowMd5: '3'.repeat(32) }),
+  ];
+  const snapshotsOf = new Map<string, readonly SnapshotRow[]>([
+    ['2026-09-01', [nine45, ten05]],
+    ['2026-09-02', [ten05]],
+    ['2026-09-03', [snapshot(5, '9:50 AM CT'), snapshot(6, '10:05 AM CT')]],
+  ]);
+
+  it('plans a forced by-hand date with its reason, no stored slot and its new pick, and lists the other by-hand dates as before', () => {
+    const later = new Map([['2026-09-01', ['2026-09-09']]]);
+
+    const plan = buildPlan(
+      classifyAll(rows, snapshotsOf),
+      later,
+      new Set(['2026-09-01']),
+    );
+
+    expect(plan.dates).toEqual([
+      {
+        date: '2026-09-01',
+        stored: [],
+        newPick: { id: 1, entryTime: '9:45 AM CT' },
+        rowMd5: '1'.repeat(32),
+        vvixDates: ['2026-09-09'],
+        byHandReason: expect.stringMatching(/^no trusted snapshot/),
+        snapshotRows: 2,
+      },
+    ]);
+    expect(plan.byHand.map((b) => b.date)).toEqual([
+      '2026-09-02',
+      '2026-09-03',
+    ]);
+    // Without the set, the by-hand dates are only listed, as before.
+    const plain = buildPlan(classifyAll(rows, snapshotsOf), later);
+    expect(plain.dates).toEqual([]);
+    expect(plain.byHand.map((b) => b.date)).toEqual([
+      '2026-09-01',
+      '2026-09-02',
+      '2026-09-03',
+    ]);
+  });
+
+  it('plans a forced date with no pick as no pick, with the number of rows it has, which may be none', () => {
+    const noRows = stored({
+      date: '2026-09-07',
+      vix: '25.55',
+      rowMd5: '7'.repeat(32),
+    });
+
+    const plan = buildPlan(
+      classifyAll([...rows, noRows], snapshotsOf),
+      new Map(),
+      new Set(['2026-09-02', '2026-09-07']),
+    );
+
+    expect(plan.dates).toEqual([
+      expect.objectContaining({
+        date: '2026-09-02',
+        stored: [],
+        newPick: null,
+        snapshotRows: 1,
+      }),
+      expect.objectContaining({
+        date: '2026-09-07',
+        stored: [],
+        newPick: null,
+        snapshotRows: 0,
+      }),
+    ]);
+  });
+
+  it('gives an affected date neither by-hand field, so a plan file without them is as it was', () => {
+    const affected = stored({ date: '2026-09-08', rowMd5: '8'.repeat(32) });
+
+    const plan = buildPlan(
+      classifyAll([affected], new Map([['2026-09-08', [nine45, ten05]]])),
+      new Map(),
+      new Set(['2026-09-01']),
+    );
+
+    expect(plan.dates).toEqual([
+      {
+        date: '2026-09-08',
+        stored: [{ id: 2, entryTime: '10:05 AM CT' }],
+        newPick: { id: 1, entryTime: '9:45 AM CT' },
+        rowMd5: '8'.repeat(32),
+        vvixDates: [],
+      },
+    ]);
+    expect(plan.dates[0]).not.toHaveProperty('byHandReason');
+    expect(plan.dates[0]).not.toHaveProperty('snapshotRows');
+  });
+
+  it('leaves a forced date out of an earlier date’s vvix list, as it does an affected one', () => {
+    const later = new Map([
+      ['2026-09-01', ['2026-09-02', '2026-09-04']],
+      ['2026-09-02', ['2026-09-04']],
+    ]);
+
+    const plan = buildPlan(
+      classifyAll(rows.slice(0, 2), snapshotsOf),
+      later,
+      new Set(['2026-09-01', '2026-09-02']),
+    );
+
+    expect(plan.dates.map((d) => d.vvixDates)).toEqual([
+      ['2026-09-04'],
+      ['2026-09-04'],
+    ]);
+  });
+
+  it('comparePlan names a forced date whose reason moved', () => {
+    const plan = buildPlan(
+      classifyAll(rows.slice(0, 1), snapshotsOf),
+      new Map(),
+      new Set(['2026-09-01']),
+    );
+    const moved = plan.dates.map((d) => ({ ...d, byHandReason: 'another' }));
+
+    expect(comparePlan(plan.dates, moved)).toHaveLength(1);
+    expect(comparePlan(plan.dates, plan.dates)).toEqual([]);
+  });
+});
+
+/** The line a refusal ends with, for the plan whose dates an apply already did. */
+const REPLAY_HINT =
+  'If an earlier apply of this plan already repaired these dates, dry-run --by-hand again with the remaining dates.';
+
+describe('requireByHandDates', () => {
+  const nine45 = snapshot(1, '9:45 AM CT', { vix: '17.00', vix1d: '15.00' });
+  const ten05 = snapshot(2, '10:05 AM CT');
+  const rows = [
+    stored({ date: '2026-09-01', vix: '17.00', vix1d: '15.00' }),
+    stored({ date: '2026-09-02' }),
+    stored({
+      date: '2026-09-03',
+      vix: null,
+      vix1d: null,
+      spx_open: null,
+      sigma: null,
+      feature_completeness: '0.00',
+    }),
+    stored({ date: '2026-09-04', vix: '25.55' }),
+  ];
+  const classified = classifyAll(
+    rows,
+    new Map(rows.map((r) => [r.date, [nine45, ten05]])),
+  );
+
+  it('passes dates that are all check by hand', () => {
+    expect(thrownBy(() => requireByHandDates(['2026-09-04'], classified))).toBe(
+      '',
+    );
+  });
+
+  it('names each date that is not, and what it is instead, and nothing about the ones that are', () => {
+    const message = thrownBy(() =>
+      requireByHandDates(
+        ['2026-09-01', '2026-09-02', '2026-09-03', '2026-09-04', '2026-09-09'],
+        classified,
+      ),
+    );
+
+    expect(message).toContain('2026-09-01: fine');
+    expect(message).toContain('2026-09-02: affected');
+    expect(message).toContain('2026-09-03: no stored pick');
+    expect(message).toContain('2026-09-09: no training_features row');
+    expect(message).not.toContain('2026-09-04');
+    expect(message).toContain('Nothing was planned or written.');
+    expect(message).toContain(REPLAY_HINT);
+  });
+});
+
+describe('the one-date-first rule for a by-hand plan', () => {
+  const named = (n: number): { scope: { date: null; byHand: string[] } } => ({
+    scope: {
+      date: null,
+      byHand: Array.from({ length: n }, (_, i) => `2026-03-${10 + i}`),
+    },
+  });
+  const args = { all: false, planFile: 'p.json' };
+
+  it('needs --all for more than one date, and names the count and the way round it', () => {
+    const message = thrownBy(() => checkApplyScope(named(2), args));
+
+    expect(message).toContain('p.json names 2 dates with --by-hand');
+    expect(message).toContain('Apply one date first');
+    expect(message).toContain('--all');
+    expect(message).toContain('Nothing was written.');
+    expect(
+      thrownBy(() => checkApplyScope(named(2), { ...args, all: true })),
+    ).toBe('');
+  });
+
+  it('lets a plan of one date through without it', () => {
+    expect(thrownBy(() => checkApplyScope(named(1), args))).toBe('');
+  });
+
+  it('reads the by-hand dates before the date, so a scope that names both cannot skip the rule', () => {
+    const both = {
+      scope: { date: '2026-03-10', byHand: ['2026-03-10', '2026-03-11'] },
+    };
+
+    expect(thrownBy(() => checkApplyScope(both, args))).toContain(
+      'p.json names 2 dates with --by-hand',
+    );
+    expect(thrownBy(() => checkApplyScope(both, { ...args, all: true }))).toBe(
+      '',
+    );
+  });
+
+  it('leaves the rule for a plan of every date and of one date as it was', () => {
+    expect(
+      thrownBy(() => checkApplyScope({ scope: { date: null } }, args)),
+    ).toContain('p.json covers every date');
+    expect(
+      thrownBy(() => checkApplyScope({ scope: { date: '2026-09-14' } }, args)),
+    ).toBe('');
+  });
+});
+
+describe('the report of a by-hand plan', () => {
+  const plan: RepairPlan = {
+    dates: [
+      {
+        date: '2026-01-05',
+        stored: [],
+        newPick: null,
+        rowMd5: 'b'.repeat(32),
+        vvixDates: [],
+        byHandReason: 'no trusted snapshot of the date holds the stored values',
+        snapshotRows: 0,
+      },
+      {
+        date: '2026-02-02',
+        stored: [],
+        newPick: null,
+        rowMd5: 'c'.repeat(32),
+        vvixDates: [],
+        byHandReason: 'no trusted snapshot of the date holds the stored values',
+        snapshotRows: 2,
+      },
+      {
+        date: '2026-03-10',
+        stored: [],
+        newPick: { id: 145, entryTime: '9:45 AM CT' },
+        rowMd5: 'a'.repeat(32),
+        vvixDates: ['2026-03-11'],
+        byHandReason: 'no trusted snapshot of the date holds the stored values',
+        snapshotRows: 1,
+      },
+    ],
+    byHand: [],
+    read: 3,
+    fine: 0,
+    noStoredPick: 0,
+  };
+  const scope = {
+    date: null,
+    byHand: ['2026-01-05', '2026-02-02', '2026-03-10'],
+  };
+  const lineOf = (text: string, date: string): string =>
+    text.split('\n').find((l) => l.startsWith(`${date}:`)) ?? '';
+
+  it('reads a forced date as check by hand with its reason, forced, and the pick', () => {
+    const text = formatReport({ plan, scope, planFile: null });
+
+    expect(lineOf(text, '2026-03-10')).toBe(
+      '2026-03-10: check by hand (no trusted snapshot of the date holds the stored values), forced by --by-hand -> 9:45 AM CT (id 145)',
+    );
+    expect(text).toContain(
+      'Scope: by hand, 2026-01-05, 2026-02-02, 2026-03-10',
+    );
+    expect(text).toContain(BLANK_COLUMNS.join(', '));
+    expect(text).toContain('vvix_percentile recomputed on 1 later dates');
+    // A forced date has no stored slot to name.
+    expect(text).not.toContain(': stored pick');
+  });
+
+  it('says no pick with rows, none trusted, is completeness 0, and with no row at all is not', () => {
+    const text = formatReport({ plan, scope, planFile: null });
+
+    // Rows, none trusted by 10:00 CT: the build stores completeness 0.
+    expect(lineOf(text, '2026-02-02')).toBe(
+      '2026-02-02: check by hand (no trusted snapshot of the date holds the stored values), forced by --by-hand -> no pick (feature_completeness 0: the date leaves training)',
+    );
+    // No row: the cron leaves the snapshot keys out and scores the other groups.
+    expect(lineOf(text, '2026-01-05')).toBe(
+      '2026-01-05: check by hand (no trusted snapshot of the date holds the stored values), forced by --by-hand -> no pick (no market_snapshots row: the snapshot features stay NULL and the cron computes feature_completeness from the other groups)',
+    );
+    expect(lineOf(text, '2026-01-05')).not.toContain('leaves training');
+  });
+
+  it('names the plan file for the dates', () => {
+    expect(scopeLabel({ date: null })).toBe('all');
+    expect(scopeLabel({ date: '2026-09-14' })).toBe('2026-09-14');
+    expect(scopeLabel({ date: null, byHand: ['2026-03-10'] })).toBe(
+      'by-hand-2026-03-10',
+    );
+    expect(scopeLabel(scope)).toBe('by-hand-2026-01-05-plus-2');
+  });
+});
+
+// ── --by-hand on the database ───────────────────────────────────────────────
+
+/** Dates past the world, which a test adds itself: no world date reads them. */
+const T = TOTAL;
+const J = TOTAL + 1;
+/** A date that has no `training_features` row. */
+const NO_ROW = TOTAL + 10;
+/** A date the world has as fine, and one it has with no stored pick (N). */
+const FINE = 3;
+
+/** The dates H and X, which the world lists "check by hand", by hand. */
+const H_LATER = nextWithVvix(INITIAL_VVIX, H, 20).map(dateOf);
+const X_LATER = nextWithVvix(INITIAL_VVIX, X, 20).map(dateOf);
+
+/** A date past the world, stored from `stored`, with the snapshot rows `slots`. */
+async function seedExtra(
+  i: number,
+  storedValues: SnapValues,
+  slots: Array<{ entry: string; clock: string; values: SnapValues }>,
+): Promise<void> {
+  await insertTf(i, storedValues, '0.5000');
+  for (const s of slots) await seedSnapshot(i, s.entry, s.clock, s.values);
+}
+
+/** What the cron’s rebuild leaves for a date with a pick: the pick’s values. */
+const takesPick =
+  (pick: SnapValues) =>
+  async (date: string): Promise<void> => {
+    await db.query(
+      `UPDATE training_features SET vix = $2, vix1d = $3, spx_open = $4,
+         sigma = $5, vvix = $6, feature_completeness = 0.85,
+         realized_vol_5d = 0.123400
+       WHERE date = $1::date`,
+      [date, pick.vix, pick.vix1d, pick.spxOpen, pick.sigma, pick.vvix],
+    );
+  };
+
+/**
+ * What the cron’s rebuild leaves for a date that has snapshot rows and none it
+ * trusts by 10:00 CT: the snapshot keys empty and completeness 0.
+ */
+async function takesNoPick(date: string): Promise<void> {
+  await db.query(
+    `UPDATE training_features SET feature_completeness = 0,
+       realized_vol_5d = 0.123400
+     WHERE date = $1::date`,
+    [date],
+  );
+}
+
+/**
+ * What the cron’s rebuild leaves for a date with no market_snapshots row. It
+ * sets no no-pick flag there: the snapshot keys are absent, and completeness is
+ * the other groups’ share, not 0. `spx_open` comes back from `outcomes` when
+ * that has the day.
+ */
+const takesNoRows =
+  (completeness: string, open: string | null) =>
+  async (date: string): Promise<void> => {
+    await db.query(
+      `UPDATE training_features SET feature_completeness = $2,
+         spx_open = $3, realized_vol_5d = 0.123400
+       WHERE date = $1::date`,
+      [date, completeness, open],
+    );
+  };
+
+const byHandDry = (...indexes: number[]): Promise<RunResult> =>
+  runRepair(opts({ byHand: indexes.map(dateOf) }));
+
+/** The 03-10 shape and the 11-18 shape of the audit, as stored and as picked. */
+const PICKED: SnapValues = {
+  vix: '18.00',
+  vix1d: '16.00',
+  spxOpen: '5700.00',
+  sigma: '0.012000',
+  vvix: '95.00',
+};
+const JANUARY: SnapValues = {
+  vix: '20.10',
+  vix1d: '17.40',
+  spxOpen: '5600.00',
+  sigma: '0.010500',
+  vvix: '88.00',
+};
+
+describe('the dry run of a by-hand date', () => {
+  it.each([
+    [
+      '03-10: the trusted 9:45 pick has no vix1d, the stored row holds a leftover one',
+      '9:45 AM CT',
+      '09:45',
+      { ...PICKED, vix1d: null },
+      { ...PICKED, vix1d: '32.65' },
+      { column: 'vix1d', before: '32.65', after: null },
+    ],
+    [
+      '11-18: the stored row equals the 10:00 pick except for a NULL spx_open',
+      '10:00 AM CT',
+      '10:00',
+      PICKED,
+      { ...PICKED, spxOpen: null },
+      { column: 'spx_open', before: null, after: '5700.00' },
+    ],
+  ])(
+    'plans %s, and the apply blanks it, rebuilds it and passes the pick check',
+    async (_label, entry, clock, pick, storedValues, moved) => {
+      await seedExtra(T, storedValues, [{ entry, clock, values: pick }]);
+      standIns.set(dateOf(T), takesPick(pick));
+      const before = await images();
+      const id = idOf(T, entry);
+
+      // The plain dry run only lists it, and plans nothing.
+      const plain = await dryRunOf(T);
+      expect(plain.plan.dates).toEqual([]);
+      expect(plain.plan.byHand.map((b) => b.date)).toEqual([dateOf(T)]);
+
+      const dry = await byHandDry(T);
+      expect(dry.scope).toEqual({ date: null, byHand: [dateOf(T)] });
+      expect(dry.plan.byHand).toEqual([]);
+      expect(dry.plan.dates).toEqual([
+        {
+          date: dateOf(T),
+          stored: [],
+          newPick: { id, entryTime: entry },
+          rowMd5: before[dateOf(T)],
+          vvixDates: [],
+          byHandReason: expect.stringMatching(/^no trusted snapshot/),
+          snapshotRows: 1,
+        },
+      ]);
+      expect(formatReport(dry)).toContain(
+        `forced by --by-hand -> ${entry} (id ${id})`,
+      );
+
+      const result = await applyOf(dry);
+
+      // The cron found the 23 columns NULL: no leftover reached the rebuild.
+      const seen = seenByCron[dateOf(T)]!;
+      for (const column of BLANK_COLUMNS) {
+        expect(seen[column], column).toBeNull();
+      }
+      const outcome = result.applied!.dates[0]!;
+      expect(outcome).toMatchObject({ date: dateOf(T), state: 'done' });
+      expect(outcome.moved).toContainEqual(moved);
+      expect(exitCodeOf(result)).toBe(0);
+      expect(await row(T)).toMatchObject({
+        vix: pick.vix,
+        vix1d: pick.vix1d,
+        spx_open: pick.spxOpen,
+        sigma: pick.sigma,
+      });
+      const after = await images();
+      expect(Object.keys(after).filter((d) => after[d] !== before[d])).toEqual([
+        dateOf(T),
+      ]);
+
+      // It holds its pick now, so it is fine, and the old plan is refused.
+      expect((await dryRunOf(T)).plan.fine).toBe(1);
+      statements.length = 0;
+      fetchMock.mockClear();
+      await expect(applyOf(dry)).rejects.toThrow(`${dateOf(T)}: fine`);
+      expect(writes()).toEqual([]);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  const ZERO_ROW_TEXT =
+    'no pick (no market_snapshots row: the snapshot features stay NULL and the cron computes feature_completeness from the other groups)';
+  it.each([
+    [
+      'no market_snapshots row, and no open from outcomes',
+      [],
+      takesNoRows('0.08', null),
+      0,
+      ZERO_ROW_TEXT,
+      '0.08',
+      null,
+    ],
+    [
+      'no market_snapshots row, and the open back from outcomes',
+      [],
+      takesNoRows('0.09', '5605.00'),
+      0,
+      ZERO_ROW_TEXT,
+      '0.09',
+      '5605.00',
+    ],
+    [
+      'a 10:05 row only, which no pick can come from',
+      [
+        {
+          entry: '10:05 AM CT',
+          clock: '10:05',
+          values: { ...JANUARY, vix: '99.00' },
+        },
+      ],
+      takesNoPick,
+      1,
+      'no pick (feature_completeness 0: the date leaves training)',
+      '0.00',
+      null,
+    ],
+  ])(
+    'plans a date with %s as no pick, and the apply leaves the 23 columns NULL but a re-read open, with the completeness the cron computes',
+    async (_label, slots, standIn, rows, text, completeness, open) => {
+      await seedExtra(J, JANUARY, slots);
+      standIns.set(dateOf(J), standIn);
+      const before = await images();
+
+      expect((await dryRunOf(J)).plan.byHand.map((b) => b.date)).toEqual([
+        dateOf(J),
+      ]);
+      const dry = await byHandDry(J);
+      expect(dry.plan.dates).toEqual([
+        {
+          date: dateOf(J),
+          stored: [],
+          newPick: null,
+          rowMd5: before[dateOf(J)],
+          vvixDates: [],
+          byHandReason: expect.stringMatching(/^no trusted snapshot/),
+          snapshotRows: rows,
+        },
+      ]);
+      const line = formatReport(dry)
+        .split('\n')
+        .find((l) => l.startsWith(`${dateOf(J)}:`))!;
+      expect(line).toMatch(/, forced by --by-hand -> no pick \(/);
+      expect(line.endsWith(`-> ${text}`)).toBe(true);
+
+      const result = await applyOf(dry);
+
+      expect(result.applied!.dates[0]).toMatchObject({
+        date: dateOf(J),
+        state: 'done',
+      });
+      expect(exitCodeOf(result)).toBe(0);
+      const after = await row(J);
+      for (const column of BLANK_COLUMNS) {
+        expect(after[column], column).toBe(column === 'spx_open' ? open : null);
+      }
+      expect(after.feature_completeness).toBe(completeness);
+      // No stored vix, vix1d or sigma, and no pick to repair: not listed, with
+      // a completeness of 0 (rows, none trusted) or above it (no row at all).
+      expect((await dryRunOf(J)).plan.noStoredPick).toBe(1);
+      await expect(applyOf(dry)).rejects.toThrow(
+        `${dateOf(J)}: no stored pick`,
+      );
+    },
+  );
+
+  it('lists the dates by hand of the world, forced, with the vvix dates of a plan that repairs them both', async () => {
+    const result = await byHandDry(H, X);
+
+    expect(result.plan.dates.map((d) => d.date)).toEqual([
+      dateOf(H),
+      dateOf(X),
+    ]);
+    expect(result.plan.byHand).toEqual([]);
+    expect(result.plan).toMatchObject({ read: 2, fine: 0, noStoredPick: 0 });
+    const [h, x] = result.plan.dates;
+    // H's list holds X, which repairs itself at its own turn.
+    expect(H_LATER).toContain(dateOf(X));
+    expect(h!.vvixDates).toEqual(H_LATER.filter((d) => d !== dateOf(X)));
+    expect(x!.vvixDates).toEqual(X_LATER);
+    // H: nothing trusted holds its stored vix, the 10:00 row is the pick. X:
+    // 9:50 and 10:05 both match, and the 9:50 row is the pick.
+    expect(h).toMatchObject({
+      stored: [],
+      newPick: { id: idOf(H, '10:00 AM CT'), entryTime: '10:00 AM CT' },
+      snapshotRows: 1,
+    });
+    expect(x).toMatchObject({
+      stored: [],
+      newPick: { id: idOf(X, '9:50 AM CT'), entryTime: '9:50 AM CT' },
+      byHandReason: expect.stringContaining('9:50 AM CT, 10:05 AM CT'),
+      snapshotRows: 2,
+    });
+    expect(writes()).toEqual([]);
+  });
+});
+
+describe('--by-hand refuses a date that is not check by hand', () => {
+  it.each([
+    ['fine', FINE, 'fine'],
+    ['affected', A, 'affected'],
+    ['with no stored pick', N, 'no stored pick'],
+    ['with no training_features row', NO_ROW, 'no training_features row'],
+  ])('a date that is %s', async (_label, index, what) => {
+    await expect(byHandDry(index)).rejects.toThrow(`${dateOf(index)}: ${what}`);
+
+    expect(writes()).toEqual([]);
+    expect(readdirSync(dir)).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('names every such date in one message, and not the date that is check by hand', async () => {
+    const failure = await byHandDry(FINE, A, N, NO_ROW, H).catch(
+      (err: unknown) => err,
+    );
+
+    expect(failure).toBeInstanceOf(Error);
+    const message = (failure as Error).message;
+    for (const [index, what] of [
+      [FINE, 'fine'],
+      [A, 'affected'],
+      [N, 'no stored pick'],
+      [NO_ROW, 'no training_features row'],
+    ] as const) {
+      expect(message).toContain(`${dateOf(index)}: ${what}`);
+    }
+    expect(message).not.toContain(dateOf(H));
+    expect(message).toContain('Nothing was planned or written.');
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('refuses an apply when a named date stopped being check by hand since the dry run: nothing is written', async () => {
+    const dry = await byHandDry(H);
+    // The stored vix now equals the 10:00 row's: the date is fine.
+    await db.query(
+      `UPDATE training_features SET vix = $2 WHERE date = $1::date`,
+      [dateOf(H), baseValues(H).vix],
+    );
+    statements.length = 0;
+
+    const failure = await applyOf(dry).catch((err: unknown) => err);
+
+    expect(failure).toBeInstanceOf(Error);
+    const message = (failure as Error).message;
+    expect(message).toContain(`${dateOf(H)}: fine`);
+    // The date may be done by an earlier apply of this plan: say what to do.
+    expect(message).toContain(REPLAY_HINT);
+    expect(writes()).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(backupFiles()).toEqual([]);
+  });
+});
+
+describe('the apply of a by-hand plan of several dates', () => {
+  beforeEach(() => {
+    standIns.set(dateOf(H), takesPick(baseValues(H)));
+    standIns.set(dateOf(X), takesPick(baseValues(X)));
+  });
+
+  it('needs --all, and writes nothing without it', async () => {
+    const dry = await byHandDry(H, X);
+    statements.length = 0;
+
+    await expect(applyOf(dry)).rejects.toThrow(/names 2 dates with --by-hand/);
+
+    expect(writes()).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(backupFiles()).toEqual([]);
+  });
+
+  it('applies both with --all, oldest first, through the usual blank, rebuild and pick check', async () => {
+    const dry = await byHandDry(H, X);
+
+    const result = await applyOf(dry, { all: true });
+
+    expect(result.applied!.dates.map((d) => [d.date, d.state])).toEqual([
+      [dateOf(H), 'done'],
+      [dateOf(X), 'done'],
+    ]);
+    expect(
+      fetchMock.mock.calls.map((c) =>
+        new URL(String(c[0])).searchParams.get('date'),
+      ),
+    ).toEqual([dateOf(H), dateOf(X)]);
+    expect(exitCodeOf(result)).toBe(0);
+    // H's stored vix matched no slot; the rebuild gave it the 10:00 row's.
+    expect(result.applied!.dates[0]!.moved).toContainEqual({
+      column: 'vix',
+      before: '19.99',
+      after: baseValues(H).vix,
+    });
+    expect((await row(H)).vix).toBe(baseValues(H).vix);
+    // Each date has its own backup and an undo command.
+    expect(backupFiles()).toHaveLength(2);
+    expect(formatApplyReport(result.applied!)).toContain(
+      `--undo-file ${result.applied!.dates[1]!.backupFile!} --apply`,
+    );
+  });
+
+  it('applies one date of the list alone without --all, when the plan names one', async () => {
+    const dry = await byHandDry(H);
+
+    const result = await applyOf(dry);
+
+    expect(result.applied!.dates.map((d) => [d.date, d.state])).toEqual([
+      [dateOf(H), 'done'],
+    ]);
+  });
+
+  it('leaves every date alone when one of them changed since the dry run', async () => {
+    const dry = await byHandDry(H, X);
+    await db.query(
+      `UPDATE training_features SET vix9d = 17.25 WHERE date = $1::date`,
+      [dateOf(X)],
+    );
+    statements.length = 0;
+
+    await expect(applyOf(dry, { all: true })).rejects.toThrow(
+      new RegExp(`not the plan in .*\\n.*${dateOf(X)}`),
+    );
+
+    expect(writes()).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(backupFiles()).toEqual([]);
+  });
+
+  it('stops without blanking when the row changes between the read and the blank', async () => {
+    const dry = await byHandDry(H);
+    onStatement(
+      /UPDATE training_features t\s+SET vix = NULL/,
+      async (query) => {
+        await query(
+          `UPDATE training_features SET vix9d = 17.75 WHERE date = $1::date`,
+          [dateOf(H)],
+        );
+      },
+    );
+
+    const result = await applyOf(dry);
+
+    expect(result.applied!.dates[0]).toMatchObject({
+      date: dateOf(H),
+      state: 'stale',
+    });
+    expect(exitCodeOf(result)).toBe(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect((await row(H)).vix).toBe('19.99');
+  });
+});
+
+describe('the plan file of a by-hand dry run', () => {
+  it('records the dates and each date’s reason, is named for them, and --plan re-plans over exactly those', async () => {
+    const dry = await byHandDry(H, X);
+
+    expect(dry.planFile).toMatch(
+      new RegExp(`dry-run-by-hand-${dateOf(H)}-plus-1-`),
+    );
+    const file = readJson(dry.planFile!) as {
+      note: string;
+      scope: unknown;
+      summary: string;
+      dates: Array<Record<string, unknown>>;
+    };
+    // Its note says what a by-hand plan needs; the note of any other plan does not.
+    expect(file.note).toContain('--by-hand');
+    expect(
+      readJson((await dryRunOf(A)).planFile!).note as string,
+    ).not.toContain('--by-hand');
+    expect(file.scope).toEqual({
+      date: null,
+      byHand: [dateOf(H), dateOf(X)],
+    });
+    expect(file.summary).toContain(
+      'Found 2 dates to repair, 0 to check by hand',
+    );
+    expect(file.dates.map((d) => d.date)).toEqual([dateOf(H), dateOf(X)]);
+    expect(file.dates.map((d) => d.byHandReason)).toEqual([
+      expect.stringMatching(/^no trusted snapshot/),
+      expect.stringContaining('slots on both sides of 10:00 CT'),
+    ]);
+    // The rows each date has, which the report needs to say what no pick means.
+    expect(file.dates.map((d) => d.snapshotRows)).toEqual([1, 2]);
+    const text = readFileSync(dry.planFile!, 'utf8');
+    for (const secret of [CRON_SECRET, APP_URL, 'pw-secret', DATABASE_URL]) {
+      expect(text).not.toContain(secret);
+    }
+
+    // The options name another scope; the file's wins, and nothing is written.
+    const checked = await runRepair(
+      opts({ planFile: dry.planFile, byHand: [dateOf(J)] }),
+    );
+
+    expect(checked.scope).toEqual({
+      date: null,
+      byHand: [dateOf(H), dateOf(X)],
+    });
+    expect(checked.plan.dates).toEqual(dry.plan.dates);
+    expect(checked.applied).toBeNull();
+    expect(writes()).toEqual([]);
+  });
+
+  it.each([
+    [
+      'an empty list',
+      (plan: Record<string, unknown>) => ({
+        ...plan,
+        scope: { date: null, byHand: [] },
+      }),
+    ],
+    [
+      'a date that is not one',
+      (plan: Record<string, unknown>) => ({
+        ...plan,
+        scope: { date: null, byHand: ['2026-3-10'] },
+      }),
+    ],
+    [
+      'a date and a list together, which would skip the one-date-first rule',
+      (plan: Record<string, unknown>) => ({
+        ...plan,
+        scope: { date: dateOf(H), byHand: [dateOf(H), dateOf(X)] },
+      }),
+    ],
+    [
+      'a negative row count',
+      (plan: Record<string, unknown>) => ({
+        ...plan,
+        dates: (plan.dates as object[]).map((d) => ({
+          ...d,
+          snapshotRows: -1,
+        })),
+      }),
+    ],
+  ])('is not a plan this script wrote with %s', async (_label, edit) => {
+    const dry = await byHandDry(H);
+    const edited = join(dir, 'edited-plan.json');
+    writeFileSync(edited, JSON.stringify(edit(readJson(dry.planFile!))));
+
+    await expect(applyOf({ ...dry, planFile: edited })).rejects.toThrow(
+      /is not a dry-run plan this script wrote/,
+    );
+
+    expect(writes()).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(backupFiles()).toEqual([]);
+  });
+
+  it('still reads a plan file written before the option, whose scope holds only the date', async () => {
+    const dry = await dryRunOf(A);
+    expect(readJson(dry.planFile!).scope).toEqual({ date: dateOf(A) });
+
+    const checked = await runRepair(opts({ planFile: dry.planFile }));
+
+    expect(checked.scope).toEqual({ date: dateOf(A) });
+    expect(checked.plan.dates.map((d) => d.date)).toEqual([dateOf(A)]);
+  });
+});
+
+describe('the options of a by-hand run', () => {
+  it('refuses an empty list, before any query, and writes no plan file', async () => {
+    getDbSpy.mockClear();
+
+    await expect(runRepair(opts({ byHand: [] }))).rejects.toThrow(
+      /--by-hand needs at least one date.*Nothing was read or written/,
+    );
+
+    expect(getDbSpy).not.toHaveBeenCalled();
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('refuses a date given with the list, rather than dropping the date', async () => {
+    getDbSpy.mockClear();
+
+    await expect(
+      runRepair(opts({ date: dateOf(H), byHand: [dateOf(H)] })),
+    ).rejects.toThrow(/--by-hand names its own dates.*contradicts a date/);
+
+    expect(getDbSpy).not.toHaveBeenCalled();
+    expect(readdirSync(dir)).toEqual([]);
+  });
+});
+
+describe('a by-hand date whose rebuild fails', () => {
+  it('is restored from its backup, leftover values and all, and exits 1', async () => {
+    await seedExtra(J, JANUARY, []);
+    standIns.set(dateOf(J), takesNoRows('0.08', null));
+    const before = await images();
+    const dry = await byHandDry(J);
+    cron.answer = () =>
+      json({ ...SUCCESS, status: 'error', featuresBuilt: 0, errors: 1 });
+
+    const result = await applyOf(dry);
+
+    expect(result.applied!.dates[0]).toMatchObject({
+      date: dateOf(J),
+      state: 'failed',
+      restored: true,
+    });
+    expect(result.applied!.dates[0]!.note).toContain('status error');
+    expect(exitCodeOf(result)).toBe(1);
+    expect(await images()).toEqual(before);
+    expect((await row(J)).vix).toBe(JANUARY.vix);
   });
 });

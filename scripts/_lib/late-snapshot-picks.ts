@@ -23,14 +23,22 @@
  * with no pick still holds an `spx_open`, from `outcomes`. The same three NULL
  * with a completeness above 0 is a date whose blank was never followed by a
  * rebuild (an apply that was stopped), so it is listed to check by hand. A date
- * with no `market_snapshots` row at all has nothing to blank and is not listed.
+ * with no `market_snapshots` row at all and no stored vix, vix1d or sigma has
+ * nothing to blank and is not listed; one that holds such values (a leftover of
+ * an older build) is listed to check by hand. `--by-hand <dates>` is the owner's
+ * override: each named date must still be on the "check by hand" list, and is
+ * then planned (no stored slot, the new pick the build's rule takes now or none)
+ * and applied like an affected date. That blanks a zero-row date too, and if the
+ * apply stops between the blank and the rebuild, the date reads as no stored pick
+ * and only `findUnfinished`, through its backup, catches it.
  *
  * What the plan says. Per affected date: the slots the stored row came from, the
  * slot the build's own rule (`pickFeatureSnapshot`, never a copy of it) takes
  * now or "no pick" (the date then stores feature_completeness 0 and leaves
- * training), the 23 columns the apply blanks (`BLANK_COLUMNS`), the md5 of the
- * stored row, and the up-to-20 later dates whose `vvix_percentile` the apply
- * recomputes. A full rebuild recomputes every column of the date, so the plan
+ * training; a forced date with no row at all stores its other groups' share,
+ * which `DatePlan.snapshotRows` tells apart), the 23 columns the apply blanks
+ * (`BLANK_COLUMNS`), the md5 of the stored row, and the up-to-20 later dates
+ * whose `vvix_percentile` the apply recomputes. A full rebuild recomputes every column of the date, so the plan
  * cannot say what the row will hold; the apply prints what moved.
  *
  * The apply, one date at a time, oldest first, the way
@@ -233,7 +241,17 @@ export type Verdict =
   | { kind: 'no-stored-pick' }
   | { kind: 'fine' }
   | { kind: 'affected'; stored: PickRef[]; newPick: PickRef | null }
-  | { kind: 'by-hand'; reason: string };
+  /**
+   * `newPick`: what the build's rule takes now. `snapshotRows`: how many rows
+   * the date has, which says what no pick means (see `DatePlan`). `--by-hand`
+   * plans both.
+   */
+  | {
+      kind: 'by-hand';
+      reason: string;
+      newPick: PickRef | null;
+      snapshotRows: number;
+    };
 
 const sameNumber = (a: string | null, b: string | null): boolean =>
   num(a) === num(b);
@@ -242,6 +260,12 @@ const refOf = (row: SnapshotRow): PickRef => ({
   id: row.id,
   entryTime: row.entry_time,
 });
+
+/** The slot the build's own rule takes from a date's rows now, or null. */
+function newPickOf(snapshots: readonly SnapshotRow[]): PickRef | null {
+  const pick = pickFeatureSnapshot(snapshots);
+  return pick == null ? null : refOf(pick);
+}
 
 const slotsOf = (rows: readonly SnapshotRow[]): string =>
   rows.map((r) => r.entry_time).join(', ');
@@ -261,8 +285,12 @@ export function classifyDate(
   // no-pick build stores feature_completeness 0. The same NULLs with more than
   // that, on a date that has snapshot rows, are what a stopped apply leaves
   // (the blank without the rebuild): never "no stored pick". A date with no
-  // snapshot row at all was never picked from one, so there is nothing to
-  // have blanked.
+  // snapshot row at all was never picked from one, so the plain repair has
+  // nothing to blank there and the same NULLs mean "no stored pick". A forced
+  // `--by-hand` apply does blank such a date when it holds values of an older
+  // build; if that apply stops between the blank and the rebuild, the date reads
+  // as "no stored pick" here, and only `findUnfinished`, through the backup,
+  // catches it.
   if ([stored.vix, stored.vix1d, stored.sigma].every((v) => num(v) == null)) {
     if (snapshots.length === 0 || num(stored.feature_completeness) === 0) {
       return { kind: 'no-stored-pick' };
@@ -270,6 +298,8 @@ export function classifyDate(
     return {
       kind: 'by-hand',
       reason: `no vix, vix1d or sigma is stored, but feature_completeness is ${stored.feature_completeness ?? 'NULL'} (a build with no pick stores 0): an apply may have stopped between the blank and the rebuild`,
+      newPick: newPickOf(snapshots),
+      snapshotRows: snapshots.length,
     };
   }
   const matches = snapshots.filter(
@@ -285,6 +315,8 @@ export function classifyDate(
       kind: 'by-hand',
       reason:
         'no trusted snapshot of the date holds the stored vix, vix1d, spx_open and sigma',
+      newPick: newPickOf(snapshots),
+      snapshotRows: snapshots.length,
     };
   }
   const late = matches.filter(
@@ -295,13 +327,14 @@ export function classifyDate(
     return {
       kind: 'by-hand',
       reason: `the stored values match slots on both sides of 10:00 CT (${slotsOf(matches)})`,
+      newPick: newPickOf(snapshots),
+      snapshotRows: snapshots.length,
     };
   }
-  const pick = pickFeatureSnapshot(snapshots);
   return {
     kind: 'affected',
     stored: late.map(refOf),
-    newPick: pick == null ? null : refOf(pick),
+    newPick: newPickOf(snapshots),
   };
 }
 
@@ -309,11 +342,27 @@ export interface DatePlan {
   date: string;
   /** The slots the stored row's values match, all after 10:00 CT. */
   stored: PickRef[];
-  /** What the build's rule takes now; null: no row can be trusted by 10:00 CT. */
+  /**
+   * What the build's rule takes now; null: no row can be trusted by 10:00 CT, or
+   * the date has no row (`snapshotRows` tells which on a forced date).
+   */
   newPick: PickRef | null;
   rowMd5: string;
   /** Later dates whose `vvix_percentile` the apply recomputes. */
   vvixDates: string[];
+  /**
+   * Set on a date `--by-hand` forced: why the dry run listed it "check by hand".
+   * Such a date has no stored slots (`stored` is empty).
+   */
+  byHandReason?: string;
+  /**
+   * Set with `byHandReason`: how many `market_snapshots` rows the date has. The
+   * cron stores feature_completeness 0 for a date with rows and none trusted,
+   * but for a date with no row it leaves the snapshot keys out and scores the
+   * other groups, so no pick means something else there. An affected date always
+   * has rows, so it does not carry this.
+   */
+  snapshotRows?: number;
 }
 
 export interface ByHand {
@@ -351,16 +400,23 @@ export function classifyAll(
 
 /**
  * The plan from the verdicts, and the up-to-20 later dates (`laterOf`: the first
- * `VVIX_HISTORY` later dates with a `vvix`, by affected date). A later date the
- * plan repairs itself is left out of an earlier date's list.
+ * `VVIX_HISTORY` later dates with a `vvix`, by repaired date). A later date the
+ * plan repairs itself is left out of an earlier date's list. `forced` are the
+ * dates `--by-hand` names: a "check by hand" verdict among them is planned like
+ * an affected date (no stored slots, its reason on the plan) instead of listed.
  */
 export function buildPlan(
   classified: readonly Classified[],
   laterOf: ReadonlyMap<string, readonly string[]>,
+  forced: ReadonlySet<string> = new Set(),
 ): RepairPlan {
-  const affected = new Set(
+  const repaired = new Set(
     classified
-      .filter((c) => c.verdict.kind === 'affected')
+      .filter(
+        ({ stored, verdict }) =>
+          verdict.kind === 'affected' ||
+          (verdict.kind === 'by-hand' && forced.has(stored.date)),
+      )
       .map((c) => c.stored.date),
   );
   const plan: RepairPlan = {
@@ -373,21 +429,58 @@ export function buildPlan(
   for (const { stored, verdict } of classified) {
     if (verdict.kind === 'fine') plan.fine += 1;
     else if (verdict.kind === 'no-stored-pick') plan.noStoredPick += 1;
-    else if (verdict.kind === 'by-hand') {
+    else if (verdict.kind === 'by-hand' && !forced.has(stored.date)) {
       plan.byHand.push({ date: stored.date, reason: verdict.reason });
     } else {
-      plan.dates.push({
+      const datePlan: DatePlan = {
         date: stored.date,
-        stored: verdict.stored,
+        stored: verdict.kind === 'affected' ? verdict.stored : [],
         newPick: verdict.newPick,
         rowMd5: stored.rowMd5,
         vvixDates: (laterOf.get(stored.date) ?? []).filter(
-          (d) => !affected.has(d),
+          (d) => !repaired.has(d),
         ),
-      });
+      };
+      if (verdict.kind === 'by-hand') {
+        datePlan.byHandReason = verdict.reason;
+        datePlan.snapshotRows = verdict.snapshotRows;
+      }
+      plan.dates.push(datePlan);
     }
   }
   return plan;
+}
+
+/** What each verdict that is not "check by hand" says the date is, for a refusal. */
+const NOT_BY_HAND: Record<Exclude<Verdict['kind'], 'by-hand'>, string> = {
+  fine: 'fine (its stored pick is at or before 10:00 CT)',
+  affected: 'affected (a plain dry run plans it: leave it out of --by-hand)',
+  'no-stored-pick':
+    'no stored pick (no vix, vix1d or sigma is stored, so there is no pick to repair)',
+};
+
+/**
+ * `--by-hand` takes only dates the dry run lists "check by hand": throws, naming
+ * each named date that is not one and what it is instead, so nothing is planned.
+ * A date with no `training_features` row is named too.
+ */
+export function requireByHandDates(
+  named: readonly string[],
+  classified: readonly Classified[],
+): void {
+  const verdictOf = new Map(classified.map((c) => [c.stored.date, c.verdict]));
+  const problems: string[] = [];
+  for (const date of named) {
+    const verdict = verdictOf.get(date);
+    if (verdict == null) problems.push(`${date}: no training_features row`);
+    else if (verdict.kind !== 'by-hand') {
+      problems.push(`${date}: ${NOT_BY_HAND[verdict.kind]}`);
+    }
+  }
+  if (problems.length === 0) return;
+  throw new Error(
+    `--by-hand takes only dates the dry run lists "check by hand", and these are not. Nothing was planned or written.\n  ${problems.join('\n  ')}\nIf an earlier apply of this plan already repaired these dates, dry-run --by-hand again with the remaining dates.`,
+  );
 }
 
 /**
@@ -418,21 +511,47 @@ export function comparePlan(
 // ── Scope and exit codes ────────────────────────────────────────────────────
 
 export interface Scope {
-  /** `YYYY-MM-DD`: only this date; null: every `training_features` date. */
+  /**
+   * `YYYY-MM-DD`: only this date; null: every `training_features` date, or the
+   * `byHand` ones.
+   */
   date: string | null;
+  /**
+   * `--by-hand`: exactly these dates, oldest first, each one the dry run lists
+   * "check by hand" (and `date` is null). Absent for every other scope.
+   */
+  byHand?: string[];
 }
 
-export const scopeLabel = (scope: Scope): string => scope.date ?? 'all';
+/** A short name for the scope: the plan file's, and the report's for all but by-hand. */
+export function scopeLabel(scope: Scope): string {
+  const [first, ...rest] = scope.byHand ?? [];
+  if (first == null) return scope.date ?? 'all';
+  return rest.length === 0
+    ? `by-hand-${first}`
+    : `by-hand-${first}-plus-${rest.length}`;
+}
 
 /**
  * The one-date-first rule, decided on the scope the PLAN FILE records: a file
- * that covers every date writes all of them, so it needs `--all`.
+ * that covers every date, or names more than one `--by-hand` date, writes
+ * several, so it needs `--all`.
  */
 export function checkApplyScope(
   file: { scope: Scope },
   args: { all: boolean; planFile: string },
 ): void {
-  if (args.all || file.scope.date != null) return;
+  if (args.all) return;
+  // The by-hand dates are read first: a scope that named a date as well would
+  // otherwise skip the rule, while the read and the label go by the list.
+  const named = file.scope.byHand;
+  if (named != null) {
+    if (named.length <= 1) return;
+    throw new Error(
+      `${args.planFile} names ${named.length} dates with --by-hand. Apply one date first: dry-run with --by-hand <date> and apply that plan. To apply every date in this plan, add --all. Nothing was written.`,
+    );
+  }
+  if (file.scope.date != null) return;
   throw new Error(
     `${args.planFile} covers every date. Apply one date first: dry-run with --date <date> and apply that plan. To apply every date in this plan, add --all. Nothing was written.`,
   );
@@ -494,7 +613,7 @@ export interface CliArgs extends Scope {
   help: boolean;
 }
 
-export const USAGE = `Usage: npx tsx scripts/repair-late-snapshot-picks.ts [--date D]
+export const USAGE = `Usage: npx tsx scripts/repair-late-snapshot-picks.ts [--date D | --by-hand D[,D...]]
        npx tsx scripts/repair-late-snapshot-picks.ts --plan <dry-run file> [--apply [--all]]
        npx tsx scripts/repair-late-snapshot-picks.ts --undo-file <backup> [--apply]
 
@@ -508,7 +627,15 @@ it, and prints per affected date the slot the stored row came from, the slot the
 build's rule takes now (or "no pick"), the 23 columns the apply blanks and the
 later dates whose vvix_percentile it recomputes. A date whose stored values match
 no trusted slot, or slots on both sides of 10:00 CT, is listed "check by hand"
-and never written. It writes a plan file under ${BACKUP_DIR}/.
+and is not written unless you name it with --by-hand. It writes a plan file under
+${BACKUP_DIR}/.
+
+--by-hand <D[,D...]> is the dry run for exactly those dates, which you have
+checked: each must still be "check by hand", or the run refuses, naming the date
+and what it is instead (fine, affected, no stored pick, no training_features
+row). Each is planned like an affected date, with the slot the build's rule takes
+now (or "no pick") and no stored slot, and applied the same way: blank, rebuild,
+check. That clears values a rebuild alone keeps (a leftover from an older build).
 
 --apply needs --plan <that file>. It plans afresh over the file's scope and
 refuses unless every date it will write is the file's. Then, one date at a time,
@@ -519,19 +646,22 @@ from the env file, never printed), recomputes vvix_percentile on the later dates
 and prints every column that moved. Any failure restores the date from its backup,
 stops the run and exits 1. --plan without --apply only checks the file.
 
-One date first: a plan that covers every date (a dry run with no --date) is
-applied only with --all as well. Dry-run one date with --date, apply that plan,
-then the rest.
+One date first: a plan that covers every date (a dry run with no --date), or
+names more than one --by-hand date, is applied only with --all as well. Dry-run
+one date with --date or --by-hand, apply that plan, then the rest.
 
 --undo-file restores one date's backup, each row only where it still holds what
 the apply left. Undo several dates in reverse order.
 
 Options:
   --date <D>         only this date, YYYY-MM-DD (a dry run's scope)
+  --by-hand <D[,D...]>  exactly these dates, each "check by hand" now (a dry
+                     run's scope); it contradicts --date
   --plan <f>         a dry-run file: check it, or with --apply write it; it
-                     contradicts --date
+                     contradicts --date and --by-hand
   --apply            write the plan named by --plan
   --all              with --apply --plan: confirm a plan that covers every date
+                     or names more than one --by-hand date
   --undo-file <f>    restore a backup (with --apply; without it, only counts)
   --backup-dir <d>   where the plan and the backups go (default ${BACKUP_DIR})
   --env-file <path>  .env.local to load (default: the nearest one up the tree)
@@ -550,6 +680,18 @@ function checkDate(flag: string, value: string | undefined): string {
     throw new Error(`${flag} must be a real date, YYYY-MM-DD (got "${value}")`);
   }
   return value;
+}
+
+/** A comma-separated list of real dates: at least one, none twice, oldest first. */
+function checkDates(flag: string, value: string | undefined): string[] {
+  if (value == null || value.startsWith('--')) {
+    throw new Error(`${flag} needs a value`);
+  }
+  if (value === '') throw new Error(`${flag} needs at least one date`);
+  const dates = value.split(',').map((d) => checkDate(flag, d));
+  const twice = dates.find((d, i) => dates.indexOf(d) !== i);
+  if (twice != null) throw new Error(`${flag} names ${twice} twice`);
+  return dates.sort((a, b) => a.localeCompare(b));
 }
 
 export function parseArgs(argv: readonly string[]): CliArgs {
@@ -581,6 +723,10 @@ export function parseArgs(argv: readonly string[]): CliArgs {
         args.date = checkDate(flag, next);
         i += 1;
         break;
+      case '--by-hand':
+        args.byHand = checkDates(flag, next);
+        i += 1;
+        break;
       case '--plan':
       case '--undo-file':
       case '--backup-dir':
@@ -608,11 +754,22 @@ export function parseArgs(argv: readonly string[]): CliArgs {
       '--undo-file restores a backup: it contradicts --plan, --all and --date',
     );
   }
+  if (args.undoFile != null && args.byHand != null) {
+    throw new Error('--undo-file restores a backup: it contradicts --by-hand');
+  }
   if (args.undoFile != null) return args;
   if (args.planFile != null && args.date != null) {
     throw new Error(
       '--plan names its own scope (the dry-run file records it): it contradicts --date',
     );
+  }
+  if (args.planFile != null && args.byHand != null) {
+    throw new Error(
+      '--plan names its own scope (the dry-run file records it): it contradicts --by-hand',
+    );
+  }
+  if (args.date != null && args.byHand != null) {
+    throw new Error('--by-hand names its own dates: it contradicts --date');
   }
   if (args.apply && args.planFile == null) {
     throw new Error(
@@ -652,10 +809,26 @@ export interface ReportInput {
   planFile: string | null;
 }
 
+/**
+ * Where the rebuild takes a date's features from: the new pick, or what no pick
+ * means. With rows and none trusted the build stores completeness 0 and the date
+ * leaves training. With no row at all (a forced date only) it sets no no-pick
+ * flag: the snapshot keys are absent, and completeness is the other groups'.
+ */
+function pickText(d: DatePlan): string {
+  if (d.newPick != null) return refText(d.newPick);
+  return d.snapshotRows === 0
+    ? 'no pick (no market_snapshots row: the snapshot features stay NULL and the cron computes feature_completeness from the other groups)'
+    : 'no pick (feature_completeness 0: the date leaves training)';
+}
+
 export function formatReport(result: ReportInput): string {
   const { plan } = result;
+  const { byHand } = result.scope;
+  const scopeText =
+    byHand == null ? scopeLabel(result.scope) : `by hand, ${listed(byHand)}`;
   const lines = [
-    `Scope: ${scopeLabel(result.scope)}`,
+    `Scope: ${scopeText}`,
     `Dates read: ${plan.read}. To repair: ${plan.dates.length}. Stored pick at or before 10:00 CT: ${plan.fine}. No stored pick: ${plan.noStoredPick}. Check by hand: ${plan.byHand.length}.`,
   ];
   if (plan.dates.length > 0) {
@@ -665,12 +838,11 @@ export function formatReport(result: ReportInput): string {
     );
   }
   for (const d of plan.dates) {
-    const next =
-      d.newPick == null
-        ? 'no pick (feature_completeness 0: the date leaves training)'
-        : refText(d.newPick);
+    const next = pickText(d);
     lines.push(
-      `${d.date}: stored pick ${d.stored.map(refText).join(' / ')} -> ${next}`,
+      d.byHandReason == null
+        ? `${d.date}: stored pick ${d.stored.map(refText).join(' / ')} -> ${next}`
+        : `${d.date}: check by hand (${d.byHandReason}), forced by --by-hand -> ${next}`,
       `  row md5 ${d.rowMd5}; vvix_percentile recomputed on ${d.vvixDates.length} later dates${
         d.vvixDates.length > 0 ? ` (${listed(d.vvixDates)})` : ''
       }`,
@@ -749,8 +921,12 @@ function chunksOf<T>(items: readonly T[], size: number): T[][] {
 const textOrNull = (value: unknown): string | null =>
   value == null ? null : String(value);
 
-/** The `training_features` dates in a scope, oldest first. */
+/**
+ * The `training_features` dates in a scope that exist, oldest first. A date the
+ * scope names with no row is not among them.
+ */
 async function readStored(sql: Sql, scope: Scope): Promise<StoredRow[]> {
+  const named = scope.byHand ?? (scope.date == null ? null : [scope.date]);
   const rows = (await withDbRetry(() =>
     sql.query(
       `SELECT to_char(t.date, 'YYYY-MM-DD') AS date,
@@ -759,9 +935,9 @@ async function readStored(sql: Sql, scope: Scope): Promise<StoredRow[]> {
               t.feature_completeness::text AS feature_completeness,
               md5(to_jsonb(t)::text) AS row_md5
          FROM training_features t
-        WHERE ($1::date IS NULL OR t.date = $1::date)
+        WHERE ($1::date[] IS NULL OR t.date = ANY($1::date[]))
         ORDER BY t.date`,
-      [scope.date],
+      [named],
     ),
   )) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
@@ -860,10 +1036,14 @@ async function readPlan(sql: Sql, scope: Scope): Promise<RepairPlan> {
     stored.map((s) => s.date),
   );
   const classified = classifyAll(stored, snapshotsOf);
-  const affected = classified
-    .filter((c) => c.verdict.kind === 'affected')
+  // `--by-hand` plans the dates it names, and only while each is still "check by
+  // hand": any other kind refuses here, before a plan or a file exists.
+  if (scope.byHand != null) requireByHandDates(scope.byHand, classified);
+  const forced = new Set(scope.byHand);
+  const repaired = classified
+    .filter((c) => c.verdict.kind === 'affected' || forced.has(c.stored.date))
     .map((c) => c.stored.date);
-  return buildPlan(classified, await readLater(sql, affected));
+  return buildPlan(classified, await readLater(sql, repaired), forced);
 }
 
 // ── Files ───────────────────────────────────────────────────────────────────
@@ -880,12 +1060,23 @@ const DatePlanSchema: z.ZodType<DatePlan> = z.strictObject({
   newPick: PickRefSchema.nullable(),
   rowMd5: Md5,
   vvixDates: z.array(DateText),
+  byHandReason: z.string().optional(),
+  snapshotRows: z.number().int().nonnegative().optional(),
 });
 const PlanFileSchema = z.strictObject({
   note: z.string(),
   createdAt: z.string(),
   database: z.string(),
-  scope: z.strictObject({ date: DateText.nullable() }),
+  // One date or a --by-hand list, never both: the one-date-first rule, the read
+  // and the file name each go by one of them.
+  scope: z
+    .strictObject({
+      date: DateText.nullable(),
+      byHand: z.array(DateText).min(1).optional(),
+    })
+    .refine((s) => s.date == null || s.byHand == null, {
+      message: 'a scope names one date or a --by-hand list, not both',
+    }),
   summary: z.string(),
   dates: z.array(DatePlanSchema),
 });
@@ -917,6 +1108,8 @@ const BACKUP_NOTE =
   'Backup of one date and the later dates whose vvix_percentile a repair recomputes, as full training_features rows. `--undo-file <this file> --apply` restores them, each row only where it still holds what the repair left.';
 const PLAN_NOTE =
   "What a dry run found. `--apply --plan <this file>` plans afresh over this file's scope and writes only the dates listed here, and only if each is still as read. A plan that covers every date also needs `--all`: apply one date first.";
+const PLAN_NOTE_BY_HAND =
+  'What a --by-hand dry run planned for the dates the owner named. `--apply --plan <this file>` plans afresh over those dates, refuses unless each is still "check by hand", and writes only the dates listed here, and only if each is still as read. A plan of more than one date also needs `--all`: apply one date first.';
 
 /**
  * A new JSON file, written with `wx`: a file already there is never
@@ -1767,12 +1960,21 @@ export interface RunOptions {
   /** `YYYY-MM-DD`: only this date. */
   date: string | null;
   /**
+   * `--by-hand`: exactly these dates (sorted, none twice), each one the dry run
+   * lists "check by hand". Replaces `date`; like `date`, a `planFile`'s scope
+   * replaces it.
+   */
+  byHand?: string[];
+  /**
    * Write. Needs `planFile`, whose scope replaces `date`. Without it, `planFile`
    * only checks the file against a fresh plan.
    */
   apply: boolean;
   planFile: string | null;
-  /** The owner's one-date-first rule: confirms a plan that covers every date. */
+  /**
+   * The owner's one-date-first rule: confirms a plan that covers every date or
+   * names more than one `--by-hand` date.
+   */
   all: boolean;
   backupDir: string;
 }
@@ -1878,6 +2080,26 @@ function unfinishedMessage(found: readonly Unfinished[], dir: string): string {
 }
 
 /**
+ * The scope a dry run's options name. The CLI never sends an empty list or a
+ * date with a list (`parseArgs` refuses both), so each is an error here, rather
+ * than a scope that reads no dates, or a date that is dropped.
+ */
+function scopeOfOptions(opts: RunOptions): Scope {
+  if (opts.byHand == null) return { date: opts.date };
+  if (opts.byHand.length === 0) {
+    throw new Error(
+      '--by-hand needs at least one date. Nothing was read or written.',
+    );
+  }
+  if (opts.date != null) {
+    throw new Error(
+      '--by-hand names its own dates: it contradicts a date (--date). Nothing was read or written.',
+    );
+  }
+  return { date: null, byHand: opts.byHand };
+}
+
+/**
  * Read, plan and, with `apply`, write. A dry run reads the database, writes a
  * plan file and nothing to the database. `--plan F` plans afresh over F's scope
  * (never the options') and refuses unless every date F lists is as it was read;
@@ -1904,7 +2126,7 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
   if (opts.apply && review != null) {
     checkApplyScope(review.plan, { all: opts.all, planFile: review.file });
   }
-  const scope: Scope = review?.plan.scope ?? { date: opts.date };
+  const scope: Scope = review?.plan.scope ?? scopeOfOptions(opts);
 
   const sql = getDb();
   // Before anything is planned or written (a dry run too): a date a stopped
@@ -1957,7 +2179,7 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
     'dry-run',
     scopeLabel(scope),
     {
-      note: PLAN_NOTE,
+      note: scope.byHand == null ? PLAN_NOTE : PLAN_NOTE_BY_HAND,
       createdAt: new Date().toISOString(),
       database,
       scope,

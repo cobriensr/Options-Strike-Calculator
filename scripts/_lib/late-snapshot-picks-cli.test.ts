@@ -140,8 +140,9 @@ const printed = (spy: MockInstance<typeof console.log>): string =>
   spy.mock.calls.map((call) => String(call[0])).join('\n');
 
 describe('repair-late-snapshot-picks CLI', () => {
-  // Each case imports the CLI afresh. Keep this file to 9 CLI imports or fewer:
-  // past 10 fresh imports in one file Node warns about a listener leak.
+  // Each case imports the CLI afresh. This file is at its ceiling of 10 CLI
+  // imports (past 10 fresh imports in one file Node warns about a listener
+  // leak, from the 11th): fold the next case into an existing one.
 
   it('is a dry run by default, forwarding --date, --backup-dir and --env-file: loads the env file, prints the database name and the report, never a credential, and sets exitCode instead of calling process.exit', async () => {
     expect(
@@ -366,5 +367,38 @@ describe('repair-late-snapshot-picks CLI', () => {
     expect(printed(error)).toBe('the backup is gone');
     expect(printed(log)).not.toContain('Database');
     expect(exit).not.toHaveBeenCalled();
+  });
+
+  it('forwards --by-hand as the dates of the run, sorted and with no --date, and prints a forced date as check by hand', async () => {
+    const forced: DatePlan = {
+      date: '2026-03-10',
+      stored: [],
+      newPick: { id: 145, entryTime: '9:45 AM CT' },
+      rowMd5: 'c'.repeat(32),
+      vvixDates: [],
+      byHandReason: 'no trusted snapshot of the date holds the stored values',
+    };
+    runRepair.mockResolvedValue({
+      ...DRY_RESULT,
+      plan: { ...DRY_RESULT.plan, dates: [forced], byHand: [] },
+      scope: { date: null, byHand: ['2026-03-10', '2026-11-18'] },
+    } satisfies RunResult);
+
+    expect(await runCli('--by-hand', '2026-11-18,2026-03-10')).toBe(0);
+
+    expect(runRepair).toHaveBeenCalledWith({
+      date: null,
+      byHand: ['2026-03-10', '2026-11-18'],
+      apply: false,
+      planFile: null,
+      all: false,
+      backupDir: BACKUP_DIR,
+    });
+    const out = printed(log);
+    expect(out).toContain('Scope: by hand, 2026-03-10, 2026-11-18');
+    expect(out).toContain(
+      '2026-03-10: check by hand (no trusted snapshot of the date holds the stored values), forced by --by-hand -> 9:45 AM CT (id 145)',
+    );
+    expect(error).not.toHaveBeenCalled();
   });
 });
