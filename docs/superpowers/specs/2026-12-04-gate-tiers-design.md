@@ -1,0 +1,437 @@
+# Gate tiers: each commit runs only the checks for what it touches (2026-12-04)
+
+## Goal
+
+Make `npm run review` run only the checks a commit's changes can affect, so a small change no longer pays a 12–23 minute full gate. CI keeps running everything on every push.
+
+## Why
+
+- One full gate is about 12 minutes on a quiet box and 23 when the box is busy. On 2026-12-04, Vitest alone took 18.7 min at 23:56 CT and 8.0 min at 00:41 CT on the same suite and box. Tiny changes pay it: the gate-kill fix (`docs/superpowers/specs/gate-kill-pid-reuse-2026-12-03.md`, about 100 lines in `scripts/`) spent 49 minutes in its first build, 23 of them in one gate.
+- Every Claude commit needs a seal, docs included (`commit-gate-2026-10-28.md`, "No exemptions"). The commit mix on main from 2026-11-04 to 2026-12-04 (1,832 commits):
+
+| Commit touched | Share |
+| --- | --- |
+| `src/` or `api/` | 47% |
+| `scripts/`, possibly with docs | 20% |
+| docs only | 17% |
+| `ml/`, Python services and other non-JS | 10% |
+| global config | 6% |
+
+About half the commits never touch `src/` or `api/`, yet each one runs all 961 test files.
+
+## Owner decisions (2026-12-04)
+
+The owner approved this table as written:
+
+| A commit that touches… | Runs |
+| --- | --- |
+| only `ml/` or other Python (`sidecar/`, `uw-stream/`, `nightly/`) | no JS gate at all |
+| only docs (`docs/`, `*.md`) | no Vitest; only the commit hook's spec-review check |
+| `scripts/` | `scripts` type-check, lint and the `scripts/` tests, never the `src`/`api` suite |
+| `src/` or `api/` | type-check, lint, build, and only the `src`/`api` tests the change can reach |
+| global config (package files, `vite.config`, tsconfig, test setup) | the full suite, as today |
+| a mix | the union of the rows it touches |
+
+In the owner's words: "ml isnt vitest, its python, docs dont touch vitest and scripts shouldn't be tested with src and api." Cross-area edges are to be listed explicitly, not guessed. One example: a `scripts/` test that reads `api/` files as text has to run when `api/` changes. The owner also asked for the pre-steps to be cached.
+
+## Facts (read from the code and installed packages, 2026-12-04)
+
+### Today's gate
+
+- `npm run review` → `prereview` (the deps-sync check) → `node scripts/review-gate.mjs run`. That takes the machine-wide lock and spawns the `review:steps` string from `package.json` (`scripts/review-gate.mjs:68`). The CLI takes no arguments (`:152`).
+- `review:steps` = `review-gate clear && npm run type-check && eslint . && prettier --write "**/*.{ts,tsx,js,jsx,mjs,cjs}" && vite build && node scripts/check-build-output.mjs && vitest run --coverage && node scripts/check-coverage-floor.mjs && review-gate seal`.
+- **The seal.** `seal` (`scripts/_lib/review-gate.mjs:79-109`) writes `{ tree, head, sealedAt }` to `$(git rev-parse --git-path review-gate.json)`.
+  - `tree` is the whole working tree: `git add -A` into a copied index, then `write-tree`.
+  - It refuses unless `npm_lifecycle_event === 'review'`.
+  - `readMarker` accepts exactly those three fields and drops anything else (`:115-129`, `:166`).
+- **The check.** `.githooks/pre-commit` exits 0 unless `CLAUDECODE=1`. It runs the spec-review check on newly added specs and plans, then `review-gate.mjs check`.
+  - `check` blocks with no marker.
+  - It also blocks when any staged path differs from the sealed tree (`decideCommit`, `:250-260`).
+  - It uses Node builtins only, because the hook runs in worktrees with no `node_modules`.
+- `scripts/_lib/review-summary.mjs:42-49` hardcodes the eight stages. Every stage before the last one reached is marked `pass` (`:604`), so a chain that leaves out middle stages would print them as passed. The stages after the last one reached print "not reached", and the summary exits 1.
+
+### Measured cost
+
+CI run 47284465125 (the review step, 1,123 s in all):
+
+| Step | Time |
+| --- | --- |
+| tsc ×3 + ESLint | about 3 min 05 s |
+| Prettier (2,195 files) | 38 s |
+| `vite build` | 9 s |
+| Vitest | 14 min 47 s |
+
+Locally on 12-04, the pre-steps took 4.2–4.5 min and Vitest 8.0–18.7 min.
+
+### CI and deploys
+
+- **CI.** `ci.yml`'s app job ("App Quality Gate") runs `npm run review` when its `app` path filter matches (`ci.yml:43-69`). Its `changes` job skips the app job otherwise, docs-only pushes included.
+  - Every push to main gets its own concurrency group (its SHA), so a later push never cancels an earlier one's run (`ci.yml:13-18`).
+  - On the last six main pushes (12-04), the app job took 12–20 min. "E2E Tests" (`needs: [changes, app]`, Chromium) runs only when its own filter matches; it took 7 min on `d261871c3`.
+- **Which pushes Vercel builds can't be predicted from the changed paths.**
+  - The `ignoreCommand` in `vercel.json` skips a build when nothing changed outside `sidecar/`, `ml/`, `uw-stream/`, `nightly/`, `docs/`, `scripts/`, `pine/` and `*.md` since `$VERCEL_GIT_PREVIOUS_SHA`.
+  - But it builds whenever that SHA can't be resolved in Vercel's shallow clone. `f09b27450` changed only `ml/` files, yet it has a Vercel Production deployment (GitHub deployment 8278954406). The ignored-only pushes `66d0aaf68`, `cdf451c9d` and `16ae0b530` have none.
+  - The app filter lists specific paths. A push that touches only `.gitignore`, `.prettierrc*`, `.vercelignore` or `.githooks/` can deploy with no app job.
+  - The filter lists only two of the Python files that app tests read (`ml/src/utils/__init__.py`, `uw-stream/src/futures_front_month.py`). The other drift-guard inputs (Facts, last table) start no app job, so CI never runs their guards on a Python-only push.
+- **The repo is public,** so GitHub-hosted Actions minutes are free.
+- **Vercel deploys on push and is not ordered behind CI today:** no required checks, no branch protection; the only ruleset blocks force pushes and deletions. Push to deployment took 10–14 min on recent pushes (judging by when `vercel[bot]` created each GitHub deployment record: `152964404` 10 min, `63f2e65ce` 14, `d261871c3` 14, `f09b27450` 10.5). On `f09b27450` the deploy finished about 9 minutes before CI.
+- **Vercel Deployment Checks** (<https://vercel.com/docs/deployment-checks>, read 2026-12-04):
+  - Every push still builds. Vercel "will hold each production deployment until all required checks pass before assigning it to your custom production domains." Once they pass, "the deployment is aliased to your production domain(s) automatically."
+  - Required checks can be any GitHub Actions job, named by its job name. `repository_dispatch` is not required.
+  - "Force Promote" on the deployment page bypasses the checks.
+  - Setup: the project's Settings → Build and Deployment → Deployment Checks → Add Checks → GitHub. It also needs "automatic aliasing for production" on.
+  - **The docs don't cover:** the plan or price; a vercel.json key or API for it; a timeout; what a failed or skipped check does beyond holding; ignored builds; and whether an older deployment whose check passes late is aliased over a newer one already live.
+  - Crons run on "the production deployment serving your production domain" (the cron docs), so while a build is held, crons keep running the old code.
+- CI's `prettier --write` can't fail on drift, because nothing checks for changes after it. That is out of scope here; see "Found along the way".
+
+### Caching
+
+- **ESLint 10.4.1 is not type-aware.**
+  - There is no `parserOptions.project` or `projectService`. The 53 sonarjs rules that need types turn themselves off.
+  - So `eslint --cache` is safe. The cache key is the file's own content plus the config hash (`lint-result-cache.js:52-61`, `:143-169`).
+  - It would stop being safe if type-aware rules were added.
+- **TypeScript 5.9.3.** `tsc --noEmit --incremental --tsBuildInfoFile <path>` writes reusable build info. No tsconfig sets `incremental` today.
+- **Prettier 3.8.3** has `--cache` (content strategy by default).
+- **Where caches can live.** `.eslintcache` and two of the three default `.tsbuildinfo` paths are not gitignored, and `seal`'s `git add -A` would sweep them into the sealed tree. `npm ci` wipes `node_modules/.cache`, and worktrees share `node_modules` through a junction.
+
+### Vitest 4.1.12 selection
+
+- **How it selects.** `vitest related <files>` and `vitest --changed[=ref]` both use `filterTestsBySource` (`cli-api.B0Pz1_R7.js:11551-11591`). That function walks Vite's SSR transform graph from each test file.
+  - It follows static imports and literal dynamic `import()`. Mocked modules that something imports are followed too.
+  - It does not follow `setupFiles` or `globalSetup` imports, `?raw` queries, `fs` reads, `require`, or anything under `node_modules`.
+  - Type-only imports are very likely erased first.
+- **Changed test files.** A changed test file selects itself (`:11573`). On Windows that match compares drive-letter case exactly, which is unverified with a lowercase `f:` cwd.
+- **`--changed` with no ref** means staged plus unstaged plus untracked against HEAD. With a ref it adds `git diff <ref>...HEAD`.
+- **`forceRerunTriggers` can't be relied on here.** Its default `**/{vitest,vite}.config.*/**` never matches `vite.config.ts` (picomatch skips the trailing `/**` after `*`). Its `**/package.json/**` can't cross `.worktrees/` (dot segments). Only the setup file itself reliably forces a full run.
+- **Coverage over a subset.** With `coverage.include` set, an ordinary subset run adds every file it didn't load at 0% (`coverage-v8/dist/provider.js:52-58`), so the global and folder thresholds fail.
+  - `coverage.changed` limits coverage to the changed files themselves (`coverage.DM_a_rWm.js:679`, `:693`, `:778-789`). It's inherited from `--changed`, but `related` doesn't get it.
+  - **The global and folder thresholds are still checked over that smaller map** (`resolveThresholds`, `coverage.DM_a_rWm.js:816-851`; each failure sets `exitCode = 1`, `:857-880`). One changed `api/_lib` file at 88% branches fails the `api/_lib/**` 89% floor, which the full run's aggregate absorbs. CLI flags can't switch the folder keys off: keys such as `api/!({_lib,cron,__tests__}/**)` don't fit a flag.
+  - An empty map passes the thresholds, but `check-coverage-floor.mjs` fails on an empty `lcov.info` ("Refusing to pass an empty report", `coverage-floor.mjs:288-293`).
+- **Listing without running.** `vitest list --filesOnly --changed=<ref>` lists the selection without running it. There is no `list` form of `related`.
+- **Empty and huge selections.**
+  - `vitest run` with an empty file list runs the whole suite.
+  - `--changed` that selects nothing throws `FilesNotFoundError` and exits 1 unless `--passWithNoTests` is set (`cli-api.B0Pz1_R7.js:13528-13537`).
+  - The chain runs as one `bash.exe -c` string (gate-runner.mjs:365). 239 api test files import `_lib/logger` directly, and the 450 api test paths come to about 39K characters as absolute paths. Passing the list on the command line can pass Windows' 32,767-character limit.
+- **The Node API** has `getRelevantTestSpecifications(filters)` and `runTestSpecifications(specifications, allTestsRun)` (both in `cli-api.B0Pz1_R7.js`). They select and run without argv, and they reuse the walk's transforms.
+- **globalSetup.** The deps-sync check runs only when at least one test file is selected.
+
+### Tests whose inputs are not imports
+
+Of 961 test files, about 66 (7%) read repo files at run time or spawn repo scripts. The rest depend only on their imports and the global inputs. The groups that matter for cross-area edges:
+
+| A change to | Is read by (not imported) |
+| --- | --- |
+| `vercel.json` | 8 `api/__tests__` files: `archive-gexbot`, `cron-check-live-snapshots`, `fetch-gexbot-fast`, `fire-flow-repair`, `rollup-ws-gex-strike-expiry`, `cron-schedules`, `vercel-security-headers`, `vercel-ignore-command` |
+| `src/App.tsx` | 6 `src/__tests__/App.*-wiring` / `App.nav-anchors` files |
+| `src/main.tsx` | `live-session-signal`, `owner-session-renewal`, `api/__tests__/botid-protect-sync` |
+| any `api/**/*.ts` | `api/__tests__/no-session-set`, `botid-protect-sync` (handlers), `cron-schedules` (`api/cron/*.ts`), `scripts/_lib/eslint-api-src-scope`, `eslint-api-guard` |
+| any non-test `src/**/*.tsx` | `src/__tests__/no-generic-aria-name`, `no-title-only-generic` (via `helpers/app-source-files.ts`) |
+| any file in `src/`, `api/` or `e2e/`, `index.html`, `.vercelignore`, `tsconfig*.json` | `scripts/_lib/vercel-build-file-set` |
+| `api/_lib/db-migrations.ts` | `scripts/_lib/flow-data-backfill`, `no-session-set` |
+| adding, removing or renaming a covered `src/`/`api/` file | `scripts/_lib/coverage-thresholds` |
+| `api/__tests__/fixtures/*.json` | the tests that `readFileSync` them (`day-analog-builder`, `futures-contracts`, `lottery-score-weights-v2`, `takeit-backfill-mapper`) |
+| `ml/src/options_features/calendar.py`, `ml/src/setups_backtest/econ_calendar.csv` | `fomc-schedule` |
+| `ml/src/utils/__init__.py` | `ml-findings-merge-pglite` |
+| `uw-stream/src/futures_front_month.py` | `api/__tests__/futures-front-month-python-sql-pglite` |
+| `ml/tests/fixtures/takeit_parity_fixture.json`, `ml/data/takeit/*` | `takeit-score.parity` |
+| `nightly/Dockerfile`, `nightly/src/main.py`, `nightly/src/constants.py`, `.githooks/pre-push` | `scripts/_lib/nightly-push-window` |
+| `docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md` (existence only) | `cron-schedules` |
+| `scripts/<entry>.mjs` run by a `*.cli` or spawn test | that test, which imports only fixtures; e.g. `watch-deploy.cli` → `_lib/watch-deploy.mjs` |
+| any test file, or any module a test imports, in `src/`, `api/` or `scripts/_lib/` | `scripts/_lib/spawn-test-group` (it globs every `TEST_INCLUDE` file and follows its imports to check `SPAWN_TEST_FILES` membership, `:59`, `:559`) |
+
+There are 31 spawn tests. 29 are under `scripts/_lib/`; the other two are `api/__tests__/no-database-guard` (which runs a nested Vitest with `src/__tests__/setup.ts`) and `api/__tests__/vercel-ignore-command`.
+
+**`scripts/_lib` tests import app code too.** 46 of them import `api/` or `src/` directly; for example, `scripts/_lib/anchor-backfill-pglite.test.ts:49-50` imports `api/__tests__/pglite-migrations` and `api/_lib/anchor-legs.js`. `TEST_INCLUDE` (`vite.config.ts:13-17`) already makes every one of them a Vitest candidate.
+
+## Approaches
+
+1. **Vitest's own graph (chosen).** Select tests with Vitest's transform graph, the same resolver that runs the tests. The candidates are every `TEST_INCLUDE` file, `scripts/_lib` tests included, because 46 of those import app code. Add explicit rules for the inputs the graph can't see (the table above).
+   - Cost: the graph walk transforms every spec's import graph. Its run time is unmeasured, so Phase 3 measures it first.
+2. **Our own import scanner** (es-module-lexer over source text). It's fast and needs no transforms. But it would reimplement Vite's resolution (the `.js` → `.ts` mapping, `/@fs/` URLs, package exports), and every resolver difference is a silently missed test.
+3. **Folder mapping** (`src/components/X` → `src/__tests__/components/X*`). Cheap, but it misses every cross-module import, which is most of what a change can break.
+
+Approach 1 is my call: it fails toward running too much rather than too little, and nothing has to mirror the resolver.
+
+## Design
+
+### 1. The plan
+
+A new builtin-only module, `scripts/_lib/gate-plan.mjs`, turns the changed paths into a plan. It is builtin-only because the pre-commit hook uses it in worktrees with no `node_modules`.
+
+**Changed paths.** The union of two diffs:
+1. The working tree (staged, unstaged and untracked-not-ignored) against the merge-base of `HEAD` with `origin/main`.
+2. The working tree and the index against `HEAD`.
+
+- My call: (1) covers every unpushed commit on the branch, not only the next one, so the push carries nothing the local gate didn't check.
+- (2) is the hook's own view (Design 4). Without it, a file restored to its `origin/main` content in an unpushed branch drops out of (1), while the hook still sees it as staged against HEAD. Every gate would then seal a plan that leaves out the area the hook demands, and the commit could never go through.
+- No `origin/main` ref, or any git failure, gives the full plan.
+- **When.** The plan is computed after the gate takes the machine-wide lock, just before the chain starts, so a lock wait of up to 120 min can't leave it stale.
+  - `seal` recomputes the changed-path set and refuses to seal when it differs from the plan's input: `review-gate: files changed during the run: <paths>; run npm run review again`.
+  - Without that, a file in an area the plan covers, edited by another session during the run, would be sealed with tests that never ran on it. The area check in Design 4 can't tell.
+  - As today, a later edit to a path the plan already had is sealed with its new content.
+
+**Nothing to check.** When nothing changed, or every changed path is in `docs`, `python` or `none`, `npm run review` prints the plan line and `review-gate: nothing to check for this plan; --full runs everything`. It seals `{ full: false, areas: [] }` and exits 0. An agent that wants a whole-repo health check runs `npm run review -- --full` (Phase 4 says so in the agent definitions).
+
+**Areas,** first match wins, in this order:
+
+| Area | Paths |
+| --- | --- |
+| `global` | `package.json`, `package-lock.json`, `vite.config.ts`, `**/tsconfig*.json`, `eslint.config.ts`, `.prettierrc*`, `.prettierignore`, `.gitignore`, `.gitattributes`, `src/__tests__/setup.ts`, `src/__tests__/db-guard.ts`, `src/__tests__/net-guard.ts`; and the gate's own tooling: `scripts/review-gate.mjs`, `scripts/review-summary.mjs`, `scripts/check-coverage-floor.mjs`, `scripts/check-build-output.mjs`, `scripts/check-deps-sync.mjs`, `scripts/sync-deps.mjs`, `.githooks/pre-commit`, and their `scripts/_lib` modules, fixtures and tests (`review-gate*`, `review-summary*`, `gate-runner*`, `gate-plan*`, `gate-select*`, `coverage-floor*`, `build-output*`, `deps-sync*`) |
+| `guarded` | files outside the JS tree that a JS test reads (Facts, last table): `ml/src/options_features/calendar.py`, `ml/src/setups_backtest/econ_calendar.csv`, `ml/src/utils/__init__.py`, `uw-stream/src/futures_front_month.py`, `ml/tests/fixtures/takeit_parity_fixture.json`, `ml/data/takeit/*`, `nightly/Dockerfile`, `nightly/src/main.py`, `nightly/src/constants.py`, and `docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md` (`cron-schedules.test.ts:96` checks that it exists) |
+| `app` | `src/**`, `api/**`, `e2e/**`, `index.html`, `public/**`, `vercel.json`, `.vercelignore` |
+| `scripts` | `scripts/**/*.{ts,mts,mjs,js,cjs}`, everything under `scripts/_lib/`, `.githooks/**` |
+| `docs` | `docs/**`, `*.md` anywhere, `pine/**` |
+| `python` | `ml/**`, `sidecar/**`, `uw-stream/**`, `nightly/**`, `*.py` anywhere, `.dockerignore`, and every other file under `scripts/` (`.py`, `.parquet`, `.txt`, `.toml`, `.sh`, `.sql`, data `.json`) |
+| `none` | `.github/**` (CI checks itself) |
+| unknown | anything else → the full plan |
+
+`global` or unknown anywhere → full. Otherwise the plan is the union of what each area present runs.
+
+- **Why the gate's tooling is `global`:** the `scripts` tier would pass a change to, say, `FLOORS` or a build-output rule without running it against a real gate's output. Every later full gate would then fail.
+- **Why `scripts` is narrowed to JS:** 60 of the 463 commits since 11-04 that touched `scripts/` changed only `.py` files there. In the owner's words, "ml isnt vitest, its python." A JS test that reads one of the other `scripts/` files needs a rule (Design 3), and the guard test catches one that has none.
+
+**Forcing a full run.**
+- `npm run review -- --full`.
+- `CI=true`, so CI always runs everything.
+- The plan is printed first, for example: `review-gate: plan scripts+app, 7 changed files since origin/main (merge-base 66d0aaf68); --full runs everything`.
+
+### 2. What each area runs
+
+| Step | `global` / full | `app` | `scripts` | `guarded` | `python`, `docs`, `none` |
+| --- | --- | --- | --- | --- | --- |
+| tsc | src, api, scripts | src, api, scripts | scripts only | — | — |
+| ESLint (cached) | `eslint .` | `eslint .` | `eslint .` | — | — |
+| Prettier (cached) | full glob | full glob | full glob | — | — |
+| `vite build` + build-output check | yes | yes | — | — | — |
+| Vitest | all, with coverage | the selection (section 3), coverage on the changed files only | every `scripts/_lib` test, no coverage | the guard tests the rules name for the changed files (seconds), no coverage | — |
+| coverage floor | whole repo | the changed coverage-included files (section 3) | — | — | — |
+| seal | yes, `full` | yes, areas listed | yes, areas listed | yes, areas listed | none needed (section 4) |
+
+- **`scripts` runs every `scripts/_lib` test, all 115 files including the 29 spawn tests among them, with no graph.** Their spawned-entry edges are exactly what a graph misses. The test-speed spec measured the spawn project at about 2 minutes.
+- **`app` also runs tsc on `tsconfig.scripts.json`,** because scripts import `api/` code. Its selection includes the `scripts/_lib` tests that import or read `app` files (section 3).
+- **`guarded`** runs only the tests that read the files that changed: `api/__tests__/fomc-schedule`, `ml-findings-merge-pglite`, `futures-front-month-python-sql-pglite`, `takeit-score.parity`, `cron-schedules` (for the docs file), and `scripts/_lib/nightly-push-window`. It runs locally (owner decision 1).
+- **Lint and Prettier run over the whole repo, cached.** A warm cache makes unchanged files nearly free, and one command is simpler than per-area globs.
+
+**Caches.**
+- ESLint: `--cache --cache-strategy content --cache-location .cache/eslint/`.
+- tsc: `--incremental --tsBuildInfoFile .cache/tsc/<project>.tsbuildinfo` for each of the three projects.
+- Prettier: `--cache --cache-location .cache/prettier/.prettier-cache`.
+- `.cache/` goes in `.gitignore`. It sits in each worktree, not in `node_modules`, so `npm ci` doesn't wipe it, worktrees don't overwrite each other's tsc build info, and `seal` never sweeps it in.
+- **A full plan clears `.cache/` first.** The cache keys miss some inputs:
+  - Prettier's key is its own version, Node's version and the options (`legacy-cli.mjs:5105-5113`). It leaves out `prettier-plugin-tailwindcss` and `tailwindcss`, so after a Tailwind bump a warm cache would skip re-sorting classes.
+  - ESLint's `import-x/extensions` and `no-restricted-paths` resolve imports on disk (`eslint.config.ts:118-124`, `211-224`), which its key ignores. tsc runs first and catches a missing import, so the risk is low.
+  - Every dependency or config change is `global`, so clearing on a full plan covers both.
+- Gates are serialized by the machine-wide lock, so no two writers share a cache file.
+- CI starts cold. An `actions/cache` step is left for later.
+
+### 3. Selecting tests for an `app` change
+
+**Candidates** are every `TEST_INCLUDE` file (`src/`, `api/` and `scripts/_lib/`), not only `src`/`api` tests. The selection is the union of:
+1. Every candidate whose Vitest transform graph reaches a changed `app` file (approach 1), plus changed test files themselves.
+2. The test files that the rules in "Tests whose inputs are not imports" name for the changed paths. That includes `scripts/_lib/spawn-test-group` for any changed test or module, and the `scripts/_lib` tests that read `app` files as text.
+
+The rules live in one table in `gate-plan.mjs`, as (path pattern → test files). `guarded` (Design 1) reads the same table.
+- **Guard test.** `scripts/_lib/gate-plan.test.mjs` fails when a test file under `src/`, `api/` or `scripts/_lib/` reads a repo path at run time and appears in no rule and no "reads only temp dirs" allowlist.
+  - "Reads a repo path" means the file imports `fs`, `node:fs` or `fs/promises` together with a repo-root anchor such as `process.cwd()`, `import.meta.url` or `__dirname` resolved upward, or `ROOT`.
+  - The heuristic is the builder's to sharpen. It must at least catch every file in the facts table.
+
+**How the selection reaches Vitest.** A new `scripts/_lib/gate-select.mjs` (it needs `node_modules`; `gate-plan.mjs` stays builtin-only) starts Vitest through the Node API.
+- It gets the graph part from `getRelevantTestSpecifications`, adds the rule specs, and runs the union with `runTestSpecifications`.
+- No file list goes through argv, so the Windows 32,767-character limit can't bite. The union is a plain set union, while CLI filters would intersect with `--changed`.
+- **Empty selection:** no test reaches the change (for example, `public/**` only). The Vitest step prints that and passes; it never falls through to a whole-suite run. With a non-empty coverage set it fails instead (see Coverage).
+- **Large selection:** if the selection is more than half of all test files, run the full plan instead. The subset would save little, and the full run also checks the aggregates.
+
+**Coverage.**
+- **The coverage set** is the changed files that `coverage.include` matches and `coverage.exclude` doesn't (the lists in `vite.config.ts`). `gate-select.mjs` computes it from the resolved Vitest config. For example, a change to only `src/App.tsx` has an empty coverage set, because `App.tsx` is excluded.
+- Coverage is collected for the coverage set only. The global and folder thresholds are switched off for this run by `gate-select.mjs`'s own config override, not by a CLI flag (Facts: they are checked even over a subset, and flags can't name the folder keys).
+  - A test pins it: a changed file above `FLOORS` but below its folder's floor passes the `app` run.
+  - If the override can't work without editing `vite.config.ts`, that file joins Phase 3. It is `global`, so that commit runs the full plan.
+  - CI checks the aggregates on every push, and Vercel waits for CI (Design 5).
+- The per-file floors (`FLOORS`, 50/50/60) apply to the coverage set.
+- **Every chain deletes `coverage/` before Vitest starts,** so the floor step never reads an old report. `check-coverage-floor.mjs` checks "whatever report is on disk, however old" (its header).
+- **An empty coverage set** skips the coverage collection and the floor step.
+- **A non-empty coverage set with an empty selection** fails, naming each file: `no test reaches api/_lib/old.ts; the full gate would fail it at 0%`. Example: deleting a module's only test while editing the module.
+- **A non-empty coverage set with none of its files in `lcov.info`** fails loudly. The message names the files and says a lowercase-drive cwd is the known cause: a gate started from a lowercase `f:` cwd reads 0% coverage everywhere, which is why gates run from PowerShell at `F:\`. It never passes on an empty report.
+
+**Windows paths.** The selection and the coverage must both work from `F:\` and `f:\` working directories.
+- A test changes one test file and one source file from a lowercase-drive cwd. It checks that both select and that the source file shows up in `lcov.info` with its real numbers.
+- If Vitest's drive-letter comparison drops them, `gate-select.mjs` normalizes the cwd before starting Vitest.
+
+**Before building Phase 3, measure the graph walk:** `vitest list --filesOnly --changed=<ref>` for one changed `api/_lib` file, on a quiet box.
+- If it takes more than 60 s, stop and bring the numbers to the owner before going on. A slow walk can cost more than running the tests it would skip.
+
+### 4. Seal and hook
+
+- **Marker.** `{ tree, head, sealedAt, plan: { full: boolean, areas: string[] } }`. `readMarker` treats a missing `plan` as `full: true`, so a marker sealed before this change still works.
+- **`check`.**
+  1. Classify the staged paths (index vs HEAD) with the same `gate-plan.mjs`.
+  2. If every staged path is in `python`, `docs` or `none`, allow the commit with no marker. The spec-review check before it still runs. A staged `guarded` file is not in `python`, so it needs a marker (owner decision 1).
+  3. Otherwise, require a marker as today: per-path drift against the sealed tree.
+  4. Also require the marker's plan to cover every area the staged paths need. `full` covers all. A `scripts`-only seal doesn't cover a staged `api/` file, and the block message says so and names the area.
+  5. Every block message ends with the way out: re-run `npm run review`, or `npm run review -- --full` if the plan still leaves the area out.
+- **`clear` and `seal`** keep their guards. `seal` records the plan the run used.
+- **`review-summary.mjs`** reads the plan line from the log to learn which stages the plan left out. It shows them as `skipped (not in this plan)`, not as `pass` (which `:604` would give a left-out middle stage) or `not reached`. It exits 0 when every stage that ran passed.
+  - The plan line's format is fixed for that: `review-gate: plan <full | area+area+…>, …`.
+  - A log with no plan line, from before this change, reads as `full`.
+- **The hold cap** stays at 75 min, measured over whatever chain runs.
+
+### 5. CI, and Vercel waiting for it
+
+- CI runs `npm run review` with `CI=true`, which is the full plan, as today. A test the local plan misses is caught there.
+- **Owner decision (2026-12-04): "yeah we need vercel to wait for CI to pass first."** A lighter local gate must not let a missed break go live before CI has run.
+
+**Mechanism: Vercel Deployment Checks** (Facts, "CI and deploys"). Every push still builds at once. Vercel holds the build off the production domain until the required check passes, then aliases it automatically.
+- My call, over the alternative: switch off Vercel's git deploys (`git.deploymentEnabled: false`) and deploy from CI with a Vercel token. That would need a token secret in GitHub and our own build-and-upload steps, including the `--archive=tgz` workaround for the 10 MB prebuilt-upload limit. Deployment Checks needs no secret and no deploy code.
+
+**The required check: one new CI job, "Deploy Gate".** It is the only check selected in Vercel's settings.
+- **The app job runs on every push to `main`.** Pull requests keep the path filter.
+  - My call. Vercel's build trigger can't be predicted from the changed paths (Facts: it built the `ml`-only `f09b27450`). So the only exact rule is that every commit Vercel might build carries its own app verdict.
+  - The repo is public, so the extra runs are free. Docs and Python pushes now take 12–20 min of GitHub's runner time, none of it on this box.
+  - It also makes CI run the `guarded` drift guards on every Python-only push, which today it never does.
+  - Considered instead: a fail-safe filter (run the app job unless every changed path is known not to affect the build), with a skipped commit inheriting the previous push's verdict. It saves only free runner time, at the cost of logic that has to be exactly right.
+- **The verdict.** Deploy Gate `needs: [changes, app, e2e]` and runs `if: always()`, so it reports on every push.
+  - It passes when the app job succeeded on this commit, and E2E succeeded or was skipped because its own filter didn't match (owner decision 2).
+  - Anything else fails it: a failure, a cancel, a timeout, or a skipped app job.
+- **Order.** Before it reports, Deploy Gate waits until the Deploy Gate of every earlier commit pushed to `main` has finished.
+  - It polls the GitHub API every 30 s over the first-parent commits pushed in the last 24 h. Only a run that is still queued or in progress holds it; a failed or cancelled one doesn't. After 40 min of waiting it fails, naming the commit it waited on.
+  - Checks then pass in push order, so Vercel never gets the go-ahead for an older build after a newer one. Vercel's docs don't say whether it would put an older build live over a newer one, and this makes the question moot.
+  - It replaces the "superseded" check of the previous draft. That check would have failed a good build whenever a later docs or `scripts/` push, which Vercel never builds, passed first.
+  - Remaining gap: Vercel aliases a build when both its check has passed and its build is done. If one build runs longer than its own CI (builds take about 10–14 min, CI 12–20 min), two pushes could still go live out of order. That is rare, and the next push corrects it.
+- **Where the logic lives, and its tests.**
+  - `scripts/deploy-gate.mjs` (the CLI the job runs) and `scripts/_lib/deploy-gate.mjs`. Both are builtin-only (Node's own `fetch`), so the job needs no `npm ci`.
+  - `scripts/_lib/deploy-gate.test.mjs` covers: the verdict table (app and E2E results × the E2E filter); the wait (a predecessor running and then done, and one that never finishes, which hits the 40 min cap); and GitHub API failures, which fail the gate by name and never pass it.
+- **Permissions.** A job-level `permissions:` block replaces the workflow's, so the job lists both `contents: read` and `actions: read`. The `gha-security-review` skill reviews the job.
+  - The plan's review changed `checks: read` to `actions: read`: the wait reads earlier CI runs, not per-commit check runs (plan, deviation 1).
+- **What the owner does once:** in the Vercel project, Settings → Build and Deployment → Deployment Checks → Add Checks → GitHub → "Deploy Gate". Also confirm automatic aliasing for production is on. The job has to have run once on `main` before it shows up in that search.
+
+**Effects to expect.**
+- A push goes live at the later of its Vercel build (10–14 min on recent pushes) and its Deploy Gate (CI's 12–20 min, about 7 min more when E2E runs, plus any wait for an earlier push's CI). Most pushes go live a few minutes later than today.
+- While a build waits, crons keep running the previous deployment's code.
+- A failed check leaves the previous version live. Fix forward with a new push, re-run the job, or use "Force Promote" on the deployment page when the failure is known to be harmless (for example, a flaky test).
+  - A re-run fails the gate when a later push's Deploy Gate has already passed (owner decision 6), so a re-run never puts older code live over newer.
+- `npm run audit` runs in its own "Security Audit" job, outside Deploy Gate's `needs` (owner decision 7). A newly published advisory turns CI red but holds no deploy.
+- Railway (sidecar, uw-stream, nightly, ws-canary) still deploys on push. Railway has its own "Wait for CI", but it waits for the whole workflow, so a failing ML job would also hold a uw-stream deploy. Out of scope; the owner asked about Vercel.
+
+**Checked on the first `app` push after it's on.** Record the push time, the time Deploy Gate passed, and the time the deployment was aliased; a held deployment shows as not yet promoted. This also answers the docs' gap on timeouts, because a 15–20 min hold either promotes or it doesn't.
+
+## What this doesn't cover
+
+- **Type-only changes.** A change to a module that only type-imports another selects no tests through the graph. tsc still checks it in the same run.
+- **A helper that reads repo files** on a test's behalf. Only `helpers/app-source-files.ts` is known today. The guard heuristic may miss a new one.
+- **Deleted modules.** Vitest's graph walk keeps only dependencies that exist on disk (`existsSync`, `cli-api.B0Pz1_R7.js` near `:11598`), so a deleted module selects nothing. tsc catches its `.ts` importers. It doesn't catch the 10 `scripts/_lib/*.test.mjs` files that import `api/` or `src/` code (`flow-data-backfill-pglite`, `rebuild-backup-pglite`, `vega-writer-parity-pglite` and others). Deleting an app file one of them imports goes unselected locally, and CI catches it before the deploy goes live.
+- **Python tests.** `ml/`, `sidecar/`, `uw-stream/` and `nightly/` keep their own pytest suites in CI. The local gate doesn't run them, as today.
+- **e2e (Playwright)** stays in CI, and the deploy waits for it (owner decision 2).
+
+## Found along the way (not in scope)
+
+- CI's Prettier step can never fail on drift. `format:check` is unused.
+- `marker.head` is written but never read.
+- `eslint.config.ts:149-153` has a stale comment about typescript-eslint's TSConfigRootDirs error. It only applies to type-aware linting, which this config doesn't use.
+
+## Phases
+
+Each phase is shippable on its own. Each gets the full gate, since it changes the gate itself. **Phase 0 must be live, with the Vercel setting on, before Phase 3 ships**, because Phase 3 is the first phase where a local gate stops running the full app suite. Phases 1 and 2 don't depend on it.
+
+**Phase 0: Vercel waits for CI (small).**
+- **What:** in `ci.yml`, the app job running on every push to `main`, and the "Deploy Gate" job with its verdict and its wait for earlier pushes (Design 5). The logic and its tests go in `scripts/deploy-gate.mjs` and `scripts/_lib/deploy-gate.mjs`.
+- **Then the owner** turns on Deployment Checks with "Deploy Gate" selected (Design 5). Before that, the first push has to run the job once on `main`.
+- **Then the first-push check** (Design 5) is recorded in this doc.
+- **Docs, in the same phase:**
+  - CLAUDE.md "Deployment", which today says a push deploys.
+  - `.claude/skills/vercel-deployment/SKILL.md` ("`git push origin main` is the deploy", and the verify steps) and `.claude/skills/github/SKILL.md` section 1 (the deploy-status check). Both are local-only.
+- **Files:** `.github/workflows/ci.yml`, `scripts/deploy-gate.mjs` (new), `scripts/_lib/deploy-gate.mjs` (new) and its test, CLAUDE.md. Add the test to `SPAWN_TEST_FILES` in `vite.config.ts` only if it spawns the CLI. `vite.config.ts` is `global`, so that commit runs the full plan anyway.
+- **Push timing:** a `ci.yml` change makes Vercel build, because `.github/` isn't in the `ignoreCommand`. It redeploys no code change and touches no Railway service, so it can go during market hours.
+
+**Phase 1: cached pre-steps (small).**
+- **What:** the three caches, `.cache/` in `.gitignore`, and the cache clear.
+  - The tsc flags go on each of the three tsc calls inside the `type-check` script, not inline in `review:steps`. Two reasons: `npm run type-check -- --incremental` would reach only the last call, and the summary uses the `> … type-check` banner (`review-summary.mjs:71`, `:386`) to find the type-check and ESLint zone.
+  - **The clear.** `review-gate.mjs` itself deletes `.cache/` before it spawns the chain. Until Phase 2 exists every run is full, so in Phase 1 it clears only on `--full` or `CI=true`.
+  - Phase 1 therefore teaches the CLI `--full`; today it rejects any extra argument (`:152`, exit 2). The clear can't be left to a person, because deleting a folder by hand waits for the owner's approval here.
+- **Measure:** a cold and then a warm full gate on a quiet box, with type-check, ESLint and Prettier times before and after.
+- **Files:** `package.json`, `.gitignore`, `scripts/review-gate.mjs` and its CLI test, `scripts/_lib/review-summary.mjs` and its test.
+  - The summary edit is certain: a warm Prettier prints `<file> Nms (unchanged) (cached)` (`legacy-cli.mjs:5873-5875`), and `PRETTIER_TIMING` (`review-summary.mjs:78`) allows only one parenthetical, so on a warm run the stage scanner never enters the Prettier zone.
+
+**Phase 2: the plan, the hook and the `python`, `docs`, `scripts` and `guarded` tiers (medium).**
+- **What:** `gate-plan.mjs` (areas, changed paths, `--full`, `CI`, the rules table that `guarded` reads), the plan-built chain, the marker's `plan`, the hook's `check`, and skipped stages in `review-summary`.
+- **The `app` tier is full for now:** any `app` change gives the full plan, so this phase changes nothing for `src`/`api` commits.
+- **Files:** `scripts/_lib/gate-plan.mjs` (new) and its test, `scripts/review-gate.mjs`, `scripts/_lib/review-gate.mjs`, `scripts/_lib/review-summary.mjs`, plus their tests (`review-gate.test.mjs`, `review-gate.cli.test.mjs`, `review-summary.test.mjs`), `package.json` (`review:steps` may give way to plan-built commands), and `vite.config.ts` if `gate-plan.test.mjs` builds scratch git repos. A test that spawns processes must be in `SPAWN_TEST_FILES`, or `spawn-test-group.test.mjs` fails.
+- This is more than 5 files. The split, if any, is the builder's to choose: the owner treats the 5-file limit as soft.
+
+**Phase 3: the `app` tier (medium-large).**
+- **First:** the graph-walk measurement and its 60 s stop line.
+- **Then:**
+  - the selection (graph plus the rules table), through the Node API in `gate-select.mjs`, with the empty-selection and half-the-suite rules;
+  - the guard test;
+  - the coverage set, the aggregate-threshold override, and the floor check over the coverage set;
+  - the Windows drive-letter test, on both the selection and the coverage.
+- **Files:** `scripts/_lib/gate-select.mjs` (new) and its test, `scripts/_lib/gate-plan.mjs` and its test, `scripts/check-coverage-floor.mjs`, `scripts/_lib/coverage-floor.mjs` and its test, and `vite.config.ts`.
+  - `vite.config.ts` is certain: the lowercase-drive test runs a nested Vitest with coverage, so it goes in `SPAWN_TEST_FILES`.
+  - The file may also be needed for the threshold override (Design 3).
+
+**Phase 4: the docs (small).**
+- CLAUDE.md "The Loop" and "Commit gate".
+- `commit-gate-2026-10-28.md`: "No exemptions" is replaced by a pointer here.
+- `gate-lock-2026-11-21.md` where it describes the chain.
+- `.claude/skills/test-master/SKILL.md` section 9 (local-only).
+- `.claude/agents/implementer.md`, `verifier.md` and `code-reviewer.md` (local-only). They treat `npm run review` as "the gate". They need to say that it now checks only what changed, and that `npm run review -- --full` is the whole-repo health check.
+
+## Data dependencies
+
+- No tables, migrations or env vars beyond CI's standard `CI`.
+- **Vercel:** the Deployment Checks setting (a dashboard setting; the docs name no vercel.json key or API), and automatic aliasing for production left on.
+- **GitHub:** the Deploy Gate job reads workflow runs and their jobs with the workflow's own `GITHUB_TOKEN` (`actions: read`). No new secret.
+
+## Thresholds and constants
+
+- **Graph-walk stop line:** 60 s for one changed file's selection on a quiet box (Phase 3).
+- **Large selection:** more than half of all test files selected → run the full plan instead (Design 3).
+- **Coverage floors:** unchanged values (`FLOORS` 50/50/60; the folder and global thresholds in `vite.config.ts`). Only where each applies changes.
+- **Targets, measured on a quiet box with warm caches:**
+
+| Commit | Target gate time |
+| --- | --- |
+| docs or Python only | no gate |
+| a `guarded` file | under a minute |
+| `scripts` only | 4 min or less |
+| a typical `app` change (one `api/_lib` module and its tests) | 5 min or less |
+| full | whatever Phase 1 plus test-speed leave |
+
+## Decisions (owner, 2026-12-04 10:35 CT; spec approved)
+
+Every open question is settled. The owner approved the spec with these answers.
+
+1. **Commits that touch a file outside the JS tree that a JS test reads: run the matching test locally (owner).**
+   - These are the ten files of the `guarded` area in Design 1, nine of them Python or data; `nightly/src/constants.py` alone changed 15 times since 11-04.
+   - Six Vitest files read them: `fomc-schedule`, `ml-findings-merge-pglite`, `futures-front-month-python-sql-pglite`, `takeit-score.parity`, `cron-schedules` and `nightly-push-window`.
+   - The run takes seconds, and the commit needs a seal. Rejected: leaving these to CI.
+2. **The Deploy Gate waits for E2E (owner).** That is about 7 more minutes, only on pushes that change what the browser loads. A flaky E2E run holds a deploy until it's re-run or force-promoted. Rejected: the app gate only.
+3. **CI runs the app job on every push to `main`, docs and Python pushes included (owner, Design 5).** Rejected: keeping the path filter, with a fail-safe filter and inherited verdicts.
+4. **Changed paths are the union of the tree against the merge-base and against `HEAD`** (my call, Design 1). The merge-base part checks every unpushed commit. The `HEAD` part keeps the gate's plan and the hook's view the same.
+5. **No aggregate coverage thresholds in an `app` run** (my call, Design 3). CI still enforces them on every push, and Vercel waits for CI.
+6. **A re-run of an older CI run can't put older code live (owner, 2026-12-04 about 11:55 CT, from the plan review).**
+   - On a re-run, the Deploy Gate fails when a later `main` push's Deploy Gate has already passed. To ship that build, push a change Vercel builds (a docs-only push or an empty commit doesn't rebuild), or use Force Promote.
+   - Rejected: only documenting "don't re-run an older run".
+7. **The npm audit doesn't hold deploys (owner, same time).** It moves to its own CI job that the Deploy Gate doesn't wait on.
+   - Rejected: keeping it in the app job, where every newly published advisory would hold every deploy until it was allowlisted.
+
+## Review status
+
+- **Review 1 (2026-12-04): revise, 12 findings, all settled by the author.**
+  - The Python drift guards became their own area (`guarded`), and CI's `app` filter lists their files.
+  - Selection candidates are every `TEST_INCLUDE` file. The selection runs through the Node API, with defined empty and large cases.
+  - Aggregate thresholds are switched off by a named override. The floor skip is keyed on the coverage set, and the lowercase-drive test covers the coverage too.
+  - Changed paths are a union with the hook's view.
+  - `scripts` is narrowed to JS files, and the gate's own tooling is `global`.
+  - `spawn-test-group` was added to the rules. A full plan clears the caches. Phase 1's summary edit is listed outright. The spawn-test count was corrected.
+- **Added after review 1:** Design 5's Vercel wait (owner decision, 2026-12-04) and Phase 0.
+- **Review 2 (2026-12-04): revise, 13 findings, all settled by the author.**
+  - Design 5 is rebuilt. Vercel built an `ml`-only push (`f09b27450`), so no path filter can mirror its trigger. The app job now runs on every push to `main` (free, as the repo is public).
+  - The "superseded" check, which could have kept good builds from ever going live, is replaced by a wait for earlier pushes' gates. The Deploy Gate logic gets a tested home, and the job's permissions list `contents: read` again.
+  - Every chain deletes `coverage/` first, and an empty selection over changed source files fails.
+  - The plan is computed after the lock, and `seal` refuses when the changed paths moved during the run.
+  - The "nothing to check" result is defined, and the agent definitions join Phase 4.
+  - Phase 1 gains `--full` in the CLI, and tsc's flags stay inside `type-check`.
+  - `vite.config.ts` joins Phases 2 and 3 for `SPAWN_TEST_FILES`.
+  - The summary reads the plan line, so a left-out stage shows as skipped, not passed.
+  - The docs file `cron-schedules` reads joined `guarded`. Deleted modules were added to the known gaps. Today's push-to-live time was corrected to 10–14 min.
+- **No third review.** The spec-review rule allows two. What a builder should still check first: whether Vercel creates its GitHub deployment record before or after promotion (nothing here depends on it now), and the graph-walk timing (Phase 3's stop line).

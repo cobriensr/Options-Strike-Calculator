@@ -12,9 +12,11 @@ permissions:
 
 # PRs still cancel superseded runs (one group per PR ref). Every push to main
 # gets its own group (its SHA), so a quick follow-up push no longer cancels
-# the previous commit's E2E verdict.
+# the previous commit's E2E verdict. The event name is in the group too: a
+# manual dispatch on a main SHA must not cancel that push's run, whose Deploy
+# Gate Vercel waits on.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.event_name, github.sha) }}
   cancel-in-progress: true
 
 jobs:
@@ -67,6 +69,27 @@ jobs:
               # api/__tests__/futures-front-month-python-sql-pglite.test.ts
               # does the same for the SQL in uw-stream's front-month module.
               - 'uw-stream/src/futures_front_month.py'
+              # The files below are read by a Vitest test (the `guarded` drift
+              # guards). Every push to main runs this job now, so they matter
+              # for pull requests only: an edit to one must run this job there
+              # (ml/** or nightly/** alone starts only their own jobs).
+              # api/__tests__/fomc-schedule.test.ts compares these two with
+              # api/_lib/fomc-schedule.ts.
+              - 'ml/src/options_features/calendar.py'
+              - 'ml/src/setups_backtest/econ_calendar.csv'
+              # api/__tests__/takeit-score.parity.test.ts scores this fixture
+              # with the trained bundles under ml/data/takeit/.
+              - 'ml/tests/fixtures/takeit_parity_fixture.json'
+              - 'ml/data/takeit/**'
+              # scripts/_lib/nightly-push-window.test.mjs reads the image's
+              # Dockerfile, the cron literal in main.py and the seconds in
+              # constants.py, and runs the real .githooks/pre-push.
+              - 'nightly/Dockerfile'
+              - 'nightly/src/main.py'
+              - 'nightly/src/constants.py'
+              - '.githooks/**'
+              # api/__tests__/cron-schedules.test.ts checks that this spec exists.
+              - 'docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md'
             # Listing ci.yml means an edit to a job's definition runs that job.
             ml:
               - 'ml/**'
@@ -223,7 +246,11 @@ jobs:
   app:
     name: App Quality Gate
     needs: [changes]
-    if: needs.changes.outputs.app == 'true'
+    # Every push to main runs this job, whatever it changed: Vercel's build
+    # trigger can't be predicted from the changed paths (it built the ml-only
+    # f09b27450), so every main push carries its own verdict for the Deploy
+    # Gate. Pull requests keep the path filter above.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.app == 'true'
     runs-on: ubuntu-latest
     # Vitest with V8 coverage takes about 14.5 min on the 4-vCPU runner, after
     # about 3.5 min of tsc, eslint and the build, so 20 min cancelled passing runs.
@@ -247,16 +274,40 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # No separate `npm run build` step: review already runs its type checks
+      # and vite build, and Vercel runs the real build on every push.
+      - name: Review (tsc + eslint + prettier + build + vitest + coverage floors)
+        run: npm run review
+
+  # The audit has its own job, outside the Deploy Gate's `needs`: a newly
+  # published advisory turns CI red but must not hold a code fix's deploy.
+  audit:
+    name: Security Audit
+    needs: [changes]
+    # Same condition as the app job, which it was split from.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
       - name: Security audit
         # Enforce the allowlisted moderate-level gate (audit-ci.jsonc), not a
         # weaker critical-only npm audit — otherwise CI stays green while the
         # project's own gate rots (AUD-H5).
         run: npm run audit
-
-      # No separate `npm run build` step: review already runs its type checks
-      # and vite build, and Vercel runs the real build on every push.
-      - name: Review (tsc + eslint + prettier + build + vitest + coverage floors)
-        run: npm run review
 
   e2e:
     name: E2E Tests
@@ -303,6 +354,38 @@ jobs:
           name: playwright-report
           path: playwright-report/
           retention-days: 14
+
+  # The one check Vercel's Deployment Checks wait on before a main build goes
+  # live (spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design
+  # 5). It passes when the app job passed and E2E passed or had nothing to run,
+  # and every earlier push's CI run has finished, so builds go live in push
+  # order. always(): it reports on every push, so a failed or skipped job
+  # upstream fails the gate instead of leaving it missing. The Security Audit
+  # is not in `needs`, by owner decision: an advisory must not hold a deploy.
+  # Expressions reach the script only through `env:`, never inside `run:`.
+  deploy-gate:
+    name: Deploy Gate
+    needs: [changes, app, e2e]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Verdict, after earlier pushes' CI
+        env:
+          APP_RESULT: ${{ needs.app.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+          E2E_FILTER: ${{ needs.changes.outputs.e2e }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/deploy-gate.mjs
 
   ml:
     name: ML Quality Gate
