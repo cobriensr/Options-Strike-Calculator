@@ -3,9 +3,10 @@
 /**
  * Tests for the gate runner (gate-runner.mjs): it runs the review chain while
  * holding the machine-wide gate lock, passes the chain's exit code through,
- * kills the chain's whole process tree at the hold cap, and always releases
- * the lock. Spec: docs/superpowers/specs/gate-lock-2026-11-21.md, Design 1, 6
- * and 7.
+ * kills the chain's own processes at the hold cap, and always releases the
+ * lock. Spec: docs/superpowers/specs/gate-lock-2026-11-21.md, Design 1, 6 and
+ * 7, and docs/superpowers/specs/gate-kill-pid-reuse-2026-12-03.md (the
+ * Windows kill: only processes whose start time fits the chain).
  *
  * Two kinds of test. The ones with a real chain (a real shell running real
  * node children) show what the runner does on this machine: exit codes, the
@@ -13,7 +14,7 @@
  * hold cap that kills a sleeping chain and its grandchild. The ones with a
  * fake chain (a stand-in for the spawned process, and process.platform set by
  * hand) show the platform branches that this machine cannot run for real: the
- * Linux process group and the Windows taskkill.
+ * Linux process group and the Windows kill by explicit pid.
  *
  * The lock is the `{ release() }` handle the runner is given; here a stub that
  * counts releases.
@@ -21,11 +22,17 @@
 
 import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HOLD_CAP_MS } from './gate-lock.mjs';
-import { KILL_WAIT_MS, deepestCommand, runGate } from './gate-runner.mjs';
+import {
+  KILL_WAIT_MS,
+  chainProcesses,
+  deepestCommand,
+  runGate,
+} from './gate-runner.mjs';
 import { makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
 import {
   CHILD_TEST_TIMEOUT,
@@ -80,9 +87,11 @@ async function waitFor(check, what, ms = WAIT_DEADLINE_MS) {
 }
 
 /**
- * Kill a process and everything under it, for the real-chain tests' clean-up:
- * the same tool the runner uses on Windows, a plain kill elsewhere. Never
- * throws, because it runs after a test that may already have failed.
+ * Kill one process, for the real-chain tests' clean-up. The pid is one the
+ * test recorded itself (a process it saw start), never one found by walking a
+ * tree: on Windows a parent pid can be a dead process's reused pid, so a walk
+ * can reach processes that are not the test's. Never throws, because it runs
+ * after a test that may already have failed.
  *
  * Only a process that is still alive is touched. Windows reuses pids, so a
  * pid the test has already seen die may be somebody else's by now, another
@@ -92,22 +101,10 @@ async function waitFor(check, what, ms = WAIT_DEADLINE_MS) {
  * pid that died in the last moments, which the clean-up runs too soon after to
  * make likely.
  */
-function killTreeNow(pid) {
+function killRecorded(pid) {
   if (pid === undefined || !isAlive(pid)) return;
   try {
-    if (process.platform === 'win32') {
-      const taskkill = path.win32.join(
-        process.env.SystemRoot ?? 'C:\\Windows',
-        'System32',
-        'taskkill.exe',
-      );
-      childProcess.spawnSync(taskkill, ['/T', '/F', '/PID', String(pid)], {
-        windowsHide: true,
-        timeout: 20_000,
-      });
-    } else {
-      process.kill(pid, 'SIGKILL');
-    }
+    process.kill(pid, 'SIGKILL');
   } catch {
     // Already gone, or not ours to stop: nothing more to do here.
   }
@@ -158,42 +155,86 @@ function fakeChain(pid = 4242) {
   return { child, spawn };
 }
 
-/** Stand-ins for the OS tools the runner runs: the process list and taskkill. */
-function fakeTools({
-  list = '',
-  listFails = false,
-  taskkillExit = 0,
-  taskkillStderr = '',
-  taskkillTimedOut = false,
-  taskkillHangs = false,
-} = {}) {
-  const taskkills = [];
+/**
+ * Stand-in for the OS tool the runner runs: the process list (PowerShell on
+ * Windows, ps elsewhere). Any other tool it is asked to run is recorded in
+ * `others` and fails, so a test can show the runner started nothing else.
+ */
+function fakeTools({ list = '', listFails = false } = {}) {
   const listings = [];
+  const others = [];
   vi.spyOn(childProcess, 'execFile').mockImplementation(
     (file, args, options, callback) => {
       const tool = path.win32.basename(path.posix.basename(file)).toLowerCase();
-      if (tool === 'taskkill.exe') {
-        taskkills.push({ file, args, options });
-        // A taskkill that never answers: the callback is never called.
-        if (taskkillHangs) return new EventEmitter();
-        const failure = taskkillTimedOut
-          ? Object.assign(new Error('timed out'), { killed: true, code: null })
-          : taskkillExit === 0
-            ? null
-            : Object.assign(new Error('taskkill failed'), {
-                code: taskkillExit,
-              });
-        callback(failure, '', taskkillStderr);
-      } else {
+      if (tool === 'powershell.exe' || tool === 'ps') {
         listings.push({ file, args });
         if (listFails) callback(new Error('process list unavailable'), '', '');
         else callback(null, list, '');
+      } else {
+        others.push({ file, args, options });
+        callback(new Error(`unexpected tool ${tool}`), '', '');
       }
       return new EventEmitter();
     },
   );
-  return { taskkills, listings };
+  return { listings, others };
 }
+
+/**
+ * A process-start time as a Windows file time (100 ns ticks since 1601), the
+ * way the listing carries it: `seconds` after an arbitrary start. Above 2^53,
+ * like the real ones.
+ */
+const startedAt = (seconds) => 134_000_000_000_000_000 + seconds * 10_000_000;
+
+/** One line of the Windows listing; `created` null is an empty field. */
+const winLine = (pid, ppid, created, cmd) =>
+  [pid, ppid, created === null ? '' : String(created), cmd].join('\t');
+
+/**
+ * Run the fake chain on Windows to the hold cap and through the kill, with
+ * the given listing and `process.kill`. Resolves with what the test looks at.
+ */
+async function hitWindowsCap({
+  list = '',
+  listFails = false,
+  kill: killImplementation = () => true,
+}) {
+  pretendPlatform('win32');
+  vi.useFakeTimers(FAKE_TIMERS);
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const kill = vi.spyOn(process, 'kill').mockImplementation(killImplementation);
+  const tools = fakeTools({ list, listFails });
+  const { child } = fakeChain(4242);
+
+  const run = runGate({
+    stepsCmd: 'x',
+    shell: 'C:\\bash.exe',
+    lock: fakeLock(),
+  });
+  vi.advanceTimersByTime(HOLD_CAP_MS);
+  await waitFor(
+    () => kill.mock.calls.length + child.kill.mock.calls.length > 0,
+    'the kill',
+  );
+  child.emit('exit', 1, null);
+  const result = await run;
+  const lines = error.mock.calls.map((call) => String(call[0]));
+  return {
+    result,
+    kill,
+    child,
+    tools,
+    lines,
+    capLine: lines.find((line) => line.includes('hold cap')),
+  };
+}
+
+/** The pids `process.kill` was called with for SIGKILL, in order. */
+const killedPids = (kill) =>
+  kill.mock.calls
+    .filter(([, signal]) => signal === 'SIGKILL')
+    .map(([pid]) => pid);
 
 /** The listener a runGate call added for `signal`, whichever others exist. */
 function ownListener(signal, before) {
@@ -407,155 +448,277 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     expect(lock.release).toHaveBeenCalledTimes(1);
   });
 
-  it('runs taskkill on the whole tree on Windows at the hold cap, and says what ran', async () => {
-    pretendPlatform('win32');
-    vi.useFakeTimers(FAKE_TIMERS);
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const tools = fakeTools({
-      list: [
-        '4\t0\tSystem',
-        '4242\t1\tbash.exe -c "node a.js && echo never"',
-        '4243\t4242\tnode.exe a.js',
-        '4244\t4243\tnode.exe vitest-worker.js --marker-windows',
-      ].join('\n'),
-    });
-    const { child, spawn } = fakeChain(4242);
-    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
-    const lock = fakeLock();
+  describe('on Windows at the hold cap', () => {
+    // The chain: the shell 4242 and four processes under it (4243 and 4245 at
+    // depth 1, 4244 at 2, 4246 at 3). 5000 says its parent is 4243 but was
+    // started before it: the parent pid is a dead process's, reused. The two
+    // processes below 5000 are deeper than the chain and newer than it.
+    const chainListing = [
+      winLine(4, 0, startedAt(0), 'System'),
+      winLine(4242, 1, startedAt(10), 'bash.exe -c "node a.js && echo never"'),
+      winLine(4243, 4242, startedAt(11), 'node.exe a.js'),
+      winLine(4244, 4243, startedAt(12), 'node.exe b.js'),
+      winLine(4245, 4242, startedAt(12), 'echo shallow'),
+      winLine(
+        4246,
+        4244,
+        startedAt(13),
+        'node.exe vitest-worker.js --marker-windows',
+      ),
+      winLine(5000, 4243, startedAt(5), 'msedgewebview2.exe --foreign-root'),
+      winLine(5001, 5000, startedAt(20), 'msedgewebview2.exe --foreign-child'),
+      winLine(5002, 5001, startedAt(21), 'msedgewebview2.exe --foreign-leaf'),
+      winLine(9999, 1, startedAt(1), 'unrelated'),
+    ].join('\n');
 
-    const run = runGate({ stepsCmd: 'x', shell: 'C:\\bash.exe', lock });
-    vi.advanceTimersByTime(HOLD_CAP_MS);
-    await waitFor(() => tools.taskkills.length > 0, 'taskkill');
-    child.emit('exit', 0, null);
+    it('kills the chain by explicit pid, deepest first and the shell last, never a foreign one, and says what ran', async () => {
+      const { result, kill, child, tools, capLine } = await hitWindowsCap({
+        list: chainListing,
+      });
 
-    expect(await run).toBe(1);
-    expect(spawn.mock.calls[0][1].detached).toBe(false);
-    expect(tools.taskkills).toHaveLength(1);
-    expect(path.win32.basename(tools.taskkills[0].file)).toBe('taskkill.exe');
-    expect(tools.taskkills[0].args).toEqual(['/T', '/F', '/PID', '4242']);
-    expect(path.win32.basename(tools.listings[0].file)).toBe('powershell.exe');
-    expect(kill).not.toHaveBeenCalled();
-    expect(error).toHaveBeenCalledWith(
-      expect.stringMatching(
+      expect(result).toBe(1);
+      const killed = killedPids(kill);
+      // Exactly the chain: no foreign pid, none of the unrelated ones.
+      expect([...killed].sort((a, b) => a - b)).toEqual([
+        4242, 4243, 4244, 4245, 4246,
+      ]);
+      expect(killed.at(-1)).toBe(4242);
+      const depth = { 4243: 1, 4245: 1, 4244: 2, 4246: 3 };
+      const below = killed.slice(0, -1).map((pid) => depth[pid]);
+      expect(below).toEqual([...below].sort((a, b) => b - a));
+      expect(kill.mock.calls.every(([, signal]) => signal === 'SIGKILL')).toBe(
+        true,
+      );
+      expect(child.kill).not.toHaveBeenCalled();
+      expect(capLine).toMatch(
         /75 min hold cap.*vitest-worker\.js --marker-windows/s,
-      ),
-    );
-  });
-
-  it('still kills the chain, and says it does not know what ran, when the process list cannot be read', async () => {
-    pretendPlatform('win32');
-    vi.useFakeTimers(FAKE_TIMERS);
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const tools = fakeTools({ listFails: true });
-    const { child } = fakeChain(4242);
-
-    const run = runGate({
-      stepsCmd: 'x',
-      shell: 'C:\\bash.exe',
-      lock: fakeLock(),
+      );
+      expect(capLine).not.toContain('foreign');
+      expect(capLine).not.toContain('start time');
+      expect(path.win32.basename(tools.listings[0].file)).toBe(
+        'powershell.exe',
+      );
     });
-    vi.advanceTimersByTime(HOLD_CAP_MS);
-    await waitFor(() => tools.taskkills.length > 0, 'taskkill');
-    child.emit('exit', 1, null);
 
-    expect(await run).toBe(1);
-    expect(error).toHaveBeenCalledWith(
-      expect.stringMatching(
-        /hold cap.*not known \(the process list could not be read\)/s,
-      ),
-    );
-  });
+    it('starts only the process list: no other tool to do the kill', async () => {
+      const spawnSync = vi.spyOn(childProcess, 'spawnSync');
+      const execFileSync = vi.spyOn(childProcess, 'execFileSync');
 
-  it.each([
-    [1, 'ERROR: Access is denied.', true],
-    [128, 'ERROR: The process "4242" not found.', false],
-  ])(
-    'taskkill exiting %i is reported only when the chain may still be running',
-    async (exitCode, stderr, reported) => {
-      pretendPlatform('win32');
-      vi.useFakeTimers(FAKE_TIMERS);
-      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const tools = fakeTools({
-        taskkillExit: exitCode,
-        taskkillStderr: stderr,
+      const { tools } = await hitWindowsCap({ list: chainListing });
+
+      expect(tools.listings).toHaveLength(1);
+      expect(tools.others).toEqual([]);
+      expect(spawnSync).not.toHaveBeenCalled();
+      expect(execFileSync).not.toHaveBeenCalled();
+    });
+
+    it('reads the listing as PowerShell writes it: CRLF lines, an empty start time that costs only its own line, and a command line with a tab or a line break', async () => {
+      const list = [
+        winLine(4242, 1, startedAt(10), 'bash.exe -c x'),
+        winLine(4250, 4242, null, 'node.exe no-start-time'),
+        winLine(
+          4243,
+          4242,
+          startedAt(11),
+          'node.exe a.js\t--flag\nsecond line of the same command',
+        ),
+      ].join('\r\n');
+
+      const { kill, capLine } = await hitWindowsCap({ list });
+
+      // 4243 parses up to its line break, and 4250 does not take it with it.
+      expect(killedPids(kill)).toEqual([4243, 4242]);
+      expect(capLine).toContain(
+        'Running at that moment: node.exe a.js --flag.',
+      );
+      expect(capLine).toContain('1 process under the chain had no start time');
+    });
+
+    it('reads the start time from the listing: a child that is older than its parent is not the chain', async () => {
+      // 4243 names the shell as its parent but started before it, so it is
+      // not the shell's child, and nothing below it is either.
+      const list = [
+        winLine(4242, 1, startedAt(10), 'bash.exe -c x'),
+        winLine(4243, 4242, startedAt(9), 'node.exe older-than-the-shell'),
+        winLine(4244, 4243, startedAt(11), 'node.exe below-it'),
+        winLine(4245, 4242, startedAt(10), 'node.exe same-tick-child'),
+      ].join('\n');
+
+      const { kill, capLine } = await hitWindowsCap({ list });
+
+      // 4245 started in the shell's own tick: accepted, a child cannot predate
+      // its parent and the clock may not tell them apart.
+      expect(killedPids(kill)).toEqual([4245, 4242]);
+      expect(capLine).toContain('same-tick-child');
+    });
+
+    it('still kills only the shell, and says what that leaves, when the process list cannot be read', async () => {
+      const { result, kill, child, capLine } = await hitWindowsCap({
+        listFails: true,
       });
-      const { child } = fakeChain(4242);
 
-      const run = runGate({
-        stepsCmd: 'x',
-        shell: 'C:\\bash.exe',
-        lock: fakeLock(),
+      expect(result).toBe(1);
+      expect(child.kill).toHaveBeenCalledTimes(1);
+      expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+      expect(kill).not.toHaveBeenCalled();
+      expect(capLine).toContain(
+        "Running at that moment: not known (the process list could not be read); only the chain's shell was stopped, so commands it started may still be running.",
+      );
+    });
+
+    it.each([
+      [
+        'the shell is missing from the listing',
+        [
+          winLine(4243, 4242, startedAt(11), 'node.exe a.js'),
+          winLine(4244, 4243, startedAt(12), 'node.exe b.js'),
+        ],
+      ],
+      [
+        'the shell has no start time',
+        [
+          winLine(4242, 1, null, 'bash.exe -c x'),
+          winLine(4243, 4242, startedAt(11), 'node.exe a.js'),
+        ],
+      ],
+    ])('kills only the shell, and says so, when %s', async (_what, lines) => {
+      const { kill, child, capLine } = await hitWindowsCap({
+        list: lines.join('\n'),
       });
-      vi.advanceTimersByTime(HOLD_CAP_MS);
-      await waitFor(() => tools.taskkills.length > 0, 'taskkill');
-      await realSleep(20);
-      child.emit('exit', 1, null);
-      await run;
 
-      const said = error.mock.calls
-        .map((call) => String(call[0]))
-        .filter((line) => line.includes('taskkill could not stop'));
-      if (reported) {
-        expect(said).toHaveLength(1);
-        expect(said[0]).toContain(`exit ${exitCode}`);
-        expect(said[0]).toContain('Access is denied');
-      } else {
-        expect(said).toEqual([]);
-      }
-    },
-  );
+      expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+      expect(kill).not.toHaveBeenCalled();
+      expect(capLine).toContain(
+        "Running at that moment: not known (the chain's shell was missing from the process list or had no start time); only the chain's shell was stopped, so commands it started may still be running.",
+      );
+    });
 
-  it('falls back to killing the shell when taskkill itself cannot run', async () => {
-    pretendPlatform('win32');
-    vi.useFakeTimers(FAKE_TIMERS);
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    vi.spyOn(childProcess, 'execFile').mockImplementation(
-      (file, _args, _options, callback) => {
-        if (path.win32.basename(file) === 'taskkill.exe') {
-          callback(
-            Object.assign(new Error('spawn taskkill ENOENT'), {
-              code: 'ENOENT',
-            }),
-            '',
-            '',
-          );
-        } else {
-          callback(new Error('no list'), '', '');
-        }
-        return new EventEmitter();
+    it.each([
+      [
+        1,
+        ['4250'],
+        '1 process under the chain had no start time and was left running.',
+      ],
+      [
+        2,
+        ['4250', '4251'],
+        '2 processes under the chain had no start time and were left running.',
+      ],
+    ])(
+      'leaves %i process(es) with no start time running, kills the rest of the chain, and says so',
+      async (_count, noStart, sentence) => {
+        const list = [
+          winLine(4242, 1, startedAt(10), 'bash.exe -c x'),
+          winLine(4243, 4242, startedAt(11), 'node.exe a.js'),
+          winLine(
+            4244,
+            4243,
+            startedAt(12),
+            'node.exe vitest-worker.js --marker-windows',
+          ),
+          ...noStart.map((pid) => winLine(pid, 4242, null, `node.exe ${pid}`)),
+          // Below a process with no start time: unreachable, and not counted.
+          winLine(4260, 4250, startedAt(30), 'node.exe below-no-start'),
+        ].join('\n');
+
+        const { kill, capLine } = await hitWindowsCap({ list });
+
+        expect(killedPids(kill)).toEqual([4244, 4243, 4242]);
+        expect(capLine).toMatch(
+          /Running at that moment: node\.exe vitest-worker\.js --marker-windows\./,
+        );
+        expect(capLine.endsWith(` ${sentence}`)).toBe(true);
       },
     );
+
+    it('kills the shell, and says nothing is left over, when it has no children', async () => {
+      const list = [
+        winLine(4242, 1, startedAt(10), 'bash.exe -c x'),
+        winLine(9999, 1, startedAt(1), 'unrelated'),
+      ].join('\n');
+
+      const { kill, child, capLine } = await hitWindowsCap({ list });
+
+      expect(killedPids(kill)).toEqual([4242]);
+      expect(child.kill).not.toHaveBeenCalled();
+      expect(capLine.endsWith('Running at that moment: not known.')).toBe(true);
+    });
+
+    it('ignores a process that is already gone and kills the rest', async () => {
+      const { kill, lines } = await hitWindowsCap({
+        list: chainListing,
+        kill: (pid) => {
+          if (pid === 4244) {
+            throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+          }
+          return true;
+        },
+      });
+
+      expect(killedPids(kill)).toContain(4244);
+      expect(killedPids(kill)).toHaveLength(5);
+      expect(lines.filter((line) => line.includes('could not stop'))).toEqual(
+        [],
+      );
+    });
+
+    it('reports a process it cannot stop, once, with its pid and the code, and kills the rest', async () => {
+      const { kill, lines } = await hitWindowsCap({
+        list: chainListing,
+        kill: (pid) => {
+          if (pid === 4243) {
+            throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+          }
+          return true;
+        },
+      });
+
+      expect(killedPids(kill)).toHaveLength(5);
+      expect(killedPids(kill).at(-1)).toBe(4242);
+      const said = lines.filter((line) => line.includes('could not stop'));
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain('4243');
+      expect(said[0]).toContain('EPERM');
+    });
+  });
+
+  it('still kills the process group on Linux, and says it does not know what ran, when ps fails', async () => {
+    pretendPlatform('linux');
+    vi.useFakeTimers(FAKE_TIMERS);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    fakeTools({ listFails: true });
     const { child } = fakeChain(4242);
 
-    const run = runGate({
-      stepsCmd: 'x',
-      shell: 'C:\\bash.exe',
-      lock: fakeLock(),
-    });
+    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock: fakeLock() });
     vi.advanceTimersByTime(HOLD_CAP_MS);
-    await waitFor(() => child.kill.mock.calls.length > 0, 'the fallback kill');
-    child.emit('exit', 1, null);
+    await waitFor(() => kill.mock.calls.length > 0, 'the group kill');
+    child.emit('exit', null, 'SIGKILL');
 
     expect(await run).toBe(1);
-    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    expect(kill).toHaveBeenCalledWith(-4242, 'SIGKILL');
+    expect(child.kill).not.toHaveBeenCalled();
+    const line = error.mock.calls
+      .map((call) => String(call[0]))
+      .find((text) => text.includes('hold cap'));
+    expect(
+      line.endsWith('not known (the process list could not be read).'),
+    ).toBe(true);
   });
 
   it('keeps its give-up wait long enough to be a wait', () => {
     expect(KILL_WAIT_MS).toBeGreaterThanOrEqual(5_000);
   });
 
-  it.each([
-    ['linux', 'a chain that never reports its exit after the kill'],
-    ['win32', 'a taskkill that never answers'],
-  ])(
-    'gives up on %s: %s, releases once, and still resolves 1',
+  it.each([['linux'], ['win32']])(
+    'gives up on %s when the chain never reports its exit after the kill, releases once, and still resolves 1',
     async (platform) => {
       pretendPlatform(platform);
       vi.useFakeTimers(FAKE_TIMERS);
       vi.spyOn(console, 'error').mockImplementation(() => {});
       const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
-      const tools = fakeTools({ list: '', taskkillHangs: true });
-      fakeChain(4242);
+      fakeTools({ list: '' });
+      const { child } = fakeChain(4242);
       const lock = fakeLock();
 
       let settled = false;
@@ -566,13 +729,13 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       );
       vi.advanceTimersByTime(HOLD_CAP_MS);
       await waitFor(
-        () => kill.mock.calls.length > 0 || tools.taskkills.length > 0,
+        () => kill.mock.calls.length + child.kill.mock.calls.length > 0,
         'the kill',
       );
-      // The give-up wait starts when the cap decides to kill, so a kill that
-      // never returns cannot hold the lock for ever. One millisecond short of
-      // it the runner is still waiting; the millisecond that completes it ends
-      // the wait.
+      // The give-up wait starts when the cap decides to kill, so a chain that
+      // never reports its exit cannot hold the lock for ever. One millisecond
+      // short of it the runner is still waiting; the millisecond that
+      // completes it ends the wait.
       await vi.advanceTimersByTimeAsync(KILL_WAIT_MS - 1);
       await realSleep(50);
       expect(settled).toBe(false);
@@ -584,51 +747,6 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       expect(vi.getTimerCount()).toBe(0);
     },
   );
-
-  it('does not let a taskkill that hangs run for ever: it gets a timeout', async () => {
-    pretendPlatform('win32');
-    vi.useFakeTimers(FAKE_TIMERS);
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    const tools = fakeTools({ list: '' });
-    const { child } = fakeChain(4242);
-
-    const run = runGate({
-      stepsCmd: 'x',
-      shell: 'C:\\bash.exe',
-      lock: fakeLock(),
-    });
-    vi.advanceTimersByTime(HOLD_CAP_MS);
-    await waitFor(() => tools.taskkills.length > 0, 'taskkill');
-    child.emit('exit', 1, null);
-    await run;
-
-    expect(tools.taskkills[0].options.timeout).toBe(KILL_WAIT_MS);
-  });
-
-  it('says taskkill did not finish when its own timeout killed it', async () => {
-    pretendPlatform('win32');
-    vi.useFakeTimers(FAKE_TIMERS);
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const tools = fakeTools({ list: '', taskkillTimedOut: true });
-    const { child } = fakeChain(4242);
-
-    const run = runGate({
-      stepsCmd: 'x',
-      shell: 'C:\\bash.exe',
-      lock: fakeLock(),
-    });
-    vi.advanceTimersByTime(HOLD_CAP_MS);
-    await waitFor(() => tools.taskkills.length > 0, 'taskkill');
-    await realSleep(20);
-    child.emit('exit', 1, null);
-    await run;
-
-    const said = error.mock.calls.map((call) => String(call[0]));
-    expect(said.some((line) => line.includes('taskkill did not finish'))).toBe(
-      true,
-    );
-    expect(said.some((line) => line.includes('exit null'))).toBe(false);
-  });
 
   it('falls back to killing the shell on Linux when the group kill fails', async () => {
     pretendPlatform('linux');
@@ -650,7 +768,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     expect(child.kill).toHaveBeenCalledWith('SIGKILL');
   });
 
-  it('kills only the shell where the chain is neither a process group nor reachable by taskkill', async () => {
+  it('kills only the shell where the chain is neither a process group nor a Windows chain with a checked pid set', async () => {
     pretendPlatform('darwin');
     vi.useFakeTimers(FAKE_TIMERS);
     vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -667,7 +785,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     expect(child.kill).toHaveBeenCalledWith('SIGKILL');
     // No group to signal: it was not started as a group leader.
     expect(kill).not.toHaveBeenCalled();
-    expect(tools.taskkills).toHaveLength(0);
+    expect(tools.others).toEqual([]);
   });
 
   it('keeps waiting for the chain when an error comes from it after it has started', async () => {
@@ -855,10 +973,12 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
       }),
     };
     const before = signalListeners();
-    // However the test ends, the waiter is told to leave and then killed.
+    // However the test ends, the waiter is told to leave and then killed. Its
+    // pid is the waiter node itself (the script writes its own), a leaf under
+    // the shell, so killing it alone is the whole clean-up.
     cleanups.push(() => {
       writeFileSync(trigger, 'go');
-      if (chainPid !== undefined) killTreeNow(chainPid);
+      killRecorded(chainPid);
     });
 
     let settled = false;
@@ -895,18 +1015,49 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
     expectSignalListenersRestored(before);
   });
 
-  it('has a clean-up that never touches a pid that is not alive, or none at all', () => {
-    const { pid: gone } = childProcess.spawnSync(process.execPath, ['-e', '0']);
-    expect(isAlive(gone)).toBe(false);
-    const spawnSync = vi.spyOn(childProcess, 'spawnSync');
-    const kill = vi.spyOn(process, 'kill');
+  describe('the clean-up of a test that started real processes', () => {
+    it('never touches a pid that is not alive, or none at all', () => {
+      const { pid: gone } = childProcess.spawnSync(process.execPath, [
+        '-e',
+        '0',
+      ]);
+      expect(isAlive(gone)).toBe(false);
+      const spawnSync = vi.spyOn(childProcess, 'spawnSync');
+      const kill = vi.spyOn(process, 'kill');
 
-    killTreeNow(gone);
-    killTreeNow(undefined);
+      killRecorded(gone);
+      killRecorded(undefined);
 
-    expect(spawnSync).not.toHaveBeenCalled();
-    // The liveness check itself is `kill(pid, 0)`; nothing stronger.
-    expect(kill.mock.calls.every(([, signal]) => signal === 0)).toBe(true);
+      expect(spawnSync).not.toHaveBeenCalled();
+      // The liveness check itself is `kill(pid, 0)`; nothing stronger.
+      expect(kill.mock.calls.every(([, signal]) => signal === 0)).toBe(true);
+    });
+
+    it('stops a pid that is alive directly, and starts no other process to do it', () => {
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+      const spawn = vi.spyOn(childProcess, 'spawn');
+      const spawnSync = vi.spyOn(childProcess, 'spawnSync');
+      const execFile = vi.spyOn(childProcess, 'execFile');
+
+      killRecorded(31_337);
+
+      expect(kill.mock.calls).toEqual([
+        [31_337, 0],
+        [31_337, 'SIGKILL'],
+      ]);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(spawnSync).not.toHaveBeenCalled();
+      expect(execFile).not.toHaveBeenCalled();
+    });
+
+    it('does not throw when the kill itself fails', () => {
+      vi.spyOn(process, 'kill').mockImplementation((_pid, signal) => {
+        if (signal === 0) return true;
+        throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      });
+
+      expect(() => killRecorded(31_337)).not.toThrow();
+    });
   });
 
   it('kills the whole chain at the hold cap, grandchild included, and names what was running', async () => {
@@ -915,13 +1066,22 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
     const outer = path.join(dir, 'outer.cjs');
     // The shell runs this node, and this node starts another node: the tree
     // the hold cap has to reach. Both end on their own at the backstop.
+    //
+    // On Windows the inner node is detached. libuv puts every child that is
+    // not detached in a job object that kills it when its parent dies, so a
+    // plain child would die with the outer node whatever the runner's kill
+    // reaches, and the test would pass even if the kill stopped one level
+    // short. Detached, the inner node dies only if the kill reaches it, which
+    // it can only do through the walk's checked pid set. (Not detached on
+    // Linux: there a detached child leads a group of its own and the group
+    // kill would miss it.)
     writeFileSync(
       outer,
       [
         "const { spawn } = require('node:child_process');",
         "const fs = require('node:fs');",
         `setTimeout(() => process.exit(0), ${CHAIN_BACKSTOP_MS});`,
-        `const inner = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), ${CHAIN_BACKSTOP_MS}); setInterval(() => {}, 1000) // gate-runner-inner-marker'], { stdio: 'ignore' });`,
+        `const inner = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), ${CHAIN_BACKSTOP_MS}); setInterval(() => {}, 1000) // gate-runner-inner-marker'], { stdio: 'ignore', detached: process.platform === 'win32', windowsHide: true });`,
         'fs.writeFileSync(process.env.GATE_RUNNER_PIDS, JSON.stringify({ outer: process.pid, inner: inner.pid }));',
         'setInterval(() => {}, 1000);',
       ].join('\n'),
@@ -932,11 +1092,11 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
     const before = signalListeners();
     let tree;
     // However the test ends, what it started is killed: the recorded pids,
-    // each with its own tree.
+    // each on its own.
     cleanups.push(() => {
       if (tree) {
-        killTreeNow(tree.outer);
-        killTreeNow(tree.inner);
+        killRecorded(tree.outer);
+        killRecorded(tree.inner);
       }
     });
     vi.useFakeTimers(FAKE_TIMERS);
@@ -986,59 +1146,260 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
   });
 });
 
-describe('deepestCommand', () => {
-  const processes = [
-    { pid: 10, ppid: 1, cmd: 'bash -c chain' },
-    { pid: 11, ppid: 10, cmd: 'bash (fork stub)' },
-    { pid: 12, ppid: 11, cmd: 'node outer.js' },
-    { pid: 13, ppid: 12, cmd: 'node   inner.js\t--flag' },
-    { pid: 14, ppid: 10, cmd: 'echo shallow' },
-    { pid: 99, ppid: 1, cmd: 'unrelated' },
+/** The parent pid alone decides: the rule on every platform but Windows. */
+const BY_PARENT_PID = { checkCreation: false };
+
+/** The Windows rule: a child must not be older than its parent. */
+const BY_START_TIME = { checkCreation: true };
+
+/** A listing entry; `created` is a start time, or null when unknown. */
+const proc = (pid, ppid, cmd, created = null) => ({ pid, ppid, cmd, created });
+
+describe('chainProcesses, with start times (the Windows rule)', () => {
+  // The chain: 10 (the root) -> 11 -> 12. 50 names 11 as its parent but is
+  // older than 11: a process that got a dead parent's reused pid. 51 and 52
+  // are 50's own children, newer than it, so they pass every check on their
+  // own and only the parent walk can keep them out.
+  const listing = [
+    proc(10, 1, 'root', startedAt(0)),
+    proc(11, 10, 'a', startedAt(1)),
+    proc(12, 11, 'b', startedAt(2)),
+    proc(50, 11, 'foreign root', startedAt(-5)),
+    proc(51, 50, 'foreign child', startedAt(-4)),
+    proc(52, 51, 'foreign leaf', startedAt(-3)),
   ];
 
-  it('names the deepest process under the root, with whitespace collapsed', () => {
-    expect(deepestCommand(10, processes)).toBe('node inner.js --flag');
+  it('keeps the chain and leaves out a process older than its named parent, with everything below it', () => {
+    const walk = chainProcesses(10, listing, BY_START_TIME);
+
+    expect(walk.descendants.map(({ pid }) => pid)).toEqual([11, 12]);
+    expect(walk.descendants.map(({ depth }) => depth)).toEqual([1, 2]);
+    // The entries carry what the kill and the naming need.
+    expect(walk.descendants[1]).toEqual({
+      pid: 12,
+      ppid: 11,
+      cmd: 'b',
+      created: startedAt(2),
+      depth: 2,
+    });
+    // Neither the impostor nor its subtree is a shortfall: they are not the
+    // chain's.
+    expect(walk.rootProblem).toBeNull();
+    expect(walk.noStartTime).toBe(0);
   });
 
-  it('prefers the newest process when two are equally deep', () => {
-    expect(
-      deepestCommand(10, [
-        { pid: 11, ppid: 10, cmd: 'first' },
-        { pid: 12, ppid: 10, cmd: 'second' },
-      ]),
-    ).toBe('second');
+  it('accepts a child with the same start time as its parent', () => {
+    const walk = chainProcesses(
+      10,
+      [proc(10, 1, 'root', startedAt(0)), proc(11, 10, 'a', startedAt(0))],
+      BY_START_TIME,
+    );
+
+    expect(walk.descendants.map(({ pid }) => pid)).toEqual([11]);
   });
 
-  it('is null for a root with no children, or with no command line to show', () => {
-    expect(deepestCommand(99, processes)).toBeNull();
-    expect(deepestCommand(10, [{ pid: 11, ppid: 10, cmd: '  ' }])).toBeNull();
-    expect(deepestCommand(10, [])).toBeNull();
+  it('leaves out a child with no start time, and everything below it, and counts it', () => {
+    const walk = chainProcesses(
+      10,
+      [
+        proc(10, 1, 'root', startedAt(0)),
+        proc(11, 10, 'a', null),
+        proc(12, 11, 'below', startedAt(2)),
+        proc(13, 10, 'b', startedAt(3)),
+        proc(14, 10, 'c', null),
+      ],
+      BY_START_TIME,
+    );
+
+    expect(walk.descendants.map(({ pid }) => pid)).toEqual([13]);
+    // Counted where they were found (11 and 14), not below them (12).
+    expect(walk.noStartTime).toBe(2);
+    expect(walk.rootProblem).toBeNull();
   });
 
-  it('cuts a very long command line', () => {
-    const [leaf] = [{ pid: 11, ppid: 10, cmd: 'x'.repeat(1000) }];
-    expect(deepestCommand(10, [leaf])).toHaveLength(200);
+  it('gives an empty set, and names the problem, for a root with no start time', () => {
+    const walk = chainProcesses(
+      10,
+      [proc(10, 1, 'root', null), proc(11, 10, 'a', startedAt(1))],
+      BY_START_TIME,
+    );
+
+    expect(walk.descendants).toEqual([]);
+    expect(walk.rootProblem).toBe('no-start-time');
   });
 
-  it('visits each process once, so a process list that points back at itself ends', () => {
-    // Windows can reuse a pid, so a list can hold a cycle. Each entry here
-    // throws if its command is read twice, so a walk that goes round the cycle
-    // fails at once instead of running for ever.
-    const readOnce = (pid, ppid, cmd) => {
+  it('gives an empty set, and names the problem, for a root that is not in the listing', () => {
+    const walk = chainProcesses(
+      10,
+      [proc(11, 10, 'a', startedAt(1)), proc(12, 11, 'b', startedAt(2))],
+      BY_START_TIME,
+    );
+
+    expect(walk.descendants).toEqual([]);
+    expect(walk.rootProblem).toBe('missing');
+  });
+
+  it('gives an empty set and no problem for a shell with no children', () => {
+    const walk = chainProcesses(
+      10,
+      [proc(10, 1, 'root', startedAt(0)), proc(99, 1, 'other', startedAt(1))],
+      BY_START_TIME,
+    );
+
+    expect(walk).toEqual({
+      descendants: [],
+      rootProblem: null,
+      noStartTime: 0,
+    });
+  });
+
+  it('visits each process once, so a listing that points back at itself ends', () => {
+    // Pids are reused, so a listing can hold a cycle: 10's parent is 12, and
+    // 12 is below 10. Each entry throws if its command is read twice, so a
+    // walk that goes round the cycle fails at once instead of running on.
+    const readOnce = (pid, ppid, created) => {
       let reads = 0;
       return {
         pid,
         ppid,
+        created,
         get cmd() {
           reads += 1;
           if (reads > 1) throw new Error(`process ${pid} was visited twice`);
-          return cmd;
+          return `p${pid}`;
         },
       };
     };
 
-    expect(
-      deepestCommand(10, [readOnce(11, 10, 'a'), readOnce(10, 11, 'b')]),
-    ).toBe('a');
+    const walk = chainProcesses(
+      10,
+      [
+        readOnce(10, 12, startedAt(0)),
+        readOnce(11, 10, startedAt(1)),
+        readOnce(12, 11, startedAt(2)),
+      ],
+      BY_START_TIME,
+    );
+
+    expect(walk.descendants.map(({ pid }) => pid)).toEqual([11, 12]);
+  });
+});
+
+describe('chainProcesses, by parent pid alone (every platform but Windows)', () => {
+  it('walks every descendant, in order of depth, whatever the start times', () => {
+    // No start times at all, as on Linux; and a root that is not listed is no
+    // problem there, the group kill does not need it.
+    const walk = chainProcesses(
+      10,
+      [
+        proc(11, 10, 'a'),
+        proc(12, 11, 'b'),
+        proc(13, 10, 'c'),
+        proc(99, 1, 'unrelated'),
+      ],
+      BY_PARENT_PID,
+    );
+
+    expect(walk.descendants.map(({ pid, depth }) => [pid, depth])).toEqual([
+      [11, 1],
+      [13, 1],
+      [12, 2],
+    ]);
+    expect(walk.rootProblem).toBeNull();
+    expect(walk.noStartTime).toBe(0);
+  });
+
+  it('does not apply the start-time rule: an older child under its parent still counts', () => {
+    const walk = chainProcesses(
+      10,
+      [proc(10, 1, 'root', startedAt(5)), proc(11, 10, 'older', startedAt(1))],
+      BY_PARENT_PID,
+    );
+
+    expect(walk.descendants.map(({ pid }) => pid)).toEqual([11]);
+  });
+
+  it('visits each process once, so a listing that points back at itself ends', () => {
+    const walk = chainProcesses(
+      10,
+      [proc(11, 10, 'a'), proc(10, 11, 'b')],
+      BY_PARENT_PID,
+    );
+
+    expect(walk.descendants.map(({ pid }) => pid)).toEqual([11]);
+  });
+});
+
+describe('deepestCommand', () => {
+  const processes = [
+    proc(10, 1, 'bash -c chain'),
+    proc(11, 10, 'bash (fork stub)'),
+    proc(12, 11, 'node outer.js'),
+    proc(13, 12, 'node   inner.js\t--flag'),
+    proc(14, 10, 'echo shallow'),
+    proc(99, 1, 'unrelated'),
+  ];
+  const nameFor = (root, listing, rule = BY_PARENT_PID) =>
+    deepestCommand(chainProcesses(root, listing, rule).descendants);
+
+  it('names the deepest process under the root, with whitespace collapsed', () => {
+    expect(nameFor(10, processes)).toBe('node inner.js --flag');
+  });
+
+  it('prefers the newest process when two are equally deep', () => {
+    expect(nameFor(10, [proc(11, 10, 'first'), proc(12, 10, 'second')])).toBe(
+      'second',
+    );
+  });
+
+  it('is null for a root with no children, or with no command line to show', () => {
+    expect(nameFor(99, processes)).toBeNull();
+    expect(nameFor(10, [proc(11, 10, '  ')])).toBeNull();
+    expect(nameFor(10, [])).toBeNull();
+    expect(deepestCommand([])).toBeNull();
+  });
+
+  it('cuts a very long command line', () => {
+    expect(nameFor(10, [proc(11, 10, 'x'.repeat(1000))])).toHaveLength(200);
+  });
+
+  it('names the chain, not a deeper subtree that only looks like part of it', () => {
+    // The foreign subtree is deeper than the chain (50 -> 51 -> 52 against
+    // 11 -> 12), so a walk that trusted the parent pid would name 52.
+    const listing = [
+      proc(10, 1, 'root', startedAt(0)),
+      proc(11, 10, 'a', startedAt(1)),
+      proc(12, 11, 'chain leaf', startedAt(2)),
+      proc(50, 11, 'foreign root', startedAt(-5)),
+      proc(51, 50, 'foreign child', startedAt(-4)),
+      proc(52, 51, 'foreign leaf', startedAt(-3)),
+    ];
+
+    expect(nameFor(10, listing, BY_START_TIME)).toBe('chain leaf');
+    expect(nameFor(10, listing, BY_PARENT_PID)).toBe('foreign leaf');
+  });
+});
+
+describe('the scripts folder', () => {
+  it('has no file that names the Windows tree-kill tool, which walks the tree by parent pid alone', () => {
+    // Built from pieces so this file does not name it either.
+    const tool = ['task', 'kill'].join('');
+    const scripts = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '..',
+    );
+
+    const naming = readdirSync(scripts, {
+      recursive: true,
+      withFileTypes: true,
+    })
+      .filter((entry) => entry.isFile())
+      .map((entry) => path.join(entry.parentPath, entry.name))
+      .filter((file) =>
+        readFileSync(file).toString('latin1').toLowerCase().includes(tool),
+      )
+      .map((file) => path.relative(scripts, file));
+
+    expect(naming).toEqual([]);
   });
 });
