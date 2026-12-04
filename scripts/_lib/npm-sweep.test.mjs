@@ -258,6 +258,11 @@ describe('sweepInstall', () => {
     holdFiles([held]);
 
     expect(() => sweepInstall(root, STAMP)).toThrow(/\.npm-ci-moved is a link/);
+    // The error names the way out: unlink it (never `rm -r`, which would
+    // follow the link), then run the sync again.
+    expect(() => sweepInstall(root, STAMP)).toThrow(
+      /`unlink \.npm-ci-moved` in Git Bash, never `rm -r`.*`node scripts\/sync-deps\.mjs`/s,
+    );
 
     expect(readFileSync(keep, 'utf8')).toBe('victim data');
     expect(actualFs.readdirSync(victim)).toEqual(['sub']);
@@ -275,6 +280,9 @@ describe('sweepInstall', () => {
     const stray = put(root, MOVED_DIR, 'not a folder');
 
     expect(() => sweepInstall(root, STAMP)).toThrow(/is not a folder/);
+    expect(() => sweepInstall(root, STAMP)).toThrow(
+      /delete it.*`node scripts\/sync-deps\.mjs`/is,
+    );
 
     expect(existsSync(plain)).toBe(true);
     expect(readFileSync(stray, 'utf8')).toBe('not a folder');
@@ -291,6 +299,10 @@ describe('sweepInstall', () => {
     });
 
     expect(() => sweepInstall(root, STAMP)).toThrow(/EPERM/);
+    // Nothing says to delete what could not even be looked at.
+    expect(() => sweepInstall(root, STAMP)).toThrow(
+      /find out why.*`node scripts\/sync-deps\.mjs`/is,
+    );
 
     expect(existsSync(plain)).toBe(true);
     expect(vi.mocked(unlinkSync)).not.toHaveBeenCalled();
@@ -382,7 +394,7 @@ describe('removeOldMoved', () => {
     expect(existsSync(path.join(root, MOVED_DIR))).toBe(false);
   });
 
-  it('reports the whole folder as kept, and does not throw, when it cannot be listed', () => {
+  it('reports a .npm-ci-moved it cannot list as unreadable, naming the code, not as a held entry, and does not throw', () => {
     const root = makeRoot();
     const base = path.join(root, MOVED_DIR);
     put(root, `${MOVED_DIR}/2026-12-01T10-00-00.000Z/a.node`);
@@ -391,10 +403,11 @@ describe('removeOldMoved', () => {
       return actualFs.readdirSync(dir, ...rest);
     });
 
+    // Nothing is "kept": no folder in it was tried and found held.
     expect(removeOldMoved(root)).toEqual({
       removed: 0,
-      kept: [MOVED_DIR],
-      refused: null,
+      kept: [],
+      refused: `${base} cannot be read (EPERM)`,
     });
     expect(vi.mocked(rmSync)).not.toHaveBeenCalled();
   });

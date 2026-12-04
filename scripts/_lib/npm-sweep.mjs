@@ -72,11 +72,17 @@ function clearFile(file, ctx) {
   ctx.result.movedTo = ctx.target;
 }
 
+/** What to do once `<root>/.npm-ci-moved` is dealt with. */
+const RERUN = 'then run `node scripts/sync-deps.mjs` again.';
+
 /**
  * Why `<root>/.npm-ci-moved` may not be used, or null when it may: it is a
  * link (a junction someone pointed at another folder would have the sweep
  * move files into it, and the cleanup delete what is in it) or something
  * other than a folder. Not existing is fine: the first move creates it.
+ * `remedy` is what the person reading the error does about it.
+ *
+ * @returns {{ reason: string, remedy: string } | null}
  */
 function movedDirProblem(root) {
   const base = path.join(root, MOVED_DIR);
@@ -85,10 +91,25 @@ function movedDirProblem(root) {
     info = lstatSync(base);
   } catch (err) {
     const code = codeOf(err);
-    return code === 'ENOENT' ? null : `${base} cannot be inspected (${code})`;
+    if (code === 'ENOENT') return null;
+    return {
+      reason: `${base} cannot be inspected (${code})`,
+      remedy: `Find out why, ${RERUN}`,
+    };
   }
-  if (info.isSymbolicLink()) return `${base} is a link`;
-  if (!info.isDirectory()) return `${base} is not a folder`;
+  if (info.isSymbolicLink()) {
+    return {
+      reason: `${base} is a link`,
+      // Never `rm -r`: it would follow the link and delete what it points at.
+      remedy: `Remove the link (\`unlink ${MOVED_DIR}\` in Git Bash, never \`rm -r\`), ${RERUN}`,
+    };
+  }
+  if (!info.isDirectory()) {
+    return {
+      reason: `${base} is not a folder`,
+      remedy: `Delete it, ${RERUN}`,
+    };
+  }
   return null;
 }
 
@@ -135,8 +156,9 @@ function clearEntries(dir, ctx) {
  *
  * Throws when node_modules is a link, before touching anything: the shared
  * install a worktree's junction points at is never swept through it. Throws
- * the same way when `.npm-ci-moved` is a link or not a folder: files are never
- * moved through it.
+ * the same way when `.npm-ci-moved` is a link or not a folder (or cannot be
+ * inspected): files are never moved through it. That error ends with what to
+ * do about it, then to run the sync again.
  *
  * @param {string} root
  * @param {string} stamp a folder name for this sync's moved files
@@ -163,7 +185,9 @@ export function sweepInstall(root, stamp) {
   }
   const problem = movedDirProblem(root);
   if (problem !== null) {
-    throw new Error(`${problem}: not moving files into it`);
+    throw new Error(
+      `${problem.reason}: not moving files into it. ${problem.remedy}`,
+    );
   }
   clearEntries(modules, {
     modules,
@@ -177,25 +201,33 @@ export function sweepInstall(root, stamp) {
  * Remove the folders earlier syncs left under `<root>/.npm-ci-moved`, skipping
  * any that are still held (a file in it that a process has open): that folder
  * is named in `kept` and the next sync tries again. Touches nothing, and says
- * why in `refused`, when `.npm-ci-moved` is a link or not a folder: what it
- * points at is not this sync's to delete. Never throws: this is housekeeping,
- * and a failure here must not stop the install.
+ * why in `refused`, when `.npm-ci-moved` is a link or not a folder (what it
+ * points at is not this sync's to delete), or cannot be inspected or read (the
+ * code is in the reason): no folder in it was tried then, so `kept` is empty.
+ * Never throws: this is housekeeping, and a failure here must not stop the
+ * install.
  *
  * @param {string} root
  * @returns {{ removed: number, kept: string[], refused: string | null }}
  */
 export function removeOldMoved(root) {
   const base = path.join(root, MOVED_DIR);
-  const refused = movedDirProblem(root);
-  if (refused !== null) return { removed: 0, kept: [], refused };
+  const problem = movedDirProblem(root);
+  if (problem !== null) {
+    return { removed: 0, kept: [], refused: problem.reason };
+  }
   let entries;
   try {
     entries = readdirSync(base, { withFileTypes: true });
   } catch (err) {
+    const code = codeOf(err);
     // No sync has moved anything yet.
-    if (codeOf(err) === 'ENOENT')
-      return { removed: 0, kept: [], refused: null };
-    return { removed: 0, kept: [MOVED_DIR], refused: null };
+    if (code === 'ENOENT') return { removed: 0, kept: [], refused: null };
+    return {
+      removed: 0,
+      kept: [],
+      refused: `${base} cannot be read (${code})`,
+    };
   }
   let removed = 0;
   const kept = [];

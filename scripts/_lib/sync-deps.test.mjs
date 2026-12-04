@@ -230,7 +230,13 @@ const FAKE_NPM_SOURCE = [
   "  const code = config.code || 'EPERM';",
   "  const syscall = code === 'ENOTEMPTY' ? 'rmdir' : 'unlink';",
   "  const reason = code === 'ENOTEMPTY' ? 'directory not empty' : 'operation not permitted';",
-  "  process.stderr.write(['npm error code ' + code, 'npm error syscall ' + syscall, 'npm error path ' + named, 'npm error ' + code + ': ' + reason + ', ' + syscall + ' ' + named, ''].join('\\n'));",
+  '  // As npm 11 does (lib/utils/display.js): with color on, every word of the',
+  '  // failure line is wrapped in its own escape codes. A `--color=false` on the',
+  '  // command line beats `npm_config_color=always` in the environment.',
+  "  const colored = process.env.npm_config_color === 'always' && !process.argv.includes('--color=false');",
+  "  const paint = (word, open, close) => (colored ? '\\u001b[' + open + 'm' + word + '\\u001b[' + close + 'm' : word);",
+  "  const failureLine = [paint('npm', 1, 22), paint('error', 31, 39), paint('code', 94, 39), code].join(' ');",
+  "  process.stderr.write([failureLine, 'npm error syscall ' + syscall, 'npm error path ' + named, 'npm error ' + code + ': ' + reason + ', ' + syscall + ' ' + named, ''].join('\\n'));",
   '  process.exit(1);',
   '}',
   'rmSync(modules, { recursive: true, force: true });',
@@ -249,6 +255,7 @@ const FAKE_NPM_SOURCE = [
 //   unlink  [{ endsWith, code }]: unlinkSync of a path ending in `endsWith`
 //           (with `/` for the separator) throws `code`
 //   rm      the same for rmSync
+//   readdir the same for readdirSync
 const FS_FAULTS_SOURCE = [
   "import fs from 'node:fs';",
   "import { syncBuiltinESMExports } from 'node:module';",
@@ -266,6 +273,7 @@ const FS_FAULTS_SOURCE = [
   '  };',
   "  patch('unlinkSync', faults.unlink);",
   "  patch('rmSync', faults.rm);",
+  "  patch('readdirSync', faults.readdir);",
   '  syncBuiltinESMExports();',
   '}',
 ].join('\n');
@@ -349,13 +357,15 @@ const pathKey =
 /**
  * Start the fixture's script in `cwd`. Resolves (`done`) with the exit code and
  * what it printed; `output()` is what it has printed so far. Killed, and
- * rejected, after `timeoutMs`. `faults` ({ unlink, rm }, see FS_FAULTS_SOURCE)
- * makes the install step's `unlinkSync` and `rmSync` fail for the paths named.
+ * rejected, after `timeoutMs`. `faults` ({ unlink, rm, readdir }, see
+ * FS_FAULTS_SOURCE) makes the install step's `unlinkSync`, `rmSync` and
+ * `readdirSync` fail for the paths named. `env` is added to the script's
+ * environment, and so to the fake npm's.
  */
 function startSync(
   fx,
   args = [],
-  { cwd = fx.root, timeoutMs = RUN_TIMEOUT, faults = null } = {},
+  { cwd = fx.root, timeoutMs = RUN_TIMEOUT, faults = null, env = {} } = {},
 ) {
   const child = realSpawn(
     process.execPath,
@@ -368,6 +378,7 @@ function startSync(
         // What `npm run` exports into its children: the sync must not hand it
         // to npm ci.
         npm_config_allow_scripts: 'true',
+        ...env,
         ...(faults === null
           ? {}
           : {
@@ -466,6 +477,23 @@ const logged = (message) =>
     'm',
   );
 
+/**
+ * Fails unless the log says `failure` and then, before anything else, the
+ * install check's lines: at least one line of what is wrong, and its "Fix:"
+ * advice. Before the install the sync leaves "Fix:" out (it is doing it), so
+ * one anywhere ahead of the failure line is a failure too. Returns what the
+ * check logged after the failure line, for the case's own assertions.
+ */
+function expectCheckAfter(stdout, failure) {
+  const at = stdout.search(logged(failure));
+  expect(at).toBeGreaterThan(-1);
+  expect(stdout.slice(0, at)).not.toContain('Fix:');
+  const after = stdout.slice(at);
+  expect(after).toMatch(/^.* sync-deps: {3}(?!Fix:)\S/m);
+  expect(after).toMatch(/^.* sync-deps: {3}Fix: /m);
+  return after;
+}
+
 describe('when node_modules is in step with the lock', () => {
   it('logs "deps in sync" and exits 0 without taking the lock, even while another gate holds it', async () => {
     const fx = fixture({ lock: LOCK_A, installed: LOCK_A });
@@ -483,7 +511,7 @@ describe('when node_modules is in step with the lock', () => {
 });
 
 describe('when node_modules is stale', () => {
-  it('runs `npm ci --no-audit --no-fund --include=dev` once, in its own root, and logs how many packages changed', async () => {
+  it('runs `npm ci --no-audit --no-fund --include=dev --color=false` once, in its own root, and logs how many packages changed', async () => {
     const fx = fixture({ lock: LOCK_B, installed: LOCK_A });
 
     const { code, stdout } = await runSync(fx);
@@ -494,16 +522,21 @@ describe('when node_modules is stale', () => {
     expect(calls).toHaveLength(1);
     // --include=dev: the install is shared by every worktree's gate, which
     // needs vitest, eslint and tsc whatever NODE_ENV or `omit` the process
-    // that started the sync had set.
+    // that started the sync had set. --color=false: npm colors every word of
+    // its failure line when `color=always` is in an npmrc or the environment,
+    // and the scan for `npm error code EPERM` would miss it.
     expect(calls[0].args).toEqual([
       'ci',
       '--no-audit',
       '--no-fund',
       '--include=dev',
+      '--color=false',
     ]);
     expect(path.relative(calls[0].cwd, fx.root)).toBe('');
     // npm's own output is echoed into the log.
-    expect(stdout).toContain('fake npm ci --no-audit --no-fund --include=dev');
+    expect(stdout).toContain(
+      'fake npm ci --no-audit --no-fund --include=dev --color=false',
+    );
     // The check's lines say what was stale; its "Fix:" advice (run npm ci by
     // hand) would only confuse a log that shows the sync doing just that.
     expect(stdout).toContain(
@@ -650,6 +683,28 @@ describe('when node_modules is stale', () => {
     expect(stdout).toMatch(logged('synced'));
   });
 
+  it('says plainly, with the code, that it cannot read .npm-ci-moved, and does not call it a held folder, then installs', async () => {
+    const fx = fixture({ lock: LOCK_B, installed: LOCK_A });
+    const old = put(fx.root, '.npm-ci-moved/2026-11-30T10-00-00.000Z/a.node');
+
+    const { code, stdout } = await runSync(fx, [], {
+      faults: { readdir: [{ endsWith: '.npm-ci-moved', code: 'EACCES' }] },
+    });
+
+    expect(code).toBe(0);
+    expect(stdout).toMatch(
+      logged(
+        'left \\.npm-ci-moved alone: .*\\.npm-ci-moved cannot be read \\(EACCES\\)',
+      ),
+    );
+    expect(stdout).not.toContain('still held');
+    expect(stdout).not.toContain('.npm-ci-moved/.npm-ci-moved');
+    // Nothing in it was touched.
+    expect(existsSync(old)).toBe(true);
+    expect(fx.calls()).toHaveLength(1);
+    expect(stdout).toMatch(logged('synced'));
+  });
+
   it('leaves a .npm-ci-moved that is a link alone, says so, and still installs', async () => {
     const fx = fixture({ lock: LOCK_B, installed: LOCK_A });
     const victim = makeTempDir('sync-deps-victim-');
@@ -717,6 +772,27 @@ describe('when npm ci fails on files that are held open', () => {
     expect(stdout).toContain(`npm error code ${name}`);
     expect(fx.calls()).toHaveLength(2);
     expect(stdout).toMatch(logged('swept node_modules'));
+  });
+
+  it("still sweeps and retries when npm_config_color=always is in the environment, which would color npm's failure line", async () => {
+    const fx = fixture({
+      lock: LOCK_B,
+      installed: LOCK_A,
+      fake: { held: [NATIVE] },
+    });
+    put(fx.root, `node_modules/${NATIVE}`);
+
+    const { code, stdout } = await runSync(fx, [], {
+      env: { npm_config_color: 'always' },
+    });
+
+    expect(code).toBe(0);
+    expect(fx.calls()).toHaveLength(2);
+    // `--color=false` made npm print the plain line the scan looks for.
+    expect(stdout).toContain('npm error code EPERM');
+    expect(stdout).not.toContain('\u001b[');
+    expect(stdout).toMatch(logged('swept node_modules'));
+    expect(stdout).toMatch(logged('synced'));
   });
 
   it('does not sweep, or retry, when npm only warns about EPERM and then fails for another reason', async () => {
@@ -885,6 +961,17 @@ describe('when npm ci fails on files that are held open', () => {
     expect(stdout).toMatch(
       logged('failed: .*\\.npm-ci-moved is a link: not moving files into it'),
     );
+    // The way out: remove the link without following it, then run it again.
+    expect(stdout).toContain('unlink .npm-ci-moved');
+    expect(stdout).toContain('never `rm -r`');
+    expect(stdout).toContain('node scripts/sync-deps.mjs');
+    // What is left of node_modules, and what to do about it, as for any other
+    // failure that leaves the install out of step: the sweep threw here.
+    const after = expectCheckAfter(
+      stdout,
+      'failed: .*\\.npm-ci-moved is a link',
+    );
+    expect(after).toContain('.package-lock.json is missing');
     expect(fx.calls()).toHaveLength(1);
     expect(readFileSync(held, 'utf8')).toBe('native bytes');
     expect(readFileSync(keep, 'utf8')).toBe('victim data');
@@ -911,6 +998,9 @@ describe('when npm ci fails on files that are held open', () => {
     expect(stdout).toMatch(
       logged('failed: the install step exited with code 1'),
     );
+    // What the check says of the install the failed attempts left, and its
+    // "Fix:" advice, come right after the failure line.
+    expectCheckAfter(stdout, 'failed: npm ci hit EPERM, EBUSY or ENOTEMPTY on');
     // Still out of step: the next run says so.
     expect(checkDepsSync(fx.root).level).toBe('fail');
     await expectLockFree(fx);
@@ -933,6 +1023,12 @@ describe('when the sync cannot finish', () => {
     expect(stdout).toMatch(logged('failed: npm ci exited with code 1'));
     expect(stdout).toMatch(
       logged('failed: the install step exited with code 1'),
+    );
+    // npm touched nothing, so the check names what is still stale, with its
+    // "Fix:" advice, right after the failure line.
+    const after = expectCheckAfter(stdout, 'failed: npm ci exited with code 1');
+    expect(after).toContain(
+      'x: installed 1.0.0, package-lock.json wants 2.0.0',
     );
     await expectLockFree(fx);
   });

@@ -35,18 +35,23 @@
  *    - checks again (another sync may have run while this one waited);
  *    - removes the `.npm-ci-moved/` folders earlier syncs left (not when
  *      `.npm-ci-moved` is a link: it is logged and left alone);
- *    - runs `npm ci --no-audit --no-fund --include=dev`, up to 3 attempts
- *      (`--include=dev` so that NODE_ENV=production or `omit=dev` in the
- *      environment cannot strip vitest, eslint and tsc from the install every
- *      worktree shares). A failure whose own failure line (`npm error code`)
- *      names EPERM, EBUSY or ENOTEMPTY (npm names only the first held file it
- *      hit, and others may be held too) is followed by a sweep of what is left
- *      of node_modules (npm-sweep.mjs): files that can be deleted are, and
- *      each that cannot is moved to `.npm-ci-moved/<timestamp>-<attempt>/`,
- *      which works on a held file. Any other failure stops at once;
+ *    - runs `npm ci --no-audit --no-fund --include=dev --color=false`, up to 3
+ *      attempts (`--include=dev` so that NODE_ENV=production or `omit=dev` in
+ *      the environment cannot strip vitest, eslint and tsc from the install
+ *      every worktree shares; `--color=false` so that `color=always` cannot
+ *      color the failure line the scan looks for). A failure whose own failure
+ *      line (`npm error code`) names EPERM, EBUSY or ENOTEMPTY (npm names only
+ *      the first held file it hit, and others may be held too) is followed by
+ *      a sweep of what is left of node_modules (npm-sweep.mjs): files that can
+ *      be deleted are, and each that cannot is moved to
+ *      `.npm-ci-moved/<timestamp>-<attempt>/`, which works on a held file. Any
+ *      other failure stops at once;
  *    - checks once more, and exits 0 when in step, 1 when not.
  * 5. Log `synced` with the number of packages that changed, or the failure
- *    and the check's lines, and exit with the install step's code.
+ *    and then the check's lines (its `Fix:` advice too), and exit with the
+ *    install step's code. Every failure of the install step does that: npm
+ *    failing for another reason, all attempts used up, a sweep that refuses
+ *    (a linked `.npm-ci-moved`), and an install still out of step after npm.
  *
  * Every line it writes is on stdout, timestamped and prefixed `sync-deps: `
  * the way the hook's own lines in .claude/main-ff.log are (`YYYY-MM-DD
@@ -74,7 +79,12 @@ const ROOT = path.resolve(path.dirname(SELF), '..');
 // --include=dev: the install is shared by every worktree's gate, which needs
 // the dev dependencies whatever NODE_ENV or `omit` the process that started
 // this sync had in its environment.
-const NPM_CI = 'npm ci --no-audit --no-fund --include=dev';
+// --color=false: with `color=always` in an npmrc or `npm_config_color=always`
+// in the environment (npmEnv passes it through), npm 11 wraps every word of its
+// failure line in escape codes (`ESC[1mnpmESC[22m ESC[31merrorESC[39m ...`),
+// and the scan for `npm error code EPERM` (sync-spawn.mjs) would miss it: no
+// sweep, no retry. A flag on the command line beats both.
+const NPM_CI = 'npm ci --no-audit --no-fund --include=dev --color=false';
 
 /** Attempts at `npm ci`, each after the first following a sweep. */
 const MAX_ATTEMPTS = 3;
@@ -101,8 +111,10 @@ function log(message) {
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 /**
- * The command line, as the mode to run, or null for anything the usage line
- * does not allow.
+ * The command line, as the mode to run, or null for arguments no mode takes:
+ * an unknown option, `--detach` without `--log` or the reverse, a `--log` with
+ * no file, or `--install` together with either. (`--install` alone is a mode
+ * though the usage line does not offer it.)
  *
  * @param {string[]} args
  * @returns {{ mode: 'sync' | 'install' } | { mode: 'detach', logFile: string } | null}
@@ -216,6 +228,22 @@ function logSweep({ deleted, moved, movedTo, stuck }) {
   for (const { file, code } of stuck) log(`  could not clear ${file}: ${code}`);
 }
 
+const errorMessage = (err) =>
+  err instanceof Error ? err.message : String(err);
+
+/**
+ * End the install step in failure: log `message`, then what the install check
+ * says is wrong with node_modules now, its `Fix:` advice included (that is
+ * what is left to do), and return the exit code, 1. Every failure after the
+ * first check ends here, so the log says what to do next whatever went wrong.
+ * `check` defaults to a fresh `checkDepsSync(root)`.
+ */
+function failInstall(root, message, check = checkDepsSync(root)) {
+  log(`failed: ${message}`);
+  logLines(check.lines);
+  return 1;
+}
+
 /** Step 4: the install, with the lock already held by the caller. */
 async function install(root) {
   const blocked = refusal(root);
@@ -250,32 +278,40 @@ async function install(root) {
     });
     if (code === 0) break;
     if (!held) {
-      log(
-        `failed: npm ci exited with code ${code}, and its failure line does not name EPERM, EBUSY or ENOTEMPTY, so it is not retried`,
+      return failInstall(
+        root,
+        `npm ci exited with code ${code}, and its failure line does not name EPERM, EBUSY or ENOTEMPTY, so it is not retried`,
       );
-      return 1;
     }
     if (attempt === MAX_ATTEMPTS) {
-      log(
-        `failed: npm ci hit EPERM, EBUSY or ENOTEMPTY on all ${MAX_ATTEMPTS} attempts`,
+      return failInstall(
+        root,
+        `npm ci hit EPERM, EBUSY or ENOTEMPTY on all ${MAX_ATTEMPTS} attempts`,
       );
-      return 1;
     }
     log(
       'npm ci hit EPERM, EBUSY or ENOTEMPTY: a file in node_modules is held open, or something writes into it',
     );
     // A folder of its own per sweep, so a file held again at the same path
     // after the retry is not renamed over the one the first sweep moved.
-    logSweep(sweepInstall(root, `${stamp}-${attempt}`));
+    let swept;
+    try {
+      swept = sweepInstall(root, `${stamp}-${attempt}`);
+    } catch (err) {
+      // A link where the sweep must not go (node_modules, .npm-ci-moved): it
+      // threw before it touched anything, with what to do about it.
+      return failInstall(root, errorMessage(err));
+    }
+    logSweep(swept);
   }
 
   const after = checkDepsSync(root);
   if (after.level !== 'ok') {
-    log(
-      'failed: npm ci finished, but node_modules is still out of step with package-lock.json:',
+    return failInstall(
+      root,
+      'npm ci finished, but node_modules is still out of step with package-lock.json:',
+      after,
     );
-    logLines(after.lines);
-    return 1;
   }
   const changed = countChanged(before, installedVersions(root));
   log(`synced, ${plural(changed, 'package')} changed`);
@@ -346,7 +382,7 @@ async function main(args) {
     }
     return await sync(ROOT);
   } catch (err) {
-    log(`failed: ${err instanceof Error ? err.message : String(err)}`);
+    log(`failed: ${errorMessage(err)}`);
     return 1;
   }
 }
