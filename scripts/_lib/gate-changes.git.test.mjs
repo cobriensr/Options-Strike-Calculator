@@ -211,6 +211,35 @@ describe('changedPaths', () => {
     });
   });
 
+  it('lists every path in full, from the top of the work tree, when run from a subdirectory', () => {
+    const repo = makeRepo({
+      'other/kept.txt': 'kept\n',
+      'sub/inside.txt': 'inside\n',
+    });
+    commitFile(repo, 'sibling/committed.txt', 'committed\n', 'a sibling file');
+    put(repo, 'staged-top.txt', 'staged\n');
+    git(repo, 'add', '--', 'staged-top.txt');
+    put(repo, 'other/kept.txt', 'edited\n');
+    put(repo, 'top-untracked.txt', 'untracked\n');
+    put(repo, 'sibling/untracked.txt', 'untracked\n');
+    put(repo, 'sub/untracked.txt', 'untracked\n');
+    const fromTop = changedPaths();
+
+    // `ls-files` lists below the directory it runs in, relative to it, unless
+    // it is told otherwise; the diffs list from the top either way.
+    process.chdir(path.join(repo, 'sub'));
+
+    expect(changedPaths()).toEqual(fromTop);
+    expect(fromTop.paths).toEqual([
+      'other/kept.txt',
+      'sibling/committed.txt',
+      'sibling/untracked.txt',
+      'staged-top.txt',
+      'sub/untracked.txt',
+      'top-untracked.txt',
+    ]);
+  });
+
   it('still works on a detached HEAD, with the same answer as the branch', () => {
     const repo = makeRepo({ 'base.txt': 'base\n' });
     commitFile(repo, 'unpushed.txt', 'unpushed\n', 'an unpushed commit');
@@ -240,9 +269,17 @@ describe('changedPaths when git cannot say', () => {
   });
 
   it('gives null outside a repository', () => {
-    process.chdir(makeTempDir('gate-changes-no-repo-'));
-
-    expect(changedPaths()).toBeNull();
+    const dir = makeTempDir('gate-changes-no-repo-');
+    process.chdir(dir);
+    // git must not find a repository above the temp folder. Put back only this
+    // var: unstubAllEnvs would also drop the file's GIT_CONFIG stubs.
+    const before = process.env.GIT_CEILING_DIRECTORIES;
+    vi.stubEnv('GIT_CEILING_DIRECTORIES', path.dirname(dir));
+    try {
+      expect(changedPaths()).toBeNull();
+    } finally {
+      vi.stubEnv('GIT_CEILING_DIRECTORIES', before);
+    }
   });
 
   it('gives null, not the paths found so far, when a listing after the merge-base fails', () => {

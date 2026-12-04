@@ -9,9 +9,10 @@
  * never node_modules: .githooks/pre-commit runs in worktrees with no
  * node_modules.
  *
- * Runs git in the current directory, which must be the top of the work tree,
- * as it is under `npm run review` and in a git hook: `ls-files` lists
- * relative to the directory it runs in.
+ * Runs git in the current directory, and gives the same paths from any
+ * directory of the work tree, each relative to its top. The diffs list from
+ * the top already; `ls-files` lists only below the directory it runs in, and
+ * relative to it, so it is given `--full-name` and the `:/` pathspec.
  */
 import { GitError, git } from './git-run.mjs';
 
@@ -63,7 +64,15 @@ export function changedPaths({ base = 'origin/main' } = {}) {
       ...listPaths([...diff, mergeBase, '--']),
       ...listPaths([...diff, 'HEAD', '--']),
       ...listPaths([...diff, '--cached']),
-      ...listPaths(['ls-files', '--others', '--exclude-standard', '-z']),
+      ...listPaths([
+        'ls-files',
+        '--others',
+        '--exclude-standard',
+        '-z',
+        '--full-name',
+        '--',
+        ':/',
+      ]),
     ]);
     return { paths: [...paths].sort(byText), mergeBase };
   } catch (err) {
