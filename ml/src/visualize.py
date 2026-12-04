@@ -10,6 +10,7 @@ Usage:
 Requires: pip install psycopg2-binary pandas matplotlib seaborn
 """
 
+import json
 import sys
 
 try:
@@ -30,6 +31,7 @@ from statsmodels.stats.proportion import proportion_confint
 
 from utils import (
     ML_ROOT,
+    OUTCOME_COLUMNS,
     POST_CUT_COLUMNS,
     RETIRED_COLUMNS,
     filter_by_completeness,
@@ -1821,8 +1823,45 @@ def plot_confidence_over_time(df: pd.DataFrame) -> None:
 # ── Plot 14: Feature Importance Comparison ──────────────────
 
 
+NO_MORNING_SAFE_RUN = "No morning-safe model run yet"
+
+
+def newest_morning_safe_experiment() -> dict | None:
+    """The phase 2 run with the latest `timestamp` among those saved with
+    `"morning_safe": true`, or None when there is none.
+
+    Runs saved before the 10:00 CT column guard carry no flag and are skipped,
+    so a model fitted on end-of-day columns never reaches the chart. The pick is
+    by timestamp alone: not by file name and not by feature count, which a
+    morning-safe run (fewer columns) would lose. A file that is not JSON, or a
+    flagged run with no readable timestamp, is skipped with a printed note.
+    """
+    runs: list[tuple[pd.Timestamp, dict]] = []
+    for path in (ML_ROOT / "experiments").glob("phase2_early_*.json"):
+        try:
+            run = json.loads(path.read_text())
+            if not isinstance(run, dict) or run.get("morning_safe") is not True:
+                continue
+            text = run.get("timestamp")
+            stamp = pd.Timestamp(text) if isinstance(text, str) else pd.NaT
+            if pd.isna(stamp):
+                raise ValueError(f"no usable timestamp: {text!r}")
+        except (OSError, ValueError) as exc:
+            print(f"  Skipping experiment {path.name}: {exc!r}")
+            continue
+        # Naive stamps are read as UTC, the zone save_experiment writes.
+        stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp
+        runs.append((stamp, run))
+    return max(runs, key=lambda r: r[0])[1] if runs else None
+
+
 def plot_feature_importance_comparison(df: pd.DataFrame) -> None:
-    """Side-by-side: EDA correlation vs XGBoost gain for top features."""
+    """Side-by-side: EDA correlation vs XGBoost gain for top features.
+
+    Both panels are morning-only: the left ranks no column from the post-cut,
+    retired or outcome sets, and the right shows the newest morning-safe run or
+    says there is none.
+    """
     from scipy import stats
 
     labeled = df[df["structure_correct"].notna()].copy()
@@ -1831,23 +1870,21 @@ def plot_feature_importance_comparison(df: pd.DataFrame) -> None:
 
     target = labeled["structure_correct"].astype(float)
     numeric_cols = labeled.select_dtypes(include=[np.number]).columns
-    exclude = {
-        "feature_completeness",
-        "day_range_pts",
-        "day_range_pct",
-        "settlement",
-        "day_open",
-        "day_high",
-        "day_low",
-        "close_vs_open",
-        "vix_close",
-        "vix1d_close",
-        "structure_correct",
-        "label_completeness",
-        "day_of_week",
-        "is_friday",
-        "is_event_day",
-    }
+    # Not features, beyond the three sets: bookkeeping columns, the day's open
+    # price and the calendar.
+    exclude = (
+        {
+            "feature_completeness",
+            "label_completeness",
+            "day_open",
+            "day_of_week",
+            "is_friday",
+            "is_event_day",
+        }
+        | POST_CUT_COLUMNS
+        | RETIRED_COLUMNS
+        | OUTCOME_COLUMNS
+    )
     feature_cols = [c for c in numeric_cols if c not in exclude]
 
     # EDA: point-biserial correlation
@@ -1894,62 +1931,56 @@ def plot_feature_importance_comparison(df: pd.DataFrame) -> None:
             color="#ccc",
         )
 
-    # Right: placeholder for XGBoost (read from latest experiment)
+    # Right: XGBoost gain of the newest morning-safe run, if there is one
     ax = axes[1]
-    exp_dir = ML_ROOT / "experiments"
-    exp_files = sorted(exp_dir.glob("phase2_early_*.json"), reverse=True)
+    run = newest_morning_safe_experiment()
+    xgb_top = run.get("feature_importance_top10") if run else None
+    if xgb_top:
+        xgb_features = [f[0] for f in xgb_top]
+        xgb_values = [f[1] for f in xgb_top]
+        xgb_max = max(xgb_values)
+        xgb_norm = [v / xgb_max for v in xgb_values]
 
-    if exp_files:
-        import json
+        y_pos2 = range(len(xgb_features))
+        bars2 = ax.barh(
+            y_pos2,
+            xgb_norm,
+            color=COLORS["orange"],
+            height=0.6,
+            edgecolor="#333",
+        )
+        ax.set_yticks(y_pos2)
+        ax.set_yticklabels(xgb_features, fontsize=9)
+        ax.invert_yaxis()
+        for bar, val in zip(bars2, xgb_values):
+            ax.text(
+                bar.get_width() + 0.01,
+                bar.get_y() + bar.get_height() / 2,
+                f"{val:.4f}",
+                va="center",
+                fontsize=8,
+                color="#ccc",
+            )
 
-        try:
-            # Pick the experiment with the most features, not just the latest —
-            # recent runs may be data-limited (e.g., CI with partial data)
-            best_exp = None
-            best_feature_count = 0
-            for ef in exp_files:
-                candidate = json.loads(ef.read_text())
-                fc = candidate.get("data", {}).get("feature_count", 0)
-                if fc > best_feature_count:
-                    best_feature_count = fc
-                    best_exp = candidate
-            exp = best_exp or json.loads(exp_files[0].read_text())
-            xgb_top = exp.get("feature_importance_top10", [])
-            if xgb_top:
-                xgb_features = [f[0] for f in xgb_top]
-                xgb_values = [f[1] for f in xgb_top]
-                xgb_max = max(xgb_values) if xgb_values else 1
-                xgb_norm = [v / xgb_max for v in xgb_values]
-
-                y_pos2 = range(len(xgb_features))
-                bars2 = ax.barh(
-                    y_pos2,
-                    xgb_norm,
-                    color=COLORS["orange"],
-                    height=0.6,
-                    edgecolor="#333",
-                )
-                ax.set_yticks(y_pos2)
-                ax.set_yticklabels(xgb_features, fontsize=9)
-                ax.invert_yaxis()
-                for bar, val in zip(bars2, xgb_values):
-                    ax.text(
-                        bar.get_width() + 0.01,
-                        bar.get_y() + bar.get_height() / 2,
-                        f"{val:.4f}",
-                        va="center",
-                        fontsize=8,
-                        color="#ccc",
-                    )
-
-                # Highlight features that appear in both
-                eda_set = set(eda_features)
-                for i, feat in enumerate(xgb_features):
-                    if feat in eda_set:
-                        bars2[i].set_edgecolor(COLORS["cyan"])
-                        bars2[i].set_linewidth(2)
-        except Exception:
-            pass
+        # Highlight features that appear in both
+        eda_set = set(eda_features)
+        for i, feat in enumerate(xgb_features):
+            if feat in eda_set:
+                bars2[i].set_edgecolor(COLORS["cyan"])
+                bars2[i].set_linewidth(2)
+    else:
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.text(
+            0.5,
+            0.5,
+            NO_MORNING_SAFE_RUN,
+            transform=ax.transAxes,
+            ha="center",
+            va="center",
+            fontsize=12,
+            color="#ccc",
+        )
 
     ax.set_xlabel("Normalized XGBoost Gain")
     ax.set_title("XGBoost: Feature Importance (Gain)")

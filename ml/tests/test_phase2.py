@@ -1153,6 +1153,43 @@ class TestSaveExperiment:
         assert dist["PUT CREDIT SPREAD"] == 4
         assert dist["IRON CONDOR"] == 2
 
+    @pytest.mark.parametrize("with_comparison", [True, False])
+    def test_save_experiment_marks_run_morning_safe(
+        self, tmp_path, monkeypatch, with_comparison
+    ):
+        """Every saved run says its features passed the 10:00 CT column guard.
+
+        The feature-importance chart picks only runs carrying this flag, so a
+        run saved without it would never reach the chart.
+        """
+        import phase2_early
+
+        monkeypatch.setattr(phase2_early, "ML_ROOT", tmp_path)
+
+        n = 10
+        feature_names = ["f1", "f2"]
+        df = pd.DataFrame(
+            np.random.default_rng(3).standard_normal((n, 2)),
+            columns=feature_names,
+        )
+        df.index = pd.date_range("2025-03-01", periods=n, freq="B", name="date")
+        y = pd.Series([0, 1, 2, 0, 1, 2, 0, 1, 2, 0])
+        importances = pd.Series([0.6, 0.4], index=feature_names)
+        metrics = {"accuracy": 0.5, "log_loss": 1.0, "per_class_f1": {}}
+
+        save_experiment(
+            metrics,
+            {"max_depth": 2},
+            importances,
+            df,
+            y,
+            feature_names,
+            all_model_metrics=_make_all_metrics() if with_comparison else None,
+        )
+
+        (path,) = (tmp_path / "experiments").glob("*.json")
+        assert json.loads(path.read_text())["morning_safe"] is True
+
 
 # ── walk_forward probability padding ─────────────────────────────
 

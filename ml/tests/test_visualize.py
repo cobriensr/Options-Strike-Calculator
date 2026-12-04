@@ -296,6 +296,12 @@ def saved(monkeypatch):
                 for ax in fig.axes
                 for tick in ax.get_xticklabels() + ax.get_yticklabels()
             ],
+            # Per axis, for the plots with one panel per source.
+            "yticklabels": [
+                [t.get_text() for t in ax.get_yticklabels()] for ax in fig.axes
+            ],
+            "texts": [[t.get_text() for t in ax.texts] for ax in fig.axes],
+            "bar_counts": [len(ax.patches) for ax in fig.axes],
         }
         original(fig, name)
 
@@ -429,6 +435,203 @@ class TestEndOfDayAndRetiredLabels:
         assert len(info["titles"]) == 2
         assert all("EOD" in title for title in info["titles"])
         assert all("end of day" in label for label in info["xlabels"])
+
+
+# ── Feature importance comparison ─────────────────────────────
+
+_ABSENT = object()
+_PLACEHOLDER = "No morning-safe model run yet"
+
+
+def _write_run(
+    root,
+    name: str,
+    timestamp: object,
+    features: list[str],
+    *,
+    morning_safe: object = True,
+    feature_count: int = 100,
+) -> None:
+    """Write one phase2_early experiment file under root/experiments."""
+    import json
+
+    exp_dir = root / "experiments"
+    exp_dir.mkdir(exist_ok=True)
+    run: dict[str, Any] = {
+        "phase": "phase2_early",
+        "timestamp": timestamp,
+        "data": {"feature_count": feature_count},
+        "feature_importance_top10": [
+            [feat, round(0.5 - 0.05 * i, 4)] for i, feat in enumerate(features)
+        ],
+    }
+    if morning_safe is not _ABSENT:
+        run["morning_safe"] = morning_safe
+    (exp_dir / name).write_text(json.dumps(run))
+
+
+def _make_importance_df(n: int = 20) -> pd.DataFrame:
+    """_make_viz_df plus one morning column and three leaky ones, each tracking
+    structure_correct closely enough to top the ranking if it were allowed in."""
+    df = _make_viz_df(n)
+    rng = np.random.default_rng(5)
+    signal = df["structure_correct"].astype(float).to_numpy()
+    df["vix"] = signal * 3 + rng.normal(0, 0.1, n)
+    df["gex_oi_slope"] = signal * 2 + rng.normal(0, 0.1, n)  # POST_CUT
+    df["iv_open"] = signal * 2 + rng.normal(0, 0.1, n)  # RETIRED
+    df["vix_close"] = signal * 2 + rng.normal(0, 0.1, n)  # OUTCOME
+    return df
+
+
+@pytest.fixture()
+def ml_root(tmp_path, monkeypatch):
+    """A scratch ML_ROOT, so no run is read from the real ml/experiments."""
+    import visualize
+
+    root = tmp_path / "ml"
+    root.mkdir()
+    monkeypatch.setattr(visualize, "ML_ROOT", root)
+    return root
+
+
+class TestFeatureImportanceComparison:
+    """The left panel ranks morning columns only. The right panel shows the
+    newest model run saved as morning-safe, or says there is none."""
+
+    @staticmethod
+    def _draw(saved) -> dict[str, Any]:
+        from visualize import plot_feature_importance_comparison
+
+        plot_feature_importance_comparison(_make_importance_df())
+        return saved["feature_importance_comparison.png"]
+
+    def test_left_panel_ranks_no_column_from_the_three_sets(self, saved, ml_root):
+        from utils import OUTCOME_COLUMNS, POST_CUT_COLUMNS, RETIRED_COLUMNS
+
+        left = self._draw(saved)["yticklabels"][0]
+
+        assert left[0] == "vix"
+        for leaky in ("gex_oi_slope", "iv_open", "vix_close"):
+            assert leaky not in left
+        barred = POST_CUT_COLUMNS | RETIRED_COLUMNS | OUTCOME_COLUMNS
+        assert not barred.intersection(left)
+
+    def test_right_panel_says_no_run_when_there_is_no_experiments_folder(
+        self, saved, ml_root
+    ):
+        info = self._draw(saved)
+
+        assert _PLACEHOLDER in info["texts"][1]
+        assert info["bar_counts"][1] == 0
+        assert info["bar_counts"][0] > 0
+
+    def test_right_panel_ignores_runs_that_are_not_marked_morning_safe(
+        self, saved, ml_root
+    ):
+        """Today's state: the newest run predates the flag."""
+        stamp = "2026-04-13T00:44:02+00:00"
+        _write_run(
+            ml_root, "phase2_early_a.json", stamp, ["num__x"], morning_safe=_ABSENT
+        )
+        _write_run(
+            ml_root, "phase2_early_b.json", stamp, ["num__y"], morning_safe=False
+        )
+        _write_run(
+            ml_root, "phase2_early_c.json", stamp, ["num__z"], morning_safe="true"
+        )
+
+        info = self._draw(saved)
+
+        assert _PLACEHOLDER in info["texts"][1]
+        assert info["bar_counts"][1] == 0
+        assert info["yticklabels"][1] == []
+
+    def test_right_panel_takes_the_newest_morning_safe_run(self, saved, ml_root):
+        # The older safe run has the most features and sorts last by file name:
+        # neither may decide the pick. The newest run overall is not safe.
+        _write_run(
+            ml_root,
+            "phase2_early_2026-12-09_v2.json",
+            "2026-12-05T15:00:00+00:00",
+            ["num__old_safe"],
+            feature_count=119,
+        )
+        _write_run(
+            ml_root,
+            "phase2_early_2026-12-01_v2.json",
+            "2026-12-08T15:00:00+00:00",
+            ["num__new_safe_a", "num__new_safe_b"],
+            feature_count=108,
+        )
+        _write_run(
+            ml_root,
+            "phase2_early_2026-12-05_v2.json",
+            "2026-12-10T15:00:00+00:00",
+            ["num__newer_but_leaky"],
+            morning_safe=False,
+            feature_count=120,
+        )
+
+        info = self._draw(saved)
+
+        assert info["yticklabels"][1] == ["num__new_safe_a", "num__new_safe_b"]
+        assert info["bar_counts"][1] == 2
+        assert _PLACEHOLDER not in info["texts"][1]
+
+    def test_newest_is_decided_by_the_instant_not_the_text_of_the_timestamp(
+        self, saved, ml_root
+    ):
+        # 22:00 at -05:00 is 03:00 UTC on the 6th: later than 01:00 UTC on the 6th
+        # although the text sorts earlier.
+        _write_run(
+            ml_root, "phase2_early_a.json", "2026-12-06T01:00:00+00:00", ["num__early"]
+        )
+        _write_run(
+            ml_root, "phase2_early_b.json", "2026-12-05T22:00:00-05:00", ["num__late"]
+        )
+
+        assert self._draw(saved)["yticklabels"][1] == ["num__late"]
+
+    def test_a_corrupt_experiment_file_is_skipped_not_fatal(
+        self, saved, ml_root, capsys
+    ):
+        _write_run(
+            ml_root, "phase2_early_good.json", "2026-12-05T15:00:00+00:00", ["num__ok"]
+        )
+        (ml_root / "experiments" / "phase2_early_bad.json").write_text("{not json")
+
+        info = self._draw(saved)
+
+        assert info["yticklabels"][1] == ["num__ok"]
+        assert "phase2_early_bad.json" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("stamp", ["not a time", "", None, 20261205])
+    def test_a_morning_safe_run_without_a_usable_timestamp_is_not_picked(
+        self, saved, ml_root, capsys, stamp
+    ):
+        _write_run(ml_root, "phase2_early_a.json", stamp, ["num__x"])
+
+        info = self._draw(saved)
+
+        assert _PLACEHOLDER in info["texts"][1]
+        assert "phase2_early_a.json" in capsys.readouterr().out
+
+    def test_a_timestamp_without_an_offset_is_read_as_utc(self, saved, ml_root):
+        # The naive 04:00 is 04:00 UTC, an hour after the aware 03:00 UTC.
+        _write_run(
+            ml_root, "phase2_early_a.json", "2026-12-06T03:00:00+00:00", ["num__aware"]
+        )
+        _write_run(
+            ml_root, "phase2_early_b.json", "2026-12-06T04:00:00", ["num__naive"]
+        )
+
+        assert self._draw(saved)["yticklabels"][1] == ["num__naive"]
+
+    def test_only_a_corrupt_file_leaves_the_placeholder(self, saved, ml_root):
+        (ml_root / "experiments").mkdir()
+        (ml_root / "experiments" / "phase2_early_bad.json").write_text("[1, 2")
+
+        assert _PLACEHOLDER in self._draw(saved)["texts"][1]
 
 
 # ── Data loading keeps only complete days ───────────────────────────

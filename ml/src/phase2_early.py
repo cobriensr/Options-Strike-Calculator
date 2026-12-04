@@ -683,6 +683,10 @@ def save_experiment(
         "model": "xgboost",
         "version": "v2",
         "timestamp": datetime.now(UTC).isoformat(),
+        # Every feature this model reads passed the 10:00 CT column guard
+        # (INPUT_COLUMNS, held by tests/test_feature_timing.py). Runs saved
+        # before the guard carry no flag, and visualize.py ignores them.
+        "morning_safe": True,
         "data": {
             "training_days": int(len(y)),
             "feature_count": len(feature_names),
