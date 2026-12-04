@@ -123,16 +123,18 @@ class FakeConn:
         self.closed = True
 
 
-def fires(*, separable: bool, n: int = 12) -> pd.DataFrame:
-    """`n` fires over the 5 days before AS_OF. Separable: high takeit_prob goes with
-    peak >= 20 and realized >= 0, so every AUC is 1.0. Otherwise every fire is a
-    loser on both targets, a single class that gives NaN AUCs."""
+def fires(*, separable: bool, n: int = 12, as_of: dt.date = AS_OF) -> pd.DataFrame:
+    """`n` fires over the 5 days before `as_of` (AS_OF unless a test runs the
+    monitor on today's date, whose 30-day window must still hold them).
+    Separable: high takeit_prob goes with peak >= 20 and realized >= 0, so every
+    AUC is 1.0. Otherwise every fire is a loser on both targets, a single class
+    that gives NaN AUCs."""
     prob = np.tile([0.1, 0.9], n // 2)
     win = prob > 0.5 if separable else np.zeros(n, dtype=bool)
     return pd.DataFrame(
         {
             "date": [
-                pd.Timestamp(AS_OF) - pd.Timedelta(days=1 + i % 5) for i in range(n)
+                pd.Timestamp(as_of) - pd.Timedelta(days=1 + i % 5) for i in range(n)
             ],
             "underlying_symbol": ["SPY"] * n,
             "option_type": ["C"] * n,
@@ -729,8 +731,15 @@ def test_main_writes_to_the_dirs_it_is_given_and_closes_the_connection(
 
 
 def test_main_defaults_to_today_and_the_module_dirs(tmp_path, monkeypatch):
+    # The fires sit just before today, not before AS_OF: a run on today's date
+    # reads the last 30 days, and AS_OF falls out of that window once it is
+    # more than 30 days old.
+    today = dt.date.today()
     conn = FakeConn(
-        {"lottery": fires(separable=True), "silent_boom": fires(separable=True)}
+        {
+            "lottery": fires(separable=True, as_of=today),
+            "silent_boom": fires(separable=True, as_of=today),
+        }
     )
     _fake_utils(monkeypatch, conn)
     monkeypatch.setattr(takeit_drift_monitor, "DOCS_TMP", tmp_path / "docs")
