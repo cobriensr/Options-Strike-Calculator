@@ -500,11 +500,11 @@ function readConfig(env) {
 export async function runDeployGate(env) {
   try {
     const config = readConfig(env);
-    // ci.yml runs this job for every non-PR run on main, a manual dispatch
-    // included, because a skipped job still leaves a "Deploy Gate" check run,
-    // GitHub counts a skipped required check as passing, and Vercel's reading
-    // of one is undocumented. So the gate fails there: a failing check can
-    // only hold a build, never release one.
+    // ci.yml runs this job on every run that is not a pull request, a manual
+    // dispatch on any branch included, because a skipped job still leaves a
+    // "Deploy Gate" check run, GitHub counts a skipped required check as
+    // passing, and Vercel's reading of one is undocumented. So the gate fails
+    // there: a failing check can only hold a build, never release one.
     if (config.event !== 'push') {
       throw new GateFailure(
         `this is a ${config.event} run; only a push run's Deploy Gate can release a deployment (push again, or use Force Promote)`,

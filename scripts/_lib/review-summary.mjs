@@ -74,8 +74,9 @@ const TSC_ERROR = /\berror TS\d+:/;
 // parsing error has no rule.
 const ESLINT_ISSUE = /^ *(\d+):\d+ {2,}(error|warning)\b(.*)$/;
 const ESLINT_SUMMARY = /^✖ \d+ problems? \((\d+) errors?, \d+ warnings?\)/;
-// prettier --write: `<file> 12ms (unchanged)` per file, `[error] ...` on failure.
-const PRETTIER_TIMING = /^\S+ \d+(?:\.\d+)?ms(?: \([a-z]+\))?$/;
+// prettier --write: `<file> 12ms (unchanged)` per file, and `... (unchanged)
+// (cached)` for a file its --cache skipped; `[error] ...` on failure.
+const PRETTIER_TIMING = /^\S+ \d+(?:\.\d+)?ms(?: \([a-z]+\))*$/;
 const PRETTIER_DIAGNOSTIC = /^\[(?:error|warn)\] /;
 const VITE_BANNER = /^vite v\S+ building\b/;
 const VITE_FAILED = /^(?:error during build:|✗ Build failed\b)/;

@@ -4,7 +4,8 @@
  * Tests for scripts/_lib/review-summary.mjs and its CLI,
  * scripts/review-summary.mjs. The fixtures in review-summary-fixtures/ are
  * trimmed copies of real `npm run review` logs (pass.txt, fail-tsc.txt,
- * fail-vitest*.txt) and real tool output spliced into a log of the same
+ * fail-vitest*.txt), pass-cached.txt (pass.txt with the Prettier lines a warm
+ * `--cache` run prints) and real tool output spliced into a log of the same
  * shape (fail-eslint, fail-prettier, fail-vite, fail-build-output,
  * fail-coverage-floor); fail-coverage-threshold.txt and fail-seal.txt use
  * the message text from vitest's coverage provider and from
@@ -156,6 +157,51 @@ describe('a passing run (real log)', () => {
     expect(output).not.toContain('"level"');
     expect(output).not.toContain('RateLimitError');
     expect(output).not.toContain('DB down');
+  });
+});
+
+describe('a passing run on a warm Prettier cache', () => {
+  // `prettier --write --cache` prints `<file> 0ms (unchanged) (cached)` for a
+  // file it skipped (prettier's legacy-cli.mjs, the `isCacheExists` branch):
+  // two parenthesised words after the time, where a cold run prints one.
+  // pass-cached.txt is pass.txt with every Prettier line in that form.
+  const log = fixture('pass-cached.txt');
+
+  it('reads the same as the cold run: every stage pass and the run ok', () => {
+    // Guard the fixture itself: it must keep the form this test is about.
+    const prettier = log
+      .split('\n')
+      .map((l) => stripVTControlCharacters(l))
+      .filter((l) => / \d+ms \(unchanged\)/.test(l));
+    expect(prettier.length).toBeGreaterThan(10);
+    expect(prettier.every((l) => l.endsWith(' 0ms (unchanged) (cached)'))).toBe(
+      true,
+    );
+
+    expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+    expect(summarizeReviewLog(log)).toEqual(
+      summarizeReviewLog(fixture('pass.txt')),
+    );
+  });
+
+  // A log cut right after one Prettier line: the stage is where it ends only
+  // when that line starts the Prettier zone. A line the scanner does not take
+  // for Prettier's leaves the log ending in type-check instead.
+  it.each([
+    ['a rewritten file', 'src/a.ts 14ms'],
+    ['a fractional time', 'src/a.ts 0.5ms'],
+    ['an unchanged file', 'src/a.ts 3ms (unchanged)'],
+    [
+      'an unchanged file the cache skipped',
+      'src/a.ts 0ms (unchanged) (cached)',
+    ],
+  ])('starts the Prettier stage on a line for %s', (_what, line) => {
+    const cut = afterTypeCheck(line);
+
+    expect(statusesOf(cut)).toEqual(expectedStatuses(2, true));
+    expect(detailOf(cut, 'prettier')).toEqual([
+      'no result: the log ends in this stage',
+    ]);
   });
 });
 
