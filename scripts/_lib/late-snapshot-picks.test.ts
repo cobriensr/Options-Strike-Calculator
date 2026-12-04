@@ -3164,6 +3164,14 @@ describe('parseArgs --by-hand', () => {
     expect(USAGE).toContain('--by-hand <D[,D...]>');
     expect(USAGE).toMatch(/more than one --by-hand date/);
   });
+
+  it('is in the usage that no pick on a date with no row at all is not completeness 0', () => {
+    expect(USAGE).toContain('with feature_completeness 0.');
+    expect(USAGE).toContain(
+      'A date with no market_snapshots row at all (only --by-hand reaches one) is scored',
+    );
+    expect(USAGE).toContain('on its other groups instead');
+  });
 });
 
 describe('a by-hand date in the planner', () => {
@@ -3338,9 +3346,12 @@ describe('a by-hand date in the planner', () => {
   });
 });
 
-/** The line a refusal ends with, for the plan whose dates an apply already did. */
+/**
+ * The line a refusal ends with. It reads right on a dry run too, where there is
+ * no plan yet, and for the plan whose dates an apply already did.
+ */
 const REPLAY_HINT =
-  'If an earlier apply of this plan already repaired these dates, dry-run --by-hand again with the remaining dates.';
+  'If an earlier apply already repaired some of these dates, dry-run --by-hand again with the remaining dates.';
 
 describe('requireByHandDates', () => {
   const nine45 = snapshot(1, '9:45 AM CT', { vix: '17.00', vix1d: '15.00' });
@@ -3502,7 +3513,7 @@ describe('the report of a by-hand plan', () => {
     );
     // No row: the cron leaves the snapshot keys out and scores the other groups.
     expect(lineOf(text, '2026-01-05')).toBe(
-      '2026-01-05: check by hand (no trusted snapshot of the date holds the stored values), forced by --by-hand -> no pick (no market_snapshots row: the snapshot features stay NULL and the cron computes feature_completeness from the other groups)',
+      '2026-01-05: check by hand (no trusted snapshot of the date holds the stored values), forced by --by-hand -> no pick (no market_snapshots row: the snapshot features stay NULL, except that spx_open may come back from outcomes, and the cron computes feature_completeness from the other groups)',
     );
     expect(lineOf(text, '2026-01-05')).not.toContain('leaves training');
   });
@@ -3582,6 +3593,25 @@ const takesNoRows =
        WHERE date = $1::date`,
       [date, completeness, open],
     );
+  };
+
+/**
+ * The cron’s rebuild of a date, chosen by the market_snapshots rows the date has
+ * when it runs, as the cron’s own code chooses: with rows and none trusted (every row
+ * a test seeds that way is after 10:00 CT, and the plan’s `newPick` null says
+ * the real rule agrees) it flags no pick and stores completeness 0; with no row
+ * it flags nothing and stores the other groups’ `share`, with the open from
+ * `outcomes` if there is one. The same split the cron makes on its own read.
+ */
+const rebuildByRows =
+  (share: string, outcomesOpen: string | null) =>
+  async (date: string): Promise<void> => {
+    const { rows } = await db.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM market_snapshots WHERE date = $1::date`,
+      [date],
+    );
+    if (rows[0]!.n > 0) await takesNoPick(date);
+    else await takesNoRows(share, outcomesOpen)(date);
   };
 
 const byHandDry = (...indexes: number[]): Promise<RunResult> =>
@@ -3685,25 +3715,28 @@ describe('the dry run of a by-hand date', () => {
   );
 
   const ZERO_ROW_TEXT =
-    'no pick (no market_snapshots row: the snapshot features stay NULL and the cron computes feature_completeness from the other groups)';
+    'no pick (no market_snapshots row: the snapshot features stay NULL, except that spx_open may come back from outcomes, and the cron computes feature_completeness from the other groups)';
+  const ROWS_TEXT =
+    'no pick (feature_completeness 0: the date leaves training)';
+  // The cron's rebuild is read off the rows each date was seeded with (see
+  // `rebuildByRows`), so a row below cannot be paired with the wrong stand-in.
+  // `share` is what the other groups would score; with rows it must not matter.
   it.each([
     [
       'no market_snapshots row, and no open from outcomes',
       [],
-      takesNoRows('0.08', null),
-      0,
-      ZERO_ROW_TEXT,
       '0.08',
       null,
+      ZERO_ROW_TEXT,
+      '0.08',
     ],
     [
       'no market_snapshots row, and the open back from outcomes',
       [],
-      takesNoRows('0.09', '5605.00'),
-      0,
-      ZERO_ROW_TEXT,
       '0.09',
       '5605.00',
+      ZERO_ROW_TEXT,
+      '0.09',
     ],
     [
       'a 10:05 row only, which no pick can come from',
@@ -3714,17 +3747,17 @@ describe('the dry run of a by-hand date', () => {
           values: { ...JANUARY, vix: '99.00' },
         },
       ],
-      takesNoPick,
-      1,
-      'no pick (feature_completeness 0: the date leaves training)',
-      '0.00',
+      '0.07',
       null,
+      ROWS_TEXT,
+      '0.00',
     ],
   ])(
     'plans a date with %s as no pick, and the apply leaves the 23 columns NULL but a re-read open, with the completeness the cron computes',
-    async (_label, slots, standIn, rows, text, completeness, open) => {
+    async (_label, slots, share, outcomesOpen, text, completeness) => {
       await seedExtra(J, JANUARY, slots);
-      standIns.set(dateOf(J), standIn);
+      standIns.set(dateOf(J), rebuildByRows(share, outcomesOpen));
+      const open = slots.length === 0 ? outcomesOpen : null;
       const before = await images();
 
       expect((await dryRunOf(J)).plan.byHand.map((b) => b.date)).toEqual([
@@ -3739,7 +3772,7 @@ describe('the dry run of a by-hand date', () => {
           rowMd5: before[dateOf(J)],
           vvixDates: [],
           byHandReason: expect.stringMatching(/^no trusted snapshot/),
-          snapshotRows: rows,
+          snapshotRows: slots.length,
         },
       ]);
       const line = formatReport(dry)
@@ -3848,7 +3881,7 @@ describe('--by-hand refuses a date that is not check by hand', () => {
     expect(failure).toBeInstanceOf(Error);
     const message = (failure as Error).message;
     expect(message).toContain(`${dateOf(H)}: fine`);
-    // The date may be done by an earlier apply of this plan: say what to do.
+    // The date may be done by an earlier apply: say what to do.
     expect(message).toContain(REPLAY_HINT);
     expect(writes()).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();

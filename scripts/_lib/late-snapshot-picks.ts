@@ -38,8 +38,9 @@
  * training; a forced date with no row at all stores its other groups' share,
  * which `DatePlan.snapshotRows` tells apart), the 23 columns the apply blanks
  * (`BLANK_COLUMNS`), the md5 of the stored row, and the up-to-20 later dates
- * whose `vvix_percentile` the apply recomputes. A full rebuild recomputes every column of the date, so the plan
- * cannot say what the row will hold; the apply prints what moved.
+ * whose `vvix_percentile` the apply recomputes. A full rebuild recomputes every
+ * column of the date, so the plan cannot say what the row will hold; the apply
+ * prints what moved.
  *
  * The apply, one date at a time, oldest first, the way
  * docs/superpowers/specs/2026-11-22-feature-snapshot-trust-design.md (repair
@@ -479,7 +480,7 @@ export function requireByHandDates(
   }
   if (problems.length === 0) return;
   throw new Error(
-    `--by-hand takes only dates the dry run lists "check by hand", and these are not. Nothing was planned or written.\n  ${problems.join('\n  ')}\nIf an earlier apply of this plan already repaired these dates, dry-run --by-hand again with the remaining dates.`,
+    `--by-hand takes only dates the dry run lists "check by hand", and these are not. Nothing was planned or written.\n  ${problems.join('\n  ')}\nIf an earlier apply already repaired some of these dates, dry-run --by-hand again with the remaining dates.`,
   );
 }
 
@@ -620,6 +621,8 @@ export const USAGE = `Usage: npx tsx scripts/repair-late-snapshot-picks.ts [--da
 Re-picks the dates whose 10:00 CT features came from a market_snapshots slot after
 10:00 CT. The build now takes the nearest trusted slot at or before 10:00 CT
 (within the hour), or none, which leaves the date with feature_completeness 0.
+A date with no market_snapshots row at all (only --by-hand reaches one) is scored
+on its other groups instead, so its completeness is that share, not 0.
 
 The dry run is the default, with no scope meaning every date: it reads the
 database DATABASE_URL points at (production, in .env.local), writes nothing to
@@ -818,7 +821,7 @@ export interface ReportInput {
 function pickText(d: DatePlan): string {
   if (d.newPick != null) return refText(d.newPick);
   return d.snapshotRows === 0
-    ? 'no pick (no market_snapshots row: the snapshot features stay NULL and the cron computes feature_completeness from the other groups)'
+    ? 'no pick (no market_snapshots row: the snapshot features stay NULL, except that spx_open may come back from outcomes, and the cron computes feature_completeness from the other groups)'
     : 'no pick (feature_completeness 0: the date leaves training)';
 }
 

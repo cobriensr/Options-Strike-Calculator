@@ -551,6 +551,8 @@
 - [ ] **Step 5: Commit** in two commits: the pick (2 files), then the repair (4 files). Push after the close.
 - [ ] **Step 6: Production run (main session):** dry run, hand-check one date, the owner's OK, one date, then the rest, then a re-run showing 0.
 
+**As built (2026-12-03).** The production run applied 7 dates. The dates it listed "check by hand" stayed unwritten; `--by-hand <dates>` (16ae0b530) is the owner's way to repair the ones checked by hand: each named date must still be "check by hand", and the apply blanks and rebuilds it like an affected date. Run one date first, then the list with `--all`.
+
 ### Task 15: Re-run the models and replace the leaky outputs (added 2026-12-02, owner: "lets make sure we cover that step")
 
 Tasks 9–13 switch the models' code. Without this task, the outputs the old, leaky columns produced stay in place and still look current. Those outputs are:
