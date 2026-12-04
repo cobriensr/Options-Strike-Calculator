@@ -10,8 +10,10 @@
  * code under test sees as a network error and reports by name.
  */
 
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  GATE_JOB,
   LOOKBACK_MS,
   POLL_MS,
   WAIT_CAP_MS,
@@ -32,7 +34,12 @@ const SINCE = '2026-12-03T18:00:00Z';
 
 const RUN_PATH = `/repos/${REPO}/actions/runs/${OWN_ID}`;
 const LIST_PATH = `/repos/${REPO}/actions/workflows/${WORKFLOW_ID}/runs?branch=main&created=>=${SINCE}&per_page=100`;
-const jobsPath = (id) => `/repos/${REPO}/actions/runs/${id}/jobs?filter=latest`;
+// filter=all: the jobs of every attempt, each with its run_attempt. `latest`
+// would drop a Deploy Gate that passed on attempt 1 once that run is re-run.
+const jobsPath = (id) =>
+  `/repos/${REPO}/actions/runs/${id}/jobs?filter=all&per_page=100`;
+
+const CI_YML = new URL('../../.github/workflows/ci.yml', import.meta.url);
 
 /** A 40-character sha whose first seven characters name the run. */
 const sha = (n) => `${String(n).padStart(7, '0')}${'c'.repeat(33)}`;
@@ -65,6 +72,7 @@ const baseEnv = (over = {}) => ({
   E2E_RESULT: 'success',
   E2E_FILTER: 'true',
   GITHUB_API_URL: API,
+  GITHUB_EVENT_NAME: 'push',
   GITHUB_REPOSITORY: REPO,
   GITHUB_RUN_ID: String(OWN_ID),
   GITHUB_RUN_ATTEMPT: '1',
@@ -76,6 +84,17 @@ const reply = (body, status = 200) => ({ status, body });
 const notJson = () => ({ status: 200, notJson: true });
 const crash = (message, cause) => ({
   crash: new TypeError(message, cause ? { cause: new Error(cause) } : {}),
+});
+// What AbortSignal.timeout() rejects with when it fires: a TimeoutError, or an
+// AbortError where the runtime reports the abort rather than its reason.
+const timeoutError = (name = 'TimeoutError') =>
+  new DOMException('The operation was aborted due to timeout', name);
+/** The request itself times out: fetch() rejects. */
+const timesOut = (name) => ({ crash: timeoutError(name) });
+/** The headers arrive, then the timeout fires while the body is read. */
+const timesOutReadingBody = (name) => ({
+  status: 200,
+  jsonCrash: timeoutError(name),
 });
 
 let fetchMock;
@@ -124,6 +143,7 @@ beforeEach(() => {
       ok: next.status >= 200 && next.status < 300,
       status: next.status,
       json: async () => {
+        if (next.jsonCrash) throw next.jsonCrash;
         if (next.notJson) throw new SyntaxError('Unexpected token <');
         return next.body;
       },
@@ -144,6 +164,51 @@ describe('thresholds', () => {
     expect(POLL_MS).toBe(30_000);
     expect(WAIT_CAP_MS).toBe(2_400_000);
     expect(LOOKBACK_MS).toBe(86_400_000);
+  });
+
+  it('gives every request a 30 s timeout', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    routeOwnRunAndList(reply(page([])));
+    expect(await runToEnd(baseEnv())).toBe(0);
+    expect(timeoutSpy).toHaveBeenCalledTimes(2);
+    expect(timeoutSpy).toHaveBeenCalledWith(30_000);
+  });
+});
+
+/**
+ * The `name:` of one job in ci.yml, read line by line (this module is
+ * builtin-only, so no YAML parser): the first `    name:` line after the
+ * job's `  <key>:` line and before the next job key.
+ */
+function ciJobName(jobKey) {
+  const lines = readFileSync(CI_YML, 'utf8').split(/\r?\n/);
+  const start = lines.indexOf(`  ${jobKey}:`);
+  if (start === -1) return undefined;
+  for (const line of lines.slice(start + 1)) {
+    if (/^ {2}\S/.test(line)) return undefined;
+    if (line.startsWith('    name:')) {
+      const value = line.slice('    name:'.length).trim();
+      const quote = value[0];
+      const quoted =
+        value.length > 1 &&
+        (quote === '"' || quote === "'") &&
+        value.endsWith(quote);
+      return quoted ? value.slice(1, -1) : value;
+    }
+  }
+  return undefined;
+}
+
+describe('the job name', () => {
+  it('is the name ci.yml gives the deploy-gate job, which the later-push check looks for', () => {
+    // Rename the job in ci.yml and decision A (a re-run must not release an
+    // older build over a newer one) would silently stop finding any gate.
+    expect(ciJobName('deploy-gate')).toBe(GATE_JOB);
+  });
+
+  it('finds a job name in the file at all', () => {
+    expect(ciJobName('audit')).toBe('Security Audit');
+    expect(ciJobName('no-such-job')).toBeUndefined();
   });
 });
 
@@ -287,6 +352,7 @@ describe('runDeployGate: input', () => {
     'E2E_RESULT',
     'E2E_FILTER',
     'GITHUB_API_URL',
+    'GITHUB_EVENT_NAME',
     'GITHUB_REPOSITORY',
     'GITHUB_RUN_ID',
     'GITHUB_RUN_ATTEMPT',
@@ -300,14 +366,16 @@ describe('runDeployGate: input', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it.each(['APP_RESULT', 'GITHUB_TOKEN', 'GITHUB_REPOSITORY'])(
-    'fails naming %s when it is empty',
-    async (name) => {
-      expect(await runToEnd(baseEnv({ [name]: '' }))).toBe(1);
-      expect(lastLine()).toContain(name);
-      expect(fetchMock).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    'APP_RESULT',
+    'GITHUB_TOKEN',
+    'GITHUB_REPOSITORY',
+    'GITHUB_EVENT_NAME',
+  ])('fails naming %s when it is empty', async (name) => {
+    expect(await runToEnd(baseEnv({ [name]: '' }))).toBe(1);
+    expect(lastLine()).toContain(name);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 
   it.each([
     ['GITHUB_RUN_ID', 'abc'],
@@ -328,6 +396,39 @@ describe('runDeployGate: input', () => {
     expect(code).toBe(1);
     expect(lastLine()).toContain('deploy-gate: fail: e2e job skipped');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('runDeployGate: only a push run releases a deployment', () => {
+  // A skipped required check counts as passing on GitHub, and Vercel's reading
+  // of one is undocumented, so a dispatch on a main SHA must fail, not skip.
+  it.each(['workflow_dispatch', 'pull_request', 'schedule'])(
+    'fails a %s run at once, with no API call',
+    async (event) => {
+      expect(await runToEnd(baseEnv({ GITHUB_EVENT_NAME: event }))).toBe(1);
+      expect(lastLine()).toBe(
+        `deploy-gate: fail: this is a ${event} run; only a push run's Deploy Gate can release a deployment (push again, or use Force Promote)`,
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('says so before it reads the verdict', async () => {
+    const code = await runToEnd(
+      baseEnv({
+        GITHUB_EVENT_NAME: 'workflow_dispatch',
+        APP_RESULT: 'failure',
+      }),
+    );
+    expect(code).toBe(1);
+    expect(lastLine()).toContain('this is a workflow_dispatch run');
+    expect(lastLine()).not.toContain('app job');
+  });
+
+  it('goes on to the verdict and the API for a push run', async () => {
+    routeOwnRunAndList(reply(page([])));
+    expect(await runToEnd(baseEnv({ GITHUB_EVENT_NAME: 'push' }))).toBe(0);
+    expect(calledPaths()).toEqual([RUN_PATH, LIST_PATH]);
   });
 });
 
@@ -524,6 +625,34 @@ describe('runDeployGate: GitHub API failures', () => {
     expect(lastLine()).toContain(`GET ${RUN_PATH}`);
   });
 
+  it.each([
+    ['the request', timesOut()],
+    ['reading the body', timesOutReadingBody()],
+    ['the request, as an AbortError', timesOut('AbortError')],
+    ['reading the body, as an AbortError', timesOutReadingBody('AbortError')],
+  ])(
+    'retries three times when the 30 s timeout fires during %s, and names it',
+    async (_label, failure) => {
+      route(RUN_PATH, failure);
+      const result = runDeployGate(baseEnv());
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await result).toBe(1);
+      expect(calledPaths()).toEqual([RUN_PATH, RUN_PATH, RUN_PATH]);
+      expect(lastLine()).toBe(
+        `deploy-gate: fail: GET ${RUN_PATH} timed out after 30 s, 3 tries`,
+      );
+    },
+  );
+
+  it('goes on when a timeout is followed by an answer', async () => {
+    route(RUN_PATH, timesOutReadingBody(), reply(ownRunBody()));
+    route(LIST_PATH, reply(page([])));
+    const result = runDeployGate(baseEnv());
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await result).toBe(0);
+    expect(calledPaths()).toEqual([RUN_PATH, RUN_PATH, LIST_PATH]);
+  });
+
   it('names a network error by its message', async () => {
     route(LIST_PATH, crash('socket hang up'));
     route(RUN_PATH, reply(ownRunBody()));
@@ -610,21 +739,117 @@ describe('runDeployGate: GitHub API failures', () => {
 
 describe('runDeployGate: a re-run', () => {
   const rerunEnv = () => baseEnv({ GITHUB_RUN_ATTEMPT: '2' });
-  const gateJobs = (conclusion) => ({
-    jobs: [
-      { name: 'App Quality Gate', conclusion: 'success' },
-      { name: 'Deploy Gate', conclusion },
-    ],
+  /** One page of a run's jobs, in the answer's shape. */
+  const jobsBody = (jobs, total = jobs.length) => ({
+    total_count: total,
+    jobs,
   });
+  const job = (name, conclusion, attempt = 1) => ({
+    name,
+    conclusion,
+    run_attempt: attempt,
+  });
+  const gateJobs = (conclusion) =>
+    jobsBody([
+      job('App Quality Gate', 'success'),
+      job('Deploy Gate', conclusion),
+    ]);
+  const laterPassedLine = (n) =>
+    `deploy-gate: fail: a later push (CI run #${n}, ${sha(n).slice(0, 7)}) already passed its Deploy Gate, so this older build must not go live over it; push a change Vercel builds, or use Force Promote`;
 
   it('fails when a later push already passed its Deploy Gate, naming it', async () => {
     routeOwnRunAndList(reply(page([ciRun(51), ciRun(49)])));
     route(jobsPath(9051), reply(gateJobs('success')));
     expect(await runToEnd(rerunEnv())).toBe(1);
-    expect(lastLine()).toBe(
-      `deploy-gate: fail: a later push (CI run #51, ${sha(51).slice(0, 7)}) already passed its Deploy Gate, so this older build must not go live over it; push a change Vercel builds, or use Force Promote`,
-    );
+    expect(lastLine()).toBe(laterPassedLine(51));
     expect(calledPaths()).toEqual([RUN_PATH, LIST_PATH, jobsPath(9051)]);
+  });
+
+  // filter=latest would show only attempt 2 here, and the gate that let run 51
+  // go live on attempt 1 would drop out.
+  it.each([
+    ['still running', null],
+    ['failed', 'failure'],
+  ])(
+    'fails when a later push passed on attempt 1 and its re-run is %s',
+    async (_label, latest) => {
+      routeOwnRunAndList(reply(page([ciRun(51)])));
+      route(
+        jobsPath(9051),
+        reply(
+          jobsBody([
+            job('App Quality Gate', 'success', 1),
+            job('Deploy Gate', 'success', 1),
+            job('App Quality Gate', 'success', 2),
+            job('Deploy Gate', latest, 2),
+          ]),
+        ),
+      );
+      expect(await runToEnd(rerunEnv())).toBe(1);
+      expect(lastLine()).toBe(laterPassedLine(51));
+    },
+  );
+
+  it('fails when a later push passed on its second attempt only', async () => {
+    routeOwnRunAndList(reply(page([ciRun(51)])));
+    route(
+      jobsPath(9051),
+      reply(
+        jobsBody([
+          job('Deploy Gate', 'failure', 1),
+          job('Deploy Gate', 'success', 2),
+        ]),
+      ),
+    );
+    expect(await runToEnd(rerunEnv())).toBe(1);
+    expect(lastLine()).toBe(laterPassedLine(51));
+  });
+
+  it('passes when no attempt of the later push passed its Deploy Gate', async () => {
+    routeOwnRunAndList(reply(page([ciRun(51)])));
+    route(
+      jobsPath(9051),
+      reply(
+        jobsBody([
+          job('Deploy Gate', 'failure', 1),
+          job('Deploy Gate', null, 2),
+        ]),
+      ),
+    );
+    expect(await runToEnd(rerunEnv())).toBe(0);
+  });
+
+  it('reads every page of the jobs list, so a Deploy Gate on page 2 counts', async () => {
+    const filler = Array.from({ length: 100 }, (_, i) =>
+      job(`filler ${i}`, 'success'),
+    );
+    routeOwnRunAndList(reply(page([ciRun(51)])));
+    route(jobsPath(9051), reply(jobsBody(filler, 101)));
+    route(
+      `${jobsPath(9051)}&page=2`,
+      reply(jobsBody([job('Deploy Gate', 'success')], 101)),
+    );
+    expect(await runToEnd(rerunEnv())).toBe(1);
+    expect(lastLine()).toBe(laterPassedLine(51));
+    expect(calledPaths()).toEqual([
+      RUN_PATH,
+      LIST_PATH,
+      jobsPath(9051),
+      `${jobsPath(9051)}&page=2`,
+    ]);
+  });
+
+  it('fails closed when the jobs list ends short of its total_count', async () => {
+    routeOwnRunAndList(reply(page([ciRun(51)])));
+    route(
+      jobsPath(9051),
+      reply(jobsBody([job('App Quality Gate', 'success')], 3)),
+    );
+    route(`${jobsPath(9051)}&page=2`, reply(jobsBody([], 3)));
+    expect(await runToEnd(rerunEnv())).toBe(1);
+    expect(lastLine()).toBe(
+      `deploy-gate: fail: unexpected GitHub API answer for ${jobsPath(9051)}&page=2`,
+    );
   });
 
   it.each([
@@ -632,7 +857,7 @@ describe('runDeployGate: a re-run', () => {
     ['its Deploy Gate has no conclusion', reply(gateJobs(null))],
     [
       'it has no Deploy Gate job yet',
-      reply({ jobs: [{ name: 'Detect Changes', conclusion: 'success' }] }),
+      reply(jobsBody([job('Detect Changes', 'success')])),
     ],
   ])('passes when the later run is not a pass: %s', async (_label, answer) => {
     routeOwnRunAndList(reply(page([ciRun(51)])));
@@ -710,9 +935,22 @@ describe('runDeployGate: a re-run', () => {
     expect(lastLine()).toContain(`GET ${jobsPath(9051)} answered HTTP 500`);
   });
 
-  it('fails on a jobs answer with no jobs array', async () => {
+  it.each([
+    ['no jobs array', { total_count: 0 }],
+    ['a jobs value that is not an array', { total_count: 1, jobs: {} }],
+    ['no total_count', { jobs: [] }],
+    ['a null body', null],
+    [
+      'a job with no name',
+      { total_count: 1, jobs: [{ conclusion: 'success' }] },
+    ],
+    [
+      'a job whose conclusion is a number',
+      { total_count: 1, jobs: [{ name: 'Deploy Gate', conclusion: 1 }] },
+    ],
+  ])('fails on a jobs answer with %s', async (_label, body) => {
     routeOwnRunAndList(reply(page([ciRun(51)])));
-    route(jobsPath(9051), reply({ total_count: 0 }));
+    route(jobsPath(9051), reply(body));
     expect(await runToEnd(rerunEnv())).toBe(1);
     expect(lastLine()).toBe(
       `deploy-gate: fail: unexpected GitHub API answer for ${jobsPath(9051)}`,

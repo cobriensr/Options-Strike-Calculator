@@ -362,11 +362,17 @@ jobs:
   # order. always(): it reports on every push, so a failed or skipped job
   # upstream fails the gate instead of leaving it missing. The Security Audit
   # is not in `needs`, by owner decision: an advisory must not hold a deploy.
+  # It runs for a manual dispatch on main too, and the script fails there. A
+  # skipped job would still leave a "Deploy Gate" check run, GitHub counts a
+  # skipped required check as passing, and Vercel's reading of one is
+  # undocumented, so a skip could release a held build; a failure can only
+  # hold one. scripts/_lib/deploy-gate.test.mjs reads this `name:` and fails
+  # if it stops matching the job name the script's re-run check looks for.
   # Expressions reach the script only through `env:`, never inside `run:`.
   deploy-gate:
     name: Deploy Gate
     needs: [changes, app, e2e]
-    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

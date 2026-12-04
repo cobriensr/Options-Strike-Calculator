@@ -10,7 +10,8 @@
  * predecessor still running after 40 min, and a missing input all fail it.
  *
  * A re-run (`GITHUB_RUN_ATTEMPT` above 1) also fails when a later push's Deploy
- * Gate already passed, so an older build is never promoted over a newer one.
+ * Gate already passed, on any attempt, so an older build is never promoted over
+ * a newer one. Only a push run can pass at all: any other event fails at once.
  *
  * Node builtins only (global `fetch` included): the job runs this without
  * `npm ci`.
@@ -31,11 +32,15 @@ const RETRY_MS = 5_000;
  * wait past its cap, and only the job's own timeout would end it.
  */
 const REQUEST_TIMEOUT_MS = 30_000;
-/** Runs per page of the list; GitHub's maximum. */
+/** Rows per page of a list answer; GitHub's maximum. */
 const PER_PAGE = 100;
 
-/** The job name the later-push check looks for; ci.yml's `name:` of the job. */
-const GATE_JOB = 'Deploy Gate';
+/**
+ * The job name the later-push check looks for. It must equal the `name:` of
+ * the deploy-gate job in ci.yml; a test reads that file and compares, so a
+ * rename there cannot silently turn the check off.
+ */
+export const GATE_JOB = 'Deploy Gate';
 
 /** A reason the gate fails; its message follows `deploy-gate: fail: `. */
 class GateFailure extends Error {
@@ -166,6 +171,7 @@ export function laterPassedGate(runs, own, jobsByRun) {
 /**
  * @typedef {{
  *   apiUrl: string,
+ *   event: string,
  *   repo: string,
  *   runId: number,
  *   attempt: number,
@@ -195,6 +201,17 @@ function describeError(err) {
 const isRetryable = (status) => status === 429 || status >= 500;
 
 /**
+ * Whether the request's own timeout fired. `AbortSignal.timeout` rejects with a
+ * DOMException named `TimeoutError`, whether it fires while fetch waits for the
+ * headers or while `response.json()` reads the body.
+ *
+ * @param {unknown} err
+ */
+const isTimeout = (err) =>
+  err instanceof Error &&
+  (err.name === 'TimeoutError' || err.name === 'AbortError');
+
+/**
  * GET one API path and return its parsed JSON body. Tries each request
  * `TRIES` times, `RETRY_MS` apart, on a network error, a 5xx or a 429; any
  * other non-2xx status fails at once. Every failure names the method, the path
@@ -220,15 +237,19 @@ async function getJson(config, path) {
       if (response.ok) {
         try {
           return await response.json();
-        } catch {
-          throw unexpected(path);
+        } catch (err) {
+          // A timeout while the body is read is a failed try, to be retried
+          // and named as one, not a body that is not JSON.
+          throw isTimeout(err) ? err : unexpected(path);
         }
       }
       problem = `GET ${path} answered HTTP ${response.status}`;
       if (!isRetryable(response.status)) throw new GateFailure(problem);
     } catch (err) {
       if (err instanceof GateFailure) throw err;
-      problem = `GET ${path} failed: ${describeError(err)}`;
+      problem = isTimeout(err)
+        ? `GET ${path} timed out after ${REQUEST_TIMEOUT_MS / 1000} s`
+        : `GET ${path} failed: ${describeError(err)}`;
     }
     if (attempt >= TRIES) throw new GateFailure(`${problem}, ${TRIES} tries`);
     console.log(
@@ -274,9 +295,48 @@ function isCiRun(run) {
 }
 
 /**
- * Every run of this workflow on `main` created in the 24 h before this one,
- * all pages: it keeps fetching `&page=N` until the runs fetched reach the
- * answer's `total_count` or a page comes back empty.
+ * Every row of a paged list answer: it keeps fetching `&page=N` until the rows
+ * fetched reach the answer's `total_count`. A page that is not the documented
+ * shape (no `total_count`, no array under `key`, a row `isRow` rejects) fails
+ * the gate by name.
+ *
+ * A page that comes back empty before `total_count` is reached is where the
+ * two lists differ. GitHub's docs say a runs query that uses `created` returns
+ * at most 1,000 results, so its `total_count` can name runs no page returns:
+ * the runs list stops there and decides. A run's jobs list has no such cap, so
+ * the same gap means rows are missing, and the jobs list fails on it.
+ *
+ * @param {Config} config
+ * @param {string} first the path of page 1, with its `per_page`
+ * @param {{ key: string, isRow: (row: unknown) => boolean, emptyPageEnds: boolean }} shape
+ * @returns {Promise<unknown[]>}
+ */
+async function getAllPages(config, first, { key, isRow, emptyPageEnds }) {
+  /** @type {unknown[]} */
+  const rows = [];
+  for (let pageNumber = 1; ; pageNumber += 1) {
+    const path = pageNumber === 1 ? first : `${first}&page=${pageNumber}`;
+    const body = await getJson(config, path);
+    const pageRows = isRecord(body) ? body[key] : undefined;
+    if (
+      !isRecord(body) ||
+      typeof body.total_count !== 'number' ||
+      !Array.isArray(pageRows) ||
+      !pageRows.every(isRow)
+    ) {
+      throw unexpected(path);
+    }
+    rows.push(...pageRows);
+    if (rows.length >= body.total_count) return rows;
+    if (pageRows.length === 0) {
+      if (emptyPageEnds) return rows;
+      throw unexpected(path);
+    }
+  }
+}
+
+/**
+ * Every run of this workflow on `main` created in the 24 h before this one.
  *
  * @param {Config} config
  * @param {{ workflowId: number, createdMs: number }} own
@@ -289,24 +349,23 @@ async function listRuns(config, own) {
     .toISOString()
     .replace(/\.\d{3}Z$/, 'Z');
   const first = `/repos/${config.repo}/actions/workflows/${own.workflowId}/runs?branch=main&created=>=${since}&per_page=${PER_PAGE}`;
-  /** @type {CiRun[]} */
-  const runs = [];
-  for (let pageNumber = 1; ; pageNumber += 1) {
-    const path = pageNumber === 1 ? first : `${first}&page=${pageNumber}`;
-    const body = await getJson(config, path);
-    if (
-      !isRecord(body) ||
-      typeof body.total_count !== 'number' ||
-      !Array.isArray(body.workflow_runs) ||
-      !body.workflow_runs.every(isCiRun)
-    ) {
-      throw unexpected(path);
-    }
-    runs.push(...body.workflow_runs);
-    if (body.workflow_runs.length === 0 || runs.length >= body.total_count) {
-      return runs;
-    }
-  }
+  const runs = await getAllPages(config, first, {
+    key: 'workflow_runs',
+    isRow: isCiRun,
+    emptyPageEnds: true,
+  });
+  return /** @type {CiRun[]} */ (runs);
+}
+
+/** @typedef {{ name: string, conclusion: string | null }} CiJob */
+
+/** @param {unknown} job */
+function isCiJob(job) {
+  return (
+    isRecord(job) &&
+    typeof job.name === 'string' &&
+    (job.conclusion === null || typeof job.conclusion === 'string')
+  );
 }
 
 /**
@@ -345,6 +404,11 @@ async function waitForPredecessors(config, own) {
  * The jobs of each later push run, then `laterPassedGate` over them. One
  * request after another: a re-run is rare and the list is short.
  *
+ * `filter=all` returns the jobs of every attempt (each with its `run_attempt`).
+ * `filter=latest` would return only the newest attempt, so a later push whose
+ * gate passed on attempt 1, and so may be live, would drop out once someone
+ * re-ran it. A gate that passed on any attempt counts.
+ *
  * @param {Config} config
  * @param {{ runNumber: number }} own
  * @param {CiRun[]} runs
@@ -353,13 +417,16 @@ async function findLaterPassedGate(config, own, runs) {
   const later = runs
     .filter((run) => run.event === 'push' && run.run_number > own.runNumber)
     .sort((a, b) => a.run_number - b.run_number);
-  /** @type {Map<number, Array<{ name: string, conclusion: string | null }>>} */
+  /** @type {Map<number, CiJob[]>} */
   const jobsByRun = new Map();
   for (const run of later) {
-    const path = `/repos/${config.repo}/actions/runs/${run.id}/jobs?filter=latest`;
-    const body = await getJson(config, path);
-    if (!isRecord(body) || !Array.isArray(body.jobs)) throw unexpected(path);
-    jobsByRun.set(run.id, body.jobs);
+    const first = `/repos/${config.repo}/actions/runs/${run.id}/jobs?filter=all&per_page=${PER_PAGE}`;
+    const jobs = await getAllPages(config, first, {
+      key: 'jobs',
+      isRow: isCiJob,
+      emptyPageEnds: false,
+    });
+    jobsByRun.set(run.id, /** @type {CiJob[]} */ (jobs));
   }
   return laterPassedGate(runs, own, jobsByRun);
 }
@@ -371,6 +438,7 @@ const REQUIRED = [
   'APP_RESULT',
   'E2E_RESULT',
   'GITHUB_API_URL',
+  'GITHUB_EVENT_NAME',
   'GITHUB_REPOSITORY',
   'GITHUB_RUN_ID',
   'GITHUB_RUN_ATTEMPT',
@@ -404,6 +472,7 @@ function readConfig(env) {
   }
   return {
     apiUrl: env.GITHUB_API_URL ?? '',
+    event: env.GITHUB_EVENT_NAME ?? '',
     repo,
     runId: Number(runId),
     attempt: Number(attempt),
@@ -420,8 +489,9 @@ function readConfig(env) {
  * bug in this file, returns 1 with its reason printed: the gate never passes
  * by accident.
  *
- * Order: the verdict first (a failing verdict makes no API call), then this
- * run's own workflow id, run number and creation time, then the wait on earlier
+ * Order: the event first (anything but a push fails with no API call), then
+ * the verdict (a failing verdict makes no API call either), then this run's
+ * own workflow id, run number and creation time, then the wait on earlier
  * pushes, and on a re-run one more check for a later push that already passed.
  *
  * @param {NodeJS.ProcessEnv} env
@@ -430,6 +500,16 @@ function readConfig(env) {
 export async function runDeployGate(env) {
   try {
     const config = readConfig(env);
+    // ci.yml runs this job for every non-PR run on main, a manual dispatch
+    // included, because a skipped job still leaves a "Deploy Gate" check run,
+    // GitHub counts a skipped required check as passing, and Vercel's reading
+    // of one is undocumented. So the gate fails there: a failing check can
+    // only hold a build, never release one.
+    if (config.event !== 'push') {
+      throw new GateFailure(
+        `this is a ${config.event} run; only a push run's Deploy Gate can release a deployment (push again, or use Force Promote)`,
+      );
+    }
     const verdict = decideVerdict({
       app: config.app,
       e2e: config.e2e,
