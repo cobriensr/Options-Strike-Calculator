@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import eda
 from eda import (
     charm_analysis,
     confidence_calibration,
@@ -1182,3 +1183,107 @@ class TestFeatureImportanceTagsTheTiming:
         out = capsys.readouterr().out
         attention = _line_with(out, "Pay attention to:")
         assert "dp_total_premium [after 10:00 CT]" in attention
+
+
+# ── Data loading keeps only complete days ───────────────────────────
+
+#: Every analysis main() runs on the loaded frame, in order.
+_MAIN_ANALYSES = [
+    "rule_validation",
+    "confidence_calibration",
+    "structure_analysis",
+    "feature_importance",
+    "charm_analysis",
+    "flow_analysis",
+    "dark_pool_analysis",
+    "options_volume_analysis",
+    "iv_pcr_analysis",
+    "key_findings",
+]
+
+
+def _with_completeness(values: list[float]) -> pd.DataFrame:
+    """A full EDA frame whose first rows carry the given completeness."""
+    df = _make_eda_df(30)
+    df["feature_completeness"] = 0.95
+    df.iloc[: len(values), df.columns.get_loc("feature_completeness")] = values
+    return df
+
+
+class TestLoadDataEdaKeepsCompleteDays:
+    """The EDA reads days at 80% completeness or more, like every other reader.
+
+    Rows below it (the January 2026 leftovers, at 0.08 to 0.23) hold values
+    of unknown time of day, and would be read against the same day's outcome.
+    """
+
+    def test_drops_rows_below_080_and_keeps_080(self, monkeypatch, capsys):
+        frame = _with_completeness([0.08, 0.23, 0.79, 0.80])
+        queries: list[str] = []
+        monkeypatch.setattr(
+            eda, "load_data", lambda query: queries.append(query) or frame
+        )
+
+        loaded = eda.load_data_eda()
+
+        # 0.08, 0.23 and 0.79 go; 0.80 stays (the threshold is inclusive).
+        assert list(loaded.index) == list(frame.index[3:])
+        assert loaded["feature_completeness"].min() >= 0.80
+        assert len(queries) == 1
+        assert "FROM training_features" in queries[0]
+        out = capsys.readouterr().out
+        assert "Dropped 3 day(s) below 80% completeness" in out
+        for day in frame.index[:3]:
+            assert f"{day:%Y-%m-%d}" in out
+        assert f"{frame.index[3]:%Y-%m-%d}" not in out
+
+    def test_keeps_every_row_when_all_are_complete(self, monkeypatch, capsys):
+        frame = _with_completeness([])
+        monkeypatch.setattr(eda, "load_data", lambda query: frame)
+
+        loaded = eda.load_data_eda()
+
+        assert len(loaded) == len(frame)
+        assert "Dropped" not in capsys.readouterr().out
+
+    def test_uses_the_shared_filter_not_a_copy_of_it(self):
+        import utils
+
+        assert eda.filter_by_completeness is utils.filter_by_completeness
+
+
+class TestMainRunsOnCompleteDaysOnly:
+    def test_every_analysis_gets_the_filtered_frame(self, monkeypatch):
+        frame = _with_completeness([0.08, 0.23])
+        monkeypatch.setattr(eda, "load_data", lambda query: frame)
+        seen: dict[str, pd.DataFrame] = {}
+        for name in _MAIN_ANALYSES:
+            monkeypatch.setattr(
+                eda, name, lambda df, _name=name: seen.__setitem__(_name, df)
+            )
+        monkeypatch.setattr(
+            eda, "save_findings", lambda df, labeled: seen.__setitem__("save", df)
+        )
+
+        eda.main()
+
+        assert set(seen) == {*_MAIN_ANALYSES, "save"}
+        for name, df in seen.items():
+            assert len(df) == len(frame) - 2, name
+            assert not df.index.isin(frame.index[:2]).any(), name
+
+    def test_exits_cleanly_when_no_day_is_complete(self, monkeypatch, capsys):
+        frame = _with_completeness([0.08] * 30)
+        monkeypatch.setattr(eda, "load_data", lambda query: frame)
+        monkeypatch.setattr(
+            eda,
+            "rule_validation",
+            lambda df: pytest.fail("an analysis ran with no complete day"),
+        )
+
+        with pytest.raises(SystemExit):
+            eda.main()
+
+        out = capsys.readouterr().out
+        assert "Dropped 30 day(s) below 80% completeness" in out
+        assert "Only 0 rows loaded" in out

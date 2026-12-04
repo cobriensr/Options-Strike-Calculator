@@ -516,6 +516,40 @@ def load_data(query: str) -> pd.DataFrame:
     return df.set_index("date").sort_index()
 
 
+def filter_by_completeness(df: pd.DataFrame, threshold: float = 0.80) -> pd.DataFrame:
+    """Drop days with feature_completeness below the threshold.
+
+    Market holidays leak into training_features when the feature-builder
+    cron doesn't check the NYSE calendar — those days have near-zero
+    completeness (no options/GEX/dark pool data) and pollute distance-based
+    clustering by creating phantom "outlier" days driven by median
+    imputation of 70%+ missing features. This filter also catches days
+    with upstream data pipeline failures, days that have no 10:00 view (a
+    completeness of 0), and the January 2026 days whose snapshot values are
+    leftovers of unknown time of day.
+
+    The one filter for clustering.py, eda.py and visualize.py (their loaders),
+    so they see the same cleaned input. phase2_early.py applies the same 0.80
+    to its own mask, together with the label test. No-op (with warning) if the
+    column is absent.
+    """
+    if "feature_completeness" not in df.columns:
+        print("  WARNING: feature_completeness column missing — skipping filter")
+        return df
+
+    mask = df["feature_completeness"].astype(float) >= threshold
+    dropped = df[~mask]
+    filtered = df[mask]
+    if len(dropped) > 0:
+        dropped_dates = ", ".join(dropped.index.strftime("%Y-%m-%d"))
+        print(
+            f"  Dropped {len(dropped)} day(s) below {threshold:.0%} completeness "
+            f"(holidays / incomplete data): {dropped_dates}"
+        )
+        print(f"  {len(filtered)} days remain after completeness filter")
+    return filtered
+
+
 # ── Data Validation ─────────────────────────────────────────
 
 

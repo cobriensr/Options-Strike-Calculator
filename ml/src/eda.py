@@ -30,6 +30,7 @@ from utils import (
     OPTIONS_VOLUME_EOD_FEATURES,
     POST_CUT_COLUMNS,
     RETIRED_COLUMNS,
+    filter_by_completeness,
     load_data,
     save_section_findings,
     section,
@@ -61,7 +62,15 @@ def _timing_tag(col: str) -> str:
 
 
 def load_data_eda() -> pd.DataFrame:
-    return load_data("""
+    """Every analysis here reads this frame: days at 80% completeness or more.
+
+    Like every other reader, the EDA drops days below that (the holidays, the
+    days with no 10:00 view and the January 2026 days whose snapshot values are
+    leftovers of unknown time of day) rather than read them against the day's
+    outcome.
+    """
+    return filter_by_completeness(
+        load_data("""
         SELECT f.*, o.settlement, o.day_open, o.day_high, o.day_low,
                o.day_range_pts, o.day_range_pct, o.close_vs_open,
                o.vix_close, o.vix1d_close,
@@ -77,6 +86,7 @@ def load_data_eda() -> pd.DataFrame:
         LEFT JOIN day_labels l ON l.date = f.date
         ORDER BY f.date ASC
     """)
+    )
 
 
 # ── Analysis 1: Rule Validation ──────────────────────────────
@@ -1331,9 +1341,14 @@ def save_findings(df: pd.DataFrame, labeled: pd.DataFrame) -> None:
 def main() -> None:
     print("Loading data ...")
     df = load_data_eda()
-    print(
-        f"  {len(df)} days loaded ({df.index.min():%Y-%m-%d} to {df.index.max():%Y-%m-%d})"
+    # No day at all has no date range to print: validate_dataframe below exits
+    # with its message, and formatting a NaT would raise first.
+    span = (
+        f"{df.index.min():%Y-%m-%d} to {df.index.max():%Y-%m-%d}"
+        if len(df)
+        else "no day complete enough"
     )
+    print(f"  {len(df)} days loaded ({span})")
     print(f"  {df['structure_correct'].notna().sum()} days with labels")
     print(f"  {df['day_range_pts'].notna().sum()} days with outcomes")
 

@@ -27,6 +27,7 @@ from utils import (
     GREEK_FEATURES_CORE,
     NO_VIEW_LABEL,
     VOLATILITY_FEATURES,
+    filter_by_completeness,
     get_connection,
     load_data,
     load_env,
@@ -111,6 +112,45 @@ class TestNoViewLabel:
 
         assert health.NO_VIEW_LABEL is NO_VIEW_LABEL
         assert milestone_check.NO_VIEW_LABEL is NO_VIEW_LABEL
+
+
+class TestFilterByCompleteness:
+    """The one 80%-completeness filter, shared by clustering, eda and visualize.
+
+    clustering's own cases (a dropped holiday, a missing column, all days
+    passing) are in test_clustering.py, through its import of this function.
+    """
+
+    def test_clustering_uses_the_shared_function(self):
+        """Its name is the utils object itself, not a copy of its code.
+
+        test_eda.py and test_visualize.py say the same of their loaders.
+        """
+        import clustering
+
+        assert clustering.filter_by_completeness is filter_by_completeness
+
+    def test_keeps_the_threshold_and_drops_below_it_and_null(self, capsys):
+        df = pd.DataFrame(
+            {"feature_completeness": [0.79, 0.80, None, 1.0, 0.0]},
+            index=pd.date_range("2026-01-05", periods=5, freq="B"),
+        )
+
+        kept = filter_by_completeness(df)
+
+        assert list(kept["feature_completeness"]) == [0.80, 1.0]
+        out = capsys.readouterr().out
+        assert "Dropped 3 day(s) below 80% completeness" in out
+        assert "2 days remain after completeness filter" in out
+
+    def test_the_threshold_is_a_parameter(self):
+        df = pd.DataFrame(
+            {"feature_completeness": [0.5, 0.9]},
+            index=pd.date_range("2026-01-05", periods=2, freq="B"),
+        )
+
+        assert len(filter_by_completeness(df, threshold=0.4)) == 2
+        assert len(filter_by_completeness(df, threshold=0.95)) == 0
 
 
 # ── load_env tests ─────────────────────────────────────────────
