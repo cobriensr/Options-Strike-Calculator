@@ -5,6 +5,7 @@ Run:
     cd ml && .venv/Scripts/python -m pytest test_explore.py -v
 """
 
+import sys
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -241,3 +242,75 @@ class TestFetchData:
         assert params["before"] is None
         assert params["min_feature"] == pytest.approx(0.0)
         assert params["min_label"] == pytest.approx(0.0)
+
+    @patch("explore.psycopg2.connect")
+    def test_the_query_keeps_days_at_or_above_min_feature(self, mock_connect):
+        """The filter is `>= min_feature`, so 0.80 stays and 0.79 goes."""
+        from explore import fetch_data
+
+        mock_df = pd.DataFrame(
+            {"date": pd.to_datetime(["2026-03-10"]), "feature_completeness": [1.0]}
+        )
+        mock_connect.return_value = MagicMock()
+
+        with patch("explore.pd.read_sql_query", return_value=mock_df) as mock_read:
+            fetch_data("postgres://localhost/test", min_feature=0.80)
+
+        query = mock_read.call_args.args[0]
+        assert "f.feature_completeness >= %(min_feature)s" in query
+
+
+# ── main: the --min-features default ─────────────────────────
+
+
+class TestMainMinFeatures:
+    """The explorer reads days at 80% completeness or more unless told otherwise."""
+
+    @staticmethod
+    def _min_feature_passed(monkeypatch, argv: list[str]) -> float:
+        import explore
+
+        seen: dict[str, object] = {}
+
+        def fake_fetch(**kwargs):
+            seen.update(kwargs)
+            return pd.DataFrame()  # empty: main() exits 0 before printing
+
+        monkeypatch.setattr(explore, "fetch_data", fake_fetch)
+        monkeypatch.setattr(
+            explore, "load_env", lambda: {"DATABASE_URL": "postgres://localhost/test"}
+        )
+        monkeypatch.setattr(sys, "argv", ["explore.py", *argv])
+
+        with pytest.raises(SystemExit) as exit_info:
+            explore.main()
+
+        assert exit_info.value.code == 0
+        return float(seen["min_feature"])
+
+    def test_default_keeps_only_days_at_080_or_more(self, monkeypatch):
+        assert self._min_feature_passed(monkeypatch, []) == pytest.approx(0.80)
+
+    def test_zero_shows_every_day(self, monkeypatch):
+        assert self._min_feature_passed(
+            monkeypatch, ["--min-features", "0"]
+        ) == pytest.approx(0.0)
+
+    def test_an_explicit_value_wins(self, monkeypatch):
+        assert self._min_feature_passed(
+            monkeypatch, ["--min-features", "0.9"]
+        ) == pytest.approx(0.9)
+
+    def test_the_help_says_the_default_and_how_to_see_every_day(
+        self, monkeypatch, capsys
+    ):
+        import explore
+
+        monkeypatch.setattr(sys, "argv", ["explore.py", "--help"])
+
+        with pytest.raises(SystemExit):
+            explore.main()
+
+        out = " ".join(capsys.readouterr().out.split())
+        assert "default: 0.8" in out
+        assert "0 shows every day" in out

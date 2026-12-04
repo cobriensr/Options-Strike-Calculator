@@ -22,7 +22,7 @@ except ImportError:
     )
     sys.exit(1)
 
-from utils import ML_ROOT
+from utils import MIN_FEATURE_COMPLETENESS, ML_ROOT
 
 
 def load_env() -> dict[str, str]:
@@ -181,7 +181,11 @@ def main() -> None:
     parser.add_argument("--after", default=None, help="Only days after YYYY-MM-DD")
     parser.add_argument("--before", default=None, help="Only days before YYYY-MM-DD")
     parser.add_argument(
-        "--min-features", type=float, default=0.0, help="Min feature completeness"
+        "--min-features",
+        type=float,
+        default=MIN_FEATURE_COMPLETENESS,
+        help="Min feature completeness (default: %(default)s, like every other "
+        "reader; 0 shows every day)",
     )
     parser.add_argument(
         "--min-labels", type=float, default=0.0, help="Min label completeness"

@@ -44,6 +44,13 @@ ML_ROOT = Path(__file__).resolve().parent.parent.parent
 #: label for the two status readers, health.py and milestone_check.py.
 NO_VIEW_LABEL = "no 10:00 view (no trusted snapshot row)"
 
+#: The least feature_completeness a training_features day needs to be read by
+#: an analysis or a model. A day below it is a holiday, a day with no 10:00 view
+#: or a day built from values of unknown time of day (see
+#: `filter_by_completeness`). health.py and milestone_check.py count every day
+#: on purpose and do not use it.
+MIN_FEATURE_COMPLETENESS = 0.80
+
 # ── Feature Groups (shared across scripts) ─────────────────
 # Canonical lists used by clustering.py, phase2_early.py, etc.
 # Scripts may extend these with their own additions.
@@ -516,7 +523,9 @@ def load_data(query: str) -> pd.DataFrame:
     return df.set_index("date").sort_index()
 
 
-def filter_by_completeness(df: pd.DataFrame, threshold: float = 0.80) -> pd.DataFrame:
+def filter_by_completeness(
+    df: pd.DataFrame, threshold: float = MIN_FEATURE_COMPLETENESS
+) -> pd.DataFrame:
     """Drop days with feature_completeness below the threshold.
 
     Market holidays leak into training_features when the feature-builder
@@ -528,10 +537,12 @@ def filter_by_completeness(df: pd.DataFrame, threshold: float = 0.80) -> pd.Data
     completeness of 0), and the January 2026 days whose snapshot values are
     leftovers of unknown time of day.
 
-    The one filter for clustering.py, eda.py and visualize.py (their loaders),
-    so they see the same cleaned input. phase2_early.py applies the same 0.80
-    to its own mask, together with the label test. No-op (with warning) if the
-    column is absent.
+    The one filter for the loaders of clustering.py, eda.py, visualize.py,
+    backtest.py and nope_eda.py, so they see the same cleaned input. The frame
+    needs the feature_completeness column and a date index. phase2_early.py
+    applies the same 0.80 to its own mask, together with the label test, and
+    pin_analysis.py and explore.py apply it in their SQL. No-op (with warning)
+    if the column is absent.
     """
     if "feature_completeness" not in df.columns:
         print("  WARNING: feature_completeness column missing — skipping filter")

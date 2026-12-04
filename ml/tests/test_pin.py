@@ -1964,3 +1964,186 @@ class TestKeyFindingsEmptyProfile:
         key_findings(df, pd.DataFrame())
         captured = capsys.readouterr()
         assert "No data at T-30min" in captured.out
+
+
+# ── training_features reads keep only complete days ─────────
+
+
+def _sqlite_training_features(table: pd.DataFrame):
+    """An in-memory SQLite engine holding `table` as training_features.
+
+    The two reads are plain SELECTs, so the real query text runs on it and the
+    filter in its WHERE clause is exercised, not mocked. No database is reached.
+    """
+    from sqlalchemy import create_engine
+
+    engine = create_engine("sqlite://")
+    table.to_sql("training_features", engine, index=False)
+    return engine
+
+
+#: 0.08 and 0.79 are below the threshold, 0.80 is at it, None has none.
+_COMPLETENESS = [0.08, 0.79, 0.80, 0.95, None]
+
+
+class TestMaxPainKeepsCompleteDays:
+    """load_max_pain only lends max pain to the strike-data days.
+
+    A day below 80% completeness is left out of it, so that day has no max
+    pain value in the head-to-head, and the other predictors keep it.
+    """
+
+    def test_drops_rows_below_080_and_keeps_080(self):
+        dates = pd.date_range("2026-01-26", periods=5, freq="B")
+        engine = _sqlite_training_features(
+            pd.DataFrame(
+                {
+                    "date": dates.strftime("%Y-%m-%d"),
+                    "max_pain_0dte": [5800.0, 5805.0, 5810.0, 5815.0, 5820.0],
+                    "max_pain_dist": 5.0,
+                    "spx_open": 5800.0,
+                    "feature_completeness": _COMPLETENESS,
+                }
+            )
+        )
+
+        with (
+            patch("pin_analysis.load_env", return_value={"DATABASE_URL": "x"}),
+            patch("pin_analysis.make_engine", return_value=engine),
+        ):
+            result = load_max_pain()
+
+        assert list(result["date"]) == [dates[2], dates[3]]
+        assert list(result["max_pain_0dte"]) == [5810.0, 5815.0]
+
+    def test_still_leaves_out_a_day_with_no_max_pain(self):
+        engine = _sqlite_training_features(
+            pd.DataFrame(
+                {
+                    "date": ["2026-03-02", "2026-03-03"],
+                    "max_pain_0dte": [None, 5800.0],
+                    "max_pain_dist": 5.0,
+                    "spx_open": 5800.0,
+                    "feature_completeness": [0.95, 0.95],
+                }
+            )
+        )
+
+        with (
+            patch("pin_analysis.load_env", return_value={"DATABASE_URL": "x"}),
+            patch("pin_analysis.make_engine", return_value=engine),
+        ):
+            result = load_max_pain()
+
+        assert list(result["max_pain_0dte"]) == [5800.0]
+
+
+class TestRegimeContextKeepsCompleteDays:
+    """The 0 DTE vs 1 DTE regime analysis reads its VIX and regime context here.
+
+    The market context (VIX, gamma, regime) is given only on days at 80%
+    completeness or more that have a VIX: any other day has it NaN, so it
+    keeps its place in the winner count with the defaults of a day with no
+    row. Being a Friday or an OPEX day is a calendar fact, so those two flags
+    come from every day, whatever its completeness.
+    """
+
+    #: The columns that depend on the day's features being complete.
+    CONTEXT = [
+        "vix",
+        "vix1d",
+        "agg_net_gamma",
+        "gamma_asymmetry",
+        "dte0_net_charm",
+        "regime_zone",
+        "gex_oi_t1",
+        "gex_oi_t2",
+    ]
+
+    @staticmethod
+    def _read() -> tuple[pd.DatetimeIndex, pd.DataFrame]:
+        """Six days of training_features, read through load_regime_context.
+
+        Days 0 and 1 are below the threshold, 2 is at it, 3 is above it, 4 has
+        no VIX and 5 has no completeness. Every day carries a context value,
+        except 4's VIX, and its own Friday and OPEX flags.
+        """
+        from pin_analysis import load_regime_context
+
+        dates = pd.date_range("2026-01-26", periods=6, freq="B")
+        engine = _sqlite_training_features(
+            pd.DataFrame(
+                {
+                    "date": dates.strftime("%Y-%m-%d"),
+                    "vix": [20.0, 21.0, 22.0, 23.0, None, 25.0],
+                    "vix1d": 18.0,
+                    "agg_net_gamma": 1.0,
+                    "gamma_asymmetry": 0.1,
+                    "dte0_net_charm": 1.0,
+                    "regime_zone": "GREEN",
+                    "is_friday": [1, 1, 1, 0, 1, 0],
+                    "is_opex": [1, 0, 1, 0, 1, 1],
+                    "gex_oi_t1": 1.0,
+                    "gex_oi_t2": 1.0,
+                    "feature_completeness": [0.08, 0.79, 0.80, 0.95, 0.95, None],
+                }
+            )
+        )
+        with (
+            patch("pin_analysis.load_env", return_value={"DATABASE_URL": "x"}),
+            patch("pin_analysis.make_engine", return_value=engine),
+        ):
+            return dates, load_regime_context()
+
+    def test_returns_every_day_with_its_own_calendar_flags(self):
+        dates, result = self._read()
+
+        # Days 0, 1 and 5 are below 0.80 or have no completeness; 4 has no VIX.
+        # All of them are returned, and none loses a Friday or an OPEX flag.
+        assert list(result["date"]) == list(dates)
+        assert list(result["is_friday"]) == [1, 1, 1, 0, 1, 0]
+        assert list(result["is_opex"]) == [1, 0, 1, 0, 1, 1]
+
+    def test_gives_the_market_context_only_to_complete_days_with_a_vix(self):
+        _, result = self._read()
+
+        for column in self.CONTEXT:
+            present = result[column].notna().tolist()
+            # Day 2 (0.80) and day 3 (0.95) only; the day below 0.80, the day
+            # with no VIX and the day with no completeness have none of it.
+            assert present == [False, False, True, True, False, False], column
+        assert list(result["vix"].iloc[2:4]) == [22.0, 23.0]
+        assert list(result["regime_zone"].iloc[2:4]) == ["GREEN", "GREEN"]
+
+    def test_a_day_below_080_keeps_its_friday_and_opex_flags_with_no_context(self):
+        _, result = self._read()
+
+        day = result.iloc[0]  # 0.08 completeness, a Friday and an OPEX day
+        assert day["is_friday"] == 1
+        assert day["is_opex"] == 1
+        assert day[self.CONTEXT].isna().all()
+
+    def test_a_day_with_no_vix_keeps_its_flags_but_not_the_rest_of_its_context(self):
+        _, result = self._read()
+
+        day = result.iloc[4]  # complete, but no VIX
+        assert day["is_friday"] == 1
+        assert day["is_opex"] == 1
+        assert day[self.CONTEXT].isna().all()
+
+    def test_the_regime_analysis_reads_its_context_through_it(self, monkeypatch):
+        """analyze_dte_regime has no other read of training_features."""
+        import pin_analysis
+
+        days = pd.DataFrame(
+            {"date": pd.to_datetime(["2026-03-02", "2026-03-03", "2026-03-04"])}
+        )
+        monkeypatch.setattr(pin_analysis, "load_strike_data", lambda dte: days)
+
+        def reads_context() -> pd.DataFrame:
+            raise RuntimeError("the context read")
+
+        monkeypatch.setattr(pin_analysis, "load_regime_context", reads_context)
+
+        with pytest.raises(RuntimeError, match="the context read"):
+            pin_analysis.analyze_dte_regime()

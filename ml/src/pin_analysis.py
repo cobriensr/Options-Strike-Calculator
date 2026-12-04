@@ -38,6 +38,7 @@ except ImportError:
     sys.exit(1)
 
 from utils import (
+    MIN_FEATURE_COMPLETENESS,
     ML_ROOT,
     load_env,
     make_engine,
@@ -612,7 +613,14 @@ def compute_oi_pin(oi_day: pd.DataFrame) -> dict:
 
 
 def load_max_pain() -> pd.DataFrame:
-    """Load max pain values from training_features."""
+    """Load max pain values from training_features.
+
+    Only days at 80% completeness or more: like every other reader, this drops
+    the holidays, the days with no 10:00 view and the January 2026 days whose
+    values are leftovers of unknown time of day. The result is only looked up by
+    date for the days of the strike data, so a day left out here keeps its
+    place in the gamma and OI comparisons and has no max pain value.
+    """
     env = load_env()
     database_url = env.get("DATABASE_URL", "")
     if not database_url:
@@ -625,9 +633,11 @@ def load_max_pain() -> pd.DataFrame:
             SELECT date, max_pain_0dte, max_pain_dist, spx_open
             FROM training_features
             WHERE max_pain_0dte IS NOT NULL
+              AND feature_completeness >= :min_completeness
             ORDER BY date
         """),
             engine,
+            params={"min_completeness": MIN_FEATURE_COMPLETENESS},
         )
     except Exception:
         return pd.DataFrame()
@@ -1131,6 +1141,57 @@ def analyze_dte_comparison() -> None:
             )
 
 
+def load_regime_context() -> pd.DataFrame:
+    """Load the VIX and regime context of each day from training_features.
+
+    The result only decorates the days of the 0 DTE and 1 DTE strike data, and
+    has a row for every training_features day. The market context (VIX, gamma,
+    regime) is given only on a day at 80% completeness or more that has a VIX,
+    like every other reader; any other day has it NULL (NaN, and the regime
+    "unknown", downstream), so it keeps its place in the winner count without
+    those values. `is_friday` and `is_opex` are calendar facts, not features of
+    unknown time of day, so they come from every day, whatever its completeness.
+    """
+    env = load_env()
+    database_url = env.get("DATABASE_URL", "")
+    engine = make_engine(database_url)
+    try:
+        tf = pd.read_sql_query(
+            text("""
+            WITH days AS (
+                SELECT date, vix, vix1d, agg_net_gamma, gamma_asymmetry,
+                       dte0_net_charm, regime_zone, is_friday, is_opex,
+                       gex_oi_t1, gex_oi_t2,
+                       (vix IS NOT NULL
+                        AND feature_completeness >= :min_completeness)
+                           AS has_context
+                FROM training_features
+            )
+            SELECT date,
+                   CASE WHEN has_context THEN vix END AS vix,
+                   CASE WHEN has_context THEN vix1d END AS vix1d,
+                   CASE WHEN has_context THEN agg_net_gamma END
+                       AS agg_net_gamma,
+                   CASE WHEN has_context THEN gamma_asymmetry END
+                       AS gamma_asymmetry,
+                   CASE WHEN has_context THEN dte0_net_charm END
+                       AS dte0_net_charm,
+                   CASE WHEN has_context THEN regime_zone END AS regime_zone,
+                   is_friday, is_opex,
+                   CASE WHEN has_context THEN gex_oi_t1 END AS gex_oi_t1,
+                   CASE WHEN has_context THEN gex_oi_t2 END AS gex_oi_t2
+            FROM days
+            ORDER BY date
+        """),
+            engine,
+            params={"min_completeness": MIN_FEATURE_COMPLETENESS},
+        )
+    finally:
+        engine.dispose()
+    tf["date"] = pd.to_datetime(tf["date"])
+    return tf
+
+
 def analyze_dte_regime() -> None:
     """What distinguishes days when 1 DTE gamma wins from 0 DTE wins?"""
     section("7. REGIME ANALYSIS: WHEN DOES 1 DTE WIN?")
@@ -1148,24 +1209,7 @@ def analyze_dte_regime() -> None:
     SNAP_CASCADE = ["19:30", "19:00", "20:00", "20:15"]
 
     # Load training_features for VIX and regime context
-    env = load_env()
-    database_url = env.get("DATABASE_URL", "")
-    engine = make_engine(database_url)
-    try:
-        tf = pd.read_sql_query(
-            text("""
-            SELECT date, vix, vix1d, agg_net_gamma, gamma_asymmetry,
-                   dte0_net_charm, regime_zone, is_friday, is_opex,
-                   gex_oi_t1, gex_oi_t2
-            FROM training_features
-            WHERE vix IS NOT NULL
-            ORDER BY date
-        """),
-            engine,
-        )
-    finally:
-        engine.dispose()
-    tf["date"] = pd.to_datetime(tf["date"])
+    tf = load_regime_context()
     tf_dates = set(tf["date"].values)
 
     # Find common dates
