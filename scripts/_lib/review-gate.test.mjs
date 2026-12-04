@@ -2,15 +2,16 @@
 
 /**
  * Tests for the commit gate: scripts/_lib/review-gate.mjs, its CLI
- * scripts/review-gate.mjs, and .githooks/pre-commit. decideCommit gets a
- * table test. Everything else runs real git against throwaway repos under
- * the OS temp dir, with the repo's real hook wired in through an absolute
- * core.hooksPath, so a commit here goes through the same sh -> node -> git
- * path a Claude commit does. Spec: docs/superpowers/specs/commit-gate-2026-10-28.md.
+ * scripts/review-gate.mjs, and .githooks/pre-commit. decideCommit and
+ * wantsFull get table tests. Everything else runs real git against throwaway
+ * repos under the OS temp dir, with the repo's real hook wired in through an
+ * absolute core.hooksPath, so a commit here goes through the same sh -> node
+ * -> git path a Claude commit does. Spec:
+ * docs/superpowers/specs/commit-gate-2026-10-28.md.
  *
  * The suite is split in two so vitest runs the halves on separate workers.
- * This file has decideCommit, the hook's main cases and the hook's file
- * mode; review-gate.cli.test.mjs has the hook's partial-commit and rename
+ * This file has decideCommit, wantsFull, the hook's main cases and the hook's
+ * file mode; review-gate.cli.test.mjs has the hook's partial-commit and rename
  * cases, linked worktrees and the CLI. Shared helpers are in
  * review-gate.fixtures.mjs.
  */
@@ -31,7 +32,7 @@ import {
   run,
   write,
 } from './review-gate.fixtures.mjs';
-import { decideCommit } from './review-gate.mjs';
+import { decideCommit, wantsFull } from './review-gate.mjs';
 import { makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
 
 setupScratchGit();
@@ -92,6 +93,22 @@ describe('decideCommit', () => {
     });
 
     expect(reason).toContain('docs/café notes.md');
+  });
+});
+
+describe('wantsFull', () => {
+  it.each([
+    ['no arguments and no CI', [], {}, false],
+    ['--full', ['--full'], {}, true],
+    ['--full among other arguments', ['--other', '--full'], {}, true],
+    ['CI=true', [], { CI: 'true' }, true],
+    ['CI=true and --full', ['--full'], { CI: 'true' }, true],
+    ['CI=false', [], { CI: 'false' }, false],
+    ['CI=1, which is not "true"', [], { CI: '1' }, false],
+    ['CI set to undefined', [], { CI: undefined }, false],
+    ['an argument that only starts with --full', ['--fullest'], {}, false],
+  ])('is decided as %s', (_label, args, env, expected) => {
+    expect(wantsFull({ args, env })).toBe(expected);
   });
 });
 

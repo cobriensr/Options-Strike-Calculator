@@ -34,9 +34,12 @@ export const DRIFTED =
  * npm_lifecycle_event (set to "review" when `npm run review` runs these
  * tests) and npm_package_json (the path of this repo's package.json then: the
  * `run` subcommand would read the real `review:steps` from it, not the
- * scratch repo's). cleanEnv matches names upper-cased.
+ * scratch repo's), and CI (set to "true" on a CI runner, where it would make
+ * every spawned `run` a full one; a test that wants that passes CI itself).
+ * cleanEnv matches names upper-cased.
  */
 const DROPPED_ENV = new Set([
+  'CI',
   'CLAUDECODE',
   'NPM_LIFECYCLE_EVENT',
   'NPM_PACKAGE_JSON',

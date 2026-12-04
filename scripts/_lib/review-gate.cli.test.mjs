@@ -289,12 +289,16 @@ describe('review-gate CLI', () => {
     ['an unknown subcommand', ['bogus']],
     ['no subcommand', []],
     ['an extra argument', ['check', 'extra']],
+    ['run with an unknown flag', ['run', '--bogus']],
+    ['run with --full and a stray argument', ['run', '--full', 'extra']],
+    ['--full on a subcommand that takes none', ['clear', '--full']],
+    ['--full as the subcommand', ['--full']],
   ])('prints usage and exits 2 for %s', (_label, args) => {
     const result = run(repo, process.execPath, [CLI, ...args]);
 
     expect(result.status).toBe(2);
     expect(result.stderr).toContain(
-      'usage: node scripts/review-gate.mjs <clear|seal|check|run>',
+      'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full]>',
     );
   });
 });
@@ -358,12 +362,28 @@ function writeChain(dir) {
   );
 }
 
-/** `node scripts/review-gate.mjs run` in `cwd`, to the end; the usual result. */
-function runCli(cwd, extraEnv = {}) {
-  return run(cwd, process.execPath, [CLI, 'run'], {
+/**
+ * `node scripts/review-gate.mjs run [...flags]` in `cwd`, to the end; the
+ * usual result.
+ */
+function runCli(cwd, extraEnv = {}, flags = []) {
+  return run(cwd, process.execPath, [CLI, 'run', ...flags], {
     npm_config_script_shell: chainShell(),
     ...extraEnv,
   });
+}
+
+/**
+ * A chain that prints `cache:yes` or `cache:no` by whether `.cache/` exists in
+ * the working directory when it runs; writes the package.json, and puts a
+ * `.cache/eslint/entry` file (a folder with something inside) in `dir`.
+ */
+function writeCacheProbe(dir) {
+  writePackage(
+    dir,
+    "node -e \"console.log(require('fs').existsSync('.cache') ? 'cache:yes' : 'cache:no')\"",
+  );
+  write(dir, path.join('.cache', 'eslint', 'entry'), 'cached\n');
 }
 
 const children = [];
@@ -705,5 +725,119 @@ describe('review-gate run', () => {
 
     expect(code).toBe(0);
     expect(waiter.out.stdout).toContain(`chain ran in ${linked}`);
+  });
+
+  describe('--full and the cache clear', () => {
+    const cacheEntry = () => path.join(repo, '.cache', 'eslint', 'entry');
+
+    beforeEach(() => {
+      writeCacheProbe(repo);
+    });
+
+    it('a plain run leaves .cache for the chain', () => {
+      const result = runCli(repo);
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('cache:yes');
+      expect(existsSync(cacheEntry())).toBe(true);
+    });
+
+    it('run --full deletes .cache, entries and all, before the chain runs, and nothing else', () => {
+      const result = runCli(repo, {}, ['--full']);
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('cache:no');
+      expect(existsSync(path.join(repo, '.cache'))).toBe(false);
+      // The sibling files are still there: only .cache went.
+      expect(existsSync(path.join(repo, 'a.txt'))).toBe(true);
+      expect(existsSync(path.join(repo, 'package.json'))).toBe(true);
+    });
+
+    it('run --full works when there is no .cache yet, as on a fresh clone', () => {
+      rmSync(path.join(repo, '.cache'), { recursive: true });
+
+      const result = runCli(repo, {}, ['--full']);
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('cache:no');
+    });
+
+    it.each([
+      ['true', 'cache:no', false],
+      ['false', 'cache:yes', true],
+      ['1', 'cache:yes', true],
+    ])(
+      'with CI=%s in the environment the chain sees %s',
+      (ci, seen, cacheKept) => {
+        const result = runCli(repo, { CI: ci });
+
+        expect(result.status).toBe(0);
+        expect(result.stdout).toContain(seen);
+        expect(existsSync(cacheEntry())).toBe(cacheKept);
+      },
+    );
+
+    it('clears only after it has the lock: a --full run waiting its turn leaves .cache to the gate ahead of it', async () => {
+      const holder = await startHolder(repo, 'holder-wt');
+      const waiter = spawnCollected([CLI, 'run', '--full'], repo, {
+        npm_config_script_shell: chainShell(),
+      });
+      await soon(
+        waiter.reaches('stderr', /review-gate: waiting for the gate in/),
+        'the waiting line',
+      );
+
+      // The holder's chain is using these caches right now.
+      expect(existsSync(cacheEntry())).toBe(true);
+      expect(waiter.out.stdout).not.toContain('cache:');
+
+      holder.child.kill();
+      const { code } = await soon(waiter.exited, 'the waiter to run and exit');
+
+      expect(code).toBe(0);
+      expect(waiter.out.stdout).toContain('cache:no');
+      expect(existsSync(path.join(repo, '.cache'))).toBe(false);
+    });
+
+    it('fails closed: a clear that fails exits 1, names the error and never runs the chain', () => {
+      // Test only: in the child, deleting .cache fails the way a file another
+      // process holds open does on Windows (EBUSY). Nothing else changes.
+      write(
+        repo,
+        'failing-clear.cjs',
+        [
+          "const fs = require('node:fs');",
+          'const realRmSync = fs.rmSync;',
+          'fs.rmSync = (target, ...rest) => {',
+          "  if (String(target).endsWith('.cache')) {",
+          "    const message = 'EBUSY: resource busy or locked, rmdir ' + target;",
+          "    throw Object.assign(new Error(message), { code: 'EBUSY' });",
+          '  }',
+          '  return realRmSync(target, ...rest);',
+          '};',
+          "require('node:module').syncBuiltinESMExports();",
+        ].join('\n'),
+      );
+      writePackage(repo, RAN_MARKER_CHAIN);
+
+      const result = run(
+        repo,
+        process.execPath,
+        [
+          '--require',
+          path.join(repo, 'failing-clear.cjs'),
+          CLI,
+          'run',
+          '--full',
+        ],
+        { npm_config_script_shell: chainShell() },
+      );
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('review-gate run failed:');
+      expect(result.stderr).toContain('EBUSY: resource busy or locked');
+      expect(existsSync(path.join(repo, 'ran.txt'))).toBe(false);
+    });
   });
 });

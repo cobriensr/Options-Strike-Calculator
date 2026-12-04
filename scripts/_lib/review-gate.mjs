@@ -27,6 +27,35 @@ import { git } from './git-run.mjs';
 /** The marker's file name inside this worktree's git dir. */
 export const MARKER_FILE = 'review-gate.json';
 
+/**
+ * Where `review:steps` keeps the tsc, ESLint and Prettier caches, under the
+ * worktree root (package.json holds the paths).
+ */
+export const CACHE_DIR = '.cache';
+
+/**
+ * Whether this `run` is a full one that trusts no cache: `--full` is among
+ * its arguments, or `CI` is `true` (what a CI runner sets).
+ *
+ * @param {{ args: string[], env: NodeJS.ProcessEnv }} input
+ * @returns {boolean}
+ */
+export function wantsFull({ args, env }) {
+  return args.includes('--full') || env.CI === 'true';
+}
+
+/**
+ * Delete the gate's caches under `worktreeRoot`, so the next chain
+ * recomputes everything. A folder that is not there is fine. Any other
+ * failure throws, so the chain does not run on caches that were meant to be
+ * gone.
+ *
+ * @param {string} worktreeRoot
+ */
+export function clearCaches(worktreeRoot) {
+  rmSync(path.join(worktreeRoot, CACHE_DIR), { recursive: true, force: true });
+}
+
 /** A full SHA-1 or SHA-256 object id. */
 const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 

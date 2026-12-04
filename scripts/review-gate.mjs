@@ -5,7 +5,11 @@
  *   run    `npm run review` is this: take the machine-wide gate lock (waiting
  *          its turn behind any other gate on this machine), then run the
  *          `review:steps` script, which is the chain below, and give the lock
- *          back. Exits with the chain's code.
+ *          back. Exits with the chain's code. `--full` (`npm run review --
+ *          --full`), or `CI=true` in the environment, first deletes the
+ *          `.cache/` folder the chain's tsc, ESLint and Prettier steps reuse,
+ *          so nothing is trusted from an earlier gate. It does so once it has
+ *          the lock, not while the gate ahead may still be using the caches.
  *   clear  `review:steps` runs it first: drop this worktree's marker, so a
  *          failed run leaves none.
  *   seal   `review:steps` runs it last: record the working tree the review
@@ -28,15 +32,21 @@ import { runGate } from './_lib/gate-runner.mjs';
 import { git } from './_lib/git-run.mjs';
 import {
   clear,
+  clearCaches,
   decideCommit,
   driftedPaths,
   markerPath,
   readMarker,
   seal,
   stagedPaths,
+  wantsFull,
 } from './_lib/review-gate.mjs';
 
-const USAGE = 'usage: node scripts/review-gate.mjs <clear|seal|check|run>';
+const USAGE =
+  'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full]>';
+
+/** The flags each command takes; any other extra argument is a usage error. */
+const FLAGS = new Map([['run', ['--full']]]);
 
 /** A bad invocation or setup the caller can fix: exit 2, not a failure of the gate. */
 class UsageError extends Error {}
@@ -77,9 +87,15 @@ function readStepsCmd() {
  * failure before the chain starts, the lock's own (the 120 min wait cap among
  * them) included, throws, so the chain never runs without the lock.
  *
+ * A full run (`wantsFull`) deletes the caches once it holds the lock, since a
+ * gate ahead of it may be using them. If that delete fails, the run throws
+ * and the process exits at once, which frees the lock (the OS ties it to the
+ * process).
+ *
+ * @param {string[]} flags The arguments after `run`.
  * @returns {Promise<number>}
  */
-async function runUnderLock() {
+async function runUnderLock(flags) {
   // Read the script first: a repo with no `review:steps` fails at once, not
   // after a turn in the queue.
   const stepsCmd = readStepsCmd();
@@ -90,6 +106,7 @@ async function runUnderLock() {
     holder: { worktree },
     onWait: ({ line }) => console.error(line),
   });
+  if (wantsFull({ args: flags, env: process.env })) clearCaches(worktree);
   return runGate({
     stepsCmd,
     shell: process.env.npm_config_script_shell || true,
@@ -118,9 +135,10 @@ function check() {
 }
 
 /**
- * A Map, so `toString` and other prototype keys are not commands.
+ * A Map, so `toString` and other prototype keys are not commands. Each takes
+ * the arguments after its name (FLAGS has the ones it accepts).
  *
- * @type {Map<string, () => number | Promise<number>>}
+ * @type {Map<string, (flags: string[]) => number | Promise<number>>}
  */
 const COMMANDS = new Map([
   [
@@ -149,12 +167,13 @@ const COMMANDS = new Map([
 async function main(args) {
   const [command = '', ...rest] = args;
   const run = COMMANDS.get(command);
-  if (run === undefined || rest.length > 0) {
+  const accepted = FLAGS.get(command) ?? [];
+  if (run === undefined || rest.some((arg) => !accepted.includes(arg))) {
     console.error(USAGE);
     return 2;
   }
   try {
-    return await run();
+    return await run(rest);
   } catch (err) {
     const message = (err instanceof Error ? err.message : String(err))
       // The lock's own messages carry the prefix already.
