@@ -49,6 +49,18 @@ const actualFs = await vi.importActual('node:fs');
 
 const STAMP = '2026-12-03T18-00-00.000Z';
 
+/**
+ * What every refusal ends with: run the sync again the way the install check
+ * says to, detached and in the main folder. A foreground run that a tool's
+ * timeout cuts off mid-install leaves the shared install half-written. A
+ * detached run returns at once, so the message also names the lines to wait
+ * for in its log: a failed sync logs `failed`, not either success line.
+ */
+const DETACHED_RERUN =
+  'then run `node scripts/sync-deps.mjs --detach --log .claude/main-ff.log` in the main folder again';
+const RERUN_WAIT =
+  'wait for `sync-deps: synced`, `sync-deps: deps in sync` or `sync-deps: failed` there';
+
 /** Fixture checkouts made by this file, removed after each test. */
 const roots = [];
 
@@ -259,9 +271,9 @@ describe('sweepInstall', () => {
 
     expect(() => sweepInstall(root, STAMP)).toThrow(/\.npm-ci-moved is a link/);
     // The error names the way out: unlink it (never `rm -r`, which would
-    // follow the link), then run the sync again.
+    // follow the link), then run the sync again, detached.
     expect(() => sweepInstall(root, STAMP)).toThrow(
-      /`unlink \.npm-ci-moved` in Git Bash, never `rm -r`.*`node scripts\/sync-deps\.mjs`/s,
+      `\`unlink .npm-ci-moved\` in Git Bash, never \`rm -r\`), ${DETACHED_RERUN} (it returns at once and logs to that file: ${RERUN_WAIT}).`,
     );
 
     expect(readFileSync(keep, 'utf8')).toBe('victim data');
@@ -281,7 +293,7 @@ describe('sweepInstall', () => {
 
     expect(() => sweepInstall(root, STAMP)).toThrow(/is not a folder/);
     expect(() => sweepInstall(root, STAMP)).toThrow(
-      /delete it.*`node scripts\/sync-deps\.mjs`/is,
+      `Delete it, ${DETACHED_RERUN} (it returns at once and logs to that file: ${RERUN_WAIT}).`,
     );
 
     expect(existsSync(plain)).toBe(true);
@@ -301,7 +313,7 @@ describe('sweepInstall', () => {
     expect(() => sweepInstall(root, STAMP)).toThrow(/EPERM/);
     // Nothing says to delete what could not even be looked at.
     expect(() => sweepInstall(root, STAMP)).toThrow(
-      /find out why.*`node scripts\/sync-deps\.mjs`/is,
+      `Find out why, ${DETACHED_RERUN} (it returns at once and logs to that file: ${RERUN_WAIT}).`,
     );
 
     expect(existsSync(plain)).toBe(true);

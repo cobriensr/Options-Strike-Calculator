@@ -195,6 +195,10 @@ describe('check-deps-sync CLI', () => {
     expect(stdout).toContain(
       `run \`node scripts/sync-deps.mjs --detach --log .claude/main-ff.log\` in ${root}`,
     );
+    // A failed sync logs `sync-deps: failed` and neither success line.
+    expect(stdout).toContain(
+      'wait for `sync-deps: synced` or `sync-deps: deps in sync` there, or `sync-deps: failed` and the lines after it)',
+    );
   });
 
   it('is silent and exits 0 when the install matches the lock', () => {

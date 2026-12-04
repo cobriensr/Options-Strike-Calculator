@@ -234,10 +234,13 @@ function whereLines({ root, owner }) {
  * running finishes first. Not a bare `npm ci`, which would race it. And not a
  * foreground run: a tool with a timeout (a Claude Bash call has 120 s) would cut
  * `npm ci` off mid-install and leave the shared install half-written, so it is
- * started detached, which returns at once and appends to the log.
+ * started detached, which returns at once and appends to the log. The wait
+ * names the failure line too: a failed sync logs `sync-deps: failed: ...` and
+ * neither success line, so a reader that waited only for those would wait
+ * forever.
  */
 function syncFix(owner) {
-  return `run \`node scripts/sync-deps.mjs --detach --log .claude/main-ff.log\` in ${owner} (it queues on the gate lock, so it waits for a running gate or sync instead of racing it, returns at once, and logs to that file: wait for \`sync-deps: synced\` or \`sync-deps: deps in sync\` there)`;
+  return `run \`node scripts/sync-deps.mjs --detach --log .claude/main-ff.log\` in ${owner} (it queues on the gate lock, so it waits for a running gate or sync instead of racing it, returns at once, and logs to that file: wait for \`sync-deps: synced\` or \`sync-deps: deps in sync\` there, or \`sync-deps: failed\` and the lines after it)`;
 }
 
 /**

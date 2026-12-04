@@ -961,10 +961,17 @@ describe('when npm ci fails on files that are held open', () => {
     expect(stdout).toMatch(
       logged('failed: .*\\.npm-ci-moved is a link: not moving files into it'),
     );
-    // The way out: remove the link without following it, then run it again.
+    // The way out: remove the link without following it, then run the sync
+    // again, detached and in the main folder, and wait for the log's last
+    // line (a failed sync logs `failed`, not either success line).
     expect(stdout).toContain('unlink .npm-ci-moved');
     expect(stdout).toContain('never `rm -r`');
-    expect(stdout).toContain('node scripts/sync-deps.mjs');
+    expect(stdout).toContain(
+      'then run `node scripts/sync-deps.mjs --detach --log .claude/main-ff.log` in the main folder again',
+    );
+    expect(stdout).toContain(
+      'wait for `sync-deps: synced`, `sync-deps: deps in sync` or `sync-deps: failed` there',
+    );
     // What is left of node_modules, and what to do about it, as for any other
     // failure that leaves the install out of step: the sweep threw here.
     const after = expectCheckAfter(

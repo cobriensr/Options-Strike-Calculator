@@ -116,10 +116,12 @@ const text = (result) => result.lines.join('\n');
  * The fix for an install that is stale for the folder that holds it: the sync
  * script, which queues on the gate lock, not `npm ci` run by hand, and started
  * detached: a foreground run that a tool's timeout cuts off mid-install leaves
- * the shared install half-written.
+ * the shared install half-written. The wait names the failure line too: a
+ * failed sync logs `sync-deps: failed: ...` and neither success line, so a
+ * reader that waited only for those would wait forever.
  */
 const syncFix = (owner) =>
-  `run \`node scripts/sync-deps.mjs --detach --log .claude/main-ff.log\` in ${owner} (it queues on the gate lock, so it waits for a running gate or sync instead of racing it, returns at once, and logs to that file: wait for \`sync-deps: synced\` or \`sync-deps: deps in sync\` there)`;
+  `run \`node scripts/sync-deps.mjs --detach --log .claude/main-ff.log\` in ${owner} (it queues on the gate lock, so it waits for a running gate or sync instead of racing it, returns at once, and logs to that file: wait for \`sync-deps: synced\` or \`sync-deps: deps in sync\` there, or \`sync-deps: failed\` and the lines after it)`;
 
 /**
  * Lockfile bodies whose `packages` map holds a value that is not an object.
@@ -518,6 +520,20 @@ describe('checkDepsSync: a checkout that holds its own install', () => {
     );
     expect(text(result)).toContain(`Fix: ${syncFix(root)}.`);
     expect(text(result)).not.toContain('npm ci');
+  });
+
+  // sync-deps.mjs logs `failed: ...` (then the check's lines) when the install
+  // step fails, and `synced` or `deps in sync` only on success.
+  it('tells the reader to wait for the failure line as well as the two success lines', () => {
+    const root = ownCheckout(LOCK_B, LOCK_A);
+
+    const fix = checkDepsSync(root).lines.find((line) =>
+      line.startsWith('Fix:'),
+    );
+
+    expect(fix).toContain('wait for `sync-deps: synced`');
+    expect(fix).toContain('`sync-deps: deps in sync`');
+    expect(fix).toContain('`sync-deps: failed` and the lines after it');
   });
 
   it('names a missing package and an extra one as well as a version that differs', () => {

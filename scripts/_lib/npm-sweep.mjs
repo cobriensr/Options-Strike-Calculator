@@ -72,8 +72,15 @@ function clearFile(file, ctx) {
   ctx.result.movedTo = ctx.target;
 }
 
-/** What to do once `<root>/.npm-ci-moved` is dealt with. */
-const RERUN = 'then run `node scripts/sync-deps.mjs` again.';
+/**
+ * What to do once `<root>/.npm-ci-moved` is dealt with: the sync again, the way
+ * the install check says to start it. Detached, because a foreground run that
+ * a tool's timeout cuts off mid-install leaves the shared install
+ * half-written; and a detached run returns at once, so the text names the log
+ * lines that end it (a failed sync logs `failed`, not either success line).
+ */
+const RERUN =
+  'then run `node scripts/sync-deps.mjs --detach --log .claude/main-ff.log` in the main folder again (it returns at once and logs to that file: wait for `sync-deps: synced`, `sync-deps: deps in sync` or `sync-deps: failed` there).';
 
 /**
  * Why `<root>/.npm-ci-moved` may not be used, or null when it may: it is a
