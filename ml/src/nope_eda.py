@@ -43,8 +43,10 @@ except ImportError:
     sys.exit(1)
 
 from utils import (  # noqa: E402
+    EOD_TIMING,
     ML_ROOT,
     NOPE_FEATURES,
+    POST_CUT_COLUMNS,
     filter_by_completeness,
     load_data,
     save_section_findings,
@@ -86,6 +88,11 @@ COLORS = {
 
 MIN_N_FOR_TEST = 10  # Below this, we note "insufficient data" rather than test.
 
+# Q3 (nope_am_sign_flips) and Q4 (nope_am_cum_delta) test aggregates of the
+# 09:30-11:30 ET window, which closes after the 10:00 CT cut. They stay as
+# research against the day's outcome, and each plot title and saved entry says so.
+EOD_TITLE_SUFFIX = " (end of day, research)"
+
 # ── Data loading ─────────────────────────────────────────────
 
 
@@ -123,6 +130,18 @@ def _insufficient(label: str, n: int) -> None:
 def _has_nope_data(df: pd.DataFrame) -> pd.DataFrame:
     """Subset to rows where nope_t1 is populated."""
     return df[df["nope_t1"].notna()].copy()
+
+
+def _feature_rows() -> list[dict]:
+    """NOPE_FEATURES as saved: one row per column, tagged with its timing when
+    the column is built from data after 10:00 CT (POST_CUT_COLUMNS)."""
+    rows: list[dict] = []
+    for name in NOPE_FEATURES:
+        row: dict = {"feature": name}
+        if name in POST_CUT_COLUMNS:
+            row["timing"] = EOD_TIMING
+        rows.append(row)
+    return rows
 
 
 # ── Q1: Directional predictive power of nope_t1 ──────────────
@@ -304,7 +323,12 @@ def q3_flips_vs_range(df: pd.DataFrame) -> dict:
     d = _has_nope_data(df).dropna(subset=["nope_am_sign_flips", "day_range_pts"])
     if len(d) < MIN_N_FOR_TEST:
         _insufficient("Q3", len(d))
-        return {"question": "q3", "status": "insufficient_data", "n": len(d)}
+        return {
+            "question": "q3",
+            "status": "insufficient_data",
+            "n": len(d),
+            "timing": EOD_TIMING,
+        }
 
     flips = d["nope_am_sign_flips"].astype(float)
     rng = d["day_range_pts"].astype(float)
@@ -321,7 +345,10 @@ def q3_flips_vs_range(df: pd.DataFrame) -> dict:
         ax.plot(xs, np.polyval(coef, xs), color=COLORS["blue"], linestyle="--")
     ax.set_xlabel("AM NOPE sign flips")
     ax.set_ylabel("Day range (pts)")
-    ax.set_title(f"Sign flips vs day range (n={len(d)}, ρ={rho:.2f}, p={p_value:.3f})")
+    ax.set_title(
+        f"Sign flips vs day range (n={len(d)}, ρ={rho:.2f}, p={p_value:.3f})"
+        + EOD_TITLE_SUFFIX
+    )
     plt.savefig(PLOT_DIR / "nope_flips_vs_range.png", dpi=150)
     plt.close(fig)
 
@@ -331,6 +358,7 @@ def q3_flips_vs_range(df: pd.DataFrame) -> dict:
         "n": len(d),
         "spearman_rho": float(rho),
         "p_value": float(p_value),
+        "timing": EOD_TIMING,
     }
 
 
@@ -342,7 +370,12 @@ def q4_cumdelta_vs_move(df: pd.DataFrame) -> dict:
     d = _has_nope_data(df).dropna(subset=["nope_am_cum_delta", "close_vs_open"])
     if len(d) < MIN_N_FOR_TEST:
         _insufficient("Q4", len(d))
-        return {"question": "q4", "status": "insufficient_data", "n": len(d)}
+        return {
+            "question": "q4",
+            "status": "insufficient_data",
+            "n": len(d),
+            "timing": EOD_TIMING,
+        }
 
     cum = d["nope_am_cum_delta"].astype(float)
     move = d["close_vs_open"].astype(float)
@@ -363,6 +396,7 @@ def q4_cumdelta_vs_move(df: pd.DataFrame) -> dict:
     ax.set_ylabel("Close − Open (pts)")
     ax.set_title(
         f"AM cum_delta vs session move (n={len(d)}, r={r:.2f}, p={p_value:.3f})"
+        + EOD_TITLE_SUFFIX
     )
     plt.savefig(PLOT_DIR / "nope_cumdelta_vs_move.png", dpi=150)
     plt.close(fig)
@@ -373,6 +407,7 @@ def q4_cumdelta_vs_move(df: pd.DataFrame) -> dict:
         "n": len(d),
         "pearson_r": float(r),
         "p_value": float(p_value),
+        "timing": EOD_TIMING,
     }
 
 
@@ -454,7 +489,7 @@ def main() -> None:
             {
                 "status": "no_data",
                 "note": "NOPE columns empty in training_features — backfill and build-features needed.",
-                "features": NOPE_FEATURES,
+                "features": _feature_rows(),
             },
         )
         return
@@ -462,7 +497,7 @@ def main() -> None:
     findings = {
         "n_rows_total": int(len(df)),
         "n_rows_with_nope": int(_has_nope_data(df).shape[0]),
-        "features": NOPE_FEATURES,
+        "features": _feature_rows(),
         "results": {},
     }
     findings["results"]["q1"] = q1_direction_by_sign(df)

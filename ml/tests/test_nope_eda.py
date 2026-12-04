@@ -182,6 +182,145 @@ def test_q5_returns_bucket_means(plot_dir) -> None:
     assert (plot_dir / "nope_magnitude_vs_move.png").exists()
 
 
+# ── End-of-day labels ───────────────────────────────────────
+#
+# nope_am_sign_flips and nope_am_cum_delta are aggregates of the 09:30-11:30 ET
+# window (to 10:30 CT), so no 10:00 CT model may read them. Q3 and Q4 still
+# test them against the day's outcome, as research, and say so.
+
+EOD_TIMING = "end of day (research)"
+EOD_TITLE_SUFFIX = " (end of day, research)"
+
+_LABELLED = [
+    (q3_flips_vs_range, "nope_flips_vs_range.png"),
+    (q4_cumdelta_vs_move, "nope_cumdelta_vs_move.png"),
+]
+_MORNING = [
+    (q1_direction_by_sign, "nope_direction_by_sign.png"),
+    (q2_mt_agreement, "nope_mt_agreement.png"),
+    (q5_magnitude_vs_move, "nope_magnitude_vs_move.png"),
+]
+
+
+@pytest.fixture()
+def titles(monkeypatch) -> dict[str, str]:
+    """The title of each plot, by file name, as it was when the plot was saved.
+
+    The q* functions close the figure right after savefig, so the title is read
+    off the open one. The real savefig still runs, into the tmp PLOT_DIR.
+    """
+    import matplotlib.pyplot as plt
+
+    seen: dict[str, str] = {}
+    original = plt.savefig
+
+    def spy(fname, *args, **kwargs):
+        seen[str(fname).replace("\\", "/").rsplit("/", 1)[-1]] = (
+            plt.gcf().axes[0].get_title()
+        )
+        return original(fname, *args, **kwargs)
+
+    monkeypatch.setattr(plt, "savefig", spy)
+    return seen
+
+
+@pytest.mark.parametrize(("func", "png"), _LABELLED)
+def test_end_of_day_plots_say_so_in_the_title(func, png, titles) -> None:
+    func(_make_nope_df(40))
+
+    assert titles[png].endswith(EOD_TITLE_SUFFIX)
+
+
+@pytest.mark.parametrize(("func", "png"), _MORNING)
+def test_morning_plots_carry_no_end_of_day_label(func, png, titles) -> None:
+    func(_make_nope_df(40))
+
+    assert "end of day" not in titles[png]
+
+
+@pytest.mark.parametrize(("func", "png"), _LABELLED)
+def test_end_of_day_results_carry_the_timing(func, png) -> None:
+    result = func(_make_nope_df(40))
+
+    assert result["timing"] == EOD_TIMING
+
+
+@pytest.mark.parametrize(("func", "png"), _LABELLED)
+def test_end_of_day_questions_carry_it_when_skipped_too(func, png) -> None:
+    result = func(_make_empty_nope_df())
+
+    assert result["status"] == "insufficient_data"
+    assert result["timing"] == EOD_TIMING
+
+
+@pytest.mark.parametrize(("func", "png"), _MORNING)
+def test_morning_results_carry_no_timing(func, png) -> None:
+    assert func(_make_nope_df(40)).get("timing") is None
+    assert func(_make_empty_nope_df()).get("timing") is None
+
+
+class TestSavedFeatureRows:
+    """The saved `features` list names every NOPE column, and says which ones no
+    10:00 CT model may read."""
+
+    @staticmethod
+    def _run_main(monkeypatch, frame: pd.DataFrame) -> dict:
+        saved: dict[str, dict] = {}
+        monkeypatch.setattr(nope_eda, "load_data_nope", lambda: frame)
+        monkeypatch.setattr(
+            nope_eda,
+            "save_section_findings",
+            lambda name, data: saved.update({name: data}),
+        )
+        nope_eda.main()
+        return saved["nope_eda"]
+
+    @staticmethod
+    def _timings(rows: list[dict]) -> dict[str, object]:
+        return {row["feature"]: row.get("timing") for row in rows}
+
+    def test_every_nope_column_is_a_row_tagged_by_the_post_cut_set(
+        self, monkeypatch
+    ) -> None:
+        from utils import NOPE_FEATURES, POST_CUT_COLUMNS
+
+        findings = self._run_main(monkeypatch, _make_nope_df(40))
+
+        timings = self._timings(findings["features"])
+        assert list(timings) == NOPE_FEATURES
+        for name, timing in timings.items():
+            assert timing == (EOD_TIMING if name in POST_CUT_COLUMNS else None), name
+
+    def test_the_two_columns_behind_q3_and_q4_are_tagged_the_morning_ones_not(
+        self, monkeypatch
+    ) -> None:
+        timings = self._timings(
+            self._run_main(monkeypatch, _make_nope_df(40))["features"]
+        )
+
+        assert timings["nope_am_sign_flips"] == EOD_TIMING
+        assert timings["nope_am_cum_delta"] == EOD_TIMING
+        assert timings["nope_t1"] is None
+        assert timings["nope_t2"] is None
+
+    def test_the_no_data_save_lists_the_same_rows(self, monkeypatch) -> None:
+        findings = self._run_main(monkeypatch, _make_empty_nope_df())
+
+        assert findings["status"] == "no_data"
+        timings = self._timings(findings["features"])
+        assert timings["nope_am_sign_flips"] == EOD_TIMING
+        assert timings["nope_t1"] is None
+
+    def test_the_q3_and_q4_results_are_saved_with_their_timing(
+        self, monkeypatch
+    ) -> None:
+        results = self._run_main(monkeypatch, _make_nope_df(40))["results"]
+
+        assert results["q3"]["timing"] == EOD_TIMING
+        assert results["q4"]["timing"] == EOD_TIMING
+        assert results["q1"].get("timing") is None
+
+
 # ── Data loading keeps only complete days ───────────────────────────
 
 
