@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04T17:54:17+00:00",
+  "generated_at": "2026-12-04T18:47:39+00:00",
   "dataset": {
     "total_days": 150,
     "labeled_days": 22,
@@ -466,27 +466,27 @@
       {
         "name": "nope_cumdelta_vs_move",
         "generated": true,
-        "file_size_kb": 55.1
+        "file_size_kb": 93.9
       },
       {
         "name": "nope_direction_by_sign",
         "generated": true,
-        "file_size_kb": 44.2
+        "file_size_kb": 44.7
       },
       {
         "name": "nope_flips_vs_range",
         "generated": true,
-        "file_size_kb": 51.8
+        "file_size_kb": 71.1
       },
       {
         "name": "nope_magnitude_vs_move",
         "generated": true,
-        "file_size_kb": 32.8
+        "file_size_kb": 31.0
       },
       {
         "name": "nope_mt_agreement",
         "generated": true,
-        "file_size_kb": 47.5
+        "file_size_kb": 47.6
       },
       {
         "name": "payoff_eda_distributions",
@@ -512,11 +512,6 @@
         "name": "periscope_target_touch_2026-05-21",
         "generated": true,
         "file_size_kb": 57.8
-      },
-      {
-        "name": "phase2_shap",
-        "generated": true,
-        "file_size_kb": 80.0
       },
       {
         "name": "pin_composite",
@@ -679,7 +674,7 @@
         "file_size_kb": 97.0
       }
     ],
-    "count": 84
+    "count": 83
   },
   "backtest": {
     "strategies": {
