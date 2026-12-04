@@ -1201,7 +1201,7 @@ describe('the dry run', () => {
     });
     const text = formatReport(result);
     expect(text).toContain(
-      'no pick (feature_completeness 0: the date leaves training)',
+      'no pick (feature_completeness 0: the date leaves training, and the snapshot features stay NULL, except that spx_open may come back from outcomes)',
     );
     expect(text).toContain('9:45 AM CT');
     expect(text).toContain(BLANK_COLUMNS.join(', '));
@@ -3509,7 +3509,7 @@ describe('the report of a by-hand plan', () => {
 
     // Rows, none trusted by 10:00 CT: the build stores completeness 0.
     expect(lineOf(text, '2026-02-02')).toBe(
-      '2026-02-02: check by hand (no trusted snapshot of the date holds the stored values), forced by --by-hand -> no pick (feature_completeness 0: the date leaves training)',
+      '2026-02-02: check by hand (no trusted snapshot of the date holds the stored values), forced by --by-hand -> no pick (feature_completeness 0: the date leaves training, and the snapshot features stay NULL, except that spx_open may come back from outcomes)',
     );
     // No row: the cron leaves the snapshot keys out and scores the other groups.
     expect(lineOf(text, '2026-01-05')).toBe(
@@ -3596,12 +3596,13 @@ const takesNoRows =
   };
 
 /**
- * The cron’s rebuild of a date, chosen by the market_snapshots rows the date has
- * when it runs, as the cron’s own code chooses: with rows and none trusted (every row
- * a test seeds that way is after 10:00 CT, and the plan’s `newPick` null says
- * the real rule agrees) it flags no pick and stores completeness 0; with no row
- * it flags nothing and stores the other groups’ `share`, with the open from
- * `outcomes` if there is one. The same split the cron makes on its own read.
+ * The cron’s rebuild of a date, chosen by the market_snapshots rows the date
+ * has when it runs, as the cron’s own code chooses. With rows and none trusted
+ * (every row a test seeds that way is after 10:00 CT, and the plan’s `newPick`
+ * null says the real rule agrees) it flags no pick and stores completeness 0.
+ * With no row it flags nothing and stores the other groups’ `share`, with the
+ * open from `outcomes` if there is one. The same split the cron makes on its
+ * own read.
  */
 const rebuildByRows =
   (share: string, outcomesOpen: string | null) =>
@@ -3717,7 +3718,7 @@ describe('the dry run of a by-hand date', () => {
   const ZERO_ROW_TEXT =
     'no pick (no market_snapshots row: the snapshot features stay NULL, except that spx_open may come back from outcomes, and the cron computes feature_completeness from the other groups)';
   const ROWS_TEXT =
-    'no pick (feature_completeness 0: the date leaves training)';
+    'no pick (feature_completeness 0: the date leaves training, and the snapshot features stay NULL, except that spx_open may come back from outcomes)';
   // The cron's rebuild is read off the rows each date was seeded with (see
   // `rebuildByRows`), so a row below cannot be paired with the wrong stand-in.
   // `share` is what the other groups would score; with rows it must not matter.

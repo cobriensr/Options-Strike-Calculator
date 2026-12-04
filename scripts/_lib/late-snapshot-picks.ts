@@ -814,15 +814,17 @@ export interface ReportInput {
 
 /**
  * Where the rebuild takes a date's features from: the new pick, or what no pick
- * means. With rows and none trusted the build stores completeness 0 and the date
- * leaves training. With no row at all (a forced date only) it sets no no-pick
- * flag: the snapshot keys are absent, and completeness is the other groups'.
+ * means. With rows and none trusted the build stores completeness 0 and the
+ * date leaves training. With no row at all (a forced date only) it sets no
+ * no-pick flag: the snapshot keys are absent, and completeness is the other
+ * groups'. In both, `spx_open` may still come back from `outcomes` (the
+ * build's fallback).
  */
 function pickText(d: DatePlan): string {
   if (d.newPick != null) return refText(d.newPick);
   return d.snapshotRows === 0
     ? 'no pick (no market_snapshots row: the snapshot features stay NULL, except that spx_open may come back from outcomes, and the cron computes feature_completeness from the other groups)'
-    : 'no pick (feature_completeness 0: the date leaves training)';
+    : 'no pick (feature_completeness 0: the date leaves training, and the snapshot features stay NULL, except that spx_open may come back from outcomes)';
 }
 
 export function formatReport(result: ReportInput): string {
