@@ -242,8 +242,9 @@ Phase 0 ships first. It must be live, with the Vercel setting on, before Phase 3
 
 - [ ] **Step 1: Write the failing test.**
   - `pass-cached.txt` is `pass.txt` with every Prettier timing line in the warm form `<file> 0ms (unchanged) (cached)`. That is the line `legacy-cli.mjs:5873-5875` prints.
-  - The test: summarizing it gives every stage `pass`.
-- [ ] **Step 2:** Run `npx vitest run scripts/_lib/review-summary.test.mjs`. Expected: FAIL. `prettier` reads `fail` ("no result") or later stages read `not reached`.
+  - The test: summarizing it gives every stage `pass`. This one passes even with the old regex, because `parseReviewLog` marks every stage before the last one reached as `pass` (Task 1.1 report).
+  - The failing test: a log cut off inside a warm Prettier stage. With the old regex it blames `type-check` and reports `prettier` as `not reached`; with the new one `prettier` is the stage reached.
+- [ ] **Step 2:** Run `npx vitest run scripts/_lib/review-summary.test.mjs`. Expected: FAIL on the cut-off `(cached)` log only.
 - [ ] **Step 3:** Set `PRETTIER_TIMING` to `/^\S+ \d+(?:\.\d+)?ms(?: \([a-z]+\))*$/`. In `review:steps`:
   - ESLint becomes `eslint . --cache --cache-strategy content --cache-location .cache/eslint/`.
   - Prettier becomes `prettier --write --cache --cache-location .cache/prettier/.prettier-cache "**/*.{ts,tsx,js,jsx,mjs,cjs}"`.
