@@ -16,6 +16,7 @@
 
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -36,6 +37,7 @@ vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
+    lstatSync: vi.fn(actual.lstatSync),
     readdirSync: vi.fn(actual.readdirSync),
     unlinkSync: vi.fn(actual.unlinkSync),
     renameSync: vi.fn(actual.renameSync),
@@ -60,6 +62,7 @@ function makeRoot() {
 
 afterEach(() => {
   // Back to the wrapped real functions, whatever a test left queued.
+  vi.mocked(lstatSync).mockReset();
   vi.mocked(readdirSync).mockReset();
   vi.mocked(unlinkSync).mockReset();
   vi.mocked(renameSync).mockReset();
@@ -245,6 +248,54 @@ describe('sweepInstall', () => {
     expect(vi.mocked(unlinkSync)).not.toHaveBeenCalled();
   });
 
+  it('refuses a .npm-ci-moved that is a link before clearing anything, and leaves the folder behind it alone', () => {
+    const root = makeRoot();
+    const victim = makeRoot();
+    const keep = put(victim, 'sub/keep.txt', 'victim data');
+    const held = put(root, 'node_modules/a/held.node');
+    const plain = put(root, 'node_modules/b/index.js');
+    symlinkSync(victim, path.join(root, MOVED_DIR), 'junction');
+    holdFiles([held]);
+
+    expect(() => sweepInstall(root, STAMP)).toThrow(/\.npm-ci-moved is a link/);
+
+    expect(readFileSync(keep, 'utf8')).toBe('victim data');
+    expect(actualFs.readdirSync(victim)).toEqual(['sub']);
+    // Nothing was cleared, so nothing in node_modules is gone either.
+    expect(existsSync(held)).toBe(true);
+    expect(existsSync(plain)).toBe(true);
+    expect(vi.mocked(unlinkSync)).not.toHaveBeenCalled();
+    expect(vi.mocked(renameSync)).not.toHaveBeenCalled();
+    expect(vi.mocked(rmSync)).not.toHaveBeenCalled();
+  });
+
+  it('refuses a .npm-ci-moved that is a file, before clearing anything', () => {
+    const root = makeRoot();
+    const plain = put(root, 'node_modules/b/index.js');
+    const stray = put(root, MOVED_DIR, 'not a folder');
+
+    expect(() => sweepInstall(root, STAMP)).toThrow(/is not a folder/);
+
+    expect(existsSync(plain)).toBe(true);
+    expect(readFileSync(stray, 'utf8')).toBe('not a folder');
+    expect(vi.mocked(unlinkSync)).not.toHaveBeenCalled();
+  });
+
+  it('refuses, naming the code, a .npm-ci-moved it cannot inspect, before clearing anything', () => {
+    const root = makeRoot();
+    const plain = put(root, 'node_modules/b/index.js');
+    const base = path.join(root, MOVED_DIR);
+    vi.mocked(lstatSync).mockImplementation((file, ...rest) => {
+      if (file === base) throw errorWith('EPERM');
+      return actualFs.lstatSync(file, ...rest);
+    });
+
+    expect(() => sweepInstall(root, STAMP)).toThrow(/EPERM/);
+
+    expect(existsSync(plain)).toBe(true);
+    expect(vi.mocked(unlinkSync)).not.toHaveBeenCalled();
+  });
+
   it('does nothing when there is no node_modules', () => {
     const root = makeRoot();
 
@@ -289,7 +340,11 @@ describe('removeOldMoved', () => {
     put(root, `${MOVED_DIR}/2026-12-01T10-00-00.000Z/a/old.node`);
     put(root, `${MOVED_DIR}/2026-12-02T10-00-00.000Z/b/old.exe`);
 
-    expect(removeOldMoved(root)).toEqual({ removed: 2, kept: [] });
+    expect(removeOldMoved(root)).toEqual({
+      removed: 2,
+      kept: [],
+      refused: null,
+    });
     expect(actualFs.readdirSync(path.join(root, MOVED_DIR))).toEqual([]);
   });
 
@@ -308,6 +363,7 @@ describe('removeOldMoved', () => {
     expect(result).toEqual({
       removed: 1,
       kept: ['2026-12-02T10-00-00.000Z'],
+      refused: null,
     });
     expect(existsSync(stuck)).toBe(true);
     expect(
@@ -318,7 +374,11 @@ describe('removeOldMoved', () => {
   it('does nothing when no sync has moved anything yet', () => {
     const root = makeRoot();
 
-    expect(removeOldMoved(root)).toEqual({ removed: 0, kept: [] });
+    expect(removeOldMoved(root)).toEqual({
+      removed: 0,
+      kept: [],
+      refused: null,
+    });
     expect(existsSync(path.join(root, MOVED_DIR))).toBe(false);
   });
 
@@ -331,7 +391,11 @@ describe('removeOldMoved', () => {
       return actualFs.readdirSync(dir, ...rest);
     });
 
-    expect(removeOldMoved(root)).toEqual({ removed: 0, kept: [MOVED_DIR] });
+    expect(removeOldMoved(root)).toEqual({
+      removed: 0,
+      kept: [MOVED_DIR],
+      refused: null,
+    });
     expect(vi.mocked(rmSync)).not.toHaveBeenCalled();
   });
 
@@ -340,7 +404,62 @@ describe('removeOldMoved', () => {
     const stray = put(root, `${MOVED_DIR}/notes.txt`);
     put(root, `${MOVED_DIR}/2026-12-01T10-00-00.000Z/a.node`);
 
-    expect(removeOldMoved(root)).toEqual({ removed: 1, kept: [] });
+    expect(removeOldMoved(root)).toEqual({
+      removed: 1,
+      kept: [],
+      refused: null,
+    });
     expect(existsSync(stray)).toBe(true);
+  });
+
+  it('touches nothing in a .npm-ci-moved that is a link, and reports it as refused', () => {
+    const root = makeRoot();
+    const victim = makeRoot();
+    const keep = put(victim, 'sub/keep.txt', 'victim data');
+    symlinkSync(victim, path.join(root, MOVED_DIR), 'junction');
+
+    const result = removeOldMoved(root);
+
+    expect(result).toEqual({
+      removed: 0,
+      kept: [],
+      refused: expect.stringMatching(/\.npm-ci-moved is a link/),
+    });
+    // The folder it points at, and what is in it, is as it was.
+    expect(readFileSync(keep, 'utf8')).toBe('victim data');
+    expect(actualFs.readdirSync(victim)).toEqual(['sub']);
+    expect(vi.mocked(rmSync)).not.toHaveBeenCalled();
+  });
+
+  it('touches nothing in a .npm-ci-moved that is a file, and reports it as refused', () => {
+    const root = makeRoot();
+    const stray = put(root, MOVED_DIR, 'not a folder');
+
+    const result = removeOldMoved(root);
+
+    expect(result).toEqual({
+      removed: 0,
+      kept: [],
+      refused: expect.stringMatching(/is not a folder/),
+    });
+    expect(readFileSync(stray, 'utf8')).toBe('not a folder');
+    expect(vi.mocked(rmSync)).not.toHaveBeenCalled();
+  });
+
+  it('reports a .npm-ci-moved it cannot inspect as refused, naming the code, and does not throw', () => {
+    const root = makeRoot();
+    const base = path.join(root, MOVED_DIR);
+    put(root, `${MOVED_DIR}/2026-12-01T10-00-00.000Z/a.node`);
+    vi.mocked(lstatSync).mockImplementation((file, ...rest) => {
+      if (file === base) throw errorWith('EPERM');
+      return actualFs.lstatSync(file, ...rest);
+    });
+
+    expect(removeOldMoved(root)).toEqual({
+      removed: 0,
+      kept: [],
+      refused: expect.stringMatching(/EPERM/),
+    });
+    expect(vi.mocked(rmSync)).not.toHaveBeenCalled();
   });
 });

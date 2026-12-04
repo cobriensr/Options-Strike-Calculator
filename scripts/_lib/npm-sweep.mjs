@@ -10,7 +10,9 @@
  * deleted, with other held files perhaps still in it. A held file cannot be
  * deleted but can be renamed on the same drive, so the sweep deletes what it
  * can and moves each file it cannot to `<root>/.npm-ci-moved/<stamp>/`, where
- * it keeps its path below node_modules. Then `npm ci` runs again.
+ * it keeps its path below node_modules. Then `npm ci` runs again. (A failure
+ * with ENOTEMPTY, a folder something wrote into while npm deleted it, gets
+ * the same sweep; there is usually nothing in it to move.)
  *
  * Node builtins only: it must run when node_modules is half deleted.
  */
@@ -70,6 +72,26 @@ function clearFile(file, ctx) {
   ctx.result.movedTo = ctx.target;
 }
 
+/**
+ * Why `<root>/.npm-ci-moved` may not be used, or null when it may: it is a
+ * link (a junction someone pointed at another folder would have the sweep
+ * move files into it, and the cleanup delete what is in it) or something
+ * other than a folder. Not existing is fine: the first move creates it.
+ */
+function movedDirProblem(root) {
+  const base = path.join(root, MOVED_DIR);
+  let info;
+  try {
+    info = lstatSync(base);
+  } catch (err) {
+    const code = codeOf(err);
+    return code === 'ENOENT' ? null : `${base} cannot be inspected (${code})`;
+  }
+  if (info.isSymbolicLink()) return `${base} is a link`;
+  if (!info.isDirectory()) return `${base} is not a folder`;
+  return null;
+}
+
 /** Remove `dir` when nothing is left in it. */
 function removeIfEmpty(dir) {
   try {
@@ -112,7 +134,9 @@ function clearEntries(dir, ctx) {
  * as stuck and the sweep goes on. A file that has vanished is ignored.
  *
  * Throws when node_modules is a link, before touching anything: the shared
- * install a worktree's junction points at is never swept through it.
+ * install a worktree's junction points at is never swept through it. Throws
+ * the same way when `.npm-ci-moved` is a link or not a folder: files are never
+ * moved through it.
  *
  * @param {string} root
  * @param {string} stamp a folder name for this sync's moved files
@@ -137,6 +161,10 @@ export function sweepInstall(root, stamp) {
   if (info.isSymbolicLink()) {
     throw new Error(`${modules} is a link: not sweeping through it`);
   }
+  const problem = movedDirProblem(root);
+  if (problem !== null) {
+    throw new Error(`${problem}: not moving files into it`);
+  }
   clearEntries(modules, {
     modules,
     target: path.join(root, MOVED_DIR, stamp),
@@ -148,21 +176,26 @@ export function sweepInstall(root, stamp) {
 /**
  * Remove the folders earlier syncs left under `<root>/.npm-ci-moved`, skipping
  * any that are still held (a file in it that a process has open): that folder
- * is named in `kept` and the next sync tries again. Never throws: this is
- * housekeeping, and a failure here must not stop the install.
+ * is named in `kept` and the next sync tries again. Touches nothing, and says
+ * why in `refused`, when `.npm-ci-moved` is a link or not a folder: what it
+ * points at is not this sync's to delete. Never throws: this is housekeeping,
+ * and a failure here must not stop the install.
  *
  * @param {string} root
- * @returns {{ removed: number, kept: string[] }}
+ * @returns {{ removed: number, kept: string[], refused: string | null }}
  */
 export function removeOldMoved(root) {
   const base = path.join(root, MOVED_DIR);
+  const refused = movedDirProblem(root);
+  if (refused !== null) return { removed: 0, kept: [], refused };
   let entries;
   try {
     entries = readdirSync(base, { withFileTypes: true });
   } catch (err) {
     // No sync has moved anything yet.
-    if (codeOf(err) === 'ENOENT') return { removed: 0, kept: [] };
-    return { removed: 0, kept: [MOVED_DIR] };
+    if (codeOf(err) === 'ENOENT')
+      return { removed: 0, kept: [], refused: null };
+    return { removed: 0, kept: [MOVED_DIR], refused: null };
   }
   let removed = 0;
   const kept = [];
@@ -175,5 +208,5 @@ export function removeOldMoved(root) {
       kept.push(entry.name);
     }
   }
-  return { removed, kept };
+  return { removed, kept, refused: null };
 }
