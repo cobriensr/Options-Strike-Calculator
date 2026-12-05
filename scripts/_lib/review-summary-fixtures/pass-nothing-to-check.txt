@@ -1,0 +1,11 @@
+
+> 0dte-strike-calculator@1.0.0 prereview
+> node scripts/check-deps-sync.mjs
+
+
+> 0dte-strike-calculator@1.0.0 review
+> node scripts/review-gate.mjs run
+
+review-gate: plan docs, 1 changed files since origin/main (merge-base 2fee9bc82); --full runs everything
+review-gate: nothing to check for this plan; --full runs everything
+review-gate: sealed tree 40ed7c40da4851773c1dfd8d58b880042a0bb7ac (HEAD 2fee9bc82f4bce85bc8c323c3bdcca794d639dbf)

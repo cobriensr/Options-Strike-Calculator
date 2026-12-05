@@ -1,0 +1,56 @@
+
+> 0dte-strike-calculator@1.0.0 prereview
+> node scripts/check-deps-sync.mjs
+
+
+> 0dte-strike-calculator@1.0.0 review
+> node scripts/review-gate.mjs run
+
+review-gate: plan scripts, 1 changed files since origin/main (merge-base 2fee9bc82); --full runs everything
+
+> 0dte-strike-calculator@1.0.0 type-check:scripts
+> tsc --noEmit -p tsconfig.scripts.json --incremental --tsBuildInfoFile .cache/tsc/scripts.tsbuildinfo
+
+api/__tests__/alert-thresholds.test.ts 60ms (unchanged)
+api/__tests__/db-positions.test.ts 5ms (unchanged)
+api/__tests__/gexbot-eod.test.ts 32ms (unchanged)
+api/__tests__/periscope-lessons.test.ts 36ms (unchanged)
+api/__tests__/validation/lottery.test.ts 19ms (unchanged)
+api/_lib/futures-volume-refresh.ts 3ms (unchanged)
+api/_lib/url-ends.ts 1ms (unchanged)
+api/cron/monitor-flow-ratio.ts 8ms (unchanged)
+e2e/helpers/calculator.ts 3ms (unchanged)
+scripts/_lib/greek-nope-backfill-stub.mjs 2ms (unchanged)
+scripts/_lib/watch-deploy.mjs 9ms (unchanged)
+scripts/check-coverage-floor.mjs 1ms (unchanged)
+src/__tests__/components/ImageIssues.test.tsx 2ms (unchanged)
+src/__tests__/hooks/useClusterMultiplier.test.ts 14ms (unchanged)
+src/__tests__/Tracker/ArchiveStats.test.tsx 7ms (unchanged)
+src/components/AppHeader/ControlsRow.tsx 5ms (unchanged)
+src/components/GexLandscape/constants.ts 4ms (unchanged)
+src/components/PositionMonitor/ExecutionQuality.tsx 8ms (unchanged)
+src/components/VolatilityCluster/PercentileBar.tsx 2ms (unchanged)
+src/hooks/useUpdateAvailable.ts 1ms (unchanged)
+vite.config.ts 5ms (unchanged)
+
+ RUN  v4.1.12 /repo
+
+{"level":"warn","time":1796435352260,"msg":"Redis not configured — operations will fail at runtime"}
+{"level":"warn","time":1796435352700,"msg":"Redis not configured — operations will fail at runtime"}
+{"level":"warn","time":1796435352749,"msg":"Redis not configured — operations will fail at runtime"}
+{"level":"warn","time":1796435352881,"msg":"Redis not configured — operations will fail at runtime"}
+{"level":"warn","time":1796435352954,"date":"2026-11-25","column":"prev_day_realized_vol_10d","value":13870.662516009827,"type":[10,6],"msg":"feature value does not fit its column"}
+{"level":"warn","time":1796435357357,"msg":"Redis not configured — operations will fail at runtime"}
+{"level":"warn","time":1796435359272,"msg":"Redis not configured — operations will fail at runtime"}
+{"level":"warn","time":1796435360956,"msg":"Redis not configured — operations will fail at runtime"}
+{"level":"warn","time":1796435364317,"msg":"Redis not configured — operations will fail at runtime"}
+{"level":"warn","time":1796435366243,"msg":"Redis not configured — operations will fail at runtime"}
+{"level":"warn","time":1796435371794,"msg":"Redis not configured — operations will fail at runtime"}
+{"level":"warn","time":1796435373080,"msg":"Redis not configured — operations will fail at runtime"}
+
+ Test Files  120 passed (120)
+      Tests  6745 passed (6745)
+   Start at  19:46:43
+   Duration  178.22s (transform 24.89s, setup 4.57s, import 150.20s, tests 963.99s, environment 12ms)
+
+review-gate: sealed tree 07c9df5d94e8fe110d173cf69687c44faf672d34 (HEAD 2fee9bc82f4bce85bc8c323c3bdcca794d639dbf)

@@ -1,0 +1,19 @@
+
+> 0dte-strike-calculator@1.0.0 prereview
+> node scripts/check-deps-sync.mjs
+
+
+> 0dte-strike-calculator@1.0.0 review
+> node scripts/review-gate.mjs run
+
+review-gate: plan guarded, 1 changed files since origin/main (merge-base 2fee9bc82); --full runs everything
+
+ RUN  v4.1.12 /repo
+
+
+ Test Files  1 passed (1)
+      Tests  92 passed (92)
+   Start at  19:51:12
+   Duration  27.05s (transform 57ms, setup 49ms, import 40ms, tests 26.75s, environment 0ms)
+
+review-gate: sealed tree 8fedbba4ed59a2be432a60b7a8a830679b34691a (HEAD 2fee9bc82f4bce85bc8c323c3bdcca794d639dbf)
