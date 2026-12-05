@@ -270,3 +270,64 @@ Each phase is pushed once its review passes. None touches a Railway watch path, 
 - More Playwright workers.
 - Caching `node_modules` across jobs (each job's `npm ci` is about 1 min).
 - The Vercel Deployment Check setting itself. The owner turns it on after Phase 5's timings, then gate-tiers Phase 3 runs.
+
+## As built (2026-12-05)
+
+**Commits on main:**
+
+| Commit | What |
+| --- | --- |
+| `6e1d3e14f` | Phase 1: `.prettierignore`, the ESLint ignores, `audit-ci.jsonc` → `none`, scripts area gains tsx/jsx |
+| `e450c0758` | This spec and its plan |
+| `febe032dc` | Phase 2: `vitest.shard.config.ts` and the shard coverage provider |
+| `5e2357cdc` | Phase 3: format on commit |
+| `2ef431e12` | Phase 4: the split |
+| `e93a362a2` | A follow-up from Phase 4's review: pins for the timeouts, heap, `fail-fast` and job names, and stale job wording |
+| `f339f7bfa` | The final review's fixes. The format step records one file's git failure and goes on to the next file. It re-reads the working copy just before rewriting it, and leaves a copy edited during the hook alone. The test now uses a non-ASCII file name, and comment and README wording is updated |
+| `69c60ac9f` | Follow-ups from that fix's re-review: the comments on LF and on `failed` now match the code, and a test covers a failure in the second whole-tree listing |
+
+**Deviations.**
+
+- The shard config drops `thresholds` with `delete` on a copy of the base's coverage block, because `@typescript-eslint/no-unused-vars` rejects an unused destructured name. The result is the same, and `base` isn't mutated.
+- `readCiJob` also reads `name`, `timeout-minutes`, `env`, `fail-fast` and a step's `if` and `timeout-minutes` (`e93a362a2`). `fail-fast` sits beside `matrix:` at 6 spaces, not under it.
+- The format-on-commit tests gained one case the plan didn't list: a force-added file that `.gitignore` matches is left alone.
+- Commit subjects use `ci(ci):`, since the commit skill requires a scope.
+
+**Coverage.** The first sharded run (47513663645, `2ef431e12`) matches the baseline (47511114064, `5e2357cdc`, the last unsharded run) exactly, and so does the second:
+
+- 970 test files passed, 1 skipped;
+- `All files` 96.52 / 90.75 / 97.65 / 97.87;
+- `coverage floor: OK, 904 files checked`, with the same lowest three files.
+
+**Timings.**
+
+| | Baseline | Run 1 (`2ef431e12`) | Run 2 (`e93a362a2`) |
+| --- | --- | --- | --- |
+| Push → `app` and every E2E leg done | 27.0 min | **6.6 min** | **7.8 min** |
+| Push → Deploy Gate done | 27.4 min | 6.9 min | 8.1 min |
+| Vitest shard steps (1–4) | one 19.0 min job | 3:44, 2:40, 2:45, 3:32 | 4:49, 2:03, 2:05, 3:11 |
+| `app` job (merge step) | — | 1:23 (8 s) | 1:06 (5 s) |
+| E2E test steps (1–2) | 7.7 min job, after `app` | 4:00, 3:36 | 3:27, 3:11 |
+| App Checks (ESLint) | — | 3:55 (1:42) | 5:08 (2:19) |
+| Deploy Gate | 0:20 | 0:17 | 0:13 |
+| Overlap with another run | — | none; 16 jobs, all started at once | none; 16 jobs |
+
+- Both runs are under the 12 min target. Both pushes edited `ci.yml`, so they also started the sidecar, uw-stream and nightly gates (16 jobs), and nothing queued.
+- `npm ci` is about 1 min in every job, so the `app` job's own install is the largest fixed cost left after the slowest shard.
+- App Checks finished before the slowest shard in both runs, so its uncached ESLint step (no `actions/cache`, so `.cache/eslint/` starts empty) costs nothing today.
+
+**Heaviest shard, run 2.** Shard 1's Vitest step (4:49) was 2:11 over the median (2:38). Its five slowest files:
+
+| File | Time |
+| --- | --- |
+| `api/__tests__/futures-bars-pglite.test.ts` | 162.3 s |
+| `src/__tests__/LotteryFinderSection.test.tsx` | 75.0 s |
+| `api/__tests__/net-flow-index-autovac-pglite.test.ts` | 73.1 s |
+| `scripts/_lib/tag-periscope-source.test.ts` | 32.1 s |
+| `api/__tests__/gex-numeric-widen-pglite.test.ts` | 24.4 s |
+
+Vitest assigns files to shards without regard to their time, so the shard that draws `futures-bars-pglite.test.ts` is the slow one. Run 1's heaviest shard was 36 s over its median. These files go to the test-speed work. The same shard held 34 `scripts/_lib` files, 107 s of its 612 s of summed file time, which the scripts split will move out.
+
+**Log format seen.** In a piped CI log the default reporter prints each file's project as a bare badge, with no pipes, between the check mark and the path: `✓  spawn  scripts/_lib/deps-sync.test.mjs (81 tests) 1980ms`.
+
+**Next.** The owner turns on the Vercel Deployment Check for "Deploy Gate"; then gate-tiers Phase 3.
