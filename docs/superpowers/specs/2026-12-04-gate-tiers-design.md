@@ -166,7 +166,7 @@ A new builtin-only module, `scripts/_lib/gate-plan.mjs`, turns the changed paths
 - (2) is the hook's own view (Design 4). Without it, a file restored to its `origin/main` content in an unpushed branch drops out of (1), while the hook still sees it as staged against HEAD. Every gate would then seal a plan that leaves out the area the hook demands, and the commit could never go through.
 - No `origin/main` ref, or any git failure, gives the full plan.
 - **When.** The plan is computed after the gate takes the machine-wide lock, just before the chain starts, so a lock wait of up to 120 min can't leave it stale.
-  - `seal` recomputes the changed-path set and refuses to seal when it differs from the plan's input: `review-gate: files changed during the run: <paths>; run npm run review again`.
+  - `seal` recomputes the changed-path set and refuses to seal when it differs from the plan's input: `review-gate seal failed: files changed during the run: <paths>; run npm run review again` (as built: the `review-gate seal failed:` prefix is the one every seal error carries).
   - Without that, a file in an area the plan covers, edited by another session during the run, would be sealed with tests that never ran on it. The area check in Design 4 can't tell.
   - As today, a later edit to a path the plan already had is sealed with its new content.
 

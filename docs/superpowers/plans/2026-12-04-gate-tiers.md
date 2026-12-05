@@ -26,7 +26,7 @@
   - A gate-tooling `_lib` prefix such as `review-summary*` matches the first segment under `scripts/_lib/`, so it covers that module's fixture folder too (`scripts/_lib/review-summary-fixtures/pass.txt`).
 - **Plan line:** `review-gate: plan <full | area+area+…>, <n> changed files since origin/main (merge-base <sha9>); --full runs everything`. With no merge-base (CI, `--full`, a git failure), the part after the comma is `<reason>; --full runs everything`, where `<reason>` is `CI`, `--full` or `git could not list the changes`.
 - **Nothing-to-check line:** `review-gate: nothing to check for this plan; --full runs everything`
-- **Seal refusal:** `review-gate: files changed during the run: <paths>; run npm run review again`
+- **Seal refusal:** `review-gate seal failed: files changed during the run: <paths>; run npm run review again` (as built in Task 2.3: `main` prefixes every seal error with `review-gate seal failed:`, which review-summary's `SEAL_FAILED` matches)
 - **Marker:** `{ tree, head, sealedAt, plan: { full: boolean, areas: string[] } }`.
   - `areas` lists only the plan's areas that need a seal: `global`, `guarded`, `app`, `scripts`. So a nothing-to-check run seals `{ full: false, areas: [] }`.
   - A marker with no `plan` reads as `{ full: true, areas: [] }`.
