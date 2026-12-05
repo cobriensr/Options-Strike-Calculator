@@ -3,11 +3,13 @@
 # and 2 are the Claude Code commit gates: Claude Code sets CLAUDECODE=1 in its
 # tool shells, and every other commit passes them untouched.
 #  0. Format (scripts/format-staged.mjs): formats the staged JS and TS, in the
-#     index and, for a file staged whole, in the working copy, so CI's
-#     `prettier --check` fails only on a commit that skipped this hook. It
-#     never blocks a commit, and it skips `git commit -- <paths>`.
+#     index and, for a file staged whole, in the working copy. CI's
+#     `prettier --check` still fails on a hook-formatted commit when Prettier's
+#     own output changed (a Prettier, prettier-plugin-tailwindcss or tailwindcss
+#     bump, a .prettierrc or .prettierignore edit) or a file could not be
+#     parsed. It never blocks a commit, and it skips `git commit -- <paths>`.
 #     Spec: docs/superpowers/specs/2026-12-05-ci-test-split-design.md
-#     ("Format on commit")
+#     ("Format on commit", "What the hook can't cover")
 #  1. Spec review: blocks a commit that adds a spec or plan under
 #     docs/superpowers/ with no spec-reviewer run or owner waiver on record
 #     (scripts/spec-review-check.mjs). A commit that replays existing commits

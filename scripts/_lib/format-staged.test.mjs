@@ -14,12 +14,19 @@
  * temp folder has no Prettier config above it.
  */
 
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { format } from 'prettier';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EXTENSIONS, formatStaged } from './format-staged.mjs';
-import { git as gitRun } from './git-run.mjs';
+import { GitError, git as gitRun } from './git-run.mjs';
 import { ROOT, git, initRepo, run, write } from './review-gate.fixtures.mjs';
 import {
   cleanEnv,
@@ -27,7 +34,29 @@ import {
   setupScratchGit,
 } from './scratch-git.fixtures.mjs';
 
+// Wrap the real git runner and Prettier's format, so every test runs real git
+// and real Prettier. A test swaps in one change for what neither will do on
+// demand: a git call that fails for one file (failGit), a file the user edits
+// while Prettier runs (duringFormat).
+vi.mock('./git-run.mjs', async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, git: vi.fn(actual.git) };
+});
+vi.mock('prettier', async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, format: vi.fn(actual.format) };
+});
+
+const { git: realGit } = await vi.importActual('./git-run.mjs');
+const { format: realFormat } = await vi.importActual('prettier');
+
 setupScratchGit();
+
+afterEach(() => {
+  // Back to the wrapped real functions, whatever a failed test left set.
+  vi.mocked(gitRun).mockReset();
+  vi.mocked(format).mockReset();
+});
 
 const UGLY = 'const a = "x"\n';
 const PRETTY = "const a = 'x';\n";
@@ -78,6 +107,32 @@ function installShim(repo) {
     'scripts/format-staged.mjs',
     `import '${pathToFileURL(CLI).href}';\n`,
   );
+}
+
+/**
+ * Run `action` once, inside the next Prettier format: after formatStaged has
+ * listed the files whose working copy differs from the index, so it can't see
+ * what `action` does. A save by the user during the hook's few seconds.
+ */
+function duringFormat(action) {
+  vi.mocked(format).mockImplementationOnce(async (text, options) => {
+    action();
+    return realFormat(text, options);
+  });
+}
+
+/**
+ * Make every git call that `subcommand` names and `matches` throw a GitError
+ * with a two-line message; every other call runs the real git.
+ */
+function failGit(subcommand, matches) {
+  vi.mocked(gitRun).mockImplementation((args, env, options) => {
+    // args are ['-C', cwd, subcommand, ...].
+    if (args[2] === subcommand && matches(args, options)) {
+      throw new GitError(args, 'boom\nsecond line');
+    }
+    return realGit(args, env, options);
+  });
 }
 
 describe('formatStaged', () => {
@@ -175,6 +230,74 @@ describe('formatStaged', () => {
 
     expect(result.formatted).toEqual(['src/a b.ts']);
     expect(inIndex(repo, 'src/a b.ts')).toBe(PRETTY);
+  });
+
+  it('formats a file whose name git quotes (non-ASCII)', async () => {
+    // Git quotes a name like this (`"src/\303\251.ts"`) in any listing made
+    // without -z. A space is never quoted, so the test above can't tell.
+    stage(repo, 'src/é.ts', UGLY);
+
+    const result = await formatStaged(repo);
+
+    expect(result.formatted).toEqual(['src/é.ts']);
+    expect(inIndex(repo, 'src/é.ts')).toBe(PRETTY);
+    expect(onDisk(repo, 'src/é.ts')).toBe(PRETTY);
+  });
+
+  it('leaves a working copy edited after the unstaged check, and formats the index', async () => {
+    stage(repo, 'src/a.ts', UGLY);
+    const edit = 'const a = "saved while the hook ran"\n';
+    duringFormat(() => writeFileSync(path.join(repo, 'src/a.ts'), edit));
+
+    const result = await formatStaged(repo);
+
+    expect(result.formatted).toEqual(['src/a.ts']);
+    expect(inIndex(repo, 'src/a.ts')).toBe(PRETTY);
+    expect(onDisk(repo, 'src/a.ts')).toBe(edit);
+  });
+
+  it('does not bring back a working copy deleted after the unstaged check', async () => {
+    stage(repo, 'src/a.ts', UGLY);
+    duringFormat(() => unlinkSync(path.join(repo, 'src/a.ts')));
+
+    const result = await formatStaged(repo);
+
+    expect(result.formatted).toEqual(['src/a.ts']);
+    expect(inIndex(repo, 'src/a.ts')).toBe(PRETTY);
+    expect(existsSync(path.join(repo, 'src/a.ts'))).toBe(false);
+  });
+
+  it.each([
+    ['cat-file', (args) => args.at(-1) === ':src/a.ts', UGLY],
+    ['hash-object', (args, options) => options?.input === PRETTY, UGLY],
+    ['update-index', (args) => args.at(-1).endsWith(',src/a.ts'), UGLY],
+    // The index is already updated when the working copy's checkout fails.
+    ['checkout-index', (args) => args.at(-1) === 'src/a.ts', PRETTY],
+  ])(
+    'records a failed git %s for one file and formats the next',
+    async (subcommand, matches, aInIndex) => {
+      stage(repo, 'src/a.ts', UGLY);
+      stage(repo, 'src/b.ts', 'const b = "y"\n');
+      failGit(subcommand, matches);
+
+      const result = await formatStaged(repo);
+
+      expect(result.failed).toEqual([
+        { path: 'src/a.ts', message: expect.stringMatching(/: boom$/) },
+      ]);
+      expect(result.failed[0].message).not.toMatch(/[\r\n]/);
+      expect(result.formatted).toEqual(['src/b.ts']);
+      expect(inIndex(repo, 'src/a.ts')).toBe(aInIndex);
+      expect(inIndex(repo, 'src/b.ts')).toBe("const b = 'y';\n");
+      expect(onDisk(repo, 'src/b.ts')).toBe("const b = 'y';\n");
+    },
+  );
+
+  it('still throws when a whole-tree git listing fails', async () => {
+    stage(repo, 'src/a.ts', UGLY);
+    failGit('diff', () => true);
+
+    await expect(formatStaged(repo)).rejects.toThrow(GitError);
   });
 
   it("keeps an executable file's mode", async () => {

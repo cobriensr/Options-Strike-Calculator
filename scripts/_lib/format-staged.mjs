@@ -1,6 +1,7 @@
 /**
- * Format the staged JS and TS files in the git index, so CI's
- * `prettier --check` fails only on a commit that skipped the hook.
+ * Format the staged JS and TS files in the git index, so a commit's own files
+ * pass CI's `prettier --check`. A change in Prettier's own output, or a file it
+ * can't parse, still fails CI: the spec's "What the hook can't cover".
  * scripts/format-staged.mjs runs formatStaged as the first step of
  * .githooks/pre-commit, on every commit, the owner's included.
  * Design: docs/superpowers/specs/2026-12-05-ci-test-split-design.md, "Format
@@ -8,8 +9,9 @@
  *
  * It formats the staged copy of each file, not the working copy: the text git
  * will commit. The working copy is rewritten only when it matched the staged
- * copy (the whole file was staged), so a partly staged file keeps its
- * unstaged edits.
+ * copy (the whole file was staged), and is read again just before the rewrite,
+ * so a partly staged file keeps its unstaged edits and a file saved while the
+ * hook runs keeps that save.
  *
  * Every git call runs through git() with `-C cwd` and process.env. In a hook
  * that env carries git's GIT_INDEX_FILE, so each call reads and writes the
@@ -24,6 +26,7 @@
  * for Node and one git call, and a checkout with no node_modules fails inside
  * the CLI's try (the hook runs in worktrees that have none).
  */
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { git } from './git-run.mjs';
 
@@ -123,10 +126,77 @@ function stagedCandidates(cwd) {
 }
 
 /**
+ * Whether the working copy at `abs` still holds exactly `text`. A file that
+ * can't be read (deleted, locked) answers no.
+ *
+ * @param {string} abs
+ * @param {string} text
+ */
+function workingCopyIs(abs, text) {
+  try {
+    return readFileSync(abs, 'utf8') === text;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Format one staged file: in the index, and in the working copy when the file
+ * was staged whole and the working copy still holds the staged text. Returns
+ * whether the staged copy changed. Throws when Prettier can't parse the file
+ * or a git call fails; the index changes only at the update-index call.
+ *
+ * @param {string} cwd
+ * @param {string} name Repo-relative path.
+ * @param {string} mode Index mode.
+ * @param {Set<string>} unstaged Names whose working copy differs from the index.
+ * @param {typeof import('prettier')} prettier
+ * @param {string[]} ignorePath
+ * @returns {Promise<boolean>}
+ */
+async function formatCandidate(
+  cwd,
+  name,
+  mode,
+  unstaged,
+  prettier,
+  ignorePath,
+) {
+  const abs = path.join(cwd, name);
+  if ((await prettier.getFileInfo(abs, { ignorePath })).ignored) return false;
+
+  const text = git(['-C', cwd, 'cat-file', 'blob', `:${name}`], process.env);
+  // .editorconfig too, as the Prettier CLI reads it.
+  const config = await prettier.resolveConfig(abs, { editorconfig: true });
+  const output = await prettier.format(text, { ...config, filepath: abs });
+  if (output === text) return false;
+
+  const oid = git(['-C', cwd, 'hash-object', '-w', '--stdin'], process.env, {
+    input: output,
+  }).trim();
+  git(
+    ['-C', cwd, 'update-index', '--cacheinfo', `${mode},${oid},${name}`],
+    process.env,
+  );
+  // `unstaged` was read before Prettier loaded, and a save can land while it
+  // formats. Read the working copy now: only a file still equal to the staged
+  // text is rewritten, and the user's newer edit (or a deletion) is kept. The
+  // index keeps the formatted text either way. .gitattributes forces LF on
+  // JS and TS, so the text and the working copy compare byte for byte.
+  if (!unstaged.has(name) && workingCopyIs(abs, text)) {
+    git(['-C', cwd, 'checkout-index', '-f', '--', name], process.env);
+  }
+  return true;
+}
+
+/**
  * Format the staged JS and TS files of the repository whose top-level folder
  * is `cwd` (a hook runs there), in the index and, for a file staged whole, in
- * the working copy. A file Prettier can't parse stays as staged and comes back
- * in `failed`. A git failure throws GitError.
+ * the working copy. A file that fails comes back in `failed`, never also in
+ * `formatted`, and the rest are still formatted. It fails when Prettier can't
+ * parse it, and when one of its own git calls errors (a failed checkout-index
+ * leaves the index formatted and the working copy as it was). A failure of the
+ * two listings that start the run throws GitError.
  *
  * @param {string} cwd
  * @returns {Promise<FormatResult>}
@@ -145,8 +215,9 @@ export async function formatStaged(cwd) {
   const result = { formatted: [], failed: [], skipped: false };
   if (candidates.size === 0) return result;
 
-  // The files whose working copy differs from the index. A candidate not in
-  // it was staged whole, and is read here, before the index changes.
+  // The files whose working copy differs from the index, read before the index
+  // changes. A candidate in it is partly staged: its working copy keeps the
+  // unstaged edit. One not in it was staged whole (see formatCandidate).
   const unstaged = new Set(
     splitNul(git(['-C', cwd, 'diff', '--name-only', '-z'], process.env)),
   );
@@ -157,32 +228,15 @@ export async function formatStaged(cwd) {
   ];
 
   for (const [name, mode] of candidates) {
-    const abs = path.join(cwd, name);
-    if ((await prettier.getFileInfo(abs, { ignorePath })).ignored) continue;
-
-    const text = git(['-C', cwd, 'cat-file', 'blob', `:${name}`], process.env);
-    let output;
     try {
-      // .editorconfig too, as the Prettier CLI reads it.
-      const config = await prettier.resolveConfig(abs, { editorconfig: true });
-      output = await prettier.format(text, { ...config, filepath: abs });
+      if (
+        await formatCandidate(cwd, name, mode, unstaged, prettier, ignorePath)
+      ) {
+        result.formatted.push(name);
+      }
     } catch (err) {
       result.failed.push({ path: name, message: firstLine(err) });
-      continue;
     }
-    if (output === text) continue;
-
-    const oid = git(['-C', cwd, 'hash-object', '-w', '--stdin'], process.env, {
-      input: output,
-    }).trim();
-    git(
-      ['-C', cwd, 'update-index', '--cacheinfo', `${mode},${oid},${name}`],
-      process.env,
-    );
-    if (!unstaged.has(name)) {
-      git(['-C', cwd, 'checkout-index', '-f', '--', name], process.env);
-    }
-    result.formatted.push(name);
   }
   return result;
 }

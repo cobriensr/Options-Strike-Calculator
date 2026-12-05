@@ -317,7 +317,7 @@ jobs:
     # Same condition as App Checks.
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.app == 'true'
     runs-on: ubuntu-latest
-    # Expected about 7 min for the heaviest shard; the limit is at least 3x
+    # Expected about 6.5 min for the heaviest shard; the limit is about 3x
     # that and below the old 30.
     timeout-minutes: 20
     strategy:
