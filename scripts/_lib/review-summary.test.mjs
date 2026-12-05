@@ -1202,6 +1202,26 @@ describe('a failed `review-gate clear`', () => {
       summarizeReviewLog(clearFailureLog(message)),
     );
   });
+
+  it.each([
+    ['the vitest zone of a full plan', 'pass.txt', ' Test Files'],
+    ['the type-check zone of a full plan', 'pass.txt', '> tsc --noEmit'],
+    [
+      'the vitest zone of a guarded plan',
+      'pass-guarded-plan.txt',
+      ' Test Files',
+    ],
+  ])(
+    'ignores the same line when a test prints it in %s: `clear` is the first step, so it cannot fail after output',
+    (_where, name, before) => {
+      const log = insertBefore(fixture(name), before, message);
+
+      expect(summarizeReviewLog(log)).toEqual(
+        summarizeReviewLog(fixture(name)),
+      );
+      expect(summarizeReviewLog(log).ok).toBe(true);
+    },
+  );
 });
 
 describe('the machine-wide gate lock (the `run` header, waiting, and the two caps)', () => {

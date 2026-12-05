@@ -42,7 +42,9 @@
  * front of type-check: waiting lines, and a failure of `run` itself (the wait
  * cap among them). It is shown as a `gate lock` line ahead of the stages, and
  * only for a log that has such lines. A hold-cap kill, which the runner prints
- * while the chain runs, fails the stage the log was in.
+ * while the chain runs, fails the stage the log was in (the plan's first stage
+ * when no stage has printed yet). A `review-gate clear failed:` line counts
+ * only before any stage has printed, since `clear` is the chain's first step.
  *
  * The vitest section is mostly pino JSON lines (`{"level":"error",...}`)
  * that tests print on purpose while they exercise error paths. They are test
@@ -261,10 +263,10 @@ function emptyScan() {
     // line and before any stage prints anything.
     reviewBanner: false,
     /**
-     * `zone` is where the log was when the line came, `id` the stage it is
-     * charged to once the plan is known.
+     * `zone` is where the log was when the line came. The stage it is charged
+     * to depends on the plan, so `parseReviewLog` settles that.
      *
-     * @type {{ zone: number, id: string, line: string } | null}
+     * @type {{ zone: number, line: string } | null}
      */
     holdCap: null,
   };
@@ -400,7 +402,6 @@ function scanLine(scan, line, state, root) {
     // whole log is read.
     scan.holdCap ??= {
       zone: Math.max(state.zone, ZONE['type-check']),
-      id: '',
       line: withoutShellPrefix(line),
     };
     return;
@@ -439,10 +440,12 @@ function scanLine(scan, line, state, root) {
       scan.gateFailure ||= withoutShellPrefix(line);
       return;
     }
-  }
-  if (CLEAR_FAILED.test(line)) {
-    scan.clearFailed = withoutShellPrefix(line);
-    return;
+    // `clear` is the chain's first step, so it can only fail before any stage
+    // has printed. Later, the line is test output (a review-gate test's diff).
+    if (CLEAR_FAILED.test(line)) {
+      scan.clearFailed = withoutShellPrefix(line);
+      return;
+    }
   }
   if (REVIEW_BANNER.test(line)) scan.reviewBanner = true;
   if (TYPECHECK_BANNER.test(line)) {
@@ -611,14 +614,15 @@ function detailsFor(id, scan) {
  *
  * @param {string} id
  * @param {string} first the first stage the plan runs
+ * @param {string | null} holdCapId the stage the hold-cap kill is charged to
  */
-function failureDetails(id, scan, first) {
+function failureDetails(id, scan, first, holdCapId) {
   const details =
     scan.clearFailed !== '' && id === first
       ? [clip(scan.clearFailed)]
       : detailsFor(id, scan);
   // Not clipped: the runner already cuts the command it names.
-  return scan.holdCap?.id === id ? [scan.holdCap.line, ...details] : details;
+  return holdCapId === id ? [scan.holdCap.line, ...details] : details;
 }
 
 /**
@@ -651,10 +655,9 @@ export function parseReviewLog(text, { root } = {}) {
   const first = firstPlannedFrom(planned, 0);
   // The hold cap fails the stage it interrupted, whatever else the stage's own
   // output said: the stages after it were never reached.
-  if (scan.holdCap !== null) {
-    scan.holdCap.id = firstPlannedFrom(planned, scan.holdCap.zone);
-    scan.evidence[scan.holdCap.id].failed = true;
-  }
+  const holdCapId =
+    scan.holdCap === null ? null : firstPlannedFrom(planned, scan.holdCap.zone);
+  if (holdCapId !== null) scan.evidence[holdCapId].failed = true;
   // `clear` runs before every stage, so its failure is the first one's.
   if (scan.clearFailed !== '') scan.evidence[first].failed = true;
   // A plan with nothing to check takes no lock and runs no chain, so what `run`
@@ -702,7 +705,7 @@ export function parseReviewLog(text, { root } = {}) {
         id,
         label,
         status: 'fail',
-        details: failureDetails(id, scan, first),
+        details: failureDetails(id, scan, first, holdCapId),
         note: '',
       };
     }
