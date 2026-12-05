@@ -335,8 +335,14 @@ function killChain(child, platform, stage) {
   child.kill('SIGKILL');
 }
 
-/** Give the lock back. A failure is reported, not thrown: the chain's exit code matters more. */
-async function releaseLock(lock) {
+/**
+ * Give the lock back. A failure is reported, not thrown: the chain's exit code
+ * matters more. `runGate` does it when the chain ends; the CLI does it for a
+ * lock it took and then could not hand to `runGate`.
+ *
+ * @param {{ release: () => Promise<void> }} lock
+ */
+export async function releaseLock(lock) {
   try {
     await lock.release();
   } catch (error) {
