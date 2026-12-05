@@ -20,6 +20,7 @@ import {
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WAIT_CAP_MS, gatePipeName } from './gate-lock.mjs';
+import { buildPlan } from './gate-plan.mjs';
 import {
   CLI,
   DRIFTED,
@@ -135,6 +136,161 @@ describe('pre-commit hook', () => {
       expect(result.stderr).toContain(`${DRIFTED}\n  x.txt\n`);
       expect(result.stderr).not.toContain('  y.txt');
       expect(headSubject(repo)).toBe('twins');
+    });
+
+    // The area of a path, not the path, is what decides whether a commit needs
+    // a marker, so a rename that crosses areas must list both sides.
+    it.each([
+      ['an app file renamed into docs', 'api/a.ts', 'docs/a.md'],
+      ['a docs file renamed into app', 'docs/a.md', 'api/a.ts'],
+    ])('in stagedPaths: %s needs a marker', (_label, from, to) => {
+      // With rename detection the first would list only docs/a.md, a commit
+      // that needs no marker, and the deletion of api/a.ts would go unreviewed.
+      write(repo, from, 'export const a = 1;\n'.repeat(5));
+      git(repo, 'add', '--', from);
+      git(repo, 'commit', '-q', '-m', `add ${from}`);
+      mkdirSync(path.dirname(path.join(repo, to)), { recursive: true });
+      git(repo, 'mv', from, to);
+
+      const result = claudeCommit(repo);
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(NO_MARKER);
+      expect(headSubject(repo)).toBe(`add ${from}`);
+    });
+  });
+
+  /** Write `file` and stage it. */
+  function stage(file, body = 'x\n') {
+    write(repo, file, body);
+    git(repo, 'add', '--', file);
+  }
+
+  describe('a commit that needs no review', () => {
+    it.each([
+      ['a docs file', 'docs/notes.md'],
+      ['a Python file', 'ml/a.py'],
+      ['a workflow file', '.github/workflows/x.yml'],
+    ])('goes through with no marker: %s', (_label, file) => {
+      stage(file);
+
+      const result = claudeCommit(repo);
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(headSubject(repo)).toBe('claude');
+      expect(existsSync(markerFile(repo))).toBe(false);
+    });
+
+    it('goes through without reading the marker, so a corrupt one blocks nothing', () => {
+      write(adminDir(repo), MARKER, '{not json');
+      stage('docs/notes.md');
+
+      const result = claudeCommit(repo);
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(headSubject(repo)).toBe('claude');
+    });
+  });
+
+  describe('a commit that needs a review', () => {
+    it.each([
+      ['a guarded Python file', ['nightly/src/constants.py']],
+      ['the guarded workflow', ['.github/workflows/ci.yml']],
+      ['a Markdown file and an app file', ['README.md', 'api/x.ts']],
+    ])('is blocked with no marker: %s', (_label, files) => {
+      for (const file of files) stage(file);
+
+      const result = claudeCommit(repo);
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        `review-gate: commit blocked. ${NO_MARKER}`,
+      );
+      expect(headSubject(repo)).toBe('base');
+    });
+  });
+
+  describe('against the plan the marker holds', () => {
+    /**
+     * A review of one scripts file, as a plan of just that file would seal it.
+     * `api/x.ts` is written first, so the sealed tree holds it: whatever is
+     * blocked below is blocked for its area, not for drift. (`seal` lists the
+     * changed paths to check the plan, which takes an origin/main.)
+     */
+    function sealScriptsOnly() {
+      write(repo, 'api/x.ts', 'export {};\n');
+      write(repo, 'package.json', '{}\n');
+      write(repo, 'LICENSE', 'license\n');
+      write(repo, 'nightly/src/main.py', 'main\n');
+      write(repo, 'scripts/a.mjs', 'a\n');
+      git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+      recordPlan(
+        repo,
+        buildPlan({ paths: ['scripts/a.mjs'], full: false, ci: false }),
+      );
+      const sealed = gate(repo, 'seal', { npm_lifecycle_event: 'review' });
+      expect(sealed.stderr).toBe('');
+      expect(sealed.status).toBe(0);
+    }
+
+    it('lets a commit of the files the plan covers through', () => {
+      sealScriptsOnly();
+      git(repo, 'add', '--', 'scripts/a.mjs');
+
+      const result = claudeCommit(repo);
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(headSubject(repo)).toBe('claude');
+    });
+
+    it.each([
+      ['an app file', 'api/x.ts', 'app'],
+      ['a guarded file', 'nightly/src/main.py', 'guarded'],
+      ['a global file', 'package.json', 'global'],
+      ['a file in no area', 'LICENSE', 'unknown'],
+    ])(
+      'blocks %s after a scripts-only seal, naming the area and the path',
+      (_label, file, area) => {
+        sealScriptsOnly();
+        git(repo, 'add', '--', file);
+
+        const result = claudeCommit(repo);
+
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(
+          `review-gate: commit blocked. ${file} is `,
+        );
+        expect(result.stderr).toContain(`\`${area}\``);
+        expect(result.stderr).toContain(
+          'Run `npm run review`, then commit again (`npm run review -- --full` if the plan still leaves the area out).',
+        );
+        expect(headSubject(repo)).toBe('base');
+      },
+    );
+
+    it('blocks for the plan when a covered file is staged along with one it does not cover', () => {
+      sealScriptsOnly();
+      git(repo, 'add', '--', 'scripts/a.mjs', 'api/x.ts');
+
+      const result = claudeCommit(repo);
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('api/x.ts is in the `app` area');
+      expect(result.stderr).not.toContain('scripts/a.mjs');
+    });
+
+    it('reports drift before the plan, when a staged file is both', () => {
+      sealScriptsOnly();
+      stage('api/x.ts', 'edited after the seal\n');
+
+      const result = claudeCommit(repo);
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(`${DRIFTED}\n  api/x.ts\n`);
+      expect(result.stderr).not.toContain('`app` area');
     });
   });
 });

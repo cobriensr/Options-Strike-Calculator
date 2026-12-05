@@ -2,22 +2,24 @@
 
 /**
  * Tests for the commit gate: scripts/_lib/review-gate.mjs, its CLI
- * scripts/review-gate.mjs, and .githooks/pre-commit. decideCommit and
- * planFlags get table tests, clearCaches gets unit tests (rmSync wrapped, see
- * the vi.mock below), and package.json's cache paths are checked against
- * CACHE_DIR. The plan record, `seal` and `readMarker` run in-process against
- * throwaway repos (the test moves into each). Everything else runs real git
- * against throwaway repos under the OS temp dir, with the repo's real hook
- * wired in through an absolute core.hooksPath, so a commit here goes through
- * the same sh -> node -> git path a Claude commit does. Spec:
+ * scripts/review-gate.mjs, and .githooks/pre-commit. decideCommit,
+ * needsMarker, decidePlanCoverage and planFlags get table tests, clearCaches
+ * gets unit tests (rmSync wrapped, see the vi.mock below), and package.json's
+ * cache paths are checked against CACHE_DIR. The plan record, `seal` and
+ * `readMarker` run in-process against throwaway repos (the test moves into
+ * each). Everything else runs real git against throwaway repos under the OS
+ * temp dir, with the repo's real hook wired in through an absolute
+ * core.hooksPath, so a commit here goes through the same sh -> node -> git
+ * path a Claude commit does. Spec:
  * docs/superpowers/specs/commit-gate-2026-10-28.md and
  * docs/superpowers/specs/2026-12-04-gate-tiers-design.md.
  *
  * The suite is split in two so vitest runs the halves on separate workers.
- * This file has decideCommit, planFlags, clearCaches, the cache paths, the
- * plan record and the seal, the hook's main cases and the hook's file mode;
- * review-gate.cli.test.mjs has the hook's partial-commit and rename cases,
- * linked worktrees and the CLI. Shared helpers are in
+ * This file has decideCommit, needsMarker, decidePlanCoverage, planFlags,
+ * clearCaches, the cache paths, the plan record and the seal, the hook's main
+ * cases and the hook's file mode; review-gate.cli.test.mjs has the hook's
+ * partial-commit, rename and plan-coverage cases (and the commits that need no
+ * marker), linked worktrees and the CLI. Shared helpers are in
  * review-gate.fixtures.mjs.
  */
 
@@ -60,6 +62,8 @@ import {
   PLAN_FILE,
   clearCaches,
   decideCommit,
+  decidePlanCoverage,
+  needsMarker,
   planFlags,
   readMarker,
   readPlanRecord,
@@ -145,6 +149,214 @@ describe('decideCommit', () => {
     });
 
     expect(reason).toContain('docs/café notes.md');
+  });
+});
+
+describe('needsMarker', () => {
+  it.each([
+    ['nothing', []],
+    ['only a docs file', ['docs/notes.md']],
+    ['only a Markdown file at the root', ['README.md']],
+    ['only a Python file', ['ml/a.py']],
+    ['only a Python file in a service', ['sidecar/src/a.py']],
+    ['only a Python script under scripts/', ['scripts/a.py']],
+    ['only a workflow file', ['.github/workflows/x.yml']],
+    [
+      'only docs, Python and workflow files',
+      ['docs/notes.md', 'ml/a.py', '.github/workflows/x.yml'],
+    ],
+  ])('is false when %s is staged', (_label, staged) => {
+    expect(needsMarker(staged)).toBe(false);
+  });
+
+  it.each([
+    ['a Python file the JS tests read (guarded)', 'nightly/src/constants.py'],
+    ['the workflow a JS test reads (guarded)', '.github/workflows/ci.yml'],
+    [
+      'a doc a JS test reads (guarded)',
+      'docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md',
+    ],
+    ['an app file', 'api/x.ts'],
+    ['a scripts file', 'scripts/a.mjs'],
+    ['a global file', 'package.json'],
+    ['a file in no area', 'LICENSE'],
+  ])('is true when %s is staged', (_label, file) => {
+    expect(needsMarker([file])).toBe(true);
+  });
+
+  it.each([
+    ['first', ['api/x.ts', 'README.md', 'ml/a.py']],
+    ['in the middle', ['README.md', 'api/x.ts', 'ml/a.py']],
+    ['last', ['README.md', 'ml/a.py', 'api/x.ts']],
+  ])(
+    'is true when a path that needs one is %s among paths that do not',
+    (_label, staged) => {
+      expect(needsMarker(staged)).toBe(true);
+    },
+  );
+});
+
+describe('decidePlanCoverage', () => {
+  const FIX =
+    'Run `npm run review`, then commit again (`npm run review -- --full` if the plan still leaves the area out).';
+  const FULL = { full: true, areas: [] };
+  const NONE = { full: false, areas: [] };
+  const sealed = (...areas) => ({ full: false, areas });
+
+  it.each([
+    ['a full plan covers an app file', ['api/x.ts'], FULL],
+    ['a full plan covers a global file', ['package.json'], FULL],
+    ['a full plan covers a file in no area', ['LICENSE'], FULL],
+    [
+      'a guarded seal covers a guarded file',
+      ['nightly/src/main.py'],
+      sealed('guarded'),
+    ],
+    ['an app seal covers an app file', ['api/x.ts'], sealed('app')],
+    [
+      'a scripts seal covers a scripts file',
+      ['scripts/a.mjs'],
+      sealed('scripts'),
+    ],
+    [
+      'a seal of several areas covers a commit across them',
+      ['api/x.ts', 'scripts/a.mjs'],
+      sealed('app', 'scripts'),
+    ],
+    [
+      'a seal of no area covers docs, Python and workflow files',
+      ['docs/notes.md', 'ml/a.py', '.github/workflows/x.yml'],
+      NONE,
+    ],
+    ['nothing is staged', [], NONE],
+  ])('allows the commit (null): %s', (_label, staged, plan) => {
+    expect(decidePlanCoverage({ staged, plan })).toBeNull();
+  });
+
+  it.each([
+    [
+      'an app file after a scripts seal',
+      ['api/x.ts'],
+      sealed('scripts'),
+      'app',
+      'api/x.ts',
+    ],
+    [
+      'an app file after a seal of no area',
+      ['api/x.ts'],
+      NONE,
+      'app',
+      'api/x.ts',
+    ],
+    [
+      'a guarded file after a scripts seal',
+      ['nightly/src/main.py'],
+      sealed('scripts'),
+      'guarded',
+      'nightly/src/main.py',
+    ],
+    [
+      'a scripts file after a guarded seal',
+      ['scripts/a.mjs'],
+      sealed('guarded'),
+      'scripts',
+      'scripts/a.mjs',
+    ],
+    [
+      'a global file after a scripts seal',
+      ['package.json'],
+      sealed('scripts'),
+      'global',
+      'package.json',
+    ],
+    [
+      'a file in no area after a scripts seal',
+      ['LICENSE'],
+      sealed('scripts'),
+      'unknown',
+      'LICENSE',
+    ],
+    [
+      'a global file after a seal of every other sealed area',
+      ['package.json'],
+      sealed('guarded', 'app', 'scripts'),
+      'global',
+      'package.json',
+    ],
+    [
+      // `seal` never writes this: a plan with a global path is full. Only a
+      // full plan covers global, whatever else a marker says.
+      'a global file after a plan that names global but is not full',
+      ['package.json'],
+      sealed('global', 'guarded', 'app', 'scripts'),
+      'global',
+      'package.json',
+    ],
+  ])(
+    'blocks %s, naming the area and the path',
+    (_label, staged, plan, area, file) => {
+      const reason = decidePlanCoverage({ staged, plan });
+
+      expect(reason).toContain(`\`${area}\``);
+      expect(reason).toContain(file);
+      expect(reason.endsWith(FIX)).toBe(true);
+    },
+  );
+
+  it('words the block for an area a plan lacks', () => {
+    expect(
+      decidePlanCoverage({ staged: ['api/x.ts'], plan: sealed('scripts') }),
+    ).toBe(
+      `commit blocked. api/x.ts is in the \`app\` area, which the last passing \`npm run review\` did not check (its plan covered: scripts). ${FIX}`,
+    );
+  });
+
+  it('says a plan that covered no area covered none', () => {
+    expect(decidePlanCoverage({ staged: ['api/x.ts'], plan: NONE })).toContain(
+      '(its plan covered: no area)',
+    );
+  });
+
+  it('words the block for a path only a full review covers', () => {
+    expect(
+      decidePlanCoverage({ staged: ['LICENSE'], plan: sealed('scripts') }),
+    ).toBe(
+      `commit blocked. LICENSE is in no area the gate knows (\`unknown\`), so only a full review checks it, and the last passing \`npm run review\` was not full (its plan covered: scripts). ${FIX}`,
+    );
+    expect(
+      decidePlanCoverage({ staged: ['package.json'], plan: sealed('scripts') }),
+    ).toBe(
+      `commit blocked. package.json is in the \`global\` area, so only a full review checks it, and the last passing \`npm run review\` was not full (its plan covered: scripts). ${FIX}`,
+    );
+  });
+
+  it.each([
+    [
+      'the first path that needs an area, in staged order',
+      ['README.md', 'api/x.ts', 'scripts/a.mjs'],
+      sealed(),
+      'api/x.ts',
+      'scripts/a.mjs',
+    ],
+    [
+      'the other order, naming the other path',
+      ['README.md', 'scripts/a.mjs', 'api/x.ts'],
+      sealed(),
+      'scripts/a.mjs',
+      'api/x.ts',
+    ],
+    [
+      'the first path the plan lacks, skipping one it covers',
+      ['api/x.ts', 'scripts/a.mjs'],
+      sealed('app'),
+      'scripts/a.mjs',
+      'api/x.ts',
+    ],
+  ])('names %s', (_label, staged, plan, named, skipped) => {
+    const reason = decidePlanCoverage({ staged, plan });
+
+    expect(reason).toContain(named);
+    expect(reason).not.toContain(skipped);
   });
 });
 
@@ -644,7 +856,8 @@ describe('pre-commit hook', () => {
   });
 
   it('blocks a staged file edited after the seal and names it', () => {
-    const file = 'docs/café notes.md';
+    // An app file: a docs-only commit needs no seal, so it is never blocked.
+    const file = 'src/café notes.ts';
     write(repo, file, 'reviewed\n');
     review(repo);
     write(repo, file, 'edited after the review\n');

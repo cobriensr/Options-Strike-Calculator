@@ -11,6 +11,12 @@
  * was full, and which areas it checked. The plan itself is handed from `run`
  * to `seal` in a second file beside the marker, `review-gate-plan.json`.
  *
+ * The hook's `check` asks three things of a commit, in this order. It needs a
+ * marker at all unless every staged path is `docs`, `python` or `none`
+ * (`needsMarker`), the staged files must match the sealed tree
+ * (`decideCommit`), and the marker's plan must cover the areas the staged
+ * paths are in (`decidePlanCoverage`).
+ *
  * Every git call passes process.env on purpose (seal's add/write-tree swap
  * in only their temp GIT_INDEX_FILE). Inside the pre-commit hook, git
  * exports GIT_INDEX_FILE (a temp index for `git commit -a` or
@@ -482,5 +488,100 @@ export function decideCommit({ staged, drifted }) {
     'commit blocked. These staged files changed after the last passing `npm run review`:\n' +
     `${list}\n` +
     'Run `npm run review`, then commit again.'
+  );
+}
+
+/**
+ * The areas no check of the gate covers: no plan runs a check on a docs,
+ * Python or `.github` file, so a commit of only these needs no review.
+ */
+const UNCHECKED_AREAS = Object.freeze(['docs', 'python', 'none']);
+
+/**
+ * Whether a commit of these staged paths needs a passing `npm run review` on
+ * record: false when every path is in `docs`, `python` or `none`, and for an
+ * empty list (git refuses an empty commit unless it is `--allow-empty`). A
+ * `guarded` path is not in `python` even when it is a Python file, since a JS
+ * test reads it, and a path in no area (`unknown`) needs a review too.
+ *
+ * @param {string[]} staged What the commit changes (index vs HEAD).
+ * @returns {boolean}
+ */
+export function needsMarker(staged) {
+  return staged.some((file) => !UNCHECKED_AREAS.includes(classifyPath(file)));
+}
+
+/**
+ * The areas that only a full review covers: `global` is the gate's own tooling
+ * and the files every check reads, and `unknown` is a path no area names. A
+ * review that was not full never claims either.
+ */
+const FULL_ONLY_AREAS = Object.freeze(['global', 'unknown']);
+
+/** The fixed ending of every block `decidePlanCoverage` gives. */
+const COVERAGE_FIX =
+  'Run `npm run review`, then commit again ' +
+  '(`npm run review -- --full` if the plan still leaves the area out).';
+
+/**
+ * Whether the plan a marker holds did not check `area`. A full plan covers
+ * every area. Otherwise `global` and `unknown` are never covered, and each of
+ * the other sealed areas is covered when the plan names it.
+ *
+ * @param {string} area The area of a staged path, or `unknown`.
+ * @param {MarkerPlan} plan
+ * @returns {boolean}
+ */
+function lacksCoverage(area, plan) {
+  if (plan.full) return false;
+  if (FULL_ONLY_AREAS.includes(area)) return true;
+  return SEALED_AREAS.includes(area) && !plan.areas.includes(area);
+}
+
+/**
+ * Why the plan does not cover `file`, in the words the block uses.
+ *
+ * @param {string} file
+ * @param {string} area
+ * @returns {string}
+ */
+function uncoveredBecause(file, area) {
+  const notFull = 'and the last passing `npm run review` was not full';
+  if (area === 'unknown') {
+    return `${file} is in no area the gate knows (\`unknown\`), so only a full review checks it, ${notFull}`;
+  }
+  if (area === 'global') {
+    return `${file} is in the \`global\` area, so only a full review checks it, ${notFull}`;
+  }
+  return `${file} is in the \`${area}\` area, which the last passing \`npm run review\` did not check`;
+}
+
+/**
+ * Decide whether the plan the sealed review ran covers every area the staged
+ * paths need (spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md,
+ * Design 4):
+ *
+ * - A full plan covers every path.
+ * - A `global` or `unknown` path needs a full plan.
+ * - A `guarded`, `app` or `scripts` path needs its area in `plan.areas`.
+ * - A `docs`, `python` or `none` path needs nothing.
+ *
+ * The paths are checked in the order given, and the reason names the area and
+ * the first path that needs one the plan lacks. It ends with what to run.
+ *
+ * @param {{ staged: string[], plan: MarkerPlan }} input `staged`: what the
+ *   commit changes (index vs HEAD). `plan`: the marker's plan.
+ * @returns {string | null} null to allow the commit, or the block reason
+ *   shown to Claude.
+ */
+export function decidePlanCoverage({ staged, plan }) {
+  const file = staged.find((candidate) =>
+    lacksCoverage(classifyPath(candidate), plan),
+  );
+  if (file === undefined) return null;
+  const covered = plan.areas.length > 0 ? plan.areas.join(', ') : 'no area';
+  return (
+    `commit blocked. ${uncoveredBecause(file, classifyPath(file))} ` +
+    `(its plan covered: ${covered}). ${COVERAGE_FIX}`
   );
 }

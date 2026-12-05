@@ -22,8 +22,11 @@
  *          failed run leaves none.
  *   seal   `review:steps` runs it last: record the working tree the review
  *          passed on, and the plan it ran. Refused outside `npm run review`.
- *   check  .githooks/pre-commit runs it for Claude Code commits: exit 1 when
- *          there is no marker or a staged path differs from the sealed tree.
+ *   check  .githooks/pre-commit runs it for Claude Code commits. A commit of
+ *          only docs, Python and `.github` paths exits 0 with no marker. Any
+ *          other exits 1 when there is no marker, a staged path differs from
+ *          the sealed tree, or the marker's plan leaves out an area a staged
+ *          path is in (a `global` or unknown path needs a full plan).
  *
  * Exit codes: 0 ok, 1 blocked or failed (check fails closed on any error; run
  * never runs the chain without the lock), 2 usage or a missing `review:steps`.
@@ -52,8 +55,10 @@ import {
   clear,
   clearCaches,
   decideCommit,
+  decidePlanCoverage,
   driftedPaths,
   markerPath,
+  needsMarker,
   planFlags,
   readMarker,
   seal,
@@ -212,8 +217,17 @@ async function runPlan(flags) {
   }
 }
 
-/** @returns {number} */
+/**
+ * The hook's check, as a run of early exits: a commit of only `docs`,
+ * `python` and `none` paths passes with no marker (and the marker is not read);
+ * otherwise a marker must exist, the staged files must match the tree it
+ * sealed, and its plan must cover the areas the staged paths are in.
+ *
+ * @returns {number}
+ */
 function check() {
+  const staged = stagedPaths();
+  if (!needsMarker(staged)) return 0;
   const marker = readMarker();
   if (marker === null) {
     console.error(
@@ -223,10 +237,9 @@ function check() {
     );
     return 1;
   }
-  const reason = decideCommit({
-    staged: stagedPaths(),
-    drifted: driftedPaths(marker.tree),
-  });
+  const reason =
+    decideCommit({ staged, drifted: driftedPaths(marker.tree) }) ??
+    decidePlanCoverage({ staged, plan: marker.plan });
   if (reason === null) return 0;
   console.error(`review-gate: ${reason}`);
   return 1;
