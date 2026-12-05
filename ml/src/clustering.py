@@ -31,7 +31,6 @@ try:
     from sklearn.mixture import GaussianMixture
     from sklearn.pipeline import Pipeline
     from sklearn.preprocessing import StandardScaler
-    from statsmodels.stats.proportion import proportion_confint
 except ImportError:
     print("Missing dependencies. Run:")
     print(
@@ -164,6 +163,11 @@ ALL_NUMERIC_FEATURES = (
 INPUT_COLUMNS: tuple[str, ...] = (
     tuple(ALL_NUMERIC_FEATURES) + (CHARM_PATTERN_COL,) + tuple(CATEGORICAL_FEATURES)
 )
+
+# The outcome columns the chi-squared tests run the clusters against, printed
+# and saved. The review grade (recommended_structure) is not one: it comes from
+# a review-mode analysis written with hindsight.
+TESTED_OUTCOMES: tuple[str, ...] = ("range_category", "settlement_direction")
 
 
 # ── Data Loading ─────────────────────────────────────────────
@@ -516,19 +520,6 @@ def characterize_clusters(
                 parts = [f"{v}={c}" for v, c in dist.items()]
                 print(f"  Range: {', '.join(parts)}")
 
-        if "recommended_structure" in cluster.columns:
-            rs = cluster["recommended_structure"].dropna()
-            if len(rs) > 0:
-                dist = rs.value_counts()
-                parts = [f"{v}={c}" for v, c in dist.items()]
-                print(f"  Structure: {', '.join(parts)}")
-
-        if "structure_correct" in cluster.columns:
-            sc = cluster["structure_correct"].dropna()
-            if len(sc) > 0:
-                correct = sc.sum()
-                print(f"  Correct: {correct}/{len(sc)} ({correct / len(sc):.0%})")
-
         if "settlement_direction" in cluster.columns:
             sd = cluster["settlement_direction"].dropna()
             if len(sd) > 0:
@@ -649,11 +640,7 @@ def outcome_association_test(
 
     print("\n  --- Outcome Association Tests (chi-squared) ---\n")
 
-    for outcome_col in [
-        "range_category",
-        "settlement_direction",
-        "recommended_structure",
-    ]:
+    for outcome_col in TESTED_OUTCOMES:
         if outcome_col not in df_c.columns:
             continue
         has_both = df_c[[outcome_col, "cluster"]].dropna()
@@ -691,26 +678,6 @@ def outcome_association_test(
                 )
         except Exception:
             continue
-
-    # Structure correctness by cluster (if available)
-    if "structure_correct" in df_c.columns:
-        has_sc = df_c[["structure_correct", "cluster"]].dropna()
-        if len(has_sc) >= 10:
-            correct_by_cluster = has_sc.groupby("cluster")["structure_correct"].agg(
-                ["sum", "count"]
-            )
-            correct_by_cluster.columns = ["correct", "total"]
-            correct_by_cluster["pct"] = (
-                correct_by_cluster["correct"] / correct_by_cluster["total"]
-            )
-            print("\n  Structure correctness by cluster:")
-            for cluster_id, row in correct_by_cluster.iterrows():
-                lo, hi = proportion_confint(
-                    int(row["correct"]), int(row["total"]), method="wilson"
-                )
-                print(
-                    f"    Cluster {cluster_id}: {int(row['correct'])}/{int(row['total'])} ({row['pct']:.0%})  CI [{lo:.0%}-{hi:.0%}]"
-                )
 
 
 def _draw_confidence_ellipse(ax, x, y, color, alpha=0.15):
@@ -1100,11 +1067,7 @@ def main() -> None:
     chi2_results = {}
     df_c = df.copy()
     df_c["cluster"] = best_labels
-    for outcome_col in [
-        "range_category",
-        "settlement_direction",
-        "recommended_structure",
-    ]:
+    for outcome_col in TESTED_OUTCOMES:
         if outcome_col not in df_c.columns:
             continue
         has_both = df_c[[outcome_col, "cluster"]].dropna()

@@ -517,29 +517,143 @@ def test_split_half_validation_singleton_cluster_returns_nan():
     )
 
 
-def test_outcome_association_prints(capsys):
-    """outcome_association_test should print chi-squared results."""
+def _make_outcome_df(n: int = 30) -> pd.DataFrame:
     rng = np.random.default_rng(42)
-    n = 30
-    labels = np.array([0] * 10 + [1] * 10 + [2] * 10)
-    df = pd.DataFrame(
+    return pd.DataFrame(
         {
             "range_category": rng.choice(["narrow", "normal", "wide"], n),
             "settlement_direction": rng.choice(["up", "down", "flat"], n),
             "recommended_structure": rng.choice(["IC", "PCS", "CCS"], n),
             "structure_correct": rng.choice([0, 1], n).astype(float),
-            "cluster": labels,
         },
     )
 
+
+def test_outcome_association_prints(capsys):
+    """outcome_association_test should print chi-squared results."""
+    labels = np.array([0] * 10 + [1] * 10 + [2] * 10)
+
+    outcome_association_test(_make_outcome_df(), labels, 3)
+
+    out = capsys.readouterr().out
+    assert "chi2" in out.lower()
+    assert "range_category" in out
+    assert "settlement_direction" in out
+
+
+# ── The review grade is not tested or profiled ──────────────────
+#
+# recommended_structure and structure_correct come from review-mode analyses
+# written with hindsight, so the chi-squared tests, the cluster profiles and the
+# saved findings leave them out. The loader still selects them, to keep its
+# query text (and the cache keyed on it) as it was.
+
+_GRADE_COLUMNS = ["recommended_structure", "structure_correct"]
+
+
+def test_outcome_association_ignores_the_grade(capsys):
+    labels = np.array([0] * 10 + [1] * 10 + [2] * 10)
+    df = _make_outcome_df()
+
     outcome_association_test(df, labels, 3)
-    captured = capsys.readouterr()
-    # Should contain either chi-squared output or structure correctness
-    has_chi2 = "chi2" in captured.out.lower()
-    has_structure = "Structure correctness" in captured.out
-    assert has_chi2 or has_structure, (
-        f"Expected chi-squared or structure correctness output, got:\n{captured.out}"
+    graded = capsys.readouterr().out
+    outcome_association_test(df.drop(columns=_GRADE_COLUMNS), labels, 3)
+    bare = capsys.readouterr().out
+
+    assert graded == bare
+    assert "recommended_structure" not in graded
+    assert "Structure correctness" not in graded
+
+
+def test_characterize_clusters_ignores_the_grade(capsys):
+    n = 15
+    dates = pd.date_range("2026-01-01", periods=n, freq="B")
+    rng = np.random.default_rng(42)
+    df = pd.DataFrame(
+        {
+            "vix": rng.uniform(12, 30, n),
+            "day_of_week": [d.weekday() for d in dates],
+            "range_category": rng.choice(["narrow", "normal", "wide"], n),
+            "settlement_direction": rng.choice(["up", "down", "flat"], n),
+            "recommended_structure": rng.choice(["IC", "PCS", "CCS"], n),
+            "structure_correct": rng.choice([0, 1], n).astype(float),
+        },
+        index=dates,
     )
+    labels = np.array([0] * 5 + [1] * 5 + [2] * 5)
+
+    characterize_clusters(df, labels, 3, "K-Means")
+    graded = capsys.readouterr().out
+    characterize_clusters(df.drop(columns=_GRADE_COLUMNS), labels, 3, "K-Means")
+    bare = capsys.readouterr().out
+
+    assert graded == bare
+    assert "Range: " in graded
+    assert "Structure: " not in graded
+    assert "Correct: " not in graded
+
+
+def _make_main_frame() -> pd.DataFrame:
+    """Two well-separated blobs of days, with outcome columns that follow the blob
+    (so the grade would show up in a chi-squared test if main() still ran one)."""
+    n = 40
+    rng = np.random.default_rng(7)
+    dates = pd.date_range("2026-01-05", periods=n, freq="B")
+    blob = np.arange(n) % 2
+    data: dict[str, object] = {
+        feat: rng.normal(blob * 8.0, 0.3) for feat in ALL_NUMERIC_FEATURES[:15]
+    }
+    data["vix"] = 15.0 + blob * 12.0 + rng.normal(0, 0.3, n)
+    data["day_of_week"] = [d.weekday() for d in dates]
+    data["range_category"] = np.where(blob == 0, "NARROW", "WIDE")
+    data["settlement_direction"] = rng.choice(["UP", "DOWN"], n)
+    data["recommended_structure"] = np.where(blob == 0, "IRON CONDOR", "PUT CREDIT")
+    data["structure_correct"] = rng.choice([0.0, 1.0], n)
+    return pd.DataFrame(data, index=dates)
+
+
+def _run_main(monkeypatch, capsys, frame: pd.DataFrame) -> tuple[dict, str]:
+    """clustering.main() on frame: the findings it saved and what it printed."""
+    import sys
+
+    import clustering
+
+    saved: dict[str, dict] = {}
+    monkeypatch.setattr(clustering, "load_data_clustering", lambda: frame)
+    monkeypatch.setattr(
+        clustering,
+        "save_section_findings",
+        lambda name, data: saved.update({name: data}),
+    )
+    monkeypatch.setattr(clustering, "stability_check", lambda X, k: 0.9)
+    monkeypatch.setattr(clustering, "permutation_test", lambda X, k: 0.01)
+    monkeypatch.setattr(sys, "argv", ["clustering.py"])
+    capsys.readouterr()
+
+    clustering.main()
+
+    return saved, capsys.readouterr().out
+
+
+def test_main_saves_a_chi_squared_with_no_grade(monkeypatch, capsys):
+    saved, out = _run_main(monkeypatch, capsys, _make_main_frame())
+
+    findings = saved["clustering"]
+    assert findings["best_k"] == 2
+    assert set(findings["chi_squared"]) == {"range_category", "settlement_direction"}
+    assert "recommended_structure" not in out
+    assert "Structure: " not in out
+    assert "Correct: " not in out
+
+
+def test_main_saves_and_prints_the_same_without_the_grade_columns(monkeypatch, capsys):
+    frame = _make_main_frame()
+
+    graded, graded_out = _run_main(monkeypatch, capsys, frame)
+    bare, bare_out = _run_main(monkeypatch, capsys, frame.drop(columns=_GRADE_COLUMNS))
+
+    assert bare == graded
+    assert bare_out == graded_out
 
 
 # ── select_best_k / min-cluster-size guard tests ──────────────
