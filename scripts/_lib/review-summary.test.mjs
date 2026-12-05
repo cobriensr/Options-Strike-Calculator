@@ -29,10 +29,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { describe, expect, it } from 'vitest';
+import { STAGES } from './gate-stages.mjs';
 import {
-  STAGES,
   decodeLog,
   parseReviewLog,
+  reviewOk,
   summarizeReviewLog,
 } from './review-summary.mjs';
 import { CHILD_TEST_TIMEOUT, spawnChild } from './spawn-timeout.fixtures.mjs';
@@ -395,6 +396,10 @@ describe('a plan that leaves stages out', () => {
   const DOCS_PLAN_LINE =
     'review-gate: plan docs, 1 changed files since origin/main (merge-base 0123456ab); --full runs everything';
 
+  const HOLD_CAP_LINE =
+    'review-gate: the chain hit the 75 min hold cap and is being killed. Running at that moment: ' +
+    '"C:\\Program Files\\nodejs\\node.exe" C:/work/repo/node_modules/vitest/vitest.mjs run scripts/_lib/nightly-push-window.test.mjs.';
+
   /** `log` cut after its first line that starts `after`. */
   function cutAfter(log, after) {
     const lines = log.split('\n');
@@ -717,6 +722,196 @@ describe('a plan that leaves stages out', () => {
         ),
       );
     });
+  });
+
+  describe('a log that ends right after the plan line', () => {
+    // The run is in the first stage its plan has, which is not always
+    // type-check: a guarded plan starts at vitest, a plan with nothing to
+    // check at the seal.
+    it.each([
+      [
+        'a guarded plan',
+        'pass-guarded-plan.txt',
+        'vitest',
+        { vitest: 'fail', seal: 'not reached' },
+      ],
+      [
+        'a plan with nothing to check',
+        'pass-nothing-to-check.txt',
+        'seal',
+        { seal: 'fail' },
+      ],
+      [
+        'a scripts plan',
+        'pass-scripts-plan.txt',
+        'type-check',
+        {
+          'type-check': 'fail',
+          eslint: 'not reached',
+          prettier: 'not reached',
+          vitest: 'not reached',
+          seal: 'not reached',
+        },
+      ],
+    ])('fails the first stage of %s', (_what, name, first, named) => {
+      const cut = cutAfter(fixture(name), 'review-gate: plan');
+
+      expect(statusesOf(cut)).toEqual(planStatuses(named));
+      expect(detailOf(cut, first)).toEqual([
+        'no result: the log ends in this stage',
+      ]);
+      expect(summarizeReviewLog(cut).ok).toBe(false);
+    });
+
+    it('fails type-check for a log that ends after the `review` banner, before any plan line', () => {
+      // No plan line yet reads as a full plan, which starts at type-check.
+      const cut = cutAfter(
+        fixture('pass.txt'),
+        '> 0dte-strike-calculator@1.0.0 review',
+      );
+
+      expect(cut).not.toContain('review-gate: plan');
+      expect(statusesOf(cut)).toEqual(expectedStatuses(0, true));
+      expect(detailOf(cut, 'type-check')).toEqual([
+        'no result: the log ends in this stage',
+      ]);
+    });
+
+    it('recognises a log that holds nothing but the plan line', () => {
+      const log = `${DOCS_PLAN_LINE}\n`;
+      const summary = summarizeReviewLog(log);
+
+      expect(summary.recognised).toBe(true);
+      expect(summary.ok).toBe(false);
+      expect(statusesOf(log)).toEqual(planStatuses({ seal: 'fail' }));
+    });
+
+    it('still reads the stage after the wait as the one the log ends in', () => {
+      const cut = insertBefore(
+        cutAfter(fixture('pass-guarded-plan.txt'), 'review-gate: plan'),
+        'review-gate: plan',
+        'review-gate: waiting for the gate in F:/work/repo-b (pid 7312, running 0 min)',
+      );
+
+      expect(statusesOf(cut)).toEqual(
+        planStatuses({ vitest: 'fail', seal: 'not reached' }),
+      );
+      expect(summarizeReviewLog(cut).lines[0]).toMatch(
+        /^gate lock\s+pass\s+waited for the gate/,
+      );
+    });
+  });
+
+  describe('a run that fails before it prints anything of its first stage', () => {
+    // The hold-cap line and a failed `clear` used to be charged to type-check,
+    // which a guarded plan skips, so the line a reader needs was dropped.
+    it('charges a hold-cap kill to the first stage the plan runs, and shows the line there', () => {
+      const log = `${cutAfter(fixture('pass-guarded-plan.txt'), 'review-gate: plan guarded')}${HOLD_CAP_LINE}\n`;
+
+      expect(statusesOf(log)).toEqual(
+        planStatuses({ vitest: 'fail', seal: 'not reached' }),
+      );
+      expect(detailOf(log, 'vitest')).toEqual([HOLD_CAP_LINE]);
+      expect(summarizeReviewLog(log).ok).toBe(false);
+    });
+
+    it('charges it to type-check for a scripts plan, as before', () => {
+      const log = `${cutAfter(fixture('pass-scripts-plan.txt'), 'review-gate: plan scripts')}${HOLD_CAP_LINE}\n`;
+
+      expect(statusesOf(log)['type-check']).toBe('fail');
+      expect(detailOf(log, 'type-check')).toEqual([HOLD_CAP_LINE]);
+    });
+
+    it('charges a failed `review-gate clear` to the first stage the plan runs', () => {
+      const message =
+        'review-gate clear failed: EPERM: operation not permitted, unlink F:\\dev\\x\\.git\\review-marker';
+      const log = `${cutAfter(fixture('pass-guarded-plan.txt'), 'review-gate: plan guarded')}${message}\n`;
+
+      expect(statusesOf(log)).toEqual(
+        planStatuses({ vitest: 'fail', seal: 'not reached' }),
+      );
+      expect(detailOf(log, 'vitest')).toEqual([message]);
+      expect(summarizeReviewLog(log).lines.join('\n')).not.toContain(
+        'no result',
+      );
+    });
+  });
+
+  describe('reviewOk', () => {
+    const parsed = parseReviewLog(fixture('pass-scripts-plan.txt'));
+
+    /** `parsed` with the status of one stage replaced. */
+    const withStatus = (id, status) => ({
+      ...parsed,
+      stages: parsed.stages.map((stage) =>
+        stage.id === id ? { ...stage, status } : stage,
+      ),
+    });
+
+    it('is true for a parsed log whose stages passed or were skipped', () => {
+      expect(reviewOk(parsed)).toBe(true);
+    });
+
+    it.each([
+      'skipped (not in this plan)',
+      'skipped (no changed coverage files)',
+    ])('counts the status "%s" as ok', (status) => {
+      expect(reviewOk(withStatus('coverage-floor', status))).toBe(true);
+    });
+
+    it.each(['not reached', 'fail'])('does not count "%s" as ok', (status) => {
+      expect(reviewOk(withStatus('coverage-floor', status))).toBe(false);
+    });
+  });
+
+  describe('a seal failure that lists many paths', () => {
+    // review-gate.mjs assertPlanStillHolds lists every path that joined the
+    // plan and then says what to do, so the end of the message is the part a
+    // reader acts on.
+    const ENDING = 'run npm run review again';
+    const MESSAGE = `files changed during the run: ${Array.from(
+      { length: 40 },
+      (_, i) => `scripts/_lib/generated-${i}.mjs`,
+    ).join(', ')}; ${ENDING}`;
+
+    /** `name`'s log with its `review-gate: sealed ...` line replaced. */
+    function withSealLine(name, line) {
+      const lines = fixture(name).split('\n');
+      const sealed = lines.findIndex((l) =>
+        l.startsWith('review-gate: sealed'),
+      );
+      expect(sealed, 'no sealed line in the fixture').toBeGreaterThan(0);
+      lines[sealed] = line;
+      return lines.join('\n');
+    }
+
+    it.each([
+      [
+        'inside the chain',
+        withSealLine('pass.txt', `review-gate seal failed: ${MESSAGE}`),
+        'review-gate seal failed: files changed during the run: ',
+      ],
+      [
+        'for a plan with nothing to check',
+        withSealLine(
+          'pass-nothing-to-check.txt',
+          `review-gate run failed: ${MESSAGE}`,
+        ),
+        'review-gate run failed: files changed during the run: ',
+      ],
+    ])(
+      'cuts the middle of the list and keeps both ends (%s)',
+      (_where, log, start) => {
+        const [detail] = detailOf(log, 'seal');
+
+        expect(MESSAGE.length).toBeGreaterThan(400);
+        expect(detail.length).toBeLessThanOrEqual(200);
+        expect(detail.startsWith(start)).toBe(true);
+        expect(detail).toContain('...');
+        expect(detail.endsWith(ENDING)).toBe(true);
+        expect(summarizeReviewLog(log).lines).toContain(`  ${detail}`);
+      },
+    );
   });
 });
 
@@ -1620,6 +1815,18 @@ describe('review-summary CLI', { timeout: CHILD_TEST_TIMEOUT }, () => {
     expectStage(result.stdout, 'eslint', 'fail');
     expectStage(result.stdout, 'vite build', SKIPPED);
     expect(result.stdout).toContain(ESLINT_DETAILS[0]);
+  });
+
+  it('exits 1, not 2, for a log that holds only the plan line, and says the first stage has no result', () => {
+    const result = run([], {
+      input:
+        'review-gate: plan docs, 1 changed files since origin/main (merge-base 0123456ab); --full runs everything\n',
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBe('');
+    expectStage(result.stdout, 'seal', 'fail');
+    expect(result.stdout).toContain('no result: the log ends in this stage');
   });
 
   it('exits 0 for a run that waited and passed, with the gate lock line first', () => {

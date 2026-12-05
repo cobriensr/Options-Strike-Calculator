@@ -456,7 +456,7 @@ function runsEverything(plan) {
 }
 
 /**
- * The stage ids the plan runs, from review-summary's STAGES. A stage a plan
+ * The stage ids the plan runs, from gate-stages.mjs's STAGES. A stage a plan
  * leaves out shows in the summary as skipped.
  *
  * @param {{ full: boolean, areas: string[] }} plan

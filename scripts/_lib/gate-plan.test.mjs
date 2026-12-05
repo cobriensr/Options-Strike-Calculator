@@ -40,7 +40,7 @@ import {
   shouldClearCaches,
   stagesFor,
 } from './gate-plan.mjs';
-import { STAGES } from './review-summary.mjs';
+import { STAGES } from './gate-stages.mjs';
 
 const PACKAGE_JSON = JSON.parse(
   readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
@@ -706,7 +706,7 @@ describe('stagesFor', () => {
     expect(stagesFor(plan)).toEqual(stages);
   });
 
-  it('only names stage ids that review-summary knows', () => {
+  it('only names stage ids that gate-stages knows', () => {
     for (const areas of [['scripts'], ['guarded'], ['docs'], ['app']]) {
       for (const id of stagesFor({ full: false, areas })) {
         expect(ALL_STAGES).toContain(id);
