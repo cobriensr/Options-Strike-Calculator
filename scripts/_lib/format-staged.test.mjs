@@ -293,12 +293,18 @@ describe('formatStaged', () => {
     },
   );
 
-  it('still throws when a whole-tree git listing fails', async () => {
-    stage(repo, 'src/a.ts', UGLY);
-    failGit('diff', () => true);
+  it.each([
+    ['staged-file', (args) => args.includes('--cached')],
+    ['unstaged-file', (args) => !args.includes('--cached')],
+  ])(
+    'still throws when the %s whole-tree git listing fails',
+    async (_listing, matches) => {
+      stage(repo, 'src/a.ts', UGLY);
+      failGit('diff', matches);
 
-    await expect(formatStaged(repo)).rejects.toThrow(GitError);
-  });
+      await expect(formatStaged(repo)).rejects.toThrow(GitError);
+    },
+  );
 
   it("keeps an executable file's mode", async () => {
     stage(repo, 'scripts/x.mjs', UGLY);

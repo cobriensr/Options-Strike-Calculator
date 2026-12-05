@@ -51,8 +51,11 @@ const PATHS_COMMIT_INDEX_PREFIX = 'next-index-';
 /**
  * @typedef {object} FormatResult
  * @property {string[]} formatted Repo-relative paths whose staged copy changed.
- * @property {Array<{ path: string, message: string }>} failed Files Prettier
- *   could not format, left as staged; `message` is the first line of its error.
+ * @property {Array<{ path: string, message: string }>} failed Files that could
+ *   not be formatted (Prettier could not parse the file, or a git call for it
+ *   failed); `message` is the first line of the error. A file whose last git
+ *   call, the working-copy checkout, failed already holds its formatted text
+ *   in the index.
  * @property {boolean} skipped True for a `git commit -- <paths>`, which this
  *   step leaves alone.
  */
@@ -182,7 +185,10 @@ async function formatCandidate(
   // formats. Read the working copy now: only a file still equal to the staged
   // text is rewritten, and the user's newer edit (or a deletion) is kept. The
   // index keeps the formatted text either way. .gitattributes forces LF on
-  // JS and TS, so the text and the working copy compare byte for byte.
+  // js, jsx, ts and tsx only, so those compare byte for byte. .mjs and .cjs
+  // fall under `* text=auto`: with core.autocrlf=true a CRLF working copy
+  // never equals the staged blob, so it is left as it is, which is safe
+  // because the index is still formatted.
   if (!unstaged.has(name) && workingCopyIs(abs, text)) {
     git(['-C', cwd, 'checkout-index', '-f', '--', name], process.env);
   }

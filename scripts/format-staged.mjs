@@ -8,8 +8,9 @@
  * which git sets to the root of the repository being committed. Prints
  * `format-staged: formatted <path>` to stdout for each file it changed, and
  * `format-staged: could not format <path>: <message>` to stderr for each file
- * Prettier can't parse. A `git commit -- <paths>` is skipped, with a line to
- * stderr (the spec's "Which index").
+ * that could not be formatted (Prettier could not parse it, or a git call for
+ * it failed). A `git commit -- <paths>` is skipped, with a line to stderr (the
+ * spec's "Which index").
  * Design: docs/superpowers/specs/2026-12-05-ci-test-split-design.md, "Format
  * on commit".
  *
