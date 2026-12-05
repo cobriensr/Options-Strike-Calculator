@@ -156,16 +156,24 @@ describe('vitest.shard.config.ts', () => {
  * The job runs from its two-space `<id>:` line to the next line indented two
  * spaces or less. Blank lines and comment lines are dropped first, so neither
  * ends a job. Then, by indent:
- * - 4 spaces: a job key, wherever it sits. `needs:` and `if:` are kept,
- *   `steps:` opens the step list, and any other key closes it (its deeper
- *   lines are skipped), apart from `shard:` under `strategy:` > `matrix:`.
+ * - 4 spaces: a job key, wherever it sits. `name:`, `needs:`, `if:` and
+ *   `timeout-minutes:` are kept, `steps:` opens the step list, `env:` opens a
+ *   block of entries, and any other key closes the section (its deeper lines
+ *   are skipped), apart from `fail-fast:` and `shard:` under `strategy:` (the
+ *   latter under `matrix:`).
+ * - 6 spaces, under `env:`: an entry, `KEY: value`.
  * - 6 spaces, in the step list: `- ` opens a step, and the text after the dash
  *   is that step's first key.
- * - 8 spaces: a step key. `uses` and `run` are kept, the rest skipped.
+ * - 8 spaces: a step key. `uses`, `run`, `if` and `timeout-minutes` are kept,
+ *   the rest skipped.
  * - 10 spaces: an entry of the step key above it, kept only under `with:`.
  *
- * @returns {{ needs: string[], if: string, shards?: number[], steps: Array<{
- *   uses?: string, run?: string, with: Record<string, string> }> }}
+ * A key the job doesn't set is absent from the result, never defaulted.
+ *
+ * @returns {{ name?: string, needs: string[], if: string, timeout?: number,
+ *   env?: Record<string, string>, failFast?: boolean, shards?: number[],
+ *   steps: Array<{ uses?: string, run?: string, if?: string, timeout?: number,
+ *   with: Record<string, string> }> }}
  */
 function readCiJob(text, id) {
   const fail = (what) => new Error(`ci.yml job ${id}: ${what}`);
@@ -176,7 +184,7 @@ function readCiJob(text, id) {
   const start = lines.indexOf(`  ${id}:`);
   if (start === -1) throw fail('not found');
 
-  const job = { needs: undefined, if: undefined, shards: undefined, steps: [] };
+  const job = { steps: [] };
   const at = { section: '', matrix: false, step: undefined, key: '' };
   for (const line of lines.slice(start + 1)) {
     const indent = line.length - line.trimStart().length;
@@ -184,7 +192,8 @@ function readCiJob(text, id) {
     const content = line.trim();
     if (indent === 4) readJobKey(content, job, at, fail);
     else if (at.section === 'strategy')
-      readMatrix(indent, content, job, at, fail);
+      readStrategy(indent, content, job, at, fail);
+    else if (at.section === 'env') readEnvLine(indent, content, job, fail);
     else if (at.section === 'steps')
       readStepLine(indent, content, job, at, fail);
   }
@@ -192,9 +201,7 @@ function readCiJob(text, id) {
   if (!job.needs) throw fail('has no needs:');
   if (job.if === undefined) throw fail('has no if:');
   if (job.steps.length === 0) throw fail('has no steps:');
-  const result = { needs: job.needs, if: job.if, steps: job.steps };
-  if (job.shards) result.shards = job.shards;
-  return result;
+  return job;
 }
 
 const BLOCK_SCALARS = new Set(['|', '>', '|-', '>-', '|+', '>+']);
@@ -232,6 +239,20 @@ function oneLine(value, what, fail) {
   return unquote(value);
 }
 
+/** Digits only, as a number: `timeout-minutes: 20`. */
+function wholeNumber(value, what, fail) {
+  if (!/^\d+$/.test(value)) throw fail(`${what} is not a whole number`);
+  return Number(value);
+}
+
+/** `true` or `false`, as a boolean. */
+function readBoolean(value, what, fail) {
+  if (value !== 'true' && value !== 'false') {
+    throw fail(`${what} is not true or false`);
+  }
+  return value === 'true';
+}
+
 function readJobKey(content, job, at, fail) {
   const pair = splitKey(content);
   if (!pair) return;
@@ -243,14 +264,35 @@ function readJobKey(content, job, at, fail) {
     if (!job.needs) throw fail('needs is not a one-line flow list');
   } else if (key === 'if') {
     job.if = oneLine(value, 'if', fail);
+  } else if (key === 'name') {
+    job.name = oneLine(value, 'name', fail);
+  } else if (key === 'timeout-minutes') {
+    job.timeout = wholeNumber(value, 'timeout-minutes', fail);
+  } else if (key === 'env') {
+    if (value !== '') throw fail('env is not a block of KEY: value lines');
+    job.env = {};
   }
 }
 
-function readMatrix(indent, content, job, at, fail) {
+/** An `env:` entry, 6 spaces in; anything deeper is a continuation. */
+function readEnvLine(indent, content, job, fail) {
+  if (indent > 6) throw fail('env continues on another line');
+  const pair = splitKey(content);
+  if (!pair) return;
+  if (BLOCK_SCALARS.has(pair[1])) {
+    throw fail(`env ${pair[0]} is a block scalar`);
+  }
+  job.env[pair[0]] = unquote(pair[1]);
+}
+
+function readStrategy(indent, content, job, at, fail) {
   const pair = splitKey(content);
   if (!pair) return;
   if (indent === 6) {
     at.matrix = pair[0] === 'matrix';
+    if (pair[0] === 'fail-fast') {
+      job.failFast = readBoolean(pair[1], 'fail-fast', fail);
+    }
   } else if (indent === 8 && at.matrix && pair[0] === 'shard') {
     const list = flowList(pair[1]);
     if (!list?.every((item) => /^\d+$/.test(item))) {
@@ -278,6 +320,10 @@ function readStepKey(text, at, fail) {
   if (!pair || !at.step) return;
   if (at.key === 'uses') at.step.uses = unquote(pair[1]);
   else if (at.key === 'run') at.step.run = oneLine(pair[1], 'run', fail);
+  else if (at.key === 'if') at.step.if = oneLine(pair[1], 'step if', fail);
+  else if (at.key === 'timeout-minutes') {
+    at.step.timeout = wholeNumber(pair[1], 'step timeout-minutes', fail);
+  }
 }
 
 function readStepEntry(content, at, fail) {
@@ -291,8 +337,8 @@ function readStepEntry(content, at, fail) {
 }
 
 // A job in the shape ci.yml keeps for the jobs this file reads, with the keys
-// the reader skips (a job `env:`, a step's `if:`, `timeout-minutes:` and
-// `env:`, and a matrix `os:`) mixed in. A second job follows it.
+// the reader skips (a step's `env:` and a matrix `os:`) mixed in among the ones
+// it reads. A second job follows it.
 const JOB_X = [
   'jobs:',
   '  x:',
@@ -326,15 +372,19 @@ const JOB_X = [
   '      - run: other',
 ];
 const JOB_X_RESULT = {
+  name: 'Job X',
   needs: ['changes', 'app'],
   if: "a == 'b'",
+  env: { FORCE: 'true' },
+  failFast: false,
   shards: [1, 2],
   steps: [
     {
       uses: 'actions/upload-artifact@v7',
+      if: 'always()',
       with: { name: 'blob-${{ matrix.shard }}', 'retention-days': '7' },
     },
-    { run: 'npm ci', with: {} },
+    { run: 'npm ci', timeout: 5, with: {} },
     { run: 'npm test', with: {} },
   ],
 };
@@ -348,6 +398,61 @@ const STEPS = ['    steps:', '      - run: one'];
 describe('readCiJob', () => {
   it('reads needs, if, shards and steps', () => {
     expect(readCiJob(lf(JOB_X), 'x')).toEqual(JOB_X_RESULT);
+  });
+  // Values unlike JOB_X's: a plain name that holds an expression, quoted and
+  // plain env values (one with a colon in it), a true fail-fast, and steps that
+  // open on `if:` and on `name:`.
+  it("reads name, timeout, env, fail-fast and a step's if and timeout", () => {
+    const text = jobX(
+      '    name: App Tests (${{ matrix.shard }}/4)',
+      NEEDS,
+      IF,
+      '    timeout-minutes: 20',
+      '    strategy:',
+      '      fail-fast: true',
+      '      matrix:',
+      '        shard: [1, 2, 3, 4]',
+      '    env:',
+      '      FORCE: true',
+      "      NODE_OPTIONS: '--max-old-space-size=6144'",
+      '      URL: "http://a:b"',
+      '    steps:',
+      '      - if: failure()',
+      '        run: one',
+      '      - name: Slow',
+      '        timeout-minutes: 15',
+      '        run: two',
+    );
+    expect(readCiJob(text, 'x')).toEqual({
+      name: 'App Tests (${{ matrix.shard }}/4)',
+      needs: ['a'],
+      if: 'cond',
+      timeout: 20,
+      failFast: true,
+      shards: [1, 2, 3, 4],
+      env: {
+        FORCE: 'true',
+        NODE_OPTIONS: '--max-old-space-size=6144',
+        URL: 'http://a:b',
+      },
+      steps: [
+        { if: 'failure()', run: 'one', with: {} },
+        { timeout: 15, run: 'two', with: {} },
+      ],
+    });
+  });
+  // toStrictEqual: a key the job doesn't set is absent, not undefined or a
+  // default, so a pin on `failFast` can't pass because the reader filled it in.
+  it("leaves out a name, timeout, env or fail-fast the job doesn't set", () => {
+    expect(readCiJob(lf(JOB_X), 'y')).toStrictEqual({
+      needs: ['x'],
+      if: 'z',
+      steps: [{ run: 'other', with: {} }],
+    });
+  });
+  it('reads an env: with no entries as empty', () => {
+    const text = jobX(NEEDS, IF, '    env:', ...STEPS);
+    expect(readCiJob(text, 'x').env).toEqual({});
   });
   it('reads a CRLF file the same as LF', () => {
     expect(readCiJob(`${JOB_X.join('\r\n')}\r\n`, 'x')).toEqual(JOB_X_RESULT);
@@ -463,6 +568,61 @@ describe('readCiJob', () => {
   it('throws on a block-scalar job-level if:', () => {
     const text = jobX(NEEDS, '    if: >-', '      cond', ...STEPS);
     expect(() => readCiJob(text, 'x')).toThrow(/ci.yml job x: .*if/);
+  });
+  it('throws on a block-scalar name', () => {
+    const text = jobX('    name: >-', '      Job X', NEEDS, IF, ...STEPS);
+    expect(() => readCiJob(text, 'x')).toThrow(/ci.yml job x: .*name/);
+  });
+  it('throws on a timeout-minutes that is not a whole number', () => {
+    const text = jobX(NEEDS, IF, '    timeout-minutes: soon', ...STEPS);
+    expect(() => readCiJob(text, 'x')).toThrow(
+      /ci.yml job x: timeout-minutes is not a whole number/,
+    );
+  });
+  it("throws on a step's timeout-minutes that is not a whole number", () => {
+    const text = jobX(NEEDS, IF, ...STEPS, '        timeout-minutes: 1.5');
+    expect(() => readCiJob(text, 'x')).toThrow(
+      /ci.yml job x: step timeout-minutes is not a whole number/,
+    );
+  });
+  it('throws on a fail-fast that is not true or false', () => {
+    const text = jobX(
+      NEEDS,
+      IF,
+      '    strategy:',
+      '      fail-fast: ${{ vars.FAST }}',
+      ...STEPS,
+    );
+    expect(() => readCiJob(text, 'x')).toThrow(
+      /ci.yml job x: fail-fast is not true or false/,
+    );
+  });
+  it('throws on a block-scalar env: value', () => {
+    const text = jobX(
+      NEEDS,
+      IF,
+      '    env:',
+      '      A: |',
+      '        x',
+      ...STEPS,
+    );
+    expect(() => readCiJob(text, 'x')).toThrow(/ci.yml job x: .*env A/);
+  });
+  it('throws on an env: value that continues on another line', () => {
+    const text = jobX(NEEDS, IF, '    env:', '      A: one', '        two');
+    expect(() => readCiJob(text, 'x')).toThrow(
+      /ci.yml job x: env continues on another line/,
+    );
+  });
+  it('throws on an env: that is not a block of entries', () => {
+    const text = jobX(NEEDS, IF, '    env: { A: b }', ...STEPS);
+    expect(() => readCiJob(text, 'x')).toThrow(
+      /ci.yml job x: env is not a block/,
+    );
+  });
+  it("throws on a block-scalar step's if:", () => {
+    const text = jobX(NEEDS, IF, ...STEPS, '        if: >-', '          cond');
+    expect(() => readCiJob(text, 'x')).toThrow(/ci.yml job x: .*step if/);
   });
   it('throws on a block-scalar with: value', () => {
     const text = jobX(
@@ -587,6 +747,66 @@ describe('.github/workflows/ci.yml against review:steps', () => {
       path: 'playwright-report/',
       'retention-days': '14',
       overwrite: 'true',
+    });
+  });
+});
+
+// The settings the split's jobs carry beyond their steps (the plan's Global
+// Constraints): what keeps a hung leg from holding the Deploy Gate for hours,
+// a heavy leg from running out of heap, and one failing leg from hiding the
+// others. A reformatted job fails in readCiJob, not as a pass.
+describe('.github/workflows/ci.yml job settings', () => {
+  const fromJobs = (ids, pick) =>
+    Object.fromEntries(ids.map((id) => [id, pick(ciJob(id))]));
+
+  // At least 3x the expected run, and below the old single job's 30.
+  it('the split jobs keep their timeouts', () => {
+    expect(
+      fromJobs(['checks', 'vitest', 'app', 'e2e'], (job) => job.timeout),
+    ).toEqual({ checks: 20, vitest: 20, app: 15, e2e: 20 });
+  });
+  // Under the job's 20, so a hung run still leaves time for the report upload.
+  it("e2e's Playwright step has its own 15 min timeout", () => {
+    const step = ciJob('e2e').steps.find((s) =>
+      s.run?.startsWith('npx playwright test'),
+    );
+    expect(step?.timeout).toBe(15);
+  });
+  it('checks, vitest and app run under the 6 GB heap', () => {
+    expect(
+      fromJobs(['checks', 'vitest', 'app'], (job) => job.env?.NODE_OPTIONS),
+    ).toEqual({
+      checks: '--max-old-space-size=6144',
+      vitest: '--max-old-space-size=6144',
+      app: '--max-old-space-size=6144',
+    });
+  });
+  // false, not just falsy: a job with no fail-fast reads as undefined, and
+  // GitHub's default for it is true.
+  it('vitest and e2e keep fail-fast off', () => {
+    expect(fromJobs(['vitest', 'e2e'], (job) => job.failFast)).toEqual({
+      vitest: false,
+      e2e: false,
+    });
+  });
+  it("e2e's report upload runs on always()", () => {
+    const upload = ciJob('e2e').steps.find(
+      (s) => s.uses === 'actions/upload-artifact@v7',
+    );
+    expect(upload?.if).toBe('always()');
+  });
+  // The shard counts in the two matrix names come from the shard lists, so a
+  // list that grows without its name (or the reverse) fails here.
+  it('the job names carry the shard counts', () => {
+    const vitestCount = ciJob('vitest').shards?.length;
+    const e2eCount = ciJob('e2e').shards?.length;
+    expect(
+      fromJobs(['checks', 'vitest', 'app', 'e2e'], (job) => job.name),
+    ).toEqual({
+      checks: 'App Checks',
+      vitest: `App Tests (\${{ matrix.shard }}/${vitestCount})`,
+      app: 'App Quality Gate',
+      e2e: `E2E Tests (\${{ matrix.shard }}/${e2eCount})`,
     });
   });
 });

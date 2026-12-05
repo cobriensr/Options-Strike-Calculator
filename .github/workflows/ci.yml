@@ -72,15 +72,17 @@ jobs:
               - '.gitignore'
               # api/__tests__/ml-findings-merge-pglite.test.ts reads the merge
               # SQL out of this Python file and runs it, so an edit to the
-              # file must run this job (ml/** alone starts only the ml job).
+              # file must run the app jobs (ml/** alone starts only the ml
+              # job).
               - 'ml/src/utils/__init__.py'
               # api/__tests__/futures-front-month-python-sql-pglite.test.ts
               # does the same for the SQL in uw-stream's front-month module.
               - 'uw-stream/src/futures_front_month.py'
               # The files below are read by a Vitest test (the `guarded` drift
-              # guards). Every push to main runs this job now, so they matter
-              # for pull requests only: an edit to one must run this job there
-              # (ml/** or nightly/** alone starts only their own jobs).
+              # guards). Every push to main runs the app jobs now, so they
+              # matter for pull requests only: an edit to one must run the app
+              # jobs there (ml/** or nightly/** alone starts only their own
+              # jobs).
               # api/__tests__/fomc-schedule.test.ts compares these two with
               # api/_lib/fomc-schedule.ts.
               - 'ml/src/options_features/calendar.py'
@@ -107,7 +109,7 @@ jobs:
               # scripts/test_calendar_context_analysis.py reads TRACKED_RELEASES
               # out of this file to check the FRED release IDs the script
               # hardcodes, so an edit to the file must run this job (api/**
-              # alone starts only the app job).
+              # alone starts only the app jobs).
               - 'api/_lib/market-events.ts'
               # ml/tests/test_setups_backtest_zero_gamma_loader.py reads the
               # zero_gamma_levels table's CREATE out of this file.
@@ -132,8 +134,8 @@ jobs:
               # ml/tests/test_lottery_weights.py, test_lottery_refit_gates.py and
               # test_lottery_scoring.py read these four api files (the score-parity
               # fixtures, the inversion-bonus map and the feed's qasExprText), so
-              # an edit to one must run this job (api/** alone starts only the app
-              # job).
+              # an edit to one must run this job (api/** alone starts only the
+              # app jobs).
               - 'api/__tests__/fixtures/lottery-score-parity.json'
               - 'api/__tests__/fixtures/lottery-score-parity-alt.json'
               - 'api/_lib/lottery-inversion-bonus.ts'

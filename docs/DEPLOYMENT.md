@@ -190,7 +190,7 @@ make -C ml test-cov   # same, failing under 70% coverage
 | `npm run type-check`                                     | tsc for src, api and scripts                                                                                 |
 | `npm run lint`                                           | Type-check + ESLint                                                                                          |
 | `npm run review`                                         | Type-check + ESLint + Prettier (write) + vite build + build-output check + Vitest coverage + coverage floors |
-| `npm run audit`                                          | audit-ci gate (`audit-ci.jsonc`; CI runs it before review)                                                   |
+| `npm run audit`                                          | audit-ci gate (`audit-ci.jsonc`; CI runs it in its own Security Audit job)                                   |
 | `npm run test:e2e`                                       | Playwright E2E tests (Chromium, Firefox, WebKit)                                                             |
 | `npm run test:e2e:ui`                                    | Playwright interactive UI mode                                                                               |
 | `npm run format`                                         | Prettier write on code files (`ts`, `tsx`, `js`, `jsx`, `mjs`, `cjs`)                                        |
