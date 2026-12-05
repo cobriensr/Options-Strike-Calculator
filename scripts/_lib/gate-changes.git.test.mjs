@@ -240,6 +240,34 @@ describe('changedPaths', () => {
     ]);
   });
 
+  it('lists the same paths from a subdirectory when the user has set diff.relative', () => {
+    const repo = makeRepo({
+      'other/kept.txt': 'kept\n',
+      'sub/inside.txt': 'inside\n',
+    });
+    // The user's own config, which `git diff --name-only` would obey: paths
+    // relative to the directory it runs in, and only the ones below it.
+    git(repo, 'config', 'diff.relative', 'true');
+    commitFile(repo, 'sibling/committed.txt', 'committed\n', 'a sibling file');
+    put(repo, 'staged-top.txt', 'staged\n');
+    git(repo, 'add', '--', 'staged-top.txt');
+    put(repo, 'other/kept.txt', 'edited\n');
+    put(repo, 'sub/inside.txt', 'edited\n');
+    put(repo, 'sub/untracked.txt', 'untracked\n');
+    const fromTop = changedPaths();
+
+    process.chdir(path.join(repo, 'sub'));
+
+    expect(changedPaths()).toEqual(fromTop);
+    expect(fromTop.paths).toEqual([
+      'other/kept.txt',
+      'sibling/committed.txt',
+      'staged-top.txt',
+      'sub/inside.txt',
+      'sub/untracked.txt',
+    ]);
+  });
+
   it('still works on a detached HEAD, with the same answer as the branch', () => {
     const repo = makeRepo({ 'base.txt': 'base\n' });
     commitFile(repo, 'unpushed.txt', 'unpushed\n', 'an unpushed commit');

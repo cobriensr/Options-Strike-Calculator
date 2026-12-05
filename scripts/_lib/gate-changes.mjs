@@ -11,7 +11,8 @@
  *
  * Runs git in the current directory, and gives the same paths from any
  * directory of the work tree, each relative to its top. The diffs list from
- * the top already; `ls-files` lists only below the directory it runs in, and
+ * the top unless the user's `diff.relative` says otherwise, so they take
+ * `--no-relative`; `ls-files` lists only below the directory it runs in, and
  * relative to it, so it is given `--full-name` and the `:/` pathspec.
  */
 import { GitError, git } from './git-run.mjs';
@@ -59,7 +60,9 @@ function listPaths(args) {
 export function changedPaths({ base = 'origin/main' } = {}) {
   try {
     const mergeBase = git(['merge-base', 'HEAD', base], process.env).trim();
-    const diff = ['diff', '--name-only', '--no-renames', '-z'];
+    // `--no-relative` because a user's `diff.relative` would make each diff
+    // list paths relative to the directory it runs in, and only those below it.
+    const diff = ['diff', '--name-only', '--no-renames', '--no-relative', '-z'];
     const paths = new Set([
       ...listPaths([...diff, mergeBase, '--']),
       ...listPaths([...diff, 'HEAD', '--']),
