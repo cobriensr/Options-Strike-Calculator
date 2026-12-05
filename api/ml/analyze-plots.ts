@@ -96,11 +96,13 @@ function getPlotFindings(
 ): string {
   if (!findings) return 'No findings data available.';
 
-  // Map plot names to findings sections. eda.py saves its accuracy, calibration,
-  // flow-reliability, baseline and predictor results nested under `eda`, so a
-  // plot that reads them names `eda`. The same keys at the top level of the row
-  // (and `phase2`) are retired: no script writes them, so naming one would feed
-  // Claude frozen April values.
+  // Map plot names to findings sections. eda.py saves its flow-reliability and
+  // range-predictor results nested under `eda`, so a plot that reads them names
+  // `eda`. The same keys at the top level of the row, the grade-based results
+  // eda.py wrote before the review grade was pulled, `phase2` and `backtest`
+  // are retired: no script writes them, so naming one would feed Claude frozen
+  // April values. A plot with no entry here (a pulled plot whose PNG still sits
+  // in Blob) gets the `dataset` section only.
   const sectionMap: Record<string, string[]> = {
     correlations: ['eda', 'dataset'],
     timeline: ['eda', 'dataset'],
@@ -110,22 +112,14 @@ function getPlotFindings(
     range_by_regime: ['eda', 'dataset'],
     gex_vs_range: ['eda', 'dataset'],
     day_of_week: ['eda', 'dataset'],
-    structure_confidence: ['eda', 'dataset'],
-    confidence_over_time: ['eda', 'dataset'],
-    backtest_equity: ['backtest', 'dataset'],
-    failure_heatmap: ['eda', 'dataset'],
     clusters_pca: ['clustering', 'dataset'],
     clusters_heatmap: ['clustering', 'dataset'],
-    feature_importance_comparison: ['clustering', 'eda', 'dataset'],
     pin_settlement: ['pin_analysis', 'dataset'],
     pin_time_decay: ['pin_analysis', 'dataset'],
     pin_composite: ['pin_analysis', 'dataset'],
     prev_day_transition: ['eda', 'dataset'],
     cone_consumption: ['eda', 'dataset'],
-    structure_by_vix: ['eda', 'dataset'],
-    rolling_accuracy: ['eda', 'dataset'],
     flow_by_vix: ['eda', 'dataset'],
-    pnl_distribution: ['backtest', 'dataset'],
     cluster_transitions: ['clustering', 'dataset'],
     flow_q1_distributions: ['flow_eda', 'dataset'],
     flow_q2_time_of_day: ['flow_eda', 'dataset'],
@@ -321,7 +315,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // Per Anthropic docs: "send 1 request, await the first streamed token,
     // then fire the remaining N-1. They'll read the cache the first one wrote."
     // We await the full first response (simpler) since the cache is definitely
-    // written by then — remaining 20 fire concurrently and all hit cache reads.
+    // written by then — the remaining plots fire concurrently and all hit cache reads.
     const pipelineDate = getETDateStr(new Date());
     const failed: string[] = [];
     let analyzed = 0;

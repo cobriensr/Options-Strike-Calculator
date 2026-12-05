@@ -65,6 +65,7 @@ vi.mock('@anthropic-ai/sdk', () => ({
 
 import handler from '../ml/analyze-plots.js';
 import { ANTHROPIC_CLIENT_DEFAULTS } from '../_lib/anthropic-call.js';
+import { PLOT_ANALYSIS_SYSTEM_PROMPT } from '../_lib/plot-analysis-prompts.js';
 import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
 
@@ -402,6 +403,37 @@ describe('POST /api/ml/analyze-plots', () => {
     expect(finalChunk.failed).toEqual([]);
   });
 
+  // ── The system prompt ─────────────────────────────────────
+  // The prompt's own content is pinned in plot-analysis-prompts.test.ts
+  // against the real module (this file mocks it). Here: the handler sends that
+  // module's text, whole and unchanged, as the one cached system block, so the
+  // text pinned there is the text Claude reads.
+  it('sends PLOT_ANALYSIS_SYSTEM_PROMPT whole, as the one cached system block', async () => {
+    mockList.mockResolvedValueOnce({
+      blobs: [makeBlobEntry('ml-plots/latest/correlations.png')],
+    });
+    mockDbFn.mockResolvedValueOnce([{ findings: { eda: { some: 'data' } } }]);
+    mockBlobGet.mockResolvedValueOnce(makeBlobGetResult());
+    mockStream.mockReturnValueOnce(
+      mockStreamReturn(makeFinalMessage('{"what_it_means":"ok"}')),
+    );
+    mockDbFn.mockResolvedValueOnce([]);
+
+    await handler(makeAuthRequest(), mockResponse());
+
+    expect(mockStream).toHaveBeenCalledTimes(1);
+    const request = mockStream.mock.calls[0]![0] as {
+      system: { type: string; text: string; cache_control: unknown }[];
+    };
+    expect(request.system).toEqual([
+      {
+        type: 'text',
+        text: PLOT_ANALYSIS_SYSTEM_PROMPT,
+        cache_control: { type: 'ephemeral', ttl: '1h' },
+      },
+    ]);
+  });
+
   // ── Claude returns fenced JSON ────────────────────────────
   it('strips markdown code fences from Claude response', async () => {
     mockList.mockResolvedValueOnce({
@@ -681,11 +713,14 @@ describe('POST /api/ml/analyze-plots', () => {
   // The section map is private to the handler, so these tests read what it
   // sends to Claude: the <underlying_data> JSON of each plot's user message.
   describe('findings slice per plot', () => {
-    // Top-level keys of ml/findings.json that no script writes any more
-    // (removed in 7b0e5fb6b). The production row keeps them until the owner's
-    // refresh, so a plot that still named one would read frozen April values.
+    // Top-level keys of ml/findings.json that no script writes any more: the
+    // six eda.py wrote at the top level (removed in 7b0e5fb6b), `phase2`, and
+    // `backtest` (backtest.py was retired on 2026-12-04 with the review grade
+    // it traded). The production row keeps them until the owner's refresh, so a
+    // plot that still named one would read frozen April values.
     const REMOVED_KEYS = [
       'phase2',
+      'backtest',
       'structure_accuracy',
       'confidence_calibration',
       'flow_reliability',
@@ -694,10 +729,23 @@ describe('POST /api/ml/analyze-plots', () => {
       'top_range_predictors',
     ];
 
+    // The 8 plots built on the review grade, pulled on 2026-12-04. Blob may
+    // still hold their PNGs until the owner's refresh, and analyze-plots
+    // analyzes every PNG under latest/, so they get no section of their own.
+    const PULLED_PLOTS = [
+      'structure_by_vix',
+      'rolling_accuracy',
+      'structure_confidence',
+      'failure_heatmap',
+      'confidence_over_time',
+      'feature_importance_comparison',
+      'backtest_equity',
+      'pnl_distribution',
+    ];
+
     // Every plot the handler maps, and the sections its analysis reads. The
-    // six nested keys eda.py writes (structure_accuracy, confidence_calibration,
-    // flow_reliability, majority_baseline, top_correctness_predictors,
-    // top_range_predictors) live under `eda`.
+    // two results eda.py still writes (flow_reliability, top_range_predictors)
+    // live under `eda`.
     const EXPECTED_SECTIONS: Record<string, string[]> = {
       correlations: ['dataset', 'eda'],
       timeline: ['dataset', 'eda'],
@@ -707,22 +755,14 @@ describe('POST /api/ml/analyze-plots', () => {
       range_by_regime: ['dataset', 'eda'],
       gex_vs_range: ['dataset', 'eda'],
       day_of_week: ['dataset', 'eda'],
-      structure_confidence: ['dataset', 'eda'],
-      confidence_over_time: ['dataset', 'eda'],
-      backtest_equity: ['backtest', 'dataset'],
-      failure_heatmap: ['dataset', 'eda'],
       clusters_pca: ['clustering', 'dataset'],
       clusters_heatmap: ['clustering', 'dataset'],
-      feature_importance_comparison: ['clustering', 'dataset', 'eda'],
       pin_settlement: ['dataset', 'pin_analysis'],
       pin_time_decay: ['dataset', 'pin_analysis'],
       pin_composite: ['dataset', 'pin_analysis'],
       prev_day_transition: ['dataset', 'eda'],
       cone_consumption: ['dataset', 'eda'],
-      structure_by_vix: ['dataset', 'eda'],
-      rolling_accuracy: ['dataset', 'eda'],
       flow_by_vix: ['dataset', 'eda'],
-      pnl_distribution: ['backtest', 'dataset'],
       cluster_transitions: ['clustering', 'dataset'],
       flow_q1_distributions: ['dataset', 'flow_eda'],
       flow_q2_time_of_day: ['dataset', 'flow_eda'],
@@ -803,23 +843,33 @@ describe('POST /api/ml/analyze-plots', () => {
       }
     });
 
-    it('reads the nested eda section for the six predictor and accuracy keys', async () => {
+    it('reads the nested eda section for the flow reliability and range predictor keys', async () => {
       const eda = {
-        structure_accuracy: { 'IRON CONDOR': { rate: 0.9 } },
-        top_correctness_predictors: [{ feature: 'vix', r: 0.4 }],
+        flow_reliability: { 'Market Tide': { rate: 0.61, n: 36 } },
+        top_range_predictors: [{ feature: 'gex_oi_t2', H: 9.9, p: 0.007 }],
       };
-      const sent = await slicesSentFor(['structure_confidence'], {
+      const sent = await slicesSentFor(['flow_reliability'], {
         dataset: { total_days: 150 },
         eda,
         structure_accuracy: { frozen: 'april' },
+        backtest: { frozen: 'april' },
         phase2: { frozen: 'april' },
       });
 
-      expect(sent['structure_confidence']).toEqual({
+      expect(sent['flow_reliability']).toEqual({
         dataset: { total_days: 150 },
         eda,
       });
     });
+
+    it.each(PULLED_PLOTS)(
+      'gives %s, a pulled plot whose PNG may still sit in Blob, only the dataset section',
+      async (plot) => {
+        const sent = await slicesSentFor([plot], everySectionFindings());
+
+        expect(sent[plot]).toEqual({ dataset: { section: 'dataset' } });
+      },
+    );
 
     it('gives a plot with no map entry only the dataset section, so a stale phase2_shap blob reads no phase2', async () => {
       const sent = await slicesSentFor(

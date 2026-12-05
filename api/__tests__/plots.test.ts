@@ -243,7 +243,7 @@ describe('GET /api/ml/plots', () => {
   });
 
   it('encodes special characters in plot name for imageUrl', async () => {
-    const plotRow = makePlotRow({ plot_name: 'feature_importance_comparison' });
+    const plotRow = makePlotRow({ plot_name: 'cluster_transitions' });
     mockDbFn.mockResolvedValueOnce([plotRow]);
     mockDbFn.mockResolvedValueOnce([makeFindingsRow()]);
 
@@ -256,7 +256,7 @@ describe('GET /api/ml/plots', () => {
       plots: Array<{ imageUrl: string }>;
     };
     expect(json.plots[0]!.imageUrl).toBe(
-      '/api/ml/plot-image?name=feature_importance_comparison',
+      '/api/ml/plot-image?name=cluster_transitions',
     );
   });
 
