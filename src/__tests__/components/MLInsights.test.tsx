@@ -197,6 +197,7 @@ describe('MLInsights: content', () => {
     // FindingsSummary renders "Pipeline Date" label
     expect(screen.getByText('Pipeline Date')).toBeInTheDocument();
     expect(screen.getByText('120 days')).toBeInTheDocument();
+    expect(screen.queryByText(/labeled/i)).not.toBeInTheDocument();
     expect(screen.getByText('HEALTHY')).toBeInTheDocument();
     // And no Accuracy tile, nor the figure
     expect(screen.queryByText('Accuracy')).not.toBeInTheDocument();

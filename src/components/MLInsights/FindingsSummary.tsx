@@ -1,9 +1,12 @@
 /**
  * FindingsSummary — Compact card showing key ML pipeline metrics.
  *
- * Displays pipeline date, dataset stats, health status, number of
- * plots analyzed, and freshness. It shows no accuracy: the only accuracy the
- * findings ever held was graded with hindsight (the review grade).
+ * Displays pipeline date, dataset size, health status, number of plots
+ * analyzed, and freshness. It shows no overall accuracy: the only overall
+ * accuracy the findings held (`eda.overall_accuracy` / `dataset.overall_accuracy`)
+ * came from the review grade, which carries hindsight. The dataset tile shows
+ * the day count alone: `dataset.labeled_days` counts days with a range
+ * category, and "labeled" would read as graded.
  */
 
 import { memo } from 'react';
@@ -55,9 +58,6 @@ const FindingsSummary = memo(function FindingsSummary({
     : null;
   const totalDays = dataset
     ? (getNestedValue(dataset, 'total_days') as number | undefined)
-    : undefined;
-  const labeledDays = dataset
-    ? (getNestedValue(dataset, 'labeled_days') as number | undefined)
     : undefined;
 
   const healthStatus = getNestedValue(findings ?? {}, 'health', 'status') as
@@ -113,11 +113,6 @@ const FindingsSummary = memo(function FindingsSummary({
         </div>
         <div className="text-primary font-mono text-[12px] font-semibold">
           {totalDays != null ? `${totalDays} days` : 'N/A'}
-          {labeledDays != null && (
-            <span className="text-secondary ml-1 text-[10px] font-normal">
-              ({labeledDays} labeled)
-            </span>
-          )}
         </div>
       </div>
 

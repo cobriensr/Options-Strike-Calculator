@@ -605,7 +605,25 @@ describe('FindingsSummary: rendering', () => {
       />,
     );
     expect(screen.getByText('120 days')).toBeInTheDocument();
-    expect(screen.getByText('(95 labeled)')).toBeInTheDocument();
+  });
+
+  // labeled_days counts days with a range_category, so "labeled" read as
+  // "graded". The findings keep the field; the tile shows only the day count.
+  it('shows just the day count, with no "labeled" suffix, whatever labeled_days holds', () => {
+    render(
+      <FindingsSummary
+        findings={{
+          dataset: { total_days: 150, labeled_days: 22 },
+        }}
+        pipelineDate="2026-04-03"
+        plotCount={5}
+        analyzedCount={3}
+      />,
+    );
+    const tile = screen.getByText('150 days');
+    expect(tile.textContent).toBe('150 days');
+    expect(screen.queryByText(/labeled/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('(22 labeled)')).not.toBeInTheDocument();
   });
 
   // The public findings row keeps the old grade-based accuracy until the
@@ -745,7 +763,7 @@ describe('FindingsSummary: edge cases', () => {
     expect(screen.getAllByText('N/A')).toHaveLength(4);
   });
 
-  it('handles dataset with total_days but no labeled_days', () => {
+  it('handles dataset with total_days alone', () => {
     render(
       <FindingsSummary
         findings={{
