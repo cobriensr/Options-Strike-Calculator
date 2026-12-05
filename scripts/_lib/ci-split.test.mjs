@@ -1,9 +1,11 @@
 // @vitest-environment node
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { ESLint } from 'eslint';
 import * as prettier from 'prettier';
 import { beforeAll, describe, expect, it } from 'vitest';
+import base from '../../vite.config.ts';
+import shard from '../../vitest.shard.config.ts';
 import { AREA_PATTERNS, classifyPath } from './gate-plan.mjs';
 
 /**
@@ -105,5 +107,40 @@ describe('JS and TS in the folders whose local plan runs no JS checks', () => {
         })
       ).ignored,
     ).toBe(false);
+  });
+});
+
+// The shard provider's path as vitest.shard.config.ts writes it: Vitest
+// resolves it against the root (spec, Vitest 4.1.12, "The fix").
+const PROVIDER = './scripts/_lib/vitest-shard-coverage.mjs';
+
+describe('vitest.shard.config.ts', () => {
+  it('is vite.config.ts with no thresholds, no reporters and the shard provider', () => {
+    const { thresholds, ...coverage } = base.test.coverage;
+    expect(thresholds).toBeDefined();
+    expect(shard).toEqual({
+      ...base,
+      test: {
+        ...base.test,
+        coverage: {
+          ...coverage,
+          reporter: [],
+          provider: 'custom',
+          customProviderModule: PROVIDER,
+        },
+      },
+    });
+    expect(shard.test.coverage.thresholds).toBeUndefined();
+  });
+  it('leaves the imported base config intact', () => {
+    expect(base.test.coverage.thresholds).toMatchObject({
+      statements: expect.any(Number),
+    });
+    // check-coverage-floor reads coverage/lcov.info
+    expect(base.test.coverage.reporter).toContain('lcovonly');
+    expect(base.test.coverage.provider).toBe('v8');
+  });
+  it('names a provider module that exists', () => {
+    expect(existsSync(path.join(ROOT, PROVIDER))).toBe(true);
   });
 });

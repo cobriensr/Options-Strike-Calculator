@@ -37,6 +37,9 @@ npm-debug.log*
 
 # Vitest
 __snapshots__/
+# The blob reporter (CI's test shards, `--reporter=blob`) writes here, and the
+# gate's `seal` stages untracked files, so a stray local blob must not show up.
+/.vitest-reports/
 
 # Playwright
 /test-results/

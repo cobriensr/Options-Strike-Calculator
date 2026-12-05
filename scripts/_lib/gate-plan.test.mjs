@@ -137,6 +137,7 @@ describe('classifyPath', () => {
     ['package.json', 'global'],
     ['package-lock.json', 'global'],
     ['vite.config.ts', 'global'],
+    ['vitest.shard.config.ts', 'global'],
     ['eslint.config.ts', 'global'],
     ['tsconfig.api.json', 'global'],
     ['e2e/tsconfig.json', 'global'],
@@ -209,6 +210,7 @@ describe('classifyPath', () => {
     ['scripts/.tmp/c.mjs', 'scripts'],
     ['scripts/_lib/fixture.json', 'scripts'],
     ['scripts/_lib/watch-deploy.mjs', 'scripts'],
+    ['scripts/_lib/vitest-shard-coverage.mjs', 'scripts'],
     ['.githooks/pre-push', 'scripts'],
     // docs
     ['docs/superpowers/specs/other-spec.md', 'docs'],
