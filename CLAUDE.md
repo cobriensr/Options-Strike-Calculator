@@ -191,6 +191,7 @@ If you're unsure whether a change needs a test: it does. The cost of writing one
 **Commit gate:** Claude's commits are gated. `.githooks/pre-commit` blocks a commit whose staged files differ from what the last passing `npm run review` sealed, and names them. The fix is to re-run `npm run review` and commit again. It also blocks a commit that adds a spec or plan with no spec-reviewer run or waiver on record (see "Plan First"). Design: `docs/superpowers/specs/commit-gate-2026-10-28.md`.
 
 - One-time setup per clone: `git config core.hooksPath .githooks`.
+- Every commit, the owner's included, first formats its staged JS and TS (`scripts/format-staged.mjs`, the hook's first step). It never blocks, and it skips `git commit -- <paths>`; CI's Prettier check is the backstop.
 - A Claude hook denies `--no-verify`. The owner makes any unreviewed commit from their own terminal, which isn't gated.
 - **One gate at a time (machine-wide lock).** Every worktree and session shares one lock, so a gate may wait its turn. A queued gate prints `review-gate: waiting for the gate in <worktree> (pid N, running M min)` at once and every minute. Spec: `docs/superpowers/specs/gate-lock-2026-11-21.md`.
   - A gate still waiting after 120 min exits 1. Report that to the owner; never stop another session's process.

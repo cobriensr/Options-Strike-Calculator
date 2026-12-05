@@ -1,6 +1,13 @@
 #!/bin/sh
-# Claude Code commit gates. Claude Code sets CLAUDECODE=1 in its tool shells;
-# every other commit passes untouched.
+# Pre-commit steps. Step 0 runs for every commit, the owner's included. Steps 1
+# and 2 are the Claude Code commit gates: Claude Code sets CLAUDECODE=1 in its
+# tool shells, and every other commit passes them untouched.
+#  0. Format (scripts/format-staged.mjs): formats the staged JS and TS, in the
+#     index and, for a file staged whole, in the working copy, so CI's
+#     `prettier --check` fails only on a commit that skipped this hook. It
+#     never blocks a commit, and it skips `git commit -- <paths>`.
+#     Spec: docs/superpowers/specs/2026-12-05-ci-test-split-design.md
+#     ("Format on commit")
 #  1. Spec review: blocks a commit that adds a spec or plan under
 #     docs/superpowers/ with no spec-reviewer run or owner waiver on record
 #     (scripts/spec-review-check.mjs). A commit that replays existing commits
@@ -15,6 +22,15 @@
 #     that covers their areas. Specs: docs/superpowers/specs/commit-gate-2026-10-28.md
 #     and docs/superpowers/specs/2026-12-04-gate-tiers-design.md
 # Enable once per clone: git config core.hooksPath .githooks
+
+# Step 0. git runs a hook at the root of the repository being committed, so
+# this is that repository's own script, not the one beside this hook. The hook
+# tests' scratch repos reach this hook through an absolute core.hooksPath and
+# have no scripts/format-staged.mjs, so they skip the step. It runs for every
+# commit, ahead of the CLAUDECODE check below, and never blocks: the script
+# exits 0 whatever happens, and a failure to start it only skips the step.
+if [ -f scripts/format-staged.mjs ]; then node scripts/format-staged.mjs; fi
+
 [ "$CLAUDECODE" = "1" ] || exit 0
 
 # Lower case on purpose: git exports GIT_DIR to a hook in a linked worktree,
