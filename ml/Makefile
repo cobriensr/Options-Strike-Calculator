@@ -9,9 +9,9 @@ VENV_BIN := bin
 endif
 PYTHON ?= .venv/$(VENV_BIN)/python
 
-.PHONY: all eda cluster visualize health milestone backtest early pin nope flow lint format test test-cov test-html review clean help
+.PHONY: all eda cluster visualize health milestone early pin nope flow lint format test test-cov test-html review clean help
 
-all: health eda cluster visualize early backtest pin nope flow ## Run full analysis pipeline
+all: health eda cluster visualize early pin nope flow ## Run full analysis pipeline
 
 eda: ## Run exploratory data analysis
 	$(PYTHON) src/eda.py
@@ -27,9 +27,6 @@ health: ## Check pipeline health (data freshness, completeness)
 
 milestone: ## Check data milestones and suggest next actions
 	$(PYTHON) src/milestone_check.py
-
-backtest: ## Run simplified P&L backtest
-	$(PYTHON) src/backtest.py
 
 early: ## Run Phase 2 early feasibility experiment
 	$(PYTHON) src/phase2_early.py
@@ -66,7 +63,7 @@ test-html: ## Run tests with HTML coverage report
 	$(PYTHON) -m pytest --cov --cov-report=html --cov-report=term-missing --cov-fail-under=70 -v
 	@echo "Open ml/htmlcov/index.html to view report"
 
-full: health all backtest milestone ## Run everything: health + analysis + backtest + milestones
+full: health all milestone ## Run everything: health + analysis + milestones
 
 clean: ## Remove generated plots
 	rm -f plots/*.png

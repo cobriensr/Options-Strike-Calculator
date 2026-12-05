@@ -542,8 +542,8 @@ def filter_by_completeness(
     completeness of 0), and the January 2026 days whose snapshot values are
     leftovers of unknown time of day.
 
-    The one filter for the loaders of clustering.py, eda.py, visualize.py,
-    backtest.py and nope_eda.py, so they see the same cleaned input. The frame
+    The one filter for the loaders of clustering.py, eda.py, visualize.py
+    and nope_eda.py, so they see the same cleaned input. The frame
     needs the feature_completeness column and a date index. phase2_early.py
     applies the same 0.80 to its own mask, together with the label test, and
     pin_analysis.py and explore.py apply it in their SQL. No-op (with warning)
