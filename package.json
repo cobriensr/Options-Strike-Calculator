@@ -32,7 +32,7 @@
     "format:check": "prettier --check \"**/*.{ts,tsx,js,jsx,mjs,cjs}\"",
     "prereview": "node scripts/check-deps-sync.mjs",
     "review": "node scripts/review-gate.mjs run",
-    "review:steps": "node scripts/review-gate.mjs clear && npm run type-check && eslint . --cache --cache-strategy content --cache-location .cache/eslint/ && prettier --write --cache --cache-location .cache/prettier/.prettier-cache \"**/*.{ts,tsx,js,jsx,mjs,cjs}\" && vite build && node scripts/check-build-output.mjs && vitest run --coverage && node scripts/check-coverage-floor.mjs && node scripts/review-gate.mjs seal",
+    "review:steps": "node scripts/review-gate.mjs clear && npm run type-check && eslint . --cache --cache-strategy content --cache-location .cache/eslint/ && prettier --write --cache --cache-location .cache/prettier/.prettier-cache \"**/*.{ts,tsx,js,jsx,mjs,cjs}\" && vite build && node scripts/check-build-output.mjs && vitest run --coverage && node scripts/check-coverage-floor.mjs && node scripts/review-gate.mjs stage scripts-vitest && vitest run --config vitest.scripts.config.ts && node scripts/review-gate.mjs seal",
     "audit": "audit-ci --config audit-ci.jsonc",
     "worktrees:prune": "node scripts/prune-merged-worktrees.mjs",
     "review:ml": "cd ml && make format && make test-cov",

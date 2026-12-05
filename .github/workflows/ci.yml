@@ -58,6 +58,7 @@ jobs:
               - 'tsconfig.scripts.json'
               - 'vite.config.ts'
               - 'vitest.shard.config.ts'
+              - 'vitest.scripts.config.ts'
               - 'eslint.config.ts'
               # App Checks lints both (and type-checks e2e/). The e2e job has
               # its own filter below and no longer waits on the app jobs.
@@ -361,14 +362,51 @@ jobs:
           retention-days: 7
           overwrite: true
 
+  # The scripts/_lib/ tests, in a job of their own under vitest.scripts.config.ts
+  # (review:steps segment 10). They run beside the shards, which cover src/ and
+  # api/ only, and the app job below waits for this one too, so a failing
+  # scripts test holds the Deploy Gate as it did when the shards ran it.
+  # No coverage: the scripts tests earn none of the app's floors.
+  # Spec: docs/superpowers/specs/2026-12-05-scripts-test-split-design.md,
+  # "CI".
+  scripts-vitest:
+    name: Scripts Tests (Vitest)
+    needs: [changes]
+    # Same condition as App Checks.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    # The spec estimates about 4 min with `npm ci`; the limit is at least 3x
+    # that and below the old 30.
+    timeout-minutes: 20
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      # The same heap as the jobs beside it.
+      NODE_OPTIONS: '--max-old-space-size=6144'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Scripts tests
+        run: npx vitest run --config vitest.scripts.config.ts
+
   # The merge and the gate the Deploy Gate reads, so its id and its name stay.
-  # `needs` makes it run only after App Checks and every shard passed: one
-  # failed leg skips it, and a skipped app job fails the Deploy Gate. It merges
-  # the shards' blobs under the base vite.config.ts, which checks the coverage
-  # thresholds and writes lcov.info, then runs the per-file floor on it.
+  # `needs` makes it run only after App Checks, every shard and the scripts
+  # tests passed: one failed leg skips it, and a skipped app job fails the
+  # Deploy Gate. It merges the shards' blobs under the base vite.config.ts,
+  # which checks the coverage thresholds and writes lcov.info, then runs the
+  # per-file floor on it.
   app:
     name: App Quality Gate
-    needs: [changes, checks, vitest]
+    needs: [changes, checks, vitest, scripts-vitest]
     # Same condition as App Checks.
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.app == 'true'
     runs-on: ubuntu-latest

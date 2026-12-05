@@ -6,7 +6,7 @@
 > 0dte-strike-calculator@1.0.0 review
 > node scripts/review-gate.mjs run
 
-review-gate: plan scripts, 1 changed files since origin/main (merge-base 2fee9bc82); --full runs everything
+review-gate: plan scripts [scripts-vitest], 1 changed files since origin/main (merge-base 2fee9bc82); --full runs everything
 
 > 0dte-strike-calculator@1.0.0 type-check:scripts
 > tsc --noEmit -p tsconfig.scripts.json --incremental --tsBuildInfoFile .cache/tsc/scripts.tsbuildinfo

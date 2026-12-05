@@ -6,7 +6,7 @@
 > 0dte-strike-calculator@1.0.0 review
 > node scripts/review-gate.mjs run
 
-review-gate: plan scripts, 1 changed files since origin/main (merge-base 2fee9bc82); --full runs everything
+review-gate: plan scripts [scripts-vitest], 1 changed files since origin/main (merge-base 2fee9bc82); --full runs everything
 
 > 0dte-strike-calculator@1.0.0 type-check:scripts
 > tsc --noEmit -p tsconfig.scripts.json --incremental --tsBuildInfoFile .cache/tsc/scripts.tsbuildinfo
@@ -33,6 +33,7 @@ src/components/VolatilityCluster/PercentileBar.tsx 2ms (unchanged)
 src/hooks/useUpdateAvailable.ts 1ms (unchanged)
 vite.config.ts 5ms (unchanged)
 
+review-gate: stage scripts-vitest
  RUN  v4.1.12 /repo
 
 {"level":"warn","time":1796435352260,"msg":"Redis not configured — operations will fail at runtime"}

@@ -559,12 +559,33 @@ describe('the plan record, seal and readMarker', () => {
       full: false,
       ci: false,
     });
+    // The seal keeps `{ full, areas }` and the record keeps what the run needs
+    // to check the plan still holds: the plan's Vitest stages are for the chain
+    // and the summary, so the record leaves `vitest` out.
+    const recorded = {
+      full: plan.full,
+      areas: plan.areas,
+      extraTests: plan.extraTests,
+      paths: plan.paths,
+      reason: plan.reason,
+    };
 
     it('keep the plan in this worktree git dir, and read back what was written', () => {
       writePlanRecord({ plan });
 
       expect(existsSync(path.join(adminDir(repo), PLAN_FILE))).toBe(true);
-      expect(readPlanRecord()).toEqual({ plan });
+      expect(readPlanRecord()).toEqual({ plan: recorded });
+    });
+
+    it('read back the plan without its Vitest stages, though the plan has them', () => {
+      expect(plan.vitest).toEqual(['scripts-vitest']);
+      writePlanRecord({ plan });
+
+      const read = readPlanRecord();
+      expect(read.plan).not.toHaveProperty('vitest');
+      expect(Object.keys(read.plan).sort()).toEqual(
+        Object.keys(recorded).sort(),
+      );
     });
 
     it('read null when no run has recorded a plan', () => {
@@ -575,7 +596,7 @@ describe('the plan record, seal and readMarker', () => {
       writePlanRecord({ plan: FULL_PLAN });
       writePlanRecord({ plan });
 
-      expect(readPlanRecord()).toEqual({ plan });
+      expect(readPlanRecord()).toEqual({ plan: recorded });
     });
 
     it.each([

@@ -6,8 +6,9 @@
 > 0dte-strike-calculator@1.0.0 review
 > node scripts/review-gate.mjs run
 
-review-gate: plan guarded, 1 changed files since origin/main (merge-base 2fee9bc82); --full runs everything
+review-gate: plan guarded [scripts-vitest], 1 changed files since origin/main (merge-base 2fee9bc82); --full runs everything
 
+review-gate: stage scripts-vitest
  RUN  v4.1.12 /repo
 
 

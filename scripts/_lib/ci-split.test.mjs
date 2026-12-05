@@ -670,10 +670,19 @@ const SHARED_IF =
   "(github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.app == 'true'";
 
 describe('.github/workflows/ci.yml against review:steps', () => {
-  it('review:steps is nine segments, from clear to seal', () => {
-    expect(SEGMENTS).toHaveLength(9);
+  it('review:steps is eleven segments, from clear to seal', () => {
+    expect(SEGMENTS).toHaveLength(11);
     expect(SEGMENTS[0]).toBe('node scripts/review-gate.mjs clear');
-    expect(SEGMENTS[8]).toBe('node scripts/review-gate.mjs seal');
+    expect(SEGMENTS[10]).toBe('node scripts/review-gate.mjs seal');
+  });
+  // Segments 9 and 10: the marker that opens the summary's scripts zone, then
+  // the scripts run under its own config. The marker has no CI step: CI shows
+  // each job on its own.
+  it('segment 9 is the scripts stage marker and segment 10 the scripts run', () => {
+    expect(SEGMENTS[8]).toBe(
+      'node scripts/review-gate.mjs stage scripts-vitest',
+    );
+    expect(SEGMENTS[9]).toBe('vitest run --config vitest.scripts.config.ts');
   });
   it('checks runs segments 2-6', () => {
     expect(stepRuns(ciJob('checks')).map(npx)).toEqual([
@@ -688,6 +697,12 @@ describe('.github/workflows/ci.yml against review:steps', () => {
     expect(stepRuns(ciJob('vitest'))).toEqual([
       'npm ci',
       `npx ${SEGMENTS[6]} --config vitest.shard.config.ts --shard=\${{ matrix.shard }}/${n} --reporter=default --reporter=blob --reporter=github-actions`,
+    ]);
+  });
+  it('the scripts-vitest job runs segment 10', () => {
+    expect(stepRuns(ciJob('scripts-vitest')).map(npx)).toEqual([
+      'npm ci',
+      SEGMENTS[9],
     ]);
   });
   it('app counts the blobs, merges them, then runs segment 8', () => {
@@ -712,18 +727,28 @@ describe('.github/workflows/ci.yml against review:steps', () => {
     expect(count).not.toBeNull();
     expect(e2e.shards).toEqual(oneTo(Number(count[1])));
   });
-  it('checks, vitest, app and audit share one if:', () => {
-    const ids = ['checks', 'vitest', 'app', 'audit'];
+  it('checks, vitest, scripts-vitest, app and audit share one if:', () => {
+    const ids = ['checks', 'vitest', 'scripts-vitest', 'app', 'audit'];
     expect(ids.map((id) => ciJob(id).if)).toEqual(ids.map(() => SHARED_IF));
   });
-  // checks and vitest need `changes` alone, so they start together; e2e does
-  // not wait for the app jobs.
+  // checks, vitest and scripts-vitest need `changes` alone, so they start
+  // together; e2e does not wait for the app jobs. The app job waits for the
+  // scripts run too: the Deploy Gate reads its verdict, and a failing scripts
+  // test must hold the deploy as it did when the app run held it.
   it('the needs lists are exact', () => {
-    const ids = ['checks', 'vitest', 'app', 'e2e', 'deploy-gate'];
+    const ids = [
+      'checks',
+      'vitest',
+      'scripts-vitest',
+      'app',
+      'e2e',
+      'deploy-gate',
+    ];
     expect(Object.fromEntries(ids.map((id) => [id, ciJob(id).needs]))).toEqual({
       checks: ['changes'],
       vitest: ['changes'],
-      app: ['changes', 'checks', 'vitest'],
+      'scripts-vitest': ['changes'],
+      app: ['changes', 'checks', 'vitest', 'scripts-vitest'],
       e2e: ['changes'],
       'deploy-gate': ['changes', 'app', 'e2e'],
     });
@@ -751,6 +776,30 @@ describe('.github/workflows/ci.yml against review:steps', () => {
   });
 });
 
+// The `changes` job's `app` path filter, read as the lines between its `app:`
+// key and the next filter's: a pull request that edits only the scripts Vitest
+// config must still run the scripts-vitest job, which the app filter starts.
+describe('.github/workflows/ci.yml app path filter', () => {
+  const lines = CI_YML.split(/\r?\n/);
+  const start = lines.indexOf('            app:');
+  const end = lines.indexOf('            ml:');
+  const app = lines
+    .slice(start + 1, end)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('- '));
+
+  it('is found, between its own key and the ml filter', () => {
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    expect(app).toContain("- 'src/**'");
+  });
+  it('lists the scripts Vitest config right after the shard config', () => {
+    const at = app.indexOf("- 'vitest.shard.config.ts'");
+    expect(at).toBeGreaterThan(-1);
+    expect(app[at + 1]).toBe("- 'vitest.scripts.config.ts'");
+  });
+});
+
 // The settings the split's jobs carry beyond their steps (the plan's Global
 // Constraints): what keeps a hung leg from holding the Deploy Gate for hours,
 // a heavy leg from running out of heap, and one failing leg from hiding the
@@ -762,8 +811,17 @@ describe('.github/workflows/ci.yml job settings', () => {
   // At least 3x the expected run, and below the old single job's 30.
   it('the split jobs keep their timeouts', () => {
     expect(
-      fromJobs(['checks', 'vitest', 'app', 'e2e'], (job) => job.timeout),
-    ).toEqual({ checks: 20, vitest: 20, app: 15, e2e: 20 });
+      fromJobs(
+        ['checks', 'vitest', 'scripts-vitest', 'app', 'e2e'],
+        (job) => job.timeout,
+      ),
+    ).toEqual({
+      checks: 20,
+      vitest: 20,
+      'scripts-vitest': 20,
+      app: 15,
+      e2e: 20,
+    });
   });
   // Under the job's 20, so a hung run still leaves time for the report upload.
   it("e2e's Playwright step has its own 15 min timeout", () => {
@@ -772,14 +830,27 @@ describe('.github/workflows/ci.yml job settings', () => {
     );
     expect(step?.timeout).toBe(15);
   });
-  it('checks, vitest and app run under the 6 GB heap', () => {
+  it('checks, vitest, scripts-vitest and app run under the 6 GB heap', () => {
     expect(
-      fromJobs(['checks', 'vitest', 'app'], (job) => job.env?.NODE_OPTIONS),
+      fromJobs(
+        ['checks', 'vitest', 'scripts-vitest', 'app'],
+        (job) => job.env?.NODE_OPTIONS,
+      ),
     ).toEqual({
       checks: '--max-old-space-size=6144',
       vitest: '--max-old-space-size=6144',
+      'scripts-vitest': '--max-old-space-size=6144',
       app: '--max-old-space-size=6144',
     });
+  });
+  // The runner's Node 24 switch for the actions the job uses, as every job has.
+  it('scripts-vitest forces the actions onto Node 24, like the jobs beside it', () => {
+    expect(
+      fromJobs(
+        ['vitest', 'scripts-vitest'],
+        (job) => job.env?.FORCE_JAVASCRIPT_ACTIONS_TO_NODE24,
+      ),
+    ).toEqual({ vitest: 'true', 'scripts-vitest': 'true' });
   });
   // false, not just falsy: a job with no fail-fast reads as undefined, and
   // GitHub's default for it is true.
@@ -801,10 +872,14 @@ describe('.github/workflows/ci.yml job settings', () => {
     const vitestCount = ciJob('vitest').shards?.length;
     const e2eCount = ciJob('e2e').shards?.length;
     expect(
-      fromJobs(['checks', 'vitest', 'app', 'e2e'], (job) => job.name),
+      fromJobs(
+        ['checks', 'vitest', 'scripts-vitest', 'app', 'e2e'],
+        (job) => job.name,
+      ),
     ).toEqual({
       checks: 'App Checks',
       vitest: `App Tests (\${{ matrix.shard }}/${vitestCount})`,
+      'scripts-vitest': 'Scripts Tests (Vitest)',
       app: 'App Quality Gate',
       e2e: `E2E Tests (\${{ matrix.shard }}/${e2eCount})`,
     });

@@ -204,9 +204,14 @@ export const forBash = (file) => file.replaceAll('\\', '/');
 
 const LOCK_MODULE_URL = new URL('./gate-lock.mjs', import.meta.url).href;
 
-/** A chain that leaves a file behind, so a test can tell whether it ran. */
+/**
+ * A chain that leaves a file behind, so a test can tell whether it ran. It ends
+ * in the scripts Vitest segment, which a partial plan copies out of
+ * `review:steps`; no test lets this chain run in full, each asserts that
+ * `ran.txt` is never written.
+ */
 export const RAN_MARKER_CHAIN =
-  "node -e \"require('fs').writeFileSync('ran.txt', 'x')\"";
+  "node -e \"require('fs').writeFileSync('ran.txt', 'x')\" && vitest run --config vitest.scripts.config.ts";
 
 /** A scratch package.json whose `review:steps` is `steps`; its path. */
 export function writePackage(dir, steps) {
@@ -252,11 +257,16 @@ export function levelWithOrigin(repo) {
   return git(repo, 'rev-parse', 'HEAD');
 }
 
-/** The plan line for `count` changed files, as a plan with no reason prints it. */
-export function planLine(label, count, mergeBase) {
+/**
+ * The plan line for `count` changed files, as a plan with no reason prints it.
+ * `vitest` is the plan's Vitest stages, which the line shows in brackets after
+ * the label.
+ */
+export function planLine(label, count, mergeBase, vitest = []) {
+  const stages = vitest.length > 0 ? ` [${vitest.join('+')}]` : '';
   return (
-    `review-gate: plan ${label}, ${count} changed files since origin/main ` +
-    `(merge-base ${mergeBase.slice(0, 9)}); --full runs everything`
+    `review-gate: plan ${label}${stages}, ${count} changed files since ` +
+    `origin/main (merge-base ${mergeBase.slice(0, 9)}); --full runs everything`
   );
 }
 

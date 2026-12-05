@@ -192,10 +192,11 @@ describe('review-gate run', () => {
     });
 
     it('runs the chain its plan builds, not review:steps, and the seal in it reads the plan the run recorded', () => {
-      // A guarded plan's chain is `clear`, vitest on the tests its rules name,
-      // and `seal`. Here `scripts/review-gate.mjs` hands on to this repo's own
-      // CLI, and `vitest` is a stand-in on the PATH that writes down what it
-      // was asked to run.
+      // A guarded plan's chain is `clear`, the scripts Vitest run on the tests
+      // its rules name, behind the stage marker, and `seal`. Here
+      // `scripts/review-gate.mjs` hands on to this repo's own CLI (the marker
+      // step runs it too), and `vitest` is a stand-in on the PATH that writes
+      // down what it was asked to run.
       const bin = makeTempDir('review-gate-bin-');
       const trace = path.join(bin, 'vitest-args.txt');
       writeFileSync(
@@ -223,9 +224,13 @@ describe('review-gate run', () => {
 
       expect(result.stderr).toBe('');
       expect(result.status).toBe(0);
-      expect(result.stdout).toContain(`${planLine('guarded', 1, mergeBase)}\n`);
+      expect(result.stdout).toContain(
+        `${planLine('guarded', 1, mergeBase, ['scripts-vitest'])}\n`,
+      );
+      // The marker step ran the real CLI, ahead of the stand-in's run.
+      expect(result.stdout).toContain('review-gate: stage scripts-vitest\n');
       expect(readFileSync(trace, 'utf8').trim()).toBe(
-        'run scripts/_lib/nightly-push-window.test.mjs',
+        'run --config vitest.scripts.config.ts scripts/_lib/nightly-push-window.test.mjs',
       );
       // review:steps never ran, and the chain's seal found the plan's record.
       expect(existsSync(path.join(repo, 'ran.txt'))).toBe(false);
@@ -338,7 +343,10 @@ describe('review-gate run', () => {
       expect(existsSync(path.join(repo, 'ran.txt'))).toBe(false);
       expect(sealed().plan).toEqual({ full: false, areas: [] });
       // The waiter's process is still up. The next gate that needs the lock
-      // gets it all the same, because the waiter gave it back.
+      // gets it all the same, because the waiter gave it back. That gate is
+      // full, so it runs review:steps for real: RAN_MARKER_CHAIN now ends in
+      // the scripts Vitest segment, which is no command of this scratch repo.
+      writePackage(repo, 'node chain.cjs');
       await expectLockFree();
       expect(waiter.child.exitCode).toBeNull();
     });

@@ -5,17 +5,21 @@
  * scripts/review-summary.mjs.
  *
  * The run prints its plan before anything else of its own (`review-gate: plan
- * scripts, ...`, see gate-plan.mjs), and the stages that plan does not run
- * (`stagesFor`) are `skipped (not in this plan)`. That is decided first, from
- * the plan alone: a stage the plan left out is neither a `pass`, which a later
- * stage that ran would otherwise give it, nor `not reached`, which says the run
- * stopped short. A log with no plan line, from before the plans, reads as a
- * full plan. The line counts only before the chain starts, since a test can
- * print anything. The `review` banner and the plan line come before any stage
+ * scripts [scripts-vitest], ...`, see gate-plan.mjs), and the stages that plan
+ * does not run (`stagesFor`, which reads the Vitest stages in the brackets) are
+ * `skipped (not in this plan)`. That is decided first, from the plan alone: a
+ * stage the plan left out is neither a `pass`, which a later stage that ran
+ * would otherwise give it, nor `not reached`, which says the run stopped short.
+ * A log with no plan line, from before the plans, reads as a full plan, and so
+ * does one whose line `parsePlanLine` refuses (a `scripts` or `guarded` plan
+ * with no brackets, from before the scripts config: its scripts tests ran in
+ * the app run, so reading it as a plan without them would skip a failing one).
+ * The line counts only before the chain starts, since a test can print
+ * anything. The `review` banner and the plan line come before any stage
  * prints, so a log that ends there ends in the first stage the plan runs (a
- * guarded plan starts at vitest, a plan with nothing to check at the seal), and
- * that stage is the one a failed `clear` or a hold-cap kill before any output
- * is charged to.
+ * guarded plan starts at its first Vitest stage, a plan with nothing to check
+ * at the seal), and that stage is the one a failed `clear` or a hold-cap kill
+ * before any output is charged to.
  *
  * The chain is `a && b && ...`, so the first failing stage ends the run. Two
  * of the stages print nothing when they pass (tsc, eslint), so a stage with
@@ -76,7 +80,7 @@ import { STAGES, VITEST_STAGES } from './gate-stages.mjs';
 const SKIPPED = 'skipped (not in this plan)';
 
 /** What a log with no plan line is read as: everything runs. */
-const FULL_PLAN = Object.freeze({ full: true, areas: [] });
+const FULL_PLAN = Object.freeze({ full: true, areas: [], vitest: [] });
 
 /** Error lines shown under a failed stage before "... and N more". */
 const MAX_DETAILS = 5;
