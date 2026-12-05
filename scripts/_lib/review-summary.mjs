@@ -53,8 +53,12 @@
  * (`review-gate: stage scripts-vitest`). The failures, unhandled errors and
  * totals of a run are the ones printed since the last Vitest zone the log
  * entered, so the floor check's lines belong to the app run, and the seal's to
- * the scripts run once its zone has opened. A marker with a mistyped id exits 1
- * and ends the chain after the floor line: the scripts tests are not reached.
+ * the scripts run once its zone has opened. The marker's `^...$` stops
+ * mid-line, indented and suffixed text; a test that printed the marker alone at
+ * column 0 during the app run would open the zone early (none under src/ or
+ * api/ does). A marker with a mistyped id exits 1 and ends the chain after the
+ * floor line: the scripts tests are not reached, and the `review-gate stage
+ * failed:` line is their detail, since nothing else in the log says why.
  *
  * The vitest section is mostly pino JSON lines (`{"level":"error",...}`)
  * that tests print on purpose while they exercise error paths. They are test
@@ -152,10 +156,15 @@ const HOLD_CAP = /^(?:\S+ : )?review-gate: the chain hit the\b/;
 // `node scripts/review-gate.mjs stage scripts-vitest` (review-gate.mjs) prints
 // this line right before the scripts run. Vitest prints the same banner and
 // totals for that run as for the app run, so the marker is the only line that
-// opens the scripts tests' zone. A test can quote a banner or totals of its
-// own (a child run's, in a failure message), and `$` keeps a quoted marker, or
-// one with text after it, from counting.
+// opens the scripts tests' zone, and a banner or totals a test quotes (a child
+// run's, in a failure message) cannot open it. `^...$` stops mid-line text,
+// indented text and text after the marker. It does not stop a test that prints
+// the marker alone, at column 0, during the app run: that line would open the
+// zone early. No test under src/ or api/ prints it.
 const STAGE_MARKER = /^(?:\S+ : )?review-gate: stage scripts-vitest$/;
+// What `review-gate.mjs stage <id>` prints (to stderr, so behind PowerShell's
+// `npm : `) for an id that is not a stage, and the chain ends there.
+const STAGE_FAILED = /^(?:\S+ : )?review-gate stage failed:/;
 
 /** Lines that start a later zone, as [zone, test]. Zones only move forward. */
 const ZONE_STARTS = [
@@ -276,6 +285,7 @@ function emptyScan() {
     floorFooter: '',
     floorViolations: [],
     clearFailed: '',
+    stageFailed: '',
     sealFailed: '',
     sealLine: '',
     /** @type {{ full: boolean, areas: string[] } | null} */
@@ -436,6 +446,11 @@ function scanLine(scan, line, state, root) {
       zone: Math.max(state.zone, ZONE['type-check']),
       line: withoutShellPrefix(line),
     };
+    return;
+  }
+  // The first one counts, as the stage it stopped is the first one not reached.
+  if (STAGE_FAILED.test(line)) {
+    scan.stageFailed ||= clip(withoutShellPrefix(line));
     return;
   }
   if (state.zone < ZONE['type-check']) {
@@ -747,6 +762,13 @@ export function parseReviewLog(text, { root } = {}) {
     if (seen || failed || passed) reached = index;
   }
   const installCheck = settleInstallCheck(scan, reached < 0 && gate === null);
+  // A `review-gate stage failed:` line ends the chain, so the stage it stopped
+  // is the first one the plan runs after the last one reached. It stays `not
+  // reached`: no output of its own was seen, and the line is its detail.
+  const stoppedAt =
+    scan.stageFailed === ''
+      ? null
+      : STAGES.find(({ id }, index) => index > reached && planned.has(id))?.id;
 
   const stages = STAGES.map(({ id, label }, index) => {
     // Decided by the plan alone, ahead of the evidence and `reached`: a later
@@ -779,7 +801,8 @@ export function parseReviewLog(text, { root } = {}) {
         note: '',
       };
     }
-    return { id, label, status: 'not reached', details: [], note: '' };
+    const details = id === stoppedAt ? [scan.stageFailed] : [];
+    return { id, label, status: 'not reached', details, note: '' };
   });
 
   return {

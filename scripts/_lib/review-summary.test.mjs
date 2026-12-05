@@ -605,29 +605,77 @@ describe('the scripts tests stage (a second Vitest run, opened by its marker lin
     ])(
       'does not open the stage for %s, which a test may print',
       (_what, line) => {
-        const noisy = insertBefore(pass, ' RUN', line);
+        // Test output lands inside the app run, before its totals.
+        const noisy = insertBefore(pass, ' Test Files', line);
 
         expect(summarizeReviewLog(noisy)).toEqual(summarizeReviewLog(pass));
         expect(noteOf(noisy, 'vitest')).toBe(APP_NOTE);
+        expect(noteOf(noisy, 'scripts-vitest')).toBe(SCRIPTS_NOTE);
       },
     );
 
-    it('shows the scripts tests as not reached, never as pass, when a mistyped id stopped the chain', () => {
-      // `review-gate stage scripts-vitst` exits 1 with a message that names it,
-      // and the chain ends there: the floor line is the last stage output.
-      const log = `${cutAfter(pass, 'coverage floor: OK')}review-gate stage failed: no stage scripts-vitst; the stages are type-check, eslint\n`;
-      const parsed = parseReviewLog(log);
+    describe('a mistyped id that stopped the chain', () => {
+      // `review-gate stage scripts-vitst` exits 1, and `markStage` prints this
+      // line (review-gate.mjs, to stderr): the id, then every stage's id.
+      const STAGE_ID_LIST = STAGES.map((s) => s.id).join(', ');
+      const STAGE_FAILED_LINE = `review-gate stage failed: no stage scripts-vitst (the stages are ${STAGE_ID_LIST})`;
 
-      expect(statusesOf(log)).toEqual(expectedStatuses(7, false));
-      expect(statusesOf(log)['scripts-vitest']).toBe('not reached');
-      expect(statusesOf(log).seal).toBe('not reached');
-      expect(reviewOk(parsed)).toBe(false);
-      expect(summarizeReviewLog(log).ok).toBe(false);
-      expectStage(
-        summarizeReviewLog(log).lines.join('\n'),
-        'scripts tests',
-        'not reached',
+      /** The floor line is the last stage output; the failure ends the log. */
+      const stoppedLog = (prefix = '') =>
+        `${cutAfter(pass, 'coverage floor: OK')}${prefix}${STAGE_FAILED_LINE}\n`;
+
+      it.each(['', 'npm : '])(
+        'shows the scripts tests as not reached, never as pass, with the line as their detail (prefix "%s")',
+        (prefix) => {
+          const log = stoppedLog(prefix);
+
+          expect(statusesOf(log)).toEqual(expectedStatuses(7, false));
+          expect(statusesOf(log)['scripts-vitest']).toBe('not reached');
+          expect(statusesOf(log).seal).toBe('not reached');
+          expect(reviewOk(parseReviewLog(log))).toBe(false);
+          expect(summarizeReviewLog(log).ok).toBe(false);
+          expect(detailOf(log, 'scripts-vitest')).toEqual([STAGE_FAILED_LINE]);
+          expect(detailOf(log, 'seal')).toEqual([]);
+
+          const { lines } = summarizeReviewLog(log);
+          const at = lines.findIndex((l) => /^scripts tests\s/.test(l));
+          expect(lines[at]).toMatch(/^scripts tests\s+not reached$/);
+          expect(lines[at + 1]).toBe(`  ${STAGE_FAILED_LINE}`);
+          expect(lines.join('\n')).not.toContain('npm :');
+        },
       );
+
+      it('reads the line behind the PowerShell "npm : " prefix the same', () => {
+        expect(summarizeReviewLog(stoppedLog('npm : '))).toEqual(
+          summarizeReviewLog(stoppedLog()),
+        );
+      });
+
+      it('charges the first stage the plan runs after the last one reached, whichever that is', () => {
+        // A guarded plan runs vitest and the seal: the seal is the one stopped.
+        const guarded = `${cutAfter(fixture('pass-guarded-plan.txt'), ' Test Files')}${STAGE_FAILED_LINE}\n`;
+
+        expect(statusesOf(guarded)).toEqual(
+          planStatuses({ vitest: 'pass', seal: 'not reached' }),
+        );
+        expect(detailOf(guarded, 'seal')).toEqual([STAGE_FAILED_LINE]);
+        expect(detailOf(guarded, 'coverage-floor')).toEqual([]);
+        expect(detailOf(guarded, 'scripts-vitest')).toEqual([]);
+      });
+
+      it('adds no detail when every stage ran, because no stage was stopped', () => {
+        const log = insertBefore(
+          pass,
+          'review-gate: sealed',
+          STAGE_FAILED_LINE,
+        );
+
+        expect(statusesOf(log)).toEqual(expectedStatuses(9, false));
+        expect(
+          parseReviewLog(log).stages.every((s) => s.details.length === 0),
+        ).toBe(true);
+        expect(summarizeReviewLog(log).ok).toBe(true);
+      });
     });
   });
 
