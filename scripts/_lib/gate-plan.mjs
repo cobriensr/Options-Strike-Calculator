@@ -137,7 +137,9 @@ export const AREA_PATTERNS = Object.freeze({
     '.vercelignore',
   ]),
   scripts: Object.freeze([
-    'scripts/**/*.{ts,mts,mjs,js,cjs}',
+    // Every extension CI's Prettier and ESLint check reads, so a .tsx or .jsx
+    // under scripts/ gets this plan rather than the seal-only `python` one.
+    'scripts/**/*.{ts,tsx,mts,mjs,js,jsx,cjs}',
     'scripts/_lib/**',
     '.githooks/**',
   ]),
@@ -151,7 +153,8 @@ export const AREA_PATTERNS = Object.freeze({
     '.dockerignore',
     'scripts/**',
   ]),
-  none: Object.freeze(['.github/**']),
+  // audit-ci.jsonc: only the CI Security Audit reads it, no local check does.
+  none: Object.freeze(['.github/**', 'audit-ci.jsonc']),
 });
 
 /**

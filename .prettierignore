@@ -14,3 +14,19 @@ playwright-report
 .clone
 # Canonical legal text from gnu.org; never reformat
 LICENSE.md
+# JS and TS under folders whose gate-tiers plan (docs, python) runs no JS
+# checks. CI's `prettier --check` must skip them too, or it fails on files the
+# local gate never formats. The patterns match extensions, so editors still
+# format the Markdown and JSON in these folders.
+docs/**/*.[jt]s
+docs/**/*.[jt]sx
+docs/**/*.[cm]js
+pine/**/*.[jt]s
+pine/**/*.[jt]sx
+pine/**/*.[cm]js
+ml/**/*.[jt]s
+ml/**/*.[jt]sx
+ml/**/*.[cm]js
+nightly/**/*.[jt]s
+nightly/**/*.[jt]sx
+nightly/**/*.[cm]js

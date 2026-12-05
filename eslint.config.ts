@@ -138,7 +138,10 @@ export default [
       'dist',
       '.vercel',
       'coverage',
-      'ml/.venv',
+      // ml/ (Python) and pine/ (Pine Script): their gate-tiers plans run no
+      // JS checks, so CI's ESLint must skip them as the local gate does.
+      'ml',
+      'pine',
       // Gitignored local Claude Code config (only periscope skill markdown is
       // tracked). Local-only scripts there, such as hook tests, would
       // otherwise fail the gate in the main checkout but never in CI.

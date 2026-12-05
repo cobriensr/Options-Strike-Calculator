@@ -203,6 +203,8 @@ describe('classifyPath', () => {
     ['scripts/a.mjs', 'scripts'],
     ['scripts/migrate-db.ts', 'scripts'],
     ['scripts/tag-periscope-source.mts', 'scripts'],
+    ['scripts/probe.tsx', 'scripts'],
+    ['scripts/probe.jsx', 'scripts'],
     ['scripts/sub/b.cjs', 'scripts'],
     ['scripts/.tmp/c.mjs', 'scripts'],
     ['scripts/_lib/fixture.json', 'scripts'],
@@ -228,7 +230,8 @@ describe('classifyPath', () => {
     ['scripts/feature_audit.py', 'python'],
     ['scripts/data/foo.json', 'python'],
     ['scripts/run-nightly.sh', 'python'],
-    // none: the rest of .github/ (CI checks itself)
+    // none: the rest of .github/ (CI checks itself), and the audit allowlist
+    ['audit-ci.jsonc', 'none'],
     ['.github/dependabot.yml', 'none'],
     ['.github/workflows/ml-pipeline.yml', 'none'],
     ['.github/CODEOWNERS', 'none'],
