@@ -721,7 +721,7 @@ Before starting, confirm that Phase 0 is live with the Vercel setting on (Task 0
 ### Task 4.1: Say how the tiered gate works
 
 **Files:**
-- Modify: `CLAUDE.md` ("The Loop" step 2, "Commit gate"), `docs/superpowers/specs/commit-gate-2026-10-28.md` ("No exemptions" becomes a pointer to this spec), `docs/superpowers/specs/gate-lock-2026-11-21.md` (where it describes the chain)
+- Modify: `CLAUDE.md` ("The Loop" step 2, "Commit gate"), `docs/superpowers/specs/commit-gate-2026-10-28.md` ("No exemptions" becomes a pointer to this spec), `docs/superpowers/specs/gate-lock-2026-11-21.md` (where it describes the chain), `scripts/README.md` (the "Tooling and operations" `review-gate.mjs` entry, which still says `run` always runs the `review:steps` chain; controller ruling, Task 2.4)
 - Local-only, not committed: `.claude/skills/test-master/SKILL.md` section 9; `.claude/agents/implementer.md`, `verifier.md` and `code-reviewer.md`; memory `project_gate_tiers.md`
 
 - [ ] **Step 1: Make the edits.** They must say:
