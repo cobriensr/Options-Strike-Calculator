@@ -9,6 +9,7 @@ Run:
     cd ml && .venv/Scripts/python -m pytest test_visualize.py -v
 """
 
+import re
 from typing import Any
 
 import matplotlib
@@ -197,29 +198,6 @@ class TestPlotTimeline:
         assert (tmp_path / "timeline.png").exists()
 
 
-class TestPlotStructureConfidence:
-    """Smoke tests for plot_structure_confidence."""
-
-    def test_creates_png(self, tmp_path):
-        """Should create structure_confidence.png without error."""
-        from visualize import plot_structure_confidence
-
-        df = _make_viz_df(20)
-        plot_structure_confidence(df)
-
-        assert (tmp_path / "structure_confidence.png").exists()
-
-    def test_skips_with_no_labels(self, tmp_path):
-        """Should silently skip when structure_correct is all NaN."""
-        from visualize import plot_structure_confidence
-
-        df = _make_viz_df(20)
-        df["structure_correct"] = np.nan
-        plot_structure_confidence(df)
-
-        assert not (tmp_path / "structure_confidence.png").exists()
-
-
 class TestPlotDayOfWeek:
     """Smoke tests for plot_day_of_week."""
 
@@ -298,20 +276,35 @@ def saved(monkeypatch):
                 for ax in fig.axes
                 for tick in ax.get_xticklabels() + ax.get_yticklabels()
             ],
-            # Per axis, for the plots with one panel per source.
-            "yticklabels": [
-                [t.get_text() for t in ax.get_yticklabels()] for ax in fig.axes
-            ],
             "texts": [[t.get_text() for t in ax.texts] for ax in fig.axes],
-            "bar_counts": [len(ax.patches) for ax in fig.axes],
             "fig_texts": [t.get_text() for t in fig.texts],
-            # The bars drawn with the cyan "in both lists" border, by tick label.
-            "cyan_bars": [
-                [
-                    label.get_text()
-                    for label, bar in zip(ax.get_yticklabels(), ax.patches)
-                    if to_hex(bar.get_edgecolor()) == "#1abc9c"
-                ]
+            # What each panel draws: the bars (height, fill), the scatters
+            # (points, fills) and the legend entries.
+            "artists": [
+                {
+                    "bars": [
+                        (
+                            round(float(p.get_height()), 6)
+                            if hasattr(p, "get_height")
+                            else None,
+                            to_hex(p.get_facecolor()),
+                        )
+                        for p in ax.patches
+                    ],
+                    "points": [
+                        (
+                            np.asarray(c.get_offsets()).round(6).tolist(),
+                            [to_hex(fill) for fill in c.get_facecolor()],
+                        )
+                        for c in ax.collections
+                    ],
+                    "legend": [
+                        t.get_text()
+                        for t in (
+                            ax.get_legend().get_texts() if ax.get_legend() else []
+                        )
+                    ],
+                }
                 for ax in fig.axes
             ],
         }
@@ -444,269 +437,218 @@ class TestEndOfDayAndRetiredLabels:
 
         info = saved["dark_pool_vs_range.png"]
         assert "End of Day" in info["suptitle"]
-        assert len(info["titles"]) == 2
+        assert len(info["titles"]) == 1
         assert all("EOD" in title for title in info["titles"])
         assert all("end of day" in label for label in info["xlabels"])
 
 
-# ── Feature importance comparison ─────────────────────────────
+# ── The review grade is not drawn ─────────────────────────────
 
-_ABSENT = object()
-_PLACEHOLDER = "No morning-safe model run yet"
-_FOOTNOTE = "Cyan border = feature appears in both top lists (high-signal agreement)"
-_STAMP = "2026-12-05T15:00:00+00:00"
+#: The day_labels columns from a review-mode analysis. The review prompt asks
+#: for the best trade "with perfect hindsight", so they carry hindsight and no
+#: public chart draws them. The loader still selects them, to keep its query
+#: text (and the cache keyed on it) as it was.
+GRADE_COLUMNS = ["recommended_structure", "structure_correct", "label_confidence"]
 
+#: Words a chart has only when it shows the grade.
+_GRADE_WORDS = re.compile(r"correct|miss|accura|failure|confidence|structure", re.I)
 
-def _write_run(
-    root,
-    name: str,
-    timestamp: object,
-    features: list[str],
-    *,
-    morning_safe: object = True,
-    feature_count: int = 100,
-) -> None:
-    """Write one phase2_early experiment file under root/experiments."""
-    import json
+#: The charts that showed the grade and now draw without it: each one's PNG and
+#: the number of panels it keeps.
+_STRIPPED = {
+    "plot_gex_vs_range": ("gex_vs_range.png", 1),
+    "plot_timeline": ("timeline.png", 4),
+    "plot_dark_pool_vs_range": ("dark_pool_vs_range.png", 1),
+    "plot_cone_consumption": ("cone_consumption.png", 1),
+    "plot_prev_day_transition": ("prev_day_transition.png", 2),
+}
 
-    exp_dir = root / "experiments"
-    exp_dir.mkdir(exist_ok=True)
-    run: dict[str, Any] = {
-        "phase": "phase2_early",
-        "timestamp": timestamp,
-        "data": {"feature_count": feature_count},
-        "feature_importance_top10": [
-            [feat, round(0.5 - 0.05 * i, 4)] for i, feat in enumerate(features)
-        ],
-    }
-    if morning_safe is not _ABSENT:
-        run["morning_safe"] = morning_safe
-    (exp_dir / name).write_text(json.dumps(run))
+_BLUE = "#3498db"
+_ORANGE = "#f39c12"
 
 
-def _make_importance_df(n: int = 20) -> pd.DataFrame:
-    """_make_viz_df plus one morning column and three leaky ones, each tracking
-    structure_correct closely enough to top the ranking if it were allowed in."""
-    df = _make_viz_df(n)
-    rng = np.random.default_rng(5)
-    signal = df["structure_correct"].astype(float).to_numpy()
-    df["vix"] = signal * 3 + rng.normal(0, 0.1, n)
-    df["gex_oi_slope"] = signal * 2 + rng.normal(0, 0.1, n)  # POST_CUT
-    df["iv_open"] = signal * 2 + rng.normal(0, 0.1, n)  # RETIRED
-    df["vix_close"] = signal * 2 + rng.normal(0, 0.1, n)  # OUTCOME
+def _make_stripped_df(n: int = 20) -> pd.DataFrame:
+    """_make_viz_df plus every non-grade column the five stripped charts read."""
+    df = _make_viz_df_with_dark_pool_and_iv(n)
+    rng = np.random.default_rng(17)
+    df["opening_range_pct_consumed"] = rng.uniform(0.05, 0.95, n)
+    df["prev_day_range_pts"] = rng.uniform(15, 80, n)
+    df["prev_day_vix_change"] = rng.uniform(-3, 3, n)
     return df
 
 
-@pytest.fixture()
-def ml_root(tmp_path, monkeypatch):
-    """A scratch ML_ROOT, so no run is read from the real ml/experiments."""
-    import visualize
-
-    root = tmp_path / "ml"
-    root.mkdir()
-    monkeypatch.setattr(visualize, "ML_ROOT", root)
-    return root
+def _flip_grade(df: pd.DataFrame) -> pd.DataFrame:
+    """The same days with every grade column changed."""
+    flipped = df.copy()
+    flipped["structure_correct"] = ~flipped["structure_correct"].astype(bool)
+    flipped["recommended_structure"] = "IRON CONDOR"
+    flipped["label_confidence"] = "LOW"
+    return flipped
 
 
-class TestFeatureImportanceComparison:
-    """The left panel ranks morning columns only. The right panel shows the
-    newest model run saved as morning-safe, or says there is none."""
+def _all_text(info: dict[str, Any]) -> list[str]:
+    """Every string a saved chart shows: titles, labels, ticks, notes, legend."""
+    return [
+        *info["titles"],
+        info["suptitle"],
+        *info["xlabels"],
+        *info["ylabels"],
+        *info["ticks"],
+        *(text for panel in info["texts"] for text in panel),
+        *info["fig_texts"],
+        *(text for panel in info["artists"] for text in panel["legend"]),
+    ]
+
+
+class TestTheReviewGradeIsNotDrawn:
+    """Each chart that showed the grade draws the same days the same way whatever
+    the grade says, and with no grade column at all."""
+
+    @pytest.mark.parametrize("name", list(_STRIPPED))
+    def test_draws_the_same_for_any_grade_and_for_no_grade_columns(self, saved, name):
+        import visualize
+
+        plot = getattr(visualize, name)
+        png, _panels = _STRIPPED[name]
+        df = _make_stripped_df()
+
+        plot(df)
+        graded = saved[png]
+        plot(_flip_grade(df))
+        flipped = saved[png]
+        plot(df.drop(columns=GRADE_COLUMNS))
+        bare = saved[png]
+
+        assert flipped == graded
+        assert bare == graded
+
+    @pytest.mark.parametrize("name", list(_STRIPPED))
+    def test_shows_no_word_of_the_grade(self, saved, name):
+        import visualize
+
+        png, _panels = _STRIPPED[name]
+        getattr(visualize, name)(_make_stripped_df())
+
+        assert [t for t in _all_text(saved[png]) if _GRADE_WORDS.search(t)] == []
+
+    @pytest.mark.parametrize("name", list(_STRIPPED))
+    def test_keeps_only_the_panels_that_carry_no_grade(self, saved, name):
+        import visualize
+
+        png, panels = _STRIPPED[name]
+        getattr(visualize, name)(_make_stripped_df())
+
+        assert len(saved[png]["titles"]) == panels
+
+    def test_prev_day_transition_keeps_both_scatters_and_marks_nothing(self, saved):
+        from visualize import plot_prev_day_transition
+
+        plot_prev_day_transition(_make_stripped_df())
+
+        left, right = saved["prev_day_transition.png"]["artists"]
+        assert [len(points) for points, _fills in left["points"]] == [20]
+        assert [len(points) for points, _fills in right["points"]] == [20]
+        assert left["legend"] == [] and right["legend"] == []
+
+
+class TestTimelineColoursExtremeDaysByRange:
+    """A bar is orange when the day's range is 100 points or more, the cut
+    build-features-labels.ts uses for EXTREME. range_category is NULL on every
+    day after 2026-04-20, so the colour comes from day_range_pts."""
 
     @staticmethod
-    def _draw(saved) -> dict[str, Any]:
-        from visualize import plot_feature_importance_comparison
+    def _bar_fills(saved) -> list[str]:
+        return [fill for _height, fill in saved["timeline.png"]["artists"][0]["bars"]]
 
-        plot_feature_importance_comparison(_make_importance_df())
-        return saved["feature_importance_comparison.png"]
+    def test_a_day_of_100_points_or_more_is_orange_with_no_range_category(self, saved):
+        from visualize import plot_timeline
 
-    def test_left_panel_ranks_no_column_from_the_three_sets(self, saved, ml_root):
-        from utils import OUTCOME_COLUMNS, POST_CUT_COLUMNS, RETIRED_COLUMNS
+        df = _make_stripped_df(5)
+        df["day_range_pts"] = [99.9, 100.0, 150.0, 40.0, 100.1]
+        df["range_category"] = None
 
-        left = self._draw(saved)["yticklabels"][0]
+        plot_timeline(df)
 
-        assert left[0] == "vix"
-        for leaky in ("gex_oi_slope", "iv_open", "vix_close"):
-            assert leaky not in left
-        barred = POST_CUT_COLUMNS | RETIRED_COLUMNS | OUTCOME_COLUMNS
-        assert not barred.intersection(left)
+        assert self._bar_fills(saved) == [_BLUE, _ORANGE, _ORANGE, _BLUE, _ORANGE]
 
-    def test_right_panel_says_no_run_when_there_is_no_experiments_folder(
-        self, saved, ml_root
-    ):
-        info = self._draw(saved)
+    def test_the_range_category_label_does_not_decide_the_colour(self, saved):
+        from visualize import plot_timeline
 
-        assert _PLACEHOLDER in info["texts"][1]
-        assert info["bar_counts"][1] == 0
-        assert info["bar_counts"][0] > 0
+        df = _make_stripped_df(5)
+        df["day_range_pts"] = [20.0, 150.0, 100.0, 30.0, 60.0]
+        df["range_category"] = ["EXTREME", "NARROW", "NORMAL", "EXTREME", "WIDE"]
 
-    def test_right_panel_ignores_runs_that_are_not_marked_morning_safe(
-        self, saved, ml_root
-    ):
-        """Today's state: the newest run predates the flag."""
-        stamp = "2026-04-13T00:44:02+00:00"
-        _write_run(
-            ml_root, "phase2_early_a.json", stamp, ["num__x"], morning_safe=_ABSENT
-        )
-        _write_run(
-            ml_root, "phase2_early_b.json", stamp, ["num__y"], morning_safe=False
-        )
-        _write_run(
-            ml_root, "phase2_early_c.json", stamp, ["num__z"], morning_safe="true"
-        )
+        plot_timeline(df)
 
-        info = self._draw(saved)
+        assert self._bar_fills(saved) == [_BLUE, _ORANGE, _ORANGE, _BLUE, _BLUE]
 
-        assert _PLACEHOLDER in info["texts"][1]
-        assert info["bar_counts"][1] == 0
-        assert info["yticklabels"][1] == []
+    def test_the_footer_says_what_orange_means_and_counts_the_days(self, saved):
+        from visualize import plot_timeline
 
-    def test_right_panel_takes_the_newest_morning_safe_run(self, saved, ml_root):
-        # The older safe run has the most features and sorts last by file name:
-        # neither may decide the pick. The newest run overall is not safe.
-        _write_run(
-            ml_root,
-            "phase2_early_2026-12-09_v2.json",
-            "2026-12-05T15:00:00+00:00",
-            ["num__old_safe"],
-            feature_count=119,
-        )
-        _write_run(
-            ml_root,
-            "phase2_early_2026-12-01_v2.json",
-            "2026-12-08T15:00:00+00:00",
-            ["num__new_safe_a", "num__new_safe_b"],
-            feature_count=108,
-        )
-        _write_run(
-            ml_root,
-            "phase2_early_2026-12-05_v2.json",
-            "2026-12-10T15:00:00+00:00",
-            ["num__newer_but_leaky"],
-            morning_safe=False,
-            feature_count=120,
-        )
+        plot_timeline(_make_stripped_df(5))
 
-        info = self._draw(saved)
+        footer = saved["timeline.png"]["fig_texts"]
+        assert len(footer) == 1
+        assert footer[0].startswith("5 days")
+        assert "orange" in footer[0] and "100" in footer[0]
 
-        assert info["yticklabels"][1] == ["new_safe_a", "new_safe_b"]
-        assert info["bar_counts"][1] == 2
-        assert _PLACEHOLDER not in info["texts"][1]
 
-    def test_newest_is_decided_by_the_instant_not_the_text_of_the_timestamp(
-        self, saved, ml_root
-    ):
-        # 22:00 at -05:00 is 03:00 UTC on the 6th: later than 01:00 UTC on the 6th
-        # although the text sorts earlier.
-        _write_run(
-            ml_root, "phase2_early_a.json", "2026-12-06T01:00:00+00:00", ["num__early"]
-        )
-        _write_run(
-            ml_root, "phase2_early_b.json", "2026-12-05T22:00:00-05:00", ["num__late"]
-        )
+class TestConeConsumptionCoversEveryDay:
+    """The distribution counts each day with a cone figure, graded or not."""
 
-        assert self._draw(saved)["yticklabels"][1] == ["late"]
+    def test_draws_days_that_have_no_grade(self, saved, tmp_path):
+        from visualize import plot_cone_consumption
 
-    def test_a_corrupt_experiment_file_is_skipped_not_fatal(
-        self, saved, ml_root, capsys
-    ):
-        _write_run(
-            ml_root, "phase2_early_good.json", "2026-12-05T15:00:00+00:00", ["num__ok"]
-        )
-        (ml_root / "experiments" / "phase2_early_bad.json").write_text("{not json")
+        df = _make_stripped_df(20)
+        df[GRADE_COLUMNS] = np.nan
 
-        info = self._draw(saved)
+        plot_cone_consumption(df)
 
-        assert info["yticklabels"][1] == ["ok"]
-        assert "phase2_early_bad.json" in capsys.readouterr().out
+        assert (tmp_path / "cone_consumption.png").exists()
+        bars = saved["cone_consumption.png"]["artists"][0]["bars"]
+        assert sum(height for height, _fill in bars) == 20
 
-    @pytest.mark.parametrize("stamp", ["not a time", "", None, 20261205])
-    def test_a_morning_safe_run_without_a_usable_timestamp_is_not_picked(
-        self, saved, ml_root, capsys, stamp
-    ):
-        _write_run(ml_root, "phase2_early_a.json", stamp, ["num__x"])
+    def test_leaves_out_a_day_with_no_cone_figure(self, saved):
+        from visualize import plot_cone_consumption
 
-        info = self._draw(saved)
+        df = _make_stripped_df(20)
+        df.iloc[0, df.columns.get_loc("opening_range_pct_consumed")] = np.nan
 
-        assert _PLACEHOLDER in info["texts"][1]
-        assert "phase2_early_a.json" in capsys.readouterr().out
+        plot_cone_consumption(df)
 
-    def test_a_timestamp_without_an_offset_is_read_as_utc(self, saved, ml_root):
-        # The naive 04:00 is 04:00 UTC, an hour after the aware 03:00 UTC.
-        _write_run(
-            ml_root, "phase2_early_a.json", "2026-12-06T03:00:00+00:00", ["num__aware"]
-        )
-        _write_run(
-            ml_root, "phase2_early_b.json", "2026-12-06T04:00:00", ["num__naive"]
-        )
+        bars = saved["cone_consumption.png"]["artists"][0]["bars"]
+        assert sum(height for height, _fill in bars) == 19
 
-        assert self._draw(saved)["yticklabels"][1] == ["naive"]
+    def test_skips_with_too_few_days(self, tmp_path):
+        from visualize import plot_cone_consumption
 
-    def test_only_a_corrupt_file_leaves_the_placeholder(self, saved, ml_root):
-        (ml_root / "experiments").mkdir()
-        (ml_root / "experiments" / "phase2_early_bad.json").write_text("[1, 2")
+        plot_cone_consumption(_make_stripped_df(4))
 
-        assert _PLACEHOLDER in self._draw(saved)["texts"][1]
+        assert not (tmp_path / "cone_consumption.png").exists()
 
-    # phase2_early.py saves the names its ColumnTransformer writes: `num__<col>`
-    # for a numeric column, `cat__<col>_<value>` for a one-hot column, and `f<j>`
-    # when get_feature_names_out fails. No feature name contains "__" itself.
+
+class TestPulledChartsAreGone:
+    """Six charts and the helpers only they used are deleted, not hidden."""
+
     @pytest.mark.parametrize(
-        ("saved_name", "shown"),
+        "name",
         [
-            ("num__qqq_ncp_t1", "qqq_ncp_t1"),
-            ("cat__regime_zone_NORMAL", "regime_zone_NORMAL"),
-            ("f3", "f3"),
-            ("vix", "vix"),
-            ("num__a__b", "a__b"),  # only the first "__" ends the prefix
-            ("num__", "num__"),  # nothing after the prefix: keep the name
+            "plot_structure_by_vix",
+            "plot_rolling_accuracy",
+            "plot_structure_confidence",
+            "plot_failure_heatmap",
+            "plot_confidence_over_time",
+            "plot_feature_importance_comparison",
+            "newest_morning_safe_experiment",
+            "plain_feature_name",
+            "NO_MORNING_SAFE_RUN",
+            "STRUCTURE_COLORS",
         ],
     )
-    def test_right_panel_shows_the_name_without_its_transformer_prefix(
-        self, saved, ml_root, saved_name, shown
-    ):
-        _write_run(ml_root, "phase2_early_a.json", _STAMP, [saved_name])
+    def test_is_removed(self, name):
+        import visualize
 
-        assert self._draw(saved)["yticklabels"][1] == [shown]
-
-    @pytest.mark.parametrize("saved_name", ["num__vix", "cat__vix", "vix"])
-    def test_a_saved_name_that_is_a_ranked_column_gets_the_cyan_border(
-        self, saved, ml_root, saved_name
-    ):
-        # vix tops the left panel. The other bars match nothing there.
-        _write_run(
-            ml_root,
-            "phase2_early_a.json",
-            _STAMP,
-            [saved_name, "num__not_ranked", "f3"],
-        )
-
-        info = self._draw(saved)
-
-        assert info["yticklabels"][1] == ["vix", "not_ranked", "f3"]
-        assert info["cyan_bars"] == [[], ["vix"]]
-
-    def test_the_footnote_is_drawn_when_the_right_panel_has_bars(self, saved, ml_root):
-        _write_run(ml_root, "phase2_early_a.json", _STAMP, ["num__vix"])
-
-        assert _FOOTNOTE in self._draw(saved)["fig_texts"]
-
-    def test_the_footnote_is_left_out_with_no_morning_safe_run(self, saved, ml_root):
-        info = self._draw(saved)
-
-        assert _PLACEHOLDER in info["texts"][1]
-        assert _FOOTNOTE not in info["fig_texts"]
-
-    def test_the_footnote_is_left_out_when_only_unflagged_runs_exist(
-        self, saved, ml_root
-    ):
-        _write_run(
-            ml_root, "phase2_early_a.json", _STAMP, ["num__vix"], morning_safe=False
-        )
-
-        info = self._draw(saved)
-
-        assert _PLACEHOLDER in info["texts"][1]
-        assert _FOOTNOTE not in info["fig_texts"]
+        assert not hasattr(visualize, name)
 
 
 # ── Data loading keeps only complete days ───────────────────────────
@@ -716,20 +658,14 @@ _MAIN_PLOTS = [
     "plot_correlation_heatmap",
     "plot_range_by_regime",
     "plot_flow_reliability",
-    "plot_structure_by_vix",
-    "plot_rolling_accuracy",
     "plot_flow_by_vix",
     "plot_gex_vs_range",
     "plot_timeline",
-    "plot_structure_confidence",
     "plot_day_of_week",
     "plot_stationarity",
-    "plot_failure_heatmap",
     "plot_dark_pool_vs_range",
     "plot_cone_consumption",
     "plot_prev_day_transition",
-    "plot_confidence_over_time",
-    "plot_feature_importance_comparison",
 ]
 
 
