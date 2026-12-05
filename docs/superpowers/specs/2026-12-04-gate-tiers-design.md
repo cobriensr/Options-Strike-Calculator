@@ -463,3 +463,18 @@ Every open question is settled. The owner approved the spec with these answers.
   | Whole gate | 691 s | 380 s |
 
   About 68 s of the whole-gate difference is Vitest's run-to-run variance; the caches themselves save about 243 s.
+
+### Phase 2 measured (2026-12-04, pushed 20:56 CT, `35beec5d2..168255af5`)
+
+Task 2.6 timed three local gates on `origin/main` = HEAD `168255af5`, one probe edit each (comment line only, edited back after the run, tree clean between runs). Wall time is from `npm run review` start to exit, run one after another from PowerShell between 20:58 and 21:05 CT. No run printed `review-gate: waiting for the gate`, so none waited for the lock and each time below is the run itself. Warm `.cache/` (the Prettier log shows `(cached)` lines).
+
+| Probe | Plan line | Wall | Target | Result |
+| --- | --- | --- | --- | --- |
+| Comment in `scripts/_lib/backup-dir-from-git.mjs` (20:58:42 CT) | `plan scripts, 1 changed files since origin/main` | 256.2 s (4 min 16 s) | 4 min or less | **Missed by 16 s** |
+| Comment in `nightly/src/constants.py` (21:03:32 CT) | `plan guarded, 1 changed files since origin/main` | 35 s | under 1 min | Met |
+| HTML comment in `docs/tmp/README.md` (21:04:31 CT) | `plan docs, 1 changed files since origin/main`, then `nothing to check for this plan`, then `sealed` | 2.4 s | no gate | Met (no chain, no lock) |
+
+- **Scripts probe.** The summary reads type-check, eslint, prettier, vitest and seal `pass`, and vite build, build-output and coverage floor `skipped (not in this plan)`. Vitest ran `scripts/_lib/` (120 files, 6,792 tests) and took 237 s of the 256 s. The other stages and npm's start came to about 19 s on warm caches, so the time is almost all the vitest stage.
+- **Guarded probe.** Vitest ran `nightly-push-window.test.mjs` (1 file, 92 tests) in 30 s; the other six stages `skipped`.
+- **Docs probe.** The plan names `docs`, not `nothing` (that label is for zero changed files). Seven stages `skipped`, seal `pass`, no `gate lock` line.
+- **Box.** Not quiet. Total CPU read 73, 92 and 94 % just before the scripts run (46–66 % before the guarded run), from the owner's game client (about 2 cores), the VS Code TypeScript servers (about 1 core each, five or six of them) and other Claude sessions. No other gate was running. The 16 s miss is inside that noise, and no tuning was done; a rerun on a quiet box is the way to tell.
