@@ -10,7 +10,7 @@
  * docs/superpowers/specs/2026-11-21-spec-review-gate-design.md.
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -19,6 +19,7 @@ import {
   git,
   headSubject,
   initRepo,
+  markerFile,
   review,
   run,
   write,
@@ -376,6 +377,41 @@ describe('spec-review-check', () => {
       writeLog(repo, REVIEWED);
       stage(repo, SPEC);
       review(repo);
+
+      const result = claudeCommit(repo);
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(headSubject(repo)).toBe('claude');
+    });
+
+    // A commit of only docs needs no marker, so the review gate's check, which
+    // runs after this one, lets it through with none: this check alone stops a
+    // spec or plan that has no review.
+    it.each([
+      ['a spec', SPEC],
+      ['a plan', PLAN],
+    ])(
+      'blocks a commit that adds %s with no review on record and no marker',
+      (_label, doc) => {
+        writeLog(repo, [entry('start', 'a1', 'specs/other.md')]);
+        stage(repo, doc);
+        expect(existsSync(markerFile(repo))).toBe(false);
+
+        const result = claudeCommit(repo);
+
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(BLOCKED);
+        expect(result.stderr).toContain(`\n  ${doc}\n`);
+        expect(result.stderr).not.toContain('review-gate:');
+        expect(headSubject(repo)).toBe('base');
+      },
+    );
+
+    it('lets a commit that adds a spec with a review on record through with no marker', () => {
+      writeLog(repo, REVIEWED);
+      stage(repo, SPEC);
+      expect(existsSync(markerFile(repo))).toBe(false);
 
       const result = claudeCommit(repo);
 

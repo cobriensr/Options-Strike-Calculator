@@ -492,10 +492,14 @@ export function decideCommit({ staged, drifted }) {
 }
 
 /**
- * The areas no check of the gate covers: no plan runs a check on a docs,
- * Python or `.github` file, so a commit of only these needs no review.
+ * The areas no check of the gate covers, which are the ones a seal never
+ * records (`docs`, `python` and `none` today): no plan runs a check on a docs,
+ * Python or `.github` file, so a commit of only these needs no review. Taken
+ * from AREAS and SEALED_AREAS, so a new area is one or the other.
  */
-const UNCHECKED_AREAS = Object.freeze(['docs', 'python', 'none']);
+const UNCHECKED_AREAS = Object.freeze(
+  AREAS.filter((area) => !SEALED_AREAS.includes(area)),
+);
 
 /**
  * Whether a commit of these staged paths needs a passing `npm run review` on
@@ -575,13 +579,14 @@ function uncoveredBecause(file, area) {
  *   shown to Claude.
  */
 export function decidePlanCoverage({ staged, plan }) {
-  const file = staged.find((candidate) =>
-    lacksCoverage(classifyPath(candidate), plan),
-  );
-  if (file === undefined) return null;
-  const covered = plan.areas.length > 0 ? plan.areas.join(', ') : 'no area';
-  return (
-    `commit blocked. ${uncoveredBecause(file, classifyPath(file))} ` +
-    `(its plan covered: ${covered}). ${COVERAGE_FIX}`
-  );
+  for (const file of staged) {
+    const area = classifyPath(file);
+    if (!lacksCoverage(area, plan)) continue;
+    const covered = plan.areas.length > 0 ? plan.areas.join(', ') : 'no area';
+    return (
+      `commit blocked. ${uncoveredBecause(file, area)} ` +
+      `(its plan covered: ${covered}). ${COVERAGE_FIX}`
+    );
+  }
+  return null;
 }

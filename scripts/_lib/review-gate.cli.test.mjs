@@ -2,11 +2,15 @@
 
 /**
  * Commit-gate tests, second half: the hook's partial-commit and rename
- * cases, per-worktree markers, and the review-gate CLI. review-gate.test.mjs
- * has the first half and the overview, and review-gate.plan.cli.test.mjs the
- * plan `run` builds; they are split so vitest runs them on separate workers.
- * Shared helpers are in review-gate.fixtures.mjs.
- * Spec: docs/superpowers/specs/commit-gate-2026-10-28.md.
+ * cases, the commits that need no review (docs, Python and `.github` paths,
+ * with no marker), the commits that need one and the plan the marker holds
+ * (which areas it covers, and drift reported before it), per-worktree
+ * markers, and the review-gate CLI. review-gate.test.mjs has the first half
+ * and the overview, and review-gate.plan.cli.test.mjs the plan `run` builds;
+ * they are split so vitest runs them on separate workers. Shared helpers are
+ * in review-gate.fixtures.mjs.
+ * Specs: docs/superpowers/specs/commit-gate-2026-10-28.md and
+ * docs/superpowers/specs/2026-12-04-gate-tiers-design.md.
  */
 
 import net from 'node:net';

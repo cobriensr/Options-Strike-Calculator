@@ -23,7 +23,8 @@
  *   seal   `review:steps` runs it last: record the working tree the review
  *          passed on, and the plan it ran. Refused outside `npm run review`.
  *   check  .githooks/pre-commit runs it for Claude Code commits. A commit of
- *          only docs, Python and `.github` paths exits 0 with no marker. Any
+ *          only paths in the `docs`, `python` and `none` areas exits 0 with no
+ *          marker (a `guarded` file such as `ci.yml` is not one of them). Any
  *          other exits 1 when there is no marker, a staged path differs from
  *          the sealed tree, or the marker's plan leaves out an area a staged
  *          path is in (a `global` or unknown path needs a full plan).

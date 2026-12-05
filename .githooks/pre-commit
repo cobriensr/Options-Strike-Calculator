@@ -5,9 +5,15 @@
 #     docs/superpowers/ with no spec-reviewer run or owner waiver on record
 #     (scripts/spec-review-check.mjs). A commit that replays existing commits
 #     (merge, cherry-pick, revert, rebase) skips it: it would list docs that
-#     other sessions added. Spec: docs/superpowers/specs/2026-11-21-spec-review-gate-design.md
-#  2. Review gate: blocks a commit whose staged content the last passing
-#     `npm run review` in this worktree didn't see. Spec: docs/superpowers/specs/commit-gate-2026-10-28.md
+#     other sessions added. It runs before the review gate, and the review
+#     gate's no-seal pass for a docs-only commit does not skip it.
+#     Spec: docs/superpowers/specs/2026-11-21-spec-review-gate-design.md
+#  2. Review gate (scripts/review-gate.mjs check): a commit of only docs,
+#     python or none paths (areas, scripts/_lib/gate-plan.mjs) needs no seal.
+#     Any other commit is blocked unless the last passing `npm run review` in
+#     this worktree sealed a tree that matches the staged files and ran a plan
+#     that covers their areas. Specs: docs/superpowers/specs/commit-gate-2026-10-28.md
+#     and docs/superpowers/specs/2026-12-04-gate-tiers-design.md
 # Enable once per clone: git config core.hooksPath .githooks
 [ "$CLAUDECODE" = "1" ] || exit 0
 
