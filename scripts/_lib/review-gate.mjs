@@ -493,9 +493,11 @@ export function decideCommit({ staged, drifted }) {
 
 /**
  * The areas no check of the gate covers, which are the ones a seal never
- * records (`docs`, `python` and `none` today): no plan runs a check on a docs,
- * Python or `.github` file, so a commit of only these needs no review. Taken
- * from AREAS and SEALED_AREAS, so a new area is one or the other.
+ * records (`docs`, `python` and `none` today): no plan runs a check on a file
+ * in these areas, so a commit of only these needs no review. (A `guarded` file
+ * such as `ci.yml` is a Python, docs or `.github` path too, but it is in its
+ * own area, which a plan does check.) Taken from AREAS and SEALED_AREAS, so a
+ * new area is one or the other.
  */
 const UNCHECKED_AREAS = Object.freeze(
   AREAS.filter((area) => !SEALED_AREAS.includes(area)),
