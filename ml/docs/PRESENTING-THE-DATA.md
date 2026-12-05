@@ -2,6 +2,8 @@
 
 > How to read, present, and act on the outputs from clustering.py, eda.py, and visualize.py.
 > Written for the system's owner and anyone reviewing these results.
+>
+> Since 2026-12-04 none of these outputs draws the Claude review grade (`recommended_structure`, `structure_correct`, `confidence`). The review prompt asks for the best trade "with perfect hindsight", so any accuracy or calibration figure built on it overstates how well a morning call does. What was pulled is noted where it used to appear.
 
 ---
 
@@ -48,73 +50,26 @@ The EDA report tests whether your 16 trading rules hold up against actual market
 - Rules marked NOT CONFIRMED: investigate why. Small sample? The rule may be downstream of Periscope Charm data that naive charm doesn't capture.
 - Rules with n < 5 on one side: no action yet -- wait for more data
 
-### Section 2: Confidence Calibration
+> **Pulled 2026-12-04:** the Confidence Calibration and Structure Outcomes sections (accuracy by structure, confidence calibration, failure days) were removed from `eda.py`. Both scored the review grade, which carries hindsight.
 
-**What it answers:** When Claude says "HIGH confidence," does the trade actually work more often?
+### Section 2: Feature Importance
 
-**How to read it:**
-
-```text
-  HIGH           17/19 correct (89%)
-  MODERATE       10/12 correct (83%)
-```
-
-- If HIGH is meaningfully more accurate than MODERATE (gap > 5%), confidence IS useful for **position sizing** -- go bigger on HIGH, smaller on MODERATE.
-- If they're similar, treat all trades the same size regardless of stated confidence.
-
-**Actions:**
-
-- Gap > 10%: Use confidence for 2x/1x sizing (HIGH = full size, MODERATE = half)
-- Gap 5-10%: Use confidence as a tiebreaker, not a primary sizing input
-- Gap < 5%: Ignore confidence level for sizing
-
-### Section 3: Structure Outcomes
-
-**What it answers:** Which trade structures (PCS, CCS, IC) are actually working?
+**What it answers:** Which market features best predict the day's range category (NARROW / NORMAL / WIDE / EXTREME)?
 
 **How to read it:**
 
 ```text
-  PUT CREDIT SPREAD        10/10 (100%)  CI [72%-100%]  avg range 76 pts
-  CALL CREDIT SPREAD       14/17 (82%)   CI [59%-94%]   avg range 85 pts
-  IRON CONDOR               3/4  (75%)   CI [30%-95%]   avg range 72 pts
+  gex_dir_t1                         H= 11.42  p=0.003  q=0.041 **
+  dp_total_premium [after 10:00 CT]  H=  8.90  p=0.012  q=0.068 *
 ```
 
-- **CI [lo%-hi%]** is the 95% Wilson confidence interval. This is the plausible range of the "true" accuracy. Wide intervals mean the sample is too small to be sure.
-- PCS at 100% with CI [72%-100%] means: "We're 95% sure the true PCS accuracy is at least 72%." That's strong.
-- IC at 75% with CI [30%-95%] means: "We genuinely don't know if IC works -- could be anywhere from 30% to 95%." Wait for more data before trusting this.
-
-**The failure analysis** lists every day the structure call was wrong, with the market conditions that day. Look for patterns:
-
-```text
-  PATTERN: All failures had negative GEX.
-  PATTERN: 2/3 failures had charm_pattern = 'all_negative'
-```
-
-**Actions:**
-
-- Structures with CI lower bound > 60%: continue trading them with confidence
-- Structures with CI spanning below 50%: treat as unproven -- reduce size
-- Failure patterns: add these as additional checkpoints before entry. If all failures share a condition (deeply negative GEX), add an explicit "pause and verify" step when that condition appears.
-
-### Section 4: Feature Importance
-
-**What it answers:** Which market features best predict whether the structure call will be correct, and which best predict the day's range?
-
-**How to read it:**
-
-```text
-  gex_dir_t1                        r=+0.412  p=0.018  q=0.142  (higher = MORE correct)
-  delta_flow_total_t1               r=-0.385  p=0.027  q=0.142  (higher = LESS correct)
-```
-
-- **r** = correlation strength. Positive means higher values of this feature coincide with more correct calls.
-- **p** = raw p-value (chance of seeing this correlation by luck).
+- **H=** is the Kruskal-Wallis test statistic -- higher means the feature separates NARROW/NORMAL/WIDE/EXTREME days more cleanly.
+- **p** = raw p-value (chance of seeing this separation by luck).
 - **q** = FDR-adjusted p-value (corrected for testing many features at once). **This is the number that matters.**
   - q < 0.05 (\*\*): strong evidence
   - q < 0.10 (\*): suggestive evidence
   - q > 0.10: could be noise -- don't act on it
-- **H=** (in the range section) is the Kruskal-Wallis test statistic -- higher means the feature separates NARROW/NORMAL/WIDE/EXTREME days more cleanly.
+- A name tagged `[after 10:00 CT]` is built from data after 10:00 CT, and one tagged `retired` comes from a source that stopped. They are fair research against the day's range, but no morning decision can read them.
 
 **Actions:**
 
@@ -122,21 +77,19 @@ The EDA report tests whether your 16 trading rules hold up against actual market
 - Features with high H-scores for range: use these to set strike width expectations before entering.
 - Features that rank low despite seeming important: the feature engineering may not capture the right signal. Consider revising how it's computed.
 
-### Section 5: Charm Pattern Deep Dive
+### Section 3: Charm Pattern Deep Dive
 
-**What it answers:** Does the naive charm pattern (all-negative, all-positive, mixed, etc.) predict outcomes?
+**What it answers:** Does the naive charm pattern (all-negative, all-positive, mixed, etc.) predict the day's range and direction? `charm_pattern` is the day's last 0DTE ladder, so this is after-the-fact research.
 
 **How to read it:**
 
 ```text
-  all_negative           n= 8   range  68 pts   accuracy 88%   bearish (2U/6D)  -> CCS
-  pcs_confirming         n= 5   range  91 pts   accuracy 80%   bullish (4U/1D)  -> PCS
+  all_negative           n= 8   range  68 pts   bearish  (2U/6D)
+  pcs_confirming         n= 5   range  91 pts   bullish  (4U/1D)
 ```
 
 - **range** = average day range in points for days with that charm pattern
-- **accuracy** = how often the structure call was correct
 - **bias** = settlement direction tendency (bullish/bearish/neutral)
-- **->** = most common recommended structure for this pattern
 
 The **Charm + GEX interaction** table is especially valuable. It shows which combinations produce the widest and narrowest ranges:
 
@@ -151,7 +104,7 @@ The **Charm + GEX interaction** table is especially valuable. It shows which com
 - Narrow-range combos: tighten strikes, favor IC
 - If all-negative charm is surprisingly NARROW: this confirms that naive charm is unreliable -- Periscope Charm likely contradicts it. Always wait for Periscope before applying all-negative protocols.
 
-### Section 6: Flow Source Reliability
+### Section 4: Flow Source Reliability
 
 **What it answers:** Which flow data sources actually predict where SPX settles?
 
@@ -173,9 +126,11 @@ The **Charm + GEX interaction** table is especially valuable. It shows which com
 - **COIN FLIP** sources: don't use for directional conviction
 - **(ns)** sources: promising but unproven -- keep tracking
 
+`eda.py` also prints three end-of-day sections after these (5 Dark Pool Signal, 6 Options Volume & Premium, 7 IV & PCR Dynamics); `ml/README.md` describes them.
+
 ### Key Findings Summary
 
-The final summary section gives you the headline numbers computed dynamically from current data. No hardcoded stats -- every number reflects the actual dataset.
+The final summary section gives you the headline numbers computed dynamically from current data: the day and label counts and the flow-source reliability. No hardcoded stats -- every number reflects the actual dataset.
 
 ---
 
@@ -215,10 +170,12 @@ Clustering answers: **"Are there natural types of trading days that my rules don
   Flow Agreement (T1): 5.1 avg
   Charm: mixed=10, all_negative=8, ccs_confirming=5
   Range: NORMAL=12, WIDE=6, NARROW=3, EXTREME=2
-  Correct: 20/23 (87%)
+  Settlement: UP=11, DOWN=12
 ```
 
-Read each cluster as a "day type recipe." Cluster 0 above is a "typical mixed day" -- moderate VIX, negative GEX, middling flow agreement, variety of charm patterns. Structure calls are 87% accurate.
+Read each cluster as a "day type recipe." Cluster 0 above is a "typical mixed day" -- moderate VIX, negative GEX, middling flow agreement, variety of charm patterns, mostly NORMAL ranges.
+
+> **Pulled 2026-12-04:** the profile no longer prints the recommended structure or a correct/total line per cluster, and the chi-squared tests no longer run against the recommended structure. They scored the review grade, which carries hindsight.
 
 **Naming your clusters:** After reading the profiles, assign descriptive names:
 
@@ -245,7 +202,7 @@ Read each cluster as a "day type recipe." Cluster 0 above is a "typical mixed da
 
 - If permutation p < 0.05 AND outcomes differ across clusters: use cluster assignment as a feature in Phase 2 classification
 - If permutation p > 0.10: clusters are not reliable. Skip cluster features in Phase 2. Wait for 50+ days and re-run.
-- Cluster profiles with extreme characteristics (all failures in one cluster, extreme ranges in another): add these as named regimes to your pre-analysis checklist
+- Cluster profiles with extreme characteristics (most EXTREME-range days in one cluster, say): add these as named regimes to your pre-analysis checklist
 
 ---
 
@@ -291,12 +248,12 @@ Run: `make visualize` or `python3 visualize.py`
 
 #### 4. gex_vs_range.png -- GEX Regime and Outcomes
 
-**Two scatter panels sharing the same GEX (x) vs Range (y) axes.**
+**One scatter of GEX (x) against day range (y), colored by charm pattern (end of day).**
 
-- **Left (by charm pattern):** Look for clusters of colors. If all red (all-negative charm) dots are in the upper-left (negative GEX + wide range), the charm-GEX interaction is real.
-- **Right (by correctness):** Green circles = correct structure calls, red X marks = failures. Are failures concentrated in a specific GEX zone? If all failures are left of GEX=0, negative GEX is where analysis breaks down.
+- Look for clusters of colors. If all red (all-negative charm) dots are in the upper-left (negative GEX + wide range), the charm-GEX interaction is real.
+- A second panel that split the days into correct and incorrect structure calls was pulled on 2026-12-04 with the rest of the review-grade outputs.
 
-**Action:** Draw a mental box around the failure zone. When today's GEX falls in that zone, reduce position size or sit out.
+**Action:** Note where the widest days sit on the GEX axis. When today's GEX falls in that zone, widen strikes or reduce position size.
 
 #### 5. timeline.png -- Daily Overview
 
@@ -304,32 +261,18 @@ Run: `make visualize` or `python3 visualize.py`
 
 This is your narrative chart -- read it left to right as a story:
 
-- **Panel 1 (Range bars):** Height = day range. Blue = correct, red = failure, orange = extreme. "MISS" labels mark where the structure call failed. Each bar has a small **structure label** (PCS/CCS/IC) rotated vertically. **Red vertical shading** runs across all 4 panels on failure days so you can instantly see what VIX, GEX, and flow agreement looked like when the call was wrong. Look for whether failures cluster in time (regime shift?) or are evenly scattered (random noise).
+- **Panel 1 (Range bars):** Height = day range. Blue = a day under 100 points, orange = 100 points or more (the EXTREME range cut). Look for whether the wide days cluster in time (regime shift?) or are evenly scattered (random noise).
 - **Panel 2 (VIX/VIX1D lines):** Watch for crossovers and divergences. When VIX1D dips far below VIX (inversion), the next few days should show narrower ranges.
 - **Panel 3 (GEX bars):** Green = positive gamma, red = negative. Persistent red runs suggest extended volatility regimes.
 - **Panel 4 (Flow Agreement):** Green bars (6+) = strong consensus. Red bars (< 4) = confusion. Look for whether high-agreement days (green) correspond to smaller range bars above.
 
-**The footer** shows total days, accuracy, average range, and a legend reminder.
+**The footer** shows total days, average range, and what orange means.
 
-**Action:** Look for **temporal patterns** that your point-in-time analysis misses. The red shading makes cross-panel failure analysis effortless -- scan down each red column to see the VIX, GEX, and flow conditions at the time of the miss. Do failures happen after regime transitions? Do several red GEX days in a row produce wider ranges than isolated ones?
+**Action:** Look for **temporal patterns** that your point-in-time analysis misses. Scan down the orange bars to see the VIX, GEX, and flow conditions on the widest days. Do wide days follow regime transitions? Do several red GEX days in a row produce wider ranges than isolated ones?
 
-#### 6. structure_confidence.png -- Structure and Confidence Performance
+> **Pulled 2026-12-04:** six charts that drew the review grade (structure accuracy by VIX regime, rolling accuracy, structure and confidence performance, the failure heatmap, confidence over time, and the feature-importance comparison) and the two backtest charts (equity curve and P&L distribution) were deleted. The review grade carries hindsight, so any accuracy they showed overstated how well a morning call does.
 
-**Left panel (Structure Accuracy):**
-
-- Stacked horizontal bars: green = correct, red = incorrect
-- Count labels show exact numbers
-
-**Right panel (Confidence Calibration):**
-
-- Bar height = accuracy percentage for HIGH/MODERATE/LOW confidence
-- Error bars = 95% Wilson CI
-- **Faded bars (low alpha)** have n < 3 and should be ignored
-- If HIGH bar is clearly above MODERATE (non-overlapping error bars), confidence calibration is working
-
-**Action:** If the error bars for HIGH and MODERATE overlap heavily, stop using confidence for sizing decisions -- it's not discriminating.
-
-#### 7. day_of_week.png -- Range by Day of Week
+#### 6. day_of_week.png -- Range by Day of Week
 
 **Boxplots with individual dots (swarmplot) and dual statistics.**
 
@@ -343,7 +286,7 @@ When avg and median diverge significantly (e.g., "avg 98 / med 88"), outliers ar
 
 **Action:** If one day consistently shows wider median range (not just mean), either widen your strikes on that day or reduce position size. Days with n < 5 should not drive decisions.
 
-#### 8. stationarity.png -- Feature Stationarity Check
+#### 7. stationarity.png -- Feature Stationarity Check
 
 **Multi-panel rolling means for VIX, GEX, Range, and Flow Agreement.**
 
@@ -361,7 +304,9 @@ This is the most important diagnostic plot for knowing whether your data is trus
 
 Run: `make early` or `python3 phase2_early.py` (add `--shap` for SHAP plots)
 
-This answers: **"Can any model predict today's correct structure better than always guessing the majority class?"**
+This answers: **"Can any model predict the review-graded structure better than always guessing the majority class?"**
+
+> **Read with care (2026-12-04):** the target is the review grade's `recommended_structure`, which comes from review-mode analyses written with hindsight, and no label exists after 2026-04-20, so the model cannot train now (22 labeled days, under its 25-day minimum). The 2026-12-04 pull left `phase2_early.py` as it was; whether and how calls are graded is a separate decision. The numbers below are illustrative.
 
 ### The Model Comparison Table
 
@@ -416,23 +361,23 @@ When sharing these results with another trader, follow this structure:
 
 **1. The Headline (30 seconds)**
 
-> "We've analyzed 30+ days of 0DTE trading data. The system's structure calls are 90% accurate overall, but all 3 failures happened on days with negative GEX. SPX Net Flow is anti-predictive -- we should ignore or fade it."
+> "We've analyzed 30+ days of 0DTE trading data. Negative GEX days run wider than positive ones, and SPX Net Flow is anti-predictive -- we should ignore or fade it."
 
 **2. What's Working (1 minute)**
 
-> Show `structure_confidence.png`. Point to PCS at 100%, CCS at 82%. Show the confidence calibration: HIGH confidence calls are more accurate than MODERATE.
+> Show `range_by_regime.png`. Point to the VIX and GEX regimes that separate wide days from narrow ones, and the flow sources marked USEFUL in `flow_reliability.png`.
 
 **3. What's Not Working (1 minute)**
 
-> Show `flow_reliability.png`. Point to SPY Net Flow at 25% with `*` -- statistically significant anti-signal. Show `gex_vs_range.png` right panel -- all red X failures cluster in negative GEX territory.
+> Show `flow_reliability.png`. Point to SPY Net Flow at 25% with `*` -- statistically significant anti-signal.
 
 **4. What We Don't Know Yet (1 minute)**
 
-> "IC has only 4 data points -- the confidence interval spans 30% to 95%. We can't draw conclusions yet. The charm pattern rule appears contradicted but may reflect naive vs. Periscope divergence."
+> "Every group with fewer than 5 days is anecdotal, and the confidence intervals on the rest are wide. The charm pattern rule appears contradicted but may reflect naive vs. Periscope divergence."
 
 **5. Recommended Actions (1.5 minutes)**
 
-> "Three changes: (1) Stop using SPY Net Flow for directional reads. (2) Add a negative GEX checkpoint before CCS entries. (3) Size positions by confidence level -- full on HIGH, half on MODERATE."
+> "Three changes: (1) Stop using SPY Net Flow for directional reads. (2) Widen strikes when GEX is negative. (3) Re-run at 50+ days before changing anything else."
 
 ### The Written Report
 
@@ -445,10 +390,8 @@ When documenting findings for future reference:
 
 ## Summary
 
-- Overall accuracy: X/Y (Z%)
-- Best structure: [name] at [accuracy] CI [lo%-hi%]
-- Most failures: [condition]
-- Most predictive feature: [name] (q = [value])
+- Widest-range condition: [condition] ([avg] pts, n = [n])
+- Most predictive feature of range: [name] (q = [value])
 
 ## Key Findings
 
@@ -478,16 +421,14 @@ When documenting findings for future reference:
 
 ### Red Flags
 
-| Signal                          | What it means                                       | What to do                                     |
-| ------------------------------- | --------------------------------------------------- | ---------------------------------------------- |
-| n < 10 for any group            | Sample too small for reliable statistics            | Report the finding but don't act on it         |
-| CI spans > 40 percentage points | Massive uncertainty                                 | Wait for more data before changing behavior    |
-| q > 0.10 (FDR-adjusted)         | Could be chance after correcting for multiple tests | Treat as hypothesis, not finding               |
-| Permutation p > 0.10            | Clusters no better than random                      | Don't use cluster labels as features           |
-| Stability < 70%                 | Removing one day reshuffles clusters                | Clusters are fragile; re-run at 50+ days       |
-| Stationarity plot shows trend   | Data regime is shifting                             | Findings may not generalize forward            |
-| All failures in one condition   | Pattern may be real or coincidence with 3 failures  | Add as checkpoint, but don't hard-block trades |
-| LOW confidence at 100% (n=1)    | One data point means nothing                        | Ignore completely                              |
+| Signal                          | What it means                                       | What to do                                  |
+| ------------------------------- | --------------------------------------------------- | ------------------------------------------- |
+| n < 10 for any group            | Sample too small for reliable statistics            | Report the finding but don't act on it      |
+| CI spans > 40 percentage points | Massive uncertainty                                 | Wait for more data before changing behavior |
+| q > 0.10 (FDR-adjusted)         | Could be chance after correcting for multiple tests | Treat as hypothesis, not finding            |
+| Permutation p > 0.10            | Clusters no better than random                      | Don't use cluster labels as features        |
+| Stability < 70%                 | Removing one day reshuffles clusters                | Clusters are fragile; re-run at 50+ days    |
+| Stationarity plot shows trend   | Data regime is shifting                             | Findings may not generalize forward         |
 
 ### The Small-n Mindset
 
@@ -523,9 +464,9 @@ As data accumulates (50, 100, 200 days), re-run and watch which findings strengt
                     v                    v                                 v
           ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────────────┐
           │ training_features│  │    outcomes      │  │      day_labels         │
-          │  (daily features)│  │ (settlement,     │  │ (structure correct,     │
-          │                  │  │  range, VIX      │  │  charm diverged,        │
-          │                  │  │  close)          │  │  flow signals)          │
+          │  (daily features)│  │ (settlement,     │  │ (range + settlement     │
+          │                  │  │  range, VIX      │  │  labels, flow           │
+          │                  │  │  close)          │  │  signals)               │
           └────────┬─────────┘  └────────┬─────────┘  └────────┬──────────────┘
                    │                     │                      │
                    └─────────────────────┼──────────────────────┘
@@ -535,28 +476,24 @@ As data accumulates (50, 100, 200 days), re-run and watch which findings strengt
                     │                 Python ML Scripts                    │
                     │                                                      │
                     │   eda.py ──────> Console report (rule validation,    │
-                    │                  confidence calibration, feature      │
-                    │                  importance, flow reliability)        │
+                    │                  feature importance, charm           │
+                    │                  patterns, flow reliability)         │
                     │                                                      │
                     │   clustering.py ──> Console report + 2 PNG plots     │
                     │                     (PCA scatter, feature heatmap)   │
                     │                                                      │
-                    │   visualize.py ──> 8 PNG plots (correlations,        │
-                    │                    regime analysis, timeline,         │
-                    │                    stationarity)                      │
+                    │   visualize.py ──> 11 PNG plots (correlations,       │
+                    │                    regime analysis, timeline,        │
+                    │                    stationarity)                     │
                     │                                                      │
                     │   phase2_early.py ──> 5-model walk-forward           │
                     │                       comparison table + experiment  │
                     │                       JSON + SHAP plot (optional)    │
-                    │                                                      │
-                    │   backtest.py ──> P&L equity curves + strategy       │
-                    │                   comparison (Claude vs baselines)   │
                     └──────────────────────────────────────────────────────┘
 
     Run analysis:   cd ml && make all        (eda + clustering + visualize)
     Run experiment: cd ml && make early       (Phase 2 multi-model comparison)
-    Run backtest:   cd ml && make backtest    (P&L simulation)
-    Run everything: cd ml && make full        (health + all + backtest + milestones)
+    Run everything: cd ml && make full        (health + all + milestones)
 ```
 
 ---
@@ -566,8 +503,8 @@ As data accumulates (50, 100, 200 days), re-run and watch which findings strengt
 | Days Accumulated | What Unlocks                   | Action                                                        |
 | ---------------- | ------------------------------ | ------------------------------------------------------------- |
 | **30 (now)**     | Clustering + EDA (provisional) | Review this guide. Identify 2-3 actionable changes.           |
-| **45**           | Phase 2 early experiment       | Run walk-forward XGBoost. Does it beat 55% majority baseline? |
+| **45**           | Phase 2 early experiment       | On hold: it trains on the review grade (see Part 4).          |
 | **50**           | Re-run clustering              | Do clusters stabilize? Does permutation p hold?               |
-| **60-80**        | Phase 2 full training          | Train structure classifier. Target 65-70% accuracy.           |
+| **60-80**        | Phase 2 full training          | On hold with the grading decision.                            |
 | **100**          | Intraday Range Regression      | Enough API-enriched days for range prediction.                |
 | **200**          | All models mature              | Clusters are stable, CIs are narrow, Phase 2 calibrated.      |
