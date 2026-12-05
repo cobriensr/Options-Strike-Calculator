@@ -434,6 +434,26 @@ describe('plot-analysis-prompts.ts', () => {
           'this chart carries no outcome, so it cannot say whether entering late helps or hurts',
         );
       });
+
+      // The bins are np.arange(0, 1.1, 0.1) and the line is at x=0.65, so the
+      // line splits the 0.6-0.7 bin: no bar edge sits on it, and no bar count
+      // gives an exact share past it.
+      it('says the 65% line falls inside the 60-70% bin, and asks for a lower and an upper bound on the share past it', () => {
+        const block = plotBlock('cone_consumption');
+        const context = tagText(block, 'feature_context');
+        const g = tagText(block, 'analysis_guidance');
+
+        expect(block).toContain('ax.axvline(x=0.65');
+        expect(context).toContain(
+          'The 65% line falls inside the 60-70% bin, so no bar boundary matches it.',
+        );
+        expect(g).toContain(
+          'give the share of days at or above 70% (the bars wholly right of the line) as a lower bound and the share at or above 60% (adding the 60-70% bin) as an upper bound',
+        );
+        expect(g).toContain('not one exact share past the line');
+        expect(g).not.toContain('count the bars past it');
+        expect(g).not.toContain('the share of days right of the 65% line');
+      });
     });
 
     describe('prev_day_transition', () => {

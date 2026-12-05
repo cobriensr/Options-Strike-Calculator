@@ -379,6 +379,7 @@ const SRC_CONE_CONSUMPTION = String.raw`def plot_cone_consumption(df: pd.DataFra
             label=f"All days (n={len(has_data)})", edgecolor="#333")
     ax.axvline(x=0.65, color=orange, linestyle="--", alpha=0.6,
                label="65% consumed")
+    # x=0.65 lies inside the 0.6-0.7 bin: no bar edge sits on the line
     ax.set_xlabel("Cone % Consumed at Entry")
     ax.set_ylabel("Days")
     ax.set_title("Cone Consumption Distribution")
@@ -832,8 +833,8 @@ ${plotRefBlock(
 ${plotRefBlock(
   'cone_consumption',
   SRC_CONE_CONSUMPTION,
-  'Histogram of the opening range cone % consumed at entry (x-axis, 10 bins of 10 points from 0% to 100%; y-axis: days), over every day that has the figure, with a dashed orange line at 65% consumed. The legend gives the day count (n); a day above 100% consumed lies outside the bins and is not drawn, though the legend count includes it. The chart is the distribution alone: it carries no outcome for any day.',
-  'Focus on: (1) the distribution shape — is entry concentrated early (under 30% consumed), spread across the cone, or piled up beyond the 65% line? (2) the share of days right of the 65% line — count the bars past it and state the share against the legend n, since this chart is the only evidence for how often entry comes late, (3) sample size — a bin with 1-2 days is an anecdote, so name the largest and smallest bins and do not read a shape into the small ones, (4) this chart carries no outcome, so it cannot say whether entering late helps or hurts: do not draw that conclusion, and if the underlying data holds no test of it, say the question cannot be answered from this plot.',
+  'Histogram of the opening range cone % consumed at entry (x-axis, 10 bins of 10 points from 0% to 100%; y-axis: days), over every day that has the figure, with a dashed orange line at 65% consumed. The 65% line falls inside the 60-70% bin, so no bar boundary matches it. The legend gives the day count (n); a day above 100% consumed lies outside the bins and is not drawn, though the legend count includes it. The chart is the distribution alone: it carries no outcome for any day.',
+  'Focus on: (1) the distribution shape — is entry concentrated early (under 30% consumed), spread across the cone, or piled up beyond the 65% line? (2) the share of days past the 65% line — the line splits the 60-70% bin, so give the share of days at or above 70% (the bars wholly right of the line) as a lower bound and the share at or above 60% (adding the 60-70% bin) as an upper bound, each against the legend n, not one exact share past the line, since this chart is the only evidence for how often entry comes late, (3) sample size — a bin with 1-2 days is an anecdote, so name the largest and smallest bins and do not read a shape into the small ones, (4) this chart carries no outcome, so it cannot say whether entering late helps or hurts: do not draw that conclusion, and if the underlying data holds no test of it, say the question cannot be answered from this plot.',
 )}
 
 ${plotRefBlock(

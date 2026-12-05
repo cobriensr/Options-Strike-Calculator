@@ -8,9 +8,9 @@
  * Public read — no auth required (plot images are not sensitive).
  *
  * Rate-limited per client address (a valid owner cookie exempt). The carousel
- * lists 25 plots (`PLOT_GROUPS` in `PlotCarousel.tsx`), loads only the active
+ * lists 17 plots (`PLOT_GROUPS` in `PlotCarousel.tsx`), loads only the active
  * one and the browser caches it for an hour, so flipping through every plot
- * in a minute is 25 requests; 30 covers that with room for revalidations.
+ * in a minute is 17 requests; 30 covers that with room for revalidations.
  */
 
 import type { VercelRequest, VercelResponse } from '@vercel/node';

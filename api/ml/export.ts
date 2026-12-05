@@ -11,9 +11,10 @@
  *   minLabelCompleteness   — Minimum label completeness (0.0-1.0)
  *   format — "json" (default) or "csv"
  *
- * Owner-only endpoint (requires session cookie).
+ * Owner or guest endpoint (`guardOwnerOrGuestEndpoint`): requires the owner
+ * session cookie or a valid guest key.
  *
- * Environment: DATABASE_URL, OWNER_SECRET
+ * Environment: DATABASE_URL, OWNER_SECRET, GUEST_ACCESS_KEYS (opt.)
  */
 
 import { metrics } from '../_lib/sentry.js';
