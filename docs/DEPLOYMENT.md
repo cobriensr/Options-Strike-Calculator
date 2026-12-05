@@ -176,28 +176,29 @@ make -C ml test-cov   # same, failing under 70% coverage
 
 ### App
 
-| Command                                                  | Description                                                                                                  |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `npm run dev`                                            | Vite dev server with HMR                                                                                     |
-| `npm run dev:full`                                       | Vercel dev (frontend + API functions)                                                                        |
-| `npm run build`                                          | Build info + TypeScript check + production build                                                             |
-| `npm run build:analyze`                                  | Production build + interactive bundle treemap                                                                |
-| `npm run preview`                                        | Serve the production build                                                                                   |
-| `npm test`                                               | Vitest watch mode                                                                                            |
-| `npm run test:ui`                                        | Vitest UI                                                                                                    |
-| `npm run test:run`                                       | Single test run                                                                                              |
-| `npm run test:coverage`                                  | v8 coverage report in `coverage-manual/`, no queue; written even if a test fails (numbers then read low)     |
-| `npm run type-check`                                     | tsc for src, api and scripts                                                                                 |
-| `npm run lint`                                           | Type-check + ESLint                                                                                          |
-| `npm run review`                                         | Type-check + ESLint + Prettier (write) + vite build + build-output check + Vitest coverage + coverage floors |
-| `npm run audit`                                          | audit-ci gate (`audit-ci.jsonc`; CI runs it in its own Security Audit job)                                   |
-| `npm run test:e2e`                                       | Playwright E2E tests (Chromium, Firefox, WebKit)                                                             |
-| `npm run test:e2e:ui`                                    | Playwright interactive UI mode                                                                               |
-| `npm run format`                                         | Prettier write on code files (`ts`, `tsx`, `js`, `jsx`, `mjs`, `cjs`)                                        |
-| `npm run format:check`                                   | Prettier check on the same files                                                                             |
-| `npm run worktrees:prune`                                | Remove merged, idle worktrees under `.worktrees/`                                                            |
-| `npm run review:ml` / `review:sidecar` / `review:python` | Python format and coverage gates                                                                             |
-| `npm run db:up` / `db:down` / `db:reset`                 | Local Postgres via `docker-compose.dev.yml`                                                                  |
+| Command                                                  | Description                                                                                                                  |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `npm run dev`                                            | Vite dev server with HMR                                                                                                     |
+| `npm run dev:full`                                       | Vercel dev (frontend + API functions)                                                                                        |
+| `npm run build`                                          | Build info + TypeScript check + production build                                                                             |
+| `npm run build:analyze`                                  | Production build + interactive bundle treemap                                                                                |
+| `npm run preview`                                        | Serve the production build                                                                                                   |
+| `npm test`                                               | Vitest watch mode                                                                                                            |
+| `npm run test:ui`                                        | Vitest UI                                                                                                                    |
+| `npm run test:run`                                       | Single test run of `src/` and `api/`                                                                                         |
+| `npm run test:coverage`                                  | v8 coverage report in `coverage-manual/`, no queue; written even if a test fails (numbers then read low)                     |
+| `npm run test:scripts`                                   | Vitest for the `scripts/_lib` tests under `vitest.scripts.config.ts`; one file: `npm run test:scripts -- <file>`             |
+| `npm run type-check`                                     | tsc for src, api and scripts                                                                                                 |
+| `npm run lint`                                           | Type-check + ESLint                                                                                                          |
+| `npm run review`                                         | Type-check + ESLint + Prettier (write) + vite build + build-output check + Vitest coverage + coverage floors + scripts tests |
+| `npm run audit`                                          | audit-ci gate (`audit-ci.jsonc`; CI runs it in its own Security Audit job)                                                   |
+| `npm run test:e2e`                                       | Playwright E2E tests (Chromium, Firefox, WebKit)                                                                             |
+| `npm run test:e2e:ui`                                    | Playwright interactive UI mode                                                                                               |
+| `npm run format`                                         | Prettier write on code files (`ts`, `tsx`, `js`, `jsx`, `mjs`, `cjs`)                                                        |
+| `npm run format:check`                                   | Prettier check on the same files                                                                                             |
+| `npm run worktrees:prune`                                | Remove merged, idle worktrees under `.worktrees/`                                                                            |
+| `npm run review:ml` / `review:sidecar` / `review:python` | Python format and coverage gates                                                                                             |
+| `npm run db:up` / `db:down` / `db:reset`                 | Local Postgres via `docker-compose.dev.yml`                                                                                  |
 
 Coverage floors: global 90/80/90/90 (statements/branches/functions/lines); per folder, branches and lines for `api/cron`, `api/_lib`, the other `api/` endpoints, `src/components`, `src/hooks` and `src/utils` (`vite.config.ts`); per file, 50% branches / 50% functions / 60% lines (`scripts/_lib/coverage-floor.mjs`).
 
@@ -238,7 +239,7 @@ About 255 scripts in `scripts/` (plus `_lib/`, `ops/`, `eod-flow-analysis/` and 
 
 Three workflow files in `.github/workflows/`:
 
-- **ci.yml**: on pushes to main, PRs and manual dispatch. A `paths-filter` job picks the gates that run. The app jobs run when `src/`, `api/`, `scripts/`, `e2e/`, `.github/`, config or lockfiles change, and on every push to main: **App Checks** (type-check, ESLint, Prettier `--check`, `vite build` and the build-output check), four **App Tests** shards (Vitest with coverage, each uploading a blob), the **App Quality Gate** (merges the blobs, checks the coverage thresholds, then the per-file coverage floor, and runs only after App Checks and every shard passed) and the **Security Audit** (`npm run audit`). **E2E Tests** (Chromium only, two shards) runs beside them, not after them, when a file the browser loads changes (`src/`, `e2e/`, `playwright.config.ts`, `vite.config.ts`, `tsconfig.json`, `index.html`, `public/`, `package*.json`, or the two workflow files); `api/`-only changes skip it. The **Deploy Gate** (pushes only) passes when the App Quality Gate passed and E2E passed or had nothing to run. The **ML**, **Sidecar**, **uw-stream** and **nightly** gates each run when their folder changes.
+- **ci.yml**: on pushes to main, PRs and manual dispatch. A `paths-filter` job picks the gates that run. The app jobs run when `src/`, `api/`, `scripts/`, `e2e/`, `.github/`, config or lockfiles change, and on every push to main: **App Checks** (type-check, ESLint, Prettier `--check`, `vite build` and the build-output check), four **App Tests** shards (Vitest with coverage, each uploading a blob), **Scripts Tests (Vitest)** (the `scripts/_lib` tests under `vitest.scripts.config.ts`, without coverage, beside the shards), the **App Quality Gate** (merges the blobs, checks the coverage thresholds, then the per-file coverage floor, and runs only after App Checks, every shard and Scripts Tests passed) and the **Security Audit** (`npm run audit`). **E2E Tests** (Chromium only, two shards) runs beside them, not after them, when a file the browser loads changes (`src/`, `e2e/`, `playwright.config.ts`, `vite.config.ts`, `tsconfig.json`, `index.html`, `public/`, `package*.json`, or the two workflow files); `api/`-only changes skip it. The **Deploy Gate** (pushes only) passes when the App Quality Gate passed and E2E passed or had nothing to run. The **ML**, **Sidecar**, **uw-stream** and **nightly** gates each run when their folder changes.
 - **e2e-nightly.yml**: all three browsers, weekdays at 23:00 UTC and on manual dispatch, with no path filter.
 - **ml-pipeline.yml**: 01:45 UTC Tue–Sat and manual dispatch. Job `pipeline` runs `make all`, uploads plots to Vercel Blob, calls `/api/ml/analyze-plots`, and commits `ml/findings.json` + plots. Job `takeit-retrain` then rebuilds the Take-It training set, retrains, warns when out-of-fold Brier > 0.27, and uploads bundles with `scripts/upload_takeit_bundles.mjs`. **The workflow is disabled in GitHub** (last run 2026-04-17), so neither job runs.
 
