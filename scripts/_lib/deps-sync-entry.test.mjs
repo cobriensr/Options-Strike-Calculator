@@ -35,6 +35,7 @@ import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import config from '../../vite.config.ts';
+import scriptsConfig from '../../vitest.scripts.config.ts';
 import { checkDepsSync } from './deps-sync.mjs';
 import {
   cleanEnv,
@@ -238,7 +239,7 @@ describe('check-deps-sync CLI', () => {
       },
     );
 
-    it.each(['pretest', 'pretest:run', 'pretest:coverage'])(
+    it.each(['pretest', 'pretest:run', 'pretest:coverage', 'pretest:scripts'])(
       'is silent under %s: the Vitest globalSetup prints it, once',
       (event) => {
         const { wt } = ownerAheadOfWorktree();
@@ -458,6 +459,7 @@ describe('the wiring', () => {
     'pretest',
     'pretest:run',
     'pretest:coverage',
+    'pretest:scripts',
   ])('%s runs the check, ahead of a script that exists', (name) => {
     expect(scripts[name]).toBe('node scripts/check-deps-sync.mjs');
     expect(scripts[name.slice('pre'.length)]).toEqual(expect.any(String));
@@ -479,5 +481,11 @@ describe('the wiring', () => {
     expect(
       existsSync(path.join(REPO, 'scripts/_lib/deps-sync-global-setup.mjs')),
     ).toBe(true);
+  });
+
+  it('gives the scripts config the same globalSetup', () => {
+    expect(scriptsConfig.test?.globalSetup).toEqual([
+      'scripts/_lib/deps-sync-global-setup.mjs',
+    ]);
   });
 });

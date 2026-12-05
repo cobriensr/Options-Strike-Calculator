@@ -6,6 +6,10 @@ import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 import { configDefaults } from 'vitest/config';
 import config, { SPAWN_TEST_FILES, TEST_INCLUDE } from '../../vite.config.ts';
+import scriptsConfig, {
+  SCRIPTS_SPAWN_TEST_FILES,
+  SCRIPTS_TEST_INCLUDE,
+} from '../../vitest.scripts.config.ts';
 
 /**
  * Guard for the `spawn` and `main` vitest projects in vite.config.ts.
@@ -668,5 +672,90 @@ describe('the spawn and main projects', () => {
     const inMain = filesOf(main);
     expect(inSpawn.filter((file) => inMain.includes(file))).toEqual([]);
     expect([...inSpawn, ...inMain].sort(byName)).toEqual(everyTestFile);
+  });
+});
+
+describe('vitest.scripts.config.ts', () => {
+  const projects = scriptsConfig.test.projects.map((project) => project.test);
+  const spawn = projects.find((project) => project.name === 'scripts-spawn');
+  const main = projects.find((project) => project.name === 'scripts-main');
+  const appSpawn = config.test.projects
+    .map((project) => project.test)
+    .find((project) => project.name === 'spawn');
+
+  it('takes globals, the timeouts, setupFiles and globalSetup from vite.config.ts', () => {
+    for (const key of [
+      'globals',
+      'testTimeout',
+      'hookTimeout',
+      'setupFiles',
+      'globalSetup',
+    ]) {
+      // A key missing from both configs would pass the equality below.
+      expect(config.test[key], key).toBeDefined();
+      expect(scriptsConfig.test[key], key).toEqual(config.test[key]);
+    }
+  });
+
+  it('runs in node, with no coverage, plugins or define', () => {
+    expect(scriptsConfig.test.environment).toBe('node');
+    expect(scriptsConfig.test.coverage).toBeUndefined();
+    expect(scriptsConfig.plugins).toBeUndefined();
+    expect(scriptsConfig.define).toBeUndefined();
+  });
+
+  it('has only the scripts-spawn and scripts-main projects, both extending the root, and no root include', () => {
+    expect(projects.map((project) => project.name).sort(byName)).toEqual([
+      'scripts-main',
+      'scripts-spawn',
+    ]);
+    expect(
+      scriptsConfig.test.projects.map((project) => project.extends),
+    ).toEqual([true, true]);
+    expect(
+      scriptsConfig.test.include,
+      "a project that extends the root config gets its own include joined onto the root's, so a root include would put every test file in scripts-spawn",
+    ).toBeUndefined();
+  });
+
+  it('orders, sizes and splits its projects as the app config does', () => {
+    expect(spawn.sequence.groupOrder).toBe(1);
+    expect(main.sequence.groupOrder).toBe(2);
+    expect(spawn.maxWorkers).toBe(appSpawn.maxWorkers);
+    expect(main.maxWorkers).toBeUndefined();
+    expect(spawn.include).toEqual(SCRIPTS_SPAWN_TEST_FILES);
+    expect(main.include).toEqual(SCRIPTS_TEST_INCLUDE);
+    expect(main.exclude).toEqual([
+      ...configDefaults.exclude,
+      ...SCRIPTS_SPAWN_TEST_FILES,
+    ]);
+  });
+
+  it('puts every scripts test file in exactly one of its projects', () => {
+    const inSpawn = filesOf(spawn);
+    const inMain = filesOf(main);
+    expect(inSpawn).toEqual([...SCRIPTS_SPAWN_TEST_FILES]);
+    expect(inSpawn.filter((file) => inMain.includes(file))).toEqual([]);
+    expect([...inSpawn, ...inMain].sort(byName)).toEqual(
+      everyTestFile.filter((file) => file.startsWith('scripts/')),
+    );
+  });
+
+  it('keeps SCRIPTS_SPAWN_TEST_FILES sorted and under scripts/_lib/', () => {
+    expect(SCRIPTS_SPAWN_TEST_FILES).toEqual(
+      [...new Set(SCRIPTS_SPAWN_TEST_FILES)].sort(byName),
+    );
+    expect(
+      SCRIPTS_SPAWN_TEST_FILES.filter(
+        (file) => !file.startsWith('scripts/_lib/') || !isTestFile(file),
+      ),
+    ).toEqual([]);
+  });
+
+  it('is where vite.config.ts takes its scripts lists from', () => {
+    expect(TEST_INCLUDE.slice(-1)).toEqual(SCRIPTS_TEST_INCLUDE);
+    expect(
+      SPAWN_TEST_FILES.filter((file) => file.startsWith('scripts/')),
+    ).toEqual(SCRIPTS_SPAWN_TEST_FILES);
   });
 });

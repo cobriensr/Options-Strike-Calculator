@@ -6,14 +6,22 @@ import { VitePWA } from 'vite-plugin-pwa';
 import { visualizer } from 'rollup-plugin-visualizer';
 import { sentryVitePlugin } from '@sentry/vite-plugin';
 import { vercelToolbar } from '@vercel/toolbar/plugins/vite';
+import {
+  SCRIPTS_SPAWN_TEST_FILES,
+  SCRIPTS_TEST_INCLUDE,
+} from './vitest.scripts.config';
 
 const analyze = process.env.ANALYZE === 'true';
 
-/** Every test file vitest collects. */
+/**
+ * Every test file vitest collects. The scripts/_lib/ entry comes from
+ * vitest.scripts.config.ts, where `npm run test:scripts` runs those tests on
+ * their own; this run still collects them until the move is done.
+ */
 export const TEST_INCLUDE = [
   'src/**/*.{test,spec}.{ts,tsx}',
   'api/**/*.{test,spec}.{ts,tsx}',
-  'scripts/_lib/**/*.{test,spec}.{ts,mjs}',
+  ...SCRIPTS_TEST_INCLUDE,
 ];
 
 /**
@@ -30,42 +38,15 @@ export const TEST_INCLUDE = [
  * loads with `import()`, `require()` or `vi.importActual()` that names or
  * reaches the module, since the factory may be loading it and then it gets the
  * real module. A factory that wraps the real module does start children.
+ *
+ * The two `api/` entries are listed here. The `scripts/_lib/` ones come from
+ * vitest.scripts.config.ts (SCRIPTS_SPAWN_TEST_FILES, sorted, and every one
+ * sorts after `api/`).
  */
 export const SPAWN_TEST_FILES = [
   'api/__tests__/no-database-guard.test.ts',
   'api/__tests__/vercel-ignore-command.test.ts',
-  'scripts/_lib/backfill-cli.test.mjs',
-  'scripts/_lib/backfill-sidecar-startup.test.mjs',
-  'scripts/_lib/backup-dir-from-git.test.mjs',
-  'scripts/_lib/build-output.test.mjs',
-  'scripts/_lib/candles-backfill.test.mjs',
-  'scripts/_lib/coverage-floor.test.mjs',
-  'scripts/_lib/deps-sync-entry.test.mjs',
-  'scripts/_lib/deps-sync-global-setup.test.mjs',
-  'scripts/_lib/deps-sync.test.mjs',
-  'scripts/_lib/flow-data-backfill.test.mjs',
-  'scripts/_lib/format-staged.test.mjs',
-  'scripts/_lib/gate-changes.git.test.mjs',
-  'scripts/_lib/gate-lock.test.mjs',
-  'scripts/_lib/gate-runner.test.mjs',
-  'scripts/_lib/git-run.test.mjs',
-  'scripts/_lib/greek-nope-backfill.cli.test.mjs',
-  'scripts/_lib/net-prem-ticks-backfill.test.mjs',
-  'scripts/_lib/nightly-push-window.test.mjs',
-  'scripts/_lib/prune-worktrees.ledger.test.mjs',
-  'scripts/_lib/prune-worktrees.races.test.mjs',
-  'scripts/_lib/prune-worktrees.test.mjs',
-  'scripts/_lib/review-gate.cli.test.mjs',
-  'scripts/_lib/review-gate.plan.cli.test.mjs',
-  'scripts/_lib/review-gate.test.mjs',
-  'scripts/_lib/review-summary.test.mjs',
-  'scripts/_lib/scratch-git.test.mjs',
-  'scripts/_lib/session-status.cli.test.mjs',
-  'scripts/_lib/spawn-timeout.test.mjs',
-  'scripts/_lib/spec-review-check.cli.test.mjs',
-  'scripts/_lib/sync-deps.test.mjs',
-  'scripts/_lib/vercel-build-file-set.test.mjs',
-  'scripts/_lib/watch-deploy.cli.test.mjs',
+  ...SCRIPTS_SPAWN_TEST_FILES,
 ];
 
 export default defineConfig({

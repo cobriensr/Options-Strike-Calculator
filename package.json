@@ -20,6 +20,8 @@
     "test:run": "vitest run",
     "pretest:coverage": "node scripts/check-deps-sync.mjs",
     "test:coverage": "vitest run --coverage --coverage.reportOnFailure --coverage.reportsDirectory=coverage-manual",
+    "pretest:scripts": "node scripts/check-deps-sync.mjs",
+    "test:scripts": "vitest run --config vitest.scripts.config.ts",
     "test:e2e": "npx playwright test",
     "test:e2e:ui": "npx playwright test --ui",
     "type-check": "tsc --noEmit --incremental --tsBuildInfoFile .cache/tsc/src.tsbuildinfo && tsc --noEmit -p tsconfig.api.json --incremental --tsBuildInfoFile .cache/tsc/api.tsbuildinfo && npm run type-check:scripts",

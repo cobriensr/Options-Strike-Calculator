@@ -139,6 +139,7 @@ describe('classifyPath', () => {
     ['package-lock.json', 'global'],
     ['vite.config.ts', 'global'],
     ['vitest.shard.config.ts', 'global'],
+    ['vitest.scripts.config.ts', 'global'],
     ['eslint.config.ts', 'global'],
     ['tsconfig.api.json', 'global'],
     ['e2e/tsconfig.json', 'global'],

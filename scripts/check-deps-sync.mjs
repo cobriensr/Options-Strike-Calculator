@@ -39,13 +39,18 @@ import { fileURLToPath } from 'node:url';
 import { checkDepsSync } from './_lib/deps-sync.mjs';
 
 /**
- * The npm scripts under which this stays silent about the warning: the three
+ * The npm scripts under which this stays silent about the warning: the four
  * `pretest*` scripts, each followed by a Vitest run whose globalSetup prints
  * it. Every other start prints it from here, so a new pre-script is covered
  * without a change: `prelint` (no Vitest run follows), `prereview` (the gate's
  * own Vitest keeps quiet), and a hand run with no npm event.
  */
-const VITEST_FOLLOWS = new Set(['pretest', 'pretest:run', 'pretest:coverage']);
+const VITEST_FOLLOWS = new Set([
+  'pretest',
+  'pretest:run',
+  'pretest:coverage',
+  'pretest:scripts',
+]);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { level, lines } = checkDepsSync(root);

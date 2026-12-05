@@ -95,6 +95,7 @@ export const AREA_PATTERNS = Object.freeze({
     'package-lock.json',
     'vite.config.ts',
     'vitest.shard.config.ts',
+    'vitest.scripts.config.ts',
     '**/tsconfig*.json',
     'eslint.config.ts',
     '.prettierrc*',
