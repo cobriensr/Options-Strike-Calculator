@@ -1,13 +1,12 @@
 {
-  "generated_at": "2026-12-04T18:47:39+00:00",
+  "generated_at": "2026-12-05T03:33:54+00:00",
   "dataset": {
     "total_days": 150,
     "labeled_days": 22,
     "date_range": [
       "2026-02-11",
       "2026-12-03"
-    ],
-    "overall_accuracy": 0.955
+    ]
   },
   "health": {
     "status": "WARN",
@@ -26,7 +25,6 @@
     "eda",
     "clustering",
     "plots",
-    "backtest",
     "pin_analysis",
     "flow_eda",
     "nope_eda",
@@ -39,40 +37,6 @@
     "eod_flow_singles_only"
   ],
   "eda": {
-    "structure_accuracy": {
-      "PUT CREDIT SPREAD": {
-        "correct": 6,
-        "total": 6,
-        "rate": 1.0
-      },
-      "CALL CREDIT SPREAD": {
-        "correct": 12,
-        "total": 12,
-        "rate": 1.0
-      },
-      "IRON CONDOR": {
-        "correct": 3,
-        "total": 4,
-        "rate": 0.75
-      }
-    },
-    "confidence_calibration": {
-      "HIGH": {
-        "correct": 10,
-        "total": 10,
-        "rate": 1.0
-      },
-      "MODERATE": {
-        "correct": 10,
-        "total": 11,
-        "rate": 0.909
-      },
-      "LOW": {
-        "correct": 1,
-        "total": 1,
-        "rate": 1.0
-      }
-    },
     "flow_reliability": {
       "Market Tide": {
         "correct": 11,
@@ -110,63 +74,6 @@
         "rate": 0.5
       }
     },
-    "majority_baseline": {
-      "structure": "CALL CREDIT SPREAD",
-      "rate": 0.545
-    },
-    "top_correctness_predictors": [
-      {
-        "feature": "prev_day_range_pts",
-        "r": -0.653,
-        "p": 0.001
-      },
-      {
-        "feature": "cluster_mult",
-        "r": -0.513,
-        "p": 0.015
-      },
-      {
-        "feature": "vix_term_slope",
-        "r": 0.506,
-        "p": 0.027
-      },
-      {
-        "feature": "vix1d_vix_ratio",
-        "r": -0.474,
-        "p": 0.04
-      },
-      {
-        "feature": "gex_oi_slope",
-        "r": -0.468,
-        "p": 0.028,
-        "timing": "end of day (research)"
-      },
-      {
-        "feature": "put_spread_ceiling",
-        "r": 0.457,
-        "p": 0.032
-      },
-      {
-        "feature": "rv_iv_ratio_10ct",
-        "r": -0.452,
-        "p": 0.035
-      },
-      {
-        "feature": "prev_day_realized_vol_5d",
-        "r": -0.421,
-        "p": 0.051
-      },
-      {
-        "feature": "ic_ceiling",
-        "r": 0.378,
-        "p": 0.082
-      },
-      {
-        "feature": "call_spread_ceiling",
-        "r": 0.378,
-        "p": 0.082
-      }
-    ],
     "top_range_predictors": [
       {
         "feature": "gex_oi_t2",
@@ -246,10 +153,6 @@
       "settlement_direction": {
         "chi2": 0.0,
         "p": 1.0
-      },
-      "recommended_structure": {
-        "chi2": 0.15,
-        "p": 0.9265
       }
     },
     "n_samples": 150,
@@ -258,11 +161,6 @@
   },
   "plots": {
     "files": [
-      {
-        "name": "backtest_equity",
-        "generated": true,
-        "file_size_kb": 179.0
-      },
       {
         "name": "bonus_burst_lf_2026-05-15",
         "generated": true,
@@ -291,12 +189,7 @@
       {
         "name": "cone_consumption",
         "generated": true,
-        "file_size_kb": 78.8
-      },
-      {
-        "name": "confidence_over_time",
-        "generated": true,
-        "file_size_kb": 74.6
+        "file_size_kb": 48.1
       },
       {
         "name": "correlations",
@@ -311,22 +204,12 @@
       {
         "name": "dark_pool_vs_range",
         "generated": true,
-        "file_size_kb": 140.8
+        "file_size_kb": 108.2
       },
       {
         "name": "day_of_week",
         "generated": true,
         "file_size_kb": 66.6
-      },
-      {
-        "name": "failure_heatmap",
-        "generated": true,
-        "file_size_kb": 53.9
-      },
-      {
-        "name": "feature_importance_comparison",
-        "generated": true,
-        "file_size_kb": 114.7
       },
       {
         "name": "fire-count-ticker-confound-2026-06-08",
@@ -371,7 +254,7 @@
       {
         "name": "gex_vs_range",
         "generated": true,
-        "file_size_kb": 94.9
+        "file_size_kb": 109.0
       },
       {
         "name": "h1_etf_alignment_lf_2026-05-15",
@@ -529,14 +412,9 @@
         "file_size_kb": 66.0
       },
       {
-        "name": "pnl_distribution",
-        "generated": true,
-        "file_size_kb": 71.6
-      },
-      {
         "name": "prev_day_transition",
         "generated": true,
-        "file_size_kb": 156.6
+        "file_size_kb": 183.2
       },
       {
         "name": "range_by_regime",
@@ -544,24 +422,9 @@
         "file_size_kb": 133.7
       },
       {
-        "name": "rolling_accuracy",
-        "generated": true,
-        "file_size_kb": 47.8
-      },
-      {
         "name": "stationarity",
         "generated": true,
         "file_size_kb": 705.7
-      },
-      {
-        "name": "structure_by_vix",
-        "generated": true,
-        "file_size_kb": 51.0
-      },
-      {
-        "name": "structure_confidence",
-        "generated": true,
-        "file_size_kb": 67.9
       },
       {
         "name": "takeit_phase1_class_balance",
@@ -621,7 +484,7 @@
       {
         "name": "timeline",
         "generated": true,
-        "file_size_kb": 260.4
+        "file_size_kb": 252.6
       },
       {
         "name": "tod_fire_position_heatmap_2026-06-08",
@@ -674,33 +537,7 @@
         "file_size_kb": 97.0
       }
     ],
-    "count": 83
-  },
-  "backtest": {
-    "strategies": {
-      "Claude Analysis": {
-        "total_pnl": "5400",
-        "profit_factor": 1.75,
-        "win_rate": 0.9285714285714286,
-        "max_drawdown": "-3600",
-        "num_trades": 42
-      },
-      "Majority Class (CCS)": {
-        "total_pnl": "4800",
-        "profit_factor": 1.4444444444444444,
-        "win_rate": 0.9285714285714286,
-        "max_drawdown": "-3600",
-        "num_trades": 42
-      },
-      "Equal Size": {
-        "total_pnl": "2400",
-        "profit_factor": 1.4444444444444444,
-        "win_rate": 0.9285714285714286,
-        "max_drawdown": "-1800",
-        "num_trades": 42
-      }
-    },
-    "n_labeled_days": 42
+    "count": 75
   },
   "pin_analysis": {
     "pin_accuracy_by_method": {
