@@ -736,8 +736,10 @@ describe('vitest.scripts.config.ts', () => {
     const inMain = filesOf(main);
     expect(inSpawn).toEqual([...SCRIPTS_SPAWN_TEST_FILES]);
     expect(inSpawn.filter((file) => inMain.includes(file))).toEqual([]);
+    // From the scripts config's own glob, not the app config's TEST_INCLUDE,
+    // which stops holding scripts/ files once the app run drops them.
     expect([...inSpawn, ...inMain].sort(byName)).toEqual(
-      everyTestFile.filter((file) => file.startsWith('scripts/')),
+      filesOf({ include: SCRIPTS_TEST_INCLUDE }),
     );
   });
 
