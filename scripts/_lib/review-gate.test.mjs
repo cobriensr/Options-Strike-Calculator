@@ -3,26 +3,46 @@
 /**
  * Tests for the commit gate: scripts/_lib/review-gate.mjs, its CLI
  * scripts/review-gate.mjs, and .githooks/pre-commit. decideCommit and
- * wantsFull get table tests, clearCaches gets unit tests (rmSync wrapped, see
+ * planFlags get table tests, clearCaches gets unit tests (rmSync wrapped, see
  * the vi.mock below), and package.json's cache paths are checked against
- * CACHE_DIR. Everything else runs real git against throwaway repos under the
- * OS temp dir, with the repo's real hook wired in through an absolute
- * core.hooksPath, so a commit here goes through the same sh -> node -> git
- * path a Claude commit does. Spec:
- * docs/superpowers/specs/commit-gate-2026-10-28.md.
+ * CACHE_DIR. The plan record, `seal` and `readMarker` run in-process against
+ * throwaway repos (the test moves into each). Everything else runs real git
+ * against throwaway repos under the OS temp dir, with the repo's real hook
+ * wired in through an absolute core.hooksPath, so a commit here goes through
+ * the same sh -> node -> git path a Claude commit does. Spec:
+ * docs/superpowers/specs/commit-gate-2026-10-28.md and
+ * docs/superpowers/specs/2026-12-04-gate-tiers-design.md.
  *
  * The suite is split in two so vitest runs the halves on separate workers.
- * This file has decideCommit, wantsFull, clearCaches, the cache paths, the
- * hook's main cases and the hook's file mode; review-gate.cli.test.mjs has the
- * hook's partial-commit and rename cases, linked worktrees and the CLI. Shared
- * helpers are in review-gate.fixtures.mjs.
+ * This file has decideCommit, planFlags, clearCaches, the cache paths, the
+ * plan record and the seal, the hook's main cases and the hook's file mode;
+ * review-gate.cli.test.mjs has the hook's partial-commit and rename cases,
+ * linked worktrees and the CLI. Shared helpers are in
+ * review-gate.fixtures.mjs.
  */
 
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import { buildPlan } from './gate-plan.mjs';
+import { LOCAL_ENV_VARS } from './git-run.mjs';
 import {
   CHECK_FAILED,
+  FULL_PLAN,
   NO_MARKER,
   ROOT,
   claudeCommit,
@@ -30,17 +50,27 @@ import {
   headSubject,
   initRepo,
   markerFile,
+  planFile,
   review,
   run,
   write,
 } from './review-gate.fixtures.mjs';
 import {
   CACHE_DIR,
+  PLAN_FILE,
   clearCaches,
   decideCommit,
-  wantsFull,
+  planFlags,
+  readMarker,
+  readPlanRecord,
+  seal,
+  writePlanRecord,
 } from './review-gate.mjs';
-import { makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
+import {
+  adminDir,
+  makeTempDir,
+  setupScratchGit,
+} from './scratch-git.fixtures.mjs';
 
 // Wraps the real rmSync, so every other test here deletes for real. The
 // clearCaches tests queue one call (mockImplementationOnce) to see what it
@@ -52,6 +82,12 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 
 setupScratchGit();
+
+// `changedPaths` and `seal` run git with process.env: a git hook's GIT_DIR and
+// GIT_INDEX_FILE would aim them at the real repository.
+beforeAll(() => {
+  for (const name of LOCAL_ENV_VARS) vi.stubEnv(name, undefined);
+});
 
 describe('decideCommit', () => {
   it.each([
@@ -112,34 +148,62 @@ describe('decideCommit', () => {
   });
 });
 
-describe('wantsFull', () => {
+describe('planFlags', () => {
+  // `full` is what a person asked for, and `ci` is what a CI runner is: the
+  // plan names a different reason for each, so they are told apart.
   it.each([
-    ['no arguments and no CI', [], {}, false],
-    ['--full', ['--full'], {}, true],
-    ['--full among other arguments', ['--other', '--full'], {}, true],
-    ['CI=true', [], { CI: 'true' }, true],
-    ['CI=true and --full', ['--full'], { CI: 'true' }, true],
-    ['CI=false', [], { CI: 'false' }, false],
-    ['CI=1, which is not "true"', [], { CI: '1' }, false],
-    ['CI set to undefined', [], { CI: undefined }, false],
-    ['an argument that only starts with --full', ['--fullest'], {}, false],
+    ['no arguments and no CI', [], {}, { full: false, ci: false }],
+    ['--full', ['--full'], {}, { full: true, ci: false }],
+    [
+      '--full among other arguments',
+      ['--other', '--full'],
+      {},
+      { full: true, ci: false },
+    ],
+    ['CI=true', [], { CI: 'true' }, { full: false, ci: true }],
+    [
+      'CI=true and --full',
+      ['--full'],
+      { CI: 'true' },
+      { full: true, ci: true },
+    ],
+    ['CI=false', [], { CI: 'false' }, { full: false, ci: false }],
+    ['CI=1, which is not "true"', [], { CI: '1' }, { full: false, ci: false }],
+    ['CI set to undefined', [], { CI: undefined }, { full: false, ci: false }],
+    [
+      'an argument that only starts with --full',
+      ['--fullest'],
+      {},
+      { full: false, ci: false },
+    ],
     // `npm run review --full`, without the `--`, is not passed on as an
     // argument: npm reads it as its own config and sets this variable.
     [
       'npm_config_full=true, as `npm run review --full` sets it',
       [],
       { npm_config_full: 'true' },
-      true,
+      { full: true, ci: false },
     ],
     [
       'npm_config_full empty, as `--full=false` sets it',
       [],
       { npm_config_full: '' },
-      false,
+      { full: false, ci: false },
     ],
-    ['npm_config_full=false', [], { npm_config_full: 'false' }, false],
+    [
+      'npm_config_full=false',
+      [],
+      { npm_config_full: 'false' },
+      { full: false, ci: false },
+    ],
+    [
+      'npm_config_full=true and CI=true',
+      [],
+      { npm_config_full: 'true', CI: 'true' },
+      { full: true, ci: true },
+    ],
   ])('is decided as %s', (_label, args, env, expected) => {
-    expect(wantsFull({ args, env })).toBe(expected);
+    expect(planFlags({ args, env })).toEqual(expected);
   });
 });
 
@@ -231,6 +295,332 @@ describe("package.json's cache paths", () => {
       ).toEqual([]);
     },
   );
+});
+
+describe('the plan record, seal and readMarker', () => {
+  // These call the library in this process, so each test moves into its own
+  // repo (changedPaths and the git dir are the current directory's) and sets
+  // the event `npm run review` gives the chain's `seal`.
+  const eventBefore = process.env.npm_lifecycle_event;
+  let repo = '';
+
+  beforeEach(() => {
+    repo = initRepo(makeTempDir('review-gate-plan-'));
+    git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    process.chdir(repo);
+    vi.stubEnv('npm_lifecycle_event', 'review');
+  });
+
+  afterEach(() => {
+    process.chdir(ROOT);
+    vi.stubEnv('npm_lifecycle_event', eventBefore);
+  });
+
+  /** Record the plan `run` would make for these changed paths; return it. */
+  function recordFor(paths, { full = false } = {}) {
+    const plan = buildPlan({ paths, full, ci: false });
+    writePlanRecord({ plan });
+    return plan;
+  }
+
+  function leftoverTempIndexes() {
+    return readdirSync(adminDir(repo)).filter((name) =>
+      name.startsWith('review-gate-index'),
+    );
+  }
+
+  /** A marker body for the commit the repo is at, with `plan` unless undefined. */
+  function markerBody(plan) {
+    review(repo);
+    const { tree, head } = JSON.parse(readFileSync(markerFile(repo), 'utf8'));
+    return JSON.stringify({
+      tree,
+      head,
+      sealedAt: '2026-12-04T00:00:00.000Z',
+      ...(plan === undefined ? {} : { plan }),
+    });
+  }
+
+  describe('writePlanRecord and readPlanRecord', () => {
+    const plan = buildPlan({
+      paths: ['scripts/a.mjs', 'docs/d.md'],
+      full: false,
+      ci: false,
+    });
+
+    it('keep the plan in this worktree git dir, and read back what was written', () => {
+      writePlanRecord({ plan });
+
+      expect(existsSync(path.join(adminDir(repo), PLAN_FILE))).toBe(true);
+      expect(readPlanRecord()).toEqual({ plan });
+    });
+
+    it('read null when no run has recorded a plan', () => {
+      expect(readPlanRecord()).toBeNull();
+    });
+
+    it('write over an earlier plan', () => {
+      writePlanRecord({ plan: FULL_PLAN });
+      writePlanRecord({ plan });
+
+      expect(readPlanRecord()).toEqual({ plan });
+    });
+
+    it.each([
+      ['not JSON', '{not json', 'not valid JSON'],
+      ['an empty object', '{}', 'expected { plan'],
+      ['an array', '[]', 'expected { plan'],
+      ['null', 'null', 'expected { plan'],
+      ['a plan that is a string', '{"plan":"full"}', 'expected { plan'],
+      [
+        'a full flag that is not a boolean',
+        JSON.stringify({ plan: { ...plan, full: 'yes' } }),
+        'expected { plan',
+      ],
+      [
+        'an area that does not exist',
+        JSON.stringify({ plan: { ...plan, areas: ['nonsense'] } }),
+        'expected { plan',
+      ],
+      [
+        'areas that are not a list',
+        JSON.stringify({ plan: { ...plan, areas: 'scripts' } }),
+        'expected { plan',
+      ],
+      [
+        'paths that are not strings',
+        JSON.stringify({ plan: { ...plan, paths: [1] } }),
+        'expected { plan',
+      ],
+      [
+        'extra tests that are missing',
+        JSON.stringify({ plan: { ...plan, extraTests: undefined } }),
+        'expected { plan',
+      ],
+      [
+        'a reason that is not a string',
+        JSON.stringify({ plan: { ...plan, reason: 7 } }),
+        'expected { plan',
+      ],
+    ])(
+      'throw on a corrupt record (%s): fails closed',
+      (_label, body, detail) => {
+        writeFileSync(planFile(repo), body);
+
+        expect(() => readPlanRecord()).toThrow('corrupt plan record');
+        expect(() => readPlanRecord()).toThrow(detail);
+      },
+    );
+  });
+
+  describe('seal', () => {
+    it('refuses without a plan on record, and writes no marker', () => {
+      expect(() => seal()).toThrow(
+        new Error('no plan on record for this run; run npm run review'),
+      );
+
+      expect(existsSync(markerFile(repo))).toBe(false);
+    });
+
+    it('records the plan in the marker: the full flag and the sealed areas only', () => {
+      write(repo, 'scripts/a.mjs', 'a\n');
+      write(repo, 'docs/d.md', 'd\n');
+      write(repo, 'ml/m.py', 'm\n');
+      recordFor(['docs/d.md', 'ml/m.py', 'scripts/a.mjs']);
+
+      seal();
+
+      // Docs and python are not checked by any plan, so no marker claims them.
+      const expected = { full: false, areas: ['scripts'] };
+      expect(readMarker().plan).toEqual(expected);
+      expect(JSON.parse(readFileSync(markerFile(repo), 'utf8')).plan).toEqual(
+        expected,
+      );
+    });
+
+    it('records a full plan as full, whatever its paths', () => {
+      write(repo, 'scripts/a.mjs', 'a\n');
+      recordFor(['scripts/a.mjs'], { full: true });
+
+      seal();
+
+      expect(readMarker().plan).toEqual({ full: true, areas: ['scripts'] });
+    });
+
+    it('refuses a file that joined the changed set during the run, naming it and writing no marker', () => {
+      write(repo, 'scripts/a.mjs', 'a\n');
+      recordFor(['scripts/a.mjs']);
+      write(repo, 'scripts/new.mjs', 'created by another session\n');
+
+      expect(() => seal()).toThrow(
+        new Error(
+          'files changed during the run: scripts/new.mjs; run npm run review again',
+        ),
+      );
+
+      expect(existsSync(markerFile(repo))).toBe(false);
+      expect(leftoverTempIndexes()).toEqual([]);
+    });
+
+    it('names only the new files that are in one of the plan areas', () => {
+      write(repo, 'scripts/a.mjs', 'a\n');
+      recordFor(['scripts/a.mjs']);
+      write(repo, 'scripts/new.mjs', 'in the scripts area\n');
+      write(repo, 'scripts/_lib/new.mjs', 'in the scripts area\n');
+      write(repo, 'docs/d.md', 'docs need no check\n');
+      write(repo, 'src/new.ts', 'an area the plan does not cover\n');
+      write(repo, 'LICENSE', 'no area at all\n');
+
+      expect(() => seal()).toThrow(
+        new Error(
+          'files changed during the run: scripts/_lib/new.mjs, scripts/new.mjs; run npm run review again',
+        ),
+      );
+    });
+
+    it('counts a new file that another session committed (still unpushed), not only an untracked one', () => {
+      write(repo, 'scripts/a.mjs', 'a\n');
+      recordFor(['scripts/a.mjs']);
+      write(repo, 'scripts/new.mjs', 'created\n');
+      git(repo, 'add', '--', 'scripts/new.mjs');
+      git(
+        repo,
+        'commit',
+        '-q',
+        '-m',
+        'another session commits scripts/new.mjs',
+      );
+
+      expect(() => seal()).toThrow(
+        'files changed during the run: scripts/new.mjs;',
+      );
+    });
+
+    it.each([
+      ['a docs file', 'docs/x.md'],
+      ['a python file', 'ml/x.py'],
+      [
+        'a file in an area the plan does not cover (the hook checks it when staged)',
+        'src/new.ts',
+      ],
+      ['a file in no area (the hook wants a full plan for it)', 'LICENSE'],
+    ])(
+      'seals when %s joined the changed set during the run',
+      (_label, file) => {
+        write(repo, 'scripts/a.mjs', 'a\n');
+        recordFor(['scripts/a.mjs']);
+        write(repo, file, 'created by another session\n');
+
+        seal();
+
+        expect(readMarker().plan).toEqual({ full: false, areas: ['scripts'] });
+      },
+    );
+
+    it('seals a full plan even when a file joined its area during the run', () => {
+      write(repo, 'scripts/a.mjs', 'a\n');
+      recordFor(['scripts/a.mjs'], { full: true });
+      write(repo, 'scripts/new.mjs', 'created by another session\n');
+
+      seal();
+
+      expect(readMarker().plan.full).toBe(true);
+    });
+
+    it('seals a later edit to a path the plan already had, with its new content', () => {
+      write(repo, 'scripts/a.mjs', 'as planned\n');
+      recordFor(['scripts/a.mjs']);
+      write(repo, 'scripts/a.mjs', 'edited after the plan\n');
+
+      const marker = seal();
+
+      expect(git(repo, 'show', `${marker.tree}:scripts/a.mjs`)).toBe(
+        'edited after the plan',
+      );
+    });
+
+    it('seals when a planned path dropped out of the changed set', () => {
+      write(repo, 'scripts/a.mjs', 'a\n');
+      recordFor(['scripts/a.mjs']);
+      rmSync(path.join(repo, 'scripts', 'a.mjs'));
+
+      seal();
+
+      expect(readMarker().plan).toEqual({ full: false, areas: ['scripts'] });
+    });
+
+    it('refuses, saying so, when git cannot list the changed paths to check a non-full plan', () => {
+      write(repo, 'scripts/a.mjs', 'a\n');
+      recordFor(['scripts/a.mjs']);
+      git(repo, 'update-ref', '-d', 'refs/remotes/origin/main');
+
+      expect(() => seal()).toThrow(
+        new Error(
+          'could not list the changed paths to check the plan; run npm run review again',
+        ),
+      );
+
+      expect(existsSync(markerFile(repo))).toBe(false);
+    });
+
+    it('does not list the changed paths for a full plan, so a failed listing does not stop it', () => {
+      recordFor(null, { full: true });
+      git(repo, 'update-ref', '-d', 'refs/remotes/origin/main');
+
+      seal();
+
+      expect(readMarker().plan).toEqual({ full: true, areas: [] });
+    });
+  });
+
+  describe('readMarker and the plan', () => {
+    it('reads the plan a marker holds', () => {
+      writeFileSync(
+        markerFile(repo),
+        markerBody({ full: false, areas: ['scripts', 'guarded'] }),
+      );
+
+      expect(readMarker().plan).toEqual({
+        full: false,
+        areas: ['scripts', 'guarded'],
+      });
+    });
+
+    it('keeps only full and areas of the plan', () => {
+      writeFileSync(
+        markerFile(repo),
+        markerBody({ full: false, areas: ['scripts'], extra: 'dropped' }),
+      );
+
+      expect(readMarker().plan).toStrictEqual({
+        full: false,
+        areas: ['scripts'],
+      });
+    });
+
+    it('reads an old three-field marker as a full plan', () => {
+      writeFileSync(markerFile(repo), markerBody(undefined));
+
+      expect(readMarker().plan).toEqual({ full: true, areas: [] });
+    });
+
+    it.each([
+      ['a full flag that is not a boolean', { full: 'yes', areas: [] }],
+      ['a missing full flag', { areas: [] }],
+      ['areas that are missing', { full: true }],
+      ['areas that are not a list', { full: true, areas: 'scripts' }],
+      ['an area that does not exist', { full: false, areas: ['nonsense'] }],
+      ['an area that is not a string', { full: false, areas: [3] }],
+      ['a plan that is null', null],
+      ['a plan that is a list', []],
+      ['a plan that is a string', 'full'],
+    ])('throws on a corrupt marker: %s', (_label, plan) => {
+      writeFileSync(markerFile(repo), markerBody(plan));
+
+      expect(() => readMarker()).toThrow('corrupt review marker');
+      expect(() => readMarker()).toThrow('plan: { full: boolean, areas');
+    });
+  });
 });
 
 describe('pre-commit hook', () => {
@@ -384,6 +774,16 @@ describe('pre-commit hook', () => {
         sealedAt: '2026-10-28T00:00:00.000Z',
       }),
       'expected { tree, head, sealedAt }',
+    ],
+    [
+      'a plan that is not { full, areas }',
+      JSON.stringify({
+        tree: 'a'.repeat(40),
+        head: 'a'.repeat(40),
+        sealedAt: '2026-12-04T00:00:00.000Z',
+        plan: { full: 'yes' },
+      }),
+      'plan: { full: boolean, areas',
     ],
   ])(
     'blocks on a corrupt marker (%s): fails closed',

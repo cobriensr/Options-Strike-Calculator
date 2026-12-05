@@ -2,35 +2,51 @@
 /**
  * Commit gate CLI. Logic lives in scripts/_lib/review-gate.mjs.
  *
- *   run    `npm run review` is this: take the machine-wide gate lock (waiting
- *          its turn behind any other gate on this machine), then run the
- *          `review:steps` script, which is the chain below, and give the lock
- *          back. Exits with the chain's code. `--full` (`npm run review --
- *          --full`), `npm run review --full` (npm hands that on as
- *          `npm_config_full=true`, not as an argument), or `CI=true` in the
- *          environment, first deletes the `.cache/` folder the chain's tsc,
- *          ESLint and Prettier steps reuse, so nothing is trusted from an
- *          earlier gate. It does so once it has the lock, not while the gate
- *          ahead may still be using the caches.
+ *   run    `npm run review` is this: plan the checks from the files that
+ *          changed (gate-plan.mjs), take the machine-wide gate lock (waiting
+ *          its turn behind any other gate on this machine), plan again now
+ *          that the lock is held, run the plan's chain, and give the lock
+ *          back. Exits with the chain's code. A full plan's chain is the
+ *          `review:steps` script, which is the chain below. A plan with
+ *          nothing to check needs no lock: it seals at once.
+ *          `--full` (`npm run review -- --full`), `npm run review --full`
+ *          (npm hands that on as `npm_config_full=true`, not as an
+ *          argument), or `CI=true` in the environment makes the plan full.
+ *          A plan that `shouldClearCaches` first deletes the `.cache/` folder
+ *          the chain's tsc, ESLint and Prettier steps reuse, so nothing is
+ *          trusted from an earlier gate. It does so once it has the lock, not
+ *          while the gate ahead may still be using the caches. Every chain
+ *          starts without the last run's `coverage/` folder, and `seal` reads
+ *          the plan from a record `run` writes just before the chain.
  *   clear  `review:steps` runs it first: drop this worktree's marker, so a
  *          failed run leaves none.
  *   seal   `review:steps` runs it last: record the working tree the review
- *          passed on. Refused outside `npm run review`.
+ *          passed on, and the plan it ran. Refused outside `npm run review`.
  *   check  .githooks/pre-commit runs it for Claude Code commits: exit 1 when
  *          there is no marker or a staged path differs from the sealed tree.
  *
  * Exit codes: 0 ok, 1 blocked or failed (check fails closed on any error; run
  * never runs the chain without the lock), 2 usage or a missing `review:steps`.
- * Specs: docs/superpowers/specs/commit-gate-2026-10-28.md and
- * docs/superpowers/specs/gate-lock-2026-11-21.md.
+ * Specs: docs/superpowers/specs/commit-gate-2026-10-28.md,
+ * docs/superpowers/specs/gate-lock-2026-11-21.md and
+ * docs/superpowers/specs/2026-12-04-gate-tiers-design.md.
  *
  * Node builtins and this repo's own scripts/_lib modules only: the hook runs
  * this file in worktrees that have no node_modules.
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
+import { changedPaths } from './_lib/gate-changes.mjs';
 import { acquireGateLock, gatePipeName } from './_lib/gate-lock.mjs';
-import { runGate } from './_lib/gate-runner.mjs';
+import {
+  NOTHING_TO_CHECK,
+  buildPlan,
+  chainFor,
+  formatPlanLine,
+  isNothingToCheck,
+  shouldClearCaches,
+} from './_lib/gate-plan.mjs';
+import { releaseLock, runGate } from './_lib/gate-runner.mjs';
 import { git } from './_lib/git-run.mjs';
 import {
   clear,
@@ -38,10 +54,11 @@ import {
   decideCommit,
   driftedPaths,
   markerPath,
+  planFlags,
   readMarker,
   seal,
   stagedPaths,
-  wantsFull,
+  writePlanRecord,
 } from './_lib/review-gate.mjs';
 
 const USAGE =
@@ -54,13 +71,15 @@ const FLAGS = new Map([['run', ['--full']]]);
 class UsageError extends Error {}
 
 /**
- * The `review:steps` script: from the package.json npm names in
+ * The package.json `scripts`, from the package.json npm names in
  * `npm_package_json` (it is set when npm runs `review`), else from the one in
- * the working directory.
+ * the working directory. They hold the `review:steps` script, which is a full
+ * plan's chain and where the other plans' chains copy their ESLint and
+ * Prettier steps from.
  *
- * @returns {string}
+ * @returns {Record<string, string>}
  */
-function readStepsCmd() {
+function readScripts() {
   const file =
     process.env.npm_package_json || path.join(process.cwd(), 'package.json');
   let text;
@@ -77,43 +96,120 @@ function readStepsCmd() {
       cause: err,
     });
   }
-  const steps = data?.scripts?.['review:steps'];
+  const scripts = data?.scripts;
+  const steps = scripts?.['review:steps'];
   if (typeof steps !== 'string' || steps.trim() === '') {
     throw new UsageError(`no "review:steps" script in ${file}`);
   }
-  return steps;
+  return scripts;
 }
 
 /**
- * Take the gate lock, run the chain under it, and return its exit code. Any
- * failure before the chain starts, the lock's own (the 120 min wait cap among
- * them) included, throws, so the chain never runs without the lock.
+ * The line `seal` prints, and `run` for a plan that seals at once.
  *
- * A full run (`wantsFull`) deletes the caches once it holds the lock, since a
- * gate ahead of it may be using them. If that delete fails, the run throws
- * and the process exits at once, which frees the lock (the OS ties it to the
- * process).
+ * @param {{ tree: string, head: string }} marker
+ * @returns {string}
+ */
+function sealedLine({ tree, head }) {
+  return `review-gate: sealed tree ${tree} (HEAD ${head})`;
+}
+
+/**
+ * The plan for the changes as they are now, and the line that says so. A plan
+ * with a reason (`--full`, CI, a git failure) names it in the line in place of
+ * the count and the merge-base, which `formatPlanLine` leaves out for it.
+ *
+ * @param {string[]} flags The arguments after `run`.
+ */
+function currentPlan(flags) {
+  const changes = changedPaths();
+  const plan = buildPlan({
+    paths: changes?.paths ?? null,
+    ...planFlags({ args: flags, env: process.env }),
+  });
+  return {
+    plan,
+    line: formatPlanLine(plan, { mergeBase: changes?.mergeBase ?? null }),
+  };
+}
+
+/**
+ * Seal a plan whose only stage is the seal, with no chain: say so, drop the
+ * older marker (`review:steps` begins by doing that, so a failed run leaves
+ * none), record the plan and seal.
+ *
+ * @param {{ plan: import('./_lib/gate-plan.mjs').Plan, line: string }} planned
+ * @returns {number}
+ */
+function sealWithoutChain({ plan, line }) {
+  console.log(line);
+  console.log(NOTHING_TO_CHECK);
+  clear();
+  writePlanRecord({ plan });
+  console.log(sealedLine(seal()));
+  return 0;
+}
+
+/**
+ * Plan the checks, take the gate lock for the ones that need a chain, run the
+ * chain under it, and return its exit code. Any failure before the chain
+ * starts, the lock's own (the 120 min wait cap among them) included, throws,
+ * so the chain never runs without the lock.
+ *
+ * 1. The plan is made first, with no lock: a plan with nothing to check seals
+ *    at once and never waits behind another gate.
+ * 2. Otherwise the lock is taken, and the plan is made again, since a wait of
+ *    up to 120 min can leave the first one stale. If the changes now leave
+ *    nothing to check, the run seals and gives the lock back.
+ * 3. Under the lock, the chain is built (a bad `review:steps` fails before
+ *    anything is deleted), the caches go when the plan says so (a gate ahead
+ *    may have been using them until now), `coverage/` goes (every chain starts
+ *    without the last run's), and the plan is recorded for `seal`.
+ *
+ * The lock rules (R6): the lock is the OS's, tied to this process, so it is
+ * freed however the process ends. Even so, it is given back as soon as the run
+ * can no longer use it: by `runGate` once the chain has been handed over, and
+ * by this function on every other way out after the lock was taken, a throw
+ * from any of the steps above and the seal of a plan with nothing to check
+ * alike. Without that, a failed run would hold the lock until its process had
+ * flushed its output and exited.
  *
  * @param {string[]} flags The arguments after `run`.
  * @returns {Promise<number>}
  */
-async function runUnderLock(flags) {
-  // Read the script first: a repo with no `review:steps` fails at once, not
+async function runPlan(flags) {
+  // Read the scripts first: a repo with no `review:steps` fails at once, not
   // after a turn in the queue.
-  const stepsCmd = readStepsCmd();
+  const scripts = readScripts();
   const commonDir = git(['rev-parse', '--git-common-dir'], process.env).trim();
   const worktree = git(['rev-parse', '--show-toplevel'], process.env).trim();
+
+  const early = currentPlan(flags);
+  if (isNothingToCheck(early.plan)) return sealWithoutChain(early);
+
   const lock = await acquireGateLock({
     pipeName: gatePipeName(commonDir, process.cwd()),
     holder: { worktree },
     onWait: ({ line }) => console.error(line),
   });
-  if (wantsFull({ args: flags, env: process.env })) clearCaches(worktree);
-  return runGate({
-    stepsCmd,
-    shell: process.env.npm_config_script_shell || true,
-    lock,
-  });
+  let handedOver = false;
+  try {
+    const { plan, line } = currentPlan(flags);
+    if (isNothingToCheck(plan)) return sealWithoutChain({ plan, line });
+    console.log(line);
+    const stepsCmd = chainFor(plan, scripts);
+    if (shouldClearCaches(plan)) clearCaches(worktree);
+    rmSync(path.join(worktree, 'coverage'), { recursive: true, force: true });
+    writePlanRecord({ plan });
+    handedOver = true;
+    return await runGate({
+      stepsCmd,
+      shell: process.env.npm_config_script_shell || true,
+      lock,
+    });
+  } finally {
+    if (!handedOver) await releaseLock(lock);
+  }
 }
 
 /** @returns {number} */
@@ -153,13 +249,12 @@ const COMMANDS = new Map([
   [
     'seal',
     () => {
-      const { tree, head } = seal();
-      console.log(`review-gate: sealed tree ${tree} (HEAD ${head})`);
+      console.log(sealedLine(seal()));
       return 0;
     },
   ],
   ['check', check],
-  ['run', runUnderLock],
+  ['run', runPlan],
 ]);
 
 /**

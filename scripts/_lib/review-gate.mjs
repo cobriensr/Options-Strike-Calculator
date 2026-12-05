@@ -7,7 +7,9 @@
  * The marker is `$(git rev-parse --git-path review-gate.json)`: per worktree
  * and inside the git dir, so it never shows in `git status`. It records the
  * tree object of the whole working tree (tracked, modified and untracked,
- * minus gitignored) as review saw it.
+ * minus gitignored) as review saw it, and the plan the review ran: whether it
+ * was full, and which areas it checked. The plan itself is handed from `run`
+ * to `seal` in a second file beside the marker, `review-gate-plan.json`.
  *
  * Every git call passes process.env on purpose (seal's add/write-tree swap
  * in only their temp GIT_INDEX_FILE). Inside the pre-commit hook, git
@@ -15,17 +17,34 @@
  * `git commit -- <paths>`) and, in a linked worktree, GIT_DIR. The check has
  * to read that index, the one being committed, not the on-disk one.
  *
- * Node builtins only: the hook runs this in worktrees with no node_modules.
- * Spec: docs/superpowers/specs/commit-gate-2026-10-28.md.
+ * Node builtins and this repo's builtin scripts/_lib modules only: the hook
+ * runs this in worktrees with no node_modules. Specs:
+ * docs/superpowers/specs/commit-gate-2026-10-28.md and
+ * docs/superpowers/specs/2026-12-04-gate-tiers-design.md.
  */
 import { copyFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { changedPaths } from './gate-changes.mjs';
+import { AREAS, SEALED_AREAS, classifyPath } from './gate-plan.mjs';
 import { git } from './git-run.mjs';
 
-/** @typedef {{ tree: string, head: string, sealedAt: string }} Marker */
+/** @typedef {import('./gate-plan.mjs').Plan} Plan */
+/** @typedef {{ full: boolean, areas: string[] }} MarkerPlan */
+/**
+ * @typedef {object} Marker
+ * @property {string} tree
+ * @property {string} head
+ * @property {string} sealedAt
+ * @property {MarkerPlan} plan What the review ran: `areas` are the plan's
+ *   areas whose checks it ran (`SEALED_AREAS`), and a marker from before
+ *   plans reads as `{ full: true, areas: [] }`.
+ */
 
 /** The marker's file name inside this worktree's git dir. */
 export const MARKER_FILE = 'review-gate.json';
+
+/** The plan record's file name inside this worktree's git dir. */
+export const PLAN_FILE = 'review-gate-plan.json';
 
 /**
  * Where `review:steps` keeps the tsc, ESLint and Prettier caches, under the
@@ -34,21 +53,21 @@ export const MARKER_FILE = 'review-gate.json';
 export const CACHE_DIR = '.cache';
 
 /**
- * Whether this `run` is a full one that trusts no cache: `--full` is among
- * its arguments, `CI` is `true` (what a CI runner sets), or `npm_config_full`
- * is `true`. The last is how `npm run review --full`, written without the
- * `--`, arrives: npm reads the flag as its own config, sets that variable
- * and passes no argument on (checked with npm 11).
+ * What a `run` was asked for, as the two inputs of `buildPlan`, kept apart
+ * because the plan names the one that made it full. `full` is a person's
+ * request: `--full` is among the arguments, or `npm_config_full` is `true`,
+ * which is how `npm run review --full`, written without the `--`, arrives (npm
+ * reads the flag as its own config, sets that variable and passes no argument
+ * on, checked with npm 11). `ci` is `CI` being `true`, what a CI runner sets.
  *
  * @param {{ args: string[], env: NodeJS.ProcessEnv }} input
- * @returns {boolean}
+ * @returns {{ full: boolean, ci: boolean }}
  */
-export function wantsFull({ args, env }) {
-  return (
-    args.includes('--full') ||
-    env.CI === 'true' ||
-    env.npm_config_full === 'true'
-  );
+export function planFlags({ args, env }) {
+  return {
+    full: args.includes('--full') || env.npm_config_full === 'true',
+    ci: env.CI === 'true',
+  };
 }
 
 /**
@@ -112,14 +131,174 @@ export function clear() {
   rmSync(markerPath(), { force: true });
 }
 
+const REWRITE_HINT = 'Run `npm run review` to rewrite it.';
+
 /**
- * Record the working tree that `npm run review` just passed on. The tree
- * comes from a copy of the worktree's index (which keeps git's stat cache,
- * so unchanged files aren't re-hashed) with `git add -A` run into it. The
- * real index is never touched, and the copy is deleted even on failure.
+ * The JSON in `file`, or undefined when there is no such file (JSON has no
+ * undefined, so the two cannot be mixed up). Text that is not JSON throws a
+ * message that names `what` and the file, with the parser's detail.
+ *
+ * @param {string} file
+ * @param {string} what What the file is, as the message says it.
+ * @returns {unknown}
+ */
+function readJsonFile(file, what) {
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (err) {
+    const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+    if (code === 'ENOENT') return undefined;
+    throw err;
+  }
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `corrupt ${what} ${file}: not valid JSON (${detail}). ${REWRITE_HINT}`,
+      { cause: err },
+    );
+  }
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is string[]}
+ */
+function isStringList(value) {
+  return (
+    Array.isArray(value) && value.every((item) => typeof item === 'string')
+  );
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is string[]}
+ */
+function isAreaList(value) {
+  return isStringList(value) && value.every((area) => AREAS.includes(area));
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is MarkerPlan}
+ */
+function isMarkerPlan(value) {
+  return (
+    isRecord(value) &&
+    typeof value.full === 'boolean' &&
+    isAreaList(value.areas)
+  );
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is Plan}
+ */
+function isPlan(value) {
+  return (
+    isMarkerPlan(value) &&
+    isStringList(value.extraTests) &&
+    isStringList(value.paths) &&
+    typeof value.reason === 'string'
+  );
+}
+
+/**
+ * Hand the plan this run made to the `seal` that ends its chain, in a file
+ * beside the marker. `run` writes it once it holds the lock, before the chain
+ * starts, so the plan is the one the chain ran.
+ *
+ * @param {{ plan: Plan }} record
+ */
+export function writePlanRecord({ plan }) {
+  writeFileSync(gitPath(PLAN_FILE), `${JSON.stringify({ plan }, null, 2)}\n`);
+}
+
+/**
+ * The plan of the run in progress, or null when no run has recorded one.
+ * Throws on a record it can't trust, so `seal` fails closed.
+ *
+ * @returns {{ plan: Plan } | null}
+ */
+export function readPlanRecord() {
+  const file = gitPath(PLAN_FILE);
+  const data = readJsonFile(file, 'plan record');
+  if (data === undefined) return null;
+  if (!isRecord(data) || !isPlan(data.plan)) {
+    throw new Error(
+      `corrupt plan record ${file}: expected { plan: { full, areas, ` +
+        `extraTests, paths, reason } }. ${REWRITE_HINT}`,
+    );
+  }
+  const { full, areas, extraTests, paths, reason } = data.plan;
+  return { plan: { full, areas, extraTests, paths, reason } };
+}
+
+/**
+ * The plan's areas whose checks a passing run ran, in plan order. Docs,
+ * Python and the rest have none, so no marker claims them.
+ *
+ * @param {Plan} plan
+ * @returns {string[]}
+ */
+function sealedAreasOf(plan) {
+  return plan.areas.filter((area) => SEALED_AREAS.includes(area));
+}
+
+/**
+ * Throw when the changed paths moved since the plan was made, in a way the
+ * plan did not check: a path that is not in the plan and sits in one of the
+ * areas whose checks the run ran. Without this, a file another session
+ * created in an area during the run would be sealed with tests that never ran
+ * on it. A path the plan already had may be edited again (it is sealed with its
+ * new content), a path that left the set needs nothing, and a new path in an
+ * area the plan did not run is left to the commit hook's area check.
+ *
+ * @param {Plan} plan A plan that is not full: a full one checks everything.
+ */
+function assertPlanStillHolds(plan) {
+  const now = changedPaths();
+  if (now === null) {
+    throw new Error(
+      'could not list the changed paths to check the plan; ' +
+        'run npm run review again',
+    );
+  }
+  const planned = new Set(plan.paths);
+  const checked = sealedAreasOf(plan);
+  const joined = now.paths.filter(
+    (file) => !planned.has(file) && checked.includes(classifyPath(file)),
+  );
+  if (joined.length > 0) {
+    throw new Error(
+      `files changed during the run: ${joined.join(', ')}; ` +
+        'run npm run review again',
+    );
+  }
+}
+
+/**
+ * Record the working tree that `npm run review` just passed on, and the plan
+ * it ran. The tree comes from a copy of the worktree's index (which keeps
+ * git's stat cache, so unchanged files aren't re-hashed) with `git add -A`
+ * run into it. The real index is never touched, and the copy is deleted even
+ * on failure.
  *
  * Refuses unless npm runs it as part of the `review` script, so an agent
- * can't write the marker without running the review.
+ * can't write the marker without running the review, and unless `run` left a
+ * plan on record. A plan that is not full is also checked against the changed
+ * paths as they are now, after the tree is taken, so every path in the tree
+ * was in the set that was checked (assertPlanStillHolds).
  *
  * @returns {Marker}
  */
@@ -133,6 +312,11 @@ export function seal() {
         'Run `npm run review`.',
     );
   }
+  const record = readPlanRecord();
+  if (record === null) {
+    throw new Error('no plan on record for this run; run npm run review');
+  }
+  const { plan } = record;
 
   const tempIndex = gitPath(`review-gate-index-${process.pid}.tmp`);
   let tree;
@@ -144,73 +328,65 @@ export function seal() {
   } finally {
     rmSync(tempIndex, { force: true });
   }
+  if (!plan.full) assertPlanStillHolds(plan);
 
   /** @type {Marker} */
   const marker = {
     tree,
     head: git(['rev-parse', '--verify', 'HEAD'], process.env).trim(),
     sealedAt: new Date().toISOString(),
+    plan: { full: plan.full, areas: sealedAreasOf(plan) },
   };
   writeFileSync(markerPath(), `${JSON.stringify(marker, null, 2)}\n`);
   return marker;
 }
 
 /**
+ * The marker's fields before the plan was added to it: a marker written then
+ * has no `plan`.
+ *
  * @param {unknown} value
- * @returns {value is Marker}
+ * @returns {value is Omit<Marker, 'plan'> & { plan?: MarkerPlan }}
  */
 function isMarker(value) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
-  }
-  const { tree, head, sealedAt } = /** @type {Record<string, unknown>} */ (
-    value
-  );
+  if (!isRecord(value)) return false;
+  const { tree, head, sealedAt, plan } = value;
   return (
     typeof tree === 'string' &&
     OBJECT_ID.test(tree) &&
     typeof head === 'string' &&
     OBJECT_ID.test(head) &&
-    typeof sealedAt === 'string'
+    typeof sealedAt === 'string' &&
+    (plan === undefined || isMarkerPlan(plan))
   );
 }
 
 /**
  * This worktree's marker, or null when there is none. Throws on a marker it
  * can't trust, so the check fails closed. The tree id must be a bare object
- * id because it goes into git's argv.
+ * id because it goes into git's argv. A marker with no plan (an older one) is
+ * a full plan, which is what its review was.
  *
  * @returns {Marker | null}
  */
 export function readMarker() {
   const file = markerPath();
-  let text;
-  try {
-    text = readFileSync(file, 'utf8');
-  } catch (err) {
-    const code = /** @type {NodeJS.ErrnoException} */ (err).code;
-    if (code === 'ENOENT') return null;
-    throw err;
-  }
-
-  const rewrite = 'Run `npm run review` to rewrite it.';
-  let data;
-  try {
-    data = JSON.parse(text);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `corrupt review marker ${file}: not valid JSON (${detail}). ${rewrite}`,
-      { cause: err },
-    );
-  }
+  const data = readJsonFile(file, 'review marker');
+  if (data === undefined) return null;
   if (!isMarker(data)) {
     throw new Error(
       `corrupt review marker ${file}: expected { tree, head, sealedAt } ` +
-        `with object ids for tree and head. ${rewrite}`,
+        'with object ids for tree and head, and, when it has a plan, ' +
+        `plan: { full: boolean, areas: area names }. ${REWRITE_HINT}`,
     );
   }
-  return { tree: data.tree, head: data.head, sealedAt: data.sealedAt };
+  const { full, areas } = data.plan ?? { full: true, areas: [] };
+  return {
+    tree: data.tree,
+    head: data.head,
+    sealedAt: data.sealedAt,
+    plan: { full, areas },
+  };
 }
 
 /**

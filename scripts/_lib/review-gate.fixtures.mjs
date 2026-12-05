@@ -9,6 +9,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { expect } from 'vitest';
+import { buildPlan } from './gate-plan.mjs';
+import { PLAN_FILE } from './review-gate.mjs';
 import { adminDir, cleanEnv } from './scratch-git.fixtures.mjs';
 import { SLOW_CHILD_TIMEOUT, spawnChild } from './spawn-timeout.fixtures.mjs';
 
@@ -92,8 +94,28 @@ export function gate(cwd, command, extraEnv = {}) {
   return run(cwd, process.execPath, [CLI, command], extraEnv);
 }
 
-/** Seal the way `npm run review` does; fails the test if sealing fails. */
+/** A plan that runs every check, as `--full` makes. */
+export const FULL_PLAN = buildPlan({ paths: null, full: true, ci: false });
+
+/** Where `cwd`'s worktree keeps the plan record. */
+export function planFile(cwd) {
+  return path.join(adminDir(cwd), PLAN_FILE);
+}
+
+/**
+ * Put `plan` on record for `cwd`'s worktree, as `npm run review` does once it
+ * holds the lock and before its chain runs `seal`.
+ */
+export function recordPlan(cwd, plan) {
+  writeFileSync(planFile(cwd), `${JSON.stringify({ plan })}\n`);
+}
+
+/**
+ * Seal the way `npm run review` does, against the full plan it would have
+ * recorded; fails the test if sealing fails.
+ */
 export function review(cwd) {
+  recordPlan(cwd, FULL_PLAN);
   const result = gate(cwd, 'seal', { npm_lifecycle_event: 'review' });
   expect(result.stderr).toBe('');
   expect(result.status).toBe(0);
