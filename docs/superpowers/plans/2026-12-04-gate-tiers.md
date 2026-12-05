@@ -19,7 +19,7 @@
 
 ## Global Constraints
 
-- **Builtin-only files** (Node builtins plus this repo's builtin `scripts/_lib` modules; never `node_modules`): `scripts/_lib/gate-plan.mjs`, `scripts/_lib/gate-changes.mjs`, `scripts/review-gate.mjs`, `scripts/_lib/review-gate.mjs`, `scripts/_lib/review-summary.mjs`, `scripts/review-summary.mjs`, `scripts/deploy-gate.mjs`, `scripts/_lib/deploy-gate.mjs`. Only `scripts/_lib/gate-select.mjs` and `scripts/gate-select.mjs` may import `vitest/node`, `picomatch` and `typescript` (for `hasRuntimeCode`).
+- **Builtin-only files** (Node builtins plus this repo's builtin `scripts/_lib` modules; never `node_modules`): `scripts/_lib/gate-plan.mjs`, `scripts/_lib/gate-stages.mjs`, `scripts/_lib/gate-changes.mjs`, `scripts/review-gate.mjs`, `scripts/_lib/review-gate.mjs`, `scripts/_lib/review-summary.mjs`, `scripts/review-summary.mjs`, `scripts/deploy-gate.mjs`, `scripts/_lib/deploy-gate.mjs`. Only `scripts/_lib/gate-select.mjs` and `scripts/gate-select.mjs` may import `vitest/node`, `picomatch` and `typescript` (for `hasRuntimeCode`).
 - **Areas, first match wins:** `global`, `guarded`, `app`, `scripts`, `docs`, `python`, `none`. Anything else is unknown and gives the full plan.
   - The path lists are spec Design 1's table, verbatim, with two additions to `global`'s gate tooling: `scripts/gate-select.mjs`, and `gate-changes*` next to the other `_lib` prefixes.
   - One addition to `guarded`: `.github/workflows/ci.yml`, with a `RULES` row to `scripts/_lib/deploy-gate.test.mjs`. Since Task 0.1 that test reads `ci.yml` to pin the Deploy Gate job's `name:` and `if:` (controller ruling, Task 2.1 dispatch). The rest of `.github/**` stays `none`.
@@ -313,7 +313,7 @@ Phase 0 ships first. It must be live, with the Vercel setting on, before Phase 3
     - `paths === null` (git failed), `full`, `ci`, or any `global`, `unknown` or (this phase only) `app` path gives `full: true`.
     - `areas` lists every area present, in `AREAS` order.
     - `extraTests` is `rulesFor(paths)`, plus `'scripts/_lib/'` when `scripts` is in `areas`.
-  - `stagesFor(plan: { full: boolean, areas: string[] }): string[]`, the stage ids from `review-summary.mjs`'s `STAGES`:
+  - `stagesFor(plan: { full: boolean, areas: string[] }): string[]`, the stage ids from `STAGES` (in `scripts/_lib/gate-stages.mjs` since Task 2.5, which moved it out of `review-summary.mjs` to break an import cycle):
     - `full`, or `app` in `areas`: all eight.
     - `scripts`: `type-check`, `eslint`, `prettier`, `vitest`, `seal`.
     - `guarded` with no `scripts`: `vitest`, `seal`.
@@ -481,7 +481,8 @@ Phase 0 ships first. It must be live, with the Vercel setting on, before Phase 3
 ### Task 2.5: Skipped stages in the summary
 
 **Files:**
-- Modify: `scripts/_lib/review-summary.mjs`, `scripts/_lib/review-summary.test.mjs`, `scripts/review-summary.mjs` (its header comment)
+- Modify: `scripts/_lib/review-summary.mjs`, `scripts/_lib/review-summary.test.mjs`, `scripts/review-summary.mjs` (its header comment), `scripts/_lib/gate-plan.mjs` and `scripts/_lib/gate-plan.test.mjs` (they take `STAGES` from the new module)
+- Create: `scripts/_lib/gate-stages.mjs`, which imports nothing and holds `STAGES`. `review-summary.mjs` now imports `gate-plan.mjs`, which imported `STAGES` from `review-summary.mjs`, so a module of its own breaks the cycle (as built). It joins `GATE_LIB_PREFIXES`.
 - Create, under `scripts/_lib/review-summary-fixtures/`: `pass-scripts-plan.txt`, `pass-guarded-plan.txt`, `pass-nothing-to-check.txt`, `fail-scripts-plan-eslint.txt`. Each is cut from a real run of the matching plan.
 
 **Interfaces:**
