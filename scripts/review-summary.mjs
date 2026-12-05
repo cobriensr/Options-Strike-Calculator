@@ -6,19 +6,24 @@
  *   node scripts/review-summary.mjs review.log
  *   npm run review 2>&1 | node scripts/review-summary.mjs
  *
- * Prints pass, fail or not reached for type-check, eslint, prettier, vite
- * build, the build-output check, vitest, the coverage floor and the seal; a
- * failed stage is followed by its first few error lines, and the seal line
- * ends the output when the log has one. An `install check` line comes first
- * when the gate stopped at the `prereview` script (node_modules out of step
- * with package-lock.json, or the check crashed), with every `deps-sync:` line
- * under it, uncut, or, for a crash, the first error line of its stack. A `gate
- * lock` line comes next when the log has output from the machine-wide gate lock
- * (a wait for it, or a failure of `run` before the chain), and a hold-cap kill
- * fails the stage the log was in.
+ * Prints pass, fail, not reached or `skipped (not in this plan)` for
+ * type-check, eslint, prettier, vite build, the build-output check, vitest, the
+ * coverage floor and the seal; a failed stage is followed by its first few
+ * error lines, and the seal line ends the output when the log has one. The run's
+ * plan line (`review-gate: plan scripts, ...`) says which stages the plan ran:
+ * the others are skipped, and a log with no plan line reads as a full plan. A
+ * run with nothing to check shows seven skipped stages and the seal, and a
+ * failure of `run` after that plan line is the seal's. An `install check` line
+ * comes first when the gate stopped at the `prereview` script (node_modules out
+ * of step with package-lock.json, or the check crashed), with every
+ * `deps-sync:` line under it, uncut, or, for a crash, the first error line of
+ * its stack. A `gate lock` line comes next when the log has output from the
+ * machine-wide gate lock (a wait for it, or a failure of `run` before the
+ * chain), and a hold-cap kill fails the stage the log was in.
  *
- * Exit codes: 0 every stage passed, 1 a stage failed or was not reached,
- * 2 the input could not be read or holds no review output.
+ * Exit codes: 0 every stage that ran passed (a skipped one is no failure),
+ * 1 a stage failed or was not reached, 2 the input could not be read or holds
+ * no review output.
  */
 import { readFileSync } from 'node:fs';
 import { decodeLog, summarizeReviewLog } from './_lib/review-summary.mjs';

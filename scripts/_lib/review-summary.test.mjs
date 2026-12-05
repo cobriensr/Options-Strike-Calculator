@@ -11,6 +11,12 @@
  * the message text from vitest's coverage provider and from
  * scripts/_lib/review-gate.mjs.
  *
+ * pass-scripts-plan, pass-guarded-plan, pass-nothing-to-check and
+ * fail-scripts-plan-eslint are logs of real runs of `npm run review` that the
+ * gate planned as `scripts`, `guarded` and `docs` (nothing to check), and a
+ * scripts plan whose ESLint step failed: the plan line is the one the gate
+ * printed, and the vitest and Prettier output is trimmed as the older ones are.
+ *
  * The vitest sections of those logs are full of pino JSON lines
  * (`{"level":"error",...}`) from tests that exercise error paths on purpose.
  * They are test output, never gate output, and must not be reported.
@@ -63,6 +69,20 @@ function expectedStatuses(passing, failing) {
       i < passing ? 'pass' : i === passing && failing ? 'fail' : 'not reached',
     ]),
   );
+}
+
+const SKIPPED = 'skipped (not in this plan)';
+
+// fail-scripts-plan-eslint.txt: the one problem ESLint reported, under the
+// root its path was made relative to (the fixture's own, not this checkout's).
+const PROBE_ROOT = 'C:\\work\\repo';
+const ESLINT_DETAILS = [
+  'scripts/_lib/watch-deploy.mjs:705 @typescript-eslint/no-unused-vars',
+];
+
+/** Statuses for the eight stages: the ones named, and `rest` for the others. */
+function planStatuses(named, rest = SKIPPED) {
+  return Object.fromEntries(IDS.map((id) => [id, named[id] ?? rest]));
 }
 
 /** The status word printed on the line for a stage label. */
@@ -362,6 +382,341 @@ describe('one failing stage per fixture', () => {
     const log = fixture('fail-coverage-floor.txt');
     expect(statusesOf(log).vitest).toBe('pass');
     expect(statusesOf(log)['coverage-floor']).toBe('fail');
+  });
+});
+
+describe('a plan that leaves stages out', () => {
+  // The gate prints `review-gate: plan <full | area+area+... | nothing>, ...`
+  // before its chain (gate-plan.mjs formatPlanLine), and a stage the plan does
+  // not run shows as skipped. It is not `pass`, which a later stage that ran
+  // would give it, and not `not reached`, which says the run stopped short.
+  const FULL_PLAN_LINE =
+    'review-gate: plan full, 3 changed files since origin/main (merge-base 0123456ab); --full runs everything';
+  const DOCS_PLAN_LINE =
+    'review-gate: plan docs, 1 changed files since origin/main (merge-base 0123456ab); --full runs everything';
+
+  /** `log` cut after its first line that starts `after`. */
+  function cutAfter(log, after) {
+    const lines = log.split('\n');
+    const at = lines.findIndex((l) => l.startsWith(after));
+    expect(at, `no line starts with ${after}`).toBeGreaterThanOrEqual(0);
+    return `${lines.slice(0, at + 1).join('\n')}\n`;
+  }
+
+  describe('a scripts plan that passed (real log)', () => {
+    const log = fixture('pass-scripts-plan.txt');
+
+    it('passes the five stages it ran and skips the three it left out', () => {
+      // Guard the fixture itself: it is a scripts plan, not a full run.
+      expect(log).toMatch(/^review-gate: plan scripts, /m);
+
+      expect(statusesOf(log)).toEqual(
+        planStatuses({
+          'type-check': 'pass',
+          eslint: 'pass',
+          prettier: 'pass',
+          vitest: 'pass',
+          seal: 'pass',
+        }),
+      );
+      expect(summarizeReviewLog(log).ok).toBe(true);
+    });
+
+    it('prints each skipped stage with its reason, in chain order, and the seal line last', () => {
+      const { lines } = summarizeReviewLog(log);
+      const printed = lines.join('\n');
+
+      expect(lines).toHaveLength(9);
+      expectStage(printed, 'vite build', SKIPPED);
+      expectStage(printed, 'build-output check', SKIPPED);
+      expectStage(printed, 'coverage floor', SKIPPED);
+      expect(lines.slice(0, 8).map((l) => l.split(/\s{2,}/)[0])).toEqual([
+        'type-check',
+        'eslint',
+        'prettier',
+        'vite build',
+        'build-output check',
+        'vitest',
+        'coverage floor',
+        'seal',
+      ]);
+      expect(lines.at(-1)).toMatch(/^review-gate: sealed tree [0-9a-f]{40} /);
+    });
+
+    it('shows the vitest totals of the run it did make', () => {
+      const vitest = summarizeReviewLog(log).lines.find((l) =>
+        l.startsWith('vitest'),
+      );
+      expect(vitest).toMatch(/Test Files \d+ passed/);
+      expect(vitest).toMatch(/Tests \d+ passed/);
+    });
+
+    it('reads the plan line behind the PowerShell "npm : " prefix the same', () => {
+      const prefixed = log.replace(
+        'review-gate: plan scripts,',
+        'npm : review-gate: plan scripts,',
+      );
+      expect(prefixed).not.toBe(log);
+      expect(summarizeReviewLog(prefixed)).toEqual(summarizeReviewLog(log));
+    });
+
+    it('still fails the stage the log ends in, and leaves the stages it never got to not reached', () => {
+      const lines = log.split('\n');
+      const run = lines.findIndex((l) => l.startsWith(' RUN'));
+      const cut = lines.slice(0, run + 3).join('\n');
+
+      expect(statusesOf(cut)).toEqual(
+        planStatuses({
+          'type-check': 'pass',
+          eslint: 'pass',
+          prettier: 'pass',
+          vitest: 'fail',
+          seal: 'not reached',
+        }),
+      );
+      expect(detailOf(cut, 'vitest')).toEqual([
+        'no result: the log ends in this stage',
+      ]);
+      expect(summarizeReviewLog(cut).ok).toBe(false);
+    });
+
+    it('reads a tsc error under the `type-check:scripts` banner as the type-check stage failing', () => {
+      const cut = `${cutAfter(log, '> tsc --noEmit -p tsconfig.scripts.json')}\nscripts/_lib/a.test.ts(1,1): error TS2304: Cannot find name 'x'.\n`;
+
+      expect(statusesOf(cut)).toEqual(
+        planStatuses({
+          'type-check': 'fail',
+          eslint: 'not reached',
+          prettier: 'not reached',
+          vitest: 'not reached',
+          seal: 'not reached',
+        }),
+      );
+      expect(detailOf(cut, 'type-check')).toEqual([
+        "scripts/_lib/a.test.ts(1,1): error TS2304: Cannot find name 'x'.",
+      ]);
+    });
+  });
+
+  describe('a guarded plan that passed (real log)', () => {
+    const log = fixture('pass-guarded-plan.txt');
+
+    it('passes vitest and the seal, and skips the six stages the plan left out', () => {
+      expect(log).toMatch(/^review-gate: plan guarded, /m);
+
+      expect(statusesOf(log)).toEqual(
+        planStatuses({ vitest: 'pass', seal: 'pass' }),
+      );
+      expect(summarizeReviewLog(log).ok).toBe(true);
+    });
+
+    it('prints the six skipped stages ahead of vitest', () => {
+      const { lines } = summarizeReviewLog(log);
+
+      expect(lines).toHaveLength(9);
+      expect(lines.slice(0, 5).every((l) => l.endsWith(SKIPPED))).toBe(true);
+      expect(lines[5]).toMatch(/^vitest\s+pass\s+Test Files /);
+      expect(lines[6]).toMatch(/^coverage floor\s+skipped /);
+    });
+  });
+
+  describe('a plan with nothing to check (real log)', () => {
+    const log = fixture('pass-nothing-to-check.txt');
+
+    it('skips the seven stages that did not run, passes the seal, and is ok', () => {
+      // Guard the fixture itself: a docs-only plan, so no chain ran.
+      expect(log).toMatch(/^review-gate: plan docs, /m);
+      expect(log).toContain('review-gate: nothing to check for this plan');
+
+      expect(statusesOf(log)).toEqual(planStatuses({ seal: 'pass' }));
+      expect(summarizeReviewLog(log).ok).toBe(true);
+    });
+
+    it('prints seven skipped lines, the seal, and the seal line last', () => {
+      const { lines } = summarizeReviewLog(log);
+
+      expect(lines).toHaveLength(9);
+      expect(lines.slice(0, 7).every((l) => l.endsWith(SKIPPED))).toBe(true);
+      expect(lines[7]).toMatch(/^seal\s+pass$/);
+      expect(lines[8]).toMatch(/^review-gate: sealed tree [0-9a-f]{40} /);
+    });
+
+    it('prints no gate lock line: the run took no lock', () => {
+      expect(summarizeReviewLog(log).lines[0]).toMatch(/^type-check\s+skipped/);
+    });
+
+    it('reads the label `nothing`, which a run with no changed file prints, the same as `docs`', () => {
+      const none = log.replace(
+        /^review-gate: plan docs, .*$/m,
+        'review-gate: plan nothing, 0 changed files since origin/main (merge-base 0123456ab); --full runs everything',
+      );
+      expect(none).not.toBe(log);
+
+      expect(summarizeReviewLog(none)).toEqual(summarizeReviewLog(log));
+    });
+
+    describe('when the seal failed', () => {
+      // A message the gate prints for a failed seal in this path: `run`
+      // catches what `seal()` throws (scripts/_lib/review-gate.mjs,
+      // assertPlanStillHolds) and prefixes it `review-gate run failed:`.
+      const FAILURE =
+        'review-gate run failed: files changed during the run: src/new.ts; run npm run review again';
+
+      /** The nothing-to-check log with its sealed line replaced by `line`. */
+      function sealFailedLog(line) {
+        const lines = log.split('\n');
+        const sealed = lines.findIndex((l) =>
+          l.startsWith('review-gate: sealed'),
+        );
+        expect(sealed, 'no sealed line in the fixture').toBeGreaterThan(0);
+        lines[sealed] = line;
+        return lines.join('\n');
+      }
+
+      it('fails the seal with that line, keeps the other seven skipped, and is not ok', () => {
+        const failed = sealFailedLog(FAILURE);
+
+        expect(statusesOf(failed)).toEqual(planStatuses({ seal: 'fail' }));
+        expect(detailOf(failed, 'seal')).toEqual([FAILURE]);
+        expect(summarizeReviewLog(failed).ok).toBe(false);
+      });
+
+      it('prints the failure under the seal, and no gate lock line and no seal line', () => {
+        const { lines } = summarizeReviewLog(sealFailedLog(FAILURE));
+
+        expect(lines).toHaveLength(9);
+        expect(lines.slice(0, 7).every((l) => l.endsWith(SKIPPED))).toBe(true);
+        expect(lines[7]).toMatch(/^seal\s+fail$/);
+        expect(lines[8]).toBe(`  ${FAILURE}`);
+        expect(lines.join('\n')).not.toContain('gate lock');
+      });
+
+      it('reads the line behind the PowerShell "npm : " prefix the same', () => {
+        const plain = sealFailedLog(FAILURE);
+        const prefixed = sealFailedLog(`npm : ${FAILURE}`);
+
+        expect(summarizeReviewLog(prefixed)).toEqual(summarizeReviewLog(plain));
+        expect(summarizeReviewLog(prefixed).lines.join('\n')).not.toContain(
+          'npm :',
+        );
+      });
+
+      it('does not read the wait before the plan line as a log that ends while waiting', () => {
+        // The first plan was a chain, the changes moved while the run waited,
+        // and the second plan was nothing to check: the run sealed under the
+        // lock it had waited for, and the seal failed.
+        const waited = insertBefore(
+          sealFailedLog(FAILURE),
+          'review-gate: plan',
+          'review-gate: waiting for the gate in F:/work/repo-b (pid 7312, running 0 min)',
+        );
+        const { lines } = summarizeReviewLog(waited);
+
+        expect(lines[0]).toBe(
+          'gate lock           pass  waited for the gate in F:/work/repo-b (pid 7312, running 0 min)',
+        );
+        expect(lines.join('\n')).not.toContain('ends while waiting');
+        expect(statusesOf(waited)).toEqual(planStatuses({ seal: 'fail' }));
+      });
+    });
+  });
+
+  describe('a scripts plan whose ESLint step failed (real log)', () => {
+    const log = fixture('fail-scripts-plan-eslint.txt');
+
+    it('fails ESLint, passes type-check, and leaves what the plan would still have run not reached', () => {
+      expect(log).toMatch(/^review-gate: plan scripts, /m);
+
+      expect(statusesOf(log, { root: PROBE_ROOT })).toEqual(
+        planStatuses({
+          'type-check': 'pass',
+          eslint: 'fail',
+          prettier: 'not reached',
+          vitest: 'not reached',
+          seal: 'not reached',
+        }),
+      );
+      expect(summarizeReviewLog(log, { root: PROBE_ROOT }).ok).toBe(false);
+    });
+
+    it('shows the lines ESLint printed, and skips vite build rather than calling it not reached', () => {
+      const printed = summarizeReviewLog(log, { root: PROBE_ROOT }).lines;
+
+      expect(detailOf(log, 'eslint', { root: PROBE_ROOT })).toEqual(
+        ESLINT_DETAILS,
+      );
+      for (const detail of ESLINT_DETAILS)
+        expect(printed).toContain(`  ${detail}`);
+      expectStage(printed.join('\n'), 'vite build', SKIPPED);
+      expectStage(printed.join('\n'), 'prettier', 'not reached');
+    });
+  });
+
+  describe('a plan line that is not the gate talking', () => {
+    it('reads a log with no plan line as a full plan: every stage, nothing skipped', () => {
+      // pass.txt predates the plan line.
+      expect(fixture('pass.txt')).not.toContain('review-gate: plan');
+      expect(statusesOf(fixture('pass.txt'))).toEqual(
+        expectedStatuses(8, false),
+      );
+    });
+
+    it.each([
+      ['a count', FULL_PLAN_LINE],
+      ['a reason', 'review-gate: plan full, --full; --full runs everything'],
+    ])('skips nothing for a full plan line (%s)', (_what, line) => {
+      const log = insertBefore(
+        fixture('pass.txt'),
+        '> 0dte-strike-calculator@1.0.0 type-check',
+        line,
+      );
+
+      expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+      expect(summarizeReviewLog(log)).toEqual(
+        summarizeReviewLog(fixture('pass.txt')),
+      );
+    });
+
+    it('ignores a plan line a test prints inside the chain', () => {
+      const log = insertBefore(fixture('pass.txt'), ' RUN', DOCS_PLAN_LINE);
+
+      expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+      expect(summarizeReviewLog(log).ok).toBe(true);
+    });
+
+    it('takes the first plan line it sees', () => {
+      const log = insertBefore(
+        fixture('pass-scripts-plan.txt'),
+        'review-gate: plan scripts',
+        FULL_PLAN_LINE,
+      );
+
+      expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+    });
+  });
+
+  describe('a failure of `run` after the plan line, for a plan that has a chain', () => {
+    it('stays the gate lock failing, with the stages the plan left out skipped and the rest not reached', () => {
+      const message = 'review-gate run failed: review:steps has no eslint step';
+      const log = `${cutAfter(fixture('pass-scripts-plan.txt'), 'review-gate: plan scripts')}${message}\n`;
+      const summary = summarizeReviewLog(log);
+
+      expect(summary.ok).toBe(false);
+      expect(summary.lines.slice(0, 2)).toEqual([
+        'gate lock           fail',
+        `  ${message}`,
+      ]);
+      expect(statusesOf(log)).toEqual(
+        planStatuses(
+          {
+            'build-output': SKIPPED,
+            vite: SKIPPED,
+            'coverage-floor': SKIPPED,
+          },
+          'not reached',
+        ),
+      );
+    });
   });
 });
 
@@ -1236,6 +1591,35 @@ describe('review-summary CLI', { timeout: CHILD_TEST_TIMEOUT }, () => {
     expect(result.status).toBe(1);
     expectStage(result.stdout, 'type-check', 'fail');
     expect(result.stdout).toContain('error TS2493');
+  });
+
+  it('exits 0 for a run with nothing to check, and prints the seven stages it skipped', () => {
+    const result = run([fixturePath('pass-nothing-to-check.txt')]);
+
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe('');
+    const lines = result.stdout.trimEnd().split('\n');
+    expect(lines).toHaveLength(9);
+    expect(lines.slice(0, 7).every((l) => l.endsWith(SKIPPED))).toBe(true);
+    expect(lines[7]).toMatch(/^seal\s+pass$/);
+    expect(lines[8]).toContain('review-gate: sealed tree');
+  });
+
+  it('exits 0 for a scripts plan that passed, with the stages it left out skipped', () => {
+    const result = run([fixturePath('pass-scripts-plan.txt')]);
+
+    expect(result.status).toBe(0);
+    expectStage(result.stdout, 'vite build', SKIPPED);
+    expectStage(result.stdout, 'eslint', 'pass');
+  });
+
+  it('exits 1 for a scripts plan whose ESLint step failed, and prints what ESLint said', () => {
+    const result = run([fixturePath('fail-scripts-plan-eslint.txt')]);
+
+    expect(result.status).toBe(1);
+    expectStage(result.stdout, 'eslint', 'fail');
+    expectStage(result.stdout, 'vite build', SKIPPED);
+    expect(result.stdout).toContain(ESLINT_DETAILS[0]);
   });
 
   it('exits 0 for a run that waited and passed, with the gate lock line first', () => {

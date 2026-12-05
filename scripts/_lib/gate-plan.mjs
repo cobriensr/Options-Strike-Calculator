@@ -8,7 +8,7 @@
  * and 2.
  *
  * Node builtins and this repo's builtin scripts/_lib modules only (it reads
- * the stage ids from review-summary.mjs): never node_modules, so no picomatch.
+ * the stage ids from gate-stages.mjs): never node_modules, so no picomatch.
  * Paths are matched with `path.posix.matchesGlob`, which skips dot segments
  * (`uw-stream/.gitignore` doesn't match `uw-stream/**`, and
  * `.claude/skills/x/SKILL.md` doesn't match `**\/*.md`), so `matchesPath`
@@ -18,7 +18,7 @@
  * gives `app` its own selected-tests chain.
  */
 import path from 'node:path';
-import { STAGES } from './review-summary.mjs';
+import { STAGES } from './gate-stages.mjs';
 
 /** @typedef {'global' | 'guarded' | 'app' | 'scripts' | 'docs' | 'python' | 'none'} Area */
 /**
@@ -60,7 +60,8 @@ export const SEALED_AREAS = Object.freeze([
 /**
  * The prefixes of the `scripts/_lib/` modules that make up the gate: the
  * spec's list, plus the modules the global gate scripts import that it left
- * out (`gate-lock`, `git-run`, `npm-sweep`, `sync-spawn`) and the test of
+ * out (`gate-lock`, `git-run`, `npm-sweep`, `sync-spawn`), the stage list
+ * both gate-plan and review-summary import (`gate-stages`) and the test of
  * scripts/sync-deps.mjs (`sync-deps`). gate-plan.test.mjs reads those
  * scripts' imports and fails when one isn't global, so the list can't drift.
  */
@@ -72,6 +73,7 @@ const GATE_LIB_PREFIXES = [
   'gate-select',
   'gate-changes',
   'gate-lock',
+  'gate-stages',
   'coverage-floor',
   'build-output',
   'deps-sync',
@@ -416,8 +418,8 @@ export function buildPlan({ paths, full, ci }) {
 const STAGE_IDS = STAGES.map(({ id }) => id);
 
 /**
- * The stage ids, in chain order. Throws on an id review-summary doesn't
- * have, so a renamed stage breaks this file at load.
+ * The stage ids, in chain order. Throws on an id gate-stages doesn't have,
+ * so a renamed stage breaks this file at load.
  *
  * @param {string[]} ids
  * @returns {string[]}
@@ -425,7 +427,7 @@ const STAGE_IDS = STAGES.map(({ id }) => id);
 function stageList(ids) {
   const missing = ids.filter((id) => !STAGE_IDS.includes(id));
   if (missing.length > 0) {
-    throw new Error(`gate-plan: review-summary has no stage ${missing[0]}`);
+    throw new Error(`gate-plan: gate-stages has no stage ${missing[0]}`);
   }
   return STAGE_IDS.filter((id) => ids.includes(id));
 }

@@ -1,8 +1,17 @@
 /**
  * Reads the output of `npm run review` and says, per stage, whether it
- * passed, failed or was never reached, with the first few error lines of a
- * failed stage. Pure text in, text out: the CLI wrapper is
+ * passed, failed, was never reached or was left out of the plan, with the first
+ * few error lines of a failed stage. Pure text in, text out: the CLI wrapper is
  * scripts/review-summary.mjs.
+ *
+ * The run prints its plan before anything else of its own (`review-gate: plan
+ * scripts, ...`, see gate-plan.mjs), and the stages that plan does not run
+ * (`stagesFor`) are `skipped (not in this plan)`. That is decided first, from
+ * the plan alone: a stage the plan left out is neither a `pass`, which a later
+ * stage that ran would otherwise give it, nor `not reached`, which says the run
+ * stopped short. A log with no plan line, from before the plans, reads as a
+ * full plan. The line counts only before the chain starts, since a test can
+ * print anything.
  *
  * The chain is `a && b && ...`, so the first failing stage ends the run. Two
  * of the stages print nothing when they pass (tsc, eslint), so a stage with
@@ -37,18 +46,18 @@
  * line.
  */
 import { stripVTControlCharacters } from 'node:util';
+import { isNothingToCheck, parsePlanLine, stagesFor } from './gate-plan.mjs';
+import { STAGES } from './gate-stages.mjs';
 
-/** The stages of `npm run review`, in chain order. */
-export const STAGES = Object.freeze([
-  { id: 'type-check', label: 'type-check' },
-  { id: 'eslint', label: 'eslint' },
-  { id: 'prettier', label: 'prettier' },
-  { id: 'vite', label: 'vite build' },
-  { id: 'build-output', label: 'build-output check' },
-  { id: 'vitest', label: 'vitest' },
-  { id: 'coverage-floor', label: 'coverage floor' },
-  { id: 'seal', label: 'seal' },
-]);
+// The stage list lives in gate-stages.mjs, which gate-plan.mjs imports too.
+// Held here, it would make this file and gate-plan.mjs import each other.
+export { STAGES };
+
+/** The status of a stage the plan did not run. */
+const SKIPPED = 'skipped (not in this plan)';
+
+/** What a log with no plan line is read as: everything runs. */
+const FULL_PLAN = Object.freeze({ full: true, areas: [] });
 
 /** Error lines shown under a failed stage before "... and N more". */
 const MAX_DETAILS = 5;
@@ -68,7 +77,9 @@ const PINO = /^\{"level":/;
 
 const PREREVIEW_BANNER = /^> \S+ prereview$/;
 const REVIEW_BANNER = /^> \S+ review$/;
-const TYPECHECK_BANNER = /^> \S+ type-check$/;
+// The full chain runs `npm run type-check`; a plan that leaves out the src and
+// api projects runs `npm run type-check:scripts`.
+const TYPECHECK_BANNER = /^> \S+ type-check(?::scripts)?$/;
 const TSC_ERROR = /\berror TS\d+:/;
 // eslint's stylish formatter: `  12:5  error  <message>  <rule>`, where a
 // parsing error has no rule.
@@ -210,6 +221,8 @@ function emptyScan() {
     clearFailed: '',
     sealFailed: '',
     sealLine: '',
+    /** @type {{ full: boolean, areas: string[] } | null} */
+    plan: null,
     gateWaiting: [],
     gateFailure: '',
     installCheck: [],
@@ -367,6 +380,13 @@ function scanLine(scan, line, state, root) {
       INSTALL_CHECK_ERROR.test(line)
     ) {
       scan.installCheckError = clip(withoutShellPrefix(line));
+      return;
+    }
+    // The plan the run chose, printed once the lock is held (or with none
+    // needed). The first line is the run's: a later one is something else.
+    const plan = parsePlanLine(line);
+    if (plan !== null) {
+      scan.plan ??= plan;
       return;
     }
     if (GATE_WAITING.test(line)) {
@@ -554,10 +574,11 @@ function withHoldCap(id, details, scan) {
 /**
  * Parse the text of an `npm run review` log.
  *
- * `status` is `pass`, `fail` or `not reached`. `details` are the lines to
- * print under a failed stage; `note` is a short suffix for a passed one (the
- * vitest totals). `recognised` is false when the text holds nothing of a
- * review run, so a caller can tell "wrong file" from "run failed".
+ * `status` is `pass`, `fail`, `not reached` or `skipped (not in this plan)`.
+ * `details` are the lines to print under a failed stage; `note` is a short
+ * suffix for a passed one (the vitest totals). `recognised` is false when the
+ * text holds nothing of a review run, so a caller can tell "wrong file" from
+ * "run failed".
  *
  * @param {string} text
  * @param {{ root?: string }} [options] root: repo root to strip from eslint paths.
@@ -575,11 +596,26 @@ export function parseReviewLog(text, { root } = {}) {
   // The hold cap fails the stage it interrupted, whatever else the stage's own
   // output said: the stages after it were never reached.
   if (scan.holdCap !== null) scan.evidence[scan.holdCap.id].failed = true;
+
+  const plan = scan.plan ?? FULL_PLAN;
+  const planned = new Set(stagesFor(plan));
+  // A plan with nothing to check takes no lock and runs no chain, so what `run`
+  // fails with after printing it is the seal's failure: nothing else was
+  // running. Before the plan line, or for a plan with a chain, it stays the
+  // gate lock's.
+  if (isNothingToCheck(plan) && scan.gateFailure !== '') {
+    scan.evidence.seal.failed = true;
+    scan.sealFailed = scan.gateFailure;
+    scan.gateFailure = '';
+  }
+
   // The chain's first step, `clear`, prints no banner before it, so a failed
   // `clear` is proof that the chain started, banner or not.
   const chainStarted =
     state.zone >= ZONE['type-check'] || scan.clearFailed !== '';
-  const gate = settleGate(scan, chainStarted);
+  // The plan line is printed once the run holds the lock, or when it needs
+  // none: a log that has it is no longer waiting, chain output or not.
+  const gate = settleGate(scan, chainStarted || scan.plan !== null);
   // The review banner alone makes type-check "seen". A log that ends in the
   // gate zone never started the chain, so type-check was not reached.
   if (gate !== null && !chainStarted) scan.evidence['type-check'].seen = false;
@@ -592,6 +628,11 @@ export function parseReviewLog(text, { root } = {}) {
   const installCheck = settleInstallCheck(scan, reached < 0 && gate === null);
 
   const stages = STAGES.map(({ id, label }, index) => {
+    // Decided by the plan alone, ahead of the evidence and `reached`: a later
+    // stage that ran would make `index < reached` call this one a pass.
+    if (!planned.has(id)) {
+      return { id, label, status: SKIPPED, details: [], note: '' };
+    }
     const { failed, passed } = scan.evidence[id];
     if (failed) {
       return {
@@ -658,7 +699,7 @@ function formatSummary({ stages, sealLine, gate, installCheck }) {
 
 /**
  * Parse and format in one call, for the CLI. `ok` is true only when the log
- * is recognised and every stage passed.
+ * is recognised and every stage passed or was left out of the plan.
  *
  * @param {string} text
  * @param {{ root?: string }} [options]
@@ -669,7 +710,9 @@ export function summarizeReviewLog(text, options) {
     parsed.recognised &&
     parsed.installCheck === null &&
     (parsed.gate === null || parsed.gate.status === 'pass') &&
-    parsed.stages.every((stage) => stage.status === 'pass');
+    parsed.stages.every(
+      (stage) => stage.status === 'pass' || stage.status === SKIPPED,
+    );
   return {
     recognised: parsed.recognised,
     ok,
