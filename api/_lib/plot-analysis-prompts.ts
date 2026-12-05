@@ -1,11 +1,11 @@
 /**
  * System prompt for the ML plot analysis endpoint.
  *
- * This is the cached system prompt used for ALL 21 plot analysis calls.
+ * This is the cached system prompt used for every plot analysis call.
  * It contains the full source code that generates each plot so Claude
  * can cross-reference visual elements against the code that produced
- * them. The entire prompt is cached with ephemeral TTL — calls 2-21
- * read from cache at ~97% cost reduction.
+ * them. The entire prompt is cached with ephemeral TTL — every call after
+ * the first reads from cache at ~97% cost reduction.
  *
  * The per-plot user message contains only: plot name directive,
  * underlying findings data, and the base64 PNG image.
@@ -123,17 +123,25 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // ── Source Code Blocks (extracted from Python scripts) ────────
 //
 // DRIFT RISK: these blocks are hand-abridged copies of functions in
-// ml/src/visualize.py and ml/src/clustering.py (mostly; also backtest.py,
-// flow_eda.py, nope_eda.py and pin_analysis.py), and nothing checks them
+// ml/src/visualize.py and ml/src/clustering.py (mostly; also flow_eda.py,
+// nope_eda.py and pin_analysis.py), and nothing checks them
 // against those files. When a plot changes there, change its block here too, or
 // the analysis reads code that no longer produced the picture.
-// Last synced for the retired outputs (task 15 of the morning-features plan,
-// 2026-12-04), on top of the 10:00 CT features (tasks 9 to 11, 2026-12-02) and
-// the options-volume sync (phase 3a/3b, 2026-11-26):
-//   - the feature importance chart ranks no post-cut, retired or outcome column
-//     on the left and draws the newest morning-safe run, or a "No morning-safe
-//     model run yet" placeholder, on the right; the phase2_shap block is gone
-//     with its image;
+// Last synced for the pulled grade outputs (2026-12-04, docs/superpowers/specs/
+// 2026-12-04-ml-pull-hindsight-grade-outputs-design.md), on top of the retired
+// outputs (task 15 of the morning-features plan, 2026-12-04), the 10:00 CT
+// features (tasks 9 to 11, 2026-12-02) and the options-volume sync (phase 3a/3b,
+// 2026-11-26):
+//   - the review grade reaches no chart. Eight charts built on it are gone
+//     (the six visualize charts, the backtest equity curve and the P&L
+//     distribution), with their blocks and findings sections; the five charts
+//     that carried it as a panel, a color or a marker are drawn without it:
+//     gex_vs_range and dark_pool_vs_range are one scatter each, cone_consumption
+//     is one histogram of every day with the figure, prev_day_transition keeps
+//     both scatters with plain dots, and the timeline colors a bar orange from
+//     day_range_pts of 100 or more (EXTREME_RANGE_PTS), not from a grade or
+//     range_category;
+//   - the phase2_shap block is gone with its image;
 //   - the two end-of-day NOPE plots (flips and cumulative delta) carry
 //     "(end of day, research)" in their titles;
 //   - the cluster heatmap reads prev_day_opt_vol_pcr, charm_slope_10ct and
@@ -246,32 +254,27 @@ const SRC_FLOW_RELIABILITY = `def plot_flow_reliability(df: pd.DataFrame) -> Non
     # Colors: green (>55%), gray (45-55%), red (<45%)
     # Horizontal bar chart sorted by accuracy ascending
     # 50% "coin flip" reference line
-    # Bar labels: "61% (n=36)*" format
+    # Bar labels: "<acc>% (n=<days>)*" format
     # Footer: "Trust: X, Y | Fade: Z | * = significant"`;
 
 const SRC_GEX_VS_RANGE = `def plot_gex_vs_range(df: pd.DataFrame) -> None:
-    subset = df[["gex_oi_t1", "day_range_pts", "charm_pattern",
-                 "structure_correct"]].dropna()
+    subset = df[["gex_oi_t1", "day_range_pts", "charm_pattern"]].dropna()
+    # Skips if fewer than 5 days
     subset["gex_b"] = subset["gex_oi_t1"].astype(float) / 1e9
     subset["range"] = subset["day_range_pts"].astype(float)
 
-    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    fig, ax = plt.subplots(figsize=(8, 6))
 
-    # Left: colored by charm pattern
+    # One scatter, colored by charm pattern
     for pattern in sorted(subset["charm_pattern"].unique()):
         mask = subset["charm_pattern"] == pattern
         color = CHARM_COLORS.get(pattern, COLORS["gray"])
         ax.scatter(subset.loc[mask, "gex_b"],
-                   subset.loc[mask, "range"], c=color, ...)
+                   subset.loc[mask, "range"], c=color, label=pattern, ...)
     ax.axvline(x=0, color="#555", linestyle="--")
+    ax.set_xlabel("GEX OI at T1 (billions)")
+    ax.set_ylabel("Day Range (pts)")
     ax.set_title("GEX vs Range, by Charm Pattern (EOD)")
-
-    # Right: colored by structure correctness
-    # Green dots = correct, Red X = incorrect
-    ax.scatter(correct["gex_b"], correct["range"],
-               c=COLORS["green"], label="Correct", ...)
-    ax.scatter(incorrect["gex_b"], incorrect["range"],
-               c=COLORS["red"], label="Incorrect", marker="X", ...)
 
     fig.suptitle("GEX Regime and Day Outcomes")`;
 
@@ -279,11 +282,12 @@ const SRC_TIMELINE = `def plot_timeline(df: pd.DataFrame) -> None:
     has_data = df[df["day_range_pts"].notna()].copy()
     fig, axes = plt.subplots(4, 1, figsize=(16, 12), sharex=True)
 
-    # Panel 1: Day range bars colored by correctness
-    #   Blue = correct, Red = incorrect, Orange = extreme range
-    #   Structure labels (PCS/CCS/IC) on each bar
-    #   "MISS" annotation on failures
-    #   Red shading on failure days spans ALL 4 panels
+    # Panel 1: Day range bars
+    #   Orange = day_range_pts >= EXTREME_RANGE_PTS (100), blue otherwise
+    #   The color comes from day_range_pts, not from range_category, which is
+    #   NULL on every day after 2026-04-20
+    #   Cyan dashed line = average range, legend "Avg X pts"
+    #   Title: "Daily Overview"
 
     # Panel 2: VIX and VIX1D line charts
     #   Red line = VIX, Cyan line = VIX1D
@@ -298,26 +302,7 @@ const SRC_TIMELINE = `def plot_timeline(df: pd.DataFrame) -> None:
     #   Orange dotted at 4 (minimum consensus threshold)
 
     # X-axis: date labels (MM/DD format)
-    # Footer: "N days | X/Y correct | avg range Z pts"`;
-
-const SRC_STRUCTURE_CONFIDENCE = `def plot_structure_confidence(df: pd.DataFrame) -> None:
-    labeled = df[df["structure_correct"].notna()].copy()
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
-
-    # Left: Structure accuracy (stacked horizontal bars)
-    structs = ["PUT CREDIT SPREAD", "CALL CREDIT SPREAD", "IRON CONDOR"]
-    # Green bars = correct count, red bars = incorrect count
-    # Labels: "13/13 (100%)" format
-
-    # Right: Confidence calibration (vertical bars with error bars)
-    conf_order = ["HIGH", "MODERATE", "LOW"]
-    # Green/Orange/Red bars
-    # Wilson confidence intervals as error bars
-    # Faded bars if n < 3 (unreliable)
-    # Labels: "96% (n=23)" format
-    # 50% reference line
-
-    fig.suptitle("Structure & Confidence Performance")`;
+    # Footer: "N days  |  avg range X pts  |  orange bar = range of 100 pts or more"`;
 
 const SRC_DAY_OF_WEEK = String.raw`def plot_day_of_week(df: pd.DataFrame) -> None:
     has_range = df[df["day_range_pts"].notna()].copy()
@@ -361,152 +346,60 @@ const SRC_STATIONARITY = `def plot_stationarity(df: pd.DataFrame) -> None:
 
     fig.suptitle("Feature Stationarity Check (Rolling Means)")`;
 
-const SRC_FAILURE_HEATMAP = String.raw`def plot_failure_heatmap(df: pd.DataFrame) -> None:
-    # Filter to days with GEX, VIX, and structure_correct
-    has_data["gex_b"] = has_data["gex_oi_t1"].astype(float) / 1e9
-    has_data["vix_f"] = has_data["vix"].astype(float)
-
-    gex_bins = [-100, -50, -25, 0, 100]
-    gex_labels = ["< -50B", "-50 to -25B", "-25 to 0", "> 0"]
-    vix_bins = [0, 20, 24, 35]
-    vix_labels = ["< 20", "20-24", "> 24"]
-
-    # Compute accuracy rate per GEX x VIX cell
-    # Display as imshow heatmap with RdYlGn colormap (0.5 to 1.0)
-    # Cell annotations: "83%\nn=6" format
-    # Dark text on bright cells, light text on dark cells
-
-    ax.set_title("Structure Accuracy by GEX x VIX Regime")`;
-
 const SRC_DARK_POOL_VS_RANGE = `def plot_dark_pool_vs_range(df: pd.DataFrame) -> None:
+    """Dark pool premium vs range, colored by S/R ratio."""
     has_data["dp_m"] = has_data["dp_total_premium"].astype(float) / 1e9
     has_data["range"] = has_data["day_range_pts"].astype(float)
+    # Skips if fewer than 5 days
 
-    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    fig, ax = plt.subplots(figsize=(8, 6))
 
-    # Left: colored by support/resistance ratio
+    # One scatter, colored by support/resistance ratio
     # Green = support > resistance (S/R ratio > 1.0)
     # Red = resistance >= support (S/R ratio <= 1.0)
+    # Legend: "Support > Resist (n=...)" and "Resist >= Support (n=...)"
     ax.set_xlabel("Dark Pool Total Premium, end of day ($B)")
+    ax.set_ylabel("Day Range (pts)")
     ax.set_title("DP Premium (EOD) vs Range, by S/R Ratio")
-
-    # Right: colored by structure correctness
-    # Green dots = correct, Red X = incorrect
-    ax.set_xlabel("Dark Pool Total Premium, end of day ($B)")
-    ax.set_title("DP Premium (EOD) vs Range, by Correctness")
 
     fig.suptitle("Dark Pool Institutional Activity (End of Day) and Day Outcomes")`;
 
 const SRC_CONE_CONSUMPTION = String.raw`def plot_cone_consumption(df: pd.DataFrame) -> None:
+    """Distribution of the opening-range cone consumed at entry, over every day
+    that has the figure."""
     # Uses "opening_range_pct_consumed" feature
-    has_data["cone_pct"] = has_data["opening_range_pct_consumed"]
+    has_data = df[df["opening_range_pct_consumed"].notna()].copy()
+    # Skips if fewer than 5 days
+    has_data["cone_pct"] = has_data["opening_range_pct_consumed"].astype(float)
 
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    fig, ax = plt.subplots(figsize=(8, 5))
 
-    # Left: overlapping histograms by correctness
     bins = np.arange(0, 1.1, 0.1)
-    ax.hist(correct, bins=bins, color=green, alpha=0.7, ...)
-    ax.hist(incorrect, bins=bins, color=red, alpha=0.7, ...)
-    ax.axvline(x=0.65, color=orange, linestyle="--",
-               label="Danger zone (65%)")
+    ax.hist(has_data["cone_pct"], bins=bins, color=blue, alpha=0.7,
+            label=f"All days (n={len(has_data)})", edgecolor="#333")
+    ax.axvline(x=0.65, color=orange, linestyle="--", alpha=0.6,
+               label="65% consumed")
+    ax.set_xlabel("Cone % Consumed at Entry")
+    ax.set_ylabel("Days")
+    ax.set_title("Cone Consumption Distribution")
 
-    # Right: accuracy by cone consumption bucket
-    # Buckets: <30%, 30-50%, 50-65%, >65%
-    # Green/Blue/Orange/Red bars
-    # Labels: "83%\n(n=6)" format
-
-    fig.suptitle("Does Entering Late in the Cone Hurt Accuracy?")`;
+    fig.suptitle("How Much of the Opening Cone Is Used at Entry")`;
 
 const SRC_PREV_DAY_TRANSITION = `def plot_prev_day_transition(df: pd.DataFrame) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
 
     # Left: prev day range vs today's range
-    # Green dots = correct, Red X = incorrect
+    # Blue dots
     # Diagonal "same range" reference line
     ax.set_title("Range Persistence: Yesterday -> Today")
 
     # Right: prev day VIX change vs today's range
     # Red dots = positive VIX change (vol rising)
     # Green dots = negative VIX change (vol falling)
-    # Red X markers = structure failures (overlaid)
     # Vertical line at x=0
     ax.set_title("VIX Momentum -> Today's Range")
 
     fig.suptitle("Does Yesterday Predict Today?")`;
-
-const SRC_CONFIDENCE_OVER_TIME = `def plot_confidence_over_time(df: pd.DataFrame) -> None:
-    labeled = df[df["structure_correct"].notna()].copy()
-    labeled["correct"] = labeled["structure_correct"].astype(float)
-
-    fig, ax = plt.subplots(figsize=(14, 5))
-
-    window = min(10, len(labeled) // 2)
-
-    # Overall rolling accuracy (solid blue line)
-    rolling_acc = labeled["correct"].rolling(window, min_periods=3).mean()
-
-    # Per-confidence rolling (dashed lines)
-    # GREEN dashed = HIGH confidence rolling
-    # ORANGE dashed = MODERATE confidence rolling
-
-    # Red triangle markers at y=0 for each failure day
-    ax.axhline(y=0.90, color=cyan, linestyle=":",
-               label="90% target")
-
-    ax.set_title("Confidence Calibration Over Time")`;
-
-const SRC_FEATURE_IMPORTANCE_COMPARISON = `def plot_feature_importance_comparison(df: pd.DataFrame) -> None:
-    # Morning columns only: feature_cols leaves out the bookkeeping columns
-    # plus POST_CUT_COLUMNS, RETIRED_COLUMNS and OUTCOME_COLUMNS
-    # EDA: point-biserial correlation with structure_correct
-    for col in feature_cols:
-        r, _p = stats.pointbiserialr(target, vals)
-        eda_scores[col] = abs(r)
-    eda_top = sorted(eda_scores.items(), key=lambda x: x[1],
-                     reverse=True)[:15]
-
-    fig, axes = plt.subplots(1, 2, figsize=(16, 7))
-
-    # Left: EDA correlation ranking (blue horizontal bars)
-    # Normalized |r| values, raw r values as text labels
-
-    # Right: XGBoost gain ranking (orange horizontal bars) of the run with the
-    # latest timestamp among ml/experiments/phase2_early_*.json saved with
-    # "morning_safe": true; each name is cut at its first "__" (num__x -> x)
-    run = newest_morning_safe_experiment()
-    # No such run: no bars, and the panel says NO_MORNING_SAFE_RUN
-    # ("No morning-safe model run yet")
-    # Cyan border on features that appear in BOTH lists (only with bars)
-
-    fig.suptitle("Where Do Statistics and ML Agree?")
-    # Footer, only when the right panel has bars:
-    # "Cyan border = feature appears in both top lists"`;
-
-const SRC_BACKTEST_EQUITY = `def plot_equity_curves(strategies, metrics) -> None:
-    fig, ax = plt.subplots(figsize=(14, 7))
-
-    strategy_colors = {
-        "Claude Analysis": green,
-        "Majority Class (CCS)": orange,
-        "Equal Size": blue,
-    }
-
-    # Line plot for each strategy's cumulative P&L
-    for name, trades in strategies.items():
-        ax.plot(trades.index, trades["cumulative"],
-                label=name, color=color, linewidth=2)
-
-    # Red shaded area for max drawdown period (Claude Analysis)
-    ax.axvspan(peak_date, trough_date, alpha=0.15, color=red)
-
-    # Metrics text box (top-left):
-    #   Total P&L, Win Rate, Profit Factor, Max DD, Avg Win/Loss
-
-    # Trade model: SPREAD_WIDTH=20 pts, CREDIT=$2.00/contract
-    # MAX_LOSS = (20*100) - 200 = $1,800/contract
-    # CONFIDENCE_SIZING: HIGH=2x, MODERATE=1x, LOW=1x
-
-    ax.set_title("0DTE Credit Spread Backtest: Equity Curves")`;
 
 const SRC_CLUSTERS_PCA = `def save_plots(X_pca, labels, k, df) -> None:
     # PCA scatter (PC1 vs PC2)
@@ -623,45 +516,15 @@ const SRC_PIN_COMPOSITE = String.raw`# Pin composite strategy comparison:
     ax.set_ylabel("Avg Distance to Settlement (pts)\n(lower is better)")
     ax.set_title("0DTE vs 1DTE vs Composite Strategy")`;
 
-const SRC_STRUCTURE_BY_VIX = `def plot_structure_by_vix(df: pd.DataFrame) -> None:
-    # Grouped bar chart: x=VIX regime bucket, groups=structure type (PCS/CCS/IC)
-    # VIX buckets: <15 (green/calm), 15-20 (blue/normal), 20-25 (orange/elevated), 25+ (red/high)
-    # Colors from STRUCTURE_COLORS: PCS=blue, CCS=orange, IC=gray
-    # Dashed reference lines at 80% and 50% accuracy
-    # Annotates each bar with accuracy% and (n=count)
-    # Skips if fewer than 10 labeled days with VIX
-    # Saved to ml/plots/structure_by_vix.png`;
-
-const SRC_ROLLING_ACCURACY = `def plot_rolling_accuracy(df: pd.DataFrame) -> None:
-    # 10-day rolling accuracy line (blue, solid) over chronological labeled days
-    # fill_between: green above overall mean, red below overall mean
-    # Overall mean: dashed horizontal line (gray)
-    # X-axis: date index (sequential labeled days)
-    # Y-axis: "Accuracy (rolling 10-day)"
-    # Skips if fewer than 12 labeled days
-    # Saved to ml/plots/rolling_accuracy.png`;
-
 const SRC_FLOW_BY_VIX = `def plot_flow_by_vix(df: pd.DataFrame) -> None:
     # Grouped bar chart: top 4 flow sources by VIX regime
-    # Each group of bars = one VIX regime bucket, each bar = one flow source
-    # Bar colors: same per-regime palette as plot_structure_by_vix
+    # Each group of bars = one flow source, each bar = one VIX regime bucket
+    # Bar colors: one per VIX regime (green <15, blue 15-20, orange 20-25, red 25+), legend titled "VIX Regime"
     # Skips regime buckets with n < 3
     # Skips entirely if VIX is all-null
-    # Y-axis: "Direction Accuracy (%)" with 50% dashed reference line
-    # X-axis: regime bucket labels ("< 15", "15-20", "20-25", "25+")
+    # Y-axis: "Accuracy (%)" with 50% dashed reference line
+    # X-axis: one group per flow source (Mkt Tide, QQQ Flow, SPY ETF, SPX Flow)
     # Saved to ml/plots/flow_by_vix.png`;
-
-const SRC_PNL_DISTRIBUTION = `def plot_pnl_distribution(strategies: list, metrics: dict) -> None:
-    # 1×N subplots, one per strategy (PCS, CCS, IC — or fewer if data permits)
-    # Each subplot: histogram of per-trade P&L in dollars
-    # Green bars for positive P&L bins, red bars for negative P&L bins
-    # White dashed vertical line at x=0 (break-even)
-    # Orange dashed vertical line at mean P&L
-    # Corner annotation: "Total P&L: $X"
-    # Subplot title: "{strategy} | Win: {win_rate}% | n={num_trades}"
-    # X-axis: "P&L ($)"
-    # Y-axis: "Count"
-    # Saved to ml/plots/pnl_distribution.png`;
 
 const SRC_CLUSTER_TRANSITIONS = `def plot_cluster_transitions(plot_dir: Path, labels: np.ndarray, k: int) -> None:
     # k×k Markov transition probability heatmap
@@ -851,8 +714,8 @@ The current year is 2026. All data in this pipeline is REAL, live market data fr
 
 <deduplication_directive>
 Each plot analysis should be self-contained. Do NOT repeat the same observation across multiple plots. Specifically:
-- If a feature has a suspicious correlation (e.g., gamma_asymmetry r=-0.997), mention it ONCE in the most relevant plot analysis (feature_importance_comparison or correlations) and do not repeat it in other plots. Other plots may reference it briefly ("as noted in the correlations analysis") but should not re-derive the same concern.
-- If a dataset limitation applies universally (e.g., n=36 is small), state it concisely in caveats without elaborating the same statistical power argument verbatim across plots.
+- If a feature has a suspicious correlation (e.g., two columns correlated above |0.99|), mention it ONCE in the most relevant plot analysis (usually correlations) and do not repeat it in other plots. Other plots may reference it briefly ("as noted in the correlations analysis") but should not re-derive the same concern.
+- If a dataset limitation applies universally (e.g., a small sample of days), state it concisely in caveats without elaborating the same statistical power argument verbatim across plots.
 - Focus each analysis on what is UNIQUE to that specific plot — the patterns, insights, and implications that cannot be derived from any other plot.
 </deduplication_directive>
 
@@ -865,10 +728,9 @@ This system selects one of three credit spread structures daily:
 The live trading system uses Claude Opus with a 23K-token system prompt that ingests real-time flow data, gamma profiles, charm patterns, dark pool blocks, and IV dynamics to make daily structure recommendations. Earlier runs of this pipeline informed the live prompt's signal hierarchy and calibration text, but the live analysis no longer reads the pipeline's findings: the calibration section built from them was removed on 2026-11-27, because the pipeline is disabled and the section held frozen April values.
 
 Key facts:
-- The pipeline processes 39+ trading days of feature data (growing daily)
+- The pipeline processes trading-day feature data that grows daily. Take a day count from the underlying data (dataset.total_days) or from the n a plot prints, never from memory: a plot drops the days that lack the columns it draws, so its own n can be lower
 - Features are built by automated cron jobs from Schwab, Unusual Whales, and dark pool APIs
-- The system tracks structure correctness (was the recommended structure the right call given how the day settled?)
-- Overall accuracy: ~92% across 36 labeled days
+- The review grades are not used. A review analysis names a recommended structure, marks it correct or incorrect and rates its confidence, all with perfect hindsight of how the day settled, so an accuracy or calibration figure built on them overstates how well a morning call does. No plot here is built on them. If the underlying data still holds such a figure, do not quote it
 - 9:1 risk/reward ratio means each loss wipes 9 wins — loss avoidance is paramount
 - Features use T1/T2 checkpoints (first hour of trading)
 </trading_system_context>
@@ -880,9 +742,9 @@ For each plot, provide exactly 3 sections. Follow the structural rules precisely
 Structure: Lead with the single most important finding in one sentence. Then provide 2-3 paragraphs of supporting analysis. Every paragraph must contain at least one specific number from the underlying data (a percentage, a count, a correlation coefficient, a dollar amount). End with any anomalies or data quality issues found.
 
 Rules:
-- Always state sample sizes inline: "Market Tide at 61.1% (22/36)" not just "Market Tide at 61.1%"
-- Always compare against the relevant baseline: majority class (52.8%), break-even (90%), coin flip (50%)
-- When citing a correlation, state whether it is significant at the dataset's n: at n=36, |r| must exceed ~0.33 for p<0.05
+- Always state sample sizes inline: "Market Tide at 61% (k of n days)" not just "Market Tide at 61%", with k and n taken from the data or the plot's labels
+- Always compare against the relevant baseline: the up-day rate when a direction call is shown, break-even (90% win rate at 9:1) when a trade's win rate is at issue, coin flip (50%)
+- When citing a correlation, state whether it is significant at the dataset's n: |r| must exceed about 2/sqrt(n) for p<0.05 (about 0.3 at n=40, about 0.16 at n=150)
 - Use the source code to confirm what was plotted. Do not describe visual elements you cannot verify against the code.
 
 2. HOW SHOULD I APPLY THIS TO MY TRADING?
@@ -898,7 +760,7 @@ Rules:
 Structure: 1-2 paragraphs only. Lead with the most critical concern (data quality > statistical validity > regime limitation). Do not repeat concerns already stated inline in sections 1 or 2.
 
 Rules:
-- Only include concerns specific to THIS plot — do not repeat universal dataset limitations (n=36, single regime) unless they affect this plot differently than others
+- Only include concerns specific to THIS plot — do not repeat universal dataset limitations (a small sample, a single regime) unless they affect this plot differently than others
 - If a feature appears constant, flat, or suspiciously perfect (r>0.99), explicitly flag it as a pipeline investigation item
 - If the plot's findings contradict another plot's findings, name the contradiction specifically
 </analysis_framework>
@@ -935,92 +797,57 @@ ${plotRefBlock(
 ${plotRefBlock(
   'gex_vs_range',
   SRC_GEX_VS_RANGE,
-  'Dual scatter plot of GEX OI (in billions, x-axis) vs day range (in points, y-axis). Left panel colored by charm pattern (each pattern gets a distinct color from CHARM_COLORS); the pattern is the end-of-day charm_pattern, known only after the close, so the left panel title says EOD and the panel is hindsight, not a 10:00 CT signal: the models read charm_pattern_10ct. Right panel colored by structure correctness (green = correct, red X = incorrect). Vertical dashed line at x=0 separates positive GEX (dealer suppression) from negative GEX (dealer acceleration).',
-  'Focus on: (1) whether negative GEX days systematically produce wider ranges — this validates the core Rule 16 premise, (2) where the structure failures cluster — are they concentrated in negative GEX territory? In specific charm patterns? (3) whether there is a clear GEX threshold below which range explodes (the system uses -50B as "deep negative" — is that the right cutoff?), (4) the interaction between charm pattern and GEX — do all_negative charm days in negative GEX territory produce the most extreme ranges?',
+  'Scatter plot of GEX OI at T1 (in billions, x-axis) vs day range (in points, y-axis), one panel, colored by charm pattern (each pattern gets a distinct color from CHARM_COLORS and the legend names it); the pattern is the end-of-day charm_pattern, known only after the close, so the panel title says EOD and the plot is hindsight, not a 10:00 CT signal: the models read charm_pattern_10ct. Vertical dashed line at x=0 separates positive GEX (dealer suppression) from negative GEX (dealer acceleration).',
+  'Focus on: (1) whether negative GEX days systematically produce wider ranges — this validates the core Rule 16 premise, (2) where the widest-range days sit — are they concentrated in negative GEX territory? In specific charm patterns? (3) whether there is a clear GEX threshold below which range explodes (the system uses -50B as "deep negative" — is that the right cutoff?), (4) the interaction between charm pattern and GEX — do all_negative charm days in negative GEX territory produce the most extreme ranges?',
 )}
 
 ${plotRefBlock(
   'timeline',
   SRC_TIMELINE,
-  'Four-panel daily chronological overview spanning the entire dataset. Panel 1: day range bars with PCS/CCS/IC labels and MISS markers for failures. Panel 2: VIX and VIX1D level lines with caution (22) and stop (26) thresholds. Panel 3: GEX OI bars in billions (green positive, red negative). Panel 4: flow agreement bars (of 9 sources) with threshold at 4. Failure days are red-shaded across all 4 panels for visual correlation.',
-  'This is the narrative plot — it tells the story of the entire dataset chronologically. Focus on: (1) clustering of failures — do they cluster in time (regime shift) or are they distributed randomly? (2) do failures correlate with specific VIX regimes, GEX regimes, or low flow agreement? Look across panels vertically for the failure shading, (3) trends — is VIX trending up/down? Is GEX regime shifting? (4) the relationship between GEX sign changes and failure days, (5) whether the system has gotten better over time (later dates should have fewer failures if calibration is working).',
-)}
-
-${plotRefBlock(
-  'structure_confidence',
-  SRC_STRUCTURE_CONFIDENCE,
-  'Dual panel showing structure accuracy and confidence calibration. Left: horizontal stacked bars for PCS, CCS, and IC showing correct (green) and incorrect (red) day counts. Right: vertical bars for HIGH, MODERATE, and LOW confidence showing accuracy rates with Wilson 95% confidence intervals. Bars with n < 3 are faded to indicate unreliable estimates.',
-  'Focus on: (1) whether confidence levels are well-calibrated — HIGH should be meaningfully more accurate than MODERATE, and both should be above 50%, (2) whether the Wilson CIs for HIGH and MODERATE overlap — non-overlapping CIs validate the tiered sizing system, (3) which structure has the worst accuracy — this may indicate a systematic weakness in the rules for that structure, (4) whether any structure has too few samples to draw conclusions (IC often has n < 5), (5) the gap between HIGH and the 90% threshold needed for profitability at 9:1 risk/reward.',
+  'Four-panel daily chronological overview spanning the entire dataset. Panel 1: day range bars, orange when the day range was 100 pts or more and blue otherwise, with a dashed cyan line at the average range. Panel 2: VIX and VIX1D level lines with caution (22) and stop (26) thresholds. Panel 3: GEX OI bars in billions (green positive, red negative). Panel 4: flow agreement bars (of 9 sources) with threshold at 4. The footer gives the day count and the average range.',
+  'This is the narrative plot — it tells the story of the entire dataset chronologically. Focus on: (1) clustering of wide-range days — do the orange bars (ranges of 100 pts or more) cluster in time (regime shift) or fall at random? Count them against the day count in the footer, (2) do the wide-range days line up with specific VIX regimes, GEX regimes, or low flow agreement? Look across panels vertically at the same dates, (3) trends — is VIX trending up/down? Is the GEX regime shifting? (4) the relationship between GEX sign changes and the wide-range days.',
 )}
 
 ${plotRefBlock(
   'day_of_week',
   SRC_DAY_OF_WEEK,
   'Box plot of SPX day range by day of week (Monday through Friday) with mean/median annotations and individual day swarm overlay. Each day has a distinct color. Shows whether certain days of the week are systematically wider or narrower.',
-  'Focus on: (1) whether Friday ranges are systematically wider (validating the Rule 3 Friday tier system), (2) whether any day has a notably compressed distribution (consistent narrow ranges = more favorable for premium selling), (3) the spread of swarm dots — outliers on specific days may indicate event-driven spikes rather than day-of-week effects, (4) sample size per day — with 39 total days, each day has ~8 observations which limits statistical power. Consider whether the median or mean is more informative given potential outliers.',
+  'Focus on: (1) whether Friday ranges are systematically wider (validating the Rule 3 Friday tier system), (2) whether any day has a notably compressed distribution (consistent narrow ranges = more favorable for premium selling), (3) the spread of swarm dots — outliers on specific days may indicate event-driven spikes rather than day-of-week effects, (4) sample size per day — each weekday holds roughly a fifth of the days (the n= under each box gives the count), which limits statistical power. Consider whether the median or mean is more informative given potential outliers.',
 )}
 
 ${plotRefBlock(
   'stationarity',
   SRC_STATIONARITY,
   'Multi-panel time series showing raw values (light dots) and rolling means (bold lines) for 7 key features: VIX, GEX OI (billions), Day Range (pts), Flow Agreement, DP Premium (EOD, $M), Options PCR (end of day), and IV Open (retired). The DP Premium and Options PCR panels are each a same-day end-of-day total, so each carries its own title saying it is not known at 10:00 CT. The IV Open panel is titled as retired: its source stopped on 2026-04-30. Each panel includes an overall mean reference line (dotted). The rolling window is min(10, n//3) days.',
-  'Focus on: (1) which features show drift (rolling mean departing from overall mean) — drifting features mean the training data is non-stationary and ML models trained on early data may not generalize to recent data, (2) regime shifts — does any feature show a clear level change mid-dataset? (3) mean reversion — does the rolling mean oscillate around the overall mean (stationary) or trend away from it? (4) implications for ML model validity — if VIX drifts significantly, models trained during low-VIX periods may fail during high-VIX periods. With only 39 days, a 10-day rolling window smooths heavily — note this limitation.',
-)}
-
-${plotRefBlock(
-  'failure_heatmap',
-  SRC_FAILURE_HEATMAP,
-  'Two-dimensional heatmap of structure accuracy by GEX OI regime (x-axis: < -50B, -50 to -25B, -25 to 0, > 0) and VIX regime (y-axis: < 20, 20-24, > 24). Cells are colored by accuracy rate on a RdYlGn colormap (0.5 = red to 1.0 = green). Each cell is annotated with accuracy percentage and sample size (n=).',
-  'This is the failure condition map — it identifies the GEX x VIX regimes where the system fails most often. Focus on: (1) which cells have accuracy below 75% — these are the danger zones that should trigger reduced sizing or SIT OUT, (2) whether the worst cells are in deep negative GEX + high VIX territory (expected danger zone), (3) cells with n < 3 are unreliable — do not draw conclusions from them, (4) whether any "safe" regime (e.g., positive GEX + low VIX) still shows failures — this would indicate a gap in the rule system that gamma/vol alone cannot explain.',
+  'Focus on: (1) which features show drift (rolling mean departing from overall mean) — drifting features mean the training data is non-stationary and ML models trained on early data may not generalize to recent data, (2) regime shifts — does any feature show a clear level change mid-dataset? (3) mean reversion — does the rolling mean oscillate around the overall mean (stationary) or trend away from it? (4) implications for ML model validity — if VIX drifts significantly, models trained during low-VIX periods may fail during high-VIX periods. On a short dataset the rolling window smooths heavily — compare the window to the day count and note this limitation.',
 )}
 
 ${plotRefBlock(
   'dark_pool_vs_range',
   SRC_DARK_POOL_VS_RANGE,
-  "Dual scatter plot of dark pool total premium ($B, x-axis) vs day range (pts, y-axis). Left panel colored by support/resistance ratio (green = support-heavy with S/R > 1.0, red = resistance-heavy). Right panel colored by structure correctness (green = correct, red X = incorrect). Shows whether institutional dark pool activity levels predict range or correctness. The premium and the S/R ratio are the end-of-day dark pool figures, over every print of the day and known only after the close, so the plot sets a day's whole-day prints against how that day ended: hindsight, not a signal anyone had at 10:00 CT. The axes and titles say end of day; the models read the _10ct versions, which cover only the prints made by 10:00 CT.",
-  'Focus on: (1) whether higher dark pool premium correlates with narrower ranges (institutional positioning creates structural support/resistance), (2) whether the S/R ratio matters — do support-heavy days produce different ranges than resistance-heavy days? (3) where failures cluster in the dark pool space — do they occur when dark pool activity is low (no structural anchors) or high? (4) IMPORTANT CAVEAT: dark pool features have shown no statistically significant effect on range or correctness in EDA. This plot is exploratory — look for emerging patterns but do not overfit to noise with n=39.',
+  "Scatter plot of dark pool total premium ($B, x-axis) vs day range (pts, y-axis), one panel, colored by support/resistance ratio (green = support-heavy with S/R > 1.0, red = resistance-heavy; the legend gives each count). Shows whether institutional dark pool activity levels predict range. The premium and the S/R ratio are the end-of-day dark pool figures, over every print of the day and known only after the close, so the plot sets a day's whole-day prints against how that day ended: hindsight, not a signal anyone had at 10:00 CT. The axes and titles say end of day; the models read the _10ct versions, which cover only the prints made by 10:00 CT.",
+  'Focus on: (1) whether higher dark pool premium correlates with narrower ranges (institutional positioning creates structural support/resistance), (2) whether the S/R ratio matters — do support-heavy days produce different ranges than resistance-heavy days? (3) where the widest-range days sit in the dark pool space — at low premium (no structural anchors) or high? (4) IMPORTANT CAVEAT: this plot is exploratory. Check eda.top_range_predictors for a dark pool column and read its p-value and its timing tag (an entry tagged "end of day (research)" is hindsight), look for emerging patterns, and do not overfit to noise at this sample size.',
 )}
 
 ${plotRefBlock(
   'cone_consumption',
   SRC_CONE_CONSUMPTION,
-  'Dual panel examining whether entering late in the opening range cone hurts structure accuracy. Left: overlapping histograms of cone % consumed at entry, split by correct (green) and incorrect (red) days, with a danger zone line at 65%. Right: bar chart of accuracy by cone consumption bucket (< 30%, 30-50%, 50-65%, > 65%) with accuracy rate and sample size annotations.',
-  'Focus on: (1) whether accuracy drops significantly above 65% cone consumption — this would validate a "do not enter if cone > 65% consumed" rule, (2) the distribution shapes — if incorrect days are concentrated above 50%, late entry is genuinely risky, (3) sample sizes in the right panel — with 39 days split across 4 buckets, each bucket may have n < 10 which limits conclusions, (4) whether the highest accuracy bucket is < 30% (entering early) or some intermediate range.',
+  'Histogram of the opening range cone % consumed at entry (x-axis, 10 bins of 10 points from 0% to 100%; y-axis: days), over every day that has the figure, with a dashed orange line at 65% consumed. The legend gives the day count (n); a day above 100% consumed lies outside the bins and is not drawn, though the legend count includes it. The chart is the distribution alone: it carries no outcome for any day.',
+  'Focus on: (1) the distribution shape — is entry concentrated early (under 30% consumed), spread across the cone, or piled up beyond the 65% line? (2) the share of days right of the 65% line — count the bars past it and state the share against the legend n, since this chart is the only evidence for how often entry comes late, (3) sample size — a bin with 1-2 days is an anecdote, so name the largest and smallest bins and do not read a shape into the small ones, (4) this chart carries no outcome, so it cannot say whether entering late helps or hurts: do not draw that conclusion, and if the underlying data holds no test of it, say the question cannot be answered from this plot.',
 )}
 
 ${plotRefBlock(
   'prev_day_transition',
   SRC_PREV_DAY_TRANSITION,
-  'Dual scatter examining day-over-day transitions. Left: previous day range (pts) vs today range (pts), with a diagonal "same range" reference line. Green dots = correct, Red X = incorrect. Right: previous day VIX change vs today range, colored by VIX change direction (red = VIX rose yesterday, green = VIX fell). Red X markers overlay for failures.',
-  'Focus on: (1) range persistence — do wide-range days follow wide-range days? The diagonal reference line makes this easy to see. A wide-range day often follows a high-VIX day, so also ask whether the persistence survives once VIX is known: compare days at a similar VIX level before calling it an effect, (2) whether failures cluster after previous wide-range days — report what the plot shows, without assuming that prev_day_range_pts predicts failures, (3) VIX momentum — do days after VIX spikes (right panel, positive x-axis) tend to produce wider ranges? (4) whether failures cluster after VIX spikes specifically, and whether that holds once the VIX level is known, (5) the relationship between the two panels — does range persistence and VIX momentum tell the same story or different stories?',
-)}
-
-${plotRefBlock(
-  'confidence_over_time',
-  SRC_CONFIDENCE_OVER_TIME,
-  'Rolling accuracy time series showing overall accuracy (solid blue), HIGH confidence accuracy (dashed green), and MODERATE confidence accuracy (dashed orange) over the chronological sequence of labeled days. Red triangle markers at y=0 mark each failure day. Cyan dotted line at 90% shows the profitability target. Rolling windows are 10-day (overall) and 7-day (per-confidence).',
-  'Focus on: (1) whether the overall rolling accuracy is stable above 90% or shows drift below — dips below 90% threaten profitability at 9:1 risk/reward, (2) whether HIGH confidence accuracy remains separated above MODERATE — if they converge, the confidence system is losing calibration, (3) the timing of failure markers — are failures clustered (regime issue) or distributed (random noise)? (4) any recent downtrend in the rolling lines — this would indicate the model is degrading and rules need recalibration, (5) whether the system showed improvement after specific calibration updates (look for step-changes in accuracy).',
-)}
-
-${plotRefBlock(
-  'feature_importance_comparison',
-  SRC_FEATURE_IMPORTANCE_COMPARISON,
-  'Side-by-side comparison of two feature ranking methods. Left: EDA point-biserial correlation with structure correctness (normalized |r|, top 15 features). The left panel ranks no column from the end-of-day (post-cut), retired or outcome sets. Right: XGBoost gain (normalized, top 10 features) of the newest morning-safe model run. There may be no such run: then the right panel holds only the text "No morning-safe model run yet", with no bars, and there is no model to compare the left ranking against. When it has bars, features in both top lists have cyan borders, indicating agreement between statistical correlation and ML-learned importance; the border matches by plain column name (the num__ or cat__ prefix of a saved XGBoost name is cut first). The eda section of the underlying data may list columns this chart leaves out: its entries tagged "end of day (research)" are not drawn.',
-  'If the right panel is the "No morning-safe model run yet" placeholder, there is no model to compare: say so in one sentence, analyze the left ranking alone, and skip points (1) and (2), which need the right panel. Do not describe an XGBoost ranking from any other source. Focus on: (1) features with cyan borders — these are the highest-confidence predictors because both statistical and ML methods agree, (2) features that rank high in EDA but low in XGBoost (or vice versa) — these may have non-linear effects that one method captures but not the other, (3) which features rank at the top, and whether gamma_asymmetry_10ct and gex_vol (which the live system prompt treats as context only) deserve more weight than that — judge from the plot, and do not assume either belongs near the top, (4) any surprising features in the top 5 — features that were not expected to be predictive may reveal new trading signals, (5) whether dark pool or max pain features appear — their absence would confirm the EDA finding that they lack standalone predictive power.',
-)}
-
-${plotRefBlock(
-  'backtest_equity',
-  SRC_BACKTEST_EQUITY,
-  'Equity curve comparing three strategies: (1) Claude Analysis — uses the actual recommended structure with confidence-based sizing (2x on HIGH, 1x on MODERATE/LOW), (2) Majority Class — always trades the most common structure (CCS) at 2x sizing, (3) Equal Size — uses the recommended structure but always 1 contract. Each strategy trades a 20-pt-wide credit spread with $2.00/contract credit and $1,800 max loss. Red shaded area shows the maximum drawdown period for Claude Analysis. Metrics box shows total P&L, win rate, profit factor, max drawdown, and avg win/loss.',
-  'Focus on: (1) whether Claude Analysis outperforms the majority-class baseline — if not, the structure selection is not adding value beyond "always trade CCS," (2) whether confidence-based sizing (Claude Analysis vs Equal Size) adds P&L — this validates the sizing tier system, (3) the max drawdown depth and duration — at 9:1 risk/reward, a 2-loss streak creates a deep drawdown that requires 18 wins to recover, (4) the profit factor — must be > 1.0 for profitability, ideally > 2.0, (5) the shape of the equity curve — smooth upward slope = consistent, jagged with deep drawdowns = fragile system.',
+  'Dual scatter examining day-over-day transitions. Left: previous day range (pts) vs today range (pts), blue dots, with a diagonal "same range" reference line. Right: previous day VIX change vs today range, colored by VIX change direction (red = VIX rose yesterday, green = VIX fell), with a vertical line at zero.',
+  'Focus on: (1) range persistence — do wide-range days follow wide-range days? The diagonal reference line makes this easy to see. A wide-range day often follows a high-VIX day, so also ask whether the persistence survives once VIX is known: compare days at a similar VIX level before calling it an effect, (2) the spread around the diagonal — how many days sit well above it (a calm day followed by a wide one) and how many below — report what the plot shows, without assuming that prev_day_range_pts predicts the next range, (3) VIX momentum — do days after VIX spikes (right panel, positive x-axis) tend to produce wider ranges? (4) whether the widest-range days follow VIX spikes specifically, and whether that holds once the VIX level is known, (5) the relationship between the two panels — does range persistence and VIX momentum tell the same story or different stories?',
 )}
 
 ${plotRefBlock(
   'clusters_pca',
   SRC_CLUSTERS_PCA,
   'PCA scatter plot of trading days in PC1 vs PC2 space, colored by K-Means cluster assignment. Each point is annotated with its date (MM/DD format). 95% confidence ellipses show the spread of each cluster. The PCA used 85% variance retention from 100+ features preprocessed with median imputation and standard scaling. K-Means used n_init=20 for stable centroids.',
-  'Focus on: (1) cluster separation — well-separated ellipses with minimal overlap indicate genuine day types, overlapping clusters suggest the structure is weak with this sample size, (2) outlier days — points far from their cluster center may be misclassified or represent rare regime conditions, (3) the date annotations — do cluster members share temporal proximity (regime-based clustering) or are they distributed across the dataset (feature-based clustering)? (4) whether any cluster contains a disproportionate number of failure days (check by cross-referencing dates with the timeline plot), (5) the number of clusters (k) and whether it seems appropriate for 39 days — k > 4 is almost certainly overfitting.',
+  'Focus on: (1) cluster separation — well-separated ellipses with minimal overlap indicate genuine day types, overlapping clusters suggest the structure is weak with this sample size, (2) outlier days — points far from their cluster center may be misclassified or represent rare regime conditions, (3) the date annotations — do cluster members share temporal proximity (regime-based clustering) or are they distributed across the dataset (feature-based clustering)? (4) whether any cluster is dominated by wide-range days (check by cross-referencing dates with the orange bars of the timeline plot, ranges of 100 pts or more), (5) the number of clusters (k) and whether it seems appropriate for the day counts in the legend — a k that leaves a cluster of only a handful of days is overfitting.',
 )}
 
 ${plotRefBlock(
@@ -1052,38 +879,17 @@ ${plotRefBlock(
 )}
 
 ${plotRefBlock(
-  'structure_by_vix',
-  SRC_STRUCTURE_BY_VIX,
-  'Grouped bar chart showing structure type accuracy (PCS/CCS/IC) across VIX regime buckets (<15 calm, 15-20 normal, 20-25 elevated, 25+ high). Each cluster of bars = one VIX regime; bars within each cluster = accuracy for PCS, CCS, and IC respectively. Reference lines at 80% (profitability target) and 50% (break-even). This reveals whether structure selection accuracy is regime-dependent — for example, whether CCS accuracy degrades in elevated VIX (when directional calls are harder) while PCS remains strong.',
-  'Focus on: (1) which structure is most regime-sensitive — a structure whose bar heights vary greatly across VIX buckets is unreliable and should be sized down in high-VIX regimes; name the structure and the accuracy range, (2) whether the 80% profitability threshold is met for each structure in the 15-20 VIX bucket (the most common regime) — this is the primary operating regime and its accuracy determines baseline sizing, (3) the elevated (20-25) VIX bucket — if accuracy drops below 80% there, the trading rule should require higher confirmation signals in that regime, (4) CRITICAL sample size: with ~39 total days split across 3-4 buckets and 3 structures, many cells have n < 5; state the smallest n visible and whether any bar should be ignored for being a single-day anecdote, (5) whether one VIX regime uniformly dominates all others (all three structures accurate) — that would be the ideal operating environment to over-size, while regimes with mixed accuracy should reduce sizing.',
-)}
-
-${plotRefBlock(
-  'rolling_accuracy',
-  SRC_ROLLING_ACCURACY,
-  '10-day rolling accuracy time series over the chronological sequence of labeled trading days. The line shows smoothed accuracy over the most recent 10 days; the green fill above the overall mean and red fill below reveal periods of outperformance and underperformance. The dashed horizontal overall mean line (~92% from the static system context) is the benchmark. This is the primary drift-detection plot: a sustained red fill over 10+ days signals model degradation or regime change.',
-  'Focus on: (1) whether the rolling accuracy is currently above or below the overall mean — state the approximate current value and direction of the last slope, (2) any extended red-fill periods (rolling accuracy below mean for 5+ days) — these indicate regime changes where the model struggled; identify the date range and magnitude of the dip, (3) whether the rolling accuracy is trending up or down toward the end of the time series — a downward trend at the tail signals emerging degradation that warrants investigation before it reaches statistical significance, (4) the amplitude of oscillation — if accuracy swings between 70-100% on a 10-day window with only 40 days of data, the rolling window is too small to be reliable; note whether the fill area oscillates rapidly or shows sustained trends, (5) whether accuracy drops align with any patterns observable in other plots (e.g., high-VIX periods, wider range days) — cross-reference if the timing is consistent.',
-)}
-
-${plotRefBlock(
   'flow_by_vix',
   SRC_FLOW_BY_VIX,
-  "Grouped bar chart comparing the top 4 flow sources' direction accuracy across VIX regime buckets. Each regime bucket is a cluster of 4 bars (one per flow source). This reveals whether flow signals degrade in elevated volatility — for example, whether Market Tide accuracy drops from 61% in 15-20 VIX to near-50% in 20-25 VIX, which would justify down-weighting flow signals in high-vol sessions. The 50% dashed reference line marks coin-flip accuracy.",
-  'Focus on: (1) which flow sources are most regime-stable — a source whose accuracy stays above 55% across all VIX buckets is a reliable all-weather signal vs one that is only useful in calm conditions; name the sources in both categories, (2) whether any source actually improves accuracy in elevated VIX (potentially anti-correlated with vol) — this would be a contrarian signal worth elevating in the live prompt during high-VIX sessions, (3) whether the 15-20 VIX bucket (most common regime) shows meaningful differentiation between sources — if accuracy ranges from 45-70% in that bucket, the spread validates the source ranking system, (4) CRITICAL sample size: with ~39 total days split across 3-4 VIX buckets, each bucket may have n=10-15 days; at n=10, Wilson CI half-width is ±15pp, meaning 61% accuracy has CI of [46%, 76%] — flag any bar where the implied CI overlaps 50%, (5) whether the flow reliability ranking from the flow_reliability plot holds within each VIX bucket — if Market Tide is ranked #1 overall but drops to #3 in elevated VIX, say whether the plot supports ranking the sources differently by VIX bucket, without assuming the live prompt ranking is right.',
-)}
-
-${plotRefBlock(
-  'pnl_distribution',
-  SRC_PNL_DISTRIBUTION,
-  'P&L distribution histograms from the backtest, one subplot per trading structure (PCS/CCS/IC). Each bar is green if its P&L bin is positive, red if negative. A white dashed line marks zero (break-even); an orange dashed line marks the mean P&L. The corner annotation shows total accumulated P&L for each structure. Win rates and trade counts are in the subplot titles. This shows the distribution shape — bimodal (win/loss binary from spreads), right-skewed, or surprisingly wide — which affects Kelly sizing and drawdown expectations.',
-  'Focus on: (1) the bimodality pattern — credit spread P&L should cluster near +$200 (max credit) and -$1,800 (max loss) creating two distinct humps; if the distribution is smooth/normal, the backtest may have position sizing artifacts, (2) the win/loss count ratio embedded in the bar sizes — cross-validate against win_rate stated in the title, (3) whether any structure has a right-skewed outlier (large positive P&L) that suggests leveraged winners — this would be inconsistent with defined-risk credit spreads and warrants investigation, (4) the mean P&L line position — if the orange line is to the right of zero, expected value per trade is positive; name the approximate value and multiply by trade count for annualized expectation, (5) cross-structure comparison: which structure has the cleanest bimodal distribution (fewest partial fills or adjustment trades), and does the structure with highest win_rate also show the best total P&L — if not, the win rate may be misleading due to different premium sizes.',
+  "Grouped bar chart comparing the top 4 flow sources' direction accuracy across VIX regime buckets. Each flow source is a group of 4 bars, one per VIX regime (the legend, titled VIX Regime, gives the colors). This reveals whether flow signals degrade in elevated volatility — for example, whether Market Tide accuracy drops from 61% in 15-20 VIX to near-50% in 20-25 VIX, which would justify down-weighting flow signals in high-vol sessions. The 50% dashed reference line marks coin-flip accuracy.",
+  'Focus on: (1) which flow sources are most regime-stable — a source whose accuracy stays above 55% across all VIX buckets is a reliable all-weather signal vs one that is only useful in calm conditions; name the sources in both categories, (2) whether any source actually improves accuracy in elevated VIX (potentially anti-correlated with vol) — this would be a contrarian signal worth elevating in the live prompt during high-VIX sessions, (3) whether the 15-20 VIX bucket (most common regime) shows meaningful differentiation between sources — if accuracy ranges from 45-70% in that bucket, the spread validates the source ranking system, (4) CRITICAL sample size: the total days are split across 3-4 VIX buckets, so each bucket holds only a fraction of dataset.total_days, and the plot prints no n per bar; at n=10, Wilson CI half-width is ±15pp, meaning 61% accuracy has CI of [46%, 76%] — flag any bar where the implied CI overlaps 50%, (5) whether the flow reliability ranking from the flow_reliability plot holds within each VIX bucket — if Market Tide is ranked #1 overall but drops to #3 in elevated VIX, say whether the plot supports ranking the sources differently by VIX bucket, without assuming the live prompt ranking is right.',
 )}
 
 ${plotRefBlock(
   'cluster_transitions',
   SRC_CLUSTER_TRANSITIONS,
   "Markov transition probability heatmap for day-type clusters. Each row is a 'from' cluster (today's day type); each column is a 'to' cluster (next trading day's type). Cell (i,j) = P(next day is cluster j | today is cluster i). Row sums to 1.0. High diagonal values indicate regime persistence (today's cluster predicts tomorrow's cluster). High off-diagonal values indicate systematic regime rotation. This is operationally important: if you are in a low-volatility cluster today with 80% probability of staying tomorrow, you have advance notice to continue current strategy sizing.",
-  'Focus on: (1) diagonal dominance — if diagonal cells are all > 0.5, regime persistence is the rule and yesterday\'s cluster is predictive; state the minimum diagonal value and which cluster is LEAST persistent (most likely to switch), (2) the specific high off-diagonal transitions — if cluster 0 → cluster 1 has p=0.60, this is an actionable signal: when in cluster 0, prepare for cluster 1 conditions the next day; name any off-diagonal cell above 0.3 and state its trading implication, (3) whether any cluster is a "trap" state — a cluster where almost all transitions go to a single other cluster (one dominant off-diagonal) would indicate a predictable forced rotation, (4) CRITICAL sample size: with ~39 trading days and k=2-3 clusters, the most common cluster may have 25 days and the rarest 5 days; at n=5 transitions, each cell\'s empirical probability has a 95% CI of roughly ±40%; flag cells based on small n before drawing operational conclusions, (5) whether the transition probabilities align with the VIX regime dynamics observed in other plots — if high-VIX clusters show lower self-transition rates (more unstable), that confirms VIX as a regime-change predictor and warrants heightened monitoring.',
+  'Focus on: (1) diagonal dominance — if diagonal cells are all > 0.5, regime persistence is the rule and yesterday\'s cluster is predictive; state the minimum diagonal value and which cluster is LEAST persistent (most likely to switch), (2) the specific high off-diagonal transitions — if cluster 0 → cluster 1 has p=0.60, this is an actionable signal: when in cluster 0, prepare for cluster 1 conditions the next day; name any off-diagonal cell above 0.3 and state its trading implication, (3) whether any cluster is a "trap" state — a cluster where almost all transitions go to a single other cluster (one dominant off-diagonal) would indicate a predictable forced rotation, (4) CRITICAL sample size: with k clusters spread over the days in the dataset, the rarest cluster may hold only a handful of days (read the counts from the clusters_pca legend); at n=5 transitions, each cell\'s empirical probability has a 95% CI of roughly ±40%; flag cells based on small n before drawing operational conclusions, (5) whether the transition probabilities align with the VIX regime dynamics observed in other plots — if high-VIX clusters show lower self-transition rates (more unstable), that confirms VIX as a regime-change predictor and warrants heightened monitoring.',
 )}
 
 ${plotRefBlock(

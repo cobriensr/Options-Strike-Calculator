@@ -10,16 +10,11 @@ vi.mock('../_lib/plot-analysis-calibration.js', () => ({
     flow_reliability: '',
     gex_vs_range: '',
     timeline: '',
-    structure_confidence: '',
     day_of_week: '',
     stationarity: '',
-    failure_heatmap: '',
     dark_pool_vs_range: '',
     cone_consumption: '',
     prev_day_transition: '',
-    confidence_over_time: '',
-    feature_importance_comparison: '',
-    backtest_equity: '',
     clusters_pca: '',
     clusters_heatmap: '',
     pin_settlement: '',
@@ -66,6 +61,58 @@ function tagText(block: string, tag: string): string {
 function tokens(text: string, pattern: RegExp): string[] {
   return (text.match(pattern) ?? []).sort();
 }
+
+/** The 27 plots of the carousel: the ones the prompt describes. */
+const CAROUSEL_PLOTS = [
+  'correlations',
+  'range_by_regime',
+  'flow_reliability',
+  'flow_by_vix',
+  'gex_vs_range',
+  'timeline',
+  'day_of_week',
+  'stationarity',
+  'dark_pool_vs_range',
+  'cone_consumption',
+  'prev_day_transition',
+  'clusters_pca',
+  'clusters_heatmap',
+  'cluster_transitions',
+  'pin_settlement',
+  'pin_time_decay',
+  'pin_composite',
+  'flow_q1_distributions',
+  'flow_q2_time_of_day',
+  'flow_q3_directional',
+  'flow_q4_returns_by_rule',
+  'flow_q5_premium_vs_return',
+  'nope_direction_by_sign',
+  'nope_mt_agreement',
+  'nope_flips_vs_range',
+  'nope_cumdelta_vs_move',
+  'nope_magnitude_vs_move',
+];
+
+/** The 8 plots built on the review grade, pulled on 2026-12-04. */
+const PULLED_PLOTS = [
+  'structure_by_vix',
+  'rolling_accuracy',
+  'structure_confidence',
+  'failure_heatmap',
+  'confidence_over_time',
+  'feature_importance_comparison',
+  'backtest_equity',
+  'pnl_distribution',
+];
+
+/** The 5 plots that kept their place after the grade was stripped from them. */
+const STRIPPED_PLOTS = [
+  'gex_vs_range',
+  'timeline',
+  'dark_pool_vs_range',
+  'cone_consumption',
+  'prev_day_transition',
+];
 
 describe('plot-analysis-prompts.ts', () => {
   // ============================================================
@@ -146,6 +193,263 @@ describe('plot-analysis-prompts.ts', () => {
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('"what_it_means"');
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('"how_to_apply"');
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('"watch_out_for"');
+    });
+  });
+
+  // ============================================================
+  // The review grade carries hindsight, so no chart, description or number
+  // in the prompt is built on it
+  // (docs/superpowers/specs/2026-12-04-ml-pull-hindsight-grade-outputs-design.md)
+  // ============================================================
+  describe('review grade is out of the prompt', () => {
+    // analyze-plots.ts sends PLOT_ANALYSIS_SYSTEM_PROMPT as the `system` text of
+    // every call, so this is the whole text Claude reads about the grade.
+    it.each([
+      'structure_correct',
+      'recommended_structure',
+      'label_confidence',
+      'structure correctness',
+      'Overall accuracy',
+      'majority class',
+    ])('the assembled system prompt never says "%s"', (term) => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT.toLowerCase()).not.toContain(
+        term.toLowerCase(),
+      );
+    });
+
+    it('says in the trading context that the review grades are not used, and why', () => {
+      const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
+        '<trading_system_context>',
+      );
+      const end = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
+        '</trading_system_context>',
+      );
+      const context = PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, end);
+
+      expect(context).toContain('The review grades are not used.');
+      expect(context).toContain(
+        'with perfect hindsight of how the day settled',
+      );
+      expect(context).toContain(
+        'If the underlying data still holds such a figure, do not quote it',
+      );
+    });
+
+    it('takes the day count from the data, and names no fixed day count', () => {
+      const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
+        '<trading_system_context>',
+      );
+      const end = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
+        '</trading_system_context>',
+      );
+
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, end)).toContain(
+        'dataset.total_days',
+      );
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toMatch(
+        /\b(?:36|39|40)\+? (?:total |trading |labeled )?days\b/,
+      );
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain('n=36');
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain('/36');
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain('~39');
+    });
+
+    it('gives the significance cut as a function of n, not at one stale n', () => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain(
+        '|r| must exceed about 2/sqrt(n) for p<0.05',
+      );
+    });
+
+    it('lists no majority-class baseline, and names the up-day rate and the coin flip', () => {
+      const line = PLOT_ANALYSIS_SYSTEM_PROMPT.split('\n').find((l) =>
+        l.startsWith('- Always compare against the relevant baseline'),
+      );
+
+      expect(line).toBeDefined();
+      expect(line).not.toMatch(/majority/i);
+      expect(line).toContain('up-day rate');
+      expect(line).toContain('coin flip (50%)');
+    });
+
+    it('gives the deduplication example without the gamma_asymmetry figure', () => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain('gamma_asymmetry r=');
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain('-0.997');
+    });
+
+    it('holds a plot_reference block for exactly the 27 carousel plots', () => {
+      const names = [
+        ...PLOT_ANALYSIS_SYSTEM_PROMPT.matchAll(
+          /<plot_reference name="([^"]+)">/g,
+        ),
+      ].map((m) => m[1]);
+
+      expect([...names].sort()).toEqual([...CAROUSEL_PLOTS].sort());
+      expect(names).toHaveLength(27);
+    });
+
+    it.each(PULLED_PLOTS)(
+      '%s, a pulled plot, has no plot_reference block',
+      (name) => {
+        expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
+          `<plot_reference name="${name}">`,
+        );
+      },
+    );
+
+    it.each([
+      'def plot_structure_by_vix',
+      'def plot_rolling_accuracy',
+      'def plot_structure_confidence',
+      'def plot_failure_heatmap',
+      'def plot_confidence_over_time',
+      'def plot_feature_importance_comparison',
+      'def plot_equity_curves',
+      'def plot_pnl_distribution',
+      'plot_structure_by_vix',
+    ])('carries no source code for the pulled chart: %s', (code) => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(code);
+    });
+
+    it('names no backtest, and no Claude Analysis equity curve', () => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toMatch(/\bbacktest\b/i);
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain('Claude Analysis');
+    });
+
+    it.each(STRIPPED_PLOTS)(
+      '%s, a stripped chart, says nothing of correctness, misses or accuracy',
+      (name) => {
+        expect(plotBlock(name)).not.toMatch(
+          /correct|accura|\bmiss|fail|wrong/i,
+        );
+      },
+    );
+
+    it('sends clusters_pca to the timeline’s wide-range bars, not to failure days', () => {
+      const g = tagText(plotBlock('clusters_pca'), 'analysis_guidance');
+
+      expect(g).not.toMatch(/fail/i);
+      expect(g).toContain(
+        'whether any cluster is dominated by wide-range days (check by cross-referencing dates with the orange bars of the timeline plot, ranges of 100 pts or more)',
+      );
+    });
+
+    it('leaves the flow_by_vix block without the pulled chart’s name, and describes its real layout', () => {
+      const block = plotBlock('flow_by_vix');
+      const context = tagText(block, 'feature_context');
+
+      expect(block).not.toContain('structure_by_vix');
+      expect(block).toContain(
+        'Bar colors: one per VIX regime (green <15, blue 15-20, orange 20-25, red 25+)',
+      );
+      expect(block).toContain('X-axis: one group per flow source');
+      expect(context).toContain(
+        'Each flow source is a group of 4 bars, one per VIX regime',
+      );
+    });
+  });
+
+  // ============================================================
+  // The five charts that carried the grade are drawn without it
+  // (ml/src/visualize.py, pulled 2026-12-04)
+  // ============================================================
+  describe('the five stripped charts track visualize.py', () => {
+    describe('gex_vs_range', () => {
+      it('is one scatter colored by charm pattern, with no correctness panel', () => {
+        const block = plotBlock('gex_vs_range');
+        const context = tagText(block, 'feature_context');
+
+        expect(block).toContain(
+          'subset = df[["gex_oi_t1", "day_range_pts", "charm_pattern"]].dropna()',
+        );
+        expect(block).toContain('fig, ax = plt.subplots(figsize=(8, 6))');
+        expect(block).not.toContain('plt.subplots(1, 2');
+        expect(block).toContain('# One scatter, colored by charm pattern');
+        expect(context.startsWith('Scatter plot of GEX OI at T1')).toBe(true);
+        expect(context).not.toMatch(/dual|right panel|left panel/i);
+      });
+    });
+
+    describe('timeline', () => {
+      it('colors a bar orange from day_range_pts of 100 or more, not from a grade or range_category', () => {
+        const block = plotBlock('timeline');
+        const context = tagText(block, 'feature_context');
+
+        expect(block).toContain(
+          'Orange = day_range_pts >= EXTREME_RANGE_PTS (100), blue otherwise',
+        );
+        expect(block).toContain('not from range_category');
+        expect(context).toContain(
+          'orange when the day range was 100 pts or more and blue otherwise',
+        );
+        expect(block).not.toMatch(/PCS\/CCS\/IC|red shading|shading/i);
+      });
+
+      it('copies the footer of visualize.py: days, average range and the orange rule', () => {
+        expect(plotBlock('timeline')).toContain(
+          '# Footer: "N days  |  avg range X pts  |  orange bar = range of 100 pts or more"',
+        );
+      });
+    });
+
+    describe('dark_pool_vs_range', () => {
+      it('is one scatter colored by the S/R ratio, with no correctness panel', () => {
+        const block = plotBlock('dark_pool_vs_range');
+        const context = tagText(block, 'feature_context');
+
+        expect(block).toContain('fig, ax = plt.subplots(figsize=(8, 6))');
+        expect(block).not.toContain('plt.subplots(1, 2');
+        expect(block).toContain('# One scatter, colored by support/resistance');
+        expect(block).toContain(
+          'ax.set_title("DP Premium (EOD) vs Range, by S/R Ratio")',
+        );
+        expect(block).not.toContain('by Correctness');
+        expect(
+          context.startsWith('Scatter plot of dark pool total premium'),
+        ).toBe(true);
+        expect(context).not.toMatch(/dual|right panel|left panel/i);
+      });
+    });
+
+    describe('cone_consumption', () => {
+      it('is one histogram of every day with the figure, with no outcome split', () => {
+        const block = plotBlock('cone_consumption');
+        const context = tagText(block, 'feature_context');
+        const g = tagText(block, 'analysis_guidance');
+
+        expect(block).toContain('fig, ax = plt.subplots(figsize=(8, 5))');
+        expect(block).toContain('label=f"All days (n={len(has_data)})"');
+        expect(block).toContain('label="65% consumed"');
+        expect(block).toContain(
+          'ax.set_title("Cone Consumption Distribution")',
+        );
+        expect(block).toContain(
+          'fig.suptitle("How Much of the Opening Cone Is Used at Entry")',
+        );
+        expect(block).not.toContain('bucket');
+        expect(context.startsWith('Histogram of the opening range cone')).toBe(
+          true,
+        );
+        expect(context).toContain('over every day that has the figure');
+        expect(g).toContain(
+          'this chart carries no outcome, so it cannot say whether entering late helps or hurts',
+        );
+      });
+    });
+
+    describe('prev_day_transition', () => {
+      it('is two plain scatters, with no marker for a day’s outcome', () => {
+        const block = plotBlock('prev_day_transition');
+        const context = tagText(block, 'feature_context');
+
+        expect(block).toContain('# Blue dots');
+        expect(block).toContain(
+          '# Red dots = positive VIX change (vol rising)',
+        );
+        expect(block).toContain(
+          '# Green dots = negative VIX change (vol falling)',
+        );
+        expect(context).toContain('blue dots');
+      });
     });
   });
 
@@ -734,9 +1038,6 @@ describe('plot-analysis-prompts.ts', () => {
           'ax.set_title("DP Premium (EOD) vs Range, by S/R Ratio")',
         );
         expect(block).toContain(
-          'ax.set_title("DP Premium (EOD) vs Range, by Correctness")',
-        );
-        expect(block).toContain(
           'fig.suptitle("Dark Pool Institutional Activity (End of Day) and Day Outcomes")',
         );
         expect(block).not.toContain('"Dark Pool Total Premium ($B)"');
@@ -754,68 +1055,6 @@ describe('plot-analysis-prompts.ts', () => {
           'hindsight, not a signal anyone had at 10:00 CT',
         );
         expect(context).toContain('the models read the _10ct versions');
-      });
-    });
-
-    describe('feature_importance_comparison', () => {
-      const context = () =>
-        tagText(plotBlock('feature_importance_comparison'), 'feature_context');
-
-      it('says the left panel ranks no end-of-day, retired or outcome column, as visualize.py does', () => {
-        expect(context()).toContain(
-          'The left panel ranks no column from the end-of-day (post-cut), retired or outcome sets.',
-        );
-        expect(context()).not.toContain(
-          'ranks every numeric column of the table',
-        );
-      });
-
-      it('says the right panel is the newest morning-safe run, or the placeholder with no model to compare', () => {
-        expect(context()).toContain(
-          'XGBoost gain (normalized, top 10 features) of the newest morning-safe model run',
-        );
-        expect(context()).toContain(
-          'There may be no such run: then the right panel holds only the text "No morning-safe model run yet", with no bars, and there is no model to compare the left ranking against.',
-        );
-        expect(context()).not.toContain('Phase 2 classifier');
-        expect(context()).not.toContain('latest experiment file');
-      });
-
-      it('says the cyan border is drawn only with bars and matches by plain column name', () => {
-        expect(context()).toContain(
-          'When it has bars, features in both top lists have cyan borders',
-        );
-        expect(context()).toContain(
-          'the border matches by plain column name (the num__ or cat__ prefix of a saved XGBoost name is cut first)',
-        );
-      });
-
-      it('says the eda section may list columns the chart leaves out, its end-of-day entries not drawn', () => {
-        expect(context()).toContain(
-          'The eda section of the underlying data may list columns this chart leaves out: its entries tagged "end of day (research)" are not drawn.',
-        );
-        expect(context()).not.toContain('ranks more columns than this chart');
-      });
-
-      it('tells the analysis to say so and rank the left panel alone when the right panel is the placeholder', () => {
-        const g = tagText(
-          plotBlock('feature_importance_comparison'),
-          'analysis_guidance',
-        );
-
-        expect(g).toContain(
-          'If the right panel is the "No morning-safe model run yet" placeholder, there is no model to compare: say so in one sentence, analyze the left ranking alone, and skip points (1) and (2), which need the right panel. Do not describe an XGBoost ranking from any other source.',
-        );
-      });
-
-      it('copies the right panel of visualize.py: the newest morning-safe run, the placeholder, bars-only border', () => {
-        const block = plotBlock('feature_importance_comparison');
-
-        expect(block).toContain('newest_morning_safe_experiment()');
-        expect(block).toContain('"morning_safe": true');
-        expect(block).toContain('NO_MORNING_SAFE_RUN');
-        expect(block).toContain('"No morning-safe model run yet"');
-        expect(block).not.toContain('Read from latest ml/experiments');
       });
     });
 
@@ -983,22 +1222,11 @@ describe('plot-analysis-prompts.ts', () => {
         'A wide-range day often follows a high-VIX day, so also ask whether the persistence survives once VIX is known: compare days at a similar VIX level before calling it an effect',
       );
       expect(g).toContain(
-        'report what the plot shows, without assuming that prev_day_range_pts predicts failures',
+        'report what the plot shows, without assuming that prev_day_range_pts predicts the next range',
       );
       expect(g).toContain('whether that holds once the VIX level is known');
       expect(g).not.toContain('as a Tier 1 predictor');
       expect(g).not.toContain('would confirm VIX change as a caution signal');
-    });
-
-    it('feature_importance_comparison asks which features rank on top, not whether the hierarchy holds', () => {
-      const g = guidance('feature_importance_comparison');
-
-      expect(g).toContain(
-        'which features rank at the top, and whether gamma_asymmetry_10ct and gex_vol (which the live system prompt treats as context only) deserve more weight than that',
-      );
-      expect(g).toContain('do not assume either belongs near the top');
-      expect(g).not.toContain('signal hierarchy in the live system prompt');
-      expect(g).not.toContain('if the hierarchy is correct');
     });
 
     it('flow_by_vix asks whether the plot supports a different ranking by VIX bucket', () => {
@@ -1021,31 +1249,10 @@ describe('plot-analysis-prompts.ts', () => {
   });
 
   // ============================================================
-  // Plot reference blocks — all 20 must be present
+  // Plot reference blocks — all 27 must be present
   // ============================================================
   describe('plot reference blocks', () => {
-    const allPlots = [
-      'correlations',
-      'range_by_regime',
-      'flow_reliability',
-      'gex_vs_range',
-      'timeline',
-      'structure_confidence',
-      'day_of_week',
-      'stationarity',
-      'failure_heatmap',
-      'dark_pool_vs_range',
-      'cone_consumption',
-      'prev_day_transition',
-      'confidence_over_time',
-      'feature_importance_comparison',
-      'backtest_equity',
-      'clusters_pca',
-      'clusters_heatmap',
-      'pin_settlement',
-      'pin_time_decay',
-      'pin_composite',
-    ];
+    const allPlots = CAROUSEL_PLOTS;
 
     it('contains a plot_reference block for every plot', () => {
       for (const name of allPlots) {
@@ -1144,11 +1351,6 @@ describe('plot-analysis-prompts.ts', () => {
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('SPY ETF Tide');
     });
 
-    it('backtest_equity block contains equity curve code', () => {
-      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('plot_equity_curves');
-      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('Claude Analysis');
-    });
-
     it('carries no SHAP code, since the phase2_shap plot is gone', () => {
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain('generate_shap_plot');
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain('shap.TreeExplainer');
@@ -1193,9 +1395,9 @@ describe('plot-analysis-prompts.ts', () => {
       const matches = PLOT_ANALYSIS_SYSTEM_PROMPT.match(
         /<calibration_example\/>/g,
       );
-      // Should have one per plot (35 total)
+      // Should have one per plot (27 total)
       expect(matches).not.toBeNull();
-      expect(matches!.length).toBe(35);
+      expect(matches!.length).toBe(27);
     });
 
     it('does not contain filled calibration example tags when all empty', () => {
@@ -1236,25 +1438,17 @@ describe('plot-analysis-prompts.ts (with calibration)', () => {
         flow_reliability: '',
         gex_vs_range: '',
         timeline: '',
-        structure_confidence: '',
         day_of_week: '',
         stationarity: '',
-        failure_heatmap: '',
         dark_pool_vs_range: '',
         cone_consumption: '',
         prev_day_transition: '',
-        confidence_over_time: '',
-        feature_importance_comparison: '',
-        backtest_equity: '',
         clusters_pca: '',
         clusters_heatmap: '',
         pin_settlement: '',
         pin_time_decay: '',
         pin_composite: '',
-        structure_by_vix: '',
-        rolling_accuracy: '',
         flow_by_vix: '',
-        pnl_distribution: '',
         cluster_transitions: '',
         flow_q1_distributions: '',
         flow_q2_time_of_day: '',
@@ -1278,9 +1472,9 @@ describe('plot-analysis-prompts.ts (with calibration)', () => {
     );
 
     // Other plots should still use the self-closing tag
-    // 35 total plots - 1 filled (correlations) = 34 self-closing
+    // 27 total plots - 1 filled (correlations) = 26 self-closing
     const selfClosing = prompt.match(/<calibration_example\/>/g);
     expect(selfClosing).not.toBeNull();
-    expect(selfClosing!.length).toBe(34);
+    expect(selfClosing!.length).toBe(26);
   });
 });
