@@ -16,7 +16,7 @@ Scripts read `DATABASE_URL` from the environment, or from a `.env` file at the r
 ```bash
 cd ml
 make health        # Windows: make health PYTHON=.venv/Scripts/python
-make all           # health eda cluster visualize early backtest pin nope flow
+make all           # health eda cluster visualize early pin nope flow
 ```
 
 The Makefile defaults `PYTHON` to `.venv/Scripts/python` on Windows and `.venv/bin/python` elsewhere (chosen by `$(OS)`), so no override is needed on either. To run one script directly: `ml/.venv/bin/python ml/src/eda.py` (Windows: `ml/.venv/Scripts/python ml/src/eda.py`).
@@ -28,12 +28,11 @@ The Makefile defaults `PYTHON` to `.venv/Scripts/python` on Windows and `.venv/b
 | `cluster`                      | `src/clustering.py --plot`                                  |
 | `visualize`                    | `src/visualize.py`                                          |
 | `early` / `early-shap`         | `src/phase2_early.py` (`--shap` adds SHAP beeswarm plots)   |
-| `backtest`                     | `src/backtest.py`                                           |
 | `pin`                          | `src/pin_analysis.py`                                       |
 | `nope`                         | `src/nope_eda.py`                                           |
 | `flow`                         | `src/flow_eda.py`                                           |
 | `milestone`                    | `src/milestone_check.py`                                    |
-| `full`                         | health + all + backtest + milestone                         |
+| `full`                         | health + all + milestone                                    |
 | `test` / `test-cov` / `review` | pytest / pytest with a 70% coverage floor / lint + test-cov |
 | `lint` / `format`              | `ruff check --fix` + `ruff format` (write mode)             |
 | `clean`                        | deletes `plots/*.png`                                       |
@@ -66,13 +65,15 @@ ml/
 
 ## Data Flow
 
-The classic scripts (`explore`, `eda`, `clustering`, `phase2_early`, `backtest`, `visualize`, `health`) read the daily feature vector through `utils.load_data(sql)`, which runs whatever SQL the caller passes. They use the same three-table join:
+The classic scripts (`explore`, `eda`, `clustering`, `phase2_early`, `visualize`, `health`) read the daily feature vector through `utils.load_data(sql)`, which runs whatever SQL the caller passes. They use the same three-table join:
 
 ```text
 training_features (daily feature vector, 100+ columns)
   LEFT JOIN outcomes (settlement, OHLC, VIX close)
-  LEFT JOIN day_labels (Claude review labels, structure correctness)
+  LEFT JOIN day_labels (range and settlement labels, and the Claude review grade)
 ```
+
+The review grade (`recommended_structure`, `structure_correct`, `confidence`) comes from review-mode analyses, whose prompt asks for the best trade "with perfect hindsight". Since 2026-12-04 `eda.py`, `clustering.py` and `visualize.py` draw and save nothing derived from it, and the backtest, which traded that grade, is retired. Their load queries still select the columns. Spec: `docs/superpowers/specs/2026-12-04-ml-pull-hindsight-grade-outputs-design.md`.
 
 The `build-features.ts` cron job populates `training_features` daily post-close by aggregating data from 15+ upstream tables. `save_section_findings()` writes each script's results into `ml/findings.json` and merges that one section (never the whole file) into the `ml_findings` table, which the app's ML research carousel reads. Newer pipelines read other tables (see "Database Tables Used").
 
@@ -157,7 +158,7 @@ The unsuffixed columns (`gamma_wall_above_dist` and the rest, `charm_pattern`) a
 
 `dp_total_premium_10ct`, `dp_cluster_count_10ct`, `dp_top_cluster_dist_10ct`, `dp_support_premium_10ct`, `dp_resistance_premium_10ct`, `dp_support_resistance_ratio_10ct`, `dp_concentration_10ct` (`DARK_POOL_10CT_FEATURES`)
 
-`DARK_POOL_FEATURES` is the same seven names without the suffix, over every print of the day: end of day, for `eda.py` analysis 7 and the dark-pool plots.
+`DARK_POOL_FEATURES` is the same seven names without the suffix, over every print of the day: end of day, for `eda.py` analysis 5 and the dark-pool plots.
 
 Source: `dark_pool_prints` (SPY and QQQ off-lit prints from the uw-stream `off_lit_trades` channel; SPX levels are scaled from SPY), read through `api/_lib/dark-pool-query.ts` and aggregated daily by `build-features.ts`.
 
@@ -170,7 +171,7 @@ The same 15 figures are stored for the day itself (`opt_*`) and for the previous
 - today's open interest, as of today's open: `opt_call_oi`, `opt_put_oi`, `opt_oi_pcr`
 - the previous trading day's final figures: `prev_day_opt_call_volume`, `prev_day_opt_put_volume`, `prev_day_opt_call_premium`, `prev_day_opt_put_premium`, `prev_day_opt_bullish_premium`, `prev_day_opt_bearish_premium`, `prev_day_opt_call_vol_ask`, `prev_day_opt_put_vol_bid`, `prev_day_opt_vol_pcr`, `prev_day_opt_premium_ratio`, `prev_day_opt_call_vol_vs_avg30`, `prev_day_opt_put_vol_vs_avg30`
 
-**End of day: `OPTIONS_VOLUME_EOD_FEATURES` (12, known only after the close).** The same day's totals: `opt_call_volume`, `opt_put_volume`, `opt_call_premium`, `opt_put_premium`, `opt_bullish_premium`, `opt_bearish_premium`, `opt_call_vol_ask`, `opt_put_vol_bid`, `opt_vol_pcr`, `opt_premium_ratio`, `opt_call_vol_vs_avg30`, `opt_put_vol_vs_avg30`. No model reads them. After-the-fact research may compare a day's totals with that day's outcome (`eda.py` analysis 8 and the correlation and stationarity plots in `visualize.py`), and it labels them end of day.
+**End of day: `OPTIONS_VOLUME_EOD_FEATURES` (12, known only after the close).** The same day's totals: `opt_call_volume`, `opt_put_volume`, `opt_call_premium`, `opt_put_premium`, `opt_bullish_premium`, `opt_bearish_premium`, `opt_call_vol_ask`, `opt_put_vol_bid`, `opt_vol_pcr`, `opt_premium_ratio`, `opt_call_vol_vs_avg30`, `opt_put_vol_vs_avg30`. No model reads them. After-the-fact research may compare a day's totals with that day's outcome (`eda.py` analysis 6 and the correlation and stationarity plots in `visualize.py`), and it labels them end of day.
 
 `ml/tests/test_options_volume_groups.py` fails if an end-of-day column reaches either model's feature list or one of `clustering.py`'s name reads.
 
@@ -186,7 +187,7 @@ Source: Unusual Whales `/stock/SPX/options-volume` via `build-features.ts`, whic
 
 The models read `PCR_10CT_FEATURES`: `pcr_open`, `pcr_trend_t1_t2`, `pcr_max_10ct`, `pcr_min_10ct`, `pcr_range_10ct`, `pcr_spike_count_10ct`.
 
-`IV_PCR_FEATURES` (12) is unchanged, for research readers: `iv_open`, `iv_max`, `iv_range`, `iv_crush_rate`, `iv_spike_count`, `iv_at_t2`, `pcr_open`, `pcr_max`, `pcr_min`, `pcr_range`, `pcr_trend_t1_t2`, `pcr_spike_count`. Of these, `pcr_max`, `pcr_min`, `pcr_range` and `pcr_spike_count` are end of day. `iv_open` and `iv_at_t2` are retired (source stopped 2026-04-30), and `iv_max`, `iv_range`, `iv_spike_count` and `iv_crush_rate` are end-of-day figures from the same dead source. `eda.py` analysis 9 and the plots label them so.
+`IV_PCR_FEATURES` (12) is unchanged, for research readers: `iv_open`, `iv_max`, `iv_range`, `iv_crush_rate`, `iv_spike_count`, `iv_at_t2`, `pcr_open`, `pcr_max`, `pcr_min`, `pcr_range`, `pcr_trend_t1_t2`, `pcr_spike_count`. Of these, `pcr_max`, `pcr_min`, `pcr_range` and `pcr_spike_count` are end of day. `iv_open` and `iv_at_t2` are retired (source stopped 2026-04-30), and `iv_max`, `iv_range`, `iv_spike_count` and `iv_crush_rate` are end-of-day figures from the same dead source. `eda.py` analysis 7 and the plots label them so.
 
 Source: `iv_monitor` and `flow_ratio_monitor`, aggregated by `api/_lib/build-features-monitor.ts`. `flow_ratio_monitor` is written by `api/cron/monitor-flow-ratio.ts`. `iv_monitor` has had no live writer since 2026-04-30; only `scripts/backfill-iv-monitor.mjs` fills it.
 
@@ -232,19 +233,17 @@ Pulls all data from `training_features` + `outcomes` + `day_labels` and prints s
 
 ### eda.py
 
-Nine analysis sections:
+Seven analysis sections, then a key-findings summary:
 
 1. **Rule Validation** -- tests trading rules (GEX -> range, VIX1D inversion, charm patterns, flow agreement). The charm-pattern rule reads the end-of-day `charm_pattern` and says so
-2. **Confidence Calibration** -- is Claude's confidence predictive of accuracy?
-3. **Structure Outcomes** -- which structures work, failure pattern analysis (its failure-day table shows the end-of-day charm pattern and says so)
-4. **Feature Importance** -- point-biserial correlation with correctness, Kruskal-Wallis for range category, FDR correction. It ranks every numeric column, so each name that is not known at 10:00 CT carries `[after 10:00 CT]`, or the retired note, in its rows and takeaways
-5. **Charm Pattern Deep Dive (end of day)** -- charm x GEX interaction effects, over the day's last ladder
-6. **Flow Source Reliability** -- per-source direction prediction accuracy with Wilson CIs
-7. **Dark Pool Signal (end of day)** -- support/resistance ratio vs range, concentration analysis, over every print of the day
-8. **Options Volume & Premium (end of day)** -- the same day's end-of-day totals: PCR vs settlement, bullish/bearish premium splits, unusual volume detection. After-the-fact research; these totals are not known at 10:00 CT
-9. **IV & PCR Dynamics (IV monitor retired)** -- IV crush rate vs correctness, spike count vs range, PCR trend vs settlement. The IV subsections say "end of day" and "retired (source stopped 2026-04-30)", and only cover days up to then
+2. **Feature Importance** -- Kruskal-Wallis of each numeric column against the range category, with FDR correction. It ranks every numeric column, so each name that is not known at 10:00 CT carries `[after 10:00 CT]`, or the retired note, in its rows and takeaways
+3. **Charm Pattern Deep Dive (end of day)** -- range and settlement bias per pattern, charm x GEX interaction effects, over the day's last ladder
+4. **Flow Source Reliability** -- per-source direction prediction accuracy with Wilson CIs
+5. **Dark Pool Signal (end of day)** -- support/resistance ratio vs range, concentration analysis, over every print of the day
+6. **Options Volume & Premium (end of day)** -- the same day's end-of-day totals: PCR vs settlement, bullish/bearish premium splits, unusual volume detection. After-the-fact research; these totals are not known at 10:00 CT
+7. **IV & PCR Dynamics (IV monitor retired)** -- spike count vs range, PCR trend vs settlement. The IV subsections say "end of day" and "retired (source stopped 2026-04-30)", and only cover days up to then
 
-These analyses compare a day's own end-of-day columns with that day's outcome, which is after-the-fact research, and none of them changes the columns it reads.
+These analyses compare a day's own end-of-day columns with that day's outcome, which is after-the-fact research, and none of them changes the columns it reads. None reads the review grade: the confidence-calibration and structure-outcome analyses, the correctness predictors and the accuracy findings were pulled on 2026-12-04 (see "Data Flow"). `eda.dataset.labeled_days` counts the days with a range label.
 
 ### clustering.py
 
@@ -255,7 +254,7 @@ Phase 1 unsupervised analysis:
 - Silhouette, Calinski-Harabasz, Davies-Bouldin metrics
 - Leave-one-out stability check
 - Permutation test (is clustering better than chance?)
-- Chi-squared outcome association tests
+- Chi-squared outcome association tests, against the range category and the settlement direction
 - Cluster profiles include: volatility, GEX, flow, dark pool and charm pattern (the 10:00 CT versions, labeled "(10:00 CT)"), previous-day options PCR, calendar, outcomes. The profile and the cluster heatmap read no end-of-day or retired column, and a test spies on them
 - Reads no end-of-day or retired column. `charm_pattern_10ct` is one-hot encoded, and clustering has no strike-ladder or realized-vol group
 
@@ -271,38 +270,23 @@ Phase 2 supervised classification:
 - XGBoost feature importance; SHAP beeswarm plots with `make early-shap` (`--shap`)
 - Experiment results saved to `ml/experiments/`
 
-### backtest.py
-
-Simulates 0DTE credit spread trading:
-
-- Claude Analysis strategy (confidence-based sizing)
-- Majority Class baseline (always CCS)
-- Equal Size baseline (1 contract)
-- Equity curve plot with max drawdown highlighting
-- P&L distribution histogram per strategy
-- Profit factor, win rate, max drawdown metrics
-
 ### visualize.py
 
-Seventeen plots saved to `ml/plots/`:
+Eleven plots saved to `ml/plots/`:
 
 1. **correlations.png** -- feature correlation heatmap (incl. end-of-day dark pool, options, charm slope and IV columns, labeled `(EOD)` or `(retired)`)
 2. **range_by_regime.png** -- range by charm pattern (`(EOD)`), VIX regime, GEX regime
 3. **flow_reliability.png** -- flow source direction accuracy with Wilson CIs
-4. **structure_by_vix.png** -- structure accuracy per VIX regime
-5. **rolling_accuracy.png** -- 10-day rolling model accuracy with a drift indicator
-6. **flow_by_vix.png** -- flow signal reliability by VIX regime bucket
-7. **gex_vs_range.png** -- GEX scatter colored by charm pattern (`(EOD)`) and correctness
-8. **timeline.png** -- 4-panel daily overview (range, VIX, GEX, flow agreement)
-9. **structure_confidence.png** -- structure accuracy and confidence calibration
-10. **day_of_week.png** -- range distribution by day of week
-11. **stationarity.png** -- rolling means for VIX, GEX, flow, dark pool premium (EOD), options PCR (end of day), IV open (retired). Each end-of-day panel is titled "End-of-day total: not known at 10:00 CT" and the retired one "Retired: source stopped 2026-04-30"
-12. **failure_heatmap.png** -- GEX vs VIX heatmap colored by accuracy rate
-13. **dark_pool_vs_range.png** -- dark pool premium (end of day) vs range, colored by support/resistance ratio
-14. **cone_consumption.png** -- opening range cone consumption vs structure correctness
-15. **prev_day_transition.png** -- previous day range/VIX change vs current day outcomes
-16. **confidence_over_time.png** -- rolling accuracy by confidence level, for calibration drift
-17. **feature_importance_comparison.png** -- EDA correlation vs XGBoost gain for the top features
+4. **flow_by_vix.png** -- flow signal reliability by VIX regime bucket
+5. **gex_vs_range.png** -- GEX scatter colored by charm pattern (`(EOD)`)
+6. **timeline.png** -- 4-panel daily overview (range, VIX, GEX, flow agreement). A range bar is orange from 100 points, the EXTREME cut
+7. **day_of_week.png** -- range distribution by day of week
+8. **stationarity.png** -- rolling means for VIX, GEX, flow, dark pool premium (EOD), options PCR (end of day), IV open (retired). Each end-of-day panel is titled "End-of-day total: not known at 10:00 CT" and the retired one "Retired: source stopped 2026-04-30"
+9. **dark_pool_vs_range.png** -- dark pool premium (end of day) vs range, colored by support/resistance ratio
+10. **cone_consumption.png** -- distribution of the opening-range cone consumed at entry, over every day with the figure
+11. **prev_day_transition.png** -- previous day range/VIX change vs current day outcomes
+
+Six charts that drew the review grade were deleted on 2026-12-04 (structure accuracy by VIX, rolling accuracy, structure and confidence, the failure heatmap, confidence over time, and the feature-importance comparison, whose left panel ranked features against the grade), and five lost their grade panels or markers (`gex_vs_range`, `timeline`, `dark_pool_vs_range`, `cone_consumption`, `prev_day_transition`).
 
 ### health.py
 
@@ -357,7 +341,7 @@ On Windows, use `ml/.venv/Scripts/python` (or `.venv/Scripts/python` from `ml/`)
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
 | `training_features`                          | Classic scripts                                                                                                     | Daily feature vector (primary data source)    |
 | `outcomes`                                   | Classic scripts                                                                                                     | Settlement, OHLC, VIX close for labeling      |
-| `day_labels`                                 | Classic scripts                                                                                                     | Claude review labels, structure correctness   |
+| `day_labels`                                 | Classic scripts                                                                                                     | Range and settlement labels, review grade     |
 | `strike_exposures`                           | pin_analysis.py                                                                                                     | Per-strike gamma profiles at time checkpoints |
 | `oi_per_strike`                              | pin_analysis.py                                                                                                     | Daily open interest by strike                 |
 | `lottery_finder_fires`, `silent_boom_alerts` | `takeit/build_training_set.py`, `lottery_scoring.py`, `scripts/enrich_lottery_outcomes.py`, `cross_section_eda*.py` | Fire features and outcomes                    |
