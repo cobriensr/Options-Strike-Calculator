@@ -11,6 +11,19 @@ updates:
     # updates. Same setting on every ecosystem below.
     cooldown:
       default-days: 7
+    groups:
+      # Every package that changes how Prettier formats, in one PR, so a bump
+      # reformats the repo once. The hook formats only staged files, so such a
+      # PR fails CI's `prettier --check` and lists the files it rewrites: run
+      # `npm run format` and commit those files with the bump (owner,
+      # 2026-12-05; CI test split spec, "What the hook can't cover").
+      # @tailwindcss/vite moves with tailwindcss, which must match it.
+      prettier-output:
+        patterns:
+          - 'prettier'
+          - 'prettier-plugin-tailwindcss'
+          - 'tailwindcss'
+          - '@tailwindcss/*'
     ignore:
       # >=3.9.7 pulls @vercel/cli-config >=0.2.6, which inlines zod 4.1.11
       # where the package.json override can't reach it. Remove together
