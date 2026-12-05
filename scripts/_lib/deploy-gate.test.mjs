@@ -237,7 +237,7 @@ describe('the ci.yml reader', () => {
   });
 
   it('stops at the next job, so a later job key is never read', () => {
-    // `changes` has no job-level `if:`; `app`, the next job, has one.
+    // `changes` has no job-level `if:`; `checks`, the next job, has one.
     expect(ciJobField('changes', 'if')).toBeUndefined();
   });
 });

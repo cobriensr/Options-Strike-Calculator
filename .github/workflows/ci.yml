@@ -57,11 +57,19 @@ jobs:
               - 'tsconfig.api.json'
               - 'tsconfig.scripts.json'
               - 'vite.config.ts'
+              - 'vitest.shard.config.ts'
               - 'eslint.config.ts'
-              # review lints both (and type-checks e2e/). The e2e job also
-              # needs this job, so if app is skipped, e2e is skipped too.
+              # App Checks lints both (and type-checks e2e/). The e2e job has
+              # its own filter below and no longer waits on the app jobs.
               - 'e2e/**'
               - 'playwright.config.ts'
+              # Prettier's inputs, which App Checks runs with --check:
+              # .prettierrc and .prettierignore, and .gitignore, which Prettier
+              # honors. A pull request that changes only one of them still runs
+              # App Checks.
+              - '.prettierrc'
+              - '.prettierignore'
+              - '.gitignore'
               # api/__tests__/ml-findings-merge-pglite.test.ts reads the merge
               # SQL out of this Python file and runs it, so an edit to the
               # file must run this job (ml/** alone starts only the ml job).
@@ -243,8 +251,15 @@ jobs:
               - '.github/workflows/ci.yml'
               - '.github/workflows/e2e-nightly.yml'
 
-  app:
-    name: App Quality Gate
+  # The static half of the old single app job, which ran `npm run review` as
+  # one serial chain. These are the review:steps stages before Vitest, one step
+  # each so the run page names the stage that failed. They run beside the
+  # Vitest shards, and the app job below waits for both.
+  # scripts/_lib/ci-split.test.mjs keeps these steps equal to review:steps
+  # (with `prettier --check` for the local `--write`: CI must fail on an
+  # unformatted file, not rewrite it on the runner and pass).
+  checks:
+    name: App Checks
     needs: [changes]
     # Every push to main runs this job, whatever it changed: Vercel's build
     # trigger can't be predicted from the changed paths (it built the ml-only
@@ -252,12 +267,64 @@ jobs:
     # Gate. Pull requests keep the path filter above.
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.app == 'true'
     runs-on: ubuntu-latest
-    # Vitest with V8 coverage takes about 14.5 min on the 4-vCPU runner, after
-    # about 3.5 min of tsc, eslint and the build, so 20 min cancelled passing runs.
-    timeout-minutes: 30
+    # Expected about 5 min; the limit is at least 3x that and below the old 30.
+    timeout-minutes: 20
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-      # Vitest + V8 coverage across 330 test files pushes past Node's
+      # Kept from the old app job: its type-check, ESLint and build ran under
+      # this heap. Ubuntu runners have 16GB RAM; 6GB heap leaves ample OS
+      # headroom.
+      NODE_OPTIONS: '--max-old-space-size=6144'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check
+        run: npm run type-check
+
+      - name: ESLint
+        run: npx eslint . --cache --cache-strategy content --cache-location .cache/eslint/
+
+      - name: Prettier
+        run: npx prettier --check --cache --cache-location .cache/prettier/.prettier-cache "**/*.{ts,tsx,js,jsx,mjs,cjs}"
+
+      - name: Build
+        run: npx vite build
+
+      - name: Build output
+        run: node scripts/check-build-output.mjs
+
+  # The Vitest half of the old app job, split four ways because one run took
+  # over 13 min on the 4-vCPU runner. Vitest picks a shard by file count, and
+  # vitest.shard.config.ts keeps the coverage thresholds and reports off (a
+  # shard sees a quarter of the files). Each shard uploads its blob, and the
+  # app job merges them and checks the thresholds once. fail-fast is off so
+  # one failing shard doesn't hide the others' failures.
+  vitest:
+    name: App Tests (${{ matrix.shard }}/4)
+    needs: [changes]
+    # Same condition as App Checks.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    # Expected about 7 min for the heaviest shard; the limit is at least 3x
+    # that and below the old 30.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      # Vitest + V8 coverage across 970 test files pushes past Node's
       # default ~4GB old-space ceiling. Ubuntu runners have 16GB RAM;
       # 6GB heap leaves ample OS headroom.
       NODE_OPTIONS: '--max-old-space-size=6144'
@@ -274,17 +341,81 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # No separate `npm run build` step: review already runs its type checks
-      # and vite build, and Vercel runs the real build on every push.
-      - name: Review (tsc + eslint + prettier + build + vitest + coverage floors)
-        run: npm run review
+      - name: Vitest shard
+        run: npx vitest run --coverage --config vitest.shard.config.ts --shard=${{ matrix.shard }}/4 --reporter=default --reporter=blob --reporter=github-actions
+
+      # The blob folder starts with a dot, which the action skips unless told
+      # not to. A shard that passed but wrote no blob fails here, so the merge
+      # never runs on three. retention-days: long enough to re-run a failed
+      # job, short for blobs that each carry the whole coverage map.
+      # overwrite: a re-run uploads under a name the first attempt holds.
+      - name: Upload blob
+        uses: actions/upload-artifact@v7
+        with:
+          name: vitest-blob-${{ matrix.shard }}
+          path: .vitest-reports/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # The merge and the gate the Deploy Gate reads, so its id and its name stay.
+  # `needs` makes it run only after App Checks and every shard passed: one
+  # failed leg skips it, and a skipped app job fails the Deploy Gate. It merges
+  # the shards' blobs under the base vite.config.ts, which checks the coverage
+  # thresholds and writes lcov.info, then runs the per-file floor on it.
+  app:
+    name: App Quality Gate
+    needs: [changes, checks, vitest]
+    # Same condition as App Checks.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    # Expected about 2.5 min; the limit is at least 3x that.
+    timeout-minutes: 15
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      # The merge loads every shard's coverage map.
+      NODE_OPTIONS: '--max-old-space-size=6144'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      # pattern: without it merge-multiple would also pull a Playwright
+      # report, and Vitest's blob reader throws on any entry that isn't a blob.
+      - name: Download shard blobs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: vitest-blob-*
+          merge-multiple: true
+          path: .vitest-reports/
+
+      # Vitest merges whatever blobs it finds and never checks that every
+      # shard is there, so a lost blob would show only as a coverage miss.
+      - name: Every shard's blob arrived
+        run: test "$(ls .vitest-reports | wc -l)" -eq 4
+
+      - name: Merge shards (thresholds, lcov)
+        run: npx vitest run --coverage --merge-reports
+
+      - name: Coverage floor
+        run: node scripts/check-coverage-floor.mjs
 
   # The audit has its own job, outside the Deploy Gate's `needs`: a newly
   # published advisory turns CI red but must not hold a code fix's deploy.
   audit:
     name: Security Audit
     needs: [changes]
-    # Same condition as the app job, which it was split from.
+    # Same condition as the app jobs (App Checks, App Tests and App Quality
+    # Gate), which it was split from.
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.app == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -309,9 +440,15 @@ jobs:
         # project's own gate rots (AUD-H5).
         run: npm run audit
 
+  # Two shards, each on its own runner with its own dev server. E2E needs
+  # `changes` alone, so it runs beside the app jobs and not after them: it
+  # needs nothing from them (the specs run against the dev server), and the
+  # Deploy Gate still reads both verdicts. A failed leg makes this job's result
+  # `failure` for the Deploy Gate; fail-fast is off so the run lists every
+  # failing leg.
   e2e:
-    name: E2E Tests
-    needs: [changes, app]
+    name: E2E Tests (${{ matrix.shard }}/2)
+    needs: [changes]
     # Chromium only, on PRs + pushes to main + manual dispatch, when a file
     # the browser loads changes (see the e2e filter above; api/-only changes
     # skip it). All three browsers run nightly in e2e-nightly.yml.
@@ -320,7 +457,13 @@ jobs:
     # 1.60 can't install its browsers there. Back to ubuntu-latest once the
     # installed Playwright supports it. e2e-nightly.yml carries the same pin.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Expected about 5.5 min a leg; the limit is at least 3x that and below the
+    # old 30.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
     steps:
@@ -339,29 +482,35 @@ jobs:
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
-      # Own timeout below the job's 30, so a hung run still leaves time for
+      # Own timeout below the job's 20, so a hung run still leaves time for
       # the report upload.
       - name: Run E2E tests
-        timeout-minutes: 25
-        run: npx playwright test --project=chromium
+        timeout-minutes: 15
+        run: npx playwright test --project=chromium --shard=${{ matrix.shard }}/2
 
       # always(), not !cancelled(): a timed-out run is the one whose report
       # is needed most, and !cancelled() skipped it when the job timed out.
+      # One report per shard, and overwrite: a re-run uploads under a name the
+      # first attempt holds. The app job's blob download uses a pattern, so it
+      # never pulls these.
       - name: Upload report
         uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.shard }}
           path: playwright-report/
           retention-days: 14
+          overwrite: true
 
   # The one check Vercel's Deployment Checks wait on before a main build goes
   # live (spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design
-  # 5). It passes when the app job passed and E2E passed or had nothing to run,
-  # and every earlier push's CI run has finished, so builds go live in push
-  # order. always(): it reports on every push, so a failed or skipped job
-  # upstream fails the gate instead of leaving it missing. The Security Audit
-  # is not in `needs`, by owner decision: an advisory must not hold a deploy.
+  # 5). It passes when the app job passed (App Quality Gate, which runs only
+  # after App Checks and every App Tests shard passed) and E2E (both shards)
+  # passed or had nothing to run, and every earlier push's CI run has finished,
+  # so builds go live in push order. always(): it reports on every push, so a
+  # failed or skipped job upstream fails the gate instead of leaving it
+  # missing. The Security Audit is not in `needs`, by owner decision: an
+  # advisory must not hold a deploy.
   # It runs on every run that is not a pull request. The push trigger fires
   # only on main, so the job needs no branch condition, and the script fails
   # every event but a push at once: a dispatch on any branch gets a failing

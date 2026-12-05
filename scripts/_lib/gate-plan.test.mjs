@@ -51,6 +51,7 @@ const ALL_STAGES = STAGES.map(({ id }) => id);
 
 const NIGHTLY_TEST = 'scripts/_lib/nightly-push-window.test.mjs';
 const DEPLOY_GATE_TEST = 'scripts/_lib/deploy-gate.test.mjs';
+const CI_SPLIT_TEST = 'scripts/_lib/ci-split.test.mjs';
 
 /** A plan from changed paths, as `npm run review` would build it. */
 function planFor(paths, { full = false, ci = false } = {}) {
@@ -520,7 +521,7 @@ describe('rulesFor', () => {
       ['docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md'],
       ['api/__tests__/cron-schedules.test.ts'],
     ],
-    [['.github/workflows/ci.yml'], [DEPLOY_GATE_TEST]],
+    [['.github/workflows/ci.yml'], [CI_SPLIT_TEST, DEPLOY_GATE_TEST]],
     // a backslash path finds its rule too
     [['nightly\\src\\main.py'], [NIGHTLY_TEST]],
   ])('%j names %j', (paths, tests) => {
@@ -538,6 +539,7 @@ describe('rulesFor', () => {
       ]),
     ).toEqual([
       'api/__tests__/ml-findings-merge-pglite.test.ts',
+      CI_SPLIT_TEST,
       DEPLOY_GATE_TEST,
       NIGHTLY_TEST,
     ]);
@@ -579,11 +581,11 @@ describe('buildPlan', () => {
     });
   });
 
-  it('plans ci.yml as guarded, with the deploy-gate test', () => {
+  it('plans ci.yml as guarded, with the ci-split and deploy-gate tests', () => {
     expect(planFor(['.github/workflows/ci.yml'])).toMatchObject({
       full: false,
       areas: ['guarded'],
-      extraTests: [DEPLOY_GATE_TEST],
+      extraTests: [CI_SPLIT_TEST, DEPLOY_GATE_TEST],
     });
   });
 

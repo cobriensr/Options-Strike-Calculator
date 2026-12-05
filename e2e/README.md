@@ -47,7 +47,7 @@ The dev server is auto-managed by Playwright (`webServer` block in [playwright.c
 
 ## CI
 
-- **`.github/workflows/ci.yml`** (job "E2E Tests"): chromium only, on pushes to main, PRs and manual dispatch, when a file the browser loads changes: `src/**`, `e2e/**`, `playwright.config.ts`, `vite.config.ts`, `tsconfig.json`, `index.html`, `public/**`, `package.json`, `package-lock.json` or either workflow file. `api/`-only changes skip it, because the specs stub `/api`. It runs only after the App Quality Gate job passes, and stops after 10 failed tests. In CI, Playwright retries twice on one worker; locally it retries once.
+- **`.github/workflows/ci.yml`** (jobs "E2E Tests (1/2)" and "E2E Tests (2/2)", one Playwright shard each): chromium only, on pushes to main, PRs and manual dispatch, when a file the browser loads changes: `src/**`, `e2e/**`, `playwright.config.ts`, `vite.config.ts`, `tsconfig.json`, `index.html`, `public/**`, `package.json`, `package-lock.json` or either workflow file. `api/`-only changes skip it, because the specs stub `/api`. The two shards run alongside the app jobs (App Checks, App Tests, App Quality Gate), not after them, and each stops after 10 failed tests. In CI, Playwright retries twice on one worker per shard; locally it retries once.
 - **`.github/workflows/e2e-nightly.yml`**: all three browsers, weekdays at 23:00 UTC and on manual dispatch, with no path filter and `--max-failures=0`.
 
 ## Live DOM gotcha

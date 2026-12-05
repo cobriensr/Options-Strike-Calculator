@@ -224,8 +224,11 @@ export const RULES = Object.freeze(
     },
     {
       pattern: '.github/workflows/ci.yml',
-      tests: ['scripts/_lib/deploy-gate.test.mjs'],
-      why: "deploy-gate.test.mjs pins the Deploy Gate job's name and if: in it",
+      tests: [
+        'scripts/_lib/ci-split.test.mjs',
+        'scripts/_lib/deploy-gate.test.mjs',
+      ],
+      why: "deploy-gate.test.mjs pins the Deploy Gate job's name and if:; ci-split.test.mjs pins the split jobs against review:steps",
     },
   ].map((rule) =>
     Object.freeze({ ...rule, tests: Object.freeze([...rule.tests]) }),

@@ -21,8 +21,8 @@ export const DEFAULT_TIMEOUT_MINUTES = 30;
 /**
  * How long to wait, after a poll first reads "done", before polling again to
  * confirm it. GitHub Actions creates a `needs:` job only when the job it waits
- * on completes (E2E Tests' `created_at` equals App Quality Gate's
- * `completed_at`), so a poll that lands in that instant sees every check run
+ * on completes (App Quality Gate is created when the last App Tests shard
+ * completes), so a poll that lands in that instant sees every check run
  * finished, nothing pending, and would call the deploy green before the
  * dependent job exists. The gap is a second or two; 10 s covers it.
  */

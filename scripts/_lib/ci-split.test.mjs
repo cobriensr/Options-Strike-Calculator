@@ -144,3 +144,449 @@ describe('vitest.shard.config.ts', () => {
     expect(existsSync(path.join(ROOT, PROVIDER))).toBe(true);
   });
 });
+
+/**
+ * A line reader for one job of ci.yml, test-local on purpose: no YAML parser is
+ * installed, and adding one means two `global` files and new audit surface.
+ * It reads the forms the spec's "How the test reads ci.yml" names and throws
+ * `ci.yml job <id>: <what>` on any other, so a reformatted ci.yml fails here
+ * loudly instead of reading as something it is not (in the style of
+ * `ciJobField` in deploy-gate.test.mjs).
+ *
+ * The job runs from its two-space `<id>:` line to the next line indented two
+ * spaces or less. Blank lines and comment lines are dropped first, so neither
+ * ends a job. Then, by indent:
+ * - 4 spaces: a job key, wherever it sits. `needs:` and `if:` are kept,
+ *   `steps:` opens the step list, and any other key closes it (its deeper
+ *   lines are skipped), apart from `shard:` under `strategy:` > `matrix:`.
+ * - 6 spaces, in the step list: `- ` opens a step, and the text after the dash
+ *   is that step's first key.
+ * - 8 spaces: a step key. `uses` and `run` are kept, the rest skipped.
+ * - 10 spaces: an entry of the step key above it, kept only under `with:`.
+ *
+ * @returns {{ needs: string[], if: string, shards?: number[], steps: Array<{
+ *   uses?: string, run?: string, with: Record<string, string> }> }}
+ */
+function readCiJob(text, id) {
+  const fail = (what) => new Error(`ci.yml job ${id}: ${what}`);
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim() !== '' && !line.trimStart().startsWith('#'));
+  const start = lines.indexOf(`  ${id}:`);
+  if (start === -1) throw fail('not found');
+
+  const job = { needs: undefined, if: undefined, shards: undefined, steps: [] };
+  const at = { section: '', matrix: false, step: undefined, key: '' };
+  for (const line of lines.slice(start + 1)) {
+    const indent = line.length - line.trimStart().length;
+    if (indent <= 2) break;
+    const content = line.trim();
+    if (indent === 4) readJobKey(content, job, at, fail);
+    else if (at.section === 'strategy')
+      readMatrix(indent, content, job, at, fail);
+    else if (at.section === 'steps')
+      readStepLine(indent, content, job, at, fail);
+  }
+
+  if (!job.needs) throw fail('has no needs:');
+  if (job.if === undefined) throw fail('has no if:');
+  if (job.steps.length === 0) throw fail('has no steps:');
+  const result = { needs: job.needs, if: job.if, steps: job.steps };
+  if (job.shards) result.shards = job.shards;
+  return result;
+}
+
+const BLOCK_SCALARS = new Set(['|', '>', '|-', '>-', '|+', '>+']);
+
+/** `key: value` to [key, value], split at the first colon; null with no key. */
+function splitKey(text) {
+  const colon = text.indexOf(':');
+  if (colon < 1) return null;
+  return [text.slice(0, colon).trim(), text.slice(colon + 1).trim()];
+}
+
+/** One pair of surrounding quotes stripped. */
+function unquote(value) {
+  const quote = value.at(0);
+  const quoted =
+    value.length > 1 &&
+    (quote === '"' || quote === "'") &&
+    value.endsWith(quote);
+  return quoted ? value.slice(1, -1) : value;
+}
+
+/** `[a, b]` to ['a', 'b']; null for anything but a one-line flow list. */
+function flowList(value) {
+  if (!value.startsWith('[') || !value.endsWith(']')) return null;
+  const inner = value.slice(1, -1).trim();
+  if (inner === '') return [];
+  return inner.split(',').map((item) => unquote(item.trim()));
+}
+
+/** A value that must sit on its own line: not empty, not a block scalar. */
+function oneLine(value, what, fail) {
+  if (value === '' || BLOCK_SCALARS.has(value)) {
+    throw fail(`${what} is not a one-line value`);
+  }
+  return unquote(value);
+}
+
+function readJobKey(content, job, at, fail) {
+  const pair = splitKey(content);
+  if (!pair) return;
+  const [key, value] = pair;
+  at.section = key;
+  at.matrix = false;
+  if (key === 'needs') {
+    job.needs = flowList(value);
+    if (!job.needs) throw fail('needs is not a one-line flow list');
+  } else if (key === 'if') {
+    job.if = oneLine(value, 'if', fail);
+  }
+}
+
+function readMatrix(indent, content, job, at, fail) {
+  const pair = splitKey(content);
+  if (!pair) return;
+  if (indent === 6) {
+    at.matrix = pair[0] === 'matrix';
+  } else if (indent === 8 && at.matrix && pair[0] === 'shard') {
+    const list = flowList(pair[1]);
+    if (!list?.every((item) => /^\d+$/.test(item))) {
+      throw fail('shard is not a one-line flow list of numbers');
+    }
+    job.shards = list.map(Number);
+  }
+}
+
+function readStepLine(indent, content, job, at, fail) {
+  if (indent === 6 && content.startsWith('-')) {
+    at.step = { with: {} };
+    job.steps.push(at.step);
+    readStepKey(content.slice(1).trim(), at, fail);
+  } else if (indent === 8) {
+    readStepKey(content, at, fail);
+  } else if (indent === 10 && at.step) {
+    readStepEntry(content, at, fail);
+  }
+}
+
+function readStepKey(text, at, fail) {
+  const pair = at.step ? splitKey(text) : null;
+  at.key = pair ? pair[0] : '';
+  if (!pair || !at.step) return;
+  if (at.key === 'uses') at.step.uses = unquote(pair[1]);
+  else if (at.key === 'run') at.step.run = oneLine(pair[1], 'run', fail);
+}
+
+function readStepEntry(content, at, fail) {
+  if (at.key === 'run') throw fail('run continues on another line');
+  const pair = at.key === 'with' ? splitKey(content) : null;
+  if (!pair) return;
+  if (BLOCK_SCALARS.has(pair[1])) {
+    throw fail(`with ${pair[0]} is a block scalar`);
+  }
+  at.step.with[pair[0]] = unquote(pair[1]);
+}
+
+// A job in the shape ci.yml keeps for the jobs this file reads, with the keys
+// the reader skips (a job `env:`, a step's `if:`, `timeout-minutes:` and
+// `env:`, and a matrix `os:`) mixed in. A second job follows it.
+const JOB_X = [
+  'jobs:',
+  '  x:',
+  '    name: Job X',
+  '    needs: [changes, app]',
+  "    if: a == 'b'",
+  '    runs-on: ubuntu-latest',
+  '    env:',
+  '      FORCE: true',
+  '    strategy:',
+  '      fail-fast: false',
+  '      matrix:',
+  '        os: [linux]',
+  '        shard: [1, 2]',
+  '    steps:',
+  '      - uses: actions/upload-artifact@v7',
+  '        if: always()',
+  '        with:',
+  '          name: blob-${{ matrix.shard }}',
+  "          retention-days: '7'",
+  '      - name: Install',
+  '        timeout-minutes: 5',
+  '        env:',
+  '          TOKEN: abc',
+  '        run: npm ci',
+  '      - run: "npm test"',
+  '  y:',
+  '    needs: [x]',
+  '    if: z',
+  '    steps:',
+  '      - run: other',
+];
+const JOB_X_RESULT = {
+  needs: ['changes', 'app'],
+  if: "a == 'b'",
+  shards: [1, 2],
+  steps: [
+    {
+      uses: 'actions/upload-artifact@v7',
+      with: { name: 'blob-${{ matrix.shard }}', 'retention-days': '7' },
+    },
+    { run: 'npm ci', with: {} },
+    { run: 'npm test', with: {} },
+  ],
+};
+// The least a job needs to read: the tests that break one form start here.
+const lf = (lines) => lines.join('\n');
+const jobX = (...body) => lf(['jobs:', '  x:', ...body]);
+const NEEDS = '    needs: [a]';
+const IF = '    if: cond';
+const STEPS = ['    steps:', '      - run: one'];
+
+describe('readCiJob', () => {
+  it('reads needs, if, shards and steps', () => {
+    expect(readCiJob(lf(JOB_X), 'x')).toEqual(JOB_X_RESULT);
+  });
+  it('reads a CRLF file the same as LF', () => {
+    expect(readCiJob(`${JOB_X.join('\r\n')}\r\n`, 'x')).toEqual(JOB_X_RESULT);
+  });
+  it('reads the job that is named, to the next job', () => {
+    expect(readCiJob(lf(JOB_X), 'y')).toEqual({
+      needs: ['x'],
+      if: 'z',
+      steps: [{ run: 'other', with: {} }],
+    });
+  });
+  it('skips comment lines, at any indent, and blank lines', () => {
+    const noisy = JOB_X.flatMap((line) => [line, '', '# a: b']);
+    noisy.splice(
+      noisy.indexOf("          retention-days: '7'"),
+      0,
+      '          # name: nope',
+      '        # run: npm test',
+      '    # needs: [x]',
+      '  # y: z',
+    );
+    expect(readCiJob(lf(noisy), 'x')).toEqual(JOB_X_RESULT);
+  });
+  it('reads past a blank line inside a job', () => {
+    const text = jobX(
+      NEEDS,
+      '    steps:',
+      '      - run: one',
+      '',
+      '      - run: two',
+      '',
+      '    if: later',
+    );
+    expect(readCiJob(text, 'x')).toEqual({
+      needs: ['a'],
+      if: 'later',
+      steps: [
+        { run: 'one', with: {} },
+        { run: 'two', with: {} },
+      ],
+    });
+  });
+  it.each([
+    [
+      'after the step',
+      [NEEDS, '    steps:', '      - run: one', '        if: always()', IF],
+    ],
+    [
+      'before the step',
+      [NEEDS, IF, '    steps:', '      - run: one', '        if: always()'],
+    ],
+  ])("reads the job-level if:, not a step's, written %s", (_, body) => {
+    expect(readCiJob(jobX(...body), 'x').if).toBe('cond');
+  });
+  it('reads a job key placed after steps:', () => {
+    const text = jobX(
+      '    steps:',
+      '      - uses: actions/checkout@v6',
+      '        with:',
+      '          fetch-depth: 1',
+      '      - run: one',
+      NEEDS,
+      IF,
+    );
+    expect(readCiJob(text, 'x')).toEqual({
+      needs: ['a'],
+      if: 'cond',
+      steps: [
+        { uses: 'actions/checkout@v6', with: { 'fetch-depth': '1' } },
+        { run: 'one', with: {} },
+      ],
+    });
+  });
+  it('ends the step list at the next job key', () => {
+    const text = jobX(NEEDS, IF, ...STEPS, '    env:', '      - not a step');
+    expect(readCiJob(text, 'x').steps).toEqual([{ run: 'one', with: {} }]);
+  });
+  it.each(['|', '>', '>-'])('throws on a block-scalar run: %s', (marker) => {
+    const text = jobX(NEEDS, IF, '    steps:', `      - run: ${marker}`);
+    expect(() => readCiJob(text, 'x')).toThrow(/ci.yml job x: .*run/);
+  });
+  it('throws on a run: that continues on another line', () => {
+    const text = jobX(NEEDS, IF, ...STEPS, '          and more');
+    expect(() => readCiJob(text, 'x')).toThrow(/ci.yml job x: .*run/);
+  });
+  it('throws on a block-list needs:', () => {
+    const text = jobX('    needs:', '      - changes', IF, ...STEPS);
+    expect(() => readCiJob(text, 'x')).toThrow(/ci.yml job x: .*needs/);
+  });
+  it('throws on a block-list shard:', () => {
+    const text = jobX(
+      NEEDS,
+      IF,
+      '    strategy:',
+      '      matrix:',
+      '        shard:',
+      '          - 1',
+      ...STEPS,
+    );
+    expect(() => readCiJob(text, 'x')).toThrow(/ci.yml job x: .*shard/);
+  });
+  it('throws on a shard: that is not a list of numbers', () => {
+    const text = jobX(
+      NEEDS,
+      IF,
+      '    strategy:',
+      '      matrix:',
+      '        shard: [a, b]',
+      ...STEPS,
+    );
+    expect(() => readCiJob(text, 'x')).toThrow(/ci.yml job x: .*shard/);
+  });
+  it('throws on a block-scalar job-level if:', () => {
+    const text = jobX(NEEDS, '    if: >-', '      cond', ...STEPS);
+    expect(() => readCiJob(text, 'x')).toThrow(/ci.yml job x: .*if/);
+  });
+  it('throws on a block-scalar with: value', () => {
+    const text = jobX(
+      NEEDS,
+      IF,
+      '    steps:',
+      '      - uses: actions/setup-python@v6',
+      '        with:',
+      '          cache-dependency-path: |',
+      '            a.txt',
+    );
+    expect(() => readCiJob(text, 'x')).toThrow(
+      /ci.yml job x: .*with cache-dependency-path/,
+    );
+  });
+  it.each([
+    ['no needs:', [IF, ...STEPS], /ci.yml job x: .*needs/],
+    ['no if:', [NEEDS, ...STEPS], /ci.yml job x: .*if/],
+    ['no steps:', [NEEDS, IF], /ci.yml job x: .*steps/],
+    ['an empty steps:', [NEEDS, IF, '    steps:'], /ci.yml job x: .*steps/],
+  ])('throws when the job has %s', (_, body, message) => {
+    expect(() => readCiJob(jobX(...body), 'x')).toThrow(message);
+  });
+  it('throws on a missing job', () => {
+    expect(() => readCiJob(lf(JOB_X), 'nope')).toThrow(
+      /ci.yml job nope: not found/,
+    );
+  });
+});
+
+// ci.yml's jobs, read on demand so a reformatted job fails its own test.
+const CI_YML = readFileSync(
+  path.join(ROOT, '.github/workflows/ci.yml'),
+  'utf8',
+);
+const ciJob = (id) => readCiJob(CI_YML, id);
+const stepRuns = (job) =>
+  job.steps.filter((step) => step.run !== undefined).map((step) => step.run);
+const withOf = (job, uses) =>
+  job.steps.find((step) => step.uses === uses)?.with;
+const npx = (command) => command.replace(/^npx /, '');
+const oneTo = (n) => Array.from({ length: n }, (_, i) => i + 1);
+// Global Constraints: the `if:` the old app job had. Every push to main runs it.
+const SHARED_IF =
+  "(github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.app == 'true'";
+
+describe('.github/workflows/ci.yml against review:steps', () => {
+  it('review:steps is nine segments, from clear to seal', () => {
+    expect(SEGMENTS).toHaveLength(9);
+    expect(SEGMENTS[0]).toBe('node scripts/review-gate.mjs clear');
+    expect(SEGMENTS[8]).toBe('node scripts/review-gate.mjs seal');
+  });
+  it('checks runs segments 2-6', () => {
+    expect(stepRuns(ciJob('checks')).map(npx)).toEqual([
+      'npm ci',
+      ...SEGMENTS.slice(1, 6).map((segment) =>
+        segment.replace('prettier --write', 'prettier --check'),
+      ),
+    ]);
+  });
+  it('each vitest shard runs segment 7 with the shard flags', () => {
+    const n = ciJob('vitest').shards?.length;
+    expect(stepRuns(ciJob('vitest'))).toEqual([
+      'npm ci',
+      `npx ${SEGMENTS[6]} --config vitest.shard.config.ts --shard=\${{ matrix.shard }}/${n} --reporter=default --reporter=blob --reporter=github-actions`,
+    ]);
+  });
+  it('app counts the blobs, merges them, then runs segment 8', () => {
+    const n = ciJob('vitest').shards?.length;
+    expect(stepRuns(ciJob('app'))).toEqual([
+      'npm ci',
+      `test "$(ls .vitest-reports | wc -l)" -eq ${n}`,
+      `npx ${SEGMENTS[6]} --merge-reports`,
+      SEGMENTS[7],
+    ]);
+  });
+  it('the shard lists run 1..N', () => {
+    const vitest = ciJob('vitest');
+    expect(vitest.shards).toEqual(oneTo(vitest.shards.length));
+    expect(vitest.shards.length).toBeGreaterThanOrEqual(2);
+    const e2e = ciJob('e2e');
+    const playwright = stepRuns(e2e).find((run) =>
+      run.startsWith('npx playwright test'),
+    );
+    expect(playwright).toBeDefined();
+    const count = /--shard=\$\{\{ matrix\.shard \}\}\/(\d+)/.exec(playwright);
+    expect(count).not.toBeNull();
+    expect(e2e.shards).toEqual(oneTo(Number(count[1])));
+  });
+  it('checks, vitest, app and audit share one if:', () => {
+    const ids = ['checks', 'vitest', 'app', 'audit'];
+    expect(ids.map((id) => ciJob(id).if)).toEqual(ids.map(() => SHARED_IF));
+  });
+  // checks and vitest need `changes` alone, so they start together; e2e does
+  // not wait for the app jobs.
+  it('the needs lists are exact', () => {
+    const ids = ['checks', 'vitest', 'app', 'e2e', 'deploy-gate'];
+    expect(Object.fromEntries(ids.map((id) => [id, ciJob(id).needs]))).toEqual({
+      checks: ['changes'],
+      vitest: ['changes'],
+      app: ['changes', 'checks', 'vitest'],
+      e2e: ['changes'],
+      'deploy-gate': ['changes', 'app', 'e2e'],
+    });
+  });
+  it("the artifact steps carry the spec's inputs", () => {
+    expect(withOf(ciJob('vitest'), 'actions/upload-artifact@v7')).toEqual({
+      name: 'vitest-blob-${{ matrix.shard }}',
+      path: '.vitest-reports/',
+      'include-hidden-files': 'true',
+      'if-no-files-found': 'error',
+      'retention-days': '7',
+      overwrite: 'true',
+    });
+    expect(withOf(ciJob('app'), 'actions/download-artifact@v8')).toEqual({
+      pattern: 'vitest-blob-*',
+      'merge-multiple': 'true',
+      path: '.vitest-reports/',
+    });
+    expect(withOf(ciJob('e2e'), 'actions/upload-artifact@v7')).toEqual({
+      name: 'playwright-report-${{ matrix.shard }}',
+      path: 'playwright-report/',
+      'retention-days': '14',
+      overwrite: 'true',
+    });
+  });
+});
