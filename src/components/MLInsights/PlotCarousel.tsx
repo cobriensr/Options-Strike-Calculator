@@ -23,41 +23,20 @@ interface PlotGroup {
 }
 
 // api/ml/plot-image.ts limits each address to 30 requests a minute; keep the
-// total number of plots here (25 now) under that.
+// total number of plots here (17 now) under that.
 const PLOT_GROUPS: PlotGroup[] = [
   { label: 'Overview', plots: ['timeline', 'stationarity', 'correlations'] },
   {
     label: 'Regime',
-    plots: [
-      'range_by_regime',
-      'gex_vs_range',
-      'day_of_week',
-      'structure_by_vix',
-    ],
+    plots: ['range_by_regime', 'gex_vs_range', 'day_of_week'],
   },
   {
     label: 'Flow & Pool',
     plots: ['flow_reliability', 'dark_pool_vs_range', 'flow_by_vix'],
   },
   {
-    label: 'Performance',
-    plots: [
-      'structure_confidence',
-      'confidence_over_time',
-      'backtest_equity',
-      'failure_heatmap',
-      'rolling_accuracy',
-      'pnl_distribution',
-    ],
-  },
-  {
     label: 'Clustering',
-    plots: [
-      'clusters_pca',
-      'clusters_heatmap',
-      'feature_importance_comparison',
-      'cluster_transitions',
-    ],
+    plots: ['clusters_pca', 'clusters_heatmap', 'cluster_transitions'],
   },
   {
     label: 'Pin Risk',

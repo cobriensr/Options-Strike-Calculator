@@ -186,6 +186,8 @@ describe('MLInsights: content', () => {
       plots: [makePlot()],
       findings: {
         dataset: { total_days: 120, labeled_days: 95 },
+        // The row the public endpoint still serves until the refresh holds the
+        // old grade-based accuracy; the card must not show it.
         eda: { overall_accuracy: 0.72 },
         health: { status: 'healthy' },
       },
@@ -194,8 +196,11 @@ describe('MLInsights: content', () => {
     render(<MLInsights />);
     // FindingsSummary renders "Pipeline Date" label
     expect(screen.getByText('Pipeline Date')).toBeInTheDocument();
-    // And Accuracy
-    expect(screen.getByText('Accuracy')).toBeInTheDocument();
+    expect(screen.getByText('120 days')).toBeInTheDocument();
+    expect(screen.getByText('HEALTHY')).toBeInTheDocument();
+    // And no Accuracy tile, nor the figure
+    expect(screen.queryByText('Accuracy')).not.toBeInTheDocument();
+    expect(screen.queryByText('72.0%')).not.toBeInTheDocument();
   });
 
   it('renders PlotCarousel when plots are available', () => {

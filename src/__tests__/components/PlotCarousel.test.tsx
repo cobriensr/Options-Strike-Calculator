@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import type { MLPlot } from '../../hooks/useMLInsights';
 import PlotCarousel from '../../components/MLInsights/PlotCarousel';
 import FindingsSummary from '../../components/MLInsights/FindingsSummary';
@@ -43,9 +43,128 @@ function makeGroupPlots(): MLPlot[] {
   ];
 }
 
+// The 17 plots the carousel shows, by group, in order.
+const SHOWN_GROUPS: [string, string[]][] = [
+  ['Overview', ['timeline', 'stationarity', 'correlations']],
+  ['Regime', ['range_by_regime', 'gex_vs_range', 'day_of_week']],
+  ['Flow & Pool', ['flow_reliability', 'dark_pool_vs_range', 'flow_by_vix']],
+  ['Clustering', ['clusters_pca', 'clusters_heatmap', 'cluster_transitions']],
+  ['Pin Risk', ['pin_settlement', 'pin_time_decay', 'pin_composite']],
+  ['Transitions', ['prev_day_transition', 'cone_consumption']],
+];
+
+// Analyzed, but in no carousel group: the flow-alert and NOPE cards.
+const ANALYZED_NOT_SHOWN = [
+  'flow_q1_distributions',
+  'flow_q2_time_of_day',
+  'flow_q3_directional',
+  'flow_q4_returns_by_rule',
+  'flow_q5_premium_vs_return',
+  'nope_direction_by_sign',
+  'nope_mt_agreement',
+  'nope_flips_vs_range',
+  'nope_cumdelta_vs_move',
+  'nope_magnitude_vs_move',
+];
+
+// The 8 plots built on the review grade, pulled on 2026-12-04. The public
+// plots endpoint serves their rows until the owner's refresh, so the carousel
+// has to leave them out on its own.
+const PULLED_PLOTS = [
+  'structure_by_vix',
+  'rolling_accuracy',
+  'structure_confidence',
+  'failure_heatmap',
+  'confidence_over_time',
+  'feature_importance_comparison',
+  'backtest_equity',
+  'pnl_distribution',
+];
+
 beforeEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+// ============================================================
+// PlotCarousel: GROUPS AFTER THE REVIEW-GRADE PULL
+// ============================================================
+
+describe('PlotCarousel: groups after the review-grade pull', () => {
+  function renderEveryPlot() {
+    const names = [
+      ...SHOWN_GROUPS.flatMap(([, plots]) => plots),
+      ...ANALYZED_NOT_SHOWN,
+      ...PULLED_PLOTS,
+    ];
+    render(
+      <PlotCarousel
+        plots={names.map((name) =>
+          makePlot({ name, imageUrl: `/plots/${name}.png` }),
+        )}
+      />,
+    );
+  }
+
+  /** The group tabs as rendered, in order. */
+  function renderedGroupLabels(): string[] {
+    return within(screen.getByRole('tablist', { name: 'Plot groups' }))
+      .getAllByRole('tab')
+      .map((t) => t.textContent ?? '');
+  }
+
+  /** Opens every group the carousel renders and returns its cards, by group. */
+  function renderedCardsByGroup(): Record<string, string[]> {
+    const cards: Record<string, string[]> = {};
+    for (const label of renderedGroupLabels()) {
+      fireEvent.click(screen.getByRole('tab', { name: label }));
+      cards[label] = within(screen.getByRole('tabpanel'))
+        .getAllByRole('tab')
+        .map((t) => t.textContent ?? '');
+    }
+    return cards;
+  }
+
+  const display = (name: string) =>
+    name
+      .split('_')
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join(' ');
+
+  it('shows 6 groups and 17 cards, with no Performance group', () => {
+    renderEveryPlot();
+
+    expect(renderedGroupLabels()).toEqual(SHOWN_GROUPS.map(([label]) => label));
+    expect(
+      screen.queryByRole('tab', { name: 'Performance' }),
+    ).not.toBeInTheDocument();
+
+    const cards = renderedCardsByGroup();
+    for (const [label, plots] of SHOWN_GROUPS) {
+      expect(cards[label], label).toEqual(plots.map(display));
+    }
+    expect(Object.values(cards).flat()).toHaveLength(17);
+  });
+
+  it.each(PULLED_PLOTS)(
+    'shows no card for %s, even when the plots endpoint still serves its row',
+    (name) => {
+      renderEveryPlot();
+
+      expect(Object.values(renderedCardsByGroup()).flat()).not.toContain(
+        display(name),
+      );
+    },
+  );
+
+  it('keeps the analyzed-but-not-shown cards out, as before', () => {
+    renderEveryPlot();
+
+    const shown = Object.values(renderedCardsByGroup()).flat();
+    for (const name of ANALYZED_NOT_SHOWN) {
+      expect(shown).not.toContain(display(name));
+    }
+  });
 });
 
 // ============================================================
@@ -416,7 +535,7 @@ describe('PlotCarousel: plot analysis', () => {
 // ============================================================
 
 describe('FindingsSummary: rendering', () => {
-  it('renders all five metric labels', () => {
+  it('renders the five metric labels, and no Accuracy tile', () => {
     render(
       <FindingsSummary
         findings={null}
@@ -427,9 +546,26 @@ describe('FindingsSummary: rendering', () => {
     );
     expect(screen.getByText('Pipeline Date')).toBeInTheDocument();
     expect(screen.getByText('Dataset')).toBeInTheDocument();
-    expect(screen.getByText('Accuracy')).toBeInTheDocument();
     expect(screen.getByText('Health')).toBeInTheDocument();
     expect(screen.getByText('Plots')).toBeInTheDocument();
+    expect(screen.getByText('Freshness')).toBeInTheDocument();
+    expect(screen.queryByText('Accuracy')).not.toBeInTheDocument();
+  });
+
+  it('lays the five tiles out in a five-column grid at the widest breakpoint', () => {
+    render(
+      <FindingsSummary
+        findings={null}
+        pipelineDate={null}
+        plotCount={0}
+        analyzedCount={0}
+      />,
+    );
+    const grid =
+      screen.getByText('Pipeline Date').parentElement!.parentElement!;
+    expect(grid.children).toHaveLength(5);
+    expect(grid).toHaveClass('lg:grid-cols-5');
+    expect(grid).not.toHaveClass('lg:grid-cols-6');
   });
 
   it('shows N/A when no data provided', () => {
@@ -441,9 +577,8 @@ describe('FindingsSummary: rendering', () => {
         analyzedCount={0}
       />,
     );
-    // Multiple N/A: pipeline date, dataset, accuracy, health
-    const naElements = screen.getAllByText('N/A');
-    expect(naElements.length).toBeGreaterThanOrEqual(4);
+    // One N/A each: pipeline date, dataset, health, freshness
+    expect(screen.getAllByText('N/A')).toHaveLength(4);
   });
 
   it('displays pipeline date when provided', () => {
@@ -473,33 +608,30 @@ describe('FindingsSummary: rendering', () => {
     expect(screen.getByText('(95 labeled)')).toBeInTheDocument();
   });
 
-  it('displays accuracy from eda.overall_accuracy', () => {
-    render(
-      <FindingsSummary
-        findings={{
-          eda: { overall_accuracy: 0.723 },
-        }}
-        pipelineDate={null}
-        plotCount={5}
-        analyzedCount={3}
-      />,
-    );
-    expect(screen.getByText('72.3%')).toBeInTheDocument();
-  });
-
-  it('falls back to dataset.overall_accuracy', () => {
-    render(
-      <FindingsSummary
-        findings={{
-          dataset: { overall_accuracy: 0.65 },
-        }}
-        pipelineDate={null}
-        plotCount={5}
-        analyzedCount={3}
-      />,
-    );
-    expect(screen.getByText('65.0%')).toBeInTheDocument();
-  });
+  // The public findings row keeps the old grade-based accuracy until the
+  // owner's refresh; the card must not show it from either place it was read.
+  it.each([
+    ['eda.overall_accuracy', { eda: { overall_accuracy: 0.723 } }, '72.3%'],
+    [
+      'dataset.overall_accuracy',
+      { dataset: { overall_accuracy: 0.65 } },
+      '65.0%',
+    ],
+  ])(
+    'shows no accuracy from %s, even when the row holds one',
+    (_, findings, shown) => {
+      render(
+        <FindingsSummary
+          findings={findings}
+          pipelineDate={null}
+          plotCount={5}
+          analyzedCount={3}
+        />,
+      );
+      expect(screen.queryByText(shown)).not.toBeInTheDocument();
+      expect(screen.queryByText('Accuracy')).not.toBeInTheDocument();
+    },
+  );
 
   it('displays healthy status in green', () => {
     render(
@@ -609,9 +741,8 @@ describe('FindingsSummary: edge cases', () => {
         analyzedCount={0}
       />,
     );
-    // Should show N/A for dataset, accuracy, and health
-    const naElements = screen.getAllByText('N/A');
-    expect(naElements.length).toBeGreaterThanOrEqual(3);
+    // N/A for pipeline date, dataset, health and freshness
+    expect(screen.getAllByText('N/A')).toHaveLength(4);
   });
 
   it('handles dataset with total_days but no labeled_days', () => {

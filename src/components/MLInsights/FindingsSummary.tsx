@@ -1,8 +1,9 @@
 /**
  * FindingsSummary — Compact card showing key ML pipeline metrics.
  *
- * Displays pipeline date, dataset stats, overall accuracy,
- * health status, and number of plots analyzed.
+ * Displays pipeline date, dataset stats, health status, number of
+ * plots analyzed, and freshness. It shows no accuracy: the only accuracy the
+ * findings ever held was graded with hindsight (the review grade).
  */
 
 import { memo } from 'react';
@@ -59,14 +60,6 @@ const FindingsSummary = memo(function FindingsSummary({
     ? (getNestedValue(dataset, 'labeled_days') as number | undefined)
     : undefined;
 
-  const overallAccuracy =
-    (getNestedValue(findings ?? {}, 'eda', 'overall_accuracy') as
-      | number
-      | null) ??
-    (getNestedValue(findings ?? {}, 'dataset', 'overall_accuracy') as
-      | number
-      | null);
-
   const healthStatus = getNestedValue(findings ?? {}, 'health', 'status') as
     | string
     | null;
@@ -100,7 +93,7 @@ const FindingsSummary = memo(function FindingsSummary({
 
   return (
     <div
-      className="border-edge grid grid-cols-2 gap-3 rounded-lg border p-3 sm:grid-cols-3 lg:grid-cols-6"
+      className="border-edge grid grid-cols-2 gap-3 rounded-lg border p-3 sm:grid-cols-3 lg:grid-cols-5"
       style={{ backgroundColor: tint(theme.accent, '06') }}
     >
       {/* Pipeline Date */}
@@ -124,22 +117,6 @@ const FindingsSummary = memo(function FindingsSummary({
             <span className="text-secondary ml-1 text-[10px] font-normal">
               ({labeledDays} labeled)
             </span>
-          )}
-        </div>
-      </div>
-
-      {/* Accuracy */}
-      <div>
-        <div className="text-muted mb-0.5 font-sans text-[10px] font-bold tracking-[0.12em] uppercase">
-          Accuracy
-        </div>
-        <div className="font-mono text-[12px] font-semibold">
-          {overallAccuracy != null ? (
-            <span style={{ color: theme.accent }}>
-              {(overallAccuracy * 100).toFixed(1)}%
-            </span>
-          ) : (
-            <span className="text-muted">N/A</span>
           )}
         </div>
       </div>

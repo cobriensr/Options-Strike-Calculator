@@ -32,7 +32,7 @@ const mockPlotsResponse: MLPlotsResponse = {
   ],
   findings: {
     dataset: { total_days: 120, labeled_days: 95 },
-    eda: { overall_accuracy: 0.72 },
+    eda: { top_range_predictors: [{ feature: 'gex_oi_t2', H: 9.9, p: 0.007 }] },
     health: { status: 'healthy' },
   },
   pipelineDate: '2026-04-03',
