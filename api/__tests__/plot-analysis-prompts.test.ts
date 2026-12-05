@@ -448,7 +448,7 @@ describe('plot-analysis-prompts.ts', () => {
           'The 65% line falls inside the 60-70% bin, so no bar boundary matches it.',
         );
         expect(g).toContain(
-          'give the share of days at or above 70% (the bars wholly right of the line) as a lower bound and the share at or above 60% (adding the 60-70% bin) as an upper bound',
+          'give the share of days at or above 70% (the bars wholly right of the line) as a lower bound and the share at or above 60% (adding the 60-70% bin) as an upper bound that also adds any days the legend counts but no bar shows (n minus the bar total)',
         );
         expect(g).toContain('not one exact share past the line');
         expect(g).not.toContain('count the bars past it');
