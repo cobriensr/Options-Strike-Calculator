@@ -297,8 +297,11 @@ function assertPlanStillHolds(plan) {
  * Refuses unless npm runs it as part of the `review` script, so an agent
  * can't write the marker without running the review, and unless `run` left a
  * plan on record. A plan that is not full is also checked against the changed
- * paths as they are now, after the tree is taken, so every path in the tree
- * was in the set that was checked (assertPlanStillHolds).
+ * paths as they are now, after the tree is taken (assertPlanStillHolds): a
+ * new path in one of the plan's sealed areas that the plan did not have is
+ * refused, so no file in those areas is sealed with checks that never ran on
+ * it. That is all it refuses. A new path in an area the plan did not run is
+ * left to the commit hook's area check, using the plan the marker holds.
  *
  * @returns {Marker}
  */

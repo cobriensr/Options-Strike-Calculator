@@ -1,18 +1,26 @@
 /**
- * Shared helpers for the commit-gate tests (review-gate.test.mjs and
- * review-gate.cli.test.mjs): git and the gate CLI run the way a Claude commit
- * runs them, against throwaway repos wired to this repo's real .githooks/
- * through an absolute core.hooksPath. The generic temp-repo helpers are in
- * scratch-git.fixtures.mjs, and each test file calls setupScratchGit()
- * itself. Not itself a test file; vitest only collects *.test.mjs.
+ * Shared helpers for the commit-gate tests (review-gate.test.mjs,
+ * review-gate.cli.test.mjs and review-gate.plan.cli.test.mjs): git and the gate
+ * CLI run the way a Claude commit runs them, against throwaway repos wired to
+ * this repo's real .githooks/ through an absolute core.hooksPath. The generic
+ * temp-repo helpers are in scratch-git.fixtures.mjs, and each test file calls
+ * setupScratchGit() itself. Not itself a test file; vitest only collects
+ * *.test.mjs.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { expect } from 'vitest';
+import { afterEach, expect } from 'vitest';
+import { holderArgv } from './gate-lock.fixtures.mjs';
+import { gatePipeName } from './gate-lock.mjs';
 import { buildPlan } from './gate-plan.mjs';
 import { PLAN_FILE } from './review-gate.mjs';
 import { adminDir, cleanEnv } from './scratch-git.fixtures.mjs';
-import { SLOW_CHILD_TIMEOUT, spawnChild } from './spawn-timeout.fixtures.mjs';
+import {
+  CHILD_TIMEOUT,
+  SLOW_CHILD_TIMEOUT,
+  spawnChild,
+} from './spawn-timeout.fixtures.mjs';
 
 // vitest runs from the repo root (same convention as check-coverage-floor).
 export const ROOT = process.cwd();
@@ -162,4 +170,168 @@ export function initRepo(base) {
   // No CLAUDECODE in setup git calls, so the hook lets this through.
   git(repo, 'commit', '-q', '-m', 'base');
   return repo;
+}
+
+// The helpers below drive `node scripts/review-gate.mjs run`: the CLI tests of
+// the hook and of `run` (review-gate.cli.test.mjs) and those of the plan
+// (review-gate.plan.cli.test.mjs) share them.
+
+/** Wait for `promise`, or fail naming `what` after `ms` of real time. */
+export function soon(promise, what, ms = CHILD_TIMEOUT) {
+  let timer;
+  const deadline = new Promise((_resolve, reject) => {
+    timer = setTimeout(
+      () =>
+        reject(new Error(`gave up after ${ms / 1000} s waiting for ${what}`)),
+      ms,
+    );
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
+/** The shell npm runs `review:steps` under: Git Bash on Windows, as npm uses. */
+export function chainShell() {
+  const fromNpm = process.env.npm_config_script_shell;
+  if (fromNpm) return fromNpm;
+  const gitBash = 'C:\\Program Files\\Git\\bin\\bash.exe';
+  if (process.platform !== 'win32') return '/bin/bash';
+  if (!existsSync(gitBash)) throw new Error(`no Git Bash at ${gitBash}`);
+  return gitBash;
+}
+
+/** A path as a bash command line can take it. */
+export const forBash = (file) => file.replaceAll('\\', '/');
+
+const LOCK_MODULE_URL = new URL('./gate-lock.mjs', import.meta.url).href;
+
+/** A chain that leaves a file behind, so a test can tell whether it ran. */
+export const RAN_MARKER_CHAIN =
+  "node -e \"require('fs').writeFileSync('ran.txt', 'x')\"";
+
+/** A scratch package.json whose `review:steps` is `steps`; its path. */
+export function writePackage(dir, steps) {
+  const scripts = steps === undefined ? {} : { 'review:steps': steps };
+  write(dir, 'package.json', JSON.stringify({ name: 'scratch', scripts }));
+  return path.join(dir, 'package.json');
+}
+
+/** A chain script: says where it ran, then exits with $CHAIN_EXIT. */
+export function writeChain(dir) {
+  write(
+    dir,
+    'chain.cjs',
+    "console.log('chain ran in ' + process.cwd());\n" +
+      'process.exit(Number(process.env.CHAIN_EXIT ?? 0));\n',
+  );
+}
+
+/**
+ * `node scripts/review-gate.mjs run [...flags]` in `cwd`, to the end; the
+ * usual result.
+ */
+export function runCli(cwd, extraEnv = {}, flags = []) {
+  return run(cwd, process.execPath, [CLI, 'run', ...flags], {
+    npm_config_script_shell: chainShell(),
+    ...extraEnv,
+  });
+}
+
+/**
+ * Make `repo` level with origin/main, as a clone with nothing to push is: the
+ * files a run needs (package.json, chain.cjs) are committed, what a run leaves
+ * behind is ignored, and refs/remotes/origin/main is HEAD. A test then adds
+ * the one file whose plan it is after. Returns the merge-base (HEAD).
+ */
+export function levelWithOrigin(repo) {
+  const exclude = path.join(adminDir(repo), 'info', 'exclude');
+  mkdirSync(path.dirname(exclude), { recursive: true });
+  appendFileSync(exclude, '.cache/\ncoverage/\nran.txt\n');
+  git(repo, 'add', '--all');
+  git(repo, 'commit', '-q', '-m', 'the files a run of the gate needs');
+  git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  return git(repo, 'rev-parse', 'HEAD');
+}
+
+/** The plan line for `count` changed files, as a plan with no reason prints it. */
+export function planLine(label, count, mergeBase) {
+  return (
+    `review-gate: plan ${label}, ${count} changed files since origin/main ` +
+    `(merge-base ${mergeBase.slice(0, 9)}); --full runs everything`
+  );
+}
+
+const children = [];
+
+/** What a test registers to undo what it started, run after it, pass or fail. */
+export const cleanups = [];
+
+/**
+ * Register, in the file that calls it (once, at the top), the afterEach that
+ * runs the `cleanups` and kills every child `spawnCollected` started.
+ */
+export function setupGateChildren() {
+  afterEach(() => {
+    for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+    for (const child of children.splice(0)) {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    }
+  });
+}
+
+/**
+ * A node child run asynchronously, with its output collected. `reaches(key,
+ * pattern)` resolves with the match when stdout or stderr shows the pattern.
+ * The file must call setupGateChildren, which kills the child after the test.
+ */
+export function spawnCollected(args, cwd, extraEnv = {}) {
+  const child = spawn(process.execPath, args, {
+    cwd,
+    env: gateEnv(extraEnv),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  children.push(child);
+  const out = { stdout: '', stderr: '' };
+  const watching = [];
+  const check = () => {
+    for (const watcher of [...watching]) {
+      const match = watcher.pattern.exec(out[watcher.key]);
+      if (match) {
+        watching.splice(watching.indexOf(watcher), 1);
+        watcher.resolve(match);
+      }
+    }
+  };
+  for (const key of ['stdout', 'stderr']) {
+    child[key].setEncoding('utf8');
+    child[key].on('data', (chunk) => {
+      out[key] += chunk;
+      check();
+    });
+  }
+  const exited = new Promise((resolve) => {
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+  return {
+    child,
+    out,
+    exited,
+    reaches: (key, pattern) =>
+      new Promise((resolve) => {
+        watching.push({ key, pattern, resolve });
+        check();
+      }),
+  };
+}
+
+/** A child that holds this repository's gate lock, as a gate in another session would. */
+export async function startHolder(repo, worktree) {
+  // The lock name goes to the child URI-encoded: on Linux it starts with NUL,
+  // which an argument cannot carry (holderArgv).
+  const holder = spawnCollected(
+    holderArgv(gatePipeName('.git', repo), worktree, LOCK_MODULE_URL),
+    repo,
+  );
+  await soon(holder.reaches('stdout', /held/), 'the holder to take the lock');
+  return holder;
 }

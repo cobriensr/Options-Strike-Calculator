@@ -55,6 +55,7 @@ export const SPAWN_TEST_FILES = [
   'scripts/_lib/prune-worktrees.races.test.mjs',
   'scripts/_lib/prune-worktrees.test.mjs',
   'scripts/_lib/review-gate.cli.test.mjs',
+  'scripts/_lib/review-gate.plan.cli.test.mjs',
   'scripts/_lib/review-gate.test.mjs',
   'scripts/_lib/review-summary.test.mjs',
   'scripts/_lib/scratch-git.test.mjs',
