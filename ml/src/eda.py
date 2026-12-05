@@ -1,8 +1,10 @@
 """
 Phase 1.5: Exploratory Data Analysis
 
-Validates trading rules, calibrates confidence, ranks features, and
-identifies patterns in structured trading data.
+Validates trading rules, ranks features against the day's range, and
+identifies patterns in structured trading data. It reads no review grade
+(recommended_structure, structure_correct, confidence): those come from
+review-mode analyses written with hindsight.
 
 Usage:
     python3 ml/eda.py
@@ -74,6 +76,36 @@ def _saved_predictor(entry: dict) -> dict:
 def _not_enough_labeled(n: int) -> str:
     """What a predictor table with no rows prints, and its saved list's note."""
     return f"Not enough labeled days for this test ({n} labeled)."
+
+
+# Numeric columns the range ranking never ranks: the day's outcomes, the
+# bookkeeping columns, the calendar, and the review grade (structure_correct),
+# which carries hindsight.
+_NOT_FEATURES = frozenset(
+    {
+        "feature_completeness",
+        "day_range_pts",
+        "day_range_pct",
+        "settlement",
+        "day_open",
+        "day_high",
+        "day_low",
+        "close_vs_open",
+        "vix_close",
+        "vix1d_close",
+        "structure_correct",
+        "label_completeness",
+        "day_of_week",
+        "is_friday",
+        "is_event_day",
+    }
+)
+
+
+def _feature_columns(frame: pd.DataFrame) -> list[str]:
+    """The numeric columns of frame that the range ranking may rank."""
+    numeric_cols = frame.select_dtypes(include=[np.number]).columns
+    return [c for c in numeric_cols if c not in _NOT_FEATURES]
 
 
 # ── Data Loading ─────────────────────────────────────────────
@@ -291,250 +323,18 @@ def rule_validation(df: pd.DataFrame) -> None:
             )
 
 
-# ── Analysis 2: Confidence Calibration ───────────────────────
-
-
-def confidence_calibration(df: pd.DataFrame) -> None:
-    section("2. CONFIDENCE CALIBRATION")
-    print("  Is Claude's confidence level actually predictive of accuracy?\n")
-
-    labeled = df[df["structure_correct"].notna()].copy()
-    if (
-        "label_confidence" not in labeled.columns
-        or labeled["label_confidence"].isna().all()
-    ):
-        print("  No confidence data available")
-        return
-
-    conf_data = []
-    for conf in ["HIGH", "MODERATE", "LOW"]:
-        subset = labeled[labeled["label_confidence"] == conf]
-        if len(subset) == 0:
-            continue
-        correct = subset["structure_correct"].sum()
-        total = len(subset)
-        pct = correct / total
-
-        rng = subset["day_range_pts"].dropna().astype(float)
-        range_str = f"{rng.mean():.0f} pts avg range" if len(rng) > 0 else ""
-
-        conf_data.append((conf, correct, total, pct))
-        print(f"  {conf:12s}  {correct}/{total} correct ({pct:.0%})    {range_str}")
-
-    if len(conf_data) >= 2:
-        high = [c for c in conf_data if c[0] == "HIGH"]
-        mod = [c for c in conf_data if c[0] == "MODERATE"]
-        if high and mod:
-            h_pct, m_pct = high[0][3], mod[0][3]
-            gap = h_pct - m_pct
-            if gap > 0.05:
-                takeaway(
-                    f"Confidence IS calibrated. HIGH is {gap:.0%} more accurate than MODERATE.\n"
-                    "            Use confidence for position sizing -- larger on HIGH, smaller on MODERATE."
-                )
-            else:
-                takeaway(
-                    "Confidence is NOT well-calibrated. HIGH and MODERATE perform similarly.\n"
-                    "            Don't use confidence level for sizing decisions."
-                )
-
-
-# ── Analysis 3: Structure Outcome Analysis ───────────────────
-
-
-def structure_analysis(df: pd.DataFrame) -> None:
-    section("3. STRUCTURE OUTCOMES")
-    print("  Which structures work, which fail, and why?\n")
-
-    labeled = df[df["recommended_structure"].notna()].copy()
-
-    subsection("Accuracy by Structure")
-    struct_data = []
-    for struct in ["PUT CREDIT SPREAD", "CALL CREDIT SPREAD", "IRON CONDOR"]:
-        subset = labeled[labeled["recommended_structure"] == struct]
-        has_correct = subset[subset["structure_correct"].notna()]
-        if len(has_correct) == 0:
-            continue
-        correct = has_correct["structure_correct"].sum()
-        total = len(has_correct)
-        rng = subset["day_range_pts"].dropna().astype(float)
-        range_avg = rng.mean() if len(rng) > 0 else 0
-        struct_data.append((struct, correct, total, range_avg))
-        lo, hi = proportion_confint(correct, total, method="wilson")
-        print(
-            f"  {struct:25s}  {correct}/{total} ({correct / total:.0%})  CI [{lo:.0%}-{hi:.0%}]   avg range {range_avg:.0f} pts"
-        )
-
-    if struct_data:
-        best = max(struct_data, key=lambda x: x[1] / x[2])
-        worst = min(struct_data, key=lambda x: x[1] / x[2])
-        takeaway(
-            f"{best[0]} is the most reliable ({best[1]}/{best[2]}).\n"
-            f"            {worst[0]} has the lowest accuracy ({worst[1]}/{worst[2]}) -- "
-            f"scrutinize these setups more carefully."
-        )
-
-    # Failure analysis
-    failures = labeled[labeled["structure_correct"] == False]
-    if len(failures) > 0:
-        subsection("What went wrong on failure days? (charm pattern: end of day)")
-
-        for _, row in failures.iterrows():
-            date = row.name
-            struct = row.get("recommended_structure", "?")
-            vix_str = f"VIX {float(row['vix']):.1f}" if pd.notna(row.get("vix")) else ""
-            gex_str = (
-                f"GEX {float(row['gex_oi_t1']) / 1e9:.0f}B"
-                if pd.notna(row.get("gex_oi_t1"))
-                else ""
-            )
-            charm_str = (
-                row.get("charm_pattern", "")
-                if pd.notna(row.get("charm_pattern"))
-                else ""
-            )
-            range_str = (
-                f"{float(row['day_range_pts']):.0f} pts"
-                if pd.notna(row.get("day_range_pts"))
-                else ""
-            )
-            cat_str = (
-                row.get("range_category", "")
-                if pd.notna(row.get("range_category"))
-                else ""
-            )
-            print(
-                f"  {date:%Y-%m-%d}  {struct:25s}  {vix_str:10s}  {gex_str:10s}  "
-                f"{charm_str:15s}  {range_str:8s}  {cat_str}"
-            )
-
-        # Look for common patterns in failures
-        if len(failures) >= 2:
-            print()
-            fail_gex = failures["gex_oi_t1"].dropna().astype(float)
-            if len(fail_gex) > 0 and (fail_gex < 0).all():
-                print("  PATTERN: All failures had negative GEX.")
-            fail_charm = failures["charm_pattern"].dropna()
-            common_charm = fail_charm.value_counts()
-            if len(common_charm) > 0 and common_charm.iloc[0] >= 2:
-                print(
-                    f"  PATTERN: {common_charm.iloc[0]}/{len(failures)} failures had "
-                    f"charm_pattern (end of day) = '{common_charm.index[0]}'"
-                )
-            fail_range = failures["range_category"].dropna()
-            if (fail_range == "WIDE").all() or (fail_range == "EXTREME").all():
-                print(f"  PATTERN: All failures were {fail_range.iloc[0]} range days.")
-
-    # Baseline
-    subsection("Phase 2 Baseline")
-    majority = labeled["recommended_structure"].value_counts()
-    total_labeled = len(labeled[labeled["structure_correct"].notna()])
-    if len(majority) > 0 and total_labeled > 0:
-        print(
-            f"  Always predicting '{majority.index[0]}' would be correct "
-            f"{majority.iloc[0]}/{total_labeled} ({majority.iloc[0] / total_labeled:.0%})"
-        )
-        print(
-            "  Any ML model must beat this with walk-forward validation to be useful."
-        )
-    else:
-        print(
-            "  No labeled rows — skipping baseline (rerun once Phase 2 labels arrive)."
-        )
-
-
-# ── Analysis 4: Feature Importance ───────────────────────────
+# ── Analysis 2: Feature Importance ───────────────────────────
 
 
 def feature_importance(df: pd.DataFrame) -> None:
-    section("4. FEATURE IMPORTANCE")
-    print("  Which features best predict structure correctness and range?\n")
+    section("2. FEATURE IMPORTANCE")
+    print("  Which features best predict the day's range category?\n")
 
-    labeled = df[df["structure_correct"].notna()].copy()
-    target = labeled["structure_correct"].astype(float)
-
-    numeric_cols = labeled.select_dtypes(include=[np.number]).columns
-    exclude = {
-        "feature_completeness",
-        "day_range_pts",
-        "day_range_pct",
-        "settlement",
-        "day_open",
-        "day_high",
-        "day_low",
-        "close_vs_open",
-        "vix_close",
-        "vix1d_close",
-        "structure_correct",
-        "label_completeness",
-        "day_of_week",
-        "is_friday",
-        "is_event_day",
-    }
-    feature_cols = [c for c in numeric_cols if c not in exclude]
-
-    # Structure correctness correlation
-    subsection("Top predictors of whether the structure call was CORRECT")
-    correlations = []
-    for col in feature_cols:
-        vals = labeled[col].dropna().astype(float)
-        if len(vals) < 10:
-            continue
-        common = target.loc[vals.index]
-        if common.std() == 0 or vals.std() == 0:
-            continue
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message="An input array is constant",
-                category=stats.ConstantInputWarning,
-            )
-            r, p = stats.pointbiserialr(common, vals)
-        correlations.append((col, r, p, len(vals)))
-
-    correlations.sort(key=lambda x: abs(x[1]), reverse=True)
-
-    # Apply Benjamini-Hochberg FDR correction
-    # Filter out NaN p-values (from constant-input columns) before correction,
-    # then map corrected q-values back; NaN p-values get NaN q-values.
-    if len(correlations) > 1:
-        raw_pvals = np.array([c[2] for c in correlations])
-        valid_mask = ~np.isnan(raw_pvals)
-        pvals_adj = np.full(len(raw_pvals), np.nan)
-        if valid_mask.sum() > 1:
-            _, pvals_adj[valid_mask], _, _ = multipletests(
-                raw_pvals[valid_mask], method="fdr_bh"
-            )
-        elif valid_mask.sum() == 1:
-            pvals_adj[valid_mask] = raw_pvals[valid_mask]
-        correlations = [
-            (col, r, p_raw, n, p_adj)
-            for (col, r, p_raw, n), p_adj in zip(correlations, pvals_adj)
-        ]
-
-    for item in correlations[:10]:
-        col, r, p_raw = item[0], item[1], item[2]
-        p_adj = item[4] if len(item) > 4 else p_raw
-        sig = " **" if p_adj < 0.05 else " *" if p_adj < 0.10 else ""
-        direction = "higher = MORE correct" if r > 0 else "higher = LESS correct"
-        tagged = col + _timing_tag(col)
-        print(
-            f"  {tagged:35s}  r={r:+.3f}  p={p_raw:.3f}  q={p_adj:.3f}  ({direction}){sig}"
-        )
-    if not correlations:
-        print(f"  {_not_enough_labeled(len(labeled))}")
-
-    sig_features = [c[0] for c in correlations if (c[4] if len(c) > 4 else c[2]) < 0.10]
-    if sig_features:
-        named = ", ".join(c + _timing_tag(c) for c in sig_features[:5])
-        takeaway(
-            f"Pay attention to: {named}.\n"
-            "            These had statistically suggestive correlations with getting the structure right."
-        )
+    has_range = df[df["range_category"].notna()].copy()
+    feature_cols = _feature_columns(has_range)
 
     # Range prediction
     subsection("Top predictors of RANGE CATEGORY (narrow vs wide vs extreme)")
-    has_range = df[df["range_category"].notna()].copy()
     if len(has_range) < 10:
         print(f"  {_not_enough_labeled(len(has_range))}")
         return
@@ -597,11 +397,11 @@ def feature_importance(df: pd.DataFrame) -> None:
         )
 
 
-# ── Analysis 5: Charm Pattern Deep Dive ──────────────────────
+# ── Analysis 3: Charm Pattern Deep Dive ──────────────────────
 
 
 def charm_analysis(df: pd.DataFrame) -> None:
-    section("5. CHARM PATTERN DEEP DIVE (END OF DAY)")
+    section("3. CHARM PATTERN DEEP DIVE (END OF DAY)")
     print("  How does naive charm pattern relate to outcomes?")
     print(
         "  After-the-fact research: charm_pattern comes from the day's last 0DTE "
@@ -618,15 +418,6 @@ def charm_analysis(df: pd.DataFrame) -> None:
         n = len(subset)
 
         rng = subset["day_range_pts"].dropna().astype(float)
-        correct = subset[subset["structure_correct"].notna()]
-        accuracy = (
-            correct["structure_correct"].sum() / len(correct)
-            if len(correct) > 0
-            else float("nan")
-        )
-
-        structs = subset["recommended_structure"].value_counts()
-        top_struct = structs.index[0] if len(structs) > 0 else "N/A"
 
         settlement = subset["settlement_direction"].value_counts()
         up = settlement.get("UP", 0)
@@ -637,7 +428,7 @@ def charm_analysis(df: pd.DataFrame) -> None:
 
         print(
             f"  {pattern:20s}  n={n:2d}   range {range_str:>7s}   "
-            f"accuracy {accuracy:.0%}   {bias:8s} ({up}U/{down}D)   -> {top_struct}"
+            f"{bias:8s} ({up}U/{down}D)"
         )
 
     # Actionable charm insights
@@ -706,11 +497,11 @@ def charm_analysis(df: pd.DataFrame) -> None:
             )
 
 
-# ── Analysis 6: Flow Agreement ───────────────────────────────
+# ── Analysis 4: Flow Agreement ───────────────────────────────
 
 
 def flow_analysis(df: pd.DataFrame) -> None:
-    section("6. FLOW SOURCE RELIABILITY")
+    section("4. FLOW SOURCE RELIABILITY")
     print("  Which flow sources actually predict settlement direction?\n")
 
     has_flow = df[df["flow_agreement_t1"].notna()].copy()
@@ -802,7 +593,7 @@ def flow_analysis(df: pd.DataFrame) -> None:
             )
 
 
-# ── Analysis 7: Dark Pool Signal ────────────────────────────
+# ── Analysis 5: Dark Pool Signal ────────────────────────────
 
 
 def dark_pool_analysis(df: pd.DataFrame) -> None:
@@ -812,7 +603,7 @@ def dark_pool_analysis(df: pd.DataFrame) -> None:
     they are not known at 10:00 CT and no model reads them (the models read the
     `dp_*_10ct` columns). The analysis says "end of day" wherever it prints.
     """
-    section("7. DARK POOL SIGNAL (END OF DAY)")
+    section("5. DARK POOL SIGNAL (END OF DAY)")
     print("  Does a day's end-of-day dark pool activity relate to range or direction?")
     print(
         "  After-the-fact research: the dp_* columns hold every print of the day, "
@@ -876,7 +667,7 @@ def dark_pool_analysis(df: pd.DataFrame) -> None:
                 )
 
 
-# ── Analysis 8: Options Volume & Premium (end of day) ───────
+# ── Analysis 6: Options Volume & Premium (end of day) ───────
 
 
 def options_volume_analysis(df: pd.DataFrame) -> None:
@@ -887,7 +678,7 @@ def options_volume_analysis(df: pd.DataFrame) -> None:
     OPTIONS_VOLUME_EOD_FEATURES). That is why the analysis gates on that group
     and says "end of day" wherever it prints.
     """
-    section("8. OPTIONS VOLUME & PREMIUM (END OF DAY, SAME-DAY TOTALS)")
+    section("6. OPTIONS VOLUME & PREMIUM (END OF DAY, SAME-DAY TOTALS)")
     print("  Do a day's end-of-day options flow totals relate to structure or range?")
     print("  After-the-fact research: these totals are not known at 10:00 CT.\n")
 
@@ -975,11 +766,11 @@ def options_volume_analysis(df: pd.DataFrame) -> None:
                 )
 
 
-# ── Analysis 9: IV & PCR Dynamics ───────────────────────────
+# ── Analysis 7: IV & PCR Dynamics ───────────────────────────
 
 
 def iv_pcr_analysis(df: pd.DataFrame) -> None:
-    section("9. IV & PCR DYNAMICS (IV MONITOR RETIRED)")
+    section("7. IV & PCR DYNAMICS (IV MONITOR RETIRED)")
     print("  How do intraday IV and PCR patterns relate to outcomes?")
     print(f"  The IV monitor is {IV_RETIRED}, so every day below is from before then.")
     print(
@@ -999,25 +790,6 @@ def iv_pcr_analysis(df: pd.DataFrame) -> None:
             "-- need at least 5"
         )
         return
-
-    # IV crush rate vs structure correctness
-    subsection(f"IV Crush Rate (end of day) vs Structure Correctness: {IV_RETIRED}")
-    if "iv_crush_rate" in has_iv.columns and "structure_correct" in has_iv.columns:
-        has_both = has_iv[["iv_crush_rate", "structure_correct"]].dropna()
-        has_both["iv_crush_rate"] = has_both["iv_crush_rate"].astype(float)
-        if len(has_both) >= 5:
-            correct = has_both[has_both["structure_correct"] == True]["iv_crush_rate"]
-            incorrect = has_both[has_both["structure_correct"] == False][
-                "iv_crush_rate"
-            ]
-            if len(correct) > 0:
-                print(
-                    f"  Correct days (n={len(correct)}):  IV crush rate {correct.mean():.2f} avg"
-                )
-            if len(incorrect) > 0:
-                print(
-                    f"  Incorrect days (n={len(incorrect)}):  IV crush rate {incorrect.mean():.2f} avg"
-                )
 
     # IV spike count vs range
     subsection(f"IV Spike Count (end of day) vs Range: {IV_RETIRED}")
@@ -1062,72 +834,9 @@ def key_findings(df: pd.DataFrame) -> None:
     section("KEY FINDINGS SUMMARY")
 
     n_days = len(df)
-    labeled = df[df["structure_correct"].notna()]
-    n_labeled = len(labeled)
-    n_correct = int(labeled["structure_correct"].sum()) if n_labeled > 0 else 0
-    overall_pct = f"{n_correct / n_labeled:.0%}" if n_labeled > 0 else "N/A"
+    n_labeled = int(df["range_category"].notna().sum())
 
-    print(
-        f"\n  Dataset: {n_days} trading days, {n_labeled} with labels, "
-        f"{n_correct}/{n_labeled} correct ({overall_pct})"
-    )
-
-    # Per-structure accuracy
-    print("\n  STRUCTURE ACCURACY:")
-    structs = ["PUT CREDIT SPREAD", "CALL CREDIT SPREAD", "IRON CONDOR"]
-    best_struct = ("", 0.0)
-    worst_struct = ("", 1.0)
-    for struct in structs:
-        subset = labeled[labeled["recommended_structure"] == struct]
-        has_correct = subset[subset["structure_correct"].notna()]
-        if len(has_correct) == 0:
-            continue
-        correct = int(has_correct["structure_correct"].sum())
-        total = len(has_correct)
-        pct = correct / total
-        print(f"  - {struct}: {correct}/{total} ({pct:.0%})")
-        if pct >= best_struct[1]:
-            best_struct = (struct, pct)
-        if pct <= worst_struct[1]:
-            worst_struct = (struct, pct)
-
-    if best_struct[0]:
-        print("\n  WHAT'S WORKING:")
-        print(f"  - {best_struct[0]} has the highest accuracy ({best_struct[1]:.0%})")
-
-    # Confidence calibration summary
-    if "label_confidence" in labeled.columns:
-        conf_accs = {}
-        for conf in ["HIGH", "MODERATE", "LOW"]:
-            subset = labeled[labeled["label_confidence"] == conf]
-            if len(subset) > 0:
-                c = subset["structure_correct"].sum()
-                conf_accs[conf] = c / len(subset)
-        if "HIGH" in conf_accs and "MODERATE" in conf_accs:
-            gap = conf_accs["HIGH"] - conf_accs["MODERATE"]
-            if gap > 0.05:
-                print(
-                    f"  - HIGH confidence is {conf_accs['HIGH']:.0%} accurate "
-                    f"vs MODERATE at {conf_accs['MODERATE']:.0%}"
-                )
-                print("  - Confidence IS useful for position sizing")
-            else:
-                print(
-                    "  - Confidence levels show similar accuracy — not useful for sizing"
-                )
-
-    # Failure patterns
-    failures = labeled[labeled["structure_correct"] == False]
-    if len(failures) > 0:
-        print("\n  WHAT TO WATCH:")
-        for struct in structs:
-            n_fail = len(failures[failures["recommended_structure"] == struct])
-            if n_fail > 0:
-                print(f"  - {struct} has {n_fail} failure(s)")
-
-        fail_gex = failures["gex_oi_t1"].dropna().astype(float)
-        if len(fail_gex) > 0 and (fail_gex < 0).all():
-            print("  - All failures occurred on negative GEX days")
+    print(f"\n  Dataset: {n_days} trading days, {n_labeled} with outcome labels")
 
     # Flow reliability summary
     if "settlement_direction" in df.columns:
@@ -1161,69 +870,21 @@ def key_findings(df: pd.DataFrame) -> None:
                 print(f"  - Trust: {', '.join(useful)}")
             if anti:
                 print(f"  - Fade/Ignore: {', '.join(anti)}")
-
-    # Phase 2 readiness
-    majority = labeled["recommended_structure"].value_counts()
-    if len(majority) > 0:
-        majority_pct = majority.iloc[0] / n_labeled if n_labeled > 0 else 0
-        print("\n  FOR PHASE 2 (Structure Classification):")
-        print(
-            f"  - Majority class baseline: always predict "
-            f"'{majority.index[0]}' = {majority_pct:.0%}"
-        )
-        target_days = 60
-        remaining = max(0, target_days - n_labeled)
-        if remaining > 0:
-            print(f"  - Need ~{remaining} more labeled days (target: {target_days})")
-        else:
-            print(f"  - Data threshold met ({n_labeled} >= {target_days} days)")
     print()
 
 
 # ── Persistence ─────────────────────────────────────────────
 
 
-def save_findings(df: pd.DataFrame, labeled: pd.DataFrame) -> None:
+def save_findings(df: pd.DataFrame) -> None:
     """Compute key metrics and save via shared helper."""
 
     n_days = len(df)
-    n_labeled = len(labeled)
-    n_correct = int(labeled["structure_correct"].sum()) if n_labeled > 0 else 0
+    has_range = df[df["range_category"].notna()].copy()
+    n_labeled = len(has_range)
 
     # ── EDA-specific data ──────────────────────────────────
     eda_data: dict = {}
-
-    # Structure accuracy
-    structure_acc = {}
-    for struct in ["PUT CREDIT SPREAD", "CALL CREDIT SPREAD", "IRON CONDOR"]:
-        subset = labeled[labeled["recommended_structure"] == struct]
-        has_correct = subset[subset["structure_correct"].notna()]
-        if len(has_correct) == 0:
-            continue
-        correct = int(has_correct["structure_correct"].sum())
-        total = len(has_correct)
-        structure_acc[struct] = {
-            "correct": correct,
-            "total": total,
-            "rate": round(correct / total, 3),
-        }
-    eda_data["structure_accuracy"] = structure_acc
-
-    # Confidence calibration
-    conf_cal = {}
-    if "label_confidence" in labeled.columns:
-        for conf in ["HIGH", "MODERATE", "LOW"]:
-            subset = labeled[labeled["label_confidence"] == conf]
-            if len(subset) == 0:
-                continue
-            correct = int(subset["structure_correct"].sum())
-            total = len(subset)
-            conf_cal[conf] = {
-                "correct": correct,
-                "total": total,
-                "rate": round(correct / total, 3),
-            }
-    eda_data["confidence_calibration"] = conf_cal
 
     # Flow reliability
     flow_rel = {}
@@ -1255,66 +916,8 @@ def save_findings(df: pd.DataFrame, labeled: pd.DataFrame) -> None:
             }
     eda_data["flow_reliability"] = flow_rel
 
-    # Majority baseline
-    majority = labeled["recommended_structure"].value_counts()
-    if len(majority) > 0:
-        eda_data["majority_baseline"] = {
-            "structure": majority.index[0],
-            "rate": round(majority.iloc[0] / n_labeled, 3) if n_labeled else 0,
-        }
-    else:
-        eda_data["majority_baseline"] = {"structure": "", "rate": 0}
-
-    # Top correctness predictors
-    target = labeled["structure_correct"].astype(float)
-    numeric_cols = labeled.select_dtypes(include=[np.number]).columns
-    exclude = {
-        "feature_completeness",
-        "day_range_pts",
-        "day_range_pct",
-        "settlement",
-        "day_open",
-        "day_high",
-        "day_low",
-        "close_vs_open",
-        "vix_close",
-        "vix1d_close",
-        "structure_correct",
-        "label_completeness",
-        "day_of_week",
-        "is_friday",
-        "is_event_day",
-    }
-    feature_cols = [c for c in numeric_cols if c not in exclude]
-
-    correlations = []
-    for col in feature_cols:
-        vals = labeled[col].dropna().astype(float)
-        if len(vals) < 10:
-            continue
-        common = target.loc[vals.index]
-        if common.std() == 0 or vals.std() == 0:
-            continue
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message="An input array is constant",
-                category=stats.ConstantInputWarning,
-            )
-            r, p = stats.pointbiserialr(common, vals)
-        if not np.isnan(r):
-            correlations.append((col, float(r), float(p)))
-
-    correlations.sort(key=lambda x: abs(x[1]), reverse=True)
-    eda_data["top_correctness_predictors"] = [
-        _saved_predictor({"feature": col, "r": round(r, 3), "p": round(p, 3)})
-        for col, r, p in correlations[:10]
-    ]
-    if not correlations:
-        eda_data["top_correctness_predictors_note"] = _not_enough_labeled(n_labeled)
-
     # Top range predictors (Kruskal-Wallis H)
-    has_range = df[df["range_category"].notna()].copy()
+    feature_cols = _feature_columns(has_range)
     f_scores = []
     if len(has_range) >= 10:
         categories = has_range["range_category"].unique()
@@ -1343,9 +946,10 @@ def save_findings(df: pd.DataFrame, labeled: pd.DataFrame) -> None:
         for col, h, p in f_scores[:10]
     ]
     if not f_scores:
-        eda_data["top_range_predictors_note"] = _not_enough_labeled(len(has_range))
+        eda_data["top_range_predictors_note"] = _not_enough_labeled(n_labeled)
 
     # ── Save dataset metadata as top-level key ─────────────
+    # labeled_days: the days with a day_labels row, those with a range_category.
     dataset_data = {
         "total_days": n_days,
         "labeled_days": n_labeled,
@@ -1353,7 +957,6 @@ def save_findings(df: pd.DataFrame, labeled: pd.DataFrame) -> None:
             f"{df.index.min():%Y-%m-%d}",
             f"{df.index.max():%Y-%m-%d}",
         ],
-        "overall_accuracy": round(n_correct / n_labeled, 3) if n_labeled else 0,
     }
     save_section_findings("dataset", dataset_data)
 
@@ -1375,7 +978,7 @@ def main() -> None:
         else "no day complete enough"
     )
     print(f"  {len(df)} days loaded ({span})")
-    print(f"  {df['structure_correct'].notna().sum()} days with labels")
+    print(f"  {df['range_category'].notna().sum()} days with outcome labels")
     print(f"  {df['day_range_pts'].notna().sum()} days with outcomes")
 
     validate_dataframe(
@@ -1386,8 +989,6 @@ def main() -> None:
     )
 
     rule_validation(df)
-    confidence_calibration(df)
-    structure_analysis(df)
     feature_importance(df)
     charm_analysis(df)
     flow_analysis(df)
@@ -1396,8 +997,7 @@ def main() -> None:
     iv_pcr_analysis(df)
     key_findings(df)
 
-    labeled = df[df["structure_correct"].notna()].copy()
-    save_findings(df, labeled)
+    save_findings(df)
 
 
 if __name__ == "__main__":

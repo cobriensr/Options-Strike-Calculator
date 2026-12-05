@@ -8,6 +8,9 @@ Run:
     cd ml && .venv/Scripts/python -m pytest test_eda.py -v
 """
 
+import copy
+import re
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -15,7 +18,6 @@ import pytest
 import eda
 from eda import (
     charm_analysis,
-    confidence_calibration,
     dark_pool_analysis,
     feature_importance,
     flow_analysis,
@@ -23,7 +25,6 @@ from eda import (
     key_findings,
     options_volume_analysis,
     rule_validation,
-    structure_analysis,
 )
 
 # ── Helper ────────────────────────────────────────────────────
@@ -41,10 +42,6 @@ def _table_lines(out: str, header_text: str) -> list[str]:
         if line.strip():
             body.append(line.strip())
     return body
-
-
-def _correctness_table_lines(out: str) -> list[str]:
-    return _table_lines(out, "Top predictors of whether the structure call")
 
 
 def _range_table_lines(out: str) -> list[str]:
@@ -287,159 +284,7 @@ class TestRuleValidation:
         assert "CONFIRMED" in out or "NOT CONFIRMED" in out
 
 
-# ── 2. confidence_calibration ─────────────────────────────────
-
-
-class TestConfidenceCalibration:
-    """Tests for confidence_calibration(df)."""
-
-    def test_full_data_no_crash(self, capsys):
-        """Should run to completion with valid data."""
-        df = _make_eda_df()
-        confidence_calibration(df)
-        out = capsys.readouterr().out
-        assert "CONFIDENCE CALIBRATION" in out
-
-    def test_confidence_levels_printed(self, capsys):
-        """Should print accuracy for each confidence level."""
-        df = _make_eda_df()
-        confidence_calibration(df)
-        out = capsys.readouterr().out
-        # At least one of HIGH/MODERATE/LOW should appear
-        assert "HIGH" in out or "MODERATE" in out or "LOW" in out
-
-    def test_range_info_included(self, capsys):
-        """Should include average range info per confidence bucket."""
-        df = _make_eda_df()
-        confidence_calibration(df)
-        out = capsys.readouterr().out
-        assert "pts avg range" in out
-
-    def test_takeaway_emitted(self, capsys):
-        """Should emit a takeaway about calibration quality."""
-        df = _make_eda_df()
-        confidence_calibration(df)
-        out = capsys.readouterr().out
-        assert "TAKEAWAY" in out or "No confidence data" in out
-
-    def test_no_labels(self, capsys):
-        """Should handle df with all NaN structure_correct."""
-        df = _make_eda_df()
-        df["structure_correct"] = np.nan
-        confidence_calibration(df)
-        out = capsys.readouterr().out
-        # Should still print the header but no data rows
-        assert "CONFIDENCE CALIBRATION" in out
-
-    def test_no_confidence_column(self, capsys):
-        """Should handle missing label_confidence column."""
-        df = _make_eda_df()
-        df = df.drop(columns=["label_confidence"])
-        confidence_calibration(df)
-        out = capsys.readouterr().out
-        assert "No confidence data" in out
-
-    def test_all_same_confidence(self, capsys):
-        """Should handle all rows having the same confidence level."""
-        df = _make_eda_df()
-        df["label_confidence"] = "HIGH"
-        confidence_calibration(df)
-        out = capsys.readouterr().out
-        assert "HIGH" in out
-
-    def test_single_row(self, capsys):
-        """Should not crash with a single labeled row."""
-        df = _make_eda_df(n=1)
-        confidence_calibration(df)
-        out = capsys.readouterr().out
-        assert "CONFIDENCE CALIBRATION" in out
-
-
-# ── 3. structure_analysis ─────────────────────────────────────
-
-
-class TestStructureAnalysis:
-    """Tests for structure_analysis(df)."""
-
-    def test_full_data_no_crash(self, capsys):
-        """Should run to completion with valid data."""
-        df = _make_eda_df()
-        structure_analysis(df)
-        out = capsys.readouterr().out
-        assert "STRUCTURE OUTCOMES" in out
-
-    def test_accuracy_by_structure(self, capsys):
-        """Should print accuracy for each structure type."""
-        df = _make_eda_df()
-        structure_analysis(df)
-        out = capsys.readouterr().out
-        assert "PUT CREDIT SPREAD" in out or "CALL CREDIT SPREAD" in out
-
-    def test_confidence_interval_printed(self, capsys):
-        """Should print Wilson confidence intervals."""
-        df = _make_eda_df()
-        structure_analysis(df)
-        out = capsys.readouterr().out
-        assert "CI [" in out
-
-    def test_failure_analysis(self, capsys):
-        """Should analyze failure days when structure_correct=False exists."""
-        df = _make_eda_df()
-        # Ensure at least some failures
-        df.iloc[0, df.columns.get_loc("structure_correct")] = False
-        df.iloc[1, df.columns.get_loc("structure_correct")] = False
-        structure_analysis(df)
-        out = capsys.readouterr().out
-        assert "wrong" in out.lower() or "failure" in out.lower()
-
-    def test_baseline_section(self, capsys):
-        """Should print Phase 2 baseline majority-class accuracy."""
-        df = _make_eda_df()
-        structure_analysis(df)
-        out = capsys.readouterr().out
-        assert "Phase 2 Baseline" in out or "majority" in out.lower()
-
-    def test_no_labeled_rows_skips_baseline_gracefully(self, capsys):
-        """Skips the Phase 2 Baseline block without crashing when no
-        structures are labeled. eda.py guards the empty value_counts()
-        before indexing, so an all-NaN recommended_structure column should
-        print the skip message rather than raise IndexError.
-        """
-        df = _make_eda_df()
-        df["recommended_structure"] = np.nan
-        # Must not raise.
-        structure_analysis(df)
-        out = capsys.readouterr().out
-        assert "No labeled rows" in out
-        assert "skipping baseline" in out
-
-    def test_no_failures(self, capsys):
-        """Should not crash when every labeled row is correct."""
-        df = _make_eda_df()
-        df["structure_correct"] = True
-        structure_analysis(df)
-        out = capsys.readouterr().out
-        assert "STRUCTURE OUTCOMES" in out
-
-    def test_all_failures(self, capsys):
-        """Should handle all-failure dataset and print pattern analysis."""
-        df = _make_eda_df()
-        df["structure_correct"] = False
-        structure_analysis(df)
-        out = capsys.readouterr().out
-        assert "wrong" in out.lower() or "failure" in out.lower()
-
-    def test_missing_vix_column_in_failures(self, capsys):
-        """Failure rows without vix column should not crash."""
-        df = _make_eda_df()
-        df["structure_correct"] = False
-        df = df.drop(columns=["vix"])
-        structure_analysis(df)
-        out = capsys.readouterr().out
-        assert "STRUCTURE OUTCOMES" in out
-
-
-# ── 4. charm_analysis ─────────────────────────────────────────
+# ── 2. charm_analysis ─────────────────────────────────────────
 
 
 class TestCharmAnalysis:
@@ -460,13 +305,12 @@ class TestCharmAnalysis:
         for pattern in df["charm_pattern"].unique():
             assert pattern in out
 
-    def test_range_and_accuracy(self, capsys):
-        """Should include range and accuracy stats per pattern."""
+    def test_range_per_pattern(self, capsys):
+        """Should include the average range of each pattern."""
         df = _make_eda_df()
         charm_analysis(df)
         out = capsys.readouterr().out
         assert "pts" in out
-        assert "accuracy" in out
 
     def test_settlement_bias(self, capsys):
         """Should report bullish/bearish/neutral bias per charm pattern."""
@@ -529,7 +373,7 @@ class TestCharmAnalysis:
         assert "all_positive" in out
 
 
-# ── 5. flow_analysis ──────────────────────────────────────────
+# ── 3. flow_analysis ──────────────────────────────────────────
 
 
 class TestFlowAnalysis:
@@ -628,7 +472,7 @@ class TestFlowAnalysis:
         assert "FLOW SOURCE RELIABILITY" in out
 
 
-# ── 6. feature_importance ─────────────────────────────────────
+# ── 4. feature_importance ─────────────────────────────────────
 
 
 class TestFeatureImportance:
@@ -641,26 +485,12 @@ class TestFeatureImportance:
         out = capsys.readouterr().out
         assert "FEATURE IMPORTANCE" in out
 
-    def test_correlation_table(self, capsys):
-        """Should print a correlation ranking table."""
-        df = _make_eda_df()
-        feature_importance(df)
-        out = capsys.readouterr().out
-        assert "r=" in out
-
     def test_fdr_correction(self, capsys):
         """Should apply FDR correction and print q-values."""
         df = _make_eda_df()
         feature_importance(df)
         out = capsys.readouterr().out
         assert "q=" in out
-
-    def test_direction_labels(self, capsys):
-        """Should indicate whether higher values help or hurt."""
-        df = _make_eda_df()
-        feature_importance(df)
-        out = capsys.readouterr().out
-        assert "higher = MORE correct" in out or "higher = LESS correct" in out
 
     def test_range_predictors_section(self, capsys):
         """Should include a range category predictor section."""
@@ -677,23 +507,6 @@ class TestFeatureImportance:
         out = capsys.readouterr().out
         assert "H=" in out
 
-    def test_correlated_feature_detected(self, capsys):
-        """A feature perfectly correlated with target should rank high."""
-        df = _make_eda_df(n=40)
-        # Inject a feature that perfectly predicts structure_correct
-        df["perfect_predictor"] = df["structure_correct"].astype(float)
-        feature_importance(df)
-        out = capsys.readouterr().out
-        assert "perfect_predictor" in out
-
-    def test_no_labels(self, capsys):
-        """Should handle df with no structure_correct values."""
-        df = _make_eda_df()
-        df["structure_correct"] = np.nan
-        feature_importance(df)
-        out = capsys.readouterr().out
-        assert "FEATURE IMPORTANCE" in out
-
     def test_too_few_range_rows(self, capsys):
         """A sparse range_category prints the not-enough line with its own count."""
         df = _make_eda_df(n=5)
@@ -705,17 +518,8 @@ class TestFeatureImportance:
             "Not enough labeled days for this test (0 labeled)."
         ]
 
-    def test_single_structure_correct_value(self, capsys):
-        """Should handle zero-variance target (all True or all False)."""
-        df = _make_eda_df()
-        df["structure_correct"] = True
-        feature_importance(df)
-        out = capsys.readouterr().out
-        # With zero variance in target, correlations should be skipped
-        assert "FEATURE IMPORTANCE" in out
 
-
-# ── 7. key_findings ───────────────────────────────────────────
+# ── 5. key_findings ───────────────────────────────────────────
 
 
 class TestKeyFindings:
@@ -729,42 +533,12 @@ class TestKeyFindings:
         assert "KEY FINDINGS SUMMARY" in out
 
     def test_dataset_summary(self, capsys):
-        """Should print trading day count and label count."""
+        """Should print trading day count and the count of days with labels."""
         df = _make_eda_df(n=25)
         key_findings(df)
         out = capsys.readouterr().out
         assert "25 trading days" in out
-        assert "with labels" in out
-
-    def test_structure_accuracy_section(self, capsys):
-        """Should print per-structure accuracy breakdown."""
-        df = _make_eda_df()
-        key_findings(df)
-        out = capsys.readouterr().out
-        assert "STRUCTURE ACCURACY" in out
-
-    def test_whats_working_section(self, capsys):
-        """Should identify the best-performing structure."""
-        df = _make_eda_df()
-        key_findings(df)
-        out = capsys.readouterr().out
-        assert "WORKING" in out
-
-    def test_confidence_calibration_summary(self, capsys):
-        """Should summarize confidence calibration findings."""
-        df = _make_eda_df()
-        key_findings(df)
-        out = capsys.readouterr().out
-        assert "onfidence" in out  # "Confidence" or "confidence"
-
-    def test_failure_watch_section(self, capsys):
-        """Should list failure patterns under WHAT TO WATCH."""
-        df = _make_eda_df()
-        # Ensure at least one failure
-        df.iloc[0, df.columns.get_loc("structure_correct")] = False
-        key_findings(df)
-        out = capsys.readouterr().out
-        assert "WATCH" in out or "failure" in out.lower()
+        assert "25 with outcome labels" in out
 
     def test_flow_reliability_summary(self, capsys):
         """Should include flow reliability section when data is available."""
@@ -773,51 +547,14 @@ class TestKeyFindings:
         out = capsys.readouterr().out
         assert "FLOW RELIABILITY" in out or "KEY FINDINGS" in out
 
-    def test_phase2_readiness(self, capsys):
-        """Should print Phase 2 readiness assessment."""
-        df = _make_eda_df()
-        key_findings(df)
-        out = capsys.readouterr().out
-        assert "PHASE 2" in out or "Phase 2" in out
-
-    def test_majority_baseline_printed(self, capsys):
-        """Should print majority-class baseline accuracy."""
-        df = _make_eda_df()
-        key_findings(df)
-        out = capsys.readouterr().out
-        assert "Majority class baseline" in out or "majority" in out.lower()
-
     def test_no_labels_at_all(self, capsys):
-        """Should handle dataset where structure_correct is all NaN."""
+        """Should handle a dataset with no day labels at all."""
         df = _make_eda_df()
-        df["structure_correct"] = np.nan
+        df["range_category"] = np.nan
         key_findings(df)
         out = capsys.readouterr().out
         assert "KEY FINDINGS SUMMARY" in out
-        assert "0 with labels" in out
-
-    def test_no_failures(self, capsys):
-        """Should skip WHAT TO WATCH when no failures exist."""
-        df = _make_eda_df()
-        df["structure_correct"] = True
-        key_findings(df)
-        out = capsys.readouterr().out
-        assert "KEY FINDINGS SUMMARY" in out
-
-    def test_remaining_days_calculation(self, capsys):
-        """Should calculate remaining days needed for Phase 2 target."""
-        df = _make_eda_df(n=20)
-        key_findings(df)
-        out = capsys.readouterr().out
-        # 20 labeled days < 60 target, so should mention remaining
-        assert "more labeled days" in out or "target" in out.lower()
-
-    def test_data_threshold_met(self, capsys):
-        """Should report 'Data threshold met' when n >= 60."""
-        df = _make_eda_df(n=65)
-        key_findings(df)
-        out = capsys.readouterr().out
-        assert "threshold met" in out or "target" in out.lower()
+        assert "0 with outcome labels" in out
 
 
 # ── Cross-cutting edge cases ──────────────────────────────────
@@ -848,7 +585,6 @@ class TestEdgeCases:
 
         # These should not crash on empty data
         rule_validation(df)
-        confidence_calibration(df)
         charm_analysis(df)
         flow_analysis(df)
         out = capsys.readouterr().out
@@ -877,7 +613,6 @@ class TestEdgeCases:
         """Should handle larger datasets without performance issues."""
         df = _make_eda_df(n=200)
         rule_validation(df)
-        confidence_calibration(df)
         feature_importance(df)
         charm_analysis(df)
         flow_analysis(df)
@@ -896,21 +631,12 @@ class TestEdgeCases:
         """key_findings should work with minimal columns."""
         df = _make_minimal_df()
         # Add missing columns as NaN to avoid KeyError
-        for col in ["label_confidence", "gex_oi_t1", "settlement_direction"]:
+        for col in ["range_category", "gex_oi_t1", "settlement_direction"]:
             if col not in df.columns:
                 df[col] = np.nan
         key_findings(df)
         out = capsys.readouterr().out
         assert "KEY FINDINGS SUMMARY" in out
-
-    def test_boolean_structure_correct_dtype(self, capsys):
-        """structure_correct should work whether bool, float, or object."""
-        df = _make_eda_df()
-        # Convert to float (0.0/1.0) which is common from DB loads
-        df["structure_correct"] = df["structure_correct"].astype(float)
-        confidence_calibration(df)
-        out = capsys.readouterr().out
-        assert "CONFIDENCE CALIBRATION" in out
 
     def test_negative_gex_all_same_sign(self, capsys):
         """rule_validation should handle all-positive or all-negative GEX."""
@@ -1047,7 +773,6 @@ def _make_iv_df(n: int = 20) -> pd.DataFrame:
             "iv_crush_rate": rng.uniform(-1, 1, n),
             "iv_spike_count": np.arange(n) % 3,
             "pcr_trend_t1_t2": np.where(np.arange(n) % 2 == 0, 0.3, -0.3),
-            "structure_correct": np.arange(n) % 2 == 0,
             "day_range_pts": rng.uniform(15, 80, n),
             "settlement_direction": rng.choice(["UP", "DOWN"], n),
         },
@@ -1060,7 +785,7 @@ class TestDarkPoolAnalysisSaysEndOfDay:
         dark_pool_analysis(_make_dark_pool_df())
 
         out = capsys.readouterr().out
-        assert "END OF DAY" in _line_with(out, "7. DARK POOL SIGNAL")
+        assert "END OF DAY" in _line_with(out, "5. DARK POOL SIGNAL")
         assert "not known at 10:00 CT" in out
         subsections = _subsection_lines(out)
         assert len(subsections) == 2
@@ -1090,7 +815,7 @@ class TestIvPcrAnalysisSaysRetired:
         iv_pcr_analysis(_make_iv_df())
 
         out = capsys.readouterr().out
-        assert "IV MONITOR RETIRED" in _line_with(out, "9. IV & PCR DYNAMICS")
+        assert "IV MONITOR RETIRED" in _line_with(out, "7. IV & PCR DYNAMICS")
         assert IV_RETIRED in out.split("---")[0]
 
     def test_each_iv_subsection_says_end_of_day_and_retired(self, capsys):
@@ -1098,7 +823,7 @@ class TestIvPcrAnalysisSaysRetired:
 
         out = capsys.readouterr().out
         iv_subsections = [s for s in _subsection_lines(out) if s.startswith("--- IV ")]
-        assert len(iv_subsections) == 2
+        assert len(iv_subsections) == 1
         assert all("end of day" in s and IV_RETIRED in s for s in iv_subsections)
 
     def test_the_pcr_trend_is_a_morning_column_and_carries_no_label(self, capsys):
@@ -1113,7 +838,6 @@ class TestIvPcrAnalysisSaysRetired:
         iv_pcr_analysis(_make_iv_df())
 
         out = capsys.readouterr().out
-        assert "IV crush rate" in out
         assert "Days with IV spikes" in out
         assert "Rising PCR" in out
 
@@ -1144,32 +868,17 @@ class TestCharmSectionsSayEndOfDay:
         (charm,) = [s for s in _subsection_lines(out) if "All-Negative Charm" in s]
         assert "end of day" in charm
 
-    def test_failure_days_say_the_charm_pattern_is_end_of_day(self, capsys):
-        df = _make_eda_df()
-        df["structure_correct"] = False
-        df["charm_pattern"] = "all_negative"
-
-        structure_analysis(df)
-
-        out = capsys.readouterr().out
-        (failures,) = [s for s in _subsection_lines(out) if "failure days" in s]
-        assert "end of day" in failures
-        assert "charm_pattern (end of day) = 'all_negative'" in out
-
 
 def _make_importance_df(n: int = 40) -> pd.DataFrame:
-    """Two columns that track the target (one post-cut, one retired) and one
-    that is noise."""
+    """Two columns that track the range category (one post-cut, one retired) and
+    one that is noise."""
     rng = np.random.default_rng(21)
-    correct = rng.random(n) < 0.5
+    normal = rng.random(n) < 0.5
     return pd.DataFrame(
         {
-            "structure_correct": correct,
-            "range_category": np.where(
-                correct, "NORMAL", rng.choice(["WIDE", "XL"], n)
-            ),
-            "dp_total_premium": correct * 1.0 + rng.normal(0, 0.1, n),
-            "iv_open": -(correct * 1.0) + rng.normal(0, 0.1, n),
+            "range_category": np.where(normal, "NORMAL", rng.choice(["WIDE", "XL"], n)),
+            "dp_total_premium": normal * 1.0 + rng.normal(0, 0.1, n),
+            "iv_open": -(normal * 1.0) + rng.normal(0, 0.1, n),
             "vix": rng.uniform(12, 35, n),
         },
         index=pd.date_range("2026-03-02", periods=n, freq="B"),
@@ -1180,11 +889,11 @@ class TestFeatureImportanceTagsTheTiming:
     """The ranking lists every numeric column, the end-of-day ones among the
     morning ones, so each one that is not known at 10:00 CT says so."""
 
-    def test_correlation_rows_tag_post_cut_and_retired_columns(self, capsys):
+    def test_range_rows_tag_post_cut_and_retired_columns(self, capsys):
         feature_importance(_make_importance_df())
 
         out = capsys.readouterr().out
-        rows = [line for line in out.splitlines() if "r=" in line]
+        rows = [line for line in out.splitlines() if "H=" in line]
         (dp,) = [r for r in rows if "dp_total_premium" in r]
         (iv,) = [r for r in rows if "iv_open" in r]
         (vix,) = [r for r in rows if r.strip().startswith("vix")]
@@ -1192,22 +901,12 @@ class TestFeatureImportanceTagsTheTiming:
         assert f"[{IV_RETIRED}]" in iv
         assert "[" not in vix
 
-    def test_range_rows_tag_them_too(self, capsys):
-        feature_importance(_make_importance_df())
-
-        out = capsys.readouterr().out
-        rows = [line for line in out.splitlines() if "H=" in line]
-        (dp,) = [r for r in rows if "dp_total_premium" in r]
-        (vix,) = [r for r in rows if r.strip().startswith("vix")]
-        assert "[after 10:00 CT]" in dp
-        assert "[" not in vix
-
     def test_the_takeaway_names_carry_the_tag(self, capsys):
         feature_importance(_make_importance_df())
 
         out = capsys.readouterr().out
-        attention = _line_with(out, "Pay attention to:")
-        assert "dp_total_premium [after 10:00 CT]" in attention
+        strongest = _line_with(out, "Strongest range predictors:")
+        assert "dp_total_premium [after 10:00 CT]" in strongest
 
 
 # ── An empty predictor table says why ─────────────────────────
@@ -1218,26 +917,14 @@ def _not_enough(n: int) -> str:
 
 
 class TestEmptyPredictorTableSaysWhy:
-    def test_both_printed_tables_give_their_own_count(self, capsys):
-        # 12 structure-labeled days enough to rank; 8 of them carry a range label.
+    def test_the_printed_table_gives_its_own_count(self, capsys):
+        # 12 days, 8 of them carrying a range label: too few to rank.
         df = _make_eda_df(12)
         df.loc[df.index[8:], "range_category"] = np.nan
 
         feature_importance(df)
 
-        out = capsys.readouterr().out
-        assert _range_table_lines(out) == [_not_enough(8)]
-        assert not any(
-            "Not enough labeled" in line for line in _correctness_table_lines(out)
-        )
-
-    def test_the_correctness_table_counts_the_structure_labeled_days(self, capsys):
-        df = _make_eda_df(6)
-
-        feature_importance(df)
-
-        out = capsys.readouterr().out
-        assert _correctness_table_lines(out) == [_not_enough(6)]
+        assert _range_table_lines(capsys.readouterr().out) == [_not_enough(8)]
 
     def test_a_table_that_ranks_nothing_says_so_even_with_enough_days(self, capsys):
         # 30 range-labeled days in one category leave Kruskal-Wallis one group.
@@ -1257,11 +944,10 @@ class TestEmptyPredictorTableSaysWhy:
 
 def _make_findings_df(n: int = 40) -> pd.DataFrame:
     """_make_eda_df plus a post-cut and a morning column that both track the
-    target and the range label, so each tops both saved lists."""
+    range label, so each tops the saved list."""
     rng = np.random.default_rng(31)
     df = _make_eda_df(n)
     signal = np.arange(n) % 2 == 0
-    df["structure_correct"] = signal
     df["range_category"] = np.where(signal, "NORMAL", "WIDE")
     df["dp_total_premium"] = signal * 1.0 + rng.normal(0, 0.1, n)  # POST_CUT
     df["morning_signal"] = signal * 1.0 + rng.normal(0, 0.1, n)  # in no set
@@ -1281,35 +967,25 @@ def saved_sections(monkeypatch):
     return sections
 
 
-def _save(df: pd.DataFrame) -> None:
-    eda.save_findings(df, df[df["structure_correct"].notna()].copy())
-
-
 class TestSavedPredictorsSayWhenTheyAreKnown:
-    """top_correctness_predictors and top_range_predictors rank every numeric
-    column, so each entry built from data after 10:00 CT says it is end of day."""
+    """top_range_predictors ranks every numeric column, so each entry built from
+    data after 10:00 CT says it is end of day."""
 
-    @pytest.mark.parametrize(
-        "key", ["top_correctness_predictors", "top_range_predictors"]
-    )
-    def test_post_cut_entry_is_tagged_and_morning_entry_is_not(
-        self, saved_sections, key
-    ):
-        _save(_make_findings_df())
+    def test_post_cut_entry_is_tagged_and_morning_entry_is_not(self, saved_sections):
+        eda.save_findings(_make_findings_df())
 
-        entries = {e["feature"]: e for e in saved_sections["eda"][key]}
+        entries = {
+            e["feature"]: e for e in saved_sections["eda"]["top_range_predictors"]
+        }
         assert entries["dp_total_premium"]["timing"] == "end of day (research)"
         assert entries["morning_signal"].get("timing") is None
 
-    @pytest.mark.parametrize(
-        "key", ["top_correctness_predictors", "top_range_predictors"]
-    )
-    def test_timing_matches_the_post_cut_set_for_every_entry(self, saved_sections, key):
+    def test_timing_matches_the_post_cut_set_for_every_entry(self, saved_sections):
         from utils import POST_CUT_COLUMNS
 
-        _save(_make_findings_df())
+        eda.save_findings(_make_findings_df())
 
-        entries = saved_sections["eda"][key]
+        entries = saved_sections["eda"]["top_range_predictors"]
         assert len(entries) == 10
         for entry in entries:
             if entry["feature"] in POST_CUT_COLUMNS:
@@ -1318,57 +994,251 @@ class TestSavedPredictorsSayWhenTheyAreKnown:
                 assert entry.get("timing") is None, entry["feature"]
 
     def test_the_other_saved_fields_are_unchanged(self, saved_sections):
-        _save(_make_findings_df())
+        eda.save_findings(_make_findings_df())
 
-        def entry(key: str) -> dict:
-            return next(
-                e
-                for e in saved_sections["eda"][key]
-                if e["feature"] == "dp_total_premium"
-            )
+        entry = next(
+            e
+            for e in saved_sections["eda"]["top_range_predictors"]
+            if e["feature"] == "dp_total_premium"
+        )
 
-        assert set(entry("top_correctness_predictors")) == {
-            "feature",
-            "r",
-            "p",
-            "timing",
-        }
-        assert set(entry("top_range_predictors")) == {"feature", "H", "p", "timing"}
+        assert set(entry) == {"feature", "H", "p", "timing"}
 
 
 class TestSavedEmptyPredictorListsCarryANote:
-    def test_empty_lists_are_saved_empty_with_the_same_sentence(self, saved_sections):
+    def test_an_empty_list_is_saved_empty_with_the_same_sentence(self, saved_sections):
         df = _make_eda_df(12)
         df.loc[df.index[8:], "range_category"] = np.nan
-        df["structure_correct"] = df["structure_correct"].astype(object)
-        df.loc[df.index[4:], "structure_correct"] = np.nan  # 4 labeled days
 
-        _save(df)
+        eda.save_findings(df)
 
         eda_section = saved_sections["eda"]
-        assert eda_section["top_correctness_predictors"] == []
-        assert eda_section["top_correctness_predictors_note"] == _not_enough(4)
         assert eda_section["top_range_predictors"] == []
         assert eda_section["top_range_predictors_note"] == _not_enough(8)
 
     def test_a_list_with_rows_has_no_note(self, saved_sections):
-        _save(_make_findings_df())
+        eda.save_findings(_make_findings_df())
 
-        eda_section = saved_sections["eda"]
-        assert eda_section.get("top_correctness_predictors_note") is None
-        assert eda_section.get("top_range_predictors_note") is None
+        assert saved_sections["eda"].get("top_range_predictors_note") is None
 
-    def test_only_the_empty_list_gets_the_note(self, saved_sections):
+    def test_a_list_that_ranks_nothing_gets_the_note(self, saved_sections):
         df = _make_findings_df(40)
         df["range_category"] = "NORMAL"  # one category: nothing to rank
 
-        _save(df)
+        eda.save_findings(df)
 
         eda_section = saved_sections["eda"]
-        assert len(eda_section["top_correctness_predictors"]) == 10
-        assert eda_section.get("top_correctness_predictors_note") is None
         assert eda_section["top_range_predictors"] == []
         assert eda_section["top_range_predictors_note"] == _not_enough(40)
+
+
+# ── The review grade is not analysed ──────────────────────────
+#
+# day_labels.recommended_structure, structure_correct and confidence come from
+# review-mode analyses, whose prompt asks for the best trade "with perfect
+# hindsight". No report or saved finding reads them. The loader still selects
+# them, to keep its query text (and the cache keyed on it) as it was.
+
+GRADE_COLUMNS = ["recommended_structure", "structure_correct", "label_confidence"]
+
+
+def _make_report_df(n: int = 40) -> pd.DataFrame:
+    """_make_eda_df plus the dark-pool, options-volume and IV columns, so every
+    analysis has something to print."""
+    rng = np.random.default_rng(77)
+    df = _make_eda_df(n)
+    df["dp_total_premium"] = rng.uniform(1e8, 9e8, n)
+    df["dp_support_resistance_ratio"] = np.where(np.arange(n) % 2 == 0, 1.5, 0.6)
+    df["dp_concentration"] = rng.uniform(0.1, 0.9, n)
+    df["opt_vol_pcr"] = rng.uniform(0.6, 1.6, n)
+    df["opt_bullish_premium"] = rng.uniform(1e6, 5e6, n)
+    df["opt_bearish_premium"] = rng.uniform(1e6, 5e6, n)
+    df["opt_call_vol_vs_avg30"] = rng.uniform(0.5, 2.0, n)
+    df["opt_put_vol_vs_avg30"] = rng.uniform(0.5, 2.0, n)
+    df["iv_open"] = rng.uniform(10, 30, n)
+    df["iv_crush_rate"] = rng.uniform(-1, 1, n)
+    df["iv_spike_count"] = np.arange(n) % 3
+    df["pcr_trend_t1_t2"] = np.where(np.arange(n) % 2 == 0, 0.3, -0.3)
+    return df
+
+
+def _flip_grade(df: pd.DataFrame) -> pd.DataFrame:
+    """The same days with every grade column changed."""
+    flipped = df.copy()
+    flipped["structure_correct"] = ~flipped["structure_correct"].astype(bool)
+    flipped["recommended_structure"] = "IRON CONDOR"
+    flipped["label_confidence"] = "LOW"
+    return flipped
+
+
+_REPORTS = [
+    rule_validation,
+    feature_importance,
+    charm_analysis,
+    flow_analysis,
+    dark_pool_analysis,
+    options_volume_analysis,
+    iv_pcr_analysis,
+    key_findings,
+]
+
+
+class TestTheReportsDoNotReadTheGrade:
+    @pytest.mark.parametrize("analysis", _REPORTS, ids=lambda f: f.__name__)
+    def test_prints_the_same_for_any_grade_and_for_no_grade_columns(
+        self, capsys, analysis
+    ):
+        df = _make_report_df()
+
+        analysis(df)
+        graded = capsys.readouterr().out
+        analysis(_flip_grade(df))
+        flipped = capsys.readouterr().out
+        analysis(df.drop(columns=GRADE_COLUMNS))
+        bare = capsys.readouterr().out
+
+        assert graded.strip()
+        assert flipped == graded
+        assert bare == graded
+
+    def test_prints_no_grade_section_or_wording(self, capsys):
+        for analysis in _REPORTS:
+            analysis(_make_report_df())
+        out = capsys.readouterr().out
+
+        for text in (
+            "CONFIDENCE CALIBRATION",
+            "STRUCTURE OUTCOMES",
+            "STRUCTURE ACCURACY",
+            "Structure Correctness",
+            "structure correctness",
+            "Majority class",
+            "FOR PHASE 2",
+            "higher = MORE correct",
+            "accuracy",
+            "Accuracy",
+        ):
+            assert text not in out, text
+
+    def test_the_two_grade_analyses_are_gone(self):
+        assert not hasattr(eda, "confidence_calibration")
+        assert not hasattr(eda, "structure_analysis")
+
+    def test_the_charm_lines_end_with_the_settlement_bias(self, capsys):
+        charm_analysis(_make_report_df())
+
+        lines = [line for line in capsys.readouterr().out.splitlines() if "U/" in line]
+        assert len(lines) == 4
+        for line in lines:
+            assert re.search(r"\(\d+U/\d+D\)$", line.rstrip()), line
+
+    def test_feature_importance_ranks_range_only(self, capsys):
+        feature_importance(_make_report_df())
+
+        out = capsys.readouterr().out
+        assert "Top predictors of whether" not in out
+        assert "r=" not in out
+        assert "H=" in out
+
+    def test_key_findings_counts_the_days_with_a_range_label(self, capsys):
+        df = _make_report_df(25)
+        df.loc[df.index[:5], "range_category"] = np.nan
+
+        key_findings(df)
+
+        assert "Dataset: 25 trading days, 20 with outcome labels" in (
+            capsys.readouterr().out
+        )
+
+    def test_iv_crush_rate_is_not_compared_with_the_grade(self, capsys):
+        iv_pcr_analysis(_make_report_df())
+
+        out = capsys.readouterr().out
+        assert "IV Crush Rate" not in out
+        assert "Correct days" not in out
+
+    def test_a_numeric_grade_column_is_never_ranked(self, capsys):
+        # structure_correct as 0.0/1.0 is a numeric column, and here it tracks
+        # the range category exactly: it would top the ranking if it were let in.
+        df = _make_report_df()
+        df["structure_correct"] = (df["range_category"] == "NORMAL").astype(float)
+
+        feature_importance(df)
+
+        assert "structure_correct" not in capsys.readouterr().out
+
+
+class TestSavedFindingsDoNotCarryTheGrade:
+    def test_the_saved_sections_are_the_same_for_any_grade(self, saved_sections):
+        df = _make_report_df()
+
+        eda.save_findings(df)
+        graded = copy.deepcopy(saved_sections)
+        eda.save_findings(_flip_grade(df))
+        flipped = copy.deepcopy(saved_sections)
+        eda.save_findings(df.drop(columns=GRADE_COLUMNS))
+        bare = copy.deepcopy(saved_sections)
+
+        assert flipped == graded
+        assert bare == graded
+
+    def test_the_eda_section_has_no_grade_key(self, saved_sections):
+        eda.save_findings(_make_report_df())
+
+        section = saved_sections["eda"]
+        assert set(section) == {"flow_reliability", "top_range_predictors"}
+        assert not {
+            "structure_accuracy",
+            "confidence_calibration",
+            "majority_baseline",
+            "top_correctness_predictors",
+            "top_correctness_predictors_note",
+        } & set(section)
+
+    def test_the_dataset_section_has_no_overall_accuracy(self, saved_sections):
+        df = _make_report_df(40)
+
+        eda.save_findings(df)
+
+        assert saved_sections["dataset"] == {
+            "total_days": 40,
+            "labeled_days": 40,
+            "date_range": [f"{df.index.min():%Y-%m-%d}", f"{df.index.max():%Y-%m-%d}"],
+        }
+
+    def test_labeled_days_counts_the_days_with_a_range_label(self, saved_sections):
+        df = _make_report_df(40)
+        df["structure_correct"] = np.nan
+        df.loc[df.index[:7], "range_category"] = np.nan
+
+        eda.save_findings(df)
+
+        assert saved_sections["dataset"]["labeled_days"] == 33
+
+    def test_a_numeric_grade_column_is_never_a_saved_range_predictor(
+        self, saved_sections
+    ):
+        df = _make_report_df()
+        df["structure_correct"] = (df["range_category"] == "NORMAL").astype(float)
+
+        eda.save_findings(df)
+
+        features = [e["feature"] for e in saved_sections["eda"]["top_range_predictors"]]
+        assert "structure_correct" not in features
+
+    def test_main_counts_the_labels_by_range_category(self, monkeypatch, capsys):
+        frame = _make_report_df(30)
+        frame["feature_completeness"] = 0.95
+        frame["structure_correct"] = np.nan
+        frame.loc[frame.index[:4], "range_category"] = np.nan
+        monkeypatch.setattr(eda, "load_data", lambda query: frame)
+        for name in _MAIN_ANALYSES:
+            monkeypatch.setattr(eda, name, lambda df: None)
+        monkeypatch.setattr(eda, "save_findings", lambda df: None)
+
+        eda.main()
+
+        assert "26 days with outcome labels" in capsys.readouterr().out
 
 
 # ── Data loading keeps only complete days ───────────────────────────
@@ -1376,8 +1246,6 @@ class TestSavedEmptyPredictorListsCarryANote:
 #: Every analysis main() runs on the loaded frame, in order.
 _MAIN_ANALYSES = [
     "rule_validation",
-    "confidence_calibration",
-    "structure_analysis",
     "feature_importance",
     "charm_analysis",
     "flow_analysis",
@@ -1448,7 +1316,7 @@ class TestMainRunsOnCompleteDaysOnly:
                 eda, name, lambda df, _name=name: seen.__setitem__(_name, df)
             )
         monkeypatch.setattr(
-            eda, "save_findings", lambda df, labeled: seen.__setitem__("save", df)
+            eda, "save_findings", lambda df: seen.__setitem__("save", df)
         )
 
         eda.main()
