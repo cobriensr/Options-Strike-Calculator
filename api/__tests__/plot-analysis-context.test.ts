@@ -7,16 +7,43 @@ import {
   getPlotFindings,
 } from '../_lib/plot-analysis-context.js';
 
-// Top-level keys of ml/findings.json that no script writes any more (removed in
-// 7b0e5fb6b). eda.py writes the last six nested under `eda`.
+// Top-level keys of ml/findings.json that no script writes any more: the six
+// that eda.py wrote at the top level (removed in 7b0e5fb6b), `phase2`, and
+// `backtest` (backtest.py was retired on 2026-12-04 with the grade it traded).
+// The production row keeps them until the owner's refresh. eda.py now writes
+// only flow_reliability and top_range_predictors, nested under `eda`.
 const REMOVED_KEYS = [
   'phase2',
+  'backtest',
   'structure_accuracy',
   'confidence_calibration',
   'flow_reliability',
   'majority_baseline',
   'top_correctness_predictors',
   'top_range_predictors',
+];
+
+// The 8 carousel plots built on the review grade, pulled on 2026-12-04. Five of
+// them had an entry here; the other three (structure_by_vix, rolling_accuracy,
+// pnl_distribution) never did.
+const PULLED_PLOTS = [
+  'structure_by_vix',
+  'rolling_accuracy',
+  'structure_confidence',
+  'failure_heatmap',
+  'confidence_over_time',
+  'feature_importance_comparison',
+  'backtest_equity',
+  'pnl_distribution',
+];
+
+// The 5 plots that kept their place after the grade was stripped from them.
+const STRIPPED_PLOTS = [
+  'gex_vs_range',
+  'timeline',
+  'dark_pool_vs_range',
+  'cone_consumption',
+  'prev_day_transition',
 ];
 
 describe('plot-analysis-context.ts', () => {
@@ -30,16 +57,11 @@ describe('plot-analysis-context.ts', () => {
       'flow_reliability',
       'gex_vs_range',
       'timeline',
-      'structure_confidence',
       'day_of_week',
       'stationarity',
-      'failure_heatmap',
       'dark_pool_vs_range',
       'cone_consumption',
       'prev_day_transition',
-      'confidence_over_time',
-      'feature_importance_comparison',
-      'backtest_equity',
       'clusters_pca',
       'clusters_heatmap',
       'pin_settlement',
@@ -47,7 +69,7 @@ describe('plot-analysis-context.ts', () => {
       'pin_composite',
     ];
 
-    it('contains all 20 expected plot names', () => {
+    it('contains all 15 expected plot names', () => {
       for (const name of expectedPlots) {
         expect(PLOT_REFERENCES).toHaveProperty(name);
       }
@@ -56,6 +78,19 @@ describe('plot-analysis-context.ts', () => {
 
     it('has no phase2_shap entry: its image and its findings section are gone', () => {
       expect(PLOT_REFERENCES).not.toHaveProperty('phase2_shap');
+    });
+
+    it.each(PULLED_PLOTS)(
+      '%s, a plot pulled with the review grade, has no entry',
+      (name) => {
+        expect(PLOT_REFERENCES).not.toHaveProperty(name);
+      },
+    );
+
+    it('names the backtest section nowhere', () => {
+      for (const [name, ref] of Object.entries(PLOT_REFERENCES)) {
+        expect(ref.findingsKeys, name).not.toContain('backtest');
+      }
     });
 
     it.each(expectedPlots)('%s names no removed findings key', (name) => {
@@ -71,14 +106,10 @@ describe('plot-analysis-context.ts', () => {
       'flow_reliability',
       'gex_vs_range',
       'timeline',
-      'structure_confidence',
       'stationarity',
-      'failure_heatmap',
       'dark_pool_vs_range',
       'cone_consumption',
       'prev_day_transition',
-      'confidence_over_time',
-      'feature_importance_comparison',
     ])('%s reads the nested eda section', (name) => {
       expect(PLOT_REFERENCES[name]!.findingsKeys).toContain('eda');
     });
@@ -101,20 +132,34 @@ describe('plot-analysis-context.ts', () => {
       }
     });
 
-    it('correlations references eda alone, which holds both predictor lists', () => {
+    it.each(Object.keys(PLOT_REFERENCES))(
+      '%s describes no review grade, backtest or failure marker',
+      (name) => {
+        expect(PLOT_REFERENCES[name]!.description).not.toMatch(
+          /correct|\bmiss|fail|backtest|majority|structure accuracy|confidence calibration/i,
+        );
+      },
+    );
+
+    it.each(STRIPPED_PLOTS)(
+      '%s, a stripped chart, describes its remaining content and no accuracy',
+      (name) => {
+        expect(PLOT_REFERENCES[name]!.description).not.toMatch(/accura/i);
+      },
+    );
+
+    it('describes the timeline’s orange bars, and the cone chart as one histogram of every day', () => {
+      expect(PLOT_REFERENCES['timeline']!.description).toContain(
+        'orange from 100 pts',
+      );
+      expect(PLOT_REFERENCES['cone_consumption']!.description).toContain(
+        'over every day with the figure',
+      );
+    });
+
+    it('correlations references eda alone, which holds the range predictor list', () => {
       const ref = PLOT_REFERENCES['correlations']!;
       expect(ref.findingsKeys).toEqual(['eda']);
-    });
-
-    it('feature_importance_comparison says its right panel may be the no-model placeholder', () => {
-      expect(
-        PLOT_REFERENCES['feature_importance_comparison']!.description,
-      ).toContain('No morning-safe model run yet');
-    });
-
-    it('backtest_equity references only backtest', () => {
-      const ref = PLOT_REFERENCES['backtest_equity']!;
-      expect(ref.findingsKeys).toEqual(['backtest']);
     });
 
     it('pin_analysis plots all reference pin_analysis key', () => {
@@ -138,19 +183,20 @@ describe('plot-analysis-context.ts', () => {
   // getPlotFindings
   // ============================================================
   describe('getPlotFindings', () => {
-    // The shape eda.py saves today: the predictor and accuracy results nested
-    // under `eda`. The same names at the top level, and `phase2`, are what the
-    // row still holds until the owner's refresh, so they are in the fixture to
-    // show no plot picks them up.
+    // The shape the pipeline saves today: `eda` holds only flow_reliability and
+    // top_range_predictors, and `dataset` has no accuracy. The retired names at
+    // the top level, `backtest` and `phase2` are what the row still holds until
+    // the owner's refresh, so they are in the fixture to show no plot picks
+    // them up.
     const sampleFindings: Record<string, unknown> = {
-      dataset: { days: 39, start: '2026-01-15', end: '2026-03-20' },
+      dataset: {
+        total_days: 150,
+        labeled_days: 22,
+        date_range: ['2026-02-11', '2026-12-03'],
+      },
       eda: {
-        top_correctness_predictors: ['gex_vol_t1', 'charm_slope'],
-        top_range_predictors: ['vix', 'gex_oi_t1'],
-        flow_reliability: { spy_etf: 0.61, market_tide: 0.58 },
-        structure_accuracy: { pcs: 0.92, ccs: 0.88, ic: 1.0 },
-        confidence_calibration: { high: 0.96, moderate: 0.85 },
-        majority_baseline: { structure: 'CALL CREDIT SPREAD', rate: 0.545 },
+        top_range_predictors: [{ feature: 'gex_oi_t2', H: 9.9, p: 0.007 }],
+        flow_reliability: { 'Market Tide': { rate: 0.61, n: 36 } },
       },
       top_correctness_predictors: ['frozen_april'],
       top_range_predictors: ['frozen_april'],
@@ -184,6 +230,13 @@ describe('plot-analysis-context.ts', () => {
       expect(getPlotFindings('phase2_shap', sampleFindings)).toEqual({});
     });
 
+    it.each(PULLED_PLOTS)(
+      'returns an empty object for %s, which has no entry any more',
+      (name) => {
+        expect(getPlotFindings(name, sampleFindings)).toEqual({});
+      },
+    );
+
     it('always includes dataset metadata when present', () => {
       const result = getPlotFindings('correlations', sampleFindings);
       expect(result).toHaveProperty('dataset');
@@ -191,8 +244,8 @@ describe('plot-analysis-context.ts', () => {
     });
 
     it('includes dataset even for plots that do not reference it', () => {
-      const result = getPlotFindings('backtest_equity', sampleFindings);
-      expect(result).toHaveProperty('backtest');
+      const result = getPlotFindings('clusters_pca', sampleFindings);
+      expect(result).toHaveProperty('clustering');
       expect(result).toHaveProperty('dataset');
     });
 
@@ -216,13 +269,11 @@ describe('plot-analysis-context.ts', () => {
       // No dataset in sparse findings, so should not be present
       expect(result).not.toHaveProperty('dataset');
 
-      // feature_importance_comparison names eda only, so a row with just
-      // dataset gives it just dataset
-      expect(
-        getPlotFindings('feature_importance_comparison', {
-          dataset: { days: 5 },
-        }),
-      ).toEqual({ dataset: { days: 5 } });
+      // timeline names eda only, so a row with just dataset gives it just
+      // dataset
+      expect(getPlotFindings('timeline', { dataset: { days: 5 } })).toEqual({
+        dataset: { days: 5 },
+      });
     });
 
     it('returns only dataset when findings keys are all missing', () => {
@@ -253,17 +304,9 @@ describe('plot-analysis-context.ts', () => {
       expect(Object.keys(result).sort()).toEqual(['dataset', 'eda']);
     });
 
-    it('slices correct keys for feature_importance_comparison', () => {
-      const result = getPlotFindings(
-        'feature_importance_comparison',
-        sampleFindings,
-      );
-      expect(Object.keys(result).sort()).toEqual(['dataset', 'eda']);
-    });
-
     it('preserves the original data references (no deep copy)', () => {
-      const result = getPlotFindings('backtest_equity', sampleFindings);
-      expect(result['backtest']).toBe(sampleFindings['backtest']);
+      const result = getPlotFindings('clusters_pca', sampleFindings);
+      expect(result['clustering']).toBe(sampleFindings['clustering']);
     });
   });
 });

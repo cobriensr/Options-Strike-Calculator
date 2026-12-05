@@ -5,11 +5,13 @@
  * user message sent to Claude contains only the data pertinent to
  * the plot being analyzed.
  *
- * eda.py saves its structure accuracy, confidence calibration, flow
- * reliability, majority baseline and two predictor rankings nested under
- * `eda`. The same names at the top level of the row (and `phase2`) are
- * retired: no script writes them, so a plot that named one would read frozen
- * April values. A plot that wants one of those results names `eda`.
+ * eda.py saves its flow reliability and range predictor ranking nested under
+ * `eda`. The same names at the top level of the row, the grade-based results
+ * eda.py wrote before it was stripped of the review grade (structure accuracy,
+ * confidence calibration, majority baseline, correctness predictors), `phase2`
+ * and `backtest` are retired: no script writes them, so a plot that named one
+ * would read frozen April values. A plot that wants one of the two live results
+ * names `eda`.
  */
 
 export interface PlotReference {
@@ -43,21 +45,13 @@ export const PLOT_REFERENCES: Record<string, PlotReference> = {
     findingsKeys: ['eda'],
     description:
       'Scatter plot of GEX OI (billions) vs day range (pts), ' +
-      'dual-panel colored by charm pattern and structure correctness',
+      'colored by charm pattern',
   },
   timeline: {
     findingsKeys: ['eda'],
     description:
-      '4-panel daily timeline: range bars with structure labels, ' +
-      'VIX/VIX1D lines, GEX OI bars, and flow agreement bars ' +
-      'with red shading on failure days',
-  },
-  structure_confidence: {
-    findingsKeys: ['eda'],
-    description:
-      'Dual-panel: stacked bar of structure accuracy (PCS/CCS/IC) ' +
-      'and bar chart of confidence calibration (HIGH/MODERATE/LOW) ' +
-      'with Wilson CIs',
+      '4-panel daily timeline: day range bars (orange from 100 pts), ' +
+      'VIX/VIX1D lines, GEX OI bars, and flow agreement bars',
   },
   day_of_week: {
     findingsKeys: ['eda'],
@@ -72,52 +66,23 @@ export const PLOT_REFERENCES: Record<string, PlotReference> = {
       'flow agreement, DP premium, options PCR, and IV open to ' +
       'assess feature stationarity over the dataset window',
   },
-  failure_heatmap: {
-    findingsKeys: ['eda'],
-    description:
-      '2D heatmap of structure accuracy by GEX OI regime (x) ' +
-      'and VIX regime (y) with cell annotations showing accuracy ' +
-      'rate and sample size',
-  },
   dark_pool_vs_range: {
     findingsKeys: ['eda'],
     description:
-      'Dual scatter: dark pool total premium ($B) vs day range, ' +
-      'colored by support/resistance ratio and by structure correctness',
+      'Scatter of dark pool total premium ($B) vs day range, ' +
+      'colored by support/resistance ratio',
   },
   cone_consumption: {
     findingsKeys: ['eda'],
     description:
-      'Dual-panel: histogram of opening range cone % consumed at ' +
-      'entry by correctness, and bar chart of accuracy by cone ' +
-      'consumption bucket',
+      'Histogram of the opening range cone % consumed at entry, ' +
+      'over every day with the figure, with a 65% reference line',
   },
   prev_day_transition: {
     findingsKeys: ['eda'],
     description:
       'Dual scatter: previous day range vs today range, and ' +
-      'previous day VIX change vs today range, with failure markers',
-  },
-  confidence_over_time: {
-    findingsKeys: ['eda'],
-    description:
-      'Rolling accuracy time series (overall, HIGH, MODERATE) ' +
-      'with failure markers and 90% target reference line',
-  },
-  feature_importance_comparison: {
-    findingsKeys: ['eda'],
-    description:
-      'Side-by-side: EDA point-biserial correlation ranking vs ' +
-      'XGBoost gain ranking of the newest morning-safe model run (or a ' +
-      '"No morning-safe model run yet" placeholder when there is none), ' +
-      'with cyan border highlighting features that appear in both lists',
-  },
-  backtest_equity: {
-    findingsKeys: ['backtest'],
-    description:
-      'Equity curve comparing Claude Analysis (confidence-sized), ' +
-      'majority-class baseline (always CCS), and equal-size strategy ' +
-      'with metrics box and max drawdown shading',
+      'previous day VIX change vs today range',
   },
   clusters_pca: {
     findingsKeys: ['clustering'],

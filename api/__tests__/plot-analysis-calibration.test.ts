@@ -7,6 +7,18 @@ import {
   getPlotCalibration,
 } from '../_lib/plot-analysis-calibration.js';
 
+// The 8 carousel plots built on the review grade, pulled on 2026-12-04.
+const PULLED_PLOTS = [
+  'structure_by_vix',
+  'rolling_accuracy',
+  'structure_confidence',
+  'failure_heatmap',
+  'confidence_over_time',
+  'feature_importance_comparison',
+  'backtest_equity',
+  'pnl_distribution',
+];
+
 describe('plot-analysis-calibration.ts', () => {
   // ============================================================
   // PLOT_CALIBRATIONS
@@ -19,25 +31,17 @@ describe('plot-analysis-calibration.ts', () => {
         'flow_reliability',
         'gex_vs_range',
         'timeline',
-        'structure_confidence',
         'day_of_week',
         'stationarity',
-        'failure_heatmap',
         'dark_pool_vs_range',
         'cone_consumption',
         'prev_day_transition',
-        'confidence_over_time',
-        'feature_importance_comparison',
-        'backtest_equity',
         'clusters_pca',
         'clusters_heatmap',
         'pin_settlement',
         'pin_time_decay',
         'pin_composite',
-        'structure_by_vix',
-        'rolling_accuracy',
         'flow_by_vix',
-        'pnl_distribution',
         'cluster_transitions',
         'flow_q1_distributions',
         'flow_q2_time_of_day',
@@ -55,11 +59,19 @@ describe('plot-analysis-calibration.ts', () => {
         expect(PLOT_CALIBRATIONS).toHaveProperty(name);
       }
       expect(Object.keys(PLOT_CALIBRATIONS)).toHaveLength(expectedPlots.length);
+      expect(expectedPlots).toHaveLength(27);
     });
 
     it('has no phase2_shap entry: its image and its model section are gone', () => {
       expect(PLOT_CALIBRATIONS).not.toHaveProperty('phase2_shap');
     });
+
+    it.each(PULLED_PLOTS)(
+      '%s, a plot pulled with the review grade, has no entry',
+      (name) => {
+        expect(PLOT_CALIBRATIONS).not.toHaveProperty(name);
+      },
+    );
 
     it('has string values for every key', () => {
       for (const [key, value] of Object.entries(PLOT_CALIBRATIONS)) {
