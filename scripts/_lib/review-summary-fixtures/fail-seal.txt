@@ -146,4 +146,8 @@ Functions    : 96.5% ( 6591/6830 )
 Lines        : 97.14% ( 33926/34924 )
 ================================================================================
 coverage floor: OK, 826 files checked (floors: branches 50%, functions 50%, lines 60%); lowest: branches 50.0% api/_lib/db-flow-alerts.ts, functions 50.0% api/_lib/ticker-flow-snapshot.ts, lines 63.6% src/components/PeriscopeChat/PlaybookView.tsx
+review-gate: stage scripts-vitest
+ RUN  v4.1.12 /repo
+ Test Files  123 passed (123)
+      Tests  6890 passed (6890)
 review-gate seal failed: only `npm run review` may seal the review marker (npm_lifecycle_event is unset, expected "review"). Run `npm run review`.

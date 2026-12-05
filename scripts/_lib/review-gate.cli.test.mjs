@@ -25,6 +25,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WAIT_CAP_MS, gatePipeName } from './gate-lock.mjs';
 import { buildPlan } from './gate-plan.mjs';
+import { STAGES } from './gate-stages.mjs';
 import {
   CLI,
   DRIFTED,
@@ -486,13 +487,49 @@ describe('review-gate CLI', () => {
     ['run with --full and a stray argument', ['run', '--full', 'extra']],
     ['--full on a subcommand that takes none', ['clear', '--full']],
     ['--full as the subcommand', ['--full']],
+    ['stage with no id', ['stage']],
+    ['stage with two ids', ['stage', 'vitest', 'seal']],
   ])('prints usage and exits 2 for %s', (_label, args) => {
     const result = run(repo, process.execPath, [CLI, ...args]);
 
     expect(result.status).toBe(2);
     expect(result.stderr).toContain(
-      'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full]>',
+      'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full]|stage <id>>',
     );
+  });
+
+  // `review:steps` runs `stage scripts-vitest` between the floor check and the
+  // scripts run, and review-summary opens that stage's zone on its line.
+  describe('stage <id>, the marker review-summary reads', () => {
+    const stage = (...args) =>
+      run(repo, process.execPath, [CLI, 'stage', ...args]);
+
+    it('prints exactly the marker line for scripts-vitest and exits 0', () => {
+      const result = stage('scripts-vitest');
+
+      expect(result.stdout).toBe('review-gate: stage scripts-vitest\n');
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+    });
+
+    it.each(STAGES.map(({ id }) => id))(
+      'prints the marker line for the stage %s and exits 0',
+      (id) => {
+        const result = stage(id);
+
+        expect(result.stdout).toBe(`review-gate: stage ${id}\n`);
+        expect(result.status).toBe(0);
+      },
+    );
+
+    it('exits 1 for an id that is not a stage, names it, and prints no marker', () => {
+      const result = stage('scripts-vitst');
+
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe('');
+      expect(result.stderr).toContain('review-gate stage failed:');
+      expect(result.stderr).toContain('scripts-vitst');
+    });
   });
 });
 

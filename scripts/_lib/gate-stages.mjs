@@ -18,5 +18,14 @@ export const STAGES = Object.freeze([
   { id: 'build-output', label: 'build-output check' },
   { id: 'vitest', label: 'vitest' },
   { id: 'coverage-floor', label: 'coverage floor' },
+  { id: 'scripts-vitest', label: 'scripts tests' },
   { id: 'seal', label: 'seal' },
 ]);
+
+/**
+ * The stages that run Vitest, in chain order: the app run (`src/` and `api/`,
+ * with coverage) and the scripts run (`scripts/_lib/`, its own config). Each
+ * prints its own `RUN` banner, failures and totals, so review-summary.mjs keeps
+ * a result per id here.
+ */
+export const VITEST_STAGES = Object.freeze(['vitest', 'scripts-vitest']);

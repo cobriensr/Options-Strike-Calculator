@@ -22,6 +22,13 @@
  *          failed run leaves none.
  *   seal   `review:steps` runs it last: record the working tree the review
  *          passed on, and the plan it ran. Refused outside `npm run review`.
+ *   stage <id>
+ *          `review:steps` runs it before a step whose output review-summary
+ *          has to tell from the step before it (the scripts tests, which
+ *          print Vitest's banner and totals a second time): print the marker
+ *          line `review-gate: stage <id>`. An id that is not one of
+ *          gate-stages.mjs's STAGES fails the command, so a mistyped marker
+ *          stops the chain.
  *   check  .githooks/pre-commit runs it for Claude Code commits. A commit of
  *          only paths in the `docs`, `python` and `none` areas exits 0 with no
  *          marker (a `guarded` file such as `ci.yml` is not one of them). Any
@@ -51,6 +58,7 @@ import {
   shouldClearCaches,
 } from './_lib/gate-plan.mjs';
 import { releaseLock, runGate } from './_lib/gate-runner.mjs';
+import { STAGES } from './_lib/gate-stages.mjs';
 import { git } from './_lib/git-run.mjs';
 import {
   clear,
@@ -68,10 +76,24 @@ import {
 } from './_lib/review-gate.mjs';
 
 const USAGE =
-  'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full]>';
+  'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full]|stage <id>>';
 
 /** The flags each command takes; any other extra argument is a usage error. */
 const FLAGS = new Map([['run', ['--full']]]);
+
+/**
+ * Whether `args`, what follows `command` on the command line, is a call the
+ * command takes: `stage` takes one id, every other command only its flags.
+ *
+ * @param {string} command
+ * @param {string[]} args
+ * @returns {boolean}
+ */
+function takesArguments(command, args) {
+  if (command === 'stage') return args.length === 1;
+  const flags = FLAGS.get(command) ?? [];
+  return args.every((arg) => flags.includes(arg));
+}
 
 /** A bad invocation or setup the caller can fix: exit 2, not a failure of the gate. */
 class UsageError extends Error {}
@@ -247,10 +269,27 @@ function check() {
 }
 
 /**
- * A Map, so `toString` and other prototype keys are not commands. Each takes
- * the arguments after its name (FLAGS has the ones it accepts).
+ * Print the marker line for a stage: `review-gate: stage <id>`. review-summary
+ * opens the scripts tests' zone on it, because the Vitest banner and totals
+ * that follow look like the app run's.
  *
- * @type {Map<string, (flags: string[]) => number | Promise<number>>}
+ * @param {string[]} args The one id `takesArguments` let through.
+ * @returns {number}
+ */
+function markStage([id]) {
+  if (!STAGES.some((stage) => stage.id === id)) {
+    const known = STAGES.map((stage) => stage.id).join(', ');
+    throw new Error(`no stage ${id} (the stages are ${known})`);
+  }
+  console.log(`review-gate: stage ${id}`);
+  return 0;
+}
+
+/**
+ * A Map, so `toString` and other prototype keys are not commands. Each takes
+ * the arguments after its name (`takesArguments` says which).
+ *
+ * @type {Map<string, (args: string[]) => number | Promise<number>>}
  */
 const COMMANDS = new Map([
   [
@@ -269,6 +308,7 @@ const COMMANDS = new Map([
   ],
   ['check', check],
   ['run', runPlan],
+  ['stage', markStage],
 ]);
 
 /**
@@ -278,8 +318,7 @@ const COMMANDS = new Map([
 async function main(args) {
   const [command = '', ...rest] = args;
   const run = COMMANDS.get(command);
-  const accepted = FLAGS.get(command) ?? [];
-  if (run === undefined || rest.some((arg) => !accepted.includes(arg))) {
+  if (run === undefined || !takesArguments(command, rest)) {
     console.error(USAGE);
     return 2;
   }

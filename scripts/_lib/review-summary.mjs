@@ -46,6 +46,16 @@
  * when no stage has printed yet). A `review-gate clear failed:` line counts
  * only before any stage has printed, since `clear` is the chain's first step.
  *
+ * The chain runs Vitest twice: the app run (`vitest`) and the scripts run
+ * (`scripts-vitest`). Both print the same `RUN` banner and totals, and an app
+ * test can quote a banner of a child run in a failure message, so the scripts
+ * zone opens on one line only: the marker the chain prints just before it
+ * (`review-gate: stage scripts-vitest`). The failures, unhandled errors and
+ * totals of a run are the ones printed since the last Vitest zone the log
+ * entered, so the floor check's lines belong to the app run, and the seal's to
+ * the scripts run once its zone has opened. A marker with a mistyped id exits 1
+ * and ends the chain after the floor line: the scripts tests are not reached.
+ *
  * The vitest section is mostly pino JSON lines (`{"level":"error",...}`)
  * that tests print on purpose while they exercise error paths. They are test
  * output, not gate output, and are skipped before anything else looks at a
@@ -53,7 +63,7 @@
  */
 import { stripVTControlCharacters } from 'node:util';
 import { isNothingToCheck, parsePlanLine, stagesFor } from './gate-plan.mjs';
-import { STAGES } from './gate-stages.mjs';
+import { STAGES, VITEST_STAGES } from './gate-stages.mjs';
 
 /**
  * The status of a stage the plan did not run. Any status that starts
@@ -139,6 +149,13 @@ const INSTALL_CHECK_ERROR = /^(?:\S+ : )?\w*Error\b.*:/;
 // cap. It is matched by the start of the line only: the wait-cap message says
 // "hold cap" too, and so can any test.
 const HOLD_CAP = /^(?:\S+ : )?review-gate: the chain hit the\b/;
+// `node scripts/review-gate.mjs stage scripts-vitest` (review-gate.mjs) prints
+// this line right before the scripts run. Vitest prints the same banner and
+// totals for that run as for the app run, so the marker is the only line that
+// opens the scripts tests' zone. A test can quote a banner or totals of its
+// own (a child run's, in a failure message), and `$` keeps a quoted marker, or
+// one with text after it, from counting.
+const STAGE_MARKER = /^(?:\S+ : )?review-gate: stage scripts-vitest$/;
 
 /** Lines that start a later zone, as [zone, test]. Zones only move forward. */
 const ZONE_STARTS = [
@@ -150,6 +167,7 @@ const ZONE_STARTS = [
   [ZONE['build-output'], (line) => BUILD_OUTPUT.test(line)],
   [ZONE.vitest, (line) => VITEST_RUN.test(line) || VITEST_FILES.test(line)],
   [ZONE['coverage-floor'], (line) => FLOOR_RESULT.test(line)],
+  [ZONE['scripts-vitest'], (line) => STAGE_MARKER.test(line)],
   [ZONE.seal, (line) => SEAL_OK.test(line) || SEAL_FAILED.test(line)],
 ];
 
@@ -243,10 +261,18 @@ function emptyScan() {
     vite: [],
     buildOutputProblems: [],
     buildOutputFooter: '',
-    failedTests: new Set(),
-    vitestErrors: [],
-    testFiles: '',
-    tests: '',
+    /**
+     * What each Vitest run printed, by stage id (`VITEST_STAGES`): the failed
+     * tests, the errors Vitest itself reported, and its two totals lines.
+     *
+     * @type {Record<string, { failedTests: Set<string>, errors: string[], testFiles: string, tests: string }>}
+     */
+    vitestRuns: Object.fromEntries(
+      VITEST_STAGES.map((id) => [
+        id,
+        { failedTests: new Set(), errors: [], testFiles: '', tests: '' },
+      ]),
+    ),
     floorFooter: '',
     floorViolations: [],
     clearFailed: '',
@@ -375,20 +401,26 @@ function scanBuildOutput(scan, line) {
   }
 }
 
-/** Scan the vitest zone and the lines vitest and the floor check share. */
-function scanVitest(scan, line) {
+/**
+ * Scan the lines of a Vitest run and the ones Vitest and the floor check share.
+ * A failure, an unhandled error or a totals line is the result of the run the
+ * log last entered (`state.vitestStage`); the floor's violations belong to the
+ * floor check, whichever zone they land in.
+ */
+function scanVitest(scan, line, state) {
+  const run = scan.vitestRuns[state.vitestStage];
   const failed = VITEST_FAIL.exec(line);
   if (failed) {
-    scan.failedTests.add(failed[1] ?? '');
+    run.failedTests.add(failed[1] ?? '');
   } else if (VITEST_UNHANDLED.test(line) || VITEST_COVERAGE_ERROR.test(line)) {
-    scan.vitestErrors.push(line);
+    run.errors.push(line);
   } else if (FLOOR_VIOLATION.test(line)) {
     scan.floorViolations.push(withoutShellPrefix(line));
   } else {
     const files = VITEST_FILES.exec(line);
     const tests = files ? null : VITEST_TESTS.exec(line);
-    if (files) scan.testFiles = squash(`Test Files ${files[1]}`);
-    if (tests) scan.tests = squash(`Tests ${tests[1]}`);
+    if (files) run.testFiles = squash(`Test Files ${files[1]}`);
+    if (tests) run.tests = squash(`Tests ${tests[1]}`);
   }
 }
 
@@ -460,17 +492,21 @@ function scanLine(scan, line, state, root) {
   if (id !== undefined && state.zone >= ZONE.prettier) {
     scan.evidence[id].seen = true;
   }
+  // The last Vitest zone the log entered owns the result lines that follow it,
+  // the floor check's and the seal's zones included: until the scripts run
+  // starts, they are the app run's, and after it, the scripts run's.
+  if (VITEST_STAGES.includes(id)) state.vitestStage = id;
 
   if (state.zone === ZONE['type-check']) scanLint(scan, line, state, root);
   else if (state.zone === ZONE.prettier) scanPrettier(scan, line);
   else if (state.zone === ZONE.vite) scanVite(scan, line, state);
   else if (state.zone === ZONE['build-output']) scanBuildOutput(scan, line);
-  else if (state.zone >= ZONE.vitest) scanResultLines(scan, line);
+  else if (state.zone >= ZONE.vitest) scanResultLines(scan, line, state);
 }
 
 /** The zones from vitest on: vitest's output, the floor check, the seal. */
-function scanResultLines(scan, line) {
-  scanVitest(scan, line);
+function scanResultLines(scan, line, state) {
+  scanVitest(scan, line, state);
   const floor = FLOOR_RESULT.exec(line);
   if (floor) {
     scan.evidence['coverage-floor'][floor[1] === 'OK' ? 'passed' : 'failed'] =
@@ -486,13 +522,20 @@ function scanResultLines(scan, line) {
   }
 }
 
-/** Settle vitest's evidence once the whole log is read. */
+/** Settle the evidence of each Vitest run once the whole log is read. */
 function settleVitest(scan) {
-  const evidence = scan.evidence.vitest;
-  const totalsFailed = /\bfailed\b/.test(`${scan.testFiles} ${scan.tests}`);
-  evidence.failed =
-    scan.failedTests.size > 0 || scan.vitestErrors.length > 0 || totalsFailed;
-  evidence.passed = !evidence.failed && scan.testFiles !== '';
+  for (const id of VITEST_STAGES) {
+    const { failedTests, errors, testFiles, tests } = scan.vitestRuns[id];
+    const evidence = scan.evidence[id];
+    const totalsFailed = /\bfailed\b/.test(`${testFiles} ${tests}`);
+    evidence.failed = failedTests.size > 0 || errors.length > 0 || totalsFailed;
+    evidence.passed = !evidence.failed && testFiles !== '';
+  }
+}
+
+/** The totals lines a Vitest run printed: `Test Files ...` and `Tests ...`. */
+function totalsOf(run) {
+  return [run.testFiles, run.tests].filter(Boolean);
 }
 
 /** eslint's evidence: it prints nothing on a pass, so only errors count. */
@@ -572,8 +615,18 @@ function settleInstallCheck(scan, endedHere) {
   return null;
 }
 
+/**
+ * The detail lines of a Vitest run that failed: the names of its failed tests
+ * and its own errors, capped, then its totals.
+ */
+function vitestDetails(run) {
+  const names = [...run.failedTests].map((name) => `FAIL ${name}`);
+  return [...capped([...names, ...run.errors].map(clip)), ...totalsOf(run)];
+}
+
 /** The detail lines for a stage that failed on evidence. */
 function detailsFor(id, scan) {
+  if (VITEST_STAGES.includes(id)) return vitestDetails(scan.vitestRuns[id]);
   switch (id) {
     case 'type-check':
       return capped(scan.tsc.map(clip));
@@ -593,11 +646,6 @@ function detailsFor(id, scan) {
           : [scan.buildOutputFooter]
         ).map(clip),
       );
-    case 'vitest': {
-      const names = [...scan.failedTests].map((name) => `FAIL ${name}`);
-      const totals = [scan.testFiles, scan.tests].filter(Boolean);
-      return [...capped([...names, ...scan.vitestErrors].map(clip)), ...totals];
-    }
     case 'coverage-floor':
       return capped(
         [scan.floorFooter, ...scan.floorViolations].filter(Boolean).map(clip),
@@ -639,7 +687,14 @@ function failureDetails(id, scan, first, holdCapId) {
  */
 export function parseReviewLog(text, { root } = {}) {
   const scan = emptyScan();
-  const state = { zone: -1, eslintFile: '', viteReasonLines: 0 };
+  // `vitestStage`: the Vitest run the log last entered, which owns the result
+  // lines that follow it (`scanLine`); the app run until the scripts run opens.
+  const state = {
+    zone: -1,
+    eslintFile: '',
+    viteReasonLines: 0,
+    vitestStage: 'vitest',
+  };
 
   for (const raw of text.split(/\r?\n/)) {
     const line = stripVTControlCharacters(raw).trimEnd();
@@ -710,10 +765,9 @@ export function parseReviewLog(text, { root } = {}) {
       };
     }
     if (index < reached || (index === reached && passed)) {
-      const note =
-        id === 'vitest'
-          ? [scan.testFiles, scan.tests].filter(Boolean).join('; ')
-          : '';
+      const note = VITEST_STAGES.includes(id)
+        ? totalsOf(scan.vitestRuns[id]).join('; ')
+        : '';
       return { id, label, status: 'pass', details: [], note };
     }
     if (index === reached) {

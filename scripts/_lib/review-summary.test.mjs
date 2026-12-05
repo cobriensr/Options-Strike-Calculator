@@ -17,6 +17,15 @@
  * scripts plan whose ESLint step failed: the plan line is the one the gate
  * printed, and the vitest and Prettier output is trimmed as the older ones are.
  *
+ * The gate runs Vitest twice: the app run, then the scripts run, which opens
+ * with the marker line `review-gate: stage scripts-vitest`. pass.txt,
+ * pass-cached.txt, pass-after-wait.txt and fail-seal.txt carry the marker and
+ * a trimmed scripts run. fail-scripts-vitest, fail-ends-in-scripts-vitest and
+ * fail-hold-cap-scripts-vitest are those logs failing in the scripts run, and
+ * fail-vitest-child-banner is an app run whose failure message quotes a child
+ * Vitest's own banner and totals (no marker, so the scripts zone stays shut).
+ * The four new ones were built from pass.txt.
+ *
  * The vitest sections of those logs are full of pino JSON lines
  * (`{"level":"error",...}`) from tests that exercise error paths on purpose.
  * They are test output, never gate output, and must not be reported.
@@ -29,7 +38,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { STAGES } from './gate-stages.mjs';
+import { STAGES, VITEST_STAGES } from './gate-stages.mjs';
 import {
   decodeLog,
   parseReviewLog,
@@ -53,6 +62,7 @@ const IDS = [
   'build-output',
   'vitest',
   'coverage-floor',
+  'scripts-vitest',
   'seal',
 ];
 
@@ -62,7 +72,7 @@ function statusesOf(text, options) {
   return Object.fromEntries(stages.map((s) => [s.id, s.status]));
 }
 
-/** Statuses for the eight stages: `pass` x `passing`, then `failing`, then not reached. */
+/** Statuses for the nine stages: `pass` x `passing`, then `failing`, then not reached. */
 function expectedStatuses(passing, failing) {
   return Object.fromEntries(
     IDS.map((id, i) => [
@@ -81,7 +91,7 @@ const ESLINT_DETAILS = [
   'scripts/_lib/watch-deploy.mjs:705 @typescript-eslint/no-unused-vars',
 ];
 
-/** Statuses for the eight stages: the ones named, and `rest` for the others. */
+/** Statuses for the nine stages: the ones named, and `rest` for the others. */
 function planStatuses(named, rest = SKIPPED) {
   return Object.fromEntries(IDS.map((id) => [id, named[id] ?? rest]));
 }
@@ -115,8 +125,16 @@ function insertBefore(log, before, ...lines) {
   return all.join('\n');
 }
 
+/** `log` cut after its first line that starts `after`. */
+function cutAfter(log, after) {
+  const lines = log.split('\n');
+  const at = lines.findIndex((l) => l.startsWith(after));
+  expect(at, `no line starts with ${after}`).toBeGreaterThanOrEqual(0);
+  return `${lines.slice(0, at + 1).join('\n')}\n`;
+}
+
 describe('STAGES', () => {
-  it('lists the eight stages of `npm run review`, in chain order', () => {
+  it('lists the nine stages of `npm run review`, in chain order', () => {
     expect(STAGES.map((s) => s.id)).toEqual(IDS);
     expect(STAGES.map((s) => s.label)).toEqual([
       'type-check',
@@ -126,8 +144,20 @@ describe('STAGES', () => {
       'build-output check',
       'vitest',
       'coverage floor',
+      'scripts tests',
       'seal',
     ]);
+  });
+
+  it('puts the scripts tests right after the coverage floor and before the seal', () => {
+    expect(STAGES.findIndex((s) => s.id === 'scripts-vitest')).toBe(7);
+    expect(STAGES.at(-1)?.id).toBe('seal');
+  });
+
+  it('names the two stages that run Vitest', () => {
+    expect(VITEST_STAGES).toEqual(['vitest', 'scripts-vitest']);
+    expect(Object.isFrozen(VITEST_STAGES)).toBe(true);
+    for (const id of VITEST_STAGES) expect(IDS).toContain(id);
   });
 });
 
@@ -135,15 +165,15 @@ describe('a passing run (real log)', () => {
   const log = fixture('pass.txt');
 
   it('marks every stage pass and the run ok', () => {
-    expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+    expect(statusesOf(log)).toEqual(expectedStatuses(9, false));
     expect(summarizeReviewLog(log).ok).toBe(true);
   });
 
   it('prints one line per stage in order, then the seal line last', () => {
     const { lines } = summarizeReviewLog(log);
 
-    expect(lines).toHaveLength(9);
-    expect(lines.slice(0, 8).map((l) => l.split(/\s{2,}/)[0])).toEqual([
+    expect(lines).toHaveLength(10);
+    expect(lines.slice(0, 9).map((l) => l.split(/\s{2,}/)[0])).toEqual([
       'type-check',
       'eslint',
       'prettier',
@@ -151,9 +181,10 @@ describe('a passing run (real log)', () => {
       'build-output check',
       'vitest',
       'coverage floor',
+      'scripts tests',
       'seal',
     ]);
-    expect(lines.slice(0, 8).every((l) => l.includes('pass'))).toBe(true);
+    expect(lines.slice(0, 9).every((l) => l.includes('pass'))).toBe(true);
     expect(lines.at(-1)).toMatch(
       /^review-gate: sealed tree [0-9a-f]{40} \(HEAD [0-9a-f]{40}\)$/,
     );
@@ -165,6 +196,22 @@ describe('a passing run (real log)', () => {
     );
     expect(vitest).toContain('Test Files 718 passed | 1 skipped (719)');
     expect(vitest).toContain('Tests 16179 passed | 4 skipped (16183)');
+  });
+
+  it('shows each Vitest run its own totals', () => {
+    const { lines } = summarizeReviewLog(log);
+    const vitest = lines.find((l) => l.startsWith('vitest'));
+    const scripts = lines.find((l) => l.startsWith('scripts tests'));
+
+    expect(vitest).toContain('Test Files 718 passed | 1 skipped (719)');
+    expect(vitest).toContain('Tests 16179 passed | 4 skipped (16183)');
+    expect(vitest).not.toContain('123 passed');
+    expect(vitest).not.toContain('6890');
+
+    expect(scripts).toContain('Test Files 123 passed (123)');
+    expect(scripts).toContain('Tests 6890 passed (6890)');
+    expect(scripts).not.toContain('718');
+    expect(scripts).not.toContain('16179');
   });
 
   it('does not report the pino error lines the tests print on purpose', () => {
@@ -203,7 +250,7 @@ describe('a passing run on a warm Prettier cache', () => {
       true,
     );
 
-    expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+    expect(statusesOf(log)).toEqual(expectedStatuses(9, false));
     expect(summarizeReviewLog(log)).toEqual(
       summarizeReviewLog(fixture('pass.txt')),
     );
@@ -315,7 +362,7 @@ describe('one failing stage per fixture', () => {
     ],
     [
       'fail-seal.txt',
-      7,
+      8,
       ['review-gate seal failed: only `npm run review` may seal'],
       {},
     ],
@@ -361,6 +408,7 @@ describe('one failing stage per fixture', () => {
       'not reached',
       'not reached',
       'not reached',
+      'not reached',
     ]);
   });
 
@@ -386,6 +434,248 @@ describe('one failing stage per fixture', () => {
   });
 });
 
+describe('the scripts tests stage (a second Vitest run, opened by its marker line)', () => {
+  // `review:steps` runs `node scripts/review-gate.mjs stage scripts-vitest`
+  // right before the scripts run. Vitest prints the same ` RUN  v4...` banner
+  // and totals for both runs, so only the marker line opens the stage's zone.
+  const MARKER = 'review-gate: stage scripts-vitest';
+  const HOLD_CAP_LINE =
+    'review-gate: the chain hit the 75 min hold cap and is being killed. Running at that moment: ' +
+    '"C:\\Program Files\\nodejs\\node.exe" C:/work/repo/node_modules/vitest/dist/workers/forks.js.';
+  const APP_NOTE =
+    'Test Files 718 passed | 1 skipped (719); Tests 16179 passed | 4 skipped (16183)';
+  const APP_TOTALS = [
+    'Test Files 718 passed | 1 skipped (719)',
+    'Tests 16179 passed | 4 skipped (16183)',
+  ];
+  const SCRIPTS_NOTE = 'Test Files 123 passed (123); Tests 6890 passed (6890)';
+  const pass = fixture('pass.txt');
+
+  /** The note of a stage in a parsed log. */
+  const noteOf = (log, id) =>
+    parseReviewLog(log).stages.find((s) => s.id === id)?.note;
+
+  describe('a passing run', () => {
+    it('gives each Vitest stage the note of its own run', () => {
+      expect(noteOf(pass, 'vitest')).toBe(APP_NOTE);
+      expect(noteOf(pass, 'scripts-vitest')).toBe(SCRIPTS_NOTE);
+    });
+
+    it('leaves the other stages without a note', () => {
+      const notes = parseReviewLog(pass)
+        .stages.filter((s) => !VITEST_STAGES.includes(s.id))
+        .map((s) => s.note);
+      expect(notes.every((note) => note === '')).toBe(true);
+    });
+  });
+
+  describe('fail-scripts-vitest.txt: one scripts test failed', () => {
+    const log = fixture('fail-scripts-vitest.txt');
+
+    it('fails the scripts tests with the FAIL name, then its own totals', () => {
+      expect(detailOf(log, 'scripts-vitest')).toEqual([
+        'FAIL scripts/_lib/gate-plan.test.mjs > chainFor > runs only the guarded tests for a guarded plan',
+        'Test Files 1 failed | 122 passed (123)',
+        'Tests 1 failed | 6889 passed (6890)',
+      ]);
+    });
+
+    it('passes vitest with the app totals in its note, and never reaches the seal', () => {
+      expect(statusesOf(log)).toEqual(expectedStatuses(7, true));
+      expect(noteOf(log, 'vitest')).toBe(APP_NOTE);
+      expect(detailOf(log, 'vitest')).toEqual([]);
+
+      const summary = summarizeReviewLog(log);
+      expect(summary.ok).toBe(false);
+      expect(
+        summary.lines.some((l) => l.startsWith('review-gate: sealed')),
+      ).toBe(false);
+    });
+
+    it('prints the failure under the scripts tests line', () => {
+      const { lines } = summarizeReviewLog(log);
+      const at = lines.findIndex((l) => /^scripts tests\s+fail$/.test(l));
+
+      expect(at).toBeGreaterThan(0);
+      expect(lines[at + 1]).toMatch(/^ {2}FAIL scripts\/_lib\/gate-plan\.test/);
+      expect(lines[at + 3]).toBe('  Tests 1 failed | 6889 passed (6890)');
+    });
+  });
+
+  describe('fail-ends-in-scripts-vitest.txt: the log ends inside the scripts run', () => {
+    const log = fixture('fail-ends-in-scripts-vitest.txt');
+
+    it('fails the scripts tests with no result, and passes the stages before it', () => {
+      expect(statusesOf(log)).toEqual(expectedStatuses(7, true));
+      expect(detailOf(log, 'scripts-vitest')).toEqual([
+        'no result: the log ends in this stage',
+      ]);
+      expect(statusesOf(log).vitest).toBe('pass');
+      expect(statusesOf(log)['coverage-floor']).toBe('pass');
+      expect(summarizeReviewLog(log).ok).toBe(false);
+    });
+
+    it('fails them for a log cut right after the marker, before the run prints anything', () => {
+      const cut = cutAfter(pass, MARKER);
+
+      expect(statusesOf(cut)).toEqual(expectedStatuses(7, true));
+      expect(detailOf(cut, 'scripts-vitest')).toEqual([
+        'no result: the log ends in this stage',
+      ]);
+    });
+  });
+
+  describe('fail-hold-cap-scripts-vitest.txt: killed at the hold cap inside the scripts run', () => {
+    const log = fixture('fail-hold-cap-scripts-vitest.txt');
+
+    it('fails the scripts tests with the cap line first, and no other stage', () => {
+      expect(statusesOf(log)).toEqual(expectedStatuses(7, true));
+      expect(detailOf(log, 'scripts-vitest')[0]).toBe(HOLD_CAP_LINE);
+      expect(detailOf(log, 'scripts-vitest')).toEqual([HOLD_CAP_LINE]);
+      expect(summarizeReviewLog(log).ok).toBe(false);
+    });
+  });
+
+  describe('fail-vitest-child-banner.txt: a failing app test whose message holds a child run', () => {
+    // no-database-guard.test.ts runs a child Vitest and quotes its output, so
+    // the app run's failure message holds a ` RUN  v4...` banner and a
+    // ` Test Files  1 failed (1)` line of its own.
+    const log = fixture('fail-vitest-child-banner.txt');
+    const FAIL_NAME =
+      'FAIL api/__tests__/no-database-guard.test.ts > the database guard > fails a run whose test opens a connection';
+
+    it('fails vitest with the FAIL name and the app run totals, and reaches nothing after it', () => {
+      expect(log).toContain(' RUN  v4.1.12 /tmp/guard-probe');
+      expect(statusesOf(log)).toEqual(expectedStatuses(5, true));
+      expect(detailOf(log, 'vitest')).toEqual([
+        FAIL_NAME,
+        'Test Files 1 failed | 717 passed | 1 skipped (719)',
+        'Tests 1 failed | 16177 passed | 4 skipped (16182)',
+      ]);
+      expect(statusesOf(log)['scripts-vitest']).toBe('not reached');
+    });
+
+    it('shows the child run totals in no stage', () => {
+      const parsed = parseReviewLog(log);
+      expect(JSON.stringify(parsed.stages)).not.toContain('1 failed (1)');
+      expect(summarizeReviewLog(log).lines.join('\n')).not.toContain(
+        '1 failed (1)',
+      );
+    });
+  });
+
+  describe('the marker line', () => {
+    it.each(['npm : ', 'node.exe : '])(
+      'opens the stage behind the PowerShell "%s" prefix',
+      (prefix) => {
+        const prefixed = pass.replace(MARKER, `${prefix}${MARKER}`);
+        expect(prefixed).not.toBe(pass);
+
+        expect(noteOf(prefixed, 'scripts-vitest')).toBe(SCRIPTS_NOTE);
+        expect(noteOf(prefixed, 'vitest')).toBe(APP_NOTE);
+        expect(summarizeReviewLog(prefixed)).toEqual(summarizeReviewLog(pass));
+      },
+    );
+
+    it('keeps the log in the stage when a RUN banner follows the marker', () => {
+      // Zones only move forward, so the banner cannot send the log back to the
+      // vitest stage, and the failure after it is the scripts run's.
+      const log = insertBefore(
+        pass,
+        'review-gate: sealed',
+        ' RUN  v4.1.12 /child',
+        ' FAIL  scripts/_lib/x.test.mjs > a failing test',
+      );
+
+      expect(statusesOf(log)).toEqual({
+        ...expectedStatuses(9, false),
+        'scripts-vitest': 'fail',
+      });
+      expect(detailOf(log, 'scripts-vitest')[0]).toBe(
+        'FAIL scripts/_lib/x.test.mjs > a failing test',
+      );
+      expect(detailOf(log, 'vitest')).toEqual([]);
+    });
+
+    it.each([
+      ['mid-line text', 'a test says review-gate: stage scripts-vitest here'],
+      ['text after it', 'review-gate: stage scripts-vitest and more'],
+      ['a mistyped id', 'review-gate: stage scripts-vitst'],
+      ['another stage', 'review-gate: stage coverage-floor'],
+    ])(
+      'does not open the stage for %s, which a test may print',
+      (_what, line) => {
+        const noisy = insertBefore(pass, ' RUN', line);
+
+        expect(summarizeReviewLog(noisy)).toEqual(summarizeReviewLog(pass));
+        expect(noteOf(noisy, 'vitest')).toBe(APP_NOTE);
+      },
+    );
+
+    it('shows the scripts tests as not reached, never as pass, when a mistyped id stopped the chain', () => {
+      // `review-gate stage scripts-vitst` exits 1 with a message that names it,
+      // and the chain ends there: the floor line is the last stage output.
+      const log = `${cutAfter(pass, 'coverage floor: OK')}review-gate stage failed: no stage scripts-vitst; the stages are type-check, eslint\n`;
+      const parsed = parseReviewLog(log);
+
+      expect(statusesOf(log)).toEqual(expectedStatuses(7, false));
+      expect(statusesOf(log)['scripts-vitest']).toBe('not reached');
+      expect(statusesOf(log).seal).toBe('not reached');
+      expect(reviewOk(parsed)).toBe(false);
+      expect(summarizeReviewLog(log).ok).toBe(false);
+      expectStage(
+        summarizeReviewLog(log).lines.join('\n'),
+        'scripts tests',
+        'not reached',
+      );
+    });
+  });
+
+  describe('whose result a line is: the last Vitest zone the log entered', () => {
+    it('charges a FAIL line in the coverage floor zone to vitest, as before the second run', () => {
+      const log = insertBefore(
+        pass,
+        MARKER,
+        ' FAIL  api/__tests__/late.test.ts > a late failure',
+      );
+
+      expect(statusesOf(log)).toEqual({
+        ...expectedStatuses(9, false),
+        vitest: 'fail',
+      });
+      expect(detailOf(log, 'vitest')).toEqual([
+        'FAIL api/__tests__/late.test.ts > a late failure',
+        ...APP_TOTALS,
+      ]);
+      expect(detailOf(log, 'scripts-vitest')).toEqual([]);
+    });
+
+    it('charges a FAIL line in the seal zone to the scripts tests once their zone was opened', () => {
+      const log = `${pass.trimEnd()}\n FAIL  scripts/_lib/late.test.mjs > after the seal\n`;
+
+      expect(statusesOf(log)).toEqual({
+        ...expectedStatuses(9, false),
+        'scripts-vitest': 'fail',
+      });
+      expect(detailOf(log, 'scripts-vitest')[0]).toBe(
+        'FAIL scripts/_lib/late.test.mjs > after the seal',
+      );
+      expect(detailOf(log, 'vitest')).toEqual([]);
+    });
+
+    it('charges an unhandled error line to the run it came in', () => {
+      const unhandled = 'Vitest caught 1 unhandled error during the test run.';
+      const inScripts = insertBefore(pass, 'review-gate: sealed', unhandled);
+      const inApp = insertBefore(pass, MARKER, unhandled);
+
+      expect(detailOf(inScripts, 'scripts-vitest')[0]).toBe(unhandled);
+      expect(detailOf(inScripts, 'vitest')).toEqual([]);
+      expect(detailOf(inApp, 'vitest')[0]).toBe(unhandled);
+      expect(detailOf(inApp, 'scripts-vitest')).toEqual([]);
+    });
+  });
+});
+
 describe('a plan that leaves stages out', () => {
   // The gate prints `review-gate: plan <full | area+area+... | nothing>, ...`
   // before its chain (gate-plan.mjs formatPlanLine), and a stage the plan does
@@ -400,18 +690,10 @@ describe('a plan that leaves stages out', () => {
     'review-gate: the chain hit the 75 min hold cap and is being killed. Running at that moment: ' +
     '"C:\\Program Files\\nodejs\\node.exe" C:/work/repo/node_modules/vitest/vitest.mjs run scripts/_lib/nightly-push-window.test.mjs.';
 
-  /** `log` cut after its first line that starts `after`. */
-  function cutAfter(log, after) {
-    const lines = log.split('\n');
-    const at = lines.findIndex((l) => l.startsWith(after));
-    expect(at, `no line starts with ${after}`).toBeGreaterThanOrEqual(0);
-    return `${lines.slice(0, at + 1).join('\n')}\n`;
-  }
-
   describe('a scripts plan that passed (real log)', () => {
     const log = fixture('pass-scripts-plan.txt');
 
-    it('passes the five stages it ran and skips the three it left out', () => {
+    it('passes the five stages it ran and skips the four it left out', () => {
       // Guard the fixture itself: it is a scripts plan, not a full run.
       expect(log).toMatch(/^review-gate: plan scripts, /m);
 
@@ -431,11 +713,12 @@ describe('a plan that leaves stages out', () => {
       const { lines } = summarizeReviewLog(log);
       const printed = lines.join('\n');
 
-      expect(lines).toHaveLength(9);
+      expect(lines).toHaveLength(10);
       expectStage(printed, 'vite build', SKIPPED);
       expectStage(printed, 'build-output check', SKIPPED);
       expectStage(printed, 'coverage floor', SKIPPED);
-      expect(lines.slice(0, 8).map((l) => l.split(/\s{2,}/)[0])).toEqual([
+      expectStage(printed, 'scripts tests', SKIPPED);
+      expect(lines.slice(0, 9).map((l) => l.split(/\s{2,}/)[0])).toEqual([
         'type-check',
         'eslint',
         'prettier',
@@ -443,6 +726,7 @@ describe('a plan that leaves stages out', () => {
         'build-output check',
         'vitest',
         'coverage floor',
+        'scripts tests',
         'seal',
       ]);
       expect(lines.at(-1)).toMatch(/^review-gate: sealed tree [0-9a-f]{40} /);
@@ -506,7 +790,7 @@ describe('a plan that leaves stages out', () => {
   describe('a guarded plan that passed (real log)', () => {
     const log = fixture('pass-guarded-plan.txt');
 
-    it('passes vitest and the seal, and skips the six stages the plan left out', () => {
+    it('passes vitest and the seal, and skips the seven stages the plan left out', () => {
       expect(log).toMatch(/^review-gate: plan guarded, /m);
 
       expect(statusesOf(log)).toEqual(
@@ -515,20 +799,21 @@ describe('a plan that leaves stages out', () => {
       expect(summarizeReviewLog(log).ok).toBe(true);
     });
 
-    it('prints the six skipped stages ahead of vitest', () => {
+    it('prints the five skipped stages ahead of vitest, then the floor and the scripts tests skipped', () => {
       const { lines } = summarizeReviewLog(log);
 
-      expect(lines).toHaveLength(9);
+      expect(lines).toHaveLength(10);
       expect(lines.slice(0, 5).every((l) => l.endsWith(SKIPPED))).toBe(true);
       expect(lines[5]).toMatch(/^vitest\s+pass\s+Test Files /);
       expect(lines[6]).toMatch(/^coverage floor\s+skipped /);
+      expect(lines[7]).toMatch(/^scripts tests\s+skipped /);
     });
   });
 
   describe('a plan with nothing to check (real log)', () => {
     const log = fixture('pass-nothing-to-check.txt');
 
-    it('skips the seven stages that did not run, passes the seal, and is ok', () => {
+    it('skips the eight stages that did not run, passes the seal, and is ok', () => {
       // Guard the fixture itself: a docs-only plan, so no chain ran.
       expect(log).toMatch(/^review-gate: plan docs, /m);
       expect(log).toContain('review-gate: nothing to check for this plan');
@@ -537,13 +822,13 @@ describe('a plan that leaves stages out', () => {
       expect(summarizeReviewLog(log).ok).toBe(true);
     });
 
-    it('prints seven skipped lines, the seal, and the seal line last', () => {
+    it('prints eight skipped lines, the seal, and the seal line last', () => {
       const { lines } = summarizeReviewLog(log);
 
-      expect(lines).toHaveLength(9);
-      expect(lines.slice(0, 7).every((l) => l.endsWith(SKIPPED))).toBe(true);
-      expect(lines[7]).toMatch(/^seal\s+pass$/);
-      expect(lines[8]).toMatch(/^review-gate: sealed tree [0-9a-f]{40} /);
+      expect(lines).toHaveLength(10);
+      expect(lines.slice(0, 8).every((l) => l.endsWith(SKIPPED))).toBe(true);
+      expect(lines[8]).toMatch(/^seal\s+pass$/);
+      expect(lines[9]).toMatch(/^review-gate: sealed tree [0-9a-f]{40} /);
     });
 
     it('prints no gate lock line: the run took no lock', () => {
@@ -578,7 +863,7 @@ describe('a plan that leaves stages out', () => {
         return lines.join('\n');
       }
 
-      it('fails the seal with that line, keeps the other seven skipped, and is not ok', () => {
+      it('fails the seal with that line, keeps the other eight skipped, and is not ok', () => {
         const failed = sealFailedLog(FAILURE);
 
         expect(statusesOf(failed)).toEqual(planStatuses({ seal: 'fail' }));
@@ -589,10 +874,10 @@ describe('a plan that leaves stages out', () => {
       it('prints the failure under the seal, and no gate lock line and no seal line', () => {
         const { lines } = summarizeReviewLog(sealFailedLog(FAILURE));
 
-        expect(lines).toHaveLength(9);
-        expect(lines.slice(0, 7).every((l) => l.endsWith(SKIPPED))).toBe(true);
-        expect(lines[7]).toMatch(/^seal\s+fail$/);
-        expect(lines[8]).toBe(`  ${FAILURE}`);
+        expect(lines).toHaveLength(10);
+        expect(lines.slice(0, 8).every((l) => l.endsWith(SKIPPED))).toBe(true);
+        expect(lines[8]).toMatch(/^seal\s+fail$/);
+        expect(lines[9]).toBe(`  ${FAILURE}`);
         expect(lines.join('\n')).not.toContain('gate lock');
       });
 
@@ -662,7 +947,7 @@ describe('a plan that leaves stages out', () => {
       // pass.txt predates the plan line.
       expect(fixture('pass.txt')).not.toContain('review-gate: plan');
       expect(statusesOf(fixture('pass.txt'))).toEqual(
-        expectedStatuses(8, false),
+        expectedStatuses(9, false),
       );
     });
 
@@ -676,7 +961,7 @@ describe('a plan that leaves stages out', () => {
         line,
       );
 
-      expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+      expect(statusesOf(log)).toEqual(expectedStatuses(9, false));
       expect(summarizeReviewLog(log)).toEqual(
         summarizeReviewLog(fixture('pass.txt')),
       );
@@ -685,7 +970,7 @@ describe('a plan that leaves stages out', () => {
     it('ignores a plan line a test prints inside the chain', () => {
       const log = insertBefore(fixture('pass.txt'), ' RUN', DOCS_PLAN_LINE);
 
-      expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+      expect(statusesOf(log)).toEqual(expectedStatuses(9, false));
       expect(summarizeReviewLog(log).ok).toBe(true);
     });
 
@@ -696,7 +981,7 @@ describe('a plan that leaves stages out', () => {
         FULL_PLAN_LINE,
       );
 
-      expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+      expect(statusesOf(log)).toEqual(expectedStatuses(9, false));
     });
   });
 
@@ -717,6 +1002,7 @@ describe('a plan that leaves stages out', () => {
             'build-output': SKIPPED,
             vite: SKIPPED,
             'coverage-floor': SKIPPED,
+            'scripts-vitest': SKIPPED,
           },
           'not reached',
         ),
@@ -1118,7 +1404,7 @@ describe('vitest output', () => {
     );
     const log = lines.join('\n');
 
-    expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+    expect(statusesOf(log)).toEqual(expectedStatuses(9, false));
     expect(summarizeReviewLog(log).ok).toBe(true);
     expect(detailOf(log, 'vitest')).toEqual([]);
   });
@@ -1149,7 +1435,7 @@ describe('vitest output', () => {
       lines.splice(run + 1, 0, '', ...shape(DEPS_SYNC_WARNING));
       const log = lines.join('\n');
 
-      expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+      expect(statusesOf(log)).toEqual(expectedStatuses(9, false));
       expect(summarizeReviewLog(log).ok).toBe(true);
       expect(detailOf(log, 'vitest')).toEqual([]);
     },
@@ -1248,21 +1534,21 @@ describe('the machine-wide gate lock (the `run` header, waiting, and the two cap
     const log = fixture('pass-after-wait.txt');
 
     it('passes every stage, reads the new banner, and is ok', () => {
-      expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+      expect(statusesOf(log)).toEqual(expectedStatuses(9, false));
       expect(summarizeReviewLog(log).ok).toBe(true);
     });
 
     it('prints a gate lock line first, naming the last holder it waited for', () => {
       const { lines } = summarizeReviewLog(log);
 
-      expect(lines).toHaveLength(10);
+      expect(lines).toHaveLength(11);
       expect(lines[0]).toBe(`gate lock           pass  ${WAITED_NOTE}`);
       expect(lines[1]).toMatch(/^type-check\s+pass$/);
       expect(lines.at(-1)).toMatch(/^review-gate: sealed tree /);
     });
 
     it('prints no gate lock line for a run that did not wait', () => {
-      expect(stageLines(fixture('pass.txt'))).toHaveLength(8);
+      expect(stageLines(fixture('pass.txt'))).toHaveLength(9);
       expect(summarizeReviewLog(fixture('pass.txt')).lines[0]).toMatch(
         /^type-check\s+pass$/,
       );
@@ -1374,7 +1660,7 @@ describe('the machine-wide gate lock (the `run` header, waiting, and the two cap
       'review-gate run failed: something before the chain',
     );
 
-    expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
+    expect(statusesOf(log)).toEqual(expectedStatuses(9, false));
     expect(summarizeReviewLog(log).lines[0]).toBe('gate lock           fail');
     expect(summarizeReviewLog(log).ok).toBe(false);
   });
@@ -1389,8 +1675,8 @@ describe('the machine-wide gate lock (the `run` header, waiting, and the two cap
       'review-gate run failed: a test printing this',
     );
 
-    expect(statusesOf(log)).toEqual(expectedStatuses(8, false));
-    expect(stageLines(log)).toHaveLength(8);
+    expect(statusesOf(log)).toEqual(expectedStatuses(9, false));
+    expect(stageLines(log)).toHaveLength(9);
     expect(summarizeReviewLog(log).ok).toBe(true);
   });
 
@@ -1436,7 +1722,7 @@ describe('the machine-wide gate lock (the `run` header, waiting, and the two cap
     it('fails the seal when the cap line comes after it, with only the cap line to show', () => {
       const sealed = `${fixture('pass.txt').trimEnd()}\n${HOLD_CAP_LINE}\n`;
 
-      expect(statusesOf(sealed)).toEqual(expectedStatuses(7, true));
+      expect(statusesOf(sealed)).toEqual(expectedStatuses(8, true));
       expect(detailOf(sealed, 'seal')).toEqual([HOLD_CAP_LINE]);
     });
 
@@ -1459,7 +1745,7 @@ describe('the machine-wide gate lock (the `run` header, waiting, and the two cap
         'a test says review-gate: the chain hit the cap, mid-line',
       );
 
-      expect(statusesOf(noisy)).toEqual(expectedStatuses(8, false));
+      expect(statusesOf(noisy)).toEqual(expectedStatuses(9, false));
       expect(summarizeReviewLog(noisy).ok).toBe(true);
     });
   });
@@ -1534,7 +1820,7 @@ describe('a gate that stopped at the install check (the `prereview` script)', ()
       'deps-sync: warning: This checkout lock is behind the shared install',
     );
 
-    expect(statusesOf(warned)).toEqual(expectedStatuses(8, false));
+    expect(statusesOf(warned)).toEqual(expectedStatuses(9, false));
     expect(summarizeReviewLog(warned).ok).toBe(true);
     expect(summarizeReviewLog(warned).lines[0]).toMatch(/^type-check\s+pass$/);
   });
@@ -1560,7 +1846,7 @@ describe('a gate that stopped at the install check (the `prereview` script)', ()
     const summary = summarizeReviewLog(warned);
 
     expect(summary.ok).toBe(true);
-    expect(statusesOf(warned)).toEqual(expectedStatuses(8, false));
+    expect(statusesOf(warned)).toEqual(expectedStatuses(9, false));
     expect(parseReviewLog(warned).installCheck).toBeNull();
     expect(summary.lines.join('\n')).not.toContain('install check');
     expect(summary.lines.join('\n')).not.toContain('deps-sync');
@@ -1583,7 +1869,7 @@ describe('a gate that stopped at the install check (the `prereview` script)', ()
       'deps-sync: a test printing this',
     );
 
-    expect(statusesOf(noisy)).toEqual(expectedStatuses(8, false));
+    expect(statusesOf(noisy)).toEqual(expectedStatuses(9, false));
     expect(summarizeReviewLog(noisy).ok).toBe(true);
     expect(summarizeReviewLog(noisy).lines[0]).toMatch(/^type-check\s+pass$/);
   });
@@ -1597,7 +1883,7 @@ describe('a gate that stopped at the install check (the `prereview` script)', ()
       'deps-sync: node_modules in F:\\x is out of step with package-lock.json',
     );
 
-    expect(statusesOf(both)).toEqual(expectedStatuses(8, false));
+    expect(statusesOf(both)).toEqual(expectedStatuses(9, false));
     expect(summarizeReviewLog(both).lines[0]).toBe('install check       fail');
     expect(summarizeReviewLog(both).ok).toBe(false);
   });
@@ -1796,7 +2082,7 @@ describe('review-summary CLI', { timeout: CHILD_TEST_TIMEOUT }, () => {
 
     expect(result.status).toBe(0);
     expect(result.stderr).toBe('');
-    expect(result.stdout.trimEnd().split('\n')).toHaveLength(9);
+    expect(result.stdout.trimEnd().split('\n')).toHaveLength(10);
     expect(result.stdout).toContain('review-gate: sealed tree');
   });
 
@@ -1808,16 +2094,29 @@ describe('review-summary CLI', { timeout: CHILD_TEST_TIMEOUT }, () => {
     expect(result.stdout).toContain('error TS2493');
   });
 
-  it('exits 0 for a run with nothing to check, and prints the seven stages it skipped', () => {
+  it('exits 1 for a failing scripts run, and prints the scripts tests line with the failed test under it', () => {
+    const result = run([fixturePath('fail-scripts-vitest.txt')]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBe('');
+    expect(result.stdout).toMatch(/^scripts tests\s+fail$/m);
+    expect(result.stdout).toContain(
+      '  FAIL scripts/_lib/gate-plan.test.mjs > chainFor > ',
+    );
+    expect(result.stdout).toMatch(/^vitest\s+pass\s+Test Files 718 passed/m);
+    expectStage(result.stdout, 'seal', 'not reached');
+  });
+
+  it('exits 0 for a run with nothing to check, and prints the eight stages it skipped', () => {
     const result = run([fixturePath('pass-nothing-to-check.txt')]);
 
     expect(result.status).toBe(0);
     expect(result.stderr).toBe('');
     const lines = result.stdout.trimEnd().split('\n');
-    expect(lines).toHaveLength(9);
-    expect(lines.slice(0, 7).every((l) => l.endsWith(SKIPPED))).toBe(true);
-    expect(lines[7]).toMatch(/^seal\s+pass$/);
-    expect(lines[8]).toContain('review-gate: sealed tree');
+    expect(lines).toHaveLength(10);
+    expect(lines.slice(0, 8).every((l) => l.endsWith(SKIPPED))).toBe(true);
+    expect(lines[8]).toMatch(/^seal\s+pass$/);
+    expect(lines[9]).toContain('review-gate: sealed tree');
   });
 
   it('exits 0 for a scripts plan that passed, with the stages it left out skipped', () => {
@@ -1854,7 +2153,7 @@ describe('review-summary CLI', { timeout: CHILD_TEST_TIMEOUT }, () => {
 
     expect(result.status).toBe(0);
     const lines = result.stdout.trimEnd().split('\n');
-    expect(lines).toHaveLength(10);
+    expect(lines).toHaveLength(11);
     expect(lines[0]).toMatch(/^gate lock\s+pass\s+waited for the gate in /);
   });
 
