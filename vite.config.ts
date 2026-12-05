@@ -6,22 +6,20 @@ import { VitePWA } from 'vite-plugin-pwa';
 import { visualizer } from 'rollup-plugin-visualizer';
 import { sentryVitePlugin } from '@sentry/vite-plugin';
 import { vercelToolbar } from '@vercel/toolbar/plugins/vite';
-import {
-  SCRIPTS_SPAWN_TEST_FILES,
-  SCRIPTS_TEST_INCLUDE,
-} from './vitest.scripts.config';
 
 const analyze = process.env.ANALYZE === 'true';
 
 /**
- * Every test file vitest collects. The scripts/_lib/ entry comes from
- * vitest.scripts.config.ts, where `npm run test:scripts` runs those tests on
- * their own; this run still collects them until the move is done.
+ * Every test file this config collects: `src/` and `api/`. The scripts/_lib/
+ * tests run under vitest.scripts.config.ts (`npm run test:scripts`), so
+ * `npx vitest run scripts/_lib/<file>` finds no test file here and fails; run
+ * one with `npm run test:scripts -- <file>`. This config never sets
+ * `passWithNoTests`, so that failure stays loud
+ * (scripts/_lib/spawn-test-group.test.mjs).
  */
 export const TEST_INCLUDE = [
   'src/**/*.{test,spec}.{ts,tsx}',
   'api/**/*.{test,spec}.{ts,tsx}',
-  ...SCRIPTS_TEST_INCLUDE,
 ];
 
 /**
@@ -39,14 +37,12 @@ export const TEST_INCLUDE = [
  * reaches the module, since the factory may be loading it and then it gets the
  * real module. A factory that wraps the real module does start children.
  *
- * The two `api/` entries are listed here. The `scripts/_lib/` ones come from
- * vitest.scripts.config.ts (SCRIPTS_SPAWN_TEST_FILES, sorted, and every one
- * sorts after `api/`).
+ * The scripts/_lib/ tests that spawn are listed in
+ * vitest.scripts.config.ts (SCRIPTS_SPAWN_TEST_FILES), for its own projects.
  */
 export const SPAWN_TEST_FILES = [
   'api/__tests__/no-database-guard.test.ts',
   'api/__tests__/vercel-ignore-command.test.ts',
-  ...SCRIPTS_SPAWN_TEST_FILES,
 ];
 
 export default defineConfig({
@@ -206,7 +202,8 @@ export default defineConfig({
     // takes a dot-slash literal for a path Vercel strips (scripts/ is one),
     // and spawn-test-group.test.mjs follows each one and demands that a file
     // reaching node:child_process (deps-sync.mjs runs git) be listed in
-    // SPAWN_TEST_FILES.
+    // SCRIPTS_SPAWN_TEST_FILES (vitest.scripts.config.ts), the list that
+    // holds the scripts/_lib/ tests.
     globalSetup: ['scripts/_lib/deps-sync-global-setup.mjs'],
     // No `include` here, on purpose: a project that extends this config gets
     // its own `include` concatenated onto the root one (vite's mergeConfig

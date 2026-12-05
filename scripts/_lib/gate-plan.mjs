@@ -69,6 +69,16 @@ export const SEALED_AREAS = Object.freeze([
 ]);
 
 /**
+ * The areas whose plan always has tests to run: a `scripts` change adds every
+ * scripts test, and a `guarded` file has a RULES row. A plan that is not full
+ * and has one of them must name a Vitest stage (`chainFor` refuses it
+ * otherwise), and its plan line always carries the stages in brackets
+ * (`parsePlanLine` reads one without them as no plan line, and brackets on a
+ * label with none of these as no plan line either).
+ */
+const TESTED_AREAS = Object.freeze(['scripts', 'guarded']);
+
+/**
  * The prefixes of the `scripts/_lib/` modules that make up the gate: the
  * spec's list, plus the modules the global gate scripts import that it left
  * out (`gate-lock`, `git-run`, `npm-sweep`, `sync-spawn`), the stage list
@@ -106,7 +116,6 @@ export const AREA_PATTERNS = Object.freeze({
     'package-lock.json',
     'vite.config.ts',
     'vitest.shard.config.ts',
-    'vitest.scripts.config.ts',
     '**/tsconfig*.json',
     'eslint.config.ts',
     '.prettierrc*',
@@ -155,6 +164,9 @@ export const AREA_PATTERNS = Object.freeze({
     'scripts/**/*.{ts,tsx,mts,mjs,js,jsx,cjs}',
     'scripts/_lib/**',
     '.githooks/**',
+    // The config the scripts tests run under. Only they read it, now that the
+    // app config collects none of them, so the scripts run checks it.
+    'vitest.scripts.config.ts',
   ]),
   docs: Object.freeze(['docs/**', '*.md', 'pine/**']),
   python: Object.freeze([
@@ -562,6 +574,9 @@ const SCRIPTS_MARKER_STEP = 'node scripts/review-gate.mjs stage scripts-vitest';
 const SCRIPTS_CONFIG_FLAG = '--config vitest.scripts.config.ts';
 /** A bare `vitest run` would run every test file, so a stage needs its own. */
 const EMPTY_VITEST = 'a vitest stage with no tests would run the whole suite';
+/** The other way round: a test would be left out of a chain that is sealed. */
+const STAGE_MISMATCH =
+  'the plan lists Vitest stages that differ from the ones its tests need';
 
 /**
  * The `review:steps` script, which a full plan runs as it stands and the
@@ -628,7 +643,9 @@ function scriptsVitestSegment(steps) {
  * It throws for a plan that has nothing to run, and for a Vitest stage with no
  * tests: a bare `vitest run` would run every test file. A partial plan whose
  * areas include `scripts` or `guarded` always has tests, so one with an empty
- * `vitest` field is refused here, not sealed.
+ * `vitest` field is refused here, not sealed. It also throws when the plan's
+ * `vitest` field differs from the stages its `extraTests` need, so no test is
+ * dropped from the chain.
  *
  * @param {Plan} plan
  * @param {Record<string, string>} scripts package.json's `scripts`.
@@ -655,9 +672,7 @@ export function chainFor(plan, scripts) {
   // plan lists no Vitest stage for them: its areas are sealed ones, so
   // `isNothingToCheck` let it through, and a chain with only the seal would
   // seal a change nothing checked.
-  const hasTests = plan.areas.some(
-    (area) => area === 'scripts' || area === 'guarded',
-  );
+  const hasTests = plan.areas.some((area) => TESTED_AREAS.includes(area));
   if (hasTests && plan.vitest.length === 0) throw new Error(EMPTY_VITEST);
   for (const id of VITEST_STAGES.filter((stage) => stages.includes(stage))) {
     const tests = plan.extraTests.filter((test) => vitestStageOf(test) === id);
@@ -668,6 +683,13 @@ export function chainFor(plan, scripts) {
     } else {
       chain.push(`vitest run ${tests.join(' ')}`);
     }
+  }
+  // The loop above takes only the stages the plan lists, so a test whose stage
+  // it leaves out would be dropped and the plan sealed without that test
+  // running. Every stage the loop ran has tests, so a difference here is a
+  // stage the plan lacks.
+  if (vitestStagesOf(plan.extraTests).join() !== plan.vitest.join()) {
+    throw new Error(STAGE_MISMATCH);
   }
   chain.push(SEAL_STEP);
   return chain.join(' && ');
@@ -735,12 +757,13 @@ const PLAN_LINE =
  * What a plan line says: whether the plan was full, its areas and its Vitest
  * stages in STAGES order. A full plan's line names no areas and no stages, so
  * both come back empty, as for `nothing`, and brackets after either make the
- * line null. So do brackets that name anything but a Vitest stage, and a
- * `scripts` or `guarded` label with no brackets: that plan always has tests,
- * so its line always has brackets, and one without them is from a gate that
- * ran those tests in the app run (read as a plan with no Vitest stage, a
- * failing scripts test in its log would pass as skipped). Any other line is
- * null.
+ * line null. So do brackets that name anything but a Vitest stage, brackets on
+ * a label with no `scripts` or `guarded` area (a plan runs a Vitest stage only
+ * for those), and a `scripts` or `guarded` label with no brackets: that plan
+ * always has tests, so its line always has brackets, and one without them is
+ * from a gate that ran those tests in the app run (read as a plan with no
+ * Vitest stage, a failing scripts test in its log would pass as skipped). Any
+ * other line is null.
  *
  * @param {string} line
  * @returns {{ full: boolean, areas: string[], vitest: string[] } | null}
@@ -755,10 +778,11 @@ export function parsePlanLine(line) {
   }
   const areas = label.split('+');
   if (!areas.every((area) => AREAS.includes(area))) return null;
+  const hasTests = areas.some((area) => TESTED_AREAS.includes(area));
   if (brackets === undefined) {
-    const hasTests = areas.includes('scripts') || areas.includes('guarded');
     return hasTests ? null : { full: false, areas, vitest: [] };
   }
+  if (!hasTests) return null;
   const named = brackets.split('+');
   if (!named.every((id) => VITEST_STAGES.includes(id))) return null;
   return {

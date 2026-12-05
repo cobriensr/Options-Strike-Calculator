@@ -210,7 +210,7 @@ describe('check-deps-sync CLI', () => {
   });
 
   // The owner has moved on past this worktree: a warning, the run goes on. Who
-  // prints it depends on the npm script that started the CLI. Only the three
+  // prints it depends on the npm script that started the CLI. Only the four
   // `pretest*` scripts leave it out: each starts a Vitest run, whose
   // globalSetup prints it. Every other start prints it from the CLI: `prelint`
   // (lint stops at ESLint), `prereview` (the gate's own Vitest keeps quiet), a

@@ -63,17 +63,17 @@ Hold pushes that touch `uw-stream/` or `sidecar/` until after the 15:00 CT close
 
 ## Testing
 
-As of 2026-10-29: **about 15,800 Vitest tests in 711 files**, plus 43 Playwright spec files (three browser projects: CI runs Chromium, the nightly job runs all three), all type-checked in strict mode. Python: 97 pytest files across ml (51), uw-stream (27), sidecar (10) and nightly (9). Coverage on the 2026-10-29 gate run: 95.5% statements / 88.4% branches / 96.5% functions / 97.1% lines.
+As of 2026-12-05: **about 25,600 Vitest tests in 848 files** for the app (`src/` and `api/`), plus **7,092 Vitest tests in 123 files** under `scripts/_lib/`, which run on their own (`npm run test:scripts`, config `vitest.scripts.config.ts`), and 43 Playwright spec files (three browser projects: CI runs Chromium, the nightly job runs all three), all type-checked in strict mode. Coverage on the 2026-12-05 `npm run test:coverage` run, which covers the app tests only: 96.5% statements / 90.7% branches / 97.6% functions / 97.9% lines. Python, as of 2026-10-29 (not recounted): 97 pytest files across ml (51), uw-stream (27), sidecar (10) and nightly (9).
 
 ### Unit Tests (Vitest)
 
 Tests are organized by source type:
 
 ```text
-src/__tests__/       313 test files: components, hooks, utils, data
-src/** (co-located)   28 test files: next to their component, hook or constant
-api/__tests__/       336 test files: API endpoints, cron jobs, _lib modules
-scripts/_lib/          9 test files: review and backfill tooling (coverage floors, build output, worktree pruning, trading days)
+src/__tests__/       368 test files: components, hooks, utils, data
+src/** (co-located)   30 test files: next to their component, hook or constant
+api/__tests__/       450 test files: API endpoints, cron jobs, _lib modules
+scripts/_lib/        123 test files: review and backfill tooling (coverage floors, build output, worktree pruning, trading days); their own run, not part of the 848 above
 ```
 
 | File (under `src/__tests__/`)       | Focus                                                                                     |

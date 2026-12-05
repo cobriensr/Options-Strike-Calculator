@@ -15,7 +15,7 @@
  *
  * A warning (this worktree's lock is behind the shared install) does not stop
  * the run. Whether this prints it depends on the npm script that started it: it
- * does, as `deps-sync: warning: ` lines, unless the script is one of the three
+ * does, as `deps-sync: warning: ` lines, unless the script is one of the four
  * `pretest*` scripts. Under `prelint` lint stops at ESLint, under `prereview`
  * the gate's own Vitest keeps quiet (see deps-sync-global-setup.mjs), and a
  * hand run or a pre-script added later has no Vitest run after it either, so

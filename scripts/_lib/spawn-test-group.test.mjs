@@ -12,16 +12,23 @@ import scriptsConfig, {
 } from '../../vitest.scripts.config.ts';
 
 /**
- * Guard for the `spawn` and `main` vitest projects in vite.config.ts.
+ * Guard for the spawn and main vitest projects of both configs:
+ * `spawn` and `main` in vite.config.ts (the `src/` and `api/` tests), and
+ * `scripts-spawn` and `scripts-main` in vitest.scripts.config.ts (the
+ * `scripts/_lib/` tests, which the app config no longer collects).
  *
- * The `spawn` project runs the test files that start child processes first
- * and a few at a time; the `main` project runs everything else at full width
+ * The spawn project runs the test files that start child processes first
+ * and a few at a time; the main project runs everything else at full width
  * afterwards (docs/superpowers/specs/gate-spawn-test-group-2026-11-19.md).
  * That only helps while every spawning file is in the list: one that is left
  * out runs at full width again, and nothing fails until a load spike makes it
  * time out. So these tests fail when a test file that starts a child process
- * is missing from SPAWN_TEST_FILES, when an entry has no file, and when the
- * two projects stop splitting the test files exactly. The same idea as
+ * is missing from its config's spawn list (SPAWN_TEST_FILES or
+ * SCRIPTS_SPAWN_TEST_FILES), when an entry has no file, and when a config's
+ * two projects stop splitting its test files exactly. They also fail when a
+ * test file is in both configs, since it would run twice, and when the app
+ * config sets `passWithNoTests`, which would let the old habit `npx vitest run
+ * scripts/_lib/<file>` pass with zero tests instead of failing. The same idea as
  * coverage-thresholds.test.mjs, which fails when a coverage glob matches no
  * files.
  *
@@ -566,53 +573,119 @@ function filesOf({ include, exclude = configDefaults.exclude }) {
 }
 
 const startsChildProcesses = createDetector(readFromDisk);
-const everyTestFile = filesOf({ include: TEST_INCLUDE });
-const spawning = everyTestFile.filter((file) =>
-  startsChildProcesses(path.join(ROOT, file)),
-);
+
+/**
+ * The two configs' test files and spawn lists. `spawning` is what the detector
+ * finds over the config's own include, so each config's list is checked against
+ * its own files. `pinned` are test files that start a child process, named so
+ * that a detector which finds nothing cannot pass every check below.
+ */
+const CONFIGS = [
+  {
+    name: 'vite.config.ts',
+    listName: 'SPAWN_TEST_FILES',
+    include: TEST_INCLUDE,
+    spawnFiles: SPAWN_TEST_FILES,
+    pinned: ['api/__tests__/no-database-guard.test.ts'],
+  },
+  {
+    name: 'vitest.scripts.config.ts',
+    listName: 'SCRIPTS_SPAWN_TEST_FILES',
+    include: SCRIPTS_TEST_INCLUDE,
+    spawnFiles: SCRIPTS_SPAWN_TEST_FILES,
+    pinned: [
+      'scripts/_lib/spawn-timeout.test.mjs',
+      'scripts/_lib/prune-worktrees.test.mjs',
+      'scripts/_lib/vercel-build-file-set.test.mjs',
+    ],
+  },
+].map((entry) => {
+  const testFiles = filesOf({ include: entry.include });
+  return {
+    ...entry,
+    testFiles,
+    spawning: testFiles.filter((file) =>
+      startsChildProcesses(path.join(ROOT, file)),
+    ),
+  };
+});
+const [APP, SCRIPTS] = CONFIGS;
+const everyTestFile = APP.testFiles;
 
 const isTestFile = (file) => /\.(?:test|spec)\.(?:ts|tsx|mjs)$/.test(file);
 
-describe('SPAWN_TEST_FILES', () => {
-  it('finds the test files that start a child process, directly or through a fixture', () => {
-    // A detector that finds nothing would pass every test below.
-    expect(spawning).toEqual(
+describe('the spawn lists', () => {
+  it.each(CONFIGS)(
+    'find the test files of $name that start a child process, directly or through a fixture',
+    ({ spawning, spawnFiles, pinned }) => {
+      // A detector that finds nothing would pass every test below.
+      expect(spawning).toEqual(expect.arrayContaining(pinned));
+      expect(spawnFiles).toEqual(expect.arrayContaining(pinned));
+    },
+  );
+
+  it('leave out the tests that replace child_process outright', () => {
+    expect(SCRIPTS.spawning).not.toContain(
+      'scripts/_lib/session-status.test.mjs',
+    );
+    expect(SCRIPTS.spawning).not.toContain(
+      'scripts/_lib/watch-deploy.test.mjs',
+    );
+  });
+
+  it.each(CONFIGS)(
+    'list every test file of $name that starts a child process',
+    ({ spawning, spawnFiles, listName, name }) => {
+      const missing = spawning.filter((file) => !spawnFiles.includes(file));
+      expect(missing, `add these to ${listName} in ${name}`).toEqual([]);
+    },
+  );
+
+  it.each(CONFIGS)(
+    'name only files that exist, in the list of $name',
+    ({ spawnFiles, listName, name }) => {
+      const gone = spawnFiles.filter(
+        (file) => readFromDisk(path.join(ROOT, file)) === undefined,
+      );
+      expect(gone, `remove these from ${listName} in ${name}`).toEqual([]);
+    },
+  );
+
+  it.each(CONFIGS)(
+    'name only test files, each once, in sorted order, in the list of $name',
+    ({ spawnFiles }) => {
+      expect(spawnFiles.filter((file) => !isTestFile(file))).toEqual([]);
+      expect(spawnFiles).toEqual([...new Set(spawnFiles)].sort(byName));
+    },
+  );
+});
+
+describe('the two configs together', () => {
+  it('keep scripts/ out of the app config', () => {
+    const outside = (file) => !/^(?:src|api)\//.test(file);
+    expect(TEST_INCLUDE.filter(outside), 'the app globs').toEqual([]);
+    expect(everyTestFile.filter(outside), 'the app test files').toEqual([]);
+    expect(SPAWN_TEST_FILES.filter(outside), 'the app spawn list').toEqual([]);
+    // Both api/ entries it had before the scripts ones left.
+    expect(SPAWN_TEST_FILES).toEqual(
       expect.arrayContaining([
         'api/__tests__/no-database-guard.test.ts',
-        'scripts/_lib/spawn-timeout.test.mjs',
-        'scripts/_lib/prune-worktrees.test.mjs',
-        'scripts/_lib/vercel-build-file-set.test.mjs',
+        'api/__tests__/vercel-ignore-command.test.ts',
       ]),
     );
   });
 
-  it('leaves out the tests that replace child_process outright', () => {
-    expect(spawning).not.toContain('scripts/_lib/session-status.test.mjs');
-    expect(spawning).not.toContain('scripts/_lib/watch-deploy.test.mjs');
-  });
-
-  it('lists every test file that starts a child process', () => {
-    const missing = spawning.filter((file) => !SPAWN_TEST_FILES.includes(file));
-    expect(missing, 'add these to SPAWN_TEST_FILES in vite.config.ts').toEqual(
-      [],
-    );
-  });
-
-  it('names only files that exist', () => {
-    const gone = SPAWN_TEST_FILES.filter(
-      (file) => readFromDisk(path.join(ROOT, file)) === undefined,
-    );
+  it('put no test file in both', () => {
     expect(
-      gone,
-      'remove these from SPAWN_TEST_FILES in vite.config.ts',
+      everyTestFile.filter((file) => SCRIPTS.testFiles.includes(file)),
     ).toEqual([]);
   });
 
-  it('names only test files, each once, in sorted order', () => {
-    expect(SPAWN_TEST_FILES.filter((file) => !isTestFile(file))).toEqual([]);
-    expect(SPAWN_TEST_FILES).toEqual(
-      [...new Set(SPAWN_TEST_FILES)].sort(byName),
-    );
+  it('never let the app config pass with no test files', () => {
+    expect(
+      config.test.passWithNoTests,
+      '`npx vitest run scripts/_lib/<file>` would pass with zero tests instead of failing',
+    ).not.toBe(true);
   });
 });
 
@@ -736,11 +809,9 @@ describe('vitest.scripts.config.ts', () => {
     const inMain = filesOf(main);
     expect(inSpawn).toEqual([...SCRIPTS_SPAWN_TEST_FILES]);
     expect(inSpawn.filter((file) => inMain.includes(file))).toEqual([]);
-    // From the scripts config's own glob, not the app config's TEST_INCLUDE,
-    // which stops holding scripts/ files once the app run drops them.
-    expect([...inSpawn, ...inMain].sort(byName)).toEqual(
-      filesOf({ include: SCRIPTS_TEST_INCLUDE }),
-    );
+    // From the scripts config's own glob: the app config's TEST_INCLUDE holds
+    // no scripts/ file.
+    expect([...inSpawn, ...inMain].sort(byName)).toEqual(SCRIPTS.testFiles);
   });
 
   it('keeps SCRIPTS_SPAWN_TEST_FILES sorted and under scripts/_lib/', () => {
@@ -752,12 +823,5 @@ describe('vitest.scripts.config.ts', () => {
         (file) => !file.startsWith('scripts/_lib/') || !isTestFile(file),
       ),
     ).toEqual([]);
-  });
-
-  it('is where vite.config.ts takes its scripts lists from', () => {
-    expect(TEST_INCLUDE.slice(-1)).toEqual(SCRIPTS_TEST_INCLUDE);
-    expect(
-      SPAWN_TEST_FILES.filter((file) => file.startsWith('scripts/')),
-    ).toEqual(SCRIPTS_SPAWN_TEST_FILES);
   });
 });

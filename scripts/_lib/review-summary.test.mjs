@@ -1054,6 +1054,27 @@ describe('a plan that leaves stages out', () => {
       expect(statusesOf(log)['scripts-vitest']).toBe('fail');
       expect(summarizeReviewLog(log).ok).toBe(false);
     });
+
+    // A real pre-split log: no brackets on the plan line, and no stage marker
+    // either, since only this change's chain prints one. Its scripts tests ran
+    // inside the app run, so their failures sit in the `vitest` zone.
+    it('fails vitest for a guarded log with no marker and a failure before the totals', () => {
+      const log = insertBefore(
+        fixture('pass-guarded-plan.txt')
+          .replace('plan guarded [scripts-vitest],', 'plan guarded,')
+          .replace('review-gate: stage scripts-vitest\n', ''),
+        ' Test Files',
+        ' FAIL  scripts/_lib/x.test.mjs > y',
+      );
+
+      expect(log).toMatch(/^review-gate: plan guarded, /m);
+      expect(log).not.toContain('stage scripts-vitest');
+      expect(statusesOf(log).vitest).toBe('fail');
+      expect(detailOf(log, 'vitest')[0]).toBe(
+        'FAIL scripts/_lib/x.test.mjs > y',
+      );
+      expect(summarizeReviewLog(log).ok).toBe(false);
+    });
   });
 
   describe('a plan with nothing to check (real log)', () => {

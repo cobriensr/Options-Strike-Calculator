@@ -7,8 +7,8 @@ import { configDefaults } from 'vitest/config';
 import { TEST_INCLUDE } from '../../vite.config.ts';
 
 /**
- * Guard: every test file under api/ and scripts/_lib/ names its vitest
- * environment in a comment before its first import.
+ * Guard: every test file under api/ names its vitest environment in a comment
+ * before its first import.
  *
  * The root config's environment is jsdom, and a file with no environment
  * comment falls back to it. jsdom costs about 3 s of setup per file, the DOM
@@ -18,6 +18,9 @@ import { TEST_INCLUDE } from '../../vite.config.ts';
  * moving the backend files off jsdom
  * (docs/superpowers/specs/test-speed-2026-12-02.md, Phase 3) wears away one new
  * file at a time, and nothing fails when it does.
+ *
+ * The scripts/_lib/ tests are not read here: they run under
+ * vitest.scripts.config.ts, whose environment is node.
  *
  * The comment sits on a line of its own, `//` or inside a block comment, with
  * an environment name after it, as vitest reads it. This guard is stricter
@@ -109,26 +112,29 @@ const { globSync } = createRequire(
   createRequire(import.meta.url).resolve('vitest/package.json'),
 )('tinyglobby');
 
-/** The api/ and scripts/_lib/ test files, as vitest globs them. */
-const backendTestFiles = globSync(
-  TEST_INCLUDE.filter(
-    (glob) => glob.startsWith('api/') || glob.startsWith('scripts/_lib/'),
-  ),
-  { cwd: ROOT, ignore: configDefaults.exclude, onlyFiles: true },
-)
+const API_GLOBS = TEST_INCLUDE.filter((glob) => glob.startsWith('api/'));
+
+/** The api/ test files, as vitest globs them. */
+const apiTestFiles = globSync(API_GLOBS, {
+  cwd: ROOT,
+  ignore: configDefaults.exclude,
+  onlyFiles: true,
+})
   .map((file) => file.split(path.sep).join('/'))
   .sort((a, b) => a.localeCompare(b));
 
-describe('backend test files', () => {
+describe('api test files', () => {
+  it('reads the api/ glob', () => {
+    expect(API_GLOBS).toEqual(['api/**/*.{test,spec}.{ts,tsx}']);
+  });
+
   it('are found: a glob that matches nothing would pass the next test silently', () => {
-    expect(backendTestFiles.some((file) => file.startsWith('api/'))).toBe(true);
-    expect(backendTestFiles).toContain(
-      'scripts/_lib/test-environment-lines.test.mjs',
-    );
+    expect(apiTestFiles.length).toBeGreaterThan(0);
+    expect(apiTestFiles.every((file) => file.startsWith('api/'))).toBe(true);
   });
 
   it('each name their environment before the first import', () => {
-    const missing = backendTestFiles.filter(
+    const missing = apiTestFiles.filter(
       (file) =>
         !hasEnvironmentLine(readFileSync(path.join(ROOT, file), 'utf8')),
     );

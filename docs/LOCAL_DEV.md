@@ -86,9 +86,10 @@ Migrations live in [api/\_lib/db-migrations.ts](../api/_lib/db-migrations.ts). W
 
 ## Tests
 
-- `npm run test:run` — vitest unit tests. **Runs without env vars** (Neon and Schwab are mocked).
+- `npm run test:run` — vitest unit tests of `src/` and `api/`. **Runs without env vars** (Neon and Schwab are mocked).
+- `npm run test:scripts` — vitest unit tests of `scripts/_lib/`, under their own config (`vitest.scripts.config.ts`). One file: `npm run test:scripts -- <file>`.
 - `npm run test:e2e` — Playwright. Auto-manages the dev server. Includes a11y suites via `@axe-core/playwright`.
-- `npm run review` — full pipeline: type-check (src, api, scripts) + eslint + `prettier --write` + `vite build` + build-output check + vitest with coverage + coverage floors. Run before any commit.
+- `npm run review` — full pipeline: type-check (src, api, scripts) + eslint + `prettier --write` + `vite build` + build-output check + vitest with coverage + coverage floors + the scripts tests. Run before any commit.
 
 ## Pitfalls
 

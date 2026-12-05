@@ -14,9 +14,9 @@ import { configDefaults, defineConfig } from 'vitest/config';
  * setup file, the deps-sync globalSetup), and
  * scripts/_lib/spawn-test-group.test.mjs fails when they drift apart.
  *
- * `vite.config.ts` builds its own `TEST_INCLUDE` and `SPAWN_TEST_FILES` from
- * the two lists below, so the app run still collects these files until the
- * move is done.
+ * `vite.config.ts` collects none of these files: its `TEST_INCLUDE` holds
+ * `src/` and `api/` only, and scripts/_lib/spawn-test-group.test.mjs fails when
+ * a test file is in both configs.
  *
  * Spec: docs/superpowers/specs/2026-12-05-scripts-test-split-design.md.
  */
@@ -72,9 +72,10 @@ export const SCRIPTS_SPAWN_TEST_FILES = [
 export default defineConfig({
   test: {
     globals: true,
-    // Node, not the app's jsdom: every scripts test starts with
-    // `// @vitest-environment node` (scripts/_lib/test-environment-lines.test.mjs
-    // enforces it), so none needs the DOM and none pays its setup.
+    // Node, not the app's jsdom: no scripts test needs the DOM, so none pays
+    // its setup. Every scripts test also still starts with
+    // `// @vitest-environment node`; nothing enforces that any more, since
+    // scripts/_lib/test-environment-lines.test.mjs reads only the api/ tests.
     environment: 'node',
     testTimeout: 15_000,
     // The app config's hook limit, for the same reason: a loaded machine

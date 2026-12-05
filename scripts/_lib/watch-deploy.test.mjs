@@ -726,10 +726,11 @@ describe('watchDeploy', () => {
 
   describe('confirming a finished deploy', () => {
     // GitHub Actions creates a `needs:` job only when the jobs it waits on
-    // complete (App Quality Gate is created once App Checks and every App
-    // Tests shard have completed). A poll in that instant sees every check run
-    // finished and the dependent job not there at all. These fixtures stand
-    // E2E Tests in as that late job; the logic is the same for any job.
+    // complete (App Quality Gate is created once App Checks, every App Tests
+    // shard and Scripts Tests have completed). A poll in that instant sees
+    // every check run finished and the dependent job not there at all. These
+    // fixtures stand E2E Tests in as that late job; the logic is the same for
+    // any job.
     const beforeE2E = () =>
       snapshot((s) => {
         s.checkRuns.check_runs = s.checkRuns.check_runs.filter(

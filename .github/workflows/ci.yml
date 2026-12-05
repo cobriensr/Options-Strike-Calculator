@@ -327,7 +327,7 @@ jobs:
         shard: [1, 2, 3, 4]
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-      # Vitest + V8 coverage across 970 test files pushes past Node's
+      # Vitest + V8 coverage across 848 test files pushes past Node's
       # default ~4GB old-space ceiling. Ubuntu runners have 16GB RAM;
       # 6GB heap leaves ample OS headroom.
       NODE_OPTIONS: '--max-old-space-size=6144'
@@ -545,12 +545,12 @@ jobs:
   # The one check Vercel's Deployment Checks wait on before a main build goes
   # live (spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design
   # 5). It passes when the app job passed (App Quality Gate, which runs only
-  # after App Checks and every App Tests shard passed) and E2E (both shards)
-  # passed or had nothing to run, and every earlier push's CI run has finished,
-  # so builds go live in push order. always(): it reports on every push, so a
-  # failed or skipped job upstream fails the gate instead of leaving it
-  # missing. The Security Audit is not in `needs`, by owner decision: an
-  # advisory must not hold a deploy.
+  # after App Checks, every App Tests shard and Scripts Tests passed) and E2E
+  # (both shards) passed or had nothing to run, and every earlier push's CI run
+  # has finished, so builds go live in push order. always(): it reports on
+  # every push, so a failed or skipped job upstream fails the gate instead of
+  # leaving it missing. The Security Audit is not in `needs`, by owner
+  # decision: an advisory must not hold a deploy.
   # It runs on every run that is not a pull request. The push trigger fires
   # only on main, so the job needs no branch condition, and the script fails
   # every event but a push at once: a dispatch on any branch gets a failing

@@ -148,7 +148,6 @@ describe('classifyPath', () => {
     ['package-lock.json', 'global'],
     ['vite.config.ts', 'global'],
     ['vitest.shard.config.ts', 'global'],
-    ['vitest.scripts.config.ts', 'global'],
     ['eslint.config.ts', 'global'],
     ['tsconfig.api.json', 'global'],
     ['e2e/tsconfig.json', 'global'],
@@ -211,7 +210,9 @@ describe('classifyPath', () => {
     ['public/vix-data.json', 'app'],
     ['vercel.json', 'app'],
     ['.vercelignore', 'app'],
-    // scripts: JS under scripts/, everything under scripts/_lib/, git hooks
+    // scripts: JS under scripts/, everything under scripts/_lib/, git hooks,
+    // and the config the scripts tests run under (it reads no app code)
+    ['vitest.scripts.config.ts', 'scripts'],
     ['scripts/a.mjs', 'scripts'],
     ['scripts/migrate-db.ts', 'scripts'],
     ['scripts/tag-periscope-source.mts', 'scripts'],
@@ -1244,6 +1245,30 @@ describe('chainFor', () => {
     );
   });
 
+  // The other direction: a test whose Vitest stage the plan does not name would
+  // be dropped from the chain, and the plan sealed with that test never run.
+  it.each([
+    [
+      'a scripts filter next to an app test, with only the app stage named',
+      ['vitest'],
+    ],
+    [
+      'an app test next to a scripts filter, with only the scripts stage named',
+      ['scripts-vitest'],
+    ],
+  ])('refuses %s', (_what, vitest) => {
+    const plan = {
+      full: false,
+      areas: ['guarded', 'scripts'],
+      paths: ['scripts/a.mjs', 'ml/src/options_features/calendar.py'],
+      extraTests: [FOMC_TEST, 'scripts/_lib/'],
+      vitest,
+    };
+    expect(() => chainFor(plan, PACKAGE_JSON.scripts)).toThrow(
+      'the plan lists Vitest stages that differ from the ones its tests need',
+    );
+  });
+
   it.each([
     ['docs only', ['README.md']],
     ['python only', ['ml/a.py']],
@@ -1472,6 +1497,13 @@ describe('formatPlanLine and parsePlanLine', () => {
     ['text after the bracket', 'scripts [vitest]x'],
     ['an unknown area', 'bogus [vitest]'],
     ['an uppercase id', 'scripts [Vitest]'],
+    // A plan runs a Vitest stage only for a scripts or guarded area, so
+    // brackets on a label with neither are not from this gate.
+    ['brackets on docs, which has no tests', 'docs [vitest]'],
+    ['brackets on python, which has no tests', 'python [scripts-vitest]'],
+    ['brackets on app, which has no tests', 'app [vitest]'],
+    ['brackets on none, which has no tests', 'none [vitest+scripts-vitest]'],
+    ['brackets on several untested areas', 'docs+python [vitest]'],
   ])('reads %s as no plan line', (_what, head) => {
     expect(
       parsePlanLine(

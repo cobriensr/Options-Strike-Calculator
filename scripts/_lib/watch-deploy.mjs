@@ -21,10 +21,11 @@ export const DEFAULT_TIMEOUT_MINUTES = 30;
 /**
  * How long to wait, after a poll first reads "done", before polling again to
  * confirm it. GitHub Actions creates a `needs:` job only when the jobs it waits
- * on complete (App Quality Gate is created once App Checks and every App Tests
- * shard have completed), so a poll that lands in that instant sees every check
- * run finished, nothing pending, and would call the deploy green before the
- * dependent job exists. The gap is a second or two; 10 s covers it.
+ * on complete (App Quality Gate is created once App Checks, every App Tests
+ * shard and Scripts Tests have completed), so a poll that lands in that
+ * instant sees every check run finished, nothing pending, and would call the
+ * deploy green before the dependent job exists. The gap is a second or two;
+ * 10 s covers it.
  */
 export const SETTLE_DELAY_MS = 10_000;
 
