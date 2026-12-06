@@ -1370,6 +1370,87 @@ describe('<PeriscopeChatHistory /> fetch failures and superseded requests', () =
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
+  it('drops "Loading…" when "Select a date..." is chosen while the rows are still loading', async () => {
+    const { held, user } = await mountWithHeldFetch('abort-aware');
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await waitFor(() => expect(held).toHaveLength(2));
+    expect(screen.getByText('Loading…')).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Date'), '');
+    await settle();
+
+    expect(screen.getByLabelText('Date')).toHaveValue('');
+    expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(/^No rows for/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^\d+ rows$/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      'OK',
+      (request: HeldRequest) =>
+        request.resolve(
+          jsonResponse({
+            items: [makeListItem({ id: 1, prose_excerpt: 'Late row.' })],
+          }),
+        ),
+    ],
+    ['failing', (request: HeldRequest) => request.reject(new Error('late'))],
+  ])(
+    'leaves the no-date screen empty when a late %s response arrives for the deselected date',
+    async (_label, settleRequest) => {
+      const { held, user } = await mountWithHeldFetch('abort-ignoring');
+      await pickDate(user, '2026-04-30', APR30_OPTION);
+      await waitFor(() => expect(held).toHaveLength(2));
+      await user.selectOptions(screen.getByLabelText('Date'), '');
+
+      await act(async () => {
+        settleRequest(held[1]!);
+      });
+      await settle();
+
+      expect(screen.queryByText('Late row.')).not.toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+      expect(screen.queryByText(/^No rows for/)).not.toBeInTheDocument();
+    },
+  );
+
+  it('collapses an expanded row, and does not reopen it, when the picker goes back to unselected and to the date again', async () => {
+    globalThis.fetch = vi.fn(async (url: RequestInfo) => {
+      const u = String(url);
+      if (u.includes('dates=true')) return jsonResponse({ dates: [APR30] });
+      if (u.includes('/api/periscope-chat-detail')) {
+        return jsonResponse({ ...detailFixture, id: 1 });
+      }
+      return jsonResponse({
+        items: [makeListItem({ id: 1, prose_excerpt: 'First read.' })],
+      });
+    }) as unknown as typeof globalThis.fetch;
+    const user = userEvent.setup();
+    render(<PeriscopeChatHistory />);
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await screen.findByText('First read.');
+    await user.click(rowToggle(1));
+    expect(await screen.findByText(/pin day at 7120/i)).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Date'), '');
+
+    expect(screen.queryByText('First read.')).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText('Close detail view'),
+    ).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Date'), '2026-04-30');
+    await screen.findByText('First read.');
+
+    expect(rowToggle(1)).toHaveAttribute('aria-expanded', 'false');
+    expect(
+      screen.queryByLabelText('Close detail view'),
+    ).not.toBeInTheDocument();
+  });
+
   it("keeps the newer date's rows when a superseded rows request fails", async () => {
     const { held, user } = await mountWithHeldFetch('abort-ignoring');
     await pickDate(user, '2026-04-30', APR30_OPTION);

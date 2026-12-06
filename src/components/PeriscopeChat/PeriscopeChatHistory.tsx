@@ -219,6 +219,9 @@ export default function PeriscopeChatHistory() {
     if (!selectedDate) {
       setLoaded(NO_ROWS);
       setError(null);
+      // The request this effect just replaced was aborted, and an aborted
+      // request skips its own `setLoading(false)`, so reset it here.
+      setLoading(false);
       return;
     }
     const ac = new AbortController();
