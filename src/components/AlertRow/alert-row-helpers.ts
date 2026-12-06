@@ -61,6 +61,28 @@ export const formatVol = (n: number): string => {
   return n.toFixed(0);
 };
 
+/** Signed one-decimal percent, an em dash for a missing figure. */
+export const formatPct = (n: number | null): string => {
+  if (n == null) return '—';
+  // A genuinely flat 0.0% gets no leading '+' so it doesn't read as a
+  // small win — it's neutral, mirrored by the neutral color in pctClass.
+  const sign = n > 0 ? '+' : '';
+  return `${sign}${n.toFixed(1)}%`;
+};
+
+/** Text color for a realized or peak percent, matching `formatPct`. */
+export const pctClass = (n: number | null): string => {
+  if (n == null) return 'text-neutral-500';
+  if (n >= 50) return 'text-green-300';
+  // A genuinely flat 0.0% is neutral, not a (small) win — only strictly
+  // positive realized/peak % paints green so a flat outcome can't be
+  // mistaken for a winner.
+  if (n > 0) return 'text-green-400';
+  if (n === 0) return 'text-neutral-300';
+  if (n >= -25) return 'text-amber-300';
+  return 'text-red-300';
+};
+
 /** Hover text of the always-visible footer's %OTM figure. */
 export const otmFooterTooltip = (otmPct: number): string =>
   otmPct >= 0

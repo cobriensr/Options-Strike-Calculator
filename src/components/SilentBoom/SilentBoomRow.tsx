@@ -30,9 +30,11 @@ import {
   formatDollar,
   formatExpiryFull,
   formatExpiryShort,
+  formatPct,
   formatVol,
   holdRemainingMin,
   otmFooterTooltip,
+  pctClass,
 } from '../AlertRow/alert-row-helpers.js';
 import { CohortCountdown } from '../ui/CohortCountdown.js';
 import { SrHint } from '../ui/SrHint.js';
@@ -67,26 +69,6 @@ const formatTimeCT = (iso: string): string => {
     hour12: false,
     timeZone: 'America/Chicago',
   });
-};
-
-const formatPct = (n: number | null): string => {
-  if (n == null) return '—';
-  // A genuinely flat 0.0% gets no leading '+' so it doesn't read as a
-  // small win — it's neutral, mirrored by the neutral color in pctClass.
-  const sign = n > 0 ? '+' : '';
-  return `${sign}${n.toFixed(1)}%`;
-};
-
-const pctClass = (n: number | null): string => {
-  if (n == null) return 'text-neutral-500';
-  if (n >= 50) return 'text-green-300';
-  // A genuinely flat 0.0% is neutral, not a (small) win — only strictly
-  // positive realized/peak % paints green so a flat outcome can't be
-  // mistaken for a winner.
-  if (n > 0) return 'text-green-400';
-  if (n === 0) return 'text-neutral-300';
-  if (n >= -25) return 'text-amber-300';
-  return 'text-red-300';
 };
 
 const optionTypeBadge = (t: 'C' | 'P'): string =>

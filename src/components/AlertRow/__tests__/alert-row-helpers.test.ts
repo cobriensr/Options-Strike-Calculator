@@ -9,9 +9,11 @@ import {
   formatDollar,
   formatExpiryFull,
   formatExpiryShort,
+  formatPct,
   formatVol,
   holdRemainingMin,
   otmFooterTooltip,
+  pctClass,
 } from '../alert-row-helpers.js';
 
 const ROSE = 'border-rose-500/50 bg-rose-950/40 text-rose-200';
@@ -47,6 +49,49 @@ describe('formatVol', () => {
     [-2_500_000, '-2.5M'],
   ])('formats %s as %s', (n, expected) => {
     expect(formatVol(n)).toBe(expected);
+  });
+});
+
+describe('formatPct', () => {
+  it.each([
+    [null, '—'],
+    [47, '+47.0%'],
+    [0.5, '+0.5%'],
+    // A flat result gets no plus sign: it is neutral, not a small win. Both
+    // zeros print the same.
+    [0, '0.0%'],
+    [-0, '0.0%'],
+    [-0.5, '-0.5%'],
+    [-12.34, '-12.3%'],
+    [-100, '-100.0%'],
+  ])('formats %s as %s', (n, expected) => {
+    expect(formatPct(n)).toBe(expected);
+  });
+});
+
+describe('pctClass', () => {
+  const NONE = 'text-neutral-500';
+  const BIG_WIN = 'text-green-300';
+  const WIN = 'text-green-400';
+  const FLAT = 'text-neutral-300';
+  const SMALL_LOSS = 'text-amber-300';
+  const BIG_LOSS = 'text-red-300';
+
+  it.each([
+    [null, NONE],
+    [75, BIG_WIN],
+    [50, BIG_WIN],
+    [49.9, WIN],
+    [0.5, WIN],
+    // Only a strictly positive figure is green; a flat 0 is neutral.
+    [0, FLAT],
+    [-0, FLAT],
+    [-0.5, SMALL_LOSS],
+    [-25, SMALL_LOSS],
+    [-25.1, BIG_LOSS],
+    [-40, BIG_LOSS],
+  ])('paints %s as %s', (n, expected) => {
+    expect(pctClass(n)).toBe(expected);
   });
 });
 
