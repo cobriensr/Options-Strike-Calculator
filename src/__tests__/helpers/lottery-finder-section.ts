@@ -1,12 +1,9 @@
 /**
- * Fixtures for the Lottery Finder section's focused test files
- * (`LotteryFinderSectionGaps.test.tsx`): the pinned clock, the fire factory and
- * the return shape of the feed hook the section reads. Factories and data
- * only. Each test file keeps its own `vi.mock` calls, because vitest hoists
- * those per file.
- *
- * `LotteryFinderSection.test.tsx` (one of the slow files, so it takes no new
- * tests) still carries its own copy of these fixtures.
+ * Fixtures shared by the Lottery Finder section's test files
+ * (`LotteryFinderSection.test.tsx` and `LotteryFinderSectionGaps.test.tsx`):
+ * the pinned clock, the fire factory and the return shape of the feed hook the
+ * section reads. Factories and data only. Each test file keeps its own
+ * `vi.mock` calls, because vitest hoists those per file.
  */
 
 import { vi } from 'vitest';
@@ -29,7 +26,7 @@ export const PINNED_NOW = '2026-06-15T17:00:00Z';
  * engaged day. Engaged-path fixtures must therefore be dated to TODAY (ET) or
  * the guard correctly drops them. Lottery fires are stamped with the ET date.
  */
-export const TODAY_ET = getETDateStr(new Date(PINNED_NOW));
+const TODAY_ET = getETDateStr(new Date(PINNED_NOW));
 
 /**
  * One fire, dated TODAY_ET, 0DTE, Take-It 0.75 (above the default 0.70 floor,
