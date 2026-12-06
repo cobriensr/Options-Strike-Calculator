@@ -2775,6 +2775,11 @@ describe('findSections', () => {
 });
 
 describe('parseCashBalance', () => {
+  const CASH_HEADER =
+    'DATE,TIME,TYPE,REF #,DESCRIPTION,Misc Fees,Commissions & Fees,AMOUNT,BALANCE';
+  const BAL_ROW = '3/27/26,00:00:00,BAL,,Cash balance,0,0,0.00,100000.00';
+  const TRD_ROW = '3/27/26,09:30:00,TRD,="1001",trade,0,0,100.00,100100.00';
+
   it('returns empty array when header row not found', () => {
     const lines = ['Cash Balance', 'no header here', 'data'];
     const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 3 };
@@ -2857,9 +2862,36 @@ describe('parseCashBalance', () => {
     const result = parseCashBalance(lines, bounds);
     expect(result).toHaveLength(1); // stopped at empty line
   });
+
+  it('stops at a whitespace-only line', () => {
+    const lines = ['Cash Balance', CASH_HEADER, BAL_ROW, '   ', TRD_ROW];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 5 };
+    const result = parseCashBalance(lines, bounds);
+    // The TRD row after the blank line is never reached
+    expect(result.map((r) => r.type)).toEqual(['BAL']);
+  });
+
+  it('skips a short row and keeps parsing the rows after it', () => {
+    const lines = [
+      'Cash Balance',
+      CASH_HEADER,
+      BAL_ROW,
+      '3/27/26,09:30:00,TRD',
+      TRD_ROW,
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 5 };
+    const result = parseCashBalance(lines, bounds);
+    expect(result.map((r) => r.type)).toEqual(['BAL', 'TRD']);
+  });
 });
 
 describe('parseOrderHistory', () => {
+  const ORDER_HEADER =
+    'Notes,,Time Placed,Spread,Side,Qty,Pos Effect,Symbol,Exp,Strike,Type,PRICE,,TIF,Status';
+  const PRIMARY_ROW =
+    ',,3/27/26 09:30:00,VERTICAL,SELL,-10,TO OPEN,SPX,27 MAR 26,6400,PUT,1.50,LMT,DAY,FILLED';
+  const LEG_ROW = ',,,,BUY,+10,TO OPEN,SPX,27 MAR 26,6380,PUT,CREDIT,,,';
+
   it('returns empty array when header row not found', () => {
     const lines = ['Account Order History', 'no expected header'];
     const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 2 };
@@ -2895,6 +2927,26 @@ describe('parseOrderHistory', () => {
     expect(result[0]!.statusDetail).toBe('Buying power too low');
   });
 
+  // B2: a bare "REJECTED:" has an empty reason, which is falsy; the status
+  // used to stay 'REJECTED:' and computeExecutionQuality missed the order.
+  it.each([['REJECTED:'], ['"REJECTED: "']])(
+    'normalizes status %s with no reason to REJECTED',
+    (statusField) => {
+      const lines = [
+        'Account Order History',
+        'Notes,,Time Placed,Spread,Side,Qty,Pos Effect,Symbol,Exp,Strike,Type,PRICE,,TIF,Status',
+        `,,3/27/26 09:28:00,VERTICAL,SELL,-10,TO OPEN,SPX,27 MAR 26,6350,PUT,1.00,LMT,DAY,${statusField}`,
+        ',,,,BUY,+10,TO OPEN,SPX,27 MAR 26,6330,PUT,CREDIT,,,',
+      ];
+      const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 4 };
+      const result = parseOrderHistory(lines, bounds);
+      expect(result).toHaveLength(1);
+      expect(result[0]!.status).toBe('REJECTED');
+      expect(result[0]!.statusDetail).toBe('');
+      expect(computeExecutionQuality(result, []).rejectedOrders).toBe(1);
+    },
+  );
+
   it('parses CANCELED status', () => {
     const lines = [
       'Account Order History',
@@ -2921,9 +2973,151 @@ describe('parseOrderHistory', () => {
     expect(result).toHaveLength(1);
     expect(result[0]!.legs).toHaveLength(2);
   });
+
+  it('stops at a whitespace-only line, so later legs are not attached', () => {
+    const lines = [
+      'Account Order History',
+      ORDER_HEADER,
+      PRIMARY_ROW,
+      '   ',
+      LEG_ROW,
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 5 };
+    const result = parseOrderHistory(lines, bounds);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.legs.map((l) => l.strike)).toEqual([6400]);
+  });
+
+  it('skips a short row; a later continuation row still attaches', () => {
+    const lines = [
+      'Account Order History',
+      ORDER_HEADER,
+      PRIMARY_ROW,
+      'a,b,c,d,e',
+      LEG_ROW,
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 5 };
+    const result = parseOrderHistory(lines, bounds);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.legs.map((l) => l.strike)).toEqual([6400, 6380]);
+  });
+
+  it('leaves status and statusDetail empty on a 14-field primary row', () => {
+    // Same as PRIMARY_ROW without the trailing Status column
+    const row =
+      ',,3/27/26 09:30:00,VERTICAL,SELL,-10,TO OPEN,SPX,27 MAR 26,6400,PUT,1.50,LMT,DAY';
+    const lines = ['Account Order History', ORDER_HEADER, row];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 3 };
+    const result = parseOrderHistory(lines, bounds);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.status).toBe('');
+    expect(result[0]!.statusDetail).toBe('');
+    expect(result[0]!.tif).toBe('DAY');
+  });
+
+  it.each([
+    ['empty', ''],
+    ['MKT', 'MKT'],
+  ])('sets price to 0 when the price field is %s', (_label, priceField) => {
+    const row = `,,3/27/26 09:30:00,VERTICAL,SELL,-10,TO OPEN,SPX,27 MAR 26,6400,PUT,${priceField},LMT,DAY,FILLED`;
+    const lines = ['Account Order History', ORDER_HEADER, row];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 3 };
+    const result = parseOrderHistory(lines, bounds);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.price).toBe(0);
+  });
+
+  it('returns no orders when a continuation row precedes any primary row', () => {
+    const lines = ['Account Order History', ORDER_HEADER, LEG_ROW];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 3 };
+    expect(parseOrderHistory(lines, bounds)).toEqual([]);
+  });
+
+  it.each([
+    [
+      'side',
+      ',,3/27/26 09:30:00,VERTICAL,,-10,TO OPEN,SPX,27 MAR 26,6400,PUT,1.50,LMT,DAY,FILLED',
+    ],
+    [
+      'symbol',
+      ',,3/27/26 09:30:00,VERTICAL,SELL,-10,TO OPEN,,27 MAR 26,6400,PUT,1.50,LMT,DAY,FILLED',
+    ],
+    [
+      'strike',
+      ',,3/27/26 09:30:00,VERTICAL,SELL,-10,TO OPEN,SPX,27 MAR 26,,PUT,1.50,LMT,DAY,FILLED',
+    ],
+    [
+      'type',
+      ',,3/27/26 09:30:00,VERTICAL,SELL,-10,TO OPEN,SPX,27 MAR 26,6400,,1.50,LMT,DAY,FILLED',
+    ],
+  ])('keeps the order but adds no leg when %s is blank', (_field, row) => {
+    const lines = ['Account Order History', ORDER_HEADER, row];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 3 };
+    const result = parseOrderHistory(lines, bounds);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.spread).toBe('VERTICAL');
+    expect(result[0]!.legs).toHaveLength(0);
+  });
+
+  it('drops legs with a non-numeric qty or strike and keeps valid siblings', () => {
+    const lines = [
+      'Account Order History',
+      ORDER_HEADER,
+      PRIMARY_ROW,
+      ',,,,BUY,abc,TO OPEN,SPX,27 MAR 26,6380,PUT,CREDIT,,,',
+      ',,,,BUY,+10,TO OPEN,SPX,27 MAR 26,xyz,PUT,CREDIT,,,',
+      ',,,,BUY,+5,TO OPEN,SPX,27 MAR 26,6360,PUT,CREDIT,,,',
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 6 };
+    const result = parseOrderHistory(lines, bounds);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.legs.map((l) => [l.qty, l.strike])).toEqual([
+      [10, 6400],
+      [5, 6360],
+    ]);
+  });
+
+  it('defaults an unknown or blank pos effect to TO OPEN and keeps TO CLOSE', () => {
+    const lines = [
+      'Account Order History',
+      ORDER_HEADER,
+      ',,3/27/26 09:30:00,VERTICAL,SELL,-10,AUTO,SPX,27 MAR 26,6400,PUT,1.50,LMT,DAY,FILLED',
+      ',,,,BUY,+10,,SPX,27 MAR 26,6380,PUT,CREDIT,,,',
+      ',,,,BUY,+5,TO CLOSE,SPX,27 MAR 26,6360,PUT,CREDIT,,,',
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 5 };
+    const result = parseOrderHistory(lines, bounds);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.legs.map((l) => l.posEffect)).toEqual([
+      'TO OPEN',
+      'TO OPEN',
+      'TO CLOSE',
+    ]);
+  });
+
+  it('leaves exp empty on a leg with a blank Exp field', () => {
+    const lines = [
+      'Account Order History',
+      ORDER_HEADER,
+      ',,3/27/26 09:30:00,VERTICAL,SELL,-10,TO OPEN,SPX,,6400,PUT,1.50,LMT,DAY,FILLED',
+      LEG_ROW,
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 4 };
+    const result = parseOrderHistory(lines, bounds);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.legs.map((l) => l.exp)).toEqual(['', '2026-03-27']);
+  });
 });
 
 describe('parseTradeHistory', () => {
+  const TRADE_HEADER =
+    ',Exec Time,Spread,Side,Qty,Pos Effect,Symbol,Exp,Strike,Type,Price,Net Price,Order Type';
+  const OPEN_ROW =
+    ',3/27/26 09:30:00,VERTICAL,SELL,-10,TO OPEN,SPX,27 MAR 26,6400,PUT,3.50,1.50,LMT';
+  const CLOSE_ROW =
+    ',3/27/26 10:00:00,VERTICAL,BUY,+10,TO CLOSE,SPX,27 MAR 26,6400,PUT,2.00,1.00,LMT';
+  const LEG_ROW = ',,,BUY,+10,TO OPEN,SPX,27 MAR 26,6380,PUT,2.00,CREDIT,';
+
   it('returns empty array when header row not found', () => {
     const lines = ['Account Trade History', 'no expected header'];
     const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 2 };
@@ -2973,9 +3167,140 @@ describe('parseTradeHistory', () => {
     const result = parseTradeHistory(lines, bounds);
     expect(result).toHaveLength(1);
   });
+
+  it('returns empty array when the header is followed by no rows', () => {
+    const lines = ['Account Trade History', TRADE_HEADER];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 2 };
+    expect(parseTradeHistory(lines, bounds)).toEqual([]);
+  });
+
+  it('skips a whitespace-only line without ending the section', () => {
+    const lines = [
+      'Account Trade History',
+      TRADE_HEADER,
+      OPEN_ROW,
+      '   ',
+      CLOSE_ROW,
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 5 };
+    const result = parseTradeHistory(lines, bounds);
+    expect(result.map((t) => t.execTime)).toEqual([
+      '3/27/26 09:30:00',
+      '3/27/26 10:00:00',
+    ]);
+  });
+
+  it('parses a row truncated after Exec Time as an empty trade', () => {
+    const lines = [
+      'Account Trade History',
+      TRADE_HEADER,
+      ',3/27/26 09:30:00',
+      CLOSE_ROW,
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 4 };
+    const result = parseTradeHistory(lines, bounds);
+    expect(result).toHaveLength(2);
+    expect(result[0]).toEqual({
+      execTime: '3/27/26 09:30:00',
+      spread: '',
+      legs: [],
+      netPrice: 0,
+      orderType: '',
+    });
+    expect(result[1]!.execTime).toBe('3/27/26 10:00:00');
+    expect(result[1]!.spread).toBe('VERTICAL');
+    expect(result[1]!.netPrice).toBe(1);
+    expect(result[1]!.orderType).toBe('LMT');
+    expect(result[1]!.legs).toHaveLength(1);
+  });
+
+  it('returns no trades when a continuation row precedes any primary row', () => {
+    const lines = ['Account Trade History', TRADE_HEADER, LEG_ROW];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 3 };
+    expect(parseTradeHistory(lines, bounds)).toEqual([]);
+  });
+
+  it.each([
+    [
+      'side',
+      ',3/27/26 09:30:00,VERTICAL,,-10,TO OPEN,SPX,27 MAR 26,6400,PUT,3.50,1.50,LMT',
+    ],
+    [
+      'symbol',
+      ',3/27/26 09:30:00,VERTICAL,SELL,-10,TO OPEN,,27 MAR 26,6400,PUT,3.50,1.50,LMT',
+    ],
+    [
+      'strike',
+      ',3/27/26 09:30:00,VERTICAL,SELL,-10,TO OPEN,SPX,27 MAR 26,,PUT,3.50,1.50,LMT',
+    ],
+    [
+      'type',
+      ',3/27/26 09:30:00,VERTICAL,SELL,-10,TO OPEN,SPX,27 MAR 26,6400,,3.50,1.50,LMT',
+    ],
+  ])('keeps the trade but adds no leg when %s is blank', (_field, row) => {
+    const lines = ['Account Trade History', TRADE_HEADER, row];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 3 };
+    const result = parseTradeHistory(lines, bounds);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.netPrice).toBe(1.5);
+    expect(result[0]!.legs).toHaveLength(0);
+  });
+
+  it('drops legs with a non-numeric qty or strike and keeps valid siblings', () => {
+    const lines = [
+      'Account Trade History',
+      TRADE_HEADER,
+      OPEN_ROW,
+      ',,,BUY,abc,TO OPEN,SPX,27 MAR 26,6380,PUT,2.00,CREDIT,',
+      ',,,BUY,+10,TO OPEN,SPX,27 MAR 26,xyz,PUT,2.00,CREDIT,',
+      ',,,BUY,+5,TO OPEN,SPX,27 MAR 26,6360,PUT,2.00,CREDIT,',
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 6 };
+    const result = parseTradeHistory(lines, bounds);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.legs.map((l) => [l.qty, l.strike])).toEqual([
+      [10, 6400],
+      [5, 6360],
+    ]);
+  });
+
+  it('defaults an unknown or blank pos effect to TO OPEN and keeps TO CLOSE', () => {
+    const lines = [
+      'Account Trade History',
+      TRADE_HEADER,
+      ',3/27/26 09:30:00,VERTICAL,SELL,-10,AUTO,SPX,27 MAR 26,6400,PUT,3.50,1.50,LMT',
+      ',,,BUY,+10,,SPX,27 MAR 26,6380,PUT,2.00,CREDIT,',
+      ',,,BUY,+5,TO CLOSE,SPX,27 MAR 26,6360,PUT,2.00,CREDIT,',
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 5 };
+    const result = parseTradeHistory(lines, bounds);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.legs.map((l) => l.posEffect)).toEqual([
+      'TO OPEN',
+      'TO OPEN',
+      'TO CLOSE',
+    ]);
+  });
+
+  it('leaves exp empty on a leg with a blank Exp field', () => {
+    const lines = [
+      'Account Trade History',
+      TRADE_HEADER,
+      ',3/27/26 09:30:00,VERTICAL,SELL,-10,TO OPEN,SPX,,6400,PUT,3.50,1.50,LMT',
+      LEG_ROW,
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 4 };
+    const result = parseTradeHistory(lines, bounds);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.legs.map((l) => l.exp)).toEqual(['', '2026-03-27']);
+  });
 });
 
 describe('parseOptions', () => {
+  const OPTIONS_HEADER = 'Symbol,Option Code,Exp,Strike,Type,Qty,Trade Price';
+  const LONG_PUT_ROW = 'SPX,SPXW260327P6380,27 MAR 26,6380,PUT,+10,2.00';
+  const SHORT_PUT_ROW = 'SPX,SPXW260327P6400,27 MAR 26,6400,PUT,-10,3.50';
+
   it('returns empty result when header not found', () => {
     const lines = ['Options', 'no expected header'];
     const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 2 };
@@ -3057,9 +3382,43 @@ describe('parseOptions', () => {
     expect(result.legs).toHaveLength(1);
     expect(result.legs[0]!.tradePrice).toBe(0);
   });
+
+  it('skips a short row and keeps parsing the rows after it', () => {
+    const lines = [
+      'Options',
+      OPTIONS_HEADER,
+      LONG_PUT_ROW,
+      'SPX,SPXW260327P6400',
+      SHORT_PUT_ROW,
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 5 };
+    const result = parseOptions(lines, bounds);
+    expect(result.legs.map((l) => l.strike)).toEqual([6380, 6400]);
+  });
+
+  it('skips a row with an empty symbol and keeps parsing after it', () => {
+    const lines = [
+      'Options',
+      OPTIONS_HEADER,
+      ',x,27 MAR 26,6400,PUT,-10,3.50',
+      LONG_PUT_ROW,
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 4 };
+    const result = parseOptions(lines, bounds);
+    expect(result.legs).toHaveLength(1);
+    expect(result.legs[0]!.symbol).toBe('SPX');
+    expect(result.legs[0]!.strike).toBe(6380);
+  });
 });
 
 describe('parsePnL', () => {
+  const PNL_HEADER =
+    'Symbol,Description,P/L Open,P/L %,P/L Day,P/L YTD,P/L Diff,Margin Req,Mark Value';
+  const PNL_ENTRY =
+    'SPX,S & P 500 INDEX,($200.00),-1.00%,"$2,381.24","$2,381.24",$0.00,"$20,000.00","($200.00)"';
+  const PNL_TOTALS =
+    ',OVERALL TOTALS,($200.00),-1.00%,"$2,381.24","$2,381.24",$0.00,"$20,000.00","($200.00)"';
+
   it('returns empty result when header not found', () => {
     const lines = ['Profits and Losses', 'no expected header'];
     const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 2 };
@@ -3083,6 +3442,34 @@ describe('parsePnL', () => {
     expect(result.totals).not.toBeNull();
     expect(result.totals!.description).toBe('OVERALL TOTALS');
     expect(result.totals!.plOpen).toBe(-200);
+  });
+
+  it('stops at a whitespace-only line, so the totals row is not reached', () => {
+    const lines = [
+      'Profits and Losses',
+      PNL_HEADER,
+      PNL_ENTRY,
+      '   ',
+      PNL_TOTALS,
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 5 };
+    const result = parsePnL(lines, bounds);
+    expect(result.entries.map((e) => e.symbol)).toEqual(['SPX']);
+    expect(result.totals).toBeNull();
+  });
+
+  it('skips a short row and still finds the totals row after it', () => {
+    const lines = [
+      'Profits and Losses',
+      PNL_HEADER,
+      PNL_ENTRY,
+      'a,b,c',
+      PNL_TOTALS,
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 5 };
+    const result = parsePnL(lines, bounds);
+    expect(result.entries.map((e) => e.symbol)).toEqual(['SPX']);
+    expect(result.totals!.description).toBe('OVERALL TOTALS');
   });
 });
 
@@ -3138,5 +3525,32 @@ describe('parseAccountSummarySection', () => {
     const result = parseAccountSummarySection(lines, bounds);
     expect(result.netLiquidatingValue).toBe(50000);
     expect(result.stockBuyingPower).toBe(0); // not reached after empty line
+  });
+
+  it('stops at a whitespace-only line', () => {
+    const lines = [
+      'Account Summary',
+      'Net Liquidating Value,"$50,000.00"',
+      '   ',
+      'Stock Buying Power,"$40,000.00"',
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 4 };
+    const result = parseAccountSummarySection(lines, bounds);
+    expect(result.netLiquidatingValue).toBe(50000);
+    expect(result.stockBuyingPower).toBe(0); // not reached after the blank
+  });
+
+  it('skips a line with no comma and keeps parsing after it', () => {
+    const lines = [
+      'Account Summary',
+      'Net Liquidating Value,"$50,000.00"',
+      // A label with no value must not overwrite the value parsed above
+      'Net Liquidating Value',
+      'Stock Buying Power,"$40,000.00"',
+    ];
+    const bounds = { headerIndex: 0, dataStart: 1, dataEnd: 4 };
+    const result = parseAccountSummarySection(lines, bounds);
+    expect(result.netLiquidatingValue).toBe(50000);
+    expect(result.stockBuyingPower).toBe(40000);
   });
 });

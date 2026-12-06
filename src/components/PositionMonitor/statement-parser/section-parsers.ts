@@ -51,12 +51,8 @@ export function findSections(lines: string[]): Map<string, SectionBounds> {
     }
   }
 
-  for (let s = 0; s < sectionIndices.length; s++) {
-    const entry = sectionIndices[s];
-    if (!entry) continue;
-    const { name, idx } = entry;
-    const nextEntry = sectionIndices[s + 1];
-    const nextIdx = nextEntry ? nextEntry.idx : lines.length;
+  for (const [s, { name, idx }] of sectionIndices.entries()) {
+    const nextIdx = sectionIndices[s + 1]?.idx ?? lines.length;
 
     // Data starts after the section title line (idx + 1)
     // so parsers can find the column header row themselves
@@ -98,24 +94,24 @@ export function parseCashBalance(
     const fields = parseCSVLine(line);
     if (fields.length < 9) continue;
 
-    const typeStr = (fields[2] ?? '').trim();
+    const typeStr = fields[2]!.trim();
     if (!['BAL', 'TRD', 'EXP', 'LIQ'].includes(typeStr)) continue;
 
     // Clean ref number — strip ="..." wrapper
-    let refNumber = fields[3] ?? '';
+    let refNumber = fields[3]!;
     const refMatch = /^="?(\d+)"?$/.exec(refNumber);
     if (refMatch?.[1]) refNumber = refMatch[1];
 
     entries.push({
-      date: parseShortDate(fields[0] ?? ''),
-      time: fields[1] ?? '',
+      date: parseShortDate(fields[0]!),
+      time: fields[1]!,
       type: typeStr as CashEntry['type'],
       refNumber: refNumber || null,
-      description: fields[4] ?? '',
-      miscFees: parseCurrency(fields[5] ?? ''),
-      commissions: parseCurrency(fields[6] ?? ''),
-      amount: parseCurrency(fields[7] ?? ''),
-      balance: parseCurrency(fields[8] ?? ''),
+      description: fields[4]!,
+      miscFees: parseCurrency(fields[5]!),
+      commissions: parseCurrency(fields[6]!),
+      amount: parseCurrency(fields[7]!),
+      balance: parseCurrency(fields[8]!),
     });
   }
 
@@ -161,19 +157,19 @@ export function parseOrderHistory(
     const fields = parseCSVLine(line);
     if (fields.length < 14) continue;
 
-    const timePlaced = (fields[2] ?? '').trim();
-    const spread = (fields[3] ?? '').trim();
-    const side = (fields[4] ?? '').trim().toUpperCase();
-    const qtyStr = (fields[5] ?? '').trim();
-    const posEffect = (fields[6] ?? '').trim().toUpperCase();
-    const symbol = (fields[7] ?? '').trim();
-    const exp = (fields[8] ?? '').trim();
-    const strikeStr = (fields[9] ?? '').trim();
-    const type = (fields[10] ?? '').trim().toUpperCase();
-    const priceStr = (fields[11] ?? '').trim();
-    const orderType = (fields[12] ?? '').trim();
-    const tif = (fields[13] ?? '').trim();
-    const status = fields.length > 14 ? (fields[14] ?? '').trim() : '';
+    const timePlaced = fields[2]!.trim();
+    const spread = fields[3]!.trim();
+    const side = fields[4]!.trim().toUpperCase();
+    const qtyStr = fields[5]!.trim();
+    const posEffect = fields[6]!.trim().toUpperCase();
+    const symbol = fields[7]!.trim();
+    const exp = fields[8]!.trim();
+    const strikeStr = fields[9]!.trim();
+    const type = fields[10]!.trim().toUpperCase();
+    const priceStr = fields[11]!.trim();
+    const orderType = fields[12]!.trim();
+    const tif = fields[13]!.trim();
+    const status = fields.length > 14 ? fields[14]!.trim() : '';
 
     // Primary row has Time Placed populated
     if (timePlaced) {
@@ -185,7 +181,7 @@ export function parseOrderHistory(
         });
       }
 
-      const notes = (fields[0] ?? '').trim();
+      const notes = fields[0]!.trim();
       const isReplacement = notes.includes('RE#');
 
       // Parse status detail (e.g. rejection reason)
@@ -195,7 +191,7 @@ export function parseOrderHistory(
       const rejMatch = statusBase.toUpperCase().startsWith(rejPrefix)
         ? statusBase.slice(rejPrefix.length).trim()
         : null;
-      if (rejMatch) {
+      if (rejMatch != null) {
         statusDetail = rejMatch;
       }
 
@@ -207,7 +203,7 @@ export function parseOrderHistory(
         price: Number.parseFloat(priceStr) || 0,
         orderType,
         tif,
-        status: rejMatch ? 'REJECTED' : statusBase,
+        status: rejMatch != null ? 'REJECTED' : statusBase,
         statusDetail,
         isReplacement,
       };
@@ -281,7 +277,7 @@ export function parseTradeHistory(
 
     const fields = parseCSVLine(line);
 
-    const execTimeRaw = (fields[1] ?? '').trim();
+    const execTimeRaw = fields[1]!.trim();
     const spread = (fields[2] ?? '').trim();
     const side = (fields[3] ?? '').trim().toUpperCase();
     const qtyStr = (fields[4] ?? '').trim();
@@ -381,9 +377,7 @@ export function parseOptions(
   }
   if (headerIdx < 0) return { legs, hasMark };
 
-  const headerLine = lines[headerIdx];
-  if (!headerLine) return { legs, hasMark };
-  const headerFields = parseCSVLine(headerLine);
+  const headerFields = parseCSVLine(lines[headerIdx]!);
   const markIdx = headerFields.findIndex((f) => f.toLowerCase() === 'mark');
   const markValueIdx = headerFields.findIndex(
     (f) => f.toLowerCase() === 'mark value',
@@ -399,15 +393,15 @@ export function parseOptions(
     const fields = parseCSVLine(line);
     if (fields.length < 7) continue;
 
-    const symbol = (fields[0] ?? '').trim();
+    const symbol = fields[0]!.trim();
     if (!symbol) continue;
 
-    const optionCode = (fields[1] ?? '').trim();
-    const exp = (fields[2] ?? '').trim();
-    const strikeStr = (fields[3] ?? '').trim();
-    const type = (fields[4] ?? '').trim().toUpperCase();
-    const qtyStr = (fields[5] ?? '').trim();
-    const tradePriceStr = (fields[6] ?? '').trim();
+    const optionCode = fields[1]!.trim();
+    const exp = fields[2]!.trim();
+    const strikeStr = fields[3]!.trim();
+    const type = fields[4]!.trim().toUpperCase();
+    const qtyStr = fields[5]!.trim();
+    const tradePriceStr = fields[6]!.trim();
 
     const strike = Number.parseFloat(strikeStr);
     const qty = Number.parseInt(qtyStr.replace('+', ''), 10);
@@ -469,19 +463,19 @@ export function parsePnL(lines: string[], bounds: SectionBounds): PnLSummary {
     const fields = parseCSVLine(line);
     if (fields.length < 9) continue;
 
-    const symbol = (fields[0] ?? '').trim();
-    const description = (fields[1] ?? '').trim();
+    const symbol = fields[0]!.trim();
+    const description = fields[1]!.trim();
 
     const entry: PnLEntry = {
       symbol,
       description,
-      plOpen: parseCurrency(fields[2] ?? ''),
-      plPct: parsePercentage(fields[3] ?? ''),
-      plDay: parseCurrency(fields[4] ?? ''),
-      plYtd: parseCurrency(fields[5] ?? ''),
-      plDiff: parseCurrency(fields[6] ?? ''),
-      marginReq: parseCurrency(fields[7] ?? ''),
-      markValue: parseCurrency(fields[8] ?? ''),
+      plOpen: parseCurrency(fields[2]!),
+      plPct: parsePercentage(fields[3]!),
+      plDay: parseCurrency(fields[4]!),
+      plYtd: parseCurrency(fields[5]!),
+      plDiff: parseCurrency(fields[6]!),
+      marginReq: parseCurrency(fields[7]!),
+      markValue: parseCurrency(fields[8]!),
     };
 
     if (description === 'OVERALL TOTALS') {
@@ -509,8 +503,8 @@ export function parseAccountSummarySection(
     const fields = parseCSVLine(line);
     if (fields.length < 2) continue;
 
-    const key = (fields[0] ?? '').trim();
-    const value = parseCurrency(fields[1] ?? '');
+    const key = fields[0]!.trim();
+    const value = parseCurrency(fields[1]!);
     summary[key] = value;
   }
 
