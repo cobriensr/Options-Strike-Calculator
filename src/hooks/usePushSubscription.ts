@@ -185,15 +185,14 @@ export function usePushSubscription(): PushSubscriptionState {
         return;
       }
       const endpoint = subscription.endpoint;
-      // PushSubscription.unsubscribe() resolves to a boolean: true when the
-      // browser dropped the subscription, false when it is still held.
-      const unsubscribed = await subscription.unsubscribe();
-      if (!unsubscribed) {
-        throw new Error('Browser could not remove the push subscription');
-      }
-      // The browser holds no subscription from here on, so reflect that
-      // before the best-effort server POST; if the POST fails, its error
-      // still surfaces below and `subscribed` stays false.
+      // PushSubscription.unsubscribe() resolves true when it deactivated the
+      // subscription just now and false when it was already deactivated (the
+      // Push API defines no other false case and no rejection). Either way
+      // the browser holds no subscription from here on, so the result is
+      // not read.
+      await subscription.unsubscribe();
+      // Reflect that before the best-effort server POST; if the POST fails,
+      // its error still surfaces below and `subscribed` stays false.
       setSubscribed(false);
       await postUnsubscribe(endpoint);
     } catch (e) {

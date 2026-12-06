@@ -190,12 +190,7 @@ describe('subscribe()', () => {
       subscribeResult: newSub,
     });
     setNotificationPermission('default');
-    const requestPermission = vi
-      .fn()
-      .mockResolvedValue('granted' as NotificationPermission);
-    (
-      Notification as unknown as { requestPermission: typeof requestPermission }
-    ).requestPermission = requestPermission;
+    const requestPermission = stubRequestPermission('granted');
     const fetch = mockFetch(true);
 
     const { result } = renderHook(() => usePushSubscription());
@@ -228,12 +223,7 @@ describe('subscribe()', () => {
 
   it('sets error when permission is denied', async () => {
     mockServiceWorker({ existing: null });
-    const requestPermission = vi
-      .fn()
-      .mockResolvedValue('denied' as NotificationPermission);
-    (
-      Notification as unknown as { requestPermission: typeof requestPermission }
-    ).requestPermission = requestPermission;
+    stubRequestPermission('denied');
     mockFetch(true);
 
     const { result } = renderHook(() => usePushSubscription());
@@ -270,12 +260,7 @@ describe('subscribe()', () => {
   it('reuses an existing subscription without calling pushManager.subscribe()', async () => {
     const existing = makeSubscription();
     const { subscribe } = mockServiceWorker({ existing });
-    const requestPermission = vi
-      .fn()
-      .mockResolvedValue('granted' as NotificationPermission);
-    (
-      Notification as unknown as { requestPermission: typeof requestPermission }
-    ).requestPermission = requestPermission;
+    stubRequestPermission('granted');
     mockFetch(true);
 
     const { result } = renderHook(() => usePushSubscription());
@@ -293,12 +278,7 @@ describe('subscribe()', () => {
 
   it('reports server rejection as an error', async () => {
     mockServiceWorker({ existing: null });
-    const requestPermission = vi
-      .fn()
-      .mockResolvedValue('granted' as NotificationPermission);
-    (
-      Notification as unknown as { requestPermission: typeof requestPermission }
-    ).requestPermission = requestPermission;
+    stubRequestPermission('granted');
     mockFetch(false); // server returns 500
 
     const { result } = renderHook(() => usePushSubscription());
@@ -529,7 +509,10 @@ describe('unsubscribe()', () => {
     expect(result.current.error).toBeNull();
   });
 
-  it('keeps subscribed=true, skips the server and shows an error when the browser reports it did not unsubscribe (B1-B)', async () => {
+  it('treats a resolved false as already unsubscribed: subscribed=false, server told, no error (B1-B)', async () => {
+    // Per the Push API, unsubscribe() resolves false when the subscription
+    // was already deactivated (e.g. by another tab): the browser holds none,
+    // the same end state as true, so the server row must still be cleaned.
     const existing = makeSubscription();
     existing.unsubscribe.mockResolvedValue(false);
     mockServiceWorker({ existing });
@@ -545,18 +528,16 @@ describe('unsubscribe()', () => {
     });
 
     expect(existing.unsubscribe).toHaveBeenCalledTimes(1);
-    expect(fetch).not.toHaveBeenCalled();
-    expect(result.current.subscribed).toBe(true);
-    expect(result.current.error).toBe(
-      'Browser could not remove the push subscription',
-    );
-    expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
-    const { error, options } = lastCapture();
-    expect(error).toBeInstanceOf(Error);
-    expect(error.message).toBe(
-      'Browser could not remove the push subscription',
-    );
-    expect(options).toEqual(PUSH_TAG);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith('/api/push/unsubscribe', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint: SUB_ENDPOINT }),
+    });
+    expect(result.current.subscribed).toBe(false);
+    expect(result.current.error).toBeNull();
+    expect(captureUnlessAuth).not.toHaveBeenCalled();
   });
 
   it('flips to subscribed=false without calling anything when Web Push is unsupported', async () => {

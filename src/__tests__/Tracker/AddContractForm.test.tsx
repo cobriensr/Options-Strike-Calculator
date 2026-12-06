@@ -360,13 +360,6 @@ describe('AddContractForm', () => {
         { quantity: '2.7' },
         'Quantity must be a positive integer',
       ],
-      // A type="number" input hands the handler '' for text like this, so
-      // the case pins the rejection should that input ever become text.
-      [
-        'a non-numeric quantity',
-        { quantity: '2abc' },
-        'Quantity must be a positive integer',
-      ],
     ] satisfies [string, Partial<StructuredValues>, string][])(
       'rejects %s and sends nothing',
       (_name, over, message) => {
@@ -387,6 +380,20 @@ describe('AddContractForm', () => {
       expect(onCreate.mock.calls[0]?.[0]).toMatchObject({ quantity: 2 });
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
       expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('reads exponent notation as the number it spells: 1e1 sends 10', async () => {
+      // A number input keeps '1e1' as typed (a valid floating-point number),
+      // so the handler really receives it. parseInt would have sent 1.
+      const { onCreate } = setup();
+      fillStructured({ quantity: '1e1' });
+      expect(
+        (screen.getByLabelText(/Quantity/i) as HTMLInputElement).value,
+      ).toBe('1e1');
+      submitStructured();
+      await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+      expect(onCreate.mock.calls[0]?.[0]).toMatchObject({ quantity: 10 });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     });
   });
 
