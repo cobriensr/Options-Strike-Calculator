@@ -63,14 +63,44 @@ vi.mock('../hooks/useNowMinute', () => ({
 // data-testid markers so the expanded panel is detectable. The real charts
 // name themselves with `role="img"`; the stubs do the same, so the
 // screen-reader guard below doesn't trip on a stub.
+// The stubs also carry the row's hover sync: pointing at one chart reports a
+// time through `onHoverTime`, and `data-sync-hover` shows the time the row
+// hands back through `syncHoverTime` ('' when nothing is hovered).
+interface HoverSyncStubProps {
+  ariaLabel: string;
+  syncHoverTime?: number | null;
+  onHoverTime?: (t: number | null) => void;
+}
 vi.mock('../components/charts/ContractTapeChart', () => ({
-  ContractTapeChart: ({ ariaLabel }: { ariaLabel: string }) => (
-    <div data-testid="contract-tape-chart" role="img" aria-label={ariaLabel} />
+  ContractTapeChart: ({
+    ariaLabel,
+    syncHoverTime,
+    onHoverTime,
+  }: HoverSyncStubProps) => (
+    <div
+      data-testid="contract-tape-chart"
+      role="img"
+      aria-label={ariaLabel}
+      data-sync-hover={syncHoverTime ?? ''}
+      onMouseEnter={() => onHoverTime?.(1_700_000_000)}
+      onMouseLeave={() => onHoverTime?.(null)}
+    />
   ),
 }));
 vi.mock('../components/charts/TickerNetFlowChart', () => ({
-  TickerNetFlowChart: ({ ariaLabel }: { ariaLabel: string }) => (
-    <div data-testid="ticker-netflow-chart" role="img" aria-label={ariaLabel} />
+  TickerNetFlowChart: ({
+    ariaLabel,
+    syncHoverTime,
+    onHoverTime,
+  }: HoverSyncStubProps) => (
+    <div
+      data-testid="ticker-netflow-chart"
+      role="img"
+      aria-label={ariaLabel}
+      data-sync-hover={syncHoverTime ?? ''}
+      onMouseEnter={() => onHoverTime?.(1_700_000_000)}
+      onMouseLeave={() => onHoverTime?.(null)}
+    />
   ),
 }));
 
@@ -2773,5 +2803,414 @@ describe('LotteryRow: badge explanations reach screen readers', () => {
     // sentence is not part of the name.
     expect(link).toHaveAccessibleName(/5\/8 · 0D$/);
     expect(link).not.toHaveAccessibleName(/Expires/);
+  });
+});
+
+// ============================================================
+// COVERAGE — footer and chip figures, the tape strip, the expanded panels,
+// hover sync. Each test asserts what the row prints, not that it ran.
+// ============================================================
+
+function renderFire(fire: LotteryFire) {
+  return render(
+    <LotteryRow
+      fire={fire}
+      exitPolicy="realizedTrail30_10Pct"
+      marketOpen={false}
+    />,
+  );
+}
+
+function expandRow() {
+  fireEvent.click(screen.getByRole('button', { name: /▸ expand/ }));
+}
+
+/** One tape bar; override only what a test cares about. */
+function tapeBar(over: Record<string, unknown> = {}) {
+  return {
+    ts: '2026-05-08T14:30:00Z',
+    askVol: 0,
+    bidVol: 0,
+    midVol: 0,
+    noSideVol: 0,
+    totalVol: 0,
+    avgPrice: null,
+    highPrice: null,
+    lowPrice: null,
+    ...over,
+  };
+}
+
+function mockTapeSeries(series: ReturnType<typeof tapeBar>[]) {
+  mockUseContractTape.mockReturnValue({
+    data: { series },
+    loading: false,
+    error: null,
+    fetchedAt: null,
+    refresh: vi.fn(),
+  });
+}
+
+describe('LotteryRow: footer entry price and expiry chip', () => {
+  it.each([
+    [150.4, '$150'],
+    [12.34, '$12.3'],
+  ])('prints an entry price of %s as %s', (price, expected) => {
+    renderFire(makeFire({ entry: { ...makeFire().entry, price } }));
+    expect(screen.getByText(expected)).toBeInTheDocument();
+  });
+
+  it('shows an expiry without dashes as it came, in the chip and its title', () => {
+    renderFire(makeFire({ expiry: 'soon' }));
+    const chip = screen.getByText('soon · 0D');
+    expect(chip).toHaveAttribute('title', 'Expires soon — 0DTE (same day)');
+  });
+
+  it.each([
+    [
+      1,
+      'border-amber-500/40 bg-amber-950/30 text-amber-200',
+      '1 day to expiry',
+    ],
+    [
+      2,
+      'border-amber-500/40 bg-amber-950/30 text-amber-200',
+      '2 days to expiry',
+    ],
+    [
+      5,
+      'border-neutral-700 bg-neutral-900 text-neutral-300',
+      '5 days to expiry',
+    ],
+  ])('colors and words a dte of %s', (dte, classes, words) => {
+    renderFire(makeFire({ dte, expiry: '2026-05-09' }));
+    const chip = screen.getByText(`5/9 · ${dte}D`);
+    expect(chip.className).toContain(classes);
+    expect(chip).toHaveAttribute('title', `Expires 05/09/2026 — ${words}`);
+  });
+});
+
+describe('LotteryRow: time-of-day badge', () => {
+  it.each([
+    ['AM_open', 'border-amber-500/40 bg-amber-950/30 text-amber-200'],
+    ['MID', 'border-blue-500/40 bg-blue-950/30 text-blue-200'],
+    ['LUNCH', 'border-neutral-700 bg-neutral-900 text-neutral-300'],
+    ['PM', 'border-purple-500/40 bg-purple-950/30 text-purple-200'],
+  ] as const)('paints %s', (tod, classes) => {
+    renderFire(makeFire({ tags: { ...makeFire().tags, tod } }));
+    expect(screen.getByText(tod).className).toContain(classes);
+  });
+
+  it('paints an unknown bucket neutral instead of throwing (outside data)', () => {
+    // TimeOfDay has four values; a bad payload could carry anything else.
+    renderFire(
+      makeFire({
+        tags: {
+          ...makeFire().tags,
+          tod: 'OVERNIGHT' as unknown as LotteryFire['tags']['tod'],
+        },
+      }),
+    );
+    expect(screen.getByText('OVERNIGHT').className).toContain(
+      'border-neutral-700 bg-neutral-900 text-neutral-300',
+    );
+  });
+});
+
+describe('LotteryRow: inversion quintile chip', () => {
+  it.each([
+    [1, 'bg-red-900/40 text-red-300'],
+    [2, 'bg-amber-900/40 text-amber-300'],
+    [3, 'bg-neutral-800 text-neutral-400'],
+    [4, 'bg-emerald-900/40 text-emerald-300'],
+    [5, 'bg-emerald-800 text-emerald-200'],
+  ])('paints quintile %s', (inversionQuintile, classes) => {
+    renderFire(makeFire({ inversionQuintile }));
+    const chip = screen.getByTestId('lottery-quintile-chip');
+    expect(chip).toHaveTextContent(`Q${inversionQuintile}`);
+    expect(chip.className).toContain(classes);
+  });
+
+  it('explains a populated blend with its win rate and sample sizes', () => {
+    renderFire(
+      makeFire({
+        inversionQuintile: 4,
+        inversionBlend: 0.42,
+        inversionN21d: 30,
+        inversionN90d: 120,
+      }),
+    );
+    expect(screen.getByTestId('lottery-quintile-chip')).toHaveAttribute(
+      'title',
+      'Inversion-win rate: 42.0% (Wilson 95% LCB)\nSample: n=30 (21d) / n=120 (90d)',
+    );
+  });
+
+  it('says there is no sample-size data when the blend is null', () => {
+    renderFire(makeFire({ inversionQuintile: 2, inversionBlend: null }));
+    expect(screen.getByTestId('lottery-quintile-chip')).toHaveAttribute(
+      'title',
+      'Q2 ticker — no sample-size data',
+    );
+  });
+
+  it('counts missing sample sizes as 0 (outside data)', () => {
+    renderFire(
+      makeFire({
+        inversionQuintile: 3,
+        inversionBlend: 0.4,
+        inversionN21d: null,
+        inversionN90d: null,
+      }),
+    );
+    expect(screen.getByTestId('lottery-quintile-chip')).toHaveAttribute(
+      'title',
+      expect.stringContaining('n=0 (21d) / n=0 (90d)'),
+    );
+  });
+});
+
+describe('LotteryRow: tier badge with no score', () => {
+  it.each([
+    ['tier1', '🔥🔥🔥', 'Tier 1 (score ? ≥ 18)'],
+    ['tier2', '🔥🔥', 'Tier 2 (score ? = 12-17)'],
+    ['tier3', '🔥', 'Tier 3 (score ? < 12)'],
+  ] as const)('puts a ? where the %s score would be', (tier, label, text) => {
+    renderFire(makeFire({ scoreTier: tier, score: null }));
+    expect(screen.getByText(label).getAttribute('title')).toContain(text);
+  });
+});
+
+describe('LotteryRow: moneyness in the footer and the expanded strip', () => {
+  const PRICED_TAPE = [tapeBar({ bidVol: 50, totalVol: 50, avgPrice: 1.25 })];
+
+  it('words an out-of-the-money strike in the footer and in the strip', () => {
+    // Fixture: call, strike 200, spot 198.5 → 0.8% out of the money.
+    mockTapeSeries(PRICED_TAPE);
+    renderFire(makeFire());
+    expandRow();
+    expect(
+      screen.getByTestId('lottery-row-otm-pct-AAPL260508C00200000'),
+    ).toHaveAttribute(
+      'title',
+      'Strike was 0.8% out of the money at fire time.',
+    );
+    expect(screen.getByTitle('0.8% out of the money')).toHaveTextContent(
+      '%OTM 0.8%',
+    );
+  });
+
+  it('words an in-the-money strike amber in the footer and in the strip', () => {
+    mockTapeSeries(PRICED_TAPE);
+    renderFire(
+      makeFire({
+        strike: 195,
+        entry: { ...makeFire().entry, spotAtTrigger: 200, spotAtFirst: 200 },
+      }),
+    );
+    expandRow();
+    const footer = screen.getByTestId(
+      'lottery-row-otm-pct-AAPL260508C00200000',
+    );
+    expect(footer).toHaveAttribute(
+      'title',
+      'Strike was 2.5% in the money at fire time.',
+    );
+    expect(footer).toHaveTextContent('%OTM -2.5%');
+    expect(within(footer).getByText('-2.5%').className).toContain(
+      'text-amber-300',
+    );
+    const strip = screen.getByTitle('2.5% in the money');
+    expect(strip).toHaveTextContent('%OTM -2.5%');
+    expect(within(strip).getByText('-2.5%').className).toContain(
+      'text-amber-300',
+    );
+  });
+});
+
+describe('LotteryRow: contract tape strip', () => {
+  // Two priced bars: bid 1.3K, mid 300, ask 2.3K, 100 with no side, so the
+  // total is 4.0K. The average fill weights each price by its bar's volume:
+  // (1600 × 1.0 + 2400 × 2.0) / 4000 = $1.60. Premium = 4000 × 1.6 × 100.
+  const TWO_BARS = [
+    tapeBar({
+      bidVol: 1200,
+      askVol: 300,
+      midVol: 100,
+      totalVol: 1600,
+      avgPrice: 1.0,
+    }),
+    tapeBar({
+      bidVol: 100,
+      askVol: 2000,
+      midVol: 200,
+      noSideVol: 100,
+      totalVol: 2400,
+      avgPrice: 2.0,
+    }),
+  ];
+
+  it('shows each side, the average fill, the open interest, the premium and the total', () => {
+    mockTapeSeries(TWO_BARS);
+    renderFire(
+      makeFire({ entry: { ...makeFire().entry, openInterest: 1_500_000 } }),
+    );
+    expandRow();
+    expect(screen.getByText('Bid').parentElement).toHaveTextContent('Bid 1.3K');
+    expect(screen.getByText('Mid').parentElement).toHaveTextContent('Mid 300');
+    expect(screen.getByText('Ask').parentElement).toHaveTextContent('Ask 2.3K');
+    expect(
+      screen.getByTitle('Volume-weighted avg fill across the session'),
+    ).toHaveTextContent('Avg fill $1.60');
+    expect(
+      within(screen.getByTitle('Open interest at fire time')).getByText('1.5M'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTitle(
+        'Total premium traded today = totalVol × avgFill × 100',
+      ),
+    ).toHaveTextContent('Prem $640K');
+    expect(screen.getByText('total 4.0K')).toBeInTheDocument();
+  });
+
+  it('leaves out the average fill and the premium when no bar has a usable price', () => {
+    // One bar with no price, and one priced bar with no volume: neither counts.
+    mockTapeSeries([
+      tapeBar({ bidVol: 10, askVol: 5, totalVol: 15, avgPrice: null }),
+      tapeBar({ totalVol: 0, avgPrice: 1.2 }),
+    ]);
+    renderFire(makeFire());
+    expandRow();
+    expect(screen.getByText('Bid').parentElement).toHaveTextContent('Bid 10');
+    expect(screen.getByText('Ask').parentElement).toHaveTextContent('Ask 5');
+    expect(screen.getByText('total 15')).toBeInTheDocument();
+    expect(screen.queryByText('Avg fill')).not.toBeInTheDocument();
+    expect(screen.queryByText('Prem')).not.toBeInTheDocument();
+    // The open interest does not depend on the tape's prices.
+    expect(screen.getByText('OI')).toBeInTheDocument();
+  });
+
+  it.each([
+    ['an empty series', []],
+    ['bars with no volume', [tapeBar()]],
+  ])('shows no strip for %s', (_name, series) => {
+    mockTapeSeries(series);
+    renderFire(makeFire());
+    expandRow();
+    expect(screen.queryByText('Bid')).not.toBeInTheDocument();
+    expect(screen.queryByText('OI')).not.toBeInTheDocument();
+    expect(screen.getByTestId('contract-tape-chart')).toBeInTheDocument();
+  });
+});
+
+describe('LotteryRow: expanded panels while the hooks load, fail or have no data yet', () => {
+  const LOADED = { series: [] as never[] };
+  const flowBar = {
+    ts: '2026-05-08T14:30:00Z',
+    ncp: 100,
+    ncv: 50,
+    npp: 60,
+    npv: 30,
+    cumNcp: 100,
+    cumNcv: 50,
+    cumNpp: 60,
+    cumNpv: 30,
+  };
+
+  const netFlowState = (over: Record<string, unknown>) =>
+    mockUseNetFlowHistory.mockReturnValue({
+      data: LOADED,
+      loading: false,
+      error: null,
+      fetchedAt: null,
+      refresh: vi.fn(),
+      ...over,
+    });
+
+  it('shows the loading text for both panels when the hooks have no data yet', () => {
+    mockUseContractTape.mockReturnValue({
+      data: null,
+      loading: true,
+      error: null,
+      fetchedAt: null,
+      refresh: vi.fn(),
+    });
+    netFlowState({ data: null, loading: true });
+    renderFire(makeFire());
+    expandRow();
+    expect(screen.getByText(/Loading tape…/)).toBeInTheDocument();
+    expect(screen.getByText(/Loading net flow…/)).toBeInTheDocument();
+    expect(screen.queryByTestId('contract-tape-chart')).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId('ticker-netflow-chart'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('draws empty charts, without throwing, when the hooks answered with no data and no error', () => {
+    mockUseContractTape.mockReturnValue({
+      data: null,
+      loading: false,
+      error: null,
+      fetchedAt: null,
+      refresh: vi.fn(),
+    });
+    netFlowState({ data: null });
+    renderFire(makeFire());
+    expandRow();
+    expect(screen.getByTestId('contract-tape-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('ticker-netflow-chart')).toBeInTheDocument();
+  });
+
+  it('shows the net flow error and no net flow chart', () => {
+    netFlowState({ error: 'HTTP 500' });
+    renderFire(makeFire());
+    expandRow();
+    expect(screen.getByText(/net flow error: HTTP 500/)).toBeInTheDocument();
+    expect(
+      screen.queryByTestId('ticker-netflow-chart'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('keeps the net flow chart on screen while a refresh loads over existing data', () => {
+    netFlowState({ data: { series: [flowBar] }, loading: true });
+    renderFire(makeFire());
+    expandRow();
+    expect(screen.getByTestId('ticker-netflow-chart')).toBeInTheDocument();
+    expect(screen.queryByText(/Loading net flow…/)).not.toBeInTheDocument();
+  });
+});
+
+describe('LotteryRow: hover sync between the two charts', () => {
+  it('hands the time one chart reports to the other, and clears it on leave', () => {
+    renderFire(makeFire());
+    expandRow();
+    const tape = screen.getByTestId('contract-tape-chart');
+    const flow = screen.getByTestId('ticker-netflow-chart');
+    expect(tape).toHaveAttribute('data-sync-hover', '');
+    expect(flow).toHaveAttribute('data-sync-hover', '');
+
+    fireEvent.mouseEnter(tape);
+    expect(flow).toHaveAttribute('data-sync-hover', '1700000000');
+    expect(tape).toHaveAttribute('data-sync-hover', '1700000000');
+
+    fireEvent.mouseLeave(tape);
+    expect(flow).toHaveAttribute('data-sync-hover', '');
+
+    fireEvent.mouseEnter(flow);
+    expect(tape).toHaveAttribute('data-sync-hover', '1700000000');
+    fireEvent.mouseLeave(flow);
+    expect(tape).toHaveAttribute('data-sync-hover', '');
+  });
+});
+
+describe('LotteryRow: header time when the first fire time is missing', () => {
+  it('falls back to the latest fire time in the header and its title (outside data)', () => {
+    const triggerTimeCt = '2026-05-08T14:30:00Z';
+    renderFire(makeFire({ fireCount: 2, firstFireTimeCt: '', triggerTimeCt }));
+    const header = screen.getByText(`${ctTime(triggerTimeCt)} CT`);
+    expect(header).toHaveAttribute(
+      'title',
+      `First fire ${ctTime(triggerTimeCt)} CT · latest ${ctTime(triggerTimeCt)} CT`,
+    );
   });
 });
