@@ -87,7 +87,8 @@ export const flowMatchBadge = (
   );
   if (state === 'unknown' || state === 'flat') return null;
   const delta = liveFlowSnapshot.cumNcp - liveFlowSnapshot.cumNpp;
-  const deltaStr = `${delta >= 0 ? '+' : ''}$${(delta / 1_000_000).toFixed(1)}M`;
+  // The sign leads the dollar figure ("-$7.0M"), never trails it ("$-7.0M").
+  const deltaStr = `${delta >= 0 ? '+' : '-'}$${(Math.abs(delta) / 1_000_000).toFixed(1)}M`;
   if (state === 'match') {
     return {
       label: 'Flow Match',

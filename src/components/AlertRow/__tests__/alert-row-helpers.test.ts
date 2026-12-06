@@ -92,9 +92,7 @@ describe('flowMatchBadge', () => {
   const MATCH_CLS = 'border-emerald-500/60 bg-emerald-950/40 text-emerald-200';
   const MISMATCH_CLS = 'border-red-500/60 bg-red-950/40 text-red-200';
 
-  // The tooltip prints a negative delta as `$-7.0M` (the sign sits after the
-  // dollar sign). That is the format both rows have always shown; the move
-  // into this module keeps it, and these strings pin it.
+  // The sign leads the dollar figure: `+$7.0M` and `-$7.0M`, never `$-7.0M`.
   it.each([
     // [name, optionType, snapshot, expected]
     [
@@ -116,7 +114,7 @@ describe('flowMatchBadge', () => {
         label: 'Flow Mismatch',
         cls: MISMATCH_CLS,
         tooltip:
-          'Ticker cum NCP − NPP = $-7.0M. Opposite direction from this call alert — the dominant side of the tape is fighting the bet.',
+          'Ticker cum NCP − NPP = -$7.0M. Opposite direction from this call alert — the dominant side of the tape is fighting the bet.',
       },
     ],
     [
@@ -127,7 +125,7 @@ describe('flowMatchBadge', () => {
         label: 'Flow Match',
         cls: MATCH_CLS,
         tooltip:
-          'Ticker cum NCP − NPP = $-7.0M. Same direction as this put alert — the dominant side of the tape agrees with the bet.',
+          'Ticker cum NCP − NPP = -$7.0M. Same direction as this put alert — the dominant side of the tape agrees with the bet.',
       },
     ],
     [
