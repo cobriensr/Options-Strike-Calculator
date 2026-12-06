@@ -422,6 +422,59 @@ describe('SilentBoomSection controls: hide counter-flow with a flat fire-time fl
 });
 
 // ============================================================
+// Hide counter-flow: a snapshot missing one side
+// ============================================================
+
+describe('SilentBoomSection controls: hide counter-flow with only one side of the fire-time flow', () => {
+  // Treated as zero, the present side alone would make each of these a
+  // counter-flow row: a missing NCP reads as a negative delta (a call
+  // against it), a missing NPP as a positive one (a put against it).
+  // The section must treat the snapshot as missing instead.
+  it.each([
+    { side: 'C', ncp: null, npp: 5_000_000 },
+    { side: 'P', ncp: null, npp: 5_000_000 },
+    { side: 'C', ncp: 5_000_000, npp: null },
+    { side: 'P', ncp: 5_000_000, npp: null },
+  ] as const)(
+    'keeps a $side row with NCP $ncp and NPP $npp, and does not count it as hidden',
+    ({ side, ncp, npp }) => {
+      const oneSided = makeAlert({
+        id: 1,
+        optionChainId: 'ONE-SIDED',
+        optionType: side,
+        tickerCumNcpAtFire: ncp,
+        tickerCumNppAtFire: npp,
+      });
+      // The counter-flow row for this side: a call with NCP below NPP, a put
+      // with NCP above it.
+      const counter = makeAlert({
+        id: 2,
+        optionChainId: 'COUNTER',
+        optionType: side,
+        tickerCumNcpAtFire: side === 'C' ? 1_000_000 : 5_000_000,
+        tickerCumNppAtFire: side === 'C' ? 5_000_000 : 1_000_000,
+      });
+      mockUseSilentBoomFeed.mockReturnValue(
+        feedResult({ alerts: [oneSided, counter], total: 2 }),
+      );
+      renderSection();
+      const chip = screen.getByTestId('silent-boom-hide-counter-flow-chip');
+      fireEvent.click(chip);
+
+      expect(
+        screen.getByTestId('silent-boom-row-ONE-SIDED'),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByTestId('silent-boom-row-COUNTER'),
+      ).not.toBeInTheDocument();
+      // One hidden, not two: the one-sided row is not counted.
+      expect(chip).toHaveTextContent(/hide counter-flow\s*−1$/);
+      expect(screen.getByText('(1 counter-flow hidden)')).toBeInTheDocument();
+    },
+  );
+});
+
+// ============================================================
 // The grouping projection
 // ============================================================
 
