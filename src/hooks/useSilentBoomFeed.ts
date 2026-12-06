@@ -27,7 +27,6 @@ import type {
   OptionType,
   SilentBoomAskPctBand,
   SilentBoomBurstColor,
-  SilentBoomDteBucket,
   SilentBoomFeedResponse,
   SilentBoomSortMode,
   SilentBoomTod,
@@ -65,12 +64,6 @@ interface UseSilentBoomFeedArgs {
   minScore?: number | null;
   /** Time-of-day filter — null = all phases. */
   tod?: SilentBoomTod | null;
-  /**
-   * DTE bucket filter — null = all DTEs. Legacy; new callers should
-   * use `minDte` instead. Kept for back-compat with any cached query
-   * strings. Server honors `minDte` over this when both are set.
-   */
-  dte?: SilentBoomDteBucket | null;
   /** Numeric DTE floor — 0 = all DTEs, N = only alerts with dte >= N. */
   minDte?: number;
   /** Numeric premium floor in dollars (entry_price × spike_volume × 100). */
@@ -106,7 +99,6 @@ export function useSilentBoomFeed({
   minSpikeRatio = 0,
   minScore = null,
   tod = null,
-  dte = null,
   minDte = 0,
   minPremium = 0,
   hideLatePm = false,
@@ -130,7 +122,6 @@ export function useSilentBoomFeed({
   if (optionType) params.set('optionType', optionType);
   if (minScore != null) params.set('minScore', String(minScore));
   if (tod) params.set('tod', tod);
-  if (dte) params.set('dte', dte);
   if (minDte > 0) params.set('minDte', String(minDte));
   if (minPremium > 0) params.set('minPremium', String(minPremium));
   if (hideLatePm) params.set('hideLatePm', 'true');

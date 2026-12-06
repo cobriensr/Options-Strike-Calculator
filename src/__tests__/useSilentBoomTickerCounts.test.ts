@@ -67,7 +67,6 @@ describe('useSilentBoomTickerCounts', () => {
         minSpikeRatio: 10,
         minScore: 21,
         tod: 'AM_open',
-        dte: '1-3',
         burst: 'grey',
         askPctBand: '100',
       }),
@@ -79,7 +78,6 @@ describe('useSilentBoomTickerCounts', () => {
     expect(url).toContain('minSpikeRatio=10');
     expect(url).toContain('minScore=21');
     expect(url).toContain('tod=AM_open');
-    expect(url).toContain('dte=1-3');
     expect(url).toContain('burst=grey');
     expect(url).toContain('askPctBand=100');
   });

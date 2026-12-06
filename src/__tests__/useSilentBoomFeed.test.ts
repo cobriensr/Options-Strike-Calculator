@@ -314,20 +314,6 @@ describe('useSilentBoomFeed', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('appends dte when supplied', async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse(emptyFeed()));
-    renderHook(() =>
-      useSilentBoomFeed({
-        date: '2026-05-07',
-        marketOpen: false,
-        dte: '1-3',
-      }),
-    );
-    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
-    const url = fetchMock.mock.calls[0]![0] as string;
-    expect(url).toContain('dte=1-3');
-  });
-
   it('appends burst when supplied', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(emptyFeed()));
     renderHook(() =>
@@ -342,13 +328,12 @@ describe('useSilentBoomFeed', () => {
     expect(url).toContain('burst=grey');
   });
 
-  it('omits dte and burst when null', async () => {
+  it('omits burst when null and never sends dte', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(emptyFeed()));
     renderHook(() =>
       useSilentBoomFeed({
         date: '2026-05-07',
         marketOpen: false,
-        dte: null,
         burst: null,
       }),
     );

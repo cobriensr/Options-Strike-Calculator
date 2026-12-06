@@ -17,7 +17,6 @@ import type {
   OptionType,
   SilentBoomAskPctBand,
   SilentBoomBurstColor,
-  SilentBoomDteBucket,
   SilentBoomTod,
 } from '../components/SilentBoom/types.js';
 import { useFetchedData, type UseFetchedDataResult } from './useFetchedData.js';
@@ -39,7 +38,6 @@ interface UseSilentBoomTickerCountsArgs {
   minSpikeRatio?: number;
   minScore?: number | null;
   tod?: SilentBoomTod | null;
-  dte?: SilentBoomDteBucket | null;
   /** Numeric DTE floor — 0 = all, N = only dte >= N. */
   minDte?: number;
   /** Numeric premium floor in dollars. */
@@ -71,7 +69,6 @@ export function useSilentBoomTickerCounts({
   minSpikeRatio = 0,
   minScore = null,
   tod = null,
-  dte = null,
   minDte = 0,
   minPremium = 0,
   hideLatePm = false,
@@ -87,7 +84,6 @@ export function useSilentBoomTickerCounts({
   if (optionType) params.set('optionType', optionType);
   if (minScore != null) params.set('minScore', String(minScore));
   if (tod) params.set('tod', tod);
-  if (dte) params.set('dte', dte);
   if (minDte > 0) params.set('minDte', String(minDte));
   if (minPremium > 0) params.set('minPremium', String(minPremium));
   if (hideLatePm) params.set('hideLatePm', 'true');
