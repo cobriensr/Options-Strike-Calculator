@@ -19,7 +19,8 @@
  *
  * Action click flow: optimistic local state update → POST → on success
  * refetch the canonical list (so any cross-tab moves and timestamp
- * updates from the server land cleanly) → on error roll back.
+ * updates from the server land cleanly) → on error put the clicked row
+ * back at the status it had (no refetch, and no other row is touched).
  *
  * Pattern parity with PeriscopeChatHistory.tsx — same SectionBox,
  * same mode-tab tinting, same fmtRelative + fetch-error display.
@@ -103,7 +104,12 @@ type Action = 'promote' | 'archive' | 'unarchive';
 export default function LessonLibrary() {
   const [lessons, setLessons] = useState<PeriscopeLessonRow[]>([]);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // The list fetch's failure, cleared when the next list fetch starts.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // A failed promote, archive or restore. Kept apart from `loadError` so a
+  // refetch (started by another action's success) doesn't wipe it; cleared
+  // when the next action starts.
+  const [actionError, setActionError] = useState<string | null>(null);
   const [tab, setTab] = useState<StatusTab>('proposed');
   // Refetch tick — bumped after a successful action so we pick up the
   // canonical server-side ordering + timestamps. Optimistic local
@@ -118,7 +124,7 @@ export default function LessonLibrary() {
   useEffect(() => {
     const ac = new AbortController();
     setLoading(true);
-    setError(null);
+    setLoadError(null);
     (async () => {
       try {
         const url =
@@ -137,7 +143,9 @@ export default function LessonLibrary() {
         setLessons(data.lessons);
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : 'Failed to load lessons');
+        setLoadError(
+          err instanceof Error ? err.message : 'Failed to load lessons',
+        );
       } finally {
         if (!ac.signal.aborted) setLoading(false);
       }
@@ -154,11 +162,11 @@ export default function LessonLibrary() {
 
   const handleAction = useCallback(
     async (lesson: PeriscopeLessonRow, action: Action) => {
+      setActionError(null);
       setPending((p) => ({ ...p, [lesson.id]: action }));
       // Optimistic local update — flip the row's status immediately so
       // the row moves to the right tab without waiting for the network.
-      // Rolled back below on error.
-      const previous = lessons;
+      // Reverted below on error.
       const optimisticStatus: PeriscopeLessonRow['status'] =
         action === 'promote'
           ? 'active'
@@ -186,9 +194,15 @@ export default function LessonLibrary() {
         // Trigger a refetch so the canonical timestamps + status land.
         setRefreshTick((t) => t + 1);
       } catch (err) {
-        // Roll back the optimistic update + surface the error.
-        setLessons(previous);
-        setError(err instanceof Error ? err.message : 'Action failed');
+        // Put back only this row, at the status it had when it was clicked.
+        // A snapshot of the whole list would also rewind any other action
+        // that was confirmed in the meantime.
+        setLessons((prev) =>
+          prev.map((l) =>
+            l.id === lesson.id ? { ...l, status: lesson.status } : l,
+          ),
+        );
+        setActionError(err instanceof Error ? err.message : 'Action failed');
       } finally {
         setPending((p) => {
           const next = { ...p };
@@ -197,7 +211,7 @@ export default function LessonLibrary() {
         });
       }
     },
-    [lessons],
+    [],
   );
 
   // Per-status counts power the tab badges so the user can see at a
@@ -245,12 +259,13 @@ export default function LessonLibrary() {
           })}
         </div>
 
-        {error && (
+        {(loadError || actionError) && (
           <div
             role="alert"
             className="rounded-md border border-red-700/60 bg-red-950/30 p-2 text-xs text-red-300"
           >
-            {error}
+            {loadError && <p>{loadError}</p>}
+            {actionError && <p>{actionError}</p>}
           </div>
         )}
 
@@ -258,7 +273,8 @@ export default function LessonLibrary() {
           <p className="text-muted text-xs">Loading…</p>
         )}
 
-        {!loading && filtered.length === 0 && (
+        {/* A failed load says nothing about the table, so no empty state. */}
+        {!loading && !loadError && filtered.length === 0 && (
           <p className="text-muted text-xs">{EMPTY_STATE_COPY[tab]}</p>
         )}
 
