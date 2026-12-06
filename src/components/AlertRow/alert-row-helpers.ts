@@ -75,24 +75,31 @@ export const formatVol = (n: number): string => {
   return n.toFixed(0);
 };
 
+/**
+ * True when `formatPct` prints the figure as 0.0%: exactly 0, and anything that
+ * rounds to it (0.04 and -0.04 do; 0.05 rounds to 0.1 and does not). The sign
+ * and the colour both read it, so both follow the printed figure.
+ */
+const printsAsFlat = (n: number): boolean => Number(n.toFixed(1)) === 0;
+
 /** Signed one-decimal percent, an em dash for a missing figure. */
 export const formatPct = (n: number | null): string => {
   if (n == null) return '—';
-  // A genuinely flat 0.0% gets no leading '+' so it doesn't read as a
-  // small win — it's neutral, mirrored by the neutral color in pctClass.
-  const sign = n > 0 ? '+' : '';
-  return `${sign}${n.toFixed(1)}%`;
+  // A figure that prints as 0.0% is flat, not a small win or a small loss: it
+  // gets neither '+' nor '-', mirrored by the neutral color in pctClass.
+  if (printsAsFlat(n)) return '0.0%';
+  return `${n > 0 ? '+' : ''}${n.toFixed(1)}%`;
 };
 
 /** Text color for a realized or peak percent, matching `formatPct`. */
 export const pctClass = (n: number | null): string => {
   if (n == null) return 'text-neutral-500';
   if (n >= 50) return 'text-green-300';
-  // A genuinely flat 0.0% is neutral, not a (small) win — only strictly
-  // positive realized/peak % paints green so a flat outcome can't be
-  // mistaken for a winner.
+  // A figure that prints as 0.0% is neutral, not a (small) win or loss: only a
+  // figure that prints above zero paints green, so a flat outcome can't be
+  // mistaken for a winner and a rounded-away one can't for a loser.
+  if (printsAsFlat(n)) return 'text-neutral-300';
   if (n > 0) return 'text-green-400';
-  if (n === 0) return 'text-neutral-300';
   if (n >= -25) return 'text-amber-300';
   return 'text-red-300';
 };

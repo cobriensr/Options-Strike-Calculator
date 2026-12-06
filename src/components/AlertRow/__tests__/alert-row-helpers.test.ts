@@ -85,6 +85,15 @@ describe('formatPct', () => {
     [-0.5, '-0.5%'],
     [-12.34, '-12.3%'],
     [-100, '-100.0%'],
+    // The printed figure decides the sign: whatever rounds to 0.0 prints bare,
+    // with no '+' (not a win) and no '-' (not a loss). 0.05 rounds up to 0.1,
+    // so it is the first figure on either side that carries a sign.
+    [0.04, '0.0%'],
+    [-0.04, '0.0%'],
+    [0.05, '+0.1%'],
+    [-0.05, '-0.1%'],
+    [0.06, '+0.1%'],
+    [-0.06, '-0.1%'],
   ])('formats %s as %s', (n, expected) => {
     expect(formatPct(n)).toBe(expected);
   });
@@ -111,6 +120,15 @@ describe('pctClass', () => {
     [-25, SMALL_LOSS],
     [-25.1, BIG_LOSS],
     [-40, BIG_LOSS],
+    // The colour follows the printed figure, as the sign does in formatPct: a
+    // value that prints "0.0%" is neutral on both sides, and the first value
+    // that prints a sign takes its colour.
+    [0.04, FLAT],
+    [-0.04, FLAT],
+    [0.05, WIN],
+    [-0.05, SMALL_LOSS],
+    [0.06, WIN],
+    [-0.06, SMALL_LOSS],
   ])('paints %s as %s', (n, expected) => {
     expect(pctClass(n)).toBe(expected);
   });
