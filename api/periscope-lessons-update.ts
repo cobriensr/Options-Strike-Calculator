@@ -90,9 +90,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     // Look up current status BEFORE the UPDATE so we can enforce the
     // state-machine guards with a clear 422 instead of letting an
-    // illegal transition silently no-op (the WHERE-clause guard form
-    // would return zero affected rows + a 404, which is misleading
-    // when the row is actually present but in the wrong state).
+    // illegal transition silently no-op (a bare WHERE-clause guard
+    // would return zero affected rows, which is misleading when the
+    // row is actually present but in the wrong state). The UPDATEs
+    // below still carry the status read here, as a compare-and-set,
+    // to close the race between this SELECT and the write.
     const existing = await withDbRetry(
       () => sql`
       SELECT id, status FROM periscope_lessons WHERE id = ${id} LIMIT 1
@@ -124,15 +126,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
     }
 
-    // Three SQL shapes — one per action. Each uses RETURNING * so the
-    // caller gets the post-update row in a single round-trip.
+    // Three SQL shapes — one per action. Each uses RETURNING so the
+    // caller gets the post-update row in a single round-trip. Each is a
+    // compare-and-set on the status the SELECT read (`AND status =
+    // ${currentStatus}`): the SELECT above is only a snapshot, so without
+    // the predicate a promote racing an archive could promote the row the
+    // archive had just archived. Postgres re-checks the predicate against
+    // the committed row at UPDATE time, so exactly one of two racing
+    // actions matches.
     let rows: Record<string, unknown>[];
     if (action === 'promote') {
       rows = await withDbRetry(
         () => sql`
         UPDATE periscope_lessons
         SET status = 'active', promoted_at = NOW()
-        WHERE id = ${id}
+        WHERE id = ${id} AND status = ${currentStatus}
         RETURNING id, lesson_text, source_ids, status, citation_count,
                   created_at, promoted_at, archived_at
       `,
@@ -144,7 +152,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         () => sql`
         UPDATE periscope_lessons
         SET status = 'archived', archived_at = NOW()
-        WHERE id = ${id}
+        WHERE id = ${id} AND status = ${currentStatus}
         RETURNING id, lesson_text, source_ids, status, citation_count,
                   created_at, promoted_at, archived_at
       `,
@@ -158,7 +166,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         () => sql`
         UPDATE periscope_lessons
         SET status = 'proposed', promoted_at = NULL, archived_at = NULL
-        WHERE id = ${id}
+        WHERE id = ${id} AND status = ${currentStatus}
         RETURNING id, lesson_text, source_ids, status, citation_count,
                   created_at, promoted_at, archived_at
       `,
@@ -169,10 +177,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const row = rows[0];
     if (row == null) {
-      // Conflict edge: row vanished between the SELECT and the UPDATE
-      // (parallel session). Treat as 404 — the client should refetch.
-      done({ status: 404 });
-      return res.status(404).json({ error: 'Lesson not found' });
+      // Compare-and-set lost: between the SELECT and the UPDATE a parallel
+      // session moved the row to another status, or deleted it. Both
+      // answer 409 (no extra query to tell them apart); the client
+      // reverts its optimistic change.
+      done({ status: 409 });
+      return res.status(409).json({
+        error:
+          'This lesson changed while you were working on it. Reload the list and try again.',
+      });
     }
 
     done({ status: 200 });

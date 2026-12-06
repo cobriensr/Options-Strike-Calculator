@@ -261,13 +261,15 @@ function normalizeOcc(symbol: string): string {
  * Returns a Map keyed by the normalized OCC symbol so callers can look
  * up each tracked contract regardless of whether the DB row was
  * space-padded.
+ *
+ * `occSymbols` is never empty: the only caller builds each ticker's list
+ * from a bucket that exists only once it holds a contract.
  */
 async function fetchOptionContractsForTicker(
   apiKey: string,
   ticker: string,
   occSymbols: readonly string[],
 ): Promise<Map<string, UwOptionContract>> {
-  if (occSymbols.length === 0) return new Map();
   // option_symbol[] is a PHP/Rails-style array param. URL-encode the
   // brackets so they survive both the wrapper's URL parser and any
   // intermediate proxies.
@@ -389,26 +391,19 @@ async function insertTicksBatched(
 
 // ── Alert evaluation ──────────────────────────────────────────────
 
-function evalSpotOp(
-  underlying: number,
-  op: SpotAlertSpec['op'],
-  level: number,
-): boolean {
-  switch (op) {
-    case '>=':
-      return underlying >= level;
-    case '<=':
-      return underlying <= level;
-    case '>':
-      return underlying > level;
-    case '<':
-      return underlying < level;
-    case '=':
-      return underlying === level;
-    default:
-      return false;
-  }
-}
+// One comparison per operator. Typed as a Record over the operator union so
+// the compiler rejects a missing key, and a lookup has no unreachable
+// default arm (normalizeSpotAlerts admits only these five operators).
+const SPOT_OPS: Record<
+  SpotAlertSpec['op'],
+  (underlying: number, level: number) => boolean
+> = {
+  '>=': (underlying, level) => underlying >= level,
+  '<=': (underlying, level) => underlying <= level,
+  '>': (underlying, level) => underlying > level,
+  '<': (underlying, level) => underlying < level,
+  '=': (underlying, level) => underlying === level,
+};
 
 /**
  * Build the full set of alert candidates for one (contract, tick) pair.
@@ -460,7 +455,7 @@ export function evaluateAlerts(
   // is satisfied. Independent of the option's last price.
   if (underlying != null) {
     for (const spec of contract.spotAlerts) {
-      if (evalSpotOp(underlying, spec.op, spec.level)) {
+      if (SPOT_OPS[spec.op](underlying, spec.level)) {
         out.push({
           contract_id: contract.id,
           alert_type: 'spot_level',

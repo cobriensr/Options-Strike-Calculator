@@ -105,7 +105,10 @@ import updateHandler from '../periscope-chat-update.js';
 import {
   guardOwnerEndpoint,
   guardOwnerOrGuestEndpoint,
+  rejectIfRateLimited,
 } from '../_lib/api-helpers.js';
+import { Sentry, metrics } from '../_lib/sentry.js';
+import logger from '../_lib/logger.js';
 // The migrated detail handler runs its owner-or-guest guard through
 // withDbReader, which imports guardOwnerOrGuestEndpoint from guest-auth.js.
 // (list + image are not migrated and still use the api-helpers.js export.)
@@ -714,5 +717,76 @@ describe('PATCH/POST /api/periscope-chat-update', () => {
     const res = mockResponse();
     await updateHandler(req, res);
     expect(res._status).toBe(400);
+  });
+
+  it('returns 400 when clear and a set value conflict on calibration_quality', async () => {
+    const req = mockRequest({
+      method: 'PATCH',
+      query: { id: '42' },
+      body: { calibration_quality: 3, clear: ['calibration_quality'] },
+    });
+    const res = mockResponse();
+    await updateHandler(req, res);
+    expect(res._status).toBe(400);
+    expect((res._json as { error: string }).error).toMatch(
+      /both set and clear calibration_quality/i,
+    );
+    expect(mockSql).not.toHaveBeenCalled();
+  });
+
+  it('answers 429 and runs no query when rate limited', async () => {
+    // mockImplementationOnce, not mockImplementation: the file's
+    // beforeEach does not reset this mock, so a persistent 429 would leak
+    // into every later test.
+    vi.mocked(rejectIfRateLimited).mockImplementationOnce(async (_req, res) => {
+      res.status(429).json({ error: 'Rate limited' });
+      return true;
+    });
+    const req = mockRequest({
+      method: 'PATCH',
+      query: { id: '42' },
+      body: { calibration_quality: 5 },
+    });
+    const res = mockResponse();
+    await updateHandler(req, res);
+
+    expect(res._status).toBe(429);
+    expect(res._json).toEqual({ error: 'Rate limited' });
+    expect(rejectIfRateLimited).toHaveBeenCalledWith(
+      req,
+      res,
+      'periscope-chat-update',
+      60,
+    );
+    const done = vi.mocked(metrics.request).mock.results.at(-1)!
+      .value as ReturnType<typeof vi.fn>;
+    expect(done).toHaveBeenCalledWith({ status: 429 });
+    expect(mockSql).not.toHaveBeenCalled();
+  });
+
+  it('answers 500 and surfaces the error when the UPDATE rejects', async () => {
+    vi.mocked(Sentry.captureException).mockClear();
+    vi.mocked(logger.error).mockClear();
+    const dbErr = new Error('db down');
+    mockSql.mockRejectedValueOnce(dbErr);
+    const req = mockRequest({
+      method: 'PATCH',
+      query: { id: '42' },
+      body: { calibration_quality: 5 },
+    });
+    const res = mockResponse();
+    await updateHandler(req, res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal error' });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(dbErr);
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ err: dbErr, id: 42 }),
+      'periscope-chat-update endpoint error',
+    );
+    const done = vi.mocked(metrics.request).mock.results.at(-1)!
+      .value as ReturnType<typeof vi.fn>;
+    expect(done).toHaveBeenCalledWith({ status: 500, error: 'unhandled' });
   });
 });

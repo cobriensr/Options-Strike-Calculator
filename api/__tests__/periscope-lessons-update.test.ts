@@ -50,11 +50,35 @@ vi.mock('../_lib/logger.js', () => ({
 }));
 
 import updateHandler from '../periscope-lessons-update.js';
-import { guardOwnerEndpoint } from '../_lib/api-helpers.js';
+import {
+  guardOwnerEndpoint,
+  rejectIfRateLimited,
+} from '../_lib/api-helpers.js';
+import { Sentry, metrics } from '../_lib/sentry.js';
+import logger from '../_lib/logger.js';
+
+/** The `done` callback handed out by the latest `metrics.request(...)` call. */
+function lastDone(): ReturnType<typeof vi.fn> {
+  return vi.mocked(metrics.request).mock.results.at(-1)!.value as ReturnType<
+    typeof vi.fn
+  >;
+}
+
+/** Values bound to the tagged-template call `n` (call 0 is the SELECT). */
+function boundValues(n: number): unknown[] {
+  return mockSql.mock.calls[n]!.slice(1);
+}
+
+/** SQL text of the tagged-template call `n`, placeholders left out. */
+function sqlText(n: number): string {
+  return (mockSql.mock.calls[n]![0] as string[]).join('');
+}
 
 beforeEach(() => {
   mockSql.mockReset();
   vi.mocked(guardOwnerEndpoint).mockResolvedValue(false);
+  vi.mocked(Sentry.captureException).mockClear();
+  vi.mocked(logger.error).mockClear();
 });
 
 describe('POST /api/periscope-lessons-update', () => {
@@ -272,5 +296,203 @@ describe('POST /api/periscope-lessons-update', () => {
       /not currently archived/i,
     );
     expect(mockSql).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers 429 and runs no query when rate limited', async () => {
+    vi.mocked(rejectIfRateLimited).mockImplementationOnce(async (_req, res) => {
+      res.status(429).json({ error: 'Rate limited' });
+      return true;
+    });
+    const req = mockRequest({
+      method: 'POST',
+      body: { id: 7, action: 'promote' },
+    });
+    const res = mockResponse();
+    await updateHandler(req, res);
+
+    expect(res._status).toBe(429);
+    expect(res._json).toEqual({ error: 'Rate limited' });
+    expect(rejectIfRateLimited).toHaveBeenCalledWith(
+      req,
+      res,
+      'periscope-lessons-update',
+      60,
+    );
+    expect(lastDone()).toHaveBeenCalledWith({ status: 429 });
+    expect(mockSql).not.toHaveBeenCalled();
+  });
+
+  describe('row mapping (production shapes)', () => {
+    it('maps BIGINT[] string ids and Date timestamps', async () => {
+      mockSql
+        .mockResolvedValueOnce([{ id: '7', status: 'proposed' }])
+        .mockResolvedValueOnce([
+          {
+            id: '7',
+            lesson_text: 'demo',
+            source_ids: ['1', '2'],
+            status: 'active',
+            citation_count: '3',
+            created_at: new Date('2026-05-01T00:00:00.000Z'),
+            promoted_at: new Date('2026-05-05T12:00:00.000Z'),
+            archived_at: null,
+          },
+        ]);
+      const res = mockResponse();
+      await updateHandler(
+        mockRequest({ method: 'POST', body: { id: 7, action: 'promote' } }),
+        res,
+      );
+
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({
+        ok: true,
+        lesson: {
+          id: 7,
+          lesson_text: 'demo',
+          source_ids: [1, 2],
+          status: 'active',
+          citation_count: 3,
+          created_at: '2026-05-01T00:00:00.000Z',
+          promoted_at: '2026-05-05T12:00:00.000Z',
+          archived_at: null,
+        },
+      });
+    });
+
+    it('defaults a null lesson_text to "" and null source_ids to []', async () => {
+      mockSql
+        .mockResolvedValueOnce([{ id: '7', status: 'proposed' }])
+        .mockResolvedValueOnce([
+          {
+            id: '7',
+            lesson_text: null,
+            source_ids: null,
+            status: 'active',
+            citation_count: '0',
+            created_at: '2026-05-01T00:00:00Z',
+            promoted_at: '2026-05-05T12:00:00Z',
+            archived_at: null,
+          },
+        ]);
+      const res = mockResponse();
+      await updateHandler(
+        mockRequest({ method: 'POST', body: { id: 7, action: 'promote' } }),
+        res,
+      );
+
+      expect(res._status).toBe(200);
+      const body = res._json as {
+        lesson: { lesson_text: string; source_ids: number[] };
+      };
+      expect(body.lesson.lesson_text).toBe('');
+      expect(body.lesson.source_ids).toEqual([]);
+    });
+  });
+
+  // B14: the pre-SELECT alone is not a guard. Each UPDATE is a
+  // compare-and-set on the status the SELECT read, so a promote racing an
+  // archive cannot promote an archived row.
+  const TRANSITIONS: Array<{
+    action: 'promote' | 'archive' | 'unarchive';
+    from: 'proposed' | 'active' | 'archived';
+    to: 'proposed' | 'active' | 'archived';
+  }> = [
+    { action: 'promote', from: 'proposed', to: 'active' },
+    { action: 'promote', from: 'active', to: 'active' },
+    { action: 'archive', from: 'proposed', to: 'archived' },
+    { action: 'archive', from: 'active', to: 'archived' },
+    { action: 'unarchive', from: 'archived', to: 'proposed' },
+  ];
+
+  describe('compare-and-set on the status the SELECT read', () => {
+    it.each(TRANSITIONS)(
+      '$action from $from binds that status into the UPDATE and returns the row',
+      async ({ action, from, to }) => {
+        mockSql
+          .mockResolvedValueOnce([{ id: '7', status: from }])
+          .mockResolvedValueOnce([
+            {
+              id: '7',
+              lesson_text: 'demo',
+              source_ids: [1],
+              status: to,
+              citation_count: '1',
+              created_at: '2026-05-01T00:00:00Z',
+              promoted_at: null,
+              archived_at: null,
+            },
+          ]);
+        const res = mockResponse();
+        await updateHandler(
+          mockRequest({ method: 'POST', body: { id: 7, action } }),
+          res,
+        );
+
+        expect(res._status).toBe(200);
+        expect(mockSql).toHaveBeenCalledTimes(2);
+        expect(sqlText(1)).toMatch(/WHERE id =\s*AND status =/);
+        expect(boundValues(1)).toEqual([7, from]);
+      },
+    );
+
+    it.each(TRANSITIONS)(
+      '$action from $from answers 409 when the UPDATE finds the status moved or the row gone',
+      async ({ action, from }) => {
+        mockSql
+          .mockResolvedValueOnce([{ id: '7', status: from }])
+          .mockResolvedValueOnce([]); // empty RETURNING: status changed or row deleted
+        const res = mockResponse();
+        await updateHandler(
+          mockRequest({ method: 'POST', body: { id: 7, action } }),
+          res,
+        );
+
+        expect(res._status).toBe(409);
+        const body = res._json as { error: string; lesson?: unknown };
+        expect(body.error).toMatch(/changed/i);
+        expect(body).not.toHaveProperty('lesson');
+        expect(mockSql).toHaveBeenCalledTimes(2);
+        expect(boundValues(1)).toEqual([7, from]);
+        expect(lastDone()).toHaveBeenCalledWith({ status: 409 });
+        expect(Sentry.captureException).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  describe('database failure', () => {
+    it.each([
+      { failing: 'SELECT', queued: [] as unknown[] },
+      {
+        failing: 'UPDATE',
+        queued: [[{ id: '7', status: 'proposed' }]] as unknown[],
+      },
+    ])(
+      'answers 500 and surfaces the error when the $failing rejects',
+      async ({ queued }) => {
+        const dbErr = new Error('db down');
+        for (const result of queued) mockSql.mockResolvedValueOnce(result);
+        mockSql.mockRejectedValueOnce(dbErr);
+        const res = mockResponse();
+        await updateHandler(
+          mockRequest({ method: 'POST', body: { id: 7, action: 'promote' } }),
+          res,
+        );
+
+        expect(res._status).toBe(500);
+        expect(res._json).toEqual({ error: 'Internal error' });
+        expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureException).toHaveBeenCalledWith(dbErr);
+        expect(logger.error).toHaveBeenCalledWith(
+          expect.objectContaining({ err: dbErr, id: 7, action: 'promote' }),
+          'periscope-lessons-update endpoint error',
+        );
+        expect(lastDone()).toHaveBeenCalledWith({
+          status: 500,
+          error: 'unhandled',
+        });
+        expect(mockSql).toHaveBeenCalledTimes(queued.length + 1);
+      },
+    );
   });
 });
