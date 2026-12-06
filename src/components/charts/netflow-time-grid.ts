@@ -133,9 +133,7 @@ export interface SessionGrid {
  * NaN contract: input points with a non-finite `time` (a malformed source
  * `ts` the caller tagged as NaN) are dropped BEFORE bucketing and counted
  * in `dropped`. The grid is built from valid points only, so one poisoned
- * tick can never empty the grid. If the grid computation degenerates
- * anyway, the fallback is the plain deduped ascending valid points — never
- * `[]` while valid points exist.
+ * tick can never empty the grid.
  *
  * Range clamp: finite times outside [open − 24h, close + 24h] are dropped
  * and counted the same way — 24h is generous for any legitimate tz/clock
@@ -185,6 +183,9 @@ export function sessionMinuteGrid(
   const gridStart = Math.min(openSec, ...minutes);
   const gridEnd = Math.max(closeSec, ...minutes);
 
+  // `minutes` is non-empty (inRange is) and every key lies in
+  // [gridStart, gridEnd], so gridStart <= gridEnd and the loop emits at least
+  // one slot: surviving points never grid to empty.
   const out: FlowPoint[] = [];
   for (let t = gridStart; t <= gridEnd; t += SESSION_STEP_SEC) {
     const v = byMinute.get(t);
@@ -194,10 +195,6 @@ export function sessionMinuteGrid(
         : { time: t as UTCTimestamp, value: v },
     );
   }
-  // Defensive backstop: a non-empty valid input must never grid to empty.
-  // All inputs above are finite so this shouldn't trigger, but if the
-  // computation ever degenerates, plain deduped points beat a wiped chart.
-  if (out.length === 0) return { points: dedupAscending(inRange), dropped };
   return { points: out, dropped };
 }
 
