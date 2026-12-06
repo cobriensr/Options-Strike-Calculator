@@ -46,15 +46,31 @@ vi.mock('../hooks/useTickerCandles', () => ({
 // renders without dragging in lightweight-charts or SVG layout. Use
 // data-testid markers so the expanded panel is detectable. The real charts
 // name themselves with `role="img"`; the stubs do the same, so the
-// screen-reader guard below doesn't trip on a stub.
+// screen-reader guard below doesn't trip on a stub. `data-series-length` shows
+// how many bars the row handed the chart, so a test can tell an empty series
+// from a missing one.
+interface ChartStubProps {
+  ariaLabel: string;
+  series: readonly unknown[];
+}
 vi.mock('../components/charts/ContractTapeChart', () => ({
-  ContractTapeChart: ({ ariaLabel }: { ariaLabel: string }) => (
-    <div data-testid="contract-tape-chart" role="img" aria-label={ariaLabel} />
+  ContractTapeChart: ({ ariaLabel, series }: ChartStubProps) => (
+    <div
+      data-testid="contract-tape-chart"
+      role="img"
+      aria-label={ariaLabel}
+      data-series-length={series.length}
+    />
   ),
 }));
 vi.mock('../components/charts/TickerNetFlowChart', () => ({
-  TickerNetFlowChart: ({ ariaLabel }: { ariaLabel: string }) => (
-    <div data-testid="ticker-netflow-chart" role="img" aria-label={ariaLabel} />
+  TickerNetFlowChart: ({ ariaLabel, series }: ChartStubProps) => (
+    <div
+      data-testid="ticker-netflow-chart"
+      role="img"
+      aria-label={ariaLabel}
+      data-series-length={series.length}
+    />
   ),
 }));
 
@@ -760,8 +776,15 @@ describe('SilentBoomRow: expand / collapse', () => {
     const toggle = screen.getByRole('button', { name: /▸ expand/ });
     fireEvent.click(toggle);
 
-    expect(screen.getByTestId('contract-tape-chart')).toBeInTheDocument();
-    expect(screen.getByTestId('ticker-netflow-chart')).toBeInTheDocument();
+    // Each chart is handed the one bar its hook returned.
+    expect(screen.getByTestId('contract-tape-chart')).toHaveAttribute(
+      'data-series-length',
+      '1',
+    );
+    expect(screen.getByTestId('ticker-netflow-chart')).toHaveAttribute(
+      'data-series-length',
+      '1',
+    );
     expect(screen.getByRole('button', { name: /▾ collapse/ })).toHaveAttribute(
       'aria-expanded',
       'true',
@@ -850,10 +873,19 @@ describe('SilentBoomRow: contract tape strip', () => {
     ]);
     renderRow(makeAlert());
     expand();
-    expect(screen.getByText('Bid').parentElement).toHaveTextContent('Bid 1.3K');
-    expect(screen.getByText('Mid').parentElement).toHaveTextContent('Mid 300');
-    expect(screen.getByText('Ask').parentElement).toHaveTextContent('Ask 2.3K');
-    expect(screen.getByText('Avg fill')).toHaveTextContent('Avg fill $1.60');
+    // Anchored, so "Bid 1.3K" is not satisfied by "Bid 1.3K0" or "Bid 11.3K".
+    expect(screen.getByText('Bid').parentElement).toHaveTextContent(
+      /^Bid 1\.3K$/,
+    );
+    expect(screen.getByText('Mid').parentElement).toHaveTextContent(
+      /^Mid 300$/,
+    );
+    expect(screen.getByText('Ask').parentElement).toHaveTextContent(
+      /^Ask 2\.3K$/,
+    );
+    expect(screen.getByText('Avg fill')).toHaveTextContent(
+      /^Avg fill \$1\.60$/,
+    );
     expect(screen.getByText('total 4.0K')).toBeInTheDocument();
   });
 
@@ -865,8 +897,8 @@ describe('SilentBoomRow: contract tape strip', () => {
     ]);
     renderRow(makeAlert());
     expand();
-    expect(screen.getByText('Bid').parentElement).toHaveTextContent('Bid 10');
-    expect(screen.getByText('Ask').parentElement).toHaveTextContent('Ask 5');
+    expect(screen.getByText('Bid').parentElement).toHaveTextContent(/^Bid 10$/);
+    expect(screen.getByText('Ask').parentElement).toHaveTextContent(/^Ask 5$/);
     expect(screen.getByText('total 15')).toBeInTheDocument();
     expect(screen.queryByText('Avg fill')).not.toBeInTheDocument();
   });
@@ -1270,6 +1302,18 @@ describe('SilentBoomRow: flat 0.0% realized is neutral, not green', () => {
     expect(primary.className).not.toMatch(/text-green/);
   });
 
+  it.each([0.04, -0.04])(
+    'prints %s, which rounds to flat, as a bare neutral "0.0%"',
+    (value) => {
+      // The printed figure decides the sign and the color, so a figure that
+      // rounds to 0.0 is neither a small win nor a small loss.
+      renderRow(zeroEodAlert({ realized60mPct: value }));
+      const primary = screen.getByText('0.0%');
+      expect(primary.className).toMatch(/text-neutral-300/);
+      expect(primary.className).not.toMatch(/text-(green|amber|red)/);
+    },
+  );
+
   it('still paints a genuine small win (>0) green', () => {
     renderRow(
       makeAlert({
@@ -1495,11 +1539,13 @@ describe('SilentBoomRow: trigger-print leg badge', () => {
 // ============================================================
 // MEMO COMPARATOR — fields that fill in after the row first renders (B10)
 //
-// The Take-It score, the SHAP flags, the round-trip deduct and the at-fire
-// ticker flow are written by later jobs and arrive on a later 30 s poll. The
-// comparator used to ignore them, so a quiet row kept its first render. Each
-// test changes exactly one of them; a re-render shows up as another
-// useContractTape call (the hook runs on every render).
+// The SHAP flags (takeit-fill-shap), the round-trip deduct (evaluate-round-
+// trip) and the at-fire ticker flow (fire-flow-repair) are written by later
+// jobs and arrive on a later 30 s poll; the Take-It score is written by the
+// detect INSERT, and the row prints it. The comparator used to ignore all of
+// them, so a quiet row kept its first render. Each test changes exactly one of
+// them; a re-render shows up as another useContractTape call (the hook runs on
+// every render).
 // ============================================================
 
 describe('SilentBoomRow: memo comparator, late-filled fields', () => {
@@ -1527,7 +1573,7 @@ describe('SilentBoomRow: memo comparator, late-filled fields', () => {
     };
   };
 
-  it('re-renders when the Take-It score lands', () => {
+  it('re-renders when the Take-It score goes from null to a value', () => {
     const { rendersBefore, rendersAfter } = mountThenUpdate(
       makeAlert({ takeitProb: null }),
       makeAlert({ takeitProb: 0.72 }),
@@ -1972,9 +2018,6 @@ describe('SilentBoomRow: expiry chip', () => {
 });
 
 describe('SilentBoomRow: moneyness figure', () => {
-  const otmText = () =>
-    screen.getByTestId(/^silent-boom-row-otm-pct-/).querySelector('.font-mono');
-
   it.each([
     ['call', 'C', 195, 'Strike was 2.5% in the money at fire time.'],
     ['put', 'P', 205, 'Strike was 2.5% in the money at fire time.'],
@@ -1984,21 +2027,26 @@ describe('SilentBoomRow: moneyness figure', () => {
       renderRow(makeAlert({ optionType, strike, underlyingPriceAtSpike: 200 }));
       const chip = screen.getByTestId(/^silent-boom-row-otm-pct-/);
       expect(chip).toHaveAttribute('title', title);
-      expect(otmText()).toHaveTextContent('-2.5%');
-      expect(otmText()?.className).toContain('text-amber-300');
+      // Exact own-text match: "2.5%" would not find "-2.5%".
+      expect(within(chip).getByText('-2.5%').className).toContain(
+        'text-amber-300',
+      );
     },
   );
 
-  it('an out-of-the-money call reads +2.5% in neutral', () => {
+  it('an out-of-the-money call reads 2.5% in neutral', () => {
     renderRow(
       makeAlert({ optionType: 'C', strike: 205, underlyingPriceAtSpike: 200 }),
     );
-    expect(screen.getByTestId(/^silent-boom-row-otm-pct-/)).toHaveAttribute(
+    const chip = screen.getByTestId(/^silent-boom-row-otm-pct-/);
+    expect(chip).toHaveAttribute(
       'title',
       'Strike was 2.5% out of the money at fire time.',
     );
-    expect(otmText()).toHaveTextContent('2.5%');
-    expect(otmText()?.className).toContain('text-neutral-300');
+    // Exact own-text match: it finds "2.5%" and would not find "-2.5%".
+    expect(within(chip).getByText('2.5%').className).toContain(
+      'text-neutral-300',
+    );
   });
 });
 
@@ -2065,16 +2113,25 @@ describe('SilentBoomRow: expanded panel states', () => {
     renderRow(makeAlert());
     expand();
     expect(screen.queryByText('Loading net flow…')).not.toBeInTheDocument();
-    expect(screen.getByTestId('ticker-netflow-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('ticker-netflow-chart')).toHaveAttribute(
+      'data-series-length',
+      '1',
+    );
   });
 
-  it('draws both charts empty when the hooks have neither data, a load nor an error', () => {
+  it('hands both charts an empty series when the hooks have neither data, a load nor an error', () => {
     mockUseContractTape.mockReturnValue(hookState({ data: null }));
     mockUseNetFlowHistory.mockReturnValue(hookState({ data: null }));
     renderRow(makeAlert());
     expand();
-    expect(screen.getByTestId('contract-tape-chart')).toBeInTheDocument();
-    expect(screen.getByTestId('ticker-netflow-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('contract-tape-chart')).toHaveAttribute(
+      'data-series-length',
+      '0',
+    );
+    expect(screen.getByTestId('ticker-netflow-chart')).toHaveAttribute(
+      'data-series-length',
+      '0',
+    );
   });
 });
 

@@ -355,12 +355,18 @@ function areRowsEqual(prev: SilentBoomRowProps, next: SilentBoomRowProps) {
   // context backfilled". The numeric fields don't drift after insert.
   if (a.gex.capturedAt !== b.gex.capturedAt) return false;
   if (a.avgHoldMinutes !== b.avgHoldMinutes) return false;
-  // Filled in after the row first renders: the Take-It score and its SHAP
-  // flags (~2 min after the fire), the round-trip deduct (~65 min after) and
-  // the at-fire ticker flow. The flags object is rebuilt from the API JSON on
-  // every poll, so it is compared by content: a reference compare would
-  // re-render every row that has flags on every poll. The SHAP fill writes it
-  // once, as a small object, so the stringify is cheap.
+  // What a later job can still change after the row first renders, and who
+  // writes it:
+  //  - the SHAP flags, about 2 min after the fire (takeit-fill-shap);
+  //  - the round-trip deduct, an hour or so after the fire, once the 60 min
+  //    window has run (evaluate-round-trip);
+  //  - the at-fire ticker flow, when it was NULL at insert (fire-flow-repair).
+  // The Take-It score is compared too, because the row prints it, although
+  // only the detect INSERT writes it today (a fail-open insert leaves it NULL
+  // for good). The flags object is rebuilt from the API JSON on every poll, so
+  // it is compared by content: a reference compare would re-render every row
+  // that has flags on every poll. The SHAP fill writes it once, as a small
+  // object, so the stringify is cheap.
   if (a.takeitProb !== b.takeitProb) return false;
   if (
     JSON.stringify(a.takeitTopFeatures ?? null) !==
