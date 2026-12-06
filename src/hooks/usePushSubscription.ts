@@ -21,7 +21,7 @@
  * Spec: docs/superpowers/specs/interval-ba-push-v2-2026-05-12.md (Phase 4e).
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { captureUnlessAuth } from '../lib/sentry-helpers';
 
 export interface PushSubscriptionState {
@@ -111,10 +111,11 @@ async function postUnsubscribe(endpoint: string): Promise<void> {
 export function usePushSubscription(): PushSubscriptionState {
   const [subscribed, setSubscribed] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const mountedRef = useRef(true);
 
+  // One-shot check, no subscription or timer to clean up: a setState that
+  // lands after unmount is a silent no-op in React 18+, so the promise
+  // callbacks here and in subscribe()/unsubscribe() set state directly.
   useEffect(() => {
-    mountedRef.current = true;
     if (!hasPushSupport()) {
       setSubscribed(false);
       return;
@@ -122,14 +123,11 @@ export function usePushSubscription(): PushSubscriptionState {
     navigator.serviceWorker.ready
       .then(async (reg) => {
         const sub = await reg.pushManager.getSubscription();
-        if (mountedRef.current) setSubscribed(sub != null);
+        setSubscribed(sub != null);
       })
       .catch(() => {
-        if (mountedRef.current) setSubscribed(false);
+        setSubscribed(false);
       });
-    return () => {
-      mountedRef.current = false;
-    };
   }, []);
 
   const subscribe = useCallback(async () => {
@@ -165,11 +163,11 @@ export function usePushSubscription(): PushSubscriptionState {
             .buffer as ArrayBuffer,
         }));
       await postSubscription(subscription);
-      if (mountedRef.current) setSubscribed(true);
+      setSubscribed(true);
     } catch (e) {
       captureUnlessAuth(e, { tags: { context: 'push_subscription' } });
       const msg = e instanceof Error ? e.message : String(e);
-      if (mountedRef.current) setError(msg);
+      setError(msg);
     }
   }, []);
 
@@ -177,23 +175,31 @@ export function usePushSubscription(): PushSubscriptionState {
     setError(null);
     try {
       if (!hasPushSupport()) {
-        if (mountedRef.current) setSubscribed(false);
+        setSubscribed(false);
         return;
       }
       const registration = await navigator.serviceWorker.ready;
       const subscription = await registration.pushManager.getSubscription();
       if (!subscription) {
-        if (mountedRef.current) setSubscribed(false);
+        setSubscribed(false);
         return;
       }
       const endpoint = subscription.endpoint;
-      await subscription.unsubscribe();
+      // PushSubscription.unsubscribe() resolves to a boolean: true when the
+      // browser dropped the subscription, false when it is still held.
+      const unsubscribed = await subscription.unsubscribe();
+      if (!unsubscribed) {
+        throw new Error('Browser could not remove the push subscription');
+      }
+      // The browser holds no subscription from here on, so reflect that
+      // before the best-effort server POST; if the POST fails, its error
+      // still surfaces below and `subscribed` stays false.
+      setSubscribed(false);
       await postUnsubscribe(endpoint);
-      if (mountedRef.current) setSubscribed(false);
     } catch (e) {
       captureUnlessAuth(e, { tags: { context: 'push_subscription' } });
       const msg = e instanceof Error ? e.message : String(e);
-      if (mountedRef.current) setError(msg);
+      setError(msg);
     }
   }, []);
 
