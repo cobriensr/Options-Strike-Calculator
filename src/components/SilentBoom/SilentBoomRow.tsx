@@ -362,11 +362,12 @@ function areRowsEqual(prev: SilentBoomRowProps, next: SilentBoomRowProps) {
   //    window has run (evaluate-round-trip);
   //  - the at-fire ticker flow, when it was NULL at insert (fire-flow-repair).
   // The Take-It score is compared too, because the row prints it, although
-  // only the detect INSERT writes it today (a fail-open insert leaves it NULL
-  // for good). The flags object is rebuilt from the API JSON on every poll, so
-  // it is compared by content: a reference compare would re-render every row
-  // that has flags on every poll. The SHAP fill writes it once, as a small
-  // object, so the stringify is cheap.
+  // no scheduled job writes it after the detect INSERT (a fail-open insert
+  // leaves it NULL until someone runs a manual backfill, such as
+  // scripts/backfill_takeit.py). The flags object is rebuilt from the API
+  // JSON on every poll, so it is compared by content: a reference compare
+  // would re-render every row that has flags on every poll. The SHAP fill
+  // writes it once, as a small object, so the stringify is cheap.
   if (a.takeitProb !== b.takeitProb) return false;
   if (
     JSON.stringify(a.takeitTopFeatures ?? null) !==
