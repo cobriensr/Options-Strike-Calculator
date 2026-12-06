@@ -86,7 +86,7 @@ So the split needs no new app tests first. The owner may want tests for those fi
 - **Not named `vitest.config.ts`.** Vitest loads `vitest.config.*` before `vite.config.*` (`vitest/dist/chunks/constants.CPYnjOGj.js:6`), so that name would take over every bare `vitest` command.
 - **It stands alone.** It doesn't import `vite.config.ts`, and it has no plugins and no `define`.
   - The app's plugins (React, Tailwind, PWA, Sentry, the Vercel toolbar) do nothing for these tests.
-  - `define`'s names (`__BUILD_SHA__`, `import.meta.env.VITE_SENTRY_DSN`) are read only by `api/version.ts` and `src/main.tsx`, which no scripts test imports. Phase 1 proves it by running all 120 files under the new config.
+  - `define`'s names (`__BUILD_SHA__`, `import.meta.env.VITE_SENTRY_DSN`) are read only by `src/main.tsx` (`api/version.ts` names `__BUILD_SHA__` only in a comment), which no scripts test imports. Phase 1 proves it by running all 120 files under the new config.
 - **It owns the scripts lists.**
   - `SCRIPTS_TEST_INCLUDE = ['scripts/_lib/**/*.{test,spec}.{ts,mjs}']`.
   - `SCRIPTS_SPAWN_TEST_FILES`: the 31 scripts entries moved from `SPAWN_TEST_FILES`, plus any the CI test split adds first (`scripts/_lib/format-staged.test.mjs`). It stays sorted.
@@ -312,7 +312,7 @@ None. No table, migration, env var or outside API.
 - The `review:steps` edit needed the owner's direct OK: auto mode's permission check holds changes to the gate's own chain for a human.
 - After `814f25772`, review fixes rode in a later task's commit instead of their own gated commit: every task here touched global paths, so each gate was a full one of about 14 min. That is why `75a0efa5a` carries 13 of them, from four earlier reviews and reports.
 - The review added three hardenings to `gate-plan.mjs`. `parsePlanLine` returns null for brackets on a label with no tested area (`docs [vitest]`). `chainFor` throws when the plan's Vitest stages differ from the stages its extra tests need. One frozen `TESTED_AREAS` list serves both.
-- `spawn-test-group.test.mjs` gained a guard the spec didn't list. Every `*.{test,spec}.{ts,tsx,mjs}` file outside `node_modules`, `e2e/`, `.worktrees/` and the Python trees must belong to exactly one of the two configs.
+- `spawn-test-group.test.mjs` gained a guard the spec didn't list. Every file Vitest's default include matches (`configDefaults.include`, so `.js`, `.cjs`, `.mts` and the rest as well) outside `node_modules`, `e2e/`, `.worktrees/` and the Python trees must belong to exactly one of the two configs.
 - `test-environment-lines.test.mjs` no longer checks the scripts tests' environment line, as designed. The scripts config sets `environment: 'node'` for all of them.
 - Phase 5's measured full gate is Phase 4's own gate (plan `full`, the final config), not a separate `--full` run.
 - The failing-test probe ran as an untracked file in the worktree, as the plan says, rather than in a scratch copy.
