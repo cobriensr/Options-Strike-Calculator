@@ -3424,8 +3424,11 @@ describe('parseOptions', () => {
     expect(result.legs[0]!.strike).toBe(6380);
   });
 
-  // The parsed marks are not used by the spreads yet, and may be wired in
-  // later, so these pin the exact values each header and row shape gives.
+  // The vertical and butterfly spreads are built from synthetic trade-history
+  // legs with `mark: null`, so the parsed marks never reach them. They are
+  // read elsewhere: spread-builder.ts takes `markValue` for a hedge's
+  // `currentValue` and `openPnl`, and `hasMark` drives the MISSING_MARK
+  // warning. These pin the exact values each header and row shape gives.
   describe('mark columns', () => {
     function parseWithHeader(header: string, row: string) {
       return parseOptions(['Options', header, row], {
