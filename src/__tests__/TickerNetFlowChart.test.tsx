@@ -160,6 +160,9 @@ beforeEach(() => {
   // test, and a test that fails before the chart is created would leave them
   // for the next test to consume, turning one failure into a cascade.
   mockResetAddSeries();
+  // Likewise the marker tests set a return value that clearAllMocks keeps, so
+  // without this each test would inherit the previous test's coordinate.
+  mockTimeToCoordinate.mockReset().mockReturnValue(50);
 });
 
 // ── Shared assertion helper ───────────────────────────────────────────
@@ -1353,6 +1356,11 @@ describe('TickerNetFlowChart: crosshair readout strip', () => {
 // under a boundary rendered with the wrong unit: 999.6 as "1000" instead of
 // "1K", 999,600 as "1000K" instead of "1.00M". The unit follows the rounded
 // value now. Both sides of both boundaries are pinned for all three.
+//
+// The sign follows the rounded value too: a negative figure that rounds to
+// zero used to print "−$0" / "−0" (the header's net volume already printed a
+// bare "0"). Below 0.5 it takes no minus; from 0.5 up it rounds to 1 and
+// does. The signed crosshair formats print a zero with their "+".
 
 describe('TickerNetFlowChart: compact formats at unit boundaries', () => {
   const T = sec('2026-05-08T14:30:00Z');
@@ -1367,10 +1375,16 @@ describe('TickerNetFlowChart: compact formats at unit boundaries', () => {
   }
 
   it.each([
+    [-0.3, '+$0'],
+    [-0.49, '+$0'],
+    [-0.5, '−$1'],
+    [-10, '−$10'],
     [999.4, '+$999'],
+    [-999.4, '−$999'],
     [999.6, '+$1K'],
     [-999.6, '−$1K'],
     [999_400, '+$999K'],
+    [-999_400, '−$999K'],
     [999_600, '+$1.00M'],
     [-999_600, '−$1.00M'],
   ])('crosshair $ value %d reads %s', (value, expected) => {
@@ -1378,9 +1392,15 @@ describe('TickerNetFlowChart: compact formats at unit boundaries', () => {
   });
 
   it.each([
+    [-0.3, '+0'],
+    [-0.49, '+0'],
+    [-0.5, '−1'],
+    [-10, '−10'],
     [999.4, '+999'],
+    [-999.4, '−999'],
     [999.6, '+1.0K'],
     [999_940, '+999.9K'],
+    [-999_940, '−999.9K'],
     [999_950, '+1.00M'],
     [-999_950, '−1.00M'],
   ])('crosshair net volume %d reads %s', (value, expected) => {
@@ -1388,10 +1408,16 @@ describe('TickerNetFlowChart: compact formats at unit boundaries', () => {
   });
 
   it.each([
+    [-0.3, '0'],
+    [-0.49, '0'],
+    [-0.5, '−1'],
+    [-10, '−10'],
     [999.4, '999'],
+    [-999.4, '−999'],
     [999.6, '1K'],
     [-999.6, '−1K'],
     [999_400, '999K'],
+    [-999_400, '−999K'],
     [999_600, '1.0M'],
     [-999_600, '−1.0M'],
   ])('header premium %d reads %s', (value, expected) => {

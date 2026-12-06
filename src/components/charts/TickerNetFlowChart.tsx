@@ -90,16 +90,25 @@ const compactMagnitude = (
   return abs.toFixed(0);
 };
 
+/**
+ * The magnitude text of a negative figure that rounded to nothing is "0".
+ * Such a figure takes no minus sign (−0.3 reads "0", not "−0"), the same
+ * rule fmtHeaderVol applies by signing the rounded value.
+ */
+const ROUNDED_TO_ZERO = '0';
+
 /** Compact signed $-formatter for the crosshair tooltip. */
 const fmtSignedDollar = (n: number): string => {
-  const sign = n >= 0 ? '+' : '−';
-  return `${sign}$${compactMagnitude(Math.abs(n), 0, 2)}`;
+  const magnitude = compactMagnitude(Math.abs(n), 0, 2);
+  const sign = n >= 0 || magnitude === ROUNDED_TO_ZERO ? '+' : '−';
+  return `${sign}$${magnitude}`;
 };
 
 /** Compact signed vol-formatter for the crosshair tooltip. */
 const fmtSignedVol = (n: number): string => {
-  const sign = n >= 0 ? '+' : '−';
-  return `${sign}${compactMagnitude(Math.abs(n), 1, 2)}`;
+  const magnitude = compactMagnitude(Math.abs(n), 1, 2);
+  const sign = n >= 0 || magnitude === ROUNDED_TO_ZERO ? '+' : '−';
+  return `${sign}${magnitude}`;
 };
 
 /**
@@ -110,8 +119,9 @@ const fmtSignedVol = (n: number): string => {
 const fmtHeaderPremium = (n: number): string => {
   // U+2212 minus (not ASCII hyphen) to match the crosshair-tooltip
   // formatters (fmtSignedDollar/fmtSignedVol) in this same component.
-  const sign = n < 0 ? '−' : '';
-  return `${sign}${compactMagnitude(Math.abs(n), 0, 1)}`;
+  const magnitude = compactMagnitude(Math.abs(n), 0, 1);
+  const sign = n < 0 && magnitude !== ROUNDED_TO_ZERO ? '−' : '';
+  return `${sign}${magnitude}`;
 };
 
 /** Net-volume formatter for the header — raw integer with thousands commas
