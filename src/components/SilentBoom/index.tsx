@@ -30,7 +30,10 @@ import {
   type RollupAlertSummary,
 } from '../../utils/ticker-rollup-aggregates.js';
 import { useTickerGrouping } from '../../hooks/useTickerGrouping.js';
-import { deltaFromAtFire } from '../../utils/macro-badges.js';
+import {
+  deltaFromAtFire,
+  isCounterFlowAtFire,
+} from '../../utils/macro-badges.js';
 import {
   SILENT_BOOM_EXIT_POLICY_LABELS,
   SILENT_BOOM_EXIT_POLICY_TOOLTIPS,
@@ -338,22 +341,6 @@ const buildExportUrl = (params: ExportUrlParams): string => {
   if (params.askPctBand) sp.set('askPctBand', params.askPctBand);
   return `/api/silent-boom-export?${sp.toString()}`;
 };
-
-/**
- * A counter-flow alert: the ticker's net flow at fire time contradicts the
- * option type (NCP < NPP for a call, NCP > NPP for a put). A row with no
- * fire-time snapshot (null NCP or NPP) is never counter-flow, and neither is
- * a flat one (NCP equal to NPP), because both comparisons are false at a
- * delta of 0. The hide filter keeps `!isCounterFlow(a)` and the chip's count
- * is the rows it hides, so the two cannot drift apart.
- */
-function isCounterFlow(a: SilentBoomAlert): boolean {
-  const ncp = a.tickerCumNcpAtFire;
-  const npp = a.tickerCumNppAtFire;
-  if (ncp == null || npp == null) return false;
-  const delta = ncp - npp;
-  return a.optionType === 'C' ? delta < 0 : delta > 0;
-}
 
 const CONVICTION_OPTIONS: Array<{
   value: ConvictionFloor;
@@ -899,7 +886,14 @@ export function SilentBoomSection({
       out = out.filter((a) => !a.directionGated);
     }
     if (hideCounterFlow) {
-      out = out.filter((a) => !isCounterFlow(a));
+      out = out.filter(
+        (a) =>
+          !isCounterFlowAtFire(
+            a.optionType,
+            a.tickerCumNcpAtFire,
+            a.tickerCumNppAtFire,
+          ),
+      );
     }
     if (moneynessMode !== 'all') {
       out = out.filter((a) => {
@@ -952,7 +946,13 @@ export function SilentBoomSection({
       : 0;
   const hiddenCounterFlowCount =
     bucketIso == null && hideCounterFlow
-      ? alerts.filter((a) => isCounterFlow(a)).length
+      ? alerts.filter((a) =>
+          isCounterFlowAtFire(
+            a.optionType,
+            a.tickerCumNcpAtFire,
+            a.tickerCumNppAtFire,
+          ),
+        ).length
       : 0;
   // Count of alerts hidden by the OTM/ITM filter because they lack the
   // post-#152 spot snapshot. Legacy / pre-cron-capture rows fall into

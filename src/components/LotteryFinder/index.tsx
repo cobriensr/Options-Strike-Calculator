@@ -46,7 +46,10 @@ import {
   type RollupAlertSummary,
 } from '../../utils/ticker-rollup-aggregates.js';
 import { useTickerGrouping } from '../../hooks/useTickerGrouping.js';
-import { deltaFromAtFire } from '../../utils/macro-badges.js';
+import {
+  deltaFromAtFire,
+  isCounterFlowAtFire,
+} from '../../utils/macro-badges.js';
 import {
   CHIP_BASE_COMPACT,
   CHIP_INACTIVE,
@@ -918,15 +921,14 @@ export function LotteryFinderSection({
         out = out.filter((f) => !f.directionGated);
       }
       if (hideCounterFlow) {
-        out = out.filter((f) => {
-          const ncp = f.macro.tickerCumNcpAtFire;
-          const npp = f.macro.tickerCumNppAtFire;
-          if (ncp == null || npp == null) return true;
-          const delta = ncp - npp;
-          if (delta === 0) return true;
-          if (f.optionType === 'C') return delta > 0;
-          return delta < 0;
-        });
+        out = out.filter(
+          (f) =>
+            !isCounterFlowAtFire(
+              f.optionType,
+              f.macro.tickerCumNcpAtFire,
+              f.macro.tickerCumNppAtFire,
+            ),
+        );
       }
       if (aggressivePremium) {
         out = out.filter(isFireAggressivePremium);
@@ -965,14 +967,13 @@ export function LotteryFinderSection({
     ? fires.filter((f) => f.directionGated).length
     : 0;
   const hiddenCounterFlowCount = hideCounterFlow
-    ? fires.filter((f) => {
-        const ncp = f.macro.tickerCumNcpAtFire;
-        const npp = f.macro.tickerCumNppAtFire;
-        if (ncp == null || npp == null) return false;
-        const delta = ncp - npp;
-        if (delta === 0) return false;
-        return f.optionType === 'C' ? delta < 0 : delta > 0;
-      }).length
+    ? fires.filter((f) =>
+        isCounterFlowAtFire(
+          f.optionType,
+          f.macro.tickerCumNcpAtFire,
+          f.macro.tickerCumNppAtFire,
+        ),
+      ).length
     : 0;
   // All tickers with at least one fire today, from the dedicated all-day
   // counts endpoint — independent of pagination + the minute scrubber so
