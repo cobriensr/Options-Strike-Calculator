@@ -267,6 +267,8 @@ async function fetchOptionContractsForTicker(
   ticker: string,
   occSymbols: readonly string[],
 ): Promise<Map<string, UwOptionContract>> {
+  // The only caller never passes an empty list. Kept because an empty one would
+  // send no option_symbol[] filter and fetch the ticker's whole chain.
   if (occSymbols.length === 0) return new Map();
   // option_symbol[] is a PHP/Rails-style array param. URL-encode the
   // brackets so they survive both the wrapper's URL parser and any

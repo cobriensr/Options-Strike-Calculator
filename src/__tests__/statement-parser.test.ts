@@ -3423,6 +3423,78 @@ describe('parseOptions', () => {
     expect(result.legs[0]!.symbol).toBe('SPX');
     expect(result.legs[0]!.strike).toBe(6380);
   });
+
+  // The parsed marks are not used by the spreads yet, and may be wired in
+  // later, so these pin the exact values each header and row shape gives.
+  describe('mark columns', () => {
+    function parseWithHeader(header: string, row: string) {
+      return parseOptions(['Options', header, row], {
+        headerIndex: 0,
+        dataStart: 1,
+        dataEnd: 3,
+      });
+    }
+
+    it('gives null mark and markValue when the header has neither column', () => {
+      const result = parseWithHeader(OPTIONS_HEADER, SHORT_PUT_ROW);
+      expect(result.hasMark).toBe(false);
+      expect(result.legs).toHaveLength(1);
+      expect(result.legs[0]!.mark).toBeNull();
+      expect(result.legs[0]!.markValue).toBeNull();
+    });
+
+    it('reads both values when the header has Mark and Mark Value', () => {
+      const result = parseWithHeader(
+        `${OPTIONS_HEADER},Mark,Mark Value`,
+        `${SHORT_PUT_ROW},0.45,($450.00)`,
+      );
+      expect(result.hasMark).toBe(true);
+      expect(result.legs[0]!.mark).toBe(0.45);
+      expect(result.legs[0]!.markValue).toBe(-450);
+    });
+
+    it('reads only mark when the header has Mark but not Mark Value', () => {
+      const result = parseWithHeader(
+        `${OPTIONS_HEADER},Mark`,
+        `${SHORT_PUT_ROW},0.45`,
+      );
+      expect(result.hasMark).toBe(true);
+      expect(result.legs[0]!.mark).toBe(0.45);
+      expect(result.legs[0]!.markValue).toBeNull();
+    });
+
+    it('reads only markValue when the header has Mark Value but not Mark', () => {
+      const result = parseWithHeader(
+        `${OPTIONS_HEADER},Mark Value`,
+        `${SHORT_PUT_ROW},($450.00)`,
+      );
+      expect(result.hasMark).toBe(true);
+      expect(result.legs[0]!.mark).toBeNull();
+      expect(result.legs[0]!.markValue).toBe(-450);
+    });
+
+    it('gives null for a mark column the row is too short to reach', () => {
+      const result = parseWithHeader(
+        `${OPTIONS_HEADER},Mark,Mark Value`,
+        SHORT_PUT_ROW,
+      );
+      expect(result.hasMark).toBe(true);
+      expect(result.legs).toHaveLength(1);
+      expect(result.legs[0]!.strike).toBe(6400);
+      expect(result.legs[0]!.mark).toBeNull();
+      expect(result.legs[0]!.markValue).toBeNull();
+    });
+
+    it('gives null for blank mark cells', () => {
+      const result = parseWithHeader(
+        `${OPTIONS_HEADER},Mark,Mark Value`,
+        `${SHORT_PUT_ROW},,`,
+      );
+      expect(result.hasMark).toBe(true);
+      expect(result.legs[0]!.mark).toBeNull();
+      expect(result.legs[0]!.markValue).toBeNull();
+    });
+  });
 });
 
 describe('parsePnL', () => {

@@ -423,9 +423,10 @@ export function parseOptions(
     // Preserve sign from the original quantity string
     const signedQty = qtyStr.startsWith('-') ? -Math.abs(qty) : Math.abs(qty);
 
-    const markField = markIdx >= 0 ? fields[markIdx] : undefined;
+    const markField = markIdx >= 0 ? fieldAt(fields, markIdx) : undefined;
     const mark = markField ? Number.parseFloat(markField) : null;
-    const markValueField = markValueIdx >= 0 ? fields[markValueIdx] : undefined;
+    const markValueField =
+      markValueIdx >= 0 ? fieldAt(fields, markValueIdx) : undefined;
     const markValue = markValueField ? parseCurrency(markValueField) : null;
 
     legs.push({
