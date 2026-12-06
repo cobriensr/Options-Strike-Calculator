@@ -29,6 +29,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { SectionBox } from '../ui/SectionBox';
 import { theme } from '../../themes';
 import { tint } from '../../utils/ui-utils.js';
+import { fmtRelative } from './format-utils.js';
 import type { PeriscopeLessonRow } from './types.js';
 
 // ============================================================
@@ -69,33 +70,6 @@ function statusBadge(status: StatusTab): string {
 // ============================================================
 // Relative timestamp
 // ============================================================
-
-/** "3h ago" / "5m ago" — relative timestamp; falls back to a date. */
-function fmtRelative(iso: string): string {
-  try {
-    const t = new Date(iso).getTime();
-    const diffMs = Date.now() - t;
-    if (diffMs < 0) {
-      return new Date(iso).toLocaleDateString(undefined, {
-        month: 'short',
-        day: 'numeric',
-      });
-    }
-    const min = Math.floor(diffMs / 60_000);
-    if (min < 1) return 'just now';
-    if (min < 60) return `${min}m ago`;
-    const h = Math.floor(min / 60);
-    if (h < 24) return `${h}h ago`;
-    const d = Math.floor(h / 24);
-    if (d < 7) return `${d}d ago`;
-    return new Date(iso).toLocaleDateString(undefined, {
-      month: 'short',
-      day: 'numeric',
-    });
-  } catch {
-    return iso;
-  }
-}
 
 /** Pick the lifecycle-relevant timestamp + verb for a row. */
 function lifecycleLabel(lesson: PeriscopeLessonRow): string {

@@ -22,7 +22,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { SectionBox } from '../ui/SectionBox';
 import PeriscopeChatDetail from './PeriscopeChatDetail.js';
-import { fmtTradingDate } from './format-utils.js';
+import { fmtRelative, fmtTradingDate } from './format-utils.js';
 import { theme } from '../../themes';
 import { tint } from '../../utils/ui-utils.js';
 
@@ -69,36 +69,6 @@ function fmtNum(n: number | null): string {
     : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
 }
 
-/** "3h ago" / "5m ago" — relative capture time, falls back to mm-dd. */
-function fmtRelative(iso: string): string {
-  try {
-    const t = new Date(iso).getTime();
-    const diffMs = Date.now() - t;
-    if (diffMs < 0) {
-      // Future timestamps: fall through to absolute date label rather
-      // than reporting "just now" for everything ahead of now (the
-      // negative-diff `min` would otherwise satisfy `min < 1`).
-      return new Date(iso).toLocaleDateString(undefined, {
-        month: 'short',
-        day: 'numeric',
-      });
-    }
-    const min = Math.floor(diffMs / 60_000);
-    if (min < 1) return 'just now';
-    if (min < 60) return `${min}m ago`;
-    const h = Math.floor(min / 60);
-    if (h < 24) return `${h}h ago`;
-    const d = Math.floor(h / 24);
-    if (d < 7) return `${d}d ago`;
-    return new Date(iso).toLocaleDateString(undefined, {
-      month: 'short',
-      day: 'numeric',
-    });
-  } catch {
-    return iso;
-  }
-}
-
 function fmtDuration(ms: number | null): string | null {
   if (ms == null || ms <= 0) return null;
   const s = Math.round(ms / 1000);
@@ -108,34 +78,34 @@ function fmtDuration(ms: number | null): string | null {
 
 /** "Thu, Apr 30, 2026" — full label for the date dropdown options. */
 function fmtDateOption(iso: string): string {
-  try {
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return iso;
-    return d.toLocaleDateString(undefined, {
-      weekday: 'short',
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-      timeZone: 'UTC',
-    });
-  } catch {
-    return iso;
-  }
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString(undefined, {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
 }
 
-const REGIME_STYLES: Record<string, string> = {
-  pin: 'bg-blue-900/40 text-blue-300',
-  'drift-and-cap': 'bg-emerald-900/40 text-emerald-300',
-  'gap-and-rip': 'bg-amber-900/40 text-amber-300',
-  trap: 'bg-red-900/40 text-red-300',
-  'cone-breach': 'bg-purple-900/40 text-purple-300',
-  chop: 'bg-slate-800/60 text-slate-300',
-  other: 'bg-slate-800/60 text-slate-300',
-};
+const REGIME_FALLBACK_STYLE = 'bg-slate-800/60 text-slate-300';
 
-function regimeStyle(tag: string | null): string {
-  if (!tag) return 'bg-slate-800/60 text-slate-300';
-  return REGIME_STYLES[tag] ?? 'bg-slate-800/60 text-slate-300';
+// A Map, not an object literal: `regime_tag` is model output, and an
+// object lookup of a tag like "constructor" returns an inherited function
+// whose source text would land in `className`.
+const REGIME_STYLES = new Map<string, string>([
+  ['pin', 'bg-blue-900/40 text-blue-300'],
+  ['drift-and-cap', 'bg-emerald-900/40 text-emerald-300'],
+  ['gap-and-rip', 'bg-amber-900/40 text-amber-300'],
+  ['trap', 'bg-red-900/40 text-red-300'],
+  ['cone-breach', 'bg-purple-900/40 text-purple-300'],
+  ['chop', REGIME_FALLBACK_STYLE],
+  ['other', REGIME_FALLBACK_STYLE],
+]);
+
+function regimeStyle(tag: string): string {
+  return REGIME_STYLES.get(tag) ?? REGIME_FALLBACK_STYLE;
 }
 
 function modeTint(mode: PeriscopeRowMode): string {
@@ -259,6 +229,9 @@ export default function PeriscopeChatHistory() {
         setItems(data.items);
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') return;
+        // Drop the previous date's rows: they are not this date's, and
+        // would otherwise stay on screen under the error.
+        setItems([]);
         setError(err instanceof Error ? err.message : 'Failed to load');
       } finally {
         if (!ac.signal.aborted) setLoading(false);
@@ -397,8 +370,10 @@ export default function PeriscopeChatHistory() {
 
         {loading && <p className="text-muted text-xs">Loading…</p>}
 
-        {/* Empty state — selected date has no rows for the active filter */}
+        {/* Empty state — selected date has no rows for the active filter.
+            Not after a failed fetch: the alert above already says why. */}
         {!loading &&
+          !error &&
           selectedDate &&
           dates.length > 0 &&
           filtered.length === 0 && (

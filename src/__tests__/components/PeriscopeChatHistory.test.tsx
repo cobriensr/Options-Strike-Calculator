@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent, { type UserEvent } from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import {
   genericElementsWithAriaLabel,
@@ -152,6 +152,8 @@ function setStandardRoutes(args: {
     date: string;
     total: number;
     reads: number;
+    pre_trades?: number;
+    intradays?: number;
     debriefs: number;
   }>;
   rowsByDate: Record<string, ListItem[]>;
@@ -643,5 +645,743 @@ describe('<PeriscopeChatAnnotations />', () => {
     expect(stars[2]!.textContent).toBe('★');
     expect(stars[3]!.textContent).toBe('☆');
     expect(stars[4]!.textContent).toBe('☆');
+  });
+});
+
+// ============================================================
+// PeriscopeChatHistory: rows, filters, refresh and failure arms
+// ============================================================
+
+const APR30 = { date: '2026-04-30', total: 1, reads: 1, debriefs: 0 };
+const APR29 = { date: '2026-04-29', total: 1, reads: 1, debriefs: 0 };
+const APR30_OPTION = /Apr 30, 2026/;
+const APR29_OPTION = /Apr 29, 2026/;
+const LIST_URL = '/api/periscope-chat-list';
+
+/** ISO timestamp `ms` before now (a negative `ms` lands in the future). */
+function agoIso(ms: number): string {
+  return new Date(Date.now() - ms).toISOString();
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  } as unknown as Response;
+}
+
+/** A response whose body is not JSON, so `json()` rejects. */
+function unparsableResponse(status: number): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: () => Promise.reject(new SyntaxError('Unexpected token <')),
+  } as unknown as Response;
+}
+
+function abortError(): Error {
+  return Object.assign(new Error('aborted'), { name: 'AbortError' });
+}
+
+function fetchUrls(): string[] {
+  return (
+    globalThis.fetch as unknown as ReturnType<typeof vi.fn>
+  ).mock.calls.map((call) => String(call[0]));
+}
+
+interface HeldRequest {
+  url: string;
+  signal: AbortSignal | undefined;
+  resolve: (res: Response) => void;
+  reject: (reason: unknown) => void;
+}
+
+/**
+ * A fetch whose requests wait until the test settles each one by hand.
+ * `abort-aware` rejects a held request with an AbortError when its signal
+ * aborts, as a real fetch does. `abort-ignoring` never does, so a response
+ * can arrive for a request the component has already superseded.
+ */
+function holdFetch(mode: 'abort-aware' | 'abort-ignoring'): HeldRequest[] {
+  const held: HeldRequest[] = [];
+  globalThis.fetch = vi.fn(
+    (url: RequestInfo, init?: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        const signal = init?.signal ?? undefined;
+        held.push({ url: String(url), signal, resolve, reject });
+        if (mode === 'abort-aware') {
+          signal?.addEventListener('abort', () => reject(abortError()));
+        }
+      }),
+  ) as unknown as typeof globalThis.fetch;
+  return held;
+}
+
+/** Mount the panel on a held fetch and answer its dates request. */
+async function mountWithHeldFetch(
+  mode: 'abort-aware' | 'abort-ignoring',
+): Promise<{ held: HeldRequest[]; user: UserEvent }> {
+  const held = holdFetch(mode);
+  const user = userEvent.setup();
+  render(<PeriscopeChatHistory />);
+  await act(async () => {
+    held[0]!.resolve(jsonResponse({ dates: [APR30, APR29] }));
+  });
+  return { held, user };
+}
+
+/** Let every pending promise callback run, inside act. */
+async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+function publishSubmitted(): void {
+  act(() => {
+    window.dispatchEvent(new Event('periscope:submitted'));
+  });
+}
+
+async function pickDate(user: UserEvent, value: string, option: RegExp) {
+  await screen.findByRole('option', { name: option });
+  await user.selectOptions(screen.getByLabelText('Date'), value);
+}
+
+/** The cells of a row's right-hand meta group: [duration?, relative time, "#id"]. */
+function metaCells(id: number): string[] {
+  const idSpan = screen.getByText(`#${id}`);
+  return Array.from(idSpan.parentElement?.children ?? []).map(
+    (cell) => cell.textContent ?? '',
+  );
+}
+
+/** The row's toggle button, found through its "#id" cell. */
+function rowToggle(id: number): HTMLElement {
+  const button = screen.getByText(`#${id}`).closest('button');
+  if (!button) throw new Error(`no row toggle for #${id}`);
+  return button;
+}
+
+function optionTexts(): string[] {
+  return screen.getAllByRole('option').map((o) => o.textContent ?? '');
+}
+
+describe('<PeriscopeChatHistory /> row rendering', () => {
+  async function renderRows(items: ListItem[]): Promise<UserEvent> {
+    setStandardRoutes({
+      dates: [{ ...APR30, total: items.length, reads: items.length }],
+      rowsByDate: { '2026-04-30': items },
+    });
+    const user = userEvent.setup();
+    render(<PeriscopeChatHistory />);
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await screen.findByText(`#${items[0]!.id}`);
+    return user;
+  }
+
+  it('renders an em dash for a missing spot and the formatted number otherwise', async () => {
+    await renderRows([
+      makeListItem({ id: 2, spot: null }),
+      makeListItem({ id: 1, spot: 7120 }),
+    ]);
+
+    const spots = screen
+      .getAllByText('spot')
+      .map((label) => label.nextElementSibling?.textContent);
+    expect(spots).toEqual(['—', '7,120']);
+  });
+
+  it('labels capture times as just now, minutes, hours and days', async () => {
+    await renderRows([
+      makeListItem({ id: 14, captured_at: agoIso(10_000), duration_ms: null }),
+      makeListItem({
+        id: 13,
+        captured_at: agoIso(5.5 * 60_000),
+        duration_ms: null,
+      }),
+      makeListItem({
+        id: 12,
+        captured_at: agoIso(3.5 * 3_600_000),
+        duration_ms: null,
+      }),
+      makeListItem({
+        id: 11,
+        captured_at: agoIso(2.5 * 86_400_000),
+        duration_ms: null,
+      }),
+    ]);
+
+    expect(metaCells(14)).toEqual(['just now', '#14']);
+    expect(metaCells(13)).toEqual(['5m ago', '#13']);
+    expect(metaCells(12)).toEqual(['3h ago', '#12']);
+    expect(metaCells(11)).toEqual(['2d ago', '#11']);
+  });
+
+  it('shows the date, not "just now", for a capture time in the future', async () => {
+    const future = agoIso(-2 * 3_600_000);
+    await renderRows([
+      makeListItem({ id: 15, captured_at: future, duration_ms: null }),
+    ]);
+
+    const expected = new Date(future).toLocaleDateString(undefined, {
+      month: 'short',
+      day: 'numeric',
+    });
+    expect(metaCells(15)).toEqual([expected, '#15']);
+  });
+
+  it('shows an unparsable capture time as written, never "Invalid Date"', async () => {
+    await renderRows([
+      makeListItem({ id: 16, captured_at: 'garbage', duration_ms: null }),
+    ]);
+
+    expect(metaCells(16)).toEqual(['garbage', '#16']);
+    expect(screen.queryByText(/invalid date/i)).not.toBeInTheDocument();
+  });
+
+  it('shows a duration only when it is positive, in seconds then minutes', async () => {
+    const at = agoIso(10_000);
+    await renderRows([
+      makeListItem({ id: 25, captured_at: at, duration_ms: null }),
+      makeListItem({ id: 24, captured_at: at, duration_ms: 0 }),
+      makeListItem({ id: 23, captured_at: at, duration_ms: 4_500 }),
+      makeListItem({ id: 22, captured_at: at, duration_ms: 125_000 }),
+      makeListItem({ id: 21, captured_at: at, duration_ms: 60_000 }),
+    ]);
+
+    expect(metaCells(25)).toEqual(['just now', '#25']);
+    expect(metaCells(24)).toEqual(['just now', '#24']);
+    expect(metaCells(23)).toEqual(['5s', 'just now', '#23']);
+    expect(metaCells(22)).toEqual(['2m 5s', 'just now', '#22']);
+    expect(metaCells(21)).toEqual(['1m 0s', 'just now', '#21']);
+  });
+
+  it('shows an unparsable date in the dropdown as written', async () => {
+    setStandardRoutes({
+      dates: [{ date: 'not-a-date', total: 1, reads: 1, debriefs: 0 }],
+      rowsByDate: {},
+    });
+
+    render(<PeriscopeChatHistory />);
+
+    expect(
+      await screen.findByRole('option', { name: 'not-a-date (1)' }),
+    ).toBeInTheDocument();
+  });
+
+  it('styles a regime badge by its tag and falls back for an unknown tag', async () => {
+    await renderRows([
+      makeListItem({ id: 32, regime_tag: 'weirdo' }),
+      makeListItem({ id: 31, regime_tag: 'pin' }),
+    ]);
+
+    expect(screen.getByText('pin')).toHaveClass(
+      'bg-blue-900/40',
+      'text-blue-300',
+    );
+    const unknown = screen.getByText('weirdo');
+    expect(unknown).toHaveClass('bg-slate-800/60', 'text-slate-300');
+    expect(unknown).not.toHaveClass('bg-blue-900/40');
+  });
+
+  it.each(['constructor', 'toString', '__proto__'])(
+    'gives the regime tag "%s" the fallback style, not an inherited property',
+    async (tag) => {
+      await renderRows([makeListItem({ id: 33, regime_tag: tag })]);
+
+      const badge = screen.getByText(tag);
+      expect(badge).toHaveClass('bg-slate-800/60', 'text-slate-300');
+      expect(badge.className).not.toMatch(/native code|\[object/);
+    },
+  );
+
+  it('tints a pre-trade row sky and labels its badge', async () => {
+    await renderRows([makeListItem({ id: 41, mode: 'pre_trade' })]);
+
+    const badge = screen.getByText('pre-trade');
+    expect(badge).toHaveClass('bg-sky-900/50');
+    expect(badge.closest('li')).toHaveClass('border-sky-900/30');
+  });
+
+  it('names the parent of a chained read and of a debrief', async () => {
+    await renderRows([
+      makeListItem({ id: 52, mode: 'debrief', parent_id: 3 }),
+      makeListItem({ id: 51, mode: 'intraday', parent_id: 7 }),
+    ]);
+
+    expect(screen.getByText('↳ chained from #7')).toBeInTheDocument();
+    expect(screen.getByText('↳ debrief of #3')).toBeInTheDocument();
+  });
+});
+
+describe('<PeriscopeChatHistory /> filters and empty states', () => {
+  it('shows the count for the active mode tab in each date option', async () => {
+    setStandardRoutes({
+      dates: [
+        {
+          date: '2026-04-30',
+          total: 6,
+          reads: 4,
+          pre_trades: 3,
+          intradays: 1,
+          debriefs: 2,
+        },
+        { date: '2026-04-29', total: 1, reads: 1, debriefs: 0 },
+      ],
+      rowsByDate: {},
+    });
+    const user = userEvent.setup();
+    render(<PeriscopeChatHistory />);
+    await screen.findByRole('option', { name: APR30_OPTION });
+
+    const counts = () =>
+      optionTexts()
+        .slice(1)
+        .map((text) => /\((\d+)\)$/.exec(text)?.[1]);
+    expect(counts()).toEqual(['6', '1']);
+    await user.click(screen.getByRole('button', { name: 'Pre-Trade' }));
+    expect(counts()).toEqual(['3', '0']);
+    await user.click(screen.getByRole('button', { name: 'Mid-Day' }));
+    expect(counts()).toEqual(['1', '0']);
+    await user.click(screen.getByRole('button', { name: 'Review' }));
+    expect(counts()).toEqual(['2', '0']);
+    await user.click(screen.getByRole('button', { name: 'All' }));
+    expect(counts()).toEqual(['6', '1']);
+  });
+
+  it('words the empty state by the active mode filter', async () => {
+    setStandardRoutes({
+      dates: [
+        { date: '2026-04-30', total: 1, reads: 1, debriefs: 0 },
+        { date: '2026-04-29', total: 1, reads: 0, debriefs: 1 },
+        { date: '2026-04-28', total: 0, reads: 0, debriefs: 0 },
+      ],
+      rowsByDate: {
+        '2026-04-30': [makeListItem({ id: 3, mode: 'intraday' })],
+        '2026-04-29': [
+          makeListItem({
+            id: 2,
+            mode: 'debrief',
+            trading_date: '2026-04-29',
+          }),
+        ],
+      },
+    });
+    const user = userEvent.setup();
+    render(<PeriscopeChatHistory />);
+    const datePicker = () => screen.getByLabelText('Date');
+
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await screen.findByText('#3');
+    await user.click(screen.getByRole('button', { name: 'Pre-Trade' }));
+    expect(
+      screen.getByText('No pre-trade reads for Apr 30.'),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Review' }));
+    expect(screen.getByText('No debriefs for Apr 30.')).toBeInTheDocument();
+
+    await user.selectOptions(datePicker(), '2026-04-29');
+    await screen.findByText('#2');
+    await user.click(screen.getByRole('button', { name: 'Mid-Day' }));
+    expect(
+      screen.getByText('No intraday reads for Apr 29.'),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(datePicker(), '2026-04-28');
+    await user.click(screen.getByRole('button', { name: 'All' }));
+    expect(await screen.findByText('No rows for Apr 28.')).toBeInTheDocument();
+  });
+});
+
+describe('<PeriscopeChatHistory /> refresh event', () => {
+  it('refetches the dates and the selected date with a cache-busting tick', async () => {
+    let datesCalls = 0;
+    let rowsCalls = 0;
+    setRoutes({
+      [`${LIST_URL}?dates=true`]: () => {
+        datesCalls += 1;
+        return {
+          body: {
+            dates: [
+              {
+                date: '2026-04-30',
+                total: datesCalls,
+                reads: datesCalls,
+                debriefs: 0,
+              },
+            ],
+          },
+        };
+      },
+      [`${LIST_URL}?date=`]: () => {
+        rowsCalls += 1;
+        const first = makeListItem({ id: 1, prose_excerpt: 'First read.' });
+        const fresh = makeListItem({ id: 2, prose_excerpt: 'Fresh read.' });
+        return { body: { items: rowsCalls === 1 ? [first] : [fresh, first] } };
+      },
+    });
+    const user = userEvent.setup();
+    render(<PeriscopeChatHistory />);
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    expect(await screen.findByText('First read.')).toBeInTheDocument();
+    expect(optionTexts()[1]).toMatch(/Apr 30, 2026 \(1\)$/);
+
+    publishSubmitted();
+
+    expect(await screen.findByText('Fresh read.')).toBeInTheDocument();
+    expect(screen.getByText('First read.')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(optionTexts()[1]).toMatch(/Apr 30, 2026 \(2\)$/);
+    });
+    expect(fetchUrls()).toEqual([
+      `${LIST_URL}?dates=true`,
+      `${LIST_URL}?date=2026-04-30&limit=100`,
+      `${LIST_URL}?dates=true&_=1`,
+      `${LIST_URL}?date=2026-04-30&limit=100&_=1`,
+    ]);
+  });
+});
+
+describe('<PeriscopeChatHistory /> row detail', () => {
+  /** Routes for the list, a detail per row id, and optionally more. */
+  function setRowRoutes(
+    items: ListItem[],
+    detailFor: (id: number) => unknown = (id) => ({ ...detailFixture, id }),
+    extra: Parameters<typeof setRoutes>[0] = {},
+  ) {
+    setRoutes({
+      [`${LIST_URL}?dates=true`]: {
+        body: {
+          dates: [{ ...APR30, total: items.length, reads: items.length }],
+        },
+      },
+      [`${LIST_URL}?date=`]: { body: { items } },
+      '/api/periscope-chat-detail': () => {
+        const id = Number(/id=(\d+)/.exec(fetchUrls().at(-1) ?? '')?.[1]);
+        return { body: detailFor(id) };
+      },
+      ...extra,
+    });
+  }
+
+  async function renderRowsWithDetail(
+    items: ListItem[],
+    detailFor?: (id: number) => unknown,
+    extra?: Parameters<typeof setRoutes>[0],
+  ): Promise<UserEvent> {
+    setRowRoutes(items, detailFor, extra);
+    const user = userEvent.setup();
+    render(<PeriscopeChatHistory />);
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await screen.findByText(`#${items[0]!.id}`);
+    return user;
+  }
+
+  it('expands a row on click and collapses it on a second click', async () => {
+    const user = await renderRowsWithDetail([makeListItem({ id: 5 })]);
+
+    expect(rowToggle(5)).toHaveAttribute('aria-expanded', 'false');
+    await user.click(rowToggle(5));
+    expect(rowToggle(5)).toHaveAttribute('aria-expanded', 'true');
+    expect(
+      await screen.findByLabelText('Close detail view'),
+    ).toBeInTheDocument();
+    expect(fetchUrls()).toContain('/api/periscope-chat-detail?id=5');
+
+    await user.click(rowToggle(5));
+    expect(rowToggle(5)).toHaveAttribute('aria-expanded', 'false');
+    expect(
+      screen.queryByLabelText('Close detail view'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('collapses the row when its detail view is closed', async () => {
+    const user = await renderRowsWithDetail([makeListItem({ id: 5 })]);
+    await user.click(rowToggle(5));
+
+    await user.click(await screen.findByLabelText('Close detail view'));
+
+    expect(rowToggle(5)).toHaveAttribute('aria-expanded', 'false');
+    expect(
+      screen.queryByLabelText('Close detail view'),
+    ).not.toBeInTheDocument();
+  });
+
+  it("opens the parent row from a debrief's detail view", async () => {
+    const user = await renderRowsWithDetail(
+      [
+        makeListItem({ id: 5, mode: 'intraday' }),
+        makeListItem({ id: 4, mode: 'debrief', parent_id: 5 }),
+      ],
+      (id) =>
+        id === 4
+          ? { ...detailFixture, id: 4, mode: 'debrief', parent_id: 5 }
+          : { ...detailFixture, id },
+    );
+    await user.click(rowToggle(4));
+
+    await user.click(await screen.findByText(/← parent #5/));
+
+    await waitFor(() => {
+      expect(rowToggle(5)).toHaveAttribute('aria-expanded', 'true');
+    });
+    expect(rowToggle(4)).toHaveAttribute('aria-expanded', 'false');
+    expect(fetchUrls()).toContain('/api/periscope-chat-detail?id=5');
+  });
+
+  it('shows an annotation saved in the detail view on its row, without refetching the list', async () => {
+    const user = await renderRowsWithDetail(
+      [
+        makeListItem({ id: 5, prose_excerpt: 'Row five.' }),
+        makeListItem({ id: 4, prose_excerpt: 'Row four.' }),
+      ],
+      (id) => ({ ...detailFixture, id }),
+      {
+        '/api/periscope-chat-update': {
+          body: { id: 4, calibration_quality: 4, regime_tag: 'trap' },
+        },
+      },
+    );
+    await user.click(rowToggle(4));
+
+    await user.click(await screen.findByLabelText('4 stars'));
+
+    const stars = await within(rowToggle(4)).findByRole('img', {
+      name: 'calibration quality 4 of 5',
+    });
+    expect(stars).toHaveTextContent('★★★★');
+    expect(within(rowToggle(4)).getByText('trap')).toHaveClass(
+      'bg-red-900/40',
+      'text-red-300',
+    );
+    expect(within(rowToggle(5)).queryByRole('img')).not.toBeInTheDocument();
+    expect(within(rowToggle(5)).queryByText('trap')).not.toBeInTheDocument();
+    expect(fetchUrls().filter((u) => u.startsWith(LIST_URL))).toHaveLength(2);
+  });
+});
+
+describe('<PeriscopeChatHistory /> fetch failures and superseded requests', () => {
+  it('ignores a failed response to a dates request the refresh event superseded', async () => {
+    const held = holdFetch('abort-ignoring');
+    render(<PeriscopeChatHistory />);
+    expect(held.map((h) => h.url)).toEqual([`${LIST_URL}?dates=true`]);
+
+    publishSubmitted();
+    expect(held.map((h) => h.url)).toEqual([
+      `${LIST_URL}?dates=true`,
+      `${LIST_URL}?dates=true&_=1`,
+    ]);
+    expect(held[0]!.signal?.aborted).toBe(true);
+
+    await act(async () => {
+      held[0]!.resolve(jsonResponse({ error: 'late' }, 500));
+      held[1]!.resolve(jsonResponse({ dates: [APR30] }));
+    });
+    await settle();
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('option', { name: APR30_OPTION }),
+    ).toBeInTheDocument();
+  });
+
+  it('drops an OK dates response that lands after its request was superseded', async () => {
+    const held = holdFetch('abort-ignoring');
+    render(<PeriscopeChatHistory />);
+    publishSubmitted();
+
+    await act(async () => {
+      held[1]!.resolve(jsonResponse({ dates: [APR29] }));
+    });
+    await settle();
+    await act(async () => {
+      held[0]!.resolve(jsonResponse({ dates: [APR30] }));
+    });
+    await settle();
+
+    expect(
+      screen.getByRole('option', { name: APR29_OPTION }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('option', { name: APR30_OPTION }),
+    ).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      'the request rejects',
+      () => Promise.reject(new TypeError('Failed to fetch')),
+    ],
+    ['the body is not JSON', () => Promise.resolve(unparsableResponse(200))],
+  ])('shows "Failed to load dates" when %s', async (_label, respond) => {
+    globalThis.fetch = vi.fn(respond) as unknown as typeof globalThis.fetch;
+
+    render(<PeriscopeChatHistory />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /^Failed to load dates$/,
+    );
+    expect(
+      screen.queryByText(/no saved analyses yet/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it('treats an AbortError on the dates request as a cancelled load, not a failure', async () => {
+    globalThis.fetch = vi.fn(() =>
+      Promise.reject(abortError()),
+    ) as unknown as typeof globalThis.fetch;
+
+    render(<PeriscopeChatHistory />);
+    await settle();
+
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByText(/no saved analyses yet/i)).toBeInTheDocument();
+  });
+
+  it.each([
+    ['an error body', jsonResponse({ error: 'boom' }, 500), 'boom'],
+    ['an unparsable body', unparsableResponse(502), 'HTTP 502'],
+  ])(
+    'shows the failure of a non-OK rows response with %s, with no empty state under it',
+    async (_label, rowsResponse, message) => {
+      globalThis.fetch = vi.fn(async (url: RequestInfo) =>
+        String(url).includes('dates=true')
+          ? jsonResponse({ dates: [APR30] })
+          : rowsResponse,
+      ) as unknown as typeof globalThis.fetch;
+      const user = userEvent.setup();
+      render(<PeriscopeChatHistory />);
+
+      await pickDate(user, '2026-04-30', APR30_OPTION);
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        new RegExp(`^${message}$`),
+      );
+      expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+      expect(screen.queryByText(/^No rows for/)).not.toBeInTheDocument();
+    },
+  );
+
+  it("clears the previous date's rows, and shows no empty state, when the next date fails to load", async () => {
+    const fiveRows = Array.from({ length: 5 }, (_, i) =>
+      makeListItem({ id: i + 1, prose_excerpt: `Read number ${i + 1}.` }),
+    );
+    globalThis.fetch = vi.fn(async (url: RequestInfo) => {
+      const u = String(url);
+      if (u.includes('dates=true')) {
+        return jsonResponse({
+          dates: [{ ...APR30, total: 5, reads: 5 }, APR29],
+        });
+      }
+      if (u.includes('date=2026-04-29')) {
+        return jsonResponse({ error: 'boom' }, 500);
+      }
+      return jsonResponse({ items: fiveRows });
+    }) as unknown as typeof globalThis.fetch;
+    const user = userEvent.setup();
+    render(<PeriscopeChatHistory />);
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    expect(await screen.findByText('Read number 1.')).toBeInTheDocument();
+    expect(screen.getByText('5 rows')).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Date'), '2026-04-29');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/^boom$/);
+    expect(screen.queryAllByText(/Read number/)).toHaveLength(0);
+    expect(screen.queryByText('5 rows')).not.toBeInTheDocument();
+    expect(screen.queryByText('No rows for Apr 29.')).not.toBeInTheDocument();
+  });
+
+  it('shows only the rows of the date selected last, whichever response lands first', async () => {
+    const { held, user } = await mountWithHeldFetch('abort-ignoring');
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await user.selectOptions(screen.getByLabelText('Date'), '2026-04-29');
+    await waitFor(() => {
+      expect(held.map((h) => h.url)).toEqual([
+        `${LIST_URL}?dates=true`,
+        `${LIST_URL}?date=2026-04-30&limit=100`,
+        `${LIST_URL}?date=2026-04-29&limit=100`,
+      ]);
+    });
+
+    await act(async () => {
+      held[2]!.resolve(
+        jsonResponse({
+          items: [makeListItem({ id: 2, prose_excerpt: 'Row from the 29th.' })],
+        }),
+      );
+    });
+    await settle();
+    await act(async () => {
+      held[1]!.resolve(
+        jsonResponse({
+          items: [makeListItem({ id: 1, prose_excerpt: 'Row from the 30th.' })],
+        }),
+      );
+    });
+    await settle();
+
+    expect(screen.getByText('Row from the 29th.')).toBeInTheDocument();
+    expect(screen.queryByText('Row from the 30th.')).not.toBeInTheDocument();
+  });
+
+  it('keeps "Loading…" up when a superseded rows request aborts, until the newer one lands', async () => {
+    const { held, user } = await mountWithHeldFetch('abort-aware');
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await user.selectOptions(screen.getByLabelText('Date'), '2026-04-29');
+    await waitFor(() => expect(held).toHaveLength(3));
+    expect(held[1]!.signal?.aborted).toBe(true);
+    await settle();
+
+    expect(screen.getByText('Loading…')).toBeInTheDocument();
+
+    await act(async () => {
+      held[2]!.resolve(
+        jsonResponse({
+          items: [makeListItem({ id: 2, prose_excerpt: 'Row from the 29th.' })],
+        }),
+      );
+    });
+
+    expect(await screen.findByText('Row from the 29th.')).toBeInTheDocument();
+    expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['an Error', new Error('Failed to fetch'), 'Failed to fetch'],
+    ['a value that is not an Error', 'boom', 'Failed to load'],
+  ])(
+    'shows an alert when the rows request rejects with %s',
+    async (_label, reason, message) => {
+      const { held, user } = await mountWithHeldFetch('abort-aware');
+      await pickDate(user, '2026-04-30', APR30_OPTION);
+      await waitFor(() => expect(held).toHaveLength(2));
+
+      await act(async () => {
+        held[1]!.reject(reason);
+      });
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        new RegExp(`^${message}$`),
+      );
+      expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+    },
+  );
+
+  it('shows no alert when the rows request rejects with an AbortError', async () => {
+    const { held, user } = await mountWithHeldFetch('abort-aware');
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await waitFor(() => expect(held).toHaveLength(2));
+
+    await act(async () => {
+      held[1]!.reject(abortError());
+    });
+    await settle();
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
   });
 });
