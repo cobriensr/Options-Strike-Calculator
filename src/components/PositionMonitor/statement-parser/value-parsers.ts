@@ -42,6 +42,16 @@ export function parseCSVLine(line: string): string[] {
 }
 
 /**
+ * Read column `i` of a parsed row, or '' when the row is shorter. Every
+ * section parser reads its rows through this one accessor, so a guard that
+ * moves, a read one column further, or a `parseCSVLine` that stops emitting
+ * an empty trailing field gives '' instead of a TypeError on `undefined`.
+ */
+export function fieldAt(fields: readonly string[], i: number): string {
+  return fields[i] ?? '';
+}
+
+/**
  * Parse all currency formats:
  *  "1,800.00" → 1800
  *  ($150.00)  → -150

@@ -104,7 +104,7 @@ vi.mock('../_lib/api-helpers.js', () => ({
   }),
 }));
 
-import handler from '../cron/refresh-tracker-contracts.js';
+import handler, { evaluateAlerts } from '../cron/refresh-tracker-contracts.js';
 import logger from '../_lib/logger.js';
 import { reportCronRun } from '../_lib/axiom.js';
 
@@ -1460,6 +1460,57 @@ describe('refresh-tracker-contracts handler', () => {
       expect(tickColumns().underlyings).toEqual([null]);
       expect(alertInserts()).toEqual([]);
     });
+  });
+
+  // normalizeSpotAlerts drops an unknown operator before evaluateAlerts runs,
+  // so the handler never reaches evalSpotOp's default arm. A direct call with
+  // an operator outside the union does. The cast is in the test only.
+  describe('evaluateAlerts with an operator outside the union', () => {
+    const contract: Parameters<typeof evaluateAlerts>[0] = {
+      id: 5,
+      occ_symbol: 'SPY   260522C00600000',
+      ticker: 'SPY',
+      expiryDate: '2026-05-22',
+      entryPrice: 1.5,
+      upThresholds: [50],
+      downThresholds: [],
+      spotAlerts: [],
+    };
+
+    it.each(['!=', 'constructor', 'toString'])(
+      'fires no spot alert for op %j and keeps the contract other alerts',
+      (badOp) => {
+        const alerts = evaluateAlerts(
+          {
+            ...contract,
+            spotAlerts: [
+              { op: badOp as unknown as '>=', level: 1 },
+              { op: '>=', level: 595 },
+            ],
+          },
+          2.4, // +60% on a 1.5 entry: up_pct/50 fires
+          596.2,
+          '2026-05-19',
+        );
+
+        expect(alerts).toEqual([
+          {
+            contract_id: 5,
+            alert_type: 'up_pct',
+            threshold: 50,
+            price_at_fire: 2.4,
+            underlying_at_fire: 596.2,
+          },
+          {
+            contract_id: 5,
+            alert_type: 'spot_level',
+            threshold: 595,
+            price_at_fire: 2.4,
+            underlying_at_fire: 596.2,
+          },
+        ]);
+      },
+    );
   });
 
   // ── R4: a failed write is a failed run ─────────────────────────

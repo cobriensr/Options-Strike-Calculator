@@ -10,6 +10,7 @@ import type {
   TradeLeg,
 } from '../types';
 import {
+  fieldAt,
   parseCSVLine,
   parseCurrency,
   parsePercentage,
@@ -94,26 +95,26 @@ export function parseCashBalance(
     const fields = parseCSVLine(line);
     if (fields.length < 9) continue;
 
-    // parseCSVLine returns a dense array (it only pushes), so every index
-    // below the length guard exists and the `!` assertions are safe.
-    const typeStr = fields[2]!.trim();
+    // Every column below is read through fieldAt, so a row that comes up
+    // short reads '' rather than throwing.
+    const typeStr = fieldAt(fields, 2).trim();
     if (!['BAL', 'TRD', 'EXP', 'LIQ'].includes(typeStr)) continue;
 
     // Clean ref number — strip ="..." wrapper
-    let refNumber = fields[3]!;
+    let refNumber = fieldAt(fields, 3);
     const refMatch = /^="?(\d+)"?$/.exec(refNumber);
     if (refMatch?.[1]) refNumber = refMatch[1];
 
     entries.push({
-      date: parseShortDate(fields[0]!),
-      time: fields[1]!,
+      date: parseShortDate(fieldAt(fields, 0)),
+      time: fieldAt(fields, 1),
       type: typeStr as CashEntry['type'],
       refNumber: refNumber || null,
-      description: fields[4]!,
-      miscFees: parseCurrency(fields[5]!),
-      commissions: parseCurrency(fields[6]!),
-      amount: parseCurrency(fields[7]!),
-      balance: parseCurrency(fields[8]!),
+      description: fieldAt(fields, 4),
+      miscFees: parseCurrency(fieldAt(fields, 5)),
+      commissions: parseCurrency(fieldAt(fields, 6)),
+      amount: parseCurrency(fieldAt(fields, 7)),
+      balance: parseCurrency(fieldAt(fields, 8)),
     });
   }
 
@@ -159,21 +160,20 @@ export function parseOrderHistory(
     const fields = parseCSVLine(line);
     if (fields.length < 14) continue;
 
-    // Dense parseCSVLine result plus the length guard above: indexes 0-13
-    // exist, and index 14 is read only when length > 14.
-    const timePlaced = fields[2]!.trim();
-    const spread = fields[3]!.trim();
-    const side = fields[4]!.trim().toUpperCase();
-    const qtyStr = fields[5]!.trim();
-    const posEffect = fields[6]!.trim().toUpperCase();
-    const symbol = fields[7]!.trim();
-    const exp = fields[8]!.trim();
-    const strikeStr = fields[9]!.trim();
-    const type = fields[10]!.trim().toUpperCase();
-    const priceStr = fields[11]!.trim();
-    const orderType = fields[12]!.trim();
-    const tif = fields[13]!.trim();
-    const status = fields.length > 14 ? fields[14]!.trim() : '';
+    // Index 14 (Status) is absent from a 14-column row; fieldAt reads it as ''.
+    const timePlaced = fieldAt(fields, 2).trim();
+    const spread = fieldAt(fields, 3).trim();
+    const side = fieldAt(fields, 4).trim().toUpperCase();
+    const qtyStr = fieldAt(fields, 5).trim();
+    const posEffect = fieldAt(fields, 6).trim().toUpperCase();
+    const symbol = fieldAt(fields, 7).trim();
+    const exp = fieldAt(fields, 8).trim();
+    const strikeStr = fieldAt(fields, 9).trim();
+    const type = fieldAt(fields, 10).trim().toUpperCase();
+    const priceStr = fieldAt(fields, 11).trim();
+    const orderType = fieldAt(fields, 12).trim();
+    const tif = fieldAt(fields, 13).trim();
+    const status = fieldAt(fields, 14).trim();
 
     // Primary row has Time Placed populated
     if (timePlaced) {
@@ -185,7 +185,7 @@ export function parseOrderHistory(
         });
       }
 
-      const notes = fields[0]!.trim();
+      const notes = fieldAt(fields, 0).trim();
       const isReplacement = notes.includes('RE#');
 
       // Parse status detail (e.g. rejection reason)
@@ -282,21 +282,19 @@ export function parseTradeHistory(
 
     const fields = parseCSVLine(line);
 
-    // The startsWith(',') check above means a row has at least two fields, so
-    // fields[1] exists. A truncated row can lack the later columns, which
-    // keep their `?? ''` defaults.
-    const execTimeRaw = fields[1]!.trim();
-    const spread = (fields[2] ?? '').trim();
-    const side = (fields[3] ?? '').trim().toUpperCase();
-    const qtyStr = (fields[4] ?? '').trim();
-    const posEffect = (fields[5] ?? '').trim().toUpperCase();
-    const symbol = (fields[6] ?? '').trim();
-    const exp = (fields[7] ?? '').trim();
-    const strikeStr = (fields[8] ?? '').trim();
-    const type = (fields[9] ?? '').trim().toUpperCase();
-    const priceStr = (fields[10] ?? '').trim();
-    const netPriceStr = (fields[11] ?? '').trim();
-    const orderType = (fields[12] ?? '').trim();
+    // A truncated row can lack the later columns; fieldAt reads them as ''.
+    const execTimeRaw = fieldAt(fields, 1).trim();
+    const spread = fieldAt(fields, 2).trim();
+    const side = fieldAt(fields, 3).trim().toUpperCase();
+    const qtyStr = fieldAt(fields, 4).trim();
+    const posEffect = fieldAt(fields, 5).trim().toUpperCase();
+    const symbol = fieldAt(fields, 6).trim();
+    const exp = fieldAt(fields, 7).trim();
+    const strikeStr = fieldAt(fields, 8).trim();
+    const type = fieldAt(fields, 9).trim().toUpperCase();
+    const priceStr = fieldAt(fields, 10).trim();
+    const netPriceStr = fieldAt(fields, 11).trim();
+    const orderType = fieldAt(fields, 12).trim();
 
     // Primary row has Exec Time populated
     if (execTimeRaw) {
@@ -370,8 +368,10 @@ export function parseOptions(
   const legs: OpenLeg[] = [];
   let hasMark = false;
 
-  // Find header row
+  // Find header row. Keep the matched line itself so it is not read back out
+  // of `lines` by index.
   let headerIdx = -1;
+  let headerLine: string | undefined;
   for (let i = bounds.dataStart; i < bounds.dataEnd; i++) {
     const raw = lines[i];
     if (
@@ -381,12 +381,13 @@ export function parseOptions(
       raw.includes('Strike')
     ) {
       headerIdx = i;
+      headerLine = raw;
       break;
     }
   }
-  if (headerIdx < 0) return { legs, hasMark };
+  if (headerLine == null) return { legs, hasMark };
 
-  const headerFields = parseCSVLine(lines[headerIdx]!);
+  const headerFields = parseCSVLine(headerLine);
   const markIdx = headerFields.findIndex((f) => f.toLowerCase() === 'mark');
   const markValueIdx = headerFields.findIndex(
     (f) => f.toLowerCase() === 'mark value',
@@ -402,17 +403,15 @@ export function parseOptions(
     const fields = parseCSVLine(line);
     if (fields.length < 7) continue;
 
-    // Dense parseCSVLine result plus the length guard above: indexes 0-6
-    // exist.
-    const symbol = fields[0]!.trim();
+    const symbol = fieldAt(fields, 0).trim();
     if (!symbol) continue;
 
-    const optionCode = fields[1]!.trim();
-    const exp = fields[2]!.trim();
-    const strikeStr = fields[3]!.trim();
-    const type = fields[4]!.trim().toUpperCase();
-    const qtyStr = fields[5]!.trim();
-    const tradePriceStr = fields[6]!.trim();
+    const optionCode = fieldAt(fields, 1).trim();
+    const exp = fieldAt(fields, 2).trim();
+    const strikeStr = fieldAt(fields, 3).trim();
+    const type = fieldAt(fields, 4).trim().toUpperCase();
+    const qtyStr = fieldAt(fields, 5).trim();
+    const tradePriceStr = fieldAt(fields, 6).trim();
 
     const strike = Number.parseFloat(strikeStr);
     const qty = Number.parseInt(qtyStr.replace('+', ''), 10);
@@ -474,21 +473,19 @@ export function parsePnL(lines: string[], bounds: SectionBounds): PnLSummary {
     const fields = parseCSVLine(line);
     if (fields.length < 9) continue;
 
-    // Dense parseCSVLine result plus the length guard above: indexes 0-8
-    // exist.
-    const symbol = fields[0]!.trim();
-    const description = fields[1]!.trim();
+    const symbol = fieldAt(fields, 0).trim();
+    const description = fieldAt(fields, 1).trim();
 
     const entry: PnLEntry = {
       symbol,
       description,
-      plOpen: parseCurrency(fields[2]!),
-      plPct: parsePercentage(fields[3]!),
-      plDay: parseCurrency(fields[4]!),
-      plYtd: parseCurrency(fields[5]!),
-      plDiff: parseCurrency(fields[6]!),
-      marginReq: parseCurrency(fields[7]!),
-      markValue: parseCurrency(fields[8]!),
+      plOpen: parseCurrency(fieldAt(fields, 2)),
+      plPct: parsePercentage(fieldAt(fields, 3)),
+      plDay: parseCurrency(fieldAt(fields, 4)),
+      plYtd: parseCurrency(fieldAt(fields, 5)),
+      plDiff: parseCurrency(fieldAt(fields, 6)),
+      marginReq: parseCurrency(fieldAt(fields, 7)),
+      markValue: parseCurrency(fieldAt(fields, 8)),
     };
 
     if (description === 'OVERALL TOTALS') {
@@ -516,10 +513,8 @@ export function parseAccountSummarySection(
     const fields = parseCSVLine(line);
     if (fields.length < 2) continue;
 
-    // Dense parseCSVLine result plus the length guard above: indexes 0-1
-    // exist.
-    const key = fields[0]!.trim();
-    const value = parseCurrency(fields[1]!);
+    const key = fieldAt(fields, 0).trim();
+    const value = parseCurrency(fieldAt(fields, 1));
     summary[key] = value;
   }
 

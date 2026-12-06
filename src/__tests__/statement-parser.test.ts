@@ -24,6 +24,7 @@ import {
   parsePnL,
   parseAccountSummarySection,
 } from '../components/PositionMonitor/statement-parser/section-parsers';
+import { fieldAt } from '../components/PositionMonitor/statement-parser/value-parsers';
 import type {
   AccountSummary,
   CashEntry,
@@ -264,6 +265,18 @@ describe('parseCSVLine', () => {
 
   it('trims whitespace from fields', () => {
     expect(parseCSVLine(' a , b , c ')).toEqual(['a', 'b', 'c']);
+  });
+});
+
+describe('fieldAt', () => {
+  it.each([
+    { name: 'the first index', fields: ['a', 'b', 'c'], i: 0, expected: 'a' },
+    { name: 'the last index', fields: ['a', 'b', 'c'], i: 2, expected: 'c' },
+    { name: 'an empty field', fields: ['a', '', 'c'], i: 1, expected: '' },
+    { name: 'an index past a short row', fields: ['a'], i: 3, expected: '' },
+    { name: 'any index of an empty row', fields: [], i: 0, expected: '' },
+  ])('reads $name', ({ fields, i, expected }) => {
+    expect(fieldAt(fields, i)).toBe(expected);
   });
 });
 
