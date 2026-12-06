@@ -63,7 +63,7 @@ Hold pushes that touch `uw-stream/` or `sidecar/` until after the 15:00 CT close
 
 ## Testing
 
-As of 2026-12-05: **about 25,600 Vitest tests in 848 files** for the app (`src/` and `api/`), plus **7,092 Vitest tests in 123 files** under `scripts/_lib/`, which run on their own (`npm run test:scripts`, config `vitest.scripts.config.ts`), and 43 Playwright spec files (three browser projects: CI runs Chromium, the nightly job runs all three), all type-checked in strict mode. Coverage on the 2026-12-05 `npm run test:coverage` run, which covers the app tests only: 96.5% statements / 90.7% branches / 97.6% functions / 97.9% lines. Python, as of 2026-10-29 (not recounted): 97 pytest files across ml (51), uw-stream (27), sidecar (10) and nightly (9).
+As of 2026-12-05: **about 25,600 Vitest tests in 848 files** for the app (`src/` and `api/`), plus **7,092 Vitest tests in 123 files** under `scripts/_lib/`, which run on their own (`npm run test:scripts`, config `vitest.scripts.config.ts`), and 43 Playwright spec files (three browser projects: CI runs Chromium, the nightly job runs all three). `src/` and `api/` are type-checked in strict mode; of the `scripts/_lib` tests, only the TypeScript ones that `tsconfig.scripts.json` lists are, and the `.mjs` ones are not. Coverage on the 2026-12-05 `npm run test:coverage` run, which covers the app tests only: 96.5% statements / 90.7% branches / 97.6% functions / 97.9% lines. Python, counted on 2026-12-05 as files on disk under each tree's own pytest config: 170 pytest files, which are ml 61 (`ml/tests`, `test_*.py`), the root `scripts/` tests 31 (`scripts/test_*.py` and `scripts/ws-canary/test_canary.py`, run by the ml job from the repo root), sidecar 12 (`sidecar/tests`), uw-stream 41 (`uw-stream/tests`) and nightly 25 (`nightly/tests`). The nightly job also re-runs 20 of the ml and `scripts/` files against its own pins; they are counted once.
 
 ### Unit Tests (Vitest)
 
@@ -146,7 +146,7 @@ Every axe scan runs on Chromium only.
 ### ML Tests (pytest)
 
 ```bash
-make -C ml test       # 54 test files in ml/tests/
+make -C ml test       # 61 test files in ml/tests/
 make -C ml test-cov   # same, failing under 70% coverage
 ```
 
@@ -164,11 +164,11 @@ make -C ml test-cov   # same, failing under 70% coverage
 
 ### Service Tests (pytest)
 
-- **sidecar**: 10 files. `make -C sidecar test-cov`; no coverage gate.
-- **uw-stream**: 27 files. CI runs `ruff check`, `ruff format --check` and `pytest --cov`, with no gate.
-- **nightly**: 9 files. CI runs `ruff check`, `ruff format --check` and `pytest --cov`, with no coverage gate; `pyproject.toml` makes pytest fail on any warning.
+- **sidecar**: 12 files. `make -C sidecar test-cov`; no coverage gate.
+- **uw-stream**: 41 files. CI runs `ruff check`, `ruff format --check` and `pytest --cov`, with no gate.
+- **nightly**: 25 files. CI runs `ruff check`, `ruff format --check` and `pytest --cov`, with no coverage gate; `pyproject.toml` makes pytest fail on any warning.
 
-`make py-test-cov` (root `Makefile`) runs ml, sidecar and uw-stream; nightly runs on its own (`cd nightly && python -m pytest`). `npm run review:python` runs ml and sidecar. Six more test files sit outside any suite and CI: `scripts/test_*.py` (5) and `scripts/ws-canary/test_canary.py`.
+`make py-test-cov` (root `Makefile`) runs ml, sidecar and uw-stream; nightly runs on its own (`cd nightly && python -m pytest`). `npm run review:python` runs ml and sidecar. Thirty-one more test files sit outside those commands: `scripts/test_*.py` (30) and `scripts/ws-canary/test_canary.py`. CI's ml job runs them from the repo root (`python -m pytest scripts/test_*.py scripts/ws-canary/test_canary.py`), where `scripts/conftest.py` loads.
 
 ---
 

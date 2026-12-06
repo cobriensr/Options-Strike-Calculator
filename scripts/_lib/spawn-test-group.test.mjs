@@ -26,7 +26,8 @@ import scriptsConfig, {
  * is missing from its config's spawn list (SPAWN_TEST_FILES or
  * SCRIPTS_SPAWN_TEST_FILES), when an entry has no file, and when a config's
  * two projects stop splitting its test files exactly. They also fail when a
- * test file is in both configs, since it would run twice, and when the app
+ * test file is in both configs, since it would run twice, when one is in
+ * neither, since it would never run, and when the app
  * config sets `passWithNoTests`, which would let the old habit `npx vitest run
  * scripts/_lib/<file>` pass with zero tests instead of failing. The same idea as
  * coverage-thresholds.test.mjs, which fails when a coverage glob matches no
@@ -666,19 +667,46 @@ describe('the two configs together', () => {
     expect(TEST_INCLUDE.filter(outside), 'the app globs').toEqual([]);
     expect(everyTestFile.filter(outside), 'the app test files').toEqual([]);
     expect(SPAWN_TEST_FILES.filter(outside), 'the app spawn list').toEqual([]);
-    // Both api/ entries it had before the scripts ones left.
-    expect(SPAWN_TEST_FILES).toEqual(
-      expect.arrayContaining([
-        'api/__tests__/no-database-guard.test.ts',
-        'api/__tests__/vercel-ignore-command.test.ts',
-      ]),
-    );
+    // The two api/ entries it had before the scripts ones left. Adding a
+    // spawner means editing this list anyway, so the pin is exact.
+    expect(SPAWN_TEST_FILES).toEqual([
+      'api/__tests__/no-database-guard.test.ts',
+      'api/__tests__/vercel-ignore-command.test.ts',
+    ]);
   });
 
   it('put no test file in both', () => {
     expect(
       everyTestFile.filter((file) => SCRIPTS.testFiles.includes(file)),
     ).toEqual([]);
+  });
+
+  // A test file that neither config's glob matches (a `scripts/foo.test.mjs`
+  // outside `_lib`, a `.test.tsx` under `scripts/_lib`, a `.test.mjs` under
+  // `api/`) would never run, and nothing would say so. The broad glob reads the
+  // file system only: a child process here would put this file in the spawn
+  // list. e2e/ holds Playwright specs, run by `npm run test:e2e`; the Python
+  // trees run pytest; `.worktrees/` (a dot folder, which tinyglobby skips
+  // anyway) holds copies of this repo that the main folder carries.
+  it('leave no test file for neither config to collect', () => {
+    const everyFile = filesOf({
+      include: ['**/*.{test,spec}.{ts,tsx,mjs}'],
+      exclude: [
+        ...configDefaults.exclude,
+        'e2e/**',
+        'ml/**',
+        'sidecar/**',
+        'uw-stream/**',
+        'nightly/**',
+        '.worktrees/**',
+      ],
+    });
+    const collected = [...APP.testFiles, ...SCRIPTS.testFiles].sort(byName);
+    expect(
+      everyFile.filter((file) => !collected.includes(file)),
+      'no config collects these test files: move them under src/, api/ or scripts/_lib/, or widen a config include',
+    ).toEqual([]);
+    expect(everyFile).toEqual(collected);
   });
 
   it('never let the app config pass with no test files', () => {
