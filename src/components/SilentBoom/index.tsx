@@ -38,7 +38,6 @@ import {
   type SilentBoomAlert,
   type SilentBoomAskPctBand,
   type SilentBoomBurstColor,
-  type SilentBoomDteBucket,
   type SilentBoomExitPolicy,
   type SilentBoomSortMode,
   type SilentBoomTod,
@@ -317,7 +316,6 @@ interface ExportUrlParams {
   minVolOi?: number;
   minScore?: number | null;
   tod?: SilentBoomTod | null;
-  dte?: SilentBoomDteBucket | null;
   burst?: SilentBoomBurstColor | null;
   askPctBand?: SilentBoomAskPctBand | null;
 }
@@ -336,7 +334,6 @@ const buildExportUrl = (params: ExportUrlParams): string => {
   }
   if (params.minScore != null) sp.set('minScore', String(params.minScore));
   if (params.tod) sp.set('tod', params.tod);
-  if (params.dte) sp.set('dte', params.dte);
   if (params.burst) sp.set('burst', params.burst);
   if (params.askPctBand) sp.set('askPctBand', params.askPctBand);
   return `/api/silent-boom-export?${sp.toString()}`;
@@ -539,10 +536,6 @@ export function SilentBoomSection({
     0,
     intPersistOpts,
   );
-  // Legacy bucket state retained for type compatibility with the hook's
-  // `dte` field. Now hard-wired to null; the numeric `minDte` controls
-  // the filter exclusively from this component.
-  const dteFilter: SilentBoomDteBucket | null = null;
   const [burstFilter, setBurstFilter] = useState<SilentBoomBurstColor | null>(
     null,
   );
@@ -659,7 +652,6 @@ export function SilentBoomSection({
     tickerFilter,
     optionTypeFilter,
     todFilter,
-    dteFilter,
     minDte,
     minPremiumK,
     burstFilter,
@@ -704,7 +696,6 @@ export function SilentBoomSection({
     ticker: tickerFilter,
     optionType: optionTypeFilter,
     tod: todFilter,
-    dte: dteFilter,
     minDte,
     minPremium: minPremiumK * 1000,
     hideLatePm,
@@ -742,7 +733,6 @@ export function SilentBoomSection({
     historical: isHistorical,
     optionType: optionTypeFilter,
     tod: todFilter,
-    dte: dteFilter,
     minDte,
     minPremium: minPremiumK * 1000,
     hideLatePm,
@@ -1058,7 +1048,6 @@ export function SilentBoomSection({
   const [tickerExpandedMap, setTickerExpandedMap] = useState<
     Record<string, boolean>
   >(() => {
-    if (typeof window === 'undefined') return {};
     try {
       const raw = window.localStorage.getItem(TICKER_EXPANDED_LS_KEY);
       if (!raw) return {};
@@ -1078,7 +1067,6 @@ export function SilentBoomSection({
     }
   });
   useEffect(() => {
-    if (typeof window === 'undefined') return;
     try {
       window.localStorage.setItem(
         TICKER_EXPANDED_LS_KEY,
@@ -1695,7 +1683,6 @@ export function SilentBoomSection({
                   minVolOi,
                   minScore: CONVICTION_TO_MIN_SCORE[convictionFloor],
                   tod: todFilter,
-                  dte: dteFilter,
                   burst: burstFilter,
                   askPctBand,
                 })}
@@ -1860,15 +1847,6 @@ export function SilentBoomSection({
                 {todFilter && (
                   <span className="ml-2 text-orange-300/80">
                     {todFilter} only
-                  </span>
-                )}
-                {dteFilter && (
-                  <span className="ml-2 text-blue-300/80">
-                    {dteFilter === '0'
-                      ? '0DTE only'
-                      : dteFilter === '1-3'
-                        ? '1-3D only'
-                        : '4D+ only'}
                   </span>
                 )}
                 {burstFilter && (
