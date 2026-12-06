@@ -93,15 +93,15 @@ const compactMagnitude = (
 /**
  * The magnitude text of a negative figure that rounded to nothing is "0".
  * Such a figure takes no minus sign (−0.3 reads "0", not "−0"), the same
- * rule fmtHeaderVol applies by signing the rounded value.
+ * rule headerVol applies by signing the rounded value.
  */
 const ROUNDED_TO_ZERO = '0';
 
 /**
- * A crosshair figure: its text and whether that text carries a minus. The
- * minus is decided once, from the rounded magnitude, so a caller that colors
- * the figure reads `negative` and can never disagree with the text (a Δ of
- * −0.3 prints "+$0", so it must not be colored as a loss).
+ * A signed figure (crosshair strip or header): its text and whether that text
+ * carries a minus. The minus is decided once, from the rounded value, so a
+ * caller that colors the figure reads `negative` and can never disagree with
+ * the text (a Δ of −0.3 prints "+$0", so it must not be colored as a loss).
  */
 interface SignedFigure {
   text: string;
@@ -130,27 +130,33 @@ const figureColor = ({ negative }: SignedFigure): string =>
   negative ? 'text-rose-300' : 'text-emerald-300';
 
 /**
- * Compact premium formatter for the inline header — matches the UW chart's
+ * Compact premium figure for the inline header — matches the UW chart's
  * top strip ("656K", "-76.1M"): negatives carry a "-", positives are bare,
- * no "$" prefix (the colored dot already labels the series).
+ * no "$" prefix (the colored dot already labels the series). `negative` is
+ * the printed minus, so the signed Δ$ colors itself from it.
  */
-const fmtHeaderPremium = (n: number): string => {
+const headerPremium = (n: number): SignedFigure => {
   // U+2212 minus (not ASCII hyphen) to match the crosshair-tooltip
   // figures (signedDollar/signedVol) in this same component.
   const magnitude = compactMagnitude(Math.abs(n), 0, 1);
-  const sign = n < 0 && magnitude !== ROUNDED_TO_ZERO ? '−' : '';
-  return `${sign}${magnitude}`;
+  const negative = n < 0 && magnitude !== ROUNDED_TO_ZERO;
+  return { text: `${negative ? '−' : ''}${magnitude}`, negative };
 };
 
-/** Net-volume formatter for the header — raw integer with thousands commas
+/** Net-volume figure for the header — raw integer with thousands commas
  *  ("−55,440"), matching UW's "Vol:" readout. Builds the sign explicitly
  *  with a U+2212 minus so the glyph matches the rest of the component and
- *  a rounded −0 never renders as "-0". */
-const fmtHeaderVol = (n: number): string => {
+ *  a rounded −0 never renders as "-0". `negative` is the printed minus. */
+const headerVol = (n: number): SignedFigure => {
   const rounded = Math.round(n);
   const abs = Math.abs(rounded).toLocaleString('en-US');
-  return rounded < 0 ? `−${abs}` : abs;
+  const negative = rounded < 0;
+  return { text: negative ? `−${abs}` : abs, negative };
 };
+
+/** Text color for a signed header figure: red for a minus, else green. */
+const headerFigureColor = ({ negative }: SignedFigure): string =>
+  negative ? 'text-red-300' : 'text-green-300';
 
 /** Freshness label for the header — "M/D h:mm AM" in CT, from the last tick. */
 const fmtHeaderTime = (iso: string): string => {
@@ -376,10 +382,13 @@ function TickerNetFlowChartInner({
       spot: candles.at(-1)?.close ?? null,
       ncp: last.cumNcp, // cumulative net call premium $
       npp: last.cumNpp, // cumulative net put premium $
-      diff: last.cumNcp - last.cumNpp, // premium divergence (Δ$)
+      // Premium divergence (Δ$), formatted once: the header prints its text
+      // and takes its color from the same figure.
+      diff: headerPremium(last.cumNcp - last.cumNpp),
       ncv: last.cumNcv, // cumulative net call volume (contracts)
       npv: last.cumNpv, // cumulative net put volume (contracts)
-      diffVol: last.cumNcv - last.cumNpv, // volume divergence (Δv) = bottom pane
+      // Volume divergence (Δv) = bottom pane, formatted once the same way.
+      diffVol: headerVol(last.cumNcv - last.cumNpv),
     };
   }, [series, candles]);
 
@@ -835,7 +844,7 @@ function TickerNetFlowChartInner({
             />
             <span className="text-neutral-400">NCP</span>
             <span className="text-neutral-100">
-              {fmtHeaderPremium(headerStats.ncp)}
+              {headerPremium(headerStats.ncp).text}
             </span>
             <SrHint>{NCP_TOOLTIP}</SrHint>
           </span>
@@ -849,19 +858,15 @@ function TickerNetFlowChartInner({
             />
             <span className="text-neutral-400">NPP</span>
             <span className="text-neutral-100">
-              {fmtHeaderPremium(headerStats.npp)}
+              {headerPremium(headerStats.npp).text}
             </span>
             <SrHint>{NPP_TOOLTIP}</SrHint>
           </span>
           {/* Premium divergence — derived, signed color, no dot. */}
           <span title={PREMIUM_DIVERGENCE_TOOLTIP}>
             <span className="text-neutral-400">Δ$</span>{' '}
-            <span
-              className={
-                headerStats.diff >= 0 ? 'text-green-300' : 'text-red-300'
-              }
-            >
-              {fmtHeaderPremium(headerStats.diff)}
+            <span className={headerFigureColor(headerStats.diff)}>
+              {headerStats.diff.text}
             </span>
             <SrHint>{PREMIUM_DIVERGENCE_TOOLTIP}</SrHint>
           </span>
@@ -870,14 +875,14 @@ function TickerNetFlowChartInner({
           <span title={NCV_TOOLTIP}>
             <span className="text-neutral-400">NCV</span>{' '}
             <span className="text-neutral-100">
-              {fmtHeaderVol(headerStats.ncv)}
+              {headerVol(headerStats.ncv).text}
             </span>
             <SrHint>{NCV_TOOLTIP}</SrHint>
           </span>
           <span title={NPV_TOOLTIP}>
             <span className="text-neutral-400">NPV</span>{' '}
             <span className="text-neutral-100">
-              {fmtHeaderVol(headerStats.npv)}
+              {headerVol(headerStats.npv).text}
             </span>
             <SrHint>{NPV_TOOLTIP}</SrHint>
           </span>
@@ -892,12 +897,8 @@ function TickerNetFlowChartInner({
               className="inline-block h-1.5 w-1.5 rounded-full bg-slate-400"
             />
             <span className="text-neutral-400">Δv</span>
-            <span
-              className={
-                headerStats.diffVol >= 0 ? 'text-green-300' : 'text-red-300'
-              }
-            >
-              {fmtHeaderVol(headerStats.diffVol)}
+            <span className={headerFigureColor(headerStats.diffVol)}>
+              {headerStats.diffVol.text}
             </span>
             <SrHint>{NET_VOLUME_TOOLTIP}</SrHint>
           </span>

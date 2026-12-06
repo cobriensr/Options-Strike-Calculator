@@ -1598,6 +1598,79 @@ describe('TickerNetFlowChart: compact formats at unit boundaries', () => {
 });
 
 // ============================================================
+// HEADER Δ COLORS FOLLOW THE PRINTED FIGURE
+// ============================================================
+// The header's Δ$ and Δv were colored by the raw sign, so a value that rounds
+// to zero printed "0" in red. The color reads the same rounded figure the
+// text does: a figure that prints no minus is green, one that prints a minus
+// is red.
+
+describe('TickerNetFlowChart: header Δ colors', () => {
+  const headerFor = (value: number) => (
+    <TickerNetFlowChart
+      series={[
+        makeTick({
+          ts: '2026-05-08T14:30:00Z',
+          cumNcp: 0,
+          cumNpp: 0,
+          cumNcv: 0,
+          cumNpv: 0,
+        }),
+        makeTick({
+          ts: '2026-05-08T14:31:00Z',
+          cumNcp: value,
+          cumNpp: 0,
+          cumNcv: value,
+          cumNpv: 0,
+        }),
+      ]}
+      candles={[]}
+      symbol="SPY"
+      ariaLabel="t"
+    />
+  );
+  // NPP and NPV are 0, so Δ$ and Δv both equal the value.
+  const readDeltas = () => {
+    const premium = screen.getByText('Δ$').nextElementSibling;
+    const volume = screen.getByText('Δv').nextElementSibling;
+    return {
+      premiumText: premium?.textContent,
+      premiumClass: premium?.className,
+      volumeText: volume?.textContent,
+      volumeClass: volume?.className,
+    };
+  };
+
+  it.each([
+    [0, 'text-green-300', 'text-green-300'],
+    [-0.3, 'text-green-300', 'text-green-300'],
+    [-0.49, 'text-green-300', 'text-green-300'],
+    // The two header formatters round -0.5 differently (premium away from
+    // zero, to "−1"; volume by Math.round, to "0"), and each color follows
+    // its own text.
+    [-0.5, 'text-red-300', 'text-green-300'],
+    [-0.6, 'text-red-300', 'text-red-300'],
+    [-10, 'text-red-300', 'text-red-300'],
+    [10, 'text-green-300', 'text-green-300'],
+  ])(
+    'colors the header Δ$ and Δv of %d by the figure they print (%s, %s)',
+    (value, premiumClass, volumeClass) => {
+      render(headerFor(value));
+      const deltas = readDeltas();
+      expect(deltas.premiumClass).toContain(premiumClass);
+      expect(deltas.volumeClass).toContain(volumeClass);
+    },
+  );
+
+  it('gives a value that rounds to zero the same text and classes as an exact zero', () => {
+    const { rerender } = render(headerFor(0));
+    const exactZero = readDeltas();
+    rerender(headerFor(-0.3));
+    expect(readDeltas()).toEqual(exactZero);
+  });
+});
+
+// ============================================================
 // CT TIME FORMATTING ON THE AXIS AND IN THE CROSSHAIR TOOLTIP
 // ============================================================
 
