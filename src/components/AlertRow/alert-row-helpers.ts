@@ -183,8 +183,10 @@ export const computeTapeStats = (
  * closed), or null when the alert carries no average hold. The type says
  * `number`, but the feeds are `z.looseObject` payloads and a row can come
  * back from localStorage, so nothing at the client guarantees the field. A
- * missing one leaves the EXIT chip without a countdown; without the guard the
- * countdown would be NaN.
+ * missing or null hold leaves the EXIT chip without a countdown. The guard
+ * covers both: an `undefined` hold would make the countdown NaN, and a `null`
+ * one would count as 0 minutes, which `computeExitNow` reads as an expired
+ * hold and paints a false EXIT chip (`remainingMin <= 0` is expired).
  */
 export const holdRemainingMin = (
   anchorIso: string,
