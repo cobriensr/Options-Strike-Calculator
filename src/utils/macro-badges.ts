@@ -14,6 +14,8 @@
  * JSX can render them with the same template.
  */
 
+import type { OptionType } from '../types/index.js';
+
 export interface MacroBadgeView {
   label: string;
   cls: string;
@@ -72,4 +74,21 @@ export function deltaFromAtFire(
   if (ncp == null || npp == null) return null;
   if (!Number.isFinite(ncp) || !Number.isFinite(npp)) return null;
   return ncp - npp;
+}
+
+/**
+ * The hide-counter-flow rule, shared by the Silent Boom and Lottery
+ * Finder sections. A call is counter-flow when the ticker's fire-time
+ * NCP sits below its NPP, a put when NCP sits above NPP. A missing or
+ * non-finite snapshot (`deltaFromAtFire` gives null) and a flat delta
+ * are never counter-flow, so the filter keeps those rows.
+ */
+export function isCounterFlowAtFire(
+  optionType: OptionType,
+  ncp: number | null | undefined,
+  npp: number | null | undefined,
+): boolean {
+  const delta = deltaFromAtFire(ncp, npp);
+  if (delta == null) return false;
+  return optionType === 'C' ? delta < 0 : delta > 0;
 }

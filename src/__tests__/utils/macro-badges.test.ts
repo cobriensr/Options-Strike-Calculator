@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   deltaFromAtFire,
   flowBadge,
+  isCounterFlowAtFire,
   tideBadge,
   type MacroBadgeView,
 } from '../../utils/macro-badges.js';
@@ -38,6 +39,40 @@ describe('deltaFromAtFire', () => {
     expect(deltaFromAtFire(Number.NaN, 1_000_000)).toBeNull();
     expect(deltaFromAtFire(1_000_000, Number.POSITIVE_INFINITY)).toBeNull();
   });
+});
+
+describe('isCounterFlowAtFire', () => {
+  // A call is counter-flow when the ticker's fire-time NCP sits below its
+  // NPP (put premium leads), a put when NCP sits above NPP. A missing
+  // snapshot, a non-finite input or a flat delta is never counter-flow, so
+  // the hide filter keeps those rows.
+  it.each([
+    ['both null', 'C', null, null, false],
+    ['both null', 'P', null, null, false],
+    ['ncp null only', 'C', null, 5_000_000, false],
+    ['ncp null only', 'P', null, 5_000_000, false],
+    ['npp null only', 'C', 5_000_000, null, false],
+    ['npp null only', 'P', 5_000_000, null, false],
+    ['ncp undefined', 'C', undefined, 5_000_000, false],
+    ['npp undefined', 'P', 5_000_000, undefined, false],
+    ['NaN ncp', 'C', Number.NaN, 5_000_000, false],
+    ['NaN ncp', 'P', Number.NaN, 5_000_000, false],
+    ['infinite npp', 'C', 5_000_000, Number.POSITIVE_INFINITY, false],
+    ['infinite npp', 'P', 5_000_000, Number.NEGATIVE_INFINITY, false],
+    ['flat delta (0)', 'C', 5_000_000, 5_000_000, false],
+    ['flat delta (0)', 'P', 5_000_000, 5_000_000, false],
+    ['flat delta (-0)', 'C', -0, 0, false],
+    ['flat delta (-0)', 'P', -0, 0, false],
+    ['call with NCP above NPP', 'C', 6_000_000, 2_000_000, false],
+    ['call with NCP below NPP', 'C', 2_000_000, 6_000_000, true],
+    ['put with NCP above NPP', 'P', 6_000_000, 2_000_000, true],
+    ['put with NCP below NPP', 'P', 2_000_000, 6_000_000, false],
+  ] as const)(
+    '%s, option type %s',
+    (_label, optionType, ncp, npp, expected) => {
+      expect(isCounterFlowAtFire(optionType, ncp, npp)).toBe(expected);
+    },
+  );
 });
 
 describe('tideBadge', () => {
