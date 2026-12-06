@@ -289,3 +289,74 @@ None. No table, migration, env var or outside API.
 - New tests for the five files that lose coverage.
 - Sharding the scripts job. At about 4 min it is off the critical path.
 - The `ml/`, `sidecar/`, `uw-stream/` and `nightly/` pytest suites.
+
+## As built (2026-12-05)
+
+**Commits on main:**
+
+| Commit | What |
+| --- | --- |
+| `04c0c4d71` | This spec and its plan |
+| `1add9ff83` | Phase 1: `vitest.scripts.config.ts` and `npm run test:scripts`; the baseline gate is in its body |
+| `720cee21d` | Phase 1 review fix: the spawn-test-group check builds the scripts set from the scripts config |
+| `23486a079` | Phase 2: the `scripts-vitest` stage, `review-gate.mjs stage <id>` and the summary's scripts zone |
+| `814f25772` | Phase 2 review fixes: a failed stage marker shows in the summary, and the marker tests are tighter |
+| `23b34673b` | Phase 2: `review:steps` segments 9 and 10, the plan line's Vitest brackets, `chainFor`, and CI's Scripts Tests (Vitest) job |
+| `957e0edcc` | Phase 3: docs, pushed together with Phase 4 so they never described a state main didn't have |
+| `75a0efa5a` | Phase 4: the app config drops the scripts tests, with 13 review fixes folded in (listed in its body) |
+| `42c113cc0` | Phase 4 review fixes: exact spawn pins, a check that every test file has a config, Python counts |
+| `8f5ff7d85` | Re-review fixes: the nightly re-run count and the ML test table |
+
+**Deviations.**
+
+- The `review:steps` edit needed the owner's direct OK: auto mode's permission check holds changes to the gate's own chain for a human.
+- After `814f25772`, review fixes rode in a later task's commit instead of their own gated commit: every task here touched global paths, so each gate was a full one of about 14 min. That is why `75a0efa5a` carries 13 of them, from four earlier reviews and reports.
+- The review added three hardenings to `gate-plan.mjs`. `parsePlanLine` returns null for brackets on a label with no tested area (`docs [vitest]`). `chainFor` throws when the plan's Vitest stages differ from the stages its extra tests need. One frozen `TESTED_AREAS` list serves both.
+- `spawn-test-group.test.mjs` gained a guard the spec didn't list. Every `*.{test,spec}.{ts,tsx,mjs}` file outside `node_modules`, `e2e/`, `.worktrees/` and the Python trees must belong to exactly one of the two configs.
+- `test-environment-lines.test.mjs` no longer checks the scripts tests' environment line, as designed. The scripts config sets `environment: 'node'` for all of them.
+- Phase 5's measured full gate is Phase 4's own gate (plan `full`, the final config), not a separate `--full` run.
+- The failing-test probe ran as an untracked file in the worktree, as the plan says, rather than in a scratch copy.
+
+**Acceptance.**
+
+1. `npm run test:coverage`: 848 files (847 passed, 1 skipped), 25,598 tests, no `scripts/` row. `All files` 96.50 / 90.71 / 97.63 / 97.85, and every threshold passes. This matches the Measured section exactly.
+2. The scripts tests: 123 files and 7,093 tests pass. That is the 120 files of this spec plus three added since.
+3. A full `npm run review` (Phase 4) shows `vitest` (848 files) and `scripts tests` (123 files) passing, each with its own totals.
+4. A scripts-only change plans `scripts [scripts-vitest]`, or `scripts+docs [scripts-vitest]` with docs, and skips vite build, the app run and the coverage floor. Its chain runs `vitest run --config vitest.scripts.config.ts`. The gate for `8f5ff7d85` (`scripts+docs [scripts-vitest]`) took 4 min 38 s, against 14 min 21 s for the full one.
+5. In CI run 47577805270 (`23b34673b`), Scripts Tests (Vitest) passed, and `app` started at 22:42:19 UTC, after Scripts Tests (22:39:13) and the last shard (22:42:17).
+6. The probe, an untracked `scripts/_lib/zz-probe-fail.test.mjs` with `expect(1).toBe(2)` on top of `8f5ff7d85`:
+   - `npm run test:scripts` exits 1 (1 failed, 123 passed);
+   - `npm run review` plans `scripts [scripts-vitest]` and exits 1;
+   - the summary marks `scripts tests` failed and names the test, and the seal is not reached.
+
+   The file was deleted after, and the tree was clean.
+
+**Local gate (one full run each).**
+
+| | Before (Phase 1) | After (Phase 4) |
+| --- | --- | --- |
+| App Vitest run | 536.31 s, 971 files (scripts included) | 314.76 s, 848 files |
+| Scripts tests | inside the app run | 250.44 s, 123 files |
+| Whole chain | 821 s (13:41) | 861 s (14:21) |
+
+- The full gate grew by 40 s, under the 2 min limit. The time went to the scripts tests: they no longer share the app run's workers and now run after it. On their own they take 250 to 272 s.
+
+**CI (the first two runs after Phase 4).**
+
+| | Run 1 (47584708600, `75a0efa5a`) | Run 2 (47585770140, `42c113cc0`) |
+| --- | --- | --- |
+| Push → Deploy Gate done | 7:12 | 7:33 |
+| Scripts Tests (Vitest) | 3:20 | 2:54 |
+| App Tests shards 1–4 | 5:28, 2:40, 2:58, 3:07 | 4:19, 2:55, 2:36, 2:48 |
+| App Checks | 3:22 | 5:21 |
+| App Quality Gate | 1:13 | 1:30 |
+| Waited for a runner | none (1–2 s per job) | none (1–2 s per job) |
+| Jobs run | 16 (the push edited `ci.yml`) | 11; E2E, sidecar, uw-stream and nightly skipped by path filter |
+
+- Scripts Tests finished before the slowest app job in both runs, so it is off the critical path. Push → Deploy Gate stays in the CI test split's 6.9 to 8.1 min range.
+- The slowest job was shard 1 in run 1 and App Checks in run 2.
+
+**Left open.**
+
+- Test output still carries pino `Redis not configured` warnings (65 in the scripts run, 46 in the app run) and `feature value does not fit` warnings, from existing error-path tests. The split only moved them into their own run.
+- The every-test-file guard skips the Python trees, so a JS or TS test file put under `ml/`, `sidecar/`, `uw-stream/` or `nightly/` would be collected by neither config, and nothing would report it. No such file exists.
