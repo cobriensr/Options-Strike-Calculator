@@ -1404,6 +1404,156 @@ describe('SilentBoomRow: trigger-print leg badge', () => {
 });
 
 // ============================================================
+// MEMO COMPARATOR — fields that fill in after the row first renders (B10)
+//
+// The Take-It score, the SHAP flags, the round-trip deduct and the at-fire
+// ticker flow are written by later jobs and arrive on a later 30 s poll. The
+// comparator used to ignore them, so a quiet row kept its first render. Each
+// test changes exactly one of them; a re-render shows up as another
+// useContractTape call (the hook runs on every render).
+// ============================================================
+
+describe('SilentBoomRow: memo comparator, late-filled fields', () => {
+  const rowOf = (alert: SilentBoomAlert) => (
+    <SilentBoomRow
+      alert={alert}
+      marketOpen={false}
+      exitPolicy="realized60mPct"
+      liveFlowSnapshot={null}
+    />
+  );
+  const FLAGS = {
+    positive: [{ name: 'dte', shap_value: 0.12, feature_value: 0 }],
+    negative: [{ name: 'vol_oi', shap_value: -0.05, feature_value: 3 }],
+  };
+
+  /** Render `before`, record the render count, then rerender with `after`. */
+  const mountThenUpdate = (before: SilentBoomAlert, after: SilentBoomAlert) => {
+    const { rerender } = render(rowOf(before));
+    const rendersBefore = mockUseContractTape.mock.calls.length;
+    rerender(rowOf(after));
+    return {
+      rendersBefore,
+      rendersAfter: mockUseContractTape.mock.calls.length,
+    };
+  };
+
+  it('re-renders when the Take-It score lands', () => {
+    const { rendersBefore, rendersAfter } = mountThenUpdate(
+      makeAlert({ takeitProb: null }),
+      makeAlert({ takeitProb: 0.72 }),
+    );
+    expect(rendersAfter).toBeGreaterThan(rendersBefore);
+    expect(screen.getByTestId('takeit-score-chip')).toHaveTextContent('0.72');
+  });
+
+  it('re-renders when the Take-It score changes value', () => {
+    const { rendersBefore, rendersAfter } = mountThenUpdate(
+      makeAlert({ takeitProb: 0.55 }),
+      makeAlert({ takeitProb: 0.72 }),
+    );
+    expect(rendersAfter).toBeGreaterThan(rendersBefore);
+    expect(screen.getByTestId('takeit-score-chip')).toHaveTextContent('0.72');
+  });
+
+  it('re-renders when the SHAP flags land (the "flags…" placeholder gives way)', () => {
+    const before = makeAlert({ takeitProb: 0.72, takeitTopFeatures: null });
+    const { rerender } = render(rowOf(before));
+    expect(screen.getByText('flags…')).toBeInTheDocument();
+    const rendersBefore = mockUseContractTape.mock.calls.length;
+    rerender(rowOf(makeAlert({ takeitProb: 0.72, takeitTopFeatures: FLAGS })));
+    expect(mockUseContractTape.mock.calls.length).toBeGreaterThan(
+      rendersBefore,
+    );
+    expect(screen.queryByText('flags…')).not.toBeInTheDocument();
+    expect(screen.getByText('DTE')).toBeInTheDocument();
+  });
+
+  it('re-renders when the SHAP flag content changes', () => {
+    const { rendersBefore, rendersAfter } = mountThenUpdate(
+      makeAlert({ takeitProb: 0.72, takeitTopFeatures: FLAGS }),
+      makeAlert({
+        takeitProb: 0.72,
+        takeitTopFeatures: {
+          positive: [{ name: 'vol_oi', shap_value: 0.2, feature_value: 3 }],
+          negative: [],
+        },
+      }),
+    );
+    expect(rendersAfter).toBeGreaterThan(rendersBefore);
+    expect(screen.getByText('Vol/OI')).toBeInTheDocument();
+    expect(screen.queryByText('DTE')).not.toBeInTheDocument();
+  });
+
+  it('skips a re-render when the SHAP flags are a fresh object with equal content', () => {
+    // Every poll rebuilds the alert from the API JSON, so the features object
+    // is new each time. A reference compare would re-render every row that has
+    // flags on every poll.
+    const { rendersBefore, rendersAfter } = mountThenUpdate(
+      makeAlert({ takeitProb: 0.72, takeitTopFeatures: FLAGS }),
+      makeAlert({
+        takeitProb: 0.72,
+        takeitTopFeatures: JSON.parse(JSON.stringify(FLAGS)) as typeof FLAGS,
+      }),
+    );
+    expect(rendersAfter).toBe(rendersBefore);
+  });
+
+  it('skips a re-render when the SHAP flags go from absent to null (neither has flags)', () => {
+    const { rendersBefore, rendersAfter } = mountThenUpdate(
+      makeAlert({ takeitProb: 0.72 }),
+      makeAlert({ takeitProb: 0.72, takeitTopFeatures: null }),
+    );
+    expect(rendersAfter).toBe(rendersBefore);
+  });
+
+  it('re-renders when the round-trip deduct lands, and shows the pill', () => {
+    const { rendersBefore, rendersAfter } = mountThenUpdate(
+      makeAlert(),
+      makeAlert({ roundTripScoreDeduct: -2 }),
+    );
+    expect(rendersAfter).toBeGreaterThan(rendersBefore);
+    expect(
+      screen.getByTestId('silent-boom-row-round-tripped-pill'),
+    ).toHaveTextContent('round-tripped -2');
+  });
+
+  it('re-renders when the at-fire ticker call flow changes, and moves the Flow chip', () => {
+    const { rendersBefore, rendersAfter } = mountThenUpdate(
+      makeAlert({
+        tickerCumNcpAtFire: 5_000_000,
+        tickerCumNppAtFire: 2_000_000,
+      }),
+      makeAlert({
+        tickerCumNcpAtFire: 1_000_000,
+        tickerCumNppAtFire: 2_000_000,
+      }),
+    );
+    expect(rendersAfter).toBeGreaterThan(rendersBefore);
+    expect(screen.getByTestId('silent-boom-row-flow-chip')).toHaveTextContent(
+      'Flow ⬇',
+    );
+  });
+
+  it('re-renders when the at-fire ticker put flow changes, and moves the Flow chip', () => {
+    const { rendersBefore, rendersAfter } = mountThenUpdate(
+      makeAlert({
+        tickerCumNcpAtFire: 5_000_000,
+        tickerCumNppAtFire: 2_000_000,
+      }),
+      makeAlert({
+        tickerCumNcpAtFire: 5_000_000,
+        tickerCumNppAtFire: 9_000_000,
+      }),
+    );
+    expect(rendersAfter).toBeGreaterThan(rendersBefore);
+    expect(screen.getByTestId('silent-boom-row-flow-chip')).toHaveTextContent(
+      'Flow ⬇',
+    );
+  });
+});
+
+// ============================================================
 // SIBLING PILLS
 // ============================================================
 
