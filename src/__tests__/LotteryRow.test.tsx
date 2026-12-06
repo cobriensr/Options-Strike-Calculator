@@ -3093,9 +3093,9 @@ describe('LotteryRow: contract tape strip', () => {
     expect(screen.getByText('Ask').parentElement).toHaveTextContent(
       /^Ask 2\.3K$/,
     );
+    expect(screen.getByText('Avg fill')).toBeInTheDocument();
     // These three carry a hidden hint after the figure, so each figure is
     // matched whole on its own element instead.
-    expect(screen.getByText('Avg fill')).toBeInTheDocument();
     expect(
       within(
         screen.getByTitle('Volume-weighted avg fill across the session'),
