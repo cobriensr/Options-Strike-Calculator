@@ -159,11 +159,13 @@ export default function PeriscopeChatHistory() {
   const [refreshTick, setRefreshTick] = useState(0);
   const [modeFilter, setModeFilter] = useState<ModeFilter>('all');
   const [selectedDate, setSelectedDate] = useState<string>('');
-  // The rows on screen, tagged with the date they were loaded for, so a
-  // failed fetch can tell rows that are still right (a refresh of the same
-  // date) from rows that belong to a date the user has left.
+  // The rows loaded so far, tagged with the date they were loaded for. Only
+  // rows for the selected date are shown, so a new date's load never sits
+  // under the previous date's rows; and a failed fetch can tell rows that
+  // are still right (a refresh of the same date) from rows of a date the
+  // user has left.
   const [loaded, setLoaded] = useState<LoadedRows>(NO_ROWS);
-  const items = loaded.items;
+  const items = loaded.date === selectedDate ? loaded.items : NO_ROWS.items;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [openRowId, setOpenRowId] = useState<number | null>(null);

@@ -1370,6 +1370,95 @@ describe('<PeriscopeChatHistory /> fetch failures and superseded requests', () =
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
+  it("shows none of the previous date's rows under the new date's Loading… until its own rows arrive", async () => {
+    const { held, user } = await mountWithHeldFetch('abort-aware');
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await waitFor(() => expect(held).toHaveLength(2));
+    await act(async () => {
+      held[1]!.resolve(
+        jsonResponse({
+          items: [makeListItem({ id: 1, prose_excerpt: 'Row from the 30th.' })],
+        }),
+      );
+    });
+    expect(await screen.findByText('Row from the 30th.')).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Date'), '2026-04-29');
+    await waitFor(() => expect(held).toHaveLength(3));
+
+    expect(screen.getByText('Loading…')).toBeInTheDocument();
+    expect(screen.queryByText('Row from the 30th.')).not.toBeInTheDocument();
+
+    await act(async () => {
+      held[2]!.resolve(
+        jsonResponse({
+          items: [makeListItem({ id: 2, prose_excerpt: 'Row from the 29th.' })],
+        }),
+      );
+    });
+
+    expect(await screen.findByText('Row from the 29th.')).toBeInTheDocument();
+    expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+    expect(screen.queryByText('Row from the 30th.')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      'a date whose rows failed to load',
+      async (user: UserEvent, held: HeldRequest[]) => {
+        await user.selectOptions(screen.getByLabelText('Date'), '2026-04-29');
+        await waitFor(() => expect(held).toHaveLength(3));
+        await act(async () => {
+          held[2]!.reject(new Error('boom'));
+        });
+        expect(await screen.findByRole('alert')).toHaveTextContent(/^boom$/);
+      },
+      4,
+    ],
+    [
+      'the unselected option',
+      async (user: UserEvent) => {
+        await user.selectOptions(screen.getByLabelText('Date'), '');
+      },
+      3,
+    ],
+  ])(
+    "does not show a date's old rows again while it reloads, after leaving it for %s",
+    async (_label, leave, requestsAfterReturn) => {
+      const { held, user } = await mountWithHeldFetch('abort-aware');
+      await pickDate(user, '2026-04-30', APR30_OPTION);
+      await waitFor(() => expect(held).toHaveLength(2));
+      await act(async () => {
+        held[1]!.resolve(
+          jsonResponse({
+            items: [
+              makeListItem({ id: 1, prose_excerpt: 'Row from the 30th.' }),
+            ],
+          }),
+        );
+      });
+      expect(await screen.findByText('Row from the 30th.')).toBeInTheDocument();
+      await leave(user, held);
+
+      await user.selectOptions(screen.getByLabelText('Date'), '2026-04-30');
+      await waitFor(() => expect(held).toHaveLength(requestsAfterReturn));
+
+      expect(screen.getByText('Loading…')).toBeInTheDocument();
+      expect(screen.queryByText('Row from the 30th.')).not.toBeInTheDocument();
+
+      await act(async () => {
+        held[requestsAfterReturn - 1]!.resolve(
+          jsonResponse({
+            items: [
+              makeListItem({ id: 1, prose_excerpt: 'Row from the 30th.' }),
+            ],
+          }),
+        );
+      });
+      expect(await screen.findByText('Row from the 30th.')).toBeInTheDocument();
+    },
+  );
+
   it('drops "Loading…" when "Select a date..." is chosen while the rows are still loading', async () => {
     const { held, user } = await mountWithHeldFetch('abort-aware');
     await pickDate(user, '2026-04-30', APR30_OPTION);
