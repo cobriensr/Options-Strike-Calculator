@@ -1323,6 +1323,53 @@ describe('<PeriscopeChatHistory /> fetch failures and superseded requests', () =
     expect(screen.queryByText('No rows for Apr 30.')).not.toBeInTheDocument();
   });
 
+  it("leaves an expanded row's detail open, under the alert, when a refresh of its date fails", async () => {
+    globalThis.fetch = vi.fn(async (url: RequestInfo) => {
+      const u = String(url);
+      if (u.includes('dates=true')) return jsonResponse({ dates: [APR30] });
+      if (u.includes('/api/periscope-chat-detail')) {
+        return jsonResponse({ ...detailFixture, id: 1 });
+      }
+      if (u.includes('&_=1')) return jsonResponse({ error: 'boom' }, 500);
+      return jsonResponse({
+        items: [makeListItem({ id: 1, prose_excerpt: 'First read.' })],
+      });
+    }) as unknown as typeof globalThis.fetch;
+    const user = userEvent.setup();
+    render(<PeriscopeChatHistory />);
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await screen.findByText('First read.');
+    await user.click(rowToggle(1));
+    expect(await screen.findByText(/pin day at 7120/i)).toBeInTheDocument();
+
+    publishSubmitted();
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/^boom$/);
+    expect(rowToggle(1)).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByLabelText('Close detail view')).toBeInTheDocument();
+    expect(screen.getByText(/pin day at 7120/i)).toBeInTheDocument();
+    expect(
+      fetchUrls().filter((u) => u.includes('/api/periscope-chat-detail')),
+    ).toHaveLength(1);
+  });
+
+  it('clears the rows alert when "Select a date..." is chosen after a failed fetch', async () => {
+    globalThis.fetch = vi.fn(async (url: RequestInfo) =>
+      String(url).includes('dates=true')
+        ? jsonResponse({ dates: [APR30] })
+        : jsonResponse({ error: 'boom' }, 500),
+    ) as unknown as typeof globalThis.fetch;
+    const user = userEvent.setup();
+    render(<PeriscopeChatHistory />);
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/^boom$/);
+
+    await user.selectOptions(screen.getByLabelText('Date'), '');
+
+    expect(screen.getByLabelText('Date')).toHaveValue('');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
   it("keeps the newer date's rows when a superseded rows request fails", async () => {
     const { held, user } = await mountWithHeldFetch('abort-ignoring');
     await pickDate(user, '2026-04-30', APR30_OPTION);

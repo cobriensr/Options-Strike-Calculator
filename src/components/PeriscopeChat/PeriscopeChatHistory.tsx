@@ -218,6 +218,7 @@ export default function PeriscopeChatHistory() {
   useEffect(() => {
     if (!selectedDate) {
       setLoaded(NO_ROWS);
+      setError(null);
       return;
     }
     const ac = new AbortController();
