@@ -15,6 +15,7 @@
  */
 
 import type { OptionType } from '../types/index.js';
+import { computeFlowMatch } from './flow-match.js';
 
 export interface MacroBadgeView {
   label: string;
@@ -63,9 +64,8 @@ export function flowBadge(diff: number | null): MacroBadgeView | null {
 
 /**
  * Safe NCP − NPP subtraction. Returns null whenever either input is
- * missing or non-finite so callers can render-hide the chip and the
- * counter-flow filter never accidentally drops a row whose snapshot
- * wasn't captured.
+ * missing or non-finite so callers can render-hide the chip instead of
+ * printing a figure built from a snapshot that wasn't captured.
  */
 export function deltaFromAtFire(
   ncp: number | null | undefined,
@@ -78,17 +78,17 @@ export function deltaFromAtFire(
 
 /**
  * The hide-counter-flow rule, shared by the Silent Boom and Lottery
- * Finder sections. A call is counter-flow when the ticker's fire-time
- * NCP sits below its NPP, a put when NCP sits above NPP. A missing or
- * non-finite snapshot (`deltaFromAtFire` gives null) and a flat delta
- * are never counter-flow, so the filter keeps those rows.
+ * Finder sections: the fire-time Flow Match "mismatch" state. A call is
+ * counter-flow when the ticker's fire-time NCP sits below its NPP, a put
+ * when NCP sits above NPP. A missing or non-finite snapshot and a flat
+ * delta are never counter-flow, so the filter keeps those rows. The rule
+ * itself lives in `computeFlowMatch`, so the live Flow Match badge and
+ * this filter cannot drift apart.
  */
 export function isCounterFlowAtFire(
   optionType: OptionType,
   ncp: number | null | undefined,
   npp: number | null | undefined,
 ): boolean {
-  const delta = deltaFromAtFire(ncp, npp);
-  if (delta == null) return false;
-  return optionType === 'C' ? delta < 0 : delta > 0;
+  return computeFlowMatch(optionType, ncp, npp) === 'mismatch';
 }
