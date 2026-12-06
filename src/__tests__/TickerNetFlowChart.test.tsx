@@ -7,8 +7,9 @@
  * close over the spies.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, act } from '@testing-library/react';
+import { createChart } from 'lightweight-charts';
 import { TickerNetFlowChart } from '../components/charts/TickerNetFlowChart';
 import {
   srHintText,
@@ -27,10 +28,12 @@ const {
   mockApplyOptions,
   mockSetData,
   mockCreatePriceLine,
+  mockRemovePriceLine,
   mockTimeToCoordinate,
   mockSetCrosshairPosition,
   mockClearCrosshairPosition,
   mockSubscribeCrosshairMove,
+  mockResetAddSeries,
   mockChart,
 } = vi.hoisted(() => {
   const setData = vi.fn();
@@ -63,6 +66,9 @@ const {
     setStretchFactor: vi.fn(),
     getStretchFactor: vi.fn().mockReturnValue(3),
     getHeight: vi.fn().mockReturnValue(150),
+    // No DOM element by default; a test that wants the pane observed queues
+    // one with mockReturnValueOnce.
+    getHTMLElement: vi.fn().mockReturnValue(undefined),
     paneIndex: vi.fn().mockReturnValue(0),
   };
   const pane1 = {
@@ -88,10 +94,14 @@ const {
     mockApplyOptions: chart.applyOptions,
     mockSetData: setData,
     mockCreatePriceLine: createPriceLine,
+    mockRemovePriceLine: removePriceLine,
     mockTimeToCoordinate: timeToCoordinate,
     mockSetCrosshairPosition: setCrosshairPosition,
     mockClearCrosshairPosition: clearCrosshairPosition,
     mockSubscribeCrosshairMove: subscribeCrosshairMove,
+    // Back to the shared series, dropping any queued per-test ones.
+    mockResetAddSeries: () =>
+      chart.addSeries.mockReset().mockImplementation(() => series),
     mockChart: chart,
   };
 });
@@ -146,6 +156,10 @@ function makeCandle(overrides: Partial<TickerCandle> = {}): TickerCandle {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // clearAllMocks keeps queued once-values. queueSeries() queues four per
+  // test, and a test that fails before the chart is created would leave them
+  // for the next test to consume, turning one failure into a cascade.
+  mockResetAddSeries();
 });
 
 // ── Shared assertion helper ───────────────────────────────────────────
@@ -156,6 +170,96 @@ const flowArrays = (): Item[][] =>
   mockSetData.mock.calls
     .map((c) => c[0] as Item[])
     .filter((arr) => Array.isArray(arr) && arr.length >= 2);
+
+// ── Crosshair, series and frame helpers (readout, pane and resize suites) ──
+
+type CrosshairCb = (p: {
+  time?: number;
+  seriesData: Map<unknown, unknown>;
+}) => void;
+
+const sec = (iso: string): number => Math.floor(Date.parse(iso) / 1000);
+
+const TWO_TICKS = [
+  makeTick({ ts: '2026-05-08T14:30:00Z', cumNcp: 100, cumNpp: 50 }),
+  makeTick({ ts: '2026-05-08T14:31:00Z', cumNcp: 200, cumNpp: 80 }),
+];
+
+const makeSeriesDouble = () => ({
+  setData: vi.fn(),
+  createPriceLine: vi.fn().mockReturnValue({}),
+  removePriceLine: vi.fn(),
+});
+
+/**
+ * The shared mock hands the same object back for all four series, so a
+ * crosshair `seriesData` Map could not tell price, NCP, NPP and net volume
+ * apart. Queue four distinct ones, in the order the chart creates them.
+ */
+function queueSeries() {
+  const s = {
+    price: makeSeriesDouble(),
+    ncp: makeSeriesDouble(),
+    npp: makeSeriesDouble(),
+    netVol: makeSeriesDouble(),
+  };
+  mockChart.addSeries
+    .mockReturnValueOnce(s.price)
+    .mockReturnValueOnce(s.ncp)
+    .mockReturnValueOnce(s.npp)
+    .mockReturnValueOnce(s.netVol);
+  return s;
+}
+
+/** The callback the chart handed to subscribeCrosshairMove on mount. */
+const crosshairCallback = (): CrosshairCb =>
+  mockSubscribeCrosshairMove.mock.calls[0]![0] as CrosshairCb;
+
+/** Move the (mock) crosshair inside act(), as a real chart event would. */
+function hover(
+  cb: CrosshairCb,
+  time: number | undefined,
+  values: [unknown, unknown][],
+) {
+  act(() => {
+    cb({ time, seriesData: new Map(values) });
+  });
+}
+
+/**
+ * Read the crosshair strip: the CT time, then each field's text and value
+ * classes keyed by its label ($ price, N NCP, P NPP, Δ, v net volume).
+ */
+function readStrip() {
+  const strip = screen.getByRole('status');
+  const [, time, ...fields] = Array.from(strip.children);
+  const text: Record<string, string> = {};
+  const valueClass: Record<string, string> = {};
+  for (const field of fields) {
+    const [label, value] = Array.from(field.children);
+    text[label!.textContent!] = value!.textContent!;
+    valueClass[label!.textContent!] = value!.className;
+  }
+  return { time: time!.textContent, text, valueClass };
+}
+
+/** requestAnimationFrame as a queue the test flushes by hand. */
+function stubAnimationFrames() {
+  const pending: FrameRequestCallback[] = [];
+  const cancelFrame = vi.fn();
+  let nextId = 0;
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+    pending.push(cb);
+    nextId += 1;
+    return nextId;
+  });
+  vi.stubGlobal('cancelAnimationFrame', cancelFrame);
+  const flush = () =>
+    act(() => {
+      for (const cb of pending.splice(0)) cb(0);
+    });
+  return { flush, cancelFrame };
+}
 
 // ============================================================
 // EMPTY STATE
@@ -966,5 +1070,622 @@ describe('TickerNetFlowChart: malformed-timestamp resilience', () => {
       'TickerNetFlowChart.setVisibleRange skipped',
       expect.objectContaining({ level: 'warning' }),
     );
+  });
+
+  it.each([
+    ['an Error', new Error('Value is null'), 'Value is null'],
+    ['a non-Error', 'pin failed', 'pin failed'],
+  ])(
+    'reports the failed pin with its message when setVisibleRange throws %s',
+    (_kind, thrown, message) => {
+      mockChart.timeScale().setVisibleRange.mockImplementationOnce(() => {
+        throw thrown;
+      });
+      render(
+        <TickerNetFlowChart
+          series={TWO_TICKS}
+          candles={[]}
+          date="2026-05-08"
+          ariaLabel="t"
+        />,
+      );
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        'TickerNetFlowChart.setVisibleRange skipped',
+        { level: 'warning', extra: { date: '2026-05-08', error: message } },
+      );
+      expect(mockChart.timeScale().fitContent).toHaveBeenCalled();
+    },
+  );
+});
+
+// ============================================================
+// MALFORMED `date` PROP
+// ============================================================
+// A `date` that ctSessionBounds can't read used to throw a RangeError from
+// the flowData memo during render, which the panel's ErrorBoundary turned
+// into a blank panel. Both strings below pass a regex or Date.parse check
+// and still throw there. The chart now draws the ticks unpinned.
+
+describe('TickerNetFlowChart: malformed date prop', () => {
+  const t1 = sec('2026-05-08T14:30:00Z');
+  const t2 = sec('2026-05-08T14:31:00Z');
+
+  it.each(['2026-13-01', 'May 8 2026'])(
+    'draws the ticks unpinned, without throwing or warning, for date=%j',
+    (badDate) => {
+      const s = queueSeries();
+      const { rerender } = render(
+        <TickerNetFlowChart
+          series={TWO_TICKS}
+          candles={[]}
+          date={badDate}
+          ariaLabel="t"
+        />,
+      );
+      // The panel is still there, and the ticks reach every flow series as
+      // plain deduped points (no minute grid without session bounds).
+      expect(screen.getByText('Net Premiums')).toBeInTheDocument();
+      expect(s.ncp.setData).toHaveBeenLastCalledWith([
+        { time: t1, value: 100 },
+        { time: t2, value: 200 },
+      ]);
+      expect(s.npp.setData).toHaveBeenLastCalledWith([
+        { time: t1, value: 50 },
+        { time: t2, value: 80 },
+      ]);
+      expect(s.netVol.setData).toHaveBeenLastCalledWith([
+        { time: t1, value: 20 },
+        { time: t2, value: 20 },
+      ]);
+      // Unpinned: fitContent, never the session pin.
+      expect(mockChart.timeScale().fitContent).toHaveBeenCalledTimes(1);
+      expect(mockChart.timeScale().setVisibleRange).not.toHaveBeenCalled();
+      // The next poll (a fresh series array) must not start warning either:
+      // the old path would have sent "setVisibleRange skipped" every time.
+      rerender(
+        <TickerNetFlowChart
+          series={[...TWO_TICKS]}
+          candles={[]}
+          date={badDate}
+          ariaLabel="t"
+        />,
+      );
+      expect(mockChart.timeScale().fitContent).toHaveBeenCalledTimes(2);
+      expect(mockChart.timeScale().setVisibleRange).not.toHaveBeenCalled();
+      expect(mockCaptureMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it('still reports an unparsable tick to Sentry with a malformed date', () => {
+    // isDroppedTickTs picks the sample string and also reads the bounds.
+    render(
+      <TickerNetFlowChart
+        series={[
+          makeTick({ ts: '2026-05-08T14:30:00Z' }),
+          makeTick({ ts: 'not-a-date' }),
+          makeTick({ ts: '2026-05-08T14:31:00Z' }),
+        ]}
+        candles={[]}
+        date="2026-13-01"
+        symbol="SPY"
+        ariaLabel="t"
+      />,
+    );
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'TickerNetFlowChart.droppedMalformedTicks',
+      {
+        level: 'warning',
+        extra: { symbol: 'SPY', dropped: 1, sampleTs: 'not-a-date' },
+      },
+    );
+  });
+});
+
+// ============================================================
+// CROSSHAIR READOUT STRIP
+// ============================================================
+
+describe('TickerNetFlowChart: crosshair readout strip', () => {
+  const T = sec('2026-05-08T14:30:00Z'); // 09:30 CDT
+
+  function mount() {
+    const s = queueSeries();
+    render(
+      <TickerNetFlowChart series={TWO_TICKS} candles={[]} ariaLabel="t" />,
+    );
+    return { s, cb: crosshairCallback() };
+  }
+
+  it('reads price, NCP, NPP, the derived Δ and net volume at the cursor', () => {
+    const { s, cb } = mount();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    hover(cb, T, [
+      [s.price, { time: T, value: 200.5 }],
+      [s.ncp, { time: T, value: 1_500_000 }],
+      [s.npp, { time: T, value: -2_400 }],
+      [s.netVol, { time: T, value: 2_500_000 }],
+    ]);
+    const strip = readStrip();
+    // 09:30 is CT: the stamp is 14:30Z.
+    expect(strip.time).toBe('09:30');
+    // Δ = NCP − NPP = 1,500,000 − (−2,400) = 1,502,400.
+    expect(strip.text).toEqual({
+      $: '200.50',
+      N: '+$1.50M',
+      P: '−$2K',
+      Δ: '+$1.50M',
+      v: '+2.50M',
+    });
+    expect(strip.valueClass['Δ']).toContain('text-emerald-300');
+    expect(strip.valueClass['v']).toContain('text-emerald-300');
+  });
+
+  it('uses the minus sign, rose color and the small units for negative and small values', () => {
+    const { s, cb } = mount();
+    hover(cb, T, [
+      [s.ncp, { time: T, value: -3_200_000 }],
+      [s.npp, { time: T, value: 450 }],
+      [s.netVol, { time: T, value: -12_340 }],
+    ]);
+    const strip = readStrip();
+    expect(strip.text).toEqual({
+      N: '−$3.20M',
+      P: '+$450',
+      Δ: '−$3.20M',
+      v: '−12.3K',
+    });
+    expect(strip.valueClass['Δ']).toContain('text-rose-300');
+    expect(strip.valueClass['v']).toContain('text-rose-300');
+  });
+
+  it('shows a net volume under 1,000 as a bare count, and zero as non-negative', () => {
+    const { s, cb } = mount();
+    hover(cb, T, [[s.netVol, { time: T, value: 450 }]]);
+    expect(readStrip().text).toEqual({ v: '+450' });
+    // A zero Δ and a zero net volume are not negative: emerald, "+" sign.
+    hover(cb, T, [
+      [s.ncp, { time: T, value: 100 }],
+      [s.npp, { time: T, value: 100 }],
+      [s.netVol, { time: T, value: 0 }],
+    ]);
+    const strip = readStrip();
+    expect(strip.text).toEqual({
+      N: '+$100',
+      P: '+$100',
+      Δ: '+$0',
+      v: '+0',
+    });
+    expect(strip.valueClass['Δ']).toContain('text-emerald-300');
+    expect(strip.valueClass['v']).toContain('text-emerald-300');
+  });
+
+  it.each([
+    [
+      'price only',
+      (s: ReturnType<typeof queueSeries>) =>
+        [[s.price, { time: T, value: 200.5 }]] as [unknown, unknown][],
+      { $: '200.50' },
+    ],
+    [
+      'NCP and net volume, no NPP (so no Δ)',
+      (s: ReturnType<typeof queueSeries>) =>
+        [
+          [s.ncp, { time: T, value: 5_000 }],
+          [s.netVol, { time: T, value: 5 }],
+        ] as [unknown, unknown][],
+      { N: '+$5K', v: '+5' },
+    ],
+    [
+      'NPP only (so no Δ)',
+      (s: ReturnType<typeof queueSeries>) =>
+        [[s.npp, { time: T, value: -5_000 }]] as [unknown, unknown][],
+      { P: '−$5K' },
+    ],
+    [
+      'a whitespace point: a time and no value',
+      (s: ReturnType<typeof queueSeries>) =>
+        [
+          [s.price, { time: T }],
+          [s.ncp, { time: T }],
+          [s.npp, { time: T }],
+          [s.netVol, { time: T }],
+        ] as [unknown, unknown][],
+      {},
+    ],
+    ['no series data at all', () => [] as [unknown, unknown][], {}],
+  ])(
+    'renders only the fields the cursor has values for: %s',
+    (_name, values, expected) => {
+      const { s, cb } = mount();
+      hover(cb, T, values(s));
+      expect(readStrip().text).toEqual(expected);
+    },
+  );
+
+  it('shows Central Standard time in winter too', () => {
+    const { cb } = mount();
+    // 15:30Z in January is 09:30 CST, as 14:30Z in May is 09:30 CDT.
+    hover(cb, sec('2026-01-15T15:30:00Z'), []);
+    expect(readStrip().time).toBe('09:30');
+  });
+
+  it('removes the strip when the cursor leaves the chart', () => {
+    const { s, cb } = mount();
+    hover(cb, T, [[s.price, { time: T, value: 200.5 }]]);
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    hover(cb, undefined, []);
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
+  it('does not tell the parent the cursor left when our own crosshair clear fires the callback', () => {
+    // clearCrosshairPosition dispatches a move with no time, synchronously,
+    // while the sync flag is set. That must not echo onHoverTime(null) back
+    // up to the parent (the mirror of the setCrosshairPosition case above).
+    const onHoverTime = vi.fn();
+    let cb: CrosshairCb | undefined;
+    mockSubscribeCrosshairMove.mockImplementationOnce((c: CrosshairCb) => {
+      cb = c;
+    });
+    mockClearCrosshairPosition.mockImplementationOnce(() => {
+      cb?.({ seriesData: new Map() });
+    });
+    render(
+      <TickerNetFlowChart
+        series={TWO_TICKS}
+        candles={[]}
+        syncHoverTime={null}
+        onHoverTime={onHoverTime}
+        ariaLabel="t"
+      />,
+    );
+    expect(mockClearCrosshairPosition).toHaveBeenCalledTimes(1);
+    expect(cb).toBeDefined();
+    expect(onHoverTime).not.toHaveBeenCalled();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+});
+
+// ============================================================
+// COMPACT NUMBER FORMATS AT THEIR UNIT BOUNDARIES
+// ============================================================
+// Each formatter used to pick its unit before rounding, so a value just
+// under a boundary rendered with the wrong unit: 999.6 as "1000" instead of
+// "1K", 999,600 as "1000K" instead of "1.00M". The unit follows the rounded
+// value now. Both sides of both boundaries are pinned for all three.
+
+describe('TickerNetFlowChart: compact formats at unit boundaries', () => {
+  const T = sec('2026-05-08T14:30:00Z');
+
+  function strip(field: 'ncp' | 'netVol', value: number) {
+    const s = queueSeries();
+    render(
+      <TickerNetFlowChart series={TWO_TICKS} candles={[]} ariaLabel="t" />,
+    );
+    hover(crosshairCallback(), T, [[s[field], { time: T, value }]]);
+    return readStrip().text;
+  }
+
+  it.each([
+    [999.4, '+$999'],
+    [999.6, '+$1K'],
+    [-999.6, '−$1K'],
+    [999_400, '+$999K'],
+    [999_600, '+$1.00M'],
+    [-999_600, '−$1.00M'],
+  ])('crosshair $ value %d reads %s', (value, expected) => {
+    expect(strip('ncp', value)).toEqual({ N: expected });
+  });
+
+  it.each([
+    [999.4, '+999'],
+    [999.6, '+1.0K'],
+    [999_940, '+999.9K'],
+    [999_950, '+1.00M'],
+    [-999_950, '−1.00M'],
+  ])('crosshair net volume %d reads %s', (value, expected) => {
+    expect(strip('netVol', value)).toEqual({ v: expected });
+  });
+
+  it.each([
+    [999.4, '999'],
+    [999.6, '1K'],
+    [-999.6, '−1K'],
+    [999_400, '999K'],
+    [999_600, '1.0M'],
+    [-999_600, '−1.0M'],
+  ])('header premium %d reads %s', (value, expected) => {
+    render(
+      <TickerNetFlowChart
+        series={[
+          makeTick({ ts: '2026-05-08T14:30:00Z', cumNcp: 0, cumNpp: 0 }),
+          makeTick({ ts: '2026-05-08T14:31:00Z', cumNcp: value, cumNpp: 0 }),
+        ]}
+        candles={[]}
+        symbol="SPY"
+        ariaLabel="t"
+      />,
+    );
+    // NPP is 0, so the Δ$ readout (NCP − NPP) shows the same figure.
+    const valueOf = (label: string) =>
+      screen.getByText(label).nextElementSibling?.textContent;
+    expect(valueOf('NCP')).toBe(expected);
+    expect(valueOf('Δ$')).toBe(expected);
+  });
+});
+
+// ============================================================
+// CT TIME FORMATTING ON THE AXIS AND IN THE CROSSHAIR TOOLTIP
+// ============================================================
+
+describe('TickerNetFlowChart: axis and tooltip time formatters', () => {
+  it.each([
+    ['CDT (May)', '2026-05-08T14:30:00Z'],
+    ['CST (January)', '2026-01-15T15:30:00Z'],
+  ])('format %s as 09:30 Central, not UTC', (_zone, iso) => {
+    render(<TickerNetFlowChart series={[]} candles={[]} ariaLabel="t" />);
+    const options = vi.mocked(createChart).mock.calls[0]![1] as unknown as {
+      timeScale: { tickMarkFormatter: (t: number) => string };
+      localization: { timeFormatter: (t: number) => string };
+    };
+    expect(options.timeScale.tickMarkFormatter(sec(iso))).toBe('09:30');
+    expect(options.localization.timeFormatter(sec(iso))).toBe('09:30');
+  });
+});
+
+// ============================================================
+// PRICE CANDLES
+// ============================================================
+
+describe('TickerNetFlowChart: price candles', () => {
+  it('drops a candle whose ts does not parse and plots the rest', () => {
+    const s = queueSeries();
+    render(
+      <TickerNetFlowChart
+        series={TWO_TICKS}
+        candles={[
+          makeCandle({ ts: 'not-a-date', close: 111 }),
+          makeCandle({ ts: '2026-05-08T14:30:00Z', close: 200.2 }),
+        ]}
+        ariaLabel="t"
+      />,
+    );
+    expect(s.price.setData).toHaveBeenCalledTimes(1);
+    expect(s.price.setData).toHaveBeenCalledWith([
+      { time: sec('2026-05-08T14:30:00Z'), value: 200.2 },
+    ]);
+  });
+});
+
+// ============================================================
+// PREVIOUS-CLOSE LINE
+// ============================================================
+
+describe('TickerNetFlowChart: previous-close line', () => {
+  const prevCloseCreates = () =>
+    mockCreatePriceLine.mock.calls.filter(
+      (c) => (c[0] as { title?: string }).title === 'prev close',
+    );
+
+  it('replaces the line when the value changes and removes it when cleared', () => {
+    const zeroLine = { id: 'net-volume zero line' };
+    const prevLine = { id: 'prev close 199.5' };
+    // The create effect draws the net-volume zero line first, then the
+    // previous-close effect draws the prev-close line.
+    mockCreatePriceLine
+      .mockReturnValueOnce(zeroLine)
+      .mockReturnValueOnce(prevLine);
+    const rerenderWith = (previousClose: number | null) => (
+      <TickerNetFlowChart
+        series={TWO_TICKS}
+        candles={[makeCandle()]}
+        previousClose={previousClose}
+        ariaLabel="t"
+      />
+    );
+    const { rerender } = render(rerenderWith(199.5));
+    expect(mockRemovePriceLine).not.toHaveBeenCalled();
+    expect(prevCloseCreates()).toHaveLength(1);
+
+    rerender(rerenderWith(200.25));
+    expect(mockRemovePriceLine).toHaveBeenCalledTimes(1);
+    expect(mockRemovePriceLine).toHaveBeenCalledWith(prevLine);
+    expect(prevCloseCreates()).toHaveLength(2);
+    expect(prevCloseCreates()[1]![0]).toMatchObject({ price: 200.25 });
+
+    rerender(rerenderWith(null));
+    // The 200.25 line is removed and nothing replaces it.
+    expect(mockRemovePriceLine).toHaveBeenCalledTimes(2);
+    expect(prevCloseCreates()).toHaveLength(2);
+  });
+});
+
+// ============================================================
+// FIRE-TIME MARKER WITH A MALFORMED markerTs
+// ============================================================
+
+describe('TickerNetFlowChart: malformed markerTs', () => {
+  it('draws no marker and never asks the chart for a coordinate', () => {
+    mockTimeToCoordinate.mockReturnValue(75);
+    const { container } = render(
+      <TickerNetFlowChart
+        series={TWO_TICKS}
+        candles={[]}
+        markerTs="not-a-date"
+        ariaLabel="t"
+      />,
+    );
+    expect(
+      container.querySelector('div[style*="repeating-linear-gradient"]'),
+    ).toBeNull();
+    expect(mockTimeToCoordinate).not.toHaveBeenCalled();
+  });
+});
+
+// ============================================================
+// SYNCED-CROSSHAIR FAILURES
+// ============================================================
+
+describe('TickerNetFlowChart: setCrosshairPosition failure report', () => {
+  it.each([
+    ['an Error', new Error('Value is null'), 'Value is null'],
+    ['a non-Error', 'not an Error', 'not an Error'],
+  ])(
+    'reports the skipped sync with its message when it throws %s',
+    (_kind, thrown, message) => {
+      mockSetCrosshairPosition.mockImplementationOnce(() => {
+        throw thrown;
+      });
+      const t = sec('2026-05-08T14:32:00Z');
+      render(
+        <TickerNetFlowChart
+          series={[]}
+          candles={[]}
+          syncHoverTime={t}
+          ariaLabel="t"
+        />,
+      );
+      expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        'TickerNetFlowChart.setCrosshairPosition skipped',
+        { level: 'warning', extra: { syncHoverTime: t, error: message } },
+      );
+    },
+  );
+});
+
+// ============================================================
+// CHART WITHOUT PANES
+// ============================================================
+
+describe('TickerNetFlowChart: chart without panes()', () => {
+  it('renders the premiums pane, skips the stretch split and hides the volume title', () => {
+    // lightweight-charts 5.x always has panes(); the guards exist so a library
+    // shape change degrades instead of throwing, and are asserted as such.
+    const [pane0, pane1] = mockChart.panes();
+    const realPanes = mockChart.panes;
+    (mockChart as { panes: unknown }).panes = undefined;
+    try {
+      render(
+        <TickerNetFlowChart series={TWO_TICKS} candles={[]} ariaLabel="t" />,
+      );
+      expect(screen.getByText('Net Premiums')).toBeInTheDocument();
+      expect(screen.queryByText('Net Volume')).not.toBeInTheDocument();
+      expect(pane0.setStretchFactor).not.toHaveBeenCalled();
+      expect(pane1.setStretchFactor).not.toHaveBeenCalled();
+    } finally {
+      mockChart.panes = realPanes;
+    }
+  });
+});
+
+// ============================================================
+// "NET VOLUME" TITLE PLACEMENT AND RESIZING
+// ============================================================
+
+describe('TickerNetFlowChart: volume-pane title and resize observers', () => {
+  class FakeResizeObserver {
+    static readonly instances: FakeResizeObserver[] = [];
+    observe = vi.fn();
+    unobserve = vi.fn();
+    disconnect = vi.fn();
+    callback: ResizeObserverCallback;
+    constructor(callback: ResizeObserverCallback) {
+      this.callback = callback;
+      FakeResizeObserver.instances.push(this);
+    }
+    fire(entries: unknown[]) {
+      act(() => {
+        this.callback(
+          entries as ResizeObserverEntry[],
+          this as unknown as ResizeObserver,
+        );
+      });
+    }
+  }
+
+  const paneGetHeight = () => mockChart.panes()[0].getHeight;
+  const titleTop = () => screen.getByText('Net Volume').style.top;
+
+  beforeEach(() => {
+    FakeResizeObserver.instances.length = 0;
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps the title hidden while the pane has no height, and shows it after the layout frames', () => {
+    const frames = stubAnimationFrames();
+    paneGetHeight().mockReturnValueOnce(0); // a hidden container
+    render(
+      <TickerNetFlowChart series={TWO_TICKS} candles={[]} ariaLabel="t" />,
+    );
+    expect(screen.queryByText('Net Volume')).not.toBeInTheDocument();
+    // First frame only queues the second; the title is still missing.
+    frames.flush();
+    expect(screen.queryByText('Net Volume')).not.toBeInTheDocument();
+    frames.flush();
+    // The default pane height is 150, so the title sits 4px below it.
+    expect(titleTop()).toBe('154px');
+  });
+
+  it('re-reads the pane height after two frames and cancels both on unmount', () => {
+    const frames = stubAnimationFrames();
+    // The pre-stretch read, then the post-stretch read two frames later.
+    paneGetHeight().mockReturnValueOnce(100).mockReturnValueOnce(180);
+    const { unmount } = render(
+      <TickerNetFlowChart series={TWO_TICKS} candles={[]} ariaLabel="t" />,
+    );
+    expect(titleTop()).toBe('104px');
+    frames.flush();
+    expect(titleTop()).toBe('104px');
+    frames.flush();
+    expect(titleTop()).toBe('184px');
+    expect(frames.cancelFrame).not.toHaveBeenCalled();
+    unmount();
+    expect(frames.cancelFrame).toHaveBeenCalledTimes(2);
+    expect(frames.cancelFrame).toHaveBeenCalledWith(1);
+    expect(frames.cancelFrame).toHaveBeenCalledWith(2);
+  });
+
+  it('observes the price pane element, re-pins the title when it resizes, and disconnects on unmount', () => {
+    const paneEl = document.createElement('div');
+    mockChart.panes()[0].getHTMLElement.mockReturnValueOnce(paneEl);
+    const { unmount } = render(
+      <TickerNetFlowChart series={TWO_TICKS} candles={[]} ariaLabel="t" />,
+    );
+    // Two observers: the pane's (volume-title effect), then the width one.
+    expect(FakeResizeObserver.instances).toHaveLength(2);
+    const [paneObserver, widthObserver] = FakeResizeObserver.instances;
+    expect(paneObserver!.observe).toHaveBeenCalledWith(paneEl);
+    expect(titleTop()).toBe('154px');
+
+    paneGetHeight().mockReturnValueOnce(200);
+    paneObserver!.fire([]);
+    expect(titleTop()).toBe('204px');
+
+    unmount();
+    expect(paneObserver!.disconnect).toHaveBeenCalledTimes(1);
+    expect(widthObserver!.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('observes no pane element when the chart has none', () => {
+    render(
+      <TickerNetFlowChart series={TWO_TICKS} candles={[]} ariaLabel="t" />,
+    );
+    // Only the width observer exists.
+    expect(FakeResizeObserver.instances).toHaveLength(1);
+  });
+
+  it('resizes the chart to the width the observer reports', () => {
+    render(
+      <TickerNetFlowChart series={TWO_TICKS} candles={[]} ariaLabel="t" />,
+    );
+    const [widthObserver] = FakeResizeObserver.instances;
+    expect(widthObserver!.observe).toHaveBeenCalledTimes(1);
+    widthObserver!.fire([{ contentRect: { width: 640 } }]);
+    expect(mockApplyOptions).toHaveBeenCalledWith({ width: 640 });
   });
 });

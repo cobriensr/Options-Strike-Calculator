@@ -40,9 +40,9 @@ import type {
 } from 'lightweight-charts';
 import * as Sentry from '@sentry/react';
 import type { NetFlowTick, TickerCandle } from '../LotteryFinder/types.js';
-import { ctSessionBounds } from '../LotteryFinder/ct-window.js';
 import {
   isoToUtcSec,
+  sessionBoundsSec,
   sessionMinuteGrid,
   dedupAscending,
   isDroppedTickTs,
@@ -71,22 +71,35 @@ interface CrosshairReadout {
   netVol: number | null;
 }
 
+/**
+ * Magnitude text for the three compact formatters below: bare under 1K,
+ * `K` with `kDecimals` decimals, `M` with `mDecimals`. The unit is picked
+ * from the ROUNDED value, so a figure that rounds up to 1,000 of its unit
+ * moves up one: 999.6 reads "1K" (not "1000"), 999,600 reads "1.00M" (not
+ * "1000K"). Choosing the unit first and rounding after left both gaps.
+ */
+const compactMagnitude = (
+  abs: number,
+  kDecimals: number,
+  mDecimals: number,
+): string => {
+  if (Number((abs / 1_000).toFixed(kDecimals)) >= 1_000) {
+    return `${(abs / 1_000_000).toFixed(mDecimals)}M`;
+  }
+  if (Math.round(abs) >= 1_000) return `${(abs / 1_000).toFixed(kDecimals)}K`;
+  return abs.toFixed(0);
+};
+
 /** Compact signed $-formatter for the crosshair tooltip. */
 const fmtSignedDollar = (n: number): string => {
   const sign = n >= 0 ? '+' : '−';
-  const abs = Math.abs(n);
-  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(2)}M`;
-  if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(0)}K`;
-  return `${sign}$${abs.toFixed(0)}`;
+  return `${sign}$${compactMagnitude(Math.abs(n), 0, 2)}`;
 };
 
 /** Compact signed vol-formatter for the crosshair tooltip. */
 const fmtSignedVol = (n: number): string => {
   const sign = n >= 0 ? '+' : '−';
-  const abs = Math.abs(n);
-  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
-  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
-  return `${sign}${abs.toFixed(0)}`;
+  return `${sign}${compactMagnitude(Math.abs(n), 1, 2)}`;
 };
 
 /**
@@ -98,10 +111,7 @@ const fmtHeaderPremium = (n: number): string => {
   // U+2212 minus (not ASCII hyphen) to match the crosshair-tooltip
   // formatters (fmtSignedDollar/fmtSignedVol) in this same component.
   const sign = n < 0 ? '−' : '';
-  const abs = Math.abs(n);
-  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(0)}K`;
-  return `${sign}${abs.toFixed(0)}`;
+  return `${sign}${compactMagnitude(Math.abs(n), 0, 1)}`;
 };
 
 /** Net-volume formatter for the header — raw integer with thousands commas
@@ -270,11 +280,13 @@ function TickerNetFlowChartInner({
       dropped: ncp.dropped,
       // isDroppedTickTs covers BOTH drop classes (unparsable AND
       // finite-but-outside-the-session-clamp), so the Sentry sample
-      // surfaces the raw string for whichever tick the grid rejected.
+      // surfaces the raw string for whichever tick the grid rejected. It
+      // applies the grid's own parse and clamp, so whenever the grid
+      // dropped something the search finds a tick.
       sampleDroppedTs:
         ncp.dropped > 0
-          ? (series.find((r) => isDroppedTickTs(r.ts, date))?.ts ?? null)
-          : null,
+          ? series.find((r) => isDroppedTickTs(r.ts, date))?.ts
+          : undefined,
     };
   }, [series, date]);
 
@@ -369,22 +381,25 @@ function TickerNetFlowChartInner({
     });
     chartRef.current = chart;
 
-    // Top pane (index 0): price (left axis) + NCP/NPP (right axis).
-    priceSeriesRef.current = chart.addSeries(LineSeries, {
+    // Top pane (index 0): price (left axis) + NCP/NPP (right axis). The
+    // series are held in locals too: the crosshair callback below closes
+    // over them (always set), while the refs serve the other effects and are
+    // nulled on cleanup.
+    const priceSeries = chart.addSeries(LineSeries, {
       color: '#fbbf24', // amber-400 — yellow, matches UW
       lineWidth: 2,
       priceScaleId: 'left',
       priceLineVisible: false,
       lastValueVisible: false,
     });
-    ncpSeriesRef.current = chart.addSeries(LineSeries, {
+    const ncpSeries = chart.addSeries(LineSeries, {
       color: '#34d399', // emerald-400
       lineWidth: 1,
       priceScaleId: 'right',
       priceLineVisible: false,
       lastValueVisible: false,
     });
-    nppSeriesRef.current = chart.addSeries(LineSeries, {
+    const nppSeries = chart.addSeries(LineSeries, {
       color: '#f87171', // red-400
       lineWidth: 1,
       priceScaleId: 'right',
@@ -393,7 +408,7 @@ function TickerNetFlowChartInner({
     });
 
     // Bottom pane (index 1): cumulative net volume signed area.
-    netVolSeriesRef.current = chart.addSeries(
+    const netVolSeries = chart.addSeries(
       BaselineSeries,
       {
         baseValue: { type: 'price', price: 0 },
@@ -409,8 +424,12 @@ function TickerNetFlowChartInner({
       },
       1, // pane index — second pane below the main pane
     );
+    priceSeriesRef.current = priceSeries;
+    ncpSeriesRef.current = ncpSeries;
+    nppSeriesRef.current = nppSeries;
+    netVolSeriesRef.current = netVolSeries;
     // Zero reference on the volume pane.
-    netVolSeriesRef.current.createPriceLine({
+    netVolSeries.createPriceLine({
       price: 0,
       color: 'rgba(255,255,255,0.25)',
       lineWidth: 1,
@@ -443,9 +462,8 @@ function TickerNetFlowChartInner({
       }
       const t = param.time as UTCTimestamp;
       const readSeries = (
-        s: ISeriesApi<'Line'> | ISeriesApi<'Baseline'> | null,
+        s: ISeriesApi<'Line'> | ISeriesApi<'Baseline'>,
       ): number | null => {
-        if (s == null) return null;
         const v = param.seriesData.get(s);
         if (v == null) return null;
         // Both Line and Baseline series carry a `value` field.
@@ -460,10 +478,10 @@ function TickerNetFlowChartInner({
       };
       setReadout({
         time: t,
-        price: readSeries(priceSeriesRef.current),
-        ncp: readSeries(ncpSeriesRef.current),
-        npp: readSeries(nppSeriesRef.current),
-        netVol: readSeries(netVolSeriesRef.current),
+        price: readSeries(priceSeries),
+        ncp: readSeries(ncpSeries),
+        npp: readSeries(nppSeries),
+        netVol: readSeries(netVolSeries),
       });
       // Emit the cursor's UTC second upward — but only when this move
       // came from a real user gesture, not our own sync-from-sibling.
@@ -494,8 +512,9 @@ function TickerNetFlowChartInner({
     if (!flowData || !ncpSeriesRef.current || !nppSeriesRef.current) return;
     ncpSeriesRef.current.setData(flowData.ncp);
     nppSeriesRef.current.setData(flowData.npp);
-    if (netVolSeriesRef.current)
-      netVolSeriesRef.current.setData(flowData.netVol);
+    // The create effect assigns all four series refs together, so the NCP
+    // and NPP guard above implies net volume is set too.
+    netVolSeriesRef.current?.setData(flowData.netVol);
   }, [flowData]);
 
   // ── Pin visible window to the full regular session ─────────────
@@ -504,7 +523,7 @@ function TickerNetFlowChartInner({
   // first poll only had the tail of the session indexed. Pin to the
   // explicit 08:30–15:00 CT range on every data/date change so the
   // axis always reads as a full trading day. Falls back to fitContent
-  // when `date` isn't supplied (tests).
+  // when `date` isn't supplied (tests) or can't be read as a session date.
   useEffect(() => {
     if (!chartRef.current) return;
     if (!flowData && !priceData) return;
@@ -519,20 +538,24 @@ function TickerNetFlowChartInner({
     // entire alert panel. Pin only when the flow grid exists; else fitContent
     // (null-safe) to whatever data is present.
     // An empty flow grid (all ticks dropped as malformed) can't span the
-    // session bounds either — treat it like "no flow data" and fit.
-    if (date == null || !flowData || flowData.ncp.length === 0) {
+    // session bounds either — treat it like "no flow data" and fit. So does
+    // a `date` with no usable bounds (sessionBoundsSec → null): the flow
+    // series then went unpinned onto the chart as plain points, and fitting
+    // to them is the whole fallback — no warning, nothing to report.
+    const bounds = date == null ? null : sessionBoundsSec(date);
+    if (bounds == null || !flowData || flowData.ncp.length === 0) {
       ts.fitContent();
       return;
     }
-    // Only the explicit pin can throw (ctSessionBounds → RangeError on a
-    // malformed date; setVisibleRange → "Value is null" if no series spans the
-    // bounds). Scope the catch to just that, and breadcrumb it rather than
-    // swallow silently — never rethrow (would blank the panel).
+    // Only the explicit pin can still throw (setVisibleRange → "Value is
+    // null" if no series spans the bounds). Scope the catch to just that,
+    // and breadcrumb it rather than swallow silently — never rethrow (would
+    // blank the panel).
     try {
-      const bounds = ctSessionBounds(date);
-      const from = Math.floor(Date.parse(bounds.min) / 1000) as UTCTimestamp;
-      const to = Math.floor(Date.parse(bounds.max) / 1000) as UTCTimestamp;
-      ts.setVisibleRange({ from, to });
+      ts.setVisibleRange({
+        from: bounds.openSec as UTCTimestamp,
+        to: bounds.closeSec as UTCTimestamp,
+      });
     } catch (err) {
       Sentry.captureMessage('TickerNetFlowChart.setVisibleRange skipped', {
         level: 'warning',
@@ -703,10 +726,11 @@ function TickerNetFlowChartInner({
   // ── Width-only responsive resize ───────────────────────────────
   useEffect(() => {
     if (!containerRef.current || !chartRef.current) return;
+    // One observed element, so one entry per callback.
     const ro = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (!entry) return;
-      chartRef.current?.applyOptions({ width: entry.contentRect.width });
+      for (const entry of entries) {
+        chartRef.current?.applyOptions({ width: entry.contentRect.width });
+      }
     });
     ro.observe(containerRef.current);
     return () => ro.disconnect();
