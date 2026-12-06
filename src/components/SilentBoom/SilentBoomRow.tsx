@@ -20,13 +20,22 @@ import {
   flowBadge,
   tideBadge,
 } from '../../utils/macro-badges.js';
-import { computeFlowMatch } from '../../utils/flow-match.js';
-import { computeFlowInverted } from '../../utils/flow-inverted.js';
 import { computeExitNow, exitReasonTooltip } from '../../utils/exit-now.js';
 import { gexbotBadge } from '../../utils/gexbot-badge.js';
+import {
+  computeTapeStats,
+  dteChipClass,
+  flowInvertedBadge,
+  flowMatchBadge,
+  formatDollar,
+  formatExpiryFull,
+  formatExpiryShort,
+  formatVol,
+  holdRemainingMin,
+  otmFooterTooltip,
+} from '../AlertRow/alert-row-helpers.js';
 import { CohortCountdown } from '../ui/CohortCountdown.js';
 import { SrHint } from '../ui/SrHint.js';
-import { computeCountdownRemaining } from '../ui/cohort-countdown-utils.js';
 import { signedOtmPct } from '../../utils/moneyness.js';
 import { describeSpread } from '../../utils/spread-badge.js';
 import { useNowMinute } from '../../hooks/useNowMinute.js';
@@ -66,41 +75,6 @@ const formatPct = (n: number | null): string => {
   // small win — it's neutral, mirrored by the neutral color in pctClass.
   const sign = n > 0 ? '+' : '';
   return `${sign}${n.toFixed(1)}%`;
-};
-
-const formatDollar = (n: number): string => {
-  if (n >= 100) return `$${n.toFixed(0)}`;
-  if (n >= 10) return `$${n.toFixed(1)}`;
-  return `$${n.toFixed(2)}`;
-};
-
-const formatExpiryShort = (iso: string): string => {
-  const parts = iso.split('-');
-  const m = parts[1];
-  const d = parts[2];
-  if (m == null || d == null) return iso;
-  return `${Number.parseInt(m, 10)}/${Number.parseInt(d, 10)}`;
-};
-
-const formatExpiryFull = (iso: string): string => {
-  const parts = iso.split('-');
-  const y = parts[0];
-  const m = parts[1];
-  const d = parts[2];
-  if (y == null || m == null || d == null) return iso;
-  return `${m}/${d}/${y}`;
-};
-
-const dteChipClass = (dte: number): string => {
-  if (dte === 0) return 'border-rose-500/50 bg-rose-950/40 text-rose-200';
-  if (dte <= 3) return 'border-amber-500/40 bg-amber-950/30 text-amber-200';
-  return 'border-neutral-700 bg-neutral-900 text-neutral-300';
-};
-
-const formatVol = (n: number): string => {
-  if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (Math.abs(n) >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return n.toFixed(0);
 };
 
 const pctClass = (n: number | null): string => {
@@ -190,71 +164,6 @@ const gatedPill = (
       'Counter-trend per Market Tide at fire time — demoted to tier3 by the ' +
       'direction gate (T=±100M on mkt_tide_diff). Score is preserved on the ' +
       'row; only the displayed tier is forced down.',
-  };
-};
-
-/**
- * Flow Inverted badge — amber. Fires only when the alert had a flow
- * tailwind at trigger time and that tailwind has since reversed. Per
- * the lottery-net-flow-eda simulation this is the single highest-edge
- * exit signal we surface. We deliberately do NOT light up Inverted
- * for alerts that fired against the tape — those never had a
- * tailwind, so its reversal isn't actionable.
- */
-const flowInvertedBadge = (
-  optionType: 'C' | 'P',
-  fireTimeCumNcp: number | null,
-  fireTimeCumNpp: number | null,
-  liveFlowSnapshot: Pick<TickerNetFlowSnapshot, 'cumNcp' | 'cumNpp'> | null,
-): { label: string; cls: string; tooltip: string } | null => {
-  const state = computeFlowInverted({
-    optionType,
-    fireTimeCumNcp,
-    fireTimeCumNpp,
-    currentCumNcp: liveFlowSnapshot?.cumNcp,
-    currentCumNpp: liveFlowSnapshot?.cumNpp,
-  });
-  if (state !== 'inverted') return null;
-  return {
-    label: 'Flow Inverted ⚠',
-    cls: 'border-amber-500/70 bg-amber-950/40 text-amber-200',
-    tooltip:
-      'Ticker net flow agreed with this alert at fire time but no longer does. Per the lottery-net-flow-eda simulation, this is the strongest documented exit signal — the matched side has stopped winning.',
-  };
-};
-
-/**
- * Flow Match / Flow Mismatch badge — does the ticker's current
- * cumulative net flow agree with this alert's option type? Green when
- * NCP > NPP for a call (or NPP > NCP for a put); red on the inverse.
- * No badge when the snapshot is missing (cold start) or flat.
- */
-const flowMatchBadge = (
-  optionType: 'C' | 'P',
-  liveFlowSnapshot: Pick<TickerNetFlowSnapshot, 'cumNcp' | 'cumNpp'> | null,
-): { label: string; cls: string; tooltip: string } | null => {
-  const state = computeFlowMatch(
-    optionType,
-    liveFlowSnapshot?.cumNcp,
-    liveFlowSnapshot?.cumNpp,
-  );
-  if (state === 'unknown' || state === 'flat') return null;
-  const delta =
-    liveFlowSnapshot != null
-      ? liveFlowSnapshot.cumNcp - liveFlowSnapshot.cumNpp
-      : 0;
-  const deltaStr = `${delta >= 0 ? '+' : ''}$${(delta / 1_000_000).toFixed(1)}M`;
-  if (state === 'match') {
-    return {
-      label: 'Flow Match',
-      cls: 'border-emerald-500/60 bg-emerald-950/40 text-emerald-200',
-      tooltip: `Ticker cum NCP − NPP = ${deltaStr}. Same direction as this ${optionType === 'C' ? 'call' : 'put'} alert — the dominant side of the tape agrees with the bet.`,
-    };
-  }
-  return {
-    label: 'Flow Mismatch',
-    cls: 'border-red-500/60 bg-red-950/40 text-red-200',
-    tooltip: `Ticker cum NCP − NPP = ${deltaStr}. Opposite direction from this ${optionType === 'C' ? 'call' : 'put'} alert — the dominant side of the tape is fighting the bet.`,
   };
 };
 
@@ -425,12 +334,6 @@ const EOD_TOOLTIP = 'Realized return at the last tick of the session.';
 const TRAIL_TOOLTIP =
   'Trail-30/10 exit: activate trailing stop at +30% from entry, exit at 10pp giveback from running peak; hold to EoD if peak never crosses +30%. Recommended exit policy.';
 
-/** Hover text of the footer's %OTM figure. */
-const otmFooterTooltip = (otmPct: number): string =>
-  otmPct >= 0
-    ? `Strike was ${(otmPct * 100).toFixed(1)}% out of the money at fire time.`
-    : `Strike was ${(Math.abs(otmPct) * 100).toFixed(1)}% in the money at fire time.`;
-
 /**
  * Custom equality: re-render only when something visible changed.
  * The `alert` object identity flips on every 30s poll because it's
@@ -526,10 +429,11 @@ export const SilentBoomRow = memo(function SilentBoomRow({
   // EXIT chip composition. Reuse the per-minute clock to derive
   // remainingMin without spawning a second interval per row.
   const nowMs = useNowMinute();
-  const remainingMin =
-    alert.avgHoldMinutes != null
-      ? computeCountdownRemaining(alert.bucketCt, alert.avgHoldMinutes, nowMs)
-      : null;
+  const remainingMin = holdRemainingMin(
+    alert.bucketCt,
+    alert.avgHoldMinutes,
+    nowMs,
+  );
   const exitNow = computeExitNow({
     remainingMin,
     flowInverted: flowInverted != null,
@@ -569,33 +473,7 @@ export const SilentBoomRow = memo(function SilentBoomRow({
   const candles = tickerCandles.data?.candles ?? [];
   const previousClose = tickerCandles.data?.previousClose ?? null;
 
-  const tapeStats = useMemo(() => {
-    if (tapeSeries.length === 0) return null;
-    let bid = 0;
-    let ask = 0;
-    let mid = 0;
-    let noSide = 0;
-    let priceVolSum = 0;
-    let volSum = 0;
-    for (const r of tapeSeries) {
-      bid += r.bidVol;
-      ask += r.askVol;
-      mid += r.midVol;
-      noSide += r.noSideVol;
-      if (r.avgPrice != null && Number.isFinite(r.avgPrice) && r.totalVol > 0) {
-        priceVolSum += r.avgPrice * r.totalVol;
-        volSum += r.totalVol;
-      }
-    }
-    return {
-      bid,
-      ask,
-      mid,
-      noSide,
-      total: bid + ask + mid + noSide,
-      avgFill: volSum > 0 ? priceVolSum / volSum : null,
-    };
-  }, [tapeSeries]);
+  const tapeStats = useMemo(() => computeTapeStats(tapeSeries), [tapeSeries]);
 
   /**
    * Distance-from-spot in percent, signed so the reader can tell ITM
