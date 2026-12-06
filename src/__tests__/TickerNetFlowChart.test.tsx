@@ -33,13 +33,18 @@ const {
   mockSetCrosshairPosition,
   mockClearCrosshairPosition,
   mockSubscribeCrosshairMove,
-  mockResetAddSeries,
+  mockResetQueued,
   mockChart,
 } = vi.hoisted(() => {
+  // Each mock a test queues once-values on (or re-points with
+  // mockReturnValue) takes its default as the vi.fn(impl) argument: a bare
+  // mockReset() then restores that default, so the reset list below needs no
+  // second copy of it.
   const setData = vi.fn();
-  const createPriceLine = vi.fn().mockReturnValue({});
+  const priceLine = {};
+  const createPriceLine = vi.fn<(options?: unknown) => object>(() => priceLine);
   const removePriceLine = vi.fn();
-  const timeToCoordinate = vi.fn().mockReturnValue(50);
+  const timeToCoordinate = vi.fn<() => number | null>(() => 50);
 
   const series = {
     setData,
@@ -65,10 +70,10 @@ const {
   const pane0 = {
     setStretchFactor: vi.fn(),
     getStretchFactor: vi.fn().mockReturnValue(3),
-    getHeight: vi.fn().mockReturnValue(150),
+    getHeight: vi.fn(() => 150),
     // No DOM element by default; a test that wants the pane observed queues
     // one with mockReturnValueOnce.
-    getHTMLElement: vi.fn().mockReturnValue(undefined),
+    getHTMLElement: vi.fn<() => HTMLElement | undefined>(() => undefined),
     paneIndex: vi.fn().mockReturnValue(0),
   };
   const pane1 = {
@@ -78,7 +83,7 @@ const {
     paneIndex: vi.fn().mockReturnValue(1),
   };
   const chart = {
-    addSeries: vi.fn().mockImplementation(() => series),
+    addSeries: vi.fn(() => series),
     applyOptions: vi.fn(),
     remove: vi.fn(),
     timeScale: vi.fn().mockReturnValue(timeScale),
@@ -99,9 +104,26 @@ const {
     mockSetCrosshairPosition: setCrosshairPosition,
     mockClearCrosshairPosition: clearCrosshairPosition,
     mockSubscribeCrosshairMove: subscribeCrosshairMove,
-    // Back to the shared series, dropping any queued per-test ones.
-    mockResetAddSeries: () =>
-      chart.addSeries.mockReset().mockImplementation(() => series),
+    // Every mock a test queues a once-value on, or re-points. mockReset
+    // drops the queue and restores the default, where vi.clearAllMocks keeps
+    // both: a test that fails before consuming its queue would otherwise
+    // push the leftover values into the next test, turning one failure into
+    // a cascade.
+    mockResetQueued: () => {
+      for (const queued of [
+        chart.addSeries,
+        createPriceLine,
+        timeToCoordinate,
+        timeScale.setVisibleRange,
+        subscribeCrosshairMove,
+        setCrosshairPosition,
+        clearCrosshairPosition,
+        pane0.getHeight,
+        pane0.getHTMLElement,
+      ]) {
+        queued.mockReset();
+      }
+    },
     mockChart: chart,
   };
 });
@@ -156,13 +178,11 @@ function makeCandle(overrides: Partial<TickerCandle> = {}): TickerCandle {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  // clearAllMocks keeps queued once-values. queueSeries() queues four per
-  // test, and a test that fails before the chart is created would leave them
-  // for the next test to consume, turning one failure into a cascade.
-  mockResetAddSeries();
-  // Likewise the marker tests set a return value that clearAllMocks keeps, so
-  // without this each test would inherit the previous test's coordinate.
-  mockTimeToCoordinate.mockReset().mockReturnValue(50);
+  // clearAllMocks keeps queued once-values and re-pointed return values, so
+  // reset the mocks the tests queue on. queueSeries() alone queues four
+  // addSeries values per test, the marker tests re-point timeToCoordinate,
+  // and the pane, crosshair and price-line tests queue the rest.
+  mockResetQueued();
 });
 
 // ── Shared assertion helper ───────────────────────────────────────────
@@ -1114,7 +1134,7 @@ describe('TickerNetFlowChart: malformed date prop', () => {
   const t2 = sec('2026-05-08T14:31:00Z');
 
   it.each(['2026-13-01', 'May 8 2026'])(
-    'draws the ticks unpinned, without throwing or warning, for date=%j',
+    'draws the ticks unpinned, without throwing or a pin warning, for date=%j',
     (badDate) => {
       const s = queueSeries();
       const { rerender } = render(
@@ -1145,6 +1165,7 @@ describe('TickerNetFlowChart: malformed date prop', () => {
       expect(mockChart.timeScale().setVisibleRange).not.toHaveBeenCalled();
       // The next poll (a fresh series array) must not start warning either:
       // the old path would have sent "setVisibleRange skipped" every time.
+      // (The one-time malformedDate report is pinned in "Sentry report".)
       rerender(
         <TickerNetFlowChart
           series={[...TWO_TICKS]}
@@ -1155,7 +1176,10 @@ describe('TickerNetFlowChart: malformed date prop', () => {
       );
       expect(mockChart.timeScale().fitContent).toHaveBeenCalledTimes(2);
       expect(mockChart.timeScale().setVisibleRange).not.toHaveBeenCalled();
-      expect(mockCaptureMessage).not.toHaveBeenCalled();
+      expect(mockCaptureMessage).not.toHaveBeenCalledWith(
+        'TickerNetFlowChart.setVisibleRange skipped',
+        expect.anything(),
+      );
     },
   );
 
@@ -1174,7 +1198,8 @@ describe('TickerNetFlowChart: malformed date prop', () => {
         ariaLabel="t"
       />,
     );
-    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    // Two reports: this drop report and the one-time malformedDate report.
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(2);
     expect(mockCaptureMessage).toHaveBeenCalledWith(
       'TickerNetFlowChart.droppedMalformedTicks',
       {
@@ -1182,6 +1207,99 @@ describe('TickerNetFlowChart: malformed date prop', () => {
         extra: { symbol: 'SPY', dropped: 1, sampleTs: 'not-a-date' },
       },
     );
+  });
+
+  // sessionBoundsSec stays silent (it runs on every poll), so the component
+  // reports the bad date itself: once per date, not once per poll.
+  describe('Sentry report', () => {
+    const DATE_REPORT = 'TickerNetFlowChart.malformedDate';
+    const dateReports = () =>
+      mockCaptureMessage.mock.calls.filter(([name]) => name === DATE_REPORT);
+
+    it('sends one warning with the date, and none on a same-date rerender or poll', () => {
+      const { rerender } = render(
+        <TickerNetFlowChart
+          series={TWO_TICKS}
+          candles={[]}
+          date="2026-13-01"
+          ariaLabel="t"
+        />,
+      );
+      expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+      expect(mockCaptureMessage).toHaveBeenCalledWith(DATE_REPORT, {
+        level: 'warning',
+        extra: { date: '2026-13-01' },
+      });
+      // A poll hands over a fresh series array; another render changes a
+      // different prop. Neither re-reports the same date.
+      rerender(
+        <TickerNetFlowChart
+          series={[...TWO_TICKS]}
+          candles={[]}
+          date="2026-13-01"
+          ariaLabel="t"
+        />,
+      );
+      rerender(
+        <TickerNetFlowChart
+          series={[...TWO_TICKS]}
+          candles={[]}
+          date="2026-13-01"
+          symbol="SPY"
+          ariaLabel="t2"
+        />,
+      );
+      expect(dateReports()).toHaveLength(1);
+    });
+
+    it('sends one more warning when the date changes to another malformed date', () => {
+      const { rerender } = render(
+        <TickerNetFlowChart
+          series={TWO_TICKS}
+          candles={[]}
+          date="2026-13-01"
+          ariaLabel="t"
+        />,
+      );
+      rerender(
+        <TickerNetFlowChart
+          series={TWO_TICKS}
+          candles={[]}
+          date="May 8 2026"
+          ariaLabel="t"
+        />,
+      );
+      expect(dateReports()).toHaveLength(2);
+      expect(mockCaptureMessage).toHaveBeenLastCalledWith(DATE_REPORT, {
+        level: 'warning',
+        extra: { date: 'May 8 2026' },
+      });
+      // Moving on to a valid date reports nothing further.
+      rerender(
+        <TickerNetFlowChart
+          series={TWO_TICKS}
+          candles={[]}
+          date="2026-05-08"
+          ariaLabel="t"
+        />,
+      );
+      expect(dateReports()).toHaveLength(2);
+    });
+
+    it.each([
+      ['a valid date', '2026-05-08'],
+      ['no date', undefined],
+    ])('sends none for %s', (_name, date) => {
+      render(
+        <TickerNetFlowChart
+          series={TWO_TICKS}
+          candles={[]}
+          date={date}
+          ariaLabel="t"
+        />,
+      );
+      expect(dateReports()).toHaveLength(0);
+    });
   });
 });
 
@@ -1261,6 +1379,45 @@ describe('TickerNetFlowChart: crosshair readout strip', () => {
     });
     expect(strip.valueClass['Δ']).toContain('text-emerald-300');
     expect(strip.valueClass['v']).toContain('text-emerald-300');
+  });
+
+  // The color follows the figure the text prints, not the raw sign: a value
+  // that rounds to zero prints "+$0" / "+0", so it takes the exact-zero color
+  // (a rose "+$0" would contradict itself). From 0.5 up it rounds to 1 and
+  // prints a minus, so it stays rose.
+  it.each([
+    [0, 'text-emerald-300'],
+    [-0.3, 'text-emerald-300'],
+    [-0.49, 'text-emerald-300'],
+    [-0.5, 'text-rose-300'],
+    [-0.6, 'text-rose-300'],
+  ])(
+    'colors a Δ and a net volume of %d by the figure the text prints (%s)',
+    (value, expectedClass) => {
+      const { s, cb } = mount();
+      hover(cb, T, [
+        [s.ncp, { time: T, value }],
+        [s.npp, { time: T, value: 0 }],
+        [s.netVol, { time: T, value }],
+      ]);
+      const strip = readStrip();
+      expect(strip.valueClass['Δ']).toContain(expectedClass);
+      expect(strip.valueClass['v']).toContain(expectedClass);
+    },
+  );
+
+  it('gives a value that rounds to zero the same classes as an exact zero', () => {
+    const { s, cb } = mount();
+    const zeros = (value: number) => {
+      hover(cb, T, [
+        [s.ncp, { time: T, value }],
+        [s.npp, { time: T, value: 0 }],
+        [s.netVol, { time: T, value }],
+      ]);
+      return readStrip().valueClass;
+    };
+    const exactZero = zeros(0);
+    expect(zeros(-0.3)).toEqual(exactZero);
   });
 
   it.each([

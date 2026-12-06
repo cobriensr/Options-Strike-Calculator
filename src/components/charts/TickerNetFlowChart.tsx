@@ -97,19 +97,37 @@ const compactMagnitude = (
  */
 const ROUNDED_TO_ZERO = '0';
 
-/** Compact signed $-formatter for the crosshair tooltip. */
-const fmtSignedDollar = (n: number): string => {
-  const magnitude = compactMagnitude(Math.abs(n), 0, 2);
-  const sign = n >= 0 || magnitude === ROUNDED_TO_ZERO ? '+' : '−';
-  return `${sign}$${magnitude}`;
+/**
+ * A crosshair figure: its text and whether that text carries a minus. The
+ * minus is decided once, from the rounded magnitude, so a caller that colors
+ * the figure reads `negative` and can never disagree with the text (a Δ of
+ * −0.3 prints "+$0", so it must not be colored as a loss).
+ */
+interface SignedFigure {
+  text: string;
+  negative: boolean;
+}
+
+const signedFigure = (
+  n: number,
+  prefix: string,
+  kDecimals: number,
+  mDecimals: number,
+): SignedFigure => {
+  const magnitude = compactMagnitude(Math.abs(n), kDecimals, mDecimals);
+  const negative = !(n >= 0 || magnitude === ROUNDED_TO_ZERO);
+  return { text: `${negative ? '−' : '+'}${prefix}${magnitude}`, negative };
 };
 
-/** Compact signed vol-formatter for the crosshair tooltip. */
-const fmtSignedVol = (n: number): string => {
-  const magnitude = compactMagnitude(Math.abs(n), 1, 2);
-  const sign = n >= 0 || magnitude === ROUNDED_TO_ZERO ? '+' : '−';
-  return `${sign}${magnitude}`;
-};
+/** Compact signed $-figure for the crosshair tooltip. */
+const signedDollar = (n: number): SignedFigure => signedFigure(n, '$', 0, 2);
+
+/** Compact signed vol-figure for the crosshair tooltip. */
+const signedVol = (n: number): SignedFigure => signedFigure(n, '', 1, 2);
+
+/** Text color for a signed crosshair figure: rose for a minus, else emerald. */
+const figureColor = ({ negative }: SignedFigure): string =>
+  negative ? 'text-rose-300' : 'text-emerald-300';
 
 /**
  * Compact premium formatter for the inline header — matches the UW chart's
@@ -118,7 +136,7 @@ const fmtSignedVol = (n: number): string => {
  */
 const fmtHeaderPremium = (n: number): string => {
   // U+2212 minus (not ASCII hyphen) to match the crosshair-tooltip
-  // formatters (fmtSignedDollar/fmtSignedVol) in this same component.
+  // figures (signedDollar/signedVol) in this same component.
   const magnitude = compactMagnitude(Math.abs(n), 0, 1);
   const sign = n < 0 && magnitude !== ROUNDED_TO_ZERO ? '−' : '';
   return `${sign}${magnitude}`;
@@ -319,6 +337,19 @@ function TickerNetFlowChartInner({
       },
     });
   }, [flowData, symbol]);
+
+  /** One Sentry warning per `date` value that sessionBoundsSec can't read
+   *  (e.g. "2026-13-01"). sessionBoundsSec is silent on purpose, since it
+   *  runs on every poll, so this effect is the only signal that the chart
+   *  went unpinned. Keyed on `date` alone: a poll or any other prop change
+   *  re-renders with the same date and sends nothing. */
+  useEffect(() => {
+    if (date == null || sessionBoundsSec(date) != null) return;
+    Sentry.captureMessage('TickerNetFlowChart.malformedDate', {
+      level: 'warning',
+      extra: { date },
+    });
+  }, [date]);
 
   const priceData = useMemo<Point[] | null>(() => {
     if (candles.length === 0) return null;
@@ -751,11 +782,15 @@ function TickerNetFlowChartInner({
   // small "waiting" label as an overlay.
   const showPlaceholder = series.length < 2;
 
-  /** Δ between live NCP and NPP values at the cursor, when both are read. */
-  const readoutDiff =
+  /** Δ between live NCP and NPP values at the cursor, when both are read.
+   *  Formatted once: the strip prints its text and takes its color from it. */
+  const diffFigure =
     readout != null && readout.ncp != null && readout.npp != null
-      ? readout.ncp - readout.npp
+      ? signedDollar(readout.ncp - readout.npp)
       : null;
+  /** Net volume at the cursor, formatted once for the same reason. */
+  const netVolFigure =
+    readout?.netVol != null ? signedVol(readout.netVol) : null;
 
   /** UW-style inline metric header — opt-in via a non-empty `symbol`,
    *  hidden while the chart is still waiting for its first two ticks. */
@@ -923,7 +958,7 @@ function TickerNetFlowChartInner({
               <span>
                 <span className="text-emerald-300">N</span>
                 <span className="text-neutral-100">
-                  {fmtSignedDollar(readout.ncp)}
+                  {signedDollar(readout.ncp).text}
                 </span>
               </span>
             )}
@@ -931,31 +966,23 @@ function TickerNetFlowChartInner({
               <span>
                 <span className="text-rose-300">P</span>
                 <span className="text-neutral-100">
-                  {fmtSignedDollar(readout.npp)}
+                  {signedDollar(readout.npp).text}
                 </span>
               </span>
             )}
-            {readoutDiff != null && (
+            {diffFigure != null && (
               <span>
                 <span className="text-neutral-500">Δ</span>
-                <span
-                  className={
-                    readoutDiff >= 0 ? 'text-emerald-300' : 'text-rose-300'
-                  }
-                >
-                  {fmtSignedDollar(readoutDiff)}
+                <span className={figureColor(diffFigure)}>
+                  {diffFigure.text}
                 </span>
               </span>
             )}
-            {readout.netVol != null && (
+            {netVolFigure != null && (
               <span>
                 <span className="text-neutral-500">v</span>
-                <span
-                  className={
-                    readout.netVol >= 0 ? 'text-emerald-300' : 'text-rose-300'
-                  }
-                >
-                  {fmtSignedVol(readout.netVol)}
+                <span className={figureColor(netVolFigure)}>
+                  {netVolFigure.text}
                 </span>
               </span>
             )}
