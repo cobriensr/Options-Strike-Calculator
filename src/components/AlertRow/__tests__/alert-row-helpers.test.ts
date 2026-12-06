@@ -30,6 +30,14 @@ describe('formatDollar', () => {
     [99.9, '$99.9'],
     [100, '$100'],
     [150.4, '$150'],
+    // The step is chosen from the rounded figure. A price that rounds up to
+    // the next step's first value prints in that step: $10.00 is $10.0 and
+    // $100.0 is $100. Either side of each step reads in its own.
+    [9.994, '$9.99'],
+    [9.996, '$10.0'],
+    [99.94, '$99.9'],
+    [99.96, '$100'],
+    [99.99, '$100'],
   ])('formats %s as %s', (n, expected) => {
     expect(formatDollar(n)).toBe(expected);
   });
@@ -47,6 +55,19 @@ describe('formatVol', () => {
     [-5, '-5'],
     [-1_500, '-1.5K'],
     [-2_500_000, '-2.5M'],
+    // The unit is chosen from the rounded figure, so a count that rounds up
+    // to a unit's first value prints in that unit: 999.6 is 1.0K (not 1000)
+    // and 999,950 is 1.0M (not 1000.0K). Either side of each boundary reads
+    // in its own unit, for a negative as well.
+    [999.4, '999'],
+    [999.6, '1.0K'],
+    [999_949, '999.9K'],
+    [999_950, '1.0M'],
+    [999_999, '1.0M'],
+    [-999.4, '-999'],
+    [-999.6, '-1.0K'],
+    [-999_949, '-999.9K'],
+    [-999_950, '-1.0M'],
   ])('formats %s as %s', (n, expected) => {
     expect(formatVol(n)).toBe(expected);
   });

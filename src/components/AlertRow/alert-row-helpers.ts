@@ -15,9 +15,15 @@ import { computeFlowMatch } from '../../utils/flow-match.js';
 import type { ContractTapeBar } from '../LotteryFinder/types.js';
 import { computeCountdownRemaining } from '../ui/cohort-countdown-utils.js';
 
+/**
+ * A price at three precisions: whole dollars from $100, one decimal from $10,
+ * two below. Each step is chosen from the figure rounded to the step before
+ * it, so a price that rounds up into the next step prints there: 99.96 is
+ * "$100" (not "$100.0") and 9.996 is "$10.0" (not "$10.00").
+ */
 export const formatDollar = (n: number): string => {
-  if (n >= 100) return `$${n.toFixed(0)}`;
-  if (n >= 10) return `$${n.toFixed(1)}`;
+  if (Number(n.toFixed(1)) >= 100) return `$${n.toFixed(0)}`;
+  if (Number(n.toFixed(2)) >= 10) return `$${n.toFixed(1)}`;
   return `$${n.toFixed(2)}`;
 };
 
@@ -54,10 +60,18 @@ export const dteChipClass = (dte: number): string => {
   return 'border-neutral-700 bg-neutral-900 text-neutral-300';
 };
 
-/** Compact thousands/millions formatter for volume tallies. */
+/**
+ * Compact thousands/millions formatter for volume tallies. The unit is chosen
+ * from the rounded figure, so a count that rounds up to a unit's first value
+ * prints in that unit: 999.6 is "1.0K" (not "1000") and 999,950 is "1.0M"
+ * (not "1000.0K"). Same rule as `compactMagnitude` in `TickerNetFlowChart`.
+ */
 export const formatVol = (n: number): string => {
-  if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (Math.abs(n) >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  const abs = Math.abs(n);
+  if (Number((abs / 1_000).toFixed(1)) >= 1_000) {
+    return `${(n / 1_000_000).toFixed(1)}M`;
+  }
+  if (Math.round(abs) >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return n.toFixed(0);
 };
 
