@@ -794,6 +794,94 @@ describe('SilentBoomRow: expand / collapse', () => {
   });
 });
 
+// ============================================================
+// CONTRACT TAPE STRIP — the Bid / Mid / Ask / Avg fill / total line above the
+// expanded tape chart. computeTapeStats has its own table test; these pin
+// what the row prints from it, so a row that stopped passing its series on
+// (or dropped a figure) fails here.
+// ============================================================
+
+describe('SilentBoomRow: contract tape strip', () => {
+  /** One tape bar; override only what a test cares about. */
+  const bar = (over: Record<string, unknown> = {}) => ({
+    ts: '2026-05-08T14:30:00Z',
+    askVol: 0,
+    bidVol: 0,
+    midVol: 0,
+    noSideVol: 0,
+    totalVol: 0,
+    avgPrice: null,
+    highPrice: null,
+    lowPrice: null,
+    ...over,
+  });
+  const mockSeries = (series: ReturnType<typeof bar>[]) => {
+    mockUseContractTape.mockReturnValue({
+      data: { series },
+      loading: false,
+      error: null,
+      fetchedAt: null,
+      refresh: vi.fn(),
+    });
+  };
+  const expand = () =>
+    fireEvent.click(screen.getByRole('button', { name: /▸ expand/ }));
+
+  it('shows each side, the volume-weighted average fill and the total', () => {
+    // bid 1.3K, mid 300, ask 2.3K and 100 with no side make a total of 4.0K.
+    // Average fill: (1600 × 1.0 + 2400 × 2.0) / 4000 = $1.60.
+    mockSeries([
+      bar({
+        bidVol: 1200,
+        askVol: 300,
+        midVol: 100,
+        totalVol: 1600,
+        avgPrice: 1.0,
+      }),
+      bar({
+        bidVol: 100,
+        askVol: 2000,
+        midVol: 200,
+        noSideVol: 100,
+        totalVol: 2400,
+        avgPrice: 2.0,
+      }),
+    ]);
+    renderRow(makeAlert());
+    expand();
+    expect(screen.getByText('Bid').parentElement).toHaveTextContent('Bid 1.3K');
+    expect(screen.getByText('Mid').parentElement).toHaveTextContent('Mid 300');
+    expect(screen.getByText('Ask').parentElement).toHaveTextContent('Ask 2.3K');
+    expect(screen.getByText('Avg fill')).toHaveTextContent('Avg fill $1.60');
+    expect(screen.getByText('total 4.0K')).toBeInTheDocument();
+  });
+
+  it('leaves out the average fill when no bar has a usable price', () => {
+    // One bar has no price; the priced bar has no volume. Neither counts.
+    mockSeries([
+      bar({ bidVol: 10, askVol: 5, totalVol: 15, avgPrice: null }),
+      bar({ totalVol: 0, avgPrice: 1.2 }),
+    ]);
+    renderRow(makeAlert());
+    expand();
+    expect(screen.getByText('Bid').parentElement).toHaveTextContent('Bid 10');
+    expect(screen.getByText('Ask').parentElement).toHaveTextContent('Ask 5');
+    expect(screen.getByText('total 15')).toBeInTheDocument();
+    expect(screen.queryByText('Avg fill')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['an empty series', []],
+    ['bars with no volume', [bar()]],
+  ])('shows no strip for %s', (_name, series) => {
+    mockSeries(series);
+    renderRow(makeAlert());
+    expand();
+    expect(screen.queryByText('Bid')).not.toBeInTheDocument();
+    expect(screen.getByTestId('contract-tape-chart')).toBeInTheDocument();
+  });
+});
+
 describe('SilentBoomRow: flow-match badge', () => {
   it('renders "Flow Match" (emerald) for a call when live NCP > NPP', () => {
     renderRow(makeAlert({ optionType: 'C' }), true, 'realized60mPct', {
