@@ -359,8 +359,9 @@ export default function PeriscopeChatHistory() {
               })}
             </select>
           </div>
-          {/* Not "0 rows" under an error: that would say the day has no data. */}
-          {selectedDate && (totalCount > 0 || !error) && (
+          {/* Not "0 rows" while loading, or under an error with no rows: either
+              would say the day has no data. */}
+          {selectedDate && !loading && (totalCount > 0 || !error) && (
             <div className="text-muted text-[10px]">
               {totalCount > 0 && filteredCount !== totalCount ? (
                 <span>

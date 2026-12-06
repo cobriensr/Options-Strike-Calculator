@@ -1459,6 +1459,37 @@ describe('<PeriscopeChatHistory /> fetch failures and superseded requests', () =
     },
   );
 
+  it('hides the row count while rows load, on a first load and on a date switch', async () => {
+    const { held, user } = await mountWithHeldFetch('abort-aware');
+    const rowCount = () => screen.queryByText(/^\d+ rows$|^showing /);
+    const rows = (ids: number[]) =>
+      jsonResponse({
+        items: ids.map((id) =>
+          makeListItem({ id, prose_excerpt: `Row ${id}.` }),
+        ),
+      });
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await waitFor(() => expect(held).toHaveLength(2));
+    expect(screen.getByText('Loading…')).toBeInTheDocument();
+    expect(rowCount()).not.toBeInTheDocument();
+
+    await act(async () => {
+      held[1]!.resolve(rows([1, 2]));
+    });
+    expect(await screen.findByText('2 rows')).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Date'), '2026-04-29');
+    await waitFor(() => expect(held).toHaveLength(3));
+    expect(screen.getByText('Loading…')).toBeInTheDocument();
+    expect(rowCount()).not.toBeInTheDocument();
+
+    await act(async () => {
+      held[2]!.resolve(rows([3, 4, 5]));
+    });
+    expect(await screen.findByText('3 rows')).toBeInTheDocument();
+    expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+  });
+
   it('drops "Loading…" when "Select a date..." is chosen while the rows are still loading', async () => {
     const { held, user } = await mountWithHeldFetch('abort-aware');
     await pickDate(user, '2026-04-30', APR30_OPTION);
