@@ -763,6 +763,100 @@ describe('SilentBoomSection controls: bucket scrubber', () => {
 });
 
 // ============================================================
+// Hidden counts while a bucket is scrubbed
+// ============================================================
+
+describe('SilentBoomSection controls: hidden counts while a bucket is scrubbed', () => {
+  // The "−N" on a hide chip, and the "(N … hidden)" note in the header, count
+  // what the chip removes from the whole page. With a 5-minute bucket picked
+  // they read nothing: the bucket filter has already cut the list, and the
+  // header counts the bucket's rows instead. Each case turns a filter on in the
+  // live view, where its count shows, then picks the bucket and expects it gone.
+  const BUCKET = '2026-06-15T14:30:00.000Z';
+  // Strike 200 against a spot of 190 is an out-of-the-money call, so the OTM
+  // case keeps it; it is no ghost print, not gated, and has no fire-time flow.
+  const kept = makeAlert({
+    id: 1,
+    optionChainId: 'KEPT',
+    bucketCt: BUCKET,
+    underlyingPriceAtSpike: 190,
+  });
+  const hiddenBy = (overrides: Parameters<typeof makeAlert>[0]) =>
+    makeAlert({
+      id: 2,
+      optionChainId: 'HIDDEN',
+      bucketCt: BUCKET,
+      underlyingPriceAtSpike: 190,
+      ...overrides,
+    });
+
+  it.each([
+    {
+      filter: 'hide ghosts',
+      // A ghost print is baselineVolume <= 50 with spikeRatio >= 100.
+      hidden: hiddenBy({ baselineVolume: 10, spikeRatio: 150 }),
+      chip: () => screen.getByRole('button', { name: /^hide ghosts/ }),
+      note: '(1 ghost prints hidden)',
+    },
+    {
+      filter: 'hide counter-trend',
+      hidden: hiddenBy({ directionGated: true }),
+      chip: () => screen.getByTestId('silent-boom-hide-gated-chip'),
+      note: '(1 counter-trend hidden)',
+    },
+    {
+      filter: 'hide counter-flow',
+      // A call whose NCP sits below its NPP is counter-flow.
+      hidden: hiddenBy({
+        tickerCumNcpAtFire: 1_000_000,
+        tickerCumNppAtFire: 5_000_000,
+      }),
+      chip: () => screen.getByTestId('silent-boom-hide-counter-flow-chip'),
+      note: '(1 counter-flow hidden)',
+    },
+    {
+      filter: 'OTM',
+      // No spot snapshot: the moneyness filter drops it and counts it.
+      hidden: hiddenBy({ underlyingPriceAtSpike: null }),
+      chip: () => screen.getByTestId('silent-boom-moneyness-otm-chip'),
+      // The moneyness chip has no note in the header.
+      note: null,
+    },
+  ])(
+    'reads no $filter count once a bucket is picked',
+    ({ hidden, chip, note }) => {
+      mockUseSilentBoomFeed.mockReturnValue(
+        feedResult({ alerts: [kept, hidden], total: 2 }),
+      );
+      renderSection();
+      fireEvent.click(chip());
+
+      // Live: the filter hides the row and counts it.
+      expect(screen.getByTestId('silent-boom-row-KEPT')).toBeInTheDocument();
+      expect(screen.queryByTestId('silent-boom-row-HIDDEN')).toBeNull();
+      expect(chip()).toHaveTextContent(/−1$/);
+      if (note !== null) {
+        expect(screen.getByText(note)).toBeInTheDocument();
+      }
+
+      fireEvent.change(
+        screen.getByLabelText(/jump to a specific 5-min bucket/i),
+        { target: { value: BUCKET } },
+      );
+
+      // Scrubbed: the filter still hides the row, and the count is gone.
+      expect(screen.getByText('(5-min)')).toBeInTheDocument();
+      expect(screen.getByTestId('silent-boom-row-KEPT')).toBeInTheDocument();
+      expect(screen.queryByTestId('silent-boom-row-HIDDEN')).toBeNull();
+      expect(chip()).not.toHaveTextContent(/−\d/);
+      if (note !== null) {
+        expect(screen.queryByText(note)).not.toBeInTheDocument();
+      }
+    },
+  );
+});
+
+// ============================================================
 // Header notes
 // ============================================================
 
