@@ -59,6 +59,13 @@ interface DateEntry {
 
 type ModeFilter = 'all' | 'pre_trade' | 'intraday' | 'debrief';
 
+interface LoadedRows {
+  date: string;
+  items: PeriscopeChatSummary[];
+}
+
+const NO_ROWS: LoadedRows = { date: '', items: [] };
+
 // ============================================================
 // Formatters & style maps
 // ============================================================
@@ -152,7 +159,11 @@ export default function PeriscopeChatHistory() {
   const [refreshTick, setRefreshTick] = useState(0);
   const [modeFilter, setModeFilter] = useState<ModeFilter>('all');
   const [selectedDate, setSelectedDate] = useState<string>('');
-  const [items, setItems] = useState<PeriscopeChatSummary[]>([]);
+  // The rows on screen, tagged with the date they were loaded for, so a
+  // failed fetch can tell rows that are still right (a refresh of the same
+  // date) from rows that belong to a date the user has left.
+  const [loaded, setLoaded] = useState<LoadedRows>(NO_ROWS);
+  const items = loaded.items;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [openRowId, setOpenRowId] = useState<number | null>(null);
@@ -206,7 +217,7 @@ export default function PeriscopeChatHistory() {
   // Fetch rows for the selected date.
   useEffect(() => {
     if (!selectedDate) {
-      setItems([]);
+      setLoaded(NO_ROWS);
       return;
     }
     const ac = new AbortController();
@@ -226,12 +237,16 @@ export default function PeriscopeChatHistory() {
         }
         const data = (await res.json()) as { items: PeriscopeChatSummary[] };
         if (ac.signal.aborted) return;
-        setItems(data.items);
+        setLoaded({ date: selectedDate, items: data.items });
       } catch (err) {
+        // A request this effect has already replaced says nothing about
+        // what is on screen now, whatever error it ended with.
+        if (ac.signal.aborted) return;
         if (err instanceof Error && err.name === 'AbortError') return;
-        // Drop the previous date's rows: they are not this date's, and
-        // would otherwise stay on screen under the error.
-        setItems([]);
+        // Drop rows loaded for another date: they are not this date's and
+        // would otherwise stay under the error. A failed refresh of the
+        // same date keeps its rows, which are still right.
+        setLoaded((prev) => (prev.date === selectedDate ? prev : NO_ROWS));
         setError(err instanceof Error ? err.message : 'Failed to load');
       } finally {
         if (!ac.signal.aborted) setLoading(false);
@@ -338,7 +353,8 @@ export default function PeriscopeChatHistory() {
               })}
             </select>
           </div>
-          {selectedDate && (
+          {/* Not "0 rows" under an error: that would say the day has no data. */}
+          {selectedDate && (totalCount > 0 || !error) && (
             <div className="text-muted text-[10px]">
               {totalCount > 0 && filteredCount !== totalCount ? (
                 <span>

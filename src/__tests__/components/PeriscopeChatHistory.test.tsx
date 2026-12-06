@@ -1295,6 +1295,73 @@ describe('<PeriscopeChatHistory /> fetch failures and superseded requests', () =
     expect(screen.queryByText('No rows for Apr 29.')).not.toBeInTheDocument();
   });
 
+  it("keeps the same date's rows, under the alert, when a refresh of it fails", async () => {
+    const rows = [
+      makeListItem({ id: 2, prose_excerpt: 'Second read.' }),
+      makeListItem({ id: 1, prose_excerpt: 'First read.' }),
+    ];
+    globalThis.fetch = vi.fn(async (url: RequestInfo) => {
+      const u = String(url);
+      if (u.includes('dates=true')) {
+        return jsonResponse({ dates: [{ ...APR30, total: 2, reads: 2 }] });
+      }
+      if (u.includes('&_=1')) return jsonResponse({ error: 'boom' }, 500);
+      return jsonResponse({ items: rows });
+    }) as unknown as typeof globalThis.fetch;
+    const user = userEvent.setup();
+    render(<PeriscopeChatHistory />);
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    expect(await screen.findByText('First read.')).toBeInTheDocument();
+    expect(screen.getByText('2 rows')).toBeInTheDocument();
+
+    publishSubmitted();
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/^boom$/);
+    expect(screen.getByText('First read.')).toBeInTheDocument();
+    expect(screen.getByText('Second read.')).toBeInTheDocument();
+    expect(screen.getByText('2 rows')).toBeInTheDocument();
+    expect(screen.queryByText('No rows for Apr 30.')).not.toBeInTheDocument();
+  });
+
+  it("keeps the newer date's rows when a superseded rows request fails", async () => {
+    const { held, user } = await mountWithHeldFetch('abort-ignoring');
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await user.selectOptions(screen.getByLabelText('Date'), '2026-04-29');
+    await waitFor(() => expect(held).toHaveLength(3));
+    await act(async () => {
+      held[2]!.resolve(
+        jsonResponse({
+          items: [makeListItem({ id: 2, prose_excerpt: 'Row from the 29th.' })],
+        }),
+      );
+    });
+    expect(await screen.findByText('Row from the 29th.')).toBeInTheDocument();
+
+    await act(async () => {
+      held[1]!.reject(new Error('late failure'));
+    });
+    await settle();
+
+    expect(screen.getByText('Row from the 29th.')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('hides the row count under the alert when a failed fetch leaves no rows', async () => {
+    globalThis.fetch = vi.fn(async (url: RequestInfo) =>
+      String(url).includes('dates=true')
+        ? jsonResponse({ dates: [APR30] })
+        : jsonResponse({ error: 'boom' }, 500),
+    ) as unknown as typeof globalThis.fetch;
+    const user = userEvent.setup();
+    render(<PeriscopeChatHistory />);
+
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/^boom$/);
+    expect(screen.queryByText(/^\d+ rows$/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^showing /)).not.toBeInTheDocument();
+  });
+
   it('shows only the rows of the date selected last, whichever response lands first', async () => {
     const { held, user } = await mountWithHeldFetch('abort-ignoring');
     await pickDate(user, '2026-04-30', APR30_OPTION);
