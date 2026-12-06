@@ -13,14 +13,35 @@
  * the component does: `isoToUtcSec(ts) ?? NaN`.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import type { UTCTimestamp } from 'lightweight-charts';
 import {
+  dedupAscending,
   isoToUtcSec,
+  sessionBoundsSec,
   sessionMinuteGrid,
   isDroppedTickTs,
 } from '../components/charts/netflow-time-grid';
 import type { Point } from '../components/charts/netflow-time-grid';
+import { ctSessionBounds } from '../components/LotteryFinder/ct-window';
+
+// Pass-through spy on the one module boundary the grid helpers cross. Every
+// test runs the real ctSessionBounds unless it queues a value with
+// mockReturnValueOnce; the real one only ever throws or returns finite ISO
+// strings, so the non-finite guard is reachable only through this seam.
+vi.mock('../components/LotteryFinder/ct-window', async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import('../components/LotteryFinder/ct-window')
+    >();
+  return { ...actual, ctSessionBounds: vi.fn(actual.ctSessionBounds) };
+});
+
+// mockReset drops a queued once-value and goes back to the real function, so
+// a test that fails before consuming its value can't leak it into the next.
+afterEach(() => {
+  vi.mocked(ctSessionBounds).mockReset();
+});
 
 // ── Fixtures ──────────────────────────────────────────────────────────
 
@@ -39,9 +60,15 @@ const healthyTicks: { ts: string; value: number }[] = [
 ];
 
 const DATE = '2026-05-08';
+// Both pass a regex or Date.parse check yet make ctSessionBounds throw
+// (month 13 is out of range; 'May 8 2026' + 'T08:30:00Z' is not ISO), plus a
+// plain non-date and the empty string.
+const MALFORMED_DATES = ['2026-13-01', 'May 8 2026', 'not-a-date', ''];
+
+const sec = (iso: string): number => Math.floor(Date.parse(iso) / 1000);
 // 2026-05-08 is CDT (UTC-5): 08:30 CT = 13:30Z, 15:00 CT = 20:00Z.
-const openSec = Math.floor(Date.parse('2026-05-08T13:30:00Z') / 1000);
-const closeSec = Math.floor(Date.parse('2026-05-08T20:00:00Z') / 1000);
+const openSec = sec('2026-05-08T13:30:00Z');
+const closeSec = sec('2026-05-08T20:00:00Z');
 
 const healthyPoints = (): Point[] =>
   healthyTicks.map((t) => toPoint(t.ts, t.value));
@@ -84,6 +111,86 @@ describe('isDroppedTickTs', () => {
   it('applies only the parse check without a date (no bounds → no clamp)', () => {
     expect(isDroppedTickTs('not-a-date')).toBe(true);
     expect(isDroppedTickTs('2001-01-01T12:00:00Z')).toBe(false);
+  });
+
+  it.each(MALFORMED_DATES)(
+    'applies only the parse check for the malformed date %j, without throwing',
+    (badDate) => {
+      // No usable bounds → no clamp, exactly like the no-date case.
+      expect(isDroppedTickTs('2026-05-08T14:30:00Z', badDate)).toBe(false);
+      expect(isDroppedTickTs('2001-01-01T12:00:00Z', badDate)).toBe(false);
+      expect(isDroppedTickTs('not-a-date', badDate)).toBe(true);
+    },
+  );
+});
+
+// ============================================================
+// sessionBoundsSec — the one place a bad date is caught
+// ============================================================
+
+describe('sessionBoundsSec', () => {
+  it('gives the 08:30 CT open and 15:00 CT close in UTC seconds', () => {
+    expect(sessionBoundsSec(DATE)).toEqual({ openSec, closeSec });
+  });
+
+  it('closes at 12:00 CT on an NYSE half-day', () => {
+    // 2026-11-27 (day after Thanksgiving) is CST (UTC-6): open 14:30Z, and
+    // the 13:00 ET early close is 12:00 CT = 18:00Z.
+    expect(sessionBoundsSec('2026-11-27')).toEqual({
+      openSec: sec('2026-11-27T14:30:00Z'),
+      closeSec: sec('2026-11-27T18:00:00Z'),
+    });
+  });
+
+  it.each(MALFORMED_DATES)(
+    'returns null for the malformed date %j',
+    (badDate) => {
+      // The premise: ctSessionBounds itself throws on these. A regex or
+      // Date.parse pre-check would not catch '2026-13-01' or 'May 8 2026'.
+      expect(() => ctSessionBounds(badDate)).toThrow(RangeError);
+      expect(sessionBoundsSec(badDate)).toBeNull();
+    },
+  );
+
+  it.each([
+    ['open', { min: 'garbage', max: '2026-05-08T20:00:00.000Z' }],
+    ['close', { min: '2026-05-08T13:30:00.000Z', max: 'garbage' }],
+  ])('returns null when ctSessionBounds gives a non-finite %s', (_which, b) => {
+    vi.mocked(ctSessionBounds).mockReturnValueOnce(b);
+    expect(sessionBoundsSec(DATE)).toBeNull();
+  });
+});
+
+// ============================================================
+// dedupAscending
+// ============================================================
+
+describe('dedupAscending', () => {
+  const p = (time: number, value: number): Point => ({
+    time: time as UTCTimestamp,
+    value,
+  });
+
+  it('returns an empty input as is', () => {
+    const empty: Point[] = [];
+    expect(dedupAscending(empty)).toBe(empty);
+  });
+
+  it('passes a strictly ascending series through', () => {
+    const rows = [p(100, 1), p(160, 2), p(220, 3)];
+    expect(dedupAscending(rows)).toEqual(rows);
+  });
+
+  it('keeps the last value of two points in the same second', () => {
+    expect(
+      dedupAscending([p(100, 1), p(160, 2), p(160, 3), p(220, 4)]),
+    ).toEqual([p(100, 1), p(160, 3), p(220, 4)]);
+  });
+
+  it('skips a point older than the last one kept', () => {
+    expect(
+      dedupAscending([p(100, 1), p(220, 2), p(160, 3), p(280, 4)]),
+    ).toEqual([p(100, 1), p(220, 2), p(280, 4)]);
   });
 });
 
@@ -189,6 +296,66 @@ describe('sessionMinuteGrid: finitely-mis-parsed timestamps are range-clamped', 
     expect(
       result.points.some((p) => p.time === preOpen.time && 'value' in p),
     ).toBe(true);
+  });
+});
+
+describe('sessionMinuteGrid: a malformed date has no session bounds', () => {
+  // Without bounds the grid takes the same fallback as an absent date: the
+  // valid points, deduped and ungridded. It must not throw (ctSessionBounds
+  // does on these) and must not clamp.
+  it.each(MALFORMED_DATES)(
+    'falls back to the deduped valid points for %j',
+    (badDate) => {
+      const { points, dropped } = sessionMinuteGrid(healthyPoints(), badDate);
+      expect(dropped).toBe(0);
+      expect(points).toEqual(healthyPoints());
+    },
+  );
+
+  it('still drops and counts a NaN-timed tick, and collapses same-second ticks', () => {
+    const input: Point[] = [
+      toPoint('2026-05-08T14:30:00Z', 1),
+      toPoint('not-a-date', 999),
+      toPoint('2026-05-08T14:30:00Z', 2),
+      toPoint('2026-05-08T14:31:00Z', 3),
+    ];
+    const { points, dropped } = sessionMinuteGrid(input, '2026-13-01');
+    expect(dropped).toBe(1);
+    expect(points).toEqual([
+      toPoint('2026-05-08T14:30:00Z', 2),
+      toPoint('2026-05-08T14:31:00Z', 3),
+    ]);
+  });
+
+  it('does not clamp a finite-but-ancient tick (no bounds to clamp against)', () => {
+    const ancient = toPoint('2001-01-01T12:00:00Z', 5);
+    const { points, dropped } = sessionMinuteGrid(
+      [ancient, ...healthyPoints()],
+      '2026-13-01',
+    );
+    expect(dropped).toBe(0);
+    expect(points).toEqual([ancient, ...healthyPoints()]);
+  });
+
+  it('takes the same fallback when ctSessionBounds gives non-finite bounds', () => {
+    vi.mocked(ctSessionBounds).mockReturnValueOnce({
+      min: 'garbage',
+      max: 'garbage',
+    });
+    const { points, dropped } = sessionMinuteGrid(healthyPoints(), DATE);
+    expect(dropped).toBe(0);
+    expect(points).toEqual(healthyPoints());
+  });
+});
+
+describe('sessionMinuteGrid: every valid tick outside the clamp window', () => {
+  it('returns no points and counts them all as dropped', () => {
+    const { points, dropped } = sessionMinuteGrid(
+      [toPoint('2001-01-01T12:00:00Z', 1), toPoint('2030-01-01T12:00:00Z', 2)],
+      DATE,
+    );
+    expect(points).toEqual([]);
+    expect(dropped).toBe(2);
   });
 });
 

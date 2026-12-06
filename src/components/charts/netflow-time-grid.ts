@@ -35,6 +35,29 @@ export const SESSION_STEP_SEC = 60;
 const SESSION_CLAMP_SLACK_SEC = 24 * 3600;
 
 /**
+ * The session's open and close for `date`, in whole UTC seconds, or `null`
+ * when `date` yields no usable bounds. The one place a bad `date` is caught:
+ * `ctSessionBounds` throws a RangeError on a date its Intl lookup can't read,
+ * and the strings that do so are not ones a regex or `Date.parse` check
+ * rejects ('2026-13-01', 'May 8 2026'). Every caller treats `null` as "no
+ * bounds" and takes its no-date fallback, so a malformed date can't throw
+ * out of a render and blank the panel.
+ */
+export function sessionBoundsSec(
+  date: string,
+): { openSec: number; closeSec: number } | null {
+  try {
+    const bounds = ctSessionBounds(date);
+    const openSec = Math.floor(Date.parse(bounds.min) / 1000);
+    const closeSec = Math.floor(Date.parse(bounds.max) / 1000);
+    if (!Number.isFinite(openSec) || !Number.isFinite(closeSec)) return null;
+    return { openSec, closeSec };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Parse an ISO timestamp to whole UTC seconds. Returns `null` when
  * `Date.parse` cannot produce a finite time — callers must drop (or
  * NaN-tag) such points rather than let NaN reach the grid math.
@@ -104,7 +127,8 @@ export interface SessionGrid {
  *
  * The grid extends past the session bounds only if real ticks fall outside
  * them (rare pre-open / post-close prints) so no data point is dropped.
- * No-op fallback to deduped raw points when `date` is absent (legacy/tests).
+ * No-op fallback to deduped raw points when `date` is absent (legacy/tests)
+ * or yields no usable session bounds (see sessionBoundsSec).
  *
  * NaN contract: input points with a non-finite `time` (a malformed source
  * `ts` the caller tagged as NaN) are dropped BEFORE bucketing and counted
@@ -133,13 +157,9 @@ export function sessionMinuteGrid(
     else dropped += 1;
   }
   if (valid.length === 0) return { points: [], dropped };
-  if (date == null) return { points: dedupAscending(valid), dropped };
-  const bounds = ctSessionBounds(date);
-  const openSec = Math.floor(Date.parse(bounds.min) / 1000);
-  const closeSec = Math.floor(Date.parse(bounds.max) / 1000);
-  if (!Number.isFinite(openSec) || !Number.isFinite(closeSec)) {
-    return { points: dedupAscending(valid), dropped };
-  }
+  const bounds = date == null ? null : sessionBoundsSec(date);
+  if (bounds == null) return { points: dedupAscending(valid), dropped };
+  const { openSec, closeSec } = bounds;
 
   // Sanity range clamp: a finite-but-absurd time (V8's lenient Date.parse
   // reads digit-bearing garbage like 'garbage-1' as Jan 2001) would widen
@@ -193,11 +213,9 @@ export function sessionMinuteGrid(
 export function isDroppedTickTs(ts: string, date?: string): boolean {
   const t = isoToUtcSec(ts);
   if (t == null) return true;
-  if (date == null) return false;
-  const bounds = ctSessionBounds(date);
-  const openSec = Math.floor(Date.parse(bounds.min) / 1000);
-  const closeSec = Math.floor(Date.parse(bounds.max) / 1000);
-  if (!Number.isFinite(openSec) || !Number.isFinite(closeSec)) return false;
+  const bounds = date == null ? null : sessionBoundsSec(date);
+  if (bounds == null) return false;
+  const { openSec, closeSec } = bounds;
   return (
     (t as number) < openSec - SESSION_CLAMP_SLACK_SEC ||
     (t as number) > closeSec + SESSION_CLAMP_SLACK_SEC
