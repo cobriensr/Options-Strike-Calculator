@@ -56,7 +56,7 @@ describe('useSilentBoomTickerCounts', () => {
     expect(url).not.toContain('askPctBand=');
   });
 
-  it('appends every optional filter when supplied', async () => {
+  it('appends optionType, minVolOi, minSpikeRatio, minScore, tod, burst and askPctBand when supplied', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(EMPTY));
     renderHook(() =>
       useSilentBoomTickerCounts({

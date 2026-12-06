@@ -104,7 +104,7 @@ describe('useSilentBoomFeed', () => {
     expect(url).toContain('optionType=P');
   });
 
-  it('omits ticker / optionType when not supplied', async () => {
+  it('omits ticker / optionType when not supplied and never sends dte', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(emptyFeed()));
     renderHook(() =>
       useSilentBoomFeed({ date: '2026-05-07', marketOpen: false }),
@@ -113,6 +113,7 @@ describe('useSilentBoomFeed', () => {
     const url = fetchMock.mock.calls[0]![0] as string;
     expect(url).not.toContain('ticker=');
     expect(url).not.toContain('optionType=');
+    expect(url).not.toContain('dte=');
   });
 
   it('appends minScore to the URL when supplied', async () => {
@@ -328,7 +329,7 @@ describe('useSilentBoomFeed', () => {
     expect(url).toContain('burst=grey');
   });
 
-  it('omits burst when null and never sends dte', async () => {
+  it('omits burst when null', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(emptyFeed()));
     renderHook(() =>
       useSilentBoomFeed({
@@ -339,7 +340,6 @@ describe('useSilentBoomFeed', () => {
     );
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     const url = fetchMock.mock.calls[0]![0] as string;
-    expect(url).not.toContain('dte=');
     expect(url).not.toContain('burst=');
   });
 
