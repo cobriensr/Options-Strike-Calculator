@@ -688,7 +688,7 @@ describe('the two configs together', () => {
   // list. e2e/ holds Playwright specs, run by `npm run test:e2e`; the Python
   // trees run pytest; `.worktrees/` (a dot folder, which tinyglobby skips
   // anyway) holds copies of this repo that the main folder carries.
-  it('leave no test file for neither config to collect', () => {
+  it('leave no test file that neither config collects', () => {
     const everyFile = filesOf({
       include: ['**/*.{test,spec}.{ts,tsx,mjs}'],
       exclude: [

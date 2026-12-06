@@ -58,7 +58,7 @@ npm run test:scripts  # vitest unit tests for scripts/_lib (vitest.scripts.confi
 npm run test:e2e      # Playwright e2e + a11y across chromium/firefox/webkit
 ```
 
-As of 2026-12-05: about 25,600 Vitest tests in 848 files for the app (`src/` and `api/`) and 7,092 more in 123 files under `scripts/_lib/`, which run on their own; 43 Playwright specs (chromium on every CI run, all three browsers nightly); 170 CI-run pytest files (counted on disk from each tree's pytest config): `ml/` 61, the root `scripts/` tests 31, `sidecar/` 12, `uw-stream/` 41 and `nightly/` 25. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the full breakdown.
+As of 2026-12-05: about 25,600 Vitest tests in 848 files for the app (`src/` and `api/`) and about 7,100 more in 123 files under `scripts/_lib/`, which run on their own; 43 Playwright specs (chromium on every CI run, all three browsers nightly); 170 CI-run pytest files (counted on disk from each tree's pytest config): `ml/` 61, the root `scripts/` tests 31, `sidecar/` 12, `uw-stream/` 41 and `nightly/` 25. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the full breakdown.
 
 ## License
 
