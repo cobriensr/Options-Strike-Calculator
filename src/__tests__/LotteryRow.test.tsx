@@ -66,14 +66,18 @@ vi.mock('../hooks/useNowMinute', () => ({
 // The stubs also carry the row's hover sync: pointing at one chart reports a
 // time through `onHoverTime`, and `data-sync-hover` shows the time the row
 // hands back through `syncHoverTime` ('' when nothing is hovered).
+// `data-series-length` shows how many bars the row handed the chart, so a test
+// can tell an empty series from a missing one.
 interface HoverSyncStubProps {
   ariaLabel: string;
+  series: readonly unknown[];
   syncHoverTime?: number | null;
   onHoverTime?: (t: number | null) => void;
 }
 vi.mock('../components/charts/ContractTapeChart', () => ({
   ContractTapeChart: ({
     ariaLabel,
+    series,
     syncHoverTime,
     onHoverTime,
   }: HoverSyncStubProps) => (
@@ -81,6 +85,7 @@ vi.mock('../components/charts/ContractTapeChart', () => ({
       data-testid="contract-tape-chart"
       role="img"
       aria-label={ariaLabel}
+      data-series-length={series.length}
       data-sync-hover={syncHoverTime ?? ''}
       onMouseEnter={() => onHoverTime?.(1_700_000_000)}
       onMouseLeave={() => onHoverTime?.(null)}
@@ -90,6 +95,7 @@ vi.mock('../components/charts/ContractTapeChart', () => ({
 vi.mock('../components/charts/TickerNetFlowChart', () => ({
   TickerNetFlowChart: ({
     ariaLabel,
+    series,
     syncHoverTime,
     onHoverTime,
   }: HoverSyncStubProps) => (
@@ -97,6 +103,7 @@ vi.mock('../components/charts/TickerNetFlowChart', () => ({
       data-testid="ticker-netflow-chart"
       role="img"
       aria-label={ariaLabel}
+      data-series-length={series.length}
       data-sync-hover={syncHoverTime ?? ''}
       onMouseEnter={() => onHoverTime?.(1_700_000_000)}
       onMouseLeave={() => onHoverTime?.(null)}
@@ -919,6 +926,26 @@ describe('LotteryRow: flat 0.0% realized is neutral, not green', () => {
     expect(primary.className).toMatch(/text-neutral-300/);
     expect(primary.className).not.toMatch(/text-green/);
   });
+
+  it.each([0.04, -0.04])(
+    'prints %s, which rounds to flat, as a bare neutral "0.0%"',
+    (value) => {
+      // The printed figure decides the sign and the color, so a figure that
+      // rounds to 0.0 is neither a small win nor a small loss.
+      render(
+        <LotteryRow
+          fire={makeFire({
+            outcomes: flatOutcomes({ realizedTrail30_10Pct: value }),
+          })}
+          exitPolicy="realizedTrail30_10Pct"
+          marketOpen={false}
+        />,
+      );
+      const primary = screen.getByText('0.0%');
+      expect(primary.className).toMatch(/text-neutral-300/);
+      expect(primary.className).not.toMatch(/text-(green|amber|red)/);
+    },
+  );
 
   it('paints a flat 0.0% eod fallback neutral and without a "+"', () => {
     // The selected policy has no exit, so the row falls back to the eod
@@ -3056,20 +3083,33 @@ describe('LotteryRow: contract tape strip', () => {
       makeFire({ entry: { ...makeFire().entry, openInterest: 1_500_000 } }),
     );
     expandRow();
-    expect(screen.getByText('Bid').parentElement).toHaveTextContent('Bid 1.3K');
-    expect(screen.getByText('Mid').parentElement).toHaveTextContent('Mid 300');
-    expect(screen.getByText('Ask').parentElement).toHaveTextContent('Ask 2.3K');
+    // Anchored, so "Bid 1.3K" is not satisfied by "Bid 1.3K0" or "Bid 11.3K".
+    expect(screen.getByText('Bid').parentElement).toHaveTextContent(
+      /^Bid 1\.3K$/,
+    );
+    expect(screen.getByText('Mid').parentElement).toHaveTextContent(
+      /^Mid 300$/,
+    );
+    expect(screen.getByText('Ask').parentElement).toHaveTextContent(
+      /^Ask 2\.3K$/,
+    );
+    // These three carry a hidden hint after the figure, so each figure is
+    // matched whole on its own element instead.
     expect(
-      screen.getByTitle('Volume-weighted avg fill across the session'),
-    ).toHaveTextContent('Avg fill $1.60');
+      within(
+        screen.getByTitle('Volume-weighted avg fill across the session'),
+      ).getByText('$1.60'),
+    ).toBeInTheDocument();
     expect(
       within(screen.getByTitle('Open interest at fire time')).getByText('1.5M'),
     ).toBeInTheDocument();
     expect(
-      screen.getByTitle(
-        'Total premium traded today = totalVol × avgFill × 100',
-      ),
-    ).toHaveTextContent('Prem $640K');
+      within(
+        screen.getByTitle(
+          'Total premium traded today = totalVol × avgFill × 100',
+        ),
+      ).getByText('$640K'),
+    ).toBeInTheDocument();
     expect(screen.getByText('total 4.0K')).toBeInTheDocument();
   });
 
@@ -3081,8 +3121,8 @@ describe('LotteryRow: contract tape strip', () => {
     ]);
     renderFire(makeFire());
     expandRow();
-    expect(screen.getByText('Bid').parentElement).toHaveTextContent('Bid 10');
-    expect(screen.getByText('Ask').parentElement).toHaveTextContent('Ask 5');
+    expect(screen.getByText('Bid').parentElement).toHaveTextContent(/^Bid 10$/);
+    expect(screen.getByText('Ask').parentElement).toHaveTextContent(/^Ask 5$/);
     expect(screen.getByText('total 15')).toBeInTheDocument();
     expect(screen.queryByText('Avg fill')).not.toBeInTheDocument();
     expect(screen.queryByText('Prem')).not.toBeInTheDocument();
@@ -3146,7 +3186,7 @@ describe('LotteryRow: expanded panels while the hooks load, fail or have no data
     ).not.toBeInTheDocument();
   });
 
-  it('draws empty charts, without throwing, when the hooks answered with no data and no error', () => {
+  it('hands both charts an empty series when the hooks answered with no data and no error', () => {
     mockUseContractTape.mockReturnValue({
       data: null,
       loading: false,
@@ -3157,8 +3197,14 @@ describe('LotteryRow: expanded panels while the hooks load, fail or have no data
     netFlowState({ data: null });
     renderFire(makeFire());
     expandRow();
-    expect(screen.getByTestId('contract-tape-chart')).toBeInTheDocument();
-    expect(screen.getByTestId('ticker-netflow-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('contract-tape-chart')).toHaveAttribute(
+      'data-series-length',
+      '0',
+    );
+    expect(screen.getByTestId('ticker-netflow-chart')).toHaveAttribute(
+      'data-series-length',
+      '0',
+    );
   });
 
   it('shows the net flow error and no net flow chart', () => {
@@ -3175,7 +3221,10 @@ describe('LotteryRow: expanded panels while the hooks load, fail or have no data
     netFlowState({ data: { series: [flowBar] }, loading: true });
     renderFire(makeFire());
     expandRow();
-    expect(screen.getByTestId('ticker-netflow-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('ticker-netflow-chart')).toHaveAttribute(
+      'data-series-length',
+      '1',
+    );
     expect(screen.queryByText(/Loading net flow…/)).not.toBeInTheDocument();
   });
 });
