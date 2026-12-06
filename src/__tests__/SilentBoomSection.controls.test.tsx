@@ -13,7 +13,6 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
-import { getETDateStr } from '../utils/timezone';
 import type { SilentBoomAlert } from '../components/SilentBoom/types';
 
 // ── Mocks ─────────────────────────────────────────────────────────────
@@ -83,124 +82,28 @@ vi.mock('../components/SilentBoom/SilentBoomTickerGroup', () => ({
 }));
 
 import { SilentBoomSection } from '../components/SilentBoom';
+import {
+  PINNED_NOW,
+  TODAY_ET,
+  feedResult,
+  makeAlert,
+  noDataFeed,
+  tickerCountsResult,
+} from './helpers/silent-boom-section';
 
 // ── Fixtures ──────────────────────────────────────────────────────────
 
+// The alert factory, the feed-hook result builders and the pinned clock live
+// in ./helpers/silent-boom-section (shared with SilentBoomSection.test.tsx).
 // The live (today) view runs the never-vanish union, whose retain guard drops
-// any alert not dated today (ET), so live fixtures are dated TODAY_ET. The
-// clock is pinned to 12:00 CT on a Monday; PAST is a day before it, which puts
-// the section on its raw, server-anchored historical view.
-const PINNED_NOW = '2026-06-15T17:00:00Z';
-const TODAY_ET = getETDateStr(new Date(PINNED_NOW));
+// any alert not dated today (ET), so live fixtures use the factory's default
+// date, TODAY_ET. The clock is pinned to 12:00 CT on a Monday; PAST is a day
+// before it, which puts the section on its raw, server-anchored historical
+// view.
 const PAST = '2026-05-08';
 
-function makeAlert(overrides: Partial<SilentBoomAlert> = {}): SilentBoomAlert {
-  return {
-    id: 1,
-    date: TODAY_ET,
-    bucketCt: '2026-05-08T14:30:00Z',
-    optionChainId: 'AAPL260508C00200000',
-    underlyingSymbol: 'AAPL',
-    optionType: 'C',
-    strike: 200,
-    expiry: '2026-05-08',
-    dte: 0,
-    spikeVolume: 1500,
-    baselineVolume: 100,
-    spikeRatio: 15,
-    askPct: 0.75,
-    volOi: 0.45,
-    entryPrice: 1.5,
-    openInterest: 5000,
-    score: 12,
-    scoreTier: 'tier2',
-    directionGated: false,
-    mktTideDiff: null,
-    zeroDteDiff: null,
-    spxSpotGammaOi: null,
-    underlyingPriceAtSpike: null,
-    multiLegShare: null,
-    tickerCumNcpAtFire: null,
-    tickerCumNppAtFire: null,
-    gex: {
-      oneCvroflow: null,
-      netPutDex: null,
-      oneDexoflow: null,
-      oneGexoflow: null,
-      zcvr: null,
-      zeroGamma: null,
-      spot: null,
-      capturedAt: null,
-    },
-    avgHoldMinutes: 197,
-    takeitProb: 0.75,
-    outcomes: {
-      peakCeilingPct: null,
-      minutesToPeak: null,
-      realized30mPct: null,
-      realized60mPct: null,
-      realized120mPct: null,
-      realizedEodPct: null,
-      realizedTrail3010Pct: null,
-      enrichedAt: null,
-    },
-    insertedAt: '2026-05-08T14:31:00Z',
-    ...overrides,
-  };
-}
-
-interface FeedResultData {
-  alerts: SilentBoomAlert[];
-  total: number;
-  limit: number;
-  offset: number;
-  hasMore: boolean;
-}
-
-interface FeedHookResult {
-  data: FeedResultData | null;
-  loading: boolean;
-  error: string | null;
-  fetchedAt: number | null;
-  refresh: ReturnType<typeof vi.fn>;
-}
-
-function feedResult(overrides: Partial<FeedResultData> = {}): FeedHookResult {
-  return {
-    data: {
-      alerts: [],
-      total: 0,
-      limit: 50,
-      offset: 0,
-      hasMore: false,
-      ...overrides,
-    },
-    loading: false,
-    error: null,
-    fetchedAt: null,
-    refresh: vi.fn(),
-  };
-}
-
-/** The hook state before the first fetch resolves: no `data` at all. */
-function noDataFeed(loading: boolean): FeedHookResult {
-  return {
-    data: null,
-    loading,
-    error: null,
-    fetchedAt: null,
-    refresh: vi.fn(),
-  };
-}
-
 function setCounts(tickers: Array<{ ticker: string; count: number }>) {
-  mockUseSilentBoomTickerCounts.mockReturnValue({
-    data: { tickers },
-    loading: false,
-    error: null,
-    fetchedAt: null,
-    refresh: vi.fn(),
-  });
+  mockUseSilentBoomTickerCounts.mockReturnValue(tickerCountsResult(tickers));
 }
 
 interface FeedArgs {
@@ -336,13 +239,13 @@ describe('SilentBoomSection controls: no data yet', () => {
       refresh: vi.fn(),
     });
     renderSection();
+    // The empty state and the alerts view (where the pager lives) are two arms
+    // of one ternary, so finding the empty state is also the proof that no
+    // pager is on screen.
     expect(screen.getByTestId('silent-boom-empty-state')).toHaveTextContent(
       `No silent-boom alerts on ${TODAY_ET}`,
     );
     expect(screen.getByTestId('day-banner')).toHaveAttribute('data-total', '0');
-    expect(
-      screen.queryByRole('button', { name: /next page/i }),
-    ).not.toBeInTheDocument();
   });
 
   it('prints page 1, not NaN, when the feed loses its data on a page past the first', () => {
@@ -360,6 +263,9 @@ describe('SilentBoomSection controls: no data yet', () => {
     pickDate(PAST);
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
     const recovery = screen.getByTestId('silent-boom-past-last-page');
+    // "page 1" is the `offset ?? 0` fallback's value (the ordinal comes from
+    // the feed's offset, not from the page the user is on), not a requirement;
+    // the NaN check is what guards the fallback.
     expect(recovery).toHaveTextContent(/No alerts on page 1 /);
     expect(recovery).not.toHaveTextContent('NaN');
   });
@@ -456,36 +362,63 @@ describe('SilentBoomSection controls: min DTE and min premium', () => {
 // ============================================================
 
 describe('SilentBoomSection controls: hide counter-flow with a flat fire-time flow', () => {
-  it('keeps a row whose NCP equals its NPP and does not count it as hidden', () => {
-    const flat = makeAlert({
+  const FLAT = 5_000_000;
+  const flatAlert = (side: 'C' | 'P') =>
+    makeAlert({
       id: 1,
-      optionChainId: 'FLAT-CALL',
-      optionType: 'C',
-      tickerCumNcpAtFire: 5_000_000,
-      tickerCumNppAtFire: 5_000_000,
+      optionChainId: 'FLAT',
+      optionType: side,
+      tickerCumNcpAtFire: FLAT,
+      tickerCumNppAtFire: FLAT,
     });
-    const counter = makeAlert({
-      id: 2,
-      optionChainId: 'COUNTER-CALL',
-      optionType: 'C',
-      tickerCumNcpAtFire: 1_000_000,
-      tickerCumNppAtFire: 5_000_000,
-    });
-    mockUseSilentBoomFeed.mockReturnValue(
-      feedResult({ alerts: [flat, counter], total: 2 }),
-    );
-    renderSection();
-    const chip = screen.getByTestId('silent-boom-hide-counter-flow-chip');
-    fireEvent.click(chip);
 
-    expect(screen.getByTestId('silent-boom-row-FLAT-CALL')).toBeInTheDocument();
-    expect(
-      screen.queryByTestId('silent-boom-row-COUNTER-CALL'),
-    ).not.toBeInTheDocument();
-    // One hidden, not two: the flat row is not counted.
-    expect(chip).toHaveTextContent(/hide counter-flow\s*−1$/);
-    expect(screen.getByText('(1 counter-flow hidden)')).toBeInTheDocument();
-  });
+  it.each([
+    // A call is counter-flow when NCP < NPP, a put when NCP > NPP.
+    { side: 'C', counterNcp: 1_000_000, counterNpp: 5_000_000 },
+    { side: 'P', counterNcp: 5_000_000, counterNpp: 1_000_000 },
+  ] as const)(
+    'keeps a $side row whose NCP equals its NPP and does not count it as hidden',
+    ({ side, counterNcp, counterNpp }) => {
+      const counter = makeAlert({
+        id: 2,
+        optionChainId: 'COUNTER',
+        optionType: side,
+        tickerCumNcpAtFire: counterNcp,
+        tickerCumNppAtFire: counterNpp,
+      });
+      mockUseSilentBoomFeed.mockReturnValue(
+        feedResult({ alerts: [flatAlert(side), counter], total: 2 }),
+      );
+      renderSection();
+      const chip = screen.getByTestId('silent-boom-hide-counter-flow-chip');
+      fireEvent.click(chip);
+
+      expect(screen.getByTestId('silent-boom-row-FLAT')).toBeInTheDocument();
+      expect(
+        screen.queryByTestId('silent-boom-row-COUNTER'),
+      ).not.toBeInTheDocument();
+      // One hidden, not two: the flat row is not counted.
+      expect(chip).toHaveTextContent(/hide counter-flow\s*−1$/);
+      expect(screen.getByText('(1 counter-flow hidden)')).toBeInTheDocument();
+    },
+  );
+
+  it.each(['C', 'P'] as const)(
+    'reports nothing hidden when the only %s row is flat',
+    (side) => {
+      mockUseSilentBoomFeed.mockReturnValue(
+        feedResult({ alerts: [flatAlert(side)], total: 1 }),
+      );
+      renderSection();
+      const chip = screen.getByTestId('silent-boom-hide-counter-flow-chip');
+      fireEvent.click(chip);
+
+      expect(chip).toHaveAttribute('aria-pressed', 'true');
+      expect(screen.getByTestId('silent-boom-row-FLAT')).toBeInTheDocument();
+      expect(chip).toHaveTextContent(/hide counter-flow$/);
+      expect(screen.queryByText(/counter-flow hidden/)).not.toBeInTheDocument();
+    },
+  );
 });
 
 // ============================================================

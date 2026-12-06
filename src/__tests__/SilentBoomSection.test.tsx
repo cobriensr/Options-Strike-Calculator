@@ -10,7 +10,6 @@ import { Profiler } from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, fireEvent, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { getETDateStr } from '../utils/timezone';
 import type { SilentBoomAlert } from '../components/SilentBoom/types';
 
 // ── Mocks ─────────────────────────────────────────────────────────────
@@ -56,16 +55,18 @@ import {
   titledElementsNeedingHint,
   titledGenericsWithoutHint,
 } from './helpers/aria';
+import {
+  PINNED_NOW,
+  defaultHookResult,
+  feedResult,
+  makeAlert,
+  tickerCountsResult,
+} from './helpers/silent-boom-section';
 
-// ── Fixture factory ───────────────────────────────────────────────────
+// ── Fixtures ──────────────────────────────────────────────────────────
 
-// The never-vanish union is only ENGAGED on the live day, and its hard-floor
-// / cross-day `retain` guard purges any pinned alert whose `a.date` is not the
-// engaged day. Engaged-path fixtures must therefore be dated to TODAY (ET) or
-// the guard correctly drops them. Silent-boom alerts are stamped with the ET
-// date, which differs from the CT date from 23:00 to 24:00 CT. `bucketCt` is
-// only a union-key segment + TOD-display source, so it is left at a fixed
-// value (retain keys off `date`, not `bucketCt`).
+// The alert factory, the feed-hook result builders and the pinned clock live
+// in ./helpers/silent-boom-section (shared with the controls test file).
 //
 // The clock is pinned (file-level beforeEach below) so `today` cannot move
 // under a fixture: a run that crossed ET midnight turned fixtures dated at
@@ -73,117 +74,6 @@ import {
 // 2026-06-15 12:00 CT, falls after every fixture this file means as past (the
 // latest is the 2026-05-08 the historical-replay tests pick), so those stay
 // historical. The "across the midnight" blocks set their own clocks.
-const PINNED_NOW = '2026-06-15T17:00:00Z';
-const TODAY_ET = getETDateStr(new Date(PINNED_NOW));
-
-function makeAlert(overrides: Partial<SilentBoomAlert> = {}): SilentBoomAlert {
-  return {
-    id: 1,
-    date: TODAY_ET,
-    bucketCt: '2026-05-08T14:30:00Z',
-    optionChainId: 'AAPL260508C00200000',
-    underlyingSymbol: 'AAPL',
-    optionType: 'C',
-    strike: 200,
-    expiry: '2026-05-08',
-    dte: 0,
-    spikeVolume: 1500,
-    baselineVolume: 100,
-    spikeRatio: 15,
-    askPct: 0.75,
-    volOi: 0.45,
-    entryPrice: 1.5,
-    openInterest: 5000,
-    score: 12,
-    scoreTier: 'tier2',
-    directionGated: false,
-    mktTideDiff: null,
-    zeroDteDiff: null,
-    spxSpotGammaOi: null,
-    underlyingPriceAtSpike: null,
-    multiLegShare: null,
-    tickerCumNcpAtFire: null,
-    tickerCumNppAtFire: null,
-    gex: {
-      oneCvroflow: null,
-      netPutDex: null,
-      oneDexoflow: null,
-      oneGexoflow: null,
-      zcvr: null,
-      zeroGamma: null,
-      spot: null,
-      capturedAt: null,
-    },
-    avgHoldMinutes: 197,
-    takeitProb: 0.75,
-    outcomes: {
-      peakCeilingPct: null,
-      minutesToPeak: null,
-      realized30mPct: null,
-      realized60mPct: null,
-      realized120mPct: null,
-      realizedEodPct: null,
-      realizedTrail3010Pct: null,
-      enrichedAt: null,
-    },
-    insertedAt: '2026-05-08T14:31:00Z',
-    ...overrides,
-  };
-}
-
-interface DefaultHookResult {
-  data: {
-    alerts: SilentBoomAlert[];
-    total: number;
-    limit: number;
-    offset: number;
-    hasMore: boolean;
-  };
-  loading: boolean;
-  error: string | null;
-  fetchedAt: number | null;
-  refresh: ReturnType<typeof vi.fn>;
-}
-
-const defaultHookResult: DefaultHookResult = {
-  data: {
-    alerts: [],
-    total: 0,
-    limit: 50,
-    offset: 0,
-    hasMore: false,
-  },
-  loading: false,
-  error: null,
-  fetchedAt: null,
-  refresh: vi.fn(),
-};
-
-/**
- * Helper for overriding the mock with a custom alerts array + total.
- * The hook now returns a nested `data` object, so test cases that
- * spread `defaultHookResult` and override the (formerly top-level)
- * `alerts` / `total` fields would silently fall through to the empty
- * default. Funneling through this builder keeps the test bodies legible.
- */
-function feedResult(
-  overrides: Partial<DefaultHookResult['data']> &
-    Partial<Omit<DefaultHookResult, 'data'>> = {},
-): DefaultHookResult {
-  const { alerts, total, limit, offset, hasMore, ...rest } = overrides;
-  return {
-    ...defaultHookResult,
-    ...rest,
-    data: {
-      ...defaultHookResult.data,
-      ...(alerts !== undefined && { alerts }),
-      ...(total !== undefined && { total }),
-      ...(limit !== undefined && { limit }),
-      ...(offset !== undefined && { offset }),
-      ...(hasMore !== undefined && { hasMore }),
-    },
-  };
-}
 
 afterEach(() => {
   vi.useRealTimers();
@@ -199,13 +89,7 @@ beforeEach(() => {
   // minVolOi, silent-boom-ticker-expanded).
   window.localStorage.clear();
   mockUseSilentBoomFeed.mockReturnValue(defaultHookResult);
-  mockUseSilentBoomTickerCounts.mockReturnValue({
-    data: { tickers: [] },
-    loading: false,
-    error: null,
-    fetchedAt: null,
-    refresh: vi.fn(),
-  });
+  mockUseSilentBoomTickerCounts.mockReturnValue(tickerCountsResult([]));
 });
 
 // ============================================================
