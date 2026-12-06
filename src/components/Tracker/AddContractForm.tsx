@@ -127,7 +127,9 @@ export const AddContractForm = memo(function AddContractForm({
       const ticker = structured.ticker.trim().toUpperCase();
       const strike = Number.parseFloat(structured.strike);
       const entryPrice = Number.parseFloat(structured.entry_price);
-      const quantity = Number.parseInt(structured.quantity, 10);
+      // Number(), not parseInt: parseInt('2.7') is 2, which would send a
+      // different quantity from the one typed. A fraction must be rejected.
+      const quantity = Number(structured.quantity);
       if (!ticker) {
         setError('Ticker is required');
         return;
@@ -144,7 +146,7 @@ export const AddContractForm = memo(function AddContractForm({
         setError('Entry price must be a positive number');
         return;
       }
-      if (!Number.isFinite(quantity) || quantity <= 0) {
+      if (!Number.isInteger(quantity) || quantity <= 0) {
         setError('Quantity must be a positive integer');
         return;
       }
@@ -208,6 +210,13 @@ export const AddContractForm = memo(function AddContractForm({
     if (ticker) {
       setStructured((s) => ({ ...s, ticker }));
     }
+  }, []);
+
+  // A validation message belongs to the form that raised it, so it must not
+  // follow the user to the other tab.
+  const selectMode = useCallback((next: Mode) => {
+    setError(null);
+    setMode(next);
   }, []);
 
   const handleFreeTextSubmit = useCallback(
@@ -278,7 +287,7 @@ export const AddContractForm = memo(function AddContractForm({
             type="button"
             role="tab"
             aria-selected={mode === 'structured'}
-            onClick={() => setMode('structured')}
+            onClick={() => selectMode('structured')}
             className={
               'cursor-pointer px-3 py-1.5 font-sans text-[13px] font-semibold ' +
               (mode === 'structured'
@@ -292,7 +301,7 @@ export const AddContractForm = memo(function AddContractForm({
             type="button"
             role="tab"
             aria-selected={mode === 'free-text'}
-            onClick={() => setMode('free-text')}
+            onClick={() => selectMode('free-text')}
             className={
               'cursor-pointer px-3 py-1.5 font-sans text-[13px] font-semibold ' +
               (mode === 'free-text'
