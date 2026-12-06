@@ -842,6 +842,91 @@ describe('LotteryRow: exit-policy fallback', () => {
 });
 
 // ============================================================
+// B11 — a flat 0.0% is neutral, not green (matches Silent Boom's rows)
+//
+// formatPct/pctClass treated n >= 0 as a win: a flat outcome printed "+0.0%"
+// in green. After the fix a strict 0 prints "0.0%" in the neutral color, and
+// only a strictly positive figure is green.
+// ============================================================
+
+describe('LotteryRow: flat 0.0% realized is neutral, not green', () => {
+  const flatOutcomes = (
+    extra: Partial<LotteryFire['outcomes']> = {},
+  ): LotteryFire['outcomes'] => ({
+    realizedTrail30_10Pct: 0,
+    realizedHard30mPct: null,
+    realizedTier50HoldEodPct: null,
+    realizedFlowInversionPct: null,
+    realizedEodPct: null,
+    peakCeilingPct: 47,
+    minutesToPeak: 12,
+    enrichedAt: '2026-05-08T20:00:00Z',
+    ...extra,
+  });
+
+  it('renders "0.0%" without a leading "+" for a flat primary figure', () => {
+    render(
+      <LotteryRow
+        fire={makeFire({ outcomes: flatOutcomes() })}
+        exitPolicy="realizedTrail30_10Pct"
+        marketOpen={false}
+      />,
+    );
+    const primary = screen.getByText('0.0%');
+    expect(primary).toBeInTheDocument();
+    expect(screen.queryByText('+0.0%')).not.toBeInTheDocument();
+  });
+
+  it('paints a flat 0.0% primary figure neutral (not green)', () => {
+    render(
+      <LotteryRow
+        fire={makeFire({ outcomes: flatOutcomes() })}
+        exitPolicy="realizedTrail30_10Pct"
+        marketOpen={false}
+      />,
+    );
+    const primary = screen.getByText('0.0%');
+    expect(primary.className).toMatch(/text-neutral-300/);
+    expect(primary.className).not.toMatch(/text-green/);
+  });
+
+  it('paints a flat 0.0% eod fallback neutral and without a "+"', () => {
+    // The selected policy has no exit, so the row falls back to the eod
+    // figure; a flat eod follows the same rule.
+    render(
+      <LotteryRow
+        fire={makeFire({
+          outcomes: flatOutcomes({
+            realizedTrail30_10Pct: null,
+            realizedEodPct: 0,
+          }),
+        })}
+        exitPolicy="realizedTrail30_10Pct"
+        marketOpen={false}
+      />,
+    );
+    const fallback = screen.getByText('0.0%');
+    expect(fallback.className).toMatch(/text-neutral-300/);
+    expect(fallback.className).not.toMatch(/text-green/);
+    expect(screen.queryByText('+0.0%')).not.toBeInTheDocument();
+  });
+
+  it('still paints a genuine small win (>0) green', () => {
+    render(
+      <LotteryRow
+        fire={makeFire({
+          outcomes: flatOutcomes({ realizedTrail30_10Pct: 0.5 }),
+        })}
+        exitPolicy="realizedTrail30_10Pct"
+        marketOpen={false}
+      />,
+    );
+    const primary = screen.getByText('+0.5%');
+    expect(primary.className).toMatch(/text-green-400/);
+  });
+});
+
+// ============================================================
 // TIER + CI BADGES
 // ============================================================
 

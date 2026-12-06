@@ -80,7 +80,9 @@ const formatTimeCT = (iso: string): string => {
 
 const formatPct = (n: number | null): string => {
   if (n == null) return '—';
-  const sign = n >= 0 ? '+' : '';
+  // A genuinely flat 0.0% gets no leading '+' so it doesn't read as a
+  // small win — it's neutral, mirrored by the neutral color in pctClass.
+  const sign = n > 0 ? '+' : '';
   return `${sign}${n.toFixed(1)}%`;
 };
 
@@ -100,7 +102,11 @@ const formatDeltaWhole = (n: number): string => {
 const pctClass = (n: number | null): string => {
   if (n == null) return 'text-neutral-500';
   if (n >= 50) return 'text-green-300';
-  if (n >= 0) return 'text-green-400';
+  // A genuinely flat 0.0% is neutral, not a (small) win — only strictly
+  // positive realized % paints green so a flat outcome can't be mistaken
+  // for a winner.
+  if (n > 0) return 'text-green-400';
+  if (n === 0) return 'text-neutral-300';
   if (n >= -25) return 'text-amber-300';
   return 'text-red-300';
 };
