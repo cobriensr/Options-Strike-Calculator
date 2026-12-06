@@ -19,6 +19,12 @@
  *   events rather than collapsing them).
  *   unarchive-from-non-archived → 422 (no-op + 422 keeps the response
  *   consistent with the promote-from-archived guard).
+ *   row changed under the action → 409. The status is read first and the
+ *   UPDATE re-checks it (compare-and-set), so a parallel session that moved
+ *   the row to any status other than the one read or this action's own
+ *   target, or deleted it, in between gets a 409 and no write. A retry of
+ *   an action that already applied still matches (the target is accepted)
+ *   and answers 200. The client reverts its optimistic change on a 409.
  *
  * Authorization: owner-only. Same posture as the rest of the
  * periscope-* family.
@@ -39,10 +45,23 @@ import {
 import { getDb, withDbRetry } from './_lib/db.js';
 import logger from './_lib/logger.js';
 import { Sentry, metrics } from './_lib/sentry.js';
-import { periscopeLessonsUpdateBodySchema } from './_lib/validation.js';
+import {
+  periscopeLessonsUpdateBodySchema,
+  type PeriscopeLessonsUpdateBody,
+} from './_lib/validation.js';
 import { toIsoTimestamp } from './_lib/periscope-db.js';
 import type { PeriscopeLessonStatus } from './_lib/periscope-lessons.js';
 import type { PeriscopeLessonListRow } from './periscope-lessons-list.js';
+
+/** The status each action moves a lesson to. */
+const TARGET_STATUS: Record<
+  PeriscopeLessonsUpdateBody['action'],
+  PeriscopeLessonStatus
+> = {
+  promote: 'active',
+  archive: 'archived',
+  unarchive: 'proposed',
+};
 
 function parseRow(r: Record<string, unknown>): PeriscopeLessonListRow {
   return {
@@ -128,19 +147,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     // Three SQL shapes — one per action. Each uses RETURNING so the
     // caller gets the post-update row in a single round-trip. Each is a
-    // compare-and-set on the status the SELECT read (`AND status =
-    // ${currentStatus}`): the SELECT above is only a snapshot, so without
-    // the predicate a promote racing an archive could promote the row the
-    // archive had just archived. Postgres re-checks the predicate against
-    // the committed row at UPDATE time, so exactly one of two racing
-    // actions matches.
+    // compare-and-set: `WHERE id = ${id} AND status IN (${currentStatus},
+    // ${target})`. The SELECT above is only a snapshot, so without the
+    // status predicate a promote racing an archive could promote the row
+    // the archive had just archived. Postgres re-checks the predicate
+    // against the committed row at UPDATE time, so a racing action that
+    // moved the row to a status other than the one read here or this
+    // action's own target no longer matches (empty RETURNING, 409).
+    //
+    // The target is in the set so a retry re-matches: `withDbRetry`
+    // abandons a timed-out attempt without cancelling it, and that attempt
+    // can still commit. The retry then finds the row already at the
+    // target, matches, and answers 200 instead of a spurious 409. The
+    // re-run only re-stamps the action's timestamps.
+    const target = TARGET_STATUS[action];
     let rows: Record<string, unknown>[];
     if (action === 'promote') {
       rows = await withDbRetry(
         () => sql`
         UPDATE periscope_lessons
-        SET status = 'active', promoted_at = NOW()
-        WHERE id = ${id} AND status = ${currentStatus}
+        SET status = ${target}, promoted_at = NOW()
+        WHERE id = ${id} AND status IN (${currentStatus}, ${target})
         RETURNING id, lesson_text, source_ids, status, citation_count,
                   created_at, promoted_at, archived_at
       `,
@@ -151,8 +178,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       rows = await withDbRetry(
         () => sql`
         UPDATE periscope_lessons
-        SET status = 'archived', archived_at = NOW()
-        WHERE id = ${id} AND status = ${currentStatus}
+        SET status = ${target}, archived_at = NOW()
+        WHERE id = ${id} AND status IN (${currentStatus}, ${target})
         RETURNING id, lesson_text, source_ids, status, citation_count,
                   created_at, promoted_at, archived_at
       `,
@@ -165,8 +192,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       rows = await withDbRetry(
         () => sql`
         UPDATE periscope_lessons
-        SET status = 'proposed', promoted_at = NULL, archived_at = NULL
-        WHERE id = ${id} AND status = ${currentStatus}
+        SET status = ${target}, promoted_at = NULL, archived_at = NULL
+        WHERE id = ${id} AND status IN (${currentStatus}, ${target})
         RETURNING id, lesson_text, source_ids, status, citation_count,
                   created_at, promoted_at, archived_at
       `,
@@ -178,9 +205,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const row = rows[0];
     if (row == null) {
       // Compare-and-set lost: between the SELECT and the UPDATE a parallel
-      // session moved the row to another status, or deleted it. Both
-      // answer 409 (no extra query to tell them apart); the client
-      // reverts its optimistic change.
+      // session moved the row to a status other than the one read or this
+      // action's target, or deleted it. Both answer 409 (no extra query to
+      // tell them apart); the client reverts its optimistic change.
       done({ status: 409 });
       return res.status(409).json({
         error:

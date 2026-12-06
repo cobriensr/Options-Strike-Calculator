@@ -1339,8 +1339,16 @@ describe('refresh-tracker-contracts handler', () => {
       openInterest: 50,
     };
 
-    /** Run one SPY contract (entry 1.5, last 1.6: no pct alert) at `spot`. */
-    async function runSpy(spotAlerts: unknown, spot: number | null) {
+    /**
+     * Run one SPY contract (entry 1.5) at `spot`. The default `last` of 1.6
+     * is +7%, so no up or down alert fires; pass a higher `last` to make an
+     * up_pct alert fire alongside.
+     */
+    async function runSpy(
+      spotAlerts: unknown,
+      spot: number | null,
+      last: number = SPY_FIELDS.last,
+    ) {
       routeSql([
         row({
           id: 5,
@@ -1353,7 +1361,7 @@ describe('refresh-tracker-contracts handler', () => {
       ]);
       programUwFetch([
         spot == null ? [] : [{ close: spot }],
-        [contractRow(SPY_OCC, SPY_FIELDS)],
+        [contractRow(SPY_OCC, { ...SPY_FIELDS, last })],
       ]);
       return runCron();
     }
@@ -1372,11 +1380,13 @@ describe('refresh-tracker-contracts handler', () => {
     });
 
     it('ignores unparseable JSON and still ticks and runs the other alerts', async () => {
-      const { res, body } = await runSpy('{not json', 596.2);
+      // last 2.4 on a 1.5 entry is +60%: the up_pct/50 alert still fires.
+      const { res, body } = await runSpy('{not json', 596.2, 2.4);
 
       expect(res._status).toBe(200);
       expect(body.ticks_inserted).toBe(1);
-      expect(alertInserts()).toEqual([]);
+      expect(body.alerts_fired).toBe(1);
+      expect(alertInserts()).toEqual([[5, 'up_pct', 50, 2.4, 596.2]]);
     });
 
     it('ignores a spot_alerts value that is an object, not an array', async () => {

@@ -391,23 +391,69 @@ describe('POST /api/periscope-lessons-update', () => {
   });
 
   // B14: the pre-SELECT alone is not a guard. Each UPDATE is a
-  // compare-and-set on the status the SELECT read, so a promote racing an
-  // archive cannot promote an archived row.
+  // compare-and-set: it matches the row only while its status is the one the
+  // SELECT read OR the action's own target status. The target is in the set
+  // so that a retry of an already-applied action (withDbRetry abandons a
+  // timed-out attempt without cancelling it, and that attempt can still
+  // commit) re-matches and answers 200 instead of a spurious 409. A row a
+  // racing action moved to any other status no longer matches: 409.
+  type Status = 'proposed' | 'active' | 'archived';
   const TRANSITIONS: Array<{
     action: 'promote' | 'archive' | 'unarchive';
-    from: 'proposed' | 'active' | 'archived';
-    to: 'proposed' | 'active' | 'archived';
+    from: Status;
+    to: Status;
+    /** A status that is neither `from` nor `to`: a racing action moved the row here. */
+    moved: Status;
   }> = [
-    { action: 'promote', from: 'proposed', to: 'active' },
-    { action: 'promote', from: 'active', to: 'active' },
-    { action: 'archive', from: 'proposed', to: 'archived' },
-    { action: 'archive', from: 'active', to: 'archived' },
-    { action: 'unarchive', from: 'archived', to: 'proposed' },
+    { action: 'promote', from: 'proposed', to: 'active', moved: 'archived' },
+    { action: 'promote', from: 'active', to: 'active', moved: 'archived' },
+    { action: 'archive', from: 'proposed', to: 'archived', moved: 'active' },
+    { action: 'archive', from: 'active', to: 'archived', moved: 'proposed' },
+    { action: 'unarchive', from: 'archived', to: 'proposed', moved: 'active' },
   ];
+
+  /**
+   * An in-memory `periscope_lessons` row for lesson 7. The SELECT reports
+   * `readsAs`; by the time the UPDATE runs the row holds `storedAs` (a
+   * racing action, or an abandoned earlier attempt, changed it in between).
+   * The UPDATE applies the WHERE the handler wrote, as Postgres would: with
+   * an `AND status IN (...)` predicate it matches only when the stored
+   * status is one of the bound statuses (values: [new status, id, ...the
+   * statuses the predicate accepts]); with no status predicate it matches
+   * any status. A match stores the new status and returns the row.
+   */
+  function fakeLessonRow(readsAs: Status, storedAs: Status): void {
+    let stored = storedAs;
+    mockSql.mockImplementation(
+      async (strings: readonly string[], ...values: unknown[]) => {
+        const text = strings.join('?');
+        if (text.includes('SELECT id, status')) {
+          return [{ id: '7', status: readsAs }];
+        }
+        const accepted = values.slice(2);
+        if (text.includes('AND status IN') && !accepted.includes(stored)) {
+          return [];
+        }
+        stored = values[0] as Status;
+        return [
+          {
+            id: '7',
+            lesson_text: 'demo',
+            source_ids: [1],
+            status: stored,
+            citation_count: '1',
+            created_at: '2026-05-01T00:00:00Z',
+            promoted_at: null,
+            archived_at: null,
+          },
+        ];
+      },
+    );
+  }
 
   describe('compare-and-set on the status the SELECT read', () => {
     it.each(TRANSITIONS)(
-      '$action from $from binds that status into the UPDATE and returns the row',
+      '$action from $from binds the read and target statuses into the UPDATE and returns the row',
       async ({ action, from, to }) => {
         mockSql
           .mockResolvedValueOnce([{ id: '7', status: from }])
@@ -431,14 +477,17 @@ describe('POST /api/periscope-lessons-update', () => {
 
         expect(res._status).toBe(200);
         expect(mockSql).toHaveBeenCalledTimes(2);
-        expect(sqlText(1)).toMatch(/WHERE id =\s*AND status =/);
-        expect(boundValues(1)).toEqual([7, from]);
+        expect(sqlText(1)).toMatch(
+          /SET status =\s*,.*WHERE id =\s*AND status IN \(\s*,\s*\)/s,
+        );
+        // [new status, id, the two statuses the WHERE accepts]
+        expect(boundValues(1)).toEqual([to, 7, from, to]);
       },
     );
 
     it.each(TRANSITIONS)(
       '$action from $from answers 409 when the UPDATE finds the status moved or the row gone',
-      async ({ action, from }) => {
+      async ({ action, from, to }) => {
         mockSql
           .mockResolvedValueOnce([{ id: '7', status: from }])
           .mockResolvedValueOnce([]); // empty RETURNING: status changed or row deleted
@@ -453,9 +502,62 @@ describe('POST /api/periscope-lessons-update', () => {
         expect(body.error).toMatch(/changed/i);
         expect(body).not.toHaveProperty('lesson');
         expect(mockSql).toHaveBeenCalledTimes(2);
-        expect(boundValues(1)).toEqual([7, from]);
+        expect(boundValues(1)).toEqual([to, 7, from, to]);
         expect(lastDone()).toHaveBeenCalledWith({ status: 409 });
         expect(Sentry.captureException).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(TRANSITIONS)(
+      '$action from $from answers 409 when a racing action moved the row to $moved',
+      async ({ action, from, moved }) => {
+        fakeLessonRow(from, moved);
+        const res = mockResponse();
+        await updateHandler(
+          mockRequest({ method: 'POST', body: { id: 7, action } }),
+          res,
+        );
+
+        expect(res._status).toBe(409);
+        expect(res._json).not.toHaveProperty('lesson');
+        expect(mockSql).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it.each(TRANSITIONS)(
+      '$action from $from answers 200 when an earlier attempt already moved the row to $to',
+      async ({ action, from, to }) => {
+        // A timed-out attempt that still committed, then the retry: the row
+        // already holds the target status and the UPDATE must still match.
+        fakeLessonRow(from, to);
+        const res = mockResponse();
+        await updateHandler(
+          mockRequest({ method: 'POST', body: { id: 7, action } }),
+          res,
+        );
+
+        expect(res._status).toBe(200);
+        expect(res._json).toMatchObject({
+          ok: true,
+          lesson: { id: 7, status: to },
+        });
+        expect(mockSql).toHaveBeenCalledTimes(2);
+        expect(lastDone()).toHaveBeenCalledWith({ status: 200 });
+      },
+    );
+
+    it.each(TRANSITIONS)(
+      '$action from $from answers 200 when the row still holds $from',
+      async ({ action, from, to }) => {
+        fakeLessonRow(from, from);
+        const res = mockResponse();
+        await updateHandler(
+          mockRequest({ method: 'POST', body: { id: 7, action } }),
+          res,
+        );
+
+        expect(res._status).toBe(200);
+        expect(res._json).toMatchObject({ lesson: { id: 7, status: to } });
       },
     );
   });

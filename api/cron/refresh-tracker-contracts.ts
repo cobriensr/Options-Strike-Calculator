@@ -469,20 +469,19 @@ export function evaluateAlerts(
 
   // DTE === 7 (one-shot, deduped by the unique index at threshold=7).
   // Compute days strictly off the calendar date difference so DST and
-  // wall-clock noise don't perturb the count.
+  // wall-clock noise don't perturb the count. An unparseable date gives
+  // NaN, and NaN === 7 is false, so no alert fires for it.
   const today = new Date(`${todayIso}T00:00:00.000Z`);
   const exp = new Date(`${contract.expiryDate}T00:00:00.000Z`);
-  if (Number.isFinite(today.getTime()) && Number.isFinite(exp.getTime())) {
-    const dte = Math.floor((exp.getTime() - today.getTime()) / DAY_MS);
-    if (dte === 7) {
-      out.push({
-        contract_id: contract.id,
-        alert_type: 'dte_7',
-        threshold: 7,
-        price_at_fire: last,
-        underlying_at_fire: underlying,
-      });
-    }
+  const dte = Math.floor((exp.getTime() - today.getTime()) / DAY_MS);
+  if (dte === 7) {
+    out.push({
+      contract_id: contract.id,
+      alert_type: 'dte_7',
+      threshold: 7,
+      price_at_fire: last,
+      underlying_at_fire: underlying,
+    });
   }
 
   return out;
