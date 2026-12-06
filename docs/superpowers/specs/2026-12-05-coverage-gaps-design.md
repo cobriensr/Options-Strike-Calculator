@@ -10,6 +10,7 @@ Cover every reachable uncovered line, branch and function in the 12 files named 
 
 - 2026-12-05 ~21:20 CT: "So I want to cover all of the gaps that you found and I also want to output the test coverage to html so its easy to read".
 - 2026-12-05 ~21:45 CT, on branches no test can reach: **"Fold them away"**. Where a clean behavior-neutral change exists, make it so the dead branch disappears. Where none is clean, leave the branch and list it with its reason.
+- 2026-12-06 ~11:02 CT, narrowing the fold decision above: **"Let's be smart about it and not remove obvious safety fallbacks and refactor what needs to be corrected."** A fallback that guards outside data, an invariant held elsewhere, or a future edit stays (no `!` or `as` in its place). Where the same fallback repeats, it moves into one small helper whose fallback arm one test covers; otherwise it is listed under "Accepted uncovered". Only true dead structure is folded. Folds made before this decision are re-checked against it (fold audit in the task ledger).
 - 2026-12-05 ~22:40 CT, on the HTML report: **"No HTML"**. HTML reports stay off, as set on 12-02 (commit 0a5dd3073, after the VS Code extension-host crash). Coverage is read from the printed table or the lcov. The HTML part of the first request is withdrawn.
 - 2026-12-05 ~23:00 CT, on scope: "yes, im trying to address every gap in the app, not just those files". The whole app (`src/` and `api/`, the 904 files `npm run test:coverage` measures) has 2,978 uncovered branches, 838 lines and 183 functions in 521 files; these 12 files hold about 440 of the branches. Owner's choice for how to proceed: **"Start 12 files, plan the rest"**. This spec runs now as wave 1, and a separate whole-app spec plans the other files in waves.
 
@@ -88,7 +89,7 @@ B12-B14 were noted in the reports as observations, not gaps. They're fixed here 
 | F2 | `refresh-tracker-contracts.ts` | Delete the `occSymbols.length === 0` guard (L270); replace the `evalSpotOp` switch with a `Record<op, fn>` table (L397/L409) |
 | F3 | `usePushSubscription.ts` | Delete `mountedRef` and its eight guards. Under React 18/19 a `setState` after unmount is a silent no-op, so the guards change nothing. The effect has no subscription or timer to clean up, so R1 is not affected |
 | F4 | `SilentBoom/index.tsx` | Delete the legacy `dteFilter` (hard-wired `null`; its comment says `minDte` controls the filter alone) and everything that reads it (group-c U-c); delete the two `typeof window` guards (L1061, L1081; the SPA is never server-rendered) |
-| F5 | `SilentBoomRow.tsx`, `LotteryRow.tsx` | Hoist the null check in `flowMatchBadge` (group-c U-a); drop the `avgHoldMinutes != null` guard that contradicts its `number` type (U-b) |
+| F5 | `SilentBoomRow.tsx`, `LotteryRow.tsx` | Hoist the null check in `flowMatchBadge` (group-c U-a). Revised 2026-12-06 (owner, "not remove obvious safety fallbacks"): the `avgHoldMinutes != null` guard (U-b) stays, because nothing at the client validates the field (`z.looseObject` feeds, localStorage rehydration). It moves into one shared `holdRemainingMin` helper in the F6 module, whose table test covers the null arm |
 | F6 | `SilentBoomRow.tsx`, `LotteryRow.tsx` | Move the identical helpers (`formatDollar`, `formatVol`, `formatExpiryShort`/`Full`, `dteChipClass`, `flowMatchBadge`, `flowInvertedBadge`, `otmFooterTooltip`, and the pure part of the `tapeStats` memo) into one shared module with one table test. Pure functions go in a `.ts` module, anything returning JSX in a `.tsx` module (`react-refresh/only-export-components`). `pctClass` and `formatPct` join them once B11 makes the Lottery copies match Silent Boom's (Task 8 moves them, after its B11 fix) |
 | F7 | `TickerNetFlowChart.tsx`, `PeriscopeChatHistory.tsx`, `LessonLibrary.tsx` | Each U row whose report names a clean neutral change; the rest go to "Accepted uncovered" |
 
@@ -125,6 +126,17 @@ Files: `LessonLibrary.tsx` and its test. Covers group-b §3, B8, B9 and the F7 r
 ### Task 6: Ticker net-flow chart
 
 Files: `TickerNetFlowChart.tsx` and its test, and `src/components/charts/netflow-time-grid.ts` and its test (`src/__tests__/netflow-time-grid.test.ts`). `ctSessionBounds` (`src/components/LotteryFinder/ct-window.ts`, which `api/` imports) stays unchanged. Covers group-b §1, B3, B4 and the F7 rows. Tests avoid the unit boundaries until B4's test pins them. Acceptance: 100%, except accepted arms.
+
+### Task 6b: Restore the safety fallbacks folded in Tasks 1 and 2
+
+Added 2026-12-06 after the owner narrowed the fold rule (Owner decisions, 11:02 CT). The read-only fold audit (`.superpowers/sdd/2026-12-05-coverage-gaps-design/fold-audit.md`, rows F1-a, F1-b, F2-a, F2-b) found four folds already on main that removed a safety fallback. Files: `src/components/PositionMonitor/statement-parser/section-parsers.ts`, `value-parsers.ts` and their tests; `api/cron/refresh-tracker-contracts.ts` and its test (`api/__tests__/refresh-tracker-contracts.test.ts`). Each change is behavior-neutral for today's inputs, and existing tests pass unchanged.
+
+- **F1-a:** add `fieldAt(fields: readonly string[], i: number): string`, which returns `fields[i] ?? ''`, to `value-parsers.ts`. Use it for the 42 `fields[i]!` sites in `section-parsers.ts`, and for the 11 remaining `?? ''` row reads in `parseTradeHistory`, so every row read goes through one accessor. One test covers its fallback arm with a short array.
+- **F1-b:** capture the matched header line in the `findSections` loop instead of re-reading `lines[headerIdx]!`. No `!`.
+- **F2-a:** restore the `occSymbols.length === 0` early return before the UW call. It is accepted uncovered: the caller's bucket construction keeps the list non-empty, and the guard stops an empty query from fetching a ticker's whole chain.
+- **F2-b:** restore the `evalSpotOp` switch with `default: return false`. One `evaluateAlerts` test with an out-of-union `op` (a cast) covers the default and asserts that no alert fires and the run's other alerts are still inserted.
+
+Acceptance: the touched files keep 100% lines and functions. Branches stay at 100%, except F2-a's arm, which is listed under "Accepted uncovered".
 
 ### Task 7: Shared alert-row helpers
 
