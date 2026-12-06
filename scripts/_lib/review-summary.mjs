@@ -11,9 +11,11 @@
  * stage the plan left out is neither a `pass`, which a later stage that ran
  * would otherwise give it, nor `not reached`, which says the run stopped short.
  * A log with no plan line, from before the plans, reads as a full plan, and so
- * does one whose line `parsePlanLine` refuses (a `scripts` or `guarded` plan
- * with no brackets, from before the scripts config: its scripts tests ran in
- * the app run, so reading it as a plan without them would skip a failing one).
+ * does one whose line `parsePlanLine` refuses (an unknown area, or brackets
+ * where this gate prints none). A `scripts` or `guarded` plan line with no
+ * brackets is from before the scripts config, and reads as that gate's own
+ * plan: one app Vitest run, which included the scripts tests, so a failing one
+ * still fails `vitest`, and the stages that gate never ran read as skipped.
  * The line counts only before the chain starts, since a test can print
  * anything. The `review` banner and the plan line come before any stage
  * prints, so a log that ends there ends in the first stage the plan runs (a
@@ -292,7 +294,7 @@ function emptyScan() {
     stageFailed: '',
     sealFailed: '',
     sealLine: '',
-    /** @type {{ full: boolean, areas: string[] } | null} */
+    /** @type {{ full: boolean, areas: string[], vitest: string[] } | null} */
     plan: null,
     gateWaiting: [],
     gateFailure: '',

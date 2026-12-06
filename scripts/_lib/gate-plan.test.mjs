@@ -211,7 +211,8 @@ describe('classifyPath', () => {
     ['vercel.json', 'app'],
     ['.vercelignore', 'app'],
     // scripts: JS under scripts/, everything under scripts/_lib/, git hooks,
-    // and the config the scripts tests run under (it reads no app code)
+    // and the config the scripts tests run under (it stands alone, with no
+    // app plugins or `define`)
     ['vitest.scripts.config.ts', 'scripts'],
     ['scripts/a.mjs', 'scripts'],
     ['scripts/migrate-db.ts', 'scripts'],
@@ -1465,24 +1466,49 @@ describe('formatPlanLine and parsePlanLine', () => {
 
   // A `scripts` or `guarded` plan always has tests, so its line always has
   // brackets: one without them is from a gate that ran those tests in the app
-  // run, and reading it as a plan with no Vitest stage would pass a failing
-  // scripts test as skipped. Null makes the summary fall back to a full plan.
+  // run (the pre-split layout). It reads as that gate's own plan, one app
+  // Vitest run, so a failing scripts test lands in a stage the plan runs, and
+  // the stages that gate never ran stay skipped.
   it.each([
-    ['scripts'],
-    ['guarded'],
-    ['scripts+docs'],
-    ['guarded+python+none'],
-    ['guarded+scripts'],
+    ['scripts', ['scripts']],
+    ['guarded', ['guarded']],
+    ['scripts+docs', ['scripts', 'docs']],
+    ['guarded+python+none', ['guarded', 'python', 'none']],
+    ['guarded+scripts', ['guarded', 'scripts']],
   ])(
-    'reads an old-format %s line, with no brackets, as no plan line',
-    (head) => {
+    'reads an old-format %s line, with no brackets, as a plan with the app Vitest stage',
+    (head, areas) => {
       expect(
         parsePlanLine(
           `review-gate: plan ${head}, 1 changed files since origin/main`,
         ),
-      ).toBeNull();
+      ).toEqual({ full: false, areas, vitest: ['vitest'] });
     },
   );
+
+  // What those stages are: the old SCRIPTS_STAGES and GUARDED_STAGES, which a
+  // gate before the split ran. Nothing after the app run but the seal, and no
+  // scripts tests stage, since they ran inside the app run.
+  it.each([
+    ['scripts', ['type-check', 'eslint', 'prettier', 'vitest', 'seal']],
+    ['scripts+docs', ['type-check', 'eslint', 'prettier', 'vitest', 'seal']],
+    ['guarded', ['vitest', 'seal']],
+    ['guarded+python+none', ['vitest', 'seal']],
+    ['guarded+scripts', ['type-check', 'eslint', 'prettier', 'vitest', 'seal']],
+  ])('runs the pre-split stages for an old-format %s line', (head, stages) => {
+    const parsed = parsePlanLine(
+      `review-gate: plan ${head}, 1 changed files since origin/main`,
+    );
+    expect(stagesFor(parsed)).toEqual(stages);
+  });
+
+  it('reads an old-format line the same with the npm : prefix', () => {
+    expect(
+      parsePlanLine(
+        'npm : review-gate: plan scripts, 1 changed files since origin/main',
+      ),
+    ).toEqual({ full: false, areas: ['scripts'], vitest: ['vitest'] });
+  });
 
   it.each([
     ['a stage that is not a Vitest stage', 'scripts [eslint]'],

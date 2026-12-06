@@ -73,8 +73,9 @@ export const SEALED_AREAS = Object.freeze([
  * scripts test, and a `guarded` file has a RULES row. A plan that is not full
  * and has one of them must name a Vitest stage (`chainFor` refuses it
  * otherwise), and its plan line always carries the stages in brackets
- * (`parsePlanLine` reads one without them as no plan line, and brackets on a
- * label with none of these as no plan line either).
+ * (`parsePlanLine` reads one without them as a gate from before the split, with
+ * the app Vitest stage, and brackets on a label with none of these as no plan
+ * line).
  */
 const TESTED_AREAS = Object.freeze(['scripts', 'guarded']);
 
@@ -757,13 +758,21 @@ const PLAN_LINE =
  * What a plan line says: whether the plan was full, its areas and its Vitest
  * stages in STAGES order. A full plan's line names no areas and no stages, so
  * both come back empty, as for `nothing`, and brackets after either make the
- * line null. So do brackets that name anything but a Vitest stage, brackets on
- * a label with no `scripts` or `guarded` area (a plan runs a Vitest stage only
- * for those), and a `scripts` or `guarded` label with no brackets: that plan
- * always has tests, so its line always has brackets, and one without them is
- * from a gate that ran those tests in the app run (read as a plan with no
- * Vitest stage, a failing scripts test in its log would pass as skipped). Any
- * other line is null.
+ * line null. So do brackets that name anything but a Vitest stage, and
+ * brackets on a label with no `scripts` or `guarded` area (a plan runs a
+ * Vitest stage only for those). Any other line is null.
+ *
+ * A `scripts` or `guarded` label with no brackets reads as the plan of a gate
+ * from before the scripts tests had their own run: one app Vitest run, which
+ * included them (`vitest: ['vitest']`). This gate's plan always has tests for
+ * those areas, so its line always has brackets, and only an old log has one
+ * without. Reading it as a plan with no Vitest stage would pass a failing
+ * scripts test in the log as skipped, since a failure in the app run's zone
+ * would have no stage to fail. Reading it as null would make the summary fall
+ * back to a full plan, which shows stages that gate never ran (vite build, the
+ * build-output check, the coverage floor, the scripts tests) as passed. This
+ * way a failing test still fails the app run, and those stages read as
+ * skipped, as they did before the split.
  *
  * @param {string} line
  * @returns {{ full: boolean, areas: string[], vitest: string[] } | null}
@@ -780,7 +789,7 @@ export function parsePlanLine(line) {
   if (!areas.every((area) => AREAS.includes(area))) return null;
   const hasTests = areas.some((area) => TESTED_AREAS.includes(area));
   if (brackets === undefined) {
-    return hasTests ? null : { full: false, areas, vitest: [] };
+    return { full: false, areas, vitest: hasTests ? ['vitest'] : [] };
   }
   if (!hasTests) return null;
   const named = brackets.split('+');

@@ -8,11 +8,17 @@ import { configDefaults, defineConfig } from 'vitest/config';
  * `vite.config.ts`, for every bare `vitest` command.
  *
  * It stands alone: it does not import `vite.config.ts` and has no plugins, no
- * `define` and no coverage block, because these tests read no app code and
- * the app's coverage is measured without them. Its `test` settings repeat the
- * ones in `vite.config.ts` that a test file feels (globals, both timeouts, the
- * setup file, the deps-sync globalSetup), and
- * scripts/_lib/spawn-test-group.test.mjs fails when they drift apart.
+ * `define` and no coverage block. The app's plugins do nothing for these
+ * tests, and the app's coverage is measured without them. Some of the tests do
+ * import `src/` and `api/` code, so the rule is narrower: no scripts test may
+ * import a module that reads one of `define`'s names (`__BUILD_SHA__` and
+ * `import.meta.env.VITE_SENTRY_DSN`, which only `src/main.tsx` reads) or one
+ * that needs the app's Vite plugins. This config has neither, so
+ * `__BUILD_SHA__` would throw a ReferenceError there.
+ *
+ * Its `test` settings repeat the ones in `vite.config.ts` that a test file
+ * feels (globals, both timeouts, the setup file, the deps-sync globalSetup),
+ * and scripts/_lib/spawn-test-group.test.mjs fails when they drift apart.
  *
  * `vite.config.ts` collects none of these files: its `TEST_INCLUDE` holds
  * `src/` and `api/` only, and scripts/_lib/spawn-test-group.test.mjs fails when

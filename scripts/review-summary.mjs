@@ -10,18 +10,23 @@
  * type-check, eslint, prettier, vite build, the build-output check, vitest, the
  * coverage floor, the scripts tests and the seal; a failed stage is followed by
  * its first few error lines, and the seal line ends the output when the log has
- * one. The run's plan line (`review-gate: plan scripts, ...`) says which stages
- * the plan ran: the others are skipped, and a log with no plan line reads as a
- * full plan. A run with nothing to check shows eight skipped stages and the
- * seal, and a failure of `run` after that plan line is the seal's. An `install
- * check` line comes first when the gate stopped at the `prereview` script
- * (node_modules out of step with package-lock.json, or the check crashed), with
- * every `deps-sync:` line under it, uncut, or, for a crash, the first error line
- * of its stack. A `gate lock` line comes next when the log has output from the
- * machine-wide gate lock (a wait for it, or a failure of `run` before the
- * chain), and a hold-cap kill fails the stage the log was in. When the log
- * shows no output from any stage yet, the kill fails the plan's first stage
- * instead.
+ * one. The run's plan line (`review-gate: plan scripts [scripts-vitest], ...`)
+ * says which stages the plan ran: the others are skipped. A log with no plan
+ * line reads as a full plan, and so does one whose line the parser refuses
+ * (an unknown area, or brackets where the gate prints none). A `scripts` or
+ * `guarded` line with no brackets is from a gate before the scripts tests had
+ * their own run, and reads as that gate's plan: one app Vitest run, which
+ * included them, so a failing test still fails `vitest` and the stages it never
+ * ran read as skipped. A run with nothing to check shows eight skipped stages
+ * and the seal, and a failure of `run` after that plan line is the seal's. An
+ * `install check` line comes first when the gate stopped at the `prereview`
+ * script (node_modules out of step with package-lock.json, or the check
+ * crashed), with every `deps-sync:` line under it, uncut, or, for a crash, the
+ * first error line of its stack. A `gate lock` line comes next when the log
+ * has output from the machine-wide gate lock (a wait for it, or a failure of
+ * `run` before the chain), and a hold-cap kill fails the stage the log was in.
+ * When the log shows no output from any stage yet, the kill fails the plan's
+ * first stage instead.
  *
  * Exit codes: 0 every stage that ran passed (a skipped one is no failure),
  * 1 a stage failed or was not reached, 2 the input could not be read or holds

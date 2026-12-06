@@ -316,6 +316,7 @@ None. No table, migration, env var or outside API.
 - `test-environment-lines.test.mjs` no longer checks the scripts tests' environment line, as designed. The scripts config sets `environment: 'node'` for all of them.
 - Phase 5's measured full gate is Phase 4's own gate (plan `full`, the final config), not a separate `--full` run.
 - The failing-test probe ran as an untracked file in the worktree, as the plan says, rather than in a scratch copy.
+- Final review (owner OK 2026-12-05): a `scripts` or `guarded` plan line with no brackets, which only a pre-split gate log has, reads as that gate's own stages (one app Vitest run) instead of as a full plan, so stages it never ran show as skipped. A failing test in it still fails the summary.
 
 **Acceptance.**
 

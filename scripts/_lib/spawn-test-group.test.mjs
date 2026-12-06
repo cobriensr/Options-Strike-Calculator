@@ -683,14 +683,16 @@ describe('the two configs together', () => {
 
   // A test file that neither config's glob matches (a `scripts/foo.test.mjs`
   // outside `_lib`, a `.test.tsx` under `scripts/_lib`, a `.test.mjs` under
-  // `api/`) would never run, and nothing would say so. The broad glob reads the
-  // file system only: a child process here would put this file in the spawn
-  // list. e2e/ holds Playwright specs, run by `npm run test:e2e`; the Python
-  // trees run pytest; `.worktrees/` (a dot folder, which tinyglobby skips
-  // anyway) holds copies of this repo that the main folder carries.
+  // `api/`) would never run, and nothing would say so. The broad glob is
+  // Vitest's own default include, so a `.test.js`, `.cjs`, `.mts`, `.cts` or
+  // `.jsx` file is found too. It reads the file system only: a child process
+  // here would put this file in the spawn list. e2e/ holds Playwright specs,
+  // run by `npm run test:e2e`; the Python trees run pytest; `.worktrees/` (a
+  // dot folder, which tinyglobby skips anyway) holds copies of this repo that
+  // the main folder carries.
   it('leave no test file that neither config collects', () => {
     const everyFile = filesOf({
-      include: ['**/*.{test,spec}.{ts,tsx,mjs}'],
+      include: configDefaults.include,
       exclude: [
         ...configDefaults.exclude,
         'e2e/**',
