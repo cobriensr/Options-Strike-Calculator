@@ -94,6 +94,13 @@ describe('formatPct', () => {
     [-0.05, '-0.1%'],
     [0.06, '+0.1%'],
     [-0.06, '-0.1%'],
+    // The figures either side of the 50 and -25 class boundaries, so the
+    // pctClass rows below can be read against what each one prints.
+    [49.94, '+49.9%'],
+    [49.96, '+50.0%'],
+    [-24.96, '-25.0%'],
+    [-25.04, '-25.0%'],
+    [-25.06, '-25.1%'],
   ])('formats %s as %s', (n, expected) => {
     expect(formatPct(n)).toBe(expected);
   });
@@ -129,6 +136,16 @@ describe('pctClass', () => {
     [-0.05, SMALL_LOSS],
     [0.06, WIN],
     [-0.06, SMALL_LOSS],
+    // The same at the 50 and -25 thresholds: the tier is read from the printed
+    // figure. 49.96 prints +50.0% so it takes the 50+ colour, and -25.04
+    // prints -25.0% so it takes the colour a printed -25.0 gets, while
+    // 49.94 (+49.9%) and -25.06 (-25.1%) stay on the near side.
+    [49.94, WIN],
+    [49.96, BIG_WIN],
+    [49.99, BIG_WIN],
+    [-24.96, SMALL_LOSS],
+    [-25.04, SMALL_LOSS],
+    [-25.06, BIG_LOSS],
   ])('paints %s as %s', (n, expected) => {
     expect(pctClass(n)).toBe(expected);
   });

@@ -76,31 +76,35 @@ export const formatVol = (n: number): string => {
 };
 
 /**
- * True when `formatPct` prints the figure as 0.0%: exactly 0, and anything that
- * rounds to it (0.04 and -0.04 do; 0.05 rounds to 0.1 and does not). The sign
- * and the colour both read it, so both follow the printed figure.
+ * The one-decimal figure `formatPct` prints, as a number: 0.04 and -0.04 are 0,
+ * 49.96 is 50, -25.04 is -25. The sign and every colour tier read this value
+ * and never the raw one, so what a row shows and how it is painted cannot
+ * disagree.
  */
-const printsAsFlat = (n: number): boolean => Number(n.toFixed(1)) === 0;
+const printedPct = (n: number): number => Number(n.toFixed(1));
 
 /** Signed one-decimal percent, an em dash for a missing figure. */
 export const formatPct = (n: number | null): string => {
   if (n == null) return '—';
-  // A figure that prints as 0.0% is flat, not a small win or a small loss: it
-  // gets neither '+' nor '-', mirrored by the neutral color in pctClass.
-  if (printsAsFlat(n)) return '0.0%';
-  return `${n > 0 ? '+' : ''}${n.toFixed(1)}%`;
+  // Sign and digits both come from the printed figure. One that prints as 0.0%
+  // is flat, not a small win or a small loss: no '+' (it is not above zero) and
+  // no '-' (a rounded -0 prints "0.0"), mirrored by the neutral color in
+  // pctClass.
+  const shown = printedPct(n);
+  return `${shown > 0 ? '+' : ''}${shown.toFixed(1)}%`;
 };
 
 /** Text color for a realized or peak percent, matching `formatPct`. */
 export const pctClass = (n: number | null): string => {
   if (n == null) return 'text-neutral-500';
-  if (n >= 50) return 'text-green-300';
+  const shown = printedPct(n);
+  if (shown >= 50) return 'text-green-300';
   // A figure that prints as 0.0% is neutral, not a (small) win or loss: only a
   // figure that prints above zero paints green, so a flat outcome can't be
   // mistaken for a winner and a rounded-away one can't for a loser.
-  if (printsAsFlat(n)) return 'text-neutral-300';
-  if (n > 0) return 'text-green-400';
-  if (n >= -25) return 'text-amber-300';
+  if (shown === 0) return 'text-neutral-300';
+  if (shown > 0) return 'text-green-400';
+  if (shown >= -25) return 'text-amber-300';
   return 'text-red-300';
 };
 
