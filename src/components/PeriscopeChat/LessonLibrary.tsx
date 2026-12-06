@@ -27,11 +27,43 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { z } from 'zod';
 import { SectionBox } from '../ui/SectionBox';
 import { theme } from '../../themes';
+import {
+  INVALID_SHAPE_ERROR,
+  summarizeZodIssues,
+} from '../../lib/response-guard.js';
+import { captureUnlessAuth } from '../../lib/sentry-helpers.js';
 import { tint } from '../../utils/ui-utils.js';
 import { fmtRelative } from './format-utils.js';
 import type { PeriscopeLessonRow } from './types.js';
+
+// ============================================================
+// List response
+// ============================================================
+
+/**
+ * The body of GET /api/periscope-lessons-list (`PeriscopeLessonListRow` in
+ * api/periscope-lessons-list.ts). Every field is one the panel reads, so a
+ * body that misses one is rejected whole rather than rendered.
+ */
+const lessonListSchema: z.ZodType<{ lessons: PeriscopeLessonRow[] }> = z.object(
+  {
+    lessons: z.array(
+      z.object({
+        id: z.number(),
+        lesson_text: z.string(),
+        source_ids: z.array(z.number()),
+        status: z.enum(['proposed', 'active', 'archived']),
+        citation_count: z.number(),
+        created_at: z.string(),
+        promoted_at: z.string().nullable(),
+        archived_at: z.string().nullable(),
+      }),
+    ),
+  },
+);
 
 // ============================================================
 // Filter tabs
@@ -138,10 +170,29 @@ export default function LessonLibrary() {
           };
           throw new Error(body.error ?? `HTTP ${res.status}`);
         }
-        const data = (await res.json()) as { lessons: PeriscopeLessonRow[] };
+        const payload: unknown = await res.json();
         if (ac.signal.aborted) return;
-        setLessons(data.lessons);
+        const parsed = lessonListSchema.safeParse(payload);
+        if (!parsed.success) {
+          // Reject the whole body: a malformed row would throw at render.
+          // The rows already on screen stay.
+          captureUnlessAuth(
+            new Error(
+              'periscope-lessons-list response failed schema validation',
+            ),
+            {
+              contexts: {
+                periscopeLessons: summarizeZodIssues(parsed.error.issues),
+              },
+            },
+          );
+          setLoadError(INVALID_SHAPE_ERROR);
+          return;
+        }
+        setLessons(parsed.data.lessons);
       } catch (err) {
+        // A superseded request's failure is not the newer request's.
+        if (ac.signal.aborted) return;
         if (err instanceof Error && err.name === 'AbortError') return;
         setLoadError(
           err instanceof Error ? err.message : 'Failed to load lessons',

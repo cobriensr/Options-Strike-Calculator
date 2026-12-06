@@ -12,8 +12,12 @@ vi.mock('../../components/ui/SectionBox', () => ({
   ),
 }));
 
+// The Sentry report for a malformed list response goes through this helper.
+vi.mock('../../lib/sentry-helpers', () => ({ captureUnlessAuth: vi.fn() }));
+
 import LessonLibrary from '../../components/PeriscopeChat/LessonLibrary';
 import type { PeriscopeLessonRow } from '../../components/PeriscopeChat/types';
+import { captureUnlessAuth } from '../../lib/sentry-helpers';
 
 // ============================================================
 // Helpers
@@ -552,6 +556,150 @@ describe('<LessonLibrary /> loading the list', () => {
     expect(screen.queryByText(NO_PROPOSED_COPY)).not.toBeInTheDocument();
   });
 
+  it.each([
+    { name: 'no lessons key', body: {}, firstIssue: /^lessons:/, count: 1 },
+    {
+      name: 'a lessons value that is not an array',
+      body: { lessons: 'nope' },
+      firstIssue: /^lessons:/,
+      count: 1,
+    },
+    {
+      name: 'a row missing its fields',
+      body: { lessons: [{ id: 1 }] },
+      firstIssue: /^lessons\.0\./,
+      count: 7,
+    },
+    {
+      // The row renders `source_ids.length`, so null would throw.
+      name: 'a row whose source_ids is null',
+      body: { lessons: [{ ...lesson(), source_ids: null }] },
+      firstIssue: /^lessons\.0\.source_ids:/,
+      count: 1,
+    },
+    {
+      name: 'a row with an unknown status',
+      body: { lessons: [{ ...lesson(), status: 'weird' }] },
+      firstIssue: /^lessons\.0\.status:/,
+      count: 1,
+    },
+    {
+      name: 'a null body',
+      body: null,
+      firstIssue: /^\(root\):/,
+      count: 1,
+    },
+  ])(
+    'rejects an OK list response with $name: alert, no empty state, one report',
+    async ({ body, firstIssue, count }) => {
+      const { held } = mountPending();
+
+      await respond(held, 0, jsonResponse(body));
+
+      expect(screen.getByRole('alert').textContent).toBe(
+        'invalid response shape',
+      );
+      expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+      expect(screen.queryByText(NO_PROPOSED_COPY)).not.toBeInTheDocument();
+      expect(tabLabels()).toEqual([
+        'Proposed (0)',
+        'Active (0)',
+        'Archived (0)',
+      ]);
+      expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
+      const [error, options] = vi.mocked(captureUnlessAuth).mock.calls[0]!;
+      expect((error as Error).message).toBe(
+        'periscope-lessons-list response failed schema validation',
+      );
+      const reported = (
+        options as {
+          contexts: {
+            periscopeLessons: { issues: string[]; issueCount: number };
+          };
+        }
+      ).contexts.periscopeLessons;
+      expect(reported.issueCount).toBe(count);
+      expect(reported.issues).toHaveLength(count);
+      expect(reported.issues[0]).toMatch(firstIssue);
+    },
+  );
+
+  it('keeps the rows already shown when a refetch comes back malformed', async () => {
+    const { held, user } = await mountWith([
+      lesson({ id: 1, lesson_text: 'Lesson A' }),
+    ]);
+    await user.click(rowButton('Lesson A', 'Promote'));
+    await respond(held, 1, jsonResponse({ ok: true }));
+
+    await respond(held, 2, jsonResponse({}));
+
+    expect(screen.getByRole('alert').textContent).toBe(
+      'invalid response shape',
+    );
+    // The malformed body reached no state: A stays where the click put it.
+    expect(tabLabels()).toEqual(['Proposed (0)', 'Active (1)', 'Archived (0)']);
+    await openTab(user, 'Active');
+    expect(screen.getByText('Lesson A')).toBeInTheDocument();
+    expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores the failure of a superseded list request that lands after the newer one succeeded', async () => {
+    const { held, user } = await mountWith(
+      [
+        lesson({ id: 1, lesson_text: 'Lesson A' }),
+        lesson({ id: 2, lesson_text: 'Lesson B' }),
+      ],
+      'abort-ignoring',
+    );
+    await user.click(rowButton('Lesson A', 'Promote'));
+    await respond(held, 1, jsonResponse({ ok: true }));
+    await user.click(rowButton('Lesson B', 'Archive'));
+    await respond(held, 3, jsonResponse({ ok: true }));
+    // Refetch #2 (call 4) succeeds; refetch #1 (call 2), superseded, then
+    // answers with a non-OK body.
+    await respond(
+      held,
+      4,
+      listOf([
+        lesson({ id: 1, status: 'active', lesson_text: 'Lesson A' }),
+        lesson({ id: 2, status: 'archived', lesson_text: 'Lesson B' }),
+      ]),
+    );
+
+    await respond(held, 2, jsonResponse({ error: 'late failure' }, 500));
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(tabLabels()).toEqual(['Proposed (0)', 'Active (1)', 'Archived (1)']);
+  });
+
+  it('ignores a malformed list response to a superseded request, without a report', async () => {
+    const { held, user } = await mountWith(
+      [
+        lesson({ id: 1, lesson_text: 'Lesson A' }),
+        lesson({ id: 2, lesson_text: 'Lesson B' }),
+      ],
+      'abort-ignoring',
+    );
+    await user.click(rowButton('Lesson A', 'Promote'));
+    await respond(held, 1, jsonResponse({ ok: true }));
+    await user.click(rowButton('Lesson B', 'Archive'));
+    await respond(held, 3, jsonResponse({ ok: true }));
+    await respond(
+      held,
+      4,
+      listOf([
+        lesson({ id: 1, status: 'active', lesson_text: 'Lesson A' }),
+        lesson({ id: 2, status: 'archived', lesson_text: 'Lesson B' }),
+      ]),
+    );
+
+    await respond(held, 2, jsonResponse({}));
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(tabLabels()).toEqual(['Proposed (0)', 'Active (1)', 'Archived (1)']);
+    expect(captureUnlessAuth).not.toHaveBeenCalled();
+  });
+
   it('shows no alert when the list request rejects with an AbortError', async () => {
     const { held } = mountPending();
 
@@ -933,6 +1081,29 @@ describe('<LessonLibrary /> failed actions', () => {
     // Rows survive a failed refetch, and the table is not called empty.
     expect(screen.getByText('Lesson A')).toBeInTheDocument();
     expect(tabLabels()).toEqual(['Proposed (1)', 'Active (0)', 'Archived (1)']);
+  });
+
+  it('shows the later failure and reverts both rows when two actions fail together', async () => {
+    // One error slot: the last failure to land is the one shown.
+    const { held, user } = await mountWith([
+      lesson({ id: 1, lesson_text: 'Lesson A' }),
+      lesson({ id: 2, lesson_text: 'Lesson B' }),
+    ]);
+    await user.click(rowButton('Lesson A', 'Promote'));
+    await user.click(rowButton('Lesson B', 'Archive'));
+    expect(tabLabels()).toEqual(['Proposed (0)', 'Active (1)', 'Archived (1)']);
+
+    await respond(held, 1, jsonResponse({ error: 'first failure' }, 500));
+    expect(screen.getByRole('alert').textContent).toBe('first failure');
+    await respond(held, 2, jsonResponse({ error: 'second failure' }, 500));
+
+    expect(screen.getByRole('alert').textContent).toBe('second failure');
+    expect(screen.queryByText('first failure')).not.toBeInTheDocument();
+    expect(tabLabels()).toEqual(['Proposed (2)', 'Active (0)', 'Archived (0)']);
+    expect(rowButton('Lesson A', 'Promote')).toBeEnabled();
+    expect(rowButton('Lesson B', 'Promote')).toBeEnabled();
+    // No refetch from either failure.
+    expect(held).toHaveLength(3);
   });
 
   it('clears the previous action error when the next action starts', async () => {
