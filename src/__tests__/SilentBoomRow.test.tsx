@@ -8,6 +8,7 @@
  * we're testing here.
  */
 
+import type { ComponentProps } from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
 import type {
@@ -1638,6 +1639,442 @@ describe('SilentBoomRow: memo comparator, late-filled fields', () => {
     expect(screen.getByTestId('silent-boom-row-flow-chip')).toHaveTextContent(
       'Flow ⬇',
     );
+  });
+});
+
+// ============================================================
+// MEMO COMPARATOR — every other compared field (SBR-11)
+//
+// One case per field the comparator reads: change only that field between two
+// renders and the row must render again (another useContractTape call), and
+// where the field shows on the row the new text must be there. The control
+// pins the other direction: a fresh copy with equal content must not render.
+// ============================================================
+
+describe('SilentBoomRow: memo comparator, compared fields', () => {
+  type RowProps = ComponentProps<typeof SilentBoomRow>;
+  const propsOf = (
+    alert: SilentBoomAlert,
+    over: Partial<RowProps> = {},
+  ): RowProps => ({
+    alert,
+    marketOpen: false,
+    exitPolicy: 'realized60mPct',
+    liveFlowSnapshot: null,
+    ...over,
+  });
+  const outcomesWith = (over: Partial<SilentBoomAlert['outcomes']>) => ({
+    ...makeAlert().outcomes,
+    ...over,
+  });
+  const snapshot = (
+    cumNcp: number,
+    cumNpp: number,
+    asOfTs = '2026-05-15T14:00:00.000Z',
+  ): TickerNetFlowSnapshot => ({ cumNcp, cumNpp, asOfTs });
+
+  /** Render `before`, then `after`; true when the second render ran the row. */
+  const reRenders = (before: RowProps, after: RowProps): boolean => {
+    const { rerender } = render(<SilentBoomRow {...before} />);
+    const rendersBefore = mockUseContractTape.mock.calls.length;
+    rerender(<SilentBoomRow {...after} />);
+    return mockUseContractTape.mock.calls.length > rendersBefore;
+  };
+
+  interface FieldCase {
+    field: string;
+    before: Partial<SilentBoomAlert>;
+    after: Partial<SilentBoomAlert>;
+    policy?: SilentBoomExitPolicy;
+    /** What the row shows once `after` is in; omitted for a field it hides. */
+    shown?: () => void;
+  }
+  const fieldCases: FieldCase[] = [
+    // The id is not printed; it is the row's identity, so a swap must repaint.
+    { field: 'id', before: { id: 1 }, after: { id: 2 } },
+    {
+      field: 'score',
+      before: { score: 12 },
+      after: { score: 15 },
+      shown: () =>
+        expect(screen.getByText('🔥🔥')).toHaveAttribute(
+          'title',
+          expect.stringContaining('score 15'),
+        ),
+    },
+    {
+      field: 'scoreTier',
+      before: { scoreTier: 'tier2' },
+      after: { scoreTier: 'tier1' },
+      shown: () => expect(screen.getByText('🔥🔥🔥')).toBeInTheDocument(),
+    },
+    {
+      field: 'directionGated',
+      before: { directionGated: false },
+      after: { directionGated: true },
+      shown: () =>
+        expect(
+          screen.getByTestId('silent-boom-gated-pill'),
+        ).toBeInTheDocument(),
+    },
+    {
+      field: 'multiLegShare',
+      before: { multiLegShare: null },
+      after: { multiLegShare: 0.3 },
+      shown: () =>
+        expect(
+          screen.getByTestId('silent-boom-spread-confirmed-badge'),
+        ).toBeInTheDocument(),
+    },
+    {
+      field: 'mktTideDiff',
+      before: { mktTideDiff: 1500 },
+      after: { mktTideDiff: -1500 },
+      shown: () => expect(screen.getByText('Tide ⬇')).toBeInTheDocument(),
+    },
+    {
+      field: 'gex.capturedAt',
+      before: {},
+      after: {
+        gex: { ...makeAlert().gex, capturedAt: '2026-05-08T14:31:00Z' },
+      },
+      shown: () =>
+        expect(screen.getByTestId('silent-boom-gex-badge')).toBeInTheDocument(),
+    },
+    {
+      field: 'avgHoldMinutes',
+      before: { avgHoldMinutes: 197 },
+      after: { avgHoldMinutes: 89 },
+      shown: () => expect(screen.getByText('~89min')).toBeInTheDocument(),
+    },
+    {
+      field: 'outcomes.enrichedAt',
+      before: { outcomes: outcomesWith({ enrichedAt: null }) },
+      after: { outcomes: outcomesWith({ enrichedAt: '2026-05-08T20:00:00Z' }) },
+      shown: () => expect(screen.getByText('enriched')).toBeInTheDocument(),
+    },
+    {
+      field: 'outcomes.peakCeilingPct',
+      before: { outcomes: outcomesWith({ peakCeilingPct: 47 }) },
+      after: { outcomes: outcomesWith({ peakCeilingPct: 65 }) },
+      shown: () =>
+        expect(screen.getByText(/peak \+65\.0%/)).toBeInTheDocument(),
+    },
+    {
+      field: 'outcomes.minutesToPeak',
+      before: { outcomes: outcomesWith({ minutesToPeak: 12 }) },
+      after: { outcomes: outcomesWith({ minutesToPeak: 30 }) },
+      policy: 'peakCeilingPct',
+      shown: () => expect(screen.getByText('t+30m')).toBeInTheDocument(),
+    },
+    {
+      field: 'outcomes.realized30mPct',
+      before: { outcomes: outcomesWith({ realized30mPct: null }) },
+      after: { outcomes: outcomesWith({ realized30mPct: 30 }) },
+      policy: 'realized30mPct',
+      shown: () => expect(screen.getByText('+30.0%')).toBeInTheDocument(),
+    },
+    {
+      field: 'outcomes.realized60mPct',
+      before: { outcomes: outcomesWith({ realized60mPct: 22.5 }) },
+      after: { outcomes: outcomesWith({ realized60mPct: 40 }) },
+      shown: () => expect(screen.getByText('+40.0%')).toBeInTheDocument(),
+    },
+    {
+      field: 'outcomes.realized120mPct',
+      before: { outcomes: outcomesWith({ realized120mPct: null }) },
+      after: { outcomes: outcomesWith({ realized120mPct: 60 }) },
+      policy: 'realized120mPct',
+      shown: () => expect(screen.getByText('+60.0%')).toBeInTheDocument(),
+    },
+    {
+      field: 'outcomes.realizedEodPct',
+      before: { outcomes: outcomesWith({ realizedEodPct: -10 }) },
+      after: { outcomes: outcomesWith({ realizedEodPct: -20 }) },
+      shown: () => expect(screen.getByText(/eod -20\.0%/)).toBeInTheDocument(),
+    },
+    {
+      field: 'outcomes.realizedTrail3010Pct',
+      before: { outcomes: outcomesWith({ realizedTrail3010Pct: null }) },
+      after: { outcomes: outcomesWith({ realizedTrail3010Pct: 35.7 }) },
+      shown: () =>
+        expect(screen.getByTestId('silent-boom-trail3010')).toHaveTextContent(
+          'trail30 +35.7%',
+        ),
+    },
+  ];
+
+  it.each(fieldCases)(
+    're-renders when only $field changes',
+    ({ before, after, policy, shown }) => {
+      const over = policy == null ? {} : { exitPolicy: policy };
+      expect(
+        reRenders(
+          propsOf(makeAlert(before), over),
+          propsOf(makeAlert(after), over),
+        ),
+      ).toBe(true);
+      shown?.();
+    },
+  );
+
+  it('skips a re-render when a fresh alert carries equal content in every field', () => {
+    // Each poll rebuilds the alert, its outcomes and its gex from the API
+    // JSON; only the content decides.
+    expect(reRenders(propsOf(makeAlert()), propsOf(makeAlert()))).toBe(false);
+  });
+
+  it('re-renders when marketOpen flips, and hands it on to the data hooks', () => {
+    expect(
+      reRenders(
+        propsOf(makeAlert(), { marketOpen: false }),
+        propsOf(makeAlert(), { marketOpen: true }),
+      ),
+    ).toBe(true);
+    expect(mockUseContractTape).toHaveBeenLastCalledWith(
+      expect.objectContaining({ marketOpen: true }),
+    );
+  });
+
+  it('re-renders when the exit policy changes, and moves the primary figure', () => {
+    expect(
+      reRenders(
+        propsOf(makeAlert(), { exitPolicy: 'realized60mPct' }),
+        propsOf(makeAlert(), { exitPolicy: 'realizedEodPct' }),
+      ),
+    ).toBe(true);
+    expect(screen.getByText('-10.0%')).toBeInTheDocument();
+    expect(screen.queryByText('+22.5%')).not.toBeInTheDocument();
+  });
+
+  describe('live flow snapshot', () => {
+    // A call alert: NCP above NPP is a Flow Match, NPP above NCP a Mismatch.
+    const call = makeAlert({ optionType: 'C' });
+    const matchBadge = () => screen.getByTestId('silent-boom-flow-match-badge');
+
+    it('re-renders when the first snapshot arrives (cold start)', () => {
+      expect(
+        reRenders(
+          propsOf(call, { liveFlowSnapshot: null }),
+          propsOf(call, { liveFlowSnapshot: snapshot(20_000_000, 5_000_000) }),
+        ),
+      ).toBe(true);
+      expect(matchBadge()).toHaveTextContent('Flow Match');
+    });
+
+    it('re-renders when only cumNcp changes', () => {
+      expect(
+        reRenders(
+          propsOf(call, { liveFlowSnapshot: snapshot(5_000_000, 20_000_000) }),
+          propsOf(call, { liveFlowSnapshot: snapshot(30_000_000, 20_000_000) }),
+        ),
+      ).toBe(true);
+      expect(matchBadge()).toHaveTextContent('Flow Match');
+    });
+
+    it('re-renders when only cumNpp changes', () => {
+      expect(
+        reRenders(
+          propsOf(call, { liveFlowSnapshot: snapshot(20_000_000, 5_000_000) }),
+          propsOf(call, { liveFlowSnapshot: snapshot(20_000_000, 25_000_000) }),
+        ),
+      ).toBe(true);
+      expect(matchBadge()).toHaveTextContent('Flow Mismatch');
+    });
+
+    it('skips a re-render for a new snapshot object with the same totals', () => {
+      // The batch poller hands a fresh object every tick; only the two totals
+      // reach the badges.
+      expect(
+        reRenders(
+          propsOf(call, {
+            liveFlowSnapshot: snapshot(
+              20_000_000,
+              5_000_000,
+              '2026-05-15T14:00:00.000Z',
+            ),
+          }),
+          propsOf(call, {
+            liveFlowSnapshot: snapshot(
+              20_000_000,
+              5_000_000,
+              '2026-05-15T14:01:00.000Z',
+            ),
+          }),
+        ),
+      ).toBe(false);
+    });
+  });
+});
+
+// ============================================================
+// TIER BADGE, EXPIRY CHIP AND MONEYNESS — the row's remaining text arms
+// ============================================================
+
+describe('SilentBoomRow: tier badge without a score', () => {
+  // The score can still be null when the tier is set (a row read before the
+  // score landed); the tooltip then prints "?" where the number goes.
+  it.each([
+    ['tier1', '🔥🔥🔥', 'Tier 1 (score ? ≥ 21)'],
+    ['tier2', '🔥🔥', 'Tier 2 (score ? = 8-20)'],
+    [null, '🔥', 'Tier 3 (score ? < 8)'],
+  ] as const)(
+    'tier %s reads "%s" with a ? for the score',
+    (tier, flames, text) => {
+      renderRow(makeAlert({ scoreTier: tier, score: null }));
+      expect(screen.getByText(flames)).toHaveAttribute(
+        'title',
+        expect.stringContaining(text),
+      );
+    },
+  );
+});
+
+describe('SilentBoomRow: expiry chip', () => {
+  it.each([
+    [
+      0,
+      '2026-05-08',
+      '5/8 · 0D',
+      'Expires 05/08/2026 — 0DTE (same day)',
+      'rose',
+    ],
+    [
+      1,
+      '2026-05-09',
+      '5/9 · 1D',
+      'Expires 05/09/2026 — 1 day to expiry',
+      'amber',
+    ],
+    [
+      2,
+      '2026-05-10',
+      '5/10 · 2D',
+      'Expires 05/10/2026 — 2 days to expiry',
+      'amber',
+    ],
+    [
+      5,
+      '2026-05-13',
+      '5/13 · 5D',
+      'Expires 05/13/2026 — 5 days to expiry',
+      'neutral',
+    ],
+  ])(
+    'a %i-day expiry reads "%s" and says how far off it is',
+    (dte, expiry, text, title, tone) => {
+      renderRow(makeAlert({ dte, expiry }));
+      const chip = screen.getByText(text);
+      expect(chip).toHaveAttribute('title', title);
+      expect(chip.className).toContain(tone);
+    },
+  );
+});
+
+describe('SilentBoomRow: moneyness figure', () => {
+  const otmText = () =>
+    screen.getByTestId(/^silent-boom-row-otm-pct-/).querySelector('.font-mono');
+
+  it.each([
+    ['call', 'C', 195, 'Strike was 2.5% in the money at fire time.'],
+    ['put', 'P', 205, 'Strike was 2.5% in the money at fire time.'],
+  ] as const)(
+    'a %s struck through the spot reads -2.5% in amber',
+    (_name, optionType, strike, title) => {
+      renderRow(makeAlert({ optionType, strike, underlyingPriceAtSpike: 200 }));
+      const chip = screen.getByTestId(/^silent-boom-row-otm-pct-/);
+      expect(chip).toHaveAttribute('title', title);
+      expect(otmText()).toHaveTextContent('-2.5%');
+      expect(otmText()?.className).toContain('text-amber-300');
+    },
+  );
+
+  it('an out-of-the-money call reads +2.5% in neutral', () => {
+    renderRow(
+      makeAlert({ optionType: 'C', strike: 205, underlyingPriceAtSpike: 200 }),
+    );
+    expect(screen.getByTestId(/^silent-boom-row-otm-pct-/)).toHaveAttribute(
+      'title',
+      'Strike was 2.5% out of the money at fire time.',
+    );
+    expect(otmText()).toHaveTextContent('2.5%');
+    expect(otmText()?.className).toContain('text-neutral-300');
+  });
+});
+
+// ============================================================
+// EXPANDED PANELS — tape and net flow states the earlier tests do not reach
+// ============================================================
+
+describe('SilentBoomRow: expanded panel states', () => {
+  const hookState = (over: Record<string, unknown>) => ({
+    data: { series: [] },
+    loading: false,
+    error: null,
+    fetchedAt: null,
+    refresh: vi.fn(),
+    ...over,
+  });
+  const flowBar = {
+    ts: '2026-05-08T14:30:00Z',
+    ncp: 100,
+    ncv: 50,
+    npp: 60,
+    npv: 30,
+    cumNcp: 100,
+    cumNcv: 50,
+    cumNpp: 60,
+    cumNpv: 30,
+  };
+  const expand = () =>
+    fireEvent.click(screen.getByRole('button', { name: /▸ expand/ }));
+
+  it('says "Loading tape…" and "Loading net flow…" while both hooks have no data yet', () => {
+    mockUseContractTape.mockReturnValue(
+      hookState({ data: null, loading: true }),
+    );
+    mockUseNetFlowHistory.mockReturnValue(
+      hookState({ data: null, loading: true }),
+    );
+    renderRow(makeAlert());
+    expand();
+    expect(screen.getByText('Loading tape…')).toBeInTheDocument();
+    expect(screen.getByText('Loading net flow…')).toBeInTheDocument();
+    expect(screen.queryByTestId('contract-tape-chart')).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId('ticker-netflow-chart'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('prints the net flow error and no chart when the hook fails', () => {
+    mockUseNetFlowHistory.mockReturnValue(hookState({ error: 'HTTP 500' }));
+    renderRow(makeAlert());
+    expand();
+    expect(screen.getByText('net flow error: HTTP 500')).toBeInTheDocument();
+    expect(
+      screen.queryByTestId('ticker-netflow-chart'),
+    ).not.toBeInTheDocument();
+    // The tape panel next to it is unaffected.
+    expect(screen.getByTestId('contract-tape-chart')).toBeInTheDocument();
+  });
+
+  it('keeps the net flow chart while a refresh runs over data it already has', () => {
+    mockUseNetFlowHistory.mockReturnValue(
+      hookState({ data: { series: [flowBar] }, loading: true }),
+    );
+    renderRow(makeAlert());
+    expand();
+    expect(screen.queryByText('Loading net flow…')).not.toBeInTheDocument();
+    expect(screen.getByTestId('ticker-netflow-chart')).toBeInTheDocument();
+  });
+
+  it('draws both charts empty when the hooks have neither data, a load nor an error', () => {
+    mockUseContractTape.mockReturnValue(hookState({ data: null }));
+    mockUseNetFlowHistory.mockReturnValue(hookState({ data: null }));
+    renderRow(makeAlert());
+    expand();
+    expect(screen.getByTestId('contract-tape-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('ticker-netflow-chart')).toBeInTheDocument();
   });
 });
 
