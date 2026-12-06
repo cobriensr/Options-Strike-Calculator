@@ -2929,7 +2929,8 @@ describe('parseOrderHistory', () => {
 
   // B2: a bare "REJECTED:" has an empty reason, which is falsy; the status
   // used to stay 'REJECTED:' and computeExecutionQuality missed the order.
-  it.each([['REJECTED:'], ['"REJECTED: "']])(
+  // The lowercase case goes through the parser's case-insensitive prefix match.
+  it.each([['REJECTED:'], ['rejected:']])(
     'normalizes status %s with no reason to REJECTED',
     (statusField) => {
       const lines = [

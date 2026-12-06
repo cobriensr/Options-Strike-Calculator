@@ -94,6 +94,8 @@ export function parseCashBalance(
     const fields = parseCSVLine(line);
     if (fields.length < 9) continue;
 
+    // parseCSVLine returns a dense array (it only pushes), so every index
+    // below the length guard exists and the `!` assertions are safe.
     const typeStr = fields[2]!.trim();
     if (!['BAL', 'TRD', 'EXP', 'LIQ'].includes(typeStr)) continue;
 
@@ -157,6 +159,8 @@ export function parseOrderHistory(
     const fields = parseCSVLine(line);
     if (fields.length < 14) continue;
 
+    // Dense parseCSVLine result plus the length guard above: indexes 0-13
+    // exist, and index 14 is read only when length > 14.
     const timePlaced = fields[2]!.trim();
     const spread = fields[3]!.trim();
     const side = fields[4]!.trim().toUpperCase();
@@ -210,7 +214,8 @@ export function parseOrderHistory(
     }
 
     // Add leg (both primary and continuation rows)
-    if (currentOrder && side && symbol && strikeStr && type) {
+    // A blank strike parses to NaN, so the isNaN check below drops that leg.
+    if (currentOrder && side && symbol && type) {
       const qty = Number.parseInt(qtyStr.replace('+', ''), 10);
       const strike = Number.parseFloat(strikeStr);
       if (!Number.isNaN(qty) && !Number.isNaN(strike)) {
@@ -223,7 +228,7 @@ export function parseOrderHistory(
           qty: Math.abs(qty),
           posEffect: parsedPosEffect,
           symbol,
-          exp: exp ? parseTosDate(exp) : '',
+          exp: parseTosDate(exp),
           strike,
           type: type === 'PUT' ? 'PUT' : 'CALL',
         });
@@ -277,6 +282,9 @@ export function parseTradeHistory(
 
     const fields = parseCSVLine(line);
 
+    // The startsWith(',') check above means a row has at least two fields, so
+    // fields[1] exists. A truncated row can lack the later columns, which
+    // keep their `?? ''` defaults.
     const execTimeRaw = fields[1]!.trim();
     const spread = (fields[2] ?? '').trim();
     const side = (fields[3] ?? '').trim().toUpperCase();
@@ -312,7 +320,8 @@ export function parseTradeHistory(
     }
 
     // Add leg (both primary and continuation rows)
-    if (currentTrade && side && symbol && strikeStr && type) {
+    // A blank strike parses to NaN, so the isNaN check below drops that leg.
+    if (currentTrade && side && symbol && type) {
       const qty = Number.parseInt(qtyStr.replace('+', ''), 10);
       const strike = Number.parseFloat(strikeStr);
       const price = Number.parseFloat(priceStr) || 0;
@@ -333,7 +342,7 @@ export function parseTradeHistory(
           qty: Math.abs(qty),
           posEffect: parsedPosEffect,
           symbol,
-          exp: exp ? parseTosDate(exp) : '',
+          exp: parseTosDate(exp),
           strike,
           type: type === 'PUT' ? 'PUT' : 'CALL',
           price,
@@ -393,6 +402,8 @@ export function parseOptions(
     const fields = parseCSVLine(line);
     if (fields.length < 7) continue;
 
+    // Dense parseCSVLine result plus the length guard above: indexes 0-6
+    // exist.
     const symbol = fields[0]!.trim();
     if (!symbol) continue;
 
@@ -463,6 +474,8 @@ export function parsePnL(lines: string[], bounds: SectionBounds): PnLSummary {
     const fields = parseCSVLine(line);
     if (fields.length < 9) continue;
 
+    // Dense parseCSVLine result plus the length guard above: indexes 0-8
+    // exist.
     const symbol = fields[0]!.trim();
     const description = fields[1]!.trim();
 
@@ -503,6 +516,8 @@ export function parseAccountSummarySection(
     const fields = parseCSVLine(line);
     if (fields.length < 2) continue;
 
+    // Dense parseCSVLine result plus the length guard above: indexes 0-1
+    // exist.
     const key = fields[0]!.trim();
     const value = parseCurrency(fields[1]!);
     summary[key] = value;
