@@ -24,6 +24,12 @@
  * { contract_id, occ_symbol, ticker }. One failed UW call never aborts
  * the batch — `Promise.allSettled` is used for all parallel fetches.
  *
+ * A contract that UW's answer leaves out, a ticker with no spot and a
+ * rejected ticker batch each make the run `partial`. The first two also send
+ * one Sentry warning per run (fixed fingerprint), naming up to 100 of each;
+ * a rejected batch has its own per-contract exception. A failed write throws
+ * and is reported as `error`.
+ *
  * Environment: UW_API_KEY, CRON_SECRET
  *
  * Spec: docs/superpowers/specs/contract-tracker-2026-05-17.md
@@ -125,6 +131,8 @@ interface AlertCandidate {
 const DEFAULT_UP_THRESHOLDS: readonly number[] = [50, 100, 200];
 const DEFAULT_DOWN_THRESHOLDS: readonly number[] = [-30, -50];
 const TICK_INSERT_BATCH_SIZE = 500;
+/** Names listed in the missing-contract warning; the counts are never capped. */
+const MISSING_LIST_CAP = 100;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 // ── Normalization helpers ──────────────────────────────────────────
@@ -527,23 +535,32 @@ async function insertAlerts(
 
 // ── Per-ticker spot map ───────────────────────────────────────────
 
+interface SpotResult {
+  spotMap: Map<string, number | null>;
+  /** Tickers with no spot: UW's answer had no price, or the fetch rejected. */
+  spotMissing: string[];
+}
+
 async function fetchSpotMap(
   apiKey: string,
   tickers: readonly string[],
   log: { warn: (obj: object, msg: string) => void },
-): Promise<Map<string, number | null>> {
+): Promise<SpotResult> {
   const unique = Array.from(new Set(tickers));
   const settled = await Promise.allSettled(
     unique.map((t) => withRetry(() => fetchStockState(apiKey, t))),
   );
 
   const spotMap = new Map<string, number | null>();
+  const spotMissing: string[] = [];
   settled.forEach((res, idx) => {
     const ticker = unique[idx]!;
     if (res.status === 'fulfilled') {
       spotMap.set(ticker, res.value);
+      if (res.value == null) spotMissing.push(ticker);
     } else {
       spotMap.set(ticker, null);
+      spotMissing.push(ticker);
       const err = res.reason;
       log.warn({ err, ticker }, 'tracker spot fetch failed');
       Sentry.captureException(err, {
@@ -551,7 +568,7 @@ async function fetchSpotMap(
       });
     }
   });
-  return spotMap;
+  return { spotMap, spotMissing };
 }
 
 // ── Per-contract fetch + tick build ───────────────────────────────
@@ -561,13 +578,24 @@ interface FetchedTick {
   tick: ContractTick;
 }
 
+interface ContractTicksResult {
+  fetched: FetchedTick[];
+  /** OCC symbols (as stored) that UW's answer for their ticker left out. */
+  missing: string[];
+  /** Ticker batches whose UW call rejected; each already captured. */
+  failedBatches: number;
+}
+
 async function fetchContractTicks(
   apiKey: string,
   contracts: readonly NormalizedContract[],
   spotMap: ReadonlyMap<string, number | null>,
   log: { warn: (obj: object, msg: string) => void },
-): Promise<FetchedTick[]> {
-  if (contracts.length === 0) return [];
+): Promise<ContractTicksResult> {
+  const out: FetchedTick[] = [];
+  const missing: string[] = [];
+  let failedBatches = 0;
+  if (contracts.length === 0) return { fetched: out, missing, failedBatches };
   const fetchedAt = new Date().toISOString();
 
   // Group contracts by ticker so we can issue one UW call per ticker
@@ -597,12 +625,12 @@ async function fetchContractTicks(
     ),
   );
 
-  const out: FetchedTick[] = [];
   settled.forEach((res, idx) => {
     const ticker = tickers[idx]!;
     const bucket = byTicker.get(ticker)!;
 
     if (res.status !== 'fulfilled') {
+      failedBatches += 1;
       // The whole ticker batch failed — capture one Sentry event per
       // contract in the batch so per-contract triage tags survive.
       const err = res.reason;
@@ -627,9 +655,13 @@ async function fetchContractTicks(
     for (const contract of bucket) {
       const data = lookup.get(normalizeOcc(contract.occ_symbol));
       if (!data) {
-        // Contract not present in UW's response (delisted, mid-roll, or
-        // simply not in this minute's chain snapshot). Skip silently —
-        // next cron run retries.
+        // UW answered this ticker's option_symbol[] query without a row for
+        // the contract (delisted, a symbol change, or an OCC the form saved
+        // wrong). The endpoint returns a listed contract whether or not it
+        // traded, so this is not a quiet minute: no tick and no alert come
+        // of it. Collect it; the handler reports every miss of the run in
+        // one warning and returns `partial`.
+        missing.push(contract.occ_symbol);
         continue;
       }
       // Prefer per-contract underlying if UW returned one; fall back to
@@ -655,7 +687,7 @@ async function fetchContractTicks(
     }
   });
 
-  return out;
+  return { fetched: out, missing, failedBatches };
 }
 
 // ── Handler ────────────────────────────────────────────────────────
@@ -688,6 +720,9 @@ export default withCronInstrumentation(
           expired: 0,
           ticks_inserted: 0,
           alerts_fired: 0,
+          missing_contracts: 0,
+          spot_missing: 0,
+          failed_batches: 0,
         },
       };
     }
@@ -718,14 +753,36 @@ export default withCronInstrumentation(
     }
 
     // 3. Fan out spot fetches per unique ticker.
-    const spotMap = await fetchSpotMap(
+    const { spotMap, spotMissing } = await fetchSpotMap(
       apiKey,
       live.map((c) => c.ticker),
       log,
     );
 
     // 4. Fan out per-contract fetches.
-    const fetched = await fetchContractTicks(apiKey, live, spotMap, log);
+    const { fetched, missing, failedBatches } = await fetchContractTicks(
+      apiKey,
+      live,
+      spotMap,
+      log,
+    );
+
+    // A contract or a spot UW left out is a miss the owner would never see:
+    // no tick, and no alert can fire on it. One warning per run, grouped into
+    // one Sentry issue by the fixed fingerprint. Sent before the writes so a
+    // write failure below cannot hide it.
+    if (missing.length > 0 || spotMissing.length > 0) {
+      Sentry.captureMessage('tracker contracts missing from UW response', {
+        level: 'warning',
+        fingerprint: ['refresh-tracker-contracts', 'missing-contract'],
+        extra: {
+          missing: missing.slice(0, MISSING_LIST_CAP),
+          missingCount: missing.length,
+          spotMissing: spotMissing.slice(0, MISSING_LIST_CAP),
+          spotMissingCount: spotMissing.length,
+        },
+      });
+    }
 
     // 5. Persist ticks (batched 500/INSERT).
     const ticksInserted = await insertTicksBatched(fetched.map((f) => f.tick));
@@ -750,13 +807,22 @@ export default withCronInstrumentation(
       'refresh-tracker-contracts completed',
     );
 
+    // `partial` stays `ok` for the Sentry cron monitor (cron-instrumentation)
+    // and says in Axiom that some contract or spot was not refreshed. A failed
+    // write never reaches here: it throws and the wrapper reports `error`.
+    const incomplete =
+      missing.length > 0 || spotMissing.length > 0 || failedBatches > 0;
+
     return {
-      status: 'success',
+      status: incomplete ? 'partial' : 'success',
       metadata: {
         processed: live.length,
         expired: expired.expired,
         ticks_inserted: ticksInserted,
         alerts_fired: alertsFired,
+        missing_contracts: missing.length,
+        spot_missing: spotMissing.length,
+        failed_batches: failedBatches,
       },
     };
   },

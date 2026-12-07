@@ -37,13 +37,19 @@ import { mockRequest, mockResponse } from './helpers';
 // vi.hoisted() lifts these refs above the vi.mock() factory hoist so they
 // are initialized before the factories run. Required because vi.mock is
 // hoisted to the very top of the file at transform time.
-const { mockSql, mockUwFetch, mockSentryCapture, mockSentryBreadcrumb } =
-  vi.hoisted(() => ({
-    mockSql: vi.fn(),
-    mockUwFetch: vi.fn(),
-    mockSentryCapture: vi.fn(),
-    mockSentryBreadcrumb: vi.fn(),
-  }));
+const {
+  mockSql,
+  mockUwFetch,
+  mockSentryCapture,
+  mockSentryMessage,
+  mockSentryBreadcrumb,
+} = vi.hoisted(() => ({
+  mockSql: vi.fn(),
+  mockUwFetch: vi.fn(),
+  mockSentryCapture: vi.fn(),
+  mockSentryMessage: vi.fn(),
+  mockSentryBreadcrumb: vi.fn(),
+}));
 
 vi.mock('../_lib/db.js', () => ({
   getDb: vi.fn(() => mockSql),
@@ -58,7 +64,7 @@ vi.mock('../_lib/sentry.js', () => ({
   Sentry: {
     setTag: vi.fn(),
     captureException: mockSentryCapture,
-    captureMessage: vi.fn(),
+    captureMessage: mockSentryMessage,
     addBreadcrumb: mockSentryBreadcrumb,
   },
   metrics: { uwRateLimit: vi.fn() },
@@ -301,6 +307,31 @@ interface CronBody {
   expired: number;
   ticks_inserted: number;
   alerts_fired: number;
+  missing_contracts: number;
+  spot_missing: number;
+  failed_batches: number;
+}
+
+/**
+ * The one warning a run sends when UW leaves a tracked contract or a ticker's
+ * spot out of its answer (R4: an empty upstream answer is surfaced, not a
+ * clean success). One fixed fingerprint groups every run into one issue.
+ */
+function expectMissingReported(extra: {
+  missing: string[];
+  missingCount: number;
+  spotMissing: string[];
+  spotMissingCount: number;
+}): void {
+  expect(mockSentryMessage).toHaveBeenCalledTimes(1);
+  expect(mockSentryMessage).toHaveBeenCalledWith(
+    'tracker contracts missing from UW response',
+    {
+      level: 'warning',
+      fingerprint: ['refresh-tracker-contracts', 'missing-contract'],
+      extra,
+    },
+  );
 }
 
 async function runCron(): Promise<{
@@ -460,7 +491,12 @@ describe('refresh-tracker-contracts handler', () => {
       expired: 0,
       ticks_inserted: 2,
       alerts_fired: 0,
+      missing_contracts: 0,
+      spot_missing: 0,
+      failed_batches: 0,
     });
+    // Everything arrived, so there is nothing to warn about.
+    expect(mockSentryMessage).not.toHaveBeenCalled();
     // SELECT + 1 INSERT (batched).
     expect(mockSql).toHaveBeenCalledTimes(2);
     // 4 UW calls: 2 stock-state + 2 option-contract.
@@ -690,12 +726,19 @@ describe('refresh-tracker-contracts handler', () => {
     await handler(authedReq(), res);
 
     expect(res._status).toBe(200);
-    const body = res._json as {
-      processed: number;
-      ticks_inserted: number;
-    };
+    const body = res._json as CronBody;
     expect(body.processed).toBe(3);
     expect(body.ticks_inserted).toBe(2);
+    // A rejected ticker batch is a partial run, never a clean success. The
+    // AMD contract was not "missing from UW's answer": UW never answered, and
+    // the per-contract exception above is its report, so no warning is sent.
+    expect(body).toMatchObject({
+      status: 'partial',
+      missing_contracts: 0,
+      spot_missing: 0,
+      failed_batches: 1,
+    });
+    expect(mockSentryMessage).not.toHaveBeenCalled();
 
     expect(mockSentryCapture).toHaveBeenCalledTimes(1);
     // The captureException call must carry contract-scoped tags so the
@@ -838,17 +881,14 @@ describe('refresh-tracker-contracts handler', () => {
     await handler(authedReq(), res);
 
     expect(res._status).toBe(200);
-    const body = res._json as {
-      status: string;
-      processed: number;
-      ticks_inserted: number;
-      alerts_fired: number;
-      message?: string;
-    };
+    const body = res._json as CronBody & { message?: string };
     expect(body.status).toBe('success');
     expect(body.processed).toBe(0);
     expect(body.ticks_inserted).toBe(0);
     expect(body.alerts_fired).toBe(0);
+    expect(body.missing_contracts).toBe(0);
+    expect(body.spot_missing).toBe(0);
+    expect(body.failed_batches).toBe(0);
     expect(mockUwFetch).not.toHaveBeenCalled();
   });
 
@@ -956,6 +996,96 @@ describe('refresh-tracker-contracts handler', () => {
         'tracker spot fetch failed',
       );
     });
+
+    it('reports a partial run, naming the ticker, when its spot fetch rejects', async () => {
+      routeSql([nvdaRow()]);
+      programUwFetch([
+        new Error('UW API 503'),
+        [contractRow(NVDA_OCC, NEAR_ENTRY)],
+      ]);
+
+      const { body } = await runCron();
+
+      expect(body).toMatchObject({
+        status: 'partial',
+        ticks_inserted: 1,
+        missing_contracts: 0,
+        spot_missing: 1,
+      });
+      expectMissingReported({
+        missing: [],
+        missingCount: 0,
+        spotMissing: ['NVDA'],
+        spotMissingCount: 1,
+      });
+    });
+
+    it('reports a partial run, naming the ticker, when UW has no spot for it', async () => {
+      routeSql([nvdaRow()]);
+      programUwFetch([[], [contractRow(NVDA_OCC, NEAR_ENTRY)]]);
+
+      const { res, body } = await runCron();
+
+      expect(res._status).toBe(200);
+      // The tick still lands, with a null underlying: only spot alerts wait.
+      expect(body).toMatchObject({
+        status: 'partial',
+        ticks_inserted: 1,
+        missing_contracts: 0,
+        spot_missing: 1,
+      });
+      expect(tickColumns().underlyings).toEqual([null]);
+      expectMissingReported({
+        missing: [],
+        missingCount: 0,
+        spotMissing: ['NVDA'],
+        spotMissingCount: 1,
+      });
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'refresh-tracker-contracts',
+        expect.objectContaining({ status: 'partial', spot_missing: 1 }),
+      );
+    });
+
+    it('names each ticker without a spot once, however many contracts it holds', async () => {
+      routeSql([
+        nvdaRow({ id: 1 }),
+        nvdaRow({
+          id: 2,
+          occ_symbol: 'NVDA  260605C00150000',
+          expiry: '2026-06-05',
+        }),
+        nvdaRow({
+          id: 3,
+          occ_symbol: 'AMD   260605C00150000',
+          ticker: 'AMD',
+          expiry: '2026-06-05',
+        }),
+      ]);
+      programUwFetch([
+        [{ close: null }], // NVDA: no usable price
+        [{ close: 158.4 }], // AMD: fine
+        [
+          contractRow(NVDA_OCC, NEAR_ENTRY),
+          contractRow('NVDA  260605C00150000', NEAR_ENTRY),
+        ],
+        [contractRow('AMD   260605C00150000', NEAR_ENTRY)],
+      ]);
+
+      const { body } = await runCron();
+
+      expect(body).toMatchObject({
+        status: 'partial',
+        ticks_inserted: 3,
+        spot_missing: 1,
+      });
+      expectMissingReported({
+        missing: [],
+        missingCount: 0,
+        spotMissing: ['NVDA'],
+        spotMissingCount: 1,
+      });
+    });
   });
 
   describe('the option-contracts response', () => {
@@ -1018,9 +1148,22 @@ describe('refresh-tracker-contracts handler', () => {
       expect(body.processed).toBe(2);
       expect(body.ticks_inserted).toBe(1);
       expect(tickColumns().contractIds).toEqual([42]);
+      // The contract UW left out is named in one warning, with the OCC
+      // symbol as the tracker stores it, and the run is partial.
+      expect(body).toMatchObject({
+        status: 'partial',
+        missing_contracts: 1,
+        spot_missing: 0,
+      });
+      expectMissingReported({
+        missing: [NVDA_OCC],
+        missingCount: 1,
+        spotMissing: [],
+        spotMissingCount: 0,
+      });
     });
 
-    it('inserts no tick when UW returns nothing for the only ticker', async () => {
+    it('reports every contract UW returns nothing for, and inserts no tick, when it has none of the only ticker', async () => {
       routeSql([nvdaRow()]);
       programUwFetch([[{ close: 145 }], []]);
 
@@ -1028,12 +1171,85 @@ describe('refresh-tracker-contracts handler', () => {
 
       expect(res._status).toBe(200);
       expect(body).toMatchObject({
+        status: 'partial',
         processed: 1,
         ticks_inserted: 0,
         alerts_fired: 0,
+        missing_contracts: 1,
+        spot_missing: 0,
       });
+      expectMissingReported({
+        missing: [NVDA_OCC],
+        missingCount: 1,
+        spotMissing: [],
+        spotMissingCount: 0,
+      });
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'refresh-tracker-contracts',
+        expect.objectContaining({ status: 'partial', missing_contracts: 1 }),
+      );
       expect(sqlCalls('INSERT INTO tracker_contract_ticks')).toHaveLength(0);
       expect(mockSql).toHaveBeenCalledTimes(1); // the SELECT only
+    });
+
+    it('reports a missing contract and a missing spot together in one warning', async () => {
+      routeSql([nvdaRow()]);
+      programUwFetch([[], []]);
+
+      const { body } = await runCron();
+
+      expect(body).toMatchObject({
+        status: 'partial',
+        missing_contracts: 1,
+        spot_missing: 1,
+      });
+      expectMissingReported({
+        missing: [NVDA_OCC],
+        missingCount: 1,
+        spotMissing: ['NVDA'],
+        spotMissingCount: 1,
+      });
+    });
+
+    it('lists at most 100 names of each kind and still counts them all', async () => {
+      const tickers = Array.from(
+        { length: 101 },
+        (_, i) => `T${String(i).padStart(3, '0')}`,
+      );
+      routeSql(
+        tickers.map((ticker, i) =>
+          nvdaRow({
+            id: i + 1,
+            ticker,
+            occ_symbol: `${ticker.padEnd(6)}260522P00225000`,
+          }),
+        ),
+      );
+      // Every ticker: an empty stock-state, then an empty option-contracts.
+      programUwFetch(Array.from({ length: 202 }, () => []));
+
+      const { body } = await runCron();
+
+      expect(body).toMatchObject({
+        status: 'partial',
+        missing_contracts: 101,
+        spot_missing: 101,
+      });
+      const extra = (
+        mockSentryMessage.mock.calls[0]![1] as {
+          extra: {
+            missing: string[];
+            missingCount: number;
+            spotMissing: string[];
+            spotMissingCount: number;
+          };
+        }
+      ).extra;
+      expect(mockSentryMessage).toHaveBeenCalledTimes(1);
+      expect(extra.missing).toHaveLength(100);
+      expect(extra.missingCount).toBe(101);
+      expect(extra.spotMissing).toHaveLength(100);
+      expect(extra.spotMissingCount).toBe(101);
     });
 
     it.each([
