@@ -477,6 +477,38 @@ describe('formatSPXCandlesForClaude (1-min candles)', () => {
     expect(result).toContain('Gap: FLAT 0.0 pts');
   });
 
+  // The side word reads the gap as the line prints it (one decimal), so a gap
+  // that prints "0.0 pts" is FLAT. Opens are on the 0.01 price grid against a
+  // 5700 close; the float subtraction was probed: +0.04 and -0.04 print 0.0,
+  // +0.05 and -0.05 (0.0500000000001819) print 0.1.
+  it.each([
+    ['a +0.04 gap, which prints 0.0', 5700.04, 'Gap: FLAT 0.0 pts'],
+    ['a -0.04 gap, which prints 0.0', 5699.96, 'Gap: FLAT 0.0 pts'],
+    ['the smallest gap that prints 0.1', 5700.05, 'Gap: UP 0.1 pts'],
+    ['the negative of that gap', 5699.95, 'Gap: DOWN 0.1 pts'],
+  ])('takes the side of %s from the printed figure', (_label, open, line) => {
+    const candles = [spxCandle({ open }, 0)];
+
+    const result = formatSPXCandlesForClaude(candles, 5700)!;
+    expect(result).toContain(line);
+  });
+
+  // The percent prints at two decimals. A small negative gap rounds to "-0.00",
+  // and a figure that prints as zero has no sign, so it reads "0.00"; a gap
+  // that rounds to a nonzero percent keeps its sign.
+  it.each([
+    ['a -0.04 gap rounds to zero', 5699.96, 'Gap: FLAT 0.0 pts (0.00%)'],
+    ['a +0.04 gap rounds to zero', 5700.04, 'Gap: FLAT 0.0 pts (0.00%)'],
+    ['a -0.05 gap rounds to zero', 5699.95, 'Gap: DOWN 0.1 pts (0.00%)'],
+    ['a -10 gap keeps its minus', 5690, 'Gap: DOWN 10.0 pts (-0.18%)'],
+    ['a +10 gap has no sign', 5710, 'Gap: UP 10.0 pts (0.18%)'],
+  ])('prints the gap percent as the figure reads: %s', (_label, open, line) => {
+    const candles = [spxCandle({ open }, 0)];
+
+    const result = formatSPXCandlesForClaude(candles, 5700)!;
+    expect(result).toContain(line);
+  });
+
   it('omits gap line when previousClose is null', () => {
     const candles = [spxCandle({}, 0)];
 
@@ -506,6 +538,77 @@ describe('formatSPXCandlesForClaude (1-min candles)', () => {
     const result = formatSPXCandlesForClaude(candles, null, 5750, 5650)!;
     expect(result).toContain('Price OUTSIDE cone');
   });
+
+  // INSIDE/OUTSIDE reads the close as the header prints it (two decimals)
+  // against the bounds as the cone line prints them (one decimal), so the
+  // label never contradicts the figures beside it. Probed: 5700.04, 5699.96
+  // and 5700.02 print 5700.0 at one decimal; 5700.06 and 5700.08 print 5700.1.
+  it.each([
+    [
+      'a close 0.03 over an upper bound that prints 5700.0',
+      5700.03,
+      5700.04,
+      5600,
+      '5600.0 – 5700.0',
+      'OUTSIDE',
+    ],
+    [
+      'a close 0.03 under a lower bound that prints 5700.0',
+      5699.97,
+      5800,
+      5699.96,
+      '5700.0 – 5800.0',
+      'OUTSIDE',
+    ],
+    [
+      'a close 0.02 over an upper bound that prints 5700.1',
+      5700.08,
+      5700.06,
+      5600,
+      '5600.0 – 5700.1',
+      'INSIDE',
+    ],
+    [
+      'a close 0.02 under a lower bound that prints 5700.0',
+      5700.02,
+      5800,
+      5700.04,
+      '5700.0 – 5800.0',
+      'INSIDE',
+    ],
+    [
+      'a close level with an upper bound that prints 5700.0',
+      5700,
+      5700.04,
+      5600,
+      '5600.0 – 5700.0',
+      'INSIDE',
+    ],
+    [
+      'a close level with a lower bound that prints 5700.0',
+      5700,
+      5800,
+      5699.96,
+      '5700.0 – 5800.0',
+      'INSIDE',
+    ],
+  ])(
+    'reads %s as printed',
+    (_label, close, coneUpper, coneLower, bounds, side) => {
+      const candles = [
+        spxCandle({ open: 5700, high: 5701, low: 5699, close }, 0),
+      ];
+
+      const result = formatSPXCandlesForClaude(
+        candles,
+        null,
+        coneUpper,
+        coneLower,
+      )!;
+      expect(result).toContain(`Straddle Cone: ${bounds}`);
+      expect(result).toContain(`Price ${side} cone`);
+    },
+  );
 
   it('handles zero-width cone without division error', () => {
     const candles = [spxCandle({}, 0)];
@@ -652,6 +755,35 @@ describe('formatSPXCandlesForClaude (1-min candles)', () => {
     expect(result).toContain('bearish');
   });
 
+  // The bar's direction word reads its open and close as the candle table
+  // prints them (two decimals), and a bar whose two figures print the same
+  // has no side. Probed: 5700.004 and 5699.996 both print 5700.00.
+  it.each([
+    ['a close that prints 0.01 over the open', 5700, 5700.01, 'bullish'],
+    ['a close that prints 0.01 under the open', 5700.01, 5700, 'bearish'],
+    [
+      'a raw close above an open that prints the same',
+      5699.996,
+      5700.004,
+      'flat',
+    ],
+    [
+      'a raw close below an open that prints the same',
+      5700.004,
+      5699.996,
+      'flat',
+    ],
+    ['an exact doji', 5700, 5700, 'flat'],
+  ])('labels a wide bar with %s', (_label, open, close, word) => {
+    const normal = Array.from({ length: 5 }, (_, i) =>
+      spxCandle({ open: 5700, high: 5704, low: 5700, close: 5702 }, i),
+    );
+    const wide = spxCandle({ open, high: 5710, low: 5690, close }, 6);
+
+    const result = formatSPXCandlesForClaude([...normal, wide], null)!;
+    expect(result).toContain(`— 20.0 pts ${word} (20.0/6.7 avg)`);
+  });
+
   it('skips wide-range bar detection with fewer than 4 candles', () => {
     const candles = Array.from({ length: 3 }, (_, i) =>
       spxCandle(
@@ -769,7 +901,8 @@ describe('formatSPXCandlesForClaude VWAP sigma', () => {
   });
 
   it('zero std_dev guard — all candles at same typical price falls back to point-distance format', () => {
-    // tp=(100+90+95)/3=95 for every candle → variance=0, stdDev=0
+    // tp=(100+90+95)/3=95 for every candle, so there is no dispersion (here an
+    // exact 0; float noise below STDDEV_NOISE_FLOOR takes the same branch)
     const flat = [
       spxCandle({ high: 100, low: 90, close: 95, volume: 10_000 }, 0),
       spxCandle({ high: 100, low: 90, close: 95, volume: 10_000 }, 1),
@@ -782,12 +915,114 @@ describe('formatSPXCandlesForClaude VWAP sigma', () => {
     // Falls back to point-distance format — no sigma bands present
     expect(result).not.toContain('±1σ');
     expect(result).not.toContain('±2σ');
-    // Point-distance format emits "above VWAP by" or "below VWAP by"
-    expect(result).toMatch(/VWAP by \d+\.\d+ pts|VWAP: \d+\.\d+/);
+    // The close equals the VWAP, so the distance prints 0.0 and there is no
+    // side to name: "at VWAP", with no "by N pts".
+    expect(result).toContain('Approx VWAP: 95.0 | Price at VWAP');
+    expect(result).not.toContain('VWAP by');
+  });
+
+  // The sigma label reads its distance as printed (one decimal): a distance
+  // that prints 0.0σ is "at VWAP" whatever its raw sign. Three points at
+  // 5690, 5710 and c, volume 1 each; probed: c = 5700.61 gives +0.04978σ and
+  // 5699.39 gives -0.04978σ (both print 0.0), 5700.62 gives +0.05059σ and
+  // 5699.38 gives -0.05059σ (both print 0.1).
+  it.each([
+    ['a raw +0.04978σ distance, which prints 0.0σ', 5700.61, '0.0σ at VWAP'],
+    ['a raw -0.04978σ distance, which prints 0.0σ', 5699.39, '0.0σ at VWAP'],
+    [
+      'the smallest positive distance that prints 0.1σ',
+      5700.62,
+      '0.1σ above VWAP',
+    ],
+    [
+      'the smallest negative distance that prints 0.1σ',
+      5699.38,
+      '0.1σ below VWAP',
+    ],
+  ])('takes the side of %s from the printed figure', (_label, close, label) => {
+    const points = [5690, 5710, close].map((p, i) =>
+      spxCandle({ high: p, low: p, close: p, volume: 1 }, i),
+    );
+
+    const result = formatSPXCandlesForClaude(points, null)!;
+    expect(result).toContain(` | Price ${label}\n`);
+  });
+
+  // The point-distance fallback (one candle, so no sigma) reads its distance
+  // as printed too. The one candle's VWAP is (5701 + 5699 + close) / 3, so the
+  // close sits 2/3 of its offset from 5700 away from it: 5700.07 and 5699.93
+  // are ±0.04667 (print 0.0), 5700.08 and 5699.92 are ±0.05333 (print 0.1),
+  // and an exact 5700 is a distance of 0.
+  it.each([
+    ['a close exactly at the VWAP', 5700, 'Price at VWAP'],
+    ['a raw +0.04667 distance, which prints 0.0', 5700.07, 'Price at VWAP'],
+    ['a raw -0.04667 distance, which prints 0.0', 5699.93, 'Price at VWAP'],
+    [
+      'the smallest positive distance that prints 0.1',
+      5700.08,
+      'Price above VWAP by 0.1 pts',
+    ],
+    [
+      'the smallest negative distance that prints 0.1',
+      5699.92,
+      'Price below VWAP by 0.1 pts',
+    ],
+  ])('words the fallback for %s as printed', (_label, close, tail) => {
+    const single = [
+      spxCandle({ open: close, high: 5701, low: 5699, close, volume: 1 }, 0),
+    ];
+
+    const result = formatSPXCandlesForClaude(single, null)!;
+    expect(result).toContain(`  Approx VWAP: 5700.0 | ${tail}\n`);
+  });
+
+  // One candle has no dispersion, but (tp * volume) / volume is not always
+  // exactly tp, so the variance comes out as float noise (stdDev 9.09e-13,
+  // probed) rather than 0. That must take the fallback, not print a sigma of
+  // 1832519379628.0. Probed: high 5710, low 5695, close 5705 at volume 100
+  // (VWAP 5703.333333333332, 1.6667 below the close) and high 5701, low 5699,
+  // close 5700.6 at volume 13 (VWAP 5700.199999999999, 0.4 below the close).
+  it.each([
+    [
+      5710,
+      5695,
+      5705,
+      100,
+      'Approx VWAP: 5703.3 | Price above VWAP by 1.7 pts',
+    ],
+    [
+      5701,
+      5699,
+      5700.6,
+      13,
+      'Approx VWAP: 5700.2 | Price above VWAP by 0.4 pts',
+    ],
+  ])(
+    'treats float noise as no dispersion (one candle %#)',
+    (high, low, close, volume, line) => {
+      const single = [spxCandle({ high, low, close, volume }, 0)];
+
+      const result = formatSPXCandlesForClaude(single, null)!;
+      expect(result).toContain(`  ${line}\n`);
+      expect(result).not.toContain('σ');
+    },
+  );
+
+  // Dispersion that is real, even one cent, stays far above the noise floor:
+  // two points 5700.00 and 5700.01 have a stdDev of 0.005.
+  it('keeps the sigma path for a one-cent dispersion', () => {
+    const points = [5700.0, 5700.01].map((p, i) =>
+      spxCandle({ high: p, low: p, close: p, volume: 1 }, i),
+    );
+
+    const result = formatSPXCandlesForClaude(points, null)!;
+    expect(result).toContain('Approx VWAP: 5700.0 | ±1σ: [5700.0, 5700.0]');
+    expect(result).toContain(' | Price 1.0σ above VWAP\n');
   });
 
   it('single candle — produces VWAP output without NaN or division by zero', () => {
-    // Single candle: variance=0 (only one data point) → falls back to point format
+    // Single candle: no dispersion (only one data point; stdDev is 0 or float
+    // noise below STDDEV_NOISE_FLOOR) → falls back to point format
     const single = [
       spxCandle({ high: 110, low: 90, close: 105, volume: 5_000 }, 0),
     ];
@@ -795,7 +1030,7 @@ describe('formatSPXCandlesForClaude VWAP sigma', () => {
     expect(result).toContain('Approx VWAP');
     expect(result).not.toContain('NaN');
     expect(result).not.toContain('Infinity');
-    // No sigma bands for a single candle (stdDev=0)
+    // No sigma bands for a single candle (stdDev below STDDEV_NOISE_FLOOR)
     expect(result).not.toContain('±1σ');
   });
 });
@@ -815,6 +1050,27 @@ describe('formatSPXCandlesForClaude (candle table)', () => {
     expect(result).toContain('Recent 1-min Candles (last 30):');
     expect(result).toContain('▲');
     expect(result).toContain('▼');
+  });
+
+  // The glyph reads the open and close as the row prints them (two decimals).
+  // Figures that print the same have no side: "=", as the same candle reads
+  // "flat" in the Wide-Range Bar line. Probed: 5700.004 and 5699.996 both print
+  // 5700.00; 5700.004 prints 5700.00 and 5700.006 prints 5700.01.
+  it.each([
+    ['a close that prints 0.01 over the open', 5700, 5700.01, '▲'],
+    ['a close that prints 0.01 under the open', 5700.01, 5700, '▼'],
+    ['a raw 0.002 rise across a printed cent', 5700.004, 5700.006, '▲'],
+    ['a raw 0.002 fall across a printed cent', 5700.006, 5700.004, '▼'],
+    ['a raw close under an open that prints the same', 5700.004, 5699.996, '='],
+    ['a raw close over an open that prints the same', 5699.996, 5700.004, '='],
+    ['an exact doji', 5700, 5700, '='],
+  ])('shows the glyph for %s', (_label, open, close, glyph) => {
+    const candles = [spxCandle({ open, high: 5701, low: 5699, close }, 0)];
+
+    const result = formatSPXCandlesForClaude(candles, null)!;
+    // A single candle: its row is the last line of the output.
+    const row = result.split('\n').at(-1)!;
+    expect(row).toContain(` AM ${glyph} | 5700.0`);
   });
 
   it('limits table to last 30 candles while keeping full session in stats', () => {

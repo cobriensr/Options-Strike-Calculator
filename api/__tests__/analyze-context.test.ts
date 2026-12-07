@@ -4266,7 +4266,9 @@ describe('buildAnalysisContext: every source present', () => {
     expect(text).toContain('FORECASTBLOCK');
     expect(text).toContain('## SPX 0DTE Zero-Gamma Level');
     expect(text).toContain('ZGBLOCK');
-    expect(text).toContain('## SPX Intraday Price Action (5-min candles)');
+    // The heading names no interval: the primary path is 1-minute, and on that
+    // path the block's own first line says which candles it holds.
+    expect(text).toContain('## SPX Intraday Price Action\n');
     expect(text).toContain('CANDLESBLOCK');
     expect(text).toContain('Opening range available: YES (30-min data');
     expect(text).toContain('Opening range high: 6620.25');

@@ -435,6 +435,20 @@ async function fetchSPXCandlesLive(
 
 // ── Format for Claude ───────────────────────────────────────
 
+// Float noise in a one-candle session's (tp * volume) / volume is ~1e-12 pts;
+// real dispersion is far above 1e-6, so a smaller stdDev counts as none.
+const STDDEV_NOISE_FLOOR = 1e-6;
+
+/**
+ * A printed figure (up to two decimals) as a whole number of hundredths, read
+ * back from the string the output carries. A side word, INSIDE/OUTSIDE or an
+ * arrow beside that figure compares these integers, so it always agrees with
+ * what the reader sees and float noise cannot move it.
+ */
+function printedHundredths(printed: string): number {
+  return Math.round(Number(printed) * 100);
+}
+
 /**
  * Format SPX candles as structured text for Claude's context.
  *
@@ -495,20 +509,30 @@ export function formatSPXCandlesForClaude(
       hour12: true,
     });
 
+  // A label that sits beside a printed figure reads that figure from its
+  // printed string (printedHundredths), so it never contradicts the figure. A
+  // nonzero printed figure takes only its sign from the raw number. Gates and
+  // filters (emission thresholds, branch choices) stay raw.
+  const lastStr = sessionClose.toFixed(2);
   lines.push(
     `SPX Intraday Price Data (1-min candles, full session):`,
     `  Session: ${fmtTime(firstTime)} – ${fmtTime(latestTime)} ET`,
-    `  Open: ${sessionOpen.toFixed(2)} | High: ${sessionHigh.toFixed(2)} | Low: ${sessionLow.toFixed(2)} | Last: ${sessionClose.toFixed(2)}`,
+    `  Open: ${sessionOpen.toFixed(2)} | High: ${sessionHigh.toFixed(2)} | Low: ${sessionLow.toFixed(2)} | Last: ${lastStr}`,
     `  Session Range: ${sessionRange.toFixed(1)} pts`,
   );
 
   // Previous close and gap
   if (previousClose != null) {
     const gap = sessionOpen - previousClose;
-    const gapPct = ((gap / previousClose) * 100).toFixed(2);
-    const gapDir = gap > 0 ? 'UP' : gap < 0 ? 'DOWN' : 'FLAT';
+    // A percent that rounds to zero has no sign: Number("-0.00") is -0, and
+    // (-0).toFixed(2) prints "0.00".
+    const gapPct = Number(((gap / previousClose) * 100).toFixed(2)).toFixed(2);
+    const absGapStr = Math.abs(gap).toFixed(1);
+    // A gap that prints "0.0 pts" is FLAT, whatever its raw sign.
+    const gapDir =
+      printedHundredths(absGapStr) > 0 ? (gap > 0 ? 'UP' : 'DOWN') : 'FLAT';
     lines.push(
-      `  Previous Close: ${previousClose.toFixed(2)} | Gap: ${gapDir} ${Math.abs(gap).toFixed(1)} pts (${gapPct}%)`,
+      `  Previous Close: ${previousClose.toFixed(2)} | Gap: ${gapDir} ${absGapStr} pts (${gapPct}%)`,
     );
   }
 
@@ -516,9 +540,16 @@ export function formatSPXCandlesForClaude(
   if (coneUpper != null && coneLower != null) {
     const coneWidth = coneUpper - coneLower;
     const consumed = coneWidth > 0 ? (sessionRange / coneWidth) * 100 : 0;
-    const priceInCone = sessionClose >= coneLower && sessionClose <= coneUpper;
+    // The close prints at two decimals in the header, the bounds at one here;
+    // INSIDE/OUTSIDE compares the figures as printed.
+    const lowerStr = coneLower.toFixed(1);
+    const upperStr = coneUpper.toFixed(1);
+    const lastHundredths = printedHundredths(lastStr);
+    const priceInCone =
+      lastHundredths >= printedHundredths(lowerStr) &&
+      lastHundredths <= printedHundredths(upperStr);
     lines.push(
-      `  Straddle Cone: ${coneLower.toFixed(1)} – ${coneUpper.toFixed(1)} (${coneWidth.toFixed(0)} pts)`,
+      `  Straddle Cone: ${lowerStr} – ${upperStr} (${coneWidth.toFixed(0)} pts)`,
       `  Range consumed: ${consumed.toFixed(0)}% of cone | Price ${priceInCone ? 'INSIDE' : 'OUTSIDE'} cone`,
     );
   }
@@ -579,7 +610,17 @@ export function formatSPXCandlesForClaude(
       const latest = wideBars.at(-1)!;
       const barTime = fmtTime(new Date(latest.datetime));
       const barRange = (latest.high - latest.low).toFixed(1);
-      const barDir = latest.close > latest.open ? 'bullish' : 'bearish';
+      // Read at the candle table's two-decimal format (the bar's own row is in
+      // the table only when it is among the last 30). A bar whose two figures
+      // print the same has no side.
+      const barOpen = printedHundredths(latest.open.toFixed(2));
+      const barClose = printedHundredths(latest.close.toFixed(2));
+      const barDir =
+        barClose > barOpen
+          ? 'bullish'
+          : barClose < barOpen
+            ? 'bearish'
+            : 'flat';
       lines.push(
         `  Wide-Range Bar: ${barTime} ET — ${barRange} pts ${barDir} (${(latest.high - latest.low).toFixed(1)}/${avgRange.toFixed(1)} avg). ${wideBars.length} total wide bars this session.`,
       );
@@ -605,14 +646,20 @@ export function formatSPXCandlesForClaude(
       }, 0) / totalVolume;
     const stdDev = Math.sqrt(variance);
 
-    if (stdDev > 0) {
+    if (stdDev > STDDEV_NOISE_FLOOR) {
       const sigma1Lo = vwap - stdDev;
       const sigma1Hi = vwap + stdDev;
       const sigma2Lo = vwap - 2 * stdDev;
       const sigma2Hi = vwap + 2 * stdDev;
       const sigmaDist = (sessionClose - vwap) / stdDev;
       const sigmaAbs = Math.abs(sigmaDist).toFixed(1);
-      const sigmaDir = sigmaDist > 0 ? 'above' : sigmaDist < 0 ? 'below' : 'at';
+      // A distance that prints 0.0σ is "at VWAP", whatever its raw sign.
+      const sigmaDir =
+        printedHundredths(sigmaAbs) > 0
+          ? sigmaDist > 0
+            ? 'above'
+            : 'below'
+          : 'at';
       const sigma1Band = `[${sigma1Lo.toFixed(1)}, ${sigma1Hi.toFixed(1)}]`;
       const sigma2Band = `[${sigma2Lo.toFixed(1)}, ${sigma2Hi.toFixed(1)}]`;
       const sigmaLabel =
@@ -621,13 +668,17 @@ export function formatSPXCandlesForClaude(
         `  Approx VWAP: ${vwap.toFixed(1)} | ±1σ: ${sigma1Band} | ±2σ: ${sigma2Band} | Price ${sigmaLabel}`,
       );
     } else {
-      // All candles printed at identical typical price — sigma undefined;
-      // fall back to simple point-distance format.
+      // All candles printed at identical typical price (or float noise only,
+      // see STDDEV_NOISE_FLOOR) — sigma undefined; fall back to simple
+      // point-distance format.
       const vwapDist = sessionClose - vwap;
-      const distDir = vwapDist > 0 ? 'above' : 'below';
-      lines.push(
-        `  Approx VWAP: ${vwap.toFixed(1)} | Price ${distDir} VWAP by ${Math.abs(vwapDist).toFixed(1)} pts`,
-      );
+      const distStr = Math.abs(vwapDist).toFixed(1);
+      // A distance that prints 0.0 pts has no side: "at VWAP", no "by N pts".
+      const distLabel =
+        printedHundredths(distStr) > 0
+          ? `${vwapDist > 0 ? 'above' : 'below'} VWAP by ${distStr} pts`
+          : 'at VWAP';
+      lines.push(`  Approx VWAP: ${vwap.toFixed(1)} | Price ${distLabel}`);
     }
   }
 
@@ -643,9 +694,15 @@ export function formatSPXCandlesForClaude(
   for (const c of recentCandles) {
     const time = fmtTime(new Date(c.datetime));
     const range = (c.high - c.low).toFixed(1);
-    const dir = c.close >= c.open ? '▲' : '▼';
+    const openStr = c.open.toFixed(2);
+    const closeStr = c.close.toFixed(2);
+    // The glyph reads the two figures the row prints. Figures that print the
+    // same have no side ("=", as the Wide-Range Bar line says "flat").
+    const rowOpen = printedHundredths(openStr);
+    const rowClose = printedHundredths(closeStr);
+    const dir = rowClose > rowOpen ? '▲' : rowClose < rowOpen ? '▼' : '=';
     lines.push(
-      `    ${time} ${dir} | ${c.open.toFixed(2)} | ${c.high.toFixed(2)} | ${c.low.toFixed(2)} | ${c.close.toFixed(2)} | ${range.padStart(5)} | ${c.volume.toLocaleString()}`,
+      `    ${time} ${dir} | ${openStr} | ${c.high.toFixed(2)} | ${c.low.toFixed(2)} | ${closeStr} | ${range.padStart(5)} | ${c.volume.toLocaleString()}`,
     );
   }
 
