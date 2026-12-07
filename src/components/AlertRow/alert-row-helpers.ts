@@ -11,6 +11,10 @@
 
 import type { TickerNetFlowSnapshot } from '../../hooks/useTickerNetFlowBatch.js';
 import { computeFlowInverted } from '../../utils/flow-inverted.js';
+import {
+  compactMagnitude,
+  ROUNDED_TO_ZERO,
+} from '../../utils/compact-figure.js';
 import { computeFlowMatch } from '../../utils/flow-match.js';
 import type { ContractTapeBar } from '../LotteryFinder/types.js';
 import { computeCountdownRemaining } from '../ui/cohort-countdown-utils.js';
@@ -64,7 +68,7 @@ export const dteChipClass = (dte: number): string => {
  * Compact thousands/millions formatter for volume tallies. The unit is chosen
  * from the rounded figure, so a count that rounds up to a unit's first value
  * prints in that unit: 999.6 is "1.0K" (not "1000") and 999,950 is "1.0M"
- * (not "1000.0K"). Same rule as `compactMagnitude` in `TickerNetFlowChart`.
+ * (not "1000.0K"). Same rule as `compactMagnitude` in `utils/compact-figure`.
  */
 export const formatVol = (n: number): string => {
   const abs = Math.abs(n);
@@ -135,7 +139,11 @@ export const flowMatchBadge = (
   if (state === 'unknown' || state === 'flat') return null;
   const delta = liveFlowSnapshot.cumNcp - liveFlowSnapshot.cumNpp;
   // The sign leads the dollar figure ("-$7.0M"), never trails it ("$-7.0M").
-  const deltaStr = `${delta >= 0 ? '+' : '-'}$${(Math.abs(delta) / 1_000_000).toFixed(1)}M`;
+  // Both come from the rounded figure: the unit moves with it ($30K, not
+  // "$0.0M"), and a delta that prints as "0" takes no minus.
+  const magnitude = compactMagnitude(Math.abs(delta), 0, 1);
+  const sign = delta < 0 && magnitude !== ROUNDED_TO_ZERO ? '-' : '+';
+  const deltaStr = `${sign}$${magnitude}`;
   if (state === 'match') {
     return {
       label: 'Flow Match',

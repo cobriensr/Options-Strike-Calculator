@@ -240,6 +240,65 @@ describe('flowMatchBadge', () => {
           'Ticker cum NCP − NPP = +$7.0M. Opposite direction from this put alert — the dominant side of the tape is fighting the bet.',
       },
     ],
+    // Below $1M the unit follows the rounded figure, not a fixed "M": these
+    // used to print "+$0.0M" and "-$0.0M", which read as no flow at all.
+    [
+      'a call with calls ahead by $30K',
+      'C',
+      { cumNcp: 30_000, cumNpp: 0 },
+      {
+        label: 'Flow Match',
+        cls: MATCH_CLS,
+        tooltip:
+          'Ticker cum NCP − NPP = +$30K. Same direction as this call alert — the dominant side of the tape agrees with the bet.',
+      },
+    ],
+    [
+      'a call with puts ahead by $30K',
+      'C',
+      { cumNcp: 0, cumNpp: 30_000 },
+      {
+        label: 'Flow Mismatch',
+        cls: MISMATCH_CLS,
+        tooltip:
+          'Ticker cum NCP − NPP = -$30K. Opposite direction from this call alert — the dominant side of the tape is fighting the bet.',
+      },
+    ],
+    [
+      'a put with puts ahead by $400',
+      'P',
+      { cumNcp: 0, cumNpp: 400 },
+      {
+        label: 'Flow Match',
+        cls: MATCH_CLS,
+        tooltip:
+          'Ticker cum NCP − NPP = -$400. Same direction as this put alert — the dominant side of the tape agrees with the bet.',
+      },
+    ],
+    [
+      'a put with calls ahead by $400',
+      'P',
+      { cumNcp: 400, cumNpp: 0 },
+      {
+        label: 'Flow Mismatch',
+        cls: MISMATCH_CLS,
+        tooltip:
+          'Ticker cum NCP − NPP = +$400. Opposite direction from this put alert — the dominant side of the tape is fighting the bet.',
+      },
+    ],
+    // A delta that prints as "0" is neither ahead nor behind: no minus, the
+    // same rule the net-flow chart's header applies to its figures.
+    [
+      'a put with puts ahead by 30 cents',
+      'P',
+      { cumNcp: 0, cumNpp: 0.3 },
+      {
+        label: 'Flow Match',
+        cls: MATCH_CLS,
+        tooltip:
+          'Ticker cum NCP − NPP = +$0. Same direction as this put alert — the dominant side of the tape agrees with the bet.',
+      },
+    ],
   ] as const)('badges %s', (_name, optionType, snapshot, expected) => {
     expect(flowMatchBadge(optionType, snapshot)).toEqual(expected);
   });
