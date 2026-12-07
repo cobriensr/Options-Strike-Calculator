@@ -90,8 +90,9 @@ export function slopeLastNMinutes(
     sumXY += x * y;
     sumXX += x * x;
   }
+  // `n >= 2` (checked above), so `denom` is n^2 times the variance of the
+  // distinct indices 0..n-1: always positive.
   const denom = n * sumXX - sumX * sumX;
-  if (denom === 0) return { slope: 0, points: n };
   const slope = (n * sumXY - sumX * sumY) / denom;
   return { slope, points: n };
 }

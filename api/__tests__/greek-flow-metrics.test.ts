@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
   divergence,
   lateDayCliff,
@@ -57,6 +57,13 @@ describe('slopeLastNMinutes', () => {
     expect(result.slope).toBeCloseTo(10, 6);
     expect(result.points).toBe(5);
   });
+
+  it('has no slope, not 0 or NaN, when the window leaves a single point', () => {
+    expect(slopeLastNMinutes(makeSeries([1, 2, 3]), 1)).toEqual({
+      slope: null,
+      points: 1,
+    });
+  });
 });
 
 describe('recentFlip', () => {
@@ -94,6 +101,15 @@ describe('recentFlip', () => {
     expect(result.currentSign).toBe(-1);
   });
 
+  it('keeps the first crossing when the sign flips again inside the window', () => {
+    const series = makeSeries([-1, 1, -1, 1]);
+    const result = recentFlip(series, 30);
+    expect(result.occurred).toBe(true);
+    expect(result.atTimestamp).toBe(series[1]!.timestamp);
+    expect(result.magnitude).toBe(1);
+    expect(result.currentSign).toBe(1);
+  });
+
   it('reports currentSign=0 when the latest cumulative is exactly zero', () => {
     const series = makeSeries([3, 2, 1, 0]);
     const result = recentFlip(series, 30);
@@ -102,6 +118,13 @@ describe('recentFlip', () => {
     expect(result.occurred).toBe(false);
   });
 });
+
+/** ISO timestamp `mins` after 13:59 CT on 2026-04-28 (CDT, 18:59Z). */
+function minutesAfter1359(mins: number): string {
+  return new Date(
+    new Date('2026-04-28T18:59:00Z').getTime() + mins * 60_000,
+  ).toISOString();
+}
 
 describe('lateDayCliff', () => {
   it('returns 0 when series is shorter than the window', () => {
@@ -165,10 +188,7 @@ describe('lateDayCliff', () => {
     // — the array now has 10 entries spanning 11 real minutes, with a step
     // landing at 14:10. An index-based 10-min window would compare 14:10
     // → 13:59 (11 real minutes) and pull in pre-window movement.
-    const ts = (mins: number) =>
-      new Date(
-        new Date('2026-04-28T18:59:00Z').getTime() + mins * 60_000,
-      ).toISOString();
+    const ts = minutesAfter1359;
     const series: FlowPoint[] = [
       { timestamp: ts(0), cumulative: 50 }, // 13:59 — pre-window, value 50
       { timestamp: ts(1), cumulative: 0 }, // 14:00 — value drops to 0
@@ -188,6 +208,81 @@ describe('lateDayCliff', () => {
     // NOT at 13:59 (cum=50). Cliff magnitude is |100 - 0| = 100.
     expect(result.magnitude).toBeCloseTo(100, 6);
     expect(result.atTimestamp).toBe(ts(11));
+  });
+
+  it.each([
+    ['no points', [] as number[]],
+    ['one in-window point', [5]],
+  ])('has no cliff for %s (nothing to diff against)', (_label, values) => {
+    expect(lateDayCliff(makeSeries(values, '2026-04-28T19:05:00Z'))).toEqual({
+      magnitude: 0,
+      atTimestamp: null,
+    });
+  });
+
+  it('skips a point with an unparseable timestamp as a window end', () => {
+    // 13:59 CT to 14:10 CT under CDT. Index 3 carries a timestamp that does
+    // not parse: it must never become a window end (an invalid Date throws a
+    // RangeError in Intl). The walk back from 14:10 passes over it unchanged.
+    const ts = minutesAfter1359;
+    const series: FlowPoint[] = [
+      { timestamp: ts(0), cumulative: 50 },
+      { timestamp: ts(1), cumulative: 0 },
+      { timestamp: ts(2), cumulative: 0 },
+      { timestamp: 'not-a-date', cumulative: 9999 },
+      { timestamp: ts(4), cumulative: 0 },
+      { timestamp: ts(5), cumulative: 0 },
+      { timestamp: ts(6), cumulative: 0 },
+      { timestamp: ts(7), cumulative: 0 },
+      { timestamp: ts(8), cumulative: 0 },
+      { timestamp: ts(9), cumulative: 0 },
+      { timestamp: ts(11), cumulative: 100 },
+    ];
+
+    const result = lateDayCliff(series, 10);
+
+    expect(result.magnitude).toBeCloseTo(100, 6);
+    expect(result.atTimestamp).toBe(ts(11));
+  });
+});
+
+// The runtime's Intl gives '00' for midnight and always yields an hour part,
+// so each defensive arm of the Chicago-hour helper is reached by stubbing
+// formatToParts on the prototype (it is exercised through lateDayCliff).
+describe('lateDayCliff against a platform Intl that misbehaves', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  // 2026-04-28 05:00Z is midnight CT under CDT; the 10-minute walk-back
+  // from 05:10Z lands on 05:00Z.
+  const midnightSeries: FlowPoint[] = [
+    { timestamp: '2026-04-28T05:00:00.000Z', cumulative: 0 },
+    { timestamp: '2026-04-28T05:10:00.000Z', cumulative: 40 },
+  ];
+
+  it('counts a "24" midnight hour as hour 0', () => {
+    vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts').mockReturnValue([
+      { type: 'hour', value: '24' },
+    ]);
+
+    // Band [0, 1): inside it only if "24" is read as 0, outside if read as 24.
+    expect(lateDayCliff(midnightSeries, 10, 0, 1)).toEqual({
+      magnitude: 40,
+      atTimestamp: '2026-04-28T05:10:00.000Z',
+    });
+  });
+
+  it('skips a point when Intl returns no hour part', () => {
+    vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts').mockReturnValue(
+      [],
+    );
+
+    // Hour -1 is outside any band, even one that spans every hour.
+    expect(lateDayCliff(midnightSeries, 10, 0, 24)).toEqual({
+      magnitude: 0,
+      atTimestamp: null,
+    });
   });
 });
 
