@@ -342,14 +342,40 @@ describe('formatPrevSessionForClaude', () => {
     );
   });
 
-  it('signs an unchanged VIX as plus zero', () => {
+  it('prints an unchanged VIX as a bare zero, with no sign', () => {
     const out = formatPrevSessionForClaude({
       ...NORMAL,
       p1: { ...P1, vix_close: 28.29 },
       p2: { ...P2, vix_close: 28.29 },
     });
 
-    expect(out).toContain('+0.00 (28.29 → 28.29), +0.0%.');
+    expect(out).toContain('0.00 (28.29 → 28.29), 0.0%.');
+    expect(out).not.toMatch(/[+-]0\.0/);
+  });
+
+  // Repo-wide call 6 (owner, 2026-12-07): each figure takes its sign from the
+  // figure it prints, so one that prints as zero has no side. The change and
+  // the percent round on their own: 28.30 - 28.29 prints "+0.01" beside a
+  // percent that prints "0.0%", and 0.504 - 0.50 prints "0.00" beside "+0.8%".
+  it.each([
+    [28.294, 28.29, '0.00 (28.29 → 28.29), 0.0%.'],
+    [28.286, 28.29, '0.00 (28.29 → 28.29), 0.0%.'],
+    [28.3, 28.29, '+0.01 (28.29 → 28.30), 0.0%.'],
+    [28.28, 28.29, '-0.01 (28.29 → 28.28), 0.0%.'],
+    [28.34, 28.29, '+0.05 (28.29 → 28.34), +0.2%.'],
+    [28.24, 28.29, '-0.05 (28.29 → 28.24), -0.2%.'],
+    [0.504, 0.5, '0.00 (0.50 → 0.50), +0.8%.'],
+    [0.496, 0.5, '0.00 (0.50 → 0.50), -0.8%.'],
+  ])('prints a VIX close of %s after %s as "%s"', (vixP1, vixP2, printed) => {
+    const out = formatPrevSessionForClaude({
+      ...NORMAL,
+      p1: { ...P1, vix_close: vixP1 },
+      p2: { ...P2, vix_close: vixP2 },
+    });
+
+    expect(out).toContain(
+      `VIX change (2026-12-01, close to close): ${printed}`,
+    );
   });
 
   describe('P2 missing (no row at all)', () => {

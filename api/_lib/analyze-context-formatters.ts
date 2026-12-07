@@ -188,7 +188,8 @@ export function formatMarketInternalsForClaude(
   }
 
   // Round first, then take the '+' from the rounded figure (repo-wide call 6):
-  // a close that rounds to zero prints "0", never "+0" or "-0".
+  // a close that rounds to zero prints "0", never "+0" or "-0". The grouped
+  // figures print through en-US, whatever the process locale is.
   const whole = (close: number): { sign: string; value: number } => {
     const value = Math.round(close) + 0; // + 0 turns -0 into 0
     return { sign: value > 0 ? '+' : '', value };
@@ -202,12 +203,12 @@ export function formatMarketInternalsForClaude(
   const add = bySymbol.get('$ADD');
   if (add) {
     const { sign, value } = whole(add.close);
-    latestLines.push(`$ADD: ${sign}${value.toLocaleString()}`);
+    latestLines.push(`$ADD: ${sign}${value.toLocaleString('en-US')}`);
   }
   const vold = bySymbol.get('$VOLD');
   if (vold) {
     const { sign, value } = whole(vold.close);
-    latestLines.push(`$VOLD: ${sign}${value.toLocaleString()}`);
+    latestLines.push(`$VOLD: ${sign}${value.toLocaleString('en-US')}`);
   }
   const trin = bySymbol.get('$TRIN');
   if (trin) latestLines.push(`$TRIN: ${trin.close.toFixed(2)}`);
@@ -670,11 +671,17 @@ function impliedMove(day: OutcomesDay | null): ImpliedMove | null {
   return { close, vix, pts: (close * vix) / 100 / SQRT_TRADING_DAYS };
 }
 
-/** `v` signed to `places` decimals; a value that rounds to zero reads plus zero. */
+/**
+ * `v` signed to `places` decimals: "+0.01", "-0.01", "0.00". The sign comes
+ * from the rounded figure, and one that rounds to zero has no side (call 6), so
+ * it prints bare, never "+0.00" or "-0.00".
+ */
 function signed(v: number, places: number): string {
   const scale = 10 ** places;
   const rounded = Math.round(v * scale) / scale;
-  return `${rounded < 0 ? '-' : '+'}${Math.abs(rounded).toFixed(places)}`;
+  const digits = Math.abs(rounded).toFixed(places);
+  if (rounded === 0) return digits;
+  return `${rounded < 0 ? '-' : '+'}${digits}`;
 }
 
 /**

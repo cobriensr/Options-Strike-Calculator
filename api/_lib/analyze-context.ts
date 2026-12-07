@@ -48,6 +48,7 @@ import {
   numOrUndef,
   parseEntryTimeAsUtc,
 } from './analyze-context-helpers.js';
+import { formatSigned } from './format-helpers.js';
 import {
   fetchCrossAssetRegimeBlock,
   fetchDarkPoolContext,
@@ -108,6 +109,31 @@ export interface AnalysisContextResult {
   similarAnalysesBlock: string;
   /** Clustered dark pool data for persistence (null if unavailable). */
   darkPoolClusters: DarkPoolCluster[] | null;
+}
+
+/**
+ * An OI strike's percent distance from spot as printed: "0.90%", "-1.23%",
+ * "0.00%". The client sends it as a string (`pin-risk.ts` `toFixed(2)`), which
+ * reads "-0.00" for a strike a few cents under spot, and an old PWA bundle
+ * keeps sending that after any client fix. So it is read as a number and
+ * printed to two places, and a figure that prints as zero has no side (call
+ * 6). Text that is not a number reads "N/A", never "undefined%" or "NaN%".
+ */
+function printedDistPct(distPct: string): string {
+  const pct = Number.parseFloat(distPct);
+  if (!Number.isFinite(pct)) return 'N/A';
+  const text = pct.toFixed(2);
+  return `${/[1-9]/.test(text) ? text : '0.00'}%`;
+}
+
+/**
+ * The one-decimal figure an IV skew or the skew ratio prints as, read back as
+ * a number, or NaN when it is not a finite number. The signals compare this,
+ * not the raw value, so a label never contradicts the figure beside it (call
+ * 6): a put skew of 8.04 prints +8.0 and is not "> 8".
+ */
+function printedSkew(value: number): number {
+  return Number.isFinite(value) ? Number(value.toFixed(1)) : Number.NaN;
 }
 
 /**
@@ -526,9 +552,11 @@ ${(() => {
       }>
     | undefined;
   if (!topOI || topOI.length === 0) return '';
+  // The sign comes from the printed figure (repo-wide call 6): a distance
+  // that rounds to zero prints "0 pts", never "+0 pts" or "-0 pts".
   const lines = topOI.map(
     (s) =>
-      `  ${s.strike} — Total: ${formatOI(s.totalOI)} (Put: ${formatOI(s.putOI)}, Call: ${formatOI(s.callOI)}) | ${s.distFromSpot >= 0 ? '+' : ''}${s.distFromSpot.toFixed(0)} pts (${s.distPct}%) | ${s.side}`,
+      `  ${s.strike} — Total: ${formatOI(s.totalOI)} (Put: ${formatOI(s.putOI)}, Call: ${formatOI(s.callOI)}) | ${formatSigned(s.distFromSpot, { digits: 0 })} pts (${printedDistPct(s.distPct)}) | ${s.side}`,
   );
   return `\n## 0DTE OI Concentration — Pin Risk (from chain data)\nTop 5 strikes by total open interest. High-OI strikes act as gravitational magnets in the final 60-90 minutes. NEVER place a short strike at the #1 or #2 OI level — place short strikes 15-25 pts BEYOND a high-OI level so the gravity pulls price AWAY from your strike.\n\n${lines.join('\n')}\n`;
 })()}
@@ -544,21 +572,38 @@ ${(() => {
       }
     | undefined;
   if (!skew) return '';
+  // Each signal reads the figure printed beside it (repo-wide call 6), with
+  // the prompt's edges: STEEP is "> 8" and FLAT is "< 4", so a printed +4.0 is
+  // NORMAL.
+  const putSkew = printedSkew(skew.putSkew25d);
   let signal: string;
-  if (skew.putSkew25d > 8)
+  if (putSkew > 8)
     signal =
       'STEEP — institutions pricing significant downside risk. PCS premium is rich but tail risk elevated.';
-  else if (skew.putSkew25d > 4) signal = 'NORMAL — standard risk premium.';
+  else if (putSkew >= 4) signal = 'NORMAL — standard risk premium.';
   else signal = 'FLAT — unusually low hedging demand. Supports IC.';
-  let ratioSignal: string;
-  if (skew.skewRatio > 2)
-    ratioSignal =
-      'Strong put-over-call risk premium — market expects any large move to the downside.';
-  else if (skew.skewRatio < 1.2)
-    ratioSignal =
-      'Unusually symmetric — market sees equal up/down risk. Supports IRON CONDOR.';
-  else ratioSignal = 'Normal asymmetry.';
-  return `\n## IV Skew Metrics (from chain data)\n  ATM IV: ${skew.atmIV.toFixed(1)}%\n  25Δ Put IV: ${skew.put25dIV.toFixed(1)}% (skew: +${skew.putSkew25d.toFixed(1)} vol pts)\n  25Δ Call IV: ${skew.call25dIV.toFixed(1)}% (skew: +${skew.callSkew25d.toFixed(1)} vol pts)\n  Skew Ratio (|put|/|call|): ${skew.skewRatio.toFixed(1)}x\n  Put Skew Signal: ${signal}\n  Skew Ratio Signal: ${ratioSignal}\n`;
+  // The ratio is |put| / |call|. The client sends 0 when the call skew is
+  // exactly 0, and a call skew that prints 0.0 leaves nothing to divide by, so
+  // neither has a ratio to read: it prints N/A and gets no signal.
+  const ratio = printedSkew(skew.skewRatio);
+  const callSkew = printedSkew(skew.callSkew25d);
+  const ratioKnown =
+    Number.isFinite(ratio) && Number.isFinite(callSkew) && callSkew !== 0;
+  let ratioFigure = 'N/A';
+  let ratioSignalLine = '';
+  if (ratioKnown) {
+    let ratioSignal: string;
+    if (ratio > 2)
+      ratioSignal =
+        'Strong put-over-call risk premium — market expects any large move to the downside.';
+    else if (ratio < 1.2)
+      ratioSignal =
+        'Unusually symmetric — market sees equal up/down risk. Supports IRON CONDOR.';
+    else ratioSignal = 'Normal asymmetry.';
+    ratioFigure = `${skew.skewRatio.toFixed(1)}x`;
+    ratioSignalLine = `  Skew Ratio Signal: ${ratioSignal}\n`;
+  }
+  return `\n## IV Skew Metrics (from chain data)\n  ATM IV: ${skew.atmIV.toFixed(1)}%\n  25Δ Put IV: ${skew.put25dIV.toFixed(1)}% (skew: ${formatSigned(skew.putSkew25d, { digits: 1 })} vol pts)\n  25Δ Call IV: ${skew.call25dIV.toFixed(1)}% (skew: ${formatSigned(skew.callSkew25d, { digits: 1 })} vol pts)\n  Skew Ratio (|put|/|call|): ${ratioFigure}\n  Put Skew Signal: ${signal}\n${ratioSignalLine}`;
 })()}
 ${(() => {
   const rungs = context.targetDeltaStrikes as

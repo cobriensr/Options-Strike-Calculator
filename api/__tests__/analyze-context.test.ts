@@ -234,6 +234,33 @@ describe('formatMarketInternalsForClaude', () => {
     },
   );
 
+  // $ADD and $VOLD print through en-US whatever the process locale is: under a
+  // default locale with non-Latin digits ("١٬٢٣٥") the analyze context would
+  // carry digits the prompt's thresholds do not read.
+  it('prints $ADD and $VOLD in en-US digits under a non-Latin default locale', () => {
+    const toLocaleString = Number.prototype.toLocaleString;
+    const spy = vi
+      .spyOn(Number.prototype, 'toLocaleString')
+      .mockImplementation(function (
+        this: number,
+        locales?: Intl.LocalesArgument,
+        options?: Intl.NumberFormatOptions,
+      ) {
+        return toLocaleString.call(this, locales ?? 'ar-EG', options);
+      });
+    try {
+      const result = formatMarketInternalsForClaude([
+        bar('$ADD', 1234.6),
+        bar('$VOLD', -1234.6),
+      ]);
+
+      expect(result).toContain('- $ADD: +1,235\n');
+      expect(result).toContain('- $VOLD: -1,235');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('prints no Current readings block when no bar is for a symbol it reads', () => {
     // A symbol outside the four the type lists, as a bad row could carry.
     const result = formatMarketInternalsForClaude([
@@ -2669,6 +2696,82 @@ describe('buildAnalysisContext: context text fields', () => {
     expect(text).toContain('5650');
   });
 
+  // The one OI strike's line as the context prints it. `distPct` is typed
+  // `unknown`: it comes from the client in a `z.record(unknown)` body.
+  async function oiConcentrationLine(
+    distFromSpot: number,
+    distPct: unknown,
+  ): Promise<string | undefined> {
+    const result = await buildAnalysisContext([], {
+      mode: 'entry',
+      selectedDate: '2026-04-10',
+      topOIStrikes: [
+        {
+          strike: 5700,
+          putOI: 12000,
+          callOI: 8000,
+          totalOI: 20000,
+          distFromSpot,
+          distPct,
+          side: 'both',
+        },
+      ],
+    });
+    return result.content
+      .flatMap((b) => (b.type === 'text' ? [b.text] : []))
+      .join('\n')
+      .split('\n')
+      .find((l) => l.startsWith('  5700 — Total'));
+  }
+
+  // A distance's sign follows the figure it prints (repo-wide call 6, owner
+  // 2026-12-07): one that rounds to zero reads "0 pts", never "+0" or "-0".
+  it.each([
+    [0, '0'],
+    [0.4, '0'],
+    [-0.4, '0'],
+    [0.6, '+1'],
+    [-0.6, '-1'],
+    [50, '+50'],
+    [-50, '-50'],
+  ])(
+    'prints an OI strike %s pts from spot as %s pts',
+    async (distFromSpot, printed) => {
+      expect(await oiConcentrationLine(distFromSpot, '0.00')).toBe(
+        `  5700 — Total: 20.0K (Put: 12.0K, Call: 8.0K) | ${printed} pts (0.00%) | both`,
+      );
+    },
+  );
+
+  // The percent is the client's string, printed to two places: the producer
+  // (`pin-risk.ts` `toFixed(2)`) sends "-0.00" for a strike a few cents under
+  // spot, and an old PWA bundle keeps sending it after any client fix. A
+  // figure that prints as zero has no side, so it reads "0.00%". Text that is
+  // not a number reads "N/A", never "undefined%" or "NaN%".
+  it.each([
+    ['-0.00', '0.00%'],
+    ['0.00', '0.00%'],
+    ['-0.004', '0.00%'],
+    ['0.004', '0.00%'],
+    ['-0.0', '0.00%'],
+    ['-0.01', '-0.01%'],
+    ['0.01', '0.01%'],
+    ['-1.23', '-1.23%'],
+    ['1.23', '1.23%'],
+    ['0.9', '0.90%'],
+    ['abc', 'N/A'],
+    ['', 'N/A'],
+    [undefined, 'N/A'],
+    [null, 'N/A'],
+    [Number.NaN, 'N/A'],
+    [-0.0004, '0.00%'],
+    [1.5, '1.50%'],
+  ])('prints an OI strike distPct of %s as %s', async (distPct, printed) => {
+    expect(await oiConcentrationLine(-0.2, distPct)).toBe(
+      `  5700 — Total: 20.0K (Put: 12.0K, Call: 8.0K) | 0 pts (${printed}) | both`,
+    );
+  });
+
   it('omits topOI section when topOIStrikes is empty', async () => {
     const result = await buildAnalysisContext([], {
       mode: 'entry',
@@ -2743,6 +2846,142 @@ describe('buildAnalysisContext: context text fields', () => {
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('FLAT');
     expect(text).toContain('Unusually symmetric');
+  });
+
+  // Each skew takes its sign from the figure it prints (repo-wide call 6). The
+  // call skew is call25dIV - atmIV, which is negative on a typical day, so a
+  // hard-coded "+" printed "+-2.1"; one that prints as zero has no side.
+  it.each([
+    { put: 9.0, putPrinted: '+9.0', call: -2.1, callPrinted: '-2.1' },
+    { put: 0.04, putPrinted: '0.0', call: -0.04, callPrinted: '0.0' },
+    { put: -0.04, putPrinted: '0.0', call: 0.04, callPrinted: '0.0' },
+    { put: -1.2, putPrinted: '-1.2', call: 1.2, callPrinted: '+1.2' },
+  ])(
+    'prints skews of $put and $call as $putPrinted and $callPrinted',
+    async ({ put, putPrinted, call, callPrinted }) => {
+      const result = await buildAnalysisContext([], {
+        mode: 'entry',
+        selectedDate: '2026-04-10',
+        skewMetrics: {
+          put25dIV: 25.0,
+          call25dIV: 15.0,
+          atmIV: 17.0,
+          putSkew25d: put,
+          callSkew25d: call,
+          skewRatio: 1.5,
+        },
+      });
+      const text = result.content
+        .flatMap((b) => (b.type === 'text' ? [b.text] : []))
+        .join('\n');
+
+      expect(text).toContain(
+        `  25Δ Put IV: 25.0% (skew: ${putPrinted} vol pts)\n`,
+      );
+      expect(text).toContain(
+        `  25Δ Call IV: 15.0% (skew: ${callPrinted} vol pts)\n`,
+      );
+      expect(text).not.toMatch(/skew: [+-]0\.0|skew: \+-/);
+    },
+  );
+
+  // The signals read the figure printed beside them (repo-wide call 6): the
+  // skews print at one decimal and the ratio as N.Nx, so a raw 8.04 that prints
+  // +8.0 is not "> 8", and a raw 1.16 that prints 1.2x is not "< 1.2". The put
+  // skew edges are the prompt's (`analyze-prompts.ts`: STEEP is "> 8", FLAT is
+  // "< 4"), so a printed +4.0 is NORMAL and only +3.9 and below is FLAT. Each
+  // row gives the raw value, the text it prints as and the signal that text
+  // earns.
+  async function skewBlock(skew: {
+    putSkew25d?: number;
+    callSkew25d?: number;
+    skewRatio?: number;
+  }): Promise<string> {
+    const result = await buildAnalysisContext([], {
+      mode: 'entry',
+      selectedDate: '2026-04-10',
+      skewMetrics: {
+        put25dIV: 25.0,
+        call25dIV: 15.0,
+        atmIV: 17.0,
+        putSkew25d: 5.5,
+        callSkew25d: 2.0,
+        skewRatio: 1.5,
+        ...skew,
+      },
+    });
+    return result.content
+      .flatMap((b) => (b.type === 'text' ? [b.text] : []))
+      .join('\n');
+  }
+
+  it.each([
+    { put: 8.1, printed: '+8.1', signal: 'STEEP' },
+    { put: 8.06, printed: '+8.1', signal: 'STEEP' },
+    { put: 8.04, printed: '+8.0', signal: 'NORMAL' },
+    { put: 8.0, printed: '+8.0', signal: 'NORMAL' },
+    { put: 4.06, printed: '+4.1', signal: 'NORMAL' },
+    { put: 4.04, printed: '+4.0', signal: 'NORMAL' },
+    { put: 4.0, printed: '+4.0', signal: 'NORMAL' },
+    { put: 3.96, printed: '+4.0', signal: 'NORMAL' },
+    { put: 3.94, printed: '+3.9', signal: 'FLAT' },
+    { put: 0.04, printed: '0.0', signal: 'FLAT' },
+    { put: -9.0, printed: '-9.0', signal: 'FLAT' },
+  ])(
+    'labels a put skew of $put, printed $printed, as $signal',
+    async ({ put, printed, signal }) => {
+      const text = await skewBlock({ putSkew25d: put });
+
+      expect(text).toContain(
+        `  25Δ Put IV: 25.0% (skew: ${printed} vol pts)\n`,
+      );
+      expect(text).toContain(`  Put Skew Signal: ${signal} `);
+    },
+  );
+
+  it.each([
+    { ratio: 2.1, printed: '2.1x', signal: 'Strong put-over-call' },
+    { ratio: 2.06, printed: '2.1x', signal: 'Strong put-over-call' },
+    { ratio: 2.04, printed: '2.0x', signal: 'Normal asymmetry.' },
+    { ratio: 2.0, printed: '2.0x', signal: 'Normal asymmetry.' },
+    { ratio: 1.24, printed: '1.2x', signal: 'Normal asymmetry.' },
+    { ratio: 1.2, printed: '1.2x', signal: 'Normal asymmetry.' },
+    { ratio: 1.16, printed: '1.2x', signal: 'Normal asymmetry.' },
+    { ratio: 1.14, printed: '1.1x', signal: 'Unusually symmetric' },
+    { ratio: 0.01, printed: '0.0x', signal: 'Unusually symmetric' },
+  ])(
+    'labels a skew ratio of $ratio, printed $printed, as $signal',
+    async ({ ratio, printed, signal }) => {
+      const text = await skewBlock({ skewRatio: ratio });
+
+      expect(text).toContain(`  Skew Ratio (|put|/|call|): ${printed}\n`);
+      expect(text).toContain(`  Skew Ratio Signal: ${signal}`);
+    },
+  );
+
+  // The hook sends skewRatio 0 when the call skew is exactly 0 (it divides by
+  // the call skew), and a call skew that prints 0.0 leaves a ratio of put over
+  // nothing. Neither is "unusually symmetric", so the ratio prints N/A and no
+  // signal follows it.
+  it.each([
+    { name: 'a call skew of exactly 0', call: 0, ratio: 0 },
+    { name: 'a call skew that prints 0.0', call: 0.04, ratio: 90 },
+    { name: 'a negative call skew that prints 0.0', call: -0.04, ratio: 90 },
+    { name: 'a missing ratio', call: 2.0, ratio: undefined },
+    { name: 'a NaN ratio', call: 2.0, ratio: Number.NaN },
+    { name: 'an infinite ratio', call: 2.0, ratio: Number.POSITIVE_INFINITY },
+    { name: 'a NaN call skew', call: Number.NaN, ratio: 1.5 },
+    { name: 'a missing call skew', call: undefined, ratio: 1.5 },
+  ])('prints no ratio signal for $name', async ({ call, ratio }) => {
+    const text = await skewBlock({ callSkew25d: call, skewRatio: ratio });
+
+    expect(text).toContain('  Skew Ratio (|put|/|call|): N/A\n');
+    expect(text).not.toContain('Skew Ratio Signal');
+    expect(text).not.toContain('Unusually symmetric');
+    expect(text).not.toContain('Normal asymmetry');
+    expect(text).not.toContain('Strong put-over-call');
+    // The put skew still reads from its own printed figure.
+    expect(text).toContain('  Put Skew Signal: NORMAL ');
   });
 
   it('omits skew metrics section when skewMetrics is absent', async () => {

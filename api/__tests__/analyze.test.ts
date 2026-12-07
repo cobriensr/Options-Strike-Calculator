@@ -1455,7 +1455,9 @@ describe('POST /api/analyze', () => {
     expect(contextBlock).toContain('5700');
     expect(contextBlock).toContain('20.0K');
     expect(contextBlock).toContain('12.0K');
-    expect(contextBlock).toContain('+0 pts');
+    // A distance of exactly 0 has no side: "0 pts", never "+0 pts".
+    expect(contextBlock).toContain('| 0 pts (0.00%) |');
+    expect(contextBlock).not.toContain('+0 pts');
     expect(contextBlock).toContain('5650');
     expect(contextBlock).toContain('-50 pts');
     expect(contextBlock).toContain('put');
