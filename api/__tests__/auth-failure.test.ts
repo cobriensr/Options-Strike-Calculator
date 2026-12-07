@@ -167,8 +167,13 @@ describe('reportSecretMismatch', () => {
   });
 
   describe('client address', () => {
-    it.each<[string, string | undefined, string]>([
+    it.each<[string, string | string[] | undefined, string]>([
       ['an IPv4 address as written', '203.0.113.7', '203.0.113.7'],
+      [
+        'the first of two addresses when the header repeats',
+        ['203.0.113.7', '198.51.100.1'],
+        '203.0.113.7',
+      ],
       [
         'an IPv6 address as its /64',
         '2001:db8:1:2:3:4:5:6',
@@ -178,7 +183,7 @@ describe('reportSecretMismatch', () => {
       ['text that is not an address as unknown', 'not-an-ip', 'unknown'],
     ])('logs %s', async (_name, header, expected) => {
       const { reportSecretMismatch } = await freshModule();
-      const headers: Record<string, string> = header
+      const headers: Record<string, string | string[]> = header
         ? { 'x-real-ip': header }
         : {};
 

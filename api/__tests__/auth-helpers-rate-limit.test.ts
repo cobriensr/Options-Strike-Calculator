@@ -74,8 +74,10 @@ vi.mock('../_lib/logger.js', () => ({
   default: { warn: mockLoggerWarn, error: vi.fn(), info: vi.fn() },
 }));
 
+import { checkBotId } from 'botid/server';
 import {
   GUEST_KEY_FAILS_PER_HOUR,
+  checkBot,
   guestKeyBudgetSpent,
   hourWindow,
   recordGuestKeyFailure,
@@ -880,6 +882,49 @@ describe('rejectIfRateLimited', () => {
         expect(second.rejected).toBe(false);
         expect(mockCaptureException).toHaveBeenCalledTimes(1);
       });
+    });
+  });
+});
+
+describe('checkBot owner short-circuit', () => {
+  const originalEnv = process.env;
+  const OWNER_SECRET = 'owner-secret-1234';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.env = { ...originalEnv, VERCEL: '1', OWNER_SECRET };
+  });
+
+  afterEach(() => {
+    process.env = originalEnv;
+  });
+
+  it('passes a request that carries the owner cookie without calling BotID', async () => {
+    const req = mockRequest({
+      headers: { cookie: `sc-owner=${OWNER_SECRET}` },
+    });
+
+    await expect(checkBot(req)).resolves.toEqual({ isBot: false });
+
+    expect(checkBotId).not.toHaveBeenCalled();
+  });
+
+  it('sends a request with a wrong owner cookie on to BotID and returns its verdict', async () => {
+    vi.mocked(checkBotId).mockResolvedValueOnce({
+      isBot: true,
+      isHuman: false,
+      isVerifiedBot: false,
+      bypassed: false,
+    } as Awaited<ReturnType<typeof checkBotId>>);
+    const req = mockRequest({
+      headers: { cookie: 'sc-owner=not-the-secret', 'x-real-ip': '1.2.3.4' },
+    });
+
+    const result = await checkBot(req);
+
+    expect(result).toMatchObject({ isBot: true });
+    expect(checkBotId).toHaveBeenCalledWith({
+      advancedOptions: { headers: req.headers },
     });
   });
 });
