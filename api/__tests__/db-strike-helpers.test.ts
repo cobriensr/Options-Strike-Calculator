@@ -2003,6 +2003,172 @@ describe('formatGreekFlowForClaude, falling total and rising dir delta', () => {
   });
 });
 
+// ── Greek flow labels follow the printed figure (repo-wide call 6) ────────
+// formatDeltaVal prints to a coarse grid (0.1M, 0.1K, whole dollars, "0" below
+// 0.5), so a direction word, a divergence side or a share label read off the
+// raw value can contradict the figures printed beside it.
+
+describe('formatGreekFlowForClaude, labels follow the printed figure', () => {
+  const T1 = '2026-03-24T14:00:00Z';
+  const T2 = '2026-03-24T15:00:00Z';
+
+  function flow(
+    timestamp: string,
+    ncp: number,
+    npp: number,
+    otmNcp: number | null = null,
+  ): FlowDataRow {
+    return { timestamp, ncp, npp, netVolume: 1, otmNcp, otmNpp: null };
+  }
+
+  const TOTAL_WORDS = {
+    flat: 'flat',
+    rising: 'rising (bullish delta accumulation)',
+    falling: 'falling (bearish delta accumulation)',
+  };
+  const DIR_WORDS = {
+    flat: 'flat',
+    rising: 'rising (intent-weighted bullish)',
+    falling: 'falling (intent-weighted bearish)',
+  };
+
+  // [first, latest, the word the printed figures give]
+  const MOVES: [number, number, 'flat' | 'rising' | 'falling'][] = [
+    // Raw values differ, the printed figure does not: flat, whichever way.
+    [1_000_100, 1_040_000, 'flat'], // both +1.0M
+    [1_040_000, 1_000_100, 'flat'],
+    [-1_040_000, -1_000_100, 'flat'], // both -1.0M
+    [100_040, 100_010, 'flat'], // both +100.0K
+    [700.4, 699.6, 'flat'], // both +700
+    [-0.4, 0.4, 'flat'], // both print 0
+    // A move across a unit boundary reads in the printed units.
+    [999_949, 999_960, 'rising'], // +999.9K to +1.0M
+    [999_960, 999_949, 'falling'],
+    [-999_949, -999_960, 'falling'], // -999.9K to -1.0M
+    [999.4, 999.6, 'rising'], // +999 to +1.0K
+    // A figure that prints 0 against one that does not.
+    [-500, 0.4, 'rising'],
+    [500, -0.4, 'falling'],
+    [-0.4, 500, 'rising'],
+  ];
+
+  it.each(MOVES)(
+    'reads a total delta that goes %s to %s as %s',
+    (first, latest, word) => {
+      const result = formatGreekFlowForClaude([
+        flow(T1, first, 500_000),
+        flow(T2, latest, 500_000),
+      ])!;
+
+      expect(result).toContain(`Direction: Total delta ${TOTAL_WORDS[word]}\n`);
+      expect(result).toContain('Dir delta: flat');
+    },
+  );
+
+  it.each(MOVES)(
+    'reads a dir delta that goes %s to %s as %s',
+    (first, latest, word) => {
+      const result = formatGreekFlowForClaude([
+        flow(T1, 500_000, first),
+        flow(T2, 500_000, latest),
+      ])!;
+
+      expect(result).toContain(`Dir delta: ${DIR_WORDS[word]}`);
+      expect(result).toContain('Direction: Total delta flat\n');
+    },
+  );
+
+  it('reads a total delta that is not a number as flat', () => {
+    const result = formatGreekFlowForClaude([
+      flow(T1, 500_000, 300_000),
+      flow(T2, Number.NaN, 300_000),
+    ])!;
+
+    expect(result).toContain('Direction: Total delta flat\n');
+  });
+
+  // [total, dir, the divergence line the printed figures give, or null]
+  const SIDES: [number, number, string | null][] = [
+    // A figure that prints 0 has no side, so it starts no divergence.
+    [400_000, -0.4, null],
+    [-400_000, 0.4, null],
+    [0.4, -400_000, null],
+    [-0.4, 400_000, null],
+    [0.4, -0.4, null],
+    // An exact zero is the same: no side.
+    [0, -400_000, null],
+    [-400_000, 0, null],
+    // Both figures print a side, and the sides differ.
+    [0.6, -0.6, 'Total delta positive but directionalized negative'],
+    [-0.6, 0.6, 'Total delta negative but directionalized positive'],
+    // Both print a side, and the sides agree.
+    [0.6, 0.6, null],
+    [-0.6, -0.6, null],
+  ];
+
+  it.each(SIDES)(
+    'reads a total of %s and a dir delta of %s as divergence: %s',
+    (ncp, npp, line) => {
+      const result = formatGreekFlowForClaude([flow(T2, ncp, npp)])!;
+
+      if (line === null) {
+        expect(result).not.toContain('DIVERGENCE');
+      } else {
+        expect(result).toContain(`  DIVERGENCE: ${line}`);
+      }
+    },
+  );
+
+  // [total, OTM, the one label the printed figures give, or null]. Both sit
+  // above the noise floor, so the printed share is the printed OTM figure over
+  // the printed total.
+  const SHARES: [number, number, string | null][] = [
+    // Raw share just over 70%, printed share under it (+736.0K over +1.1M).
+    [1_051_000, 736_000, null],
+    // Raw share just under 70%, printed share over it (+720.0K over +1.0M).
+    [1_040_000, 720_000, 'OTM-DOMINANT:'],
+    // Raw share just under 30%, printed share over it (+314.0K over +1.0M).
+    [1_049_000, 314_000, null],
+    // Raw share just over 30%, printed share under it (+320.0K over +1.1M).
+    [1_051_000, 320_000, 'ATM-DOMINANT:'],
+    // A printed share of exactly 70% or 30% is neither over nor under.
+    [1_000_000, 700_000, null],
+    [1_000_000, 300_000, null],
+    // The OTM figure rounds too: +3.5M over +5.0M is 70%, not the raw 70.2%,
+    // and +1.5M over +5.0M is 30%, not the raw 29.2%.
+    [5_040_000, 3_540_000, null],
+    [5_040_000, 1_460_000, null],
+    // Printed 70% exactly, where a float product is a hair over: 16.1 * 1e6
+    // over 23.0 * 1e6 is 0.7000000000000001, so the figures are read to whole
+    // dollars before the share is taken.
+    [23_000_000, 16_100_000, null],
+    [46_000_000, 32_200_000, null],
+    // The share labels still fire well clear of their thresholds.
+    [1_000_000, 800_000, 'OTM-DOMINANT:'],
+    [1_000_000, 200_000, 'ATM-DOMINANT:'],
+    // Equal printed figures: OTM at or past the total is the exceeds label;
+    // OTM just under the total is a share of nearly 100%.
+    [1_040_000, 1_049_000, 'OTM EXCEEDS TOTAL:'],
+    [1_049_000, 1_040_000, 'OTM-DOMINANT:'],
+  ];
+  const SHARE_LABELS = [
+    'OTM-DOMINANT:',
+    'ATM-DOMINANT:',
+    'OTM EXCEEDS TOTAL:',
+    'OTM DIVERGENCE:',
+  ];
+
+  it.each(SHARES)(
+    'reads a total of %s with an OTM of %s as the label: %s',
+    (ncp, otmNcp, label) => {
+      const result = formatGreekFlowForClaude([flow(T2, ncp, 0, otmNcp)])!;
+
+      const shown = SHARE_LABELS.filter((l) => result.includes(l));
+      expect(shown).toEqual(label === null ? [] : [label]);
+    },
+  );
+});
+
 describe('strike exposure timestamps', () => {
   beforeEach(() => {
     vi.resetAllMocks();

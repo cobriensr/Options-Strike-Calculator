@@ -50,6 +50,8 @@ function fmtStrike(value: number): string {
 /**
  * Format a delta flow value for display. Rounds first, then takes the unit and
  * the sign from the rounded figure (repo-wide call 6), as `fmtStrike` does.
+ * `printedDelta` reads this text back through its units (`DELTA_UNITS`): change
+ * a unit or a suffix here and change it there.
  */
 function formatDeltaVal(value: number): string {
   if (!Number.isFinite(value)) return 'N/A';
@@ -62,6 +64,24 @@ function formatDeltaVal(value: number): string {
   else if (whole > 0) figure = `${whole}`;
   else return '0';
   return `${value < 0 ? '-' : '+'}${figure}`;
+}
+
+const DELTA_UNITS: Record<string, number> = { K: 1_000, M: 1_000_000 };
+
+/**
+ * The signed figure `formatDeltaVal` prints, as a number: 0 when it prints "0"
+ * and NaN when it prints "N/A". It re-reads the printer's own text, so a
+ * direction word, a divergence side or a share label taken from it cannot
+ * disagree with the figure printed beside it (repo-wide call 6). A K figure is
+ * a whole multiple of 100 and an M figure of 100,000, so the product is rounded
+ * to a whole number: 16.1 * 1e6 is 16100000.000000002, and a printed share of
+ * exactly 70% (+16.1M over +23.0M) would otherwise pass a strict `> 0.7`.
+ */
+function printedDelta(value: number): number {
+  const text = formatDeltaVal(value);
+  return Math.round(
+    Number.parseFloat(text) * (DELTA_UNITS[text.slice(-1)] ?? 1),
+  );
 }
 
 // ── Formatters ────────────────────────────────────────────────
@@ -411,17 +431,24 @@ export function formatGreekFlowForClaude(rows: FlowDataRow[]): string | null {
   }
   lines.push(`    Volume: ${latest.netVolume?.toLocaleString() ?? 'N/A'}`);
 
+  // Every label below reads the printed figure, not the raw value: two values
+  // that print alike are flat, and a figure that prints 0 has no side.
+  const printedNcp = printedDelta(latest.ncp);
+  const printedNpp = printedDelta(latest.npp);
+  const firstNcp = printedDelta(first.ncp);
+  const firstNpp = printedDelta(first.npp);
+
   // Direction
   const deltaDir =
-    latest.ncp > first.ncp
+    printedNcp > firstNcp
       ? 'rising (bullish delta accumulation)'
-      : latest.ncp < first.ncp
+      : printedNcp < firstNcp
         ? 'falling (bearish delta accumulation)'
         : 'flat';
   const dirDeltaDir =
-    latest.npp > first.npp
+    printedNpp > firstNpp
       ? 'rising (intent-weighted bullish)'
-      : latest.npp < first.npp
+      : printedNpp < firstNpp
         ? 'falling (intent-weighted bearish)'
         : 'flat';
 
@@ -432,11 +459,11 @@ export function formatGreekFlowForClaude(rows: FlowDataRow[]): string | null {
   );
 
   // Divergence check: total vs directionalized
-  if (latest.ncp > 0 && latest.npp < 0) {
+  if (printedNcp > 0 && printedNpp < 0) {
     lines.push(
       '  DIVERGENCE: Total delta positive but directionalized negative — net delta from ask-side trades is bearish despite aggregate bullish. Institutions may be selling delta at the ask.',
     );
-  } else if (latest.ncp < 0 && latest.npp > 0) {
+  } else if (printedNcp < 0 && printedNpp > 0) {
     lines.push(
       '  DIVERGENCE: Total delta negative but directionalized positive — ask-side trades are adding bullish delta despite aggregate bearish. Possible institutional accumulation.',
     );
@@ -454,6 +481,11 @@ export function formatGreekFlowForClaude(rows: FlowDataRow[]): string | null {
   //   3. OTM share > 70% of |total| → OTM-DOMINANT (informed conviction)
   //   4. OTM share < 30% of |total| → ATM-DOMINANT (hedging dilution)
   //
+  // The share in 3 and 4 is the printed OTM figure over the printed total.
+  // Cases 1 and 2 stay on the raw values: the sign test sits behind the noise
+  // floor, where a printed figure keeps the raw sign, and a raw OTM at or past
+  // the total prints at or past it.
+  //
   // Thresholds are tunable after live observation.
   //
   // NEAR_ZERO_DELTA is the noise floor below which we treat a value as
@@ -466,6 +498,11 @@ export function formatGreekFlowForClaude(rows: FlowDataRow[]): string | null {
     const absOtm = Math.abs(latest.otmNcp);
     const totalHasMagnitude = absNcp >= NEAR_ZERO_DELTA;
     const otmHasMagnitude = absOtm >= NEAR_ZERO_DELTA;
+    // The 70% and 30% labels name a share of the two figures printed in the
+    // Latest block, so the share is taken from those printed figures. Only used
+    // behind totalHasMagnitude, where the printed total is at least 100.0K.
+    const printedShare =
+      Math.abs(printedDelta(latest.otmNcp)) / Math.abs(printedNcp);
 
     // Skip entirely when both are noise.
     if (totalHasMagnitude || otmHasMagnitude) {
@@ -500,13 +537,13 @@ export function formatGreekFlowForClaude(rows: FlowDataRow[]): string | null {
         );
       }
       // 3. Same direction, OTM carries most of the signal (conviction).
-      else if (totalHasMagnitude && absOtm / absNcp > 0.7) {
+      else if (totalHasMagnitude && printedShare > 0.7) {
         lines.push(
           '  OTM-DOMINANT: Over 70% of total delta flow is coming from OTM strikes. This signals directional conviction, not ATM hedging. Trust the directional reading.',
         );
       }
       // 4. Same direction, but the OTM share is diluted by ATM hedging.
-      else if (totalHasMagnitude && absOtm / absNcp < 0.3) {
+      else if (totalHasMagnitude && printedShare < 0.3) {
         lines.push(
           '  ATM-DOMINANT: Less than 30% of total delta flow is coming from OTM strikes. The total reading is likely diluted by ATM hedging; directional conviction is weaker than the aggregate number suggests.',
         );
