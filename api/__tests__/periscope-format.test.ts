@@ -21,6 +21,7 @@ vi.mock('../_lib/db.js', () => ({
 import {
   findGammaSignFlips,
   formatPeriscopeForClaude,
+  fetchConeBreaches,
   fetchLatestPeriscopeSlot,
   buildPeriscopeContextBlock,
   buildPeriscopeView,
@@ -555,6 +556,38 @@ describe('formatPeriscopeForClaude', () => {
     expect(out).toMatch(/7330: −γ -1\.2K → \+γ \+1\.5K/);
   });
 
+  // Labels follow the printed figure (repo-wide call 6): the flip is detected
+  // on the raw signs (a gate), but a value that prints as "0" has no side, so
+  // it gets no "+γ" / "−γ" word.
+  it.each([
+    ['a prior value that prints as zero', -0.4, 1000, '  7300: 0 → +γ +1.0K'],
+    ['a latest value that prints as zero', 500, -0.4, '  7300: +γ +500 → 0'],
+  ])(
+    'gives no γ side word to %s in a sign-flip line',
+    (_name, priorValue, latestValue, expected) => {
+      const out = formatPeriscopeForClaude({
+        latest: makeSlot(
+          '2026-05-07T19:50:00Z',
+          '2026-05-07',
+          [[7300, latestValue]],
+          [],
+          [],
+        ),
+        prior: makeSlot(
+          '2026-05-07T19:40:00Z',
+          '2026-05-07',
+          [[7300, priorValue]],
+          [],
+          [],
+        ),
+        spot: 7337,
+        cone: null,
+        breaches: [],
+      });
+      expect(out.split('\n')).toContain(expected);
+    },
+  );
+
   it('omits cone section when cone is null', () => {
     const latest = makeSlot(
       '2026-05-07T19:50:00Z',
@@ -592,6 +625,241 @@ describe('formatPeriscopeForClaude', () => {
     expect(out).toMatch(/Net tally ±50:/);
     expect(out).toMatch(/Net tally ±100:/);
   });
+
+  // The charm lines of a one-strike slot at 7300, spot 7300.
+  function charmLines(charmValue: number): string[] {
+    const out = formatPeriscopeForClaude({
+      latest: makeSlot(
+        '2026-05-07T19:50:00Z',
+        '2026-05-07',
+        [[7300, 100]],
+        [[7300, charmValue]],
+        [],
+      ),
+      prior: null,
+      spot: 7300,
+      cone: null,
+      breaches: [],
+    });
+    return out.split('\n');
+  }
+
+  it('prints a charm value at or over one million with an M suffix and a sign', () => {
+    const positive = charmLines(2_500_000);
+    expect(positive).toContain('  Net tally ±50: +2.50M');
+    expect(positive).toContain('  Net tally ±100: +2.50M');
+    expect(positive).toContain('  Top |charm| ±100: 7300 +2.50M');
+    expect(charmLines(-1_200_000)).toContain('  Net tally ±50: -1.20M');
+  });
+
+  // Repo-wide call 6: the unit and the sign come from the rounded figure.
+  // 999,960 used to print "+1000.0K", -0.4 "-0" and 999,995,000 "+1000.00M".
+  // A figure that prints as zero has no sign: "0", as `fmtStrike` prints it.
+  it.each([
+    [999_960, '+1.00M'],
+    [-999_960, '-1.00M'],
+    [999_940, '+999.9K'],
+    [1_500, '+1.5K'],
+    [-1_500, '-1.5K'],
+    [999.6, '+1.0K'],
+    [999.4, '+999'],
+    [12, '+12'],
+    [-5, '-5'],
+    [0, '0'],
+    [-0.4, '0'],
+    [0.4, '0'],
+    // The B tier switches where the M figure would print 1000.00 or more.
+    [999_994_000, '+999.99M'],
+    [-999_994_000, '-999.99M'],
+    [999_995_000, '+1.00B'],
+    [-999_995_000, '-1.00B'],
+    [1_200_000_000, '+1.20B'],
+    [-1_200_000_000, '-1.20B'],
+    [12_340_000_000, '+12.34B'],
+  ])('prints a charm tally of %s as %s', (value, printed) => {
+    expect(charmLines(value)).toContain(`  Net tally ±50: ${printed}`);
+  });
+
+  it('prints an acceleration value that rounds to zero as 0, under the label that names the raw selection', () => {
+    // The −γ label names the list (the raw `value < 0` gate), not each figure;
+    // a -0.4 candidate prints "0" with no sign.
+    const out = formatPeriscopeForClaude({
+      latest: makeSlot(
+        '2026-05-07T19:50:00Z',
+        '2026-05-07',
+        [[7300, -0.4]],
+        [],
+        [],
+      ),
+      prior: null,
+      spot: 7337,
+      cone: null,
+      breaches: [],
+    });
+    expect(out.split('\n')).toContain(
+      '  −γ acceleration (top 3): 7300 (0, -37 pts)',
+    );
+  });
+
+  it('prints an acceleration strike distance with a sign, and a distance that rounds to zero as +0', () => {
+    const out = formatPeriscopeForClaude({
+      latest: makeSlot(
+        '2026-05-07T19:50:00Z',
+        '2026-05-07',
+        [
+          [7365, -1174],
+          [7300, -200],
+        ],
+        [],
+        [],
+      ),
+      prior: null,
+      spot: 7337,
+      cone: null,
+      breaches: [],
+    });
+    expect(out.split('\n')).toContain(
+      '  −γ acceleration (top 3): 7365 (-1.2K, +28 pts) | 7300 (-200, -37 pts)',
+    );
+
+    // Strike 7300 is 0.3 pts under a 7300.3 spot: it prints "+0", not "-0".
+    const nearZero = formatPeriscopeForClaude({
+      latest: makeSlot(
+        '2026-05-07T19:50:00Z',
+        '2026-05-07',
+        [[7300, -200]],
+        [],
+        [],
+      ),
+      prior: null,
+      spot: 7300.3,
+      cone: null,
+      breaches: [],
+    });
+    expect(nearZero.split('\n')).toContain(
+      '  −γ acceleration (top 3): 7300 (-200, +0 pts)',
+    );
+  });
+
+  // Labels follow the printed figure (owner, 2026-12-07): picking the ceiling
+  // and the floor stays on the raw strike-vs-spot comparison, but a distance
+  // that prints as 0.0 has no side, so it is not "above" or "below" spot.
+  it('says "at spot", not "0.0 pts above spot", for a ceiling that prints as zero away', () => {
+    const out = formatPeriscopeForClaude({
+      latest: makeSlot(
+        '2026-05-07T19:50:00Z',
+        '2026-05-07',
+        [[7300, 500]],
+        [],
+        [],
+      ),
+      prior: null,
+      spot: 7299.97,
+      cone: null,
+      breaches: [],
+    });
+    expect(out.split('\n')).toContain('  +γ ceiling: 7300 (+500) — at spot');
+  });
+
+  it('says "at spot", not "0.0 pts below spot", for a floor that prints as zero away', () => {
+    const out = formatPeriscopeForClaude({
+      latest: makeSlot(
+        '2026-05-07T19:50:00Z',
+        '2026-05-07',
+        [[7300, 500]],
+        [],
+        [],
+      ),
+      prior: null,
+      spot: 7300.04,
+      cone: null,
+      breaches: [],
+    });
+    expect(out.split('\n')).toContain('  +γ floor: 7300 (+500) — at spot');
+  });
+
+  it('says "at spot" under the taker-side ceiling label too, for a GEXBot-era slice 0.04 pts away', () => {
+    // After the 2026-05-26 17:20 UTC cutover the TAKER_TOPOLOGY labels apply.
+    // The label names the raw selection list (strike above spot, positive
+    // value: a gate); the distance beside it follows the printed figure.
+    const out = formatPeriscopeForClaude({
+      latest: makeSlot(
+        '2026-10-27T19:50:00Z',
+        '2026-10-27',
+        [[7300, 500]],
+        [],
+        [],
+      ),
+      prior: null,
+      spot: 7299.96,
+      cone: null,
+      breaches: [],
+    });
+    expect(out.split('\n')).toContain(
+      '  Largest taker-long γ above spot: 7300 (+500) — at spot',
+    );
+  });
+
+  it('keeps the side word when the distance prints as a non-zero figure', () => {
+    const out = formatPeriscopeForClaude({
+      latest: makeSlot(
+        '2026-05-07T19:50:00Z',
+        '2026-05-07',
+        [[7300, 500]],
+        [],
+        [],
+      ),
+      prior: null,
+      spot: 7299.9,
+      cone: null,
+      breaches: [],
+    });
+    expect(out.split('\n')).toContain(
+      '  +γ ceiling: 7300 (+500) — 0.1 pts above spot',
+    );
+  });
+
+  // No breach event is stored while the spot sits a hair past a bound (the
+  // event comes from a 1-minute close). The distance then rounds to zero
+  // and must not print "-0.0".
+  it.each([
+    [
+      7330.04,
+      '  No breach yet. Distance to upper: 0.0 pts. Distance to lower: 80.0 pts.',
+    ],
+    [
+      7249.96,
+      '  No breach yet. Distance to upper: 80.0 pts. Distance to lower: 0.0 pts.',
+    ],
+    [
+      7331,
+      '  No breach yet. Distance to upper: -1.0 pts. Distance to lower: 81.0 pts.',
+    ],
+  ])(
+    'prints the no-breach distances for a spot of %s without a "-0.0"',
+    (spot, expected) => {
+      const out = formatPeriscopeForClaude({
+        latest: makeSlot(
+          '2026-05-07T19:50:00Z',
+          '2026-05-07',
+          [[7300, 100]],
+          [],
+          [],
+        ),
+        prior: null,
+        spot,
+        cone: {
+          coneUpper: 7330,
+          coneLower: 7250,
+          coneWidth: 80,
+          asymmetryPts: 0,
+          spotAtCalc: 7300,
+        },
+        breaches: [],
+      });
+      expect(out.split('\n')).toContain(expected);
+    },
+  );
 });
 
 describe('fetchLatestPeriscopeSlot', () => {
@@ -614,6 +882,84 @@ describe('fetchLatestPeriscopeSlot', () => {
     expect(out!.gamma).toEqual([{ strike: 7300, value: 420 }]);
     expect(out!.charm).toEqual([{ strike: 7300, value: 45160 }]);
     expect(out!.vanna).toEqual([{ strike: 7300, value: -39105 }]);
+  });
+
+  it('passes a value that already arrives as a number through unchanged', async () => {
+    mockSql
+      .mockResolvedValueOnce([{ captured_at: '2026-05-07T19:50:00Z' }])
+      .mockResolvedValueOnce([{ panel: 'gamma', strike: 7300, value: 420 }]);
+    const out = await fetchLatestPeriscopeSlot('2026-05-07');
+    expect(out!.gamma).toEqual([{ strike: 7300, value: 420 }]);
+  });
+
+  // The table's CHECK allows a fourth panel, `positions`, and the snapshot
+  // SELECT has no panel filter, so such rows do reach the reader.
+  it('ignores a row whose panel is not gamma, charm or vanna', async () => {
+    mockSql
+      .mockResolvedValueOnce([{ captured_at: '2026-05-07T19:50:00Z' }])
+      .mockResolvedValueOnce([
+        { panel: 'positions', strike: 7300, value: '5' },
+        { panel: 'gamma', strike: 7300, value: '420.00' },
+      ]);
+    const out = await fetchLatestPeriscopeSlot('2026-05-07');
+    expect(out!.gamma).toEqual([{ strike: 7300, value: 420 }]);
+    expect(out!.charm).toEqual([]);
+    expect(out!.vanna).toEqual([]);
+  });
+});
+
+describe('fetchConeBreaches', () => {
+  const rows = [
+    {
+      direction: 'upper',
+      // TIMESTAMPTZ arrives as a Date, NUMERIC as a string.
+      breach_time: new Date('2026-05-07T15:30:00Z'),
+      spot_at_breach: '7335.50',
+      pts_past_bound: '5.50',
+    },
+    {
+      direction: 'lower',
+      // The other declared shape: an ISO string and plain numbers.
+      breach_time: '2026-05-07T19:00:00.000Z',
+      spot_at_breach: 7245,
+      pts_past_bound: 5,
+    },
+  ];
+  const expected = [
+    {
+      direction: 'upper',
+      breachTime: '2026-05-07T15:30:00.000Z',
+      spotAtBreach: 7335.5,
+      ptsPastBound: 5.5,
+    },
+    {
+      direction: 'lower',
+      breachTime: '2026-05-07T19:00:00.000Z',
+      spotAtBreach: 7245,
+      ptsPastBound: 5,
+    },
+  ];
+
+  it('maps both directions, a Date and a string breach time, and NUMERIC strings', async () => {
+    mockSql.mockResolvedValueOnce(rows);
+    expect(await fetchConeBreaches('2026-05-07')).toEqual(expected);
+    // No cutoff: the call binds the date alone.
+    expect(mockSql.mock.calls[0]!.slice(1)).toEqual(['2026-05-07']);
+  });
+
+  it('binds the date and the cutoff when asOf is given', async () => {
+    mockSql.mockResolvedValueOnce(rows);
+    const asOf = '2026-05-07T16:00:00.000Z';
+    expect(await fetchConeBreaches('2026-05-07', asOf)).toEqual(expected);
+    // `breach_time <= asOf` is SQL, which a mock does not run: this pins
+    // that the cutoff reaches it.
+    expect(mockSql.mock.calls[0]!.slice(1)).toEqual(['2026-05-07', asOf]);
+  });
+
+  it('reads an unrecognized direction as lower', async () => {
+    mockSql.mockResolvedValueOnce([{ ...rows[1], direction: 'sideways' }]);
+    const out = await fetchConeBreaches('2026-05-07');
+    expect(out[0]!.direction).toBe('lower');
   });
 });
 

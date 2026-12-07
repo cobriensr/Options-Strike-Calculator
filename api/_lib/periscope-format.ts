@@ -30,6 +30,7 @@
 
 import { getDb } from './db.js';
 import { fetchConeLevels, type ConeLevels } from './cone-levels.js';
+import { formatSigned } from './format-helpers.js';
 import {
   PERISCOPE_GEXBOT_CUTOVER,
   PERISCOPE_SOURCE,
@@ -266,12 +267,64 @@ export async function fetchConeBreaches(
   }));
 }
 
+/**
+ * A signed, abbreviated figure: "+1.20B", "+2.50M", "-1.2K", "+12". The unit
+ * and the sign come from the rounded figure (repo-wide call 6): 999,960
+ * prints "+1.00M" (not "+1000.0K"), 999,995,000 prints "+1.00B" (not
+ * "+1000.00M"), 999.6 prints "+1.0K", and a value that rounds to zero prints
+ * "0" with no sign, as `fmtStrike` does. B is the top tier: a value at or
+ * above 999,995,000,000 would print "+1000.00B". That size is unreachable for
+ * real gamma, charm or vanna values, and `fmtStrike` has the same ceiling.
+ */
 function fmtSigned(n: number): string {
-  if (Math.abs(n) >= 1_000_000)
-    return `${n >= 0 ? '+' : ''}${(n / 1_000_000).toFixed(2)}M`;
-  if (Math.abs(n) >= 1_000)
-    return `${n >= 0 ? '+' : ''}${(n / 1_000).toFixed(1)}K`;
-  return `${n >= 0 ? '+' : ''}${n.toFixed(0)}`;
+  const abs = Math.abs(n);
+  let scaled = n;
+  let digits = 0;
+  let suffix = '';
+  if (Number((abs / 1_000_000).toFixed(2)) >= 1_000) {
+    scaled = n / 1_000_000_000;
+    digits = 2;
+    suffix = 'B';
+  } else if (Number((abs / 1_000).toFixed(1)) >= 1_000) {
+    scaled = n / 1_000_000;
+    digits = 2;
+    suffix = 'M';
+  } else if (Number(abs.toFixed(0)) >= 1_000) {
+    scaled = n / 1_000;
+    digits = 1;
+    suffix = 'K';
+  }
+  const rounded = Number(scaled.toFixed(digits));
+  if (rounded === 0) return '0';
+  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(digits)}${suffix}`;
+}
+
+/**
+ * A gamma figure with its side word: "+γ +1.5K" or "−γ -1.2K". The side comes
+ * from the printed figure (repo-wide call 6), so a value that prints as zero
+ * has none and is just "0". Detecting the flip itself stays on the raw signs.
+ */
+function gammaWithSide(value: number): string {
+  const printed = fmtSigned(value);
+  if (printed === '0') return printed;
+  return `${printed.startsWith('-') ? '−γ' : '+γ'} ${printed}`;
+}
+
+/** `n` to one decimal, with no sign on a figure that prints as zero ("-0.0" is "0.0"). */
+function fixed1(n: number): string {
+  const printed = n.toFixed(1);
+  return Number(printed) === 0 ? '0.0' : printed;
+}
+
+/**
+ * "N pts above spot" (or "below"), or "at spot" when N prints as 0.0: a
+ * distance that prints as zero has no side (owner, 2026-12-07). The
+ * ceiling or floor was picked on the raw strike-versus-spot comparison,
+ * which stays.
+ */
+function distanceFromSpot(pts: number, side: 'above' | 'below'): string {
+  const printed = pts.toFixed(1);
+  return Number(printed) === 0 ? 'at spot' : `${printed} pts ${side} spot`;
 }
 
 // ── Structured view shape — consumed by both the text formatter
@@ -543,20 +596,19 @@ export function formatPeriscopeForClaude(args: {
 
   const ceilingDesc =
     ceilingCandidate != null
-      ? `${ceilingCandidate.strike} (${fmtSigned(ceilingCandidate.value)}) — ${(ceilingCandidate.strike - spot).toFixed(1)} pts above spot`
+      ? `${ceilingCandidate.strike} (${fmtSigned(ceilingCandidate.value)}) — ${distanceFromSpot(ceilingCandidate.strike - spot, 'above')}`
       : 'none within ±100';
   const floorDesc =
     floorCandidate != null
-      ? `${floorCandidate.strike} (${fmtSigned(floorCandidate.value)}) — ${(spot - floorCandidate.strike).toFixed(1)} pts below spot`
+      ? `${floorCandidate.strike} (${fmtSigned(floorCandidate.value)}) — ${distanceFromSpot(spot - floorCandidate.strike, 'below')}`
       : 'none within ±100';
   const accelDesc =
     accelCandidates.length === 0
       ? 'none'
       : accelCandidates
           .map((r) => {
-            const delta = r.strike - spot;
-            const sign = delta >= 0 ? '+' : '';
-            return `${r.strike} (${fmtSigned(r.value)}, ${sign}${delta.toFixed(0)} pts)`;
+            const delta = formatSigned(r.strike - spot, { digits: 0 });
+            return `${r.strike} (${fmtSigned(r.value)}, ${delta} pts)`;
           })
           .join(' | ');
   lines.push(
@@ -635,11 +687,10 @@ export function formatPeriscopeForClaude(args: {
   if (prior != null) {
     const flips = findGammaSignFlips(latest.gamma, prior.gamma);
     if (flips.length > 0) {
-      const flipLines = flips.map((f) => {
-        const fromSide = f.from > 0 ? '+γ' : '−γ';
-        const toSide = f.to > 0 ? '+γ' : '−γ';
-        return `  ${f.strike}: ${fromSide} ${fmtSigned(f.from)} → ${toSide} ${fmtSigned(f.to)}`;
-      });
+      const flipLines = flips.map(
+        (f) =>
+          `  ${f.strike}: ${gammaWithSide(f.from)} → ${gammaWithSide(f.to)}`,
+      );
       lines.push('', labels.flips, ...flipLines);
     }
   }
@@ -658,7 +709,7 @@ export function formatPeriscopeForClaude(args: {
       const distUp = cone.coneUpper - spot;
       const distDown = spot - cone.coneLower;
       lines.push(
-        `  No breach yet. Distance to upper: ${distUp.toFixed(1)} pts. Distance to lower: ${distDown.toFixed(1)} pts.`,
+        `  No breach yet. Distance to upper: ${fixed1(distUp)} pts. Distance to lower: ${fixed1(distDown)} pts.`,
       );
     } else {
       for (const b of breaches) {
