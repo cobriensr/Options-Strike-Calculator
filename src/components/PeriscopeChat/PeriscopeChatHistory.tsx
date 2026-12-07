@@ -20,42 +20,68 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { z } from 'zod';
 import { SectionBox } from '../ui/SectionBox';
 import PeriscopeChatDetail from './PeriscopeChatDetail.js';
 import { fmtRelative, fmtTradingDate } from './format-utils.js';
 import { theme } from '../../themes';
+import {
+  INVALID_SHAPE_ERROR,
+  summarizeZodIssues,
+} from '../../lib/response-guard.js';
+import { captureUnlessAuth } from '../../lib/sentry-helpers.js';
 import { tint } from '../../utils/ui-utils.js';
 
 // ============================================================
-// Types
+// Response schemas and types
 // ============================================================
 
-type PeriscopeRowMode = 'pre_trade' | 'intraday' | 'debrief';
+/**
+ * The body of GET /api/periscope-chat-list?dates=true. Every field is one the
+ * panel reads (the dropdown label and its per-mode counts; the server's
+ * back-compat `reads` total is not read), so a body that misses one is
+ * rejected whole rather than rendered. `looseObject` lets the server add
+ * fields.
+ */
+const datesResponseSchema = z.object({
+  dates: z.array(
+    z.looseObject({
+      date: z.string(), // YYYY-MM-DD
+      total: z.number(),
+      pre_trades: z.number().optional(),
+      intradays: z.number().optional(),
+      debriefs: z.number(),
+    }),
+  ),
+});
 
-interface PeriscopeChatSummary {
-  id: number;
-  trading_date: string;
-  captured_at: string;
-  mode: PeriscopeRowMode;
-  parent_id: number | null;
-  spot: number | null;
-  long_trigger: number | null;
-  short_trigger: number | null;
-  regime_tag: string | null;
-  calibration_quality: number | null;
-  prose_excerpt: string;
-  duration_ms: number | null;
-}
+/**
+ * The body of GET /api/periscope-chat-list?date=… (`PeriscopeChatSummary` in
+ * api/periscope-chat-list.ts). Each row field is one the row card reads; the
+ * server sends every key, with null for an absent value.
+ */
+const rowsResponseSchema = z.object({
+  items: z.array(
+    z.looseObject({
+      id: z.number(),
+      trading_date: z.string(),
+      captured_at: z.string(),
+      mode: z.enum(['pre_trade', 'intraday', 'debrief']),
+      parent_id: z.number().nullable(),
+      spot: z.number().nullable(),
+      long_trigger: z.number().nullable(),
+      short_trigger: z.number().nullable(),
+      regime_tag: z.string().nullable(),
+      calibration_quality: z.number().nullable(),
+      prose_excerpt: z.string(),
+      duration_ms: z.number().nullable(),
+    }),
+  ),
+});
 
-interface DateEntry {
-  date: string; // YYYY-MM-DD
-  total: number;
-  /** Aggregate of pre_trades + intradays. Server-computed for back-compat. */
-  reads: number;
-  pre_trades?: number;
-  intradays?: number;
-  debriefs: number;
-}
+type DateEntry = z.infer<typeof datesResponseSchema>['dates'][number];
+type PeriscopeChatSummary = z.infer<typeof rowsResponseSchema>['items'][number];
+type PeriscopeRowMode = PeriscopeChatSummary['mode'];
 
 type ModeFilter = 'all' | 'pre_trade' | 'intraday' | 'debrief';
 
@@ -202,9 +228,28 @@ export default function PeriscopeChatHistory() {
           if (!ac.signal.aborted) setDatesError('Failed to load dates');
           return;
         }
-        const data = (await res.json()) as { dates: DateEntry[] };
+        const body: unknown = await res.json();
         if (ac.signal.aborted) return;
-        setDates(data.dates);
+        const parsed = datesResponseSchema.safeParse(body);
+        if (!parsed.success) {
+          // Reject the whole body: a malformed row would throw at render.
+          // The dates already on screen stay.
+          captureUnlessAuth(
+            new Error(
+              'periscope-chat-list dates response failed schema validation',
+            ),
+            {
+              contexts: {
+                periscopeChatHistory: summarizeZodIssues(parsed.error.issues),
+              },
+            },
+          );
+          setDatesError(INVALID_SHAPE_ERROR);
+          return;
+        }
+        setDates(parsed.data.dates);
+        // A good list ends the failure an earlier fetch of it left.
+        setDatesError(null);
         // Date is left unselected by default — the dropdown shows
         // "Select a date..." and the user picks. Mirrors the analysis-
         // history pattern so both panels behave the same.
@@ -241,9 +286,29 @@ export default function PeriscopeChatHistory() {
           };
           throw new Error(body.error ?? `HTTP ${res.status}`);
         }
-        const data = (await res.json()) as { items: PeriscopeChatSummary[] };
+        const body: unknown = await res.json();
         if (ac.signal.aborted) return;
-        setLoaded({ date: selectedDate, items: data.items });
+        const parsed = rowsResponseSchema.safeParse(body);
+        if (!parsed.success) {
+          // Reject the whole body, as a failed fetch: a malformed row would
+          // throw at render. The catch below shows the alert and keeps only
+          // rows that are still this date's.
+          captureUnlessAuth(
+            new Error(
+              'periscope-chat-list rows response failed schema validation',
+            ),
+            {
+              contexts: {
+                periscopeChatHistory: {
+                  date: selectedDate,
+                  ...summarizeZodIssues(parsed.error.issues),
+                },
+              },
+            },
+          );
+          throw new Error(INVALID_SHAPE_ERROR);
+        }
+        setLoaded({ date: selectedDate, items: parsed.data.items });
       } catch (err) {
         // A request this effect has already replaced says nothing about
         // what is on screen now, whatever error it ended with.

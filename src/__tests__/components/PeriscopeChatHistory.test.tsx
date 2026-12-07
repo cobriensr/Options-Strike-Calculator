@@ -16,9 +16,12 @@ vi.mock('../../components/ui/SectionBox', () => ({
   ),
 }));
 
+vi.mock('../../lib/sentry-helpers', () => ({ captureUnlessAuth: vi.fn() }));
+
 import PeriscopeChatHistory from '../../components/PeriscopeChat/PeriscopeChatHistory';
 import PeriscopeChatDetail from '../../components/PeriscopeChat/PeriscopeChatDetail';
 import PeriscopeChatAnnotations from '../../components/PeriscopeChat/PeriscopeChatAnnotations';
+import { captureUnlessAuth } from '../../lib/sentry-helpers';
 
 // ============================================================
 // Fixtures + helpers
@@ -1698,5 +1701,242 @@ describe('<PeriscopeChatHistory /> fetch failures and superseded requests', () =
 
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+  });
+});
+
+// ============================================================
+// PeriscopeChatHistory: a 2xx body that is not the documented shape
+// ============================================================
+
+describe('<PeriscopeChatHistory /> malformed 2xx bodies', () => {
+  /** The one report a rejected body sends: its message and its context. */
+  function reported(): {
+    message: string;
+    context: { issues: string[]; issueCount: number; date?: string };
+  } {
+    expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
+    const [error, options] = vi.mocked(captureUnlessAuth).mock.calls[0]!;
+    return {
+      message: (error as Error).message,
+      context: (
+        options as {
+          contexts: {
+            periscopeChatHistory: {
+              issues: string[];
+              issueCount: number;
+              date?: string;
+            };
+          };
+        }
+      ).contexts.periscopeChatHistory,
+    };
+  }
+
+  it.each([
+    { name: 'no dates key', body: {}, firstIssue: /^dates:/, count: 1 },
+    {
+      name: 'a dates value that is not an array',
+      body: { dates: 'nope' },
+      firstIssue: /^dates:/,
+      count: 1,
+    },
+    {
+      // The dropdown reads `total` for its counts.
+      name: 'a date missing its counts',
+      body: { dates: [{ date: '2026-04-30' }] },
+      firstIssue: /^dates\.0\./,
+      count: 2,
+    },
+    { name: 'a null body', body: null, firstIssue: /^\(root\):/, count: 1 },
+  ])(
+    'rejects an OK dates response with $name: alert, an empty picker, one report',
+    async ({ body, firstIssue, count }) => {
+      const held = holdFetch('abort-aware');
+      render(<PeriscopeChatHistory />);
+
+      await act(async () => {
+        held[0]!.resolve(jsonResponse(body));
+      });
+
+      expect(screen.getByRole('alert').textContent).toBe(
+        'invalid response shape',
+      );
+      expect(optionTexts()).toEqual(['Select a date...']);
+      const { message, context } = reported();
+      expect(message).toBe(
+        'periscope-chat-list dates response failed schema validation',
+      );
+      expect(context.issueCount).toBe(count);
+      expect(context.issues).toHaveLength(count);
+      expect(context.issues[0]).toMatch(firstIssue);
+    },
+  );
+
+  it('keeps the dates already shown when a refresh comes back malformed', async () => {
+    const { held } = await mountWithHeldFetch('abort-aware');
+    expect(optionTexts()).toHaveLength(3);
+
+    publishSubmitted();
+    await waitFor(() => expect(held).toHaveLength(2));
+    await act(async () => {
+      held[1]!.resolve(jsonResponse({}));
+    });
+
+    expect(screen.getByRole('alert').textContent).toBe(
+      'invalid response shape',
+    );
+    expect(optionTexts()).toHaveLength(3);
+    expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a failed', () => jsonResponse({ error: 'boom' }, 500)],
+    ['a malformed', () => jsonResponse({})],
+  ])(
+    'clears the dates alert when a refresh after %s dates response succeeds',
+    async (_label, firstResponse) => {
+      const held = holdFetch('abort-aware');
+      render(<PeriscopeChatHistory />);
+      await act(async () => {
+        held[0]!.resolve(firstResponse());
+      });
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+
+      publishSubmitted();
+      await act(async () => {
+        held[1]!.resolve(jsonResponse({ dates: [APR30] }));
+      });
+
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(
+        screen.getByRole('option', { name: APR30_OPTION }),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it('ignores a malformed dates response to a request the refresh event superseded, without a report', async () => {
+    const held = holdFetch('abort-ignoring');
+    render(<PeriscopeChatHistory />);
+    publishSubmitted();
+    expect(held[0]!.signal?.aborted).toBe(true);
+
+    await act(async () => {
+      held[1]!.resolve(jsonResponse({ dates: [APR30] }));
+      held[0]!.resolve(jsonResponse({}));
+    });
+    await settle();
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('option', { name: APR30_OPTION }),
+    ).toBeInTheDocument();
+    expect(captureUnlessAuth).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: 'no items key', body: {}, firstIssue: /^items:/, count: 1 },
+    {
+      name: 'an items value that is not an array',
+      body: { items: 'nope' },
+      firstIssue: /^items:/,
+      count: 1,
+    },
+    {
+      name: 'a row missing its fields',
+      body: { items: [{ id: 1 }] },
+      firstIssue: /^items\.0\./,
+      count: 11,
+    },
+    {
+      // The row picks its tint and badge from the mode.
+      name: 'a row with an unknown mode',
+      body: { items: [{ ...makeListItem(), mode: 'weird' }] },
+      firstIssue: /^items\.0\.mode:/,
+      count: 1,
+    },
+    { name: 'a null body', body: null, firstIssue: /^\(root\):/, count: 1 },
+  ])(
+    'rejects an OK rows response with $name: alert, no rows or count, one report',
+    async ({ body, firstIssue, count }) => {
+      const { held, user } = await mountWithHeldFetch('abort-aware');
+      await pickDate(user, '2026-04-30', APR30_OPTION);
+      await waitFor(() => expect(held).toHaveLength(2));
+
+      await act(async () => {
+        held[1]!.resolve(jsonResponse(body));
+      });
+
+      expect(screen.getByRole('alert').textContent).toBe(
+        'invalid response shape',
+      );
+      expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+      expect(screen.queryByText(/^\d+ rows?$/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/^No rows for/)).not.toBeInTheDocument();
+      expect(screen.queryByRole('listitem')).not.toBeInTheDocument();
+      const { message, context } = reported();
+      expect(message).toBe(
+        'periscope-chat-list rows response failed schema validation',
+      );
+      expect(context.date).toBe('2026-04-30');
+      expect(context.issueCount).toBe(count);
+      expect(context.issues).toHaveLength(count);
+      expect(context.issues[0]).toMatch(firstIssue);
+    },
+  );
+
+  it("keeps the same date's rows, under the alert, when a refresh of it comes back malformed", async () => {
+    const { held, user } = await mountWithHeldFetch('abort-aware');
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await waitFor(() => expect(held).toHaveLength(2));
+    await act(async () => {
+      held[1]!.resolve(
+        jsonResponse({
+          items: [
+            makeListItem({ id: 1, prose_excerpt: 'Row from the 30th.' }),
+            makeListItem({ id: 2, prose_excerpt: 'Another from the 30th.' }),
+          ],
+        }),
+      );
+    });
+    expect(await screen.findByText('2 rows')).toBeInTheDocument();
+
+    publishSubmitted();
+    await waitFor(() => expect(held).toHaveLength(4));
+    await act(async () => {
+      held[2]!.resolve(jsonResponse({ dates: [APR30, APR29] }));
+      held[3]!.resolve(jsonResponse({}));
+    });
+
+    expect(screen.getByRole('alert').textContent).toBe(
+      'invalid response shape',
+    );
+    expect(screen.getByText('Row from the 30th.')).toBeInTheDocument();
+    expect(screen.getByText('Another from the 30th.')).toBeInTheDocument();
+    expect(screen.getByText('2 rows')).toBeInTheDocument();
+    expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a malformed rows response to a date the picker has left, without a report', async () => {
+    const { held, user } = await mountWithHeldFetch('abort-ignoring');
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await user.selectOptions(screen.getByLabelText('Date'), '2026-04-29');
+    await waitFor(() => expect(held).toHaveLength(3));
+    await act(async () => {
+      held[2]!.resolve(
+        jsonResponse({
+          items: [makeListItem({ id: 2, prose_excerpt: 'Row from the 29th.' })],
+        }),
+      );
+    });
+    expect(await screen.findByText('Row from the 29th.')).toBeInTheDocument();
+
+    await act(async () => {
+      held[1]!.resolve(jsonResponse({}));
+    });
+    await settle();
+
+    expect(screen.getByText('Row from the 29th.')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(captureUnlessAuth).not.toHaveBeenCalled();
   });
 });
