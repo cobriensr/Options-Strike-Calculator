@@ -189,15 +189,14 @@ export function parseOrderHistory(
       const isReplacement = notes.includes('RE#');
 
       // Parse status detail (e.g. rejection reason)
-      let statusDetail = '';
       const statusBase = status;
       const rejPrefix = 'REJECTED:';
       const rejMatch = statusBase.toUpperCase().startsWith(rejPrefix)
         ? statusBase.slice(rejPrefix.length).trim()
         : null;
-      if (rejMatch != null) {
-        statusDetail = rejMatch;
-      }
+      // `??` keeps "" for a bare "REJECTED:": an empty reason is still a
+      // rejection, as the status check below says.
+      const statusDetail = rejMatch ?? '';
 
       currentOrder = {
         notes,
