@@ -34,10 +34,13 @@ import {
   formatDollar,
   formatExpiryFull,
   formatExpiryShort,
+  formatOtmPct,
   formatPct,
   formatVol,
   holdRemainingMin,
+  isPrintedOtm,
   otmFooterTooltip,
+  otmPanelTooltip,
   pctClass,
 } from '../AlertRow/alert-row-helpers.js';
 import { CohortCountdown } from '../ui/CohortCountdown.js';
@@ -249,12 +252,6 @@ const AVG_FILL_TOOLTIP = 'Volume-weighted avg fill across the session';
 const OPEN_INTEREST_TOOLTIP = 'Open interest at fire time';
 const TAPE_PREMIUM_TOOLTIP =
   'Total premium traded today = totalVol × avgFill × 100';
-
-/** Hover text of the %OTM figure in the expanded contract strip. */
-const otmPanelTooltip = (otmPct: number): string =>
-  otmPct >= 0
-    ? `${(otmPct * 100).toFixed(1)}% out of the money`
-    : `${(Math.abs(otmPct) * 100).toFixed(1)}% in the money`;
 
 export const LotteryRow = memo(function LotteryRow({
   fire,
@@ -1058,10 +1055,10 @@ export const LotteryRow = memo(function LotteryRow({
             %OTM{' '}
             <span
               className={`font-mono ${
-                otmPct >= 0 ? 'text-neutral-300' : 'text-amber-300'
+                isPrintedOtm(otmPct) ? 'text-neutral-300' : 'text-amber-300'
               }`}
             >
-              {(otmPct * 100).toFixed(1)}%
+              {formatOtmPct(otmPct)}
             </span>
             <SrHint>{otmFooterTooltip(otmPct)}</SrHint>
           </span>
@@ -1240,10 +1237,12 @@ export const LotteryRow = memo(function LotteryRow({
                     %OTM{' '}
                     <span
                       className={
-                        otmPct >= 0 ? 'text-neutral-200' : 'text-amber-300'
+                        isPrintedOtm(otmPct)
+                          ? 'text-neutral-200'
+                          : 'text-amber-300'
                       }
                     >
-                      {(otmPct * 100).toFixed(1)}%
+                      {formatOtmPct(otmPct)}
                     </span>
                     <SrHint>{otmPanelTooltip(otmPct)}</SrHint>
                   </span>

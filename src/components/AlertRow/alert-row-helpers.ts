@@ -112,11 +112,36 @@ export const pctClass = (n: number | null): string => {
   return 'text-red-300';
 };
 
+/**
+ * The one-decimal %OTM figure a row prints, as a number. It goes through
+ * `printedPct`, so a strike -0.03% in the money is 0 (not -0): the figure, its
+ * color and the hover words below all read this value and never the raw
+ * fraction, so they cannot disagree.
+ */
+const printedOtmPct = (otmPct: number): number => printedPct(otmPct * 100);
+
+/** Signed one-decimal %OTM text ("2.5%", "-2.5%"); a rounded zero is "0.0%". */
+export const formatOtmPct = (otmPct: number): string =>
+  `${printedOtmPct(otmPct).toFixed(1)}%`;
+
+/**
+ * Whether the printed %OTM figure is out of the money (zero counts, as the
+ * moneyness filter's inclusive ATM boundary does). The rows color the figure
+ * from this, so a figure that prints "0.0%" is neutral, never amber.
+ */
+export const isPrintedOtm = (otmPct: number): boolean =>
+  printedOtmPct(otmPct) >= 0;
+
+/** "2.5% out of the money" / "2.5% in the money", from the printed figure. */
+const otmWords = (otmPct: number): string =>
+  `${Math.abs(printedOtmPct(otmPct)).toFixed(1)}% ${isPrintedOtm(otmPct) ? 'out of' : 'in'} the money`;
+
 /** Hover text of the always-visible footer's %OTM figure. */
 export const otmFooterTooltip = (otmPct: number): string =>
-  otmPct >= 0
-    ? `Strike was ${(otmPct * 100).toFixed(1)}% out of the money at fire time.`
-    : `Strike was ${(Math.abs(otmPct) * 100).toFixed(1)}% in the money at fire time.`;
+  `Strike was ${otmWords(otmPct)} at fire time.`;
+
+/** Hover text of the %OTM figure in the expanded contract strip. */
+export const otmPanelTooltip = (otmPct: number): string => otmWords(otmPct);
 
 /**
  * Flow Match / Flow Mismatch badge — does the ticker's current

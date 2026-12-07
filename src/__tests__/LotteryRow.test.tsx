@@ -3053,6 +3053,37 @@ describe('LotteryRow: moneyness in the footer and the expanded strip', () => {
       'text-amber-300',
     );
   });
+
+  it('reads a strike 0.03% in the money as a flat 0.0%, never "-0.0%" in amber', () => {
+    // Call 200 vs spot 200.06: raw otmPct is -0.0003, which prints "0.0".
+    mockTapeSeries(PRICED_TAPE);
+    renderFire(
+      makeFire({
+        entry: {
+          ...makeFire().entry,
+          spotAtTrigger: 200.06,
+          spotAtFirst: 200.06,
+        },
+      }),
+    );
+    expandRow();
+    const footer = screen.getByTestId(
+      'lottery-row-otm-pct-AAPL260508C00200000',
+    );
+    expect(footer).toHaveAttribute(
+      'title',
+      'Strike was 0.0% out of the money at fire time.',
+    );
+    expect(footer).toHaveTextContent('%OTM 0.0%');
+    expect(within(footer).getByText('0.0%').className).toContain(
+      'text-neutral-300',
+    );
+    const strip = screen.getByTitle('0.0% out of the money');
+    expect(strip).toHaveTextContent('%OTM 0.0%');
+    expect(within(strip).getByText('0.0%').className).toContain(
+      'text-neutral-200',
+    );
+  });
 });
 
 describe('LotteryRow: contract tape strip', () => {

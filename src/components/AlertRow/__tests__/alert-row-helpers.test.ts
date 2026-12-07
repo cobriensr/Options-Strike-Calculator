@@ -9,10 +9,13 @@ import {
   formatDollar,
   formatExpiryFull,
   formatExpiryShort,
+  formatOtmPct,
   formatPct,
   formatVol,
   holdRemainingMin,
+  isPrintedOtm,
   otmFooterTooltip,
+  otmPanelTooltip,
   pctClass,
 } from '../alert-row-helpers.js';
 
@@ -179,13 +182,54 @@ describe('dteChipClass', () => {
   });
 });
 
+// The %OTM figure prints one decimal, and the word and the color follow the
+// printed figure, not the raw fraction: a strike -0.03% in the money prints
+// "0.0%", so it is neither in nor out of the money by that figure.
 describe('otmFooterTooltip', () => {
   it.each([
     [0.025, 'Strike was 2.5% out of the money at fire time.'],
     [0, 'Strike was 0.0% out of the money at fire time.'],
     [-0.025, 'Strike was 2.5% in the money at fire time.'],
+    // Rounds to 0.0: out of the money, as the pinned zero row, never a
+    // "0.0% in the money".
+    [-0.0003, 'Strike was 0.0% out of the money at fire time.'],
+    [0.0003, 'Strike was 0.0% out of the money at fire time.'],
+    // Rounds to 0.1 on either side of the line.
+    [-0.0006, 'Strike was 0.1% in the money at fire time.'],
+    [0.0006, 'Strike was 0.1% out of the money at fire time.'],
   ])('words an otm fraction of %s', (otmPct, expected) => {
     expect(otmFooterTooltip(otmPct)).toBe(expected);
+  });
+});
+
+describe('otmPanelTooltip', () => {
+  it.each([
+    [0.025, '2.5% out of the money'],
+    [0, '0.0% out of the money'],
+    [-0.025, '2.5% in the money'],
+    [-0.0003, '0.0% out of the money'],
+    [0.0003, '0.0% out of the money'],
+    [-0.0006, '0.1% in the money'],
+    [0.0006, '0.1% out of the money'],
+  ])('words an otm fraction of %s', (otmPct, expected) => {
+    expect(otmPanelTooltip(otmPct)).toBe(expected);
+  });
+});
+
+describe('formatOtmPct and isPrintedOtm', () => {
+  it.each([
+    // [otmPct, printed figure, out of the money by that figure]
+    [0.025, '2.5%', true],
+    [0, '0.0%', true],
+    [-0.025, '-2.5%', false],
+    // A rounded -0 prints "0.0%" with no minus and counts as out of the money.
+    [-0.0003, '0.0%', true],
+    [0.0003, '0.0%', true],
+    [-0.0006, '-0.1%', false],
+    [0.0006, '0.1%', true],
+  ])('reads an otm fraction of %s as %s', (otmPct, text, otm) => {
+    expect(formatOtmPct(otmPct)).toBe(text);
+    expect(isPrintedOtm(otmPct)).toBe(otm);
   });
 });
 
