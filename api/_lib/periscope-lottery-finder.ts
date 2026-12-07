@@ -277,15 +277,11 @@ async function applyCallFilter(
   if (strikeDist < t.STRIKE_DIST_MIN_PTS) return null;
 
   const gex = await fetchGexTarget(strike, fireTime);
-  const gexDollars = gex ? toNum(gex.gex_dollars) : null;
-  if (
-    gexDollars === null ||
-    Number.isNaN(gexDollars) ||
-    gexDollars >= t.GEX_DOLLARS_MAX
-  )
-    return null;
+  if (!gex) return null;
+  const gexDollars = toNum(gex.gex_dollars);
+  if (Number.isNaN(gexDollars) || gexDollars >= t.GEX_DOLLARS_MAX) return null;
 
-  const callRatio = gex ? toNum(gex.call_ratio) : null;
+  const callRatio = toNum(gex.call_ratio);
   const qqqBalance = await fetchQqqNetPremBalance30m(fireTime);
   const tradeStrike = strike + t.TRADE_OFFSET_PTS;
   const entryPx = await fetchEntryPx(expiry, tradeStrike, 'C', fireTime);
@@ -565,7 +561,7 @@ export async function detectPutLotteryAllForDate(
   return fires;
 }
 
-/** Today as YYYY-MM-DD (UTC date — periscope rows key off this). */
+/** Today as YYYY-MM-DD in America/Chicago (periscope rows key off this). */
 export function todayExpiry(): string {
   return isoDate(new Date());
 }

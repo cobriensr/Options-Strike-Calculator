@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockSql = vi.fn();
 vi.mock('../_lib/db.js', () => ({
@@ -17,6 +17,7 @@ import {
   fetchGexTarget,
   fetchLatestVix,
   fetchQqqNetPremBalance30m,
+  todayExpiry,
 } from '../_lib/periscope-lottery-finder.js';
 import { PERISCOPE_LOTTERY_THRESHOLDS } from '../_lib/periscope-lottery-types.js';
 
@@ -103,6 +104,33 @@ describe('fetchQqqNetPremBalance30m', () => {
     mockSql.mockResolvedValueOnce([{ sum_call: '0', sum_put: '0' }]);
     const result = await fetchQqqNetPremBalance30m(new Date());
     expect(result).toBeNull();
+  });
+
+  it('returns null when the query returns no row at all', async () => {
+    // An aggregate with no GROUP BY always returns a row, so this is the
+    // defensive path for a driver that hands back an empty result.
+    mockSql.mockResolvedValueOnce([]);
+    const result = await fetchQqqNetPremBalance30m(new Date());
+    expect(result).toBeNull();
+  });
+});
+
+describe('todayExpiry', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('is the America/Chicago date, not the UTC date', () => {
+    // 04:30 UTC on Dec 5 is 22:30 CST on Dec 4.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-05T04:30:00Z'));
+    expect(todayExpiry()).toBe('2026-12-04');
+  });
+
+  it('is the same day once Chicago has passed midnight', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-05T18:00:00Z'));
+    expect(todayExpiry()).toBe('2026-12-05');
   });
 });
 
@@ -226,6 +254,37 @@ describe('detectCallLottery — v3 strict filter cascade', () => {
     const fires = await detectCallLottery('2026-05-18');
     expect(fires).toHaveLength(0);
   });
+
+  it('rejects when the strike has no GEX row, before any later query runs', async () => {
+    mockSql.mockResolvedValueOnce([WONCE_CANDIDATE]);
+    mockSql.mockResolvedValueOnce([]); // fetchGexTarget → no row
+
+    const fires = await detectCallLottery('2026-05-18');
+
+    expect(fires).toEqual([]);
+    // Candidates and GEX only: the QQQ flow, entry price and VIX never run.
+    expect(mockSql).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a Date captured_at as the fire time (Neon returns TIMESTAMPTZ as a Date)', async () => {
+    const capturedAt = new Date('2026-05-18T18:43:12Z');
+    mockSql.mockResolvedValueOnce([
+      { ...WONCE_CANDIDATE, captured_at: capturedAt },
+    ]);
+    mockSql.mockResolvedValueOnce([
+      { gex_dollars: '-974008661', call_ratio: '-3.58' },
+    ]);
+    mockSql.mockResolvedValueOnce([{ sum_call: '800000', sum_put: '200000' }]);
+    mockSql.mockResolvedValueOnce([{ price: '0.10' }]);
+    mockSql.mockResolvedValueOnce([{ vix: '18.31' }]);
+
+    const fires = await detectCallLottery('2026-05-18');
+
+    expect(fires).toHaveLength(1);
+    // The value, not the identity: a copy of the Date is just as good.
+    expect(fires[0]!.fireTime.getTime()).toBe(capturedAt.getTime());
+    expect(fires[0]!.callRatio).toBeCloseTo(-3.58, 2);
+  });
 });
 
 describe('detectPutLottery — v3 strict filter cascade', () => {
@@ -287,6 +346,17 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
     ]);
     const fires = await detectPutLottery('2026-04-23');
     expect(fires).toHaveLength(0);
+  });
+
+  it('rejects when the strike has no GEX row, before the entry price is fetched', async () => {
+    mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
+    mockSql.mockResolvedValueOnce([]); // fetchGexTarget → no row
+
+    const fires = await detectPutLottery('2026-04-23');
+
+    expect(fires).toEqual([]);
+    // Candidates and GEX only: fetchEntryPx and fetchLatestVix never run.
+    expect(mockSql).toHaveBeenCalledTimes(2);
   });
 
   it('rejects when strike >= spot (above-spot for puts)', async () => {
