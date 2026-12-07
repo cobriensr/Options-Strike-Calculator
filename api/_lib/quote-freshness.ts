@@ -13,7 +13,7 @@
  */
 
 import {
-  getMarketCloseHourET,
+  getEarlyCloseHourET,
   isTradingDay,
 } from '../../src/data/marketHours.js';
 import { parseEntryTimeMinutes } from '../../src/utils/entry-time.js';
@@ -112,8 +112,8 @@ export function isoOrNull(ms: number | null | undefined): string | null {
  */
 export function isInSession(date: string, slotMs: number): boolean {
   if (!isTradingDay(date)) return false;
-  // A trading day has a close hour (a holiday, the only null, is not one).
-  const closeHour = getMarketCloseHourET(date) ?? 16;
+  // 13:00 ET on a half day, else the regular 16:00 close.
+  const closeHour = getEarlyCloseHourET(date) ?? 16;
   const openIso = getETMarketOpenUtcIso(date);
   const closeIso = etWallClockToUtcIso(date, closeHour * 60);
   if (openIso == null || closeIso == null) return false;

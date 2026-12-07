@@ -9,7 +9,7 @@
  * 2026-03-10 is CDT (UTC-5, ET UTC-4).
  */
 
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
   MAX_QUOTE_AHEAD_MS,
   MAX_QUOTE_BEHIND_MS,
@@ -264,6 +264,24 @@ describe('isInSession: from the open + 10 min up to the close', () => {
     ['a date not on the calendar', '2026-02-30', '2026-03-02T16:35:00Z', false],
   ])('%s', (_label, date, slotIso, expected) => {
     expect(isInSession(date, utc(slotIso))).toBe(expected);
+  });
+
+  describe('when the time-zone lookup gives no offset', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('is out of session rather than guessing an open and a close', () => {
+      // A mid-session slot on a trading day: in session, until the platform
+      // stops naming a zone offset (an ICU build that cannot say "GMT-5").
+      expect(isInSession(CST_DATE, CST_SLOT)).toBe(true);
+
+      vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts').mockReturnValue([
+        { type: 'hour', value: '10' },
+      ]);
+
+      expect(isInSession(CST_DATE, CST_SLOT)).toBe(false);
+    });
   });
 });
 
