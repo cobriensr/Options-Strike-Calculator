@@ -37,6 +37,8 @@ export async function withDeadline<T>(
       }),
     ]);
   } finally {
-    if (timeoutHandle != null) clearTimeout(timeoutHandle);
+    // The executor above has run by now (the race array is built before it
+    // settles), and clearTimeout(undefined) is a no-op anyway.
+    clearTimeout(timeoutHandle);
   }
 }
