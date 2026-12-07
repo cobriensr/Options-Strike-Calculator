@@ -6,7 +6,8 @@
  */
 
 import { getDb, withDbRetry } from './db.js';
-import { neonDateStr } from './db-date.js';
+import { neonDateStr, neonIso } from './db-date.js';
+import { formatSignedDollar } from './format-helpers.js';
 import type { InternalSymbol } from '../../src/types/market-internals.js';
 
 // ============================================================
@@ -31,7 +32,7 @@ export async function getFlowData(
     timestamp: string;
     ncp: number;
     npp: number;
-    netVolume: number;
+    netVolume: number | null;
     otmNcp: number | null;
     otmNpp: number | null;
   }>
@@ -60,10 +61,10 @@ export async function getFlowData(
       );
 
   return rows.map((r) => ({
-    timestamp: r.timestamp as string,
+    timestamp: neonIso(r.timestamp as string | Date),
     ncp: Number(r.ncp),
     npp: Number(r.npp),
-    netVolume: r.net_volume as number,
+    netVolume: r.net_volume == null ? null : Number(r.net_volume),
     otmNcp: r.otm_ncp == null ? null : Number(r.otm_ncp),
     otmNpp: r.otm_npp == null ? null : Number(r.otm_npp),
   }));
@@ -82,7 +83,7 @@ export function formatFlowDataForClaude(
     timestamp: string;
     ncp: number;
     npp: number;
-    netVolume: number;
+    netVolume: number | null;
   }>,
   label: string,
 ): string | null {
@@ -98,8 +99,8 @@ export function formatFlowDataForClaude(
       minute: '2-digit',
       hour12: true,
     });
-    const ncpStr = formatPremium(row.ncp);
-    const nppStr = formatPremium(row.npp);
+    const ncpStr = formatSignedDollar(row.ncp);
+    const nppStr = formatSignedDollar(row.npp);
     const volStr =
       row.netVolume != null
         ? `${row.netVolume >= 0 ? '+' : ''}${row.netVolume.toLocaleString()}`
@@ -119,13 +120,8 @@ export function formatFlowDataForClaude(
         60000,
     );
 
-    const ncpDir =
-      ncpChange > 0 ? 'rising' : ncpChange < 0 ? 'falling' : 'flat';
-    const nppDir =
-      nppChange > 0 ? 'rising' : nppChange < 0 ? 'falling' : 'flat';
-
     lines.push(
-      `  Direction (${minutes} min): NCP ${ncpDir} (${formatPremium(ncpChange)}), NPP ${nppDir} (${formatPremium(nppChange)})`,
+      `  Direction (${minutes} min): NCP ${premiumDirection(ncpChange)} (${formatSignedDollar(ncpChange)}), NPP ${premiumDirection(nppChange)} (${formatSignedDollar(nppChange)})`,
     );
 
     // Divergence pattern
@@ -145,16 +141,13 @@ export function formatFlowDataForClaude(
 }
 
 /**
- * Format a premium value for display (e.g., -140000000 -> "-$140M")
+ * The direction word for a premium change, judged on the whole-dollar figure
+ * printed beside it (repo-wide call 6): a change that rounds to $0 is "flat",
+ * never "falling (+$0)".
  */
-function formatPremium(value: number): string {
-  const abs = Math.abs(value);
-  const sign = value >= 0 ? '+' : '-';
-  if (abs >= 1_000_000_000)
-    return `${sign}$${(abs / 1_000_000_000).toFixed(1)}B`;
-  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(0)}K`;
-  return `${sign}$${abs.toFixed(0)}`;
+function premiumDirection(change: number): string {
+  const rounded = Number(change.toFixed(0));
+  return rounded > 0 ? 'rising' : rounded < 0 ? 'falling' : 'flat';
 }
 
 // ── Greek Exposure (MM gamma/charm/delta/vanna by expiry) ───
@@ -346,10 +339,11 @@ export function formatGreekExposureForClaude(
       aggregate.netCharm !== 0 &&
       zeroDte.netCharm != null
     ) {
-      const charmPct = ((zeroDte.netCharm / aggregate.netCharm) * 100).toFixed(
-        1,
+      // Round first: -0.04 is printed "0.0", never "-0.0" (repo-wide call 6).
+      const charmPct = Number(
+        ((zeroDte.netCharm / aggregate.netCharm) * 100).toFixed(1),
       );
-      lines.push(`    0DTE Charm as % of total: ${charmPct}%`);
+      lines.push(`    0DTE Charm as % of total: ${charmPct.toFixed(1)}%`);
     }
   }
 
@@ -376,16 +370,21 @@ function formatGreekValueOrNa(value: number | null): string {
 }
 
 /**
- * Format a Greek exposure value for display (e.g., -12337386 -> "-12.3M")
+ * Format a Greek exposure value for display (e.g., -12337386 -> "-12.3M").
+ *
+ * Rounds first, then picks the unit and the sign from the rounded figure:
+ * 999,960 prints "+1.0M" (not "+1000.0K") and -0.4 prints "+0" (not "-0").
  */
 function formatGreekValue(value: number): string {
   const abs = Math.abs(value);
-  const sign = value >= 0 ? '+' : '-';
-  if (abs >= 1_000_000_000)
-    return `${sign}${(abs / 1_000_000_000).toFixed(1)}B`;
-  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
-  return `${sign}${abs.toFixed(0)}`;
+  const whole = Number(abs.toFixed(0));
+  const thousands = Number((abs / 1_000).toFixed(1));
+  const millions = Number((abs / 1_000_000).toFixed(1));
+  const sign = value < 0 && whole > 0 ? '-' : '+';
+  if (millions >= 1_000) return `${sign}${(abs / 1_000_000_000).toFixed(1)}B`;
+  if (thousands >= 1_000) return `${sign}${millions.toFixed(1)}M`;
+  if (whole >= 1_000) return `${sign}${thousands.toFixed(1)}K`;
+  return `${sign}${whole}`;
 }
 
 // ── Market Internals (NYSE breadth indicators) ───────────────
@@ -417,7 +416,7 @@ export async function getMarketInternalsToday(date: string): Promise<
   );
 
   return rows.map((r) => ({
-    ts: r.ts as string,
+    ts: neonIso(r.ts as string | Date),
     symbol: r.symbol as InternalSymbol,
     open: Number(r.open),
     high: Number(r.high),
@@ -481,7 +480,7 @@ export async function getSpotExposures(
       );
 
   return rows.map((r) => ({
-    timestamp: r.timestamp as string,
+    timestamp: neonIso(r.timestamp as string | Date),
     price: Number(r.price),
     gammaOi: Number(r.gamma_oi),
     gammaVol: Number(r.gamma_vol),
@@ -606,18 +605,22 @@ export function formatSpotExposuresForClaude(
         60000,
     );
 
+    // The word and the sign follow the rounded figure printed beside them
+    // (repo-wide call 6): a move that rounds to zero is "stable" / "+0".
+    const oiChangeRounded = Number(oiChange.toFixed(0));
     const gammaDir2 =
-      oiChange > 0
+      oiChangeRounded > 0
         ? 'improving (toward positive)'
-        : oiChange < 0
+        : oiChangeRounded < 0
           ? 'deteriorating (toward negative)'
           : 'stable';
+    const priceMove = Number((latest.price - first.price).toFixed(0));
 
     lines.push(
       '',
       `  Intraday Trend (${minutes} min):`,
       `    OI Gamma: ${gammaDir2} (${fmtGex(oiChange)} change)`,
-      `    Price: ${first.price} → ${latest.price} (${latest.price >= first.price ? '+' : ''}${(latest.price - first.price).toFixed(0)} pts)`,
+      `    Price: ${first.price} → ${latest.price} (${priceMove >= 0 ? '+' : ''}${priceMove.toFixed(0)} pts)`,
     );
   }
 
@@ -644,12 +647,17 @@ export function formatSpotExposuresForClaude(
 /**
  * Format a GEX value in screenshot scale for display.
  * Values are already divided by 1M, so they're in the range of +/-1K to +/-300K.
+ *
+ * Rounds first, then picks the unit and the sign from the rounded figure:
+ * 999,960 prints "+1000K" (not "+1000.0K") and -0.4 prints "0" (not "-0").
  */
 function fmtGex(value: number): string {
   const abs = Math.abs(value);
-  const sign = value >= 0 ? '+' : '-';
-  if (abs >= 1_000_000) return `${sign}${(abs / 1_000).toFixed(0)}K`;
-  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
-  if (abs === 0) return '0';
-  return `${sign}${abs.toFixed(0)}`;
+  const whole = Number(abs.toFixed(0));
+  const thousands = Number((abs / 1_000).toFixed(1));
+  if (whole === 0) return '0';
+  const sign = value < 0 ? '-' : '+';
+  if (thousands >= 1_000) return `${sign}${(abs / 1_000).toFixed(0)}K`;
+  if (whole >= 1_000) return `${sign}${thousands.toFixed(1)}K`;
+  return `${sign}${whole}`;
 }

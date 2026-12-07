@@ -16,6 +16,8 @@ import type {
 import { withDbRetry } from './db.js';
 import { getFlowData } from './db-flow.js';
 import { getSpotExposures, formatSpotExposuresForClaude } from './db-flow.js';
+import { neonIso } from './db-date.js';
+import { formatSignedDollar } from './format-helpers.js';
 import {
   getStrikeExposures,
   formatStrikeExposuresForClaude,
@@ -110,7 +112,7 @@ export async function getSpxCandles(
   }
 
   return rows.map((r) => ({
-    timestamp: r.timestamp as string,
+    timestamp: neonIso(r.timestamp as string | Date),
     open: Number(r.open),
     high: Number(r.high),
     low: Number(r.low),
@@ -146,7 +148,13 @@ interface GetSpxCandlesInput {
 
 /**
  * Clamp a caller-supplied timestamp to the analysis asOf ceiling.
- * Returns asOf when the supplied value is absent or exceeds asOf.
+ * Returns asOf when the supplied value is absent, does not parse, or is a
+ * later instant than asOf; otherwise the supplied value. With no ceiling the
+ * supplied value is returned as it is.
+ *
+ * The two are compared as instants, not as text: the model may write any ISO
+ * 8601 form, and "2026-12-04T10:30:00-06:00" (16:30Z) sorts below
+ * "2026-12-04T15:00:00.000Z" as text although it is the later moment.
  */
 function clampToAsOf(
   supplied: string | undefined,
@@ -154,7 +162,10 @@ function clampToAsOf(
 ): string | undefined {
   if (!supplied) return asOf;
   if (!asOf) return supplied;
-  return supplied > asOf ? asOf : supplied;
+  const suppliedMs = Date.parse(supplied);
+  return Number.isNaN(suppliedMs) || suppliedMs > Date.parse(asOf)
+    ? asOf
+    : supplied;
 }
 
 // ── Flow data formatter ───────────────────────────────────────
@@ -163,7 +174,7 @@ interface FlowRow {
   timestamp: string;
   ncp: number;
   npp: number;
-  netVolume: number;
+  netVolume: number | null;
   otmNcp: number | null;
   otmNpp: number | null;
 }
@@ -183,8 +194,8 @@ function formatFlowForClaude(rows: FlowRow[]): string {
       minute: '2-digit',
       hour12: true,
     });
-    const ncpFmt = fmtPremium(r.ncp);
-    const nppFmt = fmtPremium(r.npp);
+    const ncpFmt = formatSignedDollar(r.ncp);
+    const nppFmt = formatSignedDollar(r.npp);
     const vol =
       r.netVolume != null
         ? `${r.netVolume >= 0 ? '+' : ''}${r.netVolume.toLocaleString()}`
@@ -193,16 +204,6 @@ function formatFlowForClaude(rows: FlowRow[]): string {
   }
 
   return lines.join('\n');
-}
-
-function fmtPremium(value: number): string {
-  const abs = Math.abs(value);
-  const sign = value >= 0 ? '+' : '-';
-  if (abs >= 1_000_000_000)
-    return `${sign}$${(abs / 1_000_000_000).toFixed(1)}B`;
-  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(0)}K`;
-  return `${sign}$${abs.toFixed(0)}`;
 }
 
 // ── Main dispatcher ────────────────────────────────────────────
@@ -231,13 +232,29 @@ export async function executeDbTool(
         const source = inp.source ?? 'unusual_whales';
         const effectiveBefore = clampToAsOf(inp.before, asOf);
 
+        // `after` is compared as an instant (see clampToAsOf). One that does
+        // not parse is refused, not dropped: ignoring it would answer with
+        // rows from before the time the model asked for. So is one that is
+        // not a string: Date.parse(123) reads it as the year 123 and would
+        // keep every row. An empty `after` means no filter.
+        const afterMs =
+          typeof inp.after === 'string' ? Date.parse(inp.after) : Number.NaN;
+        if (inp.after && Number.isNaN(afterMs)) {
+          return {
+            type: 'tool_result',
+            tool_use_id,
+            content: `Tool ${name} failed: after must be an ISO 8601 timestamp, got ${JSON.stringify(inp.after)}`,
+            is_error: true,
+          };
+        }
+
         // getFlowData accepts (date, source, asOf?) — asOf acts as upper bound
         // We use effectiveBefore for the upper bound and filter after in-memory
         const rows = await getFlowData(analysisDate, source, effectiveBefore);
 
         // Apply after filter in-memory (getFlowData does not have an after param)
         const filtered = inp.after
-          ? rows.filter((r) => r.timestamp >= inp.after!)
+          ? rows.filter((r) => Date.parse(r.timestamp) >= afterMs)
           : rows;
 
         const limited = filtered.slice(0, FLOW_LIMIT);

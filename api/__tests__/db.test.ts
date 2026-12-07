@@ -1,6 +1,14 @@
 // @vitest-environment node
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  expectTypeOf,
+  vi,
+  beforeEach,
+  afterEach,
+} from 'vitest';
 
 // Mock @neondatabase/serverless before importing db module
 const mockSql = vi.fn() as ReturnType<typeof vi.fn> & {
@@ -34,6 +42,7 @@ import {
   formatGreekExposureForClaude,
   getSpotExposures,
   formatSpotExposuresForClaude,
+  getMarketInternalsToday,
   getVixOhlcFromSnapshots,
   saveDarkPoolSnapshot,
   withDbRetry,
@@ -41,6 +50,8 @@ import {
   TransientDbError,
 } from '../_lib/db.js';
 import type { GreekExposureRow, SpotExposureRow } from '../_lib/db.js';
+import { executeDbTool } from '../_lib/db-claude-tools.js';
+import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/messages/messages.js';
 import { neon } from '@neondatabase/serverless';
 
 // ── Helper factories (outer scope for SonarLint S7721) ──────
@@ -1582,6 +1593,124 @@ describe('db.ts', () => {
       const result = await getFlowData('2026-03-24', 'market_tide');
       expect(result).toEqual([]);
     });
+
+    it('maps a NULL net_volume to null and types the field number | null (G01-S2)', async () => {
+      // flow_data.net_volume is a nullable INTEGER; the writers store null.
+      mockSql.mockResolvedValueOnce([
+        {
+          timestamp: '2026-03-24T14:00:00Z',
+          ncp: '150000000',
+          npp: '-120000000',
+          net_volume: null,
+          otm_ncp: null,
+          otm_npp: null,
+        },
+      ]);
+
+      const result = await getFlowData('2026-03-24', 'market_tide');
+
+      expectTypeOf(result[0]!.netVolume).toEqualTypeOf<number | null>();
+      expect(result[0]!.netVolume).toBeNull();
+    });
+
+    it('bounds the read at asOf and passes it as the third parameter', async () => {
+      mockSql.mockResolvedValueOnce([
+        {
+          timestamp: '2026-03-24T14:00:00Z',
+          ncp: '150000000',
+          npp: '-120000000',
+          net_volume: 5000,
+          otm_ncp: null,
+          otm_npp: null,
+        },
+      ]);
+
+      const result = await getFlowData(
+        '2026-03-24',
+        'market_tide',
+        '2026-03-24T15:00:00Z',
+      );
+
+      expect(result).toEqual([
+        {
+          timestamp: '2026-03-24T14:00:00Z',
+          ncp: 150000000,
+          npp: -120000000,
+          netVolume: 5000,
+          otmNcp: null,
+          otmNpp: null,
+        },
+      ]);
+      const [strings, ...params] = mockSql.mock.calls[0]!;
+      expect((strings as string[]).join('?')).toContain('timestamp <=');
+      expect(params).toEqual([
+        '2026-03-24',
+        'market_tide',
+        '2026-03-24T15:00:00Z',
+      ]);
+    });
+
+    it('omits the timestamp bound and the third parameter without asOf', async () => {
+      mockSql.mockResolvedValueOnce([]);
+
+      await getFlowData('2026-03-24', 'market_tide');
+
+      const [strings, ...params] = mockSql.mock.calls[0]!;
+      expect((strings as string[]).join('?')).not.toContain('timestamp <=');
+      expect(params).toEqual(['2026-03-24', 'market_tide']);
+    });
+
+    // flow_data.timestamp is a TIMESTAMPTZ: the Neon driver can hand it back
+    // as a Date, and the typed field is a string.
+    it('returns a Date timestamp as an ISO string', async () => {
+      mockSql.mockResolvedValueOnce([
+        {
+          timestamp: new Date('2026-03-24T14:00:00Z'),
+          ncp: '150000000',
+          npp: '-120000000',
+          net_volume: 5000,
+          otm_ncp: null,
+          otm_npp: null,
+        },
+      ]);
+
+      const result = await getFlowData('2026-03-24', 'market_tide');
+
+      expect(result[0]!.timestamp).toBe('2026-03-24T14:00:00.000Z');
+    });
+
+    it('lets the get_flow_data tool keep the rows at or after `after` when the driver returns Date timestamps', async () => {
+      mockSql.mockResolvedValueOnce(
+        ['14:00', '14:30', '15:00'].map((hhmm) => ({
+          timestamp: new Date(`2026-03-24T${hhmm}:00Z`),
+          ncp: '1000000',
+          npp: '-500000',
+          net_volume: 100,
+          otm_ncp: null,
+          otm_npp: null,
+        })),
+      );
+
+      const result = await executeDbTool(
+        {
+          id: 'tool_1',
+          name: 'get_flow_data',
+          type: 'tool_use',
+          input: { after: '2026-03-24T14:30:00Z' },
+          caller: { type: 'direct' },
+        } as ToolUseBlock,
+        mockSql as never,
+        '2026-03-24',
+        '2026-03-24T20:00:00.000Z',
+      );
+
+      expect(result.is_error).toBeFalsy();
+      expect(result.content).toBe(
+        'Options flow data (2 rows, ordered by timestamp ASC):\n' +
+          '  10:30 AM ET — NCP: +$1.0M, NPP: -$500K, Vol: +100\n' +
+          '  11:00 AM ET — NCP: +$1.0M, NPP: -$500K, Vol: +100',
+      );
+    });
   });
 
   // ============================================================
@@ -1591,6 +1720,88 @@ describe('db.ts', () => {
     it('returns null for empty rows', () => {
       expect(formatFlowDataForClaude([], 'Market Tide')).toBeNull();
     });
+
+    it('prints N/A for a NULL net volume (G01-S2)', () => {
+      const result = formatFlowDataForClaude(
+        [
+          {
+            timestamp: '2026-03-24T14:00:00.000Z',
+            ncp: 150_000_000,
+            npp: -120_000_000,
+            netVolume: null,
+          },
+        ],
+        'Market Tide',
+      )!;
+
+      expect(result).toContain('Vol: N/A');
+      expect(result).not.toContain('Vol: 0');
+      expect(result).not.toContain('Vol: null');
+    });
+
+    it.each([
+      {
+        name: 'NCP falls and NPP stays flat',
+        last: { ncp: 80_000_000, npp: -50_000_000 },
+        expected: 'NCP falling (-$20.0M), NPP flat (+$0)',
+      },
+      {
+        name: 'NCP stays flat and NPP falls',
+        last: { ncp: 100_000_000, npp: -70_000_000 },
+        expected: 'NCP flat (+$0), NPP falling (-$20.0M)',
+      },
+    ])('names the direction when $name', ({ last, expected }) => {
+      const result = formatFlowDataForClaude(
+        [
+          {
+            timestamp: '2026-03-24T14:00:00.000Z',
+            ncp: 100_000_000,
+            npp: -50_000_000,
+            netVolume: 0,
+          },
+          { timestamp: '2026-03-24T14:30:00.000Z', ...last, netVolume: 0 },
+        ],
+        'Test',
+      )!;
+
+      expect(result).toContain(`Direction (30 min): ${expected}`);
+    });
+
+    // Repo-wide call 6: the direction word follows the rounded change it is
+    // printed beside, so a change that rounds to zero reads "flat (+$0)".
+    // (The premium units and signs are tested once, beside formatSignedDollar.)
+    it.each([
+      { ncp: -0.3, npp: 0.4, expected: 'NCP flat (+$0), NPP flat (+$0)' },
+      { ncp: 0.3, npp: -0.4, expected: 'NCP flat (+$0), NPP flat (+$0)' },
+      {
+        ncp: -0.6,
+        npp: 0.6,
+        expected: 'NCP falling (-$1), NPP rising (+$1)',
+      },
+    ])(
+      'names the direction of a change of $ncp / $npp from its rounded figure',
+      ({ ncp, npp, expected }) => {
+        const result = formatFlowDataForClaude(
+          [
+            {
+              timestamp: '2026-03-24T14:00:00.000Z',
+              ncp: 0,
+              npp: 0,
+              netVolume: 0,
+            },
+            {
+              timestamp: '2026-03-24T14:30:00.000Z',
+              ncp,
+              npp,
+              netVolume: 0,
+            },
+          ],
+          'Test',
+        )!;
+
+        expect(result).toContain(`Direction (30 min): ${expected}`);
+      },
+    );
 
     it('formats a single row without direction or divergence', () => {
       const result = formatFlowDataForClaude(
@@ -2053,6 +2264,25 @@ describe('db.ts', () => {
       expect(result).toContain('0DTE Charm as % of total: 10.0%');
     });
 
+    // Repo-wide call 6: the percentage rounds first, then takes its sign.
+    it.each([
+      { zeroDteCharm: -80, printed: '0.0%' },
+      { zeroDteCharm: 80, printed: '0.0%' },
+      { zeroDteCharm: -120, printed: '-0.1%' },
+      { zeroDteCharm: 120, printed: '0.1%' },
+      { zeroDteCharm: -20_000, printed: '-10.0%' },
+    ])(
+      'prints a 0DTE charm of $zeroDteCharm against 200000 as $printed of total',
+      ({ zeroDteCharm, printed }) => {
+        const result = formatGreekExposureForClaude(
+          [makeAggRow(100_000), makeZeroDteRow({ netCharm: zeroDteCharm })],
+          '2026-03-24',
+        )!;
+
+        expect(result).toContain(`0DTE Charm as % of total: ${printed}`);
+      },
+    );
+
     it('skips charm percentage when aggregate charm is zero', () => {
       const result = formatGreekExposureForClaude(
         [makeAggRow(100_000, { netCharm: 0 }), makeZeroDteRow()],
@@ -2131,6 +2361,78 @@ describe('db.ts', () => {
       expect(result).toContain('Net Charm (all expiries): n/a');
       expect(result).toContain('Net Delta (all expiries): n/a');
     });
+
+    it('prints millions and billions with one decimal', () => {
+      const result = formatGreekExposureForClaude(
+        [makeAggRow(-12_337_386, { netCharm: 2_500_000_000 })],
+        '2026-03-24',
+      )!;
+
+      expect(result).toContain('OI Net Gamma Exposure (all expiries): -12.3M');
+      expect(result).toContain('Net Charm (all expiries): +2.5B');
+    });
+
+    // Repo-wide call 6: a figure rounds first, then takes its unit and sign.
+    it.each([
+      { value: 999_960_000, printed: '+1.0B' },
+      { value: -999_960_000, printed: '-1.0B' },
+      { value: 999_960, printed: '+1.0M' },
+      { value: -999_960, printed: '-1.0M' },
+      { value: 999.6, printed: '+1.0K' },
+      { value: 999.4, printed: '+999' },
+      { value: -0.4, printed: '+0' },
+      { value: 0, printed: '+0' },
+    ])('prints a net gamma of $value as $printed', ({ value, printed }) => {
+      const result = formatGreekExposureForClaude(
+        [makeAggRow(value)],
+        '2026-03-24',
+      )!;
+
+      expect(result).toContain(
+        `OI Net Gamma Exposure (all expiries): ${printed}\n`,
+      );
+    });
+
+    it('lists the three largest non-0DTE charm expiries by magnitude', () => {
+      const netCharms = [-10_000, 500_000, -300_000, 20_000];
+      const rows: GreekExposureRow[] = [
+        makeAggRow(100_000),
+        makeZeroDteRow(),
+        ...netCharms.map((netCharm, i) =>
+          makeAggRow(0, {
+            dte: i + 1,
+            expiry: `2026-03-${25 + i}`,
+            netCharm,
+          }),
+        ),
+      ];
+
+      const result = formatGreekExposureForClaude(rows, '2026-03-24')!;
+
+      const at = (dte: number) => result.indexOf(`(${dte}DTE): Net Charm`);
+      expect(result).toContain('(2DTE): Net Charm +500.0K');
+      expect(result).toContain('(3DTE): Net Charm -300.0K');
+      expect(result).toContain('(4DTE): Net Charm +20.0K');
+      expect(at(2)).toBeGreaterThan(-1);
+      expect(at(2)).toBeLessThan(at(3));
+      expect(at(3)).toBeLessThan(at(4));
+      // The smallest magnitude falls outside the top three.
+      expect(at(1)).toBe(-1);
+    });
+
+    it('sorts non-0DTE expiries whose charm is null without throwing', () => {
+      const rows: GreekExposureRow[] = [
+        makeAggRow(100_000),
+        makeZeroDteRow(),
+        makeAggRow(0, { dte: 1, expiry: '2026-03-25', netCharm: null }),
+        makeAggRow(0, { dte: 2, expiry: '2026-03-26', netCharm: null }),
+      ];
+
+      const result = formatGreekExposureForClaude(rows, '2026-03-24')!;
+
+      expect(result).toContain('2026-03-25 (1DTE): Net Charm n/a');
+      expect(result).toContain('2026-03-26 (2DTE): Net Charm n/a');
+    });
   });
 
   // ============================================================
@@ -2176,6 +2478,122 @@ describe('db.ts', () => {
       mockSql.mockResolvedValueOnce([]);
       const result = await getSpotExposures('2026-03-24');
       expect(result).toEqual([]);
+    });
+
+    it('bounds the read at asOf and passes it as the third parameter', async () => {
+      mockSql.mockResolvedValueOnce([
+        {
+          timestamp: '2026-03-24T14:00:00Z',
+          price: '5825.50',
+          gamma_oi: '1500000000',
+          gamma_vol: '200000000',
+          gamma_dir: '150000000',
+          charm_oi: '-500000000',
+          charm_vol: '-100000000',
+          charm_dir: '-80000000',
+          vanna_oi: '300000000',
+          vanna_vol: '50000000',
+          vanna_dir: '40000000',
+        },
+      ]);
+
+      const result = await getSpotExposures(
+        '2026-03-24',
+        'SPX',
+        '2026-03-24T15:00:00Z',
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]!.price).toBe(5825.5);
+      expect(result[0]!.gammaOi).toBe(1_500_000_000);
+      const [strings, ...params] = mockSql.mock.calls[0]!;
+      expect((strings as string[]).join('?')).toContain('timestamp <=');
+      expect(params).toEqual(['2026-03-24', 'SPX', '2026-03-24T15:00:00Z']);
+    });
+
+    it('omits the timestamp bound and the third parameter without asOf', async () => {
+      mockSql.mockResolvedValueOnce([]);
+
+      await getSpotExposures('2026-03-24');
+
+      const [strings, ...params] = mockSql.mock.calls[0]!;
+      expect((strings as string[]).join('?')).not.toContain('timestamp <=');
+      expect(params).toEqual(['2026-03-24', 'SPX']);
+    });
+
+    // spot_exposures.timestamp is a TIMESTAMPTZ (see getFlowData).
+    it('returns a Date timestamp as an ISO string', async () => {
+      mockSql.mockResolvedValueOnce([
+        {
+          timestamp: new Date('2026-03-24T14:00:00Z'),
+          price: '5825.50',
+          gamma_oi: '1500000000',
+          gamma_vol: '200000000',
+          gamma_dir: '150000000',
+          charm_oi: '-500000000',
+          charm_vol: '-100000000',
+          charm_dir: '-80000000',
+          vanna_oi: '300000000',
+          vanna_vol: '50000000',
+          vanna_dir: '40000000',
+        },
+      ]);
+
+      const result = await getSpotExposures('2026-03-24');
+
+      expect(result[0]!.timestamp).toBe('2026-03-24T14:00:00.000Z');
+    });
+  });
+
+  // ============================================================
+  // getMarketInternalsToday
+  // ============================================================
+  describe('getMarketInternalsToday', () => {
+    it('maps the numeric columns and reads the date as a bound parameter', async () => {
+      mockSql.mockResolvedValueOnce([
+        {
+          ts: '2026-03-24T14:00:00Z',
+          symbol: '$TICK',
+          open: '120.0000',
+          high: '310.0000',
+          low: '-45.5000',
+          close: '88.2500',
+        },
+      ]);
+
+      const result = await getMarketInternalsToday('2026-03-24');
+
+      expect(result).toEqual([
+        {
+          ts: '2026-03-24T14:00:00Z',
+          symbol: '$TICK',
+          open: 120,
+          high: 310,
+          low: -45.5,
+          close: 88.25,
+        },
+      ]);
+      const [strings, ...params] = mockSql.mock.calls[0]!;
+      expect((strings as string[]).join('?')).toContain('market_internals');
+      expect(params).toEqual(['2026-03-24']);
+    });
+
+    // market_internals.ts is a TIMESTAMPTZ (see getFlowData).
+    it('returns a Date ts as an ISO string', async () => {
+      mockSql.mockResolvedValueOnce([
+        {
+          ts: new Date('2026-03-24T14:00:00Z'),
+          symbol: '$ADD',
+          open: '1',
+          high: '2',
+          low: '0',
+          close: '1',
+        },
+      ]);
+
+      const result = await getMarketInternalsToday('2026-03-24');
+
+      expect(result[0]!.ts).toBe('2026-03-24T14:00:00.000Z');
     });
   });
 
@@ -2339,6 +2757,113 @@ describe('db.ts', () => {
       expect(result).not.toContain('Intraday Trend');
       expect(result).not.toContain('Recent History');
     });
+
+    it('adds no volume note when volume gamma is exactly zero', () => {
+      const result = formatSpotExposuresForClaude([
+        makeSpotRow({ gammaVol: 0, gammaOi: -100_000_000_000 }),
+      ])!;
+
+      expect(result).toContain('Volume Net Gamma Exposure: 0\n');
+      expect(result).not.toContain('Volume GEX positive while OI GEX negative');
+      expect(result).not.toContain('Volume GEX ALSO negative');
+    });
+
+    it('signals negative vanna', () => {
+      const result = formatSpotExposuresForClaude([
+        makeSpotRow({ vannaOi: -300_000_000_000 }),
+      ])!;
+
+      expect(result).toContain('Vanna Signal: NEGATIVE');
+      expect(result).not.toContain('Vanna Signal: POSITIVE');
+    });
+
+    it('gives no vanna signal when OI vanna is zero', () => {
+      const result = formatSpotExposuresForClaude([
+        makeSpotRow({ vannaOi: 0 }),
+      ])!;
+
+      expect(result).toContain('OI Net Vanna: 0\n');
+      expect(result).not.toContain('Vanna Signal');
+    });
+
+    it('prints a falling price change without a plus sign', () => {
+      const result = formatSpotExposuresForClaude([
+        makeSpotRow({ price: 5850 }),
+        makeSpotRow({ timestamp: '2026-03-24T14:05:00.000Z', price: 5830 }),
+      ])!;
+
+      expect(result).toContain('Price: 5850 → 5830 (-20 pts)');
+    });
+
+    // Repo-wide call 6: the price change rounds first, then takes its sign,
+    // so a move that rounds to zero reads "+0", never "-0".
+    it.each([
+      { last: 5824.6, printed: '(+0 pts)' },
+      { last: 5825.4, printed: '(+0 pts)' },
+      { last: 5824.4, printed: '(-1 pts)' },
+      { last: 5825.6, printed: '(+1 pts)' },
+    ])('prints a move from 5825 to $last as $printed', ({ last, printed }) => {
+      const result = formatSpotExposuresForClaude([
+        makeSpotRow({ price: 5825 }),
+        makeSpotRow({ timestamp: '2026-03-24T14:05:00.000Z', price: last }),
+      ])!;
+
+      expect(result).toContain(`Price: 5825 → ${last} ${printed}`);
+    });
+
+    // The trend word follows the same rounded figure it prints beside.
+    it.each([
+      { change: 400_000, printed: 'stable (0 change)' },
+      { change: -400_000, printed: 'stable (0 change)' },
+      { change: 600_000, printed: 'improving (toward positive) (+1 change)' },
+      {
+        change: -600_000,
+        printed: 'deteriorating (toward negative) (-1 change)',
+      },
+    ])(
+      'describes an OI gamma move of $change as $printed',
+      ({ change, printed }) => {
+        const result = formatSpotExposuresForClaude([
+          makeSpotRow({ gammaOi: 100_000_000_000 }),
+          makeSpotRow({
+            timestamp: '2026-03-24T14:05:00.000Z',
+            gammaOi: 100_000_000_000 + change,
+          }),
+        ])!;
+
+        expect(result).toContain(`OI Gamma: ${printed}`);
+      },
+    );
+
+    it('prints a screenshot-scale value over a million in thousands', () => {
+      const result = formatSpotExposuresForClaude([
+        makeSpotRow({ gammaOi: 2_000_000_000_000 }),
+      ])!;
+
+      expect(result).toContain('OI Net Gamma Exposure: +2000K');
+    });
+
+    // Repo-wide call 6: a figure rounds first, then takes its unit and sign.
+    // gammaVol is divided by 1,000,000 before it is printed.
+    it.each([
+      { gammaVol: 250_000_000, printed: '+250' },
+      { gammaVol: 999_400_000, printed: '+999' },
+      { gammaVol: 999_600_000, printed: '+1.0K' },
+      { gammaVol: -999_600_000, printed: '-1.0K' },
+      { gammaVol: 999_960_000_000, printed: '+1000K' },
+      { gammaVol: -999_960_000_000, printed: '-1000K' },
+      { gammaVol: 400_000, printed: '0' },
+      { gammaVol: -400_000, printed: '0' },
+    ])(
+      'prints a volume gamma of $gammaVol as $printed',
+      ({ gammaVol, printed }) => {
+        const result = formatSpotExposuresForClaude([
+          makeSpotRow({ gammaVol }),
+        ])!;
+
+        expect(result).toContain(`Volume Net Gamma Exposure: ${printed}\n`);
+      },
+    );
   });
 });
 
