@@ -1081,11 +1081,13 @@ describe('fetch-spx-candles-1m handler', () => {
   );
 
   it('Schwab quote fetch throws (rejects, not ok:false) → 500, one Sentry exception, Axiom error, nothing fetched or written', async () => {
-    // schwabFetch can still reject: the token store, or a 2xx body that is
-    // not JSON. That is a crash of the run, not a per-symbol failure, so it
-    // takes the outer catch, and it is not the logged-out carve-out.
-    const notJson = new SyntaxError('Unexpected token < in JSON at position 0');
-    mockSchwabFetch.mockRejectedValue(notJson);
+    // schwabFetch returns ok:false for every expected failure (a token-store
+    // outage is SCHWAB_TOKEN_ERROR, a non-JSON 2xx body SCHWAB_API_BAD_BODY).
+    // This guards an unexpected reject, a bug inside the helper: a crash of
+    // the run, not a per-symbol failure, so it takes the outer catch, and it
+    // is not the logged-out carve-out.
+    const unexpected = new Error('schwabFetch crashed');
+    mockSchwabFetch.mockRejectedValue(unexpected);
 
     const res = mockResponse();
     await handler(AUTHORIZED_REQ(), res);
@@ -1093,14 +1095,14 @@ describe('fetch-spx-candles-1m handler', () => {
     expect(res._status).toBe(500);
     expect(res._json).toEqual({ error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
-    expect(Sentry.captureException).toHaveBeenCalledWith(notJson);
+    expect(Sentry.captureException).toHaveBeenCalledWith(unexpected);
     expect(logger.error).toHaveBeenCalledWith(
-      { err: notJson },
+      { err: unexpected },
       'fetch-spx-candles-1m error',
     );
     expect(axiomEvent()).toEqual({
       status: 'error',
-      error: 'Unexpected token < in JSON at position 0',
+      error: 'schwabFetch crashed',
       durationMs: expect.any(Number),
     });
     expect(mockUwFetch).not.toHaveBeenCalled();

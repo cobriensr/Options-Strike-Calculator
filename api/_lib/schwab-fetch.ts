@@ -30,6 +30,8 @@ const SCHWAB_TRADER_BASE = 'https://api.schwabapi.com/trader/v1';
  *                          (HTTP 500).
  *   SCHWAB_API_REJECTED  — the data API returned 401 for a token we hold.
  *   SCHWAB_API_NETWORK   — no response after retries (timeout / reset).
+ *   SCHWAB_API_BAD_BODY  — a 2xx whose body could not be read as JSON
+ *                          (HTTP 502).
  *   SCHWAB_API_<status>  — any other non-2xx from the data API.
  */
 export type SchwabErrorCode =
@@ -37,6 +39,7 @@ export type SchwabErrorCode =
   | 'SCHWAB_TOKEN_ERROR'
   | 'SCHWAB_API_REJECTED'
   | 'SCHWAB_API_NETWORK'
+  | 'SCHWAB_API_BAD_BODY'
   | `SCHWAB_API_${number}`;
 
 /**
@@ -57,11 +60,21 @@ export type ApiResult<T> =
  * `/accounts/accountNumbers` list call keeps its name.
  */
 function endpointLabel(path: string): string {
-  const withoutQuery = path.split('?')[0] ?? path;
+  const queryAt = path.indexOf('?');
+  const withoutQuery = queryAt === -1 ? path : path.slice(0, queryAt);
   return withoutQuery.replace(
     /^\/accounts\/(?!accountNumbers(?:\/|$))[^/]+/,
     '/accounts/:hash',
   );
+}
+
+/**
+ * The failure kind of a caught value, for a log line: the class name of an
+ * Error, else the `typeof`. Never the message: a SyntaxError from a body
+ * parse quotes the start of the body, which is third-party text.
+ */
+function errName(err: unknown): string {
+  return err instanceof Error ? err.name : typeof err;
 }
 
 /**
@@ -133,6 +146,20 @@ async function schwabApiFetch<T>(
         },
         'Schwab transient error, retrying',
       );
+      // A 5xx that is about to be retried has its body unread: release it now,
+      // or undici holds the connection until GC. Only a retried response is
+      // cancelled; the final attempt's body is read for the error text below.
+      // A failed cancel must not stop the retry.
+      if (res) {
+        try {
+          await res.body?.cancel();
+        } catch (err) {
+          logger.debug(
+            { endpoint, errName: errName(err) },
+            'Schwab 5xx body cancel failed',
+          );
+        }
+      }
       // Linear backoff with ±25% jitter so parallel callers that hit a
       // shared upstream blip don't synchronize their retries into a
       // second thundering herd. Total wait at attempt=0: 0.75-1.25s; at
@@ -160,7 +187,20 @@ async function schwabApiFetch<T>(
 
   if (!res.ok) {
     done(false);
-    const body = await res.text();
+    // A timeout or reset can cut the body off here too: that must still come
+    // back as `ok: false` with this status's code, not throw out of the call.
+    let body: string;
+    try {
+      body = await res.text();
+    } catch (err) {
+      body = '(body unreadable)';
+      // The placeholder drops the cause (a timeout and a reset look alike
+      // afterwards), so keep it here: the class name only, no body text.
+      logger.warn(
+        { endpoint, status: res.status, errName: errName(err) },
+        'Schwab error body unreadable',
+      );
+    }
     const code: SchwabErrorCode =
       res.status === 401 ? 'SCHWAB_API_REJECTED' : `SCHWAB_API_${res.status}`;
     // The body is third-party text and every caller puts `error` somewhere
@@ -177,10 +217,29 @@ async function schwabApiFetch<T>(
     };
   }
 
+  // Read the body before marking the call a success: a 2xx whose body is not
+  // JSON (an empty body, an HTML gateway page, a read cut off mid-stream)
+  // would otherwise throw out of here and break the `ApiResult` contract.
+  let data: T;
+  try {
+    // Node's fetch types `.json()` as Promise<unknown>; the caller's generic T
+    // is the declared response contract (AUD-M34 — was implicit `any` under DOM lib).
+    data = (await res.json()) as T;
+  } catch (err) {
+    done(false);
+    // The class name only, never `err` itself (see `errName`).
+    logger.warn(
+      { endpoint, status: res.status, errName: errName(err) },
+      'Schwab returned an unreadable 2xx body',
+    );
+    return {
+      ok: false,
+      error: `[SCHWAB_API_BAD_BODY] Schwab API returned an unreadable body (${res.status})`,
+      status: 502,
+      code: 'SCHWAB_API_BAD_BODY',
+    };
+  }
   done(true);
-  // Node's fetch types `.json()` as Promise<unknown>; the caller's generic T
-  // is the declared response contract (AUD-M34 — was implicit `any` under DOM lib).
-  const data = (await res.json()) as T;
   return { ok: true, data };
 }
 

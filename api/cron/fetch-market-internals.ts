@@ -146,7 +146,10 @@ async function settleSymbol(
   let result: Awaited<ReturnType<typeof schwabFetch<unknown>>>;
   try {
     // schwabFetch retries 5xx and network errors itself; a 4xx is final. It
-    // can still reject (the token store, a body that is not JSON): that is a
+    // returns `ok: false` for every expected failure (a token-store outage is
+    // SCHWAB_TOKEN_ERROR, a 2xx body that is not JSON is SCHWAB_API_BAD_BODY),
+    // and those take the `!result.ok` branch below. This catch only guards an
+    // unexpected reject, a bug inside the helper, and records it as a
     // Schwab-side failure.
     result = await schwabFetch<unknown>(
       pricehistoryPath(symbol, startMs, endMs),
