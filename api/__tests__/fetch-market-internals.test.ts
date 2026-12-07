@@ -50,15 +50,17 @@ vi.mock('../_lib/axiom.js', () => ({
 }));
 
 import handler from '../cron/fetch-market-internals.js';
-import { Sentry, metrics } from '../_lib/sentry.js';
+import { Sentry } from '../_lib/sentry.js';
 import { schwabFetch } from '../_lib/schwab-fetch.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import { _resetDsnCacheForTest } from '../_lib/cron-instrumentation.js';
 import type { InternalSymbol } from '../../src/types/market-internals.js';
 
-// 2026-11-06 is a Friday on EST (UTC-5): 22:30Z is 17:30 ET, after the close.
-// The five sessions it settles are 11-02 .. 11-06.
-const FRIDAY_EVENING = new Date('2026-11-06T22:30:00.000Z');
+// 2026-11-09 is a Monday on EST (UTC-5): 22:30Z is 17:30 ET, after the close.
+// A run settles the five sessions BEFORE its own date, so Monday's run ends at
+// Friday: 11-02 .. 11-06. Its own session (11-09) is never in the window.
+const MONDAY_EVENING = new Date('2026-11-09T22:30:00.000Z');
+const RUN_DAY = '2026-11-09';
 const SESSIONS = [
   '2026-11-02',
   '2026-11-03',
@@ -66,10 +68,12 @@ const SESSIONS = [
   '2026-11-05',
   '2026-11-06',
 ];
+// A forced Saturday run ends at the same Friday.
 const SATURDAY = new Date('2026-11-07T15:00:00.000Z');
 const THANKSGIVING_EVENING = new Date('2026-11-26T22:30:00.000Z');
-// Black Friday 2026-11-27 is a 13:00 ET half day (210 bars).
-const HALF_DAY_EVENING = new Date('2026-11-27T22:30:00.000Z');
+// Black Friday 2026-11-27 is a 13:00 ET half day (210 bars). The Monday after
+// is the first run whose window ends at it.
+const HALF_DAY_EVENING = new Date('2026-11-30T22:30:00.000Z');
 const HALF_DAY_SESSIONS = [
   '2026-11-20',
   '2026-11-23',
@@ -228,8 +232,6 @@ type Body = {
     problems: Array<{ kind: string; date: string; symbol: string }>;
   }>;
   problems: Array<{ kind: string; date: string; symbol: string }>;
-  /** Problems on today's own session: not final yet at 22:30 UTC. */
-  pending: Array<{ kind: string; date: string; symbol: string }>;
   allZero: Array<{ symbol: string; date: string }>;
 };
 
@@ -247,7 +249,7 @@ describe('fetch-market-internals (post-close settle)', () => {
     // sessionRowCounts: nothing stored, nothing to flag.
     mockSql.mockResolvedValue([]);
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(FRIDAY_EVENING);
+    vi.setSystemTime(MONDAY_EVENING);
     process.env = { ...originalEnv };
     process.env.CRON_SECRET = 'test-secret';
     mockSchwab(SESSIONS);
@@ -428,6 +430,45 @@ describe('fetch-market-internals (post-close settle)', () => {
     expect(out.status).toBe('success');
   });
 
+  it("never stores the run's own session, even when Schwab's answer carries it", async () => {
+    // At 22:30 UTC the run's own session is not final: its $TRIN comes back
+    // complete but at the wrong scale, the other three are empty or clamped.
+    // The window ends at the session before the run's own date, so those bars
+    // are out of session, counted and dropped.
+    const writes = recordWrites();
+    const wrongTrin = (i: number): Ohlc => {
+      const c = 0.011486158706247807 + i * 0.0003;
+      return [c, c, c, c];
+    };
+    vi.mocked(schwabFetch).mockImplementation(((path: string) => {
+      const symbol = new URLSearchParams(path.split('?')[1]).get(
+        'symbol',
+      ) as InternalSymbol;
+      return Promise.resolve(
+        ok([
+          ...SESSIONS.flatMap((d) => dayBars(d, seriesFor(symbol))),
+          ...dayBars(RUN_DAY, symbol === '$TRIN' ? wrongTrin : steady),
+        ]),
+      );
+    }) as never);
+
+    const out = (await call())._json as Body;
+
+    expect(out.status).toBe('success');
+    expect(out.problems).toEqual([]);
+    for (const symbol of SYMBOLS) {
+      const stored = writtenFor(writes, symbol);
+      expect(stored).toHaveLength(5 * 390);
+      expect(stored.some((t) => t.startsWith(RUN_DAY))).toBe(false);
+    }
+    expect(out.results.map((r) => r.sessions.map((s) => s.date))).toEqual(
+      SYMBOLS.map(() => SESSIONS),
+    );
+    expect(out.results.map((r) => r.outOfSession)).toEqual(
+      SYMBOLS.map(() => 390),
+    );
+  });
+
   it('settles a half day with 210 bars as complete', async () => {
     vi.setSystemTime(HALF_DAY_EVENING);
     const writes = recordWrites();
@@ -506,10 +547,9 @@ describe('fetch-market-internals (post-close settle)', () => {
     expect(alert![1].tags.cron).toBe('fetch-market-internals');
   });
 
-  // The problems below are on 11-05, a session a night old: it has had its
-  // chance to settle, so each is a Sentry error and the run is partial. The
-  // same problems on 11-06, today's own session at 22:30 UTC, are pending (see
-  // "Same-day sessions" below).
+  // Every session in the window is at least a night old, so a problem on any
+  // of them is a Sentry error and a partial run (the newest included: see
+  // "The newest session of the window" below).
 
   it('refuses a $TICK session that has no negative value, writes the other sessions and symbols, and reports tick_clamped', async () => {
     const writes = recordWrites();
@@ -593,23 +633,20 @@ describe('fetch-market-internals (post-close settle)', () => {
     ]);
   });
 
-  // ── Same-day sessions are pending, older ones are not ──────
+  // ── The newest session of the window is not special ────────
   //
-  // Observed in production (Sentry SENTRY-EMERALD-DESERT-KJ, "settled series
-  // unusable for session(s)"): at 22:30 UTC on 2026-11-09 and 2026-11-10 the
-  // error fired for TODAY's session only ($TICK tick_clamped with 0 bars,
-  // $ADD and $VOLD incomplete with 0 bars): Schwab's same-day settled series
-  // is not final yet for those symbols. The next evening's run heals it (11-09
-  // came back with all four symbols at 390 bars). So a problem on the newest
-  // session, when that is the run's own ET date, is pending: logged, counted,
-  // listed in the report, and not an error. Any older session has had a full
-  // night, so it is.
+  // The run's own session is never in the window (see "never stores the run's
+  // own session" above), so the newest session is a night old at least. Until
+  // 2026-12-07 the run's own session WAS in the window, and a problem on it was
+  // "pending" (Sentry SENTRY-EMERALD-DESERT-KJ, 2026-11-09 and 11-10, then 12-01
+  // to 12-04): not an error, not a partial run. Now a problem on any session of
+  // the window, the newest included, is a Sentry error and a partial run.
 
   const sessionAlerts = () =>
     messages().filter(([, o]) => o.tags.stage === 'session_problem');
   const without = (day: string) => SESSIONS.filter((d) => d !== day);
 
-  it("a problem on today's session is pending: counted and listed, quiet in Sentry, and the run is a success", async () => {
+  it('a problem on the newest session of the window is a Sentry error and a partial run, whatever the symbol', async () => {
     const writes = recordWrites();
     const clamp = (i: number): Ohlc => {
       const [o, h, l, c] = tickLike(i);
@@ -624,67 +661,53 @@ describe('fetch-market-internals (post-close settle)', () => {
       close: 0,
     };
     mockSchwab(SESSIONS, {
-      // clamped today, the pattern seen on 11-10
+      // clamped on the newest session, the pattern seen on 11-10
       $TICK: ok(
         SESSIONS.flatMap((d) =>
           dayBars(d, d === '2026-11-06' ? clamp : tickLike),
         ),
       ),
-      // a zero bar today: 389 valid bars
+      // a zero bar on the newest session: 389 valid bars
       $ADD: ok(addBars),
-      // short today
+      // short on the newest session
       $VOLD: ok([
         ...without('2026-11-06').flatMap((d) => dayBars(d, steady)),
         ...dayBars('2026-11-06', steady, 389),
       ]),
-      // nothing at all for today
+      // nothing at all for the newest session
       $TRIN: ok(without('2026-11-06').flatMap((d) => dayBars(d, steady))),
     });
 
-    const out = (await call())._json as Body;
+    const res = await call();
 
-    expect(out.status).toBe('success');
-    expect(out.problems).toEqual([]);
-    expect(out.pending.map((p) => [p.symbol, p.date, p.kind]).sort()).toEqual(
-      [
-        ['$TICK', '2026-11-06', 'tick_clamped'],
-        ['$ADD', '2026-11-06', 'incomplete'],
-        ['$VOLD', '2026-11-06', 'incomplete'],
-        ['$TRIN', '2026-11-06', 'incomplete'],
-      ].sort(),
+    const out = res._json as Body;
+    expect(out.status).toBe('partial');
+    const named = [
+      ['$TICK', '2026-11-06', 'tick_clamped'],
+      ['$ADD', '2026-11-06', 'incomplete'],
+      ['$VOLD', '2026-11-06', 'incomplete'],
+      ['$TRIN', '2026-11-06', 'incomplete'],
+    ];
+    expect(out.problems.map((p) => [p.symbol, p.date, p.kind])).toEqual(named);
+    // One alert per run, at error level, naming every symbol-session.
+    const alerts = sessionAlerts();
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]![1].level).toBe('error');
+    const extra = alerts[0]![1].extra as {
+      problems: Array<{ symbol: string; date: string; kind: string }>;
+    };
+    expect(extra.problems.map((p) => [p.symbol, p.date, p.kind])).toEqual(
+      named,
     );
-    expect(sessionAlerts()).toEqual([]);
-    expect(metrics.increment).toHaveBeenCalledTimes(4);
-    expect(metrics.increment).toHaveBeenCalledWith(
-      'market_internals.session_pending',
-    );
-    // What Schwab did send is still stored: pending only changes the alert.
+    // There is no pending list any more.
+    expect(res._json).not.toHaveProperty('pending');
+    // What Schwab did send is still stored: the alert does not change that.
     expect(writtenFor(writes, '$VOLD')).toHaveLength(4 * 390 + 389);
     expect(writtenFor(writes, '$ADD')).toHaveLength(5 * 390 - 1);
     expect(Sentry.captureException).not.toHaveBeenCalled();
   });
 
-  it('a problem on the previous session, a night old, still alerts and makes the run partial', async () => {
-    recordWrites();
-    mockSchwab(SESSIONS, {
-      $VOLD: ok([
-        ...without('2026-11-05').flatMap((d) => dayBars(d, steady)),
-        ...dayBars('2026-11-05', steady, 389),
-      ]),
-    });
-
-    const out = (await call())._json as Body;
-
-    expect(out.status).toBe('partial');
-    expect(out.problems).toEqual([
-      expect.objectContaining({ symbol: '$VOLD', date: '2026-11-05' }),
-    ]);
-    expect(out.pending).toEqual([]);
-    expect(sessionAlerts()).toHaveLength(1);
-    expect(metrics.increment).not.toHaveBeenCalled();
-  });
-
-  it('a run with an old problem and a pending one alerts for the old one only', async () => {
+  it('problems on an older session and on the newest one are raised together, in one alert', async () => {
     recordWrites();
     mockSchwab(SESSIONS, {
       $VOLD: ok([
@@ -699,23 +722,20 @@ describe('fetch-market-internals (post-close settle)', () => {
     expect(out.status).toBe('partial');
     expect(out.problems.map((p) => [p.symbol, p.date])).toEqual([
       ['$VOLD', '2026-11-05'],
-    ]);
-    expect(out.pending.map((p) => [p.symbol, p.date])).toEqual([
       ['$TRIN', '2026-11-06'],
     ]);
     const alerts = sessionAlerts();
     expect(alerts).toHaveLength(1);
-    // The Sentry event names the old problem and not the pending one.
     const extra = alerts[0]![1].extra as {
       problems: Array<{ symbol: string; date: string }>;
     };
     expect(extra.problems.map((p) => [p.symbol, p.date])).toEqual([
       ['$VOLD', '2026-11-05'],
+      ['$TRIN', '2026-11-06'],
     ]);
-    expect(metrics.increment).toHaveBeenCalledTimes(1);
   });
 
-  it('on a half day the same rule holds: a short 11-27 is pending, a short 11-25 alerts', async () => {
+  it('on a half day the same rule holds: a short 11-27 and a short 11-25 both alert', async () => {
     vi.setSystemTime(HALF_DAY_EVENING);
     recordWrites();
     const bars = (d: string, count: number) =>
@@ -724,7 +744,7 @@ describe('fetch-market-internals (post-close settle)', () => {
       const symbol = new URLSearchParams(path.split('?')[1]).get(
         'symbol',
       ) as InternalSymbol;
-      // $ADD: today's half day is short (209 of 210). $VOLD: 11-25 is short.
+      // $ADD: the half day is short (209 of 210). $VOLD: 11-25 is short.
       return Promise.resolve(
         ok(
           HALF_DAY_SESSIONS.flatMap((d) => {
@@ -743,16 +763,14 @@ describe('fetch-market-internals (post-close settle)', () => {
     const out = (await call())._json as Body;
 
     expect(out.status).toBe('partial');
-    expect(out.pending.map((p) => [p.symbol, p.date])).toEqual([
-      ['$ADD', '2026-11-27'],
-    ]);
     expect(out.problems.map((p) => [p.symbol, p.date])).toEqual([
+      ['$ADD', '2026-11-27'],
       ['$VOLD', '2026-11-25'],
     ]);
     expect(sessionAlerts()).toHaveLength(1);
   });
 
-  it("a problem on the newest session is not pending when that session is not the run's own day (a forced Saturday run)", async () => {
+  it("a forced Saturday run: a problem on Friday's session, the newest of its window, alerts", async () => {
     vi.setSystemTime(SATURDAY);
     recordWrites();
     mockSchwab(SESSIONS, {
@@ -764,12 +782,10 @@ describe('fetch-market-internals (post-close settle)', () => {
 
     const out = (await call({ force: '1' }))._json as Body;
 
-    // Friday's session ended a day ago: it is an error, not pending.
     expect(out.status).toBe('partial');
     expect(out.problems.map((p) => [p.symbol, p.date])).toEqual([
       ['$VOLD', '2026-11-06'],
     ]);
-    expect(out.pending).toEqual([]);
     expect(sessionAlerts()).toHaveLength(1);
   });
 
@@ -999,7 +1015,7 @@ describe('fetch-market-internals (post-close settle)', () => {
   it('a write failure does not hide a session problem found before it', async () => {
     mockTransaction.mockRejectedValue(new Error('connection lost'));
     mockSchwab(SESSIONS, {
-      // 11-05 missing: a night old, so a real problem (11-06 would be pending).
+      // 11-05 missing from Schwab's answer: a session problem.
       $VOLD: ok(without('2026-11-05').flatMap((d) => dayBars(d, steady))),
     });
 

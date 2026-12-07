@@ -112,7 +112,8 @@ function tradingDaysBetween(from: string, to: string): string[] {
 /**
  * The sessions to settle: the cron's own window without `--from`, else the
  * trading days from `--from` to `--to` (default: the newest settled session).
- * A session still being traded is refused: its series is not final.
+ * A session that is not settled yet is refused (`--to` past the newest
+ * settled session, the run's own ET date included): its series is not final.
  */
 export function resolveSessions(args: CliArgs, now: Date): string[] {
   if (args.from === null) return settleSessions(now);

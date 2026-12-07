@@ -17,20 +17,38 @@
  *     and $TRIN at the wrong scale (0.0026 where the settled value was 0.83).
  *   - the old write was `ON CONFLICT DO NOTHING`, so a wrong first-seen row
  *     stuck for good.
- * Schwab's SETTLED one-minute series (after the close) is correct for all
- * four: 390 bars per session, 09:30 to 15:59 ET, no all-zero bar, no
- * duplicate, in each of the 35 sessions (09-21 to 11-06) of the saved probe
- * files. So the cron runs once after the close and upserts that series.
+ * Schwab's SETTLED one-minute series is correct for all four: 390 bars per
+ * session, 09:30 to 15:59 ET, no all-zero bar, no duplicate, in each of the
+ * 35 sessions (09-21 to 11-06) of the saved probe files. So the cron runs once
+ * after the close and upserts that series, for the sessions before its own
+ * date.
  *
- * What a run does to a symbol's session, in order:
- *   1. Keep the bars from 09:30 ET to the last minute before the close (16:00
- *      ET, or 13:00 ET on an early-close day: `sessionWindowIso`), one per
- *      timestamp. Everything else is counted as out of session.
- *   2. $TICK clamp signature. A $TICK session of at least CLAMP_MIN_BARS bars
+ * Why the run's own session is skipped (spec
+ * docs/superpowers/specs/2026-12-06-market-internals-same-day-design.md).
+ * The same-day series is never final at the 22:30 UTC run:
+ *   - the run's own session came back not final on 11-09 and 11-10 (a Sentry
+ *     error each) and on 12-01 to 12-04 (logged as pending); on 12-04 $TICK was
+ *     clamped with 0 bars and $ADD and $VOLD incomplete with 0 bars;
+ *   - 12-04's $TRIN came back with all 390 bars, complete but at the wrong
+ *     scale (close average 0.135 and full float precision, where settled
+ *     sessions are 2-decimal values averaging 0.81 to 1.18), and `planSymbol`
+ *     has no scale check, so it was stored and read by /api/analyze;
+ *   - every session was in fact written correctly by the next evening's run.
+ * So a session is written by the next weekday evening's run (Friday's by
+ * Monday's), and the run's own date is never fetched or stored.
+ *
+ * What a run does, in order:
+ *   1. Pick the sessions: the SETTLE_SESSIONS newest trading sessions before
+ *      its own ET date (`settleSessions`).
+ *   2. For each symbol, keep the bars from 09:30 ET to the last minute before
+ *      the close (16:00 ET, or 13:00 ET on an early-close day:
+ *      `sessionWindowIso`), one per timestamp. Everything else, a bar of a day
+ *      outside the sessions included, is counted as out of session.
+ *   3. $TICK clamp signature. A $TICK session of at least CLAMP_MIN_BARS bars
  *      with no negative value is the live clamp, never real: it is refused,
  *      nothing of it is written, and it is reported by name.
- *   3. Reject an all-zero bar (open = high = low = close = 0) and count it.
- *   4. The session is complete only with the calendar's bar count
+ *   4. Reject an all-zero bar (open = high = low = close = 0) and count it.
+ *   5. The session is complete only with the calendar's bar count
  *      (`cashSessionMinutes`: 390, or 210 on a half day). Anything else is
  *      incomplete: what is valid is written, and the session is reported.
  */
@@ -41,7 +59,6 @@ import type { InternalSymbol } from '../../src/types/market-internals.js';
 import {
   cashSessionMinutes,
   priorTradingDay,
-  isTradingDay,
 } from '../../src/data/marketHours.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
 import { sessionWindowIso } from './closed-buckets.js';
@@ -58,10 +75,11 @@ export const SETTLE_SYMBOLS: readonly InternalSymbol[] = [
 ];
 
 /**
- * Sessions each run covers, counted back from the newest settled one. Self
- * heal: a session whose series was not final the same evening (the check
- * after the close found it incomplete or clamped), or a run that did not
- * happen, is fetched and written again by the next four evenings.
+ * Sessions each run covers, counted back from the session before its own
+ * date. Self heal: a session whose series came back incomplete or clamped the
+ * evening after it (each session is first written by the next weekday
+ * evening's run), or a run that did not happen, is fetched and written again
+ * by the next four evenings.
  */
 export const SETTLE_SESSIONS = 5;
 
@@ -188,20 +206,24 @@ export interface SessionRowCount {
 // ── Sessions and the request ────────────────────────────────
 
 /**
- * The `count` newest sessions that are over at `now`, oldest first. Today
- * counts only once its close (13:00 ET on a half day) has passed: before it
- * the series is still being written. Weekends and holidays are skipped.
+ * The `count` newest trading sessions before the run's ET date, oldest first.
+ * The run's own date never counts, whatever the clock says: its series is not
+ * final at the 22:30 UTC run (see the module header). Each session is written
+ * by the next weekday evening's run, so Friday's is written by Monday's.
+ * Weekends and holidays are skipped. "The run's date" is the ET date, not the
+ * UTC one: a forced run at 02:00 UTC is still the previous ET evening.
+ * Known limit: the rule follows the calendar, not elapsed time. After midnight
+ * ET the previous session counts as settled although it ended only hours ago,
+ * so a manual backfill started then can store a session Schwab has not
+ * finalized (the next evening's run overwrites it). The cron never runs in
+ * that gap.
  */
 export function settleSessions(
   now: Date,
   count: number = SETTLE_SESSIONS,
 ): string[] {
-  const today = getETDateStr(now);
-  const todayIsOver =
-    isTradingDay(today) &&
-    now.getTime() >= Date.parse(sessionWindowIso(today).closeIso);
   const sessions: string[] = [];
-  let day = todayIsOver ? today : priorTradingDay(today);
+  let day = priorTradingDay(getETDateStr(now));
   while (sessions.length < count) {
     sessions.unshift(day);
     day = priorTradingDay(day);
@@ -419,37 +441,6 @@ export function sessionProblems(plan: SymbolPlan): SessionProblem[] {
     });
   }
   return problems;
-}
-
-/**
- * Split session problems into the ones to raise and the ones still pending.
- *
- * Schwab's SAME-day settled series is not final at the 22:30 UTC run for every
- * symbol. Observed in production on 2026-11-09 and 2026-11-10 (Sentry issue
- * SENTRY-EMERALD-DESERT-KJ, "settled series unusable for session(s)"): both
- * evenings the error fired for today's own session only (11-10: `$TICK`
- * `tick_clamped` with 0 bars, `$ADD` and `$VOLD` `incomplete` with 0 bars),
- * and the next evening's run found 11-09 complete for all four symbols. So a
- * problem on the newest session, when that session is the run's own ET date,
- * is *pending*: the next run heals it, and an error now would be noise. A
- * problem on any older session has had a full night to settle and is
- * `unusable`: that is the Sentry error. Before the close the window holds no
- * session of today (`settleSessions`), and on a forced weekend run the newest
- * session is a day or more old, so neither is ever pending.
- */
-export function splitPendingProblems(
-  problems: readonly SessionProblem[],
-  sessions: readonly string[],
-  today: string,
-): { pending: SessionProblem[]; unusable: SessionProblem[] } {
-  const newest = sessions.at(-1);
-  const pending: SessionProblem[] = [];
-  const unusable: SessionProblem[] = [];
-  for (const problem of problems) {
-    const isPending = problem.date === newest && problem.date === today;
-    (isPending ? pending : unusable).push(problem);
-  }
-  return { pending, unusable };
 }
 
 /** The symbol-sessions stored all-zero over more than ALL_ZERO_MIN_ROWS rows. */

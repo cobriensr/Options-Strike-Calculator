@@ -240,13 +240,14 @@ describe('resolveSessions', () => {
     ...overrides,
   });
 
-  it("without --from: the cron's own window, the last five sessions", () => {
+  it("without --from: the cron's own window, the last five sessions before the run's own date", () => {
+    // NOW is Friday 11-06 17:30 ET, after the close: 11-06 itself is left out.
     expect(resolveSessions(args({}), NOW)).toEqual([
+      '2026-10-30',
       '2026-11-02',
       '2026-11-03',
       '2026-11-04',
       '2026-11-05',
-      '2026-11-06',
     ]);
   });
 
@@ -269,19 +270,35 @@ describe('resolveSessions', () => {
   it('--from alone runs up to the newest settled session', () => {
     expect(resolveSessions(args({ from: '2026-11-05' }), NOW)).toEqual([
       '2026-11-05',
-      '2026-11-06',
     ]);
   });
 
-  it('refuses a session still being traded', () => {
-    // 20:00Z on Friday 11-06 is 15:00 ET: the session is not over.
-    expect(() =>
-      resolveSessions(
-        args({ from: '2026-11-05', to: '2026-11-06' }),
-        new Date('2026-11-06T20:00:00Z'),
-      ),
-    ).toThrow('is after the newest settled session 2026-11-05');
+  it("--from at the run's own date has no settled session to run", () => {
+    expect(() => resolveSessions(args({ from: '2026-11-06' }), NOW)).toThrow(
+      'no trading day from 2026-11-06 to 2026-11-05',
+    );
   });
+
+  it.each([
+    ['in session', '2026-11-06T20:00:00Z'],
+    ['after the close', '2026-11-06T22:30:00Z'],
+    ['the previous ET evening at 02:00 UTC', '2026-11-07T02:00:00Z'],
+  ])(
+    "refuses --to equal to the run's own ET date (%s), whatever the clock says",
+    (_label, iso) => {
+      // The own date is Friday 11-06 in every row (20:00Z is 15:00 ET, 02:00Z
+      // on 11-07 is 21:00 ET on 11-06). Its series is not settled: the newest
+      // settled session is 11-05.
+      expect(() =>
+        resolveSessions(
+          args({ from: '2026-11-05', to: '2026-11-06' }),
+          new Date(iso),
+        ),
+      ).toThrow(
+        '--to 2026-11-06 is after the newest settled session 2026-11-05',
+      );
+    },
+  );
 
   it('refuses a window with no trading day', () => {
     // A Saturday and a Sunday.

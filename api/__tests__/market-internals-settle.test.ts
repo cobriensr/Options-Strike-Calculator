@@ -28,9 +28,7 @@ import {
   pricehistoryPath,
   sessionProblems,
   settleSessions,
-  splitPendingProblems,
   type InternalBarRow,
-  type SessionProblem,
   type SettleCandle,
 } from '../_lib/market-internals-settle.js';
 
@@ -65,15 +63,34 @@ const EST_OPEN = '2026-11-06T14:30:00Z';
 const FULL_DAY = 390;
 
 describe('SETTLE_SESSIONS', () => {
-  it('is 5: a session that is not final the same evening, or a missed run, heals within the week', () => {
+  it('is 5: a missed run, or a session Schwab had not finalized, is written again by the next four runs', () => {
     expect(SETTLE_SESSIONS).toBe(5);
   });
 });
 
+// The window is the sessions BEFORE the run's own ET date, whatever the clock
+// says: the run's own session is never final at 22:30 UTC, and its $TRIN
+// comes back complete but at the wrong scale (spec
+// docs/superpowers/specs/2026-12-06-market-internals-same-day-design.md).
 describe('settleSessions', () => {
-  it('after the Friday close: the five sessions ending that day, oldest first', () => {
-    // 2026-11-06T22:30Z is 17:30 EST.
-    expect(settleSessions(new Date('2026-11-06T22:30:00Z'))).toEqual([
+  const WEEK_BEFORE_11_06 = [
+    '2026-10-30',
+    '2026-11-02',
+    '2026-11-03',
+    '2026-11-04',
+    '2026-11-05',
+  ];
+
+  it('a 22:30 UTC weekday run ends at the prior trading day, not its own', () => {
+    // 2026-11-06T22:30Z is 17:30 EST on Friday: the close has passed, and
+    // Friday's own session is still left out.
+    expect(settleSessions(new Date('2026-11-06T22:30:00Z'))).toEqual(
+      WEEK_BEFORE_11_06,
+    );
+  });
+
+  it('a Monday run ends at Friday: each session is written by the next weekday evening', () => {
+    expect(settleSessions(new Date('2026-11-09T22:30:00Z'))).toEqual([
       '2026-11-02',
       '2026-11-03',
       '2026-11-04',
@@ -82,8 +99,42 @@ describe('settleSessions', () => {
     ]);
   });
 
-  it('on a Saturday (forced run): the five sessions ending the day before', () => {
-    expect(settleSessions(new Date('2026-11-07T15:00:00Z'))).toEqual([
+  it('the run date is the ET date, not the UTC date: a forced run at 02:00 UTC is still the previous ET evening', () => {
+    // 2026-11-07T02:00Z is Friday 21:00 EST. Its UTC date is Saturday, whose
+    // prior trading day is Friday: reading the UTC date would end at 11-06.
+    expect(settleSessions(new Date('2026-11-07T02:00:00Z'))).toEqual(
+      WEEK_BEFORE_11_06,
+    );
+  });
+
+  it('the ET midnight is the boundary: 23:59 ET still leaves out the run date, 00:00 ET counts it settled', () => {
+    // The known limit of the calendar rule (the spec's "Known limit"): the
+    // cron never runs here, a manual backfill after midnight ET does.
+    expect(settleSessions(new Date('2026-11-07T04:59:00Z')).at(-1)).toBe(
+      '2026-11-05',
+    );
+    expect(settleSessions(new Date('2026-11-07T05:00:00Z')).at(-1)).toBe(
+      '2026-11-06',
+    );
+  });
+
+  it.each([
+    ['before the open', '2026-11-06T13:00:00Z'],
+    ['in session', '2026-11-06T20:00:00Z'],
+    ['at the close', '2026-11-06T21:00:00Z'],
+    ['after the close', '2026-11-06T22:30:00Z'],
+  ])(
+    'the run date never counts, whatever the clock says (%s)',
+    (_label, iso) => {
+      expect(settleSessions(new Date(iso))).toEqual(WEEK_BEFORE_11_06);
+    },
+  );
+
+  it.each([
+    ['a forced Saturday run', '2026-11-07T15:00:00Z'],
+    ['a forced Sunday run', '2026-11-08T15:00:00Z'],
+  ])('%s ends at Friday', (_label, iso) => {
+    expect(settleSessions(new Date(iso))).toEqual([
       '2026-11-02',
       '2026-11-03',
       '2026-11-04',
@@ -92,19 +143,18 @@ describe('settleSessions', () => {
     ]);
   });
 
-  it('before the close: today is left out, its session is still being traded', () => {
-    // 20:00Z is 15:00 EST on Friday 11-06.
-    expect(settleSessions(new Date('2026-11-06T20:00:00Z'))).toEqual([
-      '2026-10-30',
-      '2026-11-02',
-      '2026-11-03',
-      '2026-11-04',
-      '2026-11-05',
+  it('a forced run on a holiday (Thanksgiving) ends at the day before it', () => {
+    expect(settleSessions(new Date('2026-11-26T22:30:00Z'))).toEqual([
+      '2026-11-19',
+      '2026-11-20',
+      '2026-11-23',
+      '2026-11-24',
+      '2026-11-25',
     ]);
   });
 
-  it('skips the Thanksgiving holiday and counts the Black Friday half day', () => {
-    expect(settleSessions(new Date('2026-11-27T22:30:00Z'))).toEqual([
+  it('skips the Thanksgiving holiday and counts the Black Friday half day once the run is past it', () => {
+    expect(settleSessions(new Date('2026-11-30T22:30:00Z'))).toEqual([
       '2026-11-20',
       '2026-11-23',
       '2026-11-24',
@@ -113,20 +163,32 @@ describe('settleSessions', () => {
     ]);
   });
 
-  it('a half day counts as closed from 13:00 ET, not 16:00', () => {
-    // 18:00Z is 13:00 EST on the half day.
-    expect(settleSessions(new Date('2026-11-27T18:00:00Z')).at(-1)).toBe(
-      '2026-11-27',
-    );
-    expect(settleSessions(new Date('2026-11-27T17:59:00Z')).at(-1)).toBe(
-      '2026-11-25',
-    );
+  it('a run on the half day itself leaves it out at 13:00 ET and after, as on any other day', () => {
+    // 2026-11-27 closes at 13:00 EST (18:00Z). The half-day close used to make
+    // the session count as over; now no clock time does.
+    for (const iso of [
+      '2026-11-27T17:59:00Z',
+      '2026-11-27T18:00:00Z',
+      '2026-11-27T22:30:00Z',
+    ]) {
+      expect(settleSessions(new Date(iso))).toEqual([
+        '2026-11-19',
+        '2026-11-20',
+        '2026-11-23',
+        '2026-11-24',
+        '2026-11-25',
+      ]);
+    }
   });
 
   it('takes a different count', () => {
     expect(settleSessions(new Date('2026-11-06T22:30:00Z'), 2)).toEqual([
+      '2026-11-04',
       '2026-11-05',
-      '2026-11-06',
+    ]);
+    // The backfill's `--to` ceiling asks for one: the newest settled session.
+    expect(settleSessions(new Date('2026-11-06T22:30:00Z'), 1)).toEqual([
+      '2026-11-05',
     ]);
   });
 });
@@ -500,55 +562,6 @@ describe('sessionProblems', () => {
         zeroBars: 1,
       },
     ]);
-  });
-});
-
-describe('splitPendingProblems', () => {
-  const problem = (symbol: string, date: string): SessionProblem => ({
-    symbol: symbol as SessionProblem['symbol'],
-    date,
-    kind: 'incomplete',
-    bars: 0,
-    expected: FULL_DAY,
-    zeroBars: 0,
-  });
-  const SESSIONS = ['2026-11-04', '2026-11-05', '2026-11-06'];
-
-  it("a problem on the newest session is pending only when that is the run's own ET day", () => {
-    const todays = problem('$ADD', '2026-11-06');
-
-    expect(splitPendingProblems([todays], SESSIONS, '2026-11-06')).toEqual({
-      pending: [todays],
-      unusable: [],
-    });
-    // A forced Saturday run: the newest session is a day old, so it is not.
-    expect(splitPendingProblems([todays], SESSIONS, '2026-11-07')).toEqual({
-      pending: [],
-      unusable: [todays],
-    });
-  });
-
-  it('a problem on any older session is unusable, and the two are told apart in one list', () => {
-    const old = problem('$VOLD', '2026-11-05');
-    const older = problem('$TRIN', '2026-11-04');
-    const todays = problem('$TICK', '2026-11-06');
-
-    expect(
-      splitPendingProblems([old, todays, older], SESSIONS, '2026-11-06'),
-    ).toEqual({ pending: [todays], unusable: [old, older] });
-  });
-
-  it('no problems, or an empty window, give nothing pending and nothing unusable', () => {
-    expect(splitPendingProblems([], SESSIONS, '2026-11-06')).toEqual({
-      pending: [],
-      unusable: [],
-    });
-    expect(
-      splitPendingProblems([problem('$ADD', '2026-11-06')], [], '2026-11-06'),
-    ).toEqual({
-      pending: [],
-      unusable: [problem('$ADD', '2026-11-06')],
-    });
   });
 });
 

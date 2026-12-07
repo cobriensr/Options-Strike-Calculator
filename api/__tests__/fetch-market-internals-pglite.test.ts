@@ -59,17 +59,22 @@ import { Sentry } from '../_lib/sentry.js';
 import { schwabFetch } from '../_lib/schwab-fetch.js';
 import type { InternalSymbol } from '../../src/types/market-internals.js';
 
-// Friday 2026-11-06 17:30 ET (EST): the five sessions are 11-02 .. 11-06.
+// Friday 2026-11-06 17:30 ET (EST). The run settles the five sessions BEFORE
+// its own date, so they are 10-30 .. 11-05; 11-06 itself is never stored.
 const SETTLE_TIME = new Date('2026-11-06T22:30:00.000Z');
+const RUN_DAY = '2026-11-06';
 const SESSIONS = [
+  '2026-10-30',
   '2026-11-02',
   '2026-11-03',
   '2026-11-04',
   '2026-11-05',
-  '2026-11-06',
 ];
 const SYMBOLS: InternalSymbol[] = ['$TICK', '$ADD', '$VOLD', '$TRIN'];
 const MIN = 60_000;
+
+/** A session's 09:30 ET open in UTC. 10-30 is still EDT (DST ends 11-01). */
+const openZ = (day: string): string => (day < '2026-11-01' ? '13:30' : '14:30');
 
 type Ohlc = [number, number, number, number];
 interface Bar {
@@ -95,17 +100,21 @@ const dayBars = (
   symbol: InternalSymbol,
   make: (symbol: InternalSymbol, i: number) => Ohlc = settled,
 ): Bar[] => {
-  const start = Date.parse(`${day}T14:30:00Z`);
+  const start = Date.parse(`${day}T${openZ(day)}:00Z`);
   return Array.from({ length: 390 }, (_, i) => {
     const [open, high, low, close] = make(symbol, i);
     return { datetime: start + i * MIN, open, high, low, close };
   });
 };
 
-/** Schwab's answer for every symbol; `make` may change a symbol-day. */
+/**
+ * Schwab's answer for every symbol over `days`; `make` may change a
+ * symbol-day. The default is the window's own sessions.
+ */
 function mockSchwab(
   make: (symbol: InternalSymbol, day: string) => Bar[] = (symbol, day) =>
     dayBars(day, symbol),
+  days: readonly string[] = SESSIONS,
 ) {
   vi.mocked(schwabFetch).mockImplementation(((path: string) => {
     const symbol = new URLSearchParams(path.split('?')[1]).get(
@@ -116,7 +125,7 @@ function mockSchwab(
       data: {
         symbol,
         empty: false,
-        candles: SESSIONS.flatMap((day) => make(symbol, day)),
+        candles: days.flatMap((day) => make(symbol, day)),
       },
     });
   }) as never);
@@ -195,7 +204,6 @@ const run = async () => {
     updated: number;
     unchanged: number;
     problems: Array<{ symbol: string; date: string; kind: string }>;
-    pending: Array<{ symbol: string; date: string; kind: string }>;
     allZero: Array<{ symbol: string; date: string }>;
     results: Array<{
       symbol: string;
@@ -341,42 +349,45 @@ describe('fetch-market-internals over real SQL', () => {
   });
 
   it('F9 regression: $ADD stored all zero is alerted by name although $TICK is healthy', async () => {
-    // Schwab's $ADD for 11-06 is all zero (every bar rejected), and the table
-    // still holds the old zero rows for it. $TICK is fine.
+    // Schwab's $ADD for 11-05, the window's newest session, is all zero (every
+    // bar rejected), and the table still holds the old zero rows for it.
+    // $TICK is fine.
     await seed(
       '$ADD',
-      dayBars('2026-11-06', '$ADD', () => [0, 0, 0, 0]),
+      dayBars('2026-11-05', '$ADD', () => [0, 0, 0, 0]),
     );
     mockSchwab((symbol, day) =>
-      symbol === '$ADD' && day === '2026-11-06'
+      symbol === '$ADD' && day === '2026-11-05'
         ? dayBars(day, symbol, () => [0, 0, 0, 0])
         : dayBars(day, symbol),
     );
 
     const out = await run();
 
-    // Partial because of the stored all-zero rows (the old cron's, from before
-    // the settle). Today's incomplete $ADD is pending, not a second alert.
+    // Partial, with both alerts: the incomplete $ADD session is an unusable
+    // problem (the newest session of the window is not special), and its
+    // stored all-zero rows (the old cron's, from before the settle) are a
+    // second, by-name alert.
     expect(out.status).toBe('partial');
     expect(out.allZero).toEqual([
-      expect.objectContaining({ symbol: '$ADD', date: '2026-11-06' }),
+      expect.objectContaining({ symbol: '$ADD', date: '2026-11-05' }),
     ]);
-    expect(out.problems).toEqual([]);
-    expect(out.pending).toEqual([
+    expect(out.problems).toEqual([
       expect.objectContaining({
         symbol: '$ADD',
-        date: '2026-11-06',
+        date: '2026-11-05',
         kind: 'incomplete',
       }),
     ]);
-    const alert = vi
-      .mocked(Sentry.captureMessage)
-      .mock.calls.find(
-        ([, o]) =>
-          (o as { tags: { stage: string } }).tags.stage === 'symbol_all_zero',
-      );
-    expect(alert).toBeDefined();
-    expect((alert![1] as { level: string }).level).toBe('error');
+    const alerts = vi.mocked(Sentry.captureMessage).mock.calls as unknown as [
+      string,
+      { level: string; tags: { stage: string } },
+    ][];
+    for (const stage of ['symbol_all_zero', 'session_problem']) {
+      const alert = alerts.find(([, o]) => o.tags.stage === stage);
+      expect(alert).toBeDefined();
+      expect(alert![1].level).toBe('error');
+    }
     // The other three symbols were still settled.
     expect(await count(`symbol <> '$ADD'`)).toBe(3 * 5 * 390);
     expect(await count(`symbol = '$ADD' AND close <> 0`)).toBe(4 * 390);
@@ -387,7 +398,8 @@ describe('fetch-market-internals over real SQL', () => {
       const [o, h, l, c] = settled(symbol, i);
       return [Math.max(o, 0), Math.max(h, 0), Math.max(l, 0), Math.max(c, 0)];
     };
-    // 11-05, a night old: a real problem, so an error and a partial run.
+    // 11-05 is the window's newest session: a problem there is an error and a
+    // partial run, like on any other session.
     mockSchwab((symbol, day) =>
       symbol === '$TICK' && day === '2026-11-05'
         ? dayBars(day, symbol, clamped)
@@ -404,7 +416,6 @@ describe('fetch-market-internals over real SQL', () => {
         kind: 'tick_clamped',
       }),
     ]);
-    expect(out.pending).toEqual([]);
     expect(
       await count(
         `symbol = '$TICK' AND ts >= '2026-11-05T14:30Z' AND ts < '2026-11-06T14:30Z'`,
@@ -413,42 +424,34 @@ describe('fetch-market-internals over real SQL', () => {
     expect(await count(`symbol = '$TICK'`)).toBe(4 * 390);
   });
 
-  it("today's own clamped $TICK session is pending: not stored, not an error, the run is a success", async () => {
-    // The 2026-11-10 pattern: at 22:30 UTC Schwab's same-day $TICK series is
-    // not final yet (clamped), and the next evening's run heals it.
-    const clamped = (symbol: InternalSymbol, i: number): Ohlc => {
-      const [o, h, l, c] = settled(symbol, i);
-      return [Math.max(o, 0), Math.max(h, 0), Math.max(l, 0), Math.max(c, 0)];
+  it("never stores the run's own session, even when Schwab's answer carries 390 bars of it with $TRIN at the wrong scale", async () => {
+    // The 2026-12-04 pattern: at 22:30 UTC the run's own session is not final.
+    // Its $TRIN comes back complete but at full float precision and the wrong
+    // scale (settled sessions are 2-decimal values around 0.8 to 1.2). The
+    // window ends at the session before the run's own date, so none of these
+    // bars may be stored, for any symbol.
+    const wrongTrin = (_symbol: InternalSymbol, i: number): Ohlc => {
+      const close = 0.011486158706247807 + i * 0.0005;
+      return [close, close, close, close];
     };
-    mockSchwab((symbol, day) =>
-      symbol === '$TICK' && day === '2026-11-06'
-        ? dayBars(day, symbol, clamped)
-        : dayBars(day, symbol),
+    mockSchwab(
+      (symbol, day) =>
+        day === RUN_DAY
+          ? dayBars(day, symbol, symbol === '$TRIN' ? wrongTrin : settled)
+          : dayBars(day, symbol),
+      [...SESSIONS, RUN_DAY],
     );
 
     const out = await run();
 
     expect(out.status).toBe('success');
     expect(out.problems).toEqual([]);
-    expect(out.pending).toEqual([
-      expect.objectContaining({
-        symbol: '$TICK',
-        date: '2026-11-06',
-        kind: 'tick_clamped',
-      }),
-    ]);
-    expect(
-      vi
-        .mocked(Sentry.captureMessage)
-        .mock.calls.filter(
-          ([, o]) =>
-            (o as { tags: { stage: string } }).tags.stage === 'session_problem',
-        ),
-    ).toEqual([]);
-    // The clamped session is still refused: nothing of it is stored.
-    expect(await count(`symbol = '$TICK' AND ts >= '2026-11-06T14:30Z'`)).toBe(
-      0,
-    );
-    expect(await count(`symbol = '$TICK'`)).toBe(4 * 390);
+    expect(out.allZero).toEqual([]);
+    // Nothing is stamped on the run's own date: 4 symbols x 5 sessions only.
+    expect(await count(`ts >= '2026-11-06T14:30Z'`)).toBe(0);
+    expect(await count()).toBe(4 * 5 * 390);
+    expect(await count(`symbol = '$TRIN' AND close <> 0.83`)).toBe(0);
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
   });
 });
