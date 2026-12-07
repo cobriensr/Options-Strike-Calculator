@@ -7,6 +7,7 @@
  */
 
 import { getDb } from './db.js';
+import { formatSigned } from './format-helpers.js';
 
 export interface NopeRow {
   ticker: string;
@@ -133,7 +134,10 @@ export function formatNopeForClaude(rows: NopeRow[]): string | null {
   if (rows.length >= 2) {
     const first = rows[0]!;
     const last = rows.at(-1)!;
-    const delta = last.nope - first.nope;
+    // The direction word and the regime follow the figure that prints, so
+    // a change of -4e-7 (printed "+0.000000") reads flat, not falling.
+    const delta = roundNope(last.nope - first.nope);
+    const lastNope = roundNope(last.nope);
     const dir = delta > 0 ? 'rising' : delta < 0 ? 'falling' : 'flat';
     const minutes = Math.round(
       (new Date(last.timestamp).getTime() -
@@ -141,17 +145,19 @@ export function formatNopeForClaude(rows: NopeRow[]): string | null {
         60_000,
     );
 
+    // Flips follow the printed figure too: a reading that rounds to zero has
+    // no sign, so it starts and ends no flip (as an exact zero starts none).
     let flips = 0;
     for (let i = 1; i < rows.length; i++) {
-      const prev = rows[i - 1]!.nope;
-      const curr = rows[i]!.nope;
+      const prev = roundNope(rows[i - 1]!.nope);
+      const curr = roundNope(rows[i]!.nope);
       if ((prev > 0 && curr < 0) || (prev < 0 && curr > 0)) flips++;
     }
 
     const regimeLabel =
-      last.nope > 0
+      lastNope > 0
         ? 'POSITIVE — dealers hedge by buying stock (bullish tape pressure)'
-        : last.nope < 0
+        : lastNope < 0
           ? 'NEGATIVE — dealers hedge by selling stock (bearish tape pressure)'
           : 'NEUTRAL';
 
@@ -165,8 +171,14 @@ export function formatNopeForClaude(rows: NopeRow[]): string | null {
   return lines.join('\n');
 }
 
+const NOPE_DIGITS = 6;
+
+/** `value` rounded to the digits NOPE prints with. */
+function roundNope(value: number): number {
+  return Number(value.toFixed(NOPE_DIGITS));
+}
+
+/** "+0.000123" / "-0.000123" / "N/A"; the sign follows the rounded figure. */
 function formatNope(value: number): string {
-  if (!Number.isFinite(value)) return 'N/A';
-  const sign = value >= 0 ? '+' : '';
-  return `${sign}${value.toFixed(6)}`;
+  return formatSigned(value, { digits: NOPE_DIGITS });
 }

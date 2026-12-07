@@ -181,11 +181,99 @@ describe('formatNopeForClaude', () => {
     expect(out).toContain('Sign flips: 3');
   });
 
-  it('formats zero NOPE without + prefix but with correct padding', () => {
+  // Call 6: a reading that prints as +0.000000 has no sign, so it starts and
+  // ends no flip, the way an exact zero starts and ends none.
+  it('counts no flip through a reading that rounds to zero', () => {
+    const out = formatNopeForClaude([
+      makeRow('2026-04-14T13:30:00.000Z', 0.0001),
+      makeRow('2026-04-14T13:31:00.000Z', -0.0000004),
+      makeRow('2026-04-14T13:32:00.000Z', 0.0001),
+    ]);
+
+    expect(out).toContain('NOPE: +0.000000');
+    expect(out).toContain('Sign flips: 0');
+  });
+
+  it('still counts a flip between two readings that print with a sign', () => {
+    const out = formatNopeForClaude([
+      makeRow('2026-04-14T13:30:00.000Z', 0.0001),
+      makeRow('2026-04-14T13:31:00.000Z', -0.0000004),
+      makeRow('2026-04-14T13:32:00.000Z', 0.0001),
+      makeRow('2026-04-14T13:33:00.000Z', -0.0000006),
+    ]);
+
+    expect(out).toContain('NOPE: -0.000001');
+    expect(out).toContain('Sign flips: 1');
+  });
+
+  it('formats zero NOPE with a + prefix and correct padding', () => {
     const rows = [makeRow('2026-04-14T13:30:00.000Z', 0)];
     const out = formatNopeForClaude(rows);
 
     expect(out).toContain('NOPE: +0.000000');
+  });
+
+  it('reports flat direction and a neutral regime for NOPE of exactly zero', () => {
+    const out = formatNopeForClaude([
+      makeRow('2026-04-14T13:30:00.000Z', 0),
+      makeRow('2026-04-14T13:35:00.000Z', 0),
+    ]);
+
+    expect(out).toContain('Direction (5 min): NOPE flat (Δ +0.000000)');
+    expect(out).toContain('Sign flips: 0');
+    expect(out).toContain('Current regime: NEUTRAL');
+    expect(out).not.toContain('POSITIVE');
+    expect(out).not.toContain('NEGATIVE');
+  });
+
+  // Repo-wide call 6: the sign follows the figure that prints.
+  it.each([
+    [-0.0000004, '+0.000000'],
+    [0.0000004, '+0.000000'],
+    [-0.0000006, '-0.000001'],
+    [0.0000006, '+0.000001'],
+    [-0.0001, '-0.000100'],
+  ])('prints NOPE %s as %s', (nope, printed) => {
+    const out = formatNopeForClaude([
+      makeRow('2026-04-14T13:30:00.000Z', nope),
+    ]);
+
+    expect(out).toContain(`NOPE: ${printed} (fill: ${printed})`);
+  });
+
+  it('calls a change that rounds to zero flat, not falling', () => {
+    // 0.0001 to 0.0000996: a change of -4e-7 prints as "Δ +0.000000".
+    const out = formatNopeForClaude([
+      makeRow('2026-04-14T13:30:00.000Z', 0.0001),
+      makeRow('2026-04-14T13:35:00.000Z', 0.0000996),
+    ]);
+
+    expect(out).toContain('NOPE flat (Δ +0.000000)');
+    expect(out).toContain('Current regime: POSITIVE');
+  });
+
+  it('calls a NOPE that prints as +0.000000 neutral, not negative', () => {
+    const out = formatNopeForClaude([
+      makeRow('2026-04-14T13:30:00.000Z', 0.0001),
+      makeRow('2026-04-14T13:35:00.000Z', -0.0000004),
+    ]);
+
+    expect(out).toContain('NOPE: +0.000000');
+    expect(out).toContain('NOPE falling (Δ -0.000100)');
+    expect(out).toContain('Current regime: NEUTRAL');
+    expect(out).not.toContain('NEGATIVE');
+  });
+
+  it('calls a NOPE that prints as +0.000000 neutral, not positive', () => {
+    const out = formatNopeForClaude([
+      makeRow('2026-04-14T13:30:00.000Z', -0.0001),
+      makeRow('2026-04-14T13:35:00.000Z', 0.0000004),
+    ]);
+
+    expect(out).toContain('NOPE: +0.000000');
+    expect(out).toContain('NOPE rising (Δ +0.000100)');
+    expect(out).toContain('Current regime: NEUTRAL');
+    expect(out).not.toContain('POSITIVE');
   });
 
   it('handles NaN defensively via formatNope', () => {
