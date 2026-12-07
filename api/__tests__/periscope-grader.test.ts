@@ -53,7 +53,9 @@ function defaultPlaybook(
     longTrigger: 5810,
     shortTrigger: 5790,
     regime: 'drift-and-cap',
-    bias: 'long',
+    // The stored vocabulary (PeriscopeBias in periscope-db.ts), not the
+    // spec's `long`/`short`.
+    bias: 'long-only',
     recommended: [],
     avoid: [],
     gammaFloor: 5780,
@@ -94,28 +96,64 @@ function flatCandlesAt(
   );
 }
 
+/** Slot bar flat at 5800, then one 15:00 bar that closes at `eodClose`. */
+function openThenEod(eodClose: number): Candle[] {
+  return [
+    candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
+    candle({ hourCT: 15, minute: 0, open: eodClose, close: eodClose }),
+  ];
+}
+
+// Bar sets shared by the trigger-fire and trade-sim tests. Both fire on the
+// 09:09 bar. With the default playbook (long trigger 5810, short trigger
+// 5790, floor 5780, ceiling 5820) the long entry is 5812 and the short entry
+// is 5790.
+const LONG_FIRE: Candle[] = [
+  candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
+  candle({ hourCT: 9, minute: 5, open: 5805, high: 5811, close: 5810 }),
+  candle({ hourCT: 9, minute: 6, open: 5810, close: 5811 }),
+  candle({ hourCT: 9, minute: 7, open: 5811, close: 5811 }),
+  candle({ hourCT: 9, minute: 8, open: 5811, close: 5810 }),
+  candle({ hourCT: 9, minute: 9, open: 5810, close: 5812 }),
+];
+const SHORT_FIRE: Candle[] = [
+  candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
+  candle({ hourCT: 9, minute: 5, open: 5795, low: 5789, close: 5790 }),
+  candle({ hourCT: 9, minute: 6, open: 5790, close: 5789 }),
+  candle({ hourCT: 9, minute: 7, open: 5789, close: 5788 }),
+  candle({ hourCT: 9, minute: 8, open: 5788, close: 5789 }),
+  candle({ hourCT: 9, minute: 9, open: 5789, close: 5790 }),
+];
+
+// A day that breaks the cone's lower bound (5780) and never goes above 5820.
+const BREACH_DOWN: Candle[] = [
+  candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
+  candle({ hourCT: 10, minute: 0, open: 5780, low: 5770, close: 5775 }),
+  candle({ hourCT: 15, minute: 0, open: 5775, close: 5776 }),
+];
+
 // ─── Bias ──────────────────────────────────────────────────────────
 
 describe('gradePlaybook: bias', () => {
-  it('grades long bias correct when EOD return positive', () => {
+  it('grades long-only bias correct when EOD return positive', () => {
     const grade = gradePlaybook(
       defaultArgs({
-        playbook: defaultPlaybook({ bias: 'long' }),
+        playbook: defaultPlaybook({ bias: 'long-only' }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
           candle({ hourCT: 15, minute: 0, open: 5830, close: 5830 }),
         ],
       }),
     );
-    expect(grade.biasCall).toBe('long');
+    expect(grade.biasCall).toBe('long-only');
     expect(grade.biasCorrect).toBe(true);
     expect(grade.biasObservedReturn).toBeCloseTo((5830 - 5800) / 5800, 6);
   });
 
-  it('grades long bias incorrect when EOD return negative', () => {
+  it('grades long-only bias incorrect when EOD return negative', () => {
     const grade = gradePlaybook(
       defaultArgs({
-        playbook: defaultPlaybook({ bias: 'long' }),
+        playbook: defaultPlaybook({ bias: 'long-only' }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
           candle({ hourCT: 15, minute: 0, open: 5770, close: 5770 }),
@@ -123,6 +161,112 @@ describe('gradePlaybook: bias', () => {
       }),
     );
     expect(grade.biasCorrect).toBe(false);
+  });
+
+  // Every value a stored playbook can carry (PeriscopeBias, the CHECK on
+  // periscope_analyses.bias). The grader once matched the spec's `long` and
+  // `short`, so every `long-only` / `short-only` playbook graded wrong
+  // (Neon, 2026-12-06: 20 rows, all bias_correct = false). Owner call 1
+  // (2026-12-06): `fade-only` is scored like `two-sided` (price stays inside
+  // the band), `no-trade` is ungraded. Open is 5800, so 0.2% is 11.6 pts.
+  it.each([
+    ['long-only', 5830, true],
+    ['long-only', 5770, false],
+    ['long-only', 5800, false],
+    ['short-only', 5770, true],
+    ['short-only', 5830, false],
+    ['short-only', 5800, false],
+    ['two-sided', 5805, true],
+    ['two-sided', 5850, false],
+    ['fade-only', 5805, true],
+    ['fade-only', 5795, true],
+    ['fade-only', 5811, true],
+    ['fade-only', 5812, false],
+    ['fade-only', 5788, false],
+    ['fade-only', 5850, false],
+    ['no-trade', 5830, null],
+    ['no-trade', 5770, null],
+    ['no-trade', 5800, null],
+  ])(
+    'bias %s with an EOD close of %d grades biasCorrect %s',
+    (bias, eodClose, expected) => {
+      const grade = gradePlaybook(
+        defaultArgs({
+          playbook: defaultPlaybook({ bias }),
+          spxCandles: openThenEod(eodClose),
+        }),
+      );
+      expect(grade.biasCall).toBe(bias);
+      expect(grade.biasCorrect).toBe(expected);
+      // The return is recorded even when the call is ungraded.
+      expect(grade.biasObservedReturn).toBeCloseTo((eodClose - 5800) / 5800, 6);
+    },
+  );
+
+  // `long` / `short` are the spec's words, never stored: a label outside the
+  // stored vocabulary is ungraded (null), like an unmapped regime or an
+  // unknown structure, not counted as a wrong call.
+  it.each(['long', 'short', 'bogus', ''])(
+    'leaves the unrecognized bias label "%s" ungraded, not wrong',
+    (bias) => {
+      const grade = gradePlaybook(
+        defaultArgs({
+          playbook: defaultPlaybook({ bias }),
+          spxCandles: openThenEod(5830),
+        }),
+      );
+      expect(grade.biasCall).toBe(bias);
+      expect(grade.biasCorrect).toBeNull();
+      expect(grade.biasObservedReturn).toBeCloseTo((5830 - 5800) / 5800, 6);
+    },
+  );
+
+  it('leaves a missing bias ungraded but still records the return', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({ bias: null }),
+        spxCandles: [
+          candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
+          candle({ hourCT: 15, minute: 0, open: 5810, close: 5810 }),
+        ],
+      }),
+    );
+    expect(grade.biasCall).toBeNull();
+    expect(grade.biasCorrect).toBeNull();
+    expect(grade.biasObservedReturn).toBeCloseTo(10 / 5800, 6);
+  });
+
+  it('measures the return from the first SPX bar open when the playbook has no spot', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({ spot: null, bias: 'long-only' }),
+        spxCandles: openThenEod(5830),
+      }),
+    );
+    expect(grade.biasObservedReturn).toBeCloseTo(30 / 5800, 6);
+    expect(grade.biasCorrect).toBe(true);
+  });
+
+  it('records no return and grades nothing when the slot spot is 0 (no spot, no bars)', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({
+          spot: null,
+          charmZero: 5800,
+          charmDriftDirection: null,
+          recommended: ['iron_condor'],
+          avoid: ['iron_condor'],
+        }),
+        spxCandles: [],
+      }),
+    );
+    expect(grade.eodClose).toBeNull();
+    expect(grade.biasObservedReturn).toBeNull();
+    expect(grade.biasCorrect).toBeNull();
+    // A slot spot of 0 switches the charm-zero fallback off.
+    expect(grade.charmDriftCall).toBeNull();
+    expect(grade.recommendedStructuresCorrect).toEqual({});
+    expect(grade.avoidStructuresCorrect).toEqual({});
   });
 
   it('grades two-sided bias correct when |return| < 0.2%', () => {
@@ -557,6 +701,153 @@ describe('gradePlaybook: trade sims', () => {
     expect(sims.some((s) => s.asset === 'ES' && s.side === 'long')).toBe(true);
     expect(sims.some((s) => s.asset === 'NQ' && s.side === 'long')).toBe(true);
   });
+
+  // Short side: with the default playbook the short stop is the long trigger
+  // (5810) and the target is the gamma floor (5780); entry is 5790.
+  it('short sim hits the stop → exit_reason=stop, negative pnl', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        spxCandles: [
+          ...SHORT_FIRE,
+          // High reaches the 5810 stop. It also touches the long trigger,
+          // but no five-bar window follows, so no long fire.
+          candle({
+            hourCT: 9,
+            minute: 10,
+            open: 5795,
+            high: 5812,
+            low: 5794,
+            close: 5805,
+          }),
+        ],
+      }),
+    );
+    expect(grade.shortFired).toBe(true);
+    expect(grade.longFired).toBe(false);
+    const sim = grade.tradeSims.find(
+      (s) => s.asset === 'SPX' && s.side === 'short',
+    );
+    expect(sim).toBeDefined();
+    expect(sim!.entryPrice).toBe(5790);
+    expect(sim!.exitReason).toBe('stop');
+    expect(sim!.exitPrice).toBe(5810);
+    expect(sim!.pnlPct).toBeCloseTo((5790 - 5810) / 5790, 8);
+    expect(sim!.durationMin).toBe(1);
+  });
+
+  it('short sim hits the target → exit_reason=target, positive pnl', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        spxCandles: [
+          ...SHORT_FIRE,
+          candle({
+            hourCT: 9,
+            minute: 10,
+            open: 5789,
+            high: 5790,
+            low: 5779,
+            close: 5781,
+          }),
+        ],
+      }),
+    );
+    const sim = grade.tradeSims.find(
+      (s) => s.asset === 'SPX' && s.side === 'short',
+    );
+    expect(sim).toBeDefined();
+    expect(sim!.exitReason).toBe('target');
+    expect(sim!.exitPrice).toBe(5780);
+    expect(sim!.pnlPct).toBeCloseTo((5790 - 5780) / 5790, 8);
+    expect(sim!.durationMin).toBe(1);
+  });
+
+  it('short sim that touches neither level exits at the last close → exit_reason=eod, a rise is a loss', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        spxCandles: [
+          ...SHORT_FIRE,
+          candle({ hourCT: 15, minute: 0, open: 5793, close: 5795 }),
+        ],
+      }),
+    );
+    const sim = grade.tradeSims.find(
+      (s) => s.asset === 'SPX' && s.side === 'short',
+    );
+    expect(sim).toBeDefined();
+    expect(sim!.exitReason).toBe('eod');
+    expect(sim!.exitPrice).toBe(5795);
+    expect(sim!.pnlPct).toBeCloseTo((5790 - 5795) / 5790, 8);
+    expect(sim!.pnlPct).toBeLessThan(0);
+  });
+
+  it('stops a long at the gamma floor when there is no short trigger', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({ shortTrigger: null }),
+        spxCandles: [
+          ...LONG_FIRE,
+          // Low 5775 is under the floor (5780), the stop that stands in for
+          // the missing short trigger. The 5790 short trigger would stop at
+          // 5790.
+          candle({
+            hourCT: 9,
+            minute: 30,
+            open: 5790,
+            high: 5795,
+            low: 5775,
+            close: 5778,
+          }),
+        ],
+      }),
+    );
+    const sim = grade.tradeSims.find(
+      (s) => s.asset === 'SPX' && s.side === 'long',
+    );
+    expect(sim).toBeDefined();
+    expect(sim!.exitReason).toBe('stop');
+    expect(sim!.exitPrice).toBe(5780);
+  });
+
+  // A trigger fired, but a trade without both levels is not invented: the
+  // fire flag is set and no sim row exists.
+  it.each([
+    [
+      'long without a stop (no short trigger, no floor)',
+      LONG_FIRE,
+      { shortTrigger: null, gammaFloor: null },
+      'longFired',
+    ],
+    [
+      'long without a target (no ceiling)',
+      LONG_FIRE,
+      { gammaCeiling: null },
+      'longFired',
+    ],
+    [
+      'short without a stop (no long trigger, no ceiling)',
+      SHORT_FIRE,
+      { longTrigger: null, gammaCeiling: null },
+      'shortFired',
+    ],
+    [
+      'short without a target (no floor)',
+      SHORT_FIRE,
+      { gammaFloor: null },
+      'shortFired',
+    ],
+  ] as const)(
+    'records no sim for a fired %s',
+    (_name, bars, overrides, firedFlag) => {
+      const grade = gradePlaybook(
+        defaultArgs({
+          playbook: defaultPlaybook({ ...overrides }),
+          spxCandles: [...bars],
+        }),
+      );
+      expect(grade[firedFlag]).toBe(true);
+      expect(grade.tradeSims).toEqual([]);
+    },
+  );
 });
 
 // ─── IC blown ──────────────────────────────────────────────────────
@@ -637,7 +928,7 @@ describe('gradePlaybook: structures', () => {
     const grade = gradePlaybook(
       defaultArgs({
         playbook: defaultPlaybook({
-          bias: 'short',
+          bias: 'short-only',
           recommended: ['debit_put_spread'],
         }),
         spxCandles: [
@@ -718,6 +1009,17 @@ describe('gradePlaybook: structures', () => {
       }),
     );
     expect(grade.avoidStructuresCorrect['iron_condor']).toBe(true);
+  });
+
+  it('keeps an avoided structure it cannot grade as null (not inverted into true)', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({ avoid: ['not_a_structure'] }),
+        spxCandles: openThenEod(5801),
+      }),
+    );
+    expect(grade.eodClose).toBe(5801);
+    expect(grade.avoidStructuresCorrect).toEqual({ not_a_structure: null });
   });
 });
 
@@ -849,6 +1151,148 @@ describe('gradePlaybook: regime', () => {
     expect(grade.regimeObserved).toBe('pin');
     expect(grade.regimeCorrect).toBe(true);
   });
+
+  it('anchors the pin on the charm zero when the playbook has no magnet', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({
+          regime: 'pin',
+          magnet: null,
+          charmZero: 5800,
+          charmDriftDirection: null,
+        }),
+        spxCandles: [
+          candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
+          candle({ hourCT: 15, minute: 0, open: 5802, close: 5802 }),
+        ],
+      }),
+    );
+    expect(grade.regimeObserved).toBe('pin');
+    expect(grade.regimeCorrect).toBe(true);
+  });
+
+  it('observes no pin without an anchor: a close at the open is mixed', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({
+          regime: 'pin',
+          magnet: null,
+          charmZero: null,
+          bias: 'two-sided',
+        }),
+        spxCandles: [
+          candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
+          candle({ hourCT: 15, minute: 0, open: 5802, close: 5802 }),
+        ],
+      }),
+    );
+    expect(grade.regimeObserved).toBe('mixed');
+    expect(grade.regimeCorrect).toBe(false);
+  });
+
+  it.each(['cone-breach-down', 'gap-and-rug', 'gap-and-flush', 'cone-breach'])(
+    'grades a `%s` call correct when only the lower cone bound breaks',
+    (regime) => {
+      const grade = gradePlaybook(
+        defaultArgs({
+          playbook: defaultPlaybook({ regime }),
+          spxCandles: BREACH_DOWN,
+        }),
+      );
+      expect(grade.regimeObserved).toBe('cone-breach-down');
+      expect(grade.regimeCorrect).toBe(true);
+    },
+  );
+
+  // G02-S3: the drift check read playbook.spot, while the bias and charm
+  // checks use the slot spot the grader resolves (the first SPX bar's open
+  // when the playbook has none). A playbook with no spot graded bias correct
+  // but never observed drift-and-cap.
+  it('observes drift-and-cap from the resolved slot spot when the playbook has no spot', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({
+          spot: null,
+          magnet: null,
+          charmZero: null,
+          bias: 'long-only',
+          regime: 'drift-and-cap',
+        }),
+        spxCandles: [
+          candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
+          candle({ hourCT: 15, minute: 0, open: 5810, close: 5810 }),
+        ],
+      }),
+    );
+    expect(grade.biasCorrect).toBe(true);
+    expect(grade.regimeObserved).toBe('drift-and-cap');
+    expect(grade.regimeCorrect).toBe(true);
+  });
+
+  it('observes drift-and-cap for a short-only call that drifts down inside the cone', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({
+          bias: 'short-only',
+          magnet: null,
+          charmZero: null,
+          regime: 'drift-and-cap',
+        }),
+        spxCandles: openThenEod(5790),
+      }),
+    );
+    expect(grade.regimeObserved).toBe('drift-and-cap');
+    expect(grade.regimeCorrect).toBe(true);
+  });
+
+  it('does not observe drift-and-cap when the move is against the call', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({
+          bias: 'long-only',
+          magnet: null,
+          charmZero: null,
+          regime: 'drift-and-cap',
+        }),
+        spxCandles: openThenEod(5790),
+      }),
+    );
+    expect(grade.regimeObserved).toBe('mixed');
+    expect(grade.regimeCorrect).toBe(false);
+  });
+
+  // Only a directional call can observe drift-and-cap. A fade or a no-trade
+  // call that sees a directional move inside the cone is mixed.
+  it.each(['fade-only', 'no-trade'])(
+    'observes mixed, not drift-and-cap, for a `%s` call on a directional day',
+    (bias) => {
+      const grade = gradePlaybook(
+        defaultArgs({
+          playbook: defaultPlaybook({ bias, magnet: null, charmZero: null }),
+          spxCandles: openThenEod(5810),
+        }),
+      );
+      expect(grade.regimeObserved).toBe('mixed');
+    },
+  );
+
+  it('does not divide by a slot spot of 0 when classifying drift-and-cap', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({
+          spot: 0,
+          bias: 'long-only',
+          magnet: null,
+          charmZero: null,
+        }),
+        spxCandles: openThenEod(5810),
+      }),
+    );
+    // A zero spot would give an infinite return that "confirms" any long.
+    expect(grade.biasObservedReturn).toBeNull();
+    expect(grade.biasCorrect).toBeNull();
+    expect(grade.regimeObserved).toBe('mixed');
+  });
 });
 
 // ─── Charm drift ───────────────────────────────────────────────────
@@ -904,6 +1348,44 @@ describe('gradePlaybook: charm drift', () => {
     );
     expect(grade.charmDriftCorrect).toBe(true);
   });
+
+  it('predicts down when charmZero < spot, grades correct on a down move', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({
+          spot: 5800,
+          charmZero: 5790,
+          charmDriftDirection: null,
+        }),
+        spxCandles: [
+          candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
+          candle({ hourCT: 9, minute: 30, open: 5795, close: 5793 }),
+        ],
+      }),
+    );
+    expect(grade.charmDriftCall).toBe('down');
+    // 5793 vs 5800 is -0.12%, beyond the 0.05% noise band.
+    expect(grade.charmDriftObservedPct).toBeCloseTo((5793 - 5800) / 5800, 8);
+    expect(grade.charmDriftCorrect).toBe(true);
+  });
+
+  it('makes no charm call without an explicit direction or a charm zero', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({
+          charmZero: null,
+          charmDriftDirection: null,
+        }),
+        spxCandles: [
+          candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
+          candle({ hourCT: 9, minute: 30, open: 5803, close: 5803 }),
+        ],
+      }),
+    );
+    expect(grade.charmDriftCall).toBeNull();
+    expect(grade.charmDriftObservedPct).toBeNull();
+    expect(grade.charmDriftCorrect).toBeNull();
+  });
 });
 
 // ─── Grader version + plumbing ─────────────────────────────────────
@@ -912,6 +1394,13 @@ describe('gradePlaybook: meta + smoke', () => {
   it('stamps the current GRADER_VERSION on every grade', () => {
     const grade = gradePlaybook(defaultArgs());
     expect(grade.graderVersion).toBe(GRADER_VERSION);
+  });
+
+  // The stored-bias vocabulary and the regime's slot spot changed the
+  // rubric (owner call 1, G02-S3), so grades written by version 1 stay put
+  // and the re-grade lands beside them as version 2.
+  it('is rubric version 2', () => {
+    expect(GRADER_VERSION).toBe(2);
   });
 
   it('returns null bias when EOD close cannot be resolved (no candles)', () => {

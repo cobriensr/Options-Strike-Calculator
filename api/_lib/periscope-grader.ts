@@ -31,9 +31,9 @@ import { gradeStructureList } from './periscope-grader-structures.js';
 // ─── Playbook input shape ──────────────────────────────────────────
 
 /**
- * Subset of panel_payload that the grader consumes. Matches the shape
- * the auto-playbook runner writes (api/_lib/periscope-chat-runner.ts,
- * `mapStructuredToPanelPayload`). Optional fields → null when absent.
+ * Subset of panel_payload that the grader consumes. The auto-playbook
+ * runner that wrote it has been removed, and the stored rows still carry
+ * this shape. Optional fields → null when absent.
  */
 export interface GraderPlaybook {
   /** Spot at read time. Falls back to slotSpot from candles if null. */
@@ -42,6 +42,7 @@ export interface GraderPlaybook {
   longTrigger: number | null;
   shortTrigger: number | null;
   regime: string | null;
+  /** Stored vocabulary: long-only, short-only, fade-only, two-sided, no-trade. */
   bias: string | null;
   recommended: string[];
   avoid: string[];
@@ -105,6 +106,24 @@ interface BiasGrade {
   correct: boolean | null;
 }
 
+/**
+ * Grade the bias call against the slot-to-EOD return. The labels are the
+ * stored vocabulary (`PeriscopeBias` in periscope-db.ts, the CHECK on
+ * periscope_analyses.bias): `long-only`, `short-only`, `fade-only`,
+ * `two-sided`, `no-trade`. The grader once matched the spec's `long` and
+ * `short`, which no stored playbook carries, so every directional playbook
+ * graded wrong (GRADER_VERSION 2 fixes it).
+ *
+ *   - `long-only` / `short-only`: the return has the called sign.
+ *   - `two-sided` / `fade-only`: price stays inside the ±0.2% band (owner
+ *     call 1, 2026-12-06, for `fade-only`).
+ *   - `no-trade`: no call to grade, so ungraded (owner call 1).
+ *   - Any other label (panel_payload is JSON from outside this module):
+ *     ungraded too, as the regime and structure graders do, rather than
+ *     counted as a wrong call.
+ *
+ * The return is recorded whenever it can be computed, graded or not.
+ */
 function gradeBias(
   playbook: GraderPlaybook,
   slotSpot: number,
@@ -116,19 +135,21 @@ function gradeBias(
   if (playbook.bias == null)
     return { call: null, observedReturn: ret, correct: null };
   const { TWO_SIDED_RETURN_PCT } = GRADER_THRESHOLDS;
-  let correct: boolean;
+  let correct: boolean | null;
   switch (playbook.bias) {
-    case 'long':
+    case 'long-only':
       correct = ret > 0;
       break;
-    case 'short':
+    case 'short-only':
       correct = ret < 0;
       break;
     case 'two-sided':
+    case 'fade-only':
       correct = Math.abs(ret) < TWO_SIDED_RETURN_PCT;
       break;
     default:
-      correct = false; // unknown bias label
+      // `no-trade`, or a label outside the stored vocabulary.
+      correct = null;
   }
   return { call: playbook.bias, observedReturn: ret, correct };
 }
@@ -145,8 +166,10 @@ function classifyObservedRegime(args: {
   playbook: GraderPlaybook;
   candles: Candle[];
   eodClose: number | null;
+  /** The resolved slot spot (`gradePlaybook`), not `playbook.spot`. */
+  slotSpot: number;
 }): ObservedRegime | null {
-  const { playbook, candles, eodClose } = args;
+  const { playbook, candles, eodClose, slotSpot } = args;
   if (candles.length === 0 || eodClose == null) return null;
 
   const high = Math.max(...candles.map((c) => c.high));
@@ -171,15 +194,15 @@ function classifyObservedRegime(args: {
     return 'pin';
   }
 
-  // drift-and-cap = directional move that respected the cap.
-  if (coneHeld && playbook.bias != null && playbook.bias !== 'two-sided') {
-    const slotSpot = playbook.spot;
-    if (slotSpot != null && slotSpot !== 0) {
-      const ret = (eodClose - slotSpot) / slotSpot;
-      const directionalLong = playbook.bias === 'long' && ret > 0;
-      const directionalShort = playbook.bias === 'short' && ret < 0;
-      if (directionalLong || directionalShort) return 'drift-and-cap';
-    }
+  // drift-and-cap = directional move that respected the cap. Only a
+  // directional call (`long-only` / `short-only`) can observe it. The return
+  // is measured from the resolved slot spot, as `gradeBias` does, so a
+  // playbook with no spot of its own still classifies.
+  if (coneHeld && slotSpot !== 0) {
+    const ret = (eodClose - slotSpot) / slotSpot;
+    const directionalLong = playbook.bias === 'long-only' && ret > 0;
+    const directionalShort = playbook.bias === 'short-only' && ret < 0;
+    if (directionalLong || directionalShort) return 'drift-and-cap';
   }
 
   return 'mixed';
@@ -533,6 +556,7 @@ export function gradePlaybook(args: GradePlaybookArgs): Grade {
     playbook,
     candles: spx,
     eodClose,
+    slotSpot,
   });
   const regime = gradeRegime({ playbook, observed: observedRegime });
 

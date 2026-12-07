@@ -19,8 +19,17 @@ import { z } from 'zod';
  * input. The grading CLI writes this value into `periscope_grades.
  * grader_version` and the UNIQUE (periscope_analysis_id, grader_version)
  * constraint lets the new + old grades coexist for compare.
+ *
+ * History:
+ *   1  First rubric (2026-05-11). Matched the bias labels `long`/`short`,
+ *      which no stored playbook carries, so every `long-only`/`short-only`
+ *      playbook graded `bias_correct = false`; the drift-and-cap check read
+ *      `playbook.spot` instead of the resolved slot spot.
+ *   2  Bias graded on the stored vocabulary (`long-only`, `short-only`,
+ *      `fade-only` like `two-sided`, `no-trade` ungraded, anything else
+ *      ungraded); the regime check reads the resolved slot spot.
  */
-export const GRADER_VERSION = 1 as const;
+export const GRADER_VERSION = 2 as const;
 
 // ─── Trade simulation ──────────────────────────────────────────────
 
