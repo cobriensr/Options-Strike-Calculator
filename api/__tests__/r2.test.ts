@@ -109,6 +109,18 @@ describe('r2PutObject', () => {
     expect(sendMock).not.toHaveBeenCalled();
   });
 
+  it.each(Object.keys(R2_VARS))(
+    'names %s when it is the only var missing',
+    async (name) => {
+      vi.stubEnv(name, '');
+      const { r2HeadObject } = await loadR2();
+      await expect(r2HeadObject('k')).rejects.toThrow(
+        `R2 is not configured: ${name}`,
+      );
+      expect(sendMock).not.toHaveBeenCalled();
+    },
+  );
+
   it('works without R2_ACCOUNT_ID because api/ never reads it', async () => {
     vi.stubEnv('R2_ACCOUNT_ID', '');
     sendMock.mockResolvedValueOnce({});

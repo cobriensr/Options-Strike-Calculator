@@ -38,16 +38,17 @@ export interface R2HeadResult {
 }
 
 function readConfig(): R2Config {
-  const missing = R2_VARS.filter((name) => !optionalEnv(name));
-  if (missing.length > 0) {
+  // Each var is read once, and the check narrows the locals to string, so
+  // dropping a var from the check fails tsc instead of leaving a fallback.
+  const accessKeyId = optionalEnv('R2_ACCESS_KEY_ID');
+  const secretAccessKey = optionalEnv('R2_SECRET_ACCESS_KEY');
+  const endpoint = optionalEnv('R2_ENDPOINT_URL');
+  const bucket = optionalEnv('R2_BUCKET_FULLTAPE');
+  if (!accessKeyId || !secretAccessKey || !endpoint || !bucket) {
+    const missing = R2_VARS.filter((name) => !optionalEnv(name));
     throw new Error(`R2 is not configured: ${missing.join(', ')}`);
   }
-  return {
-    accessKeyId: optionalEnv('R2_ACCESS_KEY_ID') ?? '',
-    secretAccessKey: optionalEnv('R2_SECRET_ACCESS_KEY') ?? '',
-    endpoint: optionalEnv('R2_ENDPOINT_URL') ?? '',
-    bucket: optionalEnv('R2_BUCKET_FULLTAPE') ?? '',
-  };
+  return { accessKeyId, secretAccessKey, endpoint, bucket };
 }
 
 /** Per-call cap: a stalled socket must not eat the function's wall budget. */
