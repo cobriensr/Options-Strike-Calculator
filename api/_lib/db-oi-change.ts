@@ -6,6 +6,7 @@
  */
 
 import { getDb } from './db.js';
+import { fmtDp } from './format-helpers.js';
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -111,25 +112,7 @@ export function formatOiChangeForClaude(
     `  Net Premium: ${fmtPremium(netPremium)} (calls ${fmtPremium(callPremium)}, puts ${fmtPremium(putPremium)})`,
   );
 
-  // ── Aggressor direction ────────────────────────────────
-  let aggressorLabel: string;
-  let aggressorNote: string;
-  if (totalBidVol > 0 && totalAskVol / totalBidVol > 1.5) {
-    aggressorLabel = 'ASK-DOMINATED';
-    aggressorNote = 'new positions opened aggressively';
-  } else if (totalAskVol > 0 && totalBidVol / totalAskVol > 1.5) {
-    aggressorLabel = 'BID-DOMINATED';
-    aggressorNote = 'defensive or closing activity';
-  } else {
-    aggressorLabel = 'BALANCED';
-    aggressorNote = 'no clear aggressor bias';
-  }
-
-  const askBidRatio =
-    totalBidVol > 0 ? (totalAskVol / totalBidVol).toFixed(1) : 'INF';
-  lines.push(
-    `  Aggressor: ${aggressorLabel} (${askBidRatio}x ask/bid) — ${aggressorNote}`,
-  );
+  lines.push(aggressorLine(totalAskVol, totalBidVol));
 
   // ── Multi-leg percentage ───────────────────────────────
   const multiLegPct =
@@ -154,21 +137,7 @@ export function formatOiChangeForClaude(
     const oiStr = fmtSigned(row.oiDiff);
     const premStr = fmtPremium(row.prevTotalPremium);
 
-    let askBid: string;
-    if (row.prevBidVolume > 0) {
-      const ratio = row.prevAskVolume / row.prevBidVolume;
-      if (ratio > 1.5) {
-        askBid = `ask-heavy (${ratio.toFixed(1)}x)`;
-      } else if (ratio < 0.67) {
-        askBid = `bid-heavy (${ratio.toFixed(1)}x)`;
-      } else {
-        askBid = `balanced (${ratio.toFixed(1)}x)`;
-      }
-    } else if (row.prevAskVolume > 0) {
-      askBid = 'ask-only';
-    } else {
-      askBid = 'no vol data';
-    }
+    const askBid = contractAskBid(row.prevAskVolume, row.prevBidVolume);
 
     let distStr = '';
     if (currentSpx != null) {
@@ -192,17 +161,75 @@ export function formatOiChangeForClaude(
 
 // ── Helpers ──────────────────────────────────────────────────
 
-/** Format a number with +/- sign and commas. */
-function fmtSigned(value: number): string {
-  const sign = value >= 0 ? '+' : '';
-  return `${sign}${value.toLocaleString()}`;
+/**
+ * The "Aggressor:" line, from the total ask and bid volume of the sample.
+ *
+ * Two-sided volume prints the ask/bid ratio to one decimal, and the label
+ * reads that printed figure (call 6): a raw 1.54 prints "1.5x" and is not
+ * "> 1.5"; bid over ask is the inverse of the printed figure. One-sided
+ * volume has no ratio to print ("INFx" or "0.0x" beside BALANCED said the
+ * opposite of the data), so volume at one side only takes that side's label
+ * and names the missing side in words ("no bid volume"), and no volume at all
+ * has no label. The wording says what is absent, not that everything sits at
+ * one side: the totals are ask and bid volume only, with multi-leg volume in a
+ * separate bucket.
+ */
+function aggressorLine(totalAskVol: number, totalBidVol: number): string {
+  const line = (label: string, figure: string, note: string): string =>
+    `  Aggressor: ${label} (${figure}) — ${note}`;
+  const askNote = 'new positions opened aggressively';
+  const bidNote = 'defensive or closing activity';
+
+  const hasAsk = totalAskVol > 0;
+  const hasBid = totalBidVol > 0;
+  if (!hasAsk && !hasBid) return '  Aggressor: n/a (no ask or bid volume)';
+  if (!hasBid) return line('ASK-DOMINATED', 'no bid volume', askNote);
+  if (!hasAsk) return line('BID-DOMINATED', 'no ask volume', bidNote);
+
+  const ratio = (totalAskVol / totalBidVol).toFixed(1);
+  const figure = `${ratio}x ask/bid`;
+  if (Number(ratio) > 1.5) return line('ASK-DOMINATED', figure, askNote);
+  if (1 / Number(ratio) > 1.5) return line('BID-DOMINATED', figure, bidNote);
+  return line('BALANCED', figure, 'no clear aggressor bias');
 }
 
-/** Format a premium value for display (e.g., 142500000 -> "$142.5M"). */
+/**
+ * One contract's ask/bid tag. Two-sided volume is tagged from the ratio as
+ * printed, to one decimal (call 6); one-sided volume has no ratio, so it reads
+ * "ask-only" or "bid-only" (not "bid-heavy (0.0x)"), and none reads "no vol
+ * data".
+ */
+function contractAskBid(askVol: number, bidVol: number): string {
+  const hasAsk = askVol > 0;
+  const hasBid = bidVol > 0;
+  if (!hasAsk && !hasBid) return 'no vol data';
+  if (!hasBid) return 'ask-only';
+  if (!hasAsk) return 'bid-only';
+
+  const ratio = (askVol / bidVol).toFixed(1);
+  if (Number(ratio) > 1.5) return `ask-heavy (${ratio}x)`;
+  if (Number(ratio) < 0.67) return `bid-heavy (${ratio}x)`;
+  return `balanced (${ratio}x)`;
+}
+
+/**
+ * A count with a sign and commas: "+1,234", "-1,234", "0". The sign comes from
+ * the printed magnitude, so a figure that prints as zero has no side (call 6):
+ * 0.0004 and -0.0004 both read "0" (`toLocaleString` would print the second as
+ * "-0"). The locale is pinned to en-US: under a default locale with non-Latin
+ * digits the digit test below would never match and every sign would drop.
+ */
+function fmtSigned(value: number): string {
+  const magnitude = Math.abs(value).toLocaleString('en-US');
+  if (!/[1-9]/.test(magnitude)) return magnitude;
+  return `${value < 0 ? '-' : '+'}${magnitude}`;
+}
+
+/**
+ * A premium for display (e.g., 142500000 -> "$142.5M"), unsigned. The unit
+ * comes from the rounded figure (`fmtDp`), so 999,500 prints "$1.0M", not
+ * "$1000K" (call 6).
+ */
 function fmtPremium(value: number): string {
-  const abs = Math.abs(value);
-  if (abs >= 1_000_000_000) return `$${(abs / 1_000_000_000).toFixed(1)}B`;
-  if (abs >= 1_000_000) return `$${(abs / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `$${(abs / 1_000).toFixed(0)}K`;
-  return `$${abs.toFixed(0)}`;
+  return `$${fmtDp(value)}`;
 }

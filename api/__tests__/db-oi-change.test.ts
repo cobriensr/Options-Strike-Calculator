@@ -235,12 +235,87 @@ describe('formatOiChangeForClaude', () => {
     expect(result).toContain('no clear aggressor bias');
   });
 
-  it('shows INF ask/bid ratio when totalBidVol is 0', () => {
-    const rows = [makeRow({ prevAskVolume: 500, prevBidVolume: 0 })];
+  // The aggressor label reads the ratio printed beside it (repo-wide call 6),
+  // which is ask/bid to one decimal. A raw 1.54 prints 1.5x and is not "> 1.5";
+  // a raw 0.66 prints 0.7x, which is a bid/ask of 1.43, not "> 1.5". Each row
+  // is the raw ask and bid volume, the ratio they print as, and the label that
+  // printed ratio earns.
+  it.each([
+    { ask: 160, bid: 100, printed: '1.6', label: 'ASK-DOMINATED' },
+    { ask: 156, bid: 100, printed: '1.6', label: 'ASK-DOMINATED' },
+    { ask: 154, bid: 100, printed: '1.5', label: 'BALANCED' },
+    { ask: 150, bid: 100, printed: '1.5', label: 'BALANCED' },
+    { ask: 70, bid: 100, printed: '0.7', label: 'BALANCED' },
+    { ask: 66, bid: 100, printed: '0.7', label: 'BALANCED' },
+    { ask: 64, bid: 100, printed: '0.6', label: 'BID-DOMINATED' },
+    { ask: 60, bid: 100, printed: '0.6', label: 'BID-DOMINATED' },
+    { ask: 1, bid: 1000, printed: '0.0', label: 'BID-DOMINATED' },
+  ])(
+    'labels an ask/bid of $ask/$bid, printed $printed, as $label',
+    ({ ask, bid, printed, label }) => {
+      const result = formatOiChangeForClaude([
+        makeRow({ prevAskVolume: ask, prevBidVolume: bid }),
+      ]);
 
-    const result = formatOiChangeForClaude(rows)!;
+      expect(result).toContain(
+        `  Aggressor: ${label} (${printed}x ask/bid) — `,
+      );
+    },
+  );
 
-    expect(result).toContain('INF');
+  // A one-sided total has no ask/bid ratio to print (call 6): it used to print
+  // "INFx" or "0.0x" beside BALANCED. Volume at one side only is that side's
+  // label, with the missing side named in words ("no bid volume", not "all at
+  // ask": the totals leave multi-leg volume out), and no volume at all has no
+  // label.
+  it.each([
+    {
+      name: 'only ask volume',
+      volumes: [{ ask: 500, bid: 0 }],
+      line: '  Aggressor: ASK-DOMINATED (no bid volume) — new positions opened aggressively',
+    },
+    {
+      name: 'ask volume across several contracts and no bid volume',
+      volumes: [
+        { ask: 300, bid: 0 },
+        { ask: 200, bid: 0 },
+      ],
+      line: '  Aggressor: ASK-DOMINATED (no bid volume) — new positions opened aggressively',
+    },
+    {
+      name: 'only bid volume',
+      volumes: [{ ask: 0, bid: 500 }],
+      line: '  Aggressor: BID-DOMINATED (no ask volume) — defensive or closing activity',
+    },
+    {
+      name: 'no ask or bid volume',
+      volumes: [{ ask: 0, bid: 0 }],
+      line: '  Aggressor: n/a (no ask or bid volume)',
+    },
+  ])('describes $name in words, with no ratio', ({ volumes, line }) => {
+    const result = formatOiChangeForClaude(
+      volumes.map(({ ask, bid }) =>
+        makeRow({ prevAskVolume: ask, prevBidVolume: bid }),
+      ),
+    );
+
+    expect(result).toContain(`${line}\n`);
+    expect(result).not.toContain('INF');
+    expect(result).not.toContain('BALANCED');
+    expect(result).not.toMatch(/x ask\/bid/);
+  });
+
+  // The totals decide, not the rows: one contract all at the ask and one all at
+  // the bid make a two-sided total.
+  it('reads the totals, not the rows, for the aggressor', () => {
+    const result = formatOiChangeForClaude([
+      makeRow({ prevAskVolume: 500, prevBidVolume: 0 }),
+      makeRow({ prevAskVolume: 0, prevBidVolume: 500 }),
+    ]);
+
+    expect(result).toContain(
+      '  Aggressor: BALANCED (1.0x ask/bid) — no clear aggressor bias\n',
+    );
   });
 
   // ── Multi-leg percentage ───────────────────────────────
@@ -358,12 +433,47 @@ describe('formatOiChangeForClaude', () => {
     expect(result).toContain('balanced (1.0x)');
   });
 
+  // Same rule per contract: the tag reads the ratio printed beside it, so 1.54
+  // (prints 1.5x) is balanced and 0.66 (prints 0.7x) is balanced, not bid-heavy.
+  it.each([
+    { ask: 156, bid: 100, printed: '1.6x', tag: 'ask-heavy' },
+    { ask: 154, bid: 100, printed: '1.5x', tag: 'balanced' },
+    { ask: 150, bid: 100, printed: '1.5x', tag: 'balanced' },
+    { ask: 70, bid: 100, printed: '0.7x', tag: 'balanced' },
+    { ask: 67, bid: 100, printed: '0.7x', tag: 'balanced' },
+    { ask: 66, bid: 100, printed: '0.7x', tag: 'balanced' },
+    { ask: 64, bid: 100, printed: '0.6x', tag: 'bid-heavy' },
+    { ask: 60, bid: 100, printed: '0.6x', tag: 'bid-heavy' },
+    { ask: 1, bid: 1000, printed: '0.0x', tag: 'bid-heavy' },
+  ])(
+    'tags a contract with an ask/bid of $ask/$bid, printed $printed, as $tag',
+    ({ ask, bid, printed, tag }) => {
+      const result = formatOiChangeForClaude([
+        makeRow({ prevAskVolume: ask, prevBidVolume: bid }),
+      ]);
+
+      expect(result).toContain(` premium | ${tag} (${printed})`);
+    },
+  );
+
   it('shows ask-only when prevBidVolume is 0 but prevAskVolume > 0', () => {
     const rows = [makeRow({ prevAskVolume: 500, prevBidVolume: 0 })];
 
     const result = formatOiChangeForClaude(rows)!;
 
     expect(result).toContain('ask-only');
+  });
+
+  // The mirror of ask-only: no ask volume is not a ratio of "0.0x", and it must
+  // not read "bid-heavy" beside a figure that says nothing about the ask side.
+  it('shows bid-only when prevAskVolume is 0 but prevBidVolume > 0', () => {
+    const result = formatOiChangeForClaude([
+      makeRow({ prevAskVolume: 0, prevBidVolume: 500 }),
+    ]);
+
+    expect(result).toContain(' premium | bid-only');
+    expect(result).not.toContain('bid-heavy');
+    expect(result).not.toMatch(/\(0\.0x\)/);
   });
 
   it('shows no vol data when both ask and bid volumes are 0', () => {
@@ -431,20 +541,88 @@ describe('formatOiChangeForClaude', () => {
 
   // ── fmtSigned edge cases ───────────────────────────────
 
-  it('formats zero OI diff with + sign', () => {
-    const rows = [makeRow({ oiDiff: 0 })];
+  // The OI change's sign comes from the printed figure (repo-wide call 6,
+  // owner 2026-12-07): one that prints as zero has no side, so "0", never "+0"
+  // or "-0" (`toLocaleString` prints -0.0004 as "-0"). It reads the summary
+  // line and the contract row.
+  it.each([
+    [0, '0'],
+    [0.0004, '0'],
+    [-0.0004, '0'],
+    [1, '+1'],
+    [-1, '-1'],
+    [1234, '+1,234'],
+    [-1234, '-1,234'],
+  ])('prints an OI change of %s as %s', (oiDiff, printed) => {
+    const result = formatOiChangeForClaude([makeRow({ oiDiff })]);
 
-    const result = formatOiChangeForClaude(rows)!;
-
-    expect(result).toContain('+0 OI');
+    expect(result).toContain(`Net OI Change: ${printed} calls, `);
+    expect(result).toContain(`SPX 5800C: ${printed} OI |`);
   });
 
-  it('formats negative OI diff without extra sign', () => {
-    const rows = [makeRow({ oiDiff: -1234 })];
+  it('prints a put OI change that rounds to zero with no sign', () => {
+    const result = formatOiChangeForClaude([
+      makeRow({ isCall: true, oiDiff: 5 }),
+      makeRow({ isCall: false, oiDiff: -0.0004 }),
+    ]);
 
-    const result = formatOiChangeForClaude(rows)!;
+    expect(result).toContain('Net OI Change: +5 calls, 0 puts\n');
+    expect(result).toContain('SPX 5800P: 0 OI |');
+    expect(result).not.toMatch(/[+-]0 (calls|puts|OI)/);
+  });
 
-    expect(result).toContain('-1,234 OI');
+  // The figure prints through en-US whatever the process locale is. Under a
+  // locale with non-Latin digits ("٣٬٠٠٠") a digit test on the printed text
+  // never matches, so every non-zero change would lose its sign.
+  it('prints an OI change in en-US digits under a non-Latin default locale', () => {
+    const toLocaleString = Number.prototype.toLocaleString;
+    const spy = vi
+      .spyOn(Number.prototype, 'toLocaleString')
+      .mockImplementation(function (
+        this: number,
+        locales?: Intl.LocalesArgument,
+        options?: Intl.NumberFormatOptions,
+      ) {
+        return toLocaleString.call(this, locales ?? 'ar-EG', options);
+      });
+    try {
+      expect(formatOiChangeForClaude([makeRow({ oiDiff: -3000 })])).toContain(
+        'SPX 5800C: -3,000 OI |',
+      );
+      expect(formatOiChangeForClaude([makeRow({ oiDiff: 5000 })])).toContain(
+        'SPX 5800C: +5,000 OI |',
+      );
+      expect(formatOiChangeForClaude([makeRow({ oiDiff: 0 })])).toContain(
+        'SPX 5800C: 0 OI |',
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  // The premium rounds first, then takes its unit (repo-wide call 6, a known
+  // site from B2a): 999,500 prints "$1.0M", never "$1000K", and 999,960,000
+  // prints "$1.0B", never "$1000.0M".
+  it.each([
+    [0, '$0'],
+    [999.4, '$999'],
+    [999.5, '$1K'],
+    [999_499, '$999K'],
+    [999_500, '$1.0M'],
+    [999_999, '$1.0M'],
+    [999_949_999, '$999.9M'],
+    [999_960_000, '$1.0B'],
+    [142_500_000, '$142.5M'],
+    [1_500_000_000, '$1.5B'],
+  ])('prints a premium of %s as %s', (premium, printed) => {
+    const result = formatOiChangeForClaude([
+      makeRow({ prevTotalPremium: premium }),
+    ]);
+
+    expect(result).toContain(
+      `Net Premium: ${printed} (calls ${printed}, puts $0)\n`,
+    );
+    expect(result).toContain(`| ${printed} premium |`);
   });
 
   // ── Call/put premium split ─────────────────────────────
