@@ -15,6 +15,10 @@
  * values classic risk-on (numerator positive, denominator negative → stocks
  * up, bonds/gold down). Large negative values classic risk-off.
  *
+ * The regime, the composite thresholds and the ES/NQ flag are read off the
+ * figures the block prints (the composite to 2 decimals, each return to
+ * 0.01%), so a label never disagrees with the number beside it.
+ *
  * Auxiliary flags:
  *   - esNqDiverging — |ES_ret - NQ_ret| > 0.3% suggests tech is leading
  *     or lagging the broad market. Claude can use this to discount a
@@ -52,7 +56,7 @@ const LATEST_BAR_STALENESS_MS = 10 * 60 * 1000;
 /** Classification thresholds. */
 const COMPOSITE_RISK_ON_THRESHOLD = 1.5;
 const COMPOSITE_RISK_OFF_THRESHOLD = -1.5;
-const ES_NQ_DIVERGENCE_THRESHOLD = 0.003; // 0.3% absolute
+const ES_NQ_DIVERGENCE_BP = 30; // 0.3% absolute, in printed basis points
 const CL_SPIKE_THRESHOLD = 0.02; // 2% absolute 30-min move
 
 /**
@@ -154,7 +158,29 @@ async function symbolReturn(
   return returnFromLatest(symbol, now, lookbackMs, latest);
 }
 
-/** Classify the regime from components + flags. */
+// The regime and the ES/NQ flag are read off the figures the block prints, not
+// the raw values (repo-wide call 6): a composite of 1.504 prints "1.50" and is
+// not "> 1.5", and a return that prints "+0.00%" has no sign. Each helper below
+// is the printer's own rounding, so the two cannot drift.
+
+const formatPct = (v: number | null): string =>
+  fmtPct(v, { fromDecimal: true, digits: 2 });
+
+/** The composite as the block prints it (2 decimals). */
+const roundComposite = (v: number): number => Number(v.toFixed(2));
+
+/**
+ * A return in whole basis points as `formatPct` prints it: +0.20% is 20, and
+ * a return that prints +0.00% is 0, which has no sign. Whole numbers, so a
+ * threshold compare (20 - -10 > 30) has no float noise (0.02 * 100 - -0.28 *
+ * 100 is 30.000000000000004, past a gap of exactly 0.30%). A missing return
+ * prints "N/A" and reads NaN, which has no sign either: every `> 0` and `< 0`
+ * test on it is false.
+ */
+const printedBp = (v: number | null): number =>
+  Math.round(Number.parseFloat(formatPct(v)) * 100);
+
+/** Classify the regime from components + flags, on the printed figures. */
 function classify(args: {
   composite: number | null;
   esRet: number | null;
@@ -164,19 +190,17 @@ function classify(args: {
 }): CrossAssetRegime {
   if (args.clSpike) return 'MACRO-STRESS';
   if (args.composite == null || args.esRet == null) return 'MIXED';
-  if (
-    args.composite > COMPOSITE_RISK_ON_THRESHOLD &&
-    args.esRet > 0 &&
-    args.znRet != null &&
-    args.znRet < 0
-  ) {
+  const composite = roundComposite(args.composite);
+  const esBp = printedBp(args.esRet);
+  const znBp = printedBp(args.znRet);
+  const gcBp = printedBp(args.gcRet);
+  if (composite > COMPOSITE_RISK_ON_THRESHOLD && esBp > 0 && znBp < 0) {
     return 'RISK-ON';
   }
   if (
-    args.composite < COMPOSITE_RISK_OFF_THRESHOLD &&
-    args.esRet < 0 &&
-    ((args.znRet != null && args.znRet > 0) ||
-      (args.gcRet != null && args.gcRet > 0))
+    composite < COMPOSITE_RISK_OFF_THRESHOLD &&
+    esBp < 0 &&
+    (znBp > 0 || gcBp > 0)
   ) {
     return 'RISK-OFF';
   }
@@ -213,8 +237,9 @@ export async function computeCrossAssetRegime(
   // drop the section cleanly.
   if (es == null) return null;
 
+  // On the printed returns, in whole basis points (the block shows both).
   const esNqDiverging =
-    nq != null && Math.abs(es - nq) > ES_NQ_DIVERGENCE_THRESHOLD;
+    nq != null && Math.abs(printedBp(es) - printedBp(nq)) > ES_NQ_DIVERGENCE_BP;
   const clSpike = cl30m != null && Math.abs(cl30m) > CL_SPIKE_THRESHOLD;
 
   let composite: number | null = null;
@@ -246,9 +271,6 @@ export async function computeCrossAssetRegime(
 
 // ── Formatter ─────────────────────────────────────────────────
 
-const formatPct = (v: number | null): string =>
-  fmtPct(v, { fromDecimal: true, digits: 2 });
-
 /**
  * Format the regime result for injection into the analyze prompt.
  * Returns null when the result is null so the orchestrator can drop
@@ -265,7 +287,7 @@ export function formatCrossAssetRegimeForClaude(
   const compositeText =
     r.composite == null
       ? 'N/A (denominator too small)'
-      : Number(r.composite.toFixed(2)).toFixed(2);
+      : roundComposite(r.composite).toFixed(2);
   const lines: string[] = [];
   lines.push(`Regime: ${r.regime}`);
   lines.push(`Risk composite (ES+NQ)/(ZN-GC): ${compositeText}`);

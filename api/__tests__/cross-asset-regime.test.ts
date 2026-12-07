@@ -294,6 +294,10 @@ describe('computeCrossAssetRegime', () => {
   it.each([
     ['no prior bar', []],
     ['a prior close of 0', [{ symbol: 'NQ', lookbackMs: 300_000, close: 0 }]],
+    [
+      'a prior close that is not a number',
+      [{ symbol: 'NQ', lookbackMs: 300_000, close: Number.NaN }],
+    ],
   ] satisfies [string, StubBar[]][])(
     'has a null NQ return, not Infinity, with %s',
     async (_name, nqPrior) => {
@@ -394,6 +398,200 @@ describe('computeCrossAssetRegime', () => {
     expect(result).not.toBeNull();
     expect(result!.composite).toBeNull();
     expect(result!.regime).toBe('MIXED');
+  });
+
+  // Repo-wide call 6, labels (owner, 2026-12-07): the regime and the ES/NQ
+  // flag read the figures the block prints, not the raw values. The composite
+  // prints to 2 decimals and each 5-min return to 0.01%, so a composite of
+  // 1.504 prints 1.50 and is not "> 1.5", and a return that prints +0.00% has
+  // no sign. The CL spike flag stays on the raw 30-min return: that figure is
+  // not printed anywhere, so no printed figure sits beside it.
+  describe('labels follow the printed figures', () => {
+    // A bar pair for a return of exactly k millionths: k = 5000 is +0.50%.
+    const barsFor = (symbol: string, k: number): StubBar[] => [
+      { symbol, lookbackMs: 0, close: 1_000_000 + k },
+      { symbol, lookbackMs: 300_000, close: 1_000_000 },
+    ];
+
+    const regimeOf = async (k: {
+      es: number;
+      nq: number;
+      zn: number;
+      gc: number;
+    }) => {
+      stubBars([
+        ...barsFor('ES', k.es),
+        ...barsFor('NQ', k.nq),
+        ...barsFor('ZN', k.zn),
+        ...barsFor('GC', k.gc),
+        ...barsFor('RTY', 0),
+        ...barsFor('CL', 0),
+        { symbol: 'CL', lookbackMs: 1_800_000, close: 1_000_000 },
+      ]);
+      const result = await computeCrossAssetRegime(FIXED_NOW);
+      return {
+        result: result!,
+        block: formatCrossAssetRegimeForClaude(result)!,
+      };
+    };
+
+    // ES +0.50% with NQ +0.40% over ZN -0.10% and GC -0.70% is a composite of
+    // 0.009024 / 0.006 = 1.504, which prints 1.50.
+    it.each([
+      {
+        name: 'a composite of 1.504 prints 1.50 and is not above 1.5',
+        k: { es: 5000, nq: 4024, zn: -1000, gc: -7000 },
+        regime: 'MIXED',
+        printed: ['Risk composite (ES+NQ)/(ZN-GC): 1.50\n', 'ES: +0.50%'],
+      },
+      {
+        name: 'a composite of 1.506 prints 1.51 and is above 1.5',
+        k: { es: 5000, nq: 4036, zn: -1000, gc: -7000 },
+        regime: 'RISK-ON',
+        printed: ['Risk composite (ES+NQ)/(ZN-GC): 1.51\n'],
+      },
+      {
+        name: 'a composite of -1.504 prints -1.50 and is not below -1.5',
+        k: { es: -3000, nq: -3016, zn: 5000, gc: 1000 },
+        regime: 'MIXED',
+        printed: ['Risk composite (ES+NQ)/(ZN-GC): -1.50\n', 'ES: -0.30%'],
+      },
+      {
+        name: 'a composite of -1.506 prints -1.51 and is below -1.5',
+        k: { es: -3000, nq: -3024, zn: 5000, gc: 1000 },
+        regime: 'RISK-OFF',
+        printed: ['Risk composite (ES+NQ)/(ZN-GC): -1.51\n'],
+      },
+      // An ES return that prints +0.00% has no sign, so no risk-on or risk-off.
+      {
+        name: 'an ES return of +0.004% prints +0.00%: not risk-on',
+        k: { es: 40, nq: 10_000, zn: -1000, gc: -7000 },
+        regime: 'MIXED',
+        printed: ['ES: +0.00%'],
+      },
+      {
+        name: 'an ES return of +0.006% prints +0.01%: risk-on',
+        k: { es: 60, nq: 10_000, zn: -1000, gc: -7000 },
+        regime: 'RISK-ON',
+        printed: ['ES: +0.01%'],
+      },
+      {
+        name: 'an ES return of -0.004% prints +0.00%: not risk-off',
+        k: { es: -40, nq: -9000, zn: 5000, gc: 1000 },
+        regime: 'MIXED',
+        printed: ['ES: +0.00%'],
+      },
+      {
+        name: 'an ES return of -0.006% prints -0.01%: risk-off',
+        k: { es: -60, nq: -9000, zn: 5000, gc: 1000 },
+        regime: 'RISK-OFF',
+        printed: ['ES: -0.01%'],
+      },
+      // A ZN return that prints +0.00% is neither falling (risk-on) nor bid.
+      {
+        name: 'a ZN return of -0.004% prints +0.00%: not risk-on',
+        k: { es: 5000, nq: 8000, zn: -40, gc: -7000 },
+        regime: 'MIXED',
+        printed: ['ZN: +0.00%'],
+      },
+      {
+        name: 'a ZN return of -0.006% prints -0.01%: risk-on',
+        k: { es: 5000, nq: 8000, zn: -60, gc: -7000 },
+        regime: 'RISK-ON',
+        printed: ['ZN: -0.01%'],
+      },
+      {
+        name: 'a ZN return of +0.004% prints +0.00%: no bond bid, gold down',
+        k: { es: -3000, nq: -3000, zn: 40, gc: -3000 },
+        regime: 'MIXED',
+        printed: ['ZN: +0.00%', 'GC: -0.30%'],
+      },
+      {
+        name: 'a ZN return of +0.006% prints +0.01%: a bond bid',
+        k: { es: -3000, nq: -3000, zn: 60, gc: -3000 },
+        regime: 'RISK-OFF',
+        printed: ['ZN: +0.01%'],
+      },
+      // The same for the gold arm of the haven test.
+      {
+        name: 'a GC return of +0.004% prints +0.00%: no gold bid, bonds down',
+        k: { es: -1000, nq: 7000, zn: -3000, gc: 40 },
+        regime: 'MIXED',
+        printed: ['GC: +0.00%', 'ZN: -0.30%'],
+      },
+      {
+        name: 'a GC return of +0.006% prints +0.01%: a gold bid',
+        k: { es: -1000, nq: 7000, zn: -3000, gc: 60 },
+        regime: 'RISK-OFF',
+        printed: ['GC: +0.01%'],
+      },
+    ])('$name', async ({ k, regime, printed }) => {
+      const { result, block } = await regimeOf(k);
+
+      expect(result.regime).toBe(regime);
+      expect(block).toContain(`Regime: ${regime}\n`);
+      for (const text of printed) expect(block).toContain(text);
+    });
+
+    // |ES - NQ| > 0.30% on the printed returns: strict, in whole 0.01%.
+    it.each([
+      {
+        name: 'ES +0.2004% and NQ -0.1004% print +0.20% and -0.10%: 0.30%',
+        k: { es: 2004, nq: -1004 },
+        diverging: false,
+        printed: ['ES: +0.20% | NQ: -0.10%'],
+      },
+      {
+        name: 'ES +0.3004% and NQ +0.00% print +0.30% and +0.00%: 0.30%',
+        k: { es: 3004, nq: 0 },
+        diverging: false,
+        printed: ['ES: +0.30% | NQ: +0.00%'],
+      },
+      {
+        name: 'ES -0.15% and NQ +0.15% print a gap of 0.30%',
+        k: { es: -1500, nq: 1500 },
+        diverging: false,
+        printed: ['ES: -0.15% | NQ: +0.15%'],
+      },
+      // 0.02 * 100 - -0.28 * 100 is 30.000000000000004 in floats; the printed
+      // returns are compared as whole basis points.
+      {
+        name: 'ES +0.02% and NQ -0.28% print a gap of exactly 0.30%',
+        k: { es: 200, nq: -2800 },
+        diverging: false,
+        printed: ['ES: +0.02% | NQ: -0.28%'],
+      },
+      {
+        name: 'ES +0.28% and NQ -0.02% print a gap of exactly 0.30%',
+        k: { es: 2800, nq: -200 },
+        diverging: false,
+        printed: ['ES: +0.28% | NQ: -0.02%'],
+      },
+      {
+        name: 'ES +0.31% and NQ +0.00% print a gap of 0.31%',
+        k: { es: 3100, nq: 0 },
+        diverging: true,
+        printed: ['ES: +0.31% | NQ: +0.00%'],
+      },
+      {
+        name: 'ES +0.00% and NQ +0.31% print a gap of 0.31%',
+        k: { es: 0, nq: 3100 },
+        diverging: true,
+        printed: ['ES: +0.00% | NQ: +0.31%'],
+      },
+      {
+        name: 'ES -0.16% and NQ +0.15% print a gap of 0.31%',
+        k: { es: -1600, nq: 1500 },
+        diverging: true,
+        printed: ['ES: -0.16% | NQ: +0.15%'],
+      },
+    ])('flags the ES/NQ gap: $name', async ({ k, diverging, printed }) => {
+      const { result, block } = await regimeOf({ ...k, zn: 0, gc: 0 });
+
+      expect(result.esNqDiverging).toBe(diverging);
+      expect(block.includes('ES/NQ diverging')).toBe(diverging);
+      for (const text of printed) expect(block).toContain(text);
+    });
   });
 });
 
