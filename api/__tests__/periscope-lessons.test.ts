@@ -46,6 +46,8 @@ vi.mock('@anthropic-ai/sdk', () => {
 // ============================================================
 
 import { ANTHROPIC_CLIENT_DEFAULTS } from '../_lib/anthropic-call.js';
+import logger from '../_lib/logger.js';
+import { Sentry } from '../_lib/sentry.js';
 import {
   cosineSimilarity,
   dedupCandidatesInBatch,
@@ -233,6 +235,21 @@ describe('extractCandidatesViaLLM', () => {
     expect(out).toEqual([]);
   });
 
+  // The SDK's text block always has `text`; this guards a hand-built or
+  // truncated reply. It reads as empty text, which is not JSON, so the
+  // failure surfaces through the catch: one Sentry capture and one log.
+  it('reports a text block with no text field through Sentry and the logger, and returns []', async () => {
+    mockMessagesCreate.mockResolvedValueOnce({ content: [{ type: 'text' }] });
+    const out = await extractCandidatesViaLLM('prose');
+    expect(out).toEqual([]);
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      expect.any(SyntaxError),
+      { tags: { module: 'periscope-lessons', stage: 'llm_fallback' } },
+    );
+    expect(logger.error).toHaveBeenCalledTimes(1);
+  });
+
   it('skips when prose is empty', async () => {
     const out = await extractCandidatesViaLLM('');
     expect(out).toEqual([]);
@@ -407,6 +424,16 @@ describe('cosineSimilarity', () => {
   it('returns 0 for empty inputs', () => {
     expect(cosineSimilarity([], [])).toBe(0);
   });
+
+  // Repo-wide call 3: a missing element reads as 0 and does not turn the
+  // result into NaN. Vectors come from the embedding call or a parsed
+  // pgvector value, so this is a cast test of the defensive read.
+  it('reads a missing element of either vector as 0, never NaN', () => {
+    const hole = [1, undefined, 3] as unknown as number[];
+    const expected = 10 / Math.sqrt(10 * 14); // [1,0,3] vs [1,2,3]
+    expect(cosineSimilarity(hole, [1, 2, 3])).toBeCloseTo(expected, 10);
+    expect(cosineSimilarity([1, 2, 3], hole)).toBeCloseTo(expected, 10);
+  });
 });
 
 // ============================================================
@@ -548,6 +575,19 @@ describe('formatLessonsBlock', () => {
     const after = lessons.map((l) => l.id);
     expect(after).toEqual(before);
   });
+
+  // MAX_LESSON_CHARS_EACH is 500: one over is cut to 499 characters plus an
+  // ellipsis, one exactly at the cap is whole.
+  it('truncates a lesson over the per-lesson cap and keeps one on the boundary whole', () => {
+    const out = formatLessonsBlock([
+      row({ id: 1, lesson_text: 'a'.repeat(501), citation_count: 1 }),
+      row({ id: 2, lesson_text: 'b'.repeat(500), citation_count: 0 }),
+    ]);
+    const lines = out.split('\n');
+    expect(lines).toContain(`1. ${'a'.repeat(499)}…`);
+    expect(lines).toContain(`2. ${'b'.repeat(500)}`);
+    expect(out).not.toContain('a'.repeat(500));
+  });
 });
 
 // ============================================================
@@ -575,6 +615,32 @@ describe('fetchActiveLessons', () => {
       status: 'active',
       citation_count: 2,
     });
+  });
+
+  // Neon returns TIMESTAMPTZ as a Date and NUMERIC / BIGINT as strings; a
+  // lesson with no sources has a null source_ids.
+  it('maps the production row shape: a Date created_at, string counts, null source_ids', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        id: '3',
+        lesson_text: 'L',
+        source_ids: null,
+        status: 'active',
+        citation_count: '2',
+        created_at: new Date('2026-05-01T12:00:00Z'),
+      },
+    ]);
+    const out = await fetchActiveLessons(15);
+    expect(out).toEqual([
+      {
+        id: 3,
+        lesson_text: 'L',
+        source_ids: [],
+        status: 'active',
+        citation_count: 2,
+        created_at: '2026-05-01T12:00:00.000Z',
+      },
+    ]);
   });
 });
 

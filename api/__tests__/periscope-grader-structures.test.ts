@@ -193,6 +193,19 @@ describe('gradeStructure: long_straddle', () => {
   });
 });
 
+// A structure whose level the playbook did not give is excluded from the
+// accuracy aggregate (null), never counted as a wrong call (false).
+describe('gradeStructure: a missing level is ungraded', () => {
+  it.each([
+    ['iron_butterfly', { magnet: null }],
+    ['broken_wing_butterfly', { magnet: null }],
+    ['credit_call_spread', { gammaCeiling: null }],
+    ['credit_put_spread', { gammaFloor: null }],
+  ] as const)('%s returns null', (structure, overrides) => {
+    expect(gradeStructure(structure, input({ ...overrides }))).toBeNull();
+  });
+});
+
 describe('gradeStructure: unknown', () => {
   it('returns null for an unrecognized structure', () => {
     expect(gradeStructure('made_up_strangle', input())).toBeNull();
