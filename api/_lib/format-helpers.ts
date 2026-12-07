@@ -20,8 +20,8 @@
  *   - formatDollarAbbrev — uw-deltas.ts: signed dollar abbrev
  *                         ("-$1.5M" / "$2.00B" — note the higher-precision
  *                         B-suffix and no '+').
- *   - formatSignedDollar — db-flow.ts, db-claude-tools.ts: flow premium,
- *                         always signed ("+$1.0M" / "-$500K" / "+$0").
+ *   - formatSignedDollar — db-flow.ts: flow premium, always signed
+ *                         ("+$1.0M" / "-$500K" / "+$0").
  *
  * Rounding (repo-wide call 6): every function rounds first, then takes its
  * unit and its sign from the rounded figure, so 999,500 prints "1.0M" (never
@@ -163,9 +163,9 @@ export function formatDollarAbbrev(value: number | null | undefined): string {
 // ── Signed flow premium ────────────────────────────────────
 
 /**
- * Flow premium (NCP / NPP) with an always-present sign, as db-flow.ts and
- * db-claude-tools.ts print it. Unlike `formatDollarAbbrev` there is a '+' on a
- * non-negative figure (zero is "+$0") and the B suffix has one decimal.
+ * Flow premium (NCP / NPP) with an always-present sign, as db-flow.ts prints
+ * it. Unlike `formatDollarAbbrev` there is a '+' on a non-negative figure
+ * (zero is "+$0") and the B suffix has one decimal.
  *
  *   formatSignedDollar(150_000_000)   → '+$150.0M'
  *   formatSignedDollar(-500_000)      → '-$500K'

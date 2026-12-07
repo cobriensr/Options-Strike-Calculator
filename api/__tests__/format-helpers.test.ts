@@ -199,10 +199,10 @@ describe('formatDollarAbbrev', () => {
 });
 
 describe('formatSignedDollar', () => {
-  // The flow-premium style used by db-flow.ts and db-claude-tools.ts: always
-  // signed, "+$0" for zero, B with one decimal (formatDollarAbbrev has no plus
-  // and two B decimals). Repo-wide call 6: it rounds first, then picks the
-  // unit and the sign from the rounded figure.
+  // The flow-premium style used by db-flow.ts: always signed, "+$0" for zero,
+  // B with one decimal (formatDollarAbbrev has no plus and two B decimals).
+  // Repo-wide call 6: it rounds first, then picks the unit and the sign from
+  // the rounded figure.
   it.each([
     { value: 2_500_000_000, printed: '+$2.5B' },
     { value: -1_200_000_000, printed: '-$1.2B' },
