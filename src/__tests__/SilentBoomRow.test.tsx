@@ -268,6 +268,22 @@ describe('SilentBoomRow: smoke', () => {
     ).toHaveTextContent('%OTM 2.5%');
   });
 
+  it('reads a strike 0.03% in the money as a flat 0.0%, never "-0.0%" in amber', () => {
+    // Call 200 vs spot 200.06: raw otmPct is -0.0003, which prints "0.0".
+    renderRow(makeAlert({ underlyingPriceAtSpike: 200.06 }));
+    const footer = screen.getByTestId(
+      'silent-boom-row-otm-pct-AAPL260508C00200000-2026-05-08T14:30:00Z',
+    );
+    expect(footer).toHaveAttribute(
+      'title',
+      'Strike was 0.0% out of the money at fire time.',
+    );
+    expect(footer).toHaveTextContent('%OTM 0.0%');
+    expect(within(footer).getByText('0.0%').className).toContain(
+      'text-neutral-300',
+    );
+  });
+
   it('omits spot and %OTM when underlyingPriceAtSpike is null (legacy / pending row)', () => {
     renderRow(makeAlert({ underlyingPriceAtSpike: null }));
     expect(

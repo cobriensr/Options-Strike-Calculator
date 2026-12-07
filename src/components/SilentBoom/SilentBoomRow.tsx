@@ -30,9 +30,11 @@ import {
   formatDollar,
   formatExpiryFull,
   formatExpiryShort,
+  formatOtmPct,
   formatPct,
   formatVol,
   holdRemainingMin,
+  isPrintedOtm,
   otmFooterTooltip,
   pctClass,
 } from '../AlertRow/alert-row-helpers.js';
@@ -855,10 +857,10 @@ export const SilentBoomRow = memo(function SilentBoomRow({
             %OTM{' '}
             <span
               className={`font-mono ${
-                otmPct >= 0 ? 'text-neutral-300' : 'text-amber-300'
+                isPrintedOtm(otmPct) ? 'text-neutral-300' : 'text-amber-300'
               }`}
             >
-              {(otmPct * 100).toFixed(1)}%
+              {formatOtmPct(otmPct)}
             </span>
             <SrHint>{otmFooterTooltip(otmPct)}</SrHint>
           </span>
