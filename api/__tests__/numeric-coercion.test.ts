@@ -43,6 +43,10 @@ describe('numOrNull', () => {
     expect(numOrNull(-99n)).toBe(-99);
   });
 
+  it('returns null for a BigInt too large for a finite double', () => {
+    expect(numOrNull(10n ** 400n)).toBeNull();
+  });
+
   it('parses numeric strings (incl. trimmed)', () => {
     expect(numOrNull('0')).toBe(0);
     expect(numOrNull('42')).toBe(42);
@@ -112,5 +116,31 @@ describe('requireNumber', () => {
     expect(() => requireNumber('abc', 'field')).toThrow(/abc/);
     expect(() => requireNumber(null, 'field')).toThrow(/null/);
     expect(() => requireNumber(undefined, 'field')).toThrow(/undefined/);
+  });
+
+  it('truncates a long rejected string to 40 characters in the message', () => {
+    expect(() => requireNumber('x'.repeat(50), 'field')).toThrow(
+      new Error(
+        `requireNumber: field is not a finite number (got "${'x'.repeat(40)}…")`,
+      ),
+    );
+  });
+
+  it('prints a rejected BigInt in full, with an n suffix, never truncated', () => {
+    expect(() => requireNumber(10n ** 400n, 'big')).toThrow(
+      new Error(
+        `requireNumber: big is not a finite number (got ${10n ** 400n}n)`,
+      ),
+    );
+  });
+
+  it.each([
+    [{}, 'object'],
+    [true, 'boolean'],
+    [Symbol('s'), 'symbol'],
+  ])('names a rejected %s by its type', (value, type) => {
+    expect(() => requireNumber(value, 'x')).toThrow(
+      new Error(`requireNumber: x is not a finite number (got ${type})`),
+    );
   });
 });

@@ -204,6 +204,13 @@ describe('fetchWindow', () => {
     const { startMs } = fetchWindow(['2026-03-24']);
     expect(startMs).toBe(Date.parse('2026-03-24T13:30:00Z') - FETCH_MARGIN_MS);
   });
+
+  it('throws an error naming the precondition for no sessions, not a NaN window', () => {
+    // `settleSessions(now, 0)` is how a caller can come to hold an empty list.
+    expect(() =>
+      fetchWindow(settleSessions(new Date('2026-11-09T22:30:00Z'), 0)),
+    ).toThrow(new Error('sessionSpan: no sessions'));
+  });
 });
 
 describe('pricehistoryPath', () => {

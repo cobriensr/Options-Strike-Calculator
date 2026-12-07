@@ -475,6 +475,28 @@ describe('loadLotteryWeights', () => {
     expectFallbackReported('error');
   });
 
+  it('a failed parse that reports no issue is rejected at the root with a fixed "unknown issue" reason', async () => {
+    // zod always attaches at least one issue to a failed parse, so only a
+    // stubbed safeParse reaches the loader's no-issue wording.
+    h.mockSql.mockResolvedValueOnce(promotedRows());
+    const { load } = await freshLoader();
+    const { LotteryWeightsSchema } =
+      await import('../_lib/lottery-weights-schema.js');
+    vi.spyOn(LotteryWeightsSchema, 'safeParse').mockReturnValueOnce({
+      success: false,
+      error: { issues: [] },
+    } as never);
+
+    const result = await load();
+
+    expect(result.fallback?.kind).toBe('error');
+    expect(result.fallback?.reason).toBe(
+      `active version ${REFIT_VERSION} fails validation at the root: unknown issue`,
+    );
+    expect(result.active.version).toBe(SEED_VERSION);
+    expectFallbackReported('error');
+  });
+
   it('a rejection that is not an Error is reported by its text, kind error', async () => {
     h.mockSql.mockRejectedValueOnce('boom');
     const { load } = await freshLoader();

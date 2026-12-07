@@ -582,6 +582,31 @@ describe('market-events', () => {
       ]);
     });
 
+    it('labels a during-hours report, and shows an unlabelled one as TBD without parentheses', async () => {
+      process.env.FINNHUB_API_KEY = 'finnhub-key';
+      stubSources({
+        finnhub: okJson({
+          earningsCalendar: [
+            { ...earning('NVDA', CPI_DAY), hour: 'dmh' },
+            { ...earning('AAPL', CPI_DAY), hour: '' },
+          ],
+        }),
+      });
+
+      const { events } = await fetchMarketEvents(CPI_DAY, CPI_DAY);
+
+      expect(
+        events.map((e) => [e.event, e.description, e.time]).sort(),
+      ).toEqual([
+        ['AAPL Earnings', 'AAPL Q1 2026 earnings', 'TBD'],
+        [
+          'NVDA Earnings',
+          'NVDA Q1 2026 earnings (During Hours)',
+          'During Hours',
+        ],
+      ]);
+    });
+
     it('keeps Finnhub earnings on the first and last day of the range', async () => {
       process.env.FINNHUB_API_KEY = 'finnhub-key';
       stubSources({
@@ -713,6 +738,18 @@ describe('market-events', () => {
     // FRED's `release/dates` answers a release's whole history, so an empty
     // list for a tracked release is a gap, never "no events". Taken as complete
     // it would be pinned by the seven-day day cache and the window cache.
+    it('skips a FRED entry whose release id is not one we track, without failing the fetch', async () => {
+      // A string date, so the list is accepted; release 999 is in no config.
+      stubSources({
+        fred: okJson({ release_dates: [{ release_id: 999, date: CPI_DAY }] }),
+      });
+
+      expect(await fetchMarketEvents(CPI_DAY, CPI_DAY)).toEqual({
+        events: [],
+        complete: true,
+      });
+    });
+
     it('is incomplete when FRED answers a release with an empty list, and reports it', async () => {
       stubSources({ fred: okJson({ release_dates: [] }) });
 
