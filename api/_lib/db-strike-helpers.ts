@@ -1,6 +1,7 @@
 // ── Per-Strike Greek Exposure (0DTE naive gamma/charm profile) ──
 
 import { getDb, withDbRetry } from './db.js';
+import { neonIso } from './db-date.js';
 
 // Re-export Claude-facing formatters from their new home
 // (api/_lib/db-strike-formatters.ts). Kept here as a barrel so existing
@@ -47,7 +48,8 @@ function mapStrikeRow(r: Record<string, unknown>): StrikeExposureRow {
   return {
     strike: Number(r.strike),
     price: Number(r.price),
-    timestamp: r.timestamp as string,
+    // TIMESTAMPTZ arrives from the driver as a Date.
+    timestamp: neonIso(r.timestamp as string | Date),
     netGamma: callGOi + putGOi,
     netCharm: callCOi + putCOi,
     netDelta: (Number(r.call_delta_oi) || 0) + (Number(r.put_delta_oi) || 0),
@@ -292,7 +294,7 @@ export async function getAllExpiryStrikeExposures(
     return {
       strike: Number(r.strike),
       price: Number(r.price),
-      timestamp: r.timestamp as string,
+      timestamp: neonIso(r.timestamp as string | Date),
       netGamma: callGOi + putGOi,
       netCharm: callCOi + putCOi,
       netDelta: (Number(r.call_delta_oi) || 0) + (Number(r.put_delta_oi) || 0),

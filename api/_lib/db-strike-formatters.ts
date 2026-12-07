@@ -26,29 +26,42 @@ import type {
 /**
  * Format a per-strike Greek value for display.
  * These can range from tiny to billions depending on the Greek and scale.
+ *
+ * Repo-wide call 6: the figure is rounded first, then the unit and the sign
+ * come from the rounded figure. So 999,960 prints "+1.0M" (never "+1000.0K")
+ * and -0.004 prints "0" (never "-0.00").
  */
 function fmtStrike(value: number): string {
-  if (value === 0) return '0';
+  if (!Number.isFinite(value)) return 'N/A';
   const abs = Math.abs(value);
-  const sign = value >= 0 ? '+' : '-';
-  if (abs >= 1_000_000_000)
-    return `${sign}${(abs / 1_000_000_000).toFixed(1)}B`;
-  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
-  if (abs >= 1) return `${sign}${abs.toFixed(0)}`;
-  return `${sign}${abs.toFixed(2)}`;
+  const millions = Number((abs / 1_000_000).toFixed(1));
+  const thousands = Number((abs / 1_000).toFixed(1));
+  const whole = Number(abs.toFixed(0));
+  let figure: string;
+  if (millions >= 1_000) figure = `${(abs / 1_000_000_000).toFixed(1)}B`;
+  else if (thousands >= 1_000) figure = `${millions.toFixed(1)}M`;
+  else if (whole >= 1_000) figure = `${thousands.toFixed(1)}K`;
+  else if (abs >= 1) figure = `${whole}`;
+  else if (Number(abs.toFixed(2)) > 0) figure = abs.toFixed(2);
+  else return '0';
+  return `${value < 0 ? '-' : '+'}${figure}`;
 }
 
 /**
- * Format a delta flow value for display.
+ * Format a delta flow value for display. Rounds first, then takes the unit and
+ * the sign from the rounded figure (repo-wide call 6), as `fmtStrike` does.
  */
 function formatDeltaVal(value: number): string {
+  if (!Number.isFinite(value)) return 'N/A';
   const abs = Math.abs(value);
-  const sign = value >= 0 ? '+' : '-';
-  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
-  if (abs === 0) return '0';
-  return `${sign}${abs.toFixed(0)}`;
+  const thousands = Number((abs / 1_000).toFixed(1));
+  const whole = Number(abs.toFixed(0));
+  let figure: string;
+  if (thousands >= 1_000) figure = `${(abs / 1_000_000).toFixed(1)}M`;
+  else if (whole >= 1_000) figure = `${thousands.toFixed(1)}K`;
+  else if (whole > 0) figure = `${whole}`;
+  else return '0';
+  return `${value < 0 ? '-' : '+'}${figure}`;
 }
 
 // ── Formatters ────────────────────────────────────────────────
@@ -64,10 +77,11 @@ function formatDeltaVal(value: number): string {
 export function formatStrikeExposuresForClaude(
   rows: StrikeExposureRow[],
 ): string | null {
-  if (rows.length === 0) return null;
+  const [firstRow] = rows;
+  if (firstRow === undefined) return null;
 
-  const price = rows[0]!.price;
-  const timestamp = rows[0]!.timestamp;
+  const price = firstRow.price;
+  const timestamp = firstRow.timestamp;
 
   const time = new Date(timestamp).toLocaleTimeString('en-US', {
     timeZone: 'America/New_York',
@@ -99,10 +113,18 @@ export function formatStrikeExposuresForClaude(
   // Worst acceleration zones (negative)
   const topDanger = negativeGamma.slice(0, 5);
 
-  // Charm extremes
-  const sortedByCharm = [...rows].sort((a, b) => b.netCharm - a.netCharm);
-  const charmFloors = sortedByCharm.slice(0, 3); // highest positive charm
-  const charmCeilings = sortedByCharm.slice(-3).reverse(); // deepest negative charm
+  // Charm extremes: the highest (floor) and deepest negative (ceiling) net
+  // charm. Seeded with the first row, so each is always a row. A tie keeps
+  // the first row for the floor and the last for the ceiling, as a stable
+  // sort by charm would.
+  const charmFloor = rows.reduce(
+    (best, r) => (r.netCharm > best.netCharm ? r : best),
+    firstRow,
+  );
+  const charmCeiling = rows.reduce(
+    (best, r) => (r.netCharm <= best.netCharm ? r : best),
+    firstRow,
+  );
 
   // Charm slope analysis
   const belowAtm = rows.filter((r) => r.strike < price - 10);
@@ -189,18 +211,10 @@ export function formatStrikeExposuresForClaude(
 
   lines.push('', `  Charm Pattern: ${charmPattern}`);
 
-  if (charmFloors.length > 0) {
-    const floor = charmFloors[0]!;
-    lines.push(
-      `  Charm Floor: ${floor.strike} at ${fmtStrike(floor.netCharm)} — strongest time-based support`,
-    );
-  }
-  if (charmCeilings.length > 0) {
-    const ceil = charmCeilings[0]!;
-    lines.push(
-      `  Charm Ceiling: ${ceil.strike} at ${fmtStrike(ceil.netCharm)} — strongest time-based resistance`,
-    );
-  }
+  lines.push(
+    `  Charm Floor: ${charmFloor.strike} at ${fmtStrike(charmFloor.netCharm)} — strongest time-based support`,
+    `  Charm Ceiling: ${charmCeiling.strike} at ${fmtStrike(charmCeiling.netCharm)} — strongest time-based resistance`,
+  );
 
   // ── Strike Table (±100 pts from ATM, every row) ───────────
 
@@ -663,13 +677,21 @@ export function formatNetGexHeatmapForClaude(rows: NetGexRow[]): string | null {
   lines.push(
     `  Total Net GEX Balance: ${fmtStrike(totalNetGex)} (${balanceSign}${balancePct}% of gross abs GEX)`,
   );
-  if (totalNetGex > 0) {
+  // The regime follows the figure that prints (repo-wide call 6): a net that
+  // prints as 0 is neither long nor short, and an exactly flat heatmap (every
+  // strike at zero) used to be called short (owner call 5, 2026-12-06).
+  const printedNetGex = Number(totalNetGex.toFixed(2));
+  if (printedNetGex > 0) {
     lines.push(
       '  Session Regime: NET LONG GAMMA — aggregate suppression. IC / range-bound bias.',
     );
-  } else {
+  } else if (printedNetGex < 0) {
     lines.push(
       '  Session Regime: NET SHORT GAMMA — aggregate amplification. Directional / trending bias.',
+    );
+  } else {
+    lines.push(
+      '  Session Regime: NEUTRAL GAMMA — no net dealer gamma. No regime bias.',
     );
   }
 

@@ -1795,4 +1795,258 @@ describe('formatNetGexHeatmapForClaude', () => {
     const result = formatNetGexHeatmapForClaude(rows)!;
     expect(result).toMatch(/6815.*gamma flip/);
   });
+
+  it('labels a wall whose call share is unknown, and prints "?%" for it in the table', () => {
+    // The second row is what getNetGexHeatmap really yields for an empty
+    // strike (absGex 0 gives a null fraction); the first has a net but no
+    // fraction, which no producer builds, so the label arm is defensive.
+    const rows: NetGexRow[] = [
+      makeNetGexRow({
+        strike: 6800,
+        netGex: 5_000_000_000,
+        callGexFraction: null,
+      }),
+      makeNetGexRow({
+        strike: 6805,
+        callGex: 0,
+        putGex: 0,
+        netGex: 0,
+        absGex: 0,
+        callGexFraction: null,
+      }),
+    ];
+    const result = formatNetGexHeatmapForClaude(rows)!;
+
+    expect(result).toMatch(/6800: \+5\.0B \(split unknown\)/);
+    expect(result).toContain('|   ?% |');
+  });
+
+  describe('regime for a net that is zero', () => {
+    const flat = {
+      callGex: 0,
+      putGex: 0,
+      netGex: 0,
+      absGex: 0,
+      callGexFraction: null,
+    };
+
+    it('calls a heatmap with exactly zero net gamma neutral, not short (owner call 5)', () => {
+      const result = formatNetGexHeatmapForClaude([makeNetGexRow(flat)])!;
+
+      expect(result).toContain(
+        'Total Net GEX Balance: 0 (0% of gross abs GEX)',
+      );
+      expect(result).toContain('Session Regime: NEUTRAL GAMMA');
+      expect(result).not.toContain('NET SHORT GAMMA');
+      expect(result).not.toContain('NET LONG GAMMA');
+    });
+
+    it.each([
+      ['long residue', 0.004],
+      ['short residue', -0.004],
+    ])(
+      'calls a %s that prints as 0 neutral (repo-wide call 6)',
+      (_name, netGex) => {
+        const result = formatNetGexHeatmapForClaude([
+          makeNetGexRow({ ...flat, netGex, absGex: 1_000_000 }),
+        ])!;
+
+        expect(result).toContain('Total Net GEX Balance: 0 (0%');
+        expect(result).toContain('Session Regime: NEUTRAL GAMMA');
+      },
+    );
+  });
+});
+
+// ── Per-strike figures: unit and sign follow the printed figure ───────────
+// (repo-wide call 6). fmtStrike and formatDeltaVal are private, so the tables
+// read them through the lines of the formatters that print them.
+
+describe('per-strike figures round before choosing the unit and the sign', () => {
+  // A single wall or acceleration zone prints `${strike}: ${fmtStrike(netGex)} (`.
+  it.each([
+    [1_500_000_000, '+1.5B'],
+    [999_960_000, '+1.0B'],
+    [-999_960_000, '-1.0B'],
+    [999_960, '+1.0M'],
+    [999_949, '+999.9K'],
+    [999.6, '+1.0K'],
+    [999.4, '+999'],
+    [1.4, '+1'],
+    [0.5, '+0.50'],
+    [-0.5, '-0.50'],
+  ])('prints a net GEX of %s as %s', (netGex, printed) => {
+    const result = formatNetGexHeatmapForClaude([
+      makeNetGexRow({ strike: 6800, netGex, absGex: 1e12 }),
+    ])!;
+
+    expect(result).toContain(`6800: ${printed} (`);
+  });
+
+  it.each([0.004, -0.004])(
+    'prints a net GEX of %s as a bare 0, with no sign',
+    (netGex) => {
+      const result = formatNetGexHeatmapForClaude([
+        makeNetGexRow({ strike: 6800, netGex, absGex: 1e12 }),
+      ])!;
+
+      // The single row is a wall (netGex > 0) or an acceleration zone.
+      expect(result).toContain('6800: 0 (');
+      expect(result).not.toMatch(/[+-]0\.00/);
+    },
+  );
+
+  it('prints a figure that is not a number as N/A', () => {
+    const result = formatNetGexHeatmapForClaude([
+      makeNetGexRow({ strike: 6800, netDelta: Number.NaN }),
+    ])!;
+
+    expect(result).toMatch(/6800 \|[^|]*\|[^|]*\| +N\/A \|/);
+  });
+
+  function flowRow(ncp: number, overrides: Partial<FlowDataRow> = {}) {
+    return {
+      timestamp: '2026-03-24T15:00:00Z',
+      ncp,
+      npp: 300_000,
+      netVolume: 120_000,
+      otmNcp: null,
+      otmNpp: null,
+      ...overrides,
+    } satisfies FlowDataRow;
+  }
+
+  it.each([
+    [1_500_000, '+1.5M'],
+    [999_960, '+1.0M'],
+    [-999_960, '-1.0M'],
+    [999_949, '+999.9K'],
+    [999.6, '+1.0K'],
+    [999.4, '+999'],
+    [-999.4, '-999'],
+    [0.4, '0'],
+    [-0.4, '0'],
+    [0, '0'],
+  ])('prints a total delta flow of %s as %s', (ncp, printed) => {
+    const result = formatGreekFlowForClaude([flowRow(ncp)])!;
+
+    expect(result).toContain(`Total Delta Flow: ${printed}\n`);
+  });
+
+  it('prints a delta flow that is not a number as N/A', () => {
+    const result = formatGreekFlowForClaude([flowRow(Number.NaN)])!;
+
+    expect(result).toContain('Total Delta Flow: N/A\n');
+  });
+});
+
+describe('formatStrikeExposuresForClaude, ladders and ties', () => {
+  it('leaves out the strike table when no strike is within 100 points of the price', () => {
+    const result = formatStrikeExposuresForClaude([
+      makeRow({ strike: 5500, price: 5800 }),
+    ])!;
+
+    expect(result).not.toContain('Per-Strike Profile (ATM ±100 pts)');
+    expect(result).not.toContain('← ATM');
+    // One row is both the floor and the ceiling.
+    expect(result).toContain('Charm Floor: 5500');
+    expect(result).toContain('Charm Ceiling: 5500');
+  });
+
+  it('takes the first row of a charm tie as the floor and the last as the ceiling', () => {
+    const result = formatStrikeExposuresForClaude([
+      makeRow({ strike: 5780, netCharm: 10_000 }),
+      makeRow({ strike: 5790, netCharm: 10_000 }),
+      makeRow({ strike: 5800, netCharm: -20_000 }),
+      makeRow({ strike: 5810, netCharm: -20_000 }),
+    ])!;
+
+    expect(result).toContain('Charm Floor: 5780 at +10.0K');
+    expect(result).toContain('Charm Ceiling: 5810 at -20.0K');
+  });
+});
+
+describe('formatGreekFlowForClaude, falling total and rising dir delta', () => {
+  const row = (timestamp: string, ncp: number, npp: number, netVolume = 1) => ({
+    timestamp,
+    ncp,
+    npp,
+    netVolume: netVolume as number | null,
+    otmNcp: null,
+    otmNpp: null,
+  });
+
+  it('reads a falling total delta and a rising dir delta', () => {
+    const result = formatGreekFlowForClaude([
+      row('2026-03-24T14:00:00Z', 500_000, 200_000),
+      row('2026-03-24T15:00:00Z', 100_000, 400_000),
+    ])!;
+
+    expect(result).toContain(
+      'Direction: Total delta falling (bearish delta accumulation)',
+    );
+    expect(result).toContain('Dir delta: rising (intent-weighted bullish)');
+    expect(result).not.toContain('DIVERGENCE');
+  });
+
+  it('prints N/A for a history row with no net volume', () => {
+    const result = formatGreekFlowForClaude([
+      { ...row('2026-03-24T14:55:00Z', 500_000, 300_000), netVolume: null },
+      row('2026-03-24T15:00:00Z', 500_000, 300_000, 120_000),
+    ])!;
+
+    const history = result.split('\n').filter((l) => l.includes('ET —'));
+    expect(history).toHaveLength(2);
+    expect(history[0]).toMatch(/Vol: N\/A$/);
+    expect(history[1]).toMatch(/Vol: 120,000$/);
+    expect(result).toContain('Volume: 120,000');
+  });
+});
+
+describe('strike exposure timestamps', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  // TIMESTAMPTZ arrives from the Neon driver as a Date, whatever the type says.
+  const driverTs = new Date('2026-03-24T15:00:00.000Z');
+
+  it('getStrikeExposures returns a Date timestamp as an ISO string', async () => {
+    mockSql.mockResolvedValueOnce([{ latest_ts: driverTs }]);
+    mockSql.mockResolvedValueOnce([makeDbRow({ timestamp: driverTs })]);
+
+    const [row] = await getStrikeExposures('2026-03-24');
+
+    expect(row!.timestamp).toBe('2026-03-24T15:00:00.000Z');
+  });
+
+  it('getAllExpiryStrikeExposures returns a Date timestamp as an ISO string', async () => {
+    mockSql.mockResolvedValueOnce([{ latest_ts: driverTs }]);
+    mockSql.mockResolvedValueOnce([makeDbRow({ timestamp: driverTs })]);
+
+    const [row] = await getAllExpiryStrikeExposures('2026-03-24');
+
+    expect(row!.timestamp).toBe('2026-03-24T15:00:00.000Z');
+  });
+
+  it('getAllExpiryStrikeExposures reads at or before asOf and then the chosen snapshot', async () => {
+    const asOf = '2026-03-24T15:00:00.000Z';
+    const chosen = '2026-03-24T14:00:00.000Z';
+    mockSql.mockResolvedValueOnce([{ latest_ts: chosen }]);
+    mockSql.mockResolvedValueOnce([makeDbRow()]);
+
+    const result = await getAllExpiryStrikeExposures('2026-03-24', 'SPX', asOf);
+
+    expect(result).toHaveLength(1);
+    expect(mockSql).toHaveBeenCalledTimes(2);
+    const [strings, ...params] = mockSql.mock.calls[0]! as [
+      TemplateStringsArray,
+      ...unknown[],
+    ];
+    expect(strings.join('')).toContain('timestamp <=');
+    expect(params).toContain(asOf);
+    // The data read is pinned to the snapshot the MAX step chose, not asOf.
+    expect(mockSql.mock.calls[1]!).toContain(chosen);
+    expect(mockSql.mock.calls[1]!).not.toContain(asOf);
+  });
 });
