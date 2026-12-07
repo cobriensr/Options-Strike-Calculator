@@ -1541,7 +1541,8 @@ describe('formatPriorDayFlowForClaude', () => {
   };
 
   // Helpers to build realistic flow rows with created_at timestamps. The
-  // premiums are numbers except in the NUMERIC-string tests at the end.
+  // premiums are numbers except in the NUMERIC-string tests at the end. The
+  // queries select no date column, so a row carries none.
   const row = (
     source: string,
     ncp: number | string,
@@ -1552,7 +1553,6 @@ describe('formatPriorDayFlowForClaude', () => {
     source,
     ncp,
     npp,
-    date,
     created_at: new Date(`${date}T${String(utcHour).padStart(2, '0')}:00:00Z`),
   });
 
@@ -1715,7 +1715,6 @@ describe('formatPriorDayFlowForClaude', () => {
         source: 'spx_flow',
         ncp: -80000000,
         npp: -220000000,
-        date: '2026-04-09',
         created_at: new Date(),
       },
     ];
@@ -1810,7 +1809,6 @@ describe('formatPriorDayFlowForClaude', () => {
           source: 'spx_flow',
           ncp,
           npp,
-          date: '2026-04-09',
           created_at: new Date(),
         },
       ];
@@ -1960,13 +1958,34 @@ describe('formatPriorDayFlowForClaude', () => {
       const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
       await formatPriorDayFlowForClaude(sql, '2026-04-10');
       // A NULL premium read as a number would be 0 and steer the arc.
-      const [, tideQuery, secondaryQuery] = queries;
+      const [dateQuery, tideQuery, secondaryQuery] = queries;
+      expect(dateQuery).toContain('DISTINCT date');
       expect(tideQuery).toContain("source = 'market_tide'");
       expect(secondaryQuery).toContain('DISTINCT ON (source)');
-      for (const query of [tideQuery, secondaryQuery]) {
+      // The date query too: a day whose only rows are NULL would be picked as
+      // a prior date, then show no arc ("Market Tide: N/A").
+      for (const query of [dateQuery, tideQuery, secondaryQuery]) {
         expect(query).toContain('ncp IS NOT NULL');
         expect(query).toContain('npp IS NOT NULL');
       }
+    });
+
+    it('selects only the columns the formatter reads from the per-day queries', async () => {
+      const tideRows = [
+        row('market_tide', '-200000000.00', '-800000000.00', '2026-04-09', 14),
+      ];
+      const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
+      await formatPriorDayFlowForClaude(sql, '2026-04-10');
+      // The day is titled from the date query, so no row carries a date.
+      const [, tideQuery, secondaryQuery] = queries.map((q) =>
+        q.replaceAll(/\s+/g, ' '),
+      );
+      expect(tideQuery).toContain(
+        'SELECT ncp, npp, source, created_at FROM flow_data',
+      );
+      expect(secondaryQuery).toContain(
+        'SELECT DISTINCT ON (source) source, ncp, npp, created_at FROM flow_data',
+      );
     });
 
     it('titles a day by its calendar date when the driver returns a Date', async () => {

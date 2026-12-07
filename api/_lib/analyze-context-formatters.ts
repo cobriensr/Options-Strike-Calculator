@@ -83,7 +83,6 @@ interface FlowRow {
   ncp: number;
   npp: number;
   source: string;
-  date: string;
   created_at: string | Date;
 }
 
@@ -350,11 +349,15 @@ export async function formatPriorDayFlowForClaude(
   sql: Sql,
   currentDate: string,
 ): Promise<string | null> {
+  // The per-day queries leave out a row with a NULL premium, so this one must
+  // too: a day with only such rows would be picked here and then show no arc.
   const dateRows = await sql`
     SELECT DISTINCT date
     FROM flow_data
     WHERE source = 'market_tide'
       AND date < ${currentDate}
+      AND ncp IS NOT NULL
+      AND npp IS NOT NULL
     ORDER BY date DESC
     LIMIT 2
   `;
@@ -372,7 +375,7 @@ export async function formatPriorDayFlowForClaude(
       // and steer the arc.
       const tideRows = toFlowRows(
         (await sql`
-          SELECT ncp, npp, source, date, created_at
+          SELECT ncp, npp, source, created_at
           FROM flow_data
           WHERE date = ${date}
             AND source = 'market_tide'
@@ -392,7 +395,7 @@ export async function formatPriorDayFlowForClaude(
 
       const secRows = toFlowRows(
         (await sql`
-          SELECT DISTINCT ON (source) source, ncp, npp, date, created_at
+          SELECT DISTINCT ON (source) source, ncp, npp, created_at
           FROM flow_data
           WHERE date = ${date}
             AND source = ANY(${SECONDARY_FLOW_SOURCES as unknown as string[]})
