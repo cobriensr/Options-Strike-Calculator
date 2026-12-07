@@ -175,7 +175,7 @@ A task is a run of consecutive sections in one or two group reports, sized at ab
 
 - **W3-1** group-04 §1–17 (`analyze` … `iv-term-structure`), 81 units, plus repo-wide call 1 (the optional `done`). G04-S1.
 - **W3-2** group-04 §18–26 (`lottery-contract-tape` … `panel-prefs`), 64 units. G04-S2 (`lottery-export`), G04-S3, G04-S4.
-- **W3-3** group-04 §27–38 (`periscope-chat-detail` … `pre-market`), 63 units. Owner call 10.
+- **W3-3** group-04 §27–38 (`periscope-chat-detail` … `pre-market`), 63 units. Owner call 10. Rider found in B2b (2026-12-07): `staleMinutesFrom` in `api/pin-setup-status.ts` returns 0 (fresh) for an unparseable snapshot or clock time, and `PinSetupTile` reads a null `staleMinutes` as 0 too, so a pin setup whose age is unknown shows as fresh. An unknown age should read as stale.
 - **W3-4** group-04 §39–49 (`silent-boom-export` … `auth/guest-logout`), 57 units. G04-S2 (`silent-boom-export`).
 - **W3-5** group-05 §1–18 (`archive-gexbot-eod` … `compute-zero-gamma`), 82 units.
 - **W3-6** group-05 §19–27 (`curate-lessons` … `evaluate-round-trip`), 79 units. Owner call 9.
