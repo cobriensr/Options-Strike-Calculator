@@ -85,6 +85,27 @@ describe('inversionQualityBonus', () => {
       'warning',
     );
   });
+
+  it('never lets a failing Sentry report break scoring or leak an unhandled rejection', async () => {
+    captureMessage.mockImplementationOnce(() => {
+      throw new Error('sentry down');
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      expect(inversionQualityBonus(7)).toBe(0);
+      await flushMicrotasks();
+      await flushMicrotasks();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+
+    expect(captureMessage).toHaveBeenCalledTimes(1);
+    expect(unhandled).toEqual([]);
+  });
 });
 
 describe('qualityAdjustedScore', () => {

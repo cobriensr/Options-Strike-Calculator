@@ -8,6 +8,7 @@ import {
   LOTTERY_TICKER_WEIGHTS,
   LOTTERY_TIER_THRESHOLDS,
 } from '../_lib/lottery-score-weights.js';
+import type { LotteryMode, TimeOfDay } from '../_lib/lottery-finder.js';
 
 describe('computeLotteryScore', () => {
   it('returns the maximum score for a top-tier 0DTE call', () => {
@@ -62,6 +63,33 @@ describe('computeLotteryScore', () => {
         optionType: 'P',
       }),
     ).toBe(0);
+  });
+
+  // `scripts/backfill-lottery-score.ts` casts DB text columns to these types,
+  // so a label the tables do not know must score as no bonus, never NaN.
+  it.each([
+    [
+      'a mode',
+      {
+        ticker: 'AAPL',
+        mode: 'legacy_mode' as LotteryMode,
+        entryPrice: 4.5,
+        tod: 'LUNCH' as const,
+        optionType: 'P' as const,
+      },
+    ],
+    [
+      'a time of day',
+      {
+        ticker: 'AAPL',
+        mode: 'B_multi_day_DTE1_3' as const,
+        entryPrice: 4.5,
+        tod: 'EVENING' as TimeOfDay,
+        optionType: 'P' as const,
+      },
+    ],
+  ])('scores an unrecognised %s as 0 (every other bucket is 0)', (_l, args) => {
+    expect(computeLotteryScore(args)).toBe(0);
   });
 
   it('does not give 0DTE credit to OUT_OF_UNIVERSE mode', () => {

@@ -321,11 +321,70 @@ describe('detectChainFires', () => {
     expect(detectChainFires(ticks, 1000, 0)).toHaveLength(1);
   });
 
-  it('cumulative vol/OI gate suppresses fires until the chain context is hot enough', () => {
+  it('window vol/OI gate stops a chain whose OI is so large that both ratios are tiny', () => {
     // OI=10000 → fireableStream's 150 contracts gives cum vol/OI = 0.015,
-    // well below the 0.10 cum threshold. Window vol/OI also computed
-    // against same OI = 0.015 < 0.05. Should not fire.
+    // well below the 0.10 cum threshold. Window vol/OI is the same 0.015
+    // < 0.05, and that gate is checked first, so this input never reaches
+    // the cumulative gate (the next test does).
     expect(detectChainFires(fireableStream(), 10000, 0)).toHaveLength(0);
+  });
+
+  it('cumulative vol/OI gate stops a chain whose window ratio passes but cumulative ratio does not', () => {
+    // OI=2000: the 5-print window holds 130 contracts (0.065 >= 0.05) and
+    // the cumulative volume is the same 130 (0.065 < 0.10). Only the
+    // cumulative gate rejects. The contrast is the same stream on OI=1000.
+    expect(detectChainFires(fireableStream(), 2000, 0)).toHaveLength(0);
+    expect(detectChainFires(fireableStream(), 1000, 0)).toHaveLength(1);
+  });
+
+  it.each(['mid', 'no_side'] as const)(
+    'rejects a window with no ask or bid print (every print is %s)',
+    (side) => {
+      // abSum is 0, so the ask share is undefined: without the guard it is
+      // 0 / 0 = NaN, and NaN < 0.52 is false, which would let a fire through.
+      const ticks = fireableStream().map((t) => ({ ...t, side }));
+      expect(detectChainFires(ticks, 1000, 0)).toEqual([]);
+    },
+  );
+
+  it('counts a mid print as a print but leaves it out of the ask share', () => {
+    const sides = ['ask', 'ask', 'ask', 'mid', 'mid', 'mid'] as const;
+    const ticks = fireableStream().map((t, i) => ({ ...t, side: sides[i]! }));
+
+    const fires = detectChainFires(ticks, 1000, 0);
+
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.triggerAskPct).toBe(1);
+    expect(fires[0]!.triggerWindowPrints).toBe(5);
+  });
+
+  it('leaves a null-delta print out of the delta mean', () => {
+    // Ticks 1, 3 and 5 carry no delta: the mean at the trigger (index 4) is
+    // over the three ticks that do, 0.2, not dragged toward 0.
+    const ticks = fireableStream().map((t, i) =>
+      i % 2 === 1 ? { ...t, delta: null } : t,
+    );
+
+    const fires = detectChainFires(ticks, 1000, 0);
+
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.triggerDelta).toBeCloseTo(0.2, 6);
+  });
+
+  it.each([
+    ['implied volatility', { impliedVolatility: null }],
+    ['delta', { delta: null }],
+  ])('rejects a window in which no print carries %s', (_label, override) => {
+    const ticks = fireableStream().map((t) => ({ ...t, ...override }));
+    expect(detectChainFires(ticks, 1000, 0)).toEqual([]);
+  });
+
+  it('emits no fire when the entry print has a non-positive price', () => {
+    const ticks = fireableStream();
+    // The trigger at index 4 takes index 5 as its entry; the trigger at
+    // index 5 takes itself. Both entries now have a zero price.
+    ticks[5] = { ...ticks[5]!, price: 0 };
+    expect(detectChainFires(ticks, 1000, 0)).toEqual([]);
   });
 });
 

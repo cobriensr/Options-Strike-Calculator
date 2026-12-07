@@ -687,6 +687,29 @@ describe('scoreLotteryV2 — scores with the weights it is given', () => {
     expect(SEED_LOTTERY_WEIGHTS.features.ticker_weights.SNDK).toBe(0);
   });
 
+  it.each([
+    'vol_oi_quintile_weights',
+    'gamma_quintile_weights',
+    'ask_pct_quintile_weights',
+  ] as const)(
+    'adds 0, not NaN, for a quintile with no entry in a short %s table',
+    (table) => {
+      // The schema pins every table to five entries and the loader validates
+      // before use, so a short table is only reachable through an unvalidated
+      // object; the score must still be a finite number.
+      const short = structuredClone(SEED_LOTTERY_WEIGHTS);
+      short.features[table] = [];
+      const zeroed = structuredClone(SEED_LOTTERY_WEIGHTS);
+      zeroed.features[table] = [0, 0, 0, 0, 0];
+
+      const shortScore = scoreLotteryV2(short, sndkFire);
+
+      expect(shortScore).not.toBeNull();
+      expect(Number.isFinite(shortScore)).toBe(true);
+      expect(shortScore).toBe(scoreLotteryV2(zeroed, sndkFire));
+    },
+  );
+
   it('reads every table from the object, not from module constants', () => {
     // Move one weight in each table the scorer reads; each must move the
     // score by exactly that amount. Fire: aligned call, AM_open, DTE 1, every

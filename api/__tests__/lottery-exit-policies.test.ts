@@ -187,4 +187,9 @@ describe('minutesToPeak', () => {
   it('finds the numeric-max index when prices are strings', () => {
     expect(minutesToPeak(['9.50', '10.50', '8.00'], minutes(3))).toBe(1);
   });
+
+  it('reads a missing offset as 0, not undefined or NaN, when the offsets run short of the prices', () => {
+    // The peak is at index 2 but the offsets array stops at index 1.
+    expect(minutesToPeak([1, 2, 9], [0, 1])).toBe(0);
+  });
 });
