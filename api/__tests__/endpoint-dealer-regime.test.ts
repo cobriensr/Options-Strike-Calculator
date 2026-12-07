@@ -197,6 +197,101 @@ describe('GET /api/dealer-regime', () => {
     expect(body.rows.map((r) => r.ticker)).toEqual(['SPX']);
   });
 
+  // ── Filter variants ────────────────────────────────────────
+
+  it('runs the date-only query when only date is supplied', async () => {
+    mockSql.mockResolvedValueOnce([fakeRow('SPX')]);
+    const req = mockRequest({ method: 'GET', query: { date: '2026-05-01' } });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(200);
+    const [strings, ...params] = mockSql.mock.calls[0]!;
+    const text = (strings as string[]).join('?');
+    expect(text).toContain('America/New_York');
+    expect(text).not.toContain('ts <=');
+    expect(params).toContain('2026-05-01');
+    expect(res._json).toMatchObject({
+      date: '2026-05-01',
+      at: null,
+      rows: [{ ticker: 'SPX' }],
+    });
+  });
+
+  it('runs the at-only query when only at is supplied', async () => {
+    mockSql.mockResolvedValueOnce([fakeRow('SPX')]);
+    const req = mockRequest({
+      method: 'GET',
+      query: { at: '2026-05-01T20:00:00Z' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(200);
+    const [strings, ...params] = mockSql.mock.calls[0]!;
+    const text = (strings as string[]).join('?');
+    expect(text).toContain('ts <=');
+    expect(text).not.toContain('America/New_York');
+    expect(params).toContain('2026-05-01T20:00:00Z');
+    expect(res._json).toMatchObject({
+      date: null,
+      at: '2026-05-01T20:00:00Z',
+      rows: [{ ticker: 'SPX' }],
+    });
+  });
+
+  // ── Row mapping from driver values ─────────────────────────
+
+  it('serializes a Date ts from the driver as an ISO string', async () => {
+    mockSql.mockResolvedValueOnce([
+      fakeRow('SPX', { ts: new Date('2026-05-01T20:04:33.280Z') }),
+    ]);
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+    const body = res._json as { rows: Array<{ ts: unknown }> };
+    expect(body.rows[0]!.ts).toBe('2026-05-01T20:04:33.280Z');
+  });
+
+  it('passes an unparseable ts through verbatim and still maps the other fields', async () => {
+    mockSql.mockResolvedValueOnce([fakeRow('SPX', { ts: 'not-a-time' })]);
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+    expect(res._status).toBe(200);
+    const body = res._json as { rows: Array<Record<string, unknown>> };
+    expect(body.rows[0]).toMatchObject({
+      ticker: 'SPX',
+      ts: 'not-a-time',
+      spot: 7230,
+      zeroGamma: 7187.4727,
+    });
+  });
+
+  it('accepts JS numbers for the nullable numeric columns', async () => {
+    mockSql.mockResolvedValueOnce([fakeRow('SPX', { zero_gamma: 7187.4727 })]);
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+    const body = res._json as { rows: Array<{ zeroGamma: unknown }> };
+    expect(body.rows[0]!.zeroGamma).toBe(7187.4727);
+  });
+
+  it('maps non-finite NUMERIC strings to null, not NaN', async () => {
+    // Postgres NUMERIC can hold NaN; the driver returns it as the string 'NaN'.
+    mockSql.mockResolvedValueOnce([
+      fakeRow('SPX', { confidence: 'NaN', net_gamma_at_spot: 'abc' }),
+    ]);
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+    const body = res._json as {
+      rows: Array<{ confidence: unknown; netGammaAtSpot: unknown }>;
+    };
+    expect(body.rows[0]!.confidence).toBeNull();
+    expect(body.rows[0]!.netGammaAtSpot).toBeNull();
+  });
+
   // ── Cache headers ──────────────────────────────────────────
 
   it('uses 30s edge cache during market hours', async () => {

@@ -320,6 +320,104 @@ describe('GET /api/gex-strike-expiry', () => {
     expect(body.rows[0]?.gamma_delta_1m).toBe(1.25);
   });
 
+  // ── Driver value shapes ────────────────────────────────────
+
+  it('serializes Date columns from the driver as ISO strings', async () => {
+    mockSql
+      .mockResolvedValueOnce([
+        {
+          ...fakeRow(722, ''),
+          ts_minute: new Date('2026-05-01T20:14:00Z'),
+          expiry: new Date('2026-05-01T00:00:00Z'),
+        },
+      ])
+      .mockResolvedValueOnce([{ ts_minute: new Date('2026-05-01T20:13:00Z') }]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { ticker: 'SPY', expiry: '2026-05-01' },
+      }),
+      res,
+    );
+
+    const body = res._json as {
+      rows: Array<Record<string, unknown>>;
+      timestamps: string[];
+    };
+    expect(body.rows[0]?.ts_minute).toBe('2026-05-01T20:14:00.000Z');
+    expect(body.rows[0]?.expiry).toBe('2026-05-01');
+    expect(body.timestamps).toEqual(['2026-05-01T20:13:00.000Z']);
+  });
+
+  it('passes an unparseable ts_minute through verbatim', async () => {
+    mockSql
+      .mockResolvedValueOnce([fakeRow(722, 'not-a-time')])
+      .mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { ticker: 'SPY', expiry: '2026-05-01' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    const body = res._json as { rows: Array<Record<string, unknown>> };
+    expect(body.rows[0]?.ts_minute).toBe('not-a-time');
+    expect(body.rows[0]?.strike).toBe(722);
+  });
+
+  it('accepts JS numbers for the nullable numeric columns', async () => {
+    mockSql
+      .mockResolvedValueOnce([
+        {
+          ...fakeRow(722, '2026-05-01T20:14:00Z'),
+          price: 722.18,
+          put_gamma_oi: -1172037.66,
+        },
+      ])
+      .mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { ticker: 'SPY', expiry: '2026-05-01' },
+      }),
+      res,
+    );
+
+    const body = res._json as { rows: Array<Record<string, unknown>> };
+    expect(body.rows[0]?.price).toBe(722.18);
+    expect(body.rows[0]?.put_gamma_oi).toBe(-1172037.66);
+  });
+
+  it('maps non-finite NUMERIC strings to null, not NaN or 0', async () => {
+    // Postgres NUMERIC can hold NaN; the driver returns it as the string 'NaN'.
+    mockSql
+      .mockResolvedValueOnce([
+        {
+          ...fakeRow(722, '2026-05-01T20:14:00Z'),
+          call_gamma_oi: 'abc',
+          put_gamma_oi: 'NaN',
+        },
+      ])
+      .mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { ticker: 'SPY', expiry: '2026-05-01' },
+      }),
+      res,
+    );
+
+    const body = res._json as { rows: Array<Record<string, unknown>> };
+    expect(body.rows[0]?.call_gamma_oi).toBeNull();
+    expect(body.rows[0]?.put_gamma_oi).toBeNull();
+  });
+
   // ── Happy path with `at` ───────────────────────────────────
 
   it('passes the at parameter through to the SQL query', async () => {
