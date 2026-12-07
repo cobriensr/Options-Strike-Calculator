@@ -253,13 +253,11 @@ export async function getGreekHeatmapSnapshot(
 
   // UW emits one batch per ticker per minute; every row in a batch
   // shares the same ts_minute and price. Use MAX defensively.
-  let latestMinute = rows[0]!.ts_minute;
+  let latestRow = rows[0]!;
   for (const r of rows) {
-    if (r.ts_minute > latestMinute) latestMinute = r.ts_minute;
+    if (r.ts_minute > latestRow.ts_minute) latestRow = r;
   }
-  const latestRow =
-    rows.find((r) => r.ts_minute.getTime() === latestMinute.getTime()) ??
-    rows[0]!;
+  const latestMinute = latestRow.ts_minute;
   const underlyingPrice = num(latestRow.price);
 
   // Build the ATM ± 50 strike window (100 strikes total). Sort by

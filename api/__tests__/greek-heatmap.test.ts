@@ -493,6 +493,188 @@ describe('greek-heatmap endpoint', () => {
     expect(body.atmStrike).toBe(460);
   });
 
+  it('counts a missing leg as zero in the net and keeps the null on the leg', async () => {
+    const ts = '2026-05-15T16:00:00Z';
+    mockSql
+      .mockResolvedValueOnce([
+        // 440: every call-side column NULL.
+        {
+          ...gexRow(440, 0, -50_000, 0, -500, 0, -100, '462.50', ts),
+          call_gamma_oi: null,
+          call_charm_oi: null,
+          call_vanna_oi: null,
+        },
+        // 450: every put-side column NULL.
+        {
+          ...gexRow(450, 200_000, 0, 2000, 0, 400, 0, '462.50', ts),
+          put_gamma_oi: null,
+          put_charm_oi: null,
+          put_vanna_oi: null,
+        },
+        // 460: a JS number (not the driver's string) and a NaN string.
+        {
+          ...gexRow(460, 0, 0, 0, 0, 0, 0, '462.50', ts),
+          call_gamma_oi: 100_000,
+          put_gamma_oi: 'NaN',
+        },
+      ])
+      .mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { ticker: 'TSLA' } }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    const body = res._json as {
+      topStrikes: Record<string, number | null>[];
+    };
+    const at = (strike: number) =>
+      body.topStrikes.find((s) => s.strike === strike);
+    expect(at(440)).toMatchObject({
+      callGammaOi: null,
+      putGammaOi: -50_000,
+      netGamma: -50_000,
+      callCharmOi: null,
+      netCharm: -500,
+      callVannaOi: null,
+      netVanna: -100,
+    });
+    expect(at(450)).toMatchObject({
+      callGammaOi: 200_000,
+      putGammaOi: null,
+      netGamma: 200_000,
+      putCharmOi: null,
+      netCharm: 2000,
+      putVannaOi: null,
+      netVanna: 400,
+    });
+    // A NaN leg is null, so it cannot poison the sum.
+    expect(at(460)).toMatchObject({
+      callGammaOi: 100_000,
+      putGammaOi: null,
+      netGamma: 100_000,
+    });
+  });
+
+  it('reads the price and asOf from the newest minute, not the first row', async () => {
+    mockSql
+      .mockResolvedValueOnce([
+        gexRow(
+          440,
+          1000,
+          -500,
+          10,
+          -5,
+          2,
+          -1,
+          '462.50',
+          '2026-05-15T16:00:00Z',
+        ),
+        gexRow(
+          450,
+          1000,
+          -500,
+          10,
+          -5,
+          2,
+          -1,
+          '463.00',
+          '2026-05-15T16:01:00Z',
+        ),
+      ])
+      .mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { ticker: 'TSLA' } }),
+      res,
+    );
+
+    const body = res._json as { asOf: string; underlyingPrice: number };
+    expect(body.asOf).toBe('2026-05-15T16:01:00.000Z');
+    expect(body.underlyingPrice).toBe(463);
+  });
+
+  it('takes the first of two rows that tie for the newest minute', async () => {
+    // The rows of one minute share a price, so a tie never differs in
+    // practice. Pinned as the first row, as the `find` this replaced took it.
+    mockSql
+      .mockResolvedValueOnce([
+        gexRow(
+          440,
+          1000,
+          -500,
+          10,
+          -5,
+          2,
+          -1,
+          '462.50',
+          '2026-05-15T16:01:00Z',
+        ),
+        gexRow(
+          450,
+          1000,
+          -500,
+          10,
+          -5,
+          2,
+          -1,
+          '463.00',
+          '2026-05-15T16:01:00Z',
+        ),
+      ])
+      .mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { ticker: 'TSLA' } }),
+      res,
+    );
+
+    const body = res._json as { asOf: string; underlyingPrice: number };
+    expect(body.asOf).toBe('2026-05-15T16:01:00.000Z');
+    expect(body.underlyingPrice).toBe(462.5);
+  });
+
+  it('falls back to the middle 100 strikes when the spot is unknown', async () => {
+    const rows = Array.from({ length: 120 }, (_, i) => ({
+      ...gexRow(
+        400 + i,
+        1000,
+        -500,
+        10,
+        -5,
+        2,
+        -1,
+        '450.00',
+        '2026-05-15T16:00:00Z',
+      ),
+      price: null,
+    }));
+    mockSql.mockResolvedValueOnce(rows).mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { ticker: 'TSLA' } }),
+      res,
+    );
+
+    const body = res._json as {
+      underlyingPrice: number | null;
+      atmStrike: number | null;
+      chainStrikes: { strike: number }[];
+    };
+    expect(body.underlyingPrice).toBeNull();
+    expect(body.atmStrike).toBeNull();
+    // Strikes 519 down to 400; the middle window starts at index 10 and
+    // holds 100 entries.
+    expect(body.chainStrikes).toHaveLength(100);
+    expect(body.chainStrikes[0]!.strike).toBe(509);
+    expect(body.chainStrikes.at(-1)!.strike).toBe(410);
+  });
+
   // The net-flow read must keep `ts` bare so an index range scan serves it.
   // `date(ts) = $1` could not use an index (a 49.5 s seq scan of
   // ws_net_flow_per_ticker, 2026-10-28). The bounds are UTC midnights,

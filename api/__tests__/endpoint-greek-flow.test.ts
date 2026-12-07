@@ -249,6 +249,68 @@ describe('GET /api/greek-flow', () => {
     expect(Object.keys(body.tickers.SPY.metrics)).toContain('dir_vega_flow');
   });
 
+  it('maps timestamps and prices the way the driver returns them', async () => {
+    const [q1, q2, s1, s2] = fakeSessionRows();
+    // TIMESTAMPTZ arrives as a Date and NUMERIC (`etf_candles_1m.close`) as a
+    // string; a row with no matching candle has no `price` at all.
+    mockSql.mockResolvedValueOnce([
+      { ...q1, timestamp: new Date('2026-04-28T13:30:00Z'), price: 'NaN' },
+      { ...q2, timestamp: 'not-a-time' },
+      { ...s1, price: '722.18' },
+      { ...s2, price: 722.18 },
+    ]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-04-28' } }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    const body = res._json as {
+      tickers: Record<
+        'SPY' | 'QQQ',
+        { rows: { timestamp: string; price: number | null }[] }
+      >;
+    };
+    const qqq = body.tickers.QQQ.rows;
+    const spy = body.tickers.SPY.rows;
+    // A Date becomes an ISO string; an unparseable string is kept as it came.
+    expect(qqq[0]!.timestamp).toBe('2026-04-28T13:30:00.000Z');
+    expect(qqq[1]!.timestamp).toBe('not-a-time');
+    // A NaN price and an absent price are both null, never NaN.
+    expect(qqq[0]!.price).toBeNull();
+    expect(qqq[1]!.price).toBeNull();
+    // A numeric string and a JS number both become the number.
+    expect(spy[0]!.price).toBe(722.18);
+    expect(spy[1]!.price).toBe(722.18);
+  });
+
+  it('drops a row for a ticker other than SPY and QQQ', async () => {
+    mockSql.mockResolvedValueOnce([
+      ...fakeSessionRows(),
+      { ...fakeSessionRows()[0]!, ticker: 'IWM' },
+    ]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-04-28' } }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    const body = res._json as {
+      tickers: Record<string, { rows: { ticker: string }[] }>;
+    };
+    expect(Object.keys(body.tickers).sort()).toEqual(['QQQ', 'SPY']);
+    expect(body.tickers.SPY!.rows).toHaveLength(2);
+    expect(body.tickers.QQQ!.rows).toHaveLength(2);
+    const tickers = [...body.tickers.SPY!.rows, ...body.tickers.QQQ!.rows].map(
+      (r) => r.ticker,
+    );
+    expect(tickers).not.toContain('IWM');
+  });
+
   it('uses the user-provided date instead of falling back to latest', async () => {
     // No latest-date query because date is explicit; only the session
     // fetch fires.
