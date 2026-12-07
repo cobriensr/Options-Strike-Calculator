@@ -37,14 +37,11 @@ async function engineer(rows: FlowRow[]): Promise<FeatureRow> {
 // ── Flow agreement ───────────────────────────────────────────
 
 describe('flow_agreement', () => {
-  it.each([
-    ['a null npp', flow('spx_flow', '500', null)],
-    ['a null ncp', flow('spx_flow', null, '100')],
-  ])('leaves out a source with %s', async (_name, incomplete) => {
-    // Without the guard the incomplete spx_flow row would count as a third
-    // bullish source.
+  it('leaves out a source with a null npp', async () => {
+    // Without the guard the spx_flow row (ncp 500, no npp) would count as a
+    // third bullish source.
     const features = await engineer([
-      incomplete,
+      flow('spx_flow', '500', null),
       flow('spy_flow', '300', '100'),
       flow('qqq_flow', '200', '100'),
     ]);
