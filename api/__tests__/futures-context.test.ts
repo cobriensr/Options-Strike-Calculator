@@ -1049,6 +1049,136 @@ describe('formatFuturesForClaude', () => {
     expect(result).toContain('LOW');
   });
 
+  // ── Sections whose companion symbol is absent or quiet ────────────
+
+  it('prints the ES section with no Volume Ratio line when the snapshot has none', async () => {
+    mockSnapshots([makeSnapshot('ES', { volume_ratio: null })]);
+
+    const result = await formatFuturesForClaude(mockSql as never, analysisDate);
+
+    expect(result).toContain('ES Futures (/ES)');
+    expect(result).not.toContain('Volume Ratio');
+  });
+
+  it('renders ZN with no signal when ES is absent', async () => {
+    mockSnapshots([makeSnapshot('ZN', { change_day_pct: '0.30' })]);
+
+    const result = await formatFuturesForClaude(mockSql as never, analysisDate);
+
+    expect(result).toContain('10Y Treasury (/ZN)');
+    expect(result).not.toContain('FLIGHT TO SAFETY');
+    expect(result).not.toContain('ZN flat');
+    expect(result).not.toContain('Signal:');
+  });
+
+  it('gives ZN no signal when bonds moved more than flat and equities did not sell', async () => {
+    mockSnapshots([
+      makeSnapshot('ES', { change_day_pct: '0.00' }),
+      makeSnapshot('ZN', { change_day_pct: '0.50' }),
+    ]);
+
+    const result = await formatFuturesForClaude(mockSql as never, analysisDate);
+
+    expect(result).toContain('ES Futures (/ES)');
+    expect(result).toContain('10Y Treasury (/ZN)');
+    expect(result).not.toContain('Signal:');
+  });
+
+  it('renders RTY with no breadth line when ES is absent', async () => {
+    mockSnapshots([makeSnapshot('RTY')]);
+
+    const result = await formatFuturesForClaude(mockSql as never, analysisDate);
+
+    expect(result).toContain('Russell 2000 (/RTY)');
+    expect(result).not.toContain('RTY-ES Breadth');
+  });
+
+  it('renders CL with no signal when it has no day change', async () => {
+    mockSnapshots([makeSnapshot('CL', { change_day_pct: null })]);
+
+    const result = await formatFuturesForClaude(mockSql as never, analysisDate);
+
+    expect(result).toContain('Crude Oil (/CL)');
+    expect(result).not.toContain('Signal: Oil');
+  });
+
+  it('gives GC no signal beside ES when neither moved past its threshold', async () => {
+    mockSnapshots([
+      makeSnapshot('ES', { change_day_pct: '-0.10' }),
+      makeSnapshot('GC', { change_day_pct: '0.10' }),
+    ]);
+
+    const result = await formatFuturesForClaude(mockSql as never, analysisDate);
+
+    expect(result).toContain('Gold (/GC)');
+    expect(result).not.toContain('SAFE HAVEN BID');
+    expect(result).not.toContain('Risk-on rotation');
+  });
+
+  // ── The reference time when the entry time is missing ──────────
+
+  it('falls back to the wall clock when the analysis date cannot be read and there is no entry time', async () => {
+    mockSnapshots([makeSnapshot('ES')]);
+
+    const result = await formatFuturesForClaude(mockSql as never, 'not-a-date');
+
+    expect(result).not.toBeNull();
+    expect(queryParams()).toContain(NOW.toISOString());
+  });
+
+  it('judges a market holiday against a 16:00 ET close (20:00Z in April)', async () => {
+    // 2026-04-03 is Good Friday: no session, so no close hour of its own. The
+    // clock (2026-04-06) is later, so the 16:00 ET fallback is the cutoff.
+    mockSnapshots([makeSnapshot('ES')]);
+
+    await formatFuturesForClaude(mockSql as never, '2026-04-03');
+
+    expect(queryParams()).toContain('2026-04-03T20:00:00.000Z');
+  });
+
+  // ── Repo-wide call 6: a figure's sign and label follow what it prints ──
+
+  it.each([
+    // ES price, SPX price, the line the prompt must carry
+    ['5700.00', 5700.004, 'ES-SPX Basis: +0.00 pts (normal)'],
+    ['5702.004', 5700, 'ES-SPX Basis: +2.00 pts (normal)'],
+    ['5705.004', 5700, 'ES-SPX Basis: +5.00 pts (slightly wide)'],
+    ['5697.00', 5700, 'ES-SPX Basis: -3.00 pts (slightly wide)'],
+  ])(
+    'prints the ES-SPX basis with the sign and label of the figure it shows (ES %s, SPX %s)',
+    async (esPrice, spx, line) => {
+      mockSnapshots([makeSnapshot('ES', { price: esPrice })]);
+
+      const result = await formatFuturesForClaude(
+        mockSql as never,
+        analysisDate,
+        spx,
+      );
+
+      expect(result).toContain(line);
+      expect(result).not.toContain('-0.00');
+    },
+  );
+
+  it.each([
+    ['1.25', 'Volume Ratio: 1.3× 20-day avg — ELEVATED'],
+    ['1.96', 'Volume Ratio: 2.0× 20-day avg — VERY ELEVATED'],
+    ['0.66', 'Volume Ratio: 0.7× 20-day avg — NORMAL'],
+    ['0.64', 'Volume Ratio: 0.6× 20-day avg — LOW'],
+  ])(
+    'labels a volume ratio of %s by the figure it prints',
+    async (ratio, line) => {
+      mockSnapshots([makeSnapshot('ES', { volume_ratio: ratio })]);
+
+      const result = await formatFuturesForClaude(
+        mockSql as never,
+        analysisDate,
+      );
+
+      expect(result).toContain(line);
+    },
+  );
+
   // ── NQ without ES present ─────────────────────────────────────
 
   it('omits NQ/ES ratio when ES is absent', async () => {

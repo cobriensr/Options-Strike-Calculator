@@ -17,7 +17,7 @@
 
 import type { NeonQueryFunction } from '@neondatabase/serverless';
 import { z } from 'zod';
-import { fmtPct, fmtPrice } from './format-helpers.js';
+import { fmtPct, fmtPrice, formatSigned } from './format-helpers.js';
 import logger from './logger.js';
 import { numOrNull } from './numeric-coercion.js';
 import { metrics, Sentry } from './sentry.js';
@@ -97,17 +97,21 @@ interface DerivedSignals {
 
 // ── Helpers ────────────────────────────────────────────────
 
-function fmtVolRatio(val: number | null): string {
-  if (val == null) return 'N/A';
+/**
+ * The label follows the figure printed beside it (repo-wide call 6): 1.96
+ * prints "2.0×" and is VERY ELEVATED, as a 2.0 is.
+ */
+function fmtVolRatio(val: number): string {
+  const printed = Number(val.toFixed(1));
   const label =
-    val >= 2.0
+    printed >= 2.0
       ? 'VERY ELEVATED'
-      : val >= 1.3
+      : printed >= 1.3
         ? 'ELEVATED'
-        : val >= 0.7
+        : printed >= 0.7
           ? 'NORMAL'
           : 'LOW';
-  return `${val.toFixed(1)}× 20-day avg — ${label}`;
+  return `${printed.toFixed(1)}× 20-day avg — ${label}`;
 }
 
 // ── Per-symbol renderers ──────────────────────────────────
@@ -142,14 +146,16 @@ const renderEs: Renderer = (bySymbol, derived) => {
     lines.push(`  Volume Ratio: ${fmtVolRatio(volRatio)}`);
   }
   if (derived.esSpxBasis != null) {
+    // Round first: the sign and the label follow the figure printed (call 6).
+    const printedBasis = Number(derived.esSpxBasis.toFixed(2));
     const basisLabel =
-      Math.abs(derived.esSpxBasis) <= 2
+      Math.abs(printedBasis) <= 2
         ? 'normal'
-        : Math.abs(derived.esSpxBasis) <= 5
+        : Math.abs(printedBasis) <= 5
           ? 'slightly wide'
           : 'STRESS';
     lines.push(
-      `  ES-SPX Basis: ${derived.esSpxBasis >= 0 ? '+' : ''}${derived.esSpxBasis.toFixed(2)} pts (${basisLabel})`,
+      `  ES-SPX Basis: ${formatSigned(printedBasis)} pts (${basisLabel})`,
     );
   }
   return lines;
