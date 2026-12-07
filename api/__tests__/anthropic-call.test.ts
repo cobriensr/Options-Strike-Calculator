@@ -206,6 +206,90 @@ describe('runCachedAnthropicCall', () => {
     expect(result.text).toBe('sonnet response');
   });
 
+  describe('fallback stream dropped mid-response', () => {
+    const OK = {
+      content: [{ type: 'text' as const, text: 'third response' }],
+      usage: { input_tokens: 5, output_tokens: 2 },
+    };
+
+    function clientFailing(fallbackErr: Error) {
+      const client = makeClient([
+        () => {
+          throw new Error('Overloaded');
+        },
+        () => {
+          throw fallbackErr;
+        },
+        OK,
+      ]);
+      return { client, stream: vi.spyOn(client.messages, 'stream') };
+    }
+
+    const run = (client: Anthropic) =>
+      runCachedAnthropicCall({
+        client,
+        systemBlocks: SYS_BLOCKS,
+        messages: USER_MSG,
+        primaryModel: 'claude-opus-4-7',
+        fallbackModel: 'claude-sonnet-4-6',
+        maxTokens: 1024,
+      });
+
+    it.each([
+      ['a "terminated" error', new Error('terminated')],
+      [
+        'a cause named SocketError',
+        Object.assign(new Error('fetch failed'), {
+          cause: Object.assign(new Error('x'), { name: 'SocketError' }),
+        }),
+      ],
+      [
+        'a cause that says the other side closed',
+        Object.assign(new Error('fetch failed'), {
+          cause: new Error('other side closed'),
+        }),
+      ],
+    ])('retries the fallback model once after %s', async (_name, err) => {
+      const { client, stream } = clientFailing(err);
+
+      const result = await run(client);
+
+      expect(result.text).toBe('third response');
+      expect(result.modelUsed).toBe('claude-sonnet-4-6');
+      expect(stream).toHaveBeenCalledTimes(3);
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.objectContaining({ fallbackModel: 'claude-sonnet-4-6' }),
+        'Anthropic fallback stream terminated mid-response — retrying once',
+      );
+    });
+
+    it.each([
+      ['an error that is not a dropped stream', new Error('boom')],
+      [
+        'a cause that is not a dropped socket',
+        Object.assign(new Error('fetch failed'), {
+          cause: new Error('certificate expired'),
+        }),
+      ],
+      [
+        'a cause that is not an Error',
+        Object.assign(new Error('fetch failed'), {
+          cause: 'other side closed',
+        }),
+      ],
+    ])('rethrows %s without a second fallback call', async (_name, err) => {
+      const { client, stream } = clientFailing(err);
+
+      await expect(run(client)).rejects.toBe(err);
+
+      expect(stream).toHaveBeenCalledTimes(2);
+      expect(logger.info).not.toHaveBeenCalledWith(
+        expect.anything(),
+        'Anthropic fallback stream terminated mid-response — retrying once',
+      );
+    });
+  });
+
   it('does NOT fall back on BadRequestError (rethrows)', async () => {
     const client = makeClient([
       () => {
@@ -436,6 +520,55 @@ describe('runCachedAnthropicCall', () => {
     });
 
     expect(result.text).toBe('part-1 part-2');
+  });
+
+  it('reads a text block that carries no text field as empty text', async () => {
+    // The SDK always sends the field; a malformed block must not put the
+    // string "undefined" in the prompt-side text.
+    const client = makeClient([
+      {
+        content: [
+          { type: 'text', text: 'kept' },
+          { type: 'text' },
+        ] as unknown as MockResponseShape['content'],
+        usage: {},
+      },
+    ]);
+
+    const result = await runCachedAnthropicCall({
+      client,
+      systemBlocks: SYS_BLOCKS,
+      messages: USER_MSG,
+      primaryModel: 'claude-opus-4-7',
+      maxTokens: 1024,
+    });
+
+    expect(result.text).toBe('kept');
+  });
+
+  it('reads a tool_use block with no name or input as an empty name and a null input', async () => {
+    const client = makeClient([
+      {
+        content: [
+          { type: 'tool_use', name: 'record', input: { a: 1 } },
+          { type: 'tool_use' },
+        ] as unknown as MockResponseShape['content'],
+        usage: {},
+      },
+    ]);
+
+    const result = await runCachedAnthropicCall({
+      client,
+      systemBlocks: SYS_BLOCKS,
+      messages: USER_MSG,
+      primaryModel: 'claude-opus-4-7',
+      maxTokens: 1024,
+    });
+
+    expect(result.toolUseBlocks).toEqual([
+      { name: 'record', input: { a: 1 } },
+      { name: '', input: null },
+    ]);
   });
 
   // ───────────────────────────────────────────────────────────────

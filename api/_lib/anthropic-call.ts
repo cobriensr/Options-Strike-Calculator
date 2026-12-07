@@ -318,9 +318,11 @@ export async function runCachedAnthropicCall(
     }
   }
 
+  // The predicate narrows by the same `type` check, so `c.text` needs no
+  // `'text' in c` guard; a block missing the field joins as '' either way.
   const text = response.content
-    .filter((c) => c.type === 'text')
-    .map((c) => ('text' in c ? c.text : ''))
+    .filter((c): c is Anthropic.Messages.TextBlock => c.type === 'text')
+    .map((c) => c.text)
     .join('');
 
   // Tool-use blocks live alongside text blocks when `tools` were

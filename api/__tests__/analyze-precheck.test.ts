@@ -120,6 +120,25 @@ describe('runAnalysisPreCheck — basic behavior', () => {
     expect(result).toBeNull();
   });
 
+  it('stops after one call when the stop reason is tool_use but the reply holds no tool_use block', async () => {
+    // The API pairs the two, so this is outside data gone wrong; the loop
+    // must end rather than send an empty tool-result turn back.
+    const anthropic = makeMockAnthropic([
+      { stop_reason: 'tool_use', content: [{ type: 'text', text: 'hmm' }] },
+    ]);
+
+    const result = await runAnalysisPreCheck(
+      anthropic,
+      CONTEXT,
+      ANALYSIS_DATE,
+      AS_OF,
+    );
+
+    expect(result).toBeNull();
+    expect(anthropic._createFn).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(executeDbTool)).not.toHaveBeenCalled();
+  });
+
   it('returns null when Anthropic throws any error', async () => {
     const anthropic = {
       messages: {

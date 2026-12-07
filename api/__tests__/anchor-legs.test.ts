@@ -179,6 +179,26 @@ describe('classifySpreadShape', () => {
     expect(classifySpreadShape(legs)).toBe(expected);
   });
 
+  it.each([
+    [
+      'two slots, one of them empty → other, never a pair',
+      [leg('C', 100), undefined],
+      'other',
+    ],
+    [
+      'three slots, one of them empty → three_leg, never a butterfly',
+      [leg('C', 100), leg('C', 105, { size: 2 }), undefined],
+      'three_leg',
+    ],
+  ] as Array<[string, Array<SpreadLeg | undefined>, SpreadShape]>)(
+    'a list with a missing slot: %s',
+    (_name, slots, expected) => {
+      // Nothing in the app builds such a list; the shape rules still must not
+      // throw on one, or read a missing leg as a real one.
+      expect(classifySpreadShape(slots as SpreadLeg[])).toBe(expected);
+    },
+  );
+
   it('finds a butterfly whose anchor (the body) is listed first', () => {
     // groupLegs puts the anchor's chain first, so a body-anchored fly
     // arrives as [140, 135, 145]: shape rules must not depend on order.
@@ -258,6 +278,34 @@ describe('groupLegs', () => {
       `${EXP} P 95`,
       `${EXP_LATER} P 100`,
     ]);
+  });
+
+  it.each([
+    ['the earlier expiry first in the prints', [EXP, EXP_LATER]],
+    ['the later expiry first in the prints', [EXP_LATER, EXP]],
+  ] as const)(
+    'orders two non-anchor legs on different expiries earliest first, with %s',
+    (_name, expiries) => {
+      const anchor = tp('C', 110);
+      const prints = [
+        ...expiries.map((expiry) => tp('C', 105, { expiry })),
+        anchor,
+      ];
+      const legs = groupLegs(prints, anchor.optionChain);
+      expect(legs.map((l) => `${l.expiry} ${l.strike}`)).toEqual([
+        `${EXP} 110`,
+        `${EXP} 105`,
+        `${EXP_LATER} 105`,
+      ]);
+    },
+  );
+
+  it('returns just the other chains, ordered, when the anchor chain has no print', () => {
+    const legs = groupLegs(
+      [tp('C', 105), tp('C', 100)],
+      chainOf('TSLA', EXP, 'C', 999),
+    );
+    expect(legs.map((l) => l.strike)).toEqual([100, 105]);
   });
 
   it('caps at 8 legs, keeping the anchor leg', () => {
