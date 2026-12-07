@@ -403,7 +403,7 @@ describe('computeCrossAssetRegime', () => {
   // Repo-wide call 6, labels (owner, 2026-12-07): the regime and the ES/NQ
   // flag read the figures the block prints, not the raw values. The composite
   // prints to 2 decimals and each 5-min return to 0.01%, so a composite of
-  // 1.504 prints 1.50 and is not "> 1.5", and a return that prints +0.00% has
+  // 1.504 prints 1.50 and is not "> 1.5", and a return that prints 0.00% has
   // no sign. The CL spike flag stays on the raw 30-min return: that figure is
   // not printed anywhere, so no printed figure sits beside it.
   describe('labels follow the printed figures', () => {
@@ -462,12 +462,12 @@ describe('computeCrossAssetRegime', () => {
         regime: 'RISK-OFF',
         printed: ['Risk composite (ES+NQ)/(ZN-GC): -1.51\n'],
       },
-      // An ES return that prints +0.00% has no sign, so no risk-on or risk-off.
+      // An ES return that prints 0.00% has no sign, so no risk-on or risk-off.
       {
-        name: 'an ES return of +0.004% prints +0.00%: not risk-on',
+        name: 'an ES return of +0.004% prints 0.00%: not risk-on',
         k: { es: 40, nq: 10_000, zn: -1000, gc: -7000 },
         regime: 'MIXED',
-        printed: ['ES: +0.00%'],
+        printed: ['ES: 0.00%'],
       },
       {
         name: 'an ES return of +0.006% prints +0.01%: risk-on',
@@ -476,10 +476,10 @@ describe('computeCrossAssetRegime', () => {
         printed: ['ES: +0.01%'],
       },
       {
-        name: 'an ES return of -0.004% prints +0.00%: not risk-off',
+        name: 'an ES return of -0.004% prints 0.00%: not risk-off',
         k: { es: -40, nq: -9000, zn: 5000, gc: 1000 },
         regime: 'MIXED',
-        printed: ['ES: +0.00%'],
+        printed: ['ES: 0.00%'],
       },
       {
         name: 'an ES return of -0.006% prints -0.01%: risk-off',
@@ -487,12 +487,12 @@ describe('computeCrossAssetRegime', () => {
         regime: 'RISK-OFF',
         printed: ['ES: -0.01%'],
       },
-      // A ZN return that prints +0.00% is neither falling (risk-on) nor bid.
+      // A ZN return that prints 0.00% is neither falling (risk-on) nor bid.
       {
-        name: 'a ZN return of -0.004% prints +0.00%: not risk-on',
+        name: 'a ZN return of -0.004% prints 0.00%: not risk-on',
         k: { es: 5000, nq: 8000, zn: -40, gc: -7000 },
         regime: 'MIXED',
-        printed: ['ZN: +0.00%'],
+        printed: ['ZN: 0.00%'],
       },
       {
         name: 'a ZN return of -0.006% prints -0.01%: risk-on',
@@ -501,10 +501,10 @@ describe('computeCrossAssetRegime', () => {
         printed: ['ZN: -0.01%'],
       },
       {
-        name: 'a ZN return of +0.004% prints +0.00%: no bond bid, gold down',
+        name: 'a ZN return of +0.004% prints 0.00%: no bond bid, gold down',
         k: { es: -3000, nq: -3000, zn: 40, gc: -3000 },
         regime: 'MIXED',
-        printed: ['ZN: +0.00%', 'GC: -0.30%'],
+        printed: ['ZN: 0.00%', 'GC: -0.30%'],
       },
       {
         name: 'a ZN return of +0.006% prints +0.01%: a bond bid',
@@ -514,10 +514,10 @@ describe('computeCrossAssetRegime', () => {
       },
       // The same for the gold arm of the haven test.
       {
-        name: 'a GC return of +0.004% prints +0.00%: no gold bid, bonds down',
+        name: 'a GC return of +0.004% prints 0.00%: no gold bid, bonds down',
         k: { es: -1000, nq: 7000, zn: -3000, gc: 40 },
         regime: 'MIXED',
-        printed: ['GC: +0.00%', 'ZN: -0.30%'],
+        printed: ['GC: 0.00%', 'ZN: -0.30%'],
       },
       {
         name: 'a GC return of +0.006% prints +0.01%: a gold bid',
@@ -542,10 +542,10 @@ describe('computeCrossAssetRegime', () => {
         printed: ['ES: +0.20% | NQ: -0.10%'],
       },
       {
-        name: 'ES +0.3004% and NQ +0.00% print +0.30% and +0.00%: 0.30%',
+        name: 'ES +0.3004% and NQ 0.00% print +0.30% and 0.00%: 0.30%',
         k: { es: 3004, nq: 0 },
         diverging: false,
-        printed: ['ES: +0.30% | NQ: +0.00%'],
+        printed: ['ES: +0.30% | NQ: 0.00%'],
       },
       {
         name: 'ES -0.15% and NQ +0.15% print a gap of 0.30%',
@@ -568,16 +568,16 @@ describe('computeCrossAssetRegime', () => {
         printed: ['ES: +0.28% | NQ: -0.02%'],
       },
       {
-        name: 'ES +0.31% and NQ +0.00% print a gap of 0.31%',
+        name: 'ES +0.31% and NQ 0.00% print a gap of 0.31%',
         k: { es: 3100, nq: 0 },
         diverging: true,
-        printed: ['ES: +0.31% | NQ: +0.00%'],
+        printed: ['ES: +0.31% | NQ: 0.00%'],
       },
       {
-        name: 'ES +0.00% and NQ +0.31% print a gap of 0.31%',
+        name: 'ES 0.00% and NQ +0.31% print a gap of 0.31%',
         k: { es: 0, nq: 3100 },
         diverging: true,
-        printed: ['ES: +0.00% | NQ: +0.31%'],
+        printed: ['ES: 0.00% | NQ: +0.31%'],
       },
       {
         name: 'ES -0.16% and NQ +0.15% print a gap of 0.31%',
@@ -649,7 +649,7 @@ describe('formatCrossAssetRegimeForClaude', () => {
   );
 
   // The component returns print through fmtPct, which rounds before it signs.
-  it('prints a component return that rounds to zero without a minus sign', () => {
+  it('prints a component return that rounds to zero with no sign', () => {
     const output = formatCrossAssetRegimeForClaude({
       regime: 'MIXED',
       composite: 0,
@@ -666,7 +666,7 @@ describe('formatCrossAssetRegimeForClaude', () => {
       computedAt: '2026-04-18T15:30:00.000Z',
     });
 
-    expect(output).toContain('ES: +0.00% | NQ: +0.00% | ZN: +0.00%');
+    expect(output).toContain('ES: 0.00% | NQ: 0.00% | ZN: 0.00%');
   });
 
   it('renders N/A for null components and notes denominator issue', () => {

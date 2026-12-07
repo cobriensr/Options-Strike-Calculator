@@ -701,7 +701,7 @@ describe('formatPeriscopeForClaude', () => {
     );
   });
 
-  it('prints an acceleration strike distance with a sign, and a distance that rounds to zero as +0', () => {
+  it('prints an acceleration strike distance with a sign, and a distance that rounds to zero with no sign', () => {
     const out = formatPeriscopeForClaude({
       latest: makeSlot(
         '2026-05-07T19:50:00Z',
@@ -722,23 +722,27 @@ describe('formatPeriscopeForClaude', () => {
       '  −γ acceleration (top 3): 7365 (-1.2K, +28 pts) | 7300 (-200, -37 pts)',
     );
 
-    // Strike 7300 is 0.3 pts under a 7300.3 spot: it prints "+0", not "-0".
-    const nearZero = formatPeriscopeForClaude({
-      latest: makeSlot(
-        '2026-05-07T19:50:00Z',
-        '2026-05-07',
-        [[7300, -200]],
-        [],
-        [],
-      ),
-      prior: null,
-      spot: 7300.3,
-      cone: null,
-      breaches: [],
-    });
-    expect(nearZero.split('\n')).toContain(
-      '  −γ acceleration (top 3): 7300 (-200, +0 pts)',
-    );
+    // Strike 7300 is 0.3 pts under a 7300.3 spot, and 0.3 over a 7299.7 one:
+    // a distance that prints as 0 has no side, so it prints "0", not "+0" or
+    // "-0" (it goes through the shared formatSigned, which prints a zero bare).
+    for (const spot of [7300.3, 7299.7]) {
+      const nearZero = formatPeriscopeForClaude({
+        latest: makeSlot(
+          '2026-05-07T19:50:00Z',
+          '2026-05-07',
+          [[7300, -200]],
+          [],
+          [],
+        ),
+        prior: null,
+        spot,
+        cone: null,
+        breaches: [],
+      });
+      expect(nearZero.split('\n')).toContain(
+        '  −γ acceleration (top 3): 7300 (-200, 0 pts)',
+      );
+    }
   });
 
   // Labels follow the printed figure (owner, 2026-12-07): picking the ceiling

@@ -1708,12 +1708,12 @@ describe('db.ts', () => {
       {
         name: 'NCP falls and NPP stays flat',
         last: { ncp: 80_000_000, npp: -50_000_000 },
-        expected: 'NCP falling (-$20.0M), NPP flat (+$0)',
+        expected: 'NCP falling (-$20.0M), NPP flat ($0)',
       },
       {
         name: 'NCP stays flat and NPP falls',
         last: { ncp: 100_000_000, npp: -70_000_000 },
-        expected: 'NCP flat (+$0), NPP falling (-$20.0M)',
+        expected: 'NCP flat ($0), NPP falling (-$20.0M)',
       },
     ])('names the direction when $name', ({ last, expected }) => {
       const result = formatFlowDataForClaude(
@@ -1733,11 +1733,11 @@ describe('db.ts', () => {
     });
 
     // Repo-wide call 6: the direction word follows the rounded change it is
-    // printed beside, so a change that rounds to zero reads "flat (+$0)".
+    // printed beside, so a change that rounds to zero reads "flat ($0)".
     // (The premium units and signs are tested once, beside formatSignedDollar.)
     it.each([
-      { ncp: -0.3, npp: 0.4, expected: 'NCP flat (+$0), NPP flat (+$0)' },
-      { ncp: 0.3, npp: -0.4, expected: 'NCP flat (+$0), NPP flat (+$0)' },
+      { ncp: -0.3, npp: 0.4, expected: 'NCP flat ($0), NPP flat ($0)' },
+      { ncp: 0.3, npp: -0.4, expected: 'NCP flat ($0), NPP flat ($0)' },
       {
         ncp: -0.6,
         npp: 0.6,
@@ -1788,6 +1788,87 @@ describe('db.ts', () => {
       // No direction or pattern with only 1 row
       expect(result).not.toContain('Direction');
       expect(result).not.toContain('Pattern');
+    });
+
+    // A premium that prints as zero has no side (owner, 2026-12-07): "$0",
+    // never "+$0" or "-$0", on the row lines and on the change beside the word.
+    it('prints a premium that rounds to zero with no sign', () => {
+      const result = formatFlowDataForClaude(
+        [
+          {
+            timestamp: '2026-03-24T14:00:00.000Z',
+            ncp: 0.3,
+            npp: -0.4,
+            netVolume: 5000,
+          },
+          {
+            timestamp: '2026-03-24T14:30:00.000Z',
+            ncp: 0,
+            npp: -50_000_000,
+            netVolume: 5000,
+          },
+        ],
+        'Market Tide',
+      );
+
+      expect(result).toContain('NCP: $0, NPP: $0, Vol: +5,000');
+      expect(result).toContain('NCP: $0, NPP: -$50.0M, Vol: +5,000');
+      expect(result).toContain(
+        'Direction (30 min): NCP flat ($0), NPP falling (-$50.0M)',
+      );
+      expect(result).not.toContain('+$0');
+      expect(result).not.toContain('-$0');
+    });
+
+    const volumeLine = (netVolume: number): string | null =>
+      formatFlowDataForClaude(
+        [
+          {
+            timestamp: '2026-03-24T14:00:00.000Z',
+            ncp: 150_000_000,
+            npp: -120_000_000,
+            netVolume,
+          },
+        ],
+        'Market Tide',
+      );
+
+    // The volume's sign follows the figure it prints too: a volume that prints
+    // as zero reads "0", whether it is exact, a fraction, or a tiny negative
+    // (toLocaleString prints -0.0004 as "-0").
+    it.each([
+      [0, '0'],
+      [0.0004, '0'],
+      [-0.0004, '0'],
+      [5000, '+5,000'],
+      [1_234_567, '+1,234,567'],
+      [-3000, '-3,000'],
+      [-1, '-1'],
+    ])('prints a net volume of %s as %s', (netVolume, printed) => {
+      expect(volumeLine(netVolume)?.split('Vol: ').at(1)).toBe(printed);
+    });
+
+    // The volume prints through en-US whatever the process locale is. Under a
+    // locale with non-Latin digits ("٣٬٠٠٠") a digit test on the printed text
+    // never matches, so every non-zero volume would lose its sign.
+    it('prints a net volume in en-US digits under a non-Latin default locale', () => {
+      const toLocaleString = Number.prototype.toLocaleString;
+      const spy = vi
+        .spyOn(Number.prototype, 'toLocaleString')
+        .mockImplementation(function (
+          this: number,
+          locales?: Intl.LocalesArgument,
+          options?: Intl.NumberFormatOptions,
+        ) {
+          return toLocaleString.call(this, locales ?? 'ar-EG', options);
+        });
+      try {
+        expect(volumeLine(-3000)?.split('Vol: ').at(1)).toBe('-3,000');
+        expect(volumeLine(5000)?.split('Vol: ').at(1)).toBe('+5,000');
+        expect(volumeLine(0)?.split('Vol: ').at(1)).toBe('0');
+      } finally {
+        spy.mockRestore();
+      }
     });
 
     it('computes direction and bullish divergence widening', () => {

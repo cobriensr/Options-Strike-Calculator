@@ -1140,7 +1140,7 @@ describe('formatFuturesForClaude', () => {
 
   it.each([
     // ES price, SPX price, the line the prompt must carry
-    ['5700.00', 5700.004, 'ES-SPX Basis: +0.00 pts (normal)'],
+    ['5700.00', 5700.004, 'ES-SPX Basis: 0.00 pts (normal)'],
     ['5702.004', 5700, 'ES-SPX Basis: +2.00 pts (normal)'],
     ['5705.004', 5700, 'ES-SPX Basis: +5.00 pts (slightly wide)'],
     ['5697.00', 5700, 'ES-SPX Basis: -3.00 pts (slightly wide)'],
@@ -1157,6 +1157,7 @@ describe('formatFuturesForClaude', () => {
 
       expect(result).toContain(line);
       expect(result).not.toContain('-0.00');
+      expect(result).not.toContain('+0.00');
     },
   );
 
@@ -1218,9 +1219,9 @@ describe('formatFuturesForClaude', () => {
         absent: ['FLIGHT TO SAFETY', 'Broad liquidation'],
       },
       {
-        name: 'a ZN change printed +0.00% is flat, with no minus sign',
+        name: 'a ZN change printed 0.00% is flat, with no minus sign',
         changes: { ES: '-0.50', ZN: '-0.004' },
-        printed: ['Day: +0.00%', 'Signal: ZN flat'],
+        printed: ['Day: 0.00%', 'Signal: ZN flat'],
         absent: ['-0.00'],
       },
       {
@@ -1357,22 +1358,22 @@ describe('formatFuturesForClaude', () => {
     // line is left out, with no new word. The raw value's sign is never read.
     it.each([
       {
-        name: 'NQ-ES: an ES change printed +0.00% beside a rising NQ',
+        name: 'NQ-ES: an ES change printed 0.00% beside a rising NQ',
         changes: { ES: '-0.004', NQ: '0.50' },
         absent: 'NQ-ES Direction',
       },
       {
-        name: 'NQ-ES: an ES change printed +0.00% beside a falling NQ',
+        name: 'NQ-ES: an ES change printed 0.00% beside a falling NQ',
         changes: { ES: '0.004', NQ: '-0.50' },
         absent: 'NQ-ES Direction',
       },
       {
-        name: 'NQ-ES: an NQ change printed +0.00% beside a falling ES',
+        name: 'NQ-ES: an NQ change printed 0.00% beside a falling ES',
         changes: { ES: '-0.50', NQ: '-0.004' },
         absent: 'NQ-ES Direction',
       },
       {
-        name: 'NQ-ES: an NQ change printed +0.00% beside a rising ES',
+        name: 'NQ-ES: an NQ change printed 0.00% beside a rising ES',
         changes: { ES: '0.50', NQ: '0.004' },
         absent: 'NQ-ES Direction',
       },
@@ -1387,27 +1388,27 @@ describe('formatFuturesForClaude', () => {
         absent: 'NQ-ES Direction',
       },
       {
-        name: 'NQ-ES: both legs printed +0.00%',
+        name: 'NQ-ES: both legs printed 0.00%',
         changes: { ES: '0.004', NQ: '-0.004' },
         absent: 'NQ-ES Direction',
       },
       {
-        name: 'RTY-ES: an ES change printed +0.00% beside a rising RTY',
+        name: 'RTY-ES: an ES change printed 0.00% beside a rising RTY',
         changes: { ES: '-0.004', RTY: '0.50' },
         absent: 'RTY-ES Breadth',
       },
       {
-        name: 'RTY-ES: an ES change printed +0.00% beside a falling RTY',
+        name: 'RTY-ES: an ES change printed 0.00% beside a falling RTY',
         changes: { ES: '0.004', RTY: '-0.50' },
         absent: 'RTY-ES Breadth',
       },
       {
-        name: 'RTY-ES: an RTY change printed +0.00% beside a falling ES',
+        name: 'RTY-ES: an RTY change printed 0.00% beside a falling ES',
         changes: { ES: '-0.50', RTY: '0.004' },
         absent: 'RTY-ES Breadth',
       },
       {
-        name: 'RTY-ES: an RTY change printed +0.00% beside a rising ES',
+        name: 'RTY-ES: an RTY change printed 0.00% beside a rising ES',
         changes: { ES: '0.50', RTY: '-0.004' },
         absent: 'RTY-ES Breadth',
       },
@@ -1422,7 +1423,7 @@ describe('formatFuturesForClaude', () => {
         absent: 'RTY-ES Breadth',
       },
       {
-        name: 'RTY-ES: both legs printed +0.00%',
+        name: 'RTY-ES: both legs printed 0.00%',
         changes: { ES: '-0.004', RTY: '0.004' },
         absent: 'RTY-ES Breadth',
       },
@@ -1431,8 +1432,9 @@ describe('formatFuturesForClaude', () => {
 
       expect(result).not.toContain(absent);
       // The other sections still print, with the zero as fmtPct shows it.
-      expect(result).toContain('Day: +0.00%');
+      expect(result).toContain('Day: 0.00%');
       expect(result).not.toContain('-0.00');
+      expect(result).not.toContain('+0.00');
     });
 
     // A change that prints 0.01% has a side, whatever the raw value was.
@@ -1477,7 +1479,7 @@ describe('formatFuturesForClaude', () => {
     // ES printing 0.00% there is none to explain.
     it.each([
       {
-        name: 'an ES change printed +0.00% beside a flat ZN',
+        name: 'an ES change printed 0.00% beside a flat ZN',
         changes: { ES: '-0.004', ZN: '0.05' },
         flat: false,
       },
@@ -1487,7 +1489,7 @@ describe('formatFuturesForClaude', () => {
         flat: false,
       },
       {
-        name: 'a ZN change printed +0.00% beside an ES change printed +0.00%',
+        name: 'a ZN change printed 0.00% beside an ES change printed 0.00%',
         changes: { ES: '0.004', ZN: '-0.004' },
         flat: false,
       },

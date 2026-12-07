@@ -27,10 +27,16 @@ describe('fmtPct', () => {
     expect(fmtPct(Number.POSITIVE_INFINITY)).toBe('N/A');
   });
 
-  it('default 2 digits, leading + on non-negative (futures-context shape)', () => {
+  it('default 2 digits, leading + on a positive figure (futures-context shape)', () => {
     expect(fmtPct(2.5)).toBe('+2.50%');
-    expect(fmtPct(0)).toBe('+0.00%');
     expect(fmtPct(-1)).toBe('-1.00%');
+  });
+
+  it('prints zero with no sign', () => {
+    expect(fmtPct(0)).toBe('0.00%');
+    expect(fmtPct(-0)).toBe('0.00%');
+    expect(fmtPct(0, { digits: 1 })).toBe('0.0%');
+    expect(fmtPct(0, { fromDecimal: true, digits: 1 })).toBe('0.0%');
   });
 
   it('honors digits override', () => {
@@ -43,18 +49,26 @@ describe('fmtPct', () => {
   });
 
   // Repo-wide call 6: round first, then take the sign from the rounded
-  // figure, so a value that rounds to zero never prints "-0.00%".
+  // figure, so a value that rounds to zero prints bare: never "-0.00%", and
+  // never "+0.00%" either (a figure that prints as zero has no side).
   it.each([
-    { value: -0.001, opts: {}, printed: '+0.00%' },
-    { value: -0.004, opts: {}, printed: '+0.00%' },
+    { value: -0.001, opts: {}, printed: '0.00%' },
+    { value: -0.004, opts: {}, printed: '0.00%' },
     { value: -0.006, opts: {}, printed: '-0.01%' },
-    { value: 0.004, opts: {}, printed: '+0.00%' },
-    { value: -0.04, opts: { digits: 1 }, printed: '+0.0%' },
+    { value: 0.004, opts: {}, printed: '0.00%' },
+    { value: 0.006, opts: {}, printed: '+0.01%' },
+    { value: -0.04, opts: { digits: 1 }, printed: '0.0%' },
+    { value: 0.04, opts: { digits: 1 }, printed: '0.0%' },
     { value: -0.06, opts: { digits: 1 }, printed: '-0.1%' },
     {
       value: -0.00001,
       opts: { fromDecimal: true },
-      printed: '+0.00%',
+      printed: '0.00%',
+    },
+    {
+      value: 0.00001,
+      opts: { fromDecimal: true },
+      printed: '0.00%',
     },
   ])('prints $value with $opts as $printed', ({ value, opts, printed }) => {
     expect(fmtPct(value, opts)).toBe(printed);
@@ -84,10 +98,16 @@ describe('formatSigned', () => {
     expect(formatSigned(Number.NaN)).toBe('N/A');
   });
 
-  it('default 2 digits with leading + on non-negative', () => {
-    expect(formatSigned(0)).toBe('+0.00');
+  it('default 2 digits with leading + on a positive figure', () => {
     expect(formatSigned(2)).toBe('+2.00');
     expect(formatSigned(-1.234)).toBe('-1.23');
+  });
+
+  it('prints zero with no sign', () => {
+    expect(formatSigned(0)).toBe('0.00');
+    expect(formatSigned(-0)).toBe('0.00');
+    expect(formatSigned(0, { digits: 0 })).toBe('0');
+    expect(formatSigned(0, { digits: 6 })).toBe('0.000000');
   });
 
   it('honors digits override', () => {
@@ -96,13 +116,20 @@ describe('formatSigned', () => {
   });
 
   // Repo-wide call 6: round first, then take the sign from the rounded figure.
+  // A figure that rounds to zero prints bare, with neither sign.
   it.each([
-    { value: -0.001, opts: {}, printed: '+0.00' },
-    { value: -0.004, opts: {}, printed: '+0.00' },
+    { value: -0.001, opts: {}, printed: '0.00' },
+    { value: -0.004, opts: {}, printed: '0.00' },
     { value: -0.006, opts: {}, printed: '-0.01' },
-    { value: 0.004, opts: {}, printed: '+0.00' },
-    { value: -0.4, opts: { digits: 0 }, printed: '+0' },
+    { value: 0.004, opts: {}, printed: '0.00' },
+    { value: 0.006, opts: {}, printed: '+0.01' },
+    { value: -0.4, opts: { digits: 0 }, printed: '0' },
+    { value: 0.4, opts: { digits: 0 }, printed: '0' },
     { value: -0.6, opts: { digits: 0 }, printed: '-1' },
+    { value: 0.6, opts: { digits: 0 }, printed: '+1' },
+    { value: -0.0000004, opts: { digits: 6 }, printed: '0.000000' },
+    { value: 0.0000004, opts: { digits: 6 }, printed: '0.000000' },
+    { value: 0.0000006, opts: { digits: 6 }, printed: '+0.000001' },
   ])('prints $value with $opts as $printed', ({ value, opts, printed }) => {
     expect(formatSigned(value, opts)).toBe(printed);
   });
@@ -184,7 +211,10 @@ describe('formatDollarAbbrev', () => {
   // rounded figure.
   it.each([
     { value: -0.4, printed: '$0' },
+    { value: 0.4, printed: '$0' },
     { value: -0.6, printed: '-$1' },
+    { value: -400, printed: '-$400' },
+    { value: -499.6, printed: '-$500' },
     { value: 999.4, printed: '$999' },
     { value: 999.6, printed: '$1K' },
     { value: -999.6, printed: '-$1K' },
@@ -199,10 +229,11 @@ describe('formatDollarAbbrev', () => {
 });
 
 describe('formatSignedDollar', () => {
-  // The flow-premium style used by db-flow.ts: always signed, "+$0" for zero,
-  // B with one decimal (formatDollarAbbrev has no plus and two B decimals).
-  // Repo-wide call 6: it rounds first, then picks the unit and the sign from
-  // the rounded figure.
+  // The flow-premium style used by db-flow.ts: signed on every figure with a
+  // side, a bare "$0" for zero, B with one decimal (formatDollarAbbrev has no
+  // plus and two B decimals). Repo-wide call 6: it rounds first, then picks the
+  // unit and the sign from the rounded figure, and a figure that prints as zero
+  // has no side.
   it.each([
     { value: 2_500_000_000, printed: '+$2.5B' },
     { value: -1_200_000_000, printed: '-$1.2B' },
@@ -220,11 +251,65 @@ describe('formatSignedDollar', () => {
     { value: 999.6, printed: '+$1K' },
     { value: -999.6, printed: '-$1K' },
     { value: 999.4, printed: '+$999' },
+    { value: 499.6, printed: '+$500' },
+    { value: -499.6, printed: '-$500' },
+    { value: 400, printed: '+$400' },
+    { value: -400, printed: '-$400' },
+    { value: 0.6, printed: '+$1' },
     { value: -0.6, printed: '-$1' },
-    { value: -0.4, printed: '+$0' },
-    { value: 0.4, printed: '+$0' },
-    { value: 0, printed: '+$0' },
+    { value: -0.4, printed: '$0' },
+    { value: 0.4, printed: '$0' },
+    { value: 0, printed: '$0' },
+    { value: -0, printed: '$0' },
   ])('prints $value as $printed', ({ value, printed }) => {
     expect(formatSignedDollar(value)).toBe(printed);
+  });
+});
+
+// A figure that prints as zero has no side (owner, 2026-12-07; repo-wide call
+// 6). The sign and the figure come from one rounding, so no value can print a
+// sign beside a zero, or print a figure with the wrong sign. Each row sweeps
+// the values at the rounding edges of its own digits and units.
+describe('signed formatters: the sign follows the printed figure', () => {
+  const printsZero = (text: string): boolean =>
+    /^[+-]?\$?0(?:\.0+)?%?$/.test(text);
+  const leadingSign = (text: string): string => {
+    const first = text.slice(0, 1);
+    return '+-'.includes(first) ? first : '';
+  };
+
+  const values = [
+    0, -0, 0.004, -0.004, 0.04, -0.04, 0.4, -0.4, 0.49, -0.49, 0.5, -0.5, 0.51,
+    -0.51, 400, -400, 499.9, -499.9, 999.4, -999.4, 999.6, -999.6, 49_999,
+    -49_999, 999_499, -999_499, 999_500, -999_500, 999_940_000, -999_940_000,
+    999_960_000, -999_960_000,
+  ];
+
+  it.each([
+    { name: 'fmtPct', fn: (v: number) => fmtPct(v), plus: '+' },
+    {
+      name: 'fmtPct, 1 digit',
+      fn: (v: number) => fmtPct(v, { digits: 1 }),
+      plus: '+',
+    },
+    {
+      name: 'fmtPct, fromDecimal',
+      fn: (v: number) => fmtPct(v / 100, { fromDecimal: true }),
+      plus: '+',
+    },
+    { name: 'formatSigned', fn: (v: number) => formatSigned(v), plus: '+' },
+    {
+      name: 'formatSigned, 0 digits',
+      fn: (v: number) => formatSigned(v, { digits: 0 }),
+      plus: '+',
+    },
+    { name: 'formatDollarAbbrev', fn: formatDollarAbbrev, plus: '' },
+    { name: 'formatSignedDollar', fn: formatSignedDollar, plus: '+' },
+  ])('$name signs exactly the figures that are not zero', ({ fn, plus }) => {
+    for (const value of values) {
+      const text = fn(value);
+      const expected = printsZero(text) ? '' : value < 0 ? '-' : plus;
+      expect(leadingSign(text), `${value} printed as ${text}`).toBe(expected);
+    }
   });
 });

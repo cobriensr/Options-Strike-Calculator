@@ -13,19 +13,25 @@
  *                         (0.1 → "+10.0%") first.
  *   - fmtPrice         — futures-context.ts: locale-formatted with fixed
  *                         decimal count.
- *   - formatSigned     — uw-deltas.ts. Adds a leading '+' when v >= 0.
+ *   - formatSigned     — db-nope.ts, futures-context.ts, periscope-format.ts,
+ *                         uw-deltas.ts. Adds a leading '+' when the printed
+ *                         figure is positive.
  *   - fmtDp            — darkpool.ts: dark-pool premium scaling
  *                         (5.0K / 12.5M / 1.2B). Always non-negative — caller
  *                         passes Math.abs() or already-positive sums.
  *   - formatDollarAbbrev — uw-deltas.ts: signed dollar abbrev
  *                         ("-$1.5M" / "$2.00B" — note the higher-precision
  *                         B-suffix and no '+').
- *   - formatSignedDollar — db-flow.ts: flow premium, always signed
- *                         ("+$1.0M" / "-$500K" / "+$0").
+ *   - formatSignedDollar — db-flow.ts: flow premium, signed on every figure
+ *                         with a side ("+$1.0M" / "-$500K" / "$0").
  *
  * Rounding (repo-wide call 6): every function rounds first, then takes its
  * unit and its sign from the rounded figure, so 999,500 prints "1.0M" (never
- * "1000K") and -0.4 never prints "-0".
+ * "1000K"). A figure that prints as zero has no side (owner, 2026-12-07), so
+ * it prints bare with neither sign: -0.4 and 0.4 both print "$0" through
+ * `formatSignedDollar`, and -0.001 and 0.001 both print "0.00" through
+ * `formatSigned`. The sign and the printed figure share one rounding, so they
+ * cannot disagree.
  */
 
 const NA = 'N/A';
@@ -46,19 +52,30 @@ function abbreviateMagnitude(abs: number, billionDigits: number): string {
   return `${whole}`;
 }
 
-/** True when `value` is negative and still non-zero after rounding to whole units. */
-function isNegativeAfterRounding(value: number): boolean {
-  return value < 0 && Number(value.toFixed(0)) !== 0;
+/**
+ * The sign `value` prints with, given the `magnitude` text it prints beside.
+ * A magnitude that prints "0" has no side, so no sign: the sign and the figure
+ * come from the one rounding in `abbreviateMagnitude`, and cannot disagree. A
+ * negative figure takes '-', any other `positive`.
+ */
+function dollarSign(
+  value: number,
+  magnitude: string,
+  positive: '' | '+',
+): string {
+  if (magnitude === '0') return '';
+  return value < 0 ? '-' : positive;
 }
 
 /**
- * `value` to `digits` decimals with a leading '+' for a non-negative figure.
- * The sign comes from the rounded figure: -0.001 at 2 digits is "+0.00",
- * never "-0.00" (`(-0).toFixed(2)` is "0.00").
+ * `value` to `digits` decimals, with a leading '+' on a positive figure. The
+ * sign comes from the rounded figure, and a figure that rounds to zero has no
+ * side: -0.001 and 0.001 at 2 digits are both "0.00", never "-0.00" or "+0.00"
+ * (`(-0).toFixed(2)` is "0.00", so the rounded figure prints bare).
  */
 function signedFixed(value: number, digits: number): string {
   const rounded = Number(value.toFixed(digits));
-  return `${rounded >= 0 ? '+' : ''}${rounded.toFixed(digits)}`;
+  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(digits)}`;
 }
 
 // ── Percent ────────────────────────────────────────────────
@@ -68,6 +85,7 @@ function signedFixed(value: number, digits: number): string {
  *
  *   fmtPct(2.5)                              → '+2.50%'
  *   fmtPct(-1)                               → '-1.00%'
+ *   fmtPct(0)                                → '0.00%'  (no side, no sign)
  *   fmtPct(null)                             → 'N/A'
  *   fmtPct(0.025, { fromDecimal: true })     → '+2.5%'  (matches uw-deltas)
  *   fmtPct(2.5, { digits: 1 })               → '+2.5%'
@@ -108,10 +126,12 @@ export function fmtPrice(
 // ── Signed numbers ─────────────────────────────────────────
 
 /**
- * Format a signed number with leading '+' for non-negative values.
+ * Format a signed number with a leading '+' on a positive figure. A figure
+ * that rounds to zero prints bare.
  *
  *   formatSigned(2)                  → '+2.00'
  *   formatSigned(-1.234, { digits: 3 }) → '-1.234'
+ *   formatSigned(0)                  → '0.00'
  *   formatSigned(null)               → 'N/A'
  */
 export function formatSigned(
@@ -156,23 +176,24 @@ export function fmtDp(value: number | null | undefined): string {
  */
 export function formatDollarAbbrev(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return NA;
-  const sign = isNegativeAfterRounding(value) ? '-' : '';
-  return `${sign}$${abbreviateMagnitude(Math.abs(value), 2)}`;
+  const magnitude = abbreviateMagnitude(Math.abs(value), 2);
+  return `${dollarSign(value, magnitude, '')}$${magnitude}`;
 }
 
 // ── Signed flow premium ────────────────────────────────────
 
 /**
- * Flow premium (NCP / NPP) with an always-present sign, as db-flow.ts prints
- * it. Unlike `formatDollarAbbrev` there is a '+' on a non-negative figure
- * (zero is "+$0") and the B suffix has one decimal.
+ * Flow premium (NCP / NPP) with a sign on every figure that has a side, as
+ * db-flow.ts prints it. Unlike `formatDollarAbbrev` there is a '+' on a
+ * positive figure and the B suffix has one decimal. A figure that prints as
+ * zero has no side, so it prints bare.
  *
  *   formatSignedDollar(150_000_000)   → '+$150.0M'
  *   formatSignedDollar(-500_000)      → '-$500K'
  *   formatSignedDollar(999_600)       → '+$1.0M'  (not '+$1000K')
- *   formatSignedDollar(-0.4)          → '+$0'     (not '-$0')
+ *   formatSignedDollar(-0.4)          → '$0'      (not '-$0' or '+$0')
  */
 export function formatSignedDollar(value: number): string {
-  const sign = isNegativeAfterRounding(value) ? '-' : '+';
-  return `${sign}$${abbreviateMagnitude(Math.abs(value), 1)}`;
+  const magnitude = abbreviateMagnitude(Math.abs(value), 1);
+  return `${dollarSign(value, magnitude, '+')}$${magnitude}`;
 }
