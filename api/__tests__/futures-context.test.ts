@@ -1179,6 +1179,335 @@ describe('formatFuturesForClaude', () => {
     },
   );
 
+  // ── Repo-wide call 6, labels: a cross-asset label reads the printed change ──
+  //
+  // fmtPct prints two decimals, so every threshold below compares the change
+  // rounded to two decimals: a ZN change of 0.0996 prints "+0.10%" and is not
+  // "flat", and one of 0.1049 prints "+0.10%" and is not "bonds rallying".
+  // The figures sit on both sides of each threshold: a raw value just past it
+  // that prints as the threshold itself, and one whose printed figure is past it.
+  describe('labels follow the printed day change', () => {
+    // The table rows below name different symbols, so the type is a partial map.
+    const labelled = async (
+      changes: Partial<Record<string, string>>,
+    ): Promise<string> => {
+      mockSnapshots(
+        Object.entries(changes).map(([symbol, change_day_pct]) =>
+          makeSnapshot(symbol, { change_day_pct }),
+        ),
+      );
+      const result = await formatFuturesForClaude(
+        mockSql as never,
+        analysisDate,
+      );
+      return result ?? '';
+    };
+
+    it.each([
+      // ZN `> 0.1`, `< -0.1` and `|x| < 0.1`, beside ES `< -0.2`
+      {
+        name: 'a ZN change printed +0.10% is not flat',
+        changes: { ES: '-0.50', ZN: '0.0996' },
+        printed: ['10Y Treasury (/ZN):', 'Day: +0.10%'],
+        absent: ['ZN flat', 'FLIGHT TO SAFETY', 'Broad liquidation'],
+      },
+      {
+        name: 'a ZN change printed +0.09% is flat',
+        changes: { ES: '-0.50', ZN: '0.0949' },
+        printed: ['Day: +0.09%', 'Signal: ZN flat'],
+        absent: ['FLIGHT TO SAFETY', 'Broad liquidation'],
+      },
+      {
+        name: 'a ZN change printed +0.00% is flat, with no minus sign',
+        changes: { ES: '-0.50', ZN: '-0.004' },
+        printed: ['Day: +0.00%', 'Signal: ZN flat'],
+        absent: ['-0.00'],
+      },
+      {
+        name: 'a ZN change printed +0.10% is not bonds rallying',
+        changes: { ES: '-0.50', ZN: '0.1049' },
+        printed: ['10Y Treasury (/ZN):', 'Day: +0.10%'],
+        absent: ['FLIGHT TO SAFETY', 'ZN flat'],
+      },
+      {
+        name: 'a ZN change printed +0.11% is bonds rallying',
+        changes: { ES: '-0.50', ZN: '0.1051' },
+        printed: ['Day: +0.11%', 'Signal: FLIGHT TO SAFETY'],
+        absent: ['ZN flat'],
+      },
+      {
+        name: 'a ZN change printed -0.10% is not bonds selling',
+        changes: { ES: '-0.50', ZN: '-0.1049' },
+        printed: ['10Y Treasury (/ZN):', 'Day: -0.10%'],
+        absent: ['Broad liquidation', 'ZN flat'],
+      },
+      {
+        name: 'a ZN change printed -0.11% is bonds selling',
+        changes: { ES: '-0.50', ZN: '-0.1051' },
+        printed: ['Day: -0.11%', 'Signal: Broad liquidation'],
+        absent: ['ZN flat'],
+      },
+      {
+        name: 'an ES change printed -0.20% is not equities selling (ZN)',
+        changes: { ES: '-0.2049', ZN: '0.30' },
+        printed: ['Day: -0.20%'],
+        absent: ['FLIGHT TO SAFETY'],
+      },
+      {
+        name: 'an ES change printed -0.21% is equities selling (ZN)',
+        changes: { ES: '-0.2051', ZN: '0.30' },
+        printed: ['Day: -0.21%', 'Signal: FLIGHT TO SAFETY'],
+        absent: [],
+      },
+      // CL `< -2` and `> 2`
+      {
+        name: 'a CL change printed -2.00% gives no oil signal',
+        changes: { CL: '-2.004' },
+        printed: ['Day: -2.00%'],
+        absent: ['Signal: Oil'],
+      },
+      {
+        name: 'a CL change printed -2.01% is oil weakness',
+        changes: { CL: '-2.006' },
+        printed: ['Day: -2.01%', 'Signal: Oil weakness'],
+        absent: [],
+      },
+      {
+        name: 'a CL change printed +2.00% gives no oil signal',
+        changes: { CL: '2.004' },
+        printed: ['Day: +2.00%'],
+        absent: ['Signal: Oil'],
+      },
+      {
+        name: 'a CL change printed +2.01% is oil strength',
+        changes: { CL: '2.006' },
+        printed: ['Day: +2.01%', 'Signal: Oil strength'],
+        absent: [],
+      },
+      // GC `> 0.5` and `< -0.5`, with ES `< -0.2` / `> 0.2` and ZN `> 0.1`
+      {
+        name: 'a GC change printed +0.50% is not a safe-haven bid',
+        changes: { ES: '-0.50', GC: '0.5049' },
+        printed: ['Gold (/GC):', 'Day: +0.50%'],
+        absent: ['SAFE HAVEN BID'],
+      },
+      {
+        name: 'a GC change printed +0.51% is a safe-haven bid',
+        changes: { ES: '-0.50', GC: '0.5051' },
+        printed: ['Day: +0.51%', 'SAFE HAVEN BID'],
+        absent: [],
+      },
+      {
+        name: 'an ES change printed -0.20% is not equities falling (GC)',
+        changes: { ES: '-0.2049', GC: '1.20' },
+        printed: ['ES Futures (/ES):', 'Day: -0.20%'],
+        absent: ['SAFE HAVEN BID'],
+      },
+      {
+        name: 'an ES change printed -0.21% is equities falling (GC)',
+        changes: { ES: '-0.2051', GC: '1.20' },
+        printed: ['Day: -0.21%', 'SAFE HAVEN BID'],
+        absent: [],
+      },
+      {
+        name: 'a ZN change printed +0.10% is not bonds bid beside gold',
+        changes: { ES: '-0.50', ZN: '0.1049', GC: '1.20' },
+        printed: ['SAFE HAVEN BID'],
+        absent: ['HIGH-CONVICTION'],
+      },
+      {
+        name: 'a ZN change printed +0.11% is bonds bid beside gold',
+        changes: { ES: '-0.50', ZN: '0.1051', GC: '1.20' },
+        printed: ['SAFE HAVEN BID', 'HIGH-CONVICTION flight to safety'],
+        absent: [],
+      },
+      {
+        name: 'a GC change printed -0.50% is not gold sold',
+        changes: { ES: '0.50', GC: '-0.5049' },
+        printed: ['Gold (/GC):', 'Day: -0.50%'],
+        absent: ['Risk-on rotation'],
+      },
+      {
+        name: 'a GC change printed -0.51% is gold sold',
+        changes: { ES: '0.50', GC: '-0.5051' },
+        printed: ['Day: -0.51%', 'Risk-on rotation'],
+        absent: [],
+      },
+      {
+        name: 'an ES change printed +0.20% is not equities rallying (GC)',
+        changes: { ES: '0.2049', GC: '-1.00' },
+        printed: ['ES Futures (/ES):', 'Day: +0.20%'],
+        absent: ['Risk-on rotation'],
+      },
+      {
+        name: 'an ES change printed +0.21% is equities rallying (GC)',
+        changes: { ES: '0.2051', GC: '-1.00' },
+        printed: ['Day: +0.21%', 'Risk-on rotation'],
+        absent: [],
+      },
+    ])('$name', async ({ changes, printed, absent }) => {
+      const result = await labelled(changes);
+
+      for (const text of printed) expect(result).toContain(text);
+      for (const text of absent) expect(result).not.toContain(text);
+    });
+
+    // A change that prints 0.00% has no side (the owner's rule), so a line that
+    // says two moves are aligned or diverging has nothing to say about it: the
+    // line is left out, with no new word. The raw value's sign is never read.
+    it.each([
+      {
+        name: 'NQ-ES: an ES change printed +0.00% beside a rising NQ',
+        changes: { ES: '-0.004', NQ: '0.50' },
+        absent: 'NQ-ES Direction',
+      },
+      {
+        name: 'NQ-ES: an ES change printed +0.00% beside a falling NQ',
+        changes: { ES: '0.004', NQ: '-0.50' },
+        absent: 'NQ-ES Direction',
+      },
+      {
+        name: 'NQ-ES: an NQ change printed +0.00% beside a falling ES',
+        changes: { ES: '-0.50', NQ: '-0.004' },
+        absent: 'NQ-ES Direction',
+      },
+      {
+        name: 'NQ-ES: an NQ change printed +0.00% beside a rising ES',
+        changes: { ES: '0.50', NQ: '0.004' },
+        absent: 'NQ-ES Direction',
+      },
+      {
+        name: 'NQ-ES: an exact-zero ES beside a rising NQ',
+        changes: { ES: '0.00', NQ: '0.50' },
+        absent: 'NQ-ES Direction',
+      },
+      {
+        name: 'NQ-ES: an exact-zero NQ beside a falling ES',
+        changes: { ES: '-0.50', NQ: '0.00' },
+        absent: 'NQ-ES Direction',
+      },
+      {
+        name: 'NQ-ES: both legs printed +0.00%',
+        changes: { ES: '0.004', NQ: '-0.004' },
+        absent: 'NQ-ES Direction',
+      },
+      {
+        name: 'RTY-ES: an ES change printed +0.00% beside a rising RTY',
+        changes: { ES: '-0.004', RTY: '0.50' },
+        absent: 'RTY-ES Breadth',
+      },
+      {
+        name: 'RTY-ES: an ES change printed +0.00% beside a falling RTY',
+        changes: { ES: '0.004', RTY: '-0.50' },
+        absent: 'RTY-ES Breadth',
+      },
+      {
+        name: 'RTY-ES: an RTY change printed +0.00% beside a falling ES',
+        changes: { ES: '-0.50', RTY: '0.004' },
+        absent: 'RTY-ES Breadth',
+      },
+      {
+        name: 'RTY-ES: an RTY change printed +0.00% beside a rising ES',
+        changes: { ES: '0.50', RTY: '-0.004' },
+        absent: 'RTY-ES Breadth',
+      },
+      {
+        name: 'RTY-ES: an exact-zero ES beside a rising RTY',
+        changes: { ES: '0.00', RTY: '0.50' },
+        absent: 'RTY-ES Breadth',
+      },
+      {
+        name: 'RTY-ES: an exact-zero RTY beside a falling ES',
+        changes: { ES: '-0.50', RTY: '0.00' },
+        absent: 'RTY-ES Breadth',
+      },
+      {
+        name: 'RTY-ES: both legs printed +0.00%',
+        changes: { ES: '-0.004', RTY: '0.004' },
+        absent: 'RTY-ES Breadth',
+      },
+    ])('leaves out the alignment line, $name', async ({ changes, absent }) => {
+      const result = await labelled(changes);
+
+      expect(result).not.toContain(absent);
+      // The other sections still print, with the zero as fmtPct shows it.
+      expect(result).toContain('Day: +0.00%');
+      expect(result).not.toContain('-0.00');
+    });
+
+    // A change that prints 0.01% has a side, whatever the raw value was.
+    it.each([
+      {
+        name: 'NQ-ES: an ES change printed +0.01% beside a rising NQ',
+        changes: { ES: '0.0051', NQ: '0.50' },
+        line: 'NQ-ES Direction: ALIGNED',
+      },
+      {
+        name: 'NQ-ES: an ES change printed -0.01% beside a rising NQ',
+        changes: { ES: '-0.0051', NQ: '0.50' },
+        line: 'NQ-ES Direction: DIVERGING',
+      },
+      {
+        name: 'NQ-ES: an NQ change printed -0.01% beside a rising ES',
+        changes: { ES: '0.50', NQ: '-0.0051' },
+        line: 'NQ-ES Direction: DIVERGING',
+      },
+      {
+        name: 'RTY-ES: an ES change printed +0.01% beside a rising RTY',
+        changes: { ES: '0.0051', RTY: '0.50' },
+        line: 'RTY-ES Breadth: ALIGNED (broad move)',
+      },
+      {
+        name: 'RTY-ES: an RTY change printed -0.01% beside a falling ES',
+        changes: { ES: '-0.50', RTY: '-0.0051' },
+        line: 'RTY-ES Breadth: ALIGNED (broad move)',
+      },
+      {
+        name: 'RTY-ES: an ES change printed -0.01% beside a rising RTY',
+        changes: { ES: '-0.0051', RTY: '0.50' },
+        line: 'RTY-ES Breadth: DIVERGING (narrow/fragile)',
+      },
+    ])('keeps the alignment line, $name', async ({ changes, line }) => {
+      const result = await labelled(changes);
+
+      expect(result).toContain(line);
+    });
+
+    // "ZN flat — equity move is not macro-driven" needs an equity move: with
+    // ES printing 0.00% there is none to explain.
+    it.each([
+      {
+        name: 'an ES change printed +0.00% beside a flat ZN',
+        changes: { ES: '-0.004', ZN: '0.05' },
+        flat: false,
+      },
+      {
+        name: 'an exact-zero ES beside a flat ZN',
+        changes: { ES: '0.00', ZN: '0.05' },
+        flat: false,
+      },
+      {
+        name: 'a ZN change printed +0.00% beside an ES change printed +0.00%',
+        changes: { ES: '0.004', ZN: '-0.004' },
+        flat: false,
+      },
+      {
+        name: 'an ES change printed +0.01% beside a flat ZN',
+        changes: { ES: '0.0051', ZN: '0.05' },
+        flat: true,
+      },
+      {
+        name: 'an ES change printed -0.01% beside a flat ZN',
+        changes: { ES: '-0.0051', ZN: '0.05' },
+        flat: true,
+      },
+    ])('ZN flat signal, $name', async ({ changes, flat }) => {
+      const result = await labelled(changes);
+
+      expect(result.includes('Signal: ZN flat')).toBe(flat);
+    });
+  });
+
   // ── NQ without ES present ─────────────────────────────────────
 
   it('omits NQ/ES ratio when ES is absent', async () => {

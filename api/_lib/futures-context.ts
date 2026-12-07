@@ -114,6 +114,22 @@ function fmtVolRatio(val: number): string {
   return `${printed.toFixed(1)}× 20-day avg — ${label}`;
 }
 
+/**
+ * A snapshot's day change as `fmtPct` prints it, or null when it has none. The
+ * cross-asset labels compare this, not the raw figure (repo-wide call 6): a ZN
+ * change of 0.0996 prints "+0.10%", so it is not "flat", and one of 0.1049
+ * prints "+0.10%", so it is not "bonds rallying". The figure is read back from
+ * `fmtPct`'s own text, so the rounding is the printer's and cannot drift from
+ * it. A change that prints "+0.00%" (fmtPct never prints "-0.00") reads as 0,
+ * and 0 has no side: the alignment lines and the "ZN flat" line leave it out.
+ */
+function printedDayChange(
+  snapshot: FuturesSnapshot | undefined,
+): number | null {
+  const raw = numOrNull(snapshot?.change_day_pct);
+  return raw == null ? null : Number.parseFloat(fmtPct(raw));
+}
+
 // ── Per-symbol renderers ──────────────────────────────────
 //
 // Each renderer takes the snapshot map (so it can resolve cross-symbol
@@ -172,11 +188,12 @@ const renderNq: Renderer = (bySymbol, derived) => {
   if (derived.nqEsRatio != null) {
     lines.push(`  NQ/ES Ratio: ${derived.nqEsRatio.toFixed(3)}`);
   }
-  // Divergence check: compare NQ and ES day direction
-  const esDay = numOrNull(bySymbol.get('ES')?.change_day_pct ?? null);
-  const nqDay = numOrNull(nq.change_day_pct);
-  if (esDay != null && nqDay != null) {
-    const aligned = (esDay >= 0 && nqDay >= 0) || (esDay < 0 && nqDay < 0);
+  // Divergence check: compare NQ and ES day direction, as printed. A leg that
+  // prints 0.00% has no direction, so the line is left out.
+  const esDay = printedDayChange(bySymbol.get('ES'));
+  const nqDay = printedDayChange(nq);
+  if (esDay != null && nqDay != null && esDay !== 0 && nqDay !== 0) {
+    const aligned = Math.sign(esDay) === Math.sign(nqDay);
     lines.push(`  NQ-ES Direction: ${aligned ? 'ALIGNED' : 'DIVERGING'}`);
   }
   return lines;
@@ -225,9 +242,9 @@ const renderZn: Renderer = (bySymbol) => {
     `10Y Treasury (/ZN):`,
     `  Current: ${fmtPrice(numOrNull(zn.price))} | 1H: ${fmtPct(numOrNull(zn.change_1h_pct))} | Day: ${fmtPct(numOrNull(zn.change_day_pct))}`,
   ];
-  // Flight-to-safety check
-  const znDay = numOrNull(zn.change_day_pct);
-  const esDay = numOrNull(bySymbol.get('ES')?.change_day_pct ?? null);
+  // Flight-to-safety check, on the changes as printed
+  const znDay = printedDayChange(zn);
+  const esDay = printedDayChange(bySymbol.get('ES'));
   if (znDay != null && esDay != null) {
     if (znDay > 0.1 && esDay < -0.2) {
       lines.push(
@@ -237,7 +254,8 @@ const renderZn: Renderer = (bySymbol) => {
       lines.push(
         `  Signal: Broad liquidation — bonds and equities selling. Snapback reversal possible.`,
       );
-    } else if (Math.abs(znDay) < 0.1) {
+    } else if (Math.abs(znDay) < 0.1 && esDay !== 0) {
+      // An equity move to explain: ES printing 0.00% has none.
       lines.push(`  Signal: ZN flat — equity move is not macro-driven.`);
     }
   }
@@ -252,10 +270,11 @@ const renderRty: Renderer = (bySymbol) => {
     `Russell 2000 (/RTY):`,
     `  Current: ${fmtPrice(numOrNull(rty.price))} | 1H: ${fmtPct(numOrNull(rty.change_1h_pct))} | Day: ${fmtPct(numOrNull(rty.change_day_pct))}`,
   ];
-  const rtyDay = numOrNull(rty.change_day_pct);
-  const esDay = numOrNull(bySymbol.get('ES')?.change_day_pct ?? null);
-  if (rtyDay != null && esDay != null) {
-    const aligned = (rtyDay >= 0 && esDay >= 0) || (rtyDay < 0 && esDay < 0);
+  const rtyDay = printedDayChange(rty);
+  const esDay = printedDayChange(bySymbol.get('ES'));
+  // A leg that prints 0.00% has no direction, so the line is left out.
+  if (rtyDay != null && esDay != null && rtyDay !== 0 && esDay !== 0) {
+    const aligned = Math.sign(rtyDay) === Math.sign(esDay);
     lines.push(
       `  RTY-ES Breadth: ${aligned ? 'ALIGNED (broad move)' : 'DIVERGING (narrow/fragile)'}`,
     );
@@ -271,7 +290,7 @@ const renderCl: Renderer = (bySymbol) => {
     `Crude Oil (/CL):`,
     `  Current: ${fmtPrice(numOrNull(cl.price))} | 1H: ${fmtPct(numOrNull(cl.change_1h_pct))} | Day: ${fmtPct(numOrNull(cl.change_day_pct))}`,
   ];
-  const clDay = numOrNull(cl.change_day_pct);
+  const clDay = printedDayChange(cl);
   if (clDay != null) {
     if (clDay < -2) {
       lines.push(
@@ -294,9 +313,9 @@ const renderGc: Renderer = (bySymbol) => {
     `Gold (/GC):`,
     `  Current: ${fmtPrice(numOrNull(gc.price))} | 1H: ${fmtPct(numOrNull(gc.change_1h_pct))} | Day: ${fmtPct(numOrNull(gc.change_day_pct))}`,
   ];
-  const gcDay = numOrNull(gc.change_day_pct);
-  const esDay = numOrNull(bySymbol.get('ES')?.change_day_pct ?? null);
-  const znDay = numOrNull(bySymbol.get('ZN')?.change_day_pct ?? null);
+  const gcDay = printedDayChange(gc);
+  const esDay = printedDayChange(bySymbol.get('ES'));
+  const znDay = printedDayChange(bySymbol.get('ZN'));
   if (gcDay != null && esDay != null) {
     if (gcDay > 0.5 && esDay < -0.2) {
       lines.push(
