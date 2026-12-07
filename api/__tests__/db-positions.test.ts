@@ -79,6 +79,14 @@ describe('savePositions', () => {
     expect(id).toBeNull();
   });
 
+  it('returns null when the returned row carries no id', async () => {
+    // RETURNING id on a SERIAL key never yields this; the caller must still
+    // read a null as "not saved" rather than undefined.
+    mockSqlReturning([{}]);
+    const id = await savePositions(baseInput);
+    expect(id).toBeNull();
+  });
+
   it('returns null when the conflict guard skips the upsert (no RETURNING row)', async () => {
     // The guard (see the next test) makes Postgres skip the DO UPDATE, so
     // RETURNING yields nothing; the caller reads null as "not saved".
@@ -245,6 +253,47 @@ describe('getLatestPositions', () => {
       netTheta: 1.1,
       unrealizedPnl: 50,
     });
+  });
+
+  // net_delta and net_theta are DECIMAL(8,4) and unrealized_pnl is
+  // DECIMAL(10,2): the driver hands back NUMERIC as a string, and NULL as null.
+  it('reads the DECIMAL stats the way the driver returns them, as strings, and keeps a NULL as null', async () => {
+    const row = {
+      summary: 'flat',
+      legs: '[]',
+      fetch_time: '2:00 PM',
+      total_spreads: 2,
+      call_spreads: 0,
+      put_spreads: 2,
+    };
+    mockSqlReturning([
+      {
+        ...row,
+        net_delta: '-0.3000',
+        net_theta: '12.5000',
+        unrealized_pnl: '50.00',
+      },
+    ]);
+    const out = await getLatestPositions('2026-06-07');
+
+    expect(out?.stats).toEqual({
+      totalSpreads: 2,
+      callSpreads: 0,
+      putSpreads: 2,
+      netDelta: -0.3,
+      netTheta: 12.5,
+      unrealizedPnl: 50,
+    });
+    expect(typeof out?.stats.netDelta).toBe('number');
+
+    mockSqlReturning([
+      { ...row, net_delta: null, net_theta: null, unrealized_pnl: null },
+    ]);
+    const empty = await getLatestPositions('2026-06-07');
+
+    expect(empty?.stats.netDelta).toBeNull();
+    expect(empty?.stats.netTheta).toBeNull();
+    expect(empty?.stats.unrealizedPnl).toBeNull();
   });
 
   it('handles legs already parsed as an array', async () => {

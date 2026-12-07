@@ -193,9 +193,11 @@ export async function getLatestPositions(date: string): Promise<{
       totalSpreads: row.total_spreads as number,
       callSpreads: row.call_spreads as number,
       putSpreads: row.put_spreads as number,
-      netDelta: row.net_delta as number | null,
-      netTheta: row.net_theta as number | null,
-      unrealizedPnl: row.unrealized_pnl as number | null,
+      // DECIMAL columns: the driver returns NUMERIC as a string.
+      netDelta: row.net_delta == null ? null : Number(row.net_delta),
+      netTheta: row.net_theta == null ? null : Number(row.net_theta),
+      unrealizedPnl:
+        row.unrealized_pnl == null ? null : Number(row.unrealized_pnl),
     },
   };
 }
