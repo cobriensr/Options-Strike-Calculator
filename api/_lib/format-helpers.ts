@@ -13,10 +13,10 @@
  *                         (0.1 → "+10.0%") first.
  *   - fmtPrice         — futures-context.ts: locale-formatted with fixed
  *                         decimal count.
- *   - formatSigned     — db-nope.ts, futures-context.ts, periscope-format.ts,
- *                         uw-deltas.ts. Adds a leading '+' when the printed
- *                         figure is positive.
- *   - fmtDp            — darkpool.ts: dark-pool premium scaling
+ *   - formatSigned     — analyze-context.ts, db-nope.ts, futures-context.ts,
+ *                         periscope-format.ts, uw-deltas.ts. Adds a leading
+ *                         '+' when the printed figure is positive.
+ *   - fmtDp            — darkpool.ts, db-oi-change.ts: premium scaling
  *                         (5.0K / 12.5M / 1.2B). Always non-negative — caller
  *                         passes Math.abs() or already-positive sums.
  *   - formatDollarAbbrev — uw-deltas.ts: signed dollar abbrev
