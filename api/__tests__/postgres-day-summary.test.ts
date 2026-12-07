@@ -137,6 +137,116 @@ describe('fetchDaySummaryFromPostgres', () => {
     expect(out?.summary).toContain('vol 2.10M');
   });
 
+  it('abbreviates a volume in the thousands with K', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        day_open: 5700,
+        day_high: 5725,
+        day_low: 5695,
+        day_close: 5720,
+        day_volume: 45_600,
+        close_60: 5697.5,
+        close_120: 5695,
+        close_180: 5710.25,
+        bar_count: 390,
+      },
+    ]);
+
+    const out = await fetchDaySummaryFromPostgres('2026-04-21');
+    expect(out?.summary).toContain('| vol 45.6K | ');
+  });
+
+  it('renders n/a for a missing 1h checkpoint and keeps the others', async () => {
+    // The first bar anchors the session, so a null close_60 never comes from
+    // the real query; the deltas must still read their own checkpoint.
+    mockSql.mockResolvedValueOnce([
+      {
+        day_open: 5700,
+        day_high: 5725,
+        day_low: 5690,
+        day_close: 5720,
+        day_volume: 1_650_000,
+        close_60: null,
+        close_120: 5695,
+        close_180: 5710.25,
+        bar_count: 390,
+      },
+    ]);
+
+    const out = await fetchDaySummaryFromPostgres('2026-04-21');
+    expect(out?.summary).toContain('1h delta n/a | 2h delta -5.00 | ');
+    expect(out?.summary).toContain('3h delta +10.25 | ');
+  });
+
+  it.each(
+    ['day_open', 'day_high', 'day_low', 'day_close', 'day_volume'].flatMap(
+      (field) => ['abc', 'Infinity'].map((bad) => [field, bad] as const),
+    ),
+  )('returns null, quietly, when %s is not finite (%j)', async (field, bad) => {
+    mockSql.mockResolvedValueOnce([
+      {
+        day_open: 5700,
+        day_high: 5725,
+        day_low: 5695,
+        day_close: 5720,
+        day_volume: 1_650_000,
+        close_60: 5697.5,
+        close_120: 5695,
+        close_180: 5710.25,
+        bar_count: 390,
+        [field]: bad,
+      },
+    ]);
+
+    // The caller reads null as "no data" and skips the day, so this is a
+    // result, not a failure: nothing is logged.
+    expect(await fetchDaySummaryFromPostgres('2026-04-21')).toBeNull();
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it.each(['abc', 'Infinity'])(
+    'renders n/a for a 3h checkpoint that is not finite (%j)',
+    async (bad) => {
+      mockSql.mockResolvedValueOnce([
+        {
+          day_open: 5700,
+          day_high: 5725,
+          day_low: 5690,
+          day_close: 5720,
+          day_volume: 1_650_000,
+          close_60: 5697.5,
+          close_120: 5695,
+          close_180: bad,
+          bar_count: 390,
+        },
+      ]);
+
+      const out = await fetchDaySummaryFromPostgres('2026-04-21');
+      expect(out?.summary).toContain('2h delta -5.00 | 3h delta n/a | ');
+    },
+  );
+
+  it('counts zero bars when the count comes back null', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        day_open: 5700,
+        day_high: 5725,
+        day_low: 5695,
+        day_close: 5720,
+        day_volume: 1_650_000,
+        close_60: 5697.5,
+        close_120: 5695,
+        close_180: 5710.25,
+        bar_count: null,
+      },
+    ]);
+
+    const out = await fetchDaySummaryFromPostgres('2026-04-21');
+    expect(out?.barCount).toBe(0);
+    expect(out?.summary).toContain('close 5720.00 (+20.00)');
+  });
+
   it('propagates a database error instead of reporting "no data"', async () => {
     mockSql.mockRejectedValueOnce(new Error('connection refused'));
 
@@ -187,6 +297,51 @@ describe('readDayOhlcFromPostgres', () => {
         down_excursion: 5,
       },
       barCount: 390,
+    });
+  });
+
+  it.each(
+    ['day_open', 'day_high', 'day_low', 'day_close'].flatMap((field) =>
+      ['abc', 'Infinity'].map((bad) => [field, bad] as const),
+    ),
+  )('returns null, quietly, when %s is not finite (%j)', async (field, bad) => {
+    mockSql.mockResolvedValueOnce([
+      {
+        day_open: 5700,
+        day_high: 5725,
+        day_low: 5695,
+        day_close: 5720,
+        bar_count: 390,
+        [field]: bad,
+      },
+    ]);
+
+    expect(await readDayOhlcFromPostgres('2026-04-21')).toBeNull();
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('counts zero bars when the count comes back null and keeps the OHLC', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        day_open: 5700,
+        day_high: 5725,
+        day_low: 5695,
+        day_close: 5720,
+        bar_count: null,
+      },
+    ]);
+
+    const read = await readDayOhlcFromPostgres('2026-04-21');
+    expect(read?.barCount).toBe(0);
+    expect(read?.ohlc).toEqual({
+      open: 5700,
+      high: 5725,
+      low: 5695,
+      close: 5720,
+      range: 30,
+      up_excursion: 25,
+      down_excursion: 5,
     });
   });
 
@@ -260,6 +415,11 @@ describe('fetchVixCloseFromPostgres', () => {
     expect(await fetchVixCloseFromPostgres('2026-09-22')).toBeNull();
     mockSql.mockResolvedValueOnce([{ vix_close: null }]);
     expect(await fetchVixCloseFromPostgres('2026-09-23')).toBeNull();
+  });
+
+  it.each(['abc', 'NaN'])('returns null for a VIX close of %j', async (bad) => {
+    mockSql.mockResolvedValueOnce([{ vix_close: bad }]);
+    expect(await fetchVixCloseFromPostgres('2026-09-24')).toBeNull();
   });
 
   it('propagates a database error', async () => {

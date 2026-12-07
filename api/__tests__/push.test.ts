@@ -181,6 +181,26 @@ describe('sendPushToOwner', () => {
     expect(mockSql).toHaveBeenCalledTimes(3); // the UPDATE still runs
   });
 
+  it('still returns the result when the last_used_at UPDATE rejects', async () => {
+    // Same contract as the DELETE above: the push already landed, and a throw
+    // would make a claim-based caller release its claim and send it again.
+    mockSql.mockResolvedValueOnce([
+      { id: 1, endpoint: 'https://a/1', p256dh_key: 'p1', auth_key: 'a1' },
+    ]);
+    const updateErr = new Error('Neon: connection refused');
+    mockSql.mockRejectedValueOnce(updateErr); // UPDATE last_used_at
+    mockSendNotification.mockResolvedValueOnce({ statusCode: 201 });
+
+    const result = await sendPushToOwner({ title: 'x', body: 'y' });
+
+    expect(result).toEqual({ sent: 1, expired: 0, failed: 0 });
+    expect(logger.warn).toHaveBeenCalledWith(
+      { err: updateErr },
+      'push_subscriptions last_used_at update failed',
+    );
+    expect(mockSql).toHaveBeenCalledTimes(2); // SELECT + the failed UPDATE
+  });
+
   it('counts 404 Not Found as expired (same cleanup path)', async () => {
     mockSql.mockResolvedValueOnce([
       { id: 1, endpoint: 'https://a/1', p256dh_key: 'p1', auth_key: 'a1' },
