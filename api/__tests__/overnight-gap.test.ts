@@ -450,4 +450,176 @@ describe('formatOvernightForClaude', () => {
 
     expect(result).not.toContain('% of straddle cone remaining');
   });
+
+  // ── Flat overnight range ──────────────────────────────────
+
+  it('gives no percentile rank or position factor when the overnight range is flat', () => {
+    // High = low: an unguarded division by the zero range would give an
+    // infinite rank, add the +20 extreme-position factor and read HIGH.
+    const result = formatOvernightForClaude({
+      preMarket: basePreMarket({
+        globexHigh: 5700,
+        globexLow: 5700,
+        globexClose: 5700,
+        globexVwap: null,
+      }),
+      cashOpen: 5702,
+      prevClose: 5700,
+    })!;
+
+    expect(result).toContain('Range: 0.0 pts');
+    expect(result).not.toContain('Open Position');
+    // Only the +30 small-gap factor counts.
+    expect(result).toContain('Gap Fill Probability: MODERATE (score: 30)');
+    expect(result).toContain(
+      'Gap direction (UP) ambiguous — wait for opening range confirmation',
+    );
+  });
+});
+
+// A label beside a figure reads the figure as printed (owner rule,
+// 2026-12-07): a value that prints as zero has no side, and a value that
+// prints on a threshold takes the threshold's class.
+describe('formatOvernightForClaude labels follow the printed figure', () => {
+  it('calls a gap that prints 0.0 pts FLAT, with no direction implication', () => {
+    const result = formatOvernightForClaude({
+      preMarket: basePreMarket({ globexVwap: null }),
+      cashOpen: 5700.04,
+      prevClose: 5700,
+    })!;
+
+    expect(result).toContain('Gap: FLAT 0.0 pts');
+    expect(result).toContain('Gap Size: NEGLIGIBLE');
+    expect(result).not.toContain('Gap direction');
+  });
+
+  it.each([
+    [4.96, '5.0', 'SMALL'],
+    [14.96, '15.0', 'MODERATE'],
+    [29.96, '30.0', 'LARGE'],
+    [49.96, '50.0', 'EXTREME'],
+  ])(
+    'classes a %s pt gap, which prints %s pts, as %s',
+    (gap, printedPts, size) => {
+      const result = formatOvernightForClaude({
+        preMarket: basePreMarket(),
+        cashOpen: 5700 + gap,
+        prevClose: 5700,
+      })!;
+
+      expect(result).toContain(`Gap: UP ${printedPts} pts`);
+      expect(result).toContain(`Gap Size: ${size}`);
+    },
+  );
+
+  // Each open is 0.4 of a percentile past a band edge of the 30-pt range
+  // (low 5690): the raw rank is in the band above, the printed rank is not.
+  it.each([
+    [5717.12, '90th', 'NEAR HIGH'],
+    [5711.12, '70th', 'MID-RANGE'],
+    [5699.12, '30th', 'NEAR LOW'],
+    [5693.12, '10th', 'AT GLOBEX LOW'],
+  ])(
+    'labels a rank at %s that prints %s as %s',
+    (cashOpen, printedRank, label) => {
+      const result = formatOvernightForClaude({
+        preMarket: basePreMarket(),
+        cashOpen,
+        prevClose: 5700,
+      })!;
+
+      expect(result).toContain(
+        `${printedRank} percentile of overnight range (${label}`,
+      );
+    },
+  );
+
+  // Range 5600-5700, so the rank in percent is the open minus 5600. An open
+  // past either end gives a rank beyond 0-100; the printed rank keeps its sign.
+  it.each([
+    [5600, '0th'],
+    [5601, '1st'],
+    [5602, '2nd'],
+    [5603, '3rd'],
+    [5604, '4th'],
+    [5611, '11th'],
+    [5612, '12th'],
+    [5613, '13th'],
+    [5621, '21st'],
+    [5622, '22nd'],
+    [5623, '23rd'],
+    [5683, '83rd'],
+    [5700, '100th'],
+    [5701, '101st'],
+    [5711, '111th'],
+    [5712, '112th'],
+    [5573, '-27th'],
+    [5579, '-21st'],
+    [5599.7, '0th'],
+  ])('prints a rank from an open at %s as %s', (cashOpen, printedRank) => {
+    const result = formatOvernightForClaude({
+      preMarket: basePreMarket({
+        globexHigh: 5700,
+        globexLow: 5600,
+        globexClose: 5650,
+        globexVwap: null,
+      }),
+      cashOpen,
+      prevClose: 5650,
+    })!;
+
+    expect(result).toContain(`Open Position: ${printedRank} percentile of`);
+  });
+
+  it('gives an open that prints 0.0 pts from VWAP no side', () => {
+    const result = formatOvernightForClaude({
+      preMarket: basePreMarket({ globexVwap: 5714.96 }),
+      cashOpen: 5715,
+      prevClose: 5700,
+    })!;
+
+    expect(result).toContain(
+      'Open vs VWAP: 0.0 pts from VWAP (Gap UP with open at VWAP)',
+    );
+  });
+
+  it('keeps the side and reading of a VWAP distance that prints nonzero', () => {
+    const result = formatOvernightForClaude({
+      preMarket: basePreMarket({ globexVwap: 5714.9 }),
+      cashOpen: 5715,
+      prevClose: 5700,
+    })!;
+
+    expect(result).toContain(
+      'Open vs VWAP: 0.1 pts above (Gap UP with open above VWAP',
+    );
+  });
+
+  it('does not warn >60% when the consumed share prints 60%', () => {
+    // 30 / 49.67 = 60.4%, printed "60%".
+    const result = formatOvernightForClaude({
+      preMarket: basePreMarket(),
+      cashOpen: 5715,
+      prevClose: 5700,
+      coneUpper: 5744.67,
+      coneLower: 5695,
+    })!;
+
+    expect(result).toContain('Overnight range consumed 60% of straddle cone');
+    expect(result).not.toContain('>60% of expected move');
+  });
+
+  it('does not call the overnight quiet when the consumed share prints 20%', () => {
+    // 30 / 153.06 = 19.6%, printed "20%".
+    const result = formatOvernightForClaude({
+      preMarket: basePreMarket(),
+      cashOpen: 5715,
+      prevClose: 5700,
+      coneUpper: 5800.06,
+      coneLower: 5647,
+    })!;
+
+    expect(result).toContain('Overnight range consumed 20% of straddle cone');
+    expect(result).not.toContain('Quiet overnight');
+  });
 });
