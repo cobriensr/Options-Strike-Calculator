@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   CROSS_ASSET_STRESS_VIX_THRESHOLD_PTS,
@@ -8,6 +8,7 @@ import {
   type ForcedFlowMacroContext,
   clusterScoreFromCount,
   computeForcedFlowFeatures,
+  intAt,
   isQuarterEndLastHourCt,
 } from '../_lib/forced-flow.js';
 import type {
@@ -200,6 +201,140 @@ describe('isQuarterEndLastHourCt', () => {
   it('returns false for an invalid Date', () => {
     expect(isQuarterEndLastHourCt(new Date(Number.NaN))).toBe(false);
   });
+
+  it.each([
+    // 2024-06-30 is a Sunday, so the quarter's last weekday is Fri the 28th.
+    [
+      'Fri 2024-06-28, the last weekday before a Sunday quarter end',
+      '2024-06-28T19:30:00Z',
+      true,
+    ],
+    [
+      'Sun 2024-06-30, the last calendar day itself',
+      '2024-06-30T19:30:00Z',
+      false,
+    ],
+    [
+      'Thu 2024-06-27, the day before the last weekday',
+      '2024-06-27T19:30:00Z',
+      false,
+    ],
+    // 2024-03-31 is a Sunday (Easter): the module has no holiday calendar, so
+    // Good Friday the 29th still counts as the last trading day.
+    [
+      'Fri 2024-03-29, Good Friday, a quarter end on a Sunday',
+      '2024-03-29T19:30:00Z',
+      true,
+    ],
+  ])('walks back over a weekend quarter end: %s', (_name, iso, expected) => {
+    expect(isQuarterEndLastHourCt(new Date(iso))).toBe(expected);
+  });
+});
+
+describe('isQuarterEndLastHourCt with a formatter that answers another shape', () => {
+  // The two Intl formatters are platform data. A changed ICU, or a locale that
+  // writes the date or time another way, must read as "not quarter end", never
+  // throw or flag. The date goes through en-CA and the time through en-US, so
+  // the stub answers each by the locale of the formatter that asks.
+  // `format` is an accessor on the prototype, which the vitest spy typing
+  // cannot name, so the stub swaps the property descriptor and puts the saved
+  // one back after each test.
+  const realFormat = Object.getOwnPropertyDescriptor(
+    Intl.DateTimeFormat.prototype,
+    'format',
+  );
+
+  afterEach(() => {
+    if (realFormat != null) {
+      Object.defineProperty(
+        Intl.DateTimeFormat.prototype,
+        'format',
+        realFormat,
+      );
+    }
+  });
+
+  const stubFormat = (date: string | Error, time: string | Error): void => {
+    Object.defineProperty(Intl.DateTimeFormat.prototype, 'format', {
+      configurable: true,
+      get(this: Intl.DateTimeFormat) {
+        const answer = this.resolvedOptions().locale === 'en-CA' ? date : time;
+        return () => {
+          if (answer instanceof Error) throw answer;
+          return answer;
+        };
+      },
+    });
+  };
+
+  // A quarter-end weekday inside the last hour, for the cases that get past
+  // the date.
+  const IN_WINDOW = new Date('2026-03-31T19:30:00Z');
+  const VALID_DATE = '2026-03-31';
+  const VALID_TIME = '14:30';
+
+  it('is true when both stubbed answers are the real shapes (the stub itself is sound)', () => {
+    stubFormat(VALID_DATE, VALID_TIME);
+
+    expect(isQuarterEndLastHourCt(IN_WINDOW)).toBe(true);
+  });
+
+  it.each([
+    ['a date of two parts', '2026-03'],
+    ['a date of four parts', '2026-03-31-01'],
+    ['a year that is not a number', 'abcd-03-31'],
+    ['a month that is not a number', '2026-xx-31'],
+    ['a day that is not a number', '2026-03-xx'],
+  ])('is false for %s', (_name, date) => {
+    stubFormat(date, VALID_TIME);
+
+    expect(isQuarterEndLastHourCt(IN_WINDOW)).toBe(false);
+  });
+
+  it.each([
+    ['a time of one part', '14'],
+    ['a time of three parts', '14:30:00'],
+    ['an hour that is not a number', 'xx:30'],
+    ['a minute that is not a number', '14:xx'],
+  ])('is false for %s', (_name, time) => {
+    stubFormat(VALID_DATE, time);
+
+    expect(isQuarterEndLastHourCt(IN_WINDOW)).toBe(false);
+  });
+
+  it('is false when only the time formatter throws, after the date passed', () => {
+    stubFormat(VALID_DATE, new RangeError('time zone not supported'));
+
+    expect(isQuarterEndLastHourCt(IN_WINDOW)).toBe(false);
+  });
+
+  it('is false when the date formatter throws', () => {
+    stubFormat(new RangeError('time zone not supported'), VALID_TIME);
+
+    expect(isQuarterEndLastHourCt(IN_WINDOW)).toBe(false);
+  });
+});
+
+describe('intAt', () => {
+  it.each([
+    [['2026', '03', '31'], 0, 2026],
+    [['2026', '03', '31'], 1, 3],
+    [['2026', '03', '31'], 2, 31],
+    [['14', '30'], 1, 30],
+  ])('reads piece %j[%i] as %i', (pieces, i, expected) => {
+    expect(intAt(pieces, i)).toBe(expected);
+  });
+
+  it.each([
+    ['past the end', ['2026', '03'], 2],
+    ['an empty piece', ['2026', ''], 1],
+    ['text', ['2026', 'xx'], 1],
+  ])(
+    'gives NaN for %s, for the finite checks to refuse',
+    (_name, pieces, i) => {
+      expect(intAt(pieces, i)).toBeNaN();
+    },
+  );
 });
 
 /* ───────────────────────── computeForcedFlowFeatures ───────────────── */

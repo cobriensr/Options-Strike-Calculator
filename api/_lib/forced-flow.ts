@@ -177,6 +177,20 @@ export function clusterScoreFromCount(count: number): number {
 // ── Calendar adjacency ────────────────────────────────────────
 
 /**
+ * Piece `i` of a split date or time as an integer, NaN when the piece is
+ * missing. The date and time reads below all go through it, so a piece the
+ * length check was meant to guarantee still reaches the finite checks as NaN.
+ *
+ * Exported only so forced-flow.test.ts can table-test the missing-piece case:
+ * the length checks in the callers keep it out of reach of any public call.
+ * Authorized by the coverage-gaps whole-app spec (2026-12-06), which allows
+ * exporting a pure private helper for its own table test.
+ */
+export function intAt(pieces: readonly string[], i: number): number {
+  return Number.parseInt(pieces[i] ?? '', 10);
+}
+
+/**
  * UTC-based check: is `date` in the last hour of the last trading day of
  * its UTC quarter? Two simplifications vs spec:
  *
@@ -208,9 +222,9 @@ export function isQuarterEndLastHourCt(triggerTimeCt: Date): boolean {
   }
   const parts = ctDateStr.split('-');
   if (parts.length !== 3) return false;
-  const year = Number.parseInt(parts[0] ?? '', 10);
-  const monthIdx = Number.parseInt(parts[1] ?? '', 10) - 1; // 0-11
-  const day = Number.parseInt(parts[2] ?? '', 10);
+  const year = intAt(parts, 0);
+  const monthIdx = intAt(parts, 1) - 1; // 0-11
+  const day = intAt(parts, 2);
   if (
     !Number.isFinite(year) ||
     !Number.isFinite(monthIdx) ||
@@ -254,8 +268,8 @@ export function isQuarterEndLastHourCt(triggerTimeCt: Date): boolean {
   }
   const timeParts = ctTimeStr.split(':');
   if (timeParts.length !== 2) return false;
-  const hour = Number.parseInt(timeParts[0] ?? '', 10);
-  const minute = Number.parseInt(timeParts[1] ?? '', 10);
+  const hour = intAt(timeParts, 0);
+  const minute = intAt(timeParts, 1);
   if (!Number.isFinite(hour) || !Number.isFinite(minute)) return false;
   const minuteOfDay = hour * 60 + minute;
   return (
