@@ -274,8 +274,12 @@ export default defineConfig({
       // - Per folder (the glob keys): each is checked as an AGGREGATE over
       //   the files it matches (perFile is off) and does NOT inherit the
       //   global numbers, so only branches and lines are checked. Set to
-      //   floor(aggregate) - 1, measured 2026-10-26; the -1 lets one new,
-      //   slightly-under file land without failing its folder. Globs are
+      //   floor(aggregate) - 1 on 2026-10-26. The coverage-gaps work (spec
+      //   docs/superpowers/specs/2026-12-05-coverage-gaps-design.md) raises
+      //   a folder's floors by the whole points its aggregate gained over
+      //   that spec's baseline (a gain under one point raises nothing);
+      //   wave 1 raised src/components/** and api/cron/** on 2026-12-06
+      //   (that spec, "Floors" under "As built"). Globs are
       //   matched by picomatch against repo-relative paths. The endpoints
       //   key is api/*.ts plus every api/ subfolder except _lib, cron and
       //   __tests__; `api/!(_lib|cron|__tests__)/**` would be wrong, since

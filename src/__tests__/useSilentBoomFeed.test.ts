@@ -104,7 +104,7 @@ describe('useSilentBoomFeed', () => {
     expect(url).toContain('optionType=P');
   });
 
-  it('omits ticker / optionType when not supplied and never sends dte', async () => {
+  it('omits ticker / optionType when not supplied', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(emptyFeed()));
     renderHook(() =>
       useSilentBoomFeed({ date: '2026-05-07', marketOpen: false }),
