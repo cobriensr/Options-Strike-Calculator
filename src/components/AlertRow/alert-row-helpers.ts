@@ -125,9 +125,12 @@ export const formatOtmPct = (otmPct: number): string =>
   `${printedOtmPct(otmPct).toFixed(1)}%`;
 
 /**
- * Whether the printed %OTM figure is out of the money (zero counts, as the
- * moneyness filter's inclusive ATM boundary does). The rows color the figure
- * from this, so a figure that prints "0.0%" is neutral, never amber.
+ * Whether the printed %OTM figure is out of the money. It reads the rounded
+ * one-decimal figure the row shows, and zero counts as OTM. The rows color the
+ * figure from this, so a figure that prints "0.0%" is neutral, never amber.
+ * The moneyness filters read the raw value instead (`isOtm` in
+ * `src/utils/moneyness.ts`), so for a strike less than 0.05% in the money this
+ * says OTM while the filter says ITM: the two can disagree at that boundary.
  */
 export const isPrintedOtm = (otmPct: number): boolean =>
   printedOtmPct(otmPct) >= 0;
