@@ -100,6 +100,17 @@ describe('gamma-detector helpers', () => {
       expect(getDowLabel(sat)).toBeNull();
       expect(getDowLabel(sun)).toBeNull();
     });
+
+    it.each([
+      // The ET date decides, not the UTC one: 02:00Z is still the evening before.
+      ['2026-05-26T02:00:00Z', 'Monday'],
+      ['2026-05-25T03:59:00Z', null],
+      // 04:00Z is midnight EDT: the new day starts.
+      ['2026-05-25T04:00:00Z', 'Monday'],
+      ['2026-05-23T02:00:00Z', 'Friday'],
+    ])('reads %s as the ET weekday %s', (iso, expected) => {
+      expect(getDowLabel(new Date(iso))).toBe(expected);
+    });
   });
 
   describe('getConfidenceTier', () => {
@@ -130,6 +141,10 @@ describe('gamma-detector helpers', () => {
       expect(getDomFromEtDateStr('2026-05-01')).toBe(1);
       expect(getDomFromEtDateStr('2026-05-15')).toBe(15);
       expect(getDomFromEtDateStr('2026-12-31')).toBe(31);
+    });
+
+    it('reads a date with no day part as day 0, so neither day-of-month window can fire', () => {
+      expect(getDomFromEtDateStr('2026-05')).toBe(0);
     });
   });
 
@@ -208,6 +223,18 @@ describe('detectE1 — long-call breakthrough', () => {
     const hit = detectE1(validSequence(), []);
     expect(hit).toBeNull();
   });
+
+  it.each([
+    ['the breakthrough bar', 0],
+    ['the latest bar', 3],
+  ])('returns null when %s is missing from a long enough array', (_name, i) => {
+    // A hole the length guard cannot see: the array is long enough but
+    // `undefined` sits where a bar should.
+    const bars: Array<Bar | undefined> = validSequence();
+    bars[i] = undefined;
+
+    expect(detectE1(bars as Bar[], [node])).toBeNull();
+  });
 });
 
 // E5 is disabled (returns null) — see api/_lib/gamma-detector.ts for the
@@ -283,6 +310,26 @@ describe('detectPcsMonday', () => {
   it('fires when ES basis is null (passthrough — basis filter skipped)', () => {
     const ctx = makeDayContext();
     expect(detectPcsMonday([wickBar], [node], ctx, null)).not.toBeNull();
+  });
+
+  it('returns null with no bars, once the Monday, gap and basis gates have passed', () => {
+    const ctx = makeDayContext({ dow_label: 'Monday', open_gap_pct: 0.5 });
+    expect(detectPcsMonday([], [node], ctx, 1.0)).toBeNull();
+  });
+
+  it('drops a wick whose range is under the minimum, and keeps one at the minimum', () => {
+    const ctx = makeDayContext({ dow_label: 'Monday', open_gap_pct: 0.5 });
+    // Pierces the 7400 floor and closes back above it, but only 3 points tall.
+    const shortWick = makeBar({
+      open: 7402,
+      high: 7402,
+      low: 7399,
+      close: 7401,
+    });
+    const minimumWick = makeBar({ ...shortWick, low: 7398 }); // 4 points
+
+    expect(detectPcsMonday([shortWick], [node], ctx, 1.0)).toBeNull();
+    expect(detectPcsMonday([minimumWick], [node], ctx, 1.0)).not.toBeNull();
   });
 });
 
@@ -529,6 +576,27 @@ describe('loadDayContext', () => {
     expect(ctx.prior_5d_ret).toBeLessThan(-0.01);
     expect(ctx.prior_iv_rank).toBe(40);
     expect(ctx.pre_day_filter_fires).toBe(true);
+  });
+
+  it.each([
+    ['an aggregate row with a NULL open', [{ day_open: null }]],
+    ['no row at all', []],
+  ])('has no open and no gap when today has %s', async (_name, openRows) => {
+    const { sql } = makeMockSql([openRows, [{ day_close: 7400 }], [], []]);
+
+    const ctx = await loadDayContext(sql, REFERENCE_TIME);
+
+    expect(ctx.day_open).toBe(0);
+    expect(ctx.open_gap_pct).toBe(0);
+  });
+
+  it('has no prior close and no gap when no earlier session has candles', async () => {
+    const { sql } = makeMockSql([[{ day_open: 7405 }], [], [], []]);
+
+    const ctx = await loadDayContext(sql, REFERENCE_TIME);
+
+    expect(ctx.prior_close).toBe(0);
+    expect(ctx.open_gap_pct).toBe(0);
   });
 
   it('open_gap_pct is 0 when prior_close is 0 (defensive)', async () => {

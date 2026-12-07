@@ -168,11 +168,7 @@ export function getDowLabel(d: Date): DowLabel | null {
   const etDateStr = getETDateStr(d);
   // Construct a UTC midnight Date for that local date so .getUTCDay()
   // gives a stable weekday regardless of the runtime's local TZ.
-  const parts = etDateStr.split('-');
-  const year = Number(parts[0] ?? '0');
-  const month = Number(parts[1] ?? '1');
-  const day = Number(parts[2] ?? '1');
-  const utcDate = new Date(Date.UTC(year, month - 1, day));
+  const utcDate = new Date(`${etDateStr}T00:00:00Z`);
   return DOW_LABELS[utcDate.getUTCDay()] ?? null;
 }
 
@@ -666,7 +662,7 @@ export function detectPcsMonday(
   if (esBasisChange != null && esBasisChange < PCS_ES_BASIS_MIN_CHANGE) {
     return null;
   }
-  if (bars.length === 0) return null;
+  // No bars at all has no last bar either: one guard covers both.
   const wickBar = bars.at(-1);
   if (wickBar == null) return null;
 
