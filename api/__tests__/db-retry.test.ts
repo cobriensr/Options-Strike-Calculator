@@ -197,6 +197,27 @@ describe('withDbRetry', () => {
     expect(vi.getTimerCount()).toBe(before);
     expect(fn).toHaveBeenCalledTimes(1);
   });
+
+  it('rethrows a synchronous throw from fn as it is, with no retry and no timer armed', async () => {
+    // fn() throws before it returns a promise, so it is the first element of
+    // the Promise.race array and the timeout promise is never built: the
+    // finally block finds no handle to clear.
+    vi.useRealTimers();
+    vi.useFakeTimers();
+    const before = vi.getTimerCount();
+    const fn = vi.fn().mockImplementation(() => {
+      throw new Error('column "bogus" does not exist');
+    });
+
+    const result = withDbRetry(fn, 2, 10_000);
+
+    await expect(result).rejects.toThrow(/bogus/);
+    await expect(result).rejects.not.toBeInstanceOf(TransientDbError);
+    // A genuine error is not retried, and no attempt timer or backoff sleep
+    // was left behind.
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(before);
+  });
 });
 
 describe('settleDegradable', () => {

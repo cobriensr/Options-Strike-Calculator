@@ -19,6 +19,7 @@ vi.mock('../_lib/logger.js', () => ({
 import {
   getRecentVixSnapshots,
   getVixOhlcFromSnapshots,
+  saveSnapshot,
 } from '../_lib/db-snapshots.js';
 import { getDb } from '../_lib/db.js';
 import logger from '../_lib/logger.js';
@@ -47,9 +48,56 @@ function capturedSql(): string {
   return strings ? strings.join('?') : '';
 }
 
+describe('saveSnapshot', () => {
+  beforeEach(() => {
+    vi.mocked(getDb).mockReset();
+  });
+
+  function mockInsertReturning(rows: unknown[]) {
+    const tag = vi.fn().mockResolvedValueOnce(rows);
+    vi.mocked(getDb).mockReturnValue(
+      tag as unknown as ReturnType<typeof getDb>,
+    );
+  }
+
+  const input = { date: '2026-04-14', entryTime: '9:35 AM' };
+
+  it('returns the id of the saved row', async () => {
+    mockInsertReturning([{ id: 17 }]);
+    await expect(saveSnapshot(input)).resolves.toBe(17);
+  });
+
+  it('returns null when a backtest save met a live row and left it', async () => {
+    mockInsertReturning([]);
+    await expect(saveSnapshot(input)).resolves.toBeNull();
+  });
+
+  it('returns null when the returned row carries no id', async () => {
+    // RETURNING id on a SERIAL key never yields this; the caller must still
+    // read a null as "not saved" rather than undefined.
+    mockInsertReturning([{}]);
+    await expect(saveSnapshot(input)).resolves.toBeNull();
+  });
+});
+
 describe('getRecentVixSnapshots', () => {
   beforeEach(() => {
     vi.mocked(getDb).mockReset();
+  });
+
+  it('keeps vix1d and reads a missing vix9d as null (only one of the two is set)', async () => {
+    mockSqlReturning([
+      {
+        entry_time: '9:35 AM',
+        vix: '16.2',
+        vix1d: '12.1',
+        vix9d: null,
+        spx: null,
+      },
+    ]);
+    const [row] = await getRecentVixSnapshots('2026-04-14');
+    expect(row?.vix1d).toBe(12.1);
+    expect(row?.vix9d).toBeNull();
   });
 
   it('parses string columns into numbers and preserves nulls', async () => {
