@@ -42,6 +42,10 @@ function stubFetchError(status = 500, body = 'Internal Server Error') {
 describe('fetchMaxPain', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    // restoreAllMocks leaves the call history of the mocked logger in place,
+    // so a count assertion would otherwise depend on which test ran before it.
+    vi.mocked(logger.warn).mockClear();
+    vi.mocked(logger.error).mockClear();
   });
 
   it('returns entries on success', async () => {
@@ -102,6 +106,19 @@ describe('fetchMaxPain', () => {
 
     expect(result).toEqual({ kind: 'error', reason: 'network fail' });
     expect(logger.error).toHaveBeenCalledOnce();
+  });
+
+  it('reports a thrown non-Error as a network error and logs it once', async () => {
+    // `uwFetch` rethrows whatever fetch throws; a string has no message.
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue('socket hang up'));
+
+    const result = await fetchMaxPain(API_KEY);
+
+    expect(result).toEqual({ kind: 'error', reason: 'network error' });
+    expect(logger.error).toHaveBeenCalledExactlyOnceWith(
+      { err: 'socket hang up' },
+      'Failed to fetch max pain data',
+    );
   });
 
   it('returns empty outcome when body.data is missing', async () => {
@@ -188,6 +205,82 @@ describe('formatMaxPainForClaude', () => {
     expect(result).toContain('60 pts above');
     expect(result).toContain('far above');
     expect(result).toContain('Gamma walls');
+  });
+
+  it('picks the earliest of several later expirations when none falls on the date, however they are listed', () => {
+    const result = formatMaxPainForClaude(
+      [
+        { expiry: '2026-04-17', max_pain: '5800' },
+        { expiry: '2026-03-26', max_pain: '5720' },
+      ],
+      DATE,
+    );
+
+    expect(result).toContain('Max Pain (nearest monthly (2026-03-26)): 5720');
+  });
+
+  it('reports no max pain when every expiry is already past (no stale expiry as a settlement magnet)', () => {
+    expect(
+      formatMaxPainForClaude(
+        [{ expiry: '2026-03-20', max_pain: '5600' }],
+        DATE,
+      ),
+    ).toBeNull();
+  });
+
+  it('shows "above" for an upcoming expiration whose strike sits below SPX', () => {
+    const result = formatMaxPainForClaude(baseEntries, DATE, 5790);
+
+    expect(result).toContain('2026-03-26: 5720 (70 pts above)');
+    expect(result).toContain('2026-03-31: 5780 (10 pts above)');
+  });
+
+  // The labels read the figure the line prints (whole points), not the raw
+  // distance behind it: a 0.4 pt gap prints "0 pts" and has no side, and a
+  // 10.4 pt gap prints "10 pts", which is inside the "AT max pain" band.
+  describe('labels follow the printed distance', () => {
+    const entries = [{ expiry: '2026-03-24', max_pain: '5700' }];
+
+    it('gives no side to a gap that prints as 0 pts, above or below', () => {
+      for (const spx of [5700.4, 5699.6]) {
+        const result = formatMaxPainForClaude(entries, DATE, spx);
+
+        expect(result).toContain('is 0 pts from max pain');
+        expect(result).not.toMatch(/0 pts (above|below)/);
+        expect(result).toContain('Price AT max pain');
+      }
+    });
+
+    it('calls a gap that prints as 10 pts "AT max pain", not moderately above', () => {
+      const result = formatMaxPainForClaude(entries, DATE, 5710.4);
+
+      expect(result).toContain('is 10 pts above max pain');
+      expect(result).toContain('Price AT max pain');
+      expect(result).not.toContain('moderately');
+    });
+
+    it('calls a gap that prints as 30 pts moderately above, not far above', () => {
+      const result = formatMaxPainForClaude(entries, DATE, 5730.4);
+
+      expect(result).toContain('is 30 pts above max pain');
+      expect(result).toContain('moderately above');
+      expect(result).not.toContain('far above');
+    });
+
+    it('still calls a gap that prints as 31 pts far', () => {
+      const result = formatMaxPainForClaude(entries, DATE, 5730.6);
+
+      expect(result).toContain('is 31 pts above max pain');
+      expect(result).toContain('far above');
+    });
+
+    it('gives no side to an upcoming expiration that prints as 0 pts', () => {
+      const result = formatMaxPainForClaude(baseEntries, DATE, 5720.4);
+
+      expect(result).toContain('2026-03-26: 5720 (0 pts)');
+      expect(result).not.toContain('(0 pts above)');
+      expect(result).not.toContain('(0 pts below)');
+    });
   });
 
   it('shows at most 3 upcoming expirations', () => {

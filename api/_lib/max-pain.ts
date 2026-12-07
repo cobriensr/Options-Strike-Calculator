@@ -74,6 +74,18 @@ export async function fetchMaxPain(
 // ── Format for Claude ────────────────────────────────────────
 
 /**
+ * A gap between SPX and a strike as the prompt prints it: whole points. The
+ * side word and the interpretation band are read from this figure, not from
+ * the raw gap behind it. `dir` is the raw side; it means nothing at 0 pts.
+ */
+function printedGap(gap: number): { pts: number; dir: 'above' | 'below' } {
+  return {
+    pts: Number(Math.abs(gap).toFixed(0)),
+    dir: gap > 0 ? 'above' : 'below',
+  };
+}
+
+/**
  * Format max pain data for Claude's context.
  * Highlights the 0DTE max pain as a settlement attractor and shows
  * the next few expirations for multi-day gamma anchor context.
@@ -111,18 +123,20 @@ export function formatMaxPainForClaude(
   lines.push(`Max Pain (${expiryLabel}): ${zeroDteStrike.toFixed(0)}`);
 
   if (currentSpx != null) {
-    const dist = currentSpx - zeroDteStrike;
-    const dir = dist > 0 ? 'above' : 'below';
+    // The interpretation reads the gap as the line prints it (whole points),
+    // so a gap printed "10 pts" is never called "moderately" and one printed
+    // "0 pts" names no side.
+    const { pts, dir } = printedGap(currentSpx - zeroDteStrike);
     lines.push(
-      `  SPX at ${currentSpx.toFixed(1)} is ${Math.abs(dist).toFixed(0)} pts ${dir} max pain`,
+      `  SPX at ${currentSpx.toFixed(1)} is ${pts} pts ${pts === 0 ? 'from' : dir} max pain`,
     );
 
     // Interpretation
-    if (Math.abs(dist) <= 10) {
+    if (pts <= 10) {
       lines.push(
         '  Price AT max pain — settlement likely near current level on neutral gamma days',
       );
-    } else if (Math.abs(dist) <= 30) {
+    } else if (pts <= 30) {
       lines.push(
         `  Price moderately ${dir} max pain — gravitational pull toward ${zeroDteStrike.toFixed(0)} increases into final 2 hours if gamma is neutral`,
       );
@@ -144,10 +158,12 @@ export function formatMaxPainForClaude(
     for (const e of upcoming) {
       const strike = Number.parseFloat(e.max_pain);
       if (Number.isNaN(strike)) continue;
-      const dist =
-        currentSpx != null
-          ? ` (${Math.abs(currentSpx - strike).toFixed(0)} pts ${currentSpx > strike ? 'above' : 'below'})`
-          : '';
+      let dist = '';
+      if (currentSpx != null) {
+        const { pts, dir } = printedGap(currentSpx - strike);
+        const side = pts === 0 ? '' : ` ${dir}`;
+        dist = ` (${pts} pts${side})`;
+      }
       lines.push(`    ${e.expiry}: ${strike.toFixed(0)}${dist}`);
     }
   }
