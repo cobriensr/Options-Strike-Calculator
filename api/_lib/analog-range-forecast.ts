@@ -1,5 +1,6 @@
 import { getDb } from './db.js';
 import { generateEmbedding } from './embeddings.js';
+import logger from './logger.js';
 
 /**
  * Analog range forecast — per-morning cohort-conditional distribution of
@@ -100,13 +101,26 @@ function percentile(sorted: number[], p: number): number {
   return loVal + (hiVal - loVal) * (idx - lo);
 }
 
-function summarizeRows(rows: AnalogRow[]): CohortQuantiles | null {
+function summarizeRows(
+  rows: AnalogRow[],
+  targetDate: string,
+  cohortName: 'unstratified' | 'regime-matched',
+): CohortQuantiles | null {
   const ranges = rows.map((r) => Number(r.range_pt)).filter(Number.isFinite);
   const ups = rows.map((r) => Number(r.up_exc)).filter(Number.isFinite);
   const downs = rows.map((r) => Number(r.down_exc)).filter(Number.isFinite);
   // A column with no finite value (a NUMERIC NaN passes the SQL NOT NULL
   // filters) has no quantile, and the prompt would print "NaNpt": no cohort.
-  if (ranges.length === 0 || ups.length === 0 || downs.length === 0) {
+  const emptyColumns = [
+    ranges.length === 0 ? 'range_pt' : null,
+    ups.length === 0 ? 'up_exc' : null,
+    downs.length === 0 ? 'down_exc' : null,
+  ].filter((column) => column !== null);
+  if (emptyColumns.length > 0) {
+    logger.warn(
+      { targetDate, cohort: cohortName, emptyColumns },
+      'Analog cohort dropped: a column has no finite value',
+    );
     return null;
   }
   const range = {} as Record<Q, number>;
@@ -160,7 +174,7 @@ export async function getRangeForecast(
   `) as unknown as AnalogRow[];
 
   if (unstratifiedRows.length === 0) return null;
-  const cohort = summarizeRows(unstratifiedRows);
+  const cohort = summarizeRows(unstratifiedRows, targetDate, 'unstratified');
   if (!cohort) return null;
 
   let regimeMatched: RangeForecast['regimeMatched'] = null;
@@ -177,7 +191,7 @@ export async function getRangeForecast(
       LIMIT ${COHORT_SIZE}
     `) as unknown as AnalogRow[];
     if (regimeRows.length >= MIN_REGIME_COHORT) {
-      const r = summarizeRows(regimeRows);
+      const r = summarizeRows(regimeRows, targetDate, 'regime-matched');
       if (r) regimeMatched = { ...r, vixBucket };
     }
   }

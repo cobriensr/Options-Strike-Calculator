@@ -14,9 +14,14 @@ vi.mock('openai', () => ({
   },
 }));
 
+vi.mock('../_lib/logger.js', () => ({
+  default: { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() },
+}));
+
 import { neon } from '@neondatabase/serverless';
 import { _resetDb } from '../_lib/db.js';
 import { _resetClient } from '../_lib/embeddings.js';
+import logger from '../_lib/logger.js';
 import {
   formatRangeForecast,
   getRangeForecast,
@@ -33,6 +38,7 @@ describe('analog-range-forecast.ts', () => {
       OPENAI_API_KEY: 'test-key',
     };
     vi.restoreAllMocks();
+    vi.mocked(logger.warn).mockClear();
     mockSql.mockReset();
     mockCreate.mockReset();
     vi.mocked(neon).mockReturnValue(mockSql as never);
@@ -147,7 +153,7 @@ describe('analog-range-forecast.ts', () => {
     ['down_exc', { range_pt: 12, up_exc: 5, down_exc: 'NaN' }],
   ])(
     'returns null when the %s column has no finite value, so the prompt never prints NaN',
-    async (_column, values) => {
+    async (column, values) => {
       mockEmbedding();
       // A NUMERIC column can hold NaN: the row passes the SQL NOT NULL
       // filters, but Number('NaN') is dropped by the isFinite filter, so one
@@ -156,6 +162,16 @@ describe('analog-range-forecast.ts', () => {
       const out = await getRangeForecast('2026-04-19', 'summary');
       expect(out).toBeNull();
       expect(formatRangeForecast(out)).toBeNull();
+      // The forecast silently goes missing from the prompt otherwise.
+      expect(logger.warn).toHaveBeenCalledOnce();
+      expect(logger.warn).toHaveBeenCalledWith(
+        {
+          targetDate: '2026-04-19',
+          cohort: 'unstratified',
+          emptyColumns: [column],
+        },
+        'Analog cohort dropped: a column has no finite value',
+      );
     },
   );
 
@@ -165,7 +181,7 @@ describe('analog-range-forecast.ts', () => {
     ['down_exc', { range_pt: 30, up_exc: 20, down_exc: 'NaN' }],
   ])(
     'drops the regime-matched cohort, not the forecast, when its %s column has no finite value',
-    async (_column, values) => {
+    async (column, values) => {
       mockEmbedding();
       const unstratRows = Array.from({ length: 15 }, (_, i) => ({
         date: `2024-01-${String(i + 1).padStart(2, '0')}`,
@@ -189,6 +205,15 @@ describe('analog-range-forecast.ts', () => {
       const text = formatRangeForecast(out);
       expect(text).not.toContain('Regime-matched');
       expect(text).not.toContain('NaN');
+      expect(logger.warn).toHaveBeenCalledOnce();
+      expect(logger.warn).toHaveBeenCalledWith(
+        {
+          targetDate: '2026-04-19',
+          cohort: 'regime-matched',
+          emptyColumns: [column],
+        },
+        'Analog cohort dropped: a column has no finite value',
+      );
     },
   );
 
@@ -242,6 +267,27 @@ describe('analog-range-forecast.ts', () => {
     if (!out) throw new Error('unreachable');
     expect(out.regimeMatched).toBeNull();
     expect(out.strikes.source).toBe('unstratified');
+    expect(logger.warn).toHaveBeenCalledOnce();
+    expect(logger.warn).toHaveBeenCalledWith(
+      {
+        targetDate: '2026-04-19',
+        cohort: 'regime-matched',
+        emptyColumns: ['range_pt', 'up_exc', 'down_exc'],
+      },
+      'Analog cohort dropped: a column has no finite value',
+    );
+  });
+
+  it('logs nothing when every cohort is usable', async () => {
+    mockEmbedding();
+    mockSql.mockResolvedValueOnce([
+      { date: '2024-01-01', range_pt: 20, up_exc: 10, down_exc: 12 },
+    ]);
+
+    const out = await getRangeForecast('2026-04-19', 'summary');
+
+    expect(out).not.toBeNull();
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 
   it('applies the temporal leakage guard via SQL WHERE clause', async () => {
