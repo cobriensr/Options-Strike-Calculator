@@ -267,13 +267,13 @@ export function parseFreeText(input: string): FreeTextParsed {
       /^([A-Z][A-Z0-9.-]{0,5})\s+(\d+(?:\.\d+)?)([CPcp])\s+(\d{1,2}\/\d{1,2}\/\d{2,4})$/;
     const match = corePattern.exec(remaining);
     if (!match) {
-      failParse();
+      return failParse();
     }
 
-    const rawTicker = match?.[1] ?? '';
-    const rawStrike = match?.[2] ?? '';
-    const rawSide = match?.[3] ?? '';
-    const rawDate = match?.[4] ?? '';
+    const rawTicker = captureAt(match, 1);
+    const rawStrike = captureAt(match, 2);
+    const rawSide = captureAt(match, 3);
+    const rawDate = captureAt(match, 4);
 
     // Reject lowercase side in the strike token. We use a case-insensitive
     // regex so we can give a clearer error than "no match" — but the spec
@@ -343,6 +343,22 @@ export function parseFreeText(input: string): FreeTextParsed {
 // internal helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Capture group `i` of a regex match, or '' where the match has none (a
+ * group of a regex that does not require it, or an index past the groups).
+ * `noUncheckedIndexedAccess` types a capture as `string | undefined`; the
+ * mandatory groups of the patterns below never take the empty arm, and a later
+ * edit that makes one optional yields '' (which then fails the parse) instead
+ * of `undefined`.
+ *
+ * Exported only for its own table test, which covers the empty arm once for
+ * every call site (coverage-gaps spec, "Fallbacks stay": a repeated fallback
+ * moves into one helper; precedent `fieldAt` in the statement parser).
+ */
+export function captureAt(match: RegExpExecArray, i: number): string {
+  return match[i] ?? '';
+}
+
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 function coerceExpiryToDate(expiry: Date | string): Date {
@@ -359,9 +375,9 @@ function coerceExpiryToDate(expiry: Date | string): Date {
         `toOccSymbol: expiry string must be YYYY-MM-DD, got "${expiry}"`,
       );
     }
-    const year = Number.parseInt(m[1] ?? '', 10);
-    const month = Number.parseInt(m[2] ?? '', 10);
-    const day = Number.parseInt(m[3] ?? '', 10);
+    const year = Number.parseInt(captureAt(m, 1), 10);
+    const month = Number.parseInt(captureAt(m, 2), 10);
+    const day = Number.parseInt(captureAt(m, 3), 10);
     if (month < 1 || month > 12 || day < 1 || day > 31) {
       throw new Error(
         `toOccSymbol: expiry "${expiry}" has out-of-range fields`,
@@ -396,9 +412,9 @@ function parseUsDate(s: string): Date {
       `parseFreeText: invalid date "${s}", expected MM/DD/YY[YY]`,
     );
   }
-  const monthStr = m[1] ?? '';
-  const dayStr = m[2] ?? '';
-  const yearStr = m[3] ?? '';
+  const monthStr = captureAt(m, 1);
+  const dayStr = captureAt(m, 2);
+  const yearStr = captureAt(m, 3);
   const month = Number.parseInt(monthStr, 10);
   const day = Number.parseInt(dayStr, 10);
   const yearRaw = Number.parseInt(yearStr, 10);

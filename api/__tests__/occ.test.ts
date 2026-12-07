@@ -1,7 +1,32 @@
 // @vitest-environment node
 
 import { describe, it, expect } from 'vitest';
-import { toOccSymbol, parseOccSymbol, parseFreeText } from '../_lib/occ.js';
+import {
+  captureAt,
+  toOccSymbol,
+  parseOccSymbol,
+  parseFreeText,
+} from '../_lib/occ.js';
+
+describe('captureAt', () => {
+  it.each([
+    ['a group that matched', 1, 'abc'],
+    ['an empty group', 2, ''],
+    ['an index past the groups', 5, ''],
+  ])('reads %s as %j', (_label, index, expected) => {
+    const match = /^(abc)(x*)$/.exec('abc');
+    expect(match).not.toBeNull();
+    expect(captureAt(match!, index)).toBe(expected);
+  });
+
+  it('reads a group of an alternation that did not take part as ""', () => {
+    // `match[2]` is `undefined` here, which is what the helper guards.
+    const match = /^(?:(a)|(b))$/.exec('a');
+    expect(match).not.toBeNull();
+    expect(match![2]).toBeUndefined();
+    expect(captureAt(match!, 2)).toBe('');
+  });
+});
 
 describe('toOccSymbol', () => {
   it('builds NVDA 225P 05/22/26 → "NVDA  260522P00225000"', () => {
@@ -211,6 +236,51 @@ describe('toOccSymbol', () => {
       }),
     ).toThrow(/not a real calendar date/);
   });
+
+  it.each(['2026-13-01', '2026-00-10', '2026-01-32', '2026-01-00'])(
+    'throws on an ISO expiry with an out-of-range month or day (%s)',
+    (expiry) => {
+      expect(() =>
+        toOccSymbol({ ticker: 'NVDA', expiry, side: 'P', strike: 225 }),
+      ).toThrow(/out-of-range fields/);
+    },
+  );
+
+  it('throws on an expiry that is neither a Date nor a string', () => {
+    expect(() =>
+      toOccSymbol({
+        ticker: 'NVDA',
+        expiry: 20260522 as never,
+        side: 'P',
+        strike: 225,
+      }),
+    ).toThrow(/expiry must be Date or YYYY-MM-DD string, got number/);
+  });
+
+  it.each([[100_000], [0.0004]])(
+    'throws when the scaled strike %s is out of the OCC range',
+    (strike) => {
+      expect(() =>
+        toOccSymbol({
+          ticker: 'NVDA',
+          expiry: '2026-05-22',
+          side: 'P',
+          strike,
+        }),
+      ).toThrow(/out of OCC range/);
+    },
+  );
+
+  it('accepts the largest strike the OCC layout can hold', () => {
+    expect(
+      toOccSymbol({
+        ticker: 'NVDA',
+        expiry: '2026-05-22',
+        side: 'P',
+        strike: 99_999.999,
+      }),
+    ).toBe('NVDA  260522P99999999');
+  });
 });
 
 describe('parseOccSymbol', () => {
@@ -244,6 +314,27 @@ describe('parseOccSymbol', () => {
   it('throws on wrong length', () => {
     expect(() => parseOccSymbol('NVDA  260522P0022500')).toThrow(/21/);
     expect(() => parseOccSymbol('')).toThrow(/21/);
+  });
+
+  it('names the type of an input that is not a string', () => {
+    expect(() => parseOccSymbol(12345 as unknown as string)).toThrow(
+      /got length number/,
+    );
+  });
+
+  it.each([
+    ['a blank root', '      260522P00225000'],
+    ['a root with an inner space', 'AB CD 260522P00225000'],
+  ])('throws on %s', (_label, occ) => {
+    expect(() => parseOccSymbol(occ)).toThrow(/invalid ticker root/);
+  });
+
+  it.each([
+    ['OLD   990101C00100000', '1999-01-01'],
+    ['OLD   490101C00100000', '2049-01-01'],
+    ['OLD   500101C00100000', '1950-01-01'],
+  ])('expands the two-digit year of %s to %s (pivot 49/50)', (occ, expiry) => {
+    expect(parseOccSymbol(occ).expiry).toBe(expiry);
   });
 
   it('throws on invalid side', () => {
@@ -368,6 +459,15 @@ describe('parseFreeText — happy paths', () => {
     expect(r.entry_price).toBe(4.3);
     expect(r.quantity).toBe(5);
   });
+
+  it.each([
+    ['05/22/99', '1999-05-22'],
+    ['05/22/49', '2049-05-22'],
+    ['05/22/50', '1950-05-22'],
+  ])('expands the two-digit year of %s to %s (pivot 49/50)', (date, iso) => {
+    const r = parseFreeText(`NVDA 225P ${date}`);
+    expect(r.expiry.toISOString().slice(0, 10)).toBe(iso);
+  });
 });
 
 describe('parseFreeText — errors', () => {
@@ -433,6 +533,37 @@ describe('parseFreeText — errors', () => {
   it('throws on zero quantity', () => {
     expect(() => parseFreeText('NVDA 225P 05/22/26 @ 4.30 x 0')).toThrow(
       /invalid quantity/,
+    );
+  });
+
+  it('names the type of an input that is not a string', () => {
+    expect(() => parseFreeText(42 as unknown as string)).toThrow(
+      'parseFreeText: input must be a string',
+    );
+  });
+
+  it('throws on a zero strike', () => {
+    expect(() => parseFreeText('NVDA 0P 05/22/26')).toThrow(
+      'parseFreeText: invalid strike "0"',
+    );
+  });
+
+  it('throws on a strike too large for a double', () => {
+    const huge = '9'.repeat(400);
+    expect(() => parseFreeText(`NVDA ${huge}P 05/22/26`)).toThrow(
+      /invalid strike/,
+    );
+  });
+
+  it('throws on a zero entry price', () => {
+    expect(() => parseFreeText('NVDA 225P 05/22/26 @ 0 x 5')).toThrow(
+      'parseFreeText: invalid entry price "0"',
+    );
+  });
+
+  it('throws on a three-digit year', () => {
+    expect(() => parseFreeText('NVDA 225P 05/22/026')).toThrow(
+      /year must be 2 or 4 digits in "05\/22\/026"/,
     );
   });
 });
@@ -513,6 +644,19 @@ describe('parseFreeText — OCC symbol + Unusual Whales URL paths', () => {
     const r = parseFreeText('TSLA261016C00800000');
     expect(r.entry_price).toBeUndefined();
     expect(r.quantity).toBeUndefined();
+  });
+
+  it.each([
+    [
+      'carries no chain parameter',
+      'https://unusualwhales.com/flow/option_chains',
+    ],
+    [
+      'carries a different parameter',
+      'https://unusualwhales.com/flow/option_chains?other=1',
+    ],
+  ])('throws on a UW flow URL that %s', (_label, url) => {
+    expect(() => parseFreeText(`${url} @ 4.30 x 5`)).toThrow(/could not parse/);
   });
 
   it('throws on a UW URL pointing at a malformed OCC body', () => {
