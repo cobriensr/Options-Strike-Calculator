@@ -92,7 +92,7 @@ const EOD_CT_MINUTE = 0;
 
 /**
  * 15:00 CT on the trigger's CT calendar day, returned as a UTC Date.
- * DST-aware via Intl TZ lookup (matches `session-windows.ts` pattern).
+ * DST-aware via an Intl time-zone lookup.
  */
 export function eodCtForTrigger(triggerTs: Date): Date {
   const ctParts = getCtParts(triggerTs.toISOString());
@@ -156,13 +156,13 @@ function holdMinutes(fireType: PeriscopeLotteryFireType): number {
  * 13:00 on early-close days) — 15:00 / 12:00 CT. No print can land later
  * (the fires are 0DTE, making this the fire-day close).
  */
-function expiryClose(expiry: string): Date {
+function expiryClose(expiry: string, fireTime: Date): Date {
   const closeHourEt = getMarketCloseHourET(expiry) ?? 16;
   const iso = etWallClockToUtcIso(expiry, closeHourEt * 60);
-  // Unparseable expiry (DATE NOT NULL, so not expected): regular close.
-  return iso === null
-    ? eodCtForTrigger(new Date(`${expiry}T17:00:00Z`))
-    : new Date(iso);
+  // Unparseable expiry (DATE NOT NULL, so not expected): the fires are 0DTE,
+  // so the fire day is the expiry day, at the regular 15:00 CT close. Never
+  // build a Date from the bad string: it throws, or rolls over to another day.
+  return iso === null ? eodCtForTrigger(fireTime) : new Date(iso);
 }
 
 /**
@@ -182,7 +182,7 @@ export function periscopeFireWindow(
   // 15:00 CT (DST-aware) — 20:00 UTC during CDT, 21:00 UTC during CST.
   const closeCutoff = eodCtForTrigger(fireTime);
   const readEnd = horizonEnd > closeCutoff ? horizonEnd : closeCutoff;
-  const contractClose = expiryClose(expiry);
+  const contractClose = expiryClose(expiry, fireTime);
   const settledAt = readEnd < contractClose ? readEnd : contractClose;
   const tailFloor = new Date(
     settledAt.getTime() - TAPE_TAIL_MINUTES * MINUTE_MS,
