@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 
 import {
   computeDerived,
@@ -64,6 +64,73 @@ describe('getCtParts', () => {
     expect(parts.dayOfWeek).toBe(1); // Tuesday
     expect(parts.dateStr).toBe('2026-12-15');
   });
+
+  it("reads CT midnight as hour 0 with this runtime's own ICU data", () => {
+    // 05:00Z is 00:00 CDT.
+    expect(getCtParts('2026-04-14T05:00:00.000Z')).toEqual({
+      hour: 0,
+      minute: 0,
+      dayOfWeek: 1,
+      dateStr: '2026-04-14',
+    });
+  });
+
+  describe('with a formatter that reports its parts another way', () => {
+    // What Intl hands back is platform data: an older ICU writes midnight as
+    // hour "24", and a locale quirk could drop or rename the weekday.
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    type PartEntry = [type: string, value: string];
+
+    const stubParts = (entries: PartEntry[]): void => {
+      const parts = entries.map(([type, value]) => ({
+        type,
+        value,
+      })) as Intl.DateTimeFormatPart[];
+      vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts').mockReturnValue(
+        parts,
+      );
+    };
+
+    // Midnight on Wed 2026-04-15, as an older ICU writes it: hour "24".
+    const MIDNIGHT_WITHOUT_WEEKDAY: PartEntry[] = [
+      ['year', '2026'],
+      ['month', '04'],
+      ['day', '15'],
+      ['hour', '24'],
+      ['minute', '00'],
+    ];
+
+    it('maps an hour of "24" (midnight) to 0, and keeps the day it names', () => {
+      stubParts([['weekday', 'Wed'], ...MIDNIGHT_WITHOUT_WEEKDAY]);
+
+      expect(getCtParts('2026-04-15T05:00:00.000Z')).toEqual({
+        hour: 0,
+        minute: 0,
+        dayOfWeek: 2,
+        dateStr: '2026-04-15',
+      });
+    });
+
+    it.each<[string, PartEntry[]]>([
+      ['no weekday part', []],
+      ['a weekday the table does not list', [['weekday', 'mié']]],
+    ])(
+      'gives day of week -1 for %s, and reads the rest as usual',
+      (_name, weekday) => {
+        stubParts([...weekday, ...MIDNIGHT_WITHOUT_WEEKDAY]);
+
+        expect(getCtParts('2026-04-15T05:00:00.000Z')).toEqual({
+          hour: 0,
+          minute: 0,
+          dayOfWeek: -1,
+          dateStr: '2026-04-15',
+        });
+      },
+    );
+  });
 });
 
 // ── isoDateToEpochDays ──────────────────────────────────────
@@ -81,6 +148,16 @@ describe('isoDateToEpochDays', () => {
     const b = isoDateToEpochDays('2026-04-15');
     expect(b - a).toBe(1);
   });
+
+  it.each([
+    ['a date with no day', '2026-12', '2026-12-01'],
+    ['a date with no month or day', '2026', '2026-01-01'],
+  ])(
+    'reads %s as the first of the month, or of the year',
+    (_name, partial, full) => {
+      expect(isoDateToEpochDays(partial)).toBe(isoDateToEpochDays(full));
+    },
+  );
 });
 
 // ── computeDerived ──────────────────────────────────────────
@@ -125,6 +202,21 @@ describe('computeDerived', () => {
       }),
     );
     expect(d.is_itm).toBe(true);
+  });
+
+  it('gives no moneyness and no is_itm for a zero strike, and keeps the distances', () => {
+    const d = computeDerived(makeAlert({ strike: '0' }));
+    expect(d.moneyness).toBeNull();
+    expect(d.is_itm).toBeNull();
+    expect(d.distance_from_spot).toBe(-6850);
+    expect(d.distance_pct).toBe(-1);
+  });
+
+  it('gives no is_itm for a type that is neither a call nor a put, and keeps the rest', () => {
+    const d = computeDerived(makeAlert({ type: 'straddle' }));
+    expect(d.is_itm).toBeNull();
+    expect(d.distance_pct).toBeCloseTo(50 / 6850, 9);
+    expect(d.moneyness).toBeCloseTo(6850 / 6900, 9);
   });
 
   it('flags is_itm=false for a put where strike < spot', () => {

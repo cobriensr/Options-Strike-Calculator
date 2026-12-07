@@ -32,11 +32,15 @@ const { pgRef, mockCaptureMessage, mockCaptureException } = vi.hoisted(() => ({
 }));
 
 // getDb() (the weights loader's handle) is a Neon-shaped client over pglite;
-// everything else in db.js stays real, withDbRetry and isRetryableDbError too.
+// everything else in db.js stays real, withDbRetry too. isRetryableDbError is
+// the real one behind a spy, so one test can make the failure classifier
+// answer for a value the real one never calls transient.
 vi.mock('../_lib/db.js', async (importOriginal) => {
   const { neonOverPglite } = await import('./pglite-migrations');
+  const original = await importOriginal<typeof import('../_lib/db.js')>();
   return {
-    ...(await importOriginal<typeof import('../_lib/db.js')>()),
+    ...original,
+    isRetryableDbError: vi.fn(original.isRetryableDbError),
     getDb: () => {
       const pg = pgRef.current;
       if (!pg) throw new Error('pglite not started');
@@ -92,6 +96,7 @@ import {
   SEED_LOTTERY_WEIGHTS,
   SEED_LOTTERY_WEIGHTS_VERSION,
 } from '../_lib/lottery-weights-seed.js';
+import { isRetryableDbError } from '../_lib/db.js';
 import { neonOverPglite } from './pglite-migrations';
 
 type Db = Parameters<typeof repairNullFlow>[0];
@@ -168,6 +173,33 @@ function intercept(hook: Hook): Db {
 }
 
 const plainDb = (): Db => neonOverPglite(pg) as unknown as Db;
+
+/**
+ * The client over pglite, with every `Date` in a row's `at` column turned into
+ * its ISO text: a fire's `at` is typed `Date | string`, and this is the way to
+ * hand the string arm a row.
+ */
+function isoStringAt(): Db {
+  const base = neonOverPglite(pg);
+  return ((strings: TemplateStringsArray, ...values: unknown[]) => {
+    const q = base(strings, ...values);
+    return {
+      text: q.text,
+      params: q.params,
+      then: (
+        onFulfilled: (rows: unknown[]) => unknown,
+        onRejected: (err: unknown) => unknown,
+      ) =>
+        Promise.resolve(q)
+          .then((rows) =>
+            (rows as Array<Record<string, unknown>>).map((r) =>
+              r.at instanceof Date ? { ...r, at: r.at.toISOString() } : r,
+            ),
+          )
+          .then(onFulfilled, onRejected),
+    };
+  }) as unknown as Db;
+}
 
 /** One run of one table's repair, as a cron process starting at `slot` UTC. */
 async function run(
@@ -290,6 +322,16 @@ describe('repairNullFlow: the series and the write', () => {
     });
   });
 
+  it('reads a fire time that arrives as ISO text the same as one that arrives as a Date', async () => {
+    await seedMeta();
+    await seedFire({ id: 1 });
+
+    const out = await run('lottery', { db: isoStringAt() });
+
+    expect(await lottery(1)).toMatchObject({ ncp: '175', npp: '17.5' });
+    expect(out.counts).toMatchObject({ written: 1, noValue: 0 });
+  });
+
   it('fills a NULL-flow silent boom alert from the same series, and leaves lottery rows alone', async () => {
     await seedMeta();
     await seedFire({ id: 1 });
@@ -354,6 +396,45 @@ describe('repairNullFlow: the series and the write', () => {
     // The fire has its flow, so it is not residual and the day's alarm is quiet.
     expect(residualAlarms()).toHaveLength(0);
     expect(out.status).toBe('success');
+  });
+
+  it('never overwrites a value another writer stored in a silent boom alert, and asks the silent boom table whether it is still NULL', async () => {
+    await seedMeta();
+    await seedSilentBoom(pg, {
+      id: 7,
+      date: TODAY,
+      at: `${TODAY}T14:31:00Z`,
+    });
+    const texts: string[] = [];
+    const db = intercept(async (text) => {
+      texts.push(text);
+      if (text.includes('UPDATE silent_boom_alerts')) {
+        await pg.query(
+          `UPDATE silent_boom_alerts
+              SET cum_ncp_at_fire = 999, cum_npp_at_fire = 1 WHERE id = 7`,
+        );
+      }
+    });
+
+    const out = await run('silentboom', { slot: '23:40', db });
+
+    expect(await boom(7)).toMatchObject({ ncp: '999', npp: '1' });
+    expect(out.counts).toMatchObject({
+      written: 0,
+      alreadyFilled: 1,
+      notWritten: 0,
+      residualFires: 0,
+    });
+    expect(out.status).toBe('success');
+    expect(residualAlarms()).toHaveLength(0);
+    expect(
+      texts.some((t) =>
+        t.includes('SELECT id::text AS id FROM silent_boom_alerts'),
+      ),
+    ).toBe(true);
+    expect(texts.some((t) => t.includes('FROM lottery_finder_fires'))).toBe(
+      false,
+    );
   });
 
   it('writes 500 rows to a statement', async () => {
@@ -666,6 +747,25 @@ describe('repairNullFlow: the lottery re-score', () => {
       version: SEED,
     });
     expect(out.counts).toMatchObject({ scored: 0, scoredNull: 1 });
+  });
+
+  it('writes the flow alone for a fire the weights cannot score, and leaves its score and tag', async () => {
+    await seedMeta();
+    await seedFire({ id: 1 });
+    // The weights know no PRE_OPEN time of day, so the score sums to NaN.
+    await seedFire({ id: 2, tod: 'PRE_OPEN' });
+
+    const out = await run('lottery');
+
+    expect(await lottery(2)).toMatchObject({
+      ncp: '175',
+      npp: '17.5',
+      score: null,
+      version: null,
+    });
+    expect((await lottery(1)).score).toBe(liveScore({}, 175, 17.5));
+    expect(out.counts).toMatchObject({ written: 2, scored: 1, scoreLeft: 1 });
+    expect(out.status).toBe('success');
   });
 
   it('scores with the version the active pointer names now, not the seed', async () => {
@@ -1108,6 +1208,35 @@ describe('repairNullFlow: the time budget', () => {
     expect(await lottery(501)).toMatchObject({ ncp: '175' });
   });
 
+  it('lists at most 10 deferred ticker-days in the residual alarm, and counts them all', async () => {
+    // 14 ticker-days: the first 3 start (the concurrency) and 11 are deferred.
+    for (let i = 0; i < 14; i += 1) {
+      const ticker = `T${String(i).padStart(2, '0')}`;
+      await insertWsTick(pg, ticker, `${TODAY}T14:30:00.100Z`, 10, 1);
+      await seedFire({ id: i + 1, ticker });
+    }
+    const startTimeMs = Date.parse(`${TODAY}T23:40:00Z`);
+
+    const out = await run('lottery', {
+      slot: '23:40',
+      db: clockJumpsAtFirstSeriesRead(startTimeMs),
+    });
+
+    expect(out.counts).toMatchObject({
+      groupsDeferred: 11,
+      residualGroups: 11,
+      residualFires: 11,
+    });
+    expect(residualAlarms()).toHaveLength(1);
+    const { extra } = residualAlarms()[0]![1];
+    expect(extra).toMatchObject({ residualGroups: 11, residualFires: 11 });
+    // Which groups finish first is not fixed, so the sample's shape is pinned.
+    expect(extra.sample).toHaveLength(10);
+    for (const entry of extra.sample as string[]) {
+      expect(entry).toMatch(/^T\d\d \(deferred, 1\)$/);
+    }
+  });
+
   it('puts the deadline 60 s before the 300 s the crons are allowed', () => {
     expect(FLOW_REPAIR_CRON_MAX_DURATION_MS - FLOW_REPAIR_MARGIN_MS).toBe(
       240_000,
@@ -1261,6 +1390,28 @@ describe('repairNullFlow: failures', () => {
       level: 'warning',
       fingerprint: ['fire-flow-repair-failure', 'lottery', 'read', 'transient'],
       extra: { failures: 2 },
+    });
+  });
+
+  it('names a failure that is not an Error by its text in the transient warning', async () => {
+    // The real classifier calls only an Error transient, so it is made to
+    // answer for the string a misbehaving driver could reject with.
+    vi.mocked(isRetryableDbError).mockImplementationOnce(() => true);
+    const db = intercept((text, params) => {
+      if (text.includes('WITH unified') && params[0] === 'AAA') {
+        return Promise.reject('socket hang up');
+      }
+    });
+
+    const out = await run('lottery', { db });
+
+    expect(out.status).toBe('partial');
+    expect(mockCaptureException).not.toHaveBeenCalled();
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    expect(mockCaptureMessage.mock.calls[0]![1]).toMatchObject({
+      level: 'warning',
+      fingerprint: ['fire-flow-repair-failure', 'lottery', 'read', 'transient'],
+      extra: { error: 'socket hang up', failures: 1 },
     });
   });
 
@@ -1476,6 +1627,29 @@ describe('repairNullFlow: ticker-days whose series is empty', () => {
       emptySeriesFires: 2,
     });
     expect(emptySeriesWarnings()).toHaveLength(1);
+  });
+
+  it('lists at most 10 empty ticker-days in the warning, and counts them all', async () => {
+    // NOPE is the first empty ticker-day today; ten more make 11.
+    for (let i = 0; i < 10; i += 1) {
+      await seedFire({ id: 10 + i, ticker: `E0${i}` });
+    }
+
+    const out = await run('lottery', { slot: '23:40' });
+
+    expect(out.status).toBe('success');
+    expect(emptySeriesWarnings()).toHaveLength(1);
+    const { extra } = emptySeriesWarnings()[0]![1];
+    expect(extra).toMatchObject({
+      date: TODAY,
+      emptySeriesGroups: 11,
+      emptySeriesFires: 12,
+    });
+    expect(extra.sample).toHaveLength(10);
+    for (const entry of extra.sample as string[]) {
+      expect(entry).toMatch(/^[A-Z0-9]+ \(\d+\)$/);
+    }
+    expect(residualAlarms()).toHaveLength(0);
   });
 
   it('a silent boom ticker-day with no flow rows is reported the same way, under its own fingerprint', async () => {
