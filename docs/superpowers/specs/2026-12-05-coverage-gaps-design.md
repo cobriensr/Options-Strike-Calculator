@@ -285,9 +285,9 @@ The Folds table rows F1 and F2 above describe the first folds, which Task 6b par
 
 **Left open (minors the reviews deferred).**
 
-- Task 4: the row count blinks off during a same-date `periscope:submitted` refresh (it shares `loading`). "1 rows" reads wrong (pre-existing). A date switch can show "No rows for the date" and "0 rows" for one commit before the effect sets `loading`. A → B → A before B answers shows A's rows under "Loading…".
-- Task 6: the two header formatters round -0.5 differently (premium `−1`, volume `0`; pre-existing). `headerFigureColor` and `figureColor` are near-duplicates with different palettes. A bad date that goes valid and back reports twice, a dev StrictMode mount reports twice, and each mounted chart reports once; Sentry groups them. A NaN header Δ takes the green class; it can't occur, since JSON can't carry NaN.
-- Task 1: the second `if (rejMatch != null)` at `section-parsers.ts:198` is redundant with the check at L210. The spec's B2 text asks for `!= null` at both sites, so it stays and one equivalent mutant survives.
+- Task 4, fixed by the final review (`854034969`): the row count blinked off during a same-date `periscope:submitted` refresh (it shared `loading`). "1 rows" read wrong (pre-existing). A date switch showed "No rows for the date" and "0 rows" for one commit before the effect set `loading`. A → B → A before B answered showed A's rows under "Loading…".
+- Task 6, left by the final review: the two header formatters round -0.5 differently (premium `−1`, volume `0`; pre-existing). Each formatter's text and color agree, which is what the printed-figure rule asks, and the input can't reach the volume formatter: `cum_ncv` and `cum_npv` are sums of the INTEGER `net_call_vol` and `net_put_vol` columns. Making the two agree would change pinned output and fix no reachable case. `headerFigureColor` and `figureColor` are near-duplicates with different palettes, by design: the header green/red matches UW's top strip and the crosshair uses emerald/rose. Merging them would change shipped colors, which needs an owner call. A bad date that goes valid and back reports twice, a dev StrictMode mount reports twice, and each mounted chart reports once; Sentry groups them. A NaN header Δ takes the green class; it can't occur, since JSON can't carry NaN.
+- Task 1, fixed by the final review (`69283a4be`): the second `if (rejMatch != null)` in `section-parsers.ts` was redundant with the status check. `const statusDetail = rejMatch ?? '';` meets B2's intent (an empty reason counts as a rejection, since `??` tests null and undefined, not falsiness) and the status check keeps `rejMatch != null`. No mutant survives and no assertion changed.
 - Task 9: the `flowBadge` tooltip text in `macro-badges.ts` predates the diff and stays.
 - The whole-app spec's deferred-file note named `src/components/TickerNetFlowChart/netflow-time-grid.ts` (7 arms). The file is `src/components/charts/netflow-time-grid.ts`, and only the accepted L200 arm is left (see below). The note is corrected in the whole-app spec in the same commit as this section.
 
@@ -312,13 +312,16 @@ Line numbers are at `778aa5fad`, checked against the gate's `coverage/lcov.info`
 
 Task 7's review gave the two `alert-row-helpers.ts` operands as L42 and L165; Task 8's additions moved them to L48 and L213 (later source wins).
 
+The final-review fixes (`4b5fe96b4..69283a4be`) moved some of these lines again, checked against the final gate's `coverage/lcov.info`: `refresh-tracker-contracts.ts` L272 is now L280. `TickerNetFlowChart.tsx` rows 25 to 30 are now L379, L545 (the `?.` of row 26), L556, L616, L645 and L756, because `compactMagnitude` left the file. `alert-row-helpers.ts` L48 and L213 are now L52 and L246.
+
 **Executed, not pinned.** V8 counts these arms as covered and each has a test that asserts the defensive result, but a second guard gives the same answer, so a mutant that removes the guard survives. Under the 11:02 rule they stay.
 
 - `src/components/SilentBoom/index.tsx:725`, `silentBoomFeed.data?.hasMore ?? false`. The `?? true` mutant survives too. With no data there are no alerts, and `hasMore` is read only where alerts exist (the pager and the all-filtered note).
 - `src/components/SilentBoom/index.tsx:749`, `tickerCounts.data?.tickers ?? []`. `useNeverVanishFeed` repeats `serverTickerCounts ?? []`.
 - `src/components/SilentBoom/index.tsx:1024`, `Number.isFinite(triggerMs) ? triggerMs : 0`. `useTickerGrouping` sinks a non-finite time itself. The test pins the result (the unparseable row sorts last).
 - `src/components/SilentBoom/index.tsx:1027`, `a.clusterStrikeCount ?? 0`. `useTickerGrouping` repeats `s.clusterStrikeCount ?? 0`.
-- `src/components/PositionMonitor/statement-parser/section-parsers.ts:198`, the redundant `if (rejMatch != null)` (Task 1; see "Left open").
+
+The `section-parsers.ts` `if (rejMatch != null)` that was listed here is gone: the final review folded it into `const statusDetail = rejMatch ?? '';` (`69283a4be`).
 
 Dropped from the Task 9 list: the old L952 `delta === 0` early return (folded under the owner's 14:56 decision), and the counter-flow helper's `if (delta == null) return false` mutant (H4). The helper no longer has that line: `isCounterFlowAtFire` is `computeFlowMatch(...) === 'mismatch'` (`macro-badges.ts:88-94`).
 
@@ -366,8 +369,21 @@ Wave 2 baseline (the Task 9b gate's lcov at `d08af7418`; Task 10's gate re-measu
 - **Test placement for slow files.** Add no test to `LotteryFinderSection.test.tsx`, `SilentBoomSection.test.tsx`, `FuturesCalculator.test.tsx` or `ChartAnalysis.test.tsx`. New gaps go in a new `*.controls.test.tsx` or `*Gaps.test.tsx`. Moving a slow file's fixtures into `src/__tests__/helpers/` is allowed, because it only deletes lines.
 - **Reword-only amends of unpushed commits.** The controller may amend an unpushed commit's message when nothing is staged and content is unchanged (`bceaf6812` to `2421a6fcb`, `42d5f1abb` to `478e37150`, to fix wrong reasons in the message). Implementers may not amend. A pushed commit keeps its message: the Task 6 revert subject and Task 7's "60 cases" stay.
 - **Small findings ride, they don't buy a gate.** Fix every minor now, but a comment or test-only fix goes in as a separate commit on the next task's gate (6b Low-A rode with Task 7, Task 8's two nits with Task 9, 9b's two with Task 10). A review round closes when its additions are in; later observations go to the ledger.
-- **Survivors that are type-forced or repeat a guard held elsewhere are listed, not removed.** A fetch-side partial failure (an empty UW payload, a failed spot fetch) reports `success` with a Sentry capture; R4 covers failed writes, so only the cron's database writes were made to report failure.
+- **Survivors that are type-forced or repeat a guard held elsewhere are listed, not removed.** A missing contract or a missing spot (an empty or partial UW payload) now reports `partial` with one warning capture per run, and a rejected ticker fetch reports `partial` with its own capture (`4b5fe96b4`, after the final review); R4's failed writes still report `error`.
 - **Check claims against the source.** The spec's B1-B premise was wrong, and the Push API text settled it. Task 9's first commit message credited a zod schema the client doesn't have. The Task 8 brief dropped B4-R: before composing a brief, grep the spec's bug and fold tables for every row that names the task, not just the task's own section. The spec itself was the plan for wave 1 (no separate writing-plans doc), so those tables are the per-task requirements.
+
+### Final review (2026-12-06)
+
+Verdict `continue`: the whole-branch review of `11baeb7af..f0fdc7d42` found nothing that needed a rewrite. Its I1 and M1 to M5 were fixed in one wave (`4b5fe96b4..69283a4be`, on `f0fdc7d42`), one commit per item, each test first.
+
+- **I1** (`4b5fe96b4`): `refresh-tracker-contracts` no longer hides a contract or a spot that UW left out. One `Sentry.captureMessage` warning per run (fixed fingerprint, each list cut to 100 with its full count). The run returns `partial` with `missing_contracts`, `spot_missing` and `failed_batches` in its metadata; a run where everything arrives stays `success` with all three at 0.
+- **M1** (`0642ed229`): `compactMagnitude` and `ROUNDED_TO_ZERO` moved from `TickerNetFlowChart.tsx` into `src/utils/compact-figure.ts`, which has its own table test. `flowMatchBadge` takes its unit and sign from the rounded delta: $30K and $400 print in their own unit, and 30 cents prints `+$0`, not `-$0.0M`.
+- **M2** (`837bff73f`, `1b49e0c71`): the %OTM figure, its color and its "in/out of the money" hover read one printed value (`formatOtmPct`, `isPrintedOtm`, `otmFooterTooltip`; `otmPanelTooltip` moved into `alert-row-helpers.ts`). A strike -0.03% in the money now prints a neutral "0.0%" and reads "out of the money" in the Lottery and Silent Boom rows. Before, it printed "-0.0%" in amber with a "0.0% in the money" hover. (Both commit messages say the old figure printed "0.0%"; it printed "-0.0%".)
+- **M3** (`4d0a24a3e`): zod schemas for both 2xx bodies of `PeriscopeChatHistory`. A bad body shows the shared `INVALID_SHAPE_ERROR`, keeps what was on screen and reports through `captureUnlessAuth`. Added beyond the review: a good dates body clears the error an earlier dates fetch left.
+- **M4** (`854034969`): the date change handler drops the old rows and error in the same event, and `rowsLoaded` replaces `loading` in the count and empty-state guards. "1 row" reads right. One test beyond the review's four: a `Profiler` test pins the handler's `setError(null)`, since a mutant without it survived the other tests.
+- **M5** (`69283a4be`): `const statusDetail = rejMatch ?? '';`. This overturns the Task 1 minor-2 ruling; no assertion changed.
+- **Routed, not fixed here:** `tideBadge` and `flowBadge` in `macro-badges.ts` print `diff.toFixed(0)`, so a `diff` between -0.5 and 0 shows "-0" with ⬇ and the red class. It is a W6-1 site, listed under repo-wide call 6 of the whole-app spec.
+- **Left as they were**, with the review's reasons under "Left open": the Task 6 -0.5 rounding split and the two palettes, and the Task 9 `flowBadge` tooltip text.
 
 ### Appendix: tasks, commits and CI
 
