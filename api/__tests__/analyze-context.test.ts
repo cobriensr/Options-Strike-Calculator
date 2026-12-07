@@ -59,6 +59,16 @@ describe('numOrUndef', () => {
 // ── formatMarketInternalsForClaude ───────────────────────────
 
 describe('formatMarketInternalsForClaude', () => {
+  // A flat one-minute bar whose open, high, low and close are all `close`.
+  const bar = (symbol: '$TICK' | '$ADD' | '$VOLD', close: number) => ({
+    ts: '2026-04-15T15:30:00Z',
+    symbol,
+    open: close,
+    high: close,
+    low: close,
+    close,
+  });
+
   it('returns null for empty bars', () => {
     expect(formatMarketInternalsForClaude([])).toBeNull();
   });
@@ -184,15 +194,6 @@ describe('formatMarketInternalsForClaude', () => {
   });
 
   it('prints a non-positive latest reading with no plus sign', () => {
-    const bar = (symbol: '$TICK' | '$ADD' | '$VOLD', close: number) => ({
-      ts: '2026-04-15T15:30:00Z',
-      symbol,
-      open: close,
-      high: close,
-      low: close,
-      close,
-    });
-
     const result = formatMarketInternalsForClaude([
       bar('$TICK', -250),
       bar('$ADD', -1200),
@@ -204,6 +205,50 @@ describe('formatMarketInternalsForClaude', () => {
     // Zero pins the `> 0` boundary: it is not a positive reading.
     expect(result).toContain('- $VOLD: 0');
     expect(result).not.toContain('$VOLD: +');
+  });
+
+  // Repo-wide call 6: the sign follows the rounded figure, so a close that
+  // rounds to zero prints "0", never "+0" or "-0". $TICK prints a plain
+  // integer; $ADD and $VOLD group their thousands.
+  it.each([
+    [0.4, '0', '0'],
+    [-0.4, '0', '0'],
+    [-0.5, '0', '0'],
+    [0.5, '+1', '+1'],
+    [-1.5, '-1', '-1'],
+    [1234.6, '+1235', '+1,235'],
+    [-1234.6, '-1235', '-1,235'],
+  ])(
+    'prints a close of %s as $TICK %s and as $ADD and $VOLD %s',
+    (close, tickPrint, groupedPrint) => {
+      const result = formatMarketInternalsForClaude([
+        bar('$TICK', close),
+        bar('$ADD', close),
+        bar('$VOLD', close),
+      ]);
+
+      expect(result).toContain(`- $TICK: ${tickPrint}\n`);
+      expect(result).toContain(`- $ADD: ${groupedPrint}\n`);
+      expect(result).toContain(`- $VOLD: ${groupedPrint}`);
+      expect(result).not.toMatch(/: [+-]0(\n|$)/);
+    },
+  );
+
+  it('prints no Current readings block when no bar is for a symbol it reads', () => {
+    // A symbol outside the four the type lists, as a bad row could carry.
+    const result = formatMarketInternalsForClaude([
+      {
+        ts: '2026-04-15T15:30:00Z',
+        symbol: '$PREM' as never,
+        open: 1,
+        high: 2,
+        low: 0,
+        close: 1,
+      },
+    ]);
+
+    expect(result).toContain('Regime:');
+    expect(result).not.toContain('Current readings');
   });
 });
 
@@ -1723,6 +1768,72 @@ describe('formatPriorDayFlowForClaude', () => {
     expect(result).toContain('Confirmation:');
     expect(result).toContain('SPX Flow: +140M bull');
   });
+
+  // Repo-wide call 6 for `formatNetFlow`: the figure is rounded to whole
+  // millions first, then the unit, the sign and the direction word follow the
+  // rounded figure. A net that rounds to 0M, an exact zero or under 0.5M in
+  // size, reads "0M flat" (no sign, no direction), and 999.5M is "1.0B".
+  it.each([
+    [0, '0M flat'],
+    [400_000, '0M flat'],
+    [-400_000, '0M flat'],
+    [499_999, '0M flat'],
+    [-499_999, '0M flat'],
+    [500_000, '+1M bull'],
+    [-500_000, '-1M bear'],
+    [999_499_999, '+999M bull'],
+    [-999_499_999, '-999M bear'],
+    [999_500_000, '+1.0B bull'],
+    [-999_990_000, '-1.0B bear'],
+    [1_040_000_000, '+1.0B bull'],
+    // Rounded once, from the raw figure: 1,050M would read "1.1B".
+    [1_049_600_000, '+1.0B bull'],
+    [-2_100_000_000, '-2.1B bear'],
+  ])('prints a secondary flow net of %s as %s', async (net, printed) => {
+    const tideRows = [
+      row('market_tide', -300000000, -1000000000, '2026-04-09', 14),
+      row('market_tide', -300000000, -1200000000, '2026-04-09', 17),
+      row('market_tide', -300000000, -1000000000, '2026-04-09', 20),
+    ];
+    const secRows = [
+      {
+        source: 'spx_flow',
+        ncp: net,
+        npp: 0,
+        created_at: new Date(),
+      },
+    ];
+    const sql = makeSql([[{ date: '2026-04-09' }], tideRows, secRows]);
+    const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+
+    expect(result).toContain(`Confirmation: SPX Flow: ${printed}`);
+    expect(result).not.toMatch(/[+-]1000M/);
+    expect(result).not.toMatch(/[+-]0M/);
+  });
+
+  // The same rule at the arc level. Only the label is pinned: the "Session Type"
+  // line below it still reads the raw sign of the close (a known gap that goes
+  // to the owner), so its wording is not asserted here.
+  it.each([200_000, -200_000])(
+    'prints a Market Tide close net of %s as 0M flat in the arc line',
+    async (net) => {
+      const closeNcp = -300_000_000;
+      const tideRows = [
+        row('market_tide', -400_000_000, -1_500_000_000, '2026-04-09', 14),
+        row('market_tide', -300_000_000, -2_000_000_000, '2026-04-09', 17),
+        row('market_tide', closeNcp, closeNcp - net, '2026-04-09', 20),
+      ];
+      const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
+      const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+
+      const arcLine = result
+        ?.split('\n')
+        .find((line) => line.startsWith('Market Tide Arc:'));
+      expect(arcLine).toBe(
+        'Market Tide Arc: Open +1.1B bull → Midday +1.7B bull → Close 0M flat',
+      );
+    },
+  );
 
   it('handles no market_tide rows for a prior date gracefully', async () => {
     const sql = makeSql([

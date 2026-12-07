@@ -182,22 +182,28 @@ export function formatMarketInternalsForClaude(
     bySymbol.set(bar.symbol, bar);
   }
 
+  // Round first, then take the '+' from the rounded figure (repo-wide call 6):
+  // a close that rounds to zero prints "0", never "+0" or "-0".
+  const whole = (close: number): { sign: string; value: number } => {
+    const value = Math.round(close) + 0; // + 0 turns -0 into 0
+    return { sign: value > 0 ? '+' : '', value };
+  };
   const latestLines: string[] = [];
   const tick = bySymbol.get('$TICK');
-  if (tick)
-    latestLines.push(
-      `$TICK: ${tick.close > 0 ? '+' : ''}${Math.round(tick.close)}`,
-    );
+  if (tick) {
+    const { sign, value } = whole(tick.close);
+    latestLines.push(`$TICK: ${sign}${value}`);
+  }
   const add = bySymbol.get('$ADD');
-  if (add)
-    latestLines.push(
-      `$ADD: ${add.close > 0 ? '+' : ''}${Math.round(add.close).toLocaleString()}`,
-    );
+  if (add) {
+    const { sign, value } = whole(add.close);
+    latestLines.push(`$ADD: ${sign}${value.toLocaleString()}`);
+  }
   const vold = bySymbol.get('$VOLD');
-  if (vold)
-    latestLines.push(
-      `$VOLD: ${vold.close > 0 ? '+' : ''}${Math.round(vold.close).toLocaleString()}`,
-    );
+  if (vold) {
+    const { sign, value } = whole(vold.close);
+    latestLines.push(`$VOLD: ${sign}${value.toLocaleString()}`);
+  }
   const trin = bySymbol.get('$TRIN');
   if (trin) latestLines.push(`$TRIN: ${trin.close.toFixed(2)}`);
 
@@ -232,14 +238,19 @@ export function formatMarketInternalsForClaude(
 // UW defines `ncp` and `npp` both as ask-side minus bid-side premium, so call
 // buying with put selling (ncp > npp) is the bullish tape. The 14 DTE chain
 // block (`fetchDirectionalChainContext`) reads it the same way.
+//
+// Round first, then take the unit, the sign and the direction word from the
+// rounded figure (repo-wide call 6): 999.5M prints in billions, not "+1000M".
+// A net that rounds to zero, an exact zero or under 0.5M in size, has no side,
+// so it prints "0M flat": no sign and no bull or bear word.
 function formatNetFlow(ncp: number, npp: number): string {
   const net = ncp - npp;
-  const dir = net > 0 ? 'bull' : 'bear';
   const absNet = Math.abs(net);
+  const millions = Math.round(absNet / 1e6);
+  if (millions === 0) return '0M flat';
+  const dir = net > 0 ? 'bull' : 'bear';
   const label =
-    absNet >= 1e9
-      ? `${(absNet / 1e9).toFixed(1)}B`
-      : `${Math.round(absNet / 1e6)}M`;
+    millions >= 1000 ? `${(absNet / 1e9).toFixed(1)}B` : `${millions}M`;
   return `${net < 0 ? '-' : '+'}${label} ${dir}`;
 }
 

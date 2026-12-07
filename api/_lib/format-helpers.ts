@@ -18,7 +18,7 @@
  *                         (5.0K / 12.5M / 1.2B). Always non-negative — caller
  *                         passes Math.abs() or already-positive sums.
  *   - formatDollarAbbrev — uw-deltas.ts: signed dollar abbrev
- *                         ("-$1.5M" / "$2.0B" — note the higher-precision
+ *                         ("-$1.5M" / "$2.00B" — note the higher-precision
  *                         B-suffix and no '+').
  *   - formatSignedDollar — db-flow.ts, db-claude-tools.ts: flow premium,
  *                         always signed ("+$1.0M" / "-$500K" / "+$0").
