@@ -301,7 +301,10 @@ export async function indexExistingObject(
     throw new Error('object_without_metadata');
   }
   const fetchedRaw = head.metadata['fetched-at'];
-  const fetchedMs = fetchedRaw == null ? Number.NaN : Date.parse(fetchedRaw);
+  const fetchedAt =
+    fetchedRaw != null && !Number.isNaN(Date.parse(fetchedRaw))
+      ? fetchedRaw
+      : null;
   await insertIndexRow({
     ticker,
     date,
@@ -309,7 +312,7 @@ export async function indexExistingObject(
     sha256,
     entryCount,
     source,
-    fetchedAt: Number.isNaN(fetchedMs) ? null : (fetchedRaw ?? null),
+    fetchedAt,
   });
   return 'indexed';
 }

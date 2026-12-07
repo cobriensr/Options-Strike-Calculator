@@ -331,6 +331,16 @@ describe('requestEodReport', () => {
     });
   });
 
+  it('flags a response with no content type as not a zip', async () => {
+    const res = zipResponse();
+    res.headers.delete('Content-Type');
+    fetchMock.mockResolvedValueOnce(res);
+    expect(await requestEodReport('k', 'SPX', signal)).toEqual({
+      kind: 'bad_response',
+      reason: 'bad_content_type',
+    });
+  });
+
   it('flags a non-zip content type', async () => {
     fetchMock.mockResolvedValueOnce(zipResponse({ type: 'text/html' }));
     expect(await requestEodReport('k', 'SPX', signal)).toEqual({
@@ -413,6 +423,32 @@ describe('requestEodReport', () => {
     if (res.kind !== 'ok') throw new Error('expected ok');
     await expect(res.readBody()).rejects.toThrow(
       'truncated: got 5 of 10 bytes',
+    );
+  });
+
+  it('rejects a response with no body stream as truncated at 0 bytes', async () => {
+    fetchMock.mockResolvedValueOnce(zipResponse({ length: '10', body: null }));
+    const res = await requestEodReport('k', 'SPX', signal);
+    if (res.kind !== 'ok') throw new Error('expected ok');
+    await expect(res.readBody()).rejects.toThrow(
+      'truncated: got 0 of 10 bytes',
+    );
+  });
+
+  it('reports the truncation, not the cancel failure, when aborting an oversized body', async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array(10));
+      },
+      cancel() {
+        return Promise.reject(new Error('cancel failed'));
+      },
+    });
+    fetchMock.mockResolvedValueOnce(zipResponse({ length: '3', body: stream }));
+    const res = await requestEodReport('k', 'SPX', signal);
+    if (res.kind !== 'ok') throw new Error('expected ok');
+    await expect(res.readBody()).rejects.toThrow(
+      /^truncated: got 10 of 3 bytes/,
     );
   });
 
@@ -598,6 +634,16 @@ describe('indexExistingObject', () => {
       metadata: { ...meta, 'fetched-at': 'garbage' },
     });
     await indexExistingObject('SPX', '2026-10-28');
+    expect(mockSql.mock.calls[0]?.slice(1).at(-1)).toBeNull();
+  });
+
+  it('falls back to the DB default when the object has no fetched-at', async () => {
+    mockHead.mockResolvedValueOnce({
+      contentLength: 99,
+      etag: 'x',
+      metadata: { ...meta, 'fetched-at': undefined },
+    });
+    expect(await indexExistingObject('SPX', '2026-10-28')).toBe('indexed');
     expect(mockSql.mock.calls[0]?.slice(1).at(-1)).toBeNull();
   });
 
