@@ -155,6 +155,10 @@ describe('fractionalDte', () => {
   it('returns null for an invalid date', () => {
     expect(fractionalDte(new Date('nope'), 0)).toBeNull();
   });
+
+  it('returns null, not a bogus number, for the largest Date (a six-digit year has no wall-clock close)', () => {
+    expect(fractionalDte(new Date(8.64e15), 1)).toBeNull();
+  });
 });
 
 describe('isSessionOver', () => {
@@ -178,6 +182,10 @@ describe('isSessionOver', () => {
   it('is false on a market holiday and for an invalid date', () => {
     expect(isSessionOver(new Date('2026-12-25T22:00:00Z'))).toBe(false);
     expect(isSessionOver(new Date('nope'))).toBe(false);
+  });
+
+  it('is false for the largest Date, whose six-digit year has no wall-clock close', () => {
+    expect(isSessionOver(new Date(8.64e15))).toBe(false);
   });
 });
 

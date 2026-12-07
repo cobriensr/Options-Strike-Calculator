@@ -12,18 +12,21 @@ import {
   buildCaptureSchema,
   sweepStaleTempFiles,
 } from '../_lib/gexbot-parquet.js';
+import { Sentry } from '../_lib/sentry.js';
 
-const { mockLoggerWarn, mockReaddir } = vi.hoisted(() => ({
+const { mockLoggerWarn, mockReaddir, mockUnlink } = vi.hoisted(() => ({
   mockLoggerWarn: vi.fn(),
   mockReaddir: vi.fn(),
+  mockUnlink: vi.fn(),
 }));
 
-// Real fs, with readdir routed through a mock so one test can make listing
-// tmpdir fail.
+// Real fs, with readdir and unlink routed through mocks so one test can make
+// listing tmpdir fail and another can make the temp-file cleanup fail.
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   mockReaddir.mockImplementation(actual.readdir);
-  return { ...actual, readdir: mockReaddir };
+  mockUnlink.mockImplementation(actual.unlink);
+  return { ...actual, readdir: mockReaddir, unlink: mockUnlink };
 });
 
 // Sentry mock — the cleanup-unlink catch path captures here. We don't
@@ -213,12 +216,48 @@ describe('writeRowsToParquet', () => {
     await expect(access(join(tmpdir(), fileName))).rejects.toThrow(/ENOENT/);
   });
 
-  // Cleanup-branch (the .catch on the post-write `unlink`) intentionally
-  // not tested in unit form — ESM module-namespace properties aren't
-  // configurable, so spying on `fs/promises.unlink` throws
-  // "Cannot redefine property". The branch is one Sentry log line; any
-  // real cleanup failure on the Vercel runtime FS would surface via the
-  // Sentry dashboard regardless.
+  it('still returns the written file when the temp-file cleanup fails, and reports the failure to Sentry at info level', async () => {
+    const schema = buildCaptureSchema() as InstanceType<
+      typeof parquet.ParquetSchema
+    >;
+    const fileName = `gexbot_cleanup_${randomUUID()}.parquet`;
+    const failure = Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+    vi.mocked(Sentry.captureException).mockClear();
+    // The file really goes away, then the promise still rejects.
+    mockUnlink.mockImplementationOnce(async (path: string) => {
+      const actual =
+        await vi.importActual<typeof import('node:fs/promises')>(
+          'node:fs/promises',
+        );
+      await actual.unlink(path);
+      throw failure;
+    });
+
+    const result = await writeRowsToParquet(
+      schema,
+      yieldRows([
+        {
+          id: 1n,
+          captured_at: new Date('2026-05-15T18:00:00Z'),
+          ticker: 'SPX',
+          endpoint: 'snapshot',
+          category: 'zero',
+          source_timestamp: 1_715_796_000n,
+          raw_response: '{}',
+        },
+      ]),
+      fileName,
+    );
+
+    expect(result.rowCount).toBe(1);
+    expect(result.buffer.length).toBeGreaterThan(0);
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(failure, {
+      level: 'info',
+      tags: { context: 'gexbot_parquet_cleanup' },
+      extra: { tmpPath: join(tmpdir(), fileName) },
+    });
+  });
 });
 
 describe('sweepStaleTempFiles', () => {

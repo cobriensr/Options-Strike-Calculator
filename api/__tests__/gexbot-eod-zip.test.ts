@@ -134,6 +134,31 @@ describe('validateEodZip', () => {
     expect(reasonOf(() => validateEodZip(zip, 'VALE', DATE))).toBe('not_zip');
   });
 
+  it('names the entry whose central-directory signature is bad', () => {
+    const zip = buildStoredZip(entries('VALE', 3));
+    const view = viewOf(zip);
+    const cdStart = view.getUint32(zip.length - 22 + 16, true);
+    const firstEntryLen =
+      46 +
+      view.getUint16(cdStart + 28, true) +
+      view.getUint16(cdStart + 30, true) +
+      view.getUint16(cdStart + 32, true);
+    // Zero the second entry's PK\x01\x02 signature.
+    view.setUint32(cdStart + firstEntryLen, 0, true);
+
+    let thrown: unknown;
+    try {
+      validateEodZip(zip, 'VALE', DATE);
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(EodZipError);
+    expect((thrown as EodZipError).reason).toBe('not_zip');
+    expect((thrown as EodZipError).message).toContain(
+      'bad central directory entry 1',
+    );
+  });
+
   it('rejects a local-header offset past the end as not_zip', () => {
     const zip = buildStoredZip(entries('VALE', 1));
     const cdStart = viewOf(zip).getUint32(zip.length - 22 + 16, true);

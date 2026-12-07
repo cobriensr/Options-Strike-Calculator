@@ -365,6 +365,56 @@ describe('gexbot-queries', () => {
       expect(row!.windows.current).toBeNull();
       expect(row!.windows.one).toBeNull();
     });
+
+    it.each([[null], ['not json'], [42]])(
+      'keeps the row, with every window null, when raw_response is %j',
+      async (rawResponse) => {
+        mockSql.mockResolvedValueOnce([
+          {
+            ticker: 'SPX',
+            endpoint: 'classic',
+            category: 'gex_zero/maxchange',
+            captured_at: '2026-05-19T14:00:00Z',
+            raw_response: rawResponse,
+          },
+        ]);
+        const rows = await getMaxchangeWinners();
+        expect(rows).toHaveLength(1);
+        expect(rows[0]!.ticker).toBe('SPX');
+        expect(Object.values(rows[0]!.windows)).toEqual([
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+        ]);
+      },
+    );
+
+    it('nulls only the windows whose tuple is not numeric, leaving the siblings', async () => {
+      mockSql.mockResolvedValueOnce([
+        {
+          ticker: 'SPX',
+          endpoint: 'classic',
+          category: 'gex_zero/maxchange',
+          captured_at: '2026-05-19T14:00:00Z',
+          raw_response: {
+            current: ['abc', 5],
+            one: [5955, null],
+            five: [5955, 'x'],
+            ten: [null, null],
+            fifteen: [5950, 4.1],
+          },
+        },
+      ]);
+      const [row] = await getMaxchangeWinners();
+      expect(row!.windows.current).toBeNull();
+      expect(row!.windows.one).toBeNull();
+      expect(row!.windows.five).toBeNull();
+      expect(row!.windows.ten).toBeNull();
+      expect(row!.windows.fifteen).toEqual([5950, 4.1]);
+    });
   });
 
   // ── siblingVerdict ───────────────────────────────────────

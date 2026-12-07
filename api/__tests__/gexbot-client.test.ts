@@ -198,6 +198,27 @@ describe('gexbot-client', () => {
       );
     });
 
+    it('names a body that cannot be read in the typed error of a non-2xx', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => ({
+          ok: false,
+          status: 502,
+          text: async () => {
+            throw new Error('body stream failed');
+          },
+        })),
+      );
+      const err = await fetchOrderflow('s', 'SPX').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(GexbotHttpError);
+      const http = err as GexbotHttpError;
+      expect(http.status).toBe(502);
+      expect(http.path).toBe('/SPX/orderflow/orderflow');
+      expect(http.message).toBe(
+        'GEXBot 502 /SPX/orderflow/orderflow: [parse error: body stream failed]',
+      );
+    });
+
     it('throws when response body is not an object', async () => {
       vi.stubGlobal(
         'fetch',
