@@ -155,7 +155,7 @@ Rows marked † change text the analyze prompt reads (3, 4, 5) or how lessons ar
 
 ## Tasks
 
-A task is a run of consecutive sections in one or two group reports, sized at about 40–90 units. Each names the report sections that are its per-row requirements, the bugs and owner calls it carries, and anything beyond tests and folds. Every task's acceptance is the same: its files at 100% (or on the accepted list), the gate green, and its report listing rewritten rows and accepted arms.
+A task is a run of consecutive sections in one or two group reports, sized at about 40–90 units. Each names the report sections that are its per-row requirements, the bugs and owner calls it carries, and anything beyond tests and folds. Every task's acceptance is the same: its files at 100% (or on the accepted list), the gate green, and its report listing rewritten rows and accepted arms. The "Pre-flight rulings" section after the task list amends these lines; where the two differ, the rulings win.
 
 ### Wave 2: `api/_lib`
 
@@ -214,6 +214,26 @@ A task is a run of consecutive sections in one or two group reports, sized at ab
 
 - **W6-1** Re-measure the whole app on the current tree. Close the three deferred wave-1 files and every gap the waves didn't reach (including code added since the snapshot), classed the same way. If the remaining set is larger than one task, split it by folder and say so in the ledger.
 - **W6-2** Final floors, the "As built" section of this spec with every accepted arm, and the whole-branch review.
+
+## Pre-flight rulings (controller, 2026-12-06)
+
+A read-only scan of every task against every other, before W2-1, found these. The scan is `.superpowers/sdd/2026-12-06-coverage-gaps-whole-app-design/preflight.md` in the worktree (gitignored).
+
+- **PF-1, owner call 24's dead set is larger (W2-8, W2-9).** `api/_lib/periscope-prompts.ts` has no importer but its own test (`periscope-db.ts` L81 only names `parseStructuredFields` in a comment), and its import is the only one `api/_lib/periscope-flow-context.ts` has (checked 2026-12-06). So both modules are dead. W2-8, whose range holds `periscope-flow-context` (group-02 §44), deletes both with their tests (`periscope-prompts.test.ts`, `periscope-flow-context.test.ts`) as its first commit, after re-checking with a whole-tree grep that includes `scripts/`, `ml/`, `sidecar/` and `nightly/`. It also fixes the comments that name them (`periscope-db.ts` L81, `json-fence.ts` L4, `json-fence.test.ts` L7) and skips covering group-02 §44. W2-9 drops group-03 §3. Owner call 24's "keeping `parseStructuredFields`" rested on that comment and no longer applies. `json-fence.ts` stays: `periscope-extract.ts` uses it.
+- **PF-2, analyze-context changes without a dagger.** G03-S5 (W2-11: a P&L of exactly 0 now shows "Day P&L (SPX)"), G08-S5 (W5-9: an IC-, butterfly- or hedge-only statement now sends a summary instead of `null`) and owner call 12 (W5-10: the wired marks make `position-helpers.ts` print "N% max") change data the analyze context carries. They fix wrong data rather than prompt wording, and the owner approved each with this spec (call 12 by name), so they go ahead. Each task names the context change in its report.
+- **PF-3, which side moves for the tide/flow chips (repo-wide call 6, W6-1).** The hide counter-flow filter stays on the raw sign: changing it would change which rows the user sees hidden. `tideBadge` and `flowBadge` keep their raw-sign arrow and class, and their tooltips print the figure with enough precision to carry that sign, so "-0" never shows and chip and filter stay in step. Wave 1's pinned flat and one-sided rows stay as they are. The %OTM row-vs-filter split that wave 1's final review found (rows read the printed figure, the moneyness filters the raw sign) is W6-1's to settle under the same rule: the filter does not move.
+- **PF-4, owner call 17 (W5-11).** Run the read-only Neon check first. If prior-day minutes appear, filter them in `getTimestampsForDay` (`api/_lib/db-gex-strike-expiry.ts`, a W2-3 file) as its own W5-11 commit, keeping that file at 100%.
+- **PF-5, repo-wide call 3 covers every `'24'` midnight mapping, not three.** Six more sit in W2-6, W3-6, W3-7, W4-7, W5-6 and W5-11. Their reports recommend `% 24` or `hourCycle` folds; fold none. Cover each with the `Intl.DateTimeFormat.prototype.formatToParts` stub, including the server-only ones.
+- **PF-6, one `csvField` (G04-S2; W3-2, W3-4, W3-10).** The same function sits in `api/lottery-export.ts`, `api/silent-boom-export.ts` and `api/gamma-setups/export.ts`. W3-2 creates `api/_lib/csv-field.ts` with its own table test (the `JSON.stringify` branch for objects included) and moves `lottery-export` onto it. W3-4 moves `silent-boom-export`. W3-10 moves `gamma-setups/export`.
+- **PF-7, G08-S3 and G08-S4 (W5-8).** Wave 1's B5 left no shared NaN check to reuse, and the two sites differ in fallback and folder. Add the one-line `Number.isNaN(d.getTime())` check at each site, each with its own test. Where this spec says "reuse wave 1 B5's NaN check", read it this way.
+- **PF-8, placement and naming.**
+  - The `auth-helpers` rows (group-01 §11) are W2-1's, so W2-1 puts them in `auth-helpers-rate-limit.test.ts`, not the slow `api-helpers.test.ts`. W3-1's optional-`done` tests go in the same file and the existing `guest-auth` tests.
+  - W5-6 extends the existing `src/__tests__/LotteryFinderSectionGaps.test.tsx` (wave 1 created it, 9 tests).
+  - W5-8 has no code dependency on `fmtRelative`. W5-6 depends on `LotteryFinderSectionGaps.test.tsx` and its helper, and W5-10 on `fieldAt`.
+  - W6-1 has two deferred wave-1 files, the two Silent Boom hooks, not three (see "Where the numbers come from").
+  - W6-2 re-records all six folder keys from a whole-suite lcov after W6-1.
+  - The three `fmtTime` copies in `PositionMonitor` may share one helper inside that folder (W5-9).
+- **PF-9, briefs.** Every report row whose recommended fold uses `!`, `as` or a non-null assertion, and group-03 §39's `?? '-1'` fold, is overruled by "Fallbacks stay". Test names that pin owner-chosen wrong output (owner calls 4, 9, 11) say "known gap, owner decision 2026-12-06". An export made only for a test cites its authorization in a comment (`parseAnalysis`; `median`, owner call 25). A new test file that copies a slow file's fixtures keeps the copy small, and moves shared fixtures into `src/__tests__/helpers/` where two files need them.
 
 ## Order and dependencies
 
