@@ -1811,9 +1811,9 @@ describe('formatPriorDayFlowForClaude', () => {
     expect(result).not.toMatch(/[+-]0M/);
   });
 
-  // The same rule at the arc level. Only the label is pinned: the "Session Type"
-  // line below it still reads the raw sign of the close (a known gap that goes
-  // to the owner), so its wording is not asserted here.
+  // The same rule at the arc level. The "Session Type" line below it reads the
+  // printed close too (repo-wide call 6, owner 2026-12-07), so a close that
+  // prints flat is a SUSTAINED "flat close" whichever way the raw net points.
   it.each([200_000, -200_000])(
     'prints a Market Tide close net of %s as 0M flat in the arc line',
     async (net) => {
@@ -1832,6 +1832,7 @@ describe('formatPriorDayFlowForClaude', () => {
       expect(arcLine).toBe(
         'Market Tide Arc: Open +1.1B bull → Midday +1.7B bull → Close 0M flat',
       );
+      expect(result).toContain('Session Type: SUSTAINED — flat close');
     },
   );
 
@@ -2111,6 +2112,417 @@ describe('formatPriorDayFlowForClaude', () => {
       const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
       expect(result).toContain('### 2026-04-09\n');
     });
+  });
+
+  // Repo-wide call 6, labels (owner, 2026-12-07): the session type, the close
+  // wording, the trend sentences and the source alignment read the net the arc
+  // prints, not the raw sign or size. A net under 0.5M prints "0M flat" and has
+  // no side; sizes compare as printed (whole millions below 1000M, tenths of a
+  // billion above). Every net below is the call premium alone (npp is 0), in
+  // millions.
+  describe('labels follow the printed net', () => {
+    const tide = (
+      date: string,
+      [openM, middayM, closeM]: [number, number, number],
+    ) => [
+      row('market_tide', openM * 1e6, 0, date, 14),
+      row('market_tide', middayM * 1e6, 0, date, 17),
+      row('market_tide', closeM * 1e6, 0, date, 20),
+    ];
+    const lineStarting = (result: string | null, prefix: string) =>
+      result?.split('\n').find((line) => line.startsWith(prefix));
+
+    const oneDay = async (nets: [number, number, number]) =>
+      formatPriorDayFlowForClaude(
+        makeSql([[{ date: '2026-04-09' }], tide('2026-04-09', nets), []]),
+        '2026-04-10',
+      );
+
+    // Two prior days, older first in the argument order. Call order: the date
+    // query, the tide rows for 04-09 then 04-08, the secondary rows for 04-09
+    // then 04-08.
+    const twoDays = async (
+      older: [number, number, number],
+      newer: [number, number, number],
+      newerSecondary: unknown[] = [],
+    ) =>
+      formatPriorDayFlowForClaude(
+        makeSql([
+          [{ date: '2026-04-09' }, { date: '2026-04-08' }],
+          tide('2026-04-09', newer),
+          tide('2026-04-08', older),
+          newerSecondary,
+          [],
+        ]),
+        '2026-04-10',
+      );
+
+    // REVERSAL needs an open and a close that both have a side, and different
+    // sides. A flat close stays SUSTAINED (no new session type: the prompt
+    // names four). The raw reading is in each name where it differs.
+    it.each([
+      {
+        name: 'an open and a close on opposite sides',
+        nets: [300, 300, -300] as [number, number, number],
+        session: 'Session Type: REVERSAL — bearish close',
+      },
+      {
+        name: 'a close under 0.5M after a bull open (raw: REVERSAL)',
+        nets: [300, 300, -0.4] as [number, number, number],
+        session: 'Session Type: SUSTAINED — flat close',
+      },
+      {
+        name: 'a close under 0.5M beside a midday spike (raw: FADE)',
+        nets: [300, 500, 0.4] as [number, number, number],
+        session: 'Session Type: SUSTAINED — flat close',
+      },
+      {
+        name: 'an exact-zero close after a bull open (raw: REVERSAL)',
+        nets: [300, 300, 0] as [number, number, number],
+        session: 'Session Type: SUSTAINED — flat close',
+      },
+      {
+        name: 'an open under 0.5M before a bear close (raw: REVERSAL)',
+        nets: [0.4, -300, -300] as [number, number, number],
+        session: 'Session Type: SUSTAINED — bearish close',
+      },
+      {
+        name: 'an open under 0.5M before a bull close (raw: REVERSAL)',
+        nets: [-0.4, 300, 300] as [number, number, number],
+        session: 'Session Type: SUSTAINED — bullish close',
+      },
+      {
+        name: 'an exact-zero open before a bull close (raw: REVERSAL)',
+        nets: [0, 300, 300] as [number, number, number],
+        session: 'Session Type: SUSTAINED — bullish close',
+      },
+      {
+        name: 'an open and a close that both print flat',
+        nets: [0.4, 5, -0.4] as [number, number, number],
+        session: 'Session Type: SUSTAINED — flat close',
+      },
+    ])('classifies $name', async ({ nets, session }) => {
+      const result = await oneDay(nets);
+
+      expect(lineStarting(result, 'Session Type:')).toBe(session);
+    });
+
+    // The FADE (>= 2) and TREND DAY (>= 1.5) ratio is midday over close as
+    // printed in the arc line.
+    it.each([
+      {
+        name: 'midday 199.6M over close 100.1M prints 200M over 100M: FADE',
+        nets: [100, 199.6, 100.1] as [number, number, number],
+        arc: 'Open +100M bull → Midday +200M bull → Close +100M bull',
+        session: 'Session Type: FADE — bullish close',
+      },
+      {
+        name: 'midday 149.6M over close 100.1M prints 150M over 100M: TREND DAY',
+        nets: [100, 149.6, 100.1] as [number, number, number],
+        arc: 'Open +100M bull → Midday +150M bull → Close +100M bull',
+        session: 'Session Type: TREND DAY — bullish close',
+      },
+      {
+        name: 'midday 149.45M over close 99.55M prints 149M over 100M: SUSTAINED',
+        nets: [100, 149.45, 99.55] as [number, number, number],
+        arc: 'Open +100M bull → Midday +149M bull → Close +100M bull',
+        session: 'Session Type: SUSTAINED — bullish close',
+      },
+      {
+        name: 'midday 199.45M over close 99.6M prints 199M over 100M: TREND DAY',
+        nets: [100, 199.45, 99.6] as [number, number, number],
+        arc: 'Open +100M bull → Midday +199M bull → Close +100M bull',
+        session: 'Session Type: TREND DAY — bullish close',
+      },
+      {
+        name: 'midday 1.96B over close 1.04B prints 2.0B over 1.0B: FADE',
+        nets: [1040, 1960, 1040] as [number, number, number],
+        arc: 'Open +1.0B bull → Midday +2.0B bull → Close +1.0B bull',
+        session: 'Session Type: FADE — bullish close',
+      },
+    ])('compares printed sizes: $name', async ({ nets, arc, session }) => {
+      const result = await oneDay(nets);
+
+      expect(lineStarting(result, 'Market Tide Arc:')).toBe(
+        `Market Tide Arc: ${arc}`,
+      );
+      expect(lineStarting(result, 'Session Type:')).toBe(session);
+    });
+
+    // A flat close has no side, so the single-day sentence says "flat".
+    it('says a single prior day was flat when its close prints 0M flat', async () => {
+      const result = await oneDay([300, 300, 0.4]);
+
+      expect(lineStarting(result, 'Market Tide Arc:')).toBe(
+        'Market Tide Arc: Open +300M bull → Midday +300M bull → Close 0M flat',
+      );
+      expect(lineStarting(result, 'Trend:')).toBe(
+        'Trend: Market Tide was flat (SUSTAINED, single prior day — no trend).',
+      );
+    });
+
+    // The trend reads the sides and sizes of the closes as printed. A flat most
+    // recent close is "flat" whatever came before it, and has no side for the
+    // sources to align with, so it carries no alignment note. A flat older
+    // close has no side to reverse from, so a bull or bear newer close is
+    // "strengthening". Sizes that print the same are not strengthening (a tie
+    // reads "weakening", as an exact tie always has).
+    it.each([
+      {
+        name: 'a flat latest close after a bull close',
+        older: [300, 300, 300] as [number, number, number],
+        newer: [300, 300, 0.4] as [number, number, number],
+        trend: 'Trend: Market Tide flat (SUSTAINED most recent session).',
+      },
+      {
+        name: 'a flat latest close after a bear close (raw: reversing to bullish)',
+        older: [-300, -300, -300] as [number, number, number],
+        newer: [300, 300, 0.4] as [number, number, number],
+        trend: 'Trend: Market Tide flat (SUSTAINED most recent session).',
+      },
+      {
+        name: 'a flat latest close after a flat close',
+        older: [-0.4, -0.4, -0.4] as [number, number, number],
+        newer: [0.4, 0.4, 0.4] as [number, number, number],
+        trend: 'Trend: Market Tide flat (SUSTAINED most recent session).',
+      },
+      {
+        name: 'a bull latest close after a flat close (raw: reversing to bullish)',
+        older: [-0.4, -0.4, -0.4] as [number, number, number],
+        newer: [300, 300, 300] as [number, number, number],
+        trend:
+          'Trend: Market Tide strengthening bullish (SUSTAINED most recent session). Other sources aligned.',
+      },
+      {
+        name: 'a bear latest close after a flat close (raw: reversing to bearish)',
+        older: [0.4, 0.4, 0.4] as [number, number, number],
+        newer: [-300, -300, -300] as [number, number, number],
+        trend:
+          'Trend: Market Tide strengthening bearish (SUSTAINED most recent session). Other sources aligned.',
+      },
+      {
+        name: 'closes of 100.4M and 100.49M, which both print +100M (raw: strengthening)',
+        older: [100, 100, 100.4] as [number, number, number],
+        newer: [100, 100, 100.49] as [number, number, number],
+        trend:
+          'Trend: Market Tide weakening bullish (SUSTAINED most recent session). Other sources aligned.',
+      },
+      {
+        name: 'closes of 1.040B and 1.049B, which both print +1.0B (raw: strengthening)',
+        older: [1040, 1040, 1040] as [number, number, number],
+        newer: [1049, 1049, 1049] as [number, number, number],
+        trend:
+          'Trend: Market Tide weakening bullish (SUSTAINED most recent session). Other sources aligned.',
+      },
+    ])('reads $name', async ({ older, newer, trend }) => {
+      const result = await twoDays(older, newer);
+
+      expect(lineStarting(result, 'Trend:')).toBe(trend);
+    });
+
+    // A source is aligned when its side is the latest close's side. A source
+    // that prints "0M flat" has no side: it neither confirms nor contradicts,
+    // so the check skips it as it skips a source with no row (the ETF tides
+    // print 0/0 on most days, and "Mixed signals" on that would cut the
+    // prompt's directional confidence for a data artifact). The Confirmation
+    // line still shows the figure. A skipped source does not hide one that
+    // disagrees. A flat latest close has no side to align with, so it carries
+    // no note whatever the sources print (`note: null`).
+    it.each([
+      {
+        name: 'a bull close and a source printing 0M flat (raw: aligned)',
+        newer: [300, 300, 300] as [number, number, number],
+        sources: [['spx_flow', 0.4]] as [string, number][],
+        confirmation: 'Confirmation: SPX Flow: 0M flat',
+        note: ' Other sources aligned.',
+      },
+      {
+        name: 'a bear close and a source printing 0M flat (raw: aligned)',
+        newer: [-300, -300, -300] as [number, number, number],
+        sources: [['spx_flow', -0.4]] as [string, number][],
+        confirmation: 'Confirmation: SPX Flow: 0M flat',
+        note: ' Other sources aligned.',
+      },
+      {
+        name: 'a flat close and a source printing 0M flat (raw: mixed)',
+        newer: [300, 300, 0.4] as [number, number, number],
+        sources: [['spx_flow', -0.4]] as [string, number][],
+        confirmation: 'Confirmation: SPX Flow: 0M flat',
+        note: null,
+      },
+      {
+        name: 'a flat close and a bull source (raw: aligned)',
+        newer: [300, 300, 0.4] as [number, number, number],
+        sources: [['spx_flow', 300]] as [string, number][],
+        confirmation: 'Confirmation: SPX Flow: +300M bull',
+        note: null,
+      },
+      {
+        name: 'a flat close, a source printing 0M flat and a bear source',
+        newer: [300, 300, 0.4] as [number, number, number],
+        sources: [
+          ['spx_flow', 0.4],
+          ['spy_flow', -300],
+        ] as [string, number][],
+        confirmation: 'Confirmation: SPX Flow: 0M flat | SPY Flow: -300M bear',
+        note: null,
+      },
+      {
+        name: 'a bull close, a source printing 0M flat and a bear source',
+        newer: [300, 300, 300] as [number, number, number],
+        sources: [
+          ['spx_flow', 0.4],
+          ['spy_flow', -300],
+        ] as [string, number][],
+        confirmation: 'Confirmation: SPX Flow: 0M flat | SPY Flow: -300M bear',
+        note: ' Mixed signals across sources.',
+      },
+      {
+        name: 'a bull close, a source printing 0M flat and a bull source',
+        newer: [300, 300, 300] as [number, number, number],
+        sources: [
+          ['spx_flow', 0.4],
+          ['spy_flow', 300],
+        ] as [string, number][],
+        confirmation: 'Confirmation: SPX Flow: 0M flat | SPY Flow: +300M bull',
+        note: ' Other sources aligned.',
+      },
+    ])(
+      'aligns sources for $name',
+      async ({ newer, sources, confirmation, note }) => {
+        const result = await twoDays(
+          [300, 300, 300],
+          newer,
+          sources.map(([source, netM]) =>
+            row(source, netM * 1e6, 0, '2026-04-09', 20),
+          ),
+        );
+
+        expect(lineStarting(result, 'Confirmation:')).toBe(confirmation);
+        // Each note is matched by its full phrase (both contain "sources"), and
+        // the line carries exactly the expected one, or neither.
+        const trend = lineStarting(result, 'Trend:') ?? '';
+        const notes = [
+          ' Other sources aligned.',
+          ' Mixed signals across sources.',
+        ];
+        expect(notes.filter((n) => trend.includes(n))).toEqual(
+          note === null ? [] : [note],
+        );
+      },
+    );
+  });
+
+  // A NUMERIC the driver hands over as text that is no number reads as NaN (or
+  // Infinity), and a net built from it would print "-NaNB bear". The rows below
+  // are cast, standing for that corrupt value: a day with one at the open, the
+  // midday or the close shows no arc, as a day with no rows does.
+  describe('a premium that is not a finite number never prints', () => {
+    const lineStarting = (result: string | null, prefix: string) =>
+      result?.split('\n').find((line) => line.startsWith(prefix));
+
+    // 300M of call premium, as a bullish tide row of the 04-09 session.
+    const tideRow = (
+      hour: number,
+      ncp: number | string = 300e6,
+      npp: number | string = 0,
+    ) => row('market_tide', ncp, npp, '2026-04-09', hour);
+
+    // The open, midday and close rows, with one premium of one of them replaced.
+    const tideWith = (hour: number, field: 'ncp' | 'npp', value: string) =>
+      [14, 17, 20].map((h) =>
+        h === hour
+          ? tideRow(
+              h,
+              field === 'ncp' ? value : undefined,
+              field === 'npp' ? value : undefined,
+            )
+          : tideRow(h),
+      );
+
+    it.each([
+      ['open', 14],
+      ['midday', 17],
+      ['close', 20],
+    ] as const)('shows no arc for a corrupt %s row', async (_point, hour) => {
+      for (const field of ['ncp', 'npp'] as const) {
+        for (const value of ['not-a-number', 'Infinity', '-Infinity']) {
+          const sql = makeSql([
+            [{ date: '2026-04-09' }],
+            tideWith(hour, field, value),
+            [],
+          ]);
+          const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+
+          expect(result).toContain('Market Tide: N/A');
+          expect(result).not.toContain('Market Tide Arc:');
+          expect(result).not.toContain('NaN');
+          expect(result).not.toContain('Infinity');
+          expect(lineStarting(result, 'Trend:')).toBe(
+            'Trend: No Market Tide data available for prior days.',
+          );
+        }
+      }
+    });
+
+    it('still shows the arc when only a row between the arc points is corrupt', async () => {
+      // Open 14, midday 17 and close 20 are fine; the 15 row is never printed.
+      const rows = [
+        tideRow(14),
+        tideRow(15, 'not-a-number'),
+        tideRow(17),
+        tideRow(20),
+      ];
+      const sql = makeSql([[{ date: '2026-04-09' }], rows, []]);
+      const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+
+      expect(lineStarting(result, 'Market Tide Arc:')).toBe(
+        'Market Tide Arc: Open +300M bull → Midday +300M bull → Close +300M bull',
+      );
+    });
+
+    it('reads the other day alone when the newer day has a corrupt close', async () => {
+      const sql = makeSql([
+        [{ date: '2026-04-09' }, { date: '2026-04-08' }],
+        tideWith(20, 'ncp', 'not-a-number'),
+        [row('market_tide', 300e6, 0, '2026-04-08', 20)],
+        [],
+        [],
+      ]);
+      const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+
+      expect(result).toContain('### 2026-04-09\nMarket Tide: N/A');
+      expect(lineStarting(result, 'Trend:')).toBe(
+        'Trend: Market Tide was bullish (SUSTAINED, single prior day — no trend).',
+      );
+    });
+
+    it.each(['not-a-number', 'Infinity'])(
+      'leaves a source with a premium of %s out of the confirmation',
+      async (value) => {
+        const day = (date: string) => [row('market_tide', 300e6, 0, date, 20)];
+        const sql = makeSql([
+          [{ date: '2026-04-09' }, { date: '2026-04-08' }],
+          day('2026-04-09'),
+          day('2026-04-08'),
+          [
+            row('spx_flow', value, 0, '2026-04-09', 20),
+            row('spy_flow', 300e6, 0, '2026-04-09', 20),
+          ],
+          [],
+        ]);
+        const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+
+        expect(lineStarting(result, 'Confirmation:')).toBe(
+          'Confirmation: SPY Flow: +300M bull',
+        );
+        expect(lineStarting(result, 'Trend:')).toContain(
+          'Other sources aligned.',
+        );
+        expect(result).not.toContain('NaN');
+        expect(result).not.toContain('Infinity');
+      },
+    );
   });
 });
 

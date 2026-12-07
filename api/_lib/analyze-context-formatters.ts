@@ -97,6 +97,11 @@ function toFlowRows(rows: RawFlowRow[]): FlowRow[] {
   return rows.map((r) => ({ ...r, ncp: Number(r.ncp), npp: Number(r.npp) }));
 }
 
+/** False for a premium the driver gave as text that is no number (NaN) or as Infinity. */
+function hasFinitePremiums(row: FlowRow): boolean {
+  return Number.isFinite(row.ncp) && Number.isFinite(row.npp);
+}
+
 interface TideArc {
   open: FlowRow;
   midday: FlowRow;
@@ -238,20 +243,55 @@ export function formatMarketInternalsForClaude(
 // UW defines `ncp` and `npp` both as ask-side minus bid-side premium, so call
 // buying with put selling (ncp > npp) is the bullish tape. The 14 DTE chain
 // block (`fetchDirectionalChainContext`) reads it the same way.
-//
-// Round first, then take the unit, the sign and the direction word from the
-// rounded figure (repo-wide call 6): 999.5M prints in billions, not "+1000M".
-// A net that rounds to zero, an exact zero or under 0.5M in size, has no side,
-// so it prints "0M flat": no sign and no bull or bear word.
-function formatNetFlow(ncp: number, npp: number): string {
+
+type FlowSide = 'bull' | 'bear' | 'flat';
+
+// The word each side takes in a sentence. A Record over the closed union, so a
+// new side without a word is a type error.
+const SIDE_WORDS: Record<FlowSide, string> = {
+  bull: 'bullish',
+  bear: 'bearish',
+  flat: 'flat',
+};
+
+interface PrintedNet {
+  side: FlowSide;
+  /** The size's text: "250M", or "1.2B" from 1000M up; "0M" when flat. */
+  size: string;
+  /**
+   * The size as printed, in millions ("1.2B" is 1200), for comparing sizes the
+   * way the prompt shows them: whole millions below 1000M, tenths of a billion
+   * above.
+   */
+  sizeM: number;
+}
+
+// The one place a net is rounded (repo-wide call 6). It rounds first, then
+// takes the unit, the sign and the side from the rounded figure: 999.5M prints
+// in billions, not "+1000M". A net that rounds to zero, an exact zero or under
+// 0.5M in size, has no side: it is flat. The printer (`formatNetFlow`) and
+// every label that reads a side or a size (the session type, the close wording,
+// the trend, the source alignment) go through here, so what a label reads is
+// what the arc line shows.
+function printedNet(ncp: number, npp: number): PrintedNet {
   const net = ncp - npp;
   const absNet = Math.abs(net);
   const millions = Math.round(absNet / 1e6);
-  if (millions === 0) return '0M flat';
-  const dir = net > 0 ? 'bull' : 'bear';
-  const label =
-    millions >= 1000 ? `${(absNet / 1e9).toFixed(1)}B` : `${millions}M`;
-  return `${net < 0 ? '-' : '+'}${label} ${dir}`;
+  if (millions === 0) return { side: 'flat', size: '0M', sizeM: 0 };
+  const side = net > 0 ? 'bull' : 'bear';
+  if (millions < 1000) return { side, size: `${millions}M`, sizeM: millions };
+  const billions = (absNet / 1e9).toFixed(1);
+  return {
+    side,
+    size: `${billions}B`,
+    sizeM: Math.round(Number(billions) * 1000),
+  };
+}
+
+function formatNetFlow(ncp: number, npp: number): string {
+  const { side, size } = printedNet(ncp, npp);
+  if (side === 'flat') return `${size} flat`;
+  return `${side === 'bear' ? '-' : '+'}${size} ${side}`;
 }
 
 function findMiddayRow(rows: FlowRow[]): FlowRow {
@@ -272,25 +312,26 @@ function findMiddayRow(rows: FlowRow[]): FlowRow {
 }
 
 /**
- * Classify a single day's Market Tide intraday arc into a session type.
+ * Classify a single day's Market Tide intraday arc into a session type, from
+ * the nets as the arc line prints them (see `printedNet`). The prompt defines
+ * exactly these four, so a flat close takes no new one.
  *
- * - REVERSAL   — open and close in opposite directions
- * - FADE       — same direction open/close but midday peak ≥ 2× close magnitude
- * - TREND DAY  — same direction, midday peak ≥ 1.5× close magnitude (strong, held)
- * - SUSTAINED  — same direction, relatively flat arc (< 1.5× peak/close ratio)
+ * - REVERSAL   — open and close on opposite sides (each has a side)
+ * - FADE       — open on the close's side (or flat), midday peak ≥ 2× close
+ *                magnitude
+ * - TREND DAY  — the same, midday peak ≥ 1.5× close magnitude (strong, held)
+ * - SUSTAINED  — the same, relatively flat arc (< 1.5× peak/close ratio), or a
+ *                close that prints flat (no size to take a ratio of)
  */
 function classifySessionType(arc: TideArc): string {
-  const openBull = arc.open.ncp > arc.open.npp;
-  const closeBull = arc.close.ncp > arc.close.npp;
+  const open = printedNet(arc.open.ncp, arc.open.npp);
+  const midday = printedNet(arc.midday.ncp, arc.midday.npp);
+  const close = printedNet(arc.close.ncp, arc.close.npp);
 
-  if (openBull !== closeBull) return 'REVERSAL';
+  if (close.side === 'flat') return 'SUSTAINED';
+  if (open.side !== 'flat' && open.side !== close.side) return 'REVERSAL';
 
-  const closeMag = Math.abs(arc.close.ncp - arc.close.npp);
-  const middayMag = Math.abs(arc.midday.ncp - arc.midday.npp);
-
-  if (closeMag === 0) return 'SUSTAINED';
-
-  const ratio = middayMag / closeMag;
+  const ratio = midday.sizeM / close.sizeM;
   if (ratio >= 2) return 'FADE';
   if (ratio >= 1.5) return 'TREND DAY';
   return 'SUSTAINED';
@@ -302,16 +343,19 @@ function buildPriorFlowTrend(dayData: DayFlowData[]): string {
   const assessments = dayData
     .map((day) => {
       if (!day.tideArc) return null;
-      const { close } = day.tideArc;
+      const { side, sizeM } = printedNet(
+        day.tideArc.close.ncp,
+        day.tideArc.close.npp,
+      );
       return {
-        bullish: close.ncp > close.npp,
-        strength: Math.abs(close.ncp - close.npp),
+        side,
+        sizeM,
         sessionType: classifySessionType(day.tideArc),
       };
     })
     .filter(Boolean) as Array<{
-    bullish: boolean;
-    strength: number;
+    side: FlowSide;
+    sizeM: number;
     sessionType: string;
   }>;
 
@@ -320,28 +364,38 @@ function buildPriorFlowTrend(dayData: DayFlowData[]): string {
 
   if (assessments.length === 1) {
     const a = assessments[0]!;
-    return `Market Tide was ${a.bullish ? 'bullish' : 'bearish'} (${a.sessionType}, single prior day — no trend).`;
+    return `Market Tide was ${SIDE_WORDS[a.side]} (${a.sessionType}, single prior day — no trend).`;
   }
 
   const first = assessments[0]!;
   const last = assessments.at(-1)!;
 
+  // A flat latest close has nothing to strengthen or reverse into, whatever
+  // came before, and no side for the sources to align with: no alignment note.
+  if (last.side === 'flat') {
+    return `Market Tide flat (${last.sessionType} most recent session).`;
+  }
+
+  // A source is aligned when its printed side is the latest close's side. One
+  // that prints "0M flat" has no side: it neither confirms nor contradicts, so
+  // it is skipped like a source with no row (the ETF tides print 0/0 on most
+  // days, and "Mixed signals" on that would cut the prompt's directional
+  // confidence for a data artifact). The Confirmation line still shows it.
   const recentDay = dayData.at(-1)!;
   const sourcesAligned = SECONDARY_FLOW_SOURCES.every((src) => {
     const row = recentDay.secondarySources[src];
     if (!row) return true;
-    return row.ncp > row.npp === last.bullish;
+    const { side } = printedNet(row.ncp, row.npp);
+    return side === 'flat' || side === last.side;
   });
 
   let trend: string;
-  if (first.bullish === last.bullish) {
-    const strengthening = last.strength > first.strength;
-    const dir = last.bullish ? 'bullish' : 'bearish';
-    const change = strengthening ? 'strengthening' : 'weakening';
-    trend = `Market Tide ${change} ${dir} (${last.sessionType} most recent session).`;
+  if (first.side === last.side || first.side === 'flat') {
+    // From a flat close there is no side to reverse from: any size is stronger.
+    const change = last.sizeM > first.sizeM ? 'strengthening' : 'weakening';
+    trend = `Market Tide ${change} ${SIDE_WORDS[last.side]} (${last.sessionType} most recent session).`;
   } else {
-    const newDir = last.bullish ? 'bullish' : 'bearish';
-    trend = `Market Tide reversing to ${newDir} (${last.sessionType} most recent session).`;
+    trend = `Market Tide reversing to ${SIDE_WORDS[last.side]} (${last.sessionType} most recent session).`;
   }
 
   const alignmentNote = sourcesAligned
@@ -396,12 +450,16 @@ export async function formatPriorDayFlowForClaude(
         `) as RawFlowRow[],
       );
 
+      // A day whose open, midday or close premium is not a finite number shows
+      // no arc, as a day with no rows does: the net would print as "-NaNB bear".
       let tideArc: TideArc | null = null;
       if (tideRows.length > 0) {
         const openRow = tideRows[0]!;
         const closeRow = tideRows.at(-1)!;
         const middayRow = findMiddayRow(tideRows);
-        tideArc = { open: openRow, midday: middayRow, close: closeRow };
+        if ([openRow, middayRow, closeRow].every(hasFinitePremiums)) {
+          tideArc = { open: openRow, midday: middayRow, close: closeRow };
+        }
       }
 
       const secRows = toFlowRows(
@@ -420,7 +478,7 @@ export async function formatPriorDayFlowForClaude(
         {};
       for (const src of SECONDARY_FLOW_SOURCES) {
         const found = secRows.find((r) => r.source === src);
-        if (found) secondarySources[src] = found;
+        if (found && hasFinitePremiums(found)) secondarySources[src] = found;
       }
 
       return { date, tideArc, secondarySources };
@@ -441,8 +499,7 @@ export async function formatPriorDayFlowForClaude(
       const middayLabel = formatNetFlow(midday.ncp, midday.npp);
       const closeLabel = formatNetFlow(close.ncp, close.npp);
       const sessionType = classifySessionType(day.tideArc);
-      const closeBull = close.ncp > close.npp;
-      const closeDir = closeBull ? 'bullish' : 'bearish';
+      const closeDir = SIDE_WORDS[printedNet(close.ncp, close.npp).side];
       lines.push(
         `Market Tide Arc: Open ${openLabel} → Midday ${middayLabel} → Close ${closeLabel}`,
       );
