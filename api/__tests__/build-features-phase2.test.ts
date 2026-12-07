@@ -3050,6 +3050,14 @@ describe('addVvixPercentileFeatures (isolated)', () => {
     expect(mockSql).not.toHaveBeenCalled();
   });
 
+  it('returns before the query when features.vvix is not a number', async () => {
+    // Without the typeof guard a string would be ranked as the lowest value.
+    const features: FeatureRow = { vvix: '95' };
+    await addVvixPercentileFeatures(mockSql as never, DATE_STR, features);
+    expect(features.vvix_percentile).toBeUndefined();
+    expect(mockSql).not.toHaveBeenCalled();
+  });
+
   it('skips computation if fewer than 10 history rows', async () => {
     mockSql.mockResolvedValueOnce(
       Array.from({ length: 5 }, () => ({ vvix: 90 })),
@@ -3116,6 +3124,72 @@ describe('addMaxPainFeatures (isolated)', () => {
     expect(features.max_pain_0dte).toBeUndefined();
     expect(features.max_pain_dist).toBeUndefined();
   });
+
+  it('does not call UW for a date outside the 30-trading-day window, and logs the skip', async () => {
+    process.env.UW_API_KEY = 'test-key';
+    const features: FeatureRow = { spx_open: 5800 };
+    await addMaxPainFeatures('2026-01-05', features);
+    expect(mockedFetchMaxPain).not.toHaveBeenCalled();
+    expect(features.max_pain_0dte).toBeUndefined();
+    expect(logger.info).toHaveBeenCalledWith(
+      { date: '2026-01-05' },
+      'Max pain: skipping UW fetch (outside 30-trading-day rolling window)',
+    );
+  });
+
+  it('sets nothing when no expiry falls on or after the date', async () => {
+    process.env.UW_API_KEY = 'test-key';
+    mockedFetchMaxPain.mockResolvedValueOnce({
+      kind: 'ok',
+      data: [{ expiry: '2026-03-01', max_pain: '5700' }],
+    });
+    const features: FeatureRow = { spx_open: 5800 };
+    await addMaxPainFeatures(DATE_STR, features);
+    expect(mockedFetchMaxPain).toHaveBeenCalledTimes(1);
+    expect(features.max_pain_0dte).toBeUndefined();
+    expect(features.max_pain_dist).toBeUndefined();
+  });
+
+  it('sets nothing, not NaN, when the max pain is not a number', async () => {
+    process.env.UW_API_KEY = 'test-key';
+    mockedFetchMaxPain.mockResolvedValueOnce({
+      kind: 'ok',
+      data: [{ expiry: DATE_STR, max_pain: 'n/a' }],
+    });
+    const features: FeatureRow = { spx_open: 5800 };
+    await addMaxPainFeatures(DATE_STR, features);
+    expect(features.max_pain_0dte).toBeUndefined();
+    expect(features.max_pain_dist).toBeUndefined();
+  });
+});
+
+describe('addOiChangeFeatures (isolated)', () => {
+  const DATE_STR = '2026-03-24';
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSql.mockResolvedValue([]);
+  });
+
+  it('reads a null strike as 0 and sets no top-strike distance, still setting the other oic features', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        option_symbol: 'SPX260324C05800',
+        strike: null,
+        is_call: true,
+        oi_diff: '500',
+        prev_ask_volume: 0,
+        prev_bid_volume: 0,
+        prev_multi_leg_volume: 0,
+        prev_total_premium: 0,
+      },
+    ]);
+    const features: FeatureRow = { spx_open: 5800 };
+    await addOiChangeFeatures(mockSql as never, DATE_STR, features);
+    // A strike of 0 would give a distance of -5800 were it not refused.
+    expect(features.oic_top_strike_dist).toBeUndefined();
+    expect(features.oic_net_oi_change).toBe(500);
+    expect(features.oic_call_oi_change).toBe(500);
+  });
 });
 
 describe('addDarkPoolFeatures (isolated)', () => {
@@ -3123,6 +3197,13 @@ describe('addDarkPoolFeatures (isolated)', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     mockSql.mockResolvedValue([]);
+    // The dark-pool read calls getDb(), which throws with no DATABASE_URL.
+    // Set it here, not in another describe, so this one runs alone.
+    vi.stubEnv('DATABASE_URL', 'postgresql://test/test');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('aggregates premium and computes support/resistance/concentration', async () => {

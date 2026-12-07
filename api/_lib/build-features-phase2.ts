@@ -392,7 +392,8 @@ export async function addVvixPercentileFeatures(
   dateStr: string,
   features: FeatureRow,
 ): Promise<void> {
-  if (features.vvix == null) return;
+  const vvixNow = features.vvix;
+  if (typeof vvixNow !== 'number') return;
 
   const vvixHistory = await sql`
     SELECT vvix FROM training_features
@@ -401,9 +402,7 @@ export async function addVvixPercentileFeatures(
   `;
   if (vvixHistory.length >= 10) {
     const vvixValues = vvixHistory.map((r) => Number(r.vvix));
-    const vvixNow = typeof features.vvix === 'number' ? features.vvix : null;
-    const belowCount =
-      vvixNow !== null ? vvixValues.filter((v) => v <= vvixNow).length : 0;
+    const belowCount = vvixValues.filter((v) => v <= vvixNow).length;
     features.vvix_percentile = belowCount / vvixValues.length;
   }
 }

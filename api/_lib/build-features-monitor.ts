@@ -220,12 +220,10 @@ export async function engineerMonitorFeatures(
       features.iv_range = Math.max(...vols) - Math.min(...vols);
     }
 
-    // IV at T2 checkpoint (10:30 AM = 630 min)
-    const t2Cp = CHECKPOINTS.find((c) => c.label === 't2');
-    if (t2Cp) {
-      const t2Row = findNearest(ivRows, t2Cp.minutes, dateStr);
-      features.iv_at_t2 = t2Row ? num(t2Row.volatility) : null;
-    }
+    // IV at T2 checkpoint (10:30 AM = 630 min). A tuple index, so `tsc` fails
+    // if CHECKPOINTS loses it; build-features-types.test.ts pins the labels.
+    const t2Row = findNearest(ivRows, CHECKPOINTS[1].minutes, dateStr);
+    features.iv_at_t2 = t2Row ? num(t2Row.volatility) : null;
 
     // IV crush rate: change in final 90 min (2:30 PM = 870 min to close)
     const crushStart = findNearest(ivRows, 870, dateStr);
@@ -305,17 +303,14 @@ export async function engineerMonitorFeatures(
       features.pcr_range = Math.max(...ratios) - Math.min(...ratios);
     }
 
-    // PCR trend T1→T2
-    const t1Cp = CHECKPOINTS.find((c) => c.label === 't1');
-    const t2Cp = CHECKPOINTS.find((c) => c.label === 't2');
-    if (t1Cp && t2Cp) {
-      const t1Row = findNearest(ratioRows, t1Cp.minutes, dateStr);
-      const t2Row = findNearest(ratioRows, t2Cp.minutes, dateStr);
-      if (t1Row && t2Row) {
-        const r1 = num(t1Row.ratio);
-        const r2 = num(t2Row.ratio);
-        features.pcr_trend_t1_t2 = r1 != null && r2 != null ? r2 - r1 : null;
-      }
+    // PCR trend T1→T2 (CHECKPOINTS[0] and [1], pinned by label in
+    // build-features-types.test.ts)
+    const t1Row = findNearest(ratioRows, CHECKPOINTS[0].minutes, dateStr);
+    const t2Row = findNearest(ratioRows, CHECKPOINTS[1].minutes, dateStr);
+    if (t1Row && t2Row) {
+      const r1 = num(t1Row.ratio);
+      const r2 = num(t2Row.ratio);
+      features.pcr_trend_t1_t2 = r1 != null && r2 != null ? r2 - r1 : null;
     }
 
     // PCR spike count

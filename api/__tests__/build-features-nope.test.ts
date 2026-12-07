@@ -154,4 +154,90 @@ describe('engineerNopeFeatures', () => {
     // cum_delta uses call_delta − put_delta from BOTH rows (numeric parse ok)
     expect(f.nope_am_cum_delta).toBe(5000 + 5000);
   });
+
+  // ── Missing and numeric driver values ──────────────────────
+
+  it('reads an empty nope as missing: the checkpoint value stays null', () => {
+    const rows: NopeTickRow[] = [
+      {
+        timestamp: '2026-04-14T14:00:00.000Z',
+        nope: '',
+        call_delta: '10000',
+        put_delta: '8000',
+      },
+    ];
+    const f = engineerNopeFeatures(rows, DATE);
+    expect(f.nope_t1).toBeNull();
+  });
+
+  it('reads a numeric nope, as a DOUBLE column returns it, without a string parse', () => {
+    const rows: NopeTickRow[] = [
+      {
+        timestamp: '2026-04-14T14:00:00.000Z',
+        nope: 0.0003,
+        call_delta: 10000,
+        put_delta: 8000,
+      },
+    ];
+    const f = engineerNopeFeatures(rows, DATE);
+    expect(f.nope_t1).toBe(0.0003);
+    expect(f.nope_am_mean).toBe(0.0003);
+    expect(f.nope_am_cum_delta).toBe(2000);
+  });
+
+  it('keeps the AM mean and sign flips null, and still sums the deltas, when no AM row has a nope', () => {
+    const rows: NopeTickRow[] = [
+      {
+        timestamp: '2026-04-14T13:30:00.000Z',
+        nope: '',
+        call_delta: '10000',
+        put_delta: '8000',
+      },
+      {
+        timestamp: '2026-04-14T14:00:00.000Z',
+        nope: '',
+        call_delta: '20000',
+        put_delta: '5000',
+      },
+    ];
+    const f = engineerNopeFeatures(rows, DATE);
+    expect(f.nope_am_mean).toBeNull();
+    expect(f.nope_am_sign_flips).toBeNull();
+    expect(f.nope_am_cum_delta).toBe(17000); // 2000 + 15000
+  });
+
+  it('skips a row with a missing delta side in the cumulative delta', () => {
+    const rows: NopeTickRow[] = [
+      {
+        timestamp: '2026-04-14T13:30:00.000Z',
+        nope: '0.0001',
+        call_delta: '',
+        put_delta: '8000',
+      },
+      row('2026-04-14T14:00:00.000Z', 0.0002, 10000, 8000),
+    ];
+    const f = engineerNopeFeatures(rows, DATE);
+    expect(f.nope_am_cum_delta).toBe(2000); // only the valid row
+  });
+
+  it('keeps the cumulative delta null when no row has both delta sides', () => {
+    const rows: NopeTickRow[] = [
+      {
+        timestamp: '2026-04-14T13:30:00.000Z',
+        nope: '0.0001',
+        call_delta: '',
+        put_delta: '',
+      },
+      {
+        timestamp: '2026-04-14T14:00:00.000Z',
+        nope: '0.0002',
+        call_delta: '10000',
+        put_delta: '',
+      },
+    ];
+    const f = engineerNopeFeatures(rows, DATE);
+    expect(f.nope_am_cum_delta).toBeNull();
+    // The NOPE values themselves still aggregate.
+    expect(f.nope_am_mean).toBeCloseTo(0.00015, 10);
+  });
 });

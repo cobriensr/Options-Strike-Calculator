@@ -45,7 +45,7 @@ import logger from '../_lib/logger.js';
 
 interface IvRow {
   timestamp: string;
-  volatility: string;
+  volatility: string | null;
   spx_price: string;
 }
 
@@ -362,6 +362,65 @@ describe('engineerMonitorFeatures', () => {
 
       expect(features.iv_spike_count).toBe(0);
     });
+
+    /** Six rows: five flat at 0.2, then index 5 jumps to 0.24 (SPX +2). */
+    function spikeRows(): IvRow[] {
+      return [
+        makeIvRow(570, 0.2, 6600),
+        makeIvRow(571, 0.2, 6600),
+        makeIvRow(572, 0.2, 6600),
+        makeIvRow(573, 0.2, 6601),
+        makeIvRow(574, 0.2, 6601),
+        makeIvRow(575, 0.24, 6602),
+      ];
+    }
+
+    async function ivFeatures(ivRows: IvRow[]): Promise<FeatureRow> {
+      const mockSql = vi.fn();
+      mockSql.mockResolvedValueOnce(ivRows);
+      mockSql.mockResolvedValueOnce([]);
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(mockSql as never, DATE_STR, features);
+      return features;
+    }
+
+    it('counts the jump as a spike when its reading is there', async () => {
+      expect((await ivFeatures(spikeRows())).iv_spike_count).toBe(1);
+    });
+
+    it.each([
+      ['current', 5],
+      ['previous', 0],
+    ])(
+      'skips a spike pair whose %s reading is null',
+      async (_which, nullIndex) => {
+        const ivRows = spikeRows();
+        ivRows[nullIndex] = { ...ivRows[nullIndex]!, volatility: null };
+
+        expect((await ivFeatures(ivRows)).iv_spike_count).toBe(0);
+      },
+    );
+
+    it('sets no iv_open, iv_max or iv_range when every reading is null', async () => {
+      const features = await ivFeatures([
+        { ...makeIvRow(570, 0.2), volatility: null },
+        { ...makeIvRow(575, 0.2), volatility: null },
+      ]);
+
+      expect(features.iv_open).toBeUndefined();
+      expect(features.iv_max).toBeUndefined();
+      expect(features.iv_range).toBeUndefined();
+      expect(features.iv_spike_count).toBe(0);
+    });
+
+    it('sets iv_crush_rate to null when the reading near 2:30 PM is null', async () => {
+      const features = await ivFeatures([
+        { ...makeIvRow(870, 0.2), volatility: null },
+        makeIvRow(960, 0.18),
+      ]);
+
+      expect(features.iv_crush_rate).toBeNull();
+    });
   });
 
   // ── Flow Ratio Features ───────────────────────────────────
@@ -468,6 +527,39 @@ describe('engineerMonitorFeatures', () => {
 
       // findNearest returns null for both → if block not entered
       expect(features.pcr_trend_t1_t2).toBeUndefined();
+    });
+
+    it('sets no pcr_max, pcr_min or pcr_range when every ratio is null', async () => {
+      const ratioRows = [
+        { ...makeRatioRow(570, 0.8), ratio: null },
+        { ...makeRatioRow(599, 0.9), ratio: null },
+      ];
+      const mockSql = vi.fn();
+      mockSql.mockResolvedValueOnce([]);
+      mockSql.mockResolvedValueOnce(ratioRows);
+
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(mockSql as never, DATE_STR, features);
+
+      expect(features.pcr_max).toBeUndefined();
+      expect(features.pcr_min).toBeUndefined();
+      expect(features.pcr_range).toBeUndefined();
+    });
+
+    it('sets pcr_trend_t1_t2 to null when the reading near T2 has a null ratio', async () => {
+      const ratioRows = [
+        makeRatioRow(599, 0.9), // near T1
+        { ...makeRatioRow(631, 1.1), ratio: null }, // near T2
+      ];
+      const mockSql = vi.fn();
+      mockSql.mockResolvedValueOnce([]);
+      mockSql.mockResolvedValueOnce(ratioRows);
+
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(mockSql as never, DATE_STR, features);
+
+      // Set, to null: not left undefined as when there is no reading at all.
+      expect(features.pcr_trend_t1_t2).toBeNull();
     });
 
     it('counts pcr spikes where |ratio delta| >= 0.7 from 5-rows-ago', async () => {
