@@ -16,6 +16,7 @@ import {
   formatSigned,
   fmtDp,
   formatDollarAbbrev,
+  formatSignedDollar,
 } from '../_lib/format-helpers.js';
 
 describe('fmtPct', () => {
@@ -39,6 +40,24 @@ describe('fmtPct', () => {
   it('fromDecimal multiplies by 100 (uw-deltas / db-flow shape)', () => {
     expect(fmtPct(0.025, { fromDecimal: true, digits: 1 })).toBe('+2.5%');
     expect(fmtPct(-0.012, { fromDecimal: true, digits: 1 })).toBe('-1.2%');
+  });
+
+  // Repo-wide call 6: round first, then take the sign from the rounded
+  // figure, so a value that rounds to zero never prints "-0.00%".
+  it.each([
+    { value: -0.001, opts: {}, printed: '+0.00%' },
+    { value: -0.004, opts: {}, printed: '+0.00%' },
+    { value: -0.006, opts: {}, printed: '-0.01%' },
+    { value: 0.004, opts: {}, printed: '+0.00%' },
+    { value: -0.04, opts: { digits: 1 }, printed: '+0.0%' },
+    { value: -0.06, opts: { digits: 1 }, printed: '-0.1%' },
+    {
+      value: -0.00001,
+      opts: { fromDecimal: true },
+      printed: '+0.00%',
+    },
+  ])('prints $value with $opts as $printed', ({ value, opts, printed }) => {
+    expect(fmtPct(value, opts)).toBe(printed);
   });
 });
 
@@ -75,6 +94,18 @@ describe('formatSigned', () => {
     expect(formatSigned(-1.234, { digits: 3 })).toBe('-1.234');
     expect(formatSigned(7, { digits: 0 })).toBe('+7');
   });
+
+  // Repo-wide call 6: round first, then take the sign from the rounded figure.
+  it.each([
+    { value: -0.001, opts: {}, printed: '+0.00' },
+    { value: -0.004, opts: {}, printed: '+0.00' },
+    { value: -0.006, opts: {}, printed: '-0.01' },
+    { value: 0.004, opts: {}, printed: '+0.00' },
+    { value: -0.4, opts: { digits: 0 }, printed: '+0' },
+    { value: -0.6, opts: { digits: 0 }, printed: '-1' },
+  ])('prints $value with $opts as $printed', ({ value, opts, printed }) => {
+    expect(formatSigned(value, opts)).toBe(printed);
+  });
 });
 
 describe('fmtDp', () => {
@@ -92,7 +123,7 @@ describe('fmtDp', () => {
   it('K-scale uses 0 decimals (matches darkpool.ts)', () => {
     expect(fmtDp(1_000)).toBe('1K');
     expect(fmtDp(5_500)).toBe('6K');
-    expect(fmtDp(999_999)).toBe('1000K');
+    expect(fmtDp(999_499)).toBe('999K');
   });
 
   it('M-scale at 1M boundary', () => {
@@ -103,6 +134,20 @@ describe('fmtDp', () => {
   it('B-scale at 1B boundary', () => {
     expect(fmtDp(1_000_000_000)).toBe('1.0B');
     expect(fmtDp(1_200_000_000)).toBe('1.2B');
+  });
+
+  // Repo-wide call 6: round first, then pick the unit from the rounded
+  // figure, so a value just under a unit boundary never prints "1000K".
+  it.each([
+    { value: 999.4, printed: '999' },
+    { value: 999.6, printed: '1K' },
+    { value: 999_500, printed: '1.0M' },
+    { value: 999_999, printed: '1.0M' },
+    { value: -999_999, printed: '1.0M' },
+    { value: 999_940_000, printed: '999.9M' },
+    { value: 999_960_000, printed: '1.0B' },
+  ])('prints $value as $printed', ({ value, printed }) => {
+    expect(fmtDp(value)).toBe(printed);
   });
 });
 
@@ -133,5 +178,53 @@ describe('formatDollarAbbrev', () => {
     expect(formatDollarAbbrev(1_000_000_000)).toBe('$1.00B');
     expect(formatDollarAbbrev(1_500_000_000)).toBe('$1.50B');
     expect(formatDollarAbbrev(-2_345_000_000)).toBe('-$2.35B');
+  });
+
+  // Repo-wide call 6: round first, then pick the unit and the sign from the
+  // rounded figure.
+  it.each([
+    { value: -0.4, printed: '$0' },
+    { value: -0.6, printed: '-$1' },
+    { value: 999.4, printed: '$999' },
+    { value: 999.6, printed: '$1K' },
+    { value: -999.6, printed: '-$1K' },
+    { value: 999_500, printed: '$1.0M' },
+    { value: -999_500, printed: '-$1.0M' },
+    { value: 999_940_000, printed: '$999.9M' },
+    { value: 999_960_000, printed: '$1.00B' },
+    { value: -999_960_000, printed: '-$1.00B' },
+  ])('prints $value as $printed', ({ value, printed }) => {
+    expect(formatDollarAbbrev(value)).toBe(printed);
+  });
+});
+
+describe('formatSignedDollar', () => {
+  // The flow-premium style used by db-flow.ts and db-claude-tools.ts: always
+  // signed, "+$0" for zero, B with one decimal (formatDollarAbbrev has no plus
+  // and two B decimals). Repo-wide call 6: it rounds first, then picks the
+  // unit and the sign from the rounded figure.
+  it.each([
+    { value: 2_500_000_000, printed: '+$2.5B' },
+    { value: -1_200_000_000, printed: '-$1.2B' },
+    { value: 1_000_000_000, printed: '+$1.0B' },
+    { value: -140_000_000, printed: '-$140.0M' },
+    { value: 1_000_000, printed: '+$1.0M' },
+    { value: 999_960_000, printed: '+$1.0B' },
+    { value: -999_960_000, printed: '-$1.0B' },
+    { value: 999_940_000, printed: '+$999.9M' },
+    { value: 999_600, printed: '+$1.0M' },
+    { value: -999_600, printed: '-$1.0M' },
+    { value: 999_400, printed: '+$999K' },
+    { value: -500_000, printed: '-$500K' },
+    { value: 1_500, printed: '+$2K' },
+    { value: 999.6, printed: '+$1K' },
+    { value: -999.6, printed: '-$1K' },
+    { value: 999.4, printed: '+$999' },
+    { value: -0.6, printed: '-$1' },
+    { value: -0.4, printed: '+$0' },
+    { value: 0.4, printed: '+$0' },
+    { value: 0, printed: '+$0' },
+  ])('prints $value as $printed', ({ value, printed }) => {
+    expect(formatSignedDollar(value)).toBe(printed);
   });
 });

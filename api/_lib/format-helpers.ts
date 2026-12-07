@@ -1,16 +1,16 @@
 /**
- * Claude-facing string formatters extracted from their reinvented homes
- * across `api/_lib/`. Every function in here is pure, side-effect free,
- * and stable across calls — they exist so prompt-context formatters get
- * consistent output without each module rolling its own.
+ * Claude-facing string formatters shared by the prompt-context modules in
+ * `api/_lib/`. Every function in here is pure, side-effect free, and stable
+ * across calls — they exist so the prompt text a number lands in is the same
+ * wherever it is printed, without each module rolling its own.
  *
- * Origin notes (capture point of each function's existing semantics so
- * Phase 5d adoption can swap call sites without changing prompt text):
+ * Who prints through each (extracted in Phase 1c of
+ * docs/superpowers/specs/api-refactor-2026-05-02.md):
  *
- *   - fmtPct           — futures-context.ts: percent already in 0–100 units.
- *                         uw-deltas.ts has a SECOND formatPct that takes a
- *                         decimal (0.1 → "+10.0%"). We preserve both
- *                         shapes via `opts.fromDecimal`.
+ *   - fmtPct           — cross-asset-regime.ts, futures-context.ts,
+ *                         uw-deltas.ts, vix-divergence.ts. Percent in 0–100
+ *                         units; `opts.fromDecimal` multiplies a decimal
+ *                         (0.1 → "+10.0%") first.
  *   - fmtPrice         — futures-context.ts: locale-formatted with fixed
  *                         decimal count.
  *   - formatSigned     — uw-deltas.ts. Adds a leading '+' when v >= 0.
@@ -18,17 +18,48 @@
  *                         (5.0K / 12.5M / 1.2B). Always non-negative — caller
  *                         passes Math.abs() or already-positive sums.
  *   - formatDollarAbbrev — uw-deltas.ts: signed dollar abbrev
- *                         ("-$1.5M" / "+$2.0B" — note the higher-precision
- *                         B-suffix).
+ *                         ("-$1.5M" / "$2.0B" — note the higher-precision
+ *                         B-suffix and no '+').
+ *   - formatSignedDollar — db-flow.ts, db-claude-tools.ts: flow premium,
+ *                         always signed ("+$1.0M" / "-$500K" / "+$0").
  *
- * Adoption is staged — see Phase 5d in
- * docs/superpowers/specs/api-refactor-2026-05-02.md. This module is
- * greenfield; no consumer migrates here.
- *
- * Phase 1c of the refactor.
+ * Rounding (repo-wide call 6): every function rounds first, then takes its
+ * unit and its sign from the rounded figure, so 999,500 prints "1.0M" (never
+ * "1000K") and -0.4 never prints "-0".
  */
 
 const NA = 'N/A';
+
+/**
+ * The magnitude `abs` as "750" / "6K" / "12.5M" / "1.2B", the unit chosen
+ * after rounding: 999.6 is "1K", 999,500 is "1.0M", 999,960,000 is "1.0B".
+ * `billionDigits` is the B suffix's precision (the one place the callers differ).
+ */
+function abbreviateMagnitude(abs: number, billionDigits: number): string {
+  const whole = Number(abs.toFixed(0));
+  const thousands = Number((abs / 1_000).toFixed(0));
+  const millions = Number((abs / 1_000_000).toFixed(1));
+  if (millions >= 1_000)
+    return `${(abs / 1_000_000_000).toFixed(billionDigits)}B`;
+  if (thousands >= 1_000) return `${millions.toFixed(1)}M`;
+  if (whole >= 1_000) return `${thousands}K`;
+  return `${whole}`;
+}
+
+/** True when `value` is negative and still non-zero after rounding to whole units. */
+function isNegativeAfterRounding(value: number): boolean {
+  return value < 0 && Number(value.toFixed(0)) !== 0;
+}
+
+/**
+ * `value` to `digits` decimals with a leading '+' for a non-negative figure.
+ * The sign comes from the rounded figure: -0.001 at 2 digits is "+0.00",
+ * never "-0.00" (`(-0).toFixed(2)` is "0.00").
+ */
+function signedFixed(value: number, digits: number): string {
+  const rounded = Number(value.toFixed(digits));
+  return `${rounded >= 0 ? '+' : ''}${rounded.toFixed(digits)}`;
+}
 
 // ── Percent ────────────────────────────────────────────────
 
@@ -50,9 +81,7 @@ export function fmtPct(
 ): string {
   if (value == null || !Number.isFinite(value)) return NA;
   const { digits = 2, fromDecimal = false } = opts;
-  const v = fromDecimal ? value * 100 : value;
-  const sign = v >= 0 ? '+' : '';
-  return `${sign}${v.toFixed(digits)}%`;
+  return `${signedFixed(fromDecimal ? value * 100 : value, digits)}%`;
 }
 
 // ── Price ──────────────────────────────────────────────────
@@ -90,9 +119,7 @@ export function formatSigned(
   opts: { digits?: number } = {},
 ): string {
   if (value == null || !Number.isFinite(value)) return NA;
-  const digits = opts.digits ?? 2;
-  const sign = value >= 0 ? '+' : '';
-  return `${sign}${value.toFixed(digits)}`;
+  return signedFixed(value, opts.digits ?? 2);
 }
 
 // ── Dark-pool premium scaling ──────────────────────────────
@@ -111,11 +138,7 @@ export function formatSigned(
  */
 export function fmtDp(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return NA;
-  const abs = Math.abs(value);
-  if (abs >= 1_000_000_000) return `${(abs / 1_000_000_000).toFixed(1)}B`;
-  if (abs >= 1_000_000) return `${(abs / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `${(abs / 1_000).toFixed(0)}K`;
-  return abs.toFixed(0);
+  return abbreviateMagnitude(Math.abs(value), 1);
 }
 
 // ── Signed dollar abbreviation ─────────────────────────────
@@ -133,11 +156,23 @@ export function fmtDp(value: number | null | undefined): string {
  */
 export function formatDollarAbbrev(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return NA;
-  const abs = Math.abs(value);
-  const sign = value < 0 ? '-' : '';
-  if (abs >= 1_000_000_000)
-    return `${sign}$${(abs / 1_000_000_000).toFixed(2)}B`;
-  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(0)}K`;
-  return `${sign}$${abs.toFixed(0)}`;
+  const sign = isNegativeAfterRounding(value) ? '-' : '';
+  return `${sign}$${abbreviateMagnitude(Math.abs(value), 2)}`;
+}
+
+// ── Signed flow premium ────────────────────────────────────
+
+/**
+ * Flow premium (NCP / NPP) with an always-present sign, as db-flow.ts and
+ * db-claude-tools.ts print it. Unlike `formatDollarAbbrev` there is a '+' on a
+ * non-negative figure (zero is "+$0") and the B suffix has one decimal.
+ *
+ *   formatSignedDollar(150_000_000)   → '+$150.0M'
+ *   formatSignedDollar(-500_000)      → '-$500K'
+ *   formatSignedDollar(999_600)       → '+$1.0M'  (not '+$1000K')
+ *   formatSignedDollar(-0.4)          → '+$0'     (not '-$0')
+ */
+export function formatSignedDollar(value: number): string {
+  const sign = isNegativeAfterRounding(value) ? '-' : '+';
+  return `${sign}$${abbreviateMagnitude(Math.abs(value), 1)}`;
 }
