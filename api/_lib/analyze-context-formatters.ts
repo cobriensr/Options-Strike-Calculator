@@ -218,9 +218,12 @@ export function formatMarketInternalsForClaude(
 
 // ── Prior-day flow ────────────────────────────────────────────────────
 
+// UW defines `ncp` and `npp` both as ask-side minus bid-side premium, so call
+// buying with put selling (ncp > npp) is the bullish tape. The 14 DTE chain
+// block (`fetchDirectionalChainContext`) reads it the same way.
 function formatNetFlow(ncp: number, npp: number): string {
   const net = ncp - npp;
-  const dir = net < 0 ? 'bull' : 'bear';
+  const dir = net > 0 ? 'bull' : 'bear';
   const absNet = Math.abs(net);
   const label =
     absNet >= 1e9
@@ -255,8 +258,8 @@ function findMiddayRow(rows: FlowRow[]): FlowRow {
  * - SUSTAINED  — same direction, relatively flat arc (< 1.5× peak/close ratio)
  */
 function classifySessionType(arc: TideArc): string {
-  const openBull = arc.open.ncp < arc.open.npp;
-  const closeBull = arc.close.ncp < arc.close.npp;
+  const openBull = arc.open.ncp > arc.open.npp;
+  const closeBull = arc.close.ncp > arc.close.npp;
 
   if (openBull !== closeBull) return 'REVERSAL';
 
@@ -279,7 +282,7 @@ function buildPriorFlowTrend(dayData: DayFlowData[]): string {
       if (!day.tideArc) return null;
       const { close } = day.tideArc;
       return {
-        bullish: close.ncp < close.npp,
+        bullish: close.ncp > close.npp,
         strength: Math.abs(close.ncp - close.npp),
         sessionType: classifySessionType(day.tideArc),
       };
@@ -305,7 +308,7 @@ function buildPriorFlowTrend(dayData: DayFlowData[]): string {
   const sourcesAligned = SECONDARY_FLOW_SOURCES.every((src) => {
     const row = recentDay.secondarySources[src];
     if (!row) return true;
-    return row.ncp < row.npp === last.bullish;
+    return row.ncp > row.npp === last.bullish;
   });
 
   let trend: string;
@@ -402,7 +405,7 @@ export async function formatPriorDayFlowForClaude(
       const middayLabel = formatNetFlow(midday.ncp, midday.npp);
       const closeLabel = formatNetFlow(close.ncp, close.npp);
       const sessionType = classifySessionType(day.tideArc);
-      const closeBull = close.ncp < close.npp;
+      const closeBull = close.ncp > close.npp;
       const closeDir = closeBull ? 'bullish' : 'bearish';
       lines.push(
         `Market Tide Arc: Open ${openLabel} → Midday ${middayLabel} → Close ${closeLabel}`,

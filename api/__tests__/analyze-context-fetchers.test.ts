@@ -420,8 +420,9 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
     expect(await fetchEconomicCalendarContext('2026-04-29')).toBeNull();
   });
 
-  it('fetchDirectionalChainContext returns null on schwabFetch throw', async () => {
-    vi.mocked(schwabFetch).mockRejectedValueOnce(new Error('Schwab down'));
+  it('fetchDirectionalChainContext returns null, logs and reports on schwabFetch throw', async () => {
+    const failure = new Error('Schwab down');
+    vi.mocked(schwabFetch).mockRejectedValueOnce(failure);
     const result = await fetchDirectionalChainContext(
       'midday',
       { isBacktest: false },
@@ -429,6 +430,12 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
       50,
     );
     expect(result).toBeNull();
+    expect(logger.error).toHaveBeenCalledWith(
+      { err: failure },
+      'Failed to fetch 14 DTE chain for directional opportunity',
+    );
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(Sentry.captureException).toHaveBeenCalledWith(failure);
   });
 
   it('fetchCrossAssetRegimeBlock returns null on throw', async () => {
@@ -798,7 +805,7 @@ describe('analyze-context-fetchers — outcome discrimination', () => {
     expect(await fetchMaxPainContext({}, '2026-04-29')).toBeNull();
   });
 
-  it('fetchDirectionalChainContext returns null when Schwab returns ok:false', async () => {
+  it('fetchDirectionalChainContext returns null and warns with the status when Schwab returns ok:false', async () => {
     vi.mocked(schwabFetch).mockResolvedValueOnce({
       ok: false,
       status: 401,
@@ -810,6 +817,12 @@ describe('analyze-context-fetchers — outcome discrimination', () => {
       50,
     );
     expect(result).toBeNull();
+    expect(logger.warn).toHaveBeenCalledWith(
+      { status: 401 },
+      '14 DTE chain fetch failed — Schwab auth may be unavailable',
+    );
+    // A Schwab refusal is a warning, not an exception to report.
+    expect(Sentry.captureException).not.toHaveBeenCalled();
   });
 });
 
@@ -1394,7 +1407,9 @@ describe('analyze-context-fetchers — 14DTE 50Δ chain picker', () => {
     expect(result).toContain(
       '## 14 DTE SPX Call Chain (2026-05-13 expiry, 40-65Δ range)',
     );
-    expect(result).toContain('Flow direction: BULLISH');
+    expect(result).toContain(
+      'Flow direction: BULLISH (Market Tide NCP vs NPP).',
+    );
     expect(result).toContain('6600C');
     expect(result).toContain('Bid $12.50');
     expect(result).toContain('Ask $13.50');

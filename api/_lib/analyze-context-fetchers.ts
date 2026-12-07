@@ -956,7 +956,7 @@ export async function fetchDirectionalChainContext(
     );
     return (
       `## ${dte} DTE SPX ${side} Chain (${expDate} expiry, 40-65Δ range)\n` +
-      `Flow direction: ${flowDirection.toUpperCase()} (from Market Tide NCP). ` +
+      `Flow direction: ${flowDirection.toUpperCase()} (Market Tide NCP vs NPP). ` +
       `Showing ${side.toLowerCase()}s only.\n` +
       lines.join('\n')
     );

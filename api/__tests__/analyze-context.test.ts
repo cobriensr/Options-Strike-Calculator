@@ -440,18 +440,6 @@ describe('buildAnalysisContext — no ML Calibration Update section', () => {
     mockSql.mockImplementation(staleRowFor);
     mockSql.query.mockReset();
     mockSql.query.mockImplementation(staleRowFor);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 404,
-        text: () => Promise.resolve(''),
-      }),
-    );
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
   });
 
   it('adds no ML Calibration Update section, whatever the ml_findings row holds', async () => {
@@ -516,14 +504,6 @@ describe('buildAnalysisContext', () => {
     mockLogger.error.mockReset();
     mockSql.mockReset();
     mockSql.mockResolvedValue([]);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 404,
-        text: () => Promise.resolve(''),
-      }),
-    );
   });
 
   it('includes image blocks with labels', async () => {
@@ -555,7 +535,6 @@ describe('buildAnalysisContext', () => {
       type: 'text',
       text: '[Image 2: Unlabeled]',
     });
-    vi.unstubAllGlobals();
   });
 
   it('defaults to entry mode when not specified', async () => {
@@ -568,7 +547,6 @@ describe('buildAnalysisContext', () => {
       (b) => b.type === 'text' && b.text.includes('PRE-TRADE ENTRY'),
     );
     expect(textBlock).toBeDefined();
-    vi.unstubAllGlobals();
   });
 
   it('sets midday mode correctly', async () => {
@@ -582,7 +560,6 @@ describe('buildAnalysisContext', () => {
       (b) => b.type === 'text' && b.text.includes('MID-DAY RE-ANALYSIS'),
     );
     expect(textBlock).toBeDefined();
-    vi.unstubAllGlobals();
   });
 
   it('sets review mode correctly', async () => {
@@ -596,7 +573,6 @@ describe('buildAnalysisContext', () => {
       (b) => b.type === 'text' && b.text.includes('END-OF-DAY REVIEW'),
     );
     expect(textBlock).toBeDefined();
-    vi.unstubAllGlobals();
   });
 
   it('renders affirmative FLAT positions block in midday when getLatestPositions returns null', async () => {
@@ -620,7 +596,6 @@ describe('buildAnalysisContext', () => {
     expect(text).toContain('2026-04-20');
     // Should NOT accidentally render the live-Schwab header
     expect(text).not.toContain('Current Open Positions (live from Schwab)');
-    vi.unstubAllGlobals();
   });
 
   it('does NOT render FLAT positions block in review mode', async () => {
@@ -640,7 +615,6 @@ describe('buildAnalysisContext', () => {
         b.text.includes('NONE.'),
     );
     expect(flatBlock).toBeUndefined();
-    vi.unstubAllGlobals();
   });
 
   it('lists QQQ Net Flow as unavailable only when its fetch produced nothing', async () => {
@@ -674,7 +648,6 @@ describe('buildAnalysisContext', () => {
       vi.mocked(db.formatFlowDataForClaude).mockReset();
       vi.mocked(db.formatFlowDataForClaude).mockReturnValue(null);
     }
-    vi.unstubAllGlobals();
   });
 
   it('omits the NYSE Market Internals block when no row is stored for the day, and lists it as unavailable', async () => {
@@ -750,7 +723,6 @@ describe('buildAnalysisContext', () => {
     // Microstructure (Databento top-of-book / OFI) was removed with no
     // substitute — it must not be advertised as a failed source.
     expect(text).not.toContain('Microstructure');
-    vi.unstubAllGlobals();
   });
 
   it('forwards the entry-time cutoff (asOf) and SPX to the futures formatter', async () => {
@@ -772,7 +744,6 @@ describe('buildAnalysisContext', () => {
       5700,
       parseEntryTimeAsUtc('10:30 AM CT', '2026-04-06'),
     );
-    vi.unstubAllGlobals();
   });
 
   describe('the stored cone is read as of the entry time', () => {
@@ -803,7 +774,6 @@ describe('buildAnalysisContext', () => {
       expect(reads).toHaveLength(1);
       expect(reads[0]).toContain('2026-04-06');
       expect(reads[0]).toContain(asOf);
-      vi.unstubAllGlobals();
     });
 
     it('binds no cutoff when there is no entry time', async () => {
@@ -818,7 +788,6 @@ describe('buildAnalysisContext', () => {
       const reads = coneReads();
       expect(reads).toHaveLength(1);
       expect(reads[0]).toContain(null);
-      vi.unstubAllGlobals();
     });
   });
 
@@ -844,7 +813,6 @@ describe('buildAnalysisContext', () => {
     expect(text).not.toContain('- Futures Context');
     expect(text).not.toContain('Microstructure');
     expect(text).not.toMatch(/\bOFI\b/);
-    vi.unstubAllGlobals();
   });
 
   it('renders the new cross-asset / volume-profile / VIX-divergence / UW-deltas sections when fetchers return data', async () => {
@@ -916,7 +884,6 @@ describe('buildAnalysisContext', () => {
         '- UW Deltas (dark pool / GEX / whale / ETF tide)',
       );
     }
-    vi.unstubAllGlobals();
   });
 
   it('returns empty lessonsBlock when lessons fetch fails', async () => {
@@ -937,7 +904,6 @@ describe('buildAnalysisContext', () => {
     expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledWith(
       expect.any(Error),
     );
-    vi.unstubAllGlobals();
   });
 
   it('captures to Sentry when the positions fetch fails (midday)', async () => {
@@ -966,7 +932,6 @@ describe('buildAnalysisContext', () => {
     expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledWith(
       expect.any(Error),
     );
-    vi.unstubAllGlobals();
   });
 
   it('names a missing per-strike block "GEXBot Taker-Flow Greeks" after the cutover', async () => {
@@ -987,7 +952,6 @@ describe('buildAnalysisContext', () => {
       .join('\n');
     expect(text).toContain('- GEXBot Taker-Flow Greeks (latest 10-min slice)');
     expect(text).not.toContain('- Periscope Exposure (latest 10-min slice)');
-    vi.unstubAllGlobals();
   });
 
   it('names the Net GEX Heatmap source table it actually reads (m4)', async () => {
@@ -1006,7 +970,6 @@ describe('buildAnalysisContext', () => {
     const block = text.slice(start, text.indexOf('HEATMAP-BODY', start));
     expect(block).toContain('from the strike_exposures table');
     expect(block).not.toContain('greek_exposure_strike');
-    vi.unstubAllGlobals();
   });
 
   it('captures to Sentry when the periscope context build fails', async () => {
@@ -1035,7 +998,6 @@ describe('buildAnalysisContext', () => {
     expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledWith(
       expect.any(Error),
     );
-    vi.unstubAllGlobals();
   });
 
   /**
@@ -1108,7 +1070,6 @@ describe('buildAnalysisContext', () => {
     expect(block).not.toMatch(
       /MM-attributed|structured equivalent|Market Maker Exposures Table|negated/,
     );
-    vi.unstubAllGlobals();
   });
 
   it('keeps the UW-calibrated read for a UW Periscope (scraper-era) block', async () => {
@@ -1135,7 +1096,6 @@ describe('buildAnalysisContext', () => {
     expect(block).not.toMatch(/do not fade|vol-extension/i);
     expect(block).not.toContain('periscope skill');
     expect(block).not.toContain('CONTEXT ONLY');
-    vi.unstubAllGlobals();
   });
 
   it('spells the GEXBot cutover in the prompt and the block the same as PERISCOPE_GEXBOT_CUTOVER', async () => {
@@ -1158,7 +1118,6 @@ describe('buildAnalysisContext', () => {
       '## Periscope Exposure — UW Periscope',
     );
     expect(block).toContain(text);
-    vi.unstubAllGlobals();
   });
 
   it('treats a block of unknown source as context only and not as Periscope', async () => {
@@ -1173,7 +1132,6 @@ describe('buildAnalysisContext', () => {
     expect(block).toContain('CONTEXT ONLY');
     expect(block).not.toMatch(UW_USAGE);
     expect(block).not.toMatch(PERISCOPE_TITLE);
-    vi.unstubAllGlobals();
   });
 
   it('limits the "CONFIRMED MM exposure" note to uploaded UW Periscope screenshots', async () => {
@@ -1198,7 +1156,6 @@ describe('buildAnalysisContext', () => {
     expect(block).toContain(
       'The GEXBot Taker-Flow Greeks block is taker flow and confirms nothing about MM exposure.',
     );
-    vi.unstubAllGlobals();
   });
 
   it("describes the GEX Landscape bias as built on GEXBot's 1-minute capture", async () => {
@@ -1217,7 +1174,6 @@ describe('buildAnalysisContext', () => {
     expect(block).toContain("GEXBot's 1-minute capture");
     expect(block).toContain('taker-side sign');
     expect(block).not.toMatch(/smoothing|dealer|negated/);
-    vi.unstubAllGlobals();
   });
 
   // The block's text from "using GEXBot's 1-minute capture" on. Both variants
@@ -1237,7 +1193,6 @@ describe('buildAnalysisContext', () => {
       selectedDate: '2026-11-21',
       ...extra,
     });
-    vi.unstubAllGlobals();
     return result.content
       .map((b) => (b.type === 'text' ? b.text : ''))
       .join('\n');
@@ -1328,7 +1283,6 @@ describe('buildAnalysisContext', () => {
     });
 
     expect(result.darkPoolClusters).toBeNull();
-    vi.unstubAllGlobals();
   });
 });
 
@@ -1601,11 +1555,13 @@ describe('formatPriorDayFlowForClaude', () => {
   });
 
   it('formats a single prior day and includes arc + session type', async () => {
-    // Three market_tide rows: open (14 UTC), midday (17 UTC), close (20 UTC)
+    // Three market_tide rows: open (14 UTC), midday (17 UTC), close (20 UTC).
+    // UW defines ncp and npp both as ask-side minus bid-side premium, so
+    // call buying with put selling (ncp > npp) is bull, the reverse is bear.
     const tideRows = [
-      row('market_tide', -800000000, -200000000, '2026-04-09', 14), // open: bull
-      row('market_tide', -2500000000, -300000000, '2026-04-09', 17), // midday: bull
-      row('market_tide', -1100000000, -250000000, '2026-04-09', 20), // close: bull
+      row('market_tide', -200000000, -800000000, '2026-04-09', 14), // open: bull
+      row('market_tide', -300000000, -2500000000, '2026-04-09', 17), // midday: bull
+      row('market_tide', -250000000, -1100000000, '2026-04-09', 20), // close: bull
     ];
     const sql = makeSql([
       [{ date: '2026-04-09' }], // dateRows
@@ -1616,17 +1572,19 @@ describe('formatPriorDayFlowForClaude', () => {
     expect(result).not.toBeNull();
     expect(result).toContain('Prior-Day Flow Trend');
     expect(result).toContain('2026-04-09');
-    expect(result).toContain('Market Tide Arc:');
-    expect(result).toContain('Session Type:');
+    expect(result).toContain(
+      'Market Tide Arc: Open +600M bull → Midday +2.2B bull → Close +850M bull',
+    );
+    expect(result).toContain('Session Type: FADE — bullish close');
     expect(result).toContain('bullish');
   });
 
   it('classifies FADE when midday peak is ≥ 2× close magnitude', async () => {
     // close mag = 0.5B, midday mag = 2.1B → ratio = 4.2 → FADE
     const tideRows = [
-      row('market_tide', -500000000, -200000000, '2026-04-09', 14), // open bull, 0.3B
-      row('market_tide', -2200000000, -100000000, '2026-04-09', 17), // midday bull, 2.1B
-      row('market_tide', -600000000, -100000000, '2026-04-09', 20), // close bull, 0.5B
+      row('market_tide', -200000000, -500000000, '2026-04-09', 14), // open bull, 0.3B
+      row('market_tide', -100000000, -2200000000, '2026-04-09', 17), // midday bull, 2.1B
+      row('market_tide', -100000000, -600000000, '2026-04-09', 20), // close bull, 0.5B
     ];
     const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
     const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
@@ -1635,31 +1593,33 @@ describe('formatPriorDayFlowForClaude', () => {
   });
 
   it('classifies REVERSAL when open and close are in opposite directions', async () => {
-    // open: bull (ncp < npp); close: bear (ncp > npp)
+    // open: bull (ncp > npp); close: bear (ncp < npp)
     const tideRows = [
-      row('market_tide', -1500000000, -400000000, '2026-04-09', 14), // open bull
-      row('market_tide', -2000000000, -300000000, '2026-04-09', 17), // midday bull
-      row('market_tide', 300000000, -1800000000, '2026-04-09', 20), // close bear (ncp > npp)
+      row('market_tide', -400000000, -1500000000, '2026-04-09', 14), // open bull
+      row('market_tide', -300000000, -2000000000, '2026-04-09', 17), // midday bull
+      row('market_tide', -1800000000, 300000000, '2026-04-09', 20), // close bear (ncp < npp)
     ];
     const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
     const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
     expect(result).not.toBeNull();
     expect(result).toContain('REVERSAL');
+    expect(result).toContain('Close -2.1B bear');
+    expect(result).toContain('Session Type: REVERSAL — bearish close');
   });
 
   it('identifies strengthening bullish trend across 2 days', async () => {
-    // Day 1 (2026-04-08): close net -1.3B bullish
-    // Day 2 (2026-04-09): close net -1.7B bullish — stronger
+    // Day 1 (2026-04-08): close net +1.3B bullish (ncp - npp)
+    // Day 2 (2026-04-09): close net +1.7B bullish — stronger
     // Call order: dateRows, tide-d09, tide-d08, sec-d09, sec-d08
     const tideD09 = [
-      row('market_tide', -2200000000, -500000000, '2026-04-09', 14),
-      row('market_tide', -2500000000, -500000000, '2026-04-09', 17),
-      row('market_tide', -2200000000, -500000000, '2026-04-09', 20), // close net -1.7B
+      row('market_tide', -500000000, -2200000000, '2026-04-09', 14),
+      row('market_tide', -500000000, -2500000000, '2026-04-09', 17),
+      row('market_tide', -500000000, -2200000000, '2026-04-09', 20), // close net +1.7B
     ];
     const tideD08 = [
-      row('market_tide', -1500000000, -400000000, '2026-04-08', 14),
-      row('market_tide', -1600000000, -400000000, '2026-04-08', 17),
-      row('market_tide', -1800000000, -500000000, '2026-04-08', 20), // close net -1.3B
+      row('market_tide', -400000000, -1500000000, '2026-04-08', 14),
+      row('market_tide', -400000000, -1600000000, '2026-04-08', 17),
+      row('market_tide', -500000000, -1800000000, '2026-04-08', 20), // close net +1.3B
     ];
     const sql = makeSql([
       [{ date: '2026-04-09' }, { date: '2026-04-08' }], // dateRows (newest first)
@@ -1676,17 +1636,17 @@ describe('formatPriorDayFlowForClaude', () => {
   });
 
   it('identifies reversing trend when close direction flips across days', async () => {
-    // Day 1 (2026-04-08): close bullish (ncp < npp)
-    // Day 2 (2026-04-09): close bearish (ncp > npp)
+    // Day 1 (2026-04-08): close bullish (ncp > npp)
+    // Day 2 (2026-04-09): close bearish (ncp < npp)
     const tideD09 = [
-      row('market_tide', -500000000, -1800000000, '2026-04-09', 14), // open bear
-      row('market_tide', -400000000, -2100000000, '2026-04-09', 17), // midday bear
-      row('market_tide', -200000000, -1800000000, '2026-04-09', 20), // close bear
+      row('market_tide', -1800000000, -500000000, '2026-04-09', 14), // open bear
+      row('market_tide', -2100000000, -400000000, '2026-04-09', 17), // midday bear
+      row('market_tide', -1800000000, -200000000, '2026-04-09', 20), // close bear
     ];
     const tideD08 = [
-      row('market_tide', -1800000000, -500000000, '2026-04-08', 14), // open bull
-      row('market_tide', -2000000000, -400000000, '2026-04-08', 17), // midday bull
-      row('market_tide', -1800000000, -500000000, '2026-04-08', 20), // close bull
+      row('market_tide', -500000000, -1800000000, '2026-04-08', 14), // open bull
+      row('market_tide', -400000000, -2000000000, '2026-04-08', 17), // midday bull
+      row('market_tide', -500000000, -1800000000, '2026-04-08', 20), // close bull
     ];
     const sql = makeSql([
       [{ date: '2026-04-09' }, { date: '2026-04-08' }],
@@ -1701,17 +1661,17 @@ describe('formatPriorDayFlowForClaude', () => {
   });
 
   it('reads a close that flips from bearish to bullish as reversing to bullish', async () => {
-    // Day 1 (2026-04-08): close bearish (ncp > npp)
-    // Day 2 (2026-04-09): close bullish (ncp < npp)
+    // Day 1 (2026-04-08): close bearish (ncp < npp)
+    // Day 2 (2026-04-09): close bullish (ncp > npp)
     const tideD09 = [
-      row('market_tide', -1800000000, -500000000, '2026-04-09', 14), // open bull
-      row('market_tide', -2000000000, -400000000, '2026-04-09', 17), // midday bull
-      row('market_tide', -1800000000, -500000000, '2026-04-09', 20), // close bull
+      row('market_tide', -500000000, -1800000000, '2026-04-09', 14), // open bull
+      row('market_tide', -400000000, -2000000000, '2026-04-09', 17), // midday bull
+      row('market_tide', -500000000, -1800000000, '2026-04-09', 20), // close bull
     ];
     const tideD08 = [
-      row('market_tide', -500000000, -1800000000, '2026-04-08', 14), // open bear
-      row('market_tide', -400000000, -2100000000, '2026-04-08', 17), // midday bear
-      row('market_tide', -200000000, -1800000000, '2026-04-08', 20), // close bear
+      row('market_tide', -1800000000, -500000000, '2026-04-08', 14), // open bear
+      row('market_tide', -2100000000, -400000000, '2026-04-08', 17), // midday bear
+      row('market_tide', -1800000000, -200000000, '2026-04-08', 20), // close bear
     ];
     const sql = makeSql([
       [{ date: '2026-04-09' }, { date: '2026-04-08' }],
@@ -1727,9 +1687,9 @@ describe('formatPriorDayFlowForClaude', () => {
 
   it('includes a Trend summary line', async () => {
     const tideRows = [
-      row('market_tide', -1000000000, -300000000, '2026-04-09', 14),
-      row('market_tide', -1200000000, -300000000, '2026-04-09', 17),
-      row('market_tide', -1000000000, -300000000, '2026-04-09', 20),
+      row('market_tide', -300000000, -1000000000, '2026-04-09', 14),
+      row('market_tide', -300000000, -1200000000, '2026-04-09', 17),
+      row('market_tide', -300000000, -1000000000, '2026-04-09', 20),
     ];
     const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
     const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
@@ -1738,15 +1698,15 @@ describe('formatPriorDayFlowForClaude', () => {
 
   it('shows secondary source confirmation when available', async () => {
     const tideRows = [
-      row('market_tide', -1000000000, -300000000, '2026-04-09', 14),
-      row('market_tide', -1200000000, -300000000, '2026-04-09', 17),
-      row('market_tide', -1000000000, -300000000, '2026-04-09', 20),
+      row('market_tide', -300000000, -1000000000, '2026-04-09', 14),
+      row('market_tide', -300000000, -1200000000, '2026-04-09', 17),
+      row('market_tide', -300000000, -1000000000, '2026-04-09', 20),
     ];
     const secRows = [
       {
         source: 'spx_flow',
-        ncp: -220000000,
-        npp: -80000000,
+        ncp: -80000000,
+        npp: -220000000,
         date: '2026-04-09',
         created_at: new Date(),
       },
@@ -1754,7 +1714,7 @@ describe('formatPriorDayFlowForClaude', () => {
     const sql = makeSql([[{ date: '2026-04-09' }], tideRows, secRows]);
     const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
     expect(result).toContain('Confirmation:');
-    expect(result).toContain('SPX Flow');
+    expect(result).toContain('SPX Flow: +140M bull');
   });
 
   it('handles no market_tide rows for a prior date gracefully', async () => {
@@ -1771,9 +1731,9 @@ describe('formatPriorDayFlowForClaude', () => {
   it('classifies SUSTAINED when arc ratio is < 1.5', async () => {
     // close mag = 1.0B, midday mag = 1.2B → ratio = 1.2 → SUSTAINED
     const tideRows = [
-      row('market_tide', -1500000000, -400000000, '2026-04-09', 14), // open bull
-      row('market_tide', -1800000000, -600000000, '2026-04-09', 17), // midday: 1.2B
-      row('market_tide', -1200000000, -200000000, '2026-04-09', 20), // close: 1.0B
+      row('market_tide', -400000000, -1500000000, '2026-04-09', 14), // open bull
+      row('market_tide', -600000000, -1800000000, '2026-04-09', 17), // midday: 1.2B
+      row('market_tide', -200000000, -1200000000, '2026-04-09', 20), // close: 1.0B
     ];
     const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
     const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
@@ -1783,9 +1743,9 @@ describe('formatPriorDayFlowForClaude', () => {
   it('classifies TREND DAY when arc ratio is >= 1.5 and < 2', async () => {
     // close mag = 1.0B, midday mag = 1.6B → ratio = 1.6 → TREND DAY
     const tideRows = [
-      row('market_tide', -1500000000, -400000000, '2026-04-09', 14), // open bull
-      row('market_tide', -1800000000, -200000000, '2026-04-09', 17), // midday: 1.6B
-      row('market_tide', -1100000000, -100000000, '2026-04-09', 20), // close: 1.0B
+      row('market_tide', -400000000, -1500000000, '2026-04-09', 14), // open bull
+      row('market_tide', -200000000, -1800000000, '2026-04-09', 17), // midday: 1.6B
+      row('market_tide', -100000000, -1100000000, '2026-04-09', 20), // close: 1.0B
     ];
     const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
     const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
@@ -1794,23 +1754,24 @@ describe('formatPriorDayFlowForClaude', () => {
 
   it('returns single-prior-day trend message with no-trend note', async () => {
     const tideRows = [
-      row('market_tide', -1000000000, -300000000, '2026-04-09', 14),
-      row('market_tide', -1000000000, -300000000, '2026-04-09', 17),
-      row('market_tide', -1000000000, -300000000, '2026-04-09', 20),
+      row('market_tide', -300000000, -1000000000, '2026-04-09', 14),
+      row('market_tide', -300000000, -1000000000, '2026-04-09', 17),
+      row('market_tide', -300000000, -1000000000, '2026-04-09', 20),
     ];
     const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
     const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+    expect(result).toContain('Market Tide was bullish (SUSTAINED');
     expect(result).toContain('single prior day');
   });
 
   it('classifies SUSTAINED when close magnitude is 0', async () => {
-    // Both open and close bear (ncp >= npp), close has ncp === npp → magnitude 0 → SUSTAINED
-    // open: ncp = -100M, npp = -500M → openBull = (-100M < -500M) = false (bear)
-    // close: ncp = 0, npp = 0 → closeBull = (0 < 0) = false (bear), closeMag = 0
+    // Both open and close bear (ncp <= npp), close has ncp === npp → magnitude 0 → SUSTAINED
+    // open: ncp = -500M, npp = -100M → openBull = (-500M > -100M) = false (bear)
+    // close: ncp = 0, npp = 0 → closeBull = (0 > 0) = false (bear), closeMag = 0
     // openBull === closeBull (both false) → no REVERSAL → closeMag=0 → SUSTAINED
     const correctedRows = [
-      row('market_tide', -100000000, -500000000, '2026-04-09', 14), // open bear
-      row('market_tide', -100000000, -500000000, '2026-04-09', 17), // midday bear
+      row('market_tide', -500000000, -100000000, '2026-04-09', 14), // open bear
+      row('market_tide', -500000000, -100000000, '2026-04-09', 17), // midday bear
       row('market_tide', 0, 0, '2026-04-09', 20), // close: both 0 → mag=0 → SUSTAINED
     ];
     const sql = makeSql([[{ date: '2026-04-09' }], correctedRows, []]);
@@ -1818,51 +1779,57 @@ describe('formatPriorDayFlowForClaude', () => {
     expect(result).toContain('SUSTAINED');
   });
 
-  it('reports mixed signals when secondary sources disagree with close direction', async () => {
-    // Most recent day close is bearish (ncp > npp)
-    // Secondary source is bullish (ncp < npp) → disagreement → mixed signals
-    const tideD09 = [
-      row('market_tide', -500000000, -1800000000, '2026-04-09', 14),
-      row('market_tide', -400000000, -2100000000, '2026-04-09', 17),
-      row('market_tide', -200000000, -1800000000, '2026-04-09', 20), // close bear
-    ];
-    const tideD08 = [
-      row('market_tide', -1800000000, -500000000, '2026-04-08', 14),
-      row('market_tide', -2000000000, -400000000, '2026-04-08', 17),
-      row('market_tide', -1800000000, -500000000, '2026-04-08', 20), // close bull
-    ];
-    const secRows = [
-      {
-        source: 'spx_flow',
-        ncp: -500000000, // bullish (ncp < npp)
-        npp: -100000000,
-        date: '2026-04-09',
-        created_at: new Date(),
-      },
-    ];
-    const sql = makeSql([
-      [{ date: '2026-04-09' }, { date: '2026-04-08' }],
-      tideD09,
-      tideD08,
-      secRows, // secondary for most-recent day (2026-04-09)
-      [],
-    ]);
-    const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
-    expect(result).toContain('Mixed signals');
-  });
+  // Most recent day close is bearish (ncp < npp). A bullish secondary source
+  // (ncp > npp) disagrees → mixed signals; a bearish one agrees → aligned.
+  it.each([
+    ['bullish', -100000000, -500000000, 'Mixed signals'],
+    ['bearish', -500000000, -100000000, 'Other sources aligned.'],
+  ])(
+    'reads a %s secondary source against a bearish close',
+    async (_direction, ncp, npp, note) => {
+      const tideD09 = [
+        row('market_tide', -1800000000, -500000000, '2026-04-09', 14),
+        row('market_tide', -2100000000, -400000000, '2026-04-09', 17),
+        row('market_tide', -1800000000, -200000000, '2026-04-09', 20), // close bear
+      ];
+      const tideD08 = [
+        row('market_tide', -500000000, -1800000000, '2026-04-08', 14),
+        row('market_tide', -400000000, -2000000000, '2026-04-08', 17),
+        row('market_tide', -500000000, -1800000000, '2026-04-08', 20), // close bull
+      ];
+      const secRows = [
+        {
+          source: 'spx_flow',
+          ncp,
+          npp,
+          date: '2026-04-09',
+          created_at: new Date(),
+        },
+      ];
+      const sql = makeSql([
+        [{ date: '2026-04-09' }, { date: '2026-04-08' }],
+        tideD09,
+        tideD08,
+        secRows, // secondary for most-recent day (2026-04-09)
+        [],
+      ]);
+      const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+      expect(result).toContain(note);
+    },
+  );
 
   it('identifies weakening bearish trend', async () => {
-    // Day 1 (d08): close bearish, strong (ncp > npp, large delta)
+    // Day 1 (d08): close bearish, strong (ncp < npp, large delta)
     // Day 2 (d09): close bearish, weaker (smaller delta) → weakening bearish
     const tideD09 = [
-      row('market_tide', -100000000, -1100000000, '2026-04-09', 14),
-      row('market_tide', -200000000, -1200000000, '2026-04-09', 17),
-      row('market_tide', -100000000, -600000000, '2026-04-09', 20), // close: 0.5B bear
+      row('market_tide', -1100000000, -100000000, '2026-04-09', 14),
+      row('market_tide', -1200000000, -200000000, '2026-04-09', 17),
+      row('market_tide', -600000000, -100000000, '2026-04-09', 20), // close: 0.5B bear
     ];
     const tideD08 = [
-      row('market_tide', -100000000, -2000000000, '2026-04-08', 14),
-      row('market_tide', -150000000, -2500000000, '2026-04-08', 17),
-      row('market_tide', -100000000, -2100000000, '2026-04-08', 20), // close: 2.0B bear
+      row('market_tide', -2000000000, -100000000, '2026-04-08', 14),
+      row('market_tide', -2500000000, -150000000, '2026-04-08', 17),
+      row('market_tide', -2100000000, -100000000, '2026-04-08', 20), // close: 2.0B bear
     ];
     const sql = makeSql([
       [{ date: '2026-04-09' }, { date: '2026-04-08' }],
@@ -1886,18 +1853,6 @@ describe('buildAnalysisContext: context text fields', () => {
     mockLogger.error.mockReset();
     mockSql.mockReset();
     mockSql.mockResolvedValue([]);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 404,
-        text: () => Promise.resolve(''),
-      }),
-    );
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
   });
 
   it('includes scheduled events in context text', async () => {
@@ -1916,7 +1871,6 @@ describe('buildAnalysisContext: context text fields', () => {
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('CPI Release at 8:30 AM ET [HIGH]');
     expect(text).toContain('FOMC Minutes at 2:00 PM ET [HIGH]');
-    vi.unstubAllGlobals();
   });
 
   it('shows NONE for scheduled events when array is empty', async () => {
@@ -1930,7 +1884,6 @@ describe('buildAnalysisContext: context text fields', () => {
     );
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('Scheduled events: NONE');
-    vi.unstubAllGlobals();
   });
 
   it('shows NONE for scheduled events when events field is absent', async () => {
@@ -1943,7 +1896,6 @@ describe('buildAnalysisContext: context text fields', () => {
     );
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('Scheduled events: NONE');
-    vi.unstubAllGlobals();
   });
 
   // Owner decision, 2026-11-13: a date whose events did not load is "unknown",
@@ -2033,7 +1985,6 @@ describe('buildAnalysisContext: context text fields', () => {
     expect(text).toContain('5700');
     expect(text).toContain('20.0K');
     expect(text).toContain('5650');
-    vi.unstubAllGlobals();
   });
 
   it('omits topOI section when topOIStrikes is empty', async () => {
@@ -2046,7 +1997,6 @@ describe('buildAnalysisContext: context text fields', () => {
       (b) => b.type === 'text' && b.text.includes('OI Concentration'),
     );
     expect(textBlock).toBeUndefined();
-    vi.unstubAllGlobals();
   });
 
   it('renders skew metrics section with steep put skew signal', async () => {
@@ -2069,7 +2019,6 @@ describe('buildAnalysisContext: context text fields', () => {
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('STEEP');
     expect(text).toContain('Strong put-over-call');
-    vi.unstubAllGlobals();
   });
 
   it('renders skew metrics section with normal put skew signal', async () => {
@@ -2091,7 +2040,6 @@ describe('buildAnalysisContext: context text fields', () => {
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('NORMAL');
     expect(text).toContain('Normal asymmetry');
-    vi.unstubAllGlobals();
   });
 
   it('renders skew metrics section with flat skew and symmetric ratio', async () => {
@@ -2113,7 +2061,6 @@ describe('buildAnalysisContext: context text fields', () => {
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('FLAT');
     expect(text).toContain('Unusually symmetric');
-    vi.unstubAllGlobals();
   });
 
   it('omits skew metrics section when skewMetrics is absent', async () => {
@@ -2125,7 +2072,6 @@ describe('buildAnalysisContext: context text fields', () => {
       (b) => b.type === 'text' && b.text.includes('IV Skew Metrics'),
     );
     expect(textBlock).toBeUndefined();
-    vi.unstubAllGlobals();
   });
 
   it('renders straddle cone section when spxCandlesContext is absent but cone values provided', async () => {
@@ -2148,7 +2094,6 @@ describe('buildAnalysisContext: context text fields', () => {
       '## Straddle Cone Boundaries (computed 0DTE ATM straddle; not Periscope data)',
     );
     expect(text).not.toContain('from Periscope');
-    vi.unstubAllGlobals();
   });
 
   it('includes dataNote warning in context when provided', async () => {
@@ -2163,7 +2108,6 @@ describe('buildAnalysisContext: context text fields', () => {
     expect(textBlock).toBeDefined();
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('VIX data delayed 15 minutes today.');
-    vi.unstubAllGlobals();
   });
 
   it('marks backtest mode in context text', async () => {
@@ -2177,7 +2121,6 @@ describe('buildAnalysisContext: context text fields', () => {
     );
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('YES — using historical data');
-    vi.unstubAllGlobals();
   });
 });
 
@@ -2193,19 +2136,10 @@ describe('buildAnalysisContext: API-gated paths', () => {
     mockSql.mockReset();
     mockSql.mockResolvedValue([]);
     process.env = { ...originalEnv };
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 404,
-        text: () => Promise.resolve(''),
-      }),
-    );
   });
 
   afterEach(() => {
     process.env = originalEnv;
-    vi.unstubAllGlobals();
   });
 
   it('fetches IV term structure when UW_API_KEY is set and API returns OK', async () => {
@@ -2236,26 +2170,32 @@ describe('buildAnalysisContext: API-gated paths', () => {
     expect(text).not.toContain('- IV Term Structure');
   });
 
-  it('logs warn when IV term fetch fails', async () => {
+  it('logs warn, counts the failure and reports it when the IV term fetch fails', async () => {
     process.env.UW_API_KEY = 'test-uw-key';
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 503,
-        text: () => Promise.resolve(''),
-      }),
-    );
+    const failure = new Error('UW 503');
+    const { uwFetch } = await import('../_lib/api-helpers.js');
+    vi.mocked(uwFetch).mockRejectedValueOnce(failure);
+    const { metrics } = await import('../_lib/sentry.js');
+    vi.mocked(metrics.increment).mockClear();
+    vi.mocked(Sentry.captureException).mockClear();
 
-    await buildAnalysisContext([], {
+    const result = await buildAnalysisContext([], {
       mode: 'entry',
       selectedDate: '2026-04-10',
     });
 
     expect(mockLogger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ err: expect.any(Error) }),
-      expect.stringContaining('Failed to fetch IV term structure'),
+      { err: failure },
+      'Failed to fetch IV term structure',
     );
+    expect(vi.mocked(metrics.increment)).toHaveBeenCalledWith(
+      'analyze_context.iv_term_fetch_error',
+    );
+    expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledWith(failure);
+    // The block is left out and the manifest lists it as unavailable.
+    const text = textOf(result);
+    expect(text).not.toContain('## IV Term Structure');
+    expect(text).toContain('- IV Term Structure');
   });
 
   it('fetches dark pool data when UW_API_KEY is set and data is returned', async () => {
@@ -2332,7 +2272,6 @@ describe('buildAnalysisContext: API-gated paths', () => {
       (b) => b.type === 'text' && b.text.includes('Current Open Positions'),
     );
     expect(textBlock).toBeUndefined();
-    vi.unstubAllGlobals();
   });
 
   it('fetches previousRecommendation in midday mode', async () => {
@@ -2354,7 +2293,6 @@ describe('buildAnalysisContext: API-gated paths', () => {
       (b) => b.type === 'text' && b.text.includes('Previous Recommendation'),
     );
     expect(textBlock).toBeDefined();
-    vi.unstubAllGlobals();
   });
 
   it('fetches previousRecommendation in review mode', async () => {
@@ -2372,7 +2310,6 @@ describe('buildAnalysisContext: API-gated paths', () => {
       '2026-04-10',
       'review',
     );
-    vi.unstubAllGlobals();
   });
 
   it('logs error and continues when previousRecommendation fetch fails', async () => {
@@ -2391,7 +2328,6 @@ describe('buildAnalysisContext: API-gated paths', () => {
       expect.objectContaining({ err: expect.any(Error) }),
       expect.stringContaining('Failed to fetch previous recommendation'),
     );
-    vi.unstubAllGlobals();
   });
 });
 
@@ -2566,62 +2502,65 @@ describe('buildAnalysisContext: midday directional chain', () => {
   });
 
   it('attempts Schwab chain fetch in midday mode when tide data is present', async () => {
-    // bullish flow: latestTideNcp < latestTideNpp → flowDirection = 'bullish' → contractType = CALL
-    // Provide bullish tide data so flowDirection is not null, triggering the chain fetch path.
+    // bearish flow: latestTideNcp < latestTideNpp → flowDirection = 'bearish' → contractType = PUT
+    // Provide tide data so flowDirection is not null, triggering the chain fetch path.
     const { getFlowData } = await import('../_lib/db.js');
-    const bullishTideRow = {
-      ncp: -800000000, // ncp < npp → bullish (ncp is more negative = more call premium)
+    const bearishTideRow = {
+      ncp: -800000000, // ncp < npp → bearish (put buying outweighs call buying)
       npp: -200000000,
       ticker: 'market_tide',
       date: '2026-04-10',
       created_at: new Date(),
     };
     // Override only the first call (market_tide); others return [] by default
-    vi.mocked(getFlowData).mockResolvedValueOnce([bullishTideRow] as never);
+    vi.mocked(getFlowData).mockResolvedValueOnce([bearishTideRow] as never);
 
     const { schwabFetch } = await import('../_lib/api-helpers.js');
-    // Return a successful chain response (non-OK default is set in beforeEach)
+    // Return a successful put chain (non-OK default is set in beforeEach)
     vi.mocked(schwabFetch).mockResolvedValueOnce({
       ok: true,
       status: 200,
       data: {
         underlying: { last: 5700 },
-        callExpDateMap: {
+        callExpDateMap: {},
+        putExpDateMap: {
           '2026-04-24:14': {
             '5700': [
               {
                 strikePrice: 5700,
                 bid: 45.0,
                 ask: 47.0,
-                delta: 0.52,
+                delta: -0.48,
                 volatility: 16.5,
                 totalVolume: 1200,
                 openInterest: 3400,
                 daysToExpiration: 14,
-                symbol: 'SPXW 260424C5700',
+                symbol: 'SPXW 260424P5700',
               },
             ],
           },
         },
-        putExpDateMap: {},
       },
     } as never);
 
-    await buildAnalysisContext([], {
+    const result = await buildAnalysisContext([], {
       mode: 'midday',
       selectedDate: '2026-04-10',
     });
 
-    // schwabFetch should have been called for the 14 DTE chain
+    // schwabFetch should have been called for the 14 DTE PUT chain
     expect(vi.mocked(schwabFetch)).toHaveBeenCalledWith(
-      expect.stringContaining('chains?symbol=$SPX'),
+      expect.stringContaining('chains?symbol=$SPX&contractType=PUT&'),
     );
+    const text = textOf(result);
+    expect(text).toContain('14 DTE SPX Put Chain');
+    expect(text).toContain('Flow direction: BEARISH');
     vi.unstubAllGlobals();
   });
 
   it('logs warn and skips chain when Schwab returns non-OK', async () => {
     const { getFlowData } = await import('../_lib/db.js');
-    const bullishTideRow = {
+    const bearishTideRow = {
       ncp: -800000000,
       npp: -200000000,
       ticker: 'market_tide',
@@ -2629,7 +2568,7 @@ describe('buildAnalysisContext: midday directional chain', () => {
       created_at: new Date(),
     };
     vi.mocked(getFlowData)
-      .mockResolvedValueOnce([bullishTideRow] as never)
+      .mockResolvedValueOnce([bearishTideRow] as never)
       .mockResolvedValueOnce([] as never)
       .mockResolvedValueOnce([] as never)
       .mockResolvedValueOnce([] as never)
