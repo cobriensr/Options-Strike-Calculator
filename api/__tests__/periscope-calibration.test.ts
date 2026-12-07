@@ -47,6 +47,45 @@ describe('fetchCalibrationExamples', () => {
     expect(result[0]!.calibration_quality).toBe(5);
   });
 
+  it('keeps a row with no tag or prose, as null and an empty string', async () => {
+    // A gold-starred row with a null or missing regime_tag and no prose is
+    // kept, not dropped, and never rendered as the text "null" or
+    // "undefined" in the cached prompt block.
+    mockSql.mockResolvedValueOnce([
+      {
+        id: '7',
+        mode: 'intraday',
+        regime_tag: null,
+        calibration_quality: '4',
+        prose_text: null,
+      },
+      {
+        id: '8',
+        mode: 'intraday',
+        regime_tag: undefined,
+        calibration_quality: '5',
+        prose_text: undefined,
+      },
+    ]);
+    const result = await fetchCalibrationExamples('intraday');
+    expect(result).toEqual([
+      {
+        id: 7,
+        mode: 'intraday',
+        regime_tag: null,
+        calibration_quality: 4,
+        prose_text: '',
+      },
+      {
+        id: 8,
+        mode: 'intraday',
+        regime_tag: null,
+        calibration_quality: 5,
+        prose_text: '',
+      },
+    ]);
+  });
+
   it('returns empty array on DB error (best-effort)', async () => {
     mockSql.mockRejectedValueOnce(new Error('DB down'));
     const result = await fetchCalibrationExamples('intraday');

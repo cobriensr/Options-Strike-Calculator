@@ -83,6 +83,18 @@ describe('sessionTapeBounds', () => {
   it('returns null for an unparseable date', () => {
     expect(sessionTapeBounds('not-a-date')).toBeNull();
   });
+
+  it('falls back to the regular 16:00 close on a full-holiday date', () => {
+    // 2026-12-25 is a closed date, so there is no market-close hour; the
+    // bounds are those of a regular EST session, never null.
+    expect(sessionTapeBounds('2026-12-25')).toEqual({
+      openAt: new Date('2026-12-25T14:30:00.000Z'),
+      closeAt: new Date('2026-12-25T21:00:00.000Z'),
+      tailStart: new Date('2026-12-25T20:50:00.000Z'),
+      tapeEnd: new Date('2026-12-25T21:15:00.000Z'),
+      settledAt: new Date('2026-12-25T21:20:00.000Z'),
+    });
+  });
 });
 
 describe('chunkByChain', () => {
@@ -411,6 +423,15 @@ describe('readContinuityGaps / windowHitsGap', () => {
     await expect(readContinuityGaps(sqlWith(mockQuery), [])).resolves.toEqual(
       new Map(),
     );
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it('probes no session for a window whose date has no bounds', async () => {
+    // prepareWindows rejects such a date upstream, but this export can be
+    // called directly; no probe is built for a session that cannot be bounded.
+    await expect(
+      readContinuityGaps(sqlWith(mockQuery), [win(1, { date: 'not-a-date' })]),
+    ).resolves.toEqual(new Map());
     expect(mockQuery).not.toHaveBeenCalled();
   });
 

@@ -123,6 +123,59 @@ describe('opening-flow rule library', () => {
       expect(r.biasSide).toBeNull();
       expect(r.top3SameSide).toBe(false);
     });
+
+    it('adds a second print at the same strike and side to one ticket', () => {
+      // Neither half reaches $1M alone; together they do.
+      const r = evaluateSlice1(
+        ticketTrades([
+          { strike: 745, side: 'call', premium: 600_000, volume: 5_000 },
+          { strike: 745, side: 'call', premium: 700_000, volume: 5_000 },
+        ]),
+      );
+      expect(r.tickets).toHaveLength(1);
+      const ticket = r.tickets[0];
+      expect(ticket?.premium).toBeCloseTo(1_300_000, -2);
+      expect(ticket?.volume).toBe(10_000);
+      // Volume-weighted fill: (600k + 700k) / (10_000 x 100).
+      expect(ticket?.avgFill).toBeCloseTo(1.3, 6);
+    });
+
+    it('biases to the put side when puts carry more premium', () => {
+      const r = evaluateSlice1(
+        ticketTrades([
+          { strike: 743, side: 'put', premium: 1_200_000, volume: 9_000 },
+        ]),
+      );
+      expect(r.biasSide).toBe('put');
+      expect(r.biasRatio).toBe(1);
+      expect(r.callPremium).toBe(0);
+      expect(r.top3SameSide).toBe(false);
+    });
+
+    it('reports a 0 average fill, not Infinity, for a ticket whose sizes net to zero', () => {
+      // A malformed upstream row (a negative size) can net the volume to
+      // 0 while the premium still clears $1M; the fill must stay finite.
+      const trades: RawTrade[] = [
+        {
+          executedAt: 'x',
+          strike: 745,
+          optionTypeChar: 'C',
+          price: 10_000,
+          size: 5,
+        },
+        {
+          executedAt: 'x',
+          strike: 745,
+          optionTypeChar: 'C',
+          price: 0,
+          size: -5,
+        },
+      ];
+      const r = evaluateSlice1(trades);
+      expect(r.tickets).toHaveLength(1);
+      expect(r.tickets[0]?.volume).toBe(0);
+      expect(r.tickets[0]?.avgFill).toBe(0);
+    });
   });
 
   describe('evaluateSlice2', () => {
@@ -169,9 +222,42 @@ describe('opening-flow rule library', () => {
       const r = evaluateSlice2(trades, 'call');
       expect(r.confirms).toBe(false);
     });
+
+    it('measures the share against the put side when the bias is put', () => {
+      const trades: RawTrade[] = [
+        {
+          executedAt: 'x',
+          strike: 745,
+          optionTypeChar: 'C',
+          price: 1,
+          size: 22_000,
+        },
+        {
+          executedAt: 'x',
+          strike: 743,
+          optionTypeChar: 'P',
+          price: 1,
+          size: 78_000,
+        },
+      ];
+      const r = evaluateSlice2(trades, 'put');
+      expect(r.biasPremium).toBe(7_800_000);
+      expect(r.totalPremium).toBe(10_000_000);
+      expect(r.biasShare).toBe(0.78);
+      expect(r.confirms).toBe(true);
+    });
   });
 
   describe('pickContract', () => {
+    it('returns null when no ticket sits on the bias side', () => {
+      const r = evaluateSlice1(
+        ticketTrades([
+          { strike: 745, side: 'call', premium: 3_000_000, volume: 20_000 },
+        ]),
+      );
+      expect(pickContract(r.tickets, 'put')).toBeNull();
+    });
+
     it('picks highest-volume bias-side ticket (NOT largest-premium)', () => {
       // Largest premium is 745C, but highest volume is 744C
       const r = evaluateSlice1(
@@ -483,6 +569,34 @@ describe('opening-flow-signal endpoint', () => {
 
     // Exactly ONE SQL call — the store's SELECT. The evaluator's
     // ws_option_trades queries did NOT run.
+    expect(mockSql).toHaveBeenCalledTimes(1);
+  });
+
+  it('serialises a Date as_of_utc from the stored snapshot as an ISO string', async () => {
+    const row = (ticker: string) => ({
+      ticker,
+      window_status: 'closed',
+      slice1: null,
+      slice2: null,
+      signal: { fired: false, reason: 'no_tickets' },
+      as_of_utc: new Date('2026-05-13T13:50:00Z'),
+      stop_pct: 0.3,
+      exit_minutes_from_entry: '60',
+    });
+    mockSql.mockResolvedValueOnce([row('SPY'), row('QQQ')]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-13' } }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    const body = res._json as { asOfUtc: string; exitMinutesFromEntry: number };
+    // A string fixture is echoed as given ('...:00Z'); a Date goes through
+    // toISOString, so the millisecond field appears.
+    expect(body.asOfUtc).toBe('2026-05-13T13:50:00.000Z');
+    expect(body.exitMinutesFromEntry).toBe(60);
     expect(mockSql).toHaveBeenCalledTimes(1);
   });
 
