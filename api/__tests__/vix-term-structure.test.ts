@@ -545,8 +545,11 @@ describe('fetchVixTermStructure', () => {
   });
 
   it('reports live_unavailable and captures when the Schwab fetch throws', async () => {
-    const err = new SyntaxError('Unexpected token < in JSON');
-    mockSchwabFetch.mockRejectedValueOnce(err);
+    // schwabFetch returns ok:false for every expected failure (a token-store
+    // outage is SCHWAB_TOKEN_ERROR, a non-JSON 2xx body SCHWAB_API_BAD_BODY).
+    // This guards an unexpected reject, a bug inside the helper.
+    const unexpected = new Error('schwabFetch crashed');
+    mockSchwabFetch.mockRejectedValueOnce(unexpected);
     uwReturns(uwWrapped(UW_MARKET));
 
     const result = await fetchVixTermStructure();
@@ -554,7 +557,7 @@ describe('fetchVixTermStructure', () => {
     expect(result.live).toBeNull();
     expect(result.futuresRegime).toBe('CONTANGO');
     expect(metrics.increment).toHaveBeenCalledWith('vix_term.live_unavailable');
-    expect(Sentry.captureException).toHaveBeenCalledWith(err);
+    expect(Sentry.captureException).toHaveBeenCalledWith(unexpected);
   });
 
   it('stamps the live reading with the fetch time when a quote has no trade time', async () => {

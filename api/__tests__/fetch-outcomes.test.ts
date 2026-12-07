@@ -526,7 +526,10 @@ describe('fetch-outcomes handler', () => {
     });
 
     it('does the same when the $VIX3M call rejects, and still saves the rest of the row', async () => {
-      mockSchwab(new SyntaxError('Unexpected token < in JSON'));
+      // schwabFetch returns ok:false for every expected failure (a token-store
+      // outage is SCHWAB_TOKEN_ERROR, a non-JSON 2xx body SCHWAB_API_BAD_BODY).
+      // This guards an unexpected reject, a bug inside the helper.
+      mockSchwab(new Error('schwabFetch crashed'));
       mockSaveOutcome.mockResolvedValue({ vix3mClose: null });
 
       const res = await run();
@@ -545,7 +548,7 @@ describe('fetch-outcomes handler', () => {
         expect.objectContaining({
           extra: expect.objectContaining({
             why: 'call_threw',
-            thrown: 'Unexpected token < in JSON',
+            thrown: 'schwabFetch crashed',
           }),
         }),
       );
