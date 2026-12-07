@@ -1,7 +1,7 @@
 /**
  * Claude tool definitions for read-only DB access during analysis generation.
  *
- * These 5 tools let Claude call named functions against Neon Postgres via
+ * These 4 tools let Claude call named functions against Neon Postgres via
  * Anthropic's tool_use API, pulling live trading data on-demand rather than
  * pre-loading everything in the context.
  *
@@ -13,36 +13,11 @@ import type { Tool } from '@anthropic-ai/sdk/resources/messages/messages.js';
 
 /**
  * Build the full list of Anthropic Tool definitions for the analyze endpoint.
- * Returns all 5 Phase-1 Tier-1 tools.
+ * Returns the 4 read-only tools (spot exposures, strike exposures, net GEX
+ * heatmap, SPX candles).
  */
 export function buildClaudeTools(): Tool[] {
   return [
-    {
-      name: 'get_flow_data',
-      description:
-        'Fetch options flow trades for the analysis date. Returns premium, strike, side, expiry, size. Use after/before to narrow a time window.',
-      input_schema: {
-        type: 'object',
-        properties: {
-          after: {
-            type: 'string',
-            description:
-              'ISO UTC lower bound, e.g. "2026-04-10T14:00:00Z". When provided, only rows with timestamp >= after are returned. If after exceeds the analysis ceiling (asOf), results will be empty.',
-          },
-          before: {
-            type: 'string',
-            description:
-              'ISO UTC upper bound. Defaults to asOf if set. Clamped to the analysis asOf so Claude cannot query future data.',
-          },
-          source: {
-            type: 'string',
-            enum: ['unusual_whales', 'schwab'],
-            description: 'Optional source filter.',
-          },
-        },
-        required: [],
-      },
-    },
     {
       name: 'get_spot_exposures',
       description:

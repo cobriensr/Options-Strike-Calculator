@@ -50,8 +50,6 @@ import {
   TransientDbError,
 } from '../_lib/db.js';
 import type { GreekExposureRow, SpotExposureRow } from '../_lib/db.js';
-import { executeDbTool } from '../_lib/db-claude-tools.js';
-import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/messages/messages.js';
 import { neon } from '@neondatabase/serverless';
 
 // ── Helper factories (outer scope for SonarLint S7721) ──────
@@ -1677,39 +1675,6 @@ describe('db.ts', () => {
       const result = await getFlowData('2026-03-24', 'market_tide');
 
       expect(result[0]!.timestamp).toBe('2026-03-24T14:00:00.000Z');
-    });
-
-    it('lets the get_flow_data tool keep the rows at or after `after` when the driver returns Date timestamps', async () => {
-      mockSql.mockResolvedValueOnce(
-        ['14:00', '14:30', '15:00'].map((hhmm) => ({
-          timestamp: new Date(`2026-03-24T${hhmm}:00Z`),
-          ncp: '1000000',
-          npp: '-500000',
-          net_volume: 100,
-          otm_ncp: null,
-          otm_npp: null,
-        })),
-      );
-
-      const result = await executeDbTool(
-        {
-          id: 'tool_1',
-          name: 'get_flow_data',
-          type: 'tool_use',
-          input: { after: '2026-03-24T14:30:00Z' },
-          caller: { type: 'direct' },
-        } as ToolUseBlock,
-        mockSql as never,
-        '2026-03-24',
-        '2026-03-24T20:00:00.000Z',
-      );
-
-      expect(result.is_error).toBeFalsy();
-      expect(result.content).toBe(
-        'Options flow data (2 rows, ordered by timestamp ASC):\n' +
-          '  10:30 AM ET — NCP: +$1.0M, NPP: -$500K, Vol: +100\n' +
-          '  11:00 AM ET — NCP: +$1.0M, NPP: -$500K, Vol: +100',
-      );
     });
   });
 

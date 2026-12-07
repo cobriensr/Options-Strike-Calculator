@@ -12,7 +12,6 @@ vi.mock('../_lib/db.js', () => ({
 }));
 
 vi.mock('../_lib/db-flow.js', () => ({
-  getFlowData: vi.fn(),
   getSpotExposures: vi.fn(),
   formatSpotExposuresForClaude: vi.fn(),
 }));
@@ -38,7 +37,6 @@ import { buildClaudeTools } from '../_lib/claude-tools.js';
 import { executeDbTool, getSpxCandles } from '../_lib/db-claude-tools.js';
 import type { SpxCandle1m } from '../_lib/db-claude-tools.js';
 import {
-  getFlowData,
   getSpotExposures,
   formatSpotExposuresForClaude,
 } from '../_lib/db-flow.js';
@@ -73,19 +71,24 @@ const AS_OF = '2026-04-10T19:55:59.000Z';
 // ── buildClaudeTools ──────────────────────────────────────────
 
 describe('buildClaudeTools', () => {
-  it('returns exactly 5 tools', () => {
+  it('returns exactly 4 tools', () => {
     const tools = buildClaudeTools();
-    expect(tools).toHaveLength(5);
+    expect(tools).toHaveLength(4);
   });
 
-  it('has the correct tool names', () => {
+  // get_flow_data was removed (owner decision, 2026-12-07): its `source` enum
+  // named sources flow_data does not hold, so a filtered call could never
+  // match, and it promised per-trade fields the table has no columns for.
+  it('has exactly the correct tool names, and not the removed get_flow_data', () => {
     const tools = buildClaudeTools();
     const names = tools.map((t) => t.name);
-    expect(names).toContain('get_flow_data');
-    expect(names).toContain('get_spot_exposures');
-    expect(names).toContain('get_strike_exposures');
-    expect(names).toContain('get_net_gex_heatmap');
-    expect(names).toContain('get_spx_candles');
+    expect(names).toEqual([
+      'get_spot_exposures',
+      'get_strike_exposures',
+      'get_net_gex_heatmap',
+      'get_spx_candles',
+    ]);
+    expect(names).not.toContain('get_flow_data');
   });
 
   it('every tool has input_schema with type object', () => {
@@ -104,17 +107,6 @@ describe('buildClaudeTools', () => {
     }
   });
 
-  it('get_flow_data schema has optional after/before/source properties', () => {
-    const tools = buildClaudeTools();
-    const tool = tools.find((t) => t.name === 'get_flow_data')!;
-    const props = (tool.input_schema as { properties: Record<string, unknown> })
-      .properties;
-    expect(props).toHaveProperty('after');
-    expect(props).toHaveProperty('before');
-    expect(props).toHaveProperty('source');
-    expect(tool.input_schema.required).toHaveLength(0);
-  });
-
   it('get_net_gex_heatmap schema has empty properties', () => {
     const tools = buildClaudeTools();
     const tool = tools.find((t) => t.name === 'get_net_gex_heatmap')!;
@@ -126,209 +118,19 @@ describe('buildClaudeTools', () => {
 
 // ── executeDbTool ─────────────────────────────────────────────
 
-describe('executeDbTool — get_flow_data', () => {
+// These two rows pinned the dispatcher's catch block through get_flow_data;
+// the catch is shared by every tool, so they now run through
+// get_spot_exposures (get_flow_data was removed, owner decision 2026-12-07).
+describe('executeDbTool — a tool whose read fails', () => {
   beforeEach(() => {
-    vi.mocked(getFlowData).mockReset();
-    vi.mocked(formatSpotExposuresForClaude).mockReset();
+    vi.mocked(getSpotExposures).mockReset();
     mockLogger.error.mockReset();
-    mockLogger.warn.mockReset();
-  });
-
-  it('calls getFlowData with date and source, returns tool_result', async () => {
-    vi.mocked(getFlowData).mockResolvedValueOnce([
-      {
-        timestamp: '2026-04-10T14:00:00Z',
-        ncp: 1_000_000,
-        npp: -500_000,
-        netVolume: 1000,
-        otmNcp: null,
-        otmNpp: null,
-      },
-    ]);
-
-    const block = makeToolUseBlock('get_flow_data', {
-      source: 'unusual_whales',
-    });
-    const result = await executeDbTool(
-      block,
-      mockSql as unknown as NeonQueryFunction<false, false>,
-      ANALYSIS_DATE,
-      AS_OF,
-    );
-
-    expect(result.type).toBe('tool_result');
-    expect(result.tool_use_id).toBe('tool_abc123');
-    expect(result.is_error).toBeFalsy();
-    expect(vi.mocked(getFlowData)).toHaveBeenCalledWith(
-      ANALYSIS_DATE,
-      'unusual_whales',
-      AS_OF,
-    );
-    expect(typeof result.content).toBe('string');
-    expect(result.content).toContain('flow data');
-  });
-
-  it('defaults to unusual_whales when source not provided', async () => {
-    vi.mocked(getFlowData).mockResolvedValueOnce([]);
-
-    const block = makeToolUseBlock('get_flow_data', {});
-    await executeDbTool(
-      block,
-      mockSql as unknown as NeonQueryFunction<false, false>,
-      ANALYSIS_DATE,
-      AS_OF,
-    );
-
-    expect(vi.mocked(getFlowData)).toHaveBeenCalledWith(
-      ANALYSIS_DATE,
-      'unusual_whales',
-      AS_OF,
-    );
-  });
-
-  it('clamps before to asOf when before > asOf', async () => {
-    vi.mocked(getFlowData).mockResolvedValueOnce([]);
-
-    const futureBefore = '2099-01-01T00:00:00Z';
-    const block = makeToolUseBlock('get_flow_data', { before: futureBefore });
-    await executeDbTool(
-      block,
-      mockSql as unknown as NeonQueryFunction<false, false>,
-      ANALYSIS_DATE,
-      AS_OF,
-    );
-
-    // before > asOf, so it should be clamped to asOf
-    expect(vi.mocked(getFlowData)).toHaveBeenCalledWith(
-      ANALYSIS_DATE,
-      'unusual_whales',
-      AS_OF,
-    );
-  });
-
-  it('applies after filter in-memory', async () => {
-    vi.mocked(getFlowData).mockResolvedValueOnce([
-      {
-        timestamp: '2026-04-10T13:00:00Z',
-        ncp: 100,
-        npp: 200,
-        netVolume: 10,
-        otmNcp: null,
-        otmNpp: null,
-      },
-      {
-        timestamp: '2026-04-10T15:00:00Z',
-        ncp: 300,
-        npp: 400,
-        netVolume: 20,
-        otmNcp: null,
-        otmNpp: null,
-      },
-    ]);
-
-    const block = makeToolUseBlock('get_flow_data', {
-      after: '2026-04-10T14:00:00Z',
-    });
-    const result = await executeDbTool(
-      block,
-      mockSql as unknown as NeonQueryFunction<false, false>,
-      ANALYSIS_DATE,
-      AS_OF,
-    );
-
-    // Only the 15:00Z (11:00 AM ET) row should be in the output (after filter applied)
-    // 13:00Z = 09:00 AM ET should be excluded
-    expect(result.content).not.toContain('09:00 AM');
-    expect(result.content).toContain('11:00 AM');
-  });
-
-  // `after` is compared as an instant: the rows' timestamps arrive as ISO
-  // strings with milliseconds, and the model may write any ISO 8601 form.
-  // 14:30Z is 10:30 AM ET (EDT).
-  it.each([
-    { form: 'without milliseconds', after: '2026-04-10T14:30:00Z' },
-    { form: 'with a -06:00 offset', after: '2026-04-10T08:30:00-06:00' },
-    { form: 'with a +05:30 offset', after: '2026-04-10T20:00:00+05:30' },
-  ])(
-    'keeps the rows at or after an `after` written $form',
-    async ({ after }) => {
-      vi.mocked(getFlowData).mockResolvedValueOnce(
-        ['14:00', '14:30', '15:00'].map((hhmm) => ({
-          timestamp: `2026-04-10T${hhmm}:00.000Z`,
-          ncp: 1_000_000,
-          npp: -500_000,
-          netVolume: 100,
-          otmNcp: null,
-          otmNpp: null,
-        })),
-      );
-
-      const result = await executeDbTool(
-        makeToolUseBlock('get_flow_data', { after }),
-        mockSql as unknown as NeonQueryFunction<false, false>,
-        ANALYSIS_DATE,
-        AS_OF,
-      );
-
-      expect(result.content).toContain('(2 rows');
-      expect(result.content).toContain('10:30 AM ET');
-      expect(result.content).toContain('11:00 AM ET');
-      expect(result.content).not.toContain('10:00 AM ET');
-    },
-  );
-
-  // A number is refused too: Date.parse(123) reads it as the year 123 and
-  // would keep every row.
-  it.each([
-    { after: 'half past ten', shown: '"half past ten"' },
-    { after: 123, shown: '123' },
-  ])(
-    'refuses an `after` of $shown that is not a timestamp, naming it, and runs no query',
-    async ({ after, shown }) => {
-      const result = await executeDbTool(
-        makeToolUseBlock('get_flow_data', { after }),
-        mockSql as unknown as NeonQueryFunction<false, false>,
-        ANALYSIS_DATE,
-        AS_OF,
-      );
-
-      expect(result).toEqual({
-        type: 'tool_result',
-        tool_use_id: 'tool_abc123',
-        content: `Tool get_flow_data failed: after must be an ISO 8601 timestamp, got ${shown}`,
-        is_error: true,
-      });
-      expect(vi.mocked(getFlowData)).not.toHaveBeenCalled();
-    },
-  );
-
-  it('treats an empty `after` as no filter', async () => {
-    vi.mocked(getFlowData).mockResolvedValueOnce(
-      ['14:00', '15:00'].map((hhmm) => ({
-        timestamp: `2026-04-10T${hhmm}:00.000Z`,
-        ncp: 1_000_000,
-        npp: -500_000,
-        netVolume: 100,
-        otmNcp: null,
-        otmNpp: null,
-      })),
-    );
-
-    const result = await executeDbTool(
-      makeToolUseBlock('get_flow_data', { after: '' }),
-      mockSql as unknown as NeonQueryFunction<false, false>,
-      ANALYSIS_DATE,
-      AS_OF,
-    );
-
-    expect(result.is_error).toBeFalsy();
-    expect(result.content).toContain('(2 rows');
   });
 
   it('returns is_error on DB failure', async () => {
-    vi.mocked(getFlowData).mockRejectedValueOnce(new Error('DB timeout'));
+    vi.mocked(getSpotExposures).mockRejectedValueOnce(new Error('DB timeout'));
 
-    const block = makeToolUseBlock('get_flow_data', {});
+    const block = makeToolUseBlock('get_spot_exposures', {});
     const result = await executeDbTool(
       block,
       mockSql as unknown as NeonQueryFunction<false, false>,
@@ -343,82 +145,31 @@ describe('executeDbTool — get_flow_data', () => {
   });
 
   it('names a non-Error rejection generically and logs the raw value', async () => {
-    vi.mocked(getFlowData).mockRejectedValueOnce('connection reset');
+    vi.mocked(getSpotExposures).mockRejectedValueOnce('connection reset');
 
     const result = await executeDbTool(
-      makeToolUseBlock('get_flow_data', {}),
+      makeToolUseBlock('get_spot_exposures', {}),
       mockSql as unknown as NeonQueryFunction<false, false>,
       ANALYSIS_DATE,
       AS_OF,
     );
 
     expect(result.is_error).toBe(true);
-    expect(result.content).toBe('Tool get_flow_data failed: DB query failed');
+    expect(result.content).toBe(
+      'Tool get_spot_exposures failed: DB query failed',
+    );
     expect(mockLogger.error).toHaveBeenCalledWith(
       expect.objectContaining({
         err: 'connection reset',
-        toolName: 'get_flow_data',
+        toolName: 'get_spot_exposures',
       }),
       'Claude tool DB query failed',
     );
   });
-
-  it('keeps the caller-supplied before bound when there is no asOf ceiling', async () => {
-    vi.mocked(getFlowData).mockResolvedValueOnce([]);
-
-    await executeDbTool(
-      makeToolUseBlock('get_flow_data', { before: '2026-04-10T15:00:00Z' }),
-      mockSql as unknown as NeonQueryFunction<false, false>,
-      ANALYSIS_DATE,
-    );
-
-    expect(vi.mocked(getFlowData)).toHaveBeenCalledWith(
-      ANALYSIS_DATE,
-      'unusual_whales',
-      '2026-04-10T15:00:00Z',
-    );
-  });
-
-  it.each([
-    { netVolume: null, printed: 'Vol: N/A' },
-    { netVolume: -1500, printed: 'Vol: -1,500' },
-    { netVolume: 1500, printed: 'Vol: +1,500' },
-    { netVolume: 0, printed: 'Vol: +0' },
-  ])(
-    'prints a net volume of $netVolume as $printed',
-    async ({ netVolume, printed }) => {
-      vi.mocked(getFlowData).mockResolvedValueOnce([
-        {
-          timestamp: '2026-04-10T14:00:00Z',
-          ncp: 1_000_000,
-          npp: -500_000,
-          netVolume,
-          otmNcp: null,
-          otmNpp: null,
-        },
-      ]);
-
-      const result = await executeDbTool(
-        makeToolUseBlock('get_flow_data', {}),
-        mockSql as unknown as NeonQueryFunction<false, false>,
-        ANALYSIS_DATE,
-        AS_OF,
-      );
-
-      // 14:00Z is 10:00 AM ET (EDT); the row ends with the printed volume.
-      // The premium units and signs (repo-wide call 6) are tested once, beside
-      // `formatSignedDollar` in format-helpers.test.ts.
-      expect(result.content).toBe(
-        'Options flow data (1 rows, ordered by timestamp ASC):\n' +
-          `  10:00 AM ET — NCP: +$1.0M, NPP: -$500K, ${printed}`,
-      );
-    },
-  );
 });
 
 describe('executeDbTool — tool call with no input', () => {
   beforeEach(() => {
-    vi.mocked(getFlowData).mockReset();
     vi.mocked(getSpotExposures).mockReset();
     vi.mocked(getStrikeExposures).mockReset();
     vi.mocked(formatSpotExposuresForClaude).mockReset();
@@ -429,16 +180,6 @@ describe('executeDbTool — tool call with no input', () => {
   // Anthropic always sends `{}`, so an absent input is defensive: every tool
   // must fall back to its defaults rather than throw on a property read.
   it.each([
-    {
-      name: 'get_flow_data',
-      expectCall: () =>
-        expect(vi.mocked(getFlowData)).toHaveBeenCalledWith(
-          ANALYSIS_DATE,
-          'unusual_whales',
-          AS_OF,
-        ),
-      expectedContent: 'No flow data found for the requested window.',
-    },
     {
       name: 'get_spot_exposures',
       expectCall: () =>
@@ -467,7 +208,6 @@ describe('executeDbTool — tool call with no input', () => {
   ])(
     '$name falls back to its defaults',
     async ({ name, expectCall, expectedContent }) => {
-      vi.mocked(getFlowData).mockResolvedValue([]);
       vi.mocked(getSpotExposures).mockResolvedValue([]);
       vi.mocked(getStrikeExposures).mockResolvedValue([]);
       vi.mocked(formatSpotExposuresForClaude).mockReturnValue(null);
@@ -552,6 +292,27 @@ describe('executeDbTool — get_spot_exposures', () => {
       ANALYSIS_DATE,
       'SPX',
       AS_OF,
+    );
+  });
+
+  // This row pinned the same branch of the shared clamp through the removed
+  // get_flow_data tool (owner decision 2026-12-07).
+  it('keeps the caller-supplied asOf when there is no analysis ceiling', async () => {
+    vi.mocked(getSpotExposures).mockResolvedValueOnce([]);
+    vi.mocked(formatSpotExposuresForClaude).mockReturnValueOnce(null);
+
+    await executeDbTool(
+      makeToolUseBlock('get_spot_exposures', {
+        asOf: '2026-04-10T15:00:00Z',
+      }),
+      mockSql as unknown as NeonQueryFunction<false, false>,
+      ANALYSIS_DATE,
+    );
+
+    expect(vi.mocked(getSpotExposures)).toHaveBeenCalledWith(
+      ANALYSIS_DATE,
+      'SPX',
+      '2026-04-10T15:00:00Z',
     );
   });
 
@@ -795,6 +556,30 @@ describe('executeDbTool — unknown tool', () => {
     expect(result.is_error).toBe(true);
     expect(result.content).toContain('Unknown tool');
     expect(result.tool_use_id).toBe('tool_abc123');
+  });
+
+  // The model is no longer offered get_flow_data; a stale or hallucinated call
+  // to it is refused by name, and the refusal is logged.
+  it('refuses the removed get_flow_data by name and logs the call', async () => {
+    mockLogger.warn.mockReset();
+
+    const result = await executeDbTool(
+      makeToolUseBlock('get_flow_data', {}),
+      mockSql as unknown as NeonQueryFunction<false, false>,
+      ANALYSIS_DATE,
+      AS_OF,
+    );
+
+    expect(result).toEqual({
+      type: 'tool_result',
+      tool_use_id: 'tool_abc123',
+      content: 'Unknown tool: get_flow_data',
+      is_error: true,
+    });
+    expect(mockLogger.warn).toHaveBeenCalledWith(
+      { toolName: 'get_flow_data' },
+      'Unknown Claude tool name',
+    );
   });
 });
 

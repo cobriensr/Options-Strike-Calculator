@@ -246,7 +246,7 @@ describe('runAnalysisPreCheck — tool execution', () => {
 
   it('calls tools in parallel — all tool results appear in output', async () => {
     const block1 = makeToolUseBlock('get_spot_exposures', {}, 'tool_1');
-    const block2 = makeToolUseBlock('get_flow_data', {}, 'tool_2');
+    const block2 = makeToolUseBlock('get_strike_exposures', {}, 'tool_2');
     const anthropic = makeMockAnthropic([
       {
         stop_reason: 'tool_use',
@@ -267,7 +267,7 @@ describe('runAnalysisPreCheck — tool execution', () => {
       .mockResolvedValueOnce({
         type: 'tool_result',
         tool_use_id: 'tool_2',
-        content: 'flow data result',
+        content: 'strike exposure result',
       });
 
     const result = await runAnalysisPreCheck(
@@ -279,7 +279,7 @@ describe('runAnalysisPreCheck — tool execution', () => {
 
     expect(vi.mocked(executeDbTool)).toHaveBeenCalledTimes(2);
     expect(result).toContain('spot exposure result');
-    expect(result).toContain('flow data result');
+    expect(result).toContain('strike exposure result');
   });
 
   it('result string starts with === Additional Market Data header', async () => {
@@ -343,7 +343,7 @@ describe('runAnalysisPreCheck — multi-turn', () => {
 
   it('handles two tool turns then end_turn — collects results from both turns', async () => {
     const block1 = makeToolUseBlock('get_spot_exposures', {}, 'tool_1');
-    const block2 = makeToolUseBlock('get_flow_data', {}, 'tool_2');
+    const block2 = makeToolUseBlock('get_strike_exposures', {}, 'tool_2');
     const anthropic = makeMockAnthropic([
       // Turn 1: tool_use
       { stop_reason: 'tool_use', content: [block1] },
@@ -495,6 +495,32 @@ describe('runAnalysisPreCheck — safety and correctness', () => {
     expect(callArgs.tool_choice).toEqual({ type: 'auto' });
   });
 
+  // The other rows stub the tool list with []; this one lets the real list
+  // through to pin what the pre-check offers Sonnet. get_flow_data was removed
+  // (owner decision 2026-12-07): its `source` enum named sources flow_data does
+  // not hold, so a filtered call could never match.
+  it('offers Sonnet the four real tools and not the removed get_flow_data', async () => {
+    const actual = await vi.importActual<
+      typeof import('../_lib/claude-tools.js')
+    >('../_lib/claude-tools.js');
+    vi.mocked(buildClaudeTools).mockReturnValue(actual.buildClaudeTools());
+    const anthropic = makeMockAnthropic([
+      { stop_reason: 'end_turn', content: [] },
+    ]);
+
+    await runAnalysisPreCheck(anthropic, CONTEXT, ANALYSIS_DATE, AS_OF);
+
+    const firstCall = (anthropic.messages.create as ReturnType<typeof vi.fn>)
+      .mock.calls[0]!;
+    const sent = (firstCall[0] as { tools: Array<{ name: string }> }).tools;
+    expect(sent.map((tool) => tool.name)).toEqual([
+      'get_spot_exposures',
+      'get_strike_exposures',
+      'get_net_gex_heatmap',
+      'get_spx_candles',
+    ]);
+  });
+
   it('sets max_tokens to 2048', async () => {
     const anthropic = makeMockAnthropic([
       { stop_reason: 'end_turn', content: [] },
@@ -510,7 +536,7 @@ describe('runAnalysisPreCheck — safety and correctness', () => {
 
   it('omits error tool results from the output string', async () => {
     const block1 = makeToolUseBlock('get_spot_exposures', {}, 'tool_1');
-    const block2 = makeToolUseBlock('get_flow_data', {}, 'tool_2');
+    const block2 = makeToolUseBlock('get_strike_exposures', {}, 'tool_2');
     const anthropic = makeMockAnthropic([
       { stop_reason: 'tool_use', content: [block1, block2] },
       { stop_reason: 'end_turn', content: [] },

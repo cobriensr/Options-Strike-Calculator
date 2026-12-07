@@ -3,7 +3,7 @@
  *
  * Each tool name maps to a read-only DB query. Safety invariants:
  *   - All queries are scoped to analysisDate (no cross-date access)
- *   - before/to params are clamped to asOf (no future data leakage)
+ *   - asOf/to params are clamped to the analysis asOf (no future data leakage)
  *   - Every query has a hard LIMIT (200, 50, or 100 rows)
  *   - DB errors return is_error: true — Claude can handle gracefully
  */
@@ -14,10 +14,8 @@ import type {
   ToolResultBlockParam,
 } from '@anthropic-ai/sdk/resources/messages/messages.js';
 import { withDbRetry } from './db.js';
-import { getFlowData } from './db-flow.js';
 import { getSpotExposures, formatSpotExposuresForClaude } from './db-flow.js';
 import { neonIso } from './db-date.js';
-import { formatSignedDollar } from './format-helpers.js';
 import {
   getStrikeExposures,
   formatStrikeExposuresForClaude,
@@ -27,7 +25,6 @@ import {
 import logger from './logger.js';
 
 // Row limits per tool (kept conservative to fit in token budget)
-const FLOW_LIMIT = 200;
 const SPOT_LIMIT = 50;
 const STRIKE_LIMIT = 100;
 const CANDLE_LIMIT = 200;
@@ -125,12 +122,6 @@ export async function getSpxCandles(
 
 // ── Tool input shapes (narrowed from unknown) ─────────────────
 
-interface GetFlowDataInput {
-  after?: string;
-  before?: string;
-  source?: string;
-}
-
 interface GetSpotExposuresInput {
   asOf?: string;
 }
@@ -168,44 +159,6 @@ function clampToAsOf(
     : supplied;
 }
 
-// ── Flow data formatter ───────────────────────────────────────
-
-interface FlowRow {
-  timestamp: string;
-  ncp: number;
-  npp: number;
-  netVolume: number | null;
-  otmNcp: number | null;
-  otmNpp: number | null;
-}
-
-function formatFlowForClaude(rows: FlowRow[]): string {
-  if (rows.length === 0) return 'No flow data found for the requested window.';
-
-  const limited = rows.slice(0, FLOW_LIMIT);
-  const lines: string[] = [
-    `Options flow data (${limited.length} rows, ordered by timestamp ASC):`,
-  ];
-
-  for (const r of limited) {
-    const time = new Date(r.timestamp).toLocaleTimeString('en-US', {
-      timeZone: 'America/New_York',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: true,
-    });
-    const ncpFmt = formatSignedDollar(r.ncp);
-    const nppFmt = formatSignedDollar(r.npp);
-    const vol =
-      r.netVolume != null
-        ? `${r.netVolume >= 0 ? '+' : ''}${r.netVolume.toLocaleString()}`
-        : 'N/A';
-    lines.push(`  ${time} ET — NCP: ${ncpFmt}, NPP: ${nppFmt}, Vol: ${vol}`);
-  }
-
-  return lines.join('\n');
-}
-
 // ── Main dispatcher ────────────────────────────────────────────
 
 /**
@@ -227,45 +180,6 @@ export async function executeDbTool(
 
   try {
     switch (name) {
-      case 'get_flow_data': {
-        const inp = (input ?? {}) as GetFlowDataInput;
-        const source = inp.source ?? 'unusual_whales';
-        const effectiveBefore = clampToAsOf(inp.before, asOf);
-
-        // `after` is compared as an instant (see clampToAsOf). One that does
-        // not parse is refused, not dropped: ignoring it would answer with
-        // rows from before the time the model asked for. So is one that is
-        // not a string: Date.parse(123) reads it as the year 123 and would
-        // keep every row. An empty `after` means no filter.
-        const afterMs =
-          typeof inp.after === 'string' ? Date.parse(inp.after) : Number.NaN;
-        if (inp.after && Number.isNaN(afterMs)) {
-          return {
-            type: 'tool_result',
-            tool_use_id,
-            content: `Tool ${name} failed: after must be an ISO 8601 timestamp, got ${JSON.stringify(inp.after)}`,
-            is_error: true,
-          };
-        }
-
-        // getFlowData accepts (date, source, asOf?) — asOf acts as upper bound
-        // We use effectiveBefore for the upper bound and filter after in-memory
-        const rows = await getFlowData(analysisDate, source, effectiveBefore);
-
-        // Apply after filter in-memory (getFlowData does not have an after param)
-        const filtered = inp.after
-          ? rows.filter((r) => Date.parse(r.timestamp) >= afterMs)
-          : rows;
-
-        const limited = filtered.slice(0, FLOW_LIMIT);
-
-        return {
-          type: 'tool_result',
-          tool_use_id,
-          content: formatFlowForClaude(limited),
-        };
-      }
-
       case 'get_spot_exposures': {
         const inp = (input ?? {}) as GetSpotExposuresInput;
         const effectiveAsOf = clampToAsOf(inp.asOf, asOf);
