@@ -135,7 +135,7 @@ export function formatNopeForClaude(rows: NopeRow[]): string | null {
     const first = rows[0]!;
     const last = rows.at(-1)!;
     // The direction word and the regime follow the figure that prints, so
-    // a change of -4e-7 (printed "+0.000000") reads flat, not falling.
+    // a change of -4e-7 (printed "0.000000") reads flat, not falling.
     const delta = roundNope(last.nope - first.nope);
     const lastNope = roundNope(last.nope);
     const dir = delta > 0 ? 'rising' : delta < 0 ? 'falling' : 'flat';
@@ -178,7 +178,10 @@ function roundNope(value: number): number {
   return Number(value.toFixed(NOPE_DIGITS));
 }
 
-/** "+0.000123" / "-0.000123" / "N/A"; the sign follows the rounded figure. */
+/**
+ * "+0.000123" / "-0.000123" / "0.000000" / "N/A". The sign follows the rounded
+ * figure, and a figure that rounds to zero has none.
+ */
 function formatNope(value: number): string {
   return formatSigned(value, { digits: NOPE_DIGITS });
 }

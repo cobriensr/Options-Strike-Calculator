@@ -120,8 +120,8 @@ function fmtVolRatio(val: number): string {
  * change of 0.0996 prints "+0.10%", so it is not "flat", and one of 0.1049
  * prints "+0.10%", so it is not "bonds rallying". The figure is read back from
  * `fmtPct`'s own text, so the rounding is the printer's and cannot drift from
- * it. A change that prints "+0.00%" (fmtPct never prints "-0.00") reads as 0,
- * and 0 has no side: the alignment lines and the "ZN flat" line leave it out.
+ * it. A change that prints "0.00%" (fmtPct prints a zero with no sign) reads as
+ * 0, and 0 has no side: the alignment lines and the "ZN flat" line leave it out.
  */
 function printedDayChange(
   snapshot: FuturesSnapshot | undefined,

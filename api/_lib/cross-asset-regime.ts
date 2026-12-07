@@ -160,7 +160,7 @@ async function symbolReturn(
 
 // The regime and the ES/NQ flag are read off the figures the block prints, not
 // the raw values (repo-wide call 6): a composite of 1.504 prints "1.50" and is
-// not "> 1.5", and a return that prints "+0.00%" has no sign. Each helper below
+// not "> 1.5", and a return that prints "0.00%" has no sign. Each helper below
 // is the printer's own rounding, so the two cannot drift.
 
 const formatPct = (v: number | null): string =>
@@ -171,7 +171,7 @@ const roundComposite = (v: number): number => Number(v.toFixed(2));
 
 /**
  * A return in whole basis points as `formatPct` prints it: +0.20% is 20, and
- * a return that prints +0.00% is 0, which has no sign. Whole numbers, so a
+ * a return that prints 0.00% is 0, which has no sign. Whole numbers, so a
  * threshold compare (20 - -10 > 30) has no float noise (0.02 * 100 - -0.28 *
  * 100 is 30.000000000000004, past a gap of exactly 0.30%). A missing return
  * prints "N/A" and reads NaN, which has no sign either: every `> 0` and `< 0`
