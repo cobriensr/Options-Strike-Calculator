@@ -421,6 +421,142 @@ describe('GET /api/pin-setup-status', () => {
     expect(last).toBeGreaterThanOrEqual(10_590);
   });
 
+  // ── Row mapping (the shapes the Neon driver returns) ───────
+
+  it('reads the DECIMAL columns the way the driver returns them, as strings', async () => {
+    mockSql.mockResolvedValueOnce([{ ts: SNAP_TS }]);
+    mockSql.mockResolvedValueOnce([
+      {
+        strike: '7500.00',
+        spot: '7505.00',
+        net_gamma_raw: '41751000000.0000',
+        net_charm_raw: '-5321000000.0000',
+        snapshot_ts: SNAP_TS,
+      },
+    ]);
+    mockSql.mockResolvedValueOnce([
+      { ts: SNAP_TS, price: '7505.00', gamma_dir: '1000000000.0000' },
+    ]);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+    const body = res._json as {
+      state: string;
+      spot: number;
+      conditions: { magnetStrike: number; netGammaAtMagnetM: number };
+      trajectory: Array<{ spot: number; gammaDirM: number }>;
+    };
+    expect(body.state).toBe('ARMED');
+    expect(body.spot).toBe(7505);
+    expect(body.conditions.magnetStrike).toBe(7500);
+    expect(body.conditions.netGammaAtMagnetM).toBe(41751);
+    expect(body.trajectory[0]).toMatchObject({ spot: 7505, gammaDirM: 1000 });
+  });
+
+  it('reads a NaN gamma_dir as 0 and a NaN or missing price as null', async () => {
+    mockSql.mockResolvedValueOnce([{ ts: SNAP_TS }]);
+    mockSql.mockResolvedValueOnce([strikeRow(7500, 41_751e6, -5_321e6, 7505)]);
+    mockSql.mockResolvedValueOnce([
+      { ts: SNAP_TS, price: 7505, gamma_dir: 'NaN' },
+      { ts: SNAP_TS, price: 'NaN', gamma_dir: 1e9 },
+      { ts: SNAP_TS, price: null, gamma_dir: null },
+    ]);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+    const body = res._json as {
+      state: string;
+      trajectory: Array<{ spot: number | null; gammaDirM: number }>;
+    };
+    expect(body.state).toBe('ARMED');
+    // The query returns newest first and the module reverses it.
+    expect(body.trajectory.map((p) => p.gammaDirM)).toEqual([0, 1000, 0]);
+    expect(body.trajectory.map((p) => p.spot)).toEqual([null, null, 7505]);
+  });
+
+  it('skips a strike whose net gamma is NULL when it picks the magnet', async () => {
+    mockSql.mockResolvedValueOnce([{ ts: SNAP_TS }]);
+    mockSql.mockResolvedValueOnce([
+      { ...strikeRow(7500, 0), net_gamma_raw: null },
+      strikeRow(7450, 3_000e6),
+    ]);
+    mockSql.mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+    const body = res._json as {
+      conditions: { magnetStrike: number; netGammaAtMagnetM: number };
+    };
+    expect(body.conditions.magnetStrike).toBe(7450);
+    expect(body.conditions.netGammaAtMagnetM).toBe(3000);
+  });
+
+  it('reports a NaN settle as no outcome', async () => {
+    mockSql.mockResolvedValueOnce([{ ts: SNAP_TS }]);
+    mockSql.mockResolvedValueOnce([strikeRow(7500, 41_751e6, -5_321e6, 7505)]);
+    mockSql.mockResolvedValueOnce([]);
+    mockSql.mockResolvedValueOnce([{ close: 'NaN' }]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-14' } }),
+      res,
+    );
+
+    const body = res._json as { mode: string; outcome: unknown };
+    expect(body.mode).toBe('historical');
+    expect(body.outcome).toBeNull();
+  });
+
+  it('turns a Date snapshot timestamp into an ISO string and keeps an unparseable one as it came', async () => {
+    // TIMESTAMPTZ arrives as a Date from the driver.
+    mockSql.mockResolvedValueOnce([{ ts: new Date(SNAP_TS) }]);
+    mockSql.mockResolvedValueOnce([strikeRow(7500, 41_751e6, -5_321e6, 7505)]);
+    mockSql.mockResolvedValueOnce([
+      { ts: new Date(SNAP_TS), price: 7505, gamma_dir: 1e9 },
+    ]);
+    const dateRes = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), dateRes);
+    const dateBody = dateRes._json as {
+      snapshotTs: string;
+      trajectory: Array<{ ts: string }>;
+    };
+    expect(dateBody.snapshotTs).toBe(SNAP_TS);
+    expect(dateBody.trajectory[0]!.ts).toMatch(/^\d{2}:\d{2}$/);
+
+    mockSql.mockReset();
+    mockSql.mockResolvedValueOnce([{ ts: 'not-a-time' }]);
+    mockSql.mockResolvedValueOnce([strikeRow(7500, 41_751e6, -5_321e6, 7505)]);
+    mockSql.mockResolvedValueOnce([]);
+    const textRes = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), textRes);
+    const textBody = textRes._json as { snapshotTs: string };
+    // The text comes through untouched. `staleMinutes` is left unasserted:
+    // `staleMinutesFrom` answers 0 for a time that does not parse, which the
+    // tile would show as fresh, so that value is not pinned here.
+    expect(textBody.snapshotTs).toBe('not-a-time');
+  });
+
+  it('answers NOT_TRIGGERED when the snapshot has no strike rows', async () => {
+    mockSql.mockResolvedValueOnce([{ ts: SNAP_TS }]).mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      state: 'NOT_TRIGGERED',
+      bias: 'no-signal',
+      spot: null,
+      snapshotTs: SNAP_TS,
+    });
+    // The trajectory query never ran.
+    expect(mockSql).toHaveBeenCalledTimes(2);
+  });
+
   // ── Error path ─────────────────────────────────────────────
 
   it('returns 500 and reports to Sentry when SQL throws', async () => {

@@ -149,7 +149,7 @@ export async function getLatestPinSetup(
       timestamp                             AS snapshot_ts
     FROM gex_strike_0dte
     WHERE timestamp = ${snapshotTs}::timestamptz
-    ORDER BY ABS(call_gamma_oi + put_gamma_oi) DESC
+    ORDER BY ABS(call_gamma_oi + put_gamma_oi) DESC NULLS LAST
     LIMIT 25
   `) as RawStrikeRow[];
 
