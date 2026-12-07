@@ -31,7 +31,11 @@ import {
   strikeFeaturesAt10ct,
   strikeSnapshotAt10ct,
 } from '../_lib/build-features-gex.js';
-import type { FeatureRow, StrikeRow } from '../_lib/build-features-types.js';
+import type {
+  FeatureRow,
+  GreekRow,
+  StrikeRow,
+} from '../_lib/build-features-types.js';
 import logger from '../_lib/logger.js';
 
 // ── Helpers ─────────────────────────────────────────────────
@@ -359,11 +363,11 @@ describe('engineerGexFeatures', () => {
       expect(features.gamma_asymmetry).toBeCloseTo(1125 / 465, 4);
     });
 
-    it('sets null charm max dist when no finite charm values exist', async () => {
+    it('puts both charm max distances at the first strike when every net charm is 0', async () => {
       const features = makeFeatures();
 
-      // With only 1 strike, charm_max_pos_dist and charm_max_neg_dist
-      // should still be set based on the single strike's values
+      // Every net charm is 0: the first strike (5800, dist 0) becomes both the
+      // max positive and the max negative charm, so both distances are 0.
       const strikes = [
         makeStrike(5800, { callCharm: 0, putCharm: 0 }),
         makeStrike(5810, { callCharm: 0, putCharm: 0 }),
@@ -377,11 +381,10 @@ describe('engineerGexFeatures', () => {
 
       await engineerGexFeatures(mockSql as never, DATE_STR, features);
 
-      // netCharm=0 for all: maxPosCharm stays at -Infinity (not finite) → null
-      // but actually 0 > -Infinity so maxPosCharm=0 which IS finite → dist is set
-      // and 0 < Infinity so maxNegCharm=0 which IS finite → dist is set
-      expect(features.charm_max_pos_dist).toBeDefined();
-      expect(features.charm_max_neg_dist).toBeDefined();
+      // 0 > -Infinity, so maxPosCharm becomes 0 (finite) at dist 0; likewise
+      // 0 < Infinity for maxNegCharm. Both distances are set, to 0, not null.
+      expect(features.charm_max_pos_dist).toBe(0);
+      expect(features.charm_max_neg_dist).toBe(0);
     });
   });
 
@@ -1150,5 +1153,320 @@ describe('engineerGexFeatures: the strike ladder as of 10:00 CT', () => {
     expect(result).toEqual({ morningReadOk: true });
     expect(tenCtKeys(features)).toEqual([]);
     expect(features.gamma_wall_above_dist).toBe(30);
+  });
+});
+
+// ── Sparse inputs: null columns, wall order, unreadable strikes ────────────
+
+/** `rows` with every null gamma and charm column read as '0'. */
+function zeroFilled(rows: StrikeRow[]): StrikeRow[] {
+  return rows.map((r) => ({
+    ...r,
+    call_gamma_oi: r.call_gamma_oi ?? '0',
+    put_gamma_oi: r.put_gamma_oi ?? '0',
+    call_charm_oi: r.call_charm_oi ?? '0',
+    put_charm_oi: r.put_charm_oi ?? '0',
+  }));
+}
+
+/** A strike row with some columns replaced, null included. */
+function rawStrike(strike: number, cols: Partial<StrikeRow>): StrikeRow {
+  return { ...makeStrike(strike), ...cols };
+}
+
+describe('computeStrikeFeatures: sparse input', () => {
+  // Twelve zero-gamma strikes far from ATM, so a few 100s stand out as walls:
+  // four 100s give mean 25, sigma 43.3, a positive threshold of about 90.
+  const FILLER = Array.from({ length: 12 }, (_, i) => makeStrike(5500 + i * 5));
+
+  it('reads a null gamma column as 0 in the asymmetry', () => {
+    const rows = [
+      rawStrike(5790, { call_gamma_oi: '10', put_gamma_oi: null }),
+      rawStrike(5800, { call_gamma_oi: null, put_gamma_oi: '10' }),
+      rawStrike(5810, { call_gamma_oi: '30', put_gamma_oi: null }),
+      rawStrike(5820, { call_gamma_oi: null, put_gamma_oi: null }),
+    ];
+
+    const features = computeStrikeFeatures(rows, 5800);
+
+    // Below (dist <= 0): 10 + 10. Above: 30.
+    expect(features.gamma_asymmetry).toBe(1.5);
+    expect(features).toEqual(computeStrikeFeatures(zeroFilled(rows), 5800));
+  });
+
+  it('reads a null charm column as 0 in the slope, the max distances and the pattern', () => {
+    const rows = [
+      rawStrike(5780, { call_charm_oi: null, put_charm_oi: '-20' }),
+      rawStrike(5790, { call_charm_oi: '30', put_charm_oi: null }),
+      rawStrike(5800, { call_charm_oi: null, put_charm_oi: null }),
+      rawStrike(5810, { call_charm_oi: '100', put_charm_oi: null }),
+      rawStrike(5820, { call_charm_oi: '50', put_charm_oi: '-10' }),
+      rawStrike(5830, { call_charm_oi: null, put_charm_oi: '40' }),
+    ];
+
+    const features = computeStrikeFeatures(rows, 5800);
+
+    // Net charm by strike: -20, 30, 0, 100, 40, 40. Above ATM averages 60,
+    // below averages 5. The max is 100 at +10, the min -20 at -20.
+    expect(features).toMatchObject({
+      charm_slope: 55,
+      charm_max_pos_dist: 10,
+      charm_max_neg_dist: -20,
+      charm_pattern: 'ccs_confirming',
+    });
+    expect(features).toEqual(computeStrikeFeatures(zeroFilled(rows), 5800));
+  });
+
+  it('skips a strike that is not a number, even with an outlying gamma', () => {
+    // 500 among twelve zeros is a wall (threshold about 238) wherever it sits;
+    // read as a strike of 0 it would be a wall 5800 below ATM.
+    const rows = [
+      ...FILLER,
+      rawStrike(5800, { strike: 'abc', call_gamma_oi: '500' }),
+    ];
+
+    const features = computeStrikeFeatures(rows, 5800);
+
+    expect(features.gamma_wall_above_dist).toBeNull();
+    expect(features.gamma_wall_below_dist).toBeNull();
+    expect(features.neg_gamma_nearest_dist).toBeNull();
+  });
+
+  it('has null charm max distances when no strike is readable', () => {
+    const features = computeStrikeFeatures(
+      [rawStrike(5800, { strike: 'abc' })],
+      5800,
+    );
+
+    expect(features.charm_max_pos_dist).toBeNull();
+    expect(features.charm_max_neg_dist).toBeNull();
+    expect(features.charm_pattern).toBeNull();
+  });
+
+  it('returns no features for an empty ladder', () => {
+    // It returns before classifyCharmPattern runs; the unreadable-strike case
+    // above is the one that reaches the "fewer than 5 nearby strikes" answer.
+    expect(computeStrikeFeatures([], 5800)).toEqual({});
+  });
+
+  it.each([
+    ['nearest above and below first', [5810, 5820], [5790, 5780]],
+    ['farthest above and below first', [5820, 5810], [5780, 5790]],
+  ])(
+    'keeps the nearest gamma wall on each side, %s',
+    (_name, aboveOrder, belowOrder) => {
+      const walls = [...aboveOrder!, ...belowOrder!].map((s) =>
+        makeStrike(s, { callGamma: 100 }),
+      );
+
+      const features = computeStrikeFeatures([...FILLER, ...walls], 5800);
+
+      expect(features).toMatchObject({
+        gamma_wall_above_dist: 10,
+        gamma_wall_above_mag: 100,
+        gamma_wall_below_dist: 10,
+        gamma_wall_below_mag: 100,
+      });
+    },
+  );
+
+  it.each([
+    ['nearest first', [5805, 5785]],
+    ['farthest first', [5785, 5805]],
+  ])('keeps the nearest negative-gamma strike, %s', (_name, order) => {
+    // Two -100s among twelve zeros: mean -14.3, sigma 35, so the negative
+    // threshold is about -66.8 and both are below it.
+    const negatives = order!.map((s) => makeStrike(s, { callGamma: -100 }));
+
+    const features = computeStrikeFeatures([...FILLER, ...negatives], 5800);
+
+    expect(features.neg_gamma_nearest_dist).toBe(5);
+    expect(features.neg_gamma_nearest_mag).toBe(-100);
+  });
+});
+
+describe('engineerGexFeatures: sparse Greek and strike reads', () => {
+  const DATE = '2026-03-24';
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSql.mockResolvedValue([]);
+  });
+
+  function greek(dte: string, cols: Partial<GreekRow>): GreekRow {
+    return {
+      expiry: '2026-03-24',
+      dte,
+      call_gamma: '0',
+      put_gamma: '0',
+      call_charm: '0',
+      put_charm: '0',
+      ...cols,
+    };
+  }
+
+  /** The four end-of-day reads; the 10:00 CT stamps read resolves `[]`. */
+  async function run(reads: {
+    greek?: GreekRow[];
+    zeroDte?: StrikeRow[];
+    allExp?: StrikeRow[];
+  }): Promise<FeatureRow> {
+    const features = makeFeatures();
+    mockSql.mockResolvedValueOnce([]); // spot_exposures
+    mockSql.mockResolvedValueOnce(reads.greek ?? []);
+    mockSql.mockResolvedValueOnce(reads.zeroDte ?? []);
+    mockSql.mockResolvedValueOnce(reads.allExp ?? []);
+    await engineerGexFeatures(mockSql as never, DATE, features);
+    return features;
+  }
+
+  it.each([
+    [
+      'a null call gamma',
+      { call_gamma: null, put_gamma: '-3000000' },
+      -3000000,
+    ],
+    ['a null put gamma', { call_gamma: '5000000', put_gamma: null }, 5000000],
+  ])('sums the aggregate gamma with %s', async (_name, cols, expected) => {
+    const features = await run({ greek: [greek('-1', cols)] });
+
+    expect(features.agg_net_gamma).toBe(expected);
+  });
+
+  it.each([
+    ['a null call charm', { call_charm: null, put_charm: '-80000' }, -80000],
+    ['a null put charm', { call_charm: '100000', put_charm: null }, 100000],
+  ])('sums the 0DTE charm with %s', async (_name, cols, expected) => {
+    const features = await run({ greek: [greek('0', cols)] });
+
+    expect(features.dte0_net_charm).toBe(expected);
+    // The only row, so it is all of the total.
+    expect(features.dte0_charm_pct).toBe(1);
+  });
+
+  it('adds nothing to the total charm for a row with null charm columns', async () => {
+    const features = await run({
+      greek: [
+        greek('0', { call_charm: '100000', put_charm: '-80000' }),
+        greek('1', { call_charm: null, put_charm: null }),
+      ],
+    });
+
+    expect(features.dte0_net_charm).toBe(20000);
+    expect(features.dte0_charm_pct).toBe(1);
+  });
+
+  it('has a null 0DTE charm share when every charm column is null', async () => {
+    const features = await run({
+      greek: [greek('0', { call_charm: null, put_charm: null })],
+    });
+
+    expect(features.dte0_net_charm).toBe(0);
+    expect(features.dte0_charm_pct).toBeNull();
+  });
+
+  // Four rows each, so the top 3 leave one out. The 0DTE top 3 sit at 5800,
+  // 5810 and 5820, each with one gamma column null; 5900 has none at all.
+  const ZERO_DTE = [
+    rawStrike(5800, { call_gamma_oi: null, put_gamma_oi: '5000' }),
+    rawStrike(5810, { call_gamma_oi: '4000', put_gamma_oi: null }),
+    rawStrike(5820, { call_gamma_oi: null, put_gamma_oi: '3000' }),
+    rawStrike(5900, { call_gamma_oi: null, put_gamma_oi: null }),
+  ];
+
+  it('reads null gamma columns as 0 when comparing the top walls (far apart)', async () => {
+    // All-expiry top 3 are 5600..5602; the 5805 row has no gamma and is 4th.
+    const allExp = [
+      rawStrike(5600, { call_gamma_oi: '9000', put_gamma_oi: null }),
+      rawStrike(5601, { call_gamma_oi: null, put_gamma_oi: '8000' }),
+      rawStrike(5602, { call_gamma_oi: '7000', put_gamma_oi: null }),
+      rawStrike(5805, { call_gamma_oi: null, put_gamma_oi: null }),
+    ];
+
+    const features = await run({ zeroDte: ZERO_DTE, allExp });
+
+    expect(features.gamma_0dte_allexp_agree).toBe(false);
+  });
+
+  it('reads null gamma columns as 0 when comparing the top walls (overlapping)', async () => {
+    // 5805 now carries the top all-expiry gamma through one column alone.
+    const allExp = [
+      rawStrike(5805, { call_gamma_oi: '9500', put_gamma_oi: null }),
+      rawStrike(5601, { call_gamma_oi: null, put_gamma_oi: '8000' }),
+      rawStrike(5602, { call_gamma_oi: '7000', put_gamma_oi: null }),
+      rawStrike(5600, { call_gamma_oi: null, put_gamma_oi: null }),
+    ];
+
+    const features = await run({ zeroDte: ZERO_DTE, allExp });
+
+    expect(features.gamma_0dte_allexp_agree).toBe(true);
+  });
+});
+
+describe('engineerGexFeatures: the GEX checkpoints from spot_exposures', () => {
+  const DATE = '2026-03-24';
+
+  /** A spot_exposures row; 2026-03-24 is EDT, so 14:00Z is 10:00 AM ET. */
+  const spotRow = (stamp: string, gammaOi: string) => ({
+    timestamp: stamp,
+    gamma_oi: gammaOi,
+    gamma_vol: '1',
+    gamma_dir: '2',
+    charm_oi: '3',
+    price: '5800',
+  });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSql.mockResolvedValue([]);
+  });
+
+  it('reads T1 to T4 and takes the slope from the T1 and T4 readings', async () => {
+    const features = makeFeatures();
+    mockSql.mockResolvedValueOnce([
+      spotRow('2026-03-24T14:00:00Z', '100'),
+      spotRow('2026-03-24T14:30:00Z', '250'),
+      spotRow('2026-03-24T15:00:00Z', '400'),
+      spotRow('2026-03-24T15:30:00Z', '700'),
+    ]);
+
+    await engineerGexFeatures(mockSql as never, DATE, features);
+
+    expect(features).toMatchObject({
+      gex_oi_t1: 100,
+      gex_oi_t2: 250,
+      gex_oi_t3: 400,
+      gex_oi_t4: 700,
+      gex_oi_slope: 600,
+    });
+  });
+
+  it('leaves the slope null when the T4 reading is missing', async () => {
+    const features = makeFeatures();
+    mockSql.mockResolvedValueOnce([
+      spotRow('2026-03-24T14:00:00Z', '100'),
+      spotRow('2026-03-24T14:30:00Z', '250'),
+      spotRow('2026-03-24T15:00:00Z', '400'),
+    ]);
+
+    await engineerGexFeatures(mockSql as never, DATE, features);
+
+    expect(features.gex_oi_t3).toBe(400);
+    expect(features.gex_oi_t4).toBeNull();
+    expect(features.gex_oi_slope).toBeNull();
+  });
+
+  it('leaves the slope null when the T1 reading is missing', async () => {
+    const features = makeFeatures();
+    mockSql.mockResolvedValueOnce([
+      spotRow('2026-03-24T14:30:00Z', '250'),
+      spotRow('2026-03-24T15:30:00Z', '700'),
+    ]);
+
+    await engineerGexFeatures(mockSql as never, DATE, features);
+
+    expect(features.gex_oi_t1).toBeNull();
+    expect(features.gex_oi_t4).toBe(700);
+    expect(features.gex_oi_slope).toBeNull();
   });
 });

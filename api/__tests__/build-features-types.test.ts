@@ -23,12 +23,18 @@ vi.mock('../_lib/logger.js', () => ({
 }));
 
 import {
+  CHECKPOINTS,
   COLUMN_TYPES_10CT,
   cutAt10ct,
+  featureNum,
+  findNearestCandle,
+  findNearestSpot,
   fitDecimal,
   fitInteger,
   strikeWindowStart,
   type FeatureRow,
+  type FlowRow,
+  type SpotRow,
 } from '../_lib/build-features-types.js';
 
 /**
@@ -419,5 +425,85 @@ describe('strikeWindowStart', () => {
     expect(() => strikeWindowStart('not-a-date')).toThrow(
       new Error('no 08:30 CT instant for not-a-date'),
     );
+  });
+});
+
+// ── CHECKPOINTS ──────────────────────────────────────────────
+
+describe('CHECKPOINTS', () => {
+  it('holds t1 to t4 in that order, as the indexed readers assume', () => {
+    // build-features-gex.ts reads [0] and [3], build-features-monitor.ts [0]
+    // and [1]: a tuple index replaces a lookup by label there, so a reorder
+    // is caught here, and a removal by tsc.
+    expect(CHECKPOINTS.map((c) => c.label)).toEqual(['t1', 't2', 't3', 't4']);
+    expect(CHECKPOINTS.map((c) => c.minutes)).toEqual([600, 630, 660, 690]);
+  });
+});
+
+// ── featureNum ───────────────────────────────────────────────
+
+describe('featureNum', () => {
+  it.each([
+    [{ x: 5 }, 5],
+    [{ x: 0 }, 0], // zero is a number, not missing
+    [{ x: Number.NaN }, null],
+    [{ x: Number.POSITIVE_INFINITY }, null],
+    [{ x: '5' }, null],
+    [{ x: true }, null],
+    [{ x: null }, null],
+    [{}, null],
+  ] as const)('featureNum(%j, "x") is %j', (row, expected) => {
+    expect(featureNum(row as FeatureRow, 'x')).toBe(expected);
+  });
+});
+
+// ── findNearestCandle / findNearestSpot ──────────────────────
+
+// 10:00 ET = 14:00Z on an EDT date, so 14:02Z is minute 602 and T1 (600) is
+// within the 5-minute tolerance of it.
+const OTHER_DAY_TS = '2026-04-14T14:00:00Z';
+const SAME_DAY_TS = '2026-04-15T14:02:00Z';
+
+describe('findNearestCandle', () => {
+  const flow = (timestamp: string): FlowRow => ({
+    timestamp,
+    source: 'market_tide',
+    ncp: '1',
+    npp: '2',
+  });
+
+  it('skips a row from another ET date, even one exactly on the target minute', () => {
+    const sameDay = flow(SAME_DAY_TS);
+    const rows = [flow(OTHER_DAY_TS), sameDay];
+
+    expect(findNearestCandle(rows, 600, '2026-04-15')).toBe(sameDay);
+  });
+
+  it('is null when the only row is from another ET date', () => {
+    expect(
+      findNearestCandle([flow(OTHER_DAY_TS)], 600, '2026-04-15'),
+    ).toBeNull();
+  });
+});
+
+describe('findNearestSpot', () => {
+  const spot = (timestamp: string): SpotRow => ({
+    timestamp,
+    gamma_oi: '1',
+    gamma_vol: '2',
+    gamma_dir: '3',
+    charm_oi: '4',
+    price: '5800',
+  });
+
+  it('skips a row from another ET date, even one exactly on the target minute', () => {
+    const sameDay = spot(SAME_DAY_TS);
+    const rows = [spot(OTHER_DAY_TS), sameDay];
+
+    expect(findNearestSpot(rows, 600, '2026-04-15')).toBe(sameDay);
+  });
+
+  it('is null when the only row is from another ET date', () => {
+    expect(findNearestSpot([spot(OTHER_DAY_TS)], 600, '2026-04-15')).toBeNull();
   });
 });

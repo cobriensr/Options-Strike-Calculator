@@ -123,6 +123,50 @@ describe('extractLabelsForDate', () => {
     expect((out as FeatureRow).charm_diverged).toBeNull();
   });
 
+  it('keeps the top-level fields and nulls the review labels when review and chartConfidence are missing', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        id: 11,
+        full_response: { structure: 'CALL CREDIT SPREAD', confidence: 'HIGH' },
+      },
+    ]); // reviews
+    mockSql.mockResolvedValueOnce([]); // outcomes: none
+
+    const l = (await extractLabelsForDate(DATE)) as FeatureRow;
+
+    expect(l.recommended_structure).toBe('CALL CREDIT SPREAD');
+    expect(l.confidence).toBe('HIGH');
+    expect(l.structure_correct).toBeNull();
+    expect(l.charm_diverged).toBeNull();
+    expect(l.naive_charm_signal).toBeNull();
+    expect(l.spx_flow_signal).toBeNull();
+    expect(l.market_tide_signal).toBeNull();
+    expect(l.spy_flow_signal).toBeNull();
+    expect(l.gex_signal).toBeNull();
+    expect(l.label_completeness).toBe(0);
+  });
+
+  it('nulls every label, without throwing, when full_response is the JSON string "null"', async () => {
+    mockSql.mockResolvedValueOnce([{ id: 12, full_response: 'null' }]); // reviews
+    mockSql.mockResolvedValueOnce([]); // outcomes: none
+
+    const l = (await extractLabelsForDate(DATE)) as FeatureRow;
+
+    expect(l.date).toBe(DATE);
+    expect(l.analysis_id).toBe(12);
+    expect(l.recommended_structure).toBeNull();
+    expect(l.confidence).toBeNull();
+    expect(l.suggested_delta).toBeNull();
+    expect(l.structure_correct).toBeNull();
+    expect(l.charm_diverged).toBeNull();
+    expect(l.naive_charm_signal).toBeNull();
+    expect(l.spx_flow_signal).toBeNull();
+    expect(l.label_completeness).toBe(0);
+    // A parsed null is not a parse failure.
+    expect(captureException).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it('derives UP settlement, range category, and bullish flow agreement', async () => {
     mockSql.mockResolvedValueOnce([
       { id: 1, full_response: { review: {}, chartConfidence: {} } },

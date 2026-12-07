@@ -27,8 +27,6 @@ function classifyCharmPattern(
   strikes: StrikeRow[],
   atmPrice: number,
 ): string | null {
-  if (strikes.length === 0) return null;
-
   const nearby = strikes.filter((s) => {
     const strike = num(s.strike);
     return strike != null && Math.abs(strike - atmPrice) <= 50;
@@ -373,14 +371,9 @@ export async function engineerGexFeatures(
     ORDER BY timestamp ASC
   `) as SpotRow[];
 
-  const firstCp = CHECKPOINTS[0];
-  const lastCp = CHECKPOINTS.at(-1);
-  const firstSpot = firstCp
-    ? findNearestSpot(spotRows, firstCp.minutes, dateStr)
-    : null;
-  const lastSpot = lastCp
-    ? findNearestSpot(spotRows, lastCp.minutes, dateStr)
-    : null;
+  // T1 and T4: tuple indexes, so `tsc` fails if CHECKPOINTS loses either.
+  const firstSpot = findNearestSpot(spotRows, CHECKPOINTS[0].minutes, dateStr);
+  const lastSpot = findNearestSpot(spotRows, CHECKPOINTS[3].minutes, dateStr);
 
   for (const cp of CHECKPOINTS) {
     const spot = findNearestSpot(spotRows, cp.minutes, dateStr);
