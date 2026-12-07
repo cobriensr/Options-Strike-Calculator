@@ -158,6 +158,53 @@ describe('formatMarketInternalsForClaude', () => {
     expect(result).toContain('pinned 5m');
     expect(result).toContain('FADE candidate');
   });
+
+  it('labels a trend regime as TREND DAY with its confidence', async () => {
+    const { classifyRegime } = await import('../../src/utils/market-regime.js');
+    vi.mocked(classifyRegime).mockReturnValueOnce({
+      regime: 'trend',
+      confidence: 0.6,
+      evidence: ['TICK pinned one-sided'],
+      scores: { range: 0.1, trend: 0.6, neutral: 0.3 },
+    });
+
+    const result = formatMarketInternalsForClaude([
+      {
+        ts: '2026-04-15T15:30:00Z',
+        symbol: '$TICK' as const,
+        open: 300,
+        high: 400,
+        low: 250,
+        close: 350,
+      },
+    ]);
+
+    expect(result).toContain('Regime: TREND DAY (confidence: 60%)');
+    expect(result).toContain('TICK pinned one-sided');
+  });
+
+  it('prints a non-positive latest reading with no plus sign', () => {
+    const bar = (symbol: '$TICK' | '$ADD' | '$VOLD', close: number) => ({
+      ts: '2026-04-15T15:30:00Z',
+      symbol,
+      open: close,
+      high: close,
+      low: close,
+      close,
+    });
+
+    const result = formatMarketInternalsForClaude([
+      bar('$TICK', -250),
+      bar('$ADD', -1200),
+      bar('$VOLD', 0),
+    ]);
+
+    expect(result).toContain('- $TICK: -250');
+    expect(result).toContain('- $ADD: -1,200');
+    // Zero pins the `> 0` boundary: it is not a positive reading.
+    expect(result).toContain('- $VOLD: 0');
+    expect(result).not.toContain('$VOLD: +');
+  });
 });
 
 // ── Mocks for buildAnalysisContext ──────────────────────────
@@ -292,11 +339,34 @@ vi.mock('../_lib/uw-deltas.js', () => ({
 
 vi.mock('../_lib/api-helpers.js', () => ({
   schwabFetch: vi.fn().mockResolvedValue({ ok: false, status: 401 }),
+  // A UW call fails unless a test queues an answer: the default stands in for
+  // an unreachable UW API, as the stubbed 404 fetch did before this was mocked.
+  uwFetch: vi.fn().mockRejectedValue(new Error('UW API unreachable')),
 }));
 
 vi.mock('../_lib/periscope-format.js', () => ({
   buildPeriscopeContextBlock: vi.fn().mockResolvedValue(null),
 }));
+
+// The two analog-day fetchers load their data sources with dynamic imports,
+// and buildAnalysisContext starts them together. Vitest reads two overlapping
+// loads from one module as a circular import and hands the second one the REAL
+// module, so mocking the three modules under them gives one fetcher the mock
+// and the other the real thing. They are wrapped here instead: each calls
+// through to the real fetcher (so every test but the last describe is as it
+// was), and a test that wants the block queues its own answer. Their own
+// behaviour is tested in analyze-context-fetchers.test.ts.
+vi.mock('../_lib/analyze-context-fetchers.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import('../_lib/analyze-context-fetchers.js')
+    >();
+  return {
+    ...actual,
+    fetchSimilarDaysContext: vi.fn(actual.fetchSimilarDaysContext),
+    fetchRangeForecastContext: vi.fn(actual.fetchRangeForecastContext),
+  };
+});
 
 const mockLogger = vi.hoisted(() => ({
   info: vi.fn(),
@@ -1630,6 +1700,31 @@ describe('formatPriorDayFlowForClaude', () => {
     expect(result).toContain('reversing');
   });
 
+  it('reads a close that flips from bearish to bullish as reversing to bullish', async () => {
+    // Day 1 (2026-04-08): close bearish (ncp > npp)
+    // Day 2 (2026-04-09): close bullish (ncp < npp)
+    const tideD09 = [
+      row('market_tide', -1800000000, -500000000, '2026-04-09', 14), // open bull
+      row('market_tide', -2000000000, -400000000, '2026-04-09', 17), // midday bull
+      row('market_tide', -1800000000, -500000000, '2026-04-09', 20), // close bull
+    ];
+    const tideD08 = [
+      row('market_tide', -500000000, -1800000000, '2026-04-08', 14), // open bear
+      row('market_tide', -400000000, -2100000000, '2026-04-08', 17), // midday bear
+      row('market_tide', -200000000, -1800000000, '2026-04-08', 20), // close bear
+    ];
+    const sql = makeSql([
+      [{ date: '2026-04-09' }, { date: '2026-04-08' }],
+      tideD09,
+      tideD08,
+      [],
+      [],
+    ]);
+    const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+    expect(result).toContain('Market Tide reversing to bullish (');
+    expect(result).not.toContain('reversing to bearish');
+  });
+
   it('includes a Trend summary line', async () => {
     const tideRows = [
       row('market_tide', -1000000000, -300000000, '2026-04-09', 14),
@@ -2117,30 +2212,28 @@ describe('buildAnalysisContext: API-gated paths', () => {
     process.env.UW_API_KEY = 'test-uw-key';
     const { formatIvTermStructureForClaude } =
       await import('../iv-term-structure.js');
-    vi.mocked(formatIvTermStructureForClaude).mockReturnValue(
+    vi.mocked(formatIvTermStructureForClaude).mockReturnValueOnce(
       '0DTE IV: 15.2%  30D IV: 18.5%',
     );
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: () =>
-          Promise.resolve({
-            data: [{ dte: 0, iv: 0.152 }],
-          }),
-      }),
-    );
+    const { uwFetch } = await import('../_lib/api-helpers.js');
+    vi.mocked(uwFetch).mockResolvedValueOnce([{ days: 0 }] as never);
 
     const result = await buildAnalysisContext([], {
       mode: 'entry',
       selectedDate: '2026-04-10',
     });
 
-    const textBlock = result.content.find(
-      (b) => b.type === 'text' && b.text.includes('IV Term Structure'),
+    const text = result.content
+      .flatMap((b) => (b.type === 'text' ? [b.text] : []))
+      .join('\n');
+    expect(uwFetch).toHaveBeenCalledWith(
+      'test-uw-key',
+      '/stock/SPX/interpolated-iv?date=2026-04-10',
     );
-    expect(textBlock).toBeDefined();
+    // The block itself, not the "- IV Term Structure" line of the manifest.
+    expect(text).toContain('## IV Term Structure — σ Validation Layer');
+    expect(text).toContain('0DTE IV: 15.2%  30D IV: 18.5%');
+    expect(text).not.toContain('- IV Term Structure');
   });
 
   it('logs warn when IV term fetch fails', async () => {
@@ -2819,6 +2912,57 @@ describe('buildAnalysisContext: coverage-fill', () => {
     vi.unstubAllGlobals();
   });
 
+  it('does not retry the overnight gap when candles supply previousClose but the cash open is missing', async () => {
+    // The same set-up as the retry test above, with no context.spx: the retry
+    // has no cash open to measure the gap from, so it must not call the
+    // formatter and the section stays out.
+    process.env.UW_API_KEY = 'test-uw-key';
+    const { fetchSPXCandles } = await import('../_lib/spx-candles.js');
+    vi.mocked(fetchSPXCandles).mockResolvedValueOnce({
+      candles: [
+        {
+          ts: '2026-04-10T13:30:00Z',
+          open: 5700,
+          high: 5710,
+          low: 5695,
+          close: 5705,
+          volume: 1000,
+        } as never,
+      ],
+      previousClose: 5675.5,
+    } as never);
+    const { formatOvernightForClaude } =
+      await import('../_lib/overnight-gap.js');
+    vi.mocked(formatOvernightForClaude).mockClear();
+    mockSql
+      .mockResolvedValueOnce([]) // vol_realized
+      .mockResolvedValueOnce([]) // cone_levels
+      .mockResolvedValueOnce([
+        {
+          pre_market_data: {
+            esOvernightHigh: 5710,
+            esOvernightLow: 5680,
+            esSessionOpen: 5700,
+            esSessionClose: 5705,
+          },
+        },
+      ]); // pre_market_data: the row is there, the cash open is not
+
+    const result = await buildAnalysisContext([], {
+      mode: 'entry',
+      selectedDate: '2026-04-10',
+    });
+
+    expect(vi.mocked(formatOvernightForClaude)).not.toHaveBeenCalled();
+    const text = result.content
+      .flatMap((b) => (b.type === 'text' ? [b.text] : []))
+      .join('\n');
+    expect(text).not.toContain('## ES Overnight Gap Analysis');
+    expect(text).toContain('- Overnight Gap Analysis');
+    delete process.env.UW_API_KEY;
+    vi.unstubAllGlobals();
+  });
+
   it('logs error and bumps metric when buildPeriscopeContextBlock throws', async () => {
     const periscope = await import('../_lib/periscope-format.js');
     vi.mocked(periscope.buildPeriscopeContextBlock).mockRejectedValueOnce(
@@ -3077,6 +3221,14 @@ describe('buildAnalysisContext: coverage-fill', () => {
   });
 });
 
+/** The SQL text of a tagged-template call to `mockSql`, or '' for any other call. */
+const sqlText = (call: unknown[]): string =>
+  Array.isArray(call[0]) ? (call[0] as string[]).join(' ') : '';
+
+/** Every text block of a built context, joined. */
+const textOf = (result: Awaited<ReturnType<typeof buildAnalysisContext>>) =>
+  result.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('\n');
+
 // ── buildAnalysisContext: previous session + VIX-implied move ─────────
 //
 // The fetcher is real here; only the database answers are faked. The section
@@ -3132,16 +3284,10 @@ describe('buildAnalysisContext: previous session and implied move', () => {
   const PREFACE =
     "Computed from the stored SPX close (4 pm ET, or 1 pm ET on a half day) and VIX close of the trading days before the analysis date, so every number here was known before the open. The multiples to read them against are in <ml_signal_hierarchy>. The previous day's multiple and the VIX change are context; neither is an established predictor of today's range. When recent sessions run above the prompt's full-sample rates, those rates understate the current regime.";
 
-  const sqlText = (call: unknown[]): string =>
-    Array.isArray(call[0]) ? (call[0] as string[]).join(' ') : '';
   const outcomesCalls = () =>
     mockSql.mock.calls.filter((call) =>
       sqlText(call).includes('FROM outcomes'),
     );
-  const textOf = (result: Awaited<ReturnType<typeof buildAnalysisContext>>) =>
-    result.content
-      .flatMap((b) => (b.type === 'text' ? [b.text] : []))
-      .join('\n');
 
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -3279,6 +3425,351 @@ describe('buildAnalysisContext: previous session and implied move', () => {
     expect(mockLogger.error).toHaveBeenCalledWith(
       expect.objectContaining({ err: failure }),
       expect.stringContaining('Failed to fetch previous session data'),
+    );
+  });
+});
+
+// ── buildAnalysisContext: every source present, then one gone at a time ──
+//
+// Every other block-level test here runs with the formatters answering null,
+// so the "block present" side of each template line, and the case of nothing
+// to list as unavailable, were never taken. This arranges every source, runs a
+// midday analysis (the mode that adds the 14 DTE chain), and then takes one
+// source away at a time to pin the manifest to the right condition.
+
+describe('buildAnalysisContext: every source present', () => {
+  type Impl = (...args: never[]) => unknown;
+  type Overridable = {
+    getMockImplementation(): Impl | undefined;
+    mockImplementation(fn: Impl): unknown;
+    mockReset(): unknown;
+  };
+
+  const restores: Array<() => void> = [];
+  /** Point a module-level mock at `impl` until the test ends. */
+  const override = (mock: unknown, impl: Impl): void => {
+    const m = mock as Overridable;
+    const before = m.getMockImplementation();
+    m.mockImplementation(impl);
+    restores.push(() => {
+      if (before) m.mockImplementation(before);
+      else m.mockReset();
+    });
+  };
+
+  /** The lines of the "Data Sources Unavailable" list, or null when absent. */
+  const unavailableLines = (text: string): string[] | null => {
+    const match =
+      /## ⚠️ Data Sources Unavailable[^\n]*\n([\s\S]*?)\nAdjust confidence/.exec(
+        text,
+      );
+    return match?.[1] ? match[1].split('\n') : null;
+  };
+
+  // 2026-11-27 is a Friday: its previous trading day is 2026-11-25
+  // (Thanksgiving, 11-26, was closed).
+  const DATE = '2026-11-27';
+  const TIDE_ROW = {
+    source: 'market_tide',
+    ncp: 800_000_000,
+    npp: 200_000_000,
+    date: '2026-11-25',
+    created_at: new Date('2026-11-25T17:00:00Z'),
+  };
+  const ECON_ROW = {
+    event_name: 'CPI',
+    event_time: new Date('2026-11-27T13:30:00Z'),
+    event_type: 'CPI',
+    forecast: '0.3%',
+    previous: '0.2%',
+    reported_period: 'Oct',
+  };
+  const OUTCOMES = [
+    {
+      date: new Date('2026-11-25T00:00:00.000Z'),
+      settlement: '7182.73',
+      day_high: '7199.31',
+      day_low: '6970.11',
+      day_range_pts: 229,
+      vix_close: '28.29',
+    },
+    {
+      date: new Date('2026-11-24T00:00:00.000Z'),
+      settlement: '7202.45',
+      day_high: '7230.00',
+      day_low: '7100.10',
+      day_range_pts: 130,
+      vix_close: '26.36',
+    },
+  ];
+  const PRE_MARKET = {
+    esOvernightHigh: 5710,
+    esOvernightLow: 5680,
+    esSessionOpen: 5700,
+    esSessionClose: 5705,
+  };
+  const CONTRACT = {
+    strikePrice: 6600,
+    bid: 45,
+    ask: 47,
+    delta: 0.52,
+    volatility: 16.5,
+    totalVolume: 1200,
+    openInterest: 3400,
+    daysToExpiration: 14,
+    symbol: 'SPXW 261211C6600',
+  };
+  const RUNG = {
+    delta: 0.1,
+    strike: 6500,
+    bid: 2,
+    ask: 2.5,
+    iv: 0.15,
+    oi: 1200,
+  };
+
+  type Gone =
+    | 'iv'
+    | 'economic'
+    | 'analogs'
+    | 'range'
+    | 'candles'
+    | 'rungs'
+    | undefined;
+
+  const contextFor = (gone: Gone) => ({
+    mode: 'midday',
+    selectedDate: DATE,
+    spx: 6605,
+    spy: 660,
+    prevClose: 6590,
+    vix: 18,
+    openingRangeAvailable: true,
+    openingRangeHigh: 6620.25,
+    openingRangeLow: 6590.5,
+    openingRangePctConsumed: 42.4,
+    ...(gone === 'rungs'
+      ? {}
+      : {
+          targetDeltaStrikes: {
+            preferredDelta: 10,
+            floorDelta: 8,
+            puts: [RUNG],
+            calls: [RUNG],
+          },
+        }),
+  });
+
+  /** Every source gives data, except the one named. */
+  async function arrange(gone: Gone): Promise<void> {
+    process.env.UW_API_KEY = 'test-uw-key';
+
+    mockSql.mockImplementation(async (...args: unknown[]) => {
+      const text = sqlText(args);
+      if (text.includes('economic_events')) {
+        if (gone === 'economic') throw new Error('economic_events unreachable');
+        return [ECON_ROW];
+      }
+      if (text.includes('FROM outcomes')) return OUTCOMES;
+      if (text.includes('pre_market_data FROM market_snapshots'))
+        return [{ pre_market_data: PRE_MARKET }];
+      if (text.includes('SELECT DISTINCT date'))
+        return [{ date: '2026-11-25' }];
+      if (text.includes("source = 'market_tide'")) return [TIDE_ROW];
+      return [];
+    });
+
+    const db = await import('../_lib/db.js');
+    const strike = await import('../_lib/db-strike-helpers.js');
+    const nope = await import('../_lib/db-nope.js');
+    const dbFlow = await import('../_lib/db-flow.js');
+    const oi = await import('../_lib/db-oi-change.js');
+    const futures = await import('../_lib/futures-context.js');
+    const candles = await import('../_lib/spx-candles.js');
+    const darkpool = await import('../_lib/darkpool.js');
+    const maxPain = await import('../_lib/max-pain.js');
+    const overnight = await import('../_lib/overnight-gap.js');
+    const ivTerm = await import('../iv-term-structure.js');
+    const crossAsset = await import('../_lib/cross-asset-regime.js');
+    const volumeProfile = await import('../_lib/volume-profile.js');
+    const vixDivergence = await import('../_lib/vix-divergence.js');
+    const uwDeltas = await import('../_lib/uw-deltas.js');
+    const periscope = await import('../_lib/periscope-format.js');
+    const apiHelpers = await import('../_lib/api-helpers.js');
+    const fetchers = await import('../_lib/analyze-context-fetchers.js');
+
+    // Flow and greek blocks. The market_tide row is the one the 14 DTE chain
+    // reads: NCP above NPP is bullish flow, so a call chain.
+    override(db.getFlowData, async (_date: string, source: string) =>
+      source === 'market_tide' ? [TIDE_ROW] : [],
+    );
+    override(db.formatFlowDataForClaude, () => 'FLOWBLOCK');
+    override(db.formatGreekExposureForClaude, () => 'GREEKBLOCK');
+    override(db.formatSpotExposuresForClaude, () => 'SPOTGEXBLOCK');
+    override(strike.getStrikeExposures, async () => [
+      { strike: 6600, netGamma: 1, price: 6605 },
+    ]);
+    override(strike.formatStrikeExposuresForClaude, () => 'STRIKEBLOCK');
+    override(strike.formatAllExpiryStrikesForClaude, () => 'ALLEXPIRYBLOCK');
+    override(strike.formatGreekFlowForClaude, () => 'GREEKFLOWBLOCK');
+    override(strike.formatNetGexHeatmapForClaude, () => 'HEATMAPBLOCK');
+    override(strike.formatZeroGammaForClaude, () => 'ZGBLOCK');
+    override(nope.formatNopeForClaude, () => 'NOPEBLOCK');
+    override(dbFlow.getMarketInternalsToday, async () => [
+      {
+        ts: '2026-11-27T15:30:00Z',
+        symbol: '$TICK',
+        open: 100,
+        high: 200,
+        low: 50,
+        close: 150,
+      },
+    ]);
+
+    // OI change, futures, candles, dark pool, max pain, overnight gap.
+    override(oi.getOiChangeData, async () => [{ strike: 6600 }]);
+    override(oi.formatOiChangeForClaude, () => 'OIBLOCK');
+    override(futures.formatFuturesForClaude, async () => 'FUTURESBLOCK');
+    override(candles.fetchSPXCandles, async () => ({
+      candles: [{ ts: '2026-11-27T14:30:00Z', open: 6600, close: 6605 }],
+      previousClose: 6590,
+    }));
+    override(candles.formatSPXCandlesForClaude, () =>
+      gone === 'candles' ? null : 'CANDLESBLOCK',
+    );
+    override(darkpool.fetchDarkPoolBlocks, async () => ({
+      kind: 'ok',
+      data: [{ price: 660 }],
+    }));
+    override(darkpool.formatDarkPoolForClaude, () => 'DARKPOOLBLOCK');
+    override(maxPain.fetchMaxPain, async () => ({
+      kind: 'ok',
+      data: [{ strike: 6600 }],
+    }));
+    override(maxPain.formatMaxPainForClaude, () => 'MAXPAINBLOCK');
+    override(overnight.formatOvernightForClaude, () => 'OVERNIGHTBLOCK');
+
+    // The UW IV curve, and the four cross-source blocks.
+    override(apiHelpers.uwFetch, async () => [{ days: 0 }]);
+    override(ivTerm.formatIvTermStructureForClaude, () =>
+      gone === 'iv' ? null : 'IVBLOCK',
+    );
+    override(crossAsset.formatCrossAssetRegimeForClaude, () => 'CROSSBLOCK');
+    override(volumeProfile.formatVolumeProfileForClaude, () => 'VOLPROFBLOCK');
+    override(vixDivergence.formatVixDivergenceForClaude, () => 'VIXDIVBLOCK');
+    override(uwDeltas.formatUwDeltasForClaude, () => 'UWDELTABLOCK');
+    override(periscope.buildPeriscopeContextBlock, async () => ({
+      text: 'PERISCOPE-BODY',
+      source: 'gexbot',
+    }));
+
+    // The 14 DTE chain: one call contract inside the 40-65 delta band.
+    override(apiHelpers.schwabFetch, async () => ({
+      ok: true,
+      status: 200,
+      data: {
+        underlying: { last: 6605 },
+        callExpDateMap: { '2026-12-11:14': { '6600.0': [CONTRACT] } },
+        putExpDateMap: {},
+      },
+    }));
+
+    // The two analog blocks, as the fetchers hand them over.
+    override(fetchers.fetchSimilarDaysContext, async () =>
+      gone === 'analogs' ? null : 'ANALOGROW 2024-09-15',
+    );
+    override(fetchers.fetchRangeForecastContext, async () =>
+      gone === 'range' ? null : 'FORECASTBLOCK',
+    );
+  }
+
+  const originalEnv = process.env;
+
+  beforeEach(() => {
+    process.env = { ...originalEnv };
+    mockLogger.warn.mockReset();
+    mockLogger.error.mockReset();
+    mockSql.mockReset();
+    mockSql.mockResolvedValue([]);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 404,
+        text: () => Promise.resolve(''),
+      }),
+    );
+  });
+
+  afterEach(() => {
+    while (restores.length > 0) restores.pop()?.();
+    process.env = originalEnv;
+    vi.unstubAllGlobals();
+  });
+
+  it('renders every block and lists nothing as unavailable', async () => {
+    await arrange(undefined);
+
+    const text = textOf(await buildAnalysisContext([], contextFor(undefined)));
+
+    // The blocks these arms guard, by heading and by what the source gave.
+    expect(text).toContain('## IV Term Structure — σ Validation Layer');
+    expect(text).toContain('IVBLOCK');
+    expect(text).toContain("## Today's Economic Events (from DB)");
+    expect(text).toContain('CPI at 08:30 ET [HIGH]');
+    expect(text).toContain('## Historical Analog Days');
+    expect(text).toContain('ANALOGROW');
+    expect(text).toContain('## Analog Range Forecast');
+    expect(text).toContain('FORECASTBLOCK');
+    expect(text).toContain('## SPX 0DTE Zero-Gamma Level');
+    expect(text).toContain('ZGBLOCK');
+    expect(text).toContain('## SPX Intraday Price Action (5-min candles)');
+    expect(text).toContain('CANDLESBLOCK');
+    expect(text).toContain('Opening range available: YES (30-min data');
+    expect(text).toContain('Opening range high: 6620.25');
+    expect(text).toContain('Opening range low: 6590.50');
+    expect(text).toContain('Opening range % of median consumed: 42%');
+    expect(text).toContain(
+      'This chain data is for the directional opportunity assessment',
+    );
+    expect(text).toContain('## 14 DTE SPX Call Chain (2026-12-11 expiry');
+    // And so nothing to apologise for.
+    expect(text).not.toContain('Data Sources Unavailable');
+    expect(unavailableLines(text)).toBeNull();
+  });
+
+  it.each([
+    ['iv', 'IV Term Structure'],
+    ['economic', 'Economic Calendar'],
+    ['analogs', 'Historical Analog Days'],
+    ['range', 'Analog Range Forecast (cohort-conditional strikes)'],
+    ['candles', 'SPX Intraday Candles'],
+    ['rungs', 'Chain Delta Rungs'],
+  ] as const)(
+    'lists exactly "%s" source "%s" as unavailable when only it is gone',
+    async (gone, name) => {
+      await arrange(gone);
+
+      const text = textOf(await buildAnalysisContext([], contextFor(gone)));
+
+      expect(unavailableLines(text)).toEqual([`- ${name}`]);
+    },
+  );
+
+  it('drops the economic-calendar block and counts the error when its read rejects', async () => {
+    await arrange('economic');
+    const { metrics } = await import('../_lib/sentry.js');
+    vi.mocked(metrics.increment).mockClear();
+
+    const text = textOf(await buildAnalysisContext([], contextFor('economic')));
+
+    expect(text).not.toContain("Today's Economic Events (from DB)");
+    expect(vi.mocked(metrics.increment)).toHaveBeenCalledWith(
+      'analyze_context.economic_calendar_error',
+    );
+    expect(mockLogger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.any(Error) }),
+      expect.stringContaining('Failed to fetch economic calendar from DB'),
     );
   });
 });

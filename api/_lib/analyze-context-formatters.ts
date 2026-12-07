@@ -53,15 +53,6 @@ const HIGH_SEVERITY_TYPES = new Set([
   'GDP',
 ]);
 
-const FLOW_SOURCE_LABELS: Record<string, string> = {
-  market_tide: 'Market Tide',
-  spx_flow: 'SPX Flow',
-  spy_flow: 'SPY Flow',
-  qqq_flow: 'QQQ Flow',
-  spy_etf_tide: 'SPY ETF Tide',
-  qqq_etf_tide: 'QQQ ETF Tide',
-};
-
 const SECONDARY_FLOW_SOURCES = [
   'spx_flow',
   'spy_flow',
@@ -71,6 +62,18 @@ const SECONDARY_FLOW_SOURCES = [
 ] as const;
 
 type SecondaryFlowSource = (typeof SECONDARY_FLOW_SOURCES)[number];
+
+// A Record over the closed union: adding a source to SECONDARY_FLOW_SOURCES
+// without a label here is a type error, so the lookup needs no fallback.
+const FLOW_SOURCE_LABELS: Record<'market_tide' | SecondaryFlowSource, string> =
+  {
+    market_tide: 'Market Tide',
+    spx_flow: 'SPX Flow',
+    spy_flow: 'SPY Flow',
+    qqq_flow: 'QQQ Flow',
+    spy_etf_tide: 'SPY ETF Tide',
+    qqq_etf_tide: 'QQQ ETF Tide',
+  };
 
 // 17:00 UTC = 12:00 PM ET (noon) for mid-session checkpoint
 const MIDDAY_UTC_HOUR = 17;
@@ -413,8 +416,9 @@ export async function formatPriorDayFlowForClaude(
     for (const src of SECONDARY_FLOW_SOURCES) {
       const row = day.secondarySources[src];
       if (row) {
-        const label = FLOW_SOURCE_LABELS[src] ?? src;
-        secParts.push(`${label}: ${formatNetFlow(row.ncp, row.npp)}`);
+        secParts.push(
+          `${FLOW_SOURCE_LABELS[src]}: ${formatNetFlow(row.ncp, row.npp)}`,
+        );
       }
     }
     if (secParts.length > 0) {
