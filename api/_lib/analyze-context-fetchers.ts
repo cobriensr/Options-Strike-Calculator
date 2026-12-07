@@ -965,6 +965,7 @@ export async function fetchDirectionalChainContext(
       { err: error_ },
       'Failed to fetch 14 DTE chain for directional opportunity',
     );
+    metrics.increment('analyze_context.directional_chain_error');
     Sentry.captureException(error_);
     return null;
   }

@@ -436,6 +436,9 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
     );
     expect(Sentry.captureException).toHaveBeenCalledOnce();
     expect(Sentry.captureException).toHaveBeenCalledWith(failure);
+    expect(metrics.increment).toHaveBeenCalledWith(
+      'analyze_context.directional_chain_error',
+    );
   });
 
   it('fetchCrossAssetRegimeBlock returns null on throw', async () => {
