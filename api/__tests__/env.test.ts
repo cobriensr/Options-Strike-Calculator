@@ -205,4 +205,23 @@ describe('requireEnvGroup', () => {
       );
     });
   });
+
+  describe('a group name outside EnvGroups', () => {
+    // The cast is the only way in: the type admits 'schwab' | 'redis'. The
+    // default arm guards a JS caller, or a group added to the type with no
+    // case yet.
+    it('throws a plain "Unknown env group" error, not a missing-variables one', () => {
+      let thrown: unknown;
+      try {
+        requireEnvGroup('bogus' as never);
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).message).toBe('Unknown env group: bogus');
+      expect((thrown as Error).message).not.toContain(
+        'Missing environment variables',
+      );
+    });
+  });
 });

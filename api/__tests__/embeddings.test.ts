@@ -195,6 +195,20 @@ describe('embeddings.ts', () => {
       // Verify the limit was passed via the SQL tagged template call
       expect(mockSql).toHaveBeenCalledTimes(1);
     });
+
+    it.each([
+      ['NaN', [Number.NaN, 0.1]],
+      ['Infinity', [0.1, Number.POSITIVE_INFINITY]],
+    ])(
+      'rejects a vector holding %s before it reaches SQL',
+      async (_label, vector) => {
+        await expect(findSimilarLessons(vector)).rejects.toThrow(
+          'Invalid embedding: all values must be finite numbers',
+        );
+        // The vector never reaches the ::vector cast
+        expect(mockSql).not.toHaveBeenCalled();
+      },
+    );
   });
 
   // ============================================================
@@ -279,6 +293,19 @@ describe('embeddings.ts', () => {
       });
 
       expect(result).not.toContain('hedge:');
+    });
+
+    it('omits the delta when no delta was suggested', () => {
+      const result = buildAnalysisSummary({
+        ...baseInput,
+        suggestedDelta: null,
+      });
+
+      expect(result).toBe(
+        'date:2026-04-03 | mode:entry | VIX:18.2 | VIX1D:16.5 | ' +
+          'SPX:5880 | structure:PCS | confidence:High | ' +
+          'hedge:buy 1 5900C 1DTE',
+      );
     });
   });
 
@@ -533,6 +560,44 @@ describe('embeddings.ts', () => {
 
       expect(result).toContain('A'.repeat(200) + '…');
       expect(result).not.toContain('A'.repeat(201));
+    });
+
+    describe('with a missing outcome or market figure', () => {
+      const base: SimilarAnalysis = {
+        id: 30,
+        date: '2026-03-10',
+        mode: 'entry',
+        structure: 'PCS',
+        confidence: 'High',
+        suggestedDelta: 10,
+        spx: 5850,
+        vix: 17.5,
+        hedge: null,
+        reasoning: null,
+        settlement: null,
+        wasCorrect: null,
+        distance: 0.1,
+      };
+
+      it('prints a settled but unscored analysis with no Correct field', () => {
+        const result = formatSimilarAnalysesBlock([
+          { ...base, settlement: 5835, wasCorrect: null },
+        ]);
+
+        expect(result).toContain('  Settlement: 5835\n');
+        expect(result).not.toContain('Correct:');
+        expect(result).not.toContain('Outcome: pending');
+      });
+
+      it('prints N/A for a null SPX and VIX, never null or undefined', () => {
+        const result = formatSimilarAnalysesBlock([
+          { ...base, spx: null, vix: null },
+        ]);
+
+        expect(result).toContain('SPX: N/A | VIX: N/A');
+        expect(result).not.toContain('null');
+        expect(result).not.toContain('undefined');
+      });
     });
   });
 });

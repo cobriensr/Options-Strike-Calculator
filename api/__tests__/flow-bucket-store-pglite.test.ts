@@ -407,6 +407,21 @@ describe('sessionRowCounts', () => {
       nonzero: 0,
     });
   });
+
+  it('counts a client that answers with no row at all as zero rows, never NaN', async () => {
+    // Postgres always answers an ungrouped aggregate with one row, so only a
+    // client that returns nothing gets here.
+    const real = holder.sql;
+    holder.sql = () => Promise.resolve([]);
+    try {
+      expect(await sessionRowCounts(DATE, SOURCE)).toEqual({
+        total: 0,
+        nonzero: 0,
+      });
+    } finally {
+      holder.sql = real;
+    }
+  });
 });
 
 /**
