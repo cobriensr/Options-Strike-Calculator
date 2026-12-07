@@ -132,8 +132,9 @@ export function aggregateFireStats(
     if (bucket) bucket.push(row);
   }
 
-  const bySignal: PerSignalStats[] = ALL_SIGNALS.map((sig) => {
-    const sigRows = buckets.get(sig) ?? [];
+  // The buckets were made from ALL_SIGNALS above, in that order, so walking
+  // them is walking the three signals: no lookup, so none can come back empty.
+  const bySignal: PerSignalStats[] = [...buckets].map(([sig, sigRows]) => {
     const withOutcome = sigRows.filter((r) => r.ret_30m != null);
     const winners = withOutcome.filter((r) => Number(r.ret_30m) > 0).length;
     const meanEdge =
@@ -181,6 +182,11 @@ export function aggregateFireStats(
   };
 }
 
+/** A fraction as the percent figure the drift messages print: one decimal. */
+function percentOneDecimal(fraction: number): number {
+  return Number((fraction * 100).toFixed(1));
+}
+
 /**
  * Apply drift-detection rules to an aggregate-stats snapshot. Returns
  * `null` when nothing fired so the caller can early-return; non-null
@@ -189,14 +195,21 @@ export function aggregateFireStats(
 export function detectDrift(stats: AggregateStats): DriftDiagnostic | null {
   const reasons: string[] = [];
 
+  // Both rules compare the figure as the message prints it, a percent at one
+  // decimal, against the threshold at the same precision. So a value that
+  // prints equal to its threshold ("55.0% < 55.0%") does not fire (repo-wide
+  // call 6, applied to a comparison instead of a label).
+  const winRateFloor = percentOneDecimal(DRIFT_WIN_RATE_THRESHOLD);
+  const edgeRatioFloor = percentOneDecimal(DRIFT_EDGE_RATIO_THRESHOLD);
+
   // Rule 1 — composite win rate below floor (only meaningful with N>=10).
   if (
     stats.n_with_outcome >= DRIFT_MIN_N &&
     stats.win_rate != null &&
-    stats.win_rate < DRIFT_WIN_RATE_THRESHOLD
+    percentOneDecimal(stats.win_rate) < winRateFloor
   ) {
     reasons.push(
-      `composite win rate ${(stats.win_rate * 100).toFixed(1)}% < ${(DRIFT_WIN_RATE_THRESHOLD * 100).toFixed(0)}% threshold ` +
+      `composite win rate ${percentOneDecimal(stats.win_rate).toFixed(1)}% < ${winRateFloor.toFixed(1)}% threshold ` +
         `(n=${stats.n_with_outcome})`,
     );
   }
@@ -206,11 +219,10 @@ export function detectDrift(stats: AggregateStats): DriftDiagnostic | null {
     if (
       sig.n_with_outcome >= DRIFT_MIN_N &&
       sig.edge_ratio != null &&
-      sig.edge_ratio < DRIFT_EDGE_RATIO_THRESHOLD
+      percentOneDecimal(sig.edge_ratio) < edgeRatioFloor
     ) {
-      const ratio = (sig.edge_ratio * 100).toFixed(0);
       reasons.push(
-        `${sig.signal_type} edge ratio ${ratio}% < ${(DRIFT_EDGE_RATIO_THRESHOLD * 100).toFixed(0)}% ` +
+        `${sig.signal_type} edge ratio ${percentOneDecimal(sig.edge_ratio).toFixed(1)}% < ${edgeRatioFloor.toFixed(1)}% ` +
           `(mean ${sig.mean_edge_pts?.toFixed(2)} vs expected ${sig.expected_edge_pts.toFixed(2)}, n=${sig.n_with_outcome})`,
       );
     }
