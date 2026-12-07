@@ -583,6 +583,30 @@ describe('withCronInstrumentation', () => {
     expect(res._json).toEqual({ job: 'boom-job', error: 'Internal error' });
   });
 
+  it('exception path: a non-Error rejection is reported as its string', async () => {
+    vi.mocked(cronGuard).mockReturnValue(guardOk);
+    const handler = vi.fn().mockRejectedValue('plain string');
+    const wrapped = withCronInstrumentation('monitored-job', handler);
+
+    const res = mockResponse();
+    await wrapped(mockRequest(), res);
+
+    expect(Sentry.captureException).toHaveBeenCalledWith('plain string');
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'monitored-job',
+      expect.objectContaining({
+        status: 'error',
+        message: 'plain string',
+        error: 'plain string',
+      }),
+    );
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({
+      job: 'monitored-job',
+      error: 'Internal error',
+    });
+  });
+
   it('exception path tolerates a failing reportCronRun (response still sent)', async () => {
     vi.mocked(cronGuard).mockReturnValue(guardOk);
     vi.mocked(reportCronRun).mockRejectedValueOnce(
@@ -1124,6 +1148,23 @@ describe('withCronInstrumentation', () => {
     expect(Sentry.flush).toHaveBeenCalledTimes(1);
     expect(Sentry.flush).toHaveBeenCalledWith(2000);
     expect(waitUntil).toHaveBeenCalledTimes(1);
+  });
+
+  it('swallows a rejected Sentry.flush() before the waitUntil hand-off', async () => {
+    vi.mocked(cronGuard).mockReturnValue(guardOk);
+    vi.mocked(Sentry.flush).mockRejectedValueOnce(new Error('flush failed'));
+    const handler = vi
+      .fn()
+      .mockResolvedValue({ status: 'success' as const, rows: 1 });
+    const wrapped = withCronInstrumentation('monitored-job', handler);
+
+    const res = mockResponse();
+    await wrapped(mockRequest(), res);
+
+    expect(res._status).toBe(200);
+    expect(waitUntilCalls).toHaveLength(1);
+    // waitUntil must never see a rejection: the failure was caught first.
+    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
   });
 
   it('hands Sentry.flush() to waitUntil on the exception path (drains captureException)', async () => {
@@ -1772,6 +1813,66 @@ describe('withCronCheckin', () => {
     expect(inner).toHaveBeenCalledTimes(1);
     expect(res._status).toBe(200);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'a DSN with no project id',
+      'https://abcdef0123456789@o111111.ingest.us.sentry.io',
+    ],
+    [
+      'a DSN with no public key',
+      'https://o111111.ingest.us.sentry.io/4511060900642816',
+    ],
+    ['a string that is not a URL', 'not a dsn'],
+  ])('does not POST, and the cron still runs, with %s', async (_name, dsn) => {
+    process.env.SENTRY_DSN = dsn;
+    _resetDsnCacheForTest();
+    const inner = vi.fn(async (_req, res) => {
+      res.status(200).json({ ok: true });
+    });
+    const wrapped = withCronCheckin('checkin-job', inner);
+
+    const res = mockResponse();
+    await wrapped(authedReq(), res);
+
+    expect(inner).toHaveBeenCalledTimes(1);
+    expect(res._status).toBe(200);
+    expect(res._json).toEqual({ ok: true });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('still releases the waitUntil hold when the completion check-in itself rejects', async () => {
+    // sentryCheckInDirect swallows every fetch failure, so the one way its
+    // completion call rejects is a platform throw before its try: here the
+    // second AbortController construction (the first is the in_progress one).
+    const RealAbortController = globalThis.AbortController;
+    let constructed = 0;
+    globalThis.AbortController = class extends RealAbortController {
+      constructor() {
+        constructed += 1;
+        if (constructed === 2) throw new Error('no abort controller');
+        super();
+      }
+    };
+    try {
+      const inner = vi.fn(async (_req, res) => {
+        res.status(200).json({ ok: true });
+      });
+      const wrapped = withCronCheckin('checkin-job', inner);
+
+      const res = mockResponse();
+      await wrapped(authedReq(), res);
+
+      expect(res._status).toBe(200);
+      // Only the in_progress check-in reached fetch.
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // The hold placeholder settles instead of pinning the instance, and
+      // nothing rejects into waitUntil.
+      await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+    } finally {
+      globalThis.AbortController = RealAbortController;
+    }
   });
 });
 

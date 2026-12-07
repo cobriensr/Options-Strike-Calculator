@@ -13,7 +13,10 @@ vi.mock('../_lib/db.js', () => ({
   withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
 }));
 
-import { getPreviousRecommendation } from '../_lib/db-analyses.js';
+import {
+  getPreviousRecommendation,
+  saveAnalysis,
+} from '../_lib/db-analyses.js';
 import { getDb } from '../_lib/db.js';
 
 function mockSqlReturning(rows: unknown[]) {
@@ -21,6 +24,90 @@ function mockSqlReturning(rows: unknown[]) {
   vi.mocked(getDb).mockReturnValue(tag as unknown as ReturnType<typeof getDb>);
   return tag;
 }
+
+describe('saveAnalysis', () => {
+  beforeEach(() => {
+    vi.mocked(getDb).mockReset();
+  });
+
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+  ])(
+    'binds a suggested delta of 0 (a NOT NULL column) when it is %s',
+    async (_name, suggestedDelta) => {
+      const tag = mockSqlReturning([]);
+      const analysis = {
+        structure: 'IRON CONDOR',
+        confidence: 'HIGH',
+        suggestedDelta,
+      };
+
+      await saveAnalysis(
+        { selectedDate: '2026-06-07', entryTime: '09:35' },
+        analysis,
+        42,
+      );
+
+      expect(tag).toHaveBeenCalledTimes(1);
+      expect(tag.mock.calls[0]!.slice(1)).toEqual([
+        42,
+        '2026-06-07',
+        '09:35',
+        'entry',
+        'IRON CONDOR',
+        'HIGH',
+        0,
+        null,
+        null,
+        null,
+        null,
+        JSON.stringify(analysis),
+        null,
+      ]);
+    },
+  );
+
+  it('binds every supplied field in column order', async () => {
+    const tag = mockSqlReturning([]);
+    const analysis = {
+      mode: 'midday',
+      structure: 'PUT CREDIT SPREAD',
+      confidence: 'MEDIUM',
+      suggestedDelta: 12,
+      hedge: { recommendation: 'buy a put wing' },
+    };
+
+    await saveAnalysis(
+      {
+        selectedDate: '2026-06-07',
+        entryTime: '12:05',
+        spx: 6900,
+        vix: 14.2,
+        vix1d: 11,
+      },
+      analysis,
+      null,
+      'hash-1',
+    );
+
+    expect(tag.mock.calls[0]!.slice(1)).toEqual([
+      null,
+      '2026-06-07',
+      '12:05',
+      'midday',
+      'PUT CREDIT SPREAD',
+      'MEDIUM',
+      12,
+      6900,
+      14.2,
+      11,
+      'buy a put wing',
+      JSON.stringify(analysis),
+      'hash-1',
+    ]);
+  });
+});
 
 describe('getPreviousRecommendation', () => {
   beforeEach(() => {
@@ -90,5 +177,64 @@ describe('getPreviousRecommendation', () => {
     expect(out).toContain('=== Previous MIDDAY Analysis (12:00 PM) ===');
     expect(out).toContain('Reasoning: Trend down');
     expect(out).toContain('Hedge: N/A');
+  });
+
+  /** A prior entry analysis row whose full_response is `fullResponse`. */
+  function priorRow(fullResponse: unknown) {
+    return {
+      mode: 'entry',
+      entry_time: '9:35 AM',
+      structure: 'iron_condor',
+      confidence: 'HIGH',
+      suggested_delta: 12,
+      hedge: null,
+      spx: 6900,
+      vix: 14.2,
+      vix1d: 11.0,
+      full_response: fullResponse,
+      created_at: '2026-06-07T13:40:00Z',
+    };
+  }
+
+  it('prints only the block headers when the management, entry and strike sections are empty objects', async () => {
+    mockSqlReturning([
+      priorRow({ managementRules: {}, entryPlan: {}, strikeGuidance: {} }),
+    ]);
+
+    const out = await getPreviousRecommendation('2026-06-07', 'midday');
+
+    // The entry-plan block was entered, so its header is there ...
+    expect(out).toContain('Entry plan (RECOMMENDED strikes');
+    // ... and every line inside the three blocks was skipped.
+    for (const absent of [
+      'Profit target:',
+      'Stop conditions:',
+      'Flow reversal signal:',
+      'Max total size:',
+      'Entry 1 (recommended)',
+      'Entry 2 condition',
+      'Entry 3 condition',
+      'Put strike guidance:',
+      'Call strike guidance:',
+    ]) {
+      expect(out).not.toContain(absent);
+    }
+  });
+
+  it('ends the entry 1 line after the dash when it has no note, without printing undefined', async () => {
+    mockSqlReturning([
+      priorRow({
+        entryPlan: {
+          entry1: { structure: 'IRON CONDOR', delta: 10, sizePercent: 50 },
+        },
+      }),
+    ]);
+
+    const out = await getPreviousRecommendation('2026-06-07', 'midday');
+
+    expect(out!.split('\n')).toContain(
+      'Entry 1 (recommended): IRON CONDOR 10Δ at 50% — ',
+    );
+    expect(out).not.toContain('undefined');
   });
 });

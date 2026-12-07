@@ -10,8 +10,13 @@ vi.mock('../_lib/embeddings.js', () => ({
   generateEmbedding: vi.fn(),
 }));
 
+vi.mock('../_lib/logger.js', () => ({
+  default: { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() },
+}));
+
 import { getDb } from '../_lib/db.js';
 import { generateEmbedding } from '../_lib/embeddings.js';
+import logger from '../_lib/logger.js';
 import {
   DAY_EMBEDDING_DIMS,
   findSimilarDays,
@@ -167,6 +172,27 @@ describe('findSimilarDays', () => {
     expect(out).toEqual([]);
     expect(sql).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+  ])(
+    'returns [] and logs a warning for a right-sized vector holding %s, without hitting the DB',
+    async (_name, bad) => {
+      vi.mocked(logger.warn).mockClear();
+      const sql = mockSql([]);
+      const vector = [...VALID_EMBED.slice(1), bad];
+
+      const out = await findSimilarDays(vector, 5, '2024-08-06');
+
+      expect(out).toEqual([]);
+      expect(sql).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledWith(
+        {},
+        'findSimilarDays: ignoring non-finite query vector',
+      );
+    },
+  );
 
   it('returns [] when the SQL call throws', async () => {
     const sql = vi.fn().mockRejectedValueOnce(new Error('pg down'));

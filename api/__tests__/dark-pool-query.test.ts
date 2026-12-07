@@ -189,6 +189,52 @@ describe('getDarkPoolLevels', () => {
     expect(params).toContain('2026-04-22 13:00:00');
   });
 
+  it('SPY selector passes a valid asOfTimeCT into the native query, with no candle JOIN', async () => {
+    const sql = mockSql([[makePrintsRow({ level: 585 })]]);
+
+    const result = await getDarkPoolLevels({
+      date: '2026-04-22',
+      symbol: 'SPY',
+      asOfTimeCT: '13:00',
+    });
+
+    const queryText = sql.mock.calls[0]![0].join('').toLowerCase();
+    expect(queryText).toContain('america/chicago');
+    expect(queryText).not.toContain('etf_candles_1m');
+    expect(queryText).not.toContain('index_candles_1m');
+    const params = sql.mock.calls[0]!.slice(1);
+    expect(params).toContain('SPY');
+    expect(params).toContain('2026-04-22 13:00:00');
+    expect(result.levels[0]!.level).toBe(585);
+  });
+
+  it('QQQ selector ignores a malformed asOfTimeCT and uses the no-time native query', async () => {
+    const sql = mockSql([[makePrintsRow({ level: 510 })]]);
+
+    await getDarkPoolLevels({
+      date: '2026-04-22',
+      symbol: 'QQQ',
+      asOfTimeCT: 'garbage',
+    });
+
+    const queryText = sql.mock.calls[0]![0].join('').toLowerCase();
+    expect(queryText).not.toContain('america/chicago');
+    const params = sql.mock.calls[0]!.slice(1);
+    expect(params).not.toContain('2026-04-22 garbage:00');
+  });
+
+  it('reports null for a level with no ingest time, not the string "null"', async () => {
+    mockSql([[makePrintsRow({ updated_at: null, max_updated_at: null })]]);
+
+    const result = await getDarkPoolLevels({
+      date: '2026-04-22',
+      symbol: 'SPX',
+    });
+
+    expect(result.levels[0]!.updatedAt).toBeNull();
+    expect(result.lastUpdated).toBeNull();
+  });
+
   it('ignores malformed asOfTimeCT (uses no-time variant)', async () => {
     const sql = mockSql([[makePrintsRow()]]);
 
@@ -308,6 +354,29 @@ describe('getRecentDarkPoolPrints', () => {
     expect(queryText).not.toContain('etf_candles_1m');
   });
 
+  it('maps a native-ETF row: Date to ISO, string NUMERICs to numbers', async () => {
+    mockSql([
+      [
+        {
+          executed_at: new Date('2026-04-22T19:29:00Z'),
+          price: '585',
+          premium: '1234.5',
+        },
+      ],
+    ]);
+
+    const prints = await getRecentDarkPoolPrints({
+      date: '2026-04-22',
+      symbol: 'SPY',
+      fromIso: '2026-04-22T19:15:00Z',
+      toIso: '2026-04-22T19:30:00Z',
+    });
+
+    expect(prints).toEqual([
+      { ts: '2026-04-22T19:29:00.000Z', price: 585, premium: 1234.5 },
+    ]);
+  });
+
   it('respects custom limit', async () => {
     const sql = mockSql([[]]);
 
@@ -389,6 +458,21 @@ describe('getDarkPoolStrikeCountBuckets', () => {
     expect(queryText).toContain('dark_pool_prints');
     expect(queryText).not.toContain('index_candles_1m');
     expect(queryText).toContain('round(p.price)');
+  });
+
+  it('maps a native-ETF bucket row to numbers', async () => {
+    mockSql([[{ bucket_index: '2', strike_count: '7' }]]);
+
+    const buckets = await getDarkPoolStrikeCountBuckets({
+      symbol: 'QQQ',
+      fromIso: '2026-04-22T18:30:00Z',
+      nowIso: '2026-04-22T19:30:00Z',
+      bucketMs: 5 * 60 * 1000,
+    });
+
+    expect(buckets).toEqual([{ bucketIndex: 2, strikeCount: 7 }]);
+    expect(typeof buckets[0]!.bucketIndex).toBe('number');
+    expect(typeof buckets[0]!.strikeCount).toBe('number');
   });
 
   it('coerces string-encoded counts to numbers', async () => {
