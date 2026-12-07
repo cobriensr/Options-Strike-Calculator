@@ -260,15 +260,15 @@ export function formatCrossAssetRegimeForClaude(
   if (!r) return null;
 
   const { components: c } = r;
+  // Round first, then print: -0.001 prints "0.00", not "-0.00" (a rounded -0
+  // prints without a sign).
+  const compositeText =
+    r.composite == null
+      ? 'N/A (denominator too small)'
+      : Number(r.composite.toFixed(2)).toFixed(2);
   const lines: string[] = [];
   lines.push(`Regime: ${r.regime}`);
-  lines.push(
-    `Risk composite (ES+NQ)/(ZN-GC): ${
-      r.composite == null
-        ? 'N/A (denominator too small)'
-        : r.composite.toFixed(2)
-    }`,
-  );
+  lines.push(`Risk composite (ES+NQ)/(ZN-GC): ${compositeText}`);
   lines.push(
     `5-min returns — ES: ${formatPct(c.es)} | NQ: ${formatPct(c.nq)} | ZN: ${formatPct(c.zn)} | RTY: ${formatPct(c.rty)} | CL: ${formatPct(c.cl)} | GC: ${formatPct(c.gc)}`,
   );

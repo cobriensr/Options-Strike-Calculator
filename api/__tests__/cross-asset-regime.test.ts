@@ -281,6 +281,120 @@ describe('computeCrossAssetRegime', () => {
     expect(result!.composite).toBeNull();
     expect(result!.regime).toBe('MIXED');
   });
+
+  /** A flat CL (no spike) and a flat GC, for the fixtures below. */
+  const FLAT_CL_GC: StubBar[] = [
+    { symbol: 'CL', lookbackMs: 0, close: 72.0 },
+    { symbol: 'CL', lookbackMs: 300_000, close: 72.0 },
+    { symbol: 'CL', lookbackMs: 1_800_000, close: 72.0 },
+    { symbol: 'GC', lookbackMs: 0, close: 2050 },
+    { symbol: 'GC', lookbackMs: 300_000, close: 2050 },
+  ];
+
+  it.each([
+    ['no prior bar', []],
+    ['a prior close of 0', [{ symbol: 'NQ', lookbackMs: 300_000, close: 0 }]],
+  ] satisfies [string, StubBar[]][])(
+    'has a null NQ return, not Infinity, with %s',
+    async (_name, nqPrior) => {
+      stubBars([
+        { symbol: 'ES', lookbackMs: 0, close: 5005 },
+        { symbol: 'ES', lookbackMs: 300_000, close: 5000 },
+        { symbol: 'NQ', lookbackMs: 0, close: 18005 },
+        ...nqPrior,
+        { symbol: 'ZN', lookbackMs: 0, close: 111.0 },
+        { symbol: 'ZN', lookbackMs: 300_000, close: 111.0 },
+        { symbol: 'RTY', lookbackMs: 0, close: 2050 },
+        { symbol: 'RTY', lookbackMs: 300_000, close: 2050 },
+        ...FLAT_CL_GC,
+      ]);
+
+      const result = await computeCrossAssetRegime(FIXED_NOW);
+
+      expect(result).not.toBeNull();
+      expect(result!.components.nq).toBeNull();
+      expect(result!.composite).toBeNull();
+      expect(result!.regime).toBe('MIXED');
+      expect(result!.components.es).toBeCloseTo(0.001, 6);
+    },
+  );
+
+  it('is MIXED, not RISK-OFF, when the composite is below -1.5 but neither bonds nor gold are bid', async () => {
+    // ES -0.5%, NQ -0.6%, ZN -0.099%, GC -0.7%: denom 0.00601, composite
+    // -0.011 / 0.00601 = -1.83. ZN and GC both fell, so there is no haven.
+    stubBars([
+      { symbol: 'ES', lookbackMs: 0, close: 4975 },
+      { symbol: 'ES', lookbackMs: 300_000, close: 5000 },
+      { symbol: 'NQ', lookbackMs: 0, close: 17892 },
+      { symbol: 'NQ', lookbackMs: 300_000, close: 18000 },
+      { symbol: 'ZN', lookbackMs: 0, close: 110.89 },
+      { symbol: 'ZN', lookbackMs: 300_000, close: 111.0 },
+      { symbol: 'RTY', lookbackMs: 0, close: 2050 },
+      { symbol: 'RTY', lookbackMs: 300_000, close: 2050 },
+      { symbol: 'CL', lookbackMs: 0, close: 72.0 },
+      { symbol: 'CL', lookbackMs: 300_000, close: 72.0 },
+      { symbol: 'CL', lookbackMs: 1_800_000, close: 72.0 },
+      { symbol: 'GC', lookbackMs: 0, close: 2035.65 },
+      { symbol: 'GC', lookbackMs: 300_000, close: 2050 },
+    ]);
+
+    const result = await computeCrossAssetRegime(FIXED_NOW);
+
+    expect(result!.composite!).toBeLessThan(-1.5);
+    expect(result!.components.es!).toBeLessThan(0);
+    expect(result!.components.zn!).toBeLessThan(0);
+    expect(result!.components.gc!).toBeLessThan(0);
+    expect(result!.regime).toBe('MIXED');
+  });
+
+  it('is RISK-OFF on a bid for gold alone, with bonds down', async () => {
+    // ES -0.1%, NQ +0.4%, ZN -0.1%, GC +0.08%: denom -0.0018, composite
+    // 0.003 / -0.0018 = -1.67. Only the GC arm of the haven test is true.
+    stubBars([
+      { symbol: 'ES', lookbackMs: 0, close: 4995 },
+      { symbol: 'ES', lookbackMs: 300_000, close: 5000 },
+      { symbol: 'NQ', lookbackMs: 0, close: 18072 },
+      { symbol: 'NQ', lookbackMs: 300_000, close: 18000 },
+      { symbol: 'ZN', lookbackMs: 0, close: 110.889 },
+      { symbol: 'ZN', lookbackMs: 300_000, close: 111.0 },
+      { symbol: 'RTY', lookbackMs: 0, close: 2050 },
+      { symbol: 'RTY', lookbackMs: 300_000, close: 2050 },
+      { symbol: 'CL', lookbackMs: 0, close: 72.0 },
+      { symbol: 'CL', lookbackMs: 300_000, close: 72.0 },
+      { symbol: 'CL', lookbackMs: 1_800_000, close: 72.0 },
+      { symbol: 'GC', lookbackMs: 0, close: 2051.64 },
+      { symbol: 'GC', lookbackMs: 300_000, close: 2050 },
+    ]);
+
+    const result = await computeCrossAssetRegime(FIXED_NOW);
+
+    expect(result!.composite!).toBeCloseTo(-1.667, 2);
+    expect(result!.components.zn!).toBeLessThan(0);
+    expect(result!.components.gc!).toBeGreaterThan(0);
+    expect(result!.regime).toBe('RISK-OFF');
+  });
+
+  it('drops an overflowed composite to null rather than classify an Infinity', async () => {
+    // futures_bars never holds closes like these; the guard is the backstop
+    // for a garbled row: 1e300 / 1e-300 - 1 is Infinity, and so is the ratio.
+    stubBars([
+      { symbol: 'ES', lookbackMs: 0, close: 1e300 },
+      { symbol: 'ES', lookbackMs: 300_000, close: 1e-300 },
+      { symbol: 'NQ', lookbackMs: 0, close: 18005 },
+      { symbol: 'NQ', lookbackMs: 300_000, close: 18000 },
+      { symbol: 'ZN', lookbackMs: 0, close: 111.1 },
+      { symbol: 'ZN', lookbackMs: 300_000, close: 111.0 },
+      { symbol: 'RTY', lookbackMs: 0, close: 2050 },
+      { symbol: 'RTY', lookbackMs: 300_000, close: 2050 },
+      ...FLAT_CL_GC,
+    ]);
+
+    const result = await computeCrossAssetRegime(FIXED_NOW);
+
+    expect(result).not.toBeNull();
+    expect(result!.composite).toBeNull();
+    expect(result!.regime).toBe('MIXED');
+  });
 });
 
 describe('formatCrossAssetRegimeForClaude', () => {
@@ -311,6 +425,50 @@ describe('formatCrossAssetRegimeForClaude', () => {
     expect(output).toContain('NQ: +0.60%');
     expect(output).toContain('ZN: -0.10%');
     expect(output).toContain('GC: -0.70%');
+  });
+
+  // Repo-wide call 6: the composite prints the figure it rounds to, so a
+  // value that rounds to zero carries no sign.
+  it.each([
+    { composite: -0.001, printed: '0.00' },
+    { composite: 0.004, printed: '0.00' },
+    { composite: -0.006, printed: '-0.01' },
+    { composite: -1.83, printed: '-1.83' },
+  ])(
+    'prints a composite of $composite as $printed',
+    ({ composite, printed }) => {
+      const output = formatCrossAssetRegimeForClaude({
+        regime: 'MIXED',
+        composite,
+        esNqDiverging: false,
+        clSpike: false,
+        components: { es: 0, nq: 0, zn: 0, rty: 0, cl: 0, gc: 0 },
+        computedAt: '2026-04-18T15:30:00.000Z',
+      });
+
+      expect(output).toContain(`Risk composite (ES+NQ)/(ZN-GC): ${printed}\n`);
+    },
+  );
+
+  // The component returns print through fmtPct, which rounds before it signs.
+  it('prints a component return that rounds to zero without a minus sign', () => {
+    const output = formatCrossAssetRegimeForClaude({
+      regime: 'MIXED',
+      composite: 0,
+      esNqDiverging: false,
+      clSpike: false,
+      components: {
+        es: -0.0000004,
+        nq: 0,
+        zn: 0.0000004,
+        rty: 0,
+        cl: 0,
+        gc: 0,
+      },
+      computedAt: '2026-04-18T15:30:00.000Z',
+    });
+
+    expect(output).toContain('ES: +0.00% | NQ: +0.00% | ZN: +0.00%');
   });
 
   it('renders N/A for null components and notes denominator issue', () => {
