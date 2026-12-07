@@ -123,6 +123,12 @@ describe('percentileOf', () => {
   it('returns 50 on a degenerate (empty) breakpoint list', () => {
     expect(percentileOf(0.1, [], [])).toBe(50);
   });
+
+  it('returns the neutral 50 for a NaN value, never the p99 clamp (owner decision 2026-12-06)', () => {
+    // Every comparison with NaN is false, so it fell through the clamps and the
+    // loop to the last percentile and read as the extreme high tail.
+    expect(percentileOf(Number.NaN, bps, PCTS)).toBe(50);
+  });
 });
 
 // ── classifyRegime ───────────────────────────────────────────────────────────
@@ -358,6 +364,31 @@ describe('computeFlowMetrics', () => {
     expect(sums.ndNum).toBeCloseTo(-0.4 * 5 + 0.6 * 20, 6);
     expect(sums.ndDen).toBeCloseTo(0.4 * 5 + 0.6 * 20, 6);
   });
+
+  it('excludes a row whose price x size overflows from the put-share ratio, but keeps it in the net delta tilt', () => {
+    // A finite price and size whose product is Infinity has no premium.
+    const sums = computeFlowMetrics(
+      [
+        row({
+          ticker: 'SPY',
+          optionType: 'P',
+          expiry: '2026-06-04',
+          side: 'ask',
+          delta: -0.5,
+          size: 1e200,
+          price: 1e200,
+        }),
+      ],
+      FIXTURE.index_set,
+      FIXTURE.side_sign_map,
+      FIXTURE.universe,
+    );
+
+    expect(sums.totalPremium).toBe(0);
+    expect(sums.idxPutPremium).toBe(0);
+    expect(sums.ndDen).toBe(0.5 * 1e200);
+    expect(Number.isFinite(sums.ndDen)).toBe(true);
+  });
 });
 
 // ── evaluateFlowRegime ───────────────────────────────────────────────────────
@@ -489,6 +520,17 @@ describe('evaluateFlowRegime', () => {
     expect(res.ndTilt).toBe(0); // 0/100
     expect(res.idx0dtePutShare).toBe(0.08); // 8/100
     expect(res.ndPercentile).toBe(50);
+  });
+
+  it('reads neither an ndTilt nor component sums as a tilt and a put share of 0', () => {
+    const res = evaluateFlowRegime({ slot: 0, baseline: FIXTURE });
+
+    expect(res.ndTilt).toBe(0);
+    expect(res.idx0dtePutShare).toBe(0);
+    // 0 is the slot's median tilt (p50) and its lowest put share (the p1 clamp).
+    expect(res.ndPercentile).toBe(50);
+    expect(res.idxputPercentile).toBe(1);
+    expect(res.confidence).toBe('ok');
   });
 
   it('guards divide-by-zero in component sums (empty bucket)', () => {

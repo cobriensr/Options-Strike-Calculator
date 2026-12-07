@@ -299,7 +299,8 @@ function ratio(num: number, den: number): number {
  * Percentile (0..100) of `value` against ascending `breakpoints` measured at
  * `percentiles` (e.g. [1,5,...,99]). Linear interpolation between the bracketing
  * breakpoints; clamps to [pmin, pmax] outside the known range. Matches the
- * numpy-'linear' breakpoint math the builder uses.
+ * numpy-'linear' breakpoint math the builder uses. A NaN value, or breakpoints
+ * that do not line up with `percentiles`, give the neutral 50.
  */
 export function percentileOf(
   value: number,
@@ -321,12 +322,16 @@ export function percentileOf(
       const lo = breakpoints[i - 1] as number;
       const pLo = percentiles[i - 1] as number;
       const pHi = percentiles[i] as number;
-      const span = hi - lo;
-      const frac = span === 0 ? 0 : (value - lo) / span;
+      // `value` is above `lo` (the clamp above, or the previous iteration's
+      // test failing) and at or below `hi`, so `hi > lo`: span is never 0.
+      const frac = (value - lo) / (hi - lo);
       return pLo + frac * (pHi - pLo);
     }
   }
-  return pLast;
+  // Only a NaN gets here: every comparison with it is false, so it passes both
+  // clamps and every loop test. No measurement is the neutral 50, as for an
+  // unusable breakpoint set above (owner decision 2026-12-06).
+  return 50;
 }
 
 // ── Regime classification ────────────────────────────────────────────────────
