@@ -116,6 +116,43 @@ function makeSpotRow(
   };
 }
 
+// The Rule 16 regime label reads the figure printed beside it (repo-wide call
+// 6, owner 2026-12-07), so each row is a raw net gamma, the text it prints as,
+// and the tier of that text with the prompt's operators (POSITIVE is "> 50,000"
+// of the printed 50,000, MILDLY NEGATIVE is "-50,000 to 0"). A raw value just
+// inside a threshold takes the tier of its printed figure: 50,030 prints
+// "+50.0K", which is not above 50,000. The two blocks print the same text for
+// the same number (the Greek block in raw units, the spot-GEX block in
+// screenshot scale), so one table drives both. The DEEPLY NEGATIVE edge is the
+// prompt's "below -150,000", so a printed "-150.0K" is MODERATELY NEGATIVE and
+// only "-150.1K" and beyond is DEEPLY NEGATIVE.
+const REGIME_EDGES: ReadonlyArray<readonly [number, string, string]> = [
+  [100_000, '+100.0K', 'POSITIVE'],
+  [50_060, '+50.1K', 'POSITIVE'],
+  [50_030, '+50.0K', 'MILDLY POSITIVE'],
+  [50_000, '+50.0K', 'MILDLY POSITIVE'],
+  [49_960, '+50.0K', 'MILDLY POSITIVE'],
+  [25_000, '+25.0K', 'MILDLY POSITIVE'],
+  [1, '+1', 'MILDLY POSITIVE'],
+  [0.6, '+1', 'MILDLY POSITIVE'],
+  [0.4, '0', 'MILDLY NEGATIVE'],
+  [0, '0', 'MILDLY NEGATIVE'],
+  [-0.4, '0', 'MILDLY NEGATIVE'],
+  [-0.6, '-1', 'MILDLY NEGATIVE'],
+  [-25_000, '-25.0K', 'MILDLY NEGATIVE'],
+  [-49_940, '-49.9K', 'MILDLY NEGATIVE'],
+  [-49_960, '-50.0K', 'MODERATELY NEGATIVE'],
+  [-50_000, '-50.0K', 'MODERATELY NEGATIVE'],
+  [-50_040, '-50.0K', 'MODERATELY NEGATIVE'],
+  [-100_000, '-100.0K', 'MODERATELY NEGATIVE'],
+  [-149_940, '-149.9K', 'MODERATELY NEGATIVE'],
+  [-149_960, '-150.0K', 'MODERATELY NEGATIVE'],
+  [-150_000, '-150.0K', 'MODERATELY NEGATIVE'],
+  [-150_040, '-150.0K', 'MODERATELY NEGATIVE'],
+  [-150_060, '-150.1K', 'DEEPLY NEGATIVE'],
+  [-200_000, '-200.0K', 'DEEPLY NEGATIVE'],
+];
+
 describe('db.ts', () => {
   const originalEnv = process.env;
 
@@ -2271,7 +2308,7 @@ describe('db.ts', () => {
       expect(result).toContain('Tighten CCS time exits');
     });
 
-    it('formats MODERATELY NEGATIVE regime (-150K < gex <= -50K)', () => {
+    it('formats MODERATELY NEGATIVE regime (-150K <= gex <= -50K)', () => {
       const result = formatGreekExposureForClaude(
         [makeAggRow(-100_000)],
         '2026-03-24',
@@ -2280,7 +2317,7 @@ describe('db.ts', () => {
       expect(result).toContain('Close CCS by 12:00 PM ET');
     });
 
-    it('formats DEEPLY NEGATIVE regime (gex <= -150K)', () => {
+    it('formats DEEPLY NEGATIVE regime (gex < -150K)', () => {
       const result = formatGreekExposureForClaude(
         [makeAggRow(-200_000)],
         '2026-03-24',
@@ -2418,25 +2455,80 @@ describe('db.ts', () => {
       expect(result).toContain('Net Charm (all expiries): +2.5B');
     });
 
-    // Repo-wide call 6: a figure rounds first, then takes its unit and sign.
+    // Repo-wide call 6: a figure rounds first, then takes its unit and sign. A
+    // figure that prints as zero has no side (owner, 2026-12-07): "0", never
+    // "+0" or "-0".
     it.each([
-      { value: 999_960_000, printed: '+1.0B' },
-      { value: -999_960_000, printed: '-1.0B' },
-      { value: 999_960, printed: '+1.0M' },
-      { value: -999_960, printed: '-1.0M' },
-      { value: 999.6, printed: '+1.0K' },
-      { value: 999.4, printed: '+999' },
-      { value: -0.4, printed: '+0' },
-      { value: 0, printed: '+0' },
-    ])('prints a net gamma of $value as $printed', ({ value, printed }) => {
+      [999_960_000, '+1.0B'],
+      [-999_960_000, '-1.0B'],
+      [999_960, '+1.0M'],
+      [-999_960, '-1.0M'],
+      [999.6, '+1.0K'],
+      [999.4, '+999'],
+      [0.6, '+1'],
+      [-0.6, '-1'],
+      [0.4, '0'],
+      [-0.4, '0'],
+      [0, '0'],
+    ])('prints a net gamma of %s as %s', (value, printed) => {
       const result = formatGreekExposureForClaude(
         [makeAggRow(value)],
         '2026-03-24',
-      )!;
+      );
 
       expect(result).toContain(
         `OI Net Gamma Exposure (all expiries): ${printed}\n`,
       );
+    });
+
+    it.each(REGIME_EDGES)(
+      'labels a net gamma of %s, printed %s, as %s',
+      (gex, printed, tier) => {
+        const result = formatGreekExposureForClaude(
+          [makeAggRow(gex)],
+          '2026-03-24',
+        );
+
+        expect(result).toContain(
+          `OI Net Gamma Exposure (all expiries): ${printed}\n`,
+        );
+        expect(result).toContain(`Rule 16 Regime: ${tier} — `);
+      },
+    );
+
+    // The charm and delta lines print through the same helper, so a value that
+    // rounds to zero has no sign on any of them: aggregate, 0DTE, and the
+    // non-0DTE expiry rows.
+    it('prints a charm and a delta that round to zero with no sign', () => {
+      const result = formatGreekExposureForClaude(
+        [
+          makeAggRow(100_000, { netCharm: 0.4, netDelta: -0.4 }),
+          makeZeroDteRow({
+            netCharm: 0,
+            callCharm: -0.4,
+            putCharm: 0.4,
+            netDelta: -0,
+            callDelta: 0.4,
+            putDelta: -0.4,
+          }),
+          makeAggRow(0, {
+            dte: 1,
+            expiry: '2026-03-25',
+            netCharm: -0.4,
+            netDelta: 0.4,
+          }),
+        ],
+        '2026-03-24',
+      );
+
+      expect(result).toContain('Net Charm (all expiries): 0\n');
+      expect(result).toContain('Net Delta (all expiries): 0\n');
+      expect(result).toContain('    Net Charm: 0\n');
+      expect(result).toContain('Call Charm: 0 | Put Charm: 0\n');
+      expect(result).toContain('    Net Delta: 0\n');
+      expect(result).toContain('Call Delta: 0 | Put Delta: 0');
+      expect(result).toContain('2026-03-25 (1DTE): Net Charm 0, Net Delta 0');
+      expect(result).not.toMatch(/[+-]0\b/);
     });
 
     it('lists the three largest non-0DTE charm expiries by magnitude', () => {
@@ -2701,6 +2793,76 @@ describe('db.ts', () => {
       expect(result).toContain('Reduce size 10%');
     });
 
+    it.each(REGIME_EDGES)(
+      'labels a net gamma of %s, printed %s, as %s',
+      (gex, printed, tier) => {
+        const result = formatSpotExposuresForClaude([
+          makeSpotRow({ gammaOi: Math.round(gex * 1_000_000) }),
+        ]);
+
+        expect(result).toContain(`OI Net Gamma Exposure: ${printed}\n`);
+        expect(result).toContain(`Rule 16 Regime: ${tier} — `);
+      },
+    );
+
+    // The volume notes read the two figures printed above them: a gamma that
+    // prints as zero is neither negative nor positive, so "OI GEX negative"
+    // never sits beside "OI Net Gamma Exposure: 0".
+    it.each([
+      [-0.4, 50_000, 'none'],
+      [-0.6, 50_000, 'suppression'],
+      [-50_000, 0.4, 'none'],
+      [-50_000, -0.4, 'none'],
+      [-50_000, 0.6, 'suppression'],
+      [-50_000, -0.6, 'worsening'],
+      [-0.4, -50_000, 'none'],
+      [-0.6, -50_000, 'worsening'],
+      [0.4, -50_000, 'none'],
+    ])(
+      'writes the volume note for an OI gamma of %s and a volume gamma of %s as %s',
+      (oiGex, volGex, note) => {
+        const result = formatSpotExposuresForClaude([
+          makeSpotRow({
+            gammaOi: Math.round(oiGex * 1_000_000),
+            gammaVol: Math.round(volGex * 1_000_000),
+          }),
+        ]);
+
+        expect(
+          result?.includes('Volume GEX positive while OI GEX negative'),
+        ).toBe(note === 'suppression');
+        expect(result?.includes('Volume GEX ALSO negative')).toBe(
+          note === 'worsening',
+        );
+      },
+    );
+
+    // The vanna signal reads the figure printed on the line above it.
+    it.each([
+      [300_000, '+300.0K', 'POSITIVE'],
+      [0.6, '+1', 'POSITIVE'],
+      [0.4, '0', 'none'],
+      [0, '0', 'none'],
+      [-0.4, '0', 'none'],
+      [-0.6, '-1', 'NEGATIVE'],
+      [-300_000, '-300.0K', 'NEGATIVE'],
+    ])(
+      'signals an OI vanna of %s, printed %s, as %s',
+      (oiVanna, printed, signal) => {
+        const result = formatSpotExposuresForClaude([
+          makeSpotRow({ vannaOi: Math.round(oiVanna * 1_000_000) }),
+        ]);
+
+        expect(result).toContain(`OI Net Vanna: ${printed}\n`);
+        expect(result?.includes('Vanna Signal: POSITIVE')).toBe(
+          signal === 'POSITIVE',
+        );
+        expect(result?.includes('Vanna Signal: NEGATIVE')).toBe(
+          signal === 'NEGATIVE',
+        );
+      },
+    );
+
     it('adds suppression note when OI negative and Vol positive', () => {
       const result = formatSpotExposuresForClaude([
         makeSpotRow({ gammaOi: -50_000_000_000, gammaVol: 10_000_000_000 }),
@@ -2841,20 +3003,23 @@ describe('db.ts', () => {
       expect(result).toContain('Price: 5850 → 5830 (-20 pts)');
     });
 
-    // Repo-wide call 6: the price change rounds first, then takes its sign,
-    // so a move that rounds to zero reads "+0", never "-0".
+    // Repo-wide call 6: the price change rounds first, then takes its sign. A
+    // move that rounds to zero has no side (owner, 2026-12-07): "(0 pts)",
+    // never "(+0 pts)" or "(-0 pts)".
     it.each([
-      { last: 5824.6, printed: '(+0 pts)' },
-      { last: 5825.4, printed: '(+0 pts)' },
+      { last: 5825, printed: '(0 pts)' },
+      { last: 5824.6, printed: '(0 pts)' },
+      { last: 5825.4, printed: '(0 pts)' },
       { last: 5824.4, printed: '(-1 pts)' },
       { last: 5825.6, printed: '(+1 pts)' },
     ])('prints a move from 5825 to $last as $printed', ({ last, printed }) => {
       const result = formatSpotExposuresForClaude([
         makeSpotRow({ price: 5825 }),
         makeSpotRow({ timestamp: '2026-03-24T14:05:00.000Z', price: last }),
-      ])!;
+      ]);
 
       expect(result).toContain(`Price: 5825 → ${last} ${printed}`);
+      expect(result).not.toMatch(/[+-]0 pts/);
     });
 
     // The trend word follows the same rounded figure it prints beside.

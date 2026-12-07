@@ -309,25 +309,12 @@ export function formatGreekExposureForClaude(
 
   // Aggregate section (has gamma from the aggregate endpoint)
   if (aggregate?.netGamma != null) {
-    const gex = aggregate.netGamma;
-    let regime: string;
-    if (gex > 50_000) {
-      regime = 'POSITIVE — Normal management. Periscope walls reliable.';
-    } else if (gex > 0) {
-      regime = 'MILDLY POSITIVE — Walls mostly reliable. Standard management.';
-    } else if (gex > -50_000) {
-      regime = 'MILDLY NEGATIVE — Tighten CCS time exits by 30 min.';
-    } else if (gex > -150_000) {
-      regime =
-        'MODERATELY NEGATIVE — Close CCS by 12:00 PM ET. Target 40% profit.';
-    } else {
-      regime =
-        'DEEPLY NEGATIVE — Close CCS by 11:30 AM ET. Reduce size 10%. Walls compromised.';
-    }
+    // The regime reads the figure printed on the line above it.
+    const gex = printedGreekValue(aggregate.netGamma);
 
     lines.push(
-      `  OI Net Gamma Exposure (all expiries): ${formatGreekValue(gex)}`,
-      `  Rule 16 Regime: ${regime}`,
+      `  OI Net Gamma Exposure (all expiries): ${gex.text}`,
+      `  Rule 16 Regime: ${rule16Regime(gex.value)}`,
       `  Net Charm (all expiries): ${formatGreekValueOrNa(aggregate.netCharm)}`,
       `  Net Delta (all expiries): ${formatGreekValueOrNa(aggregate.netDelta)}`,
     );
@@ -381,21 +368,93 @@ function formatGreekValueOrNa(value: number | null): string {
 }
 
 /**
- * Format a Greek exposure value for display (e.g., -12337386 -> "-12.3M").
+ * A figure as it prints, with the number that text reads as. A label printed
+ * beside the figure compares `value`, so it takes its side and its tier from
+ * the text Claude sees (repo-wide call 6), not from the raw number behind it.
+ */
+interface PrintedFigure {
+  /** The text printed, e.g. "+50.0K". */
+  text: string;
+  /** The number the text reads as, e.g. 50,000. */
+  value: number;
+}
+
+/**
+ * `text` with the sign of `value`, and the number it reads as. `magnitude` is
+ * what `text` shows (in whole units), so it carries the printed rounding.
+ */
+function signedFigure(
+  value: number,
+  text: string,
+  magnitude: number,
+): PrintedFigure {
+  const negative = value < 0;
+  return {
+    text: `${negative ? '-' : '+'}${text}`,
+    value: negative ? -Math.round(magnitude) : Math.round(magnitude),
+  };
+}
+
+/**
+ * Format a Greek exposure value for display (e.g., -12337386 -> "-12.3M"),
+ * with the number the text reads as.
  *
  * Rounds first, then picks the unit and the sign from the rounded figure:
- * 999,960 prints "+1.0M" (not "+1000.0K") and -0.4 prints "+0" (not "-0").
+ * 999,960 prints "+1.0M" (not "+1000.0K"). A figure that prints as zero has no
+ * side, so -0.4, 0 and 0.4 all print "0" (not "-0" or "+0"; call 6).
  */
-function formatGreekValue(value: number): string {
+function printedGreekValue(value: number): PrintedFigure {
   const abs = Math.abs(value);
   const whole = Number(abs.toFixed(0));
   const thousands = Number((abs / 1_000).toFixed(1));
   const millions = Number((abs / 1_000_000).toFixed(1));
-  const sign = value < 0 && whole > 0 ? '-' : '+';
-  if (millions >= 1_000) return `${sign}${(abs / 1_000_000_000).toFixed(1)}B`;
-  if (thousands >= 1_000) return `${sign}${millions.toFixed(1)}M`;
-  if (whole >= 1_000) return `${sign}${thousands.toFixed(1)}K`;
-  return `${sign}${whole}`;
+  if (whole === 0) return { text: '0', value: 0 };
+  if (millions >= 1_000) {
+    const billions = (abs / 1_000_000_000).toFixed(1);
+    return signedFigure(
+      value,
+      `${billions}B`,
+      Number(billions) * 1_000_000_000,
+    );
+  }
+  if (thousands >= 1_000) {
+    return signedFigure(value, `${millions.toFixed(1)}M`, millions * 1_000_000);
+  }
+  if (whole >= 1_000) {
+    return signedFigure(value, `${thousands.toFixed(1)}K`, thousands * 1_000);
+  }
+  return signedFigure(value, `${whole}`, whole);
+}
+
+/** A Greek exposure value as printed; the rounding rules are on `printedGreekValue`. */
+function formatGreekValue(value: number): string {
+  return printedGreekValue(value).text;
+}
+
+/**
+ * The Rule 16 regime of an OI net gamma, from the figure printed beside it
+ * (`PrintedFigure.value`), with the prompt's operators: POSITIVE is above
+ * +50,000, MILDLY NEGATIVE is "-50,000 to 0", MODERATELY NEGATIVE is "-50,000
+ * to -150,000" and DEEPLY NEGATIVE is "below -150,000". A figure that prints as
+ * zero has no side and falls where an exact 0 does (MILDLY NEGATIVE); a raw
+ * 50,030 prints "+50.0K", which is not above 50,000, and a printed "-150.0K"
+ * is not below -150,000. Both gamma blocks classify through here, so one
+ * printed figure never carries two labels.
+ */
+function rule16Regime(printedGamma: number): string {
+  if (printedGamma > 50_000) {
+    return 'POSITIVE — Normal management. Periscope walls reliable.';
+  }
+  if (printedGamma > 0) {
+    return 'MILDLY POSITIVE — Walls mostly reliable. Standard management.';
+  }
+  if (printedGamma > -50_000) {
+    return 'MILDLY NEGATIVE — Tighten CCS time exits by 30 min.';
+  }
+  if (printedGamma >= -150_000) {
+    return 'MODERATELY NEGATIVE — Close CCS by 12:00 PM ET. Target 40% profit.';
+  }
+  return 'DEEPLY NEGATIVE — Close CCS by 11:30 AM ET. Reduce size 10%. Walls compromised.';
 }
 
 // ── Market Internals (NYSE breadth indicators) ───────────────
@@ -530,21 +589,12 @@ export function formatSpotExposuresForClaude(
   const volGex = latest.gammaVol / 1_000_000;
   const dirGex = latest.gammaDir / 1_000_000;
 
-  // Rule 16 regime classification (using screenshot-scale values)
-  let regime: string;
-  if (oiGex > 50_000) {
-    regime = 'POSITIVE — Normal management. Periscope walls reliable.';
-  } else if (oiGex > 0) {
-    regime = 'MILDLY POSITIVE — Walls mostly reliable. Standard management.';
-  } else if (oiGex > -50_000) {
-    regime = 'MILDLY NEGATIVE — Tighten CCS time exits by 30 min.';
-  } else if (oiGex > -150_000) {
-    regime =
-      'MODERATELY NEGATIVE — Close CCS by 12:00 PM ET. Target 40% profit.';
-  } else {
-    regime =
-      'DEEPLY NEGATIVE — Close CCS by 11:30 AM ET. Reduce size 10%. Walls compromised.';
-  }
+  // The figures as printed (screenshot scale). The Rule 16 regime, the volume
+  // notes and the vanna signal below read these, not the raw numbers, so a
+  // label never takes a side from a figure that prints as zero (call 6).
+  const oiGexPrinted = printedGex(oiGex);
+  const volGexPrinted = printedGex(volGex);
+  const oiVannaPrinted = printedGex(latest.vannaOi / 1_000_000);
 
   const lines: string[] = [];
 
@@ -559,19 +609,19 @@ export function formatSpotExposuresForClaude(
   lines.push(
     'SPX Aggregate GEX Panel (from API — intraday):',
     `  Latest (${latestTime} ET) — SPX at ${latest.price}:`,
-    `    OI Net Gamma Exposure: ${fmtGex(oiGex)}`,
-    `    Volume Net Gamma Exposure: ${fmtGex(volGex)}`,
+    `    OI Net Gamma Exposure: ${oiGexPrinted.text}`,
+    `    Volume Net Gamma Exposure: ${volGexPrinted.text}`,
     `    Directionalized Volume Net Gamma: ${fmtGex(dirGex)}`,
-    `    Rule 16 Regime: ${regime}`,
+    `    Rule 16 Regime: ${rule16Regime(oiGexPrinted.value)}`,
   );
 
   // Volume GEX interpretation
-  if (volGex !== 0) {
-    if (oiGex < 0 && volGex > 0) {
+  if (volGexPrinted.value !== 0) {
+    if (oiGexPrinted.value < 0 && volGexPrinted.value > 0) {
       lines.push(
         `    Note: Volume GEX positive while OI GEX negative — today's trading adds suppression. Session may be calmer than OI suggests, but don't extend past OI-based time limits.`,
       );
-    } else if (oiGex < 0 && volGex < 0) {
+    } else if (oiGexPrinted.value < 0 && volGexPrinted.value < 0) {
       lines.push(
         `    Note: Volume GEX ALSO negative — today's trading is WORSENING the acceleration regime. Walls are less reliable than OI alone suggests.`,
       );
@@ -588,20 +638,19 @@ export function formatSpotExposuresForClaude(
   );
 
   // Vanna snapshot
-  const oiVanna = latest.vannaOi / 1_000_000;
   const volVanna = latest.vannaVol / 1_000_000;
   const dirVanna = latest.vannaDir / 1_000_000;
   lines.push(
     '',
-    `    OI Net Vanna: ${fmtGex(oiVanna)}`,
+    `    OI Net Vanna: ${oiVannaPrinted.text}`,
     `    Volume Net Vanna: ${fmtGex(volVanna)}`,
     `    Directionalized Vanna: ${fmtGex(dirVanna)}`,
   );
-  if (oiVanna > 0) {
+  if (oiVannaPrinted.value > 0) {
     lines.push(
       `    Vanna Signal: POSITIVE — if VIX drops 1+ pt, expect mechanical SPX upward drift (Rule 17). CCS: tighten stops. PCS: structural support.`,
     );
-  } else if (oiVanna < 0) {
+  } else if (oiVannaPrinted.value < 0) {
     lines.push(
       `    Vanna Signal: NEGATIVE — if VIX rises, selloff acceleration beyond gamma. PCS: tighten exits.`,
     );
@@ -617,7 +666,8 @@ export function formatSpotExposuresForClaude(
     );
 
     // The word and the sign follow the rounded figure printed beside them
-    // (repo-wide call 6): a move that rounds to zero is "stable" / "+0".
+    // (repo-wide call 6): a move that rounds to zero is "stable" and prints
+    // "0" with no sign, as the price move does.
     const oiChangeRounded = Number(oiChange.toFixed(0));
     const gammaDir2 =
       oiChangeRounded > 0
@@ -631,7 +681,7 @@ export function formatSpotExposuresForClaude(
       '',
       `  Intraday Trend (${minutes} min):`,
       `    OI Gamma: ${gammaDir2} (${fmtGex(oiChange)} change)`,
-      `    Price: ${first.price} → ${latest.price} (${priceMove >= 0 ? '+' : ''}${priceMove.toFixed(0)} pts)`,
+      `    Price: ${first.price} → ${latest.price} (${priceMove > 0 ? '+' : ''}${priceMove.toFixed(0)} pts)`,
     );
   }
 
@@ -661,14 +711,24 @@ export function formatSpotExposuresForClaude(
  *
  * Rounds first, then picks the unit and the sign from the rounded figure:
  * 999,960 prints "+1000K" (not "+1000.0K") and -0.4 prints "0" (not "-0").
+ * Returns the number the text reads as too, for the labels printed beside it.
  */
-function fmtGex(value: number): string {
+function printedGex(value: number): PrintedFigure {
   const abs = Math.abs(value);
   const whole = Number(abs.toFixed(0));
   const thousands = Number((abs / 1_000).toFixed(1));
-  if (whole === 0) return '0';
-  const sign = value < 0 ? '-' : '+';
-  if (thousands >= 1_000) return `${sign}${(abs / 1_000).toFixed(0)}K`;
-  if (whole >= 1_000) return `${sign}${thousands.toFixed(1)}K`;
-  return `${sign}${whole}`;
+  if (whole === 0) return { text: '0', value: 0 };
+  if (thousands >= 1_000) {
+    const kilos = (abs / 1_000).toFixed(0);
+    return signedFigure(value, `${kilos}K`, Number(kilos) * 1_000);
+  }
+  if (whole >= 1_000) {
+    return signedFigure(value, `${thousands.toFixed(1)}K`, thousands * 1_000);
+  }
+  return signedFigure(value, `${whole}`, whole);
+}
+
+/** A GEX value in screenshot scale as printed; the rounding rules are on `printedGex`. */
+function fmtGex(value: number): string {
+  return printedGex(value).text;
 }
