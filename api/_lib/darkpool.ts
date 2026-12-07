@@ -14,7 +14,6 @@
  */
 import logger from './logger.js';
 import { metrics, Sentry } from './sentry.js';
-import { getETDateStr } from '../../src/utils/timezone.js';
 import type { UwFetchOutcome } from './uw-result.js';
 import { uwFetch, parseUwHttpStatus } from './api-helpers.js';
 import {
@@ -111,8 +110,7 @@ export async function fetchDarkPoolBlocks(
 
     // Quality filter — see passesDarkPoolQualityFilter for the full
     // rationale on each disqualifying condition (canceled, ext_hour,
-    // contingent_trade, etc.). Centralized so the two pagination call
-    // sites can't drift apart again.
+    // contingent_trade, etc.).
     const filtered = trades.filter((t) =>
       passesDarkPoolQualityFilter(t, { date }),
     );
@@ -126,142 +124,6 @@ export async function fetchDarkPoolBlocks(
     const reason = err instanceof Error ? err.message : 'network error';
     return { kind: 'error', reason };
   }
-}
-
-/**
- * Fetch SPY dark pool trades for a date by paginating through
- * the UW API in batches of 500 using the `older_than` cursor.
- * No premium floor — captures the full tape for accurate level aggregation.
- * Applies the same quality filters as fetchDarkPoolBlocks.
- *
- * @param opts.newerThan - Unix timestamp cursor; only fetch trades after this
- * @param opts.maxPages - safety limit on pagination (default 100 = 50K trades)
- *
- * Returns a discriminated union:
- *   - `ok`    — at least one page fetched successfully (even if a later
- *               page returned non-OK; partial data is still useful for
- *               the incremental cron)
- *   - `empty` — every page succeeded but no trades remain after filtering
- *
- * Failure modes that throw (so the cron's `withRetry` wrapper can catch
- * and re-attempt with exponential backoff):
- *   - Network errors (timeout, ECONNREFUSED, etc.)
- *   - First-page non-OK responses with no data collected. The thrown
- *     message includes the HTTP status (e.g. `UW API 503: ...`) so
- *     `withRetry`'s 429/50[234] regex re-fires the call. UW's edge
- *     occasionally returns 503/Envoy errors that clear within seconds.
- *
- * Mid-pagination non-OKs (after at least one page succeeded) keep the
- * partial data and return `ok` — the next cron tick picks up via the
- * cursor, so we don't want to lose trades we already collected.
- */
-export async function fetchAllDarkPoolTrades(
-  apiKey: string,
-  date?: string,
-  opts: { newerThan?: number; maxPages?: number } = {},
-): Promise<UwFetchOutcome<DarkPoolTrade[]>> {
-  const { newerThan, maxPages = 100 } = opts;
-  const all: DarkPoolTrade[] = [];
-  let olderThan: number | undefined;
-  let paginationError: string | null = null;
-
-  // Pagination loop: each page goes through uwFetch() so the rate +
-  // concurrency gates apply (the previous raw fetch() bypassed both,
-  // silently violating UW's per-second concurrency cap). uwFetch throws
-  // for non-OK responses with the HTTP status embedded in the message
-  // (e.g. "UW API 503: ..."); we catch, parse, and surface the same
-  // Sentry warning + log shape the prior raw-fetch path emitted, then
-  // either rethrow (first-page failure) or break (mid-pagination, keep
-  // partial data).
-  for (let page = 0; page < maxPages; page++) {
-    const params = new URLSearchParams({
-      min_premium: '0',
-      limit: '500',
-    });
-    if (date) params.set('date', date);
-    if (newerThan != null) params.set('newer_than', String(newerThan));
-    if (olderThan != null) params.set('older_than', String(olderThan));
-
-    let batch: DarkPoolTrade[];
-    try {
-      batch = await uwFetch<DarkPoolTrade>(apiKey, `/darkpool/SPY?${params}`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'network error';
-      const status = parseUwHttpStatus(msg);
-      if (status != null) {
-        logger.warn(
-          { status, body: msg.slice(0, 200), page },
-          'Dark pool paginated fetch non-OK',
-        );
-        Sentry.captureMessage('Dark pool paginated fetch non-OK', {
-          level: 'warning',
-          extra: {
-            status,
-            body: msg.slice(0, 200),
-            page,
-            fetched: all.length,
-          },
-        });
-        paginationError = `HTTP ${status}`;
-        break;
-      }
-      // Network / unexpected throw: log + capture + rethrow with the
-      // partial-progress count so the cron's withRetry can decide what
-      // to do.
-      logger.error({ err, fetched: all.length }, 'Dark pool pagination error');
-      Sentry.captureException(err, { extra: { fetched: all.length } });
-      throw err;
-    }
-
-    if (batch.length === 0) break;
-
-    all.push(...batch);
-
-    // Use the oldest trade's timestamp as the cursor for the next page
-    const oldest = batch.at(-1);
-    if (!oldest) break;
-
-    // Defense in depth: if the oldest trade in this page has already
-    // crossed the requested ET date boundary, stop paginating. UW's
-    // `date` parameter can be loose when combined with `older_than`,
-    // and without this guard the loop walks backward into prior sessions
-    // and pollutes today's aggregates with yesterday's tape.
-    if (date) {
-      const oldestEtDate = getETDateStr(new Date(oldest.executed_at));
-      if (oldestEtDate < date) break;
-    }
-
-    const oldestTs = Math.floor(new Date(oldest.executed_at).getTime() / 1000);
-    // If cursor didn't advance, we're stuck — stop
-    if (olderThan != null && oldestTs >= olderThan) break;
-    olderThan = oldestTs;
-
-    // Less than 500 means we got the last page
-    if (batch.length < 500) break;
-
-    // Inter-page sleep: uwFetch's rate gate handles the cumulative
-    // budget (100/min), but we keep a small spacer to play nice with
-    // upstream Envoy under burst pressure.
-    await new Promise((r) => setTimeout(r, 600));
-  }
-
-  // If the very first page failed and we collected nothing, throw so
-  // the cron's `withRetry` wrapper can re-attempt — UW's 429/503 hits
-  // are usually transient and clear within seconds. The thrown message
-  // embeds the HTTP status so `withRetry`'s regex matches.
-  // If we got any data at all, partial progress is still useful for the
-  // cron's aggregation — return it as `ok`.
-  if (paginationError != null && all.length === 0) {
-    throw new Error(`UW dark pool fetch failed: ${paginationError}`);
-  }
-
-  // Quality filter — see passesDarkPoolQualityFilter for the full
-  // rationale on each disqualifying condition. Centralized so the two
-  // pagination call sites can't drift apart again.
-  const filtered = all.filter((t) => passesDarkPoolQualityFilter(t, { date }));
-
-  if (filtered.length === 0) return { kind: 'empty' };
-  return { kind: 'ok', data: filtered };
 }
 
 // ── Clustering ──────────────────────────────────────────────

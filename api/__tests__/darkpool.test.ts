@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const mockLogger = vi.hoisted(() => ({
   info: vi.fn(),
@@ -24,9 +24,9 @@ vi.mock('../_lib/sentry.js', () => ({
   },
 }));
 
+import { metrics } from '../_lib/sentry.js';
 import {
   fetchDarkPoolBlocks,
-  fetchAllDarkPoolTrades,
   aggregateDarkPoolLevels,
   clusterDarkPoolTrades,
   formatDarkPoolForClaude,
@@ -67,6 +67,12 @@ describe('fetchDarkPoolBlocks', () => {
     vi.restoreAllMocks();
     mockLogger.warn.mockReset();
     mockLogger.error.mockReset();
+  });
+
+  // Unstub here, not at the end of a test body, so a failed assertion cannot
+  // leave the fetch stub in place for the next test.
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it('fetches and filters trades from API', async () => {
@@ -228,6 +234,24 @@ describe('fetchDarkPoolBlocks', () => {
     vi.unstubAllGlobals();
   });
 
+  it('reports a non-Error rejection as a network error, logging, capturing and counting it', async () => {
+    mockSentry.captureException.mockReset();
+    vi.mocked(metrics.increment).mockClear();
+    // fetch rejects with a string here; uwFetch rethrows it unchanged, and
+    // parseUwHttpStatus finds no status in the fallback message.
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue('socket hang up'));
+
+    const result = await fetchDarkPoolBlocks('key');
+
+    expect(result).toEqual({ kind: 'error', reason: 'network error' });
+    expect(mockLogger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ err: 'socket hang up' }),
+      'Failed to fetch dark pool data',
+    );
+    expect(mockSentry.captureException).toHaveBeenCalledWith('socket hang up');
+    expect(metrics.increment).toHaveBeenCalledWith('darkpool.fetch_error');
+  });
+
   it('handles missing data field gracefully (empty outcome)', async () => {
     vi.stubGlobal(
       'fetch',
@@ -244,10 +268,9 @@ describe('fetchDarkPoolBlocks', () => {
     vi.unstubAllGlobals();
   });
 
-  // Regression: same cross-date contamination guard as the paginated
-  // fetcher. UW's date parameter can be loose, so we never trust it
-  // alone — the final filter must drop trades whose ET date doesn't
-  // match the requested date.
+  // Regression: cross-date contamination guard. UW's date parameter can be
+  // loose, so we never trust it alone — the final filter must drop trades
+  // whose ET date doesn't match the requested date.
   it('drops trades whose ET date does not match the requested date', async () => {
     const apr7Trade = makeTrade({
       tracking_id: 7,
@@ -478,6 +501,20 @@ describe('clusterDarkPoolTrades', () => {
     );
   });
 
+  it('adds nothing to a cluster premium for an unreadable premium, and still counts the trade and its shares', () => {
+    const trades = [
+      makeTrade({ price: '570.00', premium: 'n/a' }),
+      makeTrade({ price: '570.10', premium: '6000000' }),
+    ];
+
+    const clusters = clusterDarkPoolTrades(trades);
+
+    expect(clusters).toHaveLength(1);
+    expect(clusters[0]!.totalPremium).toBe(6_000_000);
+    expect(clusters[0]!.tradeCount).toBe(2);
+    expect(clusters[0]!.totalShares).toBe(21_000);
+  });
+
   it('translates SPY to SPX using default ratio of 10', () => {
     const trades = [makeTrade({ price: '570.00' })];
 
@@ -691,6 +728,16 @@ describe('formatDarkPoolForClaude', () => {
     expect(result).toContain('10 pts below');
   });
 
+  it('prints no support/resistance ratio when no cluster has premium on either side', () => {
+    const trades = [makeTrade({ price: '570.00', premium: '0' })];
+
+    const result = formatDarkPoolForClaude(trades, 5700);
+
+    expect(result).toEqual(expect.any(String));
+    expect(result).not.toContain('Support/Resistance Premium Ratio');
+    expect(result).not.toContain('More dark pool capital ABOVE');
+  });
+
   it('shows AT PRICE when cluster is within 3 pts of current SPX', () => {
     const trades = [makeTrade({ price: '570.00' })];
 
@@ -777,264 +824,6 @@ describe('formatDarkPoolForClaude', () => {
       .split('\n')
       .filter((l) => l.includes('block') && l.includes('shares'));
     expect(clusterLines.length).toBeLessThanOrEqual(8);
-  });
-});
-
-// =============================================================
-// fetchAllDarkPoolTrades — pagination loop
-// =============================================================
-
-/**
- * Build a tape of N full-size pages of `pageSize` distinct trades each,
- * descending in `executed_at` so the cursor advances on every page.
- * `baseTs` is the most recent trade's epoch-ms; each trade is 1 second older
- * than the previous within a page, and each subsequent page starts 1 second
- * after the previous page's last trade.
- */
-function makeFullPage(
-  startMsAgo: number,
-  count: number,
-  baseMs: number,
-): DarkPoolTrade[] {
-  return Array.from({ length: count }, (_, i) => {
-    const ts = baseMs - (startMsAgo + i) * 1000;
-    return makeTrade({
-      tracking_id: 100000 + startMsAgo + i,
-      executed_at: new Date(ts).toISOString(),
-    });
-  });
-}
-
-describe('fetchAllDarkPoolTrades', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mockLogger.warn.mockReset();
-    mockLogger.error.mockReset();
-    mockSentry.captureMessage.mockReset();
-    mockSentry.captureException.mockReset();
-  });
-
-  it('returns single-page batch when under page size and terminates', async () => {
-    // 09:30 CT in CST is 15:30 UTC on 2025-01-15
-    const batch = [
-      makeTrade({
-        tracking_id: 1,
-        executed_at: '2025-01-15T15:30:00Z',
-      }),
-      makeTrade({
-        tracking_id: 2,
-        executed_at: '2025-01-15T15:29:00Z',
-      }),
-    ];
-
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ data: batch }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const result = await fetchAllDarkPoolTrades('key');
-
-    if (result.kind !== 'ok') throw new Error('expected ok');
-    expect(result.data).toHaveLength(2);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-
-    vi.unstubAllGlobals();
-  });
-
-  it('paginates across pages and threads older_than between calls', async () => {
-    // Use times in 09:00 CT zone (15:00 UTC during CST) so all pass intraday filter.
-    // Page 0: 500 trades at 15:30 UTC down to 15:21:40 UTC (1s spacing → 8m20s)
-    const baseMs = new Date('2025-01-15T15:30:00Z').getTime();
-    const page0 = makeFullPage(0, 500, baseMs);
-    const page1 = makeFullPage(500, 500, baseMs);
-    // Final page < 500 → loop terminates
-    const page2 = [
-      makeTrade({
-        tracking_id: 9001,
-        executed_at: '2025-01-15T14:31:00Z',
-      }),
-    ];
-
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve({ data: page0 }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve({ data: page1 }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve({ data: page2 }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const result = await fetchAllDarkPoolTrades('key');
-
-    if (result.kind !== 'ok') throw new Error('expected ok');
-    // 500 + 500 + 1 = 1001 trades, all intraday → all pass filter
-    expect(result.data).toHaveLength(1001);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-
-    // Verify older_than was added on pages 1 and 2 (not page 0)
-    const url0 = fetchMock.mock.calls[0]![0] as string;
-    const url1 = fetchMock.mock.calls[1]![0] as string;
-    const url2 = fetchMock.mock.calls[2]![0] as string;
-    expect(url0).not.toContain('older_than');
-    expect(url1).toContain('older_than=');
-    expect(url2).toContain('older_than=');
-    // Cursor must advance — page 2's older_than > page 1's older_than
-    const cursor1 = Number(new URL(url1).searchParams.get('older_than'));
-    const cursor2 = Number(new URL(url2).searchParams.get('older_than'));
-    expect(cursor2).toBeLessThan(cursor1);
-
-    vi.unstubAllGlobals();
-  });
-
-  it('rethrows when the first page returns non-OK and captures Sentry warning', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 503,
-      text: () => Promise.resolve('Service Unavailable'),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    await expect(fetchAllDarkPoolTrades('key')).rejects.toThrow(
-      /UW dark pool fetch failed: HTTP 503/,
-    );
-
-    expect(mockSentry.captureMessage).toHaveBeenCalledWith(
-      'Dark pool paginated fetch non-OK',
-      expect.objectContaining({
-        level: 'warning',
-        extra: expect.objectContaining({
-          status: 503,
-          page: 0,
-          fetched: 0,
-        }),
-      }),
-    );
-    expect(mockLogger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ status: 503, page: 0 }),
-      expect.stringContaining('non-OK'),
-    );
-
-    vi.unstubAllGlobals();
-  });
-
-  it('preserves partial data when a later page fails mid-pagination', async () => {
-    const baseMs = new Date('2025-01-15T15:30:00Z').getTime();
-    const page0 = makeFullPage(0, 500, baseMs);
-
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve({ data: page0 }),
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 503,
-        text: () => Promise.resolve('Envoy upstream timeout'),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const result = await fetchAllDarkPoolTrades('key');
-
-    // Mid-pagination failure: partial data returned as `ok`
-    if (result.kind !== 'ok') throw new Error('expected ok');
-    expect(result.data).toHaveLength(500);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-
-    expect(mockSentry.captureMessage).toHaveBeenCalledWith(
-      'Dark pool paginated fetch non-OK',
-      expect.objectContaining({
-        level: 'warning',
-        extra: expect.objectContaining({
-          status: 503,
-          page: 1,
-          fetched: 500,
-        }),
-      }),
-    );
-
-    vi.unstubAllGlobals();
-  });
-
-  it('rethrows on non-HTTP error (no "UW API <status>:" prefix)', async () => {
-    // Network-level error: fetch() itself rejects, message has no UW API prefix
-    const fetchMock = vi
-      .fn()
-      .mockRejectedValue(new Error('ECONNREFUSED 1.2.3.4:443'));
-    vi.stubGlobal('fetch', fetchMock);
-
-    await expect(fetchAllDarkPoolTrades('key')).rejects.toThrow(/ECONNREFUSED/);
-
-    // The non-HTTP path uses Sentry.captureException (not captureMessage)
-    expect(mockSentry.captureException).toHaveBeenCalledWith(
-      expect.any(Error),
-      expect.objectContaining({
-        extra: expect.objectContaining({ fetched: 0 }),
-      }),
-    );
-    expect(mockLogger.error).toHaveBeenCalled();
-    // And captureMessage (HTTP path) must NOT have been called
-    expect(mockSentry.captureMessage).not.toHaveBeenCalled();
-
-    vi.unstubAllGlobals();
-  });
-
-  it('respects maxPages cap and stops requesting after the limit', async () => {
-    const baseMs = new Date('2025-01-15T15:30:00Z').getTime();
-    const page0 = makeFullPage(0, 500, baseMs);
-    const page1 = makeFullPage(500, 500, baseMs);
-
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve({ data: page0 }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve({ data: page1 }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const result = await fetchAllDarkPoolTrades('key', undefined, {
-      maxPages: 2,
-    });
-
-    if (result.kind !== 'ok') throw new Error('expected ok');
-    expect(result.data).toHaveLength(1000);
-    // Loop exited at the maxPages cap — no third fetch call
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-
-    vi.unstubAllGlobals();
-  });
-
-  it('includes date and newer_than params in the URL when provided', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ data: [] }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    await fetchAllDarkPoolTrades('key', '2025-01-15', {
-      newerThan: 1736953200,
-    });
-
-    const url = fetchMock.mock.calls[0]![0] as string;
-    const params = new URL(url).searchParams;
-    expect(params.get('date')).toBe('2025-01-15');
-    expect(params.get('newer_than')).toBe('1736953200');
-    expect(params.get('min_premium')).toBe('0');
-    expect(params.get('limit')).toBe('500');
-
-    vi.unstubAllGlobals();
   });
 });
 
