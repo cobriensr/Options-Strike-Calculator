@@ -17,7 +17,10 @@
  *     node scripts/grade-periscope-day.mjs --date $d
  *   done
  *
- *   # Dry run — counts slots and shows what would be graded
+ *   # Dry run — reads the DB, writes nothing: one line per graded slot
+ *   # (analysis id, slot time CT, mode, bias, bias_correct, regime_correct)
+ *   # and then the totals, so a few slots can be hand-checked against the
+ *   # candles before a re-grade writes
  *   node scripts/grade-periscope-day.mjs --date 2026-05-08 --dry-run
  *
  * # What it does
@@ -53,6 +56,7 @@ import process from 'node:process';
 import { neon } from '@neondatabase/serverless';
 import { gradePlaybook } from '../api/_lib/periscope-grader.js';
 import { GRADER_VERSION } from '../api/_lib/periscope-grades-types.js';
+import { eodForDate, formatSlotLine } from './_lib/grade-periscope-day.js';
 
 const DATABASE_URL = required('DATABASE_URL');
 
@@ -90,24 +94,16 @@ if (DATE == null) {
 }
 const DRY = process.argv.includes('--dry-run');
 
-const sql = neon(DATABASE_URL);
-
-/**
- * EOD in CT for the trading date — 15:00 CT (0DTE SPX cash settle
- * reference). Convert to UTC for the candle query. CT is UTC-5 in
- * summer (CDT, Mar–Nov) and UTC-6 in winter (CST). We rely on the
- * date being in 2026-03-09 or later (DST active) for current usage;
- * a more rigorous Intl-based conversion would work year-round but
- * adds complexity for a script that only runs on recent dates.
- */
-function eodForDate(dateStr) {
-  // Use a UTC anchor and let JS render the CT moment indirectly. We
-  // pick the UTC instant that corresponds to 15:00 CT on the given
-  // date — implemented via toLocaleString round-trip for safety.
-  // Cheap approximation for May: CT = UTC-5 → 15:00 CT = 20:00 UTC.
-  const [y, m, d] = dateStr.split('-').map(Number);
-  return new Date(Date.UTC(y, m - 1, d, 20, 0, 0));
+// EOD for the trading date: 15:00 CT (0DTE SPX cash settle reference) as a
+// UTC instant, right in CDT and in CST (scripts/_lib/grade-periscope-day.ts).
+// `validate` only checks the shape, so a date like 2026-13-45 gets here.
+const eodCloseTs = eodForDate(DATE);
+if (eodCloseTs == null) {
+  console.error(`ERROR: --date "${DATE}" is not a real calendar date`);
+  process.exit(1);
 }
+
+const sql = neon(DATABASE_URL);
 
 async function loadPlaybooks() {
   // RTH-only filter: the auto-playbook system sometimes wrote rows for
@@ -358,7 +354,6 @@ async function main() {
     return;
   }
 
-  const eodCloseTs = eodForDate(DATE);
   const dayStart = new Date(eodCloseTs.getTime() - 8 * 60 * 60_000); // ~7:00 CT lookback for prior candles
   const dayEnd = eodCloseTs;
 
@@ -399,6 +394,7 @@ async function main() {
   };
   const simPnl = { SPX: [], ES: [], NQ: [] };
 
+  if (DRY) console.log('  slots (dry run, nothing is written):');
   let graded = 0;
   for (const row of playbooks) {
     const slotCapturedAt =
@@ -440,7 +436,8 @@ async function main() {
 
     accumulateGradeStats(grade, correctCounts, simPnl);
 
-    if (!DRY) await upsertGrade(grade);
+    if (DRY) console.log(formatSlotLine(grade));
+    else await upsertGrade(grade);
     graded += 1;
   }
 
