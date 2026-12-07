@@ -382,9 +382,19 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
     expect(await fetchOiChangeContext({ spx: 6605 }, '2026-04-29')).toBeNull();
   });
 
-  it('fetchFuturesContext returns null on formatter throw', async () => {
-    vi.mocked(formatFuturesForClaude).mockRejectedValueOnce(new Error('boom'));
+  it('fetchFuturesContext returns null, logs, reports and counts on formatter throw', async () => {
+    const failure = new Error('boom');
+    vi.mocked(formatFuturesForClaude).mockRejectedValueOnce(failure);
     expect(await fetchFuturesContext({ spx: 6605 }, '2026-04-29')).toBeNull();
+    expect(logger.debug).toHaveBeenCalledWith(
+      { err: failure },
+      'Futures context fetch failed — skipping',
+    );
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(Sentry.captureException).toHaveBeenCalledWith(failure);
+    expect(metrics.increment).toHaveBeenCalledWith(
+      'analyze_context.futures_error',
+    );
   });
 
   it('fetchFuturesContext forwards SPX and the asOf cutoff to the formatter', async () => {

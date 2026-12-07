@@ -634,6 +634,7 @@ export async function fetchFuturesContext(
     return await formatFuturesForClaude(sql, analysisDate, currentSpx, asOf);
   } catch (error_) {
     logger.debug({ err: error_ }, 'Futures context fetch failed — skipping');
+    metrics.increment('analyze_context.futures_error');
     Sentry.captureException(error_);
     return null;
   }
