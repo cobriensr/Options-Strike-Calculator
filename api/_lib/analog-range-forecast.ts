@@ -86,10 +86,10 @@ export function vixBucketOf(
 }
 
 /** Pick percentile from a sorted-ascending numeric array. Linear interp.
+ * The array is never empty (`summarizeRows` returns null first), so
  * `sorted[lo]` / `sorted[hi]` are bounds-safe: `lo` ≤ `hi` ≤ length-1 by
  * construction from `(length-1) * p` with p ∈ [0,1]. */
 function percentile(sorted: number[], p: number): number {
-  if (sorted.length === 0) return Number.NaN;
   if (sorted.length === 1) return sorted[0] as number;
   const idx = (sorted.length - 1) * p;
   const lo = Math.floor(idx);
@@ -104,7 +104,11 @@ function summarizeRows(rows: AnalogRow[]): CohortQuantiles | null {
   const ranges = rows.map((r) => Number(r.range_pt)).filter(Number.isFinite);
   const ups = rows.map((r) => Number(r.up_exc)).filter(Number.isFinite);
   const downs = rows.map((r) => Number(r.down_exc)).filter(Number.isFinite);
-  if (ranges.length === 0) return null;
+  // A column with no finite value (a NUMERIC NaN passes the SQL NOT NULL
+  // filters) has no quantile, and the prompt would print "NaNpt": no cohort.
+  if (ranges.length === 0 || ups.length === 0 || downs.length === 0) {
+    return null;
+  }
   const range = {} as Record<Q, number>;
   const upExc = {} as Record<Q, number>;
   const downExc = {} as Record<Q, number>;
@@ -129,8 +133,9 @@ function summarizeRows(rows: AnalogRow[]): CohortQuantiles | null {
  * @param vixBucket      Optional today's VIX regime. When supplied and
  *                       the filtered subset is healthy, strike hints
  *                       come from the regime-matched cohort.
- * @returns null if OpenAI fails, if no analogs exist, or if cohort
- *          ranges are entirely missing (backfill incomplete)
+ * @returns null if OpenAI fails, if no analogs exist, or if the cohort's
+ *          range, up or down excursion column has no finite value
+ *          (backfill incomplete)
  */
 export async function getRangeForecast(
   targetDate: string,

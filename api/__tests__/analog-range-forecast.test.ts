@@ -141,22 +141,56 @@ describe('analog-range-forecast.ts', () => {
     expect(out).toBeNull();
   });
 
-  it('reports NaN for a quantile whose column has no finite value (percentile of an empty list)', async () => {
-    mockEmbedding();
-    // A NUMERIC column can hold NaN: the row passes the SQL NOT NULL
-    // filters, but Number('NaN') is dropped by the isFinite filter, so
-    // the up-excursion list is empty while range and down are not.
-    mockSql.mockResolvedValueOnce([
-      { date: '2024-01-02', range_pt: 12, up_exc: 'NaN', down_exc: 5 },
-    ]);
-    const out = await getRangeForecast('2026-04-19', 'summary');
-    if (!out) throw new Error('unreachable');
-    expect(out.cohort.n).toBe(1);
-    expect(out.cohort.range[0.5]).toBe(12);
-    expect(out.cohort.downExc[0.5]).toBe(5);
-    expect(Number.isNaN(out.cohort.upExc[0.5])).toBe(true);
-    expect(Number.isNaN(out.strikes.condor30d.up)).toBe(true);
-  });
+  it.each([
+    ['range_pt', { range_pt: 'NaN', up_exc: 5, down_exc: 5 }],
+    ['up_exc', { range_pt: 12, up_exc: 'NaN', down_exc: 5 }],
+    ['down_exc', { range_pt: 12, up_exc: 5, down_exc: 'NaN' }],
+  ])(
+    'returns null when the %s column has no finite value, so the prompt never prints NaN',
+    async (_column, values) => {
+      mockEmbedding();
+      // A NUMERIC column can hold NaN: the row passes the SQL NOT NULL
+      // filters, but Number('NaN') is dropped by the isFinite filter, so one
+      // excursion list is empty while range and the other are not.
+      mockSql.mockResolvedValueOnce([{ date: '2024-01-02', ...values }]);
+      const out = await getRangeForecast('2026-04-19', 'summary');
+      expect(out).toBeNull();
+      expect(formatRangeForecast(out)).toBeNull();
+    },
+  );
+
+  it.each([
+    ['range_pt', { range_pt: 'NaN', up_exc: 20, down_exc: 20 }],
+    ['up_exc', { range_pt: 30, up_exc: 'NaN', down_exc: 20 }],
+    ['down_exc', { range_pt: 30, up_exc: 20, down_exc: 'NaN' }],
+  ])(
+    'drops the regime-matched cohort, not the forecast, when its %s column has no finite value',
+    async (_column, values) => {
+      mockEmbedding();
+      const unstratRows = Array.from({ length: 15 }, (_, i) => ({
+        date: `2024-01-${String(i + 1).padStart(2, '0')}`,
+        range_pt: 10 + i,
+        up_exc: 5 + i,
+        down_exc: 8 + i,
+      }));
+      // Enough regime rows to pass MIN_REGIME_COHORT, one column all NaN.
+      const regimeRows = Array.from({ length: 10 }, (_, i) => ({
+        date: `2024-02-${String(i + 1).padStart(2, '0')}`,
+        ...values,
+      }));
+      mockSql
+        .mockResolvedValueOnce(unstratRows)
+        .mockResolvedValueOnce(regimeRows);
+
+      const out = await getRangeForecast('2026-04-19', 'summary', 'elevated');
+      if (!out) throw new Error('unreachable');
+      expect(out.regimeMatched).toBeNull();
+      expect(out.strikes.source).toBe('unstratified');
+      const text = formatRangeForecast(out);
+      expect(text).not.toContain('Regime-matched');
+      expect(text).not.toContain('NaN');
+    },
+  );
 
   it('falls back to unstratified when regime-matched subset is too thin', async () => {
     mockEmbedding();
