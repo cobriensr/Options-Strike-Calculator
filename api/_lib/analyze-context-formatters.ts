@@ -19,6 +19,7 @@ import type { InternalBar } from '../../src/types/market-internals.js';
 import { classifyRegime } from '../../src/utils/market-regime.js';
 import { detectExtremes } from '../../src/utils/extreme-detector.js';
 import type { getDb } from './db.js';
+import { neonDateStr } from './db-date.js';
 
 // ── Shared types ──────────────────────────────────────────────────────
 
@@ -84,6 +85,17 @@ interface FlowRow {
   source: string;
   date: string;
   created_at: string | Date;
+}
+
+/** A flow_data row as the Neon driver returns it: NUMERIC arrives as a string. */
+type RawFlowRow = Omit<FlowRow, 'ncp' | 'npp'> & {
+  ncp: string | number;
+  npp: string | number;
+};
+
+/** Read the premiums as numbers; compared as strings they order by text. */
+function toFlowRows(rows: RawFlowRow[]): FlowRow[] {
+  return rows.map((r) => ({ ...r, ncp: Number(r.ncp), npp: Number(r.npp) }));
 }
 
 interface TideArc {
@@ -349,17 +361,26 @@ export async function formatPriorDayFlowForClaude(
 
   if (dateRows.length === 0) return null;
 
-  const priorDates = (dateRows as Array<{ date: string }>).map((r) => r.date);
+  // A DATE column arrives as a Date, not a 'YYYY-MM-DD' string.
+  const priorDates = (dateRows as Array<{ date: string | Date }>).map((r) =>
+    neonDateStr(r.date),
+  );
 
   const dayData: DayFlowData[] = await Promise.all(
     priorDates.map(async (date) => {
-      const tideRows = (await sql`
-        SELECT ncp, npp, source, date, created_at
-        FROM flow_data
-        WHERE date = ${date}
-          AND source = 'market_tide'
-        ORDER BY created_at ASC
-      `) as FlowRow[];
+      // A row with a NULL premium is left out: read as a number it would be 0
+      // and steer the arc.
+      const tideRows = toFlowRows(
+        (await sql`
+          SELECT ncp, npp, source, date, created_at
+          FROM flow_data
+          WHERE date = ${date}
+            AND source = 'market_tide'
+            AND ncp IS NOT NULL
+            AND npp IS NOT NULL
+          ORDER BY created_at ASC
+        `) as RawFlowRow[],
+      );
 
       let tideArc: TideArc | null = null;
       if (tideRows.length > 0) {
@@ -369,22 +390,23 @@ export async function formatPriorDayFlowForClaude(
         tideArc = { open: openRow, midday: middayRow, close: closeRow };
       }
 
-      const secRows = (await sql`
-        SELECT DISTINCT ON (source) source, ncp, npp, date, created_at
-        FROM flow_data
-        WHERE date = ${date}
-          AND source = ANY(${SECONDARY_FLOW_SOURCES as unknown as string[]})
-        ORDER BY source, created_at DESC
-      `) as FlowRow[];
+      const secRows = toFlowRows(
+        (await sql`
+          SELECT DISTINCT ON (source) source, ncp, npp, date, created_at
+          FROM flow_data
+          WHERE date = ${date}
+            AND source = ANY(${SECONDARY_FLOW_SOURCES as unknown as string[]})
+            AND ncp IS NOT NULL
+            AND npp IS NOT NULL
+          ORDER BY source, created_at DESC
+        `) as RawFlowRow[],
+      );
 
       const secondarySources: Partial<Record<SecondaryFlowSource, FlowRow>> =
         {};
-      for (const row of secRows) {
-        if (
-          SECONDARY_FLOW_SOURCES.includes(row.source as SecondaryFlowSource)
-        ) {
-          secondarySources[row.source as SecondaryFlowSource] = row;
-        }
+      for (const src of SECONDARY_FLOW_SOURCES) {
+        const found = secRows.find((r) => r.source === src);
+        if (found) secondarySources[src] = found;
       }
 
       return { date, tideArc, secondarySources };

@@ -1523,9 +1523,16 @@ describe('formatPriorDayFlowForClaude', () => {
   //   2: market_tide ASC rows for date[1]  (Promise.all starts both, first awaits fire first)
   //   3: secondary-source DISTINCT ON rows for date[0]
   //   4: secondary-source DISTINCT ON rows for date[1]
+  // The text of every query the formatter ran, in call order.
+  const queries: string[] = [];
+  beforeEach(() => {
+    queries.length = 0;
+  });
+
   const makeSql = (responses: unknown[][]) => {
     let callIdx = 0;
-    const fn = () => {
+    const fn = (...call: unknown[]) => {
+      queries.push(sqlText(call));
       const resp = responses[callIdx] ?? [];
       callIdx++;
       return Promise.resolve(resp);
@@ -1533,11 +1540,12 @@ describe('formatPriorDayFlowForClaude', () => {
     return fn as unknown as ReturnType<typeof import('../_lib/db.js').getDb>;
   };
 
-  // Helpers to build realistic flow rows with created_at timestamps
+  // Helpers to build realistic flow rows with created_at timestamps. The
+  // premiums are numbers except in the NUMERIC-string tests at the end.
   const row = (
     source: string,
-    ncp: number,
-    npp: number,
+    ncp: number | string,
+    npp: number | string,
     date: string,
     utcHour: number,
   ) => ({
@@ -1841,6 +1849,138 @@ describe('formatPriorDayFlowForClaude', () => {
     const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
     expect(result).toContain('weakening');
     expect(result).toContain('bearish');
+  });
+
+  it('picks the midday row by time when created_at is an ISO string', async () => {
+    // The driver can hand a timestamp over as a Date or as a string.
+    const at = (iso: string, ncp: number, npp: number) => ({
+      ...row('market_tide', ncp, npp, '2026-04-09', 0),
+      created_at: iso,
+    });
+    const tideRows = [
+      at('2026-04-09T14:00:00.000Z', -100000000, -200000000), // open +100M
+      at('2026-04-09T17:05:00.000Z', -100000000, -1000000000), // midday +900M
+      at('2026-04-09T20:00:00.000Z', -100000000, -300000000), // close +200M
+    ];
+    const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
+    const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+    expect(result).toContain(
+      'Market Tide Arc: Open +100M bull → Midday +900M bull → Close +200M bull',
+    );
+    // Midday 900M against a close of 200M is a fade.
+    expect(result).toContain('Session Type: FADE — bullish close');
+  });
+
+  // flow_data.ncp and npp are NUMERIC(14,2), which the Neon driver returns as
+  // strings ('-200000000.00'), and DATE columns arrive as Date objects. A text
+  // compare orders '-200000000.00' below '-800000000.00' and '120000000.00'
+  // below '95000000.00': each pair below reads one way by value and the other
+  // by text, so only a numeric read gets the direction right.
+  describe('rows as the Neon driver returns them', () => {
+    it('reads same-sign negative premiums by value', async () => {
+      // ncp > npp by value in all three rows: a bullish day.
+      const tideRows = [
+        row('market_tide', '-200000000.00', '-800000000.00', '2026-04-09', 14),
+        row('market_tide', '-250000000.00', '-900000000.00', '2026-04-09', 17),
+        row('market_tide', '-100000000.00', '-700000000.00', '2026-04-09', 20),
+      ];
+      const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
+      const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+      expect(result).toContain(
+        'Market Tide Arc: Open +600M bull → Midday +650M bull → Close +600M bull',
+      );
+      expect(result).toContain('Session Type: SUSTAINED — bullish close');
+      expect(result).toContain('Market Tide was bullish (SUSTAINED');
+    });
+
+    it('reads the close direction of a reversal by value', async () => {
+      const tideRows = [
+        row('market_tide', '-200000000.00', '-800000000.00', '2026-04-09', 14), // open bull
+        row('market_tide', '-200000000.00', '-800000000.00', '2026-04-09', 17),
+        row('market_tide', '-900000000.00', '-300000000.00', '2026-04-09', 20), // close bear
+      ];
+      const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
+      const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+      expect(result).toContain('Close -600M bear');
+      expect(result).toContain('Session Type: REVERSAL — bearish close');
+      expect(result).toContain('Market Tide was bearish (REVERSAL');
+    });
+
+    it('reads a close that flips across days by value', async () => {
+      const day = (date: string, ncp: string, npp: string) => [
+        row('market_tide', ncp, npp, date, 14),
+        row('market_tide', ncp, npp, date, 17),
+        row('market_tide', ncp, npp, date, 20),
+      ];
+      const sql = makeSql([
+        [{ date: '2026-04-09' }, { date: '2026-04-08' }],
+        day('2026-04-09', '-200000000.00', '-800000000.00'), // bull
+        day('2026-04-08', '-800000000.00', '-200000000.00'), // bear
+        [],
+        [],
+      ]);
+      const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+      expect(result).toContain('Market Tide reversing to bullish (');
+      expect(result).not.toContain('reversing to bearish');
+    });
+
+    it.each([
+      [
+        'bullish',
+        '120000000.00',
+        '95000000.00',
+        '+25M bull',
+        'Other sources aligned.',
+      ],
+      ['bearish', '95000000.00', '120000000.00', '-25M bear', 'Mixed signals'],
+    ])(
+      'reads a %s secondary source of different-length positives by value',
+      async (_direction, ncp, npp, label, note) => {
+        // Both days close bullish: ncp positive, npp negative.
+        const day = (date: string) => [
+          row('market_tide', '300000000.00', '-100000000.00', date, 20),
+        ];
+        const sql = makeSql([
+          [{ date: '2026-04-09' }, { date: '2026-04-08' }],
+          day('2026-04-09'),
+          day('2026-04-08'),
+          [row('spx_flow', ncp, npp, '2026-04-09', 20)],
+          [],
+        ]);
+        const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+        expect(result).toContain(`SPX Flow: ${label}`);
+        expect(result).toContain(note);
+      },
+    );
+
+    it('asks only for rows with both premiums set', async () => {
+      const tideRows = [
+        row('market_tide', '-200000000.00', '-800000000.00', '2026-04-09', 14),
+      ];
+      const sql = makeSql([[{ date: '2026-04-09' }], tideRows, []]);
+      await formatPriorDayFlowForClaude(sql, '2026-04-10');
+      // A NULL premium read as a number would be 0 and steer the arc.
+      const [, tideQuery, secondaryQuery] = queries;
+      expect(tideQuery).toContain("source = 'market_tide'");
+      expect(secondaryQuery).toContain('DISTINCT ON (source)');
+      for (const query of [tideQuery, secondaryQuery]) {
+        expect(query).toContain('ncp IS NOT NULL');
+        expect(query).toContain('npp IS NOT NULL');
+      }
+    });
+
+    it('titles a day by its calendar date when the driver returns a Date', async () => {
+      const tideRows = [
+        row('market_tide', '-200000000.00', '-800000000.00', '2026-04-09', 20),
+      ];
+      const sql = makeSql([
+        [{ date: new Date('2026-04-09T00:00:00.000Z') }],
+        tideRows,
+        [],
+      ]);
+      const result = await formatPriorDayFlowForClaude(sql, '2026-04-10');
+      expect(result).toContain('### 2026-04-09\n');
+    });
   });
 });
 
@@ -2340,14 +2480,6 @@ describe('buildAnalysisContext: vol realized context', () => {
     mockLogger.error.mockReset();
     mockSql.mockReset();
     mockSql.mockResolvedValue([]);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 404,
-        text: () => Promise.resolve(''),
-      }),
-    );
   });
 
   it('formats vol realized context with elevated IV rank (>70)', async () => {
@@ -2377,7 +2509,6 @@ describe('buildAnalysisContext: vol realized context', () => {
     expect(text).toContain('18.0%');
     expect(text).toContain('IV OVERPRICING');
     expect(text).toContain('elevated, rich premium');
-    vi.unstubAllGlobals();
   });
 
   it('formats vol realized context with low IV rank (<30)', async () => {
@@ -2405,7 +2536,6 @@ describe('buildAnalysisContext: vol realized context', () => {
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('IV UNDERPRICING');
     expect(text).toContain('low, cheap premium');
-    vi.unstubAllGlobals();
   });
 
   it('formats vol realized context with mid-range IV rank (30-70)', async () => {
@@ -2433,7 +2563,6 @@ describe('buildAnalysisContext: vol realized context', () => {
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('mid-range');
     expect(text).toContain('fairly priced');
-    vi.unstubAllGlobals();
   });
 
   it('handles vol_realized DB error gracefully', async () => {
@@ -2452,7 +2581,6 @@ describe('buildAnalysisContext: vol realized context', () => {
       expect.objectContaining({ err: expect.any(Error) }),
       expect.stringContaining('Failed to fetch vol realized data'),
     );
-    vi.unstubAllGlobals();
   });
 });
 
@@ -2490,15 +2618,6 @@ describe('buildAnalysisContext: midday directional chain', () => {
       ok: false,
       status: 401,
     } as never);
-
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 404,
-        text: () => Promise.resolve(''),
-      }),
-    );
   });
 
   it('attempts Schwab chain fetch in midday mode when tide data is present', async () => {
@@ -2555,7 +2674,6 @@ describe('buildAnalysisContext: midday directional chain', () => {
     const text = textOf(result);
     expect(text).toContain('14 DTE SPX Put Chain');
     expect(text).toContain('Flow direction: BEARISH');
-    vi.unstubAllGlobals();
   });
 
   it('logs warn and skips chain when Schwab returns non-OK', async () => {
@@ -2593,7 +2711,6 @@ describe('buildAnalysisContext: midday directional chain', () => {
       expect.objectContaining({ status: 403 }),
       expect.stringContaining('14 DTE chain fetch failed'),
     );
-    vi.unstubAllGlobals();
   });
 
   it('skips directional chain in backtest mode', async () => {
@@ -2607,7 +2724,6 @@ describe('buildAnalysisContext: midday directional chain', () => {
 
     // schwabFetch should not have been called for the chain
     expect(vi.mocked(schwabFetch)).not.toHaveBeenCalled();
-    vi.unstubAllGlobals();
   });
 });
 
@@ -2620,14 +2736,6 @@ describe('buildAnalysisContext: win rate and similar analyses', () => {
     mockLogger.error.mockReset();
     mockSql.mockReset();
     mockSql.mockResolvedValue([]);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 404,
-        text: () => Promise.resolve(''),
-      }),
-    );
   });
 
   it('includes winRateContext in context text when winRate is returned', async () => {
@@ -2656,7 +2764,6 @@ describe('buildAnalysisContext: win rate and similar analyses', () => {
     expect(textBlock).toBeDefined();
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('Historical win rate: 81.8%');
-    vi.unstubAllGlobals();
   });
 
   it('logs error and continues when win rate fetch fails', async () => {
@@ -2675,7 +2782,6 @@ describe('buildAnalysisContext: win rate and similar analyses', () => {
       expect.objectContaining({ err: expect.any(Error) }),
       expect.stringContaining('Failed to fetch historical win rate'),
     );
-    vi.unstubAllGlobals();
   });
 
   it('populates similarAnalysesBlock in entry mode', async () => {
@@ -2705,7 +2811,6 @@ describe('buildAnalysisContext: win rate and similar analyses', () => {
 
     // similarAnalysesBlock is returned in result (may be '' if embeddings isn't loaded)
     expect(result.similarAnalysesBlock).toBeDefined();
-    vi.unstubAllGlobals();
   });
 
   it('returns empty similarAnalysesBlock in non-entry modes', async () => {
@@ -2715,7 +2820,6 @@ describe('buildAnalysisContext: win rate and similar analyses', () => {
     });
 
     expect(result.similarAnalysesBlock).toBe('');
-    vi.unstubAllGlobals();
   });
 });
 
@@ -2749,15 +2853,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
     mockEmbeddings.generateEmbedding.mockResolvedValue(null);
     mockEmbeddings.findSimilarAnalyses.mockResolvedValue([]);
     mockEmbeddings.formatSimilarAnalysesBlock.mockReturnValue('');
-
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 404,
-        text: () => Promise.resolve(''),
-      }),
-    );
   });
 
   it('logs error and bumps metric when getLatestPositions throws', async () => {
@@ -2778,7 +2873,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
       expect.objectContaining({ err: expect.any(Error) }),
       expect.stringContaining('Failed to fetch positions for analysis'),
     );
-    vi.unstubAllGlobals();
   });
 
   it('retries overnight gap via dynamic overnight-gap import when candles supply previousClose and pre-market row exists', async () => {
@@ -2848,7 +2942,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
     );
     expect(textBlock).toBeDefined();
     delete process.env.UW_API_KEY;
-    vi.unstubAllGlobals();
   });
 
   it('does not retry the overnight gap when candles supply previousClose but the cash open is missing', async () => {
@@ -2899,7 +2992,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
     expect(text).not.toContain('## ES Overnight Gap Analysis');
     expect(text).toContain('- Overnight Gap Analysis');
     delete process.env.UW_API_KEY;
-    vi.unstubAllGlobals();
   });
 
   it('logs error and bumps metric when buildPeriscopeContextBlock throws', async () => {
@@ -2923,7 +3015,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
     expect(vi.mocked(sentry.metrics.increment)).toHaveBeenCalledWith(
       'analyze_context.periscope_fetch_error',
     );
-    vi.unstubAllGlobals();
   });
 
   it('skips periscope block entirely when context.spx is missing', async () => {
@@ -2938,7 +3029,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
     expect(
       vi.mocked(periscope.buildPeriscopeContextBlock),
     ).not.toHaveBeenCalled();
-    vi.unstubAllGlobals();
   });
 
   it('renders chain delta rungs section with formatted puts and calls (covers fmtRung)', async () => {
@@ -3009,8 +3099,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
     expect(text).toContain('8Δ → 5750');
     expect(text).toContain('$2.15 mid');
     expect(text).toContain('5.1K OI');
-
-    vi.unstubAllGlobals();
   });
 
   it('renders "(none available)" for empty calls when only puts are present', async () => {
@@ -3041,7 +3129,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('PUTS:  -6Δ → 5640');
     expect(text).toContain('CALLS: (none available)');
-    vi.unstubAllGlobals();
   });
 
   it('renders "(none available)" for empty puts when only calls are present', async () => {
@@ -3072,7 +3159,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
     const text = (textBlock as { type: 'text'; text: string }).text;
     expect(text).toContain('PUTS:  (none available)');
     expect(text).toContain('CALLS: 6Δ → 5760');
-    vi.unstubAllGlobals();
   });
 
   it('skips the rungs section when both puts and calls arrays are empty', async () => {
@@ -3095,7 +3181,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
     // Empty rungs still counts as "no targetDeltaStrikes" for unavailability —
     // verify the surrounding context still renders.
     expect(result.content.length).toBeGreaterThan(0);
-    vi.unstubAllGlobals();
   });
 
   it('fetches similar analyses when generateEmbedding returns a vector (covers similar-analyses path)', async () => {
@@ -3137,7 +3222,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
     );
     expect(mockEmbeddings.formatSimilarAnalysesBlock).toHaveBeenCalled();
     expect(result.similarAnalysesBlock).toBe('Similar: 2026-03-06 PCS WIN');
-    vi.unstubAllGlobals();
   });
 
   it('logs error and returns empty similarAnalysesBlock when generateEmbedding throws (covers catch)', async () => {
@@ -3156,7 +3240,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
       expect.objectContaining({ err: expect.any(Error) }),
       expect.stringContaining('Failed to fetch similar analyses'),
     );
-    vi.unstubAllGlobals();
   });
 });
 
@@ -3236,18 +3319,6 @@ describe('buildAnalysisContext: previous session and implied move', () => {
     mockSql.mockImplementation(async (...args: unknown[]) =>
       sqlText(args).includes('FROM outcomes') ? outcomesRows : [],
     );
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 404,
-        text: () => Promise.resolve(''),
-      }),
-    );
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
   });
 
   it('adds the Previous Session and Implied Move section with the worked-example numbers', async () => {
@@ -3630,20 +3701,11 @@ describe('buildAnalysisContext: every source present', () => {
     mockLogger.error.mockReset();
     mockSql.mockReset();
     mockSql.mockResolvedValue([]);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 404,
-        text: () => Promise.resolve(''),
-      }),
-    );
   });
 
   afterEach(() => {
     while (restores.length > 0) restores.pop()?.();
     process.env = originalEnv;
-    vi.unstubAllGlobals();
   });
 
   it('renders every block and lists nothing as unavailable', async () => {
