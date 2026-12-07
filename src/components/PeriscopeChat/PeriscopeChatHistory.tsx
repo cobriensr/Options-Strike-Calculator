@@ -192,6 +192,11 @@ export default function PeriscopeChatHistory() {
   // user has left.
   const [loaded, setLoaded] = useState<LoadedRows>(NO_ROWS);
   const items = loaded.date === selectedDate ? loaded.items : NO_ROWS.items;
+  // Rows for the selected date have arrived (an empty day counts). The count
+  // and the empty state read this, never `loading`: it is still false for the
+  // commit between a date change and its effect, and a refresh of the same
+  // date sets it while the rows on screen are still right.
+  const rowsLoaded = selectedDate !== '' && loaded.date === selectedDate;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [openRowId, setOpenRowId] = useState<number | null>(null);
@@ -409,6 +414,13 @@ export default function PeriscopeChatHistory() {
               onChange={(e) => {
                 setSelectedDate(e.target.value);
                 setOpenRowId(null);
+                // Drop the old date's rows and error in this same event, so
+                // the first render for the new date shows neither, and going
+                // back to a date whose rows were dropped never shows them
+                // under "Loading…". A refresh keeps its rows: it does not
+                // come through here.
+                setLoaded(NO_ROWS);
+                setError(null);
               }}
               className="bg-input border-edge-strong hover:border-edge-heavy w-full cursor-pointer appearance-none rounded-lg border-[1.5px] px-3 py-2 font-mono text-[12px] transition-[border-color] duration-150 outline-none"
               style={{ color: theme.text }}
@@ -424,16 +436,19 @@ export default function PeriscopeChatHistory() {
               })}
             </select>
           </div>
-          {/* Not "0 rows" while loading, or under an error with no rows: either
-              would say the day has no data. */}
-          {selectedDate && !loading && (totalCount > 0 || !error) && (
+          {/* Only for rows that are this date's: not "0 rows" before they
+              arrive, and not under an error with no rows. Either would say
+              the day has no data. */}
+          {rowsLoaded && (totalCount > 0 || !error) && (
             <div className="text-muted text-[10px]">
               {totalCount > 0 && filteredCount !== totalCount ? (
                 <span>
                   showing {filteredCount} of {totalCount}
                 </span>
               ) : (
-                <span>{totalCount} rows</span>
+                <span>
+                  {totalCount} {totalCount === 1 ? 'row' : 'rows'}
+                </span>
               )}
             </div>
           )}
@@ -459,24 +474,21 @@ export default function PeriscopeChatHistory() {
         {loading && <p className="text-muted text-xs">Loading…</p>}
 
         {/* Empty state — selected date has no rows for the active filter.
-            Not after a failed fetch: the alert above already says why. */}
-        {!loading &&
-          !error &&
-          selectedDate &&
-          dates.length > 0 &&
-          filtered.length === 0 && (
-            <p className="text-muted text-xs">
-              No{' '}
-              {modeFilter === 'all'
-                ? 'rows'
-                : modeFilter === 'pre_trade'
-                  ? 'pre-trade reads'
-                  : modeFilter === 'intraday'
-                    ? 'intraday reads'
-                    : 'debriefs'}{' '}
-              for {fmtTradingDate(selectedDate)}.
-            </p>
-          )}
+            Not before its rows arrive, and not after a failed fetch: the
+            alert above already says why. */}
+        {rowsLoaded && !error && dates.length > 0 && filtered.length === 0 && (
+          <p className="text-muted text-xs">
+            No{' '}
+            {modeFilter === 'all'
+              ? 'rows'
+              : modeFilter === 'pre_trade'
+                ? 'pre-trade reads'
+                : modeFilter === 'intraday'
+                  ? 'intraday reads'
+                  : 'debriefs'}{' '}
+            for {fmtTradingDate(selectedDate)}.
+          </p>
+        )}
 
         {/* Row list */}
         <ul className="flex flex-col gap-2">

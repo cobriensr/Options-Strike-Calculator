@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent, { type UserEvent } from '@testing-library/user-event';
-import type { ReactNode } from 'react';
+import { Profiler, type ReactNode } from 'react';
 import {
   genericElementsWithAriaLabel,
   titledGenericsWithoutHint,
@@ -1425,6 +1425,14 @@ describe('<PeriscopeChatHistory /> fetch failures and superseded requests', () =
       },
       3,
     ],
+    [
+      'a date whose rows are still loading',
+      async (user: UserEvent, held: HeldRequest[]) => {
+        await user.selectOptions(screen.getByLabelText('Date'), '2026-04-29');
+        await waitFor(() => expect(held).toHaveLength(3));
+      },
+      4,
+    ],
   ])(
     "does not show a date's old rows again while it reloads, after leaving it for %s",
     async (_label, leave, requestsAfterReturn) => {
@@ -1491,6 +1499,103 @@ describe('<PeriscopeChatHistory /> fetch failures and superseded requests', () =
     });
     expect(await screen.findByText('3 rows')).toBeInTheDocument();
     expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+  });
+
+  it('keeps the row count up while a refresh of the same date reloads', async () => {
+    const { held, user } = await mountWithHeldFetch('abort-aware');
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await waitFor(() => expect(held).toHaveLength(2));
+    await act(async () => {
+      held[1]!.resolve(
+        jsonResponse({
+          items: [
+            makeListItem({ id: 1, prose_excerpt: 'Row 1.' }),
+            makeListItem({ id: 2, prose_excerpt: 'Row 2.' }),
+          ],
+        }),
+      );
+    });
+    expect(await screen.findByText('2 rows')).toBeInTheDocument();
+
+    publishSubmitted();
+    // The dates and the rows both refetch, and neither has answered.
+    await waitFor(() => expect(held).toHaveLength(4));
+
+    expect(screen.getByText('Loading…')).toBeInTheDocument();
+    expect(screen.getByText('2 rows')).toBeInTheDocument();
+    expect(screen.getByText('Row 1.')).toBeInTheDocument();
+  });
+
+  it('never renders "0 rows" or the empty state for a date before its rows arrive', async () => {
+    const { held, user } = await mountWithHeldFetch('abort-aware');
+    // Every node the panel adds to the page, kept so a one-commit flash
+    // (the render between the date change and its effect) cannot go unseen:
+    // the page settles before the test reads it.
+    const added: string[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        record.addedNodes.forEach((node) => added.push(node.textContent ?? ''));
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await waitFor(() => expect(held).toHaveLength(2));
+    await settle();
+    observer.disconnect();
+
+    expect(screen.getByText('Loading…')).toBeInTheDocument();
+    const painted = added.join('|');
+    expect(painted).not.toMatch(/\b0 rows\b/);
+    expect(painted).not.toMatch(/No rows for/);
+  });
+
+  it("drops a failed date's error in the commit that changes the date", async () => {
+    const held = holdFetch('abort-aware');
+    const user = userEvent.setup();
+    // Whether an alert is on the page as each commit leaves it. The date
+    // change's own effect clears the error one commit later, so only a reset
+    // made in the change handler keeps the alert off every commit after it.
+    const alertAtCommit: boolean[] = [];
+    render(
+      <Profiler
+        id="periscope-history"
+        onRender={() =>
+          alertAtCommit.push(document.querySelector('[role="alert"]') != null)
+        }
+      >
+        <PeriscopeChatHistory />
+      </Profiler>,
+    );
+    await act(async () => {
+      held[0]!.resolve(jsonResponse({ dates: [APR30, APR29] }));
+    });
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+    await waitFor(() => expect(held).toHaveLength(2));
+    await act(async () => {
+      held[1]!.reject(new Error('boom'));
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/^boom$/);
+
+    alertAtCommit.length = 0;
+    await user.selectOptions(screen.getByLabelText('Date'), '2026-04-29');
+    await waitFor(() => expect(held).toHaveLength(3));
+
+    expect(alertAtCommit.length).toBeGreaterThan(0);
+    expect(alertAtCommit).not.toContain(true);
+  });
+
+  it('says "1 row" for a single row', async () => {
+    setStandardRoutes({
+      dates: [{ ...APR30, total: 1, reads: 1 }],
+      rowsByDate: { '2026-04-30': [makeListItem({ id: 1 })] },
+    });
+    const user = userEvent.setup();
+    render(<PeriscopeChatHistory />);
+    await pickDate(user, '2026-04-30', APR30_OPTION);
+
+    expect(await screen.findByText('1 row')).toBeInTheDocument();
+    expect(screen.queryByText('1 rows')).not.toBeInTheDocument();
   });
 
   it('drops "Loading…" when "Select a date..." is chosen while the rows are still loading', async () => {
