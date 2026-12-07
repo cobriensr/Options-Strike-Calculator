@@ -309,6 +309,70 @@ describe('computeSnapshot', () => {
     expect(snap.changeDayPct).toBeNull();
   });
 
+  // ── Reference bars the row cannot vouch for ─────────────────
+
+  it('reports stale, and logs a null ts, when the latest bar has a ts that does not parse', async () => {
+    queueRows({ latest: [{ close: '5700', ts: 'not-a-date' }] });
+
+    const result = await computeSnapshot('ES', TRADE_DATE, AT);
+
+    expect(result).toEqual({ kind: 'stale', latestTs: null, ageMinutes: null });
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ symbol: 'ES', latestTs: null }),
+      expect.stringContaining('stale'),
+    );
+  });
+
+  it('nulls the 1H change when the reference bar has a ts that does not parse', async () => {
+    queueRows({ hourAgo: [{ close: '5650', ts: 'not-a-date' }] });
+
+    const snap = expectFresh(await computeSnapshot('ES', TRADE_DATE, AT));
+
+    expect(snap.change1hPct).toBeNull();
+    expect(snap.changeDayPct).toBeCloseTo(1.786, 3);
+  });
+
+  it('nulls only the reference whose close is not a number, and keeps the other change', async () => {
+    queueRows({
+      hourAgo: [{ close: 'abc', ts: minutesBefore(HOUR_AGO, 1) }],
+    });
+
+    const snap = expectFresh(await computeSnapshot('ES', TRADE_DATE, AT));
+
+    expect(snap.change1hPct).toBeNull();
+    expect(snap.changeDayPct).toBeCloseTo(((5700 - 5600) / 5600) * 100, 9);
+  });
+
+  it('skips the day change and the volume ratio, with two queries only, for a trade date that does not parse', async () => {
+    mockSql
+      .mockResolvedValueOnce([{ close: '5700', ts: minutesBefore(AT, 1) }])
+      .mockResolvedValueOnce([
+        { close: '5650', ts: minutesBefore(HOUR_AGO, 1) },
+      ]);
+
+    const snap = expectFresh(await computeSnapshot('ES', 'not-a-date', AT));
+
+    expect(snap.change1hPct).toBeCloseTo(((5700 - 5650) / 5650) * 100, 9);
+    expect(snap.changeDayPct).toBeNull();
+    expect(snap.volumeRatio).toBeNull();
+    // The latest-bar and hour-ago queries ran; no day-open, no volume query.
+    expect(mockSql).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['zero', '0'],
+    ['negative', '-5'],
+  ])(
+    'gives no volume ratio when the 20-day average volume is %s, never Infinity or NaN',
+    async (_name, avgVol) => {
+      queueRows({ avgVol: [{ avg_vol: avgVol }] });
+
+      const snap = expectFresh(await computeSnapshot('ES', TRADE_DATE, AT));
+
+      expect(snap.volumeRatio).toBeNull();
+    },
+  );
+
   // ── Failure modes (R4) ──────────────────────────────────────
 
   it('propagates a DB rejection on the latest-bar query', async () => {

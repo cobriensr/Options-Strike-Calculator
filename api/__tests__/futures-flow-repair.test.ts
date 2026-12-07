@@ -340,6 +340,61 @@ describe('fetchContractFlow', () => {
     ).rejects.toThrow(/ESZ6: print 1 has no usable executed_at/);
   });
 
+  it.each([
+    ['null', null],
+    ['a string', 'junk'],
+  ])(
+    'a row that is %s, not an object, throws naming the print as unknown',
+    async (_name, junk) => {
+      mockUwFetch.mockResolvedValueOnce([
+        print(2, '2026-10-28T14:02:30Z', 1, 'buy'),
+        junk,
+      ]);
+
+      await expect(
+        fetchContractFlow('k', 'ESZ6', START, END, budget()),
+      ).rejects.toThrow(/ESZ6: print unknown has no usable executed_at/);
+    },
+  );
+
+  it('a regular print with no size is malformed: it withholds its minute and the other minutes stay', async () => {
+    mockUwFetch
+      .mockResolvedValueOnce([
+        print(4, '2026-10-28T14:02:30Z', 2, 'buy'),
+        print(3, '2026-10-28T14:02:10Z', 1, 'buy', { size: null }),
+        print(2, '2026-10-28T14:01:10Z', 1, 'sell'),
+      ])
+      .mockResolvedValueOnce([print(1, '2026-10-28T13:59:00Z', 1, 'buy')]);
+
+    const out = await fetchContractFlow('k', 'ESZ6', START, END, budget());
+
+    expect(out.malformed).toBe(1);
+    expect(out.withheld).toBe(1);
+    expect(out.minutes.has('2026-10-28T14:02:00.000Z')).toBe(false);
+    expect(out.minutes.get('2026-10-28T14:01:00.000Z')).toMatchObject({
+      volume: 1,
+    });
+  });
+
+  it('counts a trade id that appears twice on one page once', async () => {
+    mockUwFetch
+      .mockResolvedValueOnce([
+        print(5, '2026-10-28T14:02:30Z', 2, 'buy'),
+        print(5, '2026-10-28T14:02:30Z', 2, 'buy'),
+        print(4, '2026-10-28T14:01:10Z', 1, 'sell'),
+      ])
+      .mockResolvedValueOnce([print(1, '2026-10-28T13:59:00Z', 1, 'buy')]);
+
+    const out = await fetchContractFlow('k', 'ESZ6', START, END, budget());
+
+    expect(out.minutes.get('2026-10-28T14:02:00.000Z')).toMatchObject({
+      volume: 2,
+      buyVolume: 2,
+      buyPrints: 1,
+    });
+    expect(out.malformed).toBe(0);
+  });
+
   it('a page of only already-seen prints moves the cursor strictly older and withholds that minute', async () => {
     const atT = '2026-10-28T14:01:30.000000Z';
     mockUwFetch
