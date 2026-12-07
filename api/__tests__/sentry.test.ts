@@ -8,7 +8,7 @@
  * metrics are emitted with the right attributes.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 
 // vi.hoisted runs before vi.mock hoisting — safe to reference in factory
 const {
@@ -22,6 +22,7 @@ const {
   mockMetrics: {
     count: vi.fn(),
     distribution: vi.fn(),
+    gauge: vi.fn(),
   },
   mockHttpIntegration: vi.fn((options: unknown) => ({
     name: 'Http',
@@ -66,10 +67,9 @@ const initOptions = mockInit.mock.calls[0]?.[0] as
 describe('Sentry.init', () => {
   it('was called on module load', () => {
     expect(mockInit).toHaveBeenCalledTimes(1);
+    // Vitest runs with NODE_ENV=test, so every trace is sampled here.
     expect(mockInit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        tracesSampleRate: expect.any(Number),
-      }),
+      expect.objectContaining({ tracesSampleRate: 1 }),
     );
   });
 
@@ -82,6 +82,26 @@ describe('Sentry.init', () => {
     expect(initOptions?.integrations).toEqual([
       mockHttpIntegration.mock.results[0]?.value,
     ]);
+  });
+
+  // Last in this block on purpose: it loads the module a second time, so the
+  // two tests above (one init call, calls[0]) must have run first.
+  describe('in production', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('samples a quarter of the traces', async () => {
+      vi.resetModules();
+      vi.stubEnv('NODE_ENV', 'production');
+
+      await import('../_lib/sentry.js');
+
+      expect(mockInit).toHaveBeenCalledTimes(2);
+      expect(mockInit.mock.calls.at(-1)?.[0]).toEqual(
+        expect.objectContaining({ tracesSampleRate: 0.25 }),
+      );
+    });
   });
 });
 
@@ -227,6 +247,139 @@ describe('metrics.uwRateLimit', () => {
       attributes: { endpoint: '/stock/{id}/greek-flow' },
     });
     expect(mockCaptureMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('metrics.uwBudget', () => {
+  beforeEach(() => {
+    mockMetrics.gauge.mockClear();
+  });
+
+  it('gauges only the minute budget when the daily headers are absent', () => {
+    metrics.uwBudget({
+      minuteRemaining: 12,
+      dailyLimit: null,
+      dailyUsed: null,
+    });
+
+    expect(mockMetrics.gauge).toHaveBeenCalledTimes(1);
+    expect(mockMetrics.gauge).toHaveBeenCalledWith(
+      'uw.budget.minute_remaining',
+      12,
+    );
+  });
+
+  it('gauges only the daily limit when it is the only header', () => {
+    metrics.uwBudget({
+      minuteRemaining: null,
+      dailyLimit: 20000,
+      dailyUsed: null,
+    });
+
+    expect(mockMetrics.gauge).toHaveBeenCalledTimes(1);
+    expect(mockMetrics.gauge).toHaveBeenCalledWith(
+      'uw.budget.daily_limit',
+      20000,
+    );
+  });
+
+  it('gauges only the daily usage when it is the only header', () => {
+    metrics.uwBudget({
+      minuteRemaining: null,
+      dailyLimit: null,
+      dailyUsed: 5000,
+    });
+
+    expect(mockMetrics.gauge).toHaveBeenCalledTimes(1);
+    expect(mockMetrics.gauge).toHaveBeenCalledWith(
+      'uw.budget.daily_used',
+      5000,
+    );
+  });
+
+  it('gauges nothing when UW sent no budget header', () => {
+    metrics.uwBudget({
+      minuteRemaining: null,
+      dailyLimit: null,
+      dailyUsed: null,
+    });
+
+    expect(mockMetrics.gauge).not.toHaveBeenCalled();
+  });
+
+  it('adds the percent used once the daily limit and usage are both known', () => {
+    metrics.uwBudget({
+      minuteRemaining: 3,
+      dailyLimit: 20000,
+      dailyUsed: 5000,
+    });
+
+    expect(mockMetrics.gauge.mock.calls).toEqual([
+      ['uw.budget.minute_remaining', 3],
+      ['uw.budget.daily_limit', 20000],
+      ['uw.budget.daily_used', 5000],
+      ['uw.budget.daily_pct_used', 25],
+    ]);
+  });
+
+  it('skips the percent (no NaN or Infinity gauge) when the daily limit is 0', () => {
+    metrics.uwBudget({ minuteRemaining: null, dailyLimit: 0, dailyUsed: 5 });
+
+    expect(mockMetrics.gauge.mock.calls).toEqual([
+      ['uw.budget.daily_limit', 0],
+      ['uw.budget.daily_used', 5],
+    ]);
+  });
+
+  it('skips the percent when only one of the two daily figures is known', () => {
+    metrics.uwBudget({
+      minuteRemaining: null,
+      dailyLimit: 20000,
+      dailyUsed: null,
+    });
+
+    expect(mockMetrics.gauge).not.toHaveBeenCalledWith(
+      'uw.budget.daily_pct_used',
+      expect.anything(),
+    );
+  });
+});
+
+describe('metrics.uwMinuteCount', () => {
+  beforeEach(() => {
+    mockMetrics.distribution.mockClear();
+  });
+
+  it('records the count as a distribution', () => {
+    metrics.uwMinuteCount(37);
+
+    expect(mockMetrics.distribution).toHaveBeenCalledTimes(1);
+    expect(mockMetrics.distribution).toHaveBeenCalledWith(
+      'uw.rate_limit.minute_count',
+      37,
+    );
+  });
+});
+
+describe('metrics.anthropicCache', () => {
+  beforeEach(() => {
+    mockMetrics.count.mockClear();
+  });
+
+  it.each([
+    [true, 'true'],
+    [false, 'false'],
+  ])('counts a prompt-cache result of %s with the model', (hit, attr) => {
+    metrics.anthropicCache('claude-opus', hit);
+
+    expect(mockMetrics.count).toHaveBeenCalledTimes(1);
+    expect(mockMetrics.count).toHaveBeenCalledWith(
+      'anthropic.cache_result',
+      1,
+      {
+        attributes: { model: 'claude-opus', hit: attr },
+      },
+    );
   });
 });
 

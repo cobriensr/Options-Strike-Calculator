@@ -130,6 +130,52 @@ describe('getGexStrikes — CT-day bound (stray mis-dated row exclusion)', () =>
     expect(strikes[1]).toEqual({ strike: 7410, netGex: 2 + -1 }); // 1
     expect(spot).toBe(7400);
   });
+
+  it('counts a NULL gamma side as 0, not NaN (both columns are nullable)', async () => {
+    nextRows = [
+      { strike: 7400, call_gamma_oi: null, put_gamma_oi: -3, price: 7400 },
+      { strike: 7410, call_gamma_oi: 2, put_gamma_oi: null, price: 7400 },
+      { strike: 7420, call_gamma_oi: null, put_gamma_oi: null, price: 7400 },
+    ];
+    const { strikes, spot } = await getGexStrikes('2026-06-05', 'open');
+    expect(strikes).toEqual([
+      { strike: 7400, netGex: -3 },
+      { strike: 7410, netGex: 2 },
+      { strike: 7420, netGex: 0 },
+    ]);
+    expect(spot).toBe(7400);
+  });
+
+  it('counts a gamma side the row does not carry as 0, not NaN', async () => {
+    // Number(null) is 0 but Number(undefined) is NaN: a missing key is the
+    // case the `?? 0` actually decides.
+    nextRows = [
+      { strike: 7400, put_gamma_oi: -3, price: 7400 },
+      { strike: 7410, call_gamma_oi: 2, price: 7400 },
+    ];
+    const { strikes } = await getGexStrikes('2026-06-05', 'open');
+    expect(strikes).toEqual([
+      { strike: 7400, netGex: -3 },
+      { strike: 7410, netGex: 2 },
+    ]);
+  });
+
+  it('returns no strikes and a null spot when the anchor has no rows', async () => {
+    nextRows = [];
+    expect(await getGexStrikes('2026-06-05', 'open')).toEqual({
+      strikes: [],
+      spot: null,
+    });
+  });
+
+  it('returns a null spot when the first row has no price', async () => {
+    nextRows = [
+      { strike: 7400, call_gamma_oi: 1, put_gamma_oi: -3, price: null },
+    ];
+    const { strikes, spot } = await getGexStrikes('2026-06-05', 'open');
+    expect(strikes).toEqual([{ strike: 7400, netGex: -2 }]);
+    expect(spot).toBeNull();
+  });
 });
 
 describe('getPutIvSeries — minute mapping + broken-IV filter', () => {

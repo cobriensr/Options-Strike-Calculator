@@ -455,6 +455,28 @@ describe('schwab', () => {
       vi.unstubAllGlobals();
     });
 
+    it('reports a refresh fetch that rejects with a non-Error as token_error, keeping the stored tokens', async () => {
+      process.env.SCHWAB_CLIENT_ID = 'id';
+      process.env.SCHWAB_CLIENT_SECRET = 'secret';
+      mockRedisGet.mockResolvedValue(staleTokens());
+      mockRedisSet.mockResolvedValue('OK');
+      mockRedisDel.mockResolvedValue(1);
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue('connection reset'));
+
+      const result = await getAccessToken();
+
+      // No Error to read a message from, so the generic text answers.
+      expect(result).toEqual({
+        error: { type: 'token_error', message: 'Token refresh failed' },
+      });
+      expect(mockSentry.captureException).toHaveBeenCalledTimes(1);
+      expect(mockSentry.captureException).toHaveBeenCalledWith(
+        'connection reset',
+      );
+      // A transient failure must not log the owner out.
+      expect(mockRedisDel).not.toHaveBeenCalledWith('schwab:tokens');
+    });
+
     it('serves the warm in-memory token when the Redis read fails', async () => {
       process.env.SCHWAB_CLIENT_ID = 'id';
       process.env.SCHWAB_CLIENT_SECRET = 'secret';
@@ -505,6 +527,25 @@ describe('schwab', () => {
       }
       // Loud: the read failure is captured, not silently mapped to "logged out".
       expect(mockSentry.captureException).toHaveBeenCalledWith(redisErr);
+    });
+
+    it('reports a Redis read that rejects with a non-Error by its text, not as a logout', async () => {
+      process.env.SCHWAB_CLIENT_ID = 'id';
+      process.env.SCHWAB_CLIENT_SECRET = 'secret';
+      // A day forward, so a token warmed by an earlier test cannot mask it.
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + DAY_MS);
+      mockRedisGet.mockRejectedValue('upstash down');
+
+      const result = await getAccessToken();
+
+      expect(result).toEqual({
+        error: {
+          type: 'token_error',
+          message: 'Token store read failed: upstash down',
+        },
+      });
+      expect(mockSentry.captureException).toHaveBeenCalledWith('upstash down');
     });
 
     it('reports an absent token key as expired_refresh even with a warm in-memory token', async () => {
@@ -2260,6 +2301,29 @@ describe('schwab', () => {
       expect(mockRedisSet).not.toHaveBeenCalled();
     });
 
+    it('an owner check that fails with something that is not an Error: owner_check_failed, nothing stored', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string) =>
+          url === ACCOUNT_NUMBERS_URL
+            ? Promise.reject('socket hang up')
+            : Promise.resolve(LOGIN),
+        ),
+      );
+
+      const result = await storeInitialTokens('code', 'https://e.x/cb');
+
+      // Only an Error carries a name; the raw rejection is never echoed.
+      expect(result).toEqual({
+        error: {
+          type: 'owner_check_failed',
+          message:
+            'Schwab accountNumbers owner check failed: no response (unknown error)',
+        },
+      });
+      expect(mockRedisSet).not.toHaveBeenCalled();
+    });
+
     it('leak guard: no account number, hash, hashValue, prefix or token in logs, Sentry or the returned error', async () => {
       const OTHER_ACCOUNT = '87654321';
       const secrets = [OWNER_ACCOUNT, OTHER_ACCOUNT].flatMap((account) => {
@@ -2516,6 +2580,22 @@ describe('schwab', () => {
       }
 
       vi.unstubAllGlobals();
+    });
+
+    it('returns token_error when the code exchange rejects with a non-Error', async () => {
+      process.env.SCHWAB_CLIENT_ID = 'id';
+      process.env.SCHWAB_CLIENT_SECRET = 'secret';
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue('socket closed'));
+
+      const result = await storeInitialTokens(
+        'auth-code',
+        'http://example.com',
+      );
+
+      expect(result).toEqual({
+        error: { type: 'token_error', message: 'Token exchange failed' },
+      });
+      expect(mockRedisSet).not.toHaveBeenCalled();
     });
 
     it('sends correct auth header and body', async () => {

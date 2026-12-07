@@ -8,6 +8,7 @@ import {
   ivBreak,
   evaluateRegime0dte,
   REGIME_0DTE,
+  type GexStrike,
 } from '../_lib/regime-0dte';
 
 const strikes = [
@@ -49,6 +50,32 @@ describe('flipStrike', () => {
         7470,
       ),
     ).toBeCloseTo(7475, 0);
+  });
+
+  it('keeps the nearer sign change when a later one is farther from spot', () => {
+    // Flip 1 sits at 7475 (5 pts from spot), flip 2 at 7525 (55 pts, still
+    // inside the 5% band): the farther one must not overwrite the nearer.
+    expect(
+      flipStrike(
+        [
+          { strike: 7450, netGex: -0.1 },
+          { strike: 7500, netGex: 0.05 },
+          { strike: 7550, netGex: -0.1 },
+        ],
+        7470,
+      ),
+    ).toBe(7475);
+  });
+
+  it('skips a missing strike instead of throwing (a hole in the profile)', () => {
+    // The Array sort moves the hole last, so the pair (7500, hole) must be
+    // skipped; the 7450/7500 sign change still answers.
+    const withHole = [
+      { strike: 7450, netGex: -0.1 },
+      undefined,
+      { strike: 7500, netGex: 0.05 },
+    ] as unknown as GexStrike[];
+    expect(flipStrike(withHole, 7470)).toBe(7475);
   });
 });
 
@@ -211,6 +238,34 @@ describe('evaluateRegime0dte — edges + honesty line', () => {
     expect(s.triggers.ivBreak.fired).toBe(false);
     expect(s.triggers.middayDeepNeg.fired).toBe(false);
     expect(s.note).toContain('up-ambush risk');
+  });
+
+  it('calm open gate -> mean-revert note, and the flip is read against the open spot', () => {
+    // Net GEX in the band is +1.9e10 (calm); the 7440/7450 sign change is the
+    // only flip, 7445, which is 15 pts under the 7460 open spot.
+    const calmProfile = {
+      strikes: [
+        { strike: 7440, netGex: -1e9 },
+        { strike: 7450, netGex: 5e9 },
+        { strike: 7460, netGex: 5e9 },
+        { strike: 7470, netGex: 5e9 },
+        { strike: 7480, netGex: 5e9 },
+      ],
+      spot: 7460,
+    };
+    const s = evaluateRegime0dte({
+      nowCtMin: 620, // 10:20 CT, before any intraday trigger can arm
+      openProfile: calmProfile,
+      middayProfile: null,
+      currentProfile: null,
+      putIv: [],
+      candles30: [],
+    });
+    expect(s.gate).toBe('calm');
+    expect(s.note).toBe('positive gamma — mean-revert / tight range likely');
+    expect(s.flipStrike).toBe(7445);
+    expect(s.flipMinusOpenPct).toBeCloseTo(((7445 - 7460) / 7460) * 100, 6);
+    expect(s.flipMinusOpenPct).toBeCloseTo(-0.2011, 3);
   });
 
   it('middayDeepNeg fires only after 12:30 CT (mfo 750) from the MIDDAY profile', () => {

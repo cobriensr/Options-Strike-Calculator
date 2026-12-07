@@ -185,6 +185,24 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
       expect(Sentry.setTag).toHaveBeenCalledWith('cron.job', JOB);
     });
 
+    it('keeps SPX first and repeats adjacent when the ticker list repeats a ticker', async () => {
+      // SELECT DISTINCT never repeats a ticker, so this is a payload the real
+      // query cannot produce. This test only EXECUTES the `a === b` arm of
+      // the comparator: dropping that guard is an equivalent mutant (equal
+      // strings sort the same either way), so nothing here can fail for it.
+      // What it does assert is the order, which holds with or without it.
+      routeQuery({
+        tickers: ['SPY', 'SPX', 'AAPL', 'SPX', 'SPY'],
+        counts: { SPX: 10, AAPL: 1, SPY: 5 },
+      });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(res._status).toBe(200);
+      expect(insertedTickers()).toEqual(['SPX', 'SPX', 'AAPL', 'SPY', 'SPY']);
+    });
+
     it('lists tickers with a sargable ET-day range on the (ticker, expiry, ts_minute) index', async () => {
       routeQuery({ tickers: [] });
       const res = mockResponse();
