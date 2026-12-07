@@ -983,6 +983,9 @@ describe('sessionWindowIso', () => {
     ['2026-01-15', '2026-01-15T14:30:00.000Z', '2026-01-15T21:00:00.000Z'],
     // Early close: 13:00 ET.
     ['2026-11-27', '2026-11-27T14:30:00.000Z', '2026-11-27T18:00:00.000Z'],
+    // A closed day (a forced run) gets the regular 16:00 ET close, not an
+    // early one and not a throw.
+    ['2026-12-25', '2026-12-25T14:30:00.000Z', '2026-12-25T21:00:00.000Z'],
   ])('is the open to the close in ET on %s', (day, openIso, closeIso) => {
     expect(sessionWindowIso(day)).toEqual({ openIso, closeIso });
   });

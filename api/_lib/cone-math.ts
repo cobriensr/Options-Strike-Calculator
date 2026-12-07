@@ -114,7 +114,7 @@ export function fixed2Text(n: number): string {
   const [whole = '0', fraction = ''] = Math.abs(n).toFixed(6).split('.');
   const hundredths =
     BigInt(whole + fraction.slice(0, 2)) +
-    ((fraction[2] ?? '0') >= '5' ? 1n : 0n);
+    (fraction.charAt(2) >= '5' ? 1n : 0n);
   const digits = hundredths.toString().padStart(3, '0');
   const body = `${digits.slice(0, -2)}.${digits.slice(-2)}`;
   return n < 0 && hundredths !== 0n ? `-${body}` : body;
