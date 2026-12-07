@@ -89,8 +89,14 @@ function fixObj(value: JsonValue): JsonValue {
  * with any UTF-8/Latin-1 mojibake repaired. Single-layer arrays (the format
  * the original simpler query would have produced) are also supported as a
  * fallback so future refreshes can use either query style.
+ *
+ * Exported only so analyze-calibration.test.ts can table-test the repair and
+ * the throw: the module parses its three hard-wired pastes at import time, so
+ * no public call reaches either path. Authorized by the coverage-gaps
+ * whole-app spec (2026-12-06), which allows exporting a pure private helper
+ * for its own table test.
  */
-function parseAnalysis(rawArray: string): JsonValue {
+export function parseAnalysis(rawArray: string): JsonValue {
   const outer = JSON.parse(rawArray) as Array<{
     result?: string;
     full_response?: string;

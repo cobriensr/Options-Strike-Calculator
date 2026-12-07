@@ -141,6 +141,23 @@ describe('analog-range-forecast.ts', () => {
     expect(out).toBeNull();
   });
 
+  it('reports NaN for a quantile whose column has no finite value (percentile of an empty list)', async () => {
+    mockEmbedding();
+    // A NUMERIC column can hold NaN: the row passes the SQL NOT NULL
+    // filters, but Number('NaN') is dropped by the isFinite filter, so
+    // the up-excursion list is empty while range and down are not.
+    mockSql.mockResolvedValueOnce([
+      { date: '2024-01-02', range_pt: 12, up_exc: 'NaN', down_exc: 5 },
+    ]);
+    const out = await getRangeForecast('2026-04-19', 'summary');
+    if (!out) throw new Error('unreachable');
+    expect(out.cohort.n).toBe(1);
+    expect(out.cohort.range[0.5]).toBe(12);
+    expect(out.cohort.downExc[0.5]).toBe(5);
+    expect(Number.isNaN(out.cohort.upExc[0.5])).toBe(true);
+    expect(Number.isNaN(out.strikes.condor30d.up)).toBe(true);
+  });
+
   it('falls back to unstratified when regime-matched subset is too thin', async () => {
     mockEmbedding();
     const unstratRows = Array.from({ length: 15 }, (_, i) => ({

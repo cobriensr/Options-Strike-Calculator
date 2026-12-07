@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // ── Sentry mock (must come before importing the module under test) ──
 
@@ -14,7 +14,10 @@ vi.mock('../_lib/sentry.js', () => ({
   },
 }));
 
-import { getCalibrationExample } from '../_lib/analyze-calibration.js';
+import {
+  getCalibrationExample,
+  parseAnalysis,
+} from '../_lib/analyze-calibration.js';
 
 // ── Tests ─────────────────────────────────────────────────────
 
@@ -90,61 +93,69 @@ describe('analyze-calibration.ts', () => {
   });
 
   // ============================================================
-  // Mojibake repair — catch branch in fixMojibake
-  //
-  // The catch branch fires when Buffer.from(s, 'latin1').toString('utf8')
-  // throws. fixMojibake is an internal helper called by fixObj, which is
-  // called by parseAnalysis at MODULE LOAD TIME — the CALIBRATION_* string
-  // constants are fully computed before any test runs. Patching Buffer.from
-  // after the module is already loaded cannot exercise this path.
-  //
-  // The only way to cover statement 22-24 (the catch block) would be to
-  // either export fixMojibake or force a module reload with a broken Buffer.
-  // Both require modifying the source. Skip this branch and document the gap.
+  // parseAnalysis — the module parses its three pastes at import time, so
+  // the repair, the direct-array path and the throw are reached here by
+  // calling the exported parser with its own payloads.
   // ============================================================
 
-  describe('mojibake repair error path', () => {
-    it.skip(
-      'increments Sentry metric when Buffer.from throws — ' +
-        'unreachable after module load; fixMojibake runs at import time only',
-      () => {
-        // If fixMojibake were exported, the test would be:
-        //   vi.spyOn(Buffer, 'from').mockImplementationOnce(() => {
-        //     throw new Error('latin1 decode failure');
-        //   });
-        //   fixMojibake('Î test string with mojibake marker');
-        //   expect(mockMetricsIncrement).toHaveBeenCalledWith(
-        //     'analyze_calibration.mojibake_repair_error',
-        //   );
-      },
-    );
-  });
+  describe('parseAnalysis', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
 
-  // ============================================================
-  // parseAnalysis — throw branch
-  // The throw fires when the outer array has neither .result nor
-  // .full_response on its first element.
-  //
-  // parseAnalysis is not exported, so we exercise it indirectly via
-  // the CALIBRATION_* module-level constants that are built at import time.
-  // The throw path is only reachable by calling parseAnalysis directly
-  // with a malformed payload, which we cannot do without exporting it.
-  // Document this gap and note that the branch is unreachable via the
-  // public API because all CALIBRATION_* constants are parsed at
-  // module-load time with known-good data.
-  // ============================================================
+    // A payload whose single row holds `value` as its full_response string.
+    const directRow = (value: unknown): string =>
+      JSON.stringify([{ full_response: JSON.stringify(value) }]);
 
-  describe('parseAnalysis throw branch (unreachable via public API)', () => {
-    it.skip(
-      'throws when raw JSON has neither .result nor .full_response — ' +
-        'branch only reachable if parseAnalysis is exported; skip until exported',
-      () => {
-        // If parseAnalysis were exported, the test would be:
-        //   expect(() => parseAnalysis('[{"unknown_key": 1}]')).toThrow(
-        //     'parseAnalysis: unrecognized shape',
-        //   );
-      },
-    );
+    it('repairs UTF-8 read as latin1 in a nested string (Neon envelope path)', () => {
+      // 'â\u0080\u0094' is the em dash (E2 80 94) read byte-by-byte as latin1.
+      const inner = JSON.stringify([
+        { full_response: JSON.stringify({ note: 'â\u0080\u0094 gap' }) },
+      ]);
+      const parsed = parseAnalysis(JSON.stringify([{ result: inner }]));
+      expect(parsed).toEqual({ note: '— gap' });
+    });
+
+    it('repairs a bare mojibake string in the direct-array path', () => {
+      expect(parseAnalysis(directRow('â\u0080\u0094 gap'))).toBe('— gap');
+    });
+
+    it('leaves a string without a marker character untouched', () => {
+      expect(parseAnalysis(directRow('plain ascii — already fine'))).toBe(
+        'plain ascii — already fine',
+      );
+      expect(mockMetricsIncrement).not.toHaveBeenCalled();
+    });
+
+    it('keeps the original when the round trip would produce U+FFFD', () => {
+      // 'Î' alone is the byte 0xCE, an invalid UTF-8 sequence on its own.
+      expect(parseAnalysis(directRow('Î lone marker'))).toBe('Î lone marker');
+      expect(mockMetricsIncrement).not.toHaveBeenCalled();
+    });
+
+    it('returns the original string and counts the failure when the decode throws', () => {
+      const from = vi.spyOn(Buffer, 'from').mockImplementationOnce(() => {
+        throw new Error('latin1 decode failure');
+      });
+      expect(parseAnalysis(directRow('Î x'))).toBe('Î x');
+      expect(from).toHaveBeenCalledWith('Î x', 'latin1');
+      expect(mockMetricsIncrement).toHaveBeenCalledTimes(1);
+      expect(mockMetricsIncrement).toHaveBeenCalledWith(
+        'analyze_calibration.mojibake_repair_error',
+      );
+    });
+
+    it('parses a direct full_response row (no Neon envelope)', () => {
+      expect(parseAnalysis('[{"full_response":"{\\"a\\":\\"b\\"}"}]')).toEqual({
+        a: 'b',
+      });
+    });
+
+    it('throws a named error when the first row has neither key', () => {
+      expect(() => parseAnalysis('[{"unknown_key":1}]')).toThrow(
+        'parseAnalysis: unrecognized shape',
+      );
+    });
   });
 });
 
