@@ -238,6 +238,25 @@ describe('formatVixDivergenceForClaude', () => {
     expect(output).toContain('No divergence');
   });
 
+  // A return that prints as zero has no side (owner, 2026-12-07): fmtPct
+  // prints it bare, whichever way the raw return leans.
+  it.each([
+    { vix: 0, spx: 0 },
+    { vix: 0.00004, spx: -0.00004 },
+    { vix: -0.00004, spx: 0.00004 },
+  ])('prints returns of $vix and $spx with no sign', ({ vix, spx }) => {
+    const output = formatVixDivergenceForClaude({
+      triggered: false,
+      vixRet5m: vix,
+      spxRet5m: spx,
+      computedAt: '2026-04-18T15:30:00.000Z',
+    });
+
+    expect(output).toContain(
+      'VIX 5-min return: 0.00%  |  SPX 5-min return: 0.00%',
+    );
+  });
+
   it('renders N/A when a return is null', () => {
     const output = formatVixDivergenceForClaude({
       triggered: false,

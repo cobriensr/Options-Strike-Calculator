@@ -653,6 +653,57 @@ describe('formatUwDeltasForClaude', () => {
     expect(out).toContain('</uw_deltas>');
   });
 
+  // A figure that prints as zero has no side (owner, 2026-12-07; repo-wide
+  // call 6): the shared formatSigned / fmtPct / formatDollarAbbrev print it
+  // bare, whichever way the raw value leans.
+  it.each([
+    { name: 'a small positive', lean: 1 },
+    { name: 'a small negative', lean: -1 },
+    { name: 'an exact zero', lean: 0 },
+  ])('prints $name figure that rounds to zero with no sign', ({ lean }) => {
+    const out = formatUwDeltasForClaude({
+      darkPool: {
+        count5m: 12,
+        baselineMean: 12,
+        baselineStd: 1,
+        zscore: lean * 0.004,
+        classification: 'NORMAL',
+      },
+      gex: {
+        gexOpen: lean * 0.4,
+        gexNow: lean * 0.4,
+        deltaPct: lean * 0.00004,
+        classification: 'STABLE',
+      },
+      whaleFlow: {
+        callPremium: lean * 0.4,
+        putPremium: lean * 0.4,
+        netPremium: lean * 0.4,
+        netRatio: lean * 0.004,
+        classification: 'BALANCED',
+      },
+      etfTide: {
+        spyDelta: lean * 0.4,
+        qqqDelta: lean * 0.4,
+        classification: 'MIXED',
+      },
+      computedAt: FIXED_NOW.toISOString(),
+    });
+
+    expect(out).toContain('Z-score: 0.00\n');
+    expect(out).toContain('GEX at open: 0\n');
+    expect(out).toContain('GEX now: 0\n');
+    expect(out).toContain('Delta %: 0.0%\n');
+    expect(out).toContain('Call premium (cumulative): $0\n');
+    expect(out).toContain('Put premium (cumulative): $0\n');
+    expect(out).toContain('Net premium: $0\n');
+    expect(out).toContain('Net ratio: 0.00\n');
+    expect(out).toContain('SPY ETF tide delta: $0\n');
+    expect(out).toContain('QQQ ETF tide delta: $0\n');
+    expect(out).not.toMatch(/[+-]0(\.0+)?%?$/m);
+    expect(out).not.toMatch(/[+-]\$0$/m);
+  });
+
   it('renders N/A placeholders for partial coverage', () => {
     const out = formatUwDeltasForClaude({
       darkPool: null,
