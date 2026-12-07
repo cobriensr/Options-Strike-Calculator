@@ -460,7 +460,7 @@ export async function migrateDb(): Promise<string[]> {
         ...migration.statements(sql),
         sql`INSERT INTO schema_migrations (id, description) VALUES (${migration.id}, ${migration.description})`,
       ]);
-    } else if (migration.run) {
+    } else {
       // Legacy: sequential execution (not atomic)
       await migration.run(sql);
       await sql`

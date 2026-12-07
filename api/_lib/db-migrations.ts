@@ -15,20 +15,35 @@ import {
   SEED_LOTTERY_WEIGHTS_VERSION,
 } from './lottery-weights-seed.js';
 
-export interface Migration {
+interface MigrationBase {
   id: number;
   description: string;
-  /** Legacy sequential execution. Use `statements` for new migrations. */
-  run?: (sql: ReturnType<typeof getDb>) => Promise<void>;
-  /**
-   * Return an array of query promises for atomic execution.
-   * migrateDb() wraps these + the tracking INSERT in a single
-   * sql.transaction() — all-or-nothing. Prefer this for new migrations.
-   */
-  statements?: (
-    sql: ReturnType<typeof getDb>,
-  ) => ReturnType<ReturnType<typeof getDb>>[];
 }
+
+/**
+ * A migration has exactly one of `statements` and `run`: the union makes an
+ * entry with neither, or with both, a compile error, so migrateDb() can take
+ * `run` in the branch where `statements` is absent.
+ */
+export type Migration = MigrationBase &
+  (
+    | {
+        /**
+         * Return an array of query promises for atomic execution.
+         * migrateDb() wraps these + the tracking INSERT in a single
+         * sql.transaction() — all-or-nothing. Prefer this for new migrations.
+         */
+        statements: (
+          sql: ReturnType<typeof getDb>,
+        ) => ReturnType<ReturnType<typeof getDb>>[];
+        run?: undefined;
+      }
+    | {
+        /** Legacy sequential execution. Use `statements` for new migrations. */
+        run: (sql: ReturnType<typeof getDb>) => Promise<void>;
+        statements?: undefined;
+      }
+  );
 
 export const MIGRATIONS: Migration[] = [
   {
