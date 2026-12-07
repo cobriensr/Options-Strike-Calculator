@@ -187,8 +187,15 @@ import {
 import { getFlowData, getDb } from '../_lib/db.js';
 import { getStrikeExposures } from '../_lib/db-strike-helpers.js';
 import { analyzeZeroGamma } from '../../src/utils/zero-gamma.js';
-import { getOiChangeData } from '../_lib/db-oi-change.js';
-import { fetchDarkPoolBlocks } from '../_lib/darkpool.js';
+import {
+  clusterDarkPoolTrades,
+  fetchDarkPoolBlocks,
+  formatDarkPoolForClaude,
+} from '../_lib/darkpool.js';
+import {
+  formatOiChangeForClaude,
+  getOiChangeData,
+} from '../_lib/db-oi-change.js';
 import { fetchMaxPain } from '../_lib/max-pain.js';
 import { fetchSPXCandles } from '../_lib/spx-candles.js';
 import { uwFetch, schwabFetch } from '../_lib/api-helpers.js';
@@ -198,6 +205,7 @@ import {
   formatMarketInternalsForClaude,
   formatPrevSessionForClaude,
   formatPriorDayFlowForClaude,
+  formatSimilarDaysForClaude,
 } from '../_lib/analyze-context-formatters.js';
 import { computeCrossAssetRegime } from '../_lib/cross-asset-regime.js';
 import { computeVolumeProfile } from '../_lib/volume-profile.js';
@@ -207,6 +215,9 @@ import { fetchDaySummary, fetchDayFeatures } from '../_lib/archive-sidecar.js';
 import { findSimilarDaysForSummary } from '../_lib/day-embeddings.js';
 import { findSimilarDaysByFeatures } from '../_lib/day-features.js';
 import { getRangeForecast } from '../_lib/analog-range-forecast.js';
+import { formatIvTermStructureForClaude } from '../iv-term-structure.js';
+import { formatOvernightForClaude } from '../_lib/overnight-gap.js';
+import logger from '../_lib/logger.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 
 const ORIGINAL_ENV = { ...process.env };
@@ -248,6 +259,42 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
     vi.mocked(uwFetch).mockRejectedValueOnce(new Error('UW 503'));
     expect(await fetchIvTermContext('2026-04-29', '0.15')).toBeNull();
     expect(Sentry.captureException).toHaveBeenCalled();
+  });
+
+  it('fetchIvTermContext reads the IV curve for the date it is given and returns the formatted block', async () => {
+    process.env.UW_API_KEY = 'k';
+    const rows = [{ days: 7, volatility: '0.14' }];
+    vi.mocked(uwFetch).mockResolvedValueOnce(rows as never);
+
+    expect(await fetchIvTermContext('2026-04-28', '0.15')).toBe('iv-term');
+
+    expect(uwFetch).toHaveBeenCalledWith(
+      'k',
+      '/stock/SPX/interpolated-iv?date=2026-04-28',
+    );
+    expect(formatIvTermStructureForClaude).toHaveBeenCalledWith(rows, '0.15');
+  });
+
+  it('fetchIvTermContext falls back to today (ET) when the caller gives no date', async () => {
+    process.env.UW_API_KEY = 'k';
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-04-29T15:00:00Z'));
+      vi.mocked(uwFetch).mockResolvedValueOnce([] as never);
+
+      // analysisDate is always set by buildAnalysisContext; the fallback
+      // guards a caller that ever stops sending it.
+      expect(await fetchIvTermContext(undefined as never, undefined)).toBe(
+        'iv-term',
+      );
+
+      expect(uwFetch).toHaveBeenCalledWith(
+        'k',
+        '/stock/SPX/interpolated-iv?date=2026-04-29',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('fetchVolRealizedContext returns null on DB error', async () => {
@@ -766,6 +813,65 @@ describe('analyze-context-fetchers — outcome discrimination', () => {
   });
 });
 
+// ── Missing spot inputs: the SPX/SPY ratio and the OI-change spot ─────
+
+describe('analyze-context-fetchers — missing spot inputs', () => {
+  const TRADES = [{ price: '6600' }];
+
+  it.each([
+    ['no spot at all', {}, undefined, 10],
+    ['no SPY', { spx: 6605 }, 6605, 10],
+    ['a SPY of 0, which must not divide', { spx: 6605, spy: 0 }, 6605, 10],
+    ['a negative SPY, which is no price', { spx: 6605, spy: -5 }, 6605, 10],
+    ['both spots', { spx: 6600, spy: 600 }, 6600, 11],
+  ])(
+    'fetchDarkPoolContext with %s clusters and formats at the expected ratio',
+    async (_label, context, spxArg, ratio) => {
+      process.env.UW_API_KEY = 'k';
+      vi.mocked(fetchDarkPoolBlocks).mockResolvedValueOnce({
+        kind: 'ok',
+        data: TRADES,
+      } as never);
+
+      const result = await fetchDarkPoolContext(context, '2026-04-29');
+
+      expect(clusterDarkPoolTrades).toHaveBeenCalledWith(TRADES, ratio);
+      expect(formatDarkPoolForClaude).toHaveBeenCalledWith(
+        TRADES,
+        spxArg,
+        ratio,
+      );
+      expect(result.darkPoolContext).toBe('dark-pool');
+    },
+  );
+
+  it.each([
+    ['no spot in the context', {}],
+    ['a null spot', { spx: null }],
+  ])(
+    'fetchOiChangeContext with %s formats with no spot',
+    async (_l, context) => {
+      const rows = [{ strike: 6600 }];
+      vi.mocked(getOiChangeData).mockResolvedValueOnce(rows as never);
+
+      expect(await fetchOiChangeContext(context, '2026-04-29')).toBe(
+        'oi-change',
+      );
+
+      expect(formatOiChangeForClaude).toHaveBeenCalledWith(rows, undefined);
+    },
+  );
+
+  it('fetchOiChangeContext hands the spot it has to the formatter', async () => {
+    const rows = [{ strike: 6600 }];
+    vi.mocked(getOiChangeData).mockResolvedValueOnce(rows as never);
+
+    await fetchOiChangeContext({ spx: 6605 }, '2026-04-29');
+
+    expect(formatOiChangeForClaude).toHaveBeenCalledWith(rows, 6605);
+  });
+});
+
 // ── fetchSimilarDaysContext / fetchRangeForecastContext text-path ─────
 
 describe('analyze-context-fetchers — analog backends', () => {
@@ -841,6 +947,68 @@ describe('analyze-context-fetchers — analog backends', () => {
     vi.mocked(getDb).mockReturnValue(sql as never);
     expect(await fetchSimilarDaysContext('2026-04-29')).toBe('similar');
     expect(fetchDayFeatures).toHaveBeenCalledOnce();
+    expect(formatSimilarDaysForClaude).toHaveBeenCalledWith('today summary', [
+      {
+        date: '2024-09-15',
+        symbol: 'SPX',
+        distance: 0.08,
+        summary: 'analog 1 summary',
+      },
+      {
+        date: '2024-10-22',
+        symbol: 'SPX',
+        distance: 0.11,
+        summary: 'analog 2 summary',
+      },
+    ]);
+  });
+
+  it('features-backend matches a stored summary whose date comes back as a Date (the DATE column shape)', async () => {
+    process.env.DAY_ANALOG_BACKEND = 'features';
+    vi.mocked(fetchDaySummary).mockResolvedValueOnce('today summary' as never);
+    vi.mocked(fetchDayFeatures).mockResolvedValueOnce([0.1] as never);
+    vi.mocked(findSimilarDaysByFeatures).mockResolvedValueOnce([
+      { date: '2024-09-15', symbol: 'SPX', distance: 0.08 },
+    ] as never);
+    const sql = vi
+      .fn()
+      .mockResolvedValueOnce([
+        { date: new Date('2024-09-15T00:00:00Z'), summary: 'from a Date' },
+      ]);
+    vi.mocked(getDb).mockReturnValue(sql as never);
+
+    expect(await fetchSimilarDaysContext('2026-04-29')).toBe('similar');
+
+    expect(formatSimilarDaysForClaude).toHaveBeenCalledWith('today summary', [
+      {
+        date: '2024-09-15',
+        symbol: 'SPX',
+        distance: 0.08,
+        summary: 'from a Date',
+      },
+    ]);
+  });
+
+  it('features-backend labels a neighbor with no stored summary by its date and symbol', async () => {
+    process.env.DAY_ANALOG_BACKEND = 'features';
+    vi.mocked(fetchDaySummary).mockResolvedValueOnce('today summary' as never);
+    vi.mocked(fetchDayFeatures).mockResolvedValueOnce([0.1] as never);
+    vi.mocked(findSimilarDaysByFeatures).mockResolvedValueOnce([
+      { date: '2024-09-15', symbol: 'SPX', distance: 0.08 },
+    ] as never);
+    const sql = vi.fn().mockResolvedValueOnce([]);
+    vi.mocked(getDb).mockReturnValue(sql as never);
+
+    expect(await fetchSimilarDaysContext('2026-04-29')).toBe('similar');
+
+    expect(formatSimilarDaysForClaude).toHaveBeenCalledWith('today summary', [
+      {
+        date: '2024-09-15',
+        symbol: 'SPX',
+        distance: 0.08,
+        summary: '2024-09-15 SPX',
+      },
+    ]);
   });
 });
 
@@ -1236,6 +1404,120 @@ describe('analyze-context-fetchers — 14DTE 50Δ chain picker', () => {
     // OI 1234 → "1.2K"; Vol 5678 → "5.7K"
     expect(result).toContain('OI 1.2K');
     expect(result).toContain('Vol 5.7K');
+  });
+
+  it('skips a strike whose contract list is empty and keeps the next one', async () => {
+    const { ncp, npp } = setupBullishFlow();
+    vi.mocked(schwabFetch).mockResolvedValueOnce({
+      ok: true,
+      data: {
+        underlying: { last: 6600 },
+        callExpDateMap: {
+          '2026-05-13:14': {
+            '7000.0': [],
+            '7010.0': [makeContract(7010, 0.5)],
+          },
+        },
+        putExpDateMap: {},
+      },
+    } as never);
+    const result = await fetchDirectionalChainContext(
+      'midday',
+      { isBacktest: false },
+      ncp,
+      npp,
+    );
+    expect(result).toContain('7010C');
+    expect(result).not.toContain('7000C');
+  });
+
+  it('reads bearish flow (NCP below NPP) as a Put chain from putExpDateMap', async () => {
+    vi.mocked(schwabFetch).mockResolvedValueOnce({
+      ok: true,
+      data: {
+        underlying: { last: 6600 },
+        callExpDateMap: {
+          '2026-05-13:14': { '6600.0': [makeContract(6600, 0.5)] },
+        },
+        putExpDateMap: {
+          '2026-05-13:14': { '6590.0': [makeContract(6590, -0.5)] },
+        },
+      },
+    } as never);
+    const result = await fetchDirectionalChainContext(
+      'midday',
+      { isBacktest: false },
+      10,
+      20,
+    );
+    expect(vi.mocked(schwabFetch).mock.calls[0]![0]).toContain(
+      'contractType=PUT',
+    );
+    expect(result).toContain('## 14 DTE SPX Put Chain');
+    expect(result).toContain('Flow direction: BEARISH');
+    expect(result).toContain('Showing puts only.');
+    expect(result).toContain('6590P');
+    expect(result).not.toContain('6600C');
+  });
+
+  // Owner decision 2026-12-06 (G01-S1): a Schwab expiry key with no readable
+  // ":<dte>" suffix used to read as 0 DTE, could win as the "14 DTE" chain and
+  // printed "## undefined DTE SPX Call Chain" into the analyze prompt. Such a
+  // key is skipped with a warning.
+  describe.each([
+    ['has no :dte suffix', '2026-12-18'],
+    ['has an empty :dte suffix', '2026-12-18:'],
+    ['has a non-numeric :dte suffix', '2026-12-18:soon'],
+  ])('an expiry key that %s', (_label, badKey) => {
+    it('is skipped, so it alone gives no chain', async () => {
+      const { ncp, npp } = setupBullishFlow();
+      vi.mocked(schwabFetch).mockResolvedValueOnce({
+        ok: true,
+        data: {
+          underlying: { last: 6600 },
+          callExpDateMap: {
+            [badKey]: { '7010.0': [makeContract(7010, 0.5)] },
+          },
+          putExpDateMap: {},
+        },
+      } as never);
+      const result = await fetchDirectionalChainContext(
+        'midday',
+        { isBacktest: false },
+        ncp,
+        npp,
+      );
+      expect(result).toBeNull();
+      expect(logger.warn).toHaveBeenCalledWith(
+        { key: badKey },
+        'Schwab chain expiry key has no readable DTE: skipped',
+      );
+    });
+
+    it('does not beat a readable key, and never prints "undefined"', async () => {
+      const { ncp, npp } = setupBullishFlow();
+      vi.mocked(schwabFetch).mockResolvedValueOnce({
+        ok: true,
+        data: {
+          underlying: { last: 6600 },
+          callExpDateMap: {
+            [badKey]: { '7010.0': [makeContract(7010, 0.5)] },
+            '2026-05-01:30': { '6600.0': [makeContract(6600, 0.5)] },
+          },
+          putExpDateMap: {},
+        },
+      } as never);
+      const result = await fetchDirectionalChainContext(
+        'midday',
+        { isBacktest: false },
+        ncp,
+        npp,
+      );
+      expect(result).toContain('## 30 DTE SPX Call Chain (2026-05-01 expiry');
+      expect(result).toContain('6600C');
+      expect(result).not.toContain('7010C');
+      expect(result).not.toContain('undefined');
+    });
   });
 });
 
@@ -1763,6 +2045,86 @@ describe('analyze-context-fetchers — the stored cone', () => {
       expect(result.straddleConeUpper).toBeUndefined();
       expect(result.straddleConeLower).toBeUndefined();
     });
+  });
+
+  describe('fetchPreMarketContext, the overnight gap block', () => {
+    const PM_ROW = { esOvernightHigh: 5710 };
+
+    /** No stored cone, then the day's pre_market_data row. */
+    function pmSql() {
+      const sql = vi
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ pre_market_data: PM_ROW }]);
+      vi.mocked(getDb).mockReturnValue(sql as never);
+      return sql;
+    }
+
+    it('builds the gap block from the pre-market row, the cash open and the cone the client sent', async () => {
+      pmSql();
+
+      const result = await fetchPreMarketContext(
+        '2026-11-27',
+        { spx: 6605, prevClose: 6590 },
+        6610,
+        6600,
+        undefined,
+      );
+
+      expect(formatOvernightForClaude).toHaveBeenCalledOnce();
+      expect(formatOvernightForClaude).toHaveBeenCalledWith({
+        preMarket: PM_ROW,
+        cashOpen: 6605,
+        prevClose: 6590,
+        coneUpper: 6610,
+        coneLower: 6600,
+      });
+      expect(result.overnightGapContext).toBe('overnight');
+      expect(result.preMarketRow).toEqual(PM_ROW);
+    });
+
+    it('hands the formatter null bounds when no cone is sent or stored', async () => {
+      pmSql();
+
+      const result = await fetchPreMarketContext(
+        '2026-11-27',
+        { spx: 6605, prevClose: 6590 },
+        undefined,
+        undefined,
+        undefined,
+      );
+
+      expect(formatOvernightForClaude).toHaveBeenCalledWith({
+        preMarket: PM_ROW,
+        cashOpen: 6605,
+        prevClose: 6590,
+        coneUpper: null,
+        coneLower: null,
+      });
+      expect(result.overnightGapContext).toBe('overnight');
+    });
+
+    it.each([
+      ['no cash open', { prevClose: 6590 }],
+      ['no previous close', { spx: 6605 }],
+    ])(
+      'builds no gap block with %s, but still returns the pre-market row',
+      async (_label, context) => {
+        pmSql();
+
+        const result = await fetchPreMarketContext(
+          '2026-11-27',
+          context,
+          undefined,
+          undefined,
+          undefined,
+        );
+
+        expect(formatOvernightForClaude).not.toHaveBeenCalled();
+        expect(result.overnightGapContext).toBeNull();
+        expect(result.preMarketRow).toEqual(PM_ROW);
+      },
+    );
   });
 });
 

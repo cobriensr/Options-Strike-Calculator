@@ -908,7 +908,17 @@ export async function fetchDirectionalChainContext(
     let bestExpKey: string | null = null;
     let bestDteDiff = Infinity;
     for (const key of Object.keys(expMap)) {
-      const dte = Number.parseInt(key.split(':')[1] ?? '0', 10);
+      // A key reads "YYYY-MM-DD:<dte>". One with no readable DTE is skipped:
+      // read as 0 DTE it could win as the "14 DTE" chain, and the heading
+      // below is built from that same suffix (owner decision 2026-12-06).
+      const dte = Number.parseInt(key.split(':')[1] ?? '', 10);
+      if (Number.isNaN(dte)) {
+        logger.warn(
+          { key },
+          'Schwab chain expiry key has no readable DTE: skipped',
+        );
+        continue;
+      }
       const diff = Math.abs(dte - 14);
       if (diff < bestDteDiff) {
         bestDteDiff = diff;
@@ -1067,16 +1077,14 @@ export async function fetchSimilarDaysContext(
       const { getDb, withDbRetry } = await import('./db.js');
       const sql = getDb();
       const dates = neighbors.map((n) => n.date);
-      const rows = dates.length
-        ? await withDbRetry(
-            () => sql`
-              SELECT date, summary FROM day_embeddings
-              WHERE date = ANY(${dates})
-            `,
-            2,
-            10_000,
-          )
-        : [];
+      const rows = await withDbRetry(
+        () => sql`
+          SELECT date, summary FROM day_embeddings
+          WHERE date = ANY(${dates})
+        `,
+        2,
+        10_000,
+      );
       const byDate = new Map(
         rows.map((r) => [
           r.date instanceof Date
