@@ -277,12 +277,17 @@ describe('parseRetryAfterMs', () => {
     expect(parseRetryAfterMs(value)).toBe(ms);
   });
 
-  it.each([[null], [undefined], [''], ['soon'], ['-1']])(
-    '%j is no usable Retry-After',
-    (value) => {
-      expect(parseRetryAfterMs(value)).toBeNull();
-    },
-  );
+  it.each([
+    [null],
+    [undefined],
+    [''],
+    ['soon'],
+    ['-1'],
+    // Shaped like an HTTP date but not one Date.parse accepts (hour 25).
+    ['Mon, 05 Jan 2026 25:00:00 GMT'],
+  ])('%j is no usable Retry-After', (value) => {
+    expect(parseRetryAfterMs(value)).toBeNull();
+  });
 });
 
 describe('gexbotRetryAfterTags', () => {

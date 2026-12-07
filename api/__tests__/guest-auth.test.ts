@@ -71,6 +71,38 @@ describe('isValidGuestKey', () => {
     expect(isValidGuestKey('anything-goes-here-12345')).toBe(false);
   });
 
+  // `guestKeysWarned` is a once-per-instance latch that nothing resets, so
+  // each of these loads a fresh copy of the module (and of the logger it
+  // writes to, from the same registry) and no earlier test can have set it.
+  it('warns once, not per request, that guest auth is disabled when no keys are set on Vercel', async () => {
+    process.env.VERCEL = '1';
+    vi.resetModules();
+    const { isValidGuestKey: freshIsValid } =
+      await import('../_lib/guest-auth.js');
+    const { default: freshLogger } = await import('../_lib/logger.js');
+    const warn = vi.spyOn(freshLogger, 'warn').mockImplementation(() => {});
+
+    expect(freshIsValid('anything-goes-here-12345')).toBe(false);
+    expect(freshIsValid('anything-goes-here-12345')).toBe(false);
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      'GUEST_ACCESS_KEYS is not set — guest auth disabled',
+    );
+  });
+
+  it('logs no warning for unset keys outside Vercel', async () => {
+    vi.resetModules();
+    const { isValidGuestKey: freshIsValid } =
+      await import('../_lib/guest-auth.js');
+    const { default: freshLogger } = await import('../_lib/logger.js');
+    const warn = vi.spyOn(freshLogger, 'warn').mockImplementation(() => {});
+
+    expect(freshIsValid('anything-goes-here-12345')).toBe(false);
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it('accepts an exact match against any configured key', () => {
     process.env.GUEST_ACCESS_KEYS = 'alpha-key-1234,bravo-key-5678';
     expect(isValidGuestKey('alpha-key-1234')).toBe(true);

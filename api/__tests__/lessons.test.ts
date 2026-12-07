@@ -24,6 +24,7 @@ import {
   updateReport,
   getHistoricalWinRate,
   formatWinRateForClaude,
+  MAX_LESSON_CHARS_EACH,
 } from '../_lib/lessons.js';
 import type { Lesson, WinRateResult } from '../_lib/lessons.js';
 
@@ -166,6 +167,44 @@ describe('lessons.ts', () => {
         'When charm exceeds +10M on a positive gamma wall, trust it.',
       );
       expect(result).toContain('Tags: charm, gex, management');
+    });
+
+    it('truncates a lesson over the per-lesson cap with an ellipsis, and emits one at the cap whole', () => {
+      const lesson = (id: number, text: string): Lesson => ({
+        id,
+        text,
+        sourceDate: '2026-03-20',
+        marketConditions: null,
+        tags: [],
+        category: null,
+      });
+
+      const result = formatLessonsBlock([
+        lesson(1, 'a'.repeat(MAX_LESSON_CHARS_EACH + 1)),
+        lesson(2, 'b'.repeat(MAX_LESSON_CHARS_EACH)),
+      ]);
+
+      expect(result).toContain(`${'a'.repeat(MAX_LESSON_CHARS_EACH - 1)}…`);
+      expect(result).not.toContain('a'.repeat(MAX_LESSON_CHARS_EACH));
+      expect(result).toContain('b'.repeat(MAX_LESSON_CHARS_EACH));
+      expect(result).not.toContain(`${'b'.repeat(MAX_LESSON_CHARS_EACH - 1)}…`);
+    });
+
+    it('leaves no empty first part in the context when a lesson has market conditions but a blank date', () => {
+      const result = formatLessonsBlock([
+        {
+          id: 1,
+          text: 'Blank date.',
+          sourceDate: '',
+          marketConditions: { vix: 18 },
+          tags: [],
+          category: null,
+        },
+      ]);
+
+      expect(result).toContain('[1] (VIX:18)');
+      expect(result).not.toContain('( | VIX:18)');
+      expect(result).not.toContain('undefined');
     });
 
     it('formats multiple lessons with numbered prefixes', () => {

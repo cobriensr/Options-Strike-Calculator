@@ -76,6 +76,20 @@ describe('parseTrailingJsonBlock', () => {
     expect(parseTrailingJsonBlock(text)).toBeNull();
   });
 
+  it.each([
+    // A space after the fence (so the language-tag guard passes) and no
+    // newline anywhere.
+    ['no newline anywhere', '```json {"spot": 1}```'],
+    // The only newline sits after the close fence, so no body start lies
+    // between the fences.
+    [
+      'a newline only after the close fence',
+      '```json {"spot": 1}```\ntrailing',
+    ],
+  ])('returns null with %s between the fences', (_label, text) => {
+    expect(parseTrailingJsonBlock(text)).toBeNull();
+  });
+
   it('returns body="" when the fences enclose only whitespace', () => {
     const text = '```json\n   \n```';
     const result = parseTrailingJsonBlock(text);

@@ -32,11 +32,28 @@ vi.mock('../_lib/logger.js', () => ({
   },
 }));
 
+// Wrap `computeGexTarget` at the module boundary: every existing test keeps
+// the real implementation (the wrapper's default), and a test that needs the
+// scorer to throw or to return empty leaderboards queues one override.
+vi.mock('../../src/utils/gex-target/index.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import('../../src/utils/gex-target/index.js')
+    >();
+  return { ...actual, computeGexTarget: vi.fn(actual.computeGexTarget) };
+});
+
 import {
+  groupRowsByMode,
   loadSnapshotHistory,
+  loadStrikeScoreHistory,
+  toDateString,
+  toIso,
   writeFeatureRows,
 } from '../_lib/gex-target-features.js';
+import type { GexTargetFeatureRow } from '../_lib/gex-target-features.js';
 import logger from '../_lib/logger.js';
+import { computeGexTarget } from '../../src/utils/gex-target/index.js';
 import type { GexSnapshot } from '../../src/utils/gex-target/index.js';
 
 // ── Fixtures ────────────────────────────────────────────────────────────
@@ -250,6 +267,21 @@ describe('loadSnapshotHistory', () => {
     expect(strike.callCharmOi).toBe(0);
     expect(strike.putCharmOi).toBe(0);
     expect(strike.callDeltaOi).toBe(0);
+  });
+
+  it('reads a Date timestamp (Neon returns TIMESTAMPTZ as a Date) as its ISO string', async () => {
+    mockQuery.mockResolvedValueOnce([
+      makeRawRow({ timestamp: new Date('2026-03-24T14:30:00.000Z') }),
+    ]);
+
+    const result = await loadSnapshotHistory(
+      '2026-03-24',
+      '2026-03-24T14:30:00.000Z',
+      1,
+    );
+
+    expect(result).toHaveLength(1);
+    expect(result[0]!.timestamp).toBe('2026-03-24T14:30:00.000Z');
   });
 
   it('returns empty and logs on DB query error', async () => {
@@ -532,5 +564,430 @@ describe('writeFeatureRows', () => {
     // No negative wall on any strike — both neg slots must be null
     expect(p[29]).toBeNull();
     expect(p[30]).toBeNull();
+  });
+});
+
+// ── writeFeatureRows: scorer and RETURNING edge cases ───────────────────
+
+describe('writeFeatureRows scorer and RETURNING edge cases', () => {
+  const ZERO_RESULT = {
+    written: 0,
+    skipped: 0,
+    modes: {
+      oi: { written: 0, skipped: 0 },
+      vol: { written: 0, skipped: 0 },
+      dir: { written: 0, skipped: 0 },
+    },
+  };
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockQuery.mockImplementation(
+      async (_text: string, params: unknown[] = []) => {
+        const cols = 31;
+        const rowCount = Math.floor(params.length / cols);
+        return Array.from({ length: rowCount }, (_v, i) => ({
+          id: i + 1,
+          mode: params[i * cols + 2] as string,
+        }));
+      },
+    );
+  });
+
+  it('swallows a scorer that throws: zero result, a warning naming it, no insert', async () => {
+    vi.mocked(computeGexTarget).mockImplementationOnce(() => {
+      throw new Error('bad shape');
+    });
+    const snapshots = buildSnapshotHistory(2);
+
+    const result = await writeFeatureRows(
+      snapshots,
+      '2026-03-24',
+      snapshots[1]!.timestamp,
+    );
+
+    expect(result).toEqual(ZERO_RESULT);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      { err: expect.objectContaining({ message: 'bad shape' }) },
+      'writeFeatureRows: computeGexTarget threw',
+    );
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it('skips a mode whose leaderboard is empty and writes the other two', async () => {
+    const actual = await vi.importActual<
+      typeof import('../../src/utils/gex-target/index.js')
+    >('../../src/utils/gex-target/index.js');
+    const snapshots = buildSnapshotHistory(5);
+    vi.mocked(computeGexTarget).mockImplementationOnce((history) => ({
+      ...actual.computeGexTarget(history),
+      oi: { target: null, leaderboard: [] },
+    }));
+
+    const result = await writeFeatureRows(
+      snapshots,
+      '2026-03-24',
+      snapshots.at(-1)!.timestamp,
+    );
+
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+    const params = mockQuery.mock.calls[0]![1] as unknown[];
+    const rowModes = Array.from(
+      { length: params.length / 31 },
+      (_v, i) => params[i * 31 + 2],
+    );
+    expect(rowModes).toHaveLength(18);
+    expect(rowModes).not.toContain('oi');
+    expect(result.modes.oi).toEqual({ written: 0, skipped: 0 });
+    expect(result.modes.vol).toEqual({ written: 9, skipped: 0 });
+    expect(result.modes.dir).toEqual({ written: 9, skipped: 0 });
+    expect(result.written).toBe(18);
+  });
+
+  it('returns the zero result without a query when every mode has an empty leaderboard', async () => {
+    const empty = { target: null, leaderboard: [] };
+    vi.mocked(computeGexTarget).mockImplementationOnce(() => ({
+      oi: empty,
+      vol: empty,
+      dir: empty,
+    }));
+    const snapshots = buildSnapshotHistory(5);
+
+    const result = await writeFeatureRows(
+      snapshots,
+      '2026-03-24',
+      snapshots.at(-1)!.timestamp,
+    );
+
+    expect(result).toEqual(ZERO_RESULT);
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it('counts a RETURNING row with an unknown mode in the total only (known defensive result)', async () => {
+    mockQuery.mockImplementationOnce(async () => [
+      { id: 1, mode: 'oi' },
+      { id: 2, mode: 'zzz' },
+    ]);
+    const snapshots = buildSnapshotHistory(5);
+
+    const result = await writeFeatureRows(
+      snapshots,
+      '2026-03-24',
+      snapshots.at(-1)!.timestamp,
+    );
+
+    expect(result.written).toBe(2);
+    expect(result.skipped).toBe(25);
+    expect(result.modes.oi.written).toBe(1);
+    expect(result.modes.vol.written).toBe(0);
+    expect(result.modes.dir.written).toBe(0);
+  });
+});
+
+// ── coercion helpers ────────────────────────────────────────────────────
+
+describe('coercion helpers', () => {
+  it.each([[null], [undefined]])('toIso(%s) is null', (value) => {
+    expect(toIso(value)).toBeNull();
+  });
+
+  it('toIso hands back a string it cannot parse, unchanged', () => {
+    expect(toIso('not a date')).toBe('not a date');
+  });
+
+  it.each([[null], [undefined]])('toDateString(%s) is null', (value) => {
+    expect(toDateString(value)).toBeNull();
+  });
+
+  it('toDateString parses a non-ISO date string to its UTC day', () => {
+    expect(toDateString('June 5, 2026 12:00:00 UTC')).toBe('2026-06-05');
+  });
+
+  it('toDateString is null for a string that is neither ISO nor parseable', () => {
+    expect(toDateString('not a date')).toBeNull();
+  });
+});
+
+// ── loadStrikeScoreHistory: bulk merge ──────────────────────────────────
+
+describe('loadStrikeScoreHistory bulk merge', () => {
+  const TS = '2026-04-08T19:00:00.000Z';
+
+  /** A bulk feature row as the first SELECT returns it. */
+  function makeBulkFeatureRow(overrides: Record<string, unknown> = {}) {
+    return {
+      date: '2026-04-08',
+      timestamp: TS,
+      mode: 'oi',
+      math_version: 'v1',
+      strike: '5800',
+      gex_dollars: '1200000000',
+      net_gex: null,
+      call_gex: null,
+      put_gex: null,
+      call_delta: null,
+      put_delta: null,
+      delta_gex_1m: null,
+      delta_gex_5m: null,
+      delta_gex_20m: null,
+      delta_gex_60m: null,
+      prev_gex_dollars_1m: null,
+      prev_gex_dollars_5m: null,
+      prev_gex_dollars_10m: null,
+      prev_gex_dollars_15m: null,
+      prev_gex_dollars_20m: null,
+      prev_gex_dollars_60m: null,
+      delta_pct_1m: null,
+      delta_pct_5m: null,
+      delta_pct_20m: null,
+      delta_pct_60m: null,
+      call_ratio: '0.6',
+      charm_net: '5000000',
+      delta_net: '2000000000',
+      vanna_net: '1500000',
+      dist_from_spot: '10',
+      spot_price: '5790',
+      minutes_after_noon_ct: '60',
+      ...overrides,
+    };
+  }
+
+  /** A raw gex_strike_0dte row as the second SELECT returns it. */
+  function makeRawGexRow(overrides: Record<string, unknown> = {}) {
+    return {
+      timestamp: TS,
+      strike: '5800',
+      call_gamma_vol: '111',
+      put_gamma_vol: '222',
+      call_gamma_ask: '10',
+      call_gamma_bid: '20',
+      put_gamma_ask: '30',
+      put_gamma_bid: '40',
+      ...overrides,
+    };
+  }
+
+  async function load(
+    featureRows: unknown[],
+    rawRows: unknown[],
+  ): Promise<GexTargetFeatureRow[]> {
+    mockSql.mockReset();
+    mockSql.mockResolvedValueOnce(featureRows).mockResolvedValueOnce(rawRows);
+    return loadStrikeScoreHistory({
+      sql: mockSql as never,
+      date: '2026-04-08',
+    });
+  }
+
+  function at(rows: GexTargetFeatureRow[], strike: string) {
+    const row = rows.find((r) => r.strike === strike);
+    if (row == null) throw new Error(`no row for strike ${strike}`);
+    return row;
+  }
+
+  it('scales an oi row by spot x 0.01 for the net, call and put sides', async () => {
+    const rows = await load(
+      [
+        makeBulkFeatureRow({
+          net_gex: '1000',
+          call_gex: '600',
+          put_gex: '400',
+          spot_price: '5790',
+        }),
+      ],
+      [],
+    );
+
+    const row = at(rows, '5800');
+    expect(Number(row.gex_dollars)).toBeCloseTo(57_900, 6);
+    expect(Number(row.call_gex_dollars)).toBeCloseTo(34_740, 6);
+    expect(Number(row.put_gex_dollars)).toBeCloseTo(23_160, 6);
+  });
+
+  it('keeps the stored gex_dollars and zero sides for an oi row whose spot is not a number', async () => {
+    const rows = await load(
+      [
+        makeBulkFeatureRow({
+          net_gex: '1000',
+          call_gex: '600',
+          put_gex: '400',
+          spot_price: 'abc',
+        }),
+      ],
+      [],
+    );
+
+    const row = at(rows, '5800');
+    expect(row.gex_dollars).toBe('1200000000');
+    expect(row.call_gex_dollars).toBe(0);
+    expect(row.put_gex_dollars).toBe(0);
+  });
+
+  it('sums a vol row from the raw call and put gamma', async () => {
+    const rows = await load(
+      [makeBulkFeatureRow({ mode: 'vol' })],
+      [makeRawGexRow()],
+    );
+
+    const row = at(rows, '5800');
+    expect(row.gex_dollars).toBe(333);
+    expect(row.call_gex_dollars).toBe(111);
+    expect(row.put_gex_dollars).toBe(222);
+  });
+
+  it('falls back to the stored gex_dollars when a vol row has no put gamma', async () => {
+    const rows = await load(
+      [makeBulkFeatureRow({ mode: 'vol' })],
+      [makeRawGexRow({ put_gamma_vol: null })],
+    );
+
+    const row = at(rows, '5800');
+    expect(row.gex_dollars).toBe('1200000000');
+    expect(row.call_gex_dollars).toBe(111);
+    expect(row.put_gex_dollars).toBe(0);
+  });
+
+  it('reads a missing call side as 0 on one vol row and a missing put side as 0 on another', async () => {
+    const rows = await load(
+      [
+        makeBulkFeatureRow({ mode: 'vol', strike: '5805' }),
+        makeBulkFeatureRow({ mode: 'vol', strike: '5810' }),
+      ],
+      [
+        makeRawGexRow({ strike: '5805', call_gamma_vol: null }),
+        makeRawGexRow({ strike: '5810', put_gamma_vol: null }),
+      ],
+    );
+
+    expect(at(rows, '5805').call_gex_dollars).toBe(0);
+    expect(at(rows, '5805').put_gex_dollars).toBe(222);
+    expect(at(rows, '5810').call_gex_dollars).toBe(111);
+    expect(at(rows, '5810').put_gex_dollars).toBe(0);
+  });
+
+  it('sums a dir row from the four raw sides, ask plus bid on each', async () => {
+    const rows = await load(
+      [makeBulkFeatureRow({ mode: 'dir' })],
+      [makeRawGexRow()],
+    );
+
+    const row = at(rows, '5800');
+    expect(row.gex_dollars).toBe(100);
+    expect(row.call_gex_dollars).toBe(30);
+    expect(row.put_gex_dollars).toBe(70);
+  });
+
+  it('falls back to the stored gex_dollars when a dir row misses one of its four sides', async () => {
+    const rows = await load(
+      [makeBulkFeatureRow({ mode: 'dir' })],
+      [makeRawGexRow({ put_gamma_bid: null })],
+    );
+
+    const row = at(rows, '5800');
+    expect(row.gex_dollars).toBe('1200000000');
+    expect(row.call_gex_dollars).toBe(30);
+    expect(row.put_gex_dollars).toBe(0);
+  });
+
+  it('zeroes the call side of a dir row missing a call bid and the put side of one missing a put ask', async () => {
+    const rows = await load(
+      [
+        makeBulkFeatureRow({ mode: 'dir', strike: '5805' }),
+        makeBulkFeatureRow({ mode: 'dir', strike: '5810' }),
+      ],
+      [
+        makeRawGexRow({ strike: '5805', call_gamma_bid: null }),
+        makeRawGexRow({ strike: '5810', put_gamma_ask: null }),
+      ],
+    );
+
+    expect(at(rows, '5805').call_gex_dollars).toBe(0);
+    expect(at(rows, '5805').put_gex_dollars).toBe(70);
+    expect(at(rows, '5810').call_gex_dollars).toBe(30);
+    expect(at(rows, '5810').put_gex_dollars).toBe(0);
+  });
+
+  it('leaves a row with an unknown mode on its own values, zero sides, and does not throw', async () => {
+    const rows = await load(
+      [makeBulkFeatureRow({ mode: 'zzz' })],
+      [makeRawGexRow()],
+    );
+
+    const row = at(rows, '5800');
+    expect(row.gex_dollars).toBe('1200000000');
+    expect(row.call_gex_dollars).toBe(0);
+    expect(row.put_gex_dollars).toBe(0);
+  });
+
+  it('still joins a row on its text key when the strike is not a number', async () => {
+    const rows = await load(
+      [makeBulkFeatureRow({ mode: 'vol', strike: 'abc' })],
+      [makeRawGexRow({ strike: 'abc' })],
+    );
+
+    const row = at(rows, 'abc');
+    expect(row.gex_dollars).toBe(333);
+    expect(row.call_gex_dollars).toBe(111);
+  });
+
+  it('does not join a row whose timestamp is missing, and keeps its own values', async () => {
+    // The driver should never hand back a null TIMESTAMPTZ (the column is
+    // NOT NULL), so this is the defensive path for a payload that did.
+    const rows = await load(
+      [makeBulkFeatureRow({ mode: 'vol', timestamp: null })],
+      [makeRawGexRow({ timestamp: null })],
+    );
+
+    const row = at(rows, '5800');
+    expect(row.gex_dollars).toBe('1200000000');
+    expect(row.call_gex_dollars).toBe(0);
+    expect(row.put_gex_dollars).toBe(0);
+  });
+});
+
+// ── groupRowsByMode ─────────────────────────────────────────────────────
+
+describe('groupRowsByMode', () => {
+  const row: GexTargetFeatureRow = {
+    date: '2026-04-08',
+    timestamp: '2026-04-08T19:00:00.000Z',
+    mode: 'oi',
+    math_version: 'v1',
+    strike: '5800',
+    gex_dollars: '1200000000',
+    call_gex_dollars: '700000000',
+    put_gex_dollars: '500000000',
+    call_delta: null,
+    put_delta: null,
+    delta_gex_1m: null,
+    delta_gex_5m: null,
+    delta_gex_20m: null,
+    delta_gex_60m: null,
+    prev_gex_dollars_1m: null,
+    prev_gex_dollars_5m: null,
+    prev_gex_dollars_10m: null,
+    prev_gex_dollars_15m: null,
+    prev_gex_dollars_20m: null,
+    prev_gex_dollars_60m: null,
+    delta_pct_1m: null,
+    delta_pct_5m: null,
+    delta_pct_20m: null,
+    delta_pct_60m: null,
+    call_ratio: '0.6',
+    charm_net: '5000000',
+    delta_net: '2000000000',
+    vanna_net: '1500000',
+    dist_from_spot: '10',
+    spot_price: '5790',
+    minutes_after_noon_ct: '60',
+  };
+
+  it('drops a row whose mode is not oi, vol or dir', () => {
+    const grouped = groupRowsByMode([row, { ...row, mode: 'zzz' }]);
+
+    expect(grouped.oi?.leaderboard).toHaveLength(1);
+    expect(grouped.vol).toBeNull();
+    expect(grouped.dir).toBeNull();
   });
 });
