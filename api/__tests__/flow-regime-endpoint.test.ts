@@ -115,6 +115,31 @@ describe('flow-regime endpoint', () => {
     expect(mockSetCache).toHaveBeenCalledWith(res, 15, 15);
   });
 
+  it('reads a legacy row with no regime, color or trade count as normal, gray and 0, and still coerces the numbers', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        ...snapRow(2, 'bearish', 'red'),
+        regime: null,
+        color: null,
+        n_trades: null,
+      },
+    ]);
+
+    const req = mockRequest({ method: 'GET', query: { date: DATE } });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(200);
+    expect((res._json as { latest: unknown }).latest).toMatchObject({
+      slot: 2,
+      regime: 'normal',
+      color: 'gray',
+      nTrades: 0,
+      ndTilt: -0.1234,
+      idxputPercentile: 92.1,
+    });
+  });
+
   it('returns a null latest when no rows are captured', async () => {
     mockSql.mockResolvedValueOnce([]);
 

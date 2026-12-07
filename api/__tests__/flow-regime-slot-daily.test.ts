@@ -130,6 +130,7 @@ describe('isWithinTradeRetention', () => {
     ['2026-06-06', '2026-06-09', false],
     ['2026-06-05', '2026-06-08', false], // Monday's lookback (Friday): pruned
     ['2026-06-05', '2026-06-06', true], // Saturday still holds Friday
+    ['2026-06-05', 'not-a-date', false], // an unreadable clock fails closed
   ])('date %s on %s → %s', (date, today, expected) => {
     expect(isWithinTradeRetention(date, today)).toBe(expected);
   });

@@ -16,6 +16,12 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('../_lib/logger.js', () => ({
+  default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import logger from '../_lib/logger.js';
 import {
   loadFlowRegimeBaseline,
   __resetFlowRegimeBaselineCache,
@@ -29,7 +35,10 @@ const N_PCTL = FLOW_REGIME_BASELINE.percentiles.length; // 9
 
 // The loader caches its result per ET date at module scope; reset before each
 // test so each fake SQL result is recomputed rather than served from cache.
-beforeEach(() => __resetFlowRegimeBaselineCache());
+beforeEach(() => {
+  __resetFlowRegimeBaselineCache();
+  vi.mocked(logger.info).mockClear();
+});
 
 /** A full, finite, ascending breakpoint array distinct from any JSON slot. */
 function liveBreaks(base: number): number[] {
@@ -224,5 +233,162 @@ describe('loadFlowRegimeBaseline', () => {
     await loadFlowRegimeBaseline(sql);
     // Same ET date → second call served from cache, only ONE query issued.
     expect(sql).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs which days backed each live slot, with the dates as YYYY-MM-DD whether the driver gave text or a Date', async () => {
+    const sql = fakeSql([
+      {
+        slot: 0,
+        n_days_nd: MIN_DAYS,
+        n_days_idx: MIN_DAYS,
+        min_date: '2026-01-05',
+        max_date: '2026-03-02',
+        nd_breakpoints: liveBreaks(-0.2),
+        idx_breakpoints: liveBreaks(0.01),
+      },
+      {
+        slot: 1,
+        n_days_nd: MIN_DAYS + 4,
+        n_days_idx: MIN_DAYS + 2,
+        min_date: new Date('2026-01-06T00:00:00Z'),
+        max_date: new Date('2026-03-03T00:00:00Z'),
+        nd_breakpoints: liveBreaks(-0.3),
+        idx_breakpoints: liveBreaks(0.02),
+      },
+    ]);
+
+    await loadFlowRegimeBaseline(sql);
+
+    expect(logger.info).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(logger.info).mock.calls[0]![0]).toMatchObject({
+      liveSlotCount: 2,
+      liveSlots: [
+        {
+          slot: 0,
+          nDays: MIN_DAYS,
+          minDate: '2026-01-05',
+          maxDate: '2026-03-02',
+        },
+        // The shallower of the two live depths.
+        {
+          slot: 1,
+          nDays: MIN_DAYS + 2,
+          minDate: '2026-01-06',
+          maxDate: '2026-03-03',
+        },
+      ],
+    });
+  });
+
+  describe('a slot whose breakpoints are unusable stays on the committed seed for both metrics', () => {
+    const validNd = liveBreaks(-0.2);
+    const validIdx = liveBreaks(0.01);
+    const row = (over: Record<string, unknown>) => ({
+      slot: 3,
+      n_days_nd: MIN_DAYS + 1,
+      n_days_idx: MIN_DAYS + 1,
+      nd_breakpoints: validNd,
+      idx_breakpoints: validIdx,
+      ...over,
+    });
+
+    it.each([
+      ['no nd breakpoints', { nd_breakpoints: null }],
+      ['no idx breakpoints', { idx_breakpoints: null }],
+      [
+        'a NULL element in the nd array',
+        { nd_breakpoints: [...validNd.slice(0, 4), null, ...validNd.slice(5)] },
+      ],
+      [
+        'a non-numeric element in the idx array',
+        {
+          idx_breakpoints: [
+            ...validIdx.slice(0, 4),
+            'abc',
+            ...validIdx.slice(5),
+          ],
+        },
+      ],
+    ])('with %s', async (_name, over) => {
+      const seed = FLOW_REGIME_BASELINE.slots.find((s) => s.slot === 3)!;
+
+      const { baseline, liveSlots } = await loadFlowRegimeBaseline(
+        fakeSql([row(over)]),
+      );
+
+      expect(liveSlots.has(3)).toBe(false);
+      const slot3 = baseline.slots.find((s) => s.slot === 3)!;
+      expect(slot3.nd_tilt_breakpoints).toEqual(seed.nd_tilt_breakpoints);
+      expect(slot3.idx0dte_put_share_breakpoints).toEqual(
+        seed.idx0dte_put_share_breakpoints,
+      );
+      expect(logger.info).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a NULL nd day count', { n_days_nd: null }],
+      ['a non-numeric idx day count', { n_days_idx: 'abc' }],
+    ])('with %s counts that metric as zero days', async (_name, over) => {
+      const seed = FLOW_REGIME_BASELINE.slots.find((s) => s.slot === 3)!;
+
+      const { baseline, liveSlots } = await loadFlowRegimeBaseline(
+        fakeSql([row(over)]),
+      );
+
+      expect(liveSlots.has(3)).toBe(false);
+      expect(
+        baseline.slots.find((s) => s.slot === 3)!.nd_tilt_breakpoints,
+      ).toEqual(seed.nd_tilt_breakpoints);
+    });
+  });
+
+  describe('when the query rejects', () => {
+    const good = () =>
+      fakeSql([
+        {
+          slot: 0,
+          n_days_nd: MIN_DAYS,
+          n_days_idx: MIN_DAYS,
+          nd_breakpoints: liveBreaks(-0.2),
+          idx_breakpoints: liveBreaks(0.01),
+        },
+      ]);
+
+    it('does not serve the rejection from the cache: the next call queries again', async () => {
+      const bad = vi.fn(() =>
+        Promise.reject(new Error('db down')),
+      ) as unknown as Parameters<typeof loadFlowRegimeBaseline>[0];
+      const ok = good();
+
+      await expect(loadFlowRegimeBaseline(bad)).rejects.toThrow('db down');
+      const { liveSlots } = await loadFlowRegimeBaseline(ok);
+
+      expect(ok).toHaveBeenCalledTimes(1);
+      expect(liveSlots.has(0)).toBe(true);
+    });
+
+    it('leaves a newer cache entry alone when an older query rejects late', async () => {
+      let rejectLate: (err: Error) => void = () => {};
+      const late = vi.fn(
+        () =>
+          new Promise<unknown[]>((_resolve, reject) => {
+            rejectLate = reject;
+          }),
+      ) as unknown as Parameters<typeof loadFlowRegimeBaseline>[0];
+      const ok = good();
+
+      const first = loadFlowRegimeBaseline(late);
+      const firstSettled = expect(first).rejects.toThrow('db down');
+      // The cache now belongs to a newer load.
+      __resetFlowRegimeBaselineCache();
+      await loadFlowRegimeBaseline(ok);
+
+      rejectLate(new Error('db down'));
+      await firstSettled;
+      await loadFlowRegimeBaseline(ok);
+
+      // The late rejection did not clear the newer entry: one query in all.
+      expect(ok).toHaveBeenCalledTimes(1);
+    });
   });
 });
