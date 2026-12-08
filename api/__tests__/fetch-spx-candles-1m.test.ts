@@ -930,7 +930,10 @@ describe('fetch-spx-candles-1m handler', () => {
     expect(Sentry.captureException).not.toHaveBeenCalled();
   });
 
-  it('a /quotes call that throws fails the symbol that asked, captured once', async () => {
+  it('a /quotes call that throws is captured and treated as no quote', async () => {
+    // A throw is a bug (schwabFetch answers expected failures with ok:false):
+    // captured, then handled like a failed /quotes call. The minutes that
+    // needed its ratio stay empty; the run still decides and reports them.
     const bug = new Error('schwabFetch crashed on /quotes');
     schwabReturns({ $SPX: schwabFail('SCHWAB_API_502'), quotes: bug });
 
@@ -940,12 +943,41 @@ describe('fetch-spx-candles-1m handler', () => {
     expect(body).toMatchObject({
       status: 'partial',
       failureCount: 1,
-      spx: { failed: true, error: String(bug) },
+      spx: { ratio: null, empty: 15, failed: true },
       ndx: { failed: false, written: 15 },
     });
+    expect(body.spx.error).toBeUndefined();
+    expect(rowsFor('SPX')).toEqual([]);
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(bug, {
       tags: { symbol: 'SPX' },
+    });
+  });
+
+  it('a /quotes call that throws is made and captured once when both symbols need it', async () => {
+    const bug = new Error('schwabFetch crashed on /quotes');
+    schwabReturns({
+      $SPX: schwabFail('SCHWAB_API_502'),
+      $NDX: schwabFail('SCHWAB_API_502'),
+      quotes: bug,
+    });
+
+    const { res, body } = await run();
+
+    const quoteCalls = mockSchwabFetch.mock.calls.filter(([p]) =>
+      (p as string).startsWith('/quotes'),
+    );
+    expect(quoteCalls).toHaveLength(1);
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(bug, {
+      tags: { symbol: 'SPX' },
+    });
+    // No quote and no reference: neither symbol could store a minute.
+    expect(res._status).toBe(500);
+    expect(body).toMatchObject({
+      status: 'error',
+      spx: { empty: 15, failed: true },
+      ndx: { empty: 15, failed: true },
     });
   });
 
@@ -1576,17 +1608,69 @@ describe('fetch-spx-candles-1m handler', () => {
     expect(mockQuery).not.toHaveBeenCalled();
   });
 
-  it('a Schwab fetch that throws (rejects, not ok:false) fails each symbol, captured once each', async () => {
-    // schwabFetch returns ok:false for every expected failure; a reject is a
-    // bug inside the helper, so it is captured, not treated as an outage.
+  it('a Schwab fetch that throws is captured once and falls back like a failed call', async () => {
+    // schwabFetch returns ok:false for every expected failure, so a reject is
+    // a bug inside the helper: captured, tagged with the symbol. It is still
+    // a failed Schwab call, and the fallback is for exactly that (spec 2.4):
+    // 09:40-09:44 get fallback bars from the reference.
+    const unexpected = new Error('schwabFetch crashed');
+    storedReturns(storedRows('$SPX', 0, 9));
+    schwabReturns({ $SPX: unexpected });
+
+    const { res, body } = await run();
+
+    expect(res._status).toBe(200);
+    expect(body).toMatchObject({
+      status: 'partial',
+      failureCount: 0,
+      spx: {
+        schwabFailed: true,
+        reason: 'schwab_error',
+        ratio: 'reference',
+        fallbackWritten: 5,
+        failed: false,
+      },
+      ndx: { schwabFailed: false, written: 15 },
+    });
+    expect(body.spx.error).toBeUndefined();
+    expect(rowsFor('SPX').map((r) => [r.timestamp, r.source])).toEqual(
+      [10, 11, 12, 13, 14].map((i) => [iso(i), 'etf_live']),
+    );
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(unexpected, {
+      tags: { symbol: 'SPX' },
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      {
+        err: unexpected,
+        symbol: 'SPX',
+        label: 'schwab $SPX pricehistory',
+      },
+      'fetch-spx-candles-1m: Schwab call threw',
+    );
+    expect(mockSchwabFetch).not.toHaveBeenCalledWith(
+      expect.stringMatching(/^\/quotes/),
+    );
+  });
+
+  it('every Schwab call throwing with no reference: 500, each throw captured once', async () => {
+    // Both /pricehistory calls and the one shared /quotes call throw; with
+    // nothing stored there is no reference, so no minute can be written.
     const unexpected = new Error('schwabFetch crashed');
     mockSchwabFetch.mockRejectedValue(unexpected);
 
     const { res, body } = await run();
 
     expect(res._status).toBe(500);
-    expect(body).toMatchObject({ status: 'error', failureCount: 2 });
-    expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+    expect(body).toMatchObject({
+      status: 'error',
+      failureCount: 2,
+      spx: { schwabFailed: true, reason: 'schwab_error', empty: 15 },
+      ndx: { schwabFailed: true, reason: 'schwab_error', empty: 15 },
+    });
+    expect(body.reason).toBeUndefined();
+    expect(mockSchwabFetch).toHaveBeenCalledTimes(3);
+    expect(Sentry.captureException).toHaveBeenCalledTimes(3);
     expect(Sentry.captureException).toHaveBeenCalledWith(unexpected, {
       tags: { symbol: 'SPX' },
     });
@@ -1661,9 +1745,11 @@ describe('fetch-spx-candles-1m handler', () => {
 
       await handler(AUTHORIZED_REQ(), mockResponse());
 
+      // Nothing stored, so no reference: no minute can be written. Each
+      // throw is captured: two /pricehistory calls and the shared /quotes.
       const calls = await checkIns(2);
       expect(calls.map((c) => c.body.status)).toEqual(['in_progress', 'error']);
-      expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+      expect(Sentry.captureException).toHaveBeenCalledTimes(3);
     });
 
     it('sends an error check-in on a Schwab lapse, with no exception filed', async () => {

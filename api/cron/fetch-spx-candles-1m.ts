@@ -64,11 +64,13 @@
  *
  * A failed Schwab call is counted, logged and reported, not sent to Sentry:
  * the job runs every minute, and the fallback-streak alert and the monitor
- * catch a persistent failure. A failed UW call is counted and logged too, and
- * raises one Sentry warning (the Schwab bars still land, with volume 0). A
- * rejected write or an unexpected throw (a bug: schwabFetch answers every
- * expected failure with ok:false) is captured once per symbol, tagged with
- * it.
+ * catch a persistent failure. One kind is also captured: a Schwab call that
+ * throws (a bug, since schwabFetch answers every expected failure with
+ * ok:false) goes to Sentry, tagged with the symbol, and is then handled as a
+ * failed call like the rest, so the fallback still runs. A failed UW call is
+ * counted and logged, and raises one Sentry warning (the Schwab bars still
+ * land, with volume 0). A rejected write or any other throw is captured once
+ * per symbol, tagged with it, and fails the symbol.
  *
  * Alerts reach the owner once per symbol, kind and session
  * (`alertOncePerSession`): a stored Schwab bar revised outside the 10-minute
@@ -92,6 +94,7 @@ import {
   cronGuard,
   checkDataQuality,
   withRetry,
+  type ApiResult,
 } from '../_lib/api-helpers.js';
 import { bulkUpsert } from '../_lib/bulk-upsert.js';
 import { reportCronRun } from '../_lib/axiom.js';
@@ -356,14 +359,42 @@ async function loadStoredRows(
   return bySymbol;
 }
 
+/**
+ * One Schwab call under the run's budget: its `ApiResult`, or `failed` with a
+ * detail when the call was not made, missed its deadline or threw. A throw is
+ * a failed call too, since the fallback is for a failed Schwab call (spec
+ * 2.4), but it is also a bug (schwabFetch answers every expected failure
+ * with `ok: false`), so it is logged and captured, tagged with `symbol`.
+ */
+async function schwabCall<T>(
+  upstream: Upstream,
+  label: string,
+  symbol: StoredSymbol,
+  start: () => Promise<ApiResult<T>>,
+): Promise<{ result: ApiResult<T> } | { failed: string }> {
+  try {
+    const answer = await upstream(label, start);
+    return answer === null
+      ? { failed: 'no answer in time' }
+      : { result: answer.value };
+  } catch (err) {
+    logger.warn(
+      { err, symbol, label },
+      'fetch-spx-candles-1m: Schwab call threw',
+    );
+    Sentry.captureException(err, { tags: { symbol } });
+    return { failed: String(err) };
+  }
+}
+
 type SchwabBars =
   | { ok: true; candles: SettleCandle[] }
   | { ok: false; reason: SchwabFailure; detail: string };
 
 /**
- * Schwab's 1-minute bars for the day. A call not made or past its deadline,
- * an `ok: false` answer, or a body `parsePriceHistory` rejects (no candles
- * list, no usable candle) is a failed call: `schwab_logged_out` for
+ * Schwab's 1-minute bars for the day. A failed call (`schwabCall`), an
+ * `ok: false` answer, or a body `parsePriceHistory` rejects (no candles list,
+ * no usable candle) gives no bars: `schwab_logged_out` for
  * SCHWAB_TOKEN_EXPIRED, else `schwab_error`.
  */
 async function fetchSchwabBars(
@@ -372,13 +403,16 @@ async function fetchSchwabBars(
   today: string,
 ): Promise<SchwabBars> {
   const { startMs, endMs } = fetchWindow([today]);
-  const answer = await upstream(`schwab ${cfg.schwab} pricehistory`, () =>
-    schwabFetch<unknown>(pricehistoryPath(cfg.schwab, startMs, endMs)),
+  const call = await schwabCall(
+    upstream,
+    `schwab ${cfg.schwab} pricehistory`,
+    cfg.stored,
+    () => schwabFetch<unknown>(pricehistoryPath(cfg.schwab, startMs, endMs)),
   );
-  if (answer === null) {
-    return { ok: false, reason: SCHWAB_ERROR, detail: 'no answer in time' };
+  if ('failed' in call) {
+    return { ok: false, reason: SCHWAB_ERROR, detail: call.failed };
   }
-  const result = answer.value;
+  const { result } = call;
   if (!result.ok) {
     const reason =
       result.code === 'SCHWAB_TOKEN_EXPIRED' ? LOGGED_OUT : SCHWAB_ERROR;
@@ -488,13 +522,20 @@ async function fetchEtfBars(
   return { ok: true, ...closedEtfBars(answer.value, runMinuteMs) };
 }
 
-/** One /quotes call for both symbols; null when it failed or missed its deadline. */
-async function fetchQuotes(upstream: Upstream): Promise<QuoteBook | null> {
-  const answer = await upstream('schwab quotes', () =>
+/**
+ * One /quotes call for both symbols; null when the call failed (`schwabCall`,
+ * which tags a throw with `symbol`, the symbol that asked first) or answered
+ * `ok: false`.
+ */
+async function fetchQuotes(
+  upstream: Upstream,
+  symbol: StoredSymbol,
+): Promise<QuoteBook | null> {
+  const call = await schwabCall(upstream, 'schwab quotes', symbol, () =>
     schwabFetch<Record<string, SchwabQuoteEntry>>(QUOTES_PATH),
   );
-  if (answer === null) return null;
-  const result = answer.value;
+  if ('failed' in call) return null;
+  const { result } = call;
   if (!result.ok) {
     logger.warn(
       { status: result.status, code: result.code },
@@ -534,8 +575,11 @@ interface RunContext {
   nowMs: number;
   closeMs: number;
   upstream: Upstream;
-  /** The run's one /quotes answer, fetched on first use and shared. */
-  quotes: () => Promise<QuoteBook | null>;
+  /**
+   * The run's one /quotes answer, fetched on the first symbol's use and
+   * shared; a failed call is shared as null, so it is made and captured once.
+   */
+  quotes: (symbol: StoredSymbol) => Promise<QuoteBook | null>;
 }
 
 /**
@@ -554,7 +598,7 @@ async function fallbackRatio(
     return reference;
   }
   if (!needsFallback(input)) return null;
-  const book = await ctx.quotes();
+  const book = await ctx.quotes(cfg.stored);
   if (book === null) return null;
   const ratio = quoteRatio(quoteFor(book, cfg), book.atMs, ctx.closeMs);
   if (ratio !== null) report.ratio = 'quote';
@@ -858,7 +902,7 @@ export default withCronCheckin(JOB, async (req, res) => {
       nowMs: startTime,
       closeMs: Date.parse(closeIso),
       upstream,
-      quotes: () => (quotes ??= fetchQuotes(upstream)),
+      quotes: (symbol) => (quotes ??= fetchQuotes(upstream, symbol)),
     };
 
     const reports = {} as Record<StoredSymbol, SymbolReport>;

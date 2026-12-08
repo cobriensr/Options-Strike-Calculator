@@ -6,12 +6,13 @@
  * etf_candles_1m table.
  *
  * Why this cron exists instead of reusing fetch-spx-candles-1m:
- *   fetch-spx-candles-1m also fetches SPY from UW, but it multiplies every
- *   bar by the live SPX/SPY ratio to produce SPX-equivalent prices before
- *   storing — the stored values are NOT raw SPY OHLC. This cron stores the
- *   raw ETF prices untouched, which is what the spike-return enrichment
- *   cron needs to compute accurate 5/15/30-min forward returns on each
- *   vega_spike_events row.
+ *   fetch-spx-candles-1m stores Schwab's own $SPX and $NDX bars, regular
+ *   session only. It also asks UW for SPY and QQQ every minute, but keeps
+ *   no ETF OHLC: it takes only their volume, and an ETF bar times a ratio
+ *   for a minute Schwab has no bar for. This cron stores the raw ETF prices
+ *   untouched, which is what the spike-return enrichment cron needs to
+ *   compute accurate 5/15/30-min forward returns on each vega_spike_events
+ *   row.
  *
  * Phase 5 of the Dir Vega Spike Monitor:
  *   The enrich-vega-spike-returns cron (Phase 5b) reads etf_candles_1m to

@@ -34,10 +34,12 @@ const RETURN_LOOKBACK_MS = 5 * 60 * 1000;
  * market_snapshots is event-driven (written when the calculator
  * runs) and may not be minute-fresh.
  *
- * SPX is 3 min, not 2: fetch-spx-candles-1m writes a minute's bar only
- * after it closes (never the minute the clock is in), so at M:05 the
- * newest row is often M−2 (M−1 lands a few seconds later, or a run later
- * when UW hasn't opened the next bucket). M−2:00 is just over 2 min old.
+ * SPX is 3 min, not 2: fetch-spx-candles-1m stores Schwab's bar for a
+ * minute only after it closes (never the minute the clock is in), about
+ * 3-6 s into the next minute, and a run later when Schwab's answer holds no
+ * later bar yet. So at M:05 the newest row can still be M−2, and M−2:00 is
+ * just over 2 min old. It stores regular-session bars only: before 09:31 ET
+ * the day has no SPX row.
  */
 const SPX_STALENESS_MS = 3 * 60 * 1000; // 3 min — closed 1-min bars
 const VIX_STALENESS_MS = 10 * 60 * 1000; // 10 min — event-driven source
