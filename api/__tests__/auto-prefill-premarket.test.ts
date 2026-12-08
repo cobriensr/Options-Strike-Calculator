@@ -35,7 +35,10 @@ vi.mock('../_lib/axiom.js', () => ({
 // never reaches the cron's time gate. The gate has its own test file with the
 // real guard: auto-prefill-premarket-gate.test.ts.
 
-import handler from '../cron/auto-prefill-premarket.js';
+import handler, {
+  getOvernightEndCT,
+  getOvernightStartCT,
+} from '../cron/auto-prefill-premarket.js';
 import { cronGuard } from '../_lib/api-helpers.js';
 import { Sentry } from '../_lib/sentry.js';
 import { reportCronRun } from '../_lib/axiom.js';
@@ -415,5 +418,38 @@ describe('auto-prefill-premarket handler', () => {
 
     // bars[0]?.globex_high is undefined → treated as no data
     expect(res._status).toBe(200);
+  });
+});
+
+describe('getOvernightStartCT', () => {
+  // The overnight window opens at the previous TRADING day's 22:00Z: a Monday
+  // run reaches back over the weekend to Friday. The start is a constant
+  // 22:00Z, which is 5 PM CDT in summer and 4 PM CST in winter. 4-5 PM CT is
+  // CME Globex's daily halt, so the extra winter hour holds no bars.
+  it.each([
+    ['Monday', '2026-04-06', '2026-04-03T22:00:00Z'],
+    ['Tuesday', '2026-04-07', '2026-04-06T22:00:00Z'],
+    ['Wednesday', '2026-04-08', '2026-04-07T22:00:00Z'],
+    ['Thursday', '2026-04-09', '2026-04-08T22:00:00Z'],
+    ['Friday', '2026-04-10', '2026-04-09T22:00:00Z'],
+    ['Monday across a month end', '2026-06-01', '2026-05-29T22:00:00Z'],
+    ['Monday in winter (CST)', '2026-01-12', '2026-01-09T22:00:00Z'],
+  ])('%s %s opens the window at %s', (_day, today, expected) => {
+    expect(getOvernightStartCT(today)).toBe(expected);
+  });
+});
+
+describe('getOvernightEndCT', () => {
+  it.each([
+    ['CDT (summer)', '2026-07-15', '2026-07-15T13:30:00.000Z'],
+    ['CST (winter)', '2026-01-15', '2026-01-15T14:30:00.000Z'],
+  ])('%s: ends at the cash open in UTC', (_zone, today, expected) => {
+    expect(getOvernightEndCT(today)).toBe(expected);
+  });
+
+  it('throws on a date that has no cash open, naming the date', () => {
+    expect(() => getOvernightEndCT('2026-13-01')).toThrow(
+      'Invalid trade date for overnight end: 2026-13-01',
+    );
   });
 });

@@ -11,14 +11,18 @@ vi.mock('../_lib/db.js', () => ({
 }));
 
 // Deterministic code-migration set: ids 1, 2, 3. The DB-applied set is
-// controlled per-test via mockSql's resolved value.
-vi.mock('../_lib/db-migrations.js', () => ({
-  MIGRATIONS: [
+// controlled per-test via mockSql's resolved value. The array is shared so a
+// test can reorder or empty it; beforeEach puts the default back.
+const { codeMigrations, DEFAULT_MIGRATIONS } = vi.hoisted(() => {
+  const defaults = [
     { id: 1, description: 'first' },
     { id: 2, description: 'second' },
     { id: 3, description: 'third' },
-  ],
-}));
+  ];
+  return { codeMigrations: [...defaults], DEFAULT_MIGRATIONS: defaults };
+});
+
+vi.mock('../_lib/db-migrations.js', () => ({ MIGRATIONS: codeMigrations }));
 
 vi.mock('../_lib/sentry.js', () => ({
   Sentry: {
@@ -59,6 +63,7 @@ const GUARD = { apiKey: '', today: '2026-05-29' };
 
 beforeEach(() => {
   vi.clearAllMocks();
+  codeMigrations.splice(0, codeMigrations.length, ...DEFAULT_MIGRATIONS);
   mockCronGuard.mockReturnValue(GUARD);
   process.env.CRON_SECRET = 'test-secret';
 });
@@ -123,6 +128,87 @@ describe('audit-migration-drift cron', () => {
         tags: expect.objectContaining({ 'cron.anomaly': 'migration-drift' }),
       }),
     );
+  });
+
+  it('lists several missing migrations in ascending order, whatever order code defines them in', async () => {
+    // Code defines 3, 1, 2 (a merge can reorder the array); the DB has only 1.
+    codeMigrations.splice(
+      0,
+      codeMigrations.length,
+      { id: 3, description: 'third' },
+      { id: 2, description: 'second' },
+      { id: 1, description: 'first' },
+    );
+    mockSql.mockResolvedValueOnce([{ id: 1 }]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    expect((res._json as { missing: number[] }).missing).toEqual([2, 3]);
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'migration-drift: 2 code migration(s) not applied to DB: 2, 3',
+      expect.objectContaining({
+        extra: { missing: [2, 3], appliedMax: 1, codeMax: 3 },
+      }),
+    );
+  });
+
+  it('reports every code migration as missing on an empty schema_migrations (a fresh DB)', async () => {
+    mockSql.mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      success: true,
+      applied_max: 0,
+      code_max: 3,
+      missing: [1, 2, 3],
+    });
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'migration-drift: 3 code migration(s) not applied to DB: 1, 2, 3',
+      expect.objectContaining({
+        extra: { missing: [1, 2, 3], appliedMax: 0, codeMax: 3 },
+      }),
+    );
+  });
+
+  it('reports a code maximum of 0 (not -Infinity) when code defines no migrations', async () => {
+    codeMigrations.splice(0, codeMigrations.length);
+    mockSql.mockResolvedValueOnce([{ id: 1 }]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      applied_max: 1,
+      code_max: 0,
+      missing: [],
+    });
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
   });
 
   it('does not flag applied ids that are absent from code (DB ahead of code)', async () => {

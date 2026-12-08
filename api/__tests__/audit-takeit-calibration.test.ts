@@ -316,6 +316,76 @@ describe('audit-takeit-calibration cron', () => {
     expect(bucketCalls.length).toBeLessThanOrEqual(8);
   });
 
+  it('keeps the run a success, with an empty coverage block, when the coverage probe fails', async () => {
+    const blip = new Error('coverage blip');
+    mockSql
+      .mockResolvedValueOnce([
+        { prob: 0.9, win: 1 },
+        { prob: 0.1, win: 0 },
+      ])
+      // Coverage probe (lottery) rejects: best-effort, the audit goes on.
+      .mockRejectedValueOnce(blip)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      rows: 2,
+      lottery: {
+        n: 2,
+        auc: 1,
+        feature_coverage: { wave2_status_distribution: {} },
+      },
+    });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(blip);
+    // The calibration metrics of the same alert type are still emitted.
+    expect(
+      vi.mocked(Sentry.metrics.distribution).mock.calls.map((c) => c[0]),
+    ).toContain('takeit.brier');
+  });
+
+  it('reports a null AUC and emits no AUC metric when every row is the same class', async () => {
+    // computeAuc is null with a single class; Brier is still defined.
+    mockSql
+      .mockResolvedValueOnce([
+        { prob: 0.9, win: 1 },
+        { prob: 0.8, win: 1 },
+      ])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    const lottery = (res._json as { lottery: Record<string, unknown> }).lottery;
+    expect(lottery.auc).toBeNull();
+    expect(lottery.brier).toBeCloseTo(0.025, 10);
+    const names = vi
+      .mocked(Sentry.metrics.distribution)
+      .mock.calls.map((c) => c[0]);
+    expect(names).toContain('takeit.brier');
+    expect(names).not.toContain('takeit.auc');
+  });
+
   it('captureMessage + brier_breach count fire when brier exceeds threshold', async () => {
     // 4 maximally-wrong predictions on lottery; empty on silentboom. Each
     // auditOne also runs a coverage probe — 4 mock responses total.
