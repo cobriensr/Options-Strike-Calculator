@@ -13,9 +13,10 @@
  *                         (0.1 → "+10.0%") first.
  *   - fmtPrice         — futures-context.ts: locale-formatted with fixed
  *                         decimal count.
- *   - formatSigned     — analyze-context.ts, db-nope.ts, futures-context.ts,
- *                         periscope-format.ts, uw-deltas.ts. Adds a leading
- *                         '+' when the printed figure is positive.
+ *   - formatSigned     — analyze-context.ts, analyze-context-formatters.ts,
+ *                         db-nope.ts, futures-context.ts, periscope-format.ts,
+ *                         uw-deltas.ts. Adds a leading '+' when the printed
+ *                         figure is positive.
  *   - fmtDp            — darkpool.ts, db-oi-change.ts: premium scaling
  *                         (5.0K / 12.5M / 1.2B). Always non-negative — caller
  *                         passes Math.abs() or already-positive sums.
@@ -24,6 +25,10 @@
  *                         B-suffix and no '+').
  *   - formatSignedDollar — db-flow.ts: flow premium, signed on every figure
  *                         with a side ("+$1.0M" / "-$500K" / "$0").
+ *   - formatSignedCount — analyze-context-formatters.ts ($ADD, $VOLD),
+ *                         db-flow.ts (net volume), db-oi-change.ts (OI change):
+ *                         a count with en-US commas, signed the same way
+ *                         ("+1,234" / "0").
  *
  * Rounding (repo-wide call 6): every function rounds first, then takes its
  * unit and its sign from the rounded figure, so 999,500 prints "1.0M" (never
@@ -196,4 +201,25 @@ export function formatDollarAbbrev(value: number | null | undefined): string {
 export function formatSignedDollar(value: number): string {
   const magnitude = abbreviateMagnitude(Math.abs(value), 1);
   return `${dollarSign(value, magnitude, '+')}$${magnitude}`;
+}
+
+// ── Signed count ───────────────────────────────────────────
+
+/**
+ * A count (net volume, OI change, a breadth reading) with en-US commas and a
+ * sign on every figure that has a side: "+5,000", "-3,000", "0". The sign comes
+ * from the printed magnitude, so a count that prints as zero has no side (call
+ * 6): 0.0004 and -0.0004 both read "0" (`toLocaleString` would print the
+ * second as "-0"). The locale is pinned to en-US: under a default locale with
+ * non-Latin digits the digit test below would never match and every sign would
+ * drop.
+ *
+ *   formatSignedCount(1234)     → '+1,234'
+ *   formatSignedCount(-1234)    → '-1,234'
+ *   formatSignedCount(-0.0004)  → '0'
+ */
+export function formatSignedCount(value: number): string {
+  const magnitude = Math.abs(value).toLocaleString('en-US');
+  if (!/[1-9]/.test(magnitude)) return magnitude;
+  return `${value < 0 ? '-' : '+'}${magnitude}`;
 }

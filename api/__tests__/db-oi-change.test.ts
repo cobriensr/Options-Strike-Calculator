@@ -539,7 +539,7 @@ describe('formatOiChangeForClaude', () => {
     expect(result).not.toContain('SPX 5850C');
   });
 
-  // ── fmtSigned edge cases ───────────────────────────────
+  // ── signed OI change edge cases (formatSignedCount) ────
 
   // The OI change's sign comes from the printed figure (repo-wide call 6,
   // owner 2026-12-07): one that prints as zero has no side, so "0", never "+0"

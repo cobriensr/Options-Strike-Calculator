@@ -6,7 +6,7 @@
  */
 
 import { getDb } from './db.js';
-import { fmtDp } from './format-helpers.js';
+import { fmtDp, formatSignedCount } from './format-helpers.js';
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -108,7 +108,7 @@ export function formatOiChangeForClaude(
   lines.push(
     `SPX OI Change Analysis (from API — prior day positioning):`,
     `  Total: ${rows.length} contracts with meaningful OI changes`,
-    `  Net OI Change: ${fmtSigned(netCallOi)} calls, ${fmtSigned(netPutOi)} puts`,
+    `  Net OI Change: ${formatSignedCount(netCallOi)} calls, ${formatSignedCount(netPutOi)} puts`,
     `  Net Premium: ${fmtPremium(netPremium)} (calls ${fmtPremium(callPremium)}, puts ${fmtPremium(putPremium)})`,
   );
 
@@ -134,7 +134,7 @@ export function formatOiChangeForClaude(
   const top10 = rows.slice(0, 10);
   for (const row of top10) {
     const tag = row.isCall ? 'C' : 'P';
-    const oiStr = fmtSigned(row.oiDiff);
+    const oiStr = formatSignedCount(row.oiDiff);
     const premStr = fmtPremium(row.prevTotalPremium);
 
     const askBid = contractAskBid(row.prevAskVolume, row.prevBidVolume);
@@ -210,19 +210,6 @@ function contractAskBid(askVol: number, bidVol: number): string {
   if (Number(ratio) > 1.5) return `ask-heavy (${ratio}x)`;
   if (Number(ratio) < 0.67) return `bid-heavy (${ratio}x)`;
   return `balanced (${ratio}x)`;
-}
-
-/**
- * A count with a sign and commas: "+1,234", "-1,234", "0". The sign comes from
- * the printed magnitude, so a figure that prints as zero has no side (call 6):
- * 0.0004 and -0.0004 both read "0" (`toLocaleString` would print the second as
- * "-0"). The locale is pinned to en-US: under a default locale with non-Latin
- * digits the digit test below would never match and every sign would drop.
- */
-function fmtSigned(value: number): string {
-  const magnitude = Math.abs(value).toLocaleString('en-US');
-  if (!/[1-9]/.test(magnitude)) return magnitude;
-  return `${value < 0 ? '-' : '+'}${magnitude}`;
 }
 
 /**

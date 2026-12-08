@@ -9,7 +9,7 @@
  * identical Claude-prompt output, so each test pins a known string.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   fmtPct,
   fmtPrice,
@@ -17,6 +17,7 @@ import {
   fmtDp,
   formatDollarAbbrev,
   formatSignedDollar,
+  formatSignedCount,
 } from '../_lib/format-helpers.js';
 
 describe('fmtPct', () => {
@@ -266,6 +267,53 @@ describe('formatSignedDollar', () => {
   });
 });
 
+describe('formatSignedCount', () => {
+  // A count with en-US commas and a sign on every figure that has a side
+  // (Market Tide net volume, OI change, the strike blocks' net volume, $ADD and
+  // $VOLD). Repo-wide call 6: the sign comes from the printed magnitude, so a
+  // figure that prints as zero has no side: `toLocaleString` alone would print
+  // -0.0004 as "-0".
+  it.each([
+    { value: 1234, printed: '+1,234' },
+    { value: -1234, printed: '-1,234' },
+    { value: 1, printed: '+1' },
+    { value: -1, printed: '-1' },
+    { value: 1_234_567, printed: '+1,234,567' },
+    { value: -1_234_567, printed: '-1,234,567' },
+    { value: 0, printed: '0' },
+    { value: -0, printed: '0' },
+    { value: 0.0004, printed: '0' },
+    { value: -0.0004, printed: '0' },
+    { value: 0.0006, printed: '+0.001' },
+    { value: -0.0006, printed: '-0.001' },
+  ])('prints $value as $printed', ({ value, printed }) => {
+    expect(formatSignedCount(value)).toBe(printed);
+  });
+
+  // The figure prints through en-US whatever the process locale is. Under a
+  // default locale with non-Latin digits ("٣٬٠٠٠") the digit test on the
+  // printed text would never match and every sign would drop.
+  it('prints en-US digits and keeps the sign under a non-Latin default locale', () => {
+    const toLocaleString = Number.prototype.toLocaleString;
+    const spy = vi
+      .spyOn(Number.prototype, 'toLocaleString')
+      .mockImplementation(function (
+        this: number,
+        locales?: Intl.LocalesArgument,
+        options?: Intl.NumberFormatOptions,
+      ) {
+        return toLocaleString.call(this, locales ?? 'ar-EG', options);
+      });
+    try {
+      expect(formatSignedCount(-3000)).toBe('-3,000');
+      expect(formatSignedCount(3000)).toBe('+3,000');
+      expect(formatSignedCount(-0.0004)).toBe('0');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
 // A figure that prints as zero has no side (owner, 2026-12-07; repo-wide call
 // 6). The sign and the figure come from one rounding, so no value can print a
 // sign beside a zero, or print a figure with the wrong sign. Each row sweeps
@@ -305,6 +353,7 @@ describe('signed formatters: the sign follows the printed figure', () => {
     },
     { name: 'formatDollarAbbrev', fn: formatDollarAbbrev, plus: '' },
     { name: 'formatSignedDollar', fn: formatSignedDollar, plus: '+' },
+    { name: 'formatSignedCount', fn: formatSignedCount, plus: '+' },
   ])('$name signs exactly the figures that are not zero', ({ fn, plus }) => {
     for (const value of values) {
       const text = fn(value);

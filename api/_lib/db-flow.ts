@@ -7,7 +7,7 @@
 
 import { getDb, withDbRetry } from './db.js';
 import { neonDateStr, neonIso } from './db-date.js';
-import { formatSignedDollar } from './format-helpers.js';
+import { formatSignedCount, formatSignedDollar } from './format-helpers.js';
 import type { InternalSymbol } from '../../src/types/market-internals.js';
 
 // ============================================================
@@ -71,19 +71,6 @@ export async function getFlowData(
 }
 
 /**
- * A net volume as printed: "+5,000", "-3,000", "0". The sign comes from the
- * printed magnitude, so a volume that prints as zero has no side (call 6):
- * 0.0004 and -0.0004 both read "0" (`toLocaleString` would print the second as
- * "-0"). The locale is pinned to en-US, as the row's time is: under a default
- * locale with non-Latin digits the digit test below would never match.
- */
-function formatNetVolume(volume: number): string {
-  const magnitude = Math.abs(volume).toLocaleString('en-US');
-  if (!/[1-9]/.test(magnitude)) return magnitude;
-  return `${volume < 0 ? '-' : '+'}${magnitude}`;
-}
-
-/**
  * Format flow data as a structured text block for Claude's context.
  * Includes the time series, computed direction, and divergence pattern.
  *
@@ -115,7 +102,7 @@ export function formatFlowDataForClaude(
     const ncpStr = formatSignedDollar(row.ncp);
     const nppStr = formatSignedDollar(row.npp);
     const volStr =
-      row.netVolume != null ? formatNetVolume(row.netVolume) : 'N/A';
+      row.netVolume != null ? formatSignedCount(row.netVolume) : 'N/A';
     lines.push(`  ${time} ET — NCP: ${ncpStr}, NPP: ${nppStr}, Vol: ${volStr}`);
   }
 
