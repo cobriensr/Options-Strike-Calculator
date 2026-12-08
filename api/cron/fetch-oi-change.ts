@@ -71,8 +71,8 @@ async function fetchOiChange(
 async function storeOiChanges(
   rows: OiChangeRow[],
   date: string,
-): Promise<{ stored: number; skipped: number }> {
-  if (rows.length === 0) return { stored: 0, skipped: 0 };
+): Promise<{ stored: number; skipped: number; failed: boolean }> {
+  if (rows.length === 0) return { stored: 0, skipped: 0, failed: false };
 
   const sql = getDb();
 
@@ -118,11 +118,11 @@ async function storeOiChanges(
     for (const result of results) {
       if (result.length > 0) stored++;
     }
-    return { stored, skipped: rows.length - stored };
+    return { stored, skipped: rows.length - stored, failed: false };
   } catch (err) {
     Sentry.captureException(err);
     logger.warn({ err, date }, 'Batch oi_changes insert failed');
-    return { stored: 0, skipped: rows.length };
+    return { stored: 0, skipped: rows.length, failed: true };
   }
 }
 
@@ -186,8 +186,11 @@ export default withCronInstrumentation(
       'fetch-oi-change completed',
     );
 
+    // The batch is one all-or-nothing transaction, so a failed write is a
+    // failed run (R4). Today's count stays 0, so the next run tries again.
     return {
-      status: 'success',
+      status: result.failed ? 'error' : 'success',
+      ...(result.failed && { message: 'batch insert failed' }),
       metadata: {
         date: today,
         total: rows.length,

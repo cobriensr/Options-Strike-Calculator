@@ -45,8 +45,8 @@ async function fetchOiPerStrike(
 async function storeStrikes(
   rows: OiStrikeRow[],
   date: string,
-): Promise<{ stored: number; skipped: number }> {
-  if (rows.length === 0) return { stored: 0, skipped: 0 };
+): Promise<{ stored: number; skipped: number; failed: boolean }> {
+  if (rows.length === 0) return { stored: 0, skipped: 0, failed: false };
 
   const sql = getDb();
 
@@ -69,11 +69,11 @@ async function storeStrikes(
     for (const result of results) {
       if (result.length > 0) stored++;
     }
-    return { stored, skipped: rows.length - stored };
+    return { stored, skipped: rows.length - stored, failed: false };
   } catch (err) {
     Sentry.captureException(err);
     logger.warn({ err, date }, 'Batch oi_per_strike insert failed');
-    return { stored: 0, skipped: rows.length };
+    return { stored: 0, skipped: rows.length, failed: true };
   }
 }
 
@@ -135,12 +135,17 @@ export default withCronInstrumentation(
       'fetch-oi-per-strike completed',
     );
 
+    // The batch is one all-or-nothing transaction, so a failed write is a
+    // failed run (R4). Today's count stays 0, so the next run tries again.
+    const { stored, skipped, failed } = result;
     return {
-      status: 'success',
+      status: failed ? 'error' : 'success',
+      ...(failed && { message: 'batch insert failed' }),
       metadata: {
         date: today,
         total: rows.length,
-        ...result,
+        stored,
+        skipped,
       },
     };
   },

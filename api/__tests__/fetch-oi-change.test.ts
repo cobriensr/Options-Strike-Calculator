@@ -78,6 +78,14 @@ function captureTransaction(sink: Array<Record<string, unknown>>) {
         option_symbol: values[1],
         strike: values[2],
         isCall: values[3],
+        oiDiff: values[4],
+        currOi: values[5],
+        lastOi: values[6],
+        avgPrice: values[7],
+        prevAskVolume: values[8],
+        prevBidVolume: values[9],
+        prevMultiLegVolume: values[10],
+        prevTotalPremium: values[11],
       });
       return {};
     };
@@ -334,11 +342,73 @@ describe('fetch-oi-change cron handler', () => {
       }),
     ]);
 
+    const captured: Array<Record<string, unknown>> = [];
+    mockTransaction.mockImplementationOnce(captureTransaction(captured));
+
     const res = mockResponse();
     await handler(makeCronReq(), res);
 
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({ stored: 1 });
+    // Every unparseable number binds as 0, except the two price fields,
+    // which bind NULL; a good field is unchanged.
+    expect(captured[0]).toMatchObject({
+      oiDiff: 0,
+      currOi: 0,
+      lastOi: 0,
+      avgPrice: null,
+      prevAskVolume: 800,
+      prevBidVolume: 600,
+      prevMultiLegVolume: 200,
+      prevTotalPremium: null,
+    });
+  });
+
+  it('binds 0 for an unparseable previous-day volume (garbage, null, empty) and keeps a good premium', async () => {
+    mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
+
+    vi.mocked(uwFetch).mockResolvedValue([
+      makeOiRow({
+        prev_ask_volume: 'x',
+        prev_bid_volume: null,
+        prev_multi_leg_volume: '',
+      }),
+    ]);
+
+    const captured: Array<Record<string, unknown>> = [];
+    mockTransaction.mockImplementationOnce(captureTransaction(captured));
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    expect(res._json).toMatchObject({ stored: 1, skipped: 0 });
+    expect(captured[0]).toMatchObject({
+      prevAskVolume: 0,
+      prevBidVolume: 0,
+      prevMultiLegVolume: 0,
+      prevTotalPremium: 5000000,
+    });
+  });
+
+  // ── Existing-count read ───────────────────────────────
+
+  it('treats an empty count result as no rows yet, and goes on to fetch and store', async () => {
+    // COUNT(*) always answers one row; a driver that answers none is read as
+    // 0 existing rows, not as a crash or a skip.
+    mockSql.mockResolvedValueOnce([]);
+    vi.mocked(uwFetch).mockResolvedValue([makeOiRow()]);
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    expect(res._status).toBe(200);
+    expect(vi.mocked(uwFetch)).toHaveBeenCalledTimes(1);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      total: 1,
+      stored: 1,
+      skipped: 0,
+    });
   });
 
   // ── Error handling ────────────────────────────────────
@@ -358,7 +428,7 @@ describe('fetch-oi-change cron handler', () => {
     expect(logger.error).toHaveBeenCalled();
   });
 
-  it('soft-degrades to stored:0/skipped:all when the insert transaction aborts', async () => {
+  it('reports status error, not success, when the insert transaction aborts (stored:0/skipped:all)', async () => {
     mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
 
     vi.mocked(uwFetch).mockResolvedValue([makeOiRow(), makeOiRow()]);
@@ -368,10 +438,12 @@ describe('fetch-oi-change cron handler', () => {
     const res = mockResponse();
     await handler(makeCronReq(), res);
 
-    // storeOiChanges catches the transaction error, reports it to Sentry,
-    // and returns a soft-degraded result rather than crashing the cron.
+    // storeOiChanges catches the transaction error and reports it to Sentry
+    // rather than crashing the cron, but the run must say it failed (R4).
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({
+      status: 'error',
+      message: 'batch insert failed',
       stored: 0,
       skipped: 2,
     });

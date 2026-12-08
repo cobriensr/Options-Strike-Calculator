@@ -32,6 +32,9 @@ vi.mock('../_lib/sentry.js', () => ({
   Sentry: {
     setTag: vi.fn(),
     captureException: vi.fn(),
+    // The real checkDataQuality (spread in from api-helpers below) imports
+    // this mocked module for its all-zero alert.
+    captureMessage: vi.fn(),
   },
 }));
 
@@ -334,26 +337,122 @@ describe('fetch-oi-per-strike handler', () => {
 
   // ── DB error (transaction abort) ────────────────────────
 
-  it('soft-degrades to all-skipped and captures to Sentry when the transaction aborts', async () => {
+  it('reports status error, not success, and captures to Sentry when the transaction aborts', async () => {
     // COUNT returns 0
     mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
     // The whole transaction rejects (e.g. one INSERT fails → batch aborts).
-    mockTransaction.mockRejectedValueOnce(new Error('DB connection lost'));
+    const lost = new Error('DB connection lost');
+    mockTransaction.mockRejectedValueOnce(lost);
 
     stubFetch([makeOiRow({ strike: '5700' }), makeOiRow({ strike: '5750' })]);
 
     const res = mockResponse();
     await handler(authRequest(), res);
 
-    // storeStrikes catches the abort internally → cron still succeeds.
+    // storeStrikes catches the abort internally rather than crashing the
+    // cron, but the run must say it failed (R4): status error, not success.
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({
       job: 'fetch-oi-per-strike',
+      status: 'error',
+      message: 'batch insert failed',
       total: 2,
       stored: 0,
       skipped: 2,
     });
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(lost);
+  });
+
+  // ── Unparseable OI values ───────────────────────────────
+
+  it('binds 0 for an unparseable call_oi / put_oi (garbage, empty) and keeps the parsed strike', async () => {
+    mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
+    const sink: unknown[][] = [];
+    mockTransaction.mockImplementationOnce(
+      async (fn: (txn: (...args: unknown[]) => unknown) => unknown[]) => {
+        const txn = (_strings: unknown, ...values: unknown[]) => {
+          sink.push(values);
+          return {};
+        };
+        return fn(txn).map(() => [{ id: 1 }]);
+      },
+    );
+    stubFetch([makeOiRow({ call_oi: 'n/a', put_oi: '' })]);
+
+    const res = mockResponse();
+    await handler(authRequest(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({ status: 'success', stored: 1 });
+    // Bound order: [date, strike, callOi, putOi]
+    expect(sink).toEqual([['2026-03-24', 5750, 0, 0]]);
+  });
+
+  // ── Existing-count read ─────────────────────────────────
+
+  it('treats an empty count result as no rows yet, and goes on to fetch and store', async () => {
+    // COUNT(*) always answers one row; a driver that answers none (the
+    // default mockSql here) is read as 0 existing rows, not as a skip.
+    stubFetch([makeOiRow()]);
+
+    const res = mockResponse();
+    await handler(authRequest(), res);
+
+    expect(res._status).toBe(200);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      total: 1,
+      stored: 1,
+      skipped: 0,
+    });
+  });
+
+  // ── Data-quality check (stored > 10) ────────────────────
+
+  describe('data-quality check', () => {
+    const elevenRows = () =>
+      Array.from({ length: 11 }, (_, i) =>
+        makeOiRow({ strike: String(5000 + i * 5) }),
+      );
+
+    it('runs the all-zero SELECT after a run that stored more than 10 strikes, and stays quiet when the OI is real', async () => {
+      mockSql
+        .mockResolvedValueOnce([{ cnt: 0 }])
+        .mockResolvedValueOnce([{ total: '11', nonzero: '11' }]);
+      stubFetch(elevenRows());
+
+      const res = mockResponse();
+      await handler(authRequest(), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({ status: 'success', stored: 11 });
+      // The COUNT, then the quality SELECT.
+      expect(mockSql).toHaveBeenCalledTimes(2);
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('raises the data-quality alert when all 11 stored rows have zero OI, and still answers 200 success', async () => {
+      mockSql
+        .mockResolvedValueOnce([{ cnt: 0 }])
+        .mockResolvedValueOnce([{ total: '11', nonzero: '0' }]);
+      stubFetch(elevenRows());
+
+      const res = mockResponse();
+      await handler(authRequest(), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({ status: 'success', stored: 11 });
+      expect(Sentry.setTag).toHaveBeenCalledWith(
+        'cron.job',
+        'fetch-oi-per-strike',
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Data quality alert: oi_per_strike has 11 rows but ALL values are zero/null for 2026-03-24',
+        'warning',
+      );
+    });
   });
 
   // ── Network error ───────────────────────────────────────
