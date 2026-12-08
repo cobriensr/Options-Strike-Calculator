@@ -90,7 +90,7 @@ function withTimeout<T>(
     }, timeoutMs);
   });
   return Promise.race([promise, timeout]).finally(() => {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
   });
 }
 
@@ -394,96 +394,91 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // Save to Postgres before responding (Vercel kills the function after res.json).
     // Retry the save up to 2 extra times — after a long Anthropic retry the first
     // Neon call can fail due to connection pressure / cold-start latency.
-    if (analysis) {
-      const DB_SAVE_ATTEMPTS = 3;
-      let saved = false;
-      for (let dbAttempt = 1; dbAttempt <= DB_SAVE_ATTEMPTS; dbAttempt++) {
-        try {
-          const db = getDb();
-          const date =
-            (context.selectedDate as string | undefined) ??
-            getETDateStr(new Date());
-          const entryTime =
-            (context.entryTime as string | undefined) ?? 'unknown';
-          const rows = await withDbRetry(
-            () => db`
-            SELECT id FROM market_snapshots WHERE date = ${date} AND entry_time = ${entryTime}
-          `,
-            2,
-            10_000,
-          );
-          const snapshotId = rows.length > 0 ? (rows[0]!.id as number) : null;
-          await saveAnalysis(
-            context,
-            analysis as Parameters<typeof saveAnalysis>[1],
-            snapshotId,
-            promptHash,
-          );
-          metrics.dbSave('analyses', true);
-          saved = true;
-          // Persist dark pool clusters alongside the analysis
-          if (darkPoolClusters && darkPoolClusters.length > 0) {
-            try {
-              await saveDarkPoolSnapshot({
-                date,
-                timestamp: new Date().toISOString(),
-                snapshotId,
-                spxPrice: (context.spx as number) ?? null,
-                clusters: darkPoolClusters,
-              });
-            } catch (error_) {
-              Sentry.captureException(error_, {
-                tags: { context: 'dark_pool_save' },
-              });
-              logger.error({ err: error_ }, 'dark pool snapshot save failed');
-            }
-          }
-          // Embed the analysis for historical retrieval (~500ms).
-          // Awaited to ensure completion before Vercel kills the runtime.
-          // Failures are logged but don't affect the response.
+    const DB_SAVE_ATTEMPTS = 3;
+    let saved = false;
+    for (let dbAttempt = 1; dbAttempt <= DB_SAVE_ATTEMPTS; dbAttempt++) {
+      try {
+        const db = getDb();
+        const date =
+          (context.selectedDate as string | undefined) ??
+          getETDateStr(new Date());
+        const entryTime =
+          (context.entryTime as string | undefined) ?? 'unknown';
+        const rows = await withDbRetry(
+          () => db`
+          SELECT id FROM market_snapshots WHERE date = ${date} AND entry_time = ${entryTime}
+        `,
+          2,
+          10_000,
+        );
+        const snapshotId = rows.length > 0 ? (rows[0]!.id as number) : null;
+        await saveAnalysis(
+          context,
+          analysis as Parameters<typeof saveAnalysis>[1],
+          snapshotId,
+          promptHash,
+        );
+        metrics.dbSave('analyses', true);
+        saved = true;
+        // Persist dark pool clusters alongside the analysis
+        if (darkPoolClusters && darkPoolClusters.length > 0) {
           try {
-            const summary = buildAnalysisSummary({
+            await saveDarkPoolSnapshot({
               date,
-              mode,
-              vix: context.vix != null ? Number(context.vix) : null,
-              vix1d: context.vix1d != null ? Number(context.vix1d) : null,
-              spx: context.spx != null ? Number(context.spx) : null,
-              structure: analysis!.structure,
-              confidence: analysis!.confidence,
-              suggestedDelta: analysis!.suggestedDelta ?? null,
-              hedge: analysis!.hedge?.recommendation ?? null,
-              vixTermShape: (context.vixTermSignal as string) ?? null,
-              gexRegime: (context.regimeZone as string) ?? null,
-              dayOfWeek: (context.dowLabel as string) ?? null,
+              timestamp: new Date().toISOString(),
+              snapshotId,
+              spxPrice: (context.spx as number) ?? null,
+              clusters: darkPoolClusters,
             });
-            const embedding = await generateEmbedding(summary);
-            if (embedding) {
-              await saveAnalysisEmbedding(date, entryTime, mode, embedding);
-            }
           } catch (error_) {
             Sentry.captureException(error_, {
-              tags: { context: 'analysis_embedding' },
+              tags: { context: 'dark_pool_save' },
             });
-            logger.error(
-              { err: error_ },
-              'analysis embedding generation failed',
-            );
-          }
-          break;
-        } catch (error_) {
-          logger.error(
-            { err: error_, attempt: dbAttempt },
-            'analyze DB save failed',
-          );
-          if (dbAttempt < DB_SAVE_ATTEMPTS) {
-            await new Promise((r) => setTimeout(r, 500 * dbAttempt));
+            logger.error({ err: error_ }, 'dark pool snapshot save failed');
           }
         }
+        // Embed the analysis for historical retrieval (~500ms).
+        // Awaited to ensure completion before Vercel kills the runtime.
+        // Failures are logged but don't affect the response.
+        try {
+          const summary = buildAnalysisSummary({
+            date,
+            mode,
+            vix: context.vix != null ? Number(context.vix) : null,
+            vix1d: context.vix1d != null ? Number(context.vix1d) : null,
+            spx: context.spx != null ? Number(context.spx) : null,
+            structure: analysis.structure,
+            confidence: analysis.confidence,
+            suggestedDelta: analysis.suggestedDelta ?? null,
+            hedge: analysis.hedge?.recommendation ?? null,
+            vixTermShape: (context.vixTermSignal as string) ?? null,
+            gexRegime: (context.regimeZone as string) ?? null,
+            dayOfWeek: (context.dowLabel as string) ?? null,
+          });
+          const embedding = await generateEmbedding(summary);
+          if (embedding) {
+            await saveAnalysisEmbedding(date, entryTime, mode, embedding);
+          }
+        } catch (error_) {
+          Sentry.captureException(error_, {
+            tags: { context: 'analysis_embedding' },
+          });
+          logger.error({ err: error_ }, 'analysis embedding generation failed');
+        }
+        break;
+      } catch (error_) {
+        logger.error(
+          { err: error_, attempt: dbAttempt },
+          'analyze DB save failed',
+        );
+        if (dbAttempt < DB_SAVE_ATTEMPTS) {
+          await new Promise((r) => setTimeout(r, 500 * dbAttempt));
+        }
       }
-      if (!saved) {
-        metrics.dbSave('analyses', false);
-        logger.error('analyze DB save exhausted all retries');
-      }
+    }
+    if (!saved) {
+      metrics.dbSave('analyses', false);
+      logger.error('analyze DB save exhausted all retries');
     }
     metrics.analyzeCall({
       model: usedModel,

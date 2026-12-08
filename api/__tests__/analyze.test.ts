@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _resetEnvCache } from '../_lib/env.js';
 import { mockRequest, mockResponse } from './helpers';
 
@@ -47,8 +47,22 @@ vi.mock('../_lib/db.js', () => ({
   formatGreekExposureForClaude: vi.fn().mockReturnValue(null),
   getSpotExposures: vi.fn().mockResolvedValue([]),
   formatSpotExposuresForClaude: vi.fn().mockReturnValue(null),
+  saveDarkPoolSnapshot: vi.fn().mockResolvedValue(undefined),
   withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
 }));
+
+// The dark pool block needs a UW key and a UW call; a partial mock lets a test
+// hand the handler clusters while every other fetcher stays real.
+vi.mock('../_lib/analyze-context-fetchers.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import('../_lib/analyze-context-fetchers.js')
+    >();
+  return {
+    ...actual,
+    fetchDarkPoolContext: vi.fn(actual.fetchDarkPoolContext),
+  };
+});
 
 vi.mock('../_lib/db-strike-helpers.js', () => ({
   getStrikeExposures: vi.fn().mockResolvedValue([]),
@@ -71,6 +85,7 @@ vi.mock('../_lib/embeddings.js', () => ({
   findSimilarAnalyses: vi.fn().mockResolvedValue([]),
   saveAnalysisEmbedding: vi.fn().mockResolvedValue(undefined),
   buildAnalysisSummary: vi.fn().mockReturnValue(''),
+  formatSimilarAnalysesBlock: vi.fn().mockReturnValue(''),
 }));
 
 vi.mock('../_lib/lessons.js', () => ({
@@ -224,8 +239,16 @@ import {
 } from '../_lib/db-strike-helpers.js';
 import { formatNopeForClaude } from '../_lib/db-nope.js';
 import { metrics, Sentry } from '../_lib/sentry.js';
+import logger from '../_lib/logger.js';
 import { runAnalysisPreCheck } from '../_lib/analyze-precheck.js';
 import { ANTHROPIC_CLIENT_DEFAULTS } from '../_lib/anthropic-call.js';
+import { fetchDarkPoolContext } from '../_lib/analyze-context-fetchers.js';
+import {
+  buildAnalysisSummary,
+  formatSimilarAnalysesBlock,
+  generateEmbedding,
+  saveAnalysisEmbedding,
+} from '../_lib/embeddings.js';
 
 /** Parse the final NDJSON line from the response chunks (skips keepalive pings). */
 function parseNdjsonResponse(res: {
@@ -285,6 +308,69 @@ const SAMPLE_ANALYSIS = {
   structureRationale: 'NCP ≈ NPP suggests balanced flow.',
 };
 
+const CHART_CONFIDENCE_KEYS = [
+  'marketTide',
+  'spxNetFlow',
+  'spyNetFlow',
+  'qqqNetFlow',
+  'periscope',
+  'netCharm',
+  'aggregateGex',
+  'periscopeCharm',
+  'darkPool',
+  'ivTermStructure',
+  'spxCandles',
+  'overnightGap',
+  'vannaExposure',
+  'pinRisk',
+  'skew',
+  'futuresContext',
+  'nopeSignal',
+  'deltaFlow',
+  'zeroGamma',
+  'netGexHeatmap',
+  'marketInternals',
+] as const;
+
+/** An analysis that passes `analysisResponseSchema`, unlike SAMPLE_ANALYSIS. */
+const VALID_ANALYSIS = {
+  mode: 'entry',
+  structure: 'IRON CONDOR',
+  confidence: 'HIGH',
+  suggestedDelta: 8,
+  reasoning: 'NCP and NPP are parallel, indicating a ranging day.',
+  chartConfidence: Object.fromEntries(
+    CHART_CONFIDENCE_KEYS.map((key) => [
+      key,
+      { signal: 'neutral', confidence: 'HIGH', note: 'steady' },
+    ]),
+  ),
+  observations: [],
+  strikeGuidance: null,
+  managementRules: null,
+  entryPlan: null,
+  risks: [],
+  hedge: null,
+  periscopeNotes: null,
+  structureRationale: 'NCP ≈ NPP suggests balanced flow.',
+  review: null,
+  imageIssues: [],
+};
+
+/** A dark pool cluster as `clusterDarkPoolTrades` returns it. */
+const DARK_POOL_CLUSTER = {
+  spyPriceLow: 565,
+  spyPriceHigh: 565.5,
+  spxApprox: 5650,
+  totalPremium: 12_000_000,
+  tradeCount: 2,
+  totalShares: 40_000,
+  buyerInitiated: 1,
+  sellerInitiated: 0,
+  neutral: 1,
+  latestTime: '2026-04-02T15:00:00.000Z',
+};
+
 /** Build a mock Anthropic SDK success response */
 function makeSDKResponse(analysis: Record<string, unknown>) {
   return {
@@ -322,6 +408,9 @@ describe('POST /api/analyze', () => {
     vi.mocked(getDb).mockImplementation(
       () => (async () => []) as unknown as ReturnType<typeof getDb>,
     );
+    // The embedding tests give generateEmbedding a vector; later tests must see
+    // the module default (no embedding, so no similar-analyses lookup or save).
+    vi.mocked(generateEmbedding).mockResolvedValue(null);
     // Clear shared Sentry mock call history between tests
     mockSentry.captureMessage.mockClear();
     mockSentry.captureException.mockClear();
@@ -1695,6 +1784,311 @@ describe('POST /api/analyze', () => {
       dayOfWeek: 'Wednesday',
     });
   });
+
+  // ── Request metric latch ─────────────────────────────────
+
+  it('records a refusal once when its NDJSON write throws into the outer catch', async () => {
+    mockFinalMessage.mockResolvedValue({
+      content: [],
+      usage: { input_tokens: 100, output_tokens: 0 },
+      stop_reason: 'refusal',
+    });
+    const record = vi.fn();
+    vi.spyOn(metrics, 'request').mockReturnValue(record);
+    const closed = new Error('closed');
+    const res = mockResponse();
+    vi.spyOn(res, 'write').mockImplementationOnce(() => {
+      throw closed;
+    });
+
+    await handler(mockRequest({ method: 'POST', body: makeBody() }), res);
+
+    // The 500 from the catch is swallowed by the latch: first call wins.
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledWith({ status: 422 });
+    expect(Sentry.captureException).toHaveBeenCalledWith(closed);
+    expect(parseNdjsonResponse(res)).toEqual({ error: 'closed' });
+  });
+
+  // ── Keepalive pings ──────────────────────────────────────
+
+  describe('keepalive pings', () => {
+    /** Run the handler to the pending Anthropic stream, then wait 30 s. */
+    async function runThroughOnePingInterval(
+      res: ReturnType<typeof mockResponse>,
+    ) {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      let finish!: (value: unknown) => void;
+      mockFinalMessage.mockReturnValue(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const handlerDone = handler(
+        mockRequest({ method: 'POST', body: makeBody() }),
+        res,
+      );
+      await vi.waitFor(() => {
+        expect(mockStream).toHaveBeenCalled();
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      finish(makeSDKResponse(SAMPLE_ANALYSIS));
+      await handlerDone;
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('writes a ping every 30 s while the stream is pending', async () => {
+      const res = mockResponse();
+
+      await runThroughOnePingInterval(res);
+
+      expect(res._chunks).toContain('{"ping":true}\n');
+      expect(res._status).toBe(200);
+      const json = parseNdjsonResponse(res) as {
+        analysis: typeof SAMPLE_ANALYSIS;
+      };
+      expect(json.analysis.structure).toBe('IRON CONDOR');
+    });
+
+    it('survives a ping whose write throws on a closed response', async () => {
+      const res = mockResponse();
+      vi.spyOn(res, 'write').mockImplementationOnce(() => {
+        throw new Error('closed');
+      });
+
+      await runThroughOnePingInterval(res);
+
+      // The failed ping never reached the buffer; the answer still did.
+      expect(res._chunks.join('')).not.toContain('ping');
+      expect(res._status).toBe(200);
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+      const json = parseNdjsonResponse(res) as {
+        analysis: typeof SAMPLE_ANALYSIS;
+      };
+      expect(json.analysis.structure).toBe('IRON CONDOR');
+    });
+  });
+
+  // ── Similar analyses ─────────────────────────────────────
+
+  it('adds the similar-analyses block after the cached block, uncached', async () => {
+    mockFinalMessage.mockResolvedValue(makeSDKResponse(SAMPLE_ANALYSIS));
+    vi.mocked(generateEmbedding).mockResolvedValue([0.1, 0.2]);
+    vi.mocked(formatSimilarAnalysesBlock).mockReturnValueOnce('SIMILAR_BLOCK');
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'POST', body: makeBody() }), res);
+
+    expect(res._status).toBe(200);
+    const params = mockStream.mock.calls[0]![0];
+    expect(params.system).toHaveLength(2);
+    expect(params.system[0].cache_control).toBeDefined();
+    expect(params.system[1].text).toBe('SIMILAR_BLOCK');
+    expect(params.system[1].cache_control).toBeUndefined();
+  });
+
+  // ── Schema-valid analysis ────────────────────────────────
+
+  it('persists a schema-valid analysis without the schema-mismatch metric', async () => {
+    mockFinalMessage.mockResolvedValue(makeSDKResponse(VALID_ANALYSIS));
+    const incrementSpy = vi.spyOn(metrics, 'increment');
+    const { saveAnalysis } = await import('../_lib/db.js');
+    vi.mocked(saveAnalysis).mockClear();
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'POST', body: makeBody() }), res);
+
+    expect(res._status).toBe(200);
+    const json = parseNdjsonResponse(res) as { analysis: unknown };
+    expect(json.analysis).toEqual(VALID_ANALYSIS);
+    expect(incrementSpy).not.toHaveBeenCalledWith('analyze.schema_mismatch');
+    expect(saveAnalysis).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(saveAnalysis).mock.calls[0]![1]).toEqual(VALID_ANALYSIS);
+  });
+
+  // ── Dark pool snapshot ───────────────────────────────────
+
+  describe('dark pool snapshot', () => {
+    const dayContext: Record<string, unknown> = {
+      ...makeBody().context,
+      selectedDate: '2026-04-02',
+    };
+
+    beforeEach(async () => {
+      const { saveDarkPoolSnapshot } = await import('../_lib/db.js');
+      vi.mocked(saveDarkPoolSnapshot).mockReset().mockResolvedValue(null);
+      vi.mocked(fetchDarkPoolContext).mockResolvedValueOnce({
+        darkPoolContext: 'DP',
+        darkPoolClusters: [DARK_POOL_CLUSTER],
+      });
+    });
+
+    it('saves the clusters with the spot beside the analysis', async () => {
+      mockFinalMessage.mockResolvedValue(makeSDKResponse(VALID_ANALYSIS));
+      const { saveDarkPoolSnapshot } = await import('../_lib/db.js');
+
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'POST',
+          body: makeBody({ context: dayContext }),
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(200);
+      expect(saveDarkPoolSnapshot).toHaveBeenCalledTimes(1);
+      expect(saveDarkPoolSnapshot).toHaveBeenCalledWith({
+        date: '2026-04-02',
+        timestamp: expect.any(String),
+        snapshotId: null,
+        spxPrice: 5700,
+        clusters: [DARK_POOL_CLUSTER],
+      });
+    });
+
+    it('saves a null spot when the context carries none', async () => {
+      mockFinalMessage.mockResolvedValue(makeSDKResponse(VALID_ANALYSIS));
+      const { saveDarkPoolSnapshot } = await import('../_lib/db.js');
+      const withoutSpot = { ...dayContext, spx: undefined };
+
+      await handler(
+        mockRequest({
+          method: 'POST',
+          body: makeBody({ context: withoutSpot }),
+        }),
+        mockResponse(),
+      );
+
+      expect(saveDarkPoolSnapshot).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(saveDarkPoolSnapshot).mock.calls[0]![0].spxPrice).toBe(
+        null,
+      );
+    });
+
+    it('still answers, and still embeds, when the snapshot save fails', async () => {
+      mockFinalMessage.mockResolvedValue(makeSDKResponse(VALID_ANALYSIS));
+      vi.mocked(generateEmbedding).mockResolvedValue([0.1, 0.2]);
+      vi.mocked(saveAnalysisEmbedding).mockClear();
+      const { saveDarkPoolSnapshot } = await import('../_lib/db.js');
+      const failure = new Error('dp down');
+      vi.mocked(saveDarkPoolSnapshot).mockRejectedValueOnce(failure);
+      const loggerError = vi.spyOn(logger, 'error');
+
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'POST',
+          body: makeBody({ context: dayContext }),
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(200);
+      const json = parseNdjsonResponse(res) as { analysis: unknown };
+      expect(json.analysis).toEqual(VALID_ANALYSIS);
+      expect(Sentry.captureException).toHaveBeenCalledWith(failure, {
+        tags: { context: 'dark_pool_save' },
+      });
+      expect(loggerError).toHaveBeenCalledWith(
+        { err: failure },
+        'dark pool snapshot save failed',
+      );
+      expect(saveAnalysisEmbedding).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // ── Analysis embedding ───────────────────────────────────
+
+  describe('analysis embedding', () => {
+    it('summarises the context figures and saves the vector', async () => {
+      mockFinalMessage.mockResolvedValue(makeSDKResponse(VALID_ANALYSIS));
+      vi.mocked(generateEmbedding).mockResolvedValue([0.1, 0.2]);
+      vi.mocked(buildAnalysisSummary).mockClear();
+      vi.mocked(saveAnalysisEmbedding).mockClear();
+      const context = { ...makeBody().context, selectedDate: '2026-04-02' };
+
+      await handler(
+        mockRequest({ method: 'POST', body: makeBody({ context }) }),
+        mockResponse(),
+      );
+
+      // The last summary is the save step's; the first came from the lookup.
+      expect(vi.mocked(buildAnalysisSummary).mock.calls.at(-1)![0]).toEqual({
+        date: '2026-04-02',
+        mode: 'entry',
+        vix: 18,
+        vix1d: 15,
+        spx: 5700,
+        structure: 'IRON CONDOR',
+        confidence: 'HIGH',
+        suggestedDelta: 8,
+        hedge: null,
+        vixTermShape: 'contango',
+        gexRegime: 'GREEN',
+        dayOfWeek: 'Friday',
+      });
+      expect(saveAnalysisEmbedding).toHaveBeenCalledTimes(1);
+      expect(saveAnalysisEmbedding).toHaveBeenCalledWith(
+        '2026-04-02',
+        'unknown',
+        'entry',
+        [0.1, 0.2],
+      );
+    });
+
+    it('reports a failed vector save and still answers', async () => {
+      mockFinalMessage.mockResolvedValue(makeSDKResponse(VALID_ANALYSIS));
+      vi.mocked(generateEmbedding).mockResolvedValue([0.1, 0.2]);
+      const failure = new Error('vector write failed');
+      vi.mocked(saveAnalysisEmbedding).mockRejectedValueOnce(failure);
+      const loggerError = vi.spyOn(logger, 'error');
+
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'POST', body: makeBody() }), res);
+
+      expect(res._status).toBe(200);
+      const json = parseNdjsonResponse(res) as { analysis: unknown };
+      expect(json.analysis).toEqual(VALID_ANALYSIS);
+      expect(Sentry.captureException).toHaveBeenCalledWith(failure, {
+        tags: { context: 'analysis_embedding' },
+      });
+      expect(loggerError).toHaveBeenCalledWith(
+        { err: failure },
+        'analysis embedding generation failed',
+      );
+    });
+
+    it('summarises null for every figure the context leaves out', async () => {
+      mockFinalMessage.mockResolvedValue(
+        makeSDKResponse({ ...VALID_ANALYSIS, suggestedDelta: null }),
+      );
+      vi.mocked(buildAnalysisSummary).mockClear();
+
+      await handler(
+        mockRequest({
+          method: 'POST',
+          body: makeBody({ context: { sigma: 0.15, hoursRemaining: 7 } }),
+        }),
+        mockResponse(),
+      );
+
+      expect(
+        vi.mocked(buildAnalysisSummary).mock.calls.at(-1)![0],
+      ).toMatchObject({
+        vix: null,
+        vix1d: null,
+        spx: null,
+        suggestedDelta: null,
+        vixTermShape: null,
+        gexRegime: null,
+        dayOfWeek: null,
+      });
+    });
+  });
 });
 
 // ── Pre-check integration tests ────────────────────────────────
@@ -1857,5 +2251,32 @@ describe('POST /api/analyze — pre-check integration', () => {
     expect(lastBlock.text).not.toContain('Additional Market Data');
 
     vi.useRealTimers();
+  });
+
+  it('clears the 90 s pre-check timer when the pre-check settles first', async () => {
+    // A timer left running holds the Fluid Compute instance's event loop for
+    // 90 s after a healthy request, so the race must always clear it.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      mockFinalMessage.mockResolvedValue(makeSDKResponse(SAMPLE_ANALYSIS));
+      vi.mocked(runAnalysisPreCheck).mockResolvedValue(null);
+
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'POST', body: makeBody() }), res);
+
+      expect(res._status).toBe(200);
+      const precheckCall = setTimeoutSpy.mock.calls.findIndex(
+        ([, ms]) => ms === 90_000,
+      );
+      expect(precheckCall).toBeGreaterThanOrEqual(0);
+      const precheckTimer = setTimeoutSpy.mock.results[precheckCall]!.value;
+      expect(clearTimeoutSpy).toHaveBeenCalledWith(precheckTimer);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
