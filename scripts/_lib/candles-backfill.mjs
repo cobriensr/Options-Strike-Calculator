@@ -379,9 +379,10 @@ function isIndexBar(bar) {
  * pairs, plus how many bars were left out. A bar is left out for an
  * unparseable start_time, a start_time on another ET day, prices or a volume
  * `isWellFormed` rejects, or a minute already taken (the first bar of a minute
- * wins, as in the live crons). `fetched` therefore equals kept + dropped.
+ * wins, as in the live ETF cron). `fetched` therefore equals kept + dropped.
  *
- * The live crons write every bar `?date=today` returns, tagged `today`. The
+ * The live ETF cron (fetch-etf-candles-1m.ts), and fetch-spx-candles-1m.ts
+ * until 2026-12, write every bar `?date=today` returns, tagged `today`. The
  * ET-day check is the backfill's own: UW documents the answer as the whole ET
  * day (its post-market bars fall on the next UTC date), so a bar on another
  * ET day is unexpected, and storing it under `date` would put one timestamp
@@ -436,8 +437,9 @@ export function toEtfRows(ticker, date, bars) {
  *
  * spx_schwab_price and ndx_schwab_price are NULL on every backfilled row. On a
  * live row from before the switch they hold the Schwab index price read
- * seconds after that minute closed ("use it for precise price level claims",
- * claude-tools.ts); the switched cron leaves them NULL, and no per-minute
+ * seconds after that minute closed (the get_spx_candles description in
+ * claude-tools.ts calls it "the Schwab SPX price recorded live on older
+ * rows"); the switched cron leaves them NULL, and no per-minute
  * Schwab price exists for these days. The day's close is a
  * day-level fact (outcomes.settlement), and putting it on every row would
  * claim a per-minute check that never happened. The readers handle NULL:
@@ -485,9 +487,12 @@ export function regularBars(bars, date) {
 }
 
 // ── Writes ─────────────────────────────────────────────────
-// storeRows (backfill-cli.mjs) writes DO NOTHING like the live crons: a closed
-// bar doesn't restate, so the 07-22 partial day keeps the rows the live cron
-// wrote that morning.
+// storeRows (backfill-cli.mjs) writes DO NOTHING, as the live ETF cron does
+// (the retired index cron did too): a closed bar doesn't restate, so the 07-22
+// partial day keeps the rows the live cron wrote that morning. The live index
+// cron now upserts Schwab's bars through the revision log, with fences that
+// leave a NULL-source row alone; INDEX_TARGET sets no source, so a row stored
+// here has a NULL one, and a later Schwab write never replaces it.
 
 /** Where etf rows go: etf_candles_1m, UNIQUE (ticker, timestamp) (migration #94). */
 export const ETF_TARGET = {

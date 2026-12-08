@@ -3840,13 +3840,13 @@ describe('buildAnalysisContext: coverage-fill', () => {
       },
     );
 
-    // The SPX candles feed carries a previous close of its own: the open of
-    // the first premarket bar, not the day's close. The gap never takes it.
+    // The SPX candles feed carries a previous close of its own: the prior
+    // session's last regular 1-minute close, not the stored settlement. The
+    // gap never takes it.
     describe('when the candles feed carries a different previous close', () => {
       const FEED_PREV_CLOSE = 5599;
 
       beforeEach(async () => {
-        process.env.UW_API_KEY = 'test-uw-key';
         const { fetchSPXCandles } = await import('../_lib/spx-candles.js');
         vi.mocked(fetchSPXCandles).mockResolvedValue({
           candles: [{ ts: '2026-04-10T13:30:00Z', close: 5705 } as never],
@@ -3856,7 +3856,6 @@ describe('buildAnalysisContext: coverage-fill', () => {
       });
 
       afterEach(async () => {
-        delete process.env.UW_API_KEY;
         const { fetchSPXCandles } = await import('../_lib/spx-candles.js');
         vi.mocked(fetchSPXCandles).mockResolvedValue({
           candles: [],
