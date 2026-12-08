@@ -14,12 +14,13 @@
 
 import { vi, beforeEach, describe, it, expect } from 'vitest';
 
-const { mockSql, mockGuard, mockSetCacheHeaders, mockIsMarketOpen } =
+const { mockSql, mockGuard, mockSetCacheHeaders, mockIsMarketOpen, mockDone } =
   vi.hoisted(() => ({
     mockSql: vi.fn(),
     mockGuard: vi.fn(),
     mockSetCacheHeaders: vi.fn(),
     mockIsMarketOpen: vi.fn(),
+    mockDone: vi.fn(),
   }));
 
 vi.mock('../_lib/db.js', () => ({
@@ -40,7 +41,7 @@ vi.mock('../_lib/sentry.js', () => ({
       fn: (s: { setTransactionName: (n: string) => void }) => unknown,
     ) => fn({ setTransactionName: () => undefined }),
   },
-  metrics: { request: () => () => undefined },
+  metrics: { request: () => mockDone },
 }));
 
 vi.mock('../_lib/logger.js', () => ({
@@ -72,6 +73,7 @@ beforeEach(() => {
   mockGuard.mockReset();
   mockGuard.mockResolvedValue(false);
   mockSetCacheHeaders.mockReset();
+  mockDone.mockReset();
   mockIsMarketOpen.mockReset();
   mockIsMarketOpen.mockReturnValue(true);
 });
@@ -360,6 +362,31 @@ describe('GET /api/periscope-strikes cache headers', () => {
     await handler(req, res as never);
     expect(res.statusCode).toBe(500);
     expect(mockSetCacheHeaders).not.toHaveBeenCalled();
+  });
+
+  it('answers 400 bad_datetime for a date and time the calendar rejects', async () => {
+    // DATE_RE only checks the shape, so 2026-02-30 passes it and
+    // ctWallClockToUtcIso is the one that rejects the roll-over date.
+    const { req, res } = makeReqRes({ date: '2026-02-30', time: '10:00' });
+    await handler(req, res as never);
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toEqual({ error: 'could not resolve date/time to UTC' });
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(mockSetCacheHeaders).not.toHaveBeenCalled();
+    expect(mockDone).toHaveBeenCalledWith({
+      status: 400,
+      error: 'bad_datetime',
+    });
+  });
+
+  it('answers 400 bad_date for a calendar-invalid date with no time', async () => {
+    const { req, res } = makeReqRes({ date: '2026-02-30' });
+    await handler(req, res as never);
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toEqual({ error: 'could not resolve date' });
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(mockSetCacheHeaders).not.toHaveBeenCalled();
+    expect(mockDone).toHaveBeenCalledWith({ status: 400, error: 'bad_date' });
   });
 
   it('sets no cache header on a 400 for a malformed date or time', async () => {

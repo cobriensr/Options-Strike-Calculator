@@ -211,6 +211,96 @@ describe('GET /api/periscope-lottery-feed', () => {
   });
 });
 
+describe('periscope-lottery-feed row serialization and query defaults', () => {
+  type SerializedFire = Record<string, unknown>;
+
+  it('serializes a fire the outcome cron has not filled in as nulls, not 0 or NaN', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        ...ROW,
+        greek_lvl_rank: null,
+        greek_chg_rank: null,
+        gex_dollars: null,
+        call_ratio: null,
+        qqq_net_prem_balance_30m: null,
+        entry_px: null,
+        vix: null,
+        peak_px: null,
+        peak_pct: null,
+        peak_time: null,
+        eod_close_px: null,
+        realized_r_peak: null,
+        realized_r_eod: null,
+        outcome_locked: false,
+      },
+    ]);
+    const res = mockResponse();
+    await handler(mockRequest({ query: {} }), res);
+    const fire = (res._json as { fires: SerializedFire[] }).fires[0]!;
+    for (const key of [
+      'greekLvlRank',
+      'greekChgRank',
+      'gexDollars',
+      'callRatio',
+      'qqqNetPremBalance30m',
+      'entryPx',
+      'vix',
+      'peakPx',
+      'peakPct',
+      'peakTime',
+      'eodClosePx',
+      'realizedRPeak',
+      'realizedREod',
+    ]) {
+      expect(fire[key], key).toBeNull();
+    }
+    expect(fire.outcomeLocked).toBe(false);
+  });
+
+  it('serializes TIMESTAMPTZ Date values (the Neon driver shape) as ISO strings', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        ...ROW,
+        fire_time: new Date('2026-05-18T18:43:12Z'),
+        peak_time: new Date('2026-05-18T19:01:47Z'),
+        created_at: new Date('2026-05-18T18:43:50Z'),
+      },
+    ]);
+    const res = mockResponse();
+    await handler(mockRequest({ query: {} }), res);
+    const fire = (res._json as { fires: SerializedFire[] }).fires[0]!;
+    expect(fire.fireTime).toBe('2026-05-18T18:43:12.000Z');
+    expect(fire.peakTime).toBe('2026-05-18T19:01:47.000Z');
+    expect(fire.createdAt).toBe('2026-05-18T18:43:50.000Z');
+  });
+
+  it('falls back to a limit of 100 for a non-numeric limit', async () => {
+    mockSql.mockResolvedValueOnce([]);
+    await handler(mockRequest({ query: { limit: 'abc' } }), mockResponse());
+    expect((mockSql.mock.calls[0] ?? []).at(-1)).toBe(100);
+  });
+
+  it('reads a request with no query object as every default (both types, limit 100, today)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // 22:00 ET on 05-18 is already 05-19 in UTC: only the ET date passes.
+      vi.setSystemTime(new Date('2026-05-19T02:00:00Z'));
+      mockSql.mockResolvedValueOnce([]);
+      const res = mockResponse();
+      await handler(mockRequest({ query: undefined }), res);
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        date: '2026-05-18',
+        fireType: 'both',
+        count: 0,
+      });
+      expect((mockSql.mock.calls[0] ?? []).at(-1)).toBe(100);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('periscope-lottery-feed pause flag', () => {
   it('scraper-era date: paused=false, no reason', async () => {
     mockSql.mockResolvedValueOnce([ROW]);

@@ -81,6 +81,15 @@ vi.mock('../_lib/periscope-format.js', async (importOriginal) => {
   };
 });
 
+// The decoder is real; it is wrapped only so a test can make it return what
+// the real one never does (a null panel), to pin the guards after the panel
+// loops.
+vi.mock('../_lib/periscope-gexbot.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../_lib/periscope-gexbot.js')>();
+  return { ...actual, decodeStrikes: vi.fn(actual.decodeStrikes) };
+});
+
 // Only `getETDateStr` is stubbed (one fixed date); the closed path needs the
 // real `etWallClockToUtcIso`. A test that needs the real `getETDateStr` swaps
 // it in with `useRealEtDate()`.
@@ -99,7 +108,11 @@ import { setCacheHeaders, isMarketOpen } from '../_lib/api-helpers.js';
 import { setClosedReadCache } from '../_lib/live-read-cache.js';
 import { computePeriscopeView } from '../_lib/periscope-format.js';
 import logger from '../_lib/logger.js';
-import { STALENESS_CUTOFF_MS } from '../_lib/periscope-gexbot.js';
+import {
+  STALENESS_CUTOFF_MS,
+  decodeStrikes,
+} from '../_lib/periscope-gexbot.js';
+import { guardOwnerOrGuestEndpoint } from '../_lib/guest-auth.js';
 import type { ClosedAnchors } from '../_lib/gexbot-queries.js';
 import { etWallClockToUtcIso, getETDateStr } from '../../src/utils/timezone.js';
 
@@ -433,6 +446,62 @@ describe('/api/periscope-map', () => {
     expect(res._status).toBe(200);
     const body = res._json as Record<string, unknown>;
     expect(body.priorAvailable).toBe(false);
+  });
+});
+
+describe('/api/periscope-map guards the panel loops', () => {
+  it('writes nothing and reads nothing when the owner-or-guest guard rejects', async () => {
+    vi.mocked(guardOwnerOrGuestEndpoint).mockResolvedValueOnce(true);
+    const res = await call();
+
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(mockGetClosedAnchors).not.toHaveBeenCalled();
+    // The guard mock writes nothing, so the response is untouched.
+    expect(res._json).toBeNull();
+    expect(res._status).toBe(200);
+    expect(setCacheHeaders).not.toHaveBeenCalled();
+    expect(setClosedReadCache).not.toHaveBeenCalled();
+  });
+
+  it('answers no_slot when a latest panel decodes to nothing', async () => {
+    // The real decoder always returns an array. This pins the guard after the
+    // latest-panel loop: a panel with no decoded rows is never handed on.
+    vi.mocked(decodeStrikes).mockReturnValueOnce(null as never);
+    const capturedAt = new Date(Date.now() - 30 * 1000);
+    queueFullResponse(capturedAt);
+    const res = await call();
+
+    expect(res._status).toBe(200);
+    expect(res._json).toEqual({
+      marketOpen: true,
+      asOf: null,
+      data: null,
+      reason: 'no_slot',
+      availableSlots: [],
+    });
+  });
+
+  it('serves the latest slice without a prior when a prior panel decodes to nothing', async () => {
+    // Same guard after the prior-panel loop: the prior is dropped, the latest
+    // slice is still served.
+    const actual = await vi.importActual<
+      typeof import('../_lib/periscope-gexbot.js')
+    >('../_lib/periscope-gexbot.js');
+    let calls = 0;
+    vi.mocked(decodeStrikes).mockImplementation((payload) => {
+      calls += 1;
+      // Calls 1-3 decode the latest panels, call 4 is the first prior panel.
+      return calls === 4 ? (null as never) : actual.decodeStrikes(payload);
+    });
+    const capturedAt = new Date(Date.now() - 30 * 1000);
+    queueFullResponse(capturedAt, { priorAndCone: true });
+    const res = await call();
+
+    expect(res._status).toBe(200);
+    const body = res._json as MapBody;
+    expect(body.data).not.toBeNull();
+    expect(body.priorAvailable).toBe(false);
+    expect(body.data!.priorCapturedAt).toBeNull();
   });
 });
 
