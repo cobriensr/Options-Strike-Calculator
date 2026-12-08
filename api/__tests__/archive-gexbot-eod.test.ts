@@ -414,6 +414,20 @@ describe('archive-gexbot-eod', () => {
     expect((res._json as Json).failed[0].reason).toBe('error: fetch failed');
   });
 
+  it('books a thrown non-Error as its string, as a retryable failure', async () => {
+    setTickers(['A']);
+    eod.requestEodReport.mockRejectedValue('boom');
+    const res = await run();
+    const json = res._json as Json;
+    // A string is not an abort and not object_without_metadata, so it retries
+    // (3 attempts) and the last reason is the one booked.
+    expect(eod.requestEodReport).toHaveBeenCalledTimes(3);
+    expect(json.failed).toEqual([{ ticker: 'A', reason: 'error: boom' }]);
+    expect(json.status).toBe('error');
+    expect(failureCaptures()).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('reports error (not success) when the row lookup rejects', async () => {
     eod.listStoredTickers.mockRejectedValue(new Error('connection lost'));
     const res = await run();
@@ -563,6 +577,25 @@ describe('archive-gexbot-eod', () => {
     );
     expect(json.leftover).toContain('C');
     expect(json.stopReason).toBe('quota');
+  });
+
+  it('puts a ticker in leftover when its index lookup outlives the 600 s cutoff', async () => {
+    setTickers(['A']);
+    // The lookup starts inside the budget (stop is still false) and ends past
+    // the cutoff, so the re-check books the budget stop itself.
+    eod.indexExistingObject.mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 650_000));
+      return 'absent' as const;
+    });
+    const res = await run();
+    const json = res._json as Json;
+    expect(json.stopReason).toBe('budget');
+    expect(json.leftover).toEqual(['A']);
+    expect(json.failed).toEqual([]);
+    expect(json.status).toBe('partial');
+    expect(eod.requestEodReport).not.toHaveBeenCalled();
+    expect(failureCaptures()).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('sends a post-abort store failure to failed, not leftover', async () => {
@@ -826,6 +859,57 @@ describe('archive-gexbot-eod', () => {
         expect(json.stopReason).toBe('budget');
         expect(vi.getTimerCount()).toBe(0);
       } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('does not start a retry wait when the abort lands just before it', async () => {
+      setTickers(['A']);
+      const controllers: AbortController[] = [];
+      const Real = AbortController;
+      vi.stubGlobal(
+        'AbortController',
+        class extends Real {
+          constructor() {
+            super();
+            controllers.push(this);
+          }
+        },
+      );
+      // The only code between the retry's abort check and its sleep is the
+      // budget check, which reads the clock: abort from there.
+      const realNow = Date.now.bind(Date);
+      let armed = false;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => {
+        if (armed) {
+          armed = false;
+          for (const c of controllers) c.abort();
+        }
+        return realNow();
+      });
+      try {
+        eod.requestEodReport.mockImplementation(async () => {
+          armed = true;
+          return http(503);
+        });
+        const json = (await run())._json as Json;
+        // Without the entry guard the wait would run its full 15 s on a
+        // listener that never fires, and book a retry.
+        expect(eod.requestEodReport).toHaveBeenCalledTimes(1);
+        expect(json.retried).toBe(0);
+        expect(mockWarn).not.toHaveBeenCalledWith(
+          expect.anything(),
+          'gexbot-eod retry',
+        );
+        expect(json.leftover).toEqual(['A']);
+        expect(json.leftoverAfterFailure).toEqual([
+          { ticker: 'A', reason: 'http_503' },
+        ]);
+        expect(json.failed).toEqual([]);
+        expect(json.stopReason).toBe('budget');
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        nowSpy.mockRestore();
         vi.unstubAllGlobals();
       }
     });

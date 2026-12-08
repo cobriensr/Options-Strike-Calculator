@@ -268,6 +268,56 @@ describe('archive-gexbot handler', () => {
     );
   });
 
+  it('normalises each row for Parquet and pages on the last id it read', async () => {
+    pendingByTable({ gexbot_api_capture: ['2026-03-23'] });
+    queueTableSql([
+      {
+        id: 1,
+        raw_response: '{"a":1}', // a TEXT column: kept as is
+        n: 5n, // a BIGINT column: Parquet gets a number
+        captured_at: new Date('2026-03-23T15:00:00.000Z'), // Date: ms
+        ticker: 'SPX',
+      },
+      { id: 2, raw_response: { a: 1 }, n: 7n }, // a parsed JSONB value
+    ]);
+    setupDrainingWriter();
+    const collected: Record<string, unknown>[] = [];
+    mockWriteParquet.mockImplementation(
+      async (_schema, rows: AsyncIterable<Record<string, unknown>>) => {
+        for await (const row of rows) collected.push(row);
+        const buffer = Buffer.from(`parquet-${collected.length}`);
+        return {
+          buffer,
+          bytes: buffer.length,
+          sha256: 'sha',
+          rowCount: collected.length,
+        };
+      },
+    );
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', headers: AUTH }), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({ status: 'success', rows: 2, failed: 0 });
+    expect(collected).toEqual([
+      {
+        id: 1,
+        raw_response: '{"a":1}',
+        n: 5,
+        captured_at: Date.parse('2026-03-23T15:00:00.000Z'),
+        ticker: 'SPX',
+      },
+      { id: 2, raw_response: '{"a":1}', n: 7 },
+    ]);
+    expect(typeof collected[0]?.n).toBe('number');
+    // Keyset paging: page 1 starts at id 0, page 2 after the last row's id.
+    const pageLastIds = mockSql.mock.calls
+      .slice(0, 2)
+      .map((c) => (c as unknown[]).at(-2));
+    expect(pageLastIds).toEqual([0, 2]);
+  });
+
   it('records partial status when one table archive throws', async () => {
     // snapshots succeeds, captures fails on put(). The parquet mock does not
     // drain the row stream, so no page reads are issued.

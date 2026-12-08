@@ -541,6 +541,43 @@ describe('cleanup-gexbot handler', () => {
     expect(deleteCutoffs()).toEqual(['2026-03-19']);
   });
 
+  it('reports a non-Error rejection by its string form and still cleans the other table', async () => {
+    // A driver or wrapper can reject with a bare string; the table's result
+    // must carry that text, not "[object Object]" or an empty message.
+    vi.mocked(listUnarchivedDates).mockResolvedValue(['2026-03-20']);
+    mockSql.mockRejectedValueOnce('dates down'); // snapshots dates: a string
+    scriptDates('2026-03-23', '2026-03-19'); // captures dates
+    mockSql.mockResolvedValueOnce([]); // captures DELETE
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(res._status).toBe(500);
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        results: [
+          expect.objectContaining({
+            table: 'gexbot_snapshots',
+            cutoff: null,
+            error: 'dates down',
+          }),
+          expect.objectContaining({
+            table: 'gexbot_api_capture',
+            cutoff: '2026-03-19',
+          }),
+        ],
+      }),
+      'cleanup-gexbot finished with failures',
+    );
+    expect(deleteCutoffs()).toEqual(['2026-03-19']);
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message:
+          'cleanup-gexbot failed for gexbot_snapshots (dates down; deleted 0 before failing)',
+      }),
+    );
+  });
+
   it('fails with a named error when the dates row is missing', async () => {
     mockSql.mockResolvedValueOnce([]); // snapshots dates SELECT: no row
     scriptDates('2026-03-23', null);

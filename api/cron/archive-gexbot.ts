@@ -198,11 +198,9 @@ async function* streamRows(
           out[key] = value;
         }
       }
+      lastId = Number(row.id);
       yield out;
     }
-    const lastRow = page.at(-1);
-    if (!lastRow) return;
-    lastId = Number(lastRow.id);
   }
 }
 
