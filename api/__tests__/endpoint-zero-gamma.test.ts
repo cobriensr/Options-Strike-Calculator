@@ -65,6 +65,8 @@ vi.mock('../_lib/logger.js', () => ({
 
 import handler from '../zero-gamma.js';
 import { guardOwnerOrGuestEndpoint } from '../_lib/guest-auth.js';
+import { isMarketOpen, setCacheHeaders } from '../_lib/api-helpers.js';
+import { zeroGammaQuerySchema } from '../_lib/validation.js';
 import { rejectIfRateLimited } from '../_lib/auth-helpers.js';
 import { Sentry } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
@@ -378,5 +380,128 @@ describe('GET /api/zero-gamma', () => {
       transient: true,
     });
     expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+
+  describe('driver value shapes', () => {
+    type Latest = {
+      ts: string;
+      zeroGamma: number | null;
+      confidence: number | null;
+      netGammaAtSpot: number | null;
+    };
+
+    function row(over: Record<string, unknown> = {}): Record<string, unknown> {
+      return {
+        ticker: 'SPX',
+        spot: '7105.25',
+        zero_gamma: '7102.5',
+        confidence: '0.82',
+        net_gamma_at_spot: '-150000000',
+        gamma_curve: [],
+        ts: '2026-04-23T14:30:00Z',
+        ...over,
+      };
+    }
+
+    async function latestFor(over: Record<string, unknown>): Promise<Latest> {
+      mockSql.mockResolvedValueOnce([row(over)]);
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET' }), res);
+      expect(res._status).toBe(200);
+      return (res._json as { latest: Latest }).latest;
+    }
+
+    it('serialises a Date timestamp (the Neon TIMESTAMPTZ shape) as ISO', async () => {
+      const latest = await latestFor({
+        ts: new Date('2026-04-23T14:30:00Z'),
+      });
+      expect(latest.ts).toBe('2026-04-23T14:30:00.000Z');
+    });
+
+    it('returns an unparsable timestamp string unchanged', async () => {
+      const latest = await latestFor({ ts: 'not-a-date' });
+      expect(latest.ts).toBe('not-a-date');
+    });
+
+    it('keeps null solver outputs as null, not 0', async () => {
+      // zero_gamma, confidence and net_gamma_at_spot are NULL when the solver
+      // found no crossing.
+      const latest = await latestFor({
+        zero_gamma: null,
+        confidence: null,
+        net_gamma_at_spot: null,
+      });
+      expect(latest.zeroGamma).toBeNull();
+      expect(latest.confidence).toBeNull();
+      expect(latest.netGammaAtSpot).toBeNull();
+    });
+
+    it('passes numeric driver values through', async () => {
+      const latest = await latestFor({
+        zero_gamma: 7102.5,
+        confidence: 0.82,
+        net_gamma_at_spot: -150_000_000,
+      });
+      expect(latest.zeroGamma).toBe(7102.5);
+      expect(latest.confidence).toBe(0.82);
+      expect(latest.netGammaAtSpot).toBe(-150_000_000);
+    });
+
+    it('reads a NaN NUMERIC as null rather than NaN', async () => {
+      const latest = await latestFor({ net_gamma_at_spot: 'NaN' });
+      expect(latest.netGammaAtSpot).toBeNull();
+    });
+  });
+
+  it('answers 200 with an empty payload for a date that has no rows', async () => {
+    mockSql.mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-04-23' } }),
+      res,
+    );
+    expect(res._status).toBe(200);
+    expect(res._json).toEqual({ latest: null, history: [] });
+  });
+
+  it('caches for 30 s (stale 60 s) while the market is open', async () => {
+    vi.mocked(isMarketOpen).mockReturnValueOnce(true);
+    vi.mocked(setCacheHeaders).mockClear();
+    mockSql.mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+    expect(res._status).toBe(200);
+    expect(setCacheHeaders).toHaveBeenCalledWith(res, 30, 60);
+  });
+
+  it('caches for 300 s (stale 60 s) while the market is closed', async () => {
+    vi.mocked(isMarketOpen).mockReturnValueOnce(false);
+    vi.mocked(setCacheHeaders).mockClear();
+    mockSql.mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+    expect(res._status).toBe(200);
+    expect(setCacheHeaders).toHaveBeenCalledWith(res, 300, 60);
+  });
+
+  it('answers 400 "Invalid query" when a failed parse carries no issue message', async () => {
+    // A real failed safeParse always carries an issue; this pins the fallback
+    // text for outside input (the guard stays; checked at the module seam).
+    const parseSpy = vi
+      .spyOn(zeroGammaQuerySchema, 'safeParse')
+      .mockReturnValueOnce({
+        success: false,
+        error: { issues: [] },
+      } as never);
+    try {
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET', query: {} }), res);
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({ error: 'Invalid query' });
+      expect(res._headers['Cache-Control']).toBe('no-store');
+      expect(mockSql).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });

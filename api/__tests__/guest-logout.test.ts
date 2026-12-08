@@ -1,13 +1,21 @@
 // @vitest-environment node
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mockRequest, mockResponse } from './helpers';
+
+// Spy on the Sentry capture only; the isolation scope and metrics stay real.
+const mockSentryCapture = vi.hoisted(() => ({ captureException: vi.fn() }));
+vi.mock('../_lib/sentry.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../_lib/sentry.js')>();
+  return { ...actual, Sentry: { ...actual.Sentry, ...mockSentryCapture } };
+});
 
 import handler from '../auth/guest-logout.js';
 
 const ORIGINAL_ENV = { ...process.env };
 
 beforeEach(() => {
+  mockSentryCapture.captureException.mockClear();
   process.env = { ...ORIGINAL_ENV };
   delete process.env.APP_URL;
   delete process.env.VERCEL;
@@ -72,4 +80,21 @@ describe('POST /api/auth/guest-logout', () => {
       }
     },
   );
+
+  it('answers 500 without the error message and captures an unexpected throw', async () => {
+    const headersSent = new Error('headers already sent');
+    const res = mockResponse();
+    res.setHeader = vi.fn(() => {
+      throw headersSent;
+    });
+
+    await handler(mockRequest({ method: 'POST' }), res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal server error' });
+    expect(mockSentryCapture.captureException).toHaveBeenCalledTimes(1);
+    expect(mockSentryCapture.captureException).toHaveBeenCalledWith(
+      headersSent,
+    );
+  });
 });

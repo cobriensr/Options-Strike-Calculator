@@ -42,6 +42,8 @@ vi.mock('../_lib/api-helpers.js', async () => {
 
 import handler from '../auth/callback.js';
 import { storeInitialTokens } from '../_lib/schwab.js';
+import { rejectIfRateLimited } from '../_lib/api-helpers.js';
+import { metrics } from '../_lib/sentry.js';
 
 describe('GET /api/auth/callback', () => {
   const originalEnv = process.env;
@@ -364,5 +366,58 @@ describe('GET /api/auth/callback', () => {
       'my-code',
       'https://myapp.vercel.app/api/auth/callback',
     );
+  });
+
+  it('stops a rate-limited callback before it touches the state nonce or the tokens', async () => {
+    process.env.OWNER_SECRET = 'secret';
+    const done = vi.fn();
+    const requestSpy = vi.spyOn(metrics, 'request').mockReturnValueOnce(done);
+    vi.mocked(rejectIfRateLimited).mockResolvedValueOnce(true);
+    const req = mockRequest({
+      query: { code: 'auth-code-123', state: 'nonce' },
+      headers: { host: 'example.com' },
+    });
+    const res = mockResponse();
+
+    await handler(req, res);
+
+    expect(rejectIfRateLimited).toHaveBeenCalledWith(
+      req,
+      res,
+      'auth-callback',
+      5,
+    );
+    expect(mockRedis.getdel).not.toHaveBeenCalled();
+    expect(storeInitialTokens).not.toHaveBeenCalled();
+    expect(done).toHaveBeenCalledWith({ status: 429 });
+    expect(res._headers['Set-Cookie']).toBeUndefined();
+    requestSpy.mockRestore();
+  });
+
+  it('answers 500 without the error message, captures it and sets no cookie when the token store throws', async () => {
+    process.env.OWNER_SECRET = 'secret';
+    const done = vi.fn();
+    const requestSpy = vi.spyOn(metrics, 'request').mockReturnValueOnce(done);
+    const upstashDown = new Error('upstash down');
+    vi.mocked(storeInitialTokens).mockRejectedValueOnce(upstashDown);
+    const res = mockResponse();
+
+    await handler(
+      mockRequest({
+        query: { code: 'auth-code-123', state: 'valid-state' },
+        headers: { host: 'example.com' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal server error' });
+    expect(mockSentryCapture.captureException).toHaveBeenCalledTimes(1);
+    expect(mockSentryCapture.captureException).toHaveBeenCalledWith(
+      upstashDown,
+    );
+    expect(done).toHaveBeenCalledWith({ status: 500, error: 'unhandled' });
+    expect(res._headers['Set-Cookie']).toBeUndefined();
+    requestSpy.mockRestore();
   });
 });
