@@ -73,6 +73,14 @@ class HandlerMetrics:
     For ``futures_trades`` it counts the prints in the failed batch,
     which overstates the bars actually lost.
 
+    ``held_rows``, ``held_since`` and ``held_retries`` are the gauges of a handler
+    that holds rows overnight (``NightHoldHandler``); they stay 0, None and 0 for
+    every other handler. ``held_rows`` is how many rows it holds now, unwritten,
+    and ``held_since`` the UTC time (ISO 8601) the oldest of them was held, None
+    while it holds none. ``held_retries`` counts the held writes that failed with
+    a transient error and were put back for a retry 60 s later. They are not on
+    ``/metrics`` yet.
+
     ``dupes_dropped`` and ``single_copy`` are the redundant-socket counters of
     the option-trade handlers (``option_trades`` and the Interval B/A
     handlers); they stay 0 for every other handler, and for these too while
@@ -122,6 +130,9 @@ class HandlerMetrics:
     interval_flush_max_s: float = 0.0
     interval_batch_max: int = 0
     interval_queue_hwm: int = 0
+    held_rows: int = 0
+    held_since: str | None = None
+    held_retries: int = 0
 
 
 @dataclass
