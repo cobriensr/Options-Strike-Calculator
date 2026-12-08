@@ -19,6 +19,7 @@
  */
 
 import {
+  MINUTE_MS,
   closedSchwabBars,
   haltMinutes,
   ohlcDiffers,
@@ -30,17 +31,28 @@ import {
   type StoredSymbol,
 } from './index-bar-rules.js';
 import { schwabRow, volumeFor } from './index-candles-live.js';
-import { isAllZero, type SettleCandle } from './schwab-minute-bars.js';
+import {
+  isAllZero,
+  sessionBars,
+  type SettleCandle,
+} from './schwab-minute-bars.js';
 
-const MINUTE_MS = 60_000;
+/**
+ * The most halt minutes a session may have and still be complete. A market-wide
+ * halt steps by 15 minutes, so 30 allows two. More is not a halt: it is a
+ * partial Schwab answer during a gap in `etf_candles_1m`, and it must not read
+ * as complete and stay quiet.
+ */
+export const MAX_HALT_MINUTES = 30;
 
 export interface SettleSessionInput {
   symbol: StoredSymbol;
   /** ET trading day, `YYYY-MM-DD`. */
   day: string;
   /**
-   * The session's Schwab bars (`sessionBars`: regular session only, one per
-   * minute), all-zero bars included.
+   * The session's Schwab bars (`sessionBars`), all-zero bars included. The
+   * settle windows them to the session again, so a stray bar outside it does
+   * not count.
    */
   bars: readonly SettleCandle[];
   /** `etf_candles_1m`'s bars for the session, keyed by the bar's start in epoch ms. */
@@ -53,7 +65,11 @@ export interface SettleSessionPlan {
   status: 'complete' | 'incomplete';
   /** One `schwab` row per planned bar, oldest first. Empty when incomplete. */
   rows: IndexBarRow[];
-  /** Minutes (epoch ms, oldest first) that neither Schwab nor the ETF has a bar for. */
+  /**
+   * Minutes (epoch ms, oldest first) that neither Schwab nor the ETF has a bar
+   * for. Empty when there are more than `MAX_HALT_MINUTES` of them or Schwab
+   * has no bar at all: they count as `missing` then.
+   */
   haltMinutes: number[];
   /** Minutes with no usable Schwab bar that are not halt minutes. */
   missing: number[];
@@ -82,19 +98,24 @@ export interface SettleSessionPlan {
  * and could not fill, so its minute is missing, never a halt minute. A session
  * Schwab returned no bar at all for is incomplete, with every regular minute
  * missing: a market-wide halt lasts minutes, so an empty answer is a data
- * problem, not a day of halt minutes.
+ * problem, not a day of halt minutes. So is a session with more than
+ * `MAX_HALT_MINUTES` halt minutes: they count as missing.
  *
  * Complete: one `schwab` row per bar, skipping a minute whose stored row has a
  * NULL `source`. Volume is the ETF bar's when it is not NULL, else the stored
- * row's, else 0. Incomplete: no rows; the report carries what is wrong.
- * `haltMinutes` is filled for a session that has at least one Schwab bar.
- * `day` must be a trading day: the caller takes it from `settleSessions`.
+ * row's, else 0. A halt minute plans no row, so a stored row there is left as
+ * it is and is not healed. Incomplete: no rows; the report carries what is
+ * wrong. `day` must be a trading day: the caller takes it from
+ * `settleSessions`.
  */
 export function planSettleSession(
   input: SettleSessionInput,
 ): SettleSessionPlan {
-  const { symbol, day, bars, etf, stored } = input;
+  const { symbol, day, etf, stored } = input;
   const minutes = regularMinutes(day);
+  // Only the session's own bars count: a stray bar outside it (flat bars after
+  // a half day's close, say) must not add to `zeroBars` or make an untrusted run.
+  const bars = sessionBars(input.bars, [day]).bySession.get(day) ?? [];
   if (bars.length === 0) {
     return {
       status: 'incomplete',
@@ -112,21 +133,23 @@ export function planSettleSession(
   const byMinute = new Map(usable.map((c) => [c.datetime, c]));
 
   const halts = haltMinutes(minutes, returned, etf);
-  const halted = new Set(halts);
+  // Past the cap a gap is no halt: its minutes are missing like any other.
+  const halted = new Set(halts.length > MAX_HALT_MINUTES ? [] : halts);
   const missing = minutes.filter((m) => !byMinute.has(m) && !halted.has(m));
   const untrusted = [...untrustedMinutes(usable, etf)].sort((a, b) => a - b);
-  const zeroBars = bars.length - usable.length;
 
   const plan: SettleSessionPlan = {
     status: 'incomplete',
     rows: [],
-    haltMinutes: halts,
+    haltMinutes: [...halted],
     missing,
     untrusted,
-    zeroBars,
+    zeroBars: bars.length - usable.length,
     revisedSchwab: [],
     healed: [],
   };
+  // `zeroBars` needs no check of its own: `returned` keeps a zero bar out of
+  // the halt set and `byMinute` leaves it out, so its minute is missing.
   if (missing.length > 0 || untrusted.length > 0) return plan;
 
   plan.status = 'complete';

@@ -20,6 +20,7 @@
  */
 
 import {
+  MINUTE_MS,
   ohlcDiffers,
   regularMinutes,
   type EtfBar,
@@ -39,8 +40,6 @@ export const REWRITE_MINUTES = 10;
 
 /** The streak alert watches this many of the latest closed minutes. */
 export const STREAK_MINUTES = 5;
-
-const MINUTE_MS = 60_000;
 
 export interface LiveSymbolInput {
   symbol: StoredSymbol;

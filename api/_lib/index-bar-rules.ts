@@ -107,7 +107,8 @@ export const INDEX_ROW_COLUMNS = [
 
 // ── The regular session ─────────────────────────────────────
 
-const MINUTE_MS = 60_000;
+/** One minute in ms: the spacing of the bars here and in their callers. */
+export const MINUTE_MS = 60_000;
 
 /**
  * Every regular minute start (epoch ms) of ET day `day`, from the 09:30 ET

@@ -18,6 +18,7 @@ import { cashSessionMinutes } from '../../src/data/marketHours.js';
 import { regularMinutes } from '../_lib/index-bar-rules.js';
 import type { BarSource, EtfBar, StoredBar } from '../_lib/index-bar-rules.js';
 import {
+  MAX_HALT_MINUTES,
   planFillPass,
   planSettleSession,
   type SettleSessionInput,
@@ -209,10 +210,13 @@ describe('planSettleSession', () => {
   });
 
   it('counts a minute missing from Schwab and the ETF as a halt minute', () => {
+    // A fallback row is stored for the halt minute: the settle leaves it as it is.
+    const stored = mapOf([storedAt(at(100), 'etf_live')]);
     const plan = planSettleSession(
       input({
         bars: barsFor(FULL, [], [at(100)]),
         etf: etfFor(FULL, [at(100)]),
+        stored,
       }),
     );
     expect(plan.status).toBe('complete');
@@ -220,8 +224,45 @@ describe('planSettleSession', () => {
     expect(plan.missing).toEqual([]);
     expect(plan.rows).toHaveLength(389);
     expect(plan.rows.map((r) => r.timestamp)).not.toContain(iso(100));
-    // A halt minute gets no row, so nothing is healed there.
+    // A halt minute gets no row, so nothing is healed there, not even a
+    // stored etf_live row.
     expect(plan.healed).toEqual(FULL.filter((ts) => ts !== at(100)));
+  });
+
+  it('writes nothing for a session with more than 30 halt minutes', () => {
+    expect(MAX_HALT_MINUTES).toBe(30);
+    const halted = (count: number): number[] => FULL.slice(100, 100 + count);
+
+    // 30 halt minutes (two 15-minute halt steps) still count as complete.
+    const atCap = planSettleSession(
+      input({
+        bars: barsFor(FULL, [], halted(30)),
+        etf: etfFor(FULL, halted(30)),
+      }),
+    );
+    expect(atCap.status).toBe('complete');
+    expect(atCap.haltMinutes).toEqual(halted(30));
+    expect(atCap.missing).toEqual([]);
+    expect(atCap.rows).toHaveLength(360);
+
+    // 31 is a partial Schwab answer during an ETF gap: the halt minutes count
+    // as missing and nothing is written.
+    const overCap = planSettleSession(
+      input({
+        bars: barsFor(FULL, [], halted(31)),
+        etf: etfFor(FULL, halted(31)),
+      }),
+    );
+    expect(overCap).toEqual({
+      status: 'incomplete',
+      rows: [],
+      haltMinutes: [],
+      missing: halted(31),
+      untrusted: [],
+      zeroBars: 0,
+      revisedSchwab: [],
+      healed: [],
+    });
   });
 
   it('writes nothing for a session Schwab returned no bars for', () => {
@@ -257,14 +298,15 @@ describe('planSettleSession', () => {
     expect(half.missing).toEqual(HALF);
   });
 
-  it('keeps the halt-minute rule for a session with one Schwab bar', () => {
+  it('writes nothing for a session with one Schwab bar and 389 halt minutes', () => {
+    // One bar is not "no bars", but 389 halt minutes is far past the cap.
     const plan = planSettleSession(
       input({ bars: barsFor([at(0)]), etf: new Map() }),
     );
-    expect(plan.status).toBe('complete');
-    expect(plan.rows).toHaveLength(1);
-    expect(plan.haltMinutes).toEqual(FULL.slice(1));
-    expect(plan.missing).toEqual([]);
+    expect(plan.status).toBe('incomplete');
+    expect(plan.rows).toEqual([]);
+    expect(plan.haltMinutes).toEqual([]);
+    expect(plan.missing).toEqual(FULL.slice(1));
   });
 
   it('treats an all-zero bar as missing', () => {
@@ -291,6 +333,45 @@ describe('planSettleSession', () => {
       haltMinutes: [],
       zeroBars: 1,
     });
+  });
+
+  it('reports a run of all-zero bars as missing, not as an untrusted run', () => {
+    const run = [at(100), at(101), at(102)];
+    const plan = planSettleSession(
+      input({ bars: barsFor(FULL, run.map(zeroAt)) }),
+    );
+    // The ETF moves at those minutes, yet the zero bars are not a flat run:
+    // they are dropped before the trust check and their minutes are missing.
+    expect(plan).toMatchObject({
+      status: 'incomplete',
+      rows: [],
+      untrusted: [],
+      missing: run,
+      haltMinutes: [],
+      zeroBars: 3,
+    });
+  });
+
+  it('ignores bars outside the regular session', () => {
+    // A half day: Schwab's bars after the 13:00 close are flat, and the ETF
+    // keeps moving in extended hours. They are not part of the session.
+    const after = [halfAt(210), halfAt(211), halfAt(212)];
+    const etf = etfFor([...HALF, ...after, halfAt(213)]);
+    const plan = planSettleSession(
+      input({
+        day: HALF_DAY,
+        bars: [
+          ...barsFor(HALF),
+          ...after.map((ts) => flatAt(ts)),
+          zeroAt(halfAt(213)),
+        ],
+        etf,
+      }),
+    );
+    expect(plan.status).toBe('complete');
+    expect(plan.untrusted).toEqual([]);
+    expect(plan.zeroBars).toBe(0);
+    expect(plan.rows).toHaveLength(210);
   });
 
   it('writes nothing for a session with an untrusted flat run', () => {
