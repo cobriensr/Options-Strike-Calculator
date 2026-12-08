@@ -533,19 +533,26 @@ describe('useAnalysisContext', () => {
     expect(strike5700!.totalOI).toBe(22000);
   });
 
-  it('returns topOIStrikes from calls only when puts is empty', () => {
+  // A chain missing a side (Schwab can omit a put or call map, and the chain
+  // endpoint now answers 200 with that side empty) must send no OI ranking:
+  // ranking one side alone would print its missing side as "Put: 0" /
+  // "Call: 0", which reads as a real zero.
+  it('returns undefined topOIStrikes when puts is empty', () => {
     const chain = makeChain({
       puts: [],
       calls: [makeChainStrike({ strike: 5700, delta: 0.5, oi: 10000 })],
     });
-    // Empty arrays are truthy, so getTopOIStrikes is called and returns
-    // call-only strikes.
     const ctx = compute({ chain });
-    expect(ctx.topOIStrikes).toBeDefined();
-    expect(ctx.topOIStrikes).toHaveLength(1);
-    const first = ctx.topOIStrikes!.at(0);
-    expect(first?.callOI).toBe(10000);
-    expect(first?.putOI).toBe(0);
+    expect(ctx.topOIStrikes).toBeUndefined();
+  });
+
+  it('returns undefined topOIStrikes when calls is empty', () => {
+    const chain = makeChain({
+      puts: [makeChainStrike({ strike: 5700, delta: -0.5, oi: 12000 })],
+      calls: [],
+    });
+    const ctx = compute({ chain });
+    expect(ctx.topOIStrikes).toBeUndefined();
   });
 
   // ── 11. skewMetrics computation ───────────────────────────

@@ -193,7 +193,7 @@ export function useAnalysisContext({
         // unchanged and the server keeps printing NONE for them.
         ...(events === undefined ? { eventsUnknown: true } : {}),
         topOIStrikes:
-          chain?.puts && chain?.calls && results?.spot
+          chain?.puts?.length && chain?.calls?.length && results?.spot
             ? getTopOIStrikes(chain.puts, chain.calls, results.spot, 5)
             : undefined,
         skewMetrics: (() => {
