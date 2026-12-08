@@ -411,4 +411,12 @@ export default withDbReader(
   },
 );
 
-export const _internal = { deriveSeverity, shapeRow, buildSummary };
+// parseTimeToMinutes is here for its own table test only. Authorized by the
+// coverage-gaps whole-app spec (2026-12-06), which allows exporting a pure
+// private helper for that.
+export const _internal = {
+  deriveSeverity,
+  shapeRow,
+  buildSummary,
+  parseTimeToMinutes,
+};

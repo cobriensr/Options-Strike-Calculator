@@ -297,6 +297,73 @@ describe('GET /api/interval-ba-alerts', () => {
     expect(alert.top_trade_executed_at).toBeNull();
     expect(alert.underlying_price).toBeNull();
   });
+
+  it('reads numbers and ISO strings the same as the driver strings and Dates', async () => {
+    // The driver's production shapes are a numeric string and a Date; a number
+    // or an ISO string must come out the same.
+    mockSql.mockResolvedValue([
+      {
+        ...RAW_ROW,
+        id: 42,
+        strike: 7360,
+        ratio_pct: 71.23,
+        ask_premium: 950000,
+        total_premium: 1330000,
+        top_trade_premium: 408480,
+        underlying_price: 7355,
+        expiry: '2026-05-12T00:00:00.000Z',
+        bucket_start: '2026-05-12T17:05:00.000Z',
+        bucket_end: '2026-05-12T17:10:00.000Z',
+        fired_at: '2026-05-12T17:06:24Z',
+        top_trade_executed_at: '2026-05-12T17:06:23Z',
+      },
+    ]);
+    const res = mockResponse();
+    await getHandler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._status).toBe(200);
+    const body = res._json as { alerts: Record<string, unknown>[] };
+    const alert = body.alerts[0]!;
+    expect(alert.id).toBe(42);
+    expect(alert.strike).toBe(7360);
+    expect(alert.ratio_pct).toBe(71.23);
+    expect(alert.ask_premium).toBe(950000);
+    expect(alert.total_premium).toBe(1330000);
+    expect(alert.top_trade_premium).toBe(408480);
+    expect(alert.underlying_price).toBe(7355);
+    expect(alert.severity).toBe('extreme');
+    // An ISO expiry string is cut to its date; the other strings pass through.
+    expect(alert.expiry).toBe('2026-05-12');
+    expect(alert.bucket_start).toBe('2026-05-12T17:05:00.000Z');
+    expect(alert.bucket_end).toBe('2026-05-12T17:10:00.000Z');
+    expect(alert.fired_at).toBe('2026-05-12T17:06:24Z');
+    expect(alert.top_trade_executed_at).toBe('2026-05-12T17:06:23Z');
+  });
+
+  it('falls back to 0, an empty string and null for values of no known shape', async () => {
+    // A mocked row: the real columns are NOT NULL or Dates, so these shapes
+    // never leave Postgres, but a driver change must not crash the feed.
+    mockSql.mockResolvedValue([
+      {
+        ...RAW_ROW,
+        total_premium: null,
+        bucket_end: undefined,
+        fired_at: null,
+        top_trade_executed_at: 5,
+      },
+    ]);
+    const res = mockResponse();
+    await getHandler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._status).toBe(200);
+    const body = res._json as { alerts: Record<string, unknown>[] };
+    const alert = body.alerts[0]!;
+    expect(alert.total_premium).toBe(0);
+    expect(alert.severity).toBe('warning');
+    expect(alert.bucket_end).toBe('');
+    expect(alert.fired_at).toBe('');
+    expect(alert.top_trade_executed_at).toBeNull();
+  });
 });
 
 describe('severity derivation', () => {

@@ -404,9 +404,115 @@ describe('GET /api/interval-ba-feed', () => {
     const body = res._json as { alerts: Array<unknown> };
     expect(body.alerts).toHaveLength(1);
   });
+
+  it.each([
+    ['250000', 250000],
+    ['-5', 0],
+    ['abc', 0],
+  ])(
+    '?minPremium=%s binds %s as the premium floor',
+    async (minPremium, bound) => {
+      mockSql.mockResolvedValue([]);
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          query: { date: '2026-03-27', minPremium },
+        }),
+        res,
+      );
+      expect(res._status).toBe(200);
+      const call = mockSql.mock.calls.at(-1) as unknown[];
+      const params = call.slice(1) as Array<unknown>;
+      expect(params).toContain(bound);
+      // A negative or non-numeric floor never reaches the query as is.
+      expect(params).not.toContain(-5);
+      expect(params.some((p) => typeof p === 'number' && Number.isNaN(p))).toBe(
+        false,
+      );
+    },
+  );
+
+  it('answers 400 for a calendar-invalid date that passes the format check', async () => {
+    // 2026-02-31 matches YYYY-MM-DD but rolls over, so no CT wall-clock
+    // instant exists for it.
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-02-31' } }),
+      res,
+    );
+    expect(res._status).toBe(400);
+    expect(res._json).toEqual({ error: 'invalid date' });
+    expect(mockSql).not.toHaveBeenCalled();
+  });
+
+  it('preserves null top-trade fields and underlying price', async () => {
+    mockSql.mockResolvedValue([
+      {
+        ...RAW_ROW,
+        top_trade_premium: null,
+        top_trade_executed_at: null,
+        underlying_price: null,
+      },
+    ]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-03-27' } }),
+      res,
+    );
+    expect(res._status).toBe(200);
+    const alert = (res._json as { alerts: Record<string, unknown>[] })
+      .alerts[0]!;
+    expect(alert.top_trade_premium).toBeNull();
+    expect(alert.top_trade_executed_at).toBeNull();
+    expect(alert.underlying_price).toBeNull();
+  });
+
+  it('counts a row with no total premium as 0 and a warning', async () => {
+    // A mocked row: the column is NOT NULL, but a driver change must not turn
+    // the whole feed into NaN.
+    mockSql.mockResolvedValue([{ ...RAW_ROW, total_premium: null }]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-03-27' } }),
+      res,
+    );
+    expect(res._status).toBe(200);
+    const body = res._json as {
+      alerts: Record<string, unknown>[];
+      summary: { total_premium: number; warning: number };
+    };
+    expect(body.alerts[0]!.total_premium).toBe(0);
+    expect(body.alerts[0]!.severity).toBe('warning');
+    expect(body.summary.total_premium).toBe(0);
+    expect(body.summary.warning).toBe(1);
+  });
 });
 
 describe('shapeRow', () => {
+  it('passes ISO strings through and cuts the expiry to its date', () => {
+    const shaped = _internal.shapeRow({
+      ...RAW_ROW,
+      expiry: '2026-03-27T00:00:00.000Z',
+      bucket_start: '2026-03-27T17:05:00.000Z',
+      bucket_end: '2026-03-27T17:10:00.000Z',
+      fired_at: '2026-03-27T17:06:24Z',
+    });
+    expect(shaped.expiry).toBe('2026-03-27');
+    expect(shaped.bucket_start).toBe('2026-03-27T17:05:00.000Z');
+    expect(shaped.bucket_end).toBe('2026-03-27T17:10:00.000Z');
+    expect(shaped.fired_at).toBe('2026-03-27T17:06:24Z');
+  });
+
+  it('turns a timestamp of no known shape into an empty string', () => {
+    // Mock-only: the columns are NOT NULL TIMESTAMPTZ and arrive as Dates.
+    const shaped = _internal.shapeRow({
+      ...RAW_ROW,
+      bucket_end: undefined as unknown as string,
+    });
+    expect(shaped.bucket_end).toBe('');
+  });
+
   it('coerces BIGSERIAL id string to number', () => {
     // Neon's serverless driver returns BIGINT as a string to preserve
     // precision. The FeedAlert contract types id as number, so the
@@ -416,6 +522,20 @@ describe('shapeRow', () => {
     const shaped = _internal.shapeRow({ ...RAW_ROW, id: '12345' });
     expect(shaped.id).toBe(12345);
     expect(typeof shaped.id).toBe('number');
+  });
+});
+
+describe('parseTimeToMinutes', () => {
+  it.each([
+    ['00:00', 0],
+    ['08:30', 510],
+    ['15:00', 900],
+    ['23:59', 1439],
+    // The handler's TIME_RE check keeps these out; the helper still reads a
+    // missing minutes part as 0.
+    ['8', 480],
+  ])('%s is %i minutes after midnight', (time, minutes) => {
+    expect(_internal.parseTimeToMinutes(time)).toBe(minutes);
   });
 });
 
