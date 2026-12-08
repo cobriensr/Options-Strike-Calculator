@@ -1,107 +1,88 @@
 /**
  * GET /api/cron/fetch-spx-candles-1m
  *
- * Fetches 1-minute OHLCV candles for both SPX and NDX from the Unusual
- * Whales API and stores them in the index_candles_1m table tagged with
- * the appropriate symbol. Runs every minute during market hours
- * (13-21 UTC, Mon-Fri) alongside fetch-gex-0dte so each GEX snapshot
- * has a matching price bar.
+ * Stores Schwab's own 1-minute `$SPX` and `$NDX` bars in index_candles_1m
+ * (symbols SPX and NDX) a few seconds after each minute closes. Spec:
+ * docs/superpowers/specs/2026-12-05-index-candles-schwab-design.md, section 2.
+ * It runs every minute 13-21 UTC on weekdays, and cronGuard's default gate
+ * keeps it to 09:25 ET through the close + 5 min. The file name stays for the
+ * schedule and the Sentry monitor slug.
  *
- * SPY → SPX / QQQ → NDX translation: Cboe and Nasdaq prohibit external
- * distribution of proprietary index OHLC (SPX, VIX, RUT, NDX, etc.) via
- * API — only their web platforms are allowed. We fetch the corresponding
- * ETF candles (SPY, QQQ) and multiply by the live index/ETF ratio
- * (fetched from Schwab each run) to produce accurate index bars. A
- * hardcoded multiplier was wrong once SPX passed ~6000; the dynamic
- * ratio self-corrects regardless of index level and tracks dividend
- * basis drift over time.
+ * Timing. Vercel starts the job about 48 s into each minute (runtime logs,
+ * 2026-12-07), while that minute's bar is still forming. After cronGuard the
+ * run waits for the next minute to start, plus 2 s and a random 0-3 s
+ * (`waitForMinuteBoundary`, which replaces cronJitter here), so the bar that
+ * just closed is stored about 3-6 s after its close. From the end of the wait,
+ * every Schwab and UW call gets a deadline from one 30 s budget, at most 10 s a
+ * call; a call with no budget left is not made, and a missed deadline counts
+ * as a failed call. The wait (25 s at most), the budget and the DB writes fit
+ * the function's 120 s maxDuration (vercel.json). A run before 09:31 ET, when
+ * no regular minute has closed yet, returns 'ok' with reason 'before_open'
+ * and calls nothing.
  *
- * The cron file name remains `fetch-spx-candles-1m` for cron-schedule
- * stability; despite the name it now ingests both symbols. The two
- * symbol flows run sequentially (SPX, then NDX) with per-symbol error
- * isolation — an NDX Schwab failure does not block SPX, and vice versa.
- * Sequential execution keeps this handler from acquiring two UW
- * concurrency slots simultaneously, which used to put it at the back
- * of the global semaphore queue on busy minutes and trip
- * `MAX_ACQUIRE_ATTEMPTS` saturation alerts (Sentry issue 79). The added
- * latency is ~1 s and well under the cron's 60 s wall budget.
+ * What is stored. Regular-session minutes only, 09:30 ET to the minute before
+ * the close (13:00 ET on a half day): no pre- or post-market rows, and the
+ * anchor columns stay NULL. Each run reads today's stored regular rows once,
+ * then per symbol, SPX then NDX (one UW concurrency slot at a time):
+ *   - Schwab /pricehistory answers the whole day. Only closed bars count, and
+ *     its newest bar waits until a later bar proves it final
+ *     (`closedSchwabBars`).
+ *   - UW /stock/{SPY|QQQ}/ohlc/1m gives the closed ETF bars: each row's
+ *     volume, and the fallback's bar. UW's newest bar is still forming
+ *     whatever our clock says, so a bar counts only when it starts before
+ *     both the run's minute and UW's newest.
+ *   - `decideLiveWrites` decides every closed minute of the day: a trusted
+ *     Schwab bar is written as source 'schwab'; a minute with no trusted
+ *     Schwab bar gets the closed ETF bar times the fallback ratio
+ *     ('etf_live'); a stored Schwab row inside a frozen flat run (the quote
+ *     stopped while the ETF moved) is demoted to that bar.
  *
- * Write path (review remediation D1b/D1d, 2026-10-26; same pattern as
- * fetch-etf-candles-1m):
- *   UW returns the whole day on every call. One SELECT reads each
- *   symbol's high-water mark (latest stored minute since ET midnight);
- *   only closed candles after it go to Postgres, in one batched INSERT per
- *   symbol (`bulkUpsert`, ON CONFLICT (symbol, date, timestamp) DO
- *   NOTHING). All sessions UW returns are kept, pre-market (`pr`),
- *   regular (`r`) and post-market (`po`), each tagged with its
- *   market_time; readers filter. HWM-only means a minute that first
- *   appears after a later minute is stored is never backfilled (nor is a
- *   bar dropped as malformed once a later valid one lands). That is
- *   acceptable because SPY and QQQ trade every regular-session minute and
- *   UW documents no late or out-of-order bars. A run that writes nothing
- *   (Schwab or UW down) leaves no gap: the next run's HWM diff picks the
- *   missed minutes up, translated at that run's ratio.
+ * The fallback ratio is the reference: the median stored Schwab close over the
+ * ETF close across the latest 30 trusted Schwab minutes, at least 5. With no
+ * reference (the open), and only when a minute needs a fallback, one /quotes
+ * call per run, shared by both symbols, gives the ratio if the index traded
+ * within 30 s of the run.
  *
- * The still-forming bar is never written. UW's docs: "The most recent
- * intraday candle is still forming, and its start_time is the start of the
- * current bucket", and the latest bar is the one with the maximum
- * start_time. Writing it would let DO NOTHING plus the HWM freeze a partial
- * bar for good (which the pre-2026-10-26 cron did on every run), so a
- * candle is kept only if it starts before BOTH the minute this run started
- * in and UW's newest candle. The clock alone is not enough: cronJitter
- * fires 0–8 s past the minute, and if UW hasn't opened the next bucket
- * yet, the minute the clock calls closed is still UW's newest, forming
- * bar. Readers therefore see the latest closed minute, not a frozen
- * partial of the current one.
+ * Fences. Every write is a `bulkUpsert` through the revision log
+ * (index_candles_1m_revisions, writer 'fetch-spx-candles-1m'): a row is
+ * rewritten, and logged, only when a value differs. Schwab rows never
+ * overwrite a NULL-source row (written before migration #216, the history
+ * runbooks' to change); fallback rows only overwrite 'etf_live', so a slow or
+ * overlapping run never replaces a Schwab row; demotions only overwrite
+ * 'schwab'.
  *
- * Schwab anchor: the symbol's own column (spx_schwab_price for SPX rows,
- * ndx_schwab_price for NDX rows) carries the live Schwab index price on
- * the row for the minute that closed just before this run, written in
- * the same INSERT. The quote is taken seconds after that minute ended, so
- * it stands in for that minute's close. When that minute is held back
- * (UW hasn't opened the next bucket), no row is anchored this run; the
- * next run anchors its own just-closed minute. Before 2026-10-26 the
- * anchor was an UPDATE on the current, still-forming minute's row.
+ * Status. 'error' (500) on a Schwab login lapse, with reason
+ * 'schwab_logged_out', even when fallback bars were written: the owner has
+ * to log in. api/_lib/schwab.ts reports the lapse itself, once, so this cron
+ * files no exception for it; its red monitor is the signal. 'error' too when
+ * both symbols failed. A symbol fails when it wrote nothing while a closed
+ * minute that was missing at the start of the run is still missing, when a
+ * write rejects, or when it throws. 'partial' (200) when one symbol failed, a
+ * minute stayed empty, or a Schwab or UW call failed; 'ok' otherwise,
+ * including the runs after the close that find every minute stored. The
+ * check-in follows the HTTP status (withCronCheckin).
  *
- * Failures surface: a missing Schwab ratio, a UW error, an empty payload
- * (abnormal inside the gated window, which `date=today` fills with
- * pre-market bars from 04:00 ET) or a DB reject fails that symbol (one
- * Sentry exception each, tagged with the symbol, except a Schwab lapse,
- * below). A failed data-quality COUNT after a good write is a Sentry
- * exception tagged step=data_quality, but the symbol still counts as landed
- * because its rows are stored. The run reports 'partial' when one symbol
- * fails and 'error' when both do; 'ok' means both landed. 'error' responds 500, which turns
- * the Sentry cron monitor red (withCronCheckin keys its check-in on the
- * HTTP status). A failed HWM read is a crash: 500, Sentry, Axiom 'error'.
+ * A failed Schwab call is counted, logged and reported, not sent to Sentry:
+ * the job runs every minute, and the fallback-streak alert and the monitor
+ * catch a persistent failure. A failed UW call is counted and logged too, and
+ * raises one Sentry warning (the Schwab bars still land, with volume 0). A
+ * rejected write or an unexpected throw (a bug: schwabFetch answers every
+ * expected failure with ok:false) is captured once per symbol, tagged with
+ * it.
  *
- * One failure is not an exception: the Schwab quote failing with
- * SCHWAB_TOKEN_EXPIRED (logged out). Both legs then fail with a
- * SchwabLoggedOutError that is logged at warn and not captured (a lapse used
- * to file two exceptions a minute until the owner re-authenticated).
- * api/_lib/schwab.ts reports the lapse itself, once, by one of two routes:
- * `schwab.auth.login_lapsed` (the 7-day login ran out, `handleLapsedLogin`)
- * or `schwab.auth.refresh_rejected` (Schwab rejected the refresh token). A
- * record that expired unread, e.g. over a weekend, reports nothing (see the
- * caveat on `handleLapsedLogin`), and then this cron's red monitor is the
- * only signal: one incident after 3 failures. The run still ends 'error' and
- * responds 500, with `reason: 'schwab_logged_out'`: no candles were stored,
- * and a session of 1-minute bars missed is lost data, so the monitor stays
- * red. Any other Schwab failure keeps its per-symbol exception.
+ * Alerts reach the owner once per symbol, kind and session
+ * (`alertOncePerSession`): a stored Schwab bar revised outside the 10-minute
+ * rewrite window, and the last 5 stored minutes all 'etf_live' (not during a
+ * lapse).
  *
- * Malformed candles (unparseable start_time, price, volume or
- * market_time) are dropped, counted and raised as one Sentry warning per
- * symbol, so one bad row can't fail the whole batch every minute.
+ * Storage: index_candles_1m (migrations #52, #54, #112-#114, #123; `source`
+ * and index_candles_1m_revisions #216), UNIQUE (symbol, date, timestamp).
  *
- * Storage: index_candles_1m (migrations #52, #54, #112–#114), UNIQUE
- * (symbol, date, timestamp).
- *
- * Environment: UW_API_KEY, CRON_SECRET
+ * Environment: UW_API_KEY, CRON_SECRET, and the owner's Schwab login (its
+ * tokens live in Redis).
  */
 
-import {
-  deriveCronStatus,
-  withCronCheckin,
-} from '../_lib/cron-instrumentation.js';
+import { withCronCheckin } from '../_lib/cron-instrumentation.js';
 import { getDb, withDbRetry } from '../_lib/db.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
@@ -109,78 +90,97 @@ import {
   uwFetch,
   schwabFetch,
   cronGuard,
-  cronJitter,
   checkDataQuality,
   withRetry,
 } from '../_lib/api-helpers.js';
 import { bulkUpsert } from '../_lib/bulk-upsert.js';
 import { reportCronRun } from '../_lib/axiom.js';
+import { sessionWindowIso } from '../_lib/closed-buckets.js';
+import { alertOncePerSession } from '../_lib/index-candle-alerts.js';
+import {
+  INDEX_ROW_COLUMNS,
+  INDEX_SYMBOLS,
+  closedSchwabBars,
+  regularMinutes,
+  untrustedMinutes,
+  type BarSource,
+  type EtfBar,
+  type IndexBarRow,
+  type StoredBar,
+  type StoredSymbol,
+} from '../_lib/index-bar-rules.js';
+import {
+  REWRITE_MINUTES,
+  STREAK_MINUTES,
+  decideLiveWrites,
+  needsFallback,
+  type LiveDecision,
+  type LiveSymbolInput,
+} from '../_lib/index-candles-live.js';
+import {
+  quoteRatio,
+  referenceRatio,
+  type QuoteSnapshot,
+} from '../_lib/index-fallback-ratio.js';
+import {
+  DeadlineError,
+  waitForMinuteBoundary,
+  withDeadline,
+} from '../_lib/minute-boundary.js';
+import {
+  fetchWindow,
+  parsePriceHistory,
+  pricehistoryPath,
+  type SettleCandle,
+} from '../_lib/schwab-minute-bars.js';
 
 const JOB = 'fetch-spx-candles-1m';
 
-// Per-attempt budget for each Neon call (HWM read, batched write, QC).
+// Per-attempt budget for each Neon call (the stored-rows read, each write).
 const DB_ATTEMPT_TIMEOUT_MS = 10_000;
 
 const MINUTE_MS = 60_000;
 
+/** Every Schwab and UW call of a run ends within this long after the wait. */
+const LIVE_UPSTREAM_BUDGET_MS = 30_000;
+
+/** The longest one upstream call may take, inside the run's budget. */
+const UPSTREAM_CALL_MAX_MS = 10_000;
+
+/** The run-level and per-symbol reason when the Schwab login lapsed. */
+const LOGGED_OUT = 'schwab_logged_out';
+
+/** The per-symbol reason for any other failed Schwab call. */
+const SCHWAB_ERROR = 'schwab_error';
+
+/** The run-level reason when no regular minute has closed yet. */
+const BEFORE_OPEN = 'before_open';
+
+type SchwabFailure = typeof LOGGED_OUT | typeof SCHWAB_ERROR;
+
+type RunStatus = 'ok' | 'partial' | 'error';
+
+/** Columns a conflicting row takes from the write. */
+const UPDATE_COLUMNS = [
+  'open',
+  'high',
+  'low',
+  'close',
+  'volume',
+  'market_time',
+  'source',
+] as const satisfies readonly (keyof IndexBarRow)[];
+
+/** Which stored rows each write may overwrite (see the header). */
+const SCHWAB_FENCE = 'index_candles_1m.source IS NOT NULL';
+const FALLBACK_FENCE = "index_candles_1m.source = 'etf_live'";
+const DEMOTE_FENCE = "index_candles_1m.source = 'schwab'";
+
+const QUOTES_PATH = '/quotes?symbols=%24SPX%2CSPY%2C%24NDX%2CQQQ&fields=quote';
+
+type SymbolConfig = (typeof INDEX_SYMBOLS)[number];
+
 // ── Types ───────────────────────────────────────────────────
-
-type IndexSymbol = 'SPX' | 'NDX';
-type EtfTicker = 'SPY' | 'QQQ';
-type MarketTime = 'pr' | 'r' | 'po';
-
-/** market_time values the table's CHECK constraint accepts. */
-const MARKET_TIMES: ReadonlySet<unknown> = new Set<MarketTime>([
-  'pr',
-  'r',
-  'po',
-]);
-
-/** Minimal Schwab quote shape needed for ratio calculation. */
-interface SchwabQuoteEntry {
-  quote?: {
-    lastPrice?: number;
-  };
-}
-
-/** Per-symbol live ratio result returned by the Schwab fetch. */
-interface RatioResult {
-  symbol: IndexSymbol;
-  ratio: number;
-  indexPrice: number;
-}
-
-/** The run-level `reason` when the Schwab login lapsed (Axiom and response). */
-const LOGGED_OUT_REASON = 'schwab_logged_out';
-
-/**
- * A symbol's ratio when the quote failed with SCHWAB_TOKEN_EXPIRED: the
- * login lapsed. Distinct from `null` (any other reason there is no ratio).
- */
-const LOGGED_OUT = 'logged_out';
-
-/** One symbol's Schwab ratio: usable, lapsed login, or otherwise missing. */
-type RatioOutcome = RatioResult | typeof LOGGED_OUT | null;
-
-/**
- * Thrown for a symbol whose ratio is unavailable because Schwab is logged
- * out. That is expected until the owner re-authenticates. api/_lib/schwab.ts
- * reports the lapse itself, once: `schwab.auth.login_lapsed`
- * (`handleLapsedLogin`) or, when Schwab rejects the refresh token,
- * `schwab.auth.refresh_rejected`. A record that expired unread (e.g. over a
- * weekend) reports nothing, and then this cron's red monitor (one incident
- * after 3 failures) is the only signal. The per-symbol catch therefore logs
- * it and still fails the symbol, but files no Sentry exception, which used to
- * mean two a minute for the whole lapse.
- */
-class SchwabLoggedOutError extends Error {
-  constructor(symbol: IndexSymbol, etfTicker: EtfTicker) {
-    super(
-      `fetch-spx-candles-1m: ${symbol}/${etfTicker} ratio unavailable, Schwab is logged out`,
-    );
-    this.name = 'SchwabLoggedOutError';
-  }
-}
 
 /** UW 1-minute candle row from /stock/<TICKER>/ohlc/1m. */
 interface UWCandleRow {
@@ -192,408 +192,628 @@ interface UWCandleRow {
   total_volume: number;
   start_time: string; // ISO timestamp: "2026-04-08T23:22:00Z"
   end_time: string;
-  market_time: MarketTime;
+  market_time: string;
 }
 
-/** Row written to index_candles_1m. */
-interface IndexCandleRow extends Record<string, unknown> {
-  symbol: IndexSymbol;
-  date: string;
-  timestamp: string;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number;
-  market_time: MarketTime;
-  spx_schwab_price: number | null;
-  ndx_schwab_price: number | null;
+/** A stored row as the driver returns it: NUMERIC and BIGINT as strings. */
+interface StoredRowDb {
+  symbol: StoredSymbol;
+  timestamp: Date | string;
+  open: string | number;
+  high: string | number;
+  low: string | number;
+  close: string | number;
+  volume: string | number;
+  source: BarSource | null;
 }
 
-const COLUMNS = [
-  'symbol',
-  'date',
-  'timestamp',
-  'open',
-  'high',
-  'low',
-  'close',
-  'volume',
-  'market_time',
-  'spx_schwab_price',
-  'ndx_schwab_price',
-] as const satisfies readonly (keyof IndexCandleRow)[];
-
-/** Per-symbol pipeline configuration. */
-interface IndexConfig {
-  symbol: IndexSymbol;
-  etfTicker: EtfTicker;
+/** The fields of a Schwab quote this cron reads. Values are unchecked JSON. */
+interface SchwabQuoteEntry {
+  quote?: { lastPrice?: unknown; tradeTime?: unknown };
 }
 
-/** Run order: SPX, then NDX (sequential; see the header). */
-const INDEXES: readonly IndexConfig[] = [
-  { symbol: 'SPX', etfTicker: 'SPY' },
-  { symbol: 'NDX', etfTicker: 'QQQ' },
-];
+/** One /quotes answer and the instant it arrived. */
+interface QuoteBook {
+  data: Partial<Record<string, SchwabQuoteEntry>>;
+  atMs: number;
+}
 
-/** Per-symbol result for the response body and the Axiom `meta`. */
-interface SymbolResult {
-  symbol: IndexSymbol;
-  /** Candles UW returned. */
-  fetched: number;
-  /** Closed, valid candles after the high-water mark: the rows sent. */
-  new: number;
-  /** Rows sent in a write that succeeded (ON CONFLICT skips not subtracted). */
-  stored: number;
-  /** fetched − new: at or below the HWM, still forming, or malformed. */
-  skipped: number;
-  /** Closed candles after the HWM dropped as malformed. */
+type DecisionCounts = LiveDecision['counts'];
+
+/**
+ * Per-symbol result for the response body and the Axiom `meta`:
+ * `decideLiveWrites`' counts plus what the run saw.
+ */
+interface SymbolReport extends DecisionCounts {
+  symbol: StoredSymbol;
+  /** True when the Schwab call failed (no answer, an error, a bad body). */
+  schwabFailed: boolean;
+  /** Why the Schwab call failed, when it did. */
+  reason?: SchwabFailure;
+  /** True when the UW call failed or answered nothing. */
+  uwFailed: boolean;
+  /** UW candles dropped as malformed. */
   malformed: number;
-  /** True when a stored row carries this run's Schwab anchor. */
-  anchored: boolean;
-  ratio?: number;
-  indexPrice?: number;
-  /** The error message when this symbol's leg failed. */
-  reason?: string;
+  /** The fallback ratio the run had: the reference, a quote's, or none. */
+  ratio: 'reference' | 'quote' | null;
+  /** Stored Schwab bars that changed outside the rewrite window. */
+  revisedOutsideWindow: number;
+  streakAllFallback: boolean;
+  /** Rows the writes inserted or changed (from the revision log). */
+  stored: number;
+  /** Seconds from the newest written Schwab bar's close to its write. */
+  lagS: number | null;
+  failed: boolean;
+  /** The rejection or throw that failed the symbol. */
+  error?: string;
 }
 
-// ── Ratio fetch ─────────────────────────────────────────────
-
-function validateRatio(
-  symbol: IndexSymbol,
-  etfTicker: EtfTicker,
-  indexPrice: number | undefined,
-  etfPrice: number | undefined,
-): RatioResult | null {
-  if (
-    indexPrice == null ||
-    etfPrice == null ||
-    indexPrice <= 0 ||
-    etfPrice <= 0
-  ) {
-    logger.warn(
-      { symbol, etfTicker, indexPrice, etfPrice },
-      `fetch-spx-candles-1m: Missing or invalid ${symbol}/${etfTicker} prices from Schwab`,
-    );
-    return null;
-  }
-  return { symbol, ratio: indexPrice / etfPrice, indexPrice };
+function emptyReport(symbol: StoredSymbol): SymbolReport {
+  return {
+    symbol,
+    schwabBars: 0,
+    written: 0,
+    replacedFallback: 0,
+    fallbackWritten: 0,
+    demoted: 0,
+    untrustedKept: 0,
+    revised: 0,
+    empty: 0,
+    etfNotClosed: 0,
+    schwabFailed: false,
+    uwFailed: false,
+    malformed: 0,
+    ratio: null,
+    revisedOutsideWindow: 0,
+    streakAllFallback: false,
+    stored: 0,
+    lagS: null,
+    failed: false,
+  };
 }
+
+// ── The upstream budget ─────────────────────────────────────
+
+/** One upstream call's answer, or null when it was not made or missed its deadline. */
+type Upstream = <T>(
+  label: string,
+  start: () => Promise<T>,
+) => Promise<{ value: T } | null>;
 
 /**
- * Fetch live ratios for SPX/SPY and NDX/QQQ in a single Schwab call.
- *
- * SPY × 10 was a valid approximation when SPX ≈ 5700. As SPX has moved
- * higher the ratio has drifted (~11.6× at SPX 6800) making a hardcoded
- * multiplier inaccurate by hundreds of points. The dividend basis drift
- * is even larger over a quarter — using the live ratio anchors each
- * minute's ETF candle to the real index level at that moment.
- *
- * Returns a Map keyed by index symbol; null entries indicate that
- * symbol's data was unavailable, and LOGGED_OUT that the whole quote failed
- * because the Schwab login lapsed. Per-symbol failures are independent
- * (e.g. NDX missing while SPX is fine still lets SPX proceed).
+ * The run's upstream budget, ending at `endMs`. Each call gets a deadline of
+ * `UPSTREAM_CALL_MAX_MS` or what is left, whichever is less; with nothing left
+ * the call is not made. `withDeadline` abandons a late call (it cannot cancel
+ * it): schwabFetch ends on its own 30 s per-attempt timeout and uwFetch on
+ * its 15 s one. A rejection other than the deadline is the caller's.
  */
-async function fetchSchwabRatios(): Promise<Map<IndexSymbol, RatioOutcome>> {
-  const result = await schwabFetch<Record<string, SchwabQuoteEntry>>(
-    '/quotes?symbols=SPY%2C%24SPX%2CQQQ%2C%24NDX&fields=quote',
-  );
-
-  const ratios = new Map<IndexSymbol, RatioOutcome>();
-
-  if (!result.ok) {
-    logger.warn(
-      { status: result.status },
-      'fetch-spx-candles-1m: Schwab quote fetch failed',
-    );
-    const unavailable =
-      result.code === 'SCHWAB_TOKEN_EXPIRED' ? LOGGED_OUT : null;
-    ratios.set('SPX', unavailable);
-    ratios.set('NDX', unavailable);
-    return ratios;
-  }
-
-  ratios.set(
-    'SPX',
-    validateRatio(
-      'SPX',
-      'SPY',
-      result.data['$SPX']?.quote?.lastPrice,
-      result.data['SPY']?.quote?.lastPrice,
-    ),
-  );
-  ratios.set(
-    'NDX',
-    validateRatio(
-      'NDX',
-      'QQQ',
-      result.data['$NDX']?.quote?.lastPrice,
-      result.data['QQQ']?.quote?.lastPrice,
-    ),
-  );
-
-  return ratios;
+function upstreamBudget(endMs: number): Upstream {
+  return async (label, start) => {
+    const leftMs = endMs - Date.now();
+    if (leftMs <= 0) {
+      logger.warn(
+        { label },
+        'fetch-spx-candles-1m: upstream budget spent; call not made',
+      );
+      return null;
+    }
+    try {
+      const ms = Math.min(UPSTREAM_CALL_MAX_MS, leftMs);
+      return { value: await withDeadline(start(), ms, label) };
+    } catch (err) {
+      if (!(err instanceof DeadlineError)) throw err;
+      logger.warn(
+        { err, label },
+        'fetch-spx-candles-1m: upstream call missed its deadline',
+      );
+      return null;
+    }
+  };
 }
 
-// ── High-water mark ─────────────────────────────────────────
+// ── Reads ───────────────────────────────────────────────────
 
 /**
- * Latest stored minute per symbol since ET midnight of `today`, as epoch
- * ms. A symbol with no rows today is absent (null HWM). The bound is
- * `::date::timestamp AT TIME ZONE` because a bare date compares as UTC
- * midnight, 4–5 h early. It reads `timestamp`, not the `date` column, so
- * a mis-tagged `date` can't hide today's rows from the diff.
+ * Today's stored regular-session rows for both symbols, keyed by the bar's
+ * start in epoch ms. `date = today` is the conflict key's own column, so the
+ * decision sees exactly the rows a write would conflict with. Prices and
+ * volume are read as numbers: the driver returns NUMERIC and BIGINT as
+ * strings, and `decideLiveWrites` compares numbers.
  */
-async function loadHighWaterMarks(
+async function loadStoredRows(
   sql: ReturnType<typeof getDb>,
   today: string,
-): Promise<Map<string, number>> {
+): Promise<Record<StoredSymbol, Map<number, StoredBar>>> {
   const rows = (await withDbRetry(
     () => sql`
-      SELECT symbol, MAX(timestamp) AS hwm
+      SELECT symbol, timestamp, open, high, low, close, volume, source
       FROM index_candles_1m
-      WHERE symbol = ANY(${INDEXES.map((c) => c.symbol)}::text[])
-        AND timestamp >= (${today}::date::timestamp AT TIME ZONE 'America/New_York')
-      GROUP BY symbol
+      WHERE symbol = ANY(${INDEX_SYMBOLS.map((s) => s.stored)}::text[])
+        AND date = ${today}
+        AND market_time = 'r'
     `,
     2,
     DB_ATTEMPT_TIMEOUT_MS,
-  )) as Array<{ symbol: string; hwm: Date | string }>;
-  // Neon returns TIMESTAMPTZ as a Date; new Date() accepts either form.
-  return new Map(rows.map((r) => [r.symbol, new Date(r.hwm).getTime()]));
+  )) as StoredRowDb[];
+
+  const bySymbol: Record<StoredSymbol, Map<number, StoredBar>> = {
+    SPX: new Map(),
+    NDX: new Map(),
+  };
+  for (const r of rows) {
+    // Neon returns TIMESTAMPTZ as a Date; new Date() accepts either form.
+    const ts = new Date(r.timestamp).getTime();
+    bySymbol[r.symbol].set(ts, {
+      ts,
+      open: Number(r.open),
+      high: Number(r.high),
+      low: Number(r.low),
+      close: Number(r.close),
+      volume: Number(r.volume),
+      source: r.source,
+    });
+  }
+  return bySymbol;
 }
 
-// ── Fetch helper ────────────────────────────────────────────
+type SchwabBars =
+  | { ok: true; candles: SettleCandle[] }
+  | { ok: false; reason: SchwabFailure; detail: string };
+
+/**
+ * Schwab's 1-minute bars for the day. A call not made or past its deadline,
+ * an `ok: false` answer, or a body `parsePriceHistory` rejects (no candles
+ * list, no usable candle) is a failed call: `schwab_logged_out` for
+ * SCHWAB_TOKEN_EXPIRED, else `schwab_error`.
+ */
+async function fetchSchwabBars(
+  upstream: Upstream,
+  cfg: SymbolConfig,
+  today: string,
+): Promise<SchwabBars> {
+  const { startMs, endMs } = fetchWindow([today]);
+  const answer = await upstream(`schwab ${cfg.schwab} pricehistory`, () =>
+    schwabFetch<unknown>(pricehistoryPath(cfg.schwab, startMs, endMs)),
+  );
+  if (answer === null) {
+    return { ok: false, reason: SCHWAB_ERROR, detail: 'no answer in time' };
+  }
+  const result = answer.value;
+  if (!result.ok) {
+    const reason =
+      result.code === 'SCHWAB_TOKEN_EXPIRED' ? LOGGED_OUT : SCHWAB_ERROR;
+    return { ok: false, reason, detail: result.error };
+  }
+  try {
+    return { ok: true, candles: parsePriceHistory(result.data).candles };
+  } catch (err) {
+    // A SettleFailure: malformed_payload or empty_payload.
+    return { ok: false, reason: SCHWAB_ERROR, detail: String(err) };
+  }
+}
 
 async function fetchETFCandles1m(
   apiKey: string,
-  etfTicker: EtfTicker,
+  etfTicker: SymbolConfig['etf'],
   date: string,
 ): Promise<UWCandleRow[]> {
   // Intraday candles come newest first, so the limit keeps the newest 500.
-  const params = new URLSearchParams({
-    date,
-    limit: '500',
-  });
-
+  const params = new URLSearchParams({ date, limit: '500' });
   return uwFetch<UWCandleRow>(apiKey, `/stock/${etfTicker}/ohlc/1m?${params}`);
 }
 
-// ── Candle selection ────────────────────────────────────────
+/** A number from a JSON value that may be a number or a numeric string; NaN otherwise. */
+function numeric(value: unknown): number {
+  const usable =
+    typeof value === 'number' ||
+    (typeof value === 'string' && value.trim() !== '');
+  return usable ? Number(value) : Number.NaN;
+}
 
-function isNumeric(value: unknown): boolean {
-  if (typeof value === 'number') return Number.isFinite(value);
-  return (
-    typeof value === 'string' &&
-    value.trim() !== '' &&
-    Number.isFinite(Number(value))
-  );
+const isPrice = (value: number): boolean => Number.isFinite(value) && value > 0;
+
+/** A UW candle as an ETF bar, or null when a price or the volume is unusable. */
+function toEtfBar(c: UWCandleRow, ts: number): EtfBar | null {
+  const open = numeric(c.open);
+  const high = numeric(c.high);
+  const low = numeric(c.low);
+  const close = numeric(c.close);
+  const volume = numeric(c.volume);
+  const pricesOk = [open, high, low, close].every(isPrice);
+  if (!pricesOk || !Number.isSafeInteger(volume) || volume < 0) return null;
+  return { ts, open, high, low, close, volume };
 }
 
 /**
- * True when the candle can be written: numeric prices, an integer volume
- * (`volume` is BIGINT NOT NULL, so a fraction or null fails the whole
- * INSERT) and a market_time the CHECK constraint accepts.
+ * UW's closed regular-session bars, keyed by start (epoch ms). Closed means
+ * starting before both the run's minute and UW's newest candle, which UW
+ * documents as still forming whatever our clock says. A repeated minute keeps
+ * its first candle. A candle with no parseable start, or an unusable price or
+ * volume, is dropped and counted.
  */
-function isWellFormed(c: UWCandleRow): boolean {
-  return (
-    [c.open, c.high, c.low, c.close].every(isNumeric) &&
-    isNumeric(c.volume) &&
-    Number.isSafeInteger(Number(c.volume)) &&
-    MARKET_TIMES.has(c.market_time)
-  );
-}
-
-/**
- * Keep candles that are closed, newer than the HWM and well-formed;
- * translate them to index prices; de-duplicate by minute and sort oldest
- * first. Closed means starting before both `clockMinuteMs` and UW's newest
- * candle (max start_time), which UW documents as still forming whatever
- * our clock says. Candles are validated only after the time filters, so a
- * bad bar already behind the HWM isn't re-counted on every run. The row
- * for the minute just before `clockMinuteMs` carries the Schwab anchor.
- */
-function selectNewCandles(
-  symbol: IndexSymbol,
-  today: string,
+function closedEtfBars(
   candles: readonly UWCandleRow[],
-  hwmMs: number | undefined,
-  clockMinuteMs: number,
-  { ratio, indexPrice }: RatioResult,
-): { rows: IndexCandleRow[]; malformed: number } {
+  runMinuteMs: number,
+): { bars: Map<number, EtfBar>; malformed: number } {
   const parsed = candles.map((c) => ({ c, ts: Date.parse(c.start_time) }));
   const newestMs = Math.max(
     ...parsed.map(({ ts }) => ts).filter((ts) => Number.isFinite(ts)),
   );
-  const formingFromMs = Math.min(clockMinuteMs, newestMs);
-  const anchorMs = clockMinuteMs - MINUTE_MS;
+  const formingFromMs = Math.min(runMinuteMs, newestMs);
 
-  const byMinute = new Map<number, IndexCandleRow>();
+  const bars = new Map<number, EtfBar>();
   let malformed = 0;
   for (const { c, ts } of parsed) {
     if (!Number.isFinite(ts)) {
       malformed++;
       continue;
     }
-    if (ts >= formingFromMs) continue; // still forming
-    if (hwmMs !== undefined && ts <= hwmMs) continue; // already stored
-    if (!isWellFormed(c)) {
-      malformed++;
-      continue;
-    }
-    if (byMinute.has(ts)) continue;
-    const anchor = ts === anchorMs ? indexPrice : null;
-    byMinute.set(ts, {
-      symbol,
-      date: today,
-      timestamp: new Date(ts).toISOString(),
-      open: Number(c.open) * ratio,
-      high: Number(c.high) * ratio,
-      low: Number(c.low) * ratio,
-      close: Number(c.close) * ratio,
-      // Write the value isWellFormed checked: BIGINT rejects '1.0'.
-      volume: Number(c.volume),
-      market_time: c.market_time,
-      spx_schwab_price: symbol === 'SPX' ? anchor : null,
-      ndx_schwab_price: symbol === 'NDX' ? anchor : null,
-    });
+    if (ts >= formingFromMs || c.market_time !== 'r' || bars.has(ts)) continue;
+    const bar = toEtfBar(c, ts);
+    if (bar === null) malformed++;
+    else bars.set(ts, bar);
   }
-  const rows = [...byMinute.entries()]
-    .sort(([a], [b]) => a - b)
-    .map(([, row]) => row);
-  return { rows, malformed };
+  return { bars, malformed };
 }
 
-// ── Data quality ────────────────────────────────────────────
+type EtfBars =
+  | { ok: true; bars: Map<number, EtfBar>; malformed: number }
+  | { ok: false; detail: string };
 
-/** Alert (via checkDataQuality) when today's stored bars all have zero volume. */
-async function checkStoredQuality(
-  sql: ReturnType<typeof getDb>,
-  { symbol, etfTicker }: IndexConfig,
+/**
+ * The ETF's closed bars. Any failure (a UW error, no answer in time, an
+ * empty payload) is a failed call: after the open UW always has the day's
+ * bars, and uwFetch flags only a missing `data`, so `data: []` counts too.
+ */
+async function fetchEtfBars(
+  upstream: Upstream,
+  apiKey: string,
+  etf: SymbolConfig['etf'],
   today: string,
-): Promise<void> {
-  const qcRows = (await withDbRetry(
-    () => sql`
-      SELECT COUNT(*) AS total,
-             COUNT(*) FILTER (WHERE volume > 0) AS nonzero
-      FROM index_candles_1m
-      WHERE symbol = ${symbol}
-        AND date = ${today}
-    `,
-    2,
-    DB_ATTEMPT_TIMEOUT_MS,
-  )) as Array<{ total: string | number; nonzero: string | number }>;
-  const { total, nonzero } = qcRows[0]!;
-  await checkDataQuality({
-    job: JOB,
-    table: 'index_candles_1m',
-    date: today,
-    sourceFilter: `1-minute ${etfTicker} candles translated to ${symbol}`,
-    total: Number(total),
-    nonzero: Number(nonzero),
-  });
+  runMinuteMs: number,
+): Promise<EtfBars> {
+  let answer: { value: UWCandleRow[] } | null;
+  try {
+    answer = await upstream(`uw ${etf} ohlc 1m`, () =>
+      withRetry(() => fetchETFCandles1m(apiKey, etf, today)),
+    );
+  } catch (err) {
+    return { ok: false, detail: String(err) };
+  }
+  if (answer === null) return { ok: false, detail: 'no answer in time' };
+  if (answer.value.length === 0) {
+    metrics.increment('fetch_spx_candles_1m.empty_payload');
+    return { ok: false, detail: `UW returned no 1m ${etf} candles` };
+  }
+  return { ok: true, ...closedEtfBars(answer.value, runMinuteMs) };
+}
+
+/** One /quotes call for both symbols; null when it failed or missed its deadline. */
+async function fetchQuotes(upstream: Upstream): Promise<QuoteBook | null> {
+  const answer = await upstream('schwab quotes', () =>
+    schwabFetch<Record<string, SchwabQuoteEntry>>(QUOTES_PATH),
+  );
+  if (answer === null) return null;
+  const result = answer.value;
+  if (!result.ok) {
+    logger.warn(
+      { status: result.status, code: result.code },
+      'fetch-spx-candles-1m: Schwab quote fetch failed',
+    );
+    return null;
+  }
+  return { data: result.data, atMs: Date.now() };
+}
+
+/** A JSON number, else no value. */
+const asNumber = (value: unknown): number | undefined =>
+  typeof value === 'number' ? value : undefined;
+
+/**
+ * The quote fields `quoteRatio` reads for one symbol. Schwab sends `lastPrice`
+ * and `tradeTime` as JSON numbers, `tradeTime` already in epoch ms (probed on
+ * $SPX 2026-11-08; api/quotes.ts); any other value is no value, so a quote
+ * without a usable `tradeTime` is never taken for fresh.
+ */
+function quoteFor(book: QuoteBook, cfg: SymbolConfig): QuoteSnapshot {
+  const index = book.data[cfg.schwab]?.quote;
+  return {
+    indexLast: asNumber(index?.lastPrice),
+    indexTradeTimeMs: asNumber(index?.tradeTime),
+    etfLast: asNumber(book.data[cfg.etf]?.quote?.lastPrice),
+  };
 }
 
 // ── Per-symbol pipeline ─────────────────────────────────────
 
+interface RunContext {
+  sql: ReturnType<typeof getDb>;
+  apiKey: string;
+  today: string;
+  /** The run's clock, read once after the boundary wait. */
+  nowMs: number;
+  closeMs: number;
+  upstream: Upstream;
+  /** The run's one /quotes answer, fetched on first use and shared. */
+  quotes: () => Promise<QuoteBook | null>;
+}
+
 /**
- * Fetch, filter, translate and write one symbol. Fills `result` as it
- * goes so the caller can still report what was fetched (and stored) when
- * a later step rejects; any rejection fails the symbol.
+ * The fallback ratio: the reference when there is one; else, only when a
+ * minute needs a fallback, the shared /quotes answer's ratio; else null.
  */
-async function ingestIndex(
+async function fallbackRatio(
+  ctx: RunContext,
+  cfg: SymbolConfig,
+  input: Omit<LiveSymbolInput, 'ratio'>,
+  report: SymbolReport,
+): Promise<number | null> {
+  const reference = referenceRatio(input.stored, input.etf, input.untrusted);
+  if (reference !== null) {
+    report.ratio = 'reference';
+    return reference;
+  }
+  if (!needsFallback(input)) return null;
+  const book = await ctx.quotes();
+  if (book === null) return null;
+  const ratio = quoteRatio(quoteFor(book, cfg), book.atMs, ctx.closeMs);
+  if (ratio !== null) report.ratio = 'quote';
+  return ratio;
+}
+
+/** One fenced write through the revision log; a rejection is counted and rethrown. */
+function writeRows(
   sql: ReturnType<typeof getDb>,
-  apiKey: string,
-  today: string,
-  config: IndexConfig,
-  ratioResult: RatioOutcome,
-  hwmMs: number | undefined,
-  clockMinuteMs: number,
-  result: SymbolResult,
-): Promise<void> {
-  const { symbol, etfTicker } = config;
-
-  if (ratioResult === null || ratioResult === LOGGED_OUT) {
-    metrics.increment(
-      `fetch_spx_candles_1m.ratio_unavailable_${symbol.toLowerCase()}`,
-    );
-    if (ratioResult === LOGGED_OUT) {
-      throw new SchwabLoggedOutError(symbol, etfTicker);
-    }
-    throw new Error(
-      `fetch-spx-candles-1m: ${symbol}/${etfTicker} ratio unavailable from Schwab`,
-    );
-  }
-  result.ratio = ratioResult.ratio;
-  result.indexPrice = ratioResult.indexPrice;
-
-  const candles = await withRetry(() =>
-    fetchETFCandles1m(apiKey, etfTicker, today),
-  );
-  result.fetched = candles.length;
-  // uwFetch only flags a missing `data`; `data: []` arrives silently.
-  if (candles.length === 0) {
-    metrics.increment('fetch_spx_candles_1m.empty_payload');
-    throw new Error(
-      `fetch-spx-candles-1m: UW returned no 1m ${etfTicker} candles for ${symbol}`,
-    );
-  }
-
-  const { rows, malformed } = selectNewCandles(
-    symbol,
-    today,
-    candles,
-    hwmMs,
-    clockMinuteMs,
-    ratioResult,
-  );
-  result.new = rows.length;
-  result.skipped = candles.length - rows.length;
-  result.malformed = malformed;
-
-  // conflictUpdateColumns: [] → ON CONFLICT DO NOTHING (closed OHLC bars
-  // don't restate). Retries are idempotent because of DO NOTHING on the
-  // source-derived (symbol, date, timestamp) key, which matters:
-  // withDbRetry's per-attempt timeout doesn't cancel the first attempt,
-  // so two can be in flight at once.
-  await withDbRetry(
+  rows: readonly IndexBarRow[],
+  fence: string,
+) {
+  return withDbRetry(
     () =>
       bulkUpsert({
         sql,
         table: 'index_candles_1m',
-        columns: COLUMNS,
+        columns: INDEX_ROW_COLUMNS,
         rows,
         conflictTarget: '(symbol, date, timestamp)',
-        conflictUpdateColumns: [],
+        conflictUpdateColumns: UPDATE_COLUMNS,
+        conflictWhere: fence,
+        revisionLog: { table: 'index_candles_1m_revisions', writer: JOB },
       }),
     2,
     DB_ATTEMPT_TIMEOUT_MS,
   ).catch((err: unknown) => {
-    // Write failures only; the caller reports every symbol failure.
     metrics.increment('fetch_spx_candles_1m.store_error');
     throw err;
   });
-  result.stored = rows.length;
-  result.anchored = rows.some(
-    (r) => r.spx_schwab_price != null || r.ndx_schwab_price != null,
-  );
+}
 
-  if (result.stored > 10) {
-    // Monitoring only: the rows already landed, so a failed COUNT is
-    // reported on its own and does not fail the symbol.
-    await checkStoredQuality(sql, config, today).catch((err: unknown) => {
-      logger.warn({ err, symbol }, 'fetch-spx-candles-1m: data quality failed');
-      Sentry.captureException(err, {
-        tags: { symbol, step: 'data_quality' },
-      });
+/** Seconds from the newest of `rows`' bar close to `wroteAtMs`, one decimal; null for no rows. */
+function lagSeconds(
+  rows: readonly IndexBarRow[],
+  wroteAtMs: number,
+): number | null {
+  if (rows.length === 0) return null;
+  const newestCloseMs =
+    Math.max(...rows.map((r) => Date.parse(r.timestamp))) + MINUTE_MS;
+  return Math.round((wroteAtMs - newestCloseMs) / 100) / 10;
+}
+
+/**
+ * Writes the decision's three row lists, in order, each under its fence.
+ * Retries are idempotent: the revision log's change guard skips a row that
+ * already holds the values, so a retried statement neither rewrites nor logs
+ * twice. The first rejection stops the symbol's writes.
+ */
+async function writeDecision(
+  sql: ReturnType<typeof getDb>,
+  decision: LiveDecision,
+  report: SymbolReport,
+): Promise<void> {
+  const schwab = await writeRows(sql, decision.schwabRows, SCHWAB_FENCE);
+  const wroteAtMs = Date.now();
+  const fallback = await writeRows(sql, decision.fallbackRows, FALLBACK_FENCE);
+  const demoted = await writeRows(sql, decision.demoteRows, DEMOTE_FENCE);
+  report.stored = [schwab, fallback, demoted].reduce(
+    (sum, r) => sum + r.inserted + r.updated,
+    0,
+  );
+  report.lagS = lagSeconds(decision.schwabRows, wroteAtMs);
+}
+
+/**
+ * Whether the symbol stored nothing it could have: it wrote no row while a
+ * closed minute that was missing at the start of the run is still missing.
+ * The held-back minute does not count: Schwab has its bar, and the next run
+ * stores it.
+ */
+function storedNothing(
+  input: Omit<LiveSymbolInput, 'ratio'>,
+  { counts }: LiveDecision,
+): boolean {
+  if (counts.written + counts.fallbackWritten + counts.demoted > 0) {
+    return false;
+  }
+  const runMinuteMs = Math.floor(input.nowMs / MINUTE_MS) * MINUTE_MS;
+  return regularMinutes(input.day).some(
+    (m) => m < runMinuteMs && m !== input.heldBack && !input.stored.has(m),
+  );
+}
+
+/** The owner alerts this run raises for one symbol (each once per session). */
+async function raiseAlerts(
+  today: string,
+  symbol: StoredSymbol,
+  decision: LiveDecision,
+  report: SymbolReport,
+): Promise<void> {
+  if (decision.revisedOutsideWindow.length > 0) {
+    await alertOncePerSession({
+      cron: JOB,
+      kind: 'revised_outside_window',
+      symbol,
+      date: today,
+      message: `${JOB}: ${symbol} Schwab bars on ${today} changed after the ${REWRITE_MINUTES}-minute rewrite window`,
+      extra: {
+        minutes: decision.revisedOutsideWindow.map((m) =>
+          new Date(m).toISOString(),
+        ),
+      },
+    });
+  }
+  // Not during a lapse: schwab.ts reports it once, and every new minute is a
+  // fallback bar until the owner logs in.
+  if (decision.streakAllFallback && report.reason !== LOGGED_OUT) {
+    await alertOncePerSession({
+      cron: JOB,
+      kind: 'fallback_streak',
+      symbol,
+      date: today,
+      message: `${JOB}: the last ${STREAK_MINUTES} stored ${symbol} minutes on ${today} are ETF fallback bars, not Schwab's`,
+      extra: {
+        schwabFailed: report.schwabFailed,
+        schwabBars: report.schwabBars,
+      },
     });
   }
 }
 
-/** 'ok' when every symbol landed; the historical Axiom value for success. */
-function runStatus(failureCount: number): 'ok' | 'partial' | 'error' {
-  const status = deriveCronStatus(failureCount, INDEXES.length);
-  return status === 'partial' || status === 'error' ? status : 'ok';
+/**
+ * Alert (via checkDataQuality) when the day's rows, the stored ones with this
+ * run's writes over them, number more than 10 and all have zero volume. The
+ * counts come from the rows the run already holds, so the check costs no
+ * query.
+ */
+async function checkStoredQuality(
+  cfg: SymbolConfig,
+  today: string,
+  stored: ReadonlyMap<number, StoredBar>,
+  decision: LiveDecision,
+): Promise<void> {
+  const volumeByMinute = new Map<number, number>();
+  for (const [m, bar] of stored) volumeByMinute.set(m, bar.volume);
+  for (const row of [
+    ...decision.schwabRows,
+    ...decision.fallbackRows,
+    ...decision.demoteRows,
+  ]) {
+    volumeByMinute.set(Date.parse(row.timestamp), row.volume);
+  }
+  if (volumeByMinute.size <= 10) return;
+  await checkDataQuality({
+    job: JOB,
+    table: 'index_candles_1m',
+    date: today,
+    sourceFilter: `Schwab ${cfg.stored} bars, volume from ${cfg.etf}`,
+    total: volumeByMinute.size,
+    nonzero: [...volumeByMinute.values()].filter((v) => v > 0).length,
+  });
+}
+
+/**
+ * Fetch, decide and write one symbol, filling `report` as it goes so the
+ * caller can still report what happened when a later step rejects. A
+ * rejected write or a throw propagates: the caller fails the symbol.
+ */
+async function ingestSymbol(
+  ctx: RunContext,
+  cfg: SymbolConfig,
+  stored: ReadonlyMap<number, StoredBar>,
+  report: SymbolReport,
+): Promise<void> {
+  const { today, nowMs } = ctx;
+  const symbol = cfg.stored;
+  const runMinuteMs = Math.floor(nowMs / MINUTE_MS) * MINUTE_MS;
+
+  const schwab = await fetchSchwabBars(ctx.upstream, cfg, today);
+  let closed: { bars: SettleCandle[] | null; heldBack: number | null } = {
+    bars: null,
+    heldBack: null,
+  };
+  if (schwab.ok) {
+    // Only the run's own day: the hold-back rule reads the whole answer.
+    closed = closedSchwabBars(schwab.candles, today, nowMs);
+  } else {
+    report.schwabFailed = true;
+    report.reason = schwab.reason;
+    metrics.increment(
+      `fetch_spx_candles_1m.schwab_failed_${symbol.toLowerCase()}`,
+    );
+    logger.warn(
+      { symbol, reason: schwab.reason, detail: schwab.detail },
+      'fetch-spx-candles-1m: Schwab bars unavailable',
+    );
+  }
+
+  const etf = await fetchEtfBars(
+    ctx.upstream,
+    ctx.apiKey,
+    cfg.etf,
+    today,
+    runMinuteMs,
+  );
+  let etfBars = new Map<number, EtfBar>();
+  if (etf.ok) {
+    etfBars = etf.bars;
+    report.malformed = etf.malformed;
+  } else {
+    // A warning, not an exception: the Schwab bars still land (volume 0,
+    // no fallback), and one message text keeps an outage to one issue.
+    report.uwFailed = true;
+    metrics.increment('fetch_spx_candles_1m.uw_failed');
+    const extra = { symbol, etf: cfg.etf, detail: etf.detail };
+    logger.warn(extra, 'fetch-spx-candles-1m: UW ETF bars unavailable');
+    Sentry.captureMessage('fetch-spx-candles-1m: UW ETF bars unavailable', {
+      level: 'warning',
+      extra,
+    });
+  }
+
+  // Trust is decided first, so the reference never rests on an untrusted minute.
+  const input: Omit<LiveSymbolInput, 'ratio'> = {
+    symbol,
+    day: today,
+    nowMs,
+    schwab: closed.bars,
+    heldBack: closed.heldBack,
+    etf: etfBars,
+    stored,
+    untrusted: untrustedMinutes(closed.bars ?? [], etfBars),
+  };
+  const ratio = await fallbackRatio(ctx, cfg, input, report);
+  const decision = decideLiveWrites({ ...input, ratio });
+  Object.assign(report, decision.counts, {
+    revisedOutsideWindow: decision.revisedOutsideWindow.length,
+    streakAllFallback: decision.streakAllFallback,
+  });
+
+  await writeDecision(ctx.sql, decision, report);
+  report.failed = storedNothing(input, decision);
+
+  // Monitoring only: the rows already landed, so a failure here is reported
+  // on its own and does not fail the symbol.
+  try {
+    await raiseAlerts(today, symbol, decision, report);
+    await checkStoredQuality(cfg, today, stored, decision);
+  } catch (err) {
+    logger.warn({ err, symbol }, 'fetch-spx-candles-1m: monitoring failed');
+    Sentry.captureException(err, { tags: { symbol, step: 'monitoring' } });
+  }
+}
+
+/** The run's status and reason, in the order the header gives. */
+function runStatus(reports: readonly SymbolReport[]): {
+  status: RunStatus;
+  reason?: string;
+} {
+  if (reports.some((r) => r.reason === LOGGED_OUT)) {
+    return { status: 'error', reason: LOGGED_OUT };
+  }
+  const failed = reports.filter((r) => r.failed).length;
+  if (failed === reports.length) return { status: 'error' };
+  const degraded = reports.some(
+    (r) => r.empty > 0 || r.uwFailed || r.schwabFailed,
+  );
+  return { status: failed > 0 || degraded ? 'partial' : 'ok' };
 }
 
 // ── Handler ─────────────────────────────────────────────────
@@ -603,128 +823,109 @@ export default withCronCheckin(JOB, async (req, res) => {
   if (!guard) return;
   const { apiKey, today } = guard;
 
-  await cronJitter();
-
+  // Read a few seconds after the minute closes (see the header).
+  const waitMs = Math.round(await waitForMinuteBoundary());
   const startTime = Date.now();
+  const upstream = upstreamBudget(startTime + LIVE_UPSTREAM_BUDGET_MS);
 
   try {
+    const { openIso, closeIso } = sessionWindowIso(today);
+    if (startTime < Date.parse(openIso) + MINUTE_MS) {
+      // No regular minute has closed, and Schwab's answer is empty before
+      // the open: nothing to fetch or write.
+      await reportCronRun(JOB, {
+        status: 'ok',
+        reason: BEFORE_OPEN,
+        totalStored: 0,
+        waitMs,
+        durationMs: Date.now() - startTime,
+      });
+      return res
+        .status(200)
+        .json({ job: JOB, status: 'ok', reason: BEFORE_OPEN, waitMs });
+    }
+
     const sql = getDb();
-    // Throws to the catch on failure: without a HWM there is nothing safe
-    // to diff against, and the DB is the thing that's down.
-    const hwm = await loadHighWaterMarks(sql, today);
+    // Throws to the catch on failure: without today's rows nothing can be
+    // decided, and the DB is the thing that's down.
+    const stored = await loadStoredRows(sql, today);
 
-    // Taken BEFORE the Schwab quote and both UW fetches, so it is never
-    // later than the minute UW answers in (an early clock can only hold a
-    // closed bar back one run) and the anchor minute is the one that had
-    // just closed when the quote was read.
-    const clockMinuteMs = Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS;
-    const ratios = await fetchSchwabRatios();
+    let quotes: Promise<QuoteBook | null> | undefined;
+    const ctx: RunContext = {
+      sql,
+      apiKey,
+      today,
+      nowMs: startTime,
+      closeMs: Date.parse(closeIso),
+      upstream,
+      quotes: () => (quotes ??= fetchQuotes(upstream)),
+    };
 
-    const results = {} as Record<IndexSymbol, SymbolResult>;
-    let failureCount = 0;
-    // Failures that are a Schwab lapse: expected, so not sent to Sentry.
-    let loggedOutCount = 0;
-
-    // Sequential (not Promise.all) so this handler only ever holds one
-    // UW concurrency slot at a time. Running both legs in parallel
-    // doubled this cron's slot demand and caused MAX_ACQUIRE_ATTEMPTS
-    // saturation when 15+ minute-cadence UW crons collided on the
-    // global cap-of-3 semaphore (Sentry issue 79). The per-symbol catch
-    // isolates the legs: a failure on one still lets the other land.
-    for (const config of INDEXES) {
-      const { symbol } = config;
-      const result: SymbolResult = {
-        symbol,
-        fetched: 0,
-        new: 0,
-        stored: 0,
-        skipped: 0,
-        malformed: 0,
-        anchored: false,
-      };
-      results[symbol] = result;
+    const reports = {} as Record<StoredSymbol, SymbolReport>;
+    // Sequential (not Promise.all) so this handler only ever holds one UW
+    // concurrency slot at a time (Sentry issue 79: two legs in parallel put
+    // it behind 15+ minute-cadence UW crons on the global cap of 3). The
+    // per-symbol catch isolates the legs: a failure on one still lets the
+    // other land.
+    for (const cfg of INDEX_SYMBOLS) {
+      const symbol = cfg.stored;
+      const report = emptyReport(symbol);
+      reports[symbol] = report;
       try {
-        await ingestIndex(
-          sql,
-          apiKey,
-          today,
-          config,
-          ratios.get(symbol) ?? null,
-          hwm.get(symbol),
-          clockMinuteMs,
-          result,
-        );
+        await ingestSymbol(ctx, cfg, stored[symbol], report);
       } catch (err) {
-        failureCount++;
-        result.reason = err instanceof Error ? err.message : String(err);
-        logger.warn({ err, ...result }, 'fetch-spx-candles-1m: symbol failed');
-        // Decided per failure, so a lapse never hides an unrelated one.
-        if (err instanceof SchwabLoggedOutError) {
-          loggedOutCount++;
-        } else {
-          Sentry.captureException(err, { tags: { symbol } });
-        }
+        report.failed = true;
+        report.error = String(err);
+        logger.warn({ err, symbol }, 'fetch-spx-candles-1m: symbol failed');
+        Sentry.captureException(err, { tags: { symbol } });
       }
-      if (result.malformed > 0) {
+      if (report.malformed > 0) {
         logger.warn(
-          { symbol, malformed: result.malformed },
+          { symbol, malformed: report.malformed },
           'fetch-spx-candles-1m: dropped malformed candles',
         );
         metrics.increment('fetch_spx_candles_1m.malformed');
         Sentry.captureMessage(
           'fetch-spx-candles-1m: malformed UW candles dropped',
-          { level: 'warning', extra: { symbol, malformed: result.malformed } },
+          { level: 'warning', extra: { symbol, malformed: report.malformed } },
         );
       }
     }
 
-    const { SPX: spx, NDX: ndx } = results;
-    const status = runStatus(failureCount);
+    const { SPX: spx, NDX: ndx } = reports;
+    const { status, reason } = runStatus([spx, ndx]);
     const totalStored = spx.stored + ndx.stored;
-    // Set only when the lapse is the whole story, so the run's cause is
-    // visible without opening the per-symbol blocks.
-    const runReason =
-      failureCount > 0 && loggedOutCount === failureCount
-        ? LOGGED_OUT_REASON
-        : undefined;
+    const failureCount = [spx, ndx].filter((r) => r.failed).length;
 
     logger.info(
-      { spx, ndx, totalStored, failureCount, status, date: today },
+      { spx, ndx, totalStored, status, waitMs, date: today },
       'fetch-spx-candles-1m completed',
     );
 
-    // Same top-level keys as before (status, totalStored, durationMs); the
-    // spx / ndx objects land in Axiom's `meta`. A lapse adds `reason`, an
-    // existing Axiom column.
+    // status, totalStored, durationMs and reason are existing Axiom columns;
+    // waitMs (not one) and the spx / ndx objects land in its `meta`.
+    const reasonField = reason === undefined ? {} : { reason };
     await reportCronRun(JOB, {
       status,
       spx,
       ndx,
       totalStored,
+      waitMs,
       durationMs: Date.now() - startTime,
-      ...(runReason === undefined ? {} : { reason: runReason }),
+      ...reasonField,
     });
 
-    // Top-level fields mirror SPX for backward compatibility with
-    // existing monitors / dashboards that key on { stored, ratio,
-    // spxPrice, reason }; `reason` is the lapse slug when Schwab is logged
-    // out, else SPX's message. Per-symbol detail is in the spx / ndx blocks.
     // 'error' answers 500 so withCronCheckin sends an error check-in, which
-    // is how a lapse stays visible without a per-symbol Sentry exception.
+    // is how a lapse stays visible without a Sentry exception.
     return res.status(status === 'error' ? 500 : 200).json({
       job: JOB,
       status,
-      success: status === 'ok',
+      ...reasonField,
       failureCount,
-      stored: spx.reason == null ? spx.stored : false,
-      skipped: spx.skipped,
-      ratio:
-        spx.ratio != null ? Math.round(spx.ratio * 10000) / 10000 : undefined,
-      spxPrice: spx.indexPrice,
-      reason: runReason ?? spx.reason,
+      totalStored,
+      waitMs,
       spx,
       ndx,
-      totalStored,
       durationMs: Date.now() - startTime,
     });
   } catch (err) {

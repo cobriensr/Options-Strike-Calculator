@@ -385,7 +385,8 @@
     "api/cron/fetch-gexbot-strikes.ts": { "maxDuration": 60 },
     "api/cron/archive-gexbot.ts": { "maxDuration": 300 },
     "api/cron/archive-gexbot-eod.ts": { "maxDuration": 800 },
-    "api/cron/embed-yesterday.ts": { "maxDuration": 60 }
+    "api/cron/embed-yesterday.ts": { "maxDuration": 60 },
+    "api/cron/fetch-spx-candles-1m.ts": { "maxDuration": 120 }
   },
   "installCommand": "npm install --loglevel=error --no-audit --no-fund",
   "devCommand": "npm run dev",
