@@ -66,6 +66,22 @@ export interface BulkUpsertOptions<T extends Record<string, unknown>> {
    * (equivalent to `ON CONFLICT ... DO NOTHING`).
    */
   conflictUpdateColumns?: readonly (keyof T & string)[];
+  /**
+   * A fence on the conflict update: a constant SQL boolean over the target
+   * table's columns, added to the `DO UPDATE` as a `WHERE`. A conflicting row
+   * is rewritten only when it meets it; one that does not is left as it was.
+   * Write each column table-qualified, e.g. `index_candles_1m.source =
+   * 'etf_live'`, because a bare name is ambiguous with `EXCLUDED` in that
+   * clause. With `revisionLog` it is ANDed with the change guard, so a
+   * fenced-out row is neither rewritten nor logged and counts as `unchanged`.
+   * Rows that do not conflict are inserted as usual.
+   *
+   * It is an SQL expression, so it is NOT identifier-checked and is
+   * interpolated verbatim: it must be a constant written in the caller, never
+   * built from request data. It takes no parameters. A fence needs an update
+   * to guard, so it is rejected when there are no update columns (`DO NOTHING`).
+   */
+  conflictWhere?: string;
   /** Override chunk size. Default: BULK_UPSERT_DEFAULT_CHUNK_SIZE. */
   chunkSize?: number;
   /**
@@ -171,14 +187,20 @@ function buildChunkQuery<T extends Record<string, unknown>>(
     tuples.push(`(${placeholders.join(',')})`);
   }
 
-  const { revisionLog } = opts;
+  const { revisionLog, conflictWhere } = opts;
   const setClause = updateColumns.map((c) => `${c} = EXCLUDED.${c}`).join(', ');
   // With a log, skip the rewrite (and so the revision) when nothing differs.
   const stored = updateColumns.map((c) => `${table}.${c}`).join(', ');
   const proposed = updateColumns.map((c) => `EXCLUDED.${c}`).join(', ');
-  const guard = revisionLog
-    ? ` WHERE (${stored}) IS DISTINCT FROM (${proposed})`
-    : '';
+  // The change guard and the caller's fence both gate the DO UPDATE; a row that
+  // fails either is skipped, so it is not returned and not logged.
+  const conditions: string[] = [];
+  if (revisionLog) {
+    conditions.push(`(${stored}) IS DISTINCT FROM (${proposed})`);
+  }
+  if (conflictWhere != null) conditions.push(`(${conflictWhere})`);
+  const guard =
+    conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
   const onConflict =
     updateColumns.length === 0
       ? `ON CONFLICT ${conflictTarget} DO NOTHING`
@@ -243,6 +265,10 @@ function tally(logged: readonly Record<string, unknown>[]): {
  *     Callers MUST pass `conflictUpdateColumns` explicitly — we throw
  *     a clear error otherwise to avoid silently overwriting every
  *     column on conflict.
+ *   - `conflictWhere`: a caller-written constant SQL boolean added to the
+ *     `DO UPDATE` as a `WHERE` (ANDed with the change guard under
+ *     `revisionLog`). A row that does not meet it is not rewritten and not
+ *     logged; it counts as `unchanged`. Rejected with no update columns.
  *
  * IMPORTANT — caller responsibility: rows passed to a single
  * `bulkUpsert` call MUST be deduplicated by `conflictTarget`. Postgres
@@ -337,6 +363,15 @@ export async function bulkUpsert<T extends Record<string, unknown>>(
   // but re-checking here is cheap and keeps the guarantee local.
   for (const col of updateColumns) {
     assertSafeIdentifier(col, 'update column');
+  }
+
+  // The fence is an SQL expression, so there is nothing to identifier-check;
+  // what can be checked is that it has an update to guard. DO NOTHING has no
+  // WHERE, so a fence there would be dropped silently and mean nothing.
+  if (opts.conflictWhere != null && updateColumns.length === 0) {
+    throw new Error(
+      'bulkUpsert: conflictWhere needs update columns (no conflictUpdateColumns means DO NOTHING, which has nothing to fence)',
+    );
   }
 
   // Single-chunk fast path: one query, no transaction overhead.

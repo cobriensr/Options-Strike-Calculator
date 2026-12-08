@@ -740,4 +740,115 @@ describe('bulkUpsert', () => {
       );
     });
   });
+
+  // The behavior of the fence against real Postgres is pinned in
+  // bulk-upsert-fence-pglite.test.ts; here: the text, the ordering with the
+  // revision guard, and the validation.
+  describe('conflictWhere (the fence)', () => {
+    type CandleRow = {
+      symbol: string;
+      date: string;
+      timestamp: string;
+      close: number;
+      source: string;
+    } & Record<string, unknown>;
+
+    const candle: CandleRow = {
+      symbol: 'SPX',
+      date: '2026-12-01',
+      timestamp: '2026-12-01T15:30:00Z',
+      close: 6000.5,
+      source: 'schwab',
+    };
+    const FENCE = "index_candles_1m.source = 'etf_live'";
+    const opts = {
+      table: 'index_candles_1m',
+      columns: ['symbol', 'date', 'timestamp', 'close', 'source'] as const,
+      conflictTarget: '(symbol, date, timestamp)',
+      rows: [candle],
+    };
+    const flatOf = (stmt: unknown) => (stmt as string).replaceAll(/\s+/g, ' ');
+
+    it('adds conflictWhere to the DO UPDATE as a WHERE', async () => {
+      await bulkUpsert<CandleRow>({ sql, ...opts, conflictWhere: FENCE });
+
+      const [stmt, params] = queryMock.mock.calls[0]!;
+      expect(flatOf(stmt)).toContain(
+        "ON CONFLICT (symbol, date, timestamp) DO UPDATE SET close = EXCLUDED.close, source = EXCLUDED.source WHERE (index_candles_1m.source = 'etf_live')",
+      );
+      // No log, so no change guard beside it, and the fence is text in the
+      // statement, not a parameter.
+      expect(flatOf(stmt)).not.toContain('IS DISTINCT FROM');
+      expect(params).toEqual([
+        'SPX',
+        '2026-12-01',
+        '2026-12-01T15:30:00Z',
+        6000.5,
+        'schwab',
+      ]);
+    });
+
+    it('ANDs conflictWhere with the revision guard', async () => {
+      await bulkUpsert<CandleRow>({
+        sql,
+        ...opts,
+        conflictWhere: FENCE,
+        revisionLog: { table: 'index_candles_1m_revisions', writer: 'w' },
+      });
+
+      expect(flatOf(queryMock.mock.calls[0]![0])).toContain(
+        "DO UPDATE SET close = EXCLUDED.close, source = EXCLUDED.source WHERE (index_candles_1m.close, index_candles_1m.source) IS DISTINCT FROM (EXCLUDED.close, EXCLUDED.source) AND (index_candles_1m.source = 'etf_live') RETURNING",
+      );
+    });
+
+    it('puts the fence in every chunk of a multi-chunk run', async () => {
+      const more = { ...candle, timestamp: '2026-12-01T15:31:00Z' };
+      const third = { ...candle, timestamp: '2026-12-01T15:32:00Z' };
+
+      await bulkUpsert<CandleRow>({
+        sql,
+        ...opts,
+        rows: [candle, more, third],
+        chunkSize: 2,
+        conflictWhere: FENCE,
+      });
+
+      expect(txnQueryCalls).toHaveLength(2);
+      for (const [stmt] of txnQueryCalls) {
+        expect(flatOf(stmt)).toContain(
+          "source = EXCLUDED.source WHERE (index_candles_1m.source = 'etf_live')",
+        );
+      }
+    });
+
+    it('leaves the statement without any WHERE when conflictWhere is unset', async () => {
+      await bulkUpsert<CandleRow>({ sql, ...opts });
+
+      expect(flatOf(queryMock.mock.calls[0]![0])).not.toContain('WHERE');
+    });
+
+    it('rejects conflictWhere when conflictUpdateColumns is empty', async () => {
+      await expect(
+        bulkUpsert<CandleRow>({
+          sql,
+          ...opts,
+          conflictUpdateColumns: [],
+          conflictWhere: FENCE,
+        }),
+      ).rejects.toThrow(/conflictWhere/);
+      expect(queryMock).not.toHaveBeenCalled();
+    });
+
+    it('rejects conflictWhere when every column is in the conflict target (an empty derived update list)', async () => {
+      await expect(
+        bulkUpsert<CandleRow>({
+          sql,
+          ...opts,
+          columns: ['symbol', 'date', 'timestamp'],
+          conflictWhere: FENCE,
+        }),
+      ).rejects.toThrow(/conflictWhere/);
+      expect(queryMock).not.toHaveBeenCalled();
+    });
+  });
 });
