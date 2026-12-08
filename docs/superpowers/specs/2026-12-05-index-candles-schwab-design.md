@@ -1,6 +1,7 @@
 # Index candles on Schwab's real bars
 
 **Status:** approved by the owner 2026-12-07 ("yeah go ahead"). Written 2026-12-05.
+- **As built / released:** Phases 1–4 and decisions 6 and 9 are live. Migration #216 and its backup were applied on 2026-12-07. The live switch and the nightly settle were pushed on 2026-12-08 at 15:07 CT (`f399e90f5..28899052f`), so the first switched session is 2026-12-09. The plan is `docs/superpowers/plans/2026-12-07-index-candles-schwab-live.md`. Phases 5–8 have not started.
 - The 12-07 probe passed. Its numbers replace the old **[probe]** marks; see "Probe" below.
 - The first spec review ("revise") is settled in this doc. Its two owner findings became decisions 6 and 7.
 - The second review (12-07, "revise") is settled in this doc. Its owner finding became decision 8.

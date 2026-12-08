@@ -6,6 +6,13 @@
 
 **Architecture:** Pure rule modules in `api/_lib` (session windowing, closed-bar and trust rules, fallback ratio, write decisions, settle planning) are tested by tables. Two thin cron handlers do the I/O: the rewritten `fetch-spx-candles-1m` and the new `settle-index-candles`. Every write goes through `bulkUpsert` with a revision log and, where the spec asks, a fence on `source`.
 
+**Status (as built / released):** All 13 tasks are done. Each had a task review, then there was a final whole-branch review and one fix wave.
+- Tasks 1–2 and #216 went live on 2026-12-07.
+- Tasks 3–13 and the fix wave were pushed on 2026-12-08 at 15:07 CT (`f399e90f5..28899052f`).
+- Release step 4 is done: Sentry rule 6474579.
+- Release step 6 (connecting the settle monitor to 6262822) waits for the settle's first check-in.
+- Release step 7 runs after the 2026-12-09 session.
+
 **Tech Stack:** TypeScript on Vercel Functions (Node 24, Fluid Compute), Neon Postgres via `@neondatabase/serverless`, Upstash Redis, Sentry, Vitest (pglite for SQL behavior).
 
 **Spec:** `docs/superpowers/specs/2026-12-05-index-candles-schwab-design.md` (approved 2026-12-07). This plan covers its Phases 1–4 and decisions 6 and 9. The closed-bar rule and §7's remaining fixes (Phases 5–6) and the history tools and runbooks (Phases 7–8) get their own plans.
