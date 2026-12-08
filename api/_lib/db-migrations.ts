@@ -6355,4 +6355,52 @@ export const MIGRATIONS: Migration[] = [
       `,
     ],
   },
+  {
+    id: 217,
+    description:
+      'Add ws_periscope_snapshots and ws_periscope_expiries: UW Periscope (periscope:SPX websocket) front-two-expiry arrays, written 08:00-15:15 CT on trading days (spec docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md).',
+    statements: (sql) => [
+      // One row per (ticker, snapshot_ts): the snapshot's bookkeeping. Keys
+      // are source-derived (UW's own timestamp), never now(). The primary
+      // keys serve every planned read, so no extra index.
+      sql`
+        CREATE TABLE IF NOT EXISTS ws_periscope_snapshots (
+          ticker           TEXT        NOT NULL,
+          snapshot_ts      TIMESTAMPTZ NOT NULL,
+          total_rows       INTEGER     NOT NULL,
+          received_rows    INTEGER     NOT NULL,
+          invalid_rows     INTEGER     NOT NULL,
+          repeated_rows    INTEGER     NOT NULL,
+          nonzero_rows     INTEGER     NOT NULL,
+          stored_rows      INTEGER     NOT NULL,
+          expiries_total   SMALLINT    NOT NULL,
+          frames           SMALLINT    NOT NULL,
+          complete         BOOLEAN     NOT NULL,
+          finalize_reason  TEXT        NOT NULL,
+          first_frame_at   TIMESTAMPTZ NOT NULL,
+          received_at      TIMESTAMPTZ NOT NULL,
+          PRIMARY KEY (ticker, snapshot_ts)
+        )
+      `,
+      // One row per expiry of a snapshot. strikes ascending; gamma, charm and
+      // vanna share its length and order. float4 keeps about 7 significant
+      // digits, enough for ranking, sign and correlation; SPX strikes (multiples
+      // of 5, below 16,777,216) are exact in it.
+      sql`
+        CREATE TABLE IF NOT EXISTS ws_periscope_expiries (
+          ticker       TEXT        NOT NULL,
+          snapshot_ts  TIMESTAMPTZ NOT NULL,
+          expiry       DATE        NOT NULL,
+          strikes      REAL[]      NOT NULL,
+          gamma        REAL[]      NOT NULL,
+          charm        REAL[]      NOT NULL,
+          vanna        REAL[]      NOT NULL,
+          PRIMARY KEY (ticker, snapshot_ts, expiry),
+          FOREIGN KEY (ticker, snapshot_ts)
+            REFERENCES ws_periscope_snapshots (ticker, snapshot_ts)
+            ON DELETE CASCADE
+        )
+      `,
+    ],
+  },
 ];
