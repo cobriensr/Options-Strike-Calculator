@@ -47,6 +47,7 @@ import {
 } from '../_lib/api-helpers.js';
 import handler from '../pin-setup-status.js';
 import { Sentry } from '../_lib/sentry.js';
+import { pinSetupQuerySchema } from '../_lib/validation.js';
 
 const SNAP_TS = '2026-05-14T15:30:00.000Z';
 
@@ -122,6 +123,26 @@ describe('GET /api/pin-setup-status', () => {
     const res = mockResponse();
     await handler(req, res);
     expect(res._status).toBe(400);
+  });
+
+  it('answers 400 "Invalid query" when a failed parse carries no issue message', async () => {
+    // A real failed safeParse always carries an issue; this pins the fallback
+    // text for outside input (guard stays, checked R3-style at the module seam).
+    const parseSpy = vi
+      .spyOn(pinSetupQuerySchema, 'safeParse')
+      .mockReturnValueOnce({
+        success: false,
+        error: { issues: [] },
+      } as never);
+    try {
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET', query: {} }), res);
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({ error: 'Invalid query' });
+      expect(res._headers['Cache-Control']).toBe('no-store');
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 
   it('returns 400 when date format is wrong', async () => {
@@ -342,6 +363,32 @@ describe('GET /api/pin-setup-status', () => {
     expect(setCacheHeaders).toHaveBeenCalledWith(res, 300, 60);
   });
 
+  it('uses 30s cache on the no-data reply while the market is open', async () => {
+    vi.mocked(isMarketOpen).mockReturnValueOnce(true);
+    mockSql.mockResolvedValueOnce([{ ts: null }]);
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+    expect(setCacheHeaders).toHaveBeenCalledWith(res, 30, 60);
+  });
+
+  it('caches the anti-magnet reply 3600s in historical mode and 30s live while the market is open', async () => {
+    mockHistorical([strikeRow(7500, -3_000e6)], null);
+    const historical = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-14' } }),
+      historical,
+    );
+    expect(historical._json).toMatchObject({ state: 'NOT_TRIGGERED' });
+    expect(setCacheHeaders).toHaveBeenLastCalledWith(historical, 3600, 60);
+
+    vi.mocked(isMarketOpen).mockReturnValueOnce(true);
+    mockLive([strikeRow(7500, -3_000e6)]);
+    const live = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), live);
+    expect(live._json).toMatchObject({ state: 'NOT_TRIGGERED' });
+    expect(setCacheHeaders).toHaveBeenLastCalledWith(live, 30, 60);
+  });
+
   it('uses 3600s cache in historical mode regardless of market state', async () => {
     vi.mocked(isMarketOpen).mockReturnValueOnce(true);
     mockHistorical([strikeRow(7500, 41_751e6, -5_321e6, 7505)], 7499.1);
@@ -533,11 +580,66 @@ describe('GET /api/pin-setup-status', () => {
     mockSql.mockResolvedValueOnce([]);
     const textRes = mockResponse();
     await handler(mockRequest({ method: 'GET', query: {} }), textRes);
-    const textBody = textRes._json as { snapshotTs: string };
-    // The text comes through untouched. `staleMinutes` is left unasserted:
-    // `staleMinutesFrom` answers 0 for a time that does not parse, which the
-    // tile would show as fresh, so that value is not pinned here.
+    const textBody = textRes._json as {
+      snapshotTs: string;
+      staleMinutes: number | null;
+    };
+    // The text comes through untouched, and its age is unknown, not fresh:
+    // null reads as stale in the tile (0 would show it as fresh).
     expect(textBody.snapshotTs).toBe('not-a-time');
+    expect(textBody.staleMinutes).toBeNull();
+  });
+
+  it('reports an unknown age (null staleMinutes) when there is no snapshot at all', async () => {
+    // getLatestPinSetup finds no gex_strike_0dte row in the last 5 days (live)
+    // or none on the date (historical): the response is the no-signal one and
+    // there is nothing to age. That must not read as a fresh snapshot.
+    mockSql.mockResolvedValueOnce([{ ts: null }]);
+    const live = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), live);
+    expect(live._json).toMatchObject({
+      snapshotTs: null,
+      staleMinutes: null,
+    });
+
+    mockSql.mockResolvedValueOnce([{ ts: null }]);
+    const historical = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-14' } }),
+      historical,
+    );
+    expect(historical._json).toMatchObject({
+      mode: 'historical',
+      snapshotTs: null,
+      staleMinutes: null,
+    });
+  });
+
+  it('reports an unknown age on the no-signal reply for an unparsable snapshot time', async () => {
+    mockSql
+      .mockResolvedValueOnce([{ ts: 'not-a-time' }])
+      .mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+    expect(res._json).toMatchObject({
+      state: 'NOT_TRIGGERED',
+      snapshotTs: 'not-a-time',
+      staleMinutes: null,
+    });
+  });
+
+  it('keeps a real age as a whole number of minutes on a parsable snapshot', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-05-14T15:42:59.000Z'));
+      mockLive([strikeRow(7500, 41_751e6, -5_321e6, 7505)]);
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET', query: {} }), res);
+      // SNAP_TS is 15:30:00Z: 12 min 59 s old floors to 12.
+      expect(res._json).toMatchObject({ staleMinutes: 12 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('answers NOT_TRIGGERED when the snapshot has no strike rows', async () => {

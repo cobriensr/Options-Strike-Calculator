@@ -56,10 +56,11 @@ export interface PinSetupStatusResponse {
   /** ISO timestamp of the snapshot the response is computed from. */
   snapshotTs: string | null;
   /**
-   * Age of the snapshot in whole minutes vs. `evaluatedAt`. Always
-   * populated (0 in historical mode for the matched snapshot day, or
-   * the real age if the historical pull is stale). Frontend uses this
-   * to render a "STALE" badge in live mode if > ~30 min during market.
+   * Age of the snapshot in whole minutes vs. `evaluatedAt` (0 for a
+   * snapshot taken this minute). `null` when the age is unknown: there is
+   * no snapshot at all, or its timestamp does not parse. Frontend uses this
+   * to render a "STALE" badge in live mode if > ~30 min during market, and
+   * reads an unknown age as stale too, never as fresh.
    */
   staleMinutes: number | null;
   state: PinSetupState;
@@ -138,11 +139,19 @@ function formatCtTime(iso: string): string {
   });
 }
 
-function staleMinutesFrom(snapshotIso: string | null, nowIso: string): number {
-  if (snapshotIso == null) return 0;
+/**
+ * Whole minutes between the snapshot and now, or null when the age is
+ * unknown (no snapshot, or a time that does not parse). Null is not 0: a
+ * snapshot of unknown age must not read as fresh.
+ */
+function staleMinutesFrom(
+  snapshotIso: string | null,
+  nowIso: string,
+): number | null {
+  if (snapshotIso == null) return null;
   const snapMs = Date.parse(snapshotIso);
   const nowMs = Date.parse(nowIso);
-  if (!Number.isFinite(snapMs) || !Number.isFinite(nowMs)) return 0;
+  if (!Number.isFinite(snapMs) || !Number.isFinite(nowMs)) return null;
   return Math.max(0, Math.floor((nowMs - snapMs) / 60_000));
 }
 

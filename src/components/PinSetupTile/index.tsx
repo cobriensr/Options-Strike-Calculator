@@ -91,7 +91,11 @@ export default memo(function PinSetupTile({ marketOpen }: Props) {
 
   const isStale = useMemo(() => {
     if (!marketOpen || data?.mode !== 'live') return false;
-    return (data.staleMinutes ?? 0) > STALE_MINUTES_THRESHOLD;
+    // A null age (no snapshot, or a time that did not parse) is unknown, and
+    // an unknown age is stale: it must never read as fresh.
+    return (
+      data.staleMinutes == null || data.staleMinutes > STALE_MINUTES_THRESHOLD
+    );
   }, [data, marketOpen]);
 
   return (
@@ -156,7 +160,9 @@ export default memo(function PinSetupTile({ marketOpen }: Props) {
                   color: theme.caution,
                 }}
               >
-                stale {data.staleMinutes}m
+                {data.staleMinutes == null
+                  ? 'stale'
+                  : `stale ${data.staleMinutes}m`}
               </span>
             )}
             {/* The latest fetch failed and this is the last good status

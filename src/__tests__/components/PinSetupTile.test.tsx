@@ -187,6 +187,34 @@ describe('PinSetupTile', () => {
     expect(screen.getByText(/stale 45m/i)).toBeInTheDocument();
   });
 
+  it('shows a bare STALE badge, with no minutes, when the age is unknown during market', () => {
+    // A null age (no snapshot, or a time that did not parse) is not "fresh".
+    mockHook(makeStatus({ staleMinutes: null }));
+    render(<PinSetupTile marketOpen={true} />);
+    const badge = screen.getByText(/stale/i);
+    expect(visibleText(badge)).toBe('stale');
+    expect(badge).not.toHaveTextContent(/null|\dm/i);
+  });
+
+  it('does NOT show STALE badge for an unknown age when market is closed or in historical mode', () => {
+    mockHook(makeStatus({ staleMinutes: null }));
+    const { unmount } = render(<PinSetupTile marketOpen={false} />);
+    expect(screen.queryByText(/stale/i)).not.toBeInTheDocument();
+    unmount();
+
+    mockHook(
+      makeStatus({
+        mode: 'historical',
+        date: '2026-05-14',
+        staleMinutes: null,
+        outcome: { settle: 7499.1, settleVsMagnet: -0.9 },
+      }),
+      { date: '2026-05-14' },
+    );
+    render(<PinSetupTile marketOpen={true} />);
+    expect(screen.queryByText(/stale/i)).not.toBeInTheDocument();
+  });
+
   it('does NOT show STALE badge when market is closed', () => {
     mockHook(makeStatus({ staleMinutes: 999 }));
     render(<PinSetupTile marketOpen={false} />);
