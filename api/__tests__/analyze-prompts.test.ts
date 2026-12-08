@@ -25,6 +25,23 @@ function section(tag: string): string | null {
   return PROMPT.slice(open, close);
 }
 
+const MODES = ['entry', 'midday', 'review'] as const;
+
+/** The cached stable system block, composed exactly as api/analyze.ts does. */
+function stableSystemText(mode: (typeof MODES)[number]): string {
+  return (
+    SYSTEM_PROMPT_PART1 +
+    '\n' +
+    MARKET_MECHANICS_CONTEXT +
+    '\n' +
+    SPOTGAMMA_MECHANICS_CONTEXT +
+    '\n' +
+    getCalibrationExample(mode) +
+    '\n' +
+    SYSTEM_PROMPT_PART2
+  );
+}
+
 describe('analyze system prompt — Databento-only sources removed', () => {
   // DX (ICE), ES options (trades + daily stats), and top-of-book / OFI
   // microstructure were Databento-only feeds with no Unusual Whales
@@ -673,22 +690,6 @@ describe('analyze system prompt — Rule 9 short-strike delta floor', () => {
   // Never go below floor`. The cached rules must state the same floor, or
   // Claude gets two different minimums in one request.
   const floor = `${FLOOR_ENTRY_DELTA}Δ`;
-  const MODES = ['entry', 'midday', 'review'] as const;
-
-  /** The cached stable system block, composed exactly as api/analyze.ts does. */
-  function stableSystemText(mode: (typeof MODES)[number]): string {
-    return (
-      SYSTEM_PROMPT_PART1 +
-      '\n' +
-      MARKET_MECHANICS_CONTEXT +
-      '\n' +
-      SPOTGAMMA_MECHANICS_CONTEXT +
-      '\n' +
-      getCalibrationExample(mode) +
-      '\n' +
-      SYSTEM_PROMPT_PART2
-    );
-  }
 
   /** suggestedDelta from a mode's JSON.stringify'd calibration output. */
   function calibrationSuggestedDelta(mode: (typeof MODES)[number]): number {
@@ -1054,4 +1055,46 @@ describe('analyze system prompt — the calibration block states what the 52 lab
     expect(PROMPT).toContain('<sizing_tiers>\n');
     expect(PROMPT).toContain('</sizing_tiers>');
   });
+});
+
+describe('analyze system prompt — the UW deltas rules say what window each signal covers', () => {
+  // The GEX, whale flow and ETF tide windows start at the cash open (08:30 CT)
+  // in every season, and dark pool velocity compares the last 5 minutes with
+  // the hour before. The prompt is wrapped by hand, so a phrase is read with
+  // its line breaks folded into single spaces.
+  const flat = (text: string) => text.replace(/\s+/g, ' ');
+  const rules = flat(section('uw_deltas_rules')!);
+
+  it('says the levels changed during the session, and what each window runs from', () => {
+    expect(rules).toContain(
+      'how those levels CHANGED during the session: dark pool velocity compares the last 5 minutes with the hour before, and the GEX, whale flow and ETF tide figures run from the 08:30 CT cash open.',
+    );
+  });
+
+  it('anchors the GEX delta on the cash open, not on a UTC clock time', () => {
+    expect(rules).toContain('anchored on the cash open (08:30 CT / 09:30 ET).');
+  });
+
+  it('counts the whale flow alerts since the open, not all of today', () => {
+    expect(rules).toContain(
+      'across all SPXW 0-1 DTE flow alerts since the 08:30 CT open',
+    );
+  });
+
+  it('takes the ETF tide delta from the first reading since the open, not the earliest of today', () => {
+    expect(rules).toContain(
+      'Delta = latest (ncp+npp) minus the first reading since the 08:30 CT open.',
+    );
+  });
+
+  it.each(MODES)(
+    'no longer carries the fixed UTC anchor or the old 5-60 minute window anywhere in the stable system text (%s)',
+    (mode) => {
+      // The whole cached block: the rules, the market and SpotGamma
+      // mechanics, and the mode's calibration example.
+      const stable = flat(stableSystemText(mode));
+      expect(stable).not.toContain('13:30 UTC');
+      expect(stable).not.toContain('over the last 5-60 minutes');
+    },
+  );
 });

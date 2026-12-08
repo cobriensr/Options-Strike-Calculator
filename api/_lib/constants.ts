@@ -46,10 +46,9 @@ export const DB_RETRY_TIMEOUT_MS = 20_000;
 // 15:00 CT == 16:00 ET == 20:00 UTC (DST) / 21:00 UTC (standard).
 //
 // The UTC anchor is DST-sensitive — anchor against an ET date string
-// (e.g. via getETDateStr) and convert through getETTime / getCTTime
-// rather than using the UTC hour directly. The legacy UTC constant
-// below is preserved for the `rthOpenIsoFor` call in uw-deltas.ts which
-// uses 13:30 UTC as its DST-tolerant "earliest candidate" anchor.
+// (e.g. via getETDateStr) and convert through getETTime / getCTTime, or
+// get the open as a UTC instant with getETMarketOpenUtcIso, rather than
+// using a fixed UTC hour.
 
 /** 08:30 CT in minutes since CT midnight = 510. */
 export const SESSION_OPEN_MIN_CT = 8 * 60 + 30;
@@ -63,17 +62,6 @@ export const MARKET_MINUTES = {
   /** 4:00 PM ET = 960 minutes (== SESSION_CLOSE_MIN_CT + 60). */
   CLOSE: SESSION_CLOSE_MIN_CT + 60,
 } as const;
-
-/**
- * Earliest-candidate UTC hour for the cash-session open. 13:30 UTC ==
- * 09:30 ET during DST and 08:30 ET during standard time, so this is
- * the DST-tolerant lower bound for "after the open". Real
- * timezone-aware comparisons should anchor on an ET date string
- * (`getETDateStr`) and convert through `getETTime`/`getCTTime`.
- */
-export const SESSION_OPEN_HOUR_UTC = 13;
-/** Minutes-of-hour companion to `SESSION_OPEN_HOUR_UTC`. */
-export const SESSION_OPEN_MINUTE_UTC = 30;
 
 /** Unusual Whales API base URL */
 export const UW_BASE = 'https://api.unusualwhales.com/api';

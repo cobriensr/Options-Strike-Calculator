@@ -66,7 +66,8 @@
  *        non-zero windows or stddev is zero.
  *
  *   2. GEX intraday delta
- *      - gex_open  = earliest gamma_oi with timestamp >= today 13:30 UTC
+ *      - gex_open  = earliest gamma_oi with timestamp >= today's cash open
+ *                    (09:30 ET = 08:30 CT; see `rthOpenIsoFor`)
  *      - gex_now   = latest gamma_oi for today
  *      - delta_pct = (now - open) / |open|
  *      - STRENGTHENING abs(pct) > 20% AND same sign as open
@@ -75,24 +76,26 @@
  *      - null when either bound missing or |open| == 0.
  *
  *   3. Whale flow net positioning
- *      - sum premium today where type='call' (calls)
- *      - sum premium today where type='put'  (puts)
+ *      - sum premium since today's cash open where type='call' (calls)
+ *      - sum premium since today's cash open where type='put'  (puts)
  *      - net  = calls - puts
  *      - ratio = (calls - puts) / (calls + puts) ∈ [-1, +1]
  *      - AGGRESSIVE_CALL_BIAS ratio > 0.4 AND total > $5M
  *      - AGGRESSIVE_PUT_BIAS  ratio < -0.4 AND total > $5M
  *      - BALANCED otherwise
- *      - null when zero whale alerts today.
+ *      - null when zero whale alerts since the 08:30 CT cash open.
  *
  *   4. ETF tide divergence (SPY + QQQ)
- *      - spy_delta = latest(ncp+npp) - earliest(ncp+npp) today
+ *      - spy_delta = latest(ncp+npp) - earliest(ncp+npp) since the
+ *                    08:30 CT cash open
  *      - qqq_delta = same for QQQ
  *      - SPY_LEADING_BULL   spy > +$X AND qqq < -$X
  *      - QQQ_LEADING_BEAR   qqq < -$Y AND spy >= 0
  *      - ALIGNED_RISK_ON    both > +threshold
  *      - ALIGNED_RISK_OFF   both < -threshold
  *      - MIXED otherwise
- *      - null when either tide is missing or empty today.
+ *      - null when either tide is missing or empty since the 08:30 CT
+ *        cash open.
  *
  * All four compute helpers run in parallel via `Promise.allSettled` so
  * one stale source cannot suppress the others. Top-level null is
@@ -103,8 +106,10 @@
 import { getDb } from './db.js';
 import { getDarkPoolStrikeCountBuckets } from './dark-pool-query.js';
 import { fmtPct, formatDollarAbbrev, formatSigned } from './format-helpers.js';
-import { SESSION_OPEN_HOUR_UTC, SESSION_OPEN_MINUTE_UTC } from './constants.js';
-import { getETDateStr } from '../../src/utils/timezone.js';
+import {
+  getETDateStr,
+  getETMarketOpenUtcIso,
+} from '../../src/utils/timezone.js';
 import logger from './logger.js';
 import { Sentry } from './sentry.js';
 
@@ -149,14 +154,6 @@ const WHALE_PREMIUM_MIN_FLOOR = 5_000_000; // $5M total floor
  * percentile of historical absolute deltas.
  */
 const ETF_TIDE_DELTA_THRESHOLD = 50_000_000;
-
-/**
- * RTH session anchor (13:30 UTC = 08:30 CT = 09:30 ET). Sourced from
- * `constants.ts` — single source of truth (Phase 5m). Re-aliased
- * locally to keep the `rthOpenIsoFor` body identical.
- */
-const RTH_OPEN_HOUR_UTC = SESSION_OPEN_HOUR_UTC;
-const RTH_OPEN_MINUTE_UTC = SESSION_OPEN_MINUTE_UTC;
 
 // ── Types ─────────────────────────────────────────────────────
 
@@ -218,24 +215,22 @@ export interface UwDeltas {
 type Numeric = string | number | null;
 
 /**
- * Build the RTH-open timestamp for the ET date containing `now`, as
- * an ISO-UTC string. The analyze endpoint runs during the US cash
- * session; anchoring to 13:30 UTC on the current ET date gives the
- * canonical session-open cutoff for GEX intraday queries.
+ * The cash open (09:30 ET = 08:30 CT) of the ET date containing `now`, as
+ * an ISO-UTC string: 13:30 UTC in daylight time and 14:30 UTC in standard
+ * time. The GEX, whale flow and ETF tide windows start here. The tables
+ * they read hold rows from before the open (the first `spot_exposures` SPX
+ * row of a day is about 05:37 CT), so a fixed 13:30 UTC started them an hour
+ * early in standard time.
  */
 function rthOpenIsoFor(now: Date): string {
   const etDateStr = getETDateStr(now);
-  // etDateStr is YYYY-MM-DD (ET). 13:30 UTC that day = 08:30 CT ≈
-  // 09:30 ET (standard) / 08:30 ET (DST). The cash session opens at
-  // 09:30 ET which varies between 13:30 and 14:30 UTC depending on
-  // DST. We use 13:30 UTC as the "earliest candidate" anchor: spot_
-  // exposures rows stamped after this point are in-session. During
-  // DST we pick up a harmless extra hour of possible pre-open data,
-  // but spot_exposures is only written during market-hours crons so
-  // those buckets are empty in practice.
-  const hh = String(RTH_OPEN_HOUR_UTC).padStart(2, '0');
-  const mm = String(RTH_OPEN_MINUTE_UTC).padStart(2, '0');
-  return `${etDateStr}T${hh}:${mm}:00.000Z`;
+  const openIso = getETMarketOpenUtcIso(etDateStr);
+  // Null only for a malformed date, which getETDateStr does not return; the
+  // guard states what a null would mean instead of binding a bad anchor.
+  if (openIso === null) {
+    throw new Error(`rthOpenIsoFor: malformed ET date "${etDateStr}"`);
+  }
+  return openIso;
 }
 
 /**
@@ -470,13 +465,14 @@ interface WhaleAggRow {
 }
 
 /**
- * Sum call + put flow-alert premium for today. Ingest-time filtering
- * in fetch-flow-alerts already scopes to SPXW 0-1 DTE index alerts,
- * so any row present is a genuine whale print.
+ * Sum call + put flow-alert premium since the 08:30 CT cash open.
+ * Ingest-time filtering in fetch-flow-alerts already scopes to SPXW
+ * 0-1 DTE index alerts, so any row present is a genuine whale print.
  *
- * RTH is enforced via a `created_at` upper bound tied to `now`
- * (so a backfill or replay doesn't accidentally peek into the future)
- * and via an explicit ET-date WHERE clause.
+ * The window runs from the cash open (`rthOpenIsoFor`) to `now`: the
+ * `created_at` upper bound tied to `now` keeps a backfill or replay from
+ * peeking into the future, and `expiry >= <ET date>` keeps out contracts
+ * that have already expired.
  */
 export async function computeWhaleFlowPositioning(
   now: Date,
@@ -545,9 +541,10 @@ interface TideEndpointsRow {
 
 /**
  * Compute SPY + QQQ ETF tide deltas in a single query. For each source,
- * "first_flow" is the earliest today's (ncp+npp) and "last_flow" is
- * the latest. The delta measures how institutional flow in the ETF's
- * underlying holdings has shifted across the session.
+ * "first_flow" is the earliest (ncp+npp) since the 08:30 CT cash open
+ * and "last_flow" is the latest up to `now`. The delta measures how
+ * institutional flow in the ETF's underlying holdings has shifted
+ * across the session.
  */
 export async function computeEtfTideDivergence(
   now: Date,
@@ -555,10 +552,10 @@ export async function computeEtfTideDivergence(
   const sql = getDb();
   const etDate = getETDateStr(now);
   const nowIso = now.toISOString();
-  // Defense-in-depth RTH floor: today's fetch-etf-tide cron only runs
-  // during market hours, but a backfill or schedule widening could
-  // insert pre-market rows. Without this floor, first_flow drifts
-  // earlier and poisons every classification for the day.
+  // The window starts at the cash open, so first_flow is the first reading
+  // since 08:30 CT. Whatever the table holds from before the open stays out;
+  // otherwise first_flow would drift earlier and poison every classification
+  // for the day.
   const rthOpenIso = rthOpenIsoFor(now);
 
   const rows = (await sql`

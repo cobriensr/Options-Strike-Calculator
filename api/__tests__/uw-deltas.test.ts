@@ -14,9 +14,20 @@ vi.mock('../_lib/logger.js', () => ({
 vi.mock('../_lib/sentry.js', () => ({
   Sentry: { captureException: vi.fn() },
 }));
+// Passthrough: the real cash-open helper answers, and one test makes it
+// return null to reach the guard the helper's contract needs.
+vi.mock('../../src/utils/timezone.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/utils/timezone.js')>();
+  return {
+    ...actual,
+    getETMarketOpenUtcIso: vi.fn(actual.getETMarketOpenUtcIso),
+  };
+});
 
 import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
+import { getETMarketOpenUtcIso } from '../../src/utils/timezone.js';
 import {
   classifyDarkPoolVelocity,
   classifyEtfTide,
@@ -798,6 +809,265 @@ describe('computeUwDeltas', () => {
     // helpers take `now` explicitly, so a change in FIXED_NOW_MS
     // should not affect query parameters derived from the argument.
     expect(FIXED_NOW_MS).toBe(FIXED_NOW.getTime());
+  });
+});
+
+// ── The cash-open anchor ─────────────────────────────────────────
+
+// The GEX, whale flow and ETF tide windows start at the 09:30 ET cash open of
+// the ET date of `now`. That is 13:30 UTC in daylight time and 14:30 UTC in
+// standard time, so a fixed 13:30 UTC started them an hour early (07:30 CT)
+// from the first Sunday of November to the second Sunday of March.
+describe('the cash-open anchor of the GEX, whale flow and ETF tide windows', () => {
+  // 12:00 ET, standard time: the open is 09:30 EST = 14:30 UTC.
+  const WINTER_NOW = new Date('2026-12-08T17:00:00.000Z');
+  // 13:00 ET, daylight time: the open is 09:30 EDT = 13:30 UTC.
+  const SUMMER_NOW = new Date('2026-07-08T17:00:00.000Z');
+  // 09:00 ET = 08:00 CT on a winter day: before the 08:30 CT open, and after
+  // the old fixed 13:30 UTC anchor.
+  const WINTER_BEFORE_OPEN = new Date('2026-12-08T14:00:00.000Z');
+  // 10:00 ET: the open has passed.
+  const WINTER_AFTER_OPEN = new Date('2026-12-08T15:00:00.000Z');
+
+  // The SQL values of each signal's query, in template order.
+  const SIGNALS = [
+    {
+      name: 'GEX intraday delta',
+      run: computeGexIntradayDelta,
+      kind: 'gex_intraday',
+      bound: (etDate: string, _now: Date, open: string) => [etDate, open],
+    },
+    {
+      name: 'whale flow positioning',
+      run: computeWhaleFlowPositioning,
+      kind: 'whale_flow',
+      bound: (etDate: string, now: Date, open: string) => [
+        open,
+        now.toISOString(),
+        etDate,
+      ],
+    },
+    {
+      name: 'ETF tide divergence',
+      run: computeEtfTideDivergence,
+      kind: 'etf_tide',
+      bound: (etDate: string, now: Date, open: string) => [
+        etDate,
+        open,
+        now.toISOString(),
+      ],
+    },
+  ] as const;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockSql.mockReset();
+  });
+
+  describe.each(SIGNALS)('$name', ({ run, kind, bound }) => {
+    it.each([
+      ['winter (EST)', WINTER_NOW, '2026-12-08', '2026-12-08T14:30:00.000Z'],
+      ['summer (EDT)', SUMMER_NOW, '2026-07-08', '2026-07-08T13:30:00.000Z'],
+      [
+        'the first Monday after the clocks go back',
+        new Date('2026-11-02T17:00:00.000Z'),
+        '2026-11-02',
+        '2026-11-02T14:30:00.000Z',
+      ],
+      [
+        'the first Monday after the clocks go forward',
+        new Date('2026-03-09T17:00:00.000Z'),
+        '2026-03-09',
+        '2026-03-09T13:30:00.000Z',
+      ],
+      // 21:00 ET: the UTC date has moved on, the ET date has not.
+      [
+        'the evening, when the UTC date is already the next day',
+        new Date('2026-12-09T02:00:00.000Z'),
+        '2026-12-08',
+        '2026-12-08T14:30:00.000Z',
+      ],
+    ])('binds the cash open in %s', async (_season, now, etDate, open) => {
+      mockSql.mockResolvedValueOnce([]);
+
+      await run(now);
+
+      expect(mockSql).toHaveBeenCalledTimes(1);
+      const [strings, ...values] = mockSql.mock.calls[0]!;
+      expect(classify(strings)).toBe(kind);
+      expect(values).toEqual(bound(etDate, now, open));
+    });
+
+    it('rejects, and sends no query, when the cash open cannot be built', async () => {
+      vi.mocked(getETMarketOpenUtcIso).mockReturnValueOnce(null);
+
+      await expect(run(WINTER_NOW)).rejects.toThrow(
+        'rthOpenIsoFor: malformed ET date "2026-12-08"',
+      );
+      expect(mockSql).not.toHaveBeenCalled();
+    });
+  });
+
+  // A database that holds rows stamped before the open, as spot_exposures,
+  // flow_alerts and flow_data do (the first SPX row of a day is about 05:37
+  // CT), and that applies each query's own predicates: the bound anchor as the
+  // lower bound, and no row later than `now` (a table holds no future).
+  // 13:35 and 13:50 UTC are 07:35 and 07:50 CT: before the winter open, after
+  // the old 13:30 UTC anchor.
+  const PRE_OPEN_A = '2026-12-08T13:35:00.000Z';
+  const PRE_OPEN_B = '2026-12-08T13:50:00.000Z';
+  const OPEN_A = '2026-12-08T14:35:00.000Z';
+  const OPEN_B = '2026-12-08T14:50:00.000Z';
+
+  /** What the table holds as of `now`. */
+  const asOf = <T extends Record<string, unknown>>(
+    rows: T[],
+    field: keyof T,
+    now: Date,
+  ) => rows.filter((r) => String(r[field]) <= now.toISOString());
+
+  function installGexTable(now: Date) {
+    const table = asOf(
+      [
+        { timestamp: PRE_OPEN_A, gamma_oi: '1000000' },
+        { timestamp: PRE_OPEN_B, gamma_oi: '1500000' },
+        { timestamp: OPEN_A, gamma_oi: '2000000' },
+        { timestamp: OPEN_B, gamma_oi: '2600000' },
+      ],
+      'timestamp',
+      now,
+    );
+    mockSql.mockImplementation(
+      async (_strings: TemplateStringsArray, _etDate: string, open: string) => {
+        const inSession = table.filter((r) => r.timestamp >= open);
+        return [
+          {
+            gex_open: inSession.at(0)?.gamma_oi ?? null,
+            gex_now: inSession.at(-1)?.gamma_oi ?? null,
+          },
+        ];
+      },
+    );
+  }
+
+  function installWhaleTable(now: Date) {
+    const table = asOf(
+      [
+        { created_at: PRE_OPEN_A, type: 'call', total_premium: 8_000_000 },
+        { created_at: OPEN_A, type: 'put', total_premium: 6_000_000 },
+        { created_at: OPEN_B, type: 'call', total_premium: 1_000_000 },
+      ],
+      'created_at',
+      now,
+    );
+    mockSql.mockImplementation(
+      async (_strings: TemplateStringsArray, open: string, nowIso: string) => {
+        const window = table.filter(
+          (r) => r.created_at >= open && r.created_at <= nowIso,
+        );
+        const sum = (type: string) =>
+          window
+            .filter((r) => r.type === type)
+            .reduce((total, r) => total + r.total_premium, 0);
+        return [{ call_premium: sum('call'), put_premium: sum('put') }];
+      },
+    );
+  }
+
+  function installTideTable(now: Date) {
+    const table = asOf(
+      [
+        { source: 'spy_etf_tide', timestamp: PRE_OPEN_A, net_flow: 0 },
+        { source: 'spy_etf_tide', timestamp: PRE_OPEN_B, net_flow: 50_000_000 },
+        { source: 'spy_etf_tide', timestamp: OPEN_A, net_flow: 100_000_000 },
+        { source: 'spy_etf_tide', timestamp: OPEN_B, net_flow: 140_000_000 },
+        { source: 'qqq_etf_tide', timestamp: PRE_OPEN_A, net_flow: 0 },
+        {
+          source: 'qqq_etf_tide',
+          timestamp: PRE_OPEN_B,
+          net_flow: -10_000_000,
+        },
+        { source: 'qqq_etf_tide', timestamp: OPEN_A, net_flow: -20_000_000 },
+        { source: 'qqq_etf_tide', timestamp: OPEN_B, net_flow: -90_000_000 },
+      ],
+      'timestamp',
+      now,
+    );
+    mockSql.mockImplementation(
+      async (
+        _strings: TemplateStringsArray,
+        _etDate: string,
+        open: string,
+        nowIso: string,
+      ) => {
+        const window = table.filter(
+          (r) => r.timestamp >= open && r.timestamp <= nowIso,
+        );
+        return ['spy_etf_tide', 'qqq_etf_tide'].flatMap((source) => {
+          const own = window.filter((r) => r.source === source);
+          return own.length === 0
+            ? []
+            : [
+                {
+                  source,
+                  first_flow: own.at(0)!.net_flow,
+                  last_flow: own.at(-1)!.net_flow,
+                },
+              ];
+        });
+      },
+    );
+  }
+
+  it('GEX intraday delta: a winter run before the open sees none of the pre-open rows', async () => {
+    installGexTable(WINTER_BEFORE_OPEN);
+
+    expect(await computeGexIntradayDelta(WINTER_BEFORE_OPEN)).toBeNull();
+  });
+
+  it('GEX intraday delta: a winter run after the open reads gex_open at the first row since the open, not the pre-open one', async () => {
+    installGexTable(WINTER_AFTER_OPEN);
+
+    const result = await computeGexIntradayDelta(WINTER_AFTER_OPEN);
+
+    expect(result).toMatchObject({ gexOpen: 2_000_000, gexNow: 2_600_000 });
+    expect(result!.deltaPct).toBeCloseTo(0.3, 5);
+  });
+
+  it('whale flow positioning: a winter run before the open sums none of the pre-open alerts', async () => {
+    installWhaleTable(WINTER_BEFORE_OPEN);
+
+    expect(await computeWhaleFlowPositioning(WINTER_BEFORE_OPEN)).toBeNull();
+  });
+
+  it('whale flow positioning: a winter run after the open sums the alerts since the open, not the pre-open one', async () => {
+    installWhaleTable(WINTER_AFTER_OPEN);
+
+    const result = await computeWhaleFlowPositioning(WINTER_AFTER_OPEN);
+
+    expect(result).toMatchObject({
+      callPremium: 1_000_000,
+      putPremium: 6_000_000,
+      classification: 'AGGRESSIVE_PUT_BIAS',
+    });
+  });
+
+  it('ETF tide divergence: a winter run before the open sees none of the pre-open readings', async () => {
+    installTideTable(WINTER_BEFORE_OPEN);
+
+    expect(await computeEtfTideDivergence(WINTER_BEFORE_OPEN)).toBeNull();
+  });
+
+  it('ETF tide divergence: a winter run after the open takes the first reading since the open, not the pre-open one', async () => {
+    installTideTable(WINTER_AFTER_OPEN);
+
+    const result = await computeEtfTideDivergence(WINTER_AFTER_OPEN);
+
+    expect(result).toMatchObject({
+      spyDelta: 40_000_000,
+      qqqDelta: -70_000_000,
+      classification: 'QQQ_LEADING_BEAR',
+    });
   });
 });
 

@@ -976,9 +976,12 @@ The UW Deltas block reports four institutional-activity VELOCITY /
 RATE-OF-CHANGE signals derived from UW data already ingested into
 Neon. Unlike the raw UW point-in-time blocks (Market Tide, Greek
 Exposure, ETF Tide) which report current levels, this block reports
-how those levels CHANGED over the last 5-60 minutes. Velocity is the
-actionable intraday read for 0DTE — a steady state says "baseline";
-a fast acceleration says "institutions just did something."
+how those levels CHANGED during the session: dark pool velocity
+compares the last 5 minutes with the hour before, and the GEX, whale
+flow and ETF tide figures run from the 08:30 CT cash open. Velocity
+is the actionable intraday read for 0DTE — a steady state says
+"baseline"; a fast acceleration says "institutions just did
+something."
 
 Signal definitions:
 - Dark pool velocity: count of distinct SPX price levels ($1 strike
@@ -990,20 +993,21 @@ Signal definitions:
   — often precedes a directional resolution. NORMAL = baseline.
 - GEX intraday delta: percent change in OI-based aggregate gamma
   (gamma_oi) from the first RTH-session snapshot to the most recent,
-  anchored on 13:30 UTC (08:30 CT / 09:30 ET). STRENGTHENING =
+  anchored on the cash open (08:30 CT / 09:30 ET). STRENGTHENING =
   |Δ%| > 20% with the same sign as the open (dealer positioning
   intensifying in the established direction). WEAKENING = sign flip
   or magnitude halved (regime is deteriorating — tail-risk day).
   STABLE = smaller moves, regime is sticky.
 - Whale flow net positioning: sum of call premium minus sum of put
-  premium across all SPXW 0-1 DTE flow alerts today, expressed as a
-  ratio in [-1, +1]. AGGRESSIVE_CALL_BIAS (ratio > +0.4 AND total
-  premium > $5M) = institutional call premium is skewed aggressively
-  long. AGGRESSIVE_PUT_BIAS = mirror. BALANCED = mixed or below the
-  $5M small-sample floor.
+  premium across all SPXW 0-1 DTE flow alerts since the 08:30 CT open,
+  expressed as a ratio in [-1, +1]. AGGRESSIVE_CALL_BIAS (ratio > +0.4
+  AND total premium > $5M) = institutional call premium is skewed
+  aggressively long. AGGRESSIVE_PUT_BIAS = mirror. BALANCED = mixed or
+  below the $5M small-sample floor.
 - ETF tide divergence: SPY and QQQ "ETF tide" = options flow on the
   ETF's underlying HOLDINGS (not the ETF itself). Delta = latest
-  (ncp+npp) minus earliest today. Classifications:
+  (ncp+npp) minus the first reading since the 08:30 CT open.
+  Classifications:
   - SPY_LEADING_BULL: SPY delta > +$50M AND QQQ delta < -$50M
     (broad-market rally without tech participation). Prefer
     SPY-proxy trades; be cautious with NDX-correlated structures.
