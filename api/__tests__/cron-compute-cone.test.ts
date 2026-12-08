@@ -38,7 +38,7 @@ vi.mock('../_lib/api-helpers.js', async (importOriginal) => ({
   schwabFetch: vi.fn(),
 }));
 
-import handler from '../cron/compute-cone.js';
+import handler, { extractAtmMarks } from '../cron/compute-cone.js';
 import { schwabFetch } from '../_lib/api-helpers.js';
 import { _resetDsnCacheForTest } from '../_lib/cron-instrumentation.js';
 import logger from '../_lib/logger.js';
@@ -514,6 +514,92 @@ describe('compute-cone handler', () => {
     expect(values[2]).toBe(5805); // atm_strike picked as closest to 5803
   });
 
+  it('reads the expiry date from a key that has no DTE suffix', async () => {
+    // Schwab keys are `YYYY-MM-DD:DTE`; a bare date must still match today.
+    const chain = makeChain({
+      spot: 5800,
+      callStrikes: [[5800, 10]],
+      putStrikes: [[5800, 10]],
+    });
+    vi.mocked(schwabFetch).mockResolvedValueOnce({
+      ok: true,
+      data: {
+        ...chain,
+        callExpDateMap: { [TODAY]: chain.callExpDateMap[`${TODAY}:0`]! },
+        putExpDateMap: { [TODAY]: chain.putExpDateMap[`${TODAY}:0`]! },
+      },
+    });
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(res._json).toMatchObject({ status: 'success' });
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    const values = mockSql.mock.calls[0]!.slice(1) as unknown[];
+    expect(values[2]).toBe(5800);
+  });
+
+  // The picker takes the nearest SPXW contract that has a usable mark. A
+  // nearer strike whose contract is not SPXW, or whose mark is not a number,
+  // is skipped; it is never the ATM leg.
+  it.each([
+    ['has no symbol', undefined],
+    ['has an empty symbol', ''],
+    ['has a root that only starts with SPXW', 'SPXWX 260508C05800000'],
+    ['is an SPX monthly, not an SPXW', 'SPX   261218C05800000'],
+  ])(
+    'skips a nearer call contract that %s and takes the next SPXW strike',
+    async (_label, symbol) => {
+      const chain = makeChain({
+        spot: 5803,
+        callStrikes: [[5805, 6]], // 2 away: the SPXW call that must win
+        putStrikes: [[5805, 9]],
+      });
+      // 3 away from spot, but not a usable SPXW contract.
+      chain.callExpDateMap[`${TODAY}:0`]!['5800'] = [
+        { ...makeSPXWContract('CALL', 5800, 10), symbol },
+      ];
+      // Nearer than 5805 only if the filter lets it through: put it first.
+      chain.callExpDateMap[`${TODAY}:0`]!['5803'] = [
+        { ...makeSPXWContract('CALL', 5803, 7), symbol },
+      ];
+      vi.mocked(schwabFetch).mockResolvedValueOnce({ ok: true, data: chain });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(res._json).toMatchObject({ status: 'success' });
+      expect(mockSql).toHaveBeenCalledTimes(1);
+      const values = mockSql.mock.calls[0]!.slice(1) as unknown[];
+      expect(values[2]).toBe(5805); // atm_strike: the unusable strikes lost
+      expect(values[3]).toBe(6); // call_premium
+      expect(values[4]).toBe(9); // put_premium
+    },
+  );
+
+  it('skips a nearer call strike whose mark is not a number', async () => {
+    vi.mocked(schwabFetch).mockResolvedValueOnce({
+      ok: true,
+      data: makeChain({
+        spot: 5803,
+        callStrikes: [
+          [5803, Number.NaN], // nearest, but unpriced
+          [5805, 6],
+        ],
+        putStrikes: [[5805, 9]],
+      }),
+    });
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(res._json).toMatchObject({ status: 'success' });
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    const values = mockSql.mock.calls[0]!.slice(1) as unknown[];
+    expect(values[2]).toBe(5805);
+    expect(values[3]).toBe(6);
+  });
+
   // ── Failure paths ─────────────────────────────────────────
 
   it('does not INSERT when Schwab fetch fails', async () => {
@@ -806,6 +892,56 @@ describe('compute-cone handler', () => {
           expiry: '2026-05-09',
         }),
     ],
+    [
+      'Schwab omitted the call side of the chain',
+      () => ({
+        ...makeChain({
+          spot: 5800,
+          callStrikes: [[5800, 10]],
+          putStrikes: [[5800, 10]],
+        }),
+        callExpDateMap: undefined,
+      }),
+    ],
+    [
+      'Schwab omitted the put side of the chain',
+      () => ({
+        ...makeChain({
+          spot: 5800,
+          callStrikes: [[5800, 10]],
+          putStrikes: [[5800, 10]],
+        }),
+        putExpDateMap: undefined,
+      }),
+    ],
+    [
+      'the put side has no contract at the call ATM strike',
+      // Call ATM is 5800, the only put is 5805: the sides disagree and the
+      // put re-lookup at 5800 finds nothing.
+      () =>
+        makeChain({
+          spot: 5800,
+          callStrikes: [
+            [5800, 10],
+            [5810, 4],
+          ],
+          putStrikes: [[5805, 8]],
+        }),
+    ],
+    [
+      'the put at the call ATM strike has no usable mark',
+      // The put picker skips the NaN mark at 5800 and takes 5805, so the
+      // sides disagree; the re-lookup at 5800 then finds the NaN mark.
+      () =>
+        makeChain({
+          spot: 5800,
+          callStrikes: [[5800, 10]],
+          putStrikes: [
+            [5800, Number.NaN],
+            [5805, 8],
+          ],
+        }),
+    ],
   ])(
     'writes no row, returns error and warns Sentry when %s',
     async (_label, build) => {
@@ -836,4 +972,42 @@ describe('compute-cone handler', () => {
       );
     },
   );
+});
+
+// extractAtmMarks is exported for this table test (a pure private helper, see
+// the comment on it). The handler checks `underlying.last` before it calls
+// the helper, so only a direct call reaches the helper's own spot guard.
+describe('extractAtmMarks', () => {
+  const expKey = `${TODAY}:0`;
+
+  function chainWithSpot(last: number) {
+    return {
+      symbol: '$SPX',
+      status: 'SUCCESS',
+      underlying: { symbol: '$SPX', last, close: last },
+      callExpDateMap: {
+        [expKey]: { '5800': [makeSPXWContract('CALL', 5800, 10)] },
+      },
+      putExpDateMap: {
+        [expKey]: { '5800': [makeSPXWContract('PUT', 5800, 12)] },
+      },
+    };
+  }
+
+  it('returns the ATM strike and both marks for a usable chain', () => {
+    expect(extractAtmMarks(chainWithSpot(5800), TODAY)).toEqual({
+      atmStrike: 5800,
+      callMark: 10,
+      putMark: 12,
+    });
+  });
+
+  it.each([
+    ['zero', 0],
+    ['negative', -5],
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+  ])('returns null when the spot is %s', (_label, last) => {
+    expect(extractAtmMarks(chainWithSpot(last), TODAY)).toBeNull();
+  });
 });

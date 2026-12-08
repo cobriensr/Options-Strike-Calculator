@@ -73,8 +73,10 @@ function authedReq() {
 }
 
 interface ConeFixture {
-  cone_upper: number | string;
-  cone_lower: number | string;
+  // null: the column is NOT NULL today, but the handler reads outside data and
+  // must treat a missing bound as unparseable, not as 0.
+  cone_upper: number | string | null;
+  cone_lower: number | string | null;
   calc_time: string | Date;
 }
 
@@ -440,6 +442,36 @@ describe('check-cone-breach handler', () => {
       }),
     );
   });
+
+  it.each([
+    ['cone_upper', { cone_upper: null }, { coneUpper: null, coneLower: 5790 }],
+    ['cone_lower', { cone_lower: null }, { coneUpper: 5810, coneLower: null }],
+  ])(
+    'treats a null %s as an unparseable bound, not as 0',
+    async (_column, override, extra) => {
+      queueConeAndBars({ ...CONE, ...override }, [
+        bar('2026-05-08T15:00:00.000Z', 5815.5),
+      ]);
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(res._json).toMatchObject({
+        status: 'error',
+        reason: 'cone_bounds_unparseable',
+      });
+      // Exits before the bar read; nothing is written.
+      expect(mockSql).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'check-cone-breach: cone bounds unparseable',
+        expect.objectContaining({
+          fingerprint: ['check-cone-breach', 'cone-bounds-unparseable'],
+          extra: expect.objectContaining(extra),
+        }),
+      );
+    },
+  );
 
   it('returns error and warns Sentry when the cone calc_time is unparseable', async () => {
     // Without calc_time the rule cannot tell a bar before the cone from one

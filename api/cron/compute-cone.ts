@@ -104,15 +104,17 @@ function parseExpKey(key: string): string {
   return colon === -1 ? key : key.slice(0, colon);
 }
 
+const SPXW_ROOT = /^SPXW(?:\s|$)/;
+
 /**
  * SPXW (weekly) and SPX (monthly) share the `$SPX` chain endpoint —
- * filter to the SPXW root by reading the OSI symbol's first whitespace-
- * delimited token. Same logic as fetch-strike-iv.matchesRoot for SPXW.
+ * filter to the SPXW root: the OSI symbol's first whitespace-delimited
+ * token must be exactly `SPXW`. Same logic as fetch-strike-iv.matchesRoot
+ * for SPXW.
  */
 function isSPXW(contractSymbol: string | undefined): boolean {
   if (!contractSymbol) return false;
-  const root = contractSymbol.split(/\s+/)[0] ?? '';
-  return root === 'SPXW';
+  return SPXW_ROOT.test(contractSymbol);
 }
 
 /**
@@ -144,24 +146,28 @@ interface AtmPair {
   putMark: number;
 }
 
-function extractAtmMarks(
+/**
+ * Exported only so cron-compute-cone.test.ts can table-test it: the handler
+ * rejects a bad `underlying.last` before it calls this, so no handler call
+ * reaches the spot guard here. The guard stays because the check that makes
+ * it look dead lives in another function. Authorized by the coverage-gaps
+ * whole-app spec (2026-12-06), which allows exporting a pure private helper
+ * for its own table test.
+ */
+export function extractAtmMarks(
   chain: SchwabChainResponse,
   today: string,
 ): AtmPair | null {
   const spot = chain.underlying?.last;
   if (!Number.isFinite(spot) || spot <= 0) return null;
 
-  // Find today's expiry key in both maps.
-  const callKey = Object.keys(chain.callExpDateMap ?? {}).find(
-    (k) => parseExpKey(k) === today,
-  );
-  const putKey = Object.keys(chain.putExpDateMap ?? {}).find(
-    (k) => parseExpKey(k) === today,
-  );
-  if (callKey == null || putKey == null) return null;
-
-  const callMap = chain.callExpDateMap[callKey];
-  const putMap = chain.putExpDateMap[putKey];
+  // Find today's expiry in both maps.
+  const callMap = Object.entries(chain.callExpDateMap ?? {}).find(
+    ([k]) => parseExpKey(k) === today,
+  )?.[1];
+  const putMap = Object.entries(chain.putExpDateMap ?? {}).find(
+    ([k]) => parseExpKey(k) === today,
+  )?.[1];
   if (callMap == null || putMap == null) return null;
 
   const atmCall = pickAtmContract(callMap, spot);
