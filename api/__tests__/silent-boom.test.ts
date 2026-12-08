@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   detectSilentBoomFires,
+  median,
   SILENT_BOOM_SPEC_V1,
   SILENT_BOOM_BUCKET_MS,
   type ChainBucket,
@@ -320,5 +321,112 @@ describe('detectSilentBoomFires — median (even-length baseline) output', () =>
     const fires = detectSilentBoomFires(seq);
     expect(fires).toHaveLength(1);
     expect(fires[0]!.baselineVolume).toBeCloseTo(55, 6);
+  });
+});
+
+// ============================================================
+// Carried bucket values — the four optional fields feed NUMERIC columns, so a
+// finite number passes through and anything else (NaN, unset) becomes null.
+// ============================================================
+
+describe('detectSilentBoomFires — carried bucket values', () => {
+  function sequenceWithBoomOverrides(
+    overrides: Partial<ChainBucket>,
+  ): ChainBucket[] {
+    const seq = fireableSequence();
+    const boom = seq.pop()!;
+    return [...seq, { ...boom, ...overrides }];
+  }
+
+  it('carries a finite underlying VWAP, gamma, first-minute share and spread to the fire', () => {
+    const fires = detectSilentBoomFires(
+      sequenceWithBoomOverrides({
+        underlyingVwap: 7400.5,
+        bucketGamma: 0.0123,
+        firstMinShare: 0.4,
+        spreadInBucket: 0.05,
+      }),
+    );
+    expect(fires).toHaveLength(1);
+    const f = fires[0]!;
+    expect(f.underlyingPriceAtSpike).toBe(7400.5);
+    expect(f.gammaAtSpike).toBe(0.0123);
+    expect(f.firstMinShareAtSpike).toBe(0.4);
+    expect(f.spreadInBucketAtSpike).toBe(0.05);
+  });
+
+  it('turns a NaN in any of the four fields into null, not NaN', () => {
+    const fires = detectSilentBoomFires(
+      sequenceWithBoomOverrides({
+        underlyingVwap: Number.NaN,
+        bucketGamma: Number.NaN,
+        firstMinShare: Number.NaN,
+        spreadInBucket: Number.NaN,
+      }),
+    );
+    expect(fires).toHaveLength(1);
+    const f = fires[0]!;
+    expect(f.underlyingPriceAtSpike).toBeNull();
+    expect(f.gammaAtSpike).toBeNull();
+    expect(f.firstMinShareAtSpike).toBeNull();
+    expect(f.spreadInBucketAtSpike).toBeNull();
+  });
+
+  it('turns an infinite value into null as well', () => {
+    const fires = detectSilentBoomFires(
+      sequenceWithBoomOverrides({
+        underlyingVwap: Number.POSITIVE_INFINITY,
+        bucketGamma: Number.NEGATIVE_INFINITY,
+        firstMinShare: Number.POSITIVE_INFINITY,
+        spreadInBucket: Number.NEGATIVE_INFINITY,
+      }),
+    );
+    const f = fires[0]!;
+    expect(f.underlyingPriceAtSpike).toBeNull();
+    expect(f.gammaAtSpike).toBeNull();
+    expect(f.firstMinShareAtSpike).toBeNull();
+    expect(f.spreadInBucketAtSpike).toBeNull();
+  });
+
+  it('reports each field independently: one finite, three NaN', () => {
+    const fires = detectSilentBoomFires(
+      sequenceWithBoomOverrides({
+        underlyingVwap: Number.NaN,
+        bucketGamma: 0.02,
+        firstMinShare: Number.NaN,
+        spreadInBucket: Number.NaN,
+      }),
+    );
+    const f = fires[0]!;
+    expect(f.underlyingPriceAtSpike).toBeNull();
+    expect(f.gammaAtSpike).toBe(0.02);
+    expect(f.firstMinShareAtSpike).toBeNull();
+    expect(f.spreadInBucketAtSpike).toBeNull();
+  });
+});
+
+// ============================================================
+// median — exported for this table (owner call 25, 2026-12-06). The detector
+// only feeds it 4 values, so the empty and odd-length paths are pinned here.
+// ============================================================
+
+describe('median', () => {
+  it.each<[string, number[], number]>([
+    ['an empty array', [], 0],
+    ['one value', [7], 7],
+    ['an odd length (3)', [30, 10, 20], 20],
+    ['an odd length (5), unsorted', [50, 10, 40, 20, 30], 30],
+    ['an even length (2)', [10, 20], 15],
+    ['an even length (4), unsorted', [40, 10, 30, 20], 25],
+    ['an even length with equal middle values', [5, 5, 5, 9], 5],
+    ['negative values', [-3, -1, -2], -2],
+  ])('returns the middle of %s', (_label, input, expected) => {
+    expect(median(input)).toBe(expected);
+  });
+
+  it('does not reorder the array it is given', () => {
+    const input = [3, 1, 2];
+    median(input);
+    expect(input).toEqual([3, 1, 2]);
   });
 });

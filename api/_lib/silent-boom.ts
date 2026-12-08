@@ -266,7 +266,7 @@ export function detectSilentBoomFires(
 
     // Multi-leg drop. Spread-leg-dominated buckets carry no directional
     // thesis even when they print ask-heavy.
-    const multiLegShare = cur.size > 0 ? cur.multiLegSize / cur.size : 0;
+    const multiLegShare = cur.multiLegSize / cur.size;
     if (multiLegShare >= multiLegShareMax) continue;
 
     const entry =
@@ -307,10 +307,15 @@ export function detectSilentBoomFires(
 }
 
 /**
- * Median of a non-empty number array. Linear-time copy + in-place
+ * Median of a number array (0 for an empty one). Linear-time copy + in-place
  * sort; fine for the 4-element baseline window the detector uses.
+ *
+ * Exported for its own table test only (owner call 25, 2026-12-06): the
+ * detector passes exactly `SILENT_BOOM_SPEC_V1.baselineBuckets` (4) values, so
+ * the empty and odd-length paths run only if that constant, which lives in
+ * another object, changes. Kept general on purpose; the test pins them.
  */
-function median(arr: number[]): number {
+export function median(arr: number[]): number {
   if (arr.length === 0) return 0;
   const sorted = [...arr].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
