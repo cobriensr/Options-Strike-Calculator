@@ -20,13 +20,17 @@ Subclasses implement two hooks:
         Persist the batch. Subclasses typically call
         ``db.bulk_insert_ignore_conflict`` here.
 
-and may implement a third, optional one:
+and may implement two optional ones:
 
     async _on_tick(self) -> None
         A no-op by default. ``run()`` awaits it on every batch-interval timeout
         (whether or not the batch had rows) and after every size-triggered
         flush, through ``_safe_tick``, which reports an exception it raises
         and goes on.
+
+    _held_row_count(self) -> int
+        0 by default. A subclass that holds rows outside ``_batch`` returns how
+        many, so the drain deadline event counts them as lost rows too.
 """
 
 from __future__ import annotations
@@ -385,8 +389,9 @@ class Handler(ABC):
         cap is hard: at the deadline the inner drain is cancelled and
         abandoned (``run_bounded``), not awaited, because a flush stuck in a
         DB call can take longer than the deadline to unwind. The rows still
-        in memory or in the queue are lost; that is logged and sent to
-        Sentry with the counts.
+        in memory, in the queue or held by the subclass outside ``_batch``
+        (``_held_row_count``) are lost; that is logged and sent to Sentry with
+        the counts.
 
         Returns the number of rows attempted to flush (``_safe_flush``
         swallows DB errors, so a non-zero return does NOT prove the rows
@@ -402,17 +407,22 @@ class Handler(ABC):
             # are in self._batch (the flush in flight plus, in the final
             # flush, the slices after it) and in the batches of the flush
             # tasks still running (flush_concurrency above 1; a finished task
-            # has no rows left to lose). The wake-up sentinel is not a row.
+            # has no rows left to lose), plus whatever a subclass holds outside
+            # the batch. The wake-up sentinel is not a row.
             # Nothing awaits between the deadline and these reads, so the
             # cancelled inner drain has not touched the batch or the queue yet.
             in_flight = [rows for task, rows in self._flush_tasks.items() if not task.done()]
             in_memory = len(self._batch) + sum(len(rows) for rows in in_flight)
             queued = self.queue.qsize() - (1 if self._sentinel_queued else 0)
+            # Rows a subclass holds outside ``_batch`` are lost too. Read with the
+            # other two counts, before anything awaits.
+            held = self._held_row_count()
             context = {
                 "deadline_s": deadline_s,
                 "in_memory_batch": in_memory,
                 "queue_remaining": queued,
-                "lost_rows": in_memory + queued,
+                "held_rows": held,
+                "lost_rows": in_memory + queued + held,
                 "in_flight_flushes": len(in_flight),
             }
             log.warning(
@@ -629,6 +639,17 @@ class Handler(ABC):
         quiet channel left open. It must be quick: the consumer takes no payload
         while it runs. ``_safe_tick`` reports an exception it raises and goes on.
         """
+
+    def _held_row_count(self) -> int:
+        """The rows this handler holds outside ``self._batch``. Default: none.
+
+        A subclass that keeps rows back from ``_flush`` (a night hold, say) returns
+        how many it has not written, so the drain deadline event counts them in
+        ``held_rows`` and ``lost_rows`` beside the batch and the queue. Read when
+        the deadline hits, with nothing awaited between, so it must be a plain
+        count with no I/O.
+        """
+        return 0
 
     @abstractmethod
     def _transform(self, payload: dict) -> tuple | None:

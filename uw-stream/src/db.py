@@ -14,7 +14,7 @@ import socket
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, Final
 
 import aiohttp
 import asyncpg
@@ -112,12 +112,79 @@ def single_attempt() -> Iterator[None]:
 
     For the shutdown drain: Railway SIGKILLs at a fixed deadline, and a retry
     (backoff plus another ``command_timeout``) can only push the flush past it.
+    ``connection_retry_only()``, nested inside, takes precedence.
     """
     token = _single_attempt.set(True)
     try:
         yield
     finally:
         _single_attempt.reset(token)
+
+
+# Total seconds ``connection_retry_only()`` may sleep between attempts, and the
+# delays it sleeps (the last repeats). 0.5 + 1 + 2 + 4 x 4 = 19.5 s over 7
+# retries; an eighth 4 s sleep would make 23.5 s, past the budget, so the 8th
+# attempt is the last. A Neon compute that was suspended takes a few seconds to
+# accept connections, and the drain's 30 s deadline still has room for the
+# write itself after 19.5 s of waiting.
+CONNECTION_RETRY_BUDGET_S: Final = 20.0
+_CONNECTION_RETRY_BACKOFF_S: Final[tuple[float, ...]] = (0.5, 1.0, 2.0, 4.0)
+
+# What ``connection_retry_only()`` raises at once even though
+# ``is_transient_db_error`` calls it transient. ``TimeoutError``: asyncpg's
+# ``command_timeout`` (30 s) fired, and a second one overruns the drain deadline.
+# ``ValueError`` and ``TypeError``: asyncpg's client-side ``DataError`` is an
+# ``InterfaceError`` (transient by class) and a ``ValueError``, raised when a bound
+# value cannot be encoded, which no retry fixes. ``TypeError`` is a bug in the
+# caller's row, never a connection fault.
+_NEVER_RETRIED_CONNECTION_ONLY: Final[tuple[type[BaseException], ...]] = (
+    TimeoutError,
+    ValueError,
+    TypeError,
+)
+
+# True inside ``connection_retry_only()``; a ContextVar for the same reason as
+# ``_single_attempt``.
+_connection_retry_only: ContextVar[bool] = ContextVar("db_connection_retry_only", default=False)
+
+
+@contextmanager
+def connection_retry_only() -> Iterator[None]:
+    """Retry connection errors for up to ``CONNECTION_RETRY_BUDGET_S``, nothing else.
+
+    For the shutdown write of rows held overnight, which may land on a Neon
+    compute that is still waking from suspend. Three rules:
+
+    - Inside the block, a transient error other than ``TimeoutError`` is retried,
+      sleeping 0.5, 1, 2, then 4 s between attempts for as long as the total slept
+      stays within ``CONNECTION_RETRY_BUDGET_S``: 7 retries, 19.5 s. That is long
+      enough for a suspended Neon compute to finish waking, and the drain's 30 s
+      deadline still has room.
+    - A ``TimeoutError`` is raised at once, because a second 30 s
+      ``command_timeout`` would only overrun the drain deadline. So is a
+      ``ValueError`` or ``TypeError``: asyncpg's client-side ``DataError``
+      (``InterfaceError`` + ``ValueError``) is an encode error, and retrying it
+      cannot succeed.
+    - It takes precedence over ``single_attempt()``: a block nested in both retries.
+    """
+    token = _connection_retry_only.set(True)
+    try:
+        yield
+    finally:
+        _connection_retry_only.reset(token)
+
+
+def _connection_retry_delays() -> tuple[float, ...]:
+    """The sleeps ``connection_retry_only()`` makes: the backoff, cut where the
+    next one would take the total past ``CONNECTION_RETRY_BUDGET_S``."""
+    delays: list[float] = []
+    total = 0.0
+    while True:
+        delay = _CONNECTION_RETRY_BACKOFF_S[min(len(delays), len(_CONNECTION_RETRY_BACKOFF_S) - 1)]
+        if total + delay > CONNECTION_RETRY_BUDGET_S:
+            return tuple(delays)
+        delays.append(delay)
+        total += delay
 
 
 def is_transient_db_error(exc: BaseException) -> bool:
@@ -152,10 +219,20 @@ async def _with_db_retry[T](
     thinks is alive but the wire underneath has been torn down by a Neon
     restart. Non-transient errors propagate immediately; the final
     transient error is re-raised after ``_DB_RETRY_MAX_ATTEMPTS``, or after
-    the first attempt inside ``single_attempt()``. Whatever ``func`` raises in
-    a task that is being cancelled propagates at once, transient or not.
+    the first attempt inside ``single_attempt()``. Inside
+    ``connection_retry_only()`` (which wins over ``single_attempt()``) it is
+    re-raised once the backoff would pass ``CONNECTION_RETRY_BUDGET_S``, and a
+    ``TimeoutError``, ``ValueError`` or ``TypeError`` is re-raised at once.
+    Whatever ``func`` raises in a task that is being cancelled propagates at
+    once, transient or not.
     """
-    max_attempts = 1 if _single_attempt.get() else _DB_RETRY_MAX_ATTEMPTS
+    connection_only = _connection_retry_only.get()
+    if connection_only:
+        backoff = _connection_retry_delays()
+        max_attempts = len(backoff) + 1
+    else:
+        backoff = _DB_RETRY_BACKOFF_S
+        max_attempts = 1 if _single_attempt.get() else _DB_RETRY_MAX_ATTEMPTS
     last_exc: BaseException | None = None
     for attempt in range(max_attempts):
         try:
@@ -171,10 +248,12 @@ async def _with_db_retry[T](
                 raise
             if not is_transient_db_error(exc):
                 raise
+            if connection_only and isinstance(exc, _NEVER_RETRIED_CONNECTION_ONLY):
+                raise
             last_exc = exc
             if attempt >= max_attempts - 1:
                 break
-            delay = _DB_RETRY_BACKOFF_S[min(attempt, len(_DB_RETRY_BACKOFF_S) - 1)]
+            delay = backoff[min(attempt, len(backoff) - 1)]
             log.warning(
                 "db transient error; retrying",
                 extra={

@@ -502,13 +502,13 @@ async def test_drain_timeout_reports_sentry_with_lost_rows(monkeypatch, path):
             for seq in (1, 2, 3):
                 await h.enqueue({"seq": seq})
             batch_before = h._batch
-            expected = {"in_memory_batch": 1, "queue_remaining": 3, "lost_rows": 4}
+            expected = {"in_memory_batch": 1, "queue_remaining": 3, "held_rows": 0, "lost_rows": 4}
         else:
             h._batch = [(0,), (1,)]
             for seq in (2, 3, 4):
                 h.queue.put_nowait({"seq": seq})
             h._stopped.set()
-            expected = {"in_memory_batch": 5, "queue_remaining": 0, "lost_rows": 5}
+            expected = {"in_memory_batch": 5, "queue_remaining": 0, "held_rows": 0, "lost_rows": 5}
 
         flushed = await h.drain(deadline_s=0.2)
 
@@ -819,6 +819,61 @@ async def test_drain_exceeds_deadline_logs_warning(monkeypatch):
 
     assert flushed == 0
     assert any("deadline" in msg.lower() or "deadline_s" in extra for msg, extra in warnings)
+
+    state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_drain_deadline_reports_held_rows(monkeypatch):
+    """Rows a subclass holds outside ``_batch`` (``_held_row_count``) are lost
+    too when the deadline hits, so the Sentry event and the log line count them:
+    ``held_rows`` on their own and inside ``lost_rows``.
+    """
+    import handlers.base as base_mod
+    from config import settings
+    from handlers.base import Handler
+    from state import state
+
+    state.handlers.clear()
+    warnings = _record_warnings(monkeypatch)
+    messages: list[tuple[str, dict]] = []
+    monkeypatch.setattr(base_mod, "capture_message", lambda msg, **kw: messages.append((msg, kw)))
+    monkeypatch.setattr(settings, "ws_queue_size", 8)
+
+    class _HoldingHandler(Handler):
+        def _transform(self, payload: dict) -> tuple | None:
+            return None
+
+        async def _flush(self, rows: list[tuple]) -> None:
+            return None
+
+        def _held_row_count(self) -> int:
+            return 7
+
+    h = _HoldingHandler(name="drain-held-test")
+    h._batch = [(0,), (1,)]
+    for seq in (2, 3, 4):
+        h.queue.put_nowait({"seq": seq})
+
+    async def _slow_inner() -> int:
+        await asyncio.sleep(10)
+        return 0
+
+    monkeypatch.setattr(h, "_drain_inner", _slow_inner)
+
+    flushed = await h.drain(deadline_s=0.1)
+
+    assert flushed == 0
+    assert len(messages) == 1
+    ctx = messages[0][1]["context"]
+    assert ctx["in_memory_batch"] == 2
+    assert ctx["queue_remaining"] == 3
+    assert ctx["held_rows"] == 7
+    assert ctx["lost_rows"] == 2 + 3 + 7
+    logged = [extra for msg, extra in warnings if "deadline" in msg.lower()]
+    assert len(logged) == 1
+    assert logged[0]["held_rows"] == 7
+    assert logged[0]["lost_rows"] == 12
 
     state.handlers.clear()
 

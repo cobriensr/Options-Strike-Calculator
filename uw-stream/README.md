@@ -1380,7 +1380,9 @@ alone (`err` is `null`).
   `src/handlers/base.py`). The deadline is hard: at 30 s the drain is
   cancelled and left to unwind, not waited for. If it hits, the rows not yet
   written are lost and a Sentry warning gives the counts (`lost_rows`, with
-  `in_flight_flushes`, how many flushes were still writing); every flush
+  `held_rows`, the rows a handler holds outside its batch, 0 unless it
+  overrides `_held_row_count`, and `in_flight_flushes`, how many flushes were
+  still writing); every flush
   still running at that point is cancelled too, so those rows are neither
   written later nor counted again.
   Every other shutdown step has its own bound too
