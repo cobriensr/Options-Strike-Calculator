@@ -15,15 +15,23 @@
  * just closed is stored about 3-6 s after its close. From the end of the wait,
  * every Schwab and UW call gets a deadline from one 30 s budget, at most 10 s a
  * call; a call with no budget left is not made, and a missed deadline counts
- * as a failed call. The wait (25 s at most), the budget and the DB writes fit
- * the function's 120 s maxDuration (vercel.json). A run before 09:31 ET, when
- * no regular minute has closed yet, returns 'ok' with reason 'before_open'
- * and calls nothing.
+ * as a failed call. A deadline abandons the call, it can't cancel it: the
+ * call runs on to its own timeout (schwabFetch 30 s an attempt, uwFetch 15 s),
+ * and an abandoned UW call keeps its UW concurrency slot meanwhile. The wait
+ * (25 s at most) plus the 30 s budget fit the function's 120 s maxDuration
+ * (vercel.json) with room for a normal run's DB calls. The DB calls have no
+ * run budget, only withDbRetry's per call (3 attempts of 10 s plus 3 s of
+ * backoff, about 33 s each, and a run makes up to 7), so in a Neon outage a
+ * run can outlast the 120 s; then Vercel ends it, the monitor records the
+ * timeout, and the next run redoes the day's minutes (every write is
+ * idempotent). A run before 09:31 ET, when no regular minute has closed yet,
+ * returns 'ok' with reason 'before_open' and calls nothing.
  *
  * What is stored. Regular-session minutes only, 09:30 ET to the minute before
  * the close (13:00 ET on a half day): no pre- or post-market rows, and the
  * anchor columns stay NULL. Each run reads today's stored regular rows once,
- * then per symbol, SPX then NDX (one UW concurrency slot at a time):
+ * then per symbol, SPX then NDX (one UW concurrency slot at a time, unless
+ * an abandoned UW call still holds one):
  *   - Schwab /pricehistory answers the whole day. Only closed bars count, and
  *     its newest bar waits until a later bar proves it final
  *     (`closedSchwabBars`).
@@ -56,8 +64,10 @@
  * to log in. api/_lib/schwab.ts reports the lapse itself, once, so this cron
  * files no exception for it; its red monitor is the signal. 'error' too when
  * both symbols failed. A symbol fails when it wrote nothing while a closed
- * minute that was missing at the start of the run is still missing, when a
- * write rejects, or when it throws. 'partial' (200) when one symbol failed, a
+ * minute that was missing at the start of the run is still missing (not
+ * counting Schwab's held-back newest bar, or a minute whose ETF bar UW is
+ * still forming: no run could store those yet), when a write rejects, or
+ * when it throws. 'partial' (200) when one symbol failed, a
  * minute stayed empty, or a Schwab or UW call failed; 'ok' otherwise,
  * including the runs after the close that find every minute stored. The
  * check-in follows the HTTP status (withCronCheckin).
@@ -70,7 +80,10 @@
  * failed call like the rest, so the fallback still runs. A failed UW call is
  * counted and logged, and raises one Sentry warning (the Schwab bars still
  * land, with volume 0). A rejected write or any other throw is captured once
- * per symbol, tagged with it, and fails the symbol.
+ * per symbol, tagged with it, and fails the symbol. The exception is a throw
+ * from the owner alerts or the volume check, which run after the writes:
+ * it is captured with step 'monitoring' and does not fail the symbol, since
+ * its rows already landed.
  *
  * Alerts reach the owner once per symbol, kind and session
  * (`alertOncePerSession`): a stored Schwab bar revised outside the 10-minute
@@ -131,6 +144,7 @@ import {
   withDeadline,
 } from '../_lib/minute-boundary.js';
 import {
+  SettleFailure,
   fetchWindow,
   parsePriceHistory,
   pricehistoryPath,
@@ -421,7 +435,12 @@ async function fetchSchwabBars(
   try {
     return { ok: true, candles: parsePriceHistory(result.data).candles };
   } catch (err) {
-    // A SettleFailure: malformed_payload or empty_payload.
+    // A SettleFailure (malformed_payload, empty_payload) is Schwab's bad
+    // answer. Anything else is a bug in the parse: captured, and still a
+    // failed call, so the fallback runs.
+    if (!(err instanceof SettleFailure)) {
+      Sentry.captureException(err, { tags: { symbol: cfg.stored } });
+    }
     return { ok: false, reason: SCHWAB_ERROR, detail: String(err) };
   }
 }
@@ -458,6 +477,18 @@ function toEtfBar(c: UWCandleRow, ts: number): EtfBar | null {
   return { ts, open, high, low, close, volume };
 }
 
+/** UW's closed bars, and the bound its forming bucket puts on them. */
+interface ClosedEtfBars {
+  bars: Map<number, EtfBar>;
+  malformed: number;
+  /**
+   * The start of the first minute whose ETF bar is not closed yet: the
+   * earlier of the run's minute and UW's newest candle. NULL when no candle
+   * has a parseable start, so there is no forming bucket to wait on.
+   */
+  formingFromMs: number | null;
+}
+
 /**
  * UW's closed regular-session bars, keyed by start (epoch ms). Closed means
  * starting before both the run's minute and UW's newest candle, which UW
@@ -468,12 +499,13 @@ function toEtfBar(c: UWCandleRow, ts: number): EtfBar | null {
 function closedEtfBars(
   candles: readonly UWCandleRow[],
   runMinuteMs: number,
-): { bars: Map<number, EtfBar>; malformed: number } {
+): ClosedEtfBars {
   const parsed = candles.map((c) => ({ c, ts: Date.parse(c.start_time) }));
   const newestMs = Math.max(
     ...parsed.map(({ ts }) => ts).filter((ts) => Number.isFinite(ts)),
   );
-  const formingFromMs = Math.min(runMinuteMs, newestMs);
+  // -Infinity when no start parses: then nothing below is closed.
+  const boundMs = Math.min(runMinuteMs, newestMs);
 
   const bars = new Map<number, EtfBar>();
   let malformed = 0;
@@ -482,17 +514,16 @@ function closedEtfBars(
       malformed++;
       continue;
     }
-    if (ts >= formingFromMs || c.market_time !== 'r' || bars.has(ts)) continue;
+    if (ts >= boundMs || c.market_time !== 'r' || bars.has(ts)) continue;
     const bar = toEtfBar(c, ts);
     if (bar === null) malformed++;
     else bars.set(ts, bar);
   }
-  return { bars, malformed };
+  const formingFromMs = Number.isFinite(boundMs) ? boundMs : null;
+  return { bars, malformed, formingFromMs };
 }
 
-type EtfBars =
-  | { ok: true; bars: Map<number, EtfBar>; malformed: number }
-  | { ok: false; detail: string };
+type EtfBars = ({ ok: true } & ClosedEtfBars) | { ok: false; detail: string };
 
 /**
  * The ETF's closed bars. Any failure (a UW error, no answer in time, an
@@ -646,40 +677,47 @@ function lagSeconds(
  * Writes the decision's three row lists, in order, each under its fence.
  * Retries are idempotent: the revision log's change guard skips a row that
  * already holds the values, so a retried statement neither rewrites nor logs
- * twice. The first rejection stops the symbol's writes.
+ * twice. The first rejection stops the symbol's writes. Each write's rows are
+ * counted as soon as it lands, and `lagS` right after the Schwab write, so a
+ * later rejection leaves the report true to what was stored.
  */
 async function writeDecision(
   sql: ReturnType<typeof getDb>,
   decision: LiveDecision,
   report: SymbolReport,
 ): Promise<void> {
-  const schwab = await writeRows(sql, decision.schwabRows, SCHWAB_FENCE);
-  const wroteAtMs = Date.now();
-  const fallback = await writeRows(sql, decision.fallbackRows, FALLBACK_FENCE);
-  const demoted = await writeRows(sql, decision.demoteRows, DEMOTE_FENCE);
-  report.stored = [schwab, fallback, demoted].reduce(
-    (sum, r) => sum + r.inserted + r.updated,
-    0,
-  );
-  report.lagS = lagSeconds(decision.schwabRows, wroteAtMs);
+  const count = (r: { inserted: number; updated: number }): void => {
+    report.stored += r.inserted + r.updated;
+  };
+  count(await writeRows(sql, decision.schwabRows, SCHWAB_FENCE));
+  report.lagS = lagSeconds(decision.schwabRows, Date.now());
+  count(await writeRows(sql, decision.fallbackRows, FALLBACK_FENCE));
+  count(await writeRows(sql, decision.demoteRows, DEMOTE_FENCE));
 }
 
 /**
  * Whether the symbol stored nothing it could have: it wrote no row while a
  * closed minute that was missing at the start of the run is still missing.
- * The held-back minute does not count: Schwab has its bar, and the next run
- * stores it.
+ * Two kinds of missing minute don't count, since no run could store them yet:
+ *   - the held-back minute: Schwab has its bar, and the next run stores it;
+ *   - a minute at or after `etfFormingFromMs`, whose ETF bar is still UW's
+ *     forming bucket, so it can get no fallback bar this run.
+ * With no forming bound (the UW call failed, or no UW candle had a usable
+ * start) every missing minute counts, so a total outage still fails.
  */
 function storedNothing(
   input: Omit<LiveSymbolInput, 'ratio'>,
   { counts }: LiveDecision,
+  etfFormingFromMs: number | null,
 ): boolean {
   if (counts.written + counts.fallbackWritten + counts.demoted > 0) {
     return false;
   }
+  // The forming bound is never later than the run's minute.
   const runMinuteMs = Math.floor(input.nowMs / MINUTE_MS) * MINUTE_MS;
+  const endMs = etfFormingFromMs ?? runMinuteMs;
   return regularMinutes(input.day).some(
-    (m) => m < runMinuteMs && m !== input.heldBack && !input.stored.has(m),
+    (m) => m < endMs && m !== input.heldBack && !input.stored.has(m),
   );
 }
 
@@ -796,8 +834,10 @@ async function ingestSymbol(
     runMinuteMs,
   );
   let etfBars = new Map<number, EtfBar>();
+  let etfFormingFromMs: number | null = null;
   if (etf.ok) {
     etfBars = etf.bars;
+    etfFormingFromMs = etf.formingFromMs;
     report.malformed = etf.malformed;
   } else {
     // A warning, not an exception: the Schwab bars still land (volume 0,
@@ -831,7 +871,7 @@ async function ingestSymbol(
   });
 
   await writeDecision(ctx.sql, decision, report);
-  report.failed = storedNothing(input, decision);
+  report.failed = storedNothing(input, decision, etfFormingFromMs);
 
   // Monitoring only: the rows already landed, so a failure here is reported
   // on its own and does not fail the symbol.
@@ -906,11 +946,13 @@ export default withCronCheckin(JOB, async (req, res) => {
     };
 
     const reports = {} as Record<StoredSymbol, SymbolReport>;
-    // Sequential (not Promise.all) so this handler only ever holds one UW
+    // Sequential (not Promise.all) so this handler normally holds one UW
     // concurrency slot at a time (Sentry issue 79: two legs in parallel put
-    // it behind 15+ minute-cadence UW crons on the global cap of 3). The
-    // per-symbol catch isolates the legs: a failure on one still lets the
-    // other land.
+    // it behind 15+ minute-cadence UW crons on the global cap of 3). Not
+    // always: a UW call abandoned at its deadline keeps its slot, and
+    // withRetry may retry it, until uwFetch's own 15 s timeout ends each
+    // attempt, so NDX's call can overlap it. The per-symbol catch isolates
+    // the legs: a failure on one still lets the other land.
     for (const cfg of INDEX_SYMBOLS) {
       const symbol = cfg.stored;
       const report = emptyReport(symbol);

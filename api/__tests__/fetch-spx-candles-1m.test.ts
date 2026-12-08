@@ -78,16 +78,28 @@ vi.mock('../_lib/index-candle-alerts.js', () => ({
   alertOncePerSession: mockAlert,
 }));
 
+// parsePriceHistory stays the real one (a spy over it), so one test can make
+// it throw something other than a SettleFailure.
+vi.mock('../_lib/schwab-minute-bars.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../_lib/schwab-minute-bars.js')>();
+  return { ...actual, parsePriceHistory: vi.fn(actual.parsePriceHistory) };
+});
+
 import handler from '../cron/fetch-spx-candles-1m.js';
 import { _resetDsnCacheForTest } from '../_lib/cron-instrumentation.js';
 import logger from '../_lib/logger.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import { DeadlineError, withDeadline } from '../_lib/minute-boundary.js';
+import { parsePriceHistory } from '../_lib/schwab-minute-bars.js';
 
 const actualBoundary = await vi.importActual<
   typeof import('../_lib/minute-boundary.js')
 >('../_lib/minute-boundary.js');
+const actualMinuteBars = await vi.importActual<
+  typeof import('../_lib/schwab-minute-bars.js')
+>('../_lib/schwab-minute-bars.js');
 
 // ── Fixtures ──────────────────────────────────────────────────
 
@@ -362,6 +374,9 @@ describe('fetch-spx-candles-1m handler', () => {
     mockCronGuard.mockReturnValue(GUARD);
     mockWait.mockResolvedValue(WAIT_MS);
     vi.mocked(withDeadline).mockImplementation(actualBoundary.withDeadline);
+    vi.mocked(parsePriceHistory).mockImplementation(
+      actualMinuteBars.parsePriceHistory,
+    );
     mockWithRetry.mockImplementation((fn: () => unknown) => fn());
     mockAlert.mockResolvedValue('sent');
     mockCheckDataQuality.mockResolvedValue(undefined);
@@ -692,6 +707,34 @@ describe('fetch-spx-candles-1m handler', () => {
       expect(rows.every((r) => r.market_time === 'r')).toBe(true);
     }
     expect(body).toMatchObject({ status: 'ok', spx: { written: 390 } });
+  });
+
+  it('on the switch day writes only the minutes after the pre-switch rows', async () => {
+    // 09:30-09:39 were written before migration #216 (source NULL): never
+    // rewritten, never a reference. Schwab is healthy, so 09:40-09:44 are
+    // Schwab's rows and no minute needs a fallback or a quote.
+    storedReturns([
+      ...storedRows('$SPX', 0, 9, null),
+      ...storedRows('$NDX', 0, 9, null),
+    ]);
+
+    const { res, body } = await run();
+
+    expect(res._status).toBe(200);
+    for (const symbol of ['SPX', 'NDX'] as const) {
+      expect(rowsFor(symbol).map((r) => [r.timestamp, r.source])).toEqual(
+        [10, 11, 12, 13, 14].map((i) => [iso(i), 'schwab']),
+      );
+    }
+    expect(body).toMatchObject({
+      status: 'ok',
+      failureCount: 0,
+      spx: { written: 5, empty: 0, ratio: null, failed: false },
+      ndx: { written: 5, empty: 0, ratio: null, failed: false },
+    });
+    expect(mockSchwabFetch).not.toHaveBeenCalledWith(
+      expect.stringMatching(/^\/quotes/),
+    );
   });
 
   it('returns ok after the close when every minute is stored', async () => {
@@ -1044,6 +1087,34 @@ describe('fetch-spx-candles-1m handler', () => {
     },
   );
 
+  it('captures a parse that throws something other than a SettleFailure, then falls back', async () => {
+    // A SettleFailure is Schwab's bad answer (no capture); any other throw
+    // from the parse is our bug: captured, and still a failed Schwab call.
+    storedReturns(storedRows('$SPX', 0, 9));
+    const bug = new TypeError('parse bug');
+    vi.mocked(parsePriceHistory).mockImplementationOnce(() => {
+      throw bug;
+    });
+
+    const { body } = await run();
+
+    expect(body).toMatchObject({
+      status: 'partial',
+      failureCount: 0,
+      spx: {
+        schwabFailed: true,
+        reason: 'schwab_error',
+        fallbackWritten: 5,
+        failed: false,
+      },
+      ndx: { schwabFailed: false, written: 15 },
+    });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(bug, {
+      tags: { symbol: 'SPX' },
+    });
+  });
+
   it('treats a missed deadline as a failed call', async () => {
     storedReturns(storedRows('$SPX', 0, 9));
     vi.mocked(withDeadline).mockImplementation((work, ms, label) =>
@@ -1210,6 +1281,77 @@ describe('fetch-spx-candles-1m handler', () => {
     expect(mockSchwabFetch).not.toHaveBeenCalledWith(
       expect.stringMatching(/^\/quotes/),
     );
+  });
+
+  it("does not fail a symbol whose only missing minute waits on UW's forming bucket", async () => {
+    // Schwab is down for both symbols and 09:30-09:43 are stored. 09:44 has
+    // no Schwab bar, and its ETF bar is still UW's newest (forming), so no
+    // fallback can be made yet: empty, but not a minute the run could have
+    // stored. Before the fix both symbols failed and the run answered 500.
+    storedReturns([...storedRows('$SPX', 0, 13), ...storedRows('$NDX', 0, 13)]);
+    schwabReturns({
+      $SPX: schwabFail('SCHWAB_API_502'),
+      $NDX: schwabFail('SCHWAB_API_502'),
+    });
+    uwReturns({
+      SPY: uwCandles('SPY', 0, CLOCK - 1),
+      QQQ: uwCandles('QQQ', 0, CLOCK - 1),
+    });
+
+    const { res, body } = await run();
+
+    expect(res._status).toBe(200);
+    expect(body).toMatchObject({
+      status: 'partial',
+      failureCount: 0,
+      spx: { empty: 1, written: 0, fallbackWritten: 0, failed: false },
+      ndx: { empty: 1, written: 0, fallbackWritten: 0, failed: false },
+    });
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it('still fails both symbols in a total outage: Schwab and UW down, 500', async () => {
+    // Same stored rows, but UW fails too: there is no forming bucket to wait
+    // on, so the missing 09:44 is one the run could have stored.
+    storedReturns([...storedRows('$SPX', 0, 13), ...storedRows('$NDX', 0, 13)]);
+    schwabReturns({
+      $SPX: schwabFail('SCHWAB_API_502'),
+      $NDX: schwabFail('SCHWAB_API_502'),
+    });
+    uwReturns({
+      SPY: new Error('UW API 503: SPY'),
+      QQQ: new Error('UW API 503: QQQ'),
+    });
+
+    const { res, body } = await run();
+
+    expect(res._status).toBe(500);
+    expect(body).toMatchObject({
+      status: 'error',
+      failureCount: 2,
+      spx: { empty: 1, uwFailed: true, failed: true },
+      ndx: { empty: 1, uwFailed: true, failed: true },
+    });
+  });
+
+  it('a UW answer with no usable start gives no forming bound: a Schwab outage still fails', async () => {
+    // UW answers, but no candle has a parseable start: nothing is closed and
+    // there is no forming bucket to wait on, so the missing 09:44 counts.
+    storedReturns(storedRows('$SPX', 0, 13));
+    schwabReturns({ $SPX: schwabFail('SCHWAB_API_502') });
+    uwReturns({
+      SPY: [{ ...uwCandles('SPY', 14, 14)[0]!, start_time: 'not-a-time' }],
+    });
+
+    const { res, body } = await run();
+
+    expect(res._status).toBe(200);
+    expect(body).toMatchObject({
+      status: 'partial',
+      failureCount: 1,
+      spx: { uwFailed: false, malformed: 1, empty: 1, failed: true },
+      ndx: { failed: false, written: 15 },
+    });
   });
 
   // ── UW failures ───────────────────────────────────────────
@@ -1554,6 +1696,42 @@ describe('fetch-spx-candles-1m handler', () => {
 
     expect(writesFor('SPX')).toHaveLength(1);
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+  });
+
+  it('a later write rejecting keeps the rows the earlier write stored in the count', async () => {
+    // SPX has Schwab rows (09:43-09:44), fallback rows and a demotion; the
+    // Schwab write lands, then the fallback write rejects.
+    storedReturns(storedRows('$SPX', 0, 10));
+    schwabReturns({
+      $SPX: pricehistory('$SPX', 0, CLOCK, (i) =>
+        i >= 10 && i <= 12
+          ? { open: 7000, high: 7000, low: 7000, close: 7000 }
+          : {},
+      ),
+    });
+    const writeErr = new Error('Neon outage mid-run');
+    mockQuery.mockImplementation((stmt: string, params: unknown[]) =>
+      params[0] === 'SPX' &&
+      fenceOf(stmt) === "index_candles_1m.source = 'etf_live'"
+        ? Promise.reject(writeErr)
+        : Promise.resolve(loggedRows(params)),
+    );
+
+    const { res, body } = await run();
+
+    expect(res._status).toBe(200);
+    expect(writesFor('SPX')).toHaveLength(2);
+    expect(body).toMatchObject({
+      status: 'partial',
+      failureCount: 1,
+      totalStored: 17,
+      spx: { stored: 2, lagS: 3, failed: true, error: String(writeErr) },
+      ndx: { stored: 15 },
+    });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(writeErr, {
+      tags: { symbol: 'SPX' },
+    });
   });
 
   it('both writes reject: 500, status error', async () => {

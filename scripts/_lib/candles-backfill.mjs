@@ -10,8 +10,10 @@
  *     SPY, $NDX and QQQ from Schwab (and the highs and lows with them),
  *     ratioFor reads SPX close ÷ SPY close (NDX ÷ QQQ) for a date, ratioLines
  *     prints the table for review, extremesFor reads the index's daily range;
- *   - the bar mapping, mirroring api/cron/fetch-etf-candles-1m.ts and
- *     api/cron/fetch-spx-candles-1m.ts: toEtfRows, toIndexRows;
+ *   - the bar mapping: toEtfRows mirrors api/cron/fetch-etf-candles-1m.ts;
+ *     toIndexRows keeps the mapping api/cron/fetch-spx-candles-1m.ts used
+ *     until 2026-12 (ETF bars times a ratio, every session), before it
+ *     switched to storing Schwab's own regular-session bars;
  *   - ETF_TARGET and INDEX_TARGET: each table's real unique key, for
  *     backfill-cli's storeRows (≤500-row INSERT ... ON CONFLICT DO NOTHING);
  *   - the two day workers, processEtfDay and processIndexDay, which fan out
@@ -427,14 +429,16 @@ export function toEtfRows(ticker, date, bars) {
 }
 
 /**
- * UW ETF bars → index_candles_1m rows, as fetch-spx-candles-1m.ts writes
- * them: each price times `ratio`, `date` the ET day, every session kept (pr,
- * r, po) with its market_time. `{ rows, dropped }`.
+ * UW ETF bars → index_candles_1m rows, as fetch-spx-candles-1m.ts wrote them
+ * before it switched to Schwab's own bars (2026-12): each price times
+ * `ratio`, `date` the ET day, every session kept (pr, r, po) with its
+ * market_time. `{ rows, dropped }`.
  *
  * spx_schwab_price and ndx_schwab_price are NULL on every backfilled row. On a
- * live row they hold the Schwab index price read seconds after that minute
- * closed ("use it for precise price level claims", claude-tools.ts), and no
- * per-minute Schwab price exists for these days. The day's close is a
+ * live row from before the switch they hold the Schwab index price read
+ * seconds after that minute closed ("use it for precise price level claims",
+ * claude-tools.ts); the switched cron leaves them NULL, and no per-minute
+ * Schwab price exists for these days. The day's close is a
  * day-level fact (outcomes.settlement), and putting it on every row would
  * claim a per-minute check that never happened. The readers handle NULL:
  * getSpxCandles (db-claude-tools.ts) maps it to null, and the tool text says
