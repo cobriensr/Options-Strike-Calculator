@@ -294,15 +294,10 @@ export default withCronInstrumentation(
                 fetchStateMaxchange(apiKey, task.ticker, task.category),
               );
               break;
-            default: {
-              // Exhaustiveness check — adding a new Task variant without
-              // a matching case here trips a TS error at compile time.
-              const _exhaustive: never = task;
-              throw new Error(
-                `unhandled task kind: ${JSON.stringify(_exhaustive)}`,
-              );
-            }
           }
+          // No `default`: `body` has no initializer, so a Task variant
+          // without a case above leaves it unassigned here and tsc fails
+          // (TS2454, used before being assigned).
           return { ok: true as const, task, body };
         } catch (err) {
           return { ok: false as const, task, err };

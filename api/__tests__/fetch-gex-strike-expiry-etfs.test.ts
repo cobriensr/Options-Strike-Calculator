@@ -44,9 +44,24 @@ vi.mock('../_lib/sentry.js', () => ({
   },
 }));
 
+// getPrimaryExpiry always returns a valid date for a real ticker, so the
+// fail-loud ts_minute guard is only reachable with a bad one. The wrapper
+// delegates to the real function; one test overrides it.
+vi.mock('../_lib/zero-gamma-tickers.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../_lib/zero-gamma-tickers.js')>();
+  return { ...actual, getPrimaryExpiry: vi.fn(actual.getPrimaryExpiry) };
+});
+
 import handler from '../cron/fetch-gex-strike-expiry-etfs.js';
 import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
+import { getPrimaryExpiry } from '../_lib/zero-gamma-tickers.js';
+
+// The real rule, behind the spy, for the tickers a test leaves alone.
+const { getPrimaryExpiry: realGetPrimaryExpiry } = await vi.importActual<
+  typeof import('../_lib/zero-gamma-tickers.js')
+>('../_lib/zero-gamma-tickers.js');
 
 // Fixed "market hours" date: Tuesday 10:00 AM ET (14:00 UTC)
 const MARKET_TIME = new Date('2026-05-06T14:00:00.000Z');
@@ -667,6 +682,138 @@ describe('fetch-gex-strike-expiry-etfs handler', () => {
     expect(spyMainUrl).not.toContain('max_strike');
   });
 
+  it('falls back to the unbounded call, and still stores, when the preflight price is not a number', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    vi.stubGlobal(
+      'fetch',
+      makeRoutedFetchMock({
+        '/SPY/spot-exposures/strike': async () => ({
+          ok: true,
+          json: async () => ({ data: [{ price: 'n/a' }] }),
+        }),
+        '/SPY/spot-exposures/expiry-strike': async () => ({
+          ok: true,
+          json: async () => ({
+            data: [makeStrikeRow({ price: '590.5' })],
+          }),
+        }),
+      }),
+    );
+
+    const fetchMock = vi.mocked(fetch);
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    const spyMainCalls = fetchMock.mock.calls.filter(
+      (call) =>
+        typeof call[0] === 'string' &&
+        (call[0] as string).includes('/SPY/spot-exposures/expiry-strike'),
+    );
+    expect(spyMainCalls.length).toBeGreaterThan(0);
+    const spyMainUrl = spyMainCalls[0]![0] as string;
+    expect(spyMainUrl).not.toContain('min_strike');
+    expect(spyMainUrl).not.toContain('max_strike');
+    // No spot, so no ATM filter either: the row is stored.
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+    expect((mockQuery.mock.calls[0]![1] as unknown[]).length).toBe(30);
+  });
+
+  it('writes nothing, and reports success, when every returned strike is outside the ATM window', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    // Spot 590.5, SPY window [570.5, 610.5]: a stale UW cache can return
+    // strikes far outside the requested min/max.
+    vi.stubGlobal(
+      'fetch',
+      makeRoutedFetchMock({
+        '/SPY/spot-exposures/strike': async () => ({
+          ok: true,
+          json: async () => ({ data: [{ price: '590.5' }] }),
+        }),
+        '/SPY/spot-exposures/expiry-strike': async () => ({
+          ok: true,
+          json: async () => ({
+            data: [makeStrikeRow({ strike: '700' })],
+          }),
+        }),
+      }),
+    );
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(mockQuery).not.toHaveBeenCalled();
+    expect(res._json).toMatchObject({
+      status: 'success',
+      rows: 0,
+      totalStored: 0,
+      tickers: expect.arrayContaining([
+        expect.objectContaining({
+          ticker: 'SPY',
+          stored: 0,
+          skipped: 0,
+          total: 1,
+        }),
+      ]),
+    });
+  });
+
+  it('fails the ticker loudly, and does not retry, when its expiry date is invalid', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    vi.mocked(getPrimaryExpiry).mockImplementation((ticker, today) =>
+      ticker === 'SPY' ? '2026-13-45' : realGetPrimaryExpiry(ticker, today),
+    );
+    vi.stubGlobal(
+      'fetch',
+      makeRoutedFetchMock({
+        '/SPY/spot-exposures/strike': async () => ({
+          ok: true,
+          json: async () => ({ data: [{ price: '590.5' }] }),
+        }),
+        '/SPY/spot-exposures/expiry-strike': async () => ({
+          ok: true,
+          json: async () => ({ data: [makeStrikeRow({ price: '590.5' })] }),
+        }),
+      }),
+    );
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    const message = 'Invalid expiry date for ts_minute fallback: 2026-13-45';
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      failureCount: 1,
+      tickers: expect.arrayContaining([
+        expect.objectContaining({ ticker: 'SPY', error: message }),
+      ]),
+    });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      expect.objectContaining({ message }),
+    );
+    // A non-transient message is not retried, and nothing was written.
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
   // ── DB batch error ────────────────────────────────────────
 
   it('reports partial and captures once when a ticker batch insert throws (R4)', async () => {
@@ -720,6 +867,49 @@ describe('fetch-gex-strike-expiry-etfs handler', () => {
     );
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+  });
+
+  it('reports a non-Error batch insert rejection by its text and captures it raw', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    vi.stubGlobal(
+      'fetch',
+      makeRoutedFetchMock({
+        '/SPY/spot-exposures/strike': async () => ({
+          ok: true,
+          json: async () => ({ data: [{ price: '590.5' }] }),
+        }),
+        '/SPY/spot-exposures/expiry-strike': async () => ({
+          ok: true,
+          json: async () => ({ data: [makeStrikeRow({ price: '590.5' })] }),
+        }),
+      }),
+    );
+    // Not an Error, so no transient message is found and withRetry rethrows
+    // at once.
+    mockQuery.mockRejectedValueOnce('db string');
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      failureCount: 1,
+      tickers: expect.arrayContaining([
+        expect.objectContaining({ ticker: 'SPY', error: 'db string' }),
+      ]),
+    });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith('db string');
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ err: 'db string', ticker: 'SPY' }),
+      'fetch-gex-strike-expiry-etfs: ticker failed',
+    );
   });
 
   it('reports error when every ticker batch insert throws (R4)', async () => {

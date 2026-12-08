@@ -191,8 +191,6 @@ async function storeStrikes(
   expiry: string,
   spotPrice: number | null,
 ): Promise<{ stored: number; skipped: number }> {
-  if (rows.length === 0) return { stored: 0, skipped: 0 };
-
   // Filter to ATM window when spot is available (same workaround as
   // fetch-gex-0dte — UW may return extra strikes if the cache is stale)
   const atmRange = ATM_RANGE_BY_TICKER[ticker];
