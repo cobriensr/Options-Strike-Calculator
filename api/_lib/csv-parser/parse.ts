@@ -90,9 +90,9 @@ const MONTH_MAP: Record<string, string> = {
 
 /** Parse "27 MAR 26" → "2026-03-27" */
 export function parseTosExpiration(raw: string): string {
-  const parts = raw.trim().split(/\s+/);
-  if (parts.length !== 3) return raw;
-  const [day, month, year] = parts;
+  // Exactly three whitespace-separated tokens; anything else comes back as is.
+  const match = /^(\S+)\s+(\S+)\s+(\S+)$/.exec(raw.trim());
+  const [, day, month, year] = match ?? [];
   if (!day || !month || !year) return raw;
   const mm = MONTH_MAP[month.toUpperCase()];
   if (!mm) return raw;
@@ -100,12 +100,22 @@ export function parseTosExpiration(raw: string): string {
   return `${yyyy}-${mm}-${day.padStart(2, '0')}`;
 }
 
-/** Parse "$450.00" → 450, "($1,050.00)" → -1050 */
+/**
+ * -0 becomes 0; every other value, NaN included, comes back unchanged. A -0
+ * reads as 0 to arithmetic but prints as "-0" (`toLocaleString`) and fails an
+ * `Object.is` check, so a flat figure must not carry the sign: "-0.00",
+ * "($0.00)" and a rounded -5e-15 all land here.
+ */
+function noNegativeZero(value: number): number {
+  return value + 0;
+}
+
+/** Parse "$450.00" → 450, "($1,050.00)" → -1050, "-0.00" → 0 */
 function parseDollarValue(raw: string): number {
   const cleaned = raw.replaceAll(/[$,\s]/g, '');
   const match = /^\((.+)\)$/.exec(cleaned);
-  if (match) return -Number.parseFloat(match[1]!);
-  return Number.parseFloat(cleaned);
+  if (match) return noNegativeZero(-Number.parseFloat(match[1]!));
+  return noNegativeZero(Number.parseFloat(cleaned));
 }
 
 /** Parse a CSV line handling quoted fields with commas */
@@ -246,7 +256,7 @@ function parseTradeHistory(lines: string[]): ParsedTrade[] {
     }
 
     if (!symbol || symbol !== 'SPX') continue;
-    if (!type || !strikeStr || !priceStr) continue;
+    if (!type || !strikeStr || !priceStr || !qtyStr) continue;
 
     const putCall = type.toUpperCase() as 'PUT' | 'CALL';
     if (putCall !== 'PUT' && putCall !== 'CALL') continue;
@@ -255,7 +265,7 @@ function parseTradeHistory(lines: string[]): ParsedTrade[] {
     const legPrice = Number.parseFloat(priceStr);
     if (Number.isNaN(strike) || Number.isNaN(legPrice)) continue;
 
-    const quantity = Number.parseInt(qtyStr?.replace('+', '') ?? '0', 10);
+    const quantity = Number.parseInt(qtyStr.replace('+', ''), 10);
     if (quantity === 0 || Number.isNaN(quantity)) continue;
 
     const effect =
@@ -382,9 +392,11 @@ function identifyClosedSpreads(trades: ParsedTrade[]): ClosedSpread[] {
       longStrike: spread.longLeg.strike,
       width: Math.abs(spread.longLeg.strike - spread.shortLeg.strike),
       contracts,
-      openCredit: Math.round(openCredit * 100) / 100,
-      closeDebit: Math.round(closeDebit * 100) / 100,
-      realizedPnl: Math.round(realizedPnl * 100) / 100,
+      // Round to cents, and keep a spread that nets flat at 0: a float residue
+      // such as -5.55e-15 rounds to -0.
+      openCredit: noNegativeZero(Math.round(openCredit * 100) / 100),
+      closeDebit: noNegativeZero(Math.round(closeDebit * 100) / 100),
+      realizedPnl: noNegativeZero(Math.round(realizedPnl * 100) / 100),
       openTime: spread.shortLeg.execTime,
       closeTime: closeShort.execTime,
     });
@@ -420,9 +432,11 @@ function parsePnLSection(lines: string[]): {
       const fields = parseCSVLine(line);
       const dayPnl = fields[4] ? parseDollarValue(fields[4]) : null;
       const ytdPnl = fields[5] ? parseDollarValue(fields[5]) : null;
+      // Number.isNaN(null) is false, so an empty field stays null and a
+      // genuine 0 (a flat day) stays 0.
       return {
-        dayPnl: dayPnl && !Number.isNaN(dayPnl) ? dayPnl : null,
-        ytdPnl: ytdPnl && !Number.isNaN(ytdPnl) ? ytdPnl : null,
+        dayPnl: Number.isNaN(dayPnl) ? null : dayPnl,
+        ytdPnl: Number.isNaN(ytdPnl) ? null : ytdPnl,
       };
     }
   }
@@ -436,7 +450,7 @@ function parseAccountSummary(lines: string[]): {
     if (line.startsWith(TOS_LABELS.NET_LIQ_PREFIX)) {
       const fields = parseCSVLine(line);
       const val = fields[1] ? parseDollarValue(fields[1]) : null;
-      return { netLiquidatingValue: val && !Number.isNaN(val) ? val : null };
+      return { netLiquidatingValue: Number.isNaN(val) ? null : val };
     }
   }
   return { netLiquidatingValue: null };
