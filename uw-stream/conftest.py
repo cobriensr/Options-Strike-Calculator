@@ -33,10 +33,12 @@ Twin of the guard in sidecar/conftest.py, ml/conftest.py and
 scripts/conftest.py. tests/test_no_database_guard.py proves each block.
 
 Also holds `service_log_records`, the fixture that captures what the service
-logger emits, shared by the connector and Sentry-setup tests, and two autouse
+logger emits, shared by the connector and Sentry-setup tests, and three autouse
 fixtures: one gives every test an empty `memory_stats` gauge registry (every
-handler constructor registers gauges there), the other resets the Interval B/A
-live-settings flags so every test starts as a freshly booted process.
+handler constructor registers gauges there), one resets the Interval B/A
+live-settings flags so every test starts as a freshly booted process, and one
+pins `night_window.now` to 10:00 CDT so every test runs in day mode unless it
+sets the clock itself.
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ import os
 import socket
 import sys
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import asyncpg
@@ -110,6 +113,9 @@ for _name in BLOCKED_ENV_NAMES:
 # collection. None of these names reaches a database or a writable store.
 os.environ.setdefault("UW_API_KEY", "test-key")
 os.environ.setdefault("LOG_LEVEL", "WARNING")
+
+# The instant ``night_window.now`` is pinned to in every test: 10:00 CDT, day mode.
+_DAY_MODE_NOW = datetime(2026, 9, 10, 15, 0, tzinfo=UTC)
 
 # Every attempt the stubs saw, in order. Module state is fine here: the list
 # lives for one test process and never grows past the attempts of one run.
@@ -238,6 +244,30 @@ def _fresh_interval_ba_process(monkeypatch: pytest.MonkeyPatch) -> None:
     if module is not None:
         monkeypatch.setattr(module, "_settings_recorded", False)
         monkeypatch.setattr(module, "_settings_failure_reported", False)
+
+
+@pytest.fixture(autouse=True)
+def _pin_the_clock_to_day_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test in day mode: ``night_window.now`` reads 10:00 CDT.
+
+    A handler built on ``NightHoldHandler`` holds its rows between 18:00 and 05:00 CT
+    and writes them on the hourly slot. Without this pin, whether its tests write
+    straight away or hold would depend on when the suite runs. A test of the night
+    behaviour overrides ``night_window.now`` itself.
+
+    It imports the module (stdlib only) instead of looking it up in ``sys.modules``
+    like the two fixtures above: a handler module imported inside a test would
+    otherwise bring in an unpinned clock. The probe suites in test_no_database_guard.py
+    run under a copy of this file where ``src/`` is not on the path, so a module
+    that is not there is skipped.
+    """
+    try:
+        import night_window
+    except ModuleNotFoundError as exc:
+        if exc.name != "night_window":
+            raise
+        return
+    monkeypatch.setattr(night_window, "now", lambda: _DAY_MODE_NOW)
 
 
 class _AttemptsSinceTestStart:
