@@ -2,6 +2,7 @@
 
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -108,17 +109,37 @@ function dbTag(strings: TemplateStringsArray, ...values: unknown[]) {
   raw: string,
 ) => ({ __rawSql: raw });
 
+// A transient Neon blip, as `withDbRetry` throws it when it runs out of
+// retries. `sendDbErrorResponse` tells it from a genuine error by class.
+const { TransientDbError, mockIsRetryableDbError } = vi.hoisted(() => {
+  class TransientDbError extends Error {
+    constructor(cause?: unknown) {
+      super('db attempt timeout');
+      this.name = 'TransientDbError';
+      this.cause = cause;
+    }
+  }
+  return {
+    TransientDbError,
+    // Real classifier — matches `timeout`, `fetch failed`, etc. The
+    // degradeOnTimeout tests below depend on this returning true for
+    // the synthetic 'db attempt timeout' error. A vi.fn so one test can make
+    // it accept a non-Error value; `vi.resetAllMocks` restores this body.
+    mockIsRetryableDbError: vi.fn(
+      (err: unknown): boolean =>
+        err instanceof Error &&
+        /timeout|fetch failed|connection|ECONNRESET|terminated|socket/i.test(
+          err.message,
+        ),
+    ),
+  };
+});
+
 vi.mock('../_lib/db.js', () => ({
   getDb: vi.fn(() => dbTag),
   withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
-  // Real classifier — matches `timeout`, `fetch failed`, etc. The
-  // degradeOnTimeout tests below depend on this returning true for
-  // the synthetic 'db attempt timeout' error.
-  isRetryableDbError: (err: unknown): boolean =>
-    err instanceof Error &&
-    /timeout|fetch failed|connection|ECONNRESET|terminated|socket/i.test(
-      err.message,
-    ),
+  isRetryableDbError: mockIsRetryableDbError,
+  TransientDbError,
 }));
 
 const { mockCaptureMessage } = vi.hoisted(() => ({
@@ -133,6 +154,7 @@ vi.mock('../_lib/sentry.js', () => ({
   },
   metrics: {
     request: vi.fn(() => vi.fn()),
+    increment: vi.fn(),
   },
 }));
 
@@ -179,7 +201,8 @@ vi.mock('../_lib/lottery-weights-loader.js', () => ({
   loadLotteryWeights: mockLoadLotteryWeights,
 }));
 
-import handler, { degradeOnTimeout } from '../lottery-finder.js';
+import handler, { degradeOnTimeout, qasExprText } from '../lottery-finder.js';
+import { Sentry, metrics } from '../_lib/sentry.js';
 import { SEED_LOTTERY_WEIGHTS_VERSION } from '../_lib/lottery-weights-seed.js';
 import {
   loadedWeights,
@@ -3621,5 +3644,442 @@ describe('degradeOnTimeout', () => {
       { retries: 0, timeout: 20_000, cacheKey: 'lf:lg:cluster:2026-05-01' },
     );
     expect(result).toEqual([]);
+  });
+
+  it('returns the fresh result and writes nothing when no cache key is given', async () => {
+    const fresh = [1];
+    const result = await degradeOnTimeout(
+      async () => fresh,
+      [] as number[],
+      'chainExtras',
+      { retries: 0, timeout: 20_000 },
+    );
+    expect(result).toBe(fresh);
+    expect(mockWriteLastGood).not.toHaveBeenCalled();
+  });
+
+  it('reports a retryable failure that is not an Error by its string form', async () => {
+    // The real classifier is true only for an Error or a TransientDbError, so
+    // this stubs it to accept a bare string: the warning's errMessage falls
+    // back to String(err) rather than reading `.message` off a string.
+    mockIsRetryableDbError.mockReturnValueOnce(true);
+    const result = await degradeOnTimeout(
+      async () => {
+        throw 'socket closed';
+      },
+      [] as number[],
+      'chainExtras',
+      { retries: 0, timeout: 20_000 },
+    );
+    expect(result).toEqual([]);
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'lottery-finder: chainExtras degraded to fallback',
+      expect.objectContaining({
+        extra: { context: 'chainExtras', errMessage: 'socket closed' },
+      }),
+    );
+  });
+});
+
+describe('qasExprText', () => {
+  it.each([
+    ['f.', 'f.'],
+    ['ranked.', 'ranked.'],
+    ['', ''],
+  ] as const)(
+    'qualifies the score column with the alias %j',
+    (alias, prefix) => {
+      const text = qasExprText(alias);
+      expect(
+        text.startsWith(`(GREATEST(0, COALESCE(${prefix}score, 0)) + `),
+      ).toBe(true);
+      expect(text.endsWith(')')).toBe(true);
+    },
+  );
+
+  it('refuses an alias that is not on the whitelist, since the text goes through db.unsafe', () => {
+    expect(() => qasExprText('f; DROP TABLE x --' as never)).toThrow(
+      'qasExprText: invalid fire alias "f; DROP TABLE x --"',
+    );
+  });
+});
+
+describe('lottery-finder module load', () => {
+  afterEach(() => {
+    vi.doUnmock('../_lib/constants.js');
+    vi.resetModules();
+  });
+
+  it('refuses to load when the kept-rows retention is under a day', async () => {
+    // The never-vanish diff-skip needs today's kept rows to survive the
+    // prune, which holds only while the retention is at least 1 day.
+    vi.resetModules();
+    vi.doMock('../_lib/constants.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../_lib/constants.js')>()),
+      KEPT_RETENTION_DAYS: 0,
+    }));
+
+    await expect(import('../lottery-finder.js')).rejects.toThrow(
+      'KEPT_RETENTION_DAYS must be >= 1 (got 0)',
+    );
+  });
+});
+
+describe('lottery-finder endpoint: row shapes and failures', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockGuard.mockResolvedValue(false);
+    mockSql.mockResolvedValue([]);
+    mockReadKeptTickers.mockResolvedValue([]);
+    mockAddKeptTickers.mockResolvedValue(undefined);
+    mockLoadLotteryWeights.mockResolvedValue(SEED_LOADED);
+  });
+
+  // The handler's Promise.all order is a tested invariant: rows, count,
+  // chainExtras, clusterByMinute, sbChains, reignitedRows, clusterCandidates.
+  interface Slots {
+    rows?: unknown[];
+    total?: number;
+    chainExtras?: unknown[];
+    clusterByMinute?: unknown[];
+    clusterCandidates?: unknown[];
+  }
+
+  // The payload is read loosely: these tests pick fields the shape types do
+  // not name.
+  interface FeedBody {
+    total: number;
+    count: number;
+    hasMore: boolean;
+    suppressedCount: number;
+    fires: Array<Record<string, any>>;
+  }
+
+  async function getFeed(slots: Slots): Promise<FeedBody> {
+    mockSql
+      .mockResolvedValueOnce(slots.rows ?? [])
+      .mockResolvedValueOnce([
+        { total: slots.total ?? slots.rows?.length ?? 0 },
+      ])
+      .mockResolvedValueOnce(slots.chainExtras ?? [])
+      .mockResolvedValueOnce(slots.clusterByMinute ?? [])
+      .mockResolvedValueOnce([]) // sbChains
+      .mockResolvedValueOnce([]) // reignitedRows
+      .mockResolvedValueOnce(slots.clusterCandidates ?? []);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-01' } }),
+      res,
+    );
+    expect(res._status).toBe(200);
+    return res._json as FeedBody;
+  }
+
+  /** A chainExtras row for the default ROW's chain (SNDK 1175C 5/1). */
+  function chainExtraRow(extra: Record<string, unknown>) {
+    return {
+      underlying_symbol: 'SNDK',
+      strike: '1175',
+      option_type: 'C',
+      expiry: '2026-05-01',
+      fires_json: [
+        { triggerTimeCt: '2026-05-01T14:00:00Z', entryPrice: '0.40' },
+        { triggerTimeCt: '2026-05-01T14:10:00Z', entryPrice: '0.42' },
+        { triggerTimeCt: '2026-05-01T19:00:00Z', entryPrice: '0.55' },
+      ],
+      reignited: true,
+      ...extra,
+    };
+  }
+
+  describe('rows', () => {
+    it('answers an empty feed with zero counts when every query comes back empty', async () => {
+      // No queued responses: every slot resolves [], so the count query has no
+      // row to read a total from.
+      const res = mockResponse();
+      await handler(
+        mockRequest({ method: 'GET', query: { date: '2026-05-01' } }),
+        res,
+      );
+
+      expect(res._status).toBe(200);
+      const body = res._json as FeedBody;
+      expect(body.total).toBe(0);
+      expect(body.suppressedCount).toBe(0);
+      expect(body.count).toBe(0);
+      expect(body.fires).toEqual([]);
+      expect(body.hasMore).toBe(false);
+    });
+
+    it('carries the optional columns a fire can have', async () => {
+      const body = await getFeed({
+        rows: [
+          {
+            ...ROW,
+            takeit_prob: '0.62',
+            takeit_top_features: { rsi: 0.1, gap: -0.2 },
+            takeit_model_version: 'v3',
+            spot_at_trigger: '1171.25',
+            gex_captured_at: '2026-05-01T18:59:00Z',
+            enriched_at: '2026-05-01T21:00:00Z',
+          },
+        ],
+      });
+
+      const fire = body.fires[0]!;
+      expect(fire.takeitProb).toBe(0.62);
+      expect(fire.takeitTopFeatures).toEqual({ rsi: 0.1, gap: -0.2 });
+      expect(fire.takeitModelVersion).toBe('v3');
+      expect(fire.entry.spotAtTrigger).toBe(1171.25);
+      expect(fire.gex.capturedAt).toBe('2026-05-01T18:59:00Z');
+      expect(fire.outcomes.enrichedAt).toBe('2026-05-01T21:00:00Z');
+    });
+
+    it('reads null score deduct, ticker stats, peak take-it and inversion columns as their defaults', async () => {
+      const body = await getFeed({
+        rows: [
+          {
+            ...ROW,
+            round_trip_score_deduct: null,
+            ticker_high_peak_rate: null,
+            ticker_ci_lower: null,
+            ticker_ci_upper: null,
+            ticker_ci_width: null,
+            ticker_tier: null,
+            chain_max_takeit: null,
+            peak_takeit_at: null,
+            ticker_inversion_blend: null,
+            ticker_inversion_n_21d: null,
+            ticker_inversion_n_90d: null,
+          },
+        ],
+      });
+
+      const fire = body.fires[0]!;
+      expect(fire.roundTripScoreDeduct).toBe(0);
+      expect(fire.scoreTier).toBe('tier1');
+      expect(fire.tickerStats).toEqual({
+        nFires: 8147,
+        highPeakRate: 0,
+        ciLower: 0,
+        ciUpper: 0,
+        ciWidth: 0,
+        tier: '',
+      });
+      expect(fire.peakTakeitProb).toBeNull();
+      expect(fire.peakTakeitAt).toBeNull();
+      expect(fire.inversionBlend).toBeNull();
+      expect(fire.inversionN21d).toBeNull();
+      expect(fire.inversionN90d).toBeNull();
+    });
+
+    it('reads a row with no fire count as a single fire', async () => {
+      // `fire_count` is COUNT(*) OVER (...), never null; a row without one
+      // must not turn into NaN or a multi-fire chain.
+      const body = await getFeed({
+        rows: [
+          {
+            ...ROW,
+            fire_count: null as unknown as number,
+            anchor_leg_kind: 'multi_leg',
+            spread_shape: 'vertical',
+            spread_legs: [
+              {
+                optionType: 'C',
+                strike: 726,
+                expiry: '2026-05-01',
+                size: 40,
+                price: 1.2,
+                tradeCode: 'mlet',
+              },
+            ],
+          },
+        ],
+      });
+
+      const fire = body.fires[0]!;
+      expect(fire.fireCount).toBe(1);
+      // The single-fire path builds the badge from the row's own columns.
+      expect(fire.spreadLeg).toMatchObject({ fires: 1, totalFires: 1 });
+    });
+  });
+
+  describe('chain extras', () => {
+    const ROW_MULTI = { ...ROW, fire_count: 3 };
+
+    it('keeps reignited and omits historicalFires when the chain has no fires_json', async () => {
+      const body = await getFeed({
+        rows: [ROW_MULTI],
+        chainExtras: [chainExtraRow({ fires_json: null })],
+      });
+
+      const fire = body.fires[0]!;
+      expect(fire.reignited).toBe(true);
+      expect('historicalFires' in fire).toBe(false);
+    });
+
+    it('matches a Date expiry on the row to its chain extras', async () => {
+      // Neon returns a DATE column as a Date.
+      const body = await getFeed({
+        rows: [{ ...ROW_MULTI, expiry: new Date('2026-05-01T00:00:00Z') }],
+        chainExtras: [chainExtraRow({})],
+      });
+
+      const fire = body.fires[0]!;
+      expect(fire.expiry).toBe('2026-05-01');
+      expect(fire.reignited).toBe(true);
+      expect(fire.historicalFires).toHaveLength(2);
+    });
+
+    it('matches a Date expiry on the chain extras to its row', async () => {
+      const body = await getFeed({
+        rows: [ROW_MULTI],
+        chainExtras: [
+          chainExtraRow({ expiry: new Date('2026-05-01T00:00:00Z') }),
+        ],
+      });
+
+      const fire = body.fires[0]!;
+      expect(fire.reignited).toBe(true);
+      expect(fire.historicalFires).toHaveLength(2);
+    });
+
+    it('writes a past fire whose time is not a string as an ISO string', async () => {
+      // The SQL emits an ISO string; a number would still become one.
+      const epoch = Date.parse('2026-05-01T14:00:00Z') as unknown as string;
+      const body = await getFeed({
+        rows: [ROW_MULTI],
+        chainExtras: [
+          chainExtraRow({
+            fires_json: [
+              { triggerTimeCt: epoch, entryPrice: '0.40' },
+              { triggerTimeCt: '2026-05-01T19:00:00Z', entryPrice: '0.55' },
+            ],
+          }),
+        ],
+      });
+
+      expect(body.fires[0]!.historicalFires).toEqual([
+        {
+          triggerTimeCt: '2026-05-01T14:00:00.000Z',
+          entryPrice: 0.4,
+          spotAtTrigger: null,
+          anchorLegKind: null,
+        },
+      ]);
+    });
+  });
+
+  describe('mega cluster', () => {
+    it('reads a minute bucket the driver returns as a Date', async () => {
+      // date_trunc over a timestamptz comes back as a Date.
+      const body = await getFeed({
+        rows: [ROW],
+        clusterByMinute: [
+          {
+            minute_bucket_ct: new Date('2026-05-01T19:00:00Z'),
+            distinct_tickers: 18,
+          },
+        ],
+      });
+
+      expect(body.fires[0]!.megaCluster).toBe(true);
+      expect(body.fires[0]!.megaClusterSize).toBe(18);
+    });
+  });
+
+  describe('suspicious cluster candidates with missing columns', () => {
+    const ROW_META = {
+      ...ROW,
+      id: 77,
+      underlying_symbol: 'META',
+      option_chain_id: 'META260527C00617500',
+      strike: '617.5',
+      spot_at_first: '613',
+    };
+    const candidate = (strike: string, override: Record<string, unknown>) => ({
+      underlying_symbol: 'META',
+      option_type: 'C',
+      strike,
+      dte: 0,
+      entry_price: '0.50',
+      spot_at_first: '613',
+      trigger_ask_pct: '0.75',
+      ...override,
+    });
+    const GOOD = [candidate('617.5', {}), candidate('615', {})];
+    const WITH_NULLS = [
+      candidate('620', { entry_price: null }),
+      candidate('625', { spot_at_first: null }),
+      candidate('630', { trigger_ask_pct: null }),
+    ];
+
+    it('does not count a candidate with no entry price, spot or ask share toward the cluster', async () => {
+      // Three real strikes plus three that would qualify but for one null
+      // each: only the three real ones count.
+      const body = await getFeed({
+        rows: [ROW_META],
+        clusterCandidates: [...GOOD, candidate('622.5', {}), ...WITH_NULLS],
+      });
+
+      expect(body.fires[0]!.suspiciousCluster).toBe(true);
+      expect(body.fires[0]!.clusterStrikeCount).toBe(3);
+    });
+
+    it('reads those nulls as ineligible: two real strikes and three nulls make no cluster', async () => {
+      const body = await getFeed({
+        rows: [ROW_META],
+        clusterCandidates: [...GOOD, ...WITH_NULLS],
+      });
+
+      expect(body.fires[0]!.suspiciousCluster).toBe(false);
+      expect(body.fires[0]!.clusterStrikeCount).toBe(0);
+    });
+  });
+
+  describe('when the rows query rejects', () => {
+    it('answers 500, reports the error to Sentry and records a 500', async () => {
+      const done = vi.fn();
+      vi.mocked(metrics.request).mockReturnValue(done);
+      const boom = new Error('relation "lottery_finder_fires" does not exist');
+      mockSql.mockRejectedValueOnce(boom);
+
+      const res = mockResponse();
+      await handler(
+        mockRequest({ method: 'GET', query: { date: '2026-05-01' } }),
+        res,
+      );
+
+      expect(res._status).toBe(500);
+      expect(res._json).toEqual({ error: 'Internal error' });
+      expect(Sentry.captureException).toHaveBeenCalledWith(boom);
+      expect(done).toHaveBeenCalledTimes(1);
+      expect(done).toHaveBeenCalledWith({
+        status: 500,
+        error: 'lottery_finder_error',
+      });
+    });
+
+    it('answers 503 with Retry-After, no Sentry capture, and records a 503, not a 500', async () => {
+      const done = vi.fn();
+      vi.mocked(metrics.request).mockReturnValue(done);
+      mockSql.mockRejectedValueOnce(new TransientDbError());
+
+      const res = mockResponse();
+      await handler(
+        mockRequest({ method: 'GET', query: { date: '2026-05-01' } }),
+        res,
+      );
+
+      expect(res._status).toBe(503);
+      expect(res._json).toEqual({
+        error: 'temporarily unavailable',
+        transient: true,
+      });
+      expect(res._headers['Retry-After']).toBe('5');
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+      expect(done).toHaveBeenCalledTimes(1);
+      expect(done).toHaveBeenCalledWith({ status: 503 });
+    });
   });
 });

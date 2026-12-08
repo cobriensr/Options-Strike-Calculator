@@ -368,7 +368,12 @@ const LOTTERY_FEED_ORDER_BY: Record<
   chronological: 'f.trigger_time_ct DESC, f.id DESC',
 };
 
-function qasExprText(fireAlias: QasFireAlias): string {
+/**
+ * Exported for its own table test only (the two call sites pass literals).
+ * Authorized by the coverage-gaps whole-app spec (2026-12-06), which allows
+ * exporting a pure private helper for that.
+ */
+export function qasExprText(fireAlias: QasFireAlias): string {
   if (!(QAS_FIRE_ALIAS_WHITELIST as readonly string[]).includes(fireAlias)) {
     throw new Error(`qasExprText: invalid fire alias "${fireAlias}"`);
   }
@@ -1772,10 +1777,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     });
     done({ status: 200 });
   } catch (err) {
-    done({ status: 500, error: 'lottery_finder_error' });
+    // The helper records the status it actually sends, so a transient blip is
+    // a 503 in the request metric. A genuine 500 keeps its error tag.
     sendDbErrorResponse(res, err, {
       label: 'lottery_finder',
       serverErrorBody: { error: 'Internal error' },
+      done: (opts) =>
+        done(
+          opts.status === 500
+            ? { ...opts, error: 'lottery_finder_error' }
+            : opts,
+        ),
     });
   }
 }
