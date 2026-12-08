@@ -104,11 +104,28 @@ vi.mock('../_lib/api-helpers.js', () => ({
   }),
 }));
 
+// Two pure helpers wrapped so a test can feed the cron a value the real
+// function never returns. Each defaults to the real function (R3: module
+// boundary, nothing added to production code).
+vi.mock('../../src/utils/timezone.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/utils/timezone.js')>();
+  return { ...actual, getETCloseUtcIso: vi.fn(actual.getETCloseUtcIso) };
+});
+
+vi.mock('../../src/utils/black-scholes.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/utils/black-scholes.js')>();
+  return { ...actual, impliedVolatility: vi.fn(actual.impliedVolatility) };
+});
+
 import handler from '../cron/fetch-strike-iv.js';
-import { schwabFetch } from '../_lib/api-helpers.js';
+import { cronGuard, schwabFetch } from '../_lib/api-helpers.js';
 import logger from '../_lib/logger.js';
 import type { SchwabErrorCode } from '../_lib/schwab-fetch.js';
 import { Sentry } from '../_lib/sentry.js';
+import { impliedVolatility } from '../../src/utils/black-scholes.js';
+import { getETCloseUtcIso } from '../../src/utils/timezone.js';
 
 // ── Fixtures ──────────────────────────────────────────────────
 
@@ -297,6 +314,171 @@ function mockChainSequence(chains: (ChainOrError | null)[]) {
       });
     }
   }
+}
+
+// STRIKE_IV_TICKERS order: ticker, Schwab chain symbol, a spot, and the OSI
+// root the cron filters on. A chain with no strikes comes back as
+// `empty_chain`, so any ticker a test doesn't care about stays quiet.
+const QUIET_CHAINS = [
+  ['SPY', 'SPY', 710, 'SPY'],
+  ['SPXW', '$SPX', 7100, 'SPXW'],
+  ['NDXP', '$NDX', 22500, 'NDXP'],
+  ['RUTW', '$RUT', 2400, 'RUTW'],
+  ['QQQ', 'QQQ', 500, 'QQQ'],
+  ['IWM', 'IWM', 235, 'IWM'],
+  ['SMH', 'SMH', 320, 'SMH'],
+  ['NVDA', 'NVDA', 210, 'NVDA'],
+  ['TSLA', 'TSLA', 280, 'TSLA'],
+  ['META', 'META', 720, 'META'],
+  ['MSFT', 'MSFT', 470, 'MSFT'],
+  ['GOOGL', 'GOOGL', 180, 'GOOGL'],
+  ['NFLX', 'NFLX', 700, 'NFLX'],
+  ['TSM', 'TSM', 220, 'TSM'],
+  ['SNDK', 'SNDK', 140, 'SNDK'],
+  ['MSTR', 'MSTR', 380, 'MSTR'],
+  ['MU', 'MU', 180, 'MU'],
+] as const;
+type TickerKey = (typeof QUIET_CHAINS)[number][0];
+type Chain = ReturnType<typeof makeChain>;
+
+/**
+ * Queue one chain per ticker: the `overrides` entry where a test gives one,
+ * a quiet strike-less chain elsewhere. `null` queues a Schwab failure.
+ */
+function queueChains(
+  overrides: Partial<Record<TickerKey, ChainOrError | null>> = {},
+) {
+  mockChainSequence(
+    QUIET_CHAINS.map(([ticker, symbol, spot, root]) => {
+      const override = overrides[ticker];
+      return override === undefined
+        ? makeChain(symbol, spot, { contractRoot: root })
+        : override;
+    }),
+  );
+}
+
+/** A chain whose `underlying` block is missing or carries the given last. */
+function withLast(chain: Chain, last: number | undefined): Chain {
+  const underlying =
+    last === undefined ? undefined : { symbol: chain.symbol, last, close: 1 };
+  return { ...chain, underlying } as unknown as Chain;
+}
+
+interface InsertedRow {
+  ticker: string;
+  strike: number;
+  side: string;
+  expiry: string;
+  spot: number;
+  ivMid: number;
+  ivBid: number | null;
+  ivAsk: number | null;
+  midPrice: number;
+  oi: number;
+  volume: number;
+}
+
+/**
+ * Replace the default transaction mock with one that records the values each
+ * INSERT binds, in the column order of the cron's statement.
+ */
+function captureInserts(): InsertedRow[] {
+  const rows: InsertedRow[] = [];
+  mockSql.transaction.mockImplementation(
+    async (cb: (txn: unknown) => Promise<unknown>[]) => {
+      const txn = (_strings: TemplateStringsArray, ...v: unknown[]) => {
+        const [
+          ticker,
+          strike,
+          side,
+          expiry,
+          spot,
+          ivMid,
+          ivBid,
+          ivAsk,
+          midPrice,
+          oi,
+          volume,
+        ] = v as [
+          string,
+          number,
+          string,
+          string,
+          number,
+          number,
+          number | null,
+          number | null,
+          number,
+          number,
+          number,
+        ];
+        rows.push({
+          ticker,
+          strike,
+          side,
+          expiry,
+          spot,
+          ivMid,
+          ivBid,
+          ivAsk,
+          midPrice,
+          oi,
+          volume,
+        });
+        return Promise.resolve([{ id: rows.length }]);
+      };
+      return Promise.all(cb(txn));
+    },
+  );
+  return rows;
+}
+
+interface RunBody {
+  status: string;
+  failed: number;
+  totalInserted: number;
+  results: Array<{
+    ticker: string;
+    rowsInserted: number;
+    skipped: boolean;
+    reason?: string;
+  }>;
+}
+
+/** Run the cron with the given SPY chain and quiet chains everywhere else. */
+async function runWithSpy(chain: Chain) {
+  const rows = captureInserts();
+  queueChains({ SPY: chain });
+  const res = mockResponse();
+  await handler(authedReq(), res);
+  return { rows, body: res._json as RunBody };
+}
+
+/**
+ * SPY chain (spot 710, band 688.7-731.3, min OI 150) whose only valid
+ * strikes are the control put 705 and call 715. A test adds the one contract
+ * it is about and asserts the controls still insert, so an empty result can't
+ * pass for the guard working.
+ */
+function spyControlChain(): Chain {
+  return makeChain('SPY', 710, {
+    putStrikes: [705],
+    callStrikes: [715],
+    bid: 0.8,
+    ask: 1.0,
+  });
+}
+
+const SPY_EXPIRY_KEY = '2026-04-24:0';
+const INVERSION_WARN =
+  'fetch-strike-iv: mid IV inversion failed — skipping strike';
+const BAD_SPOT_WARN =
+  'fetch-strike-iv: chain has no usable spot — skipping ticker';
+
+/** `side:strike` for each inserted row, sorted. */
+function sideStrikes(rows: InsertedRow[]): string[] {
+  return rows.map((r) => `${r.side}:${r.strike}`).sort();
 }
 
 // ── Tests ─────────────────────────────────────────────────────
@@ -1198,5 +1380,472 @@ describe('fetch-strike-iv handler', () => {
     };
     // Two calls pass (OI=200 + OI=800); the OI=199 put is rejected.
     expect(body.results.find((r) => r.ticker === 'SNDK')?.rowsInserted).toBe(2);
+  });
+
+  // ── A chain with no usable spot is a failed leg ───────────
+
+  describe('chain with no usable spot', () => {
+    it.each([
+      ['no underlying block', undefined, null],
+      ['a zero last price', 0, 0],
+      ['a negative last price', -710, -710],
+      ['a NaN last price', Number.NaN, Number.NaN],
+    ])(
+      'counts %s as a failed bad_spot leg and writes nothing for it',
+      async (_label, last, logged) => {
+        const qqq = makeChain('QQQ', 500, {
+          putStrikes: [495],
+          callStrikes: [505],
+          bid: 0.6,
+          ask: 0.8,
+        });
+        const rows = captureInserts();
+        queueChains({ SPY: withLast(spyControlChain(), last), QQQ: qqq });
+
+        const res = mockResponse();
+        await handler(authedReq(), res);
+
+        const body = res._json as RunBody;
+        expect(body.results.find((r) => r.ticker === 'SPY')).toEqual({
+          ticker: 'SPY',
+          rowsInserted: 0,
+          skipped: true,
+          reason: 'bad_spot',
+        });
+        // One of two attempted legs failed: QQQ still wrote its two rows.
+        expect(body.failed).toBe(1);
+        expect(body.status).toBe('partial');
+        expect(body.totalInserted).toBe(2);
+        expect(sideStrikes(rows)).toEqual(['call:505', 'put:495']);
+        expect(logger.warn).toHaveBeenCalledWith(
+          { ticker: 'SPY', spot: logged },
+          BAD_SPOT_WARN,
+        );
+        // A partial run is an `ok` check-in with the leg logged: the
+        // run-level warning is for a run that failed outright.
+        expect(Sentry.captureException).not.toHaveBeenCalled();
+        expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      },
+    );
+
+    it('reports error when every leg has no usable spot', async () => {
+      const everyChain: Partial<Record<TickerKey, Chain>> = {};
+      for (const [ticker, symbol, spot, root] of QUIET_CHAINS) {
+        everyChain[ticker] = withLast(
+          makeChain(symbol, spot, { contractRoot: root }),
+          undefined,
+        );
+      }
+      queueChains(everyChain);
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      const body = res._json as RunBody;
+      expect(body.results).toHaveLength(17);
+      expect(body.results.every((r) => r.reason === 'bad_spot')).toBe(true);
+      expect(body.failed).toBe(17);
+      expect(body.status).toBe('error');
+      expect(body.totalInserted).toBe(0);
+      expect(mockSql.transaction).not.toHaveBeenCalled();
+      // A bad-spot leg only logs and the wrapper answers a returned `error`
+      // with a red check-in only, so the run-level warning is the Sentry
+      // event: one message naming every ticker, none per leg.
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'fetch-strike-iv: chain has no usable spot',
+        {
+          level: 'warning',
+          fingerprint: ['fetch-strike-iv', 'bad-spot'],
+          tags: { 'cron.anomaly': 'bad-spot' },
+          extra: {
+            tickers: QUIET_CHAINS.map(([ticker]) => ticker),
+            attempted: 17,
+          },
+        },
+      );
+    });
+
+    it('sends both warnings when schwab_error and bad_spot legs make the run an error', async () => {
+      // Three Schwab failures plus fourteen chains with no spot: the run is
+      // `error`, and each cause keeps its own event and fingerprint.
+      const mixed: Partial<Record<TickerKey, ChainOrError | null>> = {};
+      for (const [ticker, symbol, spot, root] of QUIET_CHAINS) {
+        mixed[ticker] = withLast(
+          makeChain(symbol, spot, { contractRoot: root }),
+          undefined,
+        );
+      }
+      mixed.SPY = null;
+      mixed.SPXW = null;
+      mixed.NDXP = null;
+      queueChains(mixed);
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      const body = res._json as RunBody;
+      expect(body.status).toBe('error');
+      expect(body.failed).toBe(17);
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(2);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'fetch-strike-iv: Schwab chain fetch failed',
+        expect.objectContaining({
+          fingerprint: ['fetch-strike-iv', 'schwab-fetch-failed'],
+          extra: {
+            tickers: ['SPY', 'SPXW', 'NDXP'],
+            codes: ['SCHWAB_TOKEN_ERROR'],
+            attempted: 17,
+          },
+        }),
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'fetch-strike-iv: chain has no usable spot',
+        expect.objectContaining({
+          fingerprint: ['fetch-strike-iv', 'bad-spot'],
+          extra: {
+            tickers: QUIET_CHAINS.map(([ticker]) => ticker).slice(3),
+            attempted: 17,
+          },
+        }),
+      );
+    });
+
+    it('keeps a chain with a valid spot and no strikes as empty_chain', async () => {
+      queueChains({ SPY: makeChain('SPY', 710, {}) });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      const body = res._json as RunBody;
+      expect(body.results.find((r) => r.ticker === 'SPY')).toMatchObject({
+        reason: 'empty_chain',
+      });
+      expect(body.failed).toBe(0);
+      expect(body.status).toBe('success');
+      expect(logger.warn).not.toHaveBeenCalledWith(
+        expect.anything(),
+        BAD_SPOT_WARN,
+      );
+    });
+  });
+
+  // ── Per-contract gates in extractRows ─────────────────────
+
+  describe('per-contract gates', () => {
+    it('inserts the control strikes the other tests build on', async () => {
+      const { rows, body } = await runWithSpy(spyControlChain());
+
+      expect(sideStrikes(rows)).toEqual(['call:715', 'put:705']);
+      expect(body.status).toBe('success');
+      expect(rows[0]).toMatchObject({
+        ticker: 'SPY',
+        spot: 710,
+        expiry: '2026-04-24',
+        oi: 600,
+        volume: 100,
+      });
+    });
+
+    it.each([
+      ['a NaN bid', { bid: Number.NaN, ask: 1.0 }],
+      ['a NaN ask', { bid: 0.8, ask: Number.NaN }],
+      ['a zero bid', { bid: 0, ask: 0.5 }],
+      ['an ask below the bid', { bid: 0.9, ask: 0.5 }],
+    ])(
+      'drops a strike quoted with %s before IV inversion',
+      async (_label, quote) => {
+        const chain = spyControlChain();
+        chain.putExpDateMap[SPY_EXPIRY_KEY]!['706'] = [
+          makeContract('PUT', 706, quote),
+        ];
+
+        const { rows } = await runWithSpy(chain);
+
+        expect(sideStrikes(rows)).toEqual(['call:715', 'put:705']);
+        // Dropped by the quote gate, not by a failed inversion.
+        expect(logger.warn).not.toHaveBeenCalledWith(
+          expect.anything(),
+          INVERSION_WARN,
+        );
+      },
+    );
+
+    it('keeps only OTM strikes inside the band, each bound exclusive', async () => {
+      const chain = spyControlChain();
+      const calls = chain.callExpDateMap[SPY_EXPIRY_KEY]!;
+      const puts = chain.putExpDateMap[SPY_EXPIRY_KEY]!;
+      // ITM call, at-the-money call, call above the +3% bound (731.3).
+      for (const strike of [705, 710, 760]) {
+        calls[String(strike)] = [
+          makeContract('CALL', strike, { bid: 0.8, ask: 1.0 }),
+        ];
+      }
+      // ITM put, at-the-money put, put below the -3% bound (688.7).
+      for (const strike of [715, 710, 650]) {
+        puts[String(strike)] = [
+          makeContract('PUT', strike, { bid: 0.8, ask: 1.0 }),
+        ];
+      }
+
+      const { rows } = await runWithSpy(chain);
+
+      expect(sideStrikes(rows)).toEqual(['call:715', 'put:705']);
+      expect(logger.warn).not.toHaveBeenCalledWith(
+        expect.anything(),
+        INVERSION_WARN,
+      );
+    });
+
+    it('drops a non-finite OI or strike and zeroes a non-finite volume', async () => {
+      const chain = spyControlChain();
+      const puts = chain.putExpDateMap[SPY_EXPIRY_KEY]!;
+      puts['704'] = [
+        makeContract('PUT', 704, {
+          bid: 0.8,
+          ask: 1.0,
+          openInterest: Number.NaN,
+        }),
+      ];
+      puts['701'] = [
+        makeContract('PUT', 701, {
+          bid: 0.8,
+          ask: 1.0,
+          totalVolume: Number.NaN,
+        }),
+      ];
+      puts['703'] = [makeContract('PUT', Number.NaN, { bid: 0.8, ask: 1.0 })];
+
+      const { rows } = await runWithSpy(chain);
+
+      expect(sideStrikes(rows)).toEqual(['call:715', 'put:701', 'put:705']);
+      expect(rows.find((r) => r.strike === 701)?.volume).toBe(0);
+      expect(rows.find((r) => r.strike === 705)?.volume).toBe(100);
+      expect(logger.warn).not.toHaveBeenCalledWith(
+        expect.anything(),
+        INVERSION_WARN,
+      );
+    });
+
+    it('prices a strike at the mark only when it sits inside the bid/ask window', async () => {
+      const chain = spyControlChain();
+      const puts = chain.putExpDateMap[SPY_EXPIRY_KEY]!;
+      // NaN mark, mark below the bid, mark above the ask, mark in the window.
+      for (const [strike, mark] of [
+        [701, Number.NaN],
+        [702, 0.5],
+        [703, 5],
+        [704, 0.85],
+      ] as const) {
+        puts[String(strike)] = [
+          makeContract('PUT', strike, { bid: 0.8, ask: 1.0, mark }),
+        ];
+      }
+
+      const { rows } = await runWithSpy(chain);
+
+      const midPrice = (strike: number) =>
+        rows.find((r) => r.side === 'put' && r.strike === strike)?.midPrice;
+      expect(midPrice(701)).toBeCloseTo(0.9, 10);
+      expect(midPrice(702)).toBeCloseTo(0.9, 10);
+      expect(midPrice(703)).toBeCloseTo(0.9, 10);
+      expect(midPrice(704)).toBe(0.85);
+    });
+
+    it('skips an SPXW contract whose OSI symbol is missing instead of throwing', async () => {
+      const spxw = makeChain('$SPX', 7100, {
+        putStrikes: [7050],
+        callStrikes: [7150],
+        contractRoot: 'SPXW',
+        bid: 5,
+        ask: 6,
+      });
+      const noSymbol = {
+        ...makeContract('PUT', 7080, { bid: 5, ask: 6, root: 'SPXW' }),
+        symbol: undefined,
+      } as unknown as ReturnType<typeof makeContract>;
+      spxw.putExpDateMap[SPY_EXPIRY_KEY]!['7080'] = [noSymbol];
+      const rows = captureInserts();
+      queueChains({ SPXW: spxw });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      const body = res._json as RunBody;
+      expect(sideStrikes(rows)).toEqual(['call:7150', 'put:7050']);
+      expect(body.results.find((r) => r.ticker === 'SPXW')).toMatchObject({
+        rowsInserted: 2,
+        skipped: false,
+      });
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+    });
+
+    it('reads an expiry key that has no :DTE suffix', async () => {
+      const base = spyControlChain();
+      const chain = {
+        ...base,
+        callExpDateMap: { '2026-04-24': base.callExpDateMap[SPY_EXPIRY_KEY]! },
+      };
+
+      const { rows } = await runWithSpy(chain);
+
+      expect(sideStrikes(rows)).toEqual(['call:715', 'put:705']);
+      expect(rows.every((r) => r.expiry === '2026-04-24')).toBe(true);
+    });
+
+    it.each([
+      ['callExpDateMap', ['put:705']],
+      ['putExpDateMap', ['call:715']],
+    ])('treats a missing %s as empty', async (mapName, survivors) => {
+      const chain = {
+        ...spyControlChain(),
+        [mapName]: undefined,
+      } as unknown as Chain;
+
+      const { rows, body } = await runWithSpy(chain);
+
+      expect(sideStrikes(rows)).toEqual(survivors);
+      expect(body.status).toBe('success');
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+    });
+
+    it('ignores an expiry outside today and the next two Fridays', async () => {
+      const chain = spyControlChain();
+      // Monday 2026-04-27 is not in [04-24, 05-01, 05-08]; the same call
+      // under an allowed key would be a second call:715 row.
+      chain.callExpDateMap['2026-04-27:3'] = {
+        '715': [makeContract('CALL', 715, { bid: 0.8, ask: 1.0 })],
+      };
+
+      const { rows } = await runWithSpy(chain);
+
+      expect(sideStrikes(rows)).toEqual(['call:715', 'put:705']);
+      expect(rows.every((r) => r.expiry === '2026-04-24')).toBe(true);
+    });
+
+    it('skips a strike key that holds no contracts', async () => {
+      const chain = spyControlChain();
+      chain.putExpDateMap[SPY_EXPIRY_KEY]!['706'] = [];
+
+      const { rows, body } = await runWithSpy(chain);
+
+      expect(sideStrikes(rows)).toEqual(['call:715', 'put:705']);
+      expect(body.status).toBe('success');
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['no close time', null],
+      ['an unparseable close time', 'not-an-iso'],
+    ])('drops every strike when the expiry has %s', async (_label, close) => {
+      vi.mocked(getETCloseUtcIso).mockReturnValue(close);
+
+      const { rows, body } = await runWithSpy(spyControlChain());
+
+      expect(getETCloseUtcIso).toHaveBeenCalledWith('2026-04-24');
+      expect(rows).toEqual([]);
+      expect(mockSql.transaction).not.toHaveBeenCalled();
+      expect(body.results.find((r) => r.ticker === 'SPY')).toMatchObject({
+        reason: 'empty_chain',
+      });
+      expect(logger.warn).not.toHaveBeenCalledWith(
+        expect.anything(),
+        INVERSION_WARN,
+      );
+    });
+
+    it('fetches a one-day window and snapshots nothing when today is not a date', async () => {
+      vi.mocked(cronGuard).mockReturnValueOnce({
+        apiKey: '',
+        today: 'garbage',
+      });
+      queueChains({ SPY: spyControlChain() });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      // No Fridays are added to the window, and the chain's 04-24 contracts
+      // are not an allowed expiry.
+      expect(vi.mocked(schwabFetch).mock.calls[0]?.[0]).toContain(
+        'fromDate=garbage&toDate=garbage',
+      );
+      const body = res._json as RunBody;
+      expect(body.results.find((r) => r.ticker === 'SPY')).toMatchObject({
+        reason: 'empty_chain',
+      });
+      expect(mockSql.transaction).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── IV legs and the INSERT result ─────────────────────────
+
+  describe('stored IV legs and insert result', () => {
+    it('stores a null ask IV when the ask is above the strike bound', async () => {
+      const chain = spyControlChain();
+      chain.putExpDateMap[SPY_EXPIRY_KEY]!['704'] = [
+        makeContract('PUT', 704, { bid: 0.5, ask: 9999, mark: 1.0 }),
+      ];
+
+      const { rows } = await runWithSpy(chain);
+
+      const row = rows.find((r) => r.strike === 704);
+      expect(row?.midPrice).toBe(1.0);
+      expect(row?.ivMid).toEqual(expect.any(Number));
+      expect(row?.ivBid).toEqual(expect.any(Number));
+      expect(row?.ivAsk).toBeNull();
+    });
+
+    it('stores a null bid or ask IV when the solver returns null or NaN for it', async () => {
+      // The real solver never returns NaN, and returns null for a bid only
+      // far outside any quote that passed the gate, so the solver is mocked
+      // at its module boundary. Call order per row: mid, bid, ask; the call
+      // inserts first.
+      vi.mocked(impliedVolatility)
+        .mockReturnValueOnce(0.3)
+        .mockReturnValueOnce(null)
+        .mockReturnValueOnce(0.4)
+        .mockReturnValueOnce(0.31)
+        .mockReturnValueOnce(Number.NaN)
+        .mockReturnValueOnce(Number.NaN);
+
+      const { rows } = await runWithSpy(spyControlChain());
+
+      expect(
+        rows.map((r) => ({
+          key: `${r.side}:${r.strike}`,
+          ivMid: r.ivMid,
+          ivBid: r.ivBid,
+          ivAsk: r.ivAsk,
+        })),
+      ).toEqual([
+        { key: 'call:715', ivMid: 0.3, ivBid: null, ivAsk: 0.4 },
+        { key: 'put:705', ivMid: 0.31, ivBid: null, ivAsk: null },
+      ]);
+    });
+
+    it('counts only the rows the INSERT returned an id for', async () => {
+      // ON CONFLICT DO NOTHING returns no row for a duplicate snapshot.
+      mockSql.transaction.mockResolvedValueOnce([[{ id: 1 }], []]);
+      queueChains({ SPY: spyControlChain() });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      const body = res._json as RunBody;
+      expect(body.totalInserted).toBe(1);
+      expect(body.results.find((r) => r.ticker === 'SPY')).toMatchObject({
+        rowsInserted: 1,
+        skipped: false,
+      });
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ticker: 'SPY',
+          rowsInserted: 1,
+          candidateRows: 2,
+        }),
+        'strike_iv_snapshots written',
+      );
+    });
   });
 });

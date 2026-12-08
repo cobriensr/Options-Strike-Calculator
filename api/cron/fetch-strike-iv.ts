@@ -217,10 +217,6 @@ function schwabSymbol(ticker: StrikeIVTicker): string {
     case 'MSTR':
     case 'MU':
       return ticker;
-    default: {
-      const _exhaustive: never = ticker;
-      throw new Error(`No Schwab symbol for ticker: ${String(_exhaustive)}`);
-    }
   }
 }
 
@@ -228,8 +224,11 @@ function schwabSymbol(ticker: StrikeIVTicker): string {
  * Per-ticker minimum open interest. Six tiers reflect chain-wide strike
  * density and liquidity depth; see constants for rationale.
  *
- * The exhaustiveness check means adding a new ticker to STRIKE_IV_TICKERS
- * without a matching case here is a compile error — not a silent fallback.
+ * No `default`: the declared `number` return type makes tsc reject a switch
+ * that misses a ticker (TS2366, function lacks ending return statement), so
+ * adding a ticker to STRIKE_IV_TICKERS without a case here is a compile
+ * error — not a silent fallback. Same for `schwabSymbol` and
+ * `otmRangePctFor` below.
  */
 function minOiFor(ticker: StrikeIVTicker): number {
   switch (ticker) {
@@ -256,10 +255,6 @@ function minOiFor(ticker: StrikeIVTicker): number {
     case 'MSTR':
     case 'MU':
       return STRIKE_IV_MIN_OI_SINGLE_NAME;
-    default: {
-      const _exhaustive: never = ticker;
-      throw new Error(`No OI threshold for ticker: ${String(_exhaustive)}`);
-    }
   }
 }
 
@@ -301,10 +296,6 @@ function otmRangePctFor(ticker: StrikeIVTicker): number {
     case 'MSTR':
     case 'MU':
       return STRIKE_IV_OTM_RANGE_PCT_SINGLE_NAME;
-    default: {
-      const _exhaustive: never = ticker;
-      throw new Error(`No OTM range for ticker: ${String(_exhaustive)}`);
-    }
   }
 }
 
@@ -373,13 +364,11 @@ async function fetchChain(
  */
 function extractRows(
   chain: SchwabChainResponse,
+  spot: number,
   ticker: StrikeIVTicker,
   allowedExpiries: Set<string>,
   nowMs: number,
 ): SnapshotRow[] {
-  const spot = chain.underlying?.last;
-  if (!Number.isFinite(spot) || spot <= 0) return [];
-
   const otmRangePct = otmRangePctFor(ticker);
   const lowerBound = spot * (1 - otmRangePct);
   const upperBound = spot * (1 + otmRangePct);
@@ -397,7 +386,6 @@ function extractRows(
       const strikesMap = map[expKey]!;
       for (const rawStrikeKey of Object.keys(strikesMap)) {
         const contracts = strikesMap[rawStrikeKey]!;
-        if (contracts.length === 0) continue;
         // OSI root filter — discards SPX monthlies returned alongside
         // SPXW weeklies (same for NDX / NDXP). No-op for SPY/QQQ/IWM.
         const c = contracts.find((cx) => matchesRoot(ticker, cx.symbol));
@@ -528,6 +516,11 @@ interface TickerResult {
   ticker: StrikeIVTicker;
   rowsInserted: number;
   skipped: boolean;
+  /**
+   * Why the leg wrote nothing: `empty_chain` (no strike passed the filters),
+   * `schwab_logged_out`, `schwab_error`, `bad_spot` (the chain carried no
+   * usable spot) or `exception`. All but the first two count as failed.
+   */
   reason?: string;
   /** schwabFetch's failure code, on `schwab_error` legs only. */
   code?: SchwabErrorCode;
@@ -566,10 +559,23 @@ async function runTicker(
     }
     const chain = result.data;
 
-    const rows = extractRows(chain, ticker, allowed, nowMs);
+    // Every IV and OTM bound below is a function of the spot. A chain
+    // without one (no `underlying` block, a zero or non-finite last) is a
+    // failed leg, not an empty one: counting it as `empty_chain` would
+    // report a clean run for a ticker we never snapshotted.
+    const spot = chain.underlying?.last;
+    if (!Number.isFinite(spot) || spot <= 0) {
+      logger.warn(
+        { ticker, spot: spot ?? null },
+        'fetch-strike-iv: chain has no usable spot — skipping ticker',
+      );
+      return { ticker, rowsInserted: 0, skipped: true, reason: 'bad_spot' };
+    }
+
+    const rows = extractRows(chain, spot, ticker, allowed, nowMs);
     if (rows.length === 0) {
       logger.info(
-        { ticker, expiries, spot: chain.underlying?.last ?? null },
+        { ticker, expiries, spot },
         'fetch-strike-iv: no rows after filter',
       );
       return {
@@ -598,7 +604,7 @@ async function runTicker(
     logger.info(
       {
         ticker,
-        spot: chain.underlying?.last ?? null,
+        spot,
         expiries,
         rowsInserted,
         candidateRows: rows.length,
@@ -660,15 +666,19 @@ export default withCronInstrumentation(
       (r) => r.reason !== 'empty_chain' && r.reason !== 'schwab_logged_out',
     );
     const failed = attempted.filter(
-      (r) => r.reason === 'schwab_error' || r.reason === 'exception',
+      (r) =>
+        r.reason === 'schwab_error' ||
+        r.reason === 'exception' ||
+        r.reason === 'bad_spot',
     ).length;
     const status = deriveCronStatus(failed, attempted.length);
 
-    // An `exception` leg is captured in runTicker; a `schwab_error` leg only
-    // logs (schwabFetch captures no non-2xx or network failure), and the
-    // wrapper answers a returned `error` with a red check-in only. So a run
-    // that failed outright gets one Sentry event naming those tickers, not
-    // one per ticker per minute.
+    // An `exception` leg is captured in runTicker; a `schwab_error` or
+    // `bad_spot` leg only logs (schwabFetch captures no non-2xx or network
+    // failure), and the wrapper answers a returned `error` with a red
+    // check-in only. So a run that failed outright gets one Sentry event per
+    // cause naming those tickers, not one per ticker per minute. A mixed run
+    // sends both.
     const schwabErrors = attempted.filter((r) => r.reason === 'schwab_error');
     if (status === 'error' && schwabErrors.length > 0) {
       const codes = [...new Set(schwabErrors.map((r) => r.code))];
@@ -682,6 +692,21 @@ export default withCronInstrumentation(
         extra: {
           tickers: schwabErrors.map((r) => r.ticker),
           codes,
+          attempted: attempted.length,
+        },
+      });
+    }
+
+    // A chain whose `underlying` block is gone or carries no usable last is
+    // Schwab changing the payload, the case a run-level event exists for.
+    const badSpots = attempted.filter((r) => r.reason === 'bad_spot');
+    if (status === 'error' && badSpots.length > 0) {
+      Sentry.captureMessage('fetch-strike-iv: chain has no usable spot', {
+        level: 'warning',
+        fingerprint: ['fetch-strike-iv', 'bad-spot'],
+        tags: { 'cron.anomaly': 'bad-spot' },
+        extra: {
+          tickers: badSpots.map((r) => r.ticker),
           attempted: attempted.length,
         },
       });
