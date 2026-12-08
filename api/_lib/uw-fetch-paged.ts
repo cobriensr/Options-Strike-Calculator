@@ -1,11 +1,10 @@
 /**
  * uwFetchPaged — generic UW pagination helper.
  *
- * The previous pattern (see `darkpool.ts`'s old `fetchAllDarkPoolTrades`)
- * opened raw `fetch()` calls in a loop, bypassing `uwFetch()`'s rate +
- * concurrency gates. Under high cron concurrency this silently violates
- * UW's per-second concurrency cap and produces 429 hits we never see in
- * the metrics until the budget burns down.
+ * The previous pattern (raw `fetch()` calls in a page loop, as `darkpool.ts`
+ * once had) bypassed `uwFetch()`'s rate + concurrency gates. Under high cron
+ * concurrency this silently violates UW's per-second concurrency cap and
+ * produces 429 hits we never see in the metrics until the budget burns down.
  *
  * This helper routes every page through `uwFetch()` so both gates apply,
  * while exposing enough cursor-injection seams that callers can keep

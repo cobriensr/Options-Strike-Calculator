@@ -8,9 +8,8 @@
  * Replaces the Railway periscope-scraper service. GEXBot's REST API is
  * reliable where Playwright was not. The scraper-fed crons
  * (detect-periscope-call-lottery, detect-periscope-put-lottery,
- * enrich-periscope-lottery-outcomes, periscope-auto-playbook) keep
- * working unchanged because they only SELECT from periscope_snapshots —
- * they don't care who writes the rows.
+ * enrich-periscope-lottery-outcomes) keep working unchanged because they
+ * only SELECT from periscope_snapshots — they don't care who writes the rows.
  *
  * Cadence: every 10 min during RTH. Matches the existing
  * detect-periscope-* slice-over-slice delta semantics. For true 1-min

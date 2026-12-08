@@ -30,10 +30,15 @@ export type PeriscopeBias =
 export type PeriscopeConfidence = 'low' | 'medium' | 'high';
 
 /**
- * Auto-playbook lifecycle states (migration #142). Mirrors the DB CHECK on
- * `status`. The auto-playbook endpoint inserts `'in_progress'` and updates
- * to `'complete'` / `'failed'` / `'truncated'` after the Claude call. Manual
- * chat writes default to `'complete'`.
+ * Values of the `status` column (migration #142). Mirrors the DB CHECK on
+ * `status`. The writers of these states are retired: the auto-playbook
+ * endpoint, which inserted `'in_progress'` and updated to `'complete'` /
+ * `'failed'` / `'truncated'` after the Claude call, and the manual chat
+ * insert, which took the column's `'complete'` default. No code inserts a row
+ * or writes `status` any more, so the column holds historical rows. The
+ * writers that remain update other columns of existing rows:
+ * `api/periscope-chat-update.ts` (`calibration_quality`, `regime_tag`) and
+ * `ml/src/compute_realized_outcomes.py` (the `realized_*` columns).
  */
 export type PeriscopeAnalysisStatus =
   | 'in_progress'

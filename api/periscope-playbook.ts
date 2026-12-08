@@ -1,10 +1,11 @@
 /**
  * GET /api/periscope-playbook
  *
- * Returns the latest auto-generated Periscope playbook for a trading
- * date — the row produced by `api/periscope-auto-playbook` (Phase 2b)
- * after each scraper tick. The frontend `PeriscopePanel` consumes this
- * directly and renders the structured `panel_payload` JSON.
+ * Returns the latest stored auto-generated Periscope playbook for a trading
+ * date. The auto-playbook writer (`api/periscope-auto-playbook`, Phase 2b)
+ * is retired, so only historical rows exist: a date it never covered answers
+ * `data: null`. The frontend `PeriscopePanel` consumes this directly and
+ * renders the structured `panel_payload` JSON.
  *
  * Phase 2c of docs/superpowers/specs/periscope-auto-playbook-2026-05-10.md.
  *
