@@ -11,7 +11,8 @@
  *   - 200 with latestInProgress=true when a newer slot is mid-flight
  *   - 405 on non-GET
  *   - 400 on malformed date
- *   - 500 on auth-bypass exception path
+ *   - 503 (transient) / 500 (genuine) when the playbook read fails, with no
+ *     cache header (a failed read is never cached as "no playbook")
  *   - Cache headers vary correctly: nocache > historical > live
  */
 
@@ -22,6 +23,8 @@ const {
   mockGuard,
   mockSetCacheHeaders,
   mockIsMarketOpen,
+  mockDone,
+  mockWithDbRetry,
   TransientDbError,
 } = vi.hoisted(() => {
   class TransientDbError extends Error {
@@ -35,13 +38,18 @@ const {
     mockGuard: vi.fn(),
     mockSetCacheHeaders: vi.fn(),
     mockIsMarketOpen: vi.fn(),
+    mockDone: vi.fn(),
+    // Runs the function it is given, like the real one, and records the call so
+    // a test can pin that the playbook read goes through it: only withDbRetry
+    // turns a Neon blip into the TransientDbError that maps to a 503.
+    mockWithDbRetry: vi.fn(<T>(fn: () => Promise<T>): Promise<T> => fn()),
     TransientDbError,
   };
 });
 
 vi.mock('../_lib/db.js', () => ({
   getDb: () => mockSql,
-  withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
+  withDbRetry: mockWithDbRetry,
   TransientDbError,
 }));
 
@@ -67,7 +75,7 @@ vi.mock('../_lib/sentry.js', () => ({
       }) => unknown,
     ) => fn({ setTransactionName: () => undefined, setTag: () => undefined }),
   },
-  metrics: { request: () => () => undefined },
+  metrics: { request: () => mockDone, increment: vi.fn() },
 }));
 
 vi.mock('../_lib/logger.js', () => ({
@@ -75,6 +83,8 @@ vi.mock('../_lib/logger.js', () => ({
 }));
 
 import handler from '../periscope-playbook.js';
+import { Sentry } from '../_lib/sentry.js';
+import logger from '../_lib/logger.js';
 
 function makeReqRes(
   query: Record<string, string> = {},
@@ -133,6 +143,8 @@ beforeEach(() => {
   mockSetCacheHeaders.mockReset();
   mockIsMarketOpen.mockReset();
   mockIsMarketOpen.mockReturnValue(true);
+  mockDone.mockReset();
+  mockWithDbRetry.mockClear();
 });
 
 // ============================================================
@@ -163,6 +175,13 @@ describe('GET /api/periscope-playbook — happy paths', () => {
       panelPayload: { spot: 5800.5, regime: 'drift-and-cap' },
     });
     expect(body.latestInProgress).toBe(false);
+    // The playbook read (and only it: the in-progress probe is soft) is retried.
+    expect(mockWithDbRetry).toHaveBeenCalledTimes(1);
+    expect(mockWithDbRetry).toHaveBeenCalledWith(
+      expect.any(Function),
+      2,
+      10_000,
+    );
   });
 
   it('returns latestInProgress=true when a newer slot is mid-flight', async () => {
@@ -376,5 +395,175 @@ describe('GET /api/periscope-playbook — cache headers', () => {
       600,
       60,
     );
+  });
+});
+
+// ============================================================
+// Failed reads (owner call 10, 2026-12-06): a failed playbook read is an
+// error, never a cached "no playbook"
+// ============================================================
+
+describe('GET /api/periscope-playbook — a failed read', () => {
+  it('answers 503 + Retry-After for a transient failure of the playbook read, with no cache header', async () => {
+    vi.mocked(Sentry.captureException).mockClear();
+    mockSql.mockRejectedValueOnce(new TransientDbError('db attempt timeout'));
+
+    const { req, res } = makeReqRes({ date: '2026-05-12' });
+    await handler(req, res as never);
+
+    expect(res.statusCode).toBe(503);
+    expect(res.headers['Retry-After']).toBe('5');
+    expect(res.body).toEqual({
+      error: 'temporarily unavailable',
+      transient: true,
+    });
+    expect(mockSetCacheHeaders).not.toHaveBeenCalled();
+    expect(res.headers['Cache-Control']).toBeUndefined();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(mockDone).toHaveBeenCalledWith({ status: 503 });
+    // The in-progress probe never ran: the read failed first.
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    // The 503 exists only because the read goes through withDbRetry, which
+    // is what raises TransientDbError in production.
+    expect(mockWithDbRetry).toHaveBeenCalledTimes(1);
+    expect(mockWithDbRetry).toHaveBeenCalledWith(
+      expect.any(Function),
+      2,
+      10_000,
+    );
+  });
+
+  it('answers 500, captures the error and sets no cache header for a genuine failure of the playbook read', async () => {
+    vi.mocked(Sentry.captureException).mockClear();
+    vi.mocked(logger.error).mockClear();
+    const dbErr = new Error('db down');
+    mockSql.mockRejectedValueOnce(dbErr);
+
+    const { req, res } = makeReqRes({ date: '2026-05-12' });
+    await handler(req, res as never);
+
+    expect(res.statusCode).toBe(500);
+    expect(res.body).toEqual({ error: 'Internal error' });
+    expect(Sentry.captureException).toHaveBeenCalledWith(dbErr);
+    expect(logger.error).toHaveBeenCalledWith(
+      { err: dbErr },
+      'periscope_playbook failed',
+    );
+    expect(mockSetCacheHeaders).not.toHaveBeenCalled();
+    expect(mockDone).toHaveBeenCalledWith({ status: 500 });
+  });
+
+  it('sets no live or no-store cache header when the read fails on a ?nocache request either', async () => {
+    mockSql.mockRejectedValueOnce(new Error('db down'));
+
+    const { req, res } = makeReqRes({ nocache: 'abc123' });
+    await handler(req, res as never);
+
+    expect(res.statusCode).toBe(500);
+    expect(res.headers['Cache-Control']).toBeUndefined();
+    expect(mockSetCacheHeaders).not.toHaveBeenCalled();
+  });
+
+  it('serves the playbook with latestInProgress=false, no-store and the error captured when only the in-progress probe fails', async () => {
+    vi.mocked(Sentry.captureException).mockClear();
+    vi.mocked(logger.warn).mockClear();
+    const probeErr = new Error('db down');
+    mockSql
+      .mockResolvedValueOnce([COMPLETE_ROW])
+      .mockRejectedValueOnce(probeErr);
+
+    const { req, res } = makeReqRes({ date: '2026-05-12' });
+    await handler(req, res as never);
+
+    expect(res.statusCode).toBe(200);
+    const body = res.body as {
+      data: { id: number };
+      latestInProgress: boolean;
+    };
+    expect(body.data.id).toBe(777);
+    expect(body.latestInProgress).toBe(false);
+    expect(Sentry.captureException).toHaveBeenCalledWith(probeErr);
+    expect(logger.warn).toHaveBeenCalledWith(
+      {
+        err: probeErr,
+        date: '2026-05-12',
+        afterSlotIso: '2026-05-12T13:30:00.000Z',
+      },
+      '/api/periscope-playbook: hasLaterInProgress query failed',
+    );
+    // The probe is a read too: its failure must not be cached as "nothing is
+    // in flight", so the edge gets no-store instead of the historical window.
+    expect(res.headers['Cache-Control']).toBe('no-store');
+    expect(mockSetCacheHeaders).not.toHaveBeenCalled();
+  });
+
+  it('sends no-store, not the live window, when the in-progress probe fails on a live read', async () => {
+    vi.mocked(Sentry.captureException).mockClear();
+    const probeErr = new Error('db down');
+    mockSql
+      .mockResolvedValueOnce([COMPLETE_ROW])
+      .mockRejectedValueOnce(probeErr);
+
+    const { req, res } = makeReqRes();
+    await handler(req, res as never);
+
+    expect(res.statusCode).toBe(200);
+    expect((res.body as { latestInProgress: boolean }).latestInProgress).toBe(
+      false,
+    );
+    expect(Sentry.captureException).toHaveBeenCalledWith(probeErr);
+    expect(res.headers['Cache-Control']).toBe('no-store');
+    expect(mockSetCacheHeaders).not.toHaveBeenCalled();
+  });
+});
+
+// ============================================================
+// Column coercion: the shapes the Neon driver and the table really deliver
+// ============================================================
+
+describe('GET /api/periscope-playbook — column coercion', () => {
+  async function readRow(overrides: Record<string, unknown>) {
+    mockSql.mockResolvedValueOnce([{ ...COMPLETE_ROW, ...overrides }]);
+    mockSql.mockResolvedValueOnce([]);
+    const { req, res } = makeReqRes({ date: '2026-05-12' });
+    await handler(req, res as never);
+    expect(res.statusCode).toBe(200);
+    return (res.body as { data: Record<string, unknown> }).data;
+  }
+
+  it('serializes TIMESTAMPTZ Date values as ISO strings', async () => {
+    const data = await readRow({
+      slot_captured_at: new Date('2026-05-12T13:30:00Z'),
+      read_time: new Date('2026-05-12T13:30:00Z'),
+      created_at: new Date('2026-05-12T13:30:01Z'),
+    });
+    expect(data.slotCapturedAt).toBe('2026-05-12T13:30:00.000Z');
+    expect(data.readTime).toBe('2026-05-12T13:30:00.000Z');
+    expect(data.createdAt).toBe('2026-05-12T13:30:01.000Z');
+  });
+
+  it.each([
+    ['a null parent_id', { parent_id: null }],
+    ['a non-numeric parent_id', { parent_id: 'abc' }],
+  ])(
+    'answers a null parentId and panelPayload for %s and a null panel_payload',
+    async (_label, extra) => {
+      const data = await readRow({ panel_payload: null, ...extra });
+      expect(data.parentId).toBeNull();
+      expect(data.panelPayload).toBeNull();
+    },
+  );
+
+  it('answers a null panelPayload and keeps the rest of the row for an unparsable panel_payload string', async () => {
+    const data = await readRow({ panel_payload: '{not json' });
+    expect(data.panelPayload).toBeNull();
+    expect(data.id).toBe(777);
+  });
+
+  it('answers the -1 / 0 sentinels for a non-finite id and spot', async () => {
+    // Known contract: the panel tells a missing read by id < 0.
+    const data = await readRow({ id: 'abc', spot_at_read_time: 'NaN' });
+    expect(data.id).toBe(-1);
+    expect(data.spot).toBe(0);
   });
 });
