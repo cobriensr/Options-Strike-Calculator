@@ -730,10 +730,15 @@ before `WS_CHANNELS` (or uw-stream crash-loops).
   all 5 and magnitudes within ±2%. A constant scale factor is recorded here, not failed.
   An inverted sign blocks any reader from labelling values "MMs long gamma". Also record
   whether the web UI's 10-minute slice equals the 1-minute snapshot at that minute.
-  Optional, same minute: the owner also notes the Positions bars for those 5 strikes.
-  The stream carries no positions; these notes test whether positions can be derived
-  later as gamma ÷ (per-contract Black-Scholes gamma × a constant), which the first
-  study's spec decides.
+  **Positions notes are required** (owner, 2026-12-08). At the same minute, the owner
+  notes the Positions bars for 2 of the 5 near-spot strikes, plus Positions and Gamma for
+  3 strikes away from spot where the position is large but the gamma is small. The owner
+  reads Positions first, and has seen days where a large position mattered while its
+  gamma was small. The far strikes test exactly that case: per-contract gamma shrinks
+  away from spot, so gamma alone understates them. The stream carries no positions, so
+  these notes test whether positions can be derived as gamma ÷ (per-contract
+  Black-Scholes gamma × a constant). They are data for the first study's spec, which
+  decides the derivation, not a pass/fail line here.
 - No new Sentry errors from the other handlers; no `drop_count` growth on any handler.
 
 ## Open questions (defaults in use)
