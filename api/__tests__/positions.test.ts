@@ -432,6 +432,34 @@ describe('GET /api/positions', () => {
     );
   });
 
+  it('saves with snapshotId null when the snapshot row carries no id', async () => {
+    mockSql.mockResolvedValueOnce([{ id: null }]); // snapshot lookup, no id
+
+    vi.mocked(schwabTraderFetch)
+      .mockResolvedValueOnce({
+        ok: true,
+        data: [{ accountNumber: '123', hashValue: 'hash1' }],
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: {
+          securitiesAccount: {
+            accountNumber: '123',
+            type: 'MARGIN',
+            positions: [],
+          },
+        },
+      });
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._status).toBe(200);
+    expect(savePositions).toHaveBeenCalledWith(
+      expect.objectContaining({ snapshotId: null }),
+    );
+  });
+
   it('still returns 200 when DB save fails', async () => {
     vi.mocked(savePositions).mockRejectedValue(new Error('DB error'));
 

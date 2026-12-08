@@ -270,6 +270,44 @@ describe('POST /api/pre-market', () => {
     expect(res._status).toBe(400);
   });
 
+  it('returns 400 and writes nothing when globexHigh is below globexLow', async () => {
+    const req = mockRequest({
+      method: 'POST',
+      body: {
+        date: '2026-03-28',
+        globexHigh: 5690,
+        globexLow: 5710,
+        globexClose: 5700,
+      },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(400);
+    expect(res._json).toEqual({ error: 'globexHigh must be >= globexLow' });
+    expect(mockDbFn).not.toHaveBeenCalled();
+  });
+
+  it('accepts a flat range where globexHigh equals globexLow', async () => {
+    mockDbFn.mockResolvedValueOnce([]); // SELECT: no snapshot yet
+    mockDbFn.mockResolvedValueOnce([]); // INSERT
+    const req = mockRequest({
+      method: 'POST',
+      body: {
+        date: '2026-03-28',
+        globexHigh: 5700,
+        globexLow: 5700,
+        globexClose: 5700,
+      },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toEqual({ saved: true });
+    expect(mockDbFn).toHaveBeenCalledTimes(2);
+  });
+
   // ── Upsert: update existing ───────────────────────────────
 
   it('updates existing snapshot on POST', async () => {

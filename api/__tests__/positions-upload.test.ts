@@ -368,6 +368,30 @@ describe('POST /api/positions (CSV upload)', () => {
     expect(body.issues?.[0]?.message).toMatch(/empty/i);
   });
 
+  it('answers 413, not 400, for a CSV one byte over the 1MB limit and saves nothing', async () => {
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'POST', body: 'x'.repeat(1_024_001) }),
+      res,
+    );
+    expect(res._status).toBe(413);
+    const body = res._json as {
+      error: string;
+      issues: Array<{ message: string }>;
+    };
+    expect(body.error).toBe('Invalid CSV payload');
+    expect(body.issues[0]?.message).toMatch(/too large/i);
+    expect(savePositions).not.toHaveBeenCalled();
+  });
+
+  it('rejects a whitespace-only CSV as empty after the schema passes it', async () => {
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'POST', body: '   \n  ' }), res);
+    expect(res._status).toBe(400);
+    expect(res._json).toEqual({ error: 'Empty CSV body' });
+    expect(savePositions).not.toHaveBeenCalled();
+  });
+
   it('returns 400 for CSV without Options section', async () => {
     const res = mockResponse();
     await handler(
