@@ -51,7 +51,7 @@ import {
 const BUNDLE_REFRESH_TTL_MS = 15 * 60 * 1000;
 const MANIFEST_PATH = 'takeit/latest.json';
 
-const BUNDLE_FETCH_MAX_RETRIES = 2;
+/** One backoff per retry: the schedule's length is the retry count. */
 const BUNDLE_FETCH_BACKOFFS_MS = [200, 800];
 
 /**
@@ -116,7 +116,7 @@ function sleepUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * Retry `fn` up to BUNDLE_FETCH_MAX_RETRIES more times, with backoffs, until
+ * Retry `fn` once per entry of BUNDLE_FETCH_BACKOFFS_MS, with that backoff, until
  * `signal` aborts: from then on no attempt starts and no backoff is slept.
  * A deadline that lands mid-attempt or mid-backoff ends the loop with a
  * DeadlineError, unless an earlier attempt failed in a way a retry would only
@@ -130,7 +130,7 @@ async function withRetry<T>(
 ): Promise<T> {
   // The last failure an attempt itself returned, never the DeadlineError.
   let lastErr: unknown;
-  for (let attempt = 0; attempt <= BUNDLE_FETCH_MAX_RETRIES; attempt++) {
+  for (let attempt = 0; attempt <= BUNDLE_FETCH_BACKOFFS_MS.length; attempt++) {
     // Reached by waking early from a backoff the deadline cut short.
     if (signal.aborted) break;
     try {
@@ -147,8 +147,9 @@ async function withRetry<T>(
       if (isSchemaErr) throw err;
 
       if (!(err instanceof DeadlineError)) lastErr = err;
-      if (attempt >= BUNDLE_FETCH_MAX_RETRIES || signal.aborted) break;
-      const delay = BUNDLE_FETCH_BACKOFFS_MS[attempt] ?? 1000;
+      // No backoff left means that attempt was the last one.
+      const delay = BUNDLE_FETCH_BACKOFFS_MS[attempt];
+      if (delay === undefined || signal.aborted) break;
       Sentry.captureMessage(
         `takeit-bundle: ${label} attempt ${attempt + 1} failed, retrying`,
         {
@@ -382,7 +383,7 @@ async function refreshBundle(
   } catch (err) {
     Sentry.captureMessage('takeit.bundle.manifest_fetch_failed', {
       level: 'warning',
-      extra: { error: (err as Error).message, alertType },
+      extra: { error: errorMessage(err), alertType },
     });
     return giveUp({
       reason: `Take-It manifest unavailable: ${errorMessage(err)}`,

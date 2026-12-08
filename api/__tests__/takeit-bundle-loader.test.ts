@@ -337,6 +337,16 @@ describe('getBundle', () => {
     // list() was called 2 times during warm load (manifest + bundle) and
     // 3 times during the retry-exhaustion phase = 5 total.
     expect(vi.mocked(list)).toHaveBeenCalledTimes(5);
+    // One retry message per backoff slept: none after the last attempt, which
+    // has no backoff left.
+    const retryMessages = vi
+      .mocked(Sentry.captureMessage)
+      .mock.calls.map(([message]) => message)
+      .filter((message) => message.includes('failed, retrying'));
+    expect(retryMessages).toEqual([
+      'takeit-bundle: fetchManifest attempt 1 failed, retrying',
+      'takeit-bundle: fetchManifest attempt 2 failed, retrying',
+    ]);
 
     vi.useRealTimers();
   });
@@ -763,6 +773,60 @@ describe('getBundle: why it has no bundle', () => {
     },
   );
 
+  // Not an Error: a rejection the SDK or a mock may raise as a bare string.
+  // Both the report to the caller and the Sentry warning carry its text, not
+  // `undefined` (G03-S4).
+  it('reports a manifest rejection that is not an Error by its text', async () => {
+    vi.mocked(list).mockRejectedValue('blob exploded');
+
+    const { bundle, onUnavailable } = await load();
+
+    expect(bundle).toBeNull();
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith({
+      reason: 'Take-It manifest unavailable: blob exploded',
+      kind: 'error',
+    });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'takeit.bundle.manifest_fetch_failed',
+      {
+        level: 'warning',
+        extra: { error: 'blob exploded', alertType: 'lottery' },
+      },
+    );
+  });
+
+  it('reports a bundle rejection that is not an Error by its text', async () => {
+    const manifestUrl = blobUrl(MANIFEST_PATH);
+    vi.mocked(list)
+      .mockResolvedValueOnce({
+        blobs: [
+          {
+            pathname: MANIFEST_PATH,
+            url: manifestUrl,
+            downloadUrl: manifestUrl,
+          },
+        ],
+        cursor: undefined,
+        hasMore: false,
+      } as unknown as Awaited<ReturnType<typeof list>>)
+      .mockRejectedValue('bundle blob exploded');
+    vi.spyOn(global, 'fetch').mockImplementation(
+      async () => new Response(JSON.stringify(MANIFEST)),
+    );
+
+    const { bundle, onUnavailable } = await load();
+
+    expect(bundle).toBeNull();
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith({
+      reason: `Take-It bundle ${BUNDLE_PATH} unavailable: bundle blob exploded`,
+      kind: 'error',
+    });
+    expect(Sentry.captureException).toHaveBeenCalledExactlyOnceWith(
+      'bundle blob exploded',
+      { extra: { alertType: 'lottery', targetPath: BUNDLE_PATH } },
+    );
+  });
+
   it.each([
     { code: 500, kind: 'transient' },
     { code: 503, kind: 'transient' },
@@ -1033,6 +1097,35 @@ describe('getBundle: the load deadline', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  // sleepUnlessAborted wakes at once for a signal that has already aborted
+  // (its contract, whatever the caller checked before). The only caller checks
+  // the signal first, with just the synchronous retry log between, so a test
+  // reaches the guard by having that log call run the deadline out: a mock of
+  // Sentry doing what the real one never does.
+  it('sleeps no backoff when the deadline runs out during the retry log', async () => {
+    vi.mocked(list).mockRejectedValue(new BlobServiceNotAvailable());
+    vi.mocked(Sentry.captureMessage).mockImplementationOnce(() => {
+      vi.advanceTimersByTime(10_000);
+      return '';
+    });
+    const onUnavailable = vi.fn();
+
+    const pending = getBundle('lottery', onUnavailable);
+    const settled = settledFlag(pending);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Settled with no time passing after the deadline: the 200 ms backoff
+    // was not slept, and no timer is left behind.
+    expect(settled()).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await pending).toBeNull();
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith({
+      reason: `Take-It manifest unavailable: ${DEADLINE}`,
+      kind: 'transient',
+    });
   });
 
   it('gives up at the deadline when list() never answers, and starts no further attempt', async () => {
