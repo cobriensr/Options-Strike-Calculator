@@ -4,18 +4,23 @@
  *
  * ES trades above SPX by its carry (interest minus dividends to expiry), so
  * the size of the basis is not a signal; its change since the session's open
- * is. Every reader pairs an SPX row (`index_candles_1m`, `symbol = 'SPX'`,
+ * is. The basis readers pair an SPX row (`index_candles_1m`, `symbol = 'SPX'`,
  * `market_time = 'r'`) with the ES row (`futures_bars`, `symbol = 'ES'`) that
  * has the same bar start, as `computeEsBasisChange5m` in `gamma-detector.ts`
- * does, and takes `esClose - spxClose`. Pairing by bar start (not by "latest
+ * does, and take `esClose - spxClose`. Pairing by bar start (not by "latest
  * of each") keeps the two legs on the same minute: the 5-minute snapshot cron
  * and a click-time quote sit 1-7 minutes apart, which alone moves the basis
  * past any useful threshold.
  *
- * Each reader reduces its paired bars to a median, never a single minute:
- * today's SPX candles are SPY bars times a live SPX/SPY ratio, and that ratio
- * is wrong at the session's final bar every day and now and then mid-session.
- * Either reader returns null with fewer than MIN_PAIRS pairs.
+ * Each of the two basis readers reduces its paired bars to a median, never a
+ * single minute: today's SPX candles are SPY bars times a live SPX/SPY ratio,
+ * and that ratio is wrong at the session's final bar every day and now and then
+ * mid-session. Either returns null with fewer than MIN_PAIRS pairs.
+ *
+ * `readFirstMinute` is the exception, and reads one minute on purpose: the
+ * closes of the session's 8:30 CT bar, SPX and ES apart, for the overnight gap
+ * block (which converts ES levels to SPX terms by the basis at that bar and
+ * prints the SPX close as the cash open). Neither print needs the other.
  *
  * Closed bars only: a bar counts when `ts + 1 min <= asOf`, so a replay at a
  * given `asOf` sees what a live run saw.
@@ -55,6 +60,15 @@ const pairRowSchema = z.object({
   es_close: z.number().positive(),
 });
 
+/**
+ * The one row of a first-minute lookup. The same rule as a pair's closes: a
+ * close that is not a finite number above zero is a bad bar, and its print is
+ * null.
+ */
+const closeRowSchema = z.object({
+  close: z.number().positive(),
+});
+
 interface BasisPair {
   ts: Date;
   basis: number;
@@ -65,6 +79,22 @@ export interface CurrentBasis {
   basis: number;
   /** Start of the newest paired bar. */
   newestTs: Date;
+}
+
+/** The closes of a session's 8:30 CT bars; a side with no usable bar is null. */
+export interface FirstMinute {
+  /** Close of the SPX 1-minute bar that starts at 8:30 CT. */
+  spx830: number | null;
+  /** Close of the ES front-month 1-minute bar that starts at 8:30 CT. */
+  es830: number | null;
+}
+
+/** One warning naming how many rows failed the schema, so drift shows up. */
+function warnDropped(dropped: number, rows: number): void {
+  logger.warn(
+    { dropped, rows },
+    'es-spx-basis rows failed schema validation — dropping',
+  );
 }
 
 /**
@@ -83,13 +113,21 @@ function toPairs(rawRows: readonly unknown[]): BasisPair[] {
     }
   }
   const dropped = rawRows.length - pairs.length;
-  if (dropped > 0) {
-    logger.warn(
-      { dropped, rows: rawRows.length },
-      'es-spx-basis rows failed schema validation — dropping',
-    );
-  }
+  if (dropped > 0) warnDropped(dropped, rawRows.length);
   return pairs;
+}
+
+/**
+ * The close of a first-minute lookup's row, or null when there is no row. A
+ * row that fails the schema gives null too, with the same warning.
+ */
+function toClose(rawRows: readonly unknown[]): number | null {
+  const [raw] = rawRows;
+  if (raw === undefined) return null;
+  const parsed = closeRowSchema.safeParse(raw);
+  if (parsed.success) return parsed.data.close;
+  warnDropped(1, rawRows.length);
+  return null;
 }
 
 /**
@@ -182,4 +220,49 @@ export async function readOpeningBasis(
     ORDER BY i."timestamp"
   `;
   return summarize(toPairs(rows))?.basis ?? null;
+}
+
+/**
+ * The closes of the session's 8:30 CT bars, SPX and ES: the SPX regular-session
+ * row of `index_candles_1m` and the ES row of `futures_bars` that start at that
+ * instant. Each side is null when it has no usable bar, and does not depend on
+ * the other. `date` is the ET calendar date; 8:30 CT is its 9:30 ET open, and a
+ * date that is not YYYY-MM-DD gives both null with no query.
+ *
+ * The close, not the open: the SPX bar opens on the index's first calculation,
+ * which still carries prior closes for stocks that have not yet traded (a mean
+ * 7.0 pts, up to 33.6, from the SPY-derived open on the saved Schwab sessions),
+ * while the two closes are one instant after a minute of trading on both sides.
+ *
+ * With `asOf` set, a bar counts only when it has closed by then (`ts + 1 min
+ * <= asOf`). Both bars start at the open, so one comparison does it: an asOf
+ * before 8:31:00 CT gives both null with no query.
+ */
+export async function readFirstMinute(
+  sql: Sql,
+  date: string,
+  asOf?: Date,
+): Promise<FirstMinute> {
+  const none: FirstMinute = { spx830: null, es830: null };
+  const openIso = getETMarketOpenUtcIso(date);
+  if (openIso == null) return none;
+  if (asOf != null && Date.parse(openIso) + MINUTE_MS > asOf.getTime()) {
+    return none;
+  }
+  const [spxRows, esRows] = await Promise.all([
+    sql`
+      SELECT close::float8 AS close
+      FROM index_candles_1m
+      WHERE symbol = 'SPX' AND market_time = 'r'
+        AND "timestamp" = ${openIso}::timestamptz
+      LIMIT 1
+    `,
+    sql`
+      SELECT close::float8 AS close
+      FROM futures_bars
+      WHERE symbol = 'ES' AND ts = ${openIso}::timestamptz
+      LIMIT 1
+    `,
+  ]);
+  return { spx830: toClose(spxRows), es830: toClose(esRows) };
 }

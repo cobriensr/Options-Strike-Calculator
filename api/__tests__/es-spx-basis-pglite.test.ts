@@ -19,7 +19,11 @@
  *     than asOf - 1 min;
  *   - `close::float8`: the NUMERIC columns reach the schema as numbers, not
  *     the strings the driver hands back for NUMERIC;
- *   - the open instants of an EDT date (13:30Z) and an EST date (14:30Z).
+ *   - the open instants of an EDT date (13:30Z) and an EST date (14:30Z);
+ *   - the first-minute reading takes the CLOSE of the 8:30 bar on each side
+ *     (a fixture whose open differs from its close shows it), and only the SPX
+ *     regular-session row, not a pre-market row or another index at that
+ *     instant; with an asOf, 8:30:59 sees neither bar and 8:31:00 sees both.
  *
  * The session runs in America/Los_Angeles, not Neon's UTC: nothing here may
  * depend on the session time zone.
@@ -42,7 +46,11 @@ vi.mock('../_lib/logger.js', () => ({
   default: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { readCurrentBasis, readOpeningBasis } from '../_lib/es-spx-basis.js';
+import {
+  readCurrentBasis,
+  readFirstMinute,
+  readOpeningBasis,
+} from '../_lib/es-spx-basis.js';
 import logger from '../_lib/logger.js';
 
 const MINUTE_MS = 60_000;
@@ -86,25 +94,36 @@ function after(iso: string, minutes: number, ms = 0): string {
   return new Date(Date.parse(iso) + minutes * MINUTE_MS + ms).toISOString();
 }
 
+/** A flat bar (open = high = low = close) unless `open` says otherwise. */
 async function spxBar(
   iso: string,
   close: number,
   marketTime = 'r',
   symbol = 'SPX',
+  open = close,
 ): Promise<void> {
   await pg.query(
     `INSERT INTO index_candles_1m
        (symbol, date, "timestamp", open, high, low, close, volume, market_time)
-     VALUES ($1, $2, $3, $4, $4, $4, $4, 0, $5)`,
-    [symbol, iso.slice(0, 10), iso, close, marketTime],
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)`,
+    [
+      symbol,
+      iso.slice(0, 10),
+      iso,
+      open,
+      Math.max(open, close),
+      Math.min(open, close),
+      close,
+      marketTime,
+    ],
   );
 }
 
-async function esBar(iso: string, close: number): Promise<void> {
+async function esBar(iso: string, close: number, open = close): Promise<void> {
   await pg.query(
     `INSERT INTO futures_bars (symbol, ts, open, high, low, close, volume)
-     VALUES ('ES', $1, $2, $2, $2, $2, 100)`,
-    [iso, close],
+     VALUES ('ES', $1, $2, $3, $4, $5, 100)`,
+    [iso, open, Math.max(open, close), Math.min(open, close), close],
   );
 }
 
@@ -351,4 +370,171 @@ describe('readOpeningBasis against Postgres', () => {
     // has a full window an hour later.
     expect(await readOpeningBasis(sql, '2026-10-29')).toBeNull();
   });
+});
+
+// ============================================================
+// readFirstMinute
+// ============================================================
+
+describe('readFirstMinute against Postgres', () => {
+  it.each(SESSIONS)(
+    'reads the closes of the 8:30 CT bars ($label date)',
+    async ({ date, open }) => {
+      await spxBar(open, 6890.5);
+      await esBar(open, 6924.75);
+
+      expect(await readFirstMinute(sql, date)).toEqual({
+        spx830: 6890.5,
+        es830: 6924.75,
+      });
+    },
+  );
+
+  it('returns the close, not the open, when the two differ', async () => {
+    const open = '2026-10-29T13:30:00.000Z';
+    // The SPX bar opens on the index's first calculation, 33 pts under where
+    // it closes; the ES bar opens 5 pts under its close.
+    await spxBar(open, 6890.5, 'r', 'SPX', 6857.25);
+    await esBar(open, 6924.75, 6919.75);
+
+    const result = await readFirstMinute(sql, '2026-10-29');
+
+    expect(result.spx830).toBeCloseTo(6890.5, 6);
+    expect(result.es830).toBeCloseTo(6924.75, 6);
+  });
+
+  it('hands the NUMERIC closes to the schema as numbers, not strings', async () => {
+    const open = '2026-10-29T13:30:00.000Z';
+    await spxBar(open, 6890.1234);
+    await esBar(open, 6924.75);
+    const stored = await pg.query<{ close: unknown }>(
+      'SELECT close FROM index_candles_1m LIMIT 1',
+    );
+    expect(typeof stored.rows[0]?.close).toBe('string');
+
+    const result = await readFirstMinute(sql, '2026-10-29');
+
+    // The driver returns a NUMERIC as a string, which the schema would drop:
+    // the reader reads a value only because of `close::float8`.
+    expect(typeof result.spx830).toBe('number');
+    expect(typeof result.es830).toBe('number');
+    expect(result.spx830).toBeCloseTo(6890.1234, 6);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it('returns null for the side with no bar, and the close of the other', async () => {
+    const open = '2026-10-29T13:30:00.000Z';
+    await spxBar(open, 6890.5);
+    expect(await readFirstMinute(sql, '2026-10-29')).toEqual({
+      spx830: 6890.5,
+      es830: null,
+    });
+
+    await pg.query('TRUNCATE index_candles_1m, futures_bars');
+    await esBar(open, 6924.75);
+    expect(await readFirstMinute(sql, '2026-10-29')).toEqual({
+      spx830: null,
+      es830: 6924.75,
+    });
+
+    await pg.query('TRUNCATE index_candles_1m, futures_bars');
+    expect(await readFirstMinute(sql, '2026-10-29')).toEqual({
+      spx830: null,
+      es830: null,
+    });
+  });
+
+  it('does not read the bars of the minutes beside the open', async () => {
+    const open = '2026-10-29T13:30:00.000Z';
+    for (const minutes of [-1, 1, 2]) {
+      await spxBar(after(open, minutes), 7000.5);
+      await esBar(after(open, minutes), 7034.75);
+    }
+    // 1 ms off the open is another bar too.
+    await spxBar(after(open, 0, 1), 7000.5);
+    await esBar(after(open, 0, -1), 7034.75);
+
+    expect(await readFirstMinute(sql, '2026-10-29')).toEqual({
+      spx830: null,
+      es830: null,
+    });
+  });
+
+  it('does not read the other date’s open', async () => {
+    await spxBar('2026-11-05T14:30:00.000Z', 6890.5);
+    await esBar('2026-11-05T14:30:00.000Z', 6924.75);
+
+    // The EDT date's open (13:30Z) holds nothing, though the EST date has bars
+    // an hour later.
+    expect(await readFirstMinute(sql, '2026-10-29')).toEqual({
+      spx830: null,
+      es830: null,
+    });
+  });
+
+  it('reads no SPX pre-market row and no other index at the open instant', async () => {
+    const open = '2026-10-29T13:30:00.000Z';
+    await spxBar(open, 7000.5, 'pr');
+    await spxBar(open, 25000.5, 'r', 'NDX');
+    await esBar(open, 6924.75);
+
+    // Neither row is the SPX regular-session bar: no SPX print, the ES one stays.
+    expect(await readFirstMinute(sql, '2026-10-29')).toEqual({
+      spx830: null,
+      es830: 6924.75,
+    });
+  });
+
+  it('reads the SPX row, not the NDX row, when both are regular-session bars at the open', async () => {
+    const open = '2026-10-29T13:30:00.000Z';
+    await spxBar(open, 25000.5, 'r', 'NDX');
+    await spxBar(open, 6890.5);
+    await esBar(open, 6924.75);
+
+    expect(await readFirstMinute(sql, '2026-10-29')).toEqual({
+      spx830: 6890.5,
+      es830: 6924.75,
+    });
+  });
+
+  it('reads no futures bar of another symbol at the open instant', async () => {
+    const open = '2026-10-29T13:30:00.000Z';
+    await pg.query(
+      `INSERT INTO futures_bars (symbol, ts, open, high, low, close, volume)
+       VALUES ('NQ', $1, 25000, 25000, 25000, 25000, 100)`,
+      [open],
+    );
+
+    expect((await readFirstMinute(sql, '2026-10-29')).es830).toBeNull();
+  });
+
+  it.each(SESSIONS)(
+    'applies the closed-bar rule to the millisecond ($label date)',
+    async ({ date, open }) => {
+      await spxBar(open, 6890.5);
+      await esBar(open, 6924.75);
+      const none = { spx830: null, es830: null };
+      const both = { spx830: 6890.5, es830: 6924.75 };
+
+      // The 8:30 bar closes at 8:31:00 CT, so 8:30:59.999 sees neither.
+      expect(
+        await readFirstMinute(sql, date, new Date(after(open, 0))),
+      ).toEqual(none);
+      expect(
+        await readFirstMinute(sql, date, new Date(after(open, 0, 59_000))),
+      ).toEqual(none);
+      expect(
+        await readFirstMinute(sql, date, new Date(after(open, 0, 59_999))),
+      ).toEqual(none);
+      expect(
+        await readFirstMinute(sql, date, new Date(after(open, 1))),
+      ).toEqual(both);
+      expect(
+        await readFirstMinute(sql, date, new Date(after(open, 1, 1))),
+      ).toEqual(both);
+      expect(
+        await readFirstMinute(sql, date, new Date(after(open, 60))),
+      ).toEqual(both);
+    },
+  );
 });

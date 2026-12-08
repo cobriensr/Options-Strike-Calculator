@@ -1,7 +1,11 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { readCurrentBasis, readOpeningBasis } from '../_lib/es-spx-basis.js';
+import {
+  readCurrentBasis,
+  readFirstMinute,
+  readOpeningBasis,
+} from '../_lib/es-spx-basis.js';
 import logger from '../_lib/logger.js';
 
 vi.mock('../_lib/logger.js', () => ({
@@ -406,6 +410,227 @@ describe('readOpeningBasis', () => {
     mockSql.mockRejectedValueOnce(err);
 
     await expect(readOpeningBasis(mockSql as never, '2026-10-29')).rejects.toBe(
+      err,
+    );
+  });
+});
+
+// ============================================================
+// readFirstMinute
+// ============================================================
+
+describe('readFirstMinute', () => {
+  const WARN_MESSAGE = 'es-spx-basis rows failed schema validation — dropping';
+
+  /** Queue the SPX lookup's rows, then the ES lookup's (the call order). */
+  function queue(spxRows: unknown[], esRows: unknown[]): void {
+    mockSql.mockResolvedValueOnce(spxRows).mockResolvedValueOnce(esRows);
+  }
+
+  it('reads the closes of the SPX and ES bars that start at 8:30 CT', async () => {
+    queue([{ close: 6890.5 }], [{ close: 6924.75 }]);
+
+    const result = await readFirstMinute(mockSql as never, '2026-10-29');
+
+    expect(result).toEqual({ spx830: 6890.5, es830: 6924.75 });
+  });
+
+  it('looks up the SPX regular-session bar first and the ES bar second, at the open instant', async () => {
+    queue([], []);
+
+    await readFirstMinute(mockSql as never, '2026-10-29');
+
+    expect(mockSql).toHaveBeenCalledTimes(2);
+    // 8:30 CT is 13:30 UTC in EDT; each lookup binds the same instant.
+    expect(queryParams(0)).toEqual([OPEN_EDT]);
+    expect(queryParams(1)).toEqual([OPEN_EDT]);
+    const spxText = queryText(0);
+    expect(spxText).toMatch(/FROM\s+index_candles_1m/);
+    expect(spxText).toMatch(/symbol\s*=\s*'SPX'/);
+    expect(spxText).toMatch(/market_time\s*=\s*'r'/);
+    expect(spxText).toMatch(/"timestamp"\s*=\s*\$\?::timestamptz/);
+    const esText = queryText(1);
+    expect(esText).toMatch(/FROM\s+futures_bars/);
+    expect(esText).toMatch(/symbol\s*=\s*'ES'/);
+    expect(esText).toMatch(/ts\s*=\s*\$\?::timestamptz/);
+    // The close, not the open: the SPX bar's open is the index's first
+    // calculation, which still carries prior closes for stocks not yet traded.
+    expect(spxText).toMatch(/close::float8/);
+    expect(esText).toMatch(/close::float8/);
+    expect(spxText).not.toMatch(/\bopen\b/);
+    expect(esText).not.toMatch(/\bopen\b/);
+  });
+
+  it('binds 14:30 UTC as the open for a date in EST', async () => {
+    queue([], []);
+
+    await readFirstMinute(mockSql as never, '2026-11-05');
+
+    expect(queryParams(0)).toEqual([OPEN_EST]);
+    expect(queryParams(1)).toEqual([OPEN_EST]);
+  });
+
+  it('returns null for a side that has no bar, and the close of the other', async () => {
+    queue([{ close: 6890.5 }], []);
+    expect(await readFirstMinute(mockSql as never, '2026-10-29')).toEqual({
+      spx830: 6890.5,
+      es830: null,
+    });
+
+    queue([], [{ close: 6924.75 }]);
+    expect(await readFirstMinute(mockSql as never, '2026-10-29')).toEqual({
+      spx830: null,
+      es830: 6924.75,
+    });
+
+    queue([], []);
+    expect(await readFirstMinute(mockSql as never, '2026-10-29')).toEqual({
+      spx830: null,
+      es830: null,
+    });
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  // A close that is not a finite number above zero is a bad print: the print
+  // is null and the warn counts the row, as the pair readers do.
+  it.each([
+    ['null', null],
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['zero', 0],
+    ['a negative', -6890.5],
+    ['text', 'n/a'],
+  ])(
+    'gives a null SPX print for a close that is %s, keeps the ES print and warns once',
+    async (_label, close) => {
+      queue([{ close }], [{ close: 6924.75 }]);
+
+      const result = await readFirstMinute(mockSql as never, '2026-10-29');
+
+      expect(result).toEqual({ spx830: null, es830: 6924.75 });
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(
+        { dropped: 1, rows: 1 },
+        WARN_MESSAGE,
+      );
+    },
+  );
+
+  it.each([
+    ['null', null],
+    ['zero', 0],
+    ['a negative', -6924.75],
+  ])(
+    'gives a null ES print for a close that is %s, keeps the SPX print and warns once',
+    async (_label, close) => {
+      queue([{ close: 6890.5 }], [{ close }]);
+
+      const result = await readFirstMinute(mockSql as never, '2026-10-29');
+
+      expect(result).toEqual({ spx830: 6890.5, es830: null });
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(
+        { dropped: 1, rows: 1 },
+        WARN_MESSAGE,
+      );
+    },
+  );
+
+  it('warns for each side whose row fails the schema', async () => {
+    queue([{ close: 0 }], [{ close: null }]);
+
+    const result = await readFirstMinute(mockSql as never, '2026-10-29');
+
+    expect(result).toEqual({ spx830: null, es830: null });
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not warn when both rows parse', async () => {
+    queue([{ close: 6890.5 }], [{ close: 6924.75 }]);
+
+    await readFirstMinute(mockSql as never, '2026-10-29');
+
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it('returns both null for a bad date without querying', async () => {
+    const result = await readFirstMinute(mockSql as never, 'not-a-date');
+
+    expect(result).toEqual({ spx830: null, es830: null });
+    expect(mockSql).not.toHaveBeenCalled();
+  });
+
+  // The bars start at 8:30:00 CT, so one comparison closes or opens both.
+  it.each([
+    ['8:30:00', 0],
+    ['8:30:59.999', 59_999],
+    ['8:29:00, before the open', -MINUTE_MS],
+  ])(
+    'sees neither bar with an asOf of %s, and does not query',
+    async (_label, offsetMs) => {
+      const asOf = new Date(Date.parse(OPEN_EDT) + offsetMs);
+
+      const result = await readFirstMinute(
+        mockSql as never,
+        '2026-10-29',
+        asOf,
+      );
+
+      expect(result).toEqual({ spx830: null, es830: null });
+      expect(mockSql).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['8:31:00, the minute the bar closes', MINUTE_MS],
+    ['8:31:59', MINUTE_MS + 59_000],
+    ['later in the session', 90 * MINUTE_MS],
+  ])('sees both bars with an asOf of %s', async (_label, offsetMs) => {
+    queue([{ close: 6890.5 }], [{ close: 6924.75 }]);
+    const asOf = new Date(Date.parse(OPEN_EDT) + offsetMs);
+
+    const result = await readFirstMinute(mockSql as never, '2026-10-29', asOf);
+
+    expect(result).toEqual({ spx830: 6890.5, es830: 6924.75 });
+    expect(mockSql).toHaveBeenCalledTimes(2);
+  });
+
+  it('applies the closed-bar rule to the open of an EST date', async () => {
+    const open = Date.parse(OPEN_EST);
+
+    expect(
+      await readFirstMinute(
+        mockSql as never,
+        '2026-11-05',
+        new Date(open + 59_000),
+      ),
+    ).toEqual({ spx830: null, es830: null });
+    expect(mockSql).not.toHaveBeenCalled();
+
+    queue([{ close: 6890.5 }], [{ close: 6924.75 }]);
+    expect(
+      await readFirstMinute(
+        mockSql as never,
+        '2026-11-05',
+        new Date(open + MINUTE_MS),
+      ),
+    ).toEqual({ spx830: 6890.5, es830: 6924.75 });
+  });
+
+  it('rejects when the SPX query rejects', async () => {
+    const err = new Error('index_candles_1m unreachable');
+    mockSql.mockRejectedValueOnce(err).mockResolvedValueOnce([]);
+
+    await expect(readFirstMinute(mockSql as never, '2026-10-29')).rejects.toBe(
+      err,
+    );
+  });
+
+  it('rejects when the ES query rejects', async () => {
+    const err = new Error('futures_bars unreachable');
+    mockSql.mockResolvedValueOnce([]).mockRejectedValueOnce(err);
+
+    await expect(readFirstMinute(mockSql as never, '2026-10-29')).rejects.toBe(
       err,
     );
   });
