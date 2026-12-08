@@ -25,8 +25,19 @@ phase 2 not started.
 - Not checked: `/metrics`, which needs the `INTERNAL_METRICS_TOKEN` header. The
   pipeline-minute log line shows the same counters (conn6 17 frames/min, `dropped` 0,
   `filtered` 0).
-- Still to do: the acceptance checks after the first session's 08:00 CT write, and the
-  owner's screenshot parity check.
+- First session's acceptance, checked at 10:25 CT:
+  - 146 headers from 08:00 to 10:25 CT, one per minute with no gap;
+  - all `complete`, finalized `closed`, with 2 expiry rows each and `stored_rows`
+    386–473;
+  - `repeated` and `invalid` 0, and no Periscope alert in Sentry;
+  - delivery lag averaged 74.6 s (max 80.6 s);
+  - the 08:30 board landed at 08:31:12 CT. It holds 12-08 (154 strikes, 6790–7555) and
+    12-09 (246 strikes, 5950–7925).
+- Open question 7 answered (owner, 2026-12-08 10:25 CT): Sentry rule 6476937 ("uw-stream:
+  Periscope feed alerts (every event)") emails the owner on every event whose `alert` tag
+  starts with `periscope_`, at most once per 30 minutes. It covers the shared-shard event
+  too.
+- Still to do: the owner's screenshot parity check.
 
 **Builds on:** `docs/superpowers/specs/uw-periscope-ws-capture-2026-10-29.md` (status
 Plan, never built). That spec's capture phases (P1 migration, P2a plumbing, P2b handler,
@@ -738,7 +749,7 @@ before `WS_CHANNELS` (or uw-stream crash-loops).
    to a new bucket, which keeps a uw-stream leak from reaching the Full Tape and GEXBot
    objects.
 6. **Owner:** when phase 2 follows. Default: Tuesday 2026-12-08 after 15:00 CT.
-7. **Owner:** may Claude create the `every_event` Sentry rule for the two Periscope
+7. **Answered 2026-12-08: yes, rule 6476937 (As built).** Was: may Claude create the `every_event` Sentry rule for the two Periscope
    alerts (tags `alert=periscope_stale`, `alert=periscope_incomplete`, email to the
    owner, throttled to once per 30 minutes)? Without it a repeat alert reaches no one.
    The boot-time `alert=periscope_shared_shard` event could join the same rule; left
