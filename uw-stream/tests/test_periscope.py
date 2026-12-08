@@ -376,6 +376,16 @@ async def test_replay_of_incomplete_newest_snapshot_merges_and_writes_again(hand
     assert second["first_frame_at"] == first["first_frame_at"]
 
 
+async def test_a_newer_snapshot_releases_the_rows_kept_for_the_older_one(handler, upsert):
+    payloads = _delivery(TS, _TUESDAY_BOARD, 17)
+    await _feed(handler, payloads[:4] + payloads[5:])  # closes incomplete: rows kept for a replay
+    assert handler._tickers["SPX"].recent[TS].kept is not None
+
+    await _feed(handler, _delivery(TS1, _TUESDAY_BOARD, 17)[:1])
+
+    assert handler._tickers["SPX"].recent[TS].kept is None  # no replay of TS can come back
+
+
 async def test_reaper_cut_replay_then_tail_completes_by_merge(handler, clock, upsert):
     payloads = _delivery(TS, _TUESDAY_BOARD, 17)
     await _feed(handler, payloads[:10])
