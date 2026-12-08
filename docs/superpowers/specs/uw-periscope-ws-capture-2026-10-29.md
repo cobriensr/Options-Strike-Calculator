@@ -6,6 +6,11 @@ date: 2026-10-29
 # UW Periscope websocket capture (S1)
 
 **Date:** 2026-10-29
+**Superseded in part (2026-12-07):** the capture phases P1, P2a, P2b and P3 are replaced
+by `docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md` (Neon writes only
+08:00–15:15 CT on weekdays, front two expiries in Neon, the full board in R2, no
+identical-snapshot dedupe). P4–P6 stand, with the adjustments listed in that doc's
+"Read side".
 **Status:** Plan. Nothing built yet. This is phase S1 of
 `docs/superpowers/specs/gexbot-refresh-2026-10-28.md` ("D1 revised").
 **Supersedes:** the Periscope parts of
