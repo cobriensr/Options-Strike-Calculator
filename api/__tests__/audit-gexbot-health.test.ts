@@ -47,7 +47,9 @@ vi.mock('../_lib/cron-instrumentation.js', () => ({
 }));
 
 import handler from '../cron/audit-gexbot-health.js';
-import { Sentry } from '../_lib/sentry.js';
+import { reportCronRun } from '../_lib/axiom.js';
+import logger from '../_lib/logger.js';
+import { Sentry, metrics } from '../_lib/sentry.js';
 
 /** One aggregate row matching the handler's SELECT shape. */
 function healthRow(
@@ -162,6 +164,83 @@ describe('audit-gexbot-health cron', () => {
     ).toMatchObject({ fingerprint: ['gexbot-health', 'zero-gamma-null-spx'] });
   });
 
+  // The gate compares the raw rate; the text prints it to one decimal. A raw
+  // 50.04% prints as "50.0%", which is not "> 50%", so the text says "≥".
+  // Both thresholds are whole percents, so any raw value above the line
+  // prints at or above it and the text is true for every alert that fires.
+  it.each([
+    {
+      label: 'overall',
+      row: { rows_all: 10000, zg_null_all: 5004, rows_spx: 440 },
+      kind: 'zero-gamma-null-overall',
+      text: 'gexbot-health: zero_gamma NULL 50.0% overall ≥ 50% (classic-basic merge regressed?)',
+    },
+    {
+      label: 'SPX',
+      row: {
+        rows_all: 20000,
+        zg_null_all: 0,
+        rows_spx: 10000,
+        zg_null_spx: 5004,
+      },
+      kind: 'zero-gamma-null-spx',
+      text: 'gexbot-health: zero_gamma NULL 50.0% for SPX ≥ 50%',
+    },
+  ])(
+    'fires on a raw $label rate just above the line, and its text reads "50.0% ≥ 50%"',
+    async ({ row, kind, text }) => {
+      mockSql.mockResolvedValueOnce([healthRow(row)]);
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          headers: { authorization: 'Bearer test-secret' },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(200);
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        text,
+        expect.objectContaining({ fingerprint: ['gexbot-health', kind] }),
+      );
+    },
+  );
+
+  it.each([
+    {
+      label: 'overall',
+      row: { rows_all: 10000, zg_null_all: 5000, rows_spx: 440 },
+    },
+    {
+      label: 'SPX',
+      row: {
+        rows_all: 20000,
+        zg_null_all: 0,
+        rows_spx: 10000,
+        zg_null_spx: 5000,
+      },
+    },
+  ])(
+    'does not fire on a raw $label rate exactly at the 50% line',
+    async ({ row }) => {
+      mockSql.mockResolvedValueOnce([healthRow(row)]);
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          headers: { authorization: 'Bearer test-secret' },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({ success: true });
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    },
+  );
+
   it('alerts on a capture outage (zero snapshots in the window)', async () => {
     mockSql.mockResolvedValueOnce([healthRow({ rows_all: 0, rows_spx: 0 })]);
     const req = mockRequest({
@@ -218,5 +297,72 @@ describe('audit-gexbot-health cron', () => {
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({ success: true, zgNullSpxPct: 0 });
     expect(Sentry.captureMessage).not.toHaveBeenCalled();
+  });
+
+  describe('when the health query fails (R4)', () => {
+    const failure = new Error('neon down');
+
+    /** The `done` the handler's `metrics.request` call handed back. */
+    function doneOfRun() {
+      return vi.mocked(metrics.request).mock.results[0]?.value as ReturnType<
+        typeof vi.fn
+      >;
+    }
+
+    it('answers 500 and reports the error, never success', async () => {
+      mockSql.mockRejectedValueOnce(failure);
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          headers: { authorization: 'Bearer test-secret' },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(500);
+      expect(res._json).toEqual({ error: 'Internal server error' });
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(failure);
+      expect(logger.error).toHaveBeenCalledWith(
+        { err: failure, durationMs: expect.any(Number) },
+        'audit-gexbot-health error',
+      );
+      expect(reportCronRun).toHaveBeenCalledTimes(1);
+      expect(reportCronRun).toHaveBeenCalledWith('audit-gexbot-health', {
+        status: 'error',
+        error: 'Error: neon down',
+        durationMs: expect.any(Number),
+      });
+      expect(doneOfRun()).toHaveBeenCalledWith({
+        status: 500,
+        error: 'unhandled',
+      });
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('still answers 500 when the Axiom report itself rejects', async () => {
+      mockSql.mockRejectedValueOnce(failure);
+      vi.mocked(reportCronRun).mockRejectedValueOnce(new Error('axiom down'));
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          headers: { authorization: 'Bearer test-secret' },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(500);
+      expect(res._json).toEqual({ error: 'Internal server error' });
+      expect(reportCronRun).toHaveBeenCalledTimes(1);
+      // The swallowed report failure is not captured as the run's error.
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(failure);
+      expect(doneOfRun()).toHaveBeenCalledWith({
+        status: 500,
+        error: 'unhandled',
+      });
+    });
   });
 });

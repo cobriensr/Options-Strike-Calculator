@@ -109,13 +109,13 @@ export default withCronCheckin('audit-gexbot-health', async (req, res) => {
         if (zgNullAllPct > ZG_NULL_ALERT_PCT) {
           alerts.push({
             kind: 'zero-gamma-null-overall',
-            text: `zero_gamma NULL ${zgNullAllPct.toFixed(1)}% overall > ${ZG_NULL_ALERT_PCT}% (classic-basic merge regressed?)`,
+            text: `zero_gamma NULL ${zgNullAllPct.toFixed(1)}% overall ≥ ${ZG_NULL_ALERT_PCT}% (classic-basic merge regressed?)`,
           });
         }
         if (rowsSpx > 0 && zgNullSpxPct > ZG_NULL_ALERT_PCT) {
           alerts.push({
             kind: 'zero-gamma-null-spx',
-            text: `zero_gamma NULL ${zgNullSpxPct.toFixed(1)}% for SPX > ${ZG_NULL_ALERT_PCT}%`,
+            text: `zero_gamma NULL ${zgNullSpxPct.toFixed(1)}% for SPX ≥ ${ZG_NULL_ALERT_PCT}%`,
           });
         }
       }

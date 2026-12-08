@@ -111,7 +111,7 @@ function applyAlerts(
 
   if (null_rate_pct > NULL_RATE_ALERT_PCT) {
     alerts.push(
-      `null_rate_pct ${null_rate_pct.toFixed(1)}% > ${NULL_RATE_ALERT_PCT}%`,
+      `null_rate_pct ${null_rate_pct.toFixed(1)}% ≥ ${NULL_RATE_ALERT_PCT}%`,
     );
   }
   if (agg.bundle_versions_seen > BUNDLE_VERSION_MAX_PER_DAY) {

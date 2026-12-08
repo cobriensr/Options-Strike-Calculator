@@ -168,6 +168,96 @@ describe('audit-takeit-health cron', () => {
     );
   });
 
+  // The gate compares the raw rate; the text prints it to one decimal. A raw
+  // 5.04% prints as "5.0%", which is not "> 5%", so the text says "≥". The
+  // threshold is a whole percent, so any raw value above it prints at or above
+  // it and the text is true for every alert that fires.
+  describe('null_rate_pct at the 5% line', () => {
+    const feedAgg = (nullCount: string) => ({
+      rows_scored: '10000',
+      null_count: nullCount,
+      prob_p10: '0.45',
+      prob_p50: '0.71',
+      prob_p90: '0.85',
+      prob_p99: '0.93',
+      bundle_versions_seen: '1',
+    });
+
+    async function runWithLotteryNullCount(nullCount: string) {
+      mockSql
+        .mockResolvedValueOnce([feedAgg(nullCount)]) // lottery
+        .mockResolvedValueOnce([feedAgg('0')]); // silent_boom: healthy
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          headers: { authorization: 'Bearer test-secret' },
+        }),
+        res,
+      );
+      expect(res._status).toBe(200);
+    }
+
+    it('fires on a raw 5.04% rate, and its text reads "5.0% ≥ 5%"', async () => {
+      await runWithLotteryNullCount('504');
+
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit-health: lottery alerts: null_rate_pct 5.0% ≥ 5%',
+        expect.objectContaining({
+          level: 'warning',
+          tags: { 'takeit.feed': 'lottery', 'cron.anomaly': 'takeit-health' },
+        }),
+      );
+    });
+
+    it('does not fire on a raw rate exactly at 5%', async () => {
+      await runWithLotteryNullCount('500');
+
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+  });
+
+  it('alerts when the lottery feed saw more than one model bundle in a day', async () => {
+    const aggRow = (bundleVersions: string) => ({
+      rows_scored: '1000',
+      null_count: '30',
+      prob_p10: '0.45',
+      prob_p50: '0.71',
+      prob_p90: '0.85',
+      prob_p99: '0.93',
+      bundle_versions_seen: bundleVersions,
+    });
+    mockSql
+      .mockResolvedValueOnce([aggRow('2')]) // lottery: two bundles
+      .mockResolvedValueOnce([aggRow('1')]); // silent_boom: normal
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'takeit-health: lottery alerts: bundle_versions_seen=2 > 1',
+      expect.objectContaining({
+        level: 'warning',
+        tags: { 'takeit.feed': 'lottery', 'cron.anomaly': 'takeit-health' },
+      }),
+    );
+    const body = res._json as {
+      lottery: { alerts: string[] };
+      silent_boom: { alerts: string[] };
+    };
+    expect(body.lottery.alerts).toEqual(['bundle_versions_seen=2 > 1']);
+    expect(body.silent_boom.alerts).toEqual([]);
+  });
+
   it('returns 500 and captures exception when DB query throws', async () => {
     mockSql.mockRejectedValueOnce(new Error('neon transient'));
 
