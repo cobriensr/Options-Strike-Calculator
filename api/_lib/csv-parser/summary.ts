@@ -15,6 +15,41 @@ import type { PositionLeg } from '../db.js';
 import { MAX_RECOGNIZED_SPREAD_WIDTH } from './internals.js';
 import type { ParsedCSV, ParsedTrade } from './parse.js';
 
+// ── Dollar formatting ───────────────────────────────────────
+
+interface UsdOptions {
+  /** Places after the point. Omitted: up to 3, with no trailing zeros. */
+  decimals?: number;
+  /** Thousands separators. On unless set to false. */
+  grouped?: boolean;
+}
+
+/** A price or credit: "$1.50", no separators. */
+const PRICE: UsdOptions = { decimals: 2, grouped: false };
+/** A whole-dollar risk figure: "$24000", no separators. */
+const WHOLE_DOLLARS: UsdOptions = { decimals: 0, grouped: false };
+
+/**
+ * A dollar figure for the summary text, with the sign before the "$"
+ * ("-$1,050", not "$-1,050"). It rounds first and signs the rounded figure,
+ * so one that prints as zero ("$0", "$0.00") carries no sign: (-0.4).toFixed(0)
+ * is "-0" and (-0).toLocaleString() is "-0".
+ *
+ * Exported for its table test.
+ */
+export function usd(
+  value: number,
+  { decimals, grouped = true }: UsdOptions = {},
+): string {
+  const rounded = Number(Math.abs(value).toFixed(decimals ?? 3));
+  const body = rounded.toLocaleString('en-US', {
+    minimumFractionDigits: decimals ?? 0,
+    maximumFractionDigits: decimals ?? 3,
+    useGrouping: grouped,
+  });
+  return value < 0 && rounded !== 0 ? `-$${body}` : `$${body}`;
+}
+
 // ── Summary builder ─────────────────────────────────────────
 
 /**
@@ -68,7 +103,7 @@ export function buildFullSummary(parsed: ParsedCSV, spxPrice?: number): string {
       0,
     );
     lines.push(
-      `=== Closed Today: ${parsed.closedSpreads.length} spread${parsed.closedSpreads.length !== 1 ? 's' : ''} | Realized P&L: $${totalRealized.toLocaleString()} ===`,
+      `=== Closed Today: ${parsed.closedSpreads.length} spread${parsed.closedSpreads.length !== 1 ? 's' : ''} | Realized P&L: ${usd(totalRealized)} ===`,
     );
 
     const closedCCS = parsed.closedSpreads.filter(
@@ -82,7 +117,7 @@ export function buildFullSummary(parsed: ParsedCSV, spxPrice?: number): string {
       lines.push(`  CCS closed (${closedCCS.length}):`);
       for (const s of closedCCS) {
         lines.push(
-          `    ${s.shortStrike}/${s.longStrike}C | ${s.contracts} contracts | Credit: $${s.openCredit.toFixed(2)} → Closed: $${s.closeDebit.toFixed(2)} | P&L: $${s.realizedPnl.toLocaleString()}`,
+          `    ${s.shortStrike}/${s.longStrike}C | ${s.contracts} contracts | Credit: ${usd(s.openCredit, PRICE)} → Closed: ${usd(s.closeDebit, PRICE)} | P&L: ${usd(s.realizedPnl)}`,
         );
       }
     }
@@ -90,7 +125,7 @@ export function buildFullSummary(parsed: ParsedCSV, spxPrice?: number): string {
       lines.push(`  PCS closed (${closedPCS.length}):`);
       for (const s of closedPCS) {
         lines.push(
-          `    ${s.shortStrike}/${s.longStrike}P | ${s.contracts} contracts | Credit: $${s.openCredit.toFixed(2)} → Closed: $${s.closeDebit.toFixed(2)} | P&L: $${s.realizedPnl.toLocaleString()}`,
+          `    ${s.shortStrike}/${s.longStrike}P | ${s.contracts} contracts | Credit: ${usd(s.openCredit, PRICE)} → Closed: ${usd(s.closeDebit, PRICE)} | P&L: ${usd(s.realizedPnl)}`,
         );
       }
     }
@@ -109,13 +144,13 @@ export function buildFullSummary(parsed: ParsedCSV, spxPrice?: number): string {
       if (callRisk > 0 && putRisk > 0) {
         // Iron condor: only ONE side can be max loss at a time
         lines.push(
-          `  Call side max risk: $${callRisk.toLocaleString()} | Put side max risk: $${putRisk.toLocaleString()}`,
-          `  Worst-case max risk: $${Math.max(callRisk, putRisk).toLocaleString()} (only one side of an IC can be max loss — calls and puts cannot both be ITM simultaneously)`,
+          `  Call side max risk: ${usd(callRisk)} | Put side max risk: ${usd(putRisk)}`,
+          `  Worst-case max risk: ${usd(Math.max(callRisk, putRisk))} (only one side of an IC can be max loss — calls and puts cannot both be ITM simultaneously)`,
         );
       } else {
         const totalRisk = callRisk + putRisk;
         const side = callRisk > 0 ? 'Call' : 'Put';
-        lines.push(`  ${side} side max risk: $${totalRisk.toLocaleString()}`);
+        lines.push(`  ${side} side max risk: ${usd(totalRisk)}`);
       }
       lines.push('');
     }
@@ -123,10 +158,7 @@ export function buildFullSummary(parsed: ParsedCSV, spxPrice?: number): string {
 
   // ── Day P&L context (no account balances) ───────────────
   if (parsed.dayPnl != null) {
-    lines.push(
-      `=== Today's P&L ===`,
-      `  Day P&L (SPX): $${parsed.dayPnl.toLocaleString()}`,
-    );
+    lines.push(`=== Today's P&L ===`, `  Day P&L (SPX): ${usd(parsed.dayPnl)}`);
   }
 
   return lines.join('\n');
@@ -209,11 +241,11 @@ function buildOpenSpreadsFromTrades(
 
         bflyLines.push(
           `  ${label} ${lowerStrike}/${middleStrike}/${upperStrike} ${typeChar} x${contracts} — ` +
-            `debit $${debit.toLocaleString('en-US', { maximumFractionDigits: 0 })}, ` +
+            `debit ${usd(debit, { decimals: 0 })}, ` +
             `max profit at ${middleStrike}, ` +
             `wings ${lowerWidth}/${upperWidth}` +
             (maxProfit > 0
-              ? `, max profit $${maxProfit.toLocaleString('en-US', { maximumFractionDigits: 0 })}`
+              ? `, max profit ${usd(maxProfit, { decimals: 0 })}`
               : ''),
         );
       }
@@ -273,12 +305,16 @@ function buildOpenSpreadsFromTrades(
           ? spxPrice - p.shortStrike
           : p.shortStrike - spxPrice
         : null;
+    // A cushion that prints as 0 has no sign: (-0.4).toFixed(0) is "-0", while
+    // Number("-0").toFixed(0) is "0".
     const cushionStr =
-      cushion != null ? `, ${cushion.toFixed(0)} pts cushion` : '';
+      cushion != null
+        ? `, ${Number(cushion.toFixed(0)).toFixed(0)} pts cushion`
+        : '';
     return (
       `  ${typeLabel} ${p.shortStrike}/${p.longStrike} x${p.qty} — ` +
-      `credit $${(p.credit * 100 * p.qty).toFixed(0)}, ` +
-      `max loss $${maxLoss.toFixed(0)}, ` +
+      `credit ${usd(p.credit * 100 * p.qty, WHOLE_DOLLARS)}, ` +
+      `max loss ${usd(maxLoss, WHOLE_DOLLARS)}, ` +
       `${p.width} wide${cushionStr}`
     );
   });
@@ -399,14 +435,16 @@ function pairForDisplay(
               ? Math.round(short.strike - spxPrice)
               : Math.round(spxPrice - short.strike)
             : null;
-        const cushionLabel =
-          short.putCall === 'CALL' ? 'above SPX' : 'below SPX';
+        // A cushion that prints as 0 is on neither side of SPX, so it takes no
+        // side word.
+        const cushionSide =
+          cushion === 0
+            ? ''
+            : ` ${short.putCall === 'CALL' ? 'above SPX' : 'below SPX'}`;
 
         lines.push(
-          `  Short ${short.strike}${short.putCall[0]} / Long ${long.strike}${long.putCall[0]} | ${Math.abs(short.quantity)} contracts | Credit: $${credit.toFixed(2)} | Width: ${width} pts` +
-            (cushion != null
-              ? ` | Cushion: ${cushion} pts ${cushionLabel}`
-              : ''),
+          `  Short ${short.strike}${short.putCall[0]} / Long ${long.strike}${long.putCall[0]} | ${Math.abs(short.quantity)} contracts | Credit: ${usd(credit, PRICE)} | Width: ${width} pts` +
+            (cushion != null ? ` | Cushion: ${cushion} pts${cushionSide}` : ''),
         );
       } else {
         lines.push(

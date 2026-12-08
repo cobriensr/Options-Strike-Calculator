@@ -629,7 +629,7 @@ describe('buildFullSummary — P&L null rendering', () => {
   it('renders negative Day P&L correctly', () => {
     const parsed = { ...baseParsed, dayPnl: -150, ytdPnl: null };
     const summary = buildFullSummary(parsed);
-    expect(summary).toContain('Day P&L (SPX): $-150');
+    expect(summary).toContain('Day P&L (SPX): -$150');
   });
 
   it('renders NO OPEN POSITIONS when openLegs is empty', () => {
