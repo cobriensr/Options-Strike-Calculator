@@ -133,6 +133,32 @@ describe('GET /api/movers', () => {
     expect(json.down).toEqual([]);
   });
 
+  it('treats a Schwab body with no screeners key as no movers', async () => {
+    // The body is not validated, so an answer without the key (plausible off
+    // hours) must come out as empty lists, not a 500.
+    vi.mocked(guardOwnerOrGuestEndpoint).mockResolvedValue(false);
+    vi.mocked(isMarketOpen).mockReturnValue(false);
+    vi.mocked(schwabFetch)
+      .mockResolvedValueOnce({ ok: true, data: {} as never })
+      .mockResolvedValueOnce({ ok: true, data: {} as never });
+
+    const res = mockResponse();
+    await handler(mockRequest(), res);
+
+    expect(res._status).toBe(200);
+    const json = res._json as Record<string, unknown>;
+    expect(json.up).toEqual([]);
+    expect(json.down).toEqual([]);
+    expect(json.analysis).toEqual({
+      concentrated: false,
+      megaCapCount: 0,
+      megaCapSymbols: [],
+      bias: 'mixed',
+      topUp: null,
+      topDown: null,
+    });
+  });
+
   it('detects bullish bias when top up change is much larger', async () => {
     vi.mocked(guardOwnerOrGuestEndpoint).mockResolvedValue(false);
     vi.mocked(isMarketOpen).mockReturnValue(true);

@@ -42,7 +42,7 @@ import {
 import { readOpeningFlowSnapshot } from './_lib/opening-flow-store.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  const guarded = await guardOwnerOrGuestEndpoint(req, res, () => undefined);
+  const guarded = await guardOwnerOrGuestEndpoint(req, res);
   if (guarded) return;
 
   try {

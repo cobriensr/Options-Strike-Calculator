@@ -169,6 +169,72 @@ describe('GET /api/nope-intraday', () => {
     expect(body.points[0]!.timestamp).toBe('2026-04-14T13:30:00.000Z');
   });
 
+  describe('values the driver should not return', () => {
+    // Neither column is nullable and the date cast always parses, but the rows
+    // are an unvalidated DB payload: a null or an odd string must not become a
+    // null point or a bad date in the response.
+    it('passes a timestamp string it cannot parse through as it came', async () => {
+      mockSql.mockResolvedValueOnce([{ d: '2026-04-14' }]);
+      mockSql.mockResolvedValueOnce([
+        { timestamp: 'not-a-date', nope: '0.1', nope_fill: '0.2' },
+      ]);
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET' }), res);
+
+      expect(res._status).toBe(200);
+      expect((res._json as { points: unknown[] }).points).toEqual([
+        { timestamp: 'not-a-date', nope: 0.1, nope_fill: 0.2 },
+      ]);
+    });
+
+    it('drops a point with a null timestamp and keeps the rest', async () => {
+      mockSql.mockResolvedValueOnce([{ d: '2026-04-14' }]);
+      mockSql.mockResolvedValueOnce([
+        { timestamp: null, nope: '0.1', nope_fill: '0.2' },
+        { timestamp: '2026-04-14T13:31:00Z', nope: '0.3', nope_fill: '0.4' },
+      ]);
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET' }), res);
+
+      expect(res._status).toBe(200);
+      expect((res._json as { points: unknown[] }).points).toEqual([
+        { timestamp: '2026-04-14T13:31:00.000Z', nope: 0.3, nope_fill: 0.4 },
+      ]);
+    });
+
+    it.each([
+      ['null', null],
+      ['a string that is not a date', 'garbage'],
+    ])('drops an available date that is %s', async (_label, bad) => {
+      mockSql.mockResolvedValueOnce([{ d: bad }, { d: '2026-04-14' }]);
+      mockSql.mockResolvedValueOnce([]);
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET' }), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        date: '2026-04-14',
+        availableDates: ['2026-04-14'],
+      });
+    });
+
+    it('answers the empty payload when no available date is usable', async () => {
+      mockSql.mockResolvedValueOnce([{ d: 'garbage' }]);
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET' }), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({
+        ticker: 'SPY',
+        date: null,
+        availableDates: [],
+        points: [],
+      });
+      // No points query for a date that was never resolved.
+      expect(mockSql).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('returns 500 on DB error', async () => {
     mockSql.mockRejectedValueOnce(new Error('DB down'));
     const req = mockRequest({ method: 'GET' });

@@ -383,6 +383,21 @@ describe('opening-flow-signal endpoint', () => {
     vi.useRealTimers();
   });
 
+  it('does nothing past the guard when it has already answered', async () => {
+    mockGuard.mockResolvedValueOnce(true);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-04-14' } }),
+      res,
+    );
+
+    expect(mockSql).not.toHaveBeenCalled();
+    // The mocked guard wrote nothing, so the handler wrote nothing either.
+    expect(res._json).toBeNull();
+    expect(res._status).toBe(200);
+  });
+
   it('returns before_open status outside the window', async () => {
     // Force the system clock to 06:00 ET (well before 09:30 ET open).
     vi.useFakeTimers();
