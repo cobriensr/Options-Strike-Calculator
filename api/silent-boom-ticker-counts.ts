@@ -75,7 +75,7 @@ export default async function handler(
   req: VercelRequest,
   res: VercelResponse,
 ): Promise<void> {
-  const guarded = await guardOwnerOrGuestEndpoint(req, res, () => undefined);
+  const guarded = await guardOwnerOrGuestEndpoint(req, res);
   if (guarded) return;
 
   const parsed = silentBoomTickerCountsQuerySchema.safeParse(req.query);

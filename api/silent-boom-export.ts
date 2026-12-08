@@ -54,7 +54,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(405).json({ error: 'GET only' });
   }
 
-  if (await guardOwnerEndpoint(req, res, () => undefined)) return;
+  if (await guardOwnerEndpoint(req, res)) return;
 
   try {
     const parsed = silentBoomExportQuerySchema.safeParse(req.query);

@@ -112,7 +112,7 @@ export default async function handler(
   // Owner-or-guest gate (matches silent-boom-feed pattern). Returns
   // `true` when the guard rejected the request and already sent a 401;
   // we MUST bail without writing a second response.
-  const guarded = await guardOwnerOrGuestEndpoint(req, res, () => undefined);
+  const guarded = await guardOwnerOrGuestEndpoint(req, res);
   if (guarded) return;
 
   try {

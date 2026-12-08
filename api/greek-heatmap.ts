@@ -41,7 +41,7 @@ import { sendDbErrorResponse } from './_lib/transient-db-response.js';
 import { greekHeatmapQuerySchema } from './_lib/validation.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  const guarded = await guardOwnerOrGuestEndpoint(req, res, () => undefined);
+  const guarded = await guardOwnerOrGuestEndpoint(req, res);
   if (guarded) return;
 
   try {
