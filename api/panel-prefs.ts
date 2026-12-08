@@ -21,7 +21,7 @@
  */
 import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { Sentry, metrics } from './_lib/sentry.js';
+import { metrics } from './_lib/sentry.js';
 import {
   isOwner,
   parseCookies,
@@ -31,7 +31,6 @@ import {
 import { GUEST_COOKIE, guardOwnerOrGuestEndpoint } from './_lib/guest-auth.js';
 import { getDb, withDbRetry } from './_lib/db.js';
 import { sendDbErrorResponse } from './_lib/transient-db-response.js';
-import logger from './_lib/logger.js';
 import { panelPrefsBodySchema } from './_lib/validation.js';
 
 function resolveIdentity(req: VercelRequest): string {
@@ -136,9 +135,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       groupOrder: mergedGroupOrder,
     });
   } catch (err) {
-    Sentry.captureException(err);
-    logger.error({ err }, 'panel-prefs PUT failed');
-    done({ status: 500 });
-    return res.status(500).json({ error: 'Internal error' });
+    sendDbErrorResponse(res, err, {
+      label: 'panel_prefs',
+      serverErrorBody: { error: 'Internal error' },
+      done,
+    });
+    return;
   }
 }
