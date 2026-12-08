@@ -306,7 +306,7 @@ export default defineConfig({
         functions: 90,
         lines: 90,
         'api/cron/**': { branches: 85, lines: 95 },
-        'api/_lib/**': { branches: 89, lines: 97 },
+        'api/_lib/**': { branches: 95, lines: 98 },
         'api/!({_lib,cron,__tests__}/**)': { branches: 87, lines: 94 },
         'src/components/**': { branches: 87, lines: 94 },
         'src/hooks/**': { branches: 85, lines: 96 },
