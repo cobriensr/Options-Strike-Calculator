@@ -46,10 +46,39 @@ vi.mock('../_lib/axiom.js', () => ({
   reportCronRun: vi.fn(),
 }));
 
+// The real calendar's longest closed run is four days, so the ten-step bound
+// in getNextTradingDay is only reachable with a calendar that never opens. The
+// wrapper delegates to the real function; one test overrides it.
+vi.mock('../../src/data/marketHours.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/data/marketHours.js')>();
+  return { ...actual, isTradingDay: vi.fn(actual.isTradingDay) };
+});
+
+// SPX's tasks come from getExpiriesToFetch (today and the next trading day),
+// so only the data-quality loop asks getPrimaryExpiry about it, and the two
+// answers always agree. The wrapper delegates to the real function; one test
+// makes them disagree.
+vi.mock('../_lib/zero-gamma-tickers.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../_lib/zero-gamma-tickers.js')>();
+  return { ...actual, getPrimaryExpiry: vi.fn(actual.getPrimaryExpiry) };
+});
+
 import handler from '../cron/fetch-strike-exposure.js';
 import logger from '../_lib/logger.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 import { reportCronRun } from '../_lib/axiom.js';
+import { isTradingDay } from '../../src/data/marketHours.js';
+import { getPrimaryExpiry } from '../_lib/zero-gamma-tickers.js';
+
+// The real calendar and the real expiry rule, for what a test leaves alone.
+const { isTradingDay: realIsTradingDay } = await vi.importActual<
+  typeof import('../../src/data/marketHours.js')
+>('../../src/data/marketHours.js');
+const { getPrimaryExpiry: realGetPrimaryExpiry } = await vi.importActual<
+  typeof import('../_lib/zero-gamma-tickers.js')
+>('../_lib/zero-gamma-tickers.js');
 
 // Fixed market-hours time: Tuesday 10:00 AM ET (2026-03-24).
 const MARKET_TIME = new Date('2026-03-24T14:00:00.000Z');
@@ -858,6 +887,110 @@ describe('fetch-strike-exposure handler', () => {
     expect(res._json).toMatchObject({ success: true, failedTasks: 0 });
     const json = res._json as Json;
     expect(json.perTicker.SPY!.totalStored).toBe(499);
+  });
+
+  it('answers 500 and keeps the QC failure out of the success path when the data-quality SELECT rejects after a good write', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    // SPY stores 499 rows, so its stored >= 10 data-quality SELECT runs; it is
+    // the first mockSql call of the run (the INSERTs go through the
+    // transaction mock).
+    const nearlyFull = Array.from({ length: 499 }, (_, i) =>
+      makeStrikeRow({ strike: (5781 + (i * 38) / 499).toFixed(2) }),
+    );
+    stubUw({
+      strikes: (ticker) => (ticker === 'SPY' ? nearlyFull : [makeStrikeRow()]),
+    });
+    const qcError = new Error('QC select failed');
+    mockSql.mockRejectedValueOnce(qcError);
+
+    const res = mockResponse();
+    await handler(cronRequest(), res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal error' });
+    expect(Sentry.setTag).toHaveBeenCalledWith(
+      'cron.job',
+      'fetch-strike-exposure',
+    );
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(qcError);
+    expect(logger.error).toHaveBeenCalledWith(
+      { err: qcError },
+      'fetch-strike-exposure error',
+    );
+    // The write had already landed; the run is not reported as a clean one.
+    expect(reportCronRun).not.toHaveBeenCalled();
+  });
+
+  it('answers 500 and captures the throw, with no fetch, when no trading day follows today within ten days', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    // Keep the real answer for today so the guard is unaffected; every later
+    // date is closed.
+    vi.mocked(isTradingDay).mockImplementation(
+      (d) => d <= '2026-03-24' && realIsTradingDay(d),
+    );
+    const fetchMock = stubUw();
+
+    const res = mockResponse();
+    await handler(cronRequest(), res);
+
+    // The task list is built inside the handler's try, so the throw takes the
+    // 500 path: one capture and one log naming it, and nothing fetched or
+    // stored.
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal error' });
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message:
+          'getNextTradingDay: no trading day within 10 days of 2026-03-24',
+      }),
+    );
+    expect(logger.error).toHaveBeenCalledWith(
+      {
+        err: expect.objectContaining({
+          message:
+            'getNextTradingDay: no trading day within 10 days of 2026-03-24',
+        }),
+      },
+      'fetch-strike-exposure error',
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mockTransaction).not.toHaveBeenCalled();
+  });
+
+  it('runs the data-quality SELECT only for a ticker whose primary expiry was fetched', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    // SPX stores 11 rows per expiry, so it would be checked if its primary
+    // were one of the expiries it fetched. Send the QC loop's question about
+    // SPX to a date nobody fetched, as if the expiry rule and the ladder
+    // disagreed; SPY and QQQ keep the real rule.
+    vi.mocked(getPrimaryExpiry).mockImplementation((ticker, today) =>
+      ticker === 'SPX' ? '2026-04-30' : realGetPrimaryExpiry(ticker, today),
+    );
+    const eleven = Array.from({ length: 11 }, (_, i) =>
+      makeStrikeRow({ strike: String(5781 + i * 3) }),
+    );
+    stubUw({ strikes: () => eleven });
+
+    const res = mockResponse();
+    await handler(cronRequest(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      success: true,
+      status: 'ok',
+      totalStored: 44,
+      failedTasks: 0,
+    });
+    // Two SELECTs, SPY's and QQQ's, each bound to [date, ticker, expiry]. The
+    // 11 SPX rows on 2026-03-24 are not checked: its `primary` has no stored
+    // count, and a missing count means nothing to check, not a count of 10.
+    expect(mockSql).toHaveBeenCalledTimes(2);
+    expect(mockSql.mock.calls.map(([, ...values]) => values)).toEqual([
+      ['2026-03-24', 'SPY', '2026-03-24'],
+      ['2026-03-24', 'QQQ', '2026-03-24'],
+    ]);
   });
 
   it('asks for the next trading day, not a market holiday, as the SPX 1DTE expiry', async () => {

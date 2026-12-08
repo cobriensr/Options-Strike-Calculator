@@ -412,15 +412,16 @@ export default withCronCheckin('fetch-strike-exposure', async (req, res) => {
 
   const startTime = Date.now();
 
-  // Build the (ticker, expiry) task list
-  const tasks: Array<{ ticker: Ticker; expiry: string }> = [];
-  for (const ticker of ZERO_GAMMA_TICKERS) {
-    for (const expiry of getExpiriesToFetch(ticker, today)) {
-      tasks.push({ ticker, expiry });
-    }
-  }
-
   try {
+    // Build the (ticker, expiry) task list. Inside the try: getNextTradingDay
+    // can throw, and that must reach the 500 path and Sentry.
+    const tasks: Array<{ ticker: Ticker; expiry: string }> = [];
+    for (const ticker of ZERO_GAMMA_TICKERS) {
+      for (const expiry of getExpiriesToFetch(ticker, today)) {
+        tasks.push({ ticker, expiry });
+      }
+    }
+
     const spots = await fetchSpots(apiKey, today);
 
     // Run all tasks in parallel; isolate failures so one ticker hiccup
