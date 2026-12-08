@@ -1,7 +1,11 @@
 // @vitest-environment node
 
 import { describe, it, expect } from 'vitest';
-import { computeZeroGammaLevel, type GexStrike } from '../_lib/zero-gamma.js';
+import {
+  computeZeroGammaLevel,
+  valueAt,
+  type GexStrike,
+} from '../_lib/zero-gamma.js';
 
 // Helpers to build synthetic chains. Each "strike" carries a signed dealer
 // gamma $ notional — positive = dealers long gamma, negative = dealers short.
@@ -11,6 +15,13 @@ function evenChain(
   gammaAt: (strike: number) => number,
 ): GexStrike[] {
   return strikes.map((strike) => ({ strike, gamma: gammaAt(strike) }));
+}
+
+/** Gamma falls with strike: positive below 5000, negative above. */
+function downhillChain(): GexStrike[] {
+  const strikes: number[] = [];
+  for (let k = 4900; k <= 5100; k += 5) strikes.push(k);
+  return evenChain(strikes, (strike) => 5000 - strike);
 }
 
 describe('computeZeroGammaLevel', () => {
@@ -160,5 +171,110 @@ describe('computeZeroGammaLevel', () => {
 
     expect(result.curve[0]!.spot).toBeCloseTo(7100 * 0.97, 4);
     expect(result.curve.at(-1)!.spot).toBeCloseTo(7100 * 1.03, 4);
+  });
+});
+
+describe('computeZeroGammaLevel degenerate inputs', () => {
+  it('finds no crossing when every strike sits at one price', () => {
+    // Median spacing is 0, so the kernel has no width: no strike reaches any
+    // candidate spot, whatever its gamma.
+    const result = computeZeroGammaLevel(
+      [
+        { strike: 5000, gamma: 100 },
+        { strike: 5000, gamma: -40 },
+      ],
+      5000,
+    );
+
+    expect(result.level).toBeNull();
+    expect(result.confidence).toBe(0);
+    expect(result.curve).toHaveLength(30);
+    for (const pt of result.curve) {
+      expect(pt.netGamma).toBe(0);
+    }
+  });
+
+  it.each([1, 0])(
+    'samples only the spot when gridPoints is %i',
+    (gridPoints) => {
+      // A lone sample cannot cross, so the level is null. Its net gamma is
+      // the kernel sum at spot: 100 * 1 + -50 * (1 - 5/10).
+      const result = computeZeroGammaLevel(
+        [
+          { strike: 5000, gamma: 100 },
+          { strike: 5005, gamma: -50 },
+        ],
+        5000,
+        { gridPoints },
+      );
+
+      expect(result).toEqual({
+        level: null,
+        confidence: 0,
+        curve: [{ spot: 5000, netGamma: 75 }],
+      });
+    },
+  );
+
+  it('scores a crossing of subnormal gammas 0, not NaN', () => {
+    // At +-Number.MIN_VALUE the grid step divides the peak down to 0, and
+    // 0 / 0 would leak out of the clamps as NaN. The crossing itself is
+    // still found: the two samples are +MIN_VALUE and -MIN_VALUE.
+    const result = computeZeroGammaLevel(
+      [
+        { strike: 5000, gamma: Number.MIN_VALUE },
+        { strike: 5010, gamma: -Number.MIN_VALUE },
+      ],
+      5005,
+    );
+
+    expect(result.confidence).toBe(0);
+    expect(result.level).toBeCloseTo(5005, 6);
+  });
+
+  it('scores a crossing 0 when the grid runs downhill (negative range)', () => {
+    // A negative gridRangePct reverses the grid, so the spot step is
+    // negative and the normalised slope falls below zero.
+    const result = computeZeroGammaLevel(downhillChain(), 5000, {
+      gridRangePct: -0.03,
+    });
+
+    expect(result.level).toBeCloseTo(5000, 6);
+    expect(result.confidence).toBe(0);
+  });
+});
+
+describe('computeZeroGammaLevel confidence', () => {
+  it('is the crossing step as a share of the curve peak', () => {
+    const result = computeZeroGammaLevel(downhillChain(), 5000);
+
+    // Recompute from the returned curve: slope / (peak / dx) is
+    // |b - a| / peak whatever the step.
+    const i = result.curve.findIndex(
+      (pt, k) => pt.netGamma > 0 && (result.curve[k + 1]?.netGamma ?? 0) < 0,
+    );
+    const a = result.curve[i]!;
+    const b = result.curve[i + 1]!;
+    const peak = Math.max(...result.curve.map((pt) => Math.abs(pt.netGamma)));
+
+    expect(result.confidence).toBeCloseTo(
+      Math.abs(b.netGamma - a.netGamma) / peak,
+      10,
+    );
+    expect(result.confidence).toBeCloseTo(2 / 17, 10);
+    expect(result.confidence).toBeGreaterThan(0);
+    expect(result.confidence).toBeLessThan(1);
+  });
+});
+
+describe('valueAt', () => {
+  it.each([
+    { values: [10, 20, 30], i: 0, want: 10 },
+    { values: [10, 20, 30], i: 2, want: 30 },
+    { values: [10, 20, 30], i: 3, want: 0 },
+    { values: [10, 20, 30], i: -1, want: 0 },
+    { values: [], i: 0, want: 0 },
+  ])('reads index $i of $values as $want', ({ values, i, want }) => {
+    expect(valueAt(values, i)).toBe(want);
   });
 });

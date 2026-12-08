@@ -29,13 +29,16 @@ export interface GexStrike {
   gamma: number;
 }
 
+/** One sample of the net-gamma curve. */
+type CurvePoint = { spot: number; netGamma: number };
+
 export interface ZeroGammaResult {
   /** Spot price where net gamma = 0; null if no sign change in the grid. */
   level: number | null;
   /** [0, 1] — higher = steeper, more reliable crossing. */
   confidence: number;
   /** Sampled curve for downstream visualization / debugging. */
-  curve: Array<{ spot: number; netGamma: number }>;
+  curve: CurvePoint[];
 }
 
 export interface ZeroGammaOptions {
@@ -75,18 +78,32 @@ function medianStrikeSpacing(sortedStrikes: number[]): number {
   }
   const diffs: number[] = [];
   for (let i = 1; i < sortedStrikes.length; i += 1) {
-    const prev = sortedStrikes[i - 1] ?? 0;
-    const curr = sortedStrikes[i] ?? 0;
+    const prev = valueAt(sortedStrikes, i - 1);
+    const curr = valueAt(sortedStrikes, i);
     diffs.push(Math.abs(curr - prev));
   }
   diffs.sort((a, b) => a - b);
   const mid = Math.floor(diffs.length / 2);
   if (diffs.length % 2 === 1) {
-    return diffs[mid] ?? 0;
+    return valueAt(diffs, mid);
   }
-  const lo = diffs[mid - 1] ?? 0;
-  const hi = diffs[mid] ?? 0;
+  const lo = valueAt(diffs, mid - 1);
+  const hi = valueAt(diffs, mid);
   return (lo + hi) / 2;
+}
+
+/**
+ * `values[i]`, or 0 where there is none. `noUncheckedIndexedAccess` types an
+ * index as `number | undefined`; every call site indexes inside the array's
+ * bounds by construction, and a later edit that breaks that bound reads 0
+ * instead of `undefined`.
+ *
+ * Exported only for its own table test, which covers the 0 arm once for every
+ * call site (coverage-gaps spec, "Fallbacks stay": a repeated fallback moves
+ * into one helper; precedent `captureAt` in occ.ts).
+ */
+export function valueAt(values: readonly number[], i: number): number {
+  return values[i] ?? 0;
 }
 
 /**
@@ -143,38 +160,33 @@ export function computeZeroGammaLevel(
   // kernel's support on the edges of the grid, not by real dealer gamma
   // flipping sign. A meaningful zero-gamma level requires gamma of
   // opposite signs on either side of the crossing.
-  let crossingIndex = -1;
-  for (let i = 0; i < curve.length - 1; i += 1) {
-    const a = curve[i];
+  let crossing: { a: CurvePoint; b: CurvePoint } | null = null;
+  for (const [i, a] of curve.entries()) {
     const b = curve[i + 1];
-    if (!a || !b) continue;
+    if (!b) break; // the last sample has no successor to cross to
     if (
       (a.netGamma > 0 && b.netGamma < 0) ||
       (a.netGamma < 0 && b.netGamma > 0)
     ) {
-      crossingIndex = i;
+      crossing = { a, b };
       break;
     }
   }
 
-  if (crossingIndex === -1) {
+  if (crossing === null) {
     return { level: null, confidence: 0, curve };
   }
 
-  const a = curve[crossingIndex];
-  const b = curve[crossingIndex + 1];
-  if (!a || !b) {
-    return { level: null, confidence: 0, curve };
-  }
-
-  // Linear interpolation: find t where a.netGamma + t*(b.netGamma - a.netGamma) = 0
-  const denom = b.netGamma - a.netGamma;
-  const t = denom === 0 ? 0 : -a.netGamma / denom;
+  // Linear interpolation: find t where a.netGamma + t*(b.netGamma - a.netGamma) = 0.
+  // The two samples have strictly opposite signs, so the denominator is
+  // |a| + |b| > 0.
+  const { a, b } = crossing;
+  const t = -a.netGamma / (b.netGamma - a.netGamma);
   const level = a.spot + t * (b.spot - a.spot);
 
   return {
     level,
-    confidence: computeConfidence(curve, crossingIndex),
+    confidence: computeConfidence(curve, a, b),
     curve,
   };
 }
@@ -198,15 +210,12 @@ function sumKernel(
  * zero) gets a low score while a decisive sign flip gets a high score.
  */
 function computeConfidence(
-  curve: Array<{ spot: number; netGamma: number }>,
-  crossingIndex: number,
+  curve: CurvePoint[],
+  a: CurvePoint,
+  b: CurvePoint,
 ): number {
-  const a = curve[crossingIndex];
-  const b = curve[crossingIndex + 1];
-  if (!a || !b) return 0;
-
+  // a and b have different net gammas, so they sit at different spots.
   const dx = b.spot - a.spot;
-  if (dx === 0) return 0;
   const slope = Math.abs((b.netGamma - a.netGamma) / dx);
 
   let peak = 0;
@@ -214,11 +223,12 @@ function computeConfidence(
     const mag = Math.abs(pt.netGamma);
     if (mag > peak) peak = mag;
   }
-  if (peak === 0) return 0;
 
   // Normalize slope by peak/dx so the result is scale-free. dx is the grid
   // step; peak/dx is the worst-case "as steep as possible if the curve
-  // fell from peak to zero in one step" slope. Clamp to [0, 1].
+  // fell from peak to zero in one step" slope. Clamp to [0, 1]. A crossing
+  // means some sample is non-zero, but `peak / dx` still underflows to 0 for
+  // subnormal gammas, and 0 / 0 would be NaN, which passes both clamps.
   const reference = peak / dx;
   if (reference === 0) return 0;
   const raw = slope / reference;
