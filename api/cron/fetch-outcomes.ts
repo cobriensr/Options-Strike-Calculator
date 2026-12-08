@@ -324,11 +324,14 @@ const mainCron = withCronInstrumentation(
       });
     }
 
-    // Re-embed analyses from today with outcome data (fire-and-forget).
-    // This upgrades the pre-trade embedding to include settlement +
-    // correctness, making future retrieval richer when this day appears
-    // as a historical analog.
-    void enrichAnalysisEmbeddings(dateStr, settlement);
+    // Re-embed analyses from today with outcome data. This upgrades the
+    // pre-trade embedding to include settlement + correctness, making future
+    // retrieval richer when this day appears as a historical analog. Awaited:
+    // an instance can be frozen once the response is sent, which would skip
+    // the day's last analyses without a trace. A failed SELECT or UPDATE
+    // inside it is caught, counted and sent to Sentry there, so it does not
+    // fail the run.
+    await enrichAnalysisEmbeddings(dateStr, settlement);
 
     // Data quality check: alert if settlement is null
     const qcRows = await getDb()`
@@ -573,7 +576,9 @@ async function readVix1dMap(): Promise<Vix1dDailyMap | null> {
  * re-run is harmless and a stored vix1d_close survives. Each missing day
  * takes its settlement (the daily bar's close) and OHLC from the Schwab
  * daily SPX bars, its VIX close from the daily VIX bars and its VIX1D close
- * from the CBOE map.
+ * from the CBOE map. A failed SPX or VIX history call answers 502 before any
+ * insert (a day saved without its VIX close can't be filled by a re-run); the
+ * CBOE map is optional.
  */
 async function handleBackfill(res: VercelResponse) {
   try {
@@ -594,17 +599,17 @@ async function handleBackfill(res: VercelResponse) {
       `/pricehistory?symbol=$VIX&periodType=month&period=2&frequencyType=daily&frequency=1`,
     );
 
+    // A failed VIX history call stops the run, as a failed SPX one does. The
+    // insert is DO NOTHING, so a day saved without its VIX close would keep a
+    // NULL vix_close that a re-run cannot fill.
+    if (!vixResult.ok) {
+      return res.status(502).json({ error: vixResult.error });
+    }
+
     const vixByDate = new Map<string, DailyCandle>();
-    if (vixResult.ok) {
-      for (const c of vixResult.data.candles) {
-        const d = getETDateStr(new Date(c.datetime));
-        vixByDate.set(d, c);
-      }
-    } else {
-      logger.warn(
-        { error: vixResult.error },
-        'fetch-outcomes: backfill VIX history failed, saving SPX data only',
-      );
+    for (const c of vixResult.data.candles) {
+      const d = getETDateStr(new Date(c.datetime));
+      vixByDate.set(d, c);
     }
 
     // saved: inserted now. present: the date already had a row, left as is.

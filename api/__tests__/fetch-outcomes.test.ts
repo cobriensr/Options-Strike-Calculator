@@ -1,6 +1,14 @@
 // @vitest-environment node
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+  type MockInstance,
+} from 'vitest';
 import { mockRequest, mockResponse } from './helpers';
 
 // Use vi.hoisted so mocks are available when vi.mock factories run (hoisted above imports)
@@ -40,6 +48,16 @@ vi.mock('../_lib/logger.js', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+// The post-settlement re-embed calls OpenAI through generateEmbedding. Only
+// that call is replaced; the real buildAnalysisSummary stays, so the summary
+// text the embedding is asked for can be asserted. Nothing builds the real
+// OpenAI client.
+const mockGenerateEmbedding = vi.hoisted(() => vi.fn());
+vi.mock('../_lib/embeddings.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../_lib/embeddings.js')>()),
+  generateEmbedding: mockGenerateEmbedding,
+}));
+
 // Spy on captureException and captureMessage only (the missing-$VIX3M
 // warning); the rest of the Sentry surface stays real.
 const mockCaptureException = vi.hoisted(() => vi.fn());
@@ -59,6 +77,7 @@ vi.mock('../_lib/sentry.js', async (importOriginal) => {
 import handler from '../cron/fetch-outcomes.js';
 import { schwabFetch } from '../_lib/api-helpers.js';
 import logger from '../_lib/logger.js';
+import { metrics } from '../_lib/sentry.js';
 
 const mockedSchwabFetch = schwabFetch as ReturnType<typeof vi.fn>;
 
@@ -149,6 +168,8 @@ describe('fetch-outcomes handler', () => {
     vi.resetAllMocks();
     // Restore mockSql default (resetAllMocks clears it)
     mockSql.mockResolvedValue([{ settlement: 5700 }]);
+    // No embedding by default: the re-embed skips a row it gets none for.
+    mockGenerateEmbedding.mockResolvedValue(null);
     // The $VIX3M call is the third Schwab call of a main run, after the
     // intraday history and the VIX/VIX1D quotes that each test queues. A call
     // past the queue gets a good $VIX3M quote (and undefined for any other).
@@ -554,6 +575,38 @@ describe('fetch-outcomes handler', () => {
       );
     });
 
+    it('names a rejection that is not an Error by its text, and still saves the rest of the row', async () => {
+      // The queue is in call order: the intraday history, then the VIX/VIX1D
+      // quotes, then the $VIX3M quote (the two quote calls start together).
+      mockedSchwabFetch
+        .mockResolvedValueOnce(makeIntradayResponse())
+        .mockResolvedValueOnce(makeQuotesResponse(20, 16))
+        .mockRejectedValueOnce('socket hang up');
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: null });
+
+      const res = await run();
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({ status: 'partial' });
+      expect(mockSaveOutcome).toHaveBeenCalledWith(
+        expect.objectContaining({
+          settlement: 5730,
+          vixClose: 20,
+          vix3mClose: undefined,
+        }),
+      );
+      expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        WARNING,
+        expect.objectContaining({
+          extra: expect.objectContaining({
+            why: 'call_threw',
+            thrown: 'socket hang up',
+          }),
+        }),
+      );
+    });
+
     it.each([
       ['zero', 0],
       ['negative', -1.5],
@@ -811,6 +864,302 @@ describe('fetch-outcomes handler', () => {
       );
       expect(mockCaptureMessage).not.toHaveBeenCalled();
     });
+  });
+
+  // ── Post-settlement re-embed of the day's analyses ─────────
+
+  describe('analysis embedding enrichment', () => {
+    // An analyses row as Neon returns it: the DECIMAL(10,2) and DECIMAL(6,2)
+    // columns (spx, vix, vix1d) arrive as strings with their trailing zeros,
+    // hence the Number(...) in the handler, and the summary must read 18.5,
+    // not 18.50. suggested_delta is an INTEGER column, so a number.
+    const ENTRY_ROW = {
+      id: 7,
+      mode: 'entry',
+      structure: 'IC',
+      confidence: 'HIGH',
+      suggested_delta: 8,
+      spx: '5700.00',
+      vix: '18.50',
+      vix1d: '15.00',
+      hedge: null,
+      vix_term_signal: null,
+      regime_zone: null,
+      dow_label: null,
+      was_correct: false,
+    };
+    // The opposite mix: no numbers and no review, every snapshot field set.
+    const MIDDAY_ROW = {
+      id: 8,
+      mode: 'midday',
+      structure: 'CCS',
+      confidence: 'MEDIUM',
+      suggested_delta: null,
+      spx: null,
+      vix: null,
+      vix1d: null,
+      hedge: 'Long put',
+      vix_term_signal: 'backwardation',
+      regime_zone: 'negative',
+      dow_label: 'Tue',
+      was_correct: null,
+    };
+
+    const ENTRY_SUMMARY =
+      'date:2026-03-24 | mode:entry | VIX:18.5 | VIX1D:15 | SPX:5700 | structure:IC | delta:8 | confidence:HIGH | settlement:5730 | correct:no';
+    const MIDDAY_SUMMARY =
+      'date:2026-03-24 | mode:midday | term:backwardation | GEX:negative | dow:Tue | structure:CCS | confidence:MEDIUM | hedge:Long put | settlement:5730';
+
+    const INFO_MESSAGE =
+      'fetch-outcomes: enriched analysis embeddings with settlement';
+    const ERROR_METRIC = 'fetch_outcomes.embedding_enrich_error';
+
+    let incrementSpy: MockInstance<typeof metrics.increment>;
+
+    beforeEach(() => {
+      incrementSpy = vi.spyOn(metrics, 'increment');
+      mockedSchwabFetch
+        .mockResolvedValueOnce(makeIntradayResponse())
+        .mockResolvedValueOnce(makeQuotesResponse());
+    });
+
+    afterEach(() => {
+      incrementSpy.mockRestore();
+    });
+
+    async function runMain() {
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          query: {},
+          headers: { authorization: 'Bearer test-secret' },
+        }),
+        res,
+      );
+      return res;
+    }
+
+    /** The first template string of every mockSql call, joined. */
+    function sqlTexts(): string[] {
+      return mockSql.mock.calls.map(([strings]) => strings.join('?'));
+    }
+
+    /** The calls that wrote an analysis embedding. */
+    function updateCalls() {
+      return mockSql.mock.calls.filter(([strings]) =>
+        strings.join('?').includes('UPDATE analyses'),
+      );
+    }
+
+    it('re-embeds an entry analysis with the day’s settlement, writes the vector, and logs the counts', async () => {
+      mockGenerateEmbedding.mockResolvedValue([0.1, 0.2]);
+      // The analyses SELECT, the UPDATE, then the data-quality SELECT.
+      mockSql
+        .mockResolvedValueOnce([ENTRY_ROW])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ settlement: 5730 }]);
+
+      const res = await runMain();
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({ status: 'success' });
+      expect(mockGenerateEmbedding).toHaveBeenCalledTimes(1);
+      expect(mockGenerateEmbedding).toHaveBeenCalledWith(ENTRY_SUMMARY);
+      const updates = updateCalls();
+      expect(updates).toHaveLength(1);
+      expect(updates[0]!.slice(1)).toEqual(['[0.1,0.2]', 7]);
+      expect(logger.info).toHaveBeenCalledWith(
+        { date: '2026-03-24', count: 1, updated: 1, rowErrors: 0 },
+        INFO_MESSAGE,
+      );
+      expect(incrementSpy).not.toHaveBeenCalled();
+      expect(mockCaptureException).not.toHaveBeenCalled();
+      // The re-embed finishes before the data-quality check reads the row.
+      const texts = sqlTexts();
+      expect(texts).toHaveLength(3);
+      expect(texts[0]).toContain('FROM analyses');
+      expect(texts[1]).toContain('UPDATE analyses');
+      expect(texts[2]).toContain('SELECT settlement FROM outcomes');
+    });
+
+    it('leaves out what a row does not carry and keeps what it does, one embedding and one UPDATE per row', async () => {
+      mockGenerateEmbedding
+        .mockResolvedValueOnce([0.1, 0.2])
+        .mockResolvedValueOnce([0.3]);
+      mockSql
+        .mockResolvedValueOnce([ENTRY_ROW, MIDDAY_ROW])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ settlement: 5730 }]);
+
+      await runMain();
+
+      expect(mockGenerateEmbedding.mock.calls).toEqual([
+        [ENTRY_SUMMARY],
+        [MIDDAY_SUMMARY],
+      ]);
+      expect(updateCalls().map((call) => call.slice(1))).toEqual([
+        ['[0.1,0.2]', 7],
+        ['[0.3]', 8],
+      ]);
+      expect(logger.info).toHaveBeenCalledWith(
+        { date: '2026-03-24', count: 2, updated: 2, rowErrors: 0 },
+        INFO_MESSAGE,
+      );
+    });
+
+    it('waits for the re-embed before it responds, so a frozen instance cannot skip the last analyses', async () => {
+      // The embedding comes back after a real delay. A handler that does not
+      // wait returns first, and the UPDATE has not been issued by then.
+      mockGenerateEmbedding.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            setTimeout(() => resolve([0.1, 0.2]), 25);
+          }),
+      );
+      mockSql
+        .mockResolvedValueOnce([ENTRY_ROW])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ settlement: 5730 }]);
+
+      const res = await runMain();
+
+      expect(res._status).toBe(200);
+      expect(updateCalls()).toHaveLength(1);
+      expect(logger.info).toHaveBeenCalledWith(
+        { date: '2026-03-24', count: 1, updated: 1, rowErrors: 0 },
+        INFO_MESSAGE,
+      );
+    });
+
+    it('writes nothing for a row it gets no embedding for, and counts it as neither updated nor failed', async () => {
+      // mockGenerateEmbedding answers null by default: OpenAI failed, and the
+      // real generateEmbedding has already reported that itself.
+      mockSql
+        .mockResolvedValueOnce([ENTRY_ROW])
+        .mockResolvedValueOnce([{ settlement: 5730 }]);
+
+      const res = await runMain();
+
+      expect(res._status).toBe(200);
+      expect(mockGenerateEmbedding).toHaveBeenCalledTimes(1);
+      expect(updateCalls()).toHaveLength(0);
+      expect(logger.info).toHaveBeenCalledWith(
+        { date: '2026-03-24', count: 1, updated: 0, rowErrors: 0 },
+        INFO_MESSAGE,
+      );
+      expect(incrementSpy).not.toHaveBeenCalled();
+    });
+
+    it('logs no count when the day has no analyses', async () => {
+      mockSql
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ settlement: 5730 }]);
+
+      await runMain();
+
+      expect(mockGenerateEmbedding).not.toHaveBeenCalled();
+      expect(logger.info).not.toHaveBeenCalledWith(
+        expect.anything(),
+        INFO_MESSAGE,
+      );
+    });
+
+    it('reports a failed analyses SELECT by name, embeds nothing, and still saves and answers', async () => {
+      const selectError = new Error('select failed');
+      mockSql.mockRejectedValueOnce(selectError);
+
+      const res = await runMain();
+
+      expect(logger.error).toHaveBeenCalledWith(
+        { err: selectError, date: '2026-03-24' },
+        'fetch-outcomes: analysis embedding SELECT failed',
+      );
+      expect(incrementSpy).toHaveBeenCalledWith(ERROR_METRIC);
+      expect(mockCaptureException).toHaveBeenCalledTimes(1);
+      expect(mockCaptureException).toHaveBeenCalledWith(selectError);
+      expect(mockGenerateEmbedding).not.toHaveBeenCalled();
+      // The outcome is saved and the run is a success: the re-embed is an
+      // enrichment, and its failure is reported without failing the run.
+      expect(mockSaveOutcome).toHaveBeenCalledTimes(1);
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({ status: 'success' });
+    });
+
+    it('reports a failed UPDATE by name with the analysis id, counts it, and still answers', async () => {
+      const updateError = new Error('update failed');
+      mockGenerateEmbedding.mockResolvedValue([0.1]);
+      mockSql
+        .mockResolvedValueOnce([ENTRY_ROW])
+        .mockRejectedValueOnce(updateError)
+        .mockResolvedValueOnce([{ settlement: 5730 }]);
+
+      const res = await runMain();
+
+      expect(logger.error).toHaveBeenCalledWith(
+        { err: updateError, date: '2026-03-24', analysisId: 7 },
+        'fetch-outcomes: analysis embedding row failed',
+      );
+      expect(incrementSpy).toHaveBeenCalledWith(ERROR_METRIC);
+      expect(mockCaptureException).toHaveBeenCalledTimes(1);
+      expect(mockCaptureException).toHaveBeenCalledWith(updateError);
+      expect(logger.info).toHaveBeenCalledWith(
+        { date: '2026-03-24', count: 1, updated: 0, rowErrors: 1 },
+        INFO_MESSAGE,
+      );
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({ status: 'success' });
+    });
+
+    it('keeps embedding the other rows after one row’s UPDATE fails', async () => {
+      const updateError = new Error('update failed');
+      mockGenerateEmbedding.mockResolvedValue([0.1]);
+      mockSql
+        .mockResolvedValueOnce([ENTRY_ROW, MIDDAY_ROW])
+        .mockRejectedValueOnce(updateError)
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ settlement: 5730 }]);
+
+      await runMain();
+
+      expect(mockGenerateEmbedding).toHaveBeenCalledTimes(2);
+      expect(updateCalls()).toHaveLength(2);
+      expect(logger.info).toHaveBeenCalledWith(
+        { date: '2026-03-24', count: 2, updated: 1, rowErrors: 1 },
+        INFO_MESSAGE,
+      );
+    });
+  });
+
+  // ── Data-quality check on the saved row ───────────────────
+
+  it('warns when the saved outcomes row holds no settlement', async () => {
+    // A malformed last candle: Schwab sent a null close. The row is saved
+    // with it, and the stored settlement then reads back NULL.
+    const candles = makeCandles();
+    candles[2] = { ...candles[2]!, close: null as never };
+    mockedSchwabFetch.mockResolvedValueOnce(makeIntradayResponse(candles));
+    mockedSchwabFetch.mockResolvedValueOnce(makeQuotesResponse());
+    // The analyses SELECT (none today), then the data-quality SELECT.
+    mockSql
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ settlement: null }]);
+
+    const req = mockRequest({
+      method: 'GET',
+      query: {},
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(200);
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Data quality alert: outcomes has 1 rows but ALL values are zero/null for 2026-03-24',
+      'warning',
+    );
   });
 
   // ── Error scenarios ───────────────────────────────────────
@@ -1404,6 +1753,49 @@ describe('fetch-outcomes handler', () => {
 
       expect(res._status).toBe(502);
       expect(res._json).toEqual({ error: 'SPX history unavailable' });
+    });
+
+    it('returns 502 and inserts nothing when the VIX history call fails: a day saved without its VIX close cannot be filled on a re-run', async () => {
+      // The SPX history is good, so a run that went on would insert all four
+      // days with a NULL vix_close, and the insert is DO NOTHING.
+      mockedSchwabFetch.mockResolvedValueOnce({
+        ok: true,
+        data: { candles: makeDailyCandles(), symbol: '$SPX', empty: false },
+      });
+      mockedSchwabFetch.mockResolvedValueOnce({
+        ok: false,
+        error: 'VIX history unavailable',
+        status: 502,
+      });
+
+      const res = mockResponse();
+      await handler(backfillReq(), res);
+
+      expect(res._status).toBe(502);
+      expect(res._json).toEqual({ error: 'VIX history unavailable' });
+      expect(mockInsertOutcomeIfMissing).not.toHaveBeenCalled();
+      expect(mockSaveOutcome).not.toHaveBeenCalled();
+      // It stops where the SPX failure stops: before the VIX1D map is read.
+      expect(mockRedisGet).not.toHaveBeenCalled();
+    });
+
+    it('returns 401 and runs nothing when the secret is wrong', async () => {
+      process.env.CRON_SECRET = 'correct-secret';
+
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          query: { backfill: 'true' },
+          headers: { authorization: 'Bearer wrong-secret' },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(401);
+      expect(res._json).toEqual({ error: 'Unauthorized' });
+      expect(mockedSchwabFetch).not.toHaveBeenCalled();
+      expect(mockInsertOutcomeIfMissing).not.toHaveBeenCalled();
     });
 
     it('skips days where the insert throws and counts them in skipped', async () => {
