@@ -80,8 +80,8 @@ function computeColumns(row: StrikeRow) {
 
 async function storeStrikeRows(
   rows: StrikeRow[],
-): Promise<{ stored: number; skipped: number }> {
-  if (rows.length === 0) return { stored: 0, skipped: 0 };
+): Promise<{ stored: number; skipped: number; failed: boolean }> {
+  if (rows.length === 0) return { stored: 0, skipped: 0, failed: false };
 
   const sql = getDb();
 
@@ -139,11 +139,11 @@ async function storeStrikeRows(
     for (const result of results) {
       if (result.length > 0) stored++;
     }
-    return { stored, skipped: rows.length - stored };
+    return { stored, skipped: rows.length - stored, failed: false };
   } catch (err) {
     Sentry.captureException(err);
     logger.warn({ err }, 'Batch greek_exposure_strike insert failed');
-    return { stored: 0, skipped: rows.length };
+    return { stored: 0, skipped: rows.length, failed: true };
   }
 }
 
@@ -171,7 +171,9 @@ export default withCronInstrumentation(
       'fetch-greek-exposure-strike: rows fetched',
     );
 
-    const { stored, skipped } = await withRetry(() => storeStrikeRows(rows));
+    const { stored, skipped, failed } = await withRetry(() =>
+      storeStrikeRows(rows),
+    );
 
     // Sanity check: log net GEX at largest absolute GEX strike
     if (rows.length > 0) {
@@ -215,8 +217,11 @@ export default withCronInstrumentation(
       minRows: 10,
     });
 
+    // The batch is one all-or-nothing transaction, so a failed write is a
+    // failed run (R4): error, with the Sentry capture from storeStrikeRows.
     return {
-      status: 'success',
+      status: failed ? 'error' : 'success',
+      ...(failed && { message: 'batch insert failed' }),
       metadata: {
         fetched: allRows.length,
         stored,

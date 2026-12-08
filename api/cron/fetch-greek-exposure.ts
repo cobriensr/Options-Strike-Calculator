@@ -107,8 +107,8 @@ async function storeExpiryRows(
   rows: ExpiryRow[],
   runTs: string,
   log: { warn: (obj: object, msg: string) => void },
-): Promise<{ stored: number; skipped: number }> {
-  if (rows.length === 0) return { stored: 0, skipped: 0 };
+): Promise<{ stored: number; skipped: number; failed: boolean }> {
+  if (rows.length === 0) return { stored: 0, skipped: 0, failed: false };
 
   const sql = getDb();
 
@@ -147,11 +147,11 @@ async function storeExpiryRows(
     for (const result of results) {
       if (result.length > 0) stored++;
     }
-    return { stored, skipped: rows.length - stored };
+    return { stored, skipped: rows.length - stored, failed: false };
   } catch (err) {
     Sentry.captureException(err);
     log.warn({ err }, 'Batch greek_exposure insert failed');
-    return { stored: 0, skipped: rows.length };
+    return { stored: 0, skipped: rows.length, failed: true };
   }
 }
 
@@ -213,7 +213,7 @@ export default withCronInstrumentation(
     const expiryResult =
       expiryRows !== null
         ? await withRetry(() => storeExpiryRows(expiryRows, runTs, log))
-        : { stored: 0, skipped: 0 };
+        : { stored: 0, skipped: 0, failed: false };
 
     const partial =
       aggFetch.status === 'rejected' || expiryFetch.status === 'rejected';
@@ -262,8 +262,15 @@ export default withCronInstrumentation(
       throw new AllSourcesFailedError();
     }
 
+    // A failed expiry write is a failed leg (R4), never a success. With two
+    // legs, deriveCronStatus(1, 2) is partial when the aggregate landed; when
+    // nothing landed it is an error. The Sentry capture stays in storeExpiryRows.
+    let status: CronResult['status'] = partial ? 'partial' : 'success';
+    if (expiryResult.failed) status = aggStored ? 'partial' : 'error';
+
     return {
-      status: partial ? 'partial' : 'success',
+      status,
+      ...(expiryResult.failed && { message: 'expiry batch insert failed' }),
       metadata: {
         aggregateStored: aggStored,
         expiries: expiryRows?.length ?? 0,
@@ -272,6 +279,7 @@ export default withCronInstrumentation(
         skipped: expiryResult.skipped,
         aggFailed: aggFetch.status === 'rejected',
         expiryFailed: expiryFetch.status === 'rejected',
+        expiryWriteFailed: expiryResult.failed,
       },
     };
   },

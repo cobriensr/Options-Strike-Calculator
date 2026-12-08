@@ -54,6 +54,7 @@ vi.mock('../_lib/sentry.js', () => ({
 }));
 
 import handler from '../cron/fetch-greek-exposure.js';
+import { Sentry } from '../_lib/sentry.js';
 
 // Fixed "market hours" date: Tuesday 10:00 AM ET
 const MARKET_TIME = new Date('2026-03-24T14:00:00.000Z');
@@ -523,11 +524,83 @@ describe('fetch-greek-exposure handler', () => {
     const res = mockResponse();
     await handler(req, res);
 
+    // A failed write with nothing else stored is an error, not a success
+    // (R4): the run answers 200 but says it failed, and the capture stays.
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({
+      status: 'error',
+      message: 'expiry batch insert failed',
+      expiryWriteFailed: true,
       stored: 0,
       skipped: 2,
+      aggregateStored: false,
     });
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'constraint violation' }),
+    );
+  });
+
+  it('reports partial, not success, when the expiry write fails but the aggregate landed', async () => {
+    // Two legs: the aggregate row stored, the expiry batch failed. One failed
+    // leg of two is partial (deriveCronStatus(1, 2)); the capture stays.
+    process.env.UW_API_KEY = 'uwkey';
+    stubFetch([makeAggregateRow()], [makeExpiryRow()]);
+    mockSql
+      .mockResolvedValueOnce([{ id: 1 }]) // aggregate INSERT OK
+      .mockRejectedValueOnce(new Error('expiry write down')) // expiry txn fails
+      .mockResolvedValue([{ total: 1, nonzero: 1 }]); // data-quality
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      message: 'expiry batch insert failed',
+      expiryWriteFailed: true,
+      aggregateStored: true,
+      stored: 0,
+      skipped: 1,
+    });
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'expiry write down' }),
+    );
+  });
+
+  it('returns 500 with the generic body, not the all-sources body, when the data-quality read throws', async () => {
+    // A throw that is not AllSourcesFailedError leaves errorPayload empty, so
+    // the wrapper falls back to its own `{ job, error }` body.
+    process.env.UW_API_KEY = 'uwkey';
+    stubFetch([makeAggregateRow()], [makeExpiryRow()]);
+    const qcDown = new Error('qc select down');
+    mockSql
+      .mockResolvedValueOnce([{ id: 1 }]) // aggregate INSERT
+      .mockResolvedValueOnce([{ id: 2 }]) // expiry INSERT
+      .mockRejectedValueOnce(qcDown); // data-quality SELECT
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({
+      job: 'fetch-greek-exposure',
+      error: 'Internal error',
+    });
+    expect(Sentry.captureException).toHaveBeenCalledWith(qcDown);
   });
 
   // ── Reverse failure: aggregate fails, expiry succeeds ────

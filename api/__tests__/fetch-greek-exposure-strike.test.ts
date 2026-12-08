@@ -260,9 +260,144 @@ describe('fetch-greek-exposure-strike handler', () => {
     const res = mockResponse();
     await handler(req, res);
 
+    // A failed write is an error, not a success (R4): the run answers 200 but
+    // says it failed, with the Sentry capture kept.
     expect(res._status).toBe(200);
-    expect(res._json).toMatchObject({ fetched: 2, stored: 0, skipped: 2 });
-    expect(Sentry.captureException).toHaveBeenCalled();
+    expect(res._json).toMatchObject({
+      status: 'error',
+      message: 'batch insert failed',
+      fetched: 2,
+      stored: 0,
+      skipped: 2,
+    });
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'unique violation' }),
+    );
+    // The data-quality read still ran after the failed write.
+    expect(mockCheckDataQuality).toHaveBeenCalledOnce();
+  });
+
+  it('answers 500, captures the upstream error and inserts nothing when the UW fetch throws', async () => {
+    const { Sentry } = await import('../_lib/sentry.js');
+    const outage = new Error('UW 503');
+    mockUwFetch.mockRejectedValue(outage);
+
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toMatchObject({ job: 'fetch-greek-exposure-strike' });
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(Sentry.captureException).toHaveBeenCalledWith(outage);
+    expect(mockTransaction).not.toHaveBeenCalled();
+    expect(mockCheckDataQuality).not.toHaveBeenCalled();
+  });
+
+  it('reports success when every strike lands', async () => {
+    mockUwFetch.mockResolvedValue([makeStrikeRow()]);
+    mockSql.mockResolvedValue([{ total: '1', nonzero: '1' }]);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', headers: {} }), res);
+
+    expect(res._json).toMatchObject({ status: 'success', stored: 1 });
+    expect(res._json).not.toHaveProperty('message');
+  });
+
+  it('counts a strike whose upsert returned no row as skipped, not stored, and still reports success', async () => {
+    // RETURNING strike gives one row per upsert on a healthy run. A statement
+    // that returns no row (a driver or constraint surprise) is counted as
+    // skipped rather than stored; it is not a failed write.
+    mockUwFetch.mockResolvedValue([
+      makeStrikeRow('6800'),
+      makeStrikeRow('6805'),
+    ]);
+    mockSql.mockResolvedValue([{ total: '2', nonzero: '2' }]);
+    mockTransaction.mockImplementationOnce(
+      async (fn: (txn: (...args: unknown[]) => unknown) => unknown[]) => {
+        fn(() => ({}));
+        return [[{ strike: '6800' }], []];
+      },
+    );
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', headers: {} }), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      fetched: 2,
+      stored: 1,
+      skipped: 1,
+    });
+  });
+
+  // ── Zero GEX spelled other than '0.0000' ───────────────────
+
+  it('stores a strike whose zero GEX is spelled "0" with a null call_gex_fraction', async () => {
+    // The string filter only drops '0.0000' on both sides; UW can spell zero
+    // another way, and such a strike reaches the INSERT with abs_gex 0.
+    mockUwFetch.mockResolvedValue([makeStrikeRow('6800', '0', '0')]);
+    mockSql.mockResolvedValue([{ total: '1', nonzero: '0' }]);
+
+    let insertValues: unknown[] = [];
+    mockTransaction.mockImplementationOnce(
+      async (fn: (txn: (...args: unknown[]) => unknown) => unknown[]) => {
+        const txnFn = (..._args: unknown[]) => {
+          insertValues = _args.slice(1);
+          return {};
+        };
+        const queries = fn(txnFn);
+        return queries.map(() => [{ strike: '6800' }]);
+      },
+    );
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', headers: {} }), res);
+
+    expect(res._json).toMatchObject({ fetched: 1, stored: 1, skipped: 0 });
+    // [net_gex, net_delta, net_charm, net_vanna, abs_gex, call_gex_fraction]
+    expect(insertValues.slice(12)).toEqual([
+      0,
+      394699.3301 + -75428.0846,
+      -1025514.4594 + -117569.0952,
+      165653.1431 + 18991.1969,
+      0,
+      null,
+    ]);
+  });
+
+  // ── The UW extractor ───────────────────────────────────────
+
+  it('hands uwFetch an extractor that returns the body data array, for today and today’s expiry', async () => {
+    const row = makeStrikeRow();
+    mockUwFetch.mockImplementation(
+      async (
+        _key: string,
+        _path: string,
+        extract: (body: { data: unknown }) => unknown,
+      ) => extract({ data: [row] }),
+    );
+    mockSql.mockResolvedValue([{ total: '1', nonzero: '1' }]);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', headers: {} }), res);
+
+    expect(res._json).toMatchObject({ fetched: 1, stored: 1 });
+    expect(mockUwFetch).toHaveBeenCalledWith(
+      'test-uw-key',
+      '/stock/SPX/greek-exposure/strike-expiry?date=2026-04-10&expiry=2026-04-10',
+      expect.any(Function),
+    );
+    const extract = mockUwFetch.mock.calls[0]![2] as (body: {
+      data: unknown;
+    }) => unknown;
+    expect(extract({ data: [1, 2] })).toEqual([1, 2]);
   });
 
   // ── Largest-magnitude GEX strike logging ───────────────────
