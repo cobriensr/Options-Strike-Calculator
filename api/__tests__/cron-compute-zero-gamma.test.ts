@@ -28,9 +28,20 @@ vi.mock('../_lib/sentry.js', () => ({
   metrics: { increment: vi.fn() },
 }));
 
+// The real calculator runs; the module boundary is mocked only so one test can
+// hand the handler a curve the calculator never returns (an empty one).
+vi.mock('../_lib/zero-gamma.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../_lib/zero-gamma.js')>();
+  return {
+    ...actual,
+    computeZeroGammaLevel: vi.fn(actual.computeZeroGammaLevel),
+  };
+});
+
 import handler from '../cron/compute-zero-gamma.js';
 import logger from '../_lib/logger.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
+import { computeZeroGammaLevel } from '../_lib/zero-gamma.js';
 
 const MARKET_TIME = new Date('2026-03-24T14:00:00.000Z'); // 10:00 ET
 const BEFORE_0940_ET = new Date('2026-03-24T13:39:59.000Z');
@@ -433,6 +444,144 @@ describe('compute-zero-gamma handler', () => {
     await handler(authedReq(), mockResponse());
 
     expect(Sentry.addBreadcrumb).not.toHaveBeenCalled();
+  });
+
+  it('reads a previous net gamma that arrives as a number, not a numeric string', async () => {
+    // The query casts to numeric, which Neon returns as a string; a driver
+    // change that returns a number must still be read, not dropped.
+    queueStored([{ net_gamma_at_spot: -250000000 }]);
+    for (let i = 0; i < TICKERS.length - 1; i += 1) {
+      mockSql.mockResolvedValueOnce([{ latest_ts: null }]);
+    }
+
+    await handler(authedReq(), mockResponse());
+
+    expect(Sentry.addBreadcrumb).toHaveBeenCalledWith(
+      expect.objectContaining({
+        category: 'dealer-regime',
+        data: expect.objectContaining({ prevNetGamma: -250000000 }),
+      }),
+    );
+  });
+
+  // computeZeroGammaLevel always returns its 30-point curve of finite points,
+  // so these are the handler's own defence against a calculator that stops
+  // doing so: no curve and a non-finite net gamma are both stored as NULL (a
+  // NaN is not a reading, and the NUMERIC column would otherwise hold one),
+  // and neither is ever read as a regime flip.
+  it.each([
+    ['no curve', []],
+    ['a non-finite net gamma at spot', [{ spot: 7105, netGamma: Number.NaN }]],
+  ])(
+    'logs no flip, stores a NULL net gamma and the curve it was given when the calculator returns %s',
+    async (_label, curve) => {
+      const real = await vi.importActual<
+        typeof import('../_lib/zero-gamma.js')
+      >('../_lib/zero-gamma.js');
+      vi.mocked(computeZeroGammaLevel).mockImplementationOnce(
+        (strikes, spot) => ({
+          ...real.computeZeroGammaLevel(strikes, spot),
+          curve,
+        }),
+      );
+      // A previous ladder of the opposite sign: with a real net gamma this
+      // would be a flip.
+      queueStored([{ net_gamma_at_spot: '-250000000' }]);
+      for (let i = 0; i < TICKERS.length - 1; i += 1) {
+        mockSql.mockResolvedValueOnce([{ latest_ts: null }]);
+      }
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(res._status).toBe(200);
+      // INSERT values: ticker, spot, zeroGamma, confidence, netGamma, curve, ts.
+      const values = (mockSql.mock.calls as unknown[][])[2]!.slice(1);
+      expect(values[4]).toBeNull();
+      expect(values[5]).toBe(JSON.stringify(curve));
+      expect(Sentry.addBreadcrumb).not.toHaveBeenCalled();
+      expect(logger.info).not.toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'dealer_regime_sign_flip' }),
+        expect.anything(),
+      );
+      expect((res._json as Body).perTicker.SPX).toMatchObject({ stored: true });
+    },
+  );
+
+  // ── Rows that outside data can malform ───────────────────
+  //
+  // strike_exposures.strike is DECIMAL NOT NULL and the gammas are nullable
+  // DECIMAL, which Postgres can hold as NaN; the driver returns them as
+  // strings. A bad leg must cost only itself, never poison the strike's sum or
+  // the curve.
+
+  describe('a malformed strike row', () => {
+    const extraRow = (overrides: Record<string, string | null>) => ({
+      strike: '7120',
+      price: '7105',
+      call_gamma_oi: '0',
+      put_gamma_oi: '0',
+      timestamp: LADDER_TS,
+      ...overrides,
+    });
+
+    it.each([
+      [
+        'a non-numeric strike',
+        4,
+        { strike: 'abc', put_gamma_oi: '1000000000' },
+      ],
+      [
+        'a null call gamma',
+        5,
+        { call_gamma_oi: null, put_gamma_oi: '1000000000' },
+      ],
+      [
+        'a null put gamma',
+        5,
+        { call_gamma_oi: '-1000000000', put_gamma_oi: null },
+      ],
+      [
+        'a NaN call gamma beside a finite put gamma',
+        5,
+        { call_gamma_oi: 'NaN', put_gamma_oi: '1000000000' },
+      ],
+      [
+        'a NaN put gamma beside a finite call gamma',
+        5,
+        { call_gamma_oi: '-1000000000', put_gamma_oi: 'NaN' },
+      ],
+      ['NaN in both gammas', 4, { call_gamma_oi: 'NaN', put_gamma_oi: 'NaN' }],
+    ])(
+      'with %s: uses %i strikes and stores a finite curve',
+      async (_label, strikesUsed, overrides) => {
+        // balancedChain() has 4 strikes with gamma (7105's is zero).
+        mockSql
+          .mockResolvedValueOnce([{ latest_ts: LADDER_TS }])
+          .mockResolvedValueOnce([...balancedChain(), extraRow(overrides)])
+          .mockResolvedValueOnce([{ id: 1 }])
+          .mockResolvedValueOnce([]);
+        for (let i = 0; i < TICKERS.length - 1; i += 1) {
+          mockSql.mockResolvedValueOnce([{ latest_ts: null }]);
+        }
+
+        const res = mockResponse();
+        await handler(authedReq(), res);
+
+        expect(res._status).toBe(200);
+        expect(logger.info).toHaveBeenCalledWith(
+          expect.objectContaining({ ticker: 'SPX', strikesUsed }),
+          'computed zero-gamma',
+        );
+        const values = (mockSql.mock.calls as unknown[][])[2]!.slice(1);
+        expect(Number.isFinite(values[3])).toBe(true); // confidence
+        expect(Number.isFinite(values[4])).toBe(true); // net gamma at spot
+        const curve = JSON.parse(values[5] as string) as Array<{
+          netGamma: number;
+        }>;
+        expect(curve.every((p) => Number.isFinite(p.netGamma))).toBe(true);
+      },
+    );
   });
 
   // ── R-stale and the empty source: one rule, three kinds ──

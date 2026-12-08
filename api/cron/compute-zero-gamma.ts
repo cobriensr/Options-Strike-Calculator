@@ -231,17 +231,26 @@ function netGammaAtSpot(
   return best.netGamma;
 }
 
-interface TickerOutcome {
-  stored: boolean;
-  /** Not computed or not written, and not a failure. */
-  skipped?: true;
-  /** Which of the one-rule skip kinds (api/_lib/ladder-skip.ts), if any. */
-  skip?: LadderSkipKind;
-  reason?: string;
-  spot?: number;
-  zeroGamma?: number | null;
-  confidence?: number;
-}
+/**
+ * A ticker that did not throw either stored a row or was skipped. The union is
+ * closed, so the handler's `else` is the skipped leg and tsc, not a guard,
+ * rejects a third kind of outcome.
+ */
+type TickerOutcome =
+  | {
+      stored: true;
+      spot: number;
+      zeroGamma: number | null;
+      confidence: number;
+    }
+  | {
+      stored: false;
+      /** Not computed or not written, and not a failure. */
+      skipped: true;
+      /** Which of the one-rule skip kinds (api/_lib/ladder-skip.ts), if any. */
+      skip?: LadderSkipKind;
+      reason: string;
+    };
 
 /**
  * One ticker's skip: report it by the one rule, and say so in the response.
@@ -346,7 +355,10 @@ async function processTicker(
   // consumers can dim/style low-confidence reads in the UI.
   const zeroGamma = result.level;
 
-  const netGamma = netGammaAtSpot(result.curve, snapshot.spot);
+  // A non-finite net gamma is not a reading: NULL goes into the NUMERIC
+  // column (never NaN), and the flip check below skips it.
+  const rawNetGamma = netGammaAtSpot(result.curve, snapshot.spot);
+  const netGamma = Number.isFinite(rawNetGamma) ? rawNetGamma : null;
   const gammaCurveJson = JSON.stringify(result.curve);
 
   // R6: keyed on the source ladder. `ts` is the END of the ladder's bucket
@@ -411,13 +423,12 @@ async function processTicker(
         : Number.parseFloat(prevNetGammaRaw);
   const prev =
     prevNetGamma != null && Number.isFinite(prevNetGamma) ? prevNetGamma : null;
-  const curr = Number.isFinite(netGamma) ? netGamma : null;
   if (
     prev != null &&
-    curr != null &&
+    netGamma != null &&
     Math.sign(prev) !== 0 &&
-    Math.sign(curr) !== 0 &&
-    Math.sign(prev) !== Math.sign(curr)
+    Math.sign(netGamma) !== 0 &&
+    Math.sign(prev) !== Math.sign(netGamma)
   ) {
     Sentry.addBreadcrumb({
       category: 'dealer-regime',
@@ -426,7 +437,7 @@ async function processTicker(
       data: {
         ticker,
         prevNetGamma: prev,
-        newNetGamma: curr,
+        newNetGamma: netGamma,
         spot: snapshot.spot,
       },
     });
@@ -435,7 +446,7 @@ async function processTicker(
         event: 'dealer_regime_sign_flip',
         ticker,
         prevNetGamma: prev,
-        newNetGamma: curr,
+        newNetGamma: netGamma,
         spot: snapshot.spot,
         confidence: result.confidence,
       },
@@ -493,7 +504,7 @@ export default withCronInstrumentation(
         perTicker[ticker] = outcome;
         if (outcome.stored) {
           totalLegs += 1;
-        } else if (outcome.skipped) {
+        } else {
           skippedLegs += 1;
         }
       } catch (err) {
