@@ -381,8 +381,10 @@ function isIndexBar(bar) {
  * `isWellFormed` rejects, or a minute already taken (the first bar of a minute
  * wins, as in the live ETF cron). `fetched` therefore equals kept + dropped.
  *
- * The live ETF cron (fetch-etf-candles-1m.ts), and fetch-spx-candles-1m.ts
- * until 2026-12, write every bar `?date=today` returns, tagged `today`. The
+ * The live ETF cron (fetch-etf-candles-1m.ts) stores each closed bar it sees
+ * (it skips the forming bucket, and etf_candles_1m has no date column);
+ * fetch-spx-candles-1m.ts, until 2026-12, wrote every bar `?date=today`
+ * returned, tagged `today`. The
  * ET-day check is the backfill's own: UW documents the answer as the whole ET
  * day (its post-market bars fall on the next UTC date), so a bar on another
  * ET day is unexpected, and storing it under `date` would put one timestamp

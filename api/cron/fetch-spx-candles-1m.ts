@@ -69,11 +69,11 @@
  * counting Schwab's held-back newest bar, or a minute whose ETF bar UW is
  * still forming: no run could store those yet), when a write rejects, or
  * when it throws. UW's newest bar counts as forming only when it starts
- * within a minute of the run's minute: a staler answer, with Schwab down,
- * excuses nothing. 'partial' (200) when one symbol failed, a
- * minute stayed empty, or a Schwab or UW call failed; 'ok' otherwise,
- * including the runs after the close that find every minute stored. The
- * check-in follows the HTTP status (withCronCheckin).
+ * within a minute of the run's minute: a staler answer excuses nothing (the
+ * rule bites only when the symbol wrote nothing this run). 'partial' (200)
+ * when one symbol failed, a minute stayed empty, or a Schwab or UW call
+ * failed; 'ok' otherwise, including the runs after the close that find every
+ * minute stored. The check-in follows the HTTP status (withCronCheckin).
  *
  * A failed Schwab call is counted, logged and reported, not sent to Sentry:
  * the job runs every minute, and the fallback-streak alert and the monitor

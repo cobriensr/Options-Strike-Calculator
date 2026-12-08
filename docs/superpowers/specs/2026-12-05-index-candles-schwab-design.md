@@ -134,7 +134,7 @@ Same schedule, gate, job name and per-symbol isolation. Per run and symbol:
    - The probe supports a 2 s margin: every answer after a close already held that bar's final values, the earliest at 0.3 s, and the new minute's bar is in Schwab's answer from about 0.4 s, so the hold-back below almost never delays a bar.
    - The cost is about 14–17 s more of mostly idle function time per run, about 400 runs a session (09:25 ET to the close + 5 min). The job gets its own `functions` entry in `vercel.json` (`maxDuration` 120), so the wait never depends on a platform default. Each Schwab and UW call gets a deadline from a 30 s budget that starts after the wait (at most 10 s a call); a missed deadline counts as a failed call and goes to the fallback. Without it, one Schwab call (30 s timeout, up to 3 attempts) could outlast the function and lose both symbols' bars in the outage the fallback is for (raised from 60 s by the plan's review, 12-07).
    - The next run starts about 43–46 s after this one's sleep ends, so runs don't overlap.
-   - The report carries `waitMs`, and `lagS` per symbol: seconds from the newest stored bar's close to its write.
+   - The report carries `waitMs`, and `lagS` per symbol: seconds from the close of the newest bar this run stored into a minute that had no row, to its write (null when the run stored no new minute).
 1. **Fetch.**
    - One `schwabFetch` of `/pricehistory` (minute, 1, `needExtendedHoursData=false`), which returns the whole day.
    - The UW ETF call, as today. It supplies volume and the fallback bar.
@@ -160,7 +160,7 @@ Same schedule, gate, job name and per-symbol isolation. Per run and symbol:
 7. **Status and alerts.**
    - **Status,** in this order:
      - `error` (500) on a Schwab lapse, with `reason: 'schwab_logged_out'`, even when fallback bars were written: the owner has to log in, and the red monitor is the signal (as today, `fetch-spx-candles-1m.ts:77-89`);
-     - `error` (500) when the symbol stored nothing it could have;
+     - `error` (500) when the symbol stored nothing it could have. UW's still-forming bucket excuses a minute only while UW's newest bucket is within one minute of the run's minute; a staler UW answer excuses nothing, so a Schwab outage paired with a stale UW answer reads as a failure, not `partial` (as built, final fix wave C4);
      - `partial` (HTTP 200) when some closed minutes are empty, or the UW call failed (`uwFailed: true`; volume is then 0 and no fallback bar exists);
      - `success` otherwise.
    - **Reports,** per symbol: `schwabBars`, `written`, `replacedFallback`, `fallbackWritten`, `demoted`, `untrustedKept`, `revised` (a Schwab row whose open, high, low or close changed), `empty`, `uwFailed`, `etfNotClosed`, `waitMs` and `lagS`. Axiom gets these through `meta`, with no new top-level keys.
