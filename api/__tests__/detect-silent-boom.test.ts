@@ -20,7 +20,9 @@ const mockSql = vi.fn();
 // exercised against the actual DB_RETRYABLE_RX, not a stub. This is the
 // regression guard for the "genuine macro error must propagate" contract.
 // withDbRetry is a spy so tests can pin the retry arguments a query is
-// given (vi.fn(impl) keeps impl across resetAllMocks).
+// given (vi.fn(impl) keeps impl across resetAllMocks). isRetryableDbError is
+// a spy over the real one too, so a test can class a value the real
+// classifier never would (a non-Error).
 const mockWithDbRetry = vi.hoisted(() =>
   vi.fn<
     (
@@ -36,7 +38,7 @@ vi.mock('../_lib/db.js', async () => {
   return {
     getDb: vi.fn(() => mockSql),
     withDbRetry: mockWithDbRetry,
-    isRetryableDbError: actual.isRetryableDbError,
+    isRetryableDbError: vi.fn(actual.isRetryableDbError),
     TransientDbError: actual.TransientDbError,
     // The handler classifies macro failures via the real settleDegradable
     // (transient vs genuine) against the actual DB_RETRYABLE_RX — keep the
@@ -154,17 +156,49 @@ vi.mock('../_lib/api-helpers.js', () => ({
   cronGuard: mockCronGuard,
 }));
 
+// Spies over the real detector and scorer. A test reads what the cron handed
+// the scorer (its TOD bucket), or has the detector answer a duplicate fire the
+// real one never returns; every other test runs the real code (vi.fn(impl)
+// keeps impl across resetAllMocks).
+vi.mock('../_lib/silent-boom.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../_lib/silent-boom.js')>();
+  return {
+    ...actual,
+    detectSilentBoomFires: vi.fn(actual.detectSilentBoomFires),
+  };
+});
+vi.mock('../_lib/silent-boom-score.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../_lib/silent-boom-score.js')>();
+  return {
+    ...actual,
+    computeSilentBoomScore: vi.fn(actual.computeSilentBoomScore),
+  };
+});
+
 import handler from '../cron/detect-silent-boom.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import { AXIOM_TOP_LEVEL_KEYS } from '../_lib/axiom-fields.js';
-import { TransientDbError } from '../_lib/db.js';
+import { isRetryableDbError, TransientDbError } from '../_lib/db.js';
 import logger from '../_lib/logger.js';
+import { detectSilentBoomFires } from '../_lib/silent-boom.js';
+import { computeSilentBoomScore } from '../_lib/silent-boom-score.js';
 import { Sentry } from '../_lib/sentry.js';
 import {
   readWinRateCache,
   writeWinRateCache,
 } from '../_lib/takeit-winrate-cache.js';
 import { BundleSchemaError } from '../_lib/takeit-score.js';
+
+// The real detector and Neon-blip classifier under the spies above, for a test
+// that adds one answer to what the spy returns.
+const { detectSilentBoomFires: realDetectSilentBoomFires } =
+  await vi.importActual<typeof import('../_lib/silent-boom.js')>(
+    '../_lib/silent-boom.js',
+  );
+const { isRetryableDbError: realIsRetryableDbError } =
+  await vi.importActual<typeof import('../_lib/db.js')>('../_lib/db.js');
 
 const GUARD = { apiKey: '', today: '2026-05-07' };
 
@@ -1804,6 +1838,34 @@ describe('detect-silent-boom handler', () => {
       expect(logger.error).not.toHaveBeenCalled();
     });
 
+    it('names a lookup that rejects with a non-Error by its text, pages it at error level, and still writes the alert', async () => {
+      // A string is no Error and no Neon blip: it reads as a broken query.
+      mockLookupAnchorLegs.mockRejectedValue('anchor store down');
+      queueOneSndkAlert(42);
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        inserted: 1,
+        anchorLookupFailures: 1,
+        anchorLookupError: 'anchor store down',
+      });
+      const captures = anchorFailedCaptures();
+      expect(captures).toHaveLength(1);
+      expect(captures[0]![0]).toBe('anchor store down');
+      expect(captures[0]![1]).toMatchObject({ level: 'error' });
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({
+          err: 'anchor store down',
+          alerts: 1,
+          transient: false,
+        }),
+        expect.stringContaining(ANCHOR_FAILED),
+      );
+    });
+
     it('stays success when the lookup fails but every alert hit ON CONFLICT (no row lost its anchor), and still raises the failure', async () => {
       mockLookupAnchorLegs.mockRejectedValue(new Error('boom'));
       queueOneSndkAlert(null);
@@ -1965,6 +2027,348 @@ describe('detect-silent-boom handler', () => {
     expect(allBinds).toHaveLength(2);
     expect(allBinds[0]!.get('adj_cofire')).toBe(true);
     expect(allBinds[1]!.get('adj_cofire')).toBe(true);
+  });
+
+  // The co-fire step is the strike increment: $5 for the cash-index roots,
+  // $1 for everything else, so each pair is adjacent only on its own ticker's
+  // step.
+  it.each([
+    ['SPXW', 5300, 5305, true],
+    ['SPXW', 5300, 5301, false],
+    ['SNDK', 1175, 1180, false],
+  ])(
+    'with %s chains at strikes %i and %i, adj_cofire is %s on both rows',
+    async (ticker, strikeA, strikeB, expected) => {
+      const chainAt = (strike: number) =>
+        `${ticker}260507C${String(strike * 1000).padStart(8, '0')}`;
+      const streamAt = (strike: number) =>
+        fireableSilentBoomStream().map((b) => ({
+          ...b,
+          ticker,
+          option_chain: chainAt(strike),
+          strike,
+        }));
+      queueScanAndMacro([...streamAt(strikeA), ...streamAt(strikeB)]);
+      queueSilentBoomPerFireMocks(2, true);
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(res._json).toMatchObject({
+        status: 'success',
+        totalFires: 2,
+        inserted: 2,
+      });
+      const allBinds = extractAllInsertBinds(mockSql, 'silent_boom_alerts');
+      expect(allBinds.map((b) => b.get('adj_cofire'))).toEqual([
+        expected,
+        expected,
+      ]);
+    },
+  );
+
+  it('binds the spike bucket’s own underlying price, gamma, first-minute share and spread to the INSERT', async () => {
+    // Neon hands NUMERIC back as a string; the fixture buckets carry none of
+    // these columns, so the spike row (the fifth) adds them.
+    const spike = {
+      ...bucketRow(
+        'SNDK260507C01175000',
+        'SNDK',
+        'C',
+        1175,
+        '2026-05-07',
+        '2026-05-07T13:20:00Z',
+        { size: 2000, underlyingPrice: 1170 },
+      ),
+      bucket_gamma: '0.0123',
+      first_min_share: '0.42',
+      spread_in_bucket: '0.05',
+    };
+    queueScanAndMacro([...fireableSilentBoomStream().slice(0, 4), spike]);
+    queueSilentBoomPerFireMocks(1, true);
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._json).toMatchObject({ status: 'success', inserted: 1 });
+    const binds = extractInsertBinds(mockSql, 'silent_boom_alerts');
+    expect(binds.get('underlying_price_at_spike')).toBe(1170); // 2,340,000 / 2000
+    expect(binds.get('gamma_at_trigger')).toBe(0.0123);
+    expect(binds.get('first_min_share')).toBe(0.42);
+    expect(binds.get('spread_in_bucket')).toBe(0.05);
+  });
+
+  it('reads an empty baseline bucket (no volume) as quiet, and still fires on the spike', async () => {
+    // SUM(size) over a bucket can be 0; its vwap and underlying price are not
+    // a division by zero, and the empty bucket counts as quiet baseline.
+    const stream = fireableSilentBoomStream();
+    stream[0] = bucketRow(
+      'SNDK260507C01175000',
+      'SNDK',
+      'C',
+      1175,
+      '2026-05-07',
+      '2026-05-07T13:00:00Z',
+      { size: 0, underlyingPrice: 1170 },
+    );
+    queueScanAndMacro(stream);
+    queueSilentBoomPerFireMocks(1, true);
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._json).toMatchObject({
+      status: 'success',
+      totalFires: 1,
+      inserted: 1,
+    });
+    const binds = extractInsertBinds(mockSql, 'silent_boom_alerts');
+    expect(binds.get('spike_volume')).toBe(2000);
+    // The spike bucket carries no underlying price in this fixture.
+    expect(binds.get('underlying_price_at_spike')).toBeNull();
+    expect(Number.isFinite(binds.get('entry_price'))).toBe(true);
+    // The detector (the module boundary) is handed the empty bucket as a
+    // zero price and no underlying price, not a 0 / 0.
+    const handedBuckets = vi.mocked(detectSilentBoomFires).mock.calls[0]![0];
+    expect(handedBuckets[0]).toMatchObject({
+      size: 0,
+      vwap: 0,
+      underlyingVwap: null,
+    });
+  });
+
+  it('writes the fire when its chain’s prior-fire row has no last_ms, and seeds no cooldown from it', async () => {
+    mockSql
+      .mockResolvedValueOnce(fireableSilentBoomStream()) // ticks
+      .mockResolvedValueOnce([
+        { option_chain_id: 'SNDK260507C01175000', last_ms: null },
+      ]) // prior fires: a row with no time
+      .mockResolvedValueOnce([]) // tide ticks
+      .mockResolvedValueOnce([]) // tide_otm ticks
+      .mockResolvedValueOnce([]) // zero_dte ticks
+      .mockResolvedValueOnce([]); // spx_gamma ticks
+    queueSilentBoomPerFireMocks(1, true);
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._json).toMatchObject({
+      status: 'success',
+      totalFires: 1,
+      inserted: 1,
+      priorSeeds: 0,
+    });
+  });
+
+  it('reads each macro series as of the fire’s own bucket: a tick printed after it is ignored, and a series that starts after it is null', async () => {
+    // Spike bucket at 13:20Z. tide_otm holds a tick at 13:18 (diff +3000) and a
+    // later one at 13:28 (diff +9998), which the fire must not see. tide holds
+    // only the 13:28 tick, so nothing is at or before the bucket.
+    const ms = (hhmm: string) => String(Date.parse(`2026-05-07T${hhmm}:00Z`));
+    mockSql
+      .mockResolvedValueOnce(fireableSilentBoomStream()) // ticks
+      .mockResolvedValueOnce([]) // prior fires
+      .mockResolvedValueOnce([{ ts_ms: ms('13:28'), ncp: '8000', npp: '2000' }]) // tide
+      .mockResolvedValueOnce([
+        { ts_ms: ms('13:18'), ncp: '4000', npp: '1000' },
+        { ts_ms: ms('13:28'), ncp: '9999', npp: '1' },
+      ]) // tide_otm
+      .mockResolvedValueOnce([]) // zero_dte
+      .mockResolvedValueOnce([]); // spx_gamma
+    queueSilentBoomPerFireMocks(1, true);
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._json).toMatchObject({ status: 'success', inserted: 1 });
+    const binds = extractInsertBinds(mockSql, 'silent_boom_alerts');
+    expect(binds.get('mkt_tide_otm_diff')).toBe(3000); // the 13:18 tick
+    expect(binds.get('mkt_tide_diff')).toBeNull(); // only a later tick
+    expect(binds.get('direction_gated')).toBe(false);
+  });
+
+  it('flags direction_gated=true and demotes score_tier to tier3 on a counter-trend call fire (mkt_tide_diff < -100M)', async () => {
+    // Mirror of the put gate: a CALL fire with the all-in tide at
+    // ncp 50M, npp 200M (diff -150M) is bearish-counter-trend.
+    const tickMs = Date.parse('2026-05-07T13:18:00Z');
+    mockSql
+      .mockResolvedValueOnce(fireableSilentBoomStream()) // ticks
+      .mockResolvedValueOnce([]) // prior fires
+      .mockResolvedValueOnce([
+        { ts_ms: String(tickMs), ncp: '50000000', npp: '200000000' },
+      ]) // tide ticks → diff -150_000_000
+      .mockResolvedValueOnce([]) // tide_otm ticks
+      .mockResolvedValueOnce([]) // zero_dte ticks
+      .mockResolvedValueOnce([]); // spx_gamma ticks
+    queueSilentBoomPerFireMocks(1, true);
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._json).toMatchObject({
+      status: 'success',
+      rows: 1,
+      totalFires: 1,
+      inserted: 1,
+    });
+    const binds = extractInsertBinds(mockSql, 'silent_boom_alerts');
+    expect(binds.get('mkt_tide_diff')).toBe(-150_000_000);
+    expect(binds.get('direction_gated')).toBe(true);
+    expect(binds.get('score_tier')).toBe('tier3');
+  });
+
+  it('asks for the pre-trade count of a key once when the detector returns the same fire twice, and gives both alerts that count', async () => {
+    // One chain never fires twice in one bucket (the detector's cooldown), so
+    // the real detector's answer is doubled here, at the module boundary.
+    vi.mocked(detectSilentBoomFires).mockImplementationOnce((...args) => {
+      const fires = realDetectSilentBoomFires(...args);
+      return [...fires, ...fires];
+    });
+    queueScanAndMacro(fireableSilentBoomStream());
+    mockSql
+      .mockResolvedValueOnce([{ ord: 1, cnt: 7 }]) // grouped pre_trade_count
+      .mockResolvedValueOnce([]) // ticker_flow_snapshot (once, shared)
+      .mockResolvedValueOnce([{ id: 1 }]) // insert fire #1
+      .mockResolvedValueOnce([]); // insert fire #2: ON CONFLICT
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._json).toMatchObject({
+      status: 'success',
+      totalFires: 2,
+      inserted: 1,
+    });
+    // One key goes to the grouped query, not one per fire.
+    const grouped = mockSql.mock.calls.filter((call) =>
+      (call[0] as readonly string[]).join('?').includes('WITH ORDINALITY'),
+    );
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]!.slice(1)).toEqual([
+      ['SNDK260507C01175000'],
+      ['2026-05-07'],
+      ['2026-05-07T13:20:00.000Z'],
+    ]);
+    const allBinds = extractAllInsertBinds(mockSql, 'silent_boom_alerts');
+    expect(allBinds.map((b) => b.get('pre_trade_count'))).toEqual([7, 7]);
+  });
+
+  it('ignores a pre-trade count row whose ordinal matches none of the keys it sent', async () => {
+    queueScanAndMacro(fireableSilentBoomStream());
+    mockSql
+      .mockResolvedValueOnce([
+        { ord: 1, cnt: 7 },
+        { ord: 99, cnt: 5 },
+      ]) // grouped pre_trade_count: ordinal 99 was never sent
+      .mockResolvedValueOnce([]) // ticker_flow_snapshot
+      .mockResolvedValueOnce([{ id: 1 }]); // insert
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._json).toMatchObject({ status: 'success', inserted: 1 });
+    expect(
+      extractInsertBinds(mockSql, 'silent_boom_alerts').get('pre_trade_count'),
+    ).toBe(7);
+  });
+
+  // The score's TOD bucket comes from the CT clock, read through
+  // Intl.DateTimeFormat.formatToParts. The cases below stub that call to feed
+  // the parts the platform could (hour 24 at midnight) or does not give. The
+  // run has other CT formatters with the very same options (ct-window's
+  // ctToUtc), so the stub rewrites only the read of the fire's own bucket
+  // instant, the one instant ctMinuteFromUtcMs is ever asked about.
+  describe('the CT clock behind the TOD bucket', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    /** Rewrites the parts of the CT clock read at `atIso`, and no other read. */
+    function stubCtClockParts(
+      atIso: string,
+      rewrite: (parts: Intl.DateTimeFormatPart[]) => Intl.DateTimeFormatPart[],
+    ) {
+      const real = Intl.DateTimeFormat.prototype.formatToParts;
+      const atMs = Date.parse(atIso);
+      vi.spyOn(
+        Intl.DateTimeFormat.prototype,
+        'formatToParts',
+      ).mockImplementation(function (
+        this: Intl.DateTimeFormat,
+        date?: Date | number,
+      ) {
+        const parts = real.call(this, date);
+        const isTheRead =
+          this.resolvedOptions().timeZone === 'America/Chicago' &&
+          new Date(date ?? Number.NaN).getTime() === atMs;
+        return isTheRead ? rewrite(parts) : parts;
+      });
+    }
+
+    /** The fireable stream with its spike at `spikeIso` (baseline 5/10/15/20 min before). */
+    function streamSpikingAt(spikeIso: string) {
+      const spikeMs = Date.parse(spikeIso);
+      return fireableSilentBoomStream().map((b, i) => ({
+        ...b,
+        bucket_ts: new Date(spikeMs - (4 - i) * 5 * 60_000).toISOString(),
+      }));
+    }
+
+    async function runAndReadTod(spikeIso: string) {
+      queueScanAndMacro(streamSpikingAt(spikeIso));
+      queueSilentBoomPerFireMocks(1, true);
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+      expect(res._json).toMatchObject({ status: 'success', inserted: 1 });
+      const calls = vi.mocked(computeSilentBoomScore).mock.calls;
+      expect(calls).toHaveLength(1);
+      return calls[0]![0].tod;
+    }
+
+    it.each([
+      ['13:20Z', '2026-05-07T13:20:00Z', 'AM_open'], // 08:20 CT
+      ['16:20Z', '2026-05-07T16:20:00Z', 'MID'], // 11:20 CT
+      ['20:20Z', '2026-05-07T20:20:00Z', 'LATE'], // 15:20 CT
+    ])(
+      'reads the real CT clock for a spike at %s',
+      async (_label, spikeIso, tod) => {
+        expect(await runAndReadTod(spikeIso)).toBe(tod);
+      },
+    );
+
+    it('reads an hour of 24 as midnight, so the bucket is the morning one', async () => {
+      // Some runtimes print midnight as "24" under hour12:false. 16:20Z is
+      // 11:20 CT (MID); with the hour reported as 24 the minute-of-day must
+      // be 0:20, not 24:20 (which would read as LATE).
+      const spikeIso = '2026-05-07T16:20:00Z';
+      stubCtClockParts(spikeIso, (parts) =>
+        parts.map((p) => (p.type === 'hour' ? { ...p, value: '24' } : p)),
+      );
+
+      expect(await runAndReadTod(spikeIso)).toBe('AM_open');
+    });
+
+    it('reads a missing hour part as hour 0', async () => {
+      // 20:20Z is 15:20 CT (LATE); with no hour part the minute-of-day is
+      // 0:20.
+      const spikeIso = '2026-05-07T20:20:00Z';
+      stubCtClockParts(spikeIso, (parts) =>
+        parts.filter((p) => p.type !== 'hour'),
+      );
+
+      expect(await runAndReadTod(spikeIso)).toBe('AM_open');
+    });
+
+    it('reads a missing minute part as minute 0, leaving the hour as it was', async () => {
+      // 15:05Z is 10:05 CT (MID); with no minute part it reads 10:00, still
+      // MID. A fallback that is not a number would read as LATE instead.
+      const spikeIso = '2026-05-07T15:05:00Z';
+      stubCtClockParts(spikeIso, (parts) =>
+        parts.filter((p) => p.type !== 'minute'),
+      );
+
+      expect(await runAndReadTod(spikeIso)).toBe('MID');
+    });
   });
 
   it('stamps date + dte from the fire bucket timestamp, not the cron run clock', async () => {
@@ -3062,6 +3466,73 @@ describe('detect-silent-boom handler', () => {
         expect(payload).toHaveProperty(key);
         expect(AXIOM_TOP_LEVEL_KEYS.has(key)).toBe(false);
       }
+    });
+
+    it('names a transient flow-series failure that is not an Error by its text, and counts it toward the breaker', async () => {
+      // Only a Neon blip counts toward the breaker. The real classifier calls
+      // a bare string genuine, so this one is told to read this string as a
+      // blip.
+      vi.mocked(isRetryableDbError).mockImplementation(
+        (err) => err === 'db blip' || realIsRetryableDbError(err),
+      );
+      stageUpToFlowSeries()
+        .mockRejectedValueOnce('db blip') // ticker_flow_snapshot
+        .mockResolvedValueOnce([{ id: 8 }]); // insert
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        inserted: 1,
+        flowSeriesFailures: 1,
+        flowSeriesGenuineFailures: 0,
+        firstFlowSeriesError: {
+          ticker: 'SNDK',
+          date: '2026-05-07',
+          error: 'db blip',
+        },
+      });
+    });
+
+    it('names a genuine flow-series failure that is not an Error by its text, and pages the string itself', async () => {
+      stageUpToFlowSeries()
+        .mockRejectedValueOnce('flow store down') // ticker_flow_snapshot
+        .mockResolvedValueOnce([{ id: 8 }]); // insert
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(res._json).toMatchObject({
+        status: 'error',
+        inserted: 1,
+        flowSeriesFailures: 0,
+        flowSeriesGenuineFailures: 1,
+        firstFlowSeriesGenuineError: {
+          ticker: 'SNDK',
+          date: '2026-05-07',
+          error: 'flow store down',
+        },
+      });
+      const sentryModule = await import('../_lib/sentry.js');
+      expect(sentryModule.Sentry.captureException).toHaveBeenCalledWith(
+        'flow store down',
+        expect.objectContaining({
+          level: 'error',
+          fingerprint: ['detect-silent-boom', 'flow-series-error'],
+        }),
+      );
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({
+          err: 'flow store down',
+          firstFlowSeriesGenuineError: {
+            ticker: 'SNDK',
+            date: '2026-05-07',
+            error: 'flow store down',
+          },
+        }),
+        FLOW_ERROR_MSG,
+      );
     });
 
     // One flow row before the fixture's 13:20 spike bucket.

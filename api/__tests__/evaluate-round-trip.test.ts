@@ -77,6 +77,8 @@ function sqlText(call: unknown[] | undefined): string {
 function routeSql(opts: {
   eligible: ReturnType<typeof eligibleRows>;
   onAgg?: (chunkIndex: number) => Error | undefined;
+  /** True for a chunk whose aggregation answers with no rows at all. */
+  emptyAgg?: (chunkIndex: number) => boolean;
   failUpdate?: Error;
 }) {
   let aggCalls = 0;
@@ -84,8 +86,10 @@ function routeSql(opts: {
     (strings: readonly string[], ...values: unknown[]) => {
       const text = strings.join('');
       if (text.includes('LEFT JOIN LATERAL')) {
-        const aggError = opts.onAgg?.(aggCalls++);
+        const chunkIndex = aggCalls++;
+        const aggError = opts.onAgg?.(chunkIndex);
         if (aggError) return Promise.reject(aggError);
+        if (opts.emptyAgg?.(chunkIndex)) return Promise.resolve([]);
         const ids = values[0] as number[];
         const sources = values[1] as Source[];
         const dtes = values[4] as number[];
@@ -681,6 +685,31 @@ describe('evaluate-round-trip handler', () => {
         ['silent_boom_alerts', Array.from({ length: 30 }, (_, i) => 1001 + i)],
       ]);
       expect(res._json).toMatchObject({ evaluated: 30, deferred: 150 });
+    });
+
+    it('writes nothing for a chunk whose aggregation returns no rows, and still evaluates the next chunk', async () => {
+      // The aggregation answers one row per alert, so an empty answer is not
+      // expected; the run must still skip that chunk's UPDATE (an UPDATE with
+      // empty arrays) and carry on, reporting only what it evaluated.
+      routeSql({
+        eligible: eligibleRows('lottery', 150),
+        emptyAgg: (chunk) => chunk === 0,
+      });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(aggregatedIds()).toEqual([idRange(1, 100), idRange(101, 150)]);
+      expect(updates()).toEqual([['lottery_finder_fires', idRange(101, 150)]]);
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'success',
+        rows: 50,
+        eligible: 150,
+        evaluated: 50,
+        noFlow: 0,
+        deferred: 0,
+      });
     });
 
     it('bounds every DB call so the worst case fits the 60 s maxDuration', async () => {

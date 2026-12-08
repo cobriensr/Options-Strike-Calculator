@@ -8,6 +8,7 @@ import {
   expectAllGexBindsNull,
   extractAllInsertBinds,
   extractInsertBinds,
+  GEX_BIND_COLUMNS,
 } from './insert-binds';
 import {
   createSqlRouter,
@@ -117,7 +118,8 @@ const insertFor =
 // arguments a query is given (vi.fn(impl) keeps impl across resetAllMocks).
 // The real isRetryableDbError / TransientDbError stay, so the flow-series
 // and Take-It failure paths classify transient vs genuine against the
-// actual DB_RETRYABLE_RX.
+// actual DB_RETRYABLE_RX. isRetryableDbError is a spy over the real one, so
+// a test can class a value the real classifier never would (a non-Error).
 const mockWithDbRetry = vi.hoisted(() =>
   vi.fn<
     (
@@ -133,7 +135,7 @@ vi.mock('../_lib/db.js', async () => {
   return {
     getDb: vi.fn(() => mockSql),
     withDbRetry: mockWithDbRetry,
-    isRetryableDbError: actual.isRetryableDbError,
+    isRetryableDbError: vi.fn(actual.isRetryableDbError),
     TransientDbError: actual.TransientDbError,
   };
 });
@@ -328,7 +330,7 @@ import { loadedWeights } from './loaded-lottery-weights.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import { AXIOM_TOP_LEVEL_KEYS } from '../_lib/axiom-fields.js';
 import { cronGuard as realCronGuard } from '../_lib/cron-helpers.js';
-import { TransientDbError } from '../_lib/db.js';
+import { isRetryableDbError, TransientDbError } from '../_lib/db.js';
 import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
 import { readWinRateCache } from '../_lib/takeit-winrate-cache.js';
@@ -340,6 +342,11 @@ import { BundleSchemaError } from '../_lib/takeit-score.js';
 const { fetchStockCandles1m: realFetchStockCandles1m } = await vi.importActual<
   typeof import('../_lib/uw-stock-candles.js')
 >('../_lib/uw-stock-candles.js');
+
+// The real classifier under the isRetryableDbError spy, for a test that adds
+// one more value to what counts as a Neon blip.
+const { isRetryableDbError: realIsRetryableDbError } =
+  await vi.importActual<typeof import('../_lib/db.js')>('../_lib/db.js');
 
 const GUARD = { apiKey: 'test-uw-key', today: '2026-05-01' };
 
@@ -744,6 +751,63 @@ describe('detect-lottery-fires handler', () => {
     expect(inlined).not.toContain('round_trip_score_deduct');
   });
 
+  it.each([
+    ['an Error', new Error('monitor down')],
+    // No message to read: the log line carries String(value).
+    ['a rejection that is not an Error', 'monitor down'],
+  ])(
+    'logs a failed feed-tier monitor query (%s) as non-fatal: the fires are written and the run stays success',
+    async (_label, failure) => {
+      stageTicks(fireableSndkStream());
+      router.on('insert', [{ id: 42 }]);
+      router.on('tierMonitor', () => Promise.reject(failure));
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'success',
+        rows: 1,
+        inserted: 1,
+        feedTier1: 0,
+        feedTier2: 0,
+        feedTier3: 0,
+      });
+      expect(logger.warn).toHaveBeenCalledWith(
+        { err: 'monitor down' },
+        'detect-lottery-fires: feed-tier monitor query failed (non-fatal)',
+      );
+      // Best-effort monitor: a failure here is logged, not paged.
+      expect(Sentry.captureException).not.toHaveBeenCalledWith(
+        failure,
+        expect.anything(),
+      );
+    },
+  );
+
+  it('reads a nullish feed-tier monitor answer as no fires today, not as a failure', async () => {
+    stageTicks(fireableSndkStream());
+    router.on('insert', [{ id: 42 }]);
+    // The driver always answers an array; this pins the guard on the answer.
+    router.on('tierMonitor', () => undefined as never);
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._json).toMatchObject({
+      status: 'success',
+      inserted: 1,
+      feedTier1: 0,
+      feedTier2: 0,
+      feedTier3: 0,
+    });
+    expect(logger.warn).not.toHaveBeenCalledWith(
+      expect.anything(),
+      'detect-lottery-fires: feed-tier monitor query failed (non-fatal)',
+    );
+  });
+
   it('persists scoreLotteryV2() output on the inserted row', async () => {
     // Same fixture as the basic insert test. V2 score is null here
     // because the ticker_flow_snapshot returns [] → cumNcpAtFire and
@@ -1002,6 +1066,12 @@ describe('detect-lottery-fires handler', () => {
             new SyntaxError('Unexpected token < in JSON at position 0'),
           ),
         'Unexpected token < in JSON at position 0',
+      ],
+      [
+        // Not an Error, so there is no message: the report reads String(value).
+        'a rejection that is not an Error',
+        () => mockUwFetch.mockRejectedValue('uw offline'),
+        'uw offline',
       ],
     ])(
       'surfaces %s, still writes the fire with a null range_pos, and reports partial',
@@ -1639,6 +1709,97 @@ describe('detect-lottery-fires handler', () => {
     expect(binds.get('direction_gated')).toBe(false); // otm null → ungated
   });
 
+  it('reads the newest flow_data row of a source when the window holds several', async () => {
+    stageTicks(fireableSndkStream());
+    // The query orders by timestamp DESC, so the first row of a source is its
+    // newest; the older one (ncp 9000, npp 1) must not replace it.
+    router.on('flowData', [
+      { source: 'market_tide', ncp: '500', npp: '300' },
+      { source: 'market_tide', ncp: '9000', npp: '1' },
+    ]);
+    router.on('insert', [{ id: 42 }]);
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._status).toBe(200);
+    const binds = extractInsertBinds(mockSql, 'lottery_finder_fires');
+    expect(binds.get('mkt_tide_ncp')).toBe(500);
+    expect(binds.get('mkt_tide_npp')).toBe(300);
+    expect(binds.get('mkt_tide_diff')).toBe(200); // newest: 500 - 300, not 8999
+  });
+
+  it('binds every macro value the snapshot found: SPX flow, 0DTE flow, SPX spot exposures and the nearest strike row', async () => {
+    // SPY is a strike ticker, so strike_exposures runs next to flow_data and
+    // spot_exposures; the other tests here only pin the null forms and the
+    // tide and ETF diffs.
+    stageTicks(
+      fireableSndkStream().map((t) => ({
+        ...t,
+        ticker: 'SPY',
+        option_chain: 'SPY260501C00500000',
+        strike: 500,
+        underlying_price: 500,
+      })),
+    );
+    router.on('flowData', [
+      { source: 'spx_flow', ncp: '800', npp: '300' },
+      { source: 'zero_dte_greek_flow', ncp: '50', npp: '20' },
+    ]);
+    // Neon hands NUMERIC back as a string.
+    router.on('spotExposures', [
+      {
+        gamma_oi: '1.5e9',
+        gamma_vol: '2.5e9',
+        charm_oi: '-3e8',
+        vanna_oi: '4e8',
+      },
+    ]);
+    router.on('strikeExposures', [
+      {
+        strike: '500',
+        call_minus_put: '7e8',
+        call_ask_minus_bid: '1e8',
+        put_ask_minus_bid: '-2e8',
+      },
+    ]);
+    router.on('insert', [{ id: 1 }]);
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({ status: 'success', rows: 1 });
+    const binds = extractInsertBinds(mockSql, 'lottery_finder_fires');
+    expect(
+      Object.fromEntries(
+        [
+          'spx_flow_diff',
+          'zero_dte_diff',
+          'spx_spot_gamma_oi',
+          'spx_spot_gamma_vol',
+          'spx_spot_charm_oi',
+          'spx_spot_vanna_oi',
+          'gex_strike_call_minus_put',
+          'gex_strike_call_ask_minus_bid',
+          'gex_strike_put_ask_minus_bid',
+          'gex_strike_actual_strike',
+        ].map((column) => [column, binds.get(column)]),
+      ),
+    ).toEqual({
+      spx_flow_diff: 500, // 800 - 300
+      zero_dte_diff: 30, // 50 - 20
+      spx_spot_gamma_oi: 1.5e9,
+      spx_spot_gamma_vol: 2.5e9,
+      spx_spot_charm_oi: -3e8,
+      spx_spot_vanna_oi: 4e8,
+      gex_strike_call_minus_put: 7e8,
+      gex_strike_call_ask_minus_bid: 1e8,
+      gex_strike_put_ask_minus_bid: -2e8,
+      gex_strike_actual_strike: 500,
+    });
+  });
+
   it('stores the real spy_etf_diff and qqq_etf_diff on the fire and hands them unpinned to scoreLottery (the Take-It pin lives in featuresForLottery, F17)', async () => {
     // Spec: docs/superpowers/specs/live-data-integrity-2026-11-06.md (F17,
     // open question 3). Scoring feeds 0 for both diffs, but the
@@ -1739,6 +1900,33 @@ describe('detect-lottery-fires handler', () => {
       priorFires: 1,
       tierMonitor: 1,
     });
+  });
+
+  it('skips a chain whose prints carry no open interest, counted apart from the short chains', async () => {
+    // Six prints clear PER_CHAIN_MIN_PRINTS, but the scan leaves g.oi at 0
+    // when no print carries open interest, and a vol/OI ratio over 0 is not
+    // defined. tick() turns a null open_interest into 1000, so use 0.
+    stageTicks(fireableSndkStream().map((t) => ({ ...t, open_interest: 0 })));
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      rows: 0,
+      skippedShort: 0,
+      skippedNoOi: 1,
+      totalFires: 0,
+      inserted: 0,
+    });
+    // Dropped before detection: no flow series, macro lookup or INSERT.
+    expect(router.counts()).toEqual({
+      ticks: TICK_SLICES,
+      priorFires: 1,
+      tierMonitor: 1,
+    });
+    expect(extractAllInsertBinds(mockSql, 'lottery_finder_fires')).toEqual([]);
   });
 
   it('skips OUT_OF_UNIVERSE chains (e.g. unknown ticker)', async () => {
@@ -2637,6 +2825,47 @@ describe('detect-lottery-fires handler', () => {
       }
     });
 
+    it('names a lookup that rejects with a non-Error by its text, pages it at error level, and still writes the fire', async () => {
+      // A rejection that is not an Error has no message to read: the report
+      // carries String(value), and it is never classed as a Neon blip.
+      mockLookupAnchorLegs.mockRejectedValue('anchor down');
+      stageOneSndkFire(42);
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        rows: 1,
+        inserted: 1,
+        anchorsFound: 0,
+        anchorsMissing: 0,
+        anchorLookupFailures: 1,
+        anchorLookupError: 'anchor down',
+      });
+      expect(
+        anchorBinds(extractInsertBinds(mockSql, 'lottery_finder_fires')),
+      ).toEqual(ALL_NULL);
+
+      const captures = anchorFailedCaptures();
+      expect(captures).toHaveLength(1);
+      expect(captures[0]![0]).toBe('anchor down');
+      expect(captures[0]![1]).toMatchObject({
+        level: 'error',
+        fingerprint: ['detect-lottery-fires', ANCHOR_FAILED],
+        extra: { fires: 1 },
+      });
+      expect(logger.error).toHaveBeenCalledWith(
+        { err: 'anchor down', fires: 1, transient: false },
+        expect.stringContaining(ANCHOR_FAILED),
+      );
+      expect(logger.warn).not.toHaveBeenCalledWith(
+        expect.objectContaining({ err: 'anchor down' }),
+        expect.anything(),
+      );
+    });
+
     it('reports a lookup that exhausted its retries on a Neon blip at warning level, and still reports partial', async () => {
       const blip = new TransientDbError(new Error('fetch failed'));
       mockLookupAnchorLegs.mockRejectedValue(blip);
@@ -2879,6 +3108,53 @@ describe('detect-lottery-fires handler', () => {
 
     expect(mockGetLatestGexbotSnapshotAt).not.toHaveBeenCalled();
     expectAllGexBindsNull(extractInsertBinds(mockSql, 'lottery_finder_fires'));
+  });
+
+  it('binds the GexBot snapshot found at the fire time into the gex_* columns and counts a hit', async () => {
+    mockGetLatestGexbotSnapshotAt.mockResolvedValue({
+      oneCvroflow: 1.5,
+      netPutDex: -2.5,
+      oneDexoflow: 3.5,
+      oneGexoflow: 4.5,
+      zcvr: 0.5,
+      zeroGamma: 1160,
+      spot: 1170,
+      capturedAt: new Date('2026-05-01T13:31:00Z'),
+    });
+    stageTicks(fireableSndkStream());
+    router.on('insert', [{ id: 42 }]);
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      rows: 1,
+      gexHits: 1,
+      gexMisses: 0,
+      gexOutOfUniverse: 0,
+      gexLookupFailures: 0,
+    });
+    const binds = extractInsertBinds(mockSql, 'lottery_finder_fires');
+    // Asked for the mapped ticker at the fire's own trigger time.
+    expect(binds.get('trigger_time_ct')).toBe('2026-05-01T13:32:00.000Z');
+    expect(mockGetLatestGexbotSnapshotAt).toHaveBeenCalledExactlyOnceWith(
+      'SNDK',
+      new Date('2026-05-01T13:32:00Z'),
+    );
+    expect(
+      Object.fromEntries(GEX_BIND_COLUMNS.map((col) => [col, binds.get(col)])),
+    ).toEqual({
+      gex_one_cvroflow: 1.5,
+      gex_net_put_dex: -2.5,
+      gex_one_dexoflow: 3.5,
+      gex_one_gexoflow: 4.5,
+      gex_zcvr: 0.5,
+      gex_zero_gamma: 1160,
+      gex_spot: 1170,
+      gex_captured_at: '2026-05-01T13:31:00.000Z',
+    });
   });
 
   it('fails open and binds NULL gex_* when the snapshot lookup throws, and reports partial', async () => {
@@ -3253,6 +3529,65 @@ describe('detect-lottery-fires handler', () => {
     // independent of Map iteration order.
     expect(allBinds[0]!.get('cluster_bonus')).toBe(1);
     expect(allBinds[1]!.get('cluster_bonus')).toBe(1);
+  });
+
+  // The tiers of applyClusterBonus, by the number of distinct tier1 tickers in
+  // the ±5 min window (self included): 1 → 0, 2 → 1 (the test above), 3-4 → 2
+  // (the empirical peak), 5+ → 1 (the signal dilutes back toward baseline).
+  // Mode A tickers, so each stream fires the way SNDK's does.
+  it.each([
+    [3, 2],
+    [4, 2],
+    [5, 1],
+  ])(
+    'gives each of %i co-firing tier1 tickers a cluster bonus of %i',
+    async (count, bonus) => {
+      mockScoreLotteryV2.override = 12; // tier1 (>= t1)
+      const tickers = ['SNDK', 'RKLB', 'TSLA', 'ARM', 'OKLO'].slice(0, count);
+      stageTicks(
+        tickers.flatMap((ticker) =>
+          streamFor(ticker, `${ticker}260501C01175000`),
+        ),
+      );
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(res._status).toBe(200);
+      const allBinds = extractAllInsertBinds(mockSql, 'lottery_finder_fires');
+      expect(allBinds.map((b) => b.get('underlying_symbol'))).toEqual(tickers);
+      expect(allBinds.map((b) => b.get('score'))).toEqual(
+        tickers.map(() => 12),
+      );
+      expect(allBinds.map((b) => b.get('cluster_bonus'))).toEqual(
+        tickers.map(() => bonus),
+      );
+    },
+  );
+
+  it('gives no cluster bonus to tier1 tickers whose fires are more than 5 min apart', async () => {
+    mockScoreLotteryV2.override = 12; // both tier1 (>= t1)
+    // RKLB's prints, and so its fire, come 10 minutes after SNDK's: outside
+    // the ±5 min window, so each is alone in its own cluster.
+    const lateRklb = streamFor('RKLB', 'RKLB260501C01175000').map((t) => ({
+      ...t,
+      executed_at: new Date(
+        Date.parse(t.executed_at) + 10 * 60_000,
+      ).toISOString(),
+    }));
+    stageTicks([...fireableSndkStream(), ...lateRklb]);
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._status).toBe(200);
+    const allBinds = extractAllInsertBinds(mockSql, 'lottery_finder_fires');
+    expect(allBinds.map((b) => b.get('underlying_symbol'))).toEqual([
+      'SNDK',
+      'RKLB',
+    ]);
+    expect(allBinds.map((b) => b.get('score'))).toEqual([12, 12]);
+    expect(allBinds.map((b) => b.get('cluster_bonus'))).toEqual([0, 0]);
   });
 
   // Phase 4 (plan 2026-11-05-nightly-pipeline-phase4, D5/D8/D9): the cron
@@ -4535,6 +4870,113 @@ describe('detect-lottery-fires handler', () => {
       // Not the transient report.
       expect(mockSentryCaptureMessage).not.toHaveBeenCalledWith(
         FLOW_FAILED_MSG,
+        expect.anything(),
+      );
+    });
+
+    it('names a genuine flow-series failure that is not an Error by its text, fails the run, and still writes the fire', async () => {
+      // A rejection that is not an Error has no message: the run payload and
+      // both reports carry String(value). It is not a DeadlineError and not a
+      // Neon blip, so it counts as genuine and never opens the breaker.
+      stageTicks(fireableSndkStream());
+      router.on('flowSeries', () => Promise.reject('bad flow query'));
+      router.on('insert', [{ id: 42 }]);
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'error',
+        rows: 1,
+        inserted: 1,
+        flowSeriesFailures: 0,
+        flowSeriesSkippedBreaker: 0,
+        flowSeriesGenuineFailures: 1,
+        firstFlowSeriesGenuineError: {
+          ticker: 'SNDK',
+          date: '2026-05-01',
+          error: 'bad flow query',
+        },
+      });
+      const binds = extractInsertBinds(mockSql, 'lottery_finder_fires');
+      expect(binds.get('cum_ncp_at_fire')).toBeNull();
+
+      const captures = vi
+        .mocked(Sentry.captureException)
+        .mock.calls.filter((call) => call[0] === 'bad flow query');
+      expect(captures).toHaveLength(1);
+      expect(captures[0]![1]).toMatchObject({
+        level: 'error',
+        fingerprint: ['detect-lottery-fires', 'flow-series-error'],
+        extra: {
+          flowSeriesGenuineFailures: 1,
+          firstFlowSeriesGenuineError: {
+            ticker: 'SNDK',
+            date: '2026-05-01',
+            error: 'bad flow query',
+          },
+        },
+      });
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({
+          err: 'bad flow query',
+          flowSeriesGenuineFailures: 1,
+          firstFlowSeriesGenuineError: expect.objectContaining({
+            error: 'bad flow query',
+          }),
+        }),
+        FLOW_ERROR_MSG,
+      );
+      // Not the transient report.
+      expect(mockSentryCaptureMessage).not.toHaveBeenCalledWith(
+        FLOW_FAILED_MSG,
+        expect.anything(),
+      );
+    });
+
+    it('names a transient flow-series failure that is not an Error by its text, and counts it toward the breaker', async () => {
+      // The real classifier calls only an Error a Neon blip, so a string is
+      // classed transient here, through the spy on it. This pins what the
+      // report reads when a transient failure carries no message.
+      vi.mocked(isRetryableDbError).mockImplementation(
+        (err) => err === 'db blip' || realIsRetryableDbError(err),
+      );
+      stageTicks(fireableSndkStream());
+      router.on('flowSeries', () => Promise.reject('db blip'));
+      router.on('insert', [{ id: 42 }]);
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        inserted: 1,
+        flowSeriesFailures: 1,
+        flowSeriesSkippedBreaker: 0,
+        flowSeriesGenuineFailures: 0,
+        firstFlowSeriesError: {
+          ticker: 'SNDK',
+          date: '2026-05-01',
+          error: 'db blip',
+        },
+      });
+      expect(mockSentryCaptureMessage).toHaveBeenCalledWith(
+        FLOW_FAILED_MSG,
+        expect.objectContaining({
+          extra: expect.objectContaining({
+            flowSeriesFailures: 1,
+            firstFlowSeriesError: {
+              ticker: 'SNDK',
+              date: '2026-05-01',
+              error: 'db blip',
+            },
+          }),
+        }),
+      );
+      // Transient, so not the genuine-error page.
+      expect(Sentry.captureException).not.toHaveBeenCalledWith(
+        'db blip',
         expect.anything(),
       );
     });
