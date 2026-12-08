@@ -18,11 +18,13 @@ FULL_LOTTERY = (
     "flow-alerts,off_lit_trades,option_trades_lottery,net_flow_lottery,gex_strike_expiry_lottery"
 )
 
-# Production WS_CHANNELS (Railway, checked 2026-10-29; see README "Channels").
+# Production WS_CHANNELS (Railway, checked 2026-10-29, plus futures_blocks, which is
+# in production since 2026-12-07; see README "Channels"). It is the list WITHOUT
+# periscope:SPX, the channel the Periscope tests add.
 PRODUCTION = (
     "flow-alerts,off_lit_trades,option_trades_lottery,gex_strike_expiry:SPY,"
     "gex_strike_expiry:QQQ,gex_strike_expiry:SPX,gex_strike_expiry:NDX,"
-    "net_flow_lottery,gex_strike_expiry_lottery,futures_trades"
+    "net_flow_lottery,gex_strike_expiry_lottery,futures_trades,futures_blocks"
 )
 
 
@@ -135,8 +137,8 @@ class TestRedundantOptionTradeShards:
 
     def test_off_gives_todays_six_shards_exactly(self):
         shards = _settings(PRODUCTION).channel_shards
-        assert [len(s) for s in shards] == [45, 44, 45, 43, 45, 41]
-        # conn0-conn5: option_trades 45 + 41 (+ the 3 globals), gex 45 + 43,
+        assert [len(s) for s in shards] == [45, 45, 45, 43, 45, 41]
+        # conn0-conn5: option_trades 45 + 41 (+ the 4 globals), gex 45 + 43,
         # net_flow 45 + 41 (README, Architecture).
         families = [{c.split(":", 1)[0] for c in s if ":" in c} for s in shards]
         assert families == [
@@ -147,7 +149,9 @@ class TestRedundantOptionTradeShards:
             {"net_flow"},
             {"net_flow"},
         ]
-        assert {"flow-alerts", "off_lit_trades", "futures_trades"} <= set(shards[1])
+        assert {"flow-alerts", "off_lit_trades", "futures_trades", "futures_blocks"} <= set(
+            shards[1]
+        )
 
     def test_on_appends_two_mirrors_after_the_unchanged_six(self):
         off = _settings(PRODUCTION).channel_shards
@@ -156,6 +160,15 @@ class TestRedundantOptionTradeShards:
         assert len(on) == 8
         assert on[:6] == off  # conn0-conn5: same channels, same order
         assert [len(s) for s in on[6:]] == [45, 41]  # conn6, conn7
+
+    def test_periscope_gets_its_own_shard_before_the_mirrors(self):
+        without = _settings(PRODUCTION, mirrors=True).channel_shards
+        with_periscope = _settings(PRODUCTION + ",periscope:SPX", mirrors=True).channel_shards
+
+        assert len(with_periscope) == 9  # inside UW's 10-connection cap
+        assert with_periscope[:6] == without[:6]  # conn0-conn5 unchanged
+        assert with_periscope[6] == ["periscope:SPX"]  # conn6, alone
+        assert with_periscope[7:] == without[6:]  # the mirrors move to conn7 and conn8
 
     def test_mirrors_hold_only_per_ticker_option_trades_and_no_globals(self):
         on = _settings(PRODUCTION, mirrors=True)

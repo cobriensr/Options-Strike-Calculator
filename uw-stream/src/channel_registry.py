@@ -75,6 +75,8 @@ PREFIX_CHANNEL_NAMES: frozenset[str] = frozenset(
         "option_trades:",
         "gex_strike_expiry:",
         "net_flow:",
+        # UW Periscope: ``periscope:SPX`` alone on its own shard (PeriscopeHandler).
+        "periscope:",
     },
 )
 
@@ -140,6 +142,7 @@ def handler_class_for_channel(channel: str) -> type[Handler]:
     from handlers.net_flow import NetFlowHandler
     from handlers.off_lit_trades import OffLitTradesHandler
     from handlers.option_trades import OptionTradesHandler
+    from handlers.periscope import PeriscopeHandler
 
     exact: dict[str, type[Handler]] = {
         "flow-alerts": FlowAlertsHandler,
@@ -164,6 +167,7 @@ def handler_class_for_channel(channel: str) -> type[Handler]:
         "option_trades:": OptionTradesHandler,
         "gex_strike_expiry:": GexStrikeExpiryHandler,
         "net_flow:": NetFlowHandler,
+        "periscope:": PeriscopeHandler,
     }
     for p, handler_cls in prefix.items():
         if channel.startswith(p) and len(channel) > len(p):

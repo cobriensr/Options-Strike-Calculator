@@ -20,6 +20,8 @@ import main
 import notify
 import socket_stats
 import ws_lease
+from handlers.base import Handler
+from handlers.periscope import PeriscopeHandler
 
 # The longest a test lets ``main._run`` take. A run ends when the test sends SIGTERM and
 # ``_shutdown`` finishes in well under a second; a regression there (a changed signature,
@@ -1191,6 +1193,60 @@ async def test_run_starts_the_stuck_socket_watchdog_with_the_connectors_by_name(
     assert list(connectors) == ["conn0", "conn1"]
     assert list(connectors.values()) == built
     assert events == ["started", "cancelled"]
+
+
+class _QuietHandler(Handler):
+    """A handler that takes nothing: stands in for every non-Periscope handler."""
+
+    def _transform(self, payload: dict) -> tuple | None:
+        return None
+
+    async def _flush(self, rows: list[tuple]) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_run_binds_periscope_reconnect_to_its_shards_connector(
+    _reset_notify_state, monkeypatch
+):
+    _stub_pipeline(monkeypatch)
+    # option_trades:SPY fills conn0 and periscope:SPX stands alone on conn1.
+    monkeypatch.setattr(main.settings, "ws_channels", "option_trades:SPY,periscope:SPX")
+    monkeypatch.setattr(main.settings, "ws_redundant_option_trades", False)
+    other = _QuietHandler(name="other")
+    periscope = PeriscopeHandler()
+    assert periscope.reconnect is None
+    built: list = []
+
+    class _RecordingConnector:
+        def __init__(self, *_a, **kwargs) -> None:
+            self.name = kwargs["name"]
+            self.channels = kwargs["channels"]
+            built.append(self)
+
+        def abort(self) -> None: ...
+
+        def force_reconnect(self, reason: str) -> bool:
+            return True
+
+        async def run(self) -> None:
+            await asyncio.sleep(3600)
+
+    monkeypatch.setattr(main, "Connector", _RecordingConnector)
+    monkeypatch.setattr(
+        main,
+        "_build_handlers",
+        lambda _channels: {"option_trades:SPY": other, "periscope:SPX": periscope},
+    )
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert [c.channels for c in built] == [["option_trades:SPY"], ["periscope:SPX"]]
+    # The connector whose shard holds periscope:SPX, and no other.
+    assert periscope.reconnect == built[1].force_reconnect
+    assert periscope.reconnect != built[0].force_reconnect
+    assert not hasattr(other, "reconnect")
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,752 @@
+"""periscope:SPX channel handler.
+
+Assembles UW's Market Maker Periscope snapshots (gamma, charm and vanna per
+strike and expiry) from the frames of each delivery and writes the front two
+expiries of the snapshots inside the Neon window to ``ws_periscope_snapshots``
+and ``ws_periscope_expiries`` (API migration #217). Spec:
+docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md, "Phase 1c".
+
+Frame shape (UW docs; UW's example repo ``ws-stream-periscope-greek-exposure``):
+
+    ["periscope:SPX", {"ticker": "SPX", "timestamp": 1726670396000,
+                       "total_rows": 16386, "has_more": true,
+                       "rows": [{"strike": "5200", "expiry": "2026-12-18",
+                                 "gamma": 1234.5, "charm": -12.3, "vanna": 4.5}, ...]}]
+
+One snapshot per minute arrives as up to ~30 frames of at most 1,024 rows,
+all within about 0.1 s and sharing one ``timestamp``; the last has
+``has_more = false``. After a fresh join UW restarts the current snapshot, so
+rows already received arrive again.
+
+How a frame is folded in, per ticker (``_fold``):
+
+1. Its snapshot is in flight: add the rows.
+2. Its key is newer than the newest seen: start a new snapshot and finalize
+   every older one in flight as ``superseded``.
+3. Its key equals the newest, which was finalized incomplete and not
+   re-opened: re-open it with the rows it already held (a replay after a
+   rejoin, or the tail of a replay the reaper cut short) and add the frame.
+4. Anything else is dropped and counted in ``dupes_dropped``: without this,
+   late frames of an old snapshot interleaved with a newer one would re-open
+   it again and again and write a string of partial versions.
+
+A snapshot is finalized when its last frame arrives (``closed``), when a newer
+one starts (``superseded``), when it has been in flight longer than
+``INFLIGHT_STALE_S`` (``stale``, from the reaper in ``_on_tick`` and at the
+start of every ``_flush``) or at shutdown (``drain``). The age of a snapshot
+re-opened by rule 3 counts from the frame that re-opened it, not from its
+first frame: the first frame is minutes old by then, and measured from it the
+reaper would cut every replayed tail short.
+
+Nothing here is retried on a failed write: the next minute's snapshot is
+independent, and a gap shows in the header table. ``flush_concurrency`` stays
+1, so ``_flush``, ``_on_tick`` and the drain run one at a time and the
+assembly state needs no lock.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import db
+import memory_stats
+from handlers.base import Handler
+from logger_setup import log, rate_limited_log
+from market_calendar import EARLY_CLOSE_DATES, MARKET_CLOSED_DATES
+from sentry_setup import capture_exception, capture_message
+from state import state
+from utils import timestamps
+
+# The tickers captured (owner, 2026-10-02: SPX only). Adding one is a
+# WS_CHANNELS entry plus a name here.
+PERISCOPE_TICKERS: frozenset[str] = frozenset({"SPX"})
+
+# Expiries written to Neon per snapshot: the 0DTE and the next (87% of |charm|).
+FRONT_EXPIRY_RANKS = 2
+
+# Frames the queue holds. A parsed 1,024-row frame is ~0.37 MB, so this is also a
+# memory bound (~24 MB); the service's backpressure policy applies when it fills.
+PERISCOPE_QUEUE_SIZE = 64
+
+# A snapshot's frames land within ~0.1 s; three missed minutes is a lost tail.
+INFLIGHT_STALE_S = 180
+
+# Finalized keys remembered per ticker, for rules 3 and 4.
+RECENT_FINALIZED_PER_TICKER = 4
+
+# No snapshot closed for this long: self-heal (always) and the stale alert (in its hours).
+STALE_ALERT_MIN = 5
+# At most one forced reconnect per this many seconds.
+RECONNECT_COOLDOWN_S = 900
+# At most one stale alert, and one incomplete alert, per this many seconds.
+STALE_ALERT_REPEAT_S = 1800
+INCOMPLETE_ALERT_WINDOW_S = 900
+
+_CT = ZoneInfo("America/Chicago")
+_ET = ZoneInfo("America/New_York")
+
+# The Neon window runs from 08:00 CT to 15 minutes after the close (15:15 CT, or
+# 12:15 CT on an early-close day), on trading days, by the snapshot's timestamp.
+_NEON_WINDOW_START_MIN = 8 * 60
+_NEON_WINDOW_AFTER_CLOSE_MIN = 15
+_FULL_DAY_CLOSE_HOUR_ET = 16
+
+# The stale alert runs from 07:00 CT to 5 minutes past the window's end.
+_STALE_ALERT_START_MIN = 7 * 60
+_STALE_ALERT_AFTER_WINDOW_MIN = 5
+
+# float4's range: asyncpg refuses a larger value, which would fail the whole snapshot.
+_FLOAT4_MAX = 3.4028234663852886e38
+_INT32_MAX = 2**31 - 1
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_ONE_MS = timedelta(milliseconds=1)
+
+# The reason handed to ``reconnect``; the connector's disconnect line carries it.
+_RECONNECT_REASON = "periscope_silent"
+
+# What the finalized line says about the write.
+_WRITTEN = "yes"
+_GUARD = "no (guard)"
+_FAILED = "no (db error)"
+_OUTSIDE = "no (outside window)"
+
+_Values = tuple[float, float, float]
+
+
+def _now() -> datetime:
+    """Wall-clock UTC. Module-level so tests patch it (receipt times, ages, alert hours)."""
+    return datetime.now(UTC)
+
+
+def _window_minutes(day: date) -> tuple[int, int] | None:
+    """(first, last) minute of the day, in CT, of the Neon window on ``day``.
+
+    None when ``day`` is not a trading day: a weekend or a NYSE closure. The end is
+    15 minutes after the close, the close read in ET and converted so that daylight
+    saving needs no handling here.
+    """
+    iso = day.isoformat()
+    if day.weekday() >= 5 or iso in MARKET_CLOSED_DATES:
+        return None
+    close_hour = EARLY_CLOSE_DATES.get(iso, _FULL_DAY_CLOSE_HOUR_ET)
+    close = datetime(day.year, day.month, day.day, close_hour, tzinfo=_ET).astimezone(_CT)
+    return _NEON_WINDOW_START_MIN, close.hour * 60 + close.minute + _NEON_WINDOW_AFTER_CLOSE_MIN
+
+
+def in_neon_window(snapshot_ts: datetime) -> bool:
+    """Whether a snapshot stamped ``snapshot_ts`` (an aware instant) is written to Neon.
+
+    08:00 CT to 15:15 CT inclusive on a trading day, to 12:15 CT on an early close.
+    """
+    ct = snapshot_ts.astimezone(_CT)
+    bounds = _window_minutes(ct.date())
+    if bounds is None:
+        return False
+    return bounds[0] <= ct.hour * 60 + ct.minute <= bounds[1]
+
+
+def _in_stale_alert_hours(now: datetime) -> bool:
+    ct = now.astimezone(_CT)
+    bounds = _window_minutes(ct.date())
+    if bounds is None:
+        return False
+    last = bounds[1] + _STALE_ALERT_AFTER_WINDOW_MIN
+    return _STALE_ALERT_START_MIN <= ct.hour * 60 + ct.minute <= last
+
+
+def _to_ms(moment: datetime) -> int:
+    return (moment - _EPOCH) // _ONE_MS
+
+
+def _from_ms(ms: int) -> datetime:
+    return _EPOCH + timedelta(milliseconds=ms)
+
+
+@dataclass(slots=True)
+class _Snapshot:
+    """One snapshot being assembled: its rows keyed by (expiry, strike)."""
+
+    ticker: str
+    snapshot_ms: int
+    snapshot_ts: datetime
+    total_rows: int  # the first frame's value; a later frame's is a frame problem
+    first_frame_at: datetime  # receipt of the first frame: kept across a re-open
+    received_at: datetime  # receipt of the latest frame: "known at"
+    inflight_since: datetime  # the reaper's clock: the first frame, or the re-open
+    rows: dict[tuple[date, float], _Values] = field(default_factory=dict)
+    frames: int = 0
+    invalid_rows: int = 0
+    repeated_rows: int = 0
+    frame_problems: int = 0
+    last_frame_seen: bool = False
+
+
+@dataclass(slots=True)
+class _Finalized:
+    """A recent finalized key. ``kept`` holds the rows of the newest key when it was
+    finalized incomplete, so rule 3 can re-open it; None for every other key."""
+
+    complete: bool
+    kept: _Snapshot | None
+
+
+@dataclass(slots=True)
+class _TickerState:
+    newest_ms: int | None = None
+    inflight: dict[int, _Snapshot] = field(default_factory=dict)
+    recent: dict[int, _Finalized] = field(default_factory=dict)
+
+
+class PeriscopeHandler(Handler):
+    """periscope:SPX → ws_periscope_snapshots / ws_periscope_expiries."""
+
+    queue_size = PERISCOPE_QUEUE_SIZE
+
+    def __init__(self) -> None:
+        super().__init__(name="periscope")
+        self._tickers: dict[str, _TickerState] = {}
+        self._error_frame_reported = False
+        # Bound by main to the force_reconnect of the connector whose shard holds
+        # this handler's channel; None until then.
+        self.reconnect: Callable[[str], bool] | None = None
+        # The last time an SPX snapshot closed (its has_more=false frame arrived);
+        # construction time until the first one, so a boot inside the alert hours
+        # waits STALE_ALERT_MIN. One timestamp each: all of this is bounded.
+        self._last_closed_at: datetime = _now()
+        self._last_heal_at: datetime | None = None
+        self._last_stale_alert_at: datetime | None = None
+        self._last_incomplete_alert_at: datetime | None = None
+        self._unbound_logged = False
+        memory_stats.register_gauge(f"{self.name}.inflight_rows", self._inflight_rows)
+
+    def _inflight_rows(self) -> int:
+        return sum(len(s.rows) for t in self._tickers.values() for s in t.inflight.values())
+
+    # ------------------------------------------------------------------
+    # Before the queue, and per frame
+    # ------------------------------------------------------------------
+    async def enqueue(self, payload: dict) -> None:
+        """Queue a payload unless its ticker is a string outside ``PERISCOPE_TICKERS``.
+
+        Only a value that parses and differs is filtered, so a payload with an
+        ``error`` key or with no ``ticker`` (UW's refused join is
+        ``["periscope:SPX", {"error": ...}]``) still reaches ``_transform``, which
+        reports it. A foreign ticker is counted in ``filtered`` (not backpressure) and
+        named in a rate-limited line, so a ``$SPX``-style surprise shows at enable time.
+        """
+        ticker = payload.get("ticker")
+        if isinstance(ticker, str) and ticker not in PERISCOPE_TICKERS:
+            state.handler(self.name).filtered += 1
+            rate_limited_log.warning(
+                scope="periscope",
+                kind="foreign_ticker",
+                message="periscope payload for a ticker outside the captured set, filtered",
+                extra={"ticker": ticker[:40]},
+            )
+            return
+        await super().enqueue(payload)
+
+    def _transform(self, payload: dict) -> tuple | None:
+        """Validate the frame envelope; the rows are parsed in ``_flush``.
+
+        Returns ``(ticker, snapshot_ms, total_rows, has_more, rows, received_at)``,
+        where ``received_at`` is when the frame came off the queue. A bad row must
+        never reject its frame, so rows are only checked to be a list here.
+        """
+        if "error" in payload:
+            self._reject_error_frame(payload)
+            return None
+        ticker = payload.get("ticker")
+        if not isinstance(ticker, str) or ticker not in PERISCOPE_TICKERS:
+            self._reject_frame("bad_ticker", "ticker missing or outside the captured set", payload)
+            return None
+        # One far-future key would become the newest and make rule 4 drop every real
+        # frame until a restart, so the stamp goes through the shared plausibility window.
+        stamp = timestamps.parse_timestamp(payload.get("timestamp"))
+        if stamp is None:
+            self._reject_frame("bad_timestamp", "timestamp missing or implausible", payload)
+            return None
+        total_rows = payload.get("total_rows")
+        if (
+            not isinstance(total_rows, int)
+            or isinstance(total_rows, bool)
+            or not 0 <= total_rows <= _INT32_MAX
+        ):
+            self._reject_frame("bad_total_rows", "total_rows is not a valid count", payload)
+            return None
+        has_more = payload.get("has_more")
+        if not isinstance(has_more, bool):
+            self._reject_frame("bad_has_more", "has_more is not a boolean", payload)
+            return None
+        rows = payload.get("rows")
+        if not isinstance(rows, list):
+            self._reject_frame("bad_rows", "rows is not a list", payload)
+            return None
+        return (ticker, _to_ms(stamp), total_rows, has_more, rows, _now())
+
+    def _reject_frame(self, kind: str, what: str, payload: dict) -> None:
+        sample = {k: payload.get(k) for k in ("ticker", "timestamp", "total_rows", "has_more")}
+        rate_limited_log.warning(
+            scope="periscope",
+            kind=kind,
+            message=f"periscope frame rejected: {what}",
+            extra={"sample": repr(sample)[:200], "rows_type": type(payload.get("rows")).__name__},
+        )
+
+    def _reject_error_frame(self, payload: dict) -> None:
+        """Log every error frame; send one Sentry event per process (``futures_blocks`` pattern)."""
+        error = repr(payload.get("error"))[:200]
+        rate_limited_log.warning(
+            scope="periscope",
+            kind="error_frame",
+            message="periscope error frame (join refused: not available on this plan?)",
+            extra={"error": error},
+        )
+        if self._error_frame_reported:
+            return
+        self._error_frame_reported = True
+        capture_message(
+            "uw-stream periscope error frame: no snapshots will arrive",
+            level="error",
+            tags={"component": "handler", "channel": self.name, "stage": "error_frame"},
+            context={"error": error},
+        )
+
+    # ------------------------------------------------------------------
+    # Assembly
+    # ------------------------------------------------------------------
+    async def _flush(self, frames: list[tuple]) -> int:
+        """Fold the frames in order; returns the number of snapshots written to Neon."""
+        written = await self._reap()
+        for frame in frames:
+            written += await self._fold(frame)
+        return written
+
+    async def _fold(self, frame: tuple) -> int:
+        ticker, snapshot_ms, total_rows, has_more, rows, received_at = frame
+        tk = self._tickers.setdefault(ticker, _TickerState())
+        written = 0
+        snap = tk.inflight.get(snapshot_ms)  # rule 1
+        if snap is None:
+            if tk.newest_ms is None or snapshot_ms > tk.newest_ms:  # rule 2
+                older = list(tk.inflight.values())
+                tk.newest_ms = snapshot_ms
+                for finalized in tk.recent.values():
+                    finalized.kept = None  # only the newest key's rows are worth keeping
+                for old in older:
+                    written += await self._finalize(tk, old, "superseded")
+                snap = _Snapshot(
+                    ticker=ticker,
+                    snapshot_ms=snapshot_ms,
+                    snapshot_ts=_from_ms(snapshot_ms),
+                    total_rows=total_rows,
+                    first_frame_at=received_at,
+                    received_at=received_at,
+                    inflight_since=received_at,
+                )
+                tk.inflight[snapshot_ms] = snap
+            else:
+                snap = self._reopen(tk, snapshot_ms, received_at)  # rule 3
+                if snap is None:  # rule 4
+                    state.handler(self.name).dupes_dropped += 1
+                    rate_limited_log.warning(
+                        scope="periscope",
+                        kind="frame_dropped",
+                        message="periscope frame dropped: snapshot already finalized or superseded",
+                        extra={"ticker": ticker, "snapshot_ts": _from_ms(snapshot_ms).isoformat()},
+                    )
+                    return written
+
+        snap.frames += 1
+        snap.received_at = received_at
+        if total_rows != snap.total_rows:
+            snap.frame_problems += 1
+        self._add_rows(snap, rows)
+        if not has_more:
+            snap.last_frame_seen = True
+            self._last_closed_at = received_at
+            written += await self._finalize(tk, snap, "closed")
+        return written
+
+    @staticmethod
+    def _reopen(tk: _TickerState, snapshot_ms: int, received_at: datetime) -> _Snapshot | None:
+        """Rule 3: the newest key, finalized incomplete, back in flight with its rows."""
+        finalized = tk.recent.get(snapshot_ms)
+        if (
+            snapshot_ms != tk.newest_ms
+            or finalized is None
+            or finalized.complete
+            or finalized.kept is None
+        ):
+            return None
+        del tk.recent[snapshot_ms]
+        snap = finalized.kept
+        snap.last_frame_seen = False
+        snap.inflight_since = received_at
+        tk.inflight[snapshot_ms] = snap
+        return snap
+
+    @staticmethod
+    def _add_rows(snap: _Snapshot, rows: list) -> None:
+        """Parse a frame's rows into the snapshot. A bad row is counted and skipped.
+
+        A row whose (expiry, strike) is already held replaces it (the last one wins)
+        and counts as repeated: that is normal after a rejoin, which restarts the
+        snapshot, so on its own it does not make the snapshot incomplete.
+        """
+        held = snap.rows
+        expiries: dict[str, date | None] = {}
+        invalid = repeated = 0
+        for row in rows:
+            parsed = _parse_row(row, expiries)
+            if parsed is None:
+                invalid += 1
+                continue
+            key, values = parsed
+            if key in held:
+                repeated += 1
+            held[key] = values
+        snap.invalid_rows += invalid
+        snap.repeated_rows += repeated
+
+    # ------------------------------------------------------------------
+    # Finalizing and writing
+    # ------------------------------------------------------------------
+    async def _reap(self) -> int:
+        """Finalize every snapshot in flight longer than ``INFLIGHT_STALE_S`` as ``stale``."""
+        now = _now()
+        written = 0
+        for tk in self._tickers.values():
+            for snap in list(tk.inflight.values()):
+                if (now - snap.inflight_since).total_seconds() > INFLIGHT_STALE_S:
+                    written += await self._finalize(tk, snap, "stale")
+        return written
+
+    async def _finalize(self, tk: _TickerState, snap: _Snapshot, reason: str) -> int:
+        """Close a snapshot: log it, alert on it, write it when gated. Returns 1 if written."""
+        tk.inflight.pop(snap.snapshot_ms, None)
+        complete = snap.last_frame_seen and len(snap.rows) == snap.total_rows
+        expiries, nonzero = _summarize(snap.rows)
+        gated = in_neon_window(snap.snapshot_ts)
+        stored = 0
+        written, outcome = 0, _OUTSIDE
+        if gated:
+            expiry_rows, stored = _front_expiry_rows(snap, expiries)
+            header = _header_tuple(snap, complete, reason, nonzero, stored, len(expiries))
+            written, outcome = await self._write(snap, header, expiry_rows)
+            if not complete and reason != "drain":
+                self._alert_incomplete(snap, reason, complete)
+        log.info(
+            "periscope snapshot finalized",
+            extra={
+                "channel": self.name,
+                "ticker": snap.ticker,
+                "snapshot_ts": snap.snapshot_ts.isoformat(),
+                "reason": reason,
+                "total": snap.total_rows,
+                "received": len(snap.rows),
+                "invalid": snap.invalid_rows,
+                "repeated": snap.repeated_rows,
+                "nonzero": nonzero,
+                "stored": stored,
+                "expiries": len(expiries),
+                "frames": snap.frames,
+                "complete": complete,
+                "frame_problems": snap.frame_problems,
+                "lag_s": round((snap.received_at - snap.snapshot_ts).total_seconds(), 1),
+                "written": outcome,
+            },
+        )
+        keep = snap if not complete and snap.snapshot_ms == tk.newest_ms else None
+        tk.recent[snap.snapshot_ms] = _Finalized(complete=complete, kept=keep)
+        while len(tk.recent) > RECENT_FINALIZED_PER_TICKER:
+            del tk.recent[next(iter(tk.recent))]
+        return written
+
+    async def _write(
+        self, snap: _Snapshot, header: tuple, expiry_rows: list[tuple]
+    ) -> tuple[int, str]:
+        """The one write path: ``_flush``, the reaper and the drain all end here.
+
+        Returns ``(1, "yes")`` when the snapshot was written, ``(0, "no (guard)")``
+        when the helper's guard kept the stored version, and ``(0, "no (db error)")``
+        after a failure. A failure is reported to Sentry and counted in ``lost_rows``,
+        never raised, so one failed snapshot cannot stop the others in its batch; the
+        exception is a task being cancelled, where whatever the write raised is the
+        cancel unwinding (asyncpg raises InterfaceError mid-query), so it is re-raised.
+        """
+        try:
+            stored = await db.upsert_periscope_snapshot(header, expiry_rows)
+        except Exception as exc:
+            if (task := asyncio.current_task()) is not None and task.cancelling():
+                raise
+            state.handler(self.name).lost_rows += 1
+            capture_exception(
+                exc,
+                tags={"component": "handler", "channel": self.name, "stage": "periscope_write"},
+                context={"ticker": snap.ticker, "snapshot_ts": snap.snapshot_ts.isoformat()},
+            )
+            return 0, _FAILED
+        return (1, _WRITTEN) if stored else (0, _GUARD)
+
+    # ------------------------------------------------------------------
+    # The tick: reaper, self-heal, stale alert
+    # ------------------------------------------------------------------
+    async def _on_tick(self) -> None:
+        written = await self._reap()
+        if written:
+            state.handler(self.name).write_count += written
+        now = _now()
+        self._alert_if_stale(now)
+        self._heal_if_silent(now)
+
+    def _alert_if_stale(self, now: datetime) -> None:
+        """Error event when no SPX snapshot has closed for ``STALE_ALERT_MIN``, in its hours.
+
+        Keyed on "closed", not "complete": a feed that flows but never completes
+        raises the incomplete alert instead. At most one per ``STALE_ALERT_REPEAT_S``.
+        """
+        if not _in_stale_alert_hours(now):
+            return
+        silent_s = (now - self._last_closed_at).total_seconds()
+        if silent_s < STALE_ALERT_MIN * 60:
+            return
+        last = self._last_stale_alert_at
+        if last is not None and (now - last).total_seconds() < STALE_ALERT_REPEAT_S:
+            return
+        self._last_stale_alert_at = now
+        capture_message(
+            "uw-stream periscope stale",
+            level="error",
+            tags={"component": "handler", "channel": self.name, "alert": "periscope_stale"},
+            context={
+                "silent_s": round(silent_s),
+                "last_closed_at": self._last_closed_at.isoformat(),
+            },
+        )
+
+    def _heal_if_silent(self, now: datetime) -> None:
+        """Force the shard to reconnect when no snapshot has closed for ``STALE_ALERT_MIN``.
+
+        Around the clock: UW publishes one snapshot a minute at any hour, and a
+        rejoin restarts the current one, so a connected but silent socket costs a few
+        minutes. The silence is measured from the later of construction, the last
+        closed snapshot and the last attempt; at most one attempt per
+        ``RECONNECT_COOLDOWN_S``. The attempt's time is taken before the call, so a
+        ``reconnect`` that raises is not retried on every tick.
+        """
+        baseline = max(self._last_closed_at, self._last_heal_at or self._last_closed_at)
+        silent_s = (now - baseline).total_seconds()
+        if silent_s < STALE_ALERT_MIN * 60:
+            return
+        if (
+            self._last_heal_at is not None
+            and (now - self._last_heal_at).total_seconds() < RECONNECT_COOLDOWN_S
+        ):
+            return
+        if self.reconnect is None:
+            if not self._unbound_logged:
+                self._unbound_logged = True
+                log.warning(
+                    "periscope silent: no reconnect bound",
+                    extra={"channel": self.name, "silent_s": round(silent_s)},
+                )
+            return
+        self._last_heal_at = now
+        reconnected = self.reconnect(_RECONNECT_REASON)
+        log.warning(
+            "periscope silent: reconnect",
+            extra={
+                "channel": self.name,
+                "reason": _RECONNECT_REASON,
+                "silent_s": round(silent_s),
+                "reconnected": reconnected,
+            },
+        )
+
+    def _alert_incomplete(self, snap: _Snapshot, reason: str, complete: bool) -> None:
+        """Error event for a gated snapshot that finalized incomplete (not at drain).
+
+        At most one per ``INCOMPLETE_ALERT_WINDOW_S``. ``drain`` is excluded by the
+        caller: every after-hours deploy before 15:16 CT would otherwise fire it.
+        """
+        now = _now()
+        last = self._last_incomplete_alert_at
+        if last is not None and (now - last).total_seconds() < INCOMPLETE_ALERT_WINDOW_S:
+            return
+        self._last_incomplete_alert_at = now
+        capture_message(
+            "uw-stream periscope snapshot incomplete",
+            level="error",
+            tags={"component": "handler", "channel": self.name, "alert": "periscope_incomplete"},
+            context={
+                "ticker": snap.ticker,
+                "snapshot_ts": snap.snapshot_ts.isoformat(),
+                "reason": reason,
+                "complete": complete,
+                "total_rows": snap.total_rows,
+                "received_rows": len(snap.rows),
+                "invalid_rows": snap.invalid_rows,
+                "repeated_rows": snap.repeated_rows,
+                "frames": snap.frames,
+                "frame_problems": snap.frame_problems,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Shutdown
+    # ------------------------------------------------------------------
+    async def _drain_inner(self) -> int:
+        """Flush the queue as the base does, then write what is still in flight.
+
+        ``drain`` stays the base class's, so its ``run_bounded`` deadline covers both,
+        and no write can race the consumer, which the base has stopped by then. Each
+        in-flight snapshot is finalized with reason ``drain`` and written (when gated)
+        in a single DB attempt. The count is logged first: if the deadline hits
+        mid-write, the base class's deadline event counts only the batch and the queue,
+        so this line is what shows the at most one snapshot lost.
+        """
+        flushed = await super()._drain_inner()
+        pending = [(tk, s) for tk in self._tickers.values() for s in list(tk.inflight.values())]
+        log.info(
+            "periscope drain",
+            extra={"channel": self.name, "inflight_snapshots": len(pending)},
+        )
+        written = 0
+        with db.single_attempt():
+            for tk, snap in pending:
+                written += await self._finalize(tk, snap, "drain")
+        if written:
+            state.handler(self.name).write_count += written
+        return flushed
+
+
+# ----------------------------------------------------------------------
+# Rows and snapshots (pure)
+# ----------------------------------------------------------------------
+
+
+def _to_float(v: Any) -> float | None:
+    """A finite float inside float4's range, from a number or a decimal string.
+
+    None for anything else: None, a bool, NaN, an infinity, unparseable text, and a
+    magnitude asyncpg could not encode as REAL (one such row would fail the whole
+    snapshot's write).
+    """
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v) if isinstance(v, int | float | str) else None
+    except (ValueError, OverflowError):
+        return None
+    if f is None or not math.isfinite(f) or abs(f) > _FLOAT4_MAX:
+        return None
+    return f
+
+
+def _parse_row(
+    row: Any, expiries: dict[str, date | None]
+) -> tuple[tuple[date, float], _Values] | None:
+    """One UW row as ``((expiry, strike), (gamma, charm, vanna))``; None when invalid.
+
+    ``expiries`` caches the ISO strings of one frame: a frame holds a few hundred
+    distinct expiries at most, over a thousand rows.
+    """
+    if not isinstance(row, dict):
+        return None
+    raw_expiry = row.get("expiry")
+    if not isinstance(raw_expiry, str):
+        return None
+    if raw_expiry in expiries:
+        expiry = expiries[raw_expiry]
+    else:
+        expiry = None
+        if _ISO_DATE.fullmatch(raw_expiry):
+            try:
+                expiry = date.fromisoformat(raw_expiry)
+            except ValueError:
+                expiry = None
+        expiries[raw_expiry] = expiry
+    strike = _to_float(row.get("strike"))
+    gamma = _to_float(row.get("gamma"))
+    charm = _to_float(row.get("charm"))
+    vanna = _to_float(row.get("vanna"))
+    if expiry is None or strike is None or gamma is None or charm is None or vanna is None:
+        return None
+    return (expiry, strike), (gamma, charm, vanna)
+
+
+def _summarize(rows: dict[tuple[date, float], _Values]) -> tuple[set[date], int]:
+    """The distinct expiries of a snapshot and how many of its rows are not all zero."""
+    expiries: set[date] = set()
+    nonzero = 0
+    for (expiry, _strike), values in rows.items():
+        expiries.add(expiry)
+        if any(values):
+            nonzero += 1
+    return expiries, nonzero
+
+
+def _front_expiry_rows(snap: _Snapshot, expiries: set[date]) -> tuple[list[tuple], int]:
+    """The expiry rows to write and the non-zero rows in them.
+
+    The first ``FRONT_EXPIRY_RANKS`` expiries on or after the snapshot's CT date (an
+    earlier one is a stale listing and never takes a slot), each as four arrays sorted
+    by strike from its non-zero rows. An expiry with no non-zero row writes nothing.
+    """
+    ct_date = snap.snapshot_ts.astimezone(_CT).date()
+    front = sorted(e for e in expiries if e >= ct_date)[:FRONT_EXPIRY_RANKS]
+    buckets: dict[date, list[tuple[float, float, float, float]]] = {e: [] for e in front}
+    for (expiry, strike), values in snap.rows.items():
+        bucket = buckets.get(expiry)
+        if bucket is not None and any(values):
+            bucket.append((strike, *values))
+    out: list[tuple] = []
+    stored = 0
+    for expiry in front:
+        bucket = buckets[expiry]
+        if not bucket:
+            continue
+        bucket.sort()
+        stored += len(bucket)
+        columns = {
+            "ticker": snap.ticker,
+            "snapshot_ts": snap.snapshot_ts,
+            "expiry": expiry,
+            "strikes": [r[0] for r in bucket],
+            "gamma": [r[1] for r in bucket],
+            "charm": [r[2] for r in bucket],
+            "vanna": [r[3] for r in bucket],
+        }
+        out.append(tuple(columns[c] for c in db.PERISCOPE_EXPIRY_COLUMNS))
+    return out, stored
+
+
+def _header_tuple(
+    snap: _Snapshot, complete: bool, reason: str, nonzero: int, stored: int, expiries_total: int
+) -> tuple:
+    values = {
+        "ticker": snap.ticker,
+        "snapshot_ts": snap.snapshot_ts,
+        "total_rows": snap.total_rows,
+        "received_rows": len(snap.rows),
+        "invalid_rows": snap.invalid_rows,
+        "repeated_rows": snap.repeated_rows,
+        "nonzero_rows": nonzero,
+        "stored_rows": stored,
+        "expiries_total": expiries_total,
+        "frames": snap.frames,
+        "complete": complete,
+        "finalize_reason": reason,
+        "first_frame_at": snap.first_frame_at,
+        "received_at": snap.received_at,
+    }
+    return tuple(values[c] for c in db.PERISCOPE_HEADER_COLUMNS)

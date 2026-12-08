@@ -31,6 +31,7 @@ from connector import Connector
 from db import close_pool, init_pool
 from drop_reporter import run_drop_reporter
 from handlers.base import DRAIN_DEADLINE_S, Handler
+from handlers.periscope import PeriscopeHandler
 from health import run_server
 from logger_setup import log
 from pipeline_stats import run_pipeline_stats
@@ -154,6 +155,29 @@ def _build_handlers(channels: list[str]) -> dict[str, Handler]:
     return selected
 
 
+def _bind_periscope_reconnect(
+    handlers: dict[str, Handler],
+    shards: Sequence[Sequence[str]],
+    connectors: Sequence[Connector],
+) -> None:
+    """Give each Periscope handler the ``force_reconnect`` of the connector holding its channel.
+
+    The handler heals a feed that is connected but silent by dropping its own
+    socket (a rejoin makes UW restart the current snapshot). Periscope sits alone
+    on its shard, so nothing else reconnects with it, and ``stuck_sockets`` cannot
+    do this: it acts only on trade shards that have a twin. ``shards`` and
+    ``connectors`` are parallel, as ``_run`` builds them, and a channel on more
+    than one shard binds to the first. No other handler gains a ``reconnect``.
+    """
+    for channel, handler in handlers.items():
+        if not isinstance(handler, PeriscopeHandler):
+            continue
+        for shard, connector in zip(shards, connectors, strict=True):
+            if channel in shard:
+                handler.reconnect = connector.force_reconnect
+                break
+
+
 async def _run() -> None:
     init_sentry()
     # A short metrics token is a weak lock, not a broken service: report it and
@@ -273,6 +297,7 @@ async def _run() -> None:
             )
             for i, shard in enumerate(shards)
         ]
+        _bind_periscope_reconnect(handlers, shards, connectors)
         # Pre-register every shard as down so ws_connected ("all up") and
         # ws_any_connected are honest from boot — without this, the connections
         # dict is empty until the first shard connects, which would read
