@@ -16,6 +16,7 @@ import type {
 import { withDbRetry } from './db.js';
 import { getSpotExposures, formatSpotExposuresForClaude } from './db-flow.js';
 import { neonIso } from './db-date.js';
+import type { BarSource } from './index-bar-rules.js';
 import {
   getStrikeExposures,
   formatStrikeExposuresForClaude,
@@ -38,7 +39,9 @@ export interface SpxCandle1m {
   low: number;
   close: number;
   volume: number;
-  spxSchwabPrice: number | null; // Schwab-verified SPX close when available
+  spxSchwabPrice: number | null; // Schwab SPX price recorded live on older rows
+  /** Where the bar came from; null is an older row not yet classified (#216). */
+  source: BarSource | null;
 }
 
 /**
@@ -61,7 +64,7 @@ export async function getSpxCandles(
   if (from && to) {
     rows = await withDbRetry(
       () => db`
-        SELECT timestamp, open, high, low, close, volume, spx_schwab_price
+        SELECT timestamp, open, high, low, close, volume, spx_schwab_price, source
         FROM index_candles_1m
         WHERE symbol = 'SPX' AND date = ${date} AND timestamp >= ${from} AND timestamp <= ${to}
         ORDER BY timestamp ASC
@@ -73,7 +76,7 @@ export async function getSpxCandles(
   } else if (from) {
     rows = await withDbRetry(
       () => db`
-        SELECT timestamp, open, high, low, close, volume, spx_schwab_price
+        SELECT timestamp, open, high, low, close, volume, spx_schwab_price, source
         FROM index_candles_1m
         WHERE symbol = 'SPX' AND date = ${date} AND timestamp >= ${from}
         ORDER BY timestamp ASC
@@ -85,7 +88,7 @@ export async function getSpxCandles(
   } else if (to) {
     rows = await withDbRetry(
       () => db`
-        SELECT timestamp, open, high, low, close, volume, spx_schwab_price
+        SELECT timestamp, open, high, low, close, volume, spx_schwab_price, source
         FROM index_candles_1m
         WHERE symbol = 'SPX' AND date = ${date} AND timestamp <= ${to}
         ORDER BY timestamp ASC
@@ -97,7 +100,7 @@ export async function getSpxCandles(
   } else {
     rows = await withDbRetry(
       () => db`
-        SELECT timestamp, open, high, low, close, volume, spx_schwab_price
+        SELECT timestamp, open, high, low, close, volume, spx_schwab_price, source
         FROM index_candles_1m
         WHERE symbol = 'SPX' AND date = ${date}
         ORDER BY timestamp ASC
@@ -117,6 +120,8 @@ export async function getSpxCandles(
     volume: Number(r.volume),
     spxSchwabPrice:
       r.spx_schwab_price != null ? Number(r.spx_schwab_price) : null,
+    // TEXT NULL with a CHECK (#216): Neon returns a plain string or null.
+    source: r.source as BarSource | null,
   }));
 }
 
@@ -250,9 +255,9 @@ export async function executeDbTool(
 
         const lines: string[] = [
           `SPX 1-minute candles (${rows.length} rows, ordered by timestamp ASC):`,
-          '  Note: OHLC values are SPY×ratio approximations and may differ from actual SPX by 10-25 pts at session extremes.',
-          '  spx_schwab_price (when present) is the Schwab-verified SPX close for that minute.',
-          '  timestamp (ET) | open | high | low | close | volume',
+          "  Note: a bar with source 'schwab' is Schwab's own SPX bar. A bar with source 'etf_live' or 'etf_fit' is an SPY bar times a ratio, an estimate that can differ from SPX by a few points; NULL is an older row not yet classified.",
+          '  [Schwab SPX close: …], when present, is the Schwab SPX price recorded live on older rows.',
+          '  timestamp (ET) | open | high | low | close | volume | source',
         ];
 
         for (const c of rows) {
@@ -267,7 +272,7 @@ export async function executeDbTool(
               ? `  [Schwab SPX close: ${c.spxSchwabPrice.toFixed(2)}]`
               : '';
           lines.push(
-            `  ${time} | ${c.open.toFixed(2)} | ${c.high.toFixed(2)} | ${c.low.toFixed(2)} | ${c.close.toFixed(2)} | ${c.volume}${schwabSuffix}`,
+            `  ${time} | ${c.open.toFixed(2)} | ${c.high.toFixed(2)} | ${c.low.toFixed(2)} | ${c.close.toFixed(2)} | ${c.volume} | ${c.source ?? 'NULL'}${schwabSuffix}`,
           );
         }
 

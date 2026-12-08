@@ -62,7 +62,7 @@ export function buildClaudeTools(): Tool[] {
     {
       name: 'get_spx_candles',
       description:
-        'Fetch 1-minute SPX price candles. OHLC values are approximations derived from SPY×ratio and may differ from actual SPX by 10-25 pts at session extremes. spx_schwab_price (when present) is the Schwab-verified SPX close for that minute — use it for precise price level claims. Max 200 rows.',
+        "Fetch 1-minute SPX price candles. Regular-session bars with source 'schwab' are Schwab's own SPX bars. Bars with source 'etf_live' or 'etf_fit' are SPY bars times a ratio, estimates that can differ from SPX by a few points; NULL is an older row not yet classified. spx_schwab_price, when present, is the Schwab SPX price recorded live on older rows. Max 200 rows.",
       input_schema: {
         type: 'object',
         properties: {

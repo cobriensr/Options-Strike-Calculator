@@ -114,6 +114,16 @@ describe('buildClaudeTools', () => {
       .properties;
     expect(Object.keys(props)).toHaveLength(0);
   });
+
+  // The model reads this text to decide how far to trust a bar's price, so it
+  // is pinned whole: a Schwab bar must not be called an approximation again.
+  it('describes source in the get_spx_candles tool', () => {
+    const tool = buildClaudeTools().find((t) => t.name === 'get_spx_candles')!;
+    expect(tool.description).toBe(
+      "Fetch 1-minute SPX price candles. Regular-session bars with source 'schwab' are Schwab's own SPX bars. Bars with source 'etf_live' or 'etf_fit' are SPY bars times a ratio, estimates that can differ from SPX by a few points; NULL is an older row not yet classified. spx_schwab_price, when present, is the Schwab SPX price recorded live on older rows. Max 200 rows.",
+    );
+    expect(tool.description).not.toMatch(/approximation/i);
+  });
 });
 
 // ── executeDbTool ─────────────────────────────────────────────
@@ -466,6 +476,7 @@ describe('executeDbTool — get_spx_candles', () => {
         close: '5505.75',
         volume: '12345',
         spx_schwab_price: null,
+        source: 'schwab',
       },
     ];
     mockSql.mockResolvedValueOnce(fakeDbRows);
@@ -486,6 +497,96 @@ describe('executeDbTool — get_spx_candles', () => {
     expect(result.is_error).toBeFalsy();
     expect(result.content).toContain('SPX 1-minute candles');
     expect(result.content).toContain('5500.25');
+    expect(result.content).toContain(
+      'timestamp (ET) | open | high | low | close | volume | source',
+    );
+  });
+
+  it('names each candle source on its line, NULL included', async () => {
+    const base = {
+      timestamp: '2026-04-10T14:30:00Z',
+      open: '5500.25',
+      high: '5510.50',
+      low: '5498.00',
+      close: '5505.75',
+      spx_schwab_price: null,
+    };
+    // Each row has its own volume, so its line can be found without parsing
+    // the time (its separator character differs across Node's ICU versions).
+    mockSql.mockResolvedValueOnce([
+      { ...base, volume: '101', source: 'schwab' },
+      { ...base, volume: '102', source: 'etf_live' },
+      { ...base, volume: '103', source: 'etf_fit' },
+      { ...base, volume: '104', source: null },
+      { ...base, volume: '105', source: null, spx_schwab_price: '6810.20' },
+    ]);
+
+    const result = await executeDbTool(
+      makeToolUseBlock('get_spx_candles', {}),
+      mockSql as unknown as NeonQueryFunction<false, false>,
+      ANALYSIS_DATE,
+      AS_OF,
+    );
+
+    const content = String(result.content);
+    expect(content).toMatch(/\| 101 \| schwab$/m);
+    expect(content).toMatch(/\| 102 \| etf_live$/m);
+    expect(content).toMatch(/\| 103 \| etf_fit$/m);
+    expect(content).toMatch(/\| 104 \| NULL$/m);
+    expect(content).toMatch(
+      /\| 105 \| NULL {2}\[Schwab SPX close: 6810\.20\]$/m,
+    );
+  });
+
+  it('no longer calls the bars approximations, and says what source means', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        timestamp: '2026-04-10T14:30:00Z',
+        open: '5500.25',
+        high: '5510.50',
+        low: '5498.00',
+        close: '5505.75',
+        volume: '12345',
+        spx_schwab_price: null,
+        source: 'schwab',
+      },
+    ]);
+
+    const result = await executeDbTool(
+      makeToolUseBlock('get_spx_candles', {}),
+      mockSql as unknown as NeonQueryFunction<false, false>,
+      ANALYSIS_DATE,
+      AS_OF,
+    );
+
+    const content = String(result.content);
+    expect(content).not.toMatch(/approximation/i);
+    expect(content).toContain("source 'schwab' is Schwab's own SPX bar");
+    expect(content).toContain(
+      "'etf_live' or 'etf_fit' is an SPY bar times a ratio",
+    );
+    expect(content).toContain('NULL is an older row not yet classified');
+  });
+
+  it('returns is_error naming the tool when the candle read fails', async () => {
+    mockLogger.error.mockReset();
+    mockSql.mockRejectedValueOnce(new Error('connection reset'));
+
+    const result = await executeDbTool(
+      makeToolUseBlock('get_spx_candles', {}),
+      mockSql as unknown as NeonQueryFunction<false, false>,
+      ANALYSIS_DATE,
+      AS_OF,
+    );
+
+    expect(result.is_error).toBe(true);
+    expect(result.content).toBe(
+      'Tool get_spx_candles failed: connection reset',
+    );
+    expect(mockLogger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ toolName: 'get_spx_candles' }),
+      'Claude tool DB query failed',
+    );
   });
 
   it('includes Schwab SPX price anchor in formatted output when present', async () => {
@@ -498,6 +599,7 @@ describe('executeDbTool — get_spx_candles', () => {
         close: '5505.75',
         volume: '12345',
         spx_schwab_price: '6810.20',
+        source: null,
       },
     ];
     mockSql.mockResolvedValueOnce(fakeDbRows);
@@ -600,6 +702,7 @@ describe('getSpxCandles', () => {
         close: '5505.75',
         volume: '100',
         spx_schwab_price: '6810.50',
+        source: 'schwab',
       },
     ];
     mockSql.mockResolvedValueOnce(fakeRows);
@@ -618,6 +721,62 @@ describe('getSpxCandles', () => {
     expect(candle.close).toBe(5505.75);
     expect(candle.volume).toBe(100);
     expect(candle.spxSchwabPrice).toBe(6810.5);
+    expect(candle.source).toBe('schwab');
+  });
+
+  // The column is TEXT NULL with a CHECK (#216); Neon hands it back as a plain
+  // string or null, and the candle carries it through unchanged.
+  it.each(['schwab', 'etf_live', 'etf_fit', null] as const)(
+    'returns source %s as it is stored',
+    async (source) => {
+      mockSql.mockResolvedValueOnce([
+        {
+          timestamp: '2026-04-10T14:30:00Z',
+          open: '5500.25',
+          high: '5510.50',
+          low: '5498.00',
+          close: '5505.75',
+          volume: '100',
+          spx_schwab_price: null,
+          source,
+        },
+      ]);
+
+      const result = await getSpxCandles(
+        mockSql as unknown as NeonQueryFunction<false, false>,
+        ANALYSIS_DATE,
+      );
+
+      expect(result[0]?.source).toBe(source);
+    },
+  );
+
+  // The mapping above passes whatever the mock returns, so the SELECT of each
+  // from/to branch is pinned by its text: a branch that drops the column would
+  // return source undefined from the real table.
+  it.each([
+    { label: 'neither from nor to', from: undefined, to: undefined },
+    { label: 'from only', from: '2026-04-10T14:00:00Z', to: undefined },
+    { label: 'to only', from: undefined, to: '2026-04-10T19:00:00Z' },
+    {
+      label: 'both from and to',
+      from: '2026-04-10T14:00:00Z',
+      to: '2026-04-10T19:00:00Z',
+    },
+  ])('selects the source column with $label', async ({ from, to }) => {
+    mockSql.mockResolvedValueOnce([]);
+
+    await getSpxCandles(
+      mockSql as unknown as NeonQueryFunction<false, false>,
+      ANALYSIS_DATE,
+      from,
+      to,
+    );
+
+    const strings = mockSql.mock.calls[0]?.[0] as readonly string[];
+    expect(strings.join(' ')).toMatch(
+      /SELECT[^;]*\bsource\b[^;]*FROM index_candles_1m/,
+    );
   });
 
   // index_candles_1m.timestamp is a TIMESTAMPTZ: the Neon driver can hand it
@@ -632,6 +791,7 @@ describe('getSpxCandles', () => {
         close: '5505.75',
         volume: '100',
         spx_schwab_price: null,
+        source: null,
       },
     ]);
 
@@ -653,6 +813,7 @@ describe('getSpxCandles', () => {
         close: '5505.75',
         volume: '100',
         spx_schwab_price: null,
+        source: 'etf_live',
       },
     ];
     mockSql.mockResolvedValueOnce(fakeRows);
