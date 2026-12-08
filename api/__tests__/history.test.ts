@@ -42,7 +42,7 @@ vi.mock('../_lib/logger.js', () => ({
   default: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
 }));
 
-import handler from '../history.js';
+import handler, { computeOHLC } from '../history.js';
 import { guardOwnerOrGuestEndpoint, schwabFetch } from '../_lib/api-helpers.js';
 import { redis } from '../_lib/redis.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
@@ -768,6 +768,8 @@ describe('GET /api/history', () => {
         { response: { date: TARGET_DATE }, complete: 'yes' },
       ],
       ['a bare v2-style response', { date: TARGET_DATE, candleCount: 0 }],
+      ['a string', 'garbage'],
+      ['a number', 42],
     ])(
       'treats a malformed cache entry (%s) as a miss: refetches and rewrites the key',
       async (_label, entry) => {
@@ -1509,6 +1511,51 @@ describe('GET /api/history', () => {
           expect(Sentry.captureMessage).not.toHaveBeenCalled();
         },
       );
+    });
+  });
+});
+
+describe('computeOHLC', () => {
+  const candle = (open: number, high: number, low: number, close: number) => ({
+    open,
+    high,
+    low,
+    close,
+    volume: 1,
+    datetime: 0,
+  });
+
+  it('is null for a day with no candles', () => {
+    expect(computeOHLC([], '2026-03-09')).toBeNull();
+  });
+
+  it('takes the first open, the last close and the extremes, rounded to 2 places', () => {
+    expect(
+      computeOHLC(
+        [
+          candle(7, 7.5, 6.5, 7.25),
+          candle(7.25, 8, 7, 7.5),
+          candle(7.5, 7.75, 6, 6.4),
+        ],
+        '2026-03-09',
+      ),
+    ).toEqual({
+      date: '2026-03-09',
+      open: 7,
+      high: 8,
+      low: 6,
+      close: 6.4,
+      rangePts: 2,
+      // 2 / 7 * 100 = 28.5714..., rounded to 28.57.
+      rangePct: 28.57,
+    });
+  });
+
+  it('reports a zero range percent when the day opened at 0', () => {
+    expect(computeOHLC([candle(0, 5, 0, 3)], '2026-03-09')).toMatchObject({
+      open: 0,
+      rangePts: 5,
+      rangePct: 0,
     });
   });
 });

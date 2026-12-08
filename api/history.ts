@@ -337,7 +337,13 @@ function isRegularHours(ms: number): boolean {
   return totalMin >= 570 && totalMin < 960; // 9:30 AM to 4:00 PM
 }
 
-function computeOHLC(
+/**
+ * Open, high, low, close and range of one day's candles, or null for none.
+ * Exported for its own table test only (no caller outside this file); authorized
+ * by the coverage-gaps whole-app spec (2026-12-06), which allows exporting a
+ * pure private helper for that.
+ */
+export function computeOHLC(
   candles: SchwabCandle[],
   refDate: string,
 ): DaySummary | null {
@@ -447,13 +453,14 @@ async function fetchSymbolHistory(
   }
 
   // Get previous trading day
-  const sortedDates = [...byDate.keys()].sort((a, b) => a.localeCompare(b));
-  const targetIdx = sortedDates.indexOf(targetDate);
-  const prevDate = targetIdx > 0 ? sortedDates[targetIdx - 1]! : null;
-  const prevCandles = prevDate
-    ? sortUniqueByDatetime(byDate.get(prevDate) ?? [])
-    : [];
-  const previousDay = prevDate ? computeOHLC(prevCandles, prevDate) : null;
+  const sortedDays = [...byDate.entries()].sort(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  const targetIdx = sortedDays.findIndex(([d]) => d === targetDate);
+  const prevDay = targetIdx > 0 ? sortedDays[targetIdx - 1] : undefined;
+  const previousDay = prevDay
+    ? computeOHLC(sortUniqueByDatetime(prevDay[1]), prevDay[0])
+    : null;
   if (previousDay && previousDay.date !== expectedPreviousDate) {
     logger.warn(
       {
