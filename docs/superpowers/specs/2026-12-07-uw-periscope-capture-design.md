@@ -1,6 +1,32 @@
 # UW Periscope capture
 
-**Date:** 2026-12-07. **Status:** Design, owner-approved direction (below).
+**Date:** 2026-12-07. **Status:** Phase 1 live since 2026-12-08 00:25 CT (As built, below);
+phase 2 not started.
+
+**As built (phase 1, 2026-12-08):**
+- Migration #217 applied to production on 2026-12-07 (`b33c20b66`).
+- The uw-stream code reached main as `16e6a9686..d07680598`. Railway deployment
+  `42f70322` went live at 00:23 CT on the old 8-socket layout. Every shard joined fully
+  acked, with no errors.
+- `WS_CHANNELS` gained `,periscope:SPX` at 00:24 CT (11 tokens to 12). Deployment `fed5c3cc`
+  booted 9 shards `[45,45,45,43,45,41,1,45,41]`, with `periscope:SPX` alone on conn6
+  (joined 1/1 acked) and the option_trades mirrors on conn7/conn8. No
+  `periscope_shared_shard` event fired.
+- First snapshots, 00:24–00:27 CT, outside the window, so logged only:
+  - every 60 s, 17 frames, 17,242 rows over 303 expiries;
+  - `complete=true`, `repeated=0`, `invalid=0`, `frame_problems=0`;
+  - `lag_s` about 72 throughout. UW stamps a snapshot with the minute it covers and
+    finishes sending it about 72 s later, so the 08:30 board lands around 08:31:10 CT.
+- Refinements made in review, recorded in the sections above:
+  - the stale reaper counts from `inflight_since`;
+  - the self-heal binds only to a Periscope-only shard (open question 9);
+  - an in-window snapshot that stores no rows alerts (open question 8);
+  - tick and router error reports are throttled.
+- Not checked: `/metrics`, which needs the `INTERNAL_METRICS_TOKEN` header. The
+  pipeline-minute log line shows the same counters (conn6 17 frames/min, `dropped` 0,
+  `filtered` 0).
+- Still to do: the acceptance checks after the first session's 08:00 CT write, and the
+  owner's screenshot parity check.
 
 **Builds on:** `docs/superpowers/specs/uw-periscope-ws-capture-2026-10-29.md` (status
 Plan, never built). That spec's capture phases (P1 migration, P2a plumbing, P2b handler,
