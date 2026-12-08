@@ -1,11 +1,20 @@
 /**
  * GET /api/cron/backfill-futures-gaps
  *
- * Daily gap repair for `futures_bars`. Live bars come from the uw-stream
+ * Gap repair for `futures_bars`. Live bars come from the uw-stream
  * `futures_trades` handler (`uw-stream/src/handlers/futures_trades.py`);
- * this cron finds holes it left over the three prior UTC days — deploys,
- * lease handoffs, websocket drops — and refills them from Unusual Whales
- * REST 1-minute candles.
+ * this cron finds holes it left — deploys, lease handoffs, websocket drops —
+ * and refills them from Unusual Whales REST 1-minute candles. Two runs a
+ * day, Mon–Sat:
+ *
+ *   - Daily, 06:00 UTC: the three prior UTC days.
+ *   - Morning, 12:00 UTC (UTC hour >= 12): today from 00:00 UTC to 05:00 CT
+ *     (`nightWindowEnd`, `api/_lib/futures-night.ts`). It repairs a night
+ *     crash's hole before `auto-prefill-premarket` reads it, and ages
+ *     nothing out: the next daily run scans the same minutes again.
+ *
+ * Both report `window: 'daily' | 'morning'` in the run's metadata. The steps
+ * below apply to either window.
  *
  *   1. Gap detection (Postgres only): any CME Globex-open minute with no
  *      bar — a deploy or lease handoff typically drops 1–2. Halts and
@@ -60,9 +69,10 @@
  *      written only when its REST volume is within 2% of the bar's, by one
  *      batched `UPDATE … WHERE buy_volume IS NULL`, so websocket flow is
  *      never overwritten. At most FLOW_PAGE_BUDGET pages per run; the rest
- *      stays NULL and is found again next run, unless it is on the
+ *      stays NULL and is found again next run, unless it is on the daily
  *      window's oldest day, which ages out (flow_minutes_aged_out, run
- *      'partial'). Anything deferred or unrepairable raises one Sentry
+ *      'partial'; the morning window ages nothing out, so its count is 0).
+ *      Anything deferred or unrepairable raises one Sentry
  *      warning. Counts go to Axiom `meta`: flow_minutes_repaired,
  *      flow_minutes_skipped_tolerance, flow_ranges_unrepairable (UW's
  *      history ended inside the run), flow_ranges_deferred and
@@ -86,10 +96,11 @@
  * minute), ≈3.5 trading days. That still reaches the window start of a
  * 06:00 UTC run on every weekday; a capped payload that doesn't reach
  * the oldest minute to repair fails the symbol rather than reporting a
- * clean run. The in-progress minute is never written: the window ends at
- * 00:00 UTC.
+ * clean run. The in-progress minute is never written: the daily window ends
+ * at 00:00 UTC and the morning window at 05:00 CT, hours before its run.
  *
- * Schedule: 0 6 * * 1-6 (06:00 UTC, after the previous UTC day closes).
+ * Schedule: 0 6,12 * * 1-6 (06:00 UTC, after the previous UTC day closes;
+ * 12:00 UTC, the morning run).
  *
  * Environment: CRON_SECRET, UW_API_KEY
  */
@@ -104,6 +115,7 @@ import {
   type CronResult,
 } from '../_lib/cron-instrumentation.js';
 import { isFuturesMarketOpen } from '../../src/utils/timezone.js';
+import { nightWindowEnd } from '../_lib/futures-night.js';
 import { insertFuturesBars, type FuturesBarRow } from '../_lib/futures-bars.js';
 import {
   FUTURES_ROOTS,
@@ -181,6 +193,11 @@ const FLOW_PIECE_MS = 60 * 60_000;
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
+
+// vercel.json fires this cron at 06:00 UTC (the daily window) and 12:00 UTC
+// (the morning window). A run that starts at this UTC hour or later is the
+// morning run.
+const MORNING_RUN_HOUR_UTC = 12;
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -793,12 +810,18 @@ async function repairFlowRange(
  * was reported there and is left out. One that fails its volume refresh
  * here is reported by `loaders`, once. Throws only when the NULL-flow scan
  * itself fails.
+ *
+ * `agesOutBeforeMs`: the start of the next run's window that scans these
+ * bars again. A deferred bar before it is not seen again, so it counts as
+ * aged out. `null`: nothing ages out (the morning run's window is covered
+ * again by the next daily run).
  */
 async function repairFlow(
   ctx: CronContext,
   windowStart: Date,
   windowEnd: Date,
   loaders: RootLoaders,
+  agesOutBeforeMs: number | null,
 ): Promise<FlowPassResult> {
   // As the OHLC pass left it: roots that fail here are reported here.
   const skip = new Set(loaders.failedRoots);
@@ -813,14 +836,9 @@ async function repairFlow(
     agedOut: 0,
     pages: 0,
   };
-  // The next run's window starts as many days later as the next scheduled
-  // run (0 6 * * 1-6): Saturday's next run is Monday, two days on, every
-  // other day's is the next day. A bar before that start is not seen
-  // again, so leaving it NULL leaves it NULL for good.
-  const daysToNextRun = windowEnd.getUTCDay() === 6 ? 2 : 1;
-  const agesOutBeforeMs = windowStart.getTime() + daysToNextRun * DAY_MS;
   const defer = (bars: readonly FlowBar[]) => {
     result.deferred += 1;
+    if (agesOutBeforeMs === null) return;
     result.agedOut += bars.filter(
       (b) => Date.parse(b.ts) < agesOutBeforeMs,
     ).length;
@@ -964,8 +982,23 @@ export default withCronInstrumentation(
   JOB,
   async (ctx): Promise<CronResult> => {
     const now = Date.now();
-    const windowEnd = new Date(now - (now % DAY_MS)); // today 00:00 UTC
-    const windowStart = new Date(windowEnd.getTime() - LOOKBACK_DAYS * DAY_MS);
+    const todayStart = new Date(now - (now % DAY_MS)); // today 00:00 UTC
+    const morning = new Date(now).getUTCHours() >= MORNING_RUN_HOUR_UTC;
+    const windowLabel = morning ? 'morning' : 'daily';
+    // Morning: today 00:00 UTC to 05:00 CT, aging nothing out (the next
+    // daily run scans it again). Daily: the three prior UTC days. The next
+    // daily window starts as many days later as the next 06:00 UTC run:
+    // Saturday's next is Monday's, two days on, every other day's is the next
+    // day. A bar before that start is not seen again, so leaving it NULL
+    // leaves it NULL for good.
+    const windowStart = morning
+      ? todayStart
+      : new Date(todayStart.getTime() - LOOKBACK_DAYS * DAY_MS);
+    const windowEnd = morning ? nightWindowEnd(new Date(now)) : todayStart;
+    const daysToNextRun = todayStart.getUTCDay() === 6 ? 2 : 1;
+    const agesOutBeforeMs = morning
+      ? null
+      : windowStart.getTime() + daysToNextRun * DAY_MS;
     const range = `${windowStart.toISOString()} to ${windowEnd.toISOString()}`;
 
     const gaps = await detectGaps(windowStart, windowEnd);
@@ -998,7 +1031,13 @@ export default withCronInstrumentation(
     const rows = Object.values(symbols).reduce((n, r) => n + r.inserted, 0);
 
     // After the OHLC pass, so the bars it just inserted get flow too.
-    const flow = await repairFlow(ctx, windowStart, windowEnd, loaders);
+    const flow = await repairFlow(
+      ctx,
+      windowStart,
+      windowEnd,
+      loaders,
+      agesOutBeforeMs,
+    );
     failures.push(...flow.failures);
     const flowSymbols = Object.keys(flow.symbols).length;
 
@@ -1008,7 +1047,16 @@ export default withCronInstrumentation(
     let status = deriveCronStatus(failures.length, gaps.size + flowSymbols);
     if (status === 'success' && flow.agedOut > 0) status = 'partial';
     ctx.logger.info(
-      { range, status, rows, symbols, volumeRefresh, flow, failures },
+      {
+        window: windowLabel,
+        range,
+        status,
+        rows,
+        symbols,
+        volumeRefresh,
+        flow,
+        failures,
+      },
       `${JOB} completed`,
     );
 
@@ -1017,6 +1065,7 @@ export default withCronInstrumentation(
       rows,
       ...(gaps.size === 0 && flowSymbols === 0 ? { message: 'no gaps' } : {}),
       metadata: {
+        window: windowLabel,
         range,
         gapSymbols: [...gaps.keys()],
         symbols,

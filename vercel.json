@@ -263,7 +263,7 @@
     },
     {
       "path": "/api/cron/backfill-futures-gaps",
-      "schedule": "0 6 * * 1-6"
+      "schedule": "0 6,12 * * 1-6"
     },
     {
       "path": "/api/cron/fetch-futures-session-stats",

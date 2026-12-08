@@ -638,7 +638,9 @@ export const SCHEDULE_MAP: Record<string, CronMonitorConfig> = {
     maxRuntime: DEFAULT_MAX_RUNTIME,
   },
   'backfill-futures-gaps': {
-    schedule: '0 6 * * 1-6',
+    // Two runs, Mon–Sat: 06:00 UTC repairs the three prior UTC days; 12:00
+    // UTC repairs a night crash's hole before auto-prefill-premarket.
+    schedule: '0 6,12 * * 1-6',
     checkinMargin: DEFAULT_MARGIN,
     // 14 min covers its 800 s maxDuration (13.3 min). The OHLC pass alone
     // can take ~10 min if every UW call burns its retries and still succeeds

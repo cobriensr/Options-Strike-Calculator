@@ -227,7 +227,7 @@ describe('backfill-futures-gaps handler', () => {
     expect(mockRefresh).not.toHaveBeenCalled();
   });
 
-  it('runs outside market hours (daily 06:00 UTC schedule)', async () => {
+  it('runs outside market hours (06:00 and 12:00 UTC schedule)', async () => {
     mockSql.mockResolvedValueOnce([]);
     await run();
     expect(mockCronGuard).toHaveBeenCalledWith(
@@ -241,7 +241,7 @@ describe('backfill-futures-gaps handler', () => {
 
   it('scans the three prior UTC days for the six UW-covered roots (no DX), for missing bars and then for NULL order flow', async () => {
     mockSql.mockResolvedValueOnce([]);
-    await run();
+    const res = await run();
     expect(mockSql).toHaveBeenCalledTimes(2);
     const text = sqlText(0);
     expect(text).toContain('FROM futures_bars');
@@ -253,6 +253,64 @@ describe('backfill-futures-gaps handler', () => {
       expect(values).toContain(WINDOW_END);
     }
     expect(sqlText(1)).toContain('buy_volume IS NULL');
+    expect(res._json).toMatchObject({ window: 'daily' });
+  });
+
+  // The morning run (12:00 UTC) repairs a night crash's hole before
+  // auto-prefill-premarket reads it: today 00:00 UTC to 05:00 CT.
+  describe('the 12:00 UTC morning run', () => {
+    it('a 12:00 UTC run scans 00:00 UTC to 05:00 CST', async () => {
+      vi.setSystemTime(new Date('2026-12-08T12:00:00Z'));
+      mockSql.mockResolvedValueOnce([]);
+      const res = await run();
+      expect(mockSql).toHaveBeenCalledTimes(2);
+      for (const idx of [0, 1]) {
+        const values = sqlValues(idx);
+        expect(values).toContain('2026-12-08T00:00:00.000Z');
+        expect(values).toContain('2026-12-08T11:00:00.000Z');
+      }
+      expect(res._json).toMatchObject({
+        status: 'success',
+        window: 'morning',
+        range: '2026-12-08T00:00:00.000Z to 2026-12-08T11:00:00.000Z',
+      });
+    });
+
+    it('a 12:00 UTC run in CDT ends at 10:00 UTC', async () => {
+      vi.setSystemTime(new Date('2026-09-30T12:00:00Z'));
+      mockSql.mockResolvedValueOnce([]);
+      const res = await run();
+      for (const idx of [0, 1]) {
+        const values = sqlValues(idx);
+        expect(values).toContain('2026-09-30T00:00:00.000Z');
+        expect(values).toContain('2026-09-30T10:00:00.000Z');
+      }
+      expect(res._json).toMatchObject({ window: 'morning' });
+    });
+
+    it('a late morning run picks the same window', async () => {
+      vi.setSystemTime(new Date('2026-12-08T12:20:00Z'));
+      mockSql.mockResolvedValueOnce([]);
+      const res = await run();
+      for (const idx of [0, 1]) {
+        const values = sqlValues(idx);
+        expect(values).toContain('2026-12-08T00:00:00.000Z');
+        expect(values).toContain('2026-12-08T11:00:00.000Z');
+      }
+      expect(res._json).toMatchObject({ window: 'morning' });
+    });
+
+    it('a run at 11:59 UTC is still the daily run', async () => {
+      vi.setSystemTime(new Date('2026-12-08T11:59:00Z'));
+      mockSql.mockResolvedValueOnce([]);
+      const res = await run();
+      for (const idx of [0, 1]) {
+        const values = sqlValues(idx);
+        expect(values).toContain('2026-12-05T00:00:00.000Z');
+        expect(values).toContain('2026-12-08T00:00:00.000Z');
+      }
+      expect(res._json).toMatchObject({ window: 'daily' });
+    });
   });
 
   it('no-gap run: makes no UW call, reads no schedule, refreshes no volume, and reports success with zero rows', async () => {
@@ -1691,6 +1749,50 @@ describe('backfill-futures-gaps order-flow pass', () => {
       flow_ranges_deferred: 3,
       flow_minutes_aged_out: 2,
     });
+  });
+
+  it('the morning run ages nothing out: deferred minutes wait for the 06:00 UTC run, so the run is a success', async () => {
+    // Same fixture as the daily test above, moved to the morning window
+    // (2026-12-08 00:00 UTC to 05:00 CST). Every bar is on the window's
+    // oldest day, so the daily arithmetic would count all three as aged
+    // out. The next 06:00 UTC run starts 3 days back and sees them again.
+    vi.setSystemTime(new Date('2026-12-08T12:00:00Z'));
+    mockSql
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        nullFlowRow('NQ', '2026-12-08T00:30:00Z', 10, true),
+        nullFlowRow('NQ', '2026-12-08T00:31:00Z', 10, false),
+        nullFlowRow('ES', '2026-12-08T09:01:00Z', 10, true),
+      ]);
+    let id = 1;
+    mockUwFetch.mockImplementation(async (_key: string, path: string) => {
+      if (path === candlesPath('NQZ6')) {
+        return [
+          candle('2026-12-08T00:30:00Z', 26_000, 50),
+          candle('2026-12-08T00:31:00Z', 26_001, 50),
+        ];
+      }
+      if (path.startsWith(tradesPrefix('NQZ6'))) {
+        const us = parseUwTimeMicros(olderThan(path))! - 2n;
+        return [print(id++, formatMicrosIso(us), 1, 'buy')];
+      }
+      throw new Error(`unexpected UW path ${path}`);
+    });
+
+    const res = await run();
+
+    expect(res._json).toMatchObject({
+      status: 'success',
+      window: 'morning',
+      flow_ranges_deferred: 2,
+      flow_minutes_aged_out: 0,
+    });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      BACKLOG_WARNING,
+      expect.objectContaining({
+        extra: expect.objectContaining({ deferred: 2, agedOut: 0 }),
+      }),
+    );
   });
 
   it('an upstream 5xx on /trades fails the symbol: Sentry exception, status error, never success', async () => {

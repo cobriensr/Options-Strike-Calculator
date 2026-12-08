@@ -19,7 +19,7 @@ describe('isNightSnapshotSkip', () => {
     ['2026-12-09T11:05:00Z', false], // 05:05, window over
     ['2026-12-09T11:10:00Z', false], // 05:10, off the slot but window over
     ['2026-12-09T15:00:00Z', false], // 09:00, day session
-    ['2026-12-09T06:00:00Z', true], // 00:00, midnight reads as 0 or 24
+    ['2026-12-09T06:00:00Z', true], // 00:00, midnight reads as hour 0
     ['2026-12-09T06:05:00Z', false], // 00:05, the hourly slot
     ['2026-12-09T18:00:00Z', false], // 12:00, a minute-0 run by day goes on
   ])('CST %s -> %s', (iso, expected) => {
@@ -48,6 +48,18 @@ describe('nightWindowEnd', () => {
   it('is 05:00 CDT on the CT day of the date', () => {
     expect(nightWindowEnd(new Date('2026-07-08T12:00:00Z')).toISOString()).toBe(
       '2026-07-08T10:00:00.000Z',
+    );
+  });
+
+  it('is 05:00 CDT on the spring-forward day (DST starts at 02:00 CT)', () => {
+    expect(nightWindowEnd(new Date('2026-03-08T12:00:00Z')).toISOString()).toBe(
+      '2026-03-08T10:00:00.000Z',
+    );
+  });
+
+  it('is 05:00 CST on the fall-back day (DST ends at 02:00 CT)', () => {
+    expect(nightWindowEnd(new Date('2026-11-01T12:00:00Z')).toISOString()).toBe(
+      '2026-11-01T11:00:00.000Z',
     );
   });
 
