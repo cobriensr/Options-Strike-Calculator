@@ -42,15 +42,15 @@ interface AlertFixture {
   option_chain_id: string;
   underlying_symbol: string;
   option_type: 'C' | 'P';
-  strike: string;
+  strike: string | number;
   expiry: string;
   dte: number;
   spike_volume: number;
-  baseline_volume: string;
-  spike_ratio: string;
-  ask_pct: string;
-  vol_oi: string;
-  entry_price: string;
+  baseline_volume: string | number;
+  spike_ratio: string | number;
+  ask_pct: string | number;
+  vol_oi: string | number;
+  entry_price: string | number;
   open_interest: number;
   peak_ceiling_pct: string | null;
   minutes_to_peak: string | null;
@@ -71,7 +71,9 @@ interface AlertFixture {
   round_trip_net_pct: string | null;
   round_trip_score_deduct: number | null;
   takeit_prob?: string | null;
-  inserted_at: string;
+  takeit_top_features?: Record<string, unknown> | null;
+  takeit_model_version?: string | null;
+  inserted_at: string | null;
   fire_time_cum_ncp?: string | null;
   fire_time_cum_npp?: string | null;
   anchor_leg_kind?: string | null;
@@ -1619,5 +1621,320 @@ describe('silent-boom-feed handler: trigger-print leg kind', () => {
     });
     expect(alert.anchorLegKind).toBeNull();
     expect(alert.spreadLegs).toBeNull();
+  });
+});
+
+// The count query's positional binds (api/silent-boom-feed.ts). The neon
+// tagged template pushes one bind per `${}` in source order, and several
+// predicates interpolate their value twice (an IS NULL guard + the compare),
+// so the indices are not one per filter. Asserting by position matters: the
+// zero-valued bucket bounds (dte '0' -> lo 0 / hi 0, burst 'grey' -> lo 0)
+// collide with the default minVolOi / minSpikeRatio = 0 binds, so a
+// set-membership check would pass with the wrong slot filled.
+//
+//   0 date            1-2 ticker        3-4 optionType    5 minVolOi
+//   6 minSpikeRatio   7-8 minScore      9-10 todLo        11-12 todHi
+//   13-14 dteLo       15 dteHiBound     16-17 burstLo     18 burstHiBound
+//   19-20 askPctLo    21 askPctHiBound  22 entry floor    23-24 minPremium
+//   25-26 minTakeitProb  27 hideLatePm  28 aggressivePremium
+const FEED_BIND = {
+  date: 0,
+  tickerGuard: 1,
+  tickerEq: 2,
+  optionTypeGuard: 3,
+  optionTypeEq: 4,
+  todLo: 9,
+  todHi: 11,
+  dteLo: 13,
+  dteHiBound: 15,
+  askPctLo: 19,
+  askPctHiBound: 21,
+  minPremiumGuard: 23,
+  minPremiumCmp: 24,
+} as const;
+
+async function captureFeedBinds(
+  query: Record<string, string>,
+): Promise<{ binds: unknown[]; filters: Record<string, unknown> }> {
+  mockSql
+    .mockResolvedValueOnce([{ n: 0 }])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([]);
+  const res = mockResponse();
+  await handler(
+    mockRequest({ method: 'GET', query: { date: '2026-05-07', ...query } }),
+    res,
+  );
+  expect(res._status).toBe(200);
+  const body = res._json as { filters: Record<string, unknown> };
+  return {
+    binds: (mockSql.mock.calls[0] as unknown[]).slice(1),
+    filters: body.filters,
+  };
+}
+
+describe('silent-boom-feed handler: filter buckets and row serialization', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  // Mirrors silentBoomTodFromMinuteCt in api/_lib/silent-boom-score.ts.
+  // AM_open is covered by 'binds tod into BOTH the count AND the list query'.
+  it.each([
+    ['MID', 600, 720],
+    ['LUNCH', 720, 780],
+    ['PM', 780, 900],
+    ['LATE', 900, 1440],
+  ])(
+    'tod %s binds the half-open CT minute range [%i, %i)',
+    async (tod, lo, hi) => {
+      const { binds, filters } = await captureFeedBinds({ tod });
+      expect(binds[FEED_BIND.todLo]).toBe(lo);
+      expect(binds[FEED_BIND.todHi]).toBe(hi);
+      expect(filters.tod).toBe(tod);
+    },
+  );
+
+  it('numeric minDte wins over the legacy dte bucket and binds [minDte, 100000]', async () => {
+    const { binds: onlyMin, filters } = await captureFeedBinds({ minDte: '2' });
+    expect(onlyMin[FEED_BIND.dteLo]).toBe(2);
+    expect(onlyMin[FEED_BIND.dteHiBound]).toBe(100_000);
+    expect(filters.minDte).toBe(2);
+
+    vi.resetAllMocks();
+    // dte '0' alone would bind [0, 0]; the numeric floor overrides it.
+    const { binds: both } = await captureFeedBinds({ minDte: '2', dte: '0' });
+    expect(both[FEED_BIND.dteLo]).toBe(2);
+    expect(both[FEED_BIND.dteHiBound]).toBe(100_000);
+  });
+
+  it('minDte of 0 means no numeric floor, so the dte bucket applies', async () => {
+    const { binds } = await captureFeedBinds({ minDte: '0', dte: '1-3' });
+    expect(binds[FEED_BIND.dteLo]).toBe(1);
+    expect(binds[FEED_BIND.dteHiBound]).toBe(3);
+  });
+
+  it('applies a positive minPremium floor to both the guard and the compare', async () => {
+    const { binds } = await captureFeedBinds({ minPremium: '50000' });
+    expect(binds[FEED_BIND.minPremiumGuard]).toBe(50_000);
+    expect(binds[FEED_BIND.minPremiumCmp]).toBe(50_000);
+  });
+
+  it('treats minPremium 0 as no floor, binding the same as a request without it', async () => {
+    const { binds: zero } = await captureFeedBinds({ minPremium: '0' });
+    expect(zero[FEED_BIND.minPremiumGuard]).toBeNull();
+    expect(zero[FEED_BIND.minPremiumCmp]).toBeNull();
+
+    vi.resetAllMocks();
+    const { binds: none } = await captureFeedBinds({});
+    expect(zero).toEqual(none);
+  });
+
+  it.each([
+    ['70-80', 0.7, 0.8],
+    ['80-90', 0.8, 0.9],
+    ['90-95', 0.9, 0.95],
+    ['95-99', 0.95, 1.0],
+  ])(
+    'askPctBand %s binds the half-open range [%f, %f)',
+    async (band, lo, hi) => {
+      const { binds } = await captureFeedBinds({ askPctBand: band });
+      expect(binds[FEED_BIND.askPctLo]).toBe(lo);
+      expect(binds[FEED_BIND.askPctHiBound]).toBe(hi);
+    },
+  );
+
+  it('echoes ticker and optionType in filters and binds them', async () => {
+    mockSql
+      .mockResolvedValueOnce([{ n: 0 }])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { date: '2026-05-07', ticker: 'SNDK', optionType: 'C' },
+      }),
+      res,
+    );
+    const filters = (
+      res._json as { filters: { ticker?: string; optionType?: string } }
+    ).filters;
+    expect(filters.ticker).toBe('SNDK');
+    expect(filters.optionType).toBe('C');
+    const binds = (mockSql.mock.calls[0] as unknown[]).slice(1);
+    expect(binds[FEED_BIND.tickerGuard]).toBe('SNDK');
+    expect(binds[FEED_BIND.tickerEq]).toBe('SNDK');
+    expect(binds[FEED_BIND.optionTypeGuard]).toBe('C');
+    expect(binds[FEED_BIND.optionTypeEq]).toBe('C');
+  });
+
+  it('reads numeric driver values (not only NUMERIC strings) from a page row', async () => {
+    mockSql
+      .mockResolvedValueOnce([{ n: 1 }])
+      .mockResolvedValueOnce([
+        makeAlert({
+          strike: 1175,
+          baseline_volume: 100,
+          spike_ratio: 20,
+          ask_pct: 0.95,
+          vol_oi: 0.4,
+          entry_price: 0.5,
+        }),
+      ])
+      .mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-07' } }),
+      res,
+    );
+    const alert = (
+      res._json as {
+        alerts: {
+          strike: number;
+          baselineVolume: number;
+          spikeRatio: number;
+          askPct: number;
+          volOi: number;
+          entryPrice: number;
+        }[];
+      }
+    ).alerts[0];
+    expect(alert).toMatchObject({
+      strike: 1175,
+      baselineVolume: 100,
+      spikeRatio: 20,
+      askPct: 0.95,
+      volOi: 0.4,
+      entryPrice: 0.5,
+    });
+  });
+
+  it('excludes cluster candidates with a null entry_price or spot from the strike count', async () => {
+    const meta = (strike: string, extra: Record<string, unknown> = {}) => ({
+      underlying_symbol: 'META',
+      option_type: 'C',
+      strike,
+      dte: 0,
+      entry_price: '0.5',
+      underlying_price_at_spike: '613',
+      ask_pct: '0.8',
+      ...extra,
+    });
+    mockSql
+      .mockResolvedValueOnce([{ n: 1 }])
+      .mockResolvedValueOnce([
+        makeAlert({
+          underlying_symbol: 'META',
+          option_type: 'C',
+          strike: '617.5',
+        }),
+      ])
+      .mockResolvedValueOnce([
+        meta('617.5'),
+        meta('620'),
+        meta('622.5'),
+        // Each of these would join the cluster if its null were read as a
+        // usable number; they must not count as a fourth to sixth strike.
+        meta('630', { entry_price: null }),
+        meta('631', { underlying_price_at_spike: null }),
+        meta('632', { ask_pct: null }),
+      ]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-27' } }),
+      res,
+    );
+    const alert = (
+      res._json as {
+        alerts: { suspiciousCluster: boolean; clusterStrikeCount: number }[];
+      }
+    ).alerts[0];
+    expect(alert?.suspiciousCluster).toBe(true);
+    expect(alert?.clusterStrikeCount).toBe(3);
+  });
+
+  it('returns a null score and tier3 for a row with no score', async () => {
+    mockSql
+      .mockResolvedValueOnce([{ n: 1 }])
+      .mockResolvedValueOnce([makeAlert({ score: null, score_tier: null })])
+      .mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-07' } }),
+      res,
+    );
+    const alert = (
+      res._json as {
+        alerts: {
+          score: number | null;
+          rawScore: number | null;
+          scoreTier: string | null;
+        }[];
+      }
+    ).alerts[0];
+    expect(alert?.score).toBeNull();
+    expect(alert?.rawScore).toBeNull();
+    expect(alert?.scoreTier).toBe('tier3');
+  });
+
+  it('reads a missing inserted_at timestamp as an empty string instead of throwing', async () => {
+    mockSql
+      .mockResolvedValueOnce([{ n: 1 }])
+      .mockResolvedValueOnce([makeAlert({ inserted_at: null })])
+      .mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-07' } }),
+      res,
+    );
+    expect(res._status).toBe(200);
+    const alert = (res._json as { alerts: { insertedAt: string }[] }).alerts[0];
+    expect(alert?.insertedAt).toBe('');
+  });
+
+  it('reports a total of 0 when the count query returns no row', async () => {
+    mockSql
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-07' } }),
+      res,
+    );
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({ total: 0, count: 0, hasMore: false });
+  });
+
+  it('passes the Take-It SHAP features and model version through', async () => {
+    const features = {
+      positive: [{ feature: 'f', shap: 0.1 }],
+      negative: [],
+    };
+    mockSql
+      .mockResolvedValueOnce([{ n: 1 }])
+      .mockResolvedValueOnce([
+        makeAlert({
+          takeit_top_features: features,
+          takeit_model_version: 'v2026-05-23',
+        }),
+      ])
+      .mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-07' } }),
+      res,
+    );
+    const alert = (
+      res._json as {
+        alerts: {
+          takeitTopFeatures: unknown;
+          takeitModelVersion: string | null;
+        }[];
+      }
+    ).alerts[0];
+    expect(alert?.takeitTopFeatures).toEqual(features);
+    expect(alert?.takeitModelVersion).toBe('v2026-05-23');
   });
 });

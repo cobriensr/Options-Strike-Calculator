@@ -32,6 +32,7 @@ vi.mock('../_lib/logger.js', () => ({
 
 import handler from '../silent-boom-ticker-counts.js';
 import { guardOwnerOrGuestEndpoint } from '../_lib/api-helpers.js';
+import { Sentry } from '../_lib/sentry.js';
 
 describe('silent-boom-ticker-counts handler', () => {
   beforeEach(() => {
@@ -345,7 +346,9 @@ describe('silent-boom-ticker-counts handler', () => {
   });
 
   it('returns 500 and reports to Sentry when the DB query throws', async () => {
-    mockSql.mockRejectedValueOnce(new Error('neon timeout'));
+    vi.mocked(Sentry.captureException).mockClear();
+    const dbErr = new Error('neon timeout');
+    mockSql.mockRejectedValueOnce(dbErr);
 
     const req = mockRequest({ method: 'GET', query: { date: '2026-05-14' } });
     const res = mockResponse();
@@ -353,6 +356,7 @@ describe('silent-boom-ticker-counts handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toEqual({ error: 'Internal error' });
+    expect(Sentry.captureException).toHaveBeenCalledWith(dbErr);
   });
 
   it('soft-degrades a transient DB blip to 503 + Retry-After', async () => {
@@ -368,5 +372,106 @@ describe('silent-boom-ticker-counts handler', () => {
     expect(res._status).toBe(503);
     expect(res._json).toMatchObject({ transient: true });
     expect(res._headers['Retry-After']).toBe('5');
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+});
+
+// The aggregate query's positional binds, from the template in
+// api/silent-boom-ticker-counts.ts. The neon tagged template pushes one bind
+// per `${}` in source order, and each floor interpolates its value twice (an
+// IS NULL guard + the compare), so the indices are not one per filter.
+//
+//   0 date          1-2 optionType   3 minVolOi       4 minSpikeRatio
+//   5-6 minScore    7-8 todLo        9-10 todHi       11-12 dteLo
+//   13 dteHiBound   14-15 burstLo    16 burstHiBound  17-18 askPctLo
+//   19 askPctHiBound  20 entry floor  21-22 minPremium
+//   23-24 minTakeitProb  25 hideLatePm  26 aggressivePremium
+const COUNT_BIND = {
+  date: 0,
+  minPremiumGuard: 21,
+  minPremiumCmp: 22,
+  minTakeitProbGuard: 23,
+  minTakeitProbCmp: 24,
+} as const;
+
+async function captureCountBinds(
+  query: Record<string, string>,
+): Promise<{ binds: unknown[]; filters: Record<string, unknown> }> {
+  mockSql.mockResolvedValueOnce([]);
+  const res = mockResponse();
+  await handler(mockRequest({ method: 'GET', query }), res);
+  expect(res._status).toBe(200);
+  const body = res._json as { filters: Record<string, unknown> };
+  return {
+    binds: (mockSql.mock.calls[0] as unknown[]).slice(1),
+    filters: body.filters,
+  };
+}
+
+describe('silent-boom-ticker-counts handler: default date and floors', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it('defaults the date to today in New York time when none is given', async () => {
+    // Fake only Date: a full fake-timer install would also freeze the
+    // microtask-driven awaits in the handler.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // 22:00 ET on 05-14 is already 05-15 in UTC: only the ET date passes.
+      vi.setSystemTime(new Date('2026-05-15T02:00:00Z'));
+      mockSql.mockResolvedValueOnce([]);
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+      expect(res._status).toBe(200);
+      expect((res._json as { date: string }).date).toBe('2026-05-14');
+      const binds = (mockSql.mock.calls[0] as unknown[]).slice(1);
+      expect(binds[COUNT_BIND.date]).toBe('2026-05-14');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('applies a positive minPremium floor to both the guard and the compare', async () => {
+    const { binds } = await captureCountBinds({
+      date: '2026-05-14',
+      minPremium: '50000',
+    });
+    expect(binds[COUNT_BIND.minPremiumGuard]).toBe(50_000);
+    expect(binds[COUNT_BIND.minPremiumCmp]).toBe(50_000);
+  });
+
+  it('treats minPremium 0 as no floor, binding the same as a request without it', async () => {
+    const zero = await captureCountBinds({
+      date: '2026-05-14',
+      minPremium: '0',
+    });
+    expect(zero.binds[COUNT_BIND.minPremiumGuard]).toBeNull();
+    expect(zero.binds[COUNT_BIND.minPremiumCmp]).toBeNull();
+
+    vi.resetAllMocks();
+    const none = await captureCountBinds({ date: '2026-05-14' });
+    expect(zero.binds).toEqual(none.binds);
+  });
+
+  it('applies a positive minTakeitProb floor and echoes it in filters', async () => {
+    const { binds, filters } = await captureCountBinds({
+      date: '2026-05-14',
+      minTakeitProb: '0.7',
+    });
+    expect(filters.minTakeitProb).toBe(0.7);
+    expect(binds[COUNT_BIND.minTakeitProbGuard]).toBe(0.7);
+    expect(binds[COUNT_BIND.minTakeitProbCmp]).toBe(0.7);
+  });
+
+  it('treats minTakeitProb 0 as no floor and echoes null', async () => {
+    const { binds, filters } = await captureCountBinds({
+      date: '2026-05-14',
+      minTakeitProb: '0',
+    });
+    expect(filters.minTakeitProb).toBeNull();
+    expect(binds[COUNT_BIND.minTakeitProbGuard]).toBeNull();
+    expect(binds[COUNT_BIND.minTakeitProbCmp]).toBeNull();
   });
 });
