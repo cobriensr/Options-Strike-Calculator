@@ -7,6 +7,9 @@ The wire format for every UW WS message is a 2-element JSON array:
 
     [<channel_name>, <payload_object>]
 
+UW also sends a bare ``{"error": ...}`` object with no channel; ``dispatch``
+reports it through ``Router._report_error_frame``.
+
 Join acks share the same envelope but the payload looks like
 ``{"response": {}, "status": "ok"}`` rather than channel data. We
 detect those, flip the channel's `subscribed` flag, and skip dispatch.
@@ -63,8 +66,10 @@ class Router:
         once per distinct text per hour and ``_ERROR_REPORTS_PER_WINDOW`` times an
         hour in all.
 
-        UW answers a join it refuses this way (a subscription limit, a plan
-        without the channel). Every frame is logged through ``rate_limited_log``;
+        UW may answer a refused join this way (a subscription limit, a plan
+        without the channel). ``futures_blocks`` has seen a refusal arrive
+        enveloped, as ``[channel, {"error": ...}]``, so the shape of any given
+        refusal is unconfirmed. Every frame is logged through ``rate_limited_log``;
         Sentry gets an error event for it, since the channel it meant is silent
         from then on and no handler is named to alert. A text that was held back
         by the hourly cap is not marked reported: it goes out when the cap frees.

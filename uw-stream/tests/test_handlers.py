@@ -15,6 +15,7 @@ import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -1207,10 +1208,223 @@ async def test_on_tick_cancelled_with_flush_tasks_cancels_them(monkeypatch):
         await asyncio.wait({task}, timeout=5.0)  # not wait_for: that would cancel again
         await asyncio.wait({flush_task}, timeout=5.0)
 
-        assert task.done()
+        # The consumer ended on the tick's RuntimeError, not on the cancel itself:
+        # that is the path that skips run()'s ``except CancelledError``. exception()
+        # also raises if the task is not done or was cancelled, so it proves both.
+        assert isinstance(task.exception(), RuntimeError)
         assert flush_task.cancelled()
     finally:
         await _cancel(task)
         if flush_task is not None:
             await _cancel(flush_task)
+        state.handlers.clear()
+
+
+# ----------------------------------------------------------------------
+# Handler._safe_tick: Sentry reports are throttled per handler instance
+# ----------------------------------------------------------------------
+
+
+class _TickReports:
+    """What one test saw of ``_safe_tick``'s reports, on a clock the test sets.
+
+    ``events`` holds every ``capture_exception`` call as ``(exc, kwargs)``, and
+    ``logged`` every ``log.error`` call as ``(msg, extra)``. ``now`` is the one-item
+    list behind ``handlers.base.time.monotonic``: set ``now[0]`` to move the clock.
+    Only the module's own ``time`` name is replaced, so the event loop's clock is
+    untouched.
+    """
+
+    def __init__(self, monkeypatch) -> None:
+        import handlers.base as base_mod
+
+        self.events: list[tuple[BaseException, dict]] = []
+        self.logged: list[tuple[str, dict]] = []
+        self.now = [1_000.0]
+        monkeypatch.setattr(
+            base_mod, "capture_exception", lambda exc, **kw: self.events.append((exc, kw))
+        )
+        monkeypatch.setattr(
+            base_mod.log,
+            "error",
+            lambda msg, *_a, **kw: self.logged.append((msg, kw.get("extra") or {})),
+        )
+        monkeypatch.setattr(base_mod, "time", SimpleNamespace(monotonic=lambda: self.now[0]))
+
+    async def fail_tick(self, h, message: str, *, at: float) -> BaseException:
+        """Run one tick on ``h`` at clock ``at``; it raises ``message``."""
+        self.now[0] = at
+        error = RuntimeError(message)
+        h.tick_error = error
+        await h._safe_tick()
+        return error
+
+
+@pytest.mark.asyncio
+async def test_on_tick_failures_are_all_logged_but_sent_to_sentry_once_per_window(monkeypatch):
+    """A tick that fails on every batch interval (every 2 s) would otherwise send
+    an event each time. Every failure is still logged at error; Sentry gets the
+    first one, and nothing more until the window is over."""
+    from state import state
+
+    state.handlers.clear()
+    seen = _TickReports(monkeypatch)
+    h = _TickHandlers.build("tick-throttle-test")
+    try:
+        first = await seen.fail_tick(h, "tick boom 1", at=0.0)
+        await seen.fail_tick(h, "tick boom 2", at=2.0)
+        await seen.fail_tick(h, "tick boom 3", at=4.0)
+
+        assert [exc for exc, _ in seen.events] == [first]
+        assert seen.events[0][1]["tags"] == {
+            "component": "handler",
+            "channel": "tick-throttle-test",
+            "stage": "on_tick",
+        }
+        assert [(msg, extra["err"]) for msg, extra in seen.logged] == [
+            ("on_tick failed", "tick boom 1"),
+            ("on_tick failed", "tick boom 2"),
+            ("on_tick failed", "tick boom 3"),
+        ]
+    finally:
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_on_tick_failure_after_the_window_is_sent_again_with_the_held_back_count(monkeypatch):
+    """The window is 600 s from the last report. A failure inside it is held back
+    and counted, one at 600 s is sent, and the event says how many were not sent
+    since the report before it. The count restarts from zero after each report."""
+    from handlers.base import TICK_REPORT_INTERVAL_S
+    from state import state
+
+    assert TICK_REPORT_INTERVAL_S == 600.0
+
+    state.handlers.clear()
+    seen = _TickReports(monkeypatch)
+    h = _TickHandlers.build("tick-window-test")
+    try:
+        first = await seen.fail_tick(h, "t0", at=0.0)  # sent
+        await seen.fail_tick(h, "t100", at=100.0)  # held back
+        await seen.fail_tick(h, "t599", at=599.0)  # held back, 1 s inside the window
+        second = await seen.fail_tick(h, "t600", at=600.0)  # sent: the window is over
+        third = await seen.fail_tick(h, "t1200", at=1200.0)  # sent, nothing held back before it
+
+        assert [exc for exc, _ in seen.events] == [first, second, third]
+        assert [kw["context"]["failures_not_sent"] for _, kw in seen.events] == [0, 2, 0]
+        assert len(seen.logged) == 5
+    finally:
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_on_tick_report_throttle_is_per_handler_instance(monkeypatch):
+    """One handler's recent report does not hold back another's first one."""
+    from state import state
+
+    state.handlers.clear()
+    seen = _TickReports(monkeypatch)
+    a = _TickHandlers.build("tick-throttle-a")
+    b = _TickHandlers.build("tick-throttle-b")
+    try:
+        first_a = await seen.fail_tick(a, "a boom", at=0.0)
+        first_b = await seen.fail_tick(b, "b boom", at=1.0)
+        await seen.fail_tick(a, "a boom again", at=2.0)  # held back: a reported 2 s ago
+
+        assert [exc for exc, _ in seen.events] == [first_a, first_b]
+        assert [kw["tags"]["channel"] for _, kw in seen.events] == [
+            "tick-throttle-a",
+            "tick-throttle-b",
+        ]
+    finally:
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_on_tick_cancel_unwinding_does_not_use_up_the_report(monkeypatch):
+    """The cancelling re-raise path is not a report and not a held-back failure: a
+    tick that turns the consumer's cancel into an error leaves the throttle as it
+    found it, so the next real failure, a second later, is still sent."""
+    from state import state
+
+    state.handlers.clear()
+    seen = _TickReports(monkeypatch)
+    in_tick = asyncio.Event()
+    h = _TickHandlers.build("tick-throttle-cancel-test")
+    monkeypatch.setattr(h, "_on_tick", _tick_that_turns_a_cancel_into_an_error(in_tick))
+    task = asyncio.create_task(h._safe_tick())
+    try:
+        await asyncio.wait_for(in_tick.wait(), timeout=5.0)
+        task.cancel()
+        await asyncio.wait({task}, timeout=5.0)  # not wait_for: that would cancel again
+        assert isinstance(task.exception(), RuntimeError)
+        assert seen.events == []
+        assert seen.logged == []
+
+        monkeypatch.delattr(h, "_on_tick")  # the class's tick again, which raises tick_error
+        first = await seen.fail_tick(h, "a real failure", at=seen.now[0] + 1.0)
+        assert [exc for exc, _ in seen.events] == [first]
+        assert seen.events[0][1]["context"]["failures_not_sent"] == 0
+    finally:
+        await _cancel(task)
+        state.handlers.clear()
+
+
+# ----------------------------------------------------------------------
+# Handler.run: the timeout path's work runs outside the ``except TimeoutError``
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_on_tick_exception_on_timeout_path_has_no_timeout_context(monkeypatch):
+    """A tick that raises on the batch-interval timeout is reported as itself. It
+    must not carry the ``TimeoutError`` that woke the consumer as ``__context__``:
+    Sentry would show it as "during handling of the above exception"."""
+    import handlers.base as base_mod
+    from state import state
+
+    state.handlers.clear()
+    captured: list[BaseException] = []
+    monkeypatch.setattr(base_mod, "capture_exception", lambda exc, **_kw: captured.append(exc))
+    h = _TickHandlers.build("tick-context-test")
+    h.tick_error = RuntimeError("tick boom")
+    monkeypatch.setattr(h, "_batch_interval", 0.02)
+    task = asyncio.create_task(h.run())
+    try:
+        await _wait_until(lambda: len(captured) == 1)
+
+        assert str(captured[0]) == "tick boom"
+        assert captured[0].__context__ is None
+    finally:
+        await _cancel(task)
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_flush_exception_on_timeout_path_has_no_timeout_context(monkeypatch):
+    """The time-based flush is on the same path: a write that fails there is
+    reported without the ``TimeoutError`` as its ``__context__`` either."""
+    import handlers.base as base_mod
+    from state import state
+
+    state.handlers.clear()
+    captured: list[BaseException] = []
+    monkeypatch.setattr(base_mod, "capture_exception", lambda exc, **_kw: captured.append(exc))
+    h = _TickHandlers.build("flush-context-test")
+
+    async def _failing_flush(rows: list[tuple]) -> None:
+        raise RuntimeError("write boom")
+
+    monkeypatch.setattr(h, "_flush", _failing_flush)
+    monkeypatch.setattr(h, "_batch_size", 100)
+    monkeypatch.setattr(h, "_batch_interval", 0.02)
+    task = asyncio.create_task(h.run())
+    try:
+        await h.enqueue({"seq": 1})
+        await _wait_until(lambda: len(captured) == 1)
+
+        assert str(captured[0]) == "write boom"
+        assert captured[0].__context__ is None
+    finally:
+        await _cancel(task)
         state.handlers.clear()

@@ -19,6 +19,14 @@ Subclasses implement two hooks:
     async _flush(self, rows: list[tuple]) -> None
         Persist the batch. Subclasses typically call
         ``db.bulk_insert_ignore_conflict`` here.
+
+and may implement a third, optional one:
+
+    async _on_tick(self) -> None
+        A no-op by default. ``run()`` awaits it on every batch-interval timeout
+        (whether or not the batch had rows) and after every size-triggered
+        flush, through ``_safe_tick``, which reports an exception it raises
+        and goes on.
 """
 
 from __future__ import annotations
@@ -57,6 +65,12 @@ BACKLOG_BATCH_MAX = 5_000
 # 50ms is short enough that a slow handler can't stall the whole pipeline,
 # long enough that a transient burst doesn't trigger spurious drops.
 BLOCK_PUT_TIMEOUT_S = 0.05
+
+# Shortest gap between two Sentry reports of a failing ``_on_tick``, per handler
+# instance (see ``Handler._safe_tick``). The tick runs every batch interval (2 s by
+# default), so a tick that fails every time would otherwise send 1,800 events an
+# hour. Every failure is still logged; this is only the Sentry rate.
+TICK_REPORT_INTERVAL_S = 600.0
 
 # Sentinel pushed into a handler's queue by ``drain()`` to wake the
 # consumer when it's parked in ``wait_for(queue.get())``. The consumer
@@ -123,6 +137,11 @@ class Handler(ABC):
         # it writes) never grows past that. Both stay untouched at 1.
         self._flush_slots = asyncio.Semaphore(self.flush_concurrency)
         self._flush_tasks: dict[asyncio.Task, list[tuple]] = {}
+        # ``_safe_tick``'s Sentry throttle: the monotonic time of the last failure
+        # sent (None until the first), and the failures logged but not sent since
+        # then. Two scalars, touched only on the consumer task.
+        self._tick_last_report: float | None = None
+        self._tick_failures_not_sent: int = 0
 
     # ------------------------------------------------------------------
     # Producer side — called by the router on every payload.
@@ -208,11 +227,16 @@ class Handler(ABC):
         try:
             while not self._stopping:
                 timeout = max(0.0, deadline - loop.time())
+                timed_out = False
                 try:
                     payload = await asyncio.wait_for(self.queue.get(), timeout=timeout)
                 except TimeoutError:
+                    timed_out = True
+                if timed_out:
                     # Time-based flush: drain whatever we have even if small. The
-                    # tick follows it, and runs on an idle interval too.
+                    # tick follows it, and runs on an idle interval too. This is
+                    # outside the ``except`` block on purpose: an exception raised
+                    # inside it would carry the TimeoutError as its ``__context__``.
                     if self._batch:
                         await self._flush_batch()
                     await self._safe_tick()
@@ -539,13 +563,19 @@ class Handler(ABC):
     async def _safe_tick(self) -> None:
         """Run ``_on_tick`` wrapped so a failing tick never kills the consumer.
 
-        An exception is logged and sent to Sentry (stage ``on_tick``), and ``run``
-        goes on. A cancel is not a failed tick: ``CancelledError`` is not an
+        An exception is logged every time, and ``run`` goes on. It goes to Sentry
+        (stage ``on_tick``) for the first failure of this handler instance and then
+        at most once per ``TICK_REPORT_INTERVAL_S``: the tick runs every batch
+        interval, so a tick that fails every time would otherwise send an event
+        every 2 s. The event's context carries ``failures_not_sent``, the failures
+        held back since the report before it, and the log line says whether it was
+        sent. A cancel is not a failed tick: ``CancelledError`` is not an
         ``Exception`` and passes through, and anything else raised while the
         consumer is being cancelled is the cancel unwinding (asyncpg raises
-        InterfaceError mid-query), so it is re-raised as ``_safe_flush`` does. The
-        consumer then ends on that exception, not on ``CancelledError``, which
-        skips ``run``'s own cleanup, so end the flush tasks here.
+        InterfaceError mid-query), so it is re-raised as ``_safe_flush`` does,
+        without a log line or a count. The consumer then ends on that exception,
+        not on ``CancelledError``, which skips ``run``'s own cleanup, so end the
+        flush tasks here.
         """
         try:
             await self._on_tick()
@@ -553,11 +583,25 @@ class Handler(ABC):
             if (task := asyncio.current_task()) is not None and task.cancelling():
                 self._cancel_flush_tasks()
                 raise
-            capture_exception(
-                exc,
-                tags={"component": "handler", "channel": self.name, "stage": "on_tick"},
+            now = time.monotonic()
+            send = (
+                self._tick_last_report is None
+                or now - self._tick_last_report >= TICK_REPORT_INTERVAL_S
             )
-            log.error("on_tick failed", extra={"channel": self.name, "err": str(exc)})
+            if send:
+                capture_exception(
+                    exc,
+                    tags={"component": "handler", "channel": self.name, "stage": "on_tick"},
+                    context={"failures_not_sent": self._tick_failures_not_sent},
+                )
+                self._tick_last_report = now
+                self._tick_failures_not_sent = 0
+            else:
+                self._tick_failures_not_sent += 1
+            log.error(
+                "on_tick failed",
+                extra={"channel": self.name, "err": str(exc), "sent_to_sentry": send},
+            )
 
     def _record_flush(self, n_rows: int, seconds: float) -> None:
         """Add one finished flush to the cumulative and interval flush stats."""
