@@ -110,14 +110,19 @@ export interface LiveDecision {
 /**
  * The volume a row carries: the closed ETF bar's, unless it has none (NULL) or
  * no bar is closed yet, then the stored row's, else 0. The stored volume is
- * read as a number: a driver returns BIGINT as a string.
+ * read as a number: a driver returns BIGINT as a string. The nightly settle
+ * (`index-candles-settle.ts`) uses the same rule.
  */
-const volumeFor = (
+export const volumeFor = (
   etf: EtfBar | undefined,
   stored: StoredBar | undefined,
 ): number => etf?.volume ?? (stored === undefined ? 0 : Number(stored.volume));
 
-function schwabRow(
+/**
+ * The row for a Schwab bar: `source = 'schwab'`, regular session. The nightly
+ * settle (`index-candles-settle.ts`) builds its rows with this too.
+ */
+export function schwabRow(
   symbol: StoredSymbol,
   day: string,
   c: SettleCandle,
