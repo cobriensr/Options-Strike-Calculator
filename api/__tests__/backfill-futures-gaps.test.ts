@@ -280,6 +280,22 @@ describe('backfill-futures-gaps handler', () => {
     expect(res._json).toMatchObject({ status: 'success', rows: 0 });
   });
 
+  it('ignores a gap row whose symbol is not a futures root', async () => {
+    // The query selects only the roots, so this is a defensive read of DB
+    // rows: the stray symbol gets no schedule, no UW call and no failure.
+    mockSql.mockResolvedValueOnce([
+      gapRow('XX', '2026-09-29T14:00:00Z', '2026-09-29T14:30:00Z'),
+    ]);
+
+    const res = await run();
+
+    expect(mockFetchSchedule).not.toHaveBeenCalled();
+    expect(mockRefresh).not.toHaveBeenCalled();
+    expect(mockUwFetch).not.toHaveBeenCalled();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(res._json).toMatchObject({ status: 'success', rows: 0 });
+  });
+
   it('repairs a single missing open minute (a deploy / lease-handoff hole)', async () => {
     mockSql
       .mockResolvedValueOnce([
@@ -995,6 +1011,30 @@ describe('backfill-futures-gaps handler', () => {
     );
   });
 
+  it('a UW rejection that is a string, not an Error, still fails the root by its text', async () => {
+    mockSql.mockResolvedValueOnce([ES_GAP]);
+    mockUwFetch.mockRejectedValue('boom');
+
+    const res = await run();
+
+    expect(res._json).toMatchObject({
+      status: 'error',
+      rows: 0,
+      failures: ['ES: boom'],
+    });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      'boom',
+      expect.objectContaining({
+        tags: expect.objectContaining({
+          cron: 'backfill-futures-gaps',
+          symbol: 'ES',
+        }),
+      }),
+    );
+    expect(insertCalls()).toHaveLength(0);
+  });
+
   it('an empty candle payload for a scheduled contract is a failure, not a clean zero-row success', async () => {
     mockSql.mockResolvedValueOnce([ES_GAP]);
     routeUw({ [candlesPath('ESZ6')]: [] });
@@ -1061,6 +1101,47 @@ describe('backfill-futures-gaps handler', () => {
       '2026-09-29T14:05:00.000Z',
     ]);
     expect(res._json).toMatchObject({ status: 'success', rows: 1 });
+  });
+
+  it('parses numeric prices like string prices and drops a null price and entries that are not candles', async () => {
+    mockSql.mockResolvedValueOnce([ES_GAP]).mockResolvedValueOnce([{}, {}]);
+    routeUw({
+      [candlesPath('ESZ6')]: [
+        // UW sends prices as strings; a JSON number parses the same way.
+        candle('2026-09-29T14:05:00Z', 7745, 100, {
+          o: 7745,
+          h: 7746,
+          l: 7744,
+          c: 7745.5,
+        }),
+        candle('2026-09-29T14:06:00Z', 7750, 100),
+        candle('2026-09-29T14:07:00Z', 7745, 100, { o: null }),
+        null,
+        42,
+        candle('2026-09-29T14:09:00Z', 7745, 100, { start: 1_790_000_000_000 }),
+      ],
+    });
+
+    const res = await run();
+
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      expect.stringContaining('malformed'),
+      expect.objectContaining({
+        level: 'warning',
+        extra: expect.objectContaining({ symbol: 'ES', malformed: 4 }),
+      }),
+    );
+    // Rows go in as [symbol, ts[], open[], high[], low[], close[], ...].
+    const values = sqlValues(insertCalls()[0]!);
+    expect(values[1]).toEqual([
+      '2026-09-29T14:05:00.000Z',
+      '2026-09-29T14:06:00.000Z',
+    ]);
+    expect(values[2]).toEqual([7745, 7750]);
+    expect(values[3]).toEqual([7746, 7751]);
+    expect(values[4]).toEqual([7744, 7749]);
+    expect(values[5]).toEqual([7745.5, 7750.5]);
+    expect(res._json).toMatchObject({ status: 'success', rows: 2 });
   });
 
   it('a payload of only malformed candles fails the symbol', async () => {
@@ -1974,6 +2055,49 @@ describe('backfill-futures-gaps order-flow pass', () => {
       failures: ['ES: UW API 502: bad gateway'],
       flowSkippedSymbols: ['ES'],
     });
+  });
+
+  it('lists a skipped root once even when it has several NULL-flow ranges', async () => {
+    mockSql
+      .mockResolvedValueOnce([ES_GAP])
+      .mockResolvedValueOnce([
+        nullFlowRow('ES', '2026-09-29T14:40:00Z', 10, true),
+        nullFlowRow('ES', '2026-09-29T15:40:00Z', 10, true),
+      ]);
+    routeUwWithTrades(
+      { [candlesPath('ESZ6')]: new Error('UW API 502: bad gateway') },
+      {},
+    );
+
+    const res = await run();
+
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(tradesCalls('ESZ6')).toEqual([]);
+    expect(res._json).toMatchObject({
+      status: 'error',
+      failures: ['ES: UW API 502: bad gateway'],
+      flowSkippedSymbols: ['ES'],
+    });
+  });
+
+  it('ignores a NULL-flow range whose symbol is not a futures root', async () => {
+    mockSql
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        nullFlowRow('XX', '2026-09-29T14:40:00Z', 10, true),
+      ]);
+
+    const res = await run();
+
+    expect(mockFetchSchedule).not.toHaveBeenCalled();
+    expect(mockRefresh).not.toHaveBeenCalled();
+    expect(mockUwFetch).not.toHaveBeenCalled();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(res._json).toMatchObject({
+      status: 'success',
+      flow_minutes_repaired: 0,
+    });
+    expect(res._json).not.toHaveProperty('flowSkippedSymbols');
   });
 
   it('a root whose volume refresh failed in the OHLC pass is skipped by the flow pass: not refreshed again, not reported twice, no schedule read', async () => {

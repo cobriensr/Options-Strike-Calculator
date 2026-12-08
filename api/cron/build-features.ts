@@ -329,8 +329,14 @@ function judgeSnapshot(
  * The first of `rows` nearest the sample time; a tie goes to the earlier. The
  * rows it is given are trusted ones, which no slot after the sample time is, so
  * a tie is two rows at one slot: the first in id order.
+ *
+ * Exported only so build-features.test.ts can table-test it: its one caller
+ * filters on `featureSnapshotRejection` first, which turns an unreadable label
+ * away, so no public call reaches the label skip. Authorized by the
+ * coverage-gaps whole-app spec (2026-12-06), which allows exporting a pure
+ * private helper for its own table test.
  */
-function nearestToSampleTime<T extends { entry_time: string }>(
+export function nearestToSampleTime<T extends { entry_time: string }>(
   rows: readonly T[],
 ): T | undefined {
   let best: T | undefined;
@@ -374,8 +380,18 @@ export function pickFeatureSnapshot<T extends SnapshotCandidate>(
 
 type RejectionCounts = Partial<Record<FeatureSnapshotRejection, number>>;
 
-/** How many of `rows` each test rejected, for the no-pick warning. */
-function rejectionCounts(rows: readonly SnapshotTrustRow[]): RejectionCounts {
+/**
+ * How many of `rows` each test rejected, for the no-pick warning.
+ *
+ * Exported only so build-features.test.ts can table-test it: its one caller
+ * runs only when `pickFeatureSnapshot` found no trusted row, so every row it
+ * gets has a verdict and no public call reaches the trusted-row skip.
+ * Authorized by the coverage-gaps whole-app spec (2026-12-06), which allows
+ * exporting a pure private helper for its own table test.
+ */
+export function rejectionCounts(
+  rows: readonly SnapshotTrustRow[],
+): RejectionCounts {
   const counts: RejectionCounts = {};
   for (const row of rows) {
     const reason = featureSnapshotRejection(row);

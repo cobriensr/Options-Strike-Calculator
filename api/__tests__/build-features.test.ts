@@ -65,7 +65,10 @@ vi.mock('../_lib/build-features-upsert.js', async (importOriginal) => {
 import handler, {
   config,
   featureSnapshotRejection,
+  featureSnapshotRejectionBeforeCut,
+  nearestToSampleTime,
   pickFeatureSnapshot,
+  rejectionCounts,
   SNAPSHOT_TRUST_COLUMNS_SQL,
   type FeatureSnapshotRejection,
 } from '../cron/build-features.js';
@@ -3791,6 +3794,152 @@ describe('featureSnapshotRejection', () => {
     ],
   ])('real data: %s', (_label, row, expected) => {
     expect(featureSnapshotRejection(row)).toBe(expected);
+  });
+});
+
+// The verdict the rule gave before `after-cut` existed. The one-off repair
+// script (scripts/_lib/late-snapshot-picks.ts) reads it, but that test runs
+// under the scripts config with no coverage, so the app run has its own.
+describe('featureSnapshotRejectionBeforeCut', () => {
+  it.each<
+    [
+      label: string,
+      entryTime: string,
+      overrides: Partial<RejectionInput>,
+      current: FeatureSnapshotRejection | null,
+      beforeCut: FeatureSnapshotRejection | null,
+    ]
+  >([
+    ['a trusted 10:00 row', '10:00 AM CT', {}, null, null],
+    // The two verdicts differ only by the cut.
+    ['a 10:05 row saved on time', '10:05 AM CT', {}, 'after-cut', null],
+    ['a 10:55 row saved on time', '10:55 AM CT', {}, 'after-cut', null],
+    [
+      'a 10:05 row saved late is still saved-late',
+      '10:05 AM CT',
+      { saved_minutes_ct: 785 },
+      'after-cut',
+      'saved-late',
+    ],
+    [
+      'a 10:05 row saved the day before is still saved-before-date',
+      '10:05 AM CT',
+      { saved_day_offset: -1 },
+      'after-cut',
+      'saved-before-date',
+    ],
+    [
+      'a 10:05 row with no price range is still no-price-range',
+      '10:05 AM CT',
+      { spx: null },
+      'after-cut',
+      'no-price-range',
+    ],
+    // Everything else reads the same.
+    ['a label with no clock time', 'pre-market', {}, 'no-slot', 'no-slot'],
+    [
+      'a slot past the window',
+      '11:30 AM CT',
+      {},
+      'outside-window',
+      'outside-window',
+    ],
+    [
+      'a 10:00 row saved late',
+      '10:00 AM CT',
+      { saved_minutes_ct: 611 },
+      'saved-late',
+      'saved-late',
+    ],
+    [
+      'a 10:00 row marked missing-yesterday',
+      '10:00 AM CT',
+      { missing_yesterday: true },
+      'missing-yesterday',
+      'missing-yesterday',
+    ],
+  ])('%s', (_label, entryTime, overrides, current, beforeCut) => {
+    const row = trustedColumns(entryTime, overrides);
+    expect(featureSnapshotRejection(row)).toBe(current);
+    expect(featureSnapshotRejectionBeforeCut(row)).toBe(beforeCut);
+  });
+});
+
+describe('rejectionCounts', () => {
+  it('counts each test that turned rows away, and leaves a trusted row out', () => {
+    expect(
+      rejectionCounts([
+        trustedColumns('pre-market'),
+        trustedColumns('open'),
+        trustedColumns('10:05 AM CT'),
+        trustedColumns('10:00 AM CT'), // trusted: counted nowhere
+        trustedColumns('10:00 AM CT', { saved_minutes_ct: 611 }),
+        trustedColumns('11:30 AM CT'),
+      ]),
+    ).toEqual({
+      'no-slot': 2,
+      'after-cut': 1,
+      'saved-late': 1,
+      'outside-window': 1,
+    });
+  });
+
+  it('is empty for no rows, and for rows that are all trusted', () => {
+    expect(rejectionCounts([])).toEqual({});
+    expect(rejectionCounts([trustedColumns('10:00 AM CT')])).toEqual({});
+  });
+});
+
+describe('nearestToSampleTime', () => {
+  const at = (id: number, entry_time: string) => ({ id, entry_time });
+
+  it.each<[label: string, entryTimes: string[], pickedId: number | null]>([
+    ['no rows', [], null],
+    ['one row', ['9:00 AM CT'], 1],
+    [
+      'the row nearest 10:00 AM CT',
+      ['8:30 AM CT', '9:55 AM CT', '9:00 AM CT'],
+      2,
+    ],
+    [
+      'a row after 10:00 over a farther one before',
+      ['9:00 AM CT', '10:10 AM CT'],
+      2,
+    ],
+    [
+      'the earlier slot on a tie in distance (first listed)',
+      ['9:30 AM CT', '10:30 AM CT'],
+      1,
+    ],
+    [
+      'the earlier slot on a tie in distance (last listed)',
+      ['10:30 AM CT', '9:30 AM CT'],
+      2,
+    ],
+    [
+      'the first listed of two rows at one slot',
+      ['10:00 AM CT', '10:00 AM CT'],
+      1,
+    ],
+    [
+      '"10:00 AM CT" over "8:30 AM CT", though text order puts it first',
+      ['8:30 AM CT', '10:00 AM CT'],
+      2,
+    ],
+    [
+      'a label with no clock time is passed over (first)',
+      ['pre-market', '8:30 AM CT'],
+      2,
+    ],
+    [
+      'a label with no clock time is passed over (last)',
+      ['10:00 AM CT', 'pre-market'],
+      1,
+    ],
+    ['only labels with no clock time', ['pre-market', 'open'], null],
+  ])('%s', (_label, entryTimes, pickedId) => {
+    const rows = entryTimes.map((t, i) => at(i + 1, t));
+    expect(nearestToSampleTime(rows)?.id ?? null).toBe(pickedId);
   });
 });
 

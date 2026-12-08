@@ -378,8 +378,8 @@ interface ContractCandles {
 interface RootCandles {
   contracts: string[];
   byContract: Map<string, Bar[]>;
-  /** Raw row count of each payload that hit UW's row cap. */
-  capped: Map<string, number>;
+  /** Each payload that hit UW's row cap: its raw row count and its bars. */
+  capped: Map<string, { rows: number; bars: Bar[] }>;
   malformed: number;
 }
 
@@ -468,8 +468,7 @@ async function loadCandles(
  * symbol rather than reporting a clean run.
  */
 function assertCandleDepth(candles: RootCandles, firstMinuteMs: number): void {
-  for (const [contract, rows] of candles.capped) {
-    const bars = candles.byContract.get(contract) ?? [];
+  for (const [contract, { rows, bars }] of candles.capped) {
     const earliestMs = Math.min(...bars.map((b) => Date.parse(b.ts)));
     if (earliestMs > firstMinuteMs) {
       const earliest = new Date(earliestMs).toISOString();
@@ -600,7 +599,7 @@ function createRootLoaders(
     },
     async candlesFor(symbol, contracts) {
       const byContract = new Map<string, Bar[]>();
-      const capped = new Map<string, number>();
+      const capped = new Map<string, { rows: number; bars: Bar[] }>();
       let malformed = 0;
       for (const contract of contracts) {
         let load = candleLoads.get(contract);
@@ -613,7 +612,9 @@ function createRootLoaders(
           throw err;
         });
         byContract.set(contract, loaded.bars);
-        if (loaded.cappedAt !== null) capped.set(contract, loaded.cappedAt);
+        if (loaded.cappedAt !== null) {
+          capped.set(contract, { rows: loaded.cappedAt, bars: loaded.bars });
+        }
         malformed += loaded.malformed;
       }
       return { contracts: [...contracts], byContract, capped, malformed };
