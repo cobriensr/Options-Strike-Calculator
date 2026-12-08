@@ -797,7 +797,7 @@ describe('buildAnalysisContext', () => {
     expect(text).not.toContain('Microstructure');
   });
 
-  it('forwards the entry-time cutoff (asOf) and SPX to the futures formatter', async () => {
+  it('forwards the entry-time cutoff (asOf) to the futures formatter, and not the click-time SPX', async () => {
     const { formatFuturesForClaude } =
       await import('../_lib/futures-context.js');
     vi.mocked(formatFuturesForClaude).mockClear();
@@ -810,10 +810,12 @@ describe('buildAnalysisContext', () => {
       isBacktest: true,
     });
 
+    // spx is in the context, but the basis is read from same-minute bars, so
+    // the formatter gets exactly the db handle, the date and the cutoff.
+    expect(formatFuturesForClaude).toHaveBeenCalledTimes(1);
     expect(formatFuturesForClaude).toHaveBeenCalledWith(
       expect.anything(),
       '2026-04-06',
-      5700,
       parseEntryTimeAsUtc('10:30 AM CT', '2026-04-06'),
     );
   });

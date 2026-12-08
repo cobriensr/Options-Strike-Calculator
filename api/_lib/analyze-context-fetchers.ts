@@ -624,14 +624,12 @@ export async function fetchOiChangeContext(
 // ── Futures ───────────────────────────────────────────────────────────
 
 export async function fetchFuturesContext(
-  context: Record<string, unknown>,
   analysisDate: string,
   asOf?: string,
 ): Promise<string | null> {
   try {
     const sql = getDb();
-    const currentSpx = context.spx as number | undefined;
-    return await formatFuturesForClaude(sql, analysisDate, currentSpx, asOf);
+    return await formatFuturesForClaude(sql, analysisDate, asOf);
   } catch (error_) {
     logger.debug({ err: error_ }, 'Futures context fetch failed — skipping');
     metrics.increment('analyze_context.futures_error');

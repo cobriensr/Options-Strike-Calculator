@@ -797,9 +797,13 @@ If the Futures Context block ends with "Omitted (stale >15m): <symbols>", those 
 If no "VIX Term Structure" section appears, the ratio is unknown — apply no term-structure rule and do not infer a band.
 
 ES-SPX Basis:
-- Normal range: ±2 pts. Basis tracks fair value (dividends + interest).
-- Widening beyond ±5 pts signals liquidity stress — reduce confidence by one tier.
-- Persistent premium (ES > SPX fair value) = institutional demand for upside exposure.
+- ES trades above SPX by its carry (interest minus dividends to expiry): about +60 pts just after a quarterly roll, decaying to about +10 near expiry. The size of the basis is not a signal.
+- The line prints the current basis (median of the last 5 same-minute ES and SPX bars), the 8:30-8:34 CT reference (median of the session's first 5 same-minute bars) and the change between them. Its label reads the printed change: within ±3.5 pts "normal", more than 3.5 and up to 6 pts "wide", more than 6 pts "STRESS".
+- STRESS (the basis has moved more than 6 pts from its opening level) signals liquidity stress — reduce confidence by one tier. "wide" carries no confidence change.
+- "(no 8:30-8:34 CT reference)" in place of a label means the change is unknown — apply no basis rule.
+- If no "ES-SPX Basis" line appears, the basis is unknown — apply no basis rule.
+- A change above +3.5 pts (labeled "wide" or "STRESS", with ES gaining on SPX since the open) = institutional demand for upside exposure. Read no direction from a "normal" change: moves within ±3.5 pts are noise.
+- A change below -3.5 pts (labeled "wide" or "STRESS", with ES losing ground to SPX since the open) carries no direction: the 8:30-8:34 CT reference tends to run high, so the change leans negative. A "wide" drop changes nothing; a STRESS drop cuts confidence one tier, like any STRESS.
 
 NQ-QQQ Divergence:
 - When NQ momentum agrees with QQQ flow → signals are reinforcing, trust the direction.
@@ -915,9 +919,9 @@ carried over from the previous session's institutional positioning.
   breakdown. Rejection at VAH on light volume = reversion likely.
 
 How to combine with SPX gamma:
-- Convert ES levels to SPX mentally using the ES/SPX basis (usually
-  within 2-3 pts). The conversion is approximate — don't treat ES POC
-  as a precise SPX strike.
+- Convert ES levels to SPX by subtracting the current basis printed on the
+  ES-SPX Basis line (ES trades +10 to +60 pts above SPX). The conversion
+  is approximate — don't treat ES POC as a precise SPX strike.
 - When ES POC aligns with a SPX gamma wall within ±5 pts, the level
   has COMPOUND structural support. Credit spread short strikes placed
   beyond this level have the strongest protection.

@@ -385,7 +385,7 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
   it('fetchFuturesContext returns null, logs, reports and counts on formatter throw', async () => {
     const failure = new Error('boom');
     vi.mocked(formatFuturesForClaude).mockRejectedValueOnce(failure);
-    expect(await fetchFuturesContext({ spx: 6605 }, '2026-04-29')).toBeNull();
+    expect(await fetchFuturesContext('2026-04-29')).toBeNull();
     expect(logger.debug).toHaveBeenCalledWith(
       { err: failure },
       'Futures context fetch failed — skipping',
@@ -397,22 +397,23 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
     );
   });
 
-  it('fetchFuturesContext forwards SPX and the asOf cutoff to the formatter', async () => {
+  it('fetchFuturesContext forwards the asOf cutoff to the formatter, and no SPX quote', async () => {
     const sql = vi.fn();
     vi.mocked(getDb).mockReturnValue(sql as never);
     vi.mocked(formatFuturesForClaude).mockResolvedValueOnce('futures');
 
     const result = await fetchFuturesContext(
-      { spx: 6605 },
       '2026-04-29',
       '2026-04-29T15:30:59.000Z',
     );
 
     expect(result).toBe('futures');
+    // The basis is read from same-minute bars, so the click-time SPX is not
+    // an argument: exactly the db handle, the date and the cutoff.
+    expect(formatFuturesForClaude).toHaveBeenCalledTimes(1);
     expect(formatFuturesForClaude).toHaveBeenCalledWith(
       sql,
       '2026-04-29',
-      6605,
       '2026-04-29T15:30:59.000Z',
     );
   });

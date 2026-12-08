@@ -96,6 +96,92 @@ describe('analyze system prompt — remaining futures rules stay coherent', () =
   });
 });
 
+describe('analyze system prompt — the ES-SPX basis rules read the change since the open', () => {
+  // ES trades above SPX by its carry (about +10 to +60 pts), so the size of
+  // the basis is no signal. The futures block labels the change since the
+  // 8:30-8:34 CT reference, and the rules must read that label.
+
+  it('names the three labels, their edges, the reference and the direction gate, and drops the absolute bands', () => {
+    const rules = section('futures_context_rules')!;
+    const basis = rules.slice(
+      rules.indexOf('ES-SPX Basis:'),
+      rules.indexOf('NQ-QQQ Divergence:'),
+    );
+
+    for (const label of ['"normal"', '"wide"', '"STRESS"']) {
+      expect(basis).toContain(label);
+    }
+    expect(basis).toContain('within ±3.5 pts "normal"');
+    expect(basis).toContain('more than 3.5 and up to 6 pts "wide"');
+    expect(basis).toContain('more than 6 pts "STRESS"');
+    expect(basis).toContain('8:30-8:34 CT reference');
+    expect(basis).toContain('"wide" carries no confidence change');
+    expect(basis).toContain(
+      'Read no direction from a "normal" change: moves within ±3.5 pts are noise.',
+    );
+    // The confidence cut follows STRESS only, and a missing reference applies
+    // no basis rule.
+    expect(basis).toContain(
+      '- STRESS (the basis has moved more than 6 pts from its opening level) signals liquidity stress — reduce confidence by one tier.',
+    );
+    expect(basis).toContain(
+      '"(no 8:30-8:34 CT reference)" in place of a label means the change is unknown — apply no basis rule.',
+    );
+
+    // The absolute bands and the ungated premium line are gone.
+    expect(rules).not.toContain('Normal range: ±2 pts');
+    expect(rules).not.toContain('beyond ±5 pts');
+    expect(rules).not.toContain('Persistent premium');
+  });
+
+  it('says what to do when the basis line is absent', () => {
+    const rules = section('futures_context_rules')!;
+    const basis = rules.slice(
+      rules.indexOf('ES-SPX Basis:'),
+      rules.indexOf('NQ-QQQ Divergence:'),
+    );
+
+    expect(basis).toContain(
+      '- If no "ES-SPX Basis" line appears, the basis is unknown — apply no basis rule.',
+    );
+  });
+
+  it('gives a downward change below -3.5 pts no direction, right after the upside-demand bullet', () => {
+    // The opening reference tends to run high, so the change leans negative
+    // and the block needs its own rule for a drop. Drops past -3.5 are rare
+    // (3 of 39 sessions), so the text must not call them common.
+    const rules = section('futures_context_rules')!;
+    const basis = rules.slice(
+      rules.indexOf('ES-SPX Basis:'),
+      rules.indexOf('NQ-QQQ Divergence:'),
+    );
+    const upside =
+      '- A change above +3.5 pts (labeled "wide" or "STRESS", with ES gaining on SPX since the open) = institutional demand for upside exposure. Read no direction from a "normal" change: moves within ±3.5 pts are noise.';
+    const downside =
+      '- A change below -3.5 pts (labeled "wide" or "STRESS", with ES losing ground to SPX since the open) carries no direction: the 8:30-8:34 CT reference tends to run high, so the change leans negative. A "wide" drop changes nothing; a STRESS drop cuts confidence one tier, like any STRESS.';
+
+    expect(basis).toContain(`${upside}\n${downside}`);
+    expect(basis).not.toContain('drops are common');
+  });
+
+  it('converts ES volume-profile levels by the printed basis, not by a mental 2-3 pt guess', () => {
+    const rules = section('volume_profile_rules')!;
+    // The bullet is hard-wrapped, so compare with whitespace collapsed.
+    const flat = rules.replaceAll(/\s+/g, ' ');
+
+    expect(flat).toContain(
+      'Convert ES levels to SPX by subtracting the current basis printed on the ES-SPX Basis line (ES trades +10 to +60 pts above SPX).',
+    );
+    expect(flat).toContain(
+      "The conversion is approximate — don't treat ES POC as a precise SPX strike.",
+    );
+    // ES sits +10 to +60 pts above SPX, so a "within 2-3 pts" conversion is
+    // wrong by tens of points, and "mentally" invited the model to guess.
+    expect(rules).not.toContain('usually within 2-3 pts');
+    expect(rules).not.toMatch(/\bmentally\b/);
+  });
+});
+
 describe('analyze system prompt — VIX term structure from VIX/VIX3M', () => {
   // VX1/VX2 futures never had a feed; the context now carries spot
   // VIX / VIX3M (live + prior close) plus UW's VIX-futures label instead.

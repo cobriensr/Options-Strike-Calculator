@@ -13,10 +13,20 @@
  * UW's VIX-futures label) from vix-term-structure.ts. Every source is
  * "now" with no history, so it appears only for a run made within
  * VIX_FORWARD_TOLERANCE_MS of its reference time (in practice, live runs).
+ *
+ * The ES section's last line is the ES-SPX basis, read from same-minute ES
+ * and SPX 1-minute bars (es-spx-basis.ts), not from the snapshot price. ES
+ * trades above SPX by its carry, so the size of the basis is no signal: the
+ * line labels its change since the session's 8:30-8:34 CT reference.
  */
 
 import type { NeonQueryFunction } from '@neondatabase/serverless';
 import { z } from 'zod';
+import {
+  readCurrentBasis,
+  readOpeningBasis,
+  type CurrentBasis,
+} from './es-spx-basis.js';
 import { fmtPct, fmtPrice, formatSigned } from './format-helpers.js';
 import logger from './logger.js';
 import { numOrNull } from './numeric-coercion.js';
@@ -28,7 +38,11 @@ import {
   type VixTermReading,
 } from './vix-term-structure.js';
 import { getMarketCloseHourET } from '../../src/data/marketHours.js';
-import { etWallClockToUtcIso, getETDateStr } from '../../src/utils/timezone.js';
+import {
+  etWallClockToUtcIso,
+  getCTTime,
+  getETDateStr,
+} from '../../src/utils/timezone.js';
 
 type Sql = NeonQueryFunction<false, false>;
 
@@ -89,8 +103,20 @@ interface VixTermContext {
   futuresRegime: VixTermBand | null;
 }
 
+/**
+ * The two basis readings the ES line prints: the current basis (with its
+ * newest paired bar) and the 8:30-8:34 CT reference, null when the session
+ * has no reference yet. The whole value is null, and the line omitted, when
+ * there is no current basis or when either read failed: a line printed
+ * without a label would tell Claude there is no reference.
+ */
+interface EsBasisReadings {
+  current: CurrentBasis;
+  reference: number | null;
+}
+
 interface DerivedSignals {
-  esSpxBasis: number | null;
+  esBasis: EsBasisReadings | null;
   nqEsRatio: number | null;
   vixTerm: VixTermContext | null;
 }
@@ -130,6 +156,33 @@ function printedDayChange(
   return raw == null ? null : Number.parseFloat(fmtPct(raw));
 }
 
+/**
+ * The ES-SPX basis line: the current basis, the CT clock time of its newest
+ * paired bar, and, with a reference, the reference, the change and its label.
+ *
+ *   ES-SPX Basis: +10.1 pts at 10:13 CT (8:30-8:34 CT reference +10.3, change -0.2: normal)
+ *   ES-SPX Basis: +10.1 pts at 8:33 CT (no 8:30-8:34 CT reference)
+ *
+ * The change is the difference of the two printed figures (repo-wide call 6),
+ * so the line's own numbers add up, and the label reads that printed change:
+ * up to 3.5 pts either way is "normal", up to 6 is "wide", beyond is "STRESS".
+ * The prompt states the same edges (analyze-prompts.ts, "ES-SPX Basis:"); a
+ * change that prints 3.5 is normal and one that prints 6.0 is wide.
+ */
+function formatBasisLine({ current, reference }: EsBasisReadings): string {
+  const { hour, minute } = getCTTime(current.newestTs);
+  const clock = `${hour}:${String(minute).padStart(2, '0')} CT`;
+  const printedCurrent = Number(current.basis.toFixed(1));
+  const head = `  ES-SPX Basis: ${formatSigned(printedCurrent, { digits: 1 })} pts at ${clock}`;
+  if (reference == null) return `${head} (no 8:30-8:34 CT reference)`;
+
+  const printedReference = Number(reference.toFixed(1));
+  const change = Number((printedCurrent - printedReference).toFixed(1));
+  const size = Math.abs(change);
+  const label = size <= 3.5 ? 'normal' : size <= 6 ? 'wide' : 'STRESS';
+  return `${head} (8:30-8:34 CT reference ${formatSigned(printedReference, { digits: 1 })}, change ${formatSigned(change, { digits: 1 })}: ${label})`;
+}
+
 // ── Per-symbol renderers ──────────────────────────────────
 //
 // Each renderer takes the snapshot map (so it can resolve cross-symbol
@@ -161,18 +214,8 @@ const renderEs: Renderer = (bySymbol, derived) => {
   if (volRatio != null) {
     lines.push(`  Volume Ratio: ${fmtVolRatio(volRatio)}`);
   }
-  if (derived.esSpxBasis != null) {
-    // Round first: the sign and the label follow the figure printed (call 6).
-    const printedBasis = Number(derived.esSpxBasis.toFixed(2));
-    const basisLabel =
-      Math.abs(printedBasis) <= 2
-        ? 'normal'
-        : Math.abs(printedBasis) <= 5
-          ? 'slightly wide'
-          : 'STRESS';
-    lines.push(
-      `  ES-SPX Basis: ${formatSigned(printedBasis)} pts (${basisLabel})`,
-    );
+  if (derived.esBasis != null) {
+    lines.push(formatBasisLine(derived.esBasis));
   }
   return lines;
 };
@@ -488,6 +531,60 @@ async function resolveVixTerm(
 }
 
 /**
+ * One basis read's outcome. `value` is null when the read found no reading
+ * and when it failed; `failed` tells the two apart.
+ */
+interface BasisRead<T> {
+  value: T | null;
+  failed: boolean;
+}
+
+/**
+ * Run one basis read, turning a rejection into `{ value: null, failed: true }`
+ * after an error log and a Sentry capture, so the caller can tell "no reading
+ * yet" from "the read broke".
+ */
+async function attemptBasisRead<T>(
+  read: 'current' | 'opening',
+  run: () => Promise<T | null>,
+): Promise<BasisRead<T>> {
+  try {
+    return { value: await run(), failed: false };
+  } catch (err) {
+    logger.error(
+      { err, read },
+      'ES-SPX basis read failed — omitting the basis line',
+    );
+    Sentry.captureException(err);
+    return { value: null, failed: true };
+  }
+}
+
+/**
+ * The ES-SPX basis readings for this analysis, as of the reference time: the
+ * current basis (median of the last 5 closed same-minute bars) and the
+ * 8:30-8:34 CT reference of `analysisDate`. Null, and no basis line, when
+ * there is no current basis, and when either read fails: the line without a
+ * label would tell Claude there is no reference. A missing reference alone
+ * (the session's first minutes) keeps the line, with a note in its place.
+ */
+async function resolveEsBasis(
+  sql: Sql,
+  analysisDate: string,
+  referenceTime: Date,
+): Promise<EsBasisReadings | null> {
+  const [current, reference] = await Promise.all([
+    attemptBasisRead('current', () => readCurrentBasis(sql, referenceTime)),
+    attemptBasisRead('opening', () =>
+      readOpeningBasis(sql, analysisDate, referenceTime),
+    ),
+  ]);
+  // A failed current read has no value, so it leaves with "no current basis".
+  if (current.value == null || reference.failed) return null;
+  return { current: current.value, reference: reference.value };
+}
+
+/**
  * Build the futures context block for Claude analysis.
  *
  * Freshness is the age of the bar behind each snapshot — the price the
@@ -505,19 +602,21 @@ async function resolveVixTerm(
 export async function formatFuturesForClaude(
   sql: Sql,
   analysisDate: string,
-  spxPrice?: number,
   asOf?: string,
 ): Promise<string | null> {
   const referenceTime = resolveReferenceTime(analysisDate, asOf);
   const referenceIso = referenceTime.toISOString();
-  const [snapshots, vixTerm] = await Promise.all([
+  // The basis reads start with the snapshot query, not after it.
+  const [snapshots, vixTerm, esBasis] = await Promise.all([
     readFuturesSnapshots(sql, referenceIso),
     resolveVixTerm(analysisDate, referenceTime),
+    resolveEsBasis(sql, analysisDate, referenceTime),
   ]);
 
   // Build a lookup map of fresh-priced snapshots only — a stale row must
-  // not feed its own section or any cross-symbol derivation (basis,
-  // ratios, flight-to-safety).
+  // not feed its own section or any cross-symbol derivation (ratios,
+  // flight-to-safety). The basis line lives in the ES section, so a stale
+  // or missing ES price drops it too.
   const bySymbol = new Map<string, FuturesSnapshot>();
   const stale: Array<{
     symbol: string;
@@ -548,7 +647,8 @@ export async function formatFuturesForClaude(
   }
 
   const derived: DerivedSignals = {
-    ...computeDerivedSignals(bySymbol, spxPrice),
+    ...computeDerivedSignals(bySymbol),
+    esBasis,
     vixTerm,
   };
 
@@ -572,22 +672,20 @@ export async function formatFuturesForClaude(
 
 // ── Derived signals ────────────────────────────────────────
 
+/**
+ * The signals computed from the fresh snapshots. The ES-SPX basis is not one
+ * of them: it comes from same-minute bars (`resolveEsBasis`), not from the
+ * snapshot price.
+ */
 function computeDerivedSignals(
   bySymbol: Map<string, FuturesSnapshot>,
-  spxPrice?: number,
-): Omit<DerivedSignals, 'vixTerm'> {
-  const result: Omit<DerivedSignals, 'vixTerm'> = {
-    esSpxBasis: null,
+): Pick<DerivedSignals, 'nqEsRatio'> {
+  const result: Pick<DerivedSignals, 'nqEsRatio'> = {
     nqEsRatio: null,
   };
 
-  // ES-SPX basis
-  const esPrice = numOrNull(bySymbol.get('ES')?.price ?? null);
-  if (esPrice != null && spxPrice != null && spxPrice > 0) {
-    result.esSpxBasis = esPrice - spxPrice;
-  }
-
   // NQ/ES ratio
+  const esPrice = numOrNull(bySymbol.get('ES')?.price ?? null);
   const nqPrice = numOrNull(bySymbol.get('NQ')?.price ?? null);
   if (nqPrice != null && esPrice != null && esPrice > 0) {
     result.nqEsRatio = nqPrice / esPrice;

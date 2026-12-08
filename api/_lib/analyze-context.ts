@@ -360,7 +360,7 @@ export async function buildAnalysisContext(
     fetchDarkPoolContext(context, analysisDate),
     fetchMaxPainContext(context, analysisDate),
     fetchOiChangeContext(context, analysisDate),
-    fetchFuturesContext(context, analysisDate, asOf),
+    fetchFuturesContext(analysisDate, asOf),
     fetchPriorDayFlowContext(analysisDate),
     fetchEconomicCalendarContext(analysisDate),
     fetchDirectionalChainContext(

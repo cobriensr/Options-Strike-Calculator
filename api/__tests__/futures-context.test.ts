@@ -1,6 +1,11 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  readCurrentBasis,
+  readOpeningBasis,
+  type CurrentBasis,
+} from '../_lib/es-spx-basis.js';
 import { formatFuturesForClaude } from '../_lib/futures-context.js';
 import logger from '../_lib/logger.js';
 import { metrics, Sentry } from '../_lib/sentry.js';
@@ -23,6 +28,13 @@ vi.mock('../_lib/sentry.js', () => ({
 // modes are covered in vix-term-structure.test.ts.
 vi.mock('../_lib/vix-term-structure.js', () => ({
   fetchVixTermStructure: vi.fn(),
+}));
+
+// The ES-SPX basis readers are mocked at the module boundary; their windows,
+// medians and failure modes are covered in es-spx-basis.test.ts.
+vi.mock('../_lib/es-spx-basis.js', () => ({
+  readCurrentBasis: vi.fn(),
+  readOpeningBasis: vi.fn(),
 }));
 
 const NO_VIX_TERM: VixTermStructure = {
@@ -105,6 +117,10 @@ beforeEach(() => {
   vi.setSystemTime(NOW);
   mockSql = vi.fn();
   vi.mocked(fetchVixTermStructure).mockReset().mockResolvedValue(NO_VIX_TERM);
+  // Default: no basis reading. Only the "ES-SPX basis line" tests set one, so
+  // every other test keeps its order-queued mockSql sequence and prints no line.
+  vi.mocked(readCurrentBasis).mockReset().mockResolvedValue(null);
+  vi.mocked(readOpeningBasis).mockReset().mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -311,11 +327,7 @@ describe('formatFuturesForClaude', () => {
       makeSnapshot('NQ', { bar_ts: null }),
     ]);
 
-    const result = await formatFuturesForClaude(
-      mockSql as never,
-      analysisDate,
-      5700,
-    );
+    const result = await formatFuturesForClaude(mockSql as never, analysisDate);
 
     expect(result).toBeNull();
     expect(logger.warn).toHaveBeenCalledWith(
@@ -352,7 +364,6 @@ describe('formatFuturesForClaude', () => {
     const result = await formatFuturesForClaude(
       mockSql as never,
       '2026-03-10',
-      undefined,
       asOf,
     );
 
@@ -415,7 +426,6 @@ describe('formatFuturesForClaude', () => {
     const result = await formatFuturesForClaude(
       mockSql as never,
       analysisDate,
-      undefined,
       futureAsOf.toISOString(),
     );
 
@@ -430,7 +440,6 @@ describe('formatFuturesForClaude', () => {
     const result = await formatFuturesForClaude(
       mockSql as never,
       analysisDate,
-      undefined,
       'garbage',
     );
 
@@ -441,7 +450,7 @@ describe('formatFuturesForClaude', () => {
 
   // ── ES section ───────────────────────────────────────────
 
-  it('formats ES section with momentum and basis', async () => {
+  it('formats the ES section with price, momentum and volume', async () => {
     mockSnapshots([
       makeSnapshot('ES', {
         price: '5720.50',
@@ -451,28 +460,328 @@ describe('formatFuturesForClaude', () => {
       }),
     ]);
 
-    const result = await formatFuturesForClaude(
-      mockSql as never,
-      analysisDate,
-      5719,
-    );
-
-    expect(result).not.toBeNull();
-    expect(result).toContain('ES Futures (/ES)');
-    expect(result).toContain('+0.25%'); // 1H
-    expect(result).toContain('-0.40%'); // Day
-    expect(result).toContain('Volume Ratio');
-    expect(result).toContain('ES-SPX Basis');
-    expect(result).toContain('normal'); // 5720.50 - 5719 = 1.50 pts ≤ 2 → normal
-  });
-
-  it('omits ES-SPX basis when spxPrice is not provided', async () => {
-    mockSnapshots([makeSnapshot('ES', { price: '5720.50' })]);
-
     const result = await formatFuturesForClaude(mockSql as never, analysisDate);
 
     expect(result).not.toBeNull();
+    expect(result).toContain('ES Futures (/ES)');
+    expect(result).toContain('5,720.50');
+    expect(result).toContain('+0.25%'); // 1H
+    expect(result).toContain('-0.40%'); // Day
+    expect(result).toContain('Volume Ratio');
+    // Both basis readers resolve null here (beforeEach), so no basis line.
     expect(result).not.toContain('ES-SPX Basis');
+  });
+
+  // ── ES-SPX basis line ────────────────────────────────────
+  //
+  // The line reads same-minute ES and SPX bars through es-spx-basis.ts
+  // (mocked here) and labels the change since the 8:30-8:34 CT reference.
+
+  describe('ES-SPX basis line', () => {
+    const BASIS_MSG = 'ES-SPX basis read failed — omitting the basis line';
+
+    /**
+     * A current-basis reading whose newest paired bar started at the given CT
+     * clock time on 2026-04-06 (CDT, UTC-5). The readers are mocked, so the
+     * bar's place against the pinned clock does not matter here.
+     */
+    function reading(
+      basis: number,
+      ctHour: number,
+      ctMinute: number,
+    ): CurrentBasis {
+      return {
+        basis,
+        newestTs: new Date(Date.UTC(2026, 3, 6, ctHour + 5, ctMinute)),
+      };
+    }
+
+    function setReadings(
+      current: CurrentBasis | null,
+      reference: number | null,
+    ) {
+      vi.mocked(readCurrentBasis).mockResolvedValue(current);
+      vi.mocked(readOpeningBasis).mockResolvedValue(reference);
+    }
+
+    /** The basis line, or undefined when the block has none. */
+    function basisLine(result: string | null): string | undefined {
+      return result?.split('\n').find((l) => l.includes('ES-SPX Basis'));
+    }
+
+    it('prints the current basis and its change since the reference, inside the ES section', async () => {
+      setReadings(reading(10.1, 10, 13), 10.3);
+      mockSnapshots([makeSnapshot('ES'), makeSnapshot('NQ')]);
+
+      const result = await formatFuturesForClaude(
+        mockSql as never,
+        analysisDate,
+      );
+
+      expect(basisLine(result)).toBe(
+        '  ES-SPX Basis: +10.1 pts at 10:13 CT (8:30-8:34 CT reference +10.3, change -0.2: normal)',
+      );
+      // It is the ES section's last line, so a stale or missing ES drops it.
+      expect(result).toMatch(
+        /ES Futures \(\/ES\):\n {2}Current: [^\n]+\n {2}Volume Ratio: [^\n]+\n {2}ES-SPX Basis: [^\n]+\n\nNQ Futures/,
+      );
+    });
+
+    it('prints the basis with a note, not a label, when there is no reference', async () => {
+      setReadings(reading(10.1, 8, 33), null);
+      mockSnapshots([makeSnapshot('ES')]);
+
+      const result = await formatFuturesForClaude(
+        mockSql as never,
+        analysisDate,
+      );
+
+      expect(basisLine(result)).toBe(
+        '  ES-SPX Basis: +10.1 pts at 8:33 CT (no 8:30-8:34 CT reference)',
+      );
+    });
+
+    it('prints no line when there is no current basis, whatever the reference', async () => {
+      setReadings(null, 10.3);
+      mockSnapshots([makeSnapshot('ES')]);
+
+      const result = await formatFuturesForClaude(
+        mockSql as never,
+        analysisDate,
+      );
+
+      expect(result).toContain('ES Futures (/ES)');
+      expect(result).not.toContain('ES-SPX Basis');
+      expect(logger.error).not.toHaveBeenCalled();
+    });
+
+    it('prints the bar time on a 24-hour clock, minutes padded', async () => {
+      setReadings(reading(10.1, 14, 5), 10.1);
+      mockSnapshots([makeSnapshot('ES')]);
+
+      const result = await formatFuturesForClaude(
+        mockSql as never,
+        analysisDate,
+      );
+
+      expect(basisLine(result)).toContain(' pts at 14:05 CT (');
+    });
+
+    // Repo-wide call 6: the change is the difference of the two printed
+    // figures, and the label reads that printed change, at the edges 3.5
+    // (normal) and 6 (wide) that the prompt states.
+    it.each([
+      // current, reference, printed current, printed reference, change, label
+      [10.0, 6.5, '+10.0', '+6.5', '+3.5', 'normal'],
+      [10.1, 6.5, '+10.1', '+6.5', '+3.6', 'wide'],
+      [3.0, 6.5, '+3.0', '+6.5', '-3.5', 'normal'],
+      [2.9, 6.5, '+2.9', '+6.5', '-3.6', 'wide'],
+      [12.5, 6.5, '+12.5', '+6.5', '+6.0', 'wide'],
+      [12.6, 6.5, '+12.6', '+6.5', '+6.1', 'STRESS'],
+      [0.5, 6.5, '+0.5', '+6.5', '-6.0', 'wide'],
+      [0.4, 6.5, '+0.4', '+6.5', '-6.1', 'STRESS'],
+      [6.5, 6.5, '+6.5', '+6.5', '0.0', 'normal'],
+      // A figure that prints as zero has no side, and neither has a change of
+      // zero from two raw figures that differ.
+      [0.04, 0.04, '0.0', '0.0', '0.0', 'normal'],
+      [6.54, 6.46, '+6.5', '+6.5', '0.0', 'normal'],
+      [-2.34, -2.0, '-2.3', '-2.0', '-0.3', 'normal'],
+    ])(
+      'reads current %s against reference %s as %s, %s, change %s: %s',
+      async (current, reference, printedCurrent, printedRef, change, label) => {
+        setReadings(reading(current, 10, 13), reference);
+        mockSnapshots([makeSnapshot('ES')]);
+
+        const result = await formatFuturesForClaude(
+          mockSql as never,
+          analysisDate,
+        );
+
+        expect(basisLine(result)).toBe(
+          `  ES-SPX Basis: ${printedCurrent} pts at 10:13 CT (8:30-8:34 CT reference ${printedRef}, change ${change}: ${label})`,
+        );
+        expect(result).not.toContain('-0.0');
+        expect(result).not.toContain('+0.0 ');
+      },
+    );
+
+    it.each([
+      // Raw difference 3.58 would read "wide"; the printed figures give 3.5.
+      [10.04, 6.46, '+10.0', '+6.5', '+3.5', 'normal'],
+      // Raw difference 3.48 would print "+3.5"; the printed figures give 3.4.
+      [10.14, 6.66, '+10.1', '+6.7', '+3.4', 'normal'],
+    ])(
+      'takes the change from the printed figures (current %s, reference %s)',
+      async (current, reference, printedCurrent, printedRef, change, label) => {
+        setReadings(reading(current, 10, 13), reference);
+        mockSnapshots([makeSnapshot('ES')]);
+
+        const result = await formatFuturesForClaude(
+          mockSql as never,
+          analysisDate,
+        );
+
+        expect(basisLine(result)).toBe(
+          `  ES-SPX Basis: ${printedCurrent} pts at 10:13 CT (8:30-8:34 CT reference ${printedRef}, change ${change}: ${label})`,
+        );
+      },
+    );
+
+    it.each(['current', 'opening'] as const)(
+      'omits the line, logs and reports when the %s read rejects, and prints the rest',
+      async (read) => {
+        const err = new Error(`${read} read failed`);
+        setReadings(reading(10.1, 10, 13), 10.3);
+        vi.mocked(
+          read === 'current' ? readCurrentBasis : readOpeningBasis,
+        ).mockRejectedValue(err);
+        mockSnapshots([makeSnapshot('ES'), makeSnapshot('NQ')]);
+
+        const result = await formatFuturesForClaude(
+          mockSql as never,
+          analysisDate,
+        );
+
+        expect(result).not.toContain('ES-SPX Basis');
+        expect(logger.error).toHaveBeenCalledTimes(1);
+        expect(logger.error).toHaveBeenCalledWith({ err, read }, BASIS_MSG);
+        expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureException).toHaveBeenCalledWith(err);
+        // The rest of the block prints as usual.
+        expect(result).toContain('ES Futures (/ES)');
+        expect(result).toContain('  Current: 5,700.00');
+        expect(result).toContain('NQ Futures (/NQ)');
+        expect(result).toContain('NQ/ES Ratio');
+      },
+    );
+
+    it('logs and reports each read when both reject', async () => {
+      const currentErr = new Error('current read failed');
+      const openingErr = new Error('opening read failed');
+      vi.mocked(readCurrentBasis).mockRejectedValue(currentErr);
+      vi.mocked(readOpeningBasis).mockRejectedValue(openingErr);
+      mockSnapshots([makeSnapshot('ES')]);
+
+      const result = await formatFuturesForClaude(
+        mockSql as never,
+        analysisDate,
+      );
+
+      expect(result).toContain('ES Futures (/ES)');
+      expect(result).not.toContain('ES-SPX Basis');
+      expect(logger.error).toHaveBeenCalledWith(
+        { err: currentErr, read: 'current' },
+        BASIS_MSG,
+      );
+      expect(logger.error).toHaveBeenCalledWith(
+        { err: openingErr, read: 'opening' },
+        BASIS_MSG,
+      );
+      expect(Sentry.captureException).toHaveBeenCalledWith(currentErr);
+      expect(Sentry.captureException).toHaveBeenCalledWith(openingErr);
+    });
+
+    it('prints no line when the ES price is stale, even with both readings', async () => {
+      setReadings(reading(10.1, 10, 13), 10.3);
+      mockSnapshots([
+        makeSnapshot('ES', { bar_ts: minutesBefore(NOW, 60) }),
+        makeSnapshot('NQ'),
+      ]);
+
+      const result = await formatFuturesForClaude(
+        mockSql as never,
+        analysisDate,
+      );
+
+      expect(result).toContain('NQ Futures (/NQ)');
+      expect(result).toContain(`${STALE_NOTE} ES`);
+      expect(result).not.toContain('ES-SPX Basis');
+    });
+
+    it('prints no line when there is no ES snapshot, even with both readings', async () => {
+      setReadings(reading(10.1, 10, 13), 10.3);
+      mockSnapshots([makeSnapshot('NQ')]);
+
+      const result = await formatFuturesForClaude(
+        mockSql as never,
+        analysisDate,
+      );
+
+      expect(result).toContain('NQ Futures (/NQ)');
+      expect(result).not.toContain('ES-SPX Basis');
+    });
+
+    it('starts both reads with the snapshot query, not after it', async () => {
+      let releaseSnapshots!: (rows: SnapshotRow[]) => void;
+      mockSql.mockReturnValueOnce(
+        new Promise<SnapshotRow[]>((resolve) => {
+          releaseSnapshots = resolve;
+        }),
+      );
+
+      const pending = formatFuturesForClaude(mockSql as never, analysisDate);
+
+      // The snapshot query is still pending, and both reads are already out.
+      expect(readCurrentBasis).toHaveBeenCalledTimes(1);
+      expect(readOpeningBasis).toHaveBeenCalledTimes(1);
+      releaseSnapshots([makeSnapshot('ES')]);
+      await pending;
+    });
+
+    it('reads both as of the entry time, and the opening read for the analysis date', async () => {
+      const asOf = '2026-03-10T15:30:59.000Z';
+      mockSnapshots([
+        makeSnapshot('ES', { bar_ts: minutesBefore(new Date(asOf), 4) }),
+      ]);
+
+      await formatFuturesForClaude(mockSql as never, '2026-03-10', asOf);
+
+      expect(readCurrentBasis).toHaveBeenCalledWith(mockSql, new Date(asOf));
+      expect(readOpeningBasis).toHaveBeenCalledWith(
+        mockSql,
+        '2026-03-10',
+        new Date(asOf),
+      );
+    });
+
+    it('clamps a future entry time to wall clock for both reads', async () => {
+      const futureAsOf = new Date(NOW.getTime() + 2 * 60 * MINUTE_MS);
+      mockSnapshots([makeSnapshot('ES')]);
+
+      await formatFuturesForClaude(
+        mockSql as never,
+        analysisDate,
+        futureAsOf.toISOString(),
+      );
+
+      expect(readCurrentBasis).toHaveBeenCalledWith(mockSql, NOW);
+      expect(readOpeningBasis).toHaveBeenCalledWith(mockSql, analysisDate, NOW);
+    });
+
+    it.each([
+      // 2026-03-10 is EDT: 16:00 ET = 15:00 CT = 20:00Z.
+      ['2026-03-10', '2026-03-10T20:00:00.000Z'],
+      // 2026-11-27 closes early: 13:00 ET = 12:00 CT = 18:00Z (EST).
+      ['2026-11-27', '2026-11-27T18:00:00.000Z'],
+    ])(
+      'reads both as of the session close when %s has no entry time',
+      async (date, closeIso) => {
+        vi.setSystemTime(new Date('2026-12-01T15:00:00.000Z'));
+        mockSnapshots([]);
+
+        await formatFuturesForClaude(mockSql as never, date);
+
+        expect(readCurrentBasis).toHaveBeenCalledWith(
+          mockSql,
+          new Date(closeIso),
+        );
+        expect(readOpeningBasis).toHaveBeenCalledWith(
+          mockSql,
+          date,
+          new Date(closeIso),
+        );
+      },
+    );
   });
 
   // ── NQ section with NQ/ES ratio ─────────────────────────
@@ -535,12 +844,7 @@ describe('formatFuturesForClaude', () => {
 
     /** Run with an explicit entry time (the analysis reference time). */
     function runAt(asOf: string) {
-      return formatFuturesForClaude(
-        mockSql as never,
-        analysisDate,
-        undefined,
-        asOf,
-      );
+      return formatFuturesForClaude(mockSql as never, analysisDate, asOf);
     }
 
     it('renders the live ratio, the prior close and the futures label between NQ and ZN', async () => {
@@ -739,7 +1043,6 @@ describe('formatFuturesForClaude', () => {
       const result = await formatFuturesForClaude(
         mockSql as never,
         '2026-03-10',
-        undefined,
         asOf,
       );
 
@@ -999,34 +1302,6 @@ describe('formatFuturesForClaude', () => {
     expect(result).not.toContain('Risk-on rotation');
   });
 
-  // ── ES-SPX basis stress label ─────────────────────────────────
-
-  it('labels ES-SPX basis as "slightly wide" when between 2 and 5 pts', async () => {
-    mockSnapshots([makeSnapshot('ES', { price: '5710.00' })]);
-
-    // SPX at 5707 → basis = 3.00 pts → slightly wide (>2, ≤5)
-    const result = await formatFuturesForClaude(
-      mockSql as never,
-      analysisDate,
-      5707,
-    );
-
-    expect(result).toContain('slightly wide');
-  });
-
-  it('labels ES-SPX basis as "STRESS" when above 5 pts', async () => {
-    mockSnapshots([makeSnapshot('ES', { price: '5714.00' })]);
-
-    // SPX at 5700 → basis = 14 pts → STRESS (>5)
-    const result = await formatFuturesForClaude(
-      mockSql as never,
-      analysisDate,
-      5700,
-    );
-
-    expect(result).toContain('STRESS');
-  });
-
   // ── fmtVolRatio labels ────────────────────────────────────────
 
   it('shows VERY ELEVATED volume ratio label when ratio >= 2.0', async () => {
@@ -1138,28 +1413,8 @@ describe('formatFuturesForClaude', () => {
 
   // ── Repo-wide call 6: a figure's sign and label follow what it prints ──
 
-  it.each([
-    // ES price, SPX price, the line the prompt must carry
-    ['5700.00', 5700.004, 'ES-SPX Basis: 0.00 pts (normal)'],
-    ['5702.004', 5700, 'ES-SPX Basis: +2.00 pts (normal)'],
-    ['5705.004', 5700, 'ES-SPX Basis: +5.00 pts (slightly wide)'],
-    ['5697.00', 5700, 'ES-SPX Basis: -3.00 pts (slightly wide)'],
-  ])(
-    'prints the ES-SPX basis with the sign and label of the figure it shows (ES %s, SPX %s)',
-    async (esPrice, spx, line) => {
-      mockSnapshots([makeSnapshot('ES', { price: esPrice })]);
-
-      const result = await formatFuturesForClaude(
-        mockSql as never,
-        analysisDate,
-        spx,
-      );
-
-      expect(result).toContain(line);
-      expect(result).not.toContain('-0.00');
-      expect(result).not.toContain('+0.00');
-    },
-  );
+  // The ES-SPX basis line follows call 6 too; its tests are in the "ES-SPX
+  // basis line" describe above.
 
   it.each([
     ['1.25', 'Volume Ratio: 1.3× 20-day avg — ELEVATED'],
