@@ -122,9 +122,86 @@ describe('computeVolumeProfile', () => {
     const result = await computeVolumeProfile('ES', '2026-04-17');
     expect(result).not.toBeNull();
     // With uniform distribution, POC is the smallest price (tie break)
-    expect(result!.poc).toBeGreaterThanOrEqual(4995);
-    expect(result!.poc).toBeLessThanOrEqual(5004);
-    expect(result!.vah - result!.val).toBeGreaterThan(0);
+    expect(result!.poc).toBe(4995);
+    // Ties expand upward, and the band stops once 70% (35,000 of 50,000) is
+    // covered: POC plus six buckets above it.
+    expect(result!.vah).toBe(5001);
+    expect(result!.val).toBe(4995);
+  });
+
+  it('grows the value area downward only when POC sits on the top edge of the day', async () => {
+    // 60 bars, 60,000 volume, target 42,000; POC 5010 holds 30,000 and has no
+    // bucket above it, so the band can only take 5009 (20,000 more).
+    const rows = [
+      ...bars(5010, 30, 1000),
+      ...bars(5009, 20, 1000),
+      ...bars(5008, 10, 1000),
+    ];
+    mockSql.mockResolvedValueOnce(rows);
+
+    const result = await computeVolumeProfile('ES', '2026-04-17');
+
+    expect(result).toMatchObject({
+      poc: 5010,
+      vah: 5010,
+      val: 5009,
+      totalVolume: 60_000,
+    });
+  });
+
+  it('crosses empty price buckets at zero volume while growing the value area', async () => {
+    // POC 5000 holds 30,000 of 60,000 (target 42,000). 5001, 5002 and 4999
+    // hold nothing, so each lookup falls to 0: ties go up, the band walks
+    // over the empty 5001 and 5002, and stops at 5003 with 45,000 covered.
+    const rows = [
+      ...bars(5000, 30, 1000),
+      ...bars(5003, 15, 1000),
+      ...bars(4997, 15, 1000),
+    ];
+    mockSql.mockResolvedValueOnce(rows);
+
+    const result = await computeVolumeProfile('ES', '2026-04-17');
+
+    expect(result).toMatchObject({ poc: 5000, vah: 5003, val: 5000 });
+  });
+
+  it('grows the value area downward when the bucket below is heavier', async () => {
+    // POC 5000 (30,000 of 60,000); 4999 holds 20,000, 5001 only 10,000.
+    const rows = [
+      ...bars(5000, 30, 1000),
+      ...bars(4999, 20, 1000),
+      ...bars(5001, 10, 1000),
+    ];
+    mockSql.mockResolvedValueOnce(rows);
+
+    const result = await computeVolumeProfile('ES', '2026-04-17');
+
+    expect(result).toMatchObject({ poc: 5000, vah: 5000, val: 4999 });
+  });
+
+  // Only a mock reaches an unparseable date: a real caller passes
+  // priorTradeDate(...) of a valid ET date. The empty range is what the
+  // comment intends.
+  it('queries an empty range for a date it cannot parse', async () => {
+    mockSql.mockResolvedValueOnce([]);
+
+    const result = await computeVolumeProfile('ES', '2026-13-45');
+
+    expect(result).toBeNull();
+    const [, symbol, startIso, nextDayIso] = mockSql.mock.calls[0]!;
+    expect(symbol).toBe('ES');
+    expect(startIso).toBe('2026-13-45T00:00:00Z');
+    expect(nextDayIso).toBe('2026-13-45T00:00:00Z');
+  });
+
+  it('queries the next UTC day as the exclusive upper bound for a valid date', async () => {
+    mockSql.mockResolvedValueOnce([]);
+
+    await computeVolumeProfile('ES', '2026-04-30');
+
+    const [, , startIso, nextDayIso] = mockSql.mock.calls[0]!;
+    expect(startIso).toBe('2026-04-30T00:00:00Z');
+    expect(nextDayIso).toBe('2026-05-01T00:00:00Z');
   });
 
   it('returns null when all bars have zero volume', async () => {
@@ -194,4 +271,11 @@ describe('priorTradeDate', () => {
     // 2026-04-19 is a Sunday → Friday 2026-04-17
     expect(priorTradeDate('2026-04-19')).toBe('2026-04-17');
   });
+
+  it.each(['garbage', '2026-13-45'])(
+    'returns an unparseable date (%j) unchanged',
+    (input) => {
+      expect(priorTradeDate(input)).toBe(input);
+    },
+  );
 });

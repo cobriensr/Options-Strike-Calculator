@@ -75,6 +75,7 @@ function priceToBucket(price: number): number {
 function expandValueArea(
   buckets: Map<number, number>,
   poc: number,
+  pocVolume: number,
   totalVolume: number,
 ): { vah: number; val: number } {
   // Sorted list of bucket prices for bounds checks.
@@ -84,16 +85,16 @@ function expandValueArea(
 
   let vah = poc;
   let val = poc;
-  let covered = buckets.get(poc) ?? 0;
+  let covered = pocVolume;
   const target = totalVolume * VALUE_AREA_FRACTION;
 
+  // The loop condition already means at least one side can still expand, so
+  // upVol and downVol are never both -1 below.
   while (covered < target && (val > minBucket || vah < maxBucket)) {
     const nextUp = vah + BUCKET_WIDTH;
     const nextDown = val - BUCKET_WIDTH;
     const upVol = vah < maxBucket ? (buckets.get(nextUp) ?? 0) : -1;
     const downVol = val > minBucket ? (buckets.get(nextDown) ?? 0) : -1;
-
-    if (upVol < 0 && downVol < 0) break; // nowhere left to expand
 
     if (upVol >= downVol) {
       vah = nextUp;
@@ -170,8 +171,6 @@ export async function computeVolumeProfile(
     totalVolume += b.volume;
   }
 
-  if (totalVolume === 0 || buckets.size === 0) return null;
-
   // POC = bucket with maximum volume (break ties by lower price for
   // determinism; the order in which bars arrive is not guaranteed).
   let poc = Number.NaN;
@@ -183,7 +182,7 @@ export async function computeVolumeProfile(
     }
   }
 
-  const { vah, val } = expandValueArea(buckets, poc, totalVolume);
+  const { vah, val } = expandValueArea(buckets, poc, pocVol, totalVolume);
 
   return {
     symbol,
