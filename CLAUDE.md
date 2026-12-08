@@ -41,7 +41,8 @@ uw-stream/        UnusualWhales websocket consumer (Python, Railway, NOT Vercel)
                   Writes to ws_flow_alerts (api migration #108; also uw-stream/sql/001) and ws_option_trades
                   (api migration #109); cron-fed flow_alerts table is NOT touched and runs in parallel during the soak window.
                   Also has handlers for net_flow → ws_net_flow_per_ticker, gex_strike_expiry → ws_gex_strike_expiry,
-                  off_lit_trades → dark_pool_prints and Interval B/A (option_trades SPY/SPXW/QQQ) → interval_ba_alerts.
+                  off_lit_trades → dark_pool_prints, Interval B/A (option_trades SPY/SPXW/QQQ) → interval_ba_alerts and
+                  periscope:SPX (UW's Market Maker Periscope) → ws_periscope_snapshots + ws_periscope_expiries (api migration #217).
                   WS_CHANNELS picks the channels, sharded at ≤45 per connection. Holds an Upstash connection lease
                   and pushes alerts to /api/push/notify with INTERNAL_NOTIFY_SECRET.
                   futures_trades → 1-min bars in futures_bars (ES, NQ, RTY, CL, GC, ZN): the only live futures

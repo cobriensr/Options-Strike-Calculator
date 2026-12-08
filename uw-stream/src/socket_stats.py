@@ -1,7 +1,7 @@
 """Per-socket frame counters and the twin-silence warning.
 
 Every ``option_trades:<TICKER>`` channel is joined on two sockets (conn0 and
-conn6, conn1 and conn7), and ``OptionTradesHandler.enqueue`` drops the second
+conn7, conn1 and conn8), and ``OptionTradesHandler.enqueue`` drops the second
 copy of each trade. On 2026-11-13, 345 trades reached Neon from only one of the
 two sockets with no disconnect on either, most likely because one socket missed
 1 to 2 s of frames. The dedupe hides that. This module names the socket that

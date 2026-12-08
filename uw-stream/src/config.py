@@ -186,10 +186,11 @@ class Settings(BaseSettings):
 
     # Join every per-ticker option_trades:<TICKER> channel on a second set of
     # sockets (the mirror shards ``channel_shards`` appends after the normal
-    # ones, conn6 and up in production), so a drop on one socket loses no
-    # trades while the other is up. OptionTradesHandler.enqueue drops the
-    # second copy of each trade by id. UW does not replay after a drop and
-    # drops 70-120 times a weekday, so each drop used to lose its gap for good.
+    # ones: conn7 and conn8 in production, after the Periscope shard conn6), so
+    # a drop on one socket loses no trades while the other is up.
+    # OptionTradesHandler.enqueue drops the second copy of each trade by id. UW
+    # does not replay after a drop and drops 70-120 times a weekday, so each
+    # drop used to lose its gap for good.
     #
     # Deploy-free kill switch (WS_REDUNDANT_OPTION_TRADES=false): if the
     # doubled trade frames make the daemon fall behind, turning this off
@@ -490,11 +491,14 @@ class Settings(BaseSettings):
         With ``ws_redundant_option_trades`` on (the default), mirror shards are
         APPENDED after all of the above: the per-ticker ``option_trades:``
         channels again, chunked at the same cap, with no globals. Appending
-        keeps every existing shard's index and channel set unchanged, so
-        ``conn0``-``conn5`` still mean what the README says and the mirrors are
-        ``conn6`` and up. Each mirrored channel is joined on two sockets, so the
-        router sees every trade twice; ``OptionTradesHandler.enqueue`` drops the
-        second copy.
+        keeps every other shard's index and channel set unchanged, so
+        ``conn0``-``conn5`` still mean what the README says, and the mirrors
+        come after every other shard. In production that is ``conn7`` and
+        ``conn8``: ``periscope:SPX`` is the last family in ``WS_CHANNELS``, so
+        its shard is ``conn6``, between the six and the mirrors (see
+        ``test_periscope_gets_its_own_shard_before_the_mirrors``). Each
+        mirrored channel is joined on two sockets, so the router sees every
+        trade twice; ``OptionTradesHandler.enqueue`` drops the second copy.
 
         ``channels`` is validated non-empty at construction, so this always
         returns at least one shard.

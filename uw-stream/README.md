@@ -20,6 +20,7 @@ boot fails (`config.py` validates every token against
 | `off_lit_trades`                                               | `handlers/off_lit_trades.py` (keeps SPY and QQQ, 08:30–15:00 CT; drops extended-hours and contingent prints) | `dark_pool_prints` (#116)                                                                   | `ON CONFLICT (symbol, executed_at, price, size) DO NOTHING`                                                   |
 | `futures_trades`                                               | `handlers/futures_trades.py`, aggregated to 1-minute bars                                                    | `futures_bars` (#42)                                                                        | `ON CONFLICT (symbol, ts) DO NOTHING`                                                                         |
 | `futures_blocks`                                               | `handlers/futures_blocks.py` (every product, plus multi-leg strategies)                                      | `futures_blocks` (#196)                                                                     | `ON CONFLICT (trade_id, exchange, trade_date) DO UPDATE` (newest `reported_at` wins)                          |
+| `periscope:SPX`                                                | `handlers/periscope.py` (the front two expiries of each snapshot, inside the Neon window)                    | `ws_periscope_snapshots`, `ws_periscope_expiries` (#217)                                    | header: `ON CONFLICT (ticker, snapshot_ts) DO UPDATE` for a better version; its expiry rows replaced          |
 
 The three `*_lottery` shorthands each expand to one channel per ticker in
 the Lottery Finder universe: 86 tickers, `_LOTTERY_TICKERS` in
@@ -30,19 +31,24 @@ three Interval B/A channels. Those write alerts only when
 Duplicate channels are dropped, so an explicit `gex_strike_expiry:SPY`
 next to `gex_strike_expiry_lottery` is subscribed once.
 
-**Production (Railway, checked 2026-10-29)** sets `WS_CHANNELS` to
-`flow-alerts, off_lit_trades, option_trades_lottery, gex_strike_expiry:SPY,
-gex_strike_expiry:QQQ, gex_strike_expiry:SPX, gex_strike_expiry:NDX,
-net_flow_lottery, gex_strike_expiry_lottery, futures_trades`, with
-`INTERVAL_BA_ENABLED=true` and `INTERVAL_BA_TICKERS_CSV=SPY,SPXW,QQQ`. That
-expands to 263 channels: 86 `option_trades`, 86 `net_flow`, 88
-`gex_strike_expiry` (SPX and NDX are not in the Lottery universe) and the
-three global channels. They run on 8 sockets: 6, plus 2 mirror sockets that
-join the 86 `option_trades` channels a second time (see Architecture).
+**Production (Railway, checked 2026-10-29, `futures_blocks` added
+2026-12-07)** sets `WS_CHANNELS` to `flow-alerts, off_lit_trades,
+option_trades_lottery, gex_strike_expiry:SPY, gex_strike_expiry:QQQ,
+gex_strike_expiry:SPX, gex_strike_expiry:NDX, net_flow_lottery,
+gex_strike_expiry_lottery, futures_trades, futures_blocks,
+periscope:SPX`, with `INTERVAL_BA_ENABLED=true` and
+`INTERVAL_BA_TICKERS_CSV=SPY,SPXW,QQQ`. That expands to 265 channels: 86
+`option_trades`, 86 `net_flow`, 88 `gex_strike_expiry` (SPX and NDX are
+not in the Lottery universe), `periscope:SPX` and the four global
+channels. They run on 9 sockets: 7, plus 2 mirror sockets that join the
+86 `option_trades` channels a second time (see Architecture).
 
-`futures_blocks` is registered but **not** in production `WS_CHANNELS`, so
-it is inactive until added there, after the handler is deployed (never
-before). See "Futures blocks" below.
+`periscope:SPX` goes last in `WS_CHANNELS`, and it is appended there only
+when the Periscope capture is switched on (spec
+`docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md`). Until
+then there is no Periscope socket: 264 channels on 8 sockets, 6 plus 2
+mirrors. Add it only after the handler is deployed (never before: a build
+that does not know the token rejects it at boot).
 
 See `docs/superpowers/specs/uw-websocket-daemon-2026-05-02.md` for the
 phased build plan, `docs/superpowers/specs/lottery-finder-2026-05-02.md`
@@ -68,23 +74,31 @@ Single asyncio process:
    `Settings.channel_shards` splits the expanded channel list into groups
    of at most `WS_MAX_CHANNELS_PER_CONN` (45, under UW's 50-per-connection
    cap). A shard holds one per-ticker family, and the global channels fold
-   into the first shard with room. With the production list that gives 6
-   sockets, then 2 mirror sockets (below), 8 in all:
+   into the first shard with room. With the production list that gives 7
+   sockets, then 2 mirror sockets (below), 9 in all:
 
    | Socket  | Channels                                                | Count |
    | ------- | ------------------------------------------------------- | ----- |
    | `conn0` | `option_trades:AAOI` … `option_trades:OKLO`             | 45    |
-   | `conn1` | `option_trades:ORCL` … `option_trades:XOM`, 3 globals   | 44    |
+   | `conn1` | `option_trades:ORCL` … `option_trades:XOM`, 4 globals   | 45    |
    | `conn2` | the first 45 `gex_strike_expiry` (SPY, QQQ, SPX, NDX …) | 45    |
    | `conn3` | the other 43 `gex_strike_expiry`                        | 43    |
    | `conn4` | `net_flow:AAOI` … `net_flow:OKLO`                       | 45    |
    | `conn5` | `net_flow:ORCL` … `net_flow:XOM`                        | 41    |
-   | `conn6` | mirror of `conn0`'s `option_trades` channels            | 45    |
-   | `conn7` | mirror of `conn1`'s 41 `option_trades` channels         | 41    |
+   | `conn6` | `periscope:SPX`, alone                                  | 1     |
+   | `conn7` | mirror of `conn0`'s `option_trades` channels            | 45    |
+   | `conn8` | mirror of `conn1`'s 41 `option_trades` channels         | 41    |
 
-   `conn1`'s 3 globals are `flow-alerts`, `off_lit_trades` and
-   `futures_trades`. With `WS_REDUNDANT_OPTION_TRADES=false` there is no
-   `conn6` or `conn7`: the six above are the whole layout.
+   `conn1`'s 4 globals are `flow-alerts`, `off_lit_trades`,
+   `futures_trades` and `futures_blocks`: they fold into the first shard
+   with room for all four, which is the 41-channel `conn1`. `periscope:SPX`
+   is a per-ticker channel of its own family, `periscope:`, so it gets a
+   shard of its own, and the family is last in `WS_CHANNELS`, so that shard
+   follows the six (`tests/test_channel_shards.py`,
+   `test_periscope_gets_its_own_shard_before_the_mirrors`). Without it in
+   `WS_CHANNELS` there is no Periscope socket and each mirror's number is
+   one lower. With `WS_REDUNDANT_OPTION_TRADES=false` there is no `conn7` or
+   `conn8`: the seven above are the whole layout.
 
    Each connector reconnects with 1–60 s backoff (±20% jitter), resets
    the backoff only after a 60 s healthy session, re-sends every join
@@ -93,10 +107,12 @@ Single asyncio process:
    **Mirror sockets.** UW drops 70–120 of our sockets per weekday and
    replays nothing after a drop, so the trades in each gap were lost. With
    `WS_REDUNDANT_OPTION_TRADES` on (the default), `channel_shards` appends
-   mirror shards after the six: every per-ticker `option_trades:` channel
-   again, chunked at the same cap, with no globals. The mirrors are the
-   highest `conn` numbers, so `conn0`–`conn5` keep their channel sets and
-   indexes. A trade then arrives twice, as identical frames, one per socket.
+   mirror shards after every other shard: every per-ticker `option_trades:`
+   channel again, chunked at the same cap, with no globals. The mirrors are
+   the highest `conn` numbers, so `conn0`–`conn5` keep their channel sets and
+   indexes; the Periscope shard, `conn6`, sits below them and moves each
+   mirror up by one. A trade then arrives twice, as identical frames, one per
+   socket.
    `OptionTradesHandler.enqueue` drops the second copy by (trade `id`,
    `canceled` flag) before the queue: two generations of keys rotate every
    60 s on a monotonic clock, so a key is remembered for 60–120 s (about
@@ -105,8 +121,8 @@ Single asyncio process:
    `enqueue`, so a duplicate frame cannot double-count their premium.
    `Settings()` fails at boot when the socket count, mirrors included,
    exceeds UW's 10 connections per token. `WS_REDUNDANT_OPTION_TRADES=false`
-   is the kill switch: Railway redeploys with the six sockets and no
-   dedupe, with no code change. Turn it off if the doubled `option_trades`
+   is the kill switch: Railway redeploys with the seven primary sockets and
+   no dedupe, with no code change. Turn it off if the doubled `option_trades`
    frames make the receive or handler queues back up at the open.
 
    Known limits. The `subscribed` flag and the 60 s re-join are per channel
@@ -141,7 +157,7 @@ Single asyncio process:
      `write_count`, `lost_rows`, `dupes_dropped`, `single_copy`, `filtered`,
      `flushes`, `flush_rows`, `flush_seconds`, `interval_flush_max_s`,
      `interval_batch_max`, `interval_queue_hwm`; zeroed from boot) and
-     `sockets` (per shard, `conn0` to `conn7`: `frames`, `trade_frames`,
+     `sockets` (per shard, `conn0` to `conn8`: `frames`, `trade_frames`,
      `silences` and `twin`), and a `memory` object (`rss_bytes`,
      `cgroup_bytes` and `gauges`, read per request). The last six handler
      fields and `receive_queue_hwm` are the flush and high-water numbers,
@@ -215,7 +231,7 @@ Single asyncio process:
 
 ## Schema
 
-The daemon writes to up to eight tables, depending on `WS_CHANNELS` (see
+The daemon writes to up to eleven tables, depending on `WS_CHANNELS` (see
 the channel table above):
 
 - `ws_flow_alerts`: flow-alerts channel (migration #108; the same DDL is
@@ -252,13 +268,28 @@ the channel table above):
   trade (migration #196), keyed `(trade_id, exchange, trade_date)`.
   Upserted, but only by a message whose `reported_at` is not older
   than the stored one (see "Futures blocks").
+- `ws_periscope_snapshots` and `ws_periscope_expiries`: the
+  `periscope:SPX` channel (migration #217), UW's Market Maker Periscope
+  gamma, charm and vanna per strike. One header row per snapshot, keyed
+  `(ticker, snapshot_ts)`, with its row and frame counts, whether it arrived
+  complete and why it was finalized; and up to two child rows, one per
+  expiry (the 0DTE and the next), each holding `strikes`, `gamma`, `charm`
+  and `vanna` as `REAL[]` arrays of one length. UW sends a snapshot once a
+  minute, as up to about 30 frames that the handler assembles before it
+  writes. Written only from 08:00 CT to 15 minutes after the close (15:15 CT,
+  or 12:15 CT on an early close) on trading days. A later version of the same
+  `snapshot_ts` replaces the stored one only if it is complete and the stored
+  one is not, or if both match on completeness and it has more received
+  rows; the expiry rows are replaced in the same transaction. Spec:
+  `docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md`.
 
 `ws_flow_alerts`, `ws_option_trades`, `ws_net_flow_per_ticker`,
 `ws_gex_strike_expiry` and `futures_blocks` carry typed columns for
 everything the daemon explicitly extracts plus a `raw_payload JSONB`
 copy of the WS message for forward-compat. `futures_bars` (an
-aggregate), `dark_pool_prints`, `interval_ba_alerts` and
-`interval_ba_live_settings` have no `raw_payload`.
+aggregate), `dark_pool_prints`, `interval_ba_alerts`,
+`interval_ba_live_settings`, `ws_periscope_snapshots` and
+`ws_periscope_expiries` have no `raw_payload`.
 
 The cron-fed `flow_alerts` table (`api/cron/fetch-flow-alerts.ts`) is
 **not touched**. Both still run, and `api/_lib/uw-deltas.ts` still reads
@@ -418,9 +449,9 @@ at boot, not at first use.
 | `SENTRY_DSN`                                   | no             | Empty disables Sentry. Events have `server_name=uw-stream` (Sentry host display) and tag `service=uw-stream` (filter key). Read from the process environment only                                                                                                                                                                                    |
 | `PORT`                                         | no             | Default 8080. Railway provides one.                                                                                                                                                                                                                                                                                                                  |
 | `LOG_LEVEL`                                    | ignored        | Parsed by `config.py` but not applied; logs are always INFO                                                                                                                                                                                                                                                                                          |
-| `WS_CHANNELS`                                  | no             | Comma-separated; default `flow-alerts`. Tokens: exact channels (`flow-alerts`, `off_lit_trades`, `futures_trades`), per-ticker channels (`option_trades:<T>`, `net_flow:<T>`, `gex_strike_expiry:<T>`), or the shorthands `option_trades_lottery`, `net_flow_lottery`, `gex_strike_expiry_lottery`. An unknown token or an empty list fails the boot |
+| `WS_CHANNELS`                                  | no             | Comma-separated; default `flow-alerts`. Tokens: exact channels (`flow-alerts`, `off_lit_trades`, `futures_trades`, `futures_blocks`), per-ticker channels (`option_trades:<T>`, `net_flow:<T>`, `gex_strike_expiry:<T>`, `periscope:SPX`), or the shorthands `option_trades_lottery`, `net_flow_lottery`, `gex_strike_expiry_lottery`. An unknown token or an empty list fails the boot |
 | `WS_MAX_CHANNELS_PER_CONN`                     | no             | Default 45. Channels per socket (UW caps at 50). The socket count, mirrors included, must be 10 or fewer (UW's per-token cap) or the boot fails                                                                                                                                                                                                      |
-| `WS_REDUNDANT_OPTION_TRADES`                   | no             | Default `true`. Kill switch for the mirror sockets (below). `false` restores the 6 sockets from before them and idles the dedupe, with no code change; a redeploy applies it                                                                                                                                                                         |
+| `WS_REDUNDANT_OPTION_TRADES`                   | no             | Default `true`. Kill switch for the mirror sockets (below). `false` restores the sockets from before them (7 with Periscope) and idles the dedupe, with no code change; a redeploy applies it                                                                                                                                                                         |
 | `WS_RECEIVE_QUEUE_SIZE`                        | no             | Default 10000. Buffer between connectors and router. Read from the process environment only                                                                                                                                                                                                                                                          |
 | `WS_QUEUE_SIZE`                                | no             | Default 50000 (per handler queue). The shared `option_trades` handler ignores it: 200000, with two writers (see Queue size and writers).                                                                                                                                                                                                             |
 | `WS_BATCH_SIZE`                                | no             | Default 500 rows                                                                                                                                                                                                                                                                                                                                     |
@@ -600,7 +631,7 @@ label is missing from the sequence.
 | `flush_max_s`, `batch_max`       | In a handler entry: the longest single flush, and the most rows in one flush.                                                                                                                                |
 | `queue_hwm`                      | In a handler entry: the deepest the handler's queue got.                                                                                                                                                     |
 | `dropped`, `filtered`            | In a handler entry: payloads its queue dropped (backpressure), and payloads it discarded before the queue because they can never become rows.                                                                |
-| `sockets`                        | One entry per registered shard (`conn0` to `conn7`), idle ones too, keyed by shard name. The next two rows are its fields; the section below explains how to read them.                                          |
+| `sockets`                        | One entry per registered shard (`conn0` to `conn8`), idle ones too, keyed by shard name. The next two rows are its fields; the section below explains how to read them.                                          |
 | `frames`, `trade_frames`         | In a socket entry: frames received on that socket in the minute, and how many of them were option-trade frames (join acks and other channels are not).                                                           |
 | `max_trade_gap_s`, `silences`    | In a socket entry: the longest gap between two trade frames on that socket, and how many gaps of 0.5 s or more there were.                                                                                       |
 | `memory`                         | One object on every line, traffic or not: `rss_mb`, `cgroup_mb` and `gauges`. See Memory numbers, below.                                                                                                     |
@@ -792,7 +823,7 @@ curl -s -H "X-Metrics-Token: $INTERNAL_METRICS_TOKEN" http://localhost:8080/metr
 ### Socket numbers and the twin-silence warning
 
 Each `option_trades:<TICKER>` channel is joined on two sockets (`conn0` and
-its mirror `conn6`, `conn1` and `conn7`), and the dedupe drops the second
+its mirror `conn7`, `conn1` and `conn8`), and the dedupe drops the second
 copy of every trade. That hides a socket that missed trades the other one
 delivered. On 2026-11-13, 345 trades reached Neon from only one of the two
 sockets with no disconnect on either. These numbers name the socket that
@@ -813,11 +844,11 @@ the counts and silences still run.
 - The minute line's `sockets` entry for a shard has `frames`,
   `trade_frames`, `max_trade_gap_s` and `silences` for that minute. The
   counts reset after each line. A shard with no `option_trades` channels
-  (`conn2` to `conn5`) shows zero trade frames and no gaps.
+  (`conn2` to `conn6`) shows zero trade frames and no gaps.
 - `/metrics` has a top-level `sockets` block with one row per shard:
   `frames`, `trade_frames` and `silences`, cumulative since boot, and
   `twin`, the shard that joins the same `option_trades` channels (`conn0`
-  and `conn6` are twins), or `null` when it has none.
+  and `conn7` are twins), or `null` when it has none.
 
 `max_trade_gap_s` is the widest gap between two trade frames on that socket
 in the minute, of any length. Only `silences` counts the gaps of 0.5 s or
@@ -935,11 +966,11 @@ first finds the shard stuck until a trade frame arrives:
    300 s, whatever incident it is in and whichever rule asks (the silent-feed rule
    below shares the cooldown): at most 12 an hour per stuck shard. They
    count in `reconnects_last_hour` and towards the reconnect storm alert like
-   any other drop. The storm alert fires at 40 an hour with 8 shards, and the
+   any other drop. The storm alert fires at 45 an hour with 9 shards, and the
    forced reconnects alone can reach that: 12 an hour for one stuck shard, 24
    with one stuck shard in each pair, and up to 48 if all four trade shards
-   (`conn0`, `conn1`, `conn6`, `conn7`) are each stuck for part of the hour, a
-   pair's two sockets in turn. The 48 is over the 40, so in that case the storm
+   (`conn0`, `conn1`, `conn7`, `conn8`) are each stuck for part of the hour, a
+   pair's two sockets in turn. The 48 is over the 45, so in that case the storm
    alert is expected, and it is telling the truth.
 3. **The escalation.** If the shard is found stuck again at a later check and
    the incident has forced a reconnect, the watchdog sends one more event for
@@ -1050,7 +1081,7 @@ twin then shows no trade frames), nor a deployment with no twins
 (`WS_REDUNDANT_OPTION_TRADES=false`). `/healthz` cannot either: it uses the
 global last-message time, which the GEX and net-flow sockets keep fresh. So the
 same pass also watches each **trade group**: a primary trade shard with its twin
-(`conn0` with `conn6`, `conn1` with `conn7`), or, with no twins, each trade
+(`conn0` with `conn7`, `conn1` with `conn8`), or, with no twins, each trade
 shard alone. A trade shard is a connector with any `option_trades:` channel.
 
 For each group the watchdog keeps the time of the latest trade frame seen on any
@@ -1099,8 +1130,8 @@ pass the watchdog opens an incident:
   feed stays silent, with no cap, so recovery comes within 5 min of the cause
   clearing. One silent group makes 2 shards x 12 = 24 forced reconnects an hour.
   Both groups silent (a UW-wide trade outage) make 48, over the reconnect storm
-  alert's 40 an hour, so the storm alert also fires after about 50 minutes of a
-  full outage. There is no env var and no kill switch: `WS_REDUNDANT_OPTION_TRADES=false`
+  alert's 45 an hour (9 shards), so the storm alert also fires after about 56
+  minutes of a full outage. There is no env var and no kill switch: `WS_REDUNDANT_OPTION_TRADES=false`
   does not turn this off, and a redeploy of the previous commit does.
 - **The escalation.** If the incident is still open at a check 60 s
   (`GROUP_SILENT_S`) or more after its first forced reconnect, the watchdog sends
@@ -1175,7 +1206,9 @@ comment in `marketHours.ts` says so.
 
 - The non-trade sockets (`conn2` to `conn5`): nothing alerts when they go quiet.
   The minute line's per-socket frame counts and the subscription watchdog are
-  what there is.
+  what there is. The Periscope socket (`conn6`) is not covered by this watchdog
+  either, but its handler watches it: a stale-feed alert, and a forced reconnect
+  when no snapshot has closed for 5 minutes.
 - A feed that stops outside the trade window.
 - A holiday that is in neither calendar. The window reads it as a trading day,
   so the alert fires once per trade group (two events with twins), with
@@ -1312,7 +1345,7 @@ alone (`err` is `null`).
   `null` otherwise). The token is scrubbed from
   it. A Sentry error fires
   when reconnects in the last hour, across all shards, reach 5 per shard
-  (40 with 8 shards, 30 with the mirror sockets off). It fires once per
+  (45 with 9 shards, 35 with the mirror sockets off). It fires once per
   incident: at most one an hour for the whole process
   (the connector reads `RECONNECT_HORIZON` in `src/state.py`, the horizon the
   count covers, so the two cannot differ), and a storm still going when the
@@ -1377,7 +1410,7 @@ alone (`err` is `null`).
   Railway restarts it. Acceptable for a personal trading tool, but worth
   knowing.
 - **Checking the mirror sockets.** After a deploy that has them on,
-  `/metrics` should list `conn0` to `conn7` under `connections`, and the
+  `/metrics` should list `conn0` to `conn8` under `connections`, and the
   `option_trades` `dupes_dropped` should climb at about the rate of that
   handler's trades (the second copy of each) with `single_copy` a small
   fraction of it. At the open, `receive_queue_depth`, each handler's
@@ -1386,12 +1419,12 @@ alone (`err` is `null`).
   Like any push to `uw-stream/`, a deploy drops every socket for a few
   seconds, so do not push during market hours (08:30–15:00 CT).
 - **WS connection lease (deploy-overlap guard).** UW caps the token at 10
-  websocket connections (per `src/ws_lease.py`). Production runs 8 sharded
-  sockets with the mirror sockets on (6 with them off); the lease module
+  websocket connections (per `src/ws_lease.py`). Production runs 9 sharded
+  sockets with the mirror sockets on (7 with them off); the lease module
   was sized for a planned ~8, and `Settings()` refuses to boot a layout
   over 10. The exposure is the Railway deploy handoff, where the new
   container boots while the old is still draining, so both briefly hold
-  their sockets (16 > 10 today) and the new gen's joins get silently
+  their sockets (18 > 10 today) and the new gen's joins get silently
   rejected.
   To prevent this, every boot acquires a single Upstash-backed TTL'd lease
   (`WS_LEASE_KEY`) BEFORE opening any socket: a new deploy waits for the

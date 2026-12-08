@@ -1,7 +1,7 @@
 """Alert on, and reconnect, a trade socket that is up but delivers no trades, and every copy of a silent trade feed.
 
 Every ``option_trades:<TICKER>`` channel is joined on two sockets, a twin pair
-(``conn0``/``conn6``, ``conn1``/``conn7``), and the dedupe keeps one copy of each
+(``conn0``/``conn7``, ``conn1``/``conn8``), and the dedupe keeps one copy of each
 trade. The twin-silence warning (``socket_stats``) is only checked when a trade
 frame ends a gap, so a socket that stays connected and never receives another
 trade frame raised nothing. The subscription watchdog looks only at the
@@ -28,10 +28,10 @@ shard stuck until a trade frame arrives:
   ``FORCED_RECONNECT_COOLDOWN_S`` (300 s), counted across incidents and shared with
   the silent-feed rule below (``_Watch.last_forced_at``). That is at most 12 an hour
   per stuck shard. The reconnect storm alert fires at 5 per shard
-  an hour (40 with 8 shards), and forced reconnects count towards it like any
+  an hour (45 with 9 shards), and forced reconnects count towards it like any
   other. Two stuck shards make 24 an hour at most, one from each pair. The four
   trade shards (two pairs) can alternate, a different one of each pair stuck from
-  hour to hour, and then forced reconnects alone reach 48 an hour, over the 40: the
+  hour to hour, and then forced reconnects alone reach 48 an hour, over the 45: the
   storm alert can fire for them, and it is then telling the truth.
 * **Escalate, once.** If the shard is found stuck again at a later check while the
   incident has a forced reconnect on record, one Sentry error, ``uw-stream trade
@@ -94,7 +94,7 @@ mark is ``GROUP_SILENT_S`` or more old. Then, per incident:
   forced in the same pass: the feed is silent on both, so nothing is lost during
   the reconnect, about 2 s. Nothing is forced once the incident has ended or outside
   the window. The cadence is the stuck rule's, with no cap (ruling R35): 24 an hour
-  for one silent group, 48 for both, over the storm alert's 40. The event goes out
+  for one silent group, 48 for both, over the storm alert's 45. The event goes out
   before the reconnects of the same pass. There is no kill switch (ruling R7).
 * **Escalate, once (Task 8, ruling R37).** If the incident is still open at a check
   ``GROUP_SILENT_S`` or more after its first forced reconnect, one more Sentry
