@@ -147,22 +147,24 @@ export function rejectIfNotOwnerOrGuest(
 /**
  * Combined bot + owner-or-guest guard, mirroring `guardOwnerEndpoint` from
  * api-helpers.ts but extended to accept guest cookies. Returns `true` if the
- * request was rejected (response already sent), `false` if it passed.
+ * request was rejected (response already sent), `false` if it passed. `done`
+ * records the rejection's status for a handler that reports request metrics;
+ * a handler with none leaves it out.
  */
 export async function guardOwnerOrGuestEndpoint(
   req: VercelRequest,
   res: VercelResponse,
-  done: (opts: { status: number }) => void,
+  done?: (opts: { status: number }) => void,
 ): Promise<boolean> {
   const botCheck = await checkBot(req);
   if (botCheck.isBot) {
-    done({ status: 403 });
+    done?.({ status: 403 });
     res.setHeader('Cache-Control', 'no-store');
     res.status(403).json({ error: 'Access denied' });
     return true;
   }
   if (rejectIfNotOwnerOrGuest(req, res)) {
-    done({ status: 401 });
+    done?.({ status: 401 });
     return true;
   }
   return false;

@@ -361,4 +361,47 @@ describe('guardOwnerOrGuestEndpoint', () => {
     expect(res._headers['Cache-Control']).toBe('no-store');
     expect(done).toHaveBeenCalledWith({ status: 401 });
   });
+
+  // `done` is optional: a handler with no metrics.request to report to omits it.
+  describe('without a done callback', () => {
+    it('still answers 403 when botid flags the request', async () => {
+      process.env.VERCEL = '1';
+      process.env.GUEST_ACCESS_KEYS = 'guest-key-abc';
+      checkBotIdMock.mockResolvedValueOnce({ isBot: true });
+      const res = mockResponse();
+      const rejected = await guardOwnerOrGuestEndpoint(
+        mockRequest({ headers: { cookie: 'sc-guest=guest-key-abc' } }),
+        res,
+      );
+      expect(rejected).toBe(true);
+      expect(res._status).toBe(403);
+      expect(res._json).toEqual({ error: 'Access denied' });
+      expect(res._headers['Cache-Control']).toBe('no-store');
+    });
+
+    it('still answers 401 when neither cookie is valid', async () => {
+      process.env.OWNER_SECRET = 'owner-secret';
+      process.env.GUEST_ACCESS_KEYS = 'guest-key-abc';
+      const res = mockResponse();
+      const rejected = await guardOwnerOrGuestEndpoint(
+        mockRequest({ headers: {} }),
+        res,
+      );
+      expect(rejected).toBe(true);
+      expect(res._status).toBe(401);
+      expect(res._json).toEqual({ error: 'Not authenticated' });
+      expect(res._headers['Cache-Control']).toBe('no-store');
+    });
+
+    it('returns false for a valid owner cookie', async () => {
+      process.env.OWNER_SECRET = 'owner-secret';
+      const res = mockResponse();
+      const rejected = await guardOwnerOrGuestEndpoint(
+        mockRequest({ headers: { cookie: 'sc-owner=owner-secret' } }),
+        res,
+      );
+      expect(rejected).toBe(false);
+      expect(res._status).toBe(200);
+    });
+  });
 });

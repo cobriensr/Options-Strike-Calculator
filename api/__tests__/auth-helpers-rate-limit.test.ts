@@ -78,6 +78,7 @@ import { checkBotId } from 'botid/server';
 import {
   GUEST_KEY_FAILS_PER_HOUR,
   checkBot,
+  guardOwnerEndpoint,
   guestKeyBudgetSpent,
   hourWindow,
   recordGuestKeyFailure,
@@ -926,5 +927,61 @@ describe('checkBot owner short-circuit', () => {
     expect(checkBotId).toHaveBeenCalledWith({
       advancedOptions: { headers: req.headers },
     });
+  });
+});
+
+// `done` is optional: a handler with no metrics.request to report to omits it,
+// and the guard must still answer.
+describe('guardOwnerEndpoint without a done callback', () => {
+  const originalEnv = process.env;
+  const OWNER_SECRET = 'owner-secret-1234';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.env = { ...originalEnv, OWNER_SECRET };
+    delete process.env.VERCEL;
+  });
+
+  afterEach(() => {
+    process.env = originalEnv;
+  });
+
+  it('answers 403 for a bot', async () => {
+    process.env.VERCEL = '1';
+    vi.mocked(checkBotId).mockResolvedValueOnce({
+      isBot: true,
+      isHuman: false,
+      isVerifiedBot: false,
+      bypassed: false,
+    } as Awaited<ReturnType<typeof checkBotId>>);
+    const res = mockResponse();
+
+    const rejected = await guardOwnerEndpoint(mockRequest(), res);
+
+    expect(rejected).toBe(true);
+    expect(res._status).toBe(403);
+    expect(res._json).toEqual({ error: 'Access denied' });
+    expect(res._headers['Cache-Control']).toBe('no-store');
+  });
+
+  it('answers 401 for a request without the owner cookie', async () => {
+    const res = mockResponse();
+
+    const rejected = await guardOwnerEndpoint(mockRequest(), res);
+
+    expect(rejected).toBe(true);
+    expect(res._status).toBe(401);
+  });
+
+  it('returns false for the owner cookie', async () => {
+    const res = mockResponse();
+
+    const rejected = await guardOwnerEndpoint(
+      mockRequest({ headers: { cookie: `sc-owner=${OWNER_SECRET}` } }),
+      res,
+    );
+
+    expect(rejected).toBe(false);
+    expect(res._status).toBe(200);
   });
 });

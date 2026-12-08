@@ -241,7 +241,8 @@ export function sendError(
  * Combines checkBot + rejectIfNotOwner into a single call.
  *
  * Returns `true` if the request was rejected (response already sent),
- * `false` if it passed both checks.
+ * `false` if it passed both checks. `done` records the rejection's status for
+ * a handler that reports request metrics; a handler with none leaves it out.
  *
  * Usage:
  * ```ts
@@ -252,18 +253,18 @@ export function sendError(
 export async function guardOwnerEndpoint(
   req: VercelRequest,
   res: VercelResponse,
-  done: (opts: { status: number }) => void,
+  done?: (opts: { status: number }) => void,
 ): Promise<boolean> {
   const botCheck = await checkBot(req);
   if (botCheck.isBot) {
-    done({ status: 403 });
+    done?.({ status: 403 });
     res.setHeader('Cache-Control', 'no-store');
     res.status(403).json({ error: 'Access denied' });
     return true;
   }
   const ownerCheck = rejectIfNotOwner(req, res);
   if (ownerCheck) {
-    done({ status: 401 });
+    done?.({ status: 401 });
     return true;
   }
   return false;
