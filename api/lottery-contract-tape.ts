@@ -23,6 +23,7 @@ import {
   setCacheHeaders,
 } from './_lib/api-helpers.js';
 import { sendDbErrorResponse } from './_lib/transient-db-response.js';
+import { ctHmToUtc } from './_lib/ct-hm-to-utc.js';
 import { lotteryContractTapeQuerySchema } from './_lib/validation.js';
 import { getETDateStr } from '../src/utils/timezone.js';
 import { ctSessionBounds } from '../src/components/LotteryFinder/ct-window.js';
@@ -49,22 +50,8 @@ const toIso = (v: DbTimestamp): string =>
 const num = (v: DbNumeric | null): number | null =>
   v == null ? null : Number(v);
 
-/**
- * Convert HH:MM CT to a UTC ISO timestamp on the given date. Same
- * helper used by net-flow-history so the from/to params line up
- * across both endpoints when the chart layer fetches them in parallel.
- */
-function ctHmToUtc(date: string, hm: string): string {
-  const [hh, mm] = hm.split(':').map((n) => Number(n));
-  const sessionMinUtc = Date.parse(ctSessionBounds(date).min);
-  const targetMinutes = (hh ?? 0) * 60 + (mm ?? 0);
-  const sessionStartMinutes = 8 * 60 + 30;
-  const deltaMin = targetMinutes - sessionStartMinutes;
-  return new Date(sessionMinUtc + deltaMin * 60_000).toISOString();
-}
-
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  const guarded = await guardOwnerOrGuestEndpoint(req, res, () => undefined);
+  const guarded = await guardOwnerOrGuestEndpoint(req, res);
   if (guarded) return;
 
   try {

@@ -27,6 +27,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getDb, withDbRetry } from './_lib/db.js';
 import { sendDbErrorResponse } from './_lib/transient-db-response.js';
+import { ctHmToUtc } from './_lib/ct-hm-to-utc.js';
 import {
   guardOwnerOrGuestEndpoint,
   setCacheHeaders,
@@ -55,28 +56,8 @@ const toIso = (v: DbTimestamp): string =>
 
 const num = (v: DbNumeric): number => Number(v);
 
-/**
- * Convert an HH:MM CT wall-clock string on the given date to a UTC
- * ISO timestamp. Reuses the same helper that anchors the LotteryRow
- * scrubber bounds, so the from/to params here speak the same TZ
- * vocabulary as the slider.
- */
-function ctHmToUtc(date: string, hm: string): string {
-  const [hh, mm] = hm.split(':').map((n) => Number(n));
-  // Cheap path: ctSessionBounds gives us the right offset for the
-  // date, but we want arbitrary hh:mm not just 08:30 / 15:00. Borrow
-  // the offset from the session min and apply.
-  const sessionMinUtc = Date.parse(ctSessionBounds(date).min);
-  // sessionMinUtc represents 08:30 CT. Compute offset minutes from
-  // 08:30 to (hh, mm), positive = forward.
-  const targetMinutes = (hh ?? 0) * 60 + (mm ?? 0);
-  const sessionStartMinutes = 8 * 60 + 30;
-  const deltaMin = targetMinutes - sessionStartMinutes;
-  return new Date(sessionMinUtc + deltaMin * 60_000).toISOString();
-}
-
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  const guarded = await guardOwnerOrGuestEndpoint(req, res, () => undefined);
+  const guarded = await guardOwnerOrGuestEndpoint(req, res);
   if (guarded) return;
 
   try {

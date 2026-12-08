@@ -4,13 +4,30 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { mockRequest, mockResponse } from './helpers';
 
 const mockSql = vi.fn();
+const { TransientDbError } = vi.hoisted(() => {
+  class TransientDbError extends Error {
+    constructor(cause?: unknown) {
+      super('db attempt timeout');
+      this.name = 'TransientDbError';
+      this.cause = cause;
+    }
+  }
+  return { TransientDbError };
+});
 vi.mock('../_lib/db.js', () => ({
   getDb: vi.fn(() => mockSql),
   withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
+  TransientDbError,
+}));
+
+const { mockCaptureException, mockIncrement } = vi.hoisted(() => ({
+  mockCaptureException: vi.fn(),
+  mockIncrement: vi.fn(),
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
-  Sentry: { captureException: vi.fn(), setTag: vi.fn() },
+  Sentry: { captureException: mockCaptureException, setTag: vi.fn() },
+  metrics: { increment: mockIncrement },
 }));
 
 vi.mock('../_lib/logger.js', () => ({
@@ -201,6 +218,48 @@ describe('lottery-contract-tape endpoint', () => {
     expect(body.series[0]!.avgPrice).toBeNull();
     expect(body.series[0]!.highPrice).toBeNull();
     expect(body.series[0]!.lowPrice).toBeNull();
+  });
+
+  it('returns 500 and reports to Sentry on a generic SQL failure', async () => {
+    const boom = new Error('relation "ws_option_trades" does not exist');
+    mockSql.mockRejectedValueOnce(boom);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { chain: 'TSLA260501C00395000', date: '2026-05-01' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal error' });
+    expect(mockCaptureException).toHaveBeenCalledWith(boom);
+  });
+
+  it('returns 503 with Retry-After and no Sentry capture on a TransientDbError', async () => {
+    mockSql.mockRejectedValueOnce(new TransientDbError());
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { chain: 'TSLA260501C00395000', date: '2026-05-01' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(503);
+    expect(res._json).toEqual({
+      error: 'temporarily unavailable',
+      transient: true,
+    });
+    expect(res._headers['Retry-After']).toBe('5');
+    expect(mockIncrement).toHaveBeenCalledWith(
+      'lottery_contract_tape.db_timeout',
+    );
+    expect(mockCaptureException).not.toHaveBeenCalled();
   });
 
   it('honors guard short-circuit', async () => {
