@@ -84,6 +84,17 @@ function printedDelta(value: number): number {
   );
 }
 
+/**
+ * The 0DTE delta-flow row's volume, with en-US commas ("120,000"), or "N/A"
+ * when the row has none. It is UW's total `volume` (stored in
+ * `flow_data.net_volume`): a count of contracts, never negative, so it carries
+ * no sign. The locale is pinned to en-US so the digits are Latin whatever the
+ * process locale is.
+ */
+function fmtVolume(volume: number | null): string {
+  return volume != null ? volume.toLocaleString('en-US') : 'N/A';
+}
+
 // ── Formatters ────────────────────────────────────────────────
 
 /**
@@ -429,7 +440,7 @@ export function formatGreekFlowForClaude(rows: FlowDataRow[]): string | null {
       `    OTM Directionalized Delta Flow: ${formatDeltaVal(latest.otmNpp ?? 0)}`,
     );
   }
-  lines.push(`    Volume: ${latest.netVolume?.toLocaleString() ?? 'N/A'}`);
+  lines.push(`    Volume: ${fmtVolume(latest.netVolume)}`);
 
   // Every label below reads the printed figure, not the raw value: two values
   // that print alike are flat, and a figure that prints 0 has no side.
@@ -565,7 +576,7 @@ export function formatGreekFlowForClaude(rows: FlowDataRow[]): string | null {
       const otmSegment =
         row.otmNcp != null ? ` | OTM Δ: ${formatDeltaVal(row.otmNcp)}` : '';
       lines.push(
-        `    ${time} ET — Total Δ: ${formatDeltaVal(row.ncp)} | Dir Δ: ${formatDeltaVal(row.npp)}${otmSegment} | Vol: ${row.netVolume?.toLocaleString() ?? 'N/A'}`,
+        `    ${time} ET — Total Δ: ${formatDeltaVal(row.ncp)} | Dir Δ: ${formatDeltaVal(row.npp)}${otmSegment} | Vol: ${fmtVolume(row.netVolume)}`,
       );
     }
   }

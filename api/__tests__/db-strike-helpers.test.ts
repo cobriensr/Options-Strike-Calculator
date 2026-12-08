@@ -2003,6 +2003,79 @@ describe('formatGreekFlowForClaude, falling total and rising dir delta', () => {
   });
 });
 
+// The `Volume:` line of the latest reading and the `Vol:` column of each
+// history row print the delta-flow row's total volume (UW's `volume`, stored in
+// `flow_data.net_volume`): a count of contracts, never negative, so it carries
+// no sign. It prints with en-US commas, whatever the process locale is.
+describe('formatGreekFlowForClaude, delta flow volume prints unsigned', () => {
+  const flowRow = (
+    timestamp: string,
+    netVolume: number | null,
+  ): FlowDataRow => ({
+    timestamp,
+    ncp: 500_000,
+    npp: 300_000,
+    netVolume,
+    otmNcp: null,
+    otmNpp: null,
+  });
+  const T1 = '2026-03-24T14:55:00Z';
+  const T2 = '2026-03-24T15:00:00Z';
+
+  const volumeLine = (result: string): string | undefined =>
+    result.split('\n').find((l) => l.startsWith('    Volume: '));
+  const historyLines = (result: string): string[] =>
+    result.split('\n').filter((l) => l.includes('ET —'));
+
+  it.each([
+    [120_000, '120,000'],
+    [115_973, '115,973'],
+    [1, '1'],
+    [0, '0'],
+    [null, 'N/A'],
+  ])('prints a volume of %s as %s', (netVolume, printed) => {
+    const result = formatGreekFlowForClaude([
+      flowRow(T1, netVolume),
+      flowRow(T2, netVolume),
+    ])!;
+
+    expect(volumeLine(result)).toBe(`    Volume: ${printed}`);
+    const history = historyLines(result);
+    expect(history).toHaveLength(2);
+    for (const line of history) {
+      expect(line.endsWith(` | Vol: ${printed}`)).toBe(true);
+    }
+  });
+
+  // Under a default locale with non-Latin digits ("١٢٠٬٠٠٠") the analyze
+  // context would carry digits the prompt does not read.
+  it('prints en-US digits under a non-Latin default locale', () => {
+    const toLocaleString = Number.prototype.toLocaleString;
+    const spy = vi
+      .spyOn(Number.prototype, 'toLocaleString')
+      .mockImplementation(function (
+        this: number,
+        locales?: Intl.LocalesArgument,
+        options?: Intl.NumberFormatOptions,
+      ) {
+        return toLocaleString.call(this, locales ?? 'ar-EG', options);
+      });
+    try {
+      const result = formatGreekFlowForClaude([
+        flowRow(T1, 3_000),
+        flowRow(T2, 120_000),
+      ])!;
+
+      expect(volumeLine(result)).toBe('    Volume: 120,000');
+      const history = historyLines(result);
+      expect(history[0]!.endsWith(' | Vol: 3,000')).toBe(true);
+      expect(history[1]!.endsWith(' | Vol: 120,000')).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
 // ── Greek flow labels follow the printed figure (repo-wide call 6) ────────
 // formatDeltaVal prints to a coarse grid (0.1M, 0.1K, whole dollars, "0" below
 // 0.5), so a direction word, a divergence side or a share label read off the
