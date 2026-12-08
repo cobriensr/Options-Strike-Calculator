@@ -116,7 +116,11 @@ export interface LoggedBulkUpsertResult extends BulkUpsertResult {
   inserted: number;
   /** Existing rows whose update columns differed and were rewritten (logged). */
   updated: number;
-  /** Existing rows that already held these values: not rewritten, not logged. */
+  /**
+   * Rows sent that were neither inserted nor rewritten, so not logged: an
+   * existing row that already held these values, and any existing row the
+   * `conflictWhere` fence kept out. The two are not told apart.
+   */
   unchanged: number;
 }
 
@@ -370,7 +374,7 @@ export async function bulkUpsert<T extends Record<string, unknown>>(
   // WHERE, so a fence there would be dropped silently and mean nothing.
   if (opts.conflictWhere != null && updateColumns.length === 0) {
     throw new Error(
-      'bulkUpsert: conflictWhere needs update columns (no conflictUpdateColumns means DO NOTHING, which has nothing to fence)',
+      'bulkUpsert: conflictWhere needs update columns (an empty update column list means DO NOTHING, which has nothing to fence)',
     );
   }
 

@@ -801,6 +801,24 @@ describe('bulkUpsert', () => {
       );
     });
 
+    it('parenthesizes a fence that contains an OR, ANDed after the revision guard', async () => {
+      // Unparenthesized, `guard AND a OR b` reads `(guard AND a) OR b`, and the
+      // OR branch would rewrite (and log) a row the guard says is unchanged.
+      const orFence =
+        "index_candles_1m.source = 'etf_live' OR index_candles_1m.source IS NULL";
+
+      await bulkUpsert<CandleRow>({
+        sql,
+        ...opts,
+        conflictWhere: orFence,
+        revisionLog: { table: 'index_candles_1m_revisions', writer: 'w' },
+      });
+
+      expect(flatOf(queryMock.mock.calls[0]![0])).toContain(
+        `IS DISTINCT FROM (EXCLUDED.close, EXCLUDED.source) AND (${orFence}) RETURNING`,
+      );
+    });
+
     it('puts the fence in every chunk of a multi-chunk run', async () => {
       const more = { ...candle, timestamp: '2026-12-01T15:31:00Z' };
       const third = { ...candle, timestamp: '2026-12-01T15:32:00Z' };

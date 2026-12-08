@@ -107,6 +107,17 @@ const STORED_CLOSE = 6000;
 /** What the writer sends for all four minutes. */
 const NEW_CLOSE = 6010;
 
+/** Put one row in the table as already stored, bypassing the writer. */
+async function insertStored(row: CandleRow): Promise<void> {
+  await pg.query(
+    `INSERT INTO index_candles_1m
+       (symbol, date, timestamp, open, high, low, close, volume,
+        market_time, source)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+    COLUMNS.map((c) => row[c]),
+  );
+}
+
 /** Stored: 15:30 schwab, 15:31 etf_live, 15:32 history (NULL); 15:33 missing. */
 async function seedStoredRows(): Promise<void> {
   for (const [hhmm, source] of [
@@ -114,14 +125,7 @@ async function seedStoredRows(): Promise<void> {
     ['15:31', 'etf_live'],
     ['15:32', null],
   ] as const) {
-    const row = bar(hhmm, STORED_CLOSE, source);
-    await pg.query(
-      `INSERT INTO index_candles_1m
-         (symbol, date, timestamp, open, high, low, close, volume,
-          market_time, source)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      COLUMNS.map((c) => row[c]),
-    );
+    await insertStored(bar(hhmm, STORED_CLOSE, source));
   }
 }
 
@@ -232,13 +236,7 @@ describe("bulkUpsert's conflictWhere fence on index_candles_1m", () => {
     // admits it, the guard does not rewrite it. `source` is an update column,
     // so the sent row must carry the stored source to be identical.
     const row = bar('15:31', NEW_CLOSE, 'etf_live');
-    await pg.query(
-      `INSERT INTO index_candles_1m
-         (symbol, date, timestamp, open, high, low, close, volume,
-          market_time, source)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      COLUMNS.map((c) => row[c]),
-    );
+    await insertStored(row);
 
     const result = await upsert([row], {
       conflictWhere: "index_candles_1m.source = 'etf_live'",
