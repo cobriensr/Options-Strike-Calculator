@@ -81,8 +81,25 @@ vi.mock('../_lib/api-helpers.js', () => ({
   cronGuard: mockCronGuard,
 }));
 
+// The real helpers run (each spy calls through) except in the two tests that
+// make one of them return null, which no real date does: the handler reads
+// that as a broken contract and must not crash on it.
+vi.mock('../_lib/flow-regime-slot-daily.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../_lib/flow-regime-slot-daily.js')>();
+  return {
+    ...actual,
+    previousWeekdayEt: vi.fn(actual.previousWeekdayEt),
+    slotWindow: vi.fn(actual.slotWindow),
+  };
+});
+
 import handler from '../cron/capture-flow-regime-daily.js';
 import { MIN_DAY_SLOT_TRADES } from '../_lib/flow-regime-baseline-live.js';
+import {
+  previousWeekdayEt,
+  slotWindow,
+} from '../_lib/flow-regime-slot-daily.js';
 import { Sentry } from '../_lib/sentry.js';
 import { mockRequest, mockResponse } from './helpers';
 
@@ -386,6 +403,95 @@ describe('capture-flow-regime-daily cron', () => {
         ],
       },
     });
+  });
+
+  it('does not report a thin slot on the lookback date: yesterday’s run already did', async () => {
+    persistedByDate = {
+      '2026-06-09': ALL_SLOTS,
+      '2026-06-08': ALL_SLOTS.slice(0, 12),
+    };
+    aggByStart = { [slotStartIso('2026-06-08', 12)]: aggRow(QUORUM - 1) };
+
+    const res = await run(TUESDAY_RUN);
+
+    expect(aggCalls()).toHaveLength(1);
+    expect(inserts()).toEqual([]);
+    expect(res._json).toMatchObject({
+      status: 'skipped',
+      rows: 0,
+      thinGaps: [],
+    });
+    const perDate = (
+      res._json as { perDate: { date: string; thin: number[] }[] }
+    ).perDate;
+    expect(perDate.map((d) => [d.date, d.thin])).toEqual([
+      ['2026-06-09', []],
+      ['2026-06-08', [12]],
+    ]);
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+
+  it('looks back no further than today when no previous weekday is known', async () => {
+    vi.mocked(previousWeekdayEt).mockReturnValueOnce(null);
+    persistedByDate = { '2026-06-09': ALL_SLOTS };
+
+    const res = await run(TUESDAY_RUN);
+
+    expect(previousWeekdayEt).toHaveBeenCalledWith('2026-06-09');
+    expect(res._json).toMatchObject({
+      status: 'success',
+      rows: 0,
+      dates: ['2026-06-09'],
+    });
+    expect(selectDates()).toEqual(['2026-06-09']);
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it('books a slot whose window cannot be built as failed, never aggregating it, and reports error', async () => {
+    vi.mocked(slotWindow).mockReturnValueOnce(null);
+    persistedByDate = {
+      '2026-06-09': ALL_SLOTS.slice(0, 12),
+      '2026-06-08': ALL_SLOTS,
+    };
+
+    const res = await run(TUESDAY_RUN);
+
+    expect(slotWindow).toHaveBeenCalledWith('2026-06-09', 12);
+    expect(mockQuery).not.toHaveBeenCalled();
+    expect(inserts()).toEqual([]);
+    expect(res._json).toMatchObject({
+      status: 'error',
+      rows: 0,
+      failures: [
+        { date: '2026-06-09', slot: 12, error: 'invalid slot window' },
+      ],
+    });
+    const perDate = (res._json as { perDate: { failed: number[] }[] }).perDate;
+    expect(perDate[0]?.failed).toEqual([12]);
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(
+      (vi.mocked(Sentry.captureException).mock.calls[0]![0] as Error).message,
+    ).toBe('capture-flow-regime-daily: 1 slot(s) not filled');
+  });
+
+  it('R4: a slot aggregation that rejects with a string, not an Error, is still a failed slot', async () => {
+    persistedByDate = {
+      '2026-06-09': ALL_SLOTS.slice(0, 12),
+      '2026-06-08': ALL_SLOTS,
+    };
+    mockQuery.mockRejectedValueOnce('boom');
+
+    const res = await run(TUESDAY_RUN);
+
+    expect(inserts()).toEqual([]);
+    expect(res._json).toMatchObject({
+      status: 'error',
+      rows: 0,
+      failures: [{ date: '2026-06-09', slot: 12, error: 'boom' }],
+    });
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(vi.mocked(Sentry.captureException).mock.calls[0]![0]).toBe('boom');
   });
 
   it('R4: a rejected upsert is not counted as written and the run reports error', async () => {

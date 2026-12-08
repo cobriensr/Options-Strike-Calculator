@@ -197,6 +197,24 @@ describe('capture-opening-flow-signal cron', () => {
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
   });
 
+  it('rethrows any other evaluator failure: a 500 with the error captured, no row written, never success', async () => {
+    const failure = new Error('neon down');
+    mockEvaluateOpeningFlow.mockRejectedValueOnce(failure);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toMatchObject({
+      job: 'capture-opening-flow-signal',
+      error: 'Internal error',
+    });
+    expect(res._json).not.toMatchObject({ status: 'success' });
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(failure);
+  });
+
   it('still writes 2 rows on a pre-open day (before_open windowStatus, null per-ticker payloads)', async () => {
     mockEvaluateOpeningFlow.mockResolvedValueOnce(
       makeEvaluation({

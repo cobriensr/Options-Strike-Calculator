@@ -60,7 +60,20 @@ vi.mock('../_lib/api-helpers.js', () => ({
   cronGuard: mockCronGuard,
 }));
 
+// The real helper runs (the spy calls through) except in the one test that
+// makes it return null, which no real date does: the cron must skip, not crash.
+vi.mock('../../src/utils/timezone.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/utils/timezone.js')>();
+  return {
+    ...actual,
+    etWallClockToUtcIso: vi.fn(actual.etWallClockToUtcIso),
+  };
+});
+
 import handler from '../cron/capture-flow-regime.js';
+import { etWallClockToUtcIso } from '../../src/utils/timezone.js';
+import logger from '../_lib/logger.js';
 import {
   FLOW_REGIME_BASELINE,
   computeFlowMetrics,
@@ -149,6 +162,31 @@ describe('capture-flow-regime cron', () => {
     expect(mockSql).not.toHaveBeenCalled();
     expect(mockQuery).not.toHaveBeenCalled();
     expect(res._json).toMatchObject({ status: 'skipped' });
+  });
+
+  it('skips with "invalid slot start", reading nothing and writing nothing, when the slot start cannot be resolved', async () => {
+    // 14:00 UTC = 10:00 ET → slot 1, which starts at ET minute 600.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-05T14:00:00.000Z'));
+    vi.mocked(etWallClockToUtcIso).mockReturnValueOnce(null);
+    vi.mocked(logger.warn).mockClear();
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(etWallClockToUtcIso).toHaveBeenCalledWith('2026-06-05', 600);
+    expect(logger.warn).toHaveBeenCalledWith(
+      { date: '2026-06-05', slotStartEtMinute: 600 },
+      'capture-flow-regime: could not resolve slot start, skipping',
+    );
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(mockQuery).not.toHaveBeenCalled();
+    expect(res._json).toMatchObject({
+      status: 'skipped',
+      message: 'invalid slot start',
+      date: '2026-06-05',
+      slot: 1,
+    });
   });
 
   it('UPSERTs exactly one snapshot with a sensible regime on the happy path', async () => {
@@ -592,6 +630,29 @@ describe('capture-flow-regime previous-slot persistence', () => {
       finalize: { slot: 0, outcome: 'failed', error: 'canceling statement' },
     });
     expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(vi.mocked(Sentry.captureException).mock.calls[0]![1]).toMatchObject({
+      tags: { 'flow_regime.step': 'slot-finalize' },
+      extra: { date: DATE, slot: 0 },
+    });
+  });
+
+  it('R4: a previous-slot aggregation that rejects with a string is still reported failed + Sentry, not success', async () => {
+    liveAgg();
+    mockQuery.mockRejectedValueOnce('canceling statement');
+    snapshotCalls();
+    mockSql.mockResolvedValueOnce([]); // none persisted
+
+    const res = await runAt(SETTLED_TICK);
+
+    expect(insertCalls()).toEqual([]);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      finalize: { slot: 0, outcome: 'failed', error: 'canceling statement' },
+    });
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(vi.mocked(Sentry.captureException).mock.calls[0]![0]).toBe(
+      'canceling statement',
+    );
     expect(vi.mocked(Sentry.captureException).mock.calls[0]![1]).toMatchObject({
       tags: { 'flow_regime.step': 'slot-finalize' },
       extra: { date: DATE, slot: 0 },

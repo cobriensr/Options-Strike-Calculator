@@ -99,8 +99,14 @@ export function realizedOutcome(ohlc: DayOhlc | null): {
  * Linear-interpolation percentile (type-7, the numpy/Excel default) of a
  * numeric sample. `p` in [0,1]. Assumes a non-empty, finite input; callers
  * gate on length first.
+ *
+ * Exported only so capture-regime-0dte.test.ts can table-test it: its one
+ * caller returns before this runs on fewer than DRIFT_MIN_ROWS samples, so no
+ * handler call hands it a single sample. Authorized by the coverage-gaps
+ * whole-app spec (2026-12-06), which allows exporting a pure private helper
+ * for its own table test.
  */
-function percentile(sortedAsc: number[], p: number): number {
+export function percentile(sortedAsc: number[], p: number): number {
   if (sortedAsc.length === 1) return sortedAsc[0] as number;
   const idx = p * (sortedAsc.length - 1);
   const lo = Math.floor(idx);

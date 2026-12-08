@@ -83,7 +83,11 @@ vi.mock('../_lib/postgres-day-summary.js', () => ({
   fetchDayOhlcFromPostgres: mockFetchDayOhlc,
 }));
 
-import handler from '../cron/capture-regime-0dte.js';
+import handler, {
+  ctMinToHhmm,
+  percentile,
+  realizedOutcome,
+} from '../cron/capture-regime-0dte.js';
 import { mockRequest, mockResponse } from './helpers';
 import { Sentry } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
@@ -319,6 +323,105 @@ describe('capture-regime-0dte cron', () => {
     );
   });
 
+  it('warns with an infinite relative drift when the trailing 12th pct is exactly 0', async () => {
+    mockGetGexStrikes.mockImplementation((d: string, a: GexAnchor) =>
+      Promise.resolve(deepNegByAnchor(d, a)),
+    );
+    mockGetPutIvSeries.mockResolvedValue(deepNegIv());
+    mockGetCandles30.mockResolvedValue(deepNegCandles());
+    mockFetchDayOhlc.mockResolvedValue(ohlcResult());
+
+    // NUMERIC arrives as text. 24 zero rows plus today's ~-3e10: the 12th
+    // percentile sits between two zeros, so the cutoff has no scale to be
+    // compared against.
+    mockSql.mockResolvedValueOnce(
+      Array.from({ length: 24 }, () => ({ gex_open: '0' })),
+    );
+    mockSql.mockResolvedValueOnce([]); // the UPSERT
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._json).toMatchObject({ status: 'success', rows: 1 });
+    expect(logger.warn).toHaveBeenCalledWith(
+      {
+        gateDeepNeg: REGIME_0DTE.GATE_DEEP_NEG,
+        empiricalP12: 0,
+        relDrift: Infinity,
+        sampleSize: 25,
+      },
+      'regime-0dte.gate_deep_neg_drift',
+    );
+    // The Sentry text names the drift arm and the trailing percentile; the
+    // structured `relDrift: Infinity` above is what pins the zero case.
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    const [message] = vi.mocked(Sentry.captureMessage).mock.calls[0]!;
+    expect(message).toContain('gate_deep_neg_drift');
+    expect(message).toContain('trailing 12th-pct 0.000');
+  });
+
+  it('writes null realized-outcome columns, logs and reports null when the day has no SPX candles', async () => {
+    mockGetGexStrikes.mockImplementation((d: string, a: GexAnchor) =>
+      Promise.resolve(deepNegByAnchor(d, a)),
+    );
+    mockGetPutIvSeries.mockResolvedValue(deepNegIv());
+    mockGetCandles30.mockResolvedValue(deepNegCandles());
+    mockFetchDayOhlc.mockResolvedValue(null);
+    mockSql.mockResolvedValueOnce([]); // drift-guard trailing gex_open
+    mockSql.mockResolvedValueOnce([]); // the UPSERT
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(mockSql).toHaveBeenCalledTimes(2);
+    // [..., midday_deep_neg, oc_ret_pct, range_pct, dir_eff, big_down, big_up]
+    const params = (mockSql.mock.calls[1] ?? []).slice(1);
+    expect(params.slice(11)).toEqual([null, null, null, null, null]);
+    // The gate and the triggers are still written.
+    expect(params[1]).toBe('lean_down');
+    expect(params[5]).toBe(true);
+    expect(params[10]).toBe(true);
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ ocRetPct: null, bigDown: null }),
+      'capture-regime-0dte completed',
+    );
+    expect(res._json).toMatchObject({
+      status: 'success',
+      rows: 1,
+      bigDown: null,
+      ocRetPct: null,
+    });
+  });
+
+  it('writes an unknown gate and runs no drift check when the open profile has no spot', async () => {
+    mockGetGexStrikes.mockImplementation((d: string, a: GexAnchor) =>
+      Promise.resolve(
+        a === 'open'
+          ? { ...deepNegOpenProfile(), spot: null }
+          : deepNegByAnchor(d, a),
+      ),
+    );
+    mockGetPutIvSeries.mockResolvedValue(deepNegIv());
+    mockGetCandles30.mockResolvedValue(deepNegCandles());
+    mockFetchDayOhlc.mockResolvedValue(ohlcResult());
+    mockSql.mockResolvedValueOnce([]); // the UPSERT (no drift SELECT first)
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    const upsertArgs = mockSql.mock.calls[0] ?? [];
+    expect((upsertArgs[0] as string[]).join('')).toContain(
+      'INSERT INTO flow_regime_0dte_daily',
+    );
+    const params = upsertArgs.slice(1);
+    expect(params[1]).toBe('unknown'); // gate
+    expect(params[2]).toBeNull(); // gex_open
+    expect(res._json).toMatchObject({ status: 'success', rows: 1 });
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+  });
+
   it('does NOT warn when the trailing 12th pct is in line with GATE_DEEP_NEG', async () => {
     mockGetGexStrikes.mockImplementation((d: string, a: GexAnchor) =>
       Promise.resolve(deepNegByAnchor(d, a)),
@@ -339,5 +442,100 @@ describe('capture-regime-0dte cron', () => {
 
     expect(res._json).toMatchObject({ status: 'success' });
     expect(Sentry.captureMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('ctMinToHhmm', () => {
+  it.each<[number | null, string | null]>([
+    [null, null],
+    [0, '00:00'],
+    [5, '00:05'],
+    [65, '01:05'],
+    [510, '08:30'],
+    [660, '11:00'],
+    [905, '15:05'],
+  ])('%s gives %s', (ctMin, expected) => {
+    expect(ctMinToHhmm(ctMin)).toBe(expected);
+  });
+});
+
+describe('realizedOutcome', () => {
+  it('is null when there is no day OHLC', () => {
+    expect(realizedOutcome(null)).toBeNull();
+  });
+
+  it.each([
+    ['zero', 0],
+    ['negative', -5],
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+  ])(
+    'is null when the open is %s (it cannot normalise the day)',
+    (_n, open) => {
+      expect(realizedOutcome(ohlcResult({ open }))).toBeNull();
+    },
+  );
+
+  it('reads a flat day as zero efficiency, not a divide-by-zero', () => {
+    expect(
+      realizedOutcome(
+        ohlcResult({ open: 7500, high: 7500, low: 7500, close: 7500 }),
+      ),
+    ).toEqual({
+      ocRetPct: 0,
+      rangePct: 0,
+      dirEff: 0,
+      bigDown: false,
+      bigUp: false,
+    });
+  });
+
+  // Both edges are inclusive: the open is 100, so close 101 is exactly +1%.
+  it.each<[label: string, close: number, bigUp: boolean, bigDown: boolean]>([
+    ['a +1% close is big up', 101, true, false],
+    ['a -1% close is big down', 99, false, true],
+    ['a +0.99% close is neither', 100.99, false, false],
+    ['a -0.99% close is neither', 99.01, false, false],
+  ])('%s', (_label, close, bigUp, bigDown) => {
+    const out = realizedOutcome(
+      ohlcResult({ open: 100, close, high: 102, low: 98 }),
+    );
+    expect(out?.bigUp).toBe(bigUp);
+    expect(out?.bigDown).toBe(bigDown);
+  });
+
+  it('derives return, range and efficiency from the open, as percentages', () => {
+    // open 7530 → close 7445, range 7440-7535 (the fixture's defaults).
+    const out = realizedOutcome(ohlcResult());
+    expect(out?.ocRetPct).toBeCloseTo(-1.1288, 3);
+    expect(out?.rangePct).toBeCloseTo(1.2616, 3);
+    expect(out?.dirEff).toBeCloseTo(85 / 95, 10);
+  });
+});
+
+describe('percentile', () => {
+  it.each<[label: string, sample: number[], p: number, expected: number]>([
+    ['a single sample is itself, at any p', [7], 0.12, 7],
+    ['p 0 is the minimum', [1, 2, 3, 4], 0, 1],
+    ['p 1 is the maximum', [1, 2, 3, 4], 1, 4],
+    ['the median of an odd count is the middle value', [1, 2, 3], 0.5, 2],
+    // idx = p * (n - 1) is whole: 0.12 * 25 = 3, so no interpolation.
+    [
+      'a whole index returns that sample',
+      Array.from({ length: 26 }, (_, i) => i * 10),
+      0.12,
+      30,
+    ],
+    // idx = 0.5 * 3 = 1.5: halfway between 20 and 30.
+    ['a half index interpolates linearly', [10, 20, 30, 40], 0.5, 25],
+    // idx = 0.12 * 20 = 2.4: 40% of the way from 20 to 30.
+    [
+      'a fractional index interpolates by its fraction',
+      Array.from({ length: 21 }, (_, i) => i * 10),
+      0.12,
+      24,
+    ],
+  ])('%s', (_label, sample, p, expected) => {
+    expect(percentile(sample, p)).toBeCloseTo(expected, 10);
   });
 });
