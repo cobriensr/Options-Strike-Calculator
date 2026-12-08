@@ -163,19 +163,38 @@ def _bind_periscope_reconnect(
     """Give each Periscope handler the ``force_reconnect`` of the connector holding its channel.
 
     The handler heals a feed that is connected but silent by dropping its own
-    socket (a rejoin makes UW restart the current snapshot). Periscope sits alone
-    on its shard, so nothing else reconnects with it, and ``stuck_sockets`` cannot
-    do this: it acts only on trade shards that have a twin. ``shards`` and
-    ``connectors`` are parallel, as ``_run`` builds them, and a channel on more
-    than one shard binds to the first. No other handler gains a ``reconnect``.
+    socket (a rejoin makes UW restart the current snapshot). It binds only when
+    every channel on that shard starts with ``periscope:``, so nothing else
+    reconnects with it, and ``stuck_sockets`` cannot do this: it acts only on trade
+    shards that have a twin. A shard that also holds another channel is not bound,
+    because a forced reconnect would drop that feed too: the four global channels
+    fold onto the first family shard with room (``Settings.channel_shards``), and one
+    more Lottery ticker or global would put them on Periscope's. Such a shard sends
+    one ``periscope_shared_shard`` event at boot (``capture_message`` also logs it),
+    and the handler's own "no reconnect bound" line then shows when it goes silent.
+    ``shards`` and ``connectors`` are parallel, as ``_run`` builds them, and a
+    channel on more than one shard binds to the first. No other handler gains a
+    ``reconnect``.
     """
+    reported: set[int] = set()
     for channel, handler in handlers.items():
         if not isinstance(handler, PeriscopeHandler):
             continue
-        for shard, connector in zip(shards, connectors, strict=True):
-            if channel in shard:
+        for index, (shard, connector) in enumerate(zip(shards, connectors, strict=True)):
+            if channel not in shard:
+                continue
+            others = [c for c in shard if not c.startswith("periscope:")]
+            if not others:
                 handler.reconnect = connector.force_reconnect
-                break
+            elif index not in reported:
+                reported.add(index)
+                capture_message(
+                    "uw-stream periscope shares a shard: the silent-feed self-heal is off",
+                    level="error",
+                    tags={"component": "main", "alert": "periscope_shared_shard"},
+                    context={"shard_index": index, "other_channels": others},
+                )
+            break
 
 
 async def _run() -> None:

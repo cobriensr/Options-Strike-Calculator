@@ -1249,6 +1249,121 @@ async def test_run_binds_periscope_reconnect_to_its_shards_connector(
     assert not hasattr(other, "reconnect")
 
 
+class _ShardConnector:
+    """Stands in for a Connector: ``_bind_periscope_reconnect`` reads only ``force_reconnect``."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def force_reconnect(self, reason: str) -> bool:
+        return True
+
+
+def _bind(shards: list[list[str]], monkeypatch) -> tuple[PeriscopeHandler, list, list]:
+    """Run ``_bind_periscope_reconnect`` over ``shards``: (handler, connectors, Sentry events).
+
+    Every channel starting with ``periscope:`` maps to the one Periscope handler,
+    every other to a quiet one, as ``_build_handlers`` maps them.
+    """
+    periscope = PeriscopeHandler()
+    other = _QuietHandler(name="other")
+    handlers: dict[str, Handler] = {
+        ch: periscope if ch.startswith("periscope:") else other for shard in shards for ch in shard
+    }
+    connectors = [_ShardConnector(f"conn{i}") for i in range(len(shards))]
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(main, "capture_message", lambda msg, **kw: events.append((msg, kw)))
+    main._bind_periscope_reconnect(handlers, shards, connectors)
+    return periscope, connectors, events
+
+
+@pytest.mark.parametrize(
+    ("shards", "bound_to"),
+    [
+        pytest.param([["periscope:SPX"]], 0, id="the only shard"),
+        pytest.param([["option_trades:SPY"], ["periscope:SPX"]], 1, id="after a trade shard"),
+        pytest.param([["periscope:SPX", "periscope:VIX"]], 0, id="every channel is Periscope"),
+    ],
+)
+def test_the_periscope_self_heal_binds_to_a_shard_holding_only_periscope_channels(
+    shards, bound_to, monkeypatch
+):
+    periscope, connectors, events = _bind(shards, monkeypatch)
+
+    assert periscope.reconnect == connectors[bound_to].force_reconnect
+    assert events == []
+
+
+@pytest.mark.parametrize(
+    ("shards", "shard_index", "others"),
+    [
+        pytest.param([["flow-alerts", "periscope:SPX"]], 0, ["flow-alerts"], id="a global"),
+        pytest.param(
+            [["option_trades:SPY"], ["futures_blocks:ESZ6", "periscope:SPX"]],
+            1,
+            ["futures_blocks:ESZ6"],
+            id="second shard",
+        ),
+        pytest.param(
+            [["flow-alerts", "periscope:SPX", "periscope:VIX"]],
+            0,
+            ["flow-alerts"],
+            id="two Periscope channels: one event",
+        ),
+    ],
+)
+def test_a_periscope_channel_sharing_its_shard_is_not_bound_and_is_reported(
+    shards, shard_index, others, monkeypatch
+):
+    """A forced reconnect would drop the trade or flow feed that shares the socket."""
+    periscope, _connectors, events = _bind(shards, monkeypatch)
+
+    assert periscope.reconnect is None
+    ((message, kwargs),) = events
+    assert "shard" in message
+    assert kwargs["level"] == "error"
+    assert kwargs["tags"] == {"component": "main", "alert": "periscope_shared_shard"}
+    assert kwargs["context"] == {"shard_index": shard_index, "other_channels": others}
+
+
+@pytest.mark.asyncio
+async def test_run_reports_a_periscope_channel_on_a_shared_shard_at_boot(
+    _reset_notify_state, monkeypatch
+):
+    _stub_pipeline(monkeypatch)
+    # The real layout: with no other family, flow-alerts folds onto Periscope's shard.
+    monkeypatch.setattr(main.settings, "ws_channels", "flow-alerts,periscope:SPX")
+    monkeypatch.setattr(main.settings, "ws_redundant_option_trades", False)
+    periscope = PeriscopeHandler()
+    other = _QuietHandler(name="other")
+    events: list[tuple[str, dict]] = []
+
+    class _RunConnector(_ShardConnector):
+        def __init__(self, *_a, **kwargs) -> None:
+            super().__init__(kwargs["name"])
+
+        def abort(self) -> None: ...
+
+        async def run(self) -> None:
+            await asyncio.sleep(3600)
+
+    monkeypatch.setattr(main, "Connector", _RunConnector)
+    monkeypatch.setattr(main, "capture_message", lambda msg, **kw: events.append((msg, kw)))
+    monkeypatch.setattr(
+        main,
+        "_build_handlers",
+        lambda _channels: {"flow-alerts": other, "periscope:SPX": periscope},
+    )
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert periscope.reconnect is None
+    ((_message, kwargs),) = events
+    assert kwargs["tags"]["alert"] == "periscope_shared_shard"
+    assert kwargs["context"] == {"shard_index": 0, "other_channels": ["flow-alerts"]}
+
+
 @pytest.mark.asyncio
 async def test_run_exits_nonzero_when_the_stuck_socket_watchdog_dies(
     _reset_notify_state, monkeypatch

@@ -763,6 +763,77 @@ async def test_complete_snapshot_raises_no_alert(handler, sentry):
     sentry.message.assert_not_called()
 
 
+async def test_gated_snapshot_with_no_rows_raises_one_incomplete_alert(handler, upsert, sentry):
+    """total_rows 0 and no rows is complete by definition, yet it stores nothing."""
+    await _feed(handler, _delivery(TS, [], 1, total=0))
+
+    upsert.assert_awaited_once()  # the header is still written
+    header = _header(upsert.await_args_list[0])
+    assert (header["complete"], header["stored_rows"]) == (True, 0)
+    (alert,) = _alerts(sentry, "periscope_incomplete")
+    assert alert.kwargs["level"] == "error"
+    assert alert.kwargs["context"] == {
+        "ticker": "SPX",
+        "snapshot_ts": _SNAP.astimezone(UTC).isoformat(),
+        "reason": "closed",
+        "complete": True,
+        "total_rows": 0,
+        "received_rows": 0,
+        "invalid_rows": 0,
+        "repeated_rows": 0,
+        "frames": 1,
+        "frame_problems": 0,
+        "stored_rows": 0,
+        "nonzero_rows": 0,
+    }
+
+
+async def test_gated_snapshot_whose_front_two_expiries_are_all_zero_raises_one_alert(
+    handler, upsert, sentry
+):
+    rows = [
+        _row("2026-12-08", "5000", 0, 0, 0),
+        _row("2026-12-09", "5000", 0, 0, 0),
+        _row("2026-12-10", "5000", 2, 2, 2),  # non-zero, but past the front two
+    ]
+
+    await _feed(handler, _delivery(TS, rows, 1))
+
+    header = _header(upsert.await_args_list[0])
+    assert (header["complete"], header["nonzero_rows"], header["stored_rows"]) == (True, 1, 0)
+    (alert,) = _alerts(sentry, "periscope_incomplete")
+    assert alert.kwargs["context"]["complete"] is True
+    assert (alert.kwargs["context"]["stored_rows"], alert.kwargs["context"]["nonzero_rows"]) == (
+        0,
+        1,
+    )
+
+
+async def test_a_drained_empty_snapshot_raises_no_alert(handler, upsert, sentry):
+    await _feed(handler, [_payload(TS, [], 0, True)])  # in flight, empty, never closed
+    handler._stopped.set()
+
+    await handler.drain()
+
+    assert _header(upsert.await_args_list[0])["finalize_reason"] == "drain"
+    assert _alerts(sentry, "periscope_incomplete") == []
+
+
+async def test_an_empty_snapshot_outside_the_window_raises_no_alert(handler, upsert, sentry):
+    await _feed(handler, _delivery(_ms(_ct(2026, 12, 8, 7, 0)), [], 1, total=0))
+
+    upsert.assert_not_awaited()
+    assert _alerts(sentry, "periscope_incomplete") == []
+
+
+async def test_empty_and_incomplete_alerts_share_one_rate_limit(handler, clock, sentry):
+    await _feed(handler, _delivery(TS, [], 1, total=0))
+    clock.advance(60)
+    await _feed(handler, _lossy(TS1))  # incomplete, inside the 900 s window of the empty one
+
+    assert len(_alerts(sentry, "periscope_incomplete")) == 1
+
+
 def _stale_cases():
     # (label, day, built at, ticked at, fires)
     return [
@@ -1151,6 +1222,19 @@ async def test_inflight_rows_gauge_registered(handler):
     await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17)[:5])
 
     assert memory_stats.read_gauges() == {"periscope.inflight_rows": 12}
+
+    # A newer key supersedes it, and that one closes incomplete (its 5th frame, two
+    # rows, never arrived): nothing is in flight, yet its 34 rows are still held as
+    # the newest key's kept snapshot, and the gauge counts them.
+    await _feed(handler, _lossy(TS1))
+    assert handler._tickers["SPX"].inflight == {}
+    assert handler._tickers["SPX"].recent[TS1].kept is not None
+    assert memory_stats.read_gauges() == {"periscope.inflight_rows": 34}
+
+    # A replay re-opens it: its rows move from kept to in flight, never counted twice.
+    await _feed(handler, _delivery(TS1, _TUESDAY_BOARD, 17)[:1])
+    assert handler._tickers["SPX"].recent.get(TS1) is None
+    assert memory_stats.read_gauges() == {"periscope.inflight_rows": 34}
 
 
 def test_registry_resolves_periscope_spx():

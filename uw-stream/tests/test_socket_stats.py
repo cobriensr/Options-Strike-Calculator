@@ -45,8 +45,9 @@ TRADE_BYTES = TRADE.encode()
 ACK = '["option_trades:SPXW",{"response":{},"status":"ok"}]'
 OTHER = '["flow-alerts",{"id":"b"}]'
 
-# The production WS_CHANNELS (README "Channels"), so the layout test sees the
-# real shards, mirrors included.
+# The production WS_CHANNELS (README "Channels") before ``futures_blocks`` and
+# ``periscope:SPX`` joined it, so the layout test sees the shards, mirrors
+# included, without them. The Periscope layout test below adds both.
 PRODUCTION = (
     "flow-alerts,off_lit_trades,option_trades_lottery,gex_strike_expiry:SPY,"
     "gex_strike_expiry:QQQ,gex_strike_expiry:SPX,gex_strike_expiry:NDX,"
@@ -105,6 +106,25 @@ class TestTwinMap:
             "conn6": "conn0",
             "conn1": "conn7",
             "conn7": "conn1",
+        }
+
+    def test_the_periscope_shard_sits_before_the_mirrors_and_has_no_twin(self):
+        """Production's list plus ``futures_blocks`` and ``periscope:SPX``: the mirrors
+        move from conn6 and conn7 to conn7 and conn8, and conn6 is Periscope alone."""
+        shards = Settings(
+            database_url="postgresql://test",
+            uw_api_key="test",
+            ws_channels=f"{PRODUCTION},futures_blocks,periscope:SPX",
+            ws_redundant_option_trades=True,
+        ).channel_shards
+
+        assert shards[6] == ["periscope:SPX"]
+        assert len(shards) == 9
+        assert twin_map(shards) == {
+            "conn0": "conn7",
+            "conn7": "conn0",
+            "conn1": "conn8",
+            "conn8": "conn1",
         }
 
     def test_mirrors_off_leaves_every_shard_without_a_twin(self):

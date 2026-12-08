@@ -228,7 +228,16 @@ class PeriscopeHandler(Handler):
         memory_stats.register_gauge(f"{self.name}.inflight_rows", self._inflight_rows)
 
     def _inflight_rows(self) -> int:
-        return sum(len(s.rows) for t in self._tickers.values() for s in t.inflight.values())
+        """Rows held for assembly: in flight, plus the newest incomplete snapshot kept for rule 3.
+
+        A key is in flight or kept, never both (``_reopen`` moves it out of ``recent``),
+        so nothing counts twice.
+        """
+        held = 0
+        for t in self._tickers.values():
+            held += sum(len(s.rows) for s in t.inflight.values())
+            held += sum(len(f.kept.rows) for f in t.recent.values() if f.kept is not None)
+        return held
 
     # ------------------------------------------------------------------
     # Before the queue, and per frame
@@ -302,7 +311,10 @@ class PeriscopeHandler(Handler):
         )
 
     def _reject_error_frame(self, payload: dict) -> None:
-        """Log every error frame; send one Sentry event per process (``futures_blocks`` pattern)."""
+        """Log error frames (rate-limited); send one Sentry event per process.
+
+        The once-per-process event is the ``futures_blocks`` pattern.
+        """
         error = repr(payload.get("error"))[:200]
         rate_limited_log.warning(
             scope="periscope",
@@ -442,8 +454,11 @@ class PeriscopeHandler(Handler):
             expiry_rows, stored = _front_expiry_rows(snap, expiries)
             header = _header_tuple(snap, complete, reason, nonzero, stored, len(expiries))
             written, outcome = await self._write(snap, header, expiry_rows)
-            if not complete and reason != "drain":
-                self._alert_incomplete(snap, reason, complete)
+            # A snapshot with nothing stored is as useless as an incomplete one, and
+            # "complete" can hold for it (total_rows 0, or the front two expiries all
+            # zero), so it alerts too without ``complete`` changing meaning.
+            if reason != "drain" and (not complete or stored == 0):
+                self._alert_incomplete(snap, reason, complete, stored, nonzero)
         log.info(
             "periscope snapshot finalized",
             extra={
@@ -572,11 +587,14 @@ class PeriscopeHandler(Handler):
             },
         )
 
-    def _alert_incomplete(self, snap: _Snapshot, reason: str, complete: bool) -> None:
-        """Error event for a gated snapshot that finalized incomplete (not at drain).
+    def _alert_incomplete(
+        self, snap: _Snapshot, reason: str, complete: bool, stored: int, nonzero: int
+    ) -> None:
+        """Error event for a gated snapshot that finalized incomplete or stored no rows.
 
-        At most one per ``INCOMPLETE_ALERT_WINDOW_S``. ``drain`` is excluded by the
-        caller: every after-hours deploy before 15:16 CT would otherwise fire it.
+        At most one per ``INCOMPLETE_ALERT_WINDOW_S``, shared by both causes.
+        ``drain`` is excluded by the caller: every after-hours deploy before 15:16 CT
+        would otherwise fire it.
         """
         now = _now()
         last = self._last_incomplete_alert_at
@@ -598,6 +616,8 @@ class PeriscopeHandler(Handler):
                 "repeated_rows": snap.repeated_rows,
                 "frames": snap.frames,
                 "frame_problems": snap.frame_problems,
+                "stored_rows": stored,
+                "nonzero_rows": nonzero,
             },
         )
 
