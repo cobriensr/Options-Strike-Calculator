@@ -211,9 +211,11 @@ class Handler(ABC):
                 try:
                     payload = await asyncio.wait_for(self.queue.get(), timeout=timeout)
                 except TimeoutError:
-                    # Time-based flush: drain whatever we have even if small.
+                    # Time-based flush: drain whatever we have even if small. The
+                    # tick follows it, and runs on an idle interval too.
                     if self._batch:
                         await self._flush_batch()
+                    await self._safe_tick()
                     deadline = loop.time() + self._batch_interval
                     continue
 
@@ -226,13 +228,15 @@ class Handler(ABC):
                     state.handler(self.name).queue_depth = self.queue.qsize()
                     break
 
-                # Neither call raises: _add_row reports a bad payload and
-                # _safe_flush reports a failed write, so the loop survives both.
+                # None of these raises: _add_row reports a bad payload, _safe_flush
+                # a failed write and _safe_tick a failed tick, so the loop survives
+                # all three.
                 try:
                     self._add_row(payload)
                     if len(self._batch) >= self._batch_size:
                         self._take_backlog()
                         await self._flush_batch()
+                        await self._safe_tick()
                         deadline = loop.time() + self._batch_interval
                 finally:
                     self.queue.task_done()
@@ -532,6 +536,29 @@ class Handler(ABC):
                 extra={"channel": self.name, "batch_size": len(rows), "err": str(exc)},
             )
 
+    async def _safe_tick(self) -> None:
+        """Run ``_on_tick`` wrapped so a failing tick never kills the consumer.
+
+        An exception is logged and sent to Sentry (stage ``on_tick``), and ``run``
+        goes on. A cancel is not a failed tick: ``CancelledError`` is not an
+        ``Exception`` and passes through, and anything else raised while the
+        consumer is being cancelled is the cancel unwinding (asyncpg raises
+        InterfaceError mid-query), so it is re-raised as ``_safe_flush`` does. The
+        consumer then ends on that exception, not on ``CancelledError``, which
+        skips ``run``'s own cleanup, so end the flush tasks here.
+        """
+        try:
+            await self._on_tick()
+        except Exception as exc:
+            if (task := asyncio.current_task()) is not None and task.cancelling():
+                self._cancel_flush_tasks()
+                raise
+            capture_exception(
+                exc,
+                tags={"component": "handler", "channel": self.name, "stage": "on_tick"},
+            )
+            log.error("on_tick failed", extra={"channel": self.name, "err": str(exc)})
+
     def _record_flush(self, n_rows: int, seconds: float) -> None:
         """Add one finished flush to the cumulative and interval flush stats."""
         metrics = state.handler(self.name)
@@ -546,6 +573,19 @@ class Handler(ABC):
     # ------------------------------------------------------------------
     # Subclass hooks.
     # ------------------------------------------------------------------
+    # Not abstract, on purpose: most handlers have no tick work, so they inherit this no-op.
+    async def _on_tick(self) -> None:  # noqa: B027
+        """Hook for work that must run with no payload arriving. Default: nothing.
+
+        Awaited on the consumer task, so it never runs beside ``_transform`` or a
+        flush the consumer awaits (at ``flush_concurrency`` above 1, flush tasks
+        may still be writing). It runs on every batch-interval timeout, after that
+        interval's time-based flush and also when the batch was empty, and after
+        every size-triggered flush. A stateful handler uses it to close what the
+        quiet channel left open. It must be quick: the consumer takes no payload
+        while it runs. ``_safe_tick`` reports an exception it raises and goes on.
+        """
+
     @abstractmethod
     def _transform(self, payload: dict) -> tuple | None:
         """Map a WS payload to a row tuple. Return None to skip."""

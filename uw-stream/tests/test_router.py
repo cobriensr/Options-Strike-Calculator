@@ -8,6 +8,7 @@ from typing import Any
 import orjson
 import pytest
 
+import router as router_module
 from router import Router
 from state import state
 
@@ -200,3 +201,193 @@ async def test_run_iterates_until_cancelled(router: Router, fake: FakeHandler):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+# ----------------------------------------------------------------------
+# Bare ``{"error": ...}`` frames (UW answering a join it refused)
+# ----------------------------------------------------------------------
+
+
+class _Clock:
+    """Stands in for ``router.time``: the router reads only ``monotonic``.
+
+    Starts at 1000 s, not 0: ``time.monotonic()`` counts from an arbitrary point.
+    """
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch) -> _Clock:
+    fake_clock = _Clock()
+    monkeypatch.setattr(router_module, "time", fake_clock)
+    return fake_clock
+
+
+@pytest.fixture
+def sentry(monkeypatch) -> list[dict]:
+    """Every ``capture_message`` the router sends: its message plus its keyword arguments."""
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        router_module, "capture_message", lambda msg, **kw: sent.append({"message": msg, **kw})
+    )
+    return sent
+
+
+@pytest.fixture
+def log_calls(monkeypatch) -> list[dict]:
+    """Every ``rate_limited_log.warning`` call the router makes, as its keyword arguments."""
+    seen: list[dict] = []
+    monkeypatch.setattr(router_module.rate_limited_log, "warning", lambda **kw: seen.append(kw))
+    return seen
+
+
+def _bare_error(text: object) -> bytes:
+    return orjson.dumps({"error": text})
+
+
+@pytest.mark.asyncio
+async def test_bare_error_frame_is_reported_not_malformed(
+    router: Router, fake: FakeHandler, sentry, log_calls, clock
+):
+    text = "Channel subscription limit of 50 reached"
+    await router.dispatch(_bare_error(text))
+
+    assert fake.received == []
+    assert state.channels == {}
+    assert [w["kind"] for w in log_calls] == ["uw_error_frame"]
+    assert log_calls[0]["scope"] == "router"
+    assert log_calls[0]["extra"] == {"error": text}
+    assert len(sentry) == 1
+    assert sentry[0]["level"] == "error"
+    assert sentry[0]["tags"] == {"component": "router"}
+    assert sentry[0]["params"] == (text,)  # request-derived text rides in params, not the message
+    assert text not in sentry[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_bare_error_frame_text_is_cut_to_200_characters(
+    router: Router, sentry, log_calls, clock
+):
+    await router.dispatch(_bare_error("x" * 500))
+
+    assert log_calls[0]["extra"] == {"error": "x" * 200}
+    assert sentry[0]["params"] == ("x" * 200,)
+
+
+@pytest.mark.asyncio
+async def test_bare_error_frame_with_a_non_string_error_is_reported_by_its_repr(
+    router: Router, sentry, log_calls, clock
+):
+    await router.dispatch(_bare_error({"code": 7}))
+
+    assert sentry[0]["params"] == ("{'code': 7}",)
+
+
+@pytest.mark.asyncio
+async def test_enveloped_error_frame_still_dispatched(sentry, log_calls, clock):
+    """``["futures_blocks", {"error": "x"}]`` is the handler's to alert on: the
+    router hands it over untouched and sends nothing itself."""
+    blocks = FakeHandler("futures_blocks")
+    r = Router({"futures_blocks": blocks})
+
+    await r.dispatch(_wire("futures_blocks", {"error": "x"}))
+
+    assert blocks.received == [{"error": "x"}]
+    assert sentry == []
+    assert log_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frame",
+    [
+        b'"just a string"',
+        b"42",
+        b"null",
+        b'{"channel": "flow-alerts", "msg": "x"}',
+        b'{"errors": ["x"]}',
+    ],
+)
+async def test_other_non_envelope_frames_are_still_malformed_envelopes(
+    router: Router, fake: FakeHandler, sentry, log_calls, clock, frame: bytes
+):
+    await router.dispatch(frame)
+
+    assert fake.received == []
+    assert [w["kind"] for w in log_calls] == ["malformed_envelope"]
+    assert sentry == []
+
+
+@pytest.mark.asyncio
+async def test_same_error_text_reported_once_per_hour(router: Router, sentry, log_calls, clock):
+    await router.dispatch(_bare_error("denied"))
+    clock.now += 3599.0
+    await router.dispatch(_bare_error("denied"))
+    assert len(sentry) == 1
+
+    clock.now += 1.0  # an hour since the report
+    await router.dispatch(_bare_error("denied"))
+    assert len(sentry) == 2
+    # Every frame is still logged (rate_limited_log throttles that on its own).
+    assert [w["kind"] for w in log_calls] == ["uw_error_frame"] * 3
+
+
+@pytest.mark.asyncio
+async def test_error_reports_capped_at_5_per_hour(router: Router, sentry, log_calls, clock):
+    """A repeat of a reported text does not use up the budget, and a text the cap
+    held back is reported once the window frees (it was never marked reported)."""
+    for text in ["dup", "dup", "dup", "e0", "e1", "e2", "e3"]:
+        await router.dispatch(_bare_error(text))
+    assert [s["params"][0] for s in sentry] == ["dup", "e0", "e1", "e2", "e3"]
+
+    clock.now += 1000.0
+    await router.dispatch(_bare_error("e4"))
+    await router.dispatch(_bare_error("e5"))
+    clock.now += 2599.0  # 3599 s after the first report: the window is still full
+    await router.dispatch(_bare_error("e4"))
+    assert len(sentry) == 5
+
+    clock.now += 1.0  # the five reports are an hour old: the window is free again
+    await router.dispatch(_bare_error("e4"))
+    await router.dispatch(_bare_error("e5"))
+    assert [s["params"][0] for s in sentry[5:]] == ["e4", "e5"]
+
+
+@pytest.mark.asyncio
+async def test_error_text_cache_is_capped_at_100(router: Router, sentry, clock):
+    """Five reports an hour fill the cache slowly: 21 hours of fresh texts."""
+    for i in range(105):
+        await router.dispatch(_bare_error(f"e-{i}"))
+        if i % 5 == 4:
+            clock.now += 3601.0
+
+    assert len(sentry) == 105
+    assert len(router._error_texts) == 100
+    assert "e-0" not in router._error_texts  # the oldest went first
+    assert "e-104" in router._error_texts
+
+
+@pytest.mark.asyncio
+async def test_a_text_reported_again_moves_to_the_newest_end_of_the_cache(
+    router: Router, sentry, clock
+):
+    """Otherwise the next new text would evict a text reported a moment ago, and
+    the same text could go out twice inside one hour."""
+    for i in range(100):
+        await router.dispatch(_bare_error(f"e-{i}"))
+        if i % 5 == 4:
+            clock.now += 3601.0
+
+    await router.dispatch(_bare_error("e-0"))  # an hour on: reported again, newest now
+    for i in range(100, 104):
+        await router.dispatch(_bare_error(f"e-{i}"))  # four more evict the four oldest
+
+    assert len(sentry) == 105
+    assert len(router._error_texts) == 100
+    assert "e-0" in router._error_texts
+    assert not {f"e-{i}" for i in range(1, 5)} & router._error_texts.keys()

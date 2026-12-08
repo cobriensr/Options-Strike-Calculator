@@ -971,3 +971,246 @@ async def test_safe_flush_attempted_increments_even_when_flush_raises():
     assert metrics.write_count == 0
 
     state.handlers.clear()
+
+
+# ----------------------------------------------------------------------
+# Handler._on_tick: the idle-tick hook
+# ----------------------------------------------------------------------
+
+
+async def _wait_until(predicate, timeout: float = 5.0) -> None:
+    """Yield to the loop until ``predicate()`` holds; fail the test at ``timeout``."""
+
+    async def _poll() -> None:
+        while not predicate():
+            await asyncio.sleep(0.005)
+
+    await asyncio.wait_for(_poll(), timeout=timeout)
+
+
+def _tick_that_turns_a_cancel_into_an_error(in_tick: asyncio.Event):
+    """An ``_on_tick`` that awaits, and raises an ordinary error when cancelled.
+
+    asyncpg unwinds a cancelled query that way (InterfaceError). It does so once;
+    later calls return at once, so a consumer that wrongly goes on after the cancel
+    ends at the test's own cancel instead of swallowing it again and again.
+    """
+    unwound = False
+
+    async def _tick() -> None:
+        nonlocal unwound
+        if unwound:
+            return
+        in_tick.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            unwound = True
+            raise RuntimeError("connection is closed") from None
+
+    return _tick
+
+
+class _TickHandlers:
+    """Factory for a concrete Handler that records its flushes and ticks in order.
+
+    ``events`` holds ``"flush"`` / ``"tick"`` in the order they ran. ``ticked`` is set
+    once ``ticks_wanted`` ticks have run, so a test waits on it instead of sleeping.
+    ``tick_error`` is raised by the next tick, once, when set.
+    """
+
+    @staticmethod
+    def build(name: str, *, ticks_wanted: int = 1, concurrency: int = 1):
+        from handlers.base import Handler
+
+        class _H(Handler):
+            flush_concurrency = concurrency
+
+            def __init__(self) -> None:
+                super().__init__(name=name)
+                self.events: list[str] = []
+                self.flush_calls: list[list[tuple]] = []
+                self.ticks = 0
+                self.ticked = asyncio.Event()
+                self.tick_error: Exception | None = None
+
+            def _transform(self, payload: dict) -> tuple | None:
+                return (payload.get("seq"),)
+
+            async def _flush(self, rows: list[tuple]) -> None:
+                self.events.append("flush")
+                self.flush_calls.append(list(rows))
+
+            async def _on_tick(self) -> None:
+                self.events.append("tick")
+                self.ticks += 1
+                if self.ticks >= ticks_wanted:
+                    self.ticked.set()
+                if self.tick_error is not None:
+                    error, self.tick_error = self.tick_error, None
+                    raise error
+
+        return _H()
+
+
+@pytest.mark.asyncio
+async def test_on_tick_fires_on_timeout_with_empty_queue(monkeypatch):
+    """A handler with nothing queued still gets a tick on every batch interval:
+    that is how a stateful handler finalizes work on a quiet channel."""
+    from state import state
+
+    state.handlers.clear()
+    h = _TickHandlers.build("tick-idle-test", ticks_wanted=2)
+    monkeypatch.setattr(h, "_batch_interval", 0.02)
+    task = asyncio.create_task(h.run())
+    try:
+        await asyncio.wait_for(h.ticked.wait(), timeout=5.0)
+        assert h.ticks >= 2
+        assert h.flush_calls == []  # nothing was queued, so nothing was flushed
+    finally:
+        await _cancel(task)
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_on_tick_fires_after_size_triggered_flush(monkeypatch):
+    """The batch interval is far off, so the only tick that can run is the one
+    that follows the size-triggered flush, and it runs after the flush."""
+    from state import state
+
+    state.handlers.clear()
+    h = _TickHandlers.build("tick-after-flush-test")
+    monkeypatch.setattr(h, "_batch_size", 2)
+    monkeypatch.setattr(h, "_batch_interval", 60.0)
+    task = asyncio.create_task(h.run())
+    try:
+        await h.enqueue({"seq": 1})
+        await h.enqueue({"seq": 2})
+        await asyncio.wait_for(h.ticked.wait(), timeout=5.0)
+        assert h.events == ["flush", "tick"]
+        assert h.flush_calls == [[(1,), (2,)]]
+    finally:
+        await _cancel(task)
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_on_tick_fires_after_time_based_flush(monkeypatch):
+    """A partial batch the timer flushes is followed by that interval's tick."""
+    from state import state
+
+    state.handlers.clear()
+    h = _TickHandlers.build("tick-after-timer-flush-test")
+    monkeypatch.setattr(h, "_batch_size", 100)
+    monkeypatch.setattr(h, "_batch_interval", 0.02)
+    task = asyncio.create_task(h.run())
+    try:
+        await h.enqueue({"seq": 1})
+        await asyncio.wait_for(h.ticked.wait(), timeout=5.0)
+        assert h.events[:2] == ["flush", "tick"]
+    finally:
+        await _cancel(task)
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_on_tick_exception_is_captured_and_run_continues(monkeypatch):
+    """A tick that raises is reported to Sentry with the handler's tags and does
+    not stop the consumer: the next payload is still flushed, and ticks go on."""
+    import handlers.base as base_mod
+    from state import state
+
+    state.handlers.clear()
+    captured: list[tuple[BaseException, dict]] = []
+    monkeypatch.setattr(base_mod, "capture_exception", lambda exc, **kw: captured.append((exc, kw)))
+    boom = RuntimeError("tick boom")
+    h = _TickHandlers.build("tick-raises-test", ticks_wanted=2)
+    h.tick_error = boom
+    monkeypatch.setattr(h, "_batch_size", 1)
+    monkeypatch.setattr(h, "_batch_interval", 60.0)
+    task = asyncio.create_task(h.run())
+    try:
+        await h.enqueue({"seq": 1})  # flush 1, then the tick that raises
+        await _wait_until(lambda: h.ticks == 1)
+        await h.enqueue({"seq": 2})  # flush 2 proves the loop survived the raise
+        await asyncio.wait_for(h.ticked.wait(), timeout=5.0)
+
+        assert h.flush_calls == [[(1,)], [(2,)]]
+        assert [exc for exc, _ in captured] == [boom]
+        assert captured[0][1]["tags"] == {
+            "component": "handler",
+            "channel": "tick-raises-test",
+            "stage": "on_tick",
+        }
+        assert not task.done()
+    finally:
+        await _cancel(task)
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_on_tick_exception_while_cancelling_propagates(monkeypatch):
+    """Cancel the consumer while a tick awaits, and let the tick turn the cancel
+    into an ordinary exception (asyncpg raises InterfaceError that way). That is
+    the cancel unwinding, not a failed tick: it must reach the caller and send
+    no Sentry event, as ``_safe_flush`` does."""
+    import handlers.base as base_mod
+    from state import state
+
+    state.handlers.clear()
+    captured: list[BaseException] = []
+    monkeypatch.setattr(base_mod, "capture_exception", lambda exc, **_kw: captured.append(exc))
+    in_tick = asyncio.Event()
+
+    h = _TickHandlers.build("tick-cancel-test")
+    monkeypatch.setattr(h, "_on_tick", _tick_that_turns_a_cancel_into_an_error(in_tick))
+    monkeypatch.setattr(h, "_batch_interval", 0.02)
+    task = asyncio.create_task(h.run())
+    try:
+        await asyncio.wait_for(in_tick.wait(), timeout=5.0)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=5.0)  # not wait_for: that would cancel again
+
+        assert done == {task}  # the consumer ended
+        assert task.cancelled() or isinstance(task.exception(), RuntimeError)
+        assert captured == []
+    finally:
+        await _cancel(task)
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_on_tick_cancelled_with_flush_tasks_cancels_them(monkeypatch):
+    """At ``flush_concurrency`` above 1 a cancel of the consumer ends its flush
+    tasks too. A tick that turns the cancel into an exception skips run()'s
+    ``except CancelledError``, so the tick guard has to end them itself."""
+    from state import state
+
+    state.handlers.clear()
+    in_tick = asyncio.Event()
+    h = _TickHandlers.build("tick-cancel-flush-tasks-test", concurrency=2)
+
+    async def _stalled_flush(rows: list[tuple]) -> None:
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(h, "_flush", _stalled_flush)
+    monkeypatch.setattr(h, "_on_tick", _tick_that_turns_a_cancel_into_an_error(in_tick))
+    monkeypatch.setattr(h, "_batch_size", 1)
+    monkeypatch.setattr(h, "_batch_interval", 60.0)
+    task = asyncio.create_task(h.run())
+    flush_task = None
+    try:
+        await h.enqueue({"seq": 1})  # starts a flush task that never returns, then the tick
+        await asyncio.wait_for(in_tick.wait(), timeout=5.0)
+        flush_task = next(iter(h._flush_tasks))
+        task.cancel()
+        await asyncio.wait({task}, timeout=5.0)  # not wait_for: that would cancel again
+        await asyncio.wait({flush_task}, timeout=5.0)
+
+        assert task.done()
+        assert flush_task.cancelled()
+    finally:
+        await _cancel(task)
+        if flush_task is not None:
+            await _cancel(flush_task)
+        state.handlers.clear()
