@@ -197,7 +197,10 @@ import {
   getOiChangeData,
 } from '../_lib/db-oi-change.js';
 import { fetchMaxPain } from '../_lib/max-pain.js';
-import { fetchSPXCandles } from '../_lib/spx-candles.js';
+import {
+  fetchSPXCandles,
+  formatSPXCandlesForClaude,
+} from '../_lib/spx-candles.js';
 import { uwFetch, schwabFetch } from '../_lib/api-helpers.js';
 import { formatFuturesForClaude } from '../_lib/futures-context.js';
 import {
@@ -350,9 +353,9 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
     expect(Sentry.captureException).toHaveBeenCalled();
   });
 
-  it('fetchSpxCandlesContext returns nulls when fetchSPXCandles throws', async () => {
-    process.env.UW_API_KEY = 'k';
-    vi.mocked(fetchSPXCandles).mockRejectedValueOnce(new Error('UW 502'));
+  it('fetchSpxCandlesContext returns nulls and reports when fetchSPXCandles throws', async () => {
+    const failure = new Error('db down');
+    vi.mocked(fetchSPXCandles).mockRejectedValueOnce(failure);
     const result = await fetchSpxCandlesContext(
       { spx: 6605, spy: 660 },
       '2026-04-29',
@@ -360,6 +363,11 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
       undefined,
     );
     expect(result.spxCandlesContext).toBeNull();
+    expect(logger.error).toHaveBeenCalledWith(
+      { err: failure },
+      'Failed to fetch SPX candles',
+    );
+    expect(Sentry.captureException).toHaveBeenCalledWith(failure);
   });
 
   it('fetchDarkPoolContext returns nulls on fetcher throw', async () => {
@@ -501,6 +509,54 @@ describe('analyze-context-fetchers — early returns', () => {
     );
     expect(result.spxCandlesContext).toBeNull();
     expect(fetchSPXCandles).not.toHaveBeenCalled();
+  });
+
+  it('fetchSpxCandlesContext reads the candles with no UW_API_KEY', async () => {
+    // beforeEach deletes UW_API_KEY. The bars come from index_candles_1m, so
+    // the read is made anyway, for the date alone.
+    const candles = [
+      {
+        open: 6600,
+        high: 6610,
+        low: 6595,
+        close: 6605,
+        volume: 1000,
+        datetime: 1,
+      },
+    ];
+    vi.mocked(fetchSPXCandles).mockResolvedValueOnce({
+      candles,
+      previousClose: 6590.5,
+    });
+    const result = await fetchSpxCandlesContext(
+      { spx: 6605 },
+      '2026-04-29',
+      6700,
+      6500,
+    );
+    expect(fetchSPXCandles).toHaveBeenCalledWith('2026-04-29');
+    expect(formatSPXCandlesForClaude).toHaveBeenCalledWith(
+      candles,
+      6590.5,
+      6700,
+      6500,
+    );
+    expect(result.spxCandlesContext).toBe('candles');
+  });
+
+  it('fetchSpxCandlesContext returns nulls when the date has no candles', async () => {
+    vi.mocked(fetchSPXCandles).mockResolvedValueOnce({
+      candles: [],
+      previousClose: 6590.5,
+    });
+    const result = await fetchSpxCandlesContext(
+      { spx: 6605 },
+      '2026-04-29',
+      undefined,
+      undefined,
+    );
+    expect(result.spxCandlesContext).toBeNull();
+    expect(formatSPXCandlesForClaude).not.toHaveBeenCalled();
   });
 
   it('fetchDarkPoolContext returns nulls when UW_API_KEY is missing', async () => {

@@ -200,14 +200,14 @@ export function _resetCacheForTests(): void {
  * Best-effort SPX candle fetch. Wrapping the call in its own try/catch
  * means the price chart panel can be empty without taking down the
  * entire endpoint — the leaderboard / target / scoring data is still
- * useful even when UW is down or the candles cron has missed a date.
+ * useful even when the candles read fails or the candles cron has missed
+ * a date.
  */
 async function safeFetchCandles(
   date: string,
 ): Promise<{ candles: SPXCandle[]; previousClose: number | null }> {
-  const apiKey = process.env.UW_API_KEY ?? '';
   try {
-    return await fetchSPXCandles(apiKey, date);
+    return await fetchSPXCandles(date);
   } catch (err) {
     logger.warn(
       { err, date },

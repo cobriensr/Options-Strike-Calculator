@@ -645,10 +645,8 @@ describe('GET /api/gex-target-history', () => {
     const body = res._json as ResponseShape;
     expect(body.candles).toHaveLength(2);
     expect(body.previousClose).toBe(5780);
-    expect(fetchSPXCandles).toHaveBeenCalledWith(
-      expect.any(String),
-      '2026-04-08',
-    );
+    // The date alone: the candles come from the table, so no UW key goes in.
+    expect(fetchSPXCandles).toHaveBeenCalledWith('2026-04-08');
   });
 
   it('still returns 200 with empty candles when fetchSPXCandles throws', async () => {
@@ -656,7 +654,8 @@ describe('GET /api/gex-target-history', () => {
     mockSql.mockResolvedValueOnce([{ timestamp: '2026-04-08T19:00:00Z' }]);
     mockSql.mockResolvedValueOnce(makeFullSnapshotRows());
 
-    vi.mocked(fetchSPXCandles).mockRejectedValue(new Error('UW down'));
+    const failure = new Error('db down');
+    vi.mocked(fetchSPXCandles).mockRejectedValue(failure);
 
     const res = mockResponse();
     await handler(mockRequest({ method: 'GET' }), res);
@@ -665,6 +664,10 @@ describe('GET /api/gex-target-history', () => {
     const body = res._json as ResponseShape;
     expect(body.candles).toEqual([]);
     expect(body.previousClose).toBeNull();
+    expect(logger.warn).toHaveBeenCalledWith(
+      { err: failure, date: '2026-04-08' },
+      'gex-target-history: fetchSPXCandles failed; returning empty candles',
+    );
     // The leaderboards should still be populated — a candles failure
     // must not take down the whole response.
     expect(body.oi?.leaderboard).toHaveLength(10);

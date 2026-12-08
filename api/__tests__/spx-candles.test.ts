@@ -34,36 +34,9 @@ import { Sentry, metrics } from '../_lib/sentry.js';
 
 // ── Helpers ────────────────────────────────────────────────
 
-/** Build a UW API candle (string OHLC in SPY prices, as the real API returns) */
-function uwCandle(
-  overrides: Partial<{
-    open: string;
-    high: string;
-    low: string;
-    close: string;
-    volume: number;
-    start_time: string;
-    end_time: string;
-    market_time: 'pr' | 'r' | 'po';
-  }> = {},
-) {
-  return {
-    open: '570.00',
-    high: '571.00',
-    low: '569.50',
-    close: '570.50',
-    volume: 10_000,
-    total_volume: 100_000,
-    start_time: '2026-03-27T14:30:00Z',
-    end_time: '2026-03-27T14:35:00Z',
-    market_time: 'r' as const,
-    ...overrides,
-  };
-}
-
 /**
- * Build a DB row matching the spx_candles_1m schema. Values are already
- * in SPX space (the cron translates SPY→SPX before writing).
+ * Build a row as the candles query returns it from index_candles_1m. The query
+ * selects regular-session SPX bars only, so a row carries no market_time.
  */
 function dbRow(
   overrides: Partial<{
@@ -73,7 +46,6 @@ function dbRow(
     low: number;
     close: number;
     volume: number;
-    market_time: 'pr' | 'r' | 'po';
   }> = {},
 ) {
   return {
@@ -83,7 +55,6 @@ function dbRow(
     low: 5695,
     close: 5705,
     volume: 10_000,
-    market_time: 'r' as const,
     ...overrides,
   };
 }
@@ -152,172 +123,216 @@ function downtrendCandles(count: number, base = 5720): SPXCandle[] {
   );
 }
 
-/** Install a db mock that returns `rows` for the first query. */
-function mockDbRows(rows: unknown[]) {
-  const sql = vi.fn().mockResolvedValue(rows) as unknown as ReturnType<
-    typeof vi.fn
-  >;
+/**
+ * Install a db mock for the two queries fetchSPXCandles runs, in call order:
+ * the day's candles, then the previous close. An Error makes that query
+ * reject.
+ */
+function mockQueries(
+  candleRows: unknown[] | Error,
+  previousCloseRows: unknown[] | Error = [],
+) {
+  const sql = vi.fn();
+  for (const result of [candleRows, previousCloseRows]) {
+    if (result instanceof Error) sql.mockRejectedValueOnce(result);
+    else sql.mockResolvedValueOnce(result);
+  }
   vi.mocked(getDb).mockReturnValue(sql as unknown as ReturnType<typeof getDb>);
   return sql;
 }
 
+/** The SQL of one tagged-template call, whitespace collapsed. */
+function queryText(call: unknown[]): string {
+  return (call[0] as readonly string[]).join('?').replaceAll(/\s+/g, ' ');
+}
+
 // ============================================================
-// fetchSPXCandles — DB-first primary path
+// fetchSPXCandles: index_candles_1m only
 // ============================================================
 
-describe('fetchSPXCandles (DB-first)', () => {
+describe('fetchSPXCandles', () => {
+  const failure = new Error('connection refused');
+
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 
-  it('reads 1-min candles from spx_candles_1m and derives previousClose from pr row', async () => {
-    // 30 regular-session rows + one premarket row (pr) at 12:00 UTC
-    const prRow = dbRow({
-      timestamp: '2026-03-27T12:00:00Z',
-      open: 5690,
-      market_time: 'pr',
-    });
-    const rCandles = dbRowSeries(30);
-    // Simulate the ORDER BY: pr first (12:00), then r rows (13:30+)
-    mockDbRows([prRow, ...rCandles]);
-
-    // Stub fetch so we can assert the DB path never called it
+  it('reads 1-min candles from index_candles_1m without calling UW', async () => {
+    mockQueries(dbRowSeries(30), [{ close: '7297.07' }]);
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
 
-    const result = await fetchSPXCandles('test-key', '2026-03-27');
+    const result = await fetchSPXCandles('2026-03-27');
 
     expect(result.candles).toHaveLength(30);
-    expect(result.candles[0]!.open).toBe(5700);
-    expect(result.previousClose).toBe(5690);
-    // DB read must not hit the live UW endpoint
+    expect(result.candles[0]).toEqual({
+      open: 5700,
+      high: 5710,
+      low: 5695,
+      close: 5705,
+      volume: 10_000,
+      datetime: Date.parse('2026-03-27T13:30:00Z'),
+    });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('returns candles with previousClose=null when no premarket row exists', async () => {
-    const rCandles = dbRowSeries(10);
-    mockDbRows(rCandles);
+  it('reads only regular rows for the date', async () => {
+    const sql = mockQueries(dbRowSeries(3), [{ close: '7297.07' }]);
 
-    const result = await fetchSPXCandles('key', '2026-03-27');
+    await fetchSPXCandles('2026-03-27');
 
-    expect(result.candles).toHaveLength(10);
+    expect(sql).toHaveBeenCalledTimes(2);
+    for (const call of sql.mock.calls) {
+      const text = queryText(call);
+      expect(text).toContain("symbol = 'SPX'");
+      expect(text).toContain("market_time = 'r'");
+      expect(text).not.toContain("'pr'");
+      expect(text).not.toContain("'po'");
+    }
+    expect(queryText(sql.mock.calls[0]!)).toContain('date = ?');
+    expect(queryText(sql.mock.calls[0]!)).toContain('ORDER BY timestamp ASC');
+  });
+
+  it("takes previousClose from the prior session's last regular close", async () => {
+    const sql = mockQueries(dbRowSeries(2), [{ close: '7297.07' }]);
+
+    const result = await fetchSPXCandles('2026-03-27');
+
+    expect(result.previousClose).toBe(7297.07);
+    // The latest regular row before the ET midnight that opens the date.
+    const text = queryText(sql.mock.calls[1]!);
+    expect(text).toContain(
+      "timestamp < (?::date::timestamp AT TIME ZONE 'America/New_York')",
+    );
+    expect(text).toContain('ORDER BY timestamp DESC LIMIT 1');
+  });
+
+  it('returns previousClose null when no earlier regular row exists', async () => {
+    mockQueries(dbRowSeries(2), []);
+
+    const result = await fetchSPXCandles('2026-03-27');
+
+    expect(result.candles).toHaveLength(2);
     expect(result.previousClose).toBeNull();
   });
 
-  it('falls back to live UW 5m fetch when DB returns zero rows for the date', async () => {
-    mockDbRows([]); // empty DB
+  it.each([
+    ['null', null],
+    ['not a number', 'n/a'],
+  ])(
+    'returns previousClose null when the earlier close is %s',
+    async (_l, v) => {
+      mockQueries(dbRowSeries(2), [{ close: v }]);
 
-    const apiData = {
-      data: [
-        uwCandle({
-          market_time: 'pr',
-          open: '569.00',
-          start_time: '2026-03-27T12:00:00Z',
-        }),
-        uwCandle({ start_time: '2026-03-27T13:30:00Z' }),
-        uwCandle({
-          open: '570.50',
-          high: '571.50',
-          low: '570.00',
-          close: '571.20',
-          start_time: '2026-03-27T13:35:00Z',
-        }),
-      ],
-    };
+      const result = await fetchSPXCandles('2026-03-27');
 
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: () => Promise.resolve(apiData),
-      }),
-    );
+      expect(result.previousClose).toBeNull();
+    },
+  );
 
-    const result = await fetchSPXCandles('test-key', '2026-03-27');
+  it('returns the previous close for a date that has no candles', async () => {
+    mockQueries([], [{ close: '7297.07' }]);
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
 
-    // Fallback produced SPX-translated candles
-    expect(result.candles).toHaveLength(2);
-    expect(result.candles[0]!.open).toBe(5700);
-    expect(result.candles[1]!.close).toBeCloseTo(5712);
-    expect(result.previousClose).toBe(5690);
+    const result = await fetchSPXCandles('2026-03-28');
 
-    // Warning logged when falling back
-    expect(logger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ date: '2026-03-27' }),
-      expect.stringContaining('index_candles_1m (SPX) empty'),
-    );
+    expect(result).toEqual({ candles: [], previousClose: 7297.07 });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('returns no candles and no previous close when the table has neither', async () => {
+    mockQueries([], []);
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const result = await fetchSPXCandles('2026-03-27');
+
+    expect(result).toEqual({ candles: [], previousClose: null });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
   });
 
   it('uses today (UTC) when date is omitted', async () => {
-    const sql = mockDbRows(dbRowSeries(5));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-03-27T15:00:00Z'));
+    const sql = mockQueries(dbRowSeries(5));
 
-    await fetchSPXCandles('key');
+    await fetchSPXCandles();
 
-    // Neon tagged templates pass values as the second arg (array).
-    // The exact call shape: sql`... ${date} ...` → sql(strings, date).
-    const today = new Date().toISOString().slice(0, 10);
-    const calls = sql.mock.calls;
-    expect(calls.length).toBeGreaterThan(0);
-    // The date value is in the template parameters — at least one call
-    // must have received the today string.
-    const flat = calls.flatMap((call) => call.slice(1)) as unknown[];
-    expect(flat).toContain(today);
+    // A tagged-template call is (strings, ...values).
+    expect(sql.mock.calls.map((call) => call.slice(1))).toEqual([
+      ['2026-03-27'],
+      ['2026-03-27'],
+    ]);
   });
 
-  it('passes an explicit date to the SQL query', async () => {
-    const sql = mockDbRows(dbRowSeries(3));
+  it('passes an explicit date to both queries', async () => {
+    const sql = mockQueries(dbRowSeries(3));
 
-    await fetchSPXCandles('key', '2026-02-10');
+    await fetchSPXCandles('2026-02-10');
 
-    const flat = sql.mock.calls.flatMap((call) => call.slice(1)) as unknown[];
-    expect(flat).toContain('2026-02-10');
+    expect(sql.mock.calls.map((call) => call.slice(1))).toEqual([
+      ['2026-02-10'],
+      ['2026-02-10'],
+    ]);
   });
 
-  it('falls back to live fetch on DB error', async () => {
-    vi.mocked(getDb).mockImplementation(() => {
-      throw new Error('connection refused');
-    });
+  it.each([
+    [
+      'the connection fails',
+      () => {
+        vi.mocked(getDb).mockImplementation(() => {
+          throw failure;
+        });
+      },
+    ],
+    ['the candles query rejects', () => mockQueries(failure)],
+    [
+      'the previous-close query rejects',
+      () => mockQueries(dbRowSeries(3), failure),
+    ],
+  ])(
+    'returns empty candles and reports a DB error when %s',
+    async (_label, arrange) => {
+      arrange();
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
 
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: () => Promise.resolve({ data: [uwCandle()] }),
-      }),
-    );
+      const result = await fetchSPXCandles('2026-03-27');
 
-    const result = await fetchSPXCandles('key', '2026-03-27');
-
-    expect(result.candles).toHaveLength(1);
-    expect(logger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ err: expect.any(Error) }),
-      expect.stringContaining('Failed to read index_candles_1m (SPX)'),
-    );
-  });
+      expect(result).toEqual({ candles: [], previousClose: null });
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ err: failure }),
+        expect.stringContaining('Failed to read index_candles_1m (SPX)'),
+      );
+      expect(metrics.increment).toHaveBeenCalledWith('spx_candles.db_error');
+      expect(Sentry.captureException).toHaveBeenCalledWith(failure);
+      // The table is the only source: no UW fallback.
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
 
   it('filters out DB rows with NaN OHLC values', async () => {
-    const rows = [
-      dbRow({
-        timestamp: '2026-03-27T13:30:00Z',
-        open: Number.NaN,
-      }),
+    mockQueries([
+      dbRow({ timestamp: '2026-03-27T13:30:00Z', open: Number.NaN }),
       dbRow({ timestamp: '2026-03-27T13:31:00Z' }),
-    ];
-    mockDbRows(rows);
+    ]);
 
-    const result = await fetchSPXCandles('key', '2026-03-27');
+    const result = await fetchSPXCandles('2026-03-27');
+
     expect(result.candles).toHaveLength(1);
     expect(result.candles[0]!.open).toBe(5700);
   });
 
   it('handles string-typed DB values (Neon numeric columns)', async () => {
     // Neon's serverless driver returns NUMERIC columns as strings.
-    // Verify toNumber() coerces correctly.
-    const rows = [
+    mockQueries([
       {
         timestamp: '2026-03-27T13:30:00Z',
         open: '5700.00',
@@ -325,109 +340,15 @@ describe('fetchSPXCandles (DB-first)', () => {
         low: '5695.50',
         close: '5705.75',
         volume: '12345',
-        market_time: 'r' as const,
       },
-    ];
-    mockDbRows(rows);
+    ]);
 
-    const result = await fetchSPXCandles('key', '2026-03-27');
+    const result = await fetchSPXCandles('2026-03-27');
+
     expect(result.candles).toHaveLength(1);
     expect(result.candles[0]!.open).toBe(5700);
     expect(result.candles[0]!.high).toBe(5710.25);
     expect(result.candles[0]!.volume).toBe(12345);
-  });
-});
-
-// ============================================================
-// fetchSPXCandles — live fallback behavior
-// ============================================================
-
-describe('fetchSPXCandles (live fallback)', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    // All tests in this block exercise the fallback — force DB empty.
-    mockDbRows([]);
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it('returns empty on non-OK response', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 500,
-        text: () => Promise.resolve('Internal error'),
-      }),
-    );
-
-    const result = await fetchSPXCandles('key', '2026-03-27');
-    expect(result.candles).toEqual([]);
-    expect(result.previousClose).toBeNull();
-  });
-
-  it('returns empty when fallback data array is empty', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: () => Promise.resolve({ data: [] }),
-      }),
-    );
-
-    const result = await fetchSPXCandles('key', '2026-03-27');
-    expect(result.candles).toEqual([]);
-    expect(result.previousClose).toBeNull();
-  });
-
-  it('returns empty on fetch exception', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockRejectedValue(new Error('Network timeout')),
-    );
-
-    const result = await fetchSPXCandles('key', '2026-03-27');
-    expect(result.candles).toEqual([]);
-    expect(result.previousClose).toBeNull();
-  });
-
-  it('uses custom spyToSpxRatio in the fallback path only', async () => {
-    const apiData = {
-      data: [uwCandle({ open: '570.00', market_time: 'r' })],
-    };
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: () => Promise.resolve(apiData),
-      }),
-    );
-
-    const result = await fetchSPXCandles('key', '2026-03-27', 10.5);
-    // SPY 570.00 * 10.5 = 5985
-    expect(result.candles[0]!.open).toBe(5985);
-  });
-
-  it('passes date and limit in fallback URL', async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ data: [] }),
-    });
-    vi.stubGlobal('fetch', mockFetch);
-
-    await fetchSPXCandles('my-key', '2026-03-27');
-
-    const calledUrl = mockFetch.mock.calls[0]![0] as string;
-    expect(calledUrl).toContain('date=2026-03-27');
-    expect(calledUrl).toContain('limit=500');
-    expect(calledUrl).toContain('/stock/SPY/ohlc/5m?');
-
-    const calledOpts = mockFetch.mock.calls[0]![1] as RequestInit;
-    expect((calledOpts.headers as Record<string, string>).Authorization).toBe(
-      'Bearer my-key',
-    );
   });
 });
 

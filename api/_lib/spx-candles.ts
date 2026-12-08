@@ -1,29 +1,18 @@
 /**
- * SPX Intraday Candles (DB-first, UW live fallback)
+ * SPX Intraday Candles (index_candles_1m only)
  *
- * Primary path: reads pre-baked 1-minute OHLCV candles from
- * `index_candles_1m` (filtered to symbol='SPX'). The
- * `fetch-spx-candles-1m` cron populates that table every minute
- * during market hours, translating UW SPY candles to SPX prices via
- * the live SPX/SPY ratio before insert. The backfill script
- * `scripts/backfill-spx-candles-1m.mjs` fills a --from/--to range of
- * history (SPX and NDX, each day at its Schwab daily-close ratio).
+ * Every SPX figure here is read from `index_candles_1m` (symbol = 'SPX'),
+ * the table the `fetch-spx-candles-1m` cron fills every minute during market
+ * hours and `scripts/backfill-spx-candles-1m.mjs` fills for a --from/--to
+ * range of history. This module makes no vendor call: where the prices come
+ * from is the writers' concern, and a date the table does not hold comes back
+ * empty rather than from a second source.
  *
- * Fallback path: if the table has zero rows for the requested date
- * (e.g., transition window before the cron has run, or a missed date),
- * we fall back to the on-demand UW 5-minute endpoint. This is a
- * degraded mode — 5m resolution instead of 1m — but keeps the analyze
- * endpoint functional. The fallback should be dead code in steady state
- * and is intentionally kept on the 5m endpoint so existing UW test
- * fixtures continue to apply.
- *
- * Cboe prohibits external distribution of proprietary index prices
- * (SPX, VIX, RUT, etc.) via API — only their web platform is allowed.
- * Both paths therefore source SPY and multiply by the SPX/SPY ratio.
- *
- * Returns only regular-session candles (market_time = 'r'). Premarket
- * candles are still read for the purpose of deriving `previousClose`
- * (first 'pr' open, SPX-translated).
+ * Only regular-session rows (market_time = 'r') are read, for the candles and
+ * for `previousClose` alike. `previousClose` is the prior session's last
+ * regular close: the close of the latest regular SPX bar before the ET
+ * midnight that opens the requested date. Premarket and postmarket rows
+ * never feed it, so it stays right when the table holds no premarket rows.
  *
  * Format-for-Claude commitment: `formatSPXCandlesForClaude()` consumes
  * 1-minute candles for the full session with NO truncation. The owner
@@ -38,22 +27,8 @@ import { getDb } from './db.js';
 import logger from './logger.js';
 import { numOrNull } from './numeric-coercion.js';
 import { metrics, Sentry } from './sentry.js';
-import { uwFetch } from './api-helpers.js';
 
 // ── Types ───────────────────────────────────────────────────
-
-/** UW candle format from /stock/SPY/ohlc/5m (live fallback only) */
-interface UWCandle {
-  open: string;
-  high: string;
-  low: string;
-  close: string;
-  volume: number;
-  total_volume: number;
-  start_time: string; // ISO timestamp: "2026-03-27T13:30:00Z"
-  end_time: string;
-  market_time: 'pr' | 'r' | 'po'; // premarket, regular, postmarket
-}
 
 /** Normalized candle used by the formatter */
 export interface SPXCandle {
@@ -65,7 +40,7 @@ export interface SPXCandle {
   datetime: number; // epoch ms (start_time)
 }
 
-/** Row shape returned by the SELECT against index_candles_1m. */
+/** Row shape returned by the candles SELECT against index_candles_1m. */
 interface SPXCandleDbRow {
   timestamp: string | Date;
   open: string | number;
@@ -73,7 +48,11 @@ interface SPXCandleDbRow {
   low: string | number;
   close: string | number;
   volume: string | number;
-  market_time: 'pr' | 'r' | 'po';
+}
+
+/** Row shape returned by the previous-close SELECT. */
+interface PreviousCloseDbRow {
+  close: string | number | null;
 }
 
 // ── Helpers ─────────────────────────────────────────────────
@@ -261,173 +240,80 @@ export async function fetchSPXSpotAtTimestamp(args: {
 // ── Fetch ───────────────────────────────────────────────────
 
 /**
- * Fetch regular-session SPX candles for the given date.
+ * Fetch the regular-session SPX candles for `date`, and the close before them.
  *
- * DB-first: reads 1-minute rows from `index_candles_1m` (SPX). If the table
- * has zero rows for the requested date (both regular and premarket),
- * falls back to the on-demand UW 5-minute endpoint as a degraded mode.
+ * Both come from `index_candles_1m` (SPX, market_time = 'r'), in two queries
+ * that run together:
+ *   - `candles`: the date's 1-minute rows, ascending by time. A row with a
+ *     non-numeric OHLC value is dropped.
+ *   - `previousClose`: the close of the latest regular row before the ET
+ *     midnight that opens `date`, so the prior session's last regular close
+ *     whatever the gap (a weekend or a holiday). `null` when the table holds
+ *     no earlier regular row. It does not depend on the date having candles.
  *
- * Returns candles ordered by time ascending, or empty array if both
- * paths fail.
+ * There is no other source. A date the table lacks gives no candles, and a
+ * database error is logged, counted (`spx_candles.db_error`) and sent to
+ * Sentry, then answered with no candles and a null `previousClose`.
  *
- * `previousClose` is derived from the first premarket (`'pr'`) bar's
- * open for the same date. If no premarket data exists, returns `null`.
- * We do NOT fall through to the live UW path just to recover
- * `previousClose` — only if BOTH regular-session and premarket queries
- * return zero rows does the fallback path run.
- *
- * @param apiKey - UW API key (used only by the live fallback)
  * @param date - Optional date string (YYYY-MM-DD). Defaults to today UTC.
- * @param spyToSpxRatio - SPX/SPY price ratio for the live fallback path.
- *   The primary DB read path ignores this parameter because the cron
- *   (and backfill script) already translated SPY→SPX with a fixed 10×
- *   ratio before writing. Kept in the signature for backward compat
- *   with the fallback path. Default: 10.
  */
-export async function fetchSPXCandles(
-  apiKey: string,
-  date?: string,
-  spyToSpxRatio = 10,
-): Promise<{
+export async function fetchSPXCandles(date?: string): Promise<{
   candles: SPXCandle[];
   previousClose: number | null;
 }> {
   const targetDate = date ?? todayUtcDateString();
 
-  // ── Primary: read from index_candles_1m (SPX) ──────────────
   try {
     const sql = getDb();
-    const rows = (await sql`
-      SELECT timestamp, open, high, low, close, volume, market_time
-      FROM index_candles_1m
-      WHERE symbol = 'SPX'
-        AND date = ${targetDate}
-        AND market_time IN ('r', 'pr')
-      ORDER BY timestamp ASC
-    `) as SPXCandleDbRow[];
+    // The ET-midnight bound is a DATE cast, so it does not move with the
+    // session time zone; the (symbol, timestamp DESC) index of migration #123
+    // serves the ORDER BY ... LIMIT 1.
+    const [rows, previousCloseRows] = (await Promise.all([
+      sql`
+        SELECT timestamp, open, high, low, close, volume
+        FROM index_candles_1m
+        WHERE symbol = 'SPX'
+          AND date = ${targetDate}
+          AND market_time = 'r'
+        ORDER BY timestamp ASC
+      `,
+      sql`
+        SELECT close
+        FROM index_candles_1m
+        WHERE symbol = 'SPX'
+          AND market_time = 'r'
+          AND timestamp < (${targetDate}::date::timestamp AT TIME ZONE 'America/New_York')
+        ORDER BY timestamp DESC
+        LIMIT 1
+      `,
+    ])) as [SPXCandleDbRow[], PreviousCloseDbRow[]];
 
-    if (rows.length > 0) {
-      const candles: SPXCandle[] = [];
-      let previousClose: number | null = null;
-
-      for (const row of rows) {
-        if (row.market_time === 'r') {
-          const open = numOrNull(row.open);
-          const high = numOrNull(row.high);
-          const low = numOrNull(row.low);
-          const close = numOrNull(row.close);
-          if (
-            open === null ||
-            high === null ||
-            low === null ||
-            close === null
-          ) {
-            continue;
-          }
-          candles.push({
-            open,
-            high,
-            low,
-            close,
-            volume: Number(row.volume) || 0,
-            datetime: toEpochMs(row.timestamp),
-          });
-        } else if (row.market_time === 'pr' && previousClose === null) {
-          // ORDER BY timestamp ASC guarantees the first pr row we see
-          // is the earliest premarket bar of the session.
-          const prOpen = numOrNull(row.open);
-          if (prOpen !== null) previousClose = prOpen;
-        }
+    const candles: SPXCandle[] = [];
+    for (const row of rows) {
+      const open = numOrNull(row.open);
+      const high = numOrNull(row.high);
+      const low = numOrNull(row.low);
+      const close = numOrNull(row.close);
+      if (open === null || high === null || low === null || close === null) {
+        continue;
       }
-
-      return { candles, previousClose };
+      candles.push({
+        open,
+        high,
+        low,
+        close,
+        volume: Number(row.volume) || 0,
+        datetime: toEpochMs(row.timestamp),
+      });
     }
 
-    logger.warn(
-      { date: targetDate },
-      'index_candles_1m (SPX) empty for date; falling back to live UW 5m fetch',
-    );
+    return { candles, previousClose: numOrNull(previousCloseRows[0]?.close) };
   } catch (err) {
     logger.error(
-      { err },
-      'Failed to read index_candles_1m (SPX); falling back to live UW 5m fetch',
+      { err, date: targetDate },
+      'Failed to read index_candles_1m (SPX)',
     );
-    metrics.increment('spx_candles.fetch_error');
-    Sentry.captureException(err);
-  }
-
-  // ── Fallback: live UW 5-minute endpoint ────────────────────
-  return fetchSPXCandlesLive(apiKey, date, spyToSpxRatio);
-}
-
-/**
- * Live fallback: fetch 5-minute SPY candles from UW and translate to
- * SPX. Degraded mode — only used when `index_candles_1m` (SPX) is empty for the
- * requested date. Kept on the 5m endpoint (not 1m) so existing test
- * fixtures continue to apply and so the fallback is clearly lower
- * fidelity than the primary path.
- */
-async function fetchSPXCandlesLive(
-  apiKey: string,
-  date: string | undefined,
-  spyToSpxRatio: number,
-): Promise<{
-  candles: SPXCandle[];
-  previousClose: number | null;
-}> {
-  try {
-    const params = new URLSearchParams();
-    if (date) params.set('date', date);
-    // Limit to today's candles only — regular session is ~78 bars
-    params.set('limit', '500');
-
-    const qs = params.toString();
-    const suffix = qs ? '?' + qs : '';
-
-    const candles = await uwFetch<UWCandle>(
-      apiKey,
-      `/stock/SPY/ohlc/5m${suffix}`,
-    );
-
-    if (!candles.length) {
-      return { candles: [], previousClose: null };
-    }
-
-    // Filter to regular session only, normalize, and translate to SPX
-    const regularCandles = candles
-      .filter((c) => c.market_time === 'r')
-      .map(
-        (c): SPXCandle => ({
-          open: Number.parseFloat(c.open) * spyToSpxRatio,
-          high: Number.parseFloat(c.high) * spyToSpxRatio,
-          low: Number.parseFloat(c.low) * spyToSpxRatio,
-          close: Number.parseFloat(c.close) * spyToSpxRatio,
-          volume: c.volume,
-          datetime: new Date(c.start_time).getTime(),
-        }),
-      )
-      .filter(
-        (c) =>
-          !Number.isNaN(c.open) &&
-          !Number.isNaN(c.high) &&
-          !Number.isNaN(c.low) &&
-          !Number.isNaN(c.close),
-      )
-      .sort((a, b) => a.datetime - b.datetime);
-
-    // Derive previous close from the first premarket candle's open,
-    // translated to SPX via ratio
-    let previousClose: number | null = null;
-    const prCandles = candles.filter((c) => c.market_time === 'pr');
-    if (prCandles.length > 0) {
-      const firstPr = Number.parseFloat(prCandles[0]!.open);
-      if (!Number.isNaN(firstPr)) previousClose = firstPr * spyToSpxRatio;
-    }
-
-    return { candles: regularCandles, previousClose };
-  } catch (err) {
-    logger.error({ err }, 'Failed to fetch SPY candles from UW');
-    metrics.increment('spx_candles.fetch_error');
+    metrics.increment('spx_candles.db_error');
     Sentry.captureException(err);
     return { candles: [], previousClose: null };
   }

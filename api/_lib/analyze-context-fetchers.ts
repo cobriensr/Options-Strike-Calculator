@@ -517,16 +517,8 @@ export async function fetchSpxCandlesContext(
   }
 
   try {
-    const uwKey = process.env.UW_API_KEY;
-    const currentSpxC = context.spx as number | undefined;
-    const currentSpyC = context.spy as number | undefined;
-    const candleRatio =
-      currentSpxC && currentSpyC && currentSpyC > 0
-        ? currentSpxC / currentSpyC
-        : 10;
-    const candleResult = uwKey
-      ? await fetchSPXCandles(uwKey, analysisDate, candleRatio)
-      : { candles: [], previousClose: null };
+    // The bars come from index_candles_1m, so no UW key is involved.
+    const candleResult = await fetchSPXCandles(analysisDate);
     if (candleResult.candles.length > 0) {
       return {
         spxCandlesContext: formatSPXCandlesForClaude(
