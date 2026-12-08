@@ -233,8 +233,11 @@ export default withRequestScope('GET', '/api/chain', async (req, res, done) => {
     }
 
     const chain = result.data;
-    const rawPuts = flattenMap(chain.putExpDateMap ?? {});
-    const rawCalls = flattenMap(chain.callExpDateMap ?? {});
+    // Schwab can leave either side's map out of the response.
+    const putMap = chain.putExpDateMap ?? {};
+    const callMap = chain.callExpDateMap ?? {};
+    const rawPuts = flattenMap(putMap);
+    const rawCalls = flattenMap(callMap);
 
     if (rawPuts.length === 0 && rawCalls.length === 0) {
       done({ status: 200 });
@@ -255,8 +258,14 @@ export default withRequestScope('GET', '/api/chain', async (req, res, done) => {
       });
     }
 
+    // The expiration date string is the first key in either map.
+    const expDate =
+      Object.keys(putMap)[0]?.split(':')[0] ??
+      Object.keys(callMap)[0]?.split(':')[0] ??
+      today;
+
     done({ status: 200 });
-    return buildResponse(res, chain, rawPuts, rawCalls, today);
+    return buildResponse(res, chain, rawPuts, rawCalls, expDate);
   } catch (error) {
     done({ status: 500, error: 'unhandled' });
     Sentry.captureException(error);
@@ -272,8 +281,12 @@ export default withRequestScope('GET', '/api/chain', async (req, res, done) => {
  * to pin price near this level — especially in the final 90 minutes of 0DTE.
  *
  * Also returns the top OI strikes on each side (put/call walls).
+ *
+ * Exported for its own table test: a pure private helper may be exported for
+ * that (coverage-gaps whole-app spec, 2026-12-06). The handler returns early
+ * on an empty chain, so only a direct call reaches the no-strikes `null`.
  */
-function calcMaxPain(
+export function calcMaxPain(
   puts: ChainStrike[],
   calls: ChainStrike[],
   currentPrice: number,
@@ -346,7 +359,7 @@ function buildResponse(
   chain: SchwabChainResponse,
   rawPuts: SchwabOptionContract[],
   rawCalls: SchwabOptionContract[],
-  today: string,
+  expDate: string,
 ) {
   // Filter stale quotes: bid=0 or extremely wide spread (>50% of mid)
   const isLiveQuote = (s: ChainStrike): boolean => {
@@ -359,12 +372,6 @@ function buildResponse(
   const allCalls = rawCalls.map(toChainStrike);
   const puts = allPuts.filter(isLiveQuote);
   const calls = allCalls.filter(isLiveQuote);
-
-  // Find the expiration date string (first key in either map)
-  const expDate =
-    Object.keys(chain.putExpDateMap)[0]?.split(':')[0] ??
-    Object.keys(chain.callExpDateMap)[0]?.split(':')[0] ??
-    today;
 
   // Match target deltas to actual chain strikes
   const targetDeltas: Record<number, TargetDeltaMatch> = {};
