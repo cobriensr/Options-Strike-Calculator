@@ -366,4 +366,62 @@ describe('GET /api/system-status', () => {
     expect(json.services.redis.latencyMs).toBeTypeOf('number');
     expect(json.services.schwab.latencyMs).toBeTypeOf('number');
   });
+
+  it('reports a service that never answers as a 5 s timeout and still checks the others', async () => {
+    vi.useFakeTimers();
+    try {
+      mockDbFn.mockResolvedValueOnce([{ '?column?': 1 }]);
+      // A promise that never settles: only the checkService timer can end it.
+      mockPing.mockReturnValueOnce(new Promise(() => {}));
+      mockGetAccessToken.mockResolvedValueOnce({ token: 'tok_123' });
+      const now = new Date().toISOString();
+      for (let i = 0; i < 7; i++) {
+        mockDbFn.mockResolvedValueOnce([{ ts: now }]);
+      }
+
+      const res = mockResponse();
+      const pending = handler(mockRequest({ method: 'GET' }), res);
+      await vi.advanceTimersByTimeAsync(5000);
+      await pending;
+
+      expect(res._status).toBe(503);
+      const json = res._json as {
+        status: string;
+        services: Record<
+          string,
+          { status: string; latencyMs: number; error?: string }
+        >;
+      };
+      expect(json.status).toBe('degraded');
+      expect(json.services.redis).toEqual({
+        status: 'error',
+        latencyMs: 5000,
+        error: 'Timed out after 5000ms',
+      });
+      expect(json.services.postgres?.status).toBe('ok');
+      expect(json.services.schwab?.status).toBe('ok');
+    } finally {
+      // The two timers of the checks that won the race are still pending.
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports a non-Error rejection as "Unknown error" without echoing it', async () => {
+    mockDbFn.mockRejectedValueOnce('connection refused');
+    mockPing.mockResolvedValueOnce('PONG');
+    mockGetAccessToken.mockResolvedValueOnce({ token: 'tok_123' });
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._status).toBe(503);
+    const json = res._json as { services: { postgres: unknown } };
+    expect(json.services.postgres).toEqual({
+      status: 'error',
+      latencyMs: expect.any(Number),
+      error: 'Unknown error',
+    });
+    expect(JSON.stringify(res._json)).not.toContain('connection refused');
+  });
 });

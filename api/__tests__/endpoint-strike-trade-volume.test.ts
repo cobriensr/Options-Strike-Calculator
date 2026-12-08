@@ -58,6 +58,7 @@ vi.mock('../_lib/logger.js', () => ({
 import handler from '../strike-trade-volume.js';
 import { guardOwnerOrGuestEndpoint } from '../_lib/guest-auth.js';
 import { TransientDbError } from '../_lib/db.js';
+import { Sentry } from '../_lib/sentry.js';
 
 function makeRow(over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -205,8 +206,9 @@ describe('GET /api/strike-trade-volume', () => {
     expect(body.series[0]?.data).toHaveLength(1);
   });
 
-  it('returns 500 on DB error', async () => {
-    mockSql.mockRejectedValueOnce(new Error('connection lost'));
+  it('returns 500 and captures the error on a DB error', async () => {
+    const dbErr = new Error('connection lost');
+    mockSql.mockRejectedValueOnce(dbErr);
     const res = mockResponse();
     await handler(
       mockRequest({
@@ -216,6 +218,7 @@ describe('GET /api/strike-trade-volume', () => {
       res,
     );
     expect(res._status).toBe(500);
+    expect(Sentry.captureException).toHaveBeenCalledWith(dbErr);
   });
 
   it('returns 503 with Retry-After on a transient DB error', async () => {
@@ -235,6 +238,90 @@ describe('GET /api/strike-trade-volume', () => {
     expect(res._json).toEqual({
       error: 'temporarily unavailable',
       transient: true,
+    });
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+
+  describe('driver value shapes', () => {
+    type Point = {
+      ts: string;
+      bidSideVol: number;
+      askSideVol: number;
+      midVol: number;
+      totalVol: number;
+    };
+
+    async function firstSeries(
+      row: Record<string, unknown>,
+    ): Promise<{ strike: number; data: Point[] }> {
+      mockSql.mockResolvedValueOnce([row]);
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          query: { ticker: 'SPY', since: '2026-04-23T13:30:00Z' },
+        }),
+        res,
+      );
+      expect(res._status).toBe(200);
+      const body = res._json as {
+        series: { strike: number; data: Point[] }[];
+      };
+      expect(body.series).toHaveLength(1);
+      return body.series[0] as { strike: number; data: Point[] };
+    }
+
+    it('serialises a Date timestamp (the Neon TIMESTAMPTZ shape) as ISO', async () => {
+      const series = await firstSeries(
+        makeRow({ ts: new Date('2026-04-23T16:30:00Z') }),
+      );
+      expect(series.data[0]?.ts).toBe('2026-04-23T16:30:00.000Z');
+    });
+
+    it('returns an unparsable timestamp string unchanged', async () => {
+      const series = await firstSeries(makeRow({ ts: 'not-a-date' }));
+      expect(series.data[0]?.ts).toBe('not-a-date');
+    });
+
+    it('reads a null volume as 0', async () => {
+      const series = await firstSeries(
+        makeRow({
+          bid_side_vol: null,
+          ask_side_vol: null,
+          mid_vol: null,
+          total_vol: null,
+        }),
+      );
+      expect(series.data[0]).toMatchObject({
+        bidSideVol: 0,
+        askSideVol: 0,
+        midVol: 0,
+        totalVol: 0,
+      });
+    });
+
+    it('passes numeric driver values (INTEGER columns) through', async () => {
+      const series = await firstSeries(
+        makeRow({
+          strike: 705,
+          bid_side_vol: 120,
+          ask_side_vol: 300,
+          mid_vol: 5,
+          total_vol: 425,
+        }),
+      );
+      expect(series.strike).toBe(705);
+      expect(series.data[0]).toMatchObject({
+        bidSideVol: 120,
+        askSideVol: 300,
+        midVol: 5,
+        totalVol: 425,
+      });
+    });
+
+    it('reads a NaN NUMERIC as 0 rather than NaN (JSON would turn NaN into null)', async () => {
+      const series = await firstSeries(makeRow({ total_vol: 'NaN' }));
+      expect(series.data[0]?.totalVol).toBe(0);
     });
   });
 });

@@ -19,7 +19,13 @@ vi.mock('../_lib/sentry.js', () => ({
 }));
 
 import handler from '../ticker-candles.js';
-import { guardOwnerOrGuestEndpoint, schwabFetch } from '../_lib/api-helpers.js';
+import {
+  guardOwnerOrGuestEndpoint,
+  isMarketOpen,
+  schwabFetch,
+  setCacheHeaders,
+} from '../_lib/api-helpers.js';
+import { metrics, Sentry } from '../_lib/sentry.js';
 
 /**
  * Build a Schwab candle pinned to a specific ET wall-clock minute.
@@ -125,5 +131,95 @@ describe('GET /api/ticker-candles', () => {
     expect(body.previousClose).toBe(270.5);
     expect(body.count).toBe(2);
     expect(body.candles.map((c) => c.close)).toEqual([270.0, 271.5]);
+  });
+
+  describe('date default, cache window and unexpected failures', () => {
+    const SESSION_RESPONSE = {
+      ok: true as const,
+      data: {
+        symbol: 'AMZN',
+        empty: false,
+        previousClose: 270.5,
+        previousCloseDate: 0,
+        candles: [makeCandle(2026, 5, 5, 10, 0, 271.5)],
+      },
+    };
+
+    it('defaults the date to today in New York time when none is given', async () => {
+      vi.mocked(guardOwnerOrGuestEndpoint).mockResolvedValue(false);
+      vi.mocked(schwabFetch).mockResolvedValue(SESSION_RESPONSE);
+      // Fake only Date so the handler's awaits are not frozen.
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        // 22:00 ET on 05-05 is already 05-06 in UTC: only the ET date passes.
+        vi.setSystemTime(new Date('2026-05-06T02:00:00Z'));
+        const res = mockResponse();
+        await handler(mockRequest({ query: { ticker: 'AMZN' } }), res);
+
+        expect(res._status).toBe(200);
+        const body = res._json as {
+          date: string;
+          count: number;
+          candles: { close: number }[];
+        };
+        expect(body.date).toBe('2026-05-05');
+        expect(body.count).toBe(1);
+        expect(body.candles[0]?.close).toBe(271.5);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('caches for 60 s (stale 30 s) while the market is open', async () => {
+      vi.mocked(guardOwnerOrGuestEndpoint).mockResolvedValue(false);
+      vi.mocked(schwabFetch).mockResolvedValue(SESSION_RESPONSE);
+      vi.mocked(isMarketOpen).mockReturnValueOnce(true);
+      vi.mocked(setCacheHeaders).mockClear();
+      const res = mockResponse();
+      await handler(
+        mockRequest({ query: { ticker: 'AMZN', date: '2026-05-05' } }),
+        res,
+      );
+
+      expect(res._status).toBe(200);
+      expect(setCacheHeaders).toHaveBeenCalledWith(res, 60, 30);
+      expect((res._json as { marketOpen: boolean }).marketOpen).toBe(true);
+    });
+
+    it('caches for 600 s (stale 120 s) while the market is closed', async () => {
+      vi.mocked(guardOwnerOrGuestEndpoint).mockResolvedValue(false);
+      vi.mocked(schwabFetch).mockResolvedValue(SESSION_RESPONSE);
+      vi.mocked(isMarketOpen).mockReturnValueOnce(false);
+      vi.mocked(setCacheHeaders).mockClear();
+      const res = mockResponse();
+      await handler(
+        mockRequest({ query: { ticker: 'AMZN', date: '2026-05-05' } }),
+        res,
+      );
+
+      expect(res._status).toBe(200);
+      expect(setCacheHeaders).toHaveBeenCalledWith(res, 600, 120);
+      expect((res._json as { marketOpen: boolean }).marketOpen).toBe(false);
+    });
+
+    it('answers 500 without the error message and captures an unexpected throw', async () => {
+      const done = vi.fn();
+      vi.mocked(metrics.request).mockReturnValueOnce(done);
+      vi.mocked(guardOwnerOrGuestEndpoint).mockResolvedValue(false);
+      const boom = new Error('boom');
+      vi.mocked(schwabFetch).mockRejectedValueOnce(boom);
+      vi.mocked(Sentry.captureException).mockClear();
+      const res = mockResponse();
+      await handler(
+        mockRequest({ query: { ticker: 'AMZN', date: '2026-05-05' } }),
+        res,
+      );
+
+      expect(res._status).toBe(500);
+      expect(res._json).toEqual({ error: 'Internal server error' });
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(boom);
+      expect(done).toHaveBeenCalledWith({ status: 500, error: 'unhandled' });
+    });
   });
 });

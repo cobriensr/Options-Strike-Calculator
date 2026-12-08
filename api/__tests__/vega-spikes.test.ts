@@ -223,6 +223,29 @@ describe('GET /api/vega-spikes', () => {
     expect(spike.fwdReturnEoD).toBe(0.0083);
   });
 
+  it('passes numeric driver values (INTEGER bars_elapsed) through as numbers', async () => {
+    mockSql.mockResolvedValue([
+      {
+        ...stringRow,
+        bars_elapsed: 210,
+        z_score: 28.4,
+        dir_vega_flow: 5_620_000,
+      },
+    ]);
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._status).toBe(200);
+    const body = res._json as { spikes: Record<string, unknown>[] };
+    const spike = body.spikes[0]!;
+    expect(spike.barsElapsed).toBe(210);
+    expect(spike.zScore).toBe(28.4);
+    expect(spike.dirVegaFlow).toBe(5_620_000);
+    expect(typeof spike.barsElapsed).toBe('number');
+    expect(typeof spike.zScore).toBe('number');
+    expect(typeof spike.dirVegaFlow).toBe('number');
+  });
+
   it('transforms snake_case DB columns to camelCase response keys', async () => {
     mockSql.mockResolvedValue([stringRow]);
     const res = mockResponse();
