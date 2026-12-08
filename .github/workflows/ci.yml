@@ -155,6 +155,10 @@ jobs:
               # fails when its holiday lists differ from uw-stream's copy, so
               # an edit to it must run this job.
               - 'src/data/marketHours.ts'
+              # uw-stream/tests/test_db_bulk.py test_periscope_column_tuples_match_migration_217
+              # reads this file and fails when migration 217's tables differ from
+              # uw-stream's column tuples, so an edit to it must run this job.
+              - 'api/_lib/db-migrations.ts'
               - '.github/workflows/ci.yml'
             # The nightly image builds from the repo root and runs twenty-one shared
             # files (IMAGE_FILES in nightly/tests/test_image_layout.py). The tests

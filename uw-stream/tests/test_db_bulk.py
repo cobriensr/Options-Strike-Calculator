@@ -1169,17 +1169,22 @@ def _periscope_conn(
     *,
     header: list | None = None,
     execute: list | None = None,
+    commit: list | None = None,
 ) -> tuple[MagicMock, MagicMock, list[tuple]]:
     """A pool and connection that log every step of one snapshot write in order.
 
     ``header`` scripts the header upsert's ``fetchval`` results (default: one
     row came back) and ``execute`` scripts the DELETE and INSERT outcomes
-    (default: both succeed); an exception in either list is raised. ``steps``
-    gets ``("begin",)`` and ``("end", exc_type)`` for the transaction, plus
+    (default: both succeed); an exception in either list is raised. ``commit``
+    scripts each transaction end that carries no exception (the COMMIT): an
+    exception there is raised after the end is logged, as a connection lost
+    after the COMMIT went out but before its reply came back. ``steps`` gets
+    ``("begin",)`` and ``("end", exc_type)`` for the transaction, plus
     ``("fetchval" | "execute", sql, args)`` for each statement.
     """
     header_outcomes = [1] if header is None else list(header)
     execute_outcomes = [] if execute is None else list(execute)
+    commit_outcomes = [] if commit is None else list(commit)
     steps: list[tuple] = []
     conn = MagicMock()
 
@@ -1196,6 +1201,8 @@ def _periscope_conn(
 
     async def end(exc_type, _exc, _tb):
         steps.append(("end", exc_type))
+        if exc_type is None:
+            _next_outcome(commit_outcomes, None)  # a scripted exception is the lost ack
         return False  # never swallow: a rollback re-raises
 
     conn.fetchval = AsyncMock(side_effect=fetchval)
@@ -1318,6 +1325,43 @@ class TestUpsertPeriscopeSnapshot:
         assert [s for s in steps if s[0] == "end"] == [("end", TimeoutError), ("end", None)]
 
     @pytest.mark.asyncio
+    async def test_periscope_upsert_lost_commit_ack_retry_writes_nothing(self):
+        # Attempt 1 commits, then the connection drops before the reply arrives,
+        # so the writer sees a transient error for a write that landed. Attempt 2
+        # meets the version it just wrote: the guard's strict ``>`` returns no row.
+        conn, pool, steps = _periscope_conn(
+            header=[1, None],
+            commit=[
+                asyncpg.exceptions.ConnectionDoesNotExistError(
+                    "connection was closed in the middle of operation"
+                )
+            ],
+        )
+
+        with patch("db.get_pool", return_value=pool), patch("asyncio.sleep", new=AsyncMock()):
+            written = await db.upsert_periscope_snapshot(_PERISCOPE_HEADER, _PERISCOPE_EXPIRIES)
+
+        # The guard kept the stored version, so the retry reports no write.
+        assert written is False
+        assert pool.acquire.call_count == 2
+        assert conn.fetchval.await_count == 2
+        # Attempt 1 ended with no error (the COMMIT went out); attempt 2 touched
+        # only the header and left without a DELETE or an INSERT.
+        assert [s[0] for s in steps] == [
+            "begin",
+            "fetchval",
+            "execute",
+            "execute",
+            "end",
+            "begin",
+            "fetchval",
+            "end",
+        ]
+        assert steps[4] == ("end", None)
+        assert steps[7] == ("end", None)
+        assert conn.execute.await_count == 2  # attempt 1's DELETE and INSERT only
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "scripts",
         [
@@ -1350,7 +1394,9 @@ class TestUpsertPeriscopeSnapshot:
         ts_path = Path(__file__).resolve().parents[2] / "api" / "_lib" / "db-migrations.ts"
         if not ts_path.is_file():
             pytest.skip(f"{ts_path} not present (partial checkout)")
-        migration = ts_path.read_text(encoding="utf-8").split("id: 217,", 1)[1]
+        text = ts_path.read_text(encoding="utf-8")
+        assert "id: 217," in text, "migration 217 not found in api/_lib/db-migrations.ts"
+        migration = text.split("id: 217,", 1)[1]
 
         def table_columns(table: str) -> tuple[str, ...]:
             ddl = re.search(

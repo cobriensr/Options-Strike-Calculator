@@ -720,6 +720,11 @@ async def upsert_periscope_snapshot(
     per snapshot; ``strikes``, ``gamma``, ``charm`` and ``vanna`` are Python
     lists of floats, which asyncpg encodes as ``REAL[]``).
 
+    ``snapshot_ts``, ``first_frame_at`` and ``received_at`` must be
+    timezone-aware datetimes: asyncpg reads a naive one as process-local time.
+    ``expiry`` must be a ``datetime.date``. NaN and Inf in the arrays are not
+    rejected here; the caller filters them.
+
     One retried transaction: the header upsert, and only when it wrote the
     header row (``RETURNING`` gave a row), a DELETE of the snapshot's expiry
     rows and one multi-row INSERT of ``expiry_rows`` (skipped when empty: a
