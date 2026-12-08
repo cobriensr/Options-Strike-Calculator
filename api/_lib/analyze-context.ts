@@ -22,7 +22,11 @@
  * `AnalysisContextResult`, `buildAnalysisContext`.
  */
 
-import { getLatestPositions, getPreviousRecommendation } from './db.js';
+import {
+  getLatestPositions,
+  getPreviousRecommendation,
+  getPriorSettlement,
+} from './db.js';
 import type { DarkPoolCluster } from './darkpool.js';
 import {
   getActiveLessons,
@@ -41,6 +45,10 @@ import { formatSchwabExpiryCt } from '../../src/utils/schwab-expiry.js';
 import { metrics, Sentry } from './sentry.js';
 import type { ImageMediaType } from './analyze-prompts.js';
 import logger from './logger.js';
+import {
+  formatOvernightForClaude,
+  type OvernightBlock,
+} from './overnight-gap.js';
 
 import {
   type AnalysisContentBlock,
@@ -196,6 +204,33 @@ function formatGexLandscapeBiasSection(
 }
 
 /**
+ * The previous close the overnight block measures its gap from: the figure
+ * the client sent, else the prior trading day's stored settlement; null when
+ * neither is a usable price. A client figure of zero or less, or one that is
+ * not a number, reads as absent. The SPX candles feed's previous close is not
+ * used: it is the open of the first premarket bar, not the day's close. A
+ * rejected settlement read is logged and captured, and reads as no figure, so
+ * the gap lines drop out and the range lines stay.
+ */
+async function resolvePrevClose(
+  context: Record<string, unknown>,
+  analysisDate: string,
+): Promise<number | null> {
+  const sent = numOrUndef(context.prevClose);
+  if (sent != null && sent > 0) return sent;
+  try {
+    return await getPriorSettlement(analysisDate);
+  } catch (error_) {
+    logger.error(
+      { err: error_ },
+      'Failed to read the prior settlement for the overnight gap',
+    );
+    Sentry.captureException(error_);
+    return null;
+  }
+}
+
+/**
  * Build the full analysis context by fetching data from multiple sources,
  * then assembling the user message template.
  */
@@ -286,7 +321,7 @@ export async function buildAnalysisContext(
   //
   // `main` gets the cone boundaries the client sent, before pre-market adds the
   // stored cone. The cone pre-market returns feeds the SPX candles fetch, the
-  // overnight-gap retry and the Straddle Cone Boundaries block below, and not
+  // overnight block and the Straddle Cone Boundaries block below, and not
   // `main`. Zero-gamma's cone fraction is therefore null unless the client sent
   // a cone: kept off on purpose (owner decision 2026-12-02, see fetchMainData).
   const [main, ivTermStructureContext, volRealizedRow, preMarket] =
@@ -297,10 +332,10 @@ export async function buildAnalysisContext(
       fetchIvTermContext(analysisDate, context.sigma as string | undefined),
       // Realized vol + IV rank — single DB row
       fetchVolRealizedContext(analysisDate),
-      // Pre-market + overnight gap (updates cone boundaries if present)
+      // Pre-market row + the 8:30 CT ES and SPX closes (updates cone
+      // boundaries if present)
       fetchPreMarketContext(
         analysisDate,
-        context,
         straddleConeUpper,
         straddleConeLower,
         asOf,
@@ -313,7 +348,6 @@ export async function buildAnalysisContext(
 
   straddleConeUpper = preMarket.straddleConeUpper;
   straddleConeLower = preMarket.straddleConeLower;
-  let overnightGapContext = preMarket.overnightGapContext;
 
   // SPX candles — depends on cone boundaries set above
   const candles = await fetchSpxCandlesContext(
@@ -324,20 +358,20 @@ export async function buildAnalysisContext(
   );
   const spxCandlesContext = candles.spxCandlesContext;
 
-  // Retry overnight gap if candles provided previousClose but pre-market
-  // alone didn't have enough to produce the gap context
-  if (!overnightGapContext && candles.previousClose && preMarket.preMarketRow) {
-    const cashOpen = numOrUndef(context.spx);
-    if (cashOpen) {
-      const { formatOvernightForClaude } = await import('./overnight-gap.js');
-      overnightGapContext = formatOvernightForClaude({
-        preMarket: preMarket.preMarketRow,
-        cashOpen,
-        prevClose: candles.previousClose,
-        coneUpper: straddleConeUpper ?? null,
-        coneLower: straddleConeLower ?? null,
-      });
-    }
+  // The overnight block, formatted once. It needs the day's pre-market row
+  // (the Globex range) and takes whatever else it has: the 8:30 CT closes of
+  // SPX and ES, the previous close and the cone. What is missing drops its own
+  // lines (see overnight-gap.ts), and `complete` says whether any did.
+  let overnightGap: OvernightBlock | null = null;
+  if (preMarket.preMarketRow != null) {
+    overnightGap = formatOvernightForClaude({
+      preMarket: preMarket.preMarketRow,
+      spx830: preMarket.firstMinute.spx830,
+      es830: preMarket.firstMinute.es830,
+      prevClose: await resolvePrevClose(context, analysisDate),
+      coneUpper: straddleConeUpper ?? null,
+      coneLower: straddleConeLower ?? null,
+    });
   }
 
   // Remaining single-source fetches run in parallel — no interdependencies
@@ -418,7 +452,7 @@ export async function buildAnalysisContext(
   if (!darkPool.darkPoolContext) unavailable.push('Dark Pool Blocks');
   if (!maxPainContext) unavailable.push('Max Pain');
   if (!ivTermStructureContext) unavailable.push('IV Term Structure');
-  if (!overnightGapContext) unavailable.push('Overnight Gap Analysis');
+  if (!overnightGap?.complete) unavailable.push('Overnight Gap Analysis');
   if (!prevSessionContext) unavailable.push('Previous Session (outcomes)');
   if (!oiChangeContext) unavailable.push('OI Change Analysis');
   if (!futuresContext) unavailable.push('Futures Context');
@@ -520,7 +554,7 @@ ${context.gexLandscapeBias ? formatGexLandscapeBiasSection(context.gexLandscapeB
 ${main.allExpiryStrikeContext ? `\n## SPX All-Expiry Per-Strike Profile (from API)\nThis shows gamma/charm across ALL expirations (not just 0DTE). Multi-day gamma anchors from weekly/monthly/quarterly options create structural walls that persist beyond the 0DTE session. When a 0DTE wall aligns with an all-expiry wall, it has the highest reliability. When they diverge (0DTE wall but all-expiry danger zone), the wall may fail under sustained pressure.\n\n${main.allExpiryStrikeContext}\n` : ''}
 ${ivTermStructureContext ? `\n## IV Term Structure — σ Validation Layer (from API)\nInterpolated IV across the term structure from the options chain. The 0DTE row gives the ATM implied move directly from options pricing — compare this to the calculator's VIX1D-derived σ to check if the cone is wider or narrower than the market's actual pricing. The 30D row gives the longer-dated IV for term structure shape analysis. Steep contango (0DTE IV << 30D IV) confirms a normal vol regime. Inversion (0DTE IV >> 30D IV) confirms the VIX1D extreme inversion signal from a different angle and warns of elevated intraday risk.\n\n${ivTermStructureContext}\n` : ''}
 ${volRealizedContext ? `\n## Realized Vol & IV Rank (from API — daily)\n  ${volRealizedContext}\n` : ''}
-${overnightGapContext ? `\n## ES Overnight Gap Analysis (from pre-market data)\nThe ES futures overnight session data provides pre-market context for the cash session. Gap fill probability, overnight range consumption, and VWAP positioning help calibrate the opening hour bias. On high gap fill probability days, the first 30 minutes are likely to see a reversal toward the previous close. On low fill probability days, the gap direction extends and aligns with the session trend.\n\n${overnightGapContext}\n` : ''}
+${overnightGap ? `\n## ES Overnight Gap Analysis (from pre-market data)\nThe ES futures overnight session data provides pre-market context for the cash session. Gap fill probability, overnight range consumption, and VWAP positioning help calibrate the opening hour bias. On high gap fill probability days, the first 30 minutes are likely to see a reversal toward the previous close. On low fill probability days, the gap direction extends and aligns with the session trend.\n\n${overnightGap.text}\n` : ''}
 ${prevSessionContext ? `\n## Previous Session and Implied Move (from outcomes)\nComputed from the stored SPX close (4 pm ET, or 1 pm ET on a half day) and VIX close of the trading days before the analysis date, so every number here was known before the open. The multiples to read them against are in <ml_signal_hierarchy>. The previous day's multiple and the VIX change are context; neither is an established predictor of today's range. When recent sessions run above the prompt's full-sample rates, those rates understate the current regime.\n${prevSessionContext}\n` : ''}
 ${futuresContext ? `\n${futuresContext}\nFutures signals lead options flow by 10-30 minutes. When futures and flow disagree, futures are usually right — institutional desks execute in futures first. See <futures_context_rules> in the system prompt for interpretation guidance.\n` : ''}
 ${crossAssetRegimeContext ? `\n## Cross-Asset Risk Regime (from futures_bars — 5-min returns)\nComposite and per-symbol returns classifying the session as RISK-ON, RISK-OFF, MIXED, or MACRO-STRESS. See <cross_asset_regime_rules> for interpretation.\n  ${crossAssetRegimeContext}\n` : ''}

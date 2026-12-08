@@ -296,6 +296,7 @@ vi.mock('../_lib/db.js', () => ({
   formatGreekExposureForClaude: vi.fn().mockReturnValue(null),
   getSpotExposures: vi.fn().mockResolvedValue([]),
   formatSpotExposuresForClaude: vi.fn().mockReturnValue(null),
+  getPriorSettlement: vi.fn().mockResolvedValue(null),
   withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
 }));
 
@@ -3658,123 +3659,311 @@ describe('buildAnalysisContext: coverage-fill', () => {
     );
   });
 
-  it('retries overnight gap via dynamic overnight-gap import when candles supply previousClose and pre-market row exists', async () => {
-    // Trigger: !overnightGapContext (default null) && candles.previousClose
-    // (set via spx-candles mock, requires UW_API_KEY) && preMarket.preMarketRow
-    // (set via mockSql pre_market_data response) && context.spx (numOrUndef-truthy).
-    // To prevent the FIRST-pass formatOvernightForClaude inside fetchPreMarketContext
-    // from succeeding, omit context.prevClose — that gates the first-pass call.
-    process.env.UW_API_KEY = 'test-uw-key';
-    const { fetchSPXCandles } = await import('../_lib/spx-candles.js');
-    vi.mocked(fetchSPXCandles).mockResolvedValueOnce({
-      candles: [
-        {
-          ts: '2026-04-10T13:30:00Z',
-          open: 5700,
-          high: 5710,
-          low: 5695,
-          close: 5705,
-          volume: 1000,
-        } as never,
-      ],
-      previousClose: 5675.5,
-    } as never);
+  describe('the overnight block, in SPX terms', () => {
+    const PM_ROW = {
+      globexHigh: 5710,
+      globexLow: 5680,
+      globexClose: 5705,
+      globexVwap: 5700,
+      savedAt: '2026-04-10T13:00:00.000Z',
+    };
+    const SPX_830 = 5700.25;
+    const ES_830 = 5710.5;
+    const HEADING = '## ES Overnight Gap Analysis (from pre-market data)';
+    const BASE = { mode: 'entry', selectedDate: '2026-04-10', spx: 5700 };
 
-    const { formatOvernightForClaude } =
-      await import('../_lib/overnight-gap.js');
-    vi.mocked(formatOvernightForClaude).mockReturnValue(
-      'OVERNIGHT GAP: +24.5 pts from prior close',
-    );
+    /** The mocked overnight formatter, as a typed mock. */
+    const formatter = async () =>
+      vi.mocked(
+        (await import('../_lib/overnight-gap.js')).formatOvernightForClaude,
+      );
+    /** The mocked prior-settlement reader, as a typed mock. */
+    const settlement = async () =>
+      vi.mocked((await import('../_lib/db.js')).getPriorSettlement);
+    /** The one argument the orchestrator hands the formatter. */
+    const formatterInput = async (): Promise<unknown> => {
+      const format = await formatter();
+      expect(format).toHaveBeenCalledOnce();
+      return format.mock.calls[0]![0];
+    };
+    /** Run the real formatter behind the mock, to read the text it prints. */
+    const useRealFormatter = async (): Promise<void> => {
+      const actual = await vi.importActual<
+        typeof import('../_lib/overnight-gap.js')
+      >('../_lib/overnight-gap.js');
+      (await formatter()).mockImplementation(actual.formatOvernightForClaude);
+    };
 
-    // mockSql call order: vol_realized → cone_levels → pre_market_data
-    // pre_market_data row must have `pre_market_data` field (the JSON column);
-    // the fetcher unpacks it into preMarketRow when present.
-    mockSql
-      .mockResolvedValueOnce([]) // vol_realized
-      .mockResolvedValueOnce([]) // cone_levels
-      .mockResolvedValueOnce([
-        {
-          pre_market_data: {
-            esOvernightHigh: 5710,
-            esOvernightLow: 5680,
-            esSessionOpen: 5700,
-            esSessionClose: 5705,
-          },
-        },
-      ]); // pre_market_data — triggers preMarketRow path
+    /**
+     * Answer mockSql by SQL text, so a reordered query cannot hand one read
+     * another's rows. A bar answer that is an Error is thrown.
+     */
+    function answer(
+      rows: {
+        pm?: unknown[];
+        spx?: unknown[] | Error;
+        es?: unknown[] | Error;
+      } = {},
+    ): void {
+      const reply = (given: unknown[] | Error | undefined, dflt: unknown[]) => {
+        if (given instanceof Error) throw given;
+        return given ?? dflt;
+      };
+      mockSql.mockImplementation(async (...args: unknown[]) => {
+        const text = sqlText(args);
+        if (text.includes('pre_market_data FROM market_snapshots'))
+          return rows.pm ?? [{ pre_market_data: PM_ROW }];
+        if (text.includes('index_candles_1m'))
+          return reply(rows.spx, [{ close: SPX_830 }]);
+        if (text.includes('futures_bars'))
+          return reply(rows.es, [{ close: ES_830 }]);
+        return [];
+      });
+    }
 
-    const result = await buildAnalysisContext([], {
-      mode: 'entry',
-      selectedDate: '2026-04-10',
-      spx: 5700, // numOrUndef-truthy → cashOpen branch taken
-      // intentionally no prevClose → first-pass overnightGapContext stays null
+    /** The bar reads the 8:30 prints came from. */
+    const barReads = () =>
+      mockSql.mock.calls.filter((call) => {
+        const text = sqlText(call);
+        return (
+          text.includes('index_candles_1m') || text.includes('futures_bars')
+        );
+      });
+
+    beforeEach(async () => {
+      (await settlement()).mockReset();
+      (await settlement()).mockResolvedValue(null);
+      (await formatter()).mockReset();
+      (await formatter()).mockReturnValue(null);
+      answer();
     });
 
-    // formatOvernightForClaude should have been invoked from the retry path
-    // with the cashOpen / prevClose (from candles) / preMarketRow trio.
-    expect(vi.mocked(formatOvernightForClaude)).toHaveBeenCalledWith(
-      expect.objectContaining({
-        cashOpen: 5700,
+    it('formats the block once, from the 8:30 CT closes, the client previous close and the cone, and prints it', async () => {
+      (await formatter()).mockReturnValue({
+        text: 'OVERNIGHT IN SPX TERMS',
+        complete: true,
+      });
+
+      const result = await buildAnalysisContext([], {
+        ...BASE,
         prevClose: 5675.5,
-        preMarket: expect.any(Object),
-      }),
-    );
-    // And the resulting overnight gap context should be in the assembled text
-    const textBlock = result.content.find(
-      (b) => b.type === 'text' && b.text.includes('OVERNIGHT GAP'),
-    );
-    expect(textBlock).toBeDefined();
-    delete process.env.UW_API_KEY;
-  });
+        straddleConeUpper: 5750,
+        straddleConeLower: 5650,
+      });
 
-  it('does not retry the overnight gap when candles supply previousClose but the cash open is missing', async () => {
-    // The same set-up as the retry test above, with no context.spx: the retry
-    // has no cash open to measure the gap from, so it must not call the
-    // formatter and the section stays out.
-    process.env.UW_API_KEY = 'test-uw-key';
-    const { fetchSPXCandles } = await import('../_lib/spx-candles.js');
-    vi.mocked(fetchSPXCandles).mockResolvedValueOnce({
-      candles: [
-        {
-          ts: '2026-04-10T13:30:00Z',
-          open: 5700,
-          high: 5710,
-          low: 5695,
-          close: 5705,
-          volume: 1000,
-        } as never,
-      ],
-      previousClose: 5675.5,
-    } as never);
-    const { formatOvernightForClaude } =
-      await import('../_lib/overnight-gap.js');
-    vi.mocked(formatOvernightForClaude).mockClear();
-    mockSql
-      .mockResolvedValueOnce([]) // vol_realized
-      .mockResolvedValueOnce([]) // cone_levels
-      .mockResolvedValueOnce([
-        {
-          pre_market_data: {
-            esOvernightHigh: 5710,
-            esOvernightLow: 5680,
-            esSessionOpen: 5700,
-            esSessionClose: 5705,
-          },
-        },
-      ]); // pre_market_data: the row is there, the cash open is not
-
-    const result = await buildAnalysisContext([], {
-      mode: 'entry',
-      selectedDate: '2026-04-10',
+      expect(await formatterInput()).toEqual({
+        preMarket: PM_ROW,
+        spx830: SPX_830,
+        es830: ES_830,
+        prevClose: 5675.5,
+        coneUpper: 5750,
+        coneLower: 5650,
+      });
+      // The client's figure is enough: no settlement read.
+      expect(await settlement()).not.toHaveBeenCalled();
+      const text = textOf(result);
+      expect(text).toContain(`${HEADING}\n`);
+      expect(text).toContain('OVERNIGHT IN SPX TERMS');
+      expect(text).not.toContain('- Overnight Gap Analysis');
     });
 
-    expect(vi.mocked(formatOvernightForClaude)).not.toHaveBeenCalled();
-    const text = result.content
-      .flatMap((b) => (b.type === 'text' ? [b.text] : []))
-      .join('\n');
-    expect(text).not.toContain('## ES Overnight Gap Analysis');
-    expect(text).toContain('- Overnight Gap Analysis');
-    delete process.env.UW_API_KEY;
+    it('hands the formatter null bounds when no cone is sent or stored', async () => {
+      await buildAnalysisContext([], { ...BASE, prevClose: 5675.5 });
+
+      expect(await formatterInput()).toMatchObject({
+        coneUpper: null,
+        coneLower: null,
+      });
+    });
+
+    it('takes the previous close from the prior trading day settlement when the client sent none', async () => {
+      (await settlement()).mockResolvedValue(5675.5);
+
+      await buildAnalysisContext([], BASE);
+
+      expect(await settlement()).toHaveBeenCalledOnce();
+      expect(await settlement()).toHaveBeenCalledWith('2026-04-10');
+      expect(await formatterInput()).toMatchObject({ prevClose: 5675.5 });
+    });
+
+    it.each([
+      ['zero', 0],
+      ['negative', -5675.5],
+      ['not finite', Number.NaN],
+      ['text', '5675.5'],
+    ])(
+      'reads the settlement when the client previous close is %s',
+      async (_label, sent) => {
+        (await settlement()).mockResolvedValue(5601.25);
+
+        await buildAnalysisContext([], { ...BASE, prevClose: sent });
+
+        expect(await settlement()).toHaveBeenCalledOnce();
+        expect(await formatterInput()).toMatchObject({ prevClose: 5601.25 });
+      },
+    );
+
+    // The SPX candles feed carries a previous close of its own: the open of
+    // the first premarket bar, not the day's close. The gap never takes it.
+    describe('when the candles feed carries a different previous close', () => {
+      const FEED_PREV_CLOSE = 5599;
+
+      beforeEach(async () => {
+        process.env.UW_API_KEY = 'test-uw-key';
+        const { fetchSPXCandles } = await import('../_lib/spx-candles.js');
+        vi.mocked(fetchSPXCandles).mockResolvedValue({
+          candles: [{ ts: '2026-04-10T13:30:00Z', close: 5705 } as never],
+          previousClose: FEED_PREV_CLOSE,
+        } as never);
+        await useRealFormatter();
+      });
+
+      afterEach(async () => {
+        delete process.env.UW_API_KEY;
+        const { fetchSPXCandles } = await import('../_lib/spx-candles.js');
+        vi.mocked(fetchSPXCandles).mockResolvedValue({
+          candles: [],
+          previousClose: null,
+        });
+      });
+
+      it('prints the stored settlement as the previous close, not the feed figure', async () => {
+        (await settlement()).mockResolvedValue(5675.5);
+
+        const text = textOf(await buildAnalysisContext([], BASE));
+
+        expect(text).toContain('Prev Close: 5675.50');
+        expect(text).not.toContain(String(FEED_PREV_CLOSE));
+      });
+
+      it('says the previous close is not available when no settlement is stored, rather than print the feed figure', async () => {
+        const text = textOf(await buildAnalysisContext([], BASE));
+
+        expect(text).toContain(
+          'Previous close not available — gap lines omitted.',
+        );
+        expect(text).not.toContain(String(FEED_PREV_CLOSE));
+      });
+    });
+
+    it('prints the previous-close line and hands the formatter null when the client sent none and no settlement is stored', async () => {
+      await useRealFormatter();
+
+      const text = textOf(await buildAnalysisContext([], BASE));
+
+      expect(await settlement()).toHaveBeenCalledOnce();
+      expect(await formatterInput()).toMatchObject({ prevClose: null });
+      expect(text).toContain(
+        'Previous close not available — gap lines omitted.',
+      );
+    });
+
+    it('logs and captures a rejected settlement read, and prints the previous-close line', async () => {
+      await useRealFormatter();
+      const sentry = await import('../_lib/sentry.js');
+      const failure = new Error('outcomes unreachable');
+      (await settlement()).mockRejectedValue(failure);
+
+      const text = textOf(await buildAnalysisContext([], BASE));
+
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        { err: failure },
+        'Failed to read the prior settlement for the overnight gap',
+      );
+      expect(sentry.Sentry.captureException).toHaveBeenCalledWith(failure);
+      expect(await formatterInput()).toMatchObject({ prevClose: null });
+      expect(text).toContain('PRE-TRADE ENTRY');
+      expect(text).toContain(
+        'Previous close not available — gap lines omitted.',
+      );
+    });
+
+    it('makes no settlement, bar or formatter call on a day with no pre-market row, and lists the block', async () => {
+      answer({ pm: [] });
+
+      const result = await buildAnalysisContext([], BASE);
+
+      expect(await formatter()).not.toHaveBeenCalled();
+      expect(await settlement()).not.toHaveBeenCalled();
+      // The row gates the 8:30 read too.
+      expect(barReads()).toHaveLength(0);
+      const text = textOf(result);
+      expect(text).not.toContain(HEADING);
+      expect(text).toContain('- Overnight Gap Analysis');
+    });
+
+    it('formats with null prints when an 8:30 read rejects, and logs and captures it', async () => {
+      const sentry = await import('../_lib/sentry.js');
+      const failure = new Error('futures_bars unreachable');
+      answer({ es: failure });
+
+      await buildAnalysisContext([], { ...BASE, prevClose: 5675.5 });
+
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        { err: failure },
+        'Failed to read the 8:30 CT ES and SPX bars',
+      );
+      expect(sentry.Sentry.captureException).toHaveBeenCalledWith(failure);
+      expect(await formatterInput()).toMatchObject({
+        preMarket: PM_ROW,
+        spx830: null,
+        es830: null,
+        prevClose: 5675.5,
+      });
+    });
+
+    it('hands the formatter a null print for a side with no 8:30 bar, and keeps the other', async () => {
+      answer({ spx: [] });
+
+      await buildAnalysisContext([], { ...BASE, prevClose: 5675.5 });
+
+      expect(await formatterInput()).toMatchObject({
+        spx830: null,
+        es830: ES_830,
+      });
+    });
+
+    it.each([
+      // 8:30:59 CT: the 8:30 bar has not closed yet, so neither print exists.
+      ['8:30 AM CT', 0, null, null],
+      // 8:31:59 CT: both have.
+      ['8:31 AM CT', 2, SPX_830, ES_830],
+    ])(
+      'reads only the bars that had closed by the entry time %s',
+      async (entryTime, reads, spx830, es830) => {
+        await buildAnalysisContext([], {
+          ...BASE,
+          prevClose: 5675.5,
+          entryTime,
+        });
+
+        expect(barReads()).toHaveLength(reads);
+        expect(await formatterInput()).toMatchObject({ spx830, es830 });
+      },
+    );
+
+    it.each([
+      ['complete', { text: 'GAP BLOCK', complete: true }, false],
+      ['incomplete', { text: 'RANGE-ONLY BLOCK', complete: false }, true],
+    ])(
+      'prints the %s block, and lists the source as unavailable only when it is incomplete',
+      async (_label, block, listed) => {
+        (await formatter()).mockReturnValue(block);
+
+        const text = textOf(await buildAnalysisContext([], BASE));
+
+        expect(text).toContain(`${HEADING}\n`);
+        expect(text).toContain(block.text);
+        expect(text.includes('- Overnight Gap Analysis')).toBe(listed);
+      },
+    );
+
+    it('prints no heading and lists the source when the formatter has no block', async () => {
+      const text = textOf(await buildAnalysisContext([], BASE));
+
+      expect(text).not.toContain(HEADING);
+      expect(text).toContain('- Overnight Gap Analysis');
+    });
   });
 
   it('logs error and bumps metric when buildPeriscopeContextBlock throws', async () => {
@@ -4440,7 +4629,10 @@ describe('buildAnalysisContext: every source present', () => {
       data: [{ strike: 6600 }],
     }));
     override(maxPain.formatMaxPainForClaude, () => 'MAXPAINBLOCK');
-    override(overnight.formatOvernightForClaude, () => 'OVERNIGHTBLOCK');
+    override(overnight.formatOvernightForClaude, () => ({
+      text: 'OVERNIGHTBLOCK',
+      complete: true,
+    }));
 
     // The UW IV curve, and the four cross-source blocks.
     override(apiHelpers.uwFetch, async () => [{ days: 0 }]);
@@ -4507,6 +4699,8 @@ describe('buildAnalysisContext: every source present', () => {
     expect(text).toContain('FORECASTBLOCK');
     expect(text).toContain('## SPX 0DTE Zero-Gamma Level');
     expect(text).toContain('ZGBLOCK');
+    expect(text).toContain('## ES Overnight Gap Analysis');
+    expect(text).toContain('OVERNIGHTBLOCK');
     // The heading names no interval: the primary path is 1-minute, and on that
     // path the block's own first line says which candles it holds.
     expect(text).toContain('## SPX Intraday Price Action\n');

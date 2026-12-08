@@ -50,7 +50,7 @@ import {
   withDbRetry,
 } from './db.js';
 import { fetchMaxPain, formatMaxPainForClaude } from './max-pain.js';
-import { formatOvernightForClaude } from './overnight-gap.js';
+import { readFirstMinute, type FirstMinute } from './es-spx-basis.js';
 import { fetchSPXCandles, formatSPXCandlesForClaude } from './spx-candles.js';
 import { Sentry, metrics } from './sentry.js';
 import { schwabFetch, uwFetch } from './api-helpers.js';
@@ -86,7 +86,6 @@ import {
   type OutcomesDay,
   type VolRealizedRow,
 } from './analyze-context-formatters.js';
-import { numOrUndef } from './analyze-context-helpers.js';
 import { fetchConeLevels, type ConeLevels } from './cone-levels.js';
 import { neonDateStr } from './db-date.js';
 import { numOrNull } from './numeric-coercion.js';
@@ -416,20 +415,25 @@ export async function fetchVolRealizedContext(
 
 export interface PreMarketContext {
   preMarketRow: PreMarketData | null;
-  overnightGapContext: string | null;
+  /**
+   * The 8:30 CT 1-min bar closes of SPX and ES, each null when its bar is
+   * missing, not closed as of the entry time, or could not be read. Read only
+   * when the day has a pre-market row: the overnight block they feed needs the
+   * row, and a day without one prints no block.
+   */
+  firstMinute: FirstMinute;
   straddleConeUpper: number | undefined;
   straddleConeLower: number | undefined;
 }
 
 export async function fetchPreMarketContext(
   analysisDate: string,
-  context: Record<string, unknown>,
   initialConeUpper: number | undefined,
   initialConeLower: number | undefined,
   asOf: string | undefined,
 ): Promise<PreMarketContext> {
-  let overnightGapContext: string | null = null;
   let preMarketRow: PreMarketData | null = null;
+  let firstMinute: FirstMinute = { spx830: null, es830: null };
 
   const db = getDb();
 
@@ -455,30 +459,42 @@ export async function fetchPreMarketContext(
     );
 
     if (pmRows.length > 0 && pmRows[0]?.pre_market_data) {
-      const pm = pmRows[0].pre_market_data as PreMarketData;
-      preMarketRow = pm;
-
-      const cashOpen = numOrUndef(context.spx);
-      const prevCloseVal = numOrUndef(context.prevClose);
-
-      if (cashOpen && prevCloseVal) {
-        overnightGapContext = formatOvernightForClaude({
-          preMarket: pm,
-          cashOpen,
-          prevClose: prevCloseVal,
-          coneUpper: straddleConeUpper ?? null,
-          coneLower: straddleConeLower ?? null,
-        });
-      }
+      preMarketRow = pmRows[0].pre_market_data as PreMarketData;
     }
   } catch (error_) {
     logger.error({ err: error_ }, 'Failed to fetch pre-market data');
     Sentry.captureException(error_);
   }
 
+  // Its own try: a failed bar read costs the gap and position lines, and
+  // leaves the pre-market row (the range lines) and the cone untouched. The
+  // reader itself has no retry (es-spx-basis.ts); the call is wrapped here so a
+  // hung request is cut off at 10 s per attempt, as the pre-market read above
+  // is, since nothing else bounds it.
+  if (preMarketRow != null) {
+    try {
+      firstMinute = await withDbRetry(
+        () =>
+          readFirstMinute(
+            db,
+            analysisDate,
+            asOf == null ? undefined : new Date(asOf),
+          ),
+        2,
+        10_000,
+      );
+    } catch (error_) {
+      logger.error(
+        { err: error_ },
+        'Failed to read the 8:30 CT ES and SPX bars',
+      );
+      Sentry.captureException(error_);
+    }
+  }
+
   return {
     preMarketRow,
-    overnightGapContext,
+    firstMinute,
     straddleConeUpper,
     straddleConeLower,
   };
@@ -488,7 +504,6 @@ export async function fetchPreMarketContext(
 
 export interface SpxCandlesContext {
   spxCandlesContext: string | null;
-  previousClose: number | null;
 }
 
 export async function fetchSpxCandlesContext(
@@ -498,7 +513,7 @@ export async function fetchSpxCandlesContext(
   straddleConeLower: number | undefined,
 ): Promise<SpxCandlesContext> {
   if (context.isBacktest) {
-    return { spxCandlesContext: null, previousClose: null };
+    return { spxCandlesContext: null };
   }
 
   try {
@@ -514,7 +529,6 @@ export async function fetchSpxCandlesContext(
       : { candles: [], previousClose: null };
     if (candleResult.candles.length > 0) {
       return {
-        previousClose: candleResult.previousClose,
         spxCandlesContext: formatSPXCandlesForClaude(
           candleResult.candles,
           candleResult.previousClose,
@@ -523,11 +537,11 @@ export async function fetchSpxCandlesContext(
         ),
       };
     }
-    return { spxCandlesContext: null, previousClose: null };
+    return { spxCandlesContext: null };
   } catch (error_) {
     logger.error({ err: error_ }, 'Failed to fetch SPX candles');
     Sentry.captureException(error_);
-    return { spxCandlesContext: null, previousClose: null };
+    return { spxCandlesContext: null };
   }
 }
 

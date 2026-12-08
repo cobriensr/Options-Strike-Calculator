@@ -26,7 +26,7 @@ vi.mock('../_lib/db.js', () => ({
   formatFlowDataForClaude: vi.fn(() => 'flow'),
   formatGreekExposureForClaude: vi.fn(() => 'greeks'),
   formatSpotExposuresForClaude: vi.fn(() => 'spot'),
-  withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
+  withDbRetry: vi.fn(<T>(fn: () => Promise<T>): Promise<T> => fn()),
 }));
 
 vi.mock('../_lib/db-strike-helpers.js', () => ({
@@ -70,8 +70,8 @@ vi.mock('../_lib/spx-candles.js', () => ({
   formatSPXCandlesForClaude: vi.fn(() => 'candles'),
 }));
 
-vi.mock('../_lib/overnight-gap.js', () => ({
-  formatOvernightForClaude: vi.fn(() => 'overnight'),
+vi.mock('../_lib/es-spx-basis.js', () => ({
+  readFirstMinute: vi.fn(),
 }));
 
 vi.mock('../_lib/futures-context.js', () => ({
@@ -184,7 +184,7 @@ import {
   fetchSimilarDaysContext,
   fetchRangeForecastContext,
 } from '../_lib/analyze-context-fetchers.js';
-import { getFlowData, getDb } from '../_lib/db.js';
+import { getFlowData, getDb, withDbRetry } from '../_lib/db.js';
 import { getStrikeExposures } from '../_lib/db-strike-helpers.js';
 import { analyzeZeroGamma } from '../../src/utils/zero-gamma.js';
 import {
@@ -216,7 +216,7 @@ import { findSimilarDaysForSummary } from '../_lib/day-embeddings.js';
 import { findSimilarDaysByFeatures } from '../_lib/day-features.js';
 import { getRangeForecast } from '../_lib/analog-range-forecast.js';
 import { formatIvTermStructureForClaude } from '../iv-term-structure.js';
-import { formatOvernightForClaude } from '../_lib/overnight-gap.js';
+import { readFirstMinute } from '../_lib/es-spx-basis.js';
 import logger from '../_lib/logger.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 
@@ -314,13 +314,12 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
     vi.mocked(getDb).mockReturnValue(sql as never);
     const result = await fetchPreMarketContext(
       '2026-04-29',
-      {},
       6610,
       6600,
       undefined,
     );
     expect(result.preMarketRow).toBeNull();
-    expect(result.overnightGapContext).toBeNull();
+    expect(result.firstMinute).toEqual({ spx830: null, es830: null });
     // Initial cone values pass through unchanged when cone_levels read fails
     expect(result.straddleConeUpper).toBe(6610);
     expect(result.straddleConeLower).toBe(6600);
@@ -338,13 +337,14 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
     vi.mocked(getDb).mockReturnValue(sql as never);
     const result = await fetchPreMarketContext(
       '2026-04-29',
-      {},
       6610,
       6600,
       undefined,
     );
     expect(result.preMarketRow).toBeNull();
-    expect(result.overnightGapContext).toBeNull();
+    // No pre-market row, so no block to read the 8:30 bars for.
+    expect(readFirstMinute).not.toHaveBeenCalled();
+    expect(result.firstMinute).toEqual({ spx830: null, es830: null });
     expect(result.straddleConeUpper).toBe(6610);
     expect(result.straddleConeLower).toBe(6600);
     expect(Sentry.captureException).toHaveBeenCalled();
@@ -360,7 +360,6 @@ describe('analyze-context-fetchers — catch fallbacks', () => {
       undefined,
     );
     expect(result.spxCandlesContext).toBeNull();
-    expect(result.previousClose).toBeNull();
   });
 
   it('fetchDarkPoolContext returns nulls on fetcher throw', async () => {
@@ -501,7 +500,6 @@ describe('analyze-context-fetchers — early returns', () => {
       undefined,
     );
     expect(result.spxCandlesContext).toBeNull();
-    expect(result.previousClose).toBeNull();
     expect(fetchSPXCandles).not.toHaveBeenCalled();
   });
 
@@ -1971,7 +1969,6 @@ describe('analyze-context-fetchers — the stored cone', () => {
 
       const result = await fetchPreMarketContext(
         '2026-11-27',
-        {},
         undefined,
         undefined,
         ASOF,
@@ -1989,7 +1986,6 @@ describe('analyze-context-fetchers — the stored cone', () => {
 
       await fetchPreMarketContext(
         '2026-11-27',
-        {},
         undefined,
         undefined,
         undefined,
@@ -2003,7 +1999,6 @@ describe('analyze-context-fetchers — the stored cone', () => {
 
       const result = await fetchPreMarketContext(
         '2026-11-27',
-        {},
         6610,
         6600,
         ASOF,
@@ -2018,7 +2013,6 @@ describe('analyze-context-fetchers — the stored cone', () => {
 
       const upperSent = await fetchPreMarketContext(
         '2026-11-27',
-        {},
         6610,
         undefined,
         ASOF,
@@ -2026,7 +2020,6 @@ describe('analyze-context-fetchers — the stored cone', () => {
       coneSql([CONE_ROW]);
       const lowerSent = await fetchPreMarketContext(
         '2026-11-27',
-        {},
         undefined,
         6600,
         ASOF,
@@ -2044,7 +2037,6 @@ describe('analyze-context-fetchers — the stored cone', () => {
 
       const result = await fetchPreMarketContext(
         '2026-11-27',
-        {},
         undefined,
         undefined,
         ASOF,
@@ -2064,7 +2056,6 @@ describe('analyze-context-fetchers — the stored cone', () => {
 
       const result = await fetchPreMarketContext(
         '2026-11-27',
-        {},
         undefined,
         undefined,
         asOf,
@@ -2076,84 +2067,177 @@ describe('analyze-context-fetchers — the stored cone', () => {
     });
   });
 
-  describe('fetchPreMarketContext, the overnight gap block', () => {
-    const PM_ROW = { esOvernightHigh: 5710 };
+  describe('fetchPreMarketContext, the 8:30 CT bars', () => {
+    const PM_ROW = {
+      globexHigh: 5710,
+      globexLow: 5690,
+      globexClose: 5700,
+      globexVwap: 5701,
+      savedAt: '2026-11-27T13:00:00.000Z',
+    };
+    const FIRST_MINUTE = { spx830: 6605, es830: 6615.5 };
+    const NO_BARS = { spx830: null, es830: null };
 
     /** No stored cone, then the day's pre_market_data row. */
-    function pmSql() {
+    function pmSql(pmRows: unknown[] = [{ pre_market_data: PM_ROW }]) {
       const sql = vi
         .fn()
         .mockResolvedValueOnce([])
-        .mockResolvedValueOnce([{ pre_market_data: PM_ROW }]);
+        .mockResolvedValueOnce(pmRows);
       vi.mocked(getDb).mockReturnValue(sql as never);
       return sql;
     }
 
-    it('builds the gap block from the pre-market row, the cash open and the cone the client sent', async () => {
-      pmSql();
+    const passthrough = <T>(fn: () => Promise<T>): Promise<T> => fn();
 
-      const result = await fetchPreMarketContext(
+    beforeEach(() => {
+      // clearAllMocks keeps implementations, so each test starts from this.
+      vi.mocked(readFirstMinute).mockReset();
+      vi.mocked(readFirstMinute).mockResolvedValue(FIRST_MINUTE);
+      vi.mocked(withDbRetry).mockImplementation(passthrough);
+    });
+
+    it('runs the 8:30 read through withDbRetry with 2 retries and a 10 s attempt bound', async () => {
+      pmSql();
+      // Which withDbRetry calls ran the 8:30 read, and with what bounds: the
+      // pre-market read beside it is wrapped too, so the call is told apart by
+      // what its function did.
+      const wrapped: Array<{ retries: unknown; timeoutMs: unknown }> = [];
+      vi.mocked(withDbRetry).mockImplementation((async (
+        fn: () => Promise<unknown>,
+        retries?: number,
+        timeoutMs?: number,
+      ) => {
+        const before = vi.mocked(readFirstMinute).mock.calls.length;
+        const result = await fn();
+        if (vi.mocked(readFirstMinute).mock.calls.length > before) {
+          wrapped.push({ retries, timeoutMs });
+        }
+        return result;
+      }) as typeof withDbRetry);
+
+      await fetchPreMarketContext(
         '2026-11-27',
-        { spx: 6605, prevClose: 6590 },
-        6610,
-        6600,
+        undefined,
+        undefined,
         undefined,
       );
 
-      expect(formatOvernightForClaude).toHaveBeenCalledOnce();
-      expect(formatOvernightForClaude).toHaveBeenCalledWith({
-        preMarket: PM_ROW,
-        cashOpen: 6605,
-        prevClose: 6590,
-        coneUpper: 6610,
-        coneLower: 6600,
-      });
-      expect(result.overnightGapContext).toBe('overnight');
+      expect(wrapped).toEqual([{ retries: 2, timeoutMs: 10_000 }]);
+    });
+
+    it('reads the 8:30 bars on the same database handle, for the date, and returns them with the row', async () => {
+      const sql = pmSql();
+
+      const result = await fetchPreMarketContext(
+        '2026-11-27',
+        undefined,
+        undefined,
+        undefined,
+      );
+
+      expect(readFirstMinute).toHaveBeenCalledOnce();
+      expect(readFirstMinute).toHaveBeenCalledWith(
+        sql,
+        '2026-11-27',
+        undefined,
+      );
+      expect(result.firstMinute).toEqual(FIRST_MINUTE);
       expect(result.preMarketRow).toEqual(PM_ROW);
     });
 
-    it('hands the formatter null bounds when no cone is sent or stored', async () => {
+    it('hands the entry time to the 8:30 read as a Date, so a backtest sees no bar that had not closed', async () => {
+      const sql = pmSql();
+
+      await fetchPreMarketContext('2026-11-27', undefined, undefined, ASOF);
+
+      expect(readFirstMinute).toHaveBeenCalledWith(
+        sql,
+        '2026-11-27',
+        new Date(ASOF),
+      );
+    });
+
+    it('takes the prints the 8:30 read answers, one missing included', async () => {
       pmSql();
+      vi.mocked(readFirstMinute).mockResolvedValue({
+        spx830: null,
+        es830: 6615.5,
+      });
 
       const result = await fetchPreMarketContext(
         '2026-11-27',
-        { spx: 6605, prevClose: 6590 },
         undefined,
         undefined,
         undefined,
       );
 
-      expect(formatOvernightForClaude).toHaveBeenCalledWith({
-        preMarket: PM_ROW,
-        cashOpen: 6605,
-        prevClose: 6590,
-        coneUpper: null,
-        coneLower: null,
-      });
-      expect(result.overnightGapContext).toBe('overnight');
+      expect(result.firstMinute).toEqual({ spx830: null, es830: 6615.5 });
     });
 
     it.each([
-      ['no cash open', { prevClose: 6590 }],
-      ['no previous close', { spx: 6605 }],
+      ['no row', []],
+      ['a row with a null payload', [{ pre_market_data: null }]],
     ])(
-      'builds no gap block with %s, but still returns the pre-market row',
-      async (_label, context) => {
-        pmSql();
+      'makes no 8:30 read, and hands back no prints, with %s',
+      async (_label, pmRows) => {
+        pmSql(pmRows);
 
         const result = await fetchPreMarketContext(
           '2026-11-27',
-          context,
           undefined,
           undefined,
           undefined,
         );
 
-        expect(formatOvernightForClaude).not.toHaveBeenCalled();
-        expect(result.overnightGapContext).toBeNull();
-        expect(result.preMarketRow).toEqual(PM_ROW);
+        expect(readFirstMinute).not.toHaveBeenCalled();
+        expect(result.preMarketRow).toBeNull();
+        expect(result.firstMinute).toEqual(NO_BARS);
       },
     );
+
+    it('logs and captures a rejected 8:30 read, keeps the pre-market row, and hands back no prints', async () => {
+      pmSql();
+      const failure = new Error('futures_bars boom');
+      vi.mocked(readFirstMinute).mockRejectedValue(failure);
+
+      const result = await fetchPreMarketContext(
+        '2026-11-27',
+        6610,
+        6600,
+        undefined,
+      );
+
+      expect(logger.error).toHaveBeenCalledWith(
+        { err: failure },
+        'Failed to read the 8:30 CT ES and SPX bars',
+      );
+      expect(Sentry.captureException).toHaveBeenCalledWith(failure);
+      expect(result.preMarketRow).toEqual(PM_ROW);
+      expect(result.firstMinute).toEqual(NO_BARS);
+      // The cone the client sent still comes through.
+      expect(result.straddleConeUpper).toBe(6610);
+      expect(result.straddleConeLower).toBe(6600);
+    });
+
+    it('does not report the pre-market read as failed when only the 8:30 read fails', async () => {
+      pmSql();
+      vi.mocked(readFirstMinute).mockRejectedValue(new Error('boom'));
+
+      await fetchPreMarketContext(
+        '2026-11-27',
+        undefined,
+        undefined,
+        undefined,
+      );
+
+      expect(logger.error).toHaveBeenCalledOnce();
+      expect(logger.error).not.toHaveBeenCalledWith(
+        expect.anything(),
+        'Failed to fetch pre-market data',
+      );
+      expect(Sentry.captureException).toHaveBeenCalledOnce();
+    });
   });
 });
 
