@@ -317,4 +317,24 @@ describe('fetch-nope handler', () => {
       error: 'UW 500',
     });
   });
+
+  it('returns 500 with a non-Error rejection reported by its text, captured raw, and writes nothing', async () => {
+    mockUwFetch.mockRejectedValueOnce('UW offline');
+
+    const res = mockResponse();
+    await handler(authorizedReq(), res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ job: 'fetch-nope', error: 'UW offline' });
+    expect(Sentry.captureException).toHaveBeenCalledWith('UW offline');
+    expect(mockQuery).not.toHaveBeenCalled();
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'fetch-nope',
+      expect.objectContaining({ status: 'error', message: 'UW offline' }),
+    );
+    expect(reportCronRun).not.toHaveBeenCalledWith(
+      'fetch-nope',
+      expect.objectContaining({ status: 'success' }),
+    );
+  });
 });

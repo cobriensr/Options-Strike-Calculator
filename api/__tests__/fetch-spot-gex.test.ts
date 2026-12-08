@@ -642,6 +642,41 @@ describe('fetch-spot-gex handler', () => {
     expect(new Set(texts).size).toBe(1);
   });
 
+  it('orders rows by their time field when start_time is absent, so the newest all-zero row is reported', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    vi.setSystemTime(AT_0940_ET);
+    // No start_time on either row: both are ordered by `time`. The older row
+    // is real, the newer one all-zero. Were `time` not read, both orderings
+    // would be NaN and the real 13:30 row would stay "newest".
+    stubFetch([
+      minute('13:30', { start_time: undefined }),
+      minute('13:31', { ...ZERO_VALUES, start_time: undefined }),
+    ]);
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      submitted: 1,
+      stored: 1,
+      zeroSkipped: 1,
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        newestTime: '2026-03-24T13:31:00.000Z',
+        newestIsZero: true,
+        zeroFrom: '2026-03-24T13:31:00.000Z',
+      }),
+      expect.stringContaining('all-zero'),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'fetch-spot-gex: the newest UW SPX spot-exposure row is all-zero, nothing stored (09:40 ET or later)',
+      'error',
+    );
+  });
+
   it('treats null, blank and missing columns as zero', async () => {
     process.env.UW_API_KEY = 'uwkey';
     stubFetch([

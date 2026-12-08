@@ -50,6 +50,7 @@ vi.mock('../_lib/axiom.js', () => ({
 }));
 
 import handler from '../cron/fetch-market-internals.js';
+import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
 import { schwabFetch } from '../_lib/schwab-fetch.js';
 import { reportCronRun } from '../_lib/axiom.js';
@@ -881,6 +882,44 @@ describe('fetch-market-internals (post-close settle)', () => {
       failure: 'schwab_error',
       error: 'socket hang up',
     });
+    expect(writtenFor(writes, '$ADD')).toHaveLength(5 * 390);
+  });
+
+  it('a fetch that rejects a non-Error is a failure of that symbol, reported by its text and captured raw', async () => {
+    const writes = recordWrites();
+    vi.mocked(schwabFetch).mockImplementation(((path: string) => {
+      if (path.includes('%24VOLD')) return Promise.reject('socket hang up');
+      const symbol = new URLSearchParams(path.split('?')[1]).get(
+        'symbol',
+      ) as InternalSymbol;
+      return Promise.resolve(
+        ok(SESSIONS.flatMap((d) => dayBars(d, seriesFor(symbol)))),
+      );
+    }) as never);
+
+    const out = (await call())._json as Body;
+
+    expect(out.status).toBe('partial');
+    expect(out.results.find((r) => r.symbol === '$VOLD')).toMatchObject({
+      failure: 'schwab_error',
+      error: 'socket hang up',
+    });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith('socket hang up', {
+      tags: {
+        cron: 'fetch-market-internals',
+        stage: 'schwab_error',
+        symbol: '$VOLD',
+      },
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        err: 'socket hang up',
+        symbol: '$VOLD',
+        failure: 'schwab_error',
+      }),
+      'fetch-market-internals: leg failed',
+    );
     expect(writtenFor(writes, '$ADD')).toHaveLength(5 * 390);
   });
 
