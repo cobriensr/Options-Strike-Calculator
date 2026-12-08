@@ -195,8 +195,14 @@ export default withCronCheckin('fetch-futures-snapshot', async (req, res) => {
 
     const durationMs = Date.now() - startTime;
 
+    // A symbol read that failed while another stored is a partial run (the
+    // all-failed run answered 500 above); a stale feed is still an error.
+    let status = 'ok';
+    if (feedStale) status = 'error';
+    else if (errors.length > 0) status = 'partial';
+
     await reportCronRun('fetch-futures-snapshot', {
-      status: feedStale ? 'error' : 'ok',
+      status,
       feedStale,
       stored: snapshots.length,
       skipped: FUTURES_SYMBOLS.length - snapshots.length,

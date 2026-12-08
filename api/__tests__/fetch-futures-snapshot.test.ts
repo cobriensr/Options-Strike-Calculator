@@ -51,6 +51,7 @@ vi.mock('../../src/utils/timezone.js', () => ({
 import handler from '../cron/fetch-futures-snapshot.js';
 import { cronGuard, isMarketOpen } from '../_lib/api-helpers.js';
 import { reportCronRun } from '../_lib/axiom.js';
+import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
 
 const MARKET_TIME = new Date('2026-04-03T16:00:00.000Z');
@@ -491,6 +492,47 @@ describe('fetch-futures-snapshot handler', () => {
     });
   });
 
+  it('reports error, not partial, when the feed is stale and another symbol read also failed', async () => {
+    openCashSession();
+    setupSqlDispatch({
+      ES: makeSymbolData({
+        latestClose: '7752.75',
+        latestTs: '2026-04-03T15:30:00.000Z',
+      }),
+      NQ: makeSymbolData({ latestClose: '20500' }),
+    });
+    const originalImpl = mockSql.getMockImplementation()!;
+    mockSql.mockImplementation(
+      (strings: TemplateStringsArray, ...values: unknown[]) => {
+        if (
+          values.includes('CL') &&
+          strings.join('').includes('ORDER BY ts DESC LIMIT 1')
+        ) {
+          return Promise.reject(new Error('connection reset'));
+        }
+        return originalImpl(strings, ...values);
+      },
+    );
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    // A stale ES/NQ feed is the louder fault: the failed CL read does not
+    // soften the run to `partial`.
+    expect(res._status).toBe(503);
+    expect(insertedSymbols()).toEqual(['NQ']);
+    expect(reportCronRun).toHaveBeenCalledOnce();
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'fetch-futures-snapshot',
+      expect.objectContaining({
+        status: 'error',
+        feedStale: true,
+        stored: 1,
+        errorsCount: 1,
+      }),
+    );
+  });
+
   it('does not alert when ES and NQ are both fresh', async () => {
     openCashSession();
     setupSqlDispatch({
@@ -705,6 +747,69 @@ describe('fetch-futures-snapshot handler', () => {
       expect.objectContaining({ message: 'connection reset' }),
     );
     expect(insertedSymbols()).toEqual(['ES']);
+    // One symbol failed while another stored: a partial run, not an `ok` one.
+    expect(reportCronRun).toHaveBeenCalledOnce();
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'fetch-futures-snapshot',
+      expect.objectContaining({
+        status: 'partial',
+        feedStale: false,
+        stored: 1,
+        errorsCount: 1,
+      }),
+    );
+  });
+
+  it('names a symbol whose query rejects a non-Error as Unknown error, and still sends the raw reason to Sentry and the log', async () => {
+    setupSqlDispatch({
+      ES: makeSymbolData({ latestClose: '5700' }),
+      NQ: makeSymbolData({ latestClose: '20500' }),
+      ZN: null,
+      RTY: null,
+      CL: null,
+      GC: null,
+    });
+
+    const originalImpl = mockSql.getMockImplementation()!;
+    mockSql.mockImplementation(
+      (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const symbol = values.find((v) => typeof v === 'string' && v === 'NQ');
+        if (
+          symbol === 'NQ' &&
+          strings.join('').includes('ORDER BY ts DESC LIMIT 1')
+        ) {
+          return Promise.reject('feed gone');
+        }
+        return originalImpl(strings, ...values);
+      },
+    );
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    expect(res._status).toBe(200);
+    const json = res._json as {
+      stored: number;
+      errors: string[] | undefined;
+    };
+    expect(json.stored).toBe(1);
+    // The response text drops the string reason; Sentry and the log keep it.
+    expect(json.errors).toEqual(['NQ: Unknown error']);
+    expect(Sentry.captureException).toHaveBeenCalledWith('feed gone');
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ symbol: 'NQ', err: 'feed gone' }),
+      'Snapshot failed',
+    );
+    expect(insertedSymbols()).toEqual(['ES']);
+    expect(reportCronRun).toHaveBeenCalledOnce();
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'fetch-futures-snapshot',
+      expect.objectContaining({
+        status: 'partial',
+        stored: 1,
+        errorsCount: 1,
+      }),
+    );
   });
 
   // ── Null change values ────────────────────────────────────
@@ -833,6 +938,44 @@ describe('fetch-futures-snapshot handler', () => {
         message: 'upsert failed',
         error: 'upsert failed',
         durationMs: expect.any(Number),
+      }),
+    );
+  });
+
+  it('reports a non-Error upsert rejection by its text as the Axiom message', async () => {
+    setupSqlDispatch({
+      ES: makeSymbolData({ latestClose: '5700' }),
+      NQ: null,
+      ZN: null,
+      RTY: null,
+      CL: null,
+      GC: null,
+    });
+
+    const originalImpl = mockSql.getMockImplementation()!;
+    mockSql.mockImplementation(
+      (strings: TemplateStringsArray, ...values: unknown[]) => {
+        if (strings.join('').includes('INSERT INTO futures_snapshots')) {
+          return Promise.reject('upsert string');
+        }
+        return originalImpl(strings, ...values);
+      },
+    );
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal error' });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith('upsert string');
+    expect(reportCronRun).toHaveBeenCalledTimes(1);
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'fetch-futures-snapshot',
+      expect.objectContaining({
+        status: 'error',
+        message: 'upsert string',
+        error: 'upsert string',
       }),
     );
   });
