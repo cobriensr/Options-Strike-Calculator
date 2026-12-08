@@ -51,13 +51,14 @@
  * call per run, shared by both symbols, gives the ratio if the index traded
  * within 30 s of the run.
  *
- * Fences. Every write is a `bulkUpsert` through the revision log
- * (index_candles_1m_revisions, writer 'fetch-spx-candles-1m'): a row is
- * rewritten, and logged, only when a value differs. Schwab rows never
- * overwrite a NULL-source row (written before migration #216, the history
- * runbooks' to change); fallback rows only overwrite 'etf_live', so a slow or
- * overlapping run never replaces a Schwab row; demotions only overwrite
- * 'schwab'.
+ * Fences. Every write goes through `writeIndexRows` (index-candles-write.ts,
+ * shared with the nightly settle), a `bulkUpsert` through the revision log
+ * (index_candles_1m_revisions, writer 'fetch-spx-candles-1m', the name the
+ * settle reads its first session by): a row is rewritten, and logged, only
+ * when a value differs. Schwab rows never overwrite a NULL-source row (written
+ * before migration #216, the history runbooks' to change); fallback rows only
+ * overwrite 'etf_live', so a slow or overlapping run never replaces a Schwab
+ * row; demotions only overwrite 'schwab'.
  *
  * Status. 'error' (500) on a Schwab login lapse, with reason
  * 'schwab_logged_out', even when fallback bars were written: the owner has
@@ -109,12 +110,14 @@ import {
   withRetry,
   type ApiResult,
 } from '../_lib/api-helpers.js';
-import { bulkUpsert } from '../_lib/bulk-upsert.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import { sessionWindowIso } from '../_lib/closed-buckets.js';
 import { alertOncePerSession } from '../_lib/index-candle-alerts.js';
 import {
-  INDEX_ROW_COLUMNS,
+  INDEX_DB_ATTEMPT_TIMEOUT_MS,
+  writeIndexRows,
+} from '../_lib/index-candles-write.js';
+import {
   INDEX_SYMBOLS,
   closedSchwabBars,
   regularMinutes,
@@ -151,10 +154,10 @@ import {
   type SettleCandle,
 } from '../_lib/schwab-minute-bars.js';
 
+// A literal, not LIVE_WRITER: the cron-schedules test reads the job name from
+// this file. Its own test checks the two are equal, since the settle finds
+// its floor in the revision log by that name.
 const JOB = 'fetch-spx-candles-1m';
-
-// Per-attempt budget for each Neon call (the stored-rows read, each write).
-const DB_ATTEMPT_TIMEOUT_MS = 10_000;
 
 const MINUTE_MS = 60_000;
 
@@ -176,17 +179,6 @@ const BEFORE_OPEN = 'before_open';
 type SchwabFailure = typeof LOGGED_OUT | typeof SCHWAB_ERROR;
 
 type RunStatus = 'ok' | 'partial' | 'error';
-
-/** Columns a conflicting row takes from the write. */
-const UPDATE_COLUMNS = [
-  'open',
-  'high',
-  'low',
-  'close',
-  'volume',
-  'market_time',
-  'source',
-] as const satisfies readonly (keyof IndexBarRow)[];
 
 /** Which stored rows each write may overwrite (see the header). */
 const SCHWAB_FENCE = 'index_candles_1m.source IS NOT NULL';
@@ -350,7 +342,7 @@ async function loadStoredRows(
         AND market_time = 'r'
     `,
     2,
-    DB_ATTEMPT_TIMEOUT_MS,
+    INDEX_DB_ATTEMPT_TIMEOUT_MS,
   )) as StoredRowDb[];
 
   const bySymbol: Record<StoredSymbol, Map<number, StoredBar>> = {
@@ -642,24 +634,12 @@ function writeRows(
   rows: readonly IndexBarRow[],
   fence: string,
 ) {
-  return withDbRetry(
-    () =>
-      bulkUpsert({
-        sql,
-        table: 'index_candles_1m',
-        columns: INDEX_ROW_COLUMNS,
-        rows,
-        conflictTarget: '(symbol, date, timestamp)',
-        conflictUpdateColumns: UPDATE_COLUMNS,
-        conflictWhere: fence,
-        revisionLog: { table: 'index_candles_1m_revisions', writer: JOB },
-      }),
-    2,
-    DB_ATTEMPT_TIMEOUT_MS,
-  ).catch((err: unknown) => {
-    metrics.increment('fetch_spx_candles_1m.store_error');
-    throw err;
-  });
+  return writeIndexRows(sql, rows, { fence, writer: JOB }).catch(
+    (err: unknown) => {
+      metrics.increment('fetch_spx_candles_1m.store_error');
+      throw err;
+    },
+  );
 }
 
 /** Seconds from the newest of `rows`' bar close to `wroteAtMs`, one decimal; null for no rows. */

@@ -93,6 +93,7 @@ import { Sentry, metrics } from '../_lib/sentry.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import { DeadlineError, withDeadline } from '../_lib/minute-boundary.js';
 import { parsePriceHistory } from '../_lib/schwab-minute-bars.js';
+import { LIVE_WRITER } from '../_lib/index-candles-write.js';
 
 const actualBoundary = await vi.importActual<
   typeof import('../_lib/minute-boundary.js')
@@ -649,6 +650,16 @@ describe('fetch-spx-candles-1m handler', () => {
       volume: 2014,
       source: 'schwab',
     });
+  });
+
+  it('writes its revisions as LIVE_WRITER, the name the settle finds its floor by', async () => {
+    // The settle reads the first switched session from the revision log by
+    // this writer: a renamed job would leave its floor NULL for good.
+    await run();
+
+    expect(writeCalls().length).toBeGreaterThan(0);
+    for (const w of writeCalls()) expect(w.params.at(-1)).toBe(LIVE_WRITER);
+    expect(vi.mocked(reportCronRun).mock.calls[0]![0]).toBe(LIVE_WRITER);
   });
 
   it('never writes the Schwab bar of the minute the clock is in', async () => {
