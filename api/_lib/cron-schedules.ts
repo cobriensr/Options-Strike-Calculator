@@ -577,6 +577,17 @@ export const SCHEDULE_MAP: Record<string, CronMonitorConfig> = {
     checkinMargin: DEFAULT_MARGIN,
     maxRuntime: DEFAULT_MAX_RUNTIME,
   },
+  // Once a weekday after the close (16:10 ET in winter, 17:10 ET in summer):
+  // the nightly settle of index_candles_1m from Schwab's own bars, a fill pass
+  // on the run's session and a full replace of the 5 sessions before it
+  // (docs/superpowers/specs/2026-12-05-index-candles-schwab-design.md,
+  // section 4). A daily job keeps the default failure threshold of 1: one
+  // miss or one error check-in is a night without a settle.
+  'settle-index-candles': {
+    schedule: '10 21 * * 1-5',
+    checkinMargin: DEFAULT_MARGIN,
+    maxRuntime: DEFAULT_MAX_RUNTIME,
+  },
   'takeit-fill-shap': {
     // Every 2 min in the 13-21 UTC window: SHAP top features for scored
     // Lottery and Silent Boom alerts. Skipped ticks check in via the

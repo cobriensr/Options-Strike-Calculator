@@ -94,6 +94,10 @@
       "schedule": "* 13-21 * * 1-5"
     },
     {
+      "path": "/api/cron/settle-index-candles",
+      "schedule": "10 21 * * 1-5"
+    },
+    {
       "path": "/api/cron/fetch-market-internals",
       "schedule": "30 22 * * 1-5"
     },

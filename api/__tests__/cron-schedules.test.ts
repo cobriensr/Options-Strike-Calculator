@@ -284,6 +284,11 @@ const DST_ASYMMETRIC_CRONS: Record<string, string> = {
     'One run a day at 14:30 UTC (10:30 EDT, 09:30 EST). OI is the prior ' +
     "day's settled figure, so either time gets the same data, and the day's " +
     'first fetch is kept.',
+  'settle-index-candles':
+    'One run a day at 21:10 UTC: 16:10 ET in EST, 17:10 ET in EDT, both after ' +
+    "the close. The settle is the same at either time: Schwab's bars are " +
+    'final by 15:01:30 CT (the 12-07 probe), and the 5 sessions before the ' +
+    "run's date are a night old or more.",
 };
 
 /** ET minute-of-day as HH:MM, for readable failures. */
