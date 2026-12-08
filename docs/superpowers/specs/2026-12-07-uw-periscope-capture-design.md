@@ -317,8 +317,11 @@ flushes. `_flush`, `_on_tick` and the drain all run one at a time, so no lock is
 - **Finalize** a snapshot:
   - `closed`: its `has_more = false` frame arrives;
   - `superseded`: rule 2 above;
-  - `stale`: in flight longer than `INFLIGHT_STALE_S` (from `first_frame_at`), checked
-    by the reaper in `_on_tick` and at the start of every `_flush`;
+  - `stale`: in flight longer than `INFLIGHT_STALE_S`, counted from when it went in
+    flight (its first frame, or the frame that re-opened it under rule 3; as built,
+    `inflight_since`), checked by the reaper in `_on_tick` and at the start of every
+    `_flush`. Counting a re-opened snapshot from its original first frame would cut it
+    again at the next tick. `first_frame_at` keeps the original first receipt;
   - `drain`: shutdown (below).
   - Rules 1–4 keep at most one snapshot in flight per ticker (rule 2 finalizes every
     older one; rules 1 and 3 only touch the newest key), so no separate cap is needed;
@@ -708,6 +711,15 @@ before `WS_CHANNELS` (or uw-stream crash-loops).
    owner, throttled to once per 30 minutes)? Without it a repeat alert reaches no one.
    Default until answered: the alerts fire at level `error` and only the first one of
    each issue emails.
+8. **Owner:** should `complete` also require `total_rows > 0`? Default: no. A snapshot
+   inside the window with no stored rows raises the incomplete alert instead (Task 4
+   review).
+9. **Owner:** keep the four global channels off Periscope's socket in the shard layout
+   itself? They fold onto the first family shard with room, which today is option_trades
+   (41 + 4 = 45). One more Lottery ticker or one more global would put them on
+   Periscope's shard. Default: the self-heal binds only to a Periscope-only shard, and
+   otherwise stays off and reports at boot. Changing the layout instead could add a 10th
+   socket, at UW's cap.
 
 ## Left to the builder
 
