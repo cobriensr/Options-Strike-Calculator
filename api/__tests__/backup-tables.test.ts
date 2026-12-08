@@ -72,16 +72,17 @@ const BACKUP_TIME = new Date('2027-03-28T05:00:00.000Z');
 const TEST_DSN =
   'https://abcdef0123456789@o111111.ingest.us.sentry.io/4511060900642816';
 
-// The export order is policy, so it is pinned whole. The three revision
-// tables come first: once UW restates a value the first-seen number cannot be
-// fetched again, so they are the only copy and must land before anything slow
-// can starve them. The rest run smallest to largest, so a spent budget costs
-// the biggest, re-derivable tables first. strike_exposures (74M rows) is
-// absent on purpose.
+// The export order is policy, so it is pinned whole. The four revision
+// tables come first: once UW restates a value (or a bar is rewritten) the
+// first-seen number cannot be fetched again, so they are the only copy and
+// must land before anything slow can starve them. The rest run smallest to
+// largest, so a spent budget costs the biggest, re-derivable tables first.
+// strike_exposures (74M rows) is absent on purpose.
 const TABLE_ORDER = [
   'flow_data_revisions',
   'nope_ticks_revisions',
   'vega_flow_etf_revisions',
+  'index_candles_1m_revisions',
   'market_snapshots',
   'analyses',
   'outcomes',
@@ -270,12 +271,13 @@ describe('backup-tables handler', () => {
     ]);
   });
 
-  it('backs up the three revision tables first and the largest table last', async () => {
+  it('backs up the four revision tables first and the largest table last', async () => {
     await runBackup();
 
     const order = mockSql.unsafe.mock.calls.map(([name]) => name);
-    expect(order.slice(0, 3).sort()).toEqual([
+    expect(order.slice(0, 4).sort()).toEqual([
       'flow_data_revisions',
+      'index_candles_1m_revisions',
       'nope_ticks_revisions',
       'vega_flow_etf_revisions',
     ]);
@@ -301,7 +303,7 @@ describe('backup-tables handler', () => {
 
   // ── Happy path: successful backup ─────────────────────────
 
-  it('exports all 16 tables and returns expected response shape', async () => {
+  it('exports all 17 tables and returns expected response shape', async () => {
     const fakeRow = { id: 1, name: 'test' };
     mockSql.mockResolvedValue([fakeRow]);
 
@@ -311,7 +313,7 @@ describe('backup-tables handler', () => {
 
     const json = res._json as Record<string, unknown>;
     expect(json.date).toBe('2027-03-28');
-    expect(json.totalRows).toBe(16); // 1 row x 16 tables
+    expect(json.totalRows).toBe(17); // 1 row x 17 tables
     expect(json.pruned).toBe(0);
     expect(json.status).toBe('ok');
     expect(json.errors).toBeUndefined();
@@ -319,12 +321,12 @@ describe('backup-tables handler', () => {
     expect(json.unfinished).toBeUndefined();
     expect(json.pruneSkipped).toBeUndefined();
 
-    // All 16 tables should appear in results
+    // All 17 tables should appear in results
     const tables = json.tables as Record<
       string,
       { rows: number; bytes: number }
     >;
-    expect(Object.keys(tables)).toHaveLength(16);
+    expect(Object.keys(tables)).toHaveLength(17);
     expect(tables.market_snapshots).toEqual({
       rows: 1,
       bytes: expect.any(Number),
@@ -350,9 +352,9 @@ describe('backup-tables handler', () => {
 
     await runBackup();
 
-    // 16 tables = 16 tagged-template calls + 16 unsafe interpolations
-    expect(mockSql).toHaveBeenCalledTimes(16);
-    expect(mockSql.unsafe).toHaveBeenCalledTimes(16);
+    // 17 tables = 17 tagged-template calls + 17 unsafe interpolations
+    expect(mockSql).toHaveBeenCalledTimes(17);
+    expect(mockSql.unsafe).toHaveBeenCalledTimes(17);
     expect(mockSql.unsafe).toHaveBeenCalledWith('market_snapshots');
     expect(mockSql.unsafe).toHaveBeenCalledWith('schema_migrations');
     // The revision log (spec P0.8) is the only copy of a first-seen value.
@@ -360,6 +362,9 @@ describe('backup-tables handler', () => {
     // And so are the logs of vega_flow_etf and nope_ticks (spec P0.9).
     expect(mockSql.unsafe).toHaveBeenCalledWith('vega_flow_etf_revisions');
     expect(mockSql.unsafe).toHaveBeenCalledWith('nope_ticks_revisions');
+    // And the log of every bar index_candles_1m has overwritten: the values a
+    // bar was written with before the overwrite exist nowhere else.
+    expect(mockSql.unsafe).toHaveBeenCalledWith('index_candles_1m_revisions');
   });
 
   it('calls put() with correct path, options, and JSONL content', async () => {
@@ -401,8 +406,8 @@ describe('backup-tables handler', () => {
       ),
     ).toBe(false);
 
-    // 16 put calls total
-    expect(mockPut).toHaveBeenCalledTimes(16);
+    // 17 put calls total
+    expect(mockPut).toHaveBeenCalledTimes(17);
   });
 
   it('computes totalBytes correctly from JSONL content', async () => {
@@ -416,8 +421,8 @@ describe('backup-tables handler', () => {
     // exportTable. ASCII JSON: byteLength === string length; the
     // assertion stays stable across UTF-8 row payloads regardless.
     const expectedPerTable = Buffer.byteLength(JSON.stringify(row));
-    // 16 tables, each with one row
-    expect(json.totalBytes).toBe(expectedPerTable * 16);
+    // 17 tables, each with one row
+    expect(json.totalBytes).toBe(expectedPerTable * 17);
   });
 
   // SENTRY-EMERALD-DESERT-6T: Vercel Blob's put() rejects empty bodies
@@ -445,7 +450,7 @@ describe('backup-tables handler', () => {
       string,
       { rows: number; bytes: number }
     >;
-    expect(Object.keys(tables)).toHaveLength(16);
+    expect(Object.keys(tables)).toHaveLength(17);
     expect(tables.market_snapshots).toEqual({ rows: 0, bytes: 0 });
 
     // Happy path with no errors → status 'ok'
@@ -484,11 +489,11 @@ describe('backup-tables handler', () => {
     >;
     // The first table collected both pages: 50000 + 1 = 50001 rows.
     expect(tables[FIRST_TABLE]!.rows).toBe(50_001);
-    // Total = 50001 (first table) + 15 × 1 (every other table)
-    expect(json.totalRows).toBe(50_016);
-    // 17 sql calls total: 2 for the first table + 1 for each of the
-    // remaining 15 tables.
-    expect(mockSql).toHaveBeenCalledTimes(17);
+    // Total = 50001 (first table) + 16 × 1 (every other table)
+    expect(json.totalRows).toBe(50_017);
+    // 18 sql calls total: 2 for the first table + 1 for each of the
+    // remaining 16 tables.
+    expect(mockSql).toHaveBeenCalledTimes(18);
   });
 
   // ── Time budget ───────────────────────────────────────────
@@ -577,7 +582,7 @@ describe('backup-tables handler', () => {
     const res = await runBackup();
 
     expect(res._status).toBe(200);
-    expect(mockSql).toHaveBeenCalledTimes(16);
+    expect(mockSql).toHaveBeenCalledTimes(17);
     expect(Sentry.captureMessage).not.toHaveBeenCalled();
   });
 
@@ -681,9 +686,9 @@ describe('backup-tables handler', () => {
     };
     expect(json.unfinished).toEqual([FIRST_TABLE]);
     expect(json.skipped).toBeUndefined();
-    // The size cap does not end the run: the other 15 tables are backed up.
+    // The size cap does not end the run: the other 16 tables are backed up.
     expect(Object.keys(json.tables)).toEqual(TABLE_ORDER.slice(1));
-    expect(mockPut).toHaveBeenCalledTimes(15);
+    expect(mockPut).toHaveBeenCalledTimes(16);
     expect(
       mockPut.mock.calls.some(([path]) => String(path).includes(FIRST_TABLE)),
     ).toBe(false);
@@ -717,9 +722,9 @@ describe('backup-tables handler', () => {
     const json = res._json as Record<string, unknown>;
     expect(json.status).toBe('partial');
 
-    // 15 successful, 1 failed
+    // 16 successful, 1 failed
     const tables = json.tables as Record<string, unknown>;
-    expect(Object.keys(tables)).toHaveLength(15);
+    expect(Object.keys(tables)).toHaveLength(16);
     expect(tables.outcomes).toBeUndefined();
 
     // errors array should contain the failed table
@@ -742,8 +747,8 @@ describe('backup-tables handler', () => {
     );
     expect(Sentry.flush).toHaveBeenCalledTimes(1);
 
-    // put() should only be called 15 times (not for the failed table)
-    expect(mockPut).toHaveBeenCalledTimes(15);
+    // put() should only be called 16 times (not for the failed table)
+    expect(mockPut).toHaveBeenCalledTimes(16);
 
     // A backup that is missing a table must not delete the older ones: a
     // table that failed every week would lose its last good copy on the 5th.
@@ -781,9 +786,9 @@ describe('backup-tables handler', () => {
     expect(res._status).toBe(500);
     const json = res._json as Record<string, unknown>;
 
-    // 15 successful tables, 1 failed
+    // 16 successful tables, 1 failed
     const tables = json.tables as Record<string, unknown>;
-    expect(Object.keys(tables)).toHaveLength(15);
+    expect(Object.keys(tables)).toHaveLength(16);
 
     const errors = json.errors as string[];
     expect(errors).toHaveLength(1);
@@ -1035,11 +1040,11 @@ describe('backup-tables handler', () => {
       await runBackup();
 
       // The clock is frozen, so exactly the Blob deadline timers are armed for
-      // BLOB_DEADLINE_MS: 16 puts and the prune's list (nothing to delete).
+      // BLOB_DEADLINE_MS: 17 puts and the prune's list (nothing to delete).
       const deadlineTimers = setSpy.mock.calls.flatMap(([, delay], i) =>
         delay === BLOB_DEADLINE_MS ? [setSpy.mock.results[i]!.value] : [],
       );
-      expect(deadlineTimers).toHaveLength(17);
+      expect(deadlineTimers).toHaveLength(18);
       for (const timer of deadlineTimers) {
         expect(clearSpy).toHaveBeenCalledWith(timer);
       }
@@ -1052,7 +1057,7 @@ describe('backup-tables handler', () => {
   it.each(['list', 'del'] as const)(
     'aborts a %s still running at the Blob deadline and reports a pruning error',
     async (call) => {
-      // All 16 tables land; the clock reaches the deadline during the last
+      // All 17 tables land; the clock reaches the deadline during the last
       // query, so the prune's list (or del) gets 50 ms and then hangs. A del
       // needs something to delete, so list finds a stale folder.
       if (call === 'del') mockList.mockResolvedValue(STALE_BACKUP);
@@ -1078,7 +1083,7 @@ describe('backup-tables handler', () => {
         pruneSkipped?: boolean;
       };
       // Every table landed; only the prune failed.
-      expect(Object.keys(json.tables)).toHaveLength(16);
+      expect(Object.keys(json.tables)).toHaveLength(17);
       expect(json.status).toBe('partial');
       expect(json.pruneSkipped).toBeUndefined();
       expect(json.errors).toHaveLength(1);
@@ -1346,9 +1351,9 @@ describe('backup-tables handler', () => {
     // Nothing is reported as deleted, and the prune was attempted, not skipped.
     expect(json.pruned).toBe(0);
     expect(json.pruneSkipped).toBeUndefined();
-    // All 16 tables landed and only the prune failed: still 'partial'.
+    // All 17 tables landed and only the prune failed: still 'partial'.
     expect(json.status).toBe('partial');
-    expect(Object.keys(json.tables as object)).toHaveLength(16);
+    expect(Object.keys(json.tables as object)).toHaveLength(17);
 
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(

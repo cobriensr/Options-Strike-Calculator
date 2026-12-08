@@ -32,10 +32,10 @@ import { withCronCheckin } from '../_lib/cron-instrumentation.js';
 export const config = { maxDuration: 300 };
 
 // Priority order, not dependency order (the files are independent JSONL).
-// The three revision tables come first: once UW restates a value the
-// first-seen number cannot be fetched again, so they are the only copy and
-// must land before anything slow can starve them. The rest run smallest to
-// largest, so a spent time budget costs the biggest tables first.
+// The four revision tables come first: once UW restates a value (or a bar is
+// rewritten) the first-seen number cannot be fetched again, so they are the
+// only copy and must land before anything slow can starve them. The rest run
+// smallest to largest, so a spent time budget costs the biggest tables first.
 const TABLES = [
   // The revision log (spec P0.8): once UW restates a value, the first-seen number
   // cannot be fetched again, so this table is the only copy. `id` is its first
@@ -47,6 +47,11 @@ const TABLES = [
   // of every value stored from the migration on.
   'nope_ticks_revisions',
   'vega_flow_etf_revisions',
+  // The log of the values every index_candles_1m bar was written with (spec
+  // 2026-12-05-index-candles-schwab-design.md, migration #216): once a bar is
+  // overwritten the value it had cannot be fetched again, so this table is the
+  // only copy. `id` is its first column, so ORDER BY 1 pages it stably.
+  'index_candles_1m_revisions',
   'market_snapshots',
   'analyses',
   'outcomes',
@@ -508,7 +513,7 @@ export default withCronCheckin('backup-tables', async (req, res) => {
   );
 
   // 'partial' is any run with an error where at least one table landed. That
-  // includes a run where all 16 tables landed and only the prune failed.
+  // includes a run where all 17 tables landed and only the prune failed.
   // 'error' is a run where no table landed.
   const backedUp = Object.keys(results).length;
   let status: 'ok' | 'partial' | 'error' = 'ok';
