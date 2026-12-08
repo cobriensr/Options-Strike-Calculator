@@ -208,7 +208,11 @@ batch is empty) and after every flush `run()` performs. Guard it like `_safe_flu
 exception is captured (log + Sentry with the repo's tags, `component`, `channel`,
 `stage="on_tick"`), never kills `run()`; a `CancelledError` propagates. No existing
 handler overrides it, so their behaviour and tests don't change. The Neon-sleep design
-reuses this hook (Constraints).
+reuses this hook (Constraints). Amended after the Task 2 review: a tick runs every 2 s
+per handler, so a tick that fails on every call would send about 43,000 Sentry events a
+day. Every failure is logged, but Sentry gets the first per handler and then at most one
+per 10 minutes. The timed flush and the tick run after the `except TimeoutError` block,
+not inside it, so their errors don't carry the timeout as context.
 
 **Error frames.** Two shapes, handled differently:
 
