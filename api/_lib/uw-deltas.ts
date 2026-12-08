@@ -242,8 +242,13 @@ function rthOpenIsoFor(now: Date): string {
  * Population stddev — each per-bucket observation is treated as
  * a population sample of "bucket count at time K", not a sample from
  * a meta-distribution.
+ *
+ * Exported for its own table test only (coverage-gaps spec, 2026-12-06, "Fallbacks
+ * stay": a pure private helper may be exported for one). The `n === 0` guard
+ * is held up by the caller's non-zero-bucket gate, an invariant in another
+ * function, so it stays and the test pins it.
  */
-function populationStd(values: number[], mean: number): number {
+export function populationStd(values: number[], mean: number): number {
   const n = values.length;
   if (n === 0) return 0;
   let sumSq = 0;

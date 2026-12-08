@@ -81,7 +81,8 @@ export function uwEndpointTemplate(path: string): string {
       return 'other';
     }
   } else {
-    pathname = path.split(/[?#]/, 1)[0] ?? '';
+    const queryStart = path.search(/[?#]/);
+    pathname = queryStart === -1 ? path : path.slice(0, queryStart);
   }
   return pathname
     .split('/')

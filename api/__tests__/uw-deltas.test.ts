@@ -8,7 +8,15 @@ vi.mock('../_lib/db.js', () => ({
   getDb: vi.fn(() => mockSql),
   withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
 }));
+vi.mock('../_lib/logger.js', () => ({
+  default: { warn: vi.fn(), error: vi.fn(), info: vi.fn() },
+}));
+vi.mock('../_lib/sentry.js', () => ({
+  Sentry: { captureException: vi.fn() },
+}));
 
+import logger from '../_lib/logger.js';
+import { Sentry } from '../_lib/sentry.js';
 import {
   classifyDarkPoolVelocity,
   classifyEtfTide,
@@ -20,6 +28,7 @@ import {
   computeUwDeltas,
   computeWhaleFlowPositioning,
   formatUwDeltasForClaude,
+  populationStd,
 } from '../_lib/uw-deltas.js';
 
 /**
@@ -137,6 +146,51 @@ describe('computeDarkPoolVelocity', () => {
     mockSql.mockResolvedValueOnce([]);
     const result = await computeDarkPoolVelocity(FIXED_NOW);
     expect(result).toBeNull();
+  });
+
+  it('ignores a bucket outside the window or with a NaN index', async () => {
+    const buckets = [20, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2];
+    mockSql.mockResolvedValueOnce([
+      ...buckets.map((strike_count, bucket_index) => ({
+        bucket_index,
+        strike_count,
+      })),
+      { bucket_index: 13, strike_count: 99 },
+      { bucket_index: -1, strike_count: 99 },
+      { bucket_index: Number.NaN, strike_count: 99 },
+    ]);
+
+    const result = await computeDarkPoolVelocity(FIXED_NOW);
+
+    expect(result!.count5m).toBe(20);
+    expect(result!.baselineMean).toBeCloseTo(2.5, 12);
+    expect(result!.classification).toBe('SURGE');
+  });
+
+  // The real count is a COUNT(DISTINCT), so only a mock reaches a value this
+  // large: (MAX_VALUE - 2.5) / 0.5 overflows to Infinity.
+  it('returns null when the z-score overflows instead of reporting Infinity', async () => {
+    const buckets = [Number.MAX_VALUE, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2];
+    mockSql.mockResolvedValueOnce(
+      buckets.map((strike_count, bucket_index) => ({
+        bucket_index,
+        strike_count,
+      })),
+    );
+
+    expect(await computeDarkPoolVelocity(FIXED_NOW)).toBeNull();
+  });
+});
+
+describe('populationStd', () => {
+  it.each<[string, number[], number, number]>([
+    ['an empty array (guards the 0 / 0)', [], 0, 0],
+    ['one value', [5], 5, 0],
+    ['equal values', [4, 4, 4], 4, 0],
+    ['two values', [2, 4], 3, 1],
+    ['a spread of four', [1, 2, 3, 4], 2.5, Math.sqrt(1.25)],
+  ])('returns the population std of %s', (_label, values, mean, expected) => {
+    expect(populationStd(values, mean)).toBeCloseTo(expected, 12);
   });
 });
 
@@ -269,6 +323,27 @@ describe('computeGexIntradayDelta', () => {
     mockSql.mockResolvedValueOnce([]);
     expect(await computeGexIntradayDelta(FIXED_NOW)).toBeNull();
   });
+
+  // A NUMERIC column can hold NaN, and a bad value must not reach the prompt
+  // as a GexIntradayDelta with NaN fields.
+  it.each([
+    ['gex_open is NaN', { gex_open: 'NaN', gex_now: '1300000' }],
+    ['gex_now is NaN', { gex_open: '1000000', gex_now: 'NaN' }],
+    ['gex_open is not a number', { gex_open: 'abc', gex_now: '1300000' }],
+  ])('returns null when %s', async (_label, row) => {
+    mockSql.mockResolvedValueOnce([row]);
+    expect(await computeGexIntradayDelta(FIXED_NOW)).toBeNull();
+  });
+
+  // 1e-320 is a non-zero denormal, so (1 - 1e-320) / 1e-320 overflows. Only a
+  // mock reaches it: a real gamma_oi is never that small.
+  it.each([
+    ['a denormal opening value', { gex_open: '1e-320', gex_now: '1' }],
+    ['a huge move off a small base', { gex_open: '1e-308', gex_now: '1e308' }],
+  ])('returns null when the delta overflows (%s)', async (_label, row) => {
+    mockSql.mockResolvedValueOnce([row]);
+    expect(await computeGexIntradayDelta(FIXED_NOW)).toBeNull();
+  });
 });
 
 describe('classifyGexIntradayDelta', () => {
@@ -355,6 +430,41 @@ describe('computeWhaleFlowPositioning', () => {
 
   it('returns null when the query yields no rows', async () => {
     mockSql.mockResolvedValueOnce([]);
+    expect(await computeWhaleFlowPositioning(FIXED_NOW)).toBeNull();
+  });
+
+  it.each([
+    {
+      name: 'put_premium is null',
+      row: { call_premium: '6000000', put_premium: null },
+      call: 6_000_000,
+      put: 0,
+      classification: 'AGGRESSIVE_CALL_BIAS',
+    },
+    {
+      name: 'call_premium is null',
+      row: { call_premium: null, put_premium: '6000000' },
+      call: 0,
+      put: 6_000_000,
+      classification: 'AGGRESSIVE_PUT_BIAS',
+    },
+  ])('reads a null premium as 0 when $name', async (c) => {
+    mockSql.mockResolvedValueOnce([c.row]);
+
+    const result = await computeWhaleFlowPositioning(FIXED_NOW);
+
+    expect(result).toMatchObject({
+      callPremium: c.call,
+      putPremium: c.put,
+      classification: c.classification,
+    });
+  });
+
+  it.each([
+    ['call_premium is NaN', { call_premium: 'NaN', put_premium: '2000000' }],
+    ['put_premium is NaN', { call_premium: '10000000', put_premium: 'NaN' }],
+  ])('returns null when %s', async (_label, row) => {
+    mockSql.mockResolvedValueOnce([row]);
     expect(await computeWhaleFlowPositioning(FIXED_NOW)).toBeNull();
   });
 });
@@ -459,6 +569,44 @@ describe('computeEtfTideDivergence', () => {
   it('returns null when the query yields no rows', async () => {
     mockSql.mockResolvedValueOnce([]);
     expect(await computeEtfTideDivergence(FIXED_NOW)).toBeNull();
+  });
+
+  it('skips a tide with a null endpoint, which leaves that side missing', async () => {
+    mockSql.mockResolvedValueOnce([
+      { source: 'spy_etf_tide', first_flow: null, last_flow: '100000000' },
+      { source: 'qqq_etf_tide', first_flow: '0', last_flow: '-80000000' },
+    ]);
+    expect(await computeEtfTideDivergence(FIXED_NOW)).toBeNull();
+  });
+
+  // The ETF flows are ::float8, so a NaN comes back as a JS number.
+  it('skips a tide whose endpoint is NaN, which leaves that side missing', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        source: 'spy_etf_tide',
+        first_flow: Number.NaN,
+        last_flow: '100000000',
+      },
+      { source: 'qqq_etf_tide', first_flow: '0', last_flow: '-80000000' },
+    ]);
+    expect(await computeEtfTideDivergence(FIXED_NOW)).toBeNull();
+  });
+
+  // The real SQL filters `source IN (...)`, so only a mock sends a third one.
+  it('ignores a row whose source is neither the SPY nor the QQQ tide', async () => {
+    mockSql.mockResolvedValueOnce([
+      { source: 'spy_etf_tide', first_flow: '0', last_flow: '100000000' },
+      { source: 'dia_etf_tide', first_flow: '0', last_flow: '999999999' },
+      { source: 'qqq_etf_tide', first_flow: '0', last_flow: '-80000000' },
+    ]);
+
+    const result = await computeEtfTideDivergence(FIXED_NOW);
+
+    expect(result).toEqual({
+      spyDelta: 100_000_000,
+      qqqDelta: -80_000_000,
+      classification: 'SPY_LEADING_BULL',
+    });
   });
 });
 
@@ -569,6 +717,68 @@ describe('computeUwDeltas', () => {
     expect(result!.gex?.classification).toBe('STRENGTHENING');
     expect(result!.whaleFlow?.classification).toBe('AGGRESSIVE_CALL_BIAS');
     expect(result!.etfTide?.classification).toBe('SPY_LEADING_BULL');
+  });
+
+  // Each rejection logs a warning and sends the error to Sentry under its own
+  // signal tag, while the other three signals still come back.
+  it.each([
+    [
+      'dark_pool_velocity',
+      'darkPool',
+      'UW dark-pool velocity compute failed',
+      'dark_pool',
+    ],
+    ['gex_intraday', 'gex', 'UW GEX intraday delta compute failed', 'gex'],
+    [
+      'whale_flow',
+      'whaleFlow',
+      'UW whale-flow positioning compute failed',
+      'whale_flow',
+    ],
+    [
+      'etf_tide',
+      'etfTide',
+      'UW ETF tide divergence compute failed',
+      'etf_tide',
+    ],
+  ] as const)(
+    'reports a failed %s query by name and keeps the other three signals',
+    async (failing, field, warning, signal) => {
+      installHappyPath();
+      const happy = mockSql.getMockImplementation()!;
+      const boom = new Error(`${failing} down`);
+      mockSql.mockImplementation(
+        async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          if (classify(strings) === failing) throw boom;
+          return happy(strings, ...values);
+        },
+      );
+
+      const result = await computeUwDeltas(FIXED_NOW);
+
+      expect(result).not.toBeNull();
+      expect(result![field]).toBeNull();
+      const others = (
+        ['darkPool', 'gex', 'whaleFlow', 'etfTide'] as const
+      ).filter((f) => f !== field);
+      for (const other of others) expect(result![other]).not.toBeNull();
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { err: boom },
+        warning,
+      );
+      expect(Sentry.captureException).toHaveBeenCalledExactlyOnceWith(boom, {
+        tags: { module: 'uw-deltas', signal },
+      });
+    },
+  );
+
+  it('logs and captures nothing when every query answers', async () => {
+    installHappyPath();
+
+    await computeUwDeltas(FIXED_NOW);
+
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
   });
 
   it('returns top-level null when every signal is null', async () => {
@@ -702,6 +912,39 @@ describe('formatUwDeltasForClaude', () => {
     expect(out).toContain('QQQ ETF tide delta: $0\n');
     expect(out).not.toMatch(/[+-]0(\.0+)?%?$/m);
     expect(out).not.toMatch(/[+-]\$0$/m);
+  });
+
+  it('renders N/A for a missing GEX block and real numbers for the other three', () => {
+    const out = formatUwDeltasForClaude({
+      darkPool: {
+        count5m: 20,
+        baselineMean: 2.5,
+        baselineStd: 0.5,
+        zscore: 3.5,
+        classification: 'SURGE',
+      },
+      gex: null,
+      whaleFlow: {
+        callPremium: 10_000_000,
+        putPremium: 2_000_000,
+        netPremium: 8_000_000,
+        netRatio: 0.67,
+        classification: 'AGGRESSIVE_CALL_BIAS',
+      },
+      etfTide: {
+        spyDelta: 100_000_000,
+        qqqDelta: -80_000_000,
+        classification: 'SPY_LEADING_BULL',
+      },
+      computedAt: FIXED_NOW.toISOString(),
+    });
+
+    expect(out).toContain('GEX at open: N/A');
+    expect(out).toContain('GEX now: N/A');
+    expect(out).toContain('Delta %: N/A');
+    expect(out).toContain('Strikes active (last 5m): 20');
+    expect(out).toContain('Call premium (cumulative): $10.0M');
+    expect(out).toContain('SPY ETF tide delta: $100.0M');
   });
 
   it('renders N/A placeholders for partial coverage', () => {

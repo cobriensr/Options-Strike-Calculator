@@ -9,7 +9,7 @@
  * tests don't need to stub Upstash.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 
 const mockLogger = vi.hoisted(() => ({
   info: vi.fn(),
@@ -193,6 +193,76 @@ describe('uwFetchPaged', () => {
       { page: 1, prevLen: 1, prevLast: { id: 10 } },
       { page: 2, prevLen: 2, prevLast: { id: 20 } },
     ]);
+  });
+
+  describe('betweenPagesMs', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    // 7 is a delay nothing else in the run uses, so a spy on setTimeout
+    // filtered on it sees only this helper's sleep.
+    const sleeps = (calls: readonly (readonly unknown[])[]) =>
+      calls.filter((call) => call[1] === 7);
+
+    it('waits between pages, not after the empty page that ends the walk', async () => {
+      vi.useFakeTimers();
+      const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse([{ id: 1 }]))
+        .mockResolvedValueOnce(jsonResponse([{ id: 2 }]))
+        .mockResolvedValueOnce(jsonResponse([]));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const pending = uwFetchPaged<Row>({
+        apiKey: 'k',
+        buildPath: (p) => `/foo?p=${p}`,
+        maxPages: 3,
+        betweenPagesMs: 7,
+      });
+
+      // Page 0 is in; page 1 does not start before the 7 ms are up.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(6);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(7);
+
+      const result = await pending;
+      expect(result.rows).toEqual([{ id: 1 }, { id: 2 }]);
+      expect(result.pagesFetched).toBe(3);
+      expect(result.reachedPageCap).toBe(false);
+      // After page 0 and after page 1; none after the empty page.
+      expect(sleeps(timeoutSpy.mock.calls)).toHaveLength(2);
+    });
+
+    it('does not wait after the last page the cap allows', async () => {
+      vi.useFakeTimers();
+      const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse([{ id: 1 }, { id: 2 }]))
+        .mockResolvedValueOnce(jsonResponse([{ id: 3 }, { id: 4 }]));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const pending = uwFetchPaged<Row>({
+        apiKey: 'k',
+        buildPath: (p) => `/foo?p=${p}`,
+        maxPages: 2,
+        betweenPagesMs: 7,
+      });
+      await vi.advanceTimersByTimeAsync(7);
+
+      const result = await pending;
+      expect(result.rows).toHaveLength(4);
+      expect(result.pagesFetched).toBe(2);
+      expect(result.reachedPageCap).toBe(true);
+      // One wait, after page 0; none after the last allowed page.
+      expect(sleeps(timeoutSpy.mock.calls)).toHaveLength(1);
+    });
   });
 
   it('forwards apiKey to fetch via Authorization header', async () => {
