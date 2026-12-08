@@ -10,9 +10,10 @@
  * holidays.
  *
  * The floor. A run never touches a session before the first one the switched
- * live cron (fetch-spx-candles-1m) wrote: `MIN(date)` of its rows in the
- * revision log. Earlier sessions belong to the history runbooks and their
- * backups. With no such row yet the run does nothing.
+ * live cron wrote: `MIN(date)` of the revision-log rows whose writer is
+ * `LIVE_WRITER` (index-candles-write.ts, the live cron's job name). Earlier
+ * sessions belong to the history runbooks and their backups. With no such row
+ * yet the run does nothing.
  *
  * Two passes per symbol, from one /pricehistory request over every session in
  * play (`fetchWindow`), split by session (`sessionBars`):
@@ -27,7 +28,8 @@
  * The fill pass is written first, so a later failure can't hold back the
  * day's healed minutes from the 21:30 and 21:45 readers.
  *
- * Fences. Every write is a `bulkUpsert` through the revision log
+ * Fences. Every write goes through `writeIndexRows` (index-candles-write.ts,
+ * shared with the live cron), a `bulkUpsert` through the revision log
  * (index_candles_1m_revisions, writer 'settle-index-candles'), one statement
  * per symbol and session: a row is rewritten, and logged, only when a value
  * differs. The fill pass only overwrites 'etf_live' rows; the settle overwrites
@@ -52,8 +54,9 @@
  *     plan code fail the symbol and are captured once, tagged with it.
  *   - A rejected write fails the symbol, is captured, and stops its later
  *     writes; the other symbol still runs.
- *   - A throw from an alert is captured with stage 'monitoring' and does not
- *     fail the symbol: its rows already landed.
+ *   - A throw from an alert is captured with stage 'monitoring', on its own:
+ *     it stops neither the alerts after it nor the symbol, whose rows already
+ *     landed.
  * Status: `deriveCronStatus` over the two symbols ('error' when both failed),
  * then 'partial' when any session was incomplete.
  *
@@ -72,7 +75,6 @@ import logger from '../_lib/logger.js';
 import { getDb, withDbRetry } from '../_lib/db.js';
 import { neonDateStr } from '../_lib/db-date.js';
 import { schwabFetch, type ApiResult } from '../_lib/schwab-fetch.js';
-import { bulkUpsert } from '../_lib/bulk-upsert.js';
 import { isTradingDayET } from '../_lib/cron-helpers.js';
 import {
   deriveCronStatus,
@@ -90,7 +92,6 @@ import {
   type SettleFailureKind,
 } from '../_lib/schwab-minute-bars.js';
 import {
-  INDEX_ROW_COLUMNS,
   INDEX_SYMBOLS,
   type BarSource,
   type EtfBar,
@@ -104,29 +105,17 @@ import {
   type SettleSessionPlan,
 } from '../_lib/index-candles-settle.js';
 import { alertOncePerSession } from '../_lib/index-candle-alerts.js';
+import {
+  INDEX_DB_ATTEMPT_TIMEOUT_MS,
+  LIVE_WRITER,
+  writeIndexRows,
+} from '../_lib/index-candles-write.js';
 import { isTradingDay } from '../../src/data/marketHours.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
 
 const JOB = 'settle-index-candles';
 
-/** The live cron: its first row in the revision log sets the floor. */
-const LIVE_WRITER = 'fetch-spx-candles-1m';
-
-// Per-attempt budget for each Neon call (the three reads, each write).
-const DB_ATTEMPT_TIMEOUT_MS = 10_000;
-
 const LOGGED_OUT = 'schwab_logged_out';
-
-/** Columns a conflicting row takes from the write (the live cron's too). */
-const UPDATE_COLUMNS = [
-  'open',
-  'high',
-  'low',
-  'close',
-  'volume',
-  'market_time',
-  'source',
-] as const satisfies readonly (keyof IndexBarRow)[];
 
 /** Which stored rows each pass may overwrite (see the header). */
 const FILL_FENCE = "index_candles_1m.source = 'etf_live'";
@@ -264,7 +253,7 @@ async function readFloor(sql: RunInput['sql']): Promise<string | null> {
       WHERE writer = ${LIVE_WRITER}
     `,
     2,
-    DB_ATTEMPT_TIMEOUT_MS,
+    INDEX_DB_ATTEMPT_TIMEOUT_MS,
   )) as { floor: Date | string | null }[];
   // MIN over no rows is one row holding NULL.
   const floor = rows
@@ -292,7 +281,7 @@ async function readStored(
         AND market_time = 'r'
     `,
     2,
-    DB_ATTEMPT_TIMEOUT_MS,
+    INDEX_DB_ATTEMPT_TIMEOUT_MS,
   )) as StoredRowDb[];
 
   const byDay: RunInput['stored'] = new Map();
@@ -331,7 +320,7 @@ async function readEtf(
         AND timestamp < ${new Date(endMs).toISOString()}::timestamptz
     `,
     2,
-    DB_ATTEMPT_TIMEOUT_MS,
+    INDEX_DB_ATTEMPT_TIMEOUT_MS,
   )) as EtfRowDb[];
 
   const byDay: RunInput['etf'] = new Map();
@@ -416,21 +405,7 @@ async function writeRows(
   rows: readonly IndexBarRow[],
   fence: string,
 ): Promise<number> {
-  const counts = await withDbRetry(
-    () =>
-      bulkUpsert({
-        sql,
-        table: 'index_candles_1m',
-        columns: INDEX_ROW_COLUMNS,
-        rows,
-        conflictTarget: '(symbol, date, timestamp)',
-        conflictUpdateColumns: UPDATE_COLUMNS,
-        conflictWhere: fence,
-        revisionLog: { table: 'index_candles_1m_revisions', writer: JOB },
-      }),
-    2,
-    DB_ATTEMPT_TIMEOUT_MS,
-  );
+  const counts = await writeIndexRows(sql, rows, { fence, writer: JOB });
   return counts.inserted + counts.updated;
 }
 
@@ -479,32 +454,33 @@ async function writePlans(
   }
 }
 
+type Alert = Parameters<typeof alertOncePerSession>[0];
+
 /**
- * The owner alerts for one symbol, each once per session: every incomplete
- * session, and a revised or late-healed session only once it was written.
+ * The owner alerts for one symbol, each sent once per session: every
+ * incomplete session, and a revised or late-healed session only once it was
+ * written.
  */
-async function raiseAlerts(
+function alertsFor(
   symbol: StoredSymbol,
   incomplete: readonly SettlePlan[],
   written: readonly SettlePlan[],
-): Promise<void> {
-  for (const { day, plan } of incomplete) {
-    await alertOncePerSession({
-      cron: JOB,
-      kind: 'settle_incomplete',
-      symbol,
-      date: day,
-      message: `${JOB}: ${symbol} session ${day} is incomplete, nothing written (${plan.missing.length} minutes missing, ${plan.untrusted.length} untrusted)`,
-      extra: {
-        missing: isoList(plan.missing),
-        untrusted: isoList(plan.untrusted),
-        zeroBars: plan.zeroBars,
-      },
-    });
-  }
+): Alert[] {
+  const alerts: Alert[] = incomplete.map(({ day, plan }) => ({
+    cron: JOB,
+    kind: 'settle_incomplete',
+    symbol,
+    date: day,
+    message: `${JOB}: ${symbol} session ${day} is incomplete, nothing written (${plan.missing.length} minutes missing, ${plan.untrusted.length} untrusted)`,
+    extra: {
+      missing: isoList(plan.missing),
+      untrusted: isoList(plan.untrusted),
+      zeroBars: plan.zeroBars,
+    },
+  }));
   for (const { day, plan } of written) {
     if (plan.healed.length > 0) {
-      await alertOncePerSession({
+      alerts.push({
         cron: JOB,
         kind: 'late_healed',
         symbol,
@@ -514,13 +490,35 @@ async function raiseAlerts(
       });
     }
     if (plan.revisedSchwab.length > 0) {
-      await alertOncePerSession({
+      alerts.push({
         cron: JOB,
         kind: 'settle_revised',
         symbol,
         date: day,
         message: `${JOB}: ${symbol} session ${day}: the settle revised ${plan.revisedSchwab.length} stored Schwab bar(s) that live readers saw`,
         extra: { minutes: isoList(plan.revisedSchwab) },
+      });
+    }
+  }
+  return alerts;
+}
+
+/**
+ * Send each alert on its own. Monitoring only: one that throws is captured
+ * with stage 'monitoring' and stops neither the alerts after it nor the
+ * symbol, whose rows already landed.
+ */
+async function raiseAlerts(alerts: readonly Alert[]): Promise<void> {
+  for (const alert of alerts) {
+    try {
+      await alertOncePerSession(alert);
+    } catch (err) {
+      logger.warn(
+        { err, symbol: alert.symbol, kind: alert.kind },
+        `${JOB}: alert failed`,
+      );
+      Sentry.captureException(err, {
+        tags: { cron: JOB, stage: 'monitoring', symbol: alert.symbol },
       });
     }
   }
@@ -584,16 +582,7 @@ async function settleSymbol(
       sessionReport(s, s.plan.status === 'complete' ? 'settled' : 'incomplete'),
     );
 
-  // Monitoring only: the rows already landed, so a failure here is captured on
-  // its own and does not fail the symbol.
-  try {
-    await raiseAlerts(cfg.stored, incomplete, written);
-  } catch (err) {
-    logger.warn({ err, symbol: cfg.stored }, `${JOB}: alerts failed`);
-    Sentry.captureException(err, {
-      tags: { cron: JOB, stage: 'monitoring', symbol: cfg.stored },
-    });
-  }
+  await raiseAlerts(alertsFor(cfg.stored, incomplete, written));
   return report;
 }
 
@@ -650,7 +639,10 @@ export default withCronInstrumentation(
     const status = derived === 'success' && anyIncomplete ? 'partial' : derived;
     const loggedOut = failed.some((r) => r.failure === LOGGED_OUT);
     const totalStored = reports.reduce((n, r) => n + r.stored, 0);
-    const [spx, ndx] = reports;
+    // One key per symbol, `spx` and `ndx`, named from the report itself.
+    const bySymbol = Object.fromEntries(
+      reports.map((r) => [r.symbol.toLowerCase(), r]),
+    );
 
     ctx.logger.info(
       {
@@ -676,8 +668,7 @@ export default withCronInstrumentation(
         sessions,
         today,
         failureCount: failed.length,
-        spx,
-        ndx,
+        ...bySymbol,
       },
     };
   },

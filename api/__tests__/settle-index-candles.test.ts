@@ -728,6 +728,54 @@ describe('settle-index-candles', () => {
     expect(body.spx).toMatchObject({ filled: 0, unfilled: 0, settled: 5 });
   });
 
+  it('settles a half day in the window with its 210 rows', async () => {
+    // Tuesday 2026-12-01: the window holds Black Friday 11-27 (close 13:00
+    // ET) and skips Thanksgiving 11-26.
+    vi.setSystemTime(new Date('2026-12-01T21:10:00.000Z'));
+    const prior = [
+      '2026-11-23',
+      '2026-11-24',
+      '2026-11-25',
+      '2026-11-27',
+      '2026-11-30',
+    ];
+    const days = [...prior, '2026-12-01'];
+    queueReads({
+      floor: '2025-12-01',
+      stored: storedRows(days),
+      etf: etfRows(days),
+    });
+    // Schwab also answers flat bars after the half day's close (11-27 held
+    // 19 for SPX): out of the session, they neither add rows nor distrust it.
+    const answer = pricehistory('$SPX', days);
+    const close = Date.parse('2026-11-27T18:00:00.000Z'); // 13:00 ET
+    for (let k = 0; k < 19; k++) {
+      answer.data.candles.push({
+        open: 6100,
+        high: 6100,
+        low: 6100,
+        close: 6100,
+        volume: 0,
+        datetime: close + k * MIN,
+      });
+    }
+    schwabReturns({ $SPX: answer }, days);
+
+    const { body } = await run();
+
+    expect(body).toMatchObject({ status: 'success', sessions: days });
+    expect(writtenDays('SPX')).toEqual(prior);
+    const halfDay = decodeRows(writesFor('SPX')[3]!);
+    expect(halfDay[0]!.date).toBe('2026-11-27');
+    expect(halfDay).toHaveLength(210);
+    expect(halfDay.at(-1)!.timestamp).toBe('2026-11-27T17:59:00.000Z');
+    expect(body.spx.sessions[3]).toMatchObject({
+      date: '2026-11-27',
+      status: 'settled',
+      rows: 210,
+    });
+  });
+
   // ── What is written ──────────────────────────────────────────
 
   it('fences the fill pass to etf_live and the settle to non-NULL rows', async () => {
@@ -855,6 +903,41 @@ describe('settle-index-candles', () => {
     expect(Sentry.captureException).not.toHaveBeenCalled();
   });
 
+  it('a session Schwab returned no candles for is incomplete: nothing written, one alert', async () => {
+    schwabReturns({
+      $SPX: pricehistory('$SPX', SESSIONS, (day, _i, c) =>
+        day === '2026-12-03' ? null : c,
+      ),
+    });
+    queueReads();
+
+    const { body } = await run();
+
+    expect(writtenDays('SPX')).toEqual([
+      '2026-12-01',
+      '2026-12-02',
+      '2026-12-04',
+      '2026-12-07',
+    ]);
+    expect(writtenDays('NDX')).toEqual(PRIOR);
+    const [alert, ...rest] = alerts();
+    expect(rest).toEqual([]);
+    expect(alert).toMatchObject({
+      kind: 'settle_incomplete',
+      symbol: 'SPX',
+      date: '2026-12-03',
+    });
+    expect(alert!.message).toContain('390 minutes missing');
+    expect(alert!.extra.missing).toHaveLength(390);
+    expect(body.status).toBe('partial');
+    expect(body.spx.sessions[2]).toMatchObject({
+      date: '2026-12-03',
+      status: 'incomplete',
+      missing: 390,
+      haltMinutes: [],
+    });
+  });
+
   it('alerts revised schwab bars and late-healed days', async () => {
     queueReads({
       stored: storedRows(SESSIONS, (symbol, day, i, row) => {
@@ -909,6 +992,37 @@ describe('settle-index-candles', () => {
       expect.objectContaining({ message: 'alert store down' }),
       { tags: { cron: JOB, stage: 'monitoring', symbol: 'SPX' } },
     ]);
+  });
+
+  it('an alert that throws does not stop the next one', async () => {
+    // SPX 12-03 is incomplete (its alert goes first and throws); SPX 12-02
+    // heals three fallback bars, whose alert must still go out.
+    schwabReturns({
+      $SPX: pricehistory('$SPX', SESSIONS, (day, i, c) =>
+        day === '2026-12-03' && i === 100 ? null : c,
+      ),
+    });
+    queueReads({
+      stored: storedRows(SESSIONS, (symbol, day, i, row) =>
+        symbol === 'SPX' && day === '2026-12-02' && i >= 10 && i <= 12
+          ? { ...row, source: 'etf_live' }
+          : row,
+      ),
+    });
+    mockAlert.mockRejectedValueOnce(new Error('alert store down'));
+
+    const { body } = await run();
+
+    expect(alerts().map((a) => [a.kind, a.date])).toEqual([
+      ['settle_incomplete', '2026-12-03'],
+      ['late_healed', '2026-12-02'],
+    ]);
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(Sentry.captureException).mock.calls[0]![1]).toEqual({
+      tags: { cron: JOB, stage: 'monitoring', symbol: 'SPX' },
+    });
+    expect(body.spx).toMatchObject({ settled: 4, healed: 3 });
+    expect(body.spx.failure).toBeUndefined();
   });
 
   // ── Failures ─────────────────────────────────────────────────
