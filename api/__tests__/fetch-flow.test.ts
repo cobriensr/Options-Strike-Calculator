@@ -19,6 +19,7 @@ vi.mock('../_lib/logger.js', () => ({
 }));
 
 import handler from '../cron/fetch-flow.js';
+import logger from '../_lib/logger.js';
 
 // Fixed "market hours" date: Tuesday 10:00 AM ET
 const MARKET_TIME = new Date('2026-03-24T14:00:00.000Z'); // 10:00 AM ET
@@ -374,6 +375,7 @@ describe('fetch-flow handler', () => {
 
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({
+      status: 'success',
       stored: true,
       partial: false,
       sources: {
@@ -410,6 +412,7 @@ describe('fetch-flow handler', () => {
 
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({
+      status: 'partial',
       partial: true,
       sources: {
         marketTide: { succeeded: false, stage: 'fetch' },
@@ -458,7 +461,10 @@ describe('fetch-flow handler', () => {
     await handler(req, res);
 
     expect(res._status).toBe(200);
+    // A failed write is not a clean run: the status says so, not only the
+    // body's `partial`.
     expect(res._json).toMatchObject({
+      status: 'partial',
       partial: true,
       sources: {
         marketTide: { succeeded: true, fetched: 1, storedRows: 1 },
@@ -507,6 +513,85 @@ describe('fetch-flow handler', () => {
     };
     expect(body.sources.marketTide.reason).toContain('total outage');
     expect(body.sources.marketTideOtm.reason).toContain('total outage');
+    vi.unstubAllGlobals();
+  });
+
+  it('BE-CRON-007 (e): market_tide_otm fetch rejects → marketTideOtm.stage=fetch, marketTide stores, otmRows 0, partial true', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    const row = makeTideRow();
+    // The mirror of (b): the all-in call succeeds, the OTM call throws.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (url: string) => {
+        if (url.includes('otm_only=true')) {
+          throw new Error('boom otm');
+        }
+        return {
+          ok: true,
+          json: async () => ({ data: [row] }),
+        };
+      }),
+    );
+
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      stored: true,
+      partial: true,
+      allInRows: 1,
+      otmRows: 0,
+      market_tide_otm: null,
+      sources: {
+        marketTide: { succeeded: true, fetched: 1, storedRows: 1 },
+        marketTideOtm: { succeeded: false, stage: 'fetch' },
+      },
+    });
+    const body = res._json as {
+      sources: { marketTideOtm: { reason: string } };
+    };
+    expect(body.sources.marketTideOtm.reason).toContain('boom otm');
+    vi.unstubAllGlobals();
+  });
+
+  it('answers 500 with the generic body, not the sources body, when a non-sentinel error is thrown', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ data: [makeTideRow()] }),
+      }),
+    );
+    // Both fetches and both INSERTs succeed; the first data-quality SELECT
+    // then rejects. That is not AllSourcesFailedError, so errorPayload
+    // returns {} and the wrapper falls back to its own body.
+    mockSql.mockReset();
+    mockSql.mockResolvedValueOnce([]); // market_tide INSERT
+    mockSql.mockResolvedValueOnce([]); // market_tide_otm INSERT
+    mockSql.mockRejectedValueOnce(new Error('dq select down'));
+
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ job: 'fetch-flow', error: 'Internal error' });
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        err: expect.objectContaining({ message: 'dq select down' }),
+      }),
+      'fetch-flow error',
+    );
     vi.unstubAllGlobals();
   });
 });

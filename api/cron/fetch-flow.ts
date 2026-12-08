@@ -253,8 +253,10 @@ export default withCronInstrumentation(
       throw new AllSourcesFailedError(responseBody);
     }
 
+    // One source landed and the other failed (fetch or write): a partial
+    // run, not a clean one. The Sentry captures above stay either way.
     return {
-      status: 'success',
+      status: partial ? 'partial' : 'success',
       metadata: {
         stored: anyStored,
         partial,
