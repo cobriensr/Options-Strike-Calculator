@@ -305,4 +305,60 @@ describe('GET /api/darkpool-levels', () => {
     const body = res._json as { meta: { lastUpdated: string | null } };
     expect(body.meta.lastUpdated).toBeNull();
   });
+
+  describe('?time= cutoff', () => {
+    /** The values bound into the one query the handler ran. */
+    function boundValues(): unknown[] {
+      return (mockSql.mock.calls[0] as unknown[]).slice(1);
+    }
+
+    it('binds a valid HH:MM as the as-of cutoff for the date', async () => {
+      mockSql.mockResolvedValue([]);
+
+      await handler(
+        mockRequest({
+          method: 'GET',
+          query: { date: '2026-04-02', time: '10:30' },
+        }),
+        mockResponse(),
+      );
+
+      expect(boundValues()).toContain('2026-04-02 10:30:00');
+    });
+
+    it('ignores a time that is not HH:MM and runs the whole-day query', async () => {
+      mockSql.mockResolvedValue([]);
+
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          query: { date: '2026-04-02', time: '1030' },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(200);
+      expect(
+        boundValues().filter(
+          (v) => typeof v === 'string' && /\d{2}:\d{2}:00$/.test(v),
+        ),
+      ).toEqual([]);
+    });
+  });
+
+  it('omits the SPX-only spxLevel alias for another selector', async () => {
+    mockSql.mockResolvedValue([makeDbRow()]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { symbol: 'NDX' } }),
+      res,
+    );
+
+    const body = res._json as { levels: Array<Record<string, unknown>> };
+    expect(body.levels).toHaveLength(1);
+    expect(body.levels[0]!.level).toBe(6575);
+    expect(body.levels[0]).not.toHaveProperty('spxLevel');
+  });
 });

@@ -45,7 +45,8 @@ vi.mock('../_lib/logger.js', () => ({
 
 import handler from '../dealer-regime.js';
 import { guardOwnerOrGuestEndpoint } from '../_lib/api-helpers.js';
-import { Sentry } from '../_lib/sentry.js';
+import { Sentry, metrics } from '../_lib/sentry.js';
+import { dealerRegimeQuerySchema } from '../_lib/validation.js';
 
 function fakeRow(
   ticker: 'SPX' | 'SPY' | 'QQQ',
@@ -119,6 +120,26 @@ describe('GET /api/dealer-regime', () => {
     const res = mockResponse();
     await handler(req, res);
     expect(res._status).toBe(400);
+  });
+
+  it('answers 400 with the generic text when a failed parse carries no issue', async () => {
+    // zod always reports an issue for a failed parse, so only a stubbed parse
+    // reaches the handler's fallback message.
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    const parse = vi
+      .spyOn(dealerRegimeQuerySchema, 'safeParse')
+      .mockReturnValueOnce({ success: false, error: { issues: [] } } as never);
+    const res = mockResponse();
+
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+    parse.mockRestore();
+
+    expect(res._status).toBe(400);
+    expect(res._json).toEqual({ error: 'Invalid query' });
+    expect(res._headers['Cache-Control']).toBe('no-store');
+    expect(done).toHaveBeenCalledWith({ status: 400 });
+    expect(mockSql).not.toHaveBeenCalled();
   });
 
   // ── Empty path ─────────────────────────────────────────────

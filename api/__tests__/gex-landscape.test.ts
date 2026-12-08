@@ -188,9 +188,12 @@ function setNow(iso: string): Date {
 }
 
 /** Queue the DB reads for a complete live-or-scrubbed response. */
-function queueFullResponse(capturedAt: Date): void {
+function queueFullResponse(
+  capturedAt: Date,
+  availableMinute: Date | string = capturedAt,
+): void {
   mockSql
-    .mockResolvedValueOnce([{ minute: capturedAt }]) // availableMinutes
+    .mockResolvedValueOnce([{ minute: availableMinute }]) // availableMinutes
     .mockResolvedValueOnce([
       { captured_at: capturedAt, raw_response: GAMMA_PAYLOAD },
     ])
@@ -316,6 +319,24 @@ describe('/api/gex-landscape', () => {
       // The panels loaded, so the reply carries their capture time.
       asOf: capturedAt.toISOString(),
     });
+  });
+
+  it('lists an available minute the driver returns as text unchanged', async () => {
+    queueFullResponse(
+      new Date(Date.now() - 30 * 1000),
+      '2026-11-20T20:59:00.000Z',
+    );
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+    expect((res._json as LandscapeBody).availableMinutes).toEqual([
+      '2026-11-20T20:59:00.000Z',
+    ]);
   });
 
   it('returns joined per-strike rows with prev fields on a complete fetch', async () => {

@@ -10,7 +10,7 @@
  * the endpoint here.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mockRequest, mockResponse } from './helpers';
 
 vi.mock('../_lib/api-helpers.js', () => ({
@@ -46,9 +46,14 @@ vi.mock('../_lib/logger.js', () => ({
 }));
 
 import handler, { _resetCacheForTests } from '../gex-strike-expiry.js';
-import { guardOwnerOrGuestEndpoint } from '../_lib/api-helpers.js';
-import { Sentry } from '../_lib/sentry.js';
+import {
+  guardOwnerOrGuestEndpoint,
+  isMarketOpen,
+  setCacheHeaders,
+} from '../_lib/api-helpers.js';
+import { Sentry, metrics } from '../_lib/sentry.js';
 import { _resetTimestampsCache } from '../_lib/db-gex-strike-expiry.js';
+import { gexStrikeExpiryQuerySchema } from '../_lib/validation.js';
 
 function fakeRow(strike: number, ts: string, ticker = 'SPY') {
   return {
@@ -820,5 +825,140 @@ describe('GET /api/gex-strike-expiry', () => {
     // ...but the oldest was evicted and costs a fresh query.
     await request(atFor(0));
     expect(timestampQueries()).toBe(258);
+  });
+
+  it('answers 400 with the generic text when a failed parse carries no issue', async () => {
+    // zod always reports an issue for a failed parse, so only a stubbed parse
+    // reaches the handler's fallback message.
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    const parse = vi
+      .spyOn(gexStrikeExpiryQuerySchema, 'safeParse')
+      .mockReturnValueOnce({ success: false, error: { issues: [] } } as never);
+    const res = mockResponse();
+
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+    parse.mockRestore();
+
+    expect(res._status).toBe(400);
+    expect(res._json).toEqual({ error: 'Invalid query' });
+    expect(res._headers['Cache-Control']).toBe('no-store');
+    expect(done).toHaveBeenCalledWith({ status: 400 });
+    expect(mockSql).not.toHaveBeenCalled();
+  });
+
+  // ── Response cache: clock, sweep, de-dup, stale-on-error ───
+
+  describe('response cache over time', () => {
+    const SPY_QUERY = { ticker: 'SPY', expiry: '2026-05-01' };
+    const T0 = new Date('2026-05-01T15:00:00Z');
+
+    function get(query: Record<string, string>) {
+      const res = mockResponse();
+      return { res, done: handler(mockRequest({ method: 'GET', query }), res) };
+    }
+
+    /** One successful fetch's two queries: strikes, then timestamps. */
+    function queueFetch(ticker = 'SPY', strike = 722) {
+      mockSql
+        .mockResolvedValueOnce([
+          fakeRow(strike, '2026-05-01T20:14:00Z', ticker),
+        ])
+        .mockResolvedValueOnce([{ ts_minute: '2026-05-01T20:14:00Z' }]);
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(T0);
+      vi.mocked(setCacheHeaders).mockClear();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('sweeps an expired entry when a later fetch writes, so its stale body is gone', async () => {
+      queueFetch('SPY');
+      await get(SPY_QUERY).done;
+
+      // Past the 15 s live TTL: SPY's entry is expired but still in the map.
+      vi.setSystemTime(new Date(T0.getTime() + 20_000));
+      queueFetch('QQQ', 530);
+      await get({ ticker: 'QQQ', expiry: '2026-05-01' }).done;
+
+      // QQQ's write swept SPY out, so a failing refetch has no stale body.
+      const refused = new Error('Connection refused');
+      mockSql.mockReset().mockRejectedValue(refused);
+      vi.mocked(Sentry.captureException).mockClear();
+      const spy = get(SPY_QUERY);
+      await spy.done;
+
+      expect(spy.res._status).toBe(500);
+      expect(spy.res._json).toEqual({ error: 'Internal error' });
+      expect(spy.res._headers['X-Cache-Stale']).toBeUndefined();
+      expect(Sentry.captureException).toHaveBeenCalledWith(refused);
+    });
+
+    it('serves the expired entry, flagged stale, when the refetch fails', async () => {
+      queueFetch();
+      const first = get(SPY_QUERY);
+      await first.done;
+      vi.mocked(Sentry.captureException).mockClear();
+
+      vi.setSystemTime(new Date(T0.getTime() + 20_000));
+      mockSql.mockReset().mockRejectedValue(new Error('Connection refused'));
+      const second = get(SPY_QUERY);
+      await second.done;
+
+      expect(second.res._status).toBe(200);
+      expect(second.res._json).toEqual(first.res._json);
+      expect(second.res._headers['X-Cache-Stale']).toBe('1');
+      expect(setCacheHeaders).toHaveBeenLastCalledWith(second.res, 5, 30);
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+    });
+
+    it('shares one fetch between two concurrent requests for the same key', async () => {
+      const pending: Array<(rows: unknown[]) => void> = [];
+      mockSql.mockImplementation(
+        () => new Promise<unknown[]>((resolve) => pending.push(resolve)),
+      );
+
+      const first = get(SPY_QUERY);
+      const second = get(SPY_QUERY);
+      // Strikes and timestamps are issued once, by the first request.
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(2);
+      });
+      pending[0]!([fakeRow(722, '2026-05-01T20:14:00Z')]);
+      pending[1]!([{ ts_minute: '2026-05-01T20:14:00Z' }]);
+      await Promise.all([first.done, second.done]);
+
+      expect(mockSql).toHaveBeenCalledTimes(2);
+      expect(first.res._status).toBe(200);
+      expect(second.res._status).toBe(200);
+      expect(second.res._json).toEqual(first.res._json);
+    });
+
+    it('caches a fresh response for 30 s while the market is open', async () => {
+      vi.mocked(isMarketOpen).mockReturnValueOnce(true);
+      queueFetch();
+      const fetched = get(SPY_QUERY);
+      await fetched.done;
+
+      expect(setCacheHeaders).toHaveBeenCalledWith(fetched.res, 30, 60);
+    });
+
+    it('caches a served-from-cache response for 30 s while the market is open', async () => {
+      queueFetch();
+      await get(SPY_QUERY).done;
+      vi.mocked(setCacheHeaders).mockClear();
+
+      vi.mocked(isMarketOpen).mockReturnValueOnce(true);
+      const hit = get(SPY_QUERY);
+      await hit.done;
+
+      expect(mockSql).toHaveBeenCalledTimes(2);
+      expect(setCacheHeaders).toHaveBeenCalledWith(hit.res, 30, 60);
+    });
   });
 });
