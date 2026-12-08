@@ -57,7 +57,8 @@ import {
   setCacheHeaders,
 } from '../_lib/api-helpers.js';
 import { setClosedReadCache } from '../_lib/live-read-cache.js';
-import { Sentry } from '../_lib/sentry.js';
+import { Sentry, metrics } from '../_lib/sentry.js';
+import { gexbotQuerySchema } from '../_lib/validation.js';
 
 /** GET one view with no other query and return the response. */
 async function get(view: string) {
@@ -109,6 +110,31 @@ describe('GET /api/gexbot', () => {
       res,
     );
     expect(res._status).toBe(400);
+    expect(mockGetSibling).not.toHaveBeenCalled();
+  });
+
+  it('answers 400 when a parsed sibling-confirm still lacks ticker, side or at', async () => {
+    // The schema's .refine guarantees all three, and TS cannot see that, so
+    // the handler checks again; only a stubbed parse reaches that check.
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    const parse = vi.spyOn(gexbotQuerySchema, 'safeParse').mockReturnValueOnce({
+      success: true,
+      data: { view: 'sibling-confirm' },
+    } as never);
+    const res = mockResponse();
+
+    await handler(
+      mockRequest({ method: 'GET', query: { view: 'sibling-confirm' } }),
+      res,
+    );
+    parse.mockRestore();
+
+    expect(res._status).toBe(400);
+    expect(res._json).toEqual({
+      error: 'sibling-confirm requires ticker, side and at',
+    });
+    expect(done).toHaveBeenCalledWith({ status: 400 });
     expect(mockGetSibling).not.toHaveBeenCalled();
   });
 

@@ -10,7 +10,7 @@
  * fallback paths described in the Phase 5 spec.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mockRequest, mockResponse } from './helpers';
 
 // ── Mocks ────────────────────────────────────────────────
@@ -52,7 +52,17 @@ vi.mock('../_lib/spx-candles.js', () => ({
   fetchSPXCandles: vi.fn(),
 }));
 
+// Partial mock: every export is the real one, and `toIso` is a pass-through
+// `vi.fn` so one test can make it answer null for a string, which the real
+// function never does.
+vi.mock('../_lib/gex-target-features.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../_lib/gex-target-features.js')>();
+  return { ...actual, toIso: vi.fn(actual.toIso) };
+});
+
 import handler, { _resetCacheForTests } from '../gex-target-history.js';
+import { toIso } from '../_lib/gex-target-features.js';
 import { guardOwnerOrGuestEndpoint } from '../_lib/api-helpers.js';
 import { Sentry } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
@@ -222,6 +232,8 @@ interface ResponseShape {
 describe('GET /api/gex-target-history', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    // Back to the pass-through the factory made; a test may stub `toIso`.
+    vi.mocked(toIso).mockReset();
     vi.mocked(guardOwnerOrGuestEndpoint).mockResolvedValue(false);
     vi.mocked(fetchSPXCandles).mockResolvedValue({
       candles: [],
@@ -404,6 +416,40 @@ describe('GET /api/gex-target-history', () => {
     expect(res._status).toBe(200);
     const body = res._json as ResponseShape;
     expect(body.timestamp).toBe('2026-04-08T19:00:00.000Z');
+  });
+
+  it('keeps the raw ts when toIso cannot normalise it', async () => {
+    // `toIso` answers null only for a null input, so a string ts never takes
+    // this arm for real. Stub it for one value and assert the defensive
+    // result: the raw ts is looked up as is, and an earlier snapshot is served
+    // rather than the latest.
+    const { toIso: realToIso } = await vi.importActual<
+      typeof import('../_lib/gex-target-features.js')
+    >('../_lib/gex-target-features.js');
+    const RAW_TS = '2026-04-08T18:30:00.000Z';
+    vi.mocked(toIso).mockImplementation((value) =>
+      value === RAW_TS ? null : realToIso(value),
+    );
+    mockSql.mockResolvedValueOnce([{ date: '2026-04-08' }]);
+    mockSql.mockResolvedValueOnce([
+      { timestamp: '2026-04-08T18:00:00Z' },
+      { timestamp: '2026-04-08T18:30:00Z' },
+      { timestamp: '2026-04-08T19:00:00Z' },
+    ]);
+    mockSql.mockResolvedValueOnce(makeFullSnapshotRows());
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { date: '2026-04-08', ts: RAW_TS },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    expect(toIso).toHaveBeenCalledWith(RAW_TS);
+    expect((res._json as ResponseShape).timestamp).toBe(RAW_TS);
   });
 
   it('returns 400 for an invalid date param', async () => {
@@ -1041,6 +1087,172 @@ describe('GET /api/gex-target-history', () => {
       expect(body).toHaveProperty('timestamp');
       // Bulk-only field must not be present on the single-snapshot path.
       expect(body).not.toHaveProperty('snapshots');
+    });
+
+    it('leaves out a feature row with no timestamp instead of throwing', async () => {
+      // gex_target_features.timestamp is a key column, so no real row lacks
+      // one; the endpoint still must not take the whole day down for it.
+      const ts1 = '2026-04-02T15:00:00Z';
+      mockSql.mockResolvedValueOnce([{ date: '2026-04-02' }]);
+      mockSql.mockResolvedValueOnce([{ timestamp: ts1 }]);
+      mockSql.mockResolvedValueOnce([
+        ...makeTimestampRows(ts1),
+        { ...makeFeatureRow(), timestamp: null },
+      ]);
+      mockSql.mockResolvedValueOnce([]);
+
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          query: { date: '2026-04-02', all: 'true' },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(200);
+      const body = res._json as { snapshots: Array<{ timestamp: string }> };
+      expect(body.snapshots.map((snapshot) => snapshot.timestamp)).toEqual([
+        '2026-04-02T15:00:00.000Z',
+      ]);
+    });
+  });
+
+  it('answers with no spot and no boards when the snapshot lost its rows between queries', async () => {
+    mockSql.mockResolvedValueOnce([{ date: '2026-04-08' }]);
+    mockSql.mockResolvedValueOnce([{ timestamp: '2026-04-08T19:00:00Z' }]);
+    // The rows for the listed timestamp were deleted after it was listed.
+    mockSql.mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._status).toBe(200);
+    const body = res._json as ResponseShape;
+    expect(body.timestamp).toBe('2026-04-08T19:00:00.000Z');
+    expect(body.spot).toBeNull();
+    expect(body.oi).toBeNull();
+    expect(body.vol).toBeNull();
+    expect(body.dir).toBeNull();
+  });
+
+  // ── Response cache: clock, sweep, de-dup, stale-on-error ───
+
+  describe('response cache over time', () => {
+    const T0 = new Date('2026-04-08T20:00:00Z');
+    const LIVE = {};
+    const SCRUBBED = { date: '2026-04-08', ts: '2026-04-08T19:00:00Z' };
+    const OTHER_DAY = { date: '2026-04-07' };
+
+    function get(query: Record<string, string>) {
+      const res = mockResponse();
+      return { res, done: handler(mockRequest({ method: 'GET', query }), res) };
+    }
+
+    /** One successful fetch's three queries: dates, timestamps, rows. */
+    function queueFetch() {
+      mockSql
+        .mockResolvedValueOnce([{ date: '2026-04-07' }, { date: '2026-04-08' }])
+        .mockResolvedValueOnce([{ timestamp: '2026-04-08T19:00:00Z' }])
+        .mockResolvedValueOnce(makeFullSnapshotRows());
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(T0);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('serves a repeat request inside the TTL from the cache without a query', async () => {
+      queueFetch();
+      const first = get(LIVE);
+      await first.done;
+      expect(mockSql).toHaveBeenCalledTimes(3);
+
+      const second = get(LIVE);
+      await second.done;
+
+      expect(mockSql).toHaveBeenCalledTimes(3);
+      expect(second.res._status).toBe(200);
+      expect(second.res._json).toEqual(first.res._json);
+      expect(second.res._headers['Cache-Control']).toBe('no-store');
+    });
+
+    it('shares one fetch between two concurrent requests for the same key', async () => {
+      const pending: Array<(rows: unknown[]) => void> = [];
+      mockSql.mockImplementation(
+        () => new Promise<unknown[]>((resolve) => pending.push(resolve)),
+      );
+
+      const first = get(LIVE);
+      const second = get(LIVE);
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(1);
+      });
+      pending[0]!([{ date: '2026-04-08' }]);
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(2);
+      });
+      pending[1]!([{ timestamp: '2026-04-08T19:00:00Z' }]);
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(3);
+      });
+      pending[2]!(makeFullSnapshotRows());
+      await Promise.all([first.done, second.done]);
+
+      // One fetch's worth of queries, not two.
+      expect(mockSql).toHaveBeenCalledTimes(3);
+      expect(first.res._status).toBe(200);
+      expect(second.res._status).toBe(200);
+      expect(second.res._json).toEqual(first.res._json);
+    });
+
+    it('drops an expired entry on the next write and keeps a live one', async () => {
+      queueFetch();
+      await get(LIVE).done; // 15 s live entry
+      queueFetch();
+      await get(SCRUBBED).done; // 5 min snapshot entry
+
+      // 20 s on: the live entry has expired, the snapshot entry has not.
+      vi.setSystemTime(new Date(T0.getTime() + 20_000));
+      queueFetch();
+      await get(OTHER_DAY).done; // its write sweeps the map
+      const queriesBefore = mockSql.mock.calls.length;
+
+      // The snapshot entry survived the sweep: no query.
+      const kept = get(SCRUBBED);
+      await kept.done;
+      expect(mockSql).toHaveBeenCalledTimes(queriesBefore);
+      expect(kept.res._status).toBe(200);
+
+      // The live entry did not, so a failing refetch has no stale body.
+      mockSql.mockReset().mockRejectedValue(new Error('connection refused'));
+      const dropped = get(LIVE);
+      await dropped.done;
+      expect(dropped.res._status).toBe(500);
+      expect(dropped.res._json).toEqual({ error: 'Internal error' });
+      expect(dropped.res._headers['X-Cache-Stale']).toBeUndefined();
+    });
+
+    it('serves the expired entry, flagged stale, when the refetch fails', async () => {
+      queueFetch();
+      const first = get(LIVE);
+      await first.done;
+      vi.mocked(Sentry.captureException).mockClear();
+
+      vi.setSystemTime(new Date(T0.getTime() + 20_000));
+      mockSql.mockReset().mockRejectedValue(new Error('connection refused'));
+      const second = get(LIVE);
+      await second.done;
+
+      expect(second.res._status).toBe(200);
+      expect(second.res._json).toEqual(first.res._json);
+      expect(second.res._headers['X-Cache-Stale']).toBe('1');
+      expect(second.res._headers['Cache-Control']).toBe('no-store');
+      expect(Sentry.captureException).not.toHaveBeenCalled();
     });
   });
 });

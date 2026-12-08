@@ -45,8 +45,13 @@ vi.mock('../_lib/logger.js', () => ({
 }));
 
 import handler from '../greek-flow.js';
-import { guardOwnerOrGuestEndpoint } from '../_lib/api-helpers.js';
-import { Sentry } from '../_lib/sentry.js';
+import {
+  guardOwnerOrGuestEndpoint,
+  isMarketOpen,
+  setCacheHeaders,
+} from '../_lib/api-helpers.js';
+import { greekFlowQuerySchema } from '../_lib/validation.js';
+import { Sentry, metrics } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
 
 // Two-row session per ticker, with cumulative columns matching what the
@@ -193,6 +198,26 @@ describe('GET /api/greek-flow', () => {
     expect(mockSql).not.toHaveBeenCalled();
   });
 
+  it('answers 400 with the generic text when a failed parse carries no issue', async () => {
+    // zod always reports an issue for a failed parse, so only a stubbed parse
+    // reaches the handler's fallback message.
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    const parse = vi
+      .spyOn(greekFlowQuerySchema, 'safeParse')
+      .mockReturnValueOnce({ success: false, error: { issues: [] } } as never);
+    const res = mockResponse();
+
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+    parse.mockRestore();
+
+    expect(res._status).toBe(400);
+    expect(res._json).toEqual({ error: 'Invalid query' });
+    expect(res._headers['Cache-Control']).toBe('no-store');
+    expect(done).toHaveBeenCalledWith({ status: 400 });
+    expect(mockSql).not.toHaveBeenCalled();
+  });
+
   it('returns empty-shape payload when the table has no rows', async () => {
     // First query (resolveLatestGreekFlowDate) returns []
     mockSql.mockResolvedValueOnce([]);
@@ -247,6 +272,74 @@ describe('GET /api/greek-flow', () => {
     });
     // Metrics exist for every field.
     expect(Object.keys(body.tickers.SPY.metrics)).toContain('dir_vega_flow');
+  });
+
+  it('reports a flat SPY sign when the session holds no SPY rows', async () => {
+    // Only QQQ rows came back, so SPY has no last cumulative value to read.
+    mockSql.mockResolvedValueOnce(
+      fakeSessionRows().filter((r) => r.ticker === 'QQQ'),
+    );
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-04-28' } }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    const body = res._json as {
+      tickers: { SPY: { rows: unknown[] }; QQQ: { rows: unknown[] } };
+      divergence: Record<
+        string,
+        { spySign: number; qqqSign: number; diverging: boolean }
+      >;
+    };
+    expect(body.tickers.SPY.rows).toEqual([]);
+    expect(body.tickers.QQQ.rows).toHaveLength(2);
+    // A missing SPY side is sign 0, which never counts as a divergence.
+    // The QQQ cumulatives in the fixture are 25 (dir_vega) and 7 (dir_delta).
+    expect(body.divergence.dir_vega_flow).toEqual({
+      spySign: 0,
+      qqqSign: 1,
+      diverging: false,
+    });
+    expect(body.divergence.dir_delta_flow).toEqual({
+      spySign: 0,
+      qqqSign: 1,
+      diverging: false,
+    });
+    for (const entry of Object.values(body.divergence)) {
+      expect(entry.spySign).toBe(0);
+      expect(entry.diverging).toBe(false);
+    }
+  });
+
+  it('caches for 30 s at the edge and in the browser while the market is open', async () => {
+    vi.mocked(isMarketOpen).mockReturnValueOnce(true);
+    vi.mocked(isMarketOpen).mockReturnValueOnce(true);
+    mockSql.mockResolvedValueOnce(fakeSessionRows());
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-04-28' } }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    expect(setCacheHeaders).toHaveBeenCalledWith(res, 30, 60, 30);
+  });
+
+  it('caches for 300 s at the edge and in the browser while the market is closed', async () => {
+    mockSql.mockResolvedValueOnce(fakeSessionRows());
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-04-28' } }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    expect(setCacheHeaders).toHaveBeenCalledWith(res, 300, 60, 300);
   });
 
   it('maps timestamps and prices the way the driver returns them', async () => {

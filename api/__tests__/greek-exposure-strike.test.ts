@@ -240,6 +240,23 @@ describe('GET /api/greek-exposure-strike', () => {
     expect(s.callGexFraction).toBeNull();
   });
 
+  it('maps a value that is not a number to null, leaving the other fields numeric', async () => {
+    mockSql.mockResolvedValueOnce([
+      makeDbRow({ call_gex_fraction: 'n/a', call_gex: 'NaN' }),
+    ]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-04-10' } }),
+      res,
+    );
+    const s = (res._json as { strikes: Array<Record<string, unknown>> })
+      .strikes[0]!;
+    expect(s.callGexFraction).toBeNull();
+    expect(s.callGex).toBeNull();
+    expect(typeof s.putGex).toBe('number');
+    expect(typeof s.netGex).toBe('number');
+  });
+
   it('returns correct numeric values for a known DB row', async () => {
     mockSql.mockResolvedValueOnce([makeDbRow()]);
     const res = mockResponse();
