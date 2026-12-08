@@ -224,6 +224,49 @@ describe('planSettleSession', () => {
     expect(plan.healed).toEqual(FULL.filter((ts) => ts !== at(100)));
   });
 
+  it('writes nothing for a session Schwab returned no bars for', () => {
+    // Neither source has a bar: a halt lasts minutes, so this is a data
+    // problem, not a day of halt minutes.
+    const nothing = planSettleSession(input({ bars: [], etf: new Map() }));
+    expect(nothing).toEqual({
+      status: 'incomplete',
+      rows: [],
+      haltMinutes: [],
+      missing: FULL,
+      untrusted: [],
+      zeroBars: 0,
+      revisedSchwab: [],
+      healed: [],
+    });
+
+    // The ETF traded all day and Schwab returned nothing.
+    const etfOnly = planSettleSession(input({ bars: [] }));
+    expect(etfOnly).toMatchObject({
+      status: 'incomplete',
+      rows: [],
+      haltMinutes: [],
+      missing: FULL,
+    });
+
+    // The same on a half day: 210 minutes are missing.
+    const half = planSettleSession(
+      input({ day: HALF_DAY, bars: [], etf: new Map() }),
+    );
+    expect(half.status).toBe('incomplete');
+    expect(half.rows).toEqual([]);
+    expect(half.missing).toEqual(HALF);
+  });
+
+  it('keeps the halt-minute rule for a session with one Schwab bar', () => {
+    const plan = planSettleSession(
+      input({ bars: barsFor([at(0)]), etf: new Map() }),
+    );
+    expect(plan.status).toBe('complete');
+    expect(plan.rows).toHaveLength(1);
+    expect(plan.haltMinutes).toEqual(FULL.slice(1));
+    expect(plan.missing).toEqual([]);
+  });
+
   it('treats an all-zero bar as missing', () => {
     const bars = barsFor(FULL, [zeroAt(at(100))]);
 

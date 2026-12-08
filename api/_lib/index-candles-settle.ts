@@ -79,19 +79,34 @@ export interface SettleSessionPlan {
  * regular minutes (390, or 210 on a half day: the same count as
  * `cashSessionMinutes`) has a non-zero Schwab bar or is a halt minute, and no
  * bar is in an untrusted flat run. An all-zero bar is a bar Schwab returned
- * and could not fill, so its minute is missing, never a halt minute.
+ * and could not fill, so its minute is missing, never a halt minute. A session
+ * Schwab returned no bar at all for is incomplete, with every regular minute
+ * missing: a market-wide halt lasts minutes, so an empty answer is a data
+ * problem, not a day of halt minutes.
  *
  * Complete: one `schwab` row per bar, skipping a minute whose stored row has a
  * NULL `source`. Volume is the ETF bar's when it is not NULL, else the stored
  * row's, else 0. Incomplete: no rows; the report carries what is wrong.
- * `haltMinutes` is filled either way. `day` must be a trading day: the caller
- * takes it from `settleSessions`.
+ * `haltMinutes` is filled for a session that has at least one Schwab bar.
+ * `day` must be a trading day: the caller takes it from `settleSessions`.
  */
 export function planSettleSession(
   input: SettleSessionInput,
 ): SettleSessionPlan {
   const { symbol, day, bars, etf, stored } = input;
   const minutes = regularMinutes(day);
+  if (bars.length === 0) {
+    return {
+      status: 'incomplete',
+      rows: [],
+      haltMinutes: [],
+      missing: minutes,
+      untrusted: [],
+      zeroBars: 0,
+      revisedSchwab: [],
+      healed: [],
+    };
+  }
   const returned = new Map(bars.map((c) => [c.datetime, c]));
   const usable = bars.filter((c) => !isAllZero(c));
   const byMinute = new Map(usable.map((c) => [c.datetime, c]));
