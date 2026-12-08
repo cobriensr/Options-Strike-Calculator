@@ -42,6 +42,8 @@ vi.mock('../_lib/api-helpers.js', () => ({
 }));
 
 import handler from '../flow-regime.js';
+import { Sentry } from '../_lib/sentry.js';
+import logger from '../_lib/logger.js';
 
 const DATE = '2026-06-05';
 
@@ -161,5 +163,37 @@ describe('flow-regime endpoint', () => {
     const body = res._json as { error: string };
     expect(body.error).toBe('invalid query');
     expect(mockSql).not.toHaveBeenCalled();
+  });
+
+  it("reads today's ET date when the query names none", async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-06-05T15:00:00Z'));
+    try {
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+      expect(res._status).toBe(200);
+      expect((res._json as { date: string }).date).toBe(DATE);
+      expect(mockSql.mock.calls[0]).toContain(DATE);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('answers 500 without leaking the error, and reports it, when the read fails', async () => {
+    const failure = new Error('db down: postgres://user:secret@host/db');
+    mockSql.mockRejectedValueOnce(failure);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: { date: DATE } }), res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal server error' });
+    expect(Sentry.captureException).toHaveBeenCalledWith(failure);
+    expect(logger.error).toHaveBeenCalledWith(
+      { err: failure },
+      'flow-regime error',
+    );
+    expect(mockSetCache).not.toHaveBeenCalled();
   });
 });

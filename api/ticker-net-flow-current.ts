@@ -48,7 +48,7 @@ const toIso = (v: DbTimestamp): string =>
 const num = (v: DbNumeric): number => Number(v);
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  const guarded = await guardOwnerOrGuestEndpoint(req, res, () => undefined);
+  const guarded = await guardOwnerOrGuestEndpoint(req, res);
   if (guarded) return;
 
   try {
