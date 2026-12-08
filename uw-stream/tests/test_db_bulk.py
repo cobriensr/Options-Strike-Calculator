@@ -12,7 +12,10 @@ row.
 from __future__ import annotations
 
 import asyncio
+import re
 import socket
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -1113,3 +1116,250 @@ class TestFetchAndExecute:
             await getattr(db, helper)("label", "SELECT 1")
 
         assert getattr(conn, helper).await_count == 1
+
+
+# ----------------------------------------------------------------------
+# upsert_periscope_snapshot: guarded header upsert, then the expiry rows
+# ----------------------------------------------------------------------
+
+_PERISCOPE_TS = datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+_PERISCOPE_HEADER = (
+    "SPX",
+    _PERISCOPE_TS,
+    1200,  # total_rows
+    1200,  # received_rows
+    0,  # invalid_rows
+    0,  # repeated_rows
+    800,  # nonzero_rows
+    800,  # stored_rows
+    2,  # expiries_total
+    4,  # frames
+    True,  # complete
+    "closed",  # finalize_reason
+    _PERISCOPE_TS + timedelta(seconds=3),  # first_frame_at
+    _PERISCOPE_TS + timedelta(seconds=9),  # received_at
+)
+_PERISCOPE_EXPIRIES = [
+    (
+        "SPX",
+        _PERISCOPE_TS,
+        date(2026, 12, 8),
+        [5990.0, 6000.0],
+        [1.5, -2.0],
+        [0.25, 0.5],
+        [3.0, 4.0],
+    ),
+    ("SPX", _PERISCOPE_TS, date(2026, 12, 9), [6000.0], [0.5], [0.0], [-1.0]),
+]
+_PERISCOPE_DELETE_SQL = "DELETE FROM ws_periscope_expiries WHERE ticker = $1 AND snapshot_ts = $2"
+_DB_ERROR = asyncpg.exceptions.NumericValueOutOfRangeError("value out of range")
+
+
+def _next_outcome(outcomes: list, default):
+    """Pop the next scripted outcome: raise it when it is an exception."""
+    if not outcomes:
+        return default
+    outcome = outcomes.pop(0)
+    if isinstance(outcome, BaseException):
+        raise outcome
+    return outcome
+
+
+def _periscope_conn(
+    *,
+    header: list | None = None,
+    execute: list | None = None,
+) -> tuple[MagicMock, MagicMock, list[tuple]]:
+    """A pool and connection that log every step of one snapshot write in order.
+
+    ``header`` scripts the header upsert's ``fetchval`` results (default: one
+    row came back) and ``execute`` scripts the DELETE and INSERT outcomes
+    (default: both succeed); an exception in either list is raised. ``steps``
+    gets ``("begin",)`` and ``("end", exc_type)`` for the transaction, plus
+    ``("fetchval" | "execute", sql, args)`` for each statement.
+    """
+    header_outcomes = [1] if header is None else list(header)
+    execute_outcomes = [] if execute is None else list(execute)
+    steps: list[tuple] = []
+    conn = MagicMock()
+
+    async def fetchval(sql, *args):
+        steps.append(("fetchval", sql, args))
+        return _next_outcome(header_outcomes, 1)
+
+    async def run(sql, *args):
+        steps.append(("execute", sql, args))
+        return _next_outcome(execute_outcomes, "OK")
+
+    async def begin():
+        steps.append(("begin",))
+
+    async def end(exc_type, _exc, _tb):
+        steps.append(("end", exc_type))
+        return False  # never swallow: a rollback re-raises
+
+    conn.fetchval = AsyncMock(side_effect=fetchval)
+    conn.execute = AsyncMock(side_effect=run)
+    pool = _mock_pool_with_conn(conn)
+    txn_cm = conn.transaction.return_value
+    txn_cm.__aenter__ = AsyncMock(side_effect=begin)
+    txn_cm.__aexit__ = AsyncMock(side_effect=end)
+    return conn, pool, steps
+
+
+def _flat(rows) -> list:
+    return [value for row in rows for value in row]
+
+
+class TestUpsertPeriscopeSnapshot:
+    @pytest.mark.asyncio
+    async def test_periscope_upsert_writes_header_then_children(self):
+        conn, pool, steps = _periscope_conn()
+
+        with patch("db.get_pool", return_value=pool):
+            written = await db.upsert_periscope_snapshot(_PERISCOPE_HEADER, _PERISCOPE_EXPIRIES)
+
+        assert written is True
+        # One transaction, one connection: header upsert, then DELETE, then INSERT.
+        assert [s[0] for s in steps] == ["begin", "fetchval", "execute", "execute", "end"]
+        assert steps[-1] == ("end", None)
+        assert pool.acquire.call_count == 1
+        assert conn.transaction.call_count == 1
+
+        _, header_sql, header_args = steps[1]
+        assert header_sql.startswith(
+            "INSERT INTO ws_periscope_snapshots (ticker, snapshot_ts, total_rows, received_rows, "
+            "invalid_rows, repeated_rows, nonzero_rows, stored_rows, expiries_total, frames, "
+            "complete, finalize_reason, first_frame_at, received_at) VALUES ($1, $2, $3, $4, "
+            "$5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (ticker, snapshot_ts)"
+        )
+        assert header_args == _PERISCOPE_HEADER
+
+        _, delete_sql, delete_args = steps[2]
+        assert delete_sql == _PERISCOPE_DELETE_SQL
+        assert delete_args == ("SPX", _PERISCOPE_TS)
+
+        _, insert_sql, insert_args = steps[3]
+        assert insert_sql == (
+            "INSERT INTO ws_periscope_expiries (ticker, snapshot_ts, expiry, strikes, gamma, "
+            "charm, vanna) VALUES ($1, $2, $3, $4, $5, $6, $7), ($8, $9, $10, $11, $12, $13, $14)"
+        )
+        # One multi-row INSERT for both expiries, arrays as lists of floats.
+        assert list(insert_args) == _flat(_PERISCOPE_EXPIRIES)
+        assert all(isinstance(insert_args[i], list) for i in (3, 4, 5, 6, 10, 11, 12, 13))
+        conn.executemany.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_periscope_upsert_guard_rejects_equal_or_smaller(self):
+        conn, pool, steps = _periscope_conn(header=[None])
+
+        with patch("db.get_pool", return_value=pool):
+            written = await db.upsert_periscope_snapshot(_PERISCOPE_HEADER, _PERISCOPE_EXPIRIES)
+
+        # The guard kept the stored version: stored rows are untouched.
+        assert written is False
+        assert [s[0] for s in steps] == ["begin", "fetchval", "end"]
+        conn.execute.assert_not_awaited()
+
+        sql = " ".join(steps[1][1].split())
+        # A complete version beats an incomplete one; at equal completeness only
+        # strictly more received rows wins (an equal replay writes nothing).
+        assert (
+            "WHERE (EXCLUDED.complete AND NOT ws_periscope_snapshots.complete) "
+            "OR (EXCLUDED.complete = ws_periscope_snapshots.complete "
+            "AND EXCLUDED.received_rows > ws_periscope_snapshots.received_rows) RETURNING 1"
+        ) in sql
+        assert ">=" not in sql
+
+    @pytest.mark.asyncio
+    async def test_periscope_header_update_replaces_every_non_key_column(self):
+        _, pool, steps = _periscope_conn()
+
+        with patch("db.get_pool", return_value=pool):
+            await db.upsert_periscope_snapshot(_PERISCOPE_HEADER, _PERISCOPE_EXPIRIES)
+
+        sql = " ".join(steps[1][1].split())
+        set_clause = sql.split("DO UPDATE SET ", 1)[1].split(" WHERE ", 1)[0]
+        non_key = [c for c in db.PERISCOPE_HEADER_COLUMNS if c not in ("ticker", "snapshot_ts")]
+        assert set_clause == ", ".join(f"{c} = EXCLUDED.{c}" for c in non_key)
+        assert len(non_key) == 12
+
+    @pytest.mark.asyncio
+    async def test_periscope_upsert_header_only_when_no_expiry_rows(self):
+        conn, pool, steps = _periscope_conn()
+
+        with patch("db.get_pool", return_value=pool):
+            written = await db.upsert_periscope_snapshot(_PERISCOPE_HEADER, [])
+
+        # The DELETE still runs (a better version may have no non-zero rows), the
+        # INSERT does not.
+        assert written is True
+        assert [s[0] for s in steps] == ["begin", "fetchval", "execute", "end"]
+        assert steps[2][1] == _PERISCOPE_DELETE_SQL
+        assert conn.execute.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_periscope_upsert_retries_transient_error(self):
+        # Attempt 1 loses its connection on the child INSERT; attempt 2 reruns the
+        # whole transaction on a fresh connection and succeeds.
+        conn, pool, steps = _periscope_conn(
+            header=[1, 1], execute=["OK", TimeoutError("command_timeout"), "OK", "OK"]
+        )
+
+        with patch("db.get_pool", return_value=pool), patch("asyncio.sleep", new=AsyncMock()):
+            written = await db.upsert_periscope_snapshot(_PERISCOPE_HEADER, _PERISCOPE_EXPIRIES)
+
+        assert written is True
+        assert conn.fetchval.await_count == 2
+        assert conn.execute.await_count == 4
+        assert pool.acquire.call_count == 2
+        assert conn.transaction.call_count == 2
+        # The failed attempt left its transaction with the error (a rollback).
+        assert [s for s in steps if s[0] == "end"] == [("end", TimeoutError), ("end", None)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "scripts",
+        [
+            pytest.param({"header": [_DB_ERROR]}, id="header-upsert"),
+            pytest.param({"execute": [_DB_ERROR]}, id="delete"),
+            pytest.param({"execute": ["OK", _DB_ERROR]}, id="insert"),
+        ],
+    )
+    async def test_periscope_upsert_non_transient_error_propagates(self, scripts):
+        conn, pool, steps = _periscope_conn(**scripts)
+
+        with (
+            patch("db.get_pool", return_value=pool),
+            patch("asyncio.sleep", new=AsyncMock()) as sleep_mock,
+            pytest.raises(asyncpg.exceptions.NumericValueOutOfRangeError),
+        ):
+            await db.upsert_periscope_snapshot(_PERISCOPE_HEADER, _PERISCOPE_EXPIRIES)
+
+        # No retry, no backoff, and the transaction ended with the error so
+        # Postgres rolls the header back with the rest.
+        assert conn.fetchval.await_count == 1
+        assert pool.acquire.call_count == 1
+        sleep_mock.assert_not_awaited()
+        assert steps[-1] == ("end", asyncpg.exceptions.NumericValueOutOfRangeError)
+
+    def test_periscope_column_tuples_match_migration_217(self):
+        """Drift guard: the column tuples equal migration #217's tables, names and
+        order. Skipped where api/ is absent (the uw-stream Docker build context
+        excludes it)."""
+        ts_path = Path(__file__).resolve().parents[2] / "api" / "_lib" / "db-migrations.ts"
+        if not ts_path.is_file():
+            pytest.skip(f"{ts_path} not present (partial checkout)")
+        migration = ts_path.read_text(encoding="utf-8").split("id: 217,", 1)[1]
+
+        def table_columns(table: str) -> tuple[str, ...]:
+            ddl = re.search(
+                rf"CREATE TABLE IF NOT EXISTS {table} \((.*?)PRIMARY KEY", migration, re.DOTALL
+            )
+            assert ddl, f"CREATE TABLE {table} not found in migration 217"
+            return tuple(re.findall(r"^\s*([a-z_]+)\s+[A-Z]", ddl.group(1), re.MULTILINE))
+
+        assert table_columns("ws_periscope_snapshots") == db.PERISCOPE_HEADER_COLUMNS
+        assert table_columns("ws_periscope_expiries") == db.PERISCOPE_EXPIRY_COLUMNS
+        assert len(db.PERISCOPE_HEADER_COLUMNS) == 14
+        assert len(db.PERISCOPE_EXPIRY_COLUMNS) == 7

@@ -649,3 +649,109 @@ def _collapse_to_newest(
         if version is not None and version >= kept[version_idx]:
             newest[key] = row
     return list(newest.values())
+
+
+# ----------------------------------------------------------------------
+# UW Periscope capture (migration #217; spec
+# docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md)
+# ----------------------------------------------------------------------
+
+# Column order is the bound-parameter order of the header and expiry tuples a
+# caller passes to ``upsert_periscope_snapshot``, and equals the DDL of
+# migration #217 (a test pins both against api/_lib/db-migrations.ts). ``ticker``
+# and ``snapshot_ts`` come first in both: they are the snapshot's key.
+PERISCOPE_HEADER_COLUMNS: tuple[str, ...] = (
+    "ticker",
+    "snapshot_ts",
+    "total_rows",
+    "received_rows",
+    "invalid_rows",
+    "repeated_rows",
+    "nonzero_rows",
+    "stored_rows",
+    "expiries_total",
+    "frames",
+    "complete",
+    "finalize_reason",
+    "first_frame_at",
+    "received_at",
+)
+PERISCOPE_EXPIRY_COLUMNS: tuple[str, ...] = (
+    "ticker",
+    "snapshot_ts",
+    "expiry",
+    "strikes",
+    "gamma",
+    "charm",
+    "vanna",
+)
+
+_PERISCOPE_HEADER_TABLE = "ws_periscope_snapshots"
+_PERISCOPE_EXPIRY_TABLE = "ws_periscope_expiries"
+_PERISCOPE_KEY_COLUMNS = ("ticker", "snapshot_ts")
+
+# Replaces the stored header only when the new version is better: a complete one
+# beats an incomplete one, and at equal completeness only strictly more received
+# rows wins. ``RETURNING 1`` yields a row exactly when the insert or the update
+# happened, so the caller learns whether the guard let this version through.
+_PERISCOPE_HEADER_SUFFIX = (
+    f"ON CONFLICT ({', '.join(_PERISCOPE_KEY_COLUMNS)}) DO UPDATE SET "
+    + ", ".join(
+        f"{c} = EXCLUDED.{c}" for c in PERISCOPE_HEADER_COLUMNS if c not in _PERISCOPE_KEY_COLUMNS
+    )
+    + f" WHERE (EXCLUDED.complete AND NOT {_PERISCOPE_HEADER_TABLE}.complete)"
+    f" OR (EXCLUDED.complete = {_PERISCOPE_HEADER_TABLE}.complete"
+    f" AND EXCLUDED.received_rows > {_PERISCOPE_HEADER_TABLE}.received_rows)"
+    " RETURNING 1"
+)
+_PERISCOPE_EXPIRY_DELETE = (
+    f"DELETE FROM {_PERISCOPE_EXPIRY_TABLE} WHERE ticker = $1 AND snapshot_ts = $2"
+)
+
+
+async def upsert_periscope_snapshot(
+    header: tuple[Any, ...],
+    expiry_rows: Sequence[tuple[Any, ...]],
+) -> bool:
+    """Write one Periscope snapshot: its header, then its expiry arrays.
+
+    ``header`` is a tuple in ``PERISCOPE_HEADER_COLUMNS`` order and
+    ``expiry_rows`` tuples in ``PERISCOPE_EXPIRY_COLUMNS`` order (at most two
+    per snapshot; ``strikes``, ``gamma``, ``charm`` and ``vanna`` are Python
+    lists of floats, which asyncpg encodes as ``REAL[]``).
+
+    One retried transaction: the header upsert, and only when it wrote the
+    header row (``RETURNING`` gave a row), a DELETE of the snapshot's expiry
+    rows and one multi-row INSERT of ``expiry_rows`` (skipped when empty: a
+    better version with no non-zero rows still replaces the old arrays).
+    Returns ``True`` when the snapshot was written, ``False`` when the guard
+    kept the stored version, and then nothing else is touched.
+
+    Idempotent on a source-derived key (UW's ``snapshot_ts``). A replay of
+    the same version, including a retry of an attempt that committed before
+    its reply was lost, matches the guard's strict ``>`` and writes nothing
+    (``False``). The header row, locked by the upsert for the rest of the
+    transaction, serialises a concurrent writer of the same snapshot, so the
+    expiry rows always belong to the version in the header.
+    """
+    header_sql, header_params = _build_multi_row_insert(
+        _PERISCOPE_HEADER_TABLE,
+        PERISCOPE_HEADER_COLUMNS,
+        [header],
+        suffix=_PERISCOPE_HEADER_SUFFIX,
+    )
+    ticker, snapshot_ts = header[0], header[1]
+
+    async def _attempt() -> bool:
+        async with get_pool().acquire() as conn, conn.transaction():
+            if await conn.fetchval(header_sql, *header_params) is None:
+                return False
+            await conn.execute(_PERISCOPE_EXPIRY_DELETE, ticker, snapshot_ts)
+            for chunk in _chunked_rows(expiry_rows, len(PERISCOPE_EXPIRY_COLUMNS)):
+                sql, params = _build_multi_row_insert(
+                    _PERISCOPE_EXPIRY_TABLE, PERISCOPE_EXPIRY_COLUMNS, chunk
+                )
+                await conn.execute(sql, *params)
+            return True
+
+    return await _with_db_retry("periscope_snapshot", _attempt)
