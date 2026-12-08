@@ -30,6 +30,7 @@ vi.mock('../_lib/logger.js', () => ({
 }));
 
 import handler from '../silent-boom-export.js';
+import { guardOwnerEndpoint } from '../_lib/auth-helpers.js';
 
 interface ExportRow {
   id: number;
@@ -37,6 +38,8 @@ interface ExportRow {
   bucket_ct: Date;
   option_chain_id: string;
   underlying_symbol: string;
+  takeit_top_features?: unknown;
+  spread_legs?: unknown;
   option_type: 'C' | 'P';
   strike: string;
   expiry: Date;
@@ -108,6 +111,54 @@ describe('silent-boom-export handler', () => {
     expect(res._body).toMatch(/^id,date,bucket_ct,/);
     expect(res._body).toContain('SNDK');
     expect(res._body).toContain('tier1');
+  });
+
+  it('writes a null cell as an empty field and keeps every row at the header width', async () => {
+    mockSql.mockResolvedValueOnce([makeRow({ mkt_tide_diff: null })]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-07' } }),
+      res,
+    );
+
+    const [header, line] = res._body.split('\n');
+    const cols = header!.split(',');
+    const cells = line!.split(',');
+    expect(cells).toHaveLength(cols.length);
+    expect(cells[cols.indexOf('mkt_tide_diff')]).toBe('');
+  });
+
+  it('quotes a text cell holding a comma, a quote or a line break (RFC 4180)', async () => {
+    mockSql.mockResolvedValueOnce([makeRow({ option_chain_id: 'A,"B"\nC' })]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-07' } }),
+      res,
+    );
+    expect(res._body).toContain('"A,""B""\nC"');
+  });
+
+  it('writes JSONB columns as their JSON text, never [object Object]', async () => {
+    const topFeatures = {
+      positive: [{ feature: 'f', shap: 0.1 }],
+      negative: [],
+    };
+    const legs = [{ strike: 1, side: 'C' }];
+    mockSql.mockResolvedValueOnce([
+      makeRow({ takeit_top_features: topFeatures, spread_legs: legs }),
+    ]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-07' } }),
+      res,
+    );
+
+    expect(res._body).not.toContain('[object Object]');
+    // Each cell is its JSON text, quoted per RFC 4180 (commas and quotes inside).
+    expect(res._body).toContain(
+      '"{""positive"":[{""feature"":""f"",""shap"":0.1}],""negative"":[]}"',
+    );
+    expect(res._body).toContain('"[{""strike"":1,""side"":""C""}]"');
   });
 
   it('returns JSON when format=json with normalized dates', async () => {
@@ -204,6 +255,37 @@ describe('silent-boom-export handler', () => {
 
     const body = res._json as { filters: { minTakeitProb: number | null } };
     expect(body.filters.minTakeitProb).toBe(0.7);
+  });
+
+  it('returns without reading the DB when the owner guard rejects', async () => {
+    vi.mocked(guardOwnerEndpoint).mockResolvedValueOnce(true);
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+    expect(mockSql).not.toHaveBeenCalled();
+    // The guard mock wrote nothing, so the response is untouched.
+    expect(res._body).toBe('');
+    expect(res._json).toBeNull();
+  });
+
+  it('defaults the date to today in New York when none is given', async () => {
+    // Only Date is faked: the real timers keep the retry path honest.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // 22:00 ET on 05-07 is already 05-08 in UTC: only the ET date passes.
+      vi.setSystemTime(new Date('2026-05-08T02:00:00Z'));
+      mockSql.mockResolvedValueOnce([makeRow()]);
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+      expect(res._headers['Content-Disposition']).toContain(
+        'silent-boom-2026-05-07.csv',
+      );
+      const call = mockSql.mock.calls[0] as unknown[];
+      expect(call[1]).toBe('2026-05-07');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('rejects invalid query params with 400', async () => {
