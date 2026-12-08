@@ -560,6 +560,22 @@ describe('decideLiveWrites: volume', () => {
     expect(d.counts).toEqual(counts({ schwabBars: 2 }));
   });
 
+  it('reads a stored volume that arrives as a numeric string', () => {
+    // A driver returns BIGINT as a string. Cast it the way a row would carry it.
+    const asString = (n: number): number => String(n) as unknown as number;
+    const { schwab, etf, stored } = matched(2);
+    // Minute 0: the stored '100' equals the ETF bar's 100, so no rewrite.
+    stored.set(at(0), storedBar(0, 'schwab', { volume: asString(100) }));
+    // Minute 1: an etf_live row with no closed ETF bar keeps its stored volume,
+    // as a number.
+    etf.delete(at(1));
+    stored.set(at(1), storedBar(1, 'etf_live', { volume: asString(80) }));
+    const d = decideLiveWrites(input({ nowMs: nowIn(2), schwab, etf, stored }));
+    expect(d.schwabRows.map((r) => [r.timestamp, r.volume])).toEqual([
+      [iso(1), 80],
+    ]);
+  });
+
   it('takes no volume from an ETF bar with NULL volume', () => {
     const d = decideLiveWrites(
       input({
@@ -716,7 +732,6 @@ describe('decideLiveWrites: the streak', () => {
       'an etf_fit row',
       (_, stored) => stored.set(at(2), storedBar(2, 'etf_fit')),
     ],
-    ['an empty minute', (_, stored) => stored.delete(at(2))],
     [
       'a minute Schwab replaces this run',
       (base) => {
@@ -738,11 +753,66 @@ describe('decideLiveWrites: the streak', () => {
     },
   );
 
-  it('counts a held-back minute that is stored etf_live', () => {
+  it.each([
+    ['one', 6],
+    ['two', 7],
+  ])(
+    'flags the streak with %s empty minute(s) after the 5 (UW has not closed the newest ETF bar)',
+    (_, closed) => {
+      const { base } = streakCase();
+      // Minutes 0..4 stay stored etf_live; the minutes after them have no row,
+      // no ETF bar and no ratio, so each one is empty.
+      const d = decideLiveWrites({ ...base, nowMs: nowIn(closed) });
+      expect(d.counts.empty).toBe(closed - 5);
+      expect(d.streakAllFallback).toBe(true);
+    },
+  );
+
+  it('flags the streak across an empty minute in the middle', () => {
+    const { base, stored } = streakCase();
+    stored.delete(at(2));
+    stored.set(at(5), storedBar(5, 'etf_live'));
+    const d = decideLiveWrites({ ...base, nowMs: nowIn(6) });
+    expect(d.counts.empty).toBe(1);
+    expect(d.streakAllFallback).toBe(true);
+  });
+
+  it('does not flag the streak when an empty minute leaves fewer than 5 rows', () => {
+    const { base, stored } = streakCase();
+    stored.delete(at(2));
+    const d = decideLiveWrites({ ...base, nowMs: nowIn(6) });
+    expect(d.counts.empty).toBe(2);
+    expect(d.streakAllFallback).toBe(false);
+  });
+
+  it('does not let an empty minute hide a minute that is not etf_live', () => {
+    const { base, stored } = streakCase();
+    stored.set(at(3), storedBar(3));
+    const d = decideLiveWrites({ ...base, nowMs: nowIn(6) });
+    expect(d.counts.empty).toBe(1);
+    expect(d.streakAllFallback).toBe(false);
+  });
+
+  it.each<[string, StoredBar | null]>([
+    ['has no row', null],
+    ['is stored as schwab', storedBar(5)],
+  ])('skips the held-back minute when it %s', (_, row) => {
+    const { base, stored } = streakCase();
+    if (row !== null) stored.set(at(5), row);
+    const d = decideLiveWrites({
+      ...base,
+      nowMs: nowIn(6),
+      schwab: [],
+      heldBack: at(5),
+    });
+    expect(d.counts.empty).toBe(0);
+    expect(d.streakAllFallback).toBe(true);
+  });
+
+  it('does not count a held-back minute that is stored etf_live toward the 5', () => {
     const { base } = streakCase();
-    base.schwab = [];
-    base.heldBack = at(4);
-    expect(decideLiveWrites(base).streakAllFallback).toBe(true);
+    const d = decideLiveWrites({ ...base, schwab: [], heldBack: at(4) });
+    expect(d.streakAllFallback).toBe(false);
   });
 
   it('does not flag a streak before 5 minutes have closed', () => {

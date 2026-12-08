@@ -100,19 +100,22 @@ export interface LiveDecision {
   revisedOutsideWindow: number[];
   /**
    * After this run's writes, each of the last `STREAK_MINUTES` closed minutes
-   * is `etf_live`. False when fewer minutes than that have closed.
+   * that has a stored or written row is `etf_live`. Empty minutes and the
+   * held-back minute are skipped, not counted. False when fewer than
+   * `STREAK_MINUTES` such minutes exist.
    */
   streakAllFallback: boolean;
 }
 
 /**
  * The volume a row carries: the closed ETF bar's, unless it has none (NULL) or
- * no bar is closed yet, then the stored row's, else 0.
+ * no bar is closed yet, then the stored row's, else 0. The stored volume is
+ * read as a number: a driver returns BIGINT as a string.
  */
 const volumeFor = (
   etf: EtfBar | undefined,
   stored: StoredBar | undefined,
-): number => etf?.volume ?? stored?.volume ?? 0;
+): number => etf?.volume ?? (stored === undefined ? 0 : Number(stored.volume));
 
 function schwabRow(
   symbol: StoredSymbol,
@@ -211,10 +214,10 @@ export function decideLiveWrites(input: LiveSymbolInput): LiveDecision {
         };
 
   for (const m of closed) {
-    const row = stored.get(m);
     // Schwab has the held-back bar, and the next run stores it.
     if (m === heldBack) continue;
 
+    const row = stored.get(m);
     const bar = bars.get(m);
     const etfBar = etf.get(m);
 
@@ -225,7 +228,8 @@ export function decideLiveWrites(input: LiveSymbolInput): LiveDecision {
         if (row !== undefined) counts.replacedFallback += 1;
       } else if (row.source === 'schwab') {
         const ohlcChanged = ohlcDiffers(bar, row);
-        if (!ohlcChanged && volume === row.volume) continue;
+        // A volume from the driver may be a string (BIGINT): compare numbers.
+        if (!ohlcChanged && volume === Number(row.volume)) continue;
         if (m >= windowStart) {
           writeSchwab(m, bar, volume);
           if (ohlcChanged) counts.revised += 1;
@@ -257,11 +261,17 @@ export function decideLiveWrites(input: LiveSymbolInput): LiveDecision {
     }
   }
 
+  // The streak reads the minutes that have a row once the writes are in. An
+  // empty minute is skipped, not counted against the streak: during a Schwab
+  // failure the newest minute is often empty for a run (UW has not closed its
+  // ETF bar yet), and a streak that needed it would never fire. The held-back
+  // minute is skipped too: Schwab has its bar, and the next run stores it.
+  const latest = closed
+    .filter((m) => m !== heldBack && (wrote.has(m) || stored.has(m)))
+    .slice(-STREAK_MINUTES);
   decision.streakAllFallback =
-    closed.length >= STREAK_MINUTES &&
-    closed
-      .slice(-STREAK_MINUTES)
-      .every((m) => (wrote.get(m) ?? stored.get(m)?.source) === 'etf_live');
+    latest.length === STREAK_MINUTES &&
+    latest.every((m) => (wrote.get(m) ?? stored.get(m)?.source) === 'etf_live');
   return decision;
 }
 
