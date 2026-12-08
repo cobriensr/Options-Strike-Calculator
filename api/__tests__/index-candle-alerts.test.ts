@@ -106,6 +106,21 @@ describe('alertOncePerSession', () => {
     expect(mockWarn).not.toHaveBeenCalled();
   });
 
+  // `null` is the only reply that says the key exists; a reply of any other
+  // shape (here undefined) is not that, so the alert goes out.
+  it('sends when the marker write replies with something other than OK or null', async () => {
+    mockSet.mockResolvedValueOnce(undefined);
+
+    const outcome = await alertOncePerSession({ ...BASE });
+
+    expect(outcome).toBe('sent');
+    expect(mockCaptureMessage).toHaveBeenCalledExactlyOnceWith(
+      BASE.message,
+      expect.objectContaining({ level: 'error' }),
+    );
+    expect(mockWarn).not.toHaveBeenCalled();
+  });
+
   it('sends when the marker write throws, and logs why the marker failed', async () => {
     const outage = new Error('redis aborted');
     mockSet.mockRejectedValueOnce(outage);

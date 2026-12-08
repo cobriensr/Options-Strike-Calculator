@@ -187,6 +187,10 @@ describe('settleSessions', () => {
       '2026-11-05',
     ]);
   });
+
+  it('a count of 0 asks for no session', () => {
+    expect(settleSessions(new Date('2026-11-06T22:30:00Z'), 0)).toEqual([]);
+  });
 });
 
 describe('planSymbol: the session filter', () => {

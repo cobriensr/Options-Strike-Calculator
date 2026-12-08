@@ -170,7 +170,7 @@ describe('withDeadline', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('ignores a late result and a late rejection after the deadline', async () => {
+  it('absorbs a late rejection after the deadline', async () => {
     // Real timers: Node raises `unhandledRejection` after the microtask
     // queue drains, so the abandoned call has to settle for real.
     const seen = vi.fn();

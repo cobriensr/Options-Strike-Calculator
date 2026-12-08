@@ -1,6 +1,6 @@
 /**
- * Minute-boundary wait and per-call deadline for the Schwab index-candle
- * crons (`fetch-index-candles` live, the nightly settle).
+ * Minute-boundary wait and per-call deadline for the live Schwab index-candle
+ * cron (`fetch-spx-candles-1m`).
  *
  * Vercel starts the live cron about 48 s into each minute, when that minute's
  * Schwab bar is still forming. The cron waits for the next minute to start

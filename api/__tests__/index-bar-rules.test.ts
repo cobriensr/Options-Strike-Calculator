@@ -419,7 +419,7 @@ describe('untrustedMinutes', () => {
       [moving(0), flat(1), flat(2), flat(3)],
       etfMap(etfMoving(1), etfMoving(2), etfMoving(3)),
     );
-    expect([...out].sort()).toEqual([ts(1), ts(2), ts(3)]);
+    expect([...out].sort((a, b) => a - b)).toEqual([ts(1), ts(2), ts(3)]);
   });
 
   it('distrusts every bar of a longer run', () => {
@@ -427,7 +427,13 @@ describe('untrustedMinutes', () => {
       [flat(0), flat(1), flat(2), flat(3), flat(4)],
       etfMap(etfMoving(0), etfMoving(1), etfMoving(2), etfMoving(3)),
     );
-    expect([...out].sort()).toEqual([ts(0), ts(1), ts(2), ts(3), ts(4)]);
+    expect([...out].sort((a, b) => a - b)).toEqual([
+      ts(0),
+      ts(1),
+      ts(2),
+      ts(3),
+      ts(4),
+    ]);
   });
 
   it('counts the ETF as moving when its flat bars sit at different prices', () => {
@@ -435,7 +441,7 @@ describe('untrustedMinutes', () => {
       [flat(0), flat(1), flat(2)],
       etfMap(etfFlat(0, 600), etfFlat(1, 600.1), etfFlat(2, 600.1)),
     );
-    expect([...out].sort()).toEqual([ts(0), ts(1), ts(2)]);
+    expect([...out].sort((a, b) => a - b)).toEqual([ts(0), ts(1), ts(2)]);
   });
 
   it('counts the ETF as moving on one moving bar among missing ones', () => {
@@ -443,7 +449,7 @@ describe('untrustedMinutes', () => {
       [flat(0), flat(1), flat(2)],
       etfMap(etfMoving(1)),
     );
-    expect([...out].sort()).toEqual([ts(0), ts(1), ts(2)]);
+    expect([...out].sort((a, b) => a - b)).toEqual([ts(0), ts(1), ts(2)]);
   });
 
   it('trusts 2 flat bars', () => {
@@ -539,7 +545,7 @@ describe('untrustedMinutes', () => {
         etfMoving(5),
       ),
     );
-    expect([...out].sort()).toEqual([ts(3), ts(4), ts(5)]);
+    expect([...out].sort((a, b) => a - b)).toEqual([ts(3), ts(4), ts(5)]);
   });
 
   it('does not add up flat bars at two prices into one run', () => {
@@ -557,7 +563,7 @@ describe('untrustedMinutes', () => {
       [flat(2), moving(0), flat(1), flat(3)],
       etfMap(etfMoving(1), etfMoving(2), etfMoving(3)),
     );
-    expect([...out].sort()).toEqual([ts(1), ts(2), ts(3)]);
+    expect([...out].sort((a, b) => a - b)).toEqual([ts(1), ts(2), ts(3)]);
   });
 
   it('finds a run that ends the bars and one that starts them', () => {
@@ -565,7 +571,14 @@ describe('untrustedMinutes', () => {
       [flat(0), flat(1), flat(2), moving(3), flat(4), flat(5), flat(6)],
       etfMap(etfMoving(1), etfMoving(5)),
     );
-    expect([...out].sort()).toEqual([ts(0), ts(1), ts(2), ts(4), ts(5), ts(6)]);
+    expect([...out].sort((a, b) => a - b)).toEqual([
+      ts(0),
+      ts(1),
+      ts(2),
+      ts(4),
+      ts(5),
+      ts(6),
+    ]);
   });
 
   it('returns an empty set for no bars', () => {
