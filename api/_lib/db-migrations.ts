@@ -6292,4 +6292,67 @@ export const MIGRATIONS: Migration[] = [
       sql`ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS vix3m_close DECIMAL(6,2)`,
     ],
   },
+  {
+    id: 216,
+    description:
+      "Add index_candles_1m.source (schwab, etf_live or etf_fit; NULL on rows written before it) and index_candles_1m_revisions, the append-only log of every value a regular-session index bar is written with (spec docs/superpowers/specs/2026-12-05-index-candles-schwab-design.md, section 1). The live cron and the nightly settle write through bulkUpsert's revisionLog, so a replay can read what a reader saw at any time. Seeded from the current regular-session rows: seen_at = created_at, writer = 'seed', is_first = true, guarded by NOT EXISTS on (symbol, date, timestamp) so a re-run adds nothing. Index (symbol, timestamp, seen_at) serves the as-of query.",
+    statements: (sql) => [
+      sql`SET LOCAL lock_timeout = '5s'`,
+      // The log's data columns are the writers' columns (INDEX_ROW_COLUMNS):
+      // the two anchor columns, spx_schwab_price and ndx_schwab_price, are not
+      // logged because new writers never write them. BIGSERIAL id: the log has
+      // no natural key (a bar can return to an earlier value, and keying on
+      // seen_at would key on now()) and the id orders revisions that share a
+      // time. No foreign key: a revision outlives a delete of its bar.
+      sql`
+        CREATE TABLE IF NOT EXISTS index_candles_1m_revisions (
+          id          BIGSERIAL PRIMARY KEY,
+          symbol      TEXT NOT NULL,
+          date        DATE NOT NULL,
+          timestamp   TIMESTAMPTZ NOT NULL,
+          open        NUMERIC NOT NULL,
+          high        NUMERIC NOT NULL,
+          low         NUMERIC NOT NULL,
+          close       NUMERIC NOT NULL,
+          volume      BIGINT NOT NULL,
+          market_time TEXT NOT NULL,
+          source      TEXT,
+          seen_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+          writer      TEXT NOT NULL,
+          is_first    BOOLEAN NOT NULL
+        )
+      `,
+      sql`
+        CREATE INDEX IF NOT EXISTS idx_index_candles_1m_revisions_asof
+          ON index_candles_1m_revisions (symbol, timestamp, seen_at)
+      `,
+      // Only the regular session ('r') is logged. source is NULL: the column
+      // does not exist on index_candles_1m yet (the ALTER below is last), and
+      // every row written before it has none.
+      sql`
+        INSERT INTO index_candles_1m_revisions (
+          symbol, date, timestamp, open, high, low, close, volume, market_time,
+          source, seen_at, writer, is_first
+        )
+        SELECT f.symbol, f.date, f.timestamp, f.open, f.high, f.low, f.close,
+               f.volume, f.market_time, NULL, f.created_at, 'seed', true
+        FROM index_candles_1m f
+        WHERE f.market_time = 'r'
+          AND NOT EXISTS (
+            SELECT 1 FROM index_candles_1m_revisions r
+            WHERE r.symbol = f.symbol
+              AND r.date = f.date
+              AND r.timestamp = f.timestamp
+          )
+      `,
+      // Last, so its ACCESS EXCLUSIVE lock is held for the shortest time: the
+      // CHECK is validated against every row, and a nullable column with no
+      // default needs no table rewrite.
+      sql`
+        ALTER TABLE index_candles_1m
+          ADD COLUMN IF NOT EXISTS source TEXT
+            CHECK (source IN ('schwab', 'etf_live', 'etf_fit'))
+      `,
+    ],
+  },
 ];
