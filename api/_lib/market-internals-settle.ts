@@ -1,9 +1,10 @@
 /**
  * Post-close settle of the NYSE market internals ($TICK, $ADD, $VOLD, $TRIN)
- * into `market_internals`: which sessions to cover, the Schwab request, the
- * payload check, the per-symbol plan, and the batched upsert. Shared by
- * `api/cron/fetch-market-internals.ts` and
- * `scripts/_lib/market-internals-backfill.ts`.
+ * into `market_internals`: which sessions to cover, the per-symbol plan, and
+ * the batched upsert. Shared by `api/cron/fetch-market-internals.ts` and
+ * `scripts/_lib/market-internals-backfill.ts`. The Schwab request, the payload
+ * check and the session windowing do not depend on the symbol family: they are
+ * in `schwab-minute-bars.ts` and re-exported from here.
  * Spec: docs/superpowers/specs/live-data-integrity-2026-11-06.md (P0.5, F9, F10).
  *
  * Why the cron no longer captures in session. Schwab has no trustworthy live
@@ -41,9 +42,9 @@
  *   1. Pick the sessions: the SETTLE_SESSIONS newest trading sessions before
  *      its own ET date (`settleSessions`).
  *   2. For each symbol, keep the bars from 09:30 ET to the last minute before
- *      the close (16:00 ET, or 13:00 ET on an early-close day:
- *      `sessionWindowIso`), one per timestamp. Everything else, a bar of a day
- *      outside the sessions included, is counted as out of session.
+ *      the close (16:00 ET, or 13:00 ET on an early-close day), one per
+ *      timestamp (`sessionBars`). Everything else, a bar of a day outside the
+ *      sessions included, is counted as out of session.
  *   3. $TICK clamp signature. A $TICK session of at least CLAMP_MIN_BARS bars
  *      with no negative value is the live clamp, never real: it is refused,
  *      nothing of it is written, and it is reported by name.
@@ -53,8 +54,6 @@
  *      incomplete: what is valid is written, and the session is reported.
  */
 
-import { z } from 'zod';
-
 import type { InternalSymbol } from '../../src/types/market-internals.js';
 import {
   cashSessionMinutes,
@@ -63,6 +62,22 @@ import {
 import { getETDateStr } from '../../src/utils/timezone.js';
 import { sessionWindowIso } from './closed-buckets.js';
 import { getDb, withDbRetry } from './db.js';
+import {
+  sessionBars,
+  sessionSpan,
+  type SettleCandle,
+} from './schwab-minute-bars.js';
+
+// The names that moved to the shared module, so a caller keeps importing them
+// from here.
+export {
+  FETCH_MARGIN_MS,
+  SettleFailure,
+  fetchWindow,
+  parsePriceHistory,
+  pricehistoryPath,
+} from './schwab-minute-bars.js';
+export type { SettleCandle, SettleFailureKind } from './schwab-minute-bars.js';
 
 // ── Constants ───────────────────────────────────────────────
 
@@ -100,26 +115,10 @@ export const CLAMP_MIN_BARS = 60;
  */
 export const ALL_ZERO_MIN_ROWS = 10;
 
-/**
- * The request window reaches this far before the oldest open and after the
- * newest close, so a bound that turns out to be exclusive cannot cost the
- * 09:30 bar. The extra bars are out of session and dropped.
- */
-export const FETCH_MARGIN_MS = 60 * 60_000;
-
 /** Rows per INSERT statement (R5). */
 const UPSERT_CHUNK = 500;
 
 // ── Types ───────────────────────────────────────────────────
-
-export interface SettleCandle {
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  /** Epoch ms of the bar's start. */
-  datetime: number;
-}
 
 export interface InternalBarRow {
   /** ISO instant of the bar's start. */
@@ -129,24 +128,6 @@ export interface InternalBarRow {
   high: number;
   low: number;
   close: number;
-}
-
-export type SettleFailureKind =
-  | 'schwab_logged_out'
-  | 'schwab_error'
-  | 'empty_payload'
-  | 'malformed_payload'
-  /** A throw from our own parse or plan code: not Schwab's fault. */
-  | 'unexpected';
-
-/** Why a symbol's fetch could not be used, by name. */
-export class SettleFailure extends Error {
-  kind: SettleFailureKind;
-  constructor(kind: SettleFailureKind, message: string) {
-    super(message);
-    this.name = 'SettleFailure';
-    this.kind = kind;
-  }
 }
 
 export type SessionStatus = 'complete' | 'incomplete' | 'tick_clamped';
@@ -203,7 +184,7 @@ export interface SessionRowCount {
   nonzero: number;
 }
 
-// ── Sessions and the request ────────────────────────────────
+// ── Sessions ────────────────────────────────────────────────
 
 /**
  * The `count` newest trading sessions before the run's ET date, oldest first.
@@ -231,106 +212,6 @@ export function settleSessions(
   return sessions;
 }
 
-/** First open and last close of `sessions` (oldest first, non-empty), as ISO. */
-function sessionSpan(sessions: readonly string[]): {
-  openIso: string;
-  closeIso: string;
-} {
-  const first = sessions[0];
-  const last = sessions.at(-1);
-  if (first === undefined || last === undefined) {
-    throw new Error('sessionSpan: no sessions');
-  }
-  return {
-    openIso: sessionWindowIso(first).openIso,
-    closeIso: sessionWindowIso(last).closeIso,
-  };
-}
-
-/** The request window for `sessions`: their span plus FETCH_MARGIN_MS each side. */
-export function fetchWindow(sessions: readonly string[]): {
-  startMs: number;
-  endMs: number;
-} {
-  const { openIso, closeIso } = sessionSpan(sessions);
-  return {
-    startMs: Date.parse(openIso) - FETCH_MARGIN_MS,
-    endMs: Date.parse(closeIso) + FETCH_MARGIN_MS,
-  };
-}
-
-/** Schwab path and query for `symbol`'s 1-minute bars between two instants. */
-export function pricehistoryPath(
-  symbol: InternalSymbol,
-  startMs: number,
-  endMs: number,
-): string {
-  const params = new URLSearchParams({
-    symbol,
-    periodType: 'day',
-    frequencyType: 'minute',
-    frequency: '1',
-    startDate: String(startMs),
-    endDate: String(endMs),
-    needExtendedHoursData: 'false',
-    needPreviousClose: 'false',
-  });
-  return `/pricehistory?${params.toString()}`;
-}
-
-// ── The payload ─────────────────────────────────────────────
-
-const payloadSchema = z.object({
-  empty: z.boolean().optional(),
-  candles: z.array(z.unknown()),
-});
-
-const candleSchema = z.object({
-  open: z.number(),
-  high: z.number(),
-  low: z.number(),
-  close: z.number(),
-  datetime: z.number(),
-});
-
-/**
- * The usable candles of a Schwab pricehistory answer. A body that is not
- * `{ candles: [...] }` throws `malformed_payload`; no candle at all (the list
- * is empty, or Schwab says `empty`) throws `empty_payload`, as does a list
- * where none is usable. A single candle with a missing or non-finite field is
- * dropped and counted in `malformed`.
- */
-export function parsePriceHistory(body: unknown): {
-  candles: SettleCandle[];
-  malformed: number;
-} {
-  const payload = payloadSchema.safeParse(body);
-  if (!payload.success) {
-    throw new SettleFailure(
-      'malformed_payload',
-      'Schwab pricehistory payload has no candles list',
-    );
-  }
-  if (payload.data.empty === true || payload.data.candles.length === 0) {
-    throw new SettleFailure(
-      'empty_payload',
-      'Schwab pricehistory returned no candles',
-    );
-  }
-  const candles: SettleCandle[] = [];
-  for (const raw of payload.data.candles) {
-    const parsed = candleSchema.safeParse(raw);
-    if (parsed.success) candles.push(parsed.data);
-  }
-  if (candles.length === 0) {
-    throw new SettleFailure(
-      'malformed_payload',
-      `Schwab pricehistory returned ${payload.data.candles.length} candles and none is usable`,
-    );
-  }
-  return { candles, malformed: payload.data.candles.length - candles.length };
-}
-
 // ── The plan ────────────────────────────────────────────────
 
 const isAllZero = (c: SettleCandle): boolean =>
@@ -348,44 +229,15 @@ export function planSymbol(
   candles: readonly SettleCandle[],
   sessions: readonly string[],
 ): SymbolPlan {
-  const windows = new Map(
-    sessions.map((day) => {
-      const { openIso, closeIso } = sessionWindowIso(day);
-      return [
-        day,
-        { open: Date.parse(openIso), close: Date.parse(closeIso) },
-      ] as const;
-    }),
+  const { bySession, outOfSession, duplicates } = sessionBars(
+    candles,
+    sessions,
   );
-  const bySession = new Map<string, Map<number, SettleCandle>>(
-    sessions.map((day) => [day, new Map()]),
-  );
-
-  let outOfSession = 0;
-  let duplicates = 0;
-  for (const candle of candles) {
-    const day = getETDateStr(new Date(candle.datetime));
-    const window = windows.get(day);
-    if (
-      window === undefined ||
-      candle.datetime < window.open ||
-      candle.datetime >= window.close
-    ) {
-      outOfSession++;
-      continue;
-    }
-    const bucket = bySession.get(day);
-    if (bucket === undefined) continue;
-    if (bucket.has(candle.datetime)) duplicates++;
-    bucket.set(candle.datetime, candle);
-  }
 
   const rows: InternalBarRow[] = [];
   const outcomes: SessionOutcome[] = [];
   for (const day of sessions) {
-    const raw = [...(bySession.get(day)?.values() ?? [])].sort(
-      (a, b) => a.datetime - b.datetime,
-    );
+    const raw = bySession.get(day) ?? [];
     const expected = cashSessionMinutes(day);
 
     if (
