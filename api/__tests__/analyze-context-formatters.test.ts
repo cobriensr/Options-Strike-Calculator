@@ -366,6 +366,14 @@ describe('formatPrevSessionForClaude', () => {
     [28.24, 28.29, '-0.05 (28.29 → 28.24), -0.2%.'],
     [0.504, 0.5, '0.00 (0.50 → 0.50), +0.8%.'],
     [0.496, 0.5, '0.00 (0.50 → 0.50), -0.8%.'],
+    // A half rounds away from zero on both sides, as `formatSigned` does
+    // (`toFixed`). The change at 2 places is -0.125 / +0.125; the percent at 1
+    // place is -1.25 / +1.25. `Math.round` had rounded the negative ties toward
+    // +infinity, to "-0.12" and "-1.2%".
+    [28.375, 28.5, '-0.13 (28.50 → 28.38), -0.4%.'],
+    [28.625, 28.5, '+0.13 (28.50 → 28.63), +0.4%.'],
+    [98.75, 100, '-1.25 (100.00 → 98.75), -1.3%.'],
+    [101.25, 100, '+1.25 (100.00 → 101.25), +1.3%.'],
   ])('prints a VIX close of %s after %s as "%s"', (vixP1, vixP2, printed) => {
     const out = formatPrevSessionForClaude({
       ...NORMAL,

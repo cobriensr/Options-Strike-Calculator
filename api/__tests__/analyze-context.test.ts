@@ -169,6 +169,36 @@ describe('formatMarketInternalsForClaude', () => {
     expect(result).toContain('FADE candidate');
   });
 
+  // The extreme-events list rounds like the readings do: a half rounds away
+  // from zero, so a -600.5 print reads "-601" (`Math.round` gave "-600"). The
+  // detector only emits |value| >= 400, so none of these can be a printed zero.
+  it.each([
+    [-600.5, '-601'],
+    [600.5, '+601'],
+    [-1234.5, '-1235'],
+    [-720, '-720'],
+    [680, '+680'],
+  ])('prints an extreme event of %s as %s', async (value, printed) => {
+    const { detectExtremes } =
+      await import('../../src/utils/extreme-detector.js');
+    vi.mocked(detectExtremes).mockReturnValueOnce([
+      {
+        ts: '2026-04-15T15:30:00Z',
+        symbol: '$TICK',
+        value,
+        band: 'extreme',
+        label: 'FADE candidate',
+        pinned: false,
+      },
+    ]);
+
+    const result = formatMarketInternalsForClaude([bar('$TICK', 0)]);
+
+    expect(result).toContain(
+      ` ET: $TICK ${printed} (extreme) — FADE candidate`,
+    );
+  });
+
   it('labels a trend regime as TREND DAY with its confidence', async () => {
     const { classifyRegime } = await import('../../src/utils/market-regime.js');
     vi.mocked(classifyRegime).mockReturnValueOnce({
@@ -209,15 +239,22 @@ describe('formatMarketInternalsForClaude', () => {
 
   // Repo-wide call 6: the sign follows the rounded figure, so a close that
   // rounds to zero prints "0", never "+0" or "-0". $TICK prints a plain
-  // integer; $ADD and $VOLD group their thousands.
+  // integer; $ADD and $VOLD group their thousands. A half rounds away from
+  // zero on both sides, as `formatSigned` does (`toFixed`): -0.5 prints "-1"
+  // and -1.5 prints "-2", where `Math.round` had rounded them toward +infinity
+  // to "0" and "-1".
   it.each([
     [0.4, '0', '0'],
     [-0.4, '0', '0'],
-    [-0.5, '0', '0'],
     [0.5, '+1', '+1'],
-    [-1.5, '-1', '-1'],
+    [-0.5, '-1', '-1'],
+    [-1.5, '-2', '-2'],
+    [2.5, '+3', '+3'],
+    [-2.5, '-3', '-3'],
     [1234.6, '+1235', '+1,235'],
     [-1234.6, '-1235', '-1,235'],
+    [1234.5, '+1235', '+1,235'],
+    [-1234.5, '-1235', '-1,235'],
   ])(
     'prints a close of %s as $TICK %s and as $ADD and $VOLD %s',
     (close, tickPrint, groupedPrint) => {

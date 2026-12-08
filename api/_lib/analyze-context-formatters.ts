@@ -20,6 +20,7 @@ import { classifyRegime } from '../../src/utils/market-regime.js';
 import { detectExtremes } from '../../src/utils/extreme-detector.js';
 import type { getDb } from './db.js';
 import { neonDateStr } from './db-date.js';
+import { formatSigned, formatSignedCount } from './format-helpers.js';
 
 // ── Shared types ──────────────────────────────────────────────────────
 
@@ -188,27 +189,25 @@ export function formatMarketInternalsForClaude(
   }
 
   // Round first, then take the '+' from the rounded figure (repo-wide call 6):
-  // a close that rounds to zero prints "0", never "+0" or "-0". The grouped
-  // figures print through en-US, whatever the process locale is.
-  const whole = (close: number): { sign: string; value: number } => {
-    const value = Math.round(close) + 0; // + 0 turns -0 into 0
-    return { sign: value > 0 ? '+' : '', value };
-  };
+  // a close that rounds to zero prints "0", never "+0" or "-0". A half rounds
+  // away from zero, as `formatSigned` does. $TICK prints ungrouped; $ADD and
+  // $VOLD group their thousands, through en-US whatever the process locale is.
   const latestLines: string[] = [];
   const tick = bySymbol.get('$TICK');
   if (tick) {
-    const { sign, value } = whole(tick.close);
-    latestLines.push(`$TICK: ${sign}${value}`);
+    latestLines.push(`$TICK: ${formatSigned(tick.close, { digits: 0 })}`);
   }
   const add = bySymbol.get('$ADD');
   if (add) {
-    const { sign, value } = whole(add.close);
-    latestLines.push(`$ADD: ${sign}${value.toLocaleString('en-US')}`);
+    latestLines.push(
+      `$ADD: ${formatSignedCount(Number(add.close.toFixed(0)))}`,
+    );
   }
   const vold = bySymbol.get('$VOLD');
   if (vold) {
-    const { sign, value } = whole(vold.close);
-    latestLines.push(`$VOLD: ${sign}${value.toLocaleString('en-US')}`);
+    latestLines.push(
+      `$VOLD: ${formatSignedCount(Number(vold.close.toFixed(0)))}`,
+    );
   }
   const trin = bySymbol.get('$TRIN');
   if (trin) latestLines.push(`$TRIN: ${trin.close.toFixed(2)}`);
@@ -231,7 +230,7 @@ export function formatMarketInternalsForClaude(
       });
       const pinnedTag = evt.pinned ? ', pinned 5m' : '';
       lines.push(
-        `- ${time} ET: ${evt.symbol} ${evt.value > 0 ? '+' : ''}${Math.round(evt.value)} (${evt.band}${pinnedTag}) — ${evt.label}`,
+        `- ${time} ET: ${evt.symbol} ${formatSigned(evt.value, { digits: 0 })} (${evt.band}${pinnedTag}) — ${evt.label}`,
       );
     }
   }
@@ -672,19 +671,6 @@ function impliedMove(day: OutcomesDay | null): ImpliedMove | null {
 }
 
 /**
- * `v` signed to `places` decimals: "+0.01", "-0.01", "0.00". The sign comes
- * from the rounded figure, and one that rounds to zero has no side (call 6), so
- * it prints bare, never "+0.00" or "-0.00".
- */
-function signed(v: number, places: number): string {
-  const scale = 10 ** places;
-  const rounded = Math.round(v * scale) / scale;
-  const digits = Math.abs(rounded).toFixed(places);
-  if (rounded === 0) return digits;
-  return `${rounded < 0 ? '-' : '+'}${digits}`;
-}
-
-/**
  * "12:00 CT" for an early-close day, null for a normal one. The calendar
  * stores the close in ET; ET and CT change clocks together, so CT is one hour
  * earlier all year.
@@ -803,7 +789,7 @@ export function formatPrevSessionForClaude(input: PrevSessionInput): string {
   } else {
     const change = vixP1 - vixP2;
     lines.push(
-      `VIX change (${p1Date}, close to close): ${signed(change, 2)} (${vixP2.toFixed(2)} → ${vixP1.toFixed(2)}), ${signed((change / vixP2) * 100, 1)}%.`,
+      `VIX change (${p1Date}, close to close): ${formatSigned(change, { digits: 2 })} (${vixP2.toFixed(2)} → ${vixP1.toFixed(2)}), ${formatSigned((change / vixP2) * 100, { digits: 1 })}%.`,
     );
   }
 
