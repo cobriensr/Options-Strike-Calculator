@@ -18,6 +18,8 @@
 import { neon } from '@neondatabase/serverless';
 import OpenAI from 'openai';
 
+import { buildSummary } from './_lib/analysis-summary.mjs';
+
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -48,34 +50,8 @@ if (allModes) console.log('Including all modes (entry, midday, review)\n');
 if (force)
   console.log('FORCE — re-embedding analyses that already have embeddings\n');
 
-// ── Build summary (mirrors buildAnalysisSummary in embeddings.ts) ──
-
-function buildSummary(row) {
-  const parts = [];
-
-  // Market state
-  parts.push(`date:${row.date}`);
-  parts.push(`mode:${row.mode}`);
-  if (row.vix != null) parts.push(`VIX:${row.vix}`);
-  if (row.vix1d != null) parts.push(`VIX1D:${row.vix1d}`);
-  if (row.spx != null) parts.push(`SPX:${row.spx}`);
-  if (row.vix_term_signal) parts.push(`term:${row.vix_term_signal}`);
-  if (row.regime_zone) parts.push(`GEX:${row.regime_zone}`);
-  if (row.dow_label) parts.push(`dow:${row.dow_label}`);
-
-  // Recommendation
-  parts.push(`structure:${row.structure}`);
-  if (row.suggested_delta != null) parts.push(`delta:${row.suggested_delta}`);
-  parts.push(`confidence:${row.confidence}`);
-  if (row.hedge) parts.push(`hedge:${row.hedge}`);
-
-  // Outcome (from outcomes table + review in full_response)
-  if (row.settlement != null) parts.push(`settlement:${row.settlement}`);
-  if (row.was_correct != null)
-    parts.push(`correct:${row.was_correct ? 'yes' : 'no'}`);
-
-  return parts.join(' | ');
-}
+// The summary text (buildSummary) lives in scripts/_lib/analysis-summary.mjs,
+// where a test holds it against buildAnalysisSummary in api/_lib/embeddings.ts.
 
 // ── Generate embedding ──────────────────────────────────────
 
