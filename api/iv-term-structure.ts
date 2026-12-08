@@ -85,7 +85,9 @@ export function formatIvTermStructureForClaude(
     const shortVol = Number.parseFloat(shortDte.volatility);
     const longVol = Number.parseFloat(longDte.volatility);
     if (!Number.isNaN(shortVol) && !Number.isNaN(longVol) && longVol > 0) {
-      const ratio = shortVol / longVol;
+      // Rounded to the 2 decimals it prints with, so the band the label names
+      // is the band the printed ratio sits in.
+      const ratio = Number((shortVol / longVol).toFixed(2));
       let shape: string;
       if (ratio > 1.5) shape = 'STEEP INVERSION (0DTE IV >> 30D IV)';
       else if (ratio > 1.1) shape = 'INVERTED (0DTE IV > 30D IV)';

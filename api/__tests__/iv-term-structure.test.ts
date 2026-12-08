@@ -283,6 +283,26 @@ describe('formatIvTermStructureForClaude', () => {
     expect(result).toContain('narrower');
   });
 
+  describe('σ calibration guard', () => {
+    // The table always renders; only the calibration line depends on both
+    // moves being usable numbers with a positive API move.
+    it.each([
+      ['a zero API implied move', { implied_move_perc: '0' }, '0.004'],
+      ['an unparseable API implied move', { implied_move_perc: 'x' }, '0.004'],
+      ['an unparseable calculator σ', {}, 'abc'],
+    ])('skips the calibration line for %s', (_label, patch, sigma) => {
+      const rows = SAMPLE_ROWS.map((r) =>
+        r.days === 1 ? { ...r, ...patch } : r,
+      );
+      const result = formatIvTermStructureForClaude(rows, sigma);
+
+      expect(result).not.toBeNull();
+      expect(result).not.toContain('σ calibration');
+      expect(result).toContain('| 1 |');
+      expect(result).toContain('| 30 |');
+    });
+  });
+
   it('skips σ calibration when calculatorSigma is null', () => {
     const result = formatIvTermStructureForClaude(SAMPLE_ROWS, null);
     expect(result).not.toContain('σ calibration');
@@ -385,6 +405,61 @@ describe('formatIvTermStructureForClaude', () => {
     ];
     const result = formatIvTermStructureForClaude(steepContangoRows);
     expect(result).toContain('STEEP CONTANGO');
+  });
+
+  describe('term structure shape guard', () => {
+    const pair = (shortVol: string, longVol: string): IvTermRow[] => [
+      {
+        date: '2026-03-26',
+        days: 1,
+        implied_move_perc: '0.003',
+        percentile: '50',
+        volatility: shortVol,
+      },
+      {
+        date: '2026-03-26',
+        days: 30,
+        implied_move_perc: '0.04',
+        percentile: '50',
+        volatility: longVol,
+      },
+    ];
+
+    // The table rows still render; only the shape line needs two usable vols
+    // with a positive 30D vol.
+    it.each([
+      ['a zero 30D vol', '0.2', '0'],
+      ['an unparseable 30D vol', '0.2', 'abc'],
+      ['an unparseable 0DTE vol', 'abc', '0.2'],
+    ])('skips the shape line for %s', (_label, shortVol, longVol) => {
+      const result = formatIvTermStructureForClaude(pair(shortVol, longVol));
+
+      expect(result).not.toBeNull();
+      expect(result).not.toContain('Term structure shape');
+      expect(result).toContain('| 1 |');
+      expect(result).toContain('| 30 |');
+    });
+
+    // The label reads the ratio as printed (2 decimals), so a ratio that
+    // prints as a band's edge is on the edge's own side of it.
+    it.each([
+      ['0.3004', '0.2', '1.50', 'INVERTED (0DTE IV > 30D IV)'],
+      ['0.3016', '0.2', '1.51', 'STEEP INVERSION'],
+      ['0.2204', '0.2', '1.10', 'FLAT'],
+      ['0.2216', '0.2', '1.11', 'INVERTED (0DTE IV > 30D IV)'],
+      ['0.1804', '0.2', '0.90', 'CONTANGO (0DTE IV < 30D IV'],
+      ['0.1816', '0.2', '0.91', 'FLAT'],
+      ['0.1204', '0.2', '0.60', 'STEEP CONTANGO'],
+      ['0.1216', '0.2', '0.61', 'CONTANGO (0DTE IV < 30D IV'],
+    ])(
+      '0DTE vol %s over 30D vol %s prints %s and reads %s',
+      (shortVol, longVol, printed, label) => {
+        const result = formatIvTermStructureForClaude(pair(shortVol, longVol));
+
+        expect(result).toContain(`(0DTE/30D ratio: ${printed})`);
+        expect(result).toContain(`Term structure shape: ${label}`);
+      },
+    );
   });
 
   it('handles single row (no term structure shape)', () => {
