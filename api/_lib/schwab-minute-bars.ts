@@ -5,9 +5,9 @@
  * (`market-internals-settle.ts`) and the index candles.
  *
  * This module holds only helpers that do not depend on which symbol family
- * they serve. What a symbol's bars mean (the $TICK clamp, an all-zero bar, how
- * many bars make a complete session, where they are written) is each caller's
- * to decide.
+ * they serve. What a symbol's bars mean (the $TICK clamp, what to do with an
+ * all-zero bar, how many bars make a complete session, where they are written)
+ * is each caller's to decide.
  */
 
 import { z } from 'zod';
@@ -150,6 +150,15 @@ export function parsePriceHistory(body: unknown): {
   }
   return { candles, malformed: payload.data.candles.length - candles.length };
 }
+
+/**
+ * An all-zero bar: open, high, low and close all 0. Both callers (the NYSE
+ * internals and the index candles) reject one as no data. The predicate is
+ * shared; whether to drop it, and what an incomplete session then means, is
+ * each caller's rule (`sessionBars` keeps it).
+ */
+export const isAllZero = (c: SettleCandle): boolean =>
+  c.open === 0 && c.high === 0 && c.low === 0 && c.close === 0;
 
 // ── The session windowing ───────────────────────────────────
 

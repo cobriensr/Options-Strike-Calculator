@@ -18,7 +18,11 @@
  */
 
 import { sessionWindowIso } from './closed-buckets.js';
-import { sessionBars, type SettleCandle } from './schwab-minute-bars.js';
+import {
+  isAllZero,
+  sessionBars,
+  type SettleCandle,
+} from './schwab-minute-bars.js';
 
 // ── Symbols and row shapes ──────────────────────────────────
 
@@ -118,9 +122,6 @@ export function regularMinutes(day: string): number[] {
 }
 
 // ── Closed bars ─────────────────────────────────────────────
-
-const isAllZero = (c: SettleCandle): boolean =>
-  c.open === 0 && c.high === 0 && c.low === 0 && c.close === 0;
 
 /**
  * The bars of Schwab's answer `bars` that count as closed for ET day `day`

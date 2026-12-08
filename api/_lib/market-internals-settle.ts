@@ -63,6 +63,7 @@ import { getETDateStr } from '../../src/utils/timezone.js';
 import { sessionWindowIso } from './closed-buckets.js';
 import { getDb, withDbRetry } from './db.js';
 import {
+  isAllZero,
   sessionBars,
   sessionSpan,
   type SettleCandle,
@@ -213,9 +214,6 @@ export function settleSessions(
 }
 
 // ── The plan ────────────────────────────────────────────────
-
-const isAllZero = (c: SettleCandle): boolean =>
-  c.open === 0 && c.high === 0 && c.low === 0 && c.close === 0;
 
 const hasNegative = (c: SettleCandle): boolean =>
   Math.min(c.open, c.high, c.low, c.close) < 0;

@@ -24,6 +24,7 @@ import {
   FETCH_MARGIN_MS,
   SettleFailure,
   fetchWindow,
+  isAllZero,
   parsePriceHistory,
   pricehistoryPath,
   sessionBars,
@@ -375,6 +376,31 @@ describe('parsePriceHistory', () => {
     } catch (err) {
       expect((err as SettleFailure).kind).toBe('malformed_payload');
     }
+  });
+});
+
+describe('isAllZero', () => {
+  const zero: SettleCandle = {
+    open: 0,
+    high: 0,
+    low: 0,
+    close: 0,
+    datetime: Date.parse('2026-11-05T15:00:00Z'),
+  };
+
+  it('is true when open, high, low and close are all 0', () => {
+    expect(isAllZero(zero)).toBe(true);
+  });
+
+  it.each(['open', 'high', 'low', 'close'] as const)(
+    'is false when only %s is not 0',
+    (field) => {
+      expect(isAllZero({ ...zero, [field]: 1 })).toBe(false);
+    },
+  );
+
+  it('is false for a negative value, a real $TICK print', () => {
+    expect(isAllZero({ ...zero, low: -3 })).toBe(false);
   });
 });
 
