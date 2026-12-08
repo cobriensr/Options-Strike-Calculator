@@ -51,6 +51,7 @@ describe('GET /api/health', () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+    vi.useRealTimers();
   });
 
   describe('per-IP request limit', () => {
@@ -243,6 +244,68 @@ describe('GET /api/health', () => {
         redis: { status: 'error' },
         schwab: { status: 'error' },
       },
+    });
+  });
+
+  describe('the 5 s service timeout', () => {
+    it('reports a service that never answers as an error after 5 s, without leaking why', async () => {
+      vi.useFakeTimers();
+      mockDbFn.mockResolvedValue([{ '?column?': 1 }]);
+      mockGetAccessToken.mockResolvedValue({ token: 'tok_123' });
+      // Redis never settles, so only the timeout can end its check.
+      mockPing.mockReturnValue(new Promise(() => {}));
+      const res = mockResponse();
+
+      const pending = handler(mockRequest({ method: 'GET' }), res);
+      await vi.advanceTimersByTimeAsync(5000);
+      await pending;
+
+      expect(res._status).toBe(503);
+      expect(res._json).toMatchObject({
+        status: 'degraded',
+        services: {
+          postgres: { status: 'ok' },
+          redis: { status: 'error', latencyMs: 5000 },
+          schwab: { status: 'ok' },
+        },
+      });
+      expect(mockCaptureException).toHaveBeenCalledTimes(1);
+      const [err, hint] = mockCaptureException.mock.calls[0]!;
+      expect((err as Error).message).toBe(
+        'Health check timed out after 5000ms',
+      );
+      expect(hint).toEqual({
+        level: 'warning',
+        tags: { route: '/api/health', service: 'redis' },
+      });
+      // The message stays in Sentry; the public body carries no error text.
+      expect(JSON.stringify(res._json)).not.toContain('timed out');
+    });
+
+    it('leaves no timer running once every check has answered', async () => {
+      vi.useFakeTimers();
+      mockDbFn.mockResolvedValue([{ '?column?': 1 }]);
+      mockPing.mockResolvedValue('PONG');
+      mockGetAccessToken.mockResolvedValue({ token: 'tok_123' });
+      const res = mockResponse();
+
+      await handler(mockRequest({ method: 'GET' }), res);
+
+      expect(res._status).toBe(200);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('leaves no timer running after a check fails before the deadline', async () => {
+      vi.useFakeTimers();
+      mockDbFn.mockRejectedValue(new Error('connection refused'));
+      mockPing.mockResolvedValue('PONG');
+      mockGetAccessToken.mockResolvedValue({ token: 'tok_123' });
+      const res = mockResponse();
+
+      await handler(mockRequest({ method: 'GET' }), res);
+
+      expect(res._status).toBe(503);
+      expect(vi.getTimerCount()).toBe(0);
     });
   });
 

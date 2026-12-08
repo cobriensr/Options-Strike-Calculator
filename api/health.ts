@@ -31,15 +31,16 @@ interface ServiceStatus {
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) =>
-      setTimeout(
-        () => reject(new Error(`Health check timed out after ${ms}ms`)),
-        ms,
-      ),
-    ),
-  ]);
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Health check timed out after ${ms}ms`)),
+      ms,
+    );
+  });
+  // Whichever side wins the race, drop the timer so a healthy request leaves
+  // none behind.
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 async function checkService(
