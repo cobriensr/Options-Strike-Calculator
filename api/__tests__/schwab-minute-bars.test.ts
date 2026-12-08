@@ -3,14 +3,18 @@
 /**
  * The Schwab `/pricehistory` minute-bar helpers that do not depend on which
  * symbol family they serve (api/_lib/schwab-minute-bars.ts): the session
- * windowing, the request path and the payload check. The market-internals
- * rules built on them (clamp, all-zero, bar counts) are tested in
- * market-internals-settle.test.ts, which also covers `fetchWindow` and
- * `parsePriceHistory` through the re-exports.
+ * windowing, the request path and the payload check, each with its failure
+ * modes. The market-internals rules built on them (clamp, all-zero, bar
+ * counts) are tested in market-internals-settle.test.ts.
  *
- * The clock facts used: 2026-11-05 and 2026-11-06 are EST (UTC-5), so a
- * session is 14:30Z-21:00Z; 2026-11-27 is the Black Friday half day (closes
- * 13:00 ET = 18:00Z), the day after the Thanksgiving holiday (2026-11-26).
+ * The clock facts used (US DST in 2026 starts Sunday 03-08 and ends Sunday
+ * 11-01): a session is 14:30Z-21:00Z in EST (UTC-5) and 13:30Z-20:00Z in EDT
+ * (UTC-4). 2026-11-05 and 2026-11-06 are EST, 2026-03-24 and 2026-07-15 are
+ * EDT; 2026-03-09 is the Monday after the spring switch (EDT, the Friday
+ * before it, 03-06, is EST) and 2026-11-02 the Monday after the autumn switch
+ * (EST, the Friday before it, 10-30, is EDT). 2026-11-27 is the Black Friday
+ * half day (closes 13:00 ET = 18:00Z), the day after the Thanksgiving holiday
+ * (2026-11-26).
  */
 
 import { describe, it, expect } from 'vitest';
@@ -174,6 +178,74 @@ describe('sessionBars', () => {
     expect(out.bySession.size).toBe(0);
     expect(out.outOfSession).toBe(1);
   });
+
+  // The ET day of a bar and the session window come from two separate offset
+  // lookups, so a wrong offset on either side would empty a whole session.
+  // `Edges`: the session, then its open and its close as UTC clock times.
+  type Edges = readonly [day: string, openZ: string, closeZ: string];
+  const SUMMER: Edges = ['2026-07-15', '13:30', '20:00']; // EDT
+  const FRI_BEFORE_SPRING: Edges = ['2026-03-06', '14:30', '21:00']; // EST
+  const MON_AFTER_SPRING: Edges = ['2026-03-09', '13:30', '20:00']; // EDT
+  const FRI_BEFORE_AUTUMN: Edges = ['2026-10-30', '13:30', '20:00']; // EDT
+  const MON_AFTER_AUTUMN: Edges = ['2026-11-02', '14:30', '21:00']; // EST
+
+  /** `hhmm` UTC on `day`, shifted by `minutes`, as an ISO instant. */
+  const shifted = (day: string, hhmm: string, minutes: number): string =>
+    new Date(Date.parse(`${day}T${hhmm}:00Z`) + minutes * 60_000).toISOString();
+
+  /** The minute before the open, the open, the last minute and the close. */
+  const edgeBars = ([day, openZ, closeZ]: Edges): SettleCandle[] => [
+    bar(shifted(day, openZ, -1)),
+    bar(shifted(day, openZ, 0)),
+    bar(shifted(day, closeZ, -1)),
+    bar(shifted(day, closeZ, 0)),
+  ];
+
+  /** The two bars of `edgeBars` that are inside the session. */
+  const keptIso = ([day, openZ, closeZ]: Edges): string[] => [
+    shifted(day, openZ, 0),
+    shifted(day, closeZ, -1),
+  ];
+
+  it.each([
+    ['a summer (EDT) session', SUMMER],
+    ['the Friday before the spring switch (EST)', FRI_BEFORE_SPRING],
+    ['the Monday after the spring switch (EDT)', MON_AFTER_SPRING],
+    ['the Friday before the autumn switch (EDT)', FRI_BEFORE_AUTUMN],
+    ['the Monday after the autumn switch (EST)', MON_AFTER_AUTUMN],
+  ] as const)(
+    'keeps the open and the last minute of %s, drops the minute either side',
+    (_label, edges) => {
+      const out = sessionBars(edgeBars(edges), [edges[0]]);
+
+      expect((out.bySession.get(edges[0]) ?? []).map(isoOf)).toEqual(
+        keptIso(edges),
+      );
+      expect(out.outOfSession).toBe(2);
+    },
+  );
+
+  it.each([
+    ['spring', FRI_BEFORE_SPRING, MON_AFTER_SPRING],
+    ['autumn', FRI_BEFORE_AUTUMN, MON_AFTER_AUTUMN],
+  ] as const)(
+    'puts each bar in its own ET day across the %s DST switch',
+    (_label, before, after) => {
+      const out = sessionBars(
+        [...edgeBars(before), ...edgeBars(after)],
+        [before[0], after[0]],
+      );
+
+      expect((out.bySession.get(before[0]) ?? []).map(isoOf)).toEqual(
+        keptIso(before),
+      );
+      expect((out.bySession.get(after[0]) ?? []).map(isoOf)).toEqual(
+        keptIso(after),
+      );
+      expect(out.outOfSession).toBe(4);
+      expect(out.duplicates).toBe(0);
+    },
+  );
 });
 
 describe('pricehistoryPath', () => {
@@ -189,6 +261,23 @@ describe('pricehistoryPath', () => {
     expect(params.get('startDate')).toBe('1000');
     expect(params.get('endDate')).toBe('2000');
     expect(params.get('needExtendedHoursData')).toBe('false');
+  });
+
+  it('asks for 1-minute bars of the symbol without extended hours', () => {
+    const path = pricehistoryPath('$TICK', 1_000, 2_000);
+    expect(path.startsWith('/pricehistory?')).toBe(true);
+    const params = new URLSearchParams(path.slice('/pricehistory?'.length));
+    expect(Object.fromEntries(params)).toEqual({
+      symbol: '$TICK',
+      periodType: 'day',
+      frequencyType: 'minute',
+      frequency: '1',
+      startDate: '1000',
+      endDate: '2000',
+      needExtendedHoursData: 'false',
+      needPreviousClose: 'false',
+    });
+    expect(path).toContain('symbol=%24TICK');
   });
 });
 
@@ -206,10 +295,86 @@ describe('sessionSpan and fetchWindow', () => {
     });
   });
 
+  it('follows DST: EDT sessions open at 13:30Z', () => {
+    const { startMs } = fetchWindow(['2026-03-24']);
+    expect(startMs).toBe(Date.parse('2026-03-24T13:30:00Z') - FETCH_MARGIN_MS);
+  });
+
   it('throws on no sessions, by name', () => {
     expect(() => sessionSpan([])).toThrow(
       new Error('sessionSpan: no sessions'),
     );
+  });
+
+  it('throws an error naming the precondition for no sessions, not a NaN window', () => {
+    expect(() => fetchWindow([])).toThrow(
+      new Error('sessionSpan: no sessions'),
+    );
+  });
+});
+
+describe('parsePriceHistory', () => {
+  const good = { open: 1, high: 2, low: 0.5, close: 1.5, datetime: 1_000 };
+
+  it('returns the candles of a well-formed payload', () => {
+    const out = parsePriceHistory({
+      symbol: '$ADD',
+      empty: false,
+      candles: [good, { ...good, datetime: 2_000, volume: 0 }],
+    });
+    expect(out.malformed).toBe(0);
+    expect(out.candles.map((c) => c.datetime)).toEqual([1_000, 2_000]);
+  });
+
+  it.each([
+    ['null', null],
+    ['a string', 'oops'],
+    ['an object without candles', { symbol: '$ADD' }],
+    ['candles that is not an array', { candles: 'x' }],
+  ])('throws malformed_payload for %s', (_label, body) => {
+    expect(() => parsePriceHistory(body)).toThrow(SettleFailure);
+    try {
+      parsePriceHistory(body);
+    } catch (err) {
+      expect((err as SettleFailure).kind).toBe('malformed_payload');
+    }
+  });
+
+  it.each([
+    ['an empty list', { symbol: '$ADD', empty: false, candles: [] }],
+    ['empty: true', { symbol: '$ADD', empty: true, candles: [] }],
+    ['empty: true over a non-empty list', { empty: true, candles: [good] }],
+  ])('throws empty_payload for %s', (_label, body) => {
+    try {
+      parsePriceHistory(body);
+      expect.unreachable('should have thrown');
+    } catch (err) {
+      expect(err).toBeInstanceOf(SettleFailure);
+      expect((err as SettleFailure).kind).toBe('empty_payload');
+    }
+  });
+
+  it('drops a candle with a non-finite field and counts it', () => {
+    const out = parsePriceHistory({
+      candles: [
+        good,
+        { ...good, datetime: 2_000, close: null },
+        { ...good, datetime: 3_000, high: 'x' },
+        { ...good, datetime: Number.NaN },
+        'not-an-object',
+      ],
+    });
+    expect(out.candles).toHaveLength(1);
+    expect(out.malformed).toBe(4);
+  });
+
+  it('throws malformed_payload when no candle is usable', () => {
+    try {
+      parsePriceHistory({ candles: [{ open: 'a' }, null] });
+      expect.unreachable('should have thrown');
+    } catch (err) {
+      expect((err as SettleFailure).kind).toBe('malformed_payload');
+    }
   });
 });
 

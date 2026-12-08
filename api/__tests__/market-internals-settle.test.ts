@@ -2,9 +2,10 @@
 
 /**
  * The pure rules of the post-close market-internals settle
- * (api/_lib/market-internals-settle.ts): which sessions a run covers, the
- * request, the payload check, and the per-symbol plan (session filter, the
- * all-zero bar, the wrong bar count, the $TICK clamp signature).
+ * (api/_lib/market-internals-settle.ts): which sessions a run covers and the
+ * per-symbol plan (session filter, the all-zero bar, the wrong bar count, the
+ * $TICK clamp signature). The Schwab request and payload check moved to
+ * api/_lib/schwab-minute-bars.ts and are tested in schwab-minute-bars.test.ts.
  * Spec: docs/superpowers/specs/live-data-integrity-2026-11-06.md (P0.5).
  *
  * The clock facts used: 2026-11-06 is EST (UTC-5), so the session is
@@ -17,15 +18,10 @@ import { describe, it, expect } from 'vitest';
 
 import {
   CLAMP_MIN_BARS,
-  FETCH_MARGIN_MS,
   SETTLE_SESSIONS,
-  SettleFailure,
   allZeroSessions,
   diffBars,
-  fetchWindow,
-  parsePriceHistory,
   planSymbol,
-  pricehistoryPath,
   sessionProblems,
   settleSessions,
   type InternalBarRow,
@@ -190,109 +186,6 @@ describe('settleSessions', () => {
     expect(settleSessions(new Date('2026-11-06T22:30:00Z'), 1)).toEqual([
       '2026-11-05',
     ]);
-  });
-});
-
-describe('fetchWindow', () => {
-  it('runs from an hour before the oldest open to an hour after the newest close', () => {
-    const { startMs, endMs } = fetchWindow(['2026-11-05', '2026-11-06']);
-    expect(startMs).toBe(Date.parse('2026-11-05T14:30:00Z') - FETCH_MARGIN_MS);
-    expect(endMs).toBe(Date.parse('2026-11-06T21:00:00Z') + FETCH_MARGIN_MS);
-  });
-
-  it('follows DST: EDT sessions open at 13:30Z', () => {
-    const { startMs } = fetchWindow(['2026-03-24']);
-    expect(startMs).toBe(Date.parse('2026-03-24T13:30:00Z') - FETCH_MARGIN_MS);
-  });
-
-  it('throws an error naming the precondition for no sessions, not a NaN window', () => {
-    // `settleSessions(now, 0)` is how a caller can come to hold an empty list.
-    expect(() =>
-      fetchWindow(settleSessions(new Date('2026-11-09T22:30:00Z'), 0)),
-    ).toThrow(new Error('sessionSpan: no sessions'));
-  });
-});
-
-describe('pricehistoryPath', () => {
-  it('asks for 1-minute bars of the symbol without extended hours', () => {
-    const path = pricehistoryPath('$TICK', 1_000, 2_000);
-    expect(path.startsWith('/pricehistory?')).toBe(true);
-    const params = new URLSearchParams(path.slice('/pricehistory?'.length));
-    expect(Object.fromEntries(params)).toEqual({
-      symbol: '$TICK',
-      periodType: 'day',
-      frequencyType: 'minute',
-      frequency: '1',
-      startDate: '1000',
-      endDate: '2000',
-      needExtendedHoursData: 'false',
-      needPreviousClose: 'false',
-    });
-    expect(path).toContain('symbol=%24TICK');
-  });
-});
-
-describe('parsePriceHistory', () => {
-  const good = { open: 1, high: 2, low: 0.5, close: 1.5, datetime: 1_000 };
-
-  it('returns the candles of a well-formed payload', () => {
-    const out = parsePriceHistory({
-      symbol: '$ADD',
-      empty: false,
-      candles: [good, { ...good, datetime: 2_000, volume: 0 }],
-    });
-    expect(out.malformed).toBe(0);
-    expect(out.candles.map((c) => c.datetime)).toEqual([1_000, 2_000]);
-  });
-
-  it.each([
-    ['null', null],
-    ['a string', 'oops'],
-    ['an object without candles', { symbol: '$ADD' }],
-    ['candles that is not an array', { candles: 'x' }],
-  ])('throws malformed_payload for %s', (_label, body) => {
-    expect(() => parsePriceHistory(body)).toThrow(SettleFailure);
-    try {
-      parsePriceHistory(body);
-    } catch (err) {
-      expect((err as SettleFailure).kind).toBe('malformed_payload');
-    }
-  });
-
-  it.each([
-    ['an empty list', { symbol: '$ADD', empty: false, candles: [] }],
-    ['empty: true', { symbol: '$ADD', empty: true, candles: [] }],
-  ])('throws empty_payload for %s', (_label, body) => {
-    try {
-      parsePriceHistory(body);
-      expect.unreachable('should have thrown');
-    } catch (err) {
-      expect(err).toBeInstanceOf(SettleFailure);
-      expect((err as SettleFailure).kind).toBe('empty_payload');
-    }
-  });
-
-  it('drops a candle with a non-finite field and counts it', () => {
-    const out = parsePriceHistory({
-      candles: [
-        good,
-        { ...good, datetime: 2_000, close: null },
-        { ...good, datetime: 3_000, high: 'x' },
-        { ...good, datetime: Number.NaN },
-        'not-an-object',
-      ],
-    });
-    expect(out.candles).toHaveLength(1);
-    expect(out.malformed).toBe(4);
-  });
-
-  it('throws malformed_payload when no candle is usable', () => {
-    try {
-      parsePriceHistory({ candles: [{ open: 'a' }, null] });
-      expect.unreachable('should have thrown');
-    } catch (err) {
-      expect((err as SettleFailure).kind).toBe('malformed_payload');
-    }
   });
 });
 
