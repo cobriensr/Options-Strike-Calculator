@@ -252,6 +252,79 @@ describe('GET /api/lottery-export', () => {
     expect(res._body).toContain('"a,b ""c""\nd"');
   });
 
+  it('CSV writes JSONB columns as their JSON text, not [object Object]', async () => {
+    // `SELECT f.*` returns the JSONB columns parsed: an object for
+    // takeit_top_features / takeit_features, an array of legs for spread_legs.
+    mockSql.mockResolvedValueOnce([
+      {
+        ...ROW,
+        takeit_top_features: { a: 1, b: 'x,y' },
+        takeit_features: { score: 0.5 },
+        spread_legs: [{ strike: 100, side: 'buy' }],
+      },
+    ]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-04' } }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    expect(res._body).not.toContain('[object Object]');
+    // JSON text holds commas and quotes, so each cell is quoted with the
+    // inner quotes doubled.
+    expect(res._body).toContain('"{""a"":1,""b"":""x,y""}"');
+    expect(res._body).toContain('"{""score"":0.5}"');
+    expect(res._body).toContain('"[{""strike"":100,""side"":""buy""}]"');
+  });
+
+  it('CSV leaves a null cell empty', async () => {
+    mockSql.mockResolvedValueOnce([
+      { ...ROW, realized_eod_pct: null, score: 0 },
+    ]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-04' } }),
+      res,
+    );
+
+    const [header, line] = res._body.split('\n') as [string, string];
+    const cells = line.split(',');
+    const at = header.split(',').indexOf('realized_eod_pct');
+    const scoreAt = header.split(',').indexOf('score');
+    expect(at).toBeGreaterThan(-1);
+    expect(scoreAt).toBeGreaterThan(-1);
+    expect(cells[at]).toBe('');
+    // A 0 is a value, not an empty cell.
+    expect(cells[scoreAt]).toBe('0');
+  });
+
+  it('writes Date columns as YYYY-MM-DD for DATE and full ISO for timestamps', async () => {
+    // Neon returns DATE and TIMESTAMPTZ columns as Date objects; every other
+    // test feeds strings.
+    mockSql.mockResolvedValueOnce([
+      {
+        ...ROW,
+        date: new Date('2026-05-04T00:00:00Z'),
+        expiry: new Date('2026-05-06T00:00:00Z'),
+        trigger_time_ct: new Date('2026-05-04T19:00:00Z'),
+      },
+    ]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { date: '2026-05-04', format: 'json' },
+      }),
+      res,
+    );
+
+    const rows = (res._json as { rows: Array<Record<string, unknown>> }).rows;
+    expect(rows[0]!.date).toBe('2026-05-04');
+    expect(rows[0]!.expiry).toBe('2026-05-06');
+    expect(rows[0]!.trigger_time_ct).toBe('2026-05-04T19:00:00.000Z');
+  });
+
   it('defaults to today (ET) when no date query param is supplied', async () => {
     // The `date ?? getETDateStr(new Date())` fallback: with no `date` the
     // handler still produces a 200 CSV whose filename carries an ISO date.

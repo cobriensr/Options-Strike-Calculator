@@ -22,6 +22,7 @@ import { getDb, withDbRetry } from './_lib/db.js';
 import { DB_RETRY_ATTEMPTS, DB_RETRY_TIMEOUT_MS } from './_lib/constants.js';
 import { guardOwnerEndpoint } from './_lib/api-helpers.js';
 import { sendDbErrorResponse } from './_lib/transient-db-response.js';
+import { csvField } from './_lib/csv-field.js';
 import { lotteryExportQuerySchema } from './_lib/validation.js';
 import { resolveMinQas } from './_lib/lottery-tier.js';
 import { loadLotteryWeights } from './_lib/lottery-weights-loader.js';
@@ -47,22 +48,12 @@ function normalizeRow(row: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-/** Escape one CSV field per RFC 4180 (quote when needed, double inner quotes). */
-function csvField(val: unknown): string {
-  if (val == null) return '';
-  const str = String(val);
-  if (str.includes(',') || str.includes('"') || str.includes('\n')) {
-    return `"${str.replaceAll('"', '""')}"`;
-  }
-  return str;
-}
-
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'GET') {
     return res.status(405).json({ error: 'GET only' });
   }
 
-  if (await guardOwnerEndpoint(req, res, () => undefined)) return;
+  if (await guardOwnerEndpoint(req, res)) return;
 
   try {
     const parsed = lotteryExportQuerySchema.safeParse(req.query);
