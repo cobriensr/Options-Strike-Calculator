@@ -1004,7 +1004,7 @@ describe('fetch-spx-candles-1m handler', () => {
     expect(rowsFor('SPX')).toEqual([]);
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(bug, {
-      tags: { symbol: 'SPX' },
+      tags: { cron: JOB, symbol: 'SPX' },
     });
   });
 
@@ -1024,7 +1024,7 @@ describe('fetch-spx-candles-1m handler', () => {
     expect(quoteCalls).toHaveLength(1);
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(bug, {
-      tags: { symbol: 'SPX' },
+      tags: { cron: JOB, symbol: 'SPX' },
     });
     // No quote and no reference: neither symbol could store a minute.
     expect(res._status).toBe(500);
@@ -1122,7 +1122,7 @@ describe('fetch-spx-candles-1m handler', () => {
     });
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(bug, {
-      tags: { symbol: 'SPX' },
+      tags: { cron: JOB, symbol: 'SPX' },
     });
   });
 
@@ -1345,6 +1345,43 @@ describe('fetch-spx-candles-1m handler', () => {
     });
   });
 
+  // UW's newest bucket excuses a missing minute only while UW is current: the
+  // bucket is then the minute still forming (the test above: newest bucket one
+  // minute behind the run's). A newest bucket 2+ minutes behind the run's
+  // minute is a stale answer, not a forming one: the minutes after it could
+  // have been stored, so a Schwab outage must still fail the symbol.
+  it.each([2, 3, 10])(
+    "a UW answer %i minutes behind the run's minute gives no forming bound: a Schwab outage still fails",
+    async (behind) => {
+      // Schwab is down for both symbols and 09:30-09:43 are stored. UW answers
+      // for 09:30 up to `behind` minutes before the run's minute (09:45), and
+      // the missing 09:44 has neither a Schwab bar nor an ETF bar.
+      storedReturns([
+        ...storedRows('$SPX', 0, 13),
+        ...storedRows('$NDX', 0, 13),
+      ]);
+      schwabReturns({
+        $SPX: schwabFail('SCHWAB_API_502'),
+        $NDX: schwabFail('SCHWAB_API_502'),
+      });
+      uwReturns({
+        SPY: uwCandles('SPY', 0, CLOCK - behind),
+        QQQ: uwCandles('QQQ', 0, CLOCK - behind),
+      });
+
+      const { res, body } = await run();
+
+      expect(res._status).toBe(500);
+      expect(body).toMatchObject({
+        status: 'error',
+        failureCount: 2,
+        spx: { empty: 1, uwFailed: false, failed: true },
+        ndx: { empty: 1, uwFailed: false, failed: true },
+      });
+      expect(mockQuery).not.toHaveBeenCalled();
+    },
+  );
+
   it('a UW answer with no usable start gives no forming bound: a Schwab outage still fails', async () => {
     // UW answers, but no candle has a parseable start: nothing is closed and
     // there is no forming bucket to wait on, so the missing 09:44 counts.
@@ -1561,7 +1598,7 @@ describe('fetch-spx-candles-1m handler', () => {
     expect(res._status).toBe(200);
     expect(body).toMatchObject({ status: 'ok', spx: { failed: false } });
     expect(Sentry.captureException).toHaveBeenCalledWith(alertErr, {
-      tags: { symbol: 'SPX', step: 'monitoring' },
+      tags: { cron: JOB, symbol: 'SPX', step: 'monitoring' },
     });
   });
 
@@ -1616,7 +1653,7 @@ describe('fetch-spx-candles-1m handler', () => {
     });
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(qcErr, {
-      tags: { symbol: 'SPX', step: 'monitoring' },
+      tags: { cron: JOB, symbol: 'SPX', step: 'monitoring' },
     });
   });
 
@@ -1645,6 +1682,44 @@ describe('fetch-spx-candles-1m handler', () => {
       spx: { lagS: 3, uwFailed: false, schwabFailed: false, written: 15 },
       ndx: { lagS: 3 },
     });
+  });
+
+  // lagS says how late a bar was stored. A refresh of a minute that already
+  // has a row is not a late bar: reporting its close as the lag would read as
+  // a minutes-long delay on a healthy run.
+  it("reports lagS null when the run only refreshes an older minute's volume", async () => {
+    // Every closed minute is stored; 09:42's volume is stale (0), and UW now
+    // has the minute's real volume. The run rewrites 09:42 and stores no new
+    // minute.
+    const spx = storedRows('$SPX', 0, 14);
+    spx[12]!.volume = '0';
+    storedReturns([...spx, ...storedRows('$NDX', 0, 14)]);
+
+    const { body } = await run();
+
+    expect(rowsFor('SPX').map((r) => r.timestamp)).toEqual([iso(12)]);
+    expect(body).toMatchObject({
+      status: 'ok',
+      spx: { written: 1, revised: 0, stored: 1, lagS: null },
+      ndx: { written: 0, lagS: null },
+    });
+    expect(axiomEvent()).toMatchObject({ spx: { lagS: null } });
+  });
+
+  it('measures lagS from the newest minute that had no row before the run', async () => {
+    // 09:35 is missing (stored now, from a late Schwab bar) and 09:42's volume
+    // is stale (refreshed). Only 09:35 is a newly stored minute, so the lag is
+    // from its close (09:36:00) to the write (09:45:03): 543 s.
+    const spx = storedRows('$SPX', 0, 14).filter(
+      (r) => r.timestamp.getTime() !== at(5),
+    );
+    spx.find((r) => r.timestamp.getTime() === at(12))!.volume = '0';
+    storedReturns(spx);
+
+    const { body } = await run();
+
+    expect(rowsFor('SPX').map((r) => r.timestamp)).toEqual([iso(5), iso(12)]);
+    expect(body).toMatchObject({ spx: { written: 2, lagS: 543 } });
   });
 
   it('rounds waitMs to whole milliseconds', async () => {
@@ -1678,7 +1753,7 @@ describe('fetch-spx-candles-1m handler', () => {
     });
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(spxWriteErr, {
-      tags: { symbol: 'SPX' },
+      tags: { cron: JOB, symbol: 'SPX' },
     });
     expect(metrics.increment).toHaveBeenCalledWith(
       'fetch_spx_candles_1m.store_error',
@@ -1741,7 +1816,7 @@ describe('fetch-spx-candles-1m handler', () => {
     });
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(writeErr, {
-      tags: { symbol: 'SPX' },
+      tags: { cron: JOB, symbol: 'SPX' },
     });
   });
 
@@ -1767,10 +1842,10 @@ describe('fetch-spx-candles-1m handler', () => {
     expect(axiomEvent()).toMatchObject({ status: 'error', totalStored: 0 });
     expect(Sentry.captureException).toHaveBeenCalledTimes(2);
     expect(Sentry.captureException).toHaveBeenCalledWith(writeErr.SPX, {
-      tags: { symbol: 'SPX' },
+      tags: { cron: JOB, symbol: 'SPX' },
     });
     expect(Sentry.captureException).toHaveBeenCalledWith(writeErr.NDX, {
-      tags: { symbol: 'NDX' },
+      tags: { cron: JOB, symbol: 'NDX' },
     });
   });
 
@@ -1794,6 +1869,30 @@ describe('fetch-spx-candles-1m handler', () => {
     );
     expect(mockSchwabFetch).not.toHaveBeenCalled();
     expect(mockUwFetch).not.toHaveBeenCalled();
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  // The top-level catch reports `err.message` for an Error and `String(err)`
+  // for anything else a read may reject with.
+  it('stored-rows read rejects with a non-Error value: 500, the value reported as text', async () => {
+    mockSql.mockRejectedValueOnce('Neon: connection terminated');
+
+    const { res } = await run();
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal error' });
+    expect(axiomEvent()).toEqual({
+      status: 'error',
+      error: 'Neon: connection terminated',
+      durationMs: expect.any(Number),
+    });
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      'Neon: connection terminated',
+    );
+    expect(logger.error).toHaveBeenCalledWith(
+      { err: 'Neon: connection terminated' },
+      'fetch-spx-candles-1m error',
+    );
     expect(mockQuery).not.toHaveBeenCalled();
   });
 
@@ -1827,7 +1926,7 @@ describe('fetch-spx-candles-1m handler', () => {
     );
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(unexpected, {
-      tags: { symbol: 'SPX' },
+      tags: { cron: JOB, symbol: 'SPX' },
     });
     expect(logger.warn).toHaveBeenCalledWith(
       {
@@ -1861,10 +1960,10 @@ describe('fetch-spx-candles-1m handler', () => {
     expect(mockSchwabFetch).toHaveBeenCalledTimes(3);
     expect(Sentry.captureException).toHaveBeenCalledTimes(3);
     expect(Sentry.captureException).toHaveBeenCalledWith(unexpected, {
-      tags: { symbol: 'SPX' },
+      tags: { cron: JOB, symbol: 'SPX' },
     });
     expect(Sentry.captureException).toHaveBeenCalledWith(unexpected, {
-      tags: { symbol: 'NDX' },
+      tags: { cron: JOB, symbol: 'NDX' },
     });
     expect(mockQuery).not.toHaveBeenCalled();
   });

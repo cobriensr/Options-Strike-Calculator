@@ -26,13 +26,13 @@ import { INDEX_ROW_COLUMNS, type IndexBarRow } from './index-bar-rules.js';
 export const LIVE_WRITER = 'fetch-spx-candles-1m';
 
 /** The append-only log every index_candles_1m write goes through. */
-export const INDEX_REVISIONS_TABLE = 'index_candles_1m_revisions';
+const INDEX_REVISIONS_TABLE = 'index_candles_1m_revisions';
 
 /** The table's unique key: one bar per symbol, ET trading day and minute. */
-export const INDEX_CONFLICT_TARGET = '(symbol, date, timestamp)';
+const INDEX_CONFLICT_TARGET = '(symbol, date, timestamp)';
 
 /** Columns a conflicting row takes from the write. */
-export const INDEX_UPDATE_COLUMNS = [
+const INDEX_UPDATE_COLUMNS = [
   'open',
   'high',
   'low',
@@ -41,6 +41,19 @@ export const INDEX_UPDATE_COLUMNS = [
   'market_time',
   'source',
 ] as const satisfies readonly (keyof IndexBarRow)[];
+
+/**
+ * The fences the two crons pass to `writeIndexRows`: which stored rows a
+ * write may overwrite. Each is a constant SQL boolean over `index_candles_1m`.
+ *   - SCHWAB_FENCE: any row with a source. A NULL-source row (written before
+ *     migration #216) is never overwritten; the history runbooks change those.
+ *   - FALLBACK_FENCE: only a live fallback bar, so a fallback never replaces
+ *     a Schwab row.
+ *   - DEMOTE_FENCE: only a Schwab row, the one a demotion replaces.
+ */
+export const SCHWAB_FENCE = 'index_candles_1m.source IS NOT NULL';
+export const FALLBACK_FENCE = "index_candles_1m.source = 'etf_live'";
+export const DEMOTE_FENCE = "index_candles_1m.source = 'schwab'";
 
 /**
  * Per-attempt budget for each Neon call of the index-candle crons (their reads
@@ -53,8 +66,9 @@ export const INDEX_DB_ATTEMPT_TIMEOUT_MS = 10_000;
 /**
  * Upsert `rows` into index_candles_1m through the revision log as `writer`,
  * overwriting only the stored rows that meet `fence` (a constant SQL boolean
- * over `index_candles_1m`, written by the caller). Transient Neon errors are
- * retried (`withDbRetry`); any other rejection propagates. No rows: no query.
+ * over `index_candles_1m`: SCHWAB_FENCE, FALLBACK_FENCE or DEMOTE_FENCE).
+ * Transient Neon errors are retried (`withDbRetry`); any other rejection
+ * propagates. No rows: no query.
  */
 export function writeIndexRows(
   sql: NeonQueryFunction<false, false>,

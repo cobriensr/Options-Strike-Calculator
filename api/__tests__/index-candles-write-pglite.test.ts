@@ -28,8 +28,11 @@ vi.mock('../_lib/db.js', () => ({
 
 import { withDbRetry } from '../_lib/db.js';
 import {
+  DEMOTE_FENCE,
+  FALLBACK_FENCE,
   INDEX_DB_ATTEMPT_TIMEOUT_MS,
   LIVE_WRITER,
+  SCHWAB_FENCE,
   writeIndexRows,
 } from '../_lib/index-candles-write.js';
 import type { BarSource, IndexBarRow } from '../_lib/index-bar-rules.js';
@@ -117,13 +120,21 @@ async function revisions() {
   return rows.map((r) => ({ ...r, timestamp: r.timestamp.toISOString() }));
 }
 
-const SETTLE_FENCE = 'index_candles_1m.source IS NOT NULL';
-const FILL_FENCE = "index_candles_1m.source = 'etf_live'";
+describe('the fences the two crons share', () => {
+  // The crons pass these to the statement as SQL text, so a changed string
+  // is a changed write rule: they are pinned whole, and the tests below run
+  // each one over real rows.
+  it('are the three SQL booleans over index_candles_1m the crons write under', () => {
+    expect(SCHWAB_FENCE).toBe('index_candles_1m.source IS NOT NULL');
+    expect(FALLBACK_FENCE).toBe("index_candles_1m.source = 'etf_live'");
+    expect(DEMOTE_FENCE).toBe("index_candles_1m.source = 'schwab'");
+  });
+});
 
 describe('writeIndexRows over real SQL', () => {
   it('inserts new rows and logs each one as first, under the writer', async () => {
     const out = await writeIndexRows(sql, [row(0, 6001), row(1, 6002)], {
-      fence: SETTLE_FENCE,
+      fence: SCHWAB_FENCE,
       writer: 'settle-index-candles',
     });
 
@@ -152,7 +163,7 @@ describe('writeIndexRows over real SQL', () => {
     await seed(1, 6002, 'schwab');
 
     const out = await writeIndexRows(sql, [row(0, 6001), row(1, 6009)], {
-      fence: SETTLE_FENCE,
+      fence: SCHWAB_FENCE,
       writer: LIVE_WRITER,
     });
 
@@ -174,7 +185,7 @@ describe('writeIndexRows over real SQL', () => {
     await seed(1, 5000, 'etf_live');
 
     const out = await writeIndexRows(sql, [row(0, 6001), row(1, 6002)], {
-      fence: SETTLE_FENCE,
+      fence: SCHWAB_FENCE,
       writer: 'settle-index-candles',
     });
 
@@ -189,7 +200,7 @@ describe('writeIndexRows over real SQL', () => {
     await seed(1, 5000, 'etf_live');
 
     const out = await writeIndexRows(sql, [row(0, 6001), row(1, 6002)], {
-      fence: FILL_FENCE,
+      fence: FALLBACK_FENCE,
       writer: 'settle-index-candles',
     });
 
@@ -207,9 +218,49 @@ describe('writeIndexRows over real SQL', () => {
     ]);
   });
 
+  it("the = 'schwab' fence replaces a schwab row and leaves a fallback and a NULL-source row", async () => {
+    await seed(0, 5000, 'schwab');
+    await seed(1, 5000, 'etf_live');
+    await seed(2, 5000, null);
+    const demoted = (i: number, close: number): IndexBarRow => ({
+      ...row(i, close),
+      source: 'etf_live',
+    });
+
+    const out = await writeIndexRows(
+      sql,
+      [demoted(0, 6001), demoted(1, 6002), demoted(2, 6003)],
+      { fence: DEMOTE_FENCE, writer: LIVE_WRITER },
+    );
+
+    expect(out).toMatchObject({ inserted: 0, updated: 1, unchanged: 2 });
+    expect(await stored(0)).toEqual({ close: 6001, source: 'etf_live' });
+    expect(await stored(1)).toEqual({ close: 5000, source: 'etf_live' });
+    expect(await stored(2)).toEqual({ close: 5000, source: null });
+    expect((await revisions()).map((r) => r.timestamp)).toEqual([ts(0)]);
+  });
+
+  // R4: a rejection is the caller's to handle, so it must come out unchanged
+  // and leave nothing half written. A fence that names no column is a
+  // statement Postgres refuses.
+  it('rejects with the query error and writes and logs nothing when the statement fails', async () => {
+    await seed(0, 5000, 'schwab');
+
+    await expect(
+      writeIndexRows(sql, [row(0, 6001), row(1, 6002)], {
+        fence: 'index_candles_1m.no_such_column IS NOT NULL',
+        writer: LIVE_WRITER,
+      }),
+    ).rejects.toThrow(/no_such_column/);
+
+    expect(await stored(0)).toEqual({ close: 5000, source: 'schwab' });
+    expect(await stored(1)).toBeUndefined();
+    expect(await revisions()).toEqual([]);
+  });
+
   it('retries through withDbRetry with the index-candle attempt budget', async () => {
     await writeIndexRows(sql, [row(0, 6001)], {
-      fence: SETTLE_FENCE,
+      fence: SCHWAB_FENCE,
       writer: 'settle-index-candles',
     });
 
@@ -222,7 +273,7 @@ describe('writeIndexRows over real SQL', () => {
 
   it('makes no query for no rows', async () => {
     const out = await writeIndexRows(sql, [], {
-      fence: SETTLE_FENCE,
+      fence: SCHWAB_FENCE,
       writer: 'settle-index-candles',
     });
 

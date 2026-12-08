@@ -106,8 +106,10 @@ import {
 } from '../_lib/index-candles-settle.js';
 import { alertOncePerSession } from '../_lib/index-candle-alerts.js';
 import {
+  FALLBACK_FENCE,
   INDEX_DB_ATTEMPT_TIMEOUT_MS,
   LIVE_WRITER,
+  SCHWAB_FENCE,
   writeIndexRows,
 } from '../_lib/index-candles-write.js';
 import { isTradingDay } from '../../src/data/marketHours.js';
@@ -116,10 +118,6 @@ import { getETDateStr } from '../../src/utils/timezone.js';
 const JOB = 'settle-index-candles';
 
 const LOGGED_OUT = 'schwab_logged_out';
-
-/** Which stored rows each pass may overwrite (see the header). */
-const FILL_FENCE = "index_candles_1m.source = 'etf_live'";
-const SETTLE_FENCE = 'index_candles_1m.source IS NOT NULL';
 
 type SymbolConfig = (typeof INDEX_SYMBOLS)[number];
 type SymbolFailure = SettleFailureKind | 'db_write';
@@ -440,12 +438,12 @@ async function writePlans(
   written: SettlePlan[],
 ): Promise<void> {
   if (plans.fill !== null) {
-    report.stored += await writeRows(sql, plans.fill.rows, FILL_FENCE);
+    report.stored += await writeRows(sql, plans.fill.rows, FALLBACK_FENCE);
     report.filled = plans.fill.filled;
   }
   for (const settle of plans.settles) {
     if (settle.plan.status !== 'complete') continue;
-    report.stored += await writeRows(sql, settle.plan.rows, SETTLE_FENCE);
+    report.stored += await writeRows(sql, settle.plan.rows, SCHWAB_FENCE);
     written.push(settle);
     report.settled += 1;
     report.haltMinutes += settle.plan.haltMinutes.length;

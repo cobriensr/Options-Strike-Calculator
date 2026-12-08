@@ -68,23 +68,28 @@
  * minute that was missing at the start of the run is still missing (not
  * counting Schwab's held-back newest bar, or a minute whose ETF bar UW is
  * still forming: no run could store those yet), when a write rejects, or
- * when it throws. 'partial' (200) when one symbol failed, a
+ * when it throws. UW's newest bar counts as forming only when it starts
+ * within a minute of the run's minute: a staler answer, with Schwab down,
+ * excuses nothing. 'partial' (200) when one symbol failed, a
  * minute stayed empty, or a Schwab or UW call failed; 'ok' otherwise,
  * including the runs after the close that find every minute stored. The
  * check-in follows the HTTP status (withCronCheckin).
  *
  * A failed Schwab call is counted, logged and reported, not sent to Sentry:
  * the job runs every minute, and the fallback-streak alert and the monitor
- * catch a persistent failure. One kind is also captured: a Schwab call that
- * throws (a bug, since schwabFetch answers every expected failure with
- * ok:false) goes to Sentry, tagged with the symbol, and is then handled as a
- * failed call like the rest, so the fallback still runs. A failed UW call is
+ * catch a persistent failure. Two kinds are also captured, each a bug on our
+ * side rather than Schwab's answer: a Schwab call that throws (schwabFetch
+ * answers every expected failure with ok:false), and a parse of Schwab's
+ * body that throws anything but a SettleFailure (a SettleFailure is Schwab's
+ * bad answer, and counts like any failed call). Each goes to Sentry, tagged
+ * with the cron and the symbol, and is then handled as a failed call like the
+ * rest, so the fallback still runs. A failed UW call is
  * counted and logged, and raises one Sentry warning (the Schwab bars still
  * land, with volume 0). A rejected write or any other throw is captured once
- * per symbol, tagged with it, and fails the symbol. The exception is a throw
- * from the owner alerts or the volume check, which run after the writes:
- * it is captured with step 'monitoring' and does not fail the symbol, since
- * its rows already landed.
+ * per symbol, tagged with the cron and the symbol, and fails the symbol. The
+ * exception is a throw from the owner alerts or the volume check, which run
+ * after the writes: it is captured with step 'monitoring' and does not fail
+ * the symbol, since its rows already landed.
  *
  * Alerts reach the owner once per symbol, kind and session
  * (`alertOncePerSession`): a stored Schwab bar revised outside the 10-minute
@@ -114,11 +119,15 @@ import { reportCronRun } from '../_lib/axiom.js';
 import { sessionWindowIso } from '../_lib/closed-buckets.js';
 import { alertOncePerSession } from '../_lib/index-candle-alerts.js';
 import {
+  DEMOTE_FENCE,
+  FALLBACK_FENCE,
   INDEX_DB_ATTEMPT_TIMEOUT_MS,
+  SCHWAB_FENCE,
   writeIndexRows,
 } from '../_lib/index-candles-write.js';
 import {
   INDEX_SYMBOLS,
+  MINUTE_MS,
   closedSchwabBars,
   regularMinutes,
   untrustedMinutes,
@@ -159,8 +168,6 @@ import {
 // its floor in the revision log by that name.
 const JOB = 'fetch-spx-candles-1m';
 
-const MINUTE_MS = 60_000;
-
 /** Every Schwab and UW call of a run ends within this long after the wait. */
 const LIVE_UPSTREAM_BUDGET_MS = 30_000;
 
@@ -179,11 +186,6 @@ const BEFORE_OPEN = 'before_open';
 type SchwabFailure = typeof LOGGED_OUT | typeof SCHWAB_ERROR;
 
 type RunStatus = 'ok' | 'partial' | 'error';
-
-/** Which stored rows each write may overwrite (see the header). */
-const SCHWAB_FENCE = 'index_candles_1m.source IS NOT NULL';
-const FALLBACK_FENCE = "index_candles_1m.source = 'etf_live'";
-const DEMOTE_FENCE = "index_candles_1m.source = 'schwab'";
 
 const QUOTES_PATH = '/quotes?symbols=%24SPX%2CSPY%2C%24NDX%2CQQQ&fields=quote';
 
@@ -250,7 +252,11 @@ interface SymbolReport extends DecisionCounts {
   streakAllFallback: boolean;
   /** Rows the writes inserted or changed (from the revision log). */
   stored: number;
-  /** Seconds from the newest written Schwab bar's close to its write. */
+  /**
+   * Seconds from the close of the newest Schwab bar this run stored for a
+   * minute with no row before it, to its write. NULL when it stored none: a
+   * rewrite of an older minute's volume or price is not a late bar.
+   */
   lagS: number | null;
   failed: boolean;
   /** The rejection or throw that failed the symbol. */
@@ -370,7 +376,8 @@ async function loadStoredRows(
  * detail when the call was not made, missed its deadline or threw. A throw is
  * a failed call too, since the fallback is for a failed Schwab call (spec
  * 2.4), but it is also a bug (schwabFetch answers every expected failure
- * with `ok: false`), so it is logged and captured, tagged with `symbol`.
+ * with `ok: false`), so it is logged and captured, tagged with the cron and
+ * `symbol`.
  */
 async function schwabCall<T>(
   upstream: Upstream,
@@ -388,7 +395,7 @@ async function schwabCall<T>(
       { err, symbol, label },
       'fetch-spx-candles-1m: Schwab call threw',
     );
-    Sentry.captureException(err, { tags: { symbol } });
+    Sentry.captureException(err, { tags: { cron: JOB, symbol } });
     return { failed: String(err) };
   }
 }
@@ -431,7 +438,9 @@ async function fetchSchwabBars(
     // answer. Anything else is a bug in the parse: captured, and still a
     // failed call, so the fallback runs.
     if (!(err instanceof SettleFailure)) {
-      Sentry.captureException(err, { tags: { symbol: cfg.stored } });
+      Sentry.captureException(err, {
+        tags: { cron: JOB, symbol: cfg.stored },
+      });
     }
     return { ok: false, reason: SCHWAB_ERROR, detail: String(err) };
   }
@@ -475,8 +484,10 @@ interface ClosedEtfBars {
   malformed: number;
   /**
    * The start of the first minute whose ETF bar is not closed yet: the
-   * earlier of the run's minute and UW's newest candle. NULL when no candle
-   * has a parseable start, so there is no forming bucket to wait on.
+   * earlier of the run's minute and UW's newest candle. NULL when there is no
+   * forming bucket to wait on: no candle has a parseable start, or UW's
+   * newest candle starts more than a minute before the run's minute (a stale
+   * answer, not a forming bucket, so the minutes after it are not excused).
    */
   formingFromMs: number | null;
 }
@@ -487,6 +498,12 @@ interface ClosedEtfBars {
  * documents as still forming whatever our clock says. A repeated minute keeps
  * its first candle. A candle with no parseable start, or an unusable price or
  * volume, is dropped and counted.
+ *
+ * UW's newest candle is the forming bucket only while UW is current, that is
+ * when it starts within one minute of the run's minute (the run's own minute,
+ * or the one before when UW is a little behind). A newest candle further
+ * back, while Schwab is down, is a stale answer: the bars after it could have
+ * been stored, so `formingFromMs` is NULL and they count as missing.
  */
 function closedEtfBars(
   candles: readonly UWCandleRow[],
@@ -511,7 +528,9 @@ function closedEtfBars(
     if (bar === null) malformed++;
     else bars.set(ts, bar);
   }
-  const formingFromMs = Number.isFinite(boundMs) ? boundMs : null;
+  // -Infinity (no parseable start) is also more than a minute behind.
+  const uwIsCurrent = runMinuteMs - newestMs <= MINUTE_MS;
+  const formingFromMs = uwIsCurrent ? boundMs : null;
   return { bars, malformed, formingFromMs };
 }
 
@@ -547,8 +566,8 @@ async function fetchEtfBars(
 
 /**
  * One /quotes call for both symbols; null when the call failed (`schwabCall`,
- * which tags a throw with `symbol`, the symbol that asked first) or answered
- * `ok: false`.
+ * which tags a throw with the cron and `symbol`, the symbol that asked first)
+ * or answered `ok: false`.
  */
 async function fetchQuotes(
   upstream: Upstream,
@@ -659,18 +678,24 @@ function lagSeconds(
  * already holds the values, so a retried statement neither rewrites nor logs
  * twice. The first rejection stops the symbol's writes. Each write's rows are
  * counted as soon as it lands, and `lagS` right after the Schwab write, so a
- * later rejection leaves the report true to what was stored.
+ * later rejection leaves the report true to what was stored. `lagS` reads only
+ * the Schwab rows whose minute had no stored row before this run: a rewrite of
+ * a stored minute (a fresher volume, a revised price) is not a late bar.
  */
 async function writeDecision(
   sql: ReturnType<typeof getDb>,
   decision: LiveDecision,
+  stored: ReadonlyMap<number, StoredBar>,
   report: SymbolReport,
 ): Promise<void> {
   const count = (r: { inserted: number; updated: number }): void => {
     report.stored += r.inserted + r.updated;
   };
   count(await writeRows(sql, decision.schwabRows, SCHWAB_FENCE));
-  report.lagS = lagSeconds(decision.schwabRows, Date.now());
+  const newMinutes = decision.schwabRows.filter(
+    (r) => !stored.has(Date.parse(r.timestamp)),
+  );
+  report.lagS = lagSeconds(newMinutes, Date.now());
   count(await writeRows(sql, decision.fallbackRows, FALLBACK_FENCE));
   count(await writeRows(sql, decision.demoteRows, DEMOTE_FENCE));
 }
@@ -682,8 +707,10 @@ async function writeDecision(
  *   - the held-back minute: Schwab has its bar, and the next run stores it;
  *   - a minute at or after `etfFormingFromMs`, whose ETF bar is still UW's
  *     forming bucket, so it can get no fallback bar this run.
- * With no forming bound (the UW call failed, or no UW candle had a usable
- * start) every missing minute counts, so a total outage still fails.
+ * With no forming bound (the UW call failed, no UW candle had a usable start,
+ * or UW's newest candle is more than a minute behind the run's minute) every
+ * missing minute counts, so a total outage, or a stale UW answer while Schwab
+ * is down, still fails.
  */
 function storedNothing(
   input: Omit<LiveSymbolInput, 'ratio'>,
@@ -850,7 +877,7 @@ async function ingestSymbol(
     streakAllFallback: decision.streakAllFallback,
   });
 
-  await writeDecision(ctx.sql, decision, report);
+  await writeDecision(ctx.sql, decision, stored, report);
   report.failed = storedNothing(input, decision, etfFormingFromMs);
 
   // Monitoring only: the rows already landed, so a failure here is reported
@@ -860,7 +887,9 @@ async function ingestSymbol(
     await checkStoredQuality(cfg, today, stored, decision);
   } catch (err) {
     logger.warn({ err, symbol }, 'fetch-spx-candles-1m: monitoring failed');
-    Sentry.captureException(err, { tags: { symbol, step: 'monitoring' } });
+    Sentry.captureException(err, {
+      tags: { cron: JOB, symbol, step: 'monitoring' },
+    });
   }
 }
 
@@ -943,7 +972,7 @@ export default withCronCheckin(JOB, async (req, res) => {
         report.failed = true;
         report.error = String(err);
         logger.warn({ err, symbol }, 'fetch-spx-candles-1m: symbol failed');
-        Sentry.captureException(err, { tags: { symbol } });
+        Sentry.captureException(err, { tags: { cron: JOB, symbol } });
       }
       if (report.malformed > 0) {
         logger.warn(
