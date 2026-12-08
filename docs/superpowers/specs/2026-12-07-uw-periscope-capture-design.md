@@ -408,8 +408,12 @@ three, because only `_flush`'s writes pass through the base class's `_safe_flush
   shard to reconnect, at most once per `RECONNECT_COOLDOWN_S`. A rejoin makes UW restart
   the current snapshot, so a socket that is connected but silent costs a few minutes,
   not the session. `main.py` binds each Periscope handler to its shard's
-  `Connector.force_reconnect` after building the connectors (Periscope is alone on its
-  shard, so nothing else reconnects). The `stuck_sockets` watchdog can't do this: it
+  `Connector.force_reconnect` after building the connectors, but only when every
+  channel on that shard starts with `periscope:`, so nothing else reconnects. A shard
+  that also holds another channel (one more Lottery ticker or global would fold the
+  four globals onto Periscope's shard) is left unbound and sends one Sentry event at
+  level `error` at boot, tagged `alert=periscope_shared_shard`, with the shard index and
+  the other channels (open question 9). The `stuck_sockets` watchdog can't do this: it
   only acts on trade shards with a twin. A reconnect logs one line with the reason
   `periscope_silent`; a `False` return (no live socket) is logged too.
 - **Stale feed** (in `_on_tick`): on trading days (the gate's calendar) from 07:00 CT
@@ -429,9 +433,11 @@ three, because only `_flush`'s writes pass through the base class's `_safe_flush
   `every_event` issue-alert rule on those tags, like rule 6345239 ("uw-stream:
   reconnect storm"). Creating the rule needs the owner's OK (open question 7).
 - **Incomplete snapshot:** a gated SPX snapshot that finalizes incomplete for any reason
-  but `drain` gets a Sentry event at level `error` with the reason and counts, at most
-  once per `INCOMPLETE_ALERT_WINDOW_S`. (`drain` is excluded: every after-hours deploy before
-  15:16 CT would otherwise fire it.)
+  but `drain`, or that stores no rows (`stored_rows` 0, complete or not), gets a Sentry
+  event at level `error` with the reason and counts (`stored_rows` and `nonzero_rows`
+  among them), at most once per `INCOMPLETE_ALERT_WINDOW_S` for both causes together.
+  `complete` keeps its meaning (open question 8). (`drain` is excluded: every
+  after-hours deploy before 15:16 CT would otherwise fire it.)
 - `/metrics`: no new fields. The existing `HandlerMetrics` carry it: `queue_depth`,
   `drop_count`, `filtered` (non-SPX payloads), `dupes_dropped` (frames dropped by rule 4),
   `write_count` (snapshots written to Neon), `lost_rows` (gated snapshots whose write
@@ -609,7 +615,7 @@ Stands as designed in the 10-29 spec, with these adjustments:
 | `RECENT_FINALIZED_PER_TICKER` | 4 | Remembers recent keys for the replay rules |
 | `STALE_ALERT_MIN` | 5 | Five missed publishes (no snapshot closed); triggers the self-heal around the clock and the alert in its hours |
 | Stale-alert hours | 07:00 CT to the Neon window's end + 5 min, trading days | An hour's warning before 08:00; covers the window plus delivery lag |
-| Alert level and tags | `error`; `alert=periscope_stale` / `alert=periscope_incomplete` | Routed by an `every_event` rule (open question 7) |
+| Alert level and tags | `error`; `alert=periscope_stale` / `alert=periscope_incomplete` / `alert=periscope_shared_shard` | The first two routed by an `every_event` rule (open question 7); the shared-shard event fires once per boot |
 | Error-frame Sentry cap (router) | 1 per text per hour, 5 per hour in all | A text with a per-frame id can't flood Sentry |
 | `STALE_ALERT_REPEAT_S` | 1,800 | One alert per 30 minutes at most |
 | `INCOMPLETE_ALERT_WINDOW_S` | 900 | One alert per 15 minutes at most |
@@ -709,6 +715,9 @@ before `WS_CHANNELS` (or uw-stream crash-loops).
 7. **Owner:** may Claude create the `every_event` Sentry rule for the two Periscope
    alerts (tags `alert=periscope_stale`, `alert=periscope_incomplete`, email to the
    owner, throttled to once per 30 minutes)? Without it a repeat alert reaches no one.
+   The boot-time `alert=periscope_shared_shard` event could join the same rule; left
+   out, only its first boot emails, which is enough for a layout that lasts until a
+   deploy changes it.
    Default until answered: the alerts fire at level `error` and only the first one of
    each issue emails.
 8. **Owner:** should `complete` also require `total_rows > 0`? Default: no. A snapshot

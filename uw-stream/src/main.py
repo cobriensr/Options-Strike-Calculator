@@ -172,9 +172,9 @@ def _bind_periscope_reconnect(
     more Lottery ticker or global would put them on Periscope's. Such a shard sends
     one ``periscope_shared_shard`` event at boot (``capture_message`` also logs it),
     and the handler's own "no reconnect bound" line then shows when it goes silent.
-    ``shards`` and ``connectors`` are parallel, as ``_run`` builds them, and a
-    channel on more than one shard binds to the first. No other handler gains a
-    ``reconnect``.
+    ``shards`` and ``connectors`` are parallel, as ``_run`` builds them. Only the
+    first shard holding a channel is considered: it is bound there or reported.
+    No other handler gains a ``reconnect``.
     """
     reported: set[int] = set()
     for channel, handler in handlers.items():
