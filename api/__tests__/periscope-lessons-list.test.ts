@@ -61,6 +61,8 @@ vi.mock('../_lib/logger.js', () => ({
 
 import listHandler from '../periscope-lessons-list.js';
 import { guardOwnerOrGuestEndpoint } from '../_lib/guest-auth.js';
+import { rejectIfRateLimited } from '../_lib/api-helpers.js';
+import { metrics } from '../_lib/sentry.js';
 
 beforeEach(() => {
   mockSql.mockReset();
@@ -230,5 +232,44 @@ describe('GET /api/periscope-lessons-list', () => {
       lessons: Array<{ source_ids: number[] }>;
     };
     expect(body.lessons[0]!.source_ids).toEqual([]);
+  });
+
+  it('answers an empty lesson_text for a null column', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        id: '9',
+        lesson_text: null,
+        source_ids: [1],
+        status: 'proposed',
+        citation_count: '0',
+        created_at: '2026-05-01T00:00:00Z',
+        promoted_at: null,
+        archived_at: null,
+      },
+    ]);
+    const res = mockResponse();
+    await listHandler(mockRequest({ method: 'GET', query: {} }), res);
+    expect(res._status).toBe(200);
+    const body = res._json as { lessons: Array<{ lesson_text: string }> };
+    expect(body.lessons[0]!.lesson_text).toBe('');
+  });
+
+  it('answers the limiter 429, records it and never reads the DB', async () => {
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    vi.mocked(rejectIfRateLimited).mockResolvedValueOnce(true);
+    const req = mockRequest({ method: 'GET', query: {} });
+    const res = mockResponse();
+    await listHandler(req, res);
+    expect(rejectIfRateLimited).toHaveBeenLastCalledWith(
+      req,
+      res,
+      'periscope-lessons-list',
+      60,
+    );
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(done).toHaveBeenCalledWith({ status: 429 });
+    // The real limiter writes the 429 body; the mocked one writes nothing.
+    expect(res._json).toBeNull();
   });
 });

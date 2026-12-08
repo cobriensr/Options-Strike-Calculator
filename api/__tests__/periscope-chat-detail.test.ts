@@ -77,6 +77,8 @@ vi.mock('../_lib/logger.js', () => ({
 }));
 
 import detailHandler from '../periscope-chat-detail.js';
+import { rejectIfRateLimited } from '../_lib/api-helpers.js';
+import { metrics } from '../_lib/sentry.js';
 
 beforeEach(() => {
   mockSql.mockReset();
@@ -233,5 +235,119 @@ describe('GET /api/periscope-chat-detail — playbook fields', () => {
     expect(body.trade_types_avoided).toEqual([]);
     expect(body.key_levels).toBeNull();
     expect(body.futures_plan).toBeNull();
+  });
+
+  describe('JSONB and nullable columns', () => {
+    async function readRow(overrides: Record<string, unknown>) {
+      mockSql.mockResolvedValueOnce([{ ...playbookRow, ...overrides }]);
+      const res = mockResponse();
+      await detailHandler(
+        mockRequest({ method: 'GET', query: { id: '42' } }),
+        res,
+      );
+      expect(res._status).toBe(200);
+      return res._json as Record<string, unknown>;
+    }
+
+    it.each([
+      ['an unparsable JSON string', '{not json'],
+      ['a null column', null],
+    ])('answers an empty image list for %s', async (_label, imageUrls) => {
+      const body = await readRow({ image_urls: imageUrls });
+      expect(body.image_urls).toEqual([]);
+    });
+
+    it('rewrites a JSON-string image_urls column to proxy URLs', async () => {
+      const body = await readRow({
+        image_urls: JSON.stringify([
+          { kind: 'chart', url: 'https://blob.example/c.png' },
+        ]),
+      });
+      expect(body.image_urls).toEqual([
+        { kind: 'chart', url: '/api/periscope-chat-image?id=42&kind=chart' },
+      ]);
+    });
+
+    it('nulls every key level that is not a finite number', async () => {
+      const body = await readRow({
+        key_levels: {
+          gamma_floor: '7100',
+          gamma_ceiling: null,
+          magnet: 7120,
+          charm_zero: 'x',
+        },
+      });
+      expect(body.key_levels).toEqual({
+        gamma_floor: null,
+        gamma_ceiling: null,
+        magnet: 7120,
+        charm_zero: null,
+      });
+    });
+
+    it('coerces a present parent_id and calibration_quality to numbers', async () => {
+      const body = await readRow({
+        parent_id: '41',
+        calibration_quality: '4',
+      });
+      expect(body.parent_id).toBe(41);
+      expect(body.calibration_quality).toBe(4);
+    });
+
+    it('answers null for every nullable numeric and tag column that is null', async () => {
+      const body = await readRow({
+        spot: null,
+        cone_lower: null,
+        cone_upper: null,
+        long_trigger: null,
+        short_trigger: null,
+        regime_tag: null,
+        input_tokens: null,
+        output_tokens: null,
+        cache_read_tokens: null,
+        cache_write_tokens: null,
+        duration_ms: null,
+      });
+      for (const key of [
+        'spot',
+        'cone_lower',
+        'cone_upper',
+        'long_trigger',
+        'short_trigger',
+        'regime_tag',
+        'input_tokens',
+        'output_tokens',
+        'cache_read_tokens',
+        'cache_write_tokens',
+        'duration_ms',
+      ]) {
+        expect(body[key], key).toBeNull();
+      }
+    });
+
+    it('falls back to an empty prose_text and model "unknown" on a null text column', async () => {
+      const body = await readRow({ prose_text: null, model: null });
+      expect(body.prose_text).toBe('');
+      expect(body.model).toBe('unknown');
+    });
+  });
+
+  it('answers the 429 the limiter wrote, records it and never reads the DB', async () => {
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    vi.mocked(rejectIfRateLimited).mockResolvedValueOnce(true);
+    const req = mockRequest({ method: 'GET', query: { id: '42' } });
+    const res = mockResponse();
+    await detailHandler(req, res);
+    expect(rejectIfRateLimited).toHaveBeenLastCalledWith(
+      req,
+      res,
+      'periscope-chat-detail',
+      120,
+    );
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(done).toHaveBeenCalledWith({ status: 429 });
+    // The real limiter writes the 429 body; the mocked one writes nothing.
+    expect(res._json).toBeNull();
   });
 });

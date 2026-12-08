@@ -72,6 +72,7 @@ import {
   guardOwnerOrGuestEndpoint,
   rejectIfRateLimited,
 } from '../_lib/api-helpers.js';
+import { periscopeChatListQuerySchema } from '../_lib/validation.js';
 
 const mockGuard = vi.mocked(guardOwnerOrGuestEndpoint);
 const mockRateLimit = vi.mocked(rejectIfRateLimited);
@@ -285,6 +286,52 @@ describe('GET /api/periscope-chat-list', () => {
     await handler(req, res);
     const body = res._json as { items: Array<{ prose_excerpt: string }> };
     expect(body.items[0]!.prose_excerpt.length).toBeLessThanOrEqual(240);
+  });
+
+  it('coerces a present parent_id and calibration_quality, keeps null spot and duration_ms null', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        ...baseRow,
+        parent_id: '41',
+        spot: null,
+        calibration_quality: '4',
+        duration_ms: null,
+      },
+    ]);
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+    const body = res._json as { items: Array<Record<string, unknown>> };
+    const item = body.items[0]!;
+    expect(item.parent_id).toBe(41);
+    expect(item.spot).toBeNull();
+    expect(item.calibration_quality).toBe(4);
+    expect(item.duration_ms).toBeNull();
+  });
+
+  it('answers an empty excerpt for a null prose_text', async () => {
+    mockSql.mockResolvedValueOnce([{ ...baseRow, prose_text: null }]);
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET', query: {} }), res);
+    const body = res._json as { items: Array<{ prose_excerpt: string }> };
+    expect(body.items[0]!.prose_excerpt).toBe('');
+  });
+
+  it('answers nextBefore null when the page is empty and the parsed limit is 0', async () => {
+    // The real schema never yields limit 0 (min 1). This pins the defensive
+    // `?? null` on the last item: an empty page that "fills" a zero limit
+    // must not read an id off a missing item.
+    const parseSpy = vi
+      .spyOn(periscopeChatListQuerySchema, 'safeParse')
+      .mockReturnValueOnce({ success: true, data: { limit: 0 } } as never);
+    try {
+      mockSql.mockResolvedValueOnce([]);
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET', query: {} }), res);
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({ items: [], nextBefore: null });
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });
 

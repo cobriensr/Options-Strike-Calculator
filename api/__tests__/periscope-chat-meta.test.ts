@@ -502,6 +502,7 @@ describe('GET /api/periscope-chat-image', () => {
     expect(res._headers['Cache-Control']).toBe(
       'private, max-age=86400, immutable',
     );
+    expect(res._headers['Content-Length']).toBe('4');
     // Verify the blob fetch carried the auth header
     const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
     const [url, init] = fetchMock.mock.calls[0]!;
@@ -527,6 +528,101 @@ describe('GET /api/periscope-chat-image', () => {
     const res = mockResponse();
     await imageHandler(req, res);
     expect(res._status).toBe(502);
+  });
+
+  it('sends no Content-Length when the blob response has none', async () => {
+    mockSql.mockResolvedValueOnce([
+      { image_urls: [{ kind: 'chart', url: 'https://blob.example/c.png' }] },
+    ]);
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      body: {} as ReadableStream<Uint8Array>,
+      headers: new Headers(),
+      arrayBuffer: () => Promise.resolve(new Uint8Array(4).buffer),
+    } as unknown as Response);
+    const res = mockResponse();
+    await imageHandler(
+      mockRequest({ method: 'GET', query: { id: '1', kind: 'chart' } }),
+      res,
+    );
+    expect(res._status).toBe(200);
+    expect(res._headers['Content-Length']).toBeUndefined();
+  });
+
+  it('answers 404 without a blob fetch when image_urls is null', async () => {
+    mockSql.mockResolvedValueOnce([{ image_urls: null }]);
+    globalThis.fetch = vi.fn();
+    const res = mockResponse();
+    await imageHandler(
+      mockRequest({ method: 'GET', query: { id: '1', kind: 'chart' } }),
+      res,
+    );
+    expect(res._status).toBe(404);
+    expect(res._json).toEqual({ error: 'No chart image stored for this row' });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it('parses image_urls delivered as a JSON string and fetches the parsed entry', async () => {
+    mockSql.mockResolvedValueOnce([
+      {
+        image_urls: JSON.stringify([
+          { kind: 'chart', url: 'https://blob.example/c.png' },
+        ]),
+      },
+    ]);
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      body: {} as ReadableStream<Uint8Array>,
+      headers: new Headers(),
+      arrayBuffer: () => Promise.resolve(new Uint8Array(4).buffer),
+    } as unknown as Response);
+    const res = mockResponse();
+    await imageHandler(
+      mockRequest({ method: 'GET', query: { id: '1', kind: 'chart' } }),
+      res,
+    );
+    expect(res._status).toBe(200);
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      'https://blob.example/c.png',
+      expect.anything(),
+    );
+  });
+
+  it('answers 404 without a blob fetch when image_urls is an unparsable string', async () => {
+    mockSql.mockResolvedValueOnce([{ image_urls: '{not json' }]);
+    globalThis.fetch = vi.fn();
+    const res = mockResponse();
+    await imageHandler(
+      mockRequest({ method: 'GET', query: { id: '1', kind: 'chart' } }),
+      res,
+    );
+    expect(res._status).toBe(404);
+    expect(res._json).toEqual({ error: 'No chart image stored for this row' });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it('answers the limiter 429, records it and never reads the DB', async () => {
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    vi.mocked(rejectIfRateLimited).mockResolvedValueOnce(true);
+    const req = mockRequest({
+      method: 'GET',
+      query: { id: '1', kind: 'chart' },
+    });
+    const res = mockResponse();
+    await imageHandler(req, res);
+    expect(rejectIfRateLimited).toHaveBeenLastCalledWith(
+      req,
+      res,
+      'periscope-chat-image',
+      240,
+    );
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(done).toHaveBeenCalledWith({ status: 429 });
+    // The real limiter writes the 429 body; the mocked one writes nothing.
+    expect(res._json).toBeNull();
   });
 });
 
