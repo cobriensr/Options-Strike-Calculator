@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mockRequest, mockResponse } from './helpers';
 import { expectedQasSql, squashSql } from './lottery-qas-sql';
 
@@ -144,6 +144,7 @@ vi.mock('../_lib/lottery-weights-loader.js', () => ({
 }));
 
 import { TransientDbError } from '../_lib/db.js';
+import { guardOwnerOrGuestEndpoint } from '../_lib/api-helpers.js';
 import handler from '../lottery-finder-ticker-counts.js';
 import {
   loadedWeights,
@@ -789,6 +790,117 @@ describe('lottery-finder-ticker-counts handler', () => {
     expect(res._status).toBe(200);
     const params = (mockSql.mock.calls[0] as unknown[]).slice(1);
     expect(params.some((p) => Array.isArray(p) && p.length === 0)).toBe(true);
+  });
+
+  it('does nothing past the guard when it has already answered', async () => {
+    vi.mocked(guardOwnerOrGuestEndpoint).mockResolvedValueOnce(true);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-14' } }),
+      res,
+    );
+
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(mockReadKeptTickers).not.toHaveBeenCalled();
+    expect(mockLoadLotteryWeights).not.toHaveBeenCalled();
+    // The handler wrote nothing of its own: the mock response is untouched.
+    expect(res._json).toBeNull();
+  });
+
+  it('reads a Date timestamp and a numeric peak the way the driver may return them', async () => {
+    // Every other row uses strings; a Date timestamp and a number peak take
+    // the other arm of each coercion.
+    mockSql.mockResolvedValueOnce([
+      {
+        ticker: 'TSLA',
+        count: 3,
+        peak_best_pct: 45,
+        latest_trigger_time_ct: new Date('2026-05-14T15:00:00Z'),
+      },
+    ]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-14' } }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    const body = res._json as {
+      tickers: { peakBestPct: number | null; latestTriggerTimeCt: string }[];
+    };
+    expect(body.tickers[0]?.peakBestPct).toBe(45);
+    expect(body.tickers[0]?.latestTriggerTimeCt).toBe(
+      '2026-05-14T15:00:00.000Z',
+    );
+  });
+
+  describe('with no date param', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("counts today's ET session", async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-05-14T15:00:00Z'));
+      mockSql.mockResolvedValueOnce([]);
+
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET', query: {} }), res);
+
+      expect(res._status).toBe(200);
+      expect((res._json as { date: string }).date).toBe('2026-05-14');
+      expect(mockReadKeptTickers).toHaveBeenCalledWith('2026-05-14');
+      expect((mockSql.mock.calls[0] as unknown[]).slice(1)).toContain(
+        '2026-05-14',
+      );
+    });
+  });
+
+  it('?minPremium=250000 echoes the floor and binds it to both predicate sites', async () => {
+    mockSql.mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { date: '2026-05-14', minPremium: '250000' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    const body = res._json as { filters: { minPremium: number | null } };
+    expect(body.filters.minPremium).toBe(250000);
+    const params = (mockSql.mock.calls[0] as unknown[]).slice(1);
+    // The IS NULL short-circuit and the comparison each bind it.
+    expect(params.filter((p) => p === 250000)).toHaveLength(2);
+  });
+
+  it('?minPremium=0 is no floor: echoed as null and bound the same as an absent one', async () => {
+    mockSql.mockResolvedValue([]);
+
+    const withZero = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { date: '2026-05-14', minPremium: '0' },
+      }),
+      withZero,
+    );
+    const absent = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { date: '2026-05-14' } }),
+      absent,
+    );
+
+    expect(withZero._status).toBe(200);
+    const body = withZero._json as { filters: { minPremium: number | null } };
+    expect(body.filters.minPremium).toBeNull();
+    expect((mockSql.mock.calls[0] as unknown[]).slice(1)).toEqual(
+      (mockSql.mock.calls[1] as unknown[]).slice(1),
+    );
   });
 
   it('soft-degrades to 503 + Retry-After on a transient DB blip', async () => {

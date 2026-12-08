@@ -80,7 +80,7 @@ export default async function handler(
   req: VercelRequest,
   res: VercelResponse,
 ): Promise<void> {
-  const guarded = await guardOwnerOrGuestEndpoint(req, res, () => undefined);
+  const guarded = await guardOwnerOrGuestEndpoint(req, res);
   if (guarded) return;
 
   const parsed = lotteryFinderTickerCountsQuerySchema.safeParse(req.query);
@@ -103,7 +103,9 @@ export default async function handler(
     q.maxFireCount != null && q.maxFireCount >= 1 ? q.maxFireCount : null;
   const minTakeitProb =
     q.minTakeitProb != null && q.minTakeitProb > 0 ? q.minTakeitProb : null;
-  const showAll = q.showAll ?? false;
+  // The schema's transform makes this a boolean for every input; the
+  // annotation fails type-check if that ever stops being so.
+  const showAll: boolean = q.showAll;
 
   try {
     const db = getDb();
