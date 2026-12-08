@@ -64,8 +64,29 @@ vi.mock('../_lib/api-helpers.js', () => ({
   },
 }));
 
+// The real store, behind a spy: it never rejects for an empty tick list (it
+// returns zeroes before touching the DB), so one test overrides it to prove
+// the cron's no-work scope stays a no-op even then.
+vi.mock('../_lib/greek-flow-etf-store.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../_lib/greek-flow-etf-store.js')>();
+  return {
+    ...actual,
+    upsertGreekFlowTicks: vi.fn(actual.upsertGreekFlowTicks),
+  };
+});
+
 import handler from '../cron/fetch-greek-flow-etf.js';
+import { getDb } from '../_lib/db.js';
+import logger from '../_lib/logger.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
+import { upsertGreekFlowTicks } from '../_lib/greek-flow-etf-store.js';
+
+// The real store function, for the scopes a test leaves alone.
+const { upsertGreekFlowTicks: realUpsertGreekFlowTicks } =
+  await vi.importActual<typeof import('../_lib/greek-flow-etf-store.js')>(
+    '../_lib/greek-flow-etf-store.js',
+  );
 
 // ── Fixtures ──────────────────────────────────────────────────
 
@@ -531,6 +552,110 @@ describe('fetch-greek-flow-etf handler', () => {
         QQQ: { all: { ticks: 1, inserted: 1 } },
       },
     });
+  });
+
+  it('partial: QQQ per-expiry leg failure on a QQQ expiry day → status partial, warned and captured, no per-expiry write', async () => {
+    // Mirror of the SPY case: SPY is not an expiry day, QQQ is, so the only
+    // per-expiry call is QQQ's, the fifth withRetry.
+    const perExpiryError = new Error('UW per-expiry 503');
+    mockWithRetry
+      .mockImplementationOnce((fn: () => unknown) => fn()) // SPY all-DTE
+      .mockImplementationOnce((fn: () => unknown) => fn()) // QQQ all-DTE
+      .mockImplementationOnce((fn: () => unknown) => fn()) // SPY breakdown
+      .mockImplementationOnce((fn: () => unknown) => fn()) // QQQ breakdown
+      .mockRejectedValueOnce(perExpiryError); // QQQ per-expiry
+    setupMocks({
+      spyAll: [makeGreekFlowTick({ ticker: 'SPY' })],
+      qqqAll: [makeGreekFlowTick({ ticker: 'QQQ' })],
+      spyBreakdown: NON_EXPIRY_BREAKDOWN,
+      qqqBreakdown: EXPIRY_TODAY_BREAKDOWN,
+    });
+
+    const res = mockResponse();
+    await handler(AUTHORIZED_REQ(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      failureCount: 1,
+      legCount: 3,
+      tickers: {
+        SPY: { all: { ticks: 1, inserted: 1 }, expiry: null },
+        QQQ: { all: { ticks: 1, inserted: 1 }, expiry: { ticks: 0 } },
+      },
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        err: expect.objectContaining({ message: 'UW per-expiry 503' }),
+      }),
+      'fetch-greek-flow-etf: QQQ per-expiry fetch failed',
+    );
+    expect(Sentry.captureException).toHaveBeenCalledWith(perExpiryError);
+    // The two all-DTE upserts only: no QQQ per-expiry write.
+    expect(mockSql).toHaveBeenCalledTimes(2);
+  });
+
+  it('partial: a Phase C upsert that rejects past the store is warned, captured and counted as a failed leg', async () => {
+    // getDb runs before the store's own try/catch, so a throw there escapes
+    // it. SPY/all is the first scope written, so it takes the throw.
+    const dbError = new Error('DATABASE_URL is not set');
+    vi.mocked(getDb).mockImplementationOnce(() => {
+      throw dbError;
+    });
+    setupMocks({});
+
+    const res = mockResponse();
+    await handler(AUTHORIZED_REQ(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      failureCount: 1,
+      legCount: 2,
+      tickers: {
+        SPY: { all: { ticks: 1, inserted: 0, updated: 0, failed: 0 } },
+        QQQ: { all: { ticks: 1, inserted: 1 } },
+      },
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ scope: 'SPY/all', err: dbError }),
+      'fetch-greek-flow-etf: Phase C upsert rejected',
+    );
+    expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+  });
+
+  it('success: a store that rejects for a scope with no ticks leaves that scope a no-op, not a failed leg', async () => {
+    // Expiry day for both, with an empty per-expiry fetch: both per-expiry
+    // scopes have zero ticks. The real store returns zeroes for them; here it
+    // rejects, as a connection-level fault before the empty check would.
+    vi.mocked(upsertGreekFlowTicks).mockImplementation(
+      (ticker, ticks, date, expiry, writer) =>
+        ticks.length === 0
+          ? Promise.reject(new Error('store rejected an empty scope'))
+          : realUpsertGreekFlowTicks(ticker, ticks, date, expiry, writer),
+    );
+    setupMocks({
+      spyBreakdown: EXPIRY_TODAY_BREAKDOWN,
+      qqqBreakdown: EXPIRY_TODAY_BREAKDOWN,
+      spyExpiry: [],
+      qqqExpiry: [],
+    });
+
+    const res = mockResponse();
+    await handler(AUTHORIZED_REQ(), res);
+
+    const zeroes = { ticks: 0, inserted: 0, updated: 0, failed: 0 };
+    expect(res._json).toMatchObject({
+      status: 'success',
+      failureCount: 0,
+      legCount: 2,
+      tickers: {
+        SPY: { all: { ticks: 1, inserted: 1 }, expiry: zeroes },
+        QQQ: { all: { ticks: 1, inserted: 1 }, expiry: zeroes },
+      },
+    });
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
   });
 
   it('error: every issued Phase A leg fails → status error', async () => {

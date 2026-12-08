@@ -425,6 +425,8 @@ describe('fetch-futures-session-stats handler', () => {
     expect(
       (res._json as { skippedNoSettlement: string[] }).skippedNoSettlement,
     ).toHaveLength(12);
+    // No other failure leg: the response carries no `failures` key at all.
+    expect(res._json).not.toHaveProperty('failures');
     expect(metrics.increment).toHaveBeenCalledWith(
       'fetch_futures_session_stats.no_settlement',
     );
@@ -435,7 +437,79 @@ describe('fetch-futures-session-stats handler', () => {
     );
   });
 
+  it('no settlement date anywhere while a root has no contract still lists that root as a failure', async () => {
+    // ZN is absent from the contract list (a failure leg of its own) and the
+    // ten remaining contracts all lack a settlement date: the run errors and
+    // the response carries both facts.
+    const routes = allRoutes({
+      [CONTRACTS_PATH]: {
+        data: CONTRACTS.filter((c) => c.product !== 'ZN'),
+      },
+    });
+    for (const [contract, product] of TARGETS) {
+      if (product === 'ZN') continue;
+      routes[statsPath(contract)] = statsBody({ settlement_date: null });
+    }
+    routeUw(routes);
+
+    const res = await run();
+
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(res._json).toMatchObject({
+      status: 'error',
+      rows: 0,
+      message: 'no settlement date for any of 10 contracts',
+      failures: [expect.stringContaining('ZN')],
+    });
+    expect(
+      (res._json as { skippedNoSettlement: string[] }).skippedNoSettlement,
+    ).toHaveLength(10);
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringMatching(/ZN/) }),
+      expect.objectContaining({
+        tags: expect.objectContaining({ symbol: 'ZN' }),
+      }),
+    );
+  });
+
   // ── Failure modes (R4) ────────────────────────────────
+
+  it('a non-Error rejection on one contract is reported by its text, captured raw, and the other 11 are written', async () => {
+    routeUw(allRoutes());
+    const base = mockUwFetch.getMockImplementation();
+    expect(base).toBeDefined();
+    // routeUw only throws Error routes; wrap it to reject a bare string.
+    mockUwFetch.mockImplementation(
+      async (key: string, path: string, extract?: unknown) => {
+        if (path === statsPath('NQH7')) throw 'bad gateway';
+        return base!(key, path, extract);
+      },
+    );
+    mockSql.mockResolvedValueOnce(returning(11));
+
+    const res = await run();
+
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      rows: 11,
+      failures: ['NQH7: bad gateway'],
+    });
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      'bad gateway',
+      expect.objectContaining({
+        tags: expect.objectContaining({
+          cron: 'fetch-futures-session-stats',
+          contract: 'NQH7',
+        }),
+      }),
+    );
+    expect(metrics.increment).toHaveBeenCalledWith(
+      'fetch_futures_session_stats.contract_error',
+    );
+    const cols = upsertColumns();
+    expect(cols.contract).toHaveLength(11);
+    expect(cols.contract).not.toContain('NQH7');
+  });
 
   it('an upstream 5xx on one contract → Sentry exception tagged with the contract, partial status, the other 11 written', async () => {
     routeUw(

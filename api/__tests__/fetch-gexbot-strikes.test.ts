@@ -175,6 +175,44 @@ describe('fetch-gexbot-strikes handler', () => {
     expect(mockSentryCapture).not.toHaveBeenCalled();
   });
 
+  it('stores a capture with a NULL source timestamp when the body timestamp is not an integer or is missing', async () => {
+    // The first request answers a fractional timestamp, the second none.
+    let call = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        const segs = url.split('/');
+        const ticker =
+          segs.find((s) => GEXBOT_TICKERS.includes(s as never)) ?? 'SPX';
+        const category = segs[segs.length - 1] ?? 'gamma_zero';
+        call += 1;
+        const body: Record<string, unknown> = makeStateBody(ticker, category);
+        if (call === 1) body.timestamp = 1_700_000_000.5;
+        if (call === 2) delete body.timestamp;
+        return { ok: true, status: 200, json: async () => body } as Response;
+      }),
+    );
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    // A NULL stamp does not drop the capture.
+    expect(res._json).toMatchObject({
+      status: 'success',
+      captures: TOTAL_TASKS,
+    });
+    const sourceTs = mockSql.mock.calls[0]![4] as Array<number | null>;
+    expect(sourceTs).toHaveLength(TOTAL_TASKS);
+    expect(sourceTs.filter((t) => t === null)).toHaveLength(2);
+    expect(sourceTs.filter((t) => t === 1_700_000_000)).toHaveLength(
+      TOTAL_TASKS - 2,
+    );
+  });
+
   it('reports rows actually written and the skipped duplicates in metadata', async () => {
     stubFetchHappyPath();
     mockSql.mockResolvedValue(Array.from({ length: 100 }, () => ({})));
