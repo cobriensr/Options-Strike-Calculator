@@ -14,7 +14,10 @@
  * would have caught the 2026-09-03 → 09-29 frozen-ES outage.
  *
  * Schedule: every 5 min, Sun-Fri (vercel.json); skipped at runtime
- * while futures are closed (isFuturesMarketOpen).
+ * while futures are closed (isFuturesMarketOpen). From 18:00 up to
+ * 05:05 CT only the run whose CT minute is in [5, 10) goes on, about
+ * 2 minutes after uw-stream's hourly :03 write, so Neon can suspend
+ * between hourly wakes (isNightSnapshotSkip in futures-night.ts).
  *
  * Environment: CRON_SECRET
  */
@@ -26,6 +29,7 @@ import { cronGuard, isMarketOpen, withRetry } from '../_lib/api-helpers.js';
 import { getETDateStr, isFuturesMarketOpen } from '../../src/utils/timezone.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import { withCronCheckin } from '../_lib/cron-instrumentation.js';
+import { isNightSnapshotSkip } from '../_lib/futures-night.js';
 import {
   FUTURES_SYMBOLS,
   computeSnapshot,
@@ -89,6 +93,23 @@ export default withCronCheckin('fetch-futures-snapshot', async (req, res) => {
       job: 'fetch-futures-snapshot',
       skipped: true,
       reason: 'futures market closed',
+    });
+  }
+
+  // Night window, 18:00 up to 05:05 CT: only the run in the :05-:09 slot
+  // goes on, so Neon can suspend between uw-stream's hourly writes. Same
+  // 200 `skipped` shape as the closed-market path, and before getDb() so a
+  // skipped run never wakes the compute. Checked after the closed-market
+  // gate, which keeps its own reason.
+  if (isNightSnapshotSkip(now)) {
+    logger.info(
+      { ts: now.toISOString() },
+      'night window: snapshot off the hourly slot — skipping',
+    );
+    return res.status(200).json({
+      job: 'fetch-futures-snapshot',
+      skipped: true,
+      reason: 'night window: off the hourly slot',
     });
   }
 

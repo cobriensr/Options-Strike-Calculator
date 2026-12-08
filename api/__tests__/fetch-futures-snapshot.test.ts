@@ -48,10 +48,18 @@ vi.mock('../../src/utils/timezone.js', () => ({
   isFuturesMarketOpen: vi.fn(() => true),
 }));
 
+// Night window (18:00 up to 05:05 CT, off the hourly slot). Its own test
+// pins the window; here it is a switch, off by default.
+vi.mock('../_lib/futures-night.js', () => ({
+  isNightSnapshotSkip: vi.fn(() => false),
+}));
+
 import handler from '../cron/fetch-futures-snapshot.js';
 import { cronGuard, isMarketOpen } from '../_lib/api-helpers.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import logger from '../_lib/logger.js';
+import { isNightSnapshotSkip } from '../_lib/futures-night.js';
+import { getDb } from '../_lib/db.js';
 import { Sentry } from '../_lib/sentry.js';
 
 const MARKET_TIME = new Date('2026-04-03T16:00:00.000Z');
@@ -227,6 +235,8 @@ describe('fetch-futures-snapshot handler', () => {
     // openCashSession(). isMarketOpen is mocked, so the fixture date
     // (2026-04-03, actually Good Friday) doesn't matter.
     vi.mocked(isMarketOpen).mockReturnValue(false);
+    // Outside the night window: every run goes on.
+    vi.mocked(isNightSnapshotSkip).mockReturnValue(false);
   });
 
   function openCashSession() {
@@ -1004,5 +1014,41 @@ describe('fetch-futures-snapshot handler', () => {
     expect(mockSql).not.toHaveBeenCalled();
     // No dead-feed alert while futures are closed.
     expect(Sentry.captureMessage).not.toHaveBeenCalled();
+  });
+
+  // Neon sleeps overnight: between 18:00 and 05:05 CT only the :05-:09 run
+  // goes on, so the compute can suspend between uw-stream's hourly writes.
+  it('skips with 200 off the night slot, before touching the database', async () => {
+    vi.mocked(isNightSnapshotSkip).mockReturnValueOnce(true);
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      job: 'fetch-futures-snapshot',
+      skipped: true,
+      reason: 'night window: off the hourly slot',
+    });
+    expect(getDb).not.toHaveBeenCalled();
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+  });
+
+  it('checks the night slot only after the closed-market gate', async () => {
+    const { isFuturesMarketOpen } = await import('../../src/utils/timezone.js');
+    vi.mocked(isFuturesMarketOpen).mockReturnValueOnce(false);
+    vi.mocked(isNightSnapshotSkip).mockReturnValue(true);
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      skipped: true,
+      reason: 'futures market closed',
+    });
+    expect(isNightSnapshotSkip).not.toHaveBeenCalled();
+    expect(getDb).not.toHaveBeenCalled();
   });
 });
