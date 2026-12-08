@@ -126,6 +126,20 @@ describe('fetchTickerFlowSeries', () => {
     });
   });
 
+  it('reads a null call total as 0, not NaN (the running SUM is NULL until the first premium)', async () => {
+    const db = dbReturning(async () => [
+      { ts: '2026-05-01T13:30:00Z', cum_ncp: null, cum_npp: null },
+      { ts: '2026-05-01T13:32:00Z', cum_ncp: null, cum_npp: '30' },
+      // No key at all: Number(undefined) is NaN, so only the `?? 0` saves it.
+      { ts: '2026-05-01T13:33:00Z', cum_npp: '45' },
+    ]);
+
+    const series = await fetchTickerFlowSeries(db, 'SNDK', '2026-05-01');
+
+    expect(series.cumNcp).toEqual([0, 0, 0]);
+    expect(series.cumNpp).toEqual([0, 30, 45]);
+  });
+
   it('asks Neon once: a transient failure surfaces at once and no retry copy goes out', async () => {
     vi.useFakeTimers();
     const db = dbReturning(() => Promise.reject(new Error('fetch failed')));

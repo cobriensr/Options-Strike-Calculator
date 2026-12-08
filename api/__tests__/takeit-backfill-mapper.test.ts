@@ -206,6 +206,55 @@ describe('dbRowToLotteryAlertRow', () => {
     },
   );
 
+  // DbNumeric is `string | number` on purpose: a driver that returns NUMERIC
+  // as a JS number must pass through unchanged, and a non-finite one must
+  // still stop the row.
+  it('passes JS numbers through instead of re-parsing them', () => {
+    const out = dbRowToLotteryAlertRow(
+      makeRow({
+        trigger_iv: 0.412,
+        mkt_tide_npp: -99.5,
+        gamma_at_trigger: 0.03,
+      }),
+      SEED_LOTTERY_WEIGHTS,
+    );
+
+    expect(out.trigger_iv).toBe(0.412);
+    expect(out.mkt_tide_npp).toBe(-99.5);
+    // gamma_at_trigger is a scorer input, not an output column: the same
+    // 0.03 as a number must score the same as the default row's '0.03'.
+    expect(out.score).toBe(SEED_SCORE_OF_DEFAULT_ROW);
+  });
+
+  it.each([Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN])(
+    'throws on a non-finite JS number %j',
+    (badValue) => {
+      expect(() =>
+        dbRowToLotteryAlertRow(
+          makeRow({ trigger_iv: badValue }),
+          SEED_LOTTERY_WEIGHTS,
+        ),
+      ).toThrow(/trigger_iv.*non-finite/);
+    },
+  );
+
+  it.each(['X', 'c', '', null])(
+    'throws when option_type is %j, not C or P',
+    (badType) => {
+      expect(() =>
+        dbRowToLotteryAlertRow(
+          // @ts-expect-error — exercise the option_type guard
+          makeRow({ option_type: badType }),
+          SEED_LOTTERY_WEIGHTS,
+        ),
+      ).toThrow(
+        new RegExp(
+          `option_type must be 'C' or 'P', got ${JSON.stringify(badType)}`,
+        ),
+      );
+    },
+  );
+
   it('throws when trigger_time_ct or date is not a Date instance', () => {
     expect(() =>
       dbRowToLotteryAlertRow(

@@ -1,5 +1,6 @@
 // @vitest-environment node
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { z } from 'zod';
 import {
   TakeitBundleSchema,
   validateBundle,
@@ -42,6 +43,10 @@ const minimalValidBundle = {
 };
 
 describe('validateBundle', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('accepts a minimal valid bundle', () => {
     expect(() => validateBundle(minimalValidBundle)).not.toThrow();
   });
@@ -90,6 +95,32 @@ describe('validateBundle', () => {
     const broken = { ...minimalValidBundle } as Record<string, unknown>;
     delete broken.feature_cols;
     expect(() => validateBundle(broken)).toThrowError(/feature_cols/);
+  });
+
+  it.each([null, 'not an object', 42])(
+    'names the root as the failing place for the non-object input %j',
+    (input) => {
+      expect(() => validateBundle(input)).toThrow(BundleSchemaError);
+      expect(() => validateBundle(input)).toThrow(
+        /^TakeitBundle validation failed at <root>: /,
+      );
+    },
+  );
+
+  // A failed safeParse always carries at least one issue, so only a stub of
+  // the Zod result reaches the "no issue" wording.
+  it('still throws a BundleSchemaError when the failed result lists no issue', () => {
+    vi.spyOn(TakeitBundleSchema, 'safeParse').mockReturnValue({
+      success: false,
+      error: new z.ZodError([]) as z.ZodError<
+        z.infer<typeof TakeitBundleSchema>
+      >,
+    });
+
+    expect(() => validateBundle(minimalValidBundle)).toThrow(BundleSchemaError);
+    expect(() => validateBundle(minimalValidBundle)).toThrow(
+      'TakeitBundle validation failed at <root>: unknown validation failure',
+    );
   });
 
   it('returns the validated data on success', () => {

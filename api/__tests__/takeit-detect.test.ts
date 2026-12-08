@@ -112,6 +112,28 @@ describe('loadTakeitDetectContext', () => {
     });
   });
 
+  it('reports a getBundle rejection that is not an Error by its text', async () => {
+    vi.mocked(getBundle).mockRejectedValueOnce('bundle exploded');
+    const onPrefetchFailure = vi.fn();
+
+    const ctx = await loadTakeitDetectContext(
+      'lottery',
+      baseDeps,
+      onPrefetchFailure,
+    );
+
+    expect(ctx).toBeNull();
+    expect(baseDeps.fetchRecentSameType).not.toHaveBeenCalled();
+    expect(onPrefetchFailure).toHaveBeenCalledExactlyOnceWith({
+      reason: 'bundle exploded',
+      kind: 'error',
+    });
+    expect(Sentry.captureException).toHaveBeenCalledExactlyOnceWith(
+      'bundle exploded',
+      { extra: { alertType: 'lottery', where: 'loadTakeitDetectContext' } },
+    );
+  });
+
   it('runs all three prefetches in parallel and builds the SequentialContext', async () => {
     vi.mocked(getBundle).mockResolvedValueOnce(FAKE_BUNDLE);
     baseDeps.fetchRecentSameType.mockResolvedValueOnce([
@@ -246,6 +268,32 @@ describe('loadTakeitDetectContext prefetch deadline', () => {
         level: 'error',
         fingerprint: ['takeit-detect', 'silentboom', 'prefetch-error'],
       },
+    );
+  });
+
+  it('reports a prefetch rejection that is not an Error by its text, as an error', async () => {
+    vi.mocked(getBundle).mockResolvedValueOnce(FAKE_BUNDLE);
+    baseDeps.fetchRecentSameType.mockRejectedValueOnce('pg exploded');
+    const onPrefetchFailure = vi.fn();
+
+    const ctx = await loadTakeitDetectContext(
+      'lottery',
+      baseDeps,
+      onPrefetchFailure,
+    );
+
+    expect(ctx).toBeNull();
+    // A string is neither a DeadlineError nor a retryable DB error.
+    expect(onPrefetchFailure).toHaveBeenCalledExactlyOnceWith({
+      reason: 'pg exploded',
+      kind: 'error',
+    });
+    expect(Sentry.captureException).toHaveBeenCalledExactlyOnceWith(
+      'pg exploded',
+      expect.objectContaining({
+        level: 'error',
+        fingerprint: ['takeit-detect', 'lottery', 'prefetch-error'],
+      }),
     );
   });
 

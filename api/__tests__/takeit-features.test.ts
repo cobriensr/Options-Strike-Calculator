@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { ForcedFlowMacroContext } from '../_lib/forced-flow.js';
 import {
@@ -87,6 +87,12 @@ describe('sessionPhaseFromMinuteCt', () => {
     expect(sessionPhaseFromMinuteCt(13 * 60)).toBe(4); // 13:00
     expect(sessionPhaseFromMinuteCt(14 * 60 + 30)).toBe(5); // 14:30
     expect(sessionPhaseFromMinuteCt(7 * 60)).toBe(0); // outside session
+  });
+
+  it('puts the close and after-hours in the pre-open phase, as Phase 1 does', () => {
+    expect(sessionPhaseFromMinuteCt(15 * 60 - 1)).toBe(5); // 14:59
+    expect(sessionPhaseFromMinuteCt(15 * 60)).toBe(0); // 15:00
+    expect(sessionPhaseFromMinuteCt(16 * 60)).toBe(0); // 16:00
   });
 });
 
@@ -746,6 +752,57 @@ describe('featuresForSilentBoom', () => {
     expect(out.score_tier_tier1).toBe(1);
     expect(out.ticker_bucket_SPY).toBe(1);
   });
+
+  it('feeds a null or NaN number to the model as null, never NaN', () => {
+    const bundle = makeBundle('silentboom', [
+      'score',
+      'spike_ratio',
+      'ask_pct',
+    ]);
+    const out = featuresForSilentBoom(
+      bundle,
+      silentBoomRow({ score: null, spike_ratio: Number.NaN }),
+      EMPTY_CTX,
+    );
+    expect(out.score).toBeNull();
+    expect(out.spike_ratio).toBeNull();
+    expect(out.ask_pct).toBe(0.9);
+  });
+
+  it.each([
+    [null, null],
+    [true, 1],
+    [false, 0],
+  ] as const)(
+    'encodes direction_gated %j as %j',
+    (directionGated, expected) => {
+      const bundle = makeBundle('silentboom', ['direction_gated']);
+      const out = featuresForSilentBoom(
+        bundle,
+        silentBoomRow({ direction_gated: directionGated }),
+        EMPTY_CTX,
+      );
+      expect(out.direction_gated).toBe(expected);
+    },
+  );
+
+  it.each([
+    ['a ticker with a rate', new Map([['SPY', 0.62]]), 0.62],
+    ['a ticker whose rate is null', new Map([['SPY', null]]), null],
+    ['a ticker with no entry', new Map<string, number | null>(), null],
+  ] as const)(
+    'reads the prior-session win rate for %s',
+    (_label, rates, expected) => {
+      const bundle = makeBundle('silentboom', [
+        'prior_session_win_rate_same_ticker',
+      ]);
+      const out = featuresForSilentBoom(bundle, silentBoomRow(), {
+        ...EMPTY_CTX,
+        priorSessionWinRateByTicker: rates,
+      });
+      expect(out.prior_session_win_rate_same_ticker).toBe(expected);
+    },
+  );
 });
 
 /* ───────────────────────── Retired classifier features ──────── */
@@ -849,6 +906,30 @@ describe('deriveSessionPhase', () => {
 
   it('returns "morning" as fallback for invalid Date', () => {
     expect(deriveSessionPhase(new Date(Number.NaN))).toBe('morning');
+  });
+
+  // A real Intl always emits both parts; a stub of the platform formatter
+  // (repo-wide call 3) is the only way to a NaN hour or minute. Without the
+  // guard NaN would fall through every `<` test to 'closing'.
+  describe('when the formatter drops a part', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it.each(['hour', 'minute'])('returns "morning" without the %s', (part) => {
+      const parts = [
+        { type: 'weekday', value: 'Fri' },
+        { type: 'hour', value: '9' },
+        { type: 'minute', value: '32' },
+      ].filter(({ type }) => type !== part);
+      vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts').mockReturnValue(
+        parts as Intl.DateTimeFormatPart[],
+      );
+
+      expect(deriveSessionPhase(new Date('2026-05-15T14:32:00Z'))).toBe(
+        'morning',
+      );
+    });
   });
 });
 
