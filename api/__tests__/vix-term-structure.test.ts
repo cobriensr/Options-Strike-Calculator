@@ -544,6 +544,28 @@ describe('fetchVixTermStructure', () => {
     );
   });
 
+  // schwabFetch is typed to give `data: Record<string, unknown> | null`: a
+  // null body must read as "no quotes", not throw on the lookup.
+  it('reports live_unavailable, not a crash, when Schwab answers ok with a null body', async () => {
+    mockSchwabFetch.mockResolvedValueOnce(schwabOk(null));
+    uwReturns(uwWrapped(UW_MARKET));
+
+    const result = await fetchVixTermStructure();
+
+    expect(result.live).toBeNull();
+    // The UW label survives the missing quotes.
+    expect(result.futuresRegime).toBe('CONTANGO');
+    expect(metrics.increment).toHaveBeenCalledWith('vix_term.live_unavailable');
+    expect(metrics.increment).not.toHaveBeenCalledWith(
+      'vix_term.vix3m_quote_missing',
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      { issues: expect.any(Array) },
+      'vix term: Schwab $VIX quote missing or malformed',
+    );
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+
   it('reports live_unavailable and captures when the Schwab fetch throws', async () => {
     // schwabFetch returns ok:false for every expected failure (a token-store
     // outage is SCHWAB_TOKEN_ERROR, a non-JSON 2xx body SCHWAB_API_BAD_BODY).
@@ -678,6 +700,29 @@ describe('fetchVixTermStructure', () => {
       { ok: true, futuresRegime: null },
       { ex: 300 },
     );
+  });
+
+  it('reports a throw nothing inside the UW lookup handles as uw_error, and keeps the live reading', async () => {
+    // fetchUwRegime's own steps all handle their failures, so only a throw
+    // from outside them reaches its catch: here, Sentry throwing out of the
+    // uw_empty branch.
+    liveQuotes();
+    uwReturns(uwWrapped({ ...UW_MARKET, vix_futures_regime: null }));
+    const boom = new Error('sentry transport down');
+    vi.mocked(Sentry.captureMessage).mockImplementationOnce(() => {
+      throw boom;
+    });
+
+    const result = await fetchVixTermStructure();
+
+    expect(Sentry.captureException).toHaveBeenCalledExactlyOnceWith(boom);
+    expect(metrics.increment).toHaveBeenCalledWith('vix_term.uw_empty');
+    expect(metrics.increment).toHaveBeenCalledWith('vix_term.uw_error');
+    // The label is lost, the Schwab reading is not.
+    expect(result.futuresRegime).toBeNull();
+    expect(result.live?.ratio).toBe(0.887); // 16.5 / 18.6, rounded to 3 places
+    // The failed lookup was not cached.
+    expect(mockRedisSet).not.toHaveBeenCalled();
   });
 
   it('reports regime_unrecognized for an unknown label', async () => {

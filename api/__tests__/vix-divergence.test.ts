@@ -137,6 +137,38 @@ describe('computeVixSpxDivergence', () => {
     expect(result!.vixRet5m).toBeNull();
   });
 
+  // The staleness windows reach back across ET midnight, where the
+  // date = ANY(...) filter has to carry both ET dates or it drops the
+  // pre-midnight bars.
+  it('carries both ET dates for a window that straddles ET midnight', async () => {
+    // 00:05 EDT on 04-21. VIX looks back 10 min (23:55 EDT 04-20), SPX 3 min
+    // (00:02 EDT 04-21); the 5-min-prior SPX window starts 23:57 EDT 04-20.
+    const midnightNow = new Date('2026-04-21T04:05:00.000Z');
+    vi.setSystemTime(midnightNow);
+    stub([
+      { source: 'vix', lookbackMs: 0, value: 20.8 },
+      { source: 'vix', lookbackMs: 300_000, value: 20.0 },
+      { source: 'spx', lookbackMs: 0, value: 5001 },
+      { source: 'spx', lookbackMs: 300_000, value: 5000 },
+    ]);
+
+    const result = await computeVixSpxDivergence(midnightNow);
+
+    // Calls go out in order: VIX now, VIX prior, SPX now, SPX prior.
+    const dates = mockSql.mock.calls.map((call) => call[1] as string[]);
+    expect(dates).toEqual([
+      ['2026-04-20', '2026-04-21'],
+      ['2026-04-20', '2026-04-21'],
+      ['2026-04-21'],
+      ['2026-04-20', '2026-04-21'],
+    ]);
+    // And the window still computes both returns.
+    expect(result).not.toBeNull();
+    expect(result!.vixRet5m).toBeCloseTo(0.04, 10);
+    expect(result!.spxRet5m).toBeCloseTo(0.0002, 10);
+    expect(result!.triggered).toBe(true);
+  });
+
   it('does not flag when SPX moves are large (both moving together)', async () => {
     stub([
       { source: 'vix', lookbackMs: 0, value: 21.0 }, // +5%
@@ -168,6 +200,42 @@ describe('computeVixSpxDivergence', () => {
     const result = await computeVixSpxDivergence(FIXED_NOW);
     expect(result).toBeNull();
   });
+
+  // A NUMERIC column can hold 'NaN'. The reader drops it as missing, so the
+  // one return it feeds is null and the other side still computes.
+  it.each([
+    {
+      broken: 'VIX',
+      vixNow: Number.NaN,
+      spxNow: 5001,
+      vixRet: null,
+      spxRet: 5001 / 5000 - 1,
+    },
+    {
+      broken: 'SPX',
+      vixNow: 20.8,
+      spxNow: Number.NaN,
+      vixRet: 20.8 / 20 - 1,
+      spxRet: null,
+    },
+  ])(
+    'treats a $broken reading that is not a number as missing',
+    async ({ vixNow, spxNow, vixRet, spxRet }) => {
+      stub([
+        { source: 'vix', lookbackMs: 0, value: vixNow },
+        { source: 'vix', lookbackMs: 300_000, value: 20.0 },
+        { source: 'spx', lookbackMs: 0, value: spxNow },
+        { source: 'spx', lookbackMs: 300_000, value: 5000 },
+      ]);
+
+      const result = await computeVixSpxDivergence(FIXED_NOW);
+
+      expect(result).not.toBeNull();
+      expect(result!.vixRet5m).toBe(vixRet);
+      expect(result!.spxRet5m).toBe(spxRet);
+      expect(result!.triggered).toBe(false);
+    },
+  );
 
   it('returns a result with vixRet5m=null when only SPX has data', async () => {
     stub([

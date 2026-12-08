@@ -337,6 +337,34 @@ describe('fetchContractDayBars', () => {
     expect(mockRelease).toHaveBeenCalledWith('slot-1');
   });
 
+  it('keeps the status of a non-OK answer whose body cannot be read', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 404,
+      text: () => Promise.reject(new TypeError('terminated')),
+    } as unknown as Response);
+
+    const out = await fetchContractDayBars('k', 'SPXW260930P07580000', DAY);
+
+    // The thrown message is "UW API 404: " with an empty body, so the status
+    // survives and a 404 is not retried.
+    expect(out).toEqual({ kind: 'error', reason: 'http_404' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(mockRelease).toHaveBeenCalledWith('slot-1');
+  });
+
+  // A real fetch only rejects with a TypeError or DOMException, so only a
+  // mock sends a bare string; withRetry does not retry it (no message).
+  it('reports a rejection that is not an Error by its text', async () => {
+    fetchMock.mockRejectedValueOnce('socket gone');
+
+    const out = await fetchContractDayBars('k', 'SPXW260930P07580000', DAY);
+
+    expect(out).toEqual({ kind: 'error', reason: 'network: socket gone' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(mockRelease).toHaveBeenCalledWith('slot-1');
+  });
+
   it('reports an empty data array as empty', async () => {
     fetchMock.mockResolvedValueOnce(
       response(200, JSON.stringify({ data: [] })),

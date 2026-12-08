@@ -71,6 +71,10 @@ describe('parseUwTimeMicros', () => {
     ['before 2000-01-01', '1999-12-31T23:59:59Z'],
     ['more than 5 minutes in the future', '2026-10-29T12:05:01Z'],
     ['an impossible calendar date', '2026-02-30T00:00:00Z'],
+    // Calendar-valid and regex-valid, but Date.parse rejects the field; the
+    // BigInt(NaN) behind the guard would throw a RangeError.
+    ['an out-of-range hour', '2026-10-28T25:00:00Z'],
+    ['an out-of-range minute', '2026-10-28T14:60:00Z'],
   ])('rejects %s', (_label, input) => {
     expect(parseUwTimeMicros(input)).toBeNull();
   });

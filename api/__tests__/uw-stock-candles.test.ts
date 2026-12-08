@@ -192,4 +192,23 @@ describe('computeRangePos', () => {
     const candles = [bar('2026-05-08T14:00:00Z', 100, 100)];
     expect(computeRangePos(candles, '2026-05-08T14:01:00Z', 100)).toBeNull();
   });
+
+  it.each([
+    ['an unparseable trigger time string', 'not-a-date'],
+    ['an invalid Date', new Date(Number.NaN)],
+  ])('returns null for %s', (_label, trigger) => {
+    const candles = [bar('2026-05-08T14:00:00Z', 110, 100)];
+    expect(computeRangePos(candles, trigger, 105)).toBeNull();
+  });
+
+  // Without the guard Math.max(0, Math.min(1, NaN)) is NaN, which the cron
+  // would write into range_pos; and Infinity would clamp to a false 1.
+  it.each([
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['-Infinity', Number.NEGATIVE_INFINITY],
+  ])('returns null, never NaN or a clamp, for a spot of %s', (_label, spot) => {
+    const candles = [bar('2026-05-08T14:00:00Z', 110, 100)];
+    expect(computeRangePos(candles, '2026-05-08T14:01:00Z', spot)).toBeNull();
+  });
 });
