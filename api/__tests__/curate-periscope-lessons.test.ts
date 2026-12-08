@@ -84,7 +84,7 @@ import { Sentry } from '../_lib/sentry.js';
 // HELPERS
 // ============================================================
 
-function authedReq(query: Record<string, string> = {}) {
+function authedReq(query: Record<string, string | string[]> = {}) {
   return mockRequest({
     method: 'GET',
     headers: { authorization: 'Bearer test-cron-secret' },
@@ -146,6 +146,18 @@ describe('GET /api/cron/curate-periscope-lessons', () => {
 
   it('returns 400 when ?since= is malformed', async () => {
     const req = authedReq({ since: '2026-XX-XX' });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(400);
+    expect(res._json).toEqual({
+      error: 'Invalid ?since= value. Use YYYY-MM-DD or a full ISO timestamp.',
+    });
+    expect(fetchUnprocessedDebriefs).not.toHaveBeenCalled();
+  });
+
+  it('returns 400 when ?since= is repeated (Vercel hands over an array)', async () => {
+    const req = authedReq({ since: ['2026-05-01', '2026-05-02'] });
     const res = mockResponse();
     await handler(req, res);
 

@@ -68,7 +68,7 @@ const BATCH = 50_000;
 interface BatchRow {
   deleted: number;
   frontier: Date | string | null;
-  cutoff: Date | string;
+  cutoff: Date | string | null;
 }
 
 /** One batch result row as the DELETE … RETURNING aggregate returns it. */
@@ -398,6 +398,45 @@ describe('cleanup-ws-option-trades handler', () => {
     );
   });
 
+  it('alerts when the batch result carries no cutoff: the lag is unknown, the frontier still reported', async () => {
+    routeQueries({
+      batches: [
+        [
+          {
+            deleted: BATCH,
+            frontier: new Date(CUTOFF.getTime() - 30 * HOUR_MS),
+            cutoff: null,
+          },
+        ],
+      ],
+      batchMs: 150_000,
+      explain: async () => explainRows(5_000_000),
+    });
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      backlog: {
+        cutoff: null,
+        lagHours: null,
+        oldestRemaining: new Date(
+          CUTOFF.getTime() - 30 * HOUR_MS,
+        ).toISOString(),
+        estimatedBacklogRows: 5_000_000,
+      },
+    });
+    expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+    expect(vi.mocked(Sentry.captureMessage).mock.calls[0]![0]).toContain(
+      'frontier unknown h behind the cutoff',
+    );
+    // An unknown lag counts as falling behind: partial, like the warning.
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'cleanup-ws-option-trades',
+      expect.objectContaining({ status: 'partial', stopReason: 'wall_budget' }),
+    );
+  });
+
   it('treats a lag of exactly 24 h as within a session: ok, no warning', async () => {
     // The threshold is "more than" BACKLOG_ALERT_LAG_HOURS, so 24 h itself
     // is still a normal busy night.
@@ -450,6 +489,33 @@ describe('cleanup-ws-option-trades handler', () => {
     expect(Sentry.captureMessage).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ['a non-array result', { rowCount: 1 }],
+    ['an empty result', []],
+    ['a plan array with no Plan Rows', [{ 'QUERY PLAN': [{ Plan: {} }] }]],
+    ['an empty plan array', [{ 'QUERY PLAN': [] }]],
+  ])(
+    'reports a null estimate for %s and still alerts on the lag',
+    async (_label, explainResult) => {
+      routeQueries({
+        batches: [batch(BATCH, 30)],
+        batchMs: 150_000,
+        explain: async () => explainResult,
+      });
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        backlog: { estimatedBacklogRows: null, lagHours: 30 },
+      });
+      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      expect(vi.mocked(Sentry.captureMessage).mock.calls[0]![0]).toContain(
+        '~unknown expired rows left',
+      );
+    },
+  );
+
   it('surfaces a DB reject as a 500 + captureException, never a success', async () => {
     let call = 0;
     mockQuery.mockImplementation(async () => {
@@ -486,6 +552,37 @@ describe('cleanup-ws-option-trades handler', () => {
     expect(res._status).toBe(500);
     expect(Sentry.captureException).toHaveBeenCalledOnce();
   });
+
+  it.each([
+    // A driver that hands back a result object, not a row array.
+    ['a result object', { rowCount: 0 }, '{"rowCount":0}'],
+    // A bare row is not a row array either: it must not read as a batch.
+    [
+      'a bare row object',
+      { deleted: 5, frontier: null, cutoff: null },
+      '{"deleted":5,"frontier":null,"cutoff":null}',
+    ],
+  ])(
+    'treats %s as a failed batch result, naming it',
+    async (_label, result, text) => {
+      mockQuery.mockResolvedValueOnce(result);
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(res._status).toBe(500);
+      expect(res._json).toEqual({
+        error: 'cleanup failed',
+        totalDeleted: 0,
+        batches: 0,
+      });
+      expect(Sentry.captureException).toHaveBeenCalledOnce();
+      expect(Sentry.captureException).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: expect.stringContaining(`unexpected batch result ${text}`),
+        }),
+      );
+    },
+  );
 
   it('treats a non-numeric deleted count as a failure, not as drained', async () => {
     // What count(*) without the ::int cast would return through the driver.

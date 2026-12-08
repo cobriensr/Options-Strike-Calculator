@@ -238,9 +238,29 @@ describe('cron detect-gamma-setups', () => {
     expect(insertFire).not.toHaveBeenCalled();
   });
 
-  // Note: the `no_current_bar` branch (bars.at(-1) returning null after the
-  // bars.length === 0 check) is unreachable with a non-empty array — defensive
-  // belt-and-suspenders only. Skipped; would require a sparse-array mock.
+  it('returns no_current_bar and writes nothing when the bar list has a length but no last bar', async () => {
+    // loadRecentBars never returns a hole, so this is the handler's own
+    // defence, reached through a mock at the module boundary: a one-slot
+    // sparse array passes the empty check and has no last bar.
+    vi.mocked(loadDayContext).mockResolvedValueOnce(
+      makeDayCtx({ dow_label: 'Monday' as DowLabel }),
+    );
+    vi.mocked(loadRecentBars).mockResolvedValueOnce(new Array<Bar>(1));
+    vi.mocked(loadPositiveGammaNodes).mockResolvedValueOnce([
+      makeNode(5805, 250_000),
+    ]);
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(res._status).toBe(200);
+    const body = res._json as Record<string, unknown>;
+    expect(body.status).toBe('success');
+    expect(body.rows).toBe(0);
+    expect(body.reason).toBe('no_current_bar');
+    expect(detectE1).not.toHaveBeenCalled();
+    expect(insertFire).not.toHaveBeenCalled();
+  });
 
   // ── Happy paths: E1 / PCS fires ─────────────────────────────
 

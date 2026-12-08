@@ -75,8 +75,13 @@ vi.mock('../_lib/axiom.js', () => ({
 import handler from '../cron/curate-lessons.js';
 import { ANTHROPIC_CLIENT_DEFAULTS } from '../_lib/anthropic-call.js';
 import { reportCronRun } from '../_lib/axiom.js';
-import { upsertReport, updateReport } from '../_lib/lessons.js';
+import {
+  upsertReport,
+  updateReport,
+  buildMarketConditions,
+} from '../_lib/lessons.js';
 import { generateEmbedding, findSimilarLessons } from '../_lib/embeddings.js';
+import { Sentry } from '../_lib/sentry.js';
 
 // ============================================================
 // HELPERS
@@ -1211,6 +1216,539 @@ describe('GET /api/cron/curate-lessons', () => {
 
       expect(res._status).toBe(401);
       expect(reportCronRun).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── Edge cases and outside data ────────────────────────────
+
+  describe('edge cases and outside data', () => {
+    /** Each SQL call's text (template strings joined) and bound values. */
+    const sqlCalls = () =>
+      (
+        mockSql.mock.calls as unknown as Array<
+          [TemplateStringsArray, ...unknown[]]
+        >
+      ).map(([strings, ...values]) => ({ text: strings.join('?'), values }));
+    const countOf = (fragment: string) =>
+      sqlCalls().filter((c) => c.text.includes(fragment)).length;
+    /** The INSERT INTO lessons binds: id, text, embedding, tags, category,
+     * market_conditions, source_analysis_id, source_date. */
+    const insertValues = () =>
+      sqlCalls().find((c) => c.text.includes('INSERT INTO lessons'))!.values;
+
+    /** Results in call order; every call past the list gets []. */
+    function queueSql(results: Record<string, unknown>[][]) {
+      const queue = [...results];
+      mockSql.mockImplementation(async () => queue.shift() ?? []);
+    }
+
+    const reviewEvents = (res: ReturnType<typeof mockResponse>) =>
+      res._chunks
+        .map((c) => JSON.parse(c.trim()) as Record<string, unknown>)
+        .filter((e) => e.event === 'review');
+
+    // ── The active count and the review rows ──
+
+    it('treats an empty active-count result as zero lessons', async () => {
+      // COUNT(*) always returns a row; an empty result must not crash the run.
+      queueSql([[], []]);
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(res._status).toBe(200);
+      expect(updateReport).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          report: expect.objectContaining({ unchanged: 0 }),
+        }),
+      );
+    });
+
+    it('reads a full_response that arrives as a JSON string', async () => {
+      queueSql([
+        [{ count: 5 }],
+        [
+          makeReview({
+            full_response: JSON.stringify({
+              review: { lessonsLearned: ['A lesson stored as a JSON string'] },
+            }),
+          }),
+        ],
+        [{ id: 10 }],
+        [{ id: 42 }],
+      ]);
+      mockStreamResponse(makeCurationResponse(makeAddDecision()));
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(getCompleteEvent(res)).toEqual(
+        expect.objectContaining({ lessonsAdded: 1 }),
+      );
+      expect(updateReport).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          report: expect.objectContaining({
+            added: [
+              expect.objectContaining({
+                id: 42,
+                text: 'A lesson stored as a JSON string',
+              }),
+            ],
+          }),
+        }),
+      );
+    });
+
+    it('reads lessonsLearned from the top level when full_response has no review key', async () => {
+      queueSql([
+        [{ count: 5 }],
+        [
+          makeReview({
+            full_response: {
+              lessonsLearned: ['Fade the first 10 minute spike'],
+            },
+          }),
+        ],
+        [{ id: 10 }],
+        [{ id: 42 }],
+      ]);
+      mockStreamResponse(makeCurationResponse(makeAddDecision()));
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(getCompleteEvent(res)).toEqual(
+        expect.objectContaining({ lessonsAdded: 1 }),
+      );
+      expect(updateReport).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          report: expect.objectContaining({
+            added: [
+              expect.objectContaining({
+                text: 'Fade the first 10 minute spike',
+              }),
+            ],
+          }),
+        }),
+      );
+    });
+
+    it.each([
+      ['a null full_response', null],
+      ['a review with no lessonsLearned', { review: { wasCorrect: true } }],
+      [
+        'a lessonsLearned that is not an array',
+        { review: { lessonsLearned: 'not an array' } },
+      ],
+      ['an empty lessonsLearned', { review: { lessonsLearned: [] } }],
+    ])(
+      'moves past %s without embedding or curating anything for it',
+      async (_label, fullResponse) => {
+        queueSql([
+          [{ count: 5 }],
+          [
+            makeReview({ id: 100, full_response: fullResponse }),
+            makeReview({ id: 200 }),
+          ],
+          [{ id: 10 }],
+          [{ id: 42 }],
+        ]);
+        mockStreamResponse(makeCurationResponse(makeAddDecision()));
+
+        const res = mockResponse();
+        await handler(makeAuthedRequest(), res);
+
+        // Only the second review's one lesson was embedded and curated.
+        expect(generateEmbedding).toHaveBeenCalledOnce();
+        expect(mockStream).toHaveBeenCalledOnce();
+        expect(getCompleteEvent(res)).toEqual(
+          expect.objectContaining({
+            reviewsProcessed: 2,
+            lessonsAdded: 1,
+            errors: 0,
+          }),
+        );
+        // No progress event for the empty review; the index still counts it.
+        expect(reviewEvents(res)).toEqual([
+          expect.objectContaining({ reviewIndex: 2, lessons: 1 }),
+        ]);
+      },
+    );
+
+    it('reports ok, with nothing added and no Sentry message, when the only review has no lessons', async () => {
+      // Nothing failed and nothing landed: deriveCronStatus(0, 0) is success.
+      queueSql([
+        [{ count: 5 }],
+        [makeReview({ full_response: { review: { wasCorrect: true } } })],
+      ]);
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(generateEmbedding).not.toHaveBeenCalled();
+      expect(mockStream).not.toHaveBeenCalled();
+      expect(getCompleteEvent(res)).toEqual(
+        expect.objectContaining({ reviewsProcessed: 1, lessonsAdded: 0 }),
+      );
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'curate-lessons',
+        expect.objectContaining({ status: 'ok', reviewsProcessed: 1 }),
+      );
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    // ── The snapshot behind a review ──
+
+    it('reads no snapshot when the review has none, and still adds the lesson', async () => {
+      queueSql([
+        [{ count: 5 }],
+        [makeReview({ snapshot_id: null })],
+        [{ id: 42 }], // nextval: there is no snapshot SELECT before it
+      ]);
+      mockStreamResponse(makeCurationResponse(makeAddDecision()));
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(countOf('market_snapshots')).toBe(0);
+      expect(buildMarketConditions).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 100 }),
+        null,
+      );
+      expect(getCompleteEvent(res)).toEqual(
+        expect.objectContaining({ lessonsAdded: 1 }),
+      );
+    });
+
+    it('passes no snapshot on, and still adds the lesson, when the snapshot row is gone', async () => {
+      queueSql([
+        [{ count: 5 }],
+        [makeReview()],
+        [], // the snapshot was deleted
+        [{ id: 42 }],
+      ]);
+      mockStreamResponse(makeCurationResponse(makeAddDecision()));
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(countOf('market_snapshots')).toBe(1);
+      expect(buildMarketConditions).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 100 }),
+        null,
+      );
+      expect(getCompleteEvent(res)).toEqual(
+        expect.objectContaining({ lessonsAdded: 1 }),
+      );
+    });
+
+    // ── What the INSERT carries ──
+
+    it('writes a Date review.date as its ISO calendar date', async () => {
+      // Neon returns a DATE column as a Date.
+      queueSql([
+        [{ count: 5 }],
+        [makeReview({ date: new Date('2026-03-20T00:00:00.000Z') })],
+        [{ id: 10 }],
+        [{ id: 42 }],
+      ]);
+      mockStreamResponse(makeCurationResponse(makeAddDecision()));
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(insertValues().at(-1)).toBe('2026-03-20');
+      expect(updateReport).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          report: expect.objectContaining({
+            added: [expect.objectContaining({ sourceDate: '2026-03-20' })],
+          }),
+        }),
+      );
+    });
+
+    it('binds a null market_conditions when the builder returns nothing', async () => {
+      // buildMarketConditions always returns an object; the INSERT must still
+      // not store the string "null" if it ever does not.
+      vi.mocked(buildMarketConditions).mockReturnValueOnce(null as never);
+      queueSql([[{ count: 5 }], [makeReview()], [{ id: 10 }], [{ id: 42 }]]);
+      mockStreamResponse(makeCurationResponse(makeAddDecision()));
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(insertValues()[5]).toBeNull();
+      expect(getCompleteEvent(res)).toEqual(
+        expect.objectContaining({ lessonsAdded: 1 }),
+      );
+    });
+
+    it('binds the market conditions as JSON when the builder returns them', async () => {
+      queueSql([[{ count: 5 }], [makeReview()], [{ id: 10 }], [{ id: 42 }]]);
+      mockStreamResponse(makeCurationResponse(makeAddDecision()));
+
+      await handler(makeAuthedRequest(), mockResponse());
+
+      expect(insertValues()[5]).toBe(
+        JSON.stringify({ vix: 18, structure: 'IC' }),
+      );
+    });
+
+    // ── Decisions ──
+
+    it('reports a skip with no existing lesson id as having none', async () => {
+      queueSql([[{ count: 5 }], [makeReview()], [{ id: 10 }]]);
+      mockStreamResponse(
+        makeCurationResponse(
+          makeAddDecision({
+            action: 'skip',
+            reason: 'Already covered',
+            supersedes_id: null,
+          }),
+        ),
+      );
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(mockTransaction).not.toHaveBeenCalled();
+      expect(getCompleteEvent(res)).toEqual(
+        expect.objectContaining({ lessonsSkipped: 1 }),
+      );
+      expect(updateReport).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          report: expect.objectContaining({
+            skipped: [
+              {
+                text: 'VIX above 25 means widen wings by 2 delta',
+                reason: 'Already covered',
+                existingId: undefined,
+              },
+            ],
+          }),
+        }),
+      );
+    });
+
+    it('reports an empty old text when the superseded lesson no longer exists', async () => {
+      queueSql([
+        [{ count: 10 }],
+        [makeReview()],
+        [{ id: 10 }],
+        [{ id: 43 }],
+        [], // the old lesson's text: the row is gone
+      ]);
+      mockStreamResponse(
+        makeCurationResponse(
+          makeAddDecision({
+            action: 'supersede',
+            reason: 'More specific',
+            supersedes_id: 5,
+          }),
+        ),
+      );
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(mockTransaction).toHaveBeenCalledOnce();
+      expect(updateReport).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          report: expect.objectContaining({
+            superseded: [
+              { id: 5, oldText: '', supersededBy: 43, reason: 'More specific' },
+            ],
+          }),
+        }),
+      );
+    });
+
+    // Known gap, owner decision 2026-12-06 (G05-S1): a Claude decision of
+    // `supersede` with no `supersedes_id` passes validation, so its lesson is
+    // inserted, but it is counted nowhere: not in `added`, not in
+    // `superseded`. These two tests pin today's output; they are not a spec.
+    // Changing the behavior means changing them.
+
+    it('known gap, owner decision 2026-12-06: a supersede with no target inserts the lesson but reports it as neither added nor superseded', async () => {
+      queueSql([
+        [{ count: 5 }],
+        [makeReview()],
+        [{ id: 10 }],
+        [{ id: 43 }], // nextval; a null target reads no old text
+      ]);
+      mockStreamResponse(
+        makeCurationResponse(
+          makeAddDecision({
+            action: 'supersede',
+            reason: 'Replaces something',
+            supersedes_id: null,
+          }),
+        ),
+      );
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(res._status).toBe(200);
+      // The row is written, and nothing is marked superseded.
+      expect(mockTransaction).toHaveBeenCalledOnce();
+      expect(countOf('INSERT INTO lessons')).toBe(1);
+      expect(countOf('UPDATE lessons')).toBe(0);
+      expect(countOf('SELECT text FROM lessons')).toBe(0);
+      // The report and the NDJSON summary count it nowhere.
+      expect(getCompleteEvent(res)).toEqual(
+        expect.objectContaining({
+          reviewsProcessed: 1,
+          lessonsAdded: 0,
+          lessonsSuperseded: 0,
+          lessonsSkipped: 0,
+          errors: 0,
+        }),
+      );
+      expect(updateReport).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          lessonsAdded: 0,
+          lessonsSuperseded: 0,
+          report: expect.objectContaining({
+            added: [],
+            superseded: [],
+            skipped: [],
+            unchanged: 5, // one active lesson more than the report says
+          }),
+        }),
+      );
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'curate-lessons',
+        expect.objectContaining({ status: 'ok', lessonsAdded: 0 }),
+      );
+    });
+
+    it('known gap, owner decision 2026-12-06: a run whose only write is a supersede with no target reports error and "no lesson landed"', async () => {
+      // Two lessons in one review: the first is the no-target supersede and is
+      // inserted; the second decision is malformed. The run counts one error
+      // and no landed lesson, so it alerts although a row was written.
+      queueSql([
+        [{ count: 5 }],
+        [
+          makeReview({
+            full_response: {
+              review: { lessonsLearned: ['lesson one', 'lesson two'] },
+            },
+          }),
+        ],
+        [{ id: 10 }],
+        [{ id: 43 }],
+      ]);
+      mockStream
+        .mockReturnValueOnce({
+          finalMessage: vi.fn().mockResolvedValue(
+            makeCurationResponse(
+              makeAddDecision({
+                action: 'supersede',
+                supersedes_id: null,
+              }),
+            ),
+          ),
+        })
+        .mockReturnValueOnce({
+          finalMessage: vi.fn().mockResolvedValue({
+            content: [{ type: 'text', text: 'not json' }],
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }),
+        });
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(countOf('INSERT INTO lessons')).toBe(1);
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'curate-lessons',
+        expect.objectContaining({
+          status: 'error',
+          lessonsAdded: 0,
+          lessonsSuperseded: 0,
+          errors: 1,
+        }),
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'curate-lessons: no lesson landed',
+        expect.objectContaining({ level: 'error' }),
+      );
+    });
+
+    // ── A write that fails with something that is not an Error ──
+
+    it('records an unknown DB error and reports error when the transaction rejects with a string', async () => {
+      queueSql([[{ count: 5 }], [makeReview()], [{ id: 10 }], [{ id: 42 }]]);
+      mockStreamResponse(makeCurationResponse(makeAddDecision()));
+      mockTransaction.mockRejectedValueOnce('db string error');
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(Sentry.setTag).toHaveBeenCalledWith('cron.job', 'curate-lessons');
+      expect(Sentry.captureException).toHaveBeenCalledWith(
+        'db string error',
+        expect.objectContaining({
+          tags: { stage: 'review-db-write', reviewId: '100' },
+        }),
+      );
+      expect(updateReport).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          lessonsAdded: 0,
+          report: expect.objectContaining({
+            errors: [
+              {
+                text: 'Review ID 100',
+                error: 'Unknown DB error',
+                sourceAnalysisId: 100,
+              },
+            ],
+          }),
+        }),
+      );
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'curate-lessons',
+        expect.objectContaining({ status: 'error', errors: 1 }),
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+    });
+
+    // ── Claude's reply carries thinking blocks ──
+
+    it('reads the decision from the text blocks and ignores thinking blocks', async () => {
+      queueSql([[{ count: 5 }], [makeReview()], [{ id: 10 }], [{ id: 42 }]]);
+      mockStreamResponse({
+        content: [
+          {
+            type: 'thinking',
+            thinking: 'weighing the options',
+            signature: 's',
+          },
+          {
+            type: 'text',
+            text: '{"action":"add","reason":"r","supersedes_id":null,',
+          },
+          { type: 'text', text: '"tags":["a"],"category":"flow"}' },
+        ],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      });
+
+      const res = mockResponse();
+      await handler(makeAuthedRequest(), res);
+
+      expect(getCompleteEvent(res)).toEqual(
+        expect.objectContaining({ lessonsAdded: 1, errors: 0 }),
+      );
     });
   });
 });

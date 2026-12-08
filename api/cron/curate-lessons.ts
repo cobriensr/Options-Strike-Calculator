@@ -396,7 +396,8 @@ export default withCronCheckin('curate-lessons', async (req, res) => {
           const preAllocated: {
             lesson: PreparedLesson;
             newId: number;
-            oldText?: string;
+            /** The superseded lesson's text; '' when there is none to read. */
+            oldText: string;
           }[] = [];
 
           for (const lesson of writeActions) {
@@ -407,7 +408,7 @@ export default withCronCheckin('curate-lessons', async (req, res) => {
             );
             const newId = Number(seqRows[0]!.id);
 
-            let oldText: string | undefined;
+            let oldText = '';
             if (
               lesson.decision.action === 'supersede' &&
               lesson.decision.supersedes_id != null
@@ -484,7 +485,7 @@ export default withCronCheckin('curate-lessons', async (req, res) => {
             ) {
               superseded.push({
                 id: lesson.decision.supersedes_id,
-                oldText: oldText ?? '',
+                oldText,
                 supersededBy: newId,
                 reason: lesson.decision.reason,
               });
@@ -682,7 +683,7 @@ Respond with JSON:
 
   // Extract text content (skip thinking blocks)
   const textBlocks = response.content.filter((block) => block.type === 'text');
-  let rawText = textBlocks.map((b) => ('text' in b ? b.text : '')).join('');
+  let rawText = textBlocks.map((b) => b.text).join('');
 
   // Strip markdown code fences if Claude wraps the JSON
   rawText = rawText.trim();
