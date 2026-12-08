@@ -1,6 +1,7 @@
 // @vitest-environment node
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 
 // ── Sentry mock (must come before importing the module under test) ──
 
@@ -156,6 +157,81 @@ describe('analyze-calibration.ts', () => {
         'parseAnalysis: unrecognized shape',
       );
     });
+  });
+});
+
+describe('calibration examples — no raw ES-SPX basis reading (2026-12-07)', () => {
+  // ES trades +10 to +60 pts above SPX by its carry, and the prompt now reads
+  // the basis as a change since the 8:30-8:34 CT reference. Worked examples
+  // that judged the raw size (the old ±2 / >5 pts bands) would teach the
+  // model the rule the prompt just dropped.
+  const MODES = ['entry', 'midday', 'review'] as const;
+
+  const outputSchema = z.looseObject({
+    chartConfidence: z.record(
+      z.string(),
+      z.looseObject({ signal: z.string(), confidence: z.string() }),
+    ),
+    risks: z.array(z.string()),
+  });
+
+  // The example embeds the parsed analysis through JSON.stringify, so the
+  // rendered text after "Correct output:" parses back to the same JSON.
+  const rendered = (mode: string) => {
+    const example = getCalibrationExample(mode);
+    const marker = 'Correct output:\n';
+    const start = example.indexOf(marker);
+    const end = example.lastIndexOf('\n</calibration_example>');
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    return outputSchema.parse(
+      JSON.parse(example.slice(start + marker.length, end)),
+    );
+  };
+
+  it.each(MODES)('%s example still renders a parseable analysis', (mode) => {
+    expect(Object.keys(rendered(mode).chartConfidence)).toHaveLength(16);
+  });
+
+  it.each(MODES)(
+    '%s example carries none of the raw-basis passages',
+    (mode) => {
+      const example = getCalibrationExample(mode);
+      for (const passage of [
+        '±2 range',
+        'STRESS (>5 pts)',
+        'ES-SPX BASIS STRESS',
+        '+41.75 pts is elevated',
+        'flagged as STRESS',
+      ]) {
+        expect(example).not.toContain(passage);
+      }
+      // No example mentions the basis at all: the prompt reads it only from
+      // the new line. A refresh that quotes the new-format line on purpose
+      // must relax this.
+      expect(example).not.toMatch(/\bbasis\b/i);
+    },
+  );
+
+  it.each([
+    ['entry', 'RISK_OFF', 'MODERATE'],
+    ['midday', 'RISK_OFF', 'HIGH'],
+    ['review', 'MIXED', 'LOW'],
+  ] as const)(
+    '%s example keeps its futuresContext signal and confidence',
+    (mode, signal, confidence) => {
+      const { futuresContext } = rendered(mode).chartConfidence;
+      expect(futuresContext).toMatchObject({ signal, confidence });
+    },
+  );
+
+  it('midday risks run on from the Lesson 11 risk to the volume GEX risk', () => {
+    const { risks } = rendered('midday');
+    const next = risks.findIndex((r) => r.startsWith('VOLUME GEX WORSENING'));
+    expect(next).toBeGreaterThan(0);
+    expect(risks[next - 1]).toContain(
+      'Per Lesson 11, if VIX1D continues rising, the inversion thesis weakens.',
+    );
   });
 });
 
