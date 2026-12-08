@@ -15,6 +15,7 @@ vi.mock('../_lib/db.js', () => ({
 
 import {
   getPreviousRecommendation,
+  getPriorSettlement,
   saveAnalysis,
 } from '../_lib/db-analyses.js';
 import { getDb } from '../_lib/db.js';
@@ -236,5 +237,91 @@ describe('getPreviousRecommendation', () => {
       'Entry 1 (recommended): IRON CONDOR 10Δ at 50% — ',
     );
     expect(out).not.toContain('undefined');
+  });
+});
+
+describe('getPriorSettlement', () => {
+  beforeEach(() => {
+    vi.mocked(getDb).mockReset();
+  });
+
+  it('returns the stored settlement of the prior trading day', async () => {
+    const tag = mockSqlReturning([{ settlement: 7182.73 }]);
+
+    expect(await getPriorSettlement('2026-11-27')).toBe(7182.73);
+
+    expect(tag).toHaveBeenCalledTimes(1);
+    const text = (tag.mock.calls[0]![0] as readonly string[]).join('$?');
+    expect(text).toMatch(/FROM\s+outcomes/);
+    expect(text).toMatch(/settlement::float8/);
+  });
+
+  // The date bound into the query is the prior trading day, so a weekend or a
+  // closed day between the two dates is skipped.
+  it.each([
+    ['across a weekend (Monday)', '2026-12-07', '2026-12-04'],
+    ['across a weekend (Monday, 12-14)', '2026-12-14', '2026-12-11'],
+    [
+      'across a holiday (the day after Thanksgiving)',
+      '2026-11-27',
+      '2026-11-25',
+    ],
+    [
+      'across a Monday holiday (the day after Labor Day)',
+      '2026-09-08',
+      '2026-09-04',
+    ],
+    ['an ordinary weekday', '2026-12-03', '2026-12-02'],
+  ])(
+    'reads the row of the prior trading day %s',
+    async (_label, date, prior) => {
+      const tag = mockSqlReturning([{ settlement: 6900 }]);
+
+      await getPriorSettlement(date);
+
+      expect(tag.mock.calls[0]!.slice(1)).toEqual([prior]);
+    },
+  );
+
+  it('returns null when outcomes has no row for that day', async () => {
+    mockSqlReturning([]);
+
+    expect(await getPriorSettlement('2026-12-07')).toBeNull();
+  });
+
+  // settlement is a nullable column, and a print at or below zero is not a
+  // price: the gap line divides by it.
+  it.each([
+    ['NULL', null],
+    ['zero', 0],
+    ['negative', -7182.73],
+    ['NaN', Number.NaN],
+    // float8 holds Infinity, and a NUMERIC does from Postgres 14.
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['text', '7182.73'],
+  ])('returns null when the stored settlement is %s', async (_label, value) => {
+    mockSqlReturning([{ settlement: value }]);
+
+    expect(await getPriorSettlement('2026-12-07')).toBeNull();
+  });
+
+  it('rejects when the query rejects', async () => {
+    const failure = new Error('outcomes unreachable');
+    const tag = vi.fn().mockRejectedValueOnce(failure);
+    vi.mocked(getDb).mockReturnValue(
+      tag as unknown as ReturnType<typeof getDb>,
+    );
+
+    await expect(getPriorSettlement('2026-12-07')).rejects.toBe(failure);
+  });
+
+  it('rejects for a date that is not YYYY-MM-DD, without querying', async () => {
+    const tag = mockSqlReturning([]);
+
+    await expect(getPriorSettlement('not-a-date')).rejects.toThrow(
+      /priorTradingDay/,
+    );
+
+    expect(tag).not.toHaveBeenCalled();
   });
 });

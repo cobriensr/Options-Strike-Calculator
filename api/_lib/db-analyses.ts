@@ -1,11 +1,13 @@
 /**
  * Analysis-related database operations.
  *
- * Handles saving Claude analysis responses and fetching previous
- * recommendations for analysis continuity.
+ * Handles saving Claude analysis responses, fetching previous
+ * recommendations for analysis continuity, and reading the prior day's
+ * settlement.
  */
 
 import { getDb, withDbRetry } from './db.js';
+import { priorTradingDay } from '../../src/data/marketHours.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
 
 // ============================================================
@@ -173,6 +175,41 @@ export async function insertOutcomeIfMissing(
     10_000,
   );
   return inserted.length > 0;
+}
+
+/**
+ * The SPX settlement stored for the trading day before `analysisDate`: the
+ * previous close the overnight gap is measured from when the client sent none.
+ * Null when that day has no row, no settlement, or one that is not a price
+ * above zero (the gap line divides by it). `fetch-outcomes` writes the row at
+ * 20:25 and 21:25 UTC, so it is there by the next morning.
+ *
+ * It rejects on a database error, and on a date that is not YYYY-MM-DD
+ * (`priorTradingDay` throws), so the caller can tell "no row" from "the read
+ * failed".
+ */
+export async function getPriorSettlement(
+  analysisDate: string,
+): Promise<number | null> {
+  const priorDate = priorTradingDay(analysisDate);
+  const sql = getDb();
+
+  const rows = await withDbRetry(
+    () => sql`
+    SELECT settlement::float8 AS settlement
+    FROM outcomes
+    WHERE date = ${priorDate}
+    LIMIT 1
+  `,
+    2,
+    10_000,
+  );
+  const settlement = rows[0]?.settlement;
+  return typeof settlement === 'number' &&
+    Number.isFinite(settlement) &&
+    settlement > 0
+    ? settlement
+    : null;
 }
 
 // ============================================================
