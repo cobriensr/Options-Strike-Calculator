@@ -40,7 +40,13 @@ export interface SpxCandle1m {
   close: number;
   volume: number;
   spxSchwabPrice: number | null; // Schwab SPX price recorded live on older rows
-  /** Where the bar came from; null is an older row not yet classified (#216). */
+  /** The session the bar belongs to: pre-market, regular or post-market. */
+  marketTime: 'pr' | 'r' | 'po';
+  /**
+   * Where the bar came from. Null marks a row written before the December
+   * 2026 switch to Schwab's bars (#216): an SPY-times-ratio estimate that can
+   * be off by 10-25 points or more at session highs and lows.
+   */
   source: BarSource | null;
 }
 
@@ -64,7 +70,7 @@ export async function getSpxCandles(
   if (from && to) {
     rows = await withDbRetry(
       () => db`
-        SELECT timestamp, open, high, low, close, volume, spx_schwab_price, source
+        SELECT timestamp, open, high, low, close, volume, spx_schwab_price, market_time, source
         FROM index_candles_1m
         WHERE symbol = 'SPX' AND date = ${date} AND timestamp >= ${from} AND timestamp <= ${to}
         ORDER BY timestamp ASC
@@ -76,7 +82,7 @@ export async function getSpxCandles(
   } else if (from) {
     rows = await withDbRetry(
       () => db`
-        SELECT timestamp, open, high, low, close, volume, spx_schwab_price, source
+        SELECT timestamp, open, high, low, close, volume, spx_schwab_price, market_time, source
         FROM index_candles_1m
         WHERE symbol = 'SPX' AND date = ${date} AND timestamp >= ${from}
         ORDER BY timestamp ASC
@@ -88,7 +94,7 @@ export async function getSpxCandles(
   } else if (to) {
     rows = await withDbRetry(
       () => db`
-        SELECT timestamp, open, high, low, close, volume, spx_schwab_price, source
+        SELECT timestamp, open, high, low, close, volume, spx_schwab_price, market_time, source
         FROM index_candles_1m
         WHERE symbol = 'SPX' AND date = ${date} AND timestamp <= ${to}
         ORDER BY timestamp ASC
@@ -100,7 +106,7 @@ export async function getSpxCandles(
   } else {
     rows = await withDbRetry(
       () => db`
-        SELECT timestamp, open, high, low, close, volume, spx_schwab_price, source
+        SELECT timestamp, open, high, low, close, volume, spx_schwab_price, market_time, source
         FROM index_candles_1m
         WHERE symbol = 'SPX' AND date = ${date}
         ORDER BY timestamp ASC
@@ -120,6 +126,8 @@ export async function getSpxCandles(
     volume: Number(r.volume),
     spxSchwabPrice:
       r.spx_schwab_price != null ? Number(r.spx_schwab_price) : null,
+    // TEXT NOT NULL with a CHECK ('pr', 'r', 'po'): Neon returns a plain string.
+    marketTime: r.market_time as SpxCandle1m['marketTime'],
     // TEXT NULL with a CHECK (#216): Neon returns a plain string or null.
     source: r.source as BarSource | null,
   }));
@@ -255,9 +263,9 @@ export async function executeDbTool(
 
         const lines: string[] = [
           `SPX 1-minute candles (${rows.length} rows, ordered by timestamp ASC):`,
-          "  Note: a bar with source 'schwab' is Schwab's own SPX bar. A bar with source 'etf_live' or 'etf_fit' is an SPY bar times a ratio, an estimate that can differ from SPX by a few points; NULL is an older row not yet classified.",
-          '  [Schwab SPX close: …], when present, is the Schwab SPX price recorded live on older rows.',
-          '  timestamp (ET) | open | high | low | close | volume | source',
+          "  Note: a bar with source 'schwab' is Schwab's own SPX bar. A bar with source 'etf_live' or 'etf_fit' is an SPY bar times a ratio, an estimate that can differ from SPX by a few points. NULL marks a row written before the December 2026 switch to Schwab's bars: an SPY-times-ratio estimate that can be off by 10-25 points or more at session highs and lows. Rows with market_time 'pr' or 'po' are pre- and post-market estimates.",
+          '  [Schwab SPX close: …], when present, is spx_schwab_price: the Schwab SPX price recorded live on older rows.',
+          '  timestamp (ET) | open | high | low | close | volume | market_time | source',
         ];
 
         for (const c of rows) {
@@ -272,7 +280,7 @@ export async function executeDbTool(
               ? `  [Schwab SPX close: ${c.spxSchwabPrice.toFixed(2)}]`
               : '';
           lines.push(
-            `  ${time} | ${c.open.toFixed(2)} | ${c.high.toFixed(2)} | ${c.low.toFixed(2)} | ${c.close.toFixed(2)} | ${c.volume} | ${c.source ?? 'NULL'}${schwabSuffix}`,
+            `  ${time} | ${c.open.toFixed(2)} | ${c.high.toFixed(2)} | ${c.low.toFixed(2)} | ${c.close.toFixed(2)} | ${c.volume} | ${c.marketTime} | ${c.source ?? 'NULL'}${schwabSuffix}`,
           );
         }
 
