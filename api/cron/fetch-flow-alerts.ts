@@ -182,8 +182,20 @@ export default withCronInstrumentation(
     }
 
     if (insertable.length === 0) {
+      // Every row malformed means UW changed its payload and ingestion has
+      // stopped, so this is not a clean success. The fixed fingerprint groups
+      // the ~480 runs a day that hit it into one Sentry issue.
+      Sentry.captureMessage(
+        'fetch-flow-alerts: every UW row dropped as malformed',
+        {
+          level: 'warning',
+          fingerprint: ['fetch-flow-alerts-all-rows-malformed'],
+          extra: { fetched: alerts.length, dropped },
+        },
+      );
       return {
-        status: 'success',
+        status: 'partial',
+        message: 'every UW row was malformed',
         metadata: {
           fetched: alerts.length,
           inserted: 0,
@@ -196,6 +208,7 @@ export default withCronInstrumentation(
     //    is all-or-nothing; the pre-insert filter above guards against a bad
     //    row aborting the batch.
     let inserted = 0;
+    let writeFailed = false;
     try {
       const results = await withDbRetry(
         () =>
@@ -242,6 +255,7 @@ export default withCronInstrumentation(
         'fetch-flow-alerts batch insert failed',
       );
       inserted = 0;
+      writeFailed = true;
     }
 
     logger.info(
@@ -249,8 +263,11 @@ export default withCronInstrumentation(
       'fetch-flow-alerts completed',
     );
 
+    // A failed write is an error (R4), never a success. The Sentry capture
+    // above stays; the next tick re-reads MAX(created_at), so nothing is lost.
     return {
-      status: 'success',
+      status: writeFailed ? 'error' : 'success',
+      ...(writeFailed && { message: 'batch insert failed' }),
       metadata: {
         fetched: alerts.length,
         inserted,

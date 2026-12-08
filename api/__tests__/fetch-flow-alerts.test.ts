@@ -15,7 +15,11 @@ vi.mock('../_lib/db.js', () => ({
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
-  Sentry: { captureException: vi.fn(), setTag: vi.fn() },
+  Sentry: {
+    captureException: vi.fn(),
+    captureMessage: vi.fn(),
+    setTag: vi.fn(),
+  },
 }));
 
 vi.mock('../_lib/logger.js', () => ({
@@ -39,6 +43,7 @@ import handler, {
   type UwFlowAlert,
 } from '../cron/fetch-flow-alerts.js';
 import { Sentry } from '../_lib/sentry.js';
+import logger from '../_lib/logger.js';
 
 // ── Fixtures ─────────────────────────────────────────────────
 
@@ -416,14 +421,73 @@ describe('fetch-flow-alerts handler', () => {
     expect(mockTxn).toHaveBeenCalledTimes(1);
   });
 
-  // ── Transaction failure → soft-degrade to inserted:0 ───────
+  // ── Transaction failure → status error (R4) ────────────────
 
-  it('returns inserted:0 and captures to Sentry when the transaction throws', async () => {
+  it('reports status error, not success, and captures to Sentry when the transaction throws', async () => {
     mockSql.mockResolvedValueOnce([{ max_created_at: null }]);
     mockUwFetch.mockResolvedValueOnce([
       makeAlert({ option_chain: 'SPXW260415C06900000' }),
     ]);
-    mockTransaction.mockRejectedValueOnce(new Error('neon blip'));
+    const blip = new Error('neon blip');
+    mockTransaction.mockRejectedValueOnce(blip);
+
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    // The run answers 200 (the wrapper's shape) but says it failed: the next
+    // tick re-reads MAX(created_at), so nothing is lost, yet the check-in and
+    // the Axiom event must go red.
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      job: 'fetch-flow-alerts',
+      status: 'error',
+      message: 'batch insert failed',
+      fetched: 1,
+      inserted: 0,
+      dropped: 0,
+    });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(blip);
+    expect(logger.warn).toHaveBeenCalledWith(
+      { err: blip, fetched: 1, insertable: 1 },
+      'fetch-flow-alerts batch insert failed',
+    );
+  });
+
+  // ── Upstream failure (R4) ──────────────────────────────────
+
+  it('answers 500, captures the upstream error and inserts nothing when the UW fetch throws', async () => {
+    mockSql.mockResolvedValueOnce([{ max_created_at: null }]);
+    const outage = new Error('UW 503');
+    mockUwFetch.mockRejectedValueOnce(outage);
+
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toMatchObject({ job: 'fetch-flow-alerts' });
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(Sentry.captureException).toHaveBeenCalledWith(outage);
+    expect(mockTransaction).not.toHaveBeenCalled();
+    expect(mockTxn).not.toHaveBeenCalled();
+  });
+
+  // ── The MAX(created_at) read ───────────────────────────────
+
+  it('serializes a Date max_created_at (the real driver shape) to its ISO string for newer_than', async () => {
+    // A TIMESTAMPTZ MAX comes back from Neon as a Date, not a string.
+    mockSql.mockResolvedValueOnce([
+      { max_created_at: new Date('2026-04-14T19:40:00.000Z') },
+    ]);
+    mockUwFetch.mockResolvedValueOnce([]);
 
     const req = mockRequest({
       method: 'GET',
@@ -433,7 +497,81 @@ describe('fetch-flow-alerts handler', () => {
     await handler(req, res);
 
     expect(res._status).toBe(200);
-    expect(res._json).toMatchObject({ fetched: 1, inserted: 0 });
-    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(mockUwFetch).toHaveBeenCalledTimes(1);
+    const calledPath = mockUwFetch.mock.calls[0]![1] as string;
+    expect(calledPath).toContain(
+      `newer_than=${encodeURIComponent('2026-04-14T19:40:00.000Z')}`,
+    );
+    expect(calledPath).not.toContain('older_than=');
+  });
+
+  // ── Every UW row malformed → partial + one grouped warning ─
+
+  it('reports partial and raises one grouped Sentry warning when every UW row misses a NOT NULL field', async () => {
+    mockSql.mockResolvedValueOnce([{ max_created_at: null }]);
+    mockUwFetch.mockResolvedValueOnce([
+      makeAlert({ option_chain: undefined as unknown as string }),
+      makeAlert({ ticker: undefined as unknown as string }),
+    ]);
+
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    // A UW payload change that drops every row on every minute's run: partial
+    // (not a clean success), with one fixed-fingerprint warning so ~480 runs a
+    // day group into one Sentry issue.
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      job: 'fetch-flow-alerts',
+      status: 'partial',
+      message: 'every UW row was malformed',
+      fetched: 2,
+      inserted: 0,
+      dropped: 2,
+    });
+    // No INSERT ran: the early return keeps an empty batch out of the
+    // transaction.
+    expect(mockTransaction).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      { dropped: 2, fetched: 2 },
+      'fetch-flow-alerts dropped malformed rows (missing NOT NULL field)',
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'fetch-flow-alerts: every UW row dropped as malformed',
+      {
+        level: 'warning',
+        fingerprint: ['fetch-flow-alerts-all-rows-malformed'],
+        extra: { fetched: 2, dropped: 2 },
+      },
+    );
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+
+  it('keeps status success and raises no warning when only some rows are malformed', async () => {
+    mockSql.mockResolvedValueOnce([{ max_created_at: null }]);
+    mockUwFetch.mockResolvedValueOnce([
+      makeAlert({ option_chain: 'SPXW260415C06900000' }),
+      makeAlert({ ticker: undefined as unknown as string }),
+    ]);
+
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._json).toMatchObject({
+      status: 'success',
+      fetched: 2,
+      inserted: 1,
+      dropped: 1,
+    });
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
   });
 });
