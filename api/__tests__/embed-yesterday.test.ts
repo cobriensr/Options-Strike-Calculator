@@ -325,6 +325,20 @@ describe('embed-yesterday handler', () => {
     expect(mockedUpsert).not.toHaveBeenCalled();
   });
 
+  it('names a Postgres summary read that rejects with a non-Error by its text, and still fails the run', async () => {
+    mockedFetchSummaryPg.mockRejectedValueOnce('pg down');
+
+    const res = mockResponse();
+    await handler(cronReq(), res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toMatchObject({ date: '2026-04-21', error: 'pg down' });
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(Sentry.captureException).toHaveBeenCalledWith('pg down');
+    expect(mockedEmbed).not.toHaveBeenCalled();
+    expect(mockedUpsert).not.toHaveBeenCalled();
+  });
+
   it('fails the run when the VIX read is rejected, before embedding', async () => {
     fullDay();
     mockedFetchVix.mockRejectedValueOnce(new Error('outcomes read failed'));

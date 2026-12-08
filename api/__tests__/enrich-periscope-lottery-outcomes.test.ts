@@ -92,9 +92,9 @@ function callFire(id: number | string, fireTime: string) {
 interface AggOverrides {
   tape_live?: boolean;
   horizon_ticks?: number;
-  peak_px?: string | null;
+  peak_px?: string | number | null;
   peak_time?: string | Date | null;
-  eod_close_px?: string | null;
+  eod_close_px?: string | number | null;
 }
 
 /**
@@ -257,6 +257,102 @@ describe('enrich-periscope-lottery-outcomes cron', () => {
     expect(params[4]).toEqual([0.2]); // eod_close_px
     expect(params[5]).toEqual([-1]); // no print in the hold window
     expect(params[6]?.[0]).toBeCloseTo(1, 6); // (0.20 - 0.10) / 0.10
+  });
+
+  /**
+   * Run one fire (SELECT, per-fire aggregate read, batched UPDATE) and return
+   * the bind values of the read and of the UPDATE. The 5/18 fire's column
+   * types are the variable: the Neon driver hands back TIMESTAMPTZ as a Date,
+   * and NUMERIC as a string.
+   */
+  async function enrichOnce(
+    fire: Record<string, unknown>,
+    aggregate: ReturnType<typeof agg>,
+  ) {
+    mockSql.mockReset();
+    mockSql.mockResolvedValueOnce([fire]); // 1: SELECT unenriched
+    mockSql.mockResolvedValueOnce([aggregate]); // 2: per-fire aggregate read
+    mockSql.mockResolvedValueOnce([]); // 3: batched UPDATE
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      rows: 1,
+      updated: 1,
+    });
+    expect(mockSql).toHaveBeenCalledTimes(3);
+    return { read: sqlCall(1).values, update: sqlCall(2).values };
+  }
+
+  const AS_STRINGS = () =>
+    enrichOnce(
+      SAMPLE_FIRE,
+      traded(1, '25.0000', '2026-05-18T19:01:47Z', '0.0500'),
+    );
+
+  /** The 5/18 reproduction's expected UPDATE values, for either input shape. */
+  function expectReproductionUpdate(update: unknown[]) {
+    const params = update as unknown[][];
+    expect(params[0]).toEqual([1]);
+    expect(params[1]).toEqual([25]);
+    expect(params[3]).toEqual(['2026-05-18T19:01:47.000Z']);
+    expect(params[4]).toEqual([0.05]);
+  }
+
+  it('reads fire_time and peak_time that arrive as Date objects (the Neon TIMESTAMPTZ shape) the same as ISO strings', async () => {
+    const asStrings = await AS_STRINGS();
+    const asDates = await enrichOnce(
+      { ...SAMPLE_FIRE, fire_time: new Date('2026-05-18T18:43:12Z') },
+      agg(1, {
+        horizon_ticks: 3,
+        peak_px: '25.0000',
+        peak_time: new Date('2026-05-18T19:01:47Z'),
+        eod_close_px: '0.0500',
+      }),
+    );
+
+    // The read's bind arrays and the UPDATE's come out identical, and they
+    // hold the right values (not two matching blanks).
+    expect(asDates.read).toEqual(asStrings.read);
+    expect(asDates.update).toEqual(asStrings.update);
+    expectReproductionUpdate(asDates.update);
+  });
+
+  it('reads prices that arrive as JS numbers the same as numeric strings', async () => {
+    // The driver returns NUMERIC as a string, but a cast, a driver upgrade or
+    // a ::float8 in the SELECT would hand back numbers: entry_px, peak_px and
+    // eod_close_px must read the same either way.
+    const asStrings = await AS_STRINGS();
+    const asNumbers = await enrichOnce(
+      { ...SAMPLE_FIRE, entry_px: 0.1 },
+      agg(1, {
+        horizon_ticks: 3,
+        peak_px: 25,
+        peak_time: '2026-05-18T19:01:47Z',
+        eod_close_px: 0.05,
+      }),
+    );
+
+    expect(asNumbers.read).toEqual(asStrings.read);
+    expect(asNumbers.update).toEqual(asStrings.update);
+    expectReproductionUpdate(asNumbers.update);
+  });
+
+  it('skips a fire whose entry_px is NULL, with no read and no UPDATE, even though the SELECT already filters those out', async () => {
+    // A row the SELECT's `entry_px IS NOT NULL` should have kept out; the
+    // pre-pass must still not price it.
+    mockSql.mockResolvedValueOnce([{ ...SAMPLE_FIRE, entry_px: null }]);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      rows: 0,
+      updated: 0,
+      skipped: 1,
+    });
   });
 
   it('skips fires with zero entry_px (in-loop guard, since SELECT only filters NULL)', async () => {

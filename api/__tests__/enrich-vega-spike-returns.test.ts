@@ -31,9 +31,26 @@ vi.mock('../_lib/api-helpers.js', () => ({
   cronGuard: mockCronGuard,
 }));
 
+// The real offset probe, spied so one test can make it answer null.
+vi.mock('../../src/utils/timezone.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/utils/timezone.js')>();
+  return {
+    ...actual,
+    etWallClockToUtcIso: vi.fn(actual.etWallClockToUtcIso),
+  };
+});
+
 import handler from '../cron/enrich-vega-spike-returns.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 import { reportCronRun } from '../_lib/axiom.js';
+import { etWallClockToUtcIso } from '../../src/utils/timezone.js';
+
+// The real offset probe, for the one test that lets its first answer through
+// and turns the second into null.
+const { etWallClockToUtcIso: realEtWallClockToUtcIso } = await vi.importActual<
+  typeof import('../../src/utils/timezone.js')
+>('../../src/utils/timezone.js');
 
 // ── Fixtures ──────────────────────────────────────────────────
 
@@ -620,6 +637,122 @@ describe('enrich-vega-spike-returns handler', () => {
       expect(pendingCall.slice(1)).toEqual([bound]);
     },
   );
+
+  it('falls back to now as the re-select bound when the ET midnight cannot be resolved', async () => {
+    // During the session the bound is ET midnight today. If the offset probe
+    // gives no answer for it, the run still has to bound the read: now is the
+    // safe side, since a row stays selected until its EoD is written.
+    vi.setSystemTime(new Date('2026-04-27T17:00:00.000Z'));
+    vi.mocked(etWallClockToUtcIso)
+      .mockImplementationOnce(realEtWallClockToUtcIso) // the session close
+      .mockReturnValueOnce(null); // ET midnight today
+    mockSql.mockResolvedValueOnce([]);
+
+    await handler(AUTHORIZED_REQ(), mockResponse());
+
+    expect(mockSql.mock.calls[0]!.slice(1)).toEqual([
+      '2026-04-27T17:00:00.000Z',
+    ]);
+  });
+
+  // ── Degenerate candle data and calendar edges ──────────────
+
+  const SPIKE = '2026-04-27T16:00:00.000Z';
+
+  it('writes null for EoD, and the 5/15/30 returns it has, when the EoD close is NaN', async () => {
+    // Postgres NUMERIC can hold 'NaN', which parseFloat turns into NaN.
+    fakeDb(pendingRow({ timestamp: SPIKE }), [
+      { timestamp: SPIKE, close: 100 },
+      { timestamp: '2026-04-27T16:05:00.000Z', close: 100.5 },
+      { timestamp: '2026-04-27T16:15:00.000Z', close: 101 },
+      { timestamp: '2026-04-27T16:30:00.000Z', close: 101.5 },
+      { timestamp: '2026-04-27T19:59:00.000Z', close: Number.NaN },
+    ]);
+
+    const res = mockResponse();
+    await handler(AUTHORIZED_REQ(), res);
+
+    const [r5, r15, r30, rEod] = updateValues();
+    expect(r5).toBeCloseTo(0.005, 10);
+    expect(r15).toBeCloseTo(0.01, 10);
+    expect(r30).toBeCloseTo(0.015, 10);
+    expect(rEod).toBeNull();
+    expect(eodLookupRan()).toBe(true);
+    expect(res._json).toMatchObject({ enriched: 1, failed: 0 });
+  });
+
+  it('writes only nulls, not Infinity or NaN, when the anchor close is zero', async () => {
+    fakeDb(pendingRow({ timestamp: SPIKE }), [
+      { timestamp: SPIKE, close: 0 },
+      { timestamp: '2026-04-27T16:05:00.000Z', close: 100.5 },
+      { timestamp: '2026-04-27T16:15:00.000Z', close: 101 },
+    ]);
+
+    const res = mockResponse();
+    await handler(AUTHORIZED_REQ(), res);
+
+    // The EoD lookup finds a bar (101), so rEod is null only because of the
+    // zero anchor.
+    expect(eodLookupRan()).toBe(true);
+    expect(updateValues()).toEqual([null, null, null, null, 1]);
+    expect(res._json).toMatchObject({ enriched: 1, skippedNoCandles: 0 });
+  });
+
+  it('treats a candle whose close does not parse as missing: its return is null and the rest are written', async () => {
+    fakeDb(pendingRow({ timestamp: SPIKE }), [
+      { timestamp: SPIKE, close: 100 },
+      { timestamp: '2026-04-27T16:05:00.000Z', close: Number.NaN },
+      { timestamp: '2026-04-27T16:15:00.000Z', close: 101 },
+    ]);
+
+    const res = mockResponse();
+    await handler(AUTHORIZED_REQ(), res);
+
+    const [r5, r15, r30] = updateValues();
+    expect(r5).toBeNull();
+    expect(r15).toBeCloseTo(0.01, 10);
+    expect(r30).toBeNull();
+    expect(res._json).toMatchObject({ enriched: 1, skippedNoCandles: 0 });
+  });
+
+  it('skips a row, with no UPDATE, when the anchor candle’s close does not parse', async () => {
+    fakeDb(pendingRow({ timestamp: SPIKE }), [
+      { timestamp: SPIKE, close: Number.NaN },
+      { timestamp: '2026-04-27T16:05:00.000Z', close: 100.5 },
+    ]);
+
+    const res = mockResponse();
+    await handler(AUTHORIZED_REQ(), res);
+
+    expect(res._json).toMatchObject({
+      enriched: 0,
+      skippedNoCandles: 1,
+      failed: 0,
+    });
+    expect(
+      mockSql.mock.calls.some((c) =>
+        sqlText(c).includes('UPDATE vega_spike_events'),
+      ),
+    ).toBe(false);
+  });
+
+  it('writes a null EoD for a spike on a day with no session, without looking one up', async () => {
+    // A manually backfilled or misdated row: 2026-04-25 is a Saturday.
+    const saturday = '2026-04-25T15:00:00.000Z';
+    fakeDb(pendingRow({ timestamp: saturday }), [
+      { timestamp: saturday, close: 100 },
+      { timestamp: '2026-04-25T15:05:00.000Z', close: 100.5 },
+    ]);
+
+    const res = mockResponse();
+    await handler(AUTHORIZED_REQ(), res);
+
+    const [r5, , , rEod] = updateValues();
+    expect(r5).toBeCloseTo(0.005, 10);
+    expect(rEod).toBeNull();
+    expect(eodLookupRan()).toBe(false);
+    expect(res._json).toMatchObject({ enriched: 1 });
+  });
 
   // ── 7-day cutoff ───────────────────────────────────────────
 

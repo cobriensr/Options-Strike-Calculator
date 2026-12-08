@@ -140,12 +140,9 @@ function forwardReturn(
 
 // ── Per-row enrichment ──────────────────────────────────────
 
-interface EnrichOutcome {
-  enriched: boolean;
-  skippedNoAnchor: boolean;
-}
-
-async function enrichRow(row: PendingRow): Promise<EnrichOutcome> {
+/** True when the row was written, false when it was skipped for want of an
+ *  anchor candle (the only reason a row is skipped). */
+async function enrichRow(row: PendingRow): Promise<boolean> {
   const sql = getDb();
 
   const anchor = new Date(row.timestamp);
@@ -179,7 +176,7 @@ async function enrichRow(row: PendingRow): Promise<EnrichOutcome> {
   const anchorClose = byIso.get(anchorIso);
   if (anchorClose == null) {
     // Anchor candle missing — skip this row, leave columns NULL.
-    return { enriched: false, skippedNoAnchor: true };
+    return false;
   }
 
   const close5 = byIso.get(t5) ?? null;
@@ -241,7 +238,7 @@ async function enrichRow(row: PendingRow): Promise<EnrichOutcome> {
     10_000,
   );
 
-  return { enriched: true, skippedNoAnchor: false };
+  return true;
 }
 
 // ── Handler ─────────────────────────────────────────────────
@@ -284,11 +281,10 @@ export default withCronInstrumentation(
 
     for (const row of pending) {
       try {
-        const outcome = await enrichRow(row);
-        if (outcome.enriched) {
+        if (await enrichRow(row)) {
           enriched += 1;
           metrics.increment('vega_spike.enriched');
-        } else if (outcome.skippedNoAnchor) {
+        } else {
           skippedNoCandles += 1;
         }
       } catch (err) {
