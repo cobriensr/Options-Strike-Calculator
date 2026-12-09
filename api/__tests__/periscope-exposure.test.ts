@@ -15,7 +15,7 @@
  * periscope-format.test.ts. Here we only verify the handler contract.
  */
 
-import { vi, beforeEach, describe, it, expect } from 'vitest';
+import { vi, beforeEach, afterEach, describe, it, expect } from 'vitest';
 
 const { mockSql, mockGuard, mockSetCacheHeaders, mockIsMarketOpen, mockDone } =
   vi.hoisted(() => ({
@@ -81,6 +81,15 @@ beforeEach(() => {
   mockDone.mockReset();
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** The interpolated values of the n-th tagged-template call. */
+function sqlValues(call = 0): unknown[] {
+  return mockSql.mock.calls[call]!.slice(1);
+}
+
 describe('GET /api/periscope-exposure', () => {
   it('returns no_spot when neither query nor DB yields a spot', async () => {
     // fetchSpxSpot returns []. fetchAvailableSlots returns [].
@@ -98,7 +107,7 @@ describe('GET /api/periscope-exposure', () => {
 
   it('returns no_slot when spot is available but no periscope rows exist', async () => {
     mockSql
-      // fetchSpxSpot — spot from index_candles_1m
+      // fetchSpxSpot — spot from index_price_at
       .mockResolvedValueOnce([{ close: '7337.07' }])
       // fetchAvailableSlots — no slots yet
       .mockResolvedValueOnce([])
@@ -165,6 +174,21 @@ describe('GET /api/periscope-exposure', () => {
     expect(body.availableSlots).toHaveLength(2);
   });
 
+  it('reads the live spot at the current time when no time is given', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-05-08T13:41:07.123Z'));
+    mockSql
+      .mockResolvedValueOnce([{ close: '7337.07' }]) // fetchSpxSpot
+      .mockResolvedValueOnce([]) // fetchAvailableSlots
+      .mockResolvedValueOnce([{ captured_at: null }]); // latest slot
+    const { req, res } = makeReqRes();
+    await handler(req, res as never);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ reason: 'no_slot' });
+    // The spot read is the first query; it binds the session date and now.
+    expect(sqlValues(0)).toEqual(['2026-05-08', '2026-05-08T13:41:07.123Z']);
+  });
+
   it('honors the spot query param over the DB value', async () => {
     mockSql
       // fetchAvailableSlots
@@ -176,7 +200,7 @@ describe('GET /api/periscope-exposure', () => {
     expect(res.statusCode).toBe(200);
     expect((res.body as { reason: string }).reason).toBe('no_slot');
     // 2 calls: availableSlots + slot lookup. The spot query param
-    // short-circuited the index_candles_1m lookup.
+    // short-circuited the index_price_at lookup.
     expect(mockSql).toHaveBeenCalledTimes(2);
   });
 
@@ -228,6 +252,8 @@ describe('GET /api/periscope-exposure', () => {
     });
     await handler(req, res as never);
     expect(res.statusCode).toBe(200);
+    // The spot read binds the picked minute's end, not the current time.
+    expect(sqlValues(0)).toEqual(['2026-05-08', '2026-05-08T19:30:59.999Z']);
     const body = res.body as {
       data: { capturedAt: string; spot: number };
       availableSlots: string[];

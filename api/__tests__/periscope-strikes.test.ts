@@ -12,7 +12,7 @@
  *   - guard short-circuit
  */
 
-import { vi, beforeEach, describe, it, expect } from 'vitest';
+import { vi, beforeEach, afterEach, describe, it, expect } from 'vitest';
 
 const { mockSql, mockGuard, mockSetCacheHeaders, mockIsMarketOpen, mockDone } =
   vi.hoisted(() => ({
@@ -77,6 +77,15 @@ beforeEach(() => {
   mockIsMarketOpen.mockReset();
   mockIsMarketOpen.mockReturnValue(true);
 });
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** The interpolated values of the n-th tagged-template call. */
+function sqlValues(call = 0): unknown[] {
+  return mockSql.mock.calls[call]!.slice(1);
+}
 
 describe('mergeStrikes', () => {
   it('joins gamma + charm by strike, sorted ascending', () => {
@@ -204,6 +213,35 @@ describe('GET /api/periscope-strikes', () => {
     // The loadSlot for prior is NOT called when MAX returns null — locks
     // the contract that loadSlot never runs against a null capturedAt.
     expect(mockSql).toHaveBeenCalledTimes(5);
+  });
+
+  it('reads the live spot at the current time when no time is given', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-05-12T18:41:07.123Z'));
+    mockSql
+      .mockResolvedValueOnce([{ close: '7337.07' }]) // fetchSpxSpot
+      .mockResolvedValueOnce([]) // fetchAvailableSlots
+      .mockResolvedValueOnce([{ captured_at: null }]); // latest slot
+    const { req, res } = makeReqRes();
+    await handler(req, res as never);
+    expect(res.statusCode).toBe(200);
+    expect((res.body as { spot: number }).spot).toBe(7337.07);
+    // The spot read is the first query; it binds the session date and now.
+    expect(sqlValues(0)).toEqual(['2026-05-12', '2026-05-12T18:41:07.123Z']);
+  });
+
+  it('reads the spot at the picked time, not the current time, when one is given', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-05-13T15:00:00.000Z'));
+    mockSql
+      .mockResolvedValueOnce([{ close: '7337.07' }]) // fetchSpxSpot
+      .mockResolvedValueOnce([]) // fetchAvailableSlots
+      .mockResolvedValueOnce([{ captured_at: null }]); // latest slot
+    // 13:40 CT on 2026-05-12 (CDT = UTC-5) is 18:40Z, rounded up to :59.999.
+    const { req, res } = makeReqRes({ date: '2026-05-12', time: '13:40' });
+    await handler(req, res as never);
+    expect(res.statusCode).toBe(200);
+    expect(sqlValues(0)).toEqual(['2026-05-12', '2026-05-12T18:40:59.999Z']);
   });
 
   it('honors the spot query param over the DB value', async () => {
