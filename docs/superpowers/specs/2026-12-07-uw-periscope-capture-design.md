@@ -37,7 +37,32 @@ phase 2 not started.
   Periscope feed alerts (every event)") emails the owner on every event whose `alert` tag
   starts with `periscope_`, at most once per 30 minutes. It covers the shared-shard event
   too.
-- Still to do: the owner's screenshot parity check.
+- **Parity check passed** (owner screenshots, recorded 2026-12-09):
+  - 08:30 CT, 0DTE: all 28 strikes from 7170 to 7305 match the stored 08:30 gamma. The
+    signs agree, and the magnitudes agree within pixel-reading precision (e.g. 7260
+    +815 read vs +816.4 stored, 7280 −720 vs −718.9). The scale factor is 1: UW's chart
+    and the feed use the same units.
+  - 15:00 CT, set to "Expiry All", so only approximate: near spot, where the 0DTE
+    dominates, the bars match the stored 0DTE (7260 gamma ≈ −45,000 vs −45,026; charm
+    ≈ −909M vs −906M). Each dot matches the stored 14:59 value (7260 ≈ −54,600 vs
+    −54,738). UW's minute label is our `snapshot_ts`, and in the UI's 1m mode a dot is
+    the previous minute.
+- Found in the parity data (one day; check against later sessions):
+  - The 08:28, 08:29 and 08:30 boards are identical, and 08:31 is the first that
+    differs. The 08:30 board is the pre-open board; the first to reflect trading is
+    stamped 08:31 and lands about 08:32:15 CT.
+  - Charm and vanna are 0 at every strike of both expiries until 09:07 CT, then
+    non-zero on every board. UW's chart shows a blank Charm panel at 08:30 too.
+- Positions (owner's required notes, read from the 08:30 chart). Each strike has two
+  bars: their direction is the sign, and their colour is a fixed pair, most likely calls
+  (green) and puts (red). Gamma follows the net of the two at every strike read. The
+  ratio gamma ÷ net position is a smooth bell, from 0.30 at 7170 to about 0.72 at
+  7240–7255 to 0.41 at 7300. It centres near 7245–7250, not the 7234 open.
+  - Net positions can therefore be derived from gamma, given the right spot and an IV
+    per strike.
+  - The call/put split can't be derived: a call and a put at one strike have the same
+    gamma. At 7205, about +433 calls and −303 puts show only as net +130 and gamma +68.
+  - The first study's spec decides both the derivation and whether the split matters.
 
 **Builds on:** `docs/superpowers/specs/uw-periscope-ws-capture-2026-10-29.md` (status
 Plan, never built). That spec's capture phases (P1 migration, P2a plumbing, P2b handler,
