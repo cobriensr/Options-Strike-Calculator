@@ -21,8 +21,10 @@ from uuid import uuid4
 
 import aiohttp
 
+import memory_stats
 import notify
 import socket_stats
+from archive import PeriscopeArchive, archive_config
 from auth import report_weak_secrets
 from bounded import run_bounded
 from channel_registry import handler_class_for_channel
@@ -197,6 +199,70 @@ def _bind_periscope_reconnect(
             break
 
 
+def _start_archive(handlers: dict[str, Handler]) -> PeriscopeArchive | None:
+    """Start the Periscope R2 archive and bind it to every Periscope handler; None when off.
+
+    Off, with one line saying why, when R2 is not configured (no variable set: INFO)
+    or when a configured service has no ``periscope:`` channel (INFO). A partial or
+    malformed set of R2 variables is an error event naming the variables
+    (``alert=periscope_archive_config``): the archive stays off but the feeds boot.
+
+    The archive must never stop the other feeds booting, so the whole body runs inside
+    a ``try``: an exception is reported (``stage=archive_start``), every handler this
+    call bound is unbound and a started archive is stopped, so nothing is left
+    submitting to a half-started one, and None comes back. The archive is built and
+    started before any handler is bound.
+    """
+    archive: PeriscopeArchive | None = None
+    bound: list[PeriscopeHandler] = []
+    try:
+        config, problems = archive_config(
+            {
+                "R2_ACCESS_KEY_ID": settings.r2_access_key_id.get_secret_value(),
+                "R2_SECRET_ACCESS_KEY": settings.r2_secret_access_key.get_secret_value(),
+                "R2_ENDPOINT_URL": settings.r2_endpoint_url,
+                "R2_BUCKET_FULLTAPE": settings.r2_bucket_fulltape,
+            }
+        )
+        if config is None:
+            if problems:
+                capture_message(
+                    "uw-stream periscope archive off: R2 variables missing or invalid",
+                    level="error",
+                    tags={"component": "main", "alert": "periscope_archive_config"},
+                    context={"problems": problems},
+                )
+            else:
+                log.info("periscope archive off: R2 not configured")
+            return None
+        # One instance serves every periscope:<TICKER> channel; bind it once.
+        unique = {id(h): h for h in handlers.values()}.values()
+        periscope = [h for h in unique if isinstance(h, PeriscopeHandler)]
+        if not periscope:
+            log.info("periscope archive off: no periscope channel")
+            return None
+        archive = PeriscopeArchive(config)
+        archive.start()
+        for handler in periscope:
+            handler.archive = archive
+            bound.append(handler)
+        memory_stats.register_gauge("periscope_archive.queued_bytes", archive.queued_bytes)
+        log.info(
+            "periscope archive on",
+            extra={"writer_id": archive.writer_id, "bucket": config.bucket},
+        )
+        return archive
+    except Exception as exc:
+        capture_exception(exc, tags={"component": "main", "stage": "archive_start"})
+        for handler in bound:
+            handler.archive = None
+        if archive is not None:
+            # Best effort: the failure is reported above, and the worker must not outlive it.
+            with contextlib.suppress(Exception):
+                archive.stop()
+        return None
+
+
 async def _run() -> None:
     init_sentry()
     # A short metrics token is a weak lock, not a broken service: report it and
@@ -317,6 +383,10 @@ async def _run() -> None:
             for i, shard in enumerate(shards)
         ]
         _bind_periscope_reconnect(handlers, shards, connectors)
+        # The R2 archive for Periscope snapshots, bound to its handler before any
+        # connector task starts, so no frame reaches the handler unarchived. None when
+        # it is off or failed to start; it never stops the feeds booting.
+        archive = _start_archive(handlers)
         # Pre-register every shard as down so ws_connected ("all up") and
         # ws_any_connected are honest from boot — without this, the connections
         # dict is empty until the first shard connects, which would read
@@ -451,6 +521,7 @@ async def _run() -> None:
             lease_session=lease_session,
             lease_renewal=lease_renewal,
             stuck_watchdog=stuck_watchdog,
+            archive=archive,
         )
         log.info("uw-stream stopped")
         # A confirmed lease loss drained gracefully above; now exit non-zero so
@@ -544,6 +615,7 @@ async def _shutdown(
     stuck_watchdog: asyncio.Task | None,
     lease: WsLease | None = None,
     lease_session: aiohttp.ClientSession | None = None,
+    archive: PeriscopeArchive | None = None,
 ) -> None:
     """Graceful shutdown sequence — ORDER MATTERS.
 
@@ -587,6 +659,11 @@ async def _shutdown(
        the per-channel queue or in-memory batch are silently lost
        (~hundreds of tape rows per deploy). Concurrent across handlers,
        bounded by each handler's own deadline.
+    2a. Stop the Periscope R2 archive (if one runs), after the drains so the
+       snapshots they finalize are counted in its "stopped" line. ``stop`` is
+       synchronous and returns at once: it drops what is queued and leaves the
+       worker's put in progress to land or be abandoned (a daemon thread), so it
+       takes nothing from the budget above. ``archive`` is None when the archive is off.
     3. Flush any in-flight fire-and-forget push notifications (the final
        drained batch's ``schedule_notify`` tasks) before the loop tears
        down, then close the shared HTTP session.
@@ -641,6 +718,14 @@ async def _shutdown(
                 "handler drained",
                 extra={"handler": handler.name, "rows_attempted": result},
             )
+
+    # 2a. Stop the R2 archive, now that the drains have handed it their last snapshots.
+    # Not bounded like the steps: it returns at once. A failure must not stop the rest.
+    if archive is not None:
+        try:
+            archive.stop()
+        except Exception as exc:
+            capture_exception(exc, tags={"component": "main", "stage": "archive_stop"})
 
     # 3. Flush in-flight push notifications, then close the HTTP session.
     await _bounded_step("flush_notifications", _flush_notifications())

@@ -5,6 +5,8 @@ Spec: docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md, "Phase 1
 The database write is mocked at its module boundary (``db.upsert_periscope_snapshot``,
 whose SQL has its own tests in test_db_bulk.py), the clock through the module's
 ``_now`` and the timestamp plausibility bound through ``utils.timestamps._now_ms``.
+The R2 archive (src/archive.py, tested in test_archive.py) is a recording fake that
+main would bind to ``handler.archive``; these tests cover what the handler hands it.
 Frames are built by hand in the documented shape:
 
     ["periscope:SPX", {"ticker": "SPX", "timestamp": <ms>, "total_rows": N,
@@ -25,10 +27,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
+import orjson
 import pytest
 
 import db
 import memory_stats
+from archive import ArchiveSnapshot
 from channel_registry import handler_class_for_channel, is_known_channel_token
 from handlers import periscope
 from handlers.periscope import PeriscopeHandler, in_neon_window
@@ -102,6 +106,29 @@ def sentry(monkeypatch) -> SimpleNamespace:
 @pytest.fixture
 def handler(clock, upsert, sentry) -> PeriscopeHandler:
     return PeriscopeHandler()
+
+
+class _FakeArchive:
+    """Stands in for the ``PeriscopeArchive`` main binds: records every snapshot handed to
+    ``submit`` and answers with the key ``key-<n>``. ``error`` makes ``submit`` raise."""
+
+    def __init__(self) -> None:
+        self.submitted: list[ArchiveSnapshot] = []
+        self.error: Exception | None = None
+
+    def submit(self, snap: ArchiveSnapshot) -> str | None:
+        if self.error is not None:
+            raise self.error
+        self.submitted.append(snap)
+        return f"key-{len(self.submitted) - 1}"
+
+
+@pytest.fixture
+def archive(handler) -> _FakeArchive:
+    """The handler with an archive bound, as main does after it starts one."""
+    fake = _FakeArchive()
+    handler.archive = fake  # type: ignore[assignment]
+    return fake
 
 
 # ----------------------------------------------------------------------
@@ -1041,7 +1068,18 @@ async def test_transform_returns_the_frame_tuple(handler, clock):
 
     frame = handler._transform(_payload(TS, rows, 36, True))
 
-    assert frame == ("SPX", TS, 36, True, rows, _T0)
+    # The last element is the frame's orjson line for the archive: None with none bound.
+    assert frame == ("SPX", TS, 36, True, rows, _T0, None)
+
+
+async def test_transform_keeps_the_payload_as_an_orjson_line_when_an_archive_is_bound(
+    handler, archive, clock
+):
+    payload = _payload(TS, [_row("2026-12-08", "5200")], 36, True)
+
+    frame = handler._transform(payload)
+
+    assert frame == ("SPX", TS, 36, True, payload["rows"], _T0, orjson.dumps(payload))
 
 
 @pytest.mark.parametrize(
@@ -1212,16 +1250,253 @@ async def test_reaper_write_failure_is_reported_not_raised(handler, clock, upser
 
 
 # ----------------------------------------------------------------------
+# The R2 archive
+# ----------------------------------------------------------------------
+
+
+def _lines(payloads: list[dict]) -> tuple[bytes, ...]:
+    return tuple(orjson.dumps(p) for p in payloads)
+
+
+async def test_every_finalized_snapshot_is_archived_inside_and_outside_the_window(
+    handler, archive, clock, upsert
+):
+    # 03:00 CT is outside the Neon window: nothing is written to Neon, the board is
+    # archived all the same. The clock is UTC-aware, as ``datetime.now(UTC)`` is.
+    clock.now = _ct(2026, 12, 8, 3, 1, 11).astimezone(UTC)
+    early = _ms(_ct(2026, 12, 8, 3, 0))
+    payloads = _delivery(early, _TUESDAY_BOARD, 17)
+    frames = []
+    for payload in payloads:
+        frames.append(handler._transform(payload))
+        clock.advance(0.01)
+    last_received = frames[-1][5]
+
+    assert await handler._flush(frames) == 0
+
+    upsert.assert_not_awaited()
+    (closed,) = archive.submitted
+    assert (closed.ticker, closed.snapshot_ms) == ("SPX", early)
+    assert closed.lines == _lines(payloads)
+    assert closed.metadata == {
+        "ticker": "SPX",
+        "snapshot-ms": str(early),
+        "total-rows": "36",
+        "received-rows": "36",
+        "invalid-rows": "0",
+        "repeated-rows": "0",
+        "frames": "17",
+        "complete": "true",
+        "finalize-reason": "closed",
+        "received-at": last_received.isoformat(),
+    }  # the ten keys; the archive adds ``writer-id``
+    assert closed.metadata["received-at"].endswith("+00:00")
+    assert all(v.isascii() for v in closed.metadata.values())
+
+    # A stale snapshot inside the window: archived as incomplete, and still written to Neon.
+    clock.now = _T0
+    cut = _delivery(TS, _TUESDAY_BOARD, 17)[:5]
+    await _feed(handler, cut)
+    clock.advance(181)
+    await handler._on_tick()
+
+    stale = archive.submitted[1]
+    assert stale.lines == _lines(cut)
+    assert stale.metadata == {
+        "ticker": "SPX",
+        "snapshot-ms": str(TS),
+        "total-rows": "36",
+        "received-rows": "12",
+        "invalid-rows": "0",
+        "repeated-rows": "0",
+        "frames": "5",
+        "complete": "false",
+        "finalize-reason": "stale",
+        "received-at": _T0.isoformat(),
+    }
+    upsert.assert_awaited_once()
+    assert _header(upsert.await_args_list[0])["finalize_reason"] == "stale"
+
+
+async def test_reopened_snapshot_does_not_change_the_queued_version(handler, archive):
+    payloads = _delivery(TS, _TUESDAY_BOARD, 17)
+    lossy = payloads[:4] + payloads[5:]  # frame 5 never arrived: closes incomplete
+    await _feed(handler, lossy)
+    (first,) = archive.submitted
+    assert first.metadata["complete"] == "false"
+
+    await _feed(handler, payloads)  # the rejoin replays the whole snapshot: re-opened and closed
+
+    second = archive.submitted[1]
+    # What was queued at the first finalize is untouched by the re-open (a tuple, copied
+    # from the list that the re-open went on appending to) ...
+    assert isinstance(first.lines, tuple)
+    assert first.lines == _lines(lossy)
+    # ... and the second version holds the first's lines followed by the replayed ones.
+    assert second.lines == _lines(lossy) + _lines(payloads)
+    assert (first.metadata["frames"], second.metadata["frames"]) == ("16", "33")
+    assert (first.metadata["complete"], second.metadata["complete"]) == ("false", "true")
+    assert (first.metadata["repeated-rows"], second.metadata["repeated-rows"]) == ("0", "34")
+
+
+async def test_dropped_frames_are_not_archived(handler, archive):
+    t = _delivery(TS, _TUESDAY_BOARD, 17)
+    t1 = _delivery(TS1, _TUESDAY_BOARD, 17)
+
+    # Late frames of TS arrive between those of TS+1, which superseded it (rule 4).
+    await _feed(handler, t[:5] + t1[:3] + t[5:8] + t1[3:])
+
+    superseded, newest = archive.submitted
+    assert superseded.metadata["finalize-reason"] == "superseded"
+    assert superseded.lines == _lines(t[:5])  # none of t[5:8]
+    assert newest.metadata["finalize-reason"] == "closed"
+    assert newest.lines == _lines(t1)
+    assert state.handler(handler.name).dupes_dropped == 3
+
+    # A replay of a complete snapshot is dropped whole: nothing more is archived.
+    await _feed(handler, t1)
+    assert len(archive.submitted) == 2
+    assert state.handler(handler.name).dupes_dropped == 3 + 17
+
+
+async def test_drain_archives_what_is_in_flight(handler, archive):
+    t = _delivery(TS, _TUESDAY_BOARD, 17)
+    await _feed(handler, t[:5])  # in flight when the SIGTERM comes
+    for payload in t[5:8]:  # three more frames still in the queue
+        handler.queue.put_nowait(payload)
+    handler._stopped.set()  # run() was never started in this test
+
+    await handler.drain()
+
+    (drained,) = archive.submitted
+    assert drained.metadata["finalize-reason"] == "drain"
+    assert drained.metadata["complete"] == "false"
+    assert drained.metadata["frames"] == "8"
+    assert drained.lines == _lines(t[:8])  # the queued frames went through _transform too
+
+
+async def test_archive_error_never_blocks_the_neon_write(
+    handler, archive, upsert, sentry, service_log_records
+):
+    archive.error = RuntimeError("archive exploded")
+
+    assert await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17)) == 1
+
+    upsert.assert_awaited_once()
+    sentry.exception.assert_called_once()
+    assert sentry.exception.call_args.args[0] is archive.error
+    assert sentry.exception.call_args.kwargs["tags"] == {
+        "component": "handler",
+        "channel": handler.name,
+        "stage": "periscope_archive",
+    }
+    (line,) = _finalized_lines(service_log_records)
+    assert (line.archive_key, line.written) == (None, "yes")
+    assert state.handler(handler.name).lost_rows == 0  # an archive failure loses no Neon row
+
+    # The next snapshot is archived as usual.
+    archive.error = None
+    await _feed(handler, _delivery(TS1, _TUESDAY_BOARD, 17))
+    assert [s.snapshot_ms for s in archive.submitted] == [TS1]
+
+
+async def test_a_refused_snapshot_has_a_null_key_and_blocks_nothing(
+    handler, upsert, sentry, service_log_records
+):
+    refusing = MagicMock()
+    refusing.submit.return_value = None  # a stopped or dead archive, or an unusable snapshot
+    handler.archive = refusing
+
+    assert await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17)) == 1
+
+    refusing.submit.assert_called_once()
+    upsert.assert_awaited_once()
+    sentry.exception.assert_not_called()
+    (line,) = _finalized_lines(service_log_records)
+    assert line.archive_key is None
+
+
+async def test_no_archive_bound_holds_no_frame_bytes(handler, upsert, sentry, service_log_records):
+    assert handler.archive is None
+    assert handler._transform(_payload(TS, [_row("2026-12-08", "5200")], 36, True))[6] is None
+
+    t = _delivery(TS, _TUESDAY_BOARD, 17)
+    await _feed(handler, t[:5])
+    assert handler._tickers["SPX"].inflight[TS].lines == []
+    assert memory_stats.read_gauges()["periscope.inflight_frame_bytes"] == 0
+
+    # Finalizing works as in phase 1: written to Neon, no key, nothing reported.
+    assert await _feed(handler, t[5:]) == 1
+    upsert.assert_awaited_once()
+    (line,) = _finalized_lines(service_log_records)
+    assert (line.written, line.archive_key) == ("yes", None)
+    sentry.exception.assert_not_called()
+    sentry.message.assert_not_called()
+
+
+async def test_finalized_line_names_the_archive_key(handler, archive, service_log_records):
+    await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17))
+    await _feed(handler, _delivery(TS1, _TUESDAY_BOARD, 17))
+
+    first, second = _finalized_lines(service_log_records)
+    assert (first.archive_key, second.archive_key) == ("key-0", "key-1")
+
+
+async def test_submit_comes_before_the_neon_write(handler, archive, upsert):
+    seen: list[int] = []
+
+    async def _write(header, expiry_rows):
+        seen.append(len(archive.submitted))  # snapshots handed to the archive by now
+        return True
+
+    upsert.side_effect = _write
+
+    await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17))
+
+    assert seen == [1]
+
+
+async def test_a_cancelled_neon_write_still_leaves_the_snapshot_archived(handler, archive, upsert):
+    # _write re-raises when its task is being cancelled; a submit placed after it would
+    # be skipped on exactly the shutdown path that finalizes the most snapshots.
+    in_write = asyncio.Event()
+
+    async def _write_that_turns_a_cancel_into_an_error(header, expiry_rows):
+        in_write.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            raise RuntimeError("connection is closed") from None  # as asyncpg unwinds
+
+    upsert.side_effect = _write_that_turns_a_cancel_into_an_error
+    task = asyncio.create_task(handler._flush(_taken(handler, _delivery(TS, _TUESDAY_BOARD, 17))))
+    await asyncio.wait_for(in_write.wait(), timeout=5.0)
+
+    task.cancel()
+    with pytest.raises(RuntimeError, match="connection is closed"):
+        await task
+
+    assert len(archive.submitted) == 1
+
+
+# ----------------------------------------------------------------------
 # Wiring
 # ----------------------------------------------------------------------
 
 
 async def test_inflight_rows_gauge_registered(handler):
-    assert memory_stats.read_gauges() == {"periscope.inflight_rows": 0}
+    # No archive is bound, so no frame lines are kept and the byte gauge reads 0 throughout.
+    assert memory_stats.read_gauges() == {
+        "periscope.inflight_rows": 0,
+        "periscope.inflight_frame_bytes": 0,
+    }
 
     await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17)[:5])
 
-    assert memory_stats.read_gauges() == {"periscope.inflight_rows": 12}
+    assert memory_stats.read_gauges() == {
+        "periscope.inflight_rows": 12,
+        "periscope.inflight_frame_bytes": 0,
+    }
 
     # A newer key supersedes it, and that one closes incomplete (its 5th frame, two
     # rows, never arrived): nothing is in flight, yet its 34 rows are still held as
@@ -1229,12 +1504,48 @@ async def test_inflight_rows_gauge_registered(handler):
     await _feed(handler, _lossy(TS1))
     assert handler._tickers["SPX"].inflight == {}
     assert handler._tickers["SPX"].recent[TS1].kept is not None
-    assert memory_stats.read_gauges() == {"periscope.inflight_rows": 34}
+    assert memory_stats.read_gauges() == {
+        "periscope.inflight_rows": 34,
+        "periscope.inflight_frame_bytes": 0,
+    }
 
     # A replay re-opens it: its rows move from kept to in flight, never counted twice.
     await _feed(handler, _delivery(TS1, _TUESDAY_BOARD, 17)[:1])
     assert handler._tickers["SPX"].recent.get(TS1) is None
-    assert memory_stats.read_gauges() == {"periscope.inflight_rows": 34}
+    assert memory_stats.read_gauges() == {
+        "periscope.inflight_rows": 34,
+        "periscope.inflight_frame_bytes": 0,
+    }
+
+
+async def test_inflight_frame_bytes_gauge_counts_in_flight_and_kept_lines(handler, archive):
+    def held(payloads: list[dict]) -> int:
+        return sum(len(orjson.dumps(p)) for p in payloads)
+
+    def gauge() -> int:
+        return memory_stats.read_gauges()["periscope.inflight_frame_bytes"]
+
+    assert gauge() == 0
+    t = _delivery(TS, _TUESDAY_BOARD, 17)
+    await _feed(handler, t[:5])
+    assert gauge() == held(t[:5])  # lines in flight
+
+    # TS1 supersedes it (its lines go to the archive and are released here) and closes
+    # incomplete: its 16 lines are the newest key's kept snapshot, and still counted.
+    lossy = _lossy(TS1)
+    await _feed(handler, lossy)
+    assert handler._tickers["SPX"].inflight == {}
+    assert gauge() == held(lossy)
+
+    # A replay re-opens it: its lines move from kept to in flight, never counted twice.
+    replay = _delivery(TS1, _TUESDAY_BOARD, 17)[:1]
+    await _feed(handler, replay)
+    assert gauge() == held([*lossy, *replay])
+
+    # Closed complete, nothing is kept for a replay and nothing is held.
+    await _feed(handler, _delivery(TS1, _TUESDAY_BOARD, 17)[1:])
+    assert handler._tickers["SPX"].recent[TS1].complete is True
+    assert gauge() == 0
 
 
 def test_registry_resolves_periscope_spx():

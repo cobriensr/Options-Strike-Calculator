@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import field_validator, model_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 from channel_registry import is_known_channel_token
@@ -292,6 +292,18 @@ class Settings(BaseSettings):
     ws_lease_renew_ms: int = 10_000
     ws_lease_acquire_timeout_s: int = 60
     ws_lease_key: str = "uw-stream:ws-conn-lease"
+
+    # Cloudflare R2 for the Periscope archive (src/archive.py): the same four
+    # variables nightly reads, set on this service as Railway references to
+    # nightly's copies. All optional and deliberately unvalidated: with none set the
+    # archive is off, and a partial or malformed set is judged by
+    # ``archive.archive_config``, which main reports to Sentry, so a bad R2 setup
+    # never keeps the service from booting. The two keys are SecretStr, so neither
+    # reaches a repr or a log line.
+    r2_access_key_id: SecretStr = SecretStr("")
+    r2_secret_access_key: SecretStr = SecretStr("")
+    r2_endpoint_url: str = ""
+    r2_bucket_fulltape: str = ""
 
     model_config = {"env_file": ".env", "extra": "ignore"}
 

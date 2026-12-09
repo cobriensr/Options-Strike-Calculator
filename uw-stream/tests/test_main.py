@@ -11,15 +11,20 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
+from types import SimpleNamespace
 
 import pytest
+from pydantic import SecretStr
 
 import auth
 import bounded
 import main
+import memory_stats
 import notify
 import socket_stats
 import ws_lease
+from archive import ArchiveConfig
 from handlers.base import Handler
 from handlers.periscope import PeriscopeHandler
 
@@ -43,6 +48,17 @@ def _reset_notify_state(monkeypatch):
     monkeypatch.setattr(notify, "drain_pending", _fake_drain_pending)
     monkeypatch.setattr(notify, "close_session", _fake_close)
     return calls
+
+
+@pytest.fixture(autouse=True)
+def _r2_not_configured(monkeypatch):
+    """Start every test with the four R2 settings blank, so ``_run`` never starts a real
+    archive. conftest takes the names out of the environment, but ``Settings`` also reads
+    a ``.env`` file, which a developer may have filled for a local archive run."""
+    monkeypatch.setattr(main.settings, "r2_access_key_id", SecretStr(""))
+    monkeypatch.setattr(main.settings, "r2_secret_access_key", SecretStr(""))
+    monkeypatch.setattr(main.settings, "r2_endpoint_url", "")
+    monkeypatch.setattr(main.settings, "r2_bucket_fulltape", "")
 
 
 class _FakeHandler:
@@ -1651,3 +1667,341 @@ async def test_run_does_not_wait_on_a_lease_release_that_never_returns(monkeypat
     assert exc_info.value.code == 1
     assert [m["tags"]["step"] for m in messages if "step" in m.get("tags", {})] == ["release_lease"]
     assert pool_calls == ["init", "close"]  # the exit went on to close the pool
+
+
+# --- Periscope R2 archive wiring ---------------------------------------------
+
+# Throwaway test fixtures, never credentials.
+_R2_KEY_ID = "fixture-access-key-id"
+_R2_SECRET = "fixture-secret-access-key"
+_R2_ENDPOINT = "https://fixture-account.r2.example"
+_R2_BUCKET = "fixture-bucket"
+
+
+def _set_r2(monkeypatch, *, bucket: str = _R2_BUCKET, endpoint: str = _R2_ENDPOINT) -> None:
+    monkeypatch.setattr(main.settings, "r2_access_key_id", SecretStr(_R2_KEY_ID))
+    monkeypatch.setattr(main.settings, "r2_secret_access_key", SecretStr(_R2_SECRET))
+    monkeypatch.setattr(main.settings, "r2_endpoint_url", endpoint)
+    monkeypatch.setattr(main.settings, "r2_bucket_fulltape", bucket)
+
+
+class _FakeArchive:
+    """Stands in for ``PeriscopeArchive``: keeps the config it was built with and counts
+    its calls. ``start_error`` makes ``start`` raise."""
+
+    writer_id = "1765000000000_ab12"
+
+    def __init__(self, config: ArchiveConfig, start_error: Exception | None = None) -> None:
+        self.config = config
+        self.start_error = start_error
+        self.starts = 0
+        self.stops = 0
+
+    def start(self) -> None:
+        if self.start_error is not None:
+            raise self.start_error
+        self.starts += 1
+
+    def stop(self) -> int:
+        self.stops += 1
+        return 0
+
+    def queued_bytes(self) -> int:
+        return 123
+
+
+@pytest.fixture
+def fake_archives(monkeypatch) -> SimpleNamespace:
+    """Replace ``main.PeriscopeArchive``; ``made`` lists every one main builds and
+    ``start_error`` is handed to the next."""
+    recorder = SimpleNamespace(made=[], start_error=None)
+
+    def _build(config: ArchiveConfig) -> _FakeArchive:
+        fake = _FakeArchive(config, recorder.start_error)
+        recorder.made.append(fake)
+        return fake
+
+    monkeypatch.setattr(main, "PeriscopeArchive", _build)
+    return recorder
+
+
+@pytest.fixture
+def sentry_calls(monkeypatch) -> SimpleNamespace:
+    messages: list[tuple[str, dict]] = []
+    exceptions: list[tuple[BaseException, dict]] = []
+    monkeypatch.setattr(main, "capture_message", lambda msg, **kw: messages.append((msg, kw)))
+    monkeypatch.setattr(main, "capture_exception", lambda exc, **kw: exceptions.append((exc, kw)))
+    return SimpleNamespace(messages=messages, exceptions=exceptions)
+
+
+def _archive_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [r for r in records if r.getMessage().startswith("periscope archive")]
+
+
+def test_start_archive_off_when_unconfigured(fake_archives, sentry_calls, service_log_records):
+    periscope = PeriscopeHandler()
+
+    assert main._start_archive({"periscope:SPX": periscope}) is None
+
+    (line,) = _archive_lines(service_log_records)
+    assert line.levelno == logging.INFO
+    assert line.getMessage() == "periscope archive off: R2 not configured"
+    assert sentry_calls.messages == []
+    assert sentry_calls.exceptions == []
+    assert fake_archives.made == []
+    assert periscope.archive is None
+
+
+@pytest.mark.parametrize(
+    ("overrides", "problems"),
+    [
+        pytest.param({"bucket": ""}, ["R2_BUCKET_FULLTAPE"], id="bucket blank"),
+        pytest.param({"endpoint": "http://plain.example"}, ["R2_ENDPOINT_URL"], id="not https"),
+    ],
+)
+def test_start_archive_reports_partial_config_by_name(
+    overrides, problems, monkeypatch, fake_archives, sentry_calls
+):
+    _set_r2(monkeypatch, **overrides)
+    periscope = PeriscopeHandler()
+
+    assert main._start_archive({"periscope:SPX": periscope}) is None
+
+    ((message, kwargs),) = sentry_calls.messages
+    assert message == "uw-stream periscope archive off: R2 variables missing or invalid"
+    assert kwargs == {
+        "level": "error",
+        "tags": {"component": "main", "alert": "periscope_archive_config"},
+        "context": {"problems": problems},
+    }
+    # Names only: no credential value reaches the event.
+    shown = repr((message, kwargs))
+    assert _R2_KEY_ID not in shown
+    assert _R2_SECRET not in shown
+    assert sentry_calls.exceptions == []
+    assert fake_archives.made == []
+    assert periscope.archive is None
+
+
+def test_start_archive_binds_and_starts(monkeypatch, fake_archives, service_log_records):
+    _set_r2(monkeypatch)
+    periscope = PeriscopeHandler()
+    other = _QuietHandler(name="other")
+    # One handler instance serves every periscope:<TICKER> channel, as _build_handlers maps them.
+    handlers: dict[str, Handler] = {
+        "periscope:SPX": periscope,
+        "periscope:VIX": periscope,
+        "flow-alerts": other,
+    }
+
+    archive = main._start_archive(handlers)
+
+    (made,) = fake_archives.made
+    assert archive is made
+    assert made.config == ArchiveConfig(
+        access_key_id=_R2_KEY_ID,
+        secret_access_key=_R2_SECRET,
+        endpoint_url=_R2_ENDPOINT,
+        bucket=_R2_BUCKET,
+    )
+    assert made.starts == 1
+    assert periscope.archive is made
+    assert not hasattr(other, "archive")  # only a PeriscopeHandler is bound
+    assert memory_stats.read_gauges()["periscope_archive.queued_bytes"] == 123
+    (line,) = _archive_lines(service_log_records)
+    assert line.levelno == logging.INFO
+    assert line.getMessage() == "periscope archive on"
+    assert (line.writer_id, line.bucket) == (made.writer_id, _R2_BUCKET)
+    # No log line carries a credential.
+    assert all(_R2_SECRET not in repr(vars(r)) for r in service_log_records)
+    assert all(_R2_KEY_ID not in repr(vars(r)) for r in service_log_records)
+
+
+def test_start_archive_skips_without_a_periscope_channel(
+    monkeypatch, fake_archives, sentry_calls, service_log_records
+):
+    _set_r2(monkeypatch)
+
+    assert main._start_archive({"flow-alerts": _QuietHandler(name="other")}) is None
+
+    (line,) = _archive_lines(service_log_records)
+    assert line.levelno == logging.INFO
+    assert line.getMessage() == "periscope archive off: no periscope channel"
+    assert fake_archives.made == []
+    assert sentry_calls.messages == []
+    assert sentry_calls.exceptions == []
+    assert "periscope_archive.queued_bytes" not in memory_stats.read_gauges()
+
+
+def test_start_archive_survives_a_start_failure(monkeypatch, fake_archives, sentry_calls):
+    _set_r2(monkeypatch)
+    fake_archives.start_error = RuntimeError("worker would not start")
+    periscope = PeriscopeHandler()
+
+    assert main._start_archive({"periscope:SPX": periscope}) is None  # never raises
+
+    ((exc, kwargs),) = sentry_calls.exceptions
+    assert exc is fake_archives.made[0].start_error
+    assert kwargs["tags"] == {"component": "main", "stage": "archive_start"}
+    assert periscope.archive is None
+    assert sentry_calls.messages == []
+    assert "periscope_archive.queued_bytes" not in memory_stats.read_gauges()
+
+
+def test_start_archive_unbinds_and_stops_when_a_step_after_the_start_fails(
+    monkeypatch, fake_archives, sentry_calls
+):
+    _set_r2(monkeypatch)
+    periscope = PeriscopeHandler()
+
+    def _broken_register(name, fn) -> None:
+        raise RuntimeError("registry blew up")
+
+    monkeypatch.setattr(memory_stats, "register_gauge", _broken_register)
+
+    assert main._start_archive({"periscope:SPX": periscope}) is None
+
+    ((_exc, kwargs),) = sentry_calls.exceptions
+    assert kwargs["tags"] == {"component": "main", "stage": "archive_start"}
+    assert periscope.archive is None  # unbound again: nothing submits to a half-started archive
+    (made,) = fake_archives.made
+    assert (made.starts, made.stops) == (1, 1)  # and its worker is not left running
+
+
+class _StopRecorder:
+    """The slice of ``PeriscopeArchive`` that ``_shutdown`` uses: ``stop``."""
+
+    def __init__(self, events: list[str], error: Exception | None = None) -> None:
+        self._events = events
+        self._error = error
+
+    def stop(self) -> int:
+        self._events.append("archive.stop")
+        if self._error is not None:
+            raise self._error
+        return 0
+
+
+@pytest.mark.asyncio
+async def test_shutdown_stops_the_archive_after_the_drains(monkeypatch):
+    events: list[str] = []
+
+    async def _drain_pending(*_a, **_k) -> None:
+        events.append("notify_drain")
+
+    monkeypatch.setattr(notify, "drain_pending", _drain_pending)
+
+    await main._shutdown(
+        producer_tasks=[],
+        handlers=[_FakeHandler("a", events, []), _FakeHandler("b", events, [])],
+        other_tasks=[],
+        connectors=[],
+        receive_queue=asyncio.Queue(),
+        lease_renewal=None,
+        stuck_watchdog=None,
+        archive=_StopRecorder(events),  # type: ignore[arg-type]
+    )
+
+    # Every handler's drain, then the archive (so the snapshots the drains finalized are
+    # counted in its line), then step 3.
+    assert sorted(events[:2]) == ["drain:a", "drain:b"]
+    assert events[2:] == ["archive.stop", "notify_drain"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_without_an_archive_is_unchanged(_reset_notify_state):
+    events: list[str] = []
+
+    await main._shutdown(
+        producer_tasks=[],
+        handlers=[_FakeHandler("a", events, [])],
+        other_tasks=[],
+        connectors=[],
+        receive_queue=asyncio.Queue(),
+        lease_renewal=None,
+        stuck_watchdog=None,
+    )
+
+    assert events == ["drain:a"]
+    assert _reset_notify_state == ["notify_drain", "notify_close"]
+    assert inspect.signature(main._shutdown).parameters["archive"].default is None
+
+
+@pytest.mark.asyncio
+async def test_a_failing_archive_stop_is_reported_and_the_shutdown_goes_on(
+    _reset_notify_state, monkeypatch
+):
+    captured: list[tuple[BaseException, dict]] = []
+    monkeypatch.setattr(main, "capture_exception", lambda exc, **kw: captured.append((exc, kw)))
+    events: list[str] = []
+    background = asyncio.create_task(_forever(events, "background"))
+    await asyncio.sleep(0.02)
+
+    await main._shutdown(
+        producer_tasks=[],
+        handlers=[_FakeHandler("a", events, [])],
+        other_tasks=[background],
+        connectors=[],
+        receive_queue=asyncio.Queue(),
+        lease_renewal=None,
+        stuck_watchdog=None,
+        archive=_StopRecorder(events, RuntimeError("stop blew up")),  # type: ignore[arg-type]
+    )
+
+    ((exc, kwargs),) = captured
+    assert str(exc) == "stop blew up"
+    assert kwargs["tags"] == {"component": "main", "stage": "archive_stop"}
+    # The steps after it still ran.
+    assert _reset_notify_state == ["notify_drain", "notify_close"]
+    assert background.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_run_starts_the_archive_before_any_connector_task_and_stops_it_after_the_drains(
+    _reset_notify_state, monkeypatch
+):
+    _stub_pipeline(monkeypatch)
+    events: list[str] = []
+    archive = _StopRecorder(events)
+    started_with: list[dict[str, Handler]] = []
+
+    class _DrainRecorder(_QuietHandler):
+        async def drain(self, *args, **kwargs) -> int:
+            events.append("drain")
+            return await super().drain(*args, **kwargs)
+
+    handlers: dict[str, Handler] = {"periscope:SPX": _DrainRecorder(name="periscope")}
+
+    class _TaskRecordingConnector:
+        """``run`` is a plain function, so ``events`` gets "connector_task" at the moment
+        ``_run`` builds the task, not when the task first gets a turn."""
+
+        def __init__(self, *_a, **kwargs) -> None:
+            self.name = kwargs["name"]
+
+        def abort(self) -> None: ...
+
+        def force_reconnect(self, reason: str) -> bool:
+            return True
+
+        def run(self):
+            events.append("connector_task")
+            return asyncio.sleep(3600)
+
+    def _start_archive(handlers_arg: dict[str, Handler]) -> _StopRecorder:
+        events.append("archive_start")
+        started_with.append(handlers_arg)
+        return archive
+
+    monkeypatch.setattr(main.settings, "ws_channels", "periscope:SPX")
+    monkeypatch.setattr(main.settings, "ws_redundant_option_trades", False)
+    monkeypatch.setattr(main, "Connector", _TaskRecordingConnector)
+    monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
+    monkeypatch.setattr(main, "_bind_periscope_reconnect", lambda *_a: events.append("bind"))
+    monkeypatch.setattr(main, "_start_archive", _start_archive)
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert started_with == [handlers]
+    assert events == ["bind", "archive_start", "connector_task", "drain", "archive.stop"]

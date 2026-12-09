@@ -6,6 +6,13 @@ expiries of the snapshots inside the Neon window to ``ws_periscope_snapshots``
 and ``ws_periscope_expiries`` (API migration #217). Spec:
 docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md, "Phase 1c".
 
+When main binds an R2 archive (``self.archive``, phase 2), each accepted frame is
+also kept as its orjson line, and every finalize hands the snapshot to the archive,
+whatever the reason, the hour or the Neon window: the lossless copy of the whole board
+(``archive.py``). The lines are copied into a tuple at the finalize, so a snapshot
+re-opened by rule 3 below never changes what is already queued. With no archive bound,
+no line is kept.
+
 Frame shape (UW docs; UW's example repo ``ws-stream-periscope-greek-exposure``):
 
     ["periscope:SPX", {"ticker": "SPX", "timestamp": 1726670396000,
@@ -28,7 +35,8 @@ How a frame is folded in, per ticker (``_fold``):
    rejoin, or the tail of a replay the reaper cut short) and add the frame.
 4. Anything else is dropped and counted in ``dupes_dropped``: without this,
    late frames of an old snapshot interleaved with a newer one would re-open
-   it again and again and write a string of partial versions.
+   it again and again and write a string of partial versions. A dropped frame is
+   not archived either.
 
 A snapshot is finalized when its last frame arrives (``closed``), when a newer
 one starts (``superseded``), when it has been in flight longer than
@@ -55,8 +63,11 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import orjson
+
 import db
 import memory_stats
+from archive import ArchiveSnapshot, PeriscopeArchive
 from handlers.base import Handler
 from logger_setup import log, rate_limited_log
 from market_calendar import EARLY_CLOSE_DATES, MARKET_CLOSED_DATES
@@ -182,6 +193,10 @@ class _Snapshot:
     received_at: datetime  # receipt of the latest frame: "known at"
     inflight_since: datetime  # the reaper's clock: the first frame, or the re-open
     rows: dict[tuple[date, float], _Values] = field(default_factory=dict)
+    # The orjson line of each frame folded in, in arrival order, for the archive; empty
+    # while none is bound. The finalize copies it into a tuple, and a re-open goes on
+    # appending to this list.
+    lines: list[bytes] = field(default_factory=list)
     frames: int = 0
     invalid_rows: int = 0
     repeated_rows: int = 0
@@ -217,6 +232,9 @@ class PeriscopeHandler(Handler):
         # Bound by main to the force_reconnect of the connector whose shard holds
         # this handler's channel; None until then.
         self.reconnect: Callable[[str], bool] | None = None
+        # Bound by main to the R2 archive when one is configured; None until then, and
+        # with None no frame line is kept.
+        self.archive: PeriscopeArchive | None = None
         # The last time an SPX snapshot closed (its has_more=false frame arrived);
         # construction time until the first one, so a boot inside the alert hours
         # waits STALE_ALERT_MIN. One timestamp each: all of this is bounded.
@@ -226,6 +244,7 @@ class PeriscopeHandler(Handler):
         self._last_incomplete_alert_at: datetime | None = None
         self._unbound_logged = False
         memory_stats.register_gauge(f"{self.name}.inflight_rows", self._inflight_rows)
+        memory_stats.register_gauge(f"{self.name}.inflight_frame_bytes", self._inflight_frame_bytes)
 
     def _inflight_rows(self) -> int:
         """Rows held for assembly: in flight, plus the newest incomplete snapshot kept for rule 3.
@@ -237,6 +256,22 @@ class PeriscopeHandler(Handler):
         for t in self._tickers.values():
             held += sum(len(s.rows) for s in t.inflight.values())
             held += sum(len(f.kept.rows) for f in t.recent.values() if f.kept is not None)
+        return held
+
+    def _inflight_frame_bytes(self) -> int:
+        """Bytes of the frame lines held for the archive: in flight, plus the newest
+        incomplete snapshot kept for rule 3, as ``_inflight_rows`` counts rows.
+
+        0 with no archive bound, since no line is kept then. A kept snapshot's lines are
+        also queued in the archive (the same objects), so this gauge and the archive's
+        ``queued_bytes`` overlap by that much; they are not added together.
+        """
+        held = 0
+        for t in self._tickers.values():
+            held += sum(len(line) for s in t.inflight.values() for line in s.lines)
+            held += sum(
+                len(line) for f in t.recent.values() if f.kept is not None for line in f.kept.lines
+            )
         return held
 
     # ------------------------------------------------------------------
@@ -266,9 +301,11 @@ class PeriscopeHandler(Handler):
     def _transform(self, payload: dict) -> tuple | None:
         """Validate the frame envelope; the rows are parsed in ``_flush``.
 
-        Returns ``(ticker, snapshot_ms, total_rows, has_more, rows, received_at)``,
-        where ``received_at`` is when the frame came off the queue. A bad row must
-        never reject its frame, so rows are only checked to be a list here.
+        Returns ``(ticker, snapshot_ms, total_rows, has_more, rows, received_at, line)``,
+        where ``received_at`` is when the frame came off the queue and ``line`` is the
+        payload re-serialized with orjson for the archive (None with no archive bound). A
+        bad row must never reject its frame, so rows are only checked to be a list here.
+        A payload that parsed from JSON always serializes again.
         """
         if "error" in payload:
             self._reject_error_frame(payload)
@@ -299,7 +336,8 @@ class PeriscopeHandler(Handler):
         if not isinstance(rows, list):
             self._reject_frame("bad_rows", "rows is not a list", payload)
             return None
-        return (ticker, _to_ms(stamp), total_rows, has_more, rows, _now())
+        line = orjson.dumps(payload) if self.archive is not None else None
+        return (ticker, _to_ms(stamp), total_rows, has_more, rows, _now(), line)
 
     def _reject_frame(self, kind: str, what: str, payload: dict) -> None:
         sample = {k: payload.get(k) for k in ("ticker", "timestamp", "total_rows", "has_more")}
@@ -343,7 +381,7 @@ class PeriscopeHandler(Handler):
         return written
 
     async def _fold(self, frame: tuple) -> int:
-        ticker, snapshot_ms, total_rows, has_more, rows, received_at = frame
+        ticker, snapshot_ms, total_rows, has_more, rows, received_at, line = frame
         tk = self._tickers.setdefault(ticker, _TickerState())
         written = 0
         snap = tk.inflight.get(snapshot_ms)  # rule 1
@@ -379,6 +417,8 @@ class PeriscopeHandler(Handler):
 
         snap.frames += 1
         snap.received_at = received_at
+        if line is not None:  # a frame rule 4 dropped never gets here
+            snap.lines.append(line)
         if total_rows != snap.total_rows:
             snap.frame_problems += 1
         self._add_rows(snap, rows)
@@ -443,10 +483,16 @@ class PeriscopeHandler(Handler):
         return written
 
     async def _finalize(self, tk: _TickerState, snap: _Snapshot, reason: str) -> int:
-        """Close a snapshot: log it, alert on it, write it when gated. Returns 1 if written."""
+        """Close a snapshot: archive it, log it, alert on it, write it when gated.
+
+        Returns 1 if written to Neon. The archive gets every snapshot, in any window and
+        for any reason, before the Neon write: ``_write`` re-raises when its task is being
+        cancelled, and a submit placed after it would then be skipped.
+        """
         tk.inflight.pop(snap.snapshot_ms, None)
         complete = snap.last_frame_seen and len(snap.rows) == snap.total_rows
         expiries, nonzero = _summarize(snap.rows)
+        archive_key = self._archive_snapshot(snap, complete, reason)
         gated = in_neon_window(snap.snapshot_ts)
         stored = 0
         written, outcome = 0, _OUTSIDE
@@ -478,6 +524,7 @@ class PeriscopeHandler(Handler):
                 "frame_problems": snap.frame_problems,
                 "lag_s": round((snap.received_at - snap.snapshot_ts).total_seconds(), 1),
                 "written": outcome,
+                "archive_key": archive_key,
             },
         )
         keep = snap if not complete and snap.snapshot_ms == tk.newest_ms else None
@@ -485,6 +532,41 @@ class PeriscopeHandler(Handler):
         while len(tk.recent) > RECENT_FINALIZED_PER_TICKER:
             del tk.recent[next(iter(tk.recent))]
         return written
+
+    def _archive_snapshot(self, snap: _Snapshot, complete: bool, reason: str) -> str | None:
+        """Hand a finalized snapshot to the R2 archive; returns its key, or None.
+
+        None when no archive is bound, when the archive refuses the snapshot (it says so
+        itself), or when ``submit`` raises: it is built never to, and a failure here is
+        reported to Sentry and goes no further, because the archive must never stop or
+        slow the Neon write. ``tuple(snap.lines)`` copies the list, so a re-open of this
+        snapshot (rule 3) cannot change what is already queued.
+        """
+        if self.archive is None:
+            return None
+        metadata = {
+            "ticker": snap.ticker,
+            "snapshot-ms": str(snap.snapshot_ms),
+            "total-rows": str(snap.total_rows),
+            "received-rows": str(len(snap.rows)),
+            "invalid-rows": str(snap.invalid_rows),
+            "repeated-rows": str(snap.repeated_rows),
+            "frames": str(snap.frames),
+            "complete": "true" if complete else "false",
+            "finalize-reason": reason,
+            "received-at": snap.received_at.isoformat(),
+        }
+        try:
+            return self.archive.submit(
+                ArchiveSnapshot(snap.ticker, snap.snapshot_ms, tuple(snap.lines), metadata)
+            )
+        except Exception as exc:
+            capture_exception(
+                exc,
+                tags={"component": "handler", "channel": self.name, "stage": "periscope_archive"},
+                context={"ticker": snap.ticker, "snapshot_ts": snap.snapshot_ts.isoformat()},
+            )
+            return None
 
     async def _write(
         self, snap: _Snapshot, header: tuple, expiry_rows: list[tuple]
