@@ -94,8 +94,9 @@ export function useDealerRegime(
       setError(null);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
+      // Superseded or unmounted (the unmount cleanup aborts this controller).
       if (ctrl.signal.aborted) return;
-      if (mountedRef.current) setError(getErrorMessage(err));
+      setError(getErrorMessage(err));
     } finally {
       // Only clear loading if this fetch wasn't superseded — a newer
       // fetch owns loading=true until it itself resolves.

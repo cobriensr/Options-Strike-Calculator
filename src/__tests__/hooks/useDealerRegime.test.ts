@@ -258,4 +258,67 @@ describe('useDealerRegime', () => {
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(aborts[0]?.aborted).toBe(true);
   });
+
+  describe('a request that ignores its abort and settles late', () => {
+    const FIRST_BODY = { ...SAMPLE_RESPONSE, asOf: '2026-05-01T19:00:00Z' };
+    const SECOND_BODY = { ...SAMPLE_RESPONSE, asOf: '2026-05-04T19:00:00Z' };
+
+    /**
+     * The first fetch stays pending and ignores its signal; a date change
+     * supersedes it, and the second fetch settles at once with SECOND_BODY.
+     */
+    async function supersedeFirst() {
+      let settleFirst!: {
+        resolve: (value: unknown) => void;
+        reject: (reason: unknown) => void;
+      };
+      mockFetch.mockReset().mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            settleFirst = { resolve, reject };
+          }),
+      );
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => SECOND_BODY,
+      });
+      const hook = renderHook(
+        ({ date }: { date: string }) => useDealerRegime(false, date),
+        { initialProps: { date: '2026-05-01' } },
+      );
+      await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+      hook.rerender({ date: '2026-05-04' });
+      await waitFor(() =>
+        expect(hook.result.current.data).toEqual(SECOND_BODY),
+      );
+      return { ...hook, settleFirst };
+    }
+
+    it('keeps the newer response when the superseded one resolves afterwards', async () => {
+      const { result, settleFirst } = await supersedeFirst();
+
+      await act(async () => {
+        settleFirst.resolve({
+          ok: true,
+          status: 200,
+          json: async () => FIRST_BODY,
+        });
+      });
+
+      expect(result.current.data).toEqual(SECOND_BODY);
+      expect(result.current.error).toBeNull();
+    });
+
+    it('does not show the failure of a superseded request', async () => {
+      const { result, settleFirst } = await supersedeFirst();
+
+      await act(async () => {
+        settleFirst.reject(new Error('late failure'));
+      });
+
+      expect(result.current.error).toBeNull();
+      expect(result.current.data).toEqual(SECOND_BODY);
+    });
+  });
 });

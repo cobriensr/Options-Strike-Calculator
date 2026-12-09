@@ -163,6 +163,37 @@ describe('useDarkPoolLevels: fetching', () => {
       expect(result.current.fetchedAt).toBe(Date.parse('2026-04-02T19:58:00Z')),
     );
   });
+
+  it('turns an unparseable meta.lastUpdated into a null fetchedAt, not NaN', async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        levels: [makeLevel()],
+        date: '2026-04-02',
+        meta: { lastUpdated: '2026-04-02T17:00:00Z' },
+      }),
+    });
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        levels: [makeLevel({ level: 7000 })],
+        date: '2026-04-02',
+        meta: { lastUpdated: 'not-a-date' },
+      }),
+    });
+
+    const { result } = renderHook(() => useDarkPoolLevels(true));
+    await waitFor(() =>
+      expect(result.current.fetchedAt).toBe(Date.parse('2026-04-02T17:00:00Z')),
+    );
+
+    act(() => {
+      result.current.refresh();
+    });
+
+    await waitFor(() => expect(result.current.levels[0]!.level).toBe(7000));
+    expect(result.current.fetchedAt).toBeNull();
+  });
 });
 
 // ============================================================
@@ -853,6 +884,94 @@ describe('useDarkPoolLevels: abort', () => {
     // Still showing QQQ result, not the stale SPX one.
     expect(result.current.levels).toHaveLength(1);
     expect(result.current.levels[0]!.level).toBe(7000);
+  });
+
+  it('drops a body that finishes parsing after the request was superseded', async () => {
+    vi.useRealTimers();
+    // The first response resolves (so the hook passes its post-fetch check)
+    // and then parks on res.json(); the symbol changes while it waits.
+    let resolveBody!: (value: unknown) => void;
+    const firstJson = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveBody = resolve;
+        }),
+    );
+    mockFetch.mockReset();
+    mockFetch.mockResolvedValueOnce({ ok: true, json: firstJson });
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        levels: [makeLevel({ level: 7000 })],
+        date: '2026-04-02',
+      }),
+    });
+
+    const { result } = renderHook(() => useDarkPoolLevels(true));
+    await waitFor(() => expect(firstJson).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      result.current.setSelectedSymbol('QQQ');
+    });
+    await waitFor(() => expect(result.current.levels).toHaveLength(1));
+    expect(result.current.levels[0]!.level).toBe(7000);
+
+    await act(async () => {
+      resolveBody({
+        levels: [makeLevel({ level: 6575 }), makeLevel({ level: 6600 })],
+        date: '2026-04-02',
+      });
+      await Promise.resolve();
+    });
+
+    // The stale body never lands.
+    expect(result.current.levels).toHaveLength(1);
+    expect(result.current.levels[0]!.level).toBe(7000);
+    expect(result.current.error).toBeNull();
+  });
+
+  it('does not count a failure from a request that was already superseded', async () => {
+    vi.useRealTimers();
+    let rejectFirst!: (reason: unknown) => void;
+    mockFetch.mockReset();
+    mockFetch.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectFirst = reject;
+        }),
+    );
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        levels: [makeLevel({ level: 7000 })],
+        date: '2026-04-02',
+      }),
+    });
+
+    const { result } = renderHook(() => useDarkPoolLevels(true));
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      result.current.setSelectedSymbol('QQQ');
+    });
+    await waitFor(() => expect(result.current.levels).toHaveLength(1));
+
+    // The superseded request fails with a plain error, not an AbortError.
+    await act(async () => {
+      rejectFirst(new Error('late failure'));
+      await Promise.resolve();
+    });
+    expect(result.current.error).toBeNull();
+
+    // One genuine miss is still inside the grace count. Had the late failure
+    // counted, this would be the second miss and the banner would show.
+    mockFetch.mockRejectedValueOnce(new Error('real failure'));
+    await act(async () => {
+      result.current.refresh();
+    });
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.error).toBeNull();
   });
 
   it('aborts the in-flight request on unmount', async () => {

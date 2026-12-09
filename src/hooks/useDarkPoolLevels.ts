@@ -168,9 +168,9 @@ export function useDarkPoolLevels(
         signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(30_000)]),
       });
 
-      if (!mountedRef.current) return;
-      // Superseded by a newer fetch between resolve and parse — bail
-      // before clobbering newer state or touching the fail counter.
+      // Superseded by a newer fetch, or unmounted (the unmount cleanup aborts
+      // this controller): bail before clobbering newer state or touching the
+      // fail counter.
       if (ctrl.signal.aborted) return;
 
       if (!res.ok) {
@@ -192,7 +192,6 @@ export function useDarkPoolLevels(
         meta?: { lastUpdated: string | null };
       };
 
-      if (!mountedRef.current) return;
       if (ctrl.signal.aborted) return;
 
       setLevels(data.levels);
@@ -215,7 +214,6 @@ export function useDarkPoolLevels(
       // FAIL_GRACE_COUNT or flip the error banner.
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (ctrl.signal.aborted) return;
-      if (!mountedRef.current) return;
       failCountRef.current += 1;
       if (failCountRef.current >= FAIL_GRACE_COUNT) {
         setError(getErrorMessage(err));
