@@ -8,7 +8,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { renderHook, waitFor } from '@testing-library/react';
+import { renderHook, waitFor, act } from '@testing-library/react';
+import { POLL_INTERVALS } from '../../constants';
 
 const { mockGetAccessMode } = vi.hoisted(() => ({
   mockGetAccessMode: vi.fn(),
@@ -324,5 +325,270 @@ describe('usePeriscopeStrikes', () => {
 
     rerender({ d: '2026-05-13' });
     await waitFor(() => expect(aborts[0]?.aborted).toBe(true));
+  });
+});
+
+/** A promise settled from outside, for a request a test holds in flight. */
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: Error) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe('usePeriscopeStrikes: failed requests', () => {
+  it('reports a failed primary request by its status and keeps nothing', async () => {
+    mockFetch(() => jsonResponse({}, 500));
+
+    const { result } = renderHook(() =>
+      usePeriscopeStrikes(false, '2026-05-12'),
+    );
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.error).toBe('periscope-strikes: HTTP 500');
+    expect(result.current.latest).toBeNull();
+    expect(result.current.prior10m).toBeNull();
+  });
+
+  it('treats a 401 on a lookback as no history, not an error', async () => {
+    mockFetch((url) =>
+      url.includes('time=')
+        ? new Response('', { status: 401 })
+        : jsonResponse(makeResponse()),
+    );
+
+    const { result } = renderHook(() =>
+      usePeriscopeStrikes(false, '2026-05-12'),
+    );
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.latest?.capturedAt).toBe('2026-05-12T18:40:00.000Z');
+    expect(result.current.prior10m).toBeNull();
+    expect(result.current.prior30m).toBeNull();
+    expect(result.current.error).toBeNull();
+  });
+
+  it('reports a failed lookback by its status while the primary stays', async () => {
+    mockFetch((url) =>
+      url.includes('time=')
+        ? jsonResponse({}, 500)
+        : jsonResponse(makeResponse()),
+    );
+
+    const { result } = renderHook(() =>
+      usePeriscopeStrikes(false, '2026-05-12'),
+    );
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.error).toBe('periscope-strikes lookback: HTTP 500');
+    expect(result.current.latest?.capturedAt).toBe('2026-05-12T18:40:00.000Z');
+    expect(result.current.prior10m).toBeNull();
+    expect(result.current.prior30m).toBeNull();
+  });
+
+  it('leaves both lookbacks null when the latest slot is the first one', async () => {
+    const calls: string[] = [];
+    mockFetch((url) => {
+      calls.push(url);
+      return jsonResponse(
+        makeResponse({ availableSlots: ['2026-05-12T18:40:00.000Z'] }),
+      );
+    });
+
+    const { result } = renderHook(() =>
+      usePeriscopeStrikes(false, '2026-05-12'),
+    );
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.latest?.spot).toBe(7340);
+    expect(result.current.prior10m).toBeNull();
+    expect(result.current.prior30m).toBeNull();
+    expect(result.current.error).toBeNull();
+    // No slot is before the first one, so no lookback request goes out.
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe('usePeriscopeStrikes: a newer request replaces an older one', () => {
+  type Rerender = (props: { e: string }) => void;
+
+  async function mountThenSwitchExpiry(
+    handler: (url: string, call: number) => Response | Promise<Response>,
+  ) {
+    let call = 0;
+    mockFetch((url) => handler(url, ++call));
+    const rendered = renderHook(
+      ({ e }: { e: string }) => usePeriscopeStrikes(false, e),
+      { initialProps: { e: '2026-05-12' } },
+    );
+    return { ...rendered, rerender: rendered.rerender as Rerender };
+  }
+
+  it('ignores a primary reply that lands after the expiry changed', async () => {
+    const first = deferred<Response>();
+    const { result, rerender } = await mountThenSwitchExpiry((_url, call) =>
+      call === 1
+        ? first.promise
+        : jsonResponse(
+            makeResponse({
+              spot: 2222,
+              capturedAt: null,
+              priorCapturedAt: null,
+              strikes: [],
+              availableSlots: [],
+            }),
+          ),
+    );
+
+    rerender({ e: '2026-05-13' });
+    await waitFor(() => expect(result.current.latest?.spot).toBe(2222));
+
+    first.resolve(jsonResponse(makeResponse({ spot: 1111 })));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(result.current.latest?.spot).toBe(2222);
+    expect(result.current.prior10m).toBeNull();
+  });
+
+  it('ignores lookbacks that land after the expiry changed', async () => {
+    const lookback10 = deferred<Response>();
+    const lookback30 = deferred<Response>();
+    const gamma = (g: number) =>
+      jsonResponse(
+        makeResponse({ strikes: [{ strike: 7350, gamma: g, charm: 0 }] }),
+      );
+    const { result, rerender } = await mountThenSwitchExpiry((url, call) => {
+      if (!url.includes('time=')) return jsonResponse(makeResponse());
+      // The first run's two lookbacks are calls 2 and 3.
+      if (call === 2) return lookback10.promise;
+      if (call === 3) return lookback30.promise;
+      return gamma(777);
+    });
+    await waitFor(() => expect(result.current.latest).not.toBeNull());
+
+    rerender({ e: '2026-05-13' });
+    await waitFor(() => expect(result.current.prior10m?.get(7350)).toBe(777));
+
+    lookback10.resolve(gamma(111));
+    lookback30.resolve(gamma(111));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(result.current.prior10m?.get(7350)).toBe(777);
+    expect(result.current.prior30m?.get(7350)).toBe(777);
+  });
+
+  it('does not report an error from a request a newer one replaced', async () => {
+    const first = deferred<Response>();
+    const { result, rerender } = await mountThenSwitchExpiry((_url, call) =>
+      call === 1 ? first.promise : jsonResponse(makeResponse({ spot: 2222 })),
+    );
+
+    rerender({ e: '2026-05-13' });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.latest?.spot).toBe(2222);
+
+    first.reject(new Error('late'));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.latest?.spot).toBe(2222);
+  });
+});
+
+describe('usePeriscopeStrikes: polling and refresh', () => {
+  it('polls on the interval while the market is open and shows the new payload', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let spot = 7340;
+    const fetchSpy = vi.fn(async () => jsonResponse(makeResponse({ spot })));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const { result } = renderHook(() =>
+      usePeriscopeStrikes(true, '2026-05-12'),
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    // Primary plus the 10m and 30m lookbacks.
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(result.current.latest?.spot).toBe(7340);
+
+    spot = 7400;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVALS.STRIKE_BATTLE_MAP);
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(6);
+    expect(result.current.latest?.spot).toBe(7400);
+  });
+
+  it('refresh() shows loading, fetches again and takes the new payload', async () => {
+    let spot = 7340;
+    const fetchSpy = vi.fn(async () => jsonResponse(makeResponse({ spot })));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const { result } = renderHook(() =>
+      usePeriscopeStrikes(false, '2026-05-12'),
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+    spot = 5555;
+    act(() => {
+      result.current.refresh();
+    });
+    expect(result.current.loading).toBe(true);
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(fetchSpy).toHaveBeenCalledTimes(6);
+    expect(result.current.latest?.spot).toBe(5555);
+  });
+});
+
+describe('usePeriscopeStrikes: the CT time of a snapshot', () => {
+  // `at` becomes the `time=` of the primary request, read from Intl parts.
+  // Stubbed on the prototype to the shapes an engine may return; the response
+  // has no captured slot, so no lookback request adds its own `time=`.
+  const AT = '2026-05-12T18:40:00.000Z';
+
+  it.each([
+    [
+      "the hour '24' some engines print for midnight",
+      { hour: '24', minute: '30' },
+      '00:30',
+    ],
+    ['a missing hour part', { minute: '45' }, '00:45'],
+    ['a missing minute part', { hour: '10' }, '10:00'],
+    ['ordinary parts', { hour: '09', minute: '05' }, '09:05'],
+  ])('asks for %s as the right CT time', async (_label, parts, expected) => {
+    vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts').mockReturnValue(
+      Object.entries(parts).map(([type, value]) => ({
+        type: type as Intl.DateTimeFormatPartTypes,
+        value,
+      })),
+    );
+    const urls: string[] = [];
+    mockFetch((url) => {
+      urls.push(url);
+      return jsonResponse(
+        makeResponse({ capturedAt: null, strikes: [], availableSlots: [] }),
+      );
+    });
+
+    const { result } = renderHook(() =>
+      usePeriscopeStrikes(false, '2026-05-12', AT),
+    );
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(urls).toHaveLength(1);
+    expect(new URL(urls[0]!, 'http://x').searchParams.get('time')).toBe(
+      expected,
+    );
   });
 });

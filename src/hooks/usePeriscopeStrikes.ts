@@ -155,7 +155,6 @@ export function usePeriscopeStrikes(
   const [prior30m, setPrior30m] = useState<Map<number, number> | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const mountedRef = useRef(true);
   // Cancels any in-flight request on rerun / unmount so a stale response
   // can't clobber a newer fetch's state and the browser stops the
   // bandwidth burn on rapid expiry/at changes. Threaded through every
@@ -169,9 +168,8 @@ export function usePeriscopeStrikes(
 
     try {
       const primary = await fetchLatest(expiry, at, ctrl.signal);
-      if (!mountedRef.current) return;
-      // Superseded by a newer fetch between resolve and parse — bail
-      // before clobbering newer state.
+      // Superseded by a newer fetch (or unmounted: the cleanup aborts) between
+      // resolve and parse — bail before clobbering newer state.
       if (ctrl.signal.aborted) return;
       setLatest(primary);
       setError(null);
@@ -203,34 +201,25 @@ export function usePeriscopeStrikes(
       const lookbackPromises: ReadonlyArray<
         Promise<PeriscopeStrikesResponse | null>
       > = [1, 3].map((back) => {
-        const idx = latestIdx - back;
-        if (idx < 0) return Promise.resolve(null);
-        const lookbackIso = slots[idx];
+        // No slot that far back: `slots[-1]` is undefined, same as past the end.
+        const lookbackIso = slots[latestIdx - back];
         if (lookbackIso == null) return Promise.resolve(null);
         return fetchSlot(lookbackIso, ctrl.signal);
       });
       const [p10, p30] = await Promise.all(lookbackPromises);
-      if (!mountedRef.current) return;
       if (ctrl.signal.aborted) return;
       setPrior10m(rowsToGammaMap(p10 ?? null));
       setPrior30m(rowsToGammaMap(p30 ?? null));
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (ctrl.signal.aborted) return;
-      if (mountedRef.current) setError(getErrorMessage(err));
+      setError(getErrorMessage(err));
     } finally {
       // Only clear loading if this fetch wasn't superseded — a newer
       // fetch owns loading=true until it itself resolves.
-      if (mountedRef.current && abortRef.current === ctrl) setLoading(false);
+      if (abortRef.current === ctrl) setLoading(false);
     }
   }, [expiry, at]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     if (accessMode === 'public') {
