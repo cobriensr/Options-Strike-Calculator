@@ -287,6 +287,73 @@ describe('GET /api/gamma-setups/active', () => {
     expect(ceilCall?.[1]).toBe(7402);
   });
 
+  it('passes JS numbers and ISO strings through unchanged and maps a null bar_open to 0 (fallback; the column is NOT NULL)', async () => {
+    // A driver (or a row cache) can hand back numbers and ISO strings
+    // instead of the Neon string/Date shapes. `bar_open` is NUMERIC NOT NULL
+    // (ws_gamma_setup_fires, migration #179), so the database never returns
+    // null there: the null input is a safety fallback for a value the column
+    // can't hold, pinned so it can't become NaN, and it is not the contract.
+    // A real 0 in a nullable column stays 0 and is not turned into null.
+    vi.mocked(getDowLabel).mockReturnValue('Thursday');
+    vi.mocked(getConfidenceTier).mockReturnValue('MEDIUM');
+    vi.mocked(loadDayContext).mockResolvedValue(defaultDayContext());
+    vi.mocked(loadPositiveGammaNodes).mockResolvedValue([]);
+    vi.mocked(loadRecentBars).mockResolvedValue([]);
+    mockSql.mockResolvedValueOnce([
+      {
+        id: 9,
+        fired_at: '2026-05-21T14:35:00.000Z',
+        signal_type: 'e1_long_call',
+        dow_label: 'Thursday',
+        confidence_tier: 'MEDIUM',
+        spot_at_fire: 7401.5,
+        node_strike: 7400,
+        node_gex: 300_000,
+        bar_open: null,
+        bar_high: 7402,
+        bar_low: '7394.0',
+        bar_close: 7401.25,
+        bar_range: 8,
+        es_basis_change_5m: 0.5,
+        ret_15m: 0,
+        ret_30m: '0.0012',
+        ret_60m: null,
+        ret_eod: -0.01,
+        trade_taken: true,
+        trade_pnl_dollars: 125.5,
+      },
+    ]);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._status).toBe(200);
+    expect((res._json as { fires: unknown[] }).fires).toEqual([
+      {
+        id: 9,
+        fired_at: '2026-05-21T14:35:00.000Z',
+        signal_type: 'e1_long_call',
+        dow_label: 'Thursday',
+        confidence_tier: 'MEDIUM',
+        spot_at_fire: 7401.5,
+        node_strike: 7400,
+        node_gex: 300_000,
+        bar_open: 0,
+        bar_high: 7402,
+        bar_low: 7394,
+        bar_close: 7401.25,
+        bar_range: 8,
+        es_basis_change_5m: 0.5,
+        ret_15m: 0,
+        ret_30m: 0.0012,
+        ret_60m: null,
+        ret_eod: -0.01,
+        trade_taken: true,
+        trade_pnl_dollars: 125.5,
+      },
+    ]);
+  });
+
   it('returns null confidence_tier on weekends (no DOW)', async () => {
     vi.mocked(getDowLabel).mockReturnValue(null);
     vi.mocked(loadDayContext).mockResolvedValue({

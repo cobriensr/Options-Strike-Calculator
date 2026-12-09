@@ -22,6 +22,7 @@ vi.mock('../cron/build-features.js', () => ({
 }));
 
 import handler from '../journal/backfill-features';
+import { Sentry, metrics } from '../_lib/sentry.js';
 
 describe('POST /api/journal/backfill-features', () => {
   const originalEnv = process.env;
@@ -97,13 +98,48 @@ describe('POST /api/journal/backfill-features', () => {
     expect(res._json).toMatchObject({ dates: 5, featuresBuilt: 5 });
   });
 
-  it('returns 500 if the cron handler throws after headers sent', async () => {
-    mockBuildFeaturesHandler.mockRejectedValueOnce(new Error('downstream'));
+  it('returns 500 with the error message, and reports it, when the cron handler throws before responding', async () => {
+    const downstream = new Error('downstream');
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    mockBuildFeaturesHandler.mockRejectedValueOnce(downstream);
     const req = mockRequest({ method: 'POST' });
     const res = mockResponse();
     await handler(req, res);
-    // headersSent is false in our mock res, so the catch should set 500.
+    // headersSent is false, so the catch writes the 500.
     expect(res._status).toBe(500);
-    expect(res._json).toMatchObject({ error: 'downstream' });
+    expect(res._json).toEqual({ error: 'downstream' });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(downstream);
+    expect(done).toHaveBeenCalledWith({ status: 500, error: 'unhandled' });
+  });
+
+  it('reports a throw after the cron handler already sent headers, without writing a second response', async () => {
+    const late = new Error('failed mid-stream');
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    mockBuildFeaturesHandler.mockRejectedValueOnce(late);
+    const req = mockRequest({ method: 'POST' });
+    const res = mockResponse();
+    res.headersSent = true;
+    await handler(req, res);
+
+    // The mock response starts at 200 / null; a second write would change both.
+    expect(res._status).toBe(200);
+    expect(res._json).toBeNull();
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(late);
+    expect(done).toHaveBeenCalledWith({ status: 500, error: 'unhandled' });
+  });
+
+  it('answers a non-Error rejection with the generic message and still reports it', async () => {
+    mockBuildFeaturesHandler.mockRejectedValueOnce('boom');
+    const req = mockRequest({ method: 'POST' });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Backfill failed' });
+    expect(Sentry.captureException).toHaveBeenCalledWith('boom');
   });
 });

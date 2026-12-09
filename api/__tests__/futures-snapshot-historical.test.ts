@@ -19,6 +19,7 @@ vi.mock('../_lib/db.js', () => ({
 vi.mock('../_lib/sentry.js', () => ({
   Sentry: {
     captureException: vi.fn(),
+    captureMessage: vi.fn(),
     withIsolationScope: vi.fn(
       (
         fn: (scope: {
@@ -58,6 +59,8 @@ vi.mock('../_lib/vix-term-structure.js', () => ({
 
 import handler from '../futures/snapshot.js';
 import { guardOwnerOrGuestEndpoint } from '../_lib/api-helpers.js';
+import logger from '../_lib/logger.js';
+import { Sentry } from '../_lib/sentry.js';
 import { fetchVixTermStructure } from '../_lib/vix-term-structure.js';
 
 // Historical bar timestamp fixture (1 min before picked `at`)
@@ -178,6 +181,22 @@ function setupHistoricalDispatch(opts: {
 
       return Promise.resolve([]);
     },
+  );
+}
+
+/**
+ * Wrap the dispatcher installed by `setupHistoricalDispatch` so every query
+ * that binds one of `symbols` rejects with `error`; the MIN(ts) and SPX
+ * lookups, which bind no symbol, still answer.
+ */
+function rejectQueriesFor(symbols: readonly string[], error: Error) {
+  const dispatch = mockSql.getMockImplementation();
+  if (!dispatch) throw new Error('call setupHistoricalDispatch first');
+  mockSql.mockImplementation(
+    (strings: TemplateStringsArray, ...values: unknown[]) =>
+      values.some((v) => typeof v === 'string' && symbols.includes(v))
+        ? Promise.reject(error)
+        : dispatch(strings, ...values),
   );
 }
 
@@ -378,6 +397,93 @@ describe('GET /api/futures/snapshot?at=<ISO>', () => {
     expect(json.updatedAt).toBeNull();
     expect(json.oldestTs).toBe('2026-04-18T13:30:00.000Z');
     expect(json.requestedAt).toBe(PICKED_AT);
+
+    // Every symbol answered "no bar": that is an empty pick, not a failure.
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  // ── A failing symbol ──────────────────────────────────────
+
+  it('drops one symbol whose query rejects, reports it, and still returns the others', async () => {
+    setupHistoricalDispatch({
+      symbols: {
+        ...ALL_NULL_SYMBOLS,
+        ES: makeSymbolData({ latestClose: '5710' }),
+        NQ: makeSymbolData({ latestClose: '20500' }),
+      },
+      oldestTs: '2026-03-15T13:30:00.000Z',
+      spx: '5700',
+    });
+    const nqError = new Error('nq query failed');
+    rejectQueriesFor(['NQ'], nqError);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { at: PICKED_AT } }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    const json = res._json as {
+      snapshots: { symbol: string; price: number }[];
+      esSpxBasis: number | null;
+      requestedAt: string | null;
+    };
+    expect(json.snapshots).toEqual([
+      expect.objectContaining({ symbol: 'ES', price: 5710 }),
+    ]);
+    expect(json.esSpxBasis).toBe(10);
+    expect(json.requestedAt).toBe(PICKED_AT);
+
+    // The one failure is logged and sent to Sentry by name ...
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      { err: nqError },
+      'historical computeSnapshot failed for one symbol',
+    );
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(nqError);
+    // ... but it is not the "all symbols failed" alert: ES survived.
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+  });
+
+  it('answers 200 with no snapshots and an error alert when every symbol query rejects', async () => {
+    setupHistoricalDispatch({
+      symbols: {
+        ...ALL_NULL_SYMBOLS,
+        ES: makeSymbolData({ latestClose: '5710' }),
+      },
+      oldestTs: '2026-03-15T13:30:00.000Z',
+      spx: '5700',
+    });
+    const dbError = new Error('futures_bars unavailable');
+    rejectQueriesFor(['ES', 'NQ', 'ZN', 'RTY', 'CL', 'GC'], dbError);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({ method: 'GET', query: { at: PICKED_AT } }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    expect(res._json).toEqual({
+      snapshots: [],
+      vixTermStructure: null,
+      esSpxBasis: null,
+      updatedAt: null,
+      oldestTs: '2026-03-15T13:30:00.000Z',
+      requestedAt: PICKED_AT,
+    });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(6);
+    expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+    expect(logger.warn).toHaveBeenCalledTimes(6);
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'futures snapshot: all symbols failed',
+      { level: 'error' },
+    );
   });
 
   // ── Basis null when no SPX row ────────────────────────────

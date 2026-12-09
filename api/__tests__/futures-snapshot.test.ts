@@ -228,6 +228,37 @@ describe('GET /api/futures/snapshot', () => {
     expect(es!.price).toBe(5700);
   });
 
+  it('returns updatedAt null, with the snapshots intact, when the row has no ts', async () => {
+    // futures_snapshots.ts is nullable on the read side; a row without one has
+    // no timestamp to show, and must not reach `new Date('null')`.
+    mockSql.mockResolvedValueOnce([
+      { ...makeSnapshotRow('ES', 5700, 0.15, 0.8, 1.3), ts: null },
+    ]);
+    mockSql.mockResolvedValueOnce([{ oldest: null }]);
+    mockSql.mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toEqual({
+      snapshots: [
+        {
+          symbol: 'ES',
+          price: 5700,
+          change1hPct: 0.15,
+          changeDayPct: 0.8,
+          volumeRatio: 1.3,
+        },
+      ],
+      vixTermStructure: VIX_TERM,
+      esSpxBasis: null,
+      updatedAt: null,
+      oldestTs: null,
+      requestedAt: null,
+    });
+  });
+
   // ── VIX term structure ────────────────────────────────────
 
   it('passes a fully degraded VIX term structure through unchanged', async () => {
