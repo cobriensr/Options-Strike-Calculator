@@ -159,6 +159,199 @@ describe('usePolledWindowSignal', () => {
   });
 });
 
+describe('usePolledWindowSignal: cache storage that is missing or damaged', () => {
+  beforeEach(() => {
+    fetchMock.mockReset();
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('shows no cached payload when localStorage is missing', () => {
+    vi.stubGlobal('localStorage', undefined);
+
+    const { result } = renderHook(() =>
+      usePolledWindowSignal<TestPayload>(makeOpts({ inWindow: () => false })),
+    );
+
+    expect(result.current.displayData).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('shows the fetched payload, and writes no cache, when localStorage is missing', async () => {
+    vi.stubGlobal('localStorage', undefined);
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => payload({ value: 8 }),
+    });
+
+    const { result } = renderHook(() =>
+      usePolledWindowSignal<TestPayload>(makeOpts()),
+    );
+
+    await waitFor(() => {
+      expect(result.current.displayData?.value).toBe(8);
+    });
+    expect(result.current.error).toBeNull();
+    vi.unstubAllGlobals();
+    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+  });
+
+  it('shows no payload, and does not throw, when storage goes away between the read and the eviction', () => {
+    // The read finds a prior-day slot, then storage disappears, so the
+    // eviction that follows runs with no localStorage.
+    const getItem = vi
+      .spyOn(Storage.prototype, 'getItem')
+      .mockImplementation(() => {
+        vi.stubGlobal('localStorage', undefined);
+        return JSON.stringify({
+          data: payload({ date: '2026-06-04', value: 99 }),
+          savedAt: '2026-06-04T20:00:00Z',
+          date: '2026-06-04',
+        });
+      });
+
+    try {
+      const { result } = renderHook(() =>
+        usePolledWindowSignal<TestPayload>(makeOpts({ inWindow: () => false })),
+      );
+
+      expect(getItem).toHaveBeenCalledWith(STORAGE_KEY);
+      expect(result.current.displayData).toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      getItem.mockRestore();
+    }
+  });
+
+  it.each([
+    // An earlier date, so a reader that took it for a readable entry would
+    // evict it as stale: the slot staying put shows it was never read.
+    [
+      'an entry with no data',
+      JSON.stringify({ date: '2026-06-04', savedAt: 'x' }),
+    ],
+    [
+      'an entry whose savedAt is not text',
+      JSON.stringify({
+        data: payload({ value: 3 }),
+        savedAt: 5,
+        date: TODAY,
+      }),
+    ],
+    ['a stored null', 'null'],
+    ['text that is not JSON', '{not json'],
+  ])('treats %s in the cache slot as a miss', (_label, stored) => {
+    localStorage.setItem(STORAGE_KEY, stored);
+
+    const { result } = renderHook(() =>
+      usePolledWindowSignal<TestPayload>(makeOpts({ inWindow: () => false })),
+    );
+
+    expect(result.current.displayData).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(localStorage.getItem(STORAGE_KEY)).toBe(stored);
+  });
+});
+
+describe('usePolledWindowSignal: requests that end early', () => {
+  beforeEach(() => {
+    fetchMock.mockReset();
+    localStorage.clear();
+  });
+
+  it('ignores a body that lands after a newer fetch replaced its request', async () => {
+    let resolveStaleBody!: (body: TestPayload) => void;
+    let staleBodyAsked = false;
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        json: () => {
+          staleBodyAsked = true;
+          return new Promise<TestPayload>((resolve) => {
+            resolveStaleBody = resolve;
+          });
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => payload({ value: 2 }),
+      });
+    const { result } = renderHook(() =>
+      usePolledWindowSignal<TestPayload>(makeOpts()),
+    );
+    await waitFor(() => expect(staleBodyAsked).toBe(true));
+
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.displayData?.value).toBe(2);
+
+    await act(async () => {
+      resolveStaleBody(payload({ value: 1 }));
+      await Promise.resolve();
+    });
+
+    // The late body shows nowhere, and does not replace the cached one.
+    expect(result.current.displayData?.value).toBe(2);
+    expect(result.current.data?.value).toBe(2);
+    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY)!) as {
+      data: TestPayload;
+    };
+    expect(stored.data.value).toBe(2);
+  });
+
+  it('does not show the failure of a request that a newer fetch replaced', async () => {
+    let rejectStale!: (err: Error) => void;
+    fetchMock
+      .mockReturnValueOnce(
+        new Promise((_resolve, reject) => {
+          rejectStale = reject;
+        }),
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => payload({ value: 2 }),
+      });
+    const { result } = renderHook(() =>
+      usePolledWindowSignal<TestPayload>(makeOpts()),
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.displayData?.value).toBe(2);
+
+    // A plain network error, not an AbortError: only the aborted signal marks
+    // this request as replaced.
+    await act(async () => {
+      rejectStale(new Error('network down'));
+      await Promise.resolve();
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.displayData?.value).toBe(2);
+  });
+
+  it('does not show an abort as an error', async () => {
+    fetchMock.mockRejectedValue(new DOMException('Aborted', 'AbortError'));
+
+    const { result } = renderHook(() =>
+      usePolledWindowSignal<TestPayload>(makeOpts()),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.current.error).toBeNull();
+    expect(result.current.displayData).toBeNull();
+  });
+});
+
 // ============================================================
 // A day boundary crossed while mounted (docs/superpowers/specs/
 // panel-date-rollover-2026-11-14.md, Phase 10)
