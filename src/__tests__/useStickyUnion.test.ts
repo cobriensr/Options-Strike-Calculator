@@ -9,7 +9,7 @@ import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { StrictMode, createElement, useEffect, type ReactNode } from 'react';
 import { renderHook, act } from '@testing-library/react';
 import { useETToday } from '../hooks/useETToday';
-import { useStickyUnion } from '../hooks/useStickyUnion';
+import { enforceCap, useStickyUnion } from '../hooks/useStickyUnion';
 
 interface Alert {
   id: string;
@@ -131,6 +131,64 @@ describe('useStickyUnion', () => {
       useStickyUnion<Alert>([], { key: keyFn, storageKey: 'bad-key-2' }),
     );
     expect(result.current).toEqual([]);
+  });
+
+  it.each(['{"a":1}', 'null', '42'])(
+    'a slot holding %s, which is not an array, reads as empty and is healed by the next write',
+    (raw) => {
+      vi.useFakeTimers();
+      try {
+        localStorage.setItem('obj-key', raw);
+        const { result, rerender } = renderHook(
+          ({ items }: { items: Alert[] }) =>
+            useStickyUnion<Alert>(items, {
+              key: keyFn,
+              storageKey: 'obj-key',
+            }),
+          { initialProps: { items: [] as Alert[] } },
+        );
+        expect(result.current).toEqual([]);
+
+        rerender({ items: [{ id: 'a', pct: 1 }] });
+        act(() => {
+          vi.advanceTimersByTime(1000);
+        });
+
+        expect(result.current).toEqual([{ id: 'a', pct: 1 }]);
+        expect(JSON.parse(localStorage.getItem('obj-key') as string)).toEqual([
+          ['a', { id: 'a', pct: 1 }],
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('reads only the [string, value] pairs of a slot and drops every other entry', () => {
+    localStorage.setItem(
+      'mixed-key',
+      JSON.stringify([
+        ['a', { id: 'a', pct: 1 }],
+        // A two-character string passes a length check and has a string
+        // first character, so only the array check drops it.
+        'ab',
+        ['only-one'],
+        [7, { id: 'x', pct: 2 }],
+        ['c', { id: 'c', pct: 4 }, 'extra'],
+        ['b', { id: 'b', pct: 3 }],
+      ]),
+    );
+
+    const { result } = renderHook(() =>
+      useStickyUnion<Alert>([], { key: keyFn, storageKey: 'mixed-key' }),
+    );
+
+    // The bare string, the 1-tuple, the numeric key and the 3-tuple are gone;
+    // the pairs keep their stored order.
+    expect(result.current).toEqual([
+      { id: 'a', pct: 1 },
+      { id: 'b', pct: 3 },
+    ]);
   });
 
   // ── localStorage WRITE degrade (quota / private mode) ────────────────
@@ -1410,5 +1468,163 @@ describe('useStickyUnion: sweep relative to the live day', () => {
     expect(has(slot('lottery', TODAY, 'sigB'))).toBe(false);
     expect(has(slot('lottery', NEXT, 'sigB'))).toBe(true);
     for (const k of bystanders) expect(localStorage.getItem(k)).toBe('keep-me');
+  });
+
+  describe('storage that is missing, and keys that are not feed slots', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('reads nothing from a slot it cannot reach, and still pins in memory', () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(`${TODAY}T17:00:00Z`));
+      put(slot('lottery', TODAY, 'sigA'));
+      vi.stubGlobal('localStorage', undefined);
+
+      const { result, rerender } = renderFeed(TODAY);
+      expect(result.current).toEqual([]);
+
+      rerender({ date: TODAY, items: [{ id: 'a', pct: 1 }] });
+      expect(result.current).toEqual([{ id: 'a', pct: 1 }]);
+    });
+
+    it('writes nothing, and does not throw, when storage is missing as the debounced write fires', () => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      vi.setSystemTime(new Date(`${TODAY}T17:00:00Z`));
+      vi.stubGlobal('localStorage', undefined);
+      const { result } = renderFeed(TODAY, [{ id: 'a', pct: 1 }]);
+
+      expect(() => {
+        act(() => {
+          vi.advanceTimersByTime(1000);
+        });
+      }).not.toThrow();
+      expect(result.current).toEqual([{ id: 'a', pct: 1 }]);
+
+      vi.unstubAllGlobals();
+      expect(has(slot('lottery', TODAY, 'sigA'))).toBe(false);
+    });
+
+    it('sweeps nothing when storage is missing', () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(`${TODAY}T17:00:00Z`));
+      put(slot('lottery', PAST, 'sigA'));
+      vi.stubGlobal('localStorage', undefined);
+
+      expect(() => renderFeed(TODAY)).not.toThrow();
+
+      vi.unstubAllGlobals();
+      expect(has(slot('lottery', PAST, 'sigA'))).toBe(true);
+    });
+
+    it.each([
+      ['a key with two segments', 'feed-union:lottery', slot('lottery', PAST)],
+      [
+        'a key with no feed',
+        'feed-union::2026-06-07',
+        'feed-union::2026-06-03',
+      ],
+      ['a key with no date', 'feed-union:lottery:', slot('lottery', PAST)],
+    ])('does not sweep for %s', (_label, storageKey, stale) => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(`${TODAY}T17:00:00Z`));
+      put(stale);
+
+      const { result } = renderHook(() =>
+        useStickyUnion<Alert>([], { key: keyFn, storageKey }),
+      );
+
+      expect(result.current).toEqual([]);
+      expect(has(stale)).toBe(true);
+    });
+
+    it('carries on past a slot name that reads as missing', () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(`${TODAY}T17:00:00Z`));
+      const first = slot('lottery', '2026-06-01', 'sigA');
+      const second = slot('lottery', '2026-06-02', 'sigA');
+      put(first);
+      put(second);
+      const realKey = Storage.prototype.key;
+      const keySpy = vi
+        .spyOn(Storage.prototype, 'key')
+        .mockImplementation(function (this: Storage, index: number) {
+          return index === 0 ? null : realKey.call(this, index);
+        });
+      try {
+        renderFeed(TODAY);
+      } finally {
+        keySpy.mockRestore();
+      }
+
+      // The name at index 0 reads as missing, so its slot is passed over; the
+      // sweep goes on and deletes the other.
+      expect([has(first), has(second)].filter(Boolean)).toHaveLength(1);
+    });
+  });
+});
+
+// ============================================================
+// The size cap, on its own: the eviction order and the counters it relies on.
+// ============================================================
+
+describe('enforceCap', () => {
+  const CAP = 8000;
+
+  /** `count` keys k0..k{count-1}, each seen one tick after the key before it. */
+  function build(count: number) {
+    const union = new Map<string, number>();
+    const seen = new Map<string, number>();
+    for (let i = 0; i < count; i++) {
+      union.set(`k${i}`, i);
+      seen.set(`k${i}`, i + 1);
+    }
+    return { union, seen };
+  }
+
+  it('evicts the least recently seen keys that are not protected, and prunes their counters', () => {
+    const { union, seen } = build(CAP + 3);
+
+    // k0 and k1 are the stalest but protected, so k2, k3 and k4 go instead.
+    enforceCap(union, seen, new Set(['k0', 'k1']));
+
+    expect(union.size).toBe(CAP);
+    expect(seen.size).toBe(CAP);
+    for (const k of ['k0', 'k1', 'k5']) expect(union.has(k)).toBe(true);
+    for (const k of ['k2', 'k3', 'k4']) {
+      expect(union.has(k)).toBe(false);
+      expect(seen.has(k)).toBe(false);
+    }
+  });
+
+  it('ranks a key that has no counter as the stalest', () => {
+    const { union, seen } = build(CAP + 2);
+    seen.delete('k100');
+    seen.delete('k200');
+
+    enforceCap(union, seen, new Set());
+
+    expect(union.size).toBe(CAP);
+    expect(union.has('k100')).toBe(false);
+    expect(union.has('k200')).toBe(false);
+    expect(union.has('k0')).toBe(true);
+  });
+
+  it('keeps every protected key when they alone are over the cap', () => {
+    const { union, seen } = build(CAP + 2);
+    const everyKey = new Set(union.keys());
+
+    enforceCap(union, seen, everyKey);
+
+    expect(union.size).toBe(CAP + 2);
+    expect(seen.size).toBe(CAP + 2);
+  });
+
+  it('leaves a union at or under the cap alone', () => {
+    const { union, seen } = build(CAP);
+
+    enforceCap(union, seen, new Set());
+
+    expect(union.size).toBe(CAP);
   });
 });

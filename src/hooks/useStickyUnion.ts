@@ -206,6 +206,32 @@ function persistUnion(storageKey: string, serialized: string): void {
   }
 }
 
+/** A debounced write that has been staged but not yet landed. */
+interface StagedWrite {
+  storageKey: string;
+  payload: string;
+}
+
+/**
+ * Land the staged write, if there is one, and drop the timer that was waiting
+ * to. The debounce timer and every flush (slot change, unmount, page hide) run
+ * this same step, so the timer always fires with the write still staged.
+ */
+function flushStagedWrite(
+  timerRef: { current: ReturnType<typeof setTimeout> | null },
+  stagedRef: { current: StagedWrite | null },
+): void {
+  if (timerRef.current != null) {
+    clearTimeout(timerRef.current);
+    timerRef.current = null;
+  }
+  const staged = stagedRef.current;
+  if (staged != null) {
+    stagedRef.current = null;
+    persistUnion(staged.storageKey, staged.payload);
+  }
+}
+
 /** The token that opens every feed-union storageKey: the prefix sans its `:`. */
 const FEED_UNION_TOKEN = FEED_UNION_PREFIX.slice(0, -1);
 
@@ -280,8 +306,14 @@ function sweepStaleKeys(feed: string, liveDay: string): void {
  * If protected keys alone exceed the cap (pathological: a single payload
  * larger than the cap) we keep them all rather than violate the never-vanish
  * guarantee — the cap is a soft guard, correctness wins.
+ *
+ * Exported only for its own table test (coverage-gaps spec 2026-12-06,
+ * "Fallbacks stay": a pure private helper may be exported). It mutates its
+ * arguments and holds no state. `union` and `seen` are always written
+ * together, so the `seen.get(...) ?? 0` arms are reached only by a direct
+ * call.
  */
-function enforceCap<T>(
+export function enforceCap<T>(
   union: Map<string, T>,
   seen: Map<string, number>,
   protectedKeys: ReadonlySet<string>,
@@ -296,10 +328,9 @@ function enforceCap<T>(
   }
   candidates.sort((a, b) => (seen.get(a) ?? 0) - (seen.get(b) ?? 0));
 
-  const evictCount = Math.min(overflow, candidates.length);
-  for (let i = 0; i < evictCount; i++) {
-    const victim = candidates[i];
-    if (victim === undefined) break;
+  // `slice` stops at the end of the list, so a pile of protected keys that is
+  // itself over the cap evicts only what is there to evict.
+  for (const victim of candidates.slice(0, overflow)) {
     union.delete(victim);
     seen.delete(victim);
   }
@@ -336,10 +367,7 @@ export function useStickyUnion<T>(
 
   // Pending debounced-persist timer + the storageKey/payload it will write.
   const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingPersistRef = useRef<{
-    storageKey: string;
-    payload: string;
-  } | null>(null);
+  const pendingPersistRef = useRef<StagedWrite | null>(null);
 
   // The rows last ingested, tagged with the slot they belong to. State, so
   // React re-renders when the union grows or updates; set only when an ingest
@@ -367,15 +395,7 @@ export function useStickyUnion<T>(
   // Flush any pending debounced write immediately (used on slot change +
   // unmount). Clears the timer and writes the staged payload synchronously.
   const flushPersist = (): void => {
-    if (persistTimerRef.current != null) {
-      clearTimeout(persistTimerRef.current);
-      persistTimerRef.current = null;
-    }
-    const pending = pendingPersistRef.current;
-    if (pending != null) {
-      pendingPersistRef.current = null;
-      persistUnion(pending.storageKey, pending.payload);
-    }
+    flushStagedWrite(persistTimerRef, pendingPersistRef);
   };
 
   // Stage a debounced write: snapshot the payload now, write at most once
@@ -384,11 +404,7 @@ export function useStickyUnion<T>(
     pendingPersistRef.current = { storageKey: slot, payload };
     if (persistTimerRef.current != null) return; // a trailing write is queued
     persistTimerRef.current = setTimeout(() => {
-      persistTimerRef.current = null;
-      const pending = pendingPersistRef.current;
-      if (pending == null) return;
-      pendingPersistRef.current = null;
-      persistUnion(pending.storageKey, pending.payload);
+      flushStagedWrite(persistTimerRef, pendingPersistRef);
     }, PERSIST_DEBOUNCE_MS);
   };
 
@@ -555,7 +571,6 @@ export function useStickyUnion<T>(
   // `pagehide` (preferred over `beforeunload` for bfcache) and a `hidden`
   // `visibilitychange` are the last reliable moments to land the staged write.
   useEffect(() => {
-    if (typeof window === 'undefined') return;
     const flushOnPageHide = (): void => {
       flushPersist();
     };
