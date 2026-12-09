@@ -261,6 +261,45 @@ describe('wrapFetch', () => {
     expect(fake.whoamiCalls).toBe(0);
   });
 
+  it('counts 401s on a URL that starts with "http" but cannot be parsed', async () => {
+    // `new URL('http://')` throws, so isAuthEndpoint answers "not an auth
+    // endpoint" and the 401s count like any other.
+    cookieGetSpy.mockReturnValue('sc-hint=1');
+    const fake = makeFetch({ status: 401, whoamiMode: 'public' });
+    const wrapped = wrapFetch(fake.fetch);
+
+    await wrapped('http://');
+    await wrapped('http://');
+    await flushPromises();
+
+    expect(fake.whoamiCalls).toBe(1);
+    expect(cookieWrites).toHaveLength(2);
+    expect(dispatchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a 401 for an input that is not a string, URL or Request (pins today: it never counts)', async () => {
+    // A real fetch would stringify this input, but extractUrl returns null for
+    // it, so its 401s never count toward the debounce or reach the probe. If
+    // that is ever changed to `String(input)`, this test flips.
+    cookieGetSpy.mockReturnValue('sc-hint=1');
+    const original = vi.fn(
+      async () => new Response(null, { status: 401 }),
+    ) as unknown as typeof fetch;
+    const wrapped = wrapFetch(original);
+    const odd = { toString: () => '/api/quotes' } as unknown as RequestInfo;
+
+    await wrapped(odd);
+    await wrapped(odd);
+    await flushPromises();
+
+    const probes = vi
+      .mocked(original)
+      .mock.calls.filter(([url]) => url === '/api/auth/whoami');
+    expect(probes).toHaveLength(0);
+    expect(cookieWrites).toHaveLength(0);
+    expect(dispatchSpy).not.toHaveBeenCalled();
+  });
+
   it('returns the original Response object verbatim on 401', async () => {
     cookieGetSpy.mockReturnValue('sc-hint=1');
     const expectedBody = JSON.stringify({ error: 'Not authenticated' });
@@ -323,5 +362,52 @@ describe('wrapFetch', () => {
 
     expect(cookieWrites).toHaveLength(2);
     expect(dispatchSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('installAuthInterceptor', () => {
+  // `installed` is module state, so each case imports a fresh copy of the
+  // module. The static import above shares one flag with every wrapFetch case.
+  let savedFetch: typeof fetch;
+
+  beforeEach(() => {
+    savedFetch = window.fetch;
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    window.fetch = savedFetch;
+  });
+
+  function stubBase() {
+    const base = vi.fn<typeof fetch>(() => Promise.resolve(new Response('ok')));
+    window.fetch = base;
+    return base;
+  }
+
+  it('wraps window.fetch on the first call and still reaches the original', async () => {
+    const base = stubBase();
+    const mod = await import('../../utils/authInterceptor');
+
+    mod.installAuthInterceptor();
+
+    expect(window.fetch).not.toBe(base);
+    const res = await window.fetch('/api/quotes');
+    expect(base).toHaveBeenCalledTimes(1);
+    expect(base.mock.calls[0]?.[0]).toBe('/api/quotes');
+    expect(await res.text()).toBe('ok');
+  });
+
+  it('is a no-op on the second call: no double wrap', async () => {
+    const base = stubBase();
+    const mod = await import('../../utils/authInterceptor');
+
+    mod.installAuthInterceptor();
+    const installedFetch = window.fetch;
+    mod.installAuthInterceptor();
+
+    expect(window.fetch).toBe(installedFetch);
+    await window.fetch('/api/quotes');
+    expect(base).toHaveBeenCalledTimes(1);
   });
 });

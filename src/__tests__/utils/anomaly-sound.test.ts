@@ -83,9 +83,13 @@ function makeAudioContextStub(): {
  * capturing per-oscillator frequency + peak gain, it tracks how many
  * contexts were constructed, the `close()` call count (via a shared resolved
  * Promise), and the `ended` listeners registered on each oscillator so a test
- * can fire the lifecycle handler that releases the context.
+ * can fire the lifecycle handler that releases the context. With
+ * `closeRejects`, `close()` still counts the call but returns a rejected
+ * promise, as a real context does when it is already closed.
  */
-function makeRichAudioContextStub(): {
+function makeRichAudioContextStub({
+  closeRejects = false,
+}: { closeRejects?: boolean } = {}): {
   Ctor: new () => AudioContext;
   constructed: Array<{ frequency: number; peakGain: number }>;
   contexts: number;
@@ -129,7 +133,9 @@ function makeRichAudioContextStub(): {
 
     close() {
       state.close += 1;
-      return Promise.resolve();
+      return closeRejects
+        ? Promise.reject(new Error('already closed'))
+        : Promise.resolve();
     }
   }
 
@@ -250,6 +256,30 @@ describe('anomaly-sound util', () => {
     expect(stub.closeCalls()).toBe(1);
   });
 
+  it('swallows a rejected close() when the oscillator ends', async () => {
+    const stub = makeRichAudioContextStub({ closeRejects: true });
+    vi.stubGlobal('AudioContext', stub.Ctor);
+
+    expect(playAnomalyChime('entry')).toBe('played');
+    stub.endedListeners[0]!();
+    // Let the rejection reach its handler; an unhandled one fails the run.
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(stub.closeCalls()).toBe(1);
+  });
+
+  it('writes "true" when the flag is turned back on, and the chime plays again', () => {
+    setAnomalySoundEnabled(false);
+    expect(localStorage.getItem('anomalySoundEnabled')).toBe('false');
+    expect(playAnomalyChime()).toBe('disabled');
+
+    setAnomalySoundEnabled(true);
+
+    expect(localStorage.getItem('anomalySoundEnabled')).toBe('true');
+    expect(isAnomalySoundEnabled()).toBe(true);
+    expect(playAnomalyChime()).toBe('played');
+  });
+
   describe('playSweepAlarm', () => {
     it('returns disabled when the localStorage flag is false', () => {
       setAnomalySoundEnabled(false);
@@ -310,6 +340,18 @@ describe('anomaly-sound util', () => {
 
       // Total sweep window: 3 notes × (0.12 + 0.04) + 0.1 buffer ≈ 580ms.
       vi.advanceTimersByTime(1000);
+      expect(stub.closeCalls()).toBe(1);
+    });
+
+    it('swallows a rejected close() when the sweep timeout fires', async () => {
+      const stub = makeRichAudioContextStub({ closeRejects: true });
+      vi.stubGlobal('AudioContext', stub.Ctor);
+
+      expect(playSweepAlarm('warning')).toBe('played');
+      // The close timeout is Math.ceil((0.48 + 0.1) * 1000) = 580 ms. An
+      // unhandled rejection from close() fails the run.
+      await vi.advanceTimersByTimeAsync(1000);
+
       expect(stub.closeCalls()).toBe(1);
     });
 

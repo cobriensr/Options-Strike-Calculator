@@ -114,6 +114,31 @@ describe('buildPreviousRecommendation', () => {
     expect(output).toContain('at after opening range confirms');
   });
 
+  // Pins today's text, dangling "at" included. Dropping the suffix when there
+  // is no timing would read cleaner, but it changes a prompt fallback string,
+  // so that is the owner's call and not made here.
+  it.each([
+    ['neither timing nor condition', {}],
+    ['empty timing and condition', { timing: '', condition: '' }],
+  ])('ends the entry part at "at" with %s', (_label, timingFields) => {
+    const result = makeResult({
+      entryPlan: {
+        entry1: {
+          structure: 'IC',
+          delta: 8,
+          sizePercent: 50,
+          note: '',
+          ...timingFields,
+        },
+      },
+    });
+
+    const output = buildPreviousRecommendation(result);
+
+    // The entry part is the last one, so the text ends right after "at ".
+    expect(output.endsWith('. Entry 1: IC 8Δ at ')).toBe(true);
+  });
+
   it('prefers timing over condition when both are present', () => {
     const result = makeResult({
       entryPlan: {

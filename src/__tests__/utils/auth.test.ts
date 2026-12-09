@@ -2,8 +2,32 @@ import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import {
   checkIsOwner,
   clearHintCookies,
+  getAccessMode,
   hasHintCookie,
 } from '../../utils/auth';
+
+describe('getAccessMode', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['the guest hint alone', 'theme=dark; sc-guest-hint=1', 'guest'],
+    ['both hints (owner wins)', 'sc-hint=1; sc-guest-hint=1', 'owner'],
+    ['neither hint', '', 'public'],
+  ] as const)('is %s -> %s', (_label, cookie, expected) => {
+    const origDev = import.meta.env.DEV;
+    try {
+      (import.meta.env as Record<string, unknown>).DEV = false;
+      vi.spyOn(document, 'cookie', 'get').mockReturnValue(cookie);
+      expect(getAccessMode()).toBe(expected);
+      // Only the owner mode is the owner.
+      expect(checkIsOwner()).toBe(expected === 'owner');
+    } finally {
+      (import.meta.env as Record<string, unknown>).DEV = origDev;
+    }
+  });
+});
 
 describe('checkIsOwner', () => {
   afterEach(() => {
