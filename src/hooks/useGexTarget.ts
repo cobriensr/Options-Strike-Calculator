@@ -550,7 +550,7 @@ export function useGexTarget(marketOpen: boolean): UseGexTargetReturn {
   // `timestamp` is current and `isLive` evaluates correctly without an extra
   // network round-trip.
   useEffect(() => {
-    if (!isScrubbed) {
+    if (scrubTimestamp == null) {
       // Exiting scrub: restore the latest cached snapshot. Without this,
       // `timestamp` would still hold the scrubbed value (or undefined from a
       // cache-miss fallback fetch), making `isFresh` evaluate false and
@@ -568,7 +568,6 @@ export function useGexTarget(marketOpen: boolean): UseGexTargetReturn {
       }
       return;
     }
-    if (scrubTimestamp == null) return;
     // A pin from another date: the date just rolled or was picked while
     // scrubbed. The commit carrying the new date still holds the old pin, and
     // Effect 1 has just emptied the cache, so this would fetch the old time
@@ -588,7 +587,7 @@ export function useGexTarget(marketOpen: boolean): UseGexTargetReturn {
     } else {
       void fetchData(scrubTimestamp);
     }
-  }, [isScrubbed, scrubTimestamp, selectedDate, fetchData, timestamps]);
+  }, [scrubTimestamp, selectedDate, fetchData, timestamps]);
 
   // Wall-clock freshness -- extracted to `useWallClockFreshness`. The ticker
   // only runs while every gate is truthy: BACKTEST or scrubbed states have a

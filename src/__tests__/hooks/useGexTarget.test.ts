@@ -1579,3 +1579,357 @@ describe.each([
     expect(fetchedUrls()[0]).not.toContain('all=true');
   });
 });
+
+// ============================================================
+// SINGLE-SNAPSHOT POLL TICKS (fetchData)
+//
+// The mount answers the bulk request; every later poll tick is one
+// single-snapshot request. Each test queues the bulk answer first, then the
+// answers of the ticks it fires.
+// ============================================================
+
+describe('useGexTarget: single-snapshot poll ticks', () => {
+  const TS = '2026-04-02T19:59:00Z';
+
+  async function mountWithBulk() {
+    mockFetch.mockResolvedValueOnce(
+      mockBulkSnapshot({ timestamp: TS, timestamps: [TS] }),
+    );
+    const hook = renderHook(() => useGexTarget(true));
+    await waitFor(() => expect(hook.result.current.timestamp).toBe(TS));
+    expect(hook.result.current.loading).toBe(false);
+    return hook;
+  }
+
+  const tick = () =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVALS.GEX_TARGET);
+    });
+
+  const httpFailure = (status: number) => ({
+    ok: false,
+    status,
+    json: async () => ({ error: 'x' }),
+  });
+
+  const tickAnswer = (overrides: Record<string, unknown> = {}) => ({
+    ok: true,
+    json: async () => ({
+      oi: null,
+      vol: null,
+      dir: null,
+      spot: 5801,
+      timestamp: TS,
+      previousClose: 5780,
+      ...overrides,
+    }),
+  });
+
+  it('does not count a 401 tick toward the failure streak', async () => {
+    const { result } = await mountWithBulk();
+    mockFetch
+      .mockResolvedValueOnce(httpFailure(500))
+      .mockResolvedValueOnce(httpFailure(401))
+      .mockResolvedValueOnce(httpFailure(500));
+
+    await tick();
+    expect(result.current.error).toBeNull();
+    await tick();
+    expect(result.current.error).toBeNull();
+    // The 401 reset the streak, so this 500 is a first miss again. Had the
+    // 401 not reset it, this would be the second and surface the error.
+    await tick();
+    expect(result.current.error).toBeNull();
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+    // The snapshot on screen was left alone throughout.
+    expect(result.current.timestamp).toBe(TS);
+  });
+
+  it('surfaces the load error after two consecutive failed ticks and clears it on a good one', async () => {
+    const { result } = await mountWithBulk();
+    mockFetch
+      .mockResolvedValueOnce(httpFailure(500))
+      .mockResolvedValueOnce(httpFailure(500))
+      .mockResolvedValueOnce(tickAnswer());
+
+    await tick();
+    expect(result.current.error).toBeNull();
+    await tick();
+    expect(result.current.error).toBe('Failed to load GexTarget data');
+    await tick();
+    expect(result.current.error).toBeNull();
+  });
+
+  it('treats one rejected tick as a blip and surfaces the second consecutive one', async () => {
+    const { result } = await mountWithBulk();
+    mockFetch
+      .mockRejectedValueOnce(new Error('net'))
+      .mockRejectedValueOnce(new Error('net'));
+
+    await tick();
+    expect(result.current.error).toBeNull();
+    expect(result.current.loading).toBe(false);
+    // The last good snapshot stays on screen through the blip.
+    expect(result.current.timestamp).toBe(TS);
+
+    await tick();
+    expect(result.current.error).toBe('net');
+  });
+
+  it('drops a rejection from a tick that a refresh superseded, without counting it', async () => {
+    const { result } = await mountWithBulk();
+    let rejectTick!: (err: Error) => void;
+    const hungTick = new Promise<never>((_resolve, reject) => {
+      rejectTick = reject;
+    });
+    mockFetch
+      .mockReturnValueOnce(hungTick)
+      .mockResolvedValueOnce(
+        mockBulkSnapshot({ timestamp: TS, timestamps: [TS] }),
+      )
+      .mockRejectedValueOnce(new Error('net'));
+
+    await tick();
+    act(() => {
+      result.current.refresh();
+    });
+    await act(async () => {});
+    await act(async () => {
+      rejectTick(new Error('net'));
+    });
+    expect(result.current.error).toBeNull();
+
+    // One real miss after the dropped one. Had the dropped rejection counted,
+    // this would be the second miss and surface 'net'.
+    await tick();
+    expect(result.current.error).toBeNull();
+  });
+
+  it('empties the optional lists when a tick answers without them', async () => {
+    const { result } = await mountWithBulk();
+    expect(result.current.timestamps).toEqual([TS]);
+    expect(result.current.candles).toHaveLength(1);
+    expect(result.current.availableDates).toEqual(['2026-04-02']);
+    mockFetch.mockResolvedValueOnce(tickAnswer());
+
+    await tick();
+
+    await waitFor(() => expect(result.current.spot).toBe(5801));
+    expect(result.current.timestamps).toEqual([]);
+    expect(result.current.candles).toEqual([]);
+    expect(result.current.availableDates).toEqual([]);
+    expect(result.current.previousClose).toBe(5780);
+    expect(result.current.error).toBeNull();
+  });
+
+  it('drops a tick whose body arrives after a refresh superseded it', async () => {
+    const { result } = await mountWithBulk();
+    let resolveBody!: (body: unknown) => void;
+    const pendingBody = new Promise<unknown>((resolve) => {
+      resolveBody = resolve;
+    });
+    mockFetch
+      .mockResolvedValueOnce({ ok: true, json: () => pendingBody })
+      .mockResolvedValueOnce(
+        mockBulkSnapshot({ timestamp: TS, timestamps: [TS], spot: 5810 }),
+      );
+
+    await tick();
+    act(() => {
+      result.current.refresh();
+    });
+    await waitFor(() => expect(result.current.spot).toBe(5810));
+
+    await act(async () => {
+      resolveBody({ oi: null, vol: null, dir: null, spot: 9999 });
+      await pendingBody;
+    });
+
+    expect(result.current.spot).toBe(5810);
+    expect(result.current.error).toBeNull();
+  });
+});
+
+// ============================================================
+// BULK LOAD EDGES (fetchAllSnapshots)
+// ============================================================
+
+describe('useGexTarget: bulk load edges', () => {
+  const TODAY = '2026-04-02';
+  const PAST = '2026-03-28';
+
+  const pastResponse = () =>
+    mockBulkSnapshot({
+      timestamp: `${PAST}T15:00:00Z`,
+      timestamps: [`${PAST}T15:00:00Z`],
+      date: PAST,
+      oi: makeTargetScore({
+        target: makeStrike({ strike: 5750 }),
+        leaderboard: [makeStrike({ strike: 5750 })],
+      }),
+    });
+
+  it('leaves empty lists and no opening walls when the answer omits every optional field', async () => {
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({ previousClose: 5780 }),
+    });
+
+    const { result } = renderHook(() => useGexTarget(true));
+    await waitFor(() => expect(result.current.previousClose).toBe(5780));
+
+    expect(result.current.loading).toBe(false);
+    expect(result.current.error).toBeNull();
+    expect(result.current.candles).toEqual([]);
+    expect(result.current.timestamps).toEqual([]);
+    expect(result.current.availableDates).toEqual([]);
+    expect(result.current.oi).toBeNull();
+    expect(result.current.vol).toBeNull();
+    expect(result.current.dir).toBeNull();
+    expect(result.current.spot).toBeNull();
+    expect(result.current.timestamp).toBeNull();
+    expect(result.current.openingCallStrike).toBeNull();
+    expect(result.current.openingPutStrike).toBeNull();
+  });
+
+  it('drops a bulk body that arrives after the date changed', async () => {
+    let resolveBody!: (body: unknown) => void;
+    const pendingBody = new Promise<unknown>((resolve) => {
+      resolveBody = resolve;
+    });
+    const staleToday = mockBulkSnapshot({
+      timestamp: `${TODAY}T19:59:00Z`,
+      timestamps: [`${TODAY}T19:59:00Z`],
+      date: TODAY,
+      oi: makeTargetScore({
+        target: makeStrike({ strike: 9999 }),
+        leaderboard: [makeStrike({ strike: 9999 })],
+      }),
+    });
+    mockFetch
+      .mockResolvedValueOnce({ ok: true, json: () => pendingBody })
+      .mockResolvedValue(pastResponse());
+
+    const { result } = renderHook(() => useGexTarget(true));
+    // Today's request has answered; its body is still on the way.
+    await act(async () => {});
+    act(() => {
+      result.current.setSelectedDate(PAST);
+    });
+    await waitFor(() => expect(result.current.oi?.target?.strike).toBe(5750));
+
+    await act(async () => {
+      resolveBody(await staleToday.json());
+      await pendingBody;
+    });
+
+    expect(result.current.oi?.target?.strike).toBe(5750);
+    expect(result.current.selectedDate).toBe(PAST);
+    expect(result.current.timestamps).toEqual([`${PAST}T15:00:00Z`]);
+  });
+
+  it('drops a bulk rejection that arrives after the date changed', async () => {
+    let rejectBulk!: (err: Error) => void;
+    const hungBulk = new Promise<never>((_resolve, reject) => {
+      rejectBulk = reject;
+    });
+    mockFetch.mockReturnValueOnce(hungBulk).mockResolvedValue(pastResponse());
+
+    const { result } = renderHook(() => useGexTarget(true));
+    await act(async () => {});
+    act(() => {
+      result.current.setSelectedDate(PAST);
+    });
+    await waitFor(() => expect(result.current.oi?.target?.strike).toBe(5750));
+
+    await act(async () => {
+      rejectBulk(new Error('net'));
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.oi?.target?.strike).toBe(5750);
+    expect(result.current.loading).toBe(false);
+  });
+
+  it('keeps the put wall on the first strike when a later row has less put exposure', async () => {
+    const bigPut = makeStrike({
+      strike: 5800,
+      features: makeFeatures({
+        callGexDollars: 600_000_000,
+        putGexDollars: 5_000_000_000,
+      }),
+    });
+    const smallPut = makeStrike({
+      strike: 5850,
+      features: makeFeatures({
+        callGexDollars: 900_000_000,
+        putGexDollars: 1_000_000_000,
+      }),
+    });
+    mockFetch.mockResolvedValue(
+      mockBulkSnapshot({
+        timestamp: `${TODAY}T19:59:00Z`,
+        timestamps: [`${TODAY}T19:59:00Z`],
+        oi: makeTargetScore({
+          target: bigPut,
+          leaderboard: [bigPut, smallPut],
+        }),
+      }),
+    );
+
+    const { result } = renderHook(() => useGexTarget(true));
+
+    await waitFor(() => expect(result.current.openingCallStrike).toBe(5850));
+    expect(result.current.openingPutStrike).toBe(5800);
+  });
+});
+
+// ============================================================
+// SESSION FILTER: a formatter that omits a part
+// ============================================================
+
+describe('useGexTarget: session filter with a partial formatter answer', () => {
+  it('reads a missing hour or minute part as 0 instead of throwing', async () => {
+    // `Intl.DateTimeFormat` always emits both parts for the formatter this
+    // hook builds, so a missing part cannot come from real input. The filter's
+    // `?? 0` is the guard for a platform answer that omits one; stubbing the
+    // platform call is the only way to reach it. Asserted by outcome: a missing
+    // minute leaves the bar on its hour (kept), a missing hour leaves it
+    // 0:45 CT (dropped), no parts at all is midnight CT (dropped).
+    const at = (utc: string) => new Date(utc).getTime();
+    const noHour = at('2026-04-02T15:00:00Z');
+    const noMinute = at('2026-04-02T16:00:00Z');
+    const noParts = at('2026-04-02T17:00:00Z');
+    // The fake clock replaces the global `Intl` with a wrapper whose prototype
+    // is not the one the hook's module-scope formatter uses, so a spy on it
+    // would never be called. Real timers put the native `Intl` back.
+    vi.useRealTimers();
+    const original = Intl.DateTimeFormat.prototype.formatToParts;
+    vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts').mockImplementation(
+      function (this: Intl.DateTimeFormat, date?: Date | number) {
+        const time = date instanceof Date ? date.getTime() : date;
+        if (time === noHour) return [{ type: 'minute', value: '45' }];
+        if (time === noMinute) return [{ type: 'hour', value: '10' }];
+        if (time === noParts) return [];
+        return original.call(this, date);
+      },
+    );
+    mockFetch.mockResolvedValue(
+      mockBulkSnapshot({
+        timestamp: '2026-04-02T19:59:00Z',
+        timestamps: ['2026-04-02T19:59:00Z'],
+        candles: [
+          makeCandle({ datetime: noHour, close: 1 }),
+          makeCandle({ datetime: noMinute, close: 2 }),
+          makeCandle({ datetime: noParts, close: 3 }),
+        ],
+      }),
+    );
+
+    const { result } = renderHook(() => useGexTarget(true));
+    await waitFor(() => expect(result.current.candles.length).toBe(1));
+
+    expect(result.current.candles.map((c) => c.close)).toEqual([2]);
+    expect(result.current.error).toBeNull();
+  });
+});
