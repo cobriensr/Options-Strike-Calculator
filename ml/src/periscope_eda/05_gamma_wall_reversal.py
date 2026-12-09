@@ -1,7 +1,7 @@
 """Periscope EDA 05 — Gamma-level edge experiment.
 
 Tests three pre-registered claims against periscope_analyses.key_levels
-joined to spx_candles_1m:
+joined to index_candles_1m (SPX rows):
 
   1. Walls hold (touch-then-reverse vs sham at same distance)
   2. Magnet predicts SPX close better than naive spot

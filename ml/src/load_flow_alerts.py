@@ -3,7 +3,7 @@ Loaders for the `flow_alerts` table.
 
 Exports two functions used by `flow_eda.py` and any downstream ML code
 that wants per-alert rows with optional forward-return outcomes joined
-from `spx_candles_1m`.
+from `index_candles_1m` (the SPX rows).
 
 Usage:
     from load_flow_alerts import (
@@ -153,15 +153,16 @@ def _load_spx_1m_closes(start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
         df = pd.read_sql_query(
             """
             SELECT timestamp, close
-            FROM spx_candles_1m
-            WHERE timestamp BETWEEN %(start)s AND %(end)s
+            FROM index_candles_1m
+            WHERE symbol = 'SPX'
+              AND timestamp BETWEEN %(start)s AND %(end)s
             ORDER BY timestamp ASC
             """,
             engine,
             params={"start": start.to_pydatetime(), "end": end.to_pydatetime()},
         )
     except Exception as e:
-        print(f"Warning: spx_candles_1m query failed: {e}")
+        print(f"Warning: index_candles_1m query failed: {e}")
         return pd.DataFrame(columns=["timestamp", "close"])
     finally:
         engine.dispose()

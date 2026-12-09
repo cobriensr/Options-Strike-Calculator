@@ -73,8 +73,9 @@ def fetch_index_grid(conn) -> pd.DataFrame:
     """
     spx_sql = """
     SELECT timestamp AS ts, close
-    FROM spx_candles_1m
-    WHERE timestamp >= '2026-04-13' AND timestamp < '2026-04-25'
+    FROM index_candles_1m
+    WHERE symbol = 'SPX'
+      AND timestamp >= '2026-04-13' AND timestamp < '2026-04-25'
     ORDER BY timestamp
     """
     print("[query 1/3] futures grid...", file=sys.stderr)
