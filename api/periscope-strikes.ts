@@ -136,7 +136,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const spot: number | null =
         Number.isFinite(spotFromQuery) && spotFromQuery > 0
           ? spotFromQuery
-          : await fetchSpxSpot(date, asOf);
+          : await fetchSpxSpot(date, asOf ?? new Date().toISOString());
 
       const availableSlots = await fetchAvailableSlots(date);
 

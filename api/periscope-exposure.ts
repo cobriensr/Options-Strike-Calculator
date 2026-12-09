@@ -109,14 +109,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
 
       // Spot can come from query param (when frontend has a fresher
-      // value than the DB) or fall back to index_candles_1m, capped at
-      // asOf so historical reads don't leak future spot.
+      // value than the DB) or fall back to the closed-bar SPX price at
+      // asOf (now when no time was picked), so historical reads don't
+      // leak future spot.
       const spotParam = (req.query.spot as string | undefined) ?? '';
       const spotFromQuery = Number.parseFloat(spotParam);
       const spot: number | null =
         Number.isFinite(spotFromQuery) && spotFromQuery > 0
           ? spotFromQuery
-          : await fetchSpxSpot(date, asOf);
+          : await fetchSpxSpot(date, asOf ?? new Date().toISOString());
 
       const availableSlots = await fetchAvailableSlots(date);
 

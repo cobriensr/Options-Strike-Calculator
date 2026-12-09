@@ -184,7 +184,7 @@ function sqlText(): string {
 function dateArgsOfEveryDateQuery(): unknown[] {
   const tables = [
     'periscope_snapshots',
-    'index_candles_1m',
+    'index_price_at',
     'cone_levels',
     'cone_breach_events',
   ];

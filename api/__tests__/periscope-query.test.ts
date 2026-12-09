@@ -70,58 +70,63 @@ describe('endOfMinute', () => {
 });
 
 describe('fetchSpxSpot', () => {
-  it('parses a NUMERIC close that arrives as a string', async () => {
+  const AS_OF = '2026-05-18T18:43:59.999Z';
+
+  it('parses a NUMERIC price that arrives as a string', async () => {
     mockSql.mockResolvedValueOnce([{ close: '7515.5' }]);
-    expect(await fetchSpxSpot('2026-05-18')).toBe(7515.5);
+    expect(await fetchSpxSpot('2026-05-18', AS_OF)).toBe(7515.5);
   });
 
-  it('accepts a close that is already a number', async () => {
+  it('accepts a price that is already a number', async () => {
     mockSql.mockResolvedValueOnce([{ close: 7515.5 }]);
-    expect(await fetchSpxSpot('2026-05-18')).toBe(7515.5);
+    expect(await fetchSpxSpot('2026-05-18', AS_OF)).toBe(7515.5);
   });
 
-  it('reads the latest close for the date when asOf is omitted', async () => {
-    mockSql.mockResolvedValueOnce([{ close: '7515' }]);
-    await fetchSpxSpot('2026-05-18');
-    expect(mockSql).toHaveBeenCalledTimes(1);
-    expect(sqlValues()).toEqual(['2026-05-18']);
-    expect(sqlText()).toContain("symbol = 'SPX' AND date = ?");
-    expect(sqlText()).not.toContain('timestamp <=');
-    expect(sqlText()).toContain('ORDER BY timestamp DESC LIMIT 1');
-  });
-
-  it('bounds the read at asOf when it is given', async () => {
+  it('reads the price at asOf through index_price_at, which owns the closed-bar rule', async () => {
     mockSql.mockResolvedValueOnce([{ close: '7512.25' }]);
-    const spot = await fetchSpxSpot('2026-05-18', '2026-05-18T18:43:59.999Z');
+    const spot = await fetchSpxSpot('2026-05-18', AS_OF);
     expect(spot).toBe(7512.25);
     expect(mockSql).toHaveBeenCalledTimes(1);
-    expect(sqlValues()).toEqual(['2026-05-18', '2026-05-18T18:43:59.999Z']);
-    expect(sqlText()).toContain('timestamp <= ?');
-    expect(sqlText()).toContain('ORDER BY timestamp DESC LIMIT 1');
+    expect(sqlValues()).toEqual(['2026-05-18', AS_OF]);
+    expect(sqlText()).toContain(
+      "FROM index_price_at('SPX', ?::date, ?::timestamptz)",
+    );
+    // The `close` alias keeps the row shape the endpoint tests queue.
+    expect(sqlText()).toContain('SELECT price AS close');
+    // The rule lives in the SQL function only: no second copy of it here.
+    expect(sqlText()).not.toContain('index_candles_1m');
   });
 
-  it('returns null when the date has no candle', async () => {
+  it('returns null when the lookup finds no price', async () => {
     mockSql.mockResolvedValueOnce([]);
-    expect(await fetchSpxSpot('2026-05-18')).toBeNull();
+    expect(await fetchSpxSpot('2026-05-18', AS_OF)).toBeNull();
   });
 
   it.each([
     ['zero', '0'],
     ['negative', '-3'],
+  ])('returns null for a non-positive price (%s)', async (_name, close) => {
+    mockSql.mockResolvedValueOnce([{ close }]);
+    expect(await fetchSpxSpot('2026-05-18', AS_OF)).toBeNull();
+  });
+
+  it.each([
     ['non-numeric text', 'abc'],
     ['NaN', 'NaN'],
     ['Infinity', 'Infinity'],
   ])(
-    'returns null for a %s close (never a bogus spot)',
+    'returns null for a %s price (never a bogus spot)',
     async (_name, close) => {
       mockSql.mockResolvedValueOnce([{ close }]);
-      expect(await fetchSpxSpot('2026-05-18')).toBeNull();
+      expect(await fetchSpxSpot('2026-05-18', AS_OF)).toBeNull();
     },
   );
 
   it('lets a database failure reject to the endpoint, which reports it', async () => {
     mockSql.mockRejectedValueOnce(new Error('connection lost'));
-    await expect(fetchSpxSpot('2026-05-18')).rejects.toThrow('connection lost');
+    await expect(fetchSpxSpot('2026-05-18', AS_OF)).rejects.toThrow(
+      'connection lost',
+    );
   });
 });
 

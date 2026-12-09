@@ -8,7 +8,9 @@
  *   - `endOfMinute()` ISO rounding so a slot captured at HH:MM:XX is
  *     included when the user picks HH:MM (the scrub round-trip depends
  *     on this; HH:MM truncates seconds otherwise)
- *   - `fetchSpxSpot()` — SPX close at-or-before asOf for ranking strikes
+ *   - `fetchSpxSpot()` — SPX price at asOf under the closed-bar rule
+ *     (latest finished regular-session bar's close; the 09:30 open inside
+ *     09:30 ET; null before the open) for ranking strikes
  *   - `fetchAvailableSlots()` — distinct captured_at list for the scrub
  *     stepper, anchored on panel='gamma' (per migration #141, gamma /
  *     charm / vanna land at the same captured_at)
@@ -29,31 +31,24 @@ export function endOfMinute(iso: string): string {
 }
 
 /**
- * Read the SPX close at-or-before `asOf` (ISO) for the given date, or
- * the latest close for that date when asOf is omitted. The authoritative
- * spot for ranking Periscope strikes (the periscope skill enforces:
- * never the chart's red dotted line).
+ * Read the SPX price at `asOf` (ISO) on the given date, under the
+ * closed-bar rule: the close of the latest regular-session bar whose
+ * minute has finished by `asOf`, NULL before the open, and the 09:30 bar's
+ * opening print inside 09:30 ET. The rule lives in the `index_price_at`
+ * SQL function (migration #218), so this query carries no copy of it.
+ * The authoritative spot for ranking Periscope strikes (the periscope
+ * skill enforces: never the chart's red dotted line). `asOf` is required:
+ * a caller reading "now" passes the current time.
  */
 export async function fetchSpxSpot(
   date: string,
-  asOf?: string,
+  asOf: string,
 ): Promise<number | null> {
   const sql = getDb();
-  const rows = asOf
-    ? ((await sql`
-        SELECT close
-        FROM index_candles_1m
-        WHERE symbol = 'SPX' AND date = ${date} AND timestamp <= ${asOf}
-        ORDER BY timestamp DESC
-        LIMIT 1
-      `) as Array<{ close: string | number }>)
-    : ((await sql`
-        SELECT close
-        FROM index_candles_1m
-        WHERE symbol = 'SPX' AND date = ${date}
-        ORDER BY timestamp DESC
-        LIMIT 1
-      `) as Array<{ close: string | number }>);
+  const rows = (await sql`
+    SELECT price AS close
+    FROM index_price_at('SPX', ${date}::date, ${asOf}::timestamptz)
+  `) as Array<{ close: string | number }>;
   if (rows.length === 0) return null;
   const v = Number(rows[0]!.close);
   return Number.isFinite(v) && v > 0 ? v : null;
