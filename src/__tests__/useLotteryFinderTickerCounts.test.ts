@@ -151,6 +151,64 @@ describe('useLotteryFinderTickerCounts', () => {
     expect(url).toContain('maxFireCount=12');
   });
 
+  it('appends the premium, burst-floor and TAKE-IT floors when each is above its no-filter value', async () => {
+    // The chip counts must use the same server-side floors as the feed, so
+    // each one has to reach the URL as the printed number.
+    fetchMock.mockResolvedValueOnce(jsonResponse(EMPTY));
+    renderHook(() =>
+      useLotteryFinderTickerCounts({
+        date: '2026-05-14',
+        marketOpen: false,
+        minPremium: 100000,
+        minFireCount: 3,
+        minTakeitProb: 0.6,
+      }),
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    const params = new URL(fetchMock.mock.calls[0]![0] as string, 'http://x')
+      .searchParams;
+    expect(params.get('minPremium')).toBe('100000');
+    expect(params.get('minFireCount')).toBe('3');
+    expect(params.get('minTakeitProb')).toBe('0.6');
+  });
+
+  it.each([
+    ['minPremium', { minPremium: 0 }],
+    ['minFireCount', { minFireCount: 1 }],
+    ['minFireCount', { minFireCount: 0 }],
+    ['minTakeitProb', { minTakeitProb: 0 }],
+  ])('keeps %s off the URL at its no-floor value %j', async (name, floor) => {
+    // 0 means "no floor" for the premium and TAKE-IT floors, and 0 or 1
+    // means "no floor" for the burst count (one fire is every chain).
+    fetchMock.mockResolvedValueOnce(jsonResponse(EMPTY));
+    renderHook(() =>
+      useLotteryFinderTickerCounts({
+        date: '2026-05-14',
+        marketOpen: false,
+        ...floor,
+      }),
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    const params = new URL(fetchMock.mock.calls[0]![0] as string, 'http://x')
+      .searchParams;
+    expect(params.has(name)).toBe(false);
+  });
+
+  it('sends a burst floor of 2, the smallest value that filters anything', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(EMPTY));
+    renderHook(() =>
+      useLotteryFinderTickerCounts({
+        date: '2026-05-14',
+        marketOpen: false,
+        minFireCount: 2,
+      }),
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    const params = new URL(fetchMock.mock.calls[0]![0] as string, 'http://x')
+      .searchParams;
+    expect(params.get('minFireCount')).toBe('2');
+  });
+
   it('omits showAll from the URL when false (default)', async () => {
     // The chip-strip endpoint applies Q1/Q2 suppression by default,
     // matching the feed. The URL builder must NOT send `showAll=false`

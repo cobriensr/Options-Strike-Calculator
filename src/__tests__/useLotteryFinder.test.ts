@@ -11,17 +11,27 @@ import { getETToday } from '../utils/timezone';
 import { captureUnlessAuth } from '../lib/sentry-helpers';
 import { INVALID_SHAPE_ERROR } from '../lib/response-guard';
 import type { LotteryFinderResponse } from '../components/LotteryFinder/types';
+import { useFetchedData } from '../hooks/useFetchedData';
 
 vi.mock('../lib/sentry-helpers', () => ({
   captureUnlessAuth: vi.fn(),
 }));
 const mockCaptureUnlessAuth = vi.mocked(captureUnlessAuth);
 
+// Passes through to the real hook. The one test of a payload that arrives
+// with no fetch time overrides it for that test (reset in `beforeEach`).
+vi.mock('../hooks/useFetchedData', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../hooks/useFetchedData')>();
+  return { ...actual, useFetchedData: vi.fn(actual.useFetchedData) };
+});
+
 const fetchMock = vi.fn();
 
 beforeEach(() => {
   fetchMock.mockReset();
   mockCaptureUnlessAuth.mockReset();
+  vi.mocked(useFetchedData).mockReset();
   globalThis.fetch = fetchMock as unknown as typeof fetch;
 });
 
@@ -649,6 +659,127 @@ describe('useLotteryFinder', () => {
     );
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(result.current.data).toBeNull();
+  });
+
+  it('sends showAll=true when asked, and not otherwise', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(emptyFinder()));
+    const { rerender } = renderHook(
+      ({ showAll }: { showAll: boolean }) =>
+        useLotteryFinder({ date: '2026-05-07', marketOpen: false, showAll }),
+      { initialProps: { showAll: true } },
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const withIt = fetchMock.mock.calls[0]![0] as string;
+    expect(new URL(withIt, 'http://x').searchParams.get('showAll')).toBe(
+      'true',
+    );
+
+    rerender({ showAll: false });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    const without = fetchMock.mock.calls[1]![0] as string;
+    expect(without).not.toContain('showAll=');
+  });
+
+  it('keeps the 10 most recently loaded pages and drops the oldest', async () => {
+    // Each page echoes its own offset (the cache's ownership guard) and a
+    // count that names it: count = page + 1.
+    fetchMock.mockImplementation((url: string) => {
+      const offset = Number(
+        new URL(url, 'http://x').searchParams.get('offset'),
+      );
+      return Promise.resolve(
+        jsonResponse(
+          emptyFinder({ total: 1000, count: offset / 50 + 1, offset }),
+        ),
+      );
+    });
+    const { result, rerender } = renderHook(
+      ({ page }: { page: number }) =>
+        useLotteryFinder({ date: '2026-05-07', marketOpen: false, page }),
+      { initialProps: { page: 0 } },
+    );
+    // Eleven pages in turn: the cache holds pages 1-10 once page 10 lands.
+    for (let page = 0; page <= 10; page++) {
+      if (page > 0) rerender({ page });
+      await waitFor(() => expect(result.current.data?.count).toBe(page + 1));
+    }
+
+    // Every revisit now waits on the network, so only the cache can answer.
+    fetchMock.mockImplementation(() => new Promise(() => {}));
+
+    // Page 1 is still cached: its own payload paints at once.
+    rerender({ page: 1 });
+    expect(result.current.data?.count).toBe(2);
+
+    // Page 0 was the oldest, so it was dropped: it falls back to what the
+    // fetch hook still holds (page 10's payload), never page 0's old one.
+    rerender({ page: 0 });
+    expect(result.current.data?.count).toBe(11);
+  });
+
+  it('keeps the held payload when a page is revisited while the page in between is still loading', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(emptyFinder({ total: 100, count: 1, offset: 0 })),
+      )
+      // Page 1 never answers, so the fetch hook still holds page 0's payload
+      // when the visitor comes back to page 0.
+      .mockReturnValueOnce(new Promise(() => {}))
+      .mockReturnValueOnce(new Promise(() => {}));
+    const { result, rerender } = renderHook(
+      ({ page }: { page: number }) =>
+        useLotteryFinder({ date: '2026-05-07', marketOpen: false, page }),
+      { initialProps: { page: 0 } },
+    );
+    await waitFor(() => expect(result.current.data?.count).toBe(1));
+    const firstPayload = result.current.data;
+
+    rerender({ page: 1 });
+    await act(async () => {});
+    rerender({ page: 0 });
+
+    expect(result.current.data).toBe(firstPayload);
+    expect(result.current.data?.count).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not cache a payload that has no fetch time, so a revisit falls back to the fetch hook', async () => {
+    // useFetchedData stamps `fetchedAt` together with every payload, so this
+    // cannot happen today. The cache keys its freshness on that stamp, so a
+    // payload without one is never stored; stubbing the hook at its module
+    // boundary is the only way to send one.
+    const real = await vi.importActual<
+      typeof import('../hooks/useFetchedData')
+    >('../hooks/useFetchedData');
+    vi.mocked(useFetchedData).mockImplementation(((
+      opts: Parameters<typeof real.useFetchedData>[0],
+    ) => ({
+      ...real.useFetchedData(opts),
+      fetchedAt: null,
+    })) as typeof useFetchedData);
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(emptyFinder({ total: 100, count: 1, offset: 0 })),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(emptyFinder({ total: 100, count: 2, offset: 50 })),
+      )
+      .mockReturnValueOnce(new Promise(() => {}));
+    const { result, rerender } = renderHook(
+      ({ page }: { page: number }) =>
+        useLotteryFinder({ date: '2026-05-07', marketOpen: false, page }),
+      { initialProps: { page: 0 } },
+    );
+    await waitFor(() => expect(result.current.data?.count).toBe(1));
+    expect(result.current.fetchedAt).toBeNull();
+
+    rerender({ page: 1 });
+    await waitFor(() => expect(result.current.data?.count).toBe(2));
+
+    // Back to page 0 with its refetch pending: nothing was cached for it, so
+    // the fetch hook's own payload (page 1's) is all there is.
+    rerender({ page: 0 });
+    expect(result.current.data?.count).toBe(2);
   });
 });
 

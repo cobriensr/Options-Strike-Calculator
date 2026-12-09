@@ -313,13 +313,13 @@ export function useLotteryFinder({
     // poison this url's cache slot.
     if (fetched.data.offset !== requestedOffset) return;
     const cache = cacheRef.current;
-    const prev = cache.get(url);
-    if (prev != null && prev.fetchedAt === fetched.fetchedAt) return;
     cache.set(url, { data: fetched.data, fetchedAt: fetched.fetchedAt });
-    while (cache.size > PAGE_CACHE_MAX) {
-      const oldest = cache.keys().next().value;
-      if (oldest == null) break;
-      cache.delete(oldest);
+    // A Map iterates in insertion order, so the first keys are the oldest.
+    const excess = cache.size - PAGE_CACHE_MAX;
+    if (excess > 0) {
+      for (const oldest of [...cache.keys()].slice(0, excess)) {
+        cache.delete(oldest);
+      }
     }
   }, [fetched.data, fetched.fetchedAt, url, requestedOffset]);
 
