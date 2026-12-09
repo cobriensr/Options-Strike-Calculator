@@ -18,9 +18,8 @@
  * 1-minute candles for the full session with NO truncation. The owner
  * has explicitly accepted the ~5x token cost increase in exchange for
  * Claude seeing granular intraday price action. See
- * `docs/superpowers/plans/gex-target-rebuild.md` Phase 3 and the
- * "Full-session 1-minute candles in Claude analyze prompt"
- * architectural commitment. Do NOT reintroduce truncation without
+ * `docs/superpowers/plans/gex-target-rebuild.md`, "Owner-confirmed
+ * decisions", decision 3. Do NOT reintroduce truncation without
  * re-confirming with the owner.
  */
 import { getDb } from './db.js';
@@ -340,20 +339,28 @@ function printedHundredths(printed: string): number {
  *
  * IMPORTANT: this formatter consumes 1-minute candles (~390 per
  * regular session) and emits the FULL session with NO truncation into
- * Claude's prompt. The owner has explicitly accepted the token-cost
- * trade-off in exchange for granular intraday visibility. See
- * `docs/superpowers/plans/gex-target-rebuild.md` Phase 3 — do not
- * reintroduce truncation without re-confirming with the owner.
+ * Claude's prompt: the table prints every candle passed in. The owner
+ * has explicitly accepted the token-cost trade-off in exchange for
+ * granular intraday visibility. See
+ * `docs/superpowers/plans/gex-target-rebuild.md`, "Owner-confirmed
+ * decisions", decision 3 — do not reintroduce truncation without
+ * re-confirming with the owner. (A step of that plan, Phase 3, cut the table
+ * to the last 30 rows, against the decision; the full session was restored on
+ * 2026-12-09.)
  *
  * Provides:
  *   - Session OHLC summary over the full session
  *   - Gap analysis (vs previous close)
  *   - Key structural features tuned to 1m resolution:
- *       - Higher lows / lower highs over the last 15 candles (~15 min)
- *       - Range compression (last 15 vs first 15 candles)
- *       - Wide-range bar detection (> 2x average range AND > 5 pts)
+ *       - Higher lows / lower highs over the last 15 candles (14
+ *         candle-to-candle steps), not the whole session
+ *       - Range compression: the session's first 15 candles against the
+ *         last 15
+ *       - Wide-range bar detection over the whole session (a bar wider
+ *         than 2x the session's average range AND more than 5 pts)
  *   - Approx session VWAP (running sum, candle-period agnostic)
- *   - Last 30 candles as a compact table (= last 30 minutes of detail)
+ *   - Every candle of the session as a compact table, one row per candle
+ *     (a minute with no bar has no row)
  *   - Range consumed relative to straddle cone (if provided)
  *
  * @param candles - 1-min OHLCV candles (time ascending)
@@ -445,7 +452,10 @@ export function formatSPXCandlesForClaude(
 
   // Higher lows / lower highs detection (last 15 1-min candles).
   // At 1m resolution, a 15-minute window is long enough to establish
-  // a pattern. Threshold stays at 2/3 of the window (was 4/6).
+  // a pattern. The loop compares each candle with the one before it, so a
+  // 15-candle window holds TREND_WINDOW - 1 = 14 candle-to-candle steps, and
+  // the threshold is 10 of those 14 steps: the label says so, from the same
+  // constants.
   const TREND_WINDOW = 15;
   const TREND_THRESHOLD = 10;
   if (candles.length >= TREND_WINDOW) {
@@ -456,14 +466,15 @@ export function formatSPXCandlesForClaude(
       if (recent[i]!.low > recent[i - 1]!.low) higherLows++;
       if (recent[i]!.high < recent[i - 1]!.high) lowerHighs++;
     }
+    const trendSteps = `${TREND_THRESHOLD}+ of the last ${TREND_WINDOW - 1} candle-to-candle steps`;
 
     if (higherLows >= TREND_THRESHOLD) {
       lines.push(
-        `  Pattern: HIGHER LOWS (${TREND_THRESHOLD}+ of last ${TREND_WINDOW} candles) — uptrend intact, selling pressure not translating to lower prices`,
+        `  Pattern: HIGHER LOWS (${trendSteps}) — uptrend intact, selling pressure not translating to lower prices`,
       );
     } else if (lowerHighs >= TREND_THRESHOLD) {
       lines.push(
-        `  Pattern: LOWER HIGHS (${TREND_THRESHOLD}+ of last ${TREND_WINDOW} candles) — downtrend intact, buying pressure not translating to higher prices`,
+        `  Pattern: LOWER HIGHS (${trendSteps}) — downtrend intact, buying pressure not translating to higher prices`,
       );
     }
 
@@ -497,8 +508,8 @@ export function formatSPXCandlesForClaude(
       const barTime = fmtTime(new Date(latest.datetime));
       const barRange = (latest.high - latest.low).toFixed(1);
       // Read at the candle table's two-decimal format (the bar's own row is in
-      // the table only when it is among the last 30). A bar whose two figures
-      // print the same has no side.
+      // the table, which prints every candle). A bar whose two figures print
+      // the same has no side.
       const barOpen = printedHundredths(latest.open.toFixed(2));
       const barClose = printedHundredths(latest.close.toFixed(2));
       const barDir =
@@ -568,16 +579,16 @@ export function formatSPXCandlesForClaude(
     }
   }
 
-  // ── Recent candle table (last 30 = 30 minutes of detail) ───
-  const RECENT_WINDOW = 30;
-  const recentCandles = candles.slice(-RECENT_WINDOW);
+  // ── Candle table (the full session, one row per candle) ───
+  // No slice: every candle passed in gets a row (plan decision 3). The heading
+  // counts rows, not minutes: a minute with no bar has no row.
   lines.push(
     '',
-    `  Recent 1-min Candles (last ${RECENT_WINDOW}):`,
+    `  1-min Candles (full session, ${candles.length} rows):`,
     '    Time ET     | Open    | High    | Low     | Close   | Range | Vol',
   );
 
-  for (const c of recentCandles) {
+  for (const c of candles) {
     const time = fmtTime(new Date(c.datetime));
     const range = (c.high - c.low).toFixed(1);
     const openStr = c.open.toFixed(2);

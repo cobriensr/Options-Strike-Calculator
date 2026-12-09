@@ -1358,6 +1358,8 @@ These were confirmed by the owner on 2026-04-08 before Phase 0 began. They are n
 
 3. **Analyze endpoint token cost — accepted, no truncation.** Full-session 1-minute candles land in the Claude prompt on every analyze call. The owner has explicitly accepted the roughly 5x increase in candle-table tokens in exchange for Claude seeing granular intraday price action. **Do not truncate** the candle table in `formatSPXCandlesForClaude()` without re-confirming with the owner.
 
+   **Note, 2026-12-09.** The Phase 3 step above ("show the last 30 candles") cut the table to 30 rows, and the code followed it from 2026-04-08 to 2026-12-09, against this decision. The analyze-prompt timeframes work (spec docs/superpowers/specs/2026-12-08-analyze-prompt-timeframes-design.md, Q1) restored the full-session table on 2026-12-09.
+
 4. **Chart library — latest stable `lightweight-charts` that does not cause dependency conflicts.** The Phase 8 subagent should use a context7 lookup to find the latest stable version at implementation time, install it, and verify no peer-dependency conflicts against React 19 and Vite 5+. If conflicts surface, fall back to the most recent compatible version and document the pin in the plan's "Known limitations" section.
 
 5. **`math_version = 'v1'`** is the starting tag for the first shipped version. All backfilled rows and live-cron rows from Phase 4 onward carry `math_version = 'v1'`. Bumping to `v2` requires an owner-approved rationale and a new backfill run.

@@ -1259,3 +1259,79 @@ describe('analyze system prompt — backtest mode names the missing candle block
     expect(prompt).not.toContain('no Schwab candles beyond 60 days');
   });
 });
+
+describe('analyze system prompt — the SPX candle block says what it prints and which window each line reads', () => {
+  // formatSPXCandlesForClaude prints 1-minute bars, the whole session in its
+  // table (Q1 a). Its summary lines cover different windows: only some of them
+  // the whole session. Each rule below names the window the block really reads.
+  const block = oneLine(section('spx_candles')!);
+
+  it('P4: describes 1-minute bars, the SPY caveats and the window each line reads', () => {
+    expect(block).toContain(
+      "SPX Intraday Candles provide 1-minute SPX bars for today's session, mostly Schwab's own index bars. Any bar may be an SPY-based estimate (the block doesn't mark which), and the Vol column is SPY volume, so the VWAP is weighted by SPY volume. Only these summary lines cover the whole session: session OHLC and range, the gap, the share of the straddle cone consumed, VWAP, and the wide-range bar count and average. The HIGHER LOWS / LOWER HIGHS line reads the last 15 candles (14 candle-to-candle steps), and the RANGE COMPRESSION line compares the session's first 15 candles with the last 15. The table lists every 1-minute bar of the session so far; a minute with no bar has no row. This is provided as structured API data — not a screenshot.",
+    );
+    // The two whole-session lines the first wording left out: Session Range and
+    // "Range consumed: X% of cone" are both printed over the full session.
+    expect(block).not.toContain(
+      'session OHLC, the gap, VWAP, and the wide-range bar count and average',
+    );
+  });
+
+  it('P5: says a wide-range bar is more than 2x the session average and more than 5 pts', () => {
+    expect(block).toContain(
+      "- Wide-range bars (more than 2x the session's average range and more than 5 pts) signal elevated volatility at that timestamp",
+    );
+  });
+
+  it('P6 (Q1 a): reads the last hour of the full-session table as about the last 60 rows', () => {
+    expect(block).toContain(
+      '- Use the last hour of the table (about the last 60 rows) to assess the most recent price action rhythm — are candles getting smaller (consolidation) or larger (acceleration)?',
+    );
+  });
+
+  it('P7 (Q2): ties the CCS tightening rule to the printed HIGHER LOWS line', () => {
+    expect(block).toContain(
+      '- If the block prints a HIGHER LOWS pattern (the last 15 one-minute candles) while you hold CCS, tighten your time-based exit — the price structure is fighting your thesis even if flow agrees.',
+    );
+  });
+
+  it('P8 (Q11 a): ties the breakout rule to the printed RANGE COMPRESSION line and says how often it fires', () => {
+    expect(block).toContain(
+      "- If the block prints RANGE COMPRESSION (the last 15 one-minute bars averaging under half the range of the session's first 15), prepare for a breakout — set stops at the straddle cone boundary on both sides. That line fires on about 3 afternoons in 4 (measured over 84 sessions, 2026-08-11 to 2026-12-08), so on its own it is weak evidence.",
+    );
+  });
+
+  it('names the two pattern lines by the labels the block prints', async () => {
+    const { formatSPXCandlesForClaude } =
+      await import('../_lib/spx-candles.js');
+    const candle = (i: number, range: number, low: number) => ({
+      open: low + range / 2,
+      high: low + range,
+      low,
+      close: low + range / 2,
+      volume: 1_000,
+      datetime: Date.UTC(2026, 11, 9, 14, 30 + i),
+    });
+    // 15 wide candles, then 15 narrow ones with rising lows.
+    const session = [
+      ...Array.from({ length: 15 }, (_, i) => candle(i, 20, 5700)),
+      ...Array.from({ length: 15 }, (_, i) => candle(15 + i, 2, 5700 + i)),
+    ];
+
+    const printed = formatSPXCandlesForClaude(session, null)!;
+
+    expect(printed).toContain('Pattern: HIGHER LOWS (');
+    expect(printed).toContain('Pattern: RANGE COMPRESSION —');
+    expect(block).toContain('If the block prints a HIGHER LOWS pattern');
+    expect(block).toContain('If the block prints RANGE COMPRESSION');
+  });
+
+  it('no longer carries the stale 5-minute, 12-candle, 4-candle and early/late wording', () => {
+    const prompt = oneLine(PROMPT);
+    expect(prompt).not.toContain('real 5-minute OHLCV');
+    expect(prompt).not.toContain('(>2x average range)');
+    expect(prompt).not.toContain('Use the last 12 candles');
+    expect(prompt).not.toContain('higher lows for 4+ candles');
+    expect(prompt).not.toContain('late candles <50% of early candle range');
+  });
+});

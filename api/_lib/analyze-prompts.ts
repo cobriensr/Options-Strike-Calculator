@@ -365,13 +365,13 @@ Reading the Periscope Charm image:
 - Compare bar locations and magnitudes against the naive Net Charm API data to identify strikes where the naive assumption breaks down
 </periscope_charm>
 <spx_candles>
-SPX Intraday Candles provide real 5-minute OHLCV price data for today's session. This is provided as structured API data — not a screenshot.
+SPX Intraday Candles provide 1-minute SPX bars for today's session, mostly Schwab's own index bars. Any bar may be an SPY-based estimate (the block doesn't mark which), and the Vol column is SPY volume, so the VWAP is weighted by SPY volume. Only these summary lines cover the whole session: session OHLC and range, the gap, the share of the straddle cone consumed, VWAP, and the wide-range bar count and average. The HIGHER LOWS / LOWER HIGHS line reads the last 15 candles (14 candle-to-candle steps), and the RANGE COMPRESSION line compares the session's first 15 candles with the last 15. The table lists every 1-minute bar of the session so far; a minute with no bar has no row. This is provided as structured API data — not a screenshot.
 Key values to extract:
 - Session OHLC: open, high, low, last price
 - Session range in points and as % of straddle cone consumed
 - Price relative to VWAP (above = institutional buyers in control, below = sellers)
 - Structural patterns: higher lows (uptrend), lower highs (downtrend), range compression (breakout imminent)
-- Wide-range bars (>2x average range) signal elevated volatility at that timestamp
+- Wide-range bars (more than 2x the session's average range and more than 5 pts) signal elevated volatility at that timestamp
 - Gap from previous close: direction and magnitude
 How to use for structure selection and management:
 - If session range has consumed >60% of the straddle cone, the remaining intraday move is likely compressed — favorable for premium selling if price is inside the cone.
@@ -379,10 +379,10 @@ How to use for structure selection and management:
 - Higher lows pattern with bullish flow = PCS thesis confirmed by price structure. Lower highs with bearish flow = CCS confirmed.
 - Price below VWAP on a bearish flow day = thesis confirmed. Price reclaiming VWAP on a bearish flow day = warning that bearish flow may not translate to price.
 - Wide-range bars in the direction of flow = momentum confirmation. Wide-range bars AGAINST flow = mechanical counter-move, likely to reverse (see Rule 14).
-- Use the last 12 candles in the table to assess the most recent price action rhythm — are candles getting smaller (consolidation) or larger (acceleration)?
+- Use the last hour of the table (about the last 60 rows) to assess the most recent price action rhythm — are candles getting smaller (consolidation) or larger (acceleration)?
 For management:
-- If price has been making higher lows for 4+ candles while you hold CCS, tighten your time-based exit — the price structure is fighting your thesis even if flow agrees.
-- If price is compressing (late candles <50% of early candle range), prepare for a breakout — set stops at the straddle cone boundary on both sides.
+- If the block prints a HIGHER LOWS pattern (the last 15 one-minute candles) while you hold CCS, tighten your time-based exit — the price structure is fighting your thesis even if flow agrees.
+- If the block prints RANGE COMPRESSION (the last 15 one-minute bars averaging under half the range of the session's first 15), prepare for a breakout — set stops at the straddle cone boundary on both sides. That line fires on about 3 afternoons in 4 (measured over 84 sessions, 2026-08-11 to 2026-12-08), so on its own it is weak evidence.
 - VWAP acts as a gravitational center. Price departing far from VWAP (10+ pts) tends to mean-revert. If your short strike is between price and VWAP, the mean-reversion threatens your position.
 </spx_candles>
 <dark_pool>

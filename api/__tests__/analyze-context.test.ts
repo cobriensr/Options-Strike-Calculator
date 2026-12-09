@@ -4911,6 +4911,24 @@ describe('buildAnalysisContext: every source present', () => {
     expect(unavailableLines(text)).toBeNull();
   });
 
+  // The candle block holds 1-minute bars, mostly Schwab's own index bars; any
+  // bar may be an SPY-based estimate and the volume is SPY volume (timeframes
+  // spec P4). The wrapper no longer calls them "Real OHLCV price data".
+  it('opens the SPX candle wrapper with what the bars are, and keeps the rest of it', async () => {
+    await arrange(undefined);
+
+    const text = textOf(await buildAnalysisContext([], contextFor(undefined)));
+
+    expect(text).toContain(
+      "## SPX Intraday Price Action\n1-minute SPX bars for today's session; any bar may be an SPY-based estimate, and volume is SPY volume. Use this to assess price structure:",
+    );
+    expect(text).not.toContain('Real OHLCV price data');
+    // The rest of the wrapper is as it was, and the block follows it.
+    expect(text).toContain(
+      'VWAP acts as an institutional reference price — sustained trading below VWAP on a bearish flow day confirms the thesis, while price reclaiming VWAP on a bearish day is a warning.\n\nCANDLESBLOCK\n',
+    );
+  });
+
   it.each([
     ['iv', 'IV Term Structure'],
     ['economic', 'Economic Calendar'],

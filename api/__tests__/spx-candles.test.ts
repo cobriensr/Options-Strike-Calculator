@@ -548,13 +548,18 @@ describe('formatSPXCandlesForClaude (1-min candles)', () => {
 
   // ── Pattern detection (tuned for 1m resolution) ──────────
 
+  // 15 candles make 14 candle-to-candle steps, and the 10 is out of those 14
+  // (C3). The label builds both numbers from the constants the counting loop
+  // uses, so it cannot say 15 steps while the loop counts 14.
   it('detects HIGHER LOWS pattern over 15-candle window', () => {
     const candles = uptrendCandles(15);
 
     const result = formatSPXCandlesForClaude(candles, null)!;
     expect(result).toContain('Pattern: HIGHER LOWS');
-    expect(result).toContain('of last 15 candles');
-    expect(result).toContain('uptrend intact');
+    expect(result).toContain(
+      '  Pattern: HIGHER LOWS (10+ of the last 14 candle-to-candle steps) — uptrend intact, selling pressure not translating to lower prices',
+    );
+    expect(result).not.toContain('of last 15 candles');
   });
 
   it('detects LOWER HIGHS pattern over 15-candle window', () => {
@@ -562,8 +567,10 @@ describe('formatSPXCandlesForClaude (1-min candles)', () => {
 
     const result = formatSPXCandlesForClaude(candles, null)!;
     expect(result).toContain('Pattern: LOWER HIGHS');
-    expect(result).toContain('of last 15 candles');
-    expect(result).toContain('downtrend intact');
+    expect(result).toContain(
+      '  Pattern: LOWER HIGHS (10+ of the last 14 candle-to-candle steps) — downtrend intact, buying pressure not translating to higher prices',
+    );
+    expect(result).not.toContain('of last 15 candles');
   });
 
   it('skips pattern detection with fewer than 15 candles', () => {
@@ -961,14 +968,26 @@ describe('formatSPXCandlesForClaude VWAP sigma', () => {
 // ============================================================
 
 describe('formatSPXCandlesForClaude (candle table)', () => {
-  it('renders recent candle table with up/down arrows and 1-min header', () => {
+  /**
+   * The rows under the table's column header, in print order. The table is the
+   * last thing the formatter prints, so every line after the header is a row.
+   */
+  function tableRows(text: string): string[] {
+    const lines = text.split('\n');
+    const header = lines.findIndex((l) => l.startsWith('    Time ET     |'));
+    expect(header).toBeGreaterThan(-1);
+    return lines.slice(header + 1);
+  }
+
+  it('renders the candle table with up/down arrows and a 1-min heading', () => {
     const candles = [
       spxCandle({ open: 5700, close: 5710, volume: 10_000 }, 0),
       spxCandle({ open: 5710, close: 5705, volume: 8_000 }, 1),
     ];
 
     const result = formatSPXCandlesForClaude(candles, null)!;
-    expect(result).toContain('Recent 1-min Candles (last 30):');
+    expect(result).toContain('  1-min Candles (full session, 2 rows):');
+    expect(result).not.toContain('Recent 1-min Candles (last 30)');
     expect(result).toContain('▲');
     expect(result).toContain('▼');
   });
@@ -994,7 +1013,10 @@ describe('formatSPXCandlesForClaude (candle table)', () => {
     expect(row).toContain(` AM ${glyph} | 5700.0`);
   });
 
-  it('limits table to last 30 candles while keeping full session in stats', () => {
+  // The table is the full session (owner decision 2026-04-08, plan decision 3,
+  // restored 2026-12-09 by the timeframes spec's Q1): every candle passed in
+  // gets a row, and the heading counts rows, not minutes.
+  it('prints every candle of a full session, and the heading counts the rows', () => {
     // 390-candle fixture = one full regular session at 1m resolution
     const candles = Array.from({ length: 390 }, (_, i) =>
       spxCandle({ volume: 10_000 }, i),
@@ -1002,41 +1024,78 @@ describe('formatSPXCandlesForClaude (candle table)', () => {
 
     const result = formatSPXCandlesForClaude(candles, null)!;
 
-    // Recent table is exactly 30 rows
-    const dataRows = result
-      .split('\n')
-      .filter((l) => l.includes('▲') || l.includes('▼'));
-    expect(dataRows).toHaveLength(30);
+    const rows = tableRows(result);
+    expect(rows).toHaveLength(390);
+    expect(rows[0]).toContain('09:30 AM');
+    expect(rows.at(-1)).toContain('03:59 PM');
+    expect(result).toContain(
+      '\n  1-min Candles (full session, 390 rows):\n    Time ET     | Open    | High    | Low     | Close   | Range | Vol\n',
+    );
+    expect(result).not.toContain('Recent 1-min Candles (last 30)');
+    expect(result).not.toContain('(last 30)');
 
-    // Header reflects the new window
-    expect(result).toContain('Recent 1-min Candles (last 30):');
-
-    // Session stats cover the FULL 390 candles — verify by checking
-    // that the session span spans the full fixture (390 minutes =
-    // 6h 30m, which is 09:30–16:00 ET).
+    // The session span still covers the whole fixture (390 minutes = 6h 30m,
+    // 09:30–16:00 ET).
     expect(result).toContain('09:30 AM – 03:59 PM ET');
   });
 
-  it('includes all 30 of the last candles for small sessions (>=30)', () => {
-    const candles = Array.from({ length: 30 }, (_, i) =>
-      spxCandle({ volume: 10_000 }, i),
-    );
+  it.each([1, 12, 29, 30, 31, 100])(
+    'prints all %i candles of a session, first to last',
+    (count) => {
+      const candles = Array.from({ length: count }, (_, i) =>
+        spxCandle({ volume: 10_000 }, i),
+      );
+
+      const result = formatSPXCandlesForClaude(candles, null)!;
+
+      const rows = tableRows(result);
+      expect(rows).toHaveLength(count);
+      // The first candle is the first row: nothing before the last 30 is cut.
+      expect(rows[0]).toContain('09:30 AM');
+      expect(result).toContain(`1-min Candles (full session, ${count} rows):`);
+    },
+  );
+
+  // A minute with no bar has no row, so the heading says rows: 29 candles over
+  // a 30-minute span is 29 rows, not 30 minutes.
+  it('counts rows, not minutes, when a minute has no bar', () => {
+    // Offsets 0..29 with 14 (09:44 AM) missing.
+    const candles = Array.from({ length: 30 }, (_, i) => i)
+      .filter((i) => i !== 14)
+      .map((i) => spxCandle({ volume: 10_000 }, i));
+
     const result = formatSPXCandlesForClaude(candles, null)!;
-    const dataRows = result
-      .split('\n')
-      .filter((l) => l.includes('▲') || l.includes('▼'));
-    expect(dataRows).toHaveLength(30);
+
+    expect(candles).toHaveLength(29);
+    expect(result).toContain('09:30 AM – 09:59 AM ET');
+    expect(result).toContain('1-min Candles (full session, 29 rows):');
+    expect(result).not.toContain('30 rows');
+    const rows = tableRows(result);
+    expect(rows).toHaveLength(29);
+    expect(rows.some((r) => r.includes('09:44 AM'))).toBe(false);
+    expect(rows[13]).toContain('09:43 AM');
+    expect(rows[14]).toContain('09:45 AM');
   });
 
-  it('includes all candles in the table when session is shorter than 30', () => {
-    const candles = Array.from({ length: 12 }, (_, i) =>
-      spxCandle({ volume: 10_000 }, i),
+  // The Wide-Range Bar line names a bar by its time. Every bar's row is in the
+  // table now, so Claude can find the bar's neighbours however early it printed.
+  it('keeps the row of a wide bar that is older than the last 30 candles', () => {
+    const normal = (i: number) =>
+      spxCandle({ open: 5700, high: 5704, low: 5700, close: 5702 }, i);
+    // 09:35 AM, the sixth of 40 candles: 34 candles sit after it.
+    const wideIndex = 5;
+    const candles = Array.from({ length: 40 }, (_, i) =>
+      i === wideIndex
+        ? spxCandle({ open: 5700, high: 5720, low: 5700, close: 5715 }, i)
+        : normal(i),
     );
+
     const result = formatSPXCandlesForClaude(candles, null)!;
-    const dataRows = result
-      .split('\n')
-      .filter((l) => l.includes('▲') || l.includes('▼'));
-    expect(dataRows).toHaveLength(12);
+
+    expect(result).toContain('Wide-Range Bar: 09:35 AM ET — 20.0 pts bullish');
+    expect(tableRows(result)).toContain(
+      '    09:35 AM ▲ | 5700.00 | 5720.00 | 5700.00 | 5715.00 |  20.0 | 10,000',
+    );
   });
 });
 
