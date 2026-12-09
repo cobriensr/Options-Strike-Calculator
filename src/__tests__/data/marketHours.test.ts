@@ -209,6 +209,27 @@ describe('priorTradingDay', () => {
   it('throws on an out-of-range month', () => {
     expect(() => priorTradingDay('2026-13-01')).toThrow(/YYYY-MM-DD/);
   });
+
+  it('gives up after ten days when every one of them reads as closed', () => {
+    // The real calendar has runs of at most four non-trading days, so this
+    // takes a stub: every date reads as a holiday. The spy lives only inside
+    // the call, so the assertion machinery never sees it.
+    let lookups = 0;
+    const callWithEveryDayClosed = () => {
+      const has = vi.spyOn(Set.prototype, 'has').mockReturnValue(true);
+      try {
+        return priorTradingDay('2030-01-20');
+      } finally {
+        lookups = has.mock.calls.length;
+        has.mockRestore();
+      }
+    };
+    expect(callWithEveryDayClosed).toThrow(
+      'priorTradingDay: no trading day within 10 days of 2030-01-20',
+    );
+    // One calendar lookup per step back, ten steps: not nine, not eleven.
+    expect(lookups).toBe(10);
+  });
 });
 
 describe('cashSessionMinutes', () => {
@@ -230,6 +251,26 @@ describe('cashSessionMinutes', () => {
   it('is 0 for rolled-over dates, not a full session', () => {
     expect(cashSessionMinutes('2026-02-30')).toBe(0);
     expect(cashSessionMinutes('2026-04-31')).toBe(0);
+  });
+
+  it('falls back to a full 390-minute session if the calendar has no close hour for a trading day', () => {
+    // isTradingDay and getMarketCloseHourET read the same holiday set, so a
+    // trading day always has a close hour; the fallback is a safety net for
+    // the two drifting apart. The stub makes the first lookup (isTradingDay)
+    // say "not a holiday" and the second (the close-hour lookup) say
+    // "holiday". The spy lives only inside the call.
+    const callWithCalendarsDisagreeing = () => {
+      const has = vi
+        .spyOn(Set.prototype, 'has')
+        .mockReturnValueOnce(false)
+        .mockReturnValueOnce(true);
+      try {
+        return cashSessionMinutes('2026-04-21');
+      } finally {
+        has.mockRestore();
+      }
+    };
+    expect(callWithCalendarsDisagreeing()).toBe(390);
   });
 });
 
@@ -380,6 +421,93 @@ describe('currentSessionStage', () => {
     const mondayInstant = new Date(Date.UTC(2026, 3, 6, 15, 0, 0));
     expect(currentSessionStage(mondayInstant)).toBe('credit-spreads');
   });
+});
+
+// A separate block with no fake timers: vitest's fake clock wraps
+// Intl.DateTimeFormat, and a spy on the native prototype would then miss the
+// formatter the code under test builds.
+describe('currentSessionStage with a stubbed CT clock', () => {
+  // 2026-04-21 is a Tuesday, a full trading day.
+  const tuesday = new Date('2026-04-21T15:00:00Z');
+
+  // The parts of the CT clock reading, as Intl.DateTimeFormat.formatToParts
+  // returns them. Node 24 prints midnight as hour "00", so the "24" some ICU
+  // builds print needs a stub.
+  function ctParts(hour: string, minute: string): Intl.DateTimeFormatPart[] {
+    return [
+      { type: 'month', value: '04' },
+      { type: 'literal', value: '/' },
+      { type: 'day', value: '21' },
+      { type: 'literal', value: '/' },
+      { type: 'year', value: '2026' },
+      { type: 'literal', value: ', ' },
+      { type: 'hour', value: hour },
+      { type: 'literal', value: ':' },
+      { type: 'minute', value: minute },
+    ];
+  }
+
+  it('reads an hour of "24" (some ICU builds, at midnight) as 0: pre-market, not post-close', () => {
+    // "24:05" read as hour 24 would be minute 1445, past the 15:00 CT close.
+    const spy = vi
+      .spyOn(Intl.DateTimeFormat.prototype, 'formatToParts')
+      .mockReturnValueOnce(ctParts('24', '05'));
+    try {
+      expect(currentSessionStage(tuesday)).toBe('pre-market');
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('reads the same hour of "00" the same way (the real Node 24 output)', () => {
+    const spy = vi
+      .spyOn(Intl.DateTimeFormat.prototype, 'formatToParts')
+      .mockReturnValueOnce(ctParts('00', '05'));
+    try {
+      expect(currentSessionStage(tuesday)).toBe('pre-market');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('reads a clock with no parts as closed rather than throwing', () => {
+    // A formatter that returned nothing gives the date "--": not a trading
+    // day, so the stage is "closed".
+    const spy = vi
+      .spyOn(Intl.DateTimeFormat.prototype, 'formatToParts')
+      .mockReturnValueOnce([]);
+    try {
+      expect(currentSessionStage(tuesday)).toBe('closed');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  // The empty-parts test above reads "closed" whether or not a missing part
+  // falls back to '' (both dates are not trading days). A date that is a
+  // trading day, with one clock part missing, tells them apart: a missing
+  // part reads as 0 (Number('') is 0), where `Number(undefined)` would be
+  // NaN and every stage test would fall through to 'post-close'.
+  it.each([
+    ['minute', '10', '05', 'credit-spreads'],
+    ['hour', '10', '05', 'pre-market'],
+  ])(
+    'reads a missing %s part as 0, not NaN',
+    (missing, hour, minute, expected) => {
+      const parts = ctParts(hour, minute).filter((p) => p.type !== missing);
+      const spy = vi
+        .spyOn(Intl.DateTimeFormat.prototype, 'formatToParts')
+        .mockReturnValueOnce(parts);
+      try {
+        // Minute missing: 10:00 CT, credit-spreads. Hour missing: 0:05 CT,
+        // pre-market.
+        expect(currentSessionStage(tuesday)).toBe(expected);
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
 });
 
 describe('ACTIVE_SESSION_STAGES', () => {

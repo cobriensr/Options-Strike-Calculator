@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
   VIX_BUCKETS,
   SURVIVAL_DATA,
@@ -355,6 +355,44 @@ describe('getSurvival', () => {
   it('returns null for negative VIX', () => {
     expect(getSurvival(-5, 1.0)).toBeNull();
   });
+
+  // Every real row has one entry per VIX bucket (the data-integrity tests pin
+  // it), so a missing entry takes a stub: the row lookup returns a row cut
+  // short. The spy lives only inside the call, and the control below reads the
+  // same short row at a bucket it does cover, so the null comes from the
+  // missing entry.
+  const shortRow = {
+    wing: 1.0,
+    settle: [92.6],
+    intraday: [99.2],
+  };
+  const getSurvivalWithRow = (
+    row: { wing: number; settle: number[]; intraday: number[] },
+    vix: number,
+  ) => {
+    const spy = vi.spyOn(Array.prototype, 'find').mockReturnValueOnce(row);
+    try {
+      return getSurvival(vix, 1.0);
+    } finally {
+      spy.mockRestore();
+    }
+  };
+
+  it('reads the short row at a bucket it covers (control)', () => {
+    // VIX 5 is bucket 0.
+    expect(getSurvivalWithRow(shortRow, 5)).toEqual({
+      settle: 92.6,
+      intraday: 99.2,
+    });
+  });
+
+  it.each([
+    ['no settle entry', { ...shortRow, settle: [] }],
+    ['no intraday entry', { ...shortRow, intraday: [] }],
+    ['neither entry', { ...shortRow, settle: [], intraday: [] }],
+  ])('returns null when the row has %s for the VIX bucket', (_label, row) => {
+    expect(getSurvivalWithRow(row, 5)).toBeNull();
+  });
 });
 
 // ============================================================
@@ -418,6 +456,27 @@ describe('estimateRange', () => {
     // VIX 50 falls in 40+ bucket
     expect(r50.medHL).toBe(3.62);
     expect(r50.p90OC).toBe(5.09);
+  });
+
+  it('clamps a VIX above every bucket (the last bucket ends at 999) to the VIX 30 values', () => {
+    // findBucket returns null there, so the bucket branch falls through to
+    // the fine-table clamp.
+    expect(findBucket(1000)).toBeNull();
+    expect(estimateRange(1000)).toEqual(estimateRange(30));
+    expect(estimateRange(Number.POSITIVE_INFINITY)).toEqual(estimateRange(30));
+  });
+
+  it('falls back to the VIX 10 stats for a NaN VIX (callers guard VIX; pins today behavior)', () => {
+    // NaN clamps to NaN, which matches no fine-table row, so the lookup uses
+    // the first row.
+    const first = FINE_VIX_STATS[0]!;
+    expect(first.vix).toBe(10);
+    expect(estimateRange(Number.NaN)).toEqual({
+      medHL: first.medHL,
+      medOC: first.medOC,
+      p90HL: first.p90HL,
+      p90OC: first.p90OC,
+    });
   });
 
   it('higher VIX → higher estimated range (general trend)', () => {
@@ -557,12 +616,24 @@ describe('getDowMultiplier', () => {
 // getTodayDow
 // ============================================================
 describe('getTodayDow', () => {
-  it('returns a number 0-4 or null', () => {
-    const dow = getTodayDow();
-    if (dow !== null) {
-      expect(dow).toBeGreaterThanOrEqual(0);
-      expect(dow).toBeLessThanOrEqual(4);
-    }
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // The day is read in the host's zone (getDay), so each clock is built from
+  // local parts: noon local on 2026-12-07 (a Monday) through 2026-12-13.
+  it.each([
+    ['Monday', 7, 0],
+    ['Tuesday', 8, 1],
+    ['Wednesday', 9, 2],
+    ['Thursday', 10, 3],
+    ['Friday', 11, 4],
+    ['Saturday', 12, null],
+    ['Sunday', 13, null],
+  ])('on %s (Dec %i) is %s', (_name, day, expected) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 11, day, 12, 0, 0));
+    expect(getTodayDow()).toBe(expected);
   });
 });
 
@@ -670,5 +741,52 @@ describe('getClusterMultiplier', () => {
     const atLowVix = getClusterMultiplier(12, 1.5);
     const atHighVix = getClusterMultiplier(30, 1.5);
     expect(atLowVix.mult).toBeGreaterThan(atHighVix.mult);
+  });
+
+  // Each threshold is exclusive on its upper side: a range equal to p50 is
+  // already "Normal", equal to p75 "Active", equal to p90 "Hot".
+  it.each([
+    // Low VIX: p50 0.73, p75 1.01, p90 1.32
+    [15, 0.72, 'Calm (<p50)', 0.914],
+    [15, 0.73, 'Normal (p50–p75)', 1.005],
+    [15, 1.0, 'Normal (p50–p75)', 1.005],
+    [15, 1.01, 'Active (p75–p90)', 1.103],
+    [15, 1.31, 'Active (p75–p90)', 1.103],
+    [15, 1.32, 'Hot (>p90)', 1.235],
+    // Mid VIX: p50 1.24, p75 1.64, p90 2.15
+    [22, 1.23, 'Calm (<p50)', 0.956],
+    [22, 1.24, 'Normal (p50–p75)', 0.969],
+    [22, 1.63, 'Normal (p50–p75)', 0.969],
+    [22, 1.64, 'Active (p75–p90)', 1.039],
+    [22, 2.14, 'Active (p75–p90)', 1.039],
+    [22, 2.15, 'Hot (>p90)', 1.203],
+    // High VIX: p50 1.99, p75 2.74, p90 3.78
+    [30, 1.98, 'Calm (<p50)', 0.895],
+    [30, 1.99, 'Normal (p50–p75)', 0.976],
+    [30, 2.73, 'Normal (p50–p75)', 0.976],
+    [30, 2.74, 'Active (p75–p90)', 1.192],
+    [30, 3.77, 'Active (p75–p90)', 1.192],
+    [30, 3.78, 'Hot (>p90)', 1.872],
+  ])(
+    'VIX %f, yesterday %f%% is %s (x%f)',
+    (vix, yesterdayHLPct, label, mult) => {
+      const r = getClusterMultiplier(vix, yesterdayHLPct);
+      expect(r.yesterdayPctile).toBe(label);
+      expect(r.bucket.label).toBe(label);
+      expect(r.mult).toBe(mult);
+    },
+  );
+
+  // The regime edges: VIX 18 is already mid, VIX 25 already high. The same
+  // 1.50% range reads Hot, Normal, Calm in the three tables.
+  it.each([
+    [17.99, 'VIX <18', 1.235],
+    [18, 'VIX 18–25', 0.969],
+    [24.99, 'VIX 18–25', 0.969],
+    [25, 'VIX 25+', 0.895],
+  ])('VIX %f is the %s regime (1.50%% day x%f)', (vix, regime, mult) => {
+    const r = getClusterMultiplier(vix, 1.5);
+    expect(r.regime).toBe(regime);
+    expect(r.mult).toBe(mult);
   });
 });
