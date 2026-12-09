@@ -10,6 +10,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, waitFor, act } from '@testing-library/react';
 import { useVegaSpikes, type VegaSpike } from '../hooks/useVegaSpikes';
+import { deferred } from './helpers/deferred';
 
 const fetchMock = vi.fn();
 
@@ -214,21 +215,131 @@ describe('useVegaSpikes', () => {
     expect(fetchMock.mock.calls[1]![0]).toBe('/api/vega-spikes?range=30d');
   });
 
-  it('does not surface an error when an in-flight request is aborted on unmount', async () => {
+  it('aborts the in-flight request on unmount', async () => {
+    // `result.current` is frozen at the last mounted render, so asserting on
+    // it after unmount can never fail. The abort signal handed to fetch is
+    // what the unmount cleanup actually changes.
     let rejectFn: (e: unknown) => void = () => {};
     fetchMock.mockReturnValueOnce(
       new Promise((_resolve, reject) => {
         rejectFn = reject;
       }),
     );
-    const { result, unmount } = renderHook(() => useVegaSpikes(false));
+    const { unmount } = renderHook(() => useVegaSpikes(false));
+    const init = fetchMock.mock.calls[0]![1] as RequestInit;
+    expect(init.signal!.aborted).toBe(false);
     unmount();
+    expect(init.signal!.aborted).toBe(true);
     rejectFn(Object.assign(new Error('aborted'), { name: 'AbortError' }));
-    // Yield two microtasks for the catch chain to settle.
+    // Yield two microtasks for the catch chain to settle (no unhandled
+    // rejection is reported).
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+  });
+});
+
+describe('useVegaSpikes — payload and failure edges', () => {
+  it('drops non-object elements and keeps the valid row', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ spikes: [null, 5, 'x', makeRawSpike({ id: 4 })] }),
+    );
+    const { result } = renderHook(() => useVegaSpikes(false));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.spikes.map((s) => s.id)).toEqual([4]);
+    expect(result.current.error).toBeNull();
+  });
+
+  it('reads a non-Error rejection as "Network error"', async () => {
+    fetchMock.mockRejectedValueOnce('boom');
+    const { result } = renderHook(() => useVegaSpikes(false));
+    await waitFor(() => expect(result.current.error).toBe('Network error'));
+  });
+});
+
+describe('useVegaSpikes — superseded requests', () => {
+  // `fetchMock` ignores the abort signal, so a superseded request needs a
+  // deferred promise. A range change aborts request 1 through the effect
+  // cleanup and starts request 2. Each case settles request 2 first and the
+  // stale request 1 after, so it fails if the matching guard is missing.
+  async function mountThenSwitchToSevenDays(
+    first: Promise<Response>,
+    second: Promise<Response>,
+  ) {
+    fetchMock.mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const hook = renderHook(() => useVegaSpikes(false));
+    act(() => hook.result.current.setRange('7d'));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    return hook;
+  }
+
+  it('ignores a non-OK answer that arrives after the range changed', async () => {
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    const { result } = await mountThenSwitchToSevenDays(
+      first.promise,
+      second.promise,
+    );
+    await act(async () => {
+      second.resolve(jsonResponse({ spikes: [makeRawSpike({ id: 2 })] }));
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await act(async () => {
+      first.resolve(jsonResponse({}, 503));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(result.current.spikes.map((s) => s.id)).toEqual([2]);
+    expect(result.current.error).toBeNull();
+  });
+
+  it('ignores a body that arrives after the range changed', async () => {
+    const firstJson = deferred<unknown>();
+    const readFirstBody = vi.fn(() => firstJson.promise);
+    const second = deferred<Response>();
+    // Request 1's headers arrive before the range changes; its body does not.
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: readFirstBody,
+      } as unknown as Response)
+      .mockReturnValueOnce(second.promise);
+    const { result } = renderHook(() => useVegaSpikes(false));
+    await waitFor(() => expect(readFirstBody).toHaveBeenCalledTimes(1));
+    act(() => result.current.setRange('7d'));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      second.resolve(jsonResponse({ spikes: [makeRawSpike({ id: 2 })] }));
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await act(async () => {
+      firstJson.resolve({ spikes: [makeRawSpike({ id: 1 })] });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(result.current.spikes.map((s) => s.id)).toEqual([2]);
+    expect(result.current.error).toBeNull();
+  });
+
+  it('a stale failure neither sets an error nor ends the newer load', async () => {
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    const { result } = await mountThenSwitchToSevenDays(
+      first.promise,
+      second.promise,
+    );
+    await act(async () => {
+      first.reject(new Error('stale'));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // Request 2 is still pending: the stale catch and finally stay silent.
+    expect(result.current.error).toBeNull();
+    expect(result.current.loading).toBe(true);
+    await act(async () => {
+      second.resolve(jsonResponse({ spikes: [makeRawSpike({ id: 2 })] }));
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.spikes.map((s) => s.id)).toEqual([2]);
     expect(result.current.error).toBeNull();
   });
 });

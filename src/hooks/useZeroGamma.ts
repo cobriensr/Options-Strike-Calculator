@@ -62,10 +62,11 @@ export function useZeroGamma(
   const [history, setHistory] = useState<ZeroGammaRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const mountedRef = useRef(true);
   // Cancels any in-flight request on rerun / unmount so a stale response
   // can't clobber a newer fetch's state and the browser stops the
-  // bandwidth burn on rapid ticker/date changes.
+  // bandwidth burn on rapid ticker/date changes. Unmount aborts the latest
+  // controller (a superseded one was aborted when it was replaced), so the
+  // `aborted` checks below also cover an unmount.
   const abortRef = useRef<AbortController | null>(null);
 
   const fetchData = useCallback(async () => {
@@ -82,7 +83,6 @@ export function useZeroGamma(
         signal: AbortSignal.any([ctrl.signal, timeout]),
       });
 
-      if (!mountedRef.current) return;
       // Superseded by a newer fetch between resolve and parse — bail.
       if (ctrl.signal.aborted) return;
 
@@ -93,7 +93,6 @@ export function useZeroGamma(
       }
 
       const data = (await res.json()) as ApiResponse;
-      if (!mountedRef.current) return;
       if (ctrl.signal.aborted) return;
 
       setLatest(data.latest);
@@ -105,22 +104,13 @@ export function useZeroGamma(
       if (ctrl.signal.aborted) return;
       // The timeout signal itself says whether it fired, in every browser, so
       // the user sees one message instead of each browser's own text.
-      if (mountedRef.current) {
-        setError(timeout.aborted ? 'Request timed out' : getErrorMessage(err));
-      }
+      setError(timeout.aborted ? 'Request timed out' : getErrorMessage(err));
     } finally {
       // Only clear loading if this fetch wasn't superseded — a newer
       // fetch owns loading=true until it itself resolves.
-      if (mountedRef.current && abortRef.current === ctrl) setLoading(false);
+      if (abortRef.current === ctrl) setLoading(false);
     }
   }, [ticker, date]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   // Eager mount fetch — usePolling only schedules the recurring tick.
   useEffect(() => {

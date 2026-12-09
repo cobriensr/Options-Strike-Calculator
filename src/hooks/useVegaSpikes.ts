@@ -114,7 +114,6 @@ export function useVegaSpikes(marketOpen: boolean): VegaSpikesState {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [range, setRangeState] = useState<VegaSpikeRange>('today');
-  const mountedRef = useRef(true);
   // Stash spikes.length in a ref so the polling effect can decide whether
   // to flip `loading` true on a poll without taking spikes as a dependency.
   // We only want the loading spinner on the FIRST load (empty list);
@@ -127,13 +126,6 @@ export function useVegaSpikes(marketOpen: boolean): VegaSpikesState {
   // for the NEW range, or fire setState after unmount (race surfaced by
   // code review).
   const abortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   const fetchSpikes = useCallback(async () => {
     const ctrl = abortRef.current;
@@ -149,7 +141,9 @@ export function useVegaSpikes(marketOpen: boolean): VegaSpikesState {
         },
       );
 
-      if (!mountedRef.current || ctrl.signal.aborted) return;
+      // Unmount aborts `ctrl` too (the install effect's cleanup), so this one
+      // check covers both a range change and an unmount.
+      if (ctrl.signal.aborted) return;
 
       if (!res.ok) {
         setError(`Request failed (${res.status})`);
@@ -157,7 +151,7 @@ export function useVegaSpikes(marketOpen: boolean): VegaSpikesState {
       }
 
       const data: unknown = await res.json();
-      if (!mountedRef.current || ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted) return;
 
       if (
         typeof data !== 'object' ||
@@ -181,11 +175,9 @@ export function useVegaSpikes(marketOpen: boolean): VegaSpikesState {
     } catch (err) {
       // Aborted fetches throw; that's expected on range-change/unmount.
       if (ctrl.signal.aborted) return;
-      if (mountedRef.current) {
-        setError(err instanceof Error ? err.message : 'Network error');
-      }
+      setError(err instanceof Error ? err.message : 'Network error');
     } finally {
-      if (mountedRef.current && !ctrl.signal.aborted) setLoading(false);
+      if (!ctrl.signal.aborted) setLoading(false);
     }
   }, [range]);
 

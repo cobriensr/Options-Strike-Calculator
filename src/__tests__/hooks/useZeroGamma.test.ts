@@ -386,6 +386,122 @@ describe('useZeroGamma date settling', () => {
     expect(result.current.error).toBeNull();
   });
 
+  it('does not let a body that arrives after the request was superseded replace newer data', async () => {
+    // stubPendingFetch resolves `json` at once, so it cannot reach the abort
+    // check after `res.json()`. Request 1's headers arrive, its body hangs.
+    const rowA = { ...SAMPLE_LATEST, ts: '2026-04-22T20:10:00.000Z' };
+    const rowB = { ...SAMPLE_LATEST, ts: '2026-04-23T20:10:00.000Z' };
+    let resolveJson!: (value: unknown) => void;
+    mockFetch
+      .mockReset()
+      .mockImplementationOnce(() =>
+        Promise.resolve({
+          ok: true,
+          json: () =>
+            new Promise((resolve) => {
+              resolveJson = resolve;
+            }),
+        }),
+      )
+      .mockImplementationOnce(() =>
+        Promise.resolve({
+          ok: true,
+          json: async () => ({ latest: rowB, history: [rowB] }),
+        }),
+      );
+    const { result, rerender } = renderDated('2026-04-22');
+    await act(async () => {});
+
+    // The date settles: request 2 starts, aborts request 1, and answers row B.
+    rerender({ d: '2026-04-23' });
+    await advance(SETTLE_MS);
+    expect(result.current.latest?.ts).toBe(rowB.ts);
+
+    await act(async () => {
+      resolveJson({ latest: rowA, history: [rowA] });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(result.current.latest?.ts).toBe(rowB.ts);
+    expect(result.current.history).toEqual([rowB]);
+    expect(result.current.error).toBeNull();
+  });
+
+  it('ignores a non-OK answer from a superseded request', async () => {
+    // The newer request stays pending, so nothing else can write the error.
+    let answerFirst!: (value: unknown) => void;
+    mockFetch
+      .mockReset()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            answerFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(() => new Promise(() => {}));
+    const { result, rerender } = renderDated('2026-04-22');
+    await act(async () => {});
+    rerender({ d: '2026-04-23' });
+    await advance(SETTLE_MS);
+
+    await act(async () => {
+      answerFirst({ ok: false, status: 500 });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.loading).toBe(true);
+  });
+
+  it('shows no error and keeps loading while the newer request is pending after the old one aborts', async () => {
+    const calls = stubPendingFetch(true);
+    const { result, rerender } = renderDated('2026-04-22');
+    await act(async () => {});
+
+    rerender({ d: '2026-04-23' });
+    await advance(SETTLE_MS);
+
+    // Request 1 rejected with its abort reason; request 2 has not answered.
+    expect(calls[0]?.signal.aborted).toBe(true);
+    expect(result.current.error).toBeNull();
+    expect(result.current.loading).toBe(true);
+  });
+
+  it('refresh() shows loading again and refetches the same URL', async () => {
+    const { result } = renderDated(null);
+    await act(async () => {});
+    expect(result.current.loading).toBe(false);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    const fresh = { ...SAMPLE_LATEST, ts: '2026-04-28T20:15:00.000Z' };
+    let finish!: (value: unknown) => void;
+    mockFetch.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    act(() => {
+      result.current.refresh();
+    });
+
+    expect(result.current.loading).toBe(true);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(urls()).toEqual([
+      '/api/zero-gamma?ticker=SPX',
+      '/api/zero-gamma?ticker=SPX',
+    ]);
+
+    await act(async () => {
+      finish({
+        ok: true,
+        json: async () => ({ latest: fresh, history: [fresh] }),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.loading).toBe(false);
+    expect(result.current.latest?.ts).toBe(fresh.ts);
+  });
+
   it('sets no error when the superseded request rejects as aborted', async () => {
     const calls = stubPendingFetch(true);
     const { result, rerender } = renderDated('2026-04-22');
