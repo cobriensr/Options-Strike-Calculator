@@ -399,13 +399,19 @@ def test_drop_alerts_are_windowed_per_kind(make_archive, sentry, monkeypatch):
     arch._report_drop("upload", "some/other-key")
     assert sentry.kinds() == ["overflow", "upload"]
 
+    # So is a refusal: it alerts inside both windows, and a second one is throttled.
+    assert arch.submit(_snap(10**20)) is None
+    assert sentry.kinds() == ["overflow", "upload", "refused"]
+    assert arch.submit(_snap(10**20)) is None
+    assert sentry.kinds() == ["overflow", "upload", "refused"]
+
     # Just inside the window: still throttled. At the window's end: one more.
     clock[0] += archive.DROP_ALERT_WINDOW_S - 1
     arch.submit(_snap(NOON_UTC_MS + 50))
-    assert sentry.kinds() == ["overflow", "upload"]
+    assert sentry.kinds() == ["overflow", "upload", "refused"]
     clock[0] += 1
     arch.submit(_snap(NOON_UTC_MS + 51))
-    assert sentry.kinds() == ["overflow", "upload", "overflow"]
+    assert sentry.kinds() == ["overflow", "upload", "refused", "overflow"]
 
 
 def test_queued_bytes_tracks_the_queue(make_archive):
@@ -425,7 +431,7 @@ def test_queued_bytes_tracks_the_queue(make_archive):
     assert arch.queued_bytes() == full - 10 + 3
 
 
-def test_submit_after_stop_is_refused(make_archive, service_log_records):
+def test_submit_after_stop_is_refused(make_archive, sentry, service_log_records):
     arch = make_archive()
     assert arch.stop() == 0
     assert arch.submit(_snap()) is None
@@ -434,6 +440,10 @@ def test_submit_after_stop_is_refused(make_archive, service_log_records):
     assert arch.stop() == 0
     stopped = [r for r in service_log_records if r.getMessage() == "periscope archive stopped"]
     assert len(stopped) == 1
+    # A refusal at shutdown is expected: it is counted but neither alerted nor logged.
+    assert sentry.messages == []
+    assert sentry.exceptions == []
+    assert not [r for r in service_log_records if "dropped a snapshot" in r.getMessage()]
 
 
 # ---------------------------------------------------------------------------
@@ -911,31 +921,91 @@ def test_a_second_start_does_nothing(make_archive, monkeypatch):
     assert len(calls) == 1
 
 
+def _refused_alerts(sentry: _SentrySpy) -> list[tuple[str, dict[str, Any]]]:
+    return [(t, k) for t, k in sentry.messages if k["tags"]["kind"] == "refused"]
+
+
 @pytest.mark.parametrize("snapshot_ms", [10**20, 10**30, -(10**20)])
-def test_submit_refuses_a_timestamp_outside_the_date_range(
-    make_archive, service_log_records, snapshot_ms
-):
+def test_submit_refuses_a_timestamp_outside_the_date_range(make_archive, sentry, snapshot_ms):
     arch = make_archive()
 
     assert arch.submit(_snap(snapshot_ms)) is None
 
     assert arch.refused == 1
     assert arch.queued_bytes() == 0
-    refused = [
-        r
-        for r in service_log_records
-        if r.levelname == "WARNING" and getattr(r, "snapshot_ms", None) == snapshot_ms
-    ]
-    assert len(refused) == 1
+    # The first refusal alerts: one Sentry warning of kind "refused", no exception event.
+    assert sentry.kinds() == ["refused"]
+    assert sentry.exceptions == []
+    _, kwargs = sentry.messages[0]
+    assert kwargs["level"] == "warning"
+    assert kwargs["tags"] == {
+        "component": "archive",
+        "alert": "periscope_archive_drop",
+        "kind": "refused",
+    }
+    context = kwargs["context"]
+    assert context["snapshot_ms"] == snapshot_ms
+    assert context["reason"] == "timestamp out of range"
+    # The exception's class name, never its text.
+    assert context["error"] in {"OverflowError", "OSError", "ValueError"}
+    assert context["counts"]["refused"] == 1
+    assert set(context) == {"snapshot_ms", "reason", "error", "counts"}
     # The refusal took no n: the next good snapshot is still number 0.
     key = arch.submit(_snap())
     assert key is not None
     assert key.endswith("-0.jsonl.gz")
 
 
-def test_submit_refuses_lines_with_no_length_before_touching_a_full_queue(
-    make_archive, sentry, service_log_records
-):
+def test_refusals_share_one_alert_window_and_log_once_each(make_archive, sentry, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(archive.time, "monotonic", lambda: clock[0])
+    arch = make_archive()
+
+    assert arch.submit(_snap(10**20)) is None  # alerts
+    assert len(_refused_alerts(sentry)) == 1
+
+    # Inside the window, either reason is throttled: one Sentry warning for the kind.
+    assert arch.submit(_snap(10**20)) is None
+    assert arch.submit(_snap(lines=(object(),))) is None
+    assert len(sentry.messages) == 1
+    assert arch.refused == 3
+
+    # At the window's end, the next refusal alerts again.
+    clock[0] += archive.DROP_ALERT_WINDOW_S
+    assert arch.submit(_snap(10**20)) is None
+    assert sentry.kinds() == ["refused", "refused"]
+    assert sentry.messages[1][1]["context"]["counts"]["refused"] == 4
+
+
+def test_a_refusal_writes_exactly_one_log_line(make_archive, service_log_records):
+    # No Sentry spy: the alert's own capture_message writes the line for the first
+    # refusal of a window, and a plain WARNING stands in for the throttled ones. Never both.
+    arch = make_archive()
+
+    def lines_for_refusals() -> list[str]:
+        return [
+            r.getMessage()
+            for r in service_log_records
+            if r.levelname == "WARNING" and "dropped a snapshot (refused)" in r.getMessage()
+        ]
+
+    assert arch.submit(_snap(10**20)) is None
+    first = lines_for_refusals()
+    assert len(first) == 1
+    assert "snapshot_ms" in first[0]
+    assert "timestamp out of range" in first[0]
+
+    assert arch.submit(_snap(lines=(object(),))) is None
+    second = lines_for_refusals()
+    assert len(second) == 2
+    assert "lines have no length" in second[1]
+    assert second[1].endswith("error=TypeError")
+    assert "snapshot_ms=" in second[1]
+    # The exception's text ("has no len") and the entry's repr never reach the log.
+    assert not any("has no len" in line or "object at" in line for line in second)
+
+
+def test_submit_refuses_lines_with_no_length_before_touching_a_full_queue(make_archive, sentry):
     arch = make_archive()  # no worker: the queue stays full
     keys = [arch.submit(_snap(NOON_UTC_MS + 60_000 * i)) for i in range(ARCHIVE_QUEUE_MAX)]
     assert [item.key for item in arch._queue] == keys
@@ -949,16 +1019,14 @@ def test_submit_refuses_lines_with_no_length_before_touching_a_full_queue(
     assert arch.overflow_drops == 0
     assert [item.key for item in arch._queue] == keys
     assert arch.queued_bytes() == bytes_before
-    assert sentry.messages == []  # no drop report
-    refused = [
-        r
-        for r in service_log_records
-        if r.levelname == "WARNING"
-        and "refused a snapshot whose lines have no length" in r.getMessage()
-    ]
-    assert len(refused) == 1
-    # The class is named; the exception's own text and the entry's contents are not.
-    assert refused[0].getMessage().endswith(": TypeError")
+    # One alert, of kind "refused" only: no overflow or upload drop report.
+    assert sentry.kinds() == ["refused"]
+    assert sentry.exceptions == []
+    _, kwargs = sentry.messages[0]
+    assert kwargs["context"]["reason"] == "lines have no length"
+    assert kwargs["context"]["error"] == "TypeError"
+    assert kwargs["context"]["snapshot_ms"] == NOON_UTC_MS
+    assert kwargs["context"]["counts"]["overflow_drops"] == 0
     # No n was taken: the next good snapshot is number ARCHIVE_QUEUE_MAX, and only it evicts.
     key = arch.submit(_snap())
     assert key is not None

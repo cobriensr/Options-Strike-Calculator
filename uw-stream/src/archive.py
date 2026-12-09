@@ -51,8 +51,13 @@ Sentry rule emails). An exception while building or putting one item (outside th
 retry loop, such as a line that is not bytes) drops that item as an upload drop and the
 worker goes on. If the client cannot be built, or the worker loop itself fails, the
 archive is dead: one Sentry error (tag ``alert=periscope_archive_dead``), what is queued
-is dropped and counted, and later submits are refused. A snapshot whose ``snapshot_ms``
-is outside the range of dates is refused and counted in ``refused``.
+is dropped and counted, and later submits are refused (silently: the dead archive has
+already reported itself, and a refusal after ``stop`` is a shutdown). A snapshot that is
+unusable, because its ``snapshot_ms`` is outside the range of dates or an entry of its
+``lines`` has no length, is refused and counted in ``refused``, and goes through the
+same alert as a third kind, ``refused``, with its ``snapshot_ms``, the reason and the
+exception class (never the exception's text or the lines): a change in UW's timestamp
+unit would refuse every snapshot, and a log line alone would not tell anyone.
 
 The archive must never stop or slow the Neon capture: ``submit`` never blocks on R2
 and holds its lock only for list bookkeeping. Logs and Sentry events carry variable
@@ -264,11 +269,19 @@ class PeriscopeArchive:
     def submit(self, snap: ArchiveSnapshot) -> str | None:
         """Queue a snapshot and return its key, or None when it was refused.
 
-        Refused (counted in ``refused``, with a WARNING; nothing is queued, evicted or
-        numbered): the archive is stopped or dead, the snapshot's ``snapshot_ms`` is
-        outside the range of dates, or an entry of its ``lines`` has no length. Never
-        blocks on R2 and never raises for those. A full queue evicts the oldest item
-        first.
+        Refused (counted in ``refused``; nothing is queued, evicted or numbered):
+
+        * the archive is stopped or dead. This is silent: a shutdown is expected, and a
+          dead archive has already sent its own error.
+        * the snapshot is unusable: its ``snapshot_ms`` is outside the range of dates, or
+          an entry of its ``lines`` has no length. Both mean a bug upstream (UW changing
+          its timestamp unit, say), so each goes through the drop alert as kind
+          ``refused``: one log line, and one Sentry warning per ``DROP_ALERT_WINDOW_S``,
+          with ``snapshot_ms``, the reason and the exception class, never the exception's
+          text or the lines.
+
+        Never blocks on R2 and never raises for any of these. A full queue evicts the
+        oldest item first.
 
         The queued item holds its own copy of ``metadata``, so a caller that changes
         its dict afterwards cannot change what the worker puts. ``lines`` is already
@@ -281,12 +294,10 @@ class PeriscopeArchive:
         except TypeError as exc:
             with self._cond:
                 self.refused += 1
-            log.warning(
-                "periscope archive refused a snapshot whose lines have no length: %s",
-                type(exc).__name__,
-            )
+            self._report_refused("lines have no length", snap.snapshot_ms, type(exc).__name__)
             return None
         key: str | None = None
+        key_error = ""
         evicted = None
         with self._cond:
             if self._dead or self._stop_event.is_set():
@@ -294,8 +305,9 @@ class PeriscopeArchive:
                 return None
             try:
                 key = archive_key(snap.ticker, snap.snapshot_ms, self.writer_id, self._next_n)
-            except (OverflowError, OSError, ValueError):
+            except (OverflowError, OSError, ValueError) as exc:
                 self.refused += 1
+                key_error = type(exc).__name__
             else:
                 self._next_n += 1
                 if len(self._queue) >= ARCHIVE_QUEUE_MAX:
@@ -305,10 +317,7 @@ class PeriscopeArchive:
                 self._queue.append(_Queued(key, queued_snap, size))
                 self._cond.notify()
         if key is None:
-            log.warning(
-                "periscope archive refused a snapshot with an unusable timestamp",
-                extra={"snapshot_ms": snap.snapshot_ms},
-            )
+            self._report_refused("timestamp out of range", snap.snapshot_ms, key_error)
             return None
         if evicted is not None:
             self._report_drop("overflow", evicted.key)
@@ -481,23 +490,49 @@ class PeriscopeArchive:
 
     def _report_drop(self, kind: str, key: str) -> None:
         """Log a drop by key, and send a Sentry warning at most once per window per kind."""
+        due, counts = self._claim_alert(kind)
+        if due:
+            self._send_drop_alert(kind, {"key": key, "counts": counts})
+        else:
+            log.warning("periscope archive dropped a snapshot (%s): %s", kind, key)
+
+    def _report_refused(self, reason: str, snapshot_ms: int, error: str) -> None:
+        """Alert a refused snapshot: one log line, one Sentry warning per window.
+
+        Called outside the lock. ``error`` is an exception class name, never its text.
+        """
+        due, counts = self._claim_alert("refused")
+        if due:
+            self._send_drop_alert(
+                "refused",
+                {"snapshot_ms": snapshot_ms, "reason": reason, "error": error, "counts": counts},
+            )
+        else:
+            log.warning(
+                "periscope archive dropped a snapshot (refused): %s, snapshot_ms=%s, error=%s",
+                reason,
+                snapshot_ms,
+                error,
+            )
+
+    def _claim_alert(self, kind: str) -> tuple[bool, dict[str, int]]:
+        """Whether a Sentry warning of this kind is due (at most one per window), and the counts."""
         now = time.monotonic()
         with self._cond:
             last = self._last_alert.get(kind)
             due = last is None or now - last >= DROP_ALERT_WINDOW_S
             if due:
                 self._last_alert[kind] = now
-            counts = self._counts()
-        if due:
-            # capture_message writes the log line too, at warning level.
-            capture_message(
-                f"uw-stream periscope archive dropped a snapshot ({kind})",
-                level="warning",
-                tags={"component": "archive", "alert": "periscope_archive_drop", "kind": kind},
-                context={"key": key, "counts": counts},
-            )
-        else:
-            log.warning("periscope archive dropped a snapshot (%s): %s", kind, key)
+            return due, self._counts()
+
+    def _send_drop_alert(self, kind: str, context: dict[str, Any]) -> None:
+        """The Sentry warning for a drop of ``kind``. capture_message writes the log line too."""
+        capture_message(
+            f"uw-stream periscope archive dropped a snapshot ({kind})",
+            level="warning",
+            tags={"component": "archive", "alert": "periscope_archive_drop", "kind": kind},
+            context=context,
+        )
 
     def _die(self, exc: BaseException, stage: str) -> None:
         """The worker cannot go on: report it once, drop what is queued, refuse the rest.
