@@ -34,24 +34,6 @@ function makeSymbolBars(
   }));
 }
 
-/**
- * Build an oscillating TICK series that flips sign every `flipEvery`
- * bars, typical of a range day.
- */
-function oscillatingTickCloses(
-  count: number,
-  amplitude: number,
-  flipEvery: number,
-): number[] {
-  const closes: number[] = [];
-  let sign = 1;
-  for (let i = 0; i < count; i++) {
-    if (i > 0 && i % flipEvery === 0) sign *= -1;
-    closes.push(sign * (amplitude * (0.5 + 0.5 * Math.random())));
-  }
-  return closes;
-}
-
 // ============================================================
 // classifyTickBand
 // ============================================================
@@ -210,19 +192,206 @@ describe('classifyRegime', () => {
   });
 
   it('classifies with only TICK bars and notes missing symbols', () => {
-    // Oscillating TICK — should still attempt classification.
-    const tickCloses = oscillatingTickCloses(20, 300, 2);
-    const tickBars = makeTickBars(tickCloses);
-
-    const result = classifyRegime(tickBars);
-    // Should still produce a result.
-    expect(['range', 'trend', 'neutral']).toContain(result.regime);
-    // Should note missing symbols.
-    expect(result.evidence.some((e) => e.includes('Missing symbols'))).toBe(
-      true,
+    // 20 TICK bars flipping sign every bar: mean-reversion rate 1. With no
+    // ADD bars the flatness falls back to 0.5, so range = 1 * 0.5. Nothing
+    // reaches 600, so trend = 0 and neutral = 1 - 0.5. The tie between range
+    // and neutral goes to range (checked first).
+    const tickCloses = Array.from({ length: 20 }, (_, i) =>
+      i % 2 === 0 ? 300 : -300,
     );
-    expect(result.evidence.some((e) => e.includes('$ADD'))).toBe(true);
-    expect(result.evidence.some((e) => e.includes('$VOLD'))).toBe(true);
+
+    const result = classifyRegime(makeTickBars(tickCloses));
+
+    expect(result.regime).toBe('range');
+    expect(result.confidence).toBe(0.5);
+    expect(result.scores).toEqual({ range: 0.5, trend: 0, neutral: 0.5 });
+    expect(result.evidence).toContain('Missing symbols: $ADD, $VOLD');
+  });
+
+  it('names only the symbol that is missing', () => {
+    const tick = makeTickBars(Array.from({ length: 12 }, () => 100));
+    const add = makeSymbolBars('$ADD', [100, 100]);
+    const vold = makeSymbolBars('$VOLD', [100, 100]);
+
+    expect(classifyRegime([...tick, ...vold]).evidence).toContain(
+      'Missing symbols: $ADD',
+    );
+    expect(classifyRegime([...tick, ...add]).evidence).toContain(
+      'Missing symbols: $VOLD',
+    );
+    expect(
+      classifyRegime([...tick, ...add, ...vold]).evidence.some((e) =>
+        e.startsWith('Missing symbols'),
+      ),
+    ).toBe(false);
+  });
+
+  it('reports no TICK bars as insufficient data when only other symbols arrive', () => {
+    const result = classifyRegime(makeSymbolBars('$ADD', [100, 200, 300]));
+
+    expect(result.regime).toBe('neutral');
+    expect(result.confidence).toBe(0);
+    expect(result.evidence).toEqual(['Insufficient data (0 TICK bars)']);
+    expect(result.scores).toEqual({ range: 0, trend: 0, neutral: 1 });
+  });
+
+  it('needs exactly 10 TICK bars: 9 is insufficient, 10 classifies', () => {
+    const nine = classifyRegime(
+      makeTickBars(Array.from({ length: 9 }, () => 100)),
+    );
+    const ten = classifyRegime(
+      makeTickBars(Array.from({ length: 10 }, () => 100)),
+    );
+
+    expect(nine.evidence).toEqual(['Insufficient data (9 TICK bars)']);
+    expect(ten.evidence.some((e) => e.startsWith('Insufficient'))).toBe(false);
+  });
+
+  it('leaves the scores un-normalised when a NaN ADD close poisons the range score', () => {
+    // Defensive: closes come from the DB, so NaN is not expected. NaN turns
+    // addMax, the flatness and so range and neutral into NaN, the sum is
+    // not > 0, and the guard keeps trend (0) from being divided by NaN.
+    const tick = makeTickBars(
+      Array.from({ length: 12 }, (_, i) => (i % 2 === 0 ? 300 : -300)),
+    );
+    const add = makeSymbolBars('$ADD', [100, Number.NaN]);
+
+    const result = classifyRegime([...tick, ...add]);
+
+    expect(result.regime).toBe('neutral');
+    expect(result.confidence).toBeNaN();
+    expect(result.scores.range).toBeNaN();
+    expect(result.scores.trend).toBe(0);
+    expect(result.scores.neutral).toBeNaN();
+    expect(result.evidence).toContain('ADD flatness NaN');
+  });
+
+  it('normalises scores that would sum past 1 when both signals are strong', () => {
+    // Every other bar flips sign (rate 1) and every bar is >= 600 (extreme),
+    // so range = 1 * 0.5 and trend = 1 * 0.5 (no ADD/VOLD) and neutral clamps
+    // to 0: raw sum 1. Make ADD flat and VOLD fully directional so both
+    // exceed that: range 1 * 1 and trend 1 * 1, neutral 0, raw sum 2.
+    const tick = makeTickBars(
+      Array.from({ length: 12 }, (_, i) => (i % 2 === 0 ? 700 : -700)),
+    );
+    const add = makeSymbolBars('$ADD', [500, 500]);
+    const vold = makeSymbolBars('$VOLD', [0, 1000]);
+
+    const result = classifyRegime([...tick, ...add, ...vold]);
+
+    expect(result.scores).toEqual({ range: 0.5, trend: 0.5, neutral: 0 });
+    expect(result.confidence).toBe(0.5);
+    // A tie between range and trend goes to range (checked first).
+    expect(result.regime).toBe('range');
+  });
+
+  describe('score inputs', () => {
+    const alternating = (n: number, mag: number) =>
+      makeTickBars(
+        Array.from({ length: n }, (_, i) => (i % 2 === 0 ? mag : -mag)),
+      );
+    const flat = (n: number, value: number) =>
+      makeTickBars(Array.from({ length: n }, () => value));
+
+    it('counts only strict sign changes as mean reversion, not a zero', () => {
+      const closes = [100, 0, -100, 0, 100, 0, -100, 0, 100, 0];
+      const result = classifyRegime(makeTickBars(closes));
+
+      expect(result.evidence).toContain(
+        'TICK oscillating, mean-reversion rate 0.00',
+      );
+    });
+
+    it('divides sign changes by the number of bar pairs', () => {
+      // 12 bars alternate: 11 changes over 11 pairs is 1, not 11 / 12.
+      const result = classifyRegime(alternating(12, 300));
+
+      expect(result.evidence).toContain(
+        'TICK oscillating, mean-reversion rate 1.00',
+      );
+    });
+
+    it('counts a flip in either direction', () => {
+      // Starts negative: -, +, -, ... the same 11 changes as starting positive.
+      const closes = Array.from({ length: 12 }, (_, i) =>
+        i % 2 === 0 ? -300 : 300,
+      );
+      const result = classifyRegime(makeTickBars(closes));
+
+      expect(result.evidence).toContain(
+        'TICK oscillating, mean-reversion rate 1.00',
+      );
+    });
+
+    it('uses 0.5 for a single ADD bar, which is too few to measure flatness', () => {
+      const result = classifyRegime([
+        ...alternating(12, 300),
+        ...makeSymbolBars('$ADD', [900]),
+      ]);
+
+      expect(result.scores).toEqual({ range: 0.5, trend: 0, neutral: 0.5 });
+      expect(result.evidence.some((e) => e.startsWith('ADD flatness'))).toBe(
+        false,
+      );
+    });
+
+    it('uses 0.5 for a single VOLD bar, which is too few to measure direction', () => {
+      const result = classifyRegime([
+        ...flat(12, 700),
+        ...makeSymbolBars('$VOLD', [900]),
+      ]);
+
+      expect(result.scores).toEqual({ range: 0, trend: 0.5, neutral: 0.5 });
+      expect(result.regime).toBe('trend');
+      expect(
+        result.evidence.some((e) => e.startsWith('VOLD directional')),
+      ).toBe(false);
+    });
+
+    it('treats an all-zero ADD series as perfectly flat (the divisor floors at 1)', () => {
+      const result = classifyRegime([
+        ...alternating(12, 300),
+        ...makeSymbolBars('$ADD', [0, 0]),
+      ]);
+
+      expect(result.evidence).toContain('ADD flatness 1.00');
+      expect(result.scores).toEqual({ range: 1, trend: 0, neutral: 0 });
+      expect(result.regime).toBe('range');
+    });
+
+    it('clamps ADD flatness at 0 when the ADD line swings across zero', () => {
+      // |-100 - 100| / 100 = 2, so the raw flatness is -1.
+      const result = classifyRegime([
+        ...alternating(12, 300),
+        ...makeSymbolBars('$ADD', [100, -100]),
+      ]);
+
+      expect(result.evidence).toContain('ADD flatness 0.00');
+      expect(result.scores).toEqual({ range: 0, trend: 0, neutral: 1 });
+      expect(result.regime).toBe('neutral');
+    });
+
+    it('clamps VOLD directionality at 1 when the VOLD line swings across zero', () => {
+      // |-100 - 100| / 100 = 2, clamped to 1.
+      const result = classifyRegime([
+        ...flat(12, 700),
+        ...makeSymbolBars('$VOLD', [100, -100]),
+      ]);
+
+      expect(result.evidence).toContain(
+        'VOLD directional (normalized slope 1.00)',
+      );
+      expect(result.scores).toEqual({ range: 0, trend: 1, neutral: 0 });
+    });
+
+    it('counts a TICK close of exactly 600 (either sign) as pinned extreme, 599 not', () => {
+      const vold = makeSymbolBars('$VOLD', [0, 1000]);
+      const at600 = classifyRegime([...alternating(12, 600), ...vold]);
+      const at599 = classifyRegime([...alternating(12, 599), ...vold]);
+
+      expect(at600.evidence).toContain('TICK pinned extreme 100% of session');
+      expect(at599.evidence).toContain('TICK pinned extreme 0% of session');
+    });
   });
 
   it('scores sum to approximately 1.0', () => {
