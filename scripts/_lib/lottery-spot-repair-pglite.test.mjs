@@ -119,7 +119,9 @@ let tmp;
 
 beforeAll(async () => {
   pg = await PGlite.create();
-  for (const id of [52, 54, 112, 113, 114, 172]) await applyMigration(pg, id);
+  for (const id of [52, 54, 112, 113, 114, 172, 218]) {
+    await applyMigration(pg, id);
+  }
 }, 60_000);
 
 afterAll(async () => {
@@ -171,14 +173,25 @@ function addSeconds(iso, seconds) {
   return new Date(Date.parse(iso) + seconds * 1000).toISOString();
 }
 
-/** One SPX (or other) one-minute bar; the close is text, so it is exact. */
-async function seedBar({ symbol = 'SPX', date, at, close }) {
+/**
+ * One SPX (or other) one-minute bar starting at `at`, a regular ('r') one
+ * unless `marketTime` says otherwise; the open and close are text, so they are
+ * exact. The open is the close unless given.
+ */
+async function seedBar({
+  symbol = 'SPX',
+  date,
+  at,
+  close,
+  open = close,
+  marketTime = 'r',
+}) {
   await pg.query(
     `INSERT INTO index_candles_1m
        (symbol, date, timestamp, open, high, low, close, volume, market_time)
-     VALUES ($1, $2::date, $3::timestamptz, $4::numeric, $4::numeric,
-             $4::numeric, $4::numeric, 100, 'r')`,
-    [symbol, date, at, String(close)],
+     VALUES ($1, $2::date, $3::timestamptz, $4::numeric, $5::numeric,
+             $5::numeric, $5::numeric, 100, $6)`,
+    [symbol, date, at, String(open), String(close), marketTime],
   );
 }
 
@@ -410,8 +423,8 @@ describe('planLotterySpots', () => {
 
   it('selects the summer days, and 07-22 only after its last live bar', async () => {
     const inScope = [
-      '2026-07-22T14:51:01Z', // 07-22, one second after the cut
-      '2026-07-22T14:59:00Z', // 07-22, minutes after the last live bar
+      '2026-07-22T14:52:01Z', // 07-22, past the cut, the 14:51 bar closed
+      '2026-07-22T15:00:00Z', // 07-22, as the 14:59 bar closes
       '2026-07-23T01:00:00Z', // 07-22 21:00 ET: ET date 07-22, UTC date 07-23
       '2026-07-23T14:30:00Z', // the first full summer day
       '2026-08-20T14:30:00Z',
@@ -452,8 +465,8 @@ describe('planLotterySpots', () => {
     expect(plan.no_bar).toEqual([]);
     // Each in-scope fire reads its own session's latest bar, not 07-22's stale one.
     expect(plan.fires.map((f) => f.new_spot)).toEqual([
-      7497.751, // 07-22 14:51Z bar, the last one before 14:51:01Z
-      7505,
+      7497.751, // 07-22 14:51Z bar, closed at 14:52:00Z
+      7505, // the 14:59Z bar, closed at 15:00:00Z
       7505, // 07-22 21:00 ET: still 07-22's 14:59Z bar
       7500,
       7500,
@@ -544,9 +557,11 @@ describe('planLotterySpots', () => {
       at: '2026-09-22T13:33:20Z',
       close: 25_000,
     });
-    const between = await seedFire({ at: '2026-09-22T13:33:30Z' });
+    // Each fire reads the last bar that has closed by then: the 13:33 bar at
+    // 13:34:30Z (the 13:34 bar is still forming), the 13:34 bar once it closes.
+    const between = await seedFire({ at: '2026-09-22T13:34:30Z' });
     const onTheBar = await seedFire({
-      at: '2026-09-22T13:34:00Z',
+      at: '2026-09-22T13:35:00Z',
       strike: 6730,
     });
     // The hole: bars exist the day before and later the same day, not before.
@@ -561,18 +576,56 @@ describe('planLotterySpots', () => {
     ]);
   });
 
-  it('takes the bar of any market_time, and rounds its close to 4 places', async () => {
-    await pg.query(
-      `INSERT INTO index_candles_1m
-         (symbol, date, timestamp, open, high, low, close, volume, market_time)
-       VALUES ('SPX', $1::date, $2::timestamptz, 1, 1, 1, 6700.123456, 1, 'pr')`,
-      [GAP_DAY, '2026-09-22T12:00:00Z'],
-    );
-    await seedFire({ at: '2026-09-22T12:05:00Z' });
+  it('takes only closed regular bars, and rounds the close to 4 places', async () => {
+    await seedBar({ date: GAP_DAY, at: OPEN, close: 6700.123456 }); // r, closed
+    // A closed bar that is not a regular one, and the regular bar still
+    // forming at the fire: the older market_time-blind, forming-bar lookup took
+    // them (6750, then 6800).
+    await seedBar({
+      date: GAP_DAY,
+      at: addSeconds(OPEN, 60),
+      close: 6750,
+      marketTime: 'pr',
+    });
+    await seedBar({ date: GAP_DAY, at: addSeconds(OPEN, 120), close: 6800 });
+    await seedFire({ at: addSeconds(OPEN, 150) }); // 13:32:30Z
 
     const plan = await planLotterySpots(makeSql());
 
+    expect(plan.fires).toHaveLength(1);
     expect(plan.fires[0]).toMatchObject({ new_spot: 6700.1235 });
+  });
+
+  it('takes the opening print for a fire in the first minute', async () => {
+    // The 09:30 bar opens at 6700 and closes at 6705. At 13:30:30Z it has not
+    // closed, so the spot is its open, and that price was set at 13:30:00Z.
+    await seedBar({ date: GAP_DAY, at: OPEN, open: 6700, close: 6705 });
+    const fire = await seedFire({ at: '2026-09-22T13:30:30Z' });
+
+    const plan = await planLotterySpots(makeSql());
+
+    expect(plan.fires.map((f) => [f.id, f.new_spot])).toEqual([[fire, 6700]]);
+    expect(plan.no_bar).toEqual([]);
+    expect(plan.stale_bar).toEqual([]);
+  });
+
+  it('lists a fire in the first minute with no opening bar, not one with a pre-market price', async () => {
+    // A bar stamped before the 09:30 ET open is never a price, regular or not.
+    await seedBar({ date: GAP_DAY, at: '2026-09-22T13:29:00Z', close: 6600 });
+    await seedBar({
+      date: GAP_DAY,
+      at: '2026-09-22T13:28:00Z',
+      close: 6601,
+      marketTime: 'pr',
+    });
+    const early = await seedFire({ at: '2026-09-22T13:30:30Z' });
+
+    const plan = await planLotterySpots(makeSql());
+
+    expect(plan.fires).toEqual([]);
+    expect(plan.no_bar).toEqual([
+      { id: early, fire_time: '2026-09-22T13:30:30.000Z' },
+    ]);
   });
 
   it('computes the distance from event_strike, not trade_strike', async () => {
@@ -654,25 +707,59 @@ describe('planLotterySpots', () => {
     expect(plan.stale_bar).toEqual([]);
   });
 
-  it('lists a fire whose bar is more than 5 minutes older, and still plans it', async () => {
-    await seedBar({ date: GAP_DAY, at: OPEN, close: 6700 }); // 13:30:00
+  it('lists a fire whose price was set more than 5 minutes before it, and still plans it', async () => {
+    // The 13:30 bar sets its close at 13:31:00Z, so the 5 minutes run to 13:36.
+    await seedBar({ date: GAP_DAY, at: OPEN, close: 6700 });
     const fresh = await seedFire({ at: '2026-09-22T13:30:30Z', strike: 6740 });
-    const onTheLimit = await seedFire({ at: '2026-09-22T13:35:00Z' });
-    const pastIt = await seedFire({ at: '2026-09-22T13:35:01Z', strike: 6730 });
+    // 5:01 after the bar's start but 4:01 after its close: not stale.
+    const fromTheStart = await seedFire({
+      at: '2026-09-22T13:35:01Z',
+      strike: 6750,
+    });
+    const onTheLimit = await seedFire({ at: '2026-09-22T13:36:00Z' });
+    const pastIt = await seedFire({ at: '2026-09-22T13:36:01Z', strike: 6730 });
 
     const plan = await planLotterySpots(makeSql());
 
-    // All three are planned with the 13:30 close; only the last is reported.
+    // All four are planned with the 13:30 bar's price; only the last is reported.
     expect(plan.fires.map((f) => [f.id, f.new_spot])).toEqual([
       [fresh, 6700],
+      [fromTheStart, 6700],
       [onTheLimit, 6700],
       [pastIt, 6700],
     ]);
     expect(plan.stale_bar).toEqual([
       {
         id: pastIt,
-        fire_time: '2026-09-22T13:35:01.000Z',
-        bar_time: '2026-09-22T13:30:00.000Z',
+        fire_time: '2026-09-22T13:36:01.000Z',
+        price_at: '2026-09-22T13:31:00.000Z',
+      },
+    ]);
+    expect(plan.no_bar).toEqual([]);
+  });
+
+  it('reports stale_bar from the time the price was set', async () => {
+    // Both fires are at 10:10:30 ET (14:10:30Z). The 10:04 bar sets its price
+    // at 10:05, 5:30 before the fire: stale. The 10:05 bar sets it at 10:06,
+    // 4:30 before: not, though 5:30 have passed since the bar began.
+    const oldDay = '2026-09-22';
+    const newDay = '2026-09-23';
+    await seedBar({ date: oldDay, at: `${oldDay}T14:04:00Z`, close: 6700 });
+    await seedBar({ date: newDay, at: `${newDay}T14:05:00Z`, close: 6710 });
+    const stale = await seedFire({ at: `${oldDay}T14:10:30Z` });
+    const notStale = await seedFire({ at: `${newDay}T14:10:30Z` });
+
+    const plan = await planLotterySpots(makeSql());
+
+    expect(plan.fires.map((f) => [f.id, f.new_spot])).toEqual([
+      [stale, 6700],
+      [notStale, 6710],
+    ]);
+    expect(plan.stale_bar).toEqual([
+      {
+        id: stale,
+        fire_time: `${oldDay}T14:10:30.000Z`,
+        price_at: `${oldDay}T14:05:00.000Z`,
       },
     ]);
     expect(plan.no_bar).toEqual([]);
@@ -745,19 +832,19 @@ describe('applyLotterySpots', () => {
       updated: 2,
       noLongerPass: 0,
       noBar: [],
-      // The 13:30 bar is 30 and 40 minutes old at these two fires.
+      // The 13:30 bar set its price at 13:31, 29 and 39 minutes before these.
       staleBar: [call, put],
     });
     expect(out.stale_bar).toEqual([
       {
         id: call,
         fire_time: '2026-09-22T14:00:00.000Z',
-        bar_time: '2026-09-22T13:30:00.000Z',
+        price_at: '2026-09-22T13:31:00.000Z',
       },
       {
         id: put,
         fire_time: '2026-09-22T14:10:00.000Z',
-        bar_time: '2026-09-22T13:30:00.000Z',
+        price_at: '2026-09-22T13:31:00.000Z',
       },
     ]);
   });
@@ -822,7 +909,7 @@ describe('applyLotterySpots', () => {
       spot: 7497.751,
     });
     const afterCut = await seedFire({
-      at: '2026-07-22T14:59:00Z',
+      at: '2026-07-22T15:00:00Z', // as the 14:59 bar closes
       strike: 7520,
       spot: 7497.751,
     });
@@ -1281,17 +1368,17 @@ describe('repairLotterySpots', () => {
       updated: 2,
       no_longer_pass: 1,
       no_bar: [{ id: hole, fire_time: '2026-09-23T14:00:00.000Z' }],
-      // The 13:30 bar is 30 and 31 minutes old at those fires.
+      // The 13:30 bar set its price at 13:31, 29 and 30 minutes before those.
       stale_bar: [
         {
           id: first,
           fire_time: '2026-09-22T14:00:00.000Z',
-          bar_time: '2026-09-22T13:30:00.000Z',
+          price_at: '2026-09-22T13:31:00.000Z',
         },
         {
           id: second,
           fire_time: '2026-09-22T14:01:00.000Z',
-          bar_time: '2026-09-22T13:30:00.000Z',
+          price_at: '2026-09-22T13:31:00.000Z',
         },
       ],
     });
@@ -1570,7 +1657,7 @@ describe('lotterySpotLines', () => {
     {
       id: '43',
       fire_time: '2026-09-24T14:00:00.000Z',
-      bar_time: '2026-09-24T13:30:00.000Z',
+      price_at: '2026-09-24T13:31:00.000Z',
     },
   ];
 
@@ -1593,8 +1680,8 @@ describe('lotterySpotLines', () => {
       '  no same-day SPX bar (left unchanged): 2',
       '    id 41  2026-09-23T14:00:00.000Z',
       '    id 42  2026-09-23T14:10:00.000Z',
-      '  bar more than 5 minutes before the fire (updated all the same): 1',
-      '    id 43  fire 2026-09-24T14:00:00.000Z  bar 2026-09-24T13:30:00.000Z',
+      '  price set more than 5 minutes before the fire (updated all the same): 1',
+      '    id 43  fire 2026-09-24T14:00:00.000Z  price set 2026-09-24T13:31:00.000Z',
     ]);
   });
 
@@ -1616,7 +1703,7 @@ describe('lotterySpotLines', () => {
       '  updated: 3',
       '  no longer pass their filter (kept, not deleted): 0',
       '  no same-day SPX bar (left unchanged): 0',
-      '  bar more than 5 minutes before the fire (updated all the same): 0',
+      '  price set more than 5 minutes before the fire (updated all the same): 0',
       '  manifest: /b/lottery-spots-1.manifest.json',
     ]);
   });
@@ -1640,7 +1727,7 @@ describe('lotterySpotsExitCode', () => {
       {
         id: '43',
         fire_time: '2026-09-24T14:00:00.000Z',
-        bar_time: '2026-09-24T13:30:00.000Z',
+        price_at: '2026-09-24T13:31:00.000Z',
       },
     ];
     expect(

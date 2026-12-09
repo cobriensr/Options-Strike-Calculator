@@ -74,8 +74,8 @@
  * (scripts/_lib/lottery-spot-repair.mjs has the rules).
  * Dry run unless --apply: it prints how many fires would change, how many no
  * longer pass their own filter (they are kept, not deleted), each fire with no
- * same-day SPX bar (left unchanged) and each fire whose bar is more than 5
- * minutes older than the fire (updated all the same: it means that day's
+ * same-day SPX bar (left unchanged) and each fire whose price was set more
+ * than 5 minutes before the fire (updated all the same: it means that day's
  * candles are not repaired). With --apply the old values go to a JSONL backup
  * and a manifest beside it first, then one transaction updates the two columns
  * and nothing else, each fire only while it still holds the values the plan

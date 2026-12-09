@@ -15,10 +15,13 @@
  * live bar is the 14:51Z one, and every fire after it, through 09-04, read it.
  *
  * The rules, from the finder (applyCallFilter, applyPutFilter):
- *   new_spot  the close of the latest SPX bar at or before fire_time on the
- *             fire's own ET session date (index_candles_1m.date), any
- *             market_time; none: the fire is left alone and listed (no_bar),
- *             because spot_at_event is NOT NULL
+ *   new_spot  index_price_at('SPX', the fire's own ET session date, fire_time)
+ *             (migration 218, the closed-bar rule): the close of the last
+ *             regular ('r') SPX bar that had closed by the fire, or, in the
+ *             session's first minute (09:30:00-09:30:59 ET), the open of the
+ *             09:30 bar. Never the bar still forming at the fire, a pre- or
+ *             post-market bar, or an earlier day's. None: the fire is left
+ *             alone and listed (no_bar), because spot_at_event is NOT NULL
  *   new_dist  call: event_strike - spot, put: spot - event_strike. Never
  *             trade_strike, which is event_strike +- 50
  *   passes    a call needs event_strike > spot and dist >= 15, a put
@@ -90,10 +93,11 @@ export const LOTTERY_SPOT_SCOPE = Object.freeze({
 const { CALL, PUT } = PERISCOPE_LOTTERY_THRESHOLDS;
 
 /**
- * A bar older than this at the fire is reported (`stale_bar`). On a repaired
- * day the latest bar is under a minute old at a fire, and 5 minutes leaves
- * room for a missing minute or two. Hours old means that day's candles were
- * not repaired, or have a hole there.
+ * A price set longer ago than this at the fire is reported (`stale_bar`). A
+ * bar sets its price when it closes, so on a repaired day the newest closed
+ * bar closed within a minute before a fire, and 5 minutes leaves room for a
+ * missing minute or two. Hours old means that day's candles were not repaired,
+ * or have a hole there.
  */
 const STALE_BAR_MINUTES = 5;
 
@@ -119,14 +123,18 @@ function stillPasses(fireType, dist) {
  * statement (one snapshot), writing nothing:
  *   `fires`   { id, fire_time, fire_type, event_strike, old_spot, new_spot,
  *             old_dist, new_dist, still_passes } for every fire that has a
- *             same-session bar, oldest first (`id` is text, `fire_time` an ISO
- *             string, the spots and distances numbers of at most 4 decimals)
+ *             same-session price, oldest first (`id` is text, `fire_time` an
+ *             ISO string, the spots and distances numbers of at most 4
+ *             decimals)
  *   `no_bar`  { id, fire_time } for each fire that has none
- *   `stale_bar`  { id, fire_time, bar_time } for each fire in `fires` whose bar
- *             is more than STALE_BAR_MINUTES before it (exactly that is not).
- *             The fire is still planned: this is a report. It is what an
- *             unrepaired day looks like, when the nearest same-day bar is hours
- *             old.
+ *   `stale_bar`  { id, fire_time, price_at } for each fire in `fires` whose
+ *             price was set (`price_at`: the end of the bar it is the close of,
+ *             or the open of the 09:30 bar) more than STALE_BAR_MINUTES before
+ *             it (exactly that is not). The fire is still planned: this is a
+ *             report. It is what an unrepaired day looks like, when the nearest
+ *             same-day closed bar is hours old.
+ * The spot is index_price_at's (migration 218), the one definition of the
+ * closed-bar rule: a bar still forming at the fire is never the spot.
  * The new spot is rounded to the column's 4 decimals in SQL and the distance
  * is exact numeric arithmetic on that, so what is planned is what is stored.
  * The fire's ET date is taken with AT TIME ZONE on the timestamptz, which does
@@ -144,21 +152,19 @@ export async function planLotterySpots(sql) {
              f.event_strike AS event_strike,
              f.spot_at_event::text AS old_spot,
              f.strike_dist::text AS old_dist,
-             bar.bar_time AS bar_time,
-             round(bar.close, 4)::text AS new_spot,
+             bar.price_at AS price_at,
+             round(bar.price, 4)::text AS new_spot,
              (CASE f.fire_type
-                WHEN 'call_lottery' THEN f.event_strike - round(bar.close, 4)
-                ELSE round(bar.close, 4) - f.event_strike
+                WHEN 'call_lottery' THEN f.event_strike - round(bar.price, 4)
+                ELSE round(bar.price, 4) - f.event_strike
               END)::text AS new_dist
       FROM periscope_lottery_fires f
       LEFT JOIN LATERAL (
-        SELECT c.close, c.timestamp AS bar_time
-        FROM index_candles_1m c
-        WHERE c.symbol = 'SPX'
-          AND c.date = (f.fire_time AT TIME ZONE 'America/New_York')::date
-          AND c.timestamp <= f.fire_time
-        ORDER BY c.timestamp DESC
-        LIMIT 1
+        SELECT price, price_at
+        FROM index_price_at(
+          'SPX',
+          (f.fire_time AT TIME ZONE 'America/New_York')::date,
+          f.fire_time)
       ) bar ON TRUE
       WHERE (f.fire_time AT TIME ZONE 'America/New_York')::date
               = ANY(${dates}::date[])
@@ -182,12 +188,12 @@ export async function planLotterySpots(sql) {
       noBar.push({ id: row.id, fire_time: fireTime });
       continue;
     }
-    const barTime = new Date(row.bar_time).toISOString();
+    const priceAt = new Date(row.price_at).toISOString();
     if (
-      Date.parse(fireTime) - Date.parse(barTime) >
+      Date.parse(fireTime) - Date.parse(priceAt) >
       STALE_BAR_MINUTES * 60_000
     ) {
-      staleBar.push({ id: row.id, fire_time: fireTime, bar_time: barTime });
+      staleBar.push({ id: row.id, fire_time: fireTime, price_at: priceAt });
     }
     const eventStrike = Number(row.event_strike);
     const spot = Number(row.new_spot);
@@ -574,7 +580,8 @@ export function lotterySpotsGuardRefusal() {
 
 /**
  * The lines that report a repairLotterySpots result: each no_bar fire by id and
- * fire_time, each stale_bar fire by id, fire_time and bar time.
+ * fire_time, each stale_bar fire by id, fire_time and the time its price was
+ * set.
  */
 export function lotterySpotLines(result, { apply }) {
   const { in_scope: inScope, updated, no_longer_pass: noLongerPass } = result;
@@ -585,10 +592,10 @@ export function lotterySpotLines(result, { apply }) {
     `  no longer pass their filter (kept, not deleted): ${noLongerPass}`,
     `  no same-day SPX bar (left unchanged): ${noBar.length}`,
     ...noBar.map((f) => `    id ${f.id}  ${f.fire_time}`),
-    `  bar more than ${STALE_BAR_MINUTES} minutes before the fire ` +
+    `  price set more than ${STALE_BAR_MINUTES} minutes before the fire ` +
       `(updated all the same): ${staleBar.length}`,
     ...staleBar.map(
-      (f) => `    id ${f.id}  fire ${f.fire_time}  bar ${f.bar_time}`,
+      (f) => `    id ${f.id}  fire ${f.fire_time}  price set ${f.price_at}`,
     ),
     ...(result.manifest == null ? [] : [`  manifest: ${result.manifest}`]),
   ];
