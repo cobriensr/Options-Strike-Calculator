@@ -194,10 +194,13 @@ export default withDbReader(
     // SPXW underlying_price fallback: UW does not emit a spot on
     // SPXW ticks (SPXW is the index option chain, not a tradable
     // underlying), so the daemon writes NULL. We LEFT JOIN LATERAL
-    // the nearest-prior 1m SPX candle (symbol='SPX', date=expiry,
-    // timestamp ≤ fired_at) and COALESCE so SPXW rows render their
-    // ITM/OTM pill consistently with SPY/QQQ rows. The lateral
-    // subquery short-circuits on non-SPXW tickers via the inner
+    // index_price_at('SPX', expiry, fired_at) and COALESCE so SPXW
+    // rows render their ITM/OTM pill consistently with SPY/QQQ rows.
+    // index_price_at applies the closed-bar rule: the close of the
+    // latest closed regular-session 1m bar (bar start + 1 minute ≤
+    // fired_at), or the 09:30 bar's open inside its first minute, so a
+    // bar still forming at fired_at is never read. The lateral
+    // short-circuits on non-SPXW tickers via the inner
     // `a.ticker = 'SPXW'` guard, so SPY/QQQ rows pay no JOIN cost.
     //
     // The `since` (banner poll) branch is bounded to today's expiry as well
@@ -217,14 +220,9 @@ export default withDbReader(
                    a.confluence_tickers, a.acknowledged
             FROM interval_ba_alerts a
             LEFT JOIN LATERAL (
-              SELECT close
-              FROM index_candles_1m c
+              SELECT price AS close
+              FROM index_price_at('SPX', a.expiry, a.fired_at)
               WHERE a.ticker = 'SPXW'
-                AND c.symbol = 'SPX'
-                AND c.date = a.expiry
-                AND c.timestamp <= a.fired_at
-              ORDER BY c.timestamp DESC
-              LIMIT 1
             ) spx ON TRUE
             WHERE a.fired_at > ${since} AND a.expiry = ${today}
             ORDER BY a.fired_at DESC
@@ -245,14 +243,9 @@ export default withDbReader(
                    a.confluence_tickers, a.acknowledged
             FROM interval_ba_alerts a
             LEFT JOIN LATERAL (
-              SELECT close
-              FROM index_candles_1m c
+              SELECT price AS close
+              FROM index_price_at('SPX', a.expiry, a.fired_at)
               WHERE a.ticker = 'SPXW'
-                AND c.symbol = 'SPX'
-                AND c.date = a.expiry
-                AND c.timestamp <= a.fired_at
-              ORDER BY c.timestamp DESC
-              LIMIT 1
             ) spx ON TRUE
             WHERE a.expiry = ${today} AND NOT a.acknowledged
             ORDER BY a.fired_at DESC

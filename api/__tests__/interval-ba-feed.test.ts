@@ -330,26 +330,42 @@ describe('GET /api/interval-ba-feed', () => {
     expect(body.alerts).toHaveLength(2);
   });
 
-  // SPXW underlying_price fallback — the SELECT now COALESCEs the
-  // on-row underlying_price with the closest-prior SPX 1m candle
-  // close via LEFT JOIN LATERAL on index_candles_1m.
-  it('SQL JOINs index_candles_1m to fill SPXW underlying_price', async () => {
-    mockSql.mockResolvedValue([]);
-    const res = mockResponse();
-    await handler(
-      mockRequest({ method: 'GET', query: { date: '2026-03-27' } }),
-      res,
-    );
-    expect(res._status).toBe(200);
-    const call = mockSql.mock.calls.at(-1) as unknown[];
-    const strings = call[0] as TemplateStringsArray | undefined;
-    const sqlText = (strings ?? []).join(' ');
-    expect(sqlText).toContain('index_candles_1m');
-    expect(sqlText).toContain("a.ticker = 'SPXW'");
-    expect(sqlText).toContain("c.symbol = 'SPX'");
-    expect(sqlText).toContain('COALESCE');
-    expect(sqlText).toContain('effective_spot AS underlying_price');
-  });
+  // SPXW underlying_price fallback — the SELECT COALESCEs the on-row
+  // underlying_price with the SPX close of the latest closed 1m bar (the 09:30
+  // bar's open inside its first minute) via LEFT JOIN LATERAL on
+  // index_price_at. Both query branches (any side, one side) carry a copy.
+  it.each([
+    ['both sides', {}],
+    ['one side', { optionType: 'C' }],
+  ])(
+    'fills the SPXW underlying_price from index_price_at (%s)',
+    async (_label, extraQuery) => {
+      mockSql.mockResolvedValue([]);
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          query: { date: '2026-03-27', ...extraQuery },
+        }),
+        res,
+      );
+      expect(res._status).toBe(200);
+      expect(mockSql).toHaveBeenCalledTimes(1);
+      const call = mockSql.mock.calls.at(-1) as unknown[];
+      const strings = call[0] as TemplateStringsArray | undefined;
+      const sqlText = (strings ?? []).join(' ');
+      expect(sqlText).toContain("index_price_at('SPX', a.expiry, a.fired_at)");
+      expect(sqlText).toContain("a.ticker = 'SPXW'");
+      expect(sqlText).toMatch(
+        /LEFT JOIN LATERAL \(\s*SELECT price AS close\s+FROM index_price_at\('SPX', a\.expiry, a\.fired_at\)\s+WHERE a\.ticker = 'SPXW'\s*\) spx ON TRUE/,
+      );
+      expect(sqlText).toContain('COALESCE(a.underlying_price, spx.close)');
+      expect(sqlText).toContain('effective_spot AS underlying_price');
+      // The old nearest-prior lookup took a bar still forming at fired_at.
+      expect(sqlText).not.toContain('c.timestamp <= a.fired_at');
+      expect(sqlText).not.toContain('index_candles_1m');
+    },
+  );
 
   // Moneyness filter — single-select chip on the UI. Compiles to a
   // `(NULL::text IS NULL OR …)` gate against the COALESCEd spot.

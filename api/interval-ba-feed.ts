@@ -27,9 +27,12 @@
  *   tradable underlying — only the index option chain is). So the
  *   uw-stream daemon stores NULL for every SPXW row. SPY/QQQ rows have
  *   the price inline because UW sends it. To make ITM/OTM render
- *   consistently across all three tickers we LEFT JOIN LATERAL the
- *   nearest-prior 1m SPX candle (symbol='SPX', date=expiry,
- *   timestamp ≤ fired_at) and COALESCE into underlying_price. The JOIN
+ *   consistently across all three tickers we LEFT JOIN LATERAL
+ *   index_price_at('SPX', expiry, fired_at) and COALESCE into
+ *   underlying_price. index_price_at applies the closed-bar rule: the
+ *   close of the latest closed regular-session 1m bar (bar start +
+ *   1 minute ≤ fired_at), or the 09:30 bar's open inside its first
+ *   minute, so a bar still forming at fired_at is never read. The JOIN
  *   is a no-op for SPY/QQQ rows because the lateral subquery's
  *   `ticker = 'SPXW'` guard returns no rows.
  *
@@ -275,9 +278,12 @@ export default withDbReader(
     // they asked for. expiry == dateStr enforces 0DTE per the
     // backfill semantics.
     //
-    // The LEFT JOIN LATERAL pulls the closest 1m SPX candle at or
-    // before fired_at for SPXW rows; SPY/QQQ rows skip the lookup
-    // because the inner `a.ticker = 'SPXW'` guard yields no match.
+    // The LEFT JOIN LATERAL calls index_price_at('SPX', expiry, fired_at)
+    // for SPXW rows: the close of the latest closed regular-session 1m
+    // bar (bar start + 1 minute ≤ fired_at), or the 09:30 bar's open
+    // inside its first minute, so a bar still forming at fired_at is
+    // never read. SPY/QQQ rows skip the lookup because the inner
+    // `a.ticker = 'SPXW'` guard yields no match.
     // The COALESCE means we expose `effective_spot` which the
     // frontend reads as underlying_price — the on-disk column stays
     // untouched. moneyness_state in the SELECT is the same logic the
@@ -292,14 +298,9 @@ export default withDbReader(
                 COALESCE(a.underlying_price, spx.close)::numeric AS effective_spot
               FROM interval_ba_alerts a
               LEFT JOIN LATERAL (
-                SELECT close
-                FROM index_candles_1m c
+                SELECT price AS close
+                FROM index_price_at('SPX', a.expiry, a.fired_at)
                 WHERE a.ticker = 'SPXW'
-                  AND c.symbol = 'SPX'
-                  AND c.date = a.expiry
-                  AND c.timestamp <= a.fired_at
-                ORDER BY c.timestamp DESC
-                LIMIT 1
               ) spx ON TRUE
               WHERE a.expiry = ${dateStr}
                 AND a.fired_at >= ${fromUtc}
@@ -348,14 +349,9 @@ export default withDbReader(
                 COALESCE(a.underlying_price, spx.close)::numeric AS effective_spot
               FROM interval_ba_alerts a
               LEFT JOIN LATERAL (
-                SELECT close
-                FROM index_candles_1m c
+                SELECT price AS close
+                FROM index_price_at('SPX', a.expiry, a.fired_at)
                 WHERE a.ticker = 'SPXW'
-                  AND c.symbol = 'SPX'
-                  AND c.date = a.expiry
-                  AND c.timestamp <= a.fired_at
-                ORDER BY c.timestamp DESC
-                LIMIT 1
               ) spx ON TRUE
               WHERE a.expiry = ${dateStr}
                 AND a.fired_at >= ${fromUtc}

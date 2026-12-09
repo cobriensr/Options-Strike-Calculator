@@ -259,22 +259,36 @@ describe('GET /api/interval-ba-alerts', () => {
     expect(body.alerts[0]!.confluence_tickers).toEqual(['QQQ', 'SPY']);
   });
 
-  it('SQL JOINs index_candles_1m to fill SPXW underlying_price', async () => {
-    // The live endpoint mirrors the historical-feed contract: a
-    // LEFT JOIN LATERAL onto index_candles_1m supplies the prior-minute
-    // SPX close so SPXW rows render an ITM/OTM pill consistent with
-    // SPY/QQQ rows (UW does not emit a spot for SPXW ticks).
-    mockSql.mockResolvedValue([]);
-    const res = mockResponse();
-    await getHandler(mockRequest({ method: 'GET' }), res);
-    const call = mockSql.mock.calls.at(-1) as unknown[];
-    const strings = call[0] as TemplateStringsArray | undefined;
-    const sqlText = (strings ?? []).join(' ');
-    expect(sqlText).toContain('index_candles_1m');
-    expect(sqlText).toContain("a.ticker = 'SPXW'");
-    expect(sqlText).toContain("c.symbol = 'SPX'");
-    expect(sqlText).toContain('COALESCE(a.underlying_price');
-  });
+  // The live endpoint mirrors the historical-feed contract: a LEFT JOIN LATERAL
+  // on index_price_at supplies the SPX close of the latest closed 1m bar (the
+  // 09:30 bar's open inside its first minute) so SPXW rows render an ITM/OTM
+  // pill consistent with SPY/QQQ rows (UW does not emit a spot for SPXW
+  // ticks). Both query branches (banner poll and full list) carry a copy.
+  it.each([
+    ['full list', {}],
+    ['since poll', { since: '2026-05-12T17:00:00Z' }],
+  ])(
+    'fills the SPXW underlying_price from index_price_at (%s)',
+    async (_label, query) => {
+      mockSql.mockResolvedValue([]);
+      const res = mockResponse();
+      await getHandler(mockRequest({ method: 'GET', query }), res);
+      expect(res._status).toBe(200);
+      expect(mockSql).toHaveBeenCalledTimes(1);
+      const call = mockSql.mock.calls.at(-1) as unknown[];
+      const strings = call[0] as TemplateStringsArray | undefined;
+      const sqlText = (strings ?? []).join(' ');
+      expect(sqlText).toContain("index_price_at('SPX', a.expiry, a.fired_at)");
+      expect(sqlText).toContain("a.ticker = 'SPXW'");
+      expect(sqlText).toMatch(
+        /LEFT JOIN LATERAL \(\s*SELECT price AS close\s+FROM index_price_at\('SPX', a\.expiry, a\.fired_at\)\s+WHERE a\.ticker = 'SPXW'\s*\) spx ON TRUE/,
+      );
+      expect(sqlText).toContain('COALESCE(a.underlying_price, spx.close)');
+      // The old nearest-prior lookup took a bar still forming at fired_at.
+      expect(sqlText).not.toContain('c.timestamp <= a.fired_at');
+      expect(sqlText).not.toContain('index_candles_1m');
+    },
+  );
 
   it('preserves null top_trade_* and underlying_price', async () => {
     mockSql.mockResolvedValue([
