@@ -774,11 +774,14 @@ before `WS_CHANNELS` (or uw-stream crash-loops).
    expiry from phase 2 on; between phase 1 and phase 2 the far expiries are not kept.
 4. **Owner:** off-hours and weekend stale alerts once phase 2 archives around the
    clock. Default: none; phase 1's alert covers trading days 07:00 to the window's end.
-5. **Owner:** R2 credentials for uw-stream. Default: the same bucket-wide key the
-   `nightly` service uses (reference variables). The alternative is a separate key scoped
-   to a new bucket, which keeps a uw-stream leak from reaching the Full Tape and GEXBot
-   objects.
-6. **Owner:** when phase 2 follows. Default: Tuesday 2026-12-08 after 15:00 CT.
+5. **Answered 2026-12-09: the same bucket and the same key as `nightly`** (owner: "none of
+   this stuff is sensitive data"). Phase 2 sets uw-stream's four `R2_*` variables as
+   reference variables to `nightly`'s copies. Was: R2 credentials for uw-stream. Default:
+   the same bucket-wide key the `nightly` service uses (reference variables). The
+   alternative was a separate key scoped to a new bucket, which keeps a uw-stream leak
+   from reaching the Full Tape and GEXBot objects.
+6. **Answered 2026-12-09: start after 15:00 CT that day.** Was: when phase 2 follows.
+   Default: Tuesday 2026-12-08 after 15:00 CT.
 7. **Answered 2026-12-08: yes, rule 6476937 (As built).** Was: may Claude create the `every_event` Sentry rule for the two Periscope
    alerts (tags `alert=periscope_stale`, `alert=periscope_incomplete`, email to the
    owner, throttled to once per 30 minutes)? Without it a repeat alert reaches no one.
