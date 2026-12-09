@@ -464,8 +464,12 @@ describe('fetch-vol-surface cron handler', () => {
     const res = mockResponse();
     await handler(makeCronReq(), res);
 
+    // Nothing stored, but nothing failed either: a quiet day is no failure,
+    // so the run stays ok and 200.
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({
+      status: 'ok',
+      failureCount: 0,
       termStructure: { stored: 0, skipped: 0 },
       realizedVol: false,
       rawCounts: { tsRows: 0, rvRows: 0, ivRankRows: 0 },
@@ -523,6 +527,73 @@ describe('fetch-vol-surface cron handler', () => {
       realizedVol: true,
     });
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+  });
+
+  it('error, not partial, when term-structure and realized-vol reject and only iv-rank answers: nothing is stored', async () => {
+    mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
+    const tsError = new Error('UW term-structure 503');
+    const rvError = new Error('UW realized 503');
+    vi.mocked(uwFetch)
+      .mockRejectedValueOnce(tsError)
+      .mockRejectedValueOnce(rvError)
+      .mockResolvedValueOnce([makeIvRankRow()]);
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    // 2 of 3 legs failed (deriveCronStatus alone says partial), and the
+    // iv-rank answer writes no row of its own: it only fills the iv_rank
+    // column of the realized-vol row, which was never written.
+    expect(res._status).toBe(500);
+    expect(res._json).toMatchObject({
+      status: 'error',
+      failureCount: 2,
+      termStructure: { stored: 0, skipped: 0, failed: false },
+      realizedVol: false,
+    });
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'fetch-vol-surface',
+      expect.objectContaining({ status: 'error', failureCount: 2 }),
+    );
+    expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+    expect(Sentry.captureException).toHaveBeenCalledWith(tsError);
+    expect(Sentry.captureException).toHaveBeenCalledWith(rvError);
+    // Only the already-exists SELECT ran: no transaction, no INSERT.
+    expect(mockTransaction).not.toHaveBeenCalled();
+    expect(mockSql).toHaveBeenCalledTimes(1);
+  });
+
+  it('error when one fetch rejects and the others come back empty: nothing is stored', async () => {
+    mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
+    vi.mocked(uwFetch)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('UW iv-rank 429'));
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toMatchObject({ status: 'error', failureCount: 1 });
+  });
+
+  it('partial, not error, when realized-vol rejects but term-structure lands', async () => {
+    mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
+    vi.mocked(uwFetch)
+      .mockResolvedValueOnce([makeTermStructureRow()])
+      .mockRejectedValueOnce(new Error('UW realized 503'))
+      .mockResolvedValueOnce([makeIvRankRow()]);
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      failureCount: 1,
+      termStructure: { stored: 1, skipped: 0, failed: false },
+      realizedVol: false,
+    });
   });
 
   it('success: all three endpoints succeed → status success', async () => {

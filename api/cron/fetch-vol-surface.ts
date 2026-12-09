@@ -270,13 +270,23 @@ export default withCronCheckin('fetch-vol-surface', async (req, res) => {
     //
     // A term-structure INSERT that rejected is a failed leg too (R4). The
     // fetch and the write are the same leg, and a rejected fetch leaves no
-    // rows to write, so one leg is never counted twice. When that write
-    // failed and the realized-vol row did not land either, nothing was
-    // stored: that is an error even if fewer than all three legs failed
-    // (a fetch that came back empty is no failure but stores nothing).
+    // rows to write, so one leg is never counted twice.
+    //
+    // Only two legs write a row: term-structure (vol_term_structure) and
+    // realized-vol (vol_realized). iv-rank writes none of its own, it only
+    // fills the iv_rank column of the realized-vol row, so an iv-rank answer
+    // does not make a run that stored nothing a partial one. When a leg
+    // failed (a fetch that rejected or the INSERT that rejected) and neither
+    // row landed, nothing was stored: that is an error even if fewer than all
+    // three legs failed. A run with no failure that stored nothing (a fetch
+    // that came back empty) stays ok. A failed term-structure INSERT reports
+    // `skipped: parsed.length`, so `failed` rules out reading that as rows
+    // that were already there.
     if (tsResult.failed) failureCount += 1;
     const VOL_SURFACE_LEGS = 3;
-    const nothingLanded = tsResult.failed && !rvStored;
+    const tsHasRows =
+      !tsResult.failed && tsResult.stored + tsResult.skipped > 0;
+    const nothingLanded = failureCount > 0 && !tsHasRows && !rvStored;
     const derived = nothingLanded
       ? 'error'
       : deriveCronStatus(failureCount, VOL_SURFACE_LEGS);
@@ -317,12 +327,14 @@ export default withCronCheckin('fetch-vol-surface', async (req, res) => {
       durationMs,
     });
 
-    // Return 500 on a total failure (every fetch failed, or the term-structure
-    // write failed with nothing else stored) so withCronCheckin (which keys
-    // the Sentry check-in off res.statusCode >= 400) fires an `error`
-    // check-in instead of a green `ok`. Partial failures stay 200 — at
-    // least one leg's data landed, and the `status: 'partial'` field +
-    // Axiom event carry the degradation signal.
+    // Return 500 when a leg failed and nothing was stored (`nothingLanded`:
+    // every fetch failed, or a fetch or the term-structure write failed and
+    // no row landed in either table) so withCronCheckin (which keys the
+    // Sentry check-in off res.statusCode >= 400) fires an `error` check-in
+    // instead of a green `ok`. A run with no failure stays 200 even when it
+    // stored nothing, and so do partial failures: at least one leg's data
+    // landed, and the `status: 'partial'` field + Axiom event carry the
+    // degradation signal.
     return res.status(allFailed ? 500 : 200).json({
       job: 'fetch-vol-surface',
       status,
