@@ -302,3 +302,40 @@ describe.each(['UTC', 'Asia/Tokyo'])(
     );
   },
 );
+
+// The session zone does not touch pg_proc, so this runs once, outside the
+// zone cases. The results of the function are the same with or without these
+// properties, so no case above can see them go.
+describe('index_price_at declaration', () => {
+  it('stays inlinable: LANGUAGE sql, STABLE, not STRICT, one signature', async () => {
+    // Postgres inlines a SQL set-returning function into its caller only when
+    // it is neither STRICT nor VOLATILE. The callers' `(SELECT price FROM
+    // index_price_at(...))` and `LEFT JOIN LATERAL (... FROM index_price_at(...))`
+    // rely on that to push their parameters into the (symbol, date, timestamp)
+    // index scan. A later CREATE OR REPLACE that adds STRICT or drops STABLE
+    // would give identical rows and run one opaque call per row. A second
+    // overload would also show up here as a second row.
+    const { rows } = await pg.query<{
+      provolatile: string;
+      proisstrict: boolean;
+      lanname: string;
+      identity_args: string;
+    }>(
+      `SELECT p.provolatile, p.proisstrict, l.lanname,
+              pg_get_function_identity_arguments(p.oid) AS identity_args
+         FROM pg_proc p
+         JOIN pg_language l ON l.oid = p.prolang
+        WHERE p.proname = 'index_price_at'`,
+    );
+
+    expect(rows).toEqual([
+      {
+        provolatile: 's',
+        proisstrict: false,
+        lanname: 'sql',
+        identity_args:
+          'p_symbol text, p_day date, p_t timestamp with time zone',
+      },
+    ]);
+  });
+});
