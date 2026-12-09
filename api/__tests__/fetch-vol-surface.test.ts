@@ -547,31 +547,124 @@ describe('fetch-vol-surface cron handler', () => {
     expect(Sentry.captureException).not.toHaveBeenCalled();
   });
 
-  it('soft-degrades term structure on a transaction abort (no 500)', async () => {
-    mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
+  describe('a failed term-structure INSERT is a failed leg (R4)', () => {
+    // The whole batch transaction rejects. The transaction-level catch still
+    // captures to Sentry and warns; the run now also says it failed.
+    const dbError = new Error('connection refused');
 
-    vi.mocked(uwFetch)
-      .mockResolvedValueOnce([makeTermStructureRow()])
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([]);
+    it('error and 500 when the INSERT rejects and nothing else landed', async () => {
+      mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
+      vi.mocked(uwFetch)
+        .mockResolvedValueOnce([makeTermStructureRow()])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([]);
+      mockTransaction.mockRejectedValueOnce(dbError);
 
-    // The whole batch transaction rejects. Mirroring the gold-standard
-    // (fetch-spx-candles-1m), the transaction-level catch captures to Sentry
-    // and returns { stored: 0, skipped: all } instead of bubbling a 500.
-    mockTransaction.mockRejectedValueOnce(new Error('connection refused'));
+      const res = mockResponse();
+      await handler(makeCronReq(), res);
 
-    const res = mockResponse();
-    await handler(makeCronReq(), res);
-
-    expect(res._status).toBe(200);
-    expect(res._json).toMatchObject({
-      termStructure: { stored: 0, skipped: 1 },
+      // 500 so withCronCheckin sends an error check-in, not a green ok.
+      expect(res._status).toBe(500);
+      expect(res._json).toMatchObject({
+        status: 'error',
+        failureCount: 1,
+        termStructure: { stored: 0, skipped: 1, failed: true },
+        realizedVol: false,
+      });
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'fetch-vol-surface',
+        expect.objectContaining({
+          status: 'error',
+          termStructureFailed: true,
+        }),
+      );
+      // Existing surfacing kept: one Sentry capture and the warn line.
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ err: dbError }),
+        'Batch vol_term_structure insert failed',
+      );
     });
-    expect(Sentry.captureException).toHaveBeenCalled();
-    expect(logger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ err: expect.any(Error) }),
-      'Batch vol_term_structure insert failed',
-    );
+
+    it('error, not partial, when the INSERT rejects and realized-vol fetch failed too', async () => {
+      mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
+      vi.mocked(uwFetch)
+        .mockResolvedValueOnce([makeTermStructureRow()])
+        .mockRejectedValueOnce(new Error('UW realized 503'))
+        .mockResolvedValueOnce([makeIvRankRow()]);
+      mockTransaction.mockRejectedValueOnce(dbError);
+
+      const res = mockResponse();
+      await handler(makeCronReq(), res);
+
+      // 2 of 3 legs failed (deriveCronStatus alone says partial), and no
+      // row landed anywhere: iv-rank is only stored with realized-vol.
+      expect(res._status).toBe(500);
+      expect(res._json).toMatchObject({
+        status: 'error',
+        failureCount: 2,
+        realizedVol: false,
+      });
+      expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+    });
+
+    it('partial and 200 when the INSERT rejects but realized-vol still lands', async () => {
+      mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
+      vi.mocked(uwFetch)
+        .mockResolvedValueOnce([makeTermStructureRow()])
+        .mockResolvedValueOnce([makeRealizedVolRow()])
+        .mockResolvedValueOnce([makeIvRankRow()]);
+      mockSql.mockResolvedValueOnce([]); // realized-vol INSERT
+      mockTransaction.mockRejectedValueOnce(dbError);
+
+      const res = mockResponse();
+      await handler(makeCronReq(), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        failureCount: 1,
+        termStructure: { stored: 0, skipped: 1, failed: true },
+        realizedVol: true,
+      });
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'fetch-vol-surface',
+        expect.objectContaining({
+          status: 'partial',
+          failureCount: 1,
+          termStructureFailed: true,
+          realizedVol: true,
+        }),
+      );
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+    });
+
+    it('stays ok, and reports no failure, when the INSERT lands', async () => {
+      mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
+      vi.mocked(uwFetch)
+        .mockResolvedValueOnce([makeTermStructureRow()])
+        .mockResolvedValueOnce([makeRealizedVolRow()])
+        .mockResolvedValueOnce([makeIvRankRow()]);
+      mockSql.mockResolvedValueOnce([]); // realized-vol INSERT
+
+      const res = mockResponse();
+      await handler(makeCronReq(), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'ok',
+        failureCount: 0,
+        termStructure: { stored: 1, skipped: 0, failed: false },
+      });
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'fetch-vol-surface',
+        expect.objectContaining({ status: 'ok', termStructureFailed: false }),
+      );
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
   });
 
   it('returns 500 on DB read error (existing count check)', async () => {
@@ -621,5 +714,161 @@ describe('fetch-vol-surface cron handler', () => {
         error: 'disk full',
       }),
     );
+  });
+
+  it('reports a non-Error rejection by its string and answers 500', async () => {
+    mockSql.mockRejectedValueOnce('db string');
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal error' });
+    expect(Sentry.captureException).toHaveBeenCalledWith('db string');
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'fetch-vol-surface',
+      expect.objectContaining({
+        status: 'error',
+        message: 'db string',
+        error: 'db string',
+      }),
+    );
+  });
+
+  // ── Parsed values behind the `||` and `??` fallbacks ─────
+
+  // Bound values of every term-structure INSERT in the next transaction:
+  // [today, days, volatility, impliedMove].
+  function recordTermStructureInserts(): unknown[][] {
+    const inserts: unknown[][] = [];
+    mockTransaction.mockImplementationOnce(
+      async (fn: (txn: (...args: unknown[]) => unknown) => unknown[]) => {
+        const queries = fn((_strings: unknown, ...values: unknown[]) => {
+          inserts.push(values);
+          return {};
+        });
+        return queries.map(() => [{ id: 1 }]);
+      },
+    );
+    return inserts;
+  }
+
+  // Bound values of the vol_realized upsert:
+  // [today, iv30d, rv30d, ivRvSpread, ivOverpricingPct, ivRank].
+  function realizedVolValues(): unknown[] {
+    const call = mockSql.mock.calls.find(
+      (c) =>
+        Array.isArray(c[0]) &&
+        (c[0] as readonly string[]).join('').includes('INTO vol_realized'),
+    );
+    expect(call, 'expected a vol_realized INSERT call').toBeDefined();
+    return call!.slice(1);
+  }
+
+  async function runWithLegs(legs: {
+    ts?: unknown[];
+    rv?: unknown[];
+    ivRank?: unknown[];
+  }) {
+    mockSql.mockResolvedValueOnce([{ cnt: 0 }]);
+    vi.mocked(uwFetch)
+      .mockResolvedValueOnce(legs.ts ?? [])
+      .mockResolvedValueOnce(legs.rv ?? [])
+      .mockResolvedValueOnce(legs.ivRank ?? []);
+    mockSql.mockResolvedValueOnce([]); // realized-vol upsert
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+    return res;
+  }
+
+  it('stores a non-numeric volatility as 0', async () => {
+    const inserts = recordTermStructureInserts();
+    await runWithLegs({ ts: [makeTermStructureRow({ volatility: 'abc' })] });
+    expect(inserts).toEqual([['2026-04-02', 7, 0, 0.025]]);
+  });
+
+  it('stores a null implied move when neither implied-move field is present', async () => {
+    const inserts = recordTermStructureInserts();
+    await runWithLegs({
+      ts: [
+        makeTermStructureRow({
+          implied_move_perc: undefined,
+          implied_move: undefined,
+        }),
+      ],
+    });
+    expect(inserts).toEqual([['2026-04-02', 7, 0.18, null]]);
+  });
+
+  it('falls back to implied_move when implied_move_perc is absent', async () => {
+    const inserts = recordTermStructureInserts();
+    await runWithLegs({
+      ts: [
+        makeTermStructureRow({
+          implied_move_perc: undefined,
+          implied_move: '12.5',
+        }),
+      ],
+    });
+    expect(inserts).toEqual([['2026-04-02', 7, 0.18, 12.5]]);
+  });
+
+  it('opens no transaction when every term-structure row has a NaN dte', async () => {
+    const res = await runWithLegs({
+      ts: [
+        makeTermStructureRow({ dte: 'x', days: undefined }),
+        makeTermStructureRow({ dte: undefined, days: 'y' }),
+      ],
+    });
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      termStructure: { stored: 0, skipped: 0 },
+    });
+    expect(mockTransaction).not.toHaveBeenCalled();
+  });
+
+  it('stores null IV, spread and overpricing when implied_volatility is not a number', async () => {
+    await runWithLegs({
+      rv: [makeRealizedVolRow({ implied_volatility: 'N/A' })],
+      ivRank: [makeIvRankRow()],
+    });
+    expect(realizedVolValues()).toEqual([
+      '2026-04-02',
+      null,
+      0.15,
+      null,
+      null,
+      45.5,
+    ]);
+  });
+
+  it('stores a null iv_rank when the iv-rank row carries neither field', async () => {
+    await runWithLegs({
+      rv: [makeRealizedVolRow()],
+      ivRank: [makeIvRankRow({ iv_rank_1y: undefined, iv_rank: undefined })],
+    });
+    const [, iv30d, rv30d, spread, , ivRank] = realizedVolValues();
+    expect(iv30d).toBe(0.2);
+    expect(rv30d).toBe(0.15);
+    expect(spread).toBeCloseTo(0.05, 10);
+    expect(ivRank).toBeNull();
+  });
+
+  it('proceeds to fetch and store when the count query returns no row', async () => {
+    // COUNT(*) always returns one row; an empty result must not be read as
+    // "data exists" or crash the handler.
+    mockSql.mockResolvedValueOnce([]); // count query: no row at all
+    vi.mocked(uwFetch)
+      .mockResolvedValueOnce([makeTermStructureRow()])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'ok',
+      termStructure: { stored: 1, skipped: 0 },
+    });
+    expect(vi.mocked(uwFetch)).toHaveBeenCalledTimes(3);
   });
 });

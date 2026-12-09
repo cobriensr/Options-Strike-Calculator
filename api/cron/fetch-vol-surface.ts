@@ -69,8 +69,8 @@ async function fetchIvRank(apiKey: string): Promise<IvRankRow[]> {
 async function storeTermStructure(
   rows: TermStructureRow[],
   today: string,
-): Promise<{ stored: number; skipped: number }> {
-  if (rows.length === 0) return { stored: 0, skipped: 0 };
+): Promise<{ stored: number; skipped: number; failed: boolean }> {
+  if (rows.length === 0) return { stored: 0, skipped: 0, failed: false };
 
   const sql = getDb();
 
@@ -91,7 +91,7 @@ async function storeTermStructure(
     })
     .filter((r): r is NonNullable<typeof r> => r !== null);
 
-  if (parsed.length === 0) return { stored: 0, skipped: 0 };
+  if (parsed.length === 0) return { stored: 0, skipped: 0, failed: false };
 
   try {
     // Collapse the per-row INSERT loop into a single transaction round-trip.
@@ -112,11 +112,13 @@ async function storeTermStructure(
     for (const result of results) {
       if (result.length > 0) stored++;
     }
-    return { stored, skipped: parsed.length - stored };
+    return { stored, skipped: parsed.length - stored, failed: false };
   } catch (err) {
     Sentry.captureException(err);
     logger.warn({ err }, 'Batch vol_term_structure insert failed');
-    return { stored: 0, skipped: parsed.length };
+    // `failed` lets the handler count this leg as failed: a rejected write
+    // must not leave the run reporting a clean `ok` (R4).
+    return { stored: 0, skipped: parsed.length, failed: true };
   }
 }
 
@@ -265,8 +267,19 @@ export default withCronCheckin('fetch-vol-surface', async (req, res) => {
     // so 'error' tracks the number of legs. This cron's legacy success token
     // is 'ok' (its Axiom/response contract pins it), so we translate the
     // helper's 'success' → 'ok'; 'partial' and 'error' pass through unchanged.
+    //
+    // A term-structure INSERT that rejected is a failed leg too (R4). The
+    // fetch and the write are the same leg, and a rejected fetch leaves no
+    // rows to write, so one leg is never counted twice. When that write
+    // failed and the realized-vol row did not land either, nothing was
+    // stored: that is an error even if fewer than all three legs failed
+    // (a fetch that came back empty is no failure but stores nothing).
+    if (tsResult.failed) failureCount += 1;
     const VOL_SURFACE_LEGS = 3;
-    const derived = deriveCronStatus(failureCount, VOL_SURFACE_LEGS);
+    const nothingLanded = tsResult.failed && !rvStored;
+    const derived = nothingLanded
+      ? 'error'
+      : deriveCronStatus(failureCount, VOL_SURFACE_LEGS);
     const status = derived === 'success' ? 'ok' : derived;
     const allFailed = derived === 'error';
 
@@ -294,6 +307,7 @@ export default withCronCheckin('fetch-vol-surface', async (req, res) => {
       failureCount,
       termStructureStored: tsResult.stored,
       termStructureSkipped: tsResult.skipped,
+      termStructureFailed: tsResult.failed,
       realizedVol: rvStored,
       rawCounts: {
         tsRows: tsRows.length,
@@ -303,7 +317,8 @@ export default withCronCheckin('fetch-vol-surface', async (req, res) => {
       durationMs,
     });
 
-    // Return 500 on a total fetch failure so withCronCheckin (which keys
+    // Return 500 on a total failure (every fetch failed, or the term-structure
+    // write failed with nothing else stored) so withCronCheckin (which keys
     // the Sentry check-in off res.statusCode >= 400) fires an `error`
     // check-in instead of a green `ok`. Partial failures stay 200 — at
     // least one leg's data landed, and the `status: 'partial'` field +
