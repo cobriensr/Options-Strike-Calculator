@@ -312,7 +312,10 @@ export interface LotteryFire {
    * leg of a multi-leg order (`multi_leg`), or an option leg of a
    * stock+option order (`stock_tied`). NULL when no anchor print was
    * found or it carried no trade code, and on fires from before migration
-   * #197. Information only.
+   * #197. Shown as a badge, and the conviction count reads it: fires whose
+   * kind is `multi_leg` at one trigger instant are the legs of one order and
+   * count as one fire (owner decision 2026-12-09; see
+   * `RollupAggregates.printCount`).
    */
   anchorLegKind?: AnchorLegKind | null;
   /**

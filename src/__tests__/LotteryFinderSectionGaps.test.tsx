@@ -32,13 +32,20 @@ vi.mock('../hooks/useLotteryFinderTickerCounts', () => ({
 }));
 
 vi.mock('../components/LotteryFinder/LotteryFinderTickerGroup', () => ({
-  LotteryFinderTickerGroup: ({ fires }: { fires: LotteryFire[] }) => (
+  LotteryFinderTickerGroup: ({
+    fires,
+    conviction,
+  }: {
+    fires: LotteryFire[];
+    conviction?: boolean;
+  }) => (
     <>
       {fires.map((fire) => (
         <div
           key={fire.optionChainId}
           data-testid={`lottery-row-${fire.optionChainId}`}
           data-ticker={fire.underlyingSymbol}
+          data-conviction={String(conviction)}
         />
       ))}
     </>
@@ -256,5 +263,60 @@ describe('LotteryFinderSection gaps: hide counter-flow count', () => {
     expect(screen.getByTestId('lottery-row-NO-SNAPSHOT')).toBeInTheDocument();
     expect(chip).toHaveTextContent(/hide counter-flow\s*−2$/);
     expect(screen.getByText('(2 counter-flow hidden)')).toBeInTheDocument();
+  });
+});
+
+// ============================================================
+// Conviction: multi-leg legs count as one fire
+// ============================================================
+
+// Owner decision 2026-12-09 ("exclude multi-leg"). The section's row mapper
+// hands each fire's `anchorLegKind` to the grouping hook, which counts the legs
+// of one multi-leg order (the same trigger time) as one fire. These render the
+// real hook and mapper; the stubbed group shows the `conviction` flag it gets.
+describe('LotteryFinderSection gaps: multi-leg legs count as one fire for conviction', () => {
+  const SECOND = '2026-05-08T19:30:00Z';
+
+  function fireAt(
+    id: number,
+    strike: number,
+    anchorLegKind: 'single' | 'multi_leg',
+    triggerTimeCt = SECOND,
+  ): LotteryFire {
+    return makeFire({
+      id,
+      optionChainId: `AAPL-${id}`,
+      strike,
+      anchorLegKind,
+      triggerTimeCt,
+    });
+  }
+
+  it('flags no conviction for the three legs of one multi-leg order', () => {
+    const fires = [
+      fireAt(1, 200, 'multi_leg'),
+      fireAt(2, 205, 'multi_leg'),
+      fireAt(3, 210, 'multi_leg'),
+    ];
+    mockUseLotteryFinder.mockReturnValue(feedResult({ fires, total: 3 }));
+    renderSection();
+    expect(screen.getByTestId('lottery-row-AAPL-1')).toHaveAttribute(
+      'data-conviction',
+      'false',
+    );
+  });
+
+  it('flags conviction for three separate single fires in the same second', () => {
+    const fires = [
+      fireAt(1, 200, 'single'),
+      fireAt(2, 205, 'single'),
+      fireAt(3, 210, 'single'),
+    ];
+    mockUseLotteryFinder.mockReturnValue(feedResult({ fires, total: 3 }));
+    renderSection();
+    expect(screen.getByTestId('lottery-row-AAPL-1')).toHaveAttribute(
+      'data-conviction',
+      'true',
+    );
   });
 });

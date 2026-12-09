@@ -1077,6 +1077,8 @@ export function LotteryFinderSection({
         // Raw per-fire entry ($/contract) — drives the strong-conviction
         // tier (every fire ≤ $1). Distinct from aggregate `premium`.
         entryPrice: f.entry.price,
+        // Legs of one multi-leg order are one fire for the conviction count.
+        anchorLegKind: f.anchorLegKind,
       };
       return {
         ticker: f.underlyingSymbol,

@@ -11,11 +11,22 @@ import type {
   LotteryFire,
 } from '../components/LotteryFinder/types';
 import { LotteryFinderTickerGroup } from '../components/LotteryFinder/LotteryFinderTickerGroup';
+import { computeRollupAggregates } from '../utils/ticker-rollup-aggregates';
 import {
   genericElementsWithAriaLabel,
   srHintText,
   titledElementsNeedingHint,
 } from './helpers/aria';
+
+// The real roll-up, wrapped in a spy so a test can read the rows it was given.
+vi.mock('../utils/ticker-rollup-aggregates', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../utils/ticker-rollup-aggregates')>();
+  return {
+    ...actual,
+    computeRollupAggregates: vi.fn(actual.computeRollupAggregates),
+  };
+});
 
 vi.mock('../components/LotteryFinder/LotteryRow', () => ({
   LotteryRow: ({ fire }: { fire: LotteryFire }) => (
@@ -521,6 +532,35 @@ describe('LotteryFinderTickerGroup', () => {
       expect(
         screen.getByTestId('lottery-ticker-density-TSLA'),
       ).toHaveTextContent('Δ 8min');
+    });
+
+    // Owner decision 2026-12-09: fires from one second read as a spread of 0,
+    // not as "no spread", so the chip shows `Δ 0min`.
+    it('renders the time-density chip as "Δ 0min" when the fires share one second', () => {
+      const fires = [
+        makeFire({
+          optionChainId: 'TSLA260514C00250000',
+          triggerTimeCt: '2026-05-14T19:30:00Z',
+        }),
+        makeFire({
+          optionChainId: 'TSLA260514C00260000',
+          strike: 260,
+          triggerTimeCt: '2026-05-14T19:30:00Z',
+        }),
+      ];
+      render(
+        <LotteryFinderTickerGroup
+          ticker="TSLA"
+          fires={fires}
+          expanded={false}
+          onToggle={() => undefined}
+          marketOpen={true}
+          exitPolicy={EXIT_POLICY}
+        />,
+      );
+      expect(
+        screen.getByTestId('lottery-ticker-density-TSLA'),
+      ).toHaveTextContent('Δ 0min');
     });
 
     it('omits the time-density chip for a single-fire group', () => {
@@ -1360,5 +1400,35 @@ describe('LotteryFinderTickerGroup', () => {
         srHintText(screen.getByTestId('lottery-ticker-was-conviction-TSLA')),
       ).toBe('conviction since dropped');
     });
+  });
+});
+
+describe('LotteryFinderTickerGroup roll-up input', () => {
+  // Owner decision 2026-12-09: the legs of one multi-leg order are one fire.
+  // The group's own roll-up never shows the count, so the only way to see its
+  // mapper is the rows it hands to computeRollupAggregates.
+  it('hands each fire its anchor-print leg kind', () => {
+    const fires = [
+      makeFire({ optionChainId: 'TSLA-1', anchorLegKind: 'multi_leg' }),
+      makeFire({ optionChainId: 'TSLA-2', anchorLegKind: 'single' }),
+      makeFire({ optionChainId: 'TSLA-3', anchorLegKind: null }),
+    ];
+    vi.mocked(computeRollupAggregates).mockClear();
+    render(
+      <LotteryFinderTickerGroup
+        ticker="TSLA"
+        fires={fires}
+        expanded={false}
+        onToggle={() => undefined}
+        marketOpen={true}
+        exitPolicy={EXIT_POLICY}
+      />,
+    );
+    const rows = vi.mocked(computeRollupAggregates).mock.calls.at(-1)?.[0];
+    expect(rows?.map((r) => r.anchorLegKind)).toEqual([
+      'multi_leg',
+      'single',
+      null,
+    ]);
   });
 });

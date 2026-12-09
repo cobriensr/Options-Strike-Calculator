@@ -203,6 +203,9 @@ function LotteryFinderTickerGroupBase({
           // "loud" looks like in this panel — analogous to SilentBoom's
           // spikeRatio).
           intensity: f.fireCount,
+          // Same shape the parent feeds the conviction badges, so this
+          // roll-up's print count matches theirs.
+          anchorLegKind: f.anchorLegKind,
         })),
       ),
     [fires],
