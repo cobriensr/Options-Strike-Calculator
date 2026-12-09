@@ -601,6 +601,24 @@ describe('useAnalysisContext', () => {
     expect(sm.skewRatio).toBe(2);
   });
 
+  it('keeps the first 25-delta call when a later candidate is farther away', () => {
+    // The 0.25 call comes first, so the 0.50 and 0.10 candidates that follow
+    // never replace it.
+    const chain = makeChain({
+      puts: [makeChainStrike({ strike: 5600, delta: -0.25, iv: 0.22 })],
+      calls: [
+        makeChainStrike({ strike: 5750, delta: 0.25, iv: 0.2 }),
+        makeChainStrike({ strike: 5700, delta: 0.5, iv: 0.18 }),
+        makeChainStrike({ strike: 5800, delta: 0.1, iv: 0.3 }),
+      ],
+    });
+    const sm = compute({ chain }).skewMetrics!;
+
+    expect(sm.call25dIV).toBe(20);
+    expect(sm.atmIV).toBe(18);
+    expect(sm.callSkew25d).toBe(2);
+  });
+
   it('returns undefined skewMetrics when IV is 0', () => {
     const chain = makeChain({
       puts: [makeChainStrike({ strike: 5600, delta: -0.25, iv: 0 })],
@@ -698,10 +716,70 @@ describe('useAnalysisContext', () => {
     expect(ctx.vixTermSignal).toBeUndefined();
   });
 
+  it.each([
+    'putSpreadCeiling',
+    'callSpreadCeiling',
+    'openingRangeHigh',
+    'openingRangeLow',
+    'openingRangePctConsumed',
+    'vixTermShape',
+    'clusterPutMult',
+    'clusterCallMult',
+    'rvAnnualized',
+    'prevClose',
+  ] as const)('sends %s as undefined when the signal is null', (field) => {
+    // The default signals carry a value, so the undefined below comes from
+    // the null, not from a missing fixture field.
+    expect(compute()[field]).toBeDefined();
+
+    const ctx = compute({
+      signals: { ...makeParams().signals, [field]: null },
+    });
+
+    expect(ctx[field]).toBeUndefined();
+  });
+
   // ── 14. targetDeltaStrikes ────────────────────────────────
   it('returns undefined targetDeltaStrikes when chain is null', () => {
     const ctx = compute({ chain: null });
     expect(ctx.targetDeltaStrikes).toBeUndefined();
+  });
+
+  it('returns undefined targetDeltaStrikes when both chain sides are empty', () => {
+    const ctx = compute({ chain: makeChain({ puts: [], calls: [] }) });
+    expect(ctx.targetDeltaStrikes).toBeUndefined();
+  });
+
+  it('returns undefined targetDeltaStrikes when both chain sides are missing from the payload', () => {
+    // An error payload can lack both arrays although the type says required.
+    const chain = makeChain({
+      puts: undefined as unknown as ChainStrike[],
+      calls: undefined as unknown as ChainStrike[],
+    });
+    const ctx = compute({ chain });
+    expect(ctx.targetDeltaStrikes).toBeUndefined();
+  });
+
+  it('treats a chain payload without puts as an empty put side', () => {
+    const chain = makeChain({
+      puts: undefined as unknown as ChainStrike[],
+      calls: [makeChainStrike({ strike: 7200, delta: 0.12, iv: 0.18 })],
+    });
+    const ctx = compute({ chain });
+
+    expect(ctx.targetDeltaStrikes!.puts).toEqual([]);
+    expect(ctx.targetDeltaStrikes!.calls.length).toBeGreaterThan(0);
+  });
+
+  it('treats a chain payload without calls as an empty call side', () => {
+    const chain = makeChain({
+      puts: [makeChainStrike({ strike: 7055, delta: -0.12, iv: 0.23 })],
+      calls: undefined as unknown as ChainStrike[],
+    });
+    const ctx = compute({ chain });
+
+    expect(ctx.targetDeltaStrikes!.calls).toEqual([]);
+    expect(ctx.targetDeltaStrikes!.puts.length).toBeGreaterThan(0);
   });
 
   it('populates targetDeltaStrikes when chain has puts and calls covering all rungs', () => {

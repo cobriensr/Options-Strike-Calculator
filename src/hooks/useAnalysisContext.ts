@@ -46,7 +46,6 @@ function nearestByAbsDelta(
  * to that strike's |delta|.
  */
 function buildDeltaRungs(strikes: readonly ChainStrike[]): DeltaRung[] {
-  if (strikes.length === 0) return [];
   // Map strike -> { match, targetRung } so dedupe can keep the best rung.
   const byStrike = new Map<
     number,
@@ -233,7 +232,6 @@ export function useAnalysisContext({
           };
         })(),
         targetDeltaStrikes: (() => {
-          if (!chain?.puts?.length && !chain?.calls?.length) return undefined;
           const puts = buildDeltaRungs(chain?.puts ?? []);
           const calls = buildDeltaRungs(chain?.calls ?? []);
           if (puts.length === 0 && calls.length === 0) return undefined;
