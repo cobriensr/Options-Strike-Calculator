@@ -201,6 +201,9 @@ function SilentBoomTickerGroupBase({
           // the burst-storm "intensity" arm for SilentBoom — a single
           // ×100+ outlier is the textbook "look at me" footprint.
           intensity: a.spikeRatio,
+          // Same shape the parent feeds the conviction badges, so this
+          // roll-up's print count matches theirs.
+          anchorLegKind: a.anchorLegKind,
         })),
       ),
     [alerts],

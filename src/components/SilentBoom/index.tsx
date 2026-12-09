@@ -1017,6 +1017,8 @@ export function SilentBoomSection({
         // Raw per-fire entry ($/contract) — drives the strong-conviction
         // tier (every fire ≤ $1). Distinct from aggregate `premium`.
         entryPrice: a.entryPrice,
+        // Legs of one multi-leg order are one fire for the conviction count.
+        anchorLegKind: a.anchorLegKind,
       };
       return {
         ticker: a.underlyingSymbol,

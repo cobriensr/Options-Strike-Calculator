@@ -11,11 +11,22 @@ import type {
   SilentBoomExitPolicy,
 } from '../components/SilentBoom/types';
 import { SilentBoomTickerGroup } from '../components/SilentBoom/SilentBoomTickerGroup';
+import { computeRollupAggregates } from '../utils/ticker-rollup-aggregates';
 import {
   genericElementsWithAriaLabel,
   srHintText,
   titledElementsNeedingHint,
 } from './helpers/aria';
+
+// The real roll-up, wrapped in a spy so a test can read the rows it was given.
+vi.mock('../utils/ticker-rollup-aggregates', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../utils/ticker-rollup-aggregates')>();
+  return {
+    ...actual,
+    computeRollupAggregates: vi.fn(actual.computeRollupAggregates),
+  };
+});
 
 vi.mock('../components/SilentBoom/SilentBoomRow', () => ({
   SilentBoomRow: ({ alert }: { alert: SilentBoomAlert }) => (
@@ -458,6 +469,35 @@ describe('SilentBoomTickerGroup', () => {
       expect(
         screen.getByTestId('silent-boom-ticker-density-NOW'),
       ).toHaveTextContent('Δ 8min');
+    });
+
+    // Owner decision 2026-12-09: alerts from one second read as a spread of 0,
+    // not as "no spread", so the chip shows `Δ 0min`.
+    it('renders the time-density chip as "Δ 0min" when the alerts share one second', () => {
+      const alerts = [
+        makeAlert({
+          optionChainId: 'NOW260515C00086000',
+          bucketCt: '2026-05-14T14:30:00Z',
+        }),
+        makeAlert({
+          optionChainId: 'NOW260515C00088000',
+          strike: 88,
+          bucketCt: '2026-05-14T14:30:00Z',
+        }),
+      ];
+      render(
+        <SilentBoomTickerGroup
+          ticker="NOW"
+          alerts={alerts}
+          expanded={false}
+          onToggle={() => undefined}
+          marketOpen={true}
+          exitPolicy={EXIT_POLICY}
+        />,
+      );
+      expect(
+        screen.getByTestId('silent-boom-ticker-density-NOW'),
+      ).toHaveTextContent('Δ 0min');
     });
 
     it('omits the time-density chip for a single-fire group', () => {
@@ -1214,5 +1254,35 @@ describe('SilentBoomTickerGroup', () => {
       />,
     );
     expect(screen.getByText('—')).toBeInTheDocument();
+  });
+});
+
+describe('SilentBoomTickerGroup roll-up input', () => {
+  // Owner decision 2026-12-09: the legs of one multi-leg order are one fire.
+  // The group's own roll-up never shows the count, so the only way to see its
+  // mapper is the rows it hands to computeRollupAggregates.
+  it('hands each alert its anchor-print leg kind', () => {
+    const alerts = [
+      makeAlert({ optionChainId: 'NOW-1', anchorLegKind: 'multi_leg' }),
+      makeAlert({ optionChainId: 'NOW-2', anchorLegKind: 'single' }),
+      makeAlert({ optionChainId: 'NOW-3', anchorLegKind: null }),
+    ];
+    vi.mocked(computeRollupAggregates).mockClear();
+    render(
+      <SilentBoomTickerGroup
+        ticker="NOW"
+        alerts={alerts}
+        expanded={false}
+        onToggle={() => undefined}
+        marketOpen={true}
+        exitPolicy={EXIT_POLICY}
+      />,
+    );
+    const rows = vi.mocked(computeRollupAggregates).mock.calls.at(-1)?.[0];
+    expect(rows?.map((r) => r.anchorLegKind)).toEqual([
+      'multi_leg',
+      'single',
+      null,
+    ]);
   });
 });

@@ -183,7 +183,9 @@ export interface SilentBoomAlert {
    * Exchange leg kind of the trigger print: `single`, one leg of a
    * multi-leg order (`multi_leg`), or the option leg of a stock+option
    * order (`stock_tied`). Null when unlabelled and on alerts from before
-   * migration #197. Information only.
+   * migration #197. Shown as a badge, and the conviction count reads it:
+   * alerts whose kind is `multi_leg` in one `bucketCt` bucket are counted as
+   * one fire (owner decision 2026-12-09; see `RollupAggregates.printCount`).
    */
   anchorLegKind?: AnchorLegKind | null;
   /** Structure of the order; non-null only for `multi_leg`. */

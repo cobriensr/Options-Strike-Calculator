@@ -7,8 +7,9 @@
  * Both feed hooks are mocked, so `marketOpen={false}` is enough and nothing
  * fetches. The banners are stubbed to nothing, except that the day banner
  * prints the `total` it was handed. The ticker group is stubbed to expose what
- * the section hands it: whether it is expanded, its cluster-strike count, and
- * a button that calls `onToggle`. Events are `fireEvent` only.
+ * the section hands it: whether it is expanded, its cluster-strike count, its
+ * conviction flag, and a button that calls `onToggle`. Events are `fireEvent`
+ * only.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -47,6 +48,7 @@ interface StubGroupProps {
   alerts: SilentBoomAlert[];
   expanded: boolean;
   clusterStrikes: number;
+  conviction: boolean;
   onToggle: (ticker: string) => void;
 }
 
@@ -56,12 +58,14 @@ vi.mock('../components/SilentBoom/SilentBoomTickerGroup', () => ({
     alerts,
     expanded,
     clusterStrikes,
+    conviction,
     onToggle,
   }: StubGroupProps) => (
     <div
       data-testid={`silent-boom-group-${ticker}`}
       data-expanded={String(expanded)}
       data-cluster-strikes={String(clusterStrikes)}
+      data-conviction={String(conviction)}
     >
       <button
         type="button"
@@ -912,5 +916,56 @@ describe('SilentBoomSection controls: export links', () => {
     pickDate(PAST);
     fireEvent.click(screen.getByRole('button', { name: 'calls' }));
     expect(paramsOf(/⤓ all/)).toEqual({ date: PAST });
+  });
+});
+
+// ============================================================
+// Conviction: multi-leg legs count as one fire
+// ============================================================
+
+// Owner decision 2026-12-09 ("exclude multi-leg"). The section's row mapper
+// hands each alert's `anchorLegKind` to the grouping hook, which counts the legs
+// of one multi-leg order (the same bucket) as one fire. These render the real
+// hook and mapper; the stubbed group shows the `conviction` flag it gets.
+describe('SilentBoomSection controls: multi-leg legs count as one fire for conviction', () => {
+  const alertAt = (
+    id: number,
+    strike: number,
+    anchorLegKind: 'single' | 'multi_leg',
+  ) =>
+    makeAlert({
+      id,
+      optionChainId: `AAPL-${id}`,
+      strike,
+      anchorLegKind,
+      bucketCt: '2026-05-08T14:30:00Z',
+    });
+
+  it('flags no conviction for the three legs of one multi-leg order', () => {
+    const alerts = [
+      alertAt(1, 200, 'multi_leg'),
+      alertAt(2, 205, 'multi_leg'),
+      alertAt(3, 210, 'multi_leg'),
+    ];
+    mockUseSilentBoomFeed.mockReturnValue(feedResult({ alerts, total: 3 }));
+    renderSection();
+    expect(screen.getByTestId('silent-boom-group-AAPL')).toHaveAttribute(
+      'data-conviction',
+      'false',
+    );
+  });
+
+  it('flags conviction for three separate single alerts in the same bucket', () => {
+    const alerts = [
+      alertAt(1, 200, 'single'),
+      alertAt(2, 205, 'single'),
+      alertAt(3, 210, 'single'),
+    ];
+    mockUseSilentBoomFeed.mockReturnValue(feedResult({ alerts, total: 3 }));
+    renderSection();
+    expect(screen.getByTestId('silent-boom-group-AAPL')).toHaveAttribute(
+      'data-conviction',
+      'true',
+    );
   });
 });
