@@ -1418,7 +1418,8 @@ describe('SilentBoomRow: round-tripped dim treatment', () => {
 });
 
 // Spec 2026-10-28-classifier-replacement-design.md ("Badge"): whether the
-// trigger print was one leg of a multi-leg order. Information only.
+// trigger print was one leg of a multi-leg order. Not part of the score; the
+// kind feeds the ✦ conviction count (one fire per multi-leg order).
 describe('SilentBoomRow: trigger-print leg badge', () => {
   const LEGS = [
     {
@@ -1457,6 +1458,28 @@ describe('SilentBoomRow: trigger-print leg badge', () => {
     expect(
       screen.getByText('trigger print: stock-tied leg'),
     ).toBeInTheDocument();
+  });
+
+  // The tooltip says how the kind feeds the ✦ conviction count: the legs of
+  // one multi-leg order are one fire, and a stock-tied print is a fire of its
+  // own. It must not claim the badge is information only.
+  it.each([
+    [
+      'a spread leg',
+      { anchorLegKind: 'multi_leg' as const },
+      'The exchange flagged the print that triggered this alert as one leg of a multi-leg order. Not part of the score. The ✦ conviction count treats the legs of one order as one fire.',
+    ],
+    [
+      'a stock-tied leg',
+      { anchorLegKind: 'stock_tied' as const },
+      'The exchange flagged the print that triggered this alert as the option leg of a stock-and-option order. Not part of the score. The ✦ conviction count counts it as a fire of its own.',
+    ],
+  ])('words the tooltip of %s', (_label, fields, tooltip) => {
+    renderRow(makeAlert(fields));
+    expect(screen.getByTestId('silent-boom-trigger-leg-badge')).toHaveAttribute(
+      'title',
+      tooltip,
+    );
   });
 
   it.each([

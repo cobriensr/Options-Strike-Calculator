@@ -190,14 +190,19 @@ const spreadConfirmedBadge = (
  * triggered the alert as one leg of a multi-leg order, or as the option leg
  * of a stock-and-option order. Distinct from Spread-Confirmed, which reads
  * the share of multi-leg volume in the spike bucket. Single, unlabelled and
- * pre-#197 alerts get no badge. Information only: nothing filters, dims or
- * sorts on it. Spec: docs/superpowers/specs/2026-10-28-classifier-
+ * pre-#197 alerts get no badge. Not part of the score, and nothing filters
+ * or dims on it. The leg kind does feed the ✦ conviction count (the legs of
+ * one multi-leg order count as one fire), which can order the ticker
+ * groups. Spec: docs/superpowers/specs/2026-10-28-classifier-
  * replacement-design.md ("Badge").
  */
 const triggerLegBadge = (
   alert: SilentBoomAlert,
 ): { label: string; tooltip: string } | null => {
-  const info = 'Information only: not part of the score.';
+  const legNote =
+    'Not part of the score. The ✦ conviction count treats the legs of one order as one fire.';
+  const stockTiedNote =
+    'Not part of the score. The ✦ conviction count counts it as a fire of its own.';
   if (alert.anchorLegKind === 'multi_leg') {
     // The exchange flag stands on its own; the shape and strikes are added
     // only when the feed sent both.
@@ -207,13 +212,13 @@ const triggerLegBadge = (
         : ` · ${describeSpread(alert.spreadShape, alert.spreadLegs)}`;
     return {
       label: `trigger print: spread leg${desc}`,
-      tooltip: `The exchange flagged the print that triggered this alert as one leg of a multi-leg order. ${info}`,
+      tooltip: `The exchange flagged the print that triggered this alert as one leg of a multi-leg order. ${legNote}`,
     };
   }
   if (alert.anchorLegKind === 'stock_tied') {
     return {
       label: 'trigger print: stock-tied leg',
-      tooltip: `The exchange flagged the print that triggered this alert as the option leg of a stock-and-option order. ${info}`,
+      tooltip: `The exchange flagged the print that triggered this alert as the option leg of a stock-and-option order. ${stockTiedNote}`,
     };
   }
   return null;
@@ -629,8 +634,10 @@ export const SilentBoomRow = memo(function SilentBoomRow({
           </span>
         )}
         {/* Trigger-print leg badge — was the print that fired the alert a
-            spread leg or a stock-tied leg? Neutral, information only; it
-            sits beside Spread-Confirmed and neither affects the other. */}
+            spread leg or a stock-tied leg? Neutral, and not part of the
+            score; the leg kind feeds the ✦ conviction count (one fire per
+            multi-leg order). It sits beside Spread-Confirmed and neither
+            affects the other. */}
         {triggerLeg && (
           <span
             data-testid="silent-boom-trigger-leg-badge"
