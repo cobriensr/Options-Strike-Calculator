@@ -1,6 +1,14 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { renderHook } from '@testing-library/react';
 import { useTimeInputs } from '../../hooks/useTimeInputs';
+import { getCTTime } from '../../utils/timezone';
+
+// The real clock reader, except in the one test that hands it an hour the
+// session never produces (`mockReturnValueOnce`).
+vi.mock('../../utils/timezone', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../utils/timezone')>();
+  return { ...actual, getCTTime: vi.fn(actual.getCTTime) };
+});
 
 // useTimeInputs seeds its 3 time fields from the current CT clock during
 // market hours (9:30 AM ET to the day's close: 4:00 PM ET, or 1:00 PM ET on an
@@ -160,5 +168,21 @@ describe('useTimeInputs', () => {
     ])('seeds the default all day on a weekend: %s', (_n, iso) => {
       expect(seedAt(iso)).toEqual(DEFAULT_SEED);
     });
+  });
+
+  // The seed reads the CT clock only inside the cash session, hours 8 to 14,
+  // so hour 0 never arrives from the real clock. The 12-hour mapping still has
+  // to read a 24-hour 0 as 12 AM, not as hour "0", should the seed ever come
+  // from a clock outside the session.
+  it('reads a CT hour of 0 as 12 AM', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-03-18T18:07:00Z')); // inside the session
+    vi.mocked(getCTTime).mockReturnValueOnce({ hour: 0, minute: 7 });
+
+    const { result } = renderHook(() => useTimeInputs());
+
+    expect(result.current.timeHour).toBe('12');
+    expect(result.current.timeMinute).toBe('05');
+    expect(result.current.timeAmPm).toBe('AM');
   });
 });
