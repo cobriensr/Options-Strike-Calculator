@@ -52,13 +52,32 @@ vi.mock('../_lib/logger.js', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+// The real parser and OCC builder run in every test. They are spies that
+// delegate, so a test can make one throw a value the real code never throws.
+vi.mock('../_lib/occ.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../_lib/occ.js')>();
+  return {
+    ...actual,
+    parseFreeText: vi.fn(actual.parseFreeText),
+    toOccSymbol: vi.fn(actual.toOccSymbol),
+  };
+});
+
 import listCreateHandler from '../tracker/contracts.js';
 import idHandler from '../tracker/contracts/[id].js';
 import {
   guardOwnerEndpoint,
   guardOwnerOrGuestEndpoint,
 } from '../_lib/api-helpers.js';
-import { Sentry } from '../_lib/sentry.js';
+import { parseFreeText, toOccSymbol } from '../_lib/occ.js';
+import { Sentry, metrics } from '../_lib/sentry.js';
+import {
+  contractCreateSchema,
+  contractUpdateSchema,
+  freeTextContractSchema,
+  trackerContractsListQuerySchema,
+  trackerIdParamSchema,
+} from '../_lib/validation.js';
 
 const SAMPLE_ROW = {
   id: 1,
@@ -942,5 +961,400 @@ describe('DELETE /api/tracker/contracts/[id]', () => {
     const res = mockResponse();
     await idHandler(mockRequest({ method: 'DELETE', query: { id: '1' } }), res);
     expect(res._status).toBe(500);
+  });
+});
+
+// ============================================================
+// Edge inputs: no method, no body, thrown values, failed parses
+// ============================================================
+
+describe('tracker contract routes: edge inputs and fallbacks', () => {
+  const FREE_TEXT = 'NVDA 225P 05/22/26 @ 4.30 x 5 long';
+  const STRUCTURED = {
+    ticker: 'NVDA',
+    expiry: '2026-05-22',
+    strike: 225,
+    side: 'P',
+    direction: 'long',
+    entry_price: 4.3,
+    quantity: 5,
+  };
+
+  /** Hands the handler a scope whose transaction name the test can read. */
+  function stubScope() {
+    const scope = { setTransactionName: vi.fn() };
+    vi.mocked(Sentry.withIsolationScope).mockImplementationOnce(((
+      cb: (s: typeof scope) => unknown,
+    ) => cb(scope)) as never);
+    return scope;
+  }
+
+  /** Makes `metrics.request` hand the handler a `done` the test can read. */
+  function stubDone() {
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    return done;
+  }
+
+  // zod always reports an issue for a failed parse, so only a stubbed parse
+  // reaches a handler's generic fallback message.
+  const NO_ISSUE_FAILURE = {
+    success: false,
+    error: { issues: [] },
+  } as never;
+
+  describe('a request with no method', () => {
+    it('is refused with 405 by the list and create route, under a placeholder transaction name', async () => {
+      const scope = stubScope();
+      const done = stubDone();
+      const res = mockResponse();
+
+      await listCreateHandler(mockRequest({}), res);
+
+      expect(res._status).toBe(405);
+      expect(res._json).toEqual({ error: 'GET or POST only' });
+      expect(scope.setTransactionName).toHaveBeenCalledWith(
+        '?? /api/tracker/contracts',
+      );
+      expect(done).toHaveBeenCalledWith({ status: 405 });
+      expect(mockSql).not.toHaveBeenCalled();
+    });
+
+    it('is refused with 405 by the single-contract route, under a placeholder transaction name', async () => {
+      const scope = stubScope();
+      const done = stubDone();
+      const res = mockResponse();
+
+      await idHandler(mockRequest({ query: { id: '1' } }), res);
+
+      expect(res._status).toBe(405);
+      expect(res._json).toEqual({ error: 'PATCH or DELETE only' });
+      expect(scope.setTransactionName).toHaveBeenCalledWith(
+        '?? /api/tracker/contracts/[id]',
+      );
+      expect(done).toHaveBeenCalledWith({ status: 405 });
+      expect(mockSql).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('GET list validation message', () => {
+    it('answers 400 with the first validation message and every issue', async () => {
+      const real = trackerContractsListQuerySchema.safeParse({
+        status: 'pending',
+      });
+      if (real.success) throw new Error('fixture must fail validation');
+      const res = mockResponse();
+
+      await listCreateHandler(
+        mockRequest({ method: 'GET', query: { status: 'pending' } }),
+        res,
+      );
+
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({
+        error: real.error.issues[0]!.message,
+        issues: real.error.issues,
+      });
+    });
+
+    it('answers 400 with the generic text when a failed parse carries no issue', async () => {
+      const done = stubDone();
+      const parse = vi
+        .spyOn(trackerContractsListQuerySchema, 'safeParse')
+        .mockReturnValueOnce(NO_ISSUE_FAILURE);
+      const res = mockResponse();
+      try {
+        await listCreateHandler(mockRequest({ method: 'GET', query: {} }), res);
+      } finally {
+        parse.mockRestore();
+      }
+
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({ error: 'Invalid query', issues: [] });
+      expect(done).toHaveBeenCalledWith({ status: 400 });
+      expect(mockSql).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST create: body and validation', () => {
+    it('answers 400 with the validation message when the request has no body at all', async () => {
+      const real = contractCreateSchema.safeParse(undefined);
+      if (real.success) throw new Error('fixture must fail validation');
+      const res = mockResponse();
+
+      await listCreateHandler(mockRequest({ method: 'POST' }), res);
+
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({
+        error: real.error.issues[0]!.message,
+        issues: real.error.issues,
+      });
+      expect(mockSql).not.toHaveBeenCalled();
+    });
+
+    it('answers 400 with the validation message when a free-text body fails its schema', async () => {
+      const body = { input: FREE_TEXT, uw_url: 'http://evil.example.com' };
+      const real = freeTextContractSchema.safeParse(body);
+      if (real.success) throw new Error('fixture must fail validation');
+      const res = mockResponse();
+
+      await listCreateHandler(mockRequest({ method: 'POST', body }), res);
+
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({
+        error: real.error.issues[0]!.message,
+        issues: real.error.issues,
+      });
+      expect(mockSql).not.toHaveBeenCalled();
+    });
+
+    it('answers a failed free-text parse with no issue by the generic text', async () => {
+      const done = stubDone();
+      const parse = vi
+        .spyOn(freeTextContractSchema, 'safeParse')
+        .mockReturnValueOnce(NO_ISSUE_FAILURE);
+      const res = mockResponse();
+      try {
+        await listCreateHandler(
+          mockRequest({ method: 'POST', body: { input: FREE_TEXT } }),
+          res,
+        );
+      } finally {
+        parse.mockRestore();
+      }
+
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({ error: 'Invalid request body', issues: [] });
+      expect(done).toHaveBeenCalledWith({ status: 400 });
+      expect(mockSql).not.toHaveBeenCalled();
+    });
+
+    it('answers a failed structured parse with no issue by the generic text', async () => {
+      const done = stubDone();
+      const parse = vi
+        .spyOn(contractCreateSchema, 'safeParse')
+        .mockReturnValueOnce(NO_ISSUE_FAILURE);
+      const res = mockResponse();
+      try {
+        await listCreateHandler(
+          mockRequest({ method: 'POST', body: STRUCTURED }),
+          res,
+        );
+      } finally {
+        parse.mockRestore();
+      }
+
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({ error: 'Invalid request body', issues: [] });
+      expect(done).toHaveBeenCalledWith({ status: 400 });
+      expect(mockSql).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST create: a strike outside the OCC range', () => {
+    it.each([
+      ['free-text', { input: 'NVDA 100000P 05/22/26 @ 4.30 x 5 long' }],
+      ['structured', { ...STRUCTURED, strike: 100_000 }],
+    ])(
+      'answers 400 with the OCC range error for a %s body',
+      async (_shape, body) => {
+        const res = mockResponse();
+
+        await listCreateHandler(mockRequest({ method: 'POST', body }), res);
+
+        expect(res._status).toBe(400);
+        expect(res._json).toEqual({
+          error: expect.stringMatching(/out of OCC range/),
+        });
+        expect(mockSql).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  describe('POST create: a value thrown that is not an Error', () => {
+    it.each([
+      [new Error('bad free text'), 'bad free text'],
+      ['a plain string', 'Could not parse input'],
+      [{ code: 7 }, 'Could not parse input'],
+    ])(
+      'answers 400 for a parseFreeText that throws %j',
+      async (thrown, expected) => {
+        vi.mocked(parseFreeText).mockImplementationOnce(() => {
+          throw thrown;
+        });
+        const res = mockResponse();
+
+        await listCreateHandler(
+          mockRequest({ method: 'POST', body: { input: FREE_TEXT } }),
+          res,
+        );
+
+        expect(res._status).toBe(400);
+        expect(res._json).toEqual({ error: expected });
+        expect(mockSql).not.toHaveBeenCalled();
+      },
+    );
+
+    const FREE_TEXT_BODY = { input: FREE_TEXT };
+    it.each([
+      ['free-text', FREE_TEXT_BODY, new Error('bad symbol'), 'bad symbol'],
+      [
+        'free-text',
+        FREE_TEXT_BODY,
+        'a plain string',
+        'Could not build OCC symbol',
+      ],
+      ['free-text', FREE_TEXT_BODY, { code: 7 }, 'Could not build OCC symbol'],
+      ['structured', STRUCTURED, new Error('bad symbol'), 'bad symbol'],
+      [
+        'structured',
+        STRUCTURED,
+        'a plain string',
+        'Could not build OCC symbol',
+      ],
+      ['structured', STRUCTURED, { code: 7 }, 'Could not build OCC symbol'],
+    ])(
+      'answers 400 for a toOccSymbol that throws, on a %s body, %j',
+      async (_shape, body, thrown, expected) => {
+        vi.mocked(toOccSymbol).mockImplementationOnce(() => {
+          throw thrown;
+        });
+        const res = mockResponse();
+
+        await listCreateHandler(mockRequest({ method: 'POST', body }), res);
+
+        expect(res._status).toBe(400);
+        expect(res._json).toEqual({ error: expected });
+        expect(mockSql).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  describe('PATCH / DELETE: id and body validation', () => {
+    it('answers 400 with the validation message for a non-numeric id', async () => {
+      const real = trackerIdParamSchema.safeParse({ id: 'abc' });
+      if (real.success) throw new Error('fixture must fail validation');
+      const res = mockResponse();
+
+      await idHandler(
+        mockRequest({
+          method: 'PATCH',
+          query: { id: 'abc' },
+          body: { notes: 'hi' },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({ error: real.error.issues[0]!.message });
+    });
+
+    it('answers 400 "Invalid id" when a failed id parse carries no issue', async () => {
+      const done = stubDone();
+      const parse = vi
+        .spyOn(trackerIdParamSchema, 'safeParse')
+        .mockReturnValueOnce(NO_ISSUE_FAILURE);
+      const res = mockResponse();
+      try {
+        await idHandler(
+          mockRequest({
+            method: 'PATCH',
+            query: { id: '1' },
+            body: { notes: 'hi' },
+          }),
+          res,
+        );
+      } finally {
+        parse.mockRestore();
+      }
+
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({ error: 'Invalid id' });
+      expect(done).toHaveBeenCalledWith({ status: 400 });
+      expect(mockSql).not.toHaveBeenCalled();
+    });
+
+    it('answers 400 with the validation message when a PATCH body fails its schema', async () => {
+      const body = { quantity: 1.5 };
+      const real = contractUpdateSchema.safeParse(body);
+      if (real.success) throw new Error('fixture must fail validation');
+      const res = mockResponse();
+
+      await idHandler(
+        mockRequest({ method: 'PATCH', query: { id: '1' }, body }),
+        res,
+      );
+
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({
+        error: real.error.issues[0]!.message,
+        issues: real.error.issues,
+      });
+      expect(mockSql).not.toHaveBeenCalled();
+    });
+
+    it('answers a failed PATCH body parse with no issue by the generic text', async () => {
+      const done = stubDone();
+      const parse = vi
+        .spyOn(contractUpdateSchema, 'safeParse')
+        .mockReturnValueOnce(NO_ISSUE_FAILURE);
+      const res = mockResponse();
+      try {
+        await idHandler(
+          mockRequest({
+            method: 'PATCH',
+            query: { id: '1' },
+            body: { notes: 'hi' },
+          }),
+          res,
+        );
+      } finally {
+        parse.mockRestore();
+      }
+
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({ error: 'Invalid request body', issues: [] });
+      expect(done).toHaveBeenCalledWith({ status: 400 });
+      expect(mockSql).not.toHaveBeenCalled();
+    });
+  });
+
+  // The PATCH UPDATE binds 14 values; call[0] is the strings array. The two
+  // that carry spot_alerts are the 7th (clear the column?) and the 8th (the
+  // JSON to write, or null to keep what is stored).
+  describe('PATCH spot_alerts bindings', () => {
+    async function patchSpotAlerts(body: Record<string, unknown>) {
+      mockSql.mockResolvedValueOnce([SAMPLE_ROW]);
+      const res = mockResponse();
+      await idHandler(
+        mockRequest({ method: 'PATCH', query: { id: '1' }, body }),
+        res,
+      );
+      expect(res._status).toBe(200);
+      return mockSql.mock.calls[0]!;
+    }
+
+    it('writes an array as its JSON text and does not clear the column', async () => {
+      const call = await patchSpotAlerts({
+        spot_alerts: [{ op: '>=', level: 600 }],
+      });
+
+      expect(call[7]).toBe(false);
+      expect(call[8]).toBe('[{"op":">=","level":600}]');
+    });
+
+    it('clears the column on an explicit null and writes no JSON', async () => {
+      const call = await patchSpotAlerts({ spot_alerts: null });
+
+      expect(call[7]).toBe(true);
+      expect(call[8]).toBeNull();
+    });
+
+    it('leaves the column alone when spot_alerts is absent', async () => {
+      const call = await patchSpotAlerts({ notes: 'only notes' });
+
+      expect(call[7]).toBe(false);
+      expect(call[8]).toBeNull();
+    });
   });
 });

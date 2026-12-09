@@ -64,7 +64,8 @@ vi.mock('../_lib/logger.js', () => ({
 
 import unreadHandler from '../tracker/alerts/unread.js';
 import ackHandler from '../tracker/alerts/[id]/ack.js';
-import { Sentry } from '../_lib/sentry.js';
+import { Sentry, metrics } from '../_lib/sentry.js';
+import { trackerIdParamSchema } from '../_lib/validation.js';
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -195,6 +196,44 @@ describe('POST /api/tracker/alerts/[id]/ack', () => {
     const res = mockResponse();
     await ackHandler(mockRequest({ method: 'POST', query: { id: '0' } }), res);
     expect(res._status).toBe(400);
+  });
+
+  it('answers 400 with the first validation message for a bad id', async () => {
+    const real = trackerIdParamSchema.safeParse({ id: 'xyz' });
+    if (real.success) throw new Error('fixture must fail validation');
+    const res = mockResponse();
+
+    await ackHandler(
+      mockRequest({ method: 'POST', query: { id: 'xyz' } }),
+      res,
+    );
+
+    expect(res._status).toBe(400);
+    expect(res._json).toEqual({ error: real.error.issues[0]!.message });
+  });
+
+  it('answers 400 "Invalid id" when a failed parse carries no issue', async () => {
+    // zod always reports an issue for a failed parse, so only a stubbed parse
+    // reaches the handler's generic fallback message.
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    const parse = vi
+      .spyOn(trackerIdParamSchema, 'safeParse')
+      .mockReturnValueOnce({ success: false, error: { issues: [] } } as never);
+    const res = mockResponse();
+    try {
+      await ackHandler(
+        mockRequest({ method: 'POST', query: { id: '1' } }),
+        res,
+      );
+    } finally {
+      parse.mockRestore();
+    }
+
+    expect(res._status).toBe(400);
+    expect(res._json).toEqual({ error: 'Invalid id' });
+    expect(done).toHaveBeenCalledWith({ status: 400 });
+    expect(mockSql).not.toHaveBeenCalled();
   });
 
   it('happy path: marks the alert acknowledged and returns 200', async () => {

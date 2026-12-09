@@ -44,6 +44,8 @@ import subscribeHandler from '../push/subscribe.js';
 import unsubscribeHandler from '../push/unsubscribe.js';
 import notifyHandler from '../push/notify.js';
 import { guardOwnerEndpoint } from '../_lib/api-helpers.js';
+import logger from '../_lib/logger.js';
+import { Sentry, metrics } from '../_lib/sentry.js';
 
 const VALID_SUBSCRIBE_BODY = {
   endpoint: 'https://fcm.googleapis.com/fcm/send/abc123',
@@ -63,6 +65,8 @@ describe('POST /api/push/subscribe', () => {
     vi.restoreAllMocks();
     vi.mocked(guardOwnerEndpoint).mockResolvedValue(false);
     mockSql.mockReset();
+    vi.mocked(Sentry.captureException).mockClear();
+    vi.mocked(logger.error).mockClear();
   });
 
   it('returns 405 for GET', async () => {
@@ -135,6 +139,29 @@ describe('POST /api/push/subscribe', () => {
     );
     expect(res._status).toBe(200);
   });
+
+  it('returns 500, reports the error and does not claim success when the UPSERT rejects', async () => {
+    const dbError = new Error('db down');
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    mockSql.mockRejectedValueOnce(dbError);
+    const res = mockResponse();
+    await subscribeHandler(
+      mockRequest({ method: 'POST', body: VALID_SUBSCRIBE_BODY }),
+      res,
+    );
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal error' });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+    expect(logger.error).toHaveBeenCalledWith(
+      { err: dbError },
+      'push subscribe error',
+    );
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(done).toHaveBeenCalledWith({ status: 500 });
+  });
 });
 
 describe('POST /api/push/unsubscribe', () => {
@@ -142,6 +169,8 @@ describe('POST /api/push/unsubscribe', () => {
     vi.restoreAllMocks();
     vi.mocked(guardOwnerEndpoint).mockResolvedValue(false);
     mockSql.mockReset();
+    vi.mocked(Sentry.captureException).mockClear();
+    vi.mocked(logger.error).mockClear();
   });
 
   it('returns 405 for GET', async () => {
@@ -184,6 +213,32 @@ describe('POST /api/push/unsubscribe', () => {
     );
     expect(res._status).toBe(200);
     expect(res._json).toEqual({ unsubscribed: true });
+  });
+
+  it('returns 500, reports the error and does not claim success when the DELETE rejects', async () => {
+    const dbError = new Error('db down');
+    const done = vi.fn();
+    vi.mocked(metrics.request).mockReturnValueOnce(done);
+    mockSql.mockRejectedValueOnce(dbError);
+    const res = mockResponse();
+    await unsubscribeHandler(
+      mockRequest({
+        method: 'POST',
+        body: { endpoint: 'https://example.com/x' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal error' });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+    expect(logger.error).toHaveBeenCalledWith(
+      { err: dbError },
+      'push unsubscribe error',
+    );
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(done).toHaveBeenCalledWith({ status: 500 });
   });
 });
 
