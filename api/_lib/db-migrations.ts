@@ -6403,4 +6403,38 @@ export const MIGRATIONS: Migration[] = [
       `,
     ],
   },
+  {
+    id: 218,
+    description:
+      "Add the SQL function index_price_at(p_symbol, p_day, p_t), the closed-bar price lookup, and the one definition of the closed-bar rule (spec docs/superpowers/specs/2026-12-05-index-candles-schwab-design.md, section 6 and decision 8). The price at time t is the close of the latest regular ('r') bar of the ET day p_day whose minute has ended (timestamp + 1 minute <= t), with price_at the end of that minute. Inside the session's first minute (09:30:00 to 09:30:59.999 ET) no bar has closed, so the price is the 09:30 bar's open, with price_at 09:30:00 ET. A bar tagged r before the 09:30 ET open is never a price, and neither is a pre-market or post-market bar, so a lookup after the close or on a half day takes the last regular bar. At most one row: no row means no price. It is for the SQL price-at-time lookups (the Periscope lottery finder, the lottery-spot repair, fetchSpxSpot, Interval B/A) to call in place of their own timestamp <= t subqueries. The day's open is found in America/New_York, so the answer does not move with the session time zone, and the range predicate on timestamp lets the (symbol, date, timestamp) unique index serve it. Creates a function only: no table is touched and nothing calls it until the later code ships, so the apply order is free.",
+    statements: (sql) => [
+      // The branches are exclusive by construction: the first needs a regular
+      // bar that closed at or before t and not before the open, the second
+      // needs t inside the 09:30 bar's own minute, where no bar has closed.
+      // So the outer LIMIT 1 needs no ORDER BY.
+      sql`
+        CREATE OR REPLACE FUNCTION index_price_at(p_symbol TEXT, p_day DATE, p_t TIMESTAMPTZ)
+        RETURNS TABLE (price NUMERIC, price_at TIMESTAMPTZ)
+        LANGUAGE sql STABLE
+        AS $$
+          SELECT b.px, b.px_at FROM (
+            (SELECT c.close::numeric AS px, c.timestamp + interval '1 minute' AS px_at
+               FROM index_candles_1m c
+              WHERE c.symbol = p_symbol AND c.date = p_day AND c.market_time = 'r'
+                AND c.timestamp >= (p_day + time '09:30') AT TIME ZONE 'America/New_York'
+                AND c.timestamp <= p_t - interval '1 minute'
+              ORDER BY c.timestamp DESC
+              LIMIT 1)
+            UNION ALL
+            (SELECT c.open::numeric, c.timestamp
+               FROM index_candles_1m c
+              WHERE c.symbol = p_symbol AND c.date = p_day AND c.market_time = 'r'
+                AND c.timestamp = (p_day + time '09:30') AT TIME ZONE 'America/New_York'
+                AND p_t >= c.timestamp AND p_t < c.timestamp + interval '1 minute')
+          ) b
+          LIMIT 1
+        $$
+      `,
+    ],
+  },
 ];
