@@ -81,7 +81,7 @@ function extractJson(text: string): string {
  * e.g. "ml-plots/latest/correlations.png" → "correlations"
  */
 function plotNameFromPath(pathname: string): string {
-  const filename = pathname.split('/').at(-1) ?? pathname;
+  const filename = pathname.slice(pathname.lastIndexOf('/') + 1);
   return filename.replace(/\.png$/i, '');
 }
 

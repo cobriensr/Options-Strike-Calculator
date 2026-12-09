@@ -881,4 +881,345 @@ describe('POST /api/ml/analyze-plots', () => {
       expect(sent['not_a_plot']).toEqual({ dataset: { section: 'dataset' } });
     });
   });
+
+  // ── One plot, one reply: what is stored, logged and reported ─
+  describe('one plot, one Claude reply', () => {
+    interface FinalChunk {
+      analyzed: number;
+      failed: string[];
+      duration_ms: number;
+    }
+
+    /**
+     * Runs the handler over a single plot whose Claude reply is `reply`, with
+     * the findings query answering `findingsRows` and the upsert answering [].
+     */
+    async function runOnePlot(
+      reply: unknown,
+      opts: { pathname?: string; findingsRows?: unknown[] } = {},
+    ) {
+      const {
+        pathname = 'ml-plots/latest/correlations.png',
+        findingsRows = [],
+      } = opts;
+      mockList.mockResolvedValueOnce({ blobs: [makeBlobEntry(pathname)] });
+      mockDbFn.mockResolvedValueOnce(findingsRows);
+      mockBlobGet.mockResolvedValueOnce(makeBlobGetResult());
+      mockStream.mockReturnValueOnce({
+        finalMessage: vi.fn().mockResolvedValue(reply),
+      });
+      mockDbFn.mockResolvedValueOnce([]); // the upsert
+
+      const res = mockResponse();
+      await handler(makeAuthRequest(), res);
+      const chunks = res._chunks
+        .filter((c) => !c.includes('"ping"'))
+        .map((c) => JSON.parse(c) as Record<string, unknown>);
+      return { res, chunks, final: chunks.at(-1) as unknown as FinalChunk };
+    }
+
+    /** The JSON text bound as `analysis` in the upsert, the handler's 2nd query. */
+    function storedAnalysis(): unknown {
+      return mockDbFn.mock.calls[1]?.[3];
+    }
+
+    function textSentToClaude(): string {
+      const request = mockStream.mock.calls[0]![0] as {
+        messages: { content: { text: string }[] }[];
+      };
+      return request.messages[0]!.content[0]!.text;
+    }
+
+    beforeEach(() => {
+      // These mocks are not reset by restoreAllMocks; clear them so a count
+      // below is this test's own.
+      vi.mocked(Sentry.captureException).mockClear();
+      vi.mocked(logger.info).mockClear();
+      vi.mocked(logger.error).mockClear();
+    });
+
+    it.each([
+      [
+        // Braces after the closing fence tell the two readings apart: the
+        // fence body is {"a":"b"}, while first-{-to-last-} would not parse.
+        'a fence with no newline after its opener',
+        'pre ```{"a":"b"}``` and a {note}',
+        '{"a":"b"}',
+      ],
+      [
+        'an unterminated fence, read from its braces',
+        'pre ```json\n{"a":1}',
+        '{"a":1}',
+      ],
+    ])('stores the object from %s', async (_label, text, stored) => {
+      const { final } = await runOnePlot(makeFinalMessage(text));
+
+      expect(final).toMatchObject({ analyzed: 1, failed: [] });
+      expect(storedAnalysis()).toBe(stored);
+    });
+
+    it.each([
+      ['no braces at all', 'no json here'],
+      ['a closing brace before its opening one', '} then {'],
+    ])(
+      'records a failed plot, writes nothing and reports it when the reply has %s',
+      async (_label, text) => {
+        const { final } = await runOnePlot(makeFinalMessage(text));
+
+        expect(final.analyzed).toBe(0);
+        expect(final.failed).toHaveLength(1);
+        // The reply itself is what failed to parse, not an empty cut of it.
+        expect(final.failed[0]).toContain(`"${text}" is not valid JSON`);
+        // Only the findings read ran: no upsert for a plot that did not parse.
+        expect(mockDbFn).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureException).toHaveBeenCalledWith(
+          expect.any(SyntaxError),
+        );
+      },
+    );
+
+    it.each([
+      ['no content', { usage: {} }],
+      ['a text block with no text', { content: [{ type: 'text' }], usage: {} }],
+      [
+        'a thinking block and no text',
+        { content: [{ type: 'thinking', thinking: 'hmm' }], usage: {} },
+      ],
+    ])('records a failed plot when the reply has %s', async (_label, reply) => {
+      const { final } = await runOnePlot(reply);
+
+      expect(final.analyzed).toBe(0);
+      expect(final.failed).toHaveLength(1);
+      expect(final.failed[0]).toMatch(/JSON/);
+      expect(mockDbFn).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    });
+
+    it('joins the text blocks and skips a thinking block', async () => {
+      const { final } = await runOnePlot({
+        content: [
+          { type: 'thinking', thinking: 'weighing the plot' },
+          { type: 'text', text: '{"k":"ab' },
+          { type: 'text', text: 'cd"}' },
+        ],
+        usage: {},
+      });
+
+      expect(final).toMatchObject({ analyzed: 1, failed: [] });
+      expect(storedAnalysis()).toBe('{"k":"abcd"}');
+    });
+
+    it.each([
+      [
+        'all four counters present',
+        {
+          input_tokens: 100,
+          output_tokens: 50,
+          cache_creation_input_tokens: 10,
+          cache_read_input_tokens: 5,
+        },
+        { input: 100, output: 50, cacheWrite: 10, cacheRead: 5 },
+      ],
+      [
+        'null cache counters, as the API reports them with caching unused',
+        {
+          input_tokens: 100,
+          output_tokens: 50,
+          cache_creation_input_tokens: null,
+          cache_read_input_tokens: null,
+        },
+        { input: 100, output: 50, cacheWrite: 0, cacheRead: 0 },
+      ],
+      [
+        'no counters at all',
+        {},
+        { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 },
+      ],
+    ])('logs the usage with %s', async (_label, usage, expected) => {
+      await runOnePlot({
+        content: [{ type: 'text', text: '{"a":1}' }],
+        usage,
+      });
+
+      expect(logger.info).toHaveBeenCalledWith(
+        { plot: 'correlations', model: expect.any(String), ...expected },
+        'plot analysis usage',
+      );
+    });
+
+    it.each([
+      ['no findings row', [], 'No findings data available.'],
+      [
+        'a findings row with none of the plot sections',
+        [{ findings: { other: 1 } }],
+        'No relevant findings section for this plot.',
+      ],
+    ])(
+      'tells Claude the data is missing when there is %s',
+      async (_label, findingsRows, expected) => {
+        await runOnePlot(makeFinalMessage('{"a":1}'), { findingsRows });
+
+        expect(textSentToClaude()).toBe(
+          `Analyze the plot: correlations\n\n<underlying_data>\n${expected}\n</underlying_data>`,
+        );
+      },
+    );
+
+    it.each([
+      ['ml-plots/latest/correlations.png', 'correlations'],
+      ['nested/ml-plots/latest/timeline.png', 'timeline'],
+      ['lonely.png', 'lonely'],
+    ])(
+      'names the plot from the last path segment of %s',
+      async (pathname, plot) => {
+        const { chunks } = await runOnePlot(makeFinalMessage('{"a":1}'), {
+          pathname,
+        });
+
+        expect(mockBlobGet).toHaveBeenCalledWith(
+          `ml-plots/latest/${plot}.png`,
+          {
+            access: 'private',
+          },
+        );
+        expect(chunks[0]).toEqual({ plot, status: 'done', progress: '1/1' });
+      },
+    );
+
+    it('records a non-Error failure of the first plot by its text, and reports it', async () => {
+      mockList.mockResolvedValueOnce({
+        blobs: [makeBlobEntry('ml-plots/latest/correlations.png')],
+      });
+      mockDbFn.mockResolvedValueOnce([]); // no findings
+      mockBlobGet.mockRejectedValueOnce('blob exploded');
+
+      const res = mockResponse();
+      await handler(makeAuthRequest(), res);
+
+      const final = JSON.parse(res._chunks.at(-1)!) as FinalChunk;
+      expect(final.analyzed).toBe(0);
+      expect(final.failed).toEqual(['blob exploded']);
+      expect(logger.error).toHaveBeenCalledWith(
+        { err: 'blob exploded' },
+        'First plot analysis failed',
+      );
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith('blob exploded');
+    });
+  });
+
+  // ── Keepalive pings ───────────────────────────────────────
+  describe('keepalive pings', () => {
+    const PING = '{"ping":true}\n';
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** Starts a one-plot run whose Claude reply stays open until `release()`. */
+    async function startHeldRun(res: ReturnType<typeof mockResponse>) {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      let release = () => {};
+      const held = new Promise<unknown>((resolve) => {
+        release = () => resolve(makeFinalMessage('{"a":1}'));
+      });
+      mockList.mockResolvedValueOnce({
+        blobs: [makeBlobEntry('ml-plots/latest/correlations.png')],
+      });
+      mockDbFn.mockResolvedValueOnce([]).mockResolvedValue([]);
+      mockBlobGet.mockResolvedValueOnce(makeBlobGetResult());
+      mockStream.mockReturnValueOnce({
+        finalMessage: vi.fn().mockReturnValue(held),
+      });
+
+      const run = handler(makeAuthRequest(), res);
+      // Let the run reach Claude without moving the fake clock: waitFor would
+      // advance it, and a 0 ms tick only yields to the event loop.
+      for (let i = 0; i < 50 && mockStream.mock.calls.length === 0; i++) {
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(mockStream).toHaveBeenCalledTimes(1);
+      return { run, release };
+    }
+
+    it('writes a ping every 25 s while a plot is in flight, then stops when the run ends', async () => {
+      const res = mockResponse();
+      const { run, release } = await startHeldRun(res);
+
+      await vi.advanceTimersByTimeAsync(24_999);
+      expect(res._chunks).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(res._chunks).toEqual([PING]);
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(res._chunks).toEqual([PING, PING]);
+
+      release();
+      await run;
+      const written = res._chunks.length;
+      expect(JSON.parse(res._chunks.at(-1)!)).toMatchObject({
+        analyzed: 1,
+        failed: [],
+      });
+
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(res._chunks).toHaveLength(written);
+    });
+
+    it('swallows a ping written to a response that has closed, and the run still finishes', async () => {
+      const res = mockResponse();
+      const write = vi.fn((chunk: string) => {
+        if (chunk.includes('"ping"')) throw new Error('socket closed');
+        res._chunks.push(chunk);
+        return true;
+      });
+      res.write = write as unknown as typeof res.write;
+      const { run, release } = await startHeldRun(res);
+
+      // A throw that escaped the interval callback would reject this.
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(write).toHaveBeenCalledWith(PING);
+
+      release();
+      await run;
+      expect(JSON.parse(res._chunks.at(-1)!)).toMatchObject({
+        analyzed: 1,
+        failed: [],
+      });
+    });
+
+    // A timer left running keeps writing to a finished response for as long as
+    // the instance lives, so every way out of the handler must clear it.
+    it.each([
+      [
+        'no plots are found',
+        () => mockList.mockResolvedValueOnce({ blobs: [] }),
+      ],
+      [
+        'listing the blobs throws',
+        () => mockList.mockRejectedValueOnce(new Error('Blob store offline')),
+      ],
+      [
+        'the run completes',
+        () => {
+          mockList.mockResolvedValueOnce({
+            blobs: [makeBlobEntry('ml-plots/latest/correlations.png')],
+          });
+          mockDbFn.mockResolvedValue([]);
+          mockBlobGet.mockResolvedValueOnce(makeBlobGetResult());
+          mockStream.mockReturnValueOnce(
+            mockStreamReturn(makeFinalMessage('{"a":1}')),
+          );
+        },
+      ],
+    ])('clears the keepalive timer when %s', async (_label, arrange) => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      arrange();
+
+      await handler(makeAuthRequest(), mockResponse());
+
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
 });
