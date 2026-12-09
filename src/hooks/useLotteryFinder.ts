@@ -47,9 +47,10 @@ import {
 // ── Response schema ──────────────────────────────────────────────────────
 // Guards the spread-leg fields (spec 2026-10-28-classifier-replacement-
 // design.md, "Badge"): the row badge feeds `spreadLeg` to describeSpread,
-// and the reignites list reads each fire's `anchorLegKind`. All three are
-// optional and nullable, because fires from before migration #197 have
-// none of them. Also guards `tierCutoffs`, the numbers a tier chip shows;
+// and the reignites list reads each fire's `anchorLegKind`. The ticker
+// conviction count (the `LotteryFinder/index.tsx` mapper) reads the row's
+// `anchorLegKind` too. All three are optional and nullable, because fires
+// from before migration #197 have none of them. Also guards `tierCutoffs`, the numbers a tier chip shows;
 // it is optional only for server builds that predate the field, so a
 // present-but-malformed value is rejected. Every other field passes
 // through unchecked (looseObject), as it did before; checking the rest is

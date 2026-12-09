@@ -835,7 +835,9 @@ export const LotteryRow = memo(function LotteryRow({
         )}
         {/* Spread-leg badge — how many of the chain's fires today printed
             as one leg of a multi-leg order (exchange trade code on each
-            fire's anchor print), or "stock-tied leg". Information only. */}
+            fire's anchor print), or "stock-tied leg". Not part of the score;
+            the leg kind feeds the ✦ conviction count (one fire per
+            multi-leg order). */}
         <SpreadLegBadge
           spreadLeg={fire.spreadLeg ?? null}
           anchorLegKind={fire.anchorLegKind ?? null}

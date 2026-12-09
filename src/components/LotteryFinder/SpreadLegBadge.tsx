@@ -2,8 +2,10 @@
  * Spread-leg badge for a Lottery Finder row, and the per-fire marker for
  * its reignites list. Both read the exchange's trade code on each fire's
  * anchor print (spec docs/superpowers/specs/2026-10-28-classifier-
- * replacement-design.md, "Badge"). Information only: nothing filters,
- * dims or sorts on them.
+ * replacement-design.md, "Badge"). Not part of the score, and nothing
+ * filters or dims on them. The leg kind does feed the ✦ conviction count
+ * (the legs of one multi-leg order count as one fire), which can order the
+ * ticker groups.
  */
 
 import { memo } from 'react';
@@ -15,8 +17,10 @@ import type {
   SpreadLegSummary,
 } from '../../types/spread-legs.js';
 
-const INFO_ONLY =
-  'Information only: not part of the score, and nothing is filtered on it.';
+const LEG_NOTE =
+  'Not part of the score. The ✦ conviction count treats the legs of one order as one fire.';
+const STOCK_TIED_NOTE =
+  'Not part of the score. The ✦ conviction count counts it as a fire of its own.';
 
 /**
  * Badge text and tooltip, or null for no badge. A spread count (k ≥ 1)
@@ -32,7 +36,7 @@ function badgeContent(
     if (n === 1) {
       return {
         label: `spread leg · ${desc}`,
-        title: `The exchange flagged this fire's anchor print as one leg of a multi-leg order. ${INFO_ONLY}`,
+        title: `The exchange flagged this fire's anchor print as one leg of a multi-leg order. ${LEG_NOTE}`,
       };
     }
     return {
@@ -40,13 +44,13 @@ function badgeContent(
         k === n
           ? `spread leg on all ${n} fires · ${desc}`
           : `spread leg on ${k} of ${n} fires · ${desc}`,
-      title: `The exchange flagged the anchor print of ${k} of this chain's ${n} fires today as one leg of a multi-leg order. Shape and strikes are from the most recent one. ${INFO_ONLY}`,
+      title: `The exchange flagged the anchor print of ${k} of this chain's ${n} fires today as one leg of a multi-leg order. Shape and strikes are from the most recent one. ${LEG_NOTE}`,
     };
   }
   if (anchorLegKind === 'stock_tied') {
     return {
       label: 'stock-tied leg',
-      title: `The exchange flagged the latest fire's anchor print as the option leg of a stock-and-option order. ${INFO_ONLY}`,
+      title: `The exchange flagged the latest fire's anchor print as the option leg of a stock-and-option order. ${STOCK_TIED_NOTE}`,
     };
   }
   return null;

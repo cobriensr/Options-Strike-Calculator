@@ -2211,7 +2211,9 @@ describe('LotteryRow: spread-leg badge', () => {
       'spread leg on 2 of 5 fires · call vertical 726/727',
     );
     expect(badge).toBeInTheDocument();
-    expect(badge.getAttribute('title')).toMatch(/information only/i);
+    expect(badge.getAttribute('title')).toMatch(
+      /Not part of the score\. The ✦ conviction count treats the legs of one order as one fire\.$/,
+    );
   });
 
   it('k = n: "spread leg on all 3 fires · …"', () => {
@@ -2244,14 +2246,18 @@ describe('LotteryRow: spread-leg badge', () => {
     const badge = screen.getByText('spread leg · call vertical 726/727');
     // One fire: the tooltip names it, not "1 of this chain's 1 fires".
     expect(badge.getAttribute('title')).toBe(
-      "The exchange flagged this fire's anchor print as one leg of a multi-leg order. Information only: not part of the score, and nothing is filtered on it.",
+      "The exchange flagged this fire's anchor print as one leg of a multi-leg order. Not part of the score. The ✦ conviction count treats the legs of one order as one fire.",
     );
   });
 
   it('k = 0 with a stock-tied latest fire: "stock-tied leg"', () => {
     renderRow({ fireCount: 3, anchorLegKind: 'stock_tied', spreadLeg: null });
     const badge = screen.getByText('stock-tied leg');
-    expect(badge.getAttribute('title')).toMatch(/information only/i);
+    // A stock-tied fire is not a multi-leg leg, so the count keeps it as a
+    // fire of its own and the tooltip must not say it merges with others.
+    expect(badge.getAttribute('title')).toBe(
+      "The exchange flagged the latest fire's anchor print as the option leg of a stock-and-option order. Not part of the score. The ✦ conviction count counts it as a fire of its own.",
+    );
   });
 
   it('a spread count wins over a stock-tied latest fire', () => {
