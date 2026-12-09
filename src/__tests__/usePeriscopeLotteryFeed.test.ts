@@ -238,3 +238,113 @@ describe('usePeriscopeLotteryFeed pause flag', () => {
     expect(result.current.paused).toBe(false);
   });
 });
+
+describe('usePeriscopeLotteryFeed: aborted and superseded requests', () => {
+  /** Settle resolved promises, with no real or fake clock involved. */
+  const flush = () =>
+    act(async () => {
+      await Promise.resolve();
+    });
+
+  it('does not show an abort as an error', async () => {
+    fetchMock.mockRejectedValueOnce(new DOMException('Aborted', 'AbortError'));
+    const { result } = renderHook(() =>
+      usePeriscopeLotteryFeed({ date: '2026-05-18', marketOpen: false }),
+    );
+    await flush();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // The abort path returns before any state write: still the initial state.
+    expect(result.current.error).toBeNull();
+    expect(result.current.loading).toBe(true);
+  });
+
+  it('shows a DOMException that is not an abort as an error', async () => {
+    fetchMock.mockRejectedValueOnce(
+      new DOMException('The operation timed out.', 'TimeoutError'),
+    );
+    const { result } = renderHook(() =>
+      usePeriscopeLotteryFeed({ date: '2026-05-18', marketOpen: false }),
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    // jsdom's DOMException is not an Error, so `getErrorMessage` gives its
+    // generic text; the point is that the request is not treated as an abort.
+    expect(result.current.error).not.toBeNull();
+  });
+
+  it('ignores a body that arrives after a newer request replaced it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-05-18T14:00:00Z'));
+    let resolveStaleBody!: (body: PeriscopeLotteryFeedResponse) => void;
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          new Promise<PeriscopeLotteryFeedResponse>((resolve) => {
+            resolveStaleBody = resolve;
+          }),
+      } as unknown as Response)
+      .mockResolvedValueOnce(
+        jsonResponse(emptyFeed({ fires: [sampleFire({ id: 2 })], count: 1 })),
+      );
+    const { result, rerender } = renderHook(
+      ({ date }: { date: string }) =>
+        usePeriscopeLotteryFeed({ date, marketOpen: false }),
+      { initialProps: { date: '2026-05-18' } },
+    );
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // A new date supersedes the request whose body is still out.
+    rerender({ date: '2026-05-19' });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.fires.map((f) => f.id)).toEqual([2]);
+    const fetchedAt = result.current.fetchedAt;
+    expect(fetchedAt).toBe(new Date('2026-05-18T14:00:00Z').getTime());
+
+    vi.setSystemTime(new Date('2026-05-18T14:05:00Z'));
+    resolveStaleBody(emptyFeed({ fires: [sampleFire({ id: 1 })], count: 1 }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(result.current.fires.map((f) => f.id)).toEqual([2]);
+    expect(result.current.fetchedAt).toBe(fetchedAt);
+  });
+
+  it('does not show an error from a request a newer one replaced', async () => {
+    let rejectStale!: (err: Error) => void;
+    fetchMock
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((_resolve, reject) => {
+            rejectStale = reject;
+          }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(emptyFeed({ fires: [sampleFire({ id: 2 })], count: 1 })),
+      );
+    const { result, rerender } = renderHook(
+      ({ date }: { date: string }) =>
+        usePeriscopeLotteryFeed({ date, marketOpen: false }),
+      { initialProps: { date: '2026-05-18' } },
+    );
+    await flush();
+
+    rerender({ date: '2026-05-19' });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.fires.map((f) => f.id)).toEqual([2]);
+
+    await act(async () => {
+      rejectStale(new Error('late'));
+      await Promise.resolve();
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.fires.map((f) => f.id)).toEqual([2]);
+  });
+});

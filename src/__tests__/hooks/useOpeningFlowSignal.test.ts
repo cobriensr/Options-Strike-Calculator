@@ -12,6 +12,7 @@ import {
 } from '../../hooks/useOpeningFlowSignal';
 import { captureUnlessAuth } from '../../lib/sentry-helpers';
 import { getAccessMode, type AccessMode } from '../../utils/auth';
+import { POLL_INTERVALS } from '../../constants';
 
 vi.mock('../../lib/sentry-helpers', () => ({
   captureUnlessAuth: vi.fn(),
@@ -720,3 +721,190 @@ describe.each(['owner', 'guest'] as const satisfies readonly AccessMode[])(
     });
   },
 );
+
+describe('useOpeningFlowSignal: cache storage that is missing or damaged', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('reads no cache and still surfaces the fetch failure when localStorage is missing', async () => {
+    vi.stubGlobal('localStorage', undefined);
+    fetchMock.mockRejectedValue(new Error('network down'));
+
+    const { result } = renderHook(() => useOpeningFlowSignal());
+
+    await waitFor(() => {
+      expect(result.current.error).toBe('network down');
+    });
+    expect(result.current.displayData).toBeNull();
+  });
+
+  it('shows the fetched payload, and writes no cache, when localStorage is missing', async () => {
+    vi.stubGlobal('localStorage', undefined);
+    const body = makeResponse();
+    fetchMock.mockResolvedValue(okResponse(body));
+
+    const { result } = renderHook(() => useOpeningFlowSignal());
+
+    await waitFor(() => {
+      expect(result.current.data).toEqual(body);
+    });
+    expect(result.current.displayData).toEqual(body);
+    expect(result.current.error).toBeNull();
+    vi.unstubAllGlobals();
+    expect(localStorage.getItem(LIVE_KEY)).toBeNull();
+  });
+
+  it.each([
+    ['a stored null', 'null'],
+    [
+      'an entry with no savedAt',
+      JSON.stringify({ data: makeResponse(), date: '2026-05-13' }),
+    ],
+    [
+      'an entry with no date',
+      JSON.stringify({ data: makeResponse(), savedAt: '2026-05-13T14:00:00Z' }),
+    ],
+    [
+      'an entry whose savedAt is not text',
+      JSON.stringify({
+        data: makeResponse(),
+        savedAt: 5,
+        date: '2026-05-13',
+      }),
+    ],
+    ['text that is not JSON', '{not json'],
+  ])('treats %s in the cache slot as a miss', (_label, stored) => {
+    localStorage.setItem(LIVE_KEY, stored);
+    // The mount fetch never settles, so only the cache drives displayData.
+    fetchMock.mockReturnValue(new Promise(() => {}));
+
+    const { result } = renderHook(() => useOpeningFlowSignal());
+
+    expect(result.current.displayData).toBeNull();
+  });
+});
+
+describe('useOpeningFlowSignal: a superseded request that fails late', () => {
+  it('ignores a body that turns out not to be JSON after refresh() superseded the request', async () => {
+    let rejectBody: (err: Error) => void = () => {};
+    const stale = {
+      ok: true,
+      status: 200,
+      json: () =>
+        new Promise<unknown>((_resolve, reject) => {
+          rejectBody = reject;
+        }),
+    } as Response;
+    const fresh = makeResponse();
+    fetchMock
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce(okResponse(fresh));
+    const { result } = renderHook(() => useOpeningFlowSignal());
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.data).toEqual(fresh);
+
+    await act(async () => {
+      rejectBody(new SyntaxError('late'));
+      await Promise.resolve();
+    });
+
+    // The late failure is not reported and does not replace the good payload.
+    expect(mockCaptureUnlessAuth).not.toHaveBeenCalled();
+    expect(result.current.error).toBeNull();
+    expect(result.current.data).toEqual(fresh);
+  });
+
+  it('ignores a plain error that arrives after refresh() superseded the request', async () => {
+    let rejectFetch: (err: Error) => void = () => {};
+    const fresh = makeResponse();
+    fetchMock
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((_resolve, reject) => {
+            rejectFetch = reject;
+          }),
+      )
+      .mockResolvedValueOnce(okResponse(fresh));
+    const { result } = renderHook(() => useOpeningFlowSignal());
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.data).toEqual(fresh);
+
+    await act(async () => {
+      rejectFetch(new Error('late'));
+      await Promise.resolve();
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.loading).toBe(false);
+    expect(result.current.data).toEqual(fresh);
+  });
+});
+
+describe('useOpeningFlowSignal: a fetch that rejects with a DOMException', () => {
+  it('does not show an abort as an error', async () => {
+    fetchMock.mockRejectedValue(new DOMException('Aborted', 'AbortError'));
+
+    const { result } = renderHook(() => useOpeningFlowSignal());
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // The abort path returns before any state write.
+    expect(result.current.error).toBeNull();
+    expect(result.current.data).toBeNull();
+  });
+
+  it('shows a DOMException that is not an abort as an error', async () => {
+    fetchMock.mockRejectedValue(
+      new DOMException('The operation timed out.', 'TimeoutError'),
+    );
+
+    const { result } = renderHook(() => useOpeningFlowSignal());
+
+    await waitFor(() => {
+      expect(result.current.error).not.toBeNull();
+    });
+    expect(result.current.loading).toBe(false);
+  });
+});
+
+describe('useOpeningFlowSignal: the poll tick outside the window', () => {
+  it('re-checks the window but sends no request, and keeps it closed', async () => {
+    vi.useFakeTimers();
+    // 10:00 CT, after the 08:25-08:50 CT window.
+    vi.setSystemTime(new Date('2026-05-12T15:00:00Z'));
+    fetchMock.mockResolvedValue(okResponse(makeResponse()));
+
+    const { result } = renderHook(() => useOpeningFlowSignal());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    // The live mode's one eager fetch, outside the window.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.current.isWindowOpen).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVALS.OPENING_FLOW * 3);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.current.isWindowOpen).toBe(false);
+  });
+});
