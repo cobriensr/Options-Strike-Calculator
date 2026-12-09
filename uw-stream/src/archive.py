@@ -33,10 +33,11 @@ included, and that one stays at the head until it lands. After every put the wor
 heads the object and compares ``ContentLength`` and the ETag with the body's size and
 MD5. A failed attempt is one of two kinds:
 
-* transient (no response from R2, or an HTTP 5xx, 408 or 429, or one of a few S3
-  codes): retried with no count limit, waiting 1 s, 2 s, 4 s ... up to 60 s through
-  the stop event, until it lands, ``stop`` is called, or a full queue evicts it. An
-  outage fills the queue and loses nothing until the queue is full.
+* transient (no response from R2, a TLS handshake that fails included, or an HTTP 5xx,
+  408 or 429, or one of a few S3 codes): retried with no count limit, waiting 1 s, 2 s,
+  4 s ... up to 60 s through the stop event, until it lands, ``stop`` is called, or a
+  full queue evicts it. An outage fills the queue and loses nothing until the queue is
+  full.
 * anything else (another 4xx, a verify mismatch, an unexpected exception): retried
   ``ARCHIVE_RETRIES`` times, then dropped and counted in ``upload_drops``.
 
@@ -56,8 +57,11 @@ already reported itself, and a refusal after ``stop`` is a shutdown). A snapshot
 unusable, because its ``snapshot_ms`` is outside the range of dates or an entry of its
 ``lines`` has no length, is refused and counted in ``refused``, and goes through the
 same alert as a third kind, ``refused``, with its ``snapshot_ms``, the reason and the
-exception class (never the exception's text or the lines): a change in UW's timestamp
-unit would refuse every snapshot, and a log line alone would not tell anyone.
+exception class (never the exception's text or the lines). ``refused`` is a backstop:
+the Periscope handler cannot trigger it today, because its ``_transform`` runs
+``timestamps.parse_timestamp``, which rejects an implausible timestamp (a change in UW's
+timestamp unit included) before the archive sees the snapshot, and its lines are always
+bytes.
 
 The archive must never stop or slow the Neon capture: ``submit`` never blocks on R2
 and holds its lock only for list bookkeeping. Logs and Sentry events carry variable
@@ -91,6 +95,7 @@ from botocore.exceptions import (
     ConnectTimeoutError,
     EndpointConnectionError,
     ReadTimeoutError,
+    SSLError,
 )
 
 from logger_setup import log
@@ -122,12 +127,16 @@ R2_VARIABLES = (
 _ENDPOINT_VARIABLE = "R2_ENDPOINT_URL"
 
 # Failures that mean "try again, R2 is not answering properly": no response at all,
-# or one of these statuses and S3 codes.
+# or one of these statuses and S3 codes. ``SSLError`` is a peer that closed or alerted
+# during the TLS handshake: no response either. ``HTTPClientError`` itself stays out:
+# the InsecureRequestWarning guard that ``start`` installs surfaces wrapped in it, and
+# an unverified connection must not be retried for ever.
 _NO_RESPONSE_ERRORS = (
     EndpointConnectionError,
     ConnectTimeoutError,
     ReadTimeoutError,
     ConnectionClosedError,
+    SSLError,
 )
 _TRANSIENT_STATUSES = frozenset({408, 429})
 _TRANSIENT_CODES = frozenset({"SlowDown", "RequestTimeout", "InternalError", "ServiceUnavailable"})
@@ -135,9 +144,9 @@ _TRANSIENT_CODES = frozenset({"SlowDown", "RequestTimeout", "InternalError", "Se
 
 @dataclass(frozen=True, slots=True)
 class ArchiveConfig:
-    """The R2 connection values. The secret is kept out of ``repr``."""
+    """The R2 connection values. Both halves of the key pair are kept out of ``repr``."""
 
-    access_key_id: str
+    access_key_id: str = field(repr=False)
     secret_access_key: str = field(repr=False)
     endpoint_url: str
     bucket: str
@@ -275,11 +284,12 @@ class PeriscopeArchive:
         * the archive is stopped or dead. This is silent: a shutdown is expected, and a
           dead archive has already sent its own error.
         * the snapshot is unusable: its ``snapshot_ms`` is outside the range of dates, or
-          an entry of its ``lines`` has no length. Both mean a bug upstream (UW changing
-          its timestamp unit, say), so each goes through the drop alert as kind
-          ``refused``: one log line, and one Sentry warning per ``DROP_ALERT_WINDOW_S``,
-          with ``snapshot_ms``, the reason and the exception class, never the exception's
-          text or the lines.
+          an entry of its ``lines`` has no length. Both mean a bug upstream, so each goes
+          through the drop alert as kind ``refused``: one log line, and one Sentry warning
+          per ``DROP_ALERT_WINDOW_S``, with ``snapshot_ms``, the reason and the exception
+          class, never the exception's text or the lines. A backstop: the Periscope
+          handler cannot trigger it today, since ``timestamps.parse_timestamp`` has
+          already rejected an implausible timestamp in its ``_transform``.
 
         Never blocks on R2 and never raises for any of these. A full queue evicts the
         oldest item first.

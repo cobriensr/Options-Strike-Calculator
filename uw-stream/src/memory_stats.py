@@ -57,8 +57,9 @@ STATM_PATH = Path("/proc/self/statm")
 CGROUP_V2_PATH = Path("/sys/fs/cgroup/memory.current")
 CGROUP_V1_PATH = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
 
-# Three gauges per Interval B/A handler (three of them) plus the option_trades
-# one come to ten today. A bound, not a knob: the registry is keyed by a closed
+# Thirteen gauges today: the shared option_trades handler's one, three per Interval
+# B/A handler (three of them), the Periscope handler's two and the Periscope archive's
+# one (only while it is on). A bound, not a knob: the registry is keyed by a closed
 # set of names, and this is what stops it being anything else.
 MAX_GAUGES = 32
 

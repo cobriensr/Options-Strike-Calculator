@@ -32,7 +32,9 @@ from botocore.exceptions import (
     ConnectionClosedError,
     ConnectTimeoutError,
     EndpointConnectionError,
+    HTTPClientError,
     ReadTimeoutError,
+    SSLError,
 )
 from botocore.stub import Stubber
 
@@ -343,9 +345,13 @@ def test_archive_config_states():
 def test_archive_config_never_shows_the_secret():
     config, _ = archive_config(_values())
     assert config is not None
-    assert SECRET not in repr(config)
-    assert SECRET not in str(config)
-    assert "fixture-access-id" in repr(config)
+    # Neither half of the key pair appears, so a logged config leaks neither.
+    for value in (SECRET, CONFIG.access_key_id):
+        assert value not in repr(config)
+        assert value not in str(config)
+    # The endpoint and bucket are not secrets and stay readable in the repr.
+    assert ENDPOINT in repr(config)
+    assert "fixture-bucket" in repr(config)
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +464,10 @@ def test_submit_after_stop_is_refused(make_archive, sentry, service_log_records)
         pytest.param(ConnectTimeoutError(endpoint_url=ENDPOINT), id="connect-timeout"),
         pytest.param(ReadTimeoutError(endpoint_url=ENDPOINT), id="read-timeout"),
         pytest.param(ConnectionClosedError(endpoint_url=ENDPOINT), id="connection-closed"),
+        # A peer that closes or alerts during the TLS handshake gives no response either.
+        pytest.param(
+            SSLError(endpoint_url=ENDPOINT, error="peer closed the handshake"), id="ssl-handshake"
+        ),
         pytest.param(_client_error(500, "InternalError"), id="500"),
         pytest.param(_client_error(503, "Whatever"), id="503"),
         pytest.param(_client_error(502, "BadGateway"), id="502"),
@@ -483,6 +493,13 @@ def test_transient_classification_true(exc):
         pytest.param(_client_error(301, "PermanentRedirect"), id="301"),
         # A permanent 5xx: retried as "any other" failure, not forever.
         pytest.param(_client_error(501, "NotImplemented"), id="501-NotImplemented"),
+        # The TLS guard (start() turns InsecureRequestWarning into an error): botocore
+        # wraps it in HTTPClientError, which stays out of the transient list so that an
+        # unverified connection is dropped after its retries, never retried for ever.
+        pytest.param(
+            HTTPClientError(error=urllib3.exceptions.InsecureRequestWarning("unverified HTTPS")),
+            id="tls-guard-HTTPClientError",
+        ),
         pytest.param(TypeError("not an S3 error"), id="TypeError"),
         pytest.param(ValueError("nor this"), id="ValueError"),
     ],

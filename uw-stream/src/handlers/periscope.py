@@ -10,8 +10,10 @@ When main binds an R2 archive (``self.archive``, phase 2), each accepted frame i
 also kept as its orjson line, and every finalize hands the snapshot to the archive,
 whatever the reason, the hour or the Neon window: the lossless copy of the whole board
 (``archive.py``). The lines are copied into a tuple at the finalize, so a snapshot
-re-opened by rule 3 below never changes what is already queued. With no archive bound,
-no line is kept.
+re-opened by rule 3 below never changes what is already queued. A snapshot keeps at
+most its newest ``MAX_ARCHIVE_LINES`` lines: a board that never completes is re-opened
+by every replay, which appends a whole delivery each time. With no archive bound, no
+line is kept.
 
 Frame shape (UW docs; UW's example repo ``ws-stream-periscope-greek-exposure``):
 
@@ -57,6 +59,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -91,6 +94,14 @@ INFLIGHT_STALE_S = 180
 
 # Finalized keys remembered per ticker, for rules 3 and 4.
 RECENT_FINALIZED_PER_TICKER = 4
+
+# Frame lines one snapshot keeps for the archive: about 15 deliveries of 17 frames. A
+# line is one frame, ~86 KB at 1,024 rows, so the cap is ~22 MB per snapshot. A board
+# that never completes is re-opened by rule 3 on every replay and appends a whole
+# delivery each time, while its ``rows`` dict stays flat; this bounds the lines. The
+# newest are kept, not the oldest: a replay is a whole delivery, so a board that finally
+# completes still has its complete delivery.
+MAX_ARCHIVE_LINES = 256
 
 # No snapshot closed for this long: self-heal (always) and the stale alert (in its hours).
 STALE_ALERT_MIN = 5
@@ -194,9 +205,10 @@ class _Snapshot:
     inflight_since: datetime  # the reaper's clock: the first frame, or the re-open
     rows: dict[tuple[date, float], _Values] = field(default_factory=dict)
     # The orjson line of each frame folded in, in arrival order, for the archive; empty
-    # while none is bound. The finalize copies it into a tuple, and a re-open goes on
-    # appending to this list.
-    lines: list[bytes] = field(default_factory=list)
+    # while none is bound. At most the newest ``MAX_ARCHIVE_LINES``: an append to a full
+    # deque pushes the oldest out. The finalize copies it into a tuple, and a re-open goes
+    # on appending to this deque.
+    lines: deque[bytes] = field(default_factory=lambda: deque(maxlen=MAX_ARCHIVE_LINES))
     frames: int = 0
     invalid_rows: int = 0
     repeated_rows: int = 0
@@ -418,6 +430,8 @@ class PeriscopeHandler(Handler):
         snap.frames += 1
         snap.received_at = received_at
         if line is not None:  # a frame rule 4 dropped never gets here
+            if len(snap.lines) == MAX_ARCHIVE_LINES:
+                self._warn_lines_capped(snap)  # this append pushes the oldest line out
             snap.lines.append(line)
         if total_rows != snap.total_rows:
             snap.frame_problems += 1
@@ -427,6 +441,20 @@ class PeriscopeHandler(Handler):
             self._last_closed_at = received_at
             written += await self._finalize(tk, snap, "closed")
         return written
+
+    @staticmethod
+    def _warn_lines_capped(snap: _Snapshot) -> None:
+        """Say that a snapshot's oldest frame line was just dropped to keep it at the cap.
+
+        Called on every append that evicts one, so it relies on the rate limit: one line
+        per window. The ticker and the snapshot time only, never a line.
+        """
+        rate_limited_log.warning(
+            scope="periscope",
+            kind="archive_lines_capped",
+            message="periscope snapshot hit its frame-line cap: oldest lines dropped",
+            extra={"ticker": snap.ticker, "snapshot_ts": snap.snapshot_ts.isoformat()},
+        )
 
     @staticmethod
     def _reopen(tk: _TickerState, snapshot_ms: int, received_at: datetime) -> _Snapshot | None:
@@ -539,7 +567,7 @@ class PeriscopeHandler(Handler):
         None when no archive is bound, when the archive refuses the snapshot (it says so
         itself), or when ``submit`` raises: it is built never to, and a failure here is
         reported to Sentry and goes no further, because the archive must never stop or
-        slow the Neon write. ``tuple(snap.lines)`` copies the list, so a re-open of this
+        slow the Neon write. ``tuple(snap.lines)`` copies the deque, so a re-open of this
         snapshot (rule 3) cannot change what is already queued.
         """
         if self.archive is None:

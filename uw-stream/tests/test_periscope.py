@@ -1369,6 +1369,74 @@ async def test_snapshot_reopened_after_a_stale_finalize_keeps_the_queued_version
     assert (first.metadata["frames"], second.metadata["frames"]) == ("5", "22")
 
 
+async def test_a_board_that_never_completes_keeps_only_its_newest_lines(
+    handler, archive, monkeypatch
+):
+    # One row of every delivery is unusable, so the board never reaches its total_rows
+    # and closes incomplete each time: every replay of a rejoin re-opens it (rule 3) and
+    # appends a whole delivery to the same snapshot. ``rows`` is a dict and stays flat;
+    # the lines are what would grow until an out-of-memory kill.
+    limiter = MagicMock()
+    monkeypatch.setattr(periscope, "rate_limited_log", limiter)
+    cap = 256  # the ruling: about 15 deliveries of 17 frames
+    unusable = _row("2026-12-08", "not-a-strike")
+
+    def delivery(replay: int) -> list[dict]:
+        # The charm differs per replay, so every line is its own and their order shows.
+        rows = [{**row, "charm": row["charm"] + replay} for row in _TUESDAY_BOARD]
+        return _delivery(TS, [*rows, unusable], 17)
+
+    deliveries = [delivery(replay) for replay in range(20)]
+    every_line = [line for payloads in deliveries for line in _lines(payloads)]
+    assert len(every_line) == 20 * 17 > cap
+
+    for payloads in deliveries:
+        await _feed(handler, payloads)
+
+    assert len(archive.submitted) == 20  # one version per replay, each closed incomplete
+    for replay, submitted in enumerate(archive.submitted, start=1):
+        assert isinstance(submitted.lines, tuple)
+        assert len(submitted.lines) <= cap
+        assert submitted.metadata["complete"] == "false"
+        # The newest lines seen so far, in arrival order: what was queued at that finalize.
+        assert submitted.lines == tuple(every_line[: 17 * replay][-cap:])
+    last = archive.submitted[-1]
+    assert len(last.lines) == cap
+    assert last.lines[-17:] == _lines(deliveries[-1])  # the final replay, whole
+    # The frames counter still counts every frame: it is how a short object shows it lost some.
+    assert last.metadata["frames"] == str(20 * 17)
+
+    # One warning for each append that pushed a line out, none while the cap had room, and
+    # only ticker and snapshot time with it.
+    assert len(limiter.warning.call_args_list) == len(every_line) - cap
+    for call in limiter.warning.call_args_list:
+        assert call.kwargs["scope"] == "periscope"
+        assert call.kwargs["kind"] == "archive_lines_capped"
+        assert call.kwargs["extra"] == {
+            "ticker": "SPX",
+            "snapshot_ts": _SNAP.astimezone(UTC).isoformat(),
+        }
+
+    # The kept snapshot's lines are what the gauge counts, and they are bounded too.
+    kept = handler._tickers["SPX"].recent[TS].kept
+    assert kept is not None
+    assert len(kept.lines) == cap
+    expected_bytes = sum(len(line) for line in last.lines)
+    assert memory_stats.read_gauges()["periscope.inflight_frame_bytes"] == expected_bytes
+
+
+async def test_a_snapshot_under_the_line_cap_warns_of_nothing(handler, archive, monkeypatch):
+    limiter = MagicMock()
+    monkeypatch.setattr(periscope, "rate_limited_log", limiter)
+    payloads = _delivery(TS, _TUESDAY_BOARD, 17)
+
+    await _feed(handler, payloads)
+
+    (submitted,) = archive.submitted
+    assert submitted.lines == _lines(payloads)
+    limiter.warning.assert_not_called()
+
+
 async def test_dropped_frames_are_not_archived(handler, archive):
     t = _delivery(TS, _TUESDAY_BOARD, 17)
     t1 = _delivery(TS1, _TUESDAY_BOARD, 17)
@@ -1452,7 +1520,7 @@ async def test_no_archive_bound_holds_no_frame_bytes(handler, upsert, sentry, se
 
     t = _delivery(TS, _TUESDAY_BOARD, 17)
     await _feed(handler, t[:5])
-    assert handler._tickers["SPX"].inflight[TS].lines == []
+    assert len(handler._tickers["SPX"].inflight[TS].lines) == 0
     assert memory_stats.read_gauges()["periscope.inflight_frame_bytes"] == 0
 
     # Finalizing works as in phase 1: written to Neon, no key, nothing reported.
@@ -1594,6 +1662,7 @@ def test_constants_match_the_spec_table():
     assert periscope.FRONT_EXPIRY_RANKS == 2
     assert periscope.INFLIGHT_STALE_S == 180
     assert periscope.RECENT_FINALIZED_PER_TICKER == 4
+    assert periscope.MAX_ARCHIVE_LINES == 256
     assert periscope.STALE_ALERT_MIN == 5
     assert periscope.RECONNECT_COOLDOWN_S == 900
     assert periscope.STALE_ALERT_REPEAT_S == 1800

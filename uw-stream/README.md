@@ -592,6 +592,14 @@ ASCII strings: `ticker`, `snapshot-ms`, `total-rows`, `received-rows`,
 `invalid-rows`, `repeated-rows`, `frames`, `complete` (`true` or `false`),
 `finalize-reason`, `received-at` (ISO 8601, UTC) and `writer-id`.
 
+A snapshot keeps at most its newest 256 frame lines (`MAX_ARCHIVE_LINES`, about
+15 deliveries of 17 frames, about 22 MB). Only a board that is replayed again
+and again gets near it: a board that never completes is re-opened by every
+replay, and each replay appends a whole delivery. The oldest lines go first, so
+a delivery that finally completes keeps all its frames. `frames` still counts
+every frame folded in, so an object with fewer lines than its `frames` metadata
+lost its older duplicate deliveries. A line pushed out logs a warning (below).
+
 **Queue and uploads.** The handler never waits for R2. One daemon worker
 thread builds its own boto3 client and no other thread touches it: a client
 shared across threads once sent requests with no certificate check (r2-storage
@@ -607,10 +615,12 @@ numbers below are constants in `archive.py`, not environment variables.
   body's size and the ETag must equal its MD5. A mismatch is a failed attempt.
 - A transient failure retries with no count limit, waiting 1 s, then doubling
   to 60 s. Transient means: no response from R2 (connection error, connect or
-  read timeout, closed connection), an HTTP 5xx except 501, 408 or 429, or the
-  S3 codes `SlowDown`, `RequestTimeout`, `InternalError` and
-  `ServiceUnavailable`. An outage fills the queue and loses nothing until the
-  queue is full.
+  read timeout, closed connection, a failed TLS handshake), an HTTP 5xx except
+  501, 408 or 429, or the S3 codes `SlowDown`, `RequestTimeout`,
+  `InternalError` and `ServiceUnavailable`. An outage fills the queue and loses
+  nothing until the queue is full. The `InsecureRequestWarning` guard is not
+  transient: it surfaces as a plain `HTTPClientError`, which takes the other
+  path below.
 - Any other failure (another 4xx such as `AccessDenied` or `NoSuchBucket`, a
   verify mismatch, an unexpected exception) retries 3 times. Then the snapshot
   is dropped and counted in `upload_drops`.
@@ -618,8 +628,10 @@ numbers below are constants in `archive.py`, not environment variables.
   counts `overflow_drops`. A put that lands after its snapshot was evicted
   still counts as `uploaded`.
 - A snapshot the archive cannot use is refused and counted in `refused`: a
-  timestamp outside the range of dates, or lines with no length. Example: UW
-  changing its timestamp unit would refuse every snapshot.
+  timestamp outside the range of dates, or lines with no length. This is a
+  backstop. The Periscope handler cannot trigger it today: it rejects an
+  implausible timestamp (a change of UW's timestamp unit included) before the
+  archive sees the snapshot, and its lines are always bytes.
 - A stopped or dead archive refuses every snapshot, silently, also counted in
   `refused`.
 - The archive is dead when its client cannot be built or its worker loop
@@ -650,6 +662,10 @@ below.
 - `periscope archive could not build or upload a snapshot`, with `key`: an
   exception outside the retry loop, such as a line that is not bytes. That one
   snapshot is dropped and counted in `upload_drops`, and the worker goes on.
+- `periscope snapshot hit its frame-line cap: oldest lines dropped`, with
+  `ticker` and `snapshot_ts`: a warning, rate-limited to one a minute (the
+  next one after the window carries a suppressed count). A board that never
+  completes is being replayed. It sends nothing to Sentry.
 - `periscope snapshot finalized` now has an `archive_key` field: the key the
   snapshot was queued under, or `null` when it was not queued (no archive, the
   archive refused it, or `submit` raised).
@@ -1066,8 +1082,11 @@ What the Periscope R2 archive adds to the process (tracemalloc, 2026-12-09):
 - The queue's worst case is about 60 MB: 20 snapshots of about 3 MB of JSON
   each at in-session size. That assumes no replays. Each re-opened version
   re-queues every earlier line of its snapshot, so a reconnect storm during
-  an R2 outage can pass it. Read the real figure from
-  `periscope_archive.queued_bytes`.
+  an R2 outage can pass it. A snapshot keeps at most its newest 256 lines
+  (about 22 MB), so no version grows past that however often it is replayed.
+  The versions of one snapshot share their line objects, so the memory held is
+  less than the sum, but `periscope_archive.queued_bytes` adds each version in
+  full and reads high in a storm: treat it as an upper bound.
 - Both are on top of the Periscope handler's own in-flight snapshots.
 
 A gauge that raises is left out of that minute's `gauges` and logged as at
