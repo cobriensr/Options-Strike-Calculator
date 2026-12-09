@@ -238,8 +238,9 @@ export function getETDayOfWeekFromDateStr(dateStr: string): number | null {
   // Construct as UTC midnight so getUTCDay() reflects the calendar weekday
   // regardless of where the server is running.
   const d = new Date(Date.UTC(year, month - 1, day));
-  if (Number.isNaN(d.getTime())) return null;
-  // Reject roll-overs from invalid components (e.g. Feb 30 -> Mar 2).
+  // Reject roll-overs from invalid components (e.g. Feb 30 -> Mar 2, or a
+  // year under 100, which Date.UTC reads as 19xx). The regex only passes
+  // digits, so the Date is always finite.
   if (
     d.getUTCFullYear() !== year ||
     d.getUTCMonth() !== month - 1 ||
@@ -345,10 +346,10 @@ export function wallClockToUtcIso(
   // Probe the zone's UTC offset at noon on the given date. Noon is
   // safely inside the day even when DST transitions at 2 AM.
   const probe = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
-  if (Number.isNaN(probe.getTime())) return null;
   // Reject roll-overs from invalid components (e.g. '2026-13-01' →
-  // Date.UTC wraps it to Jan 2027). The probe Date would still be valid,
-  // so we validate each component against the reconstructed date.
+  // Date.UTC wraps it to Jan 2027, and a year under 100 reads as 19xx), so
+  // we validate each component against the reconstructed date. The regex
+  // only passes digits, so the probe is always a finite Date.
   if (
     probe.getUTCFullYear() !== year ||
     probe.getUTCMonth() !== month - 1 ||

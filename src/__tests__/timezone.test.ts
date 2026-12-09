@@ -476,12 +476,31 @@ describe('convertCTToET', () => {
     expect(convertCTToET(23, 30, d)).toEqual({ hour: 0, minute: 30 });
   });
 
-  it('handles negative wrap (CT very late before midnight crossing)', () => {
-    // 0:30 CT - if offset somehow negative would underflow; verify normal
-    // forward-wrap still produces valid [0,23].
+  it('converts just after midnight CT to 01:30 ET, inside the same day', () => {
     const d = new Date('2026-04-17T15:00:00.000Z');
-    const result = convertCTToET(0, 30, d);
-    expect(result.hour).toBeGreaterThanOrEqual(0);
-    expect(result.hour).toBeLessThanOrEqual(23);
+    expect(convertCTToET(0, 30, d)).toEqual({ hour: 1, minute: 30 });
+  });
+
+  it('wraps a negative offset below midnight back to the previous evening', () => {
+    // Real zones always give +60 or +120. A stubbed -60 (ET 23:30 against CT
+    // 00:30, so the CT clock is an hour ahead) puts 00:30 CT at -30 minutes,
+    // which the double modulo wraps to 23:30 rather than returning a
+    // negative hour.
+    const d = new Date('2026-04-17T15:00:00.000Z');
+    const spy = vi
+      .spyOn(Intl.DateTimeFormat.prototype, 'formatToParts')
+      .mockReturnValueOnce([
+        { type: 'hour', value: '23' },
+        { type: 'minute', value: '30' },
+      ])
+      .mockReturnValueOnce([
+        { type: 'hour', value: '0' },
+        { type: 'minute', value: '30' },
+      ]);
+    try {
+      expect(convertCTToET(0, 30, d)).toEqual({ hour: 23, minute: 30 });
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

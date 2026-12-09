@@ -110,27 +110,50 @@ describe('timezone utilities', () => {
       expect(getETDayOfWeek(ctSatEtSun)).toBe(0); // Sunday ET
     });
 
-    it('falls back to date.getDay() when formatToParts returns unrecognized weekday', () => {
-      const tuesday = new Date('2026-03-17T15:30:00Z');
-      const originalFormatToParts = Intl.DateTimeFormat.prototype.formatToParts;
+    it("reads the zone's weekday, never date.getDay() (host zone), when the weekday part is present", () => {
+      // The stubbed getDay returns 3 (Wednesday) for an instant that is
+      // Saturday in CT and Sunday in ET, so a read of the host's weekday
+      // fails on any host zone, CT included.
+      const instant = new Date('2026-05-10T04:30:00Z');
+      vi.spyOn(instant, 'getDay').mockReturnValue(3);
+      expect(getCTDayOfWeek(instant)).toBe(6);
+      expect(getETDayOfWeek(instant)).toBe(0);
+    });
 
-      vi.spyOn(
-        Intl.DateTimeFormat.prototype,
-        'formatToParts',
-      ).mockImplementation(function (
-        this: Intl.DateTimeFormat,
-        date?: Date | number,
-      ) {
-        const parts = originalFormatToParts.call(this, date);
-        return parts.map((part) =>
-          part.type === 'weekday' ? { ...part, value: 'Unk' } : part,
-        );
+    // The fallback reads date.getDay() (the host's zone). The stubbed getDay
+    // returns 5 (Friday) while the instant is a Tuesday in both zones, so the
+    // answer can't match by accident on any host zone. The spy is restored in
+    // `finally`: a failing assertion must not leak it into later tests.
+    describe.each([
+      ['getETDayOfWeek', getETDayOfWeek],
+      ['getCTDayOfWeek', getCTDayOfWeek],
+    ])('%s falls back to date.getDay()', (_name, dayOfWeek) => {
+      it.each([
+        ['an unrecognized weekday part', 'Unk'],
+        ['no weekday part', null],
+      ])('when formatToParts returns %s', (_label, weekday) => {
+        const tuesday = new Date('2026-03-17T15:30:00Z');
+        vi.spyOn(tuesday, 'getDay').mockReturnValue(5);
+        const real = Intl.DateTimeFormat.prototype.formatToParts;
+        const spy = vi
+          .spyOn(Intl.DateTimeFormat.prototype, 'formatToParts')
+          .mockImplementation(function (
+            this: Intl.DateTimeFormat,
+            date?: Date | number,
+          ) {
+            const parts = real.call(this, date);
+            return weekday === null
+              ? parts.filter((part) => part.type !== 'weekday')
+              : parts.map((part) =>
+                  part.type === 'weekday' ? { ...part, value: weekday } : part,
+                );
+          });
+        try {
+          expect(dayOfWeek(tuesday)).toBe(5);
+        } finally {
+          spy.mockRestore();
+        }
       });
-
-      // Should fall back to date.getDay() which returns the local day
-      expect(getETDayOfWeek(tuesday)).toBe(tuesday.getDay());
-
-      vi.restoreAllMocks();
     });
   });
 
@@ -160,6 +183,15 @@ describe('timezone utilities', () => {
     it('returns null for invalid calendar dates (no rollover)', () => {
       expect(getETDayOfWeekFromDateStr('2026-02-30')).toBeNull();
       expect(getETDayOfWeekFromDateStr('2026-13-01')).toBeNull();
+    });
+
+    it('returns null for the largest and the smallest digits the pattern passes', () => {
+      // Date.UTC accepts month 99 and day 99 (it rolls them over, so the
+      // components no longer match), and reads a year under 100 as 19xx.
+      expect(getETDayOfWeekFromDateStr('9999-99-99')).toBeNull();
+      expect(getETDayOfWeekFromDateStr('0026-04-17')).toBeNull();
+      expect(getETDayOfWeekFromDateStr('2026-00-10')).toBeNull();
+      expect(getETDayOfWeekFromDateStr('2026-04-00')).toBeNull();
     });
 
     it('covers all seven weekdays in a single week', () => {
@@ -217,6 +249,38 @@ describe('timezone utilities', () => {
       // mismatch window has closed.
       const afterDst = new Date('2026-03-08T09:00:00Z');
       expect(getCTToETOffsetMinutes(afterDst)).toBe(60);
+    });
+
+    it('wraps the day boundary: ET already on the next day reads +60, not -1380', () => {
+      // 2026-04-18 04:30 UTC: CT is 23:30 on Apr 17 and ET is 00:30 on
+      // Apr 18, so the raw difference is 30 - 1410 = -1380, wrapped to +60.
+      expect(getCTToETOffsetMinutes(new Date('2026-04-18T04:30:00Z'))).toBe(60);
+    });
+
+    it('wraps the other way when the ET clock reads far ahead of the CT clock', () => {
+      // Real zones never put ET more than 12 hours ahead of CT (CT is behind
+      // ET), so this takes a stub. The function says it stays correct if
+      // zone rules diverge: ET 23:30 against CT 00:30 is 1380 minutes ahead,
+      // which wraps to -60 (the CT clock is an hour ahead). Parts are read in
+      // the order ET, then CT.
+      const spy = vi
+        .spyOn(Intl.DateTimeFormat.prototype, 'formatToParts')
+        .mockReturnValueOnce([
+          { type: 'hour', value: '23' },
+          { type: 'minute', value: '30' },
+        ])
+        .mockReturnValueOnce([
+          { type: 'hour', value: '0' },
+          { type: 'minute', value: '30' },
+        ]);
+      try {
+        expect(getCTToETOffsetMinutes(new Date('2026-03-17T15:30:00Z'))).toBe(
+          -60,
+        );
+        expect(spy).toHaveBeenCalledTimes(2);
+      } finally {
+        spy.mockRestore();
+      }
     });
   });
 
@@ -419,6 +483,56 @@ describe('timezone utilities', () => {
       expect(wallClockToUtcIso('not-a-date', 0, ET)).toBeNull();
       expect(wallClockToUtcIso('2026-13-01', 0, CT)).toBeNull();
       expect(wallClockToUtcIso('', 0, ET)).toBeNull();
+    });
+
+    it('returns null for digits that pass the pattern but are not a date', () => {
+      // Date.UTC rolls month 99 over and reads a year under 100 as 19xx; the
+      // component check against the reconstructed date rejects both.
+      expect(wallClockToUtcIso('9999-99-99', 0, ET)).toBeNull();
+      expect(wallClockToUtcIso('0026-04-17', 0, ET)).toBeNull();
+      expect(wallClockToUtcIso('2026-04-00', 0, ET)).toBeNull();
+    });
+
+    // A valid date, so every null below comes from the offset parse and not
+    // from the date checks.
+    it.each([
+      [
+        'a formatter that emits no timeZoneName part',
+        new Intl.DateTimeFormat('en-US', {
+          timeZone: 'America/New_York',
+          year: 'numeric',
+        }),
+      ],
+      [
+        'a formatter whose timeZoneName is "EDT", not a GMT offset',
+        new Intl.DateTimeFormat('en-US', {
+          timeZone: 'America/New_York',
+          timeZoneName: 'short',
+          year: 'numeric',
+        }),
+      ],
+    ])('returns null for %s', (_label, formatter) => {
+      expect(
+        wallClockToUtcIso('2026-04-17', 9 * 60 + 30, formatter),
+      ).toBeNull();
+    });
+
+    // Half-hour zones: the ":mm" part of the offset ("GMT+5:30"), on both
+    // sides of UTC.
+    it.each([
+      // 09:30 at GMT+5:30 is 04:00 UTC (570 - 330 = 240 minutes).
+      ['Asia/Kolkata', '2026-04-17T04:00:00.000Z'],
+      // 09:30 at GMT-2:30 (NDT in April) is 12:00 UTC (570 + 150 = 720).
+      ['America/St_Johns', '2026-04-17T12:00:00.000Z'],
+    ])('reads the half-hour offset of %s', (timeZone, expected) => {
+      const formatter = new Intl.DateTimeFormat('en-US', {
+        timeZone,
+        timeZoneName: 'shortOffset',
+        year: 'numeric',
+      });
+      expect(wallClockToUtcIso('2026-04-17', 9 * 60 + 30, formatter)).toBe(
+        expected,
+      );
     });
   });
 
