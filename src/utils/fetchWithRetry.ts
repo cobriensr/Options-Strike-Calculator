@@ -42,7 +42,11 @@ export async function fetchWithRetry(
   url: string,
   options: FetchWithRetryOptions = {},
 ): Promise<Response> {
-  const { maxRetries = 2, ...fetchOptions } = options;
+  const { maxRetries: requestedRetries = 2, ...fetchOptions } = options;
+  // A fractional count is its whole part (1.5 is 1). Otherwise `attempt ===
+  // maxRetries` never holds for the last attempt, and the loop ends without
+  // returning its response.
+  const maxRetries = Math.floor(requestedRetries);
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -75,7 +79,9 @@ export async function fetchWithRetry(
     }
   }
 
-  // Unreachable, but TypeScript needs it
+  // Reached only for a negative or NaN `maxRetries`: `0 <= maxRetries` is
+  // false, so no attempt is made. Every other path returns or throws inside
+  // the loop.
   throw new Error('fetchWithRetry: exhausted retries');
 }
 

@@ -184,6 +184,104 @@ describe('fetchWithRetry', () => {
     expect(res.status).toBe(502);
     expect(mockFetch).toHaveBeenCalledTimes(3);
   });
+
+  it('returns a 502 straight away when maxRetries is 0', async () => {
+    mockFetch.mockResolvedValue(mockResponse(502));
+
+    const res = await fetchWithRetry('/api/test', { maxRetries: 0 });
+
+    expect(res.status).toBe(502);
+    expect(mockFetch).toHaveBeenCalledOnce();
+  });
+
+  // The waits double (1 s, 2 s, 4 s). A third wait is needed to tell doubling
+  // from a linear 1 s, 2 s, 3 s ramp.
+  async function expectDoublingWaits() {
+    await vi.advanceTimersByTimeAsync(999);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+  }
+
+  it('waits 1 s, 2 s, then 4 s between attempts after a 502', async () => {
+    mockFetch.mockResolvedValue(mockResponse(502));
+
+    const promise = fetchWithRetry('/api/test', { maxRetries: 3 });
+    await expectDoublingWaits();
+    await expect(promise).resolves.toMatchObject({ status: 502 });
+  });
+
+  it('waits the same 1 s, 2 s, 4 s after a network error, then rethrows', async () => {
+    mockFetch.mockRejectedValue(new TypeError('Failed to fetch'));
+
+    const promise = fetchWithRetry('/api/test', { maxRetries: 3 });
+    const settled = expect(promise).rejects.toThrow('Failed to fetch');
+    await expectDoublingWaits();
+    await settled;
+  });
+
+  // The post-loop throw is reached only for a negative or NaN `maxRetries`:
+  // `0 <= maxRetries` is false, so no attempt is made and fetch is never
+  // called.
+  it.each([-1, Number.NaN])(
+    'rejects with "exhausted retries" without calling fetch when maxRetries is %s',
+    async (maxRetries) => {
+      mockFetch.mockResolvedValue(mockResponse(502));
+
+      await expect(fetchWithRetry('/api/test', { maxRetries })).rejects.toThrow(
+        'fetchWithRetry: exhausted retries',
+      );
+
+      expect(mockFetch).not.toHaveBeenCalled();
+    },
+  );
+
+  // A fractional `maxRetries` counts as its whole part: 1.5 is 1, so the call
+  // makes two attempts with one wait between them and the last attempt's
+  // outcome is returned (a 502) or rethrown (a network error), the same as a
+  // plain 1. It never falls through to "exhausted retries".
+  it('treats a fractional maxRetries as its whole part and returns the last 502', async () => {
+    mockFetch.mockResolvedValue(mockResponse(502));
+
+    const promise = fetchWithRetry('/api/test', { maxRetries: 1.5 });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    await expect(promise).resolves.toMatchObject({ status: 502 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('treats a fractional maxRetries as its whole part for a network error too', async () => {
+    mockFetch.mockRejectedValue(new TypeError('Failed to fetch'));
+
+    const settled = expect(
+      fetchWithRetry('/api/test', { maxRetries: 1.5 }),
+    ).rejects.toThrow('Failed to fetch');
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settled;
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns a 502 straight away when maxRetries is a fraction below 1', async () => {
+    mockFetch.mockResolvedValue(mockResponse(502));
+
+    const res = await fetchWithRetry('/api/test', { maxRetries: 0.5 });
+
+    expect(res.status).toBe(502);
+    expect(mockFetch).toHaveBeenCalledOnce();
+  });
 });
 
 describe('isTransientHttpStatus', () => {
