@@ -166,4 +166,83 @@ describe('detectExtremes', () => {
     expect(events).toHaveLength(1);
     expect(events[0]!.label).toBe('elevated');
   });
+
+  it('starts events at exactly 400 in either direction and not at 399', () => {
+    const events = detectExtremes([
+      makeTickBar(399, 0),
+      makeTickBar(400, 1),
+      makeTickBar(-400, 2),
+      makeTickBar(-399, 3),
+    ]);
+    expect(events.map((e) => [e.value, e.band])).toEqual([
+      [400, 'elevated'],
+      [-400, 'elevated'],
+    ]);
+  });
+
+  it('produces no event for a NaN or infinite close, which classifies as neutral', () => {
+    const bars = [
+      makeTickBar(Number.NaN, 0),
+      makeTickBar(Number.POSITIVE_INFINITY, 1),
+      makeTickBar(Number.NEGATIVE_INFINITY, 2),
+      makeTickBar(650, 3),
+    ];
+    const events = detectExtremes(bars, 'range');
+    expect(events).toHaveLength(1);
+    expect(events[0]!.value).toBe(650);
+    expect(events[0]!.band).toBe('extreme');
+    expect(events[0]!.pinned).toBe(false);
+  });
+
+  describe('pinned streaks', () => {
+    it('pins every member of a streak of exactly 3 bars at or past 600, either sign', () => {
+      // 600 sits exactly on the extreme threshold and -600 counts by magnitude.
+      const events = detectExtremes([
+        makeTickBar(600, 0),
+        makeTickBar(-600, 1),
+        makeTickBar(600, 2),
+      ]);
+      expect(events.map((e) => e.pinned)).toEqual([true, true, true]);
+    });
+
+    it('does not pin a streak of 3 broken by a bar just under 600', () => {
+      // 599 is still an elevated event, but it ends the extreme streak.
+      const events = detectExtremes([
+        makeTickBar(650, 0),
+        makeTickBar(680, 1),
+        makeTickBar(599, 2),
+        makeTickBar(700, 3),
+      ]);
+      expect(events.map((e) => e.value)).toEqual([650, 680, 599, 700]);
+      expect(events.map((e) => e.pinned)).toEqual([false, false, false, false]);
+    });
+
+    it('measures a streak in time order, whatever order the bars arrive in', () => {
+      const events = detectExtremes([
+        makeTickBar(700, 2),
+        makeTickBar(650, 0),
+        makeTickBar(680, 1),
+      ]);
+      expect(events.map((e) => e.value)).toEqual([650, 680, 700]);
+      expect(events.map((e) => e.pinned)).toEqual([true, true, true]);
+    });
+
+    it('pins only the streak that is long enough when two streaks differ', () => {
+      const events = detectExtremes([
+        makeTickBar(650, 0),
+        makeTickBar(660, 1),
+        makeTickBar(100, 2),
+        makeTickBar(650, 3),
+        makeTickBar(660, 4),
+        makeTickBar(670, 5),
+      ]);
+      expect(events.map((e) => [e.value, e.pinned])).toEqual([
+        [650, false],
+        [660, false],
+        [650, true],
+        [660, true],
+        [670, true],
+      ]);
+    });
+  });
 });

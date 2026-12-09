@@ -69,7 +69,10 @@ export function detectExtremes(
   for (let i = 0; i < sorted.length; i++) {
     const bar = sorted[i];
     if (!bar) continue;
-    const isExtreme = Math.abs(bar.close) >= extremeThreshold;
+    // An Infinity close is no reading, and `classifyTickBand` calls it
+    // neutral, so it must not extend a pinned streak either.
+    const isExtreme =
+      Number.isFinite(bar.close) && Math.abs(bar.close) >= extremeThreshold;
     if (isExtreme) {
       streakLengths[i] = i > 0 ? (streakLengths[i - 1] ?? 0) + 1 : 1;
     }
@@ -101,8 +104,10 @@ export function detectExtremes(
     if (mag < elevatedThreshold) continue;
 
     const band = classifyTickBand(bar.close);
-    // We only reach here for |close| >= elevated, so band is never
-    // 'neutral'. The type assertion is safe.
+    // A finite close that reaches here has |close| >= elevated, so it is
+    // never 'neutral'. A NaN gets past the `mag < elevated` check above (NaN
+    // compares false) and an Infinity is classified as non-finite, so both
+    // arrive as 'neutral' and make no event.
     if (band === 'neutral') continue;
     const label = buildLabel(band, regime);
     const streakLen = fullStreakLengths[i] ?? 0;
