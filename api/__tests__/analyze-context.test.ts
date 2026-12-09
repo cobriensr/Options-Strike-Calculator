@@ -1104,6 +1104,84 @@ describe('buildAnalysisContext', () => {
     expect(block).not.toContain('updated every minute');
   });
 
+  it('says the Aggregate GEX Panel is updated every minute, as spot_exposures is written', async () => {
+    // fetch-spot-gex writes a row every minute (`* 13-21`), so "updated every
+    // 5 minutes" understated the feed's freshness.
+    const { formatSpotExposuresForClaude } = await import('../_lib/db.js');
+    vi.mocked(formatSpotExposuresForClaude).mockReturnValueOnce('SPOT-BODY');
+    const result = await buildAnalysisContext([], {
+      mode: 'entry',
+      selectedDate: '2026-10-28',
+    });
+    const text = result.content
+      .map((b) => (b.type === 'text' ? b.text : ''))
+      .join('\n');
+    const start = text.indexOf('## SPX Aggregate GEX Panel');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const block = text.slice(start, text.indexOf('SPOT-BODY', start));
+    expect(block).toContain(
+      'Directionalized Volume Net Gamma updated every minute. If an Aggregate GEX screenshot is also provided',
+    );
+    expect(block).not.toContain('updated every 5 minutes');
+  });
+
+  it('keeps the Aggregate GEX Panel, and does not list it as unavailable, for an analysis before the cash open', async () => {
+    // 2026-10-28 is in daylight time: 12:50 to 13:10 UTC is 08:50 to 09:10 ET,
+    // before the 09:30 open. The real formatter runs on the rows, as it does
+    // for the analysis, so the trend line it prints is what the panel holds.
+    const db = await import('../_lib/db.js');
+    const { formatSpotExposuresForClaude } =
+      await vi.importActual<typeof import('../_lib/db-flow.js')>(
+        '../_lib/db-flow.js',
+      );
+    const preOpenRow = (time: string, price: number) => ({
+      timestamp: `2026-10-28T${time}:00.000Z`,
+      price,
+      gammaOi: -80_000_000_000,
+      gammaVol: 10_000_000_000,
+      gammaDir: 5_000_000_000,
+      charmOi: 1,
+      charmVol: 1,
+      charmDir: 1,
+      vannaOi: 1,
+      vannaVol: 1,
+      vannaDir: 1,
+    });
+    vi.mocked(db.getSpotExposures).mockResolvedValueOnce([
+      preOpenRow('12:50', 6840),
+      preOpenRow('13:00', 6842),
+      preOpenRow('13:10', 6845),
+    ]);
+    vi.mocked(db.formatSpotExposuresForClaude).mockImplementationOnce(
+      formatSpotExposuresForClaude,
+    );
+
+    const result = await buildAnalysisContext([], {
+      mode: 'entry',
+      selectedDate: '2026-10-28',
+    });
+
+    const text = result.content
+      .map((b) => (b.type === 'text' ? b.text : ''))
+      .join('\n');
+    const start = text.indexOf('## SPX Aggregate GEX Panel');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const panel = text.slice(start);
+    expect(panel).toContain('SPX Aggregate GEX Panel (from API — intraday):');
+    expect(panel).toContain(
+      '  Intraday Trend: starts at the 09:30 ET cash open',
+    );
+    expect(panel).not.toContain('Intraday Trend (');
+    // The manifest still exists (other sources are empty in this arrangement),
+    // and the panel is not on it.
+    const manifest =
+      /## ⚠️ Data Sources Unavailable[^\n]*\n([\s\S]*?)\nAdjust confidence/.exec(
+        text,
+      )?.[1];
+    expect(manifest).toContain('- SPX Net Flow');
+    expect(manifest).not.toContain('Aggregate GEX Panel');
+  });
+
   it('heads the VIX/SPX divergence block as a paired check between two snapshots, not a 5-minute one', async () => {
     // The block prints "VIX return (N min between snapshots)", where N is the
     // gap between two calculator snapshots, so a header that says "5-minute
