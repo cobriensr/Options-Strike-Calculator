@@ -42,6 +42,7 @@ vi.mock('../_lib/api-helpers.js', () => ({
 import handler from '../cron/repair-futures-blocks.js';
 import { Sentry } from '../_lib/sentry.js';
 import { reportCronRun } from '../_lib/axiom.js';
+import logger from '../_lib/logger.js';
 import { formatMicrosIso, parseUwTimeMicros } from '../_lib/uw-time.js';
 
 // ── Fixtures ──────────────────────────────────────────────
@@ -423,6 +424,119 @@ describe('repair-futures-blocks handler', () => {
       rows: 2,
       invalidRows: 7,
     });
+  });
+
+  // ── Row validation: ids, dates, legs ──────────────────
+
+  it('accepts a trade_id sent as a digit string, up to the BIGINT maximum', async () => {
+    pages(
+      [
+        block({ trade_id: '84213907' }),
+        block({ trade_id: '9223372036854775807' }), // 2^63 - 1
+      ],
+      [OLD],
+    );
+    mockSql.mockResolvedValueOnce([{}, {}, {}]);
+
+    const res = await run();
+
+    expect(upsertColumns(0).tradeId).toEqual([
+      '84213907',
+      '9223372036854775807',
+      '1',
+    ]);
+    expect(res._json).toMatchObject({ status: 'success', invalidRows: 0 });
+  });
+
+  it.each([
+    ['a negative number', -5],
+    ['a fraction', 1.5],
+    ['a number past the safe integers', 2 ** 60],
+    ['letters', 'abc'],
+    ['a digit string past the BIGINT maximum', '9223372036854775808'],
+  ])(
+    'rejects a trade_id that is %s as not a BIGINT id, and reports the run partial',
+    async (_label, tradeId) => {
+      pages([block({ trade_id: tradeId }), block({ trade_id: 17 })], [OLD]);
+      mockSql.mockResolvedValueOnce([{}, {}]);
+
+      const res = await run();
+
+      expect(upsertColumns(0).tradeId).toEqual(['17', '1']);
+      expect(logger.warn).toHaveBeenCalledWith(
+        {
+          invalid: 1,
+          firstIssue: expect.stringContaining('not a BIGINT id'),
+        },
+        'repair-futures-blocks: skipped invalid UW block rows',
+      );
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        rows: 2,
+        invalidRows: 1,
+      });
+    },
+  );
+
+  it.each([
+    ['not a date at all', 'bad'],
+    ['a two-digit year', '26-10-29'],
+    ['a time stamp', '2026-10-29T00:00:00Z'],
+  ])('rejects a trade_date that is %s', async (_label, tradeDate) => {
+    pages([block({ trade_id: 20, trade_date: tradeDate }), block()], [OLD]);
+    mockSql.mockResolvedValueOnce([{}, {}]);
+
+    const res = await run();
+
+    expect(upsertColumns(0).tradeId).toEqual(['84213907', '1']);
+    expect(logger.warn).toHaveBeenCalledWith(
+      {
+        invalid: 1,
+        firstIssue: expect.stringContaining('not a YYYY-MM-DD date'),
+      },
+      'repair-futures-blocks: skipped invalid UW block rows',
+    );
+    expect(res._json).toMatchObject({ status: 'partial', invalidRows: 1 });
+  });
+
+  it('stores NULL legs for a block whose legs are null or absent', async () => {
+    // The `legs` key is absent, not null.
+    const withoutLegs = Object.fromEntries(
+      Object.entries(block({ trade_id: 31 })).filter(([key]) => key !== 'legs'),
+    );
+    expect(withoutLegs).not.toHaveProperty('legs');
+    pages([block({ trade_id: 30, legs: null }), withoutLegs], [OLD]);
+    mockSql.mockResolvedValueOnce([{}, {}, {}]);
+
+    await run();
+
+    const cols = upsertColumns(0);
+    expect(cols.tradeId).toEqual(['30', '31', '1']);
+    // OLD carries `legs: []`, stored as the JSON text '[]'.
+    expect(cols.legs).toEqual([null, null, '[]']);
+  });
+
+  // ── Paging: a page that makes no progress ─────────────
+
+  it('steps strictly past the oldest instant when a page ends where the last one did', async () => {
+    const at = '2026-10-29T15:27:26Z';
+    pages(
+      [block({ trade_id: 1001, executed_at: at })],
+      // The same oldest instant again: +1 µs would loop on it forever.
+      [block({ trade_id: 1002, executed_at: at })],
+      [OLD],
+    );
+    mockSql.mockResolvedValueOnce([{}, {}, {}]);
+
+    const res = await run();
+
+    expect(mockUwFetch.mock.calls.map((c) => c[1])).toEqual([
+      flowPath(),
+      flowPath('2026-10-29T15:27:26.000001Z'),
+      flowPath('2026-10-29T15:27:26.000000Z'),
+    ]);
+    expect(upsertColumns(0).tradeId).toEqual(['1001', '1002', '1']);
+    expect(res._json).toMatchObject({ status: 'success', rows: 3 });
   });
 
   it('an upstream 5xx → 500, Sentry exception, error reported, nothing written', async () => {

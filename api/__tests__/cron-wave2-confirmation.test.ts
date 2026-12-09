@@ -819,6 +819,65 @@ describe('cron wave2-confirmation lost-slice alert', () => {
     });
   });
 
+  it('still sends the alert, with null first and last trigger times, when the COUNT returns no trigger time at all', async () => {
+    // lost > 0 with a NULL MIN and MAX cannot come from the real SQL (the
+    // counted rows have a trigger time); the guard is on what the driver hands
+    // back, and the count that is known must still be alerted.
+    queueLastTick([{ lost: 3, earliest: null, latest: null }], NO_LOST_SLICE);
+
+    const res = await runAt(LAST_TICK);
+
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      expect.stringContaining('3 lottery_finder_fires row(s)'),
+      {
+        level: 'error',
+        fingerprint: LOTTERY_FINGERPRINT,
+        tags: { 'cron.anomaly': 'wave2-lost-slice' },
+        extra: {
+          table: 'lottery_finder_fires',
+          date: '2026-05-21',
+          lost: 3,
+          earliestTrigger: null,
+          latestTrigger: null,
+          lookbackMin: 90,
+        },
+      },
+    );
+    expect(res._json).toMatchObject({ status: 'success', lotteryLostSlice: 3 });
+  });
+
+  // A market holiday reaches the handler only through ?force=1, which skips the
+  // time window (cronGuard). The market calendar has no close for it, so there
+  // is no last tick and no lost-slice check. The second time is 01:30 ET, the
+  // minute at which a missing close read as 0 would match "close + 90".
+  it.each([
+    ['17:30 ET on Christmas 2026', '2026-12-25T22:30:00.000Z'],
+    ['01:30 ET on Christmas 2026', '2026-12-25T06:30:00.000Z'],
+  ])('runs no lost-slice count on a holiday forced at %s', async (_l, iso) => {
+    vi.setSystemTime(new Date(iso));
+    mockSql.mockResolvedValue([]); // nothing to label
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+        query: { force: '1' },
+      }),
+      res,
+    );
+
+    // The two candidate SELECTs only: not the last tick.
+    expect(mockSql).toHaveBeenCalledTimes(2);
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(res._json).toMatchObject({ status: 'success' });
+    expect(res._json).not.toHaveProperty('lotteryLostSlice');
+    expect(res._json).not.toHaveProperty('silentBoomLostSlice');
+  });
+
   it('sends no alert when nothing is lost, and records the zero counts', async () => {
     queueLastTick(NO_LOST_SLICE, NO_LOST_SLICE);
 

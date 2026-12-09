@@ -224,6 +224,61 @@ describe('takeit-fill-shap cron', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(reportedRun()).toMatchObject({ status: 'success', rows: 0 });
     });
+
+    it('skips a row whose feature bundle is null: no sidecar call, no write, still success', async () => {
+      // The SELECT filters takeit_features IS NOT NULL, so this is the
+      // in-code guard on what the driver returns.
+      enableSidecar();
+      const fetchSpy = vi.spyOn(global, 'fetch');
+      mockSql
+        .mockResolvedValueOnce([{ id: '1', takeit_features: null }])
+        .mockResolvedValueOnce([]); // SELECT silentboom
+
+      const res = await runCron();
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'success',
+        rows: 0,
+        lottery: {
+          status: 'success',
+          scanned: 1,
+          updated: 0,
+          failed: 0,
+          alreadyFilled: 0,
+        },
+        silentboom: { status: 'success', scanned: 0 },
+      });
+      expect(res._json).not.toHaveProperty('message');
+      // Two SELECTs, no UPDATE, no sidecar call.
+      expect(mockSql).toHaveBeenCalledTimes(2);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('sends only the rows that carry features', async () => {
+      enableSidecar();
+      mockSql
+        .mockResolvedValueOnce([
+          { id: '1', takeit_features: null },
+          backlogRow('2'),
+        ])
+        .mockResolvedValueOnce([{ id: '2' }]) // UPDATE lottery RETURNING
+        .mockResolvedValueOnce([]); // SELECT silentboom
+      const fetchSpy = mockFetchOnce(sidecarOk([shapResult('2')]));
+
+      const res = await runCron();
+
+      const sent = JSON.parse(
+        (fetchSpy.mock.calls[0]![1] as RequestInit).body as string,
+      ) as { rows: Array<{ alert_id: string }> };
+      expect(sent.rows.map((r) => r.alert_id)).toEqual(['2']);
+      expect(res._json).toMatchObject({
+        status: 'success',
+        rows: 1,
+        lottery: { scanned: 2, updated: 1 },
+      });
+    });
   });
 
   describe('happy path', () => {
@@ -428,6 +483,30 @@ describe('takeit-fill-shap cron', () => {
         status: 'partial',
         message: 'lottery: sidecar_unreachable',
       });
+    });
+
+    it('names a non-Error fetch rejection by its string in the Sentry warning', async () => {
+      enableSidecar();
+      mockSql
+        .mockResolvedValueOnce([backlogRow('1')])
+        .mockResolvedValueOnce([]); // SELECT silentboom
+      vi.spyOn(global, 'fetch').mockRejectedValueOnce('network down');
+
+      const res = await runCron();
+
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        message: 'lottery: sidecar_unreachable',
+      });
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit.shap_fill.sidecar_unreachable',
+        {
+          level: 'warning',
+          extra: { alertType: 'lottery', error: 'network down' },
+        },
+      );
+      expect(reportedRun()).toMatchObject({ status: 'partial' });
     });
 
     it('reports partial when the fetch times out', async () => {
