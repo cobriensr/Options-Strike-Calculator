@@ -196,6 +196,34 @@ describe('formatIntervalBABody', () => {
       }),
     ).toContain('sweep floor');
   });
+
+  it('renders a top trade of $1M or more in $X.XXM form', () => {
+    expect(
+      formatIntervalBABody({
+        ...baseAlert,
+        total_premium: 2_000_000,
+        trade_count: 3,
+        top_trade_premium: 1_500_000,
+        top_trade_size: 10,
+        top_trade_is_sweep: true,
+        top_trade_is_floor: false,
+      }),
+    ).toBe('$2.00M premium / 3 trades — top: $1.50M sweep');
+  });
+
+  it('ends at the top trade amount when it is neither a sweep nor a floor print', () => {
+    expect(
+      formatIntervalBABody({
+        ...baseAlert,
+        total_premium: 408_480,
+        trade_count: 1,
+        top_trade_premium: 408_480,
+        top_trade_size: 888,
+        top_trade_is_sweep: false,
+        top_trade_is_floor: false,
+      }),
+    ).toBe('$408K premium / 1 trade — top: $408K');
+  });
 });
 
 describe('useIntervalBAAlerts', () => {
@@ -638,6 +666,177 @@ describe('useIntervalBAAlerts — dismiss access and failures', () => {
       'error',
     );
     expect(result.current.alerts[0]?.acknowledged).toBe(false);
+    unmount();
+  });
+});
+
+describe('useIntervalBAAlerts — feed edges, notifications and guest dismissals', () => {
+  beforeEach(() => {
+    vi.mocked(getAccessMode).mockReturnValue('owner');
+    vi.mocked(playSweepAlarm).mockClear();
+    sessionStorage.clear();
+    __resetChimesForTests();
+  });
+
+  afterEach(() => {
+    __resetChimesForTests();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  // The browser Notification API, as a class the hook can construct. jsdom
+  // has none, so each test installs the stand-in it needs.
+  function stubNotification(
+    permission: NotificationPermission,
+    onConstruct?: () => void,
+  ) {
+    const constructed: Array<{
+      title: string;
+      options: NotificationOptions | undefined;
+    }> = [];
+    class FakeNotification {
+      static readonly permission = permission;
+      constructor(title: string, options?: NotificationOptions) {
+        onConstruct?.();
+        constructed.push({ title, options });
+      }
+    }
+    vi.stubGlobal('Notification', FakeNotification);
+    return constructed;
+  }
+
+  it('shows a browser notification for a new extreme alert, with its title, body and tag', async () => {
+    const constructed = stubNotification('granted');
+    mockFetchJson({
+      alerts: [{ ...baseAlert, confluence_tickers: ['SPY'] }],
+    });
+
+    const { result, unmount } = renderHook(() => useIntervalBAAlerts(true));
+    await waitFor(() => {
+      expect(result.current.alerts).toHaveLength(1);
+    });
+
+    expect(constructed).toHaveLength(1);
+    expect(constructed[0]).toEqual({
+      title: 'SPXW 7360C 71% ASK +SPY',
+      options: {
+        body: '$1.33M premium / 5 trades — top: $408K sweep',
+        icon: '/icon-192.png',
+        tag: 'interval-ba-1',
+        requireInteraction: true,
+      },
+    });
+    unmount();
+  });
+
+  it('does not require interaction on a warning-severity notification', async () => {
+    const constructed = stubNotification('granted');
+    mockFetchJson({ alerts: [{ ...baseAlert, severity: 'warning' }] });
+
+    const { result, unmount } = renderHook(() => useIntervalBAAlerts(true));
+    await waitFor(() => {
+      expect(result.current.alerts).toHaveLength(1);
+    });
+
+    expect(constructed).toHaveLength(1);
+    expect(constructed[0]?.options?.requireInteraction).toBe(false);
+    unmount();
+  });
+
+  it('shows no browser notification when permission is not granted', async () => {
+    const constructed = stubNotification('denied');
+    mockFetchJson({ alerts: [baseAlert] });
+
+    const { result, unmount } = renderHook(() => useIntervalBAAlerts(true));
+    await waitFor(() => {
+      expect(result.current.alerts).toHaveLength(1);
+    });
+
+    expect(constructed).toEqual([]);
+    // The chime is independent of the notification permission.
+    expect(vi.mocked(playSweepAlarm)).toHaveBeenCalledWith('extreme');
+    unmount();
+  });
+
+  it('still lists the alert and chimes when the Notification constructor throws', async () => {
+    stubNotification('granted', () => {
+      throw new Error('Illegal constructor');
+    });
+    mockFetchJson({ alerts: [baseAlert] });
+
+    const { result, unmount } = renderHook(() => useIntervalBAAlerts(true));
+    await waitFor(() => {
+      expect(result.current.alerts).toHaveLength(1);
+    });
+
+    expect(vi.mocked(playSweepAlarm)).toHaveBeenCalledWith('extreme');
+    unmount();
+  });
+
+  it('shows nothing from a non-ok poll, even when its body carries alerts', async () => {
+    mockFetchJson({ alerts: [baseAlert] }, false);
+
+    const { result, unmount } = renderHook(() => useIntervalBAAlerts(true));
+    await waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalled();
+    });
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(result.current.alerts).toEqual([]);
+    expect(vi.mocked(playSweepAlarm)).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it('keeps polling from the start when the feed answers with no alerts', async () => {
+    mockFetchJson({ alerts: [] });
+
+    const { result, unmount } = renderHook(() => useIntervalBAAlerts(true));
+    await waitFor(() => {
+      expect(vi.mocked(globalThis.fetch).mock.calls.length).toBeGreaterThan(1);
+    });
+
+    expect(result.current.alerts).toEqual([]);
+    expect(vi.mocked(playSweepAlarm)).not.toHaveBeenCalled();
+    // No alert ever set the `since` cursor, so every poll asks from the start.
+    for (const call of vi.mocked(globalThis.fetch).mock.calls) {
+      expect(call[0]).toBe('/api/interval-ba-alerts');
+    }
+    unmount();
+  });
+
+  it('shows the alerts when the stored guest dismissals are not an array', async () => {
+    vi.mocked(getAccessMode).mockReturnValue('guest');
+    sessionStorage.setItem('intervalBA:guestDismissed', '{"a":1}');
+    mockFetchJson({ alerts: [baseAlert] });
+
+    const { result, unmount } = renderHook(() => useIntervalBAAlerts(true));
+    await waitFor(() => {
+      expect(result.current.alerts).toHaveLength(1);
+    });
+
+    expect(result.current.alerts[0]?.id).toBe(1);
+    expect(result.current.unacknowledgedCount).toBe(1);
+    unmount();
+  });
+
+  it('a guest dismissal leaves the other alerts alone and stores only its own id', async () => {
+    vi.mocked(getAccessMode).mockReturnValue('guest');
+    const newer = { ...baseAlert, id: 2, fired_at: '2026-05-12T17:07:00.000Z' };
+    mockFetchJson({ alerts: [newer, baseAlert] });
+    const { result, unmount } = renderHook(() => useIntervalBAAlerts(true));
+    await waitFor(() => {
+      expect(result.current.alerts).toHaveLength(2);
+    });
+
+    await act(async () => {
+      await result.current.acknowledge(1);
+    });
+
+    const byId = new Map(result.current.alerts.map((a) => [a.id, a]));
+    expect(byId.get(1)?.acknowledged).toBe(true);
+    expect(byId.get(2)?.acknowledged).toBe(false);
+    expect(result.current.unacknowledgedCount).toBe(1);
+    expect(sessionStorage.getItem('intervalBA:guestDismissed')).toBe('[1]');
     unmount();
   });
 });

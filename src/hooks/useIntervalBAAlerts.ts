@@ -192,6 +192,16 @@ function writeGuestDismissed(ids: Set<number>): void {
   }
 }
 
+/**
+ * The ref's dismissed-ids set. The first call reads it from sessionStorage;
+ * later calls return the same set, which the hook mutates in place. One accessor
+ * for every reader, so no site has to handle a ref that was never seeded.
+ */
+function guestDismissedIn(ref: { current: Set<number> | null }): Set<number> {
+  ref.current ??= readGuestDismissed();
+  return ref.current;
+}
+
 // ── Browser notification ───────────────────────────────────
 
 function showBrowserNotification(alert: IntervalBAAlert): void {
@@ -227,11 +237,10 @@ export function useIntervalBAAlerts(
   const [alerts, setAlerts] = useState<IntervalBAAlert[]>([]);
   const lastSeenRef = useRef<string | null>(null);
   const seenIdsRef = useRef<Set<number>>(new Set());
-  // Ids this tab dismissed as a guest; seeded once from sessionStorage.
+  // Ids this tab dismissed as a guest; seeded once from sessionStorage, here
+  // in the first render.
   const guestDismissedRef = useRef<Set<number> | null>(null);
-  if (guestDismissedRef.current === null) {
-    guestDismissedRef.current = readGuestDismissed();
-  }
+  guestDismissedIn(guestDismissedRef);
   // Held in a ref so changing `muted` doesn't bust fetchAlerts identity
   // and re-trigger the eager-fetch effect (which would re-chime queued
   // alerts on every mute toggle).
@@ -278,7 +287,9 @@ export function useIntervalBAAlerts(
       // guest mode. Once it is the owner's, the server's acknowledged flag
       // is the only filter, so the owner sees every unacknowledged alert.
       const guestDismissed =
-        getAccessMode() === 'guest' ? guestDismissedRef.current : null;
+        getAccessMode() === 'guest'
+          ? guestDismissedIn(guestDismissedRef)
+          : null;
       const fresh = incoming.filter(
         (a) =>
           !seenIdsRef.current.has(a.id) &&
@@ -346,9 +357,8 @@ export function useIntervalBAAlerts(
 
       // The ack endpoint is owner-only. A guest dismissal stays local.
       if (getAccessMode() === 'guest') {
-        const dismissed = guestDismissedRef.current ?? new Set<number>();
+        const dismissed = guestDismissedIn(guestDismissedRef);
         dismissed.add(id);
-        guestDismissedRef.current = dismissed;
         writeGuestDismissed(dismissed);
         markAcknowledged();
         return;
