@@ -43,6 +43,12 @@ interface Stub {
   source: 'vix' | 'spx';
   lookbackMs: 0 | 300_000;
   value: number | null;
+  /**
+   * The slot of the VIX snapshot the read returns. Defaults to the read's own
+   * instant (a live save made right then); a later or earlier one models a
+   * snapshot that was saved before the read.
+   */
+  slotAt?: Date;
 }
 
 const ISO_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
@@ -99,7 +105,7 @@ function stub(stubs: Stub[]) {
       );
       if (!match || match.value == null) return [];
       return source === 'vix'
-        ? [snapshotRowAt(at, match.value)]
+        ? [snapshotRowAt(match.slotAt ?? at, match.value)]
         : [{ close: String(match.value) }];
     },
   );
@@ -136,7 +142,7 @@ describe('computeVixSpxDivergence', () => {
     const result = await computeVixSpxDivergence(now);
     expect(result).not.toBeNull();
     expect(result!.triggered).toBe(true);
-    expect(result!.vixRet5m!).toBeGreaterThan(0.03);
+    expect(result!.vixRet!).toBeGreaterThan(0.03);
     expect(Math.abs(result!.spxRet5m!)).toBeLessThan(0.001);
   });
 
@@ -167,7 +173,7 @@ describe('computeVixSpxDivergence', () => {
 
     expect(result).not.toBeNull();
     expect(result!.spxRet5m).toBeCloseTo((5004 - 5001) / 5001, 10);
-    expect(result!.vixRet5m).toBeNull();
+    expect(result!.vixRet).toBeNull();
   });
 
   // The staleness windows reach back across ET midnight, where the
@@ -197,7 +203,7 @@ describe('computeVixSpxDivergence', () => {
     ]);
     // And the window still computes both returns.
     expect(result).not.toBeNull();
-    expect(result!.vixRet5m).toBeCloseTo(0.04, 10);
+    expect(result!.vixRet).toBeCloseTo(0.04, 10);
     expect(result!.spxRet5m).toBeCloseTo(0.0002, 10);
     expect(result!.triggered).toBe(true);
   });
@@ -252,7 +258,7 @@ describe('computeVixSpxDivergence', () => {
     const result = await computeVixSpxDivergence(FIXED_NOW);
 
     expect(result).not.toBeNull();
-    expect(result!.vixRet5m).toBeNull();
+    expect(result!.vixRet).toBeNull();
     expect(result!.spxRet5m).toBe(0);
     // "pre-market" is the one label that is expected to go: no warning.
     expect(logger.warn).not.toHaveBeenCalled();
@@ -275,7 +281,7 @@ describe('computeVixSpxDivergence', () => {
 
     const result = await computeVixSpxDivergence(FIXED_NOW);
 
-    expect(result!.vixRet5m).toBeNull();
+    expect(result!.vixRet).toBeNull();
     expect(logger.warn).toHaveBeenCalledWith(
       expect.objectContaining({ count: 1, samples: ['9:30 AM CST'] }),
       'market_snapshots rows dropped: entry_time did not parse',
@@ -325,13 +331,13 @@ describe('computeVixSpxDivergence', () => {
       const result = await computeVixSpxDivergence(FIXED_NOW);
 
       expect(result).not.toBeNull();
-      expect(result!.vixRet5m).toBe(vixRet);
+      expect(result!.vixRet).toBe(vixRet);
       expect(result!.spxRet5m).toBe(spxRet);
       expect(result!.triggered).toBe(false);
     },
   );
 
-  it('returns a result with vixRet5m=null when only SPX has data', async () => {
+  it('returns a result with vixRet=null when only SPX has data', async () => {
     stub([
       { source: 'spx', lookbackMs: 0, value: 5001 },
       { source: 'spx', lookbackMs: 300_000, value: 5000 },
@@ -339,7 +345,8 @@ describe('computeVixSpxDivergence', () => {
 
     const result = await computeVixSpxDivergence(FIXED_NOW);
     expect(result).not.toBeNull();
-    expect(result!.vixRet5m).toBeNull();
+    expect(result!.vixRet).toBeNull();
+    expect(result!.vixGapMinutes).toBeNull();
     expect(result!.spxRet5m).not.toBeNull();
     expect(result!.triggered).toBe(false);
   });
@@ -353,7 +360,7 @@ describe('computeVixSpxDivergence', () => {
     const result = await computeVixSpxDivergence(FIXED_NOW);
     expect(result).not.toBeNull();
     expect(result!.spxRet5m).toBeNull();
-    expect(result!.vixRet5m).not.toBeNull();
+    expect(result!.vixRet).not.toBeNull();
     expect(result!.triggered).toBe(false);
   });
 
@@ -367,8 +374,146 @@ describe('computeVixSpxDivergence', () => {
 
     const result = await computeVixSpxDivergence(FIXED_NOW);
     expect(result).not.toBeNull();
-    expect(result!.vixRet5m).toBeNull();
+    expect(result!.vixRet).toBeNull();
+    // No return, so no gap to label it with.
+    expect(result!.vixGapMinutes).toBeNull();
     expect(result!.triggered).toBe(false);
+  });
+
+  // The thresholds are the ones the prompt states (VIX |return| > 3%, SPX
+  // |return| < 0.1%): the VIX leg now spans two snapshots, but the trigger rule
+  // did not move. Values sit clear of the exact edge, where 20.6 / 20 - 1 is
+  // 0.030000000000000027 in floating point.
+  it.each([
+    { vixNow: 20.62, spxNow: 5004, triggered: true, why: 'VIX +3.1%' },
+    { vixNow: 19.38, spxNow: 5004, triggered: true, why: 'VIX -3.1%' },
+    { vixNow: 20.58, spxNow: 5004, triggered: false, why: 'VIX +2.9%' },
+    { vixNow: 19.42, spxNow: 5004, triggered: false, why: 'VIX -2.9%' },
+    { vixNow: 20.62, spxNow: 4996, triggered: true, why: 'SPX -0.08%' },
+    { vixNow: 20.62, spxNow: 5006, triggered: false, why: 'SPX +0.12%' },
+    { vixNow: 20.62, spxNow: 4994, triggered: false, why: 'SPX -0.12%' },
+  ])(
+    'triggers $triggered at $why (3% and 0.1% unchanged)',
+    async ({ vixNow, spxNow, triggered }) => {
+      stub([
+        { source: 'vix', lookbackMs: 0, value: vixNow },
+        { source: 'vix', lookbackMs: 300_000, value: 20 },
+        { source: 'spx', lookbackMs: 0, value: spxNow },
+        { source: 'spx', lookbackMs: 300_000, value: 5000 },
+      ]);
+
+      const result = await computeVixSpxDivergence(FIXED_NOW);
+
+      expect(result!.triggered).toBe(triggered);
+    },
+  );
+
+  // The trigger is on |VIX return|, so a drop fires it as a rise does, and the
+  // banner must say so: "VIX > 3%" would read as a rise only.
+  it.each([
+    { vixNow: 20.8, direction: 'rise', sign: '+4.00%' },
+    { vixNow: 19.2, direction: 'drop', sign: '-4.00%' },
+  ])(
+    'prints the trigger banner for a VIX $direction past 3% with SPX flat',
+    async ({ vixNow, sign }) => {
+      stub([
+        { source: 'vix', lookbackMs: 0, value: vixNow },
+        { source: 'vix', lookbackMs: 300_000, value: 20 },
+        { source: 'spx', lookbackMs: 0, value: 5001 },
+        { source: 'spx', lookbackMs: 300_000, value: 5000 },
+      ]);
+
+      const result = await computeVixSpxDivergence(FIXED_NOW);
+      const text = formatVixDivergenceForClaude(result)!;
+
+      expect(result!.triggered).toBe(true);
+      expect(text).toContain(`VIX return (5 min between snapshots): ${sign}`);
+      expect(text).toContain(
+        'DIVERGENCE TRIGGERED — |VIX return| > 3% while |SPX 5-min return| < 0.1%. Informed positioning ahead of price move.',
+      );
+      expect(text).not.toContain('VIX > 3% while SPX');
+    },
+  );
+
+  describe('the VIX reads and the gap between them', () => {
+    // 10:10 CT on 2026-04-18, with SPX quiet so a VIX jump would trigger.
+    const AT_1010 = new Date('2026-04-18T15:10:00.000Z');
+    const SPX_QUIET: Stub[] = [
+      { source: 'spx', lookbackMs: 0, value: 5001 },
+      { source: 'spx', lookbackMs: 300_000, value: 5000 },
+    ];
+
+    beforeEach(() => {
+      vi.setSystemTime(AT_1010);
+    });
+
+    it('carries the minutes between the two snapshots on the result', async () => {
+      // The read at 10:10 finds the 10:07 snapshot, the read at 10:05 the 10:00.
+      stub([
+        {
+          source: 'vix',
+          lookbackMs: 0,
+          value: 20.8,
+          slotAt: new Date('2026-04-18T15:07:00.000Z'),
+        },
+        {
+          source: 'vix',
+          lookbackMs: 300_000,
+          value: 20,
+          slotAt: new Date('2026-04-18T15:00:00.000Z'),
+        },
+        ...SPX_QUIET,
+      ]);
+
+      const result = await computeVixSpxDivergence(AT_1010);
+
+      expect(result!.vixGapMinutes).toBe(7);
+      expect(result!.vixRet).toBeCloseTo(0.04, 10);
+      expect(result!.triggered).toBe(true);
+      expect(formatVixDivergenceForClaude(result)).toContain(
+        'VIX return (7 min between snapshots): +4.00%  |  SPX 5-min return: +0.02%',
+      );
+    });
+
+    it('gives no VIX return when both reads land on one snapshot', async () => {
+      // One snapshot at 10:02, saved before 10:05: the 10:05 and 10:10 reads
+      // both take it, so there is no pair and no 0.00% return to print.
+      const slotAt = new Date('2026-04-18T15:02:00.000Z');
+      stub([
+        { source: 'vix', lookbackMs: 0, value: 20, slotAt },
+        { source: 'vix', lookbackMs: 300_000, value: 20, slotAt },
+        ...SPX_QUIET,
+      ]);
+
+      const result = await computeVixSpxDivergence(AT_1010);
+
+      expect(result).not.toBeNull();
+      expect(result!.vixRet).toBeNull();
+      expect(result!.vixGapMinutes).toBeNull();
+      expect(result!.triggered).toBe(false);
+      const text = formatVixDivergenceForClaude(result)!;
+      expect(text).toContain('VIX return: N/A');
+      expect(text).toContain('Divergence check could not run');
+      expect(text).not.toContain('No divergence');
+      expect(text).not.toContain('min between snapshots');
+    });
+
+    it('never triggers off one snapshot, even when its VIX would clear 3% against itself', async () => {
+      // Two reads of one snapshot return one VIX, so real data never gives
+      // different values here. A guard on equal numbers would pass the test
+      // above and fail this one: the slot is the key, not the VIX.
+      const slotAt = new Date('2026-04-18T15:02:00.000Z');
+      stub([
+        { source: 'vix', lookbackMs: 0, value: 25, slotAt },
+        { source: 'vix', lookbackMs: 300_000, value: 20, slotAt },
+        ...SPX_QUIET,
+      ]);
+
+      const result = await computeVixSpxDivergence(AT_1010);
+
+      expect(result!.vixRet).toBeNull();
+      expect(result!.triggered).toBe(false);
+    });
   });
 });
 
@@ -380,24 +525,59 @@ describe('formatVixDivergenceForClaude', () => {
   it('prints both returns and the triggered banner when flag is true', () => {
     const output = formatVixDivergenceForClaude({
       triggered: true,
-      vixRet5m: 0.045,
+      vixRet: 0.045,
+      vixGapMinutes: 5,
       spxRet5m: 0.0005,
       computedAt: '2026-04-18T15:30:00.000Z',
     });
     expect(output).not.toBeNull();
     expect(output).toContain('+4.50%');
     expect(output).toContain('+0.05%');
-    expect(output).toContain('DIVERGENCE TRIGGERED');
+    expect(output).toContain(
+      'DIVERGENCE TRIGGERED — |VIX return| > 3% while |SPX 5-min return| < 0.1%. Informed positioning ahead of price move.',
+    );
   });
 
-  it('prints the no-divergence message when flag is false', () => {
+  it('prints the no-divergence message when both returns are present and nothing fires', () => {
     const output = formatVixDivergenceForClaude({
       triggered: false,
-      vixRet5m: 0.005,
+      vixRet: 0.005,
+      vixGapMinutes: 5,
       spxRet5m: 0.0005,
       computedAt: '2026-04-18T15:30:00.000Z',
     });
-    expect(output).toContain('No divergence');
+    expect(output).toContain(
+      'No divergence — VIX and SPX moves are consistent with each other.',
+    );
+    expect(output).not.toContain('could not run');
+  });
+
+  it.each([
+    { gap: 5, label: 'VIX return (5 min between snapshots): +0.50%' },
+    { gap: 13, label: 'VIX return (13 min between snapshots): +0.50%' },
+    { gap: 1, label: 'VIX return (1 min between snapshots): +0.50%' },
+  ])('labels the VIX return with the $gap-minute gap', ({ gap, label }) => {
+    const output = formatVixDivergenceForClaude({
+      triggered: false,
+      vixRet: 0.005,
+      vixGapMinutes: gap,
+      spxRet5m: 0.0005,
+      computedAt: '2026-04-18T15:30:00.000Z',
+    });
+
+    expect(output).toContain(`${label}  |  SPX 5-min return: +0.05%`);
+  });
+
+  it('no longer labels the VIX return a 5-min return', () => {
+    const output = formatVixDivergenceForClaude({
+      triggered: false,
+      vixRet: 0.005,
+      vixGapMinutes: 7,
+      spxRet5m: 0.0005,
+      computedAt: '2026-04-18T15:30:00.000Z',
+    });
+
+    expect(output).not.toContain('VIX 5-min return');
   });
 
   // A return that prints as zero has no side (owner, 2026-12-07): fmtPct
@@ -409,23 +589,67 @@ describe('formatVixDivergenceForClaude', () => {
   ])('prints returns of $vix and $spx with no sign', ({ vix, spx }) => {
     const output = formatVixDivergenceForClaude({
       triggered: false,
-      vixRet5m: vix,
+      vixRet: vix,
+      vixGapMinutes: 5,
       spxRet5m: spx,
       computedAt: '2026-04-18T15:30:00.000Z',
     });
 
     expect(output).toContain(
-      'VIX 5-min return: 0.00%  |  SPX 5-min return: 0.00%',
+      'VIX return (5 min between snapshots): 0.00%  |  SPX 5-min return: 0.00%',
     );
   });
 
-  it('renders N/A when a return is null', () => {
-    const output = formatVixDivergenceForClaude({
-      triggered: false,
-      vixRet5m: null,
-      spxRet5m: 0.0005,
-      computedAt: '2026-04-18T15:30:00.000Z',
+  describe('when a return is missing, the check could not run', () => {
+    const COULD_NOT_RUN = 'Divergence check could not run';
+
+    it('names the VIX side and prints no gap when the VIX return is null', () => {
+      const output = formatVixDivergenceForClaude({
+        triggered: false,
+        vixRet: null,
+        vixGapMinutes: null,
+        spxRet5m: 0.0005,
+        computedAt: '2026-04-18T15:30:00.000Z',
+      })!;
+
+      expect(output).toContain('VIX return: N/A  |  SPX 5-min return: +0.05%');
+      const line2 = output.split('\n')[1]!;
+      expect(line2).toContain(COULD_NOT_RUN);
+      expect(line2).toContain('no VIX return');
+      expect(line2).not.toContain('SPX');
+      expect(output).not.toContain('No divergence');
     });
-    expect(output).toContain('VIX 5-min return: N/A');
+
+    it('names the SPX side when the SPX return is null', () => {
+      const output = formatVixDivergenceForClaude({
+        triggered: false,
+        vixRet: 0.005,
+        vixGapMinutes: 5,
+        spxRet5m: null,
+        computedAt: '2026-04-18T15:30:00.000Z',
+      })!;
+
+      expect(output).toContain(
+        'VIX return (5 min between snapshots): +0.50%  |  SPX 5-min return: N/A',
+      );
+      const line2 = output.split('\n')[1]!;
+      expect(line2).toContain(COULD_NOT_RUN);
+      expect(line2).toContain('no SPX return');
+      expect(line2).not.toContain('VIX');
+      expect(output).not.toContain('No divergence');
+    });
+
+    it('names both sides when both are null', () => {
+      const output = formatVixDivergenceForClaude({
+        triggered: false,
+        vixRet: null,
+        vixGapMinutes: null,
+        spxRet5m: null,
+        computedAt: '2026-04-18T15:30:00.000Z',
+      })!;
+
+      expect(output).toContain('no VIX or SPX return');
+      expect(output).not.toContain('No divergence');
+    });
   });
 });

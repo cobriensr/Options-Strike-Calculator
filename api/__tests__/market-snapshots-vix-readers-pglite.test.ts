@@ -168,7 +168,9 @@ describe('computeVixSpxDivergence VIX side against Postgres (pglite)', () => {
     const result = await computeVixSpxDivergence(NOW);
 
     // 20.4 / 20 − 1, not 35 / 10 − 1.
-    expect(result?.vixRet5m).toBeCloseTo(0.02, 10);
+    expect(result?.vixRet).toBeCloseTo(0.02, 10);
+    // From the 15:24 slot to the 15:28 one.
+    expect(result?.vixGapMinutes).toBe(4);
   });
 
   it("uses today's latest row in each window", async () => {
@@ -179,7 +181,9 @@ describe('computeVixSpxDivergence VIX side against Postgres (pglite)', () => {
 
     const result = await computeVixSpxDivergence(NOW);
 
-    expect(result?.vixRet5m).toBeCloseTo(19.95 / 19 - 1, 10);
+    expect(result?.vixRet).toBeCloseTo(19.95 / 19 - 1, 10);
+    // The 15:29 slot against the 15:24 one.
+    expect(result?.vixGapMinutes).toBe(5);
   });
 
   it('reports the VIX return as N/A, not 0, when only another date has rows', async () => {
@@ -191,11 +195,13 @@ describe('computeVixSpxDivergence VIX side against Postgres (pglite)', () => {
     const result = await computeVixSpxDivergence(NOW);
 
     expect(result).not.toBeNull();
-    expect(result!.vixRet5m).toBeNull();
+    expect(result!.vixRet).toBeNull();
+    expect(result!.vixGapMinutes).toBeNull();
     expect(result!.triggered).toBe(false);
-    expect(formatVixDivergenceForClaude(result)).toContain(
-      'VIX 5-min return: N/A',
-    );
+    const text = formatVixDivergenceForClaude(result)!;
+    expect(text).toContain('VIX return: N/A');
+    expect(text).toContain('Divergence check could not run');
+    expect(text).not.toContain('No divergence');
   });
 
   it('returns null, dropping the section, when neither side has data for today', async () => {
@@ -353,7 +359,10 @@ describe('computeVixSpxDivergence VIX side reads by slot time (pglite)', () => {
 
     const result = await computeVixSpxDivergence(AT_1305);
 
-    expect(result?.vixRet5m).toBeCloseTo(LIVE_RET, 10);
+    expect(result?.vixRet).toBeCloseTo(LIVE_RET, 10);
+    // The 13:00 slot against the 12:55 one: the replay's slot (10:00) is not
+    // the read's, so it is not the gap's end either.
+    expect(result?.vixGapMinutes).toBe(5);
   });
 
   it('still reads a day whose live saves are all stored as backtest (2026-11-24)', async () => {
@@ -361,7 +370,8 @@ describe('computeVixSpxDivergence VIX side reads by slot time (pglite)', () => {
 
     const result = await computeVixSpxDivergence(AT_1305);
 
-    expect(result?.vixRet5m).toBeCloseTo(LIVE_RET, 10);
+    expect(result?.vixRet).toBeCloseTo(LIVE_RET, 10);
+    expect(result?.vixGapMinutes).toBe(5);
   });
 
   it.each(['pre-market', 'not a time', '25:00 PM CT', ''])(
@@ -372,7 +382,8 @@ describe('computeVixSpxDivergence VIX side reads by slot time (pglite)', () => {
 
       const result = await computeVixSpxDivergence(AT_1305);
 
-      expect(result?.vixRet5m).toBeCloseTo(LIVE_RET, 10);
+      expect(result?.vixRet).toBeCloseTo(LIVE_RET, 10);
+      expect(result?.vixGapMinutes).toBe(5);
     },
   );
 
@@ -389,7 +400,7 @@ describe('computeVixSpxDivergence VIX side reads by slot time (pglite)', () => {
 
     // 12:52 is 13 min back from 13:05, and the replay's slot is 10:00.
     expect(result).not.toBeNull();
-    expect(result!.vixRet5m).toBeNull();
+    expect(result!.vixRet).toBeNull();
   });
 
   it('drops a row whose slot is after the read, though it was saved before it', async () => {
@@ -401,7 +412,8 @@ describe('computeVixSpxDivergence VIX side reads by slot time (pglite)', () => {
 
     const result = await computeVixSpxDivergence(AT_1305);
 
-    expect(result?.vixRet5m).toBeCloseTo(LIVE_RET, 10);
+    expect(result?.vixRet).toBeCloseTo(LIVE_RET, 10);
+    expect(result?.vixGapMinutes).toBe(5);
   });
 
   it('takes the newer save when two rows share a slot', async () => {
@@ -413,16 +425,40 @@ describe('computeVixSpxDivergence VIX side reads by slot time (pglite)', () => {
 
     const result = await computeVixSpxDivergence(AT_1305);
 
-    expect(result?.vixRet5m).toBeCloseTo(33 / 21.1 - 1, 10);
+    expect(result?.vixRet).toBeCloseTo(33 / 21.1 - 1, 10);
+    expect(result?.vixGapMinutes).toBe(5);
   });
 
-  it('keeps a slot exactly 10 min before the read', async () => {
-    // 12:55 is 10 min before 13:05: the only row, so both reads take it.
-    await snapshot(TODAY, 21, ctAt(TODAY, '12:55:05'));
+  it('reads the one snapshot both reads find as no VIX return, not 0%', async () => {
+    // Saved at 12:57 and the only row: the 13:05 read and its 13:00 prior
+    // both take it, so there is no pair. The old reading was +0.00% with "No
+    // divergence", which is no reading at all.
+    await snapshot(TODAY, 21, ctAt(TODAY, '12:57:05'));
+    await spxBar(ctAt(TODAY, '12:59:00'), 6800);
+    await spxBar(ctAt(TODAY, '13:04:00'), 6801);
 
     const result = await computeVixSpxDivergence(AT_1305);
 
-    expect(result?.vixRet5m).toBeCloseTo(0, 10);
+    expect(result).not.toBeNull();
+    expect(result!.vixRet).toBeNull();
+    expect(result!.vixGapMinutes).toBeNull();
+    const text = formatVixDivergenceForClaude(result)!;
+    expect(text).toContain('VIX return: N/A');
+    expect(text).toContain('Divergence check could not run');
+    expect(text).not.toContain('No divergence');
+  });
+
+  it('keeps a slot exactly 10 min before the prior read', async () => {
+    // 12:50 is 10 min before the 13:00 prior read, which is the edge of its
+    // window; the 13:05 read's window starts at 12:55, so only the 13:03 row
+    // is its read. The pair is 13 min apart.
+    await snapshot(TODAY, 21, ctAt(TODAY, '12:50:05'));
+    await snapshot(TODAY, 21.42, ctAt(TODAY, '13:03:05'));
+
+    const result = await computeVixSpxDivergence(AT_1305);
+
+    expect(result?.vixRet).toBeCloseTo(21.42 / 21 - 1, 10);
+    expect(result?.vixGapMinutes).toBe(13);
   });
 
   it('drops a slot 11 min before the read', async () => {
@@ -435,7 +471,7 @@ describe('computeVixSpxDivergence VIX side reads by slot time (pglite)', () => {
     const result = await computeVixSpxDivergence(AT_1305);
 
     expect(result).not.toBeNull();
-    expect(result!.vixRet5m).toBeNull();
+    expect(result!.vixRet).toBeNull();
   });
 
   it("reads a row saved at the read's own instant, labelled for that instant", async () => {
@@ -446,7 +482,9 @@ describe('computeVixSpxDivergence VIX side reads by slot time (pglite)', () => {
 
     const result = await computeVixSpxDivergence(AT_1305);
 
-    expect(result?.vixRet5m).toBeCloseTo(22.05 / 21 - 1, 10);
+    expect(result?.vixRet).toBeCloseTo(22.05 / 21 - 1, 10);
+    // The 13:05 slot against the 12:55 one.
+    expect(result?.vixGapMinutes).toBe(10);
   });
 });
 

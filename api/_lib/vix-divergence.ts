@@ -1,24 +1,32 @@
 /**
  * VIX/SPX intraday divergence detector.
  *
- * Computes 5-minute returns for VIX and SPX and flags the informed-
- * positioning signal: VIX rises > 3% while SPX is essentially flat
- * (|return| < 0.1%). When this fires, institutional flow is bidding
- * protection before price moves — the "canary" pattern.
+ * Computes the SPX 5-minute return and a VIX return between two calculator
+ * snapshots, and flags the informed-positioning signal: VIX moves > 3% while
+ * SPX is essentially flat (|return| < 0.1%). When this fires, institutional
+ * flow is bidding protection before price moves — the "canary" pattern.
  *
  * Data sources:
  *   - VIX minute-bar granularity is NOT stored in the DB. The closest
  *     proxy is `market_snapshots.vix`, which is written whenever the
- *     calculator runs. When the user is actively snapshotting through
- *     the session this often produces usable paired reads; otherwise
- *     the helper returns null and the section is dropped.
+ *     calculator runs. The VIX return is the VIX at the latest snapshot
+ *     slot up to `now` over the VIX at the latest slot up to `now` − 5 min,
+ *     each at most 10 min before its own read: the newer snapshot is up to 10
+ *     min old at `now`, the older up to 15, and the two are 0 to 15 min apart,
+ *     not 5. They are 0 apart when one snapshot answers both reads; that is
+ *     no pair, so the VIX return is null, never a 0% return. The minutes
+ *     between the two slots travel on the result and the formatter prints
+ *     them. When the user is not snapshotting through the session the VIX
+ *     return is null.
  *   - SPX minute bars live in `index_candles_1m (SPX)` (1-min cadence), which
  *     gives a reliable 5-min return anchor.
  *
  * Partial data is preserved: the helper returns null only when BOTH
- * the VIX and the SPX 5-min returns are missing. When only one side
- * is available the other side's return is `null` and the formatter
- * renders "N/A" — Claude still gets the single-sided information.
+ * the VIX and the SPX returns are missing. When only one side is
+ * available the other side's return is `null`; the formatter renders
+ * "N/A" for it and says the divergence check could not run, naming the
+ * missing side — Claude still gets the single-sided figure, and never reads
+ * "No divergence" off a comparison that was not made.
  */
 
 import { getDb } from './db.js';
@@ -47,18 +55,30 @@ const SPX_STALENESS_MS = 3 * 60 * 1000; // 3 min — closed 1-min bars
 const VIX_STALENESS_MS = 10 * 60 * 1000; // 10 min — event-driven source
 
 /** Divergence trigger thresholds. */
-const VIX_MOVE_THRESHOLD = 0.03; // |VIX 5-min ret| > 3%
+const VIX_MOVE_THRESHOLD = 0.03; // |VIX ret| > 3%
 const SPX_MOVE_THRESHOLD = 0.001; // |SPX 5-min ret| < 0.1%
 
 // ── Types ─────────────────────────────────────────────────────
 
 export interface VixSpxDivergence {
   triggered: boolean;
-  /** VIX 5-min return (fraction, not percent). Null when source is missing a pair. */
-  vixRet5m: number | null;
+  /**
+   * VIX return between two calculator snapshots (fraction, not percent). The
+   * snapshots are `vixGapMinutes` apart, not 5. Null when either snapshot is
+   * missing, when both reads found the same one, or when the earlier VIX is 0.
+   */
+  vixRet: number | null;
+  /** Minutes between the two snapshots' slots. Null exactly when `vixRet` is. */
+  vixGapMinutes: number | null;
   /** SPX 5-min return (fraction, not percent). Null when source is missing a pair. */
   spxRet5m: number | null;
   computedAt: string;
+}
+
+/** A VIX reading and the slot (epoch ms) of the snapshot it came from. */
+interface VixRead {
+  vix: number;
+  slotMs: number;
 }
 
 // ── Internal helpers ──────────────────────────────────────────
@@ -97,7 +117,9 @@ async function getSpxCloseAt(at: Date): Promise<number | null> {
 }
 
 /**
- * The VIX at the latest snapshot slot in the staleness window up to `at`.
+ * The VIX at the latest snapshot slot in the staleness window up to `at`,
+ * with that slot (epoch ms): the reading's time, which the caller compares
+ * across two reads.
  *
  * Rows are ranked by their slot, the instant the `entry_time` label names on
  * the row's date (`slotMsOf`), not by `created_at`: a replay of an earlier
@@ -124,7 +146,7 @@ async function getSpxCloseAt(at: Date): Promise<number | null> {
  * its slot and drop only a row labelled ahead of its save time, which the
  * slot rule still reads by its label, so no such bound is applied.
  */
-async function getVixAt(at: Date): Promise<number | null> {
+async function getVixAt(at: Date): Promise<VixRead | null> {
   const sql = getDb();
   const atIso = at.toISOString();
   const atMs = at.getTime();
@@ -154,7 +176,7 @@ async function getVixAt(at: Date): Promise<number | null> {
   }
   if (best == null) return null;
   const v = Number.parseFloat(String(best.vix));
-  return Number.isFinite(v) ? v : null;
+  return Number.isFinite(v) ? { vix: v, slotMs: best.slotMs } : null;
 }
 
 // ── Public API ────────────────────────────────────────────────
@@ -162,11 +184,15 @@ async function getVixAt(at: Date): Promise<number | null> {
 /**
  * Compute the VIX/SPX divergence flag as of `now`.
  *
- * Returns null only when BOTH VIX and SPX 5-min returns cannot be
+ * Returns null only when BOTH the VIX and SPX returns cannot be
  * computed. Partial data is preserved — if one side is missing, that
  * side's return is null in the result and the formatter renders
  * "N/A" for it. `triggered` only fires when both sides are available
  * because the divergence definition requires comparing the two.
+ *
+ * The VIX return needs two different snapshots: when the read at `now` and the
+ * read 5 min earlier land on the same slot there is no pair, and the VIX
+ * return is null (not a 0% return that reads as "no divergence").
  */
 export async function computeVixSpxDivergence(
   now: Date,
@@ -180,10 +206,17 @@ export async function computeVixSpxDivergence(
     getSpxCloseAt(prior),
   ]);
 
-  const vixRet5m =
-    vixNow != null && vixPrior != null && vixPrior !== 0
-      ? vixNow / vixPrior - 1
+  const vixPair =
+    vixNow != null &&
+    vixPrior != null &&
+    vixNow.slotMs !== vixPrior.slotMs &&
+    vixPrior.vix !== 0
+      ? { now: vixNow, prior: vixPrior }
       : null;
+  const vixRet = vixPair ? vixPair.now.vix / vixPair.prior.vix - 1 : null;
+  const vixGapMinutes = vixPair
+    ? (vixPair.now.slotMs - vixPair.prior.slotMs) / 60_000
+    : null;
   const spxRet5m =
     spxNow != null && spxPrior != null && spxPrior !== 0
       ? spxNow / spxPrior - 1
@@ -191,17 +224,18 @@ export async function computeVixSpxDivergence(
 
   // If BOTH series failed, return null so the orchestrator drops the
   // section entirely — there's nothing to say.
-  if (vixRet5m == null && spxRet5m == null) return null;
+  if (vixRet == null && spxRet5m == null) return null;
 
   const triggered =
-    vixRet5m != null &&
+    vixRet != null &&
     spxRet5m != null &&
-    Math.abs(vixRet5m) > VIX_MOVE_THRESHOLD &&
+    Math.abs(vixRet) > VIX_MOVE_THRESHOLD &&
     Math.abs(spxRet5m) < SPX_MOVE_THRESHOLD;
 
   return {
     triggered,
-    vixRet5m,
+    vixRet,
+    vixGapMinutes,
     spxRet5m,
     computedAt: now.toISOString(),
   };
@@ -215,14 +249,34 @@ const formatPct = (v: number | null): string =>
 /**
  * Format the divergence result for injection into the analyze prompt.
  * Returns null when the input is null.
+ *
+ * Line 1 labels the VIX return with the real gap between its two snapshots.
+ * Line 2 says "No divergence" only when both returns were compared: a missing
+ * return means the check could not run, and the line names the missing side.
  */
 export function formatVixDivergenceForClaude(
   d: VixSpxDivergence | null,
 ): string | null {
   if (!d) return null;
-  const line1 = `VIX 5-min return: ${formatPct(d.vixRet5m)}  |  SPX 5-min return: ${formatPct(d.spxRet5m)}`;
-  const line2 = d.triggered
-    ? 'DIVERGENCE TRIGGERED — VIX > 3% while SPX < 0.1%. Informed positioning ahead of price move.'
-    : 'No divergence — VIX and SPX moves are consistent with each other.';
-  return `${line1}\n  ${line2}`;
+  const vixLabel =
+    d.vixGapMinutes == null
+      ? 'VIX return'
+      : `VIX return (${d.vixGapMinutes} min between snapshots)`;
+  const line1 = `${vixLabel}: ${formatPct(d.vixRet)}  |  SPX 5-min return: ${formatPct(d.spxRet5m)}`;
+  return `${line1}\n  ${verdictLine(d)}`;
+}
+
+/** The second line: the trigger banner, the could-not-run notice, or the all-clear. */
+function verdictLine(d: VixSpxDivergence): string {
+  if (d.triggered) {
+    return 'DIVERGENCE TRIGGERED — |VIX return| > 3% while |SPX 5-min return| < 0.1%. Informed positioning ahead of price move.';
+  }
+  const missing = [
+    d.vixRet == null ? 'VIX' : null,
+    d.spxRet5m == null ? 'SPX' : null,
+  ].filter((side) => side != null);
+  if (missing.length > 0) {
+    return `Divergence check could not run — no ${missing.join(' or ')} return, so there is no reading either way.`;
+  }
+  return 'No divergence — VIX and SPX moves are consistent with each other.';
 }
