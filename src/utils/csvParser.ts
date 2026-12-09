@@ -7,6 +7,9 @@ const MAX_ROWS = 15_000;
 const MIN_VIX = 0;
 const MAX_VIX = 200;
 
+/** The only key shape the VIX map holds, matching `vixData[selectedDate]`. */
+const DATE_KEY = /^\d{4}-\d{2}-\d{2}$/;
+
 /**
  * Parses a VIX OHLC CSV string into a date-keyed map.
  * Handles both YYYY-MM-DD and MM/DD/YYYY date formats.
@@ -16,6 +19,9 @@ const MAX_VIX = 200;
  *   - Caps at MAX_ROWS (15,000) to prevent memory issues
  *   - Rejects values outside [0, 200] (historical VIX max ~82)
  *   - Rejects Infinity values from malformed numeric strings
+ *   - Skips a row whose date cell does not end up as YYYY-MM-DD (`03/11`,
+ *     `2024/03/04`, a `Total` footer), so it never becomes a map key that
+ *     the upload label counts and the cache stores
  */
 export function parseVixCSV(csvText: string): VIXDataMap {
   const lines = csvText.trim().split('\n');
@@ -70,6 +76,8 @@ export function parseVixCSV(csvText: string): VIXDataMap {
         dateKey = year + '-' + m.padStart(2, '0') + '-' + d.padStart(2, '0');
       }
     }
+
+    if (!DATE_KEY.test(dateKey)) continue;
 
     const parseCol = (idx: number): number | null => {
       if (idx < 0) return null;

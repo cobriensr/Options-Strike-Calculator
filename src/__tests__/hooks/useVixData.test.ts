@@ -33,6 +33,7 @@ import {
 } from '../../utils/vixStorage';
 
 import { captureUnlessAuth } from '../../lib/sentry-helpers';
+import { parseVixCSV } from '../../utils/csvParser';
 
 const mockedCapture = vi.mocked(captureUnlessAuth);
 const mockedLoadCached = vi.mocked(loadCachedVixData);
@@ -898,5 +899,241 @@ describe('useVixData', () => {
     });
 
     fetchSpy.mockRestore();
+  });
+
+  // --------------------------------------------------------
+  // A day whose open or close is null still publishes its OHLC, but fills no
+  // VIX input from the missing field
+  // --------------------------------------------------------
+  describe('null open or close', () => {
+    /** Pick `date`, then let every effect (and the API answer) settle. */
+    async function pickAndSettle(
+      view: ReturnType<typeof renderWith>,
+      date: string,
+    ) {
+      await waitFor(() => expect(view.result.current.vixDataLoaded).toBe(true));
+      act(() => {
+        view.result.current.setSelectedDate(date);
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+
+    it('a static entry with no open (before 1 PM ET) publishes the OHLC and fills nothing', async () => {
+      const entry = { open: null, high: 20.1, low: 17.8, close: 19.2 };
+      mockedLoadCached.mockReturnValue({
+        data: { '2026-03-11': entry },
+        source: 't',
+      });
+      // Today is not in the map, so the hook asks the API for it first.
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue({ ok: false, status: 500 } as Response);
+      const setVixInput = vi.fn();
+
+      const view = renderWith({ setVixInput });
+      await pickAndSettle(view, '2026-03-11');
+
+      expect(view.result.current.vixOHLC).toEqual(entry);
+      expect(setVixInput).not.toHaveBeenCalled();
+      fetchSpy.mockRestore();
+    });
+
+    it('an API answer with no open or close publishes the OHLC and fills nothing (smart field)', async () => {
+      mockedLoadCached.mockReturnValue({ data: mockVixMap, source: 'test' });
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          open: null,
+          high: 21.5,
+          low: 19.5,
+          close: null,
+          count: 2,
+        }),
+      } as Response);
+      const setVixInput = vi.fn();
+
+      const view = renderWith({ setVixInput });
+      await pickAndSettle(view, '2026-03-26');
+
+      expect(view.result.current.vixOHLC).toEqual({
+        open: null,
+        high: 21.5,
+        low: 19.5,
+        close: null,
+      });
+      expect(setVixInput).not.toHaveBeenCalled();
+      fetchSpy.mockRestore();
+    });
+
+    it('an explicit field that is null fills nothing, and the smart fill before it stands', async () => {
+      mockedLoadCached.mockReturnValue({ data: mockVixMap, source: 'test' });
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          open: 20,
+          high: null,
+          low: 19.5,
+          close: 21,
+          count: 2,
+        }),
+      } as Response);
+      const setVixInput = vi.fn();
+
+      const view = renderWith({ setVixInput });
+      await pickAndSettle(view, '2026-03-26');
+      // The smart pick (10 AM ET: the open) filled the input. The mocked
+      // answer also lands for today's date first, so count rather than assume.
+      const callsBeforeSwitch = setVixInput.mock.calls.length;
+      expect(callsBeforeSwitch).toBeGreaterThan(0);
+      expect(setVixInput.mock.calls.every(([v]) => v === '20.00')).toBe(true);
+
+      act(() => {
+        view.result.current.setVixOHLCField('high');
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+      // The high is null, so the switch writes nothing.
+      expect(view.result.current.vixOHLCField).toBe('high');
+      expect(setVixInput).toHaveBeenCalledTimes(callsBeforeSwitch);
+      fetchSpy.mockRestore();
+    });
+  });
+
+  // --------------------------------------------------------
+  // API failures that must not reach Sentry
+  // --------------------------------------------------------
+  describe('API fallback: aborted and superseded requests', () => {
+    beforeEach(() => {
+      mockedLoadCached.mockReturnValue({ data: mockVixMap, source: 'test' });
+    });
+
+    it('does not capture an AbortError rejection that arrives while the request is still current', async () => {
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockRejectedValue(new DOMException('aborted', 'AbortError'));
+
+      const { result } = renderWith();
+      await waitFor(() => expect(result.current.vixDataLoaded).toBe(true));
+      act(() => {
+        result.current.setSelectedDate('2026-03-26');
+      });
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+      expect(mockedCapture).not.toHaveBeenCalled();
+      expect(result.current.vixOHLC).toBeNull();
+      fetchSpy.mockRestore();
+    });
+
+    it('drops the failure of a request superseded by a date change', async () => {
+      let rejectFirst: (e: unknown) => void = () => {};
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockReturnValueOnce(
+          new Promise<Response>((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+        )
+        .mockResolvedValue({ ok: false, status: 500 } as Response);
+
+      const { result } = renderWith();
+      await waitFor(() => expect(result.current.vixDataLoaded).toBe(true));
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+      // The date change aborts request 1 and starts request 2.
+      act(() => {
+        result.current.setSelectedDate('2026-03-27');
+      });
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2));
+
+      await act(async () => {
+        rejectFirst(new Error('late'));
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+      expect(mockedCapture).not.toHaveBeenCalled();
+      fetchSpy.mockRestore();
+    });
+  });
+
+  // --------------------------------------------------------
+  // Upload guards
+  // --------------------------------------------------------
+  describe('file upload guards', () => {
+    function uploadEvent(file: File) {
+      return {
+        target: { files: [file] },
+      } as unknown as React.ChangeEvent<HTMLInputElement>;
+    }
+
+    it('ignores a file over 10 MB without reading or parsing it', async () => {
+      const { result } = renderWith();
+      const file = new File(['x'], 'big.csv');
+      Object.defineProperty(file, 'size', { value: 10 * 1024 * 1024 + 1 });
+      const textSpy = vi.spyOn(file, 'text');
+
+      await act(async () => {
+        await result.current.handleFileUpload(uploadEvent(file));
+      });
+
+      expect(textSpy).not.toHaveBeenCalled();
+      expect(parseVixCSV).not.toHaveBeenCalled();
+      expect(mockedCache).not.toHaveBeenCalled();
+      expect(result.current.vixDataLoaded).toBe(false);
+    });
+
+    it('a file that parses to no rows changes nothing', async () => {
+      vi.mocked(parseVixCSV).mockReturnValueOnce({});
+      const { result } = renderWith();
+      const file = new File(['Date,Open,High,Low,Close\n'], 'empty.csv');
+
+      await act(async () => {
+        await result.current.handleFileUpload(uploadEvent(file));
+      });
+
+      expect(parseVixCSV).toHaveBeenCalledTimes(1);
+      expect(mockedCache).not.toHaveBeenCalled();
+      expect(result.current.vixDataSource).toBe('');
+      expect(result.current.vixDataLoaded).toBe(false);
+    });
+
+    it('counts, merges and caches only the rows with a valid date', async () => {
+      // Real parser for this one call: the label counts the parser's keys, so
+      // a footer or malformed date row must never reach it.
+      const actual = await vi.importActual<
+        typeof import('../../utils/csvParser')
+      >('../../utils/csvParser');
+      vi.mocked(parseVixCSV).mockImplementationOnce(actual.parseVixCSV);
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue({ ok: false, status: 404 } as Response);
+      const { result } = renderWith();
+      const csv = [
+        'Date,Open,High,Low,Close',
+        '2026-03-11,18.5,20.1,17.8,19.2',
+        '03/11,1,2,3,4',
+        'Total,,,,',
+      ].join('\n');
+
+      await act(async () => {
+        await result.current.handleFileUpload(
+          uploadEvent(new File([csv], 'vix.csv')),
+        );
+      });
+
+      const valid = { open: 18.5, high: 20.1, low: 17.8, close: 19.2 };
+      expect(result.current.vixDataSource).toBe('1 days');
+      expect(result.current.vixData).toEqual({ '2026-03-11': valid });
+      expect(mockedCache).toHaveBeenCalledWith(
+        { '2026-03-11': valid },
+        '1 days',
+      );
+      fetchSpy.mockRestore();
+    });
   });
 });
