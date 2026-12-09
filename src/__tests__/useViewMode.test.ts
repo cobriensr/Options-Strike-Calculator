@@ -82,6 +82,27 @@ describe('useViewMode', () => {
     expect(result.current.view).toBe('calculator');
   });
 
+  it('falls back to the calculator view when there is no location at all', () => {
+    // Defensive: a browser always has location.hash. Replace `location` for
+    // this one render and restore the real descriptor in a finally, because
+    // the file's beforeEach calls history.replaceState.
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    Object.defineProperty(globalThis, 'location', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const { result } = renderHook(() => useViewMode());
+      expect(result.current.view).toBe('calculator');
+    } finally {
+      Object.defineProperty(globalThis, 'location', original!);
+    }
+    // The real location is back: a #alerts hash is read again.
+    history.replaceState(null, '', '/#alerts');
+    expect(renderHook(() => useViewMode()).result.current.view).toBe('alerts');
+  });
+
   it('removes both hashchange and popstate listeners on unmount', () => {
     const removeSpy = vi.spyOn(window, 'removeEventListener');
     const { unmount } = renderHook(() => useViewMode());

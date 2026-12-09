@@ -14,6 +14,7 @@ import { ToastContext } from '../../hooks/useToast';
 import { useTrackerAlerts } from '../../hooks/useTrackerAlerts';
 import type { TrackerAlert } from '../../components/Tracker/types';
 import { getAccessMode } from '../../utils/auth';
+import { deferred } from '../helpers/deferred';
 
 vi.mock('../../utils/auth', () => ({
   getAccessMode: vi.fn(() => 'owner' as const),
@@ -320,5 +321,136 @@ describe('useTrackerAlerts — ack access and failures', () => {
       'error',
     );
     expect(result.current.data).toHaveLength(1);
+  });
+});
+
+describe('useTrackerAlerts — failed and superseded refreshes', () => {
+  // `fetchMock` ignores the abort signal, so a superseded refresh needs two
+  // deferred fetches. The mount effect runs refresh #1; calling `refresh()`
+  // again aborts #1's controller and starts #2.
+  it('surfaces a non-2xx unread response as "HTTP 500" and keeps the list empty', async () => {
+    const show = vi.fn();
+    fetchMock.mockResolvedValueOnce(jsonResponse({}, 500));
+    const { result } = renderHook(() => useTrackerAlerts({ enabled: true }), {
+      wrapper: makeWrapper(show),
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.error).toBe('HTTP 500');
+    expect(result.current.data).toEqual([]);
+    expect(show).not.toHaveBeenCalled();
+  });
+
+  it('ignores an AbortError rejection: no error is shown and loading still clears', async () => {
+    const show = vi.fn();
+    fetchMock.mockRejectedValueOnce(new DOMException('aborted', 'AbortError'));
+    const { result } = renderHook(() => useTrackerAlerts({ enabled: true }), {
+      wrapper: makeWrapper(show),
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.error).toBeNull();
+    expect(result.current.data).toEqual([]);
+  });
+
+  it('a superseded refresh that fails neither sets an error nor ends loading', async () => {
+    const show = vi.fn();
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    fetchMock
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const { result } = renderHook(() => useTrackerAlerts({ enabled: true }), {
+      wrapper: makeWrapper(show),
+    });
+    // Refresh #2 aborts refresh #1 and stays pending on `second`.
+    let refresh2!: Promise<void>;
+    act(() => {
+      refresh2 = result.current.refresh();
+    });
+    await act(async () => {
+      first.reject(new Error('stale'));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // The stale failure neither shows an error nor ends the newer load.
+    expect(result.current.error).toBeNull();
+    expect(result.current.loading).toBe(true);
+    await act(async () => {
+      second.resolve(jsonResponse({ alerts: [], count: 0 }));
+      await refresh2;
+    });
+    expect(result.current.loading).toBe(false);
+    expect(result.current.error).toBeNull();
+    expect(result.current.data).toEqual([]);
+  });
+
+  it('a late response from a superseded refresh does not overwrite the newer one', async () => {
+    const show = vi.fn();
+    const firstJson = deferred<unknown>();
+    const second = deferred<Response>();
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => firstJson.promise,
+      } as Response)
+      .mockReturnValueOnce(second.promise);
+    const { result } = renderHook(() => useTrackerAlerts({ enabled: true }), {
+      wrapper: makeWrapper(show),
+    });
+    // Let refresh #1 reach its pending res.json().
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    let refresh2!: Promise<void>;
+    await act(async () => {
+      refresh2 = result.current.refresh();
+      second.resolve(
+        jsonResponse({ alerts: [makeAlert({ id: 8 })], count: 1 }),
+      );
+      await refresh2;
+    });
+    expect(result.current.data.map((a) => a.id)).toEqual([8]);
+    // The stale body arrives after #2 has already been applied.
+    await act(async () => {
+      firstJson.resolve({ alerts: [makeAlert({ id: 9 })], count: 1 });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(result.current.data.map((a) => a.id)).toEqual([8]);
+    // #2 was the seeding fetch (the stale one never flipped the first-fetch
+    // flag), so neither alert produced a toast.
+    expect(show).not.toHaveBeenCalled();
+  });
+
+  it('swallows a rejecting ack from the toast action and still selects the contract', async () => {
+    const show = vi.fn();
+    const onSelectContract = vi.fn();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ alerts: [], count: 0 }))
+      .mockResolvedValueOnce(jsonResponse({ alerts: [makeAlert()], count: 1 }));
+    const { result } = renderHook(
+      () => useTrackerAlerts({ enabled: true, onSelectContract }),
+      { wrapper: makeWrapper(show) },
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await act(async () => {
+      await result.current.refresh();
+    });
+    const opts = show.mock.calls[0]?.[2] as { onClick?: () => void };
+    // ack() only catches the POST failure; a throw before its try block
+    // (here, reading the access mode) rejects the promise the click handler
+    // gets back.
+    vi.mocked(getAccessMode).mockImplementationOnce(() => {
+      throw new Error('mode failed');
+    });
+    await act(async () => {
+      opts.onClick?.();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(onSelectContract).toHaveBeenCalledWith(42);
+    // The alert stays (ack never reached its setData) and no ack POST went
+    // out; the only toast is the alert itself. A missing `.catch` would
+    // surface as an unhandled rejection, which fails the run.
+    expect(result.current.data).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(show).toHaveBeenCalledTimes(1);
   });
 });
