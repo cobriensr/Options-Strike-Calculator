@@ -30,7 +30,11 @@ export interface PeriscopeLotteryFire {
   eventStrike: number;
   /** Recommended trade strike: event_strike +/- 50 pts */
   tradeStrike: number;
-  /** SPX spot at event time (from index_candles_1m) */
+  /**
+   * SPX spot at event time: the closed-bar price from `index_price_at` (the
+   * close of the last closed regular-session bar, or the 09:30 ET open in the
+   * session's first minute). It can lag the slot by up to a minute.
+   */
   spotAtEvent: number;
   /** |event_strike - spot_at_event|. Filter requires >=15 (I) / >=10 (L). */
   strikeDist: number;

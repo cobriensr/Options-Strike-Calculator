@@ -229,7 +229,7 @@ describe('GET /api/periscope-exposure', () => {
     // (the prev/next stepper depends on this — HH:MM truncates seconds
     // and at-or-before would otherwise skip the intended slot).
     mockSql
-      // fetchSpxSpot — at-or-before asOf
+      // fetchSpxSpot — the closed-bar price at asOf
       .mockResolvedValueOnce([{ close: '7388.07' }])
       // fetchAvailableSlots
       .mockResolvedValueOnce([

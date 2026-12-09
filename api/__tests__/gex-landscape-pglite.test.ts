@@ -36,7 +36,7 @@ import { applyMigration, neonOverPglite } from './pglite-migrations';
 
 const { holder, mockSpot } = vi.hoisted(() => ({
   holder: { sql: null as unknown },
-  mockSpot: vi.fn<(date: string, asOf?: string) => Promise<number | null>>(),
+  mockSpot: vi.fn<(date: string, asOf: string) => Promise<number | null>>(),
 }));
 
 vi.mock('../_lib/db.js', () => ({

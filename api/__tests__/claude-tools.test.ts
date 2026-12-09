@@ -840,6 +840,8 @@ describe('executeDbTool — get_spx_candles closed bars', () => {
   });
 
   it('passes an asOf that does not parse through as it is', async () => {
+    // Pins the helper's pass-through contract only: a production asOf always
+    // parses, so this is not a safe end-to-end path for a malformed asOf.
     const result = await run({}, 'not-a-date');
 
     expect(result.is_error).toBeFalsy();

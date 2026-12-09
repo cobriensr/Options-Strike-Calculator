@@ -56,7 +56,9 @@ export interface SpxCandle1m {
  * @param db - Neon query function
  * @param date - Trading date (YYYY-MM-DD)
  * @param from - Optional ISO UTC lower bound
- * @param to - Optional ISO UTC upper bound (already clamped to asOf by caller)
+ * @param to - Optional ISO UTC upper bound (the caller clamps it to the last
+ *   bar closed by asOf, which is `asOf - 60 s`, so a bar still forming at asOf
+ *   is never read)
  * @returns Candle rows ordered by timestamp ASC, max CANDLE_LIMIT rows
  */
 export async function getSpxCandles(
