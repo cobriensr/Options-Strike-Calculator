@@ -38,6 +38,10 @@ export function findStrikeRow(
  * The UW API returns values that are already dollar-weighted (they
  * include the full gamma × OI × 100 shares × spot² × 0.01 calculation).
  * So these fields are used directly without further scaling.
+ *
+ * The switch has no `default`: TypeScript (TS2366, "lacks ending return
+ * statement") fails the build when a `Mode` member is added and not handled
+ * here or in `computePutGex`.
  */
 export function computeCallGex(row: GexStrikeRow, mode: Mode): number {
   switch (mode) {
@@ -47,10 +51,6 @@ export function computeCallGex(row: GexStrikeRow, mode: Mode): number {
       return row.callGammaVol;
     case 'dir':
       return row.callGammaAsk + row.callGammaBid;
-    default: {
-      const _exhaustive: never = mode;
-      return _exhaustive;
-    }
   }
 }
 
@@ -63,10 +63,6 @@ export function computePutGex(row: GexStrikeRow, mode: Mode): number {
       return row.putGammaVol;
     case 'dir':
       return row.putGammaAsk + row.putGammaBid;
-    default: {
-      const _exhaustive: never = mode;
-      return _exhaustive;
-    }
   }
 }
 

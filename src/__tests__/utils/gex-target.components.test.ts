@@ -9,6 +9,10 @@ import {
   priceConfirm,
   proximity,
 } from '../../utils/gex-target';
+// `median` is not part of the barrel: it is exported from scorers.ts only for
+// its own table test (coverage-gaps spec 2026-12-06, "Fallbacks stay": a pure
+// private helper may be exported).
+import { median } from '../../utils/gex-target/scorers';
 import type {
   MagnetFeatures,
   PriceMovementContext,
@@ -567,6 +571,43 @@ describe('dominance', () => {
 });
 
 // ── clarity (C.3.5) ──────────────────────────────────────────
+
+describe('median', () => {
+  const table: Array<[string, number[], number]> = [
+    ['an empty list', [], 0],
+    ['one value', [7], 7],
+    ['an odd count, unsorted', [3, 1, 2], 2],
+    ['an even count: the mean of the two middle values', [4, 1, 3, 2], 2.5],
+    ['two values', [1, 3], 2],
+    ['negative values', [-5, -1, -3], -3],
+    ['ties', [2, 2, 2, 2], 2],
+  ];
+  it.each(table)('is the median of %s', (_label, values, expected) => {
+    expect(median(values)).toBe(expected);
+  });
+
+  it('leaves the input unsorted (sorts a copy)', () => {
+    const values = [3, 1, 2];
+    median(values);
+    expect(values).toEqual([3, 1, 2]);
+  });
+
+  // A hole (an element missing at run time, here cast in) reads as 0, not
+  // NaN. Array#sort puts it last, so a one-value list and the two middle
+  // slots of a pair are the places it can land.
+  const holes: Array<[string, Array<number | undefined>, number]> = [
+    ['a lone hole', [undefined], 0],
+    ['a pair of holes', [undefined, undefined], 0],
+    [
+      'a hole beside a value (the upper middle is the hole)',
+      [1, undefined],
+      0.5,
+    ],
+  ];
+  it.each(holes)('reads %s as 0 in the sum', (_label, values, expected) => {
+    expect(median(values as unknown as number[])).toBe(expected);
+  });
+});
 
 describe('clarity', () => {
   it('returns 1.0 when callRatio is +1 (100% call volume)', () => {

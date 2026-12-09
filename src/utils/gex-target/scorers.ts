@@ -101,11 +101,9 @@ export function flowConfluence(features: MagnetFeatures): number {
   }
 
   // Renormalize: the surviving weights must sum to 1 so a partial
-  // horizon set doesn't systematically under-score vs the full set.
+  // horizon set doesn't systematically under-score vs the full set. Every
+  // FLOW_WEIGHTS entry is positive, so the total is positive.
   const totalWeight = available.reduce((acc, a) => acc + a.weight, 0);
-  if (totalWeight === 0) {
-    return 0;
-  }
 
   let weightedPct = 0;
   for (const a of available) {
@@ -324,17 +322,18 @@ export function proximity(features: MagnetFeatures): number {
 // ── Internal helpers ──────────────────────────────────────────────────
 
 /**
- * Median of a non-empty numeric array. Uses the "average of two middle
- * elements" convention for even-length inputs. Returns 0 for an empty
- * input so the `dominance` caller doesn't have to branch twice (it
- * already guards the empty case).
+ * Median of a numeric array. Uses the "average of two middle elements"
+ * convention for even-length inputs. Returns 0 for an empty input (the
+ * two middle reads fall back to 0), so the `dominance` caller doesn't have
+ * to branch twice (it already guards the empty case). A hole in `values`
+ * (an element that is missing at run time) reads as 0 rather than NaN.
  *
- * Not exported — this is an internal helper for `dominance`.
+ * Exported only for its own table test (coverage-gaps spec 2026-12-06,
+ * "Fallbacks stay": a pure private helper may be exported). It is pure and
+ * holds no state; the one production caller is `dominance`, and it is not
+ * re-exported from the barrel.
  */
-function median(values: number[]): number {
-  if (values.length === 0) {
-    return 0;
-  }
+export function median(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   if (sorted.length % 2 === 0) {

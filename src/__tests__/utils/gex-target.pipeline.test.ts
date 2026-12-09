@@ -1,6 +1,7 @@
 // @vitest-environment node
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
+  assignWallSide,
   computeGexTarget,
   extractFeatures,
   GEX_TARGET_CONFIG,
@@ -13,6 +14,8 @@ import type {
   GexStrikeRow,
   MagnetFeatures,
   PriceMovementContext,
+  Tier,
+  WallSide,
 } from '../../utils/gex-target';
 
 // ── Fixture builders ────────────────────────────────────────────────
@@ -186,6 +189,27 @@ describe('extractFeatures', () => {
     const below = extractFeatures(snapshots, 'oi', 4975);
     expect(above.distFromSpot).toBe(25);
     expect(below.distFromSpot).toBe(-25);
+  });
+
+  // `toLocaleString` is the platform call that turns the stamp into a clock
+  // time. A string with no ":" (a platform quirk, stubbed here: the real call
+  // always has one) leaves no minute part, and the minute reads as 0, not NaN.
+  it('reads a clock time with no minute part as minute 0 (stubbed toLocaleString)', () => {
+    const snapshot = makeSnapshot('2026-04-08T20:00:00Z', 5000, [
+      makeRow({ strike: 5000, callGammaOi: 1e6 }),
+    ]);
+    const spy = vi
+      .spyOn(Date.prototype, 'toLocaleString')
+      .mockReturnValueOnce('14');
+    let features;
+    try {
+      features = extractFeatures([snapshot, snapshot], 'oi', 5000);
+    } finally {
+      spy.mockRestore();
+    }
+    // Hour 14 and minute 0: (14 - 12) * 60 = 120. A NaN minute would stay NaN
+    // through the clamp.
+    expect(features.minutesAfterNoonCT).toBe(120);
   });
 
   it('clamps minutesAfterNoonCT to 0 at 10:00 AM CT', () => {
@@ -385,6 +409,63 @@ describe('extractFeatures', () => {
     // the assertion that proves `delta / |prior|` vs `delta / prior`.
     expect(growingF.deltaPct_1m).toBeGreaterThan(0);
     expect(shrinkingF.deltaPct_1m).toBeLessThan(0);
+  });
+
+  it('leaves a horizon null when its prior snapshot has no row for the strike (new listing), without touching the others', () => {
+    // 7 snapshots, latest index 6. The 1-minute prior (index 5) has strike
+    // 5000; the 5-minute prior (index 1) was taken before it listed.
+    const snapshots = makeHistory(7, 5000, (i) =>
+      i < 4
+        ? [makeRow({ strike: 5005, callGammaOi: 2e6 })]
+        : [makeRow({ strike: 5000, callGammaOi: (i + 1) * 1e6 })],
+    );
+    const features = extractFeatures(snapshots, 'oi', 5000);
+
+    expect(features.deltaGex_1m).toBe(1e6);
+    expect(features.prevGexDollars_1m).toBe(6e6);
+    expect(features.deltaGex_5m).toBeNull();
+    expect(features.prevGexDollars_5m).toBeNull();
+    expect(features.deltaPct_5m).toBeNull();
+  });
+
+  it('leaves a horizon null when its prior snapshot is missing from the sequence', () => {
+    // A hole in the array (cast in: the type says every element exists) at
+    // the 5-minute prior, index 1 of 7. The 1-minute horizon still reads.
+    const snapshots = makeHistory(7, 5000, (i) => [
+      makeRow({ strike: 5000, callGammaOi: (i + 1) * 1e6 }),
+    ]);
+    snapshots[1] = undefined as unknown as GexSnapshot;
+    const features = extractFeatures(snapshots, 'oi', 5000);
+
+    expect(features.deltaGex_1m).toBe(1e6);
+    expect(features.deltaGex_5m).toBeNull();
+    expect(features.prevGexDollars_5m).toBeNull();
+    expect(features.deltaPct_5m).toBeNull();
+  });
+
+  it('throws when the last element of the sequence is missing', () => {
+    const snapshots = [undefined as unknown as GexSnapshot];
+    expect(() => extractFeatures(snapshots, 'oi', 5000)).toThrow(
+      /failed to read latest snapshot/,
+    );
+  });
+});
+
+describe('assignWallSide', () => {
+  it.each<[Tier, number, WallSide]>([
+    ['HIGH', 1, 'CALL'],
+    ['MEDIUM', 1e-9, 'CALL'],
+    ['HIGH', -1, 'PUT'],
+    ['LOW', -1e-9, 'PUT'],
+    // Zero or NaN gamma has no wall side, whatever the tier.
+    ['HIGH', 0, 'NEUTRAL'],
+    ['LOW', 0, 'NEUTRAL'],
+    ['MEDIUM', Number.NaN, 'NEUTRAL'],
+    // A churning strike never shows a wall label, whatever the gamma.
+    ['NONE', 5, 'NEUTRAL'],
+    ['NONE', -5, 'NEUTRAL'],
+  ])('tier %s with gexDollars %s is %s', (tier, gexDollars, expected) => {
+    expect(assignWallSide(tier, gexDollars)).toBe(expected);
   });
 });
 
@@ -718,6 +799,81 @@ describe('scoreMode', () => {
     const result = scoreMode(snapshots, 'oi');
     expect(result.target).toBeNull();
     expect(result.leaderboard).toEqual([]);
+  });
+
+  it('returns empty TargetScore when the last element of the sequence is missing', () => {
+    // Two elements pass the length check; the last is a hole (cast in: the
+    // type says every element exists), so there is no latest snapshot.
+    const first = makeHistory(1, 5000, () => [
+      makeRow({ strike: 5000, callGammaOi: 1e6 }),
+    ])[0]!;
+    const result = scoreMode(
+      [first, undefined as unknown as GexSnapshot],
+      'oi',
+    );
+    expect(result.target).toBeNull();
+    expect(result.leaderboard).toEqual([]);
+  });
+
+  it('reads a missing earlier snapshot as "spot did not move" for the price-movement context', () => {
+    // 7 snapshots; the spot at offsets 1, 3 and 5 (indexes 5, 3, 1) is
+    // missing, and the strike sits 10 pts below a spot of 5010. If the
+    // missing spots read as 0 the board would look like a 5010-pt rally; they
+    // read as the latest spot instead, so no spot moved and priceConfirm is 0.
+    // The reference history fills the same slots with snapshots at the latest
+    // spot (no strikes, so every prior row is missing too): same answer.
+    const missing = new Set([1, 3, 5]);
+    const full = makeHistory(7, 5010, () => [
+      makeRow({ strike: 5000, price: 5010, callGammaOi: 1e6 }),
+    ]);
+    const holey = full.map((snapshot, i) =>
+      missing.has(i) ? (undefined as unknown as GexSnapshot) : snapshot,
+    );
+    const filled = full.map((snapshot, i) =>
+      missing.has(i) ? { ...snapshot, strikes: [] } : snapshot,
+    );
+
+    const result = scoreMode(holey, 'oi');
+    expect(result.leaderboard).toHaveLength(1);
+    expect(result.leaderboard[0]?.components.priceConfirm).toBe(0);
+    expect(result).toEqual(scoreMode(filled, 'oi'));
+  });
+
+  describe('price-movement context with no latest snapshot', () => {
+    // A strike above a spot that rose one point a minute for 7 minutes.
+    function risingHistory(): GexSnapshot[] {
+      return makeHistory(7, 5000, () => [
+        makeRow({ strike: 5020, callGammaOi: 1e6 }),
+      ]).map((snapshot, i) => ({ ...snapshot, price: 5000 + i }));
+    }
+
+    it('confirms the move toward the strike when the history reads normally (control)', () => {
+      const result = scoreMode(risingHistory(), 'oi');
+      expect(result.leaderboard).toHaveLength(1);
+      expect(result.leaderboard[0]?.components.priceConfirm).toBeGreaterThan(0);
+    });
+
+    // `scoreMode` reads the latest snapshot, then the price-movement helper
+    // reads it again. `Array.prototype.at` is stubbed to give the first read
+    // the real snapshot and the second read nothing (the helper's own guard,
+    // which no real sequence reaches), so the board scores with every spot
+    // move at 0.
+    it('scores with no spot move when the helper finds no latest snapshot (stubbed Array.prototype.at)', () => {
+      const snapshots = risingHistory();
+      const latest = snapshots.at(-1);
+      const spy = vi
+        .spyOn(Array.prototype, 'at')
+        .mockReturnValueOnce(latest)
+        .mockReturnValueOnce(undefined);
+      let result;
+      try {
+        result = scoreMode(snapshots, 'oi');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(result.leaderboard).toHaveLength(1);
+      expect(result.leaderboard[0]?.components.priceConfirm).toBe(0);
+    });
   });
 
   it('picks the dominant growing strike as the target', () => {
