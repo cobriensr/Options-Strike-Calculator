@@ -41,7 +41,10 @@ function fetchInterpolatedIv(
  * Format IV term structure for Claude context injection.
  *
  * Outputs a table with DTE, annualized IV, implied move %, and 1y percentile.
- * Highlights the 0DTE row as the direct calibration check against VIX1D-derived σ.
+ * When `calculatorSigma` is given, adds a σ calibration line that compares the
+ * 0DTE row's annualized IV with the calculator's σ (both yearly) and says
+ * whether the cone is wider or narrower than the market prices. The implied
+ * move is a move to expiry and is not part of that comparison.
  */
 export function formatIvTermStructureForClaude(
   rows: IvTermRow[],
@@ -63,17 +66,33 @@ export function formatIvTermStructureForClaude(
     lines.push(`| ${r.days} | ${vol}% | ${move}% | ${pct}th |`);
   }
 
-  // σ calibration check: compare 0DTE implied move to calculator σ
+  // σ calibration check: compare the calculator σ with the 0DTE row's IV. Both
+  // are yearly; the row's implied move is a move to expiry, so it is not
+  // compared with σ.
   const zeroDte = sorted.find((r) => r.days <= 1);
   if (zeroDte && calculatorSigma) {
-    const apiMove = Number.parseFloat(zeroDte.implied_move_perc) * 100;
-    const calcSigma = Number.parseFloat(calculatorSigma) * 100;
-    if (!Number.isNaN(apiMove) && !Number.isNaN(calcSigma) && apiMove > 0) {
-      const diff = ((calcSigma - apiMove) / apiMove) * 100;
-      const direction = diff > 0 ? 'wider' : 'narrower';
+    // Both figures as the line prints them (one decimal, like the table's IV
+    // column), so the gap is taken from what the reader sees: two figures that
+    // print alike are in line. A value that prints as 0.0% is skipped.
+    const iv0 = Number(
+      (Number.parseFloat(zeroDte.volatility) * 100).toFixed(1),
+    );
+    const sigma = Number((Number.parseFloat(calculatorSigma) * 100).toFixed(1));
+    if (
+      Number.isFinite(iv0) &&
+      iv0 > 0 &&
+      Number.isFinite(sigma) &&
+      sigma > 0
+    ) {
+      // Rounded once, so the direction word follows the figure as printed: a
+      // gap that rounds to 0 is "in line", never "0% narrower".
+      const gap = Number((((sigma - iv0) / iv0) * 100).toFixed(0));
+      let verdict = 'in line with';
+      if (gap > 0) verdict = `${gap}% wider than`;
+      else if (gap < 0) verdict = `${Math.abs(gap)}% narrower than`;
       lines.push(
         '',
-        `σ calibration: API 0DTE implied move = ${apiMove.toFixed(2)}%, calculator σ = ${calcSigma.toFixed(2)}% → cone is ${Math.abs(diff).toFixed(0)}% ${direction} than market pricing.`,
+        `σ calibration: calculator σ = ${sigma.toFixed(1)}% vs 0DTE IV = ${iv0.toFixed(1)}% → cone is ${verdict} market pricing.`,
       );
     }
   }

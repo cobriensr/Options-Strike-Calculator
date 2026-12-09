@@ -3131,6 +3131,42 @@ describe('buildAnalysisContext: API-gated paths', () => {
     expect(text).not.toContain('- IV Term Structure');
   });
 
+  it('introduces the block by comparing the 0DTE IV, not the implied move, with σ', async () => {
+    process.env.UW_API_KEY = 'test-uw-key';
+    const { formatIvTermStructureForClaude } =
+      await import('../iv-term-structure.js');
+    vi.mocked(formatIvTermStructureForClaude).mockReturnValueOnce('IVTABLE');
+    const { uwFetch } = await import('../_lib/api-helpers.js');
+    vi.mocked(uwFetch).mockResolvedValueOnce([{ days: 0 }] as never);
+
+    const result = await buildAnalysisContext([], {
+      mode: 'entry',
+      selectedDate: '2026-04-10',
+    });
+
+    const text = result.content
+      .flatMap((b) => (b.type === 'text' ? [b.text] : []))
+      .join('\n');
+    // The three claims: the 0DTE IV is yearly, the σ line compares it with the
+    // calculator's (yearly) σ, and the implied move is a move to expiry.
+    expect(text).toContain(
+      "The 0DTE row's Ann. IV is the market's yearly implied vol for today's expiry.",
+    );
+    expect(text).toContain(
+      "The σ calibration line compares it with the calculator's σ, which is yearly too, to say whether the cone is wider or narrower than the market prices.",
+    );
+    expect(text).toContain(
+      'The Implied Move column is the move to expiry and is not comparable with σ.',
+    );
+    // The old reading, which set a yearly σ beside a move to expiry.
+    expect(text).not.toContain('ATM implied move directly');
+    expect(text).not.toContain('compare this to the calculator');
+    // The rest of the block is as it was.
+    expect(text).toContain(
+      'The 30D row gives the longer-dated IV for term structure shape analysis.',
+    );
+  });
+
   it('logs warn, counts the failure and reports it when the IV term fetch fails', async () => {
     process.env.UW_API_KEY = 'test-uw-key';
     const failure = new Error('UW 503');

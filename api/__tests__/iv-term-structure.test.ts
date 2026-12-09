@@ -269,37 +269,120 @@ describe('formatIvTermStructureForClaude', () => {
     expect(result).toContain('5.80%');
   });
 
-  it('includes σ calibration when calculatorSigma provided', () => {
-    // API 0DTE move = 0.003 (0.30%), calculator σ = 0.0052 (0.52%)
-    const result = formatIvTermStructureForClaude(SAMPLE_ROWS, '0.0052');
-    expect(result).toContain('σ calibration');
-    expect(result).toContain('wider');
-    expect(result).toContain('0.30%');
-    expect(result).toContain('0.52%');
-  });
+  describe('σ calibration line', () => {
+    // 2026-04-07 midday: the calculator's yearly σ was 19.88% and UW priced
+    // the 0DTE row at a 24% yearly IV with a 1.80% move to expiry. The line
+    // compares the two yearly figures; the move is not part of it.
+    const withZeroDte = (patch: Partial<IvTermRow>): IvTermRow[] =>
+      SAMPLE_ROWS.map((r) => (r.days === 1 ? { ...r, ...patch } : r));
+    const APRIL_7 = withZeroDte({
+      volatility: '0.24',
+      implied_move_perc: '0.018',
+    });
+    const calibrationLine = (rows: IvTermRow[], sigma: string | null) =>
+      formatIvTermStructureForClaude(rows, sigma)
+        ?.split('\n')
+        .find((l) => l.startsWith('σ calibration'));
 
-  it('reports narrower cone when calculator σ < API move', () => {
-    const result = formatIvTermStructureForClaude(SAMPLE_ROWS, '0.002');
-    expect(result).toContain('narrower');
-  });
-
-  describe('σ calibration guard', () => {
-    // The table always renders; only the calibration line depends on both
-    // moves being usable numbers with a positive API move.
-    it.each([
-      ['a zero API implied move', { implied_move_perc: '0' }, '0.004'],
-      ['an unparseable API implied move', { implied_move_perc: 'x' }, '0.004'],
-      ['an unparseable calculator σ', {}, 'abc'],
-    ])('skips the calibration line for %s', (_label, patch, sigma) => {
-      const rows = SAMPLE_ROWS.map((r) =>
-        r.days === 1 ? { ...r, ...patch } : r,
+    it('prints the calculator σ against the 0DTE IV at the table precision', () => {
+      expect(calibrationLine(APRIL_7, '0.1988')).toBe(
+        'σ calibration: calculator σ = 19.9% vs 0DTE IV = 24.0% → cone is 17% narrower than market pricing.',
       );
-      const result = formatIvTermStructureForClaude(rows, sigma);
+    });
+
+    it('leaves the implied move out of the line', () => {
+      const line = calibrationLine(APRIL_7, '0.1988');
+      expect(line).not.toContain('1.80%');
+      expect(line).not.toMatch(/implied move/i);
+    });
+
+    it('reports a wider cone when calculator σ is above the 0DTE IV', () => {
+      // 24.00% against a 20.0% IV: 20% above it.
+      const rows = withZeroDte({ volatility: '0.20' });
+      expect(calibrationLine(rows, '0.24')).toBe(
+        'σ calibration: calculator σ = 24.0% vs 0DTE IV = 20.0% → cone is 20% wider than market pricing.',
+      );
+    });
+
+    // The gap is taken from the two figures as printed (one decimal each),
+    // rounded once to 0 decimals, and the word follows that figure. So a
+    // printed gap under 0.5% is "in line", never "0% narrower", and two
+    // figures that print alike are always in line.
+    it.each([
+      { why: 'σ a hair above the IV', iv: '0.24', sigma: '0.2401' },
+      { why: 'σ prints 0.42% below the IV', iv: '0.24', sigma: '0.2390' },
+      { why: 'σ prints 0.42% above the IV', iv: '0.24', sigma: '0.2410' },
+      { why: 'σ and the IV print alike', iv: '0.1496', sigma: '0.1504' },
+    ])('is in line when $why', ({ iv, sigma }) => {
+      const line = calibrationLine(withZeroDte({ volatility: iv }), sigma);
+      expect(line).toContain('cone is in line with market pricing.');
+      expect(line).not.toMatch(/wider|narrower/);
+    });
+
+    it('reads σ and an IV that print as 15.0% both as in line, not 1% wider', () => {
+      // Raw gap +0.53%: only the unrounded figures differ.
+      const rows = withZeroDte({ volatility: '0.1496' });
+      expect(calibrationLine(rows, '0.1504')).toBe(
+        'σ calibration: calculator σ = 15.0% vs 0DTE IV = 15.0% → cone is in line with market pricing.',
+      );
+    });
+
+    it.each([
+      // 23.8 against 24.0 prints a -0.83% gap, which rounds to 1.
+      { gap: '-0.83%', iv: '0.24', sigma: '0.2380', tail: '1% narrower' },
+      { gap: '+0.83%', iv: '0.24', sigma: '0.2420', tail: '1% wider' },
+      // Exactly -2.5% and +2.5% (19.5 and 20.5 against 20.0): toFixed rounds
+      // a tie away from zero, where Math.round would give 2% for the -2.5%.
+      { gap: '-2.5%', iv: '0.20', sigma: '0.195', tail: '3% narrower' },
+      { gap: '+2.5%', iv: '0.20', sigma: '0.205', tail: '3% wider' },
+    ])('prints a printed gap of $gap as "$tail"', ({ iv, sigma, tail }) => {
+      expect(calibrationLine(withZeroDte({ volatility: iv }), sigma)).toContain(
+        `cone is ${tail} than market pricing.`,
+      );
+    });
+
+    it.each([
+      ['a zero IV', '0'],
+      ['an empty IV', ''],
+      ['an unparseable IV', 'x'],
+      ['an infinite IV', 'Infinity'],
+      ['a negative IV', '-0.24'],
+      ['an IV that prints as 0.0%', '0.0004'],
+      ['a missing IV', undefined as unknown as string],
+    ])('skips the line for %s but keeps the table', (_label, volatility) => {
+      const result = formatIvTermStructureForClaude(
+        withZeroDte({ volatility }),
+        '0.1988',
+      );
 
       expect(result).not.toBeNull();
       expect(result).not.toContain('σ calibration');
       expect(result).toContain('| 1 |');
       expect(result).toContain('| 30 |');
+    });
+
+    it.each([
+      ['an unparseable calculator σ', 'abc'],
+      ['a zero calculator σ', '0'],
+      ['a negative calculator σ', '-0.1988'],
+      ['an infinite calculator σ', 'Infinity'],
+      ['a calculator σ that prints as 0.0%', '0.0004'],
+    ])('skips the line for %s but keeps the table', (_label, sigma) => {
+      const result = formatIvTermStructureForClaude(APRIL_7, sigma);
+
+      expect(result).not.toBeNull();
+      expect(result).not.toContain('σ calibration');
+      expect(result).toContain('| 1 |');
+    });
+
+    it.each([
+      ['a zero implied move', '0'],
+      ['an unparseable implied move', 'x'],
+    ])('still prints the line for %s when the IV is valid', (_l, move) => {
+      const rows = withZeroDte({ volatility: '0.24', implied_move_perc: move });
+      expect(calibrationLine(rows, '0.1988')).toContain(
+        'cone is 17% narrower than market pricing.',
+      );
     });
   });
 
