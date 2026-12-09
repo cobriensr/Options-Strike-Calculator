@@ -943,7 +943,7 @@ describe('buildAnalysisContext', () => {
       'Prior-day volume profile (ES, 2026-04-03)\n  POC: 5000.00',
     );
     vi.mocked(formatVixDivergenceForClaude).mockReturnValue(
-      'VIX 5-min return: +4.50%\n  DIVERGENCE TRIGGERED',
+      'VIX return (5 min between snapshots): +4.50%\n  DIVERGENCE TRIGGERED',
     );
     vi.mocked(formatUwDeltasForClaude).mockReturnValue(
       [
@@ -1082,6 +1082,49 @@ describe('buildAnalysisContext', () => {
     const block = text.slice(start, text.indexOf('HEATMAP-BODY', start));
     expect(block).toContain('from the strike_exposures table');
     expect(block).not.toContain('greek_exposure_strike');
+  });
+
+  it('says the Net GEX Heatmap is refreshed every 5 minutes, as its snapshots are stamped', async () => {
+    // strike_exposures snapshots are stamped to 5-minute buckets, so "updated
+    // every minute" promised a freshness the table never has.
+    const { formatNetGexHeatmapForClaude } =
+      await import('../_lib/db-strike-helpers.js');
+    vi.mocked(formatNetGexHeatmapForClaude).mockReturnValueOnce('HEATMAP-BODY');
+    const result = await buildAnalysisContext([], {
+      mode: 'entry',
+      selectedDate: '2026-10-28',
+    });
+    const text = result.content
+      .map((b) => (b.type === 'text' ? b.text : ''))
+      .join('\n');
+    const start = text.indexOf('## SPX 0DTE Net GEX Heatmap');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const block = text.slice(start, text.indexOf('HEATMAP-BODY', start));
+    expect(block).toContain("today's expiry only), refreshed every 5 minutes.");
+    expect(block).not.toContain('updated every minute');
+  });
+
+  it('heads the VIX/SPX divergence block as a paired check between two snapshots, not a 5-minute one', async () => {
+    // The block prints "VIX return (N min between snapshots)", where N is the
+    // gap between two calculator snapshots, so a header that says "5-minute
+    // paired" contradicts the line under it.
+    const { formatVixDivergenceForClaude } =
+      await import('../_lib/vix-divergence.js');
+    vi.mocked(formatVixDivergenceForClaude).mockReturnValueOnce('VIXDIV-BODY');
+    const result = await buildAnalysisContext([], {
+      mode: 'entry',
+      selectedDate: '2026-10-28',
+    });
+    const text = result.content
+      .map((b) => (b.type === 'text' ? b.text : ''))
+      .join('\n');
+    const start = text.indexOf('## VIX/SPX Divergence Flag');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const block = text.slice(start, text.indexOf('VIXDIV-BODY', start));
+    expect(block).toContain(
+      'Paired return check, VIX between two calculator snapshots and SPX over 5 minutes: VIX rising while SPX is flat is the classic informed-positioning canary.',
+    );
+    expect(block).not.toContain('5-minute paired return check');
   });
 
   it('captures to Sentry when the periscope context build fails', async () => {

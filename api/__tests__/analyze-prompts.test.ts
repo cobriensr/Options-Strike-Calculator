@@ -25,6 +25,12 @@ function section(tag: string): string | null {
   return PROMPT.slice(open, close);
 }
 
+/**
+ * `text` with its line breaks folded into single spaces. The prompt is wrapped
+ * by hand, so a phrase is read through this, not matched across a break.
+ */
+const oneLine = (text: string) => text.replace(/\s+/g, ' ');
+
 const MODES = ['entry', 'midday', 'review'] as const;
 
 /** The cached stable system block, composed exactly as api/analyze.ts does. */
@@ -1060,10 +1066,8 @@ describe('analyze system prompt — the calibration block states what the 52 lab
 describe('analyze system prompt — the UW deltas rules say what window each signal covers', () => {
   // The GEX, whale flow and ETF tide windows start at the cash open (08:30 CT)
   // in every season, and dark pool velocity compares the last 5 minutes with
-  // the hour before. The prompt is wrapped by hand, so a phrase is read with
-  // its line breaks folded into single spaces.
-  const flat = (text: string) => text.replace(/\s+/g, ' ');
-  const rules = flat(section('uw_deltas_rules')!);
+  // the hour before.
+  const rules = oneLine(section('uw_deltas_rules')!);
 
   it('says the levels changed during the session, and what each window runs from', () => {
     expect(rules).toContain(
@@ -1092,9 +1096,166 @@ describe('analyze system prompt — the UW deltas rules say what window each sig
     (mode) => {
       // The whole cached block: the rules, the market and SpotGamma
       // mechanics, and the mode's calibration example.
-      const stable = flat(stableSystemText(mode));
+      const stable = oneLine(stableSystemText(mode));
       expect(stable).not.toContain('13:30 UTC');
       expect(stable).not.toContain('over the last 5-60 minutes');
     },
   );
+});
+
+describe('analyze system prompt — the NOPE chop rule reads the last 15 rows', () => {
+  // The NOPE block holds up to an hour of 1-minute rows (less in the first hour
+  // after the open, when UW has served none yet) and prints one "Sign flips"
+  // total over all of them, so the 15-minute rule can't be read off that total.
+  const nope = oneLine(section('spy_nope')!);
+
+  it('keeps the chop rule on the last 15 rows (15 minutes)', () => {
+    expect(nope).toContain(
+      '3+ flips in the last 15 rows (15 minutes) indicate choppy, indecisive flow — reduce directional conviction.',
+    );
+  });
+
+  it('says the printed Sign flips total covers every row it prints, up to the last hour', () => {
+    expect(nope).toContain(
+      'The "Sign flips" total the block prints covers every row it prints (up to the last hour), not only those 15 rows.',
+    );
+    // Not "the whole hour": in the first hour after the open the block holds
+    // fewer rows than that.
+    expect(nope).not.toContain('covers the whole hour');
+  });
+
+  it('no longer states the rule as a 15-min window', () => {
+    expect(nope).not.toContain('3+ flips in a 15-min window');
+  });
+});
+
+describe('analyze system prompt — the Net GEX Heatmap is refreshed every 5 minutes', () => {
+  // strike_exposures snapshots are stamped to 5-minute buckets.
+  const heatmap = oneLine(section('net_gex_heatmap')!);
+
+  it('says the heatmap is refreshed every 5 minutes', () => {
+    expect(heatmap).toContain(
+      'the same data shown in the UW Net GEX Heatmap UI, refreshed every 5 minutes.',
+    );
+  });
+
+  it('no longer says it is updated every minute', () => {
+    expect(heatmap).not.toContain('updated every minute');
+  });
+});
+
+describe('analyze system prompt — the cross-asset rules name the composite and its legs', () => {
+  const rules = oneLine(section('cross_asset_regime_rules')!);
+  // Everything before the regime list: the sentence the legs are named in.
+  const intro = rules.slice(0, rules.indexOf('Regime classifications:'));
+
+  it('names the composite and the four legs it is computed from, on 5-min returns', () => {
+    expect(intro).toContain(
+      'reports a composite risk read, (ES+NQ)/(ZN-GC), computed from the 5-min returns of ES, NQ, ZN and GC.',
+    );
+  });
+
+  it('writes the composite as the block prints it', async () => {
+    const { formatCrossAssetRegimeForClaude } =
+      await import('../_lib/cross-asset-regime.js');
+    const printed = formatCrossAssetRegimeForClaude({
+      regime: 'MIXED',
+      composite: 1,
+      esNqDiverging: false,
+      clSpike: false,
+      components: { es: 0, nq: 0, zn: 0, rty: 0, cl: 0, gc: 0 },
+      computedAt: '2026-12-09T15:00:00.000Z',
+    });
+
+    expect(printed).toContain('Risk composite (ES+NQ)/(ZN-GC):');
+    expect(intro).toContain('(ES+NQ)/(ZN-GC)');
+  });
+
+  it('says RTY is shown for context', () => {
+    expect(intro).toContain("RTY's return is shown for context.");
+  });
+
+  it('says CL 30-min move drives the MACRO-STRESS override, and does not call CL context', () => {
+    expect(intro).toContain(
+      "CL's 30-min move drives the MACRO-STRESS override described below.",
+    );
+    expect(intro).not.toMatch(/\bCL\b[^.]*\bcontext\b/);
+    // The override the sentence points at is still described below.
+    expect(rules).toContain('MACRO-STRESS: CL 30-min move > 2%.');
+  });
+
+  it('no longer lists all six symbols as the composite inputs', () => {
+    expect(rules).not.toContain(
+      'computed from 5-min returns on ES, NQ, ZN, RTY, CL, GC',
+    );
+  });
+});
+
+describe('analyze system prompt — the VIX/SPX divergence rules describe the two VIX reads', () => {
+  const rules = oneLine(section('vix_divergence_rules')!);
+
+  // The newer read looks back 10 minutes from the analysis, and the older read
+  // is taken 5 minutes earlier and looks back 10 more, so its snapshot can be
+  // 15 minutes old by the time of the analysis.
+  it('says the VIX leg is two calculator snapshots, the newer up to 10 minutes old and the older up to 15, and the block prints the gap', () => {
+    expect(rules).toContain(
+      'reports a VIX return and a 5-minute SPX return and flags "informed positioning"',
+    );
+    expect(rules).toContain(
+      'The VIX leg is two calculator snapshots, the newer up to 10 minutes old and the older up to 15, and the block prints how many minutes apart they are.',
+    );
+    expect(rules).not.toContain('each up to 10 minutes old');
+  });
+
+  it('keeps the thresholds, with the VIX leg no longer a 5-min return', () => {
+    expect(rules).toContain(
+      'Trigger definition: |VIX return| > 3% AND |SPX 5-min return| < 0.1%.',
+    );
+  });
+
+  it('no longer calls the VIX leg a 5-minute return', () => {
+    expect(rules).not.toContain('reports 5-minute returns for VIX and SPX');
+    expect(rules).not.toContain('|VIX 5-min return|');
+  });
+
+  it('says what the signal does: two point reads, no persistence test (Q4 a)', () => {
+    expect(rules).toContain(
+      'The signal compares two point reads, with no persistence test: each VIX read is a calculator snapshot (the newer up to 10 minutes old, the older up to 15), so one jump in a snapshot can trigger it.',
+    );
+    expect(rules).not.toContain('sustained');
+    expect(rules).not.toContain('The signal only fires on');
+    expect(rules).not.toContain('a calculator snapshot up to 10 minutes old');
+  });
+
+  // A one-minute VIX jump that lands in a snapshot can trigger the signal, so
+  // the bullet can't also say single-minute spikes are not what it captures.
+  // What it never reads is UW's interpolated IV, a different series.
+  it('rules out UW interpolated-IV jitter only, not single-minute spikes', () => {
+    expect(rules).toContain(
+      'UW interpolated-IV jitter is NOT what this captures — that belongs to the IV-spike alert system, which is separate.',
+    );
+    expect(rules).not.toContain('Single-minute spikes');
+  });
+
+  it('leaves the weight as it was', () => {
+    expect(rules).toContain(
+      'STRONG when TRIGGERED — combine with the primary flow consensus. If flow agrees with the divergence direction, conviction is HIGH.',
+    );
+  });
+});
+
+describe('analyze system prompt — backtest mode names the missing candle block', () => {
+  // Backtests get no SPX candle block; the pre-check's get_spx_candles tool can
+  // still fetch candles, so "no candles" would be wrong.
+  const prompt = oneLine(PROMPT);
+
+  it('says backtest mode has no intraday SPX candle block', () => {
+    expect(prompt).toContain(
+      'Historical data may have gaps (e.g., no intraday VIX1D, no intraday SPX candle block).',
+    );
+  });
+
+  it('no longer claims a 60-day Schwab candle limit', () => {
+    expect(prompt).not.toContain('no Schwab candles beyond 60 days');
+  });
 });

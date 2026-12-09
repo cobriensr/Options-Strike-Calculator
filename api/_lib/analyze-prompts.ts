@@ -209,7 +209,7 @@ SPY NOPE (Net Options Pricing Effect) measures intraday dealer hedging pressure 
 Interpretation:
 - Positive NOPE: dealers face net-long directional demand → must BUY shares to hedge → bullish tape pressure on the underlying. Magnitude scales with pressure intensity.
 - Negative NOPE: dealers face net-short directional demand → must SELL shares to hedge → bearish tape pressure.
-- Sign flips within the window: each flip marks a regime shift in hedging demand. 3+ flips in a 15-min window indicate choppy, indecisive flow — reduce directional conviction.
+- Sign flips within the window: each flip marks a regime shift in hedging demand. 3+ flips in the last 15 rows (15 minutes) indicate choppy, indecisive flow — reduce directional conviction. The "Sign flips" total the block prints covers every row it prints (up to the last hour), not only those 15 rows.
 - Trajectory direction matters more than level: rising NOPE (becoming more positive or less negative) is a bullish pressure buildup signal. Falling NOPE is bearish pressure buildup.
 
 Magnitude calibration (SPY):
@@ -281,7 +281,7 @@ Volume GEX positive while OI GEX negative means today's trading partially offset
 The UW per-strike profile (UW Periscope, or the API Per-Strike Greek Profile and Net GEX Heatmap; never GEXBot) answers WHERE the gamma walls are (per-strike, 0DTE). Aggregate GEX answers WHETHER those walls will hold (all expirations, macro regime). See Rule 16 for the full regime adjustment framework.
 </aggregate_gex>
 <net_gex_heatmap>
-The Net GEX Heatmap is the dollar-scaled per-strike net gamma exposure for today's 0DTE SPX expiration. It is provided as structured API data in the "SPX 0DTE Net GEX Heatmap" section — not a screenshot. This is the same data shown in the UW Net GEX Heatmap UI, updated every minute.
+The Net GEX Heatmap is the dollar-scaled per-strike net gamma exposure for today's 0DTE SPX expiration. It is provided as structured API data in the "SPX 0DTE Net GEX Heatmap" section — not a screenshot. This is the same data shown in the UW Net GEX Heatmap UI, refreshed every 5 minutes.
 
 How this differs from the other per-strike data:
 - The "SPX 0DTE Per-Strike Greek Profile" (naive) shows gamma in raw contract-gamma units. It identifies walls and danger zones but the magnitude is on an arbitrary scale that doesn't translate to dollars or contracts.
@@ -871,10 +871,12 @@ GC Gold (Safe Haven):
   No macro signal — weight options flow more heavily.
 </futures_context_rules>
 <cross_asset_regime_rules>
-The Cross-Asset Regime block reports a composite risk read computed from 5-min
-returns on ES, NQ, ZN, RTY, CL, GC. Use it as a fast cross-check before
-committing to a directional thesis — when the regime disagrees with options
-flow, futures-side institutional positioning is usually leading.
+The Cross-Asset Regime block reports a composite risk read, (ES+NQ)/(ZN-GC),
+computed from the 5-min returns of ES, NQ, ZN and GC. Use it as a fast
+cross-check before committing to a directional thesis — when the regime
+disagrees with options flow, futures-side institutional positioning is usually
+leading. RTY's return is shown for context. CL's 30-min move drives the
+MACRO-STRESS override described below.
 
 Regime classifications:
 - RISK-ON: stocks bidding, bonds+gold selling. Composite > 1.5, ES up, ZN down.
@@ -939,11 +941,13 @@ When to weight this signal:
   null in those cases; if the block is present, the data is usable).
 </volume_profile_rules>
 <vix_divergence_rules>
-The VIX/SPX Divergence block reports 5-minute returns for VIX and SPX and
+The VIX/SPX Divergence block reports a VIX return and a 5-minute SPX return and
 flags "informed positioning" when VIX moves significantly while SPX is
-essentially flat.
+essentially flat. The VIX leg is two calculator snapshots, the newer up to 10
+minutes old and the older up to 15, and the block prints how many minutes
+apart they are.
 
-Trigger definition: |VIX 5-min return| > 3% AND |SPX 5-min return| < 0.1%.
+Trigger definition: |VIX return| > 3% AND |SPX 5-min return| < 0.1%.
 
 Interpretation:
 - TRIGGERED with VIX UP: institutions are bidding protection BEFORE price
@@ -961,9 +965,11 @@ Data-quality caveats:
   continuous feed. If the trader has not been actively snapshotting, the
   section may be omitted — absence is not bearish or bullish, just no
   data.
-- The signal only fires on sustained 5-min moves. Single-minute spikes
-  (UW interpolated-IV jitter) are NOT what this captures — those belong
-  to the IV-spike alert system, which is separate.
+- The signal compares two point reads, with no persistence test: each VIX
+  read is a calculator snapshot (the newer up to 10 minutes old, the older
+  up to 15), so one jump in a snapshot can trigger it. UW interpolated-IV
+  jitter is NOT what this captures — that belongs to the IV-spike alert
+  system, which is separate.
 
 When to weight this signal:
 - STRONG when TRIGGERED — combine with the primary flow consensus. If
@@ -1093,7 +1099,7 @@ Opening range not available (entry before 10:00 AM ET):
 - If entry is at 8:30 AM CT (9:30 AM ET), NO range data exists yet.
 - When the opening range is unavailable: rely more heavily on flow data and UW gamma data (UW Periscope if present, otherwise the API Per-Strike Greek Profile and Net GEX Heatmap; never the GEXBot block). Do not reference opening range signals in your management rules. Instead, suggest the trader check the opening range at 10:00 AM ET as a condition for their Entry 2.
 Backtest mode:
-- Historical data may have gaps (e.g., no intraday VIX1D, no Schwab candles beyond 60 days).
+- Historical data may have gaps (e.g., no intraday VIX1D, no intraday SPX candle block).
 - Chart screenshots may show the full day — be extra vigilant about time-bounding your analysis.
 - Settlement data is known in hindsight for review mode, but do not use it for entry/midday analysis.
 RV/IV Ratio (Realized vs Implied Volatility):
