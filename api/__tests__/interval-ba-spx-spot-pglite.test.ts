@@ -59,6 +59,7 @@ import feedHandler from '../interval-ba-feed.js';
 
 // A Monday on standard time: 09:30 ET = 14:30Z, 10:05:10 ET = 15:05:10Z.
 const DAY = '2026-12-07';
+const NEXT_DAY = '2026-12-08';
 const BASE = 7000;
 
 let pg: PGlite;
@@ -93,17 +94,28 @@ beforeAll(async () => {
     [DAY, `${DAY}T14:30:00Z`],
   );
 
-  const alerts: [string, string, 'C' | 'P', string, number | null][] = [
-    // [option_chain, ticker, side, fired_at, stored underlying_price]
-    ['SPXW-FIRST-MINUTE', 'SPXW', 'C', `${DAY}T14:30:20Z`, null],
-    ['SPXW-MID-SESSION', 'SPXW', 'C', `${DAY}T15:05:10Z`, null],
-    ['SPXW-ON-MINUTE', 'SPXW', 'C', `${DAY}T15:05:00Z`, null],
-    ['SPXW-STORED', 'SPXW', 'C', `${DAY}T15:05:10Z`, 9999],
-    ['SPXW-PUT', 'SPXW', 'P', `${DAY}T15:05:10Z`, null],
-    ['SPXW-PRE-OPEN', 'SPXW', 'C', `${DAY}T14:29:30Z`, null],
-    ['SPY-NO-SPOT', 'SPY', 'C', `${DAY}T15:05:10Z`, null],
-  ];
-  for (const [chain, ticker, side, firedAt, underlying] of alerts) {
+  const alerts: [string, string, 'C' | 'P', string, number | null, string?][] =
+    [
+      // [option_chain, ticker, side, fired_at, stored underlying_price,
+      //  expiry (DAY unless given)]
+      ['SPXW-FIRST-MINUTE', 'SPXW', 'C', `${DAY}T14:30:20Z`, null],
+      ['SPXW-MID-SESSION', 'SPXW', 'C', `${DAY}T15:05:10Z`, null],
+      ['SPXW-ON-MINUTE', 'SPXW', 'C', `${DAY}T15:05:00Z`, null],
+      ['SPXW-STORED', 'SPXW', 'C', `${DAY}T15:05:10Z`, 9999],
+      ['SPXW-PUT', 'SPXW', 'P', `${DAY}T15:05:10Z`, null],
+      ['SPXW-PRE-OPEN', 'SPXW', 'C', `${DAY}T14:29:30Z`, null],
+      ['SPY-NO-SPOT', 'SPY', 'C', `${DAY}T15:05:10Z`, null],
+      // Fired on DAY for the next day's expiry (not 0DTE), with no stored spot.
+      ['SPXW-NEXT-DAY', 'SPXW', 'C', `${DAY}T15:05:10Z`, null, NEXT_DAY],
+    ];
+  for (const [
+    chain,
+    ticker,
+    side,
+    firedAt,
+    underlying,
+    expiry = DAY,
+  ] of alerts) {
     await pg.query(
       `INSERT INTO interval_ba_alerts
          (option_chain, ticker, option_type, strike, expiry, bucket_start,
@@ -111,7 +123,7 @@ beforeAll(async () => {
           trade_count, underlying_price)
        VALUES ($1, $2, $3, 7000, $4::date, $5::timestamptz - interval '5 minutes',
                $5::timestamptz, $5::timestamptz, 80, 400000, 500000, 3, $6)`,
-      [chain, ticker, side, DAY, firedAt, underlying],
+      [chain, ticker, side, expiry, firedAt, underlying],
     );
   }
 }, 60_000);
@@ -202,5 +214,22 @@ describe('SPXW spot fill from index_price_at, real SQL', () => {
       optionType: 'P',
     });
     expect(puts).toEqual({ 'SPXW-PUT': 7034.5 });
+  });
+
+  it.each([
+    ['alerts: full list', {}],
+    ['alerts: since poll', { since: `${DAY}T14:00:00Z` }],
+  ])('%s gives a non-0DTE alert no spot fill', async (_label, query) => {
+    // The next morning the alert fired on DAY for NEXT_DAY's expiry is in
+    // the reader's day. The lookup's day is the alert's own expiry, so it
+    // asks for NEXT_DAY's bars as of an instant before they began: no price.
+    // A caller that took the day from fired_at would fill 7034.5 from DAY's
+    // 10:04 bar. (The feed cannot return such a row: its window is the
+    // expiry's own session.)
+    vi.setSystemTime(new Date(`${NEXT_DAY}T21:00:00Z`));
+
+    expect(await spotsFrom(alertsHandler, query)).toEqual({
+      'SPXW-NEXT-DAY': null,
+    });
   });
 });
