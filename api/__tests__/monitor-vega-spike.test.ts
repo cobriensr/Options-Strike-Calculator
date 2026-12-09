@@ -13,6 +13,7 @@ vi.mock('../_lib/db.js', () => ({
 vi.mock('../_lib/sentry.js', () => ({
   Sentry: {
     captureException: vi.fn(),
+    captureMessage: vi.fn(),
     setTag: vi.fn(),
     metrics: { count: vi.fn() },
   },
@@ -38,6 +39,8 @@ vi.mock('../_lib/api-helpers.js', () => ({
 
 import handler, { detectSpike } from '../cron/monitor-vega-spike.js';
 import { Sentry } from '../_lib/sentry.js';
+import { reportCronRun } from '../_lib/axiom.js';
+import logger from '../_lib/logger.js';
 
 // ── Constants (mirrored so tests are self-contained) ──────────
 
@@ -163,6 +166,38 @@ describe('detectSpike — pure unit tests', () => {
     expect(result).not.toBeNull();
     expect(result!.dirVegaFlow).toBe(-600_000); // raw value preserved
     expect(result!.score).toBeGreaterThan(Z_THRESHOLD);
+  });
+
+  it('takes the middle value of an odd-length baseline as its median, whatever the order', () => {
+    // 31 prior bars holding k² * 10 for k = 1 … 31 (10 … 9610), skewed so the
+    // median and the MAD differ if the middle bar is read unsorted, in a
+    // scrambled order (k = (i * 7 mod 31) + 1 visits every k once). Sorted:
+    // median 2560 (k = 16), MAD 2200. Read unsorted, the middle bar is 1690 and
+    // the MAD 1600, so the score would differ.
+    const bars = makeBars(32, 0, 600_000).map((bar, i) =>
+      i < 31
+        ? { ...bar, dir_vega_flow: String((((i * 7) % 31) + 1) ** 2 * 10) }
+        : bar,
+    );
+    expect(detectSpike('SPY', bars)).toMatchObject({
+      dirVegaFlow: 600_000,
+      priorMax: 9_610,
+      baselineMad: 2_200,
+      barsElapsed: 31,
+      score: 600_000 / 2_200,
+      vsPriorMax: 600_000 / 9_610,
+    });
+  });
+
+  it('applies no absolute floor to a ticker that has none', () => {
+    // 200K is below SPY's 490K floor but the same bars pass for IWM.
+    const bars = makeBars(31, 100, 200_000);
+    expect(detectSpike('SPY', bars)).toBeNull();
+    expect(detectSpike('IWM', bars)).toMatchObject({
+      ticker: 'IWM',
+      dirVegaFlow: 200_000,
+      baselineMad: 1,
+    });
   });
 });
 
@@ -423,6 +458,328 @@ describe('monitor-vega-spike handler', () => {
     expect(vi.mocked(loggerMod.default).error).toHaveBeenCalledWith(
       expect.objectContaining({ ticker: 'SPY' }),
       'monitor-vega-spike per-ticker error',
+    );
+  });
+
+  it('records a non-Error rejection by its string and still evaluates QQQ', async () => {
+    mockSql
+      .mockRejectedValueOnce('db string') // SPY SELECT fails with a string
+      .mockResolvedValueOnce([]); // QQQ SELECT: no bars
+
+    const res = mockResponse();
+    await handler(AUTHORIZED_REQ(), res);
+
+    expect(res._status).toBe(200);
+    const body = res._json as {
+      tickers: Record<string, Record<string, unknown>>;
+    };
+    expect(body.tickers['SPY']).toEqual({
+      fired: false,
+      score: null,
+      ratio: null,
+      error: 'db string',
+    });
+    expect(body.tickers['QQQ']).toEqual({
+      fired: false,
+      score: null,
+      ratio: null,
+    });
+    expect(mockSql).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(logger).error).toHaveBeenCalledWith(
+      expect.objectContaining({ ticker: 'SPY', err: 'db string' }),
+      'monitor-vega-spike per-ticker error',
+    );
+  });
+
+  // ── Run status when a ticker throws (R4) ─────────────────
+
+  describe('run status when a ticker throws', () => {
+    const FIXED_FINGERPRINT = ['monitor-vega-spike', 'all-tickers-failed'];
+
+    it('reports partial, not ok, when SPY throws and QQQ is evaluated', async () => {
+      mockSql
+        .mockRejectedValueOnce(new Error('SPY bars timeout')) // SPY SELECT
+        .mockResolvedValueOnce(makeBars(31, 1_000, 200_000)); // QQQ SELECT
+
+      const res = mockResponse();
+      await handler(AUTHORIZED_REQ(), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        job: 'monitor-vega-spike',
+        status: 'partial',
+      });
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'monitor-vega-spike',
+        expect.objectContaining({ status: 'partial', failedTickers: 1 }),
+      );
+      // One ticker still evaluated: no run-level error capture.
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      // The existing per-ticker log is kept.
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ ticker: 'SPY' }),
+        'monitor-vega-spike per-ticker error',
+      );
+    });
+
+    it('reports partial, not ok, when QQQ throws and SPY fires', async () => {
+      mockSql
+        .mockResolvedValueOnce(makeBars(31, 1_000, 600_000)) // SPY SELECT
+        .mockResolvedValueOnce([{ id: 42 }]) // SPY INSERT
+        .mockRejectedValueOnce(new Error('QQQ bars timeout')); // QQQ SELECT
+
+      const res = mockResponse();
+      await handler(AUTHORIZED_REQ(), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({ status: 'partial' });
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'monitor-vega-spike',
+        expect.objectContaining({
+          status: 'partial',
+          failedTickers: 1,
+          spy_fired: true,
+          qqq_fired: false,
+        }),
+      );
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('reports error, 500 and one fingerprinted Sentry event when both tickers throw', async () => {
+      mockSql
+        .mockRejectedValueOnce(new Error('SPY bars timeout'))
+        .mockRejectedValueOnce(new Error('QQQ bars timeout'));
+
+      const res = mockResponse();
+      await handler(AUTHORIZED_REQ(), res);
+
+      // 500 so withCronCheckin sends an error check-in, not a green ok.
+      expect(res._status).toBe(500);
+      expect(res._json).toMatchObject({
+        job: 'monitor-vega-spike',
+        status: 'error',
+        confluence: false,
+        tickers: {
+          SPY: { error: 'SPY bars timeout' },
+          QQQ: { error: 'QQQ bars timeout' },
+        },
+      });
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'monitor-vega-spike',
+        expect.objectContaining({ status: 'error', failedTickers: 2 }),
+      );
+      // The per-ticker catch only logs, so the error run needs its own
+      // Sentry event: one message, one fixed fingerprint.
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'monitor-vega-spike: every ticker failed',
+        expect.objectContaining({
+          level: 'error',
+          fingerprint: FIXED_FINGERPRINT,
+          extra: {
+            errors: { SPY: 'SPY bars timeout', QQQ: 'QQQ bars timeout' },
+          },
+        }),
+      );
+      expect(logger.error).toHaveBeenCalledTimes(2);
+    });
+
+    // The spike INSERT is this cron's only data write: a rejected one must
+    // surface by name, not read as a duplicate or a quiet run.
+    function insertCalls() {
+      return mockSql.mock.calls.filter((c) =>
+        (c[0] as readonly string[])
+          .join('')
+          .includes('INSERT INTO vega_spike_events'),
+      );
+    }
+
+    it('reports partial, with the error and no fired metric, when the SPY spike INSERT rejects', async () => {
+      mockSql
+        .mockResolvedValueOnce(makeBars(31, 1_000, 600_000)) // SPY SELECT: spike
+        .mockRejectedValueOnce(new Error('insert failed')) // SPY INSERT
+        .mockResolvedValueOnce(makeBars(31, 1_000, 200_000)); // QQQ SELECT: quiet
+
+      const res = mockResponse();
+      await handler(AUTHORIZED_REQ(), res);
+
+      expect(insertCalls()).toHaveLength(1); // the INSERT was reached and rejected
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        tickers: {
+          SPY: { fired: false, error: 'insert failed' },
+          QQQ: { fired: false },
+        },
+      });
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'monitor-vega-spike',
+        expect.objectContaining({
+          status: 'partial',
+          failedTickers: 1,
+          spy_fired: false,
+          qqq_fired: false,
+        }),
+      );
+      // A spike that was not stored is not a fired spike.
+      expect(Sentry.metrics.count).not.toHaveBeenCalled();
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ ticker: 'SPY' }),
+        'monitor-vega-spike per-ticker error',
+      );
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('reports error, 500 and one fingerprinted event naming both errors when both spike INSERTs reject', async () => {
+      mockSql
+        .mockResolvedValueOnce(makeBars(31, 1_000, 600_000)) // SPY SELECT: spike
+        .mockRejectedValueOnce(new Error('SPY insert failed'))
+        .mockResolvedValueOnce(makeBars(31, 1_000, 400_000)) // QQQ SELECT: spike
+        .mockRejectedValueOnce(new Error('QQQ insert failed'));
+
+      const res = mockResponse();
+      await handler(AUTHORIZED_REQ(), res);
+
+      expect(insertCalls()).toHaveLength(2);
+      expect(res._status).toBe(500);
+      expect(res._json).toMatchObject({
+        status: 'error',
+        confluence: false,
+        tickers: {
+          SPY: { fired: false, error: 'SPY insert failed' },
+          QQQ: { fired: false, error: 'QQQ insert failed' },
+        },
+      });
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'monitor-vega-spike',
+        expect.objectContaining({
+          status: 'error',
+          failedTickers: 2,
+          spy_fired: false,
+          qqq_fired: false,
+        }),
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'monitor-vega-spike: every ticker failed',
+        expect.objectContaining({
+          level: 'error',
+          fingerprint: FIXED_FINGERPRINT,
+          extra: {
+            errors: {
+              SPY: 'SPY insert failed',
+              QQQ: 'QQQ insert failed',
+            },
+          },
+        }),
+      );
+      expect(Sentry.metrics.count).not.toHaveBeenCalled();
+      expect(logger.error).toHaveBeenCalledTimes(2);
+    });
+
+    it('answers 500 and captures the error, never ok, when the confluence UPDATE rejects', async () => {
+      // Same setup as the confluence test: both spike within 60 s, both
+      // INSERTs land, then the UPDATE that marks the pair rejects.
+      const baseTs = '2026-04-27T14:30:00Z';
+      const spyBars = makeBars(31, 1_000, 600_000, baseTs);
+      const qqqSpikeTs = new Date(
+        new Date(spyBars.at(-1)!.timestamp).getTime() + 30_000,
+      ).toISOString();
+      const qqqBars = [
+        ...makeBars(30, 1_000, undefined, baseTs),
+        { timestamp: qqqSpikeTs, dir_vega_flow: '400000' },
+      ];
+      const updateError = new Error('update failed');
+      mockSql
+        .mockResolvedValueOnce(spyBars)
+        .mockResolvedValueOnce([{ id: 10 }])
+        .mockResolvedValueOnce(qqqBars)
+        .mockResolvedValueOnce([{ id: 11 }])
+        .mockRejectedValueOnce(updateError); // UPDATE confluence
+
+      const res = mockResponse();
+      await handler(AUTHORIZED_REQ(), res);
+
+      // The outer catch answers: not a green run.
+      expect(res._status).toBe(500);
+      expect(res._json).toEqual({ error: 'Internal error' });
+      expect(Sentry.setTag).toHaveBeenCalledWith(
+        'cron.job',
+        'monitor-vega-spike',
+      );
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(updateError);
+      expect(reportCronRun).not.toHaveBeenCalledWith(
+        'monitor-vega-spike',
+        expect.objectContaining({ status: 'ok' }),
+      );
+      // No BOTH/confluence metric for a pair that was not marked.
+      const bothCalls = vi
+        .mocked(Sentry.metrics.count)
+        .mock.calls.filter(
+          (c) =>
+            (c[2] as { attributes?: { ticker?: string } } | undefined)
+              ?.attributes?.ticker === 'BOTH',
+        );
+      expect(bothCalls).toHaveLength(0);
+    });
+
+    it('stays ok, with no failed ticker and no Sentry event, when both tickers evaluate', async () => {
+      mockSql
+        .mockResolvedValueOnce(makeBars(31, 1_000, 600_000)) // SPY SELECT
+        .mockResolvedValueOnce([{ id: 42 }]) // SPY INSERT
+        .mockResolvedValueOnce(makeBars(31, 1_000, 200_000)); // QQQ SELECT
+
+      const res = mockResponse();
+      await handler(AUTHORIZED_REQ(), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({ status: 'ok' });
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'monitor-vega-spike',
+        expect.objectContaining({ status: 'ok', failedTickers: 0 }),
+      );
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+      expect(logger.error).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── Which tickers fired, as Axiom hears it ───────────────
+
+  it('reports SPY as fired and QQQ as not when only SPY spikes', async () => {
+    mockSql
+      .mockResolvedValueOnce(makeBars(31, 1_000, 600_000)) // SPY SELECT
+      .mockResolvedValueOnce([{ id: 42 }]) // SPY INSERT
+      .mockResolvedValueOnce(makeBars(31, 1_000, 200_000)); // QQQ SELECT
+
+    await handler(AUTHORIZED_REQ(), mockResponse());
+
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'monitor-vega-spike',
+      expect.objectContaining({
+        spy_fired: true,
+        qqq_fired: false,
+        confluence: false,
+      }),
+    );
+  });
+
+  it('reports QQQ as fired and SPY as not when only QQQ spikes', async () => {
+    mockSql
+      .mockResolvedValueOnce(makeBars(31, 1_000, 200_000)) // SPY SELECT: below floor
+      .mockResolvedValueOnce(makeBars(31, 1_000, 400_000)) // QQQ SELECT: above 330K
+      .mockResolvedValueOnce([{ id: 7 }]); // QQQ INSERT
+
+    await handler(AUTHORIZED_REQ(), mockResponse());
+
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'monitor-vega-spike',
+      expect.objectContaining({
+        spy_fired: false,
+        qqq_fired: true,
+        confluence: false,
+      }),
     );
   });
 

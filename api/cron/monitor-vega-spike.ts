@@ -28,7 +28,10 @@
  * Environment: CRON_SECRET
  */
 
-import { withCronCheckin } from '../_lib/cron-instrumentation.js';
+import {
+  deriveCronStatus,
+  withCronCheckin,
+} from '../_lib/cron-instrumentation.js';
 import { getDb } from '../_lib/db.js';
 import { Sentry } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
@@ -212,6 +215,8 @@ async function evaluateTicker(
 
 // ── Handler ─────────────────────────────────────────────────
 
+const EVALUATED_TICKERS = ['SPY', 'QQQ'] as const;
+
 export default withCronCheckin('monitor-vega-spike', async (req, res) => {
   const guard = cronGuard(req, res, { requireApiKey: false });
   if (!guard) return;
@@ -220,13 +225,15 @@ export default withCronCheckin('monitor-vega-spike', async (req, res) => {
   const startTime = Date.now();
 
   try {
-    const tickers: Record<string, TickerOutcome | null> = {
-      SPY: null,
-      QQQ: null,
+    // Every slot is overwritten by the loop below (in its try or its catch),
+    // so the type has no null slot to guard against when the run is reported.
+    const tickers: Record<(typeof EVALUATED_TICKERS)[number], TickerOutcome> = {
+      SPY: { fired: false, score: null, ratio: null },
+      QQQ: { fired: false, score: null, ratio: null },
     };
     const newSpikes: Record<string, { timestamp: string; rowId: number }> = {};
 
-    for (const ticker of ['SPY', 'QQQ']) {
+    for (const ticker of EVALUATED_TICKERS) {
       try {
         const { outcome, spike } = await evaluateTicker(ticker, today);
         tickers[ticker] = outcome;
@@ -292,17 +299,43 @@ export default withCronCheckin('monitor-vega-spike', async (req, res) => {
       }
     }
 
+    // A ticker whose evaluation threw is a failed leg (R4): some failing is
+    // partial, every ticker failing is error. The success token here is the
+    // cron's legacy 'ok'.
+    const failedTickers = EVALUATED_TICKERS.filter(
+      (t) => tickers[t].error !== undefined,
+    ).length;
+    const derived = deriveCronStatus(failedTickers, EVALUATED_TICKERS.length);
+    const status = derived === 'success' ? 'ok' : derived;
+
+    // The per-ticker catch only logs, so an error run raises its own Sentry
+    // event. One fixed fingerprint groups every such run into one issue.
+    if (derived === 'error') {
+      Sentry.captureMessage('monitor-vega-spike: every ticker failed', {
+        level: 'error',
+        fingerprint: ['monitor-vega-spike', 'all-tickers-failed'],
+        extra: {
+          errors: { SPY: tickers.SPY.error, QQQ: tickers.QQQ.error },
+        },
+      });
+    }
+
     const durationMs = Date.now() - startTime;
     await reportCronRun('monitor-vega-spike', {
-      status: 'ok',
-      spy_fired: tickers['SPY']?.fired ?? false,
-      qqq_fired: tickers['QQQ']?.fired ?? false,
+      status,
+      failedTickers,
+      spy_fired: tickers.SPY.fired,
+      qqq_fired: tickers.QQQ.fired,
       confluence,
       durationMs,
     });
 
-    return res.status(200).json({
+    // 500 on a total failure so withCronCheckin (which keys the Sentry
+    // check-in off res.statusCode >= 400) sends an error check-in instead of
+    // a green ok. A partial run stays 200: one ticker was still evaluated.
+    return res.status(derived === 'error' ? 500 : 200).json({
       job: 'monitor-vega-spike',
+      status,
       tickers,
       confluence,
       durationMs,
