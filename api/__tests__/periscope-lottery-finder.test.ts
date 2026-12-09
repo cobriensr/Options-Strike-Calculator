@@ -614,10 +614,11 @@ describe('detectPutLotteryAllForDate — historical backfill variant', () => {
   });
 });
 
-describe('SPX spot lookup — bounded to the event ET session date', () => {
-  // Text pin only: each variant's SQL carries the bound. The behavior (a day
-  // with no bar before the event yields no spot, so no fire) is proven on
-  // real SQL in periscope-lottery-spot-session-pglite.test.ts.
+describe('SPX spot lookup — priced by index_price_at on the event ET session date', () => {
+  // Text pin only: each variant's SQL carries the call and its date bound. The
+  // behavior (the last closed bar, the opening print in the first minute, no
+  // spot on a day with no such bar, so no fire) is proven on real SQL in
+  // periscope-lottery-spot-session-pglite.test.ts.
   const variants = [
     ['live call', detectCallLottery],
     ['live put', detectPutLottery],
@@ -626,7 +627,7 @@ describe('SPX spot lookup — bounded to the event ET session date', () => {
   ] as const;
 
   it.each(variants)(
-    "%s reads the spot from the event's own ET date only",
+    "%s prices the spot with index_price_at on the event's own ET date",
     async (_name, detect) => {
       mockSql.mockResolvedValueOnce([]);
       await detect('2026-05-18');
@@ -634,11 +635,12 @@ describe('SPX spot lookup — bounded to the event ET session date', () => {
         .join('?')
         .replace(/\s+/g, ' ');
       expect(sqlText).toContain(
-        "FROM index_candles_1m WHERE symbol = 'SPX' " +
-          "AND date = (c.captured_at AT TIME ZONE 'America/New_York')::date " +
-          'AND timestamp <= c.captured_at ' +
-          'ORDER BY timestamp DESC LIMIT 1',
+        '(SELECT price FROM index_price_at(' +
+          "'SPX', (c.captured_at AT TIME ZONE 'America/New_York')::date, " +
+          'c.captured_at)) AS spot_at_event',
       );
+      // The old inline bar lookup is gone, not merely joined by the new call.
+      expect(sqlText).not.toContain('index_candles_1m');
     },
   );
 });

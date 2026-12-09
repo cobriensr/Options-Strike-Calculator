@@ -1,11 +1,15 @@
 // @vitest-environment node
 
 /**
- * REAL-SQL tests for the Periscope lottery's SPX spot lookup: it reads
- * index_candles_1m only from the event's own ET session. A hole in the day's
- * candles then yields no spot (so no fire), not the previous session's close.
- * The 2026-11 placeholder repair found that gap: with no bar on the day the
- * lookup walked back days to the last bar before the event.
+ * REAL-SQL tests for the Periscope lottery's SPX spot lookup: it prices an
+ * event with `index_price_at` (migration #218), the closed-bar rule's one
+ * definition. The spot is the close of the last regular bar that has ended
+ * (never the forming bar, never a pre-market bar), or the 09:30 bar's open
+ * inside the session's first minute; with no such bar there is no spot, so
+ * no fire. The function reads only the event's own ET session, so a hole in
+ * the day's candles yields no spot, not the previous session's close (the
+ * 2026-11 placeholder repair found that gap: with no bar on the day the
+ * lookup walked back days to the last bar before the event).
  *
  * The same SQL appears twice: the live `fetchCandidates` (detectPutLottery)
  * and the backfill's `fetchAllCandidatesForExpiry`
@@ -13,7 +17,7 @@
  * put side is used because its filter has no rank floor, so one strike
  * pair makes one candidate.
  *
- * The bound is the event's ET date taken from the timestamptz
+ * The session date is the event's ET date taken from the timestamptz
  * (`captured_at AT TIME ZONE 'America/New_York'`), so it must not move with
  * the session time zone. The cases below run it under UTC and Asia/Tokyo,
  * on an EDT and an EST day, with events late enough in the ET evening to be
@@ -21,10 +25,11 @@
  * next date.
  *
  * pglite is real Postgres in WASM. Only the Neon driver is replaced, with a
- * Neon-shaped tagged template. index_candles_1m and periscope_snapshots come
- * from the real migrations; the three tables the downstream lookups read
- * (gex_target_features, ws_option_trades, market_snapshots) are minimal
- * fixtures, since those lookups are not under test.
+ * Neon-shaped tagged template. index_candles_1m, index_price_at and
+ * periscope_snapshots come from the real migrations; the three tables the
+ * downstream lookups read (gex_target_features, ws_option_trades,
+ * market_snapshots) are minimal fixtures, since those lookups are not under
+ * test.
  */
 
 import {
@@ -60,8 +65,11 @@ beforeAll(async () => {
   process.env.DATABASE_URL = 'postgres://pglite';
   _resetDb();
   // index_candles_1m: #52 creates spx_candles_1m, #54 adds a column the #112
-  // compatibility view reads, #112 renames it, #113 and #114 finish it.
-  for (const id of [52, 54, 112, 113, 114, 140]) await applyMigration(pg, id);
+  // compatibility view reads, #112 renames it, #113 and #114 finish it. #218
+  // is index_price_at, the spot lookup under test.
+  for (const id of [52, 54, 112, 113, 114, 140, 218]) {
+    await applyMigration(pg, id);
+  }
   await pg.exec(`
     CREATE TABLE gex_target_features (
       strike NUMERIC, mode TEXT, timestamp TIMESTAMPTZ,
@@ -123,13 +131,26 @@ async function seedEvent(eventAt: string, expiry: string): Promise<void> {
   );
 }
 
-/** One SPX minute bar. `date` is the bar's ET trading date. */
-async function bar(date: string, at: string, close: number): Promise<void> {
+/**
+ * One SPX minute bar. `date` is the bar's ET trading date and `at` the minute
+ * it opens. The open equals the close unless `open` says otherwise, and the
+ * bar is a regular one unless `marketTime` says otherwise.
+ */
+async function bar(
+  date: string,
+  at: string,
+  close: number,
+  {
+    open = close,
+    marketTime = 'r',
+  }: { open?: number; marketTime?: string } = {},
+): Promise<void> {
   await pg.query(
     `INSERT INTO index_candles_1m
        (symbol, date, timestamp, open, high, low, close, volume, market_time)
-     VALUES ('SPX', $1, $2, $3, $3, $3, $3, 0, 'r')`,
-    [date, at, close],
+     VALUES ('SPX', $1, $2, $3, GREATEST($3::numeric, $4::numeric),
+             LEAST($3::numeric, $4::numeric), $4, 0, $5)`,
+    [date, at, open, close, marketTime],
   );
 }
 
@@ -178,6 +199,43 @@ describe.each(variants)(
       await seedEvent(EVENT, DAY);
       await bar('2026-07-21', '2026-07-21T19:59:00.000Z', 7050);
       await bar(DAY, '2026-07-22T15:05:00.000Z', 7099);
+
+      const fires = await detect(DAY);
+
+      expect(fires).toEqual([]);
+    });
+
+    it('prices a slot from the last closed bar, not the forming one', async () => {
+      const slot = '2026-07-22T14:05:10.000Z'; // 10:05:10 EDT
+      await seedEvent(slot, DAY);
+      await bar(DAY, '2026-07-22T14:04:00.000Z', 7020); // 10:04 closed at 10:05:00
+      await bar(DAY, '2026-07-22T14:05:00.000Z', 7040); // 10:05 is still forming
+
+      const fires = await detect(DAY);
+
+      expect(fires).toHaveLength(1);
+      expect(fires[0]!.spotAtEvent).toBe(7020);
+      expect(fires[0]!.strikeDist).toBe(20);
+    });
+
+    it('prices a 09:30:10 slot at the opening print', async () => {
+      const slot = '2026-07-22T13:30:10.000Z'; // 09:30:10 EDT
+      await seedEvent(slot, DAY);
+      // The first bar has not closed, so its open is the price, not its close.
+      await bar(DAY, '2026-07-22T13:30:00.000Z', 7080, { open: 7060 });
+
+      const fires = await detect(DAY);
+
+      expect(fires).toHaveLength(1);
+      expect(fires[0]!.spotAtEvent).toBe(7060);
+    });
+
+    it('ignores pre-market bars', async () => {
+      const slot = '2026-07-22T13:30:10.000Z'; // 09:30:10 EDT
+      await seedEvent(slot, DAY);
+      // The 09:29 pre-market bar has closed, but it is not a regular bar, and
+      // the 09:30 bar has not printed yet: no spot, so no fire.
+      await bar(DAY, '2026-07-22T13:29:00.000Z', 7050, { marketTime: 'pr' });
 
       const fires = await detect(DAY);
 

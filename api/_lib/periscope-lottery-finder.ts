@@ -129,14 +129,15 @@ async function fetchCandidates(
     spot_lookup AS (
       SELECT c.captured_at, c.strike, c.greek_post, c.greek_prior,
              c.greek_delta, c.lvl_rank, c.chg_rank,
-             -- Same ET session only: a hole in the day's candles yields no
-             -- spot (no fire), not an earlier day's close. No age cap within
+             -- Closed regular bars of the same ET session only (index_price_at,
+             -- migration 218): the last bar that has ended, or the opening
+             -- print inside 09:30:00-09:31:00, else NULL (no fire). Never the
+             -- forming bar, a pre-market bar or an earlier day's close, so a
+             -- hole in the day's candles yields no spot. No age cap within
              -- the day (owner decision, 2026-11-25).
-             (SELECT close::numeric FROM index_candles_1m
-              WHERE symbol = 'SPX'
-                AND date = (c.captured_at AT TIME ZONE 'America/New_York')::date
-                AND timestamp <= c.captured_at
-              ORDER BY timestamp DESC LIMIT 1) AS spot_at_event
+             (SELECT price FROM index_price_at('SPX',
+                (c.captured_at AT TIME ZONE 'America/New_York')::date,
+                c.captured_at)) AS spot_at_event
       FROM candidates c
     )
     SELECT * FROM spot_lookup
@@ -554,14 +555,15 @@ async function fetchAllCandidatesForExpiry(
       SELECT
         c.captured_at, c.strike, c.greek_post, c.greek_prior,
         c.greek_delta, c.lvl_rank, c.chg_rank,
-        -- Same ET session only: a hole in the day's candles yields no spot
-        -- (no fire), not an earlier day's close. No age cap within the day
-        -- (owner decision, 2026-11-25).
-        (SELECT close::numeric FROM index_candles_1m
-         WHERE symbol = 'SPX'
-           AND date = (c.captured_at AT TIME ZONE 'America/New_York')::date
-           AND timestamp <= c.captured_at
-         ORDER BY timestamp DESC LIMIT 1) AS spot_at_event
+        -- Closed regular bars of the same ET session only (index_price_at,
+        -- migration 218): the last bar that has ended, or the opening print
+        -- inside 09:30:00-09:31:00, else NULL (no fire). Never the forming
+        -- bar, a pre-market bar or an earlier day's close, so a hole in the
+        -- day's candles yields no spot. No age cap within the day (owner
+        -- decision, 2026-11-25).
+        (SELECT price FROM index_price_at('SPX',
+           (c.captured_at AT TIME ZONE 'America/New_York')::date,
+           c.captured_at)) AS spot_at_event
       FROM candidates c
     )
     SELECT * FROM spot_lookup
