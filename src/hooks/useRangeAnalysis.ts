@@ -94,7 +94,6 @@ function positivePrice(value: number | null | undefined): number | null {
 function rollingParkinsonRV(
   days: ReadonlyArray<{ high: number; low: number }>,
 ): number {
-  if (days.length === 0) return 0;
   const factor = 1 / (4 * Math.LN2);
   let sumVariance = 0;
   let validDays = 0;

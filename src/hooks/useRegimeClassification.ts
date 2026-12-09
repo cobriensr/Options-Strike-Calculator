@@ -127,11 +127,11 @@ export function useRegimeClassification(
     const dow = parseDow(selectedDate);
     if (dow != null) {
       result.dowLabel = DOW_NAMES[dow] ?? null;
+      // `getDowMultiplier` always returns a row (it clamps the day), so the
+      // compiler, not a check here, is what notices if that ever changes.
       const dowMult = getDowMultiplier(vix, dow);
-      if (dowMult) {
-        result.dowMultHL = dowMult.multHL;
-        result.dowMultOC = dowMult.multOC;
-      }
+      result.dowMultHL = dowMult.multHL;
+      result.dowMultOC = dowMult.multOC;
     }
 
     // ── Range thresholds ─────────────────────────────────────

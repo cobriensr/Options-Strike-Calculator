@@ -576,6 +576,40 @@ describe('useRangeAnalysis — missing core inputs', () => {
 });
 
 // ============================================================
+// Inputs that are not prices or vols
+// ============================================================
+
+describe('useRangeAnalysis — inputs that are not prices or vols', () => {
+  it('leaves the RV fields null, not infinite or negative, when the IV is not above zero', () => {
+    // A negative VIX with no VIX1D gives a negative IV: dividing by it would
+    // read as a negative ratio.
+    const result = render({
+      vix: -20,
+      vix1d: undefined,
+      liveYesterdayHigh: 5800,
+      liveYesterdayLow: 5700,
+    });
+
+    expect(result.rvAnnualized).toBeNull();
+    expect(result.rvIvRatio).toBeNull();
+    expect(result.rvIvLabel).toBeNull();
+  });
+
+  it.each([
+    ['a negative high and low', -1, -2],
+    ['a positive high over a negative low', 5800, -5],
+  ])('reads %s as zero RV, not NaN or a negative one', (_label, high, low) => {
+    const result = render({
+      liveYesterdayHigh: high,
+      liveYesterdayLow: low,
+    });
+
+    expect(result.rvAnnualized).toBe(0);
+    expect(result.rvIvRatio).toBe(0);
+  });
+});
+
+// ============================================================
 // Annualization factor correctness
 // ============================================================
 
