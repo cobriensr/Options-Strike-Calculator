@@ -7,6 +7,64 @@ first independent read. Owner asked for the work the same day ("go ahead with #1
 about agentic coding practice: the review loop rests on reviewers being independent, and today that
 is an instruction, not something enforced.
 
+## Scope as built: the lighter version (owner, 2026-12-09 ~16:13 CT)
+
+After the full design grew to four phases and a change to the parser behind the `.env` secrets
+guard, the owner chose a lighter guard that blocks the obvious git, npm, deploy and file writes
+("the lighter one is fine"). This section overrides the rest of the doc where they differ; the rest
+stays as the reviewed full design, deferred. The full design's Phase 1 (parser records) was stopped
+before it touched the live `env-shell-guard.py`: the local history shows no diff in it. The lighter
+version has had no review of its own; the build's code review is its first.
+
+Built as written: Decisions 1, 2, 3, 4, 5 and 9, the deny message, and the `verifier.md`,
+`spec-reviewer.md`, reviewer tools-list, `code-reviewer.md` template, CLAUDE.md and agents-md
+edits. Changed:
+
+- **Fail open throughout** (replaces Decision 6). Any error in the guard, the parser call
+  included, means silent.
+- **No parser change** (replaces Decision 7). `env-shell-guard.py` is called unchanged, and only its
+  literal `T` targets and `P` destinations are used.
+- **Rules matched per command segment, on its first words** (replaces Decision 8 and the table).
+  The command text is split on `;`, `&&`, `||`, `|`, `&` and newlines outside quotes. Leading
+  `VAR=value`, `env`, `command`, `timeout <n>` and `npx` are dropped, then the first words are
+  matched. For a read-only agent (Decision 1):
+  - The `PowerShell` and `Monitor` tools are denied.
+  - git, after `-C <dir>`, `-c <k=v>` and `--no-pager`: deny `commit`, `push`, `pull`, `add`,
+    `rm`, `mv`, `reset`, `checkout`, `restore`, `switch`, `rebase`, `merge`, `cherry-pick`,
+    `revert`, `clean`, `am`, `bisect`; `apply` unless `--check`, `--stat` or `--numstat`; `stash`
+    unless `list` or `show`; `worktree add`/`remove`/`move`; `branch` with `-d`, `-D`, `-m`, `-M`,
+    `--delete`, `--move`; `tag` with `-d`, `--delete`.
+  - npm: deny `install`, `i`, `ci`, `uninstall`, `update`, `add`, and `run`/`run-script` of
+    `review`, `review:steps`, `build`, `format`. In a segment led by `npm`, `npx`, `prettier`,
+    `eslint` or `vitest`, deny `--write`/`-w` (prettier), `--fix` (eslint), and `-u`/`--update`
+    (vitest), so npm passthrough is caught too.
+  - gh: deny `pr` `create|merge|close|reopen|comment|edit|review|ready`; `issue`
+    `create|close|reopen|comment|edit|delete`; `release` `create|delete|edit`; `workflow run`;
+    `run` `rerun|cancel`; `api` with `-X`/`--method` other than `GET`, or with `-f`, `-F`,
+    `--field`, `--raw-field` or `--input`.
+  - Deny `vercel` and `railway` except `logs`, `ls`, `inspect` and `status`, and deny any `neonctl`.
+  - Deny a literal write target outside the OS temp folder, other than `/dev/null`, `/dev/stdout`
+    and `/dev/stderr`.
+  - Any `Agent` call (Decision 2): a read-only agent dispatched with `name` set is denied.
+- **Phases:** L1 is the guard: full Phase 2's files and its `verifier.md` edit, with these rules.
+  L2 is the agent and doc edits: full Phases 3 and 4.
+- **L1 acceptance:**
+  - Silent for the main session, an `Edit`-tools agent, a no-file agent, an unreadable payload
+    and a broken parser.
+  - The `CLAUDE_PROJECT_DIR` lookup, the `disallowedTools` and `TodoWrite` fixtures, the `Agent`
+    cases and the .sh speed case, as in full Phase 2.
+  - A deny for one example of each rule above.
+  - Silent for `git diff`, `git log`, `git status`, `git stash list`, `npm run lint`,
+    `npx vitest run a.test.ts`, `npx prettier --check src`, `grep -rn "git push" .`,
+    `echo x > /tmp/a.txt`, `git diff > <tmpdir>/d.txt 2>/dev/null`, `gh pr view 1` and
+    `vercel logs x`.
+
+**Known gaps of the lighter version**, on top of the list below: everything the deferred design
+adds. That covers commands nested in `bash -c`, `eval`, heredoc-fed shells and `$(…)`; targets
+with globs or variables, `xargs rm` and `find -delete`; interpreter code; `make`, Python tools,
+archives, curl, `mv` sources and editors; and the deferred design's allowlists, so an unlisted
+write subcommand runs.
+
 ## Goal
 
 An agent whose tools give it no way to edit files also can't edit files, commit, push or deploy
