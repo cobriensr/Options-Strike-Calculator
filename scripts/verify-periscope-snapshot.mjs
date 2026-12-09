@@ -97,12 +97,12 @@ async function main() {
     capturedAt instanceof Date ? capturedAt.toISOString() : capturedAt;
   console.log(`Resolved slot: ${capturedIso}`);
 
-  // 2. Get SPX spot at the captured_at.
+  // 2. Get SPX spot at the captured_at. index_price_at is the closed-bar
+  // lookup the panel's endpoint reads (api/_lib/periscope-query.ts): the
+  // close of the last closed regular-session bar, never the forming one.
   const spotRow = await sql`
-    SELECT close::float8 AS close
-    FROM index_candles_1m
-    WHERE symbol = 'SPX' AND date = ${date} AND timestamp <= ${capturedIso}
-    ORDER BY timestamp DESC LIMIT 1
+    SELECT price::float8 AS close
+    FROM index_price_at('SPX', ${date}::date, ${capturedIso}::timestamptz)
   `;
   const spot = spotRow[0]?.close;
   if (!spot) {
