@@ -1,9 +1,10 @@
 #!/usr/bin/env tsx
 /**
- * Verify the cheap-gate conviction edge on a REALIZED stop-based metric,
+ * Verify the cheap-gate conviction edge on a REALIZED trail-exit metric,
  * not just % peak — guarding against the "% favors cheap options"
- * artifact. Metric: realized_trail30_10_pct (trail 30-min max, exit on
- * -10%), which includes the downside you actually eat with a stop.
+ * artifact. Metric: realized_trail30_10_pct (trails from +30% with a
+ * 10-point giveback; a fire that never reaches +30% holds to the last
+ * print), which includes the downside you actually eat. It has no stop.
  *
  * Same OOS split (train = earlier 60% of dates, test = later 40%). We
  * report, per gate, on BOTH metrics so we can see if the realized story
@@ -33,7 +34,7 @@ interface Fire {
   ot: 'C' | 'P';
   strike: number;
   peak: number | null;
-  realized: number | null; // trail30_10 (stop-based)
+  realized: number | null; // trail30_10 (trail exit, no stop)
   tier50: number | null; // tier50_holdeod (profit-target exit)
   tod: string | null;
   entry: number | null;
@@ -189,8 +190,8 @@ const HEADER =
 
   const out =
     `# Conviction cheap-gate — realized-metric verification (OOS) — LF — 2026-05-29\n\n` +
-    `Realized metric: \`realized_trail30_10_pct\` (trail 30-min max, exit −10%). ` +
-    `Checks whether the cheap-gate edge survives a stop-based outcome, not just % peak. ` +
+    `Realized metric: \`realized_trail30_10_pct\` (trails from +30% with a 10-point giveback, else holds to the last print). ` +
+    `Checks whether the cheap-gate edge survives a realized outcome with no downside stop, not just % peak. ` +
     `Gates apply on top of conviction geometry (except the all-fires baseline row).\n\n` +
     sections.join('\n\n') +
     `\n\n_If mean realized% and realized win% rise monotonically with cheapness on the ` +

@@ -53,7 +53,7 @@ interface Fire {
   ot: 'C' | 'P';
   strike: number;
   peak: number | null;
-  trail: number | null; // realized_trail30_10_pct (stop policy)
+  trail: number | null; // realized_trail30_10_pct (trail exit)
   tier50: number | null; // realized_tier50_holdeod_pct (target else EOD)
   reload: boolean | null; // production reload_tagged
   sgamma: number | null; // spx_spot_gamma_oi (dealer positioning)
@@ -510,7 +510,7 @@ function section(
     `split at ${splits.splitDate} — most-recent ~30% of dates held out). ` +
     `silent_boom_alerts lacks reload_tagged, tod, and realized_tier50_holdeod_pct, ` +
     `so the four signals are tested on LF.\n\n` +
-    `Metrics: trail30 = \`realized_trail30_10_pct\` (trail-30m max, −10% stop); ` +
+    `Metrics: trail30 = \`realized_trail30_10_pct\` (trails from +30% with a 10-point giveback, else holds to the last print; no downside stop); ` +
     `tier50 = \`realized_tier50_holdeod_pct\` (+50% target else EOD); both are ` +
     `realized-DOLLAR policies (the verdict). hit≥50% peak is reference only — it ` +
     `overstates edge for cheap options. ⚠ = test n < ${SMALL_N} (untrustworthy).\n\n` +

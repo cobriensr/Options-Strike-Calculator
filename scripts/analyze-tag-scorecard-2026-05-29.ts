@@ -8,7 +8,7 @@
  *
  * Methodology (mirrors scripts/analyze-conviction-*-2026-05-29.ts):
  *   - neon + dotenv .env.local, paged load of lottery_finder_fires.
- *   - PRIMARY metric: realized_trail30_10_pct (stop-based realized %).
+ *   - PRIMARY metric: realized_trail30_10_pct (trail-exit realized %).
  *     mean realized% and win% (realized > 0) are the VERDICT metrics.
  *   - SECONDARY (reference only): peak_ceiling_pct hit ≥ 50%. We have
  *     repeatedly seen % peak overstate edge, so it never drives a verdict.
@@ -498,7 +498,7 @@ function buildBottomLine(results: Result[]): string {
       ? '_(none)_'
       : rs.map((r) => `**${r.name}** (sep ${f1(r.sepReal)}pp)`).join('; ');
   return [
-    `**The dominant truth: realized stop-based outcome is monotone in \`score\` / \`combined_score\`, and almost nothing else.** ` +
+    `**The dominant truth: realized trail-exit outcome is monotone in \`score\` / \`combined_score\`, and almost nothing else.** ` +
       `combined_score quintiles walk cleanly from −6.0% (Q1) to +3.9% (Q5) realized mean on the holdout, and raw \`score\` ` +
       `from −4.1% (<0) to +9.5% (12–17). The 🔥 Tier badge is a read-time render of exactly this score, so the tier badge ` +
       `is the single most earned piece of screen space — it just isn't a *stored* column, so it shows under "NOT-STORED".`,
@@ -513,7 +513,7 @@ function buildBottomLine(results: Result[]): string {
       `**cluster_bonus** (only 2026-05-26+) and **TAKE-IT model-OOS** fall in the same bucket for the same reason.`,
     '',
     `**Tags that separate but toward WORSE realized outcome (informative as a *caution*, not a green light):** ${fmt(worse)}. ` +
-      `Note 0DTE in particular: it looks great on % peak (39% vs 27% hit≥50%) but is −4.5pp WORSE on realized stop-based return — ` +
+      `Note 0DTE in particular: it looks great on % peak (39% vs 27% hit≥50%) but is −4.5pp WORSE on realized trail-exit return —` +
       `the textbook "%-peak overstates edge" pattern. A 0DTE badge that reads as bullish is actively misleading on realized R.`,
     '',
     `**Weak / borderline:** ${fmt(weak)}.`,
@@ -689,7 +689,7 @@ function buildBottomLine(results: Result[]): string {
     `# Tag Value Scorecard — Lottery Finder badges vs realized OOS outcome — 2026-05-29\n\n` +
     `**Question:** for each SIGNAL/CONTEXT badge on a Lottery Finder fire row, does its presence actually ` +
     `separate REALIZED outcomes out-of-sample — or is it just screen decoration?\n\n` +
-    `**Primary metric (verdict):** \`realized_trail30_10_pct\` — stop-based realized %. mean realized% and ` +
+    `**Primary metric (verdict):** \`realized_trail30_10_pct\` — trail-exit realized % (trails from +30% with a 10-point giveback, else holds to the last print; no downside stop). mean realized% and ` +
     `win% (realized>0). **Secondary (reference only):** peak_ceiling_pct hit ≥ 50% — % peak repeatedly ` +
     `overstates edge, so it never drives a verdict.\n\n` +
     `**OOS split:** train = earliest 70% of distinct dates (< ${splitDate}), test = latest 30% (≥ ${splitDate}). ` +

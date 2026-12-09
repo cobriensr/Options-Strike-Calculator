@@ -18,7 +18,7 @@
  *   3. Tag every fire as pre-trigger / trigger-onward.
  *
  * Then compares realized outcomes (peak_ceiling_pct, hit-≥50%,
- * hit-≥100%, a stop-based realized policy, minutes_to_peak) across:
+ * hit-≥100%, a trail-exit realized policy, minutes_to_peak) across:
  *   - ALL fires (baseline)
  *   - non-conviction groups with ≥3 fires (the honest control)
  *   - conviction groups, WHOLE cluster (includes fire #1)
@@ -55,7 +55,7 @@ const WINDOW_MS = HIGH_CONVICTION_MAX_SPREAD_MINUTES * 60_000;
 interface Fire extends RollupAlertSummary {
   ms: number;
   peak: number | null;
-  realized: number | null; // stop-based policy (trail30_10), common to both
+  realized: number | null; // trail-exit policy (trail30_10), common to both
   minutesToPeak: number | null;
   takeitProb: number | null;
   tod: string | null;
@@ -413,8 +413,8 @@ function analyzeSystem(name: string, groups: Group[]): string {
     `using the production pure functions. Outcomes are realized after the fire; ` +
     `"trigger-onward" scores only fires at/after the moment the badge would first ` +
     `light up (the tradeable edge), "pre-trigger" is the move that already happened.\n\n` +
-    `**peak%** = max % gain reached after fire; **realized%** = trail-30m-max then ` +
-    `-10%-stop exit policy; **hit≥50/100%** = share of fires whose peak cleared that bar.\n\n` +
+    `**peak%** = max % gain reached after fire; **realized%** = trails from +30% with ` +
+    `a 10-point giveback, else holds to the last print (no downside stop); **hit≥50/100%** = share of fires whose peak cleared that bar.\n\n` +
     lfReport +
     '\n\n' +
     sbReport +
