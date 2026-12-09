@@ -151,6 +151,50 @@ describe('tryParseOccChain', () => {
       ),
     ).toBeNull();
   });
+
+  it.each([
+    [
+      'a UW page that is neither OCC path',
+      'https://unusualwhales.com/stock/TSLA',
+    ],
+    ['the UW home page', 'https://unusualwhales.com/'],
+    [
+      'a chain parameter on a page that is not the flow path',
+      'https://unusualwhales.com/stock/TSLA?chain=TSLA261016C00800000',
+    ],
+  ])('returns null on %s', (_label, url) => {
+    // The URL helper falls through to its final null, and the bare parse
+    // then fails on the URL text.
+    expect(tryParseOccChain(url)).toBeNull();
+  });
+
+  it.each([
+    ['no query at all', 'https://unusualwhales.com/flow/option_chains'],
+    [
+      'a query without chain',
+      'https://unusualwhales.com/flow/option_chains?tab=live',
+    ],
+  ])('returns null on the UW flow path with %s', (_label, url) => {
+    expect(tryParseOccChain(url)).toBeNull();
+  });
+
+  // The CBOE pivot the header documents: years 00-49 are 20xx, 50-99 are 19xx.
+  it.each([
+    ['SPY490101C00100000', '2049-01-01'],
+    ['SPY500101C00100000', '1950-01-01'],
+    ['SPY990101C00100000', '1999-01-01'],
+  ])('reads the two-digit year of %s as %s', (occ, expiry) => {
+    expect(tryParseOccChain(occ)?.expiry).toBe(expiry);
+  });
+
+  it('parses a 19xx expiry in full', () => {
+    expect(tryParseOccChain('SPY990101P00100000')).toEqual({
+      ticker: 'SPY',
+      expiry: '1999-01-01',
+      side: 'P',
+      strike: 100,
+    });
+  });
 });
 
 describe('tryParseUwTicker', () => {
@@ -194,5 +238,31 @@ describe('tryParseUwTicker', () => {
     expect(tryParseUwTicker('TSLA261016C00800000')).toBeNull();
     expect(tryParseUwTicker('hello world')).toBeNull();
     expect(tryParseUwTicker('')).toBeNull();
+  });
+
+  it('returns null on a chain parameter on a page that is not the flow path', () => {
+    expect(
+      tryParseUwTicker('https://unusualwhales.com/stock/TSLA?chain=NFLX'),
+    ).toBeNull();
+  });
+
+  it('returns null on the flow path with no chain parameter', () => {
+    expect(
+      tryParseUwTicker('https://unusualwhales.com/flow/option_chains'),
+    ).toBeNull();
+    expect(
+      tryParseUwTicker('https://unusualwhales.com/flow/option_chains?tab=live'),
+    ).toBeNull();
+  });
+
+  // Neither is an OCC body, so the OCC check does not return first: it is the
+  // ticker pattern that rejects them.
+  it.each([
+    ['a leading digit', '?chain=1ABC'],
+    ['an empty chain', '?chain='],
+  ])('returns null on a chain with %s', (_label, query) => {
+    expect(
+      tryParseUwTicker(`https://unusualwhales.com/flow/option_chains${query}`),
+    ).toBeNull();
   });
 });
