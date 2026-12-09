@@ -160,35 +160,39 @@ describe('analyze-calibration.ts', () => {
   });
 });
 
+const MODES = ['entry', 'midday', 'review'] as const;
+
+const outputSchema = z.looseObject({
+  chartConfidence: z.record(
+    z.string(),
+    z.looseObject({
+      note: z.string(),
+      signal: z.string(),
+      confidence: z.string(),
+    }),
+  ),
+  risks: z.array(z.string()),
+});
+
+// The example embeds the parsed analysis through JSON.stringify, so the
+// rendered text after "Correct output:" parses back to the same JSON.
+const rendered = (mode: string) => {
+  const example = getCalibrationExample(mode);
+  const marker = 'Correct output:\n';
+  const start = example.indexOf(marker);
+  const end = example.lastIndexOf('\n</calibration_example>');
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  return outputSchema.parse(
+    JSON.parse(example.slice(start + marker.length, end)),
+  );
+};
+
 describe('calibration examples — no raw ES-SPX basis reading (2026-12-07)', () => {
   // ES trades +10 to +60 pts above SPX by its carry, and the prompt now reads
   // the basis as a change since the 8:30-8:34 CT reference. Worked examples
   // that judged the raw size (the old ±2 / >5 pts bands) would teach the
   // model the rule the prompt just dropped.
-  const MODES = ['entry', 'midday', 'review'] as const;
-
-  const outputSchema = z.looseObject({
-    chartConfidence: z.record(
-      z.string(),
-      z.looseObject({ signal: z.string(), confidence: z.string() }),
-    ),
-    risks: z.array(z.string()),
-  });
-
-  // The example embeds the parsed analysis through JSON.stringify, so the
-  // rendered text after "Correct output:" parses back to the same JSON.
-  const rendered = (mode: string) => {
-    const example = getCalibrationExample(mode);
-    const marker = 'Correct output:\n';
-    const start = example.indexOf(marker);
-    const end = example.lastIndexOf('\n</calibration_example>');
-    expect(start).toBeGreaterThan(-1);
-    expect(end).toBeGreaterThan(start);
-    return outputSchema.parse(
-      JSON.parse(example.slice(start + marker.length, end)),
-    );
-  };
-
   it.each(MODES)('%s example still renders a parseable analysis', (mode) => {
     expect(Object.keys(rendered(mode).chartConfidence)).toHaveLength(16);
   });
@@ -232,6 +236,60 @@ describe('calibration examples — no raw ES-SPX basis reading (2026-12-07)', ()
     expect(risks[next - 1]).toContain(
       'Per Lesson 11, if VIX1D continues rising, the inversion thesis weakens.',
     );
+  });
+});
+
+describe('calibration examples — the σ reading compares yearly with yearly (2026-12-08)', () => {
+  // The old line set the calculator's yearly σ beside UW's 0DTE implied move,
+  // a move to expiry, and printed "1004% wider". The line now compares σ with
+  // the 0DTE row's yearly IV, so an example that teaches the old reading
+  // would teach the model to read a cone as wider when it is narrower.
+  const ivTermStructure = (mode: string) => {
+    const entry = rendered(mode).chartConfidence.ivTermStructure;
+    if (entry === undefined) throw new Error(`${mode}: no ivTermStructure`);
+    return entry;
+  };
+
+  it.each(MODES)(
+    '%s ivTermStructure note sets no implied move against the calculator σ',
+    (mode) => {
+      const { note } = ivTermStructure(mode);
+      expect(note).not.toContain('1004%');
+      expect(note).not.toContain('API 0DTE move');
+      // A move quoted next to the calculator's σ, in either order. A number
+      // like 1.40% holds a dot, so the gap is a length, not "no full stop".
+      expect(note).not.toMatch(/implied move.{0,60}calculator σ/);
+      expect(note).not.toMatch(/calculator σ.{0,60}implied move/);
+    },
+  );
+
+  it('midday reads σ 19.88% against a 0DTE IV of 24% as a cone 17% narrower', () => {
+    const { note, signal, confidence } = ivTermStructure('midday');
+    expect(note).toContain(
+      'σ calibration shows the cone is 17% narrower than market pricing (calculator σ 19.88% vs 0DTE IV 24%). RV/IV at 0.28',
+    );
+    // The example holds six short calls inside its straddle cone, so it does
+    // not add a rule about keeping strikes outside the cone.
+    expect(note).not.toContain('keep the short strikes outside the cone');
+    // The realized-vs-implied reading is a separate, valid measure.
+    expect(note).toContain(
+      'RV/IV at 0.28 = deeply IV-rich. The market is massively overpricing movement relative to realized.',
+    );
+    expect({ signal, confidence }).toEqual({
+      signal: 'FAVORABLE',
+      confidence: 'HIGH',
+    });
+  });
+
+  it('review drops the σ clause and keeps the range-versus-implied-move check', () => {
+    const { note, signal, confidence } = ivTermStructure('review');
+    expect(note).toBe(
+      'Flat term structure (0DTE/30D ratio 0.98). The flat structure combined with VIX1D extreme inversion (25%) confirmed premium-rich conditions for selling — actual range (42.2 pts, 0.64%) was well within the 1.40% implied move.',
+    );
+    expect({ signal, confidence }).toEqual({
+      signal: 'FAVORABLE',
+      confidence: 'MODERATE',
+    });
   });
 });
 
