@@ -116,6 +116,42 @@ function makeSpotRow(
   };
 }
 
+/** The UTC clock times 'HH:MM' from `from` to `to` inclusive, one a minute. */
+function clockMinutes(from: string, to: string): string[] {
+  const times: string[] = [];
+  const end = Date.parse(`2000-01-01T${to}:00Z`);
+  for (let t = Date.parse(`2000-01-01T${from}:00Z`); t <= end; t += 60_000) {
+    times.push(new Date(t).toISOString().slice(11, 16));
+  }
+  return times;
+}
+
+/**
+ * One row at each UTC clock time of `day`. The price is 5000 plus the minutes
+ * since 00:00 UTC (14:20 is 5860), so a printed line names the row it came from.
+ */
+function spotRowsAt(day: string, times: string[]): SpotExposureRow[] {
+  return times.map((time) => {
+    const [hours, minutes] = time.split(':').map(Number);
+    return makeSpotRow({
+      timestamp: `${day}T${time}:00.000Z`,
+      price: 5000 + hours! * 60 + minutes!,
+    });
+  });
+}
+
+/**
+ * The lines under "Recent History (5-min intervals):", each cut before its
+ * first figure after the price, so a row reads "<time> ET — SPX: <price>" and
+ * a step with no row reads "<time> ET — no data".
+ */
+function historyLabels(text: string): string[] {
+  const lines = text.split('\n');
+  const at = lines.indexOf('  Recent History (5-min intervals):');
+  expect(at).toBeGreaterThanOrEqual(0);
+  return lines.slice(at + 1).map((line) => line.trim().split(' | ')[0]!);
+}
+
 // The Rule 16 regime label reads the figure printed beside it (repo-wide call
 // 6, owner 2026-12-07), so each row is a raw net gamma, the text it prints as,
 // and the tier of that text with the prompt's operators (POSITIVE is "> 50,000"
@@ -2965,11 +3001,258 @@ describe('db.ts', () => {
       expect(result).toContain('SPX: 5825');
     });
 
-    it('does not show trend or history for single row', () => {
+    // One row has no trend to print (the cash-open line stands in) and no
+    // history to space out.
+    it('shows no trend figures and no history for a single row', () => {
       const result = formatSpotExposuresForClaude([makeSpotRow()])!;
 
-      expect(result).not.toContain('Intraday Trend');
+      expect(result).toContain(
+        '\n  Intraday Trend: starts at the 09:30 ET cash open',
+      );
+      expect(result).not.toContain('Intraday Trend (');
       expect(result).not.toContain('Recent History');
+    });
+
+    // The history steps back from the latest row in 5-minute buckets, chosen
+    // by timestamp. 2026-06-10 is in daylight time, so 10:20 ET is 14:20 UTC.
+    describe('Recent History (5-min intervals)', () => {
+      it('prints one row per 5-minute step, oldest first, for a feed with a row every minute', () => {
+        const rows = spotRowsAt('2026-06-10', clockMinutes('13:55', '14:20'));
+
+        const result = formatSpotExposuresForClaude(rows)!;
+
+        expect(historyLabels(result)).toEqual([
+          '09:55 AM ET — SPX: 5835',
+          '10:00 AM ET — SPX: 5840',
+          '10:05 AM ET — SPX: 5845',
+          '10:10 AM ET — SPX: 5850',
+          '10:15 AM ET — SPX: 5855',
+          '10:20 AM ET — SPX: 5860',
+        ]);
+      });
+
+      it('prints the step time and "no data" for a step with no row, and prints no row twice', () => {
+        // No row from 10:02 to 10:13 ET: the 10:10 step is empty, and the
+        // 10:01 row stands in for the 10:05 step under its own time.
+        const rows = spotRowsAt('2026-06-10', [
+          ...clockMinutes('13:55', '14:01'),
+          ...clockMinutes('14:14', '14:20'),
+        ]);
+
+        const result = formatSpotExposuresForClaude(rows)!;
+
+        expect(historyLabels(result)).toEqual([
+          '09:55 AM ET — SPX: 5835',
+          '10:00 AM ET — SPX: 5840',
+          '10:01 AM ET — SPX: 5841',
+          '10:10 AM ET — no data',
+          '10:15 AM ET — SPX: 5855',
+          '10:20 AM ET — SPX: 5860',
+        ]);
+        expect(result.match(/10:01 AM ET/g)).toHaveLength(1);
+      });
+
+      it('puts a row exactly 5 minutes before the latest in step 1, and drops one exactly 30 minutes before', () => {
+        // Steps are (T-5k-5, T-5k]: 14:15 is T-5 (step 1, not step 0), 13:55
+        // is T-25 (the oldest step), and 13:50 is T-30, outside all six.
+        const rows = spotRowsAt('2026-06-10', [
+          '13:50',
+          '13:55',
+          '14:15',
+          '14:20',
+        ]);
+
+        const result = formatSpotExposuresForClaude(rows)!;
+
+        expect(historyLabels(result)).toEqual([
+          '09:55 AM ET — SPX: 5835',
+          '10:00 AM ET — no data',
+          '10:05 AM ET — no data',
+          '10:10 AM ET — no data',
+          '10:15 AM ET — SPX: 5855',
+          '10:20 AM ET — SPX: 5860',
+        ]);
+        expect(result).not.toContain('09:50 AM ET');
+      });
+
+      it('prints the latest row of a step by timestamp, not by its place in the array', () => {
+        // 14:01 sits after 14:03 in the array; both are in the 10:05 step.
+        const rows = [
+          ...spotRowsAt('2026-06-10', ['14:03', '14:01']),
+          ...spotRowsAt('2026-06-10', ['14:20']),
+        ];
+
+        const result = formatSpotExposuresForClaude(rows)!;
+
+        expect(historyLabels(result)).toContain('10:03 AM ET — SPX: 5843');
+        expect(result).not.toContain('10:01 AM ET');
+      });
+
+      it('does not cut the history at the cash open: a pre-open row prints under its own time', () => {
+        // 13:25 UTC is 09:25 ET, before the 09:30 open. 09:15 and 09:20 ET
+        // have no row.
+        const rows = spotRowsAt('2026-06-10', clockMinutes('13:25', '13:40'));
+
+        const result = formatSpotExposuresForClaude(rows)!;
+
+        expect(historyLabels(result)).toEqual([
+          '09:15 AM ET — no data',
+          '09:20 AM ET — no data',
+          '09:25 AM ET — SPX: 5805',
+          '09:30 AM ET — SPX: 5810',
+          '09:35 AM ET — SPX: 5815',
+          '09:40 AM ET — SPX: 5820',
+        ]);
+      });
+
+      it('steps in the same ET time in winter, when 10:20 ET is 15:20 UTC', () => {
+        const rows = spotRowsAt('2026-01-15', clockMinutes('14:55', '15:20'));
+
+        const result = formatSpotExposuresForClaude(rows)!;
+
+        expect(historyLabels(result)).toEqual([
+          '09:55 AM ET — SPX: 5895',
+          '10:00 AM ET — SPX: 5900',
+          '10:05 AM ET — SPX: 5905',
+          '10:10 AM ET — SPX: 5910',
+          '10:15 AM ET — SPX: 5915',
+          '10:20 AM ET — SPX: 5920',
+        ]);
+      });
+    });
+
+    // The trend and its price move start at the first row at or after 09:30 ET
+    // on the latest row's ET date, not at the first row of the date (about
+    // 05:37 CT, before the open).
+    describe('Intraday Trend start', () => {
+      const CASH_OPEN_LINE =
+        '\n  Intraday Trend: starts at the 09:30 ET cash open';
+
+      it('starts at the first row at or after the open, in daylight time (open 13:30 UTC)', () => {
+        const rows = [
+          makeSpotRow({
+            timestamp: '2026-06-10T13:10:00.000Z',
+            price: 5700,
+            gammaOi: 10_000_000_000,
+          }),
+          makeSpotRow({
+            timestamp: '2026-06-10T13:29:00.000Z',
+            price: 5710,
+            gammaOi: 20_000_000_000,
+          }),
+          makeSpotRow({
+            timestamp: '2026-06-10T13:30:00.000Z',
+            price: 5800,
+            gammaOi: 80_000_000_000,
+          }),
+          makeSpotRow({
+            timestamp: '2026-06-10T13:45:00.000Z',
+            price: 5815,
+            gammaOi: 90_000_000_000,
+          }),
+          makeSpotRow({
+            timestamp: '2026-06-10T14:00:00.000Z',
+            price: 5830,
+            gammaOi: 100_000_000_000,
+          }),
+        ];
+
+        const result = formatSpotExposuresForClaude(rows)!;
+
+        // From the 13:30 row: 30 minutes, +20,000 of OI gamma, +30 points.
+        expect(result).toContain('  Intraday Trend (30 min):');
+        expect(result).toContain(
+          'OI Gamma: improving (toward positive) (+20.0K change)',
+        );
+        expect(result).toContain('Price: 5800 → 5830 (+30 pts)');
+        expect(result).not.toContain('5700 →');
+        expect(result).not.toContain('5710 →');
+        expect(result).not.toContain(CASH_OPEN_LINE);
+      });
+
+      it('starts at the first row at or after the open, in standard time (open 14:30 UTC)', () => {
+        // 13:30 UTC is 08:30 ET in January: before the open, though it is the
+        // daylight-time open's clock time.
+        const rows = [
+          makeSpotRow({
+            timestamp: '2026-01-15T13:30:00.000Z',
+            price: 5700,
+            gammaOi: 10_000_000_000,
+          }),
+          makeSpotRow({
+            timestamp: '2026-01-15T14:00:00.000Z',
+            price: 5710,
+            gammaOi: 20_000_000_000,
+          }),
+          makeSpotRow({
+            timestamp: '2026-01-15T14:30:00.000Z',
+            price: 5800,
+            gammaOi: 80_000_000_000,
+          }),
+          makeSpotRow({
+            timestamp: '2026-01-15T15:00:00.000Z',
+            price: 5780,
+            gammaOi: 60_000_000_000,
+          }),
+        ];
+
+        const result = formatSpotExposuresForClaude(rows)!;
+
+        expect(result).toContain('  Intraday Trend (30 min):');
+        expect(result).toContain(
+          'OI Gamma: deteriorating (toward negative) (-20.0K change)',
+        );
+        expect(result).toContain('Price: 5800 → 5780 (-20 pts)');
+        expect(result).not.toContain(CASH_OPEN_LINE);
+      });
+
+      it.each([
+        ['daylight time', '2026-06-10', ['12:00', '12:30', '13:00', '13:29']],
+        ['standard time', '2026-01-15', ['13:00', '13:30', '14:00', '14:29']],
+      ])(
+        'says the trend starts at the open, and keeps the panel, when every row is before it (%s)',
+        (_season, day, times) => {
+          const result = formatSpotExposuresForClaude(spotRowsAt(day, times))!;
+
+          expect(result).toContain('SPX Aggregate GEX Panel');
+          expect(result).toContain('Rule 16 Regime:');
+          expect(result).toContain(CASH_OPEN_LINE);
+          expect(result).not.toContain('Intraday Trend (');
+          expect(result).not.toContain('OI Gamma:');
+          expect(result).not.toContain('Price:');
+          // The history still prints, pre-open rows and all.
+          expect(historyLabels(result).length).toBe(6);
+        },
+      );
+
+      it('says the trend starts at the open, with no figures, when one row is at or after it', () => {
+        const rows = [
+          makeSpotRow({ timestamp: '2026-06-10T13:20:00.000Z', price: 5700 }),
+          makeSpotRow({ timestamp: '2026-06-10T13:30:00.000Z', price: 5800 }),
+        ];
+
+        const result = formatSpotExposuresForClaude(rows)!;
+
+        expect(result).toContain('SPX Aggregate GEX Panel');
+        expect(result).toContain(CASH_OPEN_LINE);
+        expect(result).not.toContain('Intraday Trend (');
+        expect(result).not.toContain('Price:');
+      });
+
+      it('dates the open by the latest row, not by the first', () => {
+        // A row from the day before sits ahead of the date's rows; its own
+        // date's open is not the one in force.
+        const rows = [
+          makeSpotRow({ timestamp: '2026-06-09T20:00:00.000Z', price: 5600 }),
+          makeSpotRow({ timestamp: '2026-06-10T13:30:00.000Z', price: 5800 }),
+          makeSpotRow({ timestamp: '2026-06-10T13:40:00.000Z', price: 5810 }),
+        ];
+
+        const result = formatSpotExposuresForClaude(rows)!;
+
+        expect(result).toContain('  Intraday Trend (10 min):');
+        expect(result).toContain('Price: 5800 → 5810 (+10 pts)');
+      });
     });
 
     it('adds no volume note when volume gamma is exactly zero', () => {

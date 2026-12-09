@@ -8,6 +8,10 @@
 import { getDb, withDbRetry } from './db.js';
 import { neonDateStr, neonIso } from './db-date.js';
 import { formatSignedCount, formatSignedDollar } from './format-helpers.js';
+import {
+  getETDateStr,
+  getETMarketOpenUtcIso,
+} from '../../src/utils/timezone.js';
 import type { InternalSymbol } from '../../src/types/market-internals.js';
 
 // ============================================================
@@ -569,7 +573,7 @@ export function formatSpotExposuresForClaude(
   if (rows.length === 0) return null;
 
   const latest = rows.at(-1)!;
-  const first = rows[0]!;
+  const latestMs = Date.parse(latest.timestamp);
 
   // Convert to screenshot scale (÷ 1,000,000)
   const oiGex = latest.gammaOi / 1_000_000;
@@ -586,16 +590,9 @@ export function formatSpotExposuresForClaude(
   const lines: string[] = [];
 
   // Latest snapshot
-  const latestTime = new Date(latest.timestamp).toLocaleTimeString('en-US', {
-    timeZone: 'America/New_York',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  });
-
   lines.push(
     'SPX Aggregate GEX Panel (from API — intraday):',
-    `  Latest (${latestTime} ET) — SPX at ${latest.price}:`,
+    `  Latest (${etClock(latestMs)} ET) — SPX at ${latest.price}:`,
     `    OI Net Gamma Exposure: ${oiGexPrinted.text}`,
     `    Volume Net Gamma Exposure: ${volGexPrinted.text}`,
     `    Directionalized Volume Net Gamma: ${fmtGex(dirGex)}`,
@@ -643,13 +640,24 @@ export function formatSpotExposuresForClaude(
     );
   }
 
-  // Intraday trend
-  if (rows.length >= 2) {
+  // Intraday trend, from the first row at or after the 09:30 ET cash open of
+  // the latest row's ET date. The table holds rows from before the open (the
+  // first SPX row of a day is about 05:37 CT), so a trend from rows[0] would
+  // start hours early and call a pre-open move an intraday one. Before the
+  // open, or with only one row since it, the panel keeps its place and says
+  // when the trend starts instead of printing figures.
+  // getETDateStr returns a well-formed date, so the open is never null.
+  const openMs = Date.parse(
+    getETMarketOpenUtcIso(getETDateStr(new Date(latestMs)))!,
+  );
+  const firstSinceOpen = rows.findIndex(
+    (r) => Date.parse(r.timestamp) >= openMs,
+  );
+  if (firstSinceOpen >= 0 && firstSinceOpen < rows.length - 1) {
+    const first = rows[firstSinceOpen]!;
     const oiChange = (latest.gammaOi - first.gammaOi) / 1_000_000;
     const minutes = Math.round(
-      (new Date(latest.timestamp).getTime() -
-        new Date(first.timestamp).getTime()) /
-        60000,
+      (latestMs - Date.parse(first.timestamp)) / 60000,
     );
 
     // The word and the sign follow the rounded figure printed beside them
@@ -670,26 +678,75 @@ export function formatSpotExposuresForClaude(
       `    OI Gamma: ${gammaDir2} (${fmtGex(oiChange)} change)`,
       `    Price: ${first.price} → ${latest.price} (${priceMove > 0 ? '+' : ''}${priceMove.toFixed(0)} pts)`,
     );
+  } else {
+    lines.push('', '  Intraday Trend: starts at the 09:30 ET cash open');
   }
 
-  // Recent time series (last 6 data points)
+  // Recent time series: six 5-minute steps back from the latest row
   if (rows.length > 1) {
-    const recentRows = rows.slice(-6);
-    lines.push('', '  Recent History (5-min intervals):');
-    for (const row of recentRows) {
-      const time = new Date(row.timestamp).toLocaleTimeString('en-US', {
-        timeZone: 'America/New_York',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: true,
-      });
-      lines.push(
-        `    ${time} ET — SPX: ${row.price} | OI: ${fmtGex(row.gammaOi / 1_000_000)} | Vol: ${fmtGex(row.gammaVol / 1_000_000)} | Dir: ${fmtGex(row.gammaDir / 1_000_000)}`,
-      );
-    }
+    lines.push(
+      '',
+      '  Recent History (5-min intervals):',
+      ...recentHistoryLines(rows, latestMs),
+    );
   }
 
   return lines.join('\n');
+}
+
+/** The ET clock time of an instant, as "09:30 AM". */
+function etClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString('en-US', {
+    timeZone: 'America/New_York',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
+
+const HISTORY_STEPS = 6;
+const HISTORY_STEP_MS = 5 * 60_000;
+
+/**
+ * The Aggregate GEX Panel's history lines, oldest first: six steps of five
+ * minutes back from the latest row, 30 minutes in all. The feed writes a row
+ * a minute and skips all-zero rows and outages, so the steps are chosen by
+ * timestamp, not by position, or the spacing would not match the label.
+ *
+ * Step k covers the half-open window (T-5k-5 min, T-5k min], T being the
+ * latest row's time, and prints the latest row in it under that row's own
+ * time, so no row prints twice. A step with no row prints its own time and
+ * "no data". The history is not cut at the cash open: a pre-open row shows as
+ * pre-open.
+ */
+function recentHistoryLines(
+  rows: SpotExposureRow[],
+  latestMs: number,
+): string[] {
+  type Held = { row: SpotExposureRow; ms: number };
+  const held = Array.from(
+    { length: HISTORY_STEPS },
+    (): Held | undefined => undefined,
+  );
+  for (const row of rows) {
+    const ms = Date.parse(row.timestamp);
+    // A row t old belongs to step floor(t / 5 min). One newer than the latest,
+    // 30 minutes or more older, or with an unreadable time has no step.
+    const step = Math.floor((latestMs - ms) / HISTORY_STEP_MS);
+    if (!(step >= 0 && step < HISTORY_STEPS)) continue;
+    const kept = held[step];
+    if (kept === undefined || ms > kept.ms) held[step] = { row, ms };
+  }
+  return held
+    .map((entry, step) => {
+      if (entry === undefined) {
+        const stepMs = latestMs - step * HISTORY_STEP_MS;
+        return `    ${etClock(stepMs)} ET — no data`;
+      }
+      const { row } = entry;
+      return `    ${etClock(entry.ms)} ET — SPX: ${row.price} | OI: ${fmtGex(row.gammaOi / 1_000_000)} | Vol: ${fmtGex(row.gammaVol / 1_000_000)} | Dir: ${fmtGex(row.gammaDir / 1_000_000)}`;
+    })
+    .reverse();
 }
 
 /**
