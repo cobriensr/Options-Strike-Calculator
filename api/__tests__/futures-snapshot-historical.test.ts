@@ -11,7 +11,11 @@ import { mockRequest, mockResponse } from './helpers';
 
 const mockSql = vi.fn().mockResolvedValue([]);
 
-vi.mock('../_lib/db.js', () => ({
+// sendDbErrorResponse reads TransientDbError off this module to tell a blip
+// from a genuine error, so the real class stays.
+vi.mock('../_lib/db.js', async (importOriginal) => ({
+  TransientDbError: (await importOriginal<typeof import('../_lib/db.js')>())
+    .TransientDbError,
   getDb: vi.fn(() => mockSql),
   withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
 }));
@@ -96,6 +100,42 @@ function makeSymbolData(overrides: Partial<SymbolData> = {}): SymbolData {
   };
 }
 
+/** A market_snapshots row as the basis read selects it. */
+interface SpxRow {
+  spx: string;
+  entry_time: string;
+  created_at: string;
+}
+
+/**
+ * The slots of 2026-04-17 are CDT (UTC-5). `createdAt` defaults to the
+ * evening of the trade date: a replay saved after the session, which the
+ * basis must still read as history of its slot.
+ */
+function makeSpxRow(
+  spx: number,
+  entryTime: string,
+  createdAt = '2026-04-17T23:00:00.000Z',
+): SpxRow {
+  return { spx: String(spx), entry_time: entryTime, created_at: createdAt };
+}
+
+/** The rows the existing tests pair with: a slot equal to PICKED_AT (2:30 PM CT). */
+const SPX_5700_AT_PICK: SpxRow[] = [makeSpxRow(5700, '2:30 PM CT')];
+
+/**
+ * ES bars for a pick other than PICKED_AT: the latest closed bar is one
+ * minute before `atIso`, the hour-ago bar an hour and a minute before it.
+ */
+function esBarsBefore(atIso: string, latestClose = '5710'): SymbolData {
+  const atMs = new Date(atIso).getTime();
+  return makeSymbolData({
+    latestClose,
+    latestTs: new Date(atMs - 60_000).toISOString(),
+    hourAgoTs: new Date(atMs - 61 * 60_000).toISOString(),
+  });
+}
+
 /**
  * Install a dispatcher on mockSql that routes queries by template
  * content. Mirrors the shape used in fetch-futures-snapshot.test.ts,
@@ -105,14 +145,17 @@ function makeSymbolData(overrides: Partial<SymbolData> = {}): SymbolData {
 function setupHistoricalDispatch(opts: {
   symbols: Record<string, SymbolData | null>;
   oldestTs: string | null;
-  spx?: string | null;
+  /** The market_snapshots rows of the picked trade date; none by default. */
+  spxRows?: SpxRow[];
+  /** The `at` the request will carry; PICKED_AT by default. */
+  pickedAt?: string;
 }) {
-  const { symbols, oldestTs, spx = null } = opts;
+  const { symbols, oldestTs, spxRows = [], pickedAt = PICKED_AT } = opts;
   // Canonical ISO of the latest-bar bound (the last bar closed by the picked
   // `at`: ts <= at - 60 s) so we can compare regardless of the exact
   // sub-second formatting the endpoint happens to emit.
   const closedBoundIso = new Date(
-    new Date(PICKED_AT).getTime() - 60_000,
+    new Date(pickedAt).getTime() - 60_000,
   ).toISOString();
   const normalizeIso = (v: unknown): string | null => {
     if (typeof v !== 'string') return null;
@@ -129,8 +172,7 @@ function setupHistoricalDispatch(opts: {
       }
 
       if (query.includes('FROM market_snapshots')) {
-        if (spx == null) return Promise.resolve([]);
-        return Promise.resolve([{ spx }]);
+        return Promise.resolve(spxRows);
       }
 
       // computeSnapshot queries
@@ -285,7 +327,7 @@ describe('GET /api/futures/snapshot?at=<ISO>', () => {
         }),
       },
       oldestTs: '2026-03-15T13:30:00.000Z',
-      spx: '5700',
+      spxRows: SPX_5700_AT_PICK,
     });
 
     const res = mockResponse();
@@ -348,7 +390,7 @@ describe('GET /api/futures/snapshot?at=<ISO>', () => {
         }),
       },
       oldestTs: '2026-03-15T13:30:00.000Z',
-      spx: '5700',
+      spxRows: SPX_5700_AT_PICK,
     });
 
     const res = mockResponse();
@@ -372,7 +414,7 @@ describe('GET /api/futures/snapshot?at=<ISO>', () => {
     setupHistoricalDispatch({
       symbols: ALL_NULL_SYMBOLS,
       oldestTs: '2026-04-18T13:30:00.000Z',
-      spx: null,
+      spxRows: [],
     });
 
     const res = mockResponse();
@@ -414,7 +456,7 @@ describe('GET /api/futures/snapshot?at=<ISO>', () => {
         NQ: makeSymbolData({ latestClose: '20500' }),
       },
       oldestTs: '2026-03-15T13:30:00.000Z',
-      spx: '5700',
+      spxRows: SPX_5700_AT_PICK,
     });
     const nqError = new Error('nq query failed');
     rejectQueriesFor(['NQ'], nqError);
@@ -456,7 +498,7 @@ describe('GET /api/futures/snapshot?at=<ISO>', () => {
         ES: makeSymbolData({ latestClose: '5710' }),
       },
       oldestTs: '2026-03-15T13:30:00.000Z',
-      spx: '5700',
+      spxRows: SPX_5700_AT_PICK,
     });
     const dbError = new Error('futures_bars unavailable');
     rejectQueriesFor(['ES', 'NQ', 'ZN', 'RTY', 'CL', 'GC'], dbError);
@@ -495,7 +537,7 @@ describe('GET /api/futures/snapshot?at=<ISO>', () => {
         ES: makeSymbolData({ latestClose: '5710' }),
       },
       oldestTs: '2026-03-15T13:30:00.000Z',
-      spx: null, // no SPX row on the picked trade_date
+      spxRows: [], // no SPX row on the picked trade_date
     });
 
     const res = mockResponse();
@@ -513,13 +555,149 @@ describe('GET /api/futures/snapshot?at=<ISO>', () => {
     expect(json.esSpxBasis).toBeNull();
   });
 
+  // ── SPX at the picked moment ──────────────────────────────
+
+  // The basis pairs ES at the pick with the SPX of the latest snapshot slot at
+  // or before it. ES closes at 5710 in every test here. The query has no ORDER
+  // BY, so the rows are queued newest save first on purpose (an implementation
+  // where the first row wins fails), and each is saved after the session, as a
+  // replay would be.
+  describe('SPX pairing for a picked moment', () => {
+    // 2026-04-17 is CDT (UTC-5).
+    const AT_0800_CT = '2026-04-17T13:00:00.000Z';
+    const AT_1000_CT = '2026-04-17T15:00:00.000Z';
+    const AT_1002_CT = '2026-04-17T15:02:00.000Z';
+
+    async function pick(
+      atIso: string,
+      spxRows: SpxRow[],
+    ): Promise<{ status: number; esSpxBasis: number | null }> {
+      setupHistoricalDispatch({
+        symbols: { ...ALL_NULL_SYMBOLS, ES: esBarsBefore(atIso) },
+        oldestTs: '2026-03-15T13:30:00.000Z',
+        spxRows,
+        pickedAt: atIso,
+      });
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET', query: { at: atIso } }), res);
+      return {
+        status: res._status,
+        esSpxBasis: (res._json as { esSpxBasis: number | null }).esSpxBasis,
+      };
+    }
+
+    it('pairs a 10:00 AM CT pick with the 10:00 AM CT row, not the day close', async () => {
+      const { status, esSpxBasis } = await pick(AT_1000_CT, [
+        makeSpxRow(5730, '3:00 PM CT'),
+        makeSpxRow(5700, '10:00 AM CT'),
+        makeSpxRow(5690, '9:55 AM CT'),
+      ]);
+
+      expect(status).toBe(200);
+      // 5710 - 5700; the old read gave 5710 - 5730.
+      expect(esSpxBasis).toBe(10);
+
+      // The read is bound to the picked trade date and has no save-time bound.
+      const call = mockSql.mock.calls.find(([strings]) =>
+        (strings as TemplateStringsArray)
+          .join('??')
+          .includes('FROM market_snapshots'),
+      )!;
+      const text = (call[0] as TemplateStringsArray).join('??');
+      // The only guard against a null-SPX row shadowing an earlier valid one.
+      expect(text).toContain('spx IS NOT NULL');
+      expect(text).not.toMatch(/created_at\s*[<>]/);
+      expect(call.slice(1)).toContain('2026-04-17');
+    });
+
+    it('pairs a 10:02 AM CT pick with the latest slot at or before it', async () => {
+      const { esSpxBasis } = await pick(AT_1002_CT, [
+        makeSpxRow(5730, '3:00 PM CT'),
+        makeSpxRow(5705, '10:05 AM CT'),
+        makeSpxRow(5700, '10:00 AM CT'),
+        makeSpxRow(5690, '9:55 AM CT'),
+      ]);
+
+      expect(esSpxBasis).toBe(10);
+    });
+
+    it('returns a null basis, with no warning, for a pick before the first slot', async () => {
+      const { status, esSpxBasis } = await pick(AT_0800_CT, [
+        makeSpxRow(5700, '10:00 AM CT'),
+        makeSpxRow(5690, '8:30 AM CT'),
+        makeSpxRow(5600, 'pre-market'),
+      ]);
+
+      expect(status).toBe(200);
+      expect(esSpxBasis).toBeNull();
+      // "pre-market" is the one label that is meant to be dropped quietly.
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('takes the row saved last when two labels name one slot', async () => {
+      const olderCt = makeSpxRow(
+        5680,
+        '10:00 AM CT',
+        '2026-04-17T15:00:05.000Z',
+      );
+      const newerEt = makeSpxRow(
+        5700,
+        '11:00 AM ET',
+        '2026-04-17T23:30:00.000Z',
+      );
+
+      expect((await pick(AT_1002_CT, [olderCt, newerEt])).esSpxBasis).toBe(10);
+      expect((await pick(AT_1002_CT, [newerEt, olderCt])).esSpxBasis).toBe(10);
+    });
+
+    it('drops a row whose label does not parse, and warns about it by name', async () => {
+      const { esSpxBasis } = await pick(AT_1000_CT, [
+        makeSpxRow(5999, '9:30 AM CST'),
+        makeSpxRow(5700, '9:00 AM CT'),
+      ]);
+
+      expect(esSpxBasis).toBe(10);
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(
+        { date: '2026-04-17', count: 1, samples: ['9:30 AM CST'] },
+        'market_snapshots rows dropped: entry_time did not parse',
+      );
+    });
+
+    it('answers 500 and reports the error when the SPX read rejects', async () => {
+      setupHistoricalDispatch({
+        symbols: { ...ALL_NULL_SYMBOLS, ES: makeSymbolData() },
+        oldestTs: '2026-03-15T13:30:00.000Z',
+        spxRows: SPX_5700_AT_PICK,
+      });
+      const dispatch = mockSql.getMockImplementation()!;
+      const dbError = new Error('market_snapshots unavailable');
+      mockSql.mockImplementation(
+        (strings: TemplateStringsArray, ...values: unknown[]) =>
+          strings.join('??').includes('FROM market_snapshots')
+            ? Promise.reject(dbError)
+            : dispatch(strings, ...values),
+      );
+
+      const res = mockResponse();
+      await handler(
+        mockRequest({ method: 'GET', query: { at: PICKED_AT } }),
+        res,
+      );
+
+      expect(res._status).toBe(500);
+      expect(res._json).toEqual({ error: 'Internal error' });
+      expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+    });
+  });
+
   // ── oldestTs from MIN(ts) ─────────────────────────────────
 
   it('populates oldestTs from MIN(ts) on futures_bars', async () => {
     setupHistoricalDispatch({
       symbols: ALL_NULL_SYMBOLS,
       oldestTs: '2026-02-01T14:00:00.000Z',
-      spx: null,
+      spxRows: [],
     });
 
     const res = mockResponse();

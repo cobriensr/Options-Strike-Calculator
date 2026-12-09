@@ -18,9 +18,10 @@
  *   weekend / maintenance closure or a feed outage returns no snapshot
  *   for that symbol.
  *
- * ES-SPX basis is computed from whichever snapshot set is returned. In
- * historical mode, the SPX reference is pulled from `market_snapshots`
- * on the picked trade date; if none exists, `esSpxBasis = null`.
+ * ES-SPX basis is computed from whichever snapshot set is returned. The SPX
+ * reference is the SPX of the latest `market_snapshots` slot at or before the
+ * same moment (now, or the picked `at`) on that trade date; if no slot
+ * qualifies, `esSpxBasis = null`. See `fetchSpxForDate`.
  *
  * `vixTermStructure` (spot VIX / VIX3M ratio + UW's VIX-futures label,
  * see vix-term-structure.ts) is live-only: neither source has history,
@@ -39,6 +40,8 @@ import { guardOwnerOrGuestEndpoint } from '../_lib/api-helpers.js';
 import { withRequestScope } from '../_lib/request-scope.js';
 import { sendDbErrorResponse } from '../_lib/transient-db-response.js';
 import logger from '../_lib/logger.js';
+import { warnUnparseableEntryTimes } from '../_lib/db-snapshots.js';
+import { slotMsOf } from '../_lib/quote-freshness.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
 import {
   FUTURES_SYMBOLS,
@@ -118,23 +121,73 @@ async function fetchOldestTs(): Promise<string | null> {
   return new Date(String(oldest)).toISOString();
 }
 
+interface SpxSnapshotRow {
+  spx: string;
+  entry_time: string;
+  created_at: string | Date;
+}
+
 /**
- * Look up today's / picked-day SPX price for ES-SPX basis.
- * Returns null when no row matches.
+ * The SPX to pair with the ES price at `at`: that of the latest
+ * `market_snapshots` slot on `tradeDate` at or before `at`.
+ *
+ * A row's slot is the instant its `entry_time` label names on `tradeDate`
+ * (`slotMsOf`). A row whose slot is after `at` is skipped, and so is one whose
+ * label doesn't parse (reported through `warnUnparseableEntryTimes`, except
+ * "pre-market", which has no slot by design). A tie on the slot, two labels
+ * for one instant such as "1:00 PM CT" and "2:00 PM ET", goes to the newer
+ * `created_at`. Null when no row qualifies, such as a pick before the day's
+ * first snapshot. The row's SPX was read when the row was saved, up to a few
+ * minutes after its slot (the 8:30 row is saved about 08:31:50 CT), so the
+ * pairing is to the slot, not to the exact second.
+ *
+ * This replaces a read of the date's row with the newest `created_at`, which
+ * paired the wrong SPX in two cases:
+ * - Live: a same-day replay saved later carries an earlier slot's SPX, yet it
+ *   is the newest save, so it was taken for the current one.
+ * - A historical pick (`?at=`): ES at the picked moment was paired with the
+ *   day's last SPX, so a day that rallied 30 points after the pick read about
+ *   30 points off.
+ *
+ * No `created_at` bound: for a past day a replay is valid history of its
+ * slot, and for the live view every row was saved before now. There is no
+ * staleness bound either, by the owner's choice (2026-12-08): the live view
+ * after the close pairs ES now with the day's 3:00 PM CT row. UNIQUE(date,
+ * entry_time) caps the read at about 300 rows.
  */
-async function fetchSpxForDate(tradeDate: string): Promise<number | null> {
+async function fetchSpxForDate(
+  tradeDate: string,
+  at: Date,
+): Promise<number | null> {
   const sql = getDb();
-  const rows = await withDbRetry(
+  const rows = (await withDbRetry(
     () => sql`
-      SELECT spx FROM market_snapshots
+      SELECT spx, entry_time, created_at FROM market_snapshots
       WHERE date = ${tradeDate} AND spx IS NOT NULL
-      ORDER BY created_at DESC LIMIT 1
     `,
     2,
     10_000,
+  )) as SpxSnapshotRow[];
+
+  warnUnparseableEntryTimes(
+    tradeDate,
+    rows.map((row) => row.entry_time),
   );
-  if (rows.length === 0 || !rows[0]?.spx) return null;
-  return Number.parseFloat(String(rows[0].spx));
+
+  const atMs = at.getTime();
+  let best: { slotMs: number; createdMs: number; spx: string } | null = null;
+  for (const row of rows) {
+    const slotMs = slotMsOf(tradeDate, row.entry_time);
+    if (slotMs == null || slotMs > atMs) continue;
+    const createdMs = new Date(row.created_at).getTime();
+    const isLater =
+      best == null ||
+      slotMs > best.slotMs ||
+      (slotMs === best.slotMs && createdMs > best.createdMs);
+    if (isLater) best = { slotMs, createdMs, spx: row.spx };
+  }
+  if (best == null) return null;
+  return Number.parseFloat(best.spx);
 }
 
 // ── Handler ─────────────────────────────────────────────────
@@ -179,7 +232,8 @@ export default withRequestScope(
 
 async function handleLatest(res: VercelResponse) {
   const sql = getDb();
-  const tradeDate = getETDateStr(new Date());
+  const now = new Date();
+  const tradeDate = getETDateStr(now);
 
   // Runs alongside the DB reads. Never rejects, so if a DB read throws
   // first this promise is simply dropped.
@@ -240,7 +294,7 @@ async function handleLatest(res: VercelResponse) {
       r.volume_ratio != null ? Number.parseFloat(String(r.volume_ratio)) : null,
   }));
 
-  const esSpxBasis = await deriveEsSpxBasis(snapshots, tradeDate);
+  const esSpxBasis = await deriveEsSpxBasis(snapshots, tradeDate, now);
   const vixTermStructure = await vixTermPromise;
 
   const response: FuturesSnapshotResponse = {
@@ -326,7 +380,7 @@ async function handleHistorical(atIso: string, res: VercelResponse) {
     }
   }
 
-  const esSpxBasis = await deriveEsSpxBasis(snapshots, tradeDate);
+  const esSpxBasis = await deriveEsSpxBasis(snapshots, tradeDate, pickedDate);
 
   const response: FuturesSnapshotResponse = {
     snapshots,
@@ -349,10 +403,11 @@ async function handleHistorical(atIso: string, res: VercelResponse) {
 async function deriveEsSpxBasis(
   snapshots: FuturesSnapshotItem[],
   tradeDate: string,
+  at: Date,
 ): Promise<number | null> {
   const es = snapshots.find((s) => s.symbol === 'ES');
   if (!es) return null;
-  const spx = await fetchSpxForDate(tradeDate);
+  const spx = await fetchSpxForDate(tradeDate, at);
   if (spx == null) return null;
   return es.price - spx;
 }
