@@ -423,6 +423,7 @@ describe('planLotterySpots', () => {
 
   it('selects the summer days, and 07-22 only after its last live bar', async () => {
     const inScope = [
+      '2026-07-22T14:51:01Z', // 07-22, just after the cut: the 14:51 bar forms
       '2026-07-22T14:52:01Z', // 07-22, past the cut, the 14:51 bar closed
       '2026-07-22T15:00:00Z', // 07-22, as the 14:59 bar closes
       '2026-07-23T01:00:00Z', // 07-22 21:00 ET: ET date 07-22, UTC date 07-23
@@ -442,6 +443,11 @@ describe('planLotterySpots', () => {
     for (const date of ['2026-07-23', '2026-08-20', '2026-09-04']) {
       await seedBar({ date, at: `${date}T13:30:00Z`, close: 7500 });
     }
+    await seedBar({
+      date: '2026-07-22',
+      at: '2026-07-22T14:50:00Z',
+      close: 7496.25,
+    });
     await seedBar({
       date: '2026-07-22',
       at: '2026-07-22T14:51:00Z',
@@ -465,6 +471,7 @@ describe('planLotterySpots', () => {
     expect(plan.no_bar).toEqual([]);
     // Each in-scope fire reads its own session's latest bar, not 07-22's stale one.
     expect(plan.fires.map((f) => f.new_spot)).toEqual([
+      7496.25, // 07-22 14:50Z bar: the 14:51Z bar is still forming at 14:51:01Z
       7497.751, // 07-22 14:51Z bar, closed at 14:52:00Z
       7505, // the 14:59Z bar, closed at 15:00:00Z
       7505, // 07-22 21:00 ET: still 07-22's 14:59Z bar
@@ -579,8 +586,9 @@ describe('planLotterySpots', () => {
   it('takes only closed regular bars, and rounds the close to 4 places', async () => {
     await seedBar({ date: GAP_DAY, at: OPEN, close: 6700.123456 }); // r, closed
     // A closed bar that is not a regular one, and the regular bar still
-    // forming at the fire: the older market_time-blind, forming-bar lookup took
-    // them (6750, then 6800).
+    // forming at the fire. The old lookup (the latest bar starting at or before
+    // the fire, whatever its tag) took only the forming one, 6800; a closed-bar
+    // lookup that ignored market_time would take the pr bar, 6750.
     await seedBar({
       date: GAP_DAY,
       at: addSeconds(OPEN, 60),

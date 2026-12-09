@@ -65,8 +65,10 @@ import {
 
 /**
  * The days that have live bars up to a cut, so only their fires after it read a
- * stale spot. A fire at the cut itself still reads that minute's real bar, so
- * the cut is strict (`fire_time > after`).
+ * stale spot. The cut is strict (`fire_time > after`) because a fire at or
+ * before it already holds a live-stored value. Fires in the minute after the
+ * cut are rewritten on purpose: under the closed-bar rule they take the
+ * previous closed bar, not the bar still forming.
  *   09-21  the gap's first day: its bars stop at 12:18 ET (16:18Z)
  *   07-22  the summer outage's first day: its last live bar is 14:51Z
  */
