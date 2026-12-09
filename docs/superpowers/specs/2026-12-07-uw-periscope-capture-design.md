@@ -588,9 +588,14 @@ object.
   (≈ 60 MB at in-session size), with a memory gauge for its depth. One worker thread owns its own boto3 client
   (`verify=True`, standard retries) and does gzip, `put_object`, then `head_object`:
   `ContentLength` equals the body length and the ETag equals the body's MD5 (single-part
-  put). A failed upload retries `ARCHIVE_RETRIES` times with backoff, then is dropped and
-  counted. A full queue drops the oldest, counted. Either drop sends a Sentry warning at
-  most once per 15 minutes. The archive module turns urllib3's `InsecureRequestWarning`
+  put). The snapshot being uploaded stays at the head of the queue until it lands, so an
+  R2 outage fills the queue instead of draining it into drops (plan review, 2026-12-09).
+  A transient failure (no response, an HTTP 5xx, 408 or 429) retries with a backoff that
+  doubles to 60 s and no count limit; any other failure (another 4xx, a verify mismatch)
+  retries `ARCHIVE_RETRIES` times, then is dropped and counted. A full queue drops the
+  oldest, the one being retried included, counted. Either drop sends a Sentry warning at
+  most once per 15 minutes per kind. boto3 adds ≈ 30 MB to the process (import and one
+  client, tracemalloc 2026-12-09). The archive module turns urllib3's `InsecureRequestWarning`
   into an error with `warnings.simplefilter` (r2-storage TLS rule); that filter applies
   to the whole process. The Sentry SDK's transport also uses urllib3, with verified TLS,
   so the filter changes nothing there unless some request would go out unverified, and
@@ -683,7 +688,7 @@ Stands as designed in the 10-29 spec, with these adjustments:
 | `INCOMPLETE_ALERT_WINDOW_S` | 900 | One alert per 15 minutes at most |
 | Error-text cache | 100 keys; one Sentry message per text per hour | R1 |
 | `ARCHIVE_QUEUE_MAX` | 20 snapshots | 20 minutes of R2 outage, ≈ 60 MB of serialized JSON in session |
-| `ARCHIVE_RETRIES` | 3 | Then drop and count |
+| `ARCHIVE_RETRIES` | 3 | For a non-transient failure, then drop and count; a transient one retries until it lands, is evicted or the process stops |
 
 All are module constants: no env vars (R7). The only config changes are the
 `WS_CHANNELS` value (phase 1) and the four `R2_*` variables (phase 2).
