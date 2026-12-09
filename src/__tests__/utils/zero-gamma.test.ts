@@ -174,6 +174,82 @@ describe('computeZeroGammaStrike', () => {
     expect(computeZeroGammaStrike(strikes, 110)).toBeNull();
   });
 
+  // ── Leading and trailing exact-zero plateaus (owner call 20) ─
+  //
+  // Owner call 20, default: a zero plateau that opens the profile has no
+  // sign before it, so the cumulative never changes sign and there is no
+  // crossing. The earlier code reported a flip at the plateau's second
+  // strike and counted it in crossingCount, which at 2 or more adds a
+  // "DISTORTED PROFILE" warning to the analyze prompt.
+
+  it.each([
+    ['two leading zeros, then positive', [0, 0, 100]],
+    ['two leading zeros, then negative', [0, 0, -100]],
+    ['three leading zeros, then positive', [0, 0, 0, 100]],
+    ['an all-zero profile', [0, 0, 0]],
+  ])('reports no crossing for %s', (_label, netGammas) => {
+    const strikes: StrikeGamma[] = netGammas.map((netGamma, i) => ({
+      strike: 5000 + i * 10,
+      netGamma,
+    }));
+    expect(computeZeroGammaStrike(strikes, 5010)).toBeNull();
+    const analysis = analyzeZeroGamma(strikes, 5010, null);
+    expect(analysis.zeroGammaStrike).toBeNull();
+    expect(analysis.crossingCount).toBe(0);
+  });
+
+  it('counts only the real flip when a leading zero plateau comes first', () => {
+    // Cumulative [0, 0, -5, +8] at 5000..5030. The plateau is no crossing;
+    // the -5 -> +8 step is: t = 5 / 13, so 5020 + 10 * 5 / 13.
+    const strikes: StrikeGamma[] = [
+      { strike: 5000, netGamma: 0 }, // cum = 0
+      { strike: 5010, netGamma: 0 }, // cum = 0
+      { strike: 5020, netGamma: -5 }, // cum = -5
+      { strike: 5030, netGamma: 13 }, // cum = +8
+    ];
+    const analysis = analyzeZeroGamma(strikes, 5025, null);
+    expect(analysis.crossingCount).toBe(1);
+    expect(analysis.zeroGammaStrike).toBeCloseTo(5020 + (10 * 5) / 13, 6);
+  });
+
+  it('still resolves a later zero plateau after skipping a leading one', () => {
+    // Cumulative [0, 0, -5, 0, +3]: the leading plateau is skipped, the
+    // plateau at 5030 sits between -5 and +3, so it is one genuine flip.
+    const strikes: StrikeGamma[] = [
+      { strike: 5000, netGamma: 0 }, // cum = 0
+      { strike: 5010, netGamma: 0 }, // cum = 0
+      { strike: 5020, netGamma: -5 }, // cum = -5
+      { strike: 5030, netGamma: 5 }, // cum = 0
+      { strike: 5040, netGamma: 3 }, // cum = +3
+    ];
+    const analysis = analyzeZeroGamma(strikes, 5030, null);
+    expect(analysis.crossingCount).toBe(1);
+    expect(analysis.zeroGammaStrike).toBe(5030);
+  });
+
+  it('keeps a trailing zero as a crossing (the flip lands on the last strike)', () => {
+    // Cumulative [-100, 0]: nothing follows the zero, so there is no later
+    // sign to compare. The flip is on the last strike.
+    const strikes: StrikeGamma[] = [
+      { strike: 100, netGamma: -100 }, // cum = -100
+      { strike: 110, netGamma: 100 }, // cum = 0
+    ];
+    expect(computeZeroGammaStrike(strikes, 110)).toBe(110);
+    expect(analyzeZeroGamma(strikes, 110, null).crossingCount).toBe(1);
+  });
+
+  it('keeps a trailing zero plateau of several strikes as one crossing', () => {
+    // Cumulative [+5, 0, 0]: the run has no non-zero point after it.
+    const strikes: StrikeGamma[] = [
+      { strike: 100, netGamma: 5 }, // cum = +5
+      { strike: 110, netGamma: -5 }, // cum = 0  (run start)
+      { strike: 120, netGamma: 0 }, // cum = 0  (run end)
+    ];
+    const analysis = analyzeZeroGamma(strikes, 110, null);
+    expect(analysis.crossingCount).toBe(1);
+    expect(analysis.zeroGammaStrike).toBe(110);
+  });
+
   // ── Multiple crossings ──────────────────────────────────────
 
   it('returns the crossing closest to spot when multiple exist', () => {

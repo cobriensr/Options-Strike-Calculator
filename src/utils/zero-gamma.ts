@@ -104,27 +104,23 @@ function findZeroCrossings(
 ): number[] {
   const crossings: number[] = [];
 
-  // Cumulative value of the last strictly-non-zero point seen so far. Tracks
-  // the "sign before a zero plateau" so a contiguous run of exact-zero
-  // cumulative points can be resolved with a single before/after comparison
-  // (rather than once per zero index, which double-counts a single flip).
-  let lastNonZero = 0;
-
   let i = 1;
   while (i < sortedWithCumulative.length) {
     const prev = sortedWithCumulative[i - 1]!;
     const curr = sortedWithCumulative[i]!;
-    if (prev.cumulative !== 0) lastNonZero = prev.cumulative;
 
     // Contiguous run of exact-zero cumulative points (rare but possible). A
     // run is ONE regime decision, not one per index: collapse it. Compare the
-    // nearest non-zero cumulative BEFORE the run against the nearest non-zero
-    // cumulative AFTER the run.
+    // cumulative BEFORE the run against the nearest non-zero cumulative AFTER
+    // the run.
     //   - opposite signs → a genuine flip through the plateau → ONE crossing.
     //   - same sign      → a (possibly wide) tangent touch     → NO crossing.
-    //   - no "before" (leading zeros) / no "after" (trailing zeros) → preserve
-    //     prior behavior and emit a crossing (e.g. trailing zero [-100, 0] is
-    //     the flip landing exactly on the last strike).
+    //   - no "before" (the run opens the profile) → NO crossing. There is no
+    //     sign ahead of the plateau, so the cumulative never changes sign
+    //     (owner call 20, default). Without this, a leading plateau of two
+    //     or more zeros reported a flip and inflated `crossingCount`.
+    //   - no "after" (trailing zeros) → a crossing: trailing zero [-100, 0]
+    //     is the flip landing exactly on the last strike.
     // The representative strike for an emitted crossing is the run member
     // closest to spot's role in selection — we use the run's first strike,
     // and `computeZeroGammaStrike` / `analyzeZeroGamma` already pick the
@@ -140,32 +136,25 @@ function findZeroCrossings(
         runEnd++;
       }
 
-      // `before` is the last non-zero cumulative seen prior to the run.
-      // `prev` is the immediate predecessor; lastNonZero already accounts for
-      // a chain of leading zeros (it stays 0 when there is no non-zero before).
-      const before = prev.cumulative !== 0 ? prev.cumulative : lastNonZero;
+      // `before` is the cumulative just ahead of the run: non-zero for every
+      // run but one that opens the profile (a zero `prev` only meets a zero
+      // `curr` at i === 1, because after a run `i` jumps past it).
+      const before = prev.cumulative;
 
-      // `after` is the nearest non-zero cumulative past the run (single
-      // forward scan; we then advance `i` past the run so this is not
-      // re-walked — keeping the whole routine O(n)).
-      let after = 0;
-      for (let j = runEnd + 1; j < sortedWithCumulative.length; j++) {
-        const c = sortedWithCumulative[j]!.cumulative;
-        if (c !== 0) {
-          after = c;
-          break;
-        }
-      }
+      // `after` is the point past the run. The run ends on its last zero, so
+      // that point is non-zero, or missing when the run closes the profile.
+      // We then advance `i` past the run so it is not re-walked — keeping the
+      // whole routine O(n).
+      const after = sortedWithCumulative[runEnd + 1]?.cumulative ?? 0;
 
       // Tangent = both neighbors exist (non-zero) and share a sign. Skip those.
       const isTangent = before !== 0 && after !== 0 && before * after > 0;
-      if (!isTangent) {
+      if (before !== 0 && !isTangent) {
         // Representative strike: the run's first zero strike.
         crossings.push(sortedWithCumulative[i]!.strike);
       }
 
-      // Advance past the entire run. The point at runEnd has cumulative 0, so
-      // lastNonZero stays as `before` for any subsequent interpolation step.
+      // Advance past the entire run.
       i = runEnd + 1;
       continue;
     }
