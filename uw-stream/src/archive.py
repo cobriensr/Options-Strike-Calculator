@@ -264,16 +264,29 @@ class PeriscopeArchive:
     def submit(self, snap: ArchiveSnapshot) -> str | None:
         """Queue a snapshot and return its key, or None when it was refused.
 
-        Refused (counted in ``refused``): the archive is stopped or dead, or the
-        snapshot's ``snapshot_ms`` is outside the range of dates. Never blocks on R2
-        and never raises for those. A full queue evicts the oldest item first.
+        Refused (counted in ``refused``, with a WARNING; nothing is queued, evicted or
+        numbered): the archive is stopped or dead, the snapshot's ``snapshot_ms`` is
+        outside the range of dates, or an entry of its ``lines`` has no length. Never
+        blocks on R2 and never raises for those. A full queue evicts the oldest item
+        first.
 
         The queued item holds its own copy of ``metadata``, so a caller that changes
         its dict afterwards cannot change what the worker puts. ``lines`` is already
         a tuple.
         """
         queued_snap = replace(snap, metadata=dict(snap.metadata))
-        bad_timestamp = False
+        # Sized before the lock, so a bad entry is refused before the queue is touched.
+        try:
+            size = sum(len(line) for line in snap.lines)
+        except TypeError as exc:
+            with self._cond:
+                self.refused += 1
+            log.warning(
+                "periscope archive refused a snapshot whose lines have no length: %s",
+                type(exc).__name__,
+            )
+            return None
+        key: str | None = None
         evicted = None
         with self._cond:
             if self._dead or self._stop_event.is_set():
@@ -283,16 +296,15 @@ class PeriscopeArchive:
                 key = archive_key(snap.ticker, snap.snapshot_ms, self.writer_id, self._next_n)
             except (OverflowError, OSError, ValueError):
                 self.refused += 1
-                bad_timestamp = True
             else:
                 self._next_n += 1
                 if len(self._queue) >= ARCHIVE_QUEUE_MAX:
                     evicted = self._queue.popleft()
                     evicted.evicted = True
                     self.overflow_drops += 1
-                self._queue.append(_Queued(key, queued_snap, sum(len(line) for line in snap.lines)))
+                self._queue.append(_Queued(key, queued_snap, size))
                 self._cond.notify()
-        if bad_timestamp:
+        if key is None:
             log.warning(
                 "periscope archive refused a snapshot with an unusable timestamp",
                 extra={"snapshot_ms": snap.snapshot_ms},

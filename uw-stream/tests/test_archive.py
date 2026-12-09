@@ -933,6 +933,40 @@ def test_submit_refuses_a_timestamp_outside_the_date_range(
     assert key.endswith("-0.jsonl.gz")
 
 
+def test_submit_refuses_lines_with_no_length_before_touching_a_full_queue(
+    make_archive, sentry, service_log_records
+):
+    arch = make_archive()  # no worker: the queue stays full
+    keys = [arch.submit(_snap(NOON_UTC_MS + 60_000 * i)) for i in range(ARCHIVE_QUEUE_MAX)]
+    assert [item.key for item in arch._queue] == keys
+    bytes_before = arch.queued_bytes()
+
+    # An entry that is not sized (not bytes): the handler never sends one, but submit
+    # must refuse it, not raise, and not evict the oldest item on the way.
+    assert arch.submit(_snap(lines=(object(),))) is None  # type: ignore[arg-type]
+
+    assert arch.refused == 1
+    assert arch.overflow_drops == 0
+    assert [item.key for item in arch._queue] == keys
+    assert arch.queued_bytes() == bytes_before
+    assert sentry.messages == []  # no drop report
+    refused = [
+        r
+        for r in service_log_records
+        if r.levelname == "WARNING"
+        and "refused a snapshot whose lines have no length" in r.getMessage()
+    ]
+    assert len(refused) == 1
+    # The class is named; the exception's own text and the entry's contents are not.
+    assert refused[0].getMessage().endswith(": TypeError")
+    # No n was taken: the next good snapshot is number ARCHIVE_QUEUE_MAX, and only it evicts.
+    key = arch.submit(_snap())
+    assert key is not None
+    assert key.endswith(f"-{ARCHIVE_QUEUE_MAX}.jsonl.gz")
+    assert arch.overflow_drops == 1
+    assert keys[0] not in [item.key for item in arch._queue]
+
+
 def test_worker_uploads_off_the_loop_then_stops(make_archive, monkeypatch):
     fake = FakeR2()
     calls = _install_client(monkeypatch, fake)
