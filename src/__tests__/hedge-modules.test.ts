@@ -86,16 +86,57 @@ describe('priceHedgeLegs', () => {
 describe('recommendHedgeContracts', () => {
   const pricing = makePricing();
 
-  it('returns at least 1 put and 1 call regardless of target payout', () => {
+  it('floors the size at 1 put and 1 call when one contract already covers the IC max loss', () => {
+    // A $1 IC max loss against a hedge that pays real money at the target:
+    // the unfloored size rounds to 0, so only the Math.max(1, ...) floor
+    // gives a buyable size. (This replaces an `>= 1` assertion that passed on
+    // any size, whatever the arms did.)
     const rec = recommendHedgeContracts({
       spot: baseSpot,
       pricing,
+      icContracts: 1,
+      icMaxLossPts: 0.01,
+      breakevenTarget: 1.5,
+    });
+    expect(rec).toEqual({ recommendedPuts: 1, recommendedCalls: 1 });
+  });
+
+  it('falls back to 1 put and 1 call when the hedge pays nothing at the target', () => {
+    // tHedgeEod 0 values both legs at intrinsic. The target spot sits halfway
+    // from spot to each strike, so both legs are out of the money and
+    // max(0, 0 - premium) is 0. Without the guard the IC max loss ($5,000)
+    // would divide by zero.
+    const rec = recommendHedgeContracts({
+      spot: baseSpot,
+      pricing: { ...pricing, tHedgeEod: 0 },
       icContracts: 10,
       icMaxLossPts: 5,
-      breakevenTarget: 0.5, // very low target — payout barely positive
+      breakevenTarget: 0.5,
     });
-    expect(rec.recommendedPuts).toBeGreaterThanOrEqual(1);
-    expect(rec.recommendedCalls).toBeGreaterThanOrEqual(1);
+    expect(rec).toEqual({ recommendedPuts: 1, recommendedCalls: 1 });
+  });
+
+  it('values the legs at intrinsic when tHedgeEod is 0 and sizes from that payout', () => {
+    // breakevenTarget 3 puts the target spot 3 hedge-distances out, so each leg
+    // is 2 distances in the money. Intrinsic payout per contract is
+    // (2 * distance - premium) * 100; the IC max loss is 1000 contracts *
+    // 5 pts * 100 = $500,000.
+    const putDistance = baseSpot - pricing.putStrikeSnapped;
+    const callDistance = pricing.callStrikeSnapped - baseSpot;
+    const putPayout = (2 * putDistance - pricing.putPremium) * 100;
+    const callPayout = (2 * callDistance - pricing.callPremium) * 100;
+    const rec = recommendHedgeContracts({
+      spot: baseSpot,
+      pricing: { ...pricing, tHedgeEod: 0 },
+      icContracts: 1000,
+      icMaxLossPts: 5,
+      breakevenTarget: 3,
+    });
+    expect(rec.recommendedPuts).toBe(Math.round(500_000 / putPayout));
+    expect(rec.recommendedCalls).toBe(Math.round(500_000 / callPayout));
+    // A real sizing, not the 1-contract fallback.
+    expect(rec.recommendedPuts).toBeGreaterThan(1);
+    expect(rec.recommendedCalls).toBeGreaterThan(1);
   });
 
   it('sizes proportionally to IC max loss', () => {
@@ -155,13 +196,30 @@ describe('computeScenarioPnL', () => {
   });
 
   it('returns intrinsic-only valuations when hedgeTRemaining is 0', () => {
-    const r = computeScenarioPnL({
+    // A crash and a rally deep enough to put each hedge leg in the money, so
+    // the intrinsic value is positive and can't be mistaken for zero.
+    const crash = 800;
+    const putIntrinsic = pricing.putStrikeSnapped - (baseSpot - crash);
+    const callIntrinsic = baseSpot + crash - pricing.callStrikeSnapped;
+    expect(putIntrinsic).toBeGreaterThan(0);
+    expect(callIntrinsic).toBeGreaterThan(0);
+
+    const down = computeScenarioPnL({
       ...scenarioInputs,
       hedgeTRemaining: 0,
-      movePoints: 60,
+      movePoints: crash,
     });
-    // 0DTE hedge with 60-pt crash: putStrike - sFinal max(0, ...)
-    expect(r.hedgePutPnL).toBeGreaterThanOrEqual(0);
+    expect(down.hedgePutPnL).toBe(Math.round(putIntrinsic * 100 * 5));
+    // The call is out of the money in a crash: worth nothing.
+    expect(down.hedgeCallPnL).toBe(0);
+
+    const up = computeScenarioPnL({
+      ...scenarioInputs,
+      hedgeTRemaining: 0,
+      movePoints: -crash,
+    });
+    expect(up.hedgeCallPnL).toBe(Math.round(callIntrinsic * 100 * 5));
+    expect(up.hedgePutPnL).toBe(0);
   });
 });
 
@@ -208,6 +266,30 @@ describe('findBreakEven', () => {
     // f(x) = -500 everywhere — no bracketed root, so no real breakeven.
     const result = findBreakEven(() => -500, 100, 600);
     expect(result).toBeNull();
+  });
+
+  // The range check returns before the function is ever sampled. The same
+  // function on a valid range finds 50, so each null comes from the range.
+  it.each([
+    ['an empty range', 100, 100],
+    ['a reversed range', 100, 50],
+    ['a NaN minimum', Number.NaN, 100],
+    ['an infinite maximum', 0, Number.POSITIVE_INFINITY],
+  ])('returns null without sampling for %s', (_label, min, max) => {
+    let calls = 0;
+    const fn = (x: number) => {
+      calls += 1;
+      return x - 50;
+    };
+    expect(findBreakEven(fn, min, max)).toBeNull();
+    expect(calls).toBe(0);
+    expect(findBreakEven(fn, 0, 100)).toBe(50);
+  });
+
+  it('returns the first grid point, rounded, when net P&L is exactly zero at searchMin', () => {
+    // f(12.4) is exactly 0, so the root at the first sample is returned
+    // without bisecting.
+    expect(findBreakEven((x) => x - 12.4, 12.4, 100)).toBe(12);
   });
 });
 
