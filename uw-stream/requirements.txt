@@ -12,6 +12,12 @@ asyncpg==0.32.0
     # via -r requirements.in
 attrs==26.1.0
     # via aiohttp
+boto3==1.44.22
+    # via -r requirements.in
+botocore==1.44.22
+    # via
+    #   boto3
+    #   s3transfer
 certifi==2026.11.20
     # via sentry-sdk
 frozenlist==1.8.0
@@ -20,6 +26,10 @@ frozenlist==1.8.0
     #   aiosignal
 idna==3.20
     # via yarl
+jmespath==1.1.0
+    # via
+    #   boto3
+    #   botocore
 multidict==7.2.1
     # via
     #   aiohttp
@@ -38,12 +48,18 @@ pydantic-core==2.50.5
     # via pydantic
 pydantic-settings==2.16.3
     # via -r requirements.in
+python-dateutil==2.9.0.post0
+    # via botocore
 python-dotenv==1.2.4
     # via
     #   -r requirements.in
     #   pydantic-settings
+s3transfer==0.19.3
+    # via boto3
 sentry-sdk==2.77.0
     # via -r requirements.in
+six==1.17.0
+    # via python-dateutil
 typing-extensions==4.16.0
     # via
     #   aiohttp
@@ -59,7 +75,9 @@ typing-inspection==0.4.5
 tzdata==2026.6 ; sys_platform == 'win32'
     # via -r requirements.in
 urllib3==2.8.0
-    # via sentry-sdk
+    # via
+    #   botocore
+    #   sentry-sdk
 websockets==17.4
     # via -r requirements.in
 yarl==1.25.1
