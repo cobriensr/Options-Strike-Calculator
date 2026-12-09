@@ -42,7 +42,7 @@ uw-stream/        UnusualWhales websocket consumer (Python, Railway, NOT Vercel)
                   (api migration #109); cron-fed flow_alerts table is NOT touched and runs in parallel during the soak window.
                   Also has handlers for net_flow → ws_net_flow_per_ticker, gex_strike_expiry → ws_gex_strike_expiry,
                   off_lit_trades → dark_pool_prints, Interval B/A (option_trades SPY/SPXW/QQQ) → interval_ba_alerts and
-                  periscope:SPX (UW's Market Maker Periscope) → ws_periscope_snapshots + ws_periscope_expiries (api migration #217).
+                  periscope:SPX (UW's Market Maker Periscope) → ws_periscope_snapshots + ws_periscope_expiries (api migration #217), and every finalized snapshot to R2 periscope/raw/.
                   WS_CHANNELS picks the channels, sharded at ≤45 per connection. Holds an Upstash connection lease
                   and pushes alerts to /api/push/notify with INTERNAL_NOTIFY_SECRET.
                   futures_trades → 1-min bars in futures_bars (ES, NQ, RTY, CL, GC, ZN): the only live futures
@@ -380,10 +380,10 @@ Required env vars (pulled via `vercel env pull .env.local`):
 | `WS_CHANNELS`, `VERCEL_NOTIFY_URL`                       | uw-stream (Railway only)                                    |
 | `INTERNAL_METRICS_TOKEN`                                 | uw-stream `/metrics` header token (Railway only)            |
 | `R2_ACCOUNT_ID`                                          | Cloudflare R2 account ID; no code reads it                  |
-| `R2_ACCESS_KEY_ID`                                       | Cloudflare R2 (Vercel, Railway nightly, local tape scripts) |
-| `R2_SECRET_ACCESS_KEY`                                   | Cloudflare R2 (Vercel, Railway nightly, local tape scripts) |
-| `R2_ENDPOINT_URL`                                        | Cloudflare R2 (Vercel, Railway nightly, local tape scripts) |
-| `R2_BUCKET_FULLTAPE`                                     | Cloudflare R2 (Vercel, Railway nightly, local tape scripts) |
+| `R2_ACCESS_KEY_ID`                                       | R2 (Vercel; Railway nightly, uw-stream; local tape scripts) |
+| `R2_SECRET_ACCESS_KEY`                                   | R2 (Vercel; Railway nightly, uw-stream; local tape scripts) |
+| `R2_ENDPOINT_URL`                                        | R2 (Vercel; Railway nightly, uw-stream; local tape scripts) |
+| `R2_BUCKET_FULLTAPE`                                     | R2 (Vercel; Railway nightly, uw-stream; local tape scripts) |
 | `BLOB_READ_WRITE_TOKEN`                                  | Vercel Blob (also on Railway)                               |
 | `ARCHIVE_MANIFEST_URL`                                   | Archive manifest (Railway only)                             |
 | `ARCHIVE_SEED_TOKEN`                                     | Gates seed POST (Railway only)                              |

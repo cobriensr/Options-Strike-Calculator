@@ -231,6 +231,10 @@ Single asyncio process:
    reconnect of it. It also sends a Sentry alert, and forces a reconnect of each
    connected copy, when no trade frame has reached any copy of a trade feed for
    60 s inside the trade window. See Stuck trade sockets.
+10. **Periscope R2 archive** (`src/archive.py`): the one part that is not
+    asyncio. A single daemon worker thread gzips each finalized Periscope
+    snapshot and puts it in R2, so the event loop never waits on R2. Off
+    unless the four `R2_*` variables are set. See Periscope R2 archive.
 
 ## Schema
 
@@ -283,7 +287,9 @@ the channel table above):
   or 12:15 CT on an early close) on trading days. A later version of the same
   `snapshot_ts` replaces the stored one only if it is complete and the stored
   one is not, or if both match on completeness and it has more received
-  rows; the expiry rows are replaced in the same transaction. Spec:
+  rows; the expiry rows are replaced in the same transaction. Neon holds only
+  this slice. Every finalized snapshot, all expiries and any hour, also goes
+  to R2 (see Periscope R2 archive). Spec:
   `docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md`.
 
 `ws_flow_alerts`, `ws_option_trades`, `ws_net_flow_per_ticker`,
@@ -533,6 +539,161 @@ the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
     3-day lookback) refills them the next afternoon; nothing in the morning
     reads blocks.
 
+### Periscope R2 archive
+
+Every finalized `periscope:SPX` snapshot is also kept in Cloudflare R2: all
+expiries, any hour, complete or not. Neon keeps only the front two expiries
+inside the session window, and UW cannot replay the channel, so R2 is the
+lossless copy. The code is `src/archive.py`. `handlers/periscope.py` hands it
+each snapshot when it finalizes, and `main.py` starts it (`_start_archive`) and
+stops it (`_shutdown`). Spec: "Phase 2: the raw board in R2" in
+`docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md`.
+
+**On and off.** The archive never keeps the service from booting.
+
+- No `R2_*` variable set: off. One INFO line,
+  `periscope archive off: R2 not configured`.
+- All four set but no `periscope:` channel in `WS_CHANNELS`: off. One INFO
+  line, `periscope archive off: no periscope channel`.
+- Some but not all four set, or `R2_ENDPOINT_URL` not `https://`: off, and a
+  Sentry error (`alert=periscope_archive_config`) names the variables. It
+  fires on a service with no `periscope:` channel too, because a partial set
+  is a mistake anywhere. Names only, never a value.
+- Otherwise on. One INFO line, `periscope archive on`, with `writer_id` and
+  `bucket`.
+- If the archive fails to start, it is off, the other feeds still boot, and
+  Sentry gets an error tagged `stage=archive_start`.
+
+Set all four variables in one change, so the service never runs with a
+partial set. Land the code first (after 15:00 CT, as for any push to
+`uw-stream/`), then set the variables with deploys skipped, then redeploy
+once.
+
+**Key.** `periscope/raw/{YYYY-MM-DD}/SPX/{snapshot_ms}-{writer_id}-{n}.jsonl.gz`
+
+- The date is the UTC date of `snapshot_ts`. A snapshot at 18:30 CT on 12-09
+  is 00:30 UTC on 12-10, so it lands under 12-10.
+- `writer_id` is the boot time in epoch ms, `_`, and four hex digits. It is
+  fixed for the process.
+- `n` counts the snapshots handed to the archive since boot, from 0, taken at
+  the finalize.
+- A key is written once. A snapshot that is re-opened and finalized again, or
+  finalized after a restart, gets a new key. The only key put twice is a
+  retry's own, with the same bytes.
+- Only under `periscope/`, never a key under `fulltape/`. Nothing here
+  deletes or overwrites an object.
+
+**Body and metadata.** The body has one line per frame, in arrival order:
+the frame's payload, re-serialized with `orjson`. The lines hold the same
+values UW sent, not the same bytes, because the router had already parsed
+them. The whole body is gzipped once (level 6, `mtime=0`, so a retry sends
+identical bytes). Content type is `application/gzip`. The user metadata, all
+ASCII strings: `ticker`, `snapshot-ms`, `total-rows`, `received-rows`,
+`invalid-rows`, `repeated-rows`, `frames`, `complete` (`true` or `false`),
+`finalize-reason`, `received-at` (ISO 8601, UTC) and `writer-id`.
+
+**Queue and uploads.** The handler never waits for R2. One daemon worker
+thread builds its own boto3 client and no other thread touches it: a client
+shared across threads once sent requests with no certificate check (r2-storage
+rule). Starting the archive also turns urllib3's `InsecureRequestWarning` into
+an error for the whole process, so a request that would go out unverified is
+refused. The client's timeouts are 5 s to connect and 15 s to read. The
+numbers below are constants in `archive.py`, not environment variables.
+
+- The queue holds 20 snapshots, the one being uploaded included. That is
+  about 20 minutes of R2 outage. The snapshot being uploaded stays at the head
+  until it lands.
+- After each put the worker heads the object. `ContentLength` must equal the
+  body's size and the ETag must equal its MD5. A mismatch is a failed attempt.
+- A transient failure retries with no count limit, waiting 1 s, then doubling
+  to 60 s. Transient means: no response from R2 (connection error, connect or
+  read timeout, closed connection), an HTTP 5xx except 501, 408 or 429, or the
+  S3 codes `SlowDown`, `RequestTimeout`, `InternalError` and
+  `ServiceUnavailable`. An outage fills the queue and loses nothing until the
+  queue is full.
+- Any other failure (another 4xx such as `AccessDenied` or `NoSuchBucket`, a
+  verify mismatch, an unexpected exception) retries 3 times. Then the snapshot
+  is dropped and counted in `upload_drops`.
+- A `submit` that finds 20 queued evicts the oldest, even one mid-upload, and
+  counts `overflow_drops`. A put that lands after its snapshot was evicted
+  still counts as `uploaded`.
+- A snapshot the archive cannot use is refused and counted in `refused`: a
+  timestamp outside the range of dates, or lines with no length. Example: UW
+  changing its timestamp unit would refuse every snapshot.
+- A stopped or dead archive refuses every snapshot, silently, also counted in
+  `refused`.
+- The archive is dead when its client cannot be built or its worker loop
+  fails. What is queued is dropped and counted in `upload_drops`, and later
+  snapshots are refused.
+- At SIGTERM, `stop()` runs after the handler drains. It drops what is queued
+  and returns at once, so it takes nothing from the 40 s draining budget. The
+  drain's own snapshots are counted in the stopped line but not uploaded. A
+  put already in progress lands or is abandoned (a daemon thread).
+
+The counters `uploaded`, `upload_drops`, `overflow_drops` and `refused` are
+not on `/metrics`. They show in the stopped log line and in the Sentry events
+below.
+
+**Log lines.**
+
+- `periscope archive on`, with `writer_id` and `bucket`.
+- `periscope archive off: R2 not configured`.
+- `periscope archive off: no periscope channel`.
+- `periscope archive stopped`, with `dropped_queued` and the four counters.
+- `periscope archive left a snapshot at stop`, with `key`: the worker saw the
+  stop flag and left that snapshot.
+- `periscope archive is dead: N queued snapshots dropped`.
+- `periscope archive dropped a snapshot (<kind>)`: a drop whose Sentry warning
+  is not due yet. The line names the key (for `refused`, the `snapshot_ms`).
+- `periscope archive upload failed`: one failed attempt, with the exception's
+  class (a `ClientError` adds its status and code), never its text.
+- `periscope archive could not build or upload a snapshot`, with `key`: an
+  exception outside the retry loop, such as a line that is not bytes. That one
+  snapshot is dropped and counted in `upload_drops`, and the worker goes on.
+- `periscope snapshot finalized` now has an `archive_key` field: the key the
+  snapshot was queued under, or `null` when it was not queued (no archive, the
+  archive refused it, or `submit` raised).
+
+**Sentry.** Rule 6476937 emails every event whose `alert` tag starts with
+`periscope_`, so each of these three emails the owner:
+
+- `alert=periscope_archive_drop`: a warning, at most once per kind per 15
+  minutes (a drop inside the window is a log line only). The `kind` tag is one
+  of `upload` (gave up after the 3 retries of a failure that is not
+  transient), `overflow` (a full queue of 20 evicted the oldest) and `refused`
+  (an unusable snapshot).
+- `alert=periscope_archive_dead`: an error on every occurrence. The client
+  could not be built, or the worker loop failed. The queue is dropped and
+  later snapshots are refused.
+- `alert=periscope_archive_config`: an error at boot, as above.
+
+These carry a `stage` tag and no `alert` tag, so that rule does not email
+them:
+
+- `stage=periscope_archive`: the handler's `submit` raised. The Neon write
+  still happens.
+- `stage=archive_start`: the archive failed to start (above).
+- `stage=archive_stop`: `stop()` raised at shutdown.
+
+Logs and events carry variable names, keys and counts, never a credential or
+row data.
+
+**Cadence.** UW sends a Periscope snapshot about once a minute, but none from
+about 16:00 to 19:15 CT, when the SPX overnight session opens (seen on
+2026-12-08). After an evening deploy, the first object lands after 19:15 CT.
+
+**Checking that objects land.** List `periscope/raw/<UTC date>/SPX/` with a
+one-off script under `ml/.venv`, run with `-I`, with one single-threaded boto3
+client (the r2-storage TLS rule). Read-only: never write, delete or overwrite
+an object. Count `InsecureRequestWarning` in the script's output:
+`grep -c InsecureRequestWarning` must print 0. Never print a credential. In
+the logs, look for the `periscope archive on` line after the deploy and an
+`archive_key` on each `periscope snapshot finalized` line. Read them with:
+
+```bash
+railway logs -s uw-stream --filter '"periscope archive"' --json
+```
+
 ## Environment
 
 Settings live in `src/config.py` (pydantic-settings). A bad value fails
@@ -571,6 +732,10 @@ at boot, not at first use.
 | `WS_LEASE_RENEW_MS`                            | no             | Default 10000 (ttl/3). Must be less than `WS_LEASE_TTL_MS` (checked at boot)                                                                                                                                                                                                                                                                         |
 | `WS_LEASE_ACQUIRE_TIMEOUT_S`                   | no             | Default 60. Boot poll window before exiting non-zero for Railway to restart and retry (never force-steals)                                                                                                                                                                                                                                           |
 | `WS_LEASE_KEY`                                 | no             | Default `uw-stream:ws-conn-lease`. The Upstash key the lease lives under                                                                                                                                                                                                                                                                             |
+| `R2_ACCESS_KEY_ID`                             | no             | Periscope R2 archive. Set all four `R2_*` variables or none. On Railway, make each one a reference variable to the `nightly` service's copy                                                                                                                                                                                                          |
+| `R2_SECRET_ACCESS_KEY`                         | no             | One of the four. A secret: held as a secret string, never logged                                                                                                                                                                                                                                                                                     |
+| `R2_ENDPOINT_URL`                              | no             | One of the four. Must start with `https://`, or the archive stays off and a Sentry error says so                                                                                                                                                                                                                                                     |
+| `R2_BUCKET_FULLTAPE`                           | no             | One of the four. The private bucket `nightly` also uses; the archive writes only under `periscope/`                                                                                                                                                                                                                                                  |
 | `RAILWAY_ENVIRONMENT`, `RAILWAY_DEPLOYMENT_ID` | set by Railway | Sentry `environment` and `release`                                                                                                                                                                                                                                                                                                                   |
 
 `config.py` also reads a local `.env` for its own fields. The vars marked
@@ -860,7 +1025,7 @@ the top level of `/metrics` (in bytes, read when the request arrives).
 | ----------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `rss_mb`    | `rss_bytes`    | The process's resident set, from `/proc/self/statm`. The process alone.                                                                                                                                                                          |
 | `cgroup_mb` | `cgroup_bytes` | The container's own cgroup figure (`memory.current`, or `memory/memory.usage_in_bytes` on cgroup v1); check it against Railway's graph. It counts page cache, which the process does not own.                                                      |
-| `gauges`    | `gauges`       | The size of each in-memory store that can grow, by name. Each is a callback its owner registered; the minute reporter and a `/metrics` request call it, and nothing calls it per frame. Today there are three kinds, listed below.              |
+| `gauges`    | `gauges`       | The size of each in-memory store that can grow, by name. Each is a callback its owner registered; the minute reporter and a `/metrics` request call it, and nothing calls it per frame. Today there are six, listed below.                      |
 
 `cgroup_mb` can be below `rss_mb`: RSS counts shared file pages (the interpreter
 and its libraries) that are not charged to this container. Compare climbs, not
@@ -883,6 +1048,27 @@ Interval B/A handlers):
 - `<name>.ticks`: the prints held across those contracts' buckets. It walks
   the contract and bucket pairs once per call (a few thousand in a normal
   session), not the prints.
+- `periscope.inflight_rows`: rows the Periscope handler holds for snapshots
+  still being assembled, plus the newest incomplete one it keeps in case that
+  snapshot is re-opened.
+- `periscope.inflight_frame_bytes`: the bytes of those same snapshots' frame
+  lines, which are kept for the archive. 0 while no archive is bound.
+- `periscope_archive.queued_bytes`: line bytes in the archive's queue, the
+  snapshot being uploaded included. It exists only while the archive is on. A
+  kept snapshot's lines are both in the queue and in
+  `periscope.inflight_frame_bytes` (the same objects), so do not add the two.
+
+What the Periscope R2 archive adds to the process (tracemalloc, 2026-12-09):
+
+- boto3 adds about 30 MB. The import is about 19 MB, paid at boot even when
+  the `R2_*` variables are unset. The client is about 12 MB, only while the
+  archive is on.
+- The queue's worst case is about 60 MB: 20 snapshots of about 3 MB of JSON
+  each at in-session size. That assumes no replays. Each re-opened version
+  re-queues every earlier line of its snapshot, so a reconnect storm during
+  an R2 outage can pass it. Read the real figure from
+  `periscope_archive.queued_bytes`.
+- Both are on top of the Periscope handler's own in-flight snapshots.
 
 A gauge that raises is left out of that minute's `gauges` and logged as at
 most one warning a minute, `memory gauge failed`, with `gauge`, `err_type` and
