@@ -251,15 +251,17 @@ export async function saveSnapshot(
 
 // entry_time is the label the app writes ("9:30 AM CT", "3:00 PM ET"). Both
 // readers below sort on parseEntryTimeMinutes (CT minutes) and drop a row it
-// can't read. The "pre-market" row is meant to go; any other label that
-// doesn't parse is a format the parser doesn't know, so it is warned about.
+// can't read, as do the VIX readers in vix-divergence.ts and
+// periscope-lottery-finder.ts (through slotMsOf). The "pre-market" row is
+// meant to go; any other label that doesn't parse is a format the parser
+// doesn't know, so it is warned about.
 
 /**
- * Warn once about the labels a reader dropped for not parsing, with the date
- * and up to 5 distinct samples. The "pre-market" row is expected, so it
- * doesn't count.
+ * Warn once about the labels a reader dropped for not parsing, with the
+ * date(s) and up to 5 distinct samples. The "pre-market" row is expected, so
+ * it doesn't count.
  */
-function warnUnparseableEntryTimes(
+export function warnUnparseableEntryTimes(
   date: string,
   labels: readonly string[],
 ): void {

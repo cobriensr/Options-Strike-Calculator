@@ -8,6 +8,11 @@ vi.mock('../_lib/db.js', () => ({
   withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
 }));
 
+vi.mock('../_lib/logger.js', () => ({
+  default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
+
+import logger from '../_lib/logger.js';
 import {
   detectCallLottery,
   detectCallLotteryAllForDate,
@@ -23,6 +28,18 @@ import { PERISCOPE_LOTTERY_THRESHOLDS } from '../_lib/periscope-lottery-types.js
 
 beforeEach(() => {
   mockSql.mockReset();
+  vi.mocked(logger.warn).mockClear();
+});
+
+/**
+ * A market_snapshots row as fetchLatestVix reads it: the VIX with the date
+ * and entry_time label that give its slot. The slot (10:00 CT on 2026-01-02)
+ * sits before every fire time in this file, so the reader keeps the row.
+ */
+const vixRow = (vix: string) => ({
+  vix,
+  snapshot_date: '2026-01-02',
+  entry_time: '10:00 AM CT',
 });
 
 /**
@@ -160,7 +177,7 @@ describe('fetchEntryPx', () => {
 
 describe('fetchLatestVix', () => {
   it('parses NUMERIC vix to number', async () => {
-    mockSql.mockResolvedValueOnce([{ vix: '18.31' }]);
+    mockSql.mockResolvedValueOnce([vixRow('18.31')]);
     const result = await fetchLatestVix(new Date());
     expect(result).toBeCloseTo(18.31, 2);
   });
@@ -169,6 +186,34 @@ describe('fetchLatestVix', () => {
     mockSql.mockResolvedValueOnce([]);
     const result = await fetchLatestVix(new Date());
     expect(result).toBeNull();
+  });
+
+  it('does not read a row whose label is not a clock time', async () => {
+    mockSql.mockResolvedValueOnce([
+      { vix: '25', snapshot_date: '2026-04-23', entry_time: 'pre-market' },
+    ]);
+    expect(await fetchLatestVix(new Date('2026-04-23T13:00:00Z'))).toBeNull();
+    // "pre-market" is the one label that is expected to go: no warning.
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it('warns about a label the parser does not know, and drops the row', async () => {
+    // A format the app might start writing ("9:30 AM CST"): every live row
+    // would be dropped and every fire would store vix NULL, so the drop must
+    // be visible.
+    mockSql.mockResolvedValueOnce([
+      { vix: '25', snapshot_date: '2026-04-23', entry_time: '9:30 AM CST' },
+    ]);
+    expect(await fetchLatestVix(new Date('2026-04-23T13:00:00Z'))).toBeNull();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ count: 1, samples: ['9:30 AM CST'] }),
+      'market_snapshots rows dropped: entry_time did not parse',
+    );
+  });
+
+  it('surfaces a rejected query to the caller', async () => {
+    mockSql.mockRejectedValueOnce(new Error('connection lost'));
+    await expect(fetchLatestVix(new Date())).rejects.toThrow('connection lost');
   });
 });
 
@@ -197,7 +242,7 @@ describe('detectCallLottery — v3 strict filter cascade', () => {
     // 4. fetchEntryPx
     mockSql.mockResolvedValueOnce([{ price: '0.10' }]);
     // 5. fetchLatestVix
-    mockSql.mockResolvedValueOnce([{ vix: '18.31' }]);
+    mockSql.mockResolvedValueOnce([vixRow('18.31')]);
 
     const fires = await detectCallLottery('2026-05-18');
     expect(fires).toHaveLength(1);
@@ -276,7 +321,7 @@ describe('detectCallLottery — v3 strict filter cascade', () => {
     ]);
     mockSql.mockResolvedValueOnce([{ sum_call: '800000', sum_put: '200000' }]);
     mockSql.mockResolvedValueOnce([{ price: '0.10' }]);
-    mockSql.mockResolvedValueOnce([{ vix: '18.31' }]);
+    mockSql.mockResolvedValueOnce([vixRow('18.31')]);
 
     const fires = await detectCallLottery('2026-05-18');
 
@@ -309,7 +354,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
     // Entry price (cheap)
     mockSql.mockResolvedValueOnce([{ price: '0.42' }]);
     // VIX
-    mockSql.mockResolvedValueOnce([{ vix: '20.5' }]);
+    mockSql.mockResolvedValueOnce([vixRow('20.5')]);
 
     const fires = await detectPutLottery('2026-04-23');
     expect(fires).toHaveLength(1);
@@ -333,7 +378,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
       { gex_dollars: '100000000', call_ratio: '0.5' },
     ]);
     mockSql.mockResolvedValueOnce([{ price: '0.50' }]);
-    mockSql.mockResolvedValueOnce([{ vix: '20.5' }]);
+    mockSql.mockResolvedValueOnce([vixRow('20.5')]);
 
     const fires = await detectPutLottery('2026-04-23');
     expect(fires).toHaveLength(1);
@@ -431,14 +476,14 @@ describe('detectCallLotteryAllForDate — historical backfill variant', () => {
     ]);
     mockSql.mockResolvedValueOnce([{ sum_call: '600000', sum_put: '400000' }]);
     mockSql.mockResolvedValueOnce([{ price: '0.15' }]);
-    mockSql.mockResolvedValueOnce([{ vix: '17.5' }]);
+    mockSql.mockResolvedValueOnce([vixRow('17.5')]);
     // slot2
     mockSql.mockResolvedValueOnce([
       { gex_dollars: '-974008661', call_ratio: '-3.58' },
     ]);
     mockSql.mockResolvedValueOnce([{ sum_call: '800000', sum_put: '200000' }]);
     mockSql.mockResolvedValueOnce([{ price: '0.10' }]);
-    mockSql.mockResolvedValueOnce([{ vix: '18.31' }]);
+    mockSql.mockResolvedValueOnce([vixRow('18.31')]);
 
     const fires = await detectCallLotteryAllForDate('2026-05-18');
     expect(fires).toHaveLength(2);
@@ -478,7 +523,7 @@ describe('detectCallLotteryAllForDate — historical backfill variant', () => {
     ]);
     mockSql.mockResolvedValueOnce([{ sum_call: '600000', sum_put: '400000' }]);
     mockSql.mockResolvedValueOnce([{ price: '0.20' }]);
-    mockSql.mockResolvedValueOnce([{ vix: '20.1' }]);
+    mockSql.mockResolvedValueOnce([vixRow('20.1')]);
 
     const fires = await detectCallLotteryAllForDate('2026-04-23');
     expect(fires).toHaveLength(1);
@@ -514,13 +559,13 @@ describe('detectPutLotteryAllForDate — historical backfill variant', () => {
       { gex_dollars: '300000000', call_ratio: '0.6' },
     ]);
     mockSql.mockResolvedValueOnce([{ price: '0.42' }]);
-    mockSql.mockResolvedValueOnce([{ vix: '20.5' }]);
+    mockSql.mockResolvedValueOnce([vixRow('20.5')]);
     // slot2 augmentation
     mockSql.mockResolvedValueOnce([
       { gex_dollars: '200000000', call_ratio: '0.8' },
     ]);
     mockSql.mockResolvedValueOnce([{ price: '0.60' }]);
-    mockSql.mockResolvedValueOnce([{ vix: '21.0' }]);
+    mockSql.mockResolvedValueOnce([vixRow('21.0')]);
 
     const fires = await detectPutLotteryAllForDate('2026-04-23');
     expect(fires).toHaveLength(2);
@@ -556,7 +601,7 @@ describe('detectPutLotteryAllForDate — historical backfill variant', () => {
       { gex_dollars: '300000000', call_ratio: '0.8' },
     ]);
     mockSql.mockResolvedValueOnce([{ price: '0.30' }]);
-    mockSql.mockResolvedValueOnce([{ vix: '20.0' }]);
+    mockSql.mockResolvedValueOnce([vixRow('20.0')]);
     // tooCallHeavy row's gex returns call_ratio >= 1.5 → filtered before
     // entry_px / vix lookups
     mockSql.mockResolvedValueOnce([

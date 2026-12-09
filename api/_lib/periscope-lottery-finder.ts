@@ -18,7 +18,9 @@
  */
 
 import { getDb } from './db.js';
+import { warnUnparseableEntryTimes } from './db-snapshots.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
+import { slotMsOf } from './quote-freshness.js';
 import { PERISCOPE_GEXBOT_CUTOVER } from '../../src/utils/periscope-source.js';
 import {
   PERISCOPE_LOTTERY_ENTRY_WINDOW_MINUTES,
@@ -222,33 +224,79 @@ async function fetchEntryPx(
 }
 
 /**
+ * How many dates fetchLatestVix reads: the newest dates with a saved VIX at
+ * or before the fire. A date whose rows all have no usable slot (only a
+ * "pre-market" label, or only slots after the fire) hands over to the next,
+ * so two reach back past today's pre-market row to the last session.
+ */
+const LATEST_VIX_DATES = 2;
+
+/**
  * Latest VIX from market_snapshots at-or-before ts, from the most recent
- * date on or before ts's ET date: that date's latest row, so the last
- * trading day's when the calculator hasn't saved yet today (pre-market,
+ * date on or before ts's ET date: that date's latest slot, so the last
+ * trading day's close when the calculator hasn't saved yet today (pre-market,
  * or a day the app is closed). Ordering by date first means a backtest
  * save for an older date, created later but holding that date's VIX,
- * never wins, and a future-dated row is excluded. Within that date, a row
- * created on the date itself (a live save) ranks before one created later
- * (a replay, which carries an earlier time's VIX): otherwise, before
- * today's first save, a replay of yesterday made this morning would stand
- * in for yesterday's close. The date, not is_backtest, since rows saved
- * before 2026-10-28 carry an inverted flag. Null when no such row exists
- * (the fire then stores vix NULL).
+ * never wins, and a future-dated row is excluded.
+ *
+ * Within a date, rows rank by their slot, the instant the entry_time label
+ * names on that date (slotMsOf), not by created_at: a replay of an earlier
+ * slot is created later but carries that slot's VIX, so a read by save time
+ * ranks yesterday's after-close replay of 10:00 above yesterday's 15:00
+ * close, or today's replay of 10:00 above the live save of 12:05. Only rows
+ * saved by ts (created_at <= ts) with a slot at or before it count; a label
+ * that doesn't parse has no slot and is dropped, with a warning unless it is
+ * "pre-market" (a format the parser doesn't know would otherwise blank every
+ * fire's VIX with nothing logged). A tie on the slot goes to the newer save.
+ * When the newest date has no such row, the next earlier date answers, up to
+ * LATEST_VIX_DATES dates.
+ *
+ * The slot, not is_backtest, is the key. The flag was inverted before
+ * 2026-10-28, and on 2026-11-24 every live save of the session (78 rows) was
+ * stored true (11-11: 4 rows, 11-16: 1), so a filter on it would leave no VIX
+ * for the whole day. Null when no such row exists (the fire then stores vix
+ * NULL).
  */
 async function fetchLatestVix(ts: Date): Promise<number | null> {
   const sql = getDb();
   const rows = (await sql`
-    SELECT vix::numeric AS vix
+    SELECT vix::numeric AS vix, TO_CHAR(date, 'YYYY-MM-DD') AS snapshot_date,
+           entry_time
     FROM market_snapshots
-    WHERE date <= ${getETDateStr(ts)}
+    WHERE date IN (
+        SELECT DISTINCT date FROM market_snapshots
+        WHERE date <= ${getETDateStr(ts)}
+          AND created_at <= ${ts}
+          AND vix IS NOT NULL
+        ORDER BY date DESC
+        LIMIT ${LATEST_VIX_DATES}
+      )
       AND created_at <= ${ts}
       AND vix IS NOT NULL
-    ORDER BY date DESC,
-             ((created_at AT TIME ZONE 'America/New_York')::date = date) DESC,
-             created_at DESC
-    LIMIT 1
-  `) as { vix: DbNumeric }[];
-  return rows[0] ? toNum(rows[0].vix) : null;
+    ORDER BY date DESC, created_at DESC
+  `) as { vix: DbNumeric; snapshot_date: string; entry_time: string }[];
+
+  warnUnparseableEntryTimes(
+    [...new Set(rows.map((row) => row.snapshot_date))].join(','),
+    rows.map((row) => row.entry_time),
+  );
+
+  const tsMs = ts.getTime();
+  let best: { snapshotDate: string; slotMs: number; vix: DbNumeric } | null =
+    null;
+  for (const row of rows) {
+    const slotMs = slotMsOf(row.snapshot_date, row.entry_time);
+    if (slotMs == null || slotMs > tsMs) continue;
+    // Rows come newest date first: once a date has a usable row, the older
+    // dates are done with.
+    if (best != null && row.snapshot_date !== best.snapshotDate) break;
+    // Strictly later only: within a date the newest save comes first, so a
+    // tie keeps it.
+    if (best == null || slotMs > best.slotMs) {
+      best = { snapshotDate: row.snapshot_date, slotMs, vix: row.vix };
+    }
+  }
+  return best ? toNum(best.vix) : null;
 }
 
 /**

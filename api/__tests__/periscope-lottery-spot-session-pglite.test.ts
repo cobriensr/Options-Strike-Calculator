@@ -72,7 +72,7 @@ beforeAll(async () => {
       executed_at TIMESTAMPTZ, canceled BOOLEAN, price NUMERIC
     );
     CREATE TABLE market_snapshots (
-      date DATE, created_at TIMESTAMPTZ, vix NUMERIC
+      date DATE, entry_time TEXT, created_at TIMESTAMPTZ, vix NUMERIC
     );
   `);
 }, 60_000);

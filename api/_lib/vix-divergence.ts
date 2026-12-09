@@ -22,7 +22,9 @@
  */
 
 import { getDb } from './db.js';
+import { warnUnparseableEntryTimes } from './db-snapshots.js';
 import { fmtPct } from './format-helpers.js';
+import { slotMsOf } from './quote-freshness.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
 
 // ── Configuration ─────────────────────────────────────────────
@@ -94,29 +96,64 @@ async function getSpxCloseAt(at: Date): Promise<number | null> {
   return Number.isFinite(v) ? v : null;
 }
 
+/**
+ * The VIX at the latest snapshot slot in the staleness window up to `at`.
+ *
+ * Rows are ranked by their slot, the instant the `entry_time` label names on
+ * the row's date (`slotMsOf`), not by `created_at`: a replay of an earlier
+ * slot saved today is created now but carries that slot's VIX, so a read by
+ * save time takes it for the current one. A row whose label doesn't parse
+ * has no slot and is dropped. `created_at <= at` stays: a row
+ * not yet saved at `at` could not have been read then. A tie on the slot
+ * (two labels for one instant, such as "1:00 PM CT" and "2:00 PM ET") goes to
+ * the newer save, which the query's order puts first.
+ *
+ * The slot, not `is_backtest`, is the key. The flag was inverted before
+ * 2026-10-28, and on 2026-11-24 every live save of the session (78 rows) was
+ * stored `true` (11-11: 4 rows, 11-16: 1), so a filter on it would leave no
+ * VIX for the whole day.
+ *
+ * A label that doesn't parse and isn't "pre-market" is a format the parser
+ * doesn't know: every live row would go, so it is warned about, not dropped
+ * quietly.
+ *
+ * Reads the window's ET date(s) in full (rows saved by `at`), not just the
+ * last 10 minutes of saves. UNIQUE(date, entry_time) caps a date at its
+ * distinct labels, about 300, so the read is bounded by the schema. A
+ * `created_at >= earliest` bound would hold for every row saved at or after
+ * its slot and drop only a row labelled ahead of its save time, which the
+ * slot rule still reads by its label, so no such bound is applied.
+ */
 async function getVixAt(at: Date): Promise<number | null> {
   const sql = getDb();
   const atIso = at.toISOString();
-  const earliest = new Date(at.getTime() - VIX_STALENESS_MS);
-  const earliestIso = earliest.toISOString();
-  // market_snapshots has no `ts` column — rely on `created_at` for
-  // chronological ordering. entry_time is free-form text and cannot
-  // be sorted reliably. Only rows for the window's own ET date count: a
-  // backtest save for a past date is created now but holds that date's
-  // VIX. The date, not is_backtest, since rows saved before 2026-10-28
-  // carry an inverted flag.
-  const dates = etDatesOf(earliest, at);
-  const rows = await sql`
-    SELECT vix FROM market_snapshots
+  const atMs = at.getTime();
+  const earliestMs = atMs - VIX_STALENESS_MS;
+  const dates = etDatesOf(new Date(earliestMs), at);
+  const rows = (await sql`
+    SELECT vix, TO_CHAR(date, 'YYYY-MM-DD') AS snapshot_date, entry_time
+    FROM market_snapshots
     WHERE date = ANY(${dates})
       AND created_at <= ${atIso}
-      AND created_at >= ${earliestIso}
       AND vix IS NOT NULL
     ORDER BY created_at DESC
-    LIMIT 1
-  `;
-  if (rows.length === 0) return null;
-  const v = Number.parseFloat(String(rows[0]!.vix));
+  `) as { vix: string; snapshot_date: string; entry_time: string }[];
+
+  warnUnparseableEntryTimes(
+    dates.join(','),
+    rows.map((row) => row.entry_time),
+  );
+
+  let best: { slotMs: number; vix: string } | null = null;
+  for (const row of rows) {
+    const slotMs = slotMsOf(row.snapshot_date, row.entry_time);
+    if (slotMs == null || slotMs < earliestMs || slotMs > atMs) continue;
+    // Strictly later only: rows come newest save first, so a tie keeps the
+    // newer one.
+    if (best == null || slotMs > best.slotMs) best = { slotMs, vix: row.vix };
+  }
+  if (best == null) return null;
+  const v = Number.parseFloat(String(best.vix));
   return Number.isFinite(v) ? v : null;
 }
 

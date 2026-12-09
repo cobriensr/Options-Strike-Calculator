@@ -16,6 +16,11 @@ vi.mock('../_lib/db.js', () => ({
   withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
 }));
 
+vi.mock('../_lib/logger.js', () => ({
+  default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
+
+import logger from '../_lib/logger.js';
 import {
   computeVixSpxDivergence,
   formatVixDivergenceForClaude,
@@ -49,6 +54,33 @@ function firstIsoParam(params: unknown[]): string | null {
   return null;
 }
 
+const CT_CLOCK = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/Chicago',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
+/**
+ * The market_snapshots row a live save at `at` would be: its CT date and the
+ * label for its CT clock, which the reader turns back into the slot instant.
+ */
+function snapshotRowAt(at: Date, vix: number | string) {
+  const p = Object.fromEntries(
+    CT_CLOCK.formatToParts(at).map((part) => [part.type, part.value]),
+  );
+  const hour24 = Number(p.hour) % 24;
+  const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+  return {
+    vix: String(vix),
+    snapshot_date: `${p.year}-${p.month}-${p.day}`,
+    entry_time: `${hour12}:${p.minute} ${hour24 >= 12 ? 'PM' : 'AM'} CT`,
+  };
+}
+
 function stub(stubs: Stub[]) {
   mockSql.mockImplementation(
     async (strings: TemplateStringsArray, ...params: unknown[]) => {
@@ -58,7 +90,8 @@ function stub(stubs: Stub[]) {
         : 'spx';
       const atIso = firstIsoParam(params);
       if (!atIso) return [];
-      const diff = Date.now() - new Date(atIso).getTime();
+      const at = new Date(atIso);
+      const diff = Date.now() - at.getTime();
       const lookbackMs: 0 | 300_000 = diff < 150_000 ? 0 : 300_000;
 
       const match = stubs.find(
@@ -66,7 +99,7 @@ function stub(stubs: Stub[]) {
       );
       if (!match || match.value == null) return [];
       return source === 'vix'
-        ? [{ vix: String(match.value) }]
+        ? [snapshotRowAt(at, match.value)]
         : [{ close: String(match.value) }];
     },
   );
@@ -199,6 +232,67 @@ describe('computeVixSpxDivergence', () => {
     stub([]);
     const result = await computeVixSpxDivergence(FIXED_NOW);
     expect(result).toBeNull();
+  });
+
+  it('treats a snapshot whose label is not a clock time as a missing VIX', async () => {
+    // The reader ranks rows by the slot their entry_time names; "pre-market"
+    // names none, so the row is no VIX reading. SPX still computes.
+    mockSql.mockImplementation(async (strings: TemplateStringsArray) =>
+      strings.join('').includes('market_snapshots')
+        ? [
+            {
+              vix: '25',
+              snapshot_date: '2026-04-18',
+              entry_time: 'pre-market',
+            },
+          ]
+        : [{ close: '5000' }],
+    );
+
+    const result = await computeVixSpxDivergence(FIXED_NOW);
+
+    expect(result).not.toBeNull();
+    expect(result!.vixRet5m).toBeNull();
+    expect(result!.spxRet5m).toBe(0);
+    // "pre-market" is the one label that is expected to go: no warning.
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it('warns about a snapshot label the parser does not know, and drops the row', async () => {
+    // A format the app might start writing ("9:30 AM CST"): every live row
+    // would be dropped, so the drop must be visible, not a quiet missing VIX.
+    mockSql.mockImplementation(async (strings: TemplateStringsArray) =>
+      strings.join('').includes('market_snapshots')
+        ? [
+            {
+              vix: '25',
+              snapshot_date: '2026-04-18',
+              entry_time: '9:30 AM CST',
+            },
+          ]
+        : [{ close: '5000' }],
+    );
+
+    const result = await computeVixSpxDivergence(FIXED_NOW);
+
+    expect(result!.vixRet5m).toBeNull();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ count: 1, samples: ['9:30 AM CST'] }),
+      'market_snapshots rows dropped: entry_time did not parse',
+    );
+  });
+
+  it('surfaces a rejected VIX query to the caller, not as a missing reading', async () => {
+    mockSql.mockImplementation(async (strings: TemplateStringsArray) => {
+      if (strings.join('').includes('market_snapshots')) {
+        throw new Error('connection lost');
+      }
+      return [{ close: '5000' }];
+    });
+
+    await expect(computeVixSpxDivergence(FIXED_NOW)).rejects.toThrow(
+      'connection lost',
+    );
   });
 
   // A NUMERIC column can hold 'NaN'. The reader drops it as missing, so the

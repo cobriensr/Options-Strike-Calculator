@@ -57,8 +57,12 @@ export type QuoteVerdict =
       behindMs: number | null;
     };
 
-/** The slot's instant for a date and an entry-time label, or null. */
-function slotMsOf(date: string, entryTime: string): number | null {
+/**
+ * The slot's instant (epoch ms) for a date and an entry-time label, or null
+ * when either doesn't read. Shared with the VIX readers, which rank
+ * `market_snapshots` rows by it instead of by `created_at`.
+ */
+export function slotMsOf(date: string, entryTime: string): number | null {
   const ctMinutes = parseEntryTimeMinutes(entryTime);
   if (Number.isNaN(ctMinutes)) return null;
   const iso = ctWallClockToUtcIso(date, ctMinutes);
