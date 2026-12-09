@@ -100,9 +100,10 @@ export function isPastETDate(
 /**
  * How far behind the ET clock today's selected time may sit and still be
  * "now". The live time sync snaps the time down to 5 minutes, so the
- * selected time lags the clock by up to 4 minutes 59 seconds.
+ * selected time lags the clock by up to 4 minutes 59 seconds. Exported for
+ * /api/snapshot, which derives its live-slot window from it.
  */
-const REPLAY_LAG_MINUTES = 5;
+export const REPLAY_LAG_MINUTES = 5;
 
 /**
  * True when the selected moment is history, not now: a past date at any

@@ -9,7 +9,8 @@
  * real initDb() builds, to pin which save may replace an existing row: a
  * backtest save (replayed from 5-minute candles) never replaces a live
  * capture, which is the source of truth for its date and time. A live save
- * replaces either kind.
+ * replaces either kind, unless it carries `keepLiveRow` (a save the endpoint
+ * relabeled from a replay flag), which replaces only a replay row.
  *
  * Only the Neon driver is replaced: getDb() gets a Neon-shaped tagged
  * template over pglite, so initDb, withDbRetry and saveSnapshot all run
@@ -136,6 +137,109 @@ describe('saveSnapshot upsert against Postgres (pglite)', () => {
 
     expect(id).toBe(first);
     expect(await stored()).toEqual({ spx: 6752, is_backtest: true });
+  });
+
+  // ── keepLiveRow ─────────────────────────────────────────────
+  // /api/snapshot relabels a replay-flagged save at a live slot as live (a
+  // stale client). That save is unchecked, so it must not replace a row that
+  // came in live: a keepLiveRow save updates only a replay row.
+
+  describe('with keepLiveRow', () => {
+    const KEEP = { keepLiveRow: true };
+
+    it('over a live row leaves it and returns null', async () => {
+      await saveSnapshot({ ...KEY, spx: 6800, isBacktest: false });
+
+      const id = await saveSnapshot(
+        { ...KEY, spx: 6750.25, isBacktest: false },
+        KEEP,
+      );
+
+      expect(id).toBeNull();
+      expect(await stored()).toEqual({ spx: 6800, is_backtest: false });
+    });
+
+    it('over a NULL-flag row leaves it, as a row of unknown kind counts as live', async () => {
+      await pg.query(
+        'INSERT INTO market_snapshots (date, entry_time, spx, is_backtest) VALUES ($1, $2, 6800, NULL)',
+        [KEY.date, KEY.entryTime],
+      );
+
+      const id = await saveSnapshot(
+        { ...KEY, spx: 6750, isBacktest: false },
+        KEEP,
+      );
+
+      expect(id).toBeNull();
+      const res = await pg.query<{ spx: string; is_backtest: boolean | null }>(
+        'SELECT spx::text AS spx, is_backtest FROM market_snapshots',
+      );
+      expect(res.rows).toEqual([{ spx: '6800.00', is_backtest: null }]);
+    });
+
+    it('over a replay row replaces it and stores the flag false', async () => {
+      const first = await saveSnapshot({
+        ...KEY,
+        spx: 6750,
+        isBacktest: true,
+      });
+
+      const id = await saveSnapshot(
+        { ...KEY, spx: 6800, isBacktest: false },
+        KEEP,
+      );
+
+      expect(id).toBe(first);
+      expect(await stored()).toEqual({ spx: 6800, is_backtest: false });
+    });
+
+    it('into an empty slot inserts the row with the flag false', async () => {
+      const id = await saveSnapshot(
+        { ...KEY, spx: 6800, isBacktest: false },
+        KEEP,
+      );
+
+      expect(id).toEqual(expect.any(Number));
+      expect(await stored()).toEqual({ spx: 6800, is_backtest: false });
+    });
+
+    it('twice in one slot keeps the first row: the second meets the live row the first stored', async () => {
+      const first = await saveSnapshot(
+        { ...KEY, spx: 6800, isBacktest: false },
+        KEEP,
+      );
+
+      const second = await saveSnapshot(
+        { ...KEY, spx: 6803, isBacktest: false },
+        KEEP,
+      );
+
+      expect(first).toEqual(expect.any(Number));
+      expect(second).toBeNull();
+      expect(await stored()).toEqual({ spx: 6800, is_backtest: false });
+    });
+
+    it('is off by default and when false: a plain live save still replaces a live row', async () => {
+      const first = await saveSnapshot({
+        ...KEY,
+        spx: 6800,
+        isBacktest: false,
+      });
+
+      const plain = await saveSnapshot({
+        ...KEY,
+        spx: 6801,
+        isBacktest: false,
+      });
+      const explicitOff = await saveSnapshot(
+        { ...KEY, spx: 6802, isBacktest: false },
+        { keepLiveRow: false },
+      );
+
+      expect(plain).toBe(first);
+      expect(explicitOff).toBe(first);
+      expect(await stored()).toEqual({ spx: 6802, is_backtest: false });
+    });
   });
 
   it('a save without the flag counts as live', async () => {

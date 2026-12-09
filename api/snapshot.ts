@@ -4,10 +4,11 @@
  * Saves the complete calculator state as a market snapshot.
  * Owner-gated: only writes for authenticated sessions.
  * Uniqueness: one snapshot per date + entry_time. A re-save updates it,
- * except that a backtest save never replaces a live row: the response is
- * then 200 { id: null, saved: false, skipped: 'live-row' }, counted as a
- * successful save and not reported as an error. A DB error answers 200
- * { id: null, saved: false } with no skipped marker, and is reported.
+ * except that a backtest save, or a relabeled one (below), never replaces a
+ * live row: the response is then 200 { id: null, saved: false, skipped:
+ * 'live-row' }, counted as a successful save and not reported as an error. A
+ * DB error answers 200 { id: null, saved: false } with no skipped marker, and
+ * is reported.
  *
  * A row's date must own its data, whatever the client sends:
  *   - a future date (ET) is skipped: 200 { id: null, saved: false,
@@ -27,6 +28,22 @@
  *     two skips above are checked first, so a closed date that is also in the
  *     future, or a live save for another closed date, reports the earlier
  *     reason.
+ *
+ * A replay flag is not taken at its word when the slot says the save is live.
+ * A save for today with isBacktest true whose slot is less than 4 minutes
+ * from the server's clock, behind or ahead of it, is stored as live
+ * (isBacktest false): a tab on a bundle from before 2026-10-28 flagged a whole
+ * day's live saves as replays (2026-11-24, 78 rows), which blinded the
+ * live-snapshot check and build-features' timing checks. A correct client
+ * flags a replay only from 6 minutes behind. Every such relabel is logged,
+ * counted (snapshot.backtest_flag_relabeled) and raised as a Sentry warning
+ * (snapshot.backtest_flag_on_live_slot). It is never refused, and its quote is
+ * not checked (owner decision 2026-12-08: a stale client may send no quotedAt,
+ * and refusing would leave the day with no snapshots). Being unchecked, it
+ * never replaces a row that came in live (saveSnapshot's keepLiveRow): it
+ * updates only a replay row, and is otherwise skipped like a replay save is.
+ * A save 4 minutes or more from the clock, for a past date, or with a label
+ * that gives no slot, is stored as sent.
  *
  * The server decides the event flag and names. It looks the date up in
  * `getEventsForDate` (FRED, and the FOMC and early-close calendar) and stores
@@ -56,8 +73,8 @@
  * (snapshot.stale_quote: <reason>, one issue per reason) for a slot inside the
  * session, and for a missing time or an unreadable label at any hour. Before
  * the open and after the close the last quote is old by nature, so it is a
- * log and a metric there. A backtest save is not checked. Rule:
- * api/_lib/quote-freshness.ts.
+ * log and a metric there. A backtest save is not checked, and neither is a
+ * relabeled one (above). Rule: api/_lib/quote-freshness.ts.
  *
  * A live row saved without yesterday's fields is kept and reported. While the
  * app has no current yesterday (Schwab's daily candle late, or its request
@@ -67,8 +84,9 @@
  * counted (snapshot.missing_yesterday_fields) and raises a Sentry error
  * tagged snapshot_gap, one issue per date (the owner is emailed by the
  * existing high-priority rule). A backtest save is not alerted: the
- * replay driver checks those. The pre-market row is not written here, and a
- * live post under that label is refused by the quote check above.
+ * replay driver checks those. A relabeled save is stored as live, so it is
+ * alerted. The pre-market row is not written here, and a live post under that
+ * label is refused by the quote check above.
  *
  * Called automatically by the frontend whenever results are computed.
  */
@@ -92,9 +110,47 @@ import {
   alertsOnRefusal,
   checkQuoteFreshness,
   isoOrNull,
+  slotMsOf,
 } from './_lib/quote-freshness.js';
 import { isTradingDay } from '../src/data/marketHours.js';
-import { getETToday } from '../src/utils/timezone.js';
+import { REPLAY_LAG_MINUTES, getETToday } from '../src/utils/timezone.js';
+
+/**
+ * How far from the server's clock, on either side, the slot of a
+ * replay-flagged save for today may be and still count as live:
+ * REPLAY_LAG_MINUTES - 1, which is 4 minutes. A correct client flags a replay
+ * only when its slot is at least REPLAY_LAG_MINUTES + 1 minutes behind its
+ * clock (`isBacktestMode`, on whole minutes), so this window leaves 2 minutes
+ * for a fast client clock. A correct client never flags a slot ahead of its
+ * clock, but a slot just ahead is live, not a replay, so the window reaches 4
+ * minutes ahead too; a slot further ahead stays as sent.
+ *
+ * A stale client flags every save as a replay. Over 1,249 live rows from
+ * 2026-10-29 to 2026-12-08, a save lands a median 40 s after its slot and 97%
+ * land within 4 minutes. A stale client's save that lands later than the
+ * window stays flagged, and that is accepted.
+ */
+const LIVE_SLOT_WINDOW_MS = (REPLAY_LAG_MINUTES - 1) * 60_000;
+
+/**
+ * How many ms the slot of `date` and `entryTime` is behind `nowMs` when the
+ * save is for today and that is strictly inside LIVE_SLOT_WINDOW_MS of the
+ * clock: a slot ahead of the clock gives a negative number, and exactly the
+ * window, on either side, is not live. Null for any other date, a label that
+ * gives no slot, or a slot the window leaves out.
+ */
+function liveSlotBehindMs(
+  date: string,
+  entryTime: string,
+  today: string,
+  nowMs: number,
+): number | null {
+  if (date !== today) return null;
+  const slotMs = slotMsOf(date, entryTime);
+  if (slotMs == null) return null;
+  const behindMs = nowMs - slotMs;
+  return Math.abs(behindMs) < LIVE_SLOT_WINDOW_MS ? behindMs : null;
+}
 
 /**
  * The `is_event_day` and `event_names` a snapshot for `date` stores. A
@@ -251,12 +307,47 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         .status(200)
         .json({ id: null, saved: false, skipped: 'non-trading-day' });
     }
+    // A replay flag on a save for today whose slot is still live is not taken
+    // at its word: a stale client (a bundle from before 2026-10-28) flags
+    // every save as a replay. The row is stored as live, never refused (owner
+    // decision 2026-12-08).
+    const nowMs = Date.now();
+    const relabelBehindMs =
+      isBacktest === true
+        ? liveSlotBehindMs(date, entryTime, today, nowMs)
+        : null;
+    const relabeled = relabelBehindMs != null;
+    if (relabeled) {
+      const context = {
+        date,
+        entryTime,
+        behindMs: relabelBehindMs,
+        quotedAtIso: isoOrNull(quotedAt),
+      };
+      logger.warn(
+        context,
+        'Stored a replay-flagged save at a live slot as live, quote unchecked (stale client?)',
+      );
+      Sentry.captureMessage('snapshot.backtest_flag_on_live_slot', {
+        level: 'warning',
+        fingerprint: ['snapshot.backtest_flag_on_live_slot'],
+        extra: context,
+      });
+      metrics.increment('snapshot.backtest_flag_relabeled');
+    }
+    // Stored as live: a save that came in as live, or one just relabeled.
+    const storedAsLive = isBacktest !== true || relabeled;
+
+    // Only a save that came in as live gets the quote check. A relabeled save
+    // skips it: a stale client may send no quotedAt at all, and the check would
+    // then refuse every save of the day, leaving the day with no snapshots. The
+    // relabel report above is the signal for those rows instead.
     if (isBacktest !== true) {
       const verdict = checkQuoteFreshness({
         date,
         entryTime,
         quotedAt,
-        nowMs: Date.now(),
+        nowMs,
       });
       if (!verdict.ok) {
         const { reason, slotMs, behindMs } = verdict;
@@ -294,11 +385,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       date,
       parsed.data.eventNames,
     );
-    const id = await saveSnapshot({ ...parsed.data, isEventDay, eventNames });
+    const row = relabeled ? { ...parsed.data, isBacktest: false } : parsed.data;
+    const saveData = { ...row, isEventDay, eventNames };
+    // A relabeled save is unchecked, so it must not replace a row that came in
+    // live (a correct tab's checked save): keepLiveRow lets it update only a
+    // replay row. It meets a live row, and is skipped, as a replay save does.
+    const id = relabeled
+      ? await saveSnapshot(saveData, { keepLiveRow: true })
+      : await saveSnapshot(saveData);
 
     // Saved as sent: no refusal, so the slot keeps a row. Reported only once
-    // the row is in (a failed save throws past this), and never for a replay.
-    if (isBacktest !== true) {
+    // the row is in (a failed save throws past this, and a skipped one, a null
+    // id, stores nothing to report on), and never for a replay; a relabeled
+    // save is stored as live, so it is reported.
+    if (storedAsLive && id != null) {
       reportMissingYesterdayFields(
         date,
         entryTime,
@@ -310,7 +410,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     metrics.dbSave('market_snapshots', true);
     res.setHeader('Cache-Control', 'no-store');
     done({ status: 200 });
-    // A null id is a backtest save that left the live row in place.
+    // A null id is a backtest save, or a relabeled one, that left the live row
+    // in place.
     return res
       .status(200)
       .json(

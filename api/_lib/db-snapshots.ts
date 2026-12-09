@@ -111,14 +111,23 @@ export interface SnapshotInput {
  * replaces a live row, the capture made on that day at that time. A live
  * save replaces either kind. A row whose flag is NULL counts as live.
  *
- * Returns the snapshot ID (new or updated), or null when a backtest save
- * met a live row and left it: RETURNING yields no row for a skipped
- * conflict update. That is not a failure.
+ * `options.keepLiveRow` makes a live save (isBacktest not true) behave like a
+ * backtest save at a conflict: it replaces only a replay row, never a live
+ * one, and a NULL-flag row is kept. A new slot is inserted as usual, with the
+ * flag as sent. /api/snapshot sets it for a save it relabeled from a replay
+ * flag, so an unchecked save from a stale client can't overwrite a live row
+ * that came in checked. Without it the behavior is as above.
+ *
+ * Returns the snapshot ID (new or updated), or null when a backtest save, or
+ * a `keepLiveRow` save, met a live row and left it: RETURNING yields no row
+ * for a skipped conflict update. That is not a failure.
  */
 export async function saveSnapshot(
   input: SnapshotInput,
+  options: { keepLiveRow?: boolean } = {},
 ): Promise<number | null> {
   const sql = getDb();
+  const keepLiveRow = options.keepLiveRow === true;
 
   const vix1dVixRatio =
     input.vix1d && input.vix && input.vix > 0 ? input.vix1d / input.vix : null;
@@ -235,7 +244,7 @@ export async function saveSnapshot(
       event_names = EXCLUDED.event_names,
       is_backtest = EXCLUDED.is_backtest
     WHERE market_snapshots.is_backtest = true
-       OR EXCLUDED.is_backtest = false
+       OR (EXCLUDED.is_backtest = false AND NOT ${keepLiveRow}::boolean)
     RETURNING id
   `,
     2,

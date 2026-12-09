@@ -574,12 +574,13 @@ describe('POST /api/snapshot', () => {
     });
 
     it.each([
-      ['a live save for today', TODAY, false],
-      ['a backtest save for today (scrubbed back)', TODAY, true],
-      ['a backtest save for a past date', YESTERDAY, true],
+      ['a live save for today', TODAY, SLOT, false],
+      // 60 min behind the clock: a replay, so the slot is not a live one.
+      ['a backtest save for today (scrubbed back)', TODAY, '9:00 AM CT', true],
+      ['a backtest save for a past date', YESTERDAY, SLOT, true],
       // A half-day trades, so it is not a closed day.
-      ['a backtest save for an early-close day', '2025-12-24', true],
-    ])('passes %s through', async (_label, date, isBacktest) => {
+      ['a backtest save for an early-close day', '2025-12-24', SLOT, true],
+    ])('passes %s through', async (_label, date, entryTime, isBacktest) => {
       vi.mocked(saveSnapshot).mockResolvedValue(7);
       const res = mockResponse();
       await handler(
@@ -587,7 +588,7 @@ describe('POST /api/snapshot', () => {
           method: 'POST',
           body: {
             date,
-            entryTime: SLOT,
+            entryTime,
             isBacktest,
             // Only a live save carries a quote time, and a complete live row
             // its yesterday-derived fields.
@@ -1017,15 +1018,17 @@ describe('POST /api/snapshot', () => {
     });
 
     it.each([
-      ['a live save for today', TODAY, undefined],
-      ['a backtest save for today', TODAY, true],
-      ['a backtest save for a past date', YESTERDAY, true],
+      ['a live save for today', TODAY, SLOT, undefined],
+      // 60 min behind the clock, so it stays a replay.
+      ['a backtest save for today', TODAY, '9:00 AM CT', true],
+      ['a relabeled save for today', TODAY, SLOT, true],
+      ['a backtest save for a past date', YESTERDAY, SLOT, true],
     ])(
       'looks the day up once, with the body’s date, for %s',
-      async (_label, date, isBacktest) => {
+      async (_label, date, entryTime, isBacktest) => {
         lookup(['CPI'], true);
 
-        await save({ date, isBacktest });
+        await save({ date, entryTime, isBacktest });
 
         expect(getEventsForDate).toHaveBeenCalledTimes(1);
         expect(getEventsForDate).toHaveBeenCalledWith(date);
@@ -1321,7 +1324,11 @@ describe('POST /api/snapshot', () => {
         { date: YESTERDAY, quotedAt: NOW_MS - 3_600_000 },
       ],
       ['today scrubbed back, no quote time', { entryTime: '9:00 AM CT' }],
-      ['today with a stale quote time', { quotedAt: NOW_MS - 60 * MIN }],
+      // Scrubbed back 60 min, so it is a replay and not a relabeled save.
+      [
+        'today scrubbed back, with a stale quote time',
+        { entryTime: '9:00 AM CT', quotedAt: NOW_MS - 120 * MIN },
+      ],
     ])('does not check a backtest row: %s', async (_label, patch) => {
       vi.mocked(saveSnapshot).mockResolvedValue(13);
 
@@ -1562,8 +1569,10 @@ describe('POST /api/snapshot', () => {
     it('does not alert on a backtest row with the fields null: the replay driver checks those', async () => {
       vi.mocked(saveSnapshot).mockResolvedValue(25);
 
+      // 9:00 AM CT is 60 min behind the 10:00 AM CT clock: a replay.
       const res = await post({
         ...complete,
+        entryTime: '9:00 AM CT',
         isBacktest: true,
         rvAnnualized: null,
         clusterMult: null,
@@ -1637,6 +1646,365 @@ describe('POST /api/snapshot', () => {
       expect(res._json).toMatchObject({ skipped: 'live-for-other-date' });
       expect(alerts()).toEqual([]);
       expect(missingCounted()).toEqual([]);
+    });
+  });
+
+  // A tab on a bundle from before 2026-10-28 flagged a whole day's live saves
+  // as replays (2026-11-24: 78 rows). The server does not take the flag at its
+  // word when the slot is still live: a save for today flagged as a replay at a
+  // slot less than 4 minutes behind or ahead of the clock is stored as live,
+  // with its quote unchecked, and reported. It never replaces a row that came
+  // in live (keepLiveRow). A correct client flags a replay only from 6 minutes
+  // behind (REPLAY_LAG_MINUTES + 1).
+  describe('a replay-flagged save at a live slot', () => {
+    const MIN = 60_000;
+    const SLOT_MS = Date.parse(NOW);
+    const TITLE = 'snapshot.backtest_flag_on_live_slot';
+    const WARN_TEXT =
+      'Stored a replay-flagged save at a live slot as live, quote unchecked (stale client?)';
+    const METRIC = 'snapshot.backtest_flag_relabeled';
+    const KEEP_LIVE_ROW = { keepLiveRow: true };
+
+    /** The save went to the database as live, told to keep a live row. */
+    const expectSavedRelabeled = (fields: Record<string, unknown> = {}) =>
+      expect(saveSnapshot).toHaveBeenCalledWith(
+        expect.objectContaining({ isBacktest: false, ...fields }),
+        KEEP_LIVE_ROW,
+      );
+
+    /** The save went to the database as sent: one argument, no options. */
+    const expectSavedAsSent = (fields: Record<string, unknown> = {}) => {
+      expect(saveSnapshot).toHaveBeenCalledWith(
+        expect.objectContaining({ isBacktest: true, ...fields }),
+      );
+      expect(vi.mocked(saveSnapshot).mock.calls[0]).toHaveLength(1);
+    };
+
+    /** Set the server clock `behindMs` after the 10:00 AM CT slot. */
+    const clockBehind = (behindMs: number) =>
+      vi.setSystemTime(new Date(SLOT_MS + behindMs));
+
+    /** A complete save flagged as a replay, for the 10:00 AM CT slot. */
+    const flagged = (extra: Record<string, unknown> = {}) => ({
+      date: TODAY,
+      entryTime: SLOT,
+      isBacktest: true,
+      ...YESTERDAY_FIELDS,
+      ...extra,
+    });
+
+    /** Every part of the relabel report: log, Sentry warning and metric. */
+    const expectRelabelReported = (
+      behindMs: number,
+      quotedAtIso: string | null,
+      entryTime = SLOT,
+    ) => {
+      const extra = { date: TODAY, entryTime, behindMs, quotedAtIso };
+      expect(logger.warn).toHaveBeenCalledWith(extra, WARN_TEXT);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(TITLE, {
+        level: 'warning',
+        fingerprint: [TITLE],
+        extra,
+      });
+      expect(metrics.increment).toHaveBeenCalledWith(METRIC);
+    };
+
+    const expectNothingReported = () => {
+      expect(logger.warn).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      expect(metrics.increment).not.toHaveBeenCalled();
+    };
+
+    it('stores a save flagged as a replay 2 min behind its slot as live, and reports the relabel', async () => {
+      clockBehind(2 * MIN);
+      vi.mocked(saveSnapshot).mockResolvedValue(31);
+
+      const res = await post(flagged({ quotedAt: FRESH_QUOTE }));
+
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({ id: 31, saved: true });
+      expect(saveSnapshot).toHaveBeenCalledTimes(1);
+      expect(saveSnapshot).toHaveBeenCalledWith(
+        {
+          date: TODAY,
+          entryTime: SLOT,
+          quotedAt: FRESH_QUOTE,
+          ...YESTERDAY_FIELDS,
+          isBacktest: false,
+          isEventDay: false,
+          eventNames: [],
+        },
+        KEEP_LIVE_ROW,
+      );
+      expectRelabelReported(2 * MIN, new Date(FRESH_QUOTE).toISOString());
+      // Nothing else is raised for a complete live row.
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expect(metrics.increment).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['3 min 59.999 s', 4 * MIN - 1],
+      ['0 s', 0],
+      ['1 ms', 1],
+    ])(
+      'relabels a save flagged as a replay %s behind its slot',
+      async (_label, behindMs) => {
+        clockBehind(behindMs);
+        vi.mocked(saveSnapshot).mockResolvedValue(32);
+
+        await post(flagged());
+
+        expectSavedRelabeled();
+        expectRelabelReported(behindMs, null);
+      },
+    );
+
+    it.each([
+      ['exactly 4 min 0 s', 4 * MIN],
+      ['4 min 0.001 s', 4 * MIN + 1],
+      ['6 min', 6 * MIN],
+    ])(
+      'leaves a save flagged as a replay %s behind its slot as a replay',
+      async (_label, behindMs) => {
+        clockBehind(behindMs);
+        vi.mocked(saveSnapshot).mockResolvedValue(33);
+
+        const res = await post(flagged());
+
+        expect(res._json).toEqual({ id: 33, saved: true });
+        expectSavedAsSent();
+        expectNothingReported();
+      },
+    );
+
+    it('stores a save 10 min behind its slot as sent, checks no quote, and saves it even with a stale quote', async () => {
+      clockBehind(10 * MIN);
+      vi.mocked(saveSnapshot).mockResolvedValue(34);
+
+      const res = await post(flagged({ quotedAt: SLOT_MS - 60 * MIN }));
+
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({ id: 34, saved: true });
+      expectSavedAsSent();
+      // No refusal: not counted, not alerted, not logged.
+      expectNothingReported();
+    });
+
+    it('stores a relabeled save with no quotedAt: no 422, no stale-quote alert, the relabel reported with a null quote time', async () => {
+      clockBehind(MIN);
+      vi.mocked(saveSnapshot).mockResolvedValue(35);
+
+      const res = await post(flagged());
+
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({ id: 35, saved: true });
+      expectSavedRelabeled();
+      expectRelabelReported(MIN, null);
+      const titles = vi
+        .mocked(Sentry.captureMessage)
+        .mock.calls.map(([title]) => title);
+      expect(titles).toEqual([TITLE]);
+      expect(metrics.increment).not.toHaveBeenCalledWith(
+        'snapshot.quote_refused',
+      );
+    });
+
+    it('stores a relabeled save with a 20 min old quote as live: no refusal, the signal carries the quote time', async () => {
+      clockBehind(MIN);
+      vi.mocked(saveSnapshot).mockResolvedValue(36);
+      const quotedAt = SLOT_MS - 20 * MIN;
+
+      const res = await post(flagged({ quotedAt }));
+
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({ id: 36, saved: true });
+      expectSavedRelabeled({ quotedAt });
+      expectRelabelReported(MIN, new Date(quotedAt).toISOString());
+      expect(metrics.increment).not.toHaveBeenCalledWith(
+        'snapshot.quote_refused',
+      );
+    });
+
+    it('still refuses the same 20 min old quote when the save came in as live (the skip is for relabeled saves only)', async () => {
+      clockBehind(MIN);
+
+      const res = await post(
+        flagged({ isBacktest: false, quotedAt: SLOT_MS - 20 * MIN }),
+      );
+
+      expect(res._status).toBe(422);
+      expect(res._json).toEqual({
+        error: 'quote-not-fresh',
+        reason: 'stale-quote',
+        saved: false,
+      });
+      expect(saveSnapshot).not.toHaveBeenCalled();
+      expect(metrics.increment).toHaveBeenCalledWith('snapshot.quote_refused');
+      expect(metrics.increment).not.toHaveBeenCalledWith(METRIC);
+    });
+
+    // The window is bounded on both sides: a slot 4 minutes or more ahead of
+    // the clock is no live slot, and the flag stands as it did before the guard.
+    it.each([
+      ['3 min 59.999 s', 4 * MIN - 1],
+      ['1 min', MIN],
+    ])(
+      'relabels a save flagged as a replay whose slot is %s ahead of the server clock',
+      async (_label, aheadMs) => {
+        clockBehind(-aheadMs);
+        vi.mocked(saveSnapshot).mockResolvedValue(37);
+
+        await post(flagged());
+
+        expectSavedRelabeled();
+        expectRelabelReported(-aheadMs, null);
+      },
+    );
+
+    it.each([
+      ['exactly 4 min 0 s', 4 * MIN],
+      ['4 min 0.001 s', 4 * MIN + 1],
+      ['30 min', 30 * MIN],
+    ])(
+      'leaves a save flagged as a replay whose slot is %s ahead of the server clock as sent',
+      async (_label, aheadMs) => {
+        clockBehind(-aheadMs);
+        vi.mocked(saveSnapshot).mockResolvedValue(37);
+
+        const res = await post(flagged());
+
+        expect(res._json).toEqual({ id: 37, saved: true });
+        expectSavedAsSent();
+        expectNothingReported();
+      },
+    );
+
+    it('stores a past-date save flagged as a replay as sent, with no relabel', async () => {
+      vi.mocked(saveSnapshot).mockResolvedValue(38);
+
+      const res = await post(flagged({ date: YESTERDAY }));
+
+      expect(res._json).toEqual({ id: 38, saved: true });
+      expectSavedAsSent({ date: YESTERDAY });
+      expectNothingReported();
+    });
+
+    it('passes no option for a save that came in as live', async () => {
+      vi.mocked(saveSnapshot).mockResolvedValue(42);
+
+      const res = await post(
+        flagged({ isBacktest: false, quotedAt: FRESH_QUOTE }),
+      );
+
+      expect(res._json).toEqual({ id: 42, saved: true });
+      expect(saveSnapshot).toHaveBeenCalledWith(
+        expect.objectContaining({ isBacktest: false }),
+      );
+      expect(vi.mocked(saveSnapshot).mock.calls[0]).toHaveLength(1);
+      expectNothingReported();
+    });
+
+    it('answers a relabeled save that met a live row as the skipped live-row it is, and still reports the relabel', async () => {
+      // saveSnapshot returns null: the row for the slot came in live and is
+      // kept (the same answer a replay save that meets a live row gets).
+      clockBehind(MIN);
+      vi.mocked(saveSnapshot).mockResolvedValue(null);
+
+      const res = await post(flagged({ quotedAt: FRESH_QUOTE }));
+
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({
+        id: null,
+        saved: false,
+        skipped: 'live-row',
+      });
+      expectSavedRelabeled();
+      expectRelabelReported(MIN, new Date(FRESH_QUOTE).toISOString());
+      // Counted as a successful save, never as an error.
+      expect(metrics.dbSave).toHaveBeenCalledWith('market_snapshots', true);
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+      expect(logger.error).not.toHaveBeenCalled();
+    });
+
+    it('does not report missing yesterday fields for a relabeled save that was skipped: no row was stored', async () => {
+      clockBehind(MIN);
+      vi.mocked(saveSnapshot).mockResolvedValue(null);
+
+      const res = await post(
+        flagged({ rvAnnualized: null, clusterMult: null }),
+      );
+
+      expect(res._json).toEqual({
+        id: null,
+        saved: false,
+        skipped: 'live-row',
+      });
+      expect(metrics.increment).not.toHaveBeenCalledWith(
+        'snapshot.missing_yesterday_fields',
+      );
+      expect(Sentry.captureMessage).not.toHaveBeenCalledWith(
+        'snapshot.missing_yesterday_fields',
+        expect.anything(),
+      );
+    });
+
+    it('does not relabel the previous ET date whose slot lies 1 min behind the clock', async () => {
+      // 00:01 EDT on 03-10. Yesterday's 11:00 PM CT slot is 00:00 EDT, a
+      // minute behind, but its date is not today: a replay of yesterday.
+      vi.setSystemTime(new Date('2026-03-10T04:01:00Z'));
+      vi.mocked(saveSnapshot).mockResolvedValue(39);
+
+      const res = await post(
+        flagged({ date: YESTERDAY, entryTime: '11:00 PM CT' }),
+      );
+
+      expect(res._json).toEqual({ id: 39, saved: true });
+      expectSavedAsSent();
+      expectNothingReported();
+    });
+
+    it('leaves an entryTime that gives no slot as sent: a replay, no relabel', async () => {
+      // The body schema takes any non-empty label; slotMsOf reads clock times.
+      vi.mocked(saveSnapshot).mockResolvedValue(40);
+
+      const res = await post(flagged({ entryTime: 'pre-market' }));
+
+      expect(res._json).toEqual({ id: 40, saved: true });
+      expectSavedAsSent({ entryTime: 'pre-market' });
+      expectNothingReported();
+    });
+
+    it('reports a relabeled save that lacks yesterday’s fields, as it does a live one', async () => {
+      clockBehind(MIN);
+      vi.mocked(saveSnapshot).mockResolvedValue(41);
+
+      const res = await post(
+        flagged({ rvAnnualized: null, clusterMult: null }),
+      );
+
+      expect(res._json).toEqual({ id: 41, saved: true });
+      expect(metrics.increment).toHaveBeenCalledWith(
+        'snapshot.missing_yesterday_fields',
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'snapshot.missing_yesterday_fields',
+        expect.objectContaining({
+          level: 'error',
+          fingerprint: ['snapshot-missing-yesterday-fields', TODAY],
+        }),
+      );
+    });
+
+    it('still reports a failed database write for a relabeled save', async () => {
+      clockBehind(MIN);
+      vi.mocked(saveSnapshot).mockRejectedValue(new Error('DB error'));
+
+      const res = await post(flagged());
+
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({ id: null, saved: false });
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(metrics.dbSave).toHaveBeenCalledWith('market_snapshots', false);
     });
   });
 });
