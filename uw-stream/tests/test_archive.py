@@ -46,7 +46,6 @@ from archive import (
     ArchiveSnapshot,
     PeriscopeArchive,
     _is_transient,
-    _Queued,
     archive_config,
     archive_key,
 )
@@ -472,6 +471,8 @@ def test_transient_classification_true(exc):
         pytest.param(_client_error(404, "NoSuchBucket"), id="404-NoSuchBucket"),
         pytest.param(_client_error(400, "InvalidRequest"), id="400-InvalidRequest"),
         pytest.param(_client_error(301, "PermanentRedirect"), id="301"),
+        # A permanent 5xx: retried as "any other" failure, not forever.
+        pytest.param(_client_error(501, "NotImplemented"), id="501-NotImplemented"),
         pytest.param(TypeError("not an S3 error"), id="TypeError"),
         pytest.param(ValueError("nor this"), id="ValueError"),
     ],
@@ -485,7 +486,12 @@ def test_transient_classification_false(exc):
 # ---------------------------------------------------------------------------
 
 
-def test_upload_puts_heads_and_verifies(make_archive):
+def test_upload_puts_heads_and_verifies(make_archive, monkeypatch, tmp_path):
+    # The real client below reads boto3's default session: keep it off this machine's
+    # AWS profile and config files.
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "none"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "none"))
     arch = make_archive()
     snap = _snap()
     key = arch.submit(snap)
@@ -540,6 +546,21 @@ def test_retry_reuses_the_key_and_the_bytes(make_archive, monkeypatch):
     assert fake.puts[0]["Body"] == _body(snap)
     assert fake.puts[0]["ContentType"] == "application/gzip"
     assert fake.puts[0]["Metadata"]["writer-id"] == arch.writer_id
+
+
+def test_submit_keeps_its_own_copy_of_the_metadata(make_archive):
+    arch = make_archive()
+    snap = _snap()
+    arch.submit(snap)
+    snap.metadata["total-rows"] = "999999"  # the caller reuses its dict afterwards
+    snap.metadata["added-later"] = "x"
+    fake = FakeR2()
+
+    assert arch._upload(fake, arch._queue[0]) is True
+
+    metadata = fake.puts[0]["Metadata"]
+    assert metadata["total-rows"] == "40"
+    assert "added-later" not in metadata
 
 
 def test_backoff_doubles_to_the_cap(make_archive, monkeypatch):
@@ -761,7 +782,9 @@ def test_a_put_that_lands_after_eviction_counts_as_uploaded(make_archive, monkey
     assert arch.queued_bytes() == 0
 
 
-def test_client_failure_marks_the_archive_dead(make_archive, sentry, monkeypatch):
+def test_client_failure_marks_the_archive_dead(
+    make_archive, sentry, monkeypatch, service_log_records
+):
     def broken(*args: Any, **kwargs: Any) -> Any:
         raise ValueError("Invalid endpoint")
 
@@ -779,22 +802,40 @@ def test_client_failure_marks_the_archive_dead(make_archive, sentry, monkeypatch
     assert len(sentry.exceptions) == 1
     exc, kwargs = sentry.exceptions[0]
     assert isinstance(exc, ValueError)
-    assert kwargs["tags"] == {"component": "archive", "stage": "client"}
+    assert kwargs["tags"] == {
+        "component": "archive",
+        "stage": "client",
+        "alert": "periscope_archive_dead",
+    }
     assert arch.upload_drops == 2
     assert arch.queued_bytes() == 0
+    # One WARNING line says how many queued snapshots the dead archive dropped.
+    dead = [r for r in service_log_records if "periscope archive is dead" in r.getMessage()]
+    assert [r.getMessage() for r in dead] == [
+        "periscope archive is dead: 2 queued snapshots dropped"
+    ]
+    assert dead[0].levelname == "WARNING"
     assert arch.submit(_snap()) is None
     assert arch.refused == 1
     assert sentry.messages == []
 
 
-def test_a_crash_in_the_worker_loop_marks_the_archive_dead(make_archive, sentry, monkeypatch):
-    def boom(self: PeriscopeArchive, client: Any, item: _Queued) -> bool:
+def test_a_crash_in_the_worker_loop_marks_the_archive_dead(
+    make_archive, short_backoff, sentry, monkeypatch
+):
+    # A fault outside the per-item handling: the drop report for the first item raises.
+    def boom(self: PeriscopeArchive, kind: str, key: str) -> None:
         raise RuntimeError("the loop broke")
 
-    monkeypatch.setattr(PeriscopeArchive, "_upload", boom)
-    _install_client(monkeypatch, FakeR2())
+    def on_put(index: int, kwargs: dict[str, Any]) -> None:
+        if kwargs["Key"].endswith("-0.jsonl.gz"):
+            raise _client_error(403, "AccessDenied")
+
+    monkeypatch.setattr(PeriscopeArchive, "_report_drop", boom)
+    _install_client(monkeypatch, FakeR2(on_put))
     arch = make_archive()
-    arch.submit(_snap())
+    arch.submit(_snap(NOON_UTC_MS))
+    arch.submit(_snap(NOON_UTC_MS + 60_000))
     arch.start()
 
     thread = arch._thread
@@ -803,10 +844,93 @@ def test_a_crash_in_the_worker_loop_marks_the_archive_dead(make_archive, sentry,
     assert not thread.is_alive()
 
     assert len(sentry.exceptions) == 1
-    assert sentry.exceptions[0][1]["tags"] == {"component": "archive", "stage": "worker"}
-    assert arch.upload_drops == 1
+    exc, kwargs = sentry.exceptions[0]
+    assert str(exc) == "the loop broke"
+    assert kwargs["tags"] == {
+        "component": "archive",
+        "stage": "worker",
+        "alert": "periscope_archive_dead",
+    }
+    # The first item gave up (counted), the second was queued when the loop died.
+    assert arch.upload_drops == 2
+    assert arch.queued_bytes() == 0
     assert arch.submit(_snap()) is None
     assert arch.refused == 1
+
+
+def test_a_snapshot_that_cannot_be_built_is_dropped_and_the_archive_goes_on(
+    make_archive, sentry, monkeypatch, service_log_records
+):
+    fake = FakeR2()
+    _install_client(monkeypatch, fake)
+    arch = make_archive()
+    # A line that is a str, not bytes: the body cannot be built.
+    bad = arch.submit(_snap(NOON_UTC_MS, lines=("not bytes",)))  # type: ignore[arg-type]
+    good = arch.submit(_snap(NOON_UTC_MS + 60_000))
+    arch.start()
+
+    _wait_for(lambda: arch.uploaded == 1)
+
+    assert arch.upload_drops == 1
+    assert arch.overflow_drops == 0
+    assert sentry.kinds() == ["upload"]
+    assert sentry.exceptions == []
+    assert sentry.messages[0][1]["context"]["key"] == bad
+    assert bad not in fake.objects
+    assert good in fake.objects
+    # The log names the key and the exception class, not the exception's message.
+    lines = [
+        r
+        for r in service_log_records
+        if r.levelname == "WARNING"
+        and getattr(r, "key", None) == bad
+        and "TypeError" in r.getMessage()
+    ]
+    assert len(lines) == 1
+    assert "concatenate" not in lines[0].getMessage()
+    # The archive is alive: a later submit is queued and lands.
+    later = arch.submit(_snap(NOON_UTC_MS + 120_000))
+    assert later is not None
+    _wait_for(lambda: arch.uploaded == 2)
+    assert arch.refused == 0
+    assert arch.upload_drops == 1
+
+
+def test_a_second_start_does_nothing(make_archive, monkeypatch):
+    calls = _install_client(monkeypatch, FakeR2())
+    arch = make_archive()
+    arch.start()
+    first = arch._thread
+    arch.start()
+
+    assert arch._thread is first
+    workers = [t for t in threading.enumerate() if t.name == "periscope-archive" and t.is_alive()]
+    assert workers == [first]
+    _wait_for(lambda: len(calls) >= 1)
+    time.sleep(0.05)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("snapshot_ms", [10**20, 10**30, -(10**20)])
+def test_submit_refuses_a_timestamp_outside_the_date_range(
+    make_archive, service_log_records, snapshot_ms
+):
+    arch = make_archive()
+
+    assert arch.submit(_snap(snapshot_ms)) is None
+
+    assert arch.refused == 1
+    assert arch.queued_bytes() == 0
+    refused = [
+        r
+        for r in service_log_records
+        if r.levelname == "WARNING" and getattr(r, "snapshot_ms", None) == snapshot_ms
+    ]
+    assert len(refused) == 1
+    # The refusal took no n: the next good snapshot is still number 0.
+    key = arch.submit(_snap())
+    assert key is not None
+    assert key.endswith("-0.jsonl.gz")
 
 
 def test_worker_uploads_off_the_loop_then_stops(make_archive, monkeypatch):
@@ -905,12 +1029,12 @@ def test_stop_does_not_wait_for_a_put_in_progress(make_archive, monkeypatch, ser
     assert arch.upload_drops == 0
 
 
-def test_stop_ends_a_backoff_wait(make_archive, monkeypatch):
+def test_stop_ends_a_backoff_wait(make_archive, monkeypatch, service_log_records):
     monkeypatch.setattr(archive, "_BACKOFF_FIRST_S", 30.0)
     fake = FakeR2(_fail_first(10**6, lambda: EndpointConnectionError(endpoint_url=ENDPOINT)))
     _install_client(monkeypatch, fake)
     arch = make_archive()
-    arch.submit(_snap())
+    key = arch.submit(_snap())
     arch.start()
     _wait_for(lambda: len(fake.puts) >= 1)
 
@@ -922,3 +1046,12 @@ def test_stop_ends_a_backoff_wait(make_archive, monkeypatch):
     assert not thread.is_alive()
     assert arch.upload_drops == 0
     assert arch.uploaded == 0
+    # The item left behind is in no counter, so it is named in the log.
+    left = [
+        r
+        for r in service_log_records
+        if r.getMessage() == "periscope archive left a snapshot at stop"
+    ]
+    assert len(left) == 1
+    assert left[0].levelname == "INFO"
+    assert left[0].key == key

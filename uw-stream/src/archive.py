@@ -47,8 +47,12 @@ was evicted still counts as ``uploaded``.
 
 Either drop logs a WARNING naming the key, and sends one Sentry warning per kind per
 ``DROP_ALERT_WINDOW_S`` (tag ``alert=periscope_archive_drop``, which the owner's
-Sentry rule emails). If the client cannot be built the archive is dead: one Sentry
-error, what is queued is dropped and counted, and later submits are refused.
+Sentry rule emails). An exception while building or putting one item (outside the
+retry loop, such as a line that is not bytes) drops that item as an upload drop and the
+worker goes on. If the client cannot be built, or the worker loop itself fails, the
+archive is dead: one Sentry error (tag ``alert=periscope_archive_dead``), what is queued
+is dropped and counted, and later submits are refused. A snapshot whose ``snapshot_ms``
+is outside the range of dates is refused and counted in ``refused``.
 
 The archive must never stop or slow the Neon capture: ``submit`` never blocks on R2
 and holds its lock only for list bookkeeping. Logs and Sentry events carry variable
@@ -68,7 +72,7 @@ import time
 import warnings
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -92,8 +96,7 @@ from sentry_setup import capture_exception, capture_message
 ARCHIVE_QUEUE_MAX = 20
 # Retries of a failure that is not transient, before the item is dropped.
 ARCHIVE_RETRIES = 3
-# The wait before the first retry, doubled each time up to the cap. Read when an
-# upload runs, so a test can shorten them.
+# The wait before the first retry, doubled each time up to the cap.
 _BACKOFF_FIRST_S = 1.0
 _BACKOFF_CAP_S = 60.0
 # At most one Sentry warning per drop kind in this window.
@@ -207,7 +210,11 @@ def _is_transient(exc: BaseException) -> bool:
         status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
         if code in _TRANSIENT_CODES:
             return True
-        return isinstance(status, int) and (status >= 500 or status in _TRANSIENT_STATUSES)
+        # 501 NotImplemented is a permanent answer, not an outage: retrying it forever
+        # would hold the head of the queue and fill the queue for nothing.
+        return isinstance(status, int) and (
+            (status >= 500 and status != 501) or status in _TRANSIENT_STATUSES
+        )
     return False
 
 
@@ -244,29 +251,53 @@ class PeriscopeArchive:
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
-        """Refuse unverified TLS for the process and start the worker thread."""
+        """Refuse unverified TLS for the process and start the worker thread, once.
+
+        A second call does nothing: a second worker would put every item twice.
+        """
+        if self._thread is not None:
+            return
         warnings.simplefilter("error", urllib3.exceptions.InsecureRequestWarning)
         self._thread = threading.Thread(target=self._run, name="periscope-archive", daemon=True)
         self._thread.start()
 
     def submit(self, snap: ArchiveSnapshot) -> str | None:
-        """Queue a snapshot and return its key, or None when stopped or dead.
+        """Queue a snapshot and return its key, or None when it was refused.
 
-        Never blocks on R2. A full queue evicts the oldest item first.
+        Refused (counted in ``refused``): the archive is stopped or dead, or the
+        snapshot's ``snapshot_ms`` is outside the range of dates. Never blocks on R2
+        and never raises for those. A full queue evicts the oldest item first.
+
+        The queued item holds its own copy of ``metadata``, so a caller that changes
+        its dict afterwards cannot change what the worker puts. ``lines`` is already
+        a tuple.
         """
+        queued_snap = replace(snap, metadata=dict(snap.metadata))
+        bad_timestamp = False
+        evicted = None
         with self._cond:
             if self._dead or self._stop_event.is_set():
                 self.refused += 1
                 return None
-            key = archive_key(snap.ticker, snap.snapshot_ms, self.writer_id, self._next_n)
-            self._next_n += 1
-            evicted = None
-            if len(self._queue) >= ARCHIVE_QUEUE_MAX:
-                evicted = self._queue.popleft()
-                evicted.evicted = True
-                self.overflow_drops += 1
-            self._queue.append(_Queued(key, snap, sum(len(line) for line in snap.lines)))
-            self._cond.notify()
+            try:
+                key = archive_key(snap.ticker, snap.snapshot_ms, self.writer_id, self._next_n)
+            except (OverflowError, OSError, ValueError):
+                self.refused += 1
+                bad_timestamp = True
+            else:
+                self._next_n += 1
+                if len(self._queue) >= ARCHIVE_QUEUE_MAX:
+                    evicted = self._queue.popleft()
+                    evicted.evicted = True
+                    self.overflow_drops += 1
+                self._queue.append(_Queued(key, queued_snap, sum(len(line) for line in snap.lines)))
+                self._cond.notify()
+        if bad_timestamp:
+            log.warning(
+                "periscope archive refused a snapshot with an unusable timestamp",
+                extra={"snapshot_ms": snap.snapshot_ms},
+            )
+            return None
         if evicted is not None:
             self._report_drop("overflow", evicted.key)
         return key
@@ -344,8 +375,20 @@ class PeriscopeArchive:
                     return
                 item = self._queue[0]
                 self._current = item
-            landed = self._upload(client, item)
+            try:
+                landed = self._upload(client, item)
+            except Exception as exc:
+                # What _upload's own retry loop does not cover, such as a snapshot whose
+                # body cannot be built: that one item is dropped and counted, never the
+                # archive. The log names the class only, as the retry loop's lines do.
+                log.warning(
+                    "periscope archive could not build or upload a snapshot: %s",
+                    type(exc).__name__,
+                    extra={"key": item.key},
+                )
+                landed = False
             gave_up = False
+            abandoned = False
             with self._cond:
                 # An evicted item is no longer at the head: submit popped it.
                 if self._queue and self._queue[0] is item:
@@ -353,9 +396,16 @@ class PeriscopeArchive:
                 self._current = None
                 if landed:
                     self.uploaded += 1
-                elif not item.evicted and not self._stop_event.is_set():
+                elif item.evicted:
+                    pass  # submit counted it as an overflow drop
+                elif self._stop_event.is_set():
+                    abandoned = True
+                else:
                     self.upload_drops += 1
                     gave_up = True
+            if abandoned:
+                # Counted nowhere: stop's line was written before this item was left.
+                log.info("periscope archive left a snapshot at stop", extra={"key": item.key})
             if gave_up:
                 self._report_drop("upload", item.key)
 
@@ -438,8 +488,15 @@ class PeriscopeArchive:
             log.warning("periscope archive dropped a snapshot (%s): %s", kind, key)
 
     def _die(self, exc: BaseException, stage: str) -> None:
-        """The worker cannot go on: report it once, drop what is queued, refuse the rest."""
-        capture_exception(exc, tags={"component": "archive", "stage": stage})
+        """The worker cannot go on: report it once, drop what is queued, refuse the rest.
+
+        The ``alert`` tag is the one the owner's Sentry rule matches, so every
+        occurrence emails.
+        """
+        capture_exception(
+            exc,
+            tags={"component": "archive", "stage": stage, "alert": "periscope_archive_dead"},
+        )
         with self._cond:
             self._dead = True
             dropped = len(self._queue)
