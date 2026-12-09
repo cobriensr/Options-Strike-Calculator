@@ -47,6 +47,8 @@ uw-stream/        UnusualWhales websocket consumer (Python, Railway, NOT Vercel)
                   and pushes alerts to /api/push/notify with INTERNAL_NOTIFY_SECRET.
                   futures_trades → 1-min bars in futures_bars (ES, NQ, RTY, CL, GC, ZN): the only live futures
                   source since 2026-09-29; backfill-futures-gaps cron repairs holes from UW REST candles.
+                  Between 18:00 and 05:00 CT the two futures handlers hold rows and write them once an hour (at :03) so Neon can
+                  sleep; see uw-stream/README.md "Night mode (futures)".
                   Each root's contract is chosen once per CME session (the 17:00 CT open) from the previous session's
                   volume, only moves forward, and is stored in futures_front_month; every bar records its `contract`.
                   No DX, VX, ES options or TBBO/OFI (VIX term structure: VIX/VIX3M).

@@ -398,7 +398,8 @@ Design notes worth knowing before touching the handler:
   `handlers.futures_trades.write_attempted` counts trade prints while
   `write_count` counts bars. The gap between them is the aggregation
   ratio (~1.2M prints → ~8.6k bars/day), **not** a dedup or failure
-  rate. Judge it by `handlers.futures_trades.write_count` and
+  rate. Judge it by `handlers.futures_trades.write_count` (at night it
+  steps once an hour; see `held_rows`) and
   `channels.futures_trades.last_message_ts`.
 
 **Sole live writer.** The sidecar's Databento bar writer (which
@@ -462,7 +463,11 @@ the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
   print at night, but the completed minute bars go to a held list instead of
   the insert, and the tally is not saved. `futures_blocks` holds its upsert
   rows. The list has no cap: the clock bounds it (about 360 bars an hour for
-  `futures_trades`: six roots, one bar a minute), and each write empties it.
+  `futures_trades`: six roots, one bar a minute), and each write empties it (a
+  write that keeps failing transiently lets it grow until one lands; the
+  30-minute warning reports that). The front-month path still saves the tally
+  on a root's first print of a trade date, so a night restart wakes Neon for
+  each root's first print, which the spec accepts.
 - **The hourly write.** The consumer loop ticks every batch interval (2 s),
   and the first tick at or after minute 3 writes everything held in one
   call: the bars with `ON CONFLICT DO NOTHING`, the blocks through the
@@ -470,7 +475,7 @@ the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
   twice and the newest wins). Then `futures_trades` saves its tally, so
   at night the tally is saved once an hour, after the bars, not once a
   minute. It writes even when no print arrives. A tick with nothing held
-  makes no database call. At 05:00 CT everything held is due at once, so
+  and no unsaved tally makes no database call. At 05:00 CT everything held is due at once, so
   the last night write is at 05:00, not 05:03, and per-minute writes are
   back from 05:00.
 - **A failed write.** A transient database error (`db.is_transient_db_error`,
@@ -493,7 +498,8 @@ the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
   it, and it joins `write_count` when it is written. `write_count` counts
   bars for `futures_trades` and blocks for `futures_blocks`, as it does by
   day. Each hourly write logs one info line, `held rows written`, with the
-  row count and the seconds it took.
+  row count, the seconds it took and `after_retry`, true when a transient
+  failure had held that write back.
 - **Shutdown.** The drain writes everything held, day or night, after the
   base drain's final flush (at night that flush only holds, so this write
   sends its bars too), then saves the tally. This write retries a connection
@@ -1473,7 +1479,8 @@ alone (`err` is `null`).
   cancelled and left to unwind, not waited for. If it hits, the rows not yet
   written are lost and a Sentry warning gives the counts (`lost_rows`, with
   `held_rows`, the rows a handler holds outside its batch, 0 unless it
-  overrides `_held_row_count`, and `in_flight_flushes`, how many flushes were
+  overrides `_held_row_count` (the two futures handlers do), and
+  `in_flight_flushes`, how many flushes were
   still writing); every flush
   still running at that point is cancelled too, so those rows are neither
   written later nor counted again.

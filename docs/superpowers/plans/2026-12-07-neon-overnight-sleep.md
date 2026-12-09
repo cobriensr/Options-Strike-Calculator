@@ -350,7 +350,7 @@ Skills: `test-master`, `unusual-whales-websocket`.
 ### Task 7: Ship and verify (main session)
 
 - [ ] **Step 1:** Whole-branch review (`code-reviewer`, opus). Fix any findings, then land the branch on `main`.
-- [ ] **Step 2: Push** Tasks 1–6 together on a weekday after 15:00 CT and before 18:00 CT (Railway rule; memory `no-railway-push-market-hours`). Check that the Vercel deploy and the Railway `uw-stream` deploy both go live, and that `/metrics` shows the new fields.
+- [ ] **Step 2: Push** Tasks 1–6 together on a weekday after 15:00 CT and before 18:00 CT (Railway rule; memory `no-railway-push-market-hours`). Check that the Vercel deploy and the Railway `uw-stream` deploy both go live, and that `/metrics` shows the new fields. The Vercel deploy must be Ready before 18:00 CT. If it fails and can't be fixed by then, roll `uw-stream` back to its previous deployment. Otherwise the snapshot cron runs every 5 minutes against hourly bars, and the futures panel is empty for most of each night hour.
 - [ ] **Step 3: The first Sunday–Thursday night** (Neon MCP, read-only):
   - **Compute:** hourly `compute_unit_seconds` for 00:00–11:00 UTC sums to about 30,000 or less; `list_operations` shows suspend/start pairs.
   - **Futures data:** `futures_bars` has no more missing night minutes than recent nights, and `futures_snapshots` has one set per night hour.
