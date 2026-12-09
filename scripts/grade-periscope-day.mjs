@@ -27,9 +27,9 @@
  *
  *  1. Pulls all `periscope_analyses` rows for the date where
  *     auto_generated=TRUE AND status='complete'
- *  2. For each row: fetches SPX 1m candles [slot, 15:00 CT], ES + NQ
- *     candles over the same window, and SPX prior-30-min candles (for
- *     ATR)
+ *  2. For each row: fetches SPX 1m regular-session candles [slot, 15:00 CT]
+ *     (the grader keeps those that close by 15:00 CT), ES + NQ candles
+ *     over the same window, and SPX prior-30-min candles (for ATR)
  *  3. Calls gradePlaybook() to compute the structured Grade
  *  4. UPSERTs into periscope_grades (ON CONFLICT (periscope_analysis_id,
  *     grader_version) DO UPDATE — re-running re-grades cleanly)
@@ -147,11 +147,16 @@ async function loadDailyCone(date) {
   return { lower: Number(r.cone_lower), upper: Number(r.cone_upper) };
 }
 
+// Regular-session bars only (`market_time = 'r'`): a post-market bar is not a
+// price the day's close can be, and on a half day the post-market bars start at
+// 12:00 CT, long before the 15:00 CT end this script loads to. The grader then
+// keeps the bars that close by that end (api/_lib/periscope-grader.ts).
 async function loadSpxCandles(start, end) {
   const rows = await sql`
     SELECT timestamp AS ts, open, high, low, close
     FROM index_candles_1m
     WHERE symbol = 'SPX'
+      AND market_time = 'r'
       AND timestamp >= ${start.toISOString()}
       AND timestamp <= ${end.toISOString()}
     ORDER BY timestamp ASC

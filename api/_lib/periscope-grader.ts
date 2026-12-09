@@ -26,6 +26,7 @@ import {
   type TradeSide,
   type TradeSim,
 } from './periscope-grades-types.js';
+import { MINUTE_MS } from './index-bar-rules.js';
 import { gradeStructureList } from './periscope-grader-structures.js';
 
 // ─── Playbook input shape ──────────────────────────────────────────
@@ -63,7 +64,7 @@ export interface GradePlaybookArgs {
   slotCapturedAt: Date;
   mode: 'pre_trade' | 'intraday' | 'debrief';
   playbook: GraderPlaybook;
-  /** 1-min SPX candles, slot_captured_at → EOD inclusive. */
+  /** 1-min SPX candles from slot_captured_at on; those closed by the EOD count. */
   spxCandles: Candle[];
   /** 1-min ES candles over the same window. May be empty. */
   esCandles: Candle[];
@@ -77,8 +78,19 @@ export interface GradePlaybookArgs {
 
 // ─── Helpers ───────────────────────────────────────────────────────
 
+/**
+ * True when the 1-minute bar `c` has closed by `at`: it starts at `c.ts` and
+ * ends a minute later. The EOD instant is 15:00 CT, so the day's last bar is
+ * the one starting at 14:59; a bar starting at 15:00 is post-market and closes
+ * a minute past the EOD.
+ */
+function closesBy(c: Candle, at: Date): boolean {
+  return c.ts.getTime() + MINUTE_MS <= at.getTime();
+}
+
+/** The candles that closed by the EOD, in their given order. */
 function clampToEod(candles: Candle[], eodCloseTs: Date): Candle[] {
-  return candles.filter((c) => c.ts.getTime() <= eodCloseTs.getTime());
+  return candles.filter((c) => closesBy(c, eodCloseTs));
 }
 
 function withinWindow(c: Candle, start: Date, end: Date): boolean {
@@ -444,7 +456,7 @@ function simulateTrade(args: TradeSimArgs): TradeSim {
   let exitReason: TradeExitReason = 'eod';
   for (const c of candles) {
     if (c.ts.getTime() <= entryAt.getTime()) continue;
-    if (c.ts.getTime() > eodCloseTs.getTime()) break;
+    if (!closesBy(c, eodCloseTs)) break;
     if (isLong) {
       // Pessimistic ordering: assume stop fills before target if both
       // are touched in the same bar (low first, then high).
@@ -513,8 +525,8 @@ export function gradePlaybook(args: GradePlaybookArgs): Grade {
     eodCloseTs,
   } = args;
 
-  // Clip every candle stream to [slot, eod] inclusive — defensive
-  // against callers that pass a wider window.
+  // Clip every candle stream to the bars from the slot on that closed by
+  // the EOD — defensive against callers that pass a wider window.
   const spx = clampToEod(
     spxCandles.filter((c) => c.ts.getTime() >= slotCapturedAt.getTime()),
     eodCloseTs,
@@ -540,12 +552,12 @@ export function gradePlaybook(args: GradePlaybookArgs): Grade {
     withinWindow(c, slotCapturedAt, shortWindowEnd),
   );
 
-  // EOD close = SPX bar closest to (but not after) eodCloseTs.
+  // EOD close = the last SPX bar that closed by eodCloseTs.
   const eodCandle =
     spx
       .slice()
       .reverse()
-      .find((c) => c.ts.getTime() <= eodCloseTs.getTime()) ?? null;
+      .find((c) => closesBy(c, eodCloseTs)) ?? null;
   const eodClose = eodCandle?.close ?? null;
 
   // ─── Bias ────────────────────────────────────────────────────────

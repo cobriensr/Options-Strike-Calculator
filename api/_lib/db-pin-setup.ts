@@ -202,7 +202,10 @@ export async function getLatestPinSetup(
     }));
 
   // 4) Settle (historical mode only). Last cash-session SPX 1m close
-  //    on the target CT date. Filters by the CT date of the timestamp
+  //    on the target CT date: the last regular bar (`market_time = 'r'`),
+  //    so a half day settles on its 11:59 CT bar and a post-market bar
+  //    (one that starts at 15:00 CT, or at 12:00 CT on a half day) is
+  //    never the settle. Filters by the CT date of the timestamp
   //    (not `date` column) to defend against the same cron mis-tagging
   //    that breaks the snapshot-pick query.
   let settle: number | null = null;
@@ -212,7 +215,7 @@ export async function getLatestPinSetup(
       FROM index_candles_1m
       WHERE symbol = 'SPX'
         AND (timestamp AT TIME ZONE 'US/Central')::date = ${date}::date
-        AND (timestamp AT TIME ZONE 'US/Central')::time <= TIME '15:00'
+        AND market_time = 'r'
       ORDER BY timestamp DESC
       LIMIT 1
     `) as RawSettleRow[];

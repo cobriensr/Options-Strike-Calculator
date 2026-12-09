@@ -96,11 +96,14 @@ function flatCandlesAt(
   );
 }
 
-/** Slot bar flat at 5800, then one 15:00 bar that closes at `eodClose`. */
+/**
+ * Slot bar flat at 5800, then the day's last regular bar, 14:59 CT (it closes
+ * at the 15:00 EOD), closing at `eodClose`.
+ */
 function openThenEod(eodClose: number): Candle[] {
   return [
     candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-    candle({ hourCT: 15, minute: 0, open: eodClose, close: eodClose }),
+    candle({ hourCT: 14, minute: 59, open: eodClose, close: eodClose }),
   ];
 }
 
@@ -129,7 +132,7 @@ const SHORT_FIRE: Candle[] = [
 const BREACH_DOWN: Candle[] = [
   candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
   candle({ hourCT: 10, minute: 0, open: 5780, low: 5770, close: 5775 }),
-  candle({ hourCT: 15, minute: 0, open: 5775, close: 5776 }),
+  candle({ hourCT: 14, minute: 59, open: 5775, close: 5776 }),
 ];
 
 // ─── Bias ──────────────────────────────────────────────────────────
@@ -141,7 +144,7 @@ describe('gradePlaybook: bias', () => {
         playbook: defaultPlaybook({ bias: 'long-only' }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5830, close: 5830 }),
+          candle({ hourCT: 14, minute: 59, open: 5830, close: 5830 }),
         ],
       }),
     );
@@ -156,7 +159,7 @@ describe('gradePlaybook: bias', () => {
         playbook: defaultPlaybook({ bias: 'long-only' }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5770, close: 5770 }),
+          candle({ hourCT: 14, minute: 59, open: 5770, close: 5770 }),
         ],
       }),
     );
@@ -227,7 +230,7 @@ describe('gradePlaybook: bias', () => {
         playbook: defaultPlaybook({ bias: null }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5810, close: 5810 }),
+          candle({ hourCT: 14, minute: 59, open: 5810, close: 5810 }),
         ],
       }),
     );
@@ -275,7 +278,7 @@ describe('gradePlaybook: bias', () => {
         playbook: defaultPlaybook({ bias: 'two-sided' }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5800, close: 5805 }),
+          candle({ hourCT: 14, minute: 59, open: 5800, close: 5805 }),
         ],
       }),
     );
@@ -288,11 +291,103 @@ describe('gradePlaybook: bias', () => {
         playbook: defaultPlaybook({ bias: 'two-sided' }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5850, close: 5850 }),
+          candle({ hourCT: 14, minute: 59, open: 5850, close: 5850 }),
         ],
       }),
     );
     expect(grade.biasCorrect).toBe(false);
+  });
+});
+
+// ─── The day's close ───────────────────────────────────────────────
+
+// The close of a past day is the last bar that has closed by the EOD instant
+// (15:00 CT): a bar counts once its start + 1 minute is at or before it. A bar
+// that starts at 15:00 closes at 15:01, a minute the session did not have.
+describe("gradePlaybook: the day's close", () => {
+  it('does not take a bar starting at 15:00 CT as the EOD close', () => {
+    const grade = gradePlaybook(
+      defaultArgs({
+        playbook: defaultPlaybook({ bias: 'long-only' }),
+        spxCandles: [
+          candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
+          candle({ hourCT: 14, minute: 59, open: 5830, close: 5830 }),
+          // Starts at the EOD instant, so it closes a minute after it.
+          candle({ hourCT: 15, minute: 0, open: 5770, close: 5770 }),
+        ],
+      }),
+    );
+    expect(grade.eodClose).toBe(5830);
+    expect(grade.biasObservedReturn).toBeCloseTo((5830 - 5800) / 5800, 6);
+    expect(grade.biasCorrect).toBe(true);
+  });
+
+  it('keeps a bar starting at 15:00 CT out of the levels it judges', () => {
+    // A late slot, so the 60-minute window the levels are judged over reaches
+    // the 15:00 bar. That bar breaks both gamma levels, but it is not part of
+    // the session, so both held.
+    const grade = gradePlaybook(
+      defaultArgs({
+        slotCapturedAt: ts(14, 30),
+        playbook: defaultPlaybook({ gammaFloor: 5780, gammaCeiling: 5820 }),
+        spxCandles: [
+          ...flatCandlesAt(5800, 14, [30, 45, 59]),
+          candle({
+            hourCT: 15,
+            minute: 0,
+            open: 5800,
+            high: 5900,
+            low: 5700,
+            close: 5800,
+          }),
+        ],
+      }),
+    );
+    expect(grade.gammaFloorHeld).toBe(true);
+    expect(grade.gammaCeilingHeld).toBe(true);
+  });
+
+  it('drops ES and NQ bars that close after the EOD', () => {
+    const spx = [
+      ...LONG_FIRE,
+      candle({ hourCT: 14, minute: 59, open: 5812, close: 5815 }),
+    ];
+    // The long enters at 5812 on the 09:09 bar with the target at 5820 (the
+    // gamma ceiling), scaled onto each future by its entry-time ratio. The
+    // 15:00 bar of each reaches far past the target, but it closes a minute
+    // after the EOD, so the sim never sees it.
+    const scaled = (k: number, extraHigh: number): Candle[] => [
+      ...spx.map((c) => ({
+        ts: c.ts,
+        open: c.open * k,
+        high: c.high * k,
+        low: c.low * k,
+        close: c.close * k,
+      })),
+      {
+        ts: ts(15, 0),
+        open: 5815 * k,
+        high: extraHigh,
+        low: 5815 * k,
+        close: 5815 * k,
+      },
+    ];
+    const grade = gradePlaybook(
+      defaultArgs({
+        spxCandles: spx,
+        esCandles: scaled(1.001, 9000),
+        nqCandles: scaled(3.5, 30000),
+      }),
+    );
+    const sims = grade.tradeSims.filter((s) => s.side === 'long');
+    expect(sims.map((s) => s.asset)).toEqual(['SPX', 'ES', 'NQ']);
+    // Every sim runs out to the last bar that closed by the EOD, 14:59.
+    for (const sim of sims) {
+      expect(sim.exitReason).toBe('eod');
+      expect(sim.exitAt).toBe(ts(14, 59).toISOString());
+    }
+    expect(sims[1]!.exitPrice).toBeCloseTo(5815 * 1.001, 6);
+    expect(sims[2]!.exitPrice).toBeCloseTo(5815 * 3.5, 6);
   });
 });
 
@@ -318,7 +413,7 @@ describe('gradePlaybook: cone held', () => {
             low: 5810,
             close: 5818,
           }),
-          candle({ hourCT: 15, minute: 0, open: 5810, close: 5810 }),
+          candle({ hourCT: 14, minute: 59, open: 5810, close: 5810 }),
         ],
       }),
     );
@@ -333,7 +428,7 @@ describe('gradePlaybook: cone held', () => {
         }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5825, close: 5830 }),
+          candle({ hourCT: 14, minute: 59, open: 5825, close: 5830 }),
         ],
       }),
     );
@@ -346,7 +441,7 @@ describe('gradePlaybook: cone held', () => {
         playbook: defaultPlaybook({ cone: null }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5810, close: 5810 }),
+          candle({ hourCT: 14, minute: 59, open: 5810, close: 5810 }),
         ],
       }),
     );
@@ -480,7 +575,7 @@ describe('gradePlaybook: trade sims', () => {
       candle({ hourCT: 9, minute: 8, open: 5811, close: 5810 }),
       candle({ hourCT: 9, minute: 9, open: 5810, close: 5812 }),
       candle({ hourCT: 9, minute: 30, open: 5815, high: 5825, close: 5820 }),
-      candle({ hourCT: 15, minute: 0, open: 5820, close: 5825 }),
+      candle({ hourCT: 14, minute: 59, open: 5820, close: 5825 }),
     ];
     const grade = gradePlaybook(
       defaultArgs({
@@ -514,7 +609,7 @@ describe('gradePlaybook: trade sims', () => {
       candle({ hourCT: 9, minute: 8, open: 5812, close: 5811 }),
       candle({ hourCT: 9, minute: 9, open: 5811, close: 5810 }),
       candle({ hourCT: 9, minute: 30, open: 5800, low: 5785, close: 5788 }),
-      candle({ hourCT: 15, minute: 0, open: 5788, close: 5795 }),
+      candle({ hourCT: 14, minute: 59, open: 5788, close: 5795 }),
     ];
     const grade = gradePlaybook(
       defaultArgs({
@@ -550,7 +645,7 @@ describe('gradePlaybook: trade sims', () => {
       // would have been a stop hit if entry bar were scanned.
       candle({ hourCT: 9, minute: 9, open: 5810, low: 5780, close: 5810 }),
       candle({ hourCT: 9, minute: 10, open: 5810, close: 5815 }),
-      candle({ hourCT: 15, minute: 0, open: 5815, close: 5815 }),
+      candle({ hourCT: 14, minute: 59, open: 5815, close: 5815 }),
     ];
     const grade = gradePlaybook(
       defaultArgs({
@@ -584,7 +679,7 @@ describe('gradePlaybook: trade sims', () => {
       candle({ hourCT: 12, minute: 0, open: 5813, close: 5811 }),
       candle({ hourCT: 13, minute: 0, open: 5811, close: 5812 }),
       candle({ hourCT: 14, minute: 0, open: 5812, close: 5813 }),
-      candle({ hourCT: 15, minute: 0, open: 5813, close: 5814 }),
+      candle({ hourCT: 14, minute: 59, open: 5813, close: 5814 }),
     ];
     const grade = gradePlaybook(
       defaultArgs({
@@ -615,7 +710,7 @@ describe('gradePlaybook: trade sims', () => {
       candle({ hourCT: 9, minute: 8, open: 5812, close: 5811 }),
       candle({ hourCT: 9, minute: 9, open: 5811, close: 5810 }),
       candle({ hourCT: 9, minute: 10, open: 5810, low: 5800, close: 5808 }),
-      candle({ hourCT: 15, minute: 0, open: 5808, close: 5808 }),
+      candle({ hourCT: 14, minute: 59, open: 5808, close: 5808 }),
     ];
     const grade = gradePlaybook(
       defaultArgs({
@@ -641,7 +736,7 @@ describe('gradePlaybook: trade sims', () => {
       candle({ hourCT: 9, minute: 8, open: 5788, close: 5789 }),
       candle({ hourCT: 9, minute: 9, open: 5789, close: 5790 }),
       candle({ hourCT: 9, minute: 10, open: 5790, high: 5800, close: 5798 }),
-      candle({ hourCT: 15, minute: 0, open: 5798, close: 5798 }),
+      candle({ hourCT: 14, minute: 59, open: 5798, close: 5798 }),
     ];
     const grade = gradePlaybook(
       defaultArgs({
@@ -667,7 +762,7 @@ describe('gradePlaybook: trade sims', () => {
       candle({ hourCT: 9, minute: 8, open: 5811, close: 5810 }),
       candle({ hourCT: 9, minute: 9, open: 5810, close: 5812 }),
       candle({ hourCT: 9, minute: 30, open: 5815, high: 5825, close: 5820 }),
-      candle({ hourCT: 15, minute: 0, open: 5820, close: 5825 }),
+      candle({ hourCT: 14, minute: 59, open: 5820, close: 5825 }),
     ];
     // ES ratio ~ 1.001 to SPX; NQ ratio ~ 3.5x SPX (Nasdaq numerics).
     const es = spx.map((c) => ({
@@ -766,7 +861,7 @@ describe('gradePlaybook: trade sims', () => {
       defaultArgs({
         spxCandles: [
           ...SHORT_FIRE,
-          candle({ hourCT: 15, minute: 0, open: 5793, close: 5795 }),
+          candle({ hourCT: 14, minute: 59, open: 5793, close: 5795 }),
         ],
       }),
     );
@@ -862,7 +957,7 @@ describe('gradePlaybook: IC blown at EOD', () => {
         }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5825, close: 5825 }),
+          candle({ hourCT: 14, minute: 59, open: 5825, close: 5825 }),
         ],
       }),
     );
@@ -878,7 +973,7 @@ describe('gradePlaybook: IC blown at EOD', () => {
         }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5770, close: 5770 }),
+          candle({ hourCT: 14, minute: 59, open: 5770, close: 5770 }),
         ],
       }),
     );
@@ -894,7 +989,7 @@ describe('gradePlaybook: IC blown at EOD', () => {
         }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5810, close: 5810 }),
+          candle({ hourCT: 14, minute: 59, open: 5810, close: 5810 }),
         ],
       }),
     );
@@ -933,7 +1028,7 @@ describe('gradePlaybook: structures', () => {
         }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5790, close: 5790 }),
+          candle({ hourCT: 14, minute: 59, open: 5790, close: 5790 }),
         ],
         spxPriorCandles: prior,
       }),
@@ -951,7 +1046,7 @@ describe('gradePlaybook: structures', () => {
         }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5810, close: 5810 }),
+          candle({ hourCT: 14, minute: 59, open: 5810, close: 5810 }),
         ],
       }),
     );
@@ -968,7 +1063,7 @@ describe('gradePlaybook: structures', () => {
         }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5830, close: 5830 }),
+          candle({ hourCT: 14, minute: 59, open: 5830, close: 5830 }),
         ],
       }),
     );
@@ -983,7 +1078,7 @@ describe('gradePlaybook: structures', () => {
         }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5810, close: 5810 }),
+          candle({ hourCT: 14, minute: 59, open: 5810, close: 5810 }),
         ],
       }),
     );
@@ -1004,7 +1099,7 @@ describe('gradePlaybook: structures', () => {
         // was correct.
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5830, close: 5830 }),
+          candle({ hourCT: 14, minute: 59, open: 5830, close: 5830 }),
         ],
       }),
     );
@@ -1042,7 +1137,7 @@ describe('gradePlaybook: regime', () => {
             high: 5830,
             close: 5825,
           }),
-          candle({ hourCT: 15, minute: 0, open: 5825, close: 5824 }),
+          candle({ hourCT: 14, minute: 59, open: 5825, close: 5824 }),
         ],
       }),
     );
@@ -1066,7 +1161,7 @@ describe('gradePlaybook: regime', () => {
             high: 5830,
             close: 5825,
           }),
-          candle({ hourCT: 15, minute: 0, open: 5825, close: 5825 }),
+          candle({ hourCT: 14, minute: 59, open: 5825, close: 5825 }),
         ],
       }),
     );
@@ -1086,7 +1181,7 @@ describe('gradePlaybook: regime', () => {
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
           // No breach, no pin, two-sided → mixed.
           candle({ hourCT: 10, minute: 0, open: 5810, close: 5790 }),
-          candle({ hourCT: 15, minute: 0, open: 5795, close: 5808 }),
+          candle({ hourCT: 14, minute: 59, open: 5795, close: 5808 }),
         ],
       }),
     );
@@ -1110,7 +1205,7 @@ describe('gradePlaybook: regime', () => {
             high: 5830,
             close: 5825,
           }),
-          candle({ hourCT: 15, minute: 0, open: 5825, close: 5825 }),
+          candle({ hourCT: 14, minute: 59, open: 5825, close: 5825 }),
         ],
       }),
     );
@@ -1126,7 +1221,7 @@ describe('gradePlaybook: regime', () => {
         }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5810, close: 5810 }),
+          candle({ hourCT: 14, minute: 59, open: 5810, close: 5810 }),
         ],
       }),
     );
@@ -1144,7 +1239,7 @@ describe('gradePlaybook: regime', () => {
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
           candle({ hourCT: 12, minute: 0, open: 5805, close: 5803 }),
-          candle({ hourCT: 15, minute: 0, open: 5802, close: 5802 }),
+          candle({ hourCT: 14, minute: 59, open: 5802, close: 5802 }),
         ],
       }),
     );
@@ -1163,7 +1258,7 @@ describe('gradePlaybook: regime', () => {
         }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5802, close: 5802 }),
+          candle({ hourCT: 14, minute: 59, open: 5802, close: 5802 }),
         ],
       }),
     );
@@ -1182,7 +1277,7 @@ describe('gradePlaybook: regime', () => {
         }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5802, close: 5802 }),
+          candle({ hourCT: 14, minute: 59, open: 5802, close: 5802 }),
         ],
       }),
     );
@@ -1220,7 +1315,7 @@ describe('gradePlaybook: regime', () => {
         }),
         spxCandles: [
           candle({ hourCT: 9, minute: 0, open: 5800, close: 5800 }),
-          candle({ hourCT: 15, minute: 0, open: 5810, close: 5810 }),
+          candle({ hourCT: 14, minute: 59, open: 5810, close: 5810 }),
         ],
       }),
     );
