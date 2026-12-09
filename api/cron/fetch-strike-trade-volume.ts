@@ -35,6 +35,7 @@ import {
   withRetry,
 } from '../_lib/api-helpers.js';
 import {
+  deriveCronStatus,
   withCronInstrumentation,
   type CronResult,
 } from '../_lib/cron-instrumentation.js';
@@ -97,10 +98,6 @@ function uwSymbol(ticker: StrikeIVTicker): string {
     case 'MSTR':
     case 'MU':
       return ticker;
-    default: {
-      const _exhaustive: never = ticker;
-      throw new Error(`No UW symbol for ticker: ${String(_exhaustive)}`);
-    }
   }
 }
 
@@ -268,8 +265,19 @@ export default withCronInstrumentation(
     );
     const totalInserted = results.reduce((sum, r) => sum + r.rowsInserted, 0);
 
+    // A ticker whose fetch or INSERT threw is a failed leg (R4); an empty UW
+    // answer is a leg that fetched fine and had nothing to store. Some legs
+    // failing is partial, every leg failing is error. Each failed ticker was
+    // already captured in runTicker, so an error run still reaches Sentry.
+    const failedTickers = results.filter(
+      (r) => r.reason === 'exception',
+    ).length;
+
     return {
-      status: 'success',
+      status: deriveCronStatus(failedTickers, results.length),
+      ...(failedTickers > 0 && {
+        message: `${failedTickers} of ${results.length} tickers failed`,
+      }),
       metadata: {
         totalInserted,
         results,

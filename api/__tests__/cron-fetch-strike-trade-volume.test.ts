@@ -69,6 +69,8 @@ vi.mock('../_lib/api-helpers.js', () => ({
 
 import handler from '../cron/fetch-strike-trade-volume.js';
 import { uwFetch } from '../_lib/api-helpers.js';
+import { Sentry } from '../_lib/sentry.js';
+import logger from '../_lib/logger.js';
 
 const MARKET_TIME = new Date('2026-04-24T14:30:00.000Z');
 const OFF_HOURS_TIME = new Date('2026-04-24T11:00:00.000Z');
@@ -252,5 +254,228 @@ describe('fetch-strike-trade-volume handler', () => {
     await handler(authedReq(), res);
     const body = res._json as { totalInserted: number };
     expect(body.totalInserted).toBe(2); // 1 call + 1 put
+  });
+
+  describe('stored INSERT values and the transaction result', () => {
+    // Records the bound values of every INSERT in the transaction, in the
+    // order the rows were built: ticker, strike, side, ts, bid, ask, mid, total.
+    function recordInserts(txnResult: unknown[] = [{ id: 1 }]) {
+      const inserts: unknown[][] = [];
+      mockSql.transaction.mockImplementation(
+        async (
+          cb: (
+            txn: (s: TemplateStringsArray, ...v: unknown[]) => Promise<unknown>,
+          ) => Promise<unknown>[],
+        ) => {
+          const txn = (_s: TemplateStringsArray, ...values: unknown[]) => {
+            inserts.push(values);
+            return Promise.resolve(txnResult);
+          };
+          return Promise.all(cb(txn));
+        },
+      );
+      return inserts;
+    }
+
+    // SPY (STRIKE_IV_TICKERS[0]) gets `rows`, the other 16 tickers get [].
+    async function runWithSpyRows(rows: UwRow[]) {
+      const mocked = vi.mocked(uwFetch);
+      mocked.mockReset();
+      mocked.mockResolvedValueOnce(rows);
+      for (let i = 0; i < 16; i += 1) mocked.mockResolvedValueOnce([]);
+      const res = mockResponse();
+      await handler(authedReq(), res);
+      return res;
+    }
+
+    it('keeps the newer row when the older duplicate arrives second', async () => {
+      const inserts = recordInserts();
+      // Newest first: the older row for the same strike must not replace it.
+      await runWithSpyRows([
+        makeRow({
+          timestamp: '2026-04-24T14:30:00Z',
+          call_volume: '200',
+          call_volume_ask_side: '150',
+          call_volume_bid_side: '50',
+          put_volume: '0',
+        }),
+        makeRow({
+          timestamp: '2026-04-24T14:29:00Z',
+          call_volume: '90',
+          call_volume_ask_side: '10',
+          call_volume_bid_side: '10',
+          put_volume: '0',
+        }),
+      ]);
+      expect(inserts).toEqual([
+        ['SPY', 7100, 'call', '2026-04-24T14:30:00Z', 50, 150, 0, 200],
+      ]);
+    });
+
+    it('skips a row whose strike is not a number and stores the others', async () => {
+      const inserts = recordInserts();
+      const res = await runWithSpyRows([
+        makeRow({ strike: 'N/A' }),
+        makeRow({ strike: '7100', put_volume: '0' }),
+      ]);
+      expect(inserts).toEqual([
+        ['SPY', 7100, 'call', '2026-04-24T14:30:00Z', 40, 60, 0, 100],
+      ]);
+      expect((res._json as { totalInserted: number }).totalInserted).toBe(1);
+    });
+
+    it('stores a non-numeric ask or bid side as 0 and keeps the volume as mid', async () => {
+      const inserts = recordInserts();
+      await runWithSpyRows([
+        makeRow({
+          call_volume_ask_side: 'n/a',
+          call_volume_bid_side: 'n/a',
+          put_volume_ask_side: 'n/a',
+          put_volume_bid_side: 'n/a',
+        }),
+      ]);
+      expect(inserts).toEqual([
+        ['SPY', 7100, 'call', '2026-04-24T14:30:00Z', 0, 0, 100, 100],
+        ['SPY', 7100, 'put', '2026-04-24T14:30:00Z', 0, 0, 50, 50],
+      ]);
+    });
+
+    it('counts no inserted row when every INSERT conflicts', async () => {
+      // ON CONFLICT DO NOTHING RETURNING id returns [] for a duplicate.
+      const inserts = recordInserts([]);
+      const res = await runWithSpyRows([makeRow()]);
+      expect(inserts).toHaveLength(2); // the INSERTs ran, they just conflicted
+      expect(res._status).toBe(200);
+      const body = res._json as {
+        status: string;
+        totalInserted: number;
+        results: Array<{ ticker: string; rowsInserted: number }>;
+      };
+      expect(body.totalInserted).toBe(0);
+      expect(body.results.find((r) => r.ticker === 'SPY')?.rowsInserted).toBe(
+        0,
+      );
+      expect(body.status).toBe('success');
+    });
+
+    it('reads each ticker from its UW path symbol', async () => {
+      await runWithSpyRows([]);
+      const paths = vi.mocked(uwFetch).mock.calls.map((c) => c[1]);
+      const symbols = paths.map((p) => /^\/stock\/([A-Z]+)\//.exec(p)?.[1]);
+      expect(symbols).toEqual([
+        'SPY',
+        'SPX',
+        'NDX',
+        'RUT',
+        'QQQ',
+        'IWM',
+        'SMH',
+        'NVDA',
+        'TSLA',
+        'META',
+        'MSFT',
+        'GOOGL',
+        'NFLX',
+        'TSM',
+        'SNDK',
+        'MSTR',
+        'MU',
+      ]);
+    });
+  });
+
+  describe('run status when tickers fail (R4: never success after a failure)', () => {
+    interface RunBody {
+      status: string;
+      message?: string;
+      totalInserted: number;
+      results: Array<{ ticker: string; skipped: boolean; reason?: string }>;
+    }
+
+    async function run() {
+      const res = mockResponse();
+      await handler(authedReq(), res);
+      expect(res._status).toBe(200);
+      return res._json as RunBody;
+    }
+
+    it('reports partial, with the count, when one ticker rejects and the rest are empty', async () => {
+      const mocked = vi.mocked(uwFetch);
+      mocked.mockReset();
+      const boom = new Error('UW timeout');
+      mocked.mockRejectedValueOnce(boom);
+      for (let i = 0; i < 16; i += 1) mocked.mockResolvedValueOnce([]);
+
+      const body = await run();
+
+      expect(body.status).toBe('partial');
+      expect(body.message).toBe('1 of 17 tickers failed');
+      // Existing surfacing is kept: one capture and one log line, for SPY.
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(boom);
+      expect(Sentry.setTag).toHaveBeenCalledWith(
+        'strike_trade_volume.ticker',
+        'SPY',
+      );
+      expect(logger.error).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports partial when one ticker fetches but its INSERT transaction rejects', async () => {
+      const mocked = vi.mocked(uwFetch);
+      mocked.mockReset();
+      mocked.mockResolvedValueOnce([makeRow()]);
+      for (let i = 0; i < 16; i += 1) mocked.mockResolvedValueOnce([]);
+      const dbError = new Error('connection lost');
+      mockSql.transaction.mockRejectedValueOnce(dbError);
+
+      const body = await run();
+
+      expect(body.status).toBe('partial');
+      expect(body.message).toBe('1 of 17 tickers failed');
+      expect(body.totalInserted).toBe(0);
+      expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+    });
+
+    it('reports error, not partial, when every ticker rejects, with one capture per ticker', async () => {
+      const mocked = vi.mocked(uwFetch);
+      mocked.mockReset();
+      mocked.mockRejectedValue(new Error('UW down'));
+
+      const body = await run();
+
+      expect(body.status).toBe('error');
+      expect(body.message).toBe('17 of 17 tickers failed');
+      expect(body.results.every((r) => r.reason === 'exception')).toBe(true);
+      // The run is red in Sentry because each failed ticker is captured.
+      expect(Sentry.captureException).toHaveBeenCalledTimes(17);
+      expect(logger.error).toHaveBeenCalledTimes(17);
+    });
+
+    it('stays success, with no message and no capture, when every ticker answers empty', async () => {
+      const mocked = vi.mocked(uwFetch);
+      mocked.mockReset();
+      for (let i = 0; i < 17; i += 1) mocked.mockResolvedValueOnce([]);
+
+      const body = await run();
+
+      expect(body.status).toBe('success');
+      expect(body.message).toBeUndefined();
+      expect(body.results.every((r) => r.reason === 'empty_flow')).toBe(true);
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+    });
+
+    it('stays success when a ticker inserts and the others are empty', async () => {
+      const mocked = vi.mocked(uwFetch);
+      mocked.mockReset();
+      mocked.mockResolvedValueOnce([makeRow()]);
+      for (let i = 0; i < 16; i += 1) mocked.mockResolvedValueOnce([]);
+
+      const body = await run();
+
+      expect(body.status).toBe('success');
+      expect(body.message).toBeUndefined();
+      expect(body.totalInserted).toBe(2);
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+    });
   });
 });
