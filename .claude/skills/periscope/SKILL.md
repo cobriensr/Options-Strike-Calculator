@@ -16,7 +16,7 @@ The Unusual Whales **Periscope** chart is a per-strike view of dealer (Market Ma
 
 A small candle chart on the left shows SPX intraday price; horizontal dashed lines mark intraday levels. The top control bar shows date, expiry, intraday timeframe (the 10-min slice the bars summarize), DTE, and chart-type controls.
 
-Periscope's huge per-strike $-labeled bars _are_ the levels that move price — a 10K-contract green Positions bar at 7240 isn't a region of "support," it's a single strike where dealer flow concentrates and price gets capped or attracted. Use the per-strike resolution; don't smooth it back into "zones."
+Periscope's huge per-strike $-labeled bars _are_ the levels that move price — a 10K-contract Positions bar at 7240 isn't a region of "support," it's a single strike where dealer flow concentrates and price gets capped or attracted. Use the per-strike resolution; don't smooth it back into "zones."
 
 ## Numeric heat maps + injected per-strike values
 
@@ -62,7 +62,14 @@ This is the part to get exactly right. The color and shape of every bar carry di
 - **Orange bar** — Gamma **flipped sign** since the prior 10-min slice (positive→negative or negative→positive). Real-time regime change at this strike — flag it.
 - **Purple bar** — Gamma magnitude crossed the user's configured **Highlight threshold** since the prior slice. Big positioning building.
 
-The same color convention applies to the Charm and Positions panels — green = MM net long position / positive flow, red = MM net short position / negative flow.
+The Charm panel uses the same convention: green = positive, red = negative.
+
+**The Positions panel is different: its colour is the option type, not the sign** (owner, 2026-12-09):
+
+- Green = calls, red = puts. Each strike has two bars, one per type.
+- The bar's direction is the sign. Right of zero = MM net long that many contracts; left of zero = MM net short.
+- So a green bar pointing left is MM short calls, and a red bar pointing right is MM long puts.
+- Never read a Positions colour as long or short.
 
 ### The dots
 
@@ -201,7 +208,10 @@ ITM flips the sign because charm pushes ITM delta _toward_ ±1 (gets more extrem
 
 Each panel answers a different question per strike:
 
-- **Positions** — "How big is the MM's contract inventory at this strike?" Sign = net long (green) or net short (red); magnitude = contract count. Read this for _which strikes matter_.
+- **Positions** — "How big is the MM's contract inventory at this strike, in calls and in puts?" Two bars per strike: green = calls, red = puts. Direction is the sign (right of zero = MM long, left = MM short); length = contracts. Read this for _which strikes matter_. It shows inventory that Gamma can hide:
+  - A call and a put at one strike carry the same gamma, so Gamma reflects only the net of the two bars. Calls and puts that offset each other show a large position with little gamma. Example, 2026-12-08 08:30: 7205 held about +433 calls and −303 puts (736 contracts), but gamma was only +68.
+  - A contract's gamma shrinks with distance from spot, so a far strike's large position shows small gamma. Example, same board: 7170 held net −418 contracts but gamma was only −126, about 40% of what the same position carries near spot.
+  - Into the close the 0DTE gamma narrows to a few strikes around spot. Positions outside that band show little or no gamma, yet become large gamma quickly if price reaches them.
 - **Gamma** — "How will MM hedging respond to a price move at this strike?" Sign + magnitude per the 4-case primitive. Read this for **support / resistance / acceleration topology**.
 - **Charm** — "How will MM hedging drift just from time passing at this strike?" Read this for **mechanical EoD /ES drift direction**.
 - **Vanna** — "How will MM hedging shift if IV moves?" Read this for **vol-event sensitivity** (when present).
@@ -215,7 +225,7 @@ Stories to extract, in priority order:
 3. **Largest Charm values** → biggest mechanical EoD /ES drift contributors. Sum the signed contributions across visible strikes to get the day's net drift direction (the **net charm tally**).
 4. **Largest Vanna bars** (visual only — Vanna isn't injected) → strikes most exposed to a vol shock. On event days matter as much as charm; on quiet days background.
 
-Always cross-check Positions vs. Gamma at the same strike — when sign agrees (green Positions + green Gamma), you have a clean read. Sign disagreement is rare and usually means a complex multi-leg structure at that strike — read both signs as data points.
+Always cross-check Positions vs. Gamma at the same strike. Add the two Positions bars with their signs (right = +, left = −): the net should have the Gamma bar's sign. On 2026-12-08 at 08:30 it did at every strike checked. If they disagree, re-read the bars before reading anything into it. A large Positions bar beside a small Gamma bar is not a contradiction: the calls and puts offset, or the strike is far from spot (see the Positions bullet above). Those strikes are where gamma can appear fast.
 
 **Magnet identification — regime-modified:** the dominant magnet isn't always the largest +γ cluster. In an **active trending regime** (vol expanding, fixed-strike IV climbing day-over-day), price is drawn to the **largest dealer-short cluster** (largest red Gamma magnitude near or above spot in a rally, below spot in a sell-off) — that's where MMs are forced /ES chasers and the trend extends into the position they have to keep hedging. In a **settling regime** (vol relaxing, IV bleeding), price gravitates to the **largest dealer-long cluster** (largest green Gamma magnitude near spot) — that's where MM hedging suppresses motion and the day pins. When the chart shows both a large red cluster overhead and a large green cluster nearby, the regime determines which one acts as the magnet for the rest of the session: trending rally → red overhead pulls; settling chop → green nearby pulls.
 
@@ -293,9 +303,9 @@ When MM holds a large position with a substantial /ES hedge tied to it, the **me
 
 What this changes about the read:
 
-- **Large green Positions cluster surrounded by −γ in the last 60 min** = self-starting reversal risk. The /ES that MMs accumulated to hedge the cluster gets sold back through the −γ band below; the procyclical hedging in that band amplifies the unwind once it starts. The pin can break the wrong way with no external trigger.
+- **Large MM-long Positions cluster (bars right of zero, calls or puts) surrounded by −γ in the last 60 min** = self-starting reversal risk. The /ES that MMs accumulated to hedge the cluster gets sold back through the −γ band below; the procyclical hedging in that band amplifies the unwind once it starts. The pin can break the wrong way with no external trigger.
 - **Direction of the unwind is set by the hedge sign, not by where price is moving.** A large MM long-call cluster above spot (MM was originally short /ES against the calls) → unwind is /ES BUYING into the close. A large MM long-put cluster below spot (MM was originally long /ES against the puts) → unwind is /ES SELLING into the close.
-- **Slice diagnostic:** when the dot on a large +γ Positions bar is meaningfully larger than the bar (position is shrinking) and you're inside the last 60 min, you're watching the unwind happen in real time. The /ES it generates is a tradeable directional flow distinct from the charm tally.
+- **Slice diagnostic:** when the dot on a large MM-long Positions bar (right of zero) is meaningfully larger than the bar (position is shrinking) and you're inside the last 60 min, you're watching the unwind happen in real time. The /ES it generates is a tradeable directional flow distinct from the charm tally.
 
 Distinguish from charm: charm flow is gradual delta drift over time. Unwind flow is the residual hedge being closed because the option ceases to exist. They usually point the same direction; flag the read explicitly when the unwind sign disagrees with the net charm tally — the unwind typically wins in the last 30 min.
 
@@ -324,6 +334,8 @@ The output `futures_plan` field carries this as three labeled sections (`LONG:`,
 ## Worked example — 2026-04-30 morning open (08:20–08:30 CT)
 
 This is the canonical "drift up, get capped at +γ cluster" day.
+
+> **Read before 2026-12-09, when a green Positions bar was taken to mean MM long.** Green is calls, and this example doesn't record which way the 7240 bar pointed. So "net-long inventory at 7240" is unverified, and the cap rests on the +γ Gamma bars. The Gamma and Charm reads stand.
 
 **Setup at the open:**
 

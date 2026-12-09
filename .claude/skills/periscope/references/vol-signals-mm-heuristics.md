@@ -142,7 +142,7 @@ When citing a heuristic in a Periscope read, include the tag in parentheses, e.g
 **Source:** 5.md, 12.md, 20.md (multi-source) | quote-keyword: "marionette" / "two magnets in the same pole"
 **Mechanic:** At a dealer LONG option, time decay drops |Δ| → dealer must rebalance toward the strike (BUY back hedge below, SELL more above) → price ATTRACTED. At a dealer SHORT option, time decay shrinks |Δ| → dealer must hedge AWAY from the strike → price REPELLED.
 **Implication:** Trade structure should match polarity. Long-gamma strikes = symmetric fly with body at the magnet. Short-strike anti-pins = directional bet through them.
-**Periscope mapping:** Largest green Gamma/Positions bar near spot in the final 1–2 hours = pin candidate. Charm sign tells you which direction the residual flow tilts. Tall red position bar = anti-pin (repulsion).
+**Periscope mapping:** Largest +γ (green Gamma) bar or largest MM-long Positions (bars right of zero) near spot in the final 1–2 hours = pin candidate. Charm sign tells you which direction the residual flow tilts. Large −γ (red Gamma) or MM-short Positions (bars left of zero) = anti-pin (repulsion). Positions colour is calls (green) vs puts (red), not the sign.
 
 ### Vanna concentrated at 15–25Δ wings; vanishes ATM [plausible]
 
@@ -269,7 +269,7 @@ When citing a heuristic in a Periscope read, include the tag in parentheses, e.g
 **Source:** 5.md | quote-keyword: "all roads lead to the same thing"
 **Mechanic:** Spot above strike + gamma → sell futures down. Spot above + charm (ITM call → 100Δ) → sell down. Spot below + gamma → buy up. Spot below + charm (OTM call → 0Δ) → buy up. All four point at the strike.
 **Implication:** When a single strike dominates the 0DTE positions chart, EoD bias is overwhelmingly toward that level regardless of which side spot is on entering the last hour.
-**Periscope mapping:** Identify dominant green Positions strike on 0DTE chart; treat as terminal magnet for last 30–60 min.
+**Periscope mapping:** Identify the dominant MM-long Positions strike on the 0DTE chart (net of its call and put bars, right of zero); treat as terminal magnet for last 30–60 min.
 
 ### FOMC/event-day vol crush amplifies charm at max-gamma cluster [plausible]
 
@@ -407,7 +407,7 @@ When citing a heuristic in a Periscope read, include the tag in parentheses, e.g
 **Source:** 20.md, 21.md | quote-keyword: "not defending a level"
 **Mechanic:** Above the call wall, dealers must sell ES because they're long calls. It's mechanical Δ-neutrality, not intent. No conspiracy; it just looks like resistance.
 **Implication:** Don't treat call walls as soft levels that "could break" on news flow. They are quantitative ceilings until OI clears.
-**Periscope mapping:** Concentration of green call positions = pure mechanical ceiling; size short above it accordingly.
+**Periscope mapping:** Concentration of MM-long call positions above spot (green bars right of zero) = pure mechanical ceiling; size short above it accordingly.
 
 ### Don't ignore that vanna effect dies on the straddle [plausible]
 

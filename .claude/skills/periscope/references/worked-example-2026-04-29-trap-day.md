@@ -11,11 +11,13 @@ This file is loaded on demand from `SKILL.md` when an analogous setup appears. R
 
 ## What the chart showed
 
+> **Read before 2026-12-09, when a Positions colour was taken as long or short.** Green Positions = calls and red = puts; the bar's direction is the sign, and this example doesn't record it. Its Positions notes say which type was large, not which side MMs were on. The Gamma reads stand.
+
 - **7150** — biggest green Gamma bar (~+850), large red Charm bar (~−110K, charm-driven /ES buy under the OTM-call decoder), green Positions cluster (~2000). Magnet _and_ cap. Only ~$10 above spot — well inside the upper cone bound at 7163.
 - **7165–7200** — secondary +γ layered up to and past the upper cone.
 - **7115–7140 (spot zone)** — **empty of structural defense**. Tiny red −γ bars only. No green +γ floor in the band 7115–7140.
 - **7100** — meaningful red −γ → acceleration zone, not a floor.
-- **7080–7060** — more red Gamma + red Positions → MM short below.
+- **7080–7060** — more red Gamma (MM short gamma below) + large put Positions (red).
 - **7060** — small green +γ; the first hint of a real floor.
 - **7020** — huge red Positions bar (the biggest red on the chart).
 
