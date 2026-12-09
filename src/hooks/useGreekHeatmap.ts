@@ -205,7 +205,6 @@ export function useGreekHeatmap({
 } {
   const [state, setState] = useState<State>(INITIAL_STATE);
   const abortRef = useRef<AbortController | null>(null);
-  const mountedRef = useRef(true);
   // Count of consecutive transient (502/503/504) failures. Incremented on
   // each transient failure, reset to 0 on success or any non-transient
   // outcome. Drives the MAX_TRANSIENT_RETRIES escalation gate below.
@@ -213,17 +212,6 @@ export function useGreekHeatmap({
   // Key of the request whose schema failure was last reported (see
   // claimReport), so a failing poll reports once.
   const reportedKeyRef = useRef<string | null>(null);
-
-  // Track unmount so the catch block can distinguish "aborted because
-  // the component is gone" (silent return is correct) from "aborted
-  // because the parent re-rendered and a new fetch is starting"
-  // (must clear loading so the next fetch's setState can land cleanly).
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   const fetchOnce = useCallback(async () => {
     abortRef.current?.abort();
@@ -287,8 +275,9 @@ export function useGreekHeatmap({
       // first mount's state until the second mount's fetch eventually
       // overwrote it.
       if (err instanceof DOMException && err.name === 'AbortError') return;
+      // Superseded by a newer fetch, or unmounted (the unmount cleanup below
+      // aborts this controller): nothing to update.
       if (ctrl.signal.aborted) return;
-      if (!mountedRef.current) return;
       const msg = getErrorMessage(err);
       // Derive transient from the HTTP status carried on HttpError (502/503/
       // 504 — 503 is the endpoint's retryable-Neon-timeout soft degrade,

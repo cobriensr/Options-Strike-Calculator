@@ -270,6 +270,91 @@ describe('useGreekFlow', () => {
     expect(result.current.data?.date).toBe('2026-04-25');
   });
 
+  it('bails when a newer date supersedes the request while its body is still being read', async () => {
+    vi.useRealTimers();
+    // The first answer arrives (ok) but its body is still pending when the
+    // date changes; the body then resolves with a stale payload. The check
+    // after `res.json()` must drop it.
+    let resolveBody!: (value: GreekFlowResponse) => void;
+    const pendingBody = new Promise<GreekFlowResponse>((resolve) => {
+      resolveBody = resolve;
+    });
+    const winning: GreekFlowResponse = {
+      ...SAMPLE,
+      date: '2026-04-25',
+      asOf: '2026-04-25T21:00:00.000Z',
+    };
+    mockFetch.mockReset();
+    mockFetch
+      .mockResolvedValueOnce({ ok: true, json: () => pendingBody })
+      .mockResolvedValueOnce({ ok: true, json: async () => winning });
+
+    const { result, rerender } = renderHook(
+      ({ date }: { date: string | null }) => useGreekFlow(true, date),
+      { initialProps: { date: null as string | null } },
+    );
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    // Let the first answer reach its pending body read.
+    await act(async () => {});
+
+    rerender({ date: '2026-04-25' });
+    await waitFor(() => expect(result.current.data?.date).toBe('2026-04-25'));
+
+    await act(async () => {
+      resolveBody({ ...SAMPLE, date: '2026-01-01' });
+      await pendingBody;
+    });
+
+    expect(result.current.data?.date).toBe('2026-04-25');
+    expect(result.current.error).toBeNull();
+  });
+
+  it('surfaces a rejected fetch as the error and ends loading', async () => {
+    mockFetch.mockRejectedValue(new Error('boom'));
+
+    const { result } = renderHook(() => useGreekFlow(true));
+
+    await waitFor(() => expect(result.current.error).toBe('boom'));
+    expect(result.current.loading).toBe(false);
+    expect(result.current.data).toBeNull();
+  });
+
+  it('drops the rejection of a request that a newer date superseded', async () => {
+    vi.useRealTimers();
+    let rejectFirst!: (err: Error) => void;
+    const hung = new Promise<never>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+    const winning: GreekFlowResponse = {
+      ...SAMPLE,
+      date: '2026-04-25',
+      asOf: '2026-04-25T21:00:00.000Z',
+    };
+    mockFetch.mockReset();
+    mockFetch
+      .mockReturnValueOnce(hung)
+      .mockResolvedValueOnce({ ok: true, json: async () => winning });
+
+    const { result, rerender } = renderHook(
+      ({ date }: { date: string | null }) => useGreekFlow(true, date),
+      { initialProps: { date: null as string | null } },
+    );
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+
+    rerender({ date: '2026-04-25' });
+    await waitFor(() => expect(result.current.data?.date).toBe('2026-04-25'));
+
+    // The hung request fails for a reason other than an abort, after the
+    // newer one already landed. It must not show as an error.
+    await act(async () => {
+      rejectFirst(new Error('late'));
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.data?.date).toBe('2026-04-25');
+    expect(result.current.loading).toBe(false);
+  });
+
   it('refresh() triggers an additional fetch and re-enters loading', async () => {
     const { result } = renderHook(() => useGreekFlow(false));
     await act(async () => {});

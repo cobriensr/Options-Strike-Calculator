@@ -144,8 +144,8 @@ export function useGreekFlow(
         signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(8_000)]),
       });
 
-      if (!mountedRef.current) return;
-      // Superseded by a newer fetch between resolve and parse — bail.
+      // Superseded by a newer fetch, or unmounted (the unmount cleanup aborts
+      // this controller), between resolve and parse — bail.
       if (ctrl.signal.aborted) return;
 
       if (!res.ok) {
@@ -155,7 +155,6 @@ export function useGreekFlow(
       }
 
       const body = (await res.json()) as GreekFlowResponse;
-      if (!mountedRef.current) return;
       if (ctrl.signal.aborted) return;
 
       setData(body);
@@ -163,7 +162,7 @@ export function useGreekFlow(
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (ctrl.signal.aborted) return;
-      if (mountedRef.current) setError(getErrorMessage(err));
+      setError(getErrorMessage(err));
     } finally {
       // Only clear loading if this fetch wasn't superseded — a newer
       // fetch owns loading=true until it itself resolves.

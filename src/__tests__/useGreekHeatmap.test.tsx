@@ -487,6 +487,68 @@ describe('useGreekHeatmap', () => {
     expect(abortRef.signal?.aborted).toBe(true);
   });
 
+  it('drops a body that arrives after a newer ticker superseded its request', async () => {
+    // The first answer is ok but its body is still being read when the ticker
+    // changes. The body then resolves with a valid payload for the old ticker;
+    // the check after `res.json()` must drop it, schema report included.
+    let resolveBody!: (body: unknown) => void;
+    const pendingBody = new Promise<unknown>((resolve) => {
+      resolveBody = resolve;
+    });
+    mockFetch
+      .mockResolvedValueOnce({ ok: true, json: () => pendingBody })
+      .mockResolvedValueOnce(okResponse({ ...HAPPY_RESPONSE, ticker: 'IWM' }));
+
+    const { result, rerender } = renderHook(
+      ({ ticker }: { ticker: string }) =>
+        useGreekHeatmap({ ticker, enabled: false }),
+      { initialProps: { ticker: 'SPY' } },
+    );
+    // Let the first answer reach its pending body read.
+    await act(async () => {});
+
+    rerender({ ticker: 'IWM' });
+    await waitFor(() => expect(result.current.data?.ticker).toBe('IWM'));
+
+    await act(async () => {
+      resolveBody(HAPPY_RESPONSE);
+      await pendingBody;
+    });
+
+    expect(result.current.data?.ticker).toBe('IWM');
+    expect(result.current.error).toBeNull();
+    expect(mockCaptureUnlessAuth).not.toHaveBeenCalled();
+  });
+
+  it('drops the rejection of a request that a newer ticker superseded', async () => {
+    let rejectFirst!: (err: Error) => void;
+    const hung = new Promise<never>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+    mockFetch
+      .mockReturnValueOnce(hung)
+      .mockResolvedValueOnce(okResponse({ ...HAPPY_RESPONSE, ticker: 'IWM' }));
+
+    const { result, rerender } = renderHook(
+      ({ ticker }: { ticker: string }) =>
+        useGreekHeatmap({ ticker, enabled: false }),
+      { initialProps: { ticker: 'SPY' } },
+    );
+
+    rerender({ ticker: 'IWM' });
+    await waitFor(() => expect(result.current.data?.ticker).toBe('IWM'));
+
+    // The first request fails with a plain error (not an AbortError) after
+    // the newer one landed; it must not replace the good grid with an error.
+    await act(async () => {
+      rejectFirst(new Error('late failure'));
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.data?.ticker).toBe('IWM');
+    expect(result.current.loading).toBe(false);
+  });
+
   it('refresh() triggers a fresh network call', async () => {
     mockFetch.mockResolvedValue(okResponse(HAPPY_RESPONSE));
     const { result } = renderHook(() =>
