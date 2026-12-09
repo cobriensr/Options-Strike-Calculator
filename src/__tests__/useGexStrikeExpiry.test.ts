@@ -1,6 +1,6 @@
 /**
  * useGexStrikeExpiry — fetches per-strike GEX for SPY, QQQ, SPX, NDX in
- * parallel via Promise.allSettled. Owner-or-guest tier; public access
+ * parallel, each settling on its own. Owner-or-guest tier; public access
  * skips the fetch entirely. Polls live (no `at`) at
  * POLL_INTERVALS.STRIKE_BATTLE_MAP, single-shot in snapshot mode.
  */
@@ -19,8 +19,20 @@ vi.mock('../utils/auth', () => ({
   checkIsOwner: vi.fn(() => true),
 }));
 
+// The Sentry helper is replaced so the outer-catch tests can assert the report
+// by name. getErrorMessage passes through to the real one; a test makes it
+// throw once, which is the only way to fail the synchronous code that follows
+// the fetches (a failed fetch is settled per ticker, never rejected).
+vi.mock('../lib/sentry-helpers', () => ({ captureUnlessAuth: vi.fn() }));
+vi.mock('../utils/error', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../utils/error')>();
+  return { ...actual, getErrorMessage: vi.fn(actual.getErrorMessage) };
+});
+
 import { useGexStrikeExpiry } from '../hooks/useGexStrikeExpiry';
+import { captureUnlessAuth } from '../lib/sentry-helpers';
 import { getAccessMode } from '../utils/auth';
+import { getErrorMessage } from '../utils/error';
 
 const fetchMock = vi.fn();
 
@@ -28,6 +40,8 @@ beforeEach(() => {
   fetchMock.mockReset();
   globalThis.fetch = fetchMock as unknown as typeof fetch;
   vi.mocked(getAccessMode).mockReturnValue('owner');
+  vi.mocked(captureUnlessAuth).mockReset();
+  vi.mocked(getErrorMessage).mockReset();
 });
 
 afterEach(() => {
@@ -646,5 +660,84 @@ describe('useGexStrikeExpiry', () => {
     // must not keep the second pass from starting its own.
     expect(result.current.data.SPY?.ticker).toBe('SPY');
     expect(result.current.data.NDX?.ticker).toBe('NDX');
+  });
+
+  // ── A failure after the fetches settled (the outer catch) ────────────────
+  // The fetches settle per ticker and never reject, so the only way into the
+  // catch is the synchronous walk over their results. SPY misses once
+  // (swallowed by the grace count); on the next round its second miss makes
+  // the walk call getErrorMessage, which each test then makes throw.
+
+  async function renderAfterOneSpyMiss() {
+    fetchMock.mockImplementation(
+      tickerRouter({ SPY: { kind: 'http', status: 500 } }),
+    );
+    const hook = renderHook(() => useGexStrikeExpiry(false, '2026-05-07'));
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    expect(hook.result.current.error).toBeNull();
+    return hook;
+  }
+
+  it('reports a throw after the fetches settled to Sentry and surfaces its message', async () => {
+    const { result } = await renderAfterOneSpyMiss();
+    const boom = new Error('walk over the results failed');
+    vi.mocked(getErrorMessage).mockImplementationOnce(() => {
+      throw boom;
+    });
+
+    act(() => {
+      result.current.refresh();
+    });
+
+    await waitFor(() => {
+      expect(result.current.error).toBe('walk over the results failed');
+      expect(result.current.loading).toBe(false);
+    });
+    expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
+    expect(captureUnlessAuth).toHaveBeenCalledWith(boom, {
+      tags: { context: 'gex_strike_expiry_outer' },
+    });
+    // The walk died before it published: no per-ticker error was recorded.
+    expect(result.current.errors.SPY).toBeNull();
+  });
+
+  it('surfaces but does not report a throw that is an AbortError', async () => {
+    const { result } = await renderAfterOneSpyMiss();
+    const abort = new DOMException('aborted by the browser', 'AbortError');
+    vi.mocked(getErrorMessage).mockImplementationOnce(() => {
+      throw abort;
+    });
+
+    act(() => {
+      result.current.refresh();
+    });
+
+    // jsdom's DOMException is not an Error, so the message is the generic one.
+    await waitFor(() =>
+      expect(result.current.error).toBe('An unexpected error occurred'),
+    );
+    expect(getErrorMessage).toHaveBeenLastCalledWith(abort);
+    expect(captureUnlessAuth).not.toHaveBeenCalled();
+  });
+
+  it('stays silent about a throw once the round was superseded by an unmount', async () => {
+    const { result, unmount } = await renderAfterOneSpyMiss();
+    vi.mocked(getErrorMessage).mockImplementationOnce(() => {
+      // The component goes away while the walk is running, so the round's
+      // controller is aborted before the throw reaches the catch.
+      unmount();
+      throw new Error('walk over the results failed');
+    });
+
+    act(() => {
+      result.current.refresh();
+    });
+
+    await waitFor(() => expect(getErrorMessage).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    // The catch returned at once: no report, and no second getErrorMessage
+    // call to build the surfaced message.
+    expect(captureUnlessAuth).not.toHaveBeenCalled();
+    expect(getErrorMessage).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,7 +1,7 @@
 /**
  * useGexStrikeExpiry — fetches per-strike GEX for SPY, QQQ, SPX, NDX
- * from /api/gex-strike-expiry, one call per ticker, in parallel via
- * Promise.allSettled.
+ * from /api/gex-strike-expiry, one call per ticker, in parallel, each
+ * settling on its own.
  *
  * Live mode (no `at` arg): polls every POLL_INTERVALS.STRIKE_BATTLE_MAP
  * during market hours. The uw-stream daemon UPSERTs WS pushes
@@ -218,8 +218,16 @@ export function useGexStrikeExpiry(
     inFlightRef.current = { key, ctrl };
 
     try {
-      const results = await Promise.allSettled(
-        TICKERS.map((t) => fetchOne(t, expiry, at, ctrl.signal)),
+      // Each ticker settles on its own and keeps its name, so the walk below
+      // needs no index back into TICKERS. The two handlers catch every
+      // rejection, so this never rejects either.
+      const results = await Promise.all(
+        TICKERS.map((ticker) =>
+          fetchOne(ticker, expiry, at, ctrl.signal).then(
+            (value) => ({ ticker, ok: true as const, value }),
+            (reason: unknown) => ({ ticker, ok: false as const, reason }),
+          ),
+        ),
       );
 
       // Unmounted or superseded by a newer round while in flight: bail before
@@ -229,10 +237,9 @@ export function useGexStrikeExpiry(
       const next = emptyData();
       const nextErrors = emptyErrors();
       const erroredTickers: GexStrikeExpiryTicker[] = [];
-      results.forEach((result, idx) => {
-        const ticker = TICKERS[idx];
-        if (ticker == null) return;
-        if (result.status === 'fulfilled') {
+      for (const result of results) {
+        const { ticker } = result;
+        if (result.ok) {
           next[ticker] = result.value;
           failsRef.current[ticker] = 0;
         } else {
@@ -242,7 +249,7 @@ export function useGexStrikeExpiry(
             nextErrors[ticker] = getErrorMessage(result.reason);
           }
         }
-      });
+      }
 
       // Merge: keep the previous payload for tickers we just failed
       // on so the user sees stale-but-rendered data instead of empties.
@@ -261,7 +268,8 @@ export function useGexStrikeExpiry(
           : null,
       );
     } catch (err) {
-      // A superseded round's abort is expected; everything else is
+      // Superseded or unmounted (both abort this round's controller): expected,
+      // so nothing is reported and no state is touched. Everything else is
       // operator-visible.
       if (ctrl.signal.aborted) return;
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
@@ -269,14 +277,16 @@ export function useGexStrikeExpiry(
           tags: { context: 'gex_strike_expiry_outer' },
         });
       }
-      if (mountedRef.current) setError(getErrorMessage(err));
+      setError(getErrorMessage(err));
     } finally {
       // Only the round still in flight clears the marker and loading: a
       // superseded round's finish must not, a newer round owns them. Clearing
       // the marker here (on every path) is what lets the next trigger start.
+      // Unmount nulls the marker, so a round that reaches this block is still
+      // mounted.
       if (inFlightRef.current?.ctrl === ctrl) {
         inFlightRef.current = null;
-        if (mountedRef.current) setLoading(false);
+        setLoading(false);
       }
     }
   }, [expiry, at]);
