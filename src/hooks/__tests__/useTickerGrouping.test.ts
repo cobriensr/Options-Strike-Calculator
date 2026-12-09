@@ -6,6 +6,7 @@ import {
   type TickerGroupingExtract,
   type TickerGroupSortMode,
 } from '../useTickerGrouping';
+import type { AnchorLegKind } from '../../types/spread-legs';
 import type { RollupAlertSummary } from '../../utils/ticker-rollup-aggregates';
 
 // Fixture item shape — minimal stand-in for a LotteryFire / SilentBoomAlert.
@@ -16,6 +17,8 @@ interface Fix {
   ms: number;
   intensity: number;
   premium: number;
+  entryPrice?: number;
+  anchorLegKind?: AnchorLegKind | null;
 }
 
 function fix(overrides: Partial<Fix> = {}): Fix {
@@ -42,6 +45,8 @@ function extract(item: Fix): TickerGroupingExtract {
     tickerNetFlowAtFire: null,
     premium: item.premium,
     intensity: item.intensity,
+    entryPrice: item.entryPrice,
+    anchorLegKind: item.anchorLegKind,
   };
   return {
     ticker: item.ticker,
@@ -476,6 +481,118 @@ describe('useTickerGrouping', () => {
       expect(result.current[0]?.ticker).toBe('MSFT');
       expect(result.current[0]?.items).toHaveLength(1);
       expect(result.current[0]?.conviction).toBe(true);
+    });
+
+    it('marks a cluster that fired in one instant as conviction (spread 0, owner decision 2026-12-09)', () => {
+      const baseMs = 1_700_000_000_000;
+      const items: Fix[] = [0, 1, 2].map((i) =>
+        fix({
+          ticker: 'MSFT',
+          side: 'put',
+          ms: baseMs,
+          intensity: 1,
+          premium: 100_000 + i,
+          peak: 30,
+        }),
+      );
+      const { result } = renderHook(() =>
+        useTickerGrouping({
+          items,
+          unfilteredItems: items,
+          sortMode: 'default',
+          extract: (item) => extractMultiStrike(item, items.indexOf(item)),
+          stormIntensityThreshold: 5,
+        }),
+      );
+      expect(result.current[0]?.conviction).toBe(true);
+      // The past-tense window finds the same cluster.
+      expect(result.current[0]?.wasConvictionAt).toBe(baseMs);
+      expect(result.current[0]?.wasConvictionFireCount).toBe(3);
+    });
+
+    // Owner decision 2026-12-09 ("exclude multi-leg"): the legs of one
+    // multi-leg order are one fire, so one 3-leg order is not a cluster. The
+    // projection carries `anchorLegKind` into the rollup summary; the hook
+    // then reads one distinct-print count for every conviction path.
+    describe('multi-leg orders count as one fire', () => {
+      // 09:30 CT, before the strong tier's PM cutoff, with cheap entries: a
+      // cluster that counts as conviction here is also strong conviction.
+      const baseMs = Date.parse('2026-05-08T14:30:00Z');
+      const printAt = (
+        ms: number,
+        premium: number,
+        anchorLegKind: AnchorLegKind,
+      ) =>
+        fix({
+          ticker: 'MSFT',
+          side: 'put',
+          ms,
+          premium,
+          entryPrice: 0.5,
+          anchorLegKind,
+        });
+      const legAt = (ms: number, premium: number) =>
+        printAt(ms, premium, 'multi_leg');
+
+      // Two multi-leg orders (two legs each) plus one single fire: five rows
+      // but three prints, inside six minutes.
+      const twoOrdersAndASingle = () => [
+        legAt(baseMs, 100_000),
+        legAt(baseMs, 100_001),
+        legAt(baseMs + 120_000, 100_002),
+        legAt(baseMs + 120_000, 100_003),
+        printAt(baseMs + 360_000, 100_004, 'single'),
+      ];
+
+      function group(items: Fix[], withUnfiltered = true) {
+        const { result } = renderHook(() =>
+          useTickerGrouping({
+            items,
+            ...(withUnfiltered && { unfilteredItems: items }),
+            sortMode: 'default',
+            extract: (item) => extractMultiStrike(item, items.indexOf(item)),
+            stormIntensityThreshold: 5,
+          }),
+        );
+        return result.current[0];
+      }
+
+      it('is not conviction for one 3-leg order in one instant, and finds no window', () => {
+        const g = group([
+          legAt(baseMs, 100_000),
+          legAt(baseMs, 100_001),
+          legAt(baseMs, 100_002),
+        ]);
+        expect(g?.conviction).toBe(false);
+        expect(g?.strongConviction).toBe(false);
+        expect(g?.wasConvictionAt).toBeNull();
+        expect(g?.wasConvictionFireCount).toBe(0);
+      });
+
+      it('is conviction, and strong conviction, for two multi-leg orders plus one single fire, counting 3 fires in the window', () => {
+        const g = group(twoOrdersAndASingle());
+        expect(g?.conviction).toBe(true);
+        expect(g?.strongConviction).toBe(true);
+        expect(g?.wasConvictionAt).toBe(baseMs);
+        expect(g?.wasConvictionFireCount).toBe(3);
+      });
+
+      it('applies the same count to the displayed set when unfilteredItems is omitted', () => {
+        const oneOrder = group(
+          [
+            legAt(baseMs, 100_000),
+            legAt(baseMs, 100_001),
+            legAt(baseMs, 100_002),
+          ],
+          false,
+        );
+        expect(oneOrder?.conviction).toBe(false);
+        expect(oneOrder?.strongConviction).toBe(false);
+
+        const mixed = group(twoOrdersAndASingle(), false);
+        expect(mixed?.conviction).toBe(true);
+        expect(mixed?.strongConviction).toBe(true);
+      });
     });
 
     it('drops conviction when unfilteredItems is omitted (back-compat)', () => {

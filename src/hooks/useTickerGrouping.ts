@@ -79,7 +79,9 @@ export interface TickerGroup<T> {
   /**
    * Fire count inside the qualifying past-conviction window. 0 when
    * `wasConvictionAt` is null. Surfaces in the "was ✦ HH:MM (Nf)"
-   * tooltip.
+   * tooltip. It counts distinct prints, like the live conviction test:
+   * the legs of one multi-leg order count once, so the pill can read
+   * fewer fires than the rows listed in the window.
    */
   wasConvictionFireCount: number;
   /**
@@ -167,6 +169,7 @@ export function useTickerGrouping<T>(
         strongConviction: boolean;
         storm: boolean;
         wasConvictionAt: number | null;
+        // Distinct prints in the window (a multi-leg order's legs count once).
         wasConvictionFireCount: number;
         clusterStrikes: number;
       }
@@ -192,12 +195,8 @@ export function useTickerGrouping<T>(
           0,
         );
         unfilteredFlags.set(ticker, {
-          conviction: isHighConviction(agg, list.length),
-          strongConviction: isStrongConviction(
-            agg,
-            list.length,
-            rollupSummaries,
-          ),
+          conviction: isHighConviction(agg),
+          strongConviction: isStrongConviction(agg, rollupSummaries),
           storm: isBurstStorm(agg, list.length, stormIntensityThreshold),
           wasConvictionAt: window?.firstFireMs ?? null,
           wasConvictionFireCount: window?.fireCount ?? 0,
@@ -258,11 +257,10 @@ export function useTickerGrouping<T>(
       return {
         ticker,
         items: orderedItems,
-        conviction:
-          unfiltered?.conviction ?? isHighConviction(agg, orderedItems.length),
+        conviction: unfiltered?.conviction ?? isHighConviction(agg),
         strongConviction:
           unfiltered?.strongConviction ??
-          isStrongConviction(agg, orderedItems.length, rollupSummaries),
+          isStrongConviction(agg, rollupSummaries),
         storm:
           unfiltered?.storm ??
           isBurstStorm(agg, orderedItems.length, stormIntensityThreshold),

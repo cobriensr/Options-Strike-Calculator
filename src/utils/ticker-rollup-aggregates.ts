@@ -8,6 +8,8 @@
  * minimal — only the fields needed by the five chips.
  */
 
+import type { AnchorLegKind } from '../types/spread-legs.js';
+import { compactMagnitude, ROUNDED_TO_ZERO } from './compact-figure.js';
 import { getCTTime } from './timezone.js';
 
 export interface RollupAlertSummary {
@@ -48,6 +50,24 @@ export interface RollupAlertSummary {
    * (entry × size × 100, an aggregate $ figure).
    */
   entryPrice?: number | null;
+  /**
+   * Exchange trade-code kind of the fire's anchor print. The legs of one
+   * multi-leg order each arrive as their own fire, so `multi_leg` rows that
+   * share a `triggeredAt` instant count as ONE print in
+   * {@link RollupAggregates.printCount}, the count every conviction predicate
+   * reads (owner decision 2026-12-09: exclude multi-leg). `single`,
+   * `stock_tied` and null/absent rows count one each.
+   *
+   * Neither feed exposes an anchor-print or order id. Both do carry a leg set
+   * (`LotteryFire.spreadLeg.legs`, `SilentBoomAlert.spreadLegs`), and the key
+   * leaves it out on purpose: the instant can only merge prints, so at worst
+   * it undercounts, while a leg set that differs between the legs of one
+   * order would split that order and bring back the over-count. Two known
+   * limits: Silent Boom's `triggeredAt` is the 5-minute `bucketCt`, so all
+   * `multi_leg` alerts of a ticker in one bucket count as one; and Lottery
+   * legs merge only when their latest fires share the exact trigger instant.
+   */
+  anchorLegKind?: AnchorLegKind | null;
 }
 
 export type Bias = 'bull' | 'bear' | 'mixed';
@@ -60,7 +80,20 @@ export type TideAggregate =
 export interface RollupAggregates {
   bias: Bias | null;
   tide: TideAggregate;
-  /** Null when count < 2 (no spread to measure). */
+  /**
+   * Distinct prints behind the rows: every row counts one, except that
+   * `multi_leg` rows sharing one `triggeredAt` instant count one together
+   * (they are the legs of one order). Equals the row count when no row is
+   * `multi_leg`. {@link isHighConviction}, {@link isStrongConviction} and
+   * {@link findEarliestConvictionWindow} all read this, so one number decides
+   * whether a cluster has enough fires; `spreadMinutes` still uses every row.
+   */
+  printCount: number;
+  /**
+   * Minutes from the first to the last fire. Null when fewer than two rows
+   * have a parseable timestamp (no spread to measure); 0 when they share one
+   * instant.
+   */
   spreadMinutes: number | null;
   gatedCount: number;
   /**
@@ -92,6 +125,7 @@ export function computeRollupAggregates(
       bias: null,
       tide: { dir: 'unknown', align: 'unknown' },
       flow: { dir: 'unknown', align: 'unknown' },
+      printCount: 0,
       spreadMinutes: null,
       gatedCount: 0,
       strikeRange: null,
@@ -113,12 +147,32 @@ export function computeRollupAggregates(
     bias,
     tide,
     flow,
+    printCount: countPrints(rows),
     spreadMinutes,
     gatedCount,
     strikeRange,
     totalPremium,
     maxIntensity,
   };
+}
+
+/**
+ * Distinct prints among `rows`. The legs of one multi-leg order each arrive as
+ * a separate fire at the same instant, so `multi_leg` rows collapse by parsed
+ * instant (epoch ms, so "…:30Z" and "…:30.000+00:00" are one instant). Every
+ * other row counts one, and so does a `multi_leg` row whose stamp does not
+ * parse: with no instant it cannot be shown to share a print with another row.
+ */
+function countPrints(rows: readonly RollupAlertSummary[]): number {
+  let prints = 0;
+  const multiLegInstants = new Set<number>();
+  for (const r of rows) {
+    const ms =
+      r.anchorLegKind === 'multi_leg' ? Date.parse(r.triggeredAt) : Number.NaN;
+    if (Number.isFinite(ms)) multiLegInstants.add(ms);
+    else prints += 1;
+  }
+  return prints + multiLegInstants.size;
 }
 
 function computeMaxIntensity(
@@ -203,21 +257,27 @@ function computeFlow(
   return computeDirAlignment(rows, bias, (r) => r.tickerNetFlowAtFire);
 }
 
+/**
+ * Minutes from the first to the last parseable `triggeredAt`, rounded to the
+ * nearest minute. Null only when fewer than two rows carry a parseable stamp
+ * (one stamp has no spread to measure). Two stamps that agree give 0: a
+ * cluster that fired in one second is the tightest cluster there is, so it
+ * passes the high-conviction spread test (owner decision 2026-12-09).
+ */
 function computeSpreadMinutes(
   rows: readonly RollupAlertSummary[],
 ): number | null {
-  if (rows.length < 2) return null;
   let min = Number.POSITIVE_INFINITY;
   let max = Number.NEGATIVE_INFINITY;
+  let parseable = 0;
   for (const r of rows) {
     const t = Date.parse(r.triggeredAt);
     if (!Number.isFinite(t)) continue;
+    parseable += 1;
     if (t < min) min = t;
     if (t > max) max = t;
   }
-  if (!Number.isFinite(min) || !Number.isFinite(max) || max === min) {
-    return null;
-  }
+  if (parseable < 2) return null;
   return Math.round((max - min) / 60_000);
 }
 
@@ -281,12 +341,13 @@ export const HIGH_CONVICTION_MIN_FIRES = 3;
  * window. Tide alignment is intentionally NOT required — trader
  * judgment from the 2026-05-15 scoping is that it's not load-bearing
  * for the conviction read.
+ *
+ * "Fires" is `agg.printCount`: the legs of one multi-leg order are one fire,
+ * so a single 3-leg order on two strikes is not a cluster (owner decision
+ * 2026-12-09). The spread still runs from the first to the last of every row.
  */
-export function isHighConviction(
-  agg: RollupAggregates,
-  fireCount: number,
-): boolean {
-  if (fireCount < HIGH_CONVICTION_MIN_FIRES) return false;
+export function isHighConviction(agg: RollupAggregates): boolean {
+  if (agg.printCount < HIGH_CONVICTION_MIN_FIRES) return false;
   if (agg.bias === null || agg.bias === 'mixed') return false;
   if (agg.strikeRange === null) return false;
   if (agg.spreadMinutes === null) return false;
@@ -328,10 +389,9 @@ export const STRONG_CONVICTION_PM_START_CT_HOUR = 12.5;
  */
 export function isStrongConviction(
   agg: RollupAggregates,
-  fireCount: number,
   rows: readonly RollupAlertSummary[],
 ): boolean {
-  if (!isHighConviction(agg, fireCount)) return false;
+  if (!isHighConviction(agg)) return false;
   for (const r of rows) {
     if (r.entryPrice == null || !Number.isFinite(r.entryPrice)) return false;
     if (r.entryPrice > STRONG_CONVICTION_MAX_ENTRY) return false;
@@ -356,7 +416,10 @@ export const STRONG_CONVICTION_BADGE_LABEL = '✦✦ conviction';
 export interface ConvictionWindow {
   /** Epoch ms of the FIRST fire in the qualifying window. */
   firstFireMs: number;
-  /** Number of fires inside the qualifying window. */
+  /**
+   * Number of fires inside the qualifying window, counted the way the live
+   * badge counts them: the legs of one multi-leg order are one fire.
+   */
   fireCount: number;
 }
 
@@ -391,7 +454,6 @@ export function findEarliestConvictionWindow(
     const ms = Date.parse(r.triggeredAt);
     if (Number.isFinite(ms)) stamped.push({ row: r, ms });
   }
-  if (stamped.length < HIGH_CONVICTION_MIN_FIRES) return null;
   stamped.sort((a, b) => a.ms - b.ms);
 
   const windowMs = HIGH_CONVICTION_MAX_SPREAD_MINUTES * 60_000;
@@ -411,14 +473,12 @@ export function findEarliestConvictionWindow(
     ) {
       hi += 1;
     }
-    const count = hi - lo + 1;
-    if (count < HIGH_CONVICTION_MIN_FIRES) continue;
     const slice = stamped.slice(lo, hi + 1).map((s) => s.row);
     const subAgg = computeRollupAggregates(slice);
-    if (isHighConviction(subAgg, count)) {
+    if (isHighConviction(subAgg)) {
       return {
         firstFireMs: stamped[lo]!.ms,
-        fireCount: count,
+        fireCount: subAgg.printCount,
       };
     }
   }
@@ -451,6 +511,10 @@ export const BURST_STORM_MIN_PREMIUM = 500_000;
  *
  * Intentionally independent of conviction — both badges can fire on
  * the same ticker. Conviction says "clean"; storm says "loud."
+ *
+ * `fireCount` counts rows, so each leg of a multi-leg order counts on its
+ * own here (owner decision 2026-12-09: the storm badge stays on rows;
+ * conviction reads `printCount`).
  */
 export function isBurstStorm(
   agg: RollupAggregates,
@@ -489,12 +553,14 @@ export const BURST_STORM_BADGE_LABEL = '⚡ storm';
  * Distinct from `LotteryRow.formatPremium` (which is signed and
  * intended for NCP/NPP deltas). Keep the name explicit to avoid the
  * two converging by accident.
+ *
+ * The unit and the sign come from the figure as it prints, not from the raw
+ * amount: 999,999 rounds to 1000 at whole K, so it prints "$1.0M" (never
+ * "$1000K"), 999.5 prints "$1K", and an amount that rounds to $0 has no sign.
  */
 export function formatPremiumAmount(dollars: number): string {
   if (!Number.isFinite(dollars)) return '$—';
-  const sign = dollars < 0 ? '-' : '';
-  const abs = Math.abs(dollars);
-  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `${sign}$${Math.round(abs / 1_000)}K`;
-  return `${sign}$${Math.round(abs)}`;
+  const magnitude = compactMagnitude(Math.abs(dollars), 0, 1);
+  const sign = dollars < 0 && magnitude !== ROUNDED_TO_ZERO ? '-' : '';
+  return `${sign}$${magnitude}`;
 }

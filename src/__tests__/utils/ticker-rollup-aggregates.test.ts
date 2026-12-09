@@ -43,6 +43,135 @@ describe('computeRollupAggregates', () => {
     expect(agg.strikeRange).toBeNull();
     expect(agg.totalPremium).toBeNull();
     expect(agg.maxIntensity).toBeNull();
+    expect(agg.printCount).toBe(0);
+  });
+
+  // Owner decision 2026-12-09 ("exclude multi-leg"): the legs of one
+  // multi-leg order are one fire for the conviction tests. The rows carry no
+  // order or anchor-print id, so the key is `anchorLegKind === 'multi_leg'`
+  // plus the same `triggeredAt`; every other row is a fire of its own.
+  describe('printCount', () => {
+    const SECOND = '2026-05-15T13:30:00Z';
+
+    it('counts every row once when none is a multi-leg leg', () => {
+      const agg = computeRollupAggregates([
+        makeRow({ strike: 100, triggeredAt: SECOND }),
+        makeRow({ strike: 105, triggeredAt: SECOND, anchorLegKind: 'single' }),
+        makeRow({
+          strike: 110,
+          triggeredAt: SECOND,
+          anchorLegKind: 'stock_tied',
+        }),
+        makeRow({ strike: 115, triggeredAt: SECOND, anchorLegKind: null }),
+      ]);
+      expect(agg.printCount).toBe(4);
+    });
+
+    it('counts the legs of one multi-leg print (one instant) as one fire', () => {
+      const agg = computeRollupAggregates([
+        makeRow({
+          strike: 100,
+          triggeredAt: SECOND,
+          anchorLegKind: 'multi_leg',
+        }),
+        makeRow({
+          strike: 105,
+          triggeredAt: SECOND,
+          anchorLegKind: 'multi_leg',
+        }),
+        makeRow({
+          strike: 110,
+          triggeredAt: SECOND,
+          anchorLegKind: 'multi_leg',
+        }),
+      ]);
+      expect(agg.printCount).toBe(1);
+    });
+
+    it('counts multi-leg prints at different instants as separate fires', () => {
+      const agg = computeRollupAggregates([
+        makeRow({
+          strike: 100,
+          triggeredAt: SECOND,
+          anchorLegKind: 'multi_leg',
+        }),
+        makeRow({
+          strike: 105,
+          triggeredAt: SECOND,
+          anchorLegKind: 'multi_leg',
+        }),
+        makeRow({
+          strike: 100,
+          triggeredAt: '2026-05-15T13:31:00Z',
+          anchorLegKind: 'multi_leg',
+        }),
+      ]);
+      expect(agg.printCount).toBe(2);
+    });
+
+    it('keeps the key at the millisecond: two multi-leg rows 1 ms apart are two prints', () => {
+      // The key is the exact instant, so legs merge only when their stamps
+      // match to the millisecond. A key cut to the second or the minute
+      // would merge these.
+      const agg = computeRollupAggregates([
+        makeRow({
+          strike: 100,
+          triggeredAt: '2026-05-15T13:30:00.000Z',
+          anchorLegKind: 'multi_leg',
+        }),
+        makeRow({
+          strike: 105,
+          triggeredAt: '2026-05-15T13:30:00.001Z',
+          anchorLegKind: 'multi_leg',
+        }),
+      ]);
+      expect(agg.printCount).toBe(2);
+    });
+
+    it('reads the instant, not the text: one second written two ways is one print', () => {
+      const agg = computeRollupAggregates([
+        makeRow({
+          strike: 100,
+          triggeredAt: '2026-05-15T13:30:00Z',
+          anchorLegKind: 'multi_leg',
+        }),
+        makeRow({
+          strike: 105,
+          triggeredAt: '2026-05-15T13:30:00.000Z',
+          anchorLegKind: 'multi_leg',
+        }),
+      ]);
+      expect(agg.printCount).toBe(1);
+    });
+
+    it('does not fold a single fire into a multi-leg print at the same instant', () => {
+      const agg = computeRollupAggregates([
+        makeRow({
+          strike: 100,
+          triggeredAt: SECOND,
+          anchorLegKind: 'multi_leg',
+        }),
+        makeRow({
+          strike: 105,
+          triggeredAt: SECOND,
+          anchorLegKind: 'multi_leg',
+        }),
+        makeRow({ strike: 110, triggeredAt: SECOND, anchorLegKind: 'single' }),
+      ]);
+      expect(agg.printCount).toBe(2);
+    });
+
+    it('counts a multi-leg row with an unparseable triggeredAt as its own fire', () => {
+      const agg = computeRollupAggregates([
+        makeRow({ triggeredAt: 'not-a-date', anchorLegKind: 'multi_leg' }),
+        makeRow({
+          strike: 105,
+          triggeredAt: 'not-a-date',
+          anchorLegKind: 'multi_leg',
+        }),
+      ]);
+      expect(agg.printCount).toBe(2);
+    });
   });
 
   describe('bias', () => {
@@ -137,10 +266,47 @@ describe('computeRollupAggregates', () => {
       expect(agg.spreadMinutes).toBeNull();
     });
 
-    it('null when all timestamps are identical', () => {
+    // Owner decision 2026-12-09: a cluster that fired in one second is the
+    // tightest cluster there is, so its spread is 0, not "no spread to
+    // measure". (This test pinned `null` for identical timestamps before.)
+    it('0 when all timestamps are identical', () => {
       const agg = computeRollupAggregates([
         makeRow({ triggeredAt: '2026-05-15T13:30:00Z' }),
         makeRow({ triggeredAt: '2026-05-15T13:30:00Z', strike: 105 }),
+      ]);
+      expect(agg.spreadMinutes).toBe(0);
+    });
+
+    it('0 for two fires a few seconds apart (rounds to the nearest minute)', () => {
+      const agg = computeRollupAggregates([
+        makeRow({ triggeredAt: '2026-05-15T13:30:00Z' }),
+        makeRow({ triggeredAt: '2026-05-15T13:30:20Z', strike: 105 }),
+      ]);
+      expect(agg.spreadMinutes).toBe(0);
+    });
+
+    it('0 for a same-second pair beside an unparseable row (two parseable stamps are enough)', () => {
+      const agg = computeRollupAggregates([
+        makeRow({ triggeredAt: 'not-a-date' }),
+        makeRow({ triggeredAt: '2026-05-15T13:30:00Z', strike: 105 }),
+        makeRow({ triggeredAt: '2026-05-15T13:30:00Z', strike: 110 }),
+      ]);
+      expect(agg.spreadMinutes).toBe(0);
+    });
+
+    it('null when no two rows have a parseable timestamp', () => {
+      const agg = computeRollupAggregates([
+        makeRow({ triggeredAt: 'not-a-date' }),
+        makeRow({ triggeredAt: '', strike: 105 }),
+        makeRow({ triggeredAt: '2026-05-15T13:30:00Z', strike: 110 }),
+      ]);
+      expect(agg.spreadMinutes).toBeNull();
+    });
+
+    it('null for no parseable timestamp at all', () => {
+      const agg = computeRollupAggregates([
+        makeRow({ triggeredAt: 'not-a-date' }),
+        makeRow({ triggeredAt: 'also-bad', strike: 105 }),
       ]);
       expect(agg.spreadMinutes).toBeNull();
     });
@@ -153,12 +319,44 @@ describe('computeRollupAggregates', () => {
       expect(agg.spreadMinutes).toBe(8);
     });
 
+    it.each([
+      ['2026-05-15T13:30:29Z', 0],
+      ['2026-05-15T13:30:30Z', 1],
+      ['2026-05-15T13:31:29Z', 1],
+      ['2026-05-15T13:31:30Z', 2],
+    ])(
+      'a last fire at %s gives a spread of %i min (nearest minute)',
+      (last, minutes) => {
+        const agg = computeRollupAggregates([
+          makeRow({ triggeredAt: '2026-05-15T13:30:00Z' }),
+          makeRow({ triggeredAt: last, strike: 105 }),
+        ]);
+        expect(agg.spreadMinutes).toBe(minutes);
+      },
+    );
+
+    it('is the same whichever order the rows arrive in', () => {
+      const early = makeRow({ triggeredAt: '2026-05-15T13:30:00Z' });
+      const mid = makeRow({
+        triggeredAt: '2026-05-15T13:34:00Z',
+        strike: 105,
+      });
+      const late = makeRow({
+        triggeredAt: '2026-05-15T13:38:00Z',
+        strike: 110,
+      });
+      expect(computeRollupAggregates([early, mid, late]).spreadMinutes).toBe(8);
+      expect(computeRollupAggregates([late, mid, early]).spreadMinutes).toBe(8);
+      expect(computeRollupAggregates([mid, late, early]).spreadMinutes).toBe(8);
+    });
+
     it('ignores invalid timestamps', () => {
       const agg = computeRollupAggregates([
         makeRow({ triggeredAt: 'not-a-date' }),
         makeRow({ triggeredAt: '2026-05-15T13:30:00Z', strike: 105 }),
       ]);
-      // Only one valid timestamp remains → no spread.
+      // Only one valid timestamp remains → no spread (a single stamp, not
+      // two stamps that agree).
       expect(agg.spreadMinutes).toBeNull();
     });
   });
@@ -285,6 +483,8 @@ describe('computeRollupAggregates', () => {
 
 describe('formatSpreadDuration', () => {
   it('renders minutes when ≤ 60', () => {
+    // A same-second cluster has spread 0 (owner decision 2026-12-09).
+    expect(formatSpreadDuration(0)).toBe('Δ 0min');
     expect(formatSpreadDuration(8)).toBe('Δ 8min');
     expect(formatSpreadDuration(60)).toBe('Δ 60min');
   });
@@ -450,7 +650,29 @@ describe('formatPremiumAmount', () => {
   it('uses K abbreviation between 1K and 1M', () => {
     expect(formatPremiumAmount(58_051)).toBe('$58K');
     expect(formatPremiumAmount(1_000)).toBe('$1K');
-    expect(formatPremiumAmount(999_999)).toBe('$1000K');
+    expect(formatPremiumAmount(999_499)).toBe('$999K');
+  });
+
+  // The unit, the sign and the zero are read from the figure as it prints
+  // (repo-wide call 6): 999,999 rounds to 1000 at whole K, so it prints in
+  // M, never "$1000K"; an amount that rounds to $0 has no sign.
+  it.each([
+    [999_500, '$1.0M'],
+    [999_999, '$1.0M'],
+    [1_000_000, '$1.0M'],
+    [-999_999, '-$1.0M'],
+    [999_499, '$999K'],
+    [-999_499, '-$999K'],
+    [999.5, '$1K'],
+    [999.49, '$999'],
+    [-999.5, '-$1K'],
+    [0.4, '$0'],
+    [-0.4, '$0'],
+    [-0, '$0'],
+    [0.5, '$1'],
+    [-0.5, '-$1'],
+  ])('prints %f as %s', (dollars, printed) => {
+    expect(formatPremiumAmount(dollars)).toBe(printed);
   });
 
   it('uses M abbreviation at or above 1M with one decimal', () => {
@@ -503,7 +725,7 @@ describe('isHighConviction', () => {
       }),
     ];
     const agg = computeRollupAggregates(rows);
-    expect(isHighConviction(agg, rows.length)).toBe(true);
+    expect(isHighConviction(agg)).toBe(true);
   });
 
   // SNDK rejection from 2026-05-15: 5 fires but a 1295P among 4 calls.
@@ -536,7 +758,111 @@ describe('isHighConviction', () => {
       }),
     ];
     const agg = computeRollupAggregates(rows);
-    expect(isHighConviction(agg, rows.length)).toBe(false);
+    expect(isHighConviction(agg)).toBe(false);
+  });
+
+  // Owner decision 2026-12-09: fires that all land in the same second are the
+  // tightest possible cluster, so they count (spread 0 <= 15).
+  it('accepts a same-second cluster (spread 0)', () => {
+    const rows = [
+      makeRow({ strike: 100, triggeredAt: '2026-05-15T13:30:00Z' }),
+      makeRow({ strike: 105, triggeredAt: '2026-05-15T13:30:00Z' }),
+      makeRow({ strike: 110, triggeredAt: '2026-05-15T13:30:00Z' }),
+    ];
+    const agg = computeRollupAggregates(rows);
+    expect(agg.spreadMinutes).toBe(0);
+    expect(isHighConviction(agg)).toBe(true);
+  });
+
+  // Owner decision 2026-12-09 ("exclude multi-leg"): the legs of one
+  // multi-leg order are ONE fire, so a single 3-leg order cannot earn the
+  // badge on its own (3 rows, 2+ strikes, one second: it met every condition
+  // once the same-second cluster counted).
+  describe('multi-leg orders count as one fire', () => {
+    const SECOND = '2026-05-15T13:30:00Z';
+    const leg = (strike: number, over: Partial<RollupAlertSummary> = {}) =>
+      makeRow({
+        strike,
+        triggeredAt: SECOND,
+        anchorLegKind: 'multi_leg',
+        ...over,
+      });
+
+    it('rejects one 3-leg multi-leg print on three strikes in one second', () => {
+      const agg = computeRollupAggregates([leg(100), leg(105), leg(110)]);
+      expect(agg.spreadMinutes).toBe(0);
+      expect(agg.strikeRange).not.toBeNull();
+      expect(agg.bias).toBe('bull');
+      expect(isHighConviction(agg)).toBe(false);
+    });
+
+    it('accepts three separate single fires in one second', () => {
+      const rows = [100, 105, 110].map((strike) =>
+        makeRow({ strike, triggeredAt: SECOND, anchorLegKind: 'single' }),
+      );
+      expect(isHighConviction(computeRollupAggregates(rows))).toBe(true);
+    });
+
+    it('accepts three stock-tied fires in one second (each is its own fire)', () => {
+      const rows = [100, 105, 110].map((strike) =>
+        makeRow({ strike, triggeredAt: SECOND, anchorLegKind: 'stock_tied' }),
+      );
+      expect(isHighConviction(computeRollupAggregates(rows))).toBe(true);
+    });
+
+    it('accepts two multi-leg prints plus one single fire (three distinct prints)', () => {
+      const rows = [
+        leg(100),
+        leg(105),
+        leg(110, { triggeredAt: '2026-05-15T13:32:00Z' }),
+        leg(115, { triggeredAt: '2026-05-15T13:32:00Z' }),
+        makeRow({
+          strike: 120,
+          triggeredAt: '2026-05-15T13:34:00Z',
+          anchorLegKind: 'single',
+        }),
+      ];
+      const agg = computeRollupAggregates(rows);
+      expect(agg.printCount).toBe(3);
+      expect(agg.spreadMinutes).toBe(4);
+      expect(isHighConviction(agg)).toBe(true);
+    });
+
+    it('rejects two 2-leg multi-leg prints (four rows, two fires)', () => {
+      const rows = [
+        leg(100),
+        leg(105),
+        leg(110, { triggeredAt: '2026-05-15T13:32:00Z' }),
+        leg(115, { triggeredAt: '2026-05-15T13:32:00Z' }),
+      ];
+      const agg = computeRollupAggregates(rows);
+      expect(agg.printCount).toBe(2);
+      expect(isHighConviction(agg)).toBe(false);
+    });
+
+    it('still needs a spread within 15 minutes for the prints that count', () => {
+      const rows = [
+        leg(100),
+        leg(105),
+        leg(110, { triggeredAt: '2026-05-15T13:20:00Z' }),
+        makeRow({ strike: 120, triggeredAt: '2026-05-15T13:50:00Z' }),
+      ];
+      const agg = computeRollupAggregates(rows);
+      expect(agg.printCount).toBe(3);
+      expect(agg.spreadMinutes).toBe(30);
+      expect(isHighConviction(agg)).toBe(false);
+    });
+  });
+
+  it('rejects a cluster with only one parseable timestamp (no spread to measure)', () => {
+    const rows = [
+      makeRow({ strike: 100, triggeredAt: '2026-05-15T13:30:00Z' }),
+      makeRow({ strike: 105, triggeredAt: 'not-a-date' }),
+      makeRow({ strike: 110, triggeredAt: 'also-bad' }),
+    ];
+    const agg = computeRollupAggregates(rows);
+    expect(agg.spreadMinutes).toBeNull();
+    expect(isHighConviction(agg)).toBe(false);
   });
 
   it('rejects fewer than 3 fires', () => {
@@ -545,7 +871,17 @@ describe('isHighConviction', () => {
       makeRow({ strike: 105, triggeredAt: '2026-05-15T13:32:00Z' }),
     ];
     const agg = computeRollupAggregates(rows);
-    expect(isHighConviction(agg, rows.length)).toBe(false);
+    expect(isHighConviction(agg)).toBe(false);
+  });
+
+  it('rejects fewer than 3 fires even when they share one second', () => {
+    const rows = [
+      makeRow({ strike: 100, triggeredAt: '2026-05-15T13:30:00Z' }),
+      makeRow({ strike: 105, triggeredAt: '2026-05-15T13:30:00Z' }),
+    ];
+    const agg = computeRollupAggregates(rows);
+    expect(agg.spreadMinutes).toBe(0);
+    expect(isHighConviction(agg)).toBe(false);
   });
 
   it('rejects when only one distinct strike', () => {
@@ -555,7 +891,7 @@ describe('isHighConviction', () => {
       makeRow({ strike: 100, triggeredAt: '2026-05-15T13:34:00Z' }),
     ];
     const agg = computeRollupAggregates(rows);
-    expect(isHighConviction(agg, rows.length)).toBe(false);
+    expect(isHighConviction(agg)).toBe(false);
   });
 
   it('rejects when spread exceeds 15 minutes', () => {
@@ -566,7 +902,7 @@ describe('isHighConviction', () => {
     ];
     const agg = computeRollupAggregates(rows);
     expect(agg.spreadMinutes).toBe(16);
-    expect(isHighConviction(agg, rows.length)).toBe(false);
+    expect(isHighConviction(agg)).toBe(false);
   });
 
   it('accepts exactly 15-minute spread (boundary)', () => {
@@ -577,7 +913,7 @@ describe('isHighConviction', () => {
     ];
     const agg = computeRollupAggregates(rows);
     expect(agg.spreadMinutes).toBe(15);
-    expect(isHighConviction(agg, rows.length)).toBe(true);
+    expect(isHighConviction(agg)).toBe(true);
   });
 
   it('accepts a bearish 3-put cluster', () => {
@@ -602,7 +938,7 @@ describe('isHighConviction', () => {
       }),
     ];
     const agg = computeRollupAggregates(rows);
-    expect(isHighConviction(agg, rows.length)).toBe(true);
+    expect(isHighConviction(agg)).toBe(true);
   });
 
   it('accepts when tide is counter (alignment is not required)', () => {
@@ -628,7 +964,7 @@ describe('isHighConviction', () => {
     ];
     const agg = computeRollupAggregates(rows);
     expect(agg.tide).toEqual({ dir: 'down', align: 'counter' });
-    expect(isHighConviction(agg, rows.length)).toBe(true);
+    expect(isHighConviction(agg)).toBe(true);
   });
 
   it('accepts when tide is unknown (Phase-4 ramp)', () => {
@@ -654,7 +990,23 @@ describe('isHighConviction', () => {
     ];
     const agg = computeRollupAggregates(rows);
     expect(agg.tide).toEqual({ dir: 'unknown', align: 'unknown' });
-    expect(isHighConviction(agg, rows.length)).toBe(true);
+    expect(isHighConviction(agg)).toBe(true);
+  });
+
+  it('rejects when the spread is unknown (fewer than two parseable timestamps)', () => {
+    // Bias, strike range and fire count all pass; only one timestamp parses,
+    // so there is no spread to measure. `null <= 15` is true in JS, so the
+    // null check is what rejects it.
+    const rows = [
+      makeRow({ strike: 100, triggeredAt: '2026-05-15T13:30:00Z' }),
+      makeRow({ strike: 105, triggeredAt: 'not-a-date' }),
+      makeRow({ strike: 110, triggeredAt: 'also-bad' }),
+    ];
+    const agg = computeRollupAggregates(rows);
+    expect(agg.bias).toBe('bull');
+    expect(agg.strikeRange).not.toBeNull();
+    expect(agg.spreadMinutes).toBeNull();
+    expect(isHighConviction(agg)).toBe(false);
   });
 
   it('exports a label constant for chip rendering', () => {
@@ -684,8 +1036,67 @@ describe('isStrongConviction', () => {
       { entryPrice: 0.2 },
     ]);
     const agg = computeRollupAggregates(rows);
-    expect(isHighConviction(agg, rows.length)).toBe(true);
-    expect(isStrongConviction(agg, rows.length, rows)).toBe(true);
+    expect(isHighConviction(agg)).toBe(true);
+    expect(isStrongConviction(agg, rows)).toBe(true);
+  });
+
+  it('accepts a cheap, pre-PM cluster that fired in one second', () => {
+    const sameSecond = '2026-05-15T13:30:00Z';
+    const rows = cluster([
+      { entryPrice: 0.3, triggeredAt: sameSecond },
+      { entryPrice: 0.45, triggeredAt: sameSecond },
+      { entryPrice: 0.2, triggeredAt: sameSecond },
+    ]);
+    const agg = computeRollupAggregates(rows);
+    expect(agg.spreadMinutes).toBe(0);
+    expect(isHighConviction(agg)).toBe(true);
+    expect(isStrongConviction(agg, rows)).toBe(true);
+  });
+
+  describe('multi-leg orders count as one fire (owner decision 2026-12-09)', () => {
+    const cheap = (over: Partial<RollupAlertSummary>) =>
+      makeRow({ optionType: 'C', entryPrice: 0.3, ...over });
+
+    it('rejects one cheap, pre-PM 3-leg multi-leg print', () => {
+      const rows = [100, 105, 110].map((strike) =>
+        cheap({
+          strike,
+          triggeredAt: '2026-05-15T13:30:00Z',
+          anchorLegKind: 'multi_leg',
+        }),
+      );
+      const agg = computeRollupAggregates(rows);
+      expect(isHighConviction(agg)).toBe(false);
+      expect(isStrongConviction(agg, rows)).toBe(false);
+    });
+
+    it('accepts two cheap multi-leg prints plus one cheap single fire', () => {
+      const rows = [
+        cheap({
+          strike: 100,
+          triggeredAt: '2026-05-15T13:30:00Z',
+          anchorLegKind: 'multi_leg',
+        }),
+        cheap({
+          strike: 105,
+          triggeredAt: '2026-05-15T13:30:00Z',
+          anchorLegKind: 'multi_leg',
+        }),
+        cheap({
+          strike: 110,
+          triggeredAt: '2026-05-15T13:34:00Z',
+          anchorLegKind: 'multi_leg',
+        }),
+        cheap({
+          strike: 115,
+          triggeredAt: '2026-05-15T13:38:00Z',
+          anchorLegKind: 'single',
+        }),
+      ];
+      const agg = computeRollupAggregates(rows);
+      expect(agg.printCount).toBe(3);
+      expect(isStrongConviction(agg, rows)).toBe(true);
+    });
   });
 
   it('rejects when the base conviction predicate fails (only 2 fires)', () => {
@@ -702,7 +1113,7 @@ describe('isStrongConviction', () => {
       }),
     ];
     const agg = computeRollupAggregates(rows);
-    expect(isStrongConviction(agg, rows.length, rows)).toBe(false);
+    expect(isStrongConviction(agg, rows)).toBe(false);
   });
 
   it('rejects when any fire is above the cheap ceiling', () => {
@@ -712,14 +1123,14 @@ describe('isStrongConviction', () => {
       { entryPrice: 0.2 },
     ]);
     const agg = computeRollupAggregates(rows);
-    expect(isHighConviction(agg, rows.length)).toBe(true);
-    expect(isStrongConviction(agg, rows.length, rows)).toBe(false);
+    expect(isHighConviction(agg)).toBe(true);
+    expect(isStrongConviction(agg, rows)).toBe(false);
   });
 
   it('rejects when a fire is missing its entry price', () => {
     const rows = cluster([{ entryPrice: 0.3 }, { entryPrice: null }, {}]);
     const agg = computeRollupAggregates(rows);
-    expect(isStrongConviction(agg, rows.length, rows)).toBe(false);
+    expect(isStrongConviction(agg, rows)).toBe(false);
   });
 
   it('accepts at the cheap-ceiling boundary (entry == $1.00)', () => {
@@ -729,7 +1140,7 @@ describe('isStrongConviction', () => {
       { entryPrice: STRONG_CONVICTION_MAX_ENTRY },
     ]);
     const agg = computeRollupAggregates(rows);
-    expect(isStrongConviction(agg, rows.length, rows)).toBe(true);
+    expect(isStrongConviction(agg, rows)).toBe(true);
   });
 
   it('rejects a PM cluster (>= 12:30 CT)', () => {
@@ -740,8 +1151,8 @@ describe('isStrongConviction', () => {
       { entryPrice: 0.3, triggeredAt: '2026-05-15T18:08:00Z' },
     ]);
     const agg = computeRollupAggregates(rows);
-    expect(isHighConviction(agg, rows.length)).toBe(true);
-    expect(isStrongConviction(agg, rows.length, rows)).toBe(false);
+    expect(isHighConviction(agg)).toBe(true);
+    expect(isStrongConviction(agg, rows)).toBe(false);
   });
 
   it('treats exactly 12:30 CT as PM (excluded)', () => {
@@ -752,7 +1163,7 @@ describe('isStrongConviction', () => {
       { entryPrice: 0.3, triggeredAt: '2026-05-15T17:32:00Z' },
     ]);
     const agg = computeRollupAggregates(rows);
-    expect(isStrongConviction(agg, rows.length, rows)).toBe(false);
+    expect(isStrongConviction(agg, rows)).toBe(false);
   });
 
   it('accepts a cluster ending just before PM (12:29 CT)', () => {
@@ -763,7 +1174,22 @@ describe('isStrongConviction', () => {
       { entryPrice: 0.3, triggeredAt: '2026-05-15T17:29:00Z' },
     ]);
     const agg = computeRollupAggregates(rows);
-    expect(isStrongConviction(agg, rows.length, rows)).toBe(true);
+    expect(isStrongConviction(agg, rows)).toBe(true);
+  });
+
+  it('rejects when a fire has an unparseable triggeredAt, though the base predicate holds', () => {
+    // The unparseable stamp is skipped by the spread (the other two are 8 min
+    // apart), so the cluster is a conviction cluster; the strong tier is
+    // conservative on partial data and fails it at the parse. The second row
+    // is cheap and clean on every other check.
+    const rows = cluster([
+      { entryPrice: 0.3 },
+      { triggeredAt: 'not-a-date' },
+      {},
+    ]);
+    const agg = computeRollupAggregates(rows);
+    expect(isHighConviction(agg)).toBe(true);
+    expect(isStrongConviction(agg, rows)).toBe(false);
   });
 
   it('exposes the canonical constants and label', () => {
@@ -823,6 +1249,72 @@ describe('findEarliestConvictionWindow', () => {
     expect(findEarliestConvictionWindow(rows)).toBeNull();
   });
 
+  it('finds a window made of fires from one second (spread 0)', () => {
+    const rows = [rowAt(0, 100), rowAt(0, 101), rowAt(0, 102)];
+    expect(findEarliestConvictionWindow(rows)).toEqual({
+      firstFireMs: baseMs,
+      fireCount: 3,
+    });
+  });
+
+  // Owner decision 2026-12-09 ("exclude multi-leg"): the legs of one order are
+  // one fire, so the window's fire count is its distinct prints, the number
+  // the conviction test reads.
+  describe('multi-leg orders count as one fire', () => {
+    const leg = (offsetMin: number, strike: number): RollupAlertSummary => ({
+      ...rowAt(offsetMin, strike),
+      anchorLegKind: 'multi_leg',
+    });
+
+    it('finds no window in one 3-leg print', () => {
+      expect(
+        findEarliestConvictionWindow([leg(0, 100), leg(0, 101), leg(0, 102)]),
+      ).toBeNull();
+    });
+
+    it('counts two multi-leg prints plus one single fire as a 3-fire window', () => {
+      const rows = [
+        leg(0, 100),
+        leg(0, 101),
+        leg(2, 102),
+        leg(2, 103),
+        rowAt(6, 104),
+      ];
+      expect(findEarliestConvictionWindow(rows)).toEqual({
+        firstFireMs: baseMs,
+        fireCount: 3,
+      });
+    });
+
+    it('skips an early window of too few prints and returns a later one', () => {
+      // Minutes 0 to 2: two prints in four rows, not enough. From minute 20
+      // there are three prints.
+      const rows = [
+        leg(0, 100),
+        leg(0, 101),
+        leg(2, 102),
+        leg(2, 103),
+        rowAt(20, 104),
+        rowAt(22, 105),
+        rowAt(24, 106),
+      ];
+      expect(findEarliestConvictionWindow(rows)).toEqual({
+        firstFireMs: baseMs + 20 * 60_000,
+        fireCount: 3,
+      });
+    });
+  });
+
+  it('counts a same-second cluster that opens the day inside a longer window', () => {
+    // Three fires in one second, then a fourth 10 minutes on: all four sit
+    // inside 15 minutes, so the window holds all four.
+    const rows = [rowAt(0, 100), rowAt(0, 101), rowAt(0, 102), rowAt(10, 103)];
+    expect(findEarliestConvictionWindow(rows)).toEqual({
+      firstFireMs: baseMs,
+      fireCount: 4,
+    });
+  });
+
   it('sorts unsorted input by timestamp before scanning', () => {
     const rows = [rowAt(6, 102), rowAt(0, 100), rowAt(2, 101)];
     const result = findEarliestConvictionWindow(rows);
@@ -840,6 +1332,31 @@ describe('findEarliestConvictionWindow', () => {
     const result = findEarliestConvictionWindow(rows);
     expect(result?.firstFireMs).toBe(baseMs);
     expect(result?.fireCount).toBe(3);
+  });
+
+  it('returns null when fewer than MIN_FIRES rows have a parseable triggeredAt', () => {
+    // Four rows, so the length check passes, but two stamps do not parse.
+    const unparseable = [
+      makeRow({ triggeredAt: 'not-a-date' }),
+      makeRow({ triggeredAt: 'also-bad' }),
+    ];
+    expect(
+      findEarliestConvictionWindow([
+        ...unparseable,
+        rowAt(0, 100),
+        rowAt(2, 101),
+      ]),
+    ).toBeNull();
+    // A third parseable row turns the same input into a window, so it is the
+    // dropped rows that left it short.
+    expect(
+      findEarliestConvictionWindow([
+        ...unparseable,
+        rowAt(0, 100),
+        rowAt(2, 101),
+        rowAt(6, 102),
+      ]),
+    ).toEqual({ firstFireMs: baseMs, fireCount: 3 });
   });
 
   it('reports the FULL count when the qualifying window spans more than MIN_FIRES', () => {
