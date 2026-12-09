@@ -20,7 +20,11 @@ export interface StructureGradeInput {
   slotSpot: number;
   /** SPX EOD close (15:00 CT). */
   eodClose: number;
-  /** Realized 30-min ATR as % of spot, e.g. 0.003 = 0.3%. */
+  /**
+   * Realized 30-min ATR as % of spot, e.g. 0.003 = 0.3%. 0 means no usable
+   * window (no bars or no range); the debit spreads then use
+   * DIRECTIONAL_ATR_FALLBACK_PCT.
+   */
   atrPct: number;
   /** Playbook gamma floor (downside structural level). */
   gammaFloor: number | null;

@@ -100,19 +100,25 @@ describe('gradeStructure: debit spreads with no prior ATR window', () => {
   });
 });
 
-// A real ATR keeps its 1.0x rule; the fallback must not replace it.
+// A real ATR keeps its 1.0x rule; the fallback must neither replace it nor
+// act as a floor under it. The 0.0003 rows sit below the 0.0006 fallback, so
+// a `Math.max(1 x ATR, fallback)` would fail them.
 describe('gradeStructure: debit spreads with a real ATR', () => {
   it.each([
-    ['debit_call_spread', 0.0009, false],
-    ['debit_call_spread', 0.001, true],
-    ['debit_put_spread', -0.0009, false],
-    ['debit_put_spread', -0.001, true],
+    ['debit_call_spread', 0.001, 0.0009, false],
+    ['debit_call_spread', 0.001, 0.001, true],
+    ['debit_put_spread', 0.001, -0.0009, false],
+    ['debit_put_spread', 0.001, -0.001, true],
+    ['debit_call_spread', 0.0003, 0.0002, false],
+    ['debit_call_spread', 0.0003, 0.0003, true],
+    ['debit_put_spread', 0.0003, -0.0002, false],
+    ['debit_put_spread', 0.0003, -0.0003, true],
   ] as const)(
-    '%s at atrPct 0.001 and return %s grades %s',
-    (structure, eodReturnPct, expected) => {
-      expect(
-        gradeStructure(structure, input({ eodReturnPct, atrPct: 0.001 })),
-      ).toBe(expected);
+    '%s at atrPct %s and return %s grades %s',
+    (structure, atrPct, eodReturnPct, expected) => {
+      expect(gradeStructure(structure, input({ eodReturnPct, atrPct }))).toBe(
+        expected,
+      );
     },
   );
 

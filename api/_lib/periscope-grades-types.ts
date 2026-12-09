@@ -36,7 +36,7 @@ import { z } from 'zod';
  *      pre-09:00 CT ATR window is thinner. A trade that runs to the close
  *      exits at the 14:59 CT bar. Debit spreads use the fixed 0.06% fallback
  *      (`DIRECTIONAL_ATR_FALLBACK_PCT`) when the prior 30-min window has no
- *      bars.
+ *      bars or no range (ATR = 0).
  */
 export const GRADER_VERSION = 3 as const;
 
@@ -180,11 +180,12 @@ export const GRADER_THRESHOLDS = {
   /** Directional structure ATR multiple required to count as correct. */
   DIRECTIONAL_ATR_MULT: 1.0,
   /**
-   * Debit-spread move required when the slot's prior ATR window has no bars
-   * (atrPct = 0), used in place of `DIRECTIONAL_ATR_MULT * atrPct`. It is the
-   * median 1-min range/close of SPX regular bars 09:30-10:00 ET over 69
-   * sessions, 2026-09-01..2026-12-08 (p25 0.046%, p75 0.094%), so it stands in
-   * for the window it replaces on the same scale.
+   * Debit-spread move required when the slot's prior ATR window has no bars or
+   * no range (atrPct = 0), used in place of `DIRECTIONAL_ATR_MULT * atrPct`.
+   * It is the median, across 69 sessions (2026-09-01..2026-12-08), of each
+   * session's mean 1-min (high-low)/close over SPX regular bars 09:30-10:00 ET
+   * (p25 0.046%, p75 0.094%), so it stands in for the window it replaces on
+   * the same scale.
    */
   DIRECTIONAL_ATR_FALLBACK_PCT: 0.0006, // 0.06%
   /** ATR window in minutes prior to slot, computed from SPX 1m. */

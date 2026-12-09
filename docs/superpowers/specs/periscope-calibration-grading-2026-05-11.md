@@ -351,6 +351,7 @@ For each `recommended` and `avoid` entry, apply:
   window (favorable for long puts).
 - `debit_call_spread`: correct when spot rises ≥ 1× ATR within EOD
   window.
+  As built (2026-12-09): when the prior 30-min window has no bars or no range (ATR = 0), debit spreads use a fixed 0.06% threshold (GRADER_THRESHOLDS.DIRECTIONAL_ATR_FALLBACK_PCT, grader v3).
 - `broken_wing_butterfly`: correct when spot pins within
   ±10pt of magnet at EOD (BWB benefits from pin).
 - `iron_condor`: correct when spot stays inside
@@ -371,6 +372,8 @@ ATR computed from SPX 1m candles over the prior 30 min at slot time
 (rough intraday volatility proxy). If a structure name appears that
 isn't in this list, grade as `null` (unknown) so it's surfaced
 without polluting accuracy metrics.
+
+As built (2026-12-09): when the prior 30-min window has no bars or no range (ATR = 0), debit spreads use a fixed 0.06% threshold (GRADER_THRESHOLDS.DIRECTIONAL_ATR_FALLBACK_PCT, grader v3).
 
 ## Cost
 
