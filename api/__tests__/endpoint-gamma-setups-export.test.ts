@@ -213,6 +213,48 @@ describe('GET /api/gamma-setups/export', () => {
     expect(res._body).toContain('"a,b ""quoted""\nmultiline"');
   });
 
+  it('writes a null column as an empty cell, not the text "null"', async () => {
+    vi.mocked(loadFiresForExport).mockResolvedValueOnce([
+      makeRow({ ret_30m: null }),
+    ]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { from: '2026-05-01', to: '2026-05-21' },
+      }),
+      res,
+    );
+
+    const [header, row, ...rest] = res._body.split('\n');
+    expect(rest).toEqual([]);
+    expect(header).toBe(
+      'id,fired_at,signal_type,confidence_tier,spot_at_fire,node_strike,ret_30m',
+    );
+    // ret_30m is the last column: the row ends in a comma and an empty cell.
+    expect(row).toBe(
+      '1,2026-05-21T14:30:00.000Z,e1_long_call,MEDIUM,7401.25,7400,',
+    );
+  });
+
+  it('writes cells through the shared helper: a carriage return is quoted and an object is its JSON text', async () => {
+    vi.mocked(loadFiresForExport).mockResolvedValueOnce([
+      makeRow({ notes: 'a\rb', extra: { k: 'v,1' } }),
+    ]);
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query: { from: '2026-05-01', to: '2026-05-21' },
+      }),
+      res,
+    );
+
+    expect(res._body.split('\n')[1]).toBe(
+      '1,2026-05-21T14:30:00.000Z,e1_long_call,MEDIUM,7401.25,7400,0.0012,"a\rb","{""k"":""v,1""}"',
+    );
+  });
+
   it('falls back to defaults for malformed dates without raising', async () => {
     vi.mocked(loadFiresForExport).mockResolvedValueOnce([]);
     const res = mockResponse();

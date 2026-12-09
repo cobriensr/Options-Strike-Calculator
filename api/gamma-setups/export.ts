@@ -23,6 +23,7 @@ import { getDb } from '../_lib/db.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 import { sendDbErrorResponse } from '../_lib/transient-db-response.js';
 import { guardOwnerOrGuestEndpoint } from '../_lib/api-helpers.js';
+import { csvField } from '../_lib/csv-field.js';
 import { loadFiresForExport } from '../_lib/gamma-stats.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
 
@@ -56,16 +57,6 @@ function normalizeRow(row: Record<string, unknown>): Record<string, unknown> {
     }
   }
   return out;
-}
-
-/** Escape one CSV field per RFC 4180 (quote when needed, double inner quotes). */
-function csvField(val: unknown): string {
-  if (val == null) return '';
-  const str = String(val);
-  if (str.includes(',') || str.includes('"') || str.includes('\n')) {
-    return `"${str.replaceAll('"', '""')}"`;
-  }
-  return str;
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
