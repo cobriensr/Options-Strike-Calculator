@@ -223,6 +223,9 @@ It is used only for an `etf_live` bar. The rule was set before the probe and doe
 ### 6. The closed-bar rule
 
 **The price at time `t` is the close of the latest regular bar with `timestamp + interval '1 minute' <= t`.** It lives in one shared helper in `api/_lib` (a SQL fragment, plus its twin for `scripts/_lib`).
+
+As built (2026-12-08): the SQL function `index_price_at(symbol, day, t)`, migration 218 (plan ruling in docs/superpowers/plans/2026-12-08-index-candles-closed-bars.md).
+
 - A lookup made live at the moment mostly returns the same bar as today, because only closed bars are stored live.
 - One exception is a live reader that looks up a past moment minutes later. The Periscope lottery finder does this. The rule applies to it too (decision 7), which changes which fires pass once the finder's pause lifts.
 - **The other is the session's first minute.** For any `t` from 09:30:00 to 09:30:59 ET no regular bar has closed, so the rule finds no price. Periscope's first slot is captured at 09:30:10–09:30:11 ET (`periscope_snapshots`, 12-01 → 12-07), so its spot lookup (`fetchSpxSpot`, which also feeds `periscope-map.ts:355`, `gex-landscape.ts:438`, `periscope-strikes.ts:139` and `periscope-exposure.ts:119`) would answer `no_spot` for that slot: live for its first 10 minutes, and in history for good. Today those lookups get the 09:29 pre-market bar or the still-forming 09:30 bar. After the switch, with no pre-market rows, the live lookup has no bar at all until the 09:30 bar is stored at about 09:31:49 ET.
