@@ -42,6 +42,7 @@ import type { AlertPayload, AlertDirection } from '../_lib/alerts.js';
 import { ALERT_THRESHOLDS } from '../_lib/alert-thresholds.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import { MARKET_MINUTES } from '../_lib/constants.js';
+import { formatSigned } from '../_lib/format-helpers.js';
 import { reportSkippedWrite } from '../_lib/ladder-skip.js';
 import { getETDateStr, getETTotalMinutes } from '../../src/utils/timezone.js';
 
@@ -140,6 +141,36 @@ async function storeRatioReading(
   );
 }
 
+// ── Alert text ──────────────────────────────────────────────
+
+/**
+ * A premium change in millions of dollars, signed on every figure that has a
+ * side: "+$8.0M", "-$30.0M". The sign comes from the printed figure (repo-wide
+ * call 6, G06-S1): a negative change reads "-$30.0M", never "$-30.0M", and a
+ * change that prints as zero has no side ("$0.0M").
+ *
+ * Exported only for its table test. The printed-zero arm (`$0.0M`) cannot be
+ * reached through the handler: the driver is the side that moved more, and the
+ * ROC and surge gates (`RATIO_ROC_PREMIUM_MIN` $0.5M, `RATIO_PREMIUM_MIN` $1M)
+ * keep that side at or above $0.5M, so only a direct call reaches it. Authorized
+ * by the spec's "Fallbacks stay" rule (a pure private helper may be exported
+ * for its own table test) and PF-9 (an export made only for a test cites its
+ * authorization), in docs/superpowers/specs/2026-12-06-coverage-gaps-whole-app-design.md;
+ * the printed-figure sign is its repo-wide call 6.
+ */
+export function formatSignedMillions(value: number): string {
+  const magnitude = Math.abs(value / 1e6).toFixed(1);
+  if (Number(magnitude) === 0) return `$${magnitude}M`;
+  return `${value < 0 ? '-' : '+'}$${magnitude}M`;
+}
+
+/** The side whose premium moved more, with its signed change: "NPP -$30.0M". */
+function describeDriver(nppChange: number, ncpChange: number): string {
+  return Math.abs(nppChange) > Math.abs(ncpChange)
+    ? `NPP ${formatSignedMillions(nppChange)}`
+    : `NCP ${formatSignedMillions(ncpChange)}`;
+}
+
 // ── ROC (1-min rate-of-change) detection ────────────────────
 
 /**
@@ -189,10 +220,7 @@ async function detectRatioROC(
     prevNpp,
     prevNcp,
   );
-  const driver =
-    Math.abs(nppChange) > Math.abs(ncpChange)
-      ? `NPP ${nppChange >= 0 ? '+' : ''}$${(nppChange / 1e6).toFixed(1)}M`
-      : `NCP ${ncpChange >= 0 ? '+' : ''}$${(ncpChange / 1e6).toFixed(1)}M`;
+  const driver = describeDriver(nppChange, ncpChange);
 
   return {
     type: 'ratio_roc',
@@ -202,7 +230,7 @@ async function detectRatioROC(
     body: [
       `0DTE P/C ratio accelerating ${ratioDelta > 0 ? 'up' : 'down'}`,
       `${prevRatio.toFixed(2)} -> ${current.ratio.toFixed(2)}`,
-      `(${ratioDelta > 0 ? '+' : ''}${ratioDelta.toFixed(2)} in ~1min).`,
+      `(${formatSigned(ratioDelta)} in ~1min).`,
       `Driver: ${driver}.`,
       direction === 'BEARISH' ? 'Watch PCS stops.' : 'Watch CCS stops.',
     ].join(' '),
@@ -285,10 +313,7 @@ async function detectRatioSurge(
     prevNpp,
     prevNcp,
   );
-  const driver =
-    Math.abs(nppChange) > Math.abs(ncpChange)
-      ? `NPP ${nppChange >= 0 ? '+' : ''}$${(nppChange / 1e6).toFixed(1)}M`
-      : `NCP ${ncpChange >= 0 ? '+' : ''}$${(ncpChange / 1e6).toFixed(1)}M`;
+  const driver = describeDriver(nppChange, ncpChange);
 
   // Critical tier sits above the gate (RATIO_DELTA_MIN = 0.7) so that
   // delta in [0.7, 0.9) is warning and >= 0.9 is critical. The previous
@@ -304,7 +329,7 @@ async function detectRatioSurge(
     body: [
       `0DTE P/C ratio ${ratioDelta > 0 ? 'spiked' : 'collapsed'}`,
       `${prevRatio.toFixed(2)} -> ${current.ratio.toFixed(2)}`,
-      `(delta ${ratioDelta > 0 ? '+' : ''}${ratioDelta.toFixed(2)})`,
+      `(delta ${formatSigned(ratioDelta)})`,
       `in ${lookback}min.`,
       `Driver: ${driver}.`,
       direction === 'BEARISH'

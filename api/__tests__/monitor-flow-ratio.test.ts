@@ -48,9 +48,10 @@ vi.mock('../_lib/api-helpers.js', () => ({
 // no RATIO_PREMIUM_MIN) and the tests passed while production silently
 // rejected every alert. Never mock thresholds.
 
-import handler from '../cron/monitor-flow-ratio.js';
+import handler, { formatSignedMillions } from '../cron/monitor-flow-ratio.js';
 import { cronGuard, uwFetch } from '../_lib/api-helpers.js';
 import { writeAlertIfNew, checkForCombinedAlert } from '../_lib/alerts.js';
+import type { AlertPayload } from '../_lib/alerts.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import logger from '../_lib/logger.js';
@@ -1005,5 +1006,197 @@ describe('monitor-flow-ratio handler', () => {
       alerted: true,
       combined: false,
     });
+  });
+
+  // ── Alert text: the driver's sign and the delta's sign (G06-S1) ─────
+  //
+  // Every fixture here moves the ratio by at least 2.0 over one minute and
+  // over the 5-minute lookback, with a driver of at least $8M, so the ROC
+  // alert and the surge alert both fire from the same prior reading.
+
+  /** The alert payloads `writeAlertIfNew` received, by type. */
+  function alertsByType(): Record<string, AlertPayload | undefined> {
+    const out: Record<string, AlertPayload> = {};
+    for (const [, payload] of vi.mocked(writeAlertIfNew).mock.calls) {
+      out[payload.type] = payload;
+    }
+    return out;
+  }
+
+  /** Current reading `ncp`/`npp` against one prior reading `prev` (abs $). */
+  async function runWithPrior(
+    ncp: string,
+    npp: string,
+    prev: { ratio: string; abs_npp: string; abs_ncp: string },
+  ) {
+    vi.mocked(uwFetch).mockResolvedValue([
+      makeFlowTick({ net_call_premium: ncp, net_put_premium: npp }),
+    ]);
+    vi.mocked(writeAlertIfNew).mockResolvedValue(true);
+    mockSql
+      .mockResolvedValueOnce([]) // storeRatioReading INSERT
+      .mockResolvedValueOnce([prev]) // detectRatioROC SELECT prev
+      .mockResolvedValueOnce([prev]); // detectRatioSurge SELECT prev
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+    expect(res._json).toMatchObject({ rocAlerted: true, alerted: true });
+    return alertsByType();
+  }
+
+  it('prints a falling NPP driver as -$30.0M and the collapse as BULLISH', async () => {
+    // prev: NPP 40M, NCP 10M (ratio 4.0). now: NPP 10M, NCP 10M (ratio 1.0).
+    const alerts = await runWithPrior('10000000', '-10000000', {
+      ratio: '4.0',
+      abs_npp: '40000000',
+      abs_ncp: '10000000',
+    });
+
+    expect(alerts.ratio_roc).toMatchObject({
+      direction: 'BULLISH',
+      severity: 'warning',
+      body: '0DTE P/C ratio accelerating down 4.00 -> 1.00 (-3.00 in ~1min). Driver: NPP -$30.0M. Watch CCS stops.',
+    });
+    expect(alerts.ratio_surge).toMatchObject({
+      direction: 'BULLISH',
+      severity: 'critical',
+      body: '0DTE P/C ratio collapsed 4.00 -> 1.00 (delta -3.00) in 5min. Driver: NPP -$30.0M. Tighten CCS stops, PCS safe.',
+    });
+  });
+
+  it('prints a rising NCP driver as +$8.0M', async () => {
+    // prev: NPP 10M, NCP 2M (ratio 5.0). now: NPP 10M, NCP 10M (ratio 1.0).
+    const alerts = await runWithPrior('10000000', '-10000000', {
+      ratio: '5.0',
+      abs_npp: '10000000',
+      abs_ncp: '2000000',
+    });
+
+    expect(alerts.ratio_roc).toMatchObject({
+      direction: 'BULLISH',
+      body: '0DTE P/C ratio accelerating down 5.00 -> 1.00 (-4.00 in ~1min). Driver: NCP +$8.0M. Watch CCS stops.',
+    });
+    expect(alerts.ratio_surge).toMatchObject({
+      direction: 'BULLISH',
+      body: '0DTE P/C ratio collapsed 5.00 -> 1.00 (delta -4.00) in 5min. Driver: NCP +$8.0M. Tighten CCS stops, PCS safe.',
+    });
+  });
+
+  it('prints a falling NCP driver as -$8.0M and the spike as BEARISH', async () => {
+    // prev: NPP 10M, NCP 10M (ratio 1.0). now: NPP 10M, NCP 2M (ratio 5.0).
+    const alerts = await runWithPrior('2000000', '-10000000', {
+      ratio: '1.0',
+      abs_npp: '10000000',
+      abs_ncp: '10000000',
+    });
+
+    expect(alerts.ratio_roc).toMatchObject({
+      direction: 'BEARISH',
+      body: '0DTE P/C ratio accelerating up 1.00 -> 5.00 (+4.00 in ~1min). Driver: NCP -$8.0M. Watch PCS stops.',
+    });
+    expect(alerts.ratio_surge).toMatchObject({
+      direction: 'BEARISH',
+      body: '0DTE P/C ratio spiked 1.00 -> 5.00 (delta +4.00) in 5min. Driver: NCP -$8.0M. Tighten PCS stops, CCS safe.',
+    });
+  });
+
+  it('prints a rising NPP driver as +$40.0M and +$80.0M', async () => {
+    // ROC prior: NPP 60M, NCP 20M (2.5). Surge prior: NPP 20M, NCP 20M (1.0).
+    // now: NPP 100M, NCP 20M (5.0).
+    vi.mocked(uwFetch).mockResolvedValue([
+      makeFlowTick({
+        net_call_premium: '20000000',
+        net_put_premium: '-100000000',
+      }),
+    ]);
+    vi.mocked(writeAlertIfNew).mockResolvedValue(true);
+    mockSql
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { ratio: '2.5', abs_npp: '60000000', abs_ncp: '20000000' },
+      ])
+      .mockResolvedValueOnce([
+        { ratio: '1.0', abs_npp: '20000000', abs_ncp: '20000000' },
+      ]);
+
+    await handler(makeCronReq(), mockResponse());
+
+    const alerts = alertsByType();
+    expect(alerts.ratio_roc?.body).toBe(
+      '0DTE P/C ratio accelerating up 2.50 -> 5.00 (+2.50 in ~1min). Driver: NPP +$40.0M. Watch PCS stops.',
+    );
+    expect(alerts.ratio_surge?.body).toBe(
+      '0DTE P/C ratio spiked 1.00 -> 5.00 (delta +4.00) in 5min. Driver: NPP +$80.0M. Tighten PCS stops, CCS safe.',
+    );
+  });
+
+  it.each([
+    [8_000_000, '+$8.0M'],
+    [-8_000_000, '-$8.0M'],
+    [-30_000_000, '-$30.0M'],
+    [500_000, '+$0.5M'],
+    [-500_000, '-$0.5M'],
+    [50_000, '+$0.1M'],
+    [-50_000, '-$0.1M'],
+    // A figure that prints as zero has no side (repo-wide call 6).
+    [49_000, '$0.0M'],
+    [-49_000, '$0.0M'],
+    [0, '$0.0M'],
+    [-0, '$0.0M'],
+  ])('formatSignedMillions(%d) prints %s', (value, printed) => {
+    expect(formatSignedMillions(value)).toBe(printed);
+  });
+
+  // ── What the UW response extractor reads ──────────────────
+
+  /** uwFetch hands the raw JSON body to the extractor its caller passes. */
+  function uwAnswers(body: Record<string, unknown>) {
+    vi.mocked(uwFetch).mockImplementationOnce((async (
+      _key: string,
+      _path: string,
+      extract?: (b: Record<string, unknown>) => unknown[],
+    ) => extract!(body)) as never);
+  }
+
+  it('reads the ticks of the nested net-flow/expiry body for today', async () => {
+    uwAnswers({ data: [{ data: [makeFlowTick()] }] });
+    mockSql.mockResolvedValue([]);
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    expect(vi.mocked(uwFetch)).toHaveBeenCalledWith(
+      'test-uw-key',
+      '/net-flow/expiry?date=2026-03-24&expiration=zero_dte&tide_type=index_only',
+      expect.any(Function),
+    );
+    expect(res._json).toMatchObject({
+      job: 'monitor-flow-ratio',
+      ratio: 1.6,
+      absNpp: 80000000,
+      absNcp: 50000000,
+      spxPrice: 6600,
+    });
+  });
+
+  it.each([
+    ['no data key', {}],
+    ['a null data key', { data: null }],
+    ['an empty outer list', { data: [] }],
+    ['an outer entry without a data key', { data: [{}] }],
+    ['an outer entry with null data', { data: [{ data: null }] }],
+  ])('reads %s as no flow data and stores nothing', async (_label, body) => {
+    uwAnswers(body);
+
+    const res = mockResponse();
+    await handler(makeCronReq(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      job: 'monitor-flow-ratio',
+      skipped: true,
+      reason: 'no flow data',
+    });
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(vi.mocked(writeAlertIfNew)).not.toHaveBeenCalled();
   });
 });
