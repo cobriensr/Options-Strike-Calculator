@@ -594,37 +594,35 @@ describe('BWB PoP uses base sigma', () => {
 });
 
 describe('BWB branch edge cases', () => {
+  // Equal wings 5,000 points out price every leg at exactly 0, so netCredit is
+  // 0 and maxLoss = max(0, -0, 25 - 25 - 0) is exactly 0. (At spot ± 100 the
+  // premium's second difference leaves a small debit, so maxLoss is positive
+  // there and a `maxLoss === 0` branch never ran.) The maxLoss assertion comes
+  // first so the test cannot pass without reaching the zero case.
   it('returnOnRisk is 0 when maxLoss is 0 (put BWB)', () => {
-    if (!d10) return;
-    // Use equal wing widths with a deep OTM strike.
-    // When narrowWidth === wideWidth and netCredit > 0, the deep-wing
-    // payoff is positive (= netCredit), so there is no scenario where
-    // the trade loses money. Per FE-MATH-004, maxLoss is clamped to 0.
-    const row: DeltaRow = {
-      ...d10,
-      putSnapped: spot - 100, // deep OTM
-    };
+    expect(d10).toBeDefined();
+    const row: DeltaRow = { ...d10!, putSnapped: spot - 5000 };
     const bwb = buildPutBWB(row, 25, 25, spot, T);
-    if (bwb.maxLoss === 0) {
-      expect(bwb.returnOnRisk).toBe(0);
-    } else {
-      // If maxLoss > 0, returnOnRisk = netCredit / maxLoss
-      expect(bwb.returnOnRisk).toBeCloseTo(bwb.netCredit / bwb.maxLoss, 8);
-    }
+    expect(bwb.maxLoss).toBe(0);
+    expect(bwb.netCredit).toBe(0);
+    expect(bwb.returnOnRisk).toBe(0);
   });
 
   it('returnOnRisk is 0 when maxLoss is 0 (call BWB)', () => {
-    if (!d10) return;
-    const row: DeltaRow = {
-      ...d10,
-      callSnapped: spot + 100, // deep OTM
-    };
+    expect(d10).toBeDefined();
+    const row: DeltaRow = { ...d10!, callSnapped: spot + 5000 };
     const bwb = buildCallBWB(row, 25, 25, spot, T);
-    if (bwb.maxLoss === 0) {
-      expect(bwb.returnOnRisk).toBe(0);
-    } else {
-      expect(bwb.returnOnRisk).toBeCloseTo(bwb.netCredit / bwb.maxLoss, 8);
-    }
+    expect(bwb.maxLoss).toBe(0);
+    expect(bwb.netCredit).toBe(0);
+    expect(bwb.returnOnRisk).toBe(0);
+  });
+
+  it('returnOnRisk is netCredit / maxLoss when the structure can lose', () => {
+    expect(d10).toBeDefined();
+    // A wide far wing makes maxLoss positive (wide - narrow - netCredit).
+    const bwb = buildPutBWB(d10!, 20, 40, spot, T);
+    expect(bwb.maxLoss).toBeGreaterThan(0);
+    expect(bwb.returnOnRisk).toBeCloseTo(bwb.netCredit / bwb.maxLoss, 8);
   });
 
   it('uses putSigma fallback when basePutSigma is undefined', () => {

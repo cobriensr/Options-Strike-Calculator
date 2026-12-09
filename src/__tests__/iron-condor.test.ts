@@ -442,6 +442,76 @@ describe('buildIronCondor', () => {
       6,
     );
   });
+
+  describe('PoP sigma', () => {
+    it('prices the PoPs with the base sigma, not the IV-accelerated pricing sigma', () => {
+      // Premiums (and so the breakevens) use putSigma / callSigma; the PoPs
+      // measure full-session settlement, so they use the base sigmas.
+      const row = makeDeltaRow({
+        putSigma: 0.25,
+        callSigma: 0.22,
+        basePutSigma: 0.155,
+        baseCallSigma: 0.145,
+      });
+      const ic = buildIronCondor(row, wingWidth, spot, T);
+      expect(ic.probabilityOfProfit).toBe(
+        calcPoP(spot, ic.breakEvenLow, ic.breakEvenHigh, 0.155, 0.145, T),
+      );
+      expect(ic.putSpreadPoP).toBe(
+        calcSpreadPoP(spot, ic.putSpreadBE, 0.155, T, 'put'),
+      );
+      expect(ic.callSpreadPoP).toBe(
+        calcSpreadPoP(spot, ic.callSpreadBE, 0.145, T, 'call'),
+      );
+    });
+
+    it('falls back to the pricing sigmas when the base sigmas are missing', () => {
+      // Defensive: DeltaRow types both base sigmas as required numbers and
+      // calcAllDeltas always sets them, so only a cast reaches the fallback.
+      const sparse = makeDeltaRow({
+        putSigma: 0.2,
+        callSigma: 0.18,
+        basePutSigma: undefined as unknown as number,
+        baseCallSigma: undefined as unknown as number,
+      });
+      const explicit = makeDeltaRow({
+        putSigma: 0.2,
+        callSigma: 0.18,
+        basePutSigma: 0.2,
+        baseCallSigma: 0.18,
+      });
+      const fromSparse = buildIronCondor(sparse, wingWidth, spot, T, 10, 18);
+      const fromExplicit = buildIronCondor(
+        explicit,
+        wingWidth,
+        spot,
+        T,
+        10,
+        18,
+      );
+
+      expect(fromSparse.probabilityOfProfit).toBe(
+        fromExplicit.probabilityOfProfit,
+      );
+      expect(fromSparse.putSpreadPoP).toBe(fromExplicit.putSpreadPoP);
+      expect(fromSparse.callSpreadPoP).toBe(fromExplicit.callSpreadPoP);
+      expect(fromSparse.adjustedPoP).toBe(fromExplicit.adjustedPoP);
+
+      // The fallback is the row's own pricing sigmas, not the helper's
+      // default base sigmas (0.155 / 0.145).
+      const defaultBase = buildIronCondor(
+        makeDeltaRow({ putSigma: 0.2, callSigma: 0.18 }),
+        wingWidth,
+        spot,
+        T,
+        10,
+        18,
+      );
+      expect(fromSparse.probabilityOfProfit).not.toBe(
+        defaultBase.probabilityOfProfit,
+      );
+    });
+  });
 });
 
 // ── calcThetaCurve ─────────────────────────────────────────────
