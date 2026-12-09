@@ -3,7 +3,8 @@
  *
  * Fetches interpolated IV term structure for SPX from Unusual Whales.
  * Returns the full term structure (0DTE through 30DTE) including
- * implied move percentages and 1y percentile rankings.
+ * implied move percentages and 1y percentile rankings. UW sends the percentile
+ * live as a 0-1 fraction; the formatter prints it on 0-100.
  *
  * Called on-demand at analysis time — not a cron job.
  * Owner-or-guest (uses Schwab session cookie).
@@ -38,9 +39,22 @@ function fetchInterpolatedIv(
 }
 
 /**
+ * A UW fraction (0.24) as a percentage cell ("24.0%") to `decimals` places, or
+ * "n/a" when it isn't a finite number, so the table never prints "NaN%".
+ */
+function percentCell(value: string, decimals: number): string {
+  const percent = Number.parseFloat(value) * 100;
+  return Number.isFinite(percent) ? `${percent.toFixed(decimals)}%` : 'n/a';
+}
+
+/**
  * Format IV term structure for Claude context injection.
  *
  * Outputs a table with DTE, annualized IV, implied move %, and 1y percentile.
+ * A cell whose value isn't a finite number prints "n/a". The percentile
+ * arrives as a 0-1 fraction live and prints on 0-100 (0.915 as "91.5th"); a
+ * batch that is already on 0-100 prints as it is.
+ *
  * When `calculatorSigma` is given, adds a σ calibration line that compares the
  * 0DTE row's annualized IV with the calculator's σ (both yearly) and says
  * whether the cone is wider or narrower than the market prices. The implied
@@ -59,11 +73,29 @@ export function formatIvTermStructureForClaude(
     '|----:|--------:|-------------:|--------------:|',
   ];
 
-  for (const r of sorted) {
-    const move = (Number.parseFloat(r.implied_move_perc) * 100).toFixed(2);
-    const vol = (Number.parseFloat(r.volatility) * 100).toFixed(1);
-    const pct = Number.parseFloat(r.percentile).toFixed(1);
-    lines.push(`| ${r.days} | ${vol}% | ${move}% | ${pct}th |`);
+  // UW returns `percentile` as a 0-1 fraction live (0.915 for the 91.5th
+  // percentile), though its OpenAPI example shows 0-100. The scale is picked
+  // once from the whole batch: if every finite value is at most 1 it is a
+  // fraction and is multiplied by 100; if any is above 1 the batch is already
+  // 0-100 and prints as it is. A value that isn't a finite number takes no
+  // part in the choice and prints n/a.
+  const parsed = sorted.map((r) => ({
+    row: r,
+    percentile: Number.parseFloat(r.percentile),
+  }));
+  const scale = parsed.every(
+    ({ percentile }) => !Number.isFinite(percentile) || percentile <= 1,
+  )
+    ? 100
+    : 1;
+
+  for (const { row, percentile } of parsed) {
+    const move = percentCell(row.implied_move_perc, 2);
+    const vol = percentCell(row.volatility, 1);
+    const pct = Number.isFinite(percentile)
+      ? `${(percentile * scale).toFixed(1)}th`
+      : 'n/a';
+    lines.push(`| ${row.days} | ${vol} | ${move} | ${pct} |`);
   }
 
   // σ calibration check: compare the calculator σ with the 0DTE row's IV. Both

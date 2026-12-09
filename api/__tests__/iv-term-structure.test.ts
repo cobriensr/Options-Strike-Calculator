@@ -50,21 +50,21 @@ const SAMPLE_ROWS: IvTermRow[] = [
     date: '2026-03-26',
     days: 1,
     implied_move_perc: '0.003',
-    percentile: '100',
+    percentile: '1',
     volatility: '1.739',
   },
   {
     date: '2026-03-26',
     days: 7,
     implied_move_perc: '0.026',
-    percentile: '52.632',
+    percentile: '0.52632',
     volatility: '0.278',
   },
   {
     date: '2026-03-26',
     days: 30,
     implied_move_perc: '0.058',
-    percentile: '77.193',
+    percentile: '0.77193',
     volatility: '0.299',
   },
 ];
@@ -267,6 +267,186 @@ describe('formatIvTermStructureForClaude', () => {
     expect(result).toContain('0.30%');
     // 0.058 * 100 = 5.80%
     expect(result).toContain('5.80%');
+  });
+
+  describe('IV and implied move cells', () => {
+    // A value that isn't a finite number prints n/a, as the percentile cell
+    // does, not "NaN%" or "Infinity%". Each cell stands alone.
+    const row = (patch: Partial<IvTermRow>): IvTermRow => ({
+      date: '2026-12-08',
+      days: 1,
+      implied_move_perc: '0.018',
+      percentile: '0.9',
+      volatility: '0.24',
+      ...patch,
+    });
+    // ['', '1', IV cell, move cell, percentile cell, ''] of the first row.
+    const cellsOfFirstRow = (table: string | null) =>
+      table
+        ?.split('\n')[2]
+        ?.split('|')
+        .map((c) => c.trim());
+
+    it('prints a valid row as IV and implied move percentages', () => {
+      const cells = cellsOfFirstRow(formatIvTermStructureForClaude([row({})]));
+      expect(cells?.slice(2, 5)).toEqual(['24.0%', '1.80%', '90.0th']);
+    });
+
+    const NULL = null as unknown as string;
+    it.each([
+      { what: 'a null IV', patch: { volatility: NULL }, n: 2, kept: '1.80%' },
+      {
+        what: 'a non-numeric IV',
+        patch: { volatility: 'x' },
+        n: 2,
+        kept: '1.80%',
+      },
+      {
+        what: 'an infinite IV',
+        patch: { volatility: 'Infinity' },
+        n: 2,
+        kept: '1.80%',
+      },
+      {
+        what: 'a null move',
+        patch: { implied_move_perc: NULL },
+        n: 3,
+        kept: '24.0%',
+      },
+      {
+        what: 'a non-numeric move',
+        patch: { implied_move_perc: 'x' },
+        n: 3,
+        kept: '24.0%',
+      },
+      {
+        what: 'an infinite move',
+        patch: { implied_move_perc: 'Infinity' },
+        n: 3,
+        kept: '24.0%',
+      },
+    ])(
+      'prints n/a for $what and keeps the other cell',
+      ({ patch, n, kept }) => {
+        const table = formatIvTermStructureForClaude([row(patch)]);
+        const cells = cellsOfFirstRow(table);
+        expect(cells?.[n]).toBe('n/a');
+        // The other of the two cells (IV is cell 2, the move is cell 3).
+        expect(cells?.[n === 2 ? 3 : 2]).toBe(kept);
+        expect(table).not.toMatch(/NaN|Infinity/);
+      },
+    );
+  });
+
+  describe('1y percentile column', () => {
+    // UW returns `percentile` as a 0-1 fraction live (2026-12-08: 0.915 for
+    // the 91.5th percentile, and exactly 1 on 2026-11-20), though its OpenAPI
+    // example shows 0-100. The table prints it on 0-100, picking the scale
+    // once from the whole batch.
+    const rowsWith = (percentiles: string[]): IvTermRow[] =>
+      percentiles.map((percentile, i) => ({
+        date: '2026-12-08',
+        days: [1, 7, 30][i] ?? 60,
+        implied_move_perc: '0.01',
+        percentile,
+        volatility: '0.2',
+      }));
+    // The fourth cell of each table row, header and separator skipped.
+    const cellsOf = (table: string | null) =>
+      table
+        ?.split('\n')
+        .filter((l) => l.startsWith('|'))
+        .slice(2)
+        .map((l) => l.split('|')[4]?.trim());
+    const percentileCells = (rows: IvTermRow[]) =>
+      cellsOf(formatIvTermStructureForClaude(rows));
+
+    it('prints the default fixture, a live 0-1 batch, on 0-100', () => {
+      expect(percentileCells(SAMPLE_ROWS)).toEqual([
+        '100.0th',
+        '52.6th',
+        '77.2th',
+      ]);
+    });
+
+    it('prints a fraction of 0.915 as 91.5th, not 0.9th', () => {
+      expect(percentileCells(rowsWith(['0.915', '0.901', '0.9']))).toEqual([
+        '91.5th',
+        '90.1th',
+        '90.0th',
+      ]);
+    });
+
+    it('prints exactly 1 on every tenor as 100.0th', () => {
+      expect(percentileCells(rowsWith(['1', '1', '1']))).toEqual([
+        '100.0th',
+        '100.0th',
+        '100.0th',
+      ]);
+    });
+
+    it('prints a batch already on 0-100 as it is, not 7719.3th', () => {
+      const cells = percentileCells(rowsWith(['100', '77.193', '52.632']));
+      expect(cells).toEqual(['100.0th', '77.2th', '52.6th']);
+    });
+
+    it('reads a batch with one value above 1 as 0-100 for every row', () => {
+      expect(percentileCells(rowsWith(['0.915', '77.193', '0.5']))).toEqual([
+        '0.9th',
+        '77.2th',
+        '0.5th',
+      ]);
+    });
+
+    // The fraction boundary from above: a 0-100 batch whose top value is in
+    // the low single digits still holds one value above 1, so it is 0-100.
+    // 1.01 pins the boundary at exactly 1; 1.5 and 2 pin it against a looser
+    // threshold such as `<= 2`.
+    it.each([
+      {
+        top: '1.01',
+        batch: ['0.5', '1.01', '0.9'],
+        cells: ['0.5th', '1.0th', '0.9th'],
+      },
+      {
+        top: '2',
+        batch: ['0.5', '1.5', '2'],
+        cells: ['0.5th', '1.5th', '2.0th'],
+      },
+    ])('reads a batch topping out at $top as 0-100', ({ batch, cells }) => {
+      expect(percentileCells(rowsWith(batch))).toEqual(cells);
+    });
+
+    it.each([
+      ['an unparseable', 'x'],
+      ['an empty', ''],
+      ['an infinite', 'Infinity'],
+      ['a missing', undefined as unknown as string],
+      ['a null', null as unknown as string],
+    ])(
+      'prints n/a for %s percentile, and the others keep the fraction scale',
+      (_label, bad) => {
+        expect(percentileCells(rowsWith(['0.915', bad, '1']))).toEqual([
+          '91.5th',
+          'n/a',
+          '100.0th',
+        ]);
+      },
+    );
+
+    it('keeps a 0-100 batch on its scale around an unparseable row', () => {
+      expect(percentileCells(rowsWith(['x', '77.193', '52.632']))).toEqual([
+        'n/a',
+        '77.2th',
+        '52.6th',
+      ]);
+    });
+
+    it('prints n/a, and no NaN anywhere in the table, when no percentile is a number', () => {
+      const table = formatIvTermStructureForClaude(rowsWith(['x', 'y', 'z']));
+      expect(cellsOf(table)).toEqual(['n/a', 'n/a', 'n/a']);
+      expect(table).not.toContain('NaN');
+    });
   });
 
   describe('σ calibration line', () => {

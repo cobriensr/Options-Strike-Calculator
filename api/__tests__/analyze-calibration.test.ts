@@ -188,6 +188,12 @@ const rendered = (mode: string) => {
   );
 };
 
+const ivTermStructure = (mode: string) => {
+  const entry = rendered(mode).chartConfidence.ivTermStructure;
+  if (entry === undefined) throw new Error(`${mode}: no ivTermStructure`);
+  return entry;
+};
+
 describe('calibration examples — no raw ES-SPX basis reading (2026-12-07)', () => {
   // ES trades +10 to +60 pts above SPX by its carry, and the prompt now reads
   // the basis as a change since the 8:30-8:34 CT reference. Worked examples
@@ -244,12 +250,6 @@ describe('calibration examples — the σ reading compares yearly with yearly (2
   // a move to expiry, and printed "1004% wider". The line now compares σ with
   // the 0DTE row's yearly IV, so an example that teaches the old reading
   // would teach the model to read a cone as wider when it is narrower.
-  const ivTermStructure = (mode: string) => {
-    const entry = rendered(mode).chartConfidence.ivTermStructure;
-    if (entry === undefined) throw new Error(`${mode}: no ivTermStructure`);
-    return entry;
-  };
-
   it.each(MODES)(
     '%s ivTermStructure note sets no implied move against the calculator σ',
     (mode) => {
@@ -290,6 +290,28 @@ describe('calibration examples — the σ reading compares yearly with yearly (2
       signal: 'FAVORABLE',
       confidence: 'MODERATE',
     });
+  });
+});
+
+describe('calibration examples — the IV percentile reads on 0-100 (2026-12-09)', () => {
+  // The table printed UW's 0-1 fraction as "1.0th" or "0.9th", so the two
+  // notes below read the IV as at the 1st percentile while calling it
+  // extreme. The table now prints the percentile on 0-100. Entry (9:55 AM
+  // CT) printed "1.0th", so it reads 100th. Midday's day value was 0.947, so
+  // it reads 95th.
+  it('entry names the top of the range, not the 1st percentile', () => {
+    const { note } = ivTermStructure('entry');
+    expect(note).toContain(
+      'All percentiles at 100th — IV is extremely elevated across all tenors.',
+    );
+    expect(note).not.toContain('1.0th');
+  });
+
+  it('midday names the 95th percentile, not the 1st or the 100th', () => {
+    const { note } = ivTermStructure('midday');
+    expect(note).toContain('All IVs at 95th percentile — extreme readings.');
+    expect(note).not.toContain('1st percentile');
+    expect(note).not.toContain('100th');
   });
 });
 
