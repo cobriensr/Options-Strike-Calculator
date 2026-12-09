@@ -279,7 +279,11 @@ export default defineConfig({
       //   a folder's floors by the whole points its aggregate gained over
       //   that spec's baseline (a gain under one point raises nothing);
       //   wave 1 raised src/components/** and api/cron/** on 2026-12-06
-      //   (that spec, "Floors" under "As built"). Globs are
+      //   (that spec, "Floors" under "As built"); wave 3 raised api/cron/**
+      //   (branches 85 to 93, lines 95 to 96) and the endpoints key below
+      //   (branches 87 to 96, lines 94 to 96) on 2026-12-08, by their
+      //   whole-point gains over wave 3's baseline (lines / branches: cron
+      //   98.66 / 90.97, endpoints 97.07 / 90.68). Globs are
       //   matched by picomatch against repo-relative paths. The endpoints
       //   key is api/*.ts plus every api/ subfolder except _lib, cron and
       //   __tests__; `api/!(_lib|cron|__tests__)/**` would be wrong, since
@@ -305,9 +309,9 @@ export default defineConfig({
         branches: 80,
         functions: 90,
         lines: 90,
-        'api/cron/**': { branches: 85, lines: 95 },
+        'api/cron/**': { branches: 93, lines: 96 },
         'api/_lib/**': { branches: 95, lines: 98 },
-        'api/!({_lib,cron,__tests__}/**)': { branches: 87, lines: 94 },
+        'api/!({_lib,cron,__tests__}/**)': { branches: 96, lines: 96 },
         'src/components/**': { branches: 87, lines: 94 },
         'src/hooks/**': { branches: 85, lines: 96 },
         'src/utils/**': { branches: 92, lines: 97 },
