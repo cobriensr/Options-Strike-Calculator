@@ -19,6 +19,11 @@
  * "conviction" iff it sits in a ≤maxSpread window of ≥minFires same-bias
  * fires across ≥2 strikes — matching when the live badge is lit.
  *
+ * Note (2026-12-09): this script counts ROWS. Since 2026-12-09 the production
+ * window counts the legs of one multi-leg order (the same trigger instant) as
+ * one fire, so the two differ on multi-leg fires, and a re-run no longer
+ * matches the live badge there. The logic here is unchanged (a dated study).
+ *
  * Read-only. Run: npx tsx scripts/analyze-conviction-tuning-2026-05-29.ts
  */
 

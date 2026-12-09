@@ -26,7 +26,7 @@ So: read the flag, find the sibling legs, show the trader a badge, and retire th
 
 ## Non-goals
 
-- Filtering, demoting or re-scoring fires based on the flag. The badge is information only until the outcome gap is re-measured on a few weeks of live data (owner's point 5).
+- Filtering, demoting or re-scoring fires based on the flag. The badge is information only until the outcome gap is re-measured on a few weeks of live data (owner's point 5). As built (2026-12-09): by owner decision, the ticker ✦ conviction count counts the legs of one multi-leg order as one fire (the same trigger instant; on Silent Boom, the same 5-minute bucket). The badge, the score and the filters are unchanged.
 - Adding the flag as a Take-It feature. That waits for a retrain that shows lift.
 - Spread direction (debit vs credit, bought vs sold). UW's side tags on multi-leg legs are unreliable; working it out needs price/NBBO logic. Out of scope.
 - Spreads entered one leg at a time. They aren't tagged; they will show as single-leg. Accepted.

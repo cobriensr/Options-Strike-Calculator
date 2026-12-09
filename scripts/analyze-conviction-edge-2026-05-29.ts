@@ -5,6 +5,10 @@
  * Reconstructs the LIVE conviction predicate over historical fires by
  * reusing the production pure functions (findEarliestConvictionWindow /
  * isHighConviction) so the measurement cannot drift from the badge.
+ * (Note, 2026-12-09: the fires built here carry no `anchorLegKind`, so the
+ * production rule that counts the legs of one multi-leg order as one fire
+ * does not apply; this script counts rows and can differ from the live badge
+ * on multi-leg fires. The logic is unchanged: a dated study.)
  *
  * For each (system, ticker, trading-date) group we:
  *   1. Classify whether a conviction window ever formed that day.
