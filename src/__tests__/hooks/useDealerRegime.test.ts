@@ -133,10 +133,11 @@ describe('useDealerRegime', () => {
     const before = result.current;
     unmount();
 
-    // Now resolve the fetch. The hook's mountedRef should prevent any
-    // setState calls after unmount; if it doesn't, vitest will surface
-    // a "Can't perform a React state update on an unmounted component"
-    // warning that fails the test under strict mode.
+    // Now resolve the fetch. The unmount cleanup aborted the request's
+    // controller, so the hook returns before any setState call. A setState
+    // after unmount is a no-op in React 18 and 19, so this test only shows
+    // that a resolve after unmount is harmless; "aborts the in-flight
+    // request on unmount" pins the abort that the hook's guard relies on.
     await act(async () => {
       resolveFetch({
         ok: true,
@@ -318,6 +319,37 @@ describe('useDealerRegime', () => {
       });
 
       expect(result.current.error).toBeNull();
+      expect(result.current.data).toEqual(SECOND_BODY);
+    });
+
+    it('keeps loading on while a newer request is in flight when the superseded one settles', async () => {
+      const settle: Array<(value: unknown) => void> = [];
+      mockFetch.mockReset().mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            settle.push(resolve);
+          }),
+      );
+      const { result, rerender } = renderHook(
+        ({ date }: { date: string }) => useDealerRegime(false, date),
+        { initialProps: { date: '2026-05-01' } },
+      );
+      await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+      rerender({ date: '2026-05-04' });
+      await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+
+      // The superseded request settles first. The newer one owns `loading`
+      // until it settles itself.
+      await act(async () => {
+        settle[0]?.({ ok: true, status: 200, json: async () => FIRST_BODY });
+      });
+      expect(result.current.loading).toBe(true);
+      expect(result.current.data).toBeNull();
+
+      await act(async () => {
+        settle[1]?.({ ok: true, status: 200, json: async () => SECOND_BODY });
+      });
+      expect(result.current.loading).toBe(false);
       expect(result.current.data).toEqual(SECOND_BODY);
     });
   });

@@ -974,6 +974,55 @@ describe('useDarkPoolLevels: abort', () => {
     expect(result.current.error).toBeNull();
   });
 
+  it('keeps loading on while a newer request is in flight when the superseded one settles', async () => {
+    vi.useRealTimers();
+    let rejectFirst!: (reason: unknown) => void;
+    let resolveSecond!: (value: unknown) => void;
+    mockFetch.mockReset();
+    mockFetch
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    const { result } = renderHook(() => useDarkPoolLevels(true));
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      result.current.setSelectedSymbol('QQQ');
+    });
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+
+    // The superseded request fails first. The newer one owns `loading` until
+    // it settles itself.
+    await act(async () => {
+      rejectFirst(new Error('late failure'));
+      await Promise.resolve();
+    });
+    expect(result.current.loading).toBe(true);
+    expect(result.current.error).toBeNull();
+
+    await act(async () => {
+      resolveSecond({
+        ok: true,
+        json: async () => ({
+          levels: [makeLevel({ level: 7000 })],
+          date: '2026-04-02',
+        }),
+      });
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.levels).toHaveLength(1);
+  });
+
   it('aborts the in-flight request on unmount', async () => {
     vi.useRealTimers();
     const abortRef: { signal: AbortSignal | null } = { signal: null };

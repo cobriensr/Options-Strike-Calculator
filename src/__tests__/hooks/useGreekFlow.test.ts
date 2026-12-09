@@ -355,6 +355,48 @@ describe('useGreekFlow', () => {
     expect(result.current.loading).toBe(false);
   });
 
+  it('keeps loading on while a newer request is in flight when the superseded one settles', async () => {
+    vi.useRealTimers();
+    let rejectFirst!: (err: Error) => void;
+    const hung = new Promise<never>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+    let resolveSecond!: (value: unknown) => void;
+    const winning: GreekFlowResponse = {
+      ...SAMPLE,
+      date: '2026-04-25',
+      asOf: '2026-04-25T21:00:00.000Z',
+    };
+    mockFetch.mockReset();
+    mockFetch.mockReturnValueOnce(hung).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveSecond = resolve;
+      }),
+    );
+
+    const { result, rerender } = renderHook(
+      ({ date }: { date: string | null }) => useGreekFlow(true, date),
+      { initialProps: { date: null as string | null } },
+    );
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    rerender({ date: '2026-04-25' });
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+
+    // The superseded request fails first. The newer one owns `loading` until
+    // it settles itself.
+    await act(async () => {
+      rejectFirst(new Error('late'));
+    });
+    expect(result.current.loading).toBe(true);
+    expect(result.current.error).toBeNull();
+
+    await act(async () => {
+      resolveSecond({ ok: true, json: async () => winning });
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.data?.date).toBe('2026-04-25');
+  });
+
   it('refresh() triggers an additional fetch and re-enters loading', async () => {
     const { result } = renderHook(() => useGreekFlow(false));
     await act(async () => {});
