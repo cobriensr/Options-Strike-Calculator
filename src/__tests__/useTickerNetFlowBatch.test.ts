@@ -88,6 +88,43 @@ describe('useTickerNetFlowBatch', () => {
     );
   });
 
+  it('leaves blank entries out of the URL', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        date: '2026-05-07',
+        requestedTickers: ['SPY'],
+        count: 0,
+        snapshots: [],
+      }),
+    );
+    renderHook(() =>
+      useTickerNetFlowBatch({
+        tickers: ['  ', '', 'spy'],
+        date: '2026-05-07',
+        marketOpen: true,
+      }),
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    // No empty segment: that would read as a ticker named "".
+    expect(fetchMock.mock.calls[0]![0]).toBe(
+      '/api/ticker-net-flow-current?tickers=SPY&date=2026-05-07',
+    );
+  });
+
+  it('skips the fetch when every entry is blank', async () => {
+    const { result } = renderHook(() =>
+      useTickerNetFlowBatch({
+        tickers: ['', ' '],
+        date: '2026-05-07',
+        marketOpen: true,
+      }),
+    );
+    await act(async () => {});
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.current.data.size).toBe(0);
+    expect(result.current.loading).toBe(false);
+  });
+
   it('keys snapshots by ticker in the returned Map', async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse({

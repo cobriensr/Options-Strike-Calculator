@@ -72,6 +72,36 @@ describe('useTermStructure', () => {
     expect(result.current.vixTermSignal).not.toBeNull();
   });
 
+  it('classifies a calm front with the 9-day level steady as front-calm', () => {
+    // r1d = 17/20 = 0.85 (< 0.97, not flat), r9d = 20/20 = 1.00: not contango
+    // (r9d is not above 1.03) and not a hump (r9d is not below 0.97).
+    const { result } = renderHook(() =>
+      useTermStructure({ vix: 20, vix1d: 17, vix9d: 20, vvix: undefined }),
+    );
+
+    expect(result.current.vixTermShape).toBe('front-calm');
+    expect(result.current.vixTermShapeAdvice).toMatch(
+      /transitional environment/,
+    );
+  });
+
+  it.each([
+    [80, 'calm'],
+    [90, 'normal'],
+  ])('reads a VVIX of %s, with no other signal, as %s', (vvix, signal) => {
+    // VVIX_CALM is 85: the pair pins which side of it is calm.
+    const { result } = renderHook(() =>
+      useTermStructure({
+        vix: 20,
+        vix1d: undefined,
+        vix9d: undefined,
+        vvix,
+      }),
+    );
+
+    expect(result.current.vixTermSignal).toBe(signal);
+  });
+
   it('memoizes — identical inputs across renders return the same object', () => {
     const inputs = { vix: 20, vix1d: 12, vix9d: 22, vvix: 90 };
     const { result, rerender } = renderHook(

@@ -138,6 +138,43 @@ describe('useTickerGrouping', () => {
       const { result } = render(items, 'peak');
       expect(result.current.map((g) => g.ticker)).toEqual(['B', 'A']);
     });
+
+    // The engine decides which operand of a comparator is the earlier item,
+    // so each case runs with the item that has no peak first and last.
+    it.each([
+      ['no peak first', [fix({ peak: null, ms: 1 }), fix({ peak: 5, ms: 2 })]],
+      ['no peak last', [fix({ peak: 5, ms: 2 }), fix({ peak: null, ms: 1 })]],
+    ])(
+      'sinks an item with no peak below one with a peak (%s)',
+      (_label, items) => {
+        const { result } = render(items, 'peak');
+        expect(result.current[0]?.items.map((f) => f.peak)).toEqual([5, null]);
+      },
+    );
+
+    it.each([
+      [
+        'no peak first',
+        [
+          fix({ ticker: 'NONE', peak: null, ms: 1 }),
+          fix({ ticker: 'SOME', peak: 7, ms: 2 }),
+        ],
+      ],
+      [
+        'no peak last',
+        [
+          fix({ ticker: 'SOME', peak: 7, ms: 2 }),
+          fix({ ticker: 'NONE', peak: null, ms: 1 }),
+        ],
+      ],
+    ])(
+      'puts a group with no peak below one with a peak (%s)',
+      (_label, items) => {
+        const { result } = render(items, 'peak');
+        expect(result.current.map((g) => g.ticker)).toEqual(['SOME', 'NONE']);
+        expect(result.current[1]?.peakBest).toBeNull();
+      },
+    );
   });
 
   describe('default sort', () => {
@@ -205,6 +242,26 @@ describe('useTickerGrouping', () => {
       render(items, 'time');
       expect(items.map((f) => f.ms)).toEqual([200, 300, 100]);
     });
+
+    // One non-finite trigger time per case: two would make the comparator
+    // subtract -Infinity from -Infinity. Each runs in both input orders so the
+    // result does not depend on which operand the engine calls the earlier.
+    it.each([
+      ['NaN first', [Number.NaN, 100]],
+      ['NaN last', [100, Number.NaN]],
+      ['Infinity first', [Number.POSITIVE_INFINITY, 100]],
+      ['Infinity last', [100, Number.POSITIVE_INFINITY]],
+    ])(
+      'sinks a non-finite trigger time below a finite one (%s)',
+      (_label, times) => {
+        const items = times.map((ms) => fix({ ms }));
+        const { result } = render(items, 'time');
+        const ordered = result.current[0]?.items.map((f) => f.ms);
+        expect(ordered?.[0]).toBe(100);
+        expect(Number.isFinite(ordered?.[1])).toBe(false);
+        expect(result.current[0]?.latestTriggerMs).toBe(100);
+      },
+    );
 
     it('keeps the default group-level ordering (count desc then recency)', () => {
       const items = [
@@ -450,6 +507,89 @@ describe('useTickerGrouping', () => {
       );
       // peakBest reflects the visible subset, not unfiltered max
       expect(result.current[0]?.peakBest).toBe(15);
+    });
+
+    describe('group order: conviction, then storm, then item count', () => {
+      const msft = convictionFixture();
+      /** Five calls on one strike: more items than MSFT, but no conviction. */
+      const aapl = Array.from({ length: 5 }, (_, i) =>
+        fix({ ticker: 'AAPL', ms: 1_700_000_000_000 + i * 1_000 }),
+      );
+      /** One print loud enough to be a storm, and nothing else. */
+      const loud = [fix({ ticker: 'LOUD', intensity: 10 })];
+      /** Three quiet calls on one strike: no conviction, no storm. */
+      const quiet = Array.from({ length: 3 }, (_, i) =>
+        fix({ ticker: 'QUIET', ms: 1_700_000_000_000 + i * 1_000 }),
+      );
+
+      const extractAny = (item: Fix): TickerGroupingExtract =>
+        item.ticker === 'MSFT'
+          ? extractMultiStrike(item, msft.indexOf(item))
+          : extract(item);
+
+      /** The groups, ordered, for `first` then `second` and the reverse. */
+      function bothOrders(
+        first: readonly Fix[],
+        second: readonly Fix[],
+        sortMode: TickerGroupSortMode,
+      ) {
+        return [
+          [...first, ...second],
+          [...second, ...first],
+        ].map((items) => {
+          const { result } = renderHook(() =>
+            useTickerGrouping({
+              items,
+              sortMode,
+              extract: extractAny,
+              stormIntensityThreshold: 5,
+            }),
+          );
+          return result.current;
+        });
+      }
+
+      it('the premises hold: only MSFT has conviction, only LOUD is a storm', () => {
+        const [groups] = bothOrders(
+          [...msft, ...aapl],
+          [...loud, ...quiet],
+          'default',
+        );
+        const flags = Object.fromEntries(
+          (groups ?? []).map((g) => [g.ticker, [g.conviction, g.storm]]),
+        );
+
+        expect(flags).toEqual({
+          MSFT: [true, false],
+          AAPL: [false, false],
+          LOUD: [false, true],
+          QUIET: [false, false],
+        });
+      });
+
+      it.each<TickerGroupSortMode>(['default', 'time'])(
+        'puts a group with conviction above a larger one without it (%s)',
+        (sortMode) => {
+          for (const groups of bothOrders(msft, aapl, sortMode)) {
+            expect(groups.map((g) => g.ticker)).toEqual(['MSFT', 'AAPL']);
+          }
+        },
+      );
+
+      it.each<TickerGroupSortMode>(['default', 'time'])(
+        'puts a storm above a larger group without one (%s)',
+        (sortMode) => {
+          for (const groups of bothOrders(loud, quiet, sortMode)) {
+            expect(groups.map((g) => g.ticker)).toEqual(['LOUD', 'QUIET']);
+          }
+        },
+      );
+
+      it('puts conviction above a storm', () => {
+        for (const groups of bothOrders(msft, loud, 'default')) {
+          expect(groups.map((g) => g.ticker)).toEqual(['MSFT', 'LOUD']);
+        }
+      });
     });
   });
 
