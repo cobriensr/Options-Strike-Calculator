@@ -49,4 +49,17 @@ describe('usePersistedFlag', () => {
     act(() => result.current[1](true));
     expect(result.current[0]).toBe(true);
   });
+
+  it('starts false, and still works in memory, when reading localStorage throws', () => {
+    // A stored "1" would read true if the read went through.
+    localStorage.setItem(KEY, '1');
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('denied');
+    });
+    const { result } = renderHook(() => usePersistedFlag(KEY));
+    expect(result.current[0]).toBe(false);
+
+    act(() => result.current[1](true));
+    expect(result.current[0]).toBe(true);
+  });
 });

@@ -718,4 +718,71 @@ describe('usePinSetupStatus: superseded fetches', () => {
     const liveInit = fetchMock.mock.calls[0]![1] as RequestInit | undefined;
     expect(liveInit?.signal?.aborted).toBe(true);
   });
+
+  it('ignores a live body that turns out not to be JSON after a date pick replaced it', async () => {
+    let rejectLiveBody: (err: Error) => void = () => {};
+    const liveHead = {
+      ok: true,
+      status: 200,
+      json: () =>
+        new Promise<unknown>((_resolve, reject) => {
+          rejectLiveBody = reject;
+        }),
+    } as Response;
+    const historical = sampleStatus({ mode: 'historical', date: '2026-05-08' });
+    fetchMock.mockImplementation((url: string) =>
+      url.includes('date=')
+        ? Promise.resolve(jsonResponse(historical))
+        : Promise.resolve(liveHead),
+    );
+    const { result } = renderHook(() =>
+      usePinSetupStatus({ marketOpen: false }),
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      result.current.setDate('2026-05-08');
+    });
+    await waitFor(() => expect(result.current.data?.mode).toBe('historical'));
+
+    await act(async () => {
+      rejectLiveBody(new SyntaxError('late'));
+      await Promise.resolve();
+    });
+
+    // The late failure is not reported and does not touch the picked date.
+    expect(mockCaptureUnlessAuth).not.toHaveBeenCalled();
+    expect(result.current.error).toBeNull();
+    expect(result.current.data).toEqual(historical);
+    expect(result.current.loading).toBe(false);
+  });
+
+  it('ignores a live request that fails after a date pick replaced it', async () => {
+    let rejectLive: (err: Error) => void = () => {};
+    const live = new Promise<Response>((_resolve, reject) => {
+      rejectLive = reject;
+    });
+    const historical = sampleStatus({ mode: 'historical', date: '2026-05-08' });
+    fetchMock.mockImplementation((url: string) =>
+      url.includes('date=') ? Promise.resolve(jsonResponse(historical)) : live,
+    );
+    const { result } = renderHook(() =>
+      usePinSetupStatus({ marketOpen: false }),
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      result.current.setDate('2026-05-08');
+    });
+    await waitFor(() => expect(result.current.data?.mode).toBe('historical'));
+
+    await act(async () => {
+      rejectLive(new Error('late'));
+      await Promise.resolve();
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.data).toEqual(historical);
+    expect(result.current.loading).toBe(false);
+  });
 });

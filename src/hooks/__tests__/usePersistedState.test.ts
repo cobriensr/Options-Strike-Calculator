@@ -1,4 +1,5 @@
 import { act, renderHook } from '@testing-library/react';
+import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { usePersistedState } from '../usePersistedState';
@@ -184,6 +185,56 @@ describe('usePersistedState', () => {
       const firstSetter = result.current[1];
       rerender();
       expect(result.current[1]).toBe(firstSetter);
+    });
+  });
+
+  describe('storage that is missing', () => {
+    const originalStorage = Object.getOwnPropertyDescriptor(
+      window,
+      'localStorage',
+    );
+
+    beforeEach(() => {
+      Object.defineProperty(window, 'localStorage', {
+        value: undefined,
+        configurable: true,
+      });
+    });
+
+    afterEach(() => {
+      if (originalStorage) {
+        Object.defineProperty(window, 'localStorage', originalStorage);
+      }
+    });
+
+    it('returns the default value, and runs a thunk default once', () => {
+      const plain = renderHook(() => usePersistedState(KEY, 'dflt'));
+      expect(plain.result.current[0]).toBe('dflt');
+
+      const factory = vi.fn(() => 'lazy');
+      const lazy = renderHook(() => usePersistedState<string>(KEY, factory));
+      expect(lazy.result.current[0]).toBe('lazy');
+      expect(factory).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a new value in memory without throwing', () => {
+      const { result } = renderHook(() => usePersistedState(KEY, 'dflt'));
+
+      expect(() => act(() => result.current[1]('next'))).not.toThrow();
+
+      expect(result.current[0]).toBe('next');
+    });
+  });
+
+  describe('writes', () => {
+    it('writes the initial value once when StrictMode runs the effect twice', () => {
+      const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+
+      renderHook(() => usePersistedState(KEY, 'a'), { wrapper: StrictMode });
+
+      // The second run of the effect sees the value it already wrote.
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      expect(setItemSpy).toHaveBeenCalledWith(KEY, '"a"');
     });
   });
 });
