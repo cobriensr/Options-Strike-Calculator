@@ -100,7 +100,6 @@ export function useDarkPoolLevels(
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [fetchedAt, setFetchedAt] = useState<number | null>(null);
-  const mountedRef = useRef(true);
 
   // Own date — decoupled from the app's vix.selectedDate so that browsing
   // dark pool history doesn't re-anchor the Black-Scholes math. It follows
@@ -220,17 +219,11 @@ export function useDarkPoolLevels(
       }
     } finally {
       // Only clear loading if this fetch wasn't superseded — a newer
-      // fetch owns loading=true until it itself resolves.
-      if (mountedRef.current && abortRef.current === ctrl) setLoading(false);
+      // fetch owns loading=true until it itself resolves. Superseding and
+      // unmounting both abort `ctrl`, so one check covers both.
+      if (!ctrl.signal.aborted) setLoading(false);
     }
   }, [selectedDate, selectedSymbol, scrubTime]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   // The LIVE button: clear the scrub and go back to following today, so LIVE
   // from a past date lands on today's live view and then rolls with it.

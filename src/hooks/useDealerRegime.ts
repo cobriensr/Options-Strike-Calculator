@@ -74,7 +74,6 @@ export function useDealerRegime(
   const [data, setData] = useState<DealerRegimeResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const mountedRef = useRef(true);
   // Cancels any in-flight request on rerun / unmount so a stale response
   // can't clobber a newer fetch's state and the browser stops the
   // bandwidth burn on rapid date/at changes.
@@ -87,8 +86,8 @@ export function useDealerRegime(
 
     try {
       const next = await fetchDealerRegime(date, at, ctrl.signal);
-      if (!mountedRef.current) return;
-      // Superseded by a newer fetch between resolve and parse — bail.
+      // Superseded by a newer fetch, or unmounted (the unmount cleanup below
+      // aborts this controller), between resolve and parse — bail.
       if (ctrl.signal.aborted) return;
       setData(next);
       setError(null);
@@ -99,17 +98,11 @@ export function useDealerRegime(
       setError(getErrorMessage(err));
     } finally {
       // Only clear loading if this fetch wasn't superseded — a newer
-      // fetch owns loading=true until it itself resolves.
-      if (mountedRef.current && abortRef.current === ctrl) setLoading(false);
+      // fetch owns loading=true until it itself resolves. Superseding and
+      // unmounting both abort `ctrl`, so one check covers both.
+      if (!ctrl.signal.aborted) setLoading(false);
     }
   }, [date, at]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   // Eager mount fetch — usePolling only schedules the recurring tick.
   useEffect(() => {

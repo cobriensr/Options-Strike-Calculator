@@ -188,7 +188,6 @@ export function useGexStrikeExpiry(
   const [error, setError] = useState<string | null>(null);
   const [errors, setErrors] =
     useState<Record<GexStrikeExpiryTicker, string | null>>(emptyErrors);
-  const mountedRef = useRef(true);
   // The round in flight, with the key (expiry, at) it asks for. A round for a
   // different key aborts it, and so does unmount, so whichever key was
   // requested last wins and a late answer from an older one cannot clobber
@@ -230,9 +229,10 @@ export function useGexStrikeExpiry(
         ),
       );
 
-      // Unmounted or superseded by a newer round while in flight: bail before
-      // touching state or the failure counters (an aborted fetch is not a miss).
-      if (!mountedRef.current || ctrl.signal.aborted) return;
+      // Unmounted or superseded by a newer round while in flight (both abort
+      // this round's controller): bail before touching state or the failure
+      // counters (an aborted fetch is not a miss).
+      if (ctrl.signal.aborted) return;
 
       const next = emptyData();
       const nextErrors = emptyErrors();
@@ -291,14 +291,14 @@ export function useGexStrikeExpiry(
     }
   }, [expiry, at]);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
+  // Unmount aborts the round in flight and drops its marker.
+  useEffect(
+    () => () => {
       inFlightRef.current?.ctrl.abort();
       inFlightRef.current = null;
-    };
-  }, []);
+    },
+    [],
+  );
 
   // Eager mount fetch — usePolling only schedules the recurring tick.
   useEffect(() => {
