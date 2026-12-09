@@ -161,6 +161,7 @@ describe('fetch-gex-0dte handler', () => {
     mockWriteFeatureRows.mockResolvedValue({
       written: 0,
       skipped: 0,
+      failed: false,
       modes: {
         oi: { written: 0, skipped: 0 },
         vol: { written: 0, skipped: 0 },
@@ -853,6 +854,7 @@ describe('fetch-gex-0dte handler', () => {
     mockWriteFeatureRows.mockResolvedValueOnce({
       written: 27,
       skipped: 3,
+      failed: false,
       modes: {
         oi: { written: 10, skipped: 0 },
         vol: { written: 9, skipped: 1 },
@@ -887,11 +889,13 @@ describe('fetch-gex-0dte handler', () => {
     expect(writeTs).toBe('2026-03-24T14:30:00.000Z');
 
     expect(res._json).toMatchObject({
+      status: 'success',
       success: true,
       stored: 1,
       features: {
         written: 27,
         skipped: 3,
+        failed: false,
         modes: {
           oi: { written: 10, skipped: 0 },
           vol: { written: 9, skipped: 1 },
@@ -899,6 +903,11 @@ describe('fetch-gex-0dte handler', () => {
         },
       },
     });
+    expect(res._json).not.toHaveProperty('message');
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ featuresWritten: 27, featuresSkipped: 3 }),
+      'fetch-gex-0dte: gex_target_features written',
+    );
   });
 
   it('skips writeFeatureRows when snapshot history is too short (<2)', async () => {
@@ -922,12 +931,15 @@ describe('fetch-gex-0dte handler', () => {
     expect(mockWriteFeatureRows).not.toHaveBeenCalled();
     // features left null when the helper wasn't called (short history)
     expect((res._json as { features: unknown }).features).toBeNull();
-    // But the raw snapshot fields are still populated
+    // But the raw snapshot fields are still populated. A history too short
+    // for features is not a failure: the run stays a success.
     expect(res._json).toMatchObject({
+      status: 'success',
       success: true,
       stored: 1,
       skipped: 0,
     });
+    expect(res._json).not.toHaveProperty('message');
   });
 
   it('does NOT run feature helpers when the raw insert stored 0 rows', async () => {
@@ -951,13 +963,24 @@ describe('fetch-gex-0dte handler', () => {
     expect(mockWriteFeatureRows).not.toHaveBeenCalled();
   });
 
-  it('returns 200 with features.error when the feature helper throws', async () => {
+  it('reports partial, with the message and still a 200, when writeFeatureRows reports failed', async () => {
     process.env.UW_API_KEY = 'uwkey';
     mockLoadSnapshotHistory.mockResolvedValueOnce([
       { timestamp: '2026-03-24T14:29:00.000Z', price: 5800, strikes: [] },
       { timestamp: '2026-03-24T14:30:00.000Z', price: 5800.5, strikes: [] },
     ]);
-    mockWriteFeatureRows.mockRejectedValueOnce(new Error('scoring boom'));
+    // What the real helper returns when its INSERT rejects or the scorer
+    // throws: zero counts, `failed: true`, the helper's own Sentry capture.
+    mockWriteFeatureRows.mockResolvedValueOnce({
+      written: 0,
+      skipped: 0,
+      failed: true,
+      modes: {
+        oi: { written: 0, skipped: 0 },
+        vol: { written: 0, skipped: 0 },
+        dir: { written: 0, skipped: 0 },
+      },
+    });
     stubFetch([makeStrikeRow()]);
 
     const res = mockResponse();
@@ -969,20 +992,62 @@ describe('fetch-gex-0dte handler', () => {
       res,
     );
 
-    // Raw snapshot response fields must still be populated
+    // The raw rows landed, so the run answers 200 (a partial run is an ok
+    // check-in) with the raw counts populated. The status says what
+    // happened, though: the feature write did not.
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({
+      status: 'partial',
+      message: 'gex_target_features write failed',
+      success: true,
+      stored: 1,
+      skipped: 0,
+      features: { written: 0, skipped: 0, failed: true },
+    });
+    // The helper reported the failure to Sentry itself; the cron adds no
+    // second event for it, and no "written" line contradicts the warning.
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(logger.info).not.toHaveBeenCalledWith(
+      expect.anything(),
+      'fetch-gex-0dte: gex_target_features written',
+    );
+  });
+
+  it('returns 200 and reports partial, with features.error, when loading the snapshot history rejects', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    mockLoadSnapshotHistory.mockRejectedValueOnce(new Error('history boom'));
+    stubFetch([makeStrikeRow()]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    // A failed history SELECT is the one feature-phase failure the helper
+    // rethrows: the cron catches it, captures it once and reports partial.
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      message: 'gex_target_features write failed',
       success: true,
       stored: 1,
       skipped: 0,
       features: { error: true },
     });
-
-    // Sentry received the feature-phase tag
+    expect(mockWriteFeatureRows).not.toHaveBeenCalled();
     expect(Sentry.setTag).toHaveBeenCalledWith('feature.phase', 'write');
-    expect(Sentry.captureException).toHaveBeenCalledWith(expect.any(Error));
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'history boom' }),
+    );
     expect(logger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ err: expect.any(Error) }),
+      expect.objectContaining({
+        err: expect.objectContaining({ message: 'history boom' }),
+      }),
       'fetch-gex-0dte: feature write threw unexpectedly',
     );
   });

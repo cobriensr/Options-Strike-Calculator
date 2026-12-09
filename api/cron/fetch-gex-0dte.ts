@@ -370,7 +370,14 @@ export default withCronInstrumentation(
     // Sentry and the cron still returns 200 with the raw snapshot
     // counts populated. We deliberately do NOT short-circuit on feature
     // errors — the raw data pipeline must remain resilient to scoring
-    // bugs.
+    // bugs. The status is honest about it, though: a failed feature write
+    // reports `partial` (still a 200 with an ok check-in), never `success`.
+    //
+    // A failure reaches here by one of two paths. `loadSnapshotHistory`
+    // rethrows a failed SELECT, which the catch below captures. The
+    // `writeFeatureRows` helper never throws for a failed scorer or INSERT:
+    // it reports both to Sentry itself and returns `failed: true`, so the
+    // cron adds no second event for those.
     let featureStatus: WriteFeatureRowsResult | { error: true } | null = null;
     if (result.stored > 0) {
       const timestamp = verdict.snapshotTime;
@@ -392,17 +399,21 @@ export default withCronInstrumentation(
             timestamp,
           );
           featureStatus = featureResult;
-          logger.info(
-            {
-              date: today,
-              timestamp,
-              historyCount: snapshots.length,
-              featuresWritten: featureResult.written,
-              featuresSkipped: featureResult.skipped,
-              modes: featureResult.modes,
-            },
-            'fetch-gex-0dte: gex_target_features written',
-          );
+          // A failed write already warned and reached Sentry in the helper;
+          // an info line saying "written" would contradict it.
+          if (!featureResult.failed) {
+            logger.info(
+              {
+                date: today,
+                timestamp,
+                historyCount: snapshots.length,
+                featuresWritten: featureResult.written,
+                featuresSkipped: featureResult.skipped,
+                modes: featureResult.modes,
+              },
+              'fetch-gex-0dte: gex_target_features written',
+            );
+          }
         }
       } catch (featureErr) {
         featureStatus = { error: true };
@@ -423,11 +434,20 @@ export default withCronInstrumentation(
           : {
               written: featureStatus.written,
               skipped: featureStatus.skipped,
+              failed: featureStatus.failed,
               modes: featureStatus.modes,
             };
 
+    // Thrown (the history SELECT) or reported by the helper (`failed`).
+    const featureWriteFailed =
+      featureStatus !== null &&
+      ('error' in featureStatus || featureStatus.failed);
+
     return {
-      status: 'success',
+      status: featureWriteFailed ? 'partial' : 'success',
+      ...(featureWriteFailed && {
+        message: 'gex_target_features write failed',
+      }),
       metadata: {
         success: true,
         price,

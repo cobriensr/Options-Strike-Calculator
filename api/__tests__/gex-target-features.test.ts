@@ -4,11 +4,11 @@
  * Tests for the GexTarget feature helper (Phase 4, subagent 4A).
  *
  * Covers:
- *  - loadSnapshotHistory grouping, ordering, camelCase conversion, and
- *    defensive behavior on malformed rows or query errors
+ *  - loadSnapshotHistory grouping, ordering, camelCase conversion, defensive
+ *    behavior on malformed rows, and a failed query rethrown to the caller
  *  - writeFeatureRows happy path, empty-input short-circuits, row
- *    flattening, per-mode breakdown, nearest-wall computation, and the
- *    non-blocking error path
+ *    flattening, per-mode breakdown, nearest-wall computation, and a failed
+ *    scorer or insert reported through `failed` and Sentry (never thrown)
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -32,6 +32,10 @@ vi.mock('../_lib/logger.js', () => ({
   },
 }));
 
+vi.mock('../_lib/sentry.js', () => ({
+  Sentry: { captureException: vi.fn() },
+}));
+
 // Wrap `computeGexTarget` at the module boundary: every existing test keeps
 // the real implementation (the wrapper's default), and a test that needs the
 // scorer to throw or to return empty leaderboards queues one override.
@@ -53,6 +57,7 @@ import {
 } from '../_lib/gex-target-features.js';
 import type { GexTargetFeatureRow } from '../_lib/gex-target-features.js';
 import logger from '../_lib/logger.js';
+import { Sentry } from '../_lib/sentry.js';
 import { computeGexTarget } from '../../src/utils/gex-target/index.js';
 import type { GexSnapshot } from '../../src/utils/gex-target/index.js';
 
@@ -284,18 +289,20 @@ describe('loadSnapshotHistory', () => {
     expect(result[0]!.timestamp).toBe('2026-03-24T14:30:00.000Z');
   });
 
-  it('returns empty and logs on DB query error', async () => {
-    mockQuery.mockRejectedValueOnce(new Error('connection reset'));
-    const result = await loadSnapshotHistory(
-      '2026-03-24',
-      '2026-03-24T14:30:00.000Z',
-      10,
-    );
-    expect(result).toEqual([]);
+  it('logs a failed query and rethrows it, so a read failure is not read as no history', async () => {
+    const queryError = new Error('connection reset');
+    mockQuery.mockRejectedValueOnce(queryError);
+
+    await expect(
+      loadSnapshotHistory('2026-03-24', '2026-03-24T14:30:00.000Z', 10),
+    ).rejects.toBe(queryError);
+
     expect(logger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ err: expect.any(Error) }),
+      expect.objectContaining({ err: queryError }),
       'loadSnapshotHistory: gex_strike_0dte query failed',
     );
+    // The caller captures what it catches: one event, not two.
+    expect(Sentry.captureException).not.toHaveBeenCalled();
   });
 });
 
@@ -328,6 +335,7 @@ describe('writeFeatureRows', () => {
     );
     expect(result.written).toBe(0);
     expect(result.skipped).toBe(0);
+    expect(result.failed).toBe(false);
     expect(mockQuery).not.toHaveBeenCalled();
   });
 
@@ -340,6 +348,7 @@ describe('writeFeatureRows', () => {
     );
     expect(result.written).toBe(0);
     expect(result.skipped).toBe(0);
+    expect(result.failed).toBe(false);
     expect(mockQuery).not.toHaveBeenCalled();
   });
 
@@ -397,9 +406,10 @@ describe('writeFeatureRows', () => {
     expect(result.modes.dir.skipped).toBe(9);
   });
 
-  it('returns zeros and logs on DB insert error without re-throwing', async () => {
+  it('reports a rejected insert as failed: zero counts, a warning, one Sentry capture, no re-throw', async () => {
     const snapshots = buildSnapshotHistory(5);
-    mockQuery.mockRejectedValueOnce(new Error('deadlock detected'));
+    const insertError = new Error('deadlock detected');
+    mockQuery.mockRejectedValueOnce(insertError);
 
     const result = await writeFeatureRows(
       snapshots,
@@ -407,12 +417,30 @@ describe('writeFeatureRows', () => {
       snapshots.at(-1)!.timestamp,
     );
 
+    expect(result.failed).toBe(true);
     expect(result.written).toBe(0);
     expect(result.skipped).toBe(0);
     expect(logger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ err: expect.any(Error) }),
+      expect.objectContaining({ err: insertError }),
       'writeFeatureRows: gex_target_features insert failed',
     );
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(insertError, {
+      tags: { 'feature.phase': 'insert' },
+    });
+  });
+
+  it('reports failed: false and captures nothing on a clean write', async () => {
+    const snapshots = buildSnapshotHistory(5);
+
+    const result = await writeFeatureRows(
+      snapshots,
+      '2026-03-24',
+      snapshots.at(-1)!.timestamp,
+    );
+
+    expect(result.failed).toBe(false);
+    expect(Sentry.captureException).not.toHaveBeenCalled();
   });
 
   it('row flattening: identity and Layer 2 columns land in the right slots', async () => {
@@ -570,9 +598,11 @@ describe('writeFeatureRows', () => {
 // ── writeFeatureRows: scorer and RETURNING edge cases ───────────────────
 
 describe('writeFeatureRows scorer and RETURNING edge cases', () => {
+  // Nothing to write and nothing broken: `failed` is false.
   const ZERO_RESULT = {
     written: 0,
     skipped: 0,
+    failed: false,
     modes: {
       oi: { written: 0, skipped: 0 },
       vol: { written: 0, skipped: 0 },
@@ -594,9 +624,10 @@ describe('writeFeatureRows scorer and RETURNING edge cases', () => {
     );
   });
 
-  it('swallows a scorer that throws: zero result, a warning naming it, no insert', async () => {
+  it('reports a scorer that throws as failed: zero counts, a warning naming it, one Sentry capture, no insert', async () => {
+    const scorerError = new Error('bad shape');
     vi.mocked(computeGexTarget).mockImplementationOnce(() => {
-      throw new Error('bad shape');
+      throw scorerError;
     });
     const snapshots = buildSnapshotHistory(2);
 
@@ -606,12 +637,16 @@ describe('writeFeatureRows scorer and RETURNING edge cases', () => {
       snapshots[1]!.timestamp,
     );
 
-    expect(result).toEqual(ZERO_RESULT);
+    expect(result).toEqual({ ...ZERO_RESULT, failed: true });
     expect(logger.warn).toHaveBeenCalledTimes(1);
     expect(logger.warn).toHaveBeenCalledWith(
-      { err: expect.objectContaining({ message: 'bad shape' }) },
+      { err: scorerError },
       'writeFeatureRows: computeGexTarget threw',
     );
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(scorerError, {
+      tags: { 'feature.phase': 'compute' },
+    });
     expect(mockQuery).not.toHaveBeenCalled();
   });
 

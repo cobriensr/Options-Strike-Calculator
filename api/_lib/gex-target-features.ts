@@ -21,11 +21,18 @@
  *
  * Error-handling philosophy — feature writes are NON-BLOCKING for the
  * cron. The raw snapshot write has already been committed by the time
- * this helper runs; if `computeGexTarget` throws, if the SQL insert
- * fails, or if the feature universe is empty, we log and return zeros
- * rather than propagating the error. The raw data pipeline must remain
- * resilient even if the scoring math has bugs, so a feature-write
- * regression never causes lost `gex_strike_0dte` rows.
+ * this helper runs, so `writeFeatureRows` never throws for a scoring or
+ * insert failure: if `computeGexTarget` throws or the SQL insert fails, it
+ * logs, reports the error to Sentry, and returns zero counts with
+ * `failed: true`. The caller reads `failed` to report a partial run. An
+ * empty feature universe is not a failure: zero counts, `failed: false`.
+ * The raw data pipeline must remain resilient even if the scoring math has
+ * bugs, so a feature-write regression never causes lost `gex_strike_0dte`
+ * rows.
+ *
+ * `loadSnapshotHistory` is the read side and does rethrow: a failed SELECT
+ * is not the same as "no history yet", and the caller decides what a read
+ * failure means for its run.
  *
  * DEX and VEX are stored in Layer 2 (`delta_net`, `vanna_net`) but
  * deliberately NOT scored in v1 (see Appendix I of the plan doc) — they
@@ -40,6 +47,7 @@ import {
   numOrNull as canonicalNumOrNull,
   parsedOrFallback,
 } from './numeric-coercion.js';
+import { Sentry } from './sentry.js';
 import {
   GEX_TARGET_CONFIG,
   computeGexTarget,
@@ -58,10 +66,15 @@ import {
  * Summary of what `writeFeatureRows` actually wrote to the database.
  * Per-mode breakdowns are reported separately so the cron log can tell
  * at a glance which mode(s) produced data on a given snapshot.
+ *
+ * `failed` is true when the scorer threw or the INSERT was rejected (the
+ * counts are then zero, as for "nothing to write"). It is false on every
+ * other path, including too few snapshots and an empty feature universe.
  */
 export interface WriteFeatureRowsResult {
   written: number;
   skipped: number;
+  failed: boolean;
   modes: {
     oi: { written: number; skipped: number };
     vol: { written: number; skipped: number };
@@ -137,12 +150,18 @@ const COLUMNS_PER_ROW = 31;
  * (latest LAST) — which is the ordering `computeGexTarget` expects.
  *
  * Returns an empty array when:
+ *  - `historySize` is not positive
  *  - the DB query returns no rows
  *  - every candidate timestamp is dropped during defensive validation
  *
  * Defensive behavior: if an individual timestamp's rows have bad price
  * data or an unparsable strike, that whole timestamp is logged and
  * skipped rather than crashing the helper.
+ *
+ * A failed query is logged and rethrown, never returned as `[]`: an empty
+ * array means "no history", and a caller that read a failure as that would
+ * skip its feature write with no trace. It is not captured here; the caller
+ * reports what it catches, so one failure is one Sentry event.
  */
 export async function loadSnapshotHistory(
   date: string,
@@ -193,7 +212,7 @@ export async function loadSnapshotHistory(
       { err, date, asOfTimestamp },
       'loadSnapshotHistory: gex_strike_0dte query failed',
     );
-    return [];
+    throw err;
   }
 
   if (rows.length === 0) return [];
@@ -280,10 +299,14 @@ function groupRowsIntoSnapshots(rows: RawStrikeRow[]): GexSnapshot[] {
  * 30 rows per call (10 strikes × 3 modes) with a single multi-row
  * INSERT that uses `ON CONFLICT DO NOTHING` for idempotence.
  *
- * Returns zeros (without touching the DB) when:
+ * Returns zeros with `failed: false` (without touching the DB) when:
  *  - the input snapshot history is too short (< 2 snapshots)
  *  - `computeGexTarget` returns empty leaderboards for every mode
- *  - the SQL insert throws (logged as a warning, never re-raised)
+ *
+ * Returns zeros with `failed: true` when `computeGexTarget` throws (no
+ * insert is attempted) or the SQL insert is rejected. Each is logged as a
+ * warning and reported to Sentry with a `feature.phase` tag naming the
+ * step (`compute` or `insert`), and never re-raised.
  *
  * The `skipped` counter reflects rows that collided with the unique
  * constraint — this is expected and normal under backfill re-runs.
@@ -296,6 +319,7 @@ export async function writeFeatureRows(
   const empty: WriteFeatureRowsResult = {
     written: 0,
     skipped: 0,
+    failed: false,
     modes: {
       oi: { written: 0, skipped: 0 },
       vol: { written: 0, skipped: 0 },
@@ -316,7 +340,8 @@ export async function writeFeatureRows(
     scored = computeGexTarget(snapshots);
   } catch (err) {
     logger.warn({ err }, 'writeFeatureRows: computeGexTarget threw');
-    return empty;
+    Sentry.captureException(err, { tags: { 'feature.phase': 'compute' } });
+    return { ...empty, failed: true };
   }
 
   // Accumulate (mode, score, nearest-wall) triples so we can issue a
@@ -374,7 +399,8 @@ export async function writeFeatureRows(
     }>;
   } catch (err) {
     logger.warn({ err }, 'writeFeatureRows: gex_target_features insert failed');
-    return empty;
+    Sentry.captureException(err, { tags: { 'feature.phase': 'insert' } });
+    return { ...empty, failed: true };
   }
 
   // Per-mode tally. `RETURNING mode` lets us split the written count
@@ -389,6 +415,7 @@ export async function writeFeatureRows(
   const result: WriteFeatureRowsResult = {
     written: insertResult.length,
     skipped: plans.length - insertResult.length,
+    failed: false,
     modes: {
       oi: {
         written: writtenByMode.oi,

@@ -207,9 +207,19 @@ async function processDay(date: string, totals: Totals): Promise<void> {
       const result = await writeFeatureRows(snapshots, date, timestamp);
       written += result.written;
       skipped += result.skipped;
+      if (result.failed) {
+        // writeFeatureRows does not throw for a failed scorer or INSERT:
+        // it logs the cause and returns `failed: true`. Count it, so the
+        // day summary and the totals show the timestamp as an error.
+        errors++;
+        console.warn(
+          `    [${date} ${timestamp}] feature write failed (cause logged by the helper)`,
+        );
+      }
     } catch (err) {
-      // writeFeatureRows is defensive and swallows its own errors, so
-      // this catch is for truly unexpected failures (e.g. network).
+      // loadSnapshotHistory rethrows a failed DB read (it is not "no
+      // history"), and anything else unexpected lands here too. One bad
+      // timestamp must not stop the backfill, so count it and go on.
       errors++;
       console.warn(
         `    [${date} ${timestamp}] unexpected error: ${(err as Error).message}`,
