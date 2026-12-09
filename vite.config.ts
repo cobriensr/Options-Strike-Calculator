@@ -313,8 +313,8 @@ export default defineConfig({
         'api/_lib/**': { branches: 95, lines: 98 },
         'api/!({_lib,cron,__tests__}/**)': { branches: 96, lines: 96 },
         'src/components/**': { branches: 87, lines: 94 },
-        'src/hooks/**': { branches: 85, lines: 96 },
-        'src/utils/**': { branches: 92, lines: 97 },
+        'src/hooks/**': { branches: 94, lines: 97 },
+        'src/utils/**': { branches: 96, lines: 98 },
       },
       include: ['src/**/*.ts', 'src/**/*.tsx', 'api/**/*.ts'],
       exclude: [
