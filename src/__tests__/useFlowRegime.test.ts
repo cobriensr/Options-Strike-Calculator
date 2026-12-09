@@ -8,6 +8,7 @@ import { renderHook, waitFor, act } from '@testing-library/react';
 import {
   useFlowRegime,
   parseFlowRegime,
+  parseSnapshot,
   type FlowRegimeResponse,
 } from '../hooks/useFlowRegime';
 
@@ -86,6 +87,65 @@ describe('parseFlowRegime', () => {
     expect(parsed.latest?.idxputPercentile).toBeNull();
     expect(parsed.latest?.baselineVersion).toBeNull();
   });
+});
+
+describe('parseFlowRegime: edge payloads', () => {
+  it.each([
+    ['a string', '5'],
+    ['missing', undefined],
+    ['null', null],
+  ])('reads a slot that is %s as 0', (_label, slot) => {
+    const parsed = parseFlowRegime({
+      date: '2026-06-06',
+      latest: { ...sampleResponse().latest, slot },
+    });
+    expect(parsed.latest?.slot).toBe(0);
+  });
+
+  it('keeps a numeric slot', () => {
+    expect(parseFlowRegime(sampleResponse()).latest?.slot).toBe(2);
+  });
+
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+  ])('returns an empty envelope for a %s payload', (_label, raw) => {
+    expect(parseFlowRegime(raw)).toEqual({ date: '', latest: null });
+  });
+});
+
+describe('parseSnapshot', () => {
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+  ])('falls back to the defaults for a %s snapshot', (_label, raw) => {
+    expect(parseSnapshot(raw)).toEqual({
+      date: '',
+      slot: 0,
+      computedAt: '',
+      ndTilt: null,
+      idx0dtePutShare: null,
+      ndPercentile: null,
+      idxputPercentile: null,
+      regime: 'normal',
+      color: 'gray',
+      nTrades: 0,
+      baselineVersion: null,
+    });
+  });
+
+  it.each([
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['a string', '0.4'],
+  ])(
+    'reads a metric that is %s as missing, and keeps a finite one',
+    (_label, bad) => {
+      const parsed = parseSnapshot({ ndTilt: bad, ndPercentile: 0.4 });
+      expect(parsed.ndTilt).toBeNull();
+      expect(parsed.ndPercentile).toBe(0.4);
+    },
+  );
 });
 
 describe('useFlowRegime', () => {

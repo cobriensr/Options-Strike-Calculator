@@ -89,8 +89,15 @@ function numOrNull(v: unknown): number | null {
   return v;
 }
 
-/** Coerce one raw snapshot object into a typed FlowRegimeSnapshot. */
-function parseSnapshot(raw: unknown): FlowRegimeSnapshot {
+/**
+ * Coerce one raw snapshot object into a typed FlowRegimeSnapshot.
+ *
+ * Exported only for its own table test (coverage-gaps spec 2026-12-06,
+ * "Fallbacks stay": a pure private helper may be exported). It parses
+ * outside data, so its nullish guard stays, and `parseFlowRegime` never
+ * hands it a nullish value, so only a direct call reaches that arm.
+ */
+export function parseSnapshot(raw: unknown): FlowRegimeSnapshot {
   const o = (raw ?? {}) as Record<string, unknown>;
   const regime = REGIMES.has(o.regime as string)
     ? (o.regime as FlowRegime)
