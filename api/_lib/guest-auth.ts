@@ -149,7 +149,9 @@ export function rejectIfNotOwnerOrGuest(
  * api-helpers.ts but extended to accept guest cookies. Returns `true` if the
  * request was rejected (response already sent), `false` if it passed. `done`
  * records the rejection's status for a handler that reports request metrics;
- * a handler with none leaves it out.
+ * a handler with none leaves it out. A handler that has a `done` from
+ * `metrics.request` must pass it, or its 401/403 counts are lost: the type
+ * checker no longer enforces it.
  */
 export async function guardOwnerOrGuestEndpoint(
   req: VercelRequest,
