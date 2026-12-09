@@ -286,9 +286,16 @@ describe('GET /api/futures/snapshot?at=<ISO>', () => {
     await handler(mockRequest({ method: 'GET', query: { at: value } }), res);
 
     expect(res._status).toBe(400);
-    const json = res._json as { error: string; details: unknown };
+    const json = res._json as {
+      error: string;
+      details: { formErrors: unknown; fieldErrors: { at?: unknown[] } };
+    };
     expect(json.error).toBe('Invalid query');
-    expect(json.details).toBeDefined();
+    // Zod's flattened error: nothing at the form level, the reason under `at`.
+    const { formErrors, fieldErrors } = json.details;
+    expect(Array.isArray(formErrors)).toBe(true);
+    expect(fieldErrors.at?.length).toBeGreaterThan(0);
+    expect(fieldErrors.at?.every((m) => typeof m === 'string')).toBe(true);
   });
 
   it('returns 400 when `at` is an array (duplicate query param)', async () => {

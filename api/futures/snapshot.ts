@@ -204,7 +204,7 @@ export default withRequestScope(
       res.setHeader('Cache-Control', 'no-store');
       return res.status(400).json({
         error: 'Invalid query',
-        details: parsed.error.flatten(),
+        details: z.flattenError(parsed.error),
       });
     }
 
