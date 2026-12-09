@@ -262,6 +262,39 @@ describe('useIntervalBAFeed', () => {
       tags: { context: 'interval_ba_feed' },
     });
   });
+
+  // An error reply whose body carries no message falls back to the HTTP status
+  // line, and the status stays on the error for the capture helper to read.
+  it.each([
+    [
+      'is not JSON',
+      () => Promise.reject(new SyntaxError('Unexpected token < in JSON')),
+    ],
+    ['has no error field', () => Promise.resolve({})],
+  ])(
+    'shows the HTTP status line when an error reply %s',
+    async (_name, json) => {
+      globalThis.fetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status: 502,
+        statusText: 'Bad Gateway',
+        json,
+      }) as unknown as typeof fetch;
+
+      const { result } = renderHook(() => useIntervalBAFeed(baseParams));
+
+      await waitFor(() => {
+        expect(result.current.loading).toBe(false);
+      });
+      expect(result.current.error).toBe('502 Bad Gateway');
+      expect(result.current.alerts).toEqual([]);
+      expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
+      expect(captureUnlessAuth).toHaveBeenCalledWith(
+        expect.objectContaining({ message: '502 Bad Gateway', status: 502 }),
+        { tags: { context: 'interval_ba_feed' } },
+      );
+    },
+  );
 });
 
 describe('useIntervalBAFeed settling and abort', () => {

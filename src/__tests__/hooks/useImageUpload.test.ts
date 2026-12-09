@@ -98,6 +98,23 @@ describe('useImageUpload', () => {
     expect(mockRevokeObjectURL).toHaveBeenCalledWith('blob:mock-url');
   });
 
+  it('leaves the images and their object URLs alone when the id is unknown', () => {
+    const { result } = renderHook(() => useImageUpload());
+
+    act(() => {
+      result.current.addImage(makeFile());
+    });
+    const [image] = result.current.images;
+
+    act(() => {
+      result.current.removeImage('img-nope');
+    });
+
+    expect(result.current.images).toHaveLength(1);
+    expect(result.current.images[0]).toBe(image);
+    expect(mockRevokeObjectURL).not.toHaveBeenCalled();
+  });
+
   // ── clearAllImages ──
 
   it('clears all images and revokes all object URLs', () => {
@@ -140,6 +157,26 @@ describe('useImageUpload', () => {
     });
 
     expect(result.current.images[0]!.label).toBe('Periscope (Delta Flow)');
+  });
+
+  it('updates only the named image and leaves the other one untouched', () => {
+    const { result } = renderHook(() => useImageUpload());
+
+    act(() => {
+      result.current.addImage(makeFile('a.png'));
+    });
+    act(() => {
+      result.current.addImage(makeFile('b.png'));
+    });
+    const [first, second] = result.current.images;
+
+    act(() => {
+      result.current.updateLabel(first!.id, 'Periscope (Delta Flow)');
+    });
+
+    expect(result.current.images[0]!.label).toBe('Periscope (Delta Flow)');
+    expect(result.current.images[1]).toBe(second);
+    expect(result.current.images[1]!.label).toBe('Unlabeled (not Periscope)');
   });
 
   // ── handleFileSelect ──

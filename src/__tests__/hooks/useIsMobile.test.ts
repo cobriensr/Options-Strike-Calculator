@@ -1,3 +1,5 @@
+import { createElement } from 'react';
+import { renderToString } from 'react-dom/server';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useIsMobile } from '../../hooks/useIsMobile';
@@ -135,6 +137,26 @@ describe('useIsMobile', () => {
       expect.any(Function),
     );
     expect(stub.listenerCount()).toBe(0);
+  });
+
+  it('renders false on the server whatever the viewport says, then reads the real one', () => {
+    // The server snapshot is only used while rendering on the server or
+    // hydrating, so it is reached with `renderToString`.
+    const stub = createMatchMediaStub(true);
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: stub.matchMedia,
+    });
+    function Probe() {
+      return createElement('span', null, String(useIsMobile()));
+    }
+
+    expect(renderToString(createElement(Probe))).toBe('<span>false</span>');
+
+    // The same query on the client says mobile.
+    const { result } = renderHook(() => useIsMobile());
+    expect(result.current).toBe(true);
   });
 
   it('falls back to false when window.matchMedia is unavailable (SSR-safe guard)', () => {
