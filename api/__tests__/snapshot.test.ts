@@ -1693,7 +1693,7 @@ describe('POST /api/snapshot', () => {
       ...extra,
     });
 
-    /** Every part of the relabel report: log, Sentry warning and metric. */
+    /** Every part of the relabel report: log, Sentry error and metric. */
     const expectRelabelReported = (
       behindMs: number,
       quotedAtIso: string | null,
@@ -1702,7 +1702,7 @@ describe('POST /api/snapshot', () => {
       const extra = { date: TODAY, entryTime, behindMs, quotedAtIso };
       expect(logger.warn).toHaveBeenCalledWith(extra, WARN_TEXT);
       expect(Sentry.captureMessage).toHaveBeenCalledWith(TITLE, {
-        level: 'warning',
+        level: 'error',
         fingerprint: [TITLE],
         extra,
       });

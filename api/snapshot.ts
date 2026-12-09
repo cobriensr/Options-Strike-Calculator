@@ -36,12 +36,13 @@
  * day's live saves as replays (2026-11-24, 78 rows), which blinded the
  * live-snapshot check and build-features' timing checks. A correct client
  * flags a replay only from 6 minutes behind. Every such relabel is logged,
- * counted (snapshot.backtest_flag_relabeled) and raised as a Sentry warning
- * (snapshot.backtest_flag_on_live_slot). It is never refused, and its quote is
- * not checked (owner decision 2026-12-08: a stale client may send no quotedAt,
- * and refusing would leave the day with no snapshots). Being unchecked, it
- * never replaces a row that came in live (saveSnapshot's keepLiveRow): it
- * updates only a replay row, and is otherwise skipped like a replay save is.
+ * counted (snapshot.backtest_flag_relabeled) and raised as a Sentry error
+ * (snapshot.backtest_flag_on_live_slot), so an alert rule sees it. It is never
+ * refused, and its quote is not checked (owner decision 2026-12-08: a stale
+ * client may send no quotedAt, and refusing would leave the day with no
+ * snapshots). Being unchecked, it never replaces a row that came in live
+ * (saveSnapshot's keepLiveRow): it updates only a replay row, and is otherwise
+ * skipped like a replay save is.
  * A save 4 minutes or more from the clock, for a past date, or with a label
  * that gives no slot, is stored as sent.
  *
@@ -329,7 +330,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         'Stored a replay-flagged save at a live slot as live, quote unchecked (stale client?)',
       );
       Sentry.captureMessage('snapshot.backtest_flag_on_live_slot', {
-        level: 'warning',
+        level: 'error',
         fingerprint: ['snapshot.backtest_flag_on_live_slot'],
         extra: context,
       });
