@@ -12,6 +12,12 @@ vi.mock('../../utils/auth', () => ({
 
 import { checkIsOwner } from '../../utils/auth';
 
+vi.mock('../../lib/sentry-helpers', () => ({
+  captureUnlessAuth: vi.fn(),
+}));
+
+import { captureUnlessAuth } from '../../lib/sentry-helpers';
+
 const mockFetch = vi.fn().mockResolvedValue({
   ok: true,
   json: async () => ({ alerts: [] }),
@@ -81,6 +87,7 @@ beforeEach(() => {
     json: async () => ({ alerts: [] }),
   });
   vi.mocked(checkIsOwner).mockReturnValue(true);
+  vi.mocked(captureUnlessAuth).mockClear();
 });
 
 afterEach(() => {
@@ -241,6 +248,55 @@ describe('useAlertPolling: fetch behavior', () => {
     expect(result.current.alerts).toEqual([]);
   });
 
+  it.each([
+    ['alerts is not an array', { alerts: 'nope' }],
+    ['the body is null', null],
+    ['the body has no alerts key', {}],
+  ])('drops a malformed payload silently when %s', async (_label, body) => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => body,
+    });
+
+    const { result } = renderHook(() => useAlertPolling(true));
+
+    await act(async () => {});
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(result.current.alerts).toEqual([]);
+    expect(result.current.unacknowledgedCount).toBe(0);
+    // A bad payload is dropped by design: no Sentry report, no chime.
+    expect(captureUnlessAuth).not.toHaveBeenCalled();
+  });
+
+  it('reports a sampled poll failure to Sentry with the poll context', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const failure = new Error('boom');
+    mockFetch.mockRejectedValueOnce(failure);
+
+    renderHook(() => useAlertPolling(true));
+
+    await act(async () => {});
+
+    expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
+    expect(captureUnlessAuth).toHaveBeenCalledWith(failure, {
+      level: 'warning',
+      tags: { context: 'alerts_poll', sampled: '10%' },
+    });
+  });
+
+  it('skips the Sentry report for a poll failure outside the sample', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.99);
+    mockFetch.mockRejectedValueOnce(new Error('boom'));
+
+    const { result } = renderHook(() => useAlertPolling(true));
+
+    await act(async () => {});
+
+    expect(captureUnlessAuth).not.toHaveBeenCalled();
+    expect(result.current.alerts).toEqual([]);
+  });
+
   it('passes since param on subsequent fetches', async () => {
     const alert = makeAlert({
       id: 1,
@@ -353,6 +409,56 @@ describe('useAlertPolling: acknowledge', () => {
     // State should be updated
     expect(result.current.alerts[0]!.acknowledged).toBe(true);
     expect(result.current.unacknowledgedCount).toBe(0);
+  });
+
+  it('acknowledging one alert leaves the others untouched', async () => {
+    const alerts = [
+      makeAlert({ id: 1, acknowledged: false }),
+      makeAlert({ id: 2, acknowledged: false }),
+    ];
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ alerts }),
+    });
+
+    const { result } = renderHook(() => useAlertPolling(true));
+
+    await waitFor(() => expect(result.current.alerts.length).toBe(2));
+
+    mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({}) });
+
+    await act(async () => {
+      await result.current.acknowledge(1);
+    });
+
+    const byId = new Map(result.current.alerts.map((a) => [a.id, a]));
+    expect(byId.get(1)!.acknowledged).toBe(true);
+    expect(byId.get(2)!.acknowledged).toBe(false);
+    expect(result.current.unacknowledgedCount).toBe(1);
+  });
+
+  it('reports an ack failure to Sentry with the ack context', async () => {
+    const alerts = [makeAlert({ id: 7, acknowledged: false })];
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ alerts }),
+    });
+
+    const { result } = renderHook(() => useAlertPolling(true));
+
+    await waitFor(() => expect(result.current.alerts.length).toBe(1));
+
+    const failure = new Error('ack down');
+    mockFetch.mockRejectedValueOnce(failure);
+
+    await act(async () => {
+      await result.current.acknowledge(7);
+    });
+
+    expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
+    expect(captureUnlessAuth).toHaveBeenCalledWith(failure, {
+      tags: { context: 'alerts_ack' },
+    });
   });
 
   it('handles ack failure silently', async () => {

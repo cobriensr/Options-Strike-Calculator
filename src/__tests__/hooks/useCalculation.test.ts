@@ -112,6 +112,28 @@ describe('useCalculation', () => {
     expect(result.current.errors['multiplier']).toBeDefined();
   });
 
+  it('surfaces the VIX-zero error from resolveIV and returns no results', () => {
+    const { result } = renderCalc({ dVix: '0', dMult: '1.15' });
+    expect(result.current.errors['iv']).toBe(
+      'VIX cannot be zero; enter a value > 0',
+    );
+    expect(result.current.results).toBeNull();
+  });
+
+  it('surfaces the out-of-range multiplier error from resolveIV and returns no results', () => {
+    const { result } = renderCalc({ dVix: '19', dMult: '5' });
+    expect(result.current.errors['iv']).toBe('Multiplier must be 1 to 2');
+    expect(result.current.results).toBeNull();
+  });
+
+  it('surfaces the direct-IV percent-entry error from resolveIV and returns no results', () => {
+    const { result } = renderCalc({ ivMode: 'direct', dIV: '3' });
+    expect(result.current.errors['iv']).toBe(
+      'Enter as decimal (e.g. 0.20 for 20%)',
+    );
+    expect(result.current.results).toBeNull();
+  });
+
   it('uses direct IV mode', () => {
     const { result } = renderCalc({
       ivMode: 'direct',
@@ -248,6 +270,15 @@ describe('computeMarketTime (FE-STATE-003 / FE-STATE-004 helper)', () => {
     if (!r.valid) {
       expect(r.error).toBe('After market close; use before 1:00 PM ET');
     }
+  });
+
+  it('labels an early close at or before noon without subtracting 12', () => {
+    // Real half days close at 13:00 ET; a 12:00 ET close prints as 12, not 0.
+    const r = computeMarketTime('12', '30', 'PM', 'ET', 12);
+    expect(r).toEqual({
+      valid: false,
+      error: 'After market close; use before 12:00 PM ET',
+    });
   });
 
   it('converts CT to ET via TZ-aware path: 9:30 AM CT → 10:30 AM ET', () => {

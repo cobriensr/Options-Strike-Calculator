@@ -424,6 +424,37 @@ describe('useAutoFill', () => {
     expect(setters.setTimezone).toHaveBeenCalledWith('CT');
   });
 
+  it('reads the CT midnight hour as 12 AM when it seeds the default time', () => {
+    // Node 24's ICU prints midnight as 00 under hour12:false; the arm is unreachable where it prints 24.
+    // 05:05 UTC in March (CDT) = 00:05 CT, where hour 0 must print as 12.
+    vi.setSystemTime(new Date('2026-03-17T05:05:00Z'));
+    const market = createMarket(mockQuotes);
+
+    renderHook(() =>
+      useAutoFill({
+        spotEdited: { current: true },
+        spxEdited: { current: true },
+        vixEdited: { current: true },
+        timeEdited: { current: false },
+        ivModeEdited: { current: false },
+        timeHour: '10',
+        timeMinute: '00',
+        timeAmPm: 'AM',
+        timezone: 'CT',
+        ...setters,
+        market,
+        vix: createVix({ selectedDate: '2026-03-17' }),
+        historyData: createHistoryData(),
+        vix1dStatic: createVix1dStatic(),
+      }),
+    );
+
+    expect(setters.setTimeHour).toHaveBeenCalledWith('12');
+    expect(setters.setTimeMinute).toHaveBeenCalledWith('05');
+    expect(setters.setTimeAmPm).toHaveBeenCalledWith('AM');
+    expect(setters.setTimezone).toHaveBeenCalledWith('CT');
+  });
+
   it('does not touch time when already set to non-default and market closed', () => {
     const market = createMarket(mockQuotes);
 
@@ -697,6 +728,60 @@ describe('useAutoFill', () => {
 
     expect(setters.setSpotPrice).toHaveBeenCalledWith('580.00');
     expect(setters.setSpxDirect).toHaveBeenCalledWith('5820');
+  });
+
+  it('restores only the SPX price when the SPY quote is missing', () => {
+    const market = createMarket({ ...mockQuotes, spy: null });
+    const historyData = createHistoryData({ hasHistory: false });
+
+    renderHook(() =>
+      useAutoFill({
+        spotEdited: { current: false },
+        spxEdited: { current: false },
+        vixEdited: { current: false },
+        timeEdited: { current: false },
+        ivModeEdited: { current: false },
+        timeHour: '11',
+        timeMinute: '30',
+        timeAmPm: 'AM',
+        timezone: 'ET',
+        ...setters,
+        market,
+        vix: createVix({ selectedDate: '2026-03-17' }),
+        historyData,
+        vix1dStatic: createVix1dStatic(),
+      }),
+    );
+
+    expect(setters.setSpotPrice).not.toHaveBeenCalled();
+    expect(setters.setSpxDirect).toHaveBeenCalledWith('5820');
+  });
+
+  it('restores only the SPY price when the SPX quote is missing', () => {
+    const market = createMarket({ ...mockQuotes, spx: null });
+    const historyData = createHistoryData({ hasHistory: false });
+
+    renderHook(() =>
+      useAutoFill({
+        spotEdited: { current: false },
+        spxEdited: { current: false },
+        vixEdited: { current: false },
+        timeEdited: { current: false },
+        ivModeEdited: { current: false },
+        timeHour: '11',
+        timeMinute: '30',
+        timeAmPm: 'AM',
+        timezone: 'ET',
+        ...setters,
+        market,
+        vix: createVix({ selectedDate: '2026-03-17' }),
+        historyData,
+        vix1dStatic: createVix1dStatic(),
+      }),
+    );
+
+    expect(setters.setSpxDirect).not.toHaveBeenCalled();
+    expect(setters.setSpotPrice).toHaveBeenCalledWith('580.00');
   });
 
   // ── History snapshot return value ──
