@@ -39,7 +39,7 @@ describe('formatPremium', () => {
     it('renders thousands with one decimal by default', () => {
       expect(formatPremium(1_000)).toBe('$1.0K');
       expect(formatPremium(850_000)).toBe('$850.0K');
-      expect(formatPremium(999_999)).toBe('$1000.0K');
+      expect(formatPremium(999_949)).toBe('$999.9K');
     });
 
     it('renders sub-thousand values as a rounded dollar amount', () => {
@@ -85,9 +85,37 @@ describe('formatPremium', () => {
     });
 
     it('K → M transition at exactly 1_000_000', () => {
-      expect(formatPremium(999_999)).toBe('$1000.0K');
+      expect(formatPremium(999_999)).toBe('$1.0M');
       expect(formatPremium(1_000_000)).toBe('$1.0M');
     });
+  });
+
+  // The unit is read from the rounded figure, so a value that rounds up to
+  // the next unit prints in that unit, never as a four-digit figure ahead of
+  // a K.
+  describe('reads the unit from the rounded figure', () => {
+    it.each([
+      // whole dollars round up to 1000: print $1.0K, not $1000
+      [999.5, undefined, '$1.0K'],
+      [999.4, undefined, '$999'],
+      [999.6, 0, '$1K'],
+      // one-decimal K rounds up to 1000.0K: print $1.0M, not $1000.0K
+      [999_950, undefined, '$1.0M'],
+      [999_949, undefined, '$999.9K'],
+      // whole K rounds up to 1000K: print $1.0M, not $1000K
+      [999_500, 0, '$1.0M'],
+      [999_499, 0, '$999K'],
+      // a value that rounds to nothing is "$0"
+      [0.4, undefined, '$0'],
+      [0.5, undefined, '$1'],
+    ] as const)(
+      'formatPremium(%s, kDigits %s) prints %s',
+      (value, kDigits, printed) => {
+        expect(
+          formatPremium(value, kDigits === undefined ? {} : { kDigits }),
+        ).toBe(printed);
+      },
+    );
   });
 });
 
@@ -195,7 +223,10 @@ describe('formatGex', () => {
 
     it('renders sub-thousand with no decimals', () => {
       expect(formatGex(999)).toBe('+$999');
-      expect(formatGex(0)).toBe('+$0');
+    });
+
+    it('renders zero with no sign: it has no side', () => {
+      expect(formatGex(0)).toBe('$0');
     });
   });
 
@@ -219,13 +250,42 @@ describe('formatGex', () => {
 
   describe('boundary values at scale thresholds', () => {
     it('K → M transition at exactly 1_000_000', () => {
-      expect(formatGex(999_999)).toBe('+$1000K');
+      expect(formatGex(999_999)).toBe('+$1M');
       expect(formatGex(1_000_000)).toBe('+$1M');
     });
 
     it('M → B transition at exactly 1_000_000_000', () => {
-      expect(formatGex(999_999_999)).toBe('+$1000M');
+      expect(formatGex(999_999_999)).toBe('+$1.0B');
       expect(formatGex(1_000_000_000)).toBe('+$1.0B');
+    });
+  });
+
+  // The unit and the sign are read from the figure as it prints, so a value
+  // that rounds up to the next unit prints in that unit, and a value that
+  // rounds to nothing prints no sign.
+  describe('reads the unit and sign from the rounded figure', () => {
+    it.each([
+      // whole dollars round up to 1000: print +$1K, not +$1000
+      [999.5, '+$1K'],
+      [-999.5, '-$1K'],
+      [999.4, '+$999'],
+      // whole K rounds up to 1000K: print +$1M, not +$1000K
+      [999_500, '+$1M'],
+      [-999_500, '-$1M'],
+      [999_499, '+$999K'],
+      // whole M rounds up to 1000M: print +$1.0B, not +$1000M
+      [999_500_000, '+$1.0B'],
+      [-999_500_000, '-$1.0B'],
+      [999_499_999, '+$999M'],
+      // a figure under half a dollar rounds to nothing: no sign
+      [0.4, '$0'],
+      [-0.4, '$0'],
+      [-0, '$0'],
+      [Number.MIN_VALUE, '$0'],
+      [0.5, '+$1'],
+      [-0.5, '-$1'],
+    ])('formatGex(%s) prints %s', (value, printed) => {
+      expect(formatGex(value)).toBe(printed);
     });
   });
 

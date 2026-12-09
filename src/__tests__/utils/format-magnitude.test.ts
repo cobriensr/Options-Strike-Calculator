@@ -37,6 +37,35 @@ describe('formatSignedShort', () => {
     expect(formatSignedShort(491)).toBe('+491');
     expect(formatSignedShort(-491)).toBe('-491');
   });
+
+  // The unit and the sign are read from the figure as it prints, so a value
+  // that rounds up to the next unit prints in that unit, and a value that
+  // rounds to nothing prints no sign.
+  describe('reads the unit and sign from the rounded figure', () => {
+    it.each([
+      // whole dollars round up to 1000: print +1K, not +1000
+      [999.5, '+1K'],
+      [-999.5, '-1K'],
+      [999.4, '+999'],
+      // whole K rounds up to 1000K: print +1.0M, not +1000K
+      [999_500, '+1.0M'],
+      [-999_500, '-1.0M'],
+      [999_499, '+999K'],
+      // one-decimal M rounds up to 1000.0M: print +1.00B, not +1000.0M
+      [999_950_000, '+1.00B'],
+      [-999_950_000, '-1.00B'],
+      [999_949_999, '+999.9M'],
+      // a figure under half a unit rounds to nothing: no sign
+      [0.4, '0'],
+      [-0.4, '0'],
+      [-0, '0'],
+      [Number.MIN_VALUE, '0'],
+      [0.5, '+1'],
+      [-0.5, '-1'],
+    ])('formatSignedShort(%s) prints %s', (input, printed) => {
+      expect(formatSignedShort(input)).toBe(printed);
+    });
+  });
 });
 
 describe('formatPremiumShort', () => {
@@ -52,6 +81,41 @@ describe('formatPremiumShort', () => {
   it('uses two decimals at M and B, one decimal at K', () => {
     expect(formatPremiumShort(1_500)).toBe('$1.5K');
     expect(formatPremiumShort(1_500_000_000)).toBe('$1.50B');
+  });
+
+  it('prints whole dollars below $1,000, negatives with a "-"', () => {
+    expect(formatPremiumShort(500)).toBe('$500');
+    expect(formatPremiumShort(-42)).toBe('-$42');
+    // 0.4 is not the zero case: it rounds to "0" at whole dollars.
+    expect(formatPremiumShort(0.4)).toBe('$0');
+  });
+
+  // The unit and the sign are read from the figure as it prints, so a value
+  // that rounds up to the next unit prints in that unit, and a value that
+  // rounds to nothing prints no sign.
+  describe('reads the unit and sign from the rounded figure', () => {
+    it.each([
+      // whole dollars round up to 1000: print $1.0K, not $1000
+      [999.5, '$1.0K'],
+      [-999.5, '-$1.0K'],
+      [999.4, '$999'],
+      // one-decimal K rounds up to 1000.0K: print $1.00M, not $1000.0K
+      [999_950, '$1.00M'],
+      [-999_950, '-$1.00M'],
+      [999_949, '$999.9K'],
+      // two-decimal M rounds up to 1000.00M: print $1.00B, not $1000.00M
+      [999_999_500, '$1.00B'],
+      [-999_999_500, '-$1.00B'],
+      [999_994_999, '$999.99M'],
+      // a figure under half a dollar rounds to nothing: no sign
+      [-0.4, '$0'],
+      [-0, '$0'],
+      [Number.MIN_VALUE, '$0'],
+      [-Number.MIN_VALUE, '$0'],
+      [-0.5, '-$1'],
+    ])('formatPremiumShort(%s) prints %s', (input, printed) => {
+      expect(formatPremiumShort(input)).toBe(printed);
+    });
   });
 });
 
@@ -76,6 +140,48 @@ describe('formatNetGexShort', () => {
 
   it('renders sub-1K values in raw dollars', () => {
     expect(formatNetGexShort(0.5)).toBe('+$500');
+  });
+
+  it('prints a K figure for inputs from 1 up to 1,000 (already in thousands)', () => {
+    expect(formatNetGexShort(500)).toBe('+$500K');
+    expect(formatNetGexShort(-25)).toBe('-$25K');
+    expect(formatNetGexShort(1)).toBe('+$1K');
+  });
+
+  // The unit and the sign are read from the figure as it prints, so a value
+  // that rounds up to the next unit prints in that unit, and a value that
+  // rounds to nothing prints no sign.
+  describe('reads the unit and sign from the rounded figure', () => {
+    it.each([
+      // whole K rounds up to 1000K: print $1.0M, not +$1000K
+      [999.5, '+$1.0M'],
+      [-999.5, '-$1.0M'],
+      [999.4, '+$999K'],
+      // one-decimal M rounds up to 1000.0M: print $1.00B, not +$1000.0M
+      [999_950, '+$1.00B'],
+      [-999_950, '-$1.00B'],
+      [999_949, '+$999.9M'],
+      // raw dollars round up to 1000: print $1K, not +$1000
+      [0.9995, '+$1K'],
+      [-0.9995, '-$1K'],
+      [0.9994, '+$999'],
+      // a figure under half a dollar rounds to nothing: no sign
+      [0.0004, '$0'],
+      [-0.0004, '$0'],
+      [Number.MIN_VALUE, '$0'],
+      [0.0006, '+$1'],
+      [-0.0006, '-$1'],
+    ])('formatNetGexShort(%s) prints %s', (input, printed) => {
+      expect(formatNetGexShort(input)).toBe(printed);
+    });
+
+    it('never prints a four-digit figure ahead of a K or M unit', () => {
+      for (const input of [
+        999.5, 999.9, 999_949, 999_950, 999_999, 0.9995, 1.0004,
+      ]) {
+        expect(formatNetGexShort(input)).not.toMatch(/\d{4}(\.\d+)?[KM]$/);
+      }
+    });
   });
 });
 
@@ -128,5 +234,25 @@ describe('formatDollars', () => {
 
   it('handles zero', () => {
     expect(formatDollars(0)).toBe('0.00');
+  });
+
+  // The band and the sign are read from the figure as it prints: a value that
+  // rounds to 100.00 prints as 100 (no cents), and a value that rounds to
+  // 0.00 prints with no sign, whichever way the raw value leans.
+  describe('reads the band and sign from the rounded figure', () => {
+    it.each([
+      [99.996, '100'],
+      [-99.996, '-100'],
+      [99.994, '99.99'],
+      [-99.994, '-99.99'],
+      [0.004, '0.00'],
+      [-0.004, '0.00'],
+      [-0, '0.00'],
+      [Number.MIN_VALUE, '0.00'],
+      [0.006, '0.01'],
+      [-0.006, '-0.01'],
+    ])('formatDollars(%s) prints %s', (input, printed) => {
+      expect(formatDollars(input)).toBe(printed);
+    });
   });
 });
