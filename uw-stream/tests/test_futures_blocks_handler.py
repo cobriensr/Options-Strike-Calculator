@@ -20,14 +20,16 @@ and ``""``. Both forms are accepted.
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncpg.exceptions
 import pytest
 
+import night_window
 from handlers import futures_blocks as fb
+from handlers import night_hold
 from handlers.futures_blocks import _COLUMNS, FuturesBlocksHandler
 from state import state
 from utils import timestamps
@@ -140,10 +142,21 @@ async def _flush_through_db(
     Returns (every SQL statement executed, every row bound).
     """
     rows = [r for r in (handler._transform(f) for f in frames) if r is not None]
-    conn = MagicMock()
-    conn.execute = AsyncMock(side_effect=lambda sql, *a: f"INSERT 0 {len(a) // len(_COLUMNS)}")
+    conn = _recording_conn()
     with patch("db.get_pool", return_value=_mock_pool_with_conn(conn)):
         await handler._flush(rows)
+    return _executed(conn)
+
+
+def _recording_conn() -> MagicMock:
+    """A connection whose ``execute`` answers like Postgres and records its calls."""
+    conn = MagicMock()
+    conn.execute = AsyncMock(side_effect=lambda sql, *a: f"INSERT 0 {len(a) // len(_COLUMNS)}")
+    return conn
+
+
+def _executed(conn: MagicMock) -> tuple[list[str], list[tuple]]:
+    """(every SQL statement ``conn`` ran, every row it was given to bind)."""
     sqls = [c.args[0] for c in conn.execute.await_args_list]
     width = len(_COLUMNS)
     sent: list[tuple] = []
@@ -595,7 +608,209 @@ class TestFlushFailure:
 
 
 # ----------------------------------------------------------------------
-# 4. Channel wiring
+# 4. Night mode: blocks are held and upserted once an hour
+#
+# The clock is ``night_window.now``, set per test (conftest pins it to day mode).
+# Night starts at 01:10 CDT; the first slot is 07:03Z. ``NightHoldHandler``'s own
+# rules (the 60 s retry, the 30 minute warning, the cancel rule) are tested in
+# test_night_hold.py; these tests cover what this handler adds to them.
+# ----------------------------------------------------------------------
+
+_NIGHT_START = datetime(2026, 9, 10, 6, 10, tzinfo=UTC)  # 01:10 CDT
+_SLOT = datetime(2026, 9, 10, 7, 3, tzinfo=UTC)  # the first hourly write
+_DAY = datetime(2026, 9, 10, 15, 0, tzinfo=UTC)  # 10:00 CDT
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = [_NIGHT_START]
+    monkeypatch.setattr(night_window, "now", lambda: now[0])
+    return now
+
+
+@pytest.fixture
+def night_handler(clock):
+    state.handlers.pop("futures_blocks", None)  # a fresh counters row for each test
+    yield FuturesBlocksHandler()
+    state.handlers.pop("futures_blocks", None)
+
+
+def _frames_to_rows(handler: FuturesBlocksHandler, *frames: dict) -> list[tuple]:
+    return [row for row in (handler._transform(f) for f in frames) if row is not None]
+
+
+class TestNightMode:
+    @pytest.mark.asyncio
+    async def test_night_flush_holds_blocks(self, night_handler):
+        rows = _frames_to_rows(night_handler, _fut())
+
+        with patch.object(fb.db, "bulk_upsert_if_newer", AsyncMock(return_value=1)) as upsert:
+            assert await night_handler._flush(rows) == 0
+
+        upsert.assert_not_awaited()
+        assert night_handler._held == rows
+        metrics = state.handler("futures_blocks")
+        assert metrics.held_rows == 1
+        assert metrics.held_since == _NIGHT_START.isoformat()
+        assert metrics.write_count == 0
+
+    @pytest.mark.asyncio
+    async def test_night_slot_upserts_held_blocks_collapsing_new_and_update(
+        self, night_handler, clock
+    ):
+        """A block reported ``new`` and then ``update`` inside the hour is held twice;
+        the slot binds one row, the update's, through the real upsert helper."""
+        new = _fut(action="new", qty="250", reported_at=_REPORTED_MS)
+        update = _fut(action="update", qty="300", reported_at=_REPORTED_MS + 5_000)
+        conn = _recording_conn()
+
+        with patch("db.get_pool", return_value=_mock_pool_with_conn(conn)):
+            await night_handler._flush(_frames_to_rows(night_handler, new))
+            clock[0] = _NIGHT_START + timedelta(minutes=30)
+            await night_handler._flush(_frames_to_rows(night_handler, update))
+            assert conn.execute.await_count == 0  # held: nothing written yet
+            clock[0] = _SLOT
+            await night_handler._on_tick()
+
+        sqls, sent = _executed(conn)
+        assert len(sqls) == 1
+        assert sqls[0].endswith(_GUARD)
+        assert len(sent) == 1
+        assert sent[0][_C["action"]] == "update"
+        assert sent[0][_C["qty"]] == Decimal("300")
+        assert sent[0][_C["raw_payload"]] == update
+        metrics = state.handler("futures_blocks")
+        assert metrics.write_count == 1
+        assert (metrics.held_rows, metrics.held_since) == (0, None)
+        assert night_handler._held == []
+
+    @pytest.mark.asyncio
+    async def test_slot_passes_every_upsert_argument_unchanged(self, night_handler, clock):
+        rows = _frames_to_rows(night_handler, _fut())
+        await night_handler._flush(rows)
+        clock[0] = _SLOT
+
+        with patch.object(fb.db, "bulk_upsert_if_newer", AsyncMock(return_value=1)) as upsert:
+            await night_handler._on_tick()
+
+        upsert.assert_awaited_once_with(
+            table="futures_blocks",
+            columns=_COLUMNS,
+            rows=rows,
+            conflict_cols=["trade_id", "exchange", "trade_date"],
+            version_col="reported_at",
+            touch_col="updated_at",
+        )
+
+    @pytest.mark.asyncio
+    async def test_transient_failure_keeps_blocks_held(self, night_handler, clock):
+        rows = _frames_to_rows(night_handler, _fut())
+        await night_handler._flush(rows)
+        clock[0] = _SLOT
+        metrics = state.handler("futures_blocks")
+        down = AsyncMock(side_effect=ConnectionResetError("neon waking"))
+
+        with (
+            patch.object(fb.db, "bulk_upsert_if_newer", down),
+            patch.object(night_hold, "capture_exception") as capture,
+        ):
+            await night_handler._on_tick()
+
+        down.assert_awaited_once()
+        capture.assert_not_called()
+        assert night_handler._held == rows
+        assert metrics.lost_rows == 0
+        assert metrics.held_retries == 1
+        assert metrics.held_rows == 1
+        assert metrics.write_count == 0
+
+        # The retry comes 60 s later, and writes the same rows.
+        up = AsyncMock(return_value=1)
+        with patch.object(fb.db, "bulk_upsert_if_newer", up):
+            clock[0] = _SLOT + timedelta(seconds=59)
+            await night_handler._on_tick()
+            up.assert_not_awaited()
+            clock[0] = _SLOT + timedelta(seconds=60)
+            await night_handler._on_tick()
+
+        up.assert_awaited_once()
+        assert up.await_args.kwargs["rows"] == rows
+        assert night_handler._held == []
+        assert (metrics.held_rows, metrics.write_count, metrics.lost_rows) == (0, 1, 0)
+
+    @pytest.mark.asyncio
+    async def test_non_transient_failure_drops_blocks_into_lost_rows(self, night_handler, clock):
+        await night_handler._flush(_frames_to_rows(night_handler, _fut(), _fut(trade_id=2)))
+        clock[0] = _SLOT
+        metrics = state.handler("futures_blocks")
+        err = asyncpg.exceptions.NumericValueOutOfRangeError("numeric field overflow")
+
+        with (
+            patch.object(fb.db, "bulk_upsert_if_newer", AsyncMock(side_effect=err)),
+            patch.object(night_hold, "capture_exception") as capture,
+        ):
+            await night_handler._on_tick()
+
+        capture.assert_called_once()
+        assert capture.call_args.args[0] is err
+        assert capture.call_args.kwargs["tags"] == {
+            "component": "handler",
+            "channel": "futures_blocks",
+            "stage": "held_write",
+        }
+        assert metrics.lost_rows == 2  # block rows, one per held block
+        assert metrics.held_retries == 0
+        assert metrics.write_count == 0
+        assert night_handler._held == []
+        assert (metrics.held_rows, metrics.held_since) == (0, None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("drain_at", [_NIGHT_START, _DAY], ids=["night", "day"])
+    async def test_drain_writes_held_blocks(self, night_handler, clock, drain_at):
+        rows = _frames_to_rows(night_handler, _fut())
+        await night_handler._flush(rows)
+        clock[0] = drain_at
+        night_handler._stopped.set()  # no consumer is running in this test
+
+        with patch.object(fb.db, "bulk_upsert_if_newer", AsyncMock(return_value=1)) as upsert:
+            await night_handler.drain(deadline_s=5.0)
+
+        upsert.assert_awaited_once()
+        assert upsert.await_args.kwargs["rows"] == rows
+        assert night_handler._held == []
+        assert state.handler("futures_blocks").write_count == 1
+
+    @pytest.mark.asyncio
+    async def test_drain_at_night_writes_the_blocks_the_final_flush_held(
+        self, night_handler, clock
+    ):
+        await night_handler._flush(_frames_to_rows(night_handler, _fut()))
+        night_handler.queue.put_nowait(_fut(trade_id=2))  # still queued at shutdown
+        night_handler._stopped.set()
+
+        with patch.object(fb.db, "bulk_upsert_if_newer", AsyncMock(return_value=2)) as upsert:
+            await night_handler.drain(deadline_s=5.0)
+
+        upsert.assert_awaited_once()
+        written = upsert.await_args.kwargs["rows"]
+        assert [row[_C["trade_id"]] for row in written] == [84213907, 2]
+        assert night_handler._held == []
+
+    @pytest.mark.asyncio
+    async def test_day_flush_still_upserts_at_once(self, night_handler, clock):
+        clock[0] = _DAY
+        rows = _frames_to_rows(night_handler, _fut())
+
+        with patch.object(fb.db, "bulk_upsert_if_newer", AsyncMock(return_value=1)) as upsert:
+            assert await night_handler._flush(rows) == 1
+
+        upsert.assert_awaited_once()
+        assert night_handler._held == []
+        assert state.handler("futures_blocks").held_rows == 0
+
+
+# ----------------------------------------------------------------------
+# 5. Channel wiring
 # ----------------------------------------------------------------------
 
 

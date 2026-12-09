@@ -236,6 +236,11 @@ async def metrics(request: web.Request) -> web.Response:
                 "interval_flush_max_s": round(h.interval_flush_max_s, 3),
                 "interval_batch_max": h.interval_batch_max,
                 "interval_queue_hwm": h.interval_queue_hwm,
+                # Rows a night-hold handler keeps until its hourly write: held,
+                # not lost. ``held_since`` is an ISO UTC string, null while none.
+                "held_rows": h.held_rows,
+                "held_since": h.held_since,
+                "held_retries": h.held_retries,
             }
             for name, h in state.handlers.items()
         },

@@ -732,6 +732,9 @@ async def test_metrics_reports_handler_counters_under_handlers(
             "interval_flush_max_s": 1.5,
             "interval_batch_max": 3,
             "interval_queue_hwm": 1,
+            "held_rows": 0,
+            "held_since": None,
+            "held_retries": 0,
         },
     }
     assert body["channels"] == {
@@ -908,9 +911,41 @@ async def test_metrics_lists_constructed_handler_with_zeroed_counters(
             "interval_flush_max_s": 0.0,
             "interval_batch_max": 0,
             "interval_queue_hwm": 0,
+            "held_rows": 0,
+            "held_since": None,
+            "held_retries": 0,
         },
     }
     assert body["channels"] == {}
+
+
+async def test_metrics_reports_held_rows_for_a_holding_handler(
+    _restore_metrics_token, _isolated_channel_handler_state
+):
+    """The three held-row gauges of a ``NightHoldHandler`` show on its row, so rows
+    held overnight are never mistaken for rows lost. Another handler's row keeps
+    them at their zero values."""
+    from handlers.futures_blocks import FuturesBlocksHandler
+    from handlers.net_flow import NetFlowHandler
+
+    settings.internal_metrics_token = _TOKEN
+    holding = FuturesBlocksHandler()
+    NetFlowHandler()
+    gauges = state.handler(holding.name)
+    gauges.held_rows = 42
+    gauges.held_since = "2026-09-10T06:10:00+00:00"
+    gauges.held_retries = 3
+
+    body = await _read_json(
+        await metrics(_StubRequest({"X-Metrics-Token": _TOKEN}))  # type: ignore[arg-type]
+    )
+
+    row = body["handlers"]["futures_blocks"]
+    assert row["held_rows"] == 42
+    assert row["held_since"] == "2026-09-10T06:10:00+00:00"
+    assert row["held_retries"] == 3
+    other = body["handlers"]["net_flow"]
+    assert (other["held_rows"], other["held_since"], other["held_retries"]) == (0, None, 0)
 
 
 # ── /metrics shape: per-socket counters ──────────────────────

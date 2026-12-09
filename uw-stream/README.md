@@ -156,13 +156,16 @@ Single asyncio process:
      handler name: `queue_depth`, `drop_count`, `write_attempted`,
      `write_count`, `lost_rows`, `dupes_dropped`, `single_copy`, `filtered`,
      `flushes`, `flush_rows`, `flush_seconds`, `interval_flush_max_s`,
-     `interval_batch_max`, `interval_queue_hwm`; zeroed from boot) and
+     `interval_batch_max`, `interval_queue_hwm`, `held_rows`, `held_since`,
+     `held_retries`; zeroed from boot) and
      `sockets` (per shard, `conn0` to `conn8`: `frames`, `trade_frames`,
      `silences` and `twin`), and a `memory` object (`rss_bytes`,
-     `cgroup_bytes` and `gauges`, read per request). The last six handler
-     fields and `receive_queue_hwm` are the flush and high-water numbers,
-     `sockets` the per-socket counters and `memory` the memory numbers,
-     explained under Pipeline diagnostics below.
+     `cgroup_bytes` and `gauges`, read per request). The six handler
+     fields from `flushes` to `interval_queue_hwm` and `receive_queue_hwm` are
+     the flush and high-water numbers, `sockets` the per-socket counters and
+     `memory` the memory numbers, explained under Pipeline diagnostics below.
+     The three `held_*` fields are the rows a handler keeps overnight;
+     they are explained under Night mode (futures), below.
      `lost_rows` counts the rows of flushes that failed after the DB
      retries; ON CONFLICT dedup skips don't count. `dupes_dropped` counts the
      second copies of a trade that the mirror sockets deliver and the
@@ -345,9 +348,11 @@ Design notes worth knowing before touching the handler:
   minute builder and this handler folds both year spellings of a contract
   into one bar. The handler's own deduped tally of outright prints per
   (root, trade date, contract) is saved to `futures_contract_volume`
-  (source `live`, only the contracts whose count rose) about once a minute,
-  before a new date's decision is asked for, and once more on a clean
-  shutdown (a crash loses at most the volume since the last save). A
+  (source `live`, only the contracts whose count rose) about once a minute
+  by day (at night, after each hourly bar write; see Night mode (futures),
+  below), before a new date's decision is asked for, and once more on a
+  clean shutdown (a crash loses at most the volume since the last save: a
+  minute or so by day, up to an hour at night). A
   restart reloads it, so it never changes a decided session's contract.
   Every bar carries `futures_bars.contract`, the canonical name (`ESZ6`,
   also for `ESZ26`).
@@ -401,7 +406,10 @@ upserted with `ON CONFLICT DO UPDATE` and would have won every
 contested minute) was removed on 2026-09-29, so this handler is the
 only live source of `futures_bars`. Holes it leaves (deploys, lease
 handoffs, socket drops) are repaired daily by the Vercel cron
-`api/cron/backfill-futures-gaps.ts` from UW REST 1-minute candles. That
+`api/cron/backfill-futures-gaps.ts` from UW REST 1-minute candles (it also
+runs at 12:00 UTC, Monday to Saturday, to repair the hole a night crash
+leaves before `auto-prefill-premarket` reads it; see Night mode (futures),
+below). That
 cron also inserts `ON CONFLICT DO NOTHING`, so it never overwrites a
 bar this handler wrote, and it builds each minute from the same stored
 `futures_front_month` decision (deciding a date that has none by the same
@@ -436,6 +444,88 @@ block replaces the earlier ones.
   schema drift.
 - Blocks carry `qty` but no `size`/`side`, so they add nothing to the
   `futures_bars` order-flow columns.
+
+### Night mode (futures)
+
+Neon suspends its compute after 5 quiet minutes, and a write every flush
+kept it awake all night. Between **18:00 and 05:00 America/Chicago**
+(DST-aware, every day; `src/night_window.py`) the two futures handlers,
+`futures_trades` and `futures_blocks`, keep what they would write and write
+it **once an hour, at minute 3**, so the compute wakes once an hour and
+suspends again. By day they write as they always did. Both are built on
+`NightHoldHandler` (`src/handlers/night_hold.py`). Spec:
+`docs/superpowers/specs/2026-12-07-neon-overnight-sleep-design.md`.
+The window also exists in TypeScript, in `api/_lib/futures-night.ts`, for
+the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
+
+- **What is held.** `futures_trades` still folds, dedups and tallies every
+  print at night, but the completed minute bars go to a held list instead of
+  the insert, and the tally is not saved. `futures_blocks` holds its upsert
+  rows. The list has no cap: the clock bounds it (about 360 bars an hour for
+  `futures_trades`: six roots, one bar a minute), and each write empties it.
+- **The hourly write.** The consumer loop ticks every batch interval (2 s),
+  and the first tick at or after minute 3 writes everything held in one
+  call: the bars with `ON CONFLICT DO NOTHING`, the blocks through the
+  newest-`reported_at` upsert (a block re-reported inside the hour is held
+  twice and the newest wins). Then `futures_trades` saves its tally, so
+  at night the tally is saved once an hour, after the bars, not once a
+  minute. It writes even when no print arrives. A tick with nothing held
+  makes no database call. At 05:00 CT everything held is due at once, so
+  the last night write is at 05:00, not 05:03, and per-minute writes are
+  back from 05:00.
+- **A failed write.** A transient database error (`db.is_transient_db_error`,
+  after the db layer's own retries; but a `ValueError` or `TypeError`, which
+  includes asyncpg's client-side `DataError`, is never transient) keeps the
+  rows held and retries 60 s later, day or night: an outage is retried once
+  a minute, not on every tick. It counts in `held_retries` and logs a
+  rate-limited `held_write_retry` warning, and adds nothing to `lost_rows`
+  and sends no Sentry exception. Rows still held 30 minutes after they first
+  came due send one Sentry warning (`uw-stream held rows not written for 30
+  min`, tag `stage=held_write`). Any other failure drops the rows into
+  `lost_rows` and sends a Sentry exception tagged `stage=held_write`, so
+  one bad row cannot block every later write. A failed tally save never
+  makes the write due again: it waits for the next slot.
+- **`/metrics` fields.** Every `handlers` row carries `held_rows` (rows held
+  now), `held_since` (the ISO UTC time the oldest of them was held, null
+  while none) and `held_retries` (cumulative count of held writes put back
+  for a retry). They are 0, null and 0 on every other handler. A held row is
+  not lost: it is in `held_rows` and not in `lost_rows` until a write drops
+  it, and it joins `write_count` when it is written. `write_count` counts
+  bars for `futures_trades` and blocks for `futures_blocks`, as it does by
+  day. Each hourly write logs one info line, `held rows written`, with the
+  row count and the seconds it took.
+- **Shutdown.** The drain writes everything held, day or night, after the
+  base drain's final flush (at night that flush only holds, so this write
+  sends its bars too), then saves the tally. This write retries a connection
+  error for up to about 20 s (`db.connection_retry_only()`: sleeps of 0.5,
+  1, 2, then 4 s), because the compute may still be waking from suspend; a
+  `TimeoutError`, a `ValueError` or a `TypeError` is not retried. A write
+  that still fails drops the rows into `lost_rows` and reports it. If the
+  drain hits its 30 s deadline, the Sentry event reports the held rows
+  (`held_rows`, added to its `lost_rows`), and the cancelled write counts
+  nothing a second time.
+- **What a crash or a night deploy loses.** Held rows live in memory only.
+  - A crash, or a drain that fails or hits its deadline, loses everything
+    held: up to about an hour of bars for all six roots (by day it is about
+    two minutes), and that hour's tally volume. A tally save rides the
+    hourly write, so a night crash can lose up to an hour of volume. The
+    bars are repaired from UW REST candles by the Vercel cron
+    `api/cron/backfill-futures-gaps.ts`: its morning run at 12:00 UTC
+    (Monday to Saturday; window 00:00 UTC to 05:00 CT that morning) lands
+    before `auto-prefill-premarket` reads the overnight ES bars (13:30 and
+    14:30 UTC). Without it the hole would wait for the next day's 06:00 UTC
+    run.
+  - The lost tally volume is not repaired. It only feeds the next session's
+    front-month decision, and overnight volume is a small share of a session.
+  - A clean deploy at night can lose up to an hour of tally volume too.
+    Shutdown releases the WS lease before it drains the handlers, so the new
+    generation can load `futures_contract_volume` before the old drain's
+    tally save lands, and that save keeps the larger value (`GREATEST`), not
+    the sum. A deploy before 18:00 CT is in day mode and has the usual loss
+    only.
+  - Held blocks are lost the same way. `repair-futures-blocks` (22:15 UTC,
+    3-day lookback) refills them the next afternoon; nothing in the morning
+    reads blocks.
 
 ## Environment
 
@@ -1377,7 +1467,9 @@ alone (`err` is `null`).
   handler), then writes what is left in its queue and
   batch in slices of up to 5,000 rows (`BACKLOG_BATCH_MAX`), one DB attempt
   each with no retry, all inside a 30 s deadline (`DRAIN_DEADLINE_S` in
-  `src/handlers/base.py`). The deadline is hard: at 30 s the drain is
+  `src/handlers/base.py`). The two futures handlers then write the rows they
+  hold too, and that write does retry a connection error (see Night mode
+  (futures)). The deadline is hard: at 30 s the drain is
   cancelled and left to unwind, not waited for. If it hits, the rows not yet
   written are lost and a Sentry warning gives the counts (`lost_rows`, with
   `held_rows`, the rows a handler holds outside its batch, 0 unless it

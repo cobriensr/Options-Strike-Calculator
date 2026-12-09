@@ -35,6 +35,12 @@ Delivery rules (UW docs) and how this handler follows them:
   doesn't page on every frame.
 - **Every product is stored** (spec D4 default), not only the six roots
   ``futures_trades`` bars.
+- **At night the rows are held** (18:00 to 05:00 CT) and upserted once an
+  hour, at minute 3, so Neon's compute can suspend (``NightHoldHandler``;
+  spec ``docs/superpowers/specs/2026-12-07-neon-overnight-sleep-design.md``).
+  A block re-reported inside the hour is held twice and the upsert keeps
+  the newest, as in a single batch. A crash at night loses what is held;
+  ``repair-futures-blocks`` refills it the next afternoon.
 
 Blocks carry ``qty`` and no ``size``/``side``, so they add nothing to the
 ``futures_bars`` order-flow columns.
@@ -58,7 +64,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 import db
-from handlers.base import Handler
+from handlers.night_hold import NightHoldHandler
 from logger_setup import rate_limited_log
 from sentry_setup import capture_message
 from utils import timestamps
@@ -115,8 +121,13 @@ class _BadFieldError(ValueError):
         self.field = field
 
 
-class FuturesBlocksHandler(Handler):
-    """futures_blocks global channel → futures_blocks table (upsert)."""
+class FuturesBlocksHandler(NightHoldHandler):
+    """futures_blocks global channel → futures_blocks table (upsert).
+
+    Holds its rows from 18:00 to 05:00 CT and writes them at minute 3 of each hour
+    (``NightHoldHandler``, so Neon can suspend overnight). It has no state to save
+    beside the rows, so it keeps the base ``_after_held_write``, a no-op.
+    """
 
     name = "futures_blocks"
 
@@ -181,7 +192,20 @@ class FuturesBlocksHandler(Handler):
         )
 
     async def _flush(self, rows: list[tuple]) -> int:
-        """Upsert the batch; returns rows inserted or replaced."""
+        """Upsert the batch; returns rows inserted or replaced.
+
+        At night (``_holding``) the rows are held instead and written at the
+        hourly slot (``NightHoldHandler``), and this returns 0. A block
+        re-reported inside the hour is held twice, and ``bulk_upsert_if_newer``
+        collapses the batch to the newest row per key when the slot writes it.
+        """
+        if self._holding():
+            self._hold(rows)
+            return 0
+        return await self._write_rows(rows)
+
+    async def _write_rows(self, rows: list[tuple]) -> int:
+        """Upsert ``rows`` into ``futures_blocks``; returns rows inserted or replaced."""
         return await db.bulk_upsert_if_newer(
             table=_TABLE,
             columns=_COLUMNS,

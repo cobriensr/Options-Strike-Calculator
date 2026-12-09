@@ -70,16 +70,18 @@ class HandlerMetrics:
     ``lost_rows`` counts the rows of every flush that ultimately failed
     (``_flush`` raised once the db retries were spent), so a dedup skip
     never counts. With ``drop_count`` it is the total the handler lost.
-    For ``futures_trades`` it counts the prints in the failed batch,
-    which overstates the bars actually lost.
+    For ``futures_trades`` it counts the prints in a failed day flush, which
+    overstates the bars actually lost, or the bars of a dropped held write (a
+    non-transient failure of the hourly night write, or a failed shutdown write),
+    so it can hold either unit.
 
     ``held_rows``, ``held_since`` and ``held_retries`` are the gauges of a handler
     that holds rows overnight (``NightHoldHandler``); they stay 0, None and 0 for
     every other handler. ``held_rows`` is how many rows it holds now, unwritten,
     and ``held_since`` the UTC time (ISO 8601) the oldest of them was held, None
     while it holds none. ``held_retries`` counts the held writes that failed with
-    a transient error and were put back for a retry 60 s later. They are not on
-    ``/metrics`` yet.
+    a transient error and were put back for a retry 60 s later. All three are on
+    ``/metrics``, so rows held overnight are never mistaken for rows lost.
 
     ``dupes_dropped`` and ``single_copy`` are the redundant-socket counters of
     the option-trade handlers (``option_trades`` and the Interval B/A
