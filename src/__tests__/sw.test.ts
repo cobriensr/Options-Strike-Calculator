@@ -287,10 +287,14 @@ describe('sw — push handler carries a same-origin url for the click handler', 
     ['a dot segment that normalizes to the path "//evil"', '/.//evil'],
     ['a javascript: URL', 'javascript:alert(1)'],
     ['a non-string', 42],
+    // `new URL` throws on this one: the catch drops the url, not the alert.
+    ['an unparseable absolute URL', 'http://'],
   ])('drops %s', async (_label, url) => {
     const event = pushWith({ title: 'X', url });
     await event.flush();
-    const [, options] = showNotification.mock.calls[0]!;
+    expect(showNotification).toHaveBeenCalledTimes(1);
+    const [title, options] = showNotification.mock.calls[0]!;
+    expect(title).toBe('X');
     expect(options.data).toEqual({ url: undefined });
   });
 });

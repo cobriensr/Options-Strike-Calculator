@@ -445,6 +445,46 @@ describe('startUpdateChecks failures', () => {
     expect(captureUnlessAuth).toHaveBeenCalledTimes(2);
   });
 
+  it('latches a failure that is not an object under its type, apart from an object whose name is not text', async () => {
+    const odd = { name: 42 };
+    const registration = makeRegistration();
+    registration.update
+      .mockRejectedValueOnce('script failed')
+      .mockRejectedValueOnce('again')
+      .mockRejectedValueOnce(odd)
+      .mockRejectedValueOnce({});
+    start(registration);
+    const context = {
+      level: 'warning',
+      tags: { context: 'sw_update_check' },
+    };
+
+    // A rejected string has no `name`, so it is latched as 'string'.
+    await advance(INTERVAL_MS);
+    expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
+    expect(captureUnlessAuth).toHaveBeenLastCalledWith(
+      'script failed',
+      context,
+    );
+
+    // Another string is the same failure and stays quiet.
+    await advance(INTERVAL_MS);
+    expect(registration.update).toHaveBeenCalledTimes(2);
+    expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
+
+    // An object whose `name` is not text falls back to its type, 'object': a
+    // different key, so it reports.
+    await advance(INTERVAL_MS);
+    expect(registration.update).toHaveBeenCalledTimes(3);
+    expect(captureUnlessAuth).toHaveBeenCalledTimes(2);
+    expect(captureUnlessAuth).toHaveBeenLastCalledWith(odd, context);
+
+    // An object with no `name` at all has the same key, so it stays quiet.
+    await advance(INTERVAL_MS);
+    expect(registration.update).toHaveBeenCalledTimes(4);
+    expect(captureUnlessAuth).toHaveBeenCalledTimes(2);
+  });
+
   it('reports a failure of a different kind while another is latched', async () => {
     const registration = makeRegistration();
     registration.update

@@ -957,6 +957,33 @@ describe('when the Web Locks API fails', () => {
     expect(captureUnlessAuth).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps a newer hold when an older shared request fails after the tab let go and held again', async () => {
+    // The fake rejects at once, but the catch in `requestShared` runs a
+    // microtask later, so steps with no `await` between them can replace the
+    // hold first: take hold 1 (its request fails), release it (hidden), then
+    // take hold 2 (visible again, the API has recovered).
+    locks.failRequests('shared', failure);
+    startTabAgreement();
+    changeVisibility('hidden');
+    locks.recover('shared');
+    changeVisibility('visible');
+    await settle();
+
+    // The stale failure still reports once.
+    expect(captureUnlessAuth).toHaveBeenCalledTimes(1);
+    expect(captureUnlessAuth).toHaveBeenCalledWith(failure, {
+      level: 'warning',
+      tags: { context: 'sw_update_tabs' },
+    });
+    // It did not clear hold 2: one lock held, and no third request at the
+    // next tick (a cleared hold would be asked for again).
+    expect(requestsOf('this', 'shared')).toHaveLength(2);
+    expect(locks.held('this')).toEqual(['shared']);
+    await advance(TICK_MS);
+    expect(requestsOf('this', 'shared')).toHaveLength(2);
+    expect(locks.held('this')).toEqual(['shared']);
+  });
+
   it('reports a rejected exclusive request once, applies nothing, and applies after it recovers', async () => {
     locks.failRequests('exclusive', failure);
     changeVisibility('hidden');
