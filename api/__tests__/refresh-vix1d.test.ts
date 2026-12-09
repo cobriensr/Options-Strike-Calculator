@@ -97,6 +97,18 @@ describe('parseCboeCsv', () => {
     expect(Object.keys(parseCboeCsv(csv))).toHaveLength(0);
   });
 
+  it.each([
+    ['an ISO date', '2026-04-10'],
+    ['a month and day only', '04/10'],
+    ['four date parts', '04/10/20/26'],
+    ['no separator', '20260410'],
+  ])('skips a row whose date is %s, keeping the valid rows', (_label, date) => {
+    const csv = `DATE,OPEN,HIGH,LOW,CLOSE\n${date},9.85,20.38,9.61,19.07\n04/09/2026,10.89,14.59,10.17,14.07\n`;
+    expect(parseCboeCsv(csv)).toEqual({
+      '2026-04-09': { o: 10.89, h: 14.59, l: 10.17, c: 14.07 },
+    });
+  });
+
   it('returns empty map for empty CSV body', () => {
     expect(parseCboeCsv('DATE,OPEN,HIGH,LOW,CLOSE\n')).toEqual({});
   });

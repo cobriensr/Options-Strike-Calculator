@@ -1094,6 +1094,48 @@ describe('fetch-zero-dte-flow handler', () => {
     expect(Sentry.captureMessage).toHaveBeenCalledTimes(alerts);
   });
 
+  it.each([
+    ['no data key', {}],
+    ['a null data key', { data: null }],
+    ['an outer entry without a data key', { data: [{}] }],
+    ['a null outer entry', { data: [null] }],
+    ['an outer entry with null data', { data: [{ data: null }] }],
+  ])(
+    'a payload with %s is read as no ticks: skipped, counted and surfaced as a stalled feed',
+    async (_label, body) => {
+      process.env.UW_API_KEY = 'uwkey';
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue({ ok: true, json: async () => body }),
+      );
+
+      const res = await runCron();
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        ticks: 0,
+        stored: 0,
+        reason: 'no_rows_today',
+      });
+      expect(mockTransaction).not.toHaveBeenCalled();
+      expect(metrics.increment).toHaveBeenCalledWith(
+        'fetch_zero_dte_flow.no_rows_today',
+      );
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ payloadRows: 0 }),
+        expect.stringContaining('no rows for today'),
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        expect.stringContaining('no rows for today'),
+        expect.objectContaining({
+          level: 'error',
+          tags: expect.objectContaining({ stage: 'feed_stalled' }),
+        }),
+      );
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+    },
+  );
+
   // ── Data quality check (R-quality) ────────────────────────
 
   it('runs the data quality check after a write even when only one bucket is new (steady state)', async () => {
@@ -1299,6 +1341,32 @@ describe('fetch-zero-dte-flow handler', () => {
     expect(reportCronRun).not.toHaveBeenCalledWith(
       'fetch-zero-dte-flow',
       expect.objectContaining({ status: 'ok' }),
+    );
+  });
+
+  it('a batch upsert rejected with a non-Error is reported by its string, as error', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    mockTransaction.mockRejectedValue('db string');
+    stubFetch([makeFlowTick({ timestamp: '2026-03-24T14:04:00Z' })]);
+
+    const res = await runCron();
+
+    expect(res._status).toBe(500);
+    expect(res._json).toMatchObject({ error: 'Internal error' });
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      'db string',
+      expect.objectContaining({
+        tags: expect.objectContaining({ stage: 'batch_insert' }),
+      }),
+    );
+    expect(reportCronRun).toHaveBeenCalledTimes(1);
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'fetch-zero-dte-flow',
+      expect.objectContaining({
+        status: 'error',
+        message: 'db string',
+        stage: 'batch_insert',
+      }),
     );
   });
 

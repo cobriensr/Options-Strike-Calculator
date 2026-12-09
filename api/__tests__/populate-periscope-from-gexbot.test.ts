@@ -396,6 +396,153 @@ describe('populate-periscope-from-gexbot handler', () => {
     expect(mockSentryMessage).toHaveBeenCalled();
   });
 
+  it('names a panel whose payload decodes to no strikes, writes nothing for it and warns', async () => {
+    const fresh = new Date(MARKET_TIME.getTime() - 60_000);
+    const payload = { mini_contracts: [[7435, 0, 0, 100, [], 0, null]] };
+    mockSql
+      .mockResolvedValueOnce([{ captured_at: fresh, raw_response: {} }]) // gamma: nothing to decode
+      .mockResolvedValueOnce([{ captured_at: fresh, raw_response: payload }]) // charm
+      .mockResolvedValueOnce([{ strike: 7435 }])
+      .mockResolvedValueOnce([{ captured_at: fresh, raw_response: payload }]) // vanna
+      .mockResolvedValueOnce([{ strike: 7435 }]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      panelsWritten: 2,
+      rows: 2,
+      errors: ['gamma_zero: no strikes decoded from payload'],
+    });
+    // 3 SELECTs and 2 INSERTs: no INSERT for the gamma panel.
+    const insertedPanels = mockSql.mock.calls
+      .filter(([strings]) =>
+        (strings as TemplateStringsArray)
+          .join('')
+          .includes('INSERT INTO periscope_snapshots'),
+      )
+      .map(([, ...params]) =>
+        params.find(
+          (p) => typeof p === 'string' && /^(gamma|charm|vanna)$/.test(p),
+        ),
+      );
+    expect(insertedPanels).toEqual(['charm', 'vanna']);
+    expect(mockSentryMessage).toHaveBeenCalledWith(
+      'populate-periscope-from-gexbot: 1 panel(s) failed',
+      expect.objectContaining({
+        level: 'warning',
+        extra: { errors: ['gamma_zero: no strikes decoded from payload'] },
+      }),
+    );
+  });
+
+  it('reports error, not success, when no panel decodes to a strike', async () => {
+    const fresh = new Date(MARKET_TIME.getTime() - 60_000);
+    mockSql.mockResolvedValue([{ captured_at: fresh, raw_response: {} }]);
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    expect(res._json).toMatchObject({
+      status: 'error',
+      panelsWritten: 0,
+      rows: 0,
+      errors: [
+        'gamma_zero: no strikes decoded from payload',
+        'charm_zero: no strikes decoded from payload',
+        'vanna_zero: no strikes decoded from payload',
+      ],
+    });
+    expect(mockSql).toHaveBeenCalledTimes(3); // the SELECTs only
+    expect(mockSentryMessage).toHaveBeenCalledWith(
+      'populate-periscope-from-gexbot: 3 panel(s) failed',
+      expect.objectContaining({ level: 'warning' }),
+    );
+  });
+
+  describe('the CT timeframe label of a written slice', () => {
+    /** Run with only the gamma panel fresh (captured at `capturedAt`) and return its bound timeframe. */
+    async function gammaTimeframe(capturedAtIso: string): Promise<unknown> {
+      vi.setSystemTime(new Date(Date.parse(capturedAtIso) + 60_000));
+      mockSql
+        .mockResolvedValueOnce([
+          {
+            captured_at: new Date(capturedAtIso),
+            raw_response: { mini_contracts: [[7435, 0, 0, 100, [], 0, null]] },
+          },
+        ])
+        .mockResolvedValueOnce([{ strike: 7435 }])
+        .mockResolvedValueOnce([]) // charm: no fresh row
+        .mockResolvedValueOnce([]); // vanna: no fresh row
+      await handler(
+        mockRequest({
+          method: 'GET',
+          headers: { authorization: 'Bearer test-secret' },
+        }),
+        mockResponse(),
+      );
+      const insert = mockSql.mock.calls.find(([strings]) =>
+        (strings as TemplateStringsArray)
+          .join('')
+          .includes('INSERT INTO periscope_snapshots'),
+      );
+      expect(insert, 'expected a periscope_snapshots INSERT').toBeDefined();
+      // (strings, capturedAt, expiry, panel, strikes, values, timeframe, source)
+      return insert![6];
+    }
+
+    it.each([
+      ['13:27 CT, mid-slot', '2026-05-27T18:27:00.000Z', '13:20 - 13:30'],
+      [
+        '13:50 CT, the slot that ends on the hour',
+        '2026-05-27T18:50:00.000Z',
+        '13:50 - 14:00',
+      ],
+    ])('labels the slot that contains %s', async (_label, iso, label) => {
+      expect(await gammaTimeframe(iso)).toBe(label);
+    });
+
+    // The platform always sends an hour and a minute part; the label falls back
+    // to 0 for a part it lacks. The stub drops one part of the CT formatter's
+    // read and leaves every other formatter (the ET gate) alone.
+    it.each([
+      ['hour', 'hour', '00:20 - 00:30'],
+      ['minute', 'minute', '13:00 - 13:10'],
+    ])('reads a missing %s part as 0', async (_label, dropped, label) => {
+      const real = Intl.DateTimeFormat.prototype.formatToParts;
+      const spy = vi
+        .spyOn(Intl.DateTimeFormat.prototype, 'formatToParts')
+        .mockImplementation(function (
+          this: Intl.DateTimeFormat,
+          date?: Date | number,
+        ) {
+          const parts = real.call(this, date);
+          return this.resolvedOptions().timeZone === 'America/Chicago'
+            ? parts.filter((p) => p.type !== dropped)
+            : parts;
+        });
+      try {
+        expect(await gammaTimeframe('2026-05-27T18:27:00.000Z')).toBe(label);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
   it('reports partial (not error) when only one of three panels is written', async () => {
     const freshTimestamp = new Date(MARKET_TIME.getTime() - 60_000);
     const samplePayload = {
