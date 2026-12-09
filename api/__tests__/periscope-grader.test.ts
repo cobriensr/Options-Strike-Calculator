@@ -1491,11 +1491,14 @@ describe('gradePlaybook: meta + smoke', () => {
     expect(grade.graderVersion).toBe(GRADER_VERSION);
   });
 
-  // The stored-bias vocabulary and the regime's slot spot changed the
-  // rubric (owner call 1, G02-S3), so grades written by version 1 stay put
-  // and the re-grade lands beside them as version 2.
-  it('is rubric version 2', () => {
-    expect(GRADER_VERSION).toBe(2);
+  // Rubric 2 changed the bias vocabulary and the regime's slot spot (owner
+  // call 1, G02-S3). Rubric 3 changed the candle inputs (the EOD close and
+  // the trade exits come from the last bar closed by 15:00 CT; SPX reads
+  // regular-session bars only). scripts/grade-periscope-day.mjs upserts
+  // ON CONFLICT (periscope_analysis_id, grader_version) DO UPDATE, so
+  // without a bump a re-grade would overwrite the stored v2 grades.
+  it('is rubric version 3', () => {
+    expect(GRADER_VERSION).toBe(3);
   });
 
   it('returns null bias when EOD close cannot be resolved (no candles)', () => {

@@ -28,8 +28,15 @@ import { z } from 'zod';
  *   2  Bias graded on the stored vocabulary (`long-only`, `short-only`,
  *      `fade-only` like `two-sided`, `no-trade` ungraded, anything else
  *      ungraded); the regime check reads the resolved slot spot.
+ *   3  Candle inputs follow the closed-bar rule (index-candles design,
+ *      2026-12-08). The EOD close comes from the last bar that closes by
+ *      15:00 CT (the 14:59 CT bar, not the bar starting at 15:00) for SPX, ES
+ *      and NQ, and ES/NQ bars that close after 15:00 CT are dropped. SPX
+ *      loads regular-session (`market_time = 'r'`) bars only, so the
+ *      pre-09:00 CT ATR window is thinner. A trade that runs to the close
+ *      exits at the 14:59 CT bar.
  */
-export const GRADER_VERSION = 2 as const;
+export const GRADER_VERSION = 3 as const;
 
 // ─── Trade simulation ──────────────────────────────────────────────
 
