@@ -601,7 +601,9 @@ function pickShortStructure(
  * - pin → broken_wing_butterfly anchored at the dominant gamma magnet
  *   inside the wait band.
  * - chop → iron_condor with short legs at the trigger boundaries and
- *   long legs at the +γ floor / +γ ceiling.
+ *   long legs at the +γ floor / +γ ceiling. When both short triggers
+ *   round to one strike they split one strike step apart; null if that
+ *   split reaches a wing.
  * - drift-and-cap → null (drift-and-cap has a directional side; the
  *   wait band is a transitional zone, not a structure target).
  * - cone-breach / no-data → null.
@@ -647,9 +649,19 @@ function pickWaitStructure(
     shortTrigger != null
   ) {
     const farPut = roundToStrike(floor);
-    const nearPut = roundToStrike(shortTrigger);
-    const nearCall = roundToStrike(longTrigger);
+    let nearPut = roundToStrike(shortTrigger);
+    let nearCall = roundToStrike(longTrigger);
     const farCall = roundToStrike(ceiling);
+    // Spot within half a point of a strike puts both triggers (spot -/+ 2) on
+    // it, and the two shorts would share one strike (owner call 2026-12-09).
+    // Then, and only then, move them one strike step apart: put down, call up.
+    // The split must leave each short strictly inside its wing, or there is
+    // no condor to recommend.
+    if (nearPut === nearCall) {
+      nearPut -= SPX_STRIKE_INCREMENT;
+      nearCall += SPX_STRIKE_INCREMENT;
+      if (nearPut <= farPut || nearCall >= farCall) return null;
+    }
     const legs: StructureLeg[] = [
       { strike: farPut, type: 'P', side: 'long' },
       { strike: nearPut, type: 'P', side: 'short' },

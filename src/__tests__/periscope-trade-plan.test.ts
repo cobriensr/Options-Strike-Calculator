@@ -498,6 +498,128 @@ describe('pickStructures', () => {
     expect(s.short).toBeNull();
   });
 
+  // Owner call 2026-12-09 (option A): spot within half a point of a strike puts
+  // both short triggers (spot -/+ 2) on that strike, which made a condor with
+  // its two shorts on one strike. Only then, the shorts move one strike step
+  // apart; every other spot keeps today's strikes.
+  describe('chop iron_condor short strikes (owner call 2026-12-09)', () => {
+    function chopViewAt(spot: number): PeriscopeView {
+      return makeView({
+        spot,
+        gamma: {
+          ceiling: { strike: 7140, value: 5000, ptsFromSpot: 40 },
+          floor: { strike: 7060, value: 5000, ptsFromSpot: -40 },
+          accelTop: [],
+          topByAbsNear: [],
+        },
+      });
+    }
+
+    it('splits the shorts to 7095p/7105c at spot 7100, where both triggers round to 7100', () => {
+      const view = chopViewAt(7100);
+      const plan = computeTradePlan(view);
+      expect(plan.regime).toBe('chop');
+      // The collision, asserted rather than assumed: 7098 and 7102 both round
+      // to the 7100 strike.
+      expect(plan.short.trigger).toBe(7098);
+      expect(plan.long.trigger).toBe(7102);
+      expect(pickStructures(view, plan).wait).toEqual({
+        kind: 'iron_condor',
+        legs: [
+          { strike: 7060, type: 'P', side: 'long' },
+          { strike: 7095, type: 'P', side: 'short' },
+          { strike: 7105, type: 'C', side: 'short' },
+          { strike: 7140, type: 'C', side: 'long' },
+        ],
+        label: 'iron_condor 7060p/7095p/7105c/7140c',
+      });
+    });
+
+    // The collision window is spot 7099.5 up to, not including, 7100.5. Spots
+    // on either side of each edge keep today's strikes (the shorts already
+    // sit on two strikes).
+    it.each([
+      [7099.4, '7060p/7095p/7100c/7140c'],
+      [7099.5, '7060p/7095p/7105c/7140c'],
+      [7100.4, '7060p/7095p/7105c/7140c'],
+      [7100.5, '7060p/7100p/7105c/7140c'],
+      [7107, '7060p/7105p/7110c/7140c'],
+    ])('spot %f prints iron_condor %s', (spot, strikes) => {
+      const view = chopViewAt(spot);
+      const plan = computeTradePlan(view);
+      expect(plan.regime).toBe('chop');
+      expect(pickStructures(view, plan).wait?.label).toBe(
+        `iron_condor ${strikes}`,
+      );
+    });
+
+    // computeTradePlan only returns chop with both walls more than 15 points
+    // from spot, so a split short can never reach a wing from a real plan.
+    // The guard is reached by a chop plan handed a view whose wall sits close
+    // (the same shape the missing-wall test below uses).
+    it.each([
+      ['put wing meets the split put (floor 7096 -> 7095)', 7096, 7140],
+      ['put wing crosses the split put (floor 7098 -> 7100)', 7098, 7140],
+      ['call wing meets the split call (ceiling 7104 -> 7105)', 7060, 7104],
+      ['call wing crosses the split call (ceiling 7102 -> 7100)', 7060, 7102],
+    ])('returns no condor when %s', (_label, floor, ceiling) => {
+      const planView = chopViewAt(7100);
+      const plan = computeTradePlan(planView);
+      expect(plan.regime).toBe('chop');
+      const view = {
+        ...planView,
+        gamma: {
+          ...planView.gamma,
+          floor: { strike: floor, value: 5000, ptsFromSpot: floor - 7100 },
+          ceiling: {
+            strike: ceiling,
+            value: 5000,
+            ptsFromSpot: ceiling - 7100,
+          },
+        },
+      };
+      expect(pickStructures(view, plan).wait).toBeNull();
+    });
+
+    it('keeps a wing one step outside the split short', () => {
+      // Floor 7094 -> 7095 would meet; 7092 -> 7090 leaves 5 points. Likewise
+      // the call side. The boundary row that must still return a condor.
+      const planView = chopViewAt(7100);
+      const plan = computeTradePlan(planView);
+      const view = {
+        ...planView,
+        gamma: {
+          ...planView.gamma,
+          floor: { strike: 7092, value: 5000, ptsFromSpot: -8 },
+          ceiling: { strike: 7108, value: 5000, ptsFromSpot: 8 },
+        },
+      };
+      expect(pickStructures(view, plan).wait?.label).toBe(
+        'iron_condor 7090p/7095p/7105c/7110c',
+      );
+    });
+
+    it('known gap, owner decision 2026-12-09 (non-colliding condors unchanged): a wing that meets a short keeps its legs', () => {
+      // Spot 7107: shorts 7105/7110 already differ. A floor at 7105 puts the
+      // long put on the short put (7105p/7105p), a degenerate condor. The
+      // owner's decision of 2026-12-09 was "every case without that collision
+      // stays exactly as it is", so the wing check runs only on a collision
+      // and this output is pinned as the known gap, not as a wanted shape.
+      const planView = chopViewAt(7107);
+      const plan = computeTradePlan(planView);
+      const view = {
+        ...planView,
+        gamma: {
+          ...planView.gamma,
+          floor: { strike: 7105, value: 5000, ptsFromSpot: -2 },
+        },
+      };
+      expect(pickStructures(view, plan).wait?.label).toBe(
+        'iron_condor 7105p/7105p/7110c/7140c',
+      );
+    });
+  });
+
   it('returns no wait structure in chop when either wall is missing', () => {
     // Chop needs both walls to anchor the condor's long wings. With no
     // ceiling the plan is not chop, so build the mismatch by handing the
