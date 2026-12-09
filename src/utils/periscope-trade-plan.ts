@@ -33,11 +33,15 @@
 import type { PeriscopeView } from '../types/periscope.js';
 
 /** Distance (pts) under which a +γ wall is "near spot" — close enough to
- *  cap a directional move on its own. */
+ *  cap a directional move on its own. Compared against the distance in whole
+ *  points, the figure the reasons print, so a wall that prints "15 pts" is
+ *  near whatever the cents say. */
 const NEAR_WALL_PTS = 15;
 
 /** Charm tally magnitude under which we treat the tally as "noise" rather
- *  than a directional tilt. Calibrated for 0DTE charm scales. */
+ *  than a directional tilt. Calibrated for 0DTE charm scales. Compared against
+ *  the tally as `fmtSigned` prints it, so a tally printed "+1.0M" is never
+ *  called flat. */
 const CHARM_TALLY_NOISE_THRESHOLD = 1_000_000; // 1M
 
 export type Regime =
@@ -100,8 +104,12 @@ export function computeTradePlan(view: PeriscopeView): TradePlan {
 
   const ceiling = gamma.ceiling;
   const floor = gamma.floor;
-  const ceilingDist = ceiling != null ? ceiling.strike - spot : null;
-  const floorDist = floor != null ? spot - floor.strike : null;
+  // Whole points: the figure the reasons and the pin summary print. The
+  // near-wall test below reads the same number, so the verdict and the
+  // "N pts" beside it cannot disagree.
+  const ceilingDist =
+    ceiling != null ? Math.round(ceiling.strike - spot) : null;
+  const floorDist = floor != null ? Math.round(spot - floor.strike) : null;
 
   // ── Cone breach overrides ─────────────────────────────────────
   const upperBreach = breaches.find((b) => b.direction === 'upper');
@@ -128,7 +136,7 @@ export function computeTradePlan(view: PeriscopeView): TradePlan {
   const charmNet = charm.tallyNear50;
   const charmWide = charm.tallyWide100;
   const charmDir =
-    Math.abs(charmNet) < CHARM_TALLY_NOISE_THRESHOLD
+    printedMagnitude(Math.abs(charmNet)).size < CHARM_TALLY_NOISE_THRESHOLD
       ? 'flat'
       : charmNet > 0
         ? 'up'
@@ -202,7 +210,7 @@ export function computeTradePlan(view: PeriscopeView): TradePlan {
           verdict: charmDir === 'up' ? 'safe' : 'conditional',
           reason:
             charmDir === 'up'
-              ? `charm tally positive (${fmtSigned(charmWide)} ±100); mechanical /ES drift up toward ${ceiling.strike}`
+              ? `charm tally positive (${fmtSigned(charmNet)} near 50); mechanical /ES drift up toward ${ceiling.strike}`
               : `+γ ceiling at ${ceiling.strike} is ${ceilingDist!.toFixed(0)} pts away — room to drift, but charm tally ${fmtSigned(charmNet)} near 50 doesn't confirm`,
           trigger: spot + 2,
           stop: floor != null ? floor.strike - 5 : null,
@@ -223,7 +231,7 @@ export function computeTradePlan(view: PeriscopeView): TradePlan {
           verdict: charmDir === 'down' ? 'safe' : 'conditional',
           reason:
             charmDir === 'down'
-              ? `charm tally negative (${fmtSigned(charmWide)} ±100); mechanical /ES drift down toward ${floor.strike}`
+              ? `charm tally negative (${fmtSigned(charmNet)} near 50); mechanical /ES drift down toward ${floor.strike}`
               : `+γ floor at ${floor.strike} is ${floorDist!.toFixed(0)} pts away — room to drop, but charm tally ${fmtSigned(charmNet)} near 50 doesn't confirm`,
           trigger: spot - 2,
           stop: ceiling != null ? ceiling.strike + 5 : null,
@@ -355,16 +363,40 @@ function pickMagnet(view: PeriscopeView): number | null {
   return cand?.strike ?? null;
 }
 
-export function fmtSigned(n: number): string {
-  if (Math.abs(n) >= 1_000_000)
-    return `${n >= 0 ? '+' : ''}${(n / 1_000_000).toFixed(1)}M`;
-  if (Math.abs(n) >= 1_000)
-    return `${n >= 0 ? '+' : ''}${(n / 1_000).toFixed(1)}K`;
-  return `${n >= 0 ? '+' : ''}${n.toFixed(0)}`;
+/**
+ * A magnitude as `fmtSigned` prints it: the text (digits and unit) and the
+ * size those digits stand for, in raw units. The unit is read from the
+ * rounded figure, so 999,950 prints "1.0M", never "1000.0K". The charm
+ * thresholds read `size`, so the label beside a tally and the tally's print
+ * come from one place.
+ */
+function printedMagnitude(abs: number): { text: string; size: number } {
+  const thousands = (abs / 1_000).toFixed(1);
+  if (Number(thousands) >= 1_000) {
+    const millions = (abs / 1_000_000).toFixed(1);
+    return { text: `${millions}M`, size: Number(millions) * 1_000_000 };
+  }
+  const whole = abs.toFixed(0);
+  if (Number(whole) >= 1_000) {
+    return { text: `${thousands}K`, size: Number(thousands) * 1_000 };
+  }
+  return { text: whole, size: Number(whole) };
 }
 
+/** A signed M / K / whole figure. A tally that prints as zero is "0" with no
+ *  sign. */
+export function fmtSigned(n: number): string {
+  const { text, size } = printedMagnitude(Math.abs(n));
+  if (size === 0) return text;
+  return `${n < 0 ? '-' : '+'}${text}`;
+}
+
+/** A signed distance in whole points. A distance that rounds to zero is
+ *  "0 pts" with no sign. */
 function signedPts(pts: number): string {
-  return `${pts >= 0 ? '+' : ''}${pts.toFixed(0)} pts`;
+  const whole = Math.abs(pts).toFixed(0);
+  if (Number(whole) === 0) return '0 pts';
+  return `${pts < 0 ? '-' : '+'}${whole} pts`;
 }
 
 // buildSummary handles only the regimes that fall through to the shared
@@ -399,7 +431,9 @@ function buildSummary(args: {
   } else if (floor != null) {
     parts.push(`+γ floor ${floor.strike} catches downside`);
   }
-  if (Math.abs(charmWide) >= CHARM_TALLY_NOISE_THRESHOLD) {
+  if (
+    printedMagnitude(Math.abs(charmWide)).size >= CHARM_TALLY_NOISE_THRESHOLD
+  ) {
     parts.push(
       `charm ±100 ${fmtSigned(charmWide)} (${charmWide >= 0 ? 'mechanical buy into close' : 'mechanical sell into close'})`,
     );

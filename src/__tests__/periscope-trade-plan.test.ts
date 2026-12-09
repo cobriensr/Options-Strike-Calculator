@@ -273,21 +273,24 @@ describe('pickStructures', () => {
       },
     });
     const plan = computeTradePlan(view);
+    // The precondition, asserted rather than skipped: a non-breach plan whose
+    // long side is safe (ceiling 17 pts away, charm tally up).
+    expect(plan.regime).toBe('drift-and-cap');
+    expect(plan.long.verdict).toBe('safe');
+    expect(plan.long.trigger).toBe(7392);
     const s = pickStructures(view, plan);
-    if (plan.long.verdict !== 'safe' || plan.long.trigger == null) {
-      // computeTradePlan may classify as conditional; structure picker
-      // only returns long when verdict is 'safe'. Skip this branch.
-      return;
-    }
-    expect(s.long?.kind).toBe('debit_call_spread');
-    // Strike rounding: trigger rounds to 5; ceiling rounds to 5.
-    const longLeg = s.long?.legs.find((l) => l.side === 'long');
-    const shortLeg = s.long?.legs.find((l) => l.side === 'short');
-    expect(longLeg?.type).toBe('C');
-    expect(shortLeg?.type).toBe('C');
-    expect(longLeg!.strike % 5).toBe(0);
-    expect(shortLeg!.strike % 5).toBe(0);
-    expect(s.long?.label).toMatch(/^debit_call_spread \d+\/\d+$/);
+    // Trigger 7392 rounds to 7390 and the ceiling 7407 to 7405 (5-pt grid).
+    expect(s.long).toEqual({
+      kind: 'debit_call_spread',
+      legs: [
+        { strike: 7390, type: 'C', side: 'long' },
+        { strike: 7405, type: 'C', side: 'short' },
+      ],
+      label: 'debit_call_spread 7390/7405',
+    });
+    // The short side is only conditional here, so it gets no structure.
+    expect(s.short).toBeNull();
+    expect(s.wait).toBeNull();
   });
 
   it('returns directional_long_call on cone-breach-up regime', () => {
@@ -342,14 +345,58 @@ describe('pickStructures', () => {
     const plan = computeTradePlan(view);
     expect(plan.regime).toBe('pin');
     const s = pickStructures(view, plan);
-    expect(s.wait?.kind).toBe('broken_wing_butterfly');
-    // Body at magnet (7390), wings at ±10
-    const shortLegs = s.wait?.legs.filter((l) => l.side === 'short') ?? [];
-    expect(shortLegs).toHaveLength(2);
-    expect(shortLegs.every((l) => l.strike === 7390)).toBe(true);
+    // Body at the magnet (7390), symmetric wings at ±10
+    expect(s.wait).toEqual({
+      kind: 'broken_wing_butterfly',
+      legs: [
+        { strike: 7380, type: 'P', side: 'long' },
+        { strike: 7390, type: 'P', side: 'short' },
+        { strike: 7390, type: 'C', side: 'short' },
+        { strike: 7400, type: 'C', side: 'long' },
+      ],
+      label: 'broken_wing_butterfly 7380/7390/7400',
+    });
     // No directional structures in a pin
     expect(s.long).toBeNull();
     expect(s.short).toBeNull();
+  });
+
+  it('rounds an off-grid magnet to the 5-pt grid for the butterfly body', () => {
+    const view = makeView({
+      spot: 7390,
+      gamma: {
+        ceiling: { strike: 7400, value: 1_200_000, ptsFromSpot: 10 },
+        floor: { strike: 7380, value: 1_100_000, ptsFromSpot: -10 },
+        accelTop: [],
+        topByAbsNear: [{ strike: 7392, value: 1_500_000 }],
+      },
+    });
+    const plan = computeTradePlan(view);
+    expect(plan.regime).toBe('pin');
+
+    expect(pickStructures(view, plan).wait?.label).toBe(
+      'broken_wing_butterfly 7380/7390/7400',
+    );
+  });
+
+  it('returns no wait structure for a pin that has no gamma magnet to anchor on', () => {
+    const view = makeView({
+      spot: 7390,
+      gamma: {
+        ceiling: { strike: 7400, value: 1_200_000, ptsFromSpot: 10 },
+        floor: { strike: 7380, value: 1_100_000, ptsFromSpot: -10 },
+        accelTop: [],
+        topByAbsNear: [],
+      },
+    });
+    const plan = computeTradePlan(view);
+    expect(plan.regime).toBe('pin');
+
+    expect(pickStructures(view, plan)).toEqual({
+      long: null,
+      short: null,
+      wait: null,
+    });
   });
 
   it('returns null structures when verdicts are avoid and regime not pin/chop', () => {
@@ -371,10 +418,9 @@ describe('pickStructures', () => {
     expect(s.wait).toBeNull();
   });
 
-  it('returns debit_put_spread when SHORT safe and floor exists', () => {
-    // Build a setup where SHORT plan ends up 'safe': spot below upper
-    // breach not relevant; need short.verdict='safe' with a trigger.
-    // Use cone-breach-down to force safe short.
+  it('uses a naked long put on cone-breach-down even when a floor exists', () => {
+    // Cone-breach-down makes the short side safe, and a breach is a vol
+    // expansion, so the put is not capped by a short leg at the floor.
     const view = makeView({
       spot: 7000,
       gamma: {
@@ -414,10 +460,10 @@ describe('pickStructures', () => {
     // Need ceiling far enough (>15 pts) and floor far enough (>15 pts)
     // so neither verdict becomes 'avoid'.
     const view = makeView({
-      spot: 7100,
+      spot: 7107,
       gamma: {
-        ceiling: { strike: 7140, value: 5000, ptsFromSpot: 40 },
-        floor: { strike: 7060, value: 5000, ptsFromSpot: -40 },
+        ceiling: { strike: 7147, value: 5000, ptsFromSpot: 40 },
+        floor: { strike: 7067, value: 5000, ptsFromSpot: -40 },
         accelTop: [],
         topByAbsNear: [],
       },
@@ -432,30 +478,54 @@ describe('pickStructures', () => {
       breaches: [],
     });
     const plan = computeTradePlan(view);
+    expect(plan.regime).toBe('chop');
     const s = pickStructures(view, plan);
-    if (plan.regime === 'chop') {
-      // 4 legs: long put / short put / short call / long call
-      expect(s.wait?.kind).toBe('iron_condor');
-      expect(s.wait?.legs).toHaveLength(4);
-      const puts = s.wait?.legs.filter((l) => l.type === 'P') ?? [];
-      const calls = s.wait?.legs.filter((l) => l.type === 'C') ?? [];
-      expect(puts).toHaveLength(2);
-      expect(calls).toHaveLength(2);
-      // Each side: 1 long, 1 short
-      expect(puts.filter((l) => l.side === 'long')).toHaveLength(1);
-      expect(puts.filter((l) => l.side === 'short')).toHaveLength(1);
-      expect(calls.filter((l) => l.side === 'long')).toHaveLength(1);
-      expect(calls.filter((l) => l.side === 'short')).toHaveLength(1);
-      expect(s.wait?.label).toMatch(/iron_condor /);
-    } else {
-      // If the regime classifier doesn't tag this as chop, at least
-      // confirm we don't crash. Document the actual regime for debugging.
-      expect(['chop', 'drift-and-cap']).toContain(plan.regime);
-    }
+    // Triggers are spot -/+ 2 = 7105 / 7109, rounded to the 5-pt grid
+    // (7105, 7110); the wings are the floor 7067 -> 7065 and the ceiling
+    // 7147 -> 7145. Each side is one long wing and one short body leg.
+    expect(s.wait).toEqual({
+      kind: 'iron_condor',
+      legs: [
+        { strike: 7065, type: 'P', side: 'long' },
+        { strike: 7105, type: 'P', side: 'short' },
+        { strike: 7110, type: 'C', side: 'short' },
+        { strike: 7145, type: 'C', side: 'long' },
+      ],
+      label: 'iron_condor 7065p/7105p/7110c/7145c',
+    });
+    // Both directional sides are only conditional in chop.
+    expect(s.long).toBeNull();
+    expect(s.short).toBeNull();
   });
 
-  it('falls back to naked put when floor is null and SHORT is safe', () => {
-    // No floor identified. Force short.verdict='safe' via cone-breach-down.
+  it('returns no wait structure in chop when either wall is missing', () => {
+    // Chop needs both walls to anchor the condor's long wings. With no
+    // ceiling the plan is not chop, so build the mismatch by handing the
+    // picker a chop plan and a view that has lost its ceiling.
+    const view = makeView({
+      spot: 7107,
+      gamma: {
+        ceiling: { strike: 7147, value: 5000, ptsFromSpot: 40 },
+        floor: { strike: 7067, value: 5000, ptsFromSpot: -40 },
+        accelTop: [],
+        topByAbsNear: [],
+      },
+    });
+    const plan = computeTradePlan(view);
+    expect(plan.regime).toBe('chop');
+
+    const noCeiling = {
+      ...view,
+      gamma: { ...view.gamma, ceiling: null },
+    };
+    const noFloor = { ...view, gamma: { ...view.gamma, floor: null } };
+    expect(pickStructures(noCeiling, plan).wait).toBeNull();
+    expect(pickStructures(noFloor, plan).wait).toBeNull();
+  });
+
+  it('uses a naked long put on cone-breach-down when no floor exists', () => {
+    // No floor identified. Cone-breach-down makes the short side safe, and
+    // the breach branch is taken before the floor check.
     const view = makeView({
       spot: 7000,
       gamma: {
@@ -486,13 +556,13 @@ describe('pickStructures', () => {
     expect(s.short?.legs).toHaveLength(1);
   });
 
-  it('rounds non-5-grid strikes to the nearest 5 in spread legs', () => {
+  it('rounds a call spread to the nearest 5 (trigger and ceiling off the grid)', () => {
     const view = makeView({
-      spot: 7388,
+      spot: 7388.4,
       gamma: {
-        ceiling: { strike: 7402, value: 2_000_000, ptsFromSpot: 14 }, // not a 5-grid
-        floor: { strike: 7373, value: 1_500_000, ptsFromSpot: -15 }, // not a 5-grid
-        accelTop: [{ strike: 7395, value: -2_000_000, ptsFromSpot: 7 }],
+        ceiling: { strike: 7433, value: 2_000_000, ptsFromSpot: 44.6 },
+        floor: null,
+        accelTop: [],
         topByAbsNear: [],
       },
       charm: {
@@ -503,17 +573,158 @@ describe('pickStructures', () => {
       },
     });
     const plan = computeTradePlan(view);
+    expect(plan.long.verdict).toBe('safe');
+    expect(plan.long.trigger).toBeCloseTo(7390.4, 6);
+
+    // Trigger 7390.4 rounds down to 7390; ceiling 7433 rounds up to 7435.
+    expect(pickStructures(view, plan).long).toEqual({
+      kind: 'debit_call_spread',
+      legs: [
+        { strike: 7390, type: 'C', side: 'long' },
+        { strike: 7435, type: 'C', side: 'short' },
+      ],
+      label: 'debit_call_spread 7390/7435',
+    });
+  });
+
+  it('rounds a put spread to the nearest 5 (trigger and floor off the grid)', () => {
+    const view = makeView({
+      spot: 7000.3,
+      gamma: {
+        ceiling: null,
+        floor: { strike: 6957, value: 2_000_000, ptsFromSpot: -43.3 },
+        accelTop: [],
+        topByAbsNear: [],
+      },
+      charm: {
+        tallyNear50: -4_000_000,
+        tallyWide100: -10_000_000,
+        topByAbs: [],
+        charmZeroStrike: null,
+      },
+    });
+    const plan = computeTradePlan(view);
+    expect(plan.short.verdict).toBe('safe');
+    expect(plan.short.trigger).toBeCloseTo(6998.3, 6);
+
+    // Trigger 6998.3 rounds up to 7000; floor 6957 rounds down to 6955.
+    expect(pickStructures(view, plan).short).toEqual({
+      kind: 'debit_put_spread',
+      legs: [
+        { strike: 7000, type: 'P', side: 'long' },
+        { strike: 6955, type: 'P', side: 'short' },
+      ],
+      label: 'debit_put_spread 7000/6955',
+    });
+  });
+
+  describe('standard put spread and the defensive naked arms', () => {
+    // Floor 40 pts below and ceiling 100 pts above: neither is near, and the
+    // charm tally is down, so the short side is safe and the long side is
+    // only conditional.
+    const view = makeView({
+      spot: 7000,
+      gamma: {
+        ceiling: { strike: 7100, value: 1000, ptsFromSpot: 100 },
+        floor: { strike: 6960, value: 3000, ptsFromSpot: -40 },
+        accelTop: [],
+        topByAbsNear: [],
+      },
+      charm: {
+        tallyNear50: -2_500_000,
+        tallyWide100: -8_000_000,
+        topByAbs: [],
+        charmZeroStrike: null,
+      },
+    });
+
+    it('returns debit_put_spread when SHORT is safe and a floor exists', () => {
+      const plan = computeTradePlan(view);
+      expect(plan.regime).toBe('drift-and-cap');
+      expect(plan.short.verdict).toBe('safe');
+      expect(plan.short.trigger).toBe(6998);
+
+      const s = pickStructures(view, plan);
+      // Trigger 6998 rounds to 7000.
+      expect(s.short).toEqual({
+        kind: 'debit_put_spread',
+        legs: [
+          { strike: 7000, type: 'P', side: 'long' },
+          { strike: 6960, type: 'P', side: 'short' },
+        ],
+        label: 'debit_put_spread 7000/6960',
+      });
+      expect(s.long).toBeNull();
+      expect(s.wait).toBeNull();
+    });
+
+    it('falls back to a naked long put when the view has lost its floor', () => {
+      // Defensive: production hands the picker a plan computed from the same
+      // view, and a safe short outside a breach always has a floor. The
+      // picker still must not invent a short leg if they disagree.
+      const plan = computeTradePlan(view);
+      const withoutFloor = { ...view, gamma: { ...view.gamma, floor: null } };
+
+      expect(pickStructures(withoutFloor, plan).short).toEqual({
+        kind: 'directional_long_put',
+        legs: [{ strike: 7000, type: 'P', side: 'long' }],
+        label: 'directional_long_put 7000',
+      });
+    });
+
+    it('falls back to a naked long call when the view has lost its ceiling', () => {
+      const longView = makeView({
+        spot: 7390,
+        gamma: {
+          ceiling: { strike: 7430, value: 1_250_000, ptsFromSpot: 40 },
+          floor: null,
+          accelTop: [],
+          topByAbsNear: [],
+        },
+        charm: {
+          tallyNear50: 2_500_000,
+          tallyWide100: 8_000_000,
+          topByAbs: [],
+          charmZeroStrike: null,
+        },
+      });
+      const plan = computeTradePlan(longView);
+      expect(plan.long.verdict).toBe('safe');
+      const withoutCeiling = {
+        ...longView,
+        gamma: { ...longView.gamma, ceiling: null },
+      };
+
+      // Trigger 7392 rounds to 7390.
+      expect(pickStructures(withoutCeiling, plan).long).toEqual({
+        kind: 'directional_long_call',
+        legs: [{ strike: 7390, type: 'C', side: 'long' }],
+        label: 'directional_long_call 7390',
+      });
+    });
+  });
+
+  it('buys a naked call on an upper breach with no ceiling and no cone', () => {
+    const view = makeView({
+      spot: 7390,
+      breaches: [
+        {
+          direction: 'upper',
+          breachTime: '2026-05-08T16:00:00Z',
+          spotAtBreach: 7392,
+          ptsPastBound: 2,
+        },
+      ],
+    });
+    const plan = computeTradePlan(view);
+    expect(plan.regime).toBe('cone-breach-up');
+
     const s = pickStructures(view, plan);
-    if (s.long != null) {
-      // Both legs rounded to multiples of 5
-      for (const l of s.long.legs) {
-        expect(l.strike % 5).toBe(0);
-      }
-    }
-    if (s.short != null) {
-      for (const l of s.short.legs) {
-        expect(l.strike % 5).toBe(0);
-      }
-    }
+    expect(s.long).toEqual({
+      kind: 'directional_long_call',
+      legs: [{ strike: 7390, type: 'C', side: 'long' }],
+      label: 'directional_long_call 7390',
+    });
+    expect(s.short).toBeNull();
   });
 });

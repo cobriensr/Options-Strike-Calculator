@@ -387,6 +387,479 @@ describe('computeTradePlan — buildWaitZone branches', () => {
   });
 });
 
+describe('computeTradePlan — drift levels and the charm threshold', () => {
+  const spot = 6000;
+
+  it('levels a safe long and a conditional short with structural stops', () => {
+    const result = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmNear: CHARM_HIGH,
+      charmWide: CHARM_HIGH,
+    });
+
+    expect(result.long).toEqual({
+      verdict: 'safe',
+      reason:
+        'charm tally positive (+2.0M near 50); mechanical /ES drift up toward 6030',
+      trigger: 6002,
+      stop: 5965,
+      target: 6030,
+    });
+    expect(result.short).toEqual({
+      verdict: 'conditional',
+      reason:
+        "+γ floor at 5970 is 30 pts away — room to drop, but charm tally +2.0M near 50 doesn't confirm",
+      trigger: 5998,
+      stop: 6035,
+      target: 5970,
+    });
+  });
+
+  it('levels a safe short and a conditional long when charm is negative', () => {
+    const result = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmNear: -CHARM_HIGH,
+      charmWide: -CHARM_HIGH,
+    });
+
+    expect(result.short).toEqual({
+      verdict: 'safe',
+      reason:
+        'charm tally negative (-2.0M near 50); mechanical /ES drift down toward 5970',
+      trigger: 5998,
+      stop: 6035,
+      target: 5970,
+    });
+    expect(result.long).toEqual({
+      verdict: 'conditional',
+      reason:
+        "+γ ceiling at 6030 is 30 pts away — room to drift, but charm tally -2.0M near 50 doesn't confirm",
+      trigger: 6002,
+      stop: 5965,
+      target: 6030,
+    });
+  });
+
+  it('gives a long no stop when there is no floor to defend, and a short none without a ceiling', () => {
+    const longOnly = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: null,
+      charmNear: CHARM_HIGH,
+    });
+    const shortOnly = plan({
+      spot,
+      ceiling: null,
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmNear: -CHARM_HIGH,
+    });
+
+    expect(longOnly.long.stop).toBeNull();
+    expect(shortOnly.short.stop).toBeNull();
+  });
+
+  // The charm threshold is read from the tally as the panel prints it: the
+  // tally "+1.0M" is a direction and "+999.9K" is flat, so 999,950 (which
+  // prints as +1.0M) is a direction and 999,949 (+999.9K) is flat.
+  it('reads a near-50 charm tally on its printed size: exactly 1M and 999,950 are a direction, 999,949 is flat', () => {
+    const upAt1M = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: null,
+      charmNear: 1_000_000,
+    });
+    const upAtRoundedUp = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: null,
+      charmNear: 999_950,
+    });
+    const flatJustBelow = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: null,
+      charmNear: 999_949,
+    });
+    const downAt1M = plan({
+      spot,
+      ceiling: null,
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmNear: -1_000_000,
+    });
+    const downAtRoundedUp = plan({
+      spot,
+      ceiling: null,
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmNear: -999_950,
+    });
+    const flatJustAbove = plan({
+      spot,
+      ceiling: null,
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmNear: -999_949,
+    });
+
+    expect(upAt1M.long.verdict).toBe('safe');
+    expect(upAtRoundedUp.long.verdict).toBe('safe');
+    expect(flatJustBelow.long.verdict).toBe('conditional');
+    expect(downAt1M.short.verdict).toBe('safe');
+    expect(downAtRoundedUp.short.verdict).toBe('safe');
+    expect(flatJustAbove.short.verdict).toBe('conditional');
+  });
+
+  // The direction reason names a side ("positive" / "negative") from the
+  // near-50 tally, so it prints that tally, not the ±100 one: the two can
+  // lean opposite ways.
+  it('prints the near-50 tally beside the direction word, even when the ±100 tally leans the other way', () => {
+    const longUp = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: null,
+      charmNear: CHARM_HIGH,
+      charmWide: -1_500_000,
+    });
+    const shortDown = plan({
+      spot,
+      ceiling: null,
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmNear: -CHARM_HIGH,
+      charmWide: 1_500_000,
+    });
+
+    expect(longUp.long.verdict).toBe('safe');
+    expect(longUp.long.reason).toBe(
+      'charm tally positive (+2.0M near 50); mechanical /ES drift up toward 6030',
+    );
+    expect(shortDown.short.verdict).toBe('safe');
+    expect(shortDown.short.reason).toBe(
+      'charm tally negative (-2.0M near 50); mechanical /ES drift down toward 5970',
+    );
+  });
+
+  it('prints the near-50 tally in the "doesn\'t confirm" reasons too, whatever the ±100 tally is', () => {
+    const longFlat = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: null,
+      charmNear: 300_000,
+      charmWide: -2_000_000,
+    });
+    const shortFlat = plan({
+      spot,
+      ceiling: null,
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmNear: -300_000,
+      charmWide: 2_000_000,
+    });
+
+    expect(longFlat.long.reason).toBe(
+      "+γ ceiling at 6030 is 30 pts away — room to drift, but charm tally +300.0K near 50 doesn't confirm",
+    );
+    expect(shortFlat.short.reason).toBe(
+      "+γ floor at 5970 is 30 pts away — room to drop, but charm tally -300.0K near 50 doesn't confirm",
+    );
+  });
+
+  it('never calls a near-50 tally flat beside a figure that prints as a million', () => {
+    const flat = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: null,
+      charmNear: 999_949,
+      charmWide: 999_949,
+    });
+    const direction = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: null,
+      charmNear: 999_950,
+      charmWide: 999_950,
+    });
+
+    // flat: the reason prints the figure it called flat
+    expect(flat.long.reason).toContain('charm tally +999.9K near 50');
+    expect(flat.long.reason).toContain("doesn't confirm");
+    // direction: the reason prints the figure it called a direction
+    expect(direction.long.reason).toBe(
+      'charm tally positive (+1.0M near 50); mechanical /ES drift up toward 6030',
+    );
+  });
+
+  it('words the summary charm clause from the wide tally on its printed size: 1M and 999,950 are a direction, 999,949 is flat', () => {
+    const at1M = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmWide: 1_000_000,
+    });
+    const roundedUp = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmWide: 999_950,
+    });
+    const roundedUpNegative = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmWide: -999_950,
+    });
+    const below = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmWide: 999_949,
+    });
+    const belowNegative = plan({
+      spot,
+      ceiling: ranked(spot + FAR, 1e9, spot),
+      floor: ranked(spot - FAR, 1e9, spot),
+      charmWide: -999_949,
+    });
+
+    expect(at1M.summary).toContain(
+      'charm ±100 +1.0M (mechanical buy into close)',
+    );
+    expect(roundedUp.summary).toContain(
+      'charm ±100 +1.0M (mechanical buy into close)',
+    );
+    expect(roundedUpNegative.summary).toContain(
+      'charm ±100 -1.0M (mechanical sell into close)',
+    );
+    expect(below.summary).toContain('charm flow flat');
+    expect(belowNegative.summary).toContain('charm flow flat');
+  });
+});
+
+describe('computeTradePlan — a near +γ floor', () => {
+  it('avoids the short side when a +γ floor sits within 15 pts below spot', () => {
+    const spot = 6000;
+    const result = plan({
+      spot,
+      ceiling: null,
+      floor: ranked(spot - NEAR, 1e9, spot),
+    });
+
+    expect(result.short).toEqual({
+      verdict: 'avoid',
+      reason:
+        '+γ floor 5990 sits 10 pts below spot — passive bid catches selloffs',
+      trigger: null,
+      stop: null,
+      target: 5990,
+    });
+    expect(result.long.reason).toBe('no +γ ceiling identified');
+    expect(result.regime).toBe('drift-and-cap');
+    expect(result.bias).toBe('no-trade');
+    expect(result.waitZone).toBeNull();
+  });
+
+  it('mirrors the near +γ ceiling read: the long side avoids and targets the ceiling', () => {
+    const spot = 6000;
+    const result = plan({
+      spot,
+      ceiling: ranked(spot + NEAR, 1e9, spot),
+      floor: null,
+    });
+
+    expect(result.long).toEqual({
+      verdict: 'avoid',
+      reason:
+        '+γ ceiling 6010 sits 10 pts above spot — mechanical cap, naked longs fight dealer hedging',
+      trigger: null,
+      stop: null,
+      target: 6010,
+    });
+    expect(result.short.reason).toBe('no +γ floor identified');
+  });
+
+  it('treats a floor exactly 15 pts away as near and one at 16 as not near', () => {
+    const spot = 6000;
+    const at15 = plan({
+      spot,
+      ceiling: null,
+      floor: ranked(spot - 15, 1e9, spot),
+    });
+    const at16 = plan({
+      spot,
+      ceiling: null,
+      floor: ranked(spot - 16, 1e9, spot),
+    });
+
+    expect(at15.short.verdict).toBe('avoid');
+    expect(at16.short.verdict).toBe('conditional');
+  });
+
+  it('treats a ceiling exactly 15 pts away as near and one at 16 as not near', () => {
+    const spot = 6000;
+    const at15 = plan({
+      spot,
+      ceiling: ranked(spot + 15, 1e9, spot),
+      floor: null,
+    });
+    const at16 = plan({
+      spot,
+      ceiling: ranked(spot + 16, 1e9, spot),
+      floor: null,
+    });
+
+    expect(at15.long.verdict).toBe('avoid');
+    expect(at16.long.verdict).toBe('conditional');
+  });
+});
+
+// The near-wall threshold is read from the distance as the reason prints it
+// (whole points): a wall that prints "15 pts" is near whatever the cents say,
+// and one that prints "16 pts" is not.
+describe('computeTradePlan — wall distance read as printed', () => {
+  it('reads a ceiling 15.4 pts away as near, the same as one 15.0 pts away', () => {
+    const ceiling = ranked(6015, 1e9, 6000);
+    const exact = plan({ spot: 6000, ceiling });
+    const roundsDown = plan({ spot: 5999.6, ceiling });
+    const roundsUp = plan({ spot: 5999.4, ceiling });
+
+    expect(exact.long.verdict).toBe('avoid');
+    expect(exact.long.reason).toContain('sits 15 pts above spot');
+    expect(roundsDown.long.verdict).toBe('avoid');
+    expect(roundsDown.long.reason).toContain('sits 15 pts above spot');
+    expect(roundsUp.long.verdict).toBe('conditional');
+    expect(roundsUp.long.reason).toContain('is 16 pts away');
+  });
+
+  it('reads a floor 15.4 pts away as near, the same as one 15.0 pts away', () => {
+    const floor = ranked(5985, 1e9, 6000);
+    const exact = plan({ spot: 6000, floor });
+    const roundsDown = plan({ spot: 6000.4, floor });
+    const roundsUp = plan({ spot: 6000.6, floor });
+
+    expect(exact.short.verdict).toBe('avoid');
+    expect(exact.short.reason).toContain('sits 15 pts below spot');
+    expect(roundsDown.short.verdict).toBe('avoid');
+    expect(roundsDown.short.reason).toContain('sits 15 pts below spot');
+    expect(roundsUp.short.verdict).toBe('conditional');
+    expect(roundsUp.short.reason).toContain('is 16 pts away');
+  });
+
+  it('reads the pin test from the printed distances too: both walls at 15.4 pts still pin', () => {
+    const result = plan({
+      spot: 6000,
+      ceiling: ranked(6015.4, 1e9, 6000),
+      floor: ranked(5984.6, 1e9, 6000),
+    });
+    const tooFar = plan({
+      spot: 6000,
+      ceiling: ranked(6015.6, 1e9, 6000),
+      floor: ranked(5984.4, 1e9, 6000),
+    });
+
+    expect(result.regime).toBe('pin');
+    expect(result.long.reason).toBe(
+      '+γ ceiling at 6015.4 caps rallies (15 pts above)',
+    );
+    expect(result.short.reason).toBe(
+      '+γ floor at 5984.6 catches selloffs (15 pts below)',
+    );
+    expect(tooFar.regime).not.toBe('pin');
+  });
+
+  it('words the pin summary distances with a sign, and prints a distance that rounds to zero as "0 pts"', () => {
+    const spot = 6000.4;
+    const result = plan({
+      spot,
+      ceiling: ranked(6010, 1e9, spot),
+      floor: ranked(6000, 1e9, spot),
+    });
+
+    expect(result.regime).toBe('pin');
+    expect(result.summary).toContain(
+      '+γ ceiling 6010 (+10 pts) and +γ floor 6000 (0 pts) bracket spot tightly.',
+    );
+  });
+
+  it('prints a ceiling that rounds to zero distance as "0 pts" too', () => {
+    const spot = 5999.6;
+    const result = plan({
+      spot,
+      ceiling: ranked(6000, 1e9, spot),
+      floor: ranked(5990, 1e9, spot),
+    });
+
+    expect(result.summary).toContain(
+      '+γ ceiling 6000 (0 pts) and +γ floor 5990 (-10 pts) bracket spot tightly.',
+    );
+  });
+});
+
+describe('computeTradePlan — cone-breach levels', () => {
+  const upperBreach = {
+    direction: 'upper' as const,
+    breachTime: '2026-05-10T15:00:00Z',
+    spotAtBreach: 6003,
+    ptsPastBound: 3,
+  };
+  const lowerBreach = {
+    direction: 'lower' as const,
+    breachTime: '2026-05-10T15:00:00Z',
+    spotAtBreach: 5997,
+    ptsPastBound: 3,
+  };
+  const cone = {
+    coneUpper: 6010,
+    coneLower: 5990,
+    coneWidth: 20,
+    asymmetryPts: 0,
+    spotAtCalc: 6000,
+  };
+
+  it('stops an upper-breach long 2 pts inside the cone upper bound', () => {
+    const result = plan({ spot: 6000, cone, breaches: [upperBreach] });
+
+    expect(result.regime).toBe('cone-breach-up');
+    expect(result.long.trigger).toBe(6000);
+    expect(result.long.stop).toBe(6008);
+  });
+
+  it('falls back to spot - 2 as the upper bound when there is no cone', () => {
+    const result = plan({ spot: 6000, cone: null, breaches: [upperBreach] });
+
+    expect(result.regime).toBe('cone-breach-up');
+    expect(result.long.trigger).toBe(6000);
+    expect(result.long.stop).toBe(5996);
+    expect(result.long.target).toBeNull();
+  });
+
+  it('stops a lower-breach short 2 pts inside the cone lower bound', () => {
+    const result = plan({ spot: 6000, cone, breaches: [lowerBreach] });
+
+    expect(result.regime).toBe('cone-breach-down');
+    expect(result.short.trigger).toBe(6000);
+    expect(result.short.stop).toBe(5992);
+  });
+
+  it('falls back to spot + 2 as the lower bound when there is no cone', () => {
+    const result = plan({ spot: 6000, cone: null, breaches: [lowerBreach] });
+
+    expect(result.regime).toBe('cone-breach-down');
+    expect(result.short.trigger).toBe(6000);
+    expect(result.short.stop).toBe(6004);
+    expect(result.short.target).toBeNull();
+  });
+
+  it('reads an upper breach before a lower one when both are present', () => {
+    const result = plan({
+      spot: 6000,
+      cone,
+      breaches: [lowerBreach, upperBreach],
+    });
+
+    expect(result.regime).toBe('cone-breach-up');
+  });
+});
+
 describe('fmtSigned', () => {
   it('formats values >= 1M with M suffix and explicit sign', () => {
     expect(fmtSigned(2_500_000)).toBe('+2.5M');
@@ -398,13 +871,12 @@ describe('fmtSigned', () => {
     expect(fmtSigned(2_500)).toBe('+2.5K');
     expect(fmtSigned(-2_500)).toBe('-2.5K');
     expect(fmtSigned(1_000)).toBe('+1.0K');
-    expect(fmtSigned(999_999)).toBe('+1000.0K');
+    expect(fmtSigned(999_949)).toBe('+999.9K');
   });
 
   it('formats values < 1K with no suffix and explicit sign', () => {
     expect(fmtSigned(500)).toBe('+500');
     expect(fmtSigned(-500)).toBe('-500');
-    expect(fmtSigned(0)).toBe('+0');
     expect(fmtSigned(999)).toBe('+999');
     expect(fmtSigned(-999)).toBe('-999');
   });
@@ -413,5 +885,33 @@ describe('fmtSigned', () => {
     expect(fmtSigned(123.456)).toBe('+123');
     expect(fmtSigned(-123.456)).toBe('-123');
     expect(fmtSigned(123.567)).toBe('+124');
+  });
+
+  // The unit and the sign are read from the figure as it prints, so a value
+  // that rounds up to the next unit prints in that unit, and a value that
+  // rounds to nothing prints no sign.
+  describe('reads the unit and sign from the rounded figure', () => {
+    it.each([
+      // whole units round up to 1000: print +1.0K, not +1000
+      [999.5, '+1.0K'],
+      [-999.5, '-1.0K'],
+      [999.4, '+999'],
+      // one-decimal K rounds up to 1000.0K: print +1.0M, not +1000.0K
+      [999_950, '+1.0M'],
+      [-999_950, '-1.0M'],
+      [999_999, '+1.0M'],
+      [999_949, '+999.9K'],
+      [-999_949, '-999.9K'],
+      // a figure under half a unit rounds to nothing: no sign
+      [0, '0'],
+      [-0, '0'],
+      [0.4, '0'],
+      [-0.4, '0'],
+      [Number.MIN_VALUE, '0'],
+      [0.5, '+1'],
+      [-0.5, '-1'],
+    ])('fmtSigned(%s) prints %s', (input, printed) => {
+      expect(fmtSigned(input)).toBe(printed);
+    });
   });
 });
