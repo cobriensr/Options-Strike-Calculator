@@ -744,15 +744,78 @@ describe('impliedVolatility', () => {
     expect(iv).toBeNull();
   });
 
-  it('rejects when Newton converges but final σ is below sigmaMin', () => {
-    // Newton converges on σ=0.2; sigmaMin=0.5 trips the post-convergence
-    // bound check (line 246), then bisection rejects since price < loPrice.
+  it('rejects when the true σ is below the caller sigmaMin (Newton steps out of the bracket)', () => {
+    // From the start guess (1.44 for this strike) the first Newton step lands
+    // below sigmaMin=0.5 and breaks to bisection, which rejects since
+    // price < price(sigmaMin). It does NOT reach the post-convergence check:
+    // the ATM test below does.
     const price = blackScholesPrice(7100, 7080, 0.2, 1 / 365, 'put');
     const iv = impliedVolatility(price, 7100, 7080, 1 / 365, 'put', {
       sigmaMin: 0.5,
     });
     expect(iv).toBeNull();
   });
+
+  it('rejects when Newton converges on a σ outside the caller bracket', () => {
+    // ATM, so the start guess is exactly 0.3 and prices within tol of the
+    // input at once: the post-convergence bracket check is what rejects.
+    // Bisection then fails too, since the price lies outside the bracket's.
+    const price = blackScholesPrice(7100, 7100, 0.3, 1 / 365, 'call');
+    // Control: with the default bracket the same call recovers 0.3.
+    expect(impliedVolatility(price, 7100, 7100, 1 / 365, 'call')).toBeCloseTo(
+      0.3,
+      6,
+    );
+    expect(
+      impliedVolatility(price, 7100, 7100, 1 / 365, 'call', { sigmaMax: 0.2 }),
+    ).toBeNull();
+    expect(
+      impliedVolatility(price, 7100, 7100, 1 / 365, 'call', { sigmaMin: 0.4 }),
+    ).toBeNull();
+  });
+
+  it('bisection returns mid when a price hit comes before the width test', () => {
+    // Far-OTM put: vega is so small that a price within 1e-6 is reached at a
+    // σ well off the true one, so the price test fires before the bracket
+    // narrows. The answer is only as exact as the price tolerance.
+    const price = blackScholesPrice(7100, 6750, 0.2, 1 / 365, 'put');
+    const iv = impliedVolatility(price, 7100, 6750, 1 / 365, 'put', {
+      maxIter: 0,
+    });
+    expect(iv).not.toBeNull();
+    // The round trip in price space is the contract of `tol`.
+    expect(
+      Math.abs(blackScholesPrice(7100, 6750, iv!, 1 / 365, 'put') - price),
+    ).toBeLessThan(1e-6);
+    expect(iv!).toBeCloseTo(0.2, 2);
+    // The price-hit exit stops about 2e-4 off the true σ. Running on to the
+    // width test would land within 1e-6 of it, so the size of the error is
+    // what shows which exit returned.
+    expect(Math.abs(iv! - 0.2)).toBeGreaterThan(1e-5);
+  });
+
+  it('returns null when 80 bisection steps cannot reach a tolerance below double resolution', () => {
+    // The price sits 1.2345e-9 above what σ=0.2 gives, and tol is far finer
+    // than a double can resolve, so neither exit test ever fires.
+    const price =
+      blackScholesPrice(7100, 7080, 0.2, 1 / 365, 'put') + 1.2345e-9;
+    expect(
+      impliedVolatility(price, 7100, 7080, 1 / 365, 'put', { tol: 1e-30 }),
+    ).toBeNull();
+  });
+
+  // Owner call 22 (G11-S1, 2026-12-06): no IV can be read when the start guess
+  // overflows, and the function's contract is never to substitute one.
+  it.each([
+    ['an OTM price near zero', 1e-7, 7100, 6000],
+    ['an ITM price at intrinsic (bisection would answer 2.5)', 900, 7100, 8000],
+  ])(
+    'returns null, not a made-up IV, when the start guess overflows (denormal T, non-ATM): %s',
+    (_label, price, spot, strike) => {
+      // 2·|ln(S/K)|/T is Infinity for T = 1e-310, so every σ prices the same.
+      expect(impliedVolatility(price, spot, strike, 1e-310, 'put')).toBeNull();
+    },
+  );
 
   // ── Extreme-input boundary tests ───────────────────────────────
 

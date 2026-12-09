@@ -271,11 +271,14 @@ export function impliedVolatility(
 
   // Newton-Raphson from a Manaster-Koehler-style initial guess.
   // σ₀ ≈ √(2 / T) × |ln(S/K)| is a solid starting point for near-ATM strikes;
-  // we floor it at 0.3 to avoid vega ≈ 0 at σ ≈ 0. If the guess is still
-  // non-finite or non-positive (e.g. ATM where ln(S/K) = 0), fall back to 0.5.
+  // we floor it at 0.3 to avoid vega ≈ 0 at σ ≈ 0 (ATM, where ln(S/K) = 0,
+  // starts at exactly 0.3). The floor keeps the guess positive, so it is
+  // non-finite only when 2·|ln(S/K)|/T overflows, i.e. a denormal T with a
+  // non-ATM strike. Every σ prices the same there, so no IV can be read:
+  // return null rather than substitute one (see the contract above).
   const logMoneyness = Math.abs(Math.log(spot / strike));
   let sigma = Math.max(Math.sqrt((2 * logMoneyness) / T), 0.3);
-  if (!Number.isFinite(sigma) || sigma <= 0) sigma = 0.5;
+  if (!Number.isFinite(sigma)) return null;
 
   for (let i = 0; i < maxIter; i += 1) {
     const modelPrice = blackScholesPrice(spot, strike, sigma, T, type);
