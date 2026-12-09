@@ -16,6 +16,11 @@
  * case runs under UTC and Asia/Tokyo (where the session date is already the
  * next one at mid-session), on an EST day, a half day and an EDT day.
  *
+ * A last case reads the function's declaration from pg_proc (LANGUAGE sql,
+ * STABLE, not STRICT, not SECURITY DEFINER, no SET clause, one signature): the
+ * properties that let Postgres inline it into its callers, which no result
+ * above can see.
+ *
  * pglite is real Postgres in WASM. index_candles_1m comes from the real
  * migrations (#52, #54, #112, #113, #114); #218 is the function under test.
  * Nothing else is mocked, so the test drives the SQL the callers will run.
@@ -307,21 +312,26 @@ describe.each(['UTC', 'Asia/Tokyo'])(
 // zone cases. The results of the function are the same with or without these
 // properties, so no case above can see them go.
 describe('index_price_at declaration', () => {
-  it('stays inlinable: LANGUAGE sql, STABLE, not STRICT, one signature', async () => {
+  it('stays inlinable: LANGUAGE sql, STABLE, not STRICT, not SECURITY DEFINER, no SET clause, one signature', async () => {
     // Postgres inlines a SQL set-returning function into its caller only when
-    // it is neither STRICT nor VOLATILE. The callers' `(SELECT price FROM
-    // index_price_at(...))` and `LEFT JOIN LATERAL (... FROM index_price_at(...))`
-    // rely on that to push their parameters into the (symbol, date, timestamp)
-    // index scan. A later CREATE OR REPLACE that adds STRICT or drops STABLE
-    // would give identical rows and run one opaque call per row. A second
-    // overload would also show up here as a second row.
+    // it is not STRICT, not VOLATILE, not SECURITY DEFINER and carries no SET
+    // clause (proconfig). The callers' `(SELECT price FROM index_price_at(...))`
+    // and `LEFT JOIN LATERAL (... FROM index_price_at(...))` rely on that to
+    // push their parameters into the (symbol, date, timestamp) index scan. A
+    // later CREATE OR REPLACE that adds STRICT, SECURITY DEFINER or a
+    // `SET search_path`, or drops STABLE, would give identical rows and run one
+    // opaque call per row. A second overload would also show up here as a
+    // second row.
     const { rows } = await pg.query<{
       provolatile: string;
       proisstrict: boolean;
+      prosecdef: boolean;
+      proconfig: string[] | null;
       lanname: string;
       identity_args: string;
     }>(
-      `SELECT p.provolatile, p.proisstrict, l.lanname,
+      `SELECT p.provolatile, p.proisstrict, p.prosecdef, p.proconfig,
+              l.lanname,
               pg_get_function_identity_arguments(p.oid) AS identity_args
          FROM pg_proc p
          JOIN pg_language l ON l.oid = p.prolang
@@ -332,6 +342,8 @@ describe('index_price_at declaration', () => {
       {
         provolatile: 's',
         proisstrict: false,
+        prosecdef: false,
+        proconfig: null,
         lanname: 'sql',
         identity_args:
           'p_symbol text, p_day date, p_t timestamp with time zone',
