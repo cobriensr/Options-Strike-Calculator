@@ -31,6 +31,26 @@ export const TIME_GRID: readonly string[] = (() => {
 })();
 
 /**
+ * The slot at `index`, or `fallback` when the index is off the grid.
+ *
+ * Exported only for its own table test (coverage-gaps spec 2026-12-06,
+ * "Fallbacks stay": a pure private helper may be exported). The hook calls it
+ * only with an index its guards keep on the grid, so only a direct call
+ * reaches the fallback.
+ */
+export function slotAt(index: number, fallback: string): string {
+  return TIME_GRID[index] ?? fallback;
+}
+
+/** One numeric part of a formatted time; 0 when the platform omits it. */
+function numericPart(
+  parts: readonly Intl.DateTimeFormatPart[],
+  type: 'hour' | 'minute',
+): number {
+  return Number(parts.find((p) => p.type === type)?.value ?? '0');
+}
+
+/**
  * Last TIME_GRID slot at or before the current CT wall-clock.
  * Used to anchor the scrubber when the user first clicks "prev" from
  * live mode. Falls back to the first grid slot when called before 08:30 CT.
@@ -42,8 +62,8 @@ function lastGridTimeBeforeNow(now: Date = new Date()): string {
     minute: '2-digit',
     hour12: false,
   }).formatToParts(now);
-  const h = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
-  const m = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+  const h = numericPart(parts, 'hour');
+  const m = numericPart(parts, 'minute');
   const nowMin = (h >= 24 ? 0 : h) * 60 + m;
   for (let i = TIME_GRID.length - 1; i >= 0; i--) {
     const slot = TIME_GRID[i]!;
@@ -101,7 +121,7 @@ export function useTimeGridScrubber(scope: string): TimeGridScrubber {
         return { scope, time: lastGridTimeBeforeNow() };
       }
       const idx = TIME_GRID.indexOf(cur.time);
-      return idx > 0 ? { scope, time: TIME_GRID[idx - 1] ?? cur.time } : cur;
+      return idx > 0 ? { scope, time: slotAt(idx - 1, cur.time) } : cur;
     });
   }, [scope]);
 
@@ -110,7 +130,7 @@ export function useTimeGridScrubber(scope: string): TimeGridScrubber {
       if (cur === null || cur.scope !== scope) return null;
       const idx = TIME_GRID.indexOf(cur.time);
       return idx < TIME_GRID.length - 1
-        ? { scope, time: TIME_GRID[idx + 1] ?? cur.time }
+        ? { scope, time: slotAt(idx + 1, cur.time) }
         : cur;
     });
   }, [scope]);

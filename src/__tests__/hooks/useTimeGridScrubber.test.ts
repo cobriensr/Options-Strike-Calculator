@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import {
   TIME_GRID,
+  slotAt,
   useTimeGridScrubber,
 } from '../../hooks/useTimeGridScrubber';
 
@@ -195,4 +196,50 @@ describe('useTimeGridScrubber', () => {
       expect(result.current.scrubTime).toBe('10:55');
     });
   });
+});
+
+describe('useTimeGridScrubber: the CT clock as the platform formats it', () => {
+  // Real timers: fake ones wrap Intl.DateTimeFormat, and the stub below is on
+  // its prototype.
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const part = (type: 'hour' | 'minute', value: string) => ({ type, value });
+
+  it.each([
+    // Some engines render midnight as 24 under hour12: false. That is before
+    // the session, so the anchor is the first slot, not the last.
+    [
+      'an hour of 24 as midnight',
+      [part('hour', '24'), part('minute', '10')],
+      '08:30',
+    ],
+    // A missing minute reads as :00, so 10:07 is not lost to NaN.
+    ['a missing minute as :00', [part('hour', '10')], '10:00'],
+    ['an ordinary 10:07', [part('hour', '10'), part('minute', '07')], '10:05'],
+  ])('anchors a scrub from live on %s', (_label, parts, expected) => {
+    vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts').mockReturnValue(
+      parts as Intl.DateTimeFormatPart[],
+    );
+    const { result } = renderHook(() => useTimeGridScrubber('test'));
+
+    act(() => result.current.scrubPrev());
+
+    expect(result.current.scrubTime).toBe(expected);
+  });
+});
+
+describe('slotAt', () => {
+  it('returns the slot at an index on the grid', () => {
+    expect(slotAt(0, 'fallback')).toBe('08:30');
+    expect(slotAt(TIME_GRID.length - 1, 'fallback')).toBe('15:00');
+  });
+
+  it.each([-1, TIME_GRID.length])(
+    'returns the fallback for the off-grid index %s',
+    (index) => {
+      expect(slotAt(index, 'fallback')).toBe('fallback');
+    },
+  );
 });
