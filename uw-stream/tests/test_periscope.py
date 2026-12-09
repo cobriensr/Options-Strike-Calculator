@@ -1339,6 +1339,36 @@ async def test_reopened_snapshot_does_not_change_the_queued_version(handler, arc
     assert (first.metadata["repeated-rows"], second.metadata["repeated-rows"]) == ("0", "34")
 
 
+async def test_snapshot_reopened_after_a_stale_finalize_keeps_the_queued_version(
+    handler, archive, clock
+):
+    # The reaper cuts a half-delivered snapshot short (stale); the rejoin's replay then
+    # re-opens it (rule 3) and closes it. The first version was queued with 5 lines.
+    payloads = _delivery(TS, _TUESDAY_BOARD, 17)
+    await _feed(handler, payloads[:5])
+    clock.advance(181)
+    await handler._on_tick()
+    (first,) = archive.submitted
+    assert first.metadata["finalize-reason"] == "stale"
+    assert first.metadata["complete"] == "false"
+    assert first.lines == _lines(payloads[:5])
+
+    await _feed(handler, payloads)  # the replay of the whole snapshot
+
+    assert len(archive.submitted) == 2
+    second = archive.submitted[1]
+    # What was queued at the stale finalize is untouched by the re-open ...
+    assert isinstance(first.lines, tuple)
+    assert len(first.lines) == 5
+    assert first.lines == _lines(payloads[:5])
+    # ... and the closing version holds the first's lines followed by the replayed ones.
+    assert second.lines == first.lines + _lines(payloads)
+    assert len(second.lines) == 5 + 17
+    assert second.metadata["finalize-reason"] == "closed"
+    assert second.metadata["complete"] == "true"
+    assert (first.metadata["frames"], second.metadata["frames"]) == ("5", "22")
+
+
 async def test_dropped_frames_are_not_archived(handler, archive):
     t = _delivery(TS, _TUESDAY_BOARD, 17)
     t1 = _delivery(TS1, _TUESDAY_BOARD, 17)
