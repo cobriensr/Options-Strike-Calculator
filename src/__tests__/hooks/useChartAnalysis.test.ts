@@ -916,3 +916,219 @@ describe('useChartAnalysis: a retry prompt nobody answers', () => {
     expect(release).toHaveBeenCalledTimes(1);
   });
 });
+
+// ============================================================
+// RESPONSE AND ERROR EDGE CASES
+// ============================================================
+
+describe('useChartAnalysis: response and error edge cases', () => {
+  const DROPPED =
+    'Server connection dropped — the analysis may have timed out.';
+
+  function analyzeBodies() {
+    return mockFetch.mock.calls
+      .filter((call) => call[0] === '/api/analyze')
+      .map((call) => JSON.parse(call[1].body));
+  }
+
+  /** Start a run and flush it up to its first outcome (success or prompt). */
+  async function startRun(result: { current: { analyze: () => unknown } }) {
+    act(() => {
+      result.current.analyze();
+    });
+    await act(async () => {});
+  }
+
+  it('sends the previous recommendation in midday and review modes only', async () => {
+    mockFetch.mockResolvedValue(makeSuccessResponse());
+    const { result, rerender } = renderHook(
+      ({ mode }: { mode: AnalysisMode }) =>
+        useChartAnalysis(defaultOpts({ mode })),
+      { initialProps: { mode: 'entry' as AnalysisMode } },
+    );
+
+    // The first run has nothing to carry forward.
+    await act(async () => {
+      await result.current.analyze();
+    });
+    expect(analyzeBodies().at(-1).context.previousRecommendation).toBe(
+      undefined,
+    );
+
+    rerender({ mode: 'review' });
+    await act(async () => {
+      await result.current.analyze();
+    });
+    expect(analyzeBodies().at(-1).context.previousRecommendation).toContain(
+      'Structure: Iron Condor',
+    );
+
+    rerender({ mode: 'midday' });
+    await act(async () => {
+      await result.current.analyze();
+    });
+    expect(analyzeBodies().at(-1).context.previousRecommendation).toContain(
+      'Structure: Iron Condor',
+    );
+
+    // An entry run after a success still sends none.
+    rerender({ mode: 'entry' });
+    await act(async () => {
+      await result.current.analyze();
+    });
+    expect(analyzeBodies().at(-1).context.previousRecommendation).toBe(
+      undefined,
+    );
+  });
+
+  it('prompts a retry when the body is empty and no last line exists', async () => {
+    mockFetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: () => Promise.resolve(''),
+    });
+    const { result } = renderHook(() => useChartAnalysis(defaultOpts()));
+
+    await startRun(result);
+
+    expect(result.current.retryPrompt?.error).toBe(DROPPED);
+    expect(result.current.analysis).toBeNull();
+    act(() => {
+      result.current.cancelRetry();
+    });
+    await act(async () => {});
+  });
+
+  it('prompts a retry when the last line is only a keepalive ping', async () => {
+    mockFetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: () => Promise.resolve('{"ping":true}\n'),
+    });
+    const { result } = renderHook(() => useChartAnalysis(defaultOpts()));
+
+    await startRun(result);
+
+    expect(result.current.retryPrompt?.error).toBe(DROPPED);
+    expect(result.current.analysis).toBeNull();
+    expect(result.current.rawResponse).toBeNull();
+    act(() => {
+      result.current.cancelRetry();
+    });
+    await act(async () => {});
+  });
+
+  it.each([400, 404])(
+    'ends the run without a retry prompt when fetch rejects with a %i status',
+    async (status) => {
+      mockFetch.mockRejectedValue(
+        Object.assign(new Error('Bad request'), { status }),
+      );
+      const { result } = renderHook(() => useChartAnalysis(defaultOpts()));
+
+      await startRun(result);
+
+      expect(result.current.error).toBe('Bad request');
+      expect(result.current.retryPrompt).toBeNull();
+      expect(result.current.loading).toBe(false);
+      expect(
+        mockFetch.mock.calls.filter((c) => c[0] === '/api/analyze'),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each([404, 499])(
+    'ends the run without a retry prompt when the response carries a %i error body',
+    async (status) => {
+      mockFetch.mockResolvedValue(makeErrorResponse('Not allowed', status));
+      const { result } = renderHook(() => useChartAnalysis(defaultOpts()));
+
+      await startRun(result);
+
+      expect(result.current.error).toBe('Not allowed');
+      expect(result.current.retryPrompt).toBeNull();
+      expect(
+        mockFetch.mock.calls.filter((c) => c[0] === '/api/analyze'),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each([500, 503])(
+    'prompts a retry when the response carries a %i error body',
+    async (status) => {
+      mockFetch.mockResolvedValue(makeErrorResponse('Upstream down', status));
+      const { result } = renderHook(() => useChartAnalysis(defaultOpts()));
+
+      await startRun(result);
+
+      expect(result.current.retryPrompt).toEqual({
+        attempt: 1,
+        maxAttempts: 3,
+        error: 'Upstream down',
+      });
+      expect(result.current.error).toBeNull();
+    },
+  );
+
+  it.each([
+    [
+      'a 500 status',
+      Object.assign(new Error('Upstream down'), { status: 500 }),
+    ],
+    ['no status', new Error('Upstream down')],
+    [
+      'a non-numeric status',
+      Object.assign(new Error('Upstream down'), { status: '404' }),
+    ],
+  ])('prompts a retry when fetch rejects with %s', async (_label, failure) => {
+    mockFetch.mockRejectedValue(failure);
+    const { result } = renderHook(() => useChartAnalysis(defaultOpts()));
+
+    await startRun(result);
+
+    expect(result.current.retryPrompt).toEqual({
+      attempt: 1,
+      maxAttempts: 3,
+      error: 'Upstream down',
+    });
+    expect(result.current.error).toBeNull();
+    act(() => {
+      result.current.cancelRetry();
+    });
+    await act(async () => {});
+  });
+
+  it('treats an abort from the per-attempt timer as a retryable timeout, not a user cancel', async () => {
+    vi.useFakeTimers();
+    mockFetch.mockImplementation(
+      (_url: string, opts: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          opts.signal.addEventListener('abort', () => {
+            reject(new DOMException('The operation was aborted', 'AbortError'));
+          });
+        }),
+    );
+    const { result } = renderHook(() => useChartAnalysis(defaultOpts()));
+
+    act(() => {
+      result.current.analyze();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.loading).toBe(true);
+    expect(result.current.retryPrompt).toBeNull();
+
+    // PER_ATTEMPT_TIMEOUT is 800 s.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(800_000);
+    });
+
+    expect(result.current.retryPrompt?.error).toBe('Request timed out.');
+    expect(result.current.error).toBeNull();
+    act(() => {
+      result.current.cancelRetry();
+    });
+    await act(async () => {});
+  });
+});

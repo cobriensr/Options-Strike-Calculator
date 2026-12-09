@@ -305,7 +305,7 @@ export function useChartAnalysis(opts: {
         }
 
         // Server timed out mid-stream — last NDJSON line is a keepalive
-        if (!data.analysis && !data.raw && !data.error) {
+        if (!data.analysis && !data.raw) {
           return {
             outcome: 'retryable',
             error:
