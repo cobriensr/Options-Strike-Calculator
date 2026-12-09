@@ -88,6 +88,35 @@ describe('deriveTrajectory', () => {
     expect(state.ratio9d).not.toBeNull();
   });
 
+  it('skips snapshots with null vix9d when computing ratio9d, leaving ratio1d alone', () => {
+    const state = deriveTrajectory([
+      snap({ entryTime: '11:30 AM', vix9d: null }),
+      snap({ entryTime: '11:45 AM' }),
+    ]);
+    // One usable ratio9d point is not a trajectory.
+    expect(state.ratio9d).toBeNull();
+    // The 1d series still has both points.
+    expect(state.ratio1d).not.toBeNull();
+    expect(state.ratio1d!.spanMin).toBe(15);
+  });
+
+  // A zero vix divides to Infinity, which seriesOf drops anyway. A negative
+  // vix divides to a finite ratio, so only the `vix > 0` guard keeps it out.
+  it.each([0, -1])(
+    'skips a snapshot with vix %s in both ratio series',
+    (badVix) => {
+      const state = deriveTrajectory([
+        snap({ entryTime: '11:30 AM', vix: badVix }),
+        snap({ entryTime: '11:45 AM' }),
+      ]);
+      expect(state.ratio9d).toBeNull();
+      expect(state.ratio1d).toBeNull();
+      // SPX does not depend on vix, so its series keeps both points.
+      expect(state.spx).not.toBeNull();
+      expect(state.spx!.spanMin).toBe(15);
+    },
+  );
+
   it('skips snapshots with malformed entryTime', () => {
     const state = deriveTrajectory([
       snap({ entryTime: 'garbage', vix9d: 16 }),

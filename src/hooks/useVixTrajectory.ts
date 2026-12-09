@@ -50,7 +50,8 @@ const MAX_SPAN_MIN = 25;
 function computeTrajectory(
   series: readonly { t: number; value: number }[],
 ): Trajectory | null {
-  if (series.length < 2) return null;
+  // An empty series has no latest point. A single point has no earlier
+  // baseline, which the loop below reports as `!baseline`.
   const latest = series.at(-1);
   if (!latest) return null;
   const target = latest.t - WINDOW_MIN;
