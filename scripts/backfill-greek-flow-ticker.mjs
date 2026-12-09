@@ -37,6 +37,7 @@
 
 import { neon } from '@neondatabase/serverless';
 
+import { isInSessionCT } from './_lib/in-session-ct.mjs';
 import { getTradingDays } from './_lib/trading-days.mjs';
 
 const UW_API_KEY = process.env.UW_API_KEY;
@@ -122,28 +123,6 @@ const tickers =
   TICKER_FILTER.length > 0
     ? LOTTERY_TICKERS_ALL.filter((t) => TICKER_FILTER.includes(t))
     : LOTTERY_TICKERS_ALL;
-
-function isInSessionCT(tapeTimeUtc) {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Chicago',
-    hour: 'numeric',
-    minute: 'numeric',
-    hour12: false,
-  });
-  const parts = fmt.formatToParts(new Date(tapeTimeUtc));
-  const h = Number.parseInt(
-    parts.find((p) => p.type === 'hour')?.value ?? '-1',
-    10,
-  );
-  const m = Number.parseInt(
-    parts.find((p) => p.type === 'minute')?.value ?? '-1',
-    10,
-  );
-  if (h < 0 || m < 0) return false;
-  const hh = h === 24 ? 0 : h;
-  const mod = hh * 60 + m;
-  return mod >= 510 && mod < 900;
-}
 
 async function getCompletedTickerDates() {
   if (DRY_RUN) return new Set();

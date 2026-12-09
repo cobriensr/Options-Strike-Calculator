@@ -63,6 +63,7 @@
 
 import { neon } from '@neondatabase/serverless';
 
+import { isInSessionCT } from './_lib/in-session-ct.mjs';
 import {
   NET_FLOW_SOURCE,
   UW_REQUESTS_PER_MINUTE,
@@ -237,35 +238,6 @@ if (tickers.length === 0) {
     `TICKERS=${process.env.TICKERS} matches none of the lottery list`,
   );
   process.exit(2);
-}
-
-// ── Session-window filter (08:30–15:00 CT) ───────────────────
-
-// CT == UTC-6 (CDT) or UTC-5 (CST). Easiest robust check: convert
-// the row's UTC `tape_time` into the wall-clock minute-of-day in
-// America/Chicago and gate on [510, 899] (08:30 .. 14:59 inclusive).
-function isInSessionCT(tapeTimeUtc) {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Chicago',
-    hour: 'numeric',
-    minute: 'numeric',
-    hour12: false,
-  });
-  // Parts: [{type:'hour',value:'8'}, {type:'literal',value:':'}, {type:'minute',value:'30'}]
-  const parts = fmt.formatToParts(new Date(tapeTimeUtc));
-  const h = Number.parseInt(
-    parts.find((p) => p.type === 'hour')?.value ?? '-1',
-    10,
-  );
-  const m = Number.parseInt(
-    parts.find((p) => p.type === 'minute')?.value ?? '-1',
-    10,
-  );
-  if (h < 0 || m < 0) return false;
-  // Intl returns "24" for midnight when hour12:false — clamp.
-  const hh = h === 24 ? 0 : h;
-  const mod = hh * 60 + m;
-  return mod >= 510 && mod < 900; // 08:30 .. 14:59
 }
 
 // ── Resumability (lookback only): newest stored date per ticker ──
