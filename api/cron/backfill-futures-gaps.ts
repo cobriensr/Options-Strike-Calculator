@@ -995,10 +995,11 @@ export default withCronInstrumentation(
       ? todayStart
       : new Date(todayStart.getTime() - LOOKBACK_DAYS * DAY_MS);
     const windowEnd = morning ? nightWindowEnd(new Date(now)) : todayStart;
-    const daysToNextRun = todayStart.getUTCDay() === 6 ? 2 : 1;
-    const agesOutBeforeMs = morning
-      ? null
-      : windowStart.getTime() + daysToNextRun * DAY_MS;
+    let agesOutBeforeMs: number | null = null;
+    if (!morning) {
+      const daysToNextRun = todayStart.getUTCDay() === 6 ? 2 : 1;
+      agesOutBeforeMs = windowStart.getTime() + daysToNextRun * DAY_MS;
+    }
     const range = `${windowStart.toISOString()} to ${windowEnd.toISOString()}`;
 
     const gaps = await detectGaps(windowStart, windowEnd);

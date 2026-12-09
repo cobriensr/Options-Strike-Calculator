@@ -12,13 +12,16 @@
  * one at 05:05. The 05:00 cron run would race uw-stream's last night
  * write, which comes due at 05:00, so the cron stays quiet one slot longer.
  *
+ * `uw-stream/tests/test_night_window.py` reads the start hour from this file by
+ * regex, so keep the `NIGHT_START_HOUR_CT = <n>` form.
+ *
  * Imported by `api/`, so every relative import keeps its `.js` extension.
  */
 
 import { getCTDateStr, getCTTime } from '../../src/utils/timezone.js';
 
 /** First CT hour of the night window: 18:00 CT. */
-export const NIGHT_START_HOUR_CT = 18;
+const NIGHT_START_HOUR_CT = 18;
 
 /** The snapshot cron's night window ends at 05:05 CT. */
 const NIGHT_END_HOUR_CT = 5;

@@ -159,6 +159,9 @@ jobs:
               # reads this file and fails when migration 217's tables differ from
               # uw-stream's column tuples, so an edit to it must run this job.
               - 'api/_lib/db-migrations.ts'
+              # uw-stream/tests/test_night_window.py reads the night start hour
+              # from this file, so an edit to it must run this job.
+              - 'api/_lib/futures-night.ts'
               - '.github/workflows/ci.yml'
             # The nightly image builds from the repo root and runs twenty-one shared
             # files (IMAGE_FILES in nightly/tests/test_image_layout.py). The tests
