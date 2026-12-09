@@ -378,6 +378,67 @@ describe('useSnapshotSave', () => {
       callPct: 2.73,
     });
   });
+
+  it.each([
+    ['putPct', 'N/A', '1.82', 0, 1.82],
+    ['callPct', '-1.82', '', -1.82, 0],
+  ])(
+    'saves 0 for a %s that is not a number, not NaN or null',
+    (_field, putPct, callPct, expectedPut, expectedCall) => {
+      const results = makeResults({
+        allDeltas: [
+          {
+            delta: 5,
+            putSnapped: 5400,
+            callSnapped: 5600,
+            putPct,
+            callPct,
+          } as DeltaRow,
+        ],
+      });
+
+      renderHook(() =>
+        useSnapshotSave(results, defaultSignals, baseMeta, true),
+      );
+
+      const { strikes } = body() as {
+        strikes: Record<string, Record<string, unknown>>;
+      };
+      expect(strikes['5']!.putPct).toBe(expectedPut);
+      expect(strikes['5']!.callPct).toBe(expectedCall);
+    },
+  );
+
+  it('sends the IV acceleration of the first row that is not an error', () => {
+    const withRow = makeResults({
+      allDeltas: [
+        { delta: 5, error: 'No solution' } as never,
+        {
+          delta: 10,
+          putSnapped: 5350,
+          callSnapped: 5650,
+          putPct: '-2.73',
+          callPct: '2.73',
+          ivAccelMult: 1.25,
+        } as DeltaRow,
+      ],
+    });
+    renderHook(() => useSnapshotSave(withRow, defaultSignals, baseMeta, true));
+    expect(body().ivAccelMult).toBe(1.25);
+  });
+
+  it('posts with no strikes and no IV acceleration when every row is an error', () => {
+    const results = makeResults({
+      allDeltas: [{ delta: 5, error: 'No solution' } as never],
+    });
+
+    renderHook(() => useSnapshotSave(results, defaultSignals, baseMeta, true));
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(body().strikes).toEqual({});
+    // JSON.stringify drops an undefined, so the field is absent.
+    expect(body().ivAccelMult).toBeUndefined();
+  });
 });
 
 // ============================================================

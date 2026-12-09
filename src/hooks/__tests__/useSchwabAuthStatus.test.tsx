@@ -168,6 +168,9 @@ describe('useSchwabAuthStatus', () => {
         { state: 'expired', refreshExpiresAt: '2026-10-04' },
       ],
       ['a non-object body', ['active']],
+      ['a null body', null],
+      ['a string body', 'logged_out'],
+      ['a numeric body', 42],
     ])('a malformed body (%s), captured', async (_label, body) => {
       const { result } = await mountWithGoodLoad();
       fetchMock.mockImplementationOnce(async () => jsonResponse(body));
@@ -280,6 +283,36 @@ describe('useSchwabAuthStatus', () => {
 
     await act(async () => {
       resolveJson(EXPIRING);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current).toEqual(LOGGED_OUT);
+    expect(captureUnlessAuth).not.toHaveBeenCalled();
+  });
+
+  it('does not capture the failure of a fetch that a newer one superseded', async () => {
+    // Fetch #1 hangs and ignores its abort. Going hidden aborts it, and
+    // coming back starts fetch #2, which answers logged_out. Fetch #1 then
+    // fails with a plain network error: not an AbortError, so only the
+    // aborted signal marks it as expected.
+    let rejectFirst!: (err: Error) => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((_resolve, reject) => {
+          rejectFirst = reject;
+        }),
+    );
+    fetchMock.mockImplementationOnce(async () => jsonResponse(LOGGED_OUT));
+
+    const { result } = renderHook(() => useSchwabAuthStatus(true));
+    await settle();
+    act(() => setVisibility('hidden'));
+    act(() => setVisibility('visible'));
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.current).toEqual(LOGGED_OUT);
+
+    await act(async () => {
+      rejectFirst(new TypeError('Failed to fetch'));
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(result.current).toEqual(LOGGED_OUT);

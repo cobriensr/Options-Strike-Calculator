@@ -250,3 +250,54 @@ describe('useScrubController: canScrubPrev / canScrubNext flags', () => {
     expect(result.current.canScrubNext).toBe(true);
   });
 });
+
+describe('useScrubController: a missing entry in the list', () => {
+  // The timestamps come from server payloads. An entry that is missing must
+  // not become the pinned timestamp: `undefined` would read as live to the
+  // controller but as a pin to the panel's own checks.
+  const withMissing = (list: (string | undefined)[]) =>
+    list as unknown as string[];
+
+  it('scrubPrev from live stays live when the second-to-last entry is missing', () => {
+    const timestamps = withMissing([undefined, 't2']);
+    const { result } = renderHook(() => useScrubController(timestamps));
+
+    act(() => {
+      result.current.scrubPrev();
+    });
+
+    expect(result.current.scrubTimestamp).toBeNull();
+    expect(result.current.isScrubbed).toBe(false);
+  });
+
+  it('scrubPrev from a pin stays on it when the entry before it is missing', () => {
+    const timestamps = withMissing([undefined, 't2', 't3']);
+    const { result } = renderHook(() => useScrubController(timestamps));
+    act(() => {
+      result.current.scrubTo('t2');
+    });
+    expect(result.current.scrubTimestamp).toBe('t2');
+
+    act(() => {
+      result.current.scrubPrev();
+    });
+
+    expect(result.current.scrubTimestamp).toBe('t2');
+  });
+
+  it('scrubNext resumes live when the entry after the pin is missing', () => {
+    const timestamps = withMissing(['t1', undefined, 't3', 't4']);
+    const { result } = renderHook(() => useScrubController(timestamps));
+    act(() => {
+      result.current.scrubTo('t1');
+    });
+    expect(result.current.scrubTimestamp).toBe('t1');
+
+    act(() => {
+      result.current.scrubNext();
+    });
+
+    expect(result.current.scrubTimestamp).toBeNull();
+    expect(result.current.isScrubbed).toBe(false);
+  });
+});
