@@ -185,7 +185,12 @@ import {
   fetchRangeForecastContext,
 } from '../_lib/analyze-context-fetchers.js';
 import { getFlowData, getDb, withDbRetry } from '../_lib/db.js';
-import { getStrikeExposures } from '../_lib/db-strike-helpers.js';
+import {
+  formatNetGexHeatmapForClaude,
+  getNetGexHeatmap,
+  getStrikeExposures,
+} from '../_lib/db-strike-helpers.js';
+import type { NetGexRow } from '../_lib/db-strike-helpers.js';
 import { analyzeZeroGamma } from '../../src/utils/zero-gamma.js';
 import {
   clusterDarkPoolTrades,
@@ -1670,6 +1675,66 @@ describe('analyze-context-fetchers — market internals', () => {
 
     expect(formatMarketInternalsForClaude).toHaveBeenCalledWith(bars);
     expect(result.marketInternalsContext).toBe('internals');
+  });
+});
+
+// ── fetchMainData: the Net GEX heatmap's snapshot time ────────────────
+//
+// The block's heading prints the time of the snapshot the rows came from, so a
+// review or replay (asOf set) reads the entry time's snapshot as such. The
+// heatmap formatter is mocked in this file, so one test takes the real one.
+
+describe('analyze-context-fetchers — Net GEX heatmap snapshot time', () => {
+  beforeEach(async () => {
+    const { getGreekExposure, getSpotExposures } =
+      await import('../_lib/db.js');
+    const { getAllExpiryStrikeExposures } =
+      await import('../_lib/db-strike-helpers.js');
+    const { getRecentNope } = await import('../_lib/db-nope.js');
+    const { getMarketInternalsToday } = await import('../_lib/db-flow.js');
+    vi.mocked(getFlowData).mockResolvedValue([] as never);
+    vi.mocked(getGreekExposure).mockResolvedValue([] as never);
+    vi.mocked(getSpotExposures).mockResolvedValue([] as never);
+    vi.mocked(getStrikeExposures).mockResolvedValue([] as never);
+    vi.mocked(getAllExpiryStrikeExposures).mockResolvedValue([] as never);
+    vi.mocked(getNetGexHeatmap).mockResolvedValue([] as never);
+    vi.mocked(getRecentNope).mockResolvedValue([] as never);
+    vi.mocked(getMarketInternalsToday).mockResolvedValue([] as never);
+  });
+
+  it('carries the snapshot time, in CT, in the heatmap context', async () => {
+    const { formatNetGexHeatmapForClaude: realFormatter } =
+      await vi.importActual<typeof import('../_lib/db-strike-formatters.js')>(
+        '../_lib/db-strike-formatters.js',
+      );
+    const asOf = '2026-04-10T15:19:00.000Z';
+    const row: NetGexRow = {
+      strike: 6800,
+      callGex: 5_000_000_000,
+      putGex: -2_000_000_000,
+      netGex: 3_000_000_000,
+      absGex: 7_000_000_000,
+      callGexFraction: 5 / 7,
+      netDelta: 1_200_000,
+      netCharm: 40_000,
+      timestamp: '2026-04-10T15:15:00.000Z',
+    };
+    vi.mocked(getNetGexHeatmap).mockResolvedValueOnce([row]);
+    vi.mocked(formatNetGexHeatmapForClaude).mockImplementationOnce(
+      realFormatter,
+    );
+
+    const result = await fetchMainData(
+      '2026-04-10',
+      asOf,
+      undefined,
+      undefined,
+    );
+
+    expect(getNetGexHeatmap).toHaveBeenCalledWith('2026-04-10', asOf);
+    expect(result.netGexHeatmapContext).toContain(
+      'SPX 0DTE Net GEX Heatmap (live spot — latest intraday snapshot, 10:15 CT):',
+    );
   });
 });
 

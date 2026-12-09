@@ -660,6 +660,8 @@ export function formatZeroGammaForClaude(
  * Format the net GEX heatmap as a structured text block for Claude's context.
  *
  * Surfaces:
+ *   - The snapshot's 5-minute bucket time, in CT, in the heading (read from
+ *     the first row)
  *   - Top gamma walls (highest positive net_gex): mean-reverting / support zones
  *   - Top acceleration zones (most negative net_gex): momentum-amplifying zones
  *   - Total GEX balance and regime (long vs short gamma environment)
@@ -667,11 +669,29 @@ export function formatZeroGammaForClaude(
  *   - Per-strike table around the flip zone (±100 pts)
  */
 export function formatNetGexHeatmapForClaude(rows: NetGexRow[]): string | null {
-  if (rows.length === 0) return null;
+  const [first] = rows;
+  if (first === undefined) return null;
+
+  // One call reads one snapshot, so every row holds the same time. It is the
+  // start of the 5-minute bucket the snapshot is stamped to, not the moment
+  // the data was taken: fetch-strike-exposure rounds UW's newest row time down
+  // (roundTo5Min) and runs at :03, :08 and so on, so a bucket is written about
+  // 3 minutes after its start. A time that doesn't parse prints no time.
+  const snapshotAt = new Date(first.timestamp);
+  const snapshotTime = Number.isNaN(snapshotAt.getTime())
+    ? null
+    : snapshotAt.toLocaleTimeString('en-US', {
+        timeZone: 'America/Chicago',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
 
   const lines: string[] = [];
   lines.push(
-    'SPX 0DTE Net GEX Heatmap (live spot — latest intraday snapshot):',
+    snapshotTime === null
+      ? 'SPX 0DTE Net GEX Heatmap (live spot — latest intraday snapshot):'
+      : `SPX 0DTE Net GEX Heatmap (live spot — latest intraday snapshot, ${snapshotTime} CT):`,
   );
   lines.push(
     '  Positive net_gex = net long gamma → dealers buy dips / sell rips → price suppression (pin / support / resistance)',

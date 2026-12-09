@@ -46,6 +46,7 @@ import {
   getNetGexHeatmap,
   formatNetGexHeatmapForClaude,
 } from '../_lib/db-strike-helpers.js';
+import type { NetGexRow } from '../_lib/db-strike-helpers.js';
 import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/messages/messages.js';
 import type { NeonQueryFunction } from '@neondatabase/serverless';
 
@@ -444,6 +445,47 @@ describe('executeDbTool — get_net_gex_heatmap', () => {
       undefined,
     );
     expect(result.content).toBe('SPX 0DTE Net GEX Heatmap...');
+  });
+
+  // The tool shares the heatmap formatter with the context block, so its
+  // output carries the snapshot time the rows hold. The module is mocked above,
+  // so this takes the real formatter for one call.
+  it('prints the snapshot time, in CT, in its output', async () => {
+    const { formatNetGexHeatmapForClaude: realFormatter } =
+      await vi.importActual<typeof import('../_lib/db-strike-formatters.js')>(
+        '../_lib/db-strike-formatters.js',
+      );
+    const row: NetGexRow = {
+      strike: 6800,
+      callGex: 5_000_000_000,
+      putGex: -2_000_000_000,
+      netGex: 3_000_000_000,
+      absGex: 7_000_000_000,
+      callGexFraction: 5 / 7,
+      netDelta: 1_200_000,
+      netCharm: 40_000,
+      timestamp: '2026-04-10T15:15:00.000Z',
+    };
+    vi.mocked(getNetGexHeatmap).mockResolvedValueOnce([row]);
+    vi.mocked(formatNetGexHeatmapForClaude).mockImplementationOnce(
+      realFormatter,
+    );
+
+    const block = makeToolUseBlock('get_net_gex_heatmap', {});
+    const result = await executeDbTool(
+      block,
+      mockSql as unknown as NeonQueryFunction<false, false>,
+      ANALYSIS_DATE,
+      AS_OF,
+    );
+
+    expect(vi.mocked(getNetGexHeatmap)).toHaveBeenCalledWith(
+      ANALYSIS_DATE,
+      AS_OF,
+    );
+    expect(result.content).toContain(
+      'SPX 0DTE Net GEX Heatmap (live spot — latest intraday snapshot, 10:15 CT):',
+    );
   });
 
   it('returns fallback message when formatter returns null', async () => {

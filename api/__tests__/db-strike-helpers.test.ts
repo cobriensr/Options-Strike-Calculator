@@ -1597,6 +1597,8 @@ function makeNetGexRow(overrides: Partial<NetGexRow> = {}): NetGexRow {
     callGexFraction: 5 / 7,
     netDelta: 1_200_000,
     netCharm: 40_000,
+    // 15:15 UTC in April is 10:15 CT.
+    timestamp: '2026-04-10T15:15:00.000Z',
     ...overrides,
   };
 }
@@ -1613,6 +1615,7 @@ describe('getNetGexHeatmap', () => {
     mockSql.mockResolvedValueOnce([
       {
         strike: 6800,
+        timestamp: '2026-04-10T18:00:00.000Z',
         call_gamma_oi: '5000000000',
         put_gamma_oi: '-2000000000',
         call_delta_oi: '1200000',
@@ -1650,6 +1653,7 @@ describe('getNetGexHeatmap', () => {
     mockSql.mockResolvedValueOnce([
       {
         strike: 6800,
+        timestamp: earlierTs,
         call_gamma_oi: '1000000000',
         put_gamma_oi: '-400000000',
         call_delta_oi: '0',
@@ -1674,6 +1678,7 @@ describe('getNetGexHeatmap', () => {
     mockSql.mockResolvedValueOnce([
       {
         strike: 6800,
+        timestamp: '2026-04-10T18:00:00.000Z',
         call_gamma_oi: '0',
         put_gamma_oi: '0',
         call_delta_oi: '0',
@@ -1685,11 +1690,105 @@ describe('getNetGexHeatmap', () => {
     const rows = await getNetGexHeatmap('2026-04-10');
     expect(rows[0]!.callGexFraction).toBeNull();
   });
+
+  describe('the snapshot time on each row', () => {
+    const SNAPSHOT = '2026-04-10T15:15:00.000Z';
+
+    function dbRow(strike: number, timestamp: string | Date) {
+      return {
+        strike,
+        timestamp,
+        call_gamma_oi: '1000000000',
+        put_gamma_oi: '-400000000',
+        call_delta_oi: '0',
+        put_delta_oi: '0',
+        call_charm_oi: '0',
+        put_charm_oi: '0',
+      };
+    }
+
+    // The driver hands a TIMESTAMPTZ back as a string or as a Date, so the
+    // row's time is normalized to the one ISO form the formatter reads.
+    it.each([
+      ['an ISO string', SNAPSHOT],
+      ['a Date', new Date(SNAPSHOT)],
+    ])(
+      'puts the snapshot time on every row as ISO when the driver returns %s',
+      async (_label, driverTs) => {
+        mockSql.mockResolvedValueOnce([{ latest_ts: driverTs }]);
+        mockSql.mockResolvedValueOnce([
+          dbRow(6800, driverTs),
+          dbRow(6805, driverTs),
+        ]);
+
+        const rows = await getNetGexHeatmap('2026-04-10');
+
+        expect(rows.map((r) => r.timestamp)).toEqual([SNAPSHOT, SNAPSHOT]);
+      },
+    );
+
+    it('carries the at-or-before snapshot time with asOf, not the cutoff itself', async () => {
+      const asOf = '2026-04-10T15:19:00.000Z';
+      mockSql.mockResolvedValueOnce([{ latest_ts: SNAPSHOT }]);
+      mockSql.mockResolvedValueOnce([dbRow(6800, SNAPSHOT)]);
+
+      const rows = await getNetGexHeatmap('2026-04-10', asOf);
+
+      expect(rows[0]!.timestamp).toBe(SNAPSHOT);
+      expect(rows[0]!.timestamp).not.toBe(asOf);
+    });
+
+    it('selects the timestamp column in the per-strike query', async () => {
+      mockSql.mockResolvedValueOnce([{ latest_ts: SNAPSHOT }]);
+      mockSql.mockResolvedValueOnce([dbRow(6800, SNAPSHOT)]);
+
+      await getNetGexHeatmap('2026-04-10');
+
+      // The WHERE clause names timestamp too, so read only the SELECT list.
+      const text = (mockSql.mock.calls[1]![0] as readonly string[]).join('?');
+      const selectList = text.slice(
+        text.indexOf('SELECT'),
+        text.indexOf('FROM'),
+      );
+      expect(selectList).toMatch(/\btimestamp\b/);
+    });
+  });
 });
 
 describe('formatNetGexHeatmapForClaude', () => {
   it('returns null for empty rows', () => {
     expect(formatNetGexHeatmapForClaude([])).toBeNull();
+  });
+
+  // The snapshot is stamped to a 5-minute bucket and Claude has to know which
+  // one it is reading, in the review and replay case above all. Chicago is
+  // UTC-6 in winter and UTC-5 in summer, so one UTC time reads an hour apart.
+  it.each([
+    ['winter, UTC-6', '2026-01-15T15:15:00.000Z', '09:15'],
+    ['summer, UTC-5', '2026-07-15T15:15:00.000Z', '10:15'],
+  ])(
+    'prints the snapshot time in CT in the heading (%s)',
+    (_season, timestamp, printed) => {
+      const result = formatNetGexHeatmapForClaude([
+        makeNetGexRow({ timestamp }),
+      ])!;
+
+      expect(result.split('\n')[0]).toBe(
+        `SPX 0DTE Net GEX Heatmap (live spot — latest intraday snapshot, ${printed} CT):`,
+      );
+      expect(result).not.toContain('latest intraday snapshot):');
+    },
+  );
+
+  it('prints the heading with no time when the snapshot time does not parse', () => {
+    const result = formatNetGexHeatmapForClaude([
+      makeNetGexRow({ timestamp: 'not-a-date' }),
+    ])!;
+
+    expect(result.split('\n')[0]).toBe(
+      'SPX 0DTE Net GEX Heatmap (live spot — latest intraday snapshot):',
+    );
+    expect(result).not.toContain('Invalid Date');
   });
 
   it('includes top gamma walls with correct labels', () => {

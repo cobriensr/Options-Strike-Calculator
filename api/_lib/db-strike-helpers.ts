@@ -327,6 +327,13 @@ export interface NetGexRow {
   callGexFraction: number | null;
   netDelta: number;
   netCharm: number;
+  /**
+   * The snapshot's time (ISO, UTC): the start of the 5-minute bucket the cron
+   * stamps the snapshot to, written about 3 minutes after that start (the cron
+   * runs at :03, :08 and so on). `getNetGexHeatmap` reads one snapshot per
+   * call, so every row of a call carries the same value.
+   */
+  timestamp: string;
 }
 
 function mapNetGexRow(r: Record<string, unknown>): NetGexRow {
@@ -343,6 +350,7 @@ function mapNetGexRow(r: Record<string, unknown>): NetGexRow {
     callGexFraction: absGex > 0 ? callGex / absGex : null,
     netDelta: (Number(r.call_delta_oi) || 0) + (Number(r.put_delta_oi) || 0),
     netCharm: (Number(r.call_charm_oi) || 0) + (Number(r.put_charm_oi) || 0),
+    timestamp: neonIso(r.timestamp as string | Date),
   };
 }
 
@@ -355,6 +363,7 @@ function mapNetGexRow(r: Record<string, unknown>): NetGexRow {
  * @param asOf - optional ISO timestamp cutoff for point-in-time reads. When
  *   provided, only snapshots taken at-or-before this instant are considered
  *   (strike_exposures has genuine intraday history, so this is a clean clamp).
+ *   Each returned row carries that snapshot's own time, not the cutoff.
  */
 export async function getNetGexHeatmap(
   date: string,
@@ -387,7 +396,7 @@ export async function getNetGexHeatmap(
 
   const rows = await withDbRetry(
     () => db`
-      SELECT strike, call_gamma_oi, put_gamma_oi,
+      SELECT timestamp, strike, call_gamma_oi, put_gamma_oi,
              call_delta_oi, put_delta_oi,
              call_charm_oi, put_charm_oi
       FROM strike_exposures
