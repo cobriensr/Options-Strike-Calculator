@@ -250,6 +250,70 @@ describe('useFuturesData', () => {
     expect(result.current.error).toBeNull();
   });
 
+  it('does not surface the failure of a superseded request', async () => {
+    // Same overlap as above, but request #1 fails with a plain network error
+    // (not an AbortError) after request #2 replaced it. The newer request
+    // owns the UI state, so the late failure must not reach `error`.
+    let rejectFirst: ((e: unknown) => void) | undefined;
+    mockFetch.mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        rejectFirst = reject;
+      }),
+    );
+    mockFetch.mockReturnValueOnce(new Promise(() => {}));
+
+    const { result } = renderHook(() => useFuturesData());
+
+    await act(async () => {
+      result.current.refresh();
+    });
+    await act(async () => {
+      rejectFirst?.(new Error('late network failure'));
+      await Promise.resolve();
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.loading).toBe(true);
+  });
+
+  it('coalesces a response without snapshots to an empty list', async () => {
+    mockOkResponse({
+      ...makeApiResponse(),
+      snapshots: undefined,
+    } as unknown as FuturesSnapshotResponse);
+
+    const { result } = renderHook(() => useFuturesData());
+
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false);
+    });
+
+    expect(result.current.snapshots).toEqual([]);
+    expect(result.current.error).toBeNull();
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['unparseable', 'not-a-date'],
+  ])(
+    'reads a %s updatedAt as a null fetchedAt, not NaN',
+    async (_label, updatedAt) => {
+      mockOkResponse({
+        ...makeApiResponse(),
+        updatedAt,
+      } as unknown as FuturesSnapshotResponse);
+
+      const { result } = renderHook(() => useFuturesData());
+
+      await waitFor(() => {
+        expect(result.current.loading).toBe(false);
+      });
+
+      expect(result.current.fetchedAt).toBeNull();
+      expect(result.current.snapshots).toHaveLength(2);
+    },
+  );
+
   // ── Null fields ─────────────────────────────────────────
 
   it('handles null fields in API response', async () => {

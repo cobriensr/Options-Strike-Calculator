@@ -157,6 +157,80 @@ describe('useFetchedData', () => {
     });
   });
 
+  describe('superseded requests', () => {
+    const URL_A = '/api/a';
+    const URL_B = '/api/b';
+
+    function okResponse(body: unknown): Response {
+      return new Response(JSON.stringify(body), { status: 200 });
+    }
+
+    it('shows no error when a url change aborts the in-flight fetch with an AbortError', async () => {
+      // Like a real fetch: the first request rejects when its signal aborts.
+      // The second request stays pending, so the state read right after the
+      // abort is the aborted fetch's own doing, not overwritten by B's result.
+      let resolveSecond!: (res: Response) => void;
+      fetchSpy.mockImplementation(
+        (input: RequestInfo | URL, init?: RequestInit) =>
+          input === URL_A
+            ? new Promise((_resolve, reject) => {
+                init?.signal?.addEventListener('abort', () =>
+                  reject(new DOMException('Aborted', 'AbortError')),
+                );
+              })
+            : new Promise<Response>((resolve) => {
+                resolveSecond = resolve;
+              }),
+      );
+      const { result, rerender } = renderHook(
+        ({ url }) => useFetchedData<{ v: string }>({ url, marketOpen: false }),
+        { initialProps: { url: URL_A } },
+      );
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+      await act(async () => {
+        rerender({ url: URL_B });
+      });
+
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(result.current.error).toBeNull();
+      expect(result.current.loading).toBe(true);
+
+      await act(async () => {
+        resolveSecond(okResponse({ v: 'b' }));
+      });
+
+      await waitFor(() => expect(result.current.data).toEqual({ v: 'b' }));
+      expect(result.current.error).toBeNull();
+      expect(result.current.loading).toBe(false);
+    });
+
+    it('shows no error for a superseded fetch that fails with a plain error afterwards', async () => {
+      let rejectFirst!: (reason: unknown) => void;
+      fetchSpy.mockImplementation((input: RequestInfo | URL) =>
+        input === URL_A
+          ? new Promise((_resolve, reject) => {
+              rejectFirst = reject;
+            })
+          : Promise.resolve(okResponse({ v: 'b' })),
+      );
+      const { result, rerender } = renderHook(
+        ({ url }) => useFetchedData<{ v: string }>({ url, marketOpen: false }),
+        { initialProps: { url: URL_A } },
+      );
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+      rerender({ url: URL_B });
+      await waitFor(() => expect(result.current.data).toEqual({ v: 'b' }));
+
+      await act(async () => {
+        rejectFirst(new Error('late failure'));
+      });
+
+      expect(result.current.error).toBeNull();
+      expect(result.current.data).toEqual({ v: 'b' });
+    });
+  });
+
   describe('disabled → enabled transition', () => {
     it('starts fetching when url flips from null to a string', async () => {
       mockFetchOk({ v: 'b' });

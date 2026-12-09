@@ -358,4 +358,47 @@ describe('useChainData', () => {
       expect(fetchMock.mock.calls.length).toBeGreaterThan(callsAfter3),
     );
   });
+
+  it('returns to the normal polling interval after a success ends a fail streak', async () => {
+    let failing = true;
+    const fetchMock = vi.fn(() =>
+      failing
+        ? Promise.reject(new Error('down'))
+        : Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve(mockChain),
+          }),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const { result } = renderHook(() => useChainData(true, true));
+
+    // Three failures: the mount fetch plus two polls.
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(result.current.error).toBe('down'));
+
+    // The backoff is on (120 s): the next poll succeeds.
+    failing = false;
+    await act(async () => {
+      vi.advanceTimersByTime(120_000);
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(result.current.chain).toEqual(mockChain));
+    expect(result.current.error).toBeNull();
+
+    // The success reset the streak, so the cadence is 60 s again, not 120 s.
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(5));
+  });
 });
