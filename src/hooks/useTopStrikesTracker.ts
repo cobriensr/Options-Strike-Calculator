@@ -58,7 +58,6 @@ export const EMPTY_JUST_ENTERED: ReadonlySet<number> = new Set();
  */
 function playTopStrikeChime(): void {
   try {
-    if (typeof window === 'undefined') return;
     type AudioCtor = typeof AudioContext;
     const AC: AudioCtor | undefined =
       (window as unknown as { AudioContext?: AudioCtor }).AudioContext ??
@@ -120,12 +119,25 @@ export function useTopStrikesTracker(
     for (const strike of firstSeenRef.current.keys()) {
       if (!currentSet.has(strike)) firstSeenRef.current.delete(strike);
     }
-    // Record first-seen for any newcomer (includes the baseline snapshot).
+    // Record first-seen for any newcomer (includes the baseline snapshot), and
+    // find the oldest and newest first-seen of the current set in the same pass.
+    // Oldest = strictly min firstSeenAt. Null when all are equal (no drift).
+    let minTs = Infinity;
+    let maxTs = -Infinity;
+    let minStrike: number | null = null;
     for (const strike of currentSet) {
-      if (!firstSeenRef.current.has(strike)) {
-        firstSeenRef.current.set(strike, snapMs);
+      let ts = firstSeenRef.current.get(strike);
+      if (ts === undefined) {
+        ts = snapMs;
+        firstSeenRef.current.set(strike, ts);
       }
+      if (ts < minTs) {
+        minTs = ts;
+        minStrike = strike;
+      }
+      if (ts > maxTs) maxTs = ts;
     }
+    const nextOldest = minTs < maxTs ? minStrike : null;
 
     const prevSet = prevSetRef.current;
     const isBaseline = prevSet === null;
@@ -139,20 +151,6 @@ export function useTopStrikesTracker(
       }
     }
     const setChanged = added.size > 0;
-
-    // Oldest = strictly min firstSeenAt. Null when all are equal (no drift).
-    let minTs = Infinity;
-    let maxTs = -Infinity;
-    let minStrike: number | null = null;
-    for (const strike of currentSet) {
-      const ts = firstSeenRef.current.get(strike) ?? snapMs;
-      if (ts < minTs) {
-        minTs = ts;
-        minStrike = strike;
-      }
-      if (ts > maxTs) maxTs = ts;
-    }
-    const nextOldest = minTs < maxTs ? minStrike : null;
 
     prevSetRef.current = currentSet;
 

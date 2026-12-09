@@ -185,19 +185,20 @@ export function useNeverVanishFeed<T>(
       const sym = getSymbol(u);
       unionCounts.set(sym, (unionCounts.get(sym) ?? 0) + 1);
     }
-    const merged = new Map<string, number>();
-    for (const t of serverList) merged.set(t.ticker, t.count);
-    for (const [ticker, unionCount] of unionCounts) {
-      merged.set(ticker, Math.max(merged.get(ticker) ?? 0, unionCount));
-    }
+    const serverCounts = new Map<string, number>();
+    for (const t of serverList) serverCounts.set(t.ticker, t.count);
+    // MAX(server, union) for one ticker. A ticker only the union holds has no
+    // server count, and a ticker only the server reports has no union count.
+    const mergedCount = (ticker: string): number =>
+      Math.max(serverCounts.get(ticker) ?? 0, unionCounts.get(ticker) ?? 0);
     const serverOrder = serverList.map((t) => t.ticker);
     const seen = new Set(serverOrder);
     const extras = [...unionCounts.keys()]
       .filter((t) => !seen.has(t))
-      .sort((a, b) => (merged.get(b) ?? 0) - (merged.get(a) ?? 0));
+      .sort((a, b) => mergedCount(b) - mergedCount(a));
     return [...serverOrder, ...extras].map((ticker) => ({
       ticker,
-      count: merged.get(ticker) ?? 0,
+      count: mergedCount(ticker),
     }));
   }, [engaged, union, getSymbol, serverTickerCounts]);
 
