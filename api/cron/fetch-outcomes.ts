@@ -16,6 +16,9 @@
  * every VIX and VIX1D close. A missing `$VIX3M` close never loses the row: it
  * is saved without it, and when the saved row holds none the run warns once
  * and reports `partial` (an ok check-in: the NULL in the table is the signal).
+ * The same goes for the day's analysis re-embed: a failed SELECT, UPDATE or
+ * embedding is counted and reported as `partial`, with the counts and the
+ * cause in the message.
  *
  * Idempotent: ON CONFLICT (date) DO UPDATE — safe to run multiple times.
  * `vix3m_close` is the one column a re-save without a value keeps.
@@ -328,10 +331,11 @@ const mainCron = withCronInstrumentation(
     // pre-trade embedding to include settlement + correctness, making future
     // retrieval richer when this day appears as a historical analog. Awaited:
     // an instance can be frozen once the response is sent, which would skip
-    // the day's last analyses without a trace. A failed SELECT or UPDATE
-    // inside it is caught, counted and sent to Sentry there, so it does not
-    // fail the run.
-    await enrichAnalysisEmbeddings(dateStr, settlement);
+    // the day's last analyses without a trace. A failure inside it (the
+    // SELECT, a row's UPDATE, or an embedding that comes back null) is
+    // counted, sent to Sentry and reported below as partial. The outcome row
+    // is already saved, so the run does not fail.
+    const embed = await enrichAnalysisEmbeddings(dateStr, settlement);
 
     // Data quality check: alert if settlement is null
     const qcRows = await getDb()`
@@ -361,9 +365,21 @@ const mainCron = withCronInstrumentation(
       'fetch-outcomes: saved',
     );
 
+    // Each cause that is present goes into the message, so a run with two
+    // problems names both. Partial is still a 200 with an ok check-in.
+    const causes: string[] = [];
+    if (vix3mMissing) causes.push('No $VIX3M close saved');
+    if (embed.selectFailed) {
+      causes.push('analysis embeddings SELECT failed');
+    } else if (embed.failed > 0) {
+      causes.push(
+        `${embed.failed} of ${embed.rows} analysis embeddings failed`,
+      );
+    }
+
     return {
-      status: vix3mMissing ? 'partial' : 'success',
-      ...(vix3mMissing && { message: 'No $VIX3M close saved' }),
+      status: causes.length > 0 ? 'partial' : 'success',
+      ...(causes.length > 0 && { message: causes.join('; ') }),
       metadata: {
         date: dateStr,
         settlement,
@@ -374,6 +390,10 @@ const mainCron = withCronInstrumentation(
         vixClose: vixClose ?? null,
         vix1dClose: vix1dClose ?? null,
         vix3mClose: saved.vix3mClose,
+        embeddingRows: embed.rows,
+        embeddingUpdated: embed.updated,
+        embeddingFailed: embed.failed,
+        embeddingSelectFailed: embed.selectFailed,
         ...(vix3mMissing && { reason: 'vix3m_missing' }),
       },
     };
@@ -430,15 +450,31 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
 // ── Outcome enrichment ─────────────────────────────────────
 
+/** What one re-embed pass did, so the handler can report it honestly. */
+interface EmbeddingEnrichment {
+  /** Analyses rows read for the day (0 when the SELECT failed). */
+  rows: number;
+  /** Rows whose new embedding was written. */
+  updated: number;
+  /**
+   * Rows left with their old embedding: the summary or the UPDATE threw, or
+   * OpenAI gave no vector (generateEmbedding returns null, it never throws).
+   */
+  failed: number;
+  /** The analyses SELECT failed: no row was tried, and how many there were is unknown. */
+  selectFailed: boolean;
+}
+
 /**
  * Re-embed analyses from a given date to include settlement + correctness.
  * Fetches the analysis rows with snapshot context, rebuilds the summary
  * with outcome data, generates a new embedding, and overwrites the old one.
+ * A failure never throws out of it: it is counted in the result.
  */
 async function enrichAnalysisEmbeddings(
   dateStr: string,
   settlement: number,
-): Promise<void> {
+): Promise<EmbeddingEnrichment> {
   const sql = getDb();
 
   let rows: Record<string, unknown>[];
@@ -461,11 +497,12 @@ async function enrichAnalysisEmbeddings(
     );
     metrics.increment('fetch_outcomes.embedding_enrich_error');
     Sentry.captureException(error_);
-    return;
+    return { rows: 0, updated: 0, failed: 0, selectFailed: true };
   }
 
   let updated = 0;
   let rowErrors = 0;
+  let noEmbedding = 0;
   for (const row of rows) {
     try {
       const summary = buildAnalysisSummary({
@@ -486,8 +523,16 @@ async function enrichAnalysisEmbeddings(
         wasCorrect: row.was_correct == null ? null : Boolean(row.was_correct),
       });
 
-      const embedding = await withRetry(() => generateEmbedding(summary));
-      if (!embedding) continue;
+      // generateEmbedding catches every error and returns null, so a retry
+      // around it would never run: the null is the failure, and it is
+      // counted. It reports a thrown error itself, but an empty `data`
+      // answer from OpenAI comes back as null with nothing reported; the
+      // partial status and the failed count cover both.
+      const embedding = await generateEmbedding(summary);
+      if (!embedding) {
+        noEmbedding++;
+        continue;
+      }
 
       const vectorLiteral = `[${embedding.join(',')}]`;
       await withRetry(
@@ -511,10 +556,17 @@ async function enrichAnalysisEmbeddings(
 
   if (rows.length > 0) {
     logger.info(
-      { date: dateStr, count: rows.length, updated, rowErrors },
+      { date: dateStr, count: rows.length, updated, rowErrors, noEmbedding },
       'fetch-outcomes: enriched analysis embeddings with settlement',
     );
   }
+
+  return {
+    rows: rows.length,
+    updated,
+    failed: rowErrors + noEmbedding,
+    selectFailed: false,
+  };
 }
 
 // ── Backfill handler ────────────────────────────────────────

@@ -166,9 +166,15 @@ describe('fetch-outcomes handler', () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
-    // Restore mockSql default (resetAllMocks clears it)
-    mockSql.mockResolvedValue([{ settlement: 5700 }]);
-    // No embedding by default: the re-embed skips a row it gets none for.
+    // Restore the mockSql default (resetAllMocks clears it): the day has no
+    // analyses to re-embed, and the data-quality SELECT reads a row with a
+    // settlement. A test that wants analyses queues them with
+    // mockResolvedValueOnce, which takes precedence over this.
+    mockSql.mockImplementation(async (strings: TemplateStringsArray) =>
+      strings.join('?').includes('FROM analyses') ? [] : [{ settlement: 5700 }],
+    );
+    // No embedding by default: a row that the re-embed reads gets none and is
+    // counted as failed.
     mockGenerateEmbedding.mockResolvedValue(null);
     // The $VIX3M call is the third Schwab call of a main run, after the
     // intraday history and the VIX/VIX1D quotes that each test queues. A call
@@ -963,14 +969,28 @@ describe('fetch-outcomes handler', () => {
       const res = await runMain();
 
       expect(res._status).toBe(200);
-      expect(res._json).toMatchObject({ status: 'success' });
+      // A clean run: success, no message, the counts in the body.
+      expect(res._json).toMatchObject({
+        status: 'success',
+        embeddingRows: 1,
+        embeddingUpdated: 1,
+        embeddingFailed: 0,
+        embeddingSelectFailed: false,
+      });
+      expect(res._json).not.toHaveProperty('message');
       expect(mockGenerateEmbedding).toHaveBeenCalledTimes(1);
       expect(mockGenerateEmbedding).toHaveBeenCalledWith(ENTRY_SUMMARY);
       const updates = updateCalls();
       expect(updates).toHaveLength(1);
       expect(updates[0]!.slice(1)).toEqual(['[0.1,0.2]', 7]);
       expect(logger.info).toHaveBeenCalledWith(
-        { date: '2026-03-24', count: 1, updated: 1, rowErrors: 0 },
+        {
+          date: '2026-03-24',
+          count: 1,
+          updated: 1,
+          rowErrors: 0,
+          noEmbedding: 0,
+        },
         INFO_MESSAGE,
       );
       expect(incrementSpy).not.toHaveBeenCalled();
@@ -1004,7 +1024,13 @@ describe('fetch-outcomes handler', () => {
         ['[0.3]', 8],
       ]);
       expect(logger.info).toHaveBeenCalledWith(
-        { date: '2026-03-24', count: 2, updated: 2, rowErrors: 0 },
+        {
+          date: '2026-03-24',
+          count: 2,
+          updated: 2,
+          rowErrors: 0,
+          noEmbedding: 0,
+        },
         INFO_MESSAGE,
       );
     });
@@ -1028,14 +1054,21 @@ describe('fetch-outcomes handler', () => {
       expect(res._status).toBe(200);
       expect(updateCalls()).toHaveLength(1);
       expect(logger.info).toHaveBeenCalledWith(
-        { date: '2026-03-24', count: 1, updated: 1, rowErrors: 0 },
+        {
+          date: '2026-03-24',
+          count: 1,
+          updated: 1,
+          rowErrors: 0,
+          noEmbedding: 0,
+        },
         INFO_MESSAGE,
       );
     });
 
-    it('writes nothing for a row it gets no embedding for, and counts it as neither updated nor failed', async () => {
-      // mockGenerateEmbedding answers null by default: OpenAI failed, and the
-      // real generateEmbedding has already reported that itself.
+    it('counts a row it gets no embedding for as failed, writes nothing for it, and reports partial', async () => {
+      // mockGenerateEmbedding answers null by default: OpenAI failed. The real
+      // generateEmbedding has already sent that to Sentry itself, and it never
+      // throws, so the null is the only sign the handler gets.
       mockSql
         .mockResolvedValueOnce([ENTRY_ROW])
         .mockResolvedValueOnce([{ settlement: 5730 }]);
@@ -1046,10 +1079,85 @@ describe('fetch-outcomes handler', () => {
       expect(mockGenerateEmbedding).toHaveBeenCalledTimes(1);
       expect(updateCalls()).toHaveLength(0);
       expect(logger.info).toHaveBeenCalledWith(
-        { date: '2026-03-24', count: 1, updated: 0, rowErrors: 0 },
+        {
+          date: '2026-03-24',
+          count: 1,
+          updated: 0,
+          rowErrors: 0,
+          noEmbedding: 1,
+        },
         INFO_MESSAGE,
       );
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        message: '1 of 1 analysis embeddings failed',
+        embeddingRows: 1,
+        embeddingUpdated: 0,
+        embeddingFailed: 1,
+        embeddingSelectFailed: false,
+      });
+      // The outcome row is saved before the re-embed runs.
+      expect(mockSaveOutcome).toHaveBeenCalledTimes(1);
       expect(incrementSpy).not.toHaveBeenCalled();
+    });
+
+    it('reports partial with a count of the rows that failed, and keeps the rows that were written', async () => {
+      // One row embeds and is written, the next gets no embedding.
+      mockGenerateEmbedding
+        .mockResolvedValueOnce([0.1])
+        .mockResolvedValueOnce(null);
+      mockSql
+        .mockResolvedValueOnce([ENTRY_ROW, MIDDAY_ROW])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ settlement: 5730 }]);
+
+      const res = await runMain();
+
+      expect(updateCalls().map((call) => call.slice(1))).toEqual([
+        ['[0.1]', 7],
+      ]);
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        message: '1 of 2 analysis embeddings failed',
+        embeddingRows: 2,
+        embeddingUpdated: 1,
+        embeddingFailed: 1,
+      });
+    });
+
+    it('names both causes when the $VIX3M close is missing and the embeddings fail too', async () => {
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: null });
+      mockSql
+        .mockResolvedValueOnce([ENTRY_ROW])
+        .mockResolvedValueOnce([{ settlement: 5730 }]);
+
+      const res = await runMain();
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        message: 'No $VIX3M close saved; 1 of 1 analysis embeddings failed',
+        reason: 'vix3m_missing',
+        embeddingFailed: 1,
+      });
+    });
+
+    it('names only the $VIX3M cause when the embeddings are fine', async () => {
+      mockSaveOutcome.mockResolvedValue({ vix3mClose: null });
+      mockGenerateEmbedding.mockResolvedValue([0.1]);
+      mockSql
+        .mockResolvedValueOnce([ENTRY_ROW])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ settlement: 5730 }]);
+
+      const res = await runMain();
+
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        message: 'No $VIX3M close saved',
+        embeddingFailed: 0,
+      });
     });
 
     it('logs no count when the day has no analyses', async () => {
@@ -1080,11 +1188,18 @@ describe('fetch-outcomes handler', () => {
       expect(mockCaptureException).toHaveBeenCalledTimes(1);
       expect(mockCaptureException).toHaveBeenCalledWith(selectError);
       expect(mockGenerateEmbedding).not.toHaveBeenCalled();
-      // The outcome is saved and the run is a success: the re-embed is an
-      // enrichment, and its failure is reported without failing the run.
+      // The outcome is saved and the run still answers 200: the re-embed is
+      // an enrichment, so its failure is partial, not a failed run.
       expect(mockSaveOutcome).toHaveBeenCalledTimes(1);
       expect(res._status).toBe(200);
-      expect(res._json).toMatchObject({ status: 'success' });
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        message: 'analysis embeddings SELECT failed',
+        embeddingRows: 0,
+        embeddingUpdated: 0,
+        embeddingFailed: 0,
+        embeddingSelectFailed: true,
+      });
     });
 
     it('reports a failed UPDATE by name with the analysis id, counts it, and still answers', async () => {
@@ -1105,11 +1220,23 @@ describe('fetch-outcomes handler', () => {
       expect(mockCaptureException).toHaveBeenCalledTimes(1);
       expect(mockCaptureException).toHaveBeenCalledWith(updateError);
       expect(logger.info).toHaveBeenCalledWith(
-        { date: '2026-03-24', count: 1, updated: 0, rowErrors: 1 },
+        {
+          date: '2026-03-24',
+          count: 1,
+          updated: 0,
+          rowErrors: 1,
+          noEmbedding: 0,
+        },
         INFO_MESSAGE,
       );
       expect(res._status).toBe(200);
-      expect(res._json).toMatchObject({ status: 'success' });
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        message: '1 of 1 analysis embeddings failed',
+        embeddingRows: 1,
+        embeddingUpdated: 0,
+        embeddingFailed: 1,
+      });
     });
 
     it('keeps embedding the other rows after one row’s UPDATE fails', async () => {
@@ -1121,14 +1248,24 @@ describe('fetch-outcomes handler', () => {
         .mockResolvedValueOnce([])
         .mockResolvedValueOnce([{ settlement: 5730 }]);
 
-      await runMain();
+      const res = await runMain();
 
       expect(mockGenerateEmbedding).toHaveBeenCalledTimes(2);
       expect(updateCalls()).toHaveLength(2);
       expect(logger.info).toHaveBeenCalledWith(
-        { date: '2026-03-24', count: 2, updated: 1, rowErrors: 1 },
+        {
+          date: '2026-03-24',
+          count: 2,
+          updated: 1,
+          rowErrors: 1,
+          noEmbedding: 0,
+        },
         INFO_MESSAGE,
       );
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        message: '1 of 2 analysis embeddings failed',
+      });
     });
   });
 
