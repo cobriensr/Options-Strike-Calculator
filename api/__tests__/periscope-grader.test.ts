@@ -1036,6 +1036,28 @@ describe('gradePlaybook: structures', () => {
     expect(grade.recommendedStructuresCorrect['debit_put_spread']).toBe(true);
   });
 
+  // No prior bars (an 08:30 CT slot), so computeAtrPct is 0 and the debit
+  // spreads fall back to the fixed 0.06% move: 0.0345% is not enough, 0.069%
+  // is.
+  it.each([
+    ['debit_put_spread', 'short-only', 5798, false],
+    ['debit_put_spread', 'short-only', 5796, true],
+    ['debit_call_spread', 'long-only', 5802, false],
+    ['debit_call_spread', 'long-only', 5804, true],
+  ] as const)(
+    '%s with no prior bars needs the fallback move (%s, close %s)',
+    (structure, bias, eodClose, expected) => {
+      const grade = gradePlaybook(
+        defaultArgs({
+          playbook: defaultPlaybook({ bias, recommended: [structure] }),
+          spxCandles: openThenEod(eodClose),
+          spxPriorCandles: [],
+        }),
+      );
+      expect(grade.recommendedStructuresCorrect[structure]).toBe(expected);
+    },
+  );
+
   it('iron_condor correct when spot ends inside floor/ceiling', () => {
     const grade = gradePlaybook(
       defaultArgs({

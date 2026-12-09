@@ -101,8 +101,9 @@ function withinWindow(c: Candle, start: Date, end: Date): boolean {
 /**
  * Compute realized 1-min ATR (mean of |high-low| / spot) over the prior
  * 30 min. Used as the volatility scale for directional structure
- * grading. Returns 0 when candles are empty so callers can fall back
- * to a fixed % threshold via the GRADER_THRESHOLDS constants.
+ * grading. Returns 0 when candles are empty; the fallback to a fixed %
+ * threshold lives in `gradeStructure` (periscope-grader-structures.ts),
+ * via `DIRECTIONAL_ATR_FALLBACK_PCT` in the GRADER_THRESHOLDS constants.
  */
 function computeAtrPct(priorCandles: Candle[], slotSpot: number): number {
   if (priorCandles.length === 0 || slotSpot === 0) return 0;

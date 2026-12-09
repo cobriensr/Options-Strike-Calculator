@@ -67,6 +67,65 @@ describe('gradeStructure: debit_call_spread', () => {
   });
 });
 
+// With no prior regular-session bars (an 08:30 CT slot) the 1-min ATR is 0.
+// The debit spreads then use the fixed 0.06% fallback instead of treating any
+// favoured move as correct.
+describe('gradeStructure: debit spreads with no prior ATR window', () => {
+  it.each([
+    ['debit_call_spread', 0.0005, false],
+    ['debit_call_spread', 0.0006, true],
+    ['debit_call_spread', -0.0006, false],
+    ['debit_put_spread', -0.0005, false],
+    ['debit_put_spread', -0.0006, true],
+    ['debit_put_spread', 0.0006, false],
+  ] as const)(
+    '%s at atrPct 0 and return %s grades %s',
+    (structure, eodReturnPct, expected) => {
+      expect(
+        gradeStructure(structure, input({ eodReturnPct, atrPct: 0 })),
+      ).toBe(expected);
+    },
+  );
+
+  it('a flat tape is not correct for either spread', () => {
+    expect(
+      gradeStructure(
+        'debit_call_spread',
+        input({ eodReturnPct: 0, atrPct: 0 }),
+      ),
+    ).toBe(false);
+    expect(
+      gradeStructure('debit_put_spread', input({ eodReturnPct: 0, atrPct: 0 })),
+    ).toBe(false);
+  });
+});
+
+// A real ATR keeps its 1.0x rule; the fallback must not replace it.
+describe('gradeStructure: debit spreads with a real ATR', () => {
+  it.each([
+    ['debit_call_spread', 0.0009, false],
+    ['debit_call_spread', 0.001, true],
+    ['debit_put_spread', -0.0009, false],
+    ['debit_put_spread', -0.001, true],
+  ] as const)(
+    '%s at atrPct 0.001 and return %s grades %s',
+    (structure, eodReturnPct, expected) => {
+      expect(
+        gradeStructure(structure, input({ eodReturnPct, atrPct: 0.001 })),
+      ).toBe(expected);
+    },
+  );
+
+  it('a real ATR above the fallback is not lowered to it', () => {
+    expect(
+      gradeStructure(
+        'debit_call_spread',
+        input({ eodReturnPct: 0.0007, atrPct: 0.002 }),
+      ),
+    ).toBe(false);
+  });
+});
+
 describe('gradeStructure: directional_long_call / naked_directional_call', () => {
   it('long_call correct when EOD return ≥ 0.3%', () => {
     expect(

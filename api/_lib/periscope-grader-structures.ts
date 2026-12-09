@@ -54,18 +54,24 @@ export function gradeStructure(
   const {
     DIRECTIONAL_LONG_RETURN_PCT,
     DIRECTIONAL_ATR_MULT,
+    DIRECTIONAL_ATR_FALLBACK_PCT,
     STRADDLE_RETURN_PCT,
     IRON_BUTTERFLY_PIN_PTS,
     BROKEN_WING_PIN_PTS,
   } = GRADER_THRESHOLDS;
 
+  // Move the debit spreads need in their favored direction: 1 ATR. With
+  // no prior bars (atrPct = 0, an 08:30 CT slot) that threshold would be
+  // 0 and count any favored move, so the fixed fallback % stands in.
+  const debitSpreadMove =
+    atrPct > 0 ? DIRECTIONAL_ATR_MULT * atrPct : DIRECTIONAL_ATR_FALLBACK_PCT;
+
   switch (structure) {
     // ─── Directional debit spreads ─────────────────────────────────
-    // Profitable if price moves ≥ 1 ATR in the favored direction.
     case 'debit_put_spread':
-      return eodReturnPct <= -DIRECTIONAL_ATR_MULT * atrPct;
+      return eodReturnPct <= -debitSpreadMove;
     case 'debit_call_spread':
-      return eodReturnPct >= DIRECTIONAL_ATR_MULT * atrPct;
+      return eodReturnPct >= debitSpreadMove;
 
     // ─── Naked directional buys ────────────────────────────────────
     // Same direction logic, slightly tighter % threshold to count.
