@@ -155,6 +155,27 @@ describe('useGammaWeeklyStats', () => {
     await waitFor(() => expect(result.current.error).toBe('AbortError'));
   });
 
+  it('reports "unknown error" when the fetch rejects with a non-Error value', async () => {
+    fetchMock.mockRejectedValueOnce('boom');
+    const { result } = renderHook(() => useGammaWeeklyStats(30, true));
+    await waitFor(() => expect(result.current.error).toBe('unknown error'));
+    expect(result.current.data).toBeNull();
+    expect(result.current.loading).toBe(false);
+  });
+
+  it('refresh() does nothing for a public visitor', async () => {
+    vi.mocked(getAccessMode).mockReturnValue('public');
+    const { result } = renderHook(() => useGammaWeeklyStats(30, true));
+
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.current.loading).toBe(false);
+    expect(result.current.data).toBeNull();
+  });
+
   it('polls at the 5-minute cadence while marketOpen=true', async () => {
     vi.useFakeTimers();
     fetchMock.mockResolvedValue(jsonResponse(makeStats()));

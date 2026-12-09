@@ -2018,3 +2018,59 @@ describe('useGexLandscapeData — the ET date rolling', () => {
     expect(spy).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('useGexLandscapeData — a read that a newer read superseded', () => {
+  /**
+   * The first read stays out and ignores its abort; a refresh supersedes it
+   * and the second read answers with gamma 8000.
+   */
+  async function supersedeFirstRead() {
+    fakeClock(MON_10_CT);
+    let settleFirst!: {
+      resolve: (r: Response) => void;
+      reject: (reason: unknown) => void;
+    };
+    const spy = mockFetchSequence(
+      () =>
+        new Promise<Response>((resolve, reject) => {
+          settleFirst = { resolve, reject };
+        }),
+      answerWith(liveBody('2026-11-23T15:59:30.000Z', 8000)),
+    );
+    const hook = renderHook(() => useGexLandscapeData(true, '2026-11-23'));
+    await advance(0);
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    act(() => hook.result.current.refresh());
+    await advance(0);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(hook.result.current.strikes[0]?.netGamma).toBe(8000);
+    return { ...hook, spy, settleFirst };
+  }
+
+  it('does not let a response that lands afterwards replace the newer one', async () => {
+    const { result, settleFirst } = await supersedeFirstRead();
+
+    settleFirst.resolve(
+      jsonResponse(liveBody('2026-11-23T15:58:30.000Z', 1111)),
+    );
+    await advance(0);
+
+    expect(result.current.strikes).toHaveLength(1);
+    expect(result.current.strikes[0]?.netGamma).toBe(8000);
+    expect(result.current.error).toBeNull();
+  });
+
+  it('shows no error and arms no retry when the superseded read rejects with an AbortError', async () => {
+    const { result, spy, settleFirst } = await supersedeFirstRead();
+
+    settleFirst.reject(new DOMException('Aborted', 'AbortError'));
+    await advance(0);
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.strikes[0]?.netGamma).toBe(8000);
+    // No retry series: the next read is the 60 s poll, not a retry.
+    await advance(30_000);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+});

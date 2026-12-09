@@ -15,6 +15,24 @@ vi.mock('../hooks/useMarketData.fetchers', () => ({
   fetchJson: (...args: unknown[]) => mockFetchJson(...args),
 }));
 
+// `useFinalFetch` passes through to the real hook, except while a test sets
+// `finalFetchStub.report`: that test needs the hook's callback to change
+// identity once (a mock at the module boundary, since the real hook returns a
+// callback that never changes), which re-creates the read callback and re-runs
+// the read effect for an unchanged URL.
+const finalFetchStub = vi.hoisted(() => ({
+  report: null as null | ((outcome: unknown) => void),
+}));
+vi.mock('../hooks/useFinalFetch', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../hooks/useFinalFetch')>();
+  return {
+    ...actual,
+    useFinalFetch: (...args: Parameters<typeof actual.useFinalFetch>) =>
+      finalFetchStub.report ?? actual.useFinalFetch(...args),
+  };
+});
+
 // Resolvers of the reads a test left open. The hook's in-flight map is module
 // state: a read still pending after a failed test would hang every later test
 // on the same URL, so afterEach settles them.
@@ -163,6 +181,58 @@ describe('useGexbotData', () => {
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.rows).toEqual([]);
       expect(result.current.freshestAt).toBeNull();
+    });
+
+    it('skips rows that are not objects when it looks for the freshest capture time', async () => {
+      mockFetchJson.mockResolvedValue({
+        data: {
+          rows: [
+            null,
+            'x',
+            7,
+            { ticker: 'SPX', capturedAt: '2026-05-19T13:00:00Z' },
+            { ticker: 'SPX', capturedAt: '2026-05-19T14:00:00Z' },
+            { ticker: 'SPX', capturedAt: '2026-05-19T12:00:00Z' },
+          ],
+        },
+      });
+      const { result } = renderHook(() =>
+        useGexbotData({ view: 'snapshots-latest' }, true),
+      );
+
+      await waitFor(() => expect(result.current.loading).toBe(false));
+
+      expect(result.current.error).toBeNull();
+      expect(result.current.freshestAt).toBe('2026-05-19T14:00:00Z');
+      expect(result.current.rows).toHaveLength(6);
+    });
+
+    it('keeps the held rows while the read effect re-runs for an unchanged URL', async () => {
+      // The read callback is re-created (its dependency changed) but the URL
+      // did not: the rows of that URL stay on screen while the new read is out.
+      finalFetchStub.report = () => undefined;
+      try {
+        mockFetchJson.mockResolvedValueOnce({
+          data: {
+            rows: [{ ticker: 'SPX', capturedAt: '2026-05-19T14:00:00Z' }],
+          },
+        });
+        const { result, rerender } = renderHook(() =>
+          useGexbotData({ view: 'snapshots-latest' }, false),
+        );
+        await waitFor(() => expect(result.current.rows).toHaveLength(1));
+
+        const secondRead = deferred();
+        mockFetchJson.mockReturnValueOnce(secondRead.promise);
+        finalFetchStub.report = () => undefined;
+        rerender();
+        await waitFor(() => expect(mockFetchJson).toHaveBeenCalledTimes(2));
+
+        expect(result.current.rows).toHaveLength(1);
+        expect(result.current.freshestAt).toBe('2026-05-19T14:00:00Z');
+      } finally {
+        finalFetchStub.report = null;
+      }
     });
 
     it('does not re-fetch on re-render when spec primitives are unchanged', async () => {

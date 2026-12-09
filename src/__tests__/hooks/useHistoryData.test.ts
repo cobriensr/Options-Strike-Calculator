@@ -869,6 +869,65 @@ describe('useHistoryData: malformed 200 payloads', () => {
     });
   });
 
+  // A date with no trading day (2024-03-03 is a Sunday) makes no request, and
+  // the effect's cleanup aborts the one in flight, so the only thing that could
+  // still write state or report is that aborted request's own failure.
+  it('drops the abort of a request a date change replaced, with no error and no report', async () => {
+    fetchMock.mockImplementation(
+      (_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () =>
+            reject(new DOMException('Aborted', 'AbortError')),
+          );
+        }),
+    );
+    const { result, rerender } = renderHook(
+      ({ date }: { date: string }) => useHistoryData(date),
+      { initialProps: { date: '2024-03-04' } },
+    );
+    await waitFor(() => expect(result.current.loading).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    rerender({ date: '2024-03-03' });
+    await act(async () => {});
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.history).toBeNull();
+    expect(result.current.loading).toBe(false);
+    expect(mockCaptureUnlessAuth).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not report an abort while the body is read as a body that was not JSON', async () => {
+    let reading = false;
+    fetchMock.mockImplementation((_url: string, init: RequestInit) =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () =>
+          new Promise((_resolve, reject) => {
+            reading = true;
+            init.signal?.addEventListener('abort', () =>
+              reject(new DOMException('Aborted', 'AbortError')),
+            );
+          }),
+      }),
+    );
+    const { result, rerender } = renderHook(
+      ({ date }: { date: string }) => useHistoryData(date),
+      { initialProps: { date: '2024-03-04' } },
+    );
+    await waitFor(() => expect(reading).toBe(true));
+
+    rerender({ date: '2024-03-03' });
+    await act(async () => {});
+
+    expect(mockCaptureUnlessAuth).not.toHaveBeenCalled();
+    expect(result.current.error).toBeNull();
+    expect(result.current.history).toBeNull();
+    expect(result.current.loading).toBe(false);
+  });
+
   it('does not report a well-formed response to Sentry', async () => {
     mockHistoryFetch(mockHistory);
 
