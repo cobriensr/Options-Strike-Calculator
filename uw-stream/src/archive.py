@@ -244,7 +244,8 @@ class PeriscopeArchive:
         self.overflow_drops = 0
         self.refused = 0
         # ``_cond`` guards everything below. ``_queue`` never holds more than
-        # ARCHIVE_QUEUE_MAX items, ``_last_alert`` has one entry per drop kind (two).
+        # ARCHIVE_QUEUE_MAX items, ``_last_alert`` has one entry per alert kind (three:
+        # overflow, upload, refused).
         self._cond = threading.Condition()
         self._queue: deque[_Queued] = deque()
         self._current: _Queued | None = None  # the item the worker is uploading

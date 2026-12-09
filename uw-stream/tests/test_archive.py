@@ -827,7 +827,9 @@ def test_client_failure_marks_the_archive_dead(
     assert dead[0].levelname == "WARNING"
     assert arch.submit(_snap()) is None
     assert arch.refused == 1
+    # A refusal by a dead archive is silent: no alert and no "dropped a snapshot" line.
     assert sentry.messages == []
+    assert not [r for r in service_log_records if "dropped a snapshot" in r.getMessage()]
 
 
 def test_a_crash_in_the_worker_loop_marks_the_archive_dead(
@@ -966,7 +968,7 @@ def test_refusals_share_one_alert_window_and_log_once_each(make_archive, sentry,
 
     # Inside the window, either reason is throttled: one Sentry warning for the kind.
     assert arch.submit(_snap(10**20)) is None
-    assert arch.submit(_snap(lines=(object(),))) is None
+    assert arch.submit(_snap(lines=(object(),))) is None  # type: ignore[arg-type]
     assert len(sentry.messages) == 1
     assert arch.refused == 3
 
@@ -995,7 +997,7 @@ def test_a_refusal_writes_exactly_one_log_line(make_archive, service_log_records
     assert "snapshot_ms" in first[0]
     assert "timestamp out of range" in first[0]
 
-    assert arch.submit(_snap(lines=(object(),))) is None
+    assert arch.submit(_snap(lines=(object(),))) is None  # type: ignore[arg-type]
     second = lines_for_refusals()
     assert len(second) == 2
     assert "lines have no length" in second[1]
