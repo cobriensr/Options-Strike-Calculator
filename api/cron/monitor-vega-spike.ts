@@ -244,6 +244,9 @@ export default withCronCheckin('monitor-vega-spike', async (req, res) => {
           };
         }
       } catch (err) {
+        // A partial run is an ok check-in, so the capture is what puts the
+        // failing ticker's error in Sentry (the log line alone is not).
+        Sentry.captureException(err, { tags: { ticker } });
         logger.error({ err, ticker }, 'monitor-vega-spike per-ticker error');
         tickers[ticker] = {
           fired: false,
@@ -308,8 +311,9 @@ export default withCronCheckin('monitor-vega-spike', async (req, res) => {
     const derived = deriveCronStatus(failedTickers, EVALUATED_TICKERS.length);
     const status = derived === 'success' ? 'ok' : derived;
 
-    // The per-ticker catch only logs, so an error run raises its own Sentry
-    // event. One fixed fingerprint groups every such run into one issue.
+    // The per-ticker catch captures each error on its own. An error run (every
+    // ticker failed) also raises this run-level event, one fixed fingerprint
+    // that groups every such run into one issue.
     if (derived === 'error') {
       Sentry.captureMessage('monitor-vega-spike: every ticker failed', {
         level: 'error',

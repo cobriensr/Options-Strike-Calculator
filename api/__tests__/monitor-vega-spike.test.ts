@@ -437,8 +437,9 @@ describe('monitor-vega-spike handler', () => {
 
   it('logs error for SPY but still evaluates QQQ when SPY query throws', async () => {
     const qqqBars = makeBars(31, 1_000, 200_000); // below QQQ floor
+    const spyError = new Error('DB timeout');
     mockSql
-      .mockRejectedValueOnce(new Error('DB timeout')) // SPY SELECT fails
+      .mockRejectedValueOnce(spyError) // SPY SELECT fails
       .mockResolvedValueOnce(qqqBars); // QQQ SELECT succeeds
 
     const res = mockResponse();
@@ -459,6 +460,13 @@ describe('monitor-vega-spike handler', () => {
       expect.objectContaining({ ticker: 'SPY' }),
       'monitor-vega-spike per-ticker error',
     );
+    // The failure also reaches Sentry, tagged with the ticker that failed:
+    // a partial run is an ok check-in, so the log line alone would be the
+    // only trace of it.
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(spyError, {
+      tags: { ticker: 'SPY' },
+    });
   });
 
   it('records a non-Error rejection by its string and still evaluates QQQ', async () => {
@@ -489,6 +497,9 @@ describe('monitor-vega-spike handler', () => {
       expect.objectContaining({ ticker: 'SPY', err: 'db string' }),
       'monitor-vega-spike per-ticker error',
     );
+    expect(Sentry.captureException).toHaveBeenCalledWith('db string', {
+      tags: { ticker: 'SPY' },
+    });
   });
 
   // ── Run status when a ticker throws (R4) ─────────────────
@@ -546,9 +557,9 @@ describe('monitor-vega-spike handler', () => {
     });
 
     it('reports error, 500 and one fingerprinted Sentry event when both tickers throw', async () => {
-      mockSql
-        .mockRejectedValueOnce(new Error('SPY bars timeout'))
-        .mockRejectedValueOnce(new Error('QQQ bars timeout'));
+      const spyError = new Error('SPY bars timeout');
+      const qqqError = new Error('QQQ bars timeout');
+      mockSql.mockRejectedValueOnce(spyError).mockRejectedValueOnce(qqqError);
 
       const res = mockResponse();
       await handler(AUTHORIZED_REQ(), res);
@@ -568,7 +579,7 @@ describe('monitor-vega-spike handler', () => {
         'monitor-vega-spike',
         expect.objectContaining({ status: 'error', failedTickers: 2 }),
       );
-      // The per-ticker catch only logs, so the error run needs its own
+      // On top of the per-ticker captures, the error run raises its own
       // Sentry event: one message, one fixed fingerprint.
       expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
@@ -582,6 +593,14 @@ describe('monitor-vega-spike handler', () => {
         }),
       );
       expect(logger.error).toHaveBeenCalledTimes(2);
+      // Each failed ticker is captured on its own, tagged by ticker.
+      expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+      expect(Sentry.captureException).toHaveBeenCalledWith(spyError, {
+        tags: { ticker: 'SPY' },
+      });
+      expect(Sentry.captureException).toHaveBeenCalledWith(qqqError, {
+        tags: { ticker: 'QQQ' },
+      });
     });
 
     // The spike INSERT is this cron's only data write: a rejected one must
@@ -628,6 +647,12 @@ describe('monitor-vega-spike handler', () => {
         'monitor-vega-spike per-ticker error',
       );
       expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      // The rejected INSERT is captured by name, tagged with its ticker.
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'insert failed' }),
+        { tags: { ticker: 'SPY' } },
+      );
     });
 
     it('reports error, 500 and one fingerprinted event naming both errors when both spike INSERTs reject', async () => {

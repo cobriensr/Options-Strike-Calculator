@@ -262,9 +262,12 @@ export default withCronInstrumentation(
       throw new AllSourcesFailedError();
     }
 
-    // A failed expiry write is a failed leg (R4), never a success. With two
-    // legs, deriveCronStatus(1, 2) is partial when the aggregate landed; when
-    // nothing landed it is an error. The Sentry capture stays in storeExpiryRows.
+    // A failed expiry write is a failed leg (R4), never a success. The status
+    // is set by hand here, not through deriveCronStatus:
+    //  - a rejected fetch alone gives `partial`;
+    //  - a failed expiry write gives `partial` when the aggregate row landed
+    //    and `error` when it did not, whatever the fetches did.
+    // The Sentry capture stays in storeExpiryRows.
     let status: CronResult['status'] = partial ? 'partial' : 'success';
     if (expiryResult.failed) status = aggStored ? 'partial' : 'error';
 
