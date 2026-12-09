@@ -757,6 +757,96 @@ describe('executeDbTool — get_spx_candles', () => {
   });
 });
 
+// A backtest reads the day as of asOf, and a bar counts only once its minute
+// has ended: the 15:05 bar closes at 15:06:00, so at 15:05:30 the newest closed
+// bar is 15:04 and the window's `timestamp <= to` bound is asOf - 60 s.
+describe('executeDbTool — get_spx_candles closed bars', () => {
+  const DAY = '2026-12-03';
+  const BACKTEST_AS_OF = '2026-12-03T15:05:30.000Z';
+  const CLOSED_BY = '2026-12-03T15:04:30.000Z';
+
+  beforeEach(() => {
+    mockSql.mockReset();
+    mockSql.mockResolvedValue([]);
+  });
+
+  /**
+   * What query call `call` bound to its window: the tagged template's values
+   * without its strings and the trailing row LIMIT, so the day, then `from`
+   * and `to` as far as the query has them.
+   */
+  function bound(call = 0): unknown[] {
+    return (mockSql.mock.calls[call] ?? []).slice(1, -1);
+  }
+
+  function run(input: Record<string, unknown>, asOf?: string) {
+    return executeDbTool(
+      makeToolUseBlock('get_spx_candles', input),
+      mockSql as unknown as NeonQueryFunction<false, false>,
+      DAY,
+      asOf,
+    );
+  }
+
+  it('clamps a backtest candle window to bars closed by asOf', async () => {
+    await run({}, BACKTEST_AS_OF);
+
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    expect(bound()).toEqual([DAY, CLOSED_BY]);
+  });
+
+  it('clamps a later supplied to the same way', async () => {
+    await run({ to: '2026-12-03T16:00:00Z' }, BACKTEST_AS_OF);
+    await run(
+      { from: '2026-12-03T14:30:00Z', to: '2026-12-03T16:00:00Z' },
+      BACKTEST_AS_OF,
+    );
+
+    expect(bound(0)).toEqual([DAY, CLOSED_BY]);
+    // `from` is the caller's own lower bound and passes through.
+    expect(bound(1)).toEqual([DAY, '2026-12-03T14:30:00Z', CLOSED_BY]);
+  });
+
+  // The window a plain asOf clamp would let through: after the last closed bar,
+  // before asOf, so the bar that is still forming would be in it.
+  it.each([
+    { case: 'written in Z', to: '2026-12-03T15:05:00Z' },
+    { case: 'written with an offset', to: '2026-12-03T09:04:45-06:00' },
+    { case: 'at asOf itself', to: BACKTEST_AS_OF },
+  ])(
+    'clamps a supplied to between the last closed bar and asOf, $case',
+    async ({ to }) => {
+      await run({ to }, BACKTEST_AS_OF);
+
+      expect(bound()).toEqual([DAY, CLOSED_BY]);
+    },
+  );
+
+  it('keeps a supplied to that is already at or before the last closed bar', async () => {
+    await run({ to: '2026-12-03T14:00:00Z' }, BACKTEST_AS_OF);
+    await run({ to: CLOSED_BY }, BACKTEST_AS_OF);
+
+    expect(bound(0)).toEqual([DAY, '2026-12-03T14:00:00Z']);
+    expect(bound(1)).toEqual([DAY, CLOSED_BY]);
+  });
+
+  it('leaves a live request without asOf unclamped', async () => {
+    await run({});
+    await run({ to: '2026-12-03T16:00:00Z' });
+
+    // No ceiling at all: no upper bound, and a supplied one stays as it is.
+    expect(bound(0)).toEqual([DAY]);
+    expect(bound(1)).toEqual([DAY, '2026-12-03T16:00:00Z']);
+  });
+
+  it('passes an asOf that does not parse through as it is', async () => {
+    const result = await run({}, 'not-a-date');
+
+    expect(result.is_error).toBeFalsy();
+    expect(bound()).toEqual([DAY, 'not-a-date']);
+  });
+});
+
 describe('executeDbTool — unknown tool', () => {
   it('returns is_error true for unknown tool name', async () => {
     const block = makeToolUseBlock('get_unknown_data', {});

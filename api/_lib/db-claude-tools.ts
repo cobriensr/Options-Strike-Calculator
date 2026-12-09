@@ -16,7 +16,7 @@ import type {
 import { withDbRetry } from './db.js';
 import { getSpotExposures, formatSpotExposuresForClaude } from './db-flow.js';
 import { neonIso } from './db-date.js';
-import type { BarSource } from './index-bar-rules.js';
+import { MINUTE_MS, type BarSource } from './index-bar-rules.js';
 import {
   getStrikeExposures,
   formatStrikeExposuresForClaude,
@@ -172,6 +172,21 @@ function clampToAsOf(
     : supplied;
 }
 
+/**
+ * The latest `timestamp` a backtest's candle window may reach at `asOf`. A bar
+ * is closed once `timestamp + 1 minute <= asOf`, so the window's
+ * `timestamp <= to` bound becomes `asOf - 60 s`. An `asOf` of `undefined`
+ * (live) stays `undefined`, and one that does not parse is returned as it is,
+ * as the plain clamp always has.
+ */
+function closedBarCutoff(asOf: string | undefined): string | undefined {
+  if (asOf === undefined) return undefined;
+  const asOfMs = Date.parse(asOf);
+  return Number.isNaN(asOfMs)
+    ? asOf
+    : new Date(asOfMs - MINUTE_MS).toISOString();
+}
+
 // ── Main dispatcher ────────────────────────────────────────────
 
 /**
@@ -244,7 +259,8 @@ export async function executeDbTool(
 
       case 'get_spx_candles': {
         const inp = (input ?? {}) as GetSpxCandlesInput;
-        const effectiveTo = clampToAsOf(inp.to, asOf);
+        // Bars that had closed by asOf only: the forming minute is no bar yet.
+        const effectiveTo = clampToAsOf(inp.to, closedBarCutoff(asOf));
 
         const rows = await getSpxCandles(
           db,
