@@ -132,14 +132,14 @@ describe('UrgencyPanel: delta formatting', () => {
     expect(screen.getByText('—')).toBeInTheDocument();
   });
 
-  it('shows zero-valued delta as +0.0%', () => {
+  it('shows zero-valued delta as 0.0% with no sign', () => {
     const leaderboard = [
       makeStrike(5800, {
         features: makeFeatures({ strike: 5800, deltaPct_5m: 0 }),
       }),
     ];
     render(<UrgencyPanel leaderboard={leaderboard} />);
-    expect(screen.getByText('+0.0%')).toBeInTheDocument();
+    expect(screen.getByText('0.0%')).toBeInTheDocument();
   });
 });
 

@@ -33,6 +33,20 @@ describe('formatTimeCT', () => {
     expect(formatTimeCT(null, { fallback: '—' })).toBe('—');
     expect(formatTimeCT('garbage', { fallback: 'n/a' })).toBe('n/a');
   });
+
+  it('formats a numeric epoch in milliseconds', () => {
+    // 2026-04-17 19:45 UTC as epoch ms -> 2:45 PM CDT
+    const out = formatTimeCT(Date.UTC(2026, 3, 17, 19, 45));
+    expect(out).toMatch(new RegExp(`^2:45${TIME_SEP}PM$`));
+  });
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    'returns the fallback for the non-finite number %s',
+    (value) => {
+      expect(formatTimeCT(value)).toBe('');
+      expect(formatTimeCT(value, { fallback: '—' })).toBe('—');
+    },
+  );
 });
 
 describe('formatDeltaPct', () => {
@@ -45,8 +59,22 @@ describe('formatDeltaPct', () => {
     expect(formatDeltaPct(-0.045)).toBe('-4.5%');
   });
 
-  it('treats zero as positive (renders +0.0%)', () => {
-    expect(formatDeltaPct(0)).toBe('+0.0%');
+  it('prints a delta that rounds to zero with no sign', () => {
+    expect(formatDeltaPct(0)).toBe('0.0%');
+    expect(formatDeltaPct(-0)).toBe('0.0%');
+    expect(formatDeltaPct(0.0004)).toBe('0.0%');
+    expect(formatDeltaPct(-0.0004)).toBe('0.0%');
+    expect(formatDeltaPct(0.0004, { digits: 0 })).toBe('0%');
+    expect(formatDeltaPct(-0.00004, { digits: 2 })).toBe('0.00%');
+  });
+
+  it('signs a delta by the figure it prints: the first printed tenth gets a sign', () => {
+    // 0.0005 is 0.05%, which rounds up to 0.1%
+    expect(formatDeltaPct(0.0005)).toBe('+0.1%');
+    expect(formatDeltaPct(-0.0005)).toBe('-0.1%');
+    // 0.00049 is 0.049%, which rounds down to 0.0%
+    expect(formatDeltaPct(0.00049)).toBe('0.0%');
+    expect(formatDeltaPct(-0.00049)).toBe('0.0%');
   });
 
   it('returns em-dash fallback for null/undefined/NaN/Infinity', () => {

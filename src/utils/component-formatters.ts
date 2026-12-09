@@ -41,7 +41,9 @@ export function formatTimeCT(
 
 /**
  * Format a delta-like fractional value (e.g. 0.045 → "+4.5%") with a
- * forced sign. Returns the optional fallback (default em dash) for
+ * forced sign. A delta that rounds to zero at the printed precision is
+ * neutral ("0.0%", never "+0.0%" or "-0.0%"): the sign is read from the
+ * figure as it prints. Returns the optional fallback (default em dash) for
  * null/undefined/non-finite input.
  */
 export function formatDeltaPct(
@@ -51,6 +53,7 @@ export function formatDeltaPct(
   const fallback = options?.fallback ?? '—';
   if (value == null || !Number.isFinite(value)) return fallback;
   const digits = options?.digits ?? 1;
-  const sign = value >= 0 ? '+' : '';
-  return `${sign}${(value * 100).toFixed(digits)}%`;
+  const magnitude = Math.abs(value * 100).toFixed(digits);
+  if (Number(magnitude) === 0) return `${magnitude}%`;
+  return `${value > 0 ? '+' : '-'}${magnitude}%`;
 }
