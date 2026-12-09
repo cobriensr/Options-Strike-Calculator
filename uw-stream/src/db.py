@@ -112,7 +112,8 @@ def single_attempt() -> Iterator[None]:
 
     For the shutdown drain: Railway SIGKILLs at a fixed deadline, and a retry
     (backoff plus another ``command_timeout``) can only push the flush past it.
-    ``connection_retry_only()``, nested inside, takes precedence.
+    ``connection_retry_only()`` takes precedence in either nesting order,
+    because ``_with_db_retry`` reads its flag first.
     """
     token = _single_attempt.set(True)
     try:
@@ -136,7 +137,8 @@ _CONNECTION_RETRY_BACKOFF_S: Final[tuple[float, ...]] = (0.5, 1.0, 2.0, 4.0)
 # ``ValueError`` and ``TypeError``: asyncpg's client-side ``DataError`` is an
 # ``InterfaceError`` (transient by class) and a ``ValueError``, raised when a bound
 # value cannot be encoded, which no retry fixes. ``TypeError`` is a bug in the
-# caller's row, never a connection fault.
+# caller's row, never a connection fault. No class in ``_TRANSIENT_DB_EXC`` is a
+# ``TypeError`` today, so that entry guards against a future widening of it.
 _NEVER_RETRIED_CONNECTION_ONLY: Final[tuple[type[BaseException], ...]] = (
     TimeoutError,
     ValueError,

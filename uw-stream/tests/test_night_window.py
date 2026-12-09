@@ -6,11 +6,15 @@ write slot is minute 3. api/_lib/futures-night.ts is the cron-side mirror.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import night_window
 from night_window import now as real_now  # bound at collection, before conftest pins the clock
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _utc(text: str) -> datetime:
@@ -80,6 +84,15 @@ def test_constants_match_the_cron_mirror():
     assert night_window.NIGHT_START_HOUR_CT == 18
     assert night_window.NIGHT_END_HOUR_CT == 5
     assert night_window.WRITE_MINUTE == 3
+
+    # The start is the one value both sides must share (the cron's end, 05:05,
+    # differs on purpose), so read it from the TS source rather than a copy here.
+    source = (_REPO_ROOT / "api/_lib/futures-night.ts").read_text(encoding="utf-8")
+    match = re.search(
+        r"^(?:export\s+)?const\s+NIGHT_START_HOUR_CT\s*=\s*(\d+)\b", source, re.MULTILINE
+    )
+    assert match is not None, "NIGHT_START_HOUR_CT = <n> not found in api/_lib/futures-night.ts"
+    assert int(match.group(1)) == night_window.NIGHT_START_HOUR_CT
 
 
 def test_now_is_an_aware_utc_instant():

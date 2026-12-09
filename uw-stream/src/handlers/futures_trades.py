@@ -136,10 +136,13 @@ Consequences worth knowing:
   into the root series that DO NOTHING could never revise.
 - The tally is saved about once a minute (whenever minutes are emitted),
   before a new trade date's decision is asked for (so that decision reads
-  the session that just ended) and once on a clean shutdown, so a SIGTERM
-  loses none of it and only a crash loses the volume since the last save.
-  Only the contracts whose count rose are sent. At most two sessions per
-  root are kept in memory.
+  the session that just ended) and once on a clean shutdown. By day a
+  SIGTERM loses none of it and only a crash loses the volume since the last
+  save. By night a deploy can lose up to an hour of it (spec point 7): the
+  lease is released before the drain, so the new generation can load the table
+  before the old drain's save lands, and the save keeps the larger value, not
+  the sum. Only the contracts whose count rose are sent. At most two
+  sessions per root are kept in memory.
 - Between 18:00 and 05:00 CT (``night_window``) the completed bars are held
   in memory instead of inserted, and the tally is not saved per minute, so
   Neon can suspend. Both are written once an hour at minute 3: the bars in one
@@ -603,7 +606,7 @@ class FuturesTradesHandler(NightHoldHandler):
         the tally is saved, so about once a minute while the market trades.
 
         At night (``_holding``) the completed bars are held instead, and the
-        tally is neither saved nor inserted: the slot's write does both (see
+        tally is not saved and nothing is inserted: the slot's write does both (see
         ``_write_rows`` and ``_after_held_write``). Unsaved tally volume makes a
         slot pending even when no bar completed. Returns 0 then.
         """
@@ -652,8 +655,10 @@ class FuturesTradesHandler(NightHoldHandler):
         drain's final flush and the held bars: the final flush saves only when a
         minute completes, so without this a shutdown would lose the volume since
         the last emitted minute. It runs inside ``db.connection_retry_only()``
-        (``NightHoldHandler._drain_inner``): at night the compute may still be
-        waking, and the drain deadline bounds the retries.
+        (``NightHoldHandler._drain_inner``), so the save's connection retries
+        are cut first by the 8 s ``_timed`` box (``_LOOKUP_TIMEOUT_S``), then by
+        the drain deadline. Whenever bars are held, the insert before this
+        save has already woken the compute.
         """
         await self._save_tally()
 

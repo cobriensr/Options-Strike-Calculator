@@ -174,6 +174,8 @@ class NightHoldHandler(Handler):
                         "channel": self.name,
                         "rows": len(rows),
                         "seconds": round(time.monotonic() - started, 3),
+                        # ``_retry_at`` is cleared only after ``_after_held_write``.
+                        "after_retry": self._retry_at is not None,
                     },
                 )
         try:

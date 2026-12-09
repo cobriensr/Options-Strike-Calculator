@@ -67,8 +67,18 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> list[datetime]:
 
 @pytest.fixture
 def reports(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """What the handler sent to Sentry (exceptions, messages) and the retry log."""
-    seen = SimpleNamespace(exceptions=[], messages=[], retry_logs=[])
+    """What the handler sent to Sentry (exceptions, messages), the retry log and
+    the ``log.info`` lines as ``(message, extra)`` pairs.
+
+    The project logger sets ``propagate=False``, so ``caplog`` never sees it
+    (same note as tests/test_option_trades_dedupe.py::info_logs).
+    """
+    seen = SimpleNamespace(exceptions=[], messages=[], retry_logs=[], info_logs=[])
+    monkeypatch.setattr(
+        night_hold.log,
+        "info",
+        lambda msg, *args, **kw: seen.info_logs.append((msg, kw.get("extra", {}))),
+    )
     monkeypatch.setattr(
         night_hold, "capture_exception", lambda exc, **kw: seen.exceptions.append((exc, kw))
     )
@@ -99,6 +109,11 @@ async def _hold_at(h: _Toy, clock: list[datetime], when: datetime, *values: int)
 async def _tick(h: _Toy, clock: list[datetime], when: datetime) -> None:
     clock[0] = when
     await h._on_tick()
+
+
+def _written_logs(reports: SimpleNamespace) -> list[dict]:
+    """The ``extra`` of each ``held rows written`` line, oldest first."""
+    return [extra for msg, extra in reports.info_logs if msg == "held rows written"]
 
 
 # ----------------------------------------------------------------------
@@ -132,12 +147,16 @@ async def test_rows_held_after_the_slot_but_before_its_tick_join_that_write(hand
     handler._write_rows.assert_awaited_once_with([(1,), (2,)])
 
 
-async def test_held_rows_written_once_at_the_slot_without_new_rows(handler, clock):
+async def test_held_rows_written_once_at_the_slot_without_new_rows(handler, clock, reports):
     await _hold_at(handler, clock, _NIGHT_START, 1, 2)
 
     await _tick(handler, clock, _at(7, 3))
 
     handler._write_rows.assert_awaited_once_with([(1,), (2,)])
+    # A write that landed first try says so: no transient retry held it.
+    (written,) = _written_logs(reports)
+    assert (written["channel"], written["rows"]) == (handler.name, 2)
+    assert written["after_retry"] is False
     handler._after_held_write.assert_awaited_once()
     assert state.handler(handler.name).write_count == 2
     assert handler._held == []
@@ -268,6 +287,7 @@ async def test_transient_failure_keeps_rows_and_retries_after_60s(handler, clock
     assert [(log["scope"], log["kind"]) for log in reports.retry_logs] == [
         (handler.name, "held_write_retry")
     ]
+    assert _written_logs(reports) == []  # nothing landed yet
 
     handler._write_rows.side_effect = _sum_rows
     await _tick(handler, clock, _at(7, 3, 59))
@@ -277,6 +297,10 @@ async def test_transient_failure_keeps_rows_and_retries_after_60s(handler, clock
 
     assert handler._write_rows.await_count == 2
     assert handler._write_rows.await_args.args[0] == [(1,), (2,), (3,)]
+    # The write that landed after the transient failure says so.
+    (written,) = _written_logs(reports)
+    assert (written["channel"], written["rows"]) == (handler.name, 3)
+    assert written["after_retry"] is True
     assert handler._retry_at is None
     assert handler._held == []
     assert metrics.write_count == 3
