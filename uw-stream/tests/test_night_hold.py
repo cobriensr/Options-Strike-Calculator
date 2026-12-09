@@ -543,6 +543,9 @@ async def test_drain_deadline_during_the_held_write_counts_rows_once(
 
     assert flushed == 0
     assert len(messages) == 1
+    # The base names the drain stage in the event's tags: the held write, not
+    # the base's idle / consumer_busy / final_flush.
+    assert messages[0][1]["tags"]["stage"] == "held_write"
     context = messages[0][1]["context"]
     assert context["held_rows"] == 3
     assert context["in_memory_batch"] == 0

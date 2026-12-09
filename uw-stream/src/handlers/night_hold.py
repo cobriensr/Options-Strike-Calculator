@@ -75,7 +75,17 @@ def _is_transient_write_error(exc: Exception) -> bool:
 
 
 class NightHoldHandler(Handler):
-    """A ``Handler`` that holds rows from 18:00 to 05:00 CT and writes them hourly."""
+    """A ``Handler`` that holds rows from 18:00 to 05:00 CT and writes them hourly.
+
+    ``_held`` has no size or age cap (R1): the clock bounds it. It grows only at
+    night, by what ``_flush`` holds (about 360 bars an hour for ``futures_trades``:
+    six roots, one bar a minute), and each hourly write, or the first tick after
+    05:00, empties it. A cap is left out by design (the spec's author's call):
+    every failed write is retried once a minute, or dropped and counted, so a cap
+    would only discard rows a retry could still write. An outage that keeps the
+    rows from landing lets the list grow past an hour; the 30-minute stuck warning
+    (``STUCK_WARNING_S``) reports that.
+    """
 
     def __init__(self, name: str) -> None:
         super().__init__(name)
@@ -248,6 +258,10 @@ class NightHoldHandler(Handler):
         and nothing else: the ContextVar reaches every task created inside the block.
         """
         flushed = await super()._drain_inner()
+        # The base left its stage at "final_flush"; a deadline event from here on
+        # says the held write was running (a Neon that is still waking), not a
+        # slow final flush.
+        self._drain_stage = "held_write"
         with db.connection_retry_only():
             await self._write_held(final=True)
         return flushed

@@ -140,6 +140,18 @@ Consequences worth knowing:
   loses none of it and only a crash loses the volume since the last save.
   Only the contracts whose count rose are sent. At most two sessions per
   root are kept in memory.
+- Between 18:00 and 05:00 CT (``night_window``) the completed bars are held
+  in memory instead of inserted, and the tally is not saved per minute, so
+  Neon can suspend. Both are written once an hour at minute 3: the bars in one
+  insert, then the tally (``NightHoldHandler``; spec
+  docs/superpowers/specs/2026-12-07-neon-overnight-sleep-design.md). Unsaved
+  tally volume marks that slot pending even when no bar completed. At 05:00
+  whatever is held is written by the next tick, and the day flushes write as
+  before. A clean shutdown writes the held bars and saves the tally, day or
+  night, retrying connection errors inside the drain deadline. A crash at
+  night loses up to an hour of bars and tally volume; the 12:00 UTC run of
+  ``backfill-futures-gaps`` refills the bars. The front-month calls (a decision,
+  a tally load) are unchanged and still run when a session is first seen.
 - ``write_attempted`` (bumped by ``_safe_flush`` with the incoming row
   count) counts per-trade prints while ``write_count`` counts emitted
   bars, so for this channel the two are not comparable and their ratio
@@ -160,8 +172,8 @@ from typing import Any, NamedTuple
 
 import db
 import futures_front_month as front_month
-from db import is_transient_db_error, single_attempt
-from handlers.base import Handler
+from db import is_transient_db_error
+from handlers.night_hold import NightHoldHandler
 from logger_setup import MALFORMED_PAYLOAD_LOG_INTERVAL_S, log, rate_limited_log
 from sentry_setup import capture_message
 from utils import timestamps
@@ -358,8 +370,13 @@ class _Tally:
         return any(v > self.saved.get(c, 0) for c, v in self.counts.items())
 
 
-class FuturesTradesHandler(Handler):
-    """futures_trades global firehose → futures_bars 1-minute OHLCV."""
+class FuturesTradesHandler(NightHoldHandler):
+    """futures_trades global firehose → futures_bars 1-minute OHLCV.
+
+    From 18:00 to 05:00 CT (``night_window``) the completed bars are held and
+    written once an hour, at minute 3, followed by the tally save (see
+    ``NightHoldHandler``); by day every flush writes as it always did.
+    """
 
     name = "futures_trades"
 
@@ -584,6 +601,11 @@ class FuturesTradesHandler(Handler):
         that has no decision yet is asked for (``_prepare``), leaving out the
         prints ``_ingest`` is about to drop as late. When minutes are emitted
         the tally is saved, so about once a minute while the market trades.
+
+        At night (``_holding``) the completed bars are held instead, and the
+        tally is neither saved nor inserted: the slot's write does both (see
+        ``_write_rows`` and ``_after_held_write``). Unsaved tally volume makes a
+        slot pending even when no bar completed. Returns 0 then.
         """
         rows = self._drop_stale(rows)
         await self._prepare(
@@ -594,18 +616,46 @@ class FuturesTradesHandler(Handler):
             self._ingest(row)
 
         completed = self._collect_completed()
+        if self._holding():
+            self._hold(completed)
+            if any(tally.dirty for tally in self._tally.values()):
+                self._mark_pending()
+            self._evict_old_sessions()
+            return 0
+
         if completed:
             await self._save_tally()
         self._evict_old_sessions()
         if not completed:
             return 0
 
+        return await self._write_rows(completed)
+
+    async def _write_rows(self, rows: list[tuple]) -> int:
+        """Insert bars into ``futures_bars`` and return how many the database took."""
         return await db.bulk_insert_ignore_conflict(
             table=_TABLE,
             columns=_COLUMNS,
-            rows=completed,
+            rows=rows,
             conflict_cols=_CONFLICT_COLS,
         )
+
+    async def _after_held_write(self) -> None:
+        """Save the tally right after the held bars, on the same wake.
+
+        The result is ignored. ``_save_tally`` never raises and cools a failed
+        save itself (30 to 120 s), and a failed save does not make this write due
+        again. A tally still unsaved is picked up by the next night flush, which
+        marks a slot pending, or by the first day flush that emits a minute.
+
+        It also runs once at a clean shutdown, day or night, after the base
+        drain's final flush and the held bars: the final flush saves only when a
+        minute completes, so without this a shutdown would lose the volume since
+        the last emitted minute. It runs inside ``db.connection_retry_only()``
+        (``NightHoldHandler._drain_inner``): at night the compute may still be
+        waking, and the drain deadline bounds the retries.
+        """
+        await self._save_tally()
 
     # ------------------------------------------------------------------
     # The session's tally and decision. None of these raises: a Neon outage
@@ -863,19 +913,6 @@ class FuturesTradesHandler(Handler):
                 self._decided.pop((product, day), None)
                 self._clear_cooling("load", product, day)
                 self._clear_cooling("decide", product, day)
-
-    async def _drain_inner(self) -> int:
-        """The base drain, then one save of the tally.
-
-        The final flush saves only when a minute completes, so without this a
-        clean shutdown loses the volume since the last emitted minute (under a
-        minute of it). One attempt, no retry (``single_attempt``): Railway's
-        SIGKILL comes at a fixed deadline. A failure is logged, never raised.
-        """
-        flushed = await super()._drain_inner()
-        with single_attempt():
-            await self._save_tally()
-        return flushed
 
     def _ingest(self, print_: _Print) -> None:
         """Fold one print into the accumulator (dedup, tally, OHLCV, flow)."""

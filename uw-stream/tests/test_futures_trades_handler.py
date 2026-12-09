@@ -32,6 +32,7 @@ import pytest
 
 import db
 import futures_front_month as front_month
+import night_window
 import sentry_setup
 from handlers import futures_trades as ft
 from handlers.futures_trades import (
@@ -43,6 +44,7 @@ from handlers.futures_trades import (
     _to_int,
 )
 from logger_setup import MALFORMED_PAYLOAD_LOG_INTERVAL_S
+from state import state
 from utils import timestamps
 
 # 2026-09-08T05:56:51.311Z — a real timestamp from the live probe.
@@ -99,9 +101,9 @@ class _FakeFront:
         self.hang_ensure: set[str] = set()
         self.hang_load: set[str] = set()
         self.hang_save = False
-        # ``db._single_attempt`` as each save saw it: True only inside the
+        # ``db._connection_retry_only`` as each save saw it: True only inside the
         # shutdown drain.
-        self.single_attempt_during_save: list[bool] = []
+        self.retry_only_during_save: list[bool] = []
         # What ``front_month.last_failure`` says about a root whose ensure_front
         # came back None: (kind, exception class name).
         self.failures: dict[str, tuple[str, str]] = {}
@@ -133,7 +135,7 @@ class _FakeFront:
     async def save_tally(self, rows) -> None:
         self.events.append("save")
         self.save_attempts += 1
-        self.single_attempt_during_save.append(db._single_attempt.get())
+        self.retry_only_during_save.append(db._connection_retry_only.get())
         if self.hang_save:
             await asyncio.Event().wait()
         if self.fail_save is not None:
@@ -2364,15 +2366,14 @@ class TestShutdown:
         assert front.saved_volume == {("ES", _D, "ESU6"): 7}
 
     @pytest.mark.asyncio
-    async def test_the_shutdown_save_is_a_single_attempt_and_a_steady_state_save_is_not(
-        self, handler, front
-    ):
-        """Railway SIGKILLs at a fixed deadline, so the drain's save must not
-        retry; the save at an emitted minute keeps the retry policy."""
+    async def test_the_shutdown_save_retries_connection_errors_only(self, handler, front):
+        """At night the shutdown save meets a Neon that may still be waking, so it
+        retries connection errors (``connection_retry_only``) inside the drain
+        deadline; the save at an emitted minute keeps the steady-state policy."""
         await _flush_capture(
             handler, [_print(size=4, trade_id=1), _print(executed_at=_BASE_MS + 60_000, trade_id=2)]
         )
-        assert front.single_attempt_during_save == [False]
+        assert front.retry_only_during_save == [False]
 
         await handler.enqueue(_print(executed_at=_BASE_MS + 60_100, size=3, trade_id=3))
         handler._stopped.set()
@@ -2380,7 +2381,7 @@ class TestShutdown:
             mock_db.bulk_insert_ignore_conflict = AsyncMock(return_value=0)
             await handler.drain()
 
-        assert front.single_attempt_during_save == [False, True]
+        assert front.retry_only_during_save == [False, True]
 
     @pytest.mark.asyncio
     async def test_a_save_that_fails_at_shutdown_does_not_raise(self, handler, front):
@@ -2400,6 +2401,318 @@ class TestShutdown:
         handler._stopped.set()
         await handler.drain()
         assert front.save_attempts == 0
+
+
+# ----------------------------------------------------------------------
+# 5e. The night window (18:00-05:00 CT): completed bars are held and written
+#     once an hour at minute 3, then the tally is saved. Clock: 01:10 CDT, so
+#     the first slot is 07:03Z.
+# ----------------------------------------------------------------------
+
+_NIGHT_START = datetime(2026, 9, 10, 6, 10, tzinfo=UTC)  # 01:10 CDT
+
+
+def _at(hour: int, minute: int, second: int = 0) -> datetime:
+    return datetime(2026, 9, 10, hour, minute, second, tzinfo=UTC)
+
+
+def _two_minutes(first_id: int = 1) -> list[dict]:
+    """A print in 05:56 (4 lots) and one in 05:57 (3 lots): the first minute
+    completes, the second stays open. The tally gains 7 lots."""
+    return [
+        _print(size=4, trade_id=first_id),
+        _print(executed_at=_BASE_MS + 60_000, size=3, trade_id=first_id + 1),
+    ]
+
+
+async def _night_flush(handler: FuturesTradesHandler, payloads: list[dict]) -> int:
+    """``_transform`` then ``_flush`` at the clock the test set (day or night).
+    The ``inserts`` fixture records what reaches the database."""
+    rows = [r for r in (handler._transform(p) for p in payloads) if r is not None]
+    return await handler._flush(rows)
+
+
+async def _tick(handler: FuturesTradesHandler, clock: list[datetime], when: datetime) -> None:
+    clock[0] = when
+    await handler._on_tick()
+
+
+@pytest.fixture
+def clock(monkeypatch) -> list[datetime]:
+    """``night_window.now``, set per test; starts at 01:10 CDT."""
+    now = [_NIGHT_START]
+    monkeypatch.setattr(night_window, "now", lambda: now[0])
+    return now
+
+
+@pytest.fixture
+def inserts(monkeypatch, front) -> list[dict]:
+    """Every ``bulk_insert_ignore_conflict`` call, in order: its keyword
+    arguments plus ``retry_only`` (``db._connection_retry_only`` as the call
+    saw it). Each call also lands in ``front.events`` as ``"insert"``, so the
+    order against the tally save is one list."""
+    calls: list[dict] = []
+
+    async def fake_insert(**kwargs) -> int:
+        front.events.append("insert")
+        calls.append({**kwargs, "rows": list(kwargs["rows"]), "retry_only": _retry_only()})
+        return len(kwargs["rows"])
+
+    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", fake_insert)
+    return calls
+
+
+def _retry_only() -> bool:
+    return db._connection_retry_only.get()
+
+
+def _bar_minutes(rows: list[tuple]) -> list[datetime]:
+    return [row[_C["ts"]] for row in rows]
+
+
+@pytest.fixture
+def empty_state():
+    """Start from an empty counters registry, so ``write_count`` and ``held_rows``
+    are this test's alone. A ``usefixtures`` fixture runs before the ``handler``
+    argument, which registers its row."""
+    state.handlers.clear()
+    yield
+    state.handlers.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("empty_state")
+class TestNightHold:
+    async def test_night_flush_holds_completed_bars(self, handler, front, clock, inserts):
+        assert await _night_flush(handler, _two_minutes()) == 0
+
+        assert inserts == []
+        assert _bar_minutes(handler._held) == [_BASE_MINUTE]
+        assert handler._held[0][_C["volume"]] == 4
+        assert front.save_attempts == 0  # the tally waits for the slot too
+        assert handler._due_at == _at(7, 3)
+        assert state.handler("futures_trades").held_rows == 1
+
+    async def test_night_slot_writes_bars_then_saves_the_tally(
+        self, handler, front, clock, inserts
+    ):
+        await _night_flush(handler, _two_minutes())
+        front.events.clear()
+
+        await _tick(handler, clock, _at(7, 2, 59))
+        assert front.events == []  # not due yet
+
+        await _tick(handler, clock, _at(7, 3))
+
+        assert front.events == ["insert", "save"]  # in that order
+        assert len(inserts) == 1
+        assert _bar_minutes(inserts[0]["rows"]) == [_BASE_MINUTE]
+        assert inserts[0]["table"] == "futures_bars"
+        assert inserts[0]["columns"] == _COLUMNS
+        assert inserts[0]["conflict_cols"] == ["symbol", "ts"]
+        assert front.saved_volume == {("ES", _D, "ESU6"): 7}
+        assert handler._held == []
+        assert state.handler("futures_trades").write_count == 1
+        assert handler._due_at is None
+
+        await _tick(handler, clock, _at(7, 4))
+        await _tick(handler, clock, _at(8, 3))
+        assert front.events == ["insert", "save"]  # nothing pending: no call
+
+    async def test_night_slot_saves_an_unsaved_tally_with_no_bars(
+        self, handler, front, clock, inserts
+    ):
+        """Prints only in the in-progress minute: nothing completed, yet the
+        tally has 4 unsaved lots, so the slot saves it and inserts nothing."""
+        await _night_flush(handler, [_print(size=4, trade_id=1)])
+        assert handler._held == []
+        assert handler._due_at == _at(7, 3)  # the dirty tally made a slot pending
+
+        await _tick(handler, clock, _at(7, 3))
+
+        assert inserts == []
+        assert front.saved_volume == {("ES", _D, "ESU6"): 4}
+
+        await _tick(handler, clock, _at(8, 3))
+        assert front.save_attempts == 1  # clean now: the next slot does nothing
+
+    async def test_a_failed_night_tally_save_waits_for_the_next_slot(
+        self, handler, front, clock, inserts
+    ):
+        await _night_flush(handler, _two_minutes())
+        front.fail_save = _blip()
+
+        await _tick(handler, clock, _at(7, 3))
+
+        assert len(inserts) == 1  # the bars landed; only the tally save failed
+        assert front.save_attempts == 1
+        assert front.saves == []
+        assert handler._due_at is None  # a failed save does not make a write due again
+
+        # Run the tally's own 30 s cooling out, so it is not what holds the
+        # retry back: the handler has to leave the save alone by itself.
+        _let_the_retry_after_run_out(handler)
+        await _tick(handler, clock, _at(7, 4))
+        assert front.save_attempts == 1
+
+        # New prints leave the tally with unsaved lots, which marks the next slot.
+        front.fail_save = None
+        clock[0] = _at(7, 30)
+        await _night_flush(handler, [_print(executed_at=_BASE_MS + 120_000, size=2, trade_id=3)])
+        assert handler._due_at == _at(8, 3)
+
+        _let_the_retry_after_run_out(handler)
+        await _tick(handler, clock, _at(8, 3))
+
+        assert front.save_attempts == 2
+        assert front.saved_volume == {("ES", _D, "ESU6"): 9}  # 4 + 3 + 2, all of it
+        assert [_bar_minutes(call["rows"]) for call in inserts] == [
+            [_BASE_MINUTE],
+            [_BASE_MINUTE + timedelta(minutes=1)],
+        ]
+
+    async def test_a_failed_night_insert_keeps_the_bars_and_the_tally_waits(
+        self, handler, front, clock, monkeypatch
+    ):
+        """A Neon that is still waking refuses the slot's insert: the bars stay
+        held, nothing counts as lost, and the tally is not saved ahead of them.
+        The retry 60 s later writes the bars, then saves the tally."""
+        await _night_flush(handler, _two_minutes())
+        insert = AsyncMock(side_effect=[ConnectionResetError("neon waking"), 1])
+        monkeypatch.setattr(db, "bulk_insert_ignore_conflict", insert)
+
+        await _tick(handler, clock, _at(7, 3))
+
+        assert insert.await_count == 1
+        assert _bar_minutes(handler._held) == [_BASE_MINUTE]
+        assert front.save_attempts == 0
+        assert state.handler("futures_trades").lost_rows == 0
+        assert handler._retry_at == _at(7, 4)
+
+        await _tick(handler, clock, _at(7, 4))
+
+        assert insert.await_count == 2
+        # The retry wrote the same bar the failed attempt had.
+        assert [_bar_minutes(call.kwargs["rows"]) for call in insert.await_args_list] == [
+            [_BASE_MINUTE],
+            [_BASE_MINUTE],
+        ]
+        assert handler._held == []
+        assert front.saved_volume == {("ES", _D, "ESU6"): 7}
+        assert state.handler("futures_trades").write_count == 1
+
+    async def test_a_dropped_night_insert_is_reported_and_the_tally_is_still_saved(
+        self, handler, front, clock, monkeypatch
+    ):
+        await _night_flush(handler, _two_minutes())
+        monkeypatch.setattr(
+            db, "bulk_insert_ignore_conflict", AsyncMock(side_effect=ValueError("bad row"))
+        )
+
+        with patch("handlers.night_hold.capture_exception") as capture:
+            await _tick(handler, clock, _at(7, 3))
+
+        capture.assert_called_once()
+        assert isinstance(capture.call_args.args[0], ValueError)
+        assert capture.call_args.kwargs["tags"]["stage"] == "held_write"
+        assert state.handler("futures_trades").lost_rows == 1
+        assert handler._held == []
+        assert front.saved_volume == {("ES", _D, "ESU6"): 7}  # the volume still counts
+
+    async def test_crossing_1800_starts_holding(self, handler, front, clock, inserts):
+        clock[0] = datetime(2026, 9, 10, 22, 59, tzinfo=UTC)  # 17:59 CDT
+
+        await _night_flush(handler, _two_minutes())
+
+        assert [_bar_minutes(call["rows"]) for call in inserts] == [[_BASE_MINUTE]]
+        assert front.events[-2:] == ["save", "insert"]  # the day order
+        assert handler._held == []
+
+        clock[0] = datetime(2026, 9, 10, 23, 0, tzinfo=UTC)  # 18:00 CDT
+        await _night_flush(handler, [_print(executed_at=_BASE_MS + 120_000, trade_id=3)])
+
+        assert len(inserts) == 1  # no insert: the 05:57 bar is held
+        assert _bar_minutes(handler._held) == [_BASE_MINUTE + timedelta(minutes=1)]
+
+    async def test_restart_at_night_decides_and_holds(self, handler, front, clock, inserts):
+        """A fresh process at night still asks for the session's contract and
+        loads the stored tally on its first print; it then holds the bars."""
+        front.stored[("ES", _D)] = {"ESU6": 100}
+
+        await _night_flush(handler, _two_minutes())
+
+        assert front.load_calls == [("ES", _D)]
+        assert front.ensure_calls == [("ES", _D)]
+        assert inserts == []
+        assert _bar_minutes(handler._held) == [_BASE_MINUTE]
+        assert _counts(handler) == {"ESU6": 107}  # the stored 100 and this run's 7
+
+    async def test_a_night_flush_still_evicts_old_sessions(self, handler, front, clock, inserts):
+        for day in range(3):
+            base = _BASE_MS + day * 86_400_000
+            await _night_flush(
+                handler,
+                [
+                    _print(executed_at=base, trade_id=day * 2),
+                    _print(executed_at=base + 60_000, trade_id=day * 2 + 1),
+                ],
+            )
+
+        assert inserts == []
+        assert ("ES", _D) not in handler._tally  # the oldest of three sessions is gone
+        assert len(handler._tally) == 2
+
+    async def test_crossing_0500_writes_everything_held(self, handler, front, clock, inserts):
+        clock[0] = datetime(2026, 9, 10, 9, 30, tzinfo=UTC)  # 04:30 CDT
+        await _night_flush(handler, _two_minutes())
+        clock[0] = datetime(2026, 9, 10, 9, 40, tzinfo=UTC)
+        await _night_flush(handler, [_print(executed_at=_BASE_MS + 120_000, trade_id=3)])
+        assert len(handler._held) == 2
+        assert handler._due_at == _at(10, 3)
+
+        await _tick(handler, clock, _at(9, 59, 58))  # 04:59:58, still night
+        assert inserts == []
+
+        await _tick(handler, clock, _at(10, 0))  # 05:00 CDT: the day
+
+        assert [_bar_minutes(call["rows"]) for call in inserts] == [
+            [_BASE_MINUTE, _BASE_MINUTE + timedelta(minutes=1)]
+        ]  # one insert of every held bar, not waiting for 05:03
+        assert front.saved_volume == {("ES", _D, "ESU6"): 8}
+        assert handler._held == []
+
+        # By day the next flush writes straight away again.
+        clock[0] = _at(10, 0, 2)
+        await _night_flush(handler, [_print(executed_at=_BASE_MS + 180_000, trade_id=4)])
+
+        assert len(inserts) == 2
+        assert _bar_minutes(inserts[1]["rows"]) == [_BASE_MINUTE + timedelta(minutes=2)]
+
+    async def test_drain_at_night_writes_the_final_bars_and_the_tally(
+        self, handler, front, clock, inserts
+    ):
+        await _night_flush(handler, _two_minutes())  # held: the 05:56 bar
+        await handler.enqueue(_print(executed_at=_BASE_MS + 120_000, size=2, trade_id=3))
+        await handler.enqueue(_print(executed_at=_BASE_MS + 180_000, size=1, trade_id=4))
+        handler._stopped.set()  # no consumer is running
+        front.events.clear()
+
+        assert await handler.drain() == 2  # the two prints the final flush took
+
+        # The final flush held the 05:57 and 05:58 bars; the drain wrote all
+        # three in one insert, then saved the tally (7 + 2 + 1 lots).
+        assert len(inserts) == 1
+        assert _bar_minutes(inserts[0]["rows"]) == [
+            _BASE_MINUTE,
+            _BASE_MINUTE + timedelta(minutes=1),
+            _BASE_MINUTE + timedelta(minutes=2),
+        ]
+        assert front.events[-2:] == ["insert", "save"]
+        assert front.save_attempts == 1
+        assert front.saved_volume == {("ES", _D, "ESU6"): 10}
+        assert inserts[0]["retry_only"] is True  # the compute may still be waking
+        assert front.retry_only_during_save == [True]
+        assert handler._held == []
 
 
 # ----------------------------------------------------------------------
