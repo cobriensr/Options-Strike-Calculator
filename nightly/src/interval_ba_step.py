@@ -22,8 +22,9 @@ The work list:
   it marks the day) is skipped and counted in `days_unavailable`, with one info line. No tape
   will land for it, so it would otherwise wait every night for good. It gets no
   `interval_ba_tape_days` row: if a tape does land (the marker deleted and the day re-landed,
-  or a tape put there by hand), the day is worked. A tape in R2 wins over the marker. The markers are listed once, only on a night a day has no tape; if that listing
-  fails (logged by class alone) every such day waits, as it did before the markers were read.
+  or a tape put there by hand), the day is worked. A tape in R2 wins over the marker. The
+  markers are listed once, only on a night a day has no tape; if that listing fails (logged by
+  class alone) every such day waits, as it did before the markers were read.
 - A day whose inserts were held (heal_day's `inserts_held`) keeps the marker heal_day wrote: a
   retry would hold again. Its health alert asks the owner to fix the settings or change the
   constants; deleting the marker then redoes the day.
@@ -243,6 +244,13 @@ def _unavailable_days(ctx: StepContext, days: Sequence[date], landed: set[date])
     The listing is a read of its own, so a failure of it (the client, the request) is not the
     step's: it is logged by class alone, and the result is empty, which makes every day with no
     tape wait, as it did before the markers were read.
+
+    The client is R2Store's, built by `make_client`: botocore's default timeouts (60 s to connect,
+    60 s to read) and retries, not the reader's 10 s connect timeout. An endpoint that stops
+    answering in the seconds between the reader's listing and this one can hold the call for
+    minutes before the failure is caught, and the days then find less than their budget left: the
+    step ends `partial` with all of them as `days_left`. Accepted: it takes an outage in that
+    window, and the next night starts over.
     """
     if all(day in landed for day in days):
         return set()
