@@ -2,7 +2,8 @@
 
 **Date:** 2026-12-09. **Decisions:** owner, 2026-12-08 ("yeah, lets do that"): a causal
 exit rule, bid pricing in the same recompute, and the before-and-after ticker list shown to
-the owner before anything is written. Source: the ML audit of 2026-12-07, finding L1.
+the owner before anything is written. Owner, 2026-12-09 ("yes, turn live updates on too"): the
+ticker list goes live again (Phase 3). Source: the ML audit of 2026-12-07, finding L1.
 
 ## Goal
 
@@ -40,7 +41,7 @@ against −3.5% for holding to the last trade. How much of that gap is hindsight
 Recomputing the values does **not** by itself change which tickers are hidden. The live list
 (`lottery_ticker_stats`) has been frozen since 2026-06-17, and the nightly refit of it only
 reports (`PROMOTE_TO_LIVE = false` in `api/cron/refit-lottery-ticker-stats.ts`). Turning it
-on is a second switch, so it is its own phase and its own owner decision.
+on is a second switch, so it is its own phase. The owner approved it on 2026-12-09.
 
 ## Non-goals
 
@@ -217,14 +218,14 @@ One message, with the flips first:
    no worse, the list is noise and the owner should know before it is switched on.
 4. **The numbers** for the rule against the comparisons above, with both entry prices.
 
-The owner then decides three things:
+The owner then decides two things:
 
 - **Which entry price** the value is measured from. This comes before the recompute, so the
   values change once. If it is the ask, this spec is amended before Phase 2.
 - **Recompute** (Phase 2).
-- **Switch the list on** (Phase 3). It re-sorts past alerts too, every night: the feed looks up
-  a ticker's current standing for old rows, so an alert from last month can appear, disappear
-  or change tier.
+
+Switching the list on (Phase 3) is already approved and isn't asked again. If "does hiding
+help?" comes back no, the message leads with that, so the owner can change the answer.
 
 **Files:** `scripts/enrich_lottery_outcomes.py`, `scripts/test_enrich_lottery_outcomes.py`,
 `scripts/lottery_exit_study.py` (new), `scripts/test_lottery_exit_study.py` (new).
@@ -338,13 +339,15 @@ fills it again.
 
 **Size:** one day, then two nights of watching.
 
-## Phase 3: switch the ticker list on (only if the owner says so)
+## Phase 3: switch the ticker list on (approved 2026-12-09)
+
+It runs as soon as Phase 2 is verified, never before: a run now would put rankings built on
+the hindsight values live.
 
 Back up `lottery_ticker_stats` to R2 first: the frozen list can't be rebuilt. Then set
 `PROMOTE_TO_LIVE = true` and rewrite the cron's header. From then on the list refreshes every
-weekday at 23:55 UTC (17:55 CT in winter, 18:55 in summer). It waits until Phase 2 is
-verified. `writeLiveTickerStats` already refuses a run that would clear more tickers than it
-keeps.
+weekday at 23:55 UTC (17:55 CT in winter, 18:55 in summer). `writeLiveTickerStats` already
+refuses a run that would clear more tickers than it keeps.
 
 **It changes more than tomorrow's feed.** The feed joins each alert to its ticker's current
 quintile, so every refresh re-tiers and re-hides past alerts. It also moves the tier 1 share
@@ -386,8 +389,8 @@ Check after the first run: the live list matches a fresh computation, and the da
 
 ## Open questions
 
-1. **Owner, at the gate:** recompute, and switch the list on? No default. Both wait for the
-   numbers.
+1. **Owner, at the gate:** recompute? No default. It waits for the numbers. (Switching the list
+   on was answered 2026-12-09: yes.)
 2. **Owner, at the gate:** measure returns from the recorded entry, or from the ask once the
    alert is on screen? Default: the recorded entry.
 3. **Owner, at the gate:** tickers with no row in the frozen list (about 35 of 86) can never be
