@@ -126,7 +126,7 @@ For the per-folder breakdown of `src/components/` and `src/utils/`, see the fold
                     ┌─── Schwab API (owner or guest; positions owner-only) ──────┐
                     │  /api/quotes → SPY, SPX, VIX, VIX1D, VIX9D, VVIX           │
                     │  /api/intraday → today OHLC + opening range                │
-                    │  /api/yesterday → yesterday's SPX OHLC                      │
+                    │  /api/yesterday → yesterday's SPX OHLC                     │
                     │  /api/chain → live 0DTE option chain deltas                │
                     │  /api/history → historical 5-min candles                   │
                     │  /api/positions → live SPX 0DTE positions (owner)          │
