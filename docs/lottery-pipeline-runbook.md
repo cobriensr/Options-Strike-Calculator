@@ -1,15 +1,14 @@
 # Lottery Pipeline Runbook
 
-Daily / weekly cadence for keeping the lottery_finder enrichment + research artifacts current. Last refreshed: 2026-11-21.
+Daily cadence for keeping the lottery_finder enrichment + research artifacts current. Last refreshed: 2026-12-10.
 
 ## TL;DR — what to run when
 
 | When                                                 | Command               | Time     |
 | ---------------------------------------------------- | --------------------- | -------- |
 | **Every trading evening** (after EOD CSV is on disk) | `make nightly update` | ~4–9 min |
-| **Once a week** (Sunday/Monday is fine)              | `make tune`           | ~25 min  |
 
-That's it. Anything else (`make refit`, `make enrich`, etc.) is also valid as a standalone, but the two lines above cover normal operation.
+That's it. Anything else (`make refit`, `make enrich`, etc.) is also valid as a standalone, but the line above covers normal operation.
 
 ## Daily flow
 
@@ -46,20 +45,6 @@ Six reports read the active weights version from the store, not the frozen JSON 
 
 `make nightly update` runs both in one shot. Use this; manual two-step is only useful when debugging.
 
-## Weekly flow
-
-### `make tune`
-
-Heavy parameter grid (84 combos × 63K fires) for the flow-inversion algorithm, per mode. Writes `docs/tmp/flow-inversion-tuning-{LATEST_DATE}.md`.
-
-**Why weekly, not daily**: a single new day adds ~5K fires to a ~63K-fire window (8% turnover). The optimization landscape doesn't move; running it daily burns 25 minutes for noise. Sunday or Monday morning is plenty.
-
-**When to run ad-hoc**:
-
-- After a major regime shift (e.g., VIX > 30 for a week, FOMC decision day, post-earnings cluster)
-- After 30+ days of new data have accumulated
-- If `feature_audit.py` shows the macro features inverting their effect (current finding: Q1 macro = best; if that flips, the underlying signal has changed and tuning may want to reconfirm)
-
 ## Outputs at a glance
 
 | Path                                                     | What                                                                                                                                                                                                                  | Lifespan                        |
@@ -68,7 +53,6 @@ Heavy parameter grid (84 combos × 63K fires) for the flow-inversion algorithm, 
 | `docs/tmp/lottery-exit-policy-search-{DATE}.md`          | 18 exit policies head-to-head                                                                                                                                                                                         | Per day                         |
 | `docs/tmp/lottery-feature-audit-{DATE}.md`               | Sharpe lift per feature on Tier 2+ subset                                                                                                                                                                             | Per day                         |
 | `docs/tmp/flow-inversion-timing-{DATE}.md`               | Per-ticker median time-to-inversion + distribution                                                                                                                                                                    | Per day                         |
-| `docs/tmp/flow-inversion-tuning-{DATE}.md`               | Per-mode parameter grid + held-out test                                                                                                                                                                               | Per weekly tune                 |
 | `docs/tmp/lottery-composite-candidates-{DATE}.md`        | Feature combinations that lift winners or losers beyond their best single feature                                                                                                                                     | Per day                         |
 | `docs/tmp/lottery-score-lineage-{DATE}.md`               | Per day-of-week attribution of each score component                                                                                                                                                                   | Per day                         |
 | `docs/tmp/takeit-drift-{DATE}.md`                        | TAKE-IT AUC and reliability drift over the enriched window                                                                                                                                                            | Per day                         |
@@ -91,7 +75,7 @@ Every run rewrites the past rows too, so read a trend, and a day-over-day change
 
 Drift signals to watch for over time:
 
-- T2+ Sharpe trending _down_ over multiple weeks → entry filter losing edge, run `make tune`
+- T2+ Sharpe trending _down_ over multiple weeks → entry filter losing edge, or the exit settings going stale (`scripts/lottery_exit_study.py` re-tests them on the landed sessions)
 - Top-3 tickers churning week-to-week → universe drift; the nightly refit builds a shadow candidate (promotion is off, so the live weights do not adapt on their own), worth eyeballing
 - `n_fires_today` collapsing → detector misfire (UW WS down, Vercel cron broken) — investigate
 
@@ -103,13 +87,12 @@ Drift signals to watch for over time:
 | Net-flow history missing for a day           | `fetch-net-flow-history` cron missed that day               | Run `scripts/backfill_net_flow_history.py --date YYYY-MM-DD`; `empty_tickers=41` in its `[backfill-flow]` log = UW down or key expired                                                                                                                                                                                                                                                                                                                                                                    |
 | `[enrich] unenriched fires: 0` immediately   | Vercel cron already ran and populated everything            | No-op — proceed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `[track] no enriched fires found`            | DB query returned 0 rows                                    | Ran before `enrich` — re-run `make update`                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `make tune` shows huge train/test Sharpe gap | Overfit (sample too small)                                  | Wait for more days, then re-tune                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | Day-over-day Sharpe jumps > 0.05             | Possible regime shift, enrichment glitch OR revised history | For a jump seen between two nights, compare the newest row of the two dated snapshots, then read the last two rows of tonight's file: if the jump is not there, it was revised history. The run's `[track] R of M earlier rows changed` shows R > 0 when past data was revised (outcomes re-enriched, a weights promotion) or a column was added. Otherwise check `lottery-feature-audit-{DATE}.md` ranking — if macro features dominate the same direction, regime is real; if they invert, suspect data |
 
 ## Where the moving parts live
 
 - **Pipeline scripts**: `scripts/` (Python, run via `ml/.venv/Scripts/python`; `ml/.venv/bin/python` on Linux/macOS)
 - **Score weights**: the `active` pointer in the store (`ml/src/lottery_weights.py` `load_pointer`; `api/_lib/lottery-weights-loader.ts`). The frozen seed is `ml/output/lottery_score_weights.json` → `api/_lib/lottery-weights-seed.ts`.
-- **Algorithm source-of-truth**: `api/_lib/flow-inversion.ts` + `api/_lib/lottery-exit-policies.ts`
-- **Python ports** (parity-tested via pytest): in `scripts/enrich_lottery_outcomes.py`
-- **Tests**: `scripts/test_enrich_lottery_outcomes.py` (33 cases, run via `ml/.venv/Scripts/pytest scripts/test_enrich_lottery_outcomes.py -q`)
+- **Flow-inversion exit**: Python only, no TypeScript twin, in `scripts/enrich_lottery_outcomes.py`. `simulate_flow_inversion` writes `realized_flow_inversion_pct` today. Its replacement is `simulate_rollover_exit`, run with the tested settings in `EXIT_SETTINGS` (spec: `docs/superpowers/specs/2026-12-09-lottery-exit-fix-design.md`; the study that chose them: `scripts/lottery_exit_study.py`).
+- **The other exit policies** (trail, hard stop, tier-50, peak ceiling): `api/_lib/lottery-exit-policies.ts` is the source of truth. Its Python port is in `scripts/enrich_lottery_outcomes.py` (parity-tested in `scripts/test_enrich_lottery_outcomes.py`); `ml/src/lottery_exit_policies.py` is a second copy that `enrich_silent_boom_outcomes.py` imports.
+- **Tests**: `scripts/test_enrich_lottery_outcomes.py` (run via `ml/.venv/Scripts/pytest scripts/test_enrich_lottery_outcomes.py -q`)

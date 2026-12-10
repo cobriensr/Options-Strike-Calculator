@@ -232,7 +232,7 @@ Coverage floors: global 90/80/90/90 (statements/branches/functions/lines); per f
 
 ### Backfill Scripts
 
-About 255 scripts in `scripts/` (plus `_lib/`, `ops/`, `eod-flow-analysis/` and `ws-canary/`): see [scripts/README.md](../scripts/README.md) for the categorical map. The nightly EOD flow pipeline is the root `Makefile` (`make nightly`, `make update`, `make tune`); `make help` lists its targets.
+About 255 scripts in `scripts/` (plus `_lib/`, `ops/`, `eod-flow-analysis/` and `ws-canary/`): see [scripts/README.md](../scripts/README.md) for the categorical map. The nightly EOD flow pipeline is the root `Makefile` (`make nightly`, `make update`); `make help` lists its targets.
 
 ---
 
