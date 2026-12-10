@@ -106,8 +106,11 @@ Every new feature, endpoint, hook, component, cron or pure utility ships with te
 
 1. **Implement.** Investigate and learn the existing patterns, write the failing test, then the code.
 2. **Verify.** Run `npm run review` and fix what fails before you report any task finished. Running tests on the files you touched is not enough: type and lint errors from a change often surface in other files. If it still fails after 2 fix attempts, go on to step 3 with the failure details.
-3. **Review.** Launch a `code-reviewer` subagent for fresh eyes. It returns `pass`, `continue` or `refactor`. Skip it for single-line config changes, typos, comment edits, and changes that only touch `.md` files, `.json` config or `ml/` scripts.
-4. **Act.** `pass`: commit. `continue`: apply the feedback, re-verify and re-review; don't start over. `refactor`: a subagent reverts the work without reimplementing it, then restart at step 1 with the feedback. After 3 iterations, commit what you have and say what's unresolved.
+3. **Review.** Launch a `code-reviewer` subagent for fresh eyes. It returns `pass`, `continue` or `refactor`. What the change touches sets the tier:
+   - **None:** single-line config changes, typos, comment edits, and changes that only touch `.md` files, `.json` config or `ml/` scripts.
+   - **Light:** only tests, or at most three other code files that are all frontend. Frontend means under `src/`, except `src/main.tsx`, the service worker, files `api/` compiles (`API_COMPILED_SRC` in `eslint.config.ts`) and code that computes a number the owner trades on. Run the review once, on Sonnet, and fix what it finds. Review again only if it marked an issue `important` or worse.
+   - **Full:** everything else, and anything you're unsure about. Review again until it returns `pass`.
+4. **Act.** `pass`: commit. `continue`: apply the feedback, re-verify, and re-review as the tier says; don't start over. `refactor`: a subagent reverts the work without reimplementing it, then restart at step 1 with the feedback. After 3 iterations, commit what you have and say what's unresolved.
 
 **Commit gate.** `.githooks/pre-commit` blocks a Claude commit that the last passing `npm run review` didn't cover, and says why. Re-run the review and commit again. Specs: `docs/superpowers/specs/commit-gate-2026-10-28.md`, `gate-lock-2026-11-21.md` and `2026-12-04-gate-tiers-design.md` in the same folder.
 
