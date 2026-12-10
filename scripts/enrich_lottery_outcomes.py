@@ -544,9 +544,11 @@ _US_PER_MIN = 60_000_000
 
 @dataclass(frozen=True)
 class ExitSettings:
-    """The rule's knobs. The defaults are the spec's table; the study tunes
-    them. window_min and persist_min count minutes, grace_min is minutes
-    after the alert, drop_ratio is a share of the flow's range so far."""
+    """The rule's knobs. The field defaults are the spec's table and stay
+    fixed (the tests and the study's grid rely on them); the tuned values
+    live in EXIT_SETTINGS. window_min and persist_min count minutes,
+    grace_min is minutes after the alert, drop_ratio is a share of the
+    flow's range so far."""
 
     window_min: int = 5
     persist_min: int = 3
@@ -721,6 +723,8 @@ def exit_from_cumulative(
     can't be sold into, so the seller waits). No signal, or no such quote:
     hold, at the bid of the last usable quote from entry_ts to eod_ts, where a
     zero bid is a 100% loss. No usable quote in that stretch: no value.
+
+    entry_price must pass usable_entry: the return divides by it.
     """
     # The alert cannot be on screen before it is entered: a signal before the
     # entry would sell something not yet bought.
@@ -763,7 +767,9 @@ def simulate_rollover_exit(
     inserted_at: datetime,
     settings: ExitSettings = EXIT_SETTINGS,
 ) -> RolloverExit:
-    """The new exit for one fire. See exit_from_cumulative for the sale."""
+    """The new exit for one fire. See exit_from_cumulative for the sale.
+
+    entry_price must pass usable_entry: the return divides by it."""
     minute0, cum = cumulative_flow(flow, trigger_ts)
     return exit_from_cumulative(
         quotes, minute0, cum, entry_price, entry_ts,

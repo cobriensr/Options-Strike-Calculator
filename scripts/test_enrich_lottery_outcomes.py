@@ -703,6 +703,12 @@ def test_the_close_is_inclusive():
     check(run_exit(rows((10, 300)), quotes), 10.0, ct(15, 0), 'held_no_signal')
 
 
+def test_a_quote_at_exactly_the_entry_counts():
+    # The entry print is the first quote the hold can use: the window opens at E.
+    res = run_exit(rows((10, 300)), [quote(T, 1.30)])
+    check(res, 30.0, T, 'held_no_signal', None)
+
+
 def test_only_quotes_before_the_entry():
     res = run_exit(DECLINE, [quote(ct(9, 59), 1.00)])
     # The flow still signalled; only the price is missing.
