@@ -10,9 +10,12 @@ DuckDB connection. Run:
 
 from __future__ import annotations
 
+import gc
 import inspect
 import json
+import shutil
 import sys
+import weakref
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -1054,3 +1057,1717 @@ def test_the_flow_window_is_the_one_load_matched_flow_reads():
         assert clause in ours
     assert 'net_call_prem' in ours
     assert 'net_put_prem' in ours
+
+
+# ══ The checks and the tuning ═══════════════════════════════════════════════
+
+# ── A written study day ─────────────────────────────────────────────────────
+
+SIDES = ('C', 'P')
+FIRE_TIMES = ('trigger_time_ct', 'entry_time_ct', 'inserted_at')
+
+
+@pytest.fixture(autouse=True)
+def keep_the_loader_state(monkeypatch):
+    """prepare_day points the production loader at the study's folder with
+    configure_archive, which sets module state; put it back after every test."""
+    for name in ('PARQUET_DIR', 'PARQUET_FILE_PATTERN', 'SOURCE_TAG'):
+        monkeypatch.setattr(enrich, name, getattr(enrich, name))
+
+
+def ct(day: str, hour: int, minute_: int = 0, second: int = 0) -> datetime:
+    """A Central wall-clock time on `day`, as an aware UTC datetime."""
+    year, month, dom = (int(part) for part in day.split('-'))
+    return datetime(year, month, dom, hour, minute_, second, tzinfo=CT).astimezone(UTC)
+
+
+def fire_row(
+    fire_id: int,
+    *,
+    day: str = DAY,
+    ticker: str = 'TSLA',
+    side: str = 'C',
+    chain: str | None = None,
+    trigger: datetime | None = None,
+    lag: timedelta = timedelta(seconds=5),
+    entry_price: float = 1.25,
+    stored: float | None = None,
+    source: str | None = None,
+    version: int | None = None,
+    **extra,
+) -> dict:
+    """One lottery_finder_fires row as the `neon` command writes it."""
+    trigger = trigger or ct(day, 10, 0)
+    return {
+        'id': fire_id,
+        'date': day,
+        'underlying_symbol': ticker,
+        'option_chain_id': chain or f'{ticker}-{fire_id}',
+        'option_type': side,
+        'strike': 400.0,
+        'expiry': day,
+        'trigger_time_ct': trigger,
+        'entry_time_ct': trigger + timedelta(seconds=1),
+        'inserted_at': trigger + lag,
+        'entry_price': entry_price,
+        'score': 14,
+        'direction_gated': False,
+        'realized_flow_inversion_pct': np.nan if stored is None else stored,
+        'inversion_source': source,
+        'inversion_version': version,
+        **extra,
+    }
+
+
+def fires_frame(rows: list[dict]) -> pd.DataFrame:
+    frame = pd.DataFrame(rows)
+    for column in FIRE_TIMES:
+        frame[column] = pd.to_datetime(frame[column], utc=True).astype('datetime64[us, UTC]')
+    for column in ('id', 'score', 'inversion_version'):
+        frame[column] = frame[column].astype('Int64')
+    frame['inversion_source'] = frame['inversion_source'].astype('str')
+    return frame.astype(
+        {
+            'strike': 'float64',
+            'entry_price': 'float64',
+            'realized_flow_inversion_pct': 'float64',
+            'direction_gated': 'bool',
+        }
+    )
+
+
+def flow_frame(rows: list[tuple]) -> pd.DataFrame:
+    """(ticker, 'C' | 'P', ts, value) rows, typed as the `neon` command writes them."""
+    frame = pd.DataFrame(rows, columns=['ticker', 'option_type', 'ts', 'value'])
+    frame['ts'] = pd.to_datetime(frame['ts'], utc=True).astype('datetime64[us, UTC]')
+    return frame.astype({'value': 'float64'})
+
+
+def prints_frame(chain: str, times: list[datetime], bid, ask) -> pd.DataFrame:
+    """One contract's prints as the extracted tape holds them (price = the ask)."""
+    stamps = pd.Series(pd.to_datetime(times, utc=True)).astype('datetime64[us, UTC]')
+    return pd.DataFrame(
+        {
+            'executed_at': stamps,
+            'option_chain_id': chain,
+            'price': np.asarray(ask, dtype='float64'),
+            'canceled': False,
+            'nbbo_bid': np.asarray(bid, dtype='float64'),
+            'nbbo_ask': np.asarray(ask, dtype='float64'),
+            'size': 1.0,
+        }
+    )
+
+
+def legacy_prints(prints: pd.DataFrame) -> pa.Table:
+    """The same prints in the January-April layout: decimal128 numerics and
+    naive UTC times."""
+    decimals = pa.decimal128(18, 4)
+
+    def money(column: str):
+        return pa.array([Decimal(f'{v:.4f}') for v in prints[column]], type=decimals)
+
+    return pa.table(
+        {
+            'executed_at': pa.array(
+                [t.to_pydatetime().replace(tzinfo=None) for t in prints['executed_at']],
+                type=pa.timestamp('us'),
+            ),
+            'option_chain_id': pa.array(prints['option_chain_id'].tolist()),
+            'price': money('price'),
+            'canceled': pa.array(prints['canceled'].tolist()),
+            'nbbo_bid': money('nbbo_bid'),
+            'nbbo_ask': money('nbbo_ask'),
+            'size': pa.array([Decimal(int(v)) for v in prints['size']], type=pa.decimal128(18, 0)),
+        }
+    )
+
+
+def write_day(out_dir: Path, day: str, written, *, legacy: bool = False) -> None:
+    """The three files the study holds for a date."""
+    study.write_parquet_atomic(written.fires, study.fires_path(out_dir, day))
+    study.write_parquet_atomic(written.flow, study.flow_path(out_dir, day))
+    if legacy:
+        path = study.tape_path(out_dir, day)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(legacy_prints(written.prints), path)
+    else:
+        study.write_parquet_atomic(written.prints, study.tape_path(out_dir, day))
+
+
+def random_day(
+    day: str,
+    seed: int,
+    *,
+    n_fires: int = 12,
+    tickers: tuple[str, ...] = ('TSLA', 'NVDA'),
+    first_id: int = 1,
+    flat_flow: bool = False,
+    rising: tuple[str, ...] = (),
+    stored: bool = False,
+    tagged: bool = True,
+) -> SimpleNamespace:
+    """A small day: net flow that waves up and down for each ticker and side,
+    one contract per fire with a random-walk quote every minute, a fire every
+    seven minutes from 09:00 CT, and every fifth fire rebuilt two hours late.
+
+    With `stored`, each fire carries the value today's rule gives it (tagged
+    fulltape version 1 when `tagged`), computed here from the in-memory frames.
+    Prices are rounded to four places so the legacy decimal layout is exact.
+    `flat_flow` makes every flow zero; the `rising` tickers' flow only climbs."""
+    rng = np.random.default_rng(seed)
+    stamps = [ct(day, 8, 30) + timedelta(minutes=i) for i in range(390)]
+    flows: dict[tuple[str, str], list[tuple[datetime, float]]] = {}
+    for ticker in tickers:
+        for side in SIDES:
+            period, phase = rng.uniform(90, 220), rng.uniform(0, 2 * np.pi)
+            wave = 2e5 * np.sin(2 * np.pi * np.arange(390) / period + phase)
+            values = wave + rng.normal(0, 4e4, 390)
+            if flat_flow:
+                values = np.zeros(390)
+            if ticker in rising:  # only ever buying: it never rolls over
+                values = np.full(390, 1e5)
+            flows[(ticker, side)] = list(zip(stamps, values.tolist(), strict=True))
+    flow = flow_frame(
+        [(t, s, ts, v) for (t, s), series in flows.items() for ts, v in series]
+    )
+    times = [ct(day, 8, 30) + timedelta(seconds=60 * i) for i in range(396)]  # to 15:05 CT
+    rows, chains = [], []
+    for i in range(n_fires):
+        fire_id = first_id + i
+        ticker = tickers[i % len(tickers)]
+        side = SIDES[(i // len(tickers)) % 2]
+        chain = f'{ticker}{day.replace("-", "")}{side}{fire_id:05d}'
+        mid = np.clip(1.5 + np.cumsum(rng.normal(0, 0.04, len(times))), 0.3, None)
+        prints = prints_frame(chain, times, np.round(mid - 0.02, 4), np.round(mid + 0.02, 4))
+        trigger = ct(day, 9, 0) + timedelta(minutes=7 * i)
+        entry_price = float(
+            prints.loc[prints['executed_at'] >= trigger + timedelta(seconds=1), 'price'].iloc[0]
+        )
+        value = None
+        if stored:
+            value, _, _ = enrich.simulate_flow_inversion(
+                enrich.resample_minute_mid(prints), flows[(ticker, side)], entry_price, trigger
+            )
+        rows.append(
+            fire_row(
+                fire_id,
+                day=day,
+                ticker=ticker,
+                side=side,
+                chain=chain,
+                trigger=trigger,
+                lag=timedelta(hours=2) if i % 5 == 4 else timedelta(seconds=5),
+                entry_price=entry_price,
+                stored=value,
+                source='fulltape' if stored and tagged else None,
+                version=1 if stored and tagged else None,
+            )
+        )
+        chains.append(prints)
+    return SimpleNamespace(
+        fires=fires_frame(rows),
+        flow=flow,
+        prints=pd.concat(chains, ignore_index=True),
+        flows=flows,
+    )
+
+
+# ── first_entries ───────────────────────────────────────────────────────────
+
+
+def entry_ids(rows: list[dict]) -> list[int]:
+    return sorted(study.first_entries(fires_frame(rows))['id'].tolist())
+
+
+def test_first_entries_keeps_the_earliest_trigger_of_a_contract():
+    # `alert_seq` says the 11:00 fire came first; the trigger time is what counts.
+    rows = [
+        fire_row(3, chain='A', trigger=ct(DAY, 11, 0), alert_seq=1),
+        fire_row(7, chain='A', trigger=ct(DAY, 10, 0), alert_seq=2),
+        fire_row(9, chain='B', trigger=ct(DAY, 10, 30), alert_seq=1),
+    ]
+    assert entry_ids(rows) == [7, 9]
+
+
+def test_first_entries_passes_over_a_rebuilt_fire():
+    rows = [
+        # The 10:00 fire was inserted two days late: nobody could have traded it.
+        fire_row(1, chain='A', trigger=ct(DAY, 10, 0), lag=timedelta(days=2)),
+        fire_row(2, chain='A', trigger=ct(DAY, 11, 0)),
+        fire_row(3, chain='B', trigger=ct(DAY, 10, 0), lag=timedelta(days=2)),
+    ]
+    assert entry_ids(rows) == [2]  # chain B has no live fire, so no entry
+
+
+def test_first_entries_draws_the_live_line_at_thirty_minutes():
+    rows = [
+        fire_row(1, chain='A', lag=timedelta(minutes=30)),
+        fire_row(2, chain='B', lag=timedelta(minutes=30, seconds=1)),
+        fire_row(3, chain='C', lag=timedelta(seconds=-1)),  # inserted just before its trigger
+    ]
+    assert entry_ids(rows) == [1, 3]
+    # The same line the rule's own test uses.
+    for row in rows:
+        live = enrich.is_live_fire(row['trigger_time_ct'], row['inserted_at'])
+        assert (row['id'] in (1, 3)) == live
+
+
+def test_first_entries_keeps_a_contract_on_each_of_its_dates():
+    next_day = '2026-05-21'
+    rows = [
+        fire_row(1, chain='A', trigger=ct(DAY, 10, 0)),
+        fire_row(2, chain='A', trigger=ct(next_day, 10, 0), day=next_day),
+        fire_row(3, chain='A', trigger=ct(next_day, 12, 0), day=next_day),
+    ]
+    assert entry_ids(rows) == [1, 2]
+
+
+def test_first_entries_come_back_in_id_order():
+    rows = [
+        fire_row(5, chain='A'),
+        fire_row(2, chain='B'),
+        fire_row(9, chain='C'),
+    ]
+    got = study.first_entries(fires_frame(rows))
+
+    assert got['id'].tolist() == [2, 5, 9]
+    assert got.index.tolist() == [0, 1, 2]
+
+
+def test_first_entries_of_nothing_is_empty():
+    empty = fires_frame([fire_row(1)]).iloc[0:0]
+    assert study.first_entries(empty).empty
+
+
+# ── prepare_day ─────────────────────────────────────────────────────────────
+
+
+def small_day(fires: list[dict], flow_rows: list[tuple], chains: list[str]) -> SimpleNamespace:
+    times = [ct(DAY, 9, 0) + timedelta(minutes=i) for i in range(400)]
+    prints = pd.concat(
+        [prints_frame(c, times, [1.0] * len(times), [1.1] * len(times)) for c in chains],
+        ignore_index=True,
+    )
+    return SimpleNamespace(
+        fires=fires_frame(fires), flow=flow_frame(flow_rows), prints=prints
+    )
+
+
+def test_prepare_day_names_what_it_leaves_out(tmp_path):
+    flow_rows = [('TSLA', 'C', ct(DAY, 10, 1) + timedelta(minutes=i), 100.0) for i in range(30)]
+    written = small_day(
+        [
+            fire_row(1, chain='PRICED'),
+            fire_row(2, chain='NOT-IN-THE-TAPE'),
+            fire_row(3, chain='ZERO-ENTRY', entry_price=0.0),
+            fire_row(4, chain='NO-PUT-FLOW', side='P'),
+            # No chain and no flow: no_chain comes first.
+            fire_row(5, chain='NOT-IN-THE-TAPE-EITHER', side='P'),
+            # A bad entry and no flow: bad_entry comes before input_missing.
+            fire_row(6, chain='ZERO-ENTRY-NO-FLOW', side='P', entry_price=0.0),
+            fire_row(7, chain='NAN-ENTRY', entry_price=np.nan),
+            fire_row(8, chain='NEGATIVE-ENTRY', entry_price=-1.0),
+            # No chain and a bad entry: no_chain comes before bad_entry.
+            fire_row(9, chain='NOT-IN-THE-TAPE-ZERO-ENTRY', entry_price=0.0),
+        ],
+        flow_rows,
+        ['PRICED', 'ZERO-ENTRY', 'NO-PUT-FLOW', 'ZERO-ENTRY-NO-FLOW', 'NAN-ENTRY', 'NEGATIVE-ENTRY'],
+    )
+    write_day(tmp_path, DAY, written)
+
+    inputs, left_out = study.prepare_day(tmp_path, DAY, written.fires)
+
+    assert [f.id for f in inputs] == [1]
+    assert left_out == {
+        2: 'no_chain',
+        3: 'bad_entry',
+        4: 'input_missing',
+        5: 'no_chain',
+        6: 'bad_entry',
+        7: 'bad_entry',
+        8: 'bad_entry',
+        9: 'no_chain',
+    }
+
+
+def test_prepare_day_holds_what_the_rule_needs(tmp_path):
+    written = random_day(DAY, seed=1, n_fires=3)
+    write_day(tmp_path, DAY, written)
+
+    inputs, left_out = study.prepare_day(tmp_path, DAY, written.fires)
+
+    assert left_out == {}
+    for f, row in zip(inputs, written.fires.itertuples(), strict=True):
+        assert (f.id, f.date) == (row.id, DAY)
+        assert f.trigger_ts == row.trigger_time_ct.to_pydatetime()
+        assert f.entry_ts == row.entry_time_ct.to_pydatetime()
+        assert f.inserted_at == row.inserted_at.to_pydatetime()
+        assert f.entry_price == row.entry_price
+        minute0, cum = enrich.cumulative_flow(
+            written.flows[(row.underlying_symbol, row.option_type)], f.trigger_ts
+        )
+        assert f.minute0 == minute0
+        np.testing.assert_array_equal(f.cum, cum)
+        assert len(f.quotes.at) == len(written.prints[written.prints['option_chain_id'] == row.option_chain_id])
+
+
+def test_the_flow_file_need_not_be_in_time_order(tmp_path):
+    # Today's rule sums the flow in the order it is given, so the study sorts it.
+    written = random_day(DAY, seed=7, n_fires=6, stored=True)
+    shuffled = written.flow.sample(frac=1.0, random_state=1).reset_index(drop=True)
+    write_day(tmp_path, DAY, written)
+    study.write_parquet_atomic(shuffled, study.flow_path(tmp_path, DAY))
+
+    replay = study.replay_day(tmp_path, DAY, written.fires)
+
+    assert replay['match'].all()
+    assert replay['stored'].notna().sum() >= 4
+
+
+def test_prepare_day_shares_one_contracts_quotes(tmp_path):
+    written = random_day(DAY, seed=1, n_fires=2)
+    # Two fires on one contract.
+    written.fires.loc[1, 'option_chain_id'] = written.fires.loc[0, 'option_chain_id']
+    write_day(tmp_path, DAY, written)
+
+    first, second = study.prepare_day(tmp_path, DAY, written.fires)[0]
+
+    assert first.quotes is second.quotes
+
+
+def test_prepare_day_of_no_fires_reads_nothing(tmp_path):
+    inputs, left_out = study.prepare_day(tmp_path, DAY, fires_frame([fire_row(1)]).iloc[0:0])
+
+    assert (inputs, left_out) == ([], {})
+
+
+def test_prepare_day_without_its_files_fails_by_name(tmp_path):
+    written = random_day(DAY, seed=1, n_fires=2)
+    study.write_parquet_atomic(written.flow, study.flow_path(tmp_path, DAY))
+
+    # The production loader would sys.exit; the study raises something it can report.
+    with pytest.raises(FileNotFoundError, match=DAY):
+        study.prepare_day(tmp_path, DAY, written.fires)
+
+    study.write_parquet_atomic(written.prints, study.tape_path(tmp_path, DAY))
+    study.flow_path(tmp_path, DAY).unlink()
+    with pytest.raises(FileNotFoundError, match=DAY):
+        study.prepare_day(tmp_path, DAY, written.fires)
+
+
+@pytest.mark.parametrize('legacy', [False, True], ids=['current', 'legacy_decimal'])
+def test_prepare_day_reads_the_tape_through_the_production_loader(tmp_path, legacy):
+    written = random_day(DAY, seed=2, n_fires=4)
+    write_day(tmp_path, DAY, written, legacy=legacy)
+
+    inputs, left_out = study.prepare_day(tmp_path, DAY, written.fires)
+
+    assert left_out == {}
+    for f, row in zip(inputs, written.fires.itertuples(), strict=True):
+        mine = written.prints[written.prints['option_chain_id'] == row.option_chain_id]
+        np.testing.assert_allclose(f.quotes.bid, mine['nbbo_bid'].to_numpy())
+        np.testing.assert_allclose(f.quotes.ask, mine['nbbo_ask'].to_numpy())
+
+
+# ── price ───────────────────────────────────────────────────────────────────
+
+THE_DEFAULTS = enrich.ExitSettings()
+A_WIDE_ONE = enrich.ExitSettings(10, 5, 0.2, 15, False)
+A_STRICT_ONE = enrich.ExitSettings(10, 5, 0.3, 30, False)
+
+
+def same_instant(got, want: datetime | None) -> bool:
+    return pd.isna(got) if want is None else got == want
+
+
+def test_price_is_the_production_rule(tmp_path):
+    # AAPL only ever buys, so its fires hold to the close.
+    written = random_day(
+        DAY, seed=3, n_fires=14, tickers=('TSLA', 'NVDA', 'AAPL'), rising=('AAPL',)
+    )
+    write_day(tmp_path, DAY, written)
+    inputs, left_out = study.prepare_day(tmp_path, DAY, written.fires)
+    assert left_out == {}
+    # The oracle goes round prepare_day: the loader, usable_quotes and the
+    # one-call rule, fire by fire.
+    enrich.configure_archive(tmp_path / 'tape', 'fulltape')
+    chains = enrich.load_parquet_chain_index(
+        DAY, set(written.fires['option_chain_id']), include_nbbo=True
+    )
+
+    statuses = set()
+    for settings in (THE_DEFAULTS, A_WIDE_ONE, A_STRICT_ONE):
+        priced = study.price(inputs, settings)
+        assert priced['id'].tolist() == written.fires['id'].tolist()
+        for got, row in zip(priced.itertuples(), written.fires.itertuples(), strict=True):
+            want = enrich.simulate_rollover_exit(
+                enrich.usable_quotes(chains[row.option_chain_id]),
+                written.flows[(row.underlying_symbol, row.option_type)],
+                row.entry_price,
+                row.trigger_time_ct.to_pydatetime(),
+                row.entry_time_ct.to_pydatetime(),
+                row.inserted_at.to_pydatetime(),
+                settings,
+            )
+            statuses.add(want.status)
+            assert got.date == DAY
+            assert got.status == want.status
+            assert got.pct == pytest.approx(want.pct, abs=1e-9)
+            assert same_instant(got.signal_ts, want.signal_ts)
+            assert same_instant(got.exit_ts, want.exit_ts)
+    # Not a vacuous comparison: across the settings the day has sales and holds.
+    assert 'sold' in statuses
+    assert statuses - {'sold'}
+
+
+def test_price_of_nothing_is_an_empty_frame_with_the_columns():
+    priced = study.price([], THE_DEFAULTS)
+
+    assert priced.empty
+    assert list(priced.columns) == ['id', 'date', 'pct', 'status', 'signal_ts', 'exit_ts']
+
+
+def test_price_gives_no_value_to_a_fire_with_no_usable_quote(tmp_path):
+    written = random_day(DAY, seed=4, n_fires=2)
+    written.prints.loc[written.prints['option_chain_id'] == written.fires.loc[0, 'option_chain_id'], 'nbbo_bid'] = 5.0
+    write_day(tmp_path, DAY, written)
+    inputs, _ = study.prepare_day(tmp_path, DAY, written.fires)
+
+    priced = study.price(inputs, THE_DEFAULTS)
+
+    first, second = priced.itertuples()
+    assert first.status == 'no_usable_quote'  # a bid above the ask is no quote
+    assert np.isnan(first.pct)
+    assert pd.isna(first.exit_ts)
+    assert second.status != 'no_usable_quote'
+    assert np.isfinite(second.pct)
+
+
+# ── price at the ask ────────────────────────────────────────────────────────
+
+
+def ask_fire(
+    fire_id: int,
+    *,
+    lag: timedelta,
+    until: int = 60,
+    crossed: int | None = None,
+) -> study.FireInputs:
+    """A fire triggered at 10:00 CT on flow that climbs for five minutes and
+    then falls: the default rule signals at the end of minute 12 (10:13:00).
+    A quote every 30 seconds from 10:00:00, number i with ask 2.0 + 0.1 i and
+    bid 0.2 under it, through number `until`; number `crossed` has its bid
+    above its ask."""
+    trigger = ct(DAY, 10, 0)
+    flow = [(ct(DAY, 10, 1) + timedelta(minutes=i), 100.0 if i < 5 else -50.0) for i in range(40)]
+    minute0, cum = enrich.cumulative_flow(flow, trigger)
+    times = [trigger + timedelta(seconds=30 * i) for i in range(until + 1)]
+    ask = np.round(2.0 + 0.1 * np.arange(until + 1), 4)
+    bid = ask - 0.2
+    if crossed is not None:
+        bid[crossed] = ask[crossed] + 1.0
+    quotes = enrich.usable_quotes(prints_frame('X', times, bid, ask))
+    return study.FireInputs(
+        id=fire_id,
+        date=DAY,
+        quotes=quotes,
+        minute0=minute0,
+        cum=cum,
+        trigger_ts=trigger,
+        entry_ts=trigger + timedelta(seconds=1),
+        entry_price=2.0,
+        inserted_at=trigger + lag,
+    )
+
+
+def test_price_at_the_ask_of_a_rebuilt_fire_starts_from_its_entry():
+    rebuilt = ask_fire(1, lag=timedelta(hours=2))
+
+    got = study.price([rebuilt], THE_DEFAULTS, at_ask=True).iloc[0]
+
+    # S is E = 10:00:01, so the entry is the next quote, number 1 at 10:00:30,
+    # ask 2.1. The signal at 10:13:00 sells at the bid of quote 26: 4.6 - 0.2.
+    assert got.status == 'sold'
+    assert got.signal_ts == ct(DAY, 10, 13)
+    assert got.exit_ts == ct(DAY, 10, 13)
+    assert got.pct == pytest.approx((4.4 - 2.1) / 2.1 * 100)
+
+
+def test_price_at_the_ask_of_a_live_fire_starts_from_when_it_reached_the_screen():
+    live = ask_fire(1, lag=timedelta(minutes=25), crossed=50)
+
+    got = study.price([live], THE_DEFAULTS, at_ask=True).iloc[0]
+
+    # S is inserted_at = 10:25:00. Quote 50 there is crossed, so the entry is
+    # quote 51 at 10:25:30, ask 7.1, and that moment is both E and S: the
+    # signal can come no sooner than the end of minute 25 (10:26:00), and it
+    # sells at the bid of quote 52 (7.2 - 0.2). No sale comes before the entry.
+    assert got.status == 'sold'
+    assert got.signal_ts == ct(DAY, 10, 26)
+    assert got.exit_ts == ct(DAY, 10, 26)
+    assert got.exit_ts >= ct(DAY, 10, 25, 30)
+    assert got.pct == pytest.approx((7.0 - 7.1) / 7.1 * 100)
+
+
+def test_price_at_the_ask_differs_from_the_recorded_entry():
+    live = ask_fire(1, lag=timedelta(minutes=25))
+
+    at_ask = study.price([live], THE_DEFAULTS, at_ask=True).iloc[0]
+    recorded = study.price([live], THE_DEFAULTS).iloc[0]
+
+    # The recorded entry (2.0) sells the same signal minute's bid, which is
+    # far above it. The alert reaches the screen at 10:25:00, exactly on
+    # quote 50 (ask 7.0): that quote is the entry, "at or after S", and the
+    # signal at the end of minute 24 (also 10:25:00) sells at its bid, 6.8.
+    assert recorded.pct == pytest.approx((6.8 - 2.0) / 2.0 * 100)
+    assert at_ask.pct == pytest.approx((6.8 - 7.0) / 7.0 * 100)
+    assert at_ask.exit_ts == ct(DAY, 10, 25)
+
+
+def test_price_at_the_ask_gives_no_value_when_no_quote_follows_the_screen():
+    # Quotes run to 10:10:00 (number 20); the alert reaches the screen at 10:25.
+    late = ask_fire(1, lag=timedelta(minutes=25), until=20)
+
+    at_ask = study.price([late], THE_DEFAULTS, at_ask=True).iloc[0]
+    recorded = study.price([late], THE_DEFAULTS).iloc[0]
+
+    assert at_ask.status == 'no_usable_quote'
+    assert np.isnan(at_ask.pct)
+    assert pd.isna(at_ask.exit_ts) and pd.isna(at_ask.signal_ts)
+    # At the recorded entry the same fire holds its last bid.
+    assert recorded.status == 'held_no_quote'
+    assert recorded.pct == pytest.approx((3.8 - 2.0) / 2.0 * 100)  # quote 20's bid
+
+
+def test_price_at_the_ask_ignores_a_quote_past_the_close():
+    # The only quote is at 15:00:01 CT, a second after the close: not an entry.
+    trigger = ct(DAY, 14, 59)
+    quotes = enrich.usable_quotes(
+        prints_frame('X', [ct(DAY, 15, 0, 1)], [1.0], [1.1])
+    )
+    minute0, cum = enrich.cumulative_flow([], trigger)
+    after_close = study.FireInputs(
+        id=1, date=DAY, quotes=quotes, minute0=minute0, cum=cum, trigger_ts=trigger,
+        entry_ts=trigger + timedelta(seconds=1), entry_price=1.0,
+        inserted_at=trigger + timedelta(seconds=5),
+    )
+
+    got = study.price([after_close], THE_DEFAULTS, at_ask=True).iloc[0]
+
+    assert got.status == 'no_usable_quote'
+
+
+def test_price_at_the_ask_takes_a_quote_at_the_close_itself():
+    # "No later than the close": a quote stamped 15:00:00 CT is still an entry.
+    trigger = ct(DAY, 14, 59)
+    quotes = enrich.usable_quotes(prints_frame('X', [ct(DAY, 15, 0)], [1.0], [1.1]))
+    minute0, cum = enrich.cumulative_flow([], trigger)
+    at_close = study.FireInputs(
+        id=1, date=DAY, quotes=quotes, minute0=minute0, cum=cum, trigger_ts=trigger,
+        entry_ts=trigger + timedelta(seconds=1), entry_price=1.0,
+        inserted_at=trigger + timedelta(seconds=5),
+    )
+
+    got = study.price([at_close], THE_DEFAULTS, at_ask=True).iloc[0]
+
+    assert got.status != 'no_usable_quote'
+    assert got.pct == pytest.approx((1.0 - 1.1) / 1.1 * 100)  # bought at the ask, held at the bid
+
+
+# ── day_score ───────────────────────────────────────────────────────────────
+
+
+def test_day_score_is_the_mean_of_the_days_over_their_spread():
+    pct = pd.Series([1.0, 2.0, 3.0])
+    day = pd.Series(['a', 'b', 'c'])
+
+    got = study.day_score(pct, day)
+
+    assert got.mean == pytest.approx(2.0)
+    assert got.sd == pytest.approx(1.0)  # the sample sd, ddof=1
+    assert got.score == pytest.approx(2.0)
+    assert got.days == 3
+
+
+def test_day_score_weighs_each_day_once():
+    # Day a: 100 fires averaging 1; day b: one fire at 2; day c: three averaging 3.
+    pct = pd.Series([0.5, 1.5] * 50 + [2.0] + [2.0, 3.0, 4.0])
+    day = pd.Series(['a'] * 100 + ['b'] + ['c'] * 3)
+
+    got = study.day_score(pct, day)
+
+    assert got.mean == pytest.approx(2.0)
+    assert got.sd == pytest.approx(1.0)
+    assert got.days == 3
+
+
+def test_day_score_passes_over_a_fire_with_no_value():
+    pct = pd.Series([1.0, np.nan, 2.0, 3.0, np.nan])
+    day = pd.Series(['a', 'a', 'b', 'c', 'd'])  # day d has no value at all
+
+    got = study.day_score(pct, day)
+
+    assert (got.mean, got.sd, got.days) == (pytest.approx(2.0), pytest.approx(1.0), 3)
+
+
+def test_day_score_has_no_score_without_a_spread():
+    one_day = study.day_score(pd.Series([1.0, 2.0]), pd.Series(['a', 'a']))
+    same_days = study.day_score(pd.Series([2.0, 2.0]), pd.Series(['a', 'b']))
+    nothing = study.day_score(pd.Series([], dtype='float64'), pd.Series([], dtype='str'))
+
+    assert one_day.days == 1 and np.isnan(one_day.sd) and np.isnan(one_day.score)
+    assert same_days.days == 2 and same_days.sd == 0 and np.isnan(same_days.score)
+    assert nothing.days == 0 and np.isnan(nothing.score)
+
+
+# ── best_shift ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize('shift', [-1, 0, 1])
+def test_best_shift_finds_the_minutes_a_series_is_moved(shift):
+    rng = np.random.default_rng(11)
+    tape = pd.Series(rng.normal(size=300), index=pd.RangeIndex(1000, 1300))
+    # flow at minute m is the tape at m + shift
+    flow = pd.Series(tape.to_numpy(), index=tape.index - shift)
+
+    assert study.best_shift(flow, tape) == shift
+
+
+def test_best_shift_ignores_minutes_only_one_series_holds():
+    rng = np.random.default_rng(12)
+    tape = pd.Series(rng.normal(size=300), index=pd.RangeIndex(1000, 1300))
+    flow = tape.drop(index=range(1100, 1150)).copy()
+    flow.index = flow.index - 1
+    tape = tape.drop(index=range(1200, 1210))
+
+    assert study.best_shift(flow, tape) == 1
+
+
+def test_best_shift_gives_a_tie_to_zero():
+    minutes = range(1000, 1010)
+    flow = pd.Series([0, 1, 0, -1, 0, 0, 0, 0, 0, 0], index=minutes, dtype='float64')
+    tape = pd.Series([0, 1, -1, 0, 0, 0, 0, 0, 0, 0], index=minutes, dtype='float64')
+
+    # The flow's first spike meets the tape's at shift 0 and its second meets
+    # the tape's at shift -1: both correlate at exactly 0.5, and +1 at -0.5.
+    assert study.best_shift(flow, tape) == 0
+
+
+@pytest.mark.parametrize(
+    'flow, tape, named',
+    [
+        (pd.Series([], dtype='float64'), pd.Series([1.0, 2, 3, 4]), 'flow'),
+        (pd.Series([1.0, 2, 3, 4]), pd.Series([], dtype='float64'), 'tape'),
+        (pd.Series([5.0] * 10), pd.Series(np.arange(10.0)), 'flow'),
+        (pd.Series(np.arange(10.0)), pd.Series([5.0] * 10), 'tape'),
+    ],
+    ids=['empty flow', 'empty tape', 'constant flow', 'constant tape'],
+)
+def test_best_shift_refuses_a_series_with_nothing_to_correlate(flow, tape, named):
+    with pytest.raises(ValueError, match=f'the {named} series'):
+        study.best_shift(flow, tape)
+
+
+def test_best_shift_refuses_series_that_share_no_minutes():
+    flow = pd.Series(np.arange(10.0), index=range(100, 110))
+    tape = pd.Series(np.arange(10.0), index=range(500, 510))
+
+    with pytest.raises(ValueError, match='minutes'):
+        study.best_shift(flow, tape)
+
+
+# ── GRID ────────────────────────────────────────────────────────────────────
+
+
+def test_grid():
+    assert len(study.GRID) == len(set(study.GRID)) == 96
+    assert study.GRID[0] == enrich.ExitSettings()
+    assert {s.window_min for s in study.GRID} == {5, 10}
+    assert {s.persist_min for s in study.GRID} == {3, 5}
+    assert {s.drop_ratio for s in study.GRID} == {0.05, 0.10, 0.20, 0.30}
+    assert {s.grace_min for s in study.GRID} == {0, 15, 30}
+    assert {s.trigger_is_peak for s in study.GRID} == {True, False}
+    assert enrich.ExitSettings(10, 5, 0.2, 15, False) in study.GRID
+
+
+def test_the_study_windows():
+    assert study.TUNE == ('2026-05-01', '2026-07-22')
+    assert study.CONFIRM == ('2026-09-08', '2026-12-08')
+
+
+# ── tune ────────────────────────────────────────────────────────────────────
+
+# Both ends of the tune window, one between, and a day just outside each end
+# and in the confirm window: all present, and only the first three may be read.
+TUNE_DAYS = ('2026-05-01', '2026-05-20', '2026-07-22')
+OUTSIDE_DAYS = ('2026-04-30', '2026-07-23', '2026-09-08', '2026-12-08')
+TUNE_COLUMNS = [
+    'window_min',
+    'persist_min',
+    'drop_ratio',
+    'grace_min',
+    'trigger_is_peak',
+    'entries',
+    'days',
+    'mean',
+    'sd',
+    'score',
+    'rank',
+]
+
+
+@pytest.fixture
+def tuning(monkeypatch, tmp_path):
+    """`main(['tune'])` with no env file and no connection to anything: any
+    call to the helpers that open one fails the test."""
+    helpers = study._load_helpers()
+    refused = mock.Mock(side_effect=AssertionError('tune reaches nothing outside the folder'))
+    for name in ('resolve_env_file', 'load_env_local', 'connect_neon', 'fulltape_connection'):
+        monkeypatch.setattr(helpers, name, refused)
+    out_dir = tmp_path / 'out'
+    plumbing = SimpleNamespace(out_dir=out_dir, refused=refused, written={})
+
+    def add(day: str, seed: int, **kwargs) -> SimpleNamespace:
+        written = random_day(day, seed, **{'n_fires': 10, **kwargs})
+        write_day(out_dir, day, written)
+        plumbing.written[day] = written
+        return written
+
+    plumbing.add = add
+    plumbing.run = lambda: study.main(['--out-dir', str(out_dir), 'tune'])
+    plumbing.table = lambda: pd.read_csv(out_dir / 'tune.csv')
+    plumbing.choice = lambda: json.loads((out_dir / 'choice.json').read_text(encoding='utf-8'))
+    return plumbing
+
+
+def add_all(tuning, days=TUNE_DAYS, first_seed=30, **kwargs):
+    for i, day in enumerate(days):
+        tuning.add(day, first_seed + i, **kwargs)
+
+
+def test_tune_writes_a_row_a_setting_and_the_best_choice(tuning, capsys):
+    add_all(tuning)
+
+    assert tuning.run() == 0
+
+    table = tuning.table()
+    assert list(table.columns) == TUNE_COLUMNS
+    assert len(table) == 96
+    # One row a setting, in GRID order.
+    assert [
+        (r.window_min, r.persist_min, r.drop_ratio, r.grace_min, r.trigger_is_peak)
+        for r in table.itertuples()
+    ] == [
+        (s.window_min, s.persist_min, s.drop_ratio, s.grace_min, s.trigger_is_peak)
+        for s in study.GRID
+    ]
+    # Ten fires a day, two of them rebuilt: eight live entries a day.
+    assert set(table['entries']) == {24}
+    assert set(table['days']) == {3}
+    assert sorted(table['rank']) == list(range(1, 97))
+    assert table['score'].nunique() > 1  # the settings do differ on this data
+    # Best score first; the choice file is that row.
+    best = table.loc[table['rank'] == 1].iloc[0]
+    assert best['score'] == table['score'].max()
+    choice = tuning.choice()
+    assert set(choice) == {'window_min', 'persist_min', 'drop_ratio', 'grace_min', 'trigger_is_peak', 'score'}
+    assert choice['score'] == pytest.approx(best['score'])
+    chosen = enrich.ExitSettings(**{k: v for k, v in choice.items() if k != 'score'})
+    assert chosen == study.GRID[int(table['score'].idxmax())]  # the first of equal scores
+    out = capsys.readouterr().out
+    assert 'entries=24' in out and 'days=3' in out
+    tuning.refused.assert_not_called()  # no env file, no Neon, no R2
+    assert not list(tuning.out_dir.rglob('*.part'))
+
+
+def test_tune_scores_what_the_days_say(tuning):
+    add_all(tuning)
+    tuning.run()
+    table = tuning.table()
+
+    # Recomputed without day_score, from the per-fire values of the day files.
+    for index in (0, 17, 95):
+        settings = study.GRID[index]
+        daily = []
+        for day in TUNE_DAYS:
+            written = tuning.written[day]
+            entries = study.first_entries(written.fires)
+            inputs, _ = study.prepare_day(tuning.out_dir, day, entries)
+            daily.append(study.price(inputs, settings)['pct'].mean())
+        row = table.iloc[index]
+        assert row['mean'] == pytest.approx(np.mean(daily))
+        assert row['sd'] == pytest.approx(np.std(daily, ddof=1))
+        assert row['score'] == pytest.approx(np.mean(daily) / np.std(daily, ddof=1))
+
+
+def test_tune_never_reads_the_confirm_window(tuning, monkeypatch):
+    add_all(tuning)
+    add_all(tuning, OUTSIDE_DAYS, first_seed=50)
+    prepared: list[str] = []
+    real_prepare = study.prepare_day
+
+    def spy(out_dir, day, fires):
+        prepared.append(day)
+        return real_prepare(out_dir, day, fires)
+
+    read: list[str] = []
+    real_read = pd.read_parquet
+
+    def spy_read(path, *args, **kwargs):
+        read.append(Path(path).name)
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(study, 'prepare_day', spy)
+    monkeypatch.setattr(pd, 'read_parquet', spy_read)
+
+    assert tuning.run() == 0
+
+    assert prepared == list(TUNE_DAYS)
+    # Not one file of any other date was opened, and each tune day's was.
+    dates_read = {name[:10] for name in read}
+    assert dates_read == set(TUNE_DAYS)
+    for name in read:
+        assert study.TUNE[0] <= name[:10] <= study.TUNE[1]
+
+
+def test_tune_holds_one_days_inputs_at_a_time(tuning, monkeypatch):
+    add_all(tuning)
+    alive_when_asked: list[int] = []
+    handed_out: list[weakref.ref] = []
+    real_prepare = study.prepare_day
+
+    def spy(out_dir, day, fires):
+        gc.collect()
+        alive_when_asked.append(sum(ref() is not None for ref in handed_out))
+        inputs, skipped = real_prepare(out_dir, day, fires)
+        handed_out.append(weakref.ref(inputs[0]))
+        return inputs, skipped
+
+    monkeypatch.setattr(study, 'prepare_day', spy)
+
+    assert tuning.run() == 0
+
+    # Each day is asked for after the last day's inputs are gone.
+    assert alive_when_asked == [0, 0, 0]
+
+
+def test_tune_breaks_a_tie_toward_the_defaults(tuning):
+    # Flat flow never rolls over, so every setting holds to the close: all 96
+    # tie to the last digit.
+    add_all(tuning, flat_flow=True)
+
+    assert tuning.run() == 0
+
+    table = tuning.table()
+    assert table['score'].nunique() == 1
+    assert table['rank'].tolist() == list(range(1, 97))  # GRID order
+    choice = tuning.choice()
+    assert enrich.ExitSettings(**{k: v for k, v in choice.items() if k != 'score'}) == enrich.ExitSettings()
+
+
+def test_tune_stops_when_a_day_has_not_all_its_files(tuning, capsys):
+    add_all(tuning)
+    study.tape_path(tuning.out_dir, '2026-05-20').unlink()
+
+    assert tuning.run() == 1
+
+    captured = capsys.readouterr()
+    assert '2026-05-20' in captured.err
+    assert '2026-05-01' not in captured.err
+    assert not (tuning.out_dir / 'tune.csv').exists()
+    assert not (tuning.out_dir / 'choice.json').exists()
+
+
+def test_tune_with_no_day_in_the_window_stops(tuning, capsys):
+    add_all(tuning, OUTSIDE_DAYS)
+
+    assert tuning.run() == 1
+
+    assert 'no fires file' in capsys.readouterr().err
+    assert not (tuning.out_dir / 'choice.json').exists()
+
+
+def test_tune_with_one_day_has_no_spread_and_so_no_choice(tuning, capsys):
+    add_all(tuning, TUNE_DAYS[:1])
+
+    assert tuning.run() == 1
+
+    assert 'no score' in capsys.readouterr().err
+    assert not (tuning.out_dir / 'choice.json').exists()
+
+
+def test_tune_names_a_day_it_cannot_read_by_its_class_only(tuning, capsys):
+    add_all(tuning)
+    study.fires_path(tuning.out_dir, '2026-05-20').write_bytes(b'not parquet: SECRET-TEXT')
+
+    assert tuning.run() == 1
+
+    captured = capsys.readouterr()
+    assert '2026-05-20 FAILED: ArrowInvalid' in captured.err
+    assert 'SECRET-TEXT' not in captured.out + captured.err
+    assert not (tuning.out_dir / 'tune.csv').exists()
+    assert not (tuning.out_dir / 'choice.json').exists()
+
+
+def test_tune_goes_on_without_the_fires_it_cannot_price(tuning, capsys):
+    add_all(tuning)
+    # One day's first fire has no chain in the tape.
+    day = TUNE_DAYS[1]
+    fires = tuning.written[day].fires.copy()
+    fires.loc[0, 'option_chain_id'] = 'NOT-IN-THE-TAPE'
+    study.write_parquet_atomic(fires, study.fires_path(tuning.out_dir, day))
+
+    assert tuning.run() == 0
+
+    assert set(tuning.table()['entries']) == {23}
+    assert 'no_chain=1' in capsys.readouterr().out
+
+
+def test_a_failed_tune_write_leaves_no_half_file(tuning, monkeypatch):
+    add_all(tuning)
+
+    def half_a_file(self, target, *args, **kwargs):
+        Path(target).write_text('window_min,persist', encoding='utf-8')
+        raise OSError('disk full')
+
+    monkeypatch.setattr(pd.DataFrame, 'to_csv', half_a_file)
+
+    with pytest.raises(OSError, match='disk full'):
+        tuning.run()
+
+    assert not list(tuning.out_dir.rglob('tune.csv*'))
+    assert not (tuning.out_dir / 'choice.json').exists()
+
+
+# ── check: the tape's minutes ───────────────────────────────────────────────
+
+TS_DAYS = ('2026-05-20', '2026-07-15', '2026-10-20')
+TS_TICKERS = ('TSLA', 'NVDA', 'AAPL')
+# Three tape layouts the three days stand for: old (naive UTC times, `a,b` tag
+# lists), new (UTC-aware times, `{a,b}` tag lists) and new with text flags.
+TAPE_LAYOUTS = {
+    'old': {'naive': True, 'braces': False, 'text_canceled': False},
+    'new': {'naive': False, 'braces': True, 'text_canceled': False},
+    'new_text_flags': {'naive': False, 'braces': True, 'text_canceled': True},
+}
+
+
+def epoch_minute(moment: datetime) -> int:
+    return int(moment.timestamp()) // 60
+
+
+def write_r2_day(
+    root: Path,
+    day: str,
+    flows: dict[tuple[str, str], list[tuple[datetime, float]]],
+    *,
+    naive: bool,
+    braces: bool,
+    text_canceled: bool,
+) -> Path:
+    """A Full Tape day in R2's folder. For each minute of each series the
+    premium tagged ask_side less the premium tagged bid_side is the series'
+    value, with the trades that must not count beside them: a cancelled one a
+    billion strong, a mid trade, one before 08:30 CT and one at 15:00 CT, and
+    another ticker's."""
+
+    def tags(*names: str) -> str:
+        return '{' + ','.join(names) + '}' if braces else ','.join(names)
+
+    trades: list[tuple[datetime, str, str, float, str, bool]] = []
+    for (ticker, side), series in flows.items():
+        kind = 'call' if side == 'C' else 'put'
+        for stamp, value in series:
+            ask = abs(value) + 50.0
+            trades += [
+                (stamp + timedelta(seconds=10), ticker, kind, ask, tags('ask_side', 'cross'), False),
+                (stamp + timedelta(seconds=40), ticker, kind, ask - value, tags('bid_side'), False),
+                (stamp + timedelta(seconds=50), ticker, kind, 777.0, tags('no_side'), False),
+                (stamp + timedelta(seconds=20), ticker, kind, 1e9, tags('ask_side'), True),
+            ]
+        trades += [
+            (ct(day, 8, 29, 30), ticker, kind, 5e8, tags('ask_side'), False),
+            (ct(day, 15, 0, 30), ticker, kind, 5e8, tags('bid_side'), False),
+        ]
+    trades.append((ct(day, 10, 0, 30), 'SPY', 'call', 9e8, tags('ask_side'), False))
+    stamps = pa.timestamp('us') if naive else pa.timestamp('us', tz='UTC')
+    table = pa.table(
+        {
+            'executed_at': pa.array(
+                [t[0].replace(tzinfo=None) if naive else t[0] for t in trades], type=stamps
+            ),
+            'underlying_symbol': pa.array([t[1] for t in trades]),
+            'option_type': pa.array([t[2] for t in trades]),
+            'premium': pa.array([t[3] for t in trades]),
+            'tags': pa.array([t[4] for t in trades]),
+            'canceled': pa.array(
+                [('t' if t[5] else 'f') if text_canceled else t[5] for t in trades]
+            ),
+        }
+    )
+    path = root / 'fulltape' / f'{day}-fulltape.parquet'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, path)
+    return path
+
+
+def white_noise_flows(day: str, seed: int) -> dict[tuple[str, str], list[tuple[datetime, float]]]:
+    """Net flow for the six series of a timestamps day: white noise, so only
+    the true alignment correlates."""
+    rng = np.random.default_rng(seed)
+    stamps = [ct(day, 8, 30) + timedelta(minutes=i) for i in range(390)]
+    return {
+        (ticker, side): list(zip(stamps, rng.normal(0, 1e5, 390).tolist(), strict=True))
+        for ticker in TS_TICKERS
+        for side in SIDES
+    }
+
+
+@pytest.mark.parametrize('layout', TAPE_LAYOUTS)
+def test_tape_minutes_is_ask_less_bid_premium_in_the_session(tmp_path, con, layout):
+    flows = {key: series for key, series in white_noise_flows(DAY, 5).items() if key[0] == 'TSLA'}
+    path = write_r2_day(tmp_path, DAY, flows, **TAPE_LAYOUTS[layout])
+
+    got = study.tape_minutes(con, str(path), DAY)
+
+    assert sorted(got) == [('TSLA', 'C'), ('TSLA', 'P')]  # SPY is not a series
+    for key, series in flows.items():
+        want = pd.Series(
+            [value for _, value in series],
+            index=[epoch_minute(stamp) for stamp, _ in series],
+        )
+        # 390 minutes, 08:30 to 14:59 CT: the trades at 08:29 and 15:00, the
+        # cancelled ones and the mid trades add nothing.
+        assert len(got[key]) == 390
+        pd.testing.assert_series_equal(got[key], want, check_names=False, check_index_type=False)
+
+
+def test_tape_minutes_of_a_day_without_the_tickers_is_empty(tmp_path, con):
+    path = write_r2_day(tmp_path, DAY, {('SPY', 'C'): white_noise_flows(DAY, 5)[('TSLA', 'C')]}, **TAPE_LAYOUTS['new'])
+
+    assert study.tape_minutes(con, str(path), DAY) == {}
+
+
+def test_flow_minutes_reads_the_minute_each_row_starts(tmp_path):
+    flows = white_noise_flows(DAY, 6)
+    study.write_parquet_atomic(
+        flow_frame([(t, s, ts, v) for (t, s), series in flows.items() for ts, v in series]),
+        study.flow_path(tmp_path, DAY),
+    )
+
+    got = study.flow_minutes(tmp_path, DAY)
+
+    assert sorted(got) == sorted(flows)
+    series = flows[('NVDA', 'P')]
+    assert got[('NVDA', 'P')].index.tolist() == [epoch_minute(ts) for ts, _ in series]
+    assert got[('NVDA', 'P')].tolist() == pytest.approx([v for _, v in series])
+
+
+def test_flow_minutes_keeps_only_the_session(tmp_path):
+    rows = [
+        ('TSLA', 'C', ct(DAY, 8, 29), 1.0),  # before 08:30 CT
+        ('TSLA', 'C', ct(DAY, 8, 30), 2.0),
+        ('TSLA', 'C', ct(DAY, 14, 59), 3.0),
+        ('TSLA', 'C', ct(DAY, 15, 0), 4.0),  # 15:00 CT starts after the session
+    ]
+    study.write_parquet_atomic(flow_frame(rows), study.flow_path(tmp_path, DAY))
+
+    got = study.flow_minutes(tmp_path, DAY)[('TSLA', 'C')]
+
+    assert got.tolist() == [2.0, 3.0]
+
+
+# ── check: the world it reads ───────────────────────────────────────────────
+
+
+class LocalR2:
+    """A local DuckDB connection standing in for R2's: `s3://test-bucket/` is a
+    local folder. A statement whose parameters hold a listed needle raises the
+    listed error, as R2 would."""
+
+    def __init__(self, root: Path, failures: list[tuple[str, Exception]]):
+        self.root = root.as_posix() + '/'
+        self.failures = failures
+        self.connection = duckdb.connect()
+
+    def execute(self, sql, params=None):
+        for needle, error in self.failures:
+            if needle in str(params):
+                raise error
+        bound = [p.replace('s3://test-bucket/', self.root) if isinstance(p, str) else p for p in params or []]
+        return self.connection.execute(sql, bound) if bound else self.connection.execute(sql)
+
+    def close(self):
+        self.connection.close()
+
+
+EXTRACTION_DAYS = {
+    # day: (seed, fires). The windows pick 07-14, 09-10 and 11-05; 07-13 holds
+    # fewer values than 07-14, and 09-12 more than 09-10 but is superseded.
+    '2026-07-13': (1, 8),
+    '2026-07-14': (2, 24),
+    '2026-09-10': (3, 24),
+    '2026-09-12': (4, 36),
+    '2026-11-05': (5, 24),
+}
+OLD_DAY = '2026-04-15'
+
+
+@pytest.fixture(scope='module')
+def passing_world(tmp_path_factory):
+    """The folders a passing `check` reads, built once and copied for each test
+    that changes them: the study's folder and R2's."""
+    root = tmp_path_factory.mktemp('passing-world')
+    out_dir, r2_root = root / 'out', root / 'r2'
+    for layout, day, seed in zip(TAPE_LAYOUTS, TS_DAYS, (100, 101, 102), strict=True):
+        flows = white_noise_flows(day, seed)
+        write_r2_day(r2_root, day, flows, **TAPE_LAYOUTS[layout])
+        study.write_parquet_atomic(
+            flow_frame([(t, s, ts, v) for (t, s), series in flows.items() for ts, v in series]),
+            study.flow_path(out_dir, day),
+        )
+    written = {}
+    for day, (seed, n_fires) in EXTRACTION_DAYS.items():
+        written[day] = random_day(day, seed, n_fires=n_fires, stored=True)
+        write_day(out_dir, day, written[day])
+    superseded = r2_root / 'fulltape' / '_superseded'
+    superseded.mkdir(parents=True)
+    (superseded / '2026-09-12-abc123.parquet').write_bytes(b'the previous object')
+    written[OLD_DAY] = random_day(OLD_DAY, 6, n_fires=24, stored=True, tagged=False)
+    write_day(out_dir, OLD_DAY, written[OLD_DAY], legacy=True)
+    return SimpleNamespace(out_dir=out_dir, r2_root=r2_root, written=written)
+
+
+@pytest.fixture
+def checking(monkeypatch, tmp_path, passing_world):
+    """`main(['check'])` over a world that passes every check: R2 is a local
+    folder, the study's own folder holds the days, and Neon is never reached.
+    The folders are this test's own copy."""
+    helpers = study._load_helpers()
+    out_dir, r2_root, env_file = tmp_path / 'out', tmp_path / 'r2', tmp_path / 'env.local'
+    shutil.copytree(passing_world.out_dir, out_dir)
+    shutil.copytree(passing_world.r2_root, r2_root)
+    failures: list[tuple[str, Exception]] = []
+    plumbing = SimpleNamespace(
+        out_dir=out_dir,
+        r2_root=r2_root,
+        failures=failures,
+        resolve=mock.Mock(return_value=env_file),
+        load_env=mock.Mock(),
+        connect=mock.Mock(
+            side_effect=lambda threads=None, memory_limit=None: LocalR2(r2_root, failures)
+        ),
+        neon=mock.Mock(),
+        written=passing_world.written,  # read only: the files are what a test edits
+    )
+    monkeypatch.setattr(helpers, 'resolve_env_file', plumbing.resolve)
+    monkeypatch.setattr(helpers, 'load_env_local', plumbing.load_env)
+    monkeypatch.setattr(helpers, 'fulltape_connection', plumbing.connect)
+    monkeypatch.setattr(helpers, 'connect_neon', plumbing.neon)
+    monkeypatch.setattr(
+        helpers, 'tape_url', lambda day: f's3://test-bucket/fulltape/{day}-fulltape.parquet'
+    )
+    monkeypatch.setenv('R2_BUCKET_FULLTAPE', 'test-bucket')
+    # The real floor of 500 values a date would need 500 fires a day here.
+    monkeypatch.setattr(study, 'EXTRACTION_MIN_VALUES', 10)
+    plumbing.run = lambda: study.main(['--out-dir', str(out_dir), 'check'])
+    return plumbing
+
+
+def edit_fires(checking, day: str, edit) -> pd.DataFrame:
+    path = study.fires_path(checking.out_dir, day)
+    fires = pd.read_parquet(path)
+    edit(fires)
+    study.write_parquet_atomic(fires, path)
+    return fires
+
+
+def edit_flow(checking, day: str, edit) -> None:
+    path = study.flow_path(checking.out_dir, day)
+    flow = pd.read_parquet(path)
+    study.write_parquet_atomic(edit(flow), path)
+
+
+def failures_in(out: str) -> list[str]:
+    return [line for line in out.splitlines() if line.startswith('FAIL')]
+
+
+def test_the_world_the_checks_run_on_has_the_values_the_tests_count_on(checking):
+    values = {
+        day: int(w.fires['realized_flow_inversion_pct'].notna().sum())
+        for day, w in checking.written.items()
+    }
+    assert values['2026-07-13'] < values['2026-07-14']
+    assert values['2026-09-12'] > values['2026-09-10']
+    assert min(values[d] for d in ('2026-07-14', '2026-09-10', '2026-11-05')) > 10
+
+
+def test_check_passes_on_good_data(checking, capsys):
+    assert checking.run() == 0
+
+    out = capsys.readouterr().out
+    assert failures_in(out) == []
+    for day in TS_DAYS:
+        for ticker in TS_TICKERS:
+            for kind in ('call', 'put'):
+                assert f'timestamps {day} {ticker} {kind}: best shift 0' in out
+    assert 'timestamps: 18 of 18 series at shift 0' in out
+    # The date with the most values in each window, and not the superseded one.
+    assert 'extraction 2026-07-14:' in out
+    assert 'extraction 2026-09-10:' in out
+    assert 'extraction 2026-11-05:' in out
+    assert 'extraction 2026-07-13' not in out
+    assert 'extraction 2026-09-12' not in out
+    assert f'old layout {OLD_DAY}:' in out
+    assert out.splitlines()[-1] == 'check: ok'
+    checking.neon.assert_not_called()
+
+
+def test_check_fails_on_a_shifted_series(checking, capsys):
+    def move_one_series(flow: pd.DataFrame) -> pd.DataFrame:
+        moved = (flow['ticker'] == 'NVDA') & (flow['option_type'] == 'P')
+        flow.loc[moved, 'ts'] += pd.Timedelta(minutes=1)
+        return flow
+
+    edit_flow(checking, '2026-07-15', move_one_series)
+
+    assert checking.run() == 1
+
+    out = capsys.readouterr().out
+    (failure,) = failures_in(out)
+    # The flow now at minute m is the tape's of m - 1.
+    assert 'timestamps 2026-07-15 NVDA put' in failure
+    assert 'best shift -1' in failure
+    assert 'timestamps: 17 of 18 series at shift 0' in out
+    assert out.splitlines()[-1] == 'check: FAILED'
+
+
+def test_check_fails_when_a_ticker_has_no_flow_that_day(checking, capsys):
+    edit_flow(checking, '2026-10-20', lambda flow: flow[flow['ticker'] != 'AAPL'])
+
+    assert checking.run() == 1
+
+    fails = failures_in(capsys.readouterr().out)
+    assert len(fails) == 2
+    assert all('timestamps 2026-10-20 AAPL' in f and 'the flow series is empty' in f for f in fails)
+
+
+def test_check_fails_when_a_day_has_no_flow_file(checking, capsys):
+    study.flow_path(checking.out_dir, '2026-05-20').unlink()
+
+    assert checking.run() == 1
+
+    fails = failures_in(capsys.readouterr().out)
+    assert len(fails) == 6  # three tickers, both sides
+    assert all('timestamps 2026-05-20' in f and 'no flow file' in f for f in fails)
+
+
+@pytest.mark.parametrize('moved_by, passes', [(0.009, True), (0.011, False)])
+def test_check_fails_on_a_changed_value(checking, capsys, moved_by, passes):
+    day = '2026-09-10'
+    changed = {}
+
+    def change(fires: pd.DataFrame) -> None:
+        row = fires['realized_flow_inversion_pct'].first_valid_index()
+        changed['id'] = int(fires.loc[row, 'id'])
+        changed['was'] = fires.loc[row, 'realized_flow_inversion_pct']
+        fires.loc[row, 'realized_flow_inversion_pct'] += moved_by
+
+    edit_fires(checking, day, change)
+
+    assert checking.run() == (0 if passes else 1)
+
+    out = capsys.readouterr().out
+    if passes:
+        assert failures_in(out) == []
+    else:
+        (failure,) = failures_in(out)
+        assert f'extraction {day}' in failure
+        # Every mismatch is printed, with the fire and both values.
+        assert any(f'id={changed["id"]}' in line and 'stored=' in line and 'today=' in line for line in out.splitlines())
+
+
+def test_check_does_not_let_a_null_match_a_value(checking, capsys):
+    def blank(fires: pd.DataFrame) -> None:
+        fires.loc[fires['realized_flow_inversion_pct'].first_valid_index(), 'realized_flow_inversion_pct'] = np.nan
+
+    edit_fires(checking, '2026-11-05', blank)
+
+    assert checking.run() == 1
+
+    (failure,) = failures_in(capsys.readouterr().out)
+    assert 'extraction 2026-11-05' in failure
+
+
+def test_check_does_not_let_a_value_match_an_undefined_result(checking, capsys):
+    # The fire's chain is not in the tape, so today's rule finds nothing for it.
+    def lose_the_chain(fires: pd.DataFrame) -> None:
+        row = fires['realized_flow_inversion_pct'].first_valid_index()
+        fires.loc[row, 'option_chain_id'] = 'NOT-IN-THE-TAPE'
+
+    edit_fires(checking, '2026-07-14', lose_the_chain)
+
+    assert checking.run() == 1
+
+    out = capsys.readouterr().out
+    assert any('no_chain' in line for line in out.splitlines() if 'stored=' in line)
+
+
+def test_check_does_not_count_a_fire_with_no_flow_as_undefined(checking, capsys):
+    # Tagged, no value, and no net flow for its ticker: the pass would have left
+    # such a fire untagged, so its NULL is not a result of this rule.
+    def lose_the_flow(fires: pd.DataFrame) -> None:
+        fires.loc[0, 'realized_flow_inversion_pct'] = np.nan
+        fires.loc[0, 'underlying_symbol'] = 'NO-FLOW'
+
+    edit_fires(checking, '2026-07-14', lose_the_flow)
+
+    assert checking.run() == 1
+
+    out = capsys.readouterr().out
+    assert any('input_missing' in ln for ln in out.splitlines() if 'stored=NULL' in ln)
+
+
+def test_check_counts_a_bad_entry_as_an_undefined_result(checking, capsys):
+    # An entry of 0 is settled "undefined" before the simulation divides by it.
+    def zero_the_entry(fires: pd.DataFrame) -> None:
+        fires.loc[0, 'realized_flow_inversion_pct'] = np.nan
+        fires.loc[0, 'entry_price'] = 0.0
+
+    edit_fires(checking, '2026-07-14', zero_the_entry)
+
+    assert checking.run() == 0
+    assert failures_in(capsys.readouterr().out) == []
+
+
+def test_check_counts_a_null_stored_beside_an_undefined_result_as_a_match(checking, capsys):
+    # A tagged fire with no value whose chain is not in the tape: both undefined.
+    def lose_the_chain(fires: pd.DataFrame) -> None:
+        fires.loc[0, 'realized_flow_inversion_pct'] = np.nan
+        fires.loc[0, 'option_chain_id'] = 'NOT-IN-THE-TAPE'
+
+    edit_fires(checking, '2026-07-14', lose_the_chain)
+
+    assert checking.run() == 0
+    assert failures_in(capsys.readouterr().out) == []
+
+
+def test_check_draws_the_match_line_at_99_5_percent_inclusive(checking, capsys, monkeypatch):
+    def change(fires: pd.DataFrame) -> None:
+        fires.loc[fires['realized_flow_inversion_pct'].first_valid_index(), 'realized_flow_inversion_pct'] += 1.0
+
+    edit_fires(checking, '2026-09-10', change)
+    one_in_24 = 23 / 24
+
+    monkeypatch.setattr(study, 'EXTRACTION_MIN_SHARE', one_in_24)
+    assert checking.run() == 0
+    capsys.readouterr()
+    monkeypatch.setattr(study, 'EXTRACTION_MIN_SHARE', one_in_24 + 1e-9)
+    assert checking.run() == 1
+
+
+def test_check_fails_when_a_date_holds_too_few_values(checking, capsys, monkeypatch):
+    values = int(checking.written['2026-09-10'].fires['realized_flow_inversion_pct'].notna().sum())
+    monkeypatch.setattr(study, 'EXTRACTION_MIN_VALUES', values + 1)
+
+    assert checking.run() == 1
+
+    out = capsys.readouterr().out
+    assert any(
+        'extraction 2026-09-10' in f and f'{values} values' in f and f'need {values + 1}' in f
+        for f in failures_in(out)
+    )
+
+
+def test_check_counts_values_not_tagged_fires_toward_the_floor(checking, capsys, monkeypatch):
+    # One tagged fire holds no value and today's rule finds none either (its
+    # chain is not in the tape): a match, but not a value.
+    def blank_one(fires: pd.DataFrame) -> None:
+        fires.loc[0, 'realized_flow_inversion_pct'] = np.nan
+        fires.loc[0, 'option_chain_id'] = 'NOT-IN-THE-TAPE'
+
+    fires = edit_fires(checking, '2026-09-10', blank_one)
+    values = int(fires['realized_flow_inversion_pct'].notna().sum())
+    assert values < len(fires)
+
+    monkeypatch.setattr(study, 'EXTRACTION_MIN_VALUES', values)
+    assert checking.run() == 0
+    capsys.readouterr()
+    monkeypatch.setattr(study, 'EXTRACTION_MIN_VALUES', values + 1)
+    assert checking.run() == 1
+    assert any(
+        f'extraction 2026-09-10: {values} values' in f for f in failures_in(capsys.readouterr().out)
+    )
+
+
+def test_check_fails_when_no_date_of_a_window_holds_a_value(checking, capsys):
+    def untag(fires: pd.DataFrame) -> None:
+        fires['inversion_version'] = 2
+
+    edit_fires(checking, '2026-11-05', untag)
+
+    assert checking.run() == 1
+
+    assert any('extraction 2026-11-01..2026-12-08' in f for f in failures_in(capsys.readouterr().out))
+
+
+def test_check_does_not_pick_a_superseded_date_even_when_it_is_the_only_one(checking, capsys):
+    (checking.r2_root / 'fulltape' / '_superseded' / '2026-11-05-def456.parquet').write_bytes(b'x')
+
+    assert checking.run() == 1
+
+    assert any('extraction 2026-11-01..2026-12-08' in f for f in failures_in(capsys.readouterr().out))
+
+
+def test_check_fails_when_the_old_layout_gives_too_few_values(checking, capsys):
+    # With no NVDA flow, half the day's fires have no input: no value from today's rule.
+    edit_flow(checking, OLD_DAY, lambda flow: flow[flow['ticker'] != 'NVDA'])
+
+    assert checking.run() == 1
+
+    (failure,) = failures_in(capsys.readouterr().out)
+    assert f'old layout {OLD_DAY}' in failure
+
+
+def test_check_prints_but_does_not_judge_how_many_old_values_equal(checking, capsys):
+    edit_fires(checking, OLD_DAY, lambda fires: fires.__setitem__('realized_flow_inversion_pct', fires['realized_flow_inversion_pct'] + 5.0))
+
+    assert checking.run() == 0
+
+    out = capsys.readouterr().out
+    (line,) = [ln for ln in out.splitlines() if ln.startswith(f'old layout {OLD_DAY}:')]
+    assert ' 0 equal it' in line  # every stored value moved by five points
+
+
+def test_check_judges_only_the_old_fires_that_hold_a_value(checking, capsys):
+    def blank_three(fires: pd.DataFrame) -> None:
+        fires.loc[[0, 1, 2], 'realized_flow_inversion_pct'] = np.nan
+
+    fires = edit_fires(checking, OLD_DAY, blank_three)
+    holding = int(fires['realized_flow_inversion_pct'].notna().sum())
+    assert holding < len(fires)
+
+    assert checking.run() == 0
+
+    out = capsys.readouterr().out
+    assert f'old layout {OLD_DAY}: {holding} fires hold a value' in out
+
+
+def test_check_draws_the_old_layout_line_at_90_percent(checking, capsys, monkeypatch):
+    edit_flow(checking, OLD_DAY, lambda flow: flow[flow['ticker'] != 'NVDA'])
+    held = checking.written[OLD_DAY].fires
+    valued = held[(held['underlying_symbol'] == 'TSLA') & held['realized_flow_inversion_pct'].notna()]
+    share = len(valued) / int(held['realized_flow_inversion_pct'].notna().sum())
+
+    monkeypatch.setattr(study, 'OLD_LAYOUT_MIN_SHARE', share)
+    assert checking.run() == 0
+    capsys.readouterr()
+    monkeypatch.setattr(study, 'OLD_LAYOUT_MIN_SHARE', share + 1e-9)
+    assert checking.run() == 1
+
+
+def test_check_shows_an_r2_error_by_its_class_only(checking, capsys):
+    secret = 'AKIA-SECRET-KEY-s3://test-bucket/fulltape'
+    checking.failures.append(('2026-07-15', duckdb.IOException(f'HTTP 403 {secret}')))
+
+    assert checking.run() == 1
+
+    captured = capsys.readouterr()
+    fails = failures_in(captured.out)
+    assert len(fails) == 6
+    assert all('timestamps 2026-07-15' in f and 'IOException' in f for f in fails)
+    assert 'SECRET' not in captured.out + captured.err
+    assert 'test-bucket' not in captured.out + captured.err
+    assert 'timestamps: 12 of 18 series at shift 0' in captured.out
+
+
+def test_check_shows_a_failed_listing_of_superseded_tapes_by_class_only(checking, capsys):
+    checking.failures.append(('_superseded', duckdb.IOException('HTTP 403 SECRET')))
+
+    assert checking.run() == 1
+
+    captured = capsys.readouterr()
+    (failure,) = failures_in(captured.out)
+    assert 'extraction' in failure and 'IOException' in failure
+    assert 'SECRET' not in captured.out + captured.err
+    # The other two checks still ran.
+    assert 'timestamps: 18 of 18 series at shift 0' in captured.out
+    assert f'old layout {OLD_DAY}:' in captured.out
+
+
+def test_check_shows_a_failed_connection_by_class_only(checking, capsys):
+    checking.connect.side_effect = RuntimeError('SECRET endpoint')
+
+    assert checking.run() == 1
+
+    captured = capsys.readouterr()
+    assert 'RuntimeError' in captured.err
+    assert 'SECRET' not in captured.out + captured.err
+
+
+def test_check_names_a_date_whose_files_are_missing(checking, capsys):
+    study.tape_path(checking.out_dir, '2026-09-10').unlink()
+
+    assert checking.run() == 1
+
+    fails = failures_in(capsys.readouterr().out)
+    assert any('extraction 2026-09-10' in f and 'no tape file' in f for f in fails)
+
+
+@pytest.mark.parametrize(
+    'unreadable, named',
+    [
+        (lambda out: study.fires_path(out, '2026-09-10'), 'extraction 2026-09-08..2026-10-31'),
+        (lambda out: study.fires_path(out, OLD_DAY), f'old layout {OLD_DAY}'),
+        (lambda out: study.flow_path(out, '2026-07-15'), 'timestamps 2026-07-15'),
+        (lambda out: study.tape_path(out, '2026-11-05'), 'extraction 2026-11-05'),
+    ],
+    ids=['fires of a window', 'old layout fires', 'flow of a timestamps day', 'tape of a chosen date'],
+)
+def test_check_names_an_unreadable_file_by_its_class_only(checking, capsys, unreadable, named):
+    unreadable(checking.out_dir).write_bytes(b'this is not parquet: SECRET-TEXT')
+
+    assert checking.run() == 1
+
+    captured = capsys.readouterr()
+    fails = failures_in(captured.out)
+    assert fails
+    assert any(named in f and 'ArrowInvalid' in f for f in fails)
+    assert 'SECRET-TEXT' not in captured.out + captured.err
+
+
+def test_check_needs_the_env_file(checking, capsys):
+    checking.resolve.return_value = None
+
+    assert checking.run() == 2
+
+    assert 'pass --env-file' in capsys.readouterr().err
+    checking.connect.assert_not_called()
+
+
+def test_check_spills_under_the_output_folder(checking):
+    statements: list[str] = []
+    real_execute = LocalR2.execute
+
+    def record(self, sql, params=None):
+        statements.append(sql)
+        return real_execute(self, sql, params)
+
+    with mock.patch.object(LocalR2, 'execute', record):
+        assert checking.run() == 0
+
+    # Not into a .tmp folder in the directory the study was started from.
+    assert f"SET temp_directory = '{checking.out_dir / 'duckdb-tmp'}'" in statements
+
+
+def test_check_closes_its_r2_connection(checking, monkeypatch):
+    closed = []
+    real_close = LocalR2.close
+    monkeypatch.setattr(LocalR2, 'close', lambda self: (closed.append(self), real_close(self)))
+
+    assert checking.run() == 0
+
+    assert len(closed) == 1
+
+
+def test_the_checks_constants():
+    assert study.TS_TICKERS == ('TSLA', 'NVDA', 'AAPL')
+    assert study.TS_DAYS == ('2026-05-20', '2026-07-15', '2026-10-20')
+    assert study.EXTRACTION_WINDOWS == (
+        ('2026-07-01', '2026-07-22'),
+        ('2026-09-08', '2026-10-31'),
+        ('2026-11-01', '2026-12-08'),
+    )
+    assert study.EXTRACTION_MIN_VALUES == 500
+    assert study.EXTRACTION_MIN_SHARE == 0.995
+    assert study.EXTRACTION_TOLERANCE == 0.01
+    assert study.OLD_LAYOUT_DAY == '2026-04-15'
+    assert study.OLD_LAYOUT_MIN_SHARE == 0.90
+
+
+# ── check: choosing the dates ───────────────────────────────────────────────
+
+
+def fires_with_values(out_dir: Path, day: str, tagged: int, *, null_tagged: int = 0, **tags) -> None:
+    """A fires file with `tagged` valued fires carrying the given tags (default
+    fulltape version 1), plus `null_tagged` fulltape v1 fires with no value."""
+    rows = [
+        fire_row(
+            i,
+            day=day,
+            stored=1.0,
+            source=tags.get('source', 'fulltape'),
+            version=tags.get('version', 1),
+        )
+        for i in range(tagged)
+    ] + [
+        fire_row(1000 + i, day=day, source='fulltape', version=1) for i in range(null_tagged)
+    ]
+    study.write_parquet_atomic(fires_frame(rows), study.fires_path(out_dir, day))
+
+
+def test_the_date_with_the_most_values_is_picked(tmp_path):
+    window = ('2026-07-01', '2026-07-22')
+    fires_with_values(tmp_path, '2026-06-30', 50)  # before the window
+    fires_with_values(tmp_path, '2026-07-01', 3)
+    fires_with_values(tmp_path, '2026-07-08', 7, null_tagged=40)  # nulls are not values
+    fires_with_values(tmp_path, '2026-07-09', 5)
+    fires_with_values(tmp_path, '2026-07-22', 6)
+    fires_with_values(tmp_path, '2026-07-23', 50)  # after the window
+
+    assert study.most_values_date(tmp_path, window, set()) == '2026-07-08'
+    # A date's own superseded copy takes it out.
+    assert study.most_values_date(tmp_path, window, {'2026-07-08'}) == '2026-07-22'
+
+
+def test_the_earlier_date_wins_a_tie_and_the_window_ends_are_in(tmp_path):
+    window = ('2026-07-01', '2026-07-22')
+    fires_with_values(tmp_path, '2026-07-01', 5)
+    fires_with_values(tmp_path, '2026-07-22', 5)
+
+    assert study.most_values_date(tmp_path, window, set()) == '2026-07-01'
+    assert study.most_values_date(tmp_path, window, {'2026-07-01'}) == '2026-07-22'
+
+
+def test_only_fulltape_version_1_values_count(tmp_path):
+    window = ('2026-07-01', '2026-07-22')
+    fires_with_values(tmp_path, '2026-07-01', 30, source='bot_eod')
+    fires_with_values(tmp_path, '2026-07-02', 30, version=2)
+    fires_with_values(tmp_path, '2026-07-03', 4)
+
+    assert study.most_values_date(tmp_path, window, set()) == '2026-07-03'
+
+
+def test_no_date_holds_a_value(tmp_path):
+    window = ('2026-07-01', '2026-07-22')
+    fires_with_values(tmp_path, '2026-07-01', 30, source='bot_eod')
+
+    assert study.most_values_date(tmp_path, window, set()) is None
+    assert study.most_values_date(tmp_path / 'nowhere', window, set()) is None
+
+
+def test_superseded_dates_reads_the_date_of_each_copy(tmp_path):
+    folder = tmp_path / 'fulltape' / '_superseded'
+    folder.mkdir(parents=True)
+    for name in ('2026-09-12-abc123.parquet', '2026-09-12-def456.parquet', '2026-10-01-x.parquet', 'notes.txt'):
+        (folder / name).write_bytes(b'x')
+    con = duckdb.connect()
+    try:
+        got = study.superseded_dates(con, f'{tmp_path.as_posix()}/fulltape/_superseded/*')
+        # No copy at all is normal.
+        none = study.superseded_dates(con, f'{tmp_path.as_posix()}/elsewhere/_superseded/*')
+    finally:
+        con.close()
+
+    assert got == {'2026-09-12', '2026-10-01'}
+    assert none == set()
+
+
+def test_stored_matches_a_value_within_a_hundredth_and_a_null_only_an_undefined_result():
+    stored = pd.Series([1.0, 1.0, 1.0, np.nan, np.nan, 2.0])
+    today = pd.Series([1.009, 1.011, np.nan, np.nan, 3.0, 2.0])
+
+    got = study.stored_matches(stored, today)
+
+    assert got.tolist() == [True, False, False, True, False, True]
