@@ -53,15 +53,6 @@ vi.mock('../_lib/redis.js', () => ({
 
 vi.mock('botid/server', () => ({ checkBotId: mockCheckBotId }));
 
-// auth-helpers re-exports guest-auth, which reaches the Schwab and UW modules
-// through the api-helpers barrel; stub them as auth-helpers-rate-limit.test.ts
-// does. This endpoint touches neither.
-vi.mock('../_lib/schwab.js', () => ({ getAccessToken: vi.fn() }));
-vi.mock('../_lib/uw-concurrency.js', () => ({
-  acquireConcurrencySlot: vi.fn(),
-  releaseConcurrencySlot: vi.fn(),
-}));
-
 vi.mock('../_lib/sentry.js', () => ({
   Sentry: mockSentry,
   metrics: mockMetrics,

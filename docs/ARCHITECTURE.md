@@ -16,7 +16,7 @@ File counts are as of 2026-10-29.
 │   │   ├── guest-auth.ts                 # Guest-key read access (sc-guest cookie)
 │   │   ├── secret-compare.ts             # secretEquals / bearerMatches (constant-time compares)
 │   │   ├── request-scope.ts              # withRequestScope / withDbReader endpoint wrappers
-│   │   ├── api-helpers.ts                # Barrel: auth-helpers, uw-fetch, cron-helpers, schwab-fetch
+│   │   ├── api-helpers.ts                # Barrel: auth-helpers, uw-fetch, cron-helpers, schwab-fetch, four guest-auth guards
 │   │   ├── cron-helpers.ts               # cronGuard (method + CRON_SECRET + time window)
 │   │   ├── cron-instrumentation.ts       # withCronInstrumentation (Sentry + Axiom per run)
 │   │   ├── axiom.ts                      # reportCronRun → Axiom cron-runs dataset (axiom-fields.ts allowlist)

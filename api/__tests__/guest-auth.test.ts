@@ -3,8 +3,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mockRequest, mockResponse } from './helpers';
 
-// Mock the underlying botid/server entrypoint that api-helpers.ts wraps.
-// Keeping this at module level (not the api-helpers re-export) means the
+// Mock the underlying botid/server entrypoint that auth-helpers.ts wraps.
+// Keeping this at module level (not the auth-helpers export) means the
 // real parseCookies + isOwner stay intact for the pure-function tests below.
 // Use vi.hoisted so the mock var lives above the hoisted vi.mock call.
 const { checkBotIdMock } = vi.hoisted(() => ({

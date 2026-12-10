@@ -50,14 +50,6 @@ vi.mock('botid/server', () => ({
   checkBotId: vi.fn().mockResolvedValue({ isBot: false }),
 }));
 
-// auth-helpers re-exports guest-auth, which imports the api-helpers barrel;
-// stub the barrel's other network-facing dependencies like api-helpers.test.ts.
-vi.mock('../_lib/schwab.js', () => ({ getAccessToken: vi.fn() }));
-vi.mock('../_lib/uw-concurrency.js', () => ({
-  acquireConcurrencySlot: vi.fn(),
-  releaseConcurrencySlot: vi.fn(),
-}));
-
 vi.mock('../_lib/sentry.js', () => ({
   metrics: {
     rateLimited: mockRateLimited,
