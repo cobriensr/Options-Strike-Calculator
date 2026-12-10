@@ -1112,8 +1112,8 @@ def test_a_derive_version_bump_rederives_that_family_on_every_day(
 ) -> None:
     rig.run(_ctx(settings, clock))
     rig.events.clear()
-    # The scripts' real version is 2 (the causal exit rule): a bump is the next one.
-    monkeypatch.setattr(SCRIPTS[family], "DERIVE_VERSION", 3)
+    bumped = SCRIPTS[family].DERIVE_VERSION + 1
+    monkeypatch.setattr(SCRIPTS[family], "DERIVE_VERSION", bumped)
     other = next(f for f in FIRE_FAMILIES if f != family)
 
     result = rig.run(_ctx(settings, clock))
@@ -1123,8 +1123,10 @@ def test_a_derive_version_bump_rederives_that_family_on_every_day(
     assert _isos(rig.events, f"derive {other}") == []
     assert _isos(rig.events, "chains") == []
     stored = rig.manifest() or {}
-    assert all("|v3|" in fp for fp in stored["families"][family].values())
-    assert all("|v2|" in fp for fp in stored["families"][other].values())
+    assert all(f"|v{bumped}|" in fp for fp in stored["families"][family].values())
+    assert all(
+        f"|v{SCRIPTS[other].DERIVE_VERSION}|" in fp for fp in stored["families"][other].values()
+    )
 
 
 def test_a_chains_version_bump_rebuilds_chains_only(
@@ -2594,7 +2596,9 @@ def test_a_changed_target_makes_the_day_new(
     elif change == "chains-version":
         monkeypatch.setattr(research_derive, "CHAINS_VERSION", 2)
     else:
-        monkeypatch.setattr(exit_policy_search, "DERIVE_VERSION", 3)
+        monkeypatch.setattr(
+            exit_policy_search, "DERIVE_VERSION", exit_policy_search.DERIVE_VERSION + 1
+        )
 
     result = _night(rig, settings, clock, 2)
 

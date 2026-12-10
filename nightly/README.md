@@ -1292,8 +1292,9 @@ The two fire-family reports download only the days the manifest calls fresh. Whi
 `DERIVE_VERSION` bump catches up (a few nights), a report therefore covers the days
 re-derived so far and names the rest as "not derived yet": a day file of the old
 version is never read beside one of the new, and it is overwritten when its day comes up.
-Version 2 of both scripts is the causal exit rule (`simulate_rollover_exit`); `exit-policy`
-v2 also drops the `flow_inv_or_trail50_15` column.
+`flow-timing` version 2 is the causal exit rule (`simulate_rollover_exit`). `exit-policy`
+version 2 never runs that rule: it is the dropped `flow_inv_or_trail50_15` column and the
+fingerprint over the ids alone.
 
 - **A run rewrites the whole manifest.** It reads it at the start and saves it after
   each day it derives, once that day's objects are in R2. A hand edit made while a run
