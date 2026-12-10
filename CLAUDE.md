@@ -80,6 +80,7 @@ Implementer and reviewer briefs carry scope only (goal, files, constraints, acce
 
 - **Cite what you read.** A claim about current code that the work rests on (what a function writes, who calls it) names the file and symbol you read this session, or says `unverified`. Why: two briefs stated what a function writes without opening it.
 - **Back a "nothing else does X" claim with its search:** the pattern and the folders. Why: a recommendation to refuse an endpoint's saves missed its second caller.
+- **Have a bug checked before you report it (owner rule).** When you or a subagent finds a bug by reading existing code or data, the `verifier` agent tries to disprove it before you report it to the owner or fix it. If you must mention it sooner, call it `unverified`. A bug shown by a failing test or a logged error needs no check. Why: the main session reported a canceled-trades bug that a spec had already ruled out.
 
 ### Plan First (Large Changes)
 
