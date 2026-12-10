@@ -1,0 +1,232 @@
+{
+  "waivers": [
+    {
+      "file": "scripts/_lib/backfill-cli.mjs",
+      "reason": "legacy .mjs helper of the REST backfills, writes with raw SQL and imports src/; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/_lib/backup-dir-from-git.mjs",
+      "reason": "legacy .mjs helper of the candle repair CLIs, imports the repair helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/_lib/candles-backfill.mjs",
+      "reason": "legacy .mjs helper of the 1-minute candle backfills, imports src/ market hours; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/_lib/flow-data-backfill.mjs",
+      "reason": "legacy .mjs helper of the flow_data backfills, imports src/ timezone code; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/_lib/greek-nope-backfill.mjs",
+      "reason": "legacy .mjs helper that writes vega_flow_etf and nope_ticks through api/ bulkUpsert; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/_lib/index-candle-fit.mjs",
+      "reason": "legacy .mjs pure helper of the index candle refit, imports src/ market hours; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/_lib/index-candle-repair.mjs",
+      "reason": "legacy .mjs helper that inserts and deletes index_candles_1m rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/_lib/lottery-spot-repair.mjs",
+      "reason": "legacy .mjs helper that updates periscope_lottery_fires spot columns; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/_lib/net-prem-ticks-backfill.mjs",
+      "reason": "legacy .mjs helper that inserts net_flow_per_ticker_history rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/_lib/range-pos-backfill.mjs",
+      "reason": "legacy .mjs helper of backfill-range-pos, imports the backfill-cli helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/_lib/range-pos-split-repair.mjs",
+      "reason": "legacy .mjs helper that updates range_pos_at_trigger on split-affected fires; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/_lib/rebuild-backup.mjs",
+      "reason": "legacy .mjs helper that backs up, deletes and restores rebuilt rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-analysis-embeddings.mjs",
+      "reason": "legacy .mjs backfill that updates embeddings on the analyses table; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-dark-pool-prints.mjs",
+      "reason": "legacy .mjs backfill that inserts dark_pool_prints rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-day-embeddings.mjs",
+      "reason": "legacy .mjs backfill that inserts day_embeddings rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-day-features.mjs",
+      "reason": "legacy .mjs backfill that inserts day_features rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-day-ohlc.mjs",
+      "reason": "legacy .mjs backfill that updates day_embeddings OHLC columns; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-day-vix-bucket.mjs",
+      "reason": "legacy .mjs backfill that updates day_embeddings.vix_bucket; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-etf-candles-1m.mjs",
+      "reason": "thin .mjs CLI over the candles-backfill helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-etf-tide.mjs",
+      "reason": "thin .mjs CLI over the flow-data-backfill helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-flow-alerts.mjs",
+      "reason": "legacy .mjs backfill that inserts flow_alerts rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-flow-ratio.mjs",
+      "reason": "legacy .mjs backfill that inserts flow ratio monitor rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-gex-0dte.mjs",
+      "reason": "legacy .mjs backfill that inserts gex_strike_0dte rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-gex-strike-expiry.mjs",
+      "reason": "legacy .mjs backfill that inserts ws_gex_strike_expiry rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-greek-exposure-strike.mjs",
+      "reason": "legacy .mjs backfill that inserts per-strike greek exposure rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-greek-exposure.mjs",
+      "reason": "legacy .mjs backfill that inserts greek exposure rows and alters its table; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-greek-flow-etf-0dte.mjs",
+      "reason": "thin .mjs CLI over the greek-nope-backfill helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-greek-flow-etf.mjs",
+      "reason": "thin .mjs CLI over the greek-nope-backfill helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-greek-flow-ticker.mjs",
+      "reason": "legacy .mjs backfill that inserts greek_flow_per_ticker_history rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-greek-flow.mjs",
+      "reason": "thin .mjs CLI over the greek-nope-backfill helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-iv-monitor.mjs",
+      "reason": "legacy .mjs backfill that inserts IV monitor rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-local.mjs",
+      "reason": "thin .mjs CLI over the flow-data-backfill helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-lottery-fires.mjs",
+      "reason": "legacy .mjs backfill that inserts lottery_finder_fires rows from CSVs; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-net-prem-ticks.mjs",
+      "reason": "thin .mjs CLI over the net-prem-ticks-backfill helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-netflow.mjs",
+      "reason": "thin .mjs CLI over the flow-data-backfill helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-nope.mjs",
+      "reason": "thin .mjs CLI over the greek-nope-backfill helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-oi-change.mjs",
+      "reason": "legacy .mjs backfill that inserts OI change rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-oi-per-strike.mjs",
+      "reason": "legacy .mjs backfill that inserts per-strike open interest rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-range-pos.mjs",
+      "reason": "legacy .mjs backfill that updates range_pos_at_trigger on lottery fires; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-spot-gex.mjs",
+      "reason": "legacy .mjs backfill that inserts spot_exposures rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-spx-candles-1m.mjs",
+      "reason": "thin .mjs CLI over the candles-backfill helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-strike-exposure-lottery.mjs",
+      "reason": "legacy .mjs backfill that inserts per-strike exposure rows for the lottery universe; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-strike-exposure.mjs",
+      "reason": "legacy .mjs backfill that inserts per-strike exposure rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-takeit-scores.mjs",
+      "reason": "legacy .mjs backfill that updates Take-It scores on lottery_finder_fires and imports api/ scoring code; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-vol-surface.mjs",
+      "reason": "legacy .mjs backfill that inserts vol surface rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/backfill-zero-dte-flow.mjs",
+      "reason": "thin .mjs CLI over the flow-data-backfill helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/dedupe-periscope-2026-05-08.mjs",
+      "reason": "one-shot .mjs cleanup that deletes duplicate Periscope slots for 2026-05-08; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/grade-periscope-day.mjs",
+      "reason": "legacy .mjs CLI that inserts periscope_grades rows and imports api/ code; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/rebuild-backup.mjs",
+      "reason": "thin .mjs CLI over the rebuild-backup helper that deletes and restores rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/repair-index-candle-placeholders.mjs",
+      "reason": "thin .mjs CLI over the index-candle-repair helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/repair-range-pos-splits.mjs",
+      "reason": "thin .mjs CLI over the range-pos-split-repair helper that writes; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/replay-lottery-fires-2026-05-18.ts",
+      "reason": "fails the scripts type-check: takeitRow omits spot_at_trigger. Plan 2026-10-29-lottery-phase-b-e.md E1 (shared replay writer) replaces it"
+    },
+    {
+      "file": "scripts/replay-spike-detection.mjs",
+      "reason": "one-shot .mjs replay that inserts and updates vega_spike_events; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/rescue-rollup-ws-gex-strike-expiry.mjs",
+      "reason": "one-shot .mjs rescue that inserts strike_exposures rows; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/takeit-rollback.mjs",
+      "reason": "legacy .mjs CLI that writes the Take-It manifest to Vercel Blob; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/upload-archive-to-blob.mjs",
+      "reason": "one-shot .mjs upload of the archive to Vercel Blob; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/upload_takeit_bundles.mjs",
+      "reason": "one-shot .mjs upload of the Take-It bundles to Vercel Blob; port to TypeScript per owner preference 2026-11-13"
+    }
+  ]
+}

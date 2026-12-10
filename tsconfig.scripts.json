@@ -18,10 +18,13 @@
     "exactOptionalPropertyTypes": false,
     "forceConsistentCasingInFileNames": true
   },
-  /* AUD-M32: type-check the OPERATIONAL TypeScript scripts (prod-DB tooling +
-     backfills that import production logic). One-off research/probe scripts
-     (_probe-*, analyze-*-2026, replay-*) are intentionally excluded — they are
-     throwaway. */
+  /* AUD-M32: type-check the OPERATIONAL TypeScript scripts (prod-DB tooling,
+     backfills and replays that write production, and scripts that import
+     production logic). Read-only research and probe scripts (_probe-*,
+     _dump-*, most analyze-*) are left out: they are throwaway.
+     scripts/_lib/unchecked-writers.test.mjs fails when a script that writes
+     production is neither listed here (or imported by a script listed here)
+     nor waived with a reason in scripts/_lib/unchecked-writers-waivers.json. */
   "include": [
     "scripts/_lib/uw-tuned-backfill.ts",
     "scripts/_lib/uw-tuned-backfill.test.ts",
@@ -153,6 +156,15 @@
     "scripts/_lib/tag-periscope-source.test.ts",
     "scripts/migrate-db.ts",
     "scripts/verify-lottery-no-vanish.ts",
-    "scripts/entry-time-analysis.ts"
+    "scripts/entry-time-analysis.ts",
+    "scripts/run-pending-migrations.mts",
+    "scripts/replay-lottery-fires-2026-05-04-corrected.ts",
+    "scripts/replay-lottery-fires-2026-05-20-corrected.ts",
+    "scripts/replay-lottery-fires-2026-06-10.ts",
+    "scripts/replay-silent-boom-2026-05-18.ts",
+    "scripts/replay-silent-boom-2026-05-20.ts",
+    "scripts/replay-silent-boom-2026-06-10.ts",
+    "scripts/analyze-conviction-edge-2026-05-29.ts",
+    "scripts/analyze-conviction-multileg-2026-12-09.ts"
   ]
 }

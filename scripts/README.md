@@ -131,7 +131,7 @@ If you're not sure whether a script is stale:
 
 1. Check the last commit: `git log -1 --format=%cs -- scripts/<script>`. File times on a clone or worktree are checkout times, so `ls -lt` doesn't tell you. Older than ~3 months is suspect.
 2. Check `git log -- scripts/<script>` for the history. Messages like "one-off" or "ad-hoc" mean it's done.
-3. Check `tsconfig.scripts.json`: operational TypeScript scripts are type-checked there, and one-off research scripts are left out.
+3. Check `tsconfig.scripts.json`: the TypeScript scripts that write production (backfills, repairs and the replays) or import `api/` and `src/` code are type-checked there. Read-only research and probe scripts (`_probe-*`, `_dump-*`) are left out. A script that writes production but isn't listed has a waiver and a reason in `scripts/_lib/unchecked-writers-waivers.json`.
 4. Read the head of the file: most have a top-of-file comment describing intent and inputs.
 
 ## Adding a new script
@@ -142,3 +142,7 @@ If you're not sure whether a script is stale:
 4. Make it idempotent. Always.
 5. Give any script that writes a dry-run mode (most use `--dry-run`; some make writes opt-in with `--write`/`--apply`).
 6. Log row counts before/after writes so the operator can spot-check.
+7. If it writes production, type-check it or waive it. `scripts/_lib/unchecked-writers.test.mjs` scans every non-test `.ts`, `.mts` and `.mjs` script and fails the review when one that looks like a production writer is neither in the `tsconfig.scripts.json` program nor waived with a reason (10 characters or more) in `scripts/_lib/unchecked-writers-waivers.json`.
+   - A script is a writer when it has an uppercase `INSERT INTO`, `UPDATE … SET`, `DELETE FROM`, `TRUNCATE`, `ALTER TABLE` or `DROP TABLE`, or `bulkUpsert`; imports an S3 `PutObjectCommand` / `DeleteObjectCommand` or an `@vercel/blob` `put` / `del`; imports anything from `api/` or `src/`; or imports a script that is one of these. Lowercase SQL and dynamic SQL are not seen, and a keyword in a comment is flagged. A false flag costs one waiver line.
+   - A `.ts` or `.mts` writer goes in the `include` list of `tsconfig.scripts.json`. Fix what `npm run type-check` then reports; waive it only if it can't pass, and say what replaces it.
+   - No tsconfig checks `.mjs`, so an `.mjs` writer can only be waived. Write a new one in TypeScript instead. Delete the waiver when you port it or delete the script: the guard fails on a stale one.
