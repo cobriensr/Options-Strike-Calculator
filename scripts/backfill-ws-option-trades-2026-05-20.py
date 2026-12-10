@@ -24,10 +24,10 @@ The (hour, ticker) skip-list filter is the simpler, idempotent fix.
 
 Side effect: backfilled rows have synthesized ws_trade_id values, not
 canonical UW IDs. Downstream consumers (detect-lottery-fires,
-detect-silent-boom, replay-lottery-fires-2026-05-20.ts) aggregate by
-(ticker, option_chain, executed_at, price, size, side) — ws_trade_id
-is only used for dedup. The synthesized IDs are stable across re-runs
-of this script.
+detect-silent-boom, replay-lottery-fires-2026-05-20-corrected.ts)
+aggregate by (ticker, option_chain, executed_at, price, size, side) —
+ws_trade_id is only used for dedup. The synthesized IDs are stable
+across re-runs of this script.
 
 Usage:
     set -a; source .env.local; set +a

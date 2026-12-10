@@ -10,8 +10,9 @@
  * NULLIF(...,'')::numeric — this replay mirrors that read so qualifying
  * fires for the missed window get backfilled.
  *
- * Adapted from scripts/replay-lottery-fires-2026-05-04.ts. Differences
- * since that replay:
+ * Adapted from the original 2026-05-04 replay template, since deleted
+ * (scripts/replay-lottery-fires-2026-05-04-corrected.ts replaced it).
+ * Differences since that original:
  *   - SELECT now reads gamma from raw_payload (migration #168, NULLIF).
  *   - INSERT writes range_pos_at_trigger (UW stock candles).
  *   - INSERT writes cum_ncp_at_fire / cum_npp_at_fire (ticker flow).

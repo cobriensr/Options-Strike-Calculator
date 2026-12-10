@@ -11,7 +11,7 @@
  * aggregation. This replay mirrors that production SQL verbatim except
  * for replacing `NOW()` references with the per-tick `simulatedNow`.
  *
- * Structural template: scripts/replay-lottery-fires-2026-05-20.ts.
+ * Structural template: scripts/replay-lottery-fires-2026-05-20-corrected.ts.
  * Detector logic is very different from lottery — silent-boom does
  * 5-min bucket aggregation entirely in SQL (raw-tick projection blows
  * past the Neon HTTP 64 MB cap on busy days, per
