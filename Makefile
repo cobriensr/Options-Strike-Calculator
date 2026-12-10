@@ -58,9 +58,9 @@ PYTHON      := ml/.venv/$(VENV_BIN)/python
 HOME_DIR    := $(subst \,/,$(HOME))
 INPUT_DIR   ?= $(HOME_DIR)/Downloads/EOD-OptionFlow
 # Bot-EOD archive ({date}-trades.parquet). scripts/ingest-flow.py writes it
-# (--archive-dir); the enrich, exit-policy-search,
-# flow-inversion-timing and tune-flow-inversion scripts read it
-# (--parquet-dir). None of them has a default of its own here.
+# (--archive-dir); the enrich, exit-policy-search and
+# flow-inversion-timing scripts read it (--parquet-dir). None of them has a
+# default of its own here.
 PARQUET_DIR ?= $(HOME_DIR)/Desktop/Bot-Eod-parquet
 INPUT_DIR_FULLTAPE   ?= $(HOME_DIR)/Downloads/EOD-FullTape
 PARQUET_DIR_FULLTAPE ?= $(HOME_DIR)/Desktop/Eod-Full-Tape-parquet
@@ -92,7 +92,7 @@ DATE        ?= $(lastword $(PENDING_DATES))
 
 CSV_PATH    := $(INPUT_DIR)/bot-eod-report-$(DATE).csv
 
-.PHONY: help nightly nightly-one nightly-resume rollup analyze ingest plots enrich refit update tune check check-r2-env dry-run clean download-fulltape ingest-fulltape version takeit-rollback takeit-drift takeit-backfill py-test-cov
+.PHONY: help nightly nightly-one nightly-resume rollup analyze ingest plots enrich refit update check check-r2-env dry-run clean download-fulltape ingest-fulltape version takeit-rollback takeit-drift takeit-backfill py-test-cov
 
 help:
 	@echo "EOD options-flow pipeline targets:"
@@ -125,8 +125,6 @@ help:
 	@echo "  make update                   Run after \`make nightly\`: refit (dry run) + exit-policy search +"
 	@echo "                                feature audit + flow-inversion timing + tracker CSV. ~3-4m,"
 	@echo "                                designed to run nightly so day-over-day drift is captured."
-	@echo "  make tune                     Heavy parameter grid for flow-inversion (~25m). Run weekly,"
-	@echo "                                not nightly — same dataset every night doesn't move the answer."
 	@echo "  make dry-run                  Run analyze + ingest --keep-csv + plots"
 	@echo "  make check                    Sanity-check date detection, the CSV and the venv (the"
 	@echo "                                guard for ingest)"
@@ -312,16 +310,6 @@ takeit-drift:
 	fi
 	set -a && source $(ENV_FILE) && set +a && \
 	  $(PYTHON) ml/src/takeit_drift_monitor.py
-
-tune:
-	@echo ""
-	@echo "════════════════════════════════════════════════════════════════"
-	@echo "  TUNE — flow-inversion parameter grid (heavy, ~25m)"
-	@echo "════════════════════════════════════════════════════════════════"
-	@# 84 (prom × window × persist) combos × 63K fires per mode. Pure-
-	@# Python loops — slow but cache-warm-friendly. Run weekly: the
-	@# answer doesn't move on a single new day of data.
-	$(PYTHON) scripts/tune_flow_inversion.py --parquet-dir "$(PARQUET_DIR)"
 
 # Manually download the UW Full Tape zip for inspection / future research.
 #
