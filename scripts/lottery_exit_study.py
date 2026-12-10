@@ -27,8 +27,9 @@ microsecond must stay in the order the tape has them.
 
 Every file is written to a `.part` sibling and renamed, so a killed run leaves
 no half-written day under a final name. A date counts as done when its final
-file exists, never a `.part`. For `neon`, a date is done once its fires file
-exists, and that file is written last.
+file exists, never a `.part`. For `neon`, a date is done once both its fires
+and its flow file exist, and the fires file is written last, so `tape` can take
+a fires file as proof that the date was pulled whole.
 
 The study writes nothing to Neon or R2. A date that fails is named with its
 exception's class and nothing else (a database or R2 error's text can hold a
@@ -44,13 +45,14 @@ Usage (from the repo root; secrets come from .env.local, never printed):
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
 import sys
 import time
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -271,8 +273,8 @@ def pull_flow(cur: Any, date: str, tickers: Sequence[str]) -> pd.DataFrame:
 
 
 def pull_neon_day(con: Any, date: str, out_dir: Path) -> tuple[int, int]:
-    """Write the date's flow, then its fires: the fires file is what makes the
-    date done, so it goes last. Returns (fires, flow rows)."""
+    """Write the date's flow, then its fires: `tape` takes a fires file as proof
+    that the date was pulled whole, so it goes last. Returns (fires, flow rows)."""
     with con.cursor() as cur:
         cur.execute(_FIRES_SQL, (date,))
         fires = frame_from_cursor(cur)
@@ -332,6 +334,14 @@ def fired_chains(out_dir: Path, date: str) -> list[str]:
     return sorted(frame['option_chain_id'].dropna().unique())
 
 
+def tape_day_counts(out: Path) -> tuple[int, int]:
+    """(rows, chains with at least one print) of an extracted tape day. A fired
+    chain the tape has no print for is silent in the file, so the count is how
+    a short landing shows."""
+    frame = pd.read_parquet(out, columns=['option_chain_id'])
+    return len(frame), int(frame['option_chain_id'].nunique())
+
+
 # ── Subcommands ─────────────────────────────────────────────────────────────
 
 
@@ -361,8 +371,22 @@ def _report_failure(date: str, exc: Exception) -> None:
     print(f'{date} FAILED: {type(exc).__name__}', file=sys.stderr, flush=True)
 
 
-def _finish(pulled: int, skipped: int, failed: list[str]) -> None:
-    print(f'pulled={pulled} skipped={skipped} failed={len(failed)}', flush=True)
+def _connect_neon(helpers: Any, env_file: Path) -> Any:
+    """helpers.connect_neon with its stdout thrown away. When its retries run
+    out, utils.get_connection prints the driver's error text to stdout before it
+    exits, and that text holds the host and the user name. Its retry notices go
+    to stderr and name only the exception class, so they still show."""
+    with redirect_stdout(io.StringIO()):
+        return helpers.connect_neon(env_file)
+
+
+def _finish(pulled: int, failed: list[str], skipped: int | None = None) -> None:
+    """The run's last line. `skipped` is for a run that skips done dates itself;
+    `tape` lists only the days still to do, so it has none to count."""
+    counts = f'pulled={pulled} failed={len(failed)}'
+    if skipped is not None:
+        counts = f'pulled={pulled} skipped={skipped} failed={len(failed)}'
+    print(counts, flush=True)
     if failed:
         print(f'failed dates: {", ".join(failed)}', file=sys.stderr)
 
@@ -380,7 +404,7 @@ def run_neon(out_dir: Path, env_file: Path) -> int:
     dates = [d for d in landed if STUDY_FROM <= d <= STUDY_TO]
 
     try:
-        con = helpers.connect_neon(env_file)
+        con = _connect_neon(helpers, env_file)
         try:
             version = pull_reference(con, out_dir)
         finally:
@@ -403,11 +427,11 @@ def run_neon(out_dir: Path, env_file: Path) -> int:
             continue
         if not _awake_now():
             print(f'Neon sleeps from 18:00 CT: stopped before {date}', file=sys.stderr)
-            _finish(pulled, skipped, failed)
+            _finish(pulled, failed, skipped)
             return 2
         started = time.monotonic()
         try:
-            con = helpers.connect_neon(env_file)
+            con = _connect_neon(helpers, env_file)
             try:
                 fires, flow = pull_neon_day(con, date, out_dir)
             finally:
@@ -419,7 +443,7 @@ def run_neon(out_dir: Path, env_file: Path) -> int:
         pulled += 1
         secs = time.monotonic() - started
         print(f'{date} fires={fires:,} flow={flow:,} secs={secs:.1f}', flush=True)
-    _finish(pulled, skipped, failed)
+    _finish(pulled, failed, skipped)
     return 1 if failed else 0
 
 
@@ -445,14 +469,19 @@ def run_tape(out_dir: Path, env_file: Path) -> int:
                 )
             finally:
                 con.close()
+            rows, with_prints = tape_day_counts(tape_path(out_dir, date))
         except Exception as exc:
             failed.append(date)
             _report_failure(date, exc)
             continue
         pulled += 1
         secs = time.monotonic() - started
-        print(f'{date} chains={len(chains):,} secs={secs:.1f}', flush=True)
-    _finish(pulled, 0, failed)
+        print(
+            f'{date} rows={rows:,} chains={with_prints:,}/{len(chains):,} '
+            f'secs={secs:.1f}',
+            flush=True,
+        )
+    _finish(pulled, failed)
     return 1 if failed else 0
 
 

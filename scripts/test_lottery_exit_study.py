@@ -232,10 +232,10 @@ def test_a_killed_extract_is_not_a_finished_day(tmp_path, con, monkeypatch):
         raise Killed
 
     # The data is all written to the .part file; the process dies before the rename.
-    monkeypatch.setattr(study.os, 'replace', die)
-    with pytest.raises(Killed):
-        study.extract_tape_day(con, str(source), [CHAIN_A], out)
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:
+        patch.setattr(study.os, 'replace', die)
+        with pytest.raises(Killed):
+            study.extract_tape_day(con, str(source), [CHAIN_A], out)
 
     assert not out.exists()
     assert not out.with_name(out.name + '.part').exists()
@@ -249,10 +249,10 @@ def test_a_write_that_raises_leaves_the_old_file_whole(tmp_path, monkeypatch):
         Path(target).write_bytes(b'PAR1 half a file')
         raise OSError('disk full')
 
-    monkeypatch.setattr(pd.DataFrame, 'to_parquet', half_a_file)
-    with pytest.raises(OSError, match='disk full'):
-        study.write_parquet_atomic(pd.DataFrame({'id': [9]}), path)
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:
+        patch.setattr(pd.DataFrame, 'to_parquet', half_a_file)
+        with pytest.raises(OSError, match='disk full'):
+            study.write_parquet_atomic(pd.DataFrame({'id': [9]}), path)
 
     assert pd.read_parquet(path)['id'].tolist() == [1, 2, 3]
     assert not path.with_name(path.name + '.part').exists()
@@ -657,16 +657,18 @@ def test_neon_writes_the_fires_the_flow_and_the_reference_files(neon):
     neon.weights.assert_called_once()
 
 
-def test_a_done_date_is_not_pulled_again_but_the_reference_files_are(neon):
+def test_a_done_date_is_not_pulled_again_but_the_reference_files_are(neon, capsys):
     days = three_days(neon)
     assert neon.run() == 0
     neon.db.statements.clear()
+    capsys.readouterr()
     # The middle date was cut off before its fires file landed; the third is whole.
     study.fires_path(neon.out_dir, days[1]).unlink()
     neon.db.stats = [STATS[0]]
 
     assert neon.run() == 0
 
+    assert capsys.readouterr().out.splitlines()[-1] == 'pulled=1 skipped=2 failed=0'
     assert neon.db.queries('lottery_finder_fires') == [(days[1],)]
     assert dates_in(neon.out_dir / 'fires') == list(days)
     assert read(neon.out_dir / 'ticker_stats.parquet')['ticker'].tolist() == ['AAPL']
@@ -682,9 +684,9 @@ def test_the_fires_file_is_written_last(neon, monkeypatch):
             raise OSError('disk full')
         real_write(frame, path)
 
-    monkeypatch.setattr(study, 'write_parquet_atomic', fires_write_fails)
-    assert neon.run() == 1
-    monkeypatch.setattr(study, 'write_parquet_atomic', real_write)
+    with monkeypatch.context() as patch:
+        patch.setattr(study, 'write_parquet_atomic', fires_write_fails)
+        assert neon.run() == 1
 
     # The flow made it and the fires did not: the date is not done.
     assert study.flow_path(neon.out_dir, day).is_file()
@@ -756,6 +758,50 @@ def test_a_failed_connection_is_reported_by_class_only(neon, capsys):
     assert 'failed: OperationalError' in captured.err
     assert 'hunter2' not in captured.out + captured.err
     assert not neon.out_dir.exists()
+
+
+def refuses_after_printing_the_dsn(*_args):
+    """What utils.get_connection does when its retries run out: it prints the
+    driver's error text, host and user included, to stdout, and exits; the
+    helper turns the exit into this RuntimeError."""
+    print('Error: Could not connect to database: postgresql://trader:hunter2@host/db')
+    raise RuntimeError('could not connect to Neon (see the output above)')
+
+
+def assert_nothing_of_the_dsn_was_shown(capsys) -> str:
+    captured = capsys.readouterr()
+    shown = captured.out + captured.err
+    assert 'hunter2' not in shown
+    assert 'postgresql://' not in shown
+    return captured.err
+
+
+def test_the_connection_text_never_reaches_stdout_before_the_dates(neon, capsys):
+    three_days(neon)
+    neon.connect.side_effect = refuses_after_printing_the_dsn
+
+    assert neon.run() == 1
+
+    err = assert_nothing_of_the_dsn_was_shown(capsys)
+    assert 'ticker stats and feed cutoffs failed: RuntimeError' in err
+
+
+def test_the_connection_text_never_reaches_stdout_for_a_date(neon, capsys):
+    days = three_days(neon)
+    # The reference step's connection works; each date's connection then refuses.
+    connections = iter([neon.db.connect])
+
+    def connect(env_file):
+        return next(connections, refuses_after_printing_the_dsn)(env_file)
+
+    neon.connect.side_effect = connect
+
+    assert neon.run() == 1
+
+    err = assert_nothing_of_the_dsn_was_shown(capsys)
+    for day in days:
+        assert f'{day} FAILED: RuntimeError' in err
+    assert dates_in(neon.out_dir / 'fires') == []
 
 
 def test_a_failed_listing_is_reported_by_class_only(neon, capsys):
@@ -873,8 +919,10 @@ def tape(monkeypatch, tmp_path):
     monkeypatch.setattr(helpers, 'tape_url', lambda day: str(source_dir / f'{day}-fulltape.parquet'))
     monkeypatch.setattr(helpers, 'connect_neon', plumbing.neon)
 
-    def add_day(day: str, in_r2: bool = True) -> None:
-        fired = pd.DataFrame({'option_chain_id': [CHAIN_A, CHAIN_C, CHAIN_A]})
+    def add_day(
+        day: str, in_r2: bool = True, fired_chains=(CHAIN_A, CHAIN_C, CHAIN_A)
+    ) -> None:
+        fired = pd.DataFrame({'option_chain_id': list(fired_chains)})
         study.write_parquet_atomic(fired, study.fires_path(plumbing.out_dir, day))
         if in_r2:
             pq.write_table(sample_tape('current'), source_dir / f'{day}-fulltape.parquet')
@@ -884,12 +932,18 @@ def tape(monkeypatch, tmp_path):
     return plumbing
 
 
-def test_tape_extracts_each_date_with_fires_and_no_tape(tape):
+def test_tape_extracts_each_date_with_fires_and_no_tape(tape, capsys):
     for day in ('2026-05-20', '2026-05-21'):
         tape.add_day(day)
 
     assert tape.run() == 0
 
+    out = capsys.readouterr().out.splitlines()
+    # Each day: the rows written, and how many of the fired chains had a print.
+    assert out[1].startswith('2026-05-20 rows=20 chains=2/2 secs=')
+    assert out[2].startswith('2026-05-21 rows=20 chains=2/2 secs=')
+    # `tape` lists only the days still to do, so it has no skipped count.
+    assert out[-1] == 'pulled=2 failed=0'
     for day in ('2026-05-20', '2026-05-21'):
         table = pq.read_table(study.tape_path(tape.out_dir, day))
         assert table.column_names == TAPE_COLUMNS
@@ -901,6 +955,17 @@ def test_tape_extracts_each_date_with_fires_and_no_tape(tape):
     assert tape.statements == [f"SET temp_directory = '{spill}'"] * 2
     tape.neon.assert_not_called()
     assert not list(tape.out_dir.rglob('*.part'))
+
+
+def test_a_fired_chain_with_no_prints_shows_in_the_day_line(tape, capsys):
+    gone = 'SPXW260520P07000000'  # fired, but the tape has no print for it
+    tape.add_day(DAY, fired_chains=(CHAIN_A, gone))
+
+    assert tape.run() == 0
+
+    # Silent in the file; the line is where a short landing shows.
+    assert f'{DAY} rows=10 chains=1/2 secs=' in capsys.readouterr().out
+    assert set(pq.read_table(study.tape_path(tape.out_dir, DAY))['option_chain_id'].to_pylist()) == {CHAIN_A}
 
 
 def test_tape_with_nothing_to_do_never_connects(tape):
@@ -943,7 +1008,8 @@ def test_one_bad_day_does_not_stop_the_rest(tape, capsys):
 
 
 def test_main_wants_a_subcommand_the_study_has():
-    for argv in ([], ['check']):
+    # No later task adds a subcommand by this name, so the test outlives them.
+    for argv in ([], ['frobnicate']):
         with pytest.raises(SystemExit) as stop:
             study.main(argv)
         assert stop.value.code == 2
