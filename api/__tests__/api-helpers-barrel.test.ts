@@ -5,8 +5,10 @@
  * the `api-helpers` barrel is the one place that re-exports the guest guards.
  * `auth-helpers` re-exporting `guest-auth` too would close an import cycle
  * (auth-helpers -> guest-auth -> auth-helpers), so a guard on each side:
- *   - every name `api-helpers` exposed before the move is still there, and is
- *     the same function the defining module exports;
+ *   - the four guest guards, and the three helpers `guest-auth` takes from
+ *     `auth-helpers`, are still exposed by `api-helpers`, each the same
+ *     function the defining module exports (the other names `api-helpers`
+ *     exposes are not checked here);
  *   - `auth-helpers` exports none of the four guest guards.
  */
 

@@ -132,8 +132,8 @@ describe('validateBundle', () => {
 });
 
 // The class is defined in takeit-bundle-schema and re-exported by
-// takeit-score, whose importers (the loader, the detectors) match it with
-// instanceof. One class under both names keeps those checks true.
+// takeit-score, whose importer takeit-bundle-loader matches it with
+// instanceof. One class under both names keeps that check true.
 describe('BundleSchemaError export', () => {
   it('is the same class from takeit-score and takeit-bundle-schema', () => {
     expect(BundleSchemaErrorFromSchema).toBeTypeOf('function');
