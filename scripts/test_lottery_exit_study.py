@@ -10,6 +10,7 @@ DuckDB connection. Run:
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import inspect
 import io
@@ -2910,7 +2911,14 @@ def refit_world() -> tuple[pd.DataFrame, dict[str, tuple[int, int, int, int]]]:
     return aged_fires(rows), counts
 
 
-def test_refit_quintiles_matches_the_production_refit():
+def ranking_of(fires: pd.DataFrame, value: str, as_of: pd.Timestamp) -> dict[str, int]:
+    """The quintile each ticker gets from the refit the report builds its lists
+    with (refit_list), leaving out the tickers it gives no rating."""
+    listed = study.refit_list(fires, value, as_of, {}, set())
+    return {t: q for t, q in listed.items() if q is not None}
+
+
+def test_refit_list_matches_the_production_refit():
     fires, counts = refit_world()
 
     got_counts = study.refit_counts(fires, 'value', AS_OF)
@@ -2927,23 +2935,25 @@ def test_refit_quintiles_matches_the_production_refit():
     expected = enrich.quintile_cuts(blends)
     assert set(expected) == {'AAA', 'BBB', 'CCC', 'DDD'}  # EEE is under the floor everywhere
     assert expected['DDD'] == 5  # twelve wins of twelve ranks on top
-    assert study.refit_quintiles(fires, 'value', AS_OF) == expected
+    assert ranking_of(fires, 'value', AS_OF) == expected
+    # EEE fired, but under the floor of ten in both windows: listed, with no rating.
+    assert study.refit_list(fires, 'value', AS_OF, {}, set())['EEE'] is None
 
 
-def test_refit_quintiles_wants_a_win_at_fifty_and_reads_the_value_it_is_given():
+def test_refit_list_wants_a_win_at_fifty_and_reads_the_value_it_is_given():
     fires = aged_fires([('AAA', d, 49.99) for d in range(1, 12)] + [('BBB', d, 50.0) for d in range(1, 12)])
     fires['other'] = np.where(fires['underlying_symbol'] == 'AAA', 100.0, 0.0)
 
-    assert study.refit_quintiles(fires, 'value', AS_OF) == {'AAA': 1, 'BBB': 5}
-    assert study.refit_quintiles(fires, 'other', AS_OF) == {'AAA': 5, 'BBB': 1}
+    assert ranking_of(fires, 'value', AS_OF) == {'AAA': 1, 'BBB': 5}
+    assert ranking_of(fires, 'other', AS_OF) == {'AAA': 5, 'BBB': 1}
 
 
-def test_refit_quintiles_of_nothing_is_empty():
+def test_refit_list_of_nothing_is_empty():
     fires, _ = refit_world()
 
-    assert study.refit_quintiles(fires.iloc[0:0], 'value', AS_OF) == {}
+    assert ranking_of(fires.iloc[0:0], 'value', AS_OF) == {}
     assert study.refit_counts(fires.iloc[0:0], 'value', AS_OF).empty
-    assert study.refit_quintiles(fires, 'value', AS_OF - pd.Timedelta(days=400)) == {}
+    assert ranking_of(fires, 'value', AS_OF - pd.Timedelta(days=400)) == {}
 
 
 def test_a_refit_as_of_an_earlier_day_reads_only_the_fires_before_it():
@@ -2999,7 +3009,7 @@ def test_a_refit_leaves_a_row_with_no_fire_at_its_frozen_quintile():
 
     listed = study.refit_list(fires, 'value', AS_OF, frozen, rows)
 
-    ranking = study.refit_quintiles(fires, 'value', AS_OF)
+    ranking = ranking_of(fires, 'value', AS_OF)
     # Rows that fired take the refit's answer, whatever they were.
     assert listed['AAA'] == ranking['AAA']
     assert listed['BBB'] == ranking['BBB']
@@ -3792,6 +3802,9 @@ def entry_oracle(written, row) -> dict[str, tuple[float | None, datetime | None]
         'old_exit': sale(exit_ts if status == 'inversion' else None),
         'hold': sale(None),
         'after_30': sale(entry_ts + timedelta(minutes=30)),
+        # The stored value is the column as it stands; its minutes run to the old
+        # rule's exit minute, whatever the old rule's status.
+        'stored': (row.realized_flow_inversion_pct, exit_ts),
     }
 
 
@@ -3814,6 +3827,7 @@ def test_a_window_day_prices_every_entry_each_way(tmp_path):
         'defaults_ask': study.price(inputs, THE_DEFAULTS, at_ask=True),
     }
     seen_old_exit_sold = False
+    stored_minutes_checked = 0
     for row in entries.itertuples():
         got = wide.loc[row.id]
         for name, priced in expected.items():
@@ -3827,7 +3841,8 @@ def test_a_window_day_prices_every_entry_each_way(tmp_path):
         )
         assert np.isnan(got['chosen_ask_min']) and np.isnan(got['defaults_ask_min'])
         assert got['stored_pct'] == pytest.approx(row.realized_flow_inversion_pct, nan_ok=True)
-        # Today's exit time at the bid, holding, selling after 30 minutes.
+        # Today's exit time at the bid, holding, selling after 30 minutes, and
+        # the stored value (whose minutes run to today's rule's exit minute).
         for name, (pct, at) in entry_oracle(written, row).items():
             assert got[f'{name}_pct'] == pytest.approx(
                 np.nan if pct is None else pct, nan_ok=True
@@ -3836,10 +3851,14 @@ def test_a_window_day_prices_every_entry_each_way(tmp_path):
                 assert got[f'{name}_min'] == pytest.approx(
                     (at - row.entry_time_ct).total_seconds() / 60.0
                 ), name
+                stored_minutes_checked += name == 'stored'
         seen_old_exit_sold |= got['old_exit_status'] == 'sold'
         assert got['hold_status'] == 'held_no_signal'
     assert seen_old_exit_sold  # at least one entry sells on today's exit minute
+    assert stored_minutes_checked > 1  # and the stored minutes were checked against a clock
     assert part.wide['stored_pct'].notna().any()
+    # The stored value's minutes are not one number: they follow each entry's exit.
+    assert part.wide['stored_min'].nunique() > 1
 
 
 def test_a_window_days_ask_lines_buy_at_the_ask_and_the_others_at_the_recorded_entry(tmp_path):
@@ -3871,6 +3890,21 @@ def test_a_window_days_ask_lines_buy_at_the_ask_and_the_others_at_the_recorded_e
         assert wide[name + '_ask_pct'].to_numpy() == pytest.approx(
             at_ask.loc[ids].to_numpy(), nan_ok=True
         )
+
+    # The lists read every fire's value: the chosen settings' at the recorded
+    # entry (`new`) and at the ask (`new_ask`), in the fires file's order.
+    every, _ = study.prepare_day(tmp_path, DAY, written.fires)
+    new = study.price(every, A_WIDE_ONE).set_index('id')['pct']
+    new_ask = study.price(every, A_WIDE_ONE, at_ask=True).set_index('id')['pct']
+    assert part.slim['new'].to_numpy() == pytest.approx(
+        written.fires['id'].map(new).to_numpy(), nan_ok=True
+    )
+    assert part.slim['new_ask'].to_numpy() == pytest.approx(
+        written.fires['id'].map(new_ask).to_numpy(), nan_ok=True
+    )
+    assert not np.allclose(
+        part.slim['new'].to_numpy(), part.slim['new_ask'].to_numpy(), equal_nan=True
+    )
 
 
 def test_a_tune_day_has_no_ask_prices(tmp_path):
@@ -4096,12 +4130,16 @@ def test_list_csv_has_a_row_a_ticker_with_the_flips_first(reported):
     assert table['ticker'].is_unique
     assert set(table['ticker']) == {'AAPL', 'NVDA', 'QQQ', 'SPY', 'TSLA'}
     assert table.columns.tolist() == [
-        'ticker', 'flips', 'state_now', 'state_refit_stored', 'state_refit_new',
-        'state_refit_new_ask', 'quintile_now', 'quintile_refit_stored', 'quintile_refit_new',
-        'quintile_refit_new_ask', 'fires_stored', 'fires_new',
+        'ticker', 'flips', 'flip_direction', 'ask_flips', 'ask_flip_direction', 'state_now',
+        'state_refit_stored', 'state_refit_new', 'state_refit_new_ask', 'quintile_now',
+        'quintile_refit_stored', 'quintile_refit_new', 'quintile_refit_new_ask', 'fires_stored',
+        'fires_new',
     ]
     flips = table['flips'].astype(str).str.lower().eq('true').tolist()
     assert flips == sorted(flips, reverse=True)  # the flips first
+    # Hidden now (TSLA, SPY) and hidden under the new rule: nothing changes side.
+    assert not any(flips)
+    assert (table['flip_direction'] == '').all() and (table['ask_flip_direction'] == '').all()
     by_ticker = table.set_index('ticker')
     # Frozen: TSLA hidden (2), AAPL no rating, NVDA no row, SPY hidden (1), QQQ shown (4).
     assert by_ticker.loc['TSLA', 'state_now'] == 'hidden'
@@ -4160,6 +4198,8 @@ def test_the_feed_section_counts_the_last_sessions_under_four_lists(reported):
 
     assert 'last 19 sessions' in text or 'last 20 sessions' in text
     rows = table_after(text, '| list')
+    # Every column is a figure a day, none a total over the sessions.
+    assert rows[0] == ['list', 'feed rows a day', 'rows hidden a day', 'tier 1 a day', 'tier 2 a day']
     assert [r[0] for r in rows[1:]] == [
         'frozen (now)',
         "refit, today's values",
@@ -4179,7 +4219,7 @@ def test_the_feed_section_reads_only_the_last_sessions(reporting, monkeypatch):
     last_five = sorted(REPORT_DAYS)[-5:]
     feed = pd.concat([study.feed_rows(reporting.written[d].fires) for d in last_five])
     frozen_row = next(r for r in table_after(text, '| list') if r[0] == 'frozen (now)')
-    assert frozen_row[1] == f'{len(feed):,}'
+    assert frozen_row[1] == f'{len(feed) / 5:.1f}'  # a day, over the five sessions
 
 
 def test_the_hiding_section_skips_a_month_and_runs_the_others(reported):
@@ -4190,7 +4230,9 @@ def test_the_hiding_section_skips_a_month_and_runs_the_others(reported):
     assert '2026-10-01' in text and '2026-12-01' in text
     assert not any('skipped' in line for line in text.splitlines() if '2026-10-01' in line)
     pooled = [line for line in text.splitlines() if 'pooled' in line.lower() and line.startswith('|')]
-    assert len(pooled) == 1
+    # The pooled line, and the pooled line over the entries the feed shows.
+    assert len(pooled) == 2
+    assert pooled[1].startswith('| pooled, entries the feed shows ($0.10 or more) |')
     verdict = re.search(r'^Verdict: \*\*(.+?)\*\*', text, flags=re.MULTILINE)
     assert verdict is not None
     assert verdict.group(1) in ('hiding helps', 'no', "can't tell")
@@ -4236,8 +4278,9 @@ def test_the_feed_numbers_are_the_tiers_of_each_lists_quintiles(reported):
             tier1 += qas >= 16
             tier2 += 12 <= qas < 16
         row = table[label]
-        assert row[1] == f'{len(feed):,}'
-        assert row[2] == f'{hidden:,} ({hidden / len(feed):.1%})'
+        # Every figure is a day, over the sessions; the share is of the feed's rows.
+        assert row[1] == f'{len(feed) / len(sessions):.1f}'
+        assert row[2] == f'{hidden / len(sessions):.1f} ({hidden / len(feed):.1%})'
         assert row[3] == f'{tier1 / len(sessions):.1f}'
         assert row[4] == f'{tier2 / len(sessions):.1f}'
         seen.add((hidden, tier1, tier2))
@@ -4266,7 +4309,7 @@ def test_a_ticker_with_no_row_has_no_quintile_in_the_feed():
     frozen = next(line for line in lines if line.startswith('| frozen'))
     row = [c.strip() for c in frozen.strip('|').split('|')]
     # ROW: qas 14 + 5 = 19, tier 1. NOROW has no row, so no bonus: qas 14, tier 2. LOW is hidden.
-    assert row[1:] == ['3', '1 (33.3%)', '1.0', '1.0']
+    assert row[1:] == ['3.0', '1.0 (33.3%)', '1.0', '1.0']
 
 
 def test_a_feed_with_no_rows_says_so():
@@ -4756,7 +4799,30 @@ def test_verify_stops_when_neon_goes_to_sleep_mid_run(verifying, monkeypatch, ca
     assert verifying.run('2026-05-20', '2026-05-21') == 2
 
     assert verifying.db.queries('lottery_finder_fires') == [('2026-05-20',)]
-    assert 'stopped before 2026-05-21' in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert 'stopped before 2026-05-21' in captured.err
+    # The last line still comes, and says where it stopped.
+    assert 'verify: dates=2 mismatches=0 failed=0 stopped_before=2026-05-21' in captured.out
+
+
+def test_verify_that_stops_for_the_night_after_a_mismatch_exits_1_and_still_sums_up(
+    verifying, monkeypatch, capsys
+):
+    verifying.set_day('2026-05-20', [(7, 'sold', 12.5)], [neon_state(7, 1.0, 'fulltape', 2)])
+    verifying.set_day('2026-05-21', [(8, 'sold', 12.5)], [neon_state(8, 12.5, 'fulltape', 2)])
+    freeze_clock(
+        monkeypatch,
+        datetime(2026, 12, 9, 17, 0, tzinfo=CT),
+        datetime(2026, 12, 9, 17, 59, tzinfo=CT),
+        datetime(2026, 12, 9, 18, 0, tzinfo=CT),
+    )
+
+    assert verifying.run('2026-05-20', '2026-05-21') == 1  # a mismatch outranks the stop
+
+    captured = capsys.readouterr()
+    assert 'MISMATCH 2026-05-20 id=7' in captured.out
+    assert 'verify: dates=2 mismatches=1 failed=0 stopped_before=2026-05-21' in captured.out
+    assert 'stopped before 2026-05-21' in captured.err
 
 
 def test_verify_names_a_database_error_by_its_class_only(verifying, capsys):
@@ -4817,3 +4883,513 @@ def test_verify_loads_the_env_file_it_resolved(verifying):
     assert verifying.run(VERIFY_DAY) == 0
 
     verifying.load_env.assert_called_once_with(verifying.resolve.return_value)
+
+
+# ── What the report tells the owner ─────────────────────────────────────────
+
+
+def a_list_world():
+    """Eight tickers with the quintile each of the four lists gives them. H2S,
+    S2H and BOTH change sides between the frozen list and the new rule; ASKONLY,
+    ASKUP and BOTH between the new rule and the new rule at the ask. REFITONLY
+    differs between the two refits only, so it is no flip. NOROW has no row."""
+    rows = {'H2S', 'S2H', 'ASKONLY', 'ASKUP', 'BOTH', 'REFITONLY', 'ALWAYS_HIDDEN'}
+    lists = {
+        'now': {'H2S': 1, 'S2H': 4, 'ASKONLY': 4, 'ASKUP': 1, 'BOTH': 2, 'REFITONLY': 4, 'ALWAYS_HIDDEN': 1},
+        'stored': {
+            'H2S': 1, 'S2H': 4, 'ASKONLY': 4, 'ASKUP': 1, 'BOTH': 2, 'REFITONLY': 1, 'ALWAYS_HIDDEN': 1,
+            'NOROW': 5,
+        },
+        'new': {
+            'H2S': 4, 'S2H': 2, 'ASKONLY': 3, 'ASKUP': 2, 'BOTH': 4, 'REFITONLY': 4, 'ALWAYS_HIDDEN': 2,
+            'NOROW': 1,
+        },
+        'new_ask': {
+            'H2S': 4, 'S2H': 2, 'ASKONLY': 2, 'ASKUP': 4, 'BOTH': 1, 'REFITONLY': 4, 'ALWAYS_HIDDEN': 2,
+            'NOROW': 1,
+        },
+    }
+    return lists, rows, study._empty_part(DAY, None, None, 0.0).slim
+
+
+def test_a_flip_is_the_frozen_list_against_the_new_rule_and_says_which_way():
+    lists, rows, slim = a_list_world()
+
+    frame = study.list_frame(lists, rows, slim)
+
+    # The flips first, then the changes at the ask, then the rest, each by ticker
+    # (ALWAYS_HIDDEN sorts ahead of the ask changes, so a sort on flips alone
+    # would put it among them).
+    assert frame['ticker'].tolist() == [
+        'BOTH', 'H2S', 'S2H', 'ASKONLY', 'ASKUP', 'ALWAYS_HIDDEN', 'NOROW', 'REFITONLY'
+    ]
+    by = frame.set_index('ticker')
+    assert by['flips'].to_dict() == {
+        'BOTH': True, 'H2S': True, 'S2H': True, 'ASKONLY': False, 'ASKUP': False,
+        'NOROW': False, 'REFITONLY': False, 'ALWAYS_HIDDEN': False,
+    }
+    assert by['flip_direction'].to_dict() == {
+        'BOTH': 'hidden to shown', 'H2S': 'hidden to shown', 'S2H': 'shown to hidden',
+        'ASKONLY': '', 'ASKUP': '', 'NOROW': '', 'REFITONLY': '', 'ALWAYS_HIDDEN': '',
+    }
+    assert by['ask_flips'].to_dict() == {
+        'BOTH': True, 'H2S': False, 'S2H': False, 'ASKONLY': True, 'ASKUP': True,
+        'NOROW': False, 'REFITONLY': False, 'ALWAYS_HIDDEN': False,
+    }
+    assert by['ask_flip_direction'].to_dict() == {
+        'BOTH': 'shown to hidden', 'H2S': '', 'S2H': '', 'ASKONLY': 'shown to hidden',
+        'ASKUP': 'hidden to shown', 'NOROW': '', 'REFITONLY': '', 'ALWAYS_HIDDEN': '',
+    }
+
+
+def test_the_list_section_counts_the_flips_by_direction_and_the_changes_at_the_ask():
+    lists, rows, slim = a_list_world()
+    lines = study._list_section(study.list_frame(lists, rows, slim), '2026-06-17')
+    text = '\n'.join(lines)
+
+    flips = next(line for line in lines if line.startswith('- *now to new rule*'))
+    asks = next(line for line in lines if line.startswith('- *new rule to the ask*'))
+    assert '3 of 8 tickers change sides' in flips
+    assert '2 hidden to shown, 1 shown to hidden' in flips
+    assert '3 of 8 tickers change sides' in asks
+    assert '1 hidden to shown, 2 shown to hidden' in asks
+    table = table_after(text, '| ticker')
+    assert table[0][:3] == ['ticker', 'now to new rule', 'new rule to the ask']
+    assert {r[0]: r[1:3] for r in table[1:]} == {
+        'BOTH': ['hidden to shown', 'shown to hidden'],
+        'H2S': ['hidden to shown', ''],
+        'S2H': ['shown to hidden', ''],
+        'ASKONLY': ['', 'shown to hidden'],
+        'ASKUP': ['', 'hidden to shown'],
+        'NOROW': ['', ''],
+        'REFITONLY': ['', ''],
+        'ALWAYS_HIDDEN': ['', ''],
+    }
+
+
+def test_a_list_that_does_not_move_says_so_in_both_counts():
+    quiet = {'AAA': 1, 'BBB': 4}
+    lists = dict.fromkeys(('now', 'stored', 'new', 'new_ask'), quiet)
+    slim = study._empty_part(DAY, None, None, 0.0).slim
+
+    lines = study._list_section(study.list_frame(lists, {'AAA', 'BBB'}, slim), '2026-06-17')
+
+    flips = next(line for line in lines if line.startswith('- *now to new rule*'))
+    asks = next(line for line in lines if line.startswith('- *new rule to the ask*'))
+    assert flips.count('0 of 2 tickers change sides (0 hidden to shown, 0 shown to hidden)') == 1
+    assert asks.count('0 of 2 tickers change sides (0 hidden to shown, 0 shown to hidden)') == 1
+
+
+def numbers_pair(chosen_mean, chosen_score, hold_mean, hold_score) -> pd.DataFrame:
+    rows = [
+        {
+            'method': method, 'entries': 10, 'mean': mean, 'median': mean, 'win_share': 0.1,
+            'minutes': 5.0, 'no_quote_share': np.nan, 'day_score': score, 'days': 4,
+        }
+        for method, mean, score in (
+            ('chosen', chosen_mean, chosen_score), ('hold', hold_mean, hold_score)
+        )
+    ]
+    return pd.DataFrame(rows, columns=study._NUMBER_COLUMNS)
+
+
+@pytest.mark.parametrize(
+    ('figures', 'says', 'does_not_say'),
+    [
+        # Beats holding on both.
+        (
+            (2.0, 0.5, -1.0, -0.2),
+            ['beat holding to the close on the mean (+2.0% against -1.0%)',
+             'and beat it on the day score (0.50 against -0.20)'],
+            ['do not beat', 'does not beat'],
+        ),
+        # Loses on both: the report says the rule does not beat holding.
+        (
+            (-2.0, -0.5, 1.0, 0.3),
+            ['do not beat holding to the close on the mean (-2.0% against +1.0%)',
+             'and do not beat it on the day score (-0.50 against 0.30)',
+             'The rule does not beat holding to the close.'],
+            ['settings beat holding', 'and beat it'],
+        ),
+        # The mean beats it, the day score does not.
+        (
+            (2.0, -0.5, -1.0, 0.3),
+            ['beat holding to the close on the mean (+2.0% against -1.0%)',
+             'and do not beat it on the day score (-0.50 against 0.30)'],
+            ['The rule does not beat'],
+        ),
+        # The day score beats it, the mean does not.
+        (
+            (-2.0, 0.5, -1.0, 0.3),
+            ['do not beat holding to the close on the mean (-2.0% against -1.0%)',
+             'and beat it on the day score (0.50 against 0.30)'],
+            ['The rule does not beat'],
+        ),
+        # A tie is not a win.
+        (
+            (1.0, 0.4, 1.0, 0.4),
+            ['do not beat holding to the close on the mean (+1.0% against +1.0%)',
+             'and do not beat it on the day score (0.40 against 0.40)',
+             'The rule does not beat holding to the close.'],
+            ['settings beat holding', 'and beat it'],
+        ),
+        # No day score to compare: no claim about it.
+        (
+            (-2.0, np.nan, 1.0, np.nan),
+            ['do not beat holding to the close on the mean (-2.0% against +1.0%)',
+             'the day score cannot be compared (fewer than two days differ)',
+             'The rule does not beat holding to the close.'],
+            ['and beat it', 'and do not beat it'],
+        ),
+        (
+            (2.0, np.nan, 1.0, 0.3),
+            ['beat holding to the close on the mean (+2.0% against +1.0%)',
+             'the day score cannot be compared (fewer than two days differ)'],
+            ['The rule does not beat'],
+        ),
+    ],
+)
+def test_the_report_says_whether_the_rule_beats_holding_to_the_close(figures, says, does_not_say):
+    line = study._against_hold(numbers_pair(*figures))
+
+    assert line.startswith('On the entries every method prices, the chosen settings ')
+    for text in says:
+        assert text in line
+    for text in does_not_say:
+        assert text not in line
+
+
+def test_each_window_says_whether_the_rule_beats_holding_to_the_close(reported):
+    text = section(reported.text, 4)
+    answers = []
+    for heading in ('### Tune window', '### Confirm window'):
+        start = text.index(heading)
+        end = text.find('### ', start + 4)
+        block = text[start: end if end > 0 else len(text)]
+        # The line sets the figures of the second table (the entries every method
+        # prices) against each other, and sits under it.
+        common = table_after(block[block.index('Entries every method prices'):], '| method')
+        rows = {r[0]: r for r in common[1:]}
+        chosen, hold = rows['chosen settings'], rows['hold to the close']
+        found = [
+            row for row in block.splitlines()
+            if row.startswith('On the entries every method prices, the chosen settings')
+        ]
+        assert len(found) == 1, heading
+        said = found[0]
+        mean = f'on the mean ({chosen[2]} against {hold[2]})'
+        score = f'on the day score ({chosen[-1]} against {hold[-1]})'
+        assert mean in said and score in said
+        beats_mean = float(chosen[2].rstrip('%')) > float(hold[2].rstrip('%'))
+        beats_score = float(chosen[-1]) > float(hold[-1])
+        assert (f'the chosen settings beat holding to the close {mean}' in said) == beats_mean
+        assert (f'and beat it {score}' in said) == beats_score
+        answers.append((beats_mean, beats_score))
+    # The sample world answers differently in its two windows, so this reads both ways.
+    assert len(set(answers)) == 2
+
+
+def ask_gap_world(tmp_path):
+    """A confirm-window day with an entry the recorded entry prices and the ask
+    leaves without a value (fire 1: it reaches the screen after the last quote
+    of the session), one with no net flow (fire 2, input_missing) and one that
+    entered under 0.10 (fire 3)."""
+    written = random_day(
+        DAY, seed=3, n_fires=14, tickers=('TSLA', 'NVDA', 'AAPL'), rising=('AAPL',), stored=True
+    )
+    fires = written.fires
+
+    def stamp(*args) -> pd.Timestamp:
+        return pd.Timestamp(ct(DAY, *args)).tz_convert('UTC').as_unit('us')
+
+    late = fires['id'] == 1
+    fires.loc[late, 'trigger_time_ct'] = stamp(14, 45)
+    fires.loc[late, 'entry_time_ct'] = stamp(14, 45, 1)
+    fires.loc[late, 'inserted_at'] = stamp(15, 0, 30)
+    fires.loc[fires['id'] == 2, 'underlying_symbol'] = 'ZZZ'
+    fires.loc[fires['id'] == 3, 'entry_price'] = 0.05
+    write_day(tmp_path, DAY, written)
+    return written
+
+
+def test_the_ask_lines_count_only_the_entries_the_ask_alone_leaves_without_a_value(tmp_path):
+    written = ask_gap_world(tmp_path)
+    part = study.report_day(tmp_path, DAY, A_WIDE_ONE, 'confirm', keep_feed=False)
+    entries = study.first_entries(written.fires)
+    inputs, left_out = study.prepare_day(tmp_path, DAY, entries)
+    assert left_out == {2: 'input_missing'}  # the world holds an entry with no net flow
+
+    lines = study._numbers_section({'confirm': part.wide})
+
+    for name, settings in (('chosen', A_WIDE_ONE), ('defaults', THE_DEFAULTS)):
+        at_recorded = study.price(inputs, settings).set_index('id')['pct']
+        at_ask = study.price(inputs, settings, at_ask=True).set_index('id')['pct']
+        priced = int(at_recorded.notna().sum())
+        lost = int((at_recorded.notna() & at_ask.isna()).sum())
+        assert lost == 1  # fire 1, and not the entry with no net flow
+        # Every blank ask value is one more: the world can tell the two counts apart.
+        assert int(part.wide[f'{name}_ask_pct'].isna().sum()) == lost + 1
+        label = study._LABELS[f'{name}_ask']
+        line = next(row for row in lines if row.startswith(f'- {label}:'))
+        assert (
+            f'{lost} of the {priced} entries it prices at the recorded entry are left without a '
+            'value at the ask (no_usable_quote 1)'
+        ) in line
+
+
+def test_the_numbers_count_the_first_entries_under_the_feeds_floor(tmp_path):
+    ask_gap_world(tmp_path)
+    part = study.report_day(tmp_path, DAY, A_WIDE_ONE, 'confirm', keep_feed=False)
+
+    text = '\n'.join(study._numbers_section({'confirm': part.wide}))
+
+    n = len(part.wide)
+    assert (
+        f'1 of {n} first entries ({1 / n:.1%}) have an entry price under $0.10, which the feed '
+        'never shows. Every row here keeps them.'
+    ) in text
+    # The entry price travels with each entry, for this count and the hiding test.
+    assert part.wide.set_index('id').loc[3, 'entry_price'] == pytest.approx(0.05)
+    assert part.entries.set_index('id').loc[3, 'entry_price'] == pytest.approx(0.05)
+    assert (part.entries['entry_price'] >= study.MIN_ALERT_ENTRY_PRICE).sum() == n - 1
+
+
+def test_the_numbers_say_which_rows_do_not_sell_at_the_bid_from_the_recorded_entry(reported):
+    intro = section(reported.text, 4).split('### Tune window')[0]
+
+    assert 'with two exceptions' in intro
+    assert "*Today's stored value*" in intro and 'sells at the mid of the minute' in intro
+    assert 'hindsight' in intro and 'the next row sells at the same moments at the bid' in intro
+    assert 'The *entry at the ask* rows' in intro and 'buy at the ask' in intro
+    assert 'Returns are from the recorded entry price to the bid at the sale, in percent.' not in intro
+
+
+def hiding_world():
+    """Five tickers, a month start of 2026-10-01 and four live days. Before it,
+    AAA and BBB do worst (and are hidden); after it they do best, which a list
+    built from the fires up to AS_OF (2026-12-09) would read."""
+    def fired(day: str, ticker: str, wins: int, losses: int):
+        stamp = pd.Timestamp(f'{day} 12:00', tz=CT).tz_convert('UTC')
+        return [(ticker, stamp, 100.0)] * wins + [(ticker, stamp, 0.0)] * losses
+
+    rows = []
+    for ticker, wins in zip(('AAA', 'BBB', 'CCC', 'DDD', 'EEE'), (0, 2, 6, 9, 12), strict=True):
+        rows += fired('2026-09-20', ticker, wins, 12 - wins)
+    for ticker in ('AAA', 'BBB'):
+        rows += fired('2026-10-05', ticker, 40, 0)
+    for ticker in ('CCC', 'DDD', 'EEE'):
+        rows += fired('2026-10-05', ticker, 0, 40)
+    slim = pd.DataFrame(
+        {
+            'underlying_symbol': pd.Series([r[0] for r in rows], dtype='str'),
+            'trigger_time_ct': pd.Series([r[1] for r in rows]).astype('datetime64[us, UTC]'),
+            'new': pd.Series([r[2] for r in rows], dtype='float64'),
+        }
+    )
+
+    def entry(day, ticker, pct, price=1.0):
+        return {'date': day, 'underlying_symbol': ticker, 'pct': pct, 'entry_price': price}
+
+    entries = []
+    for k, day in enumerate(('2026-10-02', '2026-10-05', '2026-10-06')):
+        entries += [entry(day, 'AAA', -10.0 - k), entry(day, 'BBB', -10.0 - k)]
+        entries += [entry(day, t, 10.0 + k) for t in ('CCC', 'DDD', 'EEE')]
+    entries.append(entry('2026-10-02', 'AAA', -70.0, price=0.05))  # under the feed's floor
+    frame = pd.DataFrame(entries)
+    frame['id'] = range(len(frame))
+    parts = [dataclasses.replace(study._empty_part('2026-09-20', None, None, 0.0), live=True)]
+    for day in ('2026-10-02', '2026-10-05', '2026-10-06'):
+        parts.append(
+            dataclasses.replace(
+                study._empty_part(day, None, None, 0.0),
+                live=True,
+                entries=frame[frame['date'] == day].reset_index(drop=True),
+            )
+        )
+    return parts, slim
+
+
+@pytest.fixture
+def hiding_study(monkeypatch):
+    monkeypatch.setattr(study, 'MONTH_STARTS', ('2026-10-01',))
+    monkeypatch.setattr(study, 'HIDING_MIN_SESSIONS', 1)
+
+
+def test_a_months_hidden_list_is_built_from_the_fires_before_its_start(hiding_study):
+    parts, slim = hiding_world()
+    names = ('AAA', 'BBB', 'CCC', 'DDD', 'EEE')
+
+    lines = study._hiding_section(parts, slim, dict.fromkeys(names, 3), set(names))
+
+    table = table_after('\n'.join(lines), '| month start')
+    month = next(r for r in table if r[0] == '2026-10-01')
+    # Before 2026-10-01, AAA and BBB rank last: they are the hidden tickers. Each
+    # day's hidden mean is theirs (-10, -11, -12 and -70 on the first day for
+    # the AAA entry under the floor); the shown mean is CCC, DDD and EEE's.
+    assert month[1:5] == ['3', '-17.7%', '+11.0%', '-28.7%']
+    # Guard: a list read from the fires up to AS_OF would hide two others.
+    leaked = study.refit_list(slim, 'new', study.AS_OF, dict.fromkeys(names, 3), set(names))
+    assert study.hidden_set(leaked, set(names)) == {'CCC', 'DDD'}
+
+
+def test_a_second_pooled_line_leaves_out_the_entries_the_feed_never_shows(hiding_study):
+    parts, slim = hiding_world()
+    names = ('AAA', 'BBB', 'CCC', 'DDD', 'EEE')
+
+    lines = study._hiding_section(parts, slim, dict.fromkeys(names, 3), set(names))
+
+    table = table_after('\n'.join(lines), '| month start')
+    pooled = next(r for r in table if r[0] == 'pooled')
+    feed_pooled = next(r for r in table if r[0].startswith('pooled, entries the feed shows'))
+    assert feed_pooled[0] == 'pooled, entries the feed shows ($0.10 or more)'
+    # All entries: day differences -40, -22, -24. Without the 0.05 entry: -20, -22, -24.
+    mean, low, high = t_interval([-40.0, -22.0, -24.0])
+    assert pooled[1:6] == [
+        '3', '-17.7%', '+11.0%', f'{mean:+.1f}%', f'{low:+.1f}% to {high:+.1f}%'
+    ]
+    mean, low, high = t_interval([-20.0, -22.0, -24.0])
+    assert feed_pooled[1:6] == [
+        '3', '-11.0%', '+11.0%', f'{mean:+.1f}%', f'{low:+.1f}% to {high:+.1f}%'
+    ]
+    # No verdict on the second line: the Verdict reads the first.
+    assert feed_pooled[6] == ''
+    assert pooled[6] == 'hiding helps'
+    text = '\n'.join(lines)
+    assert 'Verdict: **hiding helps**' in text
+    assert 'The lists are still the ones built from every fire' in text
+
+
+def test_the_feed_pooled_line_exists_with_no_entry_at_all(hiding_study):
+    names = ('AAA', 'BBB')
+    parts = [study._empty_part(DAY, None, None, 0.0)]
+    slim = study._empty_part(DAY, None, None, 0.0).slim
+
+    lines = study._hiding_section(parts, slim, dict.fromkeys(names, 3), set(names))
+
+    table = table_after('\n'.join(lines), '| month start')
+    assert [r[0] for r in table][-2:] == [
+        'pooled', 'pooled, entries the feed shows ($0.10 or more)'
+    ]
+    assert "can't tell" in '\n'.join(lines)
+
+
+def churn_world():
+    """Five tickers and three sessions. The new-rule list at the start of each
+    session hides {AAA, BBB}, then {BBB, CCC}, then {BBB, EEE}: two tickers change
+    sides each time. The fires that move it come on the days before each session
+    after the first."""
+    def fired(day: str, ticker: str, wins: int, losses: int):
+        stamp = pd.Timestamp(f'{day} 12:00', tz=CT).tz_convert('UTC')
+        return [(ticker, stamp, 100.0)] * wins + [(ticker, stamp, 0.0)] * losses
+
+    rows = []
+    for ticker, wins in zip(('AAA', 'BBB', 'CCC', 'DDD', 'EEE'), (0, 1, 5, 8, 10), strict=True):
+        rows += fired('2026-10-25', ticker, wins, 10 - wins)
+    rows += fired('2026-11-02', 'AAA', 30, 0)  # AAA climbs out of the bottom two
+    rows += fired('2026-11-03', 'EEE', 0, 30)  # and EEE falls into them
+    return pd.DataFrame(
+        {
+            'underlying_symbol': pd.Series([r[0] for r in rows], dtype='str'),
+            'trigger_time_ct': pd.Series([r[1] for r in rows]).astype('datetime64[us, UTC]'),
+            'new': pd.Series([r[2] for r in rows], dtype='float64'),
+        }
+    )
+
+
+def churn_line(slim: pd.DataFrame, sessions: list[str]) -> str:
+    names = ('AAA', 'BBB', 'CCC', 'DDD', 'EEE')
+    feed = pd.DataFrame(
+        {
+            'id': [1], 'date': [sessions[0]],
+            'underlying_symbol': pd.Series(['AAA'], dtype='str'),
+            'score': pd.array([14], dtype='Int64'), 'direction_gated': [False],
+        }
+    )
+    rated = dict.fromkeys(names, 3)
+    lists = dict.fromkeys(('now', 'stored', 'new', 'new_ask'), rated)
+    lines = study._feed_section(
+        feed, sessions, lists, set(names), rated, slim,
+        {'tier1_min_score': 16, 'tier2_min_score': 12},
+    )
+    return next(line for line in lines if 'change sides' in line)
+
+
+def test_the_tickers_that_change_sides_are_counted_from_each_sessions_own_start():
+    slim = churn_world()
+    names = {'AAA', 'BBB', 'CCC', 'DDD', 'EEE'}
+    # The hidden set at each session's start, by hand: the base fires rank AAA,
+    # BBB lowest; AAA's 30 wins (11-02) lift it out and CCC drops in; EEE's 30
+    # losses (11-03) put it in and CCC out.
+    for day, hidden in (
+        ('2026-11-02', {'AAA', 'BBB'}), ('2026-11-03', {'BBB', 'CCC'}), ('2026-11-04', {'BBB', 'EEE'})
+    ):
+        listed = study.refit_list(slim, 'new', pd.Timestamp(day, tz=CT), dict.fromkeys(names, 3), names)
+        assert study.hidden_set(listed, names) == hidden, day
+
+    line = churn_line(slim, ['2026-11-02', '2026-11-03', '2026-11-04'])
+
+    assert 'change sides from one session to the next' in line
+    assert ': 2.0 (over 2 session pairs)' in line
+
+
+def test_a_single_session_has_no_pair_of_sessions_to_compare():
+    line = churn_line(churn_world(), ['2026-11-02'])
+
+    assert 'needs two sessions' in line
+
+
+def test_tune_names_the_best_setting_over_the_entries_the_feed_shows(tuning, capsys):
+    # Three entries a day cost 0.05 against quotes near 1.5, so each is a huge
+    # gain, and the setting that wins with them is not the one that wins without.
+    for i, day in enumerate(TUNE_DAYS):
+        written = random_day(day, 30 + i, n_fires=10)
+        written.fires.loc[written.fires['id'].isin([2, 3, 4]), 'entry_price'] = 0.05
+        write_day(tuning.out_dir, day, written)
+        tuning.written[day] = written
+
+    assert tuning.run() == 0
+
+    out = capsys.readouterr().out
+    # By hand: each setting's day score over the first entries priced 0.10 or more.
+    scores, counts = [], []
+    for settings in study.GRID:
+        pct, days = [], []
+        for day in TUNE_DAYS:
+            entries = study.first_entries(tuning.written[day].fires)
+            inputs, _ = study.prepare_day(tuning.out_dir, day, entries)
+            priced = study.price(inputs, settings)['pct'].to_numpy()
+            keep = np.array([f.entry_price >= 0.1 for f in inputs])
+            pct += priced[keep].tolist()
+            days += [day] * int(keep.sum())
+        scored = study.day_score(pd.Series(pct), pd.Series(days))
+        scores.append(scored.score)
+        counts.append(int(np.isfinite(pct).sum()))
+    best = int(np.nanargmax(scores))
+    expected = (
+        f'best over entries of $0.10 or more: {study.GRID[best]} '
+        f'score={scores[best]:.4f} entries={counts[best]:,}'
+    )
+    assert expected in out
+    # The choice is still the one over every entry.
+    table = tuning.table()
+    chosen = tuning.choice()
+    assert chosen['score'] == pytest.approx(table['score'].max())
+    assert scores[best] != pytest.approx(table['score'].max())  # the filter changed the answer
+    assert set(chosen) == {
+        'window_min', 'persist_min', 'drop_ratio', 'grace_min', 'trigger_is_peak', 'score'
+    }
+
+
+def test_tune_says_so_when_no_entry_costs_the_feeds_floor(tuning, capsys):
+    for i, day in enumerate(TUNE_DAYS):
+        written = random_day(day, 30 + i, n_fires=10)
+        written.fires['entry_price'] = 0.05
+        write_day(tuning.out_dir, day, written)
+        tuning.written[day] = written
+
+    assert tuning.run() == 0
+
+    out = capsys.readouterr().out
+    assert 'no score over entries of $0.10 or more' in out
+    assert 'best over entries' not in out
+    assert (tuning.out_dir / 'choice.json').is_file()

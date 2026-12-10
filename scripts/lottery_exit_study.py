@@ -13,16 +13,17 @@ file holds its subcommands; so far six:
          minutes out); today's rule against the stored values on three dates;
          and the old tape layout on 2026-04-15.
   tune   prices the first entry of each contract under all 96 settings of
-         GRID over the tune window and picks the best score. Reads only the
-         folder: no env file, no Neon, no R2.
+         GRID over the tune window and picks the best score; one more line
+         names the best over the entries the feed shows (0.10 or more), which
+         is not saved. Reads only the folder: no env file, no Neon, no R2.
   report prices every fire under the chosen setting, writes per_fire/, list.csv
          and report.md (the list, the feed, whether hiding helps, the numbers
          and the values the recompute would blank). Reads only the folder; exit
          1 if any day can't be read, and then it writes no report.
   verify with --dates: compares Neon's value, source and version of each fire
          of those dates with per_fire/ (read-only, 05:00 to 18:00 CT only);
-         exit 1 on any mismatch. A fire inserted since the extract is counted,
-         not failed.
+         exit 1 on any mismatch, 2 if Neon's sleeping hour came before the last
+         date. A fire inserted since the extract is counted, not failed.
 
 Files under --out-dir (default docs/tmp/lottery-exit-fix, which git ignores:
 they hold values computed from Unusual Whales data and the repo is public):
@@ -39,7 +40,9 @@ they hold values computed from Unusual Whales data and the repo is public):
                                    names, and its score
   per_fire/{date}.parquet          id, pct, status, signal_ts, exit_ts: the
                                    chosen setting's result for every fire
-  list.csv                         a row a ticker: its state under each list
+  list.csv                         a row a ticker: its state under each list,
+                                   whether it flips (frozen list to new rule)
+                                   or changes at the ask, and which way
   report.md                        what the owner reads
 
 The tape file carries the Full Tape's own name, so
@@ -713,6 +716,7 @@ def run_tune(out_dir: Path) -> int:
 
     pct_of: list[list[np.ndarray]] = [[] for _ in GRID]
     day_of: list[np.ndarray] = []
+    price_of: list[np.ndarray] = []
     left_out: Counter[str] = Counter()
     for day in days:
         started = time.monotonic()
@@ -726,30 +730,13 @@ def run_tune(out_dir: Path) -> int:
             return 1
         left_out.update(skipped.values())
         day_of.append(np.full(len(inputs), day, dtype=object))
+        price_of.append(np.array([f.entry_price for f in inputs], dtype='float64'))
         secs = time.monotonic() - started
         print(f'{day} entries={len(inputs):,} secs={secs:.1f}', flush=True)
         del entries, inputs  # the next day's load must not find this one's
 
     days_of_entries = pd.Series(np.concatenate(day_of), dtype='str')
-    rows = []
-    for settings, parts in zip(GRID, pct_of, strict=True):
-        pct = pd.Series(np.concatenate(parts), dtype='float64')
-        scored = day_score(pct, days_of_entries)
-        rows.append(
-            {
-                **dataclasses.asdict(settings),
-                'entries': int(pct.notna().sum()),
-                'days': scored.days,
-                'mean': scored.mean,
-                'sd': scored.sd,
-                'score': scored.score,
-            }
-        )
-    table = pd.DataFrame(rows)
-    # Best score first; equal scores in GRID order (the defaults lead).
-    table['rank'] = (
-        table['score'].rank(ascending=False, method='first', na_option='bottom')
-    ).astype('int64')
+    table = _grid_table(pct_of, days_of_entries, None)
 
     priced = int(table.loc[0, 'entries'])
     notes = dict(left_out)
@@ -781,7 +768,53 @@ def run_tune(out_dir: Path) -> int:
         f'defaults: score={table.loc[0, "score"]:.4f} rank={int(table.loc[0, "rank"])}',
         flush=True,
     )
+    # For the owner to see whether it matters: the feed never shows an entry under
+    # MIN_ALERT_ENTRY_PRICE, but the choice above keeps them, as the spec fixed.
+    # This line is not written to choice.json.
+    shown = _grid_table(
+        pct_of, days_of_entries, np.concatenate(price_of) >= MIN_ALERT_ENTRY_PRICE
+    )
+    shown_best = shown.loc[shown['rank'] == 1].iloc[0]
+    if pd.isna(shown_best['score']):
+        print(f'no score over entries of ${MIN_ALERT_ENTRY_PRICE:.2f} or more', flush=True)
+    else:
+        print(
+            f'best over entries of ${MIN_ALERT_ENTRY_PRICE:.2f} or more: '
+            f'{GRID[int(shown_best.name)]} score={shown_best["score"]:.4f} '
+            f'entries={int(shown_best["entries"]):,}',
+            flush=True,
+        )
     return 0
+
+
+def _grid_table(
+    pct_of: Sequence[Sequence[np.ndarray]], days: pd.Series, keep: np.ndarray | None
+) -> pd.DataFrame:
+    """One row a setting of GRID: its day score over the entries `keep` marks (all
+    of them without it), and its rank, best score first, equal scores in GRID
+    order (the defaults lead)."""
+    rows = []
+    for settings, parts in zip(GRID, pct_of, strict=True):
+        pct = pd.Series(np.concatenate(parts), dtype='float64')
+        day = days
+        if keep is not None:
+            pct, day = pct[keep].reset_index(drop=True), days[keep].reset_index(drop=True)
+        scored = day_score(pct, day)
+        rows.append(
+            {
+                **dataclasses.asdict(settings),
+                'entries': int(pct.notna().sum()),
+                'days': scored.days,
+                'mean': scored.mean,
+                'sd': scored.sd,
+                'score': scored.score,
+            }
+        )
+    table = pd.DataFrame(rows)
+    table['rank'] = (
+        table['score'].rank(ascending=False, method='first', na_option='bottom')
+    ).astype('int64')
+    return table
 
 
 # ── check: the flow's timestamps ────────────────────────────────────────────
@@ -1204,6 +1237,9 @@ def refit_counts(fires: pd.DataFrame, value: str, as_of: pd.Timestamp) -> pd.Dat
 
 
 def _quintiles(counts: pd.DataFrame) -> dict[str, int]:
+    """The production refit's ranking: each ticker's quintile from the Wilson
+    bounds of its 21 and 90 day counts. A ticker under SAMPLE_SIZE_FLOOR values
+    in both windows has none and is left out."""
     blends = {
         str(ticker): enrich.inversion_blend(
             enrich.wilson_lcb(int(row.w21), int(row.n21)),
@@ -1212,13 +1248,6 @@ def _quintiles(counts: pd.DataFrame) -> dict[str, int]:
         for ticker, row in zip(counts.index, counts.itertuples(index=False), strict=True)
     }
     return enrich.quintile_cuts(blends)
-
-
-def refit_quintiles(fires: pd.DataFrame, value: str, as_of: pd.Timestamp) -> dict[str, int]:
-    """The production refit: each ticker's quintile from the Wilson bounds of
-    its 21 and 90 day counts of `value`. A ticker under SAMPLE_SIZE_FLOOR values
-    in both windows has none and is left out."""
-    return _quintiles(refit_counts(fires, value, as_of))
 
 
 def refit_list(
@@ -1495,7 +1524,7 @@ def _wide_frame(
     as it stands; its minutes run to the old rule's exit minute. The ask lines
     know no sale time."""
     names = [*_METHODS, *(_ASK_METHODS if with_ask else ())]
-    columns: dict[str, list[Any]] = {'id': [], 'date': []}
+    columns: dict[str, list[Any]] = {'id': [], 'date': [], 'entry_price': []}
     for name in names:
         columns[f'{name}_pct'], columns[f'{name}_status'], columns[f'{name}_min'] = [], [], []
     for row in first.itertuples(index=False):
@@ -1504,6 +1533,7 @@ def _wide_frame(
         reason = left_out.get(fire_id)  # set for an entry the rule never saw
         columns['id'].append(fire_id)
         columns['date'].append(row.date)
+        columns['entry_price'].append(float(row.entry_price))
         for name in names:
             if name == 'stored':
                 pct = row.realized_flow_inversion_pct
@@ -1523,6 +1553,7 @@ def _wide_frame(
     typed: dict[str, pd.Series] = {
         'id': pd.Series(columns['id'], dtype='int64'),
         'date': pd.Series(columns['date'], dtype='str'),
+        'entry_price': pd.Series(columns['entry_price'], dtype='float64'),
     }
     for name in names:
         typed[f'{name}_pct'] = pd.Series(columns[f'{name}_pct'], dtype='float64')
@@ -1555,7 +1586,7 @@ class DayPart:
     secs: float
 
 
-_ENTRY_COLUMNS = ['id', 'date', 'underlying_symbol', 'pct']
+_ENTRY_COLUMNS = ['id', 'date', 'underlying_symbol', 'pct', 'entry_price']
 _SLIM_COLUMNS = ['underlying_symbol', 'trigger_time_ct', 'stored', 'new', 'new_ask']
 _FEED_COLUMNS = ['id', 'date', 'underlying_symbol', 'score', 'direction_gated']
 
@@ -1571,6 +1602,7 @@ def _empty_part(
             'date': pd.Series([], dtype='str'),
             'underlying_symbol': pd.Series([], dtype='str'),
             'pct': pd.Series([], dtype='float64'),
+            'entry_price': pd.Series([], dtype='float64'),
         }
     )
     slim = pd.DataFrame(
@@ -1623,6 +1655,7 @@ def report_day(
             'date': first['date'].astype('str'),
             'underlying_symbol': first['underlying_symbol'].astype('str'),
             'pct': first['id'].astype('int64').map(chosen).astype('float64'),
+            'entry_price': first['entry_price'].astype('float64'),
         }
     )[_ENTRY_COLUMNS]
 
@@ -1673,7 +1706,6 @@ def report_day(
             sales['defaults_ask'] = _sales(price(entry_inputs, ExitSettings(), at_ask=True))
         wide = _wide_frame(first, left_out, sales, old, with_ask=ask_priced is not None)
 
-    feed = feed_rows(fires)[_FEED_COLUMNS] if keep_feed else None
     return DayPart(
         day, window, len(fires), held, blanked, not first.empty, entries, slim, wide, feed,
         time.monotonic() - started,
@@ -1793,20 +1825,39 @@ def build_lists(
     }
 
 
+def _side(state: str) -> str:
+    return 'hidden' if state == 'hidden' else 'shown'
+
+
+def _change(before: str, after: str) -> str:
+    """'hidden to shown' or 'shown to hidden' when a ticker goes from the state
+    `before` to the state `after`, else ''. Every state but 'hidden' is shown."""
+    was, now = _side(before), _side(after)
+    return '' if was == now else f'{was} to {now}'
+
+
 def list_frame(
     lists: Mapping[str, Mapping[str, int | None]], rows: AbstractSet[str], slim: pd.DataFrame
 ) -> pd.DataFrame:
     """A row a ticker (every one with a row or a name in any list): its state
-    and quintile under each list, whether it flips (hidden under one of the two
-    refits and shown under the other) and its fires with a value in the 90 days
-    up to AS_OF, old and new. The flips come first."""
+    and quintile under each list, and its fires with a value in the 90 days up
+    to AS_OF, old and new.
+
+    A flip is a change of side between the frozen list (now) and the new-rule
+    refit, with its direction; an ask flip the same between the new-rule refit
+    and the one with the entry at the ask. Flips come first, then ask flips,
+    then the rest, each by ticker."""
     tickers = sorted(set(rows).union(*(set(q) for q in lists.values())))
     states = {k: [list_state(t, lists[k], rows) for t in tickers] for k in lists}
-    frame: dict[str, Any] = {'ticker': tickers}
-    frame['flips'] = [
-        a.startswith('hidden') != b.startswith('hidden')
-        for a, b in zip(states['stored'], states['new'], strict=True)
-    ]
+    flip = [_change(a, b) for a, b in zip(states['now'], states['new'], strict=True)]
+    ask = [_change(a, b) for a, b in zip(states['new'], states['new_ask'], strict=True)]
+    frame: dict[str, Any] = {
+        'ticker': tickers,
+        'flips': [bool(c) for c in flip],
+        'flip_direction': flip,
+        'ask_flips': [bool(c) for c in ask],
+        'ask_flip_direction': ask,
+    }
     for kind, name in _LIST_KINDS.items():
         frame[f'state_{name}'] = states[kind]
     for kind, name in _LIST_KINDS.items():
@@ -1816,7 +1867,7 @@ def list_frame(
         frame[f'fires_{kind}'] = counts.reindex(tickers, fill_value=0).to_numpy()
     return (
         pd.DataFrame(frame)
-        .sort_values('flips', ascending=False, kind='stable')
+        .sort_values(['flips', 'ask_flips'], ascending=False, kind='stable')
         .reset_index(drop=True)
     )
 
@@ -1828,10 +1879,19 @@ def _list_section(frame: pd.DataFrame, stats_day: str) -> list[str]:
             return f'{state} ({int(quintile)})'
         return state
 
+    def tally(directions: pd.Series) -> str:
+        up = int((directions == 'hidden to shown').sum())
+        down = int((directions == 'shown to hidden').sum())
+        return (
+            f'{up + down} of {len(frame)} tickers change sides '
+            f'({up} hidden to shown, {down} shown to hidden)'
+        )
+
     body = [
         [
             row['ticker'],
-            'yes' if row['flips'] else '',
+            row['flip_direction'],
+            row['ask_flip_direction'],
             *(cell(row, name) for name in _LIST_KINDS.values()),
             f'{row["fires_stored"]:,}',
             f'{row["fires_new"]:,}',
@@ -1839,11 +1899,10 @@ def _list_section(frame: pd.DataFrame, stats_day: str) -> list[str]:
         for row in frame.to_dict('records')
     ]
     header = [
-        'ticker', 'flips', f'now (frozen {stats_day})', "refit, today's values",
-        'refit, new rule', 'refit, new rule, entry at the ask',
+        'ticker', 'now to new rule', 'new rule to the ask', f'now (frozen {stats_day})',
+        "refit, today's values", 'refit, new rule', 'refit, new rule, entry at the ask',
         "fires with a value, today's", 'fires with a value, new',
     ]
-    flips = int(frame['flips'].sum())
     no_row = frame[frame['state_refit_new'] == 'shown (no row)']
     no_row_hidden = int(no_row['quintile_refit_new'].isin(HIDDEN_QUINTILES).sum())
     return [
@@ -1854,8 +1913,13 @@ def _list_section(frame: pd.DataFrame, stats_day: str) -> list[str]:
         f'- *now* is the list stored in lottery_ticker_stats, frozen since its last refit on {stats_day}.',
         f'- The other three lists are the refit as of {AS_OF:%Y-%m-%d %H:%M} CT: on the stored values, '
         'on the new rule and on the new rule with the entry at the ask. A quintile of 1 or 2 is hidden.',
-        "- *flips* marks a ticker hidden under one of the two refits (today's values, new rule) and "
-        f'shown under the other. {flips} of {len(frame)} flip.',
+        '- *now to new rule* names the tickers the frozen list and the new-rule refit put on '
+        f'different sides, and which way: {tally(frame["flip_direction"])}. These are the tickers '
+        'whose side changes if the list is refit on the new rule\'s values.',
+        '- *new rule to the ask* does the same between the new-rule refit and the one with the '
+        f'entry at the ask, which is the entry-price choice: {tally(frame["ask_flip_direction"])}.',
+        "- *refit, today's values* is the same refit on the values stored today: set against "
+        '*refit, new rule* it tells a change the new rule makes from one any refit makes.',
         '- The refit only updates tickers that already have a row in lottery_ticker_stats. A ticker '
         'with *no row* is always shown; a ticker with a row and no fire in the last 90 days keeps '
         'its frozen quintile; one that fired with fewer than 10 values has *no rating*.',
@@ -1889,8 +1953,8 @@ def _feed_section(
         table.append(
             [
                 label,
-                f'{len(feed):,}',
-                f'{hidden:,} ({hidden / len(feed):.1%})',
+                f'{len(feed) / len(sessions):.1f}',
+                f'{hidden / len(sessions):.1f} ({hidden / len(feed):.1%})',
                 f'{(tiers == "T1").sum() / len(sessions):.1f}',
                 f'{(tiers == "T2").sum() / len(sessions):.1f}',
             ]
@@ -1916,13 +1980,20 @@ def _feed_section(
         f'them: the last fire of each contract a day, with an entry of {MIN_ALERT_ENTRY_PRICE:.2f} '
         'or more. Tiers come from the stored score and the list under test (qas, the active '
         'weights\' cutoffs). Each list applies today\'s quintile to every session, as the feed '
-        'does, not the one a ticker held on the day.',
+        'does, not the one a ticker held on the day. Every figure is a day: the total over the '
+        'sessions divided by their number; the share in brackets is of the feed\'s rows.',
         '',
-        *_table(['list', 'feed rows', 'rows hidden', 'tier 1 a day', 'tier 2 a day'], table),
+        *_table(
+            ['list', 'feed rows a day', 'rows hidden a day', 'tier 1 a day', 'tier 2 a day'],
+            table,
+        ),
         '',
         churn,
         '',
     ]
+
+
+FEED_POOLED = f'pooled, entries the feed shows (${MIN_ALERT_ENTRY_PRICE:.2f} or more)'
 
 
 def _hiding_section(
@@ -1941,12 +2012,14 @@ def _hiding_section(
             continue
         built = refit_list(slim, 'new', pd.Timestamp(month_start, tz=CT), frozen, rows)
         hidden[month_start] = hidden_set(built, rows)
-    result = hiding_test(_concat(p.entries for p in parts), hidden).set_index('month_start')
+    entries = _concat(p.entries for p in parts)
+    result = hiding_test(entries, hidden).set_index('month_start')
+    # The same test on the entries the feed would show: the lists stay the ones
+    # built from every fire, only the entries that are tested are cut.
+    on_feed = entries if entries.empty else entries[entries['entry_price'] >= MIN_ALERT_ENTRY_PRICE]
+    on_feed_pooled = hiding_test(on_feed, hidden).iloc[-1]
 
-    def line(label: str) -> list[str]:
-        if label in skipped:
-            return [label, '', '', '', '', '', skipped[label]]
-        r = result.loc[label]
+    def cells(label: str, r: pd.Series, note: str) -> list[str]:
         interval = (
             ''
             if pd.isna(r['low'])
@@ -1954,8 +2027,13 @@ def _hiding_section(
         )
         return [
             label, f'{int(r["days"])}', _signed(r['hidden_mean']), _signed(r['shown_mean']),
-            _signed(r['diff']), interval, '' if label != 'pooled' else str(r['verdict']),
+            _signed(r['diff']), interval, note,
         ]
+
+    def line(label: str) -> list[str]:
+        if label in skipped:
+            return [label, '', '', '', '', '', skipped[label]]
+        return cells(label, result.loc[label], str(pooled['verdict']) if label == 'pooled' else '')
 
     pooled = result.loc['pooled']
     verdict = str(pooled['verdict'])
@@ -1974,7 +2052,10 @@ def _hiding_section(
         '',
         *_table(
             ['month start', 'days', 'hidden mean', 'shown mean', 'difference', '95% interval', 'note'],
-            [line(m) for m in (*MONTH_STARTS, 'pooled')],
+            [
+                *(line(m) for m in (*MONTH_STARTS, 'pooled')),
+                cells(FEED_POOLED, on_feed_pooled, ''),
+            ],
         ),
         '',
         f'Verdict: **{verdict}**',
@@ -1982,6 +2063,11 @@ def _hiding_section(
         f'The verdict reads the pooled line, which holds every tested day: {reading} A month start '
         f'needs {HIDING_MIN_SESSIONS} sessions with live fires in its {HIDING_BEFORE_DAYS} days '
         f'and some in the {HIDING_AFTER_DAYS} after it, else it is skipped.',
+        '',
+        f'The last line repeats the pooled line over the entries the feed would show (an entry '
+        f'price of ${MIN_ALERT_ENTRY_PRICE:.2f} or more; the feed never shows the rest). The lists '
+        'are still the ones built from every fire. It has no verdict of its own: the verdict '
+        'reads the first pooled line.',
         '',
     ]
 
@@ -2005,17 +2091,58 @@ def _numbers_table(rows: pd.DataFrame) -> list[str]:
     )
 
 
+def _against_hold(block: pd.DataFrame) -> str:
+    """Whether the chosen settings beat holding to the close, on the mean and on
+    the day score, from `block` (numbers_rows over the entries every method
+    prices). A tie is not a win. When neither measure is a win, it says the rule
+    does not beat holding to the close."""
+    by = block.set_index('method')
+    chosen, hold = by.loc['chosen'], by.loc['hold']
+    if int(chosen['entries']) == 0:
+        return (
+            'No entry is priced by every method, so the chosen settings cannot be set against '
+            'holding to the close.'
+        )
+    measures = (
+        ('the mean', chosen['mean'], hold['mean'], _signed),
+        ('the day score', chosen['day_score'], hold['day_score'], lambda v: f'{v:.2f}'),
+    )
+    wins: list[bool | None] = []
+    clauses: list[str] = []
+    for position, (label, ours, theirs, show) in enumerate(measures):
+        if pd.isna(ours) or pd.isna(theirs):
+            wins.append(None)
+            clauses.append(f'{label} cannot be compared (fewer than two days differ)')
+            continue
+        won = bool(ours > theirs)
+        wins.append(won)
+        verb = 'beat' if won else 'do not beat'
+        target = 'holding to the close' if position == 0 else 'it'
+        clauses.append(f'{verb} {target} on {label} ({show(ours)} against {show(theirs)})')
+    joiner = ', but ' if wins[1] is None else ', and '
+    text = f'On the entries every method prices, the chosen settings {clauses[0]}{joiner}{clauses[1]}.'
+    if not any(wins):
+        text += ' The rule does not beat holding to the close.'
+    return text
+
+
 def _numbers_section(wides: Mapping[str, pd.DataFrame | None]) -> list[str]:
     lines = [
         '## 4. The numbers',
         '',
         'Each row sells the first entry of every contract on every session of the window (live '
         'fires only) one way. *Entries* counts those a method gives a value. Returns are from the '
-        'recorded entry price to the bid at the sale, in percent. *Median minutes held* runs from '
-        'the recorded entry to the sale. *Share of signals with no later quote* is, of the exits a '
-        'method signalled, the share that found no quote to sell into and held to the last bid '
-        '(blank where a method signals nothing). *Day score* is the mean of the days\' average '
-        'returns over their standard deviation.',
+        'recorded entry price to the bid at the sale, in percent, with two exceptions. '
+        "*Today's stored value* is the old rule's own number: it sells at the mid of the minute "
+        '(size-weighted), which a trader cannot always get. It is there to separate the hindsight '
+        'in the stored values from the bid: the next row sells at the same moments at the bid. '
+        'The *entry at the ask* rows (confirm window only) buy at the ask of the first usable '
+        'quote at or after the alert reached the screen, not at the recorded entry price. '
+        '*Median minutes held* runs from the recorded entry to the sale (blank for the ask rows). '
+        '*Share of signals with no later quote* is, of the exits a method signalled, the share '
+        'that found no quote to sell into and held to the last bid (blank where a method '
+        'signals nothing). *Day score* is the mean of the days\' average returns over their '
+        'standard deviation.',
         '',
     ]
     for window, title, span in (
@@ -2027,27 +2154,50 @@ def _numbers_section(wides: Mapping[str, pd.DataFrame | None]) -> list[str]:
         if wide is None or wide.empty:
             lines += ['No first entries in this window.', '']
             continue
+        under = int((wide['entry_price'] < MIN_ALERT_ENTRY_PRICE).sum())
+        lines += [
+            f'{under:,} of {len(wide):,} first entries ({under / len(wide):.1%}) have an entry '
+            f'price under ${MIN_ALERT_ENTRY_PRICE:.2f}, which the feed never shows. Every row '
+            'here keeps them.',
+            '',
+        ]
         methods = (*_METHODS, *(_ASK_METHODS if window == 'confirm' else ()))
         lines += [*_numbers_table(numbers_rows(wide, methods)), '']
         if window == 'confirm':
             for name in _ASK_METHODS:
-                missing = int(wide[f'{name}_pct'].isna().sum())
-                lines.append(
-                    f'- {_LABELS[name]}: buys at the ask of the first usable quote at or after '
-                    f'the alert reached the screen. {missing:,} of {len(wide):,} entries are '
-                    'left without a value (no usable quote from then to the close).'
-                )
+                lines.append(_ask_line(wide, name))
             lines.append('')
         common = common_entries(wide)
+        block = numbers_rows(common, _METHODS)
         lines += [
             f'**Entries every method prices** ({len(common):,} of {len(wide):,}): today\'s rule '
             'gives about 5% of entries no value, so the table above compares methods over '
             'different entries. This one counts only entries that all of the first six rows price.',
             '',
-            *_numbers_table(numbers_rows(common, _METHODS)),
+            *_numbers_table(block),
+            '',
+            _against_hold(block),
             '',
         ]
     return lines
+
+
+def _ask_line(wide: pd.DataFrame, name: str) -> str:
+    """What buying at the ask leaves unpriced: the entries the same settings price
+    at the recorded entry but not at the ask, by the status the ask gives them.
+    An entry no setting could price (no net flow, no chain, a bad entry) is not
+    the ask's doing and is not counted."""
+    base = name.removesuffix('_ask')
+    priced = wide[f'{base}_pct'].notna()
+    lost = priced & wide[f'{name}_pct'].isna()
+    why = wide.loc[lost, f'{name}_status'].value_counts().sort_index()
+    reasons = ', '.join(f'{status} {count:,}' for status, count in why.items())
+    return (
+        f'- {_LABELS[name]}: buys at the ask of the first usable quote at or after the alert '
+        f'reached the screen. {int(lost.sum()):,} of the {int(priced.sum()):,} entries it prices '
+        'at the recorded entry are left without a value at the ask'
+        + (f' ({reasons}).' if reasons else '.')
+    )
 
 
 def _blanking_section(parts: Sequence[DayPart]) -> list[str]:
@@ -2453,15 +2603,19 @@ def _read_per_fire(out_dir: Path, day: str) -> pd.DataFrame:
 def run_verify(out_dir: Path, env_file: Path, dates: Sequence[str]) -> int:
     """Compare Neon's value, source and version of each fire of `dates` with the
     per-fire files `report` wrote. Read-only. Prints each mismatch and a line a
-    date; exit 1 on any mismatch or any date that could not be checked."""
+    date, and a last line. Exit 1 on any mismatch or any date that could not be
+    checked; 2 when Neon's sleeping hour came before every date was checked and
+    nothing else was wrong (the last line names the date it stopped before)."""
     helpers = _load_helpers()
     helpers.load_env_local(env_file)
     mismatched = 0
     failed: list[str] = []
+    stopped: str | None = None
     for day in dates:
         if not _awake_now():
             print(f'Neon sleeps from 18:00 CT: stopped before {day}', file=sys.stderr)
-            return 2
+            stopped = day
+            break
         try:
             expected = _read_per_fire(out_dir, day)
             con = _connect_neon(helpers, env_file)
@@ -2484,12 +2638,15 @@ def run_verify(out_dir: Path, env_file: Path, dates: Sequence[str]) -> int:
             summary += f' new_since_extract={new_since:,}'
         print(summary, flush=True)
         mismatched += len(lines)
-    print(
-        f'verify: dates={len(dates)} mismatches={mismatched} failed={len(failed)}', flush=True
-    )
+    summary = f'verify: dates={len(dates)} mismatches={mismatched} failed={len(failed)}'
+    if stopped is not None:
+        summary += f' stopped_before={stopped}'
+    print(summary, flush=True)
     if failed:
         print(f'failed dates: {", ".join(failed)}', file=sys.stderr)
-    return 1 if mismatched or failed else 0
+    if mismatched or failed:
+        return 1
+    return 2 if stopped is not None else 0
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
