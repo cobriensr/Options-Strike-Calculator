@@ -115,7 +115,7 @@ Every new feature, endpoint, hook, component, cron or pure utility ships with te
    - **None:** single-line config changes, typos, comment edits, and changes that only touch `.md` files, `.json` config or `ml/` scripts.
    - **Light:** only tests, or at most three other code files that are all frontend. Frontend means under `src/`, except `src/main.tsx`, the service worker and files `api/` compiles (`API_COMPILED_SRC` in `eslint.config.ts`). Run it on Sonnet.
    - **Full:** everything else, and anything you're unsure about.
-   - **Strict:** any change the owner reads (see "Owner reads" below), even one that also fits a tier above, such as a scoring script in `ml/`. Run it on Opus, and review every fix again, on Sonnet, until it returns `pass`.
+   - **Strict:** any change the owner reads (see "Owner reads" below), even one that also fits a tier above, such as a scoring script in `ml/`. Run it on Sonnet, and review every fix again until it returns `pass`.
 4. **Act.** `pass`: commit. `continue`: fix every issue and re-verify; don't start over. Outside the Strict tier, review the fixes again only if an issue was `important`; otherwise commit. `refactor`: a subagent reverts the work without reimplementing it, then restart at step 1 with the feedback. After 3 iterations, commit what you have and say what's unresolved.
 
 **Owner reads (owner rule).** The owner reads three kinds of change before they ship. This is a stop, even inside an approved plan:
