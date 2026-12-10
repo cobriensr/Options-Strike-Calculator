@@ -557,7 +557,16 @@ class ExitSettings:
     trigger_is_peak: bool = True
 
 
-EXIT_SETTINGS = ExitSettings()
+# The best of the 96 settings tried on the live fires of 2026-05-01 to
+# 2026-07-22. Spec: docs/superpowers/specs/2026-12-09-lottery-exit-fix-design.md.
+# Each setting is named: a change to a default above must not move this rule.
+EXIT_SETTINGS = ExitSettings(
+    window_min=5,
+    persist_min=5,
+    drop_ratio=0.3,
+    grace_min=30,
+    trigger_is_peak=True,
+)
 
 
 class Quotes(NamedTuple):

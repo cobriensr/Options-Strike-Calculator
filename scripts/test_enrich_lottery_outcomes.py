@@ -411,6 +411,15 @@ def test_no_sale_before_the_alert_is_on_screen():
     assert run_exit(flow, quotes, s, inserted=shown).signal_ts == T + timedelta(minutes=22)
 
 
+def test_the_tested_settings_are_the_live_ones():
+    # The best of the 96 settings tried on the live fires of 2026-05-01 to
+    # 2026-07-22 (the spec's study). A change here rewrites past and future
+    # exits, so it has to be deliberate: change this test with it.
+    assert enrich.EXIT_SETTINGS == ExitSettings(
+        window_min=5, persist_min=5, drop_ratio=0.3, grace_min=30, trigger_is_peak=True,
+    )
+
+
 def test_missing_minutes_count_as_zero():
     full = rows((10, 5), (0, 3), (-10, 20))
     holes = [row for row in full if row[1] != 0]
