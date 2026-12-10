@@ -174,7 +174,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const twoDaysAgo =
         completed.length > 1 ? toDaySummary(completed.at(-2)!) : null;
 
-      // Last 5 completed trading days (for rolling Parkinson RV)
+      // Last 5 completed trading days, for the rolling Parkinson RV in
+      // useRangeAnalysis. That path runs only when livePriorDays holds two or
+      // more days, and no production caller passes it today (the client's
+      // YesterdayResponse type has no priorDays, and the useComputedSignals
+      // call in App.tsx omits livePriorDays), so production uses the
+      // single-day fallback.
       const priorDays = completed.slice(-5).map(toDaySummary);
 
       const marketOpen = isMarketOpen();

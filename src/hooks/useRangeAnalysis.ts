@@ -141,7 +141,10 @@ interface RangeAnalysisInputs {
   liveYesterdayHigh?: number;
   liveYesterdayLow?: number;
 
-  // Prior 5 trading days (for rolling Parkinson RV)
+  // Prior trading days (up to 5) for the rolling Parkinson RV. The rolling
+  // path runs only when this holds two or more days. No production caller
+  // passes it today (the useComputedSignals call in App.tsx omits it), so
+  // production uses the single-day fallback.
   livePriorDays?: ReadonlyArray<{ high: number; low: number }>;
 
   // Live events from /api/events
@@ -257,8 +260,10 @@ export function useRangeAnalysis(
     }
 
     // ── RV/IV ratio ──────────────────────────────────────────
-    // 5-day rolling Parkinson RV (more stable than single-day estimate)
-    // Falls back to single-day when prior days data is unavailable
+    // The rolling Parkinson RV (more stable than the single-day estimate) runs
+    // only when livePriorDays holds two or more days. Otherwise this uses the
+    // single-day estimate from yesterday's high and low. No production caller
+    // passes livePriorDays today, so production takes the single-day branch.
     const ydayHigh = historySnapshot?.yesterday?.high ?? liveYesterdayHigh;
     const ydayLow = historySnapshot?.yesterday?.low ?? liveYesterdayLow;
     if (ydayHigh && ydayLow && ydayHigh > ydayLow) {
