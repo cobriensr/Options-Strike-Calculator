@@ -18,9 +18,6 @@ the post-entry tick stream from the day's tape file and computes:
     - trail_75_25  (activate +75%, exit -25pp — high-conviction only)
     - cap25_floor10 (give-back stop: track peak, exit when ≥+25% peak
                      drops to peak−10pp; otherwise EOD hold)
-    - flow_inv_or_trail50_15 (HYBRID: whichever fires first — flow
-                              inversion signal time OR a trail_50/15 on
-                              top of it)
 
 Outputs an aggregate comparison + per-mode/tier/TOD breakdown to
 docs/tmp/ (or --out-dir).
@@ -86,7 +83,7 @@ from _report_weights import (  # noqa: E402
 )
 
 # Bump when derive_day's numbers change: the nightly re-derives every day.
-DERIVE_VERSION = 1
+DERIVE_VERSION = 2
 DERIVED_COLUMNS: tuple[str, ...] = (
     'id',
     'at_15m',
@@ -100,7 +97,6 @@ DERIVED_COLUMNS: tuple[str, ...] = (
     'trail_50_15',
     'trail_75_25',
     'cap25_floor10',
-    'flow_inv_or_trail50_15',
 )
 DERIVED_DTYPES = {c: ('int64' if c == 'id' else 'float64') for c in DERIVED_COLUMNS}
 N_VALUES = [15, 30, 45, 60, 90, 120, 180]
@@ -126,11 +122,8 @@ WHERE f.peak_ceiling_pct IS NOT NULL
 """
 
 # A day's fingerprint covers what the derived values depend on besides the tape:
-# which fires are enriched and which of them have an inversion value.
-_FINGERPRINT_EXPR = (
-    "md5(string_agg(id::text || ':' || (realized_flow_inversion_pct IS NOT NULL)::int::text, "
-    "',' ORDER BY id))"
-)
+# which fires are enriched. (They read nothing else of a fire that can change.)
+_FINGERPRINT_EXPR = "md5(string_agg(id::text, ',' ORDER BY id))"
 DAY_FINGERPRINT_SQL = f"""
 SELECT date, {_FINGERPRINT_EXPR} AS fingerprint
 FROM lottery_finder_fires
@@ -193,39 +186,6 @@ def cap_floor(prices: np.ndarray, entry: float, cap: float, floor_pp: float) -> 
             armed = True
         if armed and r <= peak - floor_pp:
             return r
-    return (prices[-1] - entry) / entry * 100.0
-
-
-def flow_inv_or_trail(
-    prices: np.ndarray,
-    minutes: np.ndarray,
-    entry: float,
-    flow_inv_min: float | None,
-    act: float,
-    drop_pp: float,
-) -> float:
-    """Hybrid: take whichever signal fires first — the flow_inv exit
-    timestamp (in minutes since entry) or a trailing stop with the
-    given (act, drop_pp). If flow_inv_min is None, falls back to pure
-    trail; if neither triggers, holds to last tick."""
-    if entry <= 0 or len(prices) == 0:
-        return 0.0
-    activated = False
-    peak = -np.inf
-    for i, px in enumerate(prices):
-        r = (px - entry) / entry * 100.0
-        # Flow inversion fires at this tick or earlier: take exit here.
-        if flow_inv_min is not None and minutes[i] >= flow_inv_min:
-            return r
-        if not activated:
-            if r >= act:
-                activated = True
-                peak = r
-        else:
-            if r > peak:
-                peak = r
-            elif r <= peak - drop_pp:
-                return r
     return (prices[-1] - entry) / entry * 100.0
 
 
@@ -295,22 +255,6 @@ def derive_day(tape_path: Path, fires_for_date: pd.DataFrame) -> pd.DataFrame:
         rec['trail_50_15'] = trail_pp(prices, entry_price, 50, 15)
         rec['trail_75_25'] = trail_pp(prices, entry_price, 75, 25)
         rec['cap25_floor10'] = cap_floor(prices, entry_price, 25, 10)
-
-        # Hybrid: need flow_inversion exit time (minutes since entry).
-        # Approximate it from the existing realized_flow_inversion_pct
-        # value: when the column is non-null, the price at the inversion
-        # is (1 + pct/100) * entry — we re-find the matching tick and
-        # extract its minute. If we can't, hybrid degenerates to pure
-        # trail.
-        fi = fire.get('flow_inv')
-        flow_inv_min = None
-        if pd.notna(fi):
-            target_price = entry_price * (1 + float(fi) / 100.0)
-            close_idx = int(np.argmin(np.abs(prices - target_price)))
-            flow_inv_min = float(delta_min[close_idx])
-        rec['flow_inv_or_trail50_15'] = flow_inv_or_trail(
-            prices, delta_min, entry_price, flow_inv_min, 50, 15
-        )
         out_rows.append(rec)
 
     return _derived_frame(out_rows)
@@ -344,15 +288,9 @@ def fires_for_day(conn, day: date) -> pd.DataFrame:
 
 
 def fingerprint_rows(fires: pd.DataFrame) -> str:
-    """md5 hex of the day's canonical fire list: `id:has_inversion` joined by
-    commas, ascending numeric id. The SQL twin is DAY_FINGERPRINT_SQL."""
-    ordered = fires.sort_values('id')
-    text = ','.join(
-        f'{int(fire_id)}:{int(has_inversion)}'
-        for fire_id, has_inversion in zip(
-            ordered['id'], ordered['flow_inv'].notna(), strict=True
-        )
-    )
+    """md5 hex of the day's canonical fire list: the ids joined by commas,
+    ascending numeric. The SQL twin is DAY_FINGERPRINT_SQL."""
+    text = ','.join(str(int(fire_id)) for fire_id in fires['id'].sort_values())
     return hashlib.md5(text.encode('utf-8'), usedforsecurity=False).hexdigest()
 
 
@@ -511,7 +449,6 @@ def main(argv: list[str] | None = None) -> None:
         ('trail_50_15', 'trail 50/15'),
         ('trail_75_25', 'trail 75/25'),
         ('cap25_floor10', 'cap25_floor10'),
-        ('flow_inv_or_trail50_15', 'HYBRID flow_inv OR trail50/15'),
         ('peak', 'peak_ceiling* (look-ahead)'),
     ]
 

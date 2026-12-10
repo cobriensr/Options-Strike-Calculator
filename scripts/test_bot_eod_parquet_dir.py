@@ -238,6 +238,8 @@ def _timing_fires(*days: str) -> pd.DataFrame:
                 'underlying_symbol': 'TSLA',
                 'option_type': 'C',
                 'trigger_time_ct': pd.Timestamp(f'{day}T15:00:00Z'),
+                'entry_time_ct': pd.Timestamp(f'{day}T15:00:00Z'),
+                'inserted_at': pd.Timestamp(f'{day}T15:00:43Z'),
                 'entry_price': 1.0,
                 'mode': 'A',
                 'dte': 0,
@@ -804,7 +806,7 @@ def test_policy_search_fails_by_name_when_read_days_yield_nothing(
 
 class _FlowCursor(_Cursor):
     """Net-call flow that climbs for 40 minutes, then sells off: one
-    clear inversion after the 15:00Z trigger."""
+    rollover, and a sale 53 minutes after the 15:00Z trigger."""
 
     def fetchall(self) -> list:
         start = datetime(2026, 7, 23, 15, 1, tzinfo=UTC)

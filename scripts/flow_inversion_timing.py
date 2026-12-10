@@ -1,9 +1,12 @@
 #!/usr/bin/env python
 """Per-ticker analysis of time-to-flow-inversion.
 
-Re-runs `simulate_flow_inversion` against the parquet+flow inputs for
-every enriched fire, capturing the inversion timestamp directly so we
-can compute (inversion_ts − trigger_ts) in minutes. Aggregates per
+Re-runs `simulate_rollover_exit` (the exit rule the enrichment writes its
+flow-inversion values with) against the parquet+flow inputs for every fire
+with such a value, capturing the time of the sale so we can compute
+(sale_ts − trigger_ts) in minutes. The sale is the bid of the first quote
+after the rule's signal, so the time is the quote's, not the signal's. Only a
+fire the rule sold counts: one held to the close has no timing. Aggregates per
 ticker / mode / tier / dte and writes a markdown report to
 docs/tmp/flow-inversion-timing-{LATEST_DATE}.md (or --out-dir).
 
@@ -20,8 +23,8 @@ fixes its tier at the fire, so the deduct is not in the qas.)
 Read-only — does not modify the DB or production code.
 
 The per-day numbers come from `derive_day`, which turns one tape day into one
-small frame (`DERIVED_COLUMNS`: the fire id, minutes to the inversion and the
-exit pct). The report joins those rows to the fires on id, so the ticker, mode,
+small frame (`DERIVED_COLUMNS`: the fire id, minutes to the sale and the
+sale's return in pct). The report joins those rows to the fires on id, so the ticker, mode,
 tier, dte and option type always come from the fire as it is now. Two ways to
 run, one of which is required:
 
@@ -75,24 +78,30 @@ from _report_weights import (  # noqa: E402
     tier_labels,
 )
 from enrich_lottery_outcomes import (  # noqa: E402
+    Quotes,
     load_matched_flow,
-    simulate_flow_inversion,
-    resample_minute_mid,
+    simulate_rollover_exit,
+    usable_entry,
+    usable_quotes,
 )
 
 # Bump when derive_day's numbers change: the nightly re-derives every day.
-DERIVE_VERSION = 1
+# 2: the causal rollover rule (a sale at the bid after the signal), replacing
+# the mid at the minute of a hindsight inversion.
+DERIVE_VERSION = 2
 DERIVED_COLUMNS: tuple[str, ...] = ('id', 'minutes_to_inversion', 'realized_pct')
 DERIVED_DTYPES = {c: ('int64' if c == 'id' else 'float64') for c in DERIVED_COLUMNS}
 
 # Every fire with a flow-inversion value, with the two columns the feed's qas
 # reads besides the score: GREATEST(0, score) + the inversion bonus, with no
 # round-trip deduct (the feed fixes its tier at the fire). The join is the
-# feed's own: nightly/src/refit_step.py, api/lottery-finder.ts. No ORDER BY:
-# each caller adds its own.
+# feed's own: nightly/src/refit_step.py, api/lottery-finder.ts. entry_time_ct
+# and inserted_at are what the exit rule needs besides the trigger. No ORDER
+# BY: each caller adds its own.
 FIRES_SQL = """
 SELECT f.id, f.date, f.option_chain_id, f.underlying_symbol, f.option_type,
-       f.trigger_time_ct, f.entry_price, f.mode, f.dte, f.score,
+       f.trigger_time_ct, f.entry_time_ct, f.inserted_at, f.entry_price,
+       f.mode, f.dte, f.score,
        f.realized_flow_inversion_pct AS flow_inv,
        f.direction_gated, s.inversion_quintile
 FROM lottery_finder_fires f
@@ -134,18 +143,28 @@ def _derived_frame(rows: list[dict]) -> pd.DataFrame:
     return frame.sort_values('id', kind='stable', ignore_index=True)
 
 
+def _utc_datetime(value) -> datetime:
+    """A tz-aware datetime from a fire time read through `pd.read_sql`: the
+    rule raises on a naive one, and a naive one here is UTC."""
+    stamp = pd.Timestamp(value)
+    if stamp.tz is None:
+        stamp = stamp.tz_localize('UTC')
+    return stamp.to_pydatetime()
+
+
 def derive_day(
     conn, day: date, tape_path: Path, fires_for_date: pd.DataFrame
 ) -> pd.DataFrame:
-    """The inversion timings of one day's fires, from the day's tape file and
-    the day's net flow (read through `conn`).
+    """The sale timings of one day's fires, from the day's tape file and the
+    day's net flow (read through `conn`).
 
     Returns DERIVED_COLUMNS exactly: `id` int64, the rest float64, one row per
-    fire whose simulation ended in a true inversion (so possibly none),
-    ordered by id. An EOD fallback is not a timing: it would skew the
-    distribution toward 15:00. The tape may be either layout: float or
-    decimal128 numerics, a bool or a text `canceled`, a tz-aware or a
-    naive-UTC `executed_at`.
+    fire that `simulate_rollover_exit` sold (so possibly none), ordered by id:
+    the minutes from the trigger to the quote the sale was made at, and its
+    return. A fire held to the close, with or without a signal, is not a
+    timing: it would skew the distribution toward 15:00. The tape may be either
+    layout: float or decimal128 numerics, a bool or a text `canceled`, a
+    tz-aware or a naive-UTC `executed_at`.
     """
     if fires_for_date.empty:
         return _derived_frame([])
@@ -156,12 +175,12 @@ def derive_day(
     df = pd.read_parquet(
         tape_path,
         columns=['executed_at', 'option_chain_id', 'price',
-                 'canceled', 'nbbo_bid', 'nbbo_ask', 'size'],
+                 'canceled', 'nbbo_bid', 'nbbo_ask'],
         filters=[('option_chain_id', 'in', chains)],
     )
     # January-April tapes store the numerics as decimal128, which pandas reads
     # as Python Decimal objects; coerce to float64 at the boundary.
-    for col in ('price', 'nbbo_bid', 'nbbo_ask', 'size'):
+    for col in ('price', 'nbbo_bid', 'nbbo_ask'):
         df[col] = pd.to_numeric(df[col]).astype('float64')
     if df['canceled'].dtype == bool:
         df = df[~df['canceled']]
@@ -173,8 +192,8 @@ def derive_day(
     df = df.sort_values(['option_chain_id', 'executed_at'], kind='stable')
     chain_idx = dict(iter(df.groupby('option_chain_id', sort=False)))
 
-    # Per-chain minute mids cache.
-    minute_cache: dict[str, list[tuple]] = {}
+    # Per-chain usable quotes cache.
+    quote_cache: dict[str, Quotes] = {}
     # Per (ticker, type) flow cache, from the enrichment script's own
     # loader so the window is the one its values are written from.
     flow_cache: dict[tuple[str, str], list[tuple]] = {}
@@ -189,29 +208,32 @@ def derive_day(
         chain_df = chain_idx.get(fire['option_chain_id'])
         if chain_df is None:
             continue
-        if fire['option_chain_id'] not in minute_cache:
-            minute_cache[fire['option_chain_id']] = resample_minute_mid(chain_df)
-        minutes = minute_cache[fire['option_chain_id']]
+        # The rule divides by the entry price (the enrichment skips such a fire
+        # the same way, and tags it undefined).
+        entry_price = float(fire['entry_price'])
+        if not usable_entry(entry_price):
+            continue
+        if fire['option_chain_id'] not in quote_cache:
+            quote_cache[fire['option_chain_id']] = usable_quotes(chain_df)
         flow = flow_cache.get((fire['underlying_symbol'], fire['option_type']), [])
 
-        trigger_ts = fire['trigger_time_ct']
-        if hasattr(trigger_ts, 'tz_localize') and trigger_ts.tz is None:
-            trigger_ts = trigger_ts.tz_localize('UTC')
-        if hasattr(trigger_ts, 'to_pydatetime'):
-            trigger_ts = trigger_ts.to_pydatetime()
-
-        exit_pct, exit_ts, status = simulate_flow_inversion(
-            minutes, flow, float(fire['entry_price']), trigger_ts
+        trigger_ts = _utc_datetime(fire['trigger_time_ct'])
+        result = simulate_rollover_exit(
+            quote_cache[fire['option_chain_id']],
+            flow,
+            entry_price,
+            trigger_ts,
+            _utc_datetime(fire['entry_time_ct']),
+            _utc_datetime(fire['inserted_at']),
         )
-        # Only record true inversion exits — EOD fallbacks have a
-        # different meaning and would skew the timing toward 15:00.
-        if status != 'inversion' or exit_ts is None:
+        # Only a sale is a timing: a fire held to the close, signalled or
+        # not, has a different meaning and would skew the timing toward 15:00.
+        if result.status != 'sold':
             continue
-        mins_to_inv = (exit_ts - trigger_ts).total_seconds() / 60.0
         timings.append({
             'id': int(fire['id']),
-            'minutes_to_inversion': mins_to_inv,
-            'realized_pct': float(exit_pct),
+            'minutes_to_inversion': (result.exit_ts - trigger_ts).total_seconds() / 60.0,
+            'realized_pct': float(result.pct),
         })
     return _derived_frame(timings)
 

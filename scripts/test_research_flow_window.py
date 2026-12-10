@@ -29,9 +29,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _report_weights as report_weights  # noqa: E402
 import flow_inversion_timing as timing  # noqa: E402
+from enrich_lottery_outcomes import RolloverExit  # noqa: E402
 
 DAY = '2026-07-22'
 ENTRY = datetime(2026, 7, 22, 15, 0, tzinfo=timezone.utc)
+# A live fire: its row was inserted 12 seconds after the trigger.
+INSERTED_AT = ENTRY + timedelta(seconds=12)
 CALL_CHAIN = 'TSLA260722C00300000'
 PUT_CHAIN = 'TSLA260722P00300000'
 # Different flow per side, so a fire simulated with the wrong side shows.
@@ -120,6 +123,8 @@ def fires_frame() -> pd.DataFrame:
                 'underlying_symbol': 'TSLA',
                 'option_type': option_type,
                 'trigger_time_ct': pd.Timestamp(ENTRY),
+                'entry_time_ct': pd.Timestamp(ENTRY),
+                'inserted_at': pd.Timestamp(INSERTED_AT),
                 'entry_price': Decimal('1.0000'),
                 'mode': 'A_intraday_0DTE',
                 'dte': 0,
@@ -171,16 +176,21 @@ def test_timing_reads_each_ticker_and_side_through_the_loader(
     monkeypatch.setattr(timing, 'load_matched_flow', loader)
     simulated: list[tuple] = []
 
-    def simulate(minutes, flow, entry_price, trigger_ts):
-        simulated.append((flow, entry_price))
-        return 10.0, trigger_ts + timedelta(minutes=10), 'inversion'
+    def simulate(quotes, flow, entry_price, trigger_ts, entry_ts, inserted_at):
+        simulated.append((flow, entry_price, trigger_ts, entry_ts, inserted_at))
+        return RolloverExit(
+            10.0, trigger_ts + timedelta(minutes=10), 'sold', trigger_ts + timedelta(minutes=10)
+        )
 
-    monkeypatch.setattr(timing, 'simulate_flow_inversion', simulate)
+    monkeypatch.setattr(timing, 'simulate_rollover_exit', simulate)
 
     timing.main(['--parquet-dir', str(archive)])
 
     assert loader.calls == [(conn, DAY, 'TSLA', 'C'), (conn, DAY, 'TSLA', 'P')]
     # Fires run in id order: the call fire first, then the put fire.
-    assert [flow for flow, _ in simulated] == [CALL_FLOW, PUT_FLOW]
+    assert [flow for flow, *_ in simulated] == [CALL_FLOW, PUT_FLOW]
+    # The three times reach the rule as the fire holds them, tz-aware.
+    assert [times for _, _, *times in simulated] == [[ENTRY, ENTRY, INSERTED_AT]] * 2
+    assert all(t.tzinfo is not None for _, _, *times in simulated for t in times)
     assert conn.flow_sqls() == []
     assert (tmp_path / 'docs' / 'tmp' / f'flow-inversion-timing-{DAY}.md').exists()

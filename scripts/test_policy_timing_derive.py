@@ -49,6 +49,7 @@ sys.path.insert(0, str(SCRIPTS))
 import _report_weights as report_weights  # noqa: E402
 import exit_policy_search as policy  # noqa: E402
 import flow_inversion_timing as timing  # noqa: E402
+from enrich_lottery_outcomes import RolloverExit  # noqa: E402
 from lottery_weights import WeightsInvalid  # noqa: E402  (_report_weights put ml/src on sys.path)
 
 DAYS = ('2026-07-23', '2026-07-24')
@@ -73,7 +74,6 @@ POLICY_COLUMNS = (
     'trail_50_15',
     'trail_75_25',
     'cap25_floor10',
-    'flow_inv_or_trail50_15',
 )
 TIMING_COLUMNS = ('id', 'minutes_to_inversion', 'realized_pct')
 
@@ -83,8 +83,10 @@ TIMING_COLUMNS = ('id', 'minutes_to_inversion', 'realized_pct')
 
 class FlowCursor:
     """latest_fire_date's MAX(date), and net-call flow that climbs for 40
-    minutes from 15:01Z on the queried day, then sells off: one clear
-    inversion, 47 minutes after a 15:00Z trigger."""
+    minutes from 15:01Z on the queried day, then sells off. The running total
+    peaks at 15:41 (+4,000) and first stands 30% of its range (1,200) below the
+    peak at 15:53, after five falls in a row: the rule's signal, 53 minutes
+    after a 15:00Z trigger."""
 
     def __init__(self) -> None:
         self.params: tuple | None = None
@@ -180,6 +182,8 @@ def make_fires(*specs: dict) -> pd.DataFrame:
                 'option_type': fire['option_type'],
                 'entry_time_ct': pd.Timestamp(f'{day}T15:00:00Z'),
                 'trigger_time_ct': pd.Timestamp(f'{day}T15:00:00Z'),
+                # 43 s after the trigger: a live fire, on screen at 15:00:43.
+                'inserted_at': pd.Timestamp(f'{day}T15:00:43Z'),
                 'entry_price': 1.0,
                 'mode': fire['mode'],
                 'tod': 'morning',
@@ -204,10 +208,18 @@ def chain_prints(chain: str, day: str) -> list[dict]:
 
     The price climbs 0.02 a minute to 2.20 at minute 60, then falls 0.035 a
     minute to 0.135 at minute 119: against an entry of 1.00 that is +120% at
-    the peak. Prints a filter must drop trail the series, with quotes that
-    would move a minute mid if they got through: a canceled print at 9.00 and
-    a zero-priced one, once early and once inside minute 47, where the timing
-    fixture's inversion lands.
+    the peak. Prints a loader filter must drop sit among them: a canceled
+    print at 9.00 and a zero-priced one, each with a quote (bid 0.95, ask 1.05)
+    that would be a usable one if the print got through. Three places, each
+    where a leak would show:
+
+    * minutes 10 and 20, inside the climb the exit policies read;
+    * minute 53, the instant of the timing fixture's sale (see FlowCursor),
+      listed ahead of the real print stamped the same microsecond, so a leaked
+      quote would be the first usable one at the signal and the sale would be
+      at 0.95 instead of 2.01;
+    * 30 and 45 seconds after the last print, where a position that was never
+      sold is marked.
     """
     start = datetime.fromisoformat(f'{day}T15:00:00+00:00')
     prints = []
@@ -227,22 +239,26 @@ def chain_prints(chain: str, day: str) -> list[dict]:
     noise = (
         (timedelta(minutes=10, seconds=30), 9.0, True),
         (timedelta(minutes=20, seconds=30), 0.0, False),
-        (timedelta(minutes=47, seconds=30), 9.0, True),
-        (timedelta(minutes=47, seconds=45), 0.0, False),
+        (timedelta(minutes=53), 9.0, True),
+        (timedelta(minutes=53), 0.0, False),
+        (timedelta(minutes=119, seconds=30), 9.0, True),
+        (timedelta(minutes=119, seconds=45), 0.0, False),
     )
-    for offset, price, canceled in noise:
-        prints.append(
-            {
-                'executed_at': start + offset,
-                'option_chain_id': chain,
-                'price': price,
-                'nbbo_bid': 0.95,
-                'nbbo_ask': 1.05,
-                'size': 10,
-                'canceled': canceled,
-            }
-        )
-    return prints
+    leaks = [
+        {
+            'executed_at': start + offset,
+            'option_chain_id': chain,
+            'price': price,
+            'nbbo_bid': 0.95,
+            'nbbo_ask': 1.05,
+            'size': 10,
+            'canceled': canceled,
+        }
+        for offset, price, canceled in noise
+    ]
+    # Ahead of the real prints: the loader's sort is stable, so at minute 53 a
+    # leaked print comes before the real one it ties with.
+    return leaks + prints
 
 
 def write_tape(path: Path, prints: list[dict], layout: str = 'new') -> Path:
@@ -413,7 +429,7 @@ def exit_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Harness:
 
 def test_derived_columns_are_pinned(kit: Kit) -> None:
     assert kit.module.DERIVED_COLUMNS == kit.columns
-    assert kit.module.DERIVE_VERSION == 1
+    assert kit.module.DERIVE_VERSION == 2
 
 
 def test_derive_day_matches_process_date(tmp_path: Path) -> None:
@@ -449,8 +465,6 @@ def test_exit_policy_values_are_the_hand_computed_ones(tmp_path: Path) -> None:
         'trail_50_15': 102.5,
         'trail_75_25': 92.0,
         'cap25_floor10': 109.5,
-        # the existing flow-inversion exit (+12.5%) sits at minute 6 (price 1.12)
-        'flow_inv_or_trail50_15': 12.0,
     }
     for column, value in expected.items():
         assert row[column] == pytest.approx(value, abs=1e-6), column
@@ -464,10 +478,13 @@ def test_timing_values_are_the_hand_computed_ones(tmp_path: Path) -> None:
         FlowConn(), date.fromisoformat(DAYS[0]), archive / f'{DAYS[0]}-trades.parquet', fires
     )
 
-    # Net flow peaks at 15:40 and inverts at 15:47; the minute mid then is 1.94.
+    # Cumulative flow peaks at 15:41 and the signal is at 15:53:00 (see
+    # FlowCursor). The first usable quote at it is that minute's print, 2.06,
+    # bid 2.01: sold at +101.0%. The leaks stamped 15:53:00 (bid 0.95) must not
+    # be the one: they would sell at -5.0%.
     assert rows['id'].tolist() == [1]
-    assert rows['minutes_to_inversion'].tolist() == [47.0]
-    assert rows['realized_pct'].iloc[0] == pytest.approx(94.0, abs=1e-6)
+    assert rows['minutes_to_inversion'].tolist() == [53.0]
+    assert rows['realized_pct'].iloc[0] == pytest.approx(101.0, abs=1e-6)
 
 
 def test_derive_day_layouts_agree(kit: Kit, tmp_path: Path) -> None:
@@ -548,7 +565,8 @@ def test_a_corrupt_price_fails_rather_than_becoming_nan(kit: Kit, tmp_path: Path
     full = write_tape(tmp_path / 'full.parquet', chain_prints(fires['option_chain_id'][0], DAYS[0]))
     table = pq.read_table(full)
     prices = [str(v) for v in table['price'].to_pylist()]
-    prices[3] = 'oops'
+    # A real print: the first six rows are the leaks that must be dropped.
+    prices[10] = 'oops'
     corrupt = table.set_column(
         table.schema.get_field_index('price'), 'price', pa.array(prices, pa.string())
     )
@@ -571,107 +589,147 @@ def test_derive_output_is_ordered_by_id(kit: Kit, tmp_path: Path) -> None:
 def test_timing_derive_keeps_only_true_inversions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Net flow that peaks and then ends before an inversion can form (5
-    minutes of decline) exits at the EOD fallback: it has an exit time, and it
-    is still not a timing row, as it would skew the timings toward 15:00."""
+    """Net flow that climbs for 40 minutes and stops never rolls over: the fire
+    is held to the close (`held_no_signal`). It has an exit time, marked at the
+    last real quote, and it is still not a timing row, as it would skew the
+    timings toward 15:00."""
     fires = make_fires({}, {})
     archive = write_archive(tmp_path / 'archive', fires)
 
     class ShortCursor(FlowCursor):
         def fetchall(self) -> list:
             start = datetime(2026, 7, 23, 15, 1, tzinfo=UTC)
-            return [
-                (start + timedelta(minutes=m), 100.0 if m < 40 else -100.0) for m in range(45)
-            ]
+            return [(start + timedelta(minutes=m), 100.0) for m in range(40)]
 
     class ShortConn:
         def cursor(self) -> ShortCursor:
             return ShortCursor()
 
-    outcomes: list[tuple] = []
-    real = timing.simulate_flow_inversion
+    outcomes: list[RolloverExit] = []
+    real = timing.simulate_rollover_exit
 
-    def spy(*args: object) -> tuple:
+    def spy(*args: object) -> RolloverExit:
         outcomes.append(real(*args))
         return outcomes[-1]
 
-    monkeypatch.setattr(timing, 'simulate_flow_inversion', spy)
+    monkeypatch.setattr(timing, 'simulate_rollover_exit', spy)
 
     rows = timing.derive_day(
         ShortConn(), date.fromisoformat(DAYS[0]), archive / f'{DAYS[0]}-trades.parquet', fires
     )
 
-    # The fixture does what it says: an exit time, and a status that is no inversion.
+    # The fixture does what it says: no signal, and an exit time all the same.
     assert len(outcomes) == 2
-    assert all(ts is not None and status != 'inversion' for _, ts, status in outcomes)
+    assert all(o.status == 'held_no_signal' and o.signal_ts is None for o in outcomes)
+    # The mark is the bid of the last real print (16:59:00Z, 0.135 less 0.05), not
+    # of the leaks stamped after it.
+    assert all(o.exit_ts == datetime(2026, 7, 23, 16, 59, tzinfo=UTC) for o in outcomes)
+    assert all(o.pct == pytest.approx(-91.5, abs=1e-6) for o in outcomes)
     assert len(rows) == 0
     assert list(rows.columns) == list(TIMING_COLUMNS)
 
 
+def test_timing_derive_drops_a_signal_with_no_quote_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The option stopped trading before the signal: the fire is held at its
+    last quote (`held_no_quote`), which is a mark and not the sale the timing
+    report counts."""
+    fires = make_fires({})
+    start = datetime.fromisoformat(f'{DAYS[0]}T15:00:00+00:00')
+    stops_early = [
+        p
+        for p in chain_prints(fires['option_chain_id'][0], DAYS[0])
+        if p['executed_at'] < start + timedelta(minutes=50)
+    ]
+    tape = write_tape(tmp_path / 'early.parquet', stops_early)
+    outcomes: list[RolloverExit] = []
+    real = timing.simulate_rollover_exit
+
+    def spy(*args: object) -> RolloverExit:
+        outcomes.append(real(*args))
+        return outcomes[-1]
+
+    monkeypatch.setattr(timing, 'simulate_rollover_exit', spy)
+
+    rows = timing.derive_day(FlowConn(), date.fromisoformat(DAYS[0]), tape, fires)
+
+    assert [o.status for o in outcomes] == ['held_no_quote']
+    assert outcomes[0].signal_ts == datetime(2026, 7, 23, 15, 53, tzinfo=UTC)
+    assert len(rows) == 0
+
+
+def test_timing_derive_reads_neon_timestamps_with_or_without_a_zone(tmp_path: Path) -> None:
+    """The three fire times come from Neon: an aware one is used as it is, a
+    naive one is UTC (as the trigger already was). Either way the sale is the
+    same."""
+    fires = make_fires({})
+    archive = write_archive(tmp_path / 'archive', fires)
+    tape = archive / f'{DAYS[0]}-trades.parquet'
+    naive = fires.copy()
+    for column in ('trigger_time_ct', 'entry_time_ct', 'inserted_at'):
+        naive[column] = naive[column].dt.tz_localize(None)
+
+    aware_rows = timing.derive_day(FlowConn(), date.fromisoformat(DAYS[0]), tape, fires)
+    naive_rows = timing.derive_day(FlowConn(), date.fromisoformat(DAYS[0]), tape, naive)
+
+    assert aware_rows['minutes_to_inversion'].tolist() == [53.0]
+    pd.testing.assert_frame_equal(aware_rows, naive_rows, check_exact=True)
+
+
+def test_timing_derive_skips_a_fire_whose_entry_price_cannot_be_divided_by(
+    tmp_path: Path,
+) -> None:
+    """simulate_rollover_exit divides by the entry price and needs a usable one."""
+    fires = make_fires({}, {}, {})
+    fires['entry_price'] = [0.0, float('nan'), 1.0]
+    archive = write_archive(tmp_path / 'archive', fires)
+
+    rows = timing.derive_day(
+        FlowConn(), date.fromisoformat(DAYS[0]), archive / f'{DAYS[0]}-trades.parquet', fires
+    )
+
+    assert rows['id'].tolist() == [3]
+
+
 # ── fingerprints ──────────────────────────────────────────────
 
-EXIT_EXPR = (
-    "md5(string_agg(id::text || ':' || (realized_flow_inversion_pct IS NOT NULL)::int::text, "
-    "',' ORDER BY id))"
-)
-TIMING_EXPR = "md5(string_agg(id::text, ',' ORDER BY id))"
+# Both reports' derived rows depend on which fires are in the population and on
+# nothing else the fires carry, so both fingerprints are the ids alone.
+FINGERPRINT_EXPR = "md5(string_agg(id::text, ',' ORDER BY id))"
 
 
 @pytest.mark.parametrize(
-    ('module', 'canonical', 'expression', 'population'),
+    ('module', 'population'),
     [
+        pytest.param(policy, 'peak_ceiling_pct IS NOT NULL', id='exit_policy_search'),
         pytest.param(
-            policy,
-            '1:1,2:0,10:1',
-            EXIT_EXPR,
-            'peak_ceiling_pct IS NOT NULL',
-            id='exit_policy_search',
-        ),
-        pytest.param(
-            timing,
-            '1,2,10',
-            TIMING_EXPR,
-            'realized_flow_inversion_pct IS NOT NULL',
-            id='flow_inversion_timing',
+            timing, 'realized_flow_inversion_pct IS NOT NULL', id='flow_inversion_timing'
         ),
     ],
 )
-def test_fingerprint_canonical_form(
-    module: ModuleType, canonical: str, expression: str, population: str
-) -> None:
-    # Ids out of order, and the middle fire has no inversion value.
+def test_fingerprint_canonical_form(module: ModuleType, population: str) -> None:
+    # Ids out of order, and the middle fire has no inversion value: the ids are
+    # all the text holds, whether or not a fire has one.
     fires = pd.DataFrame({'id': [10, 2, 1], 'flow_inv': [3.0, None, 7.5]})
 
-    assert module.fingerprint_rows(fires) == hashlib.md5(canonical.encode()).hexdigest()
+    assert module.fingerprint_rows(fires) == hashlib.md5(b'1,2,10').hexdigest()
     sql = ' '.join(module.DAY_FINGERPRINT_SQL.split())
-    assert expression in sql
+    assert FINGERPRINT_EXPR in sql
     assert f'WHERE {population}' in sql
     assert sql.endswith('GROUP BY date')
     assert 'JOIN' not in sql  # the fingerprint reads lottery_finder_fires alone
 
 
-def test_fingerprint_ids_sort_numerically_not_as_text() -> None:
+def test_fingerprint_ids_sort_numerically_not_as_text(kit: Kit) -> None:
     fires = pd.DataFrame({'id': [10, 9, 100], 'flow_inv': [1.0, 1.0, 1.0]})
-    assert timing.fingerprint_rows(fires) == hashlib.md5(b'9,10,100').hexdigest()
-    assert policy.fingerprint_rows(fires) == hashlib.md5(b'9:1,10:1,100:1').hexdigest()
+    assert kit.module.fingerprint_rows(fires) == hashlib.md5(b'9,10,100').hexdigest()
 
 
 def test_fingerprint_of_no_fires_is_the_md5_of_nothing() -> None:
     empty = pd.DataFrame({'id': pd.Series([], dtype='int64'), 'flow_inv': pd.Series([], dtype='float64')})
     assert timing.fingerprint_rows(empty) == hashlib.md5(b'').hexdigest()
     assert policy.fingerprint_rows(empty) == hashlib.md5(b'').hexdigest()
-
-
-def test_exit_fingerprint_changes_when_an_inversion_appears() -> None:
-    before = pd.DataFrame({'id': [1, 2], 'flow_inv': [3.0, None]})
-    after = pd.DataFrame({'id': [1, 2], 'flow_inv': [3.0, 4.0]})
-    assert policy.fingerprint_rows(before) != policy.fingerprint_rows(after)
-
-
-def test_exit_fingerprint_reads_a_decimal_inversion_as_set() -> None:
-    # NUMERIC arrives from psycopg2 as Decimal in an object column.
-    fires = pd.DataFrame({'id': [1, 2], 'flow_inv': [Decimal('3.5'), None]})
-    assert policy.fingerprint_rows(fires) == hashlib.md5(b'1:1,2:0').hexdigest()
 
 
 def test_day_fingerprints_parses_dates(kit: Kit) -> None:
