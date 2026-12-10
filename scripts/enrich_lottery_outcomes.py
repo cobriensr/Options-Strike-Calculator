@@ -20,9 +20,10 @@ Computes:
   - realized_eod_pct
   - peak_ceiling_pct
   - minutes_to_peak
-  - realized_flow_inversion_pct (second pass — waits for net_flow_per_ticker_history,
-    which the fetch-net-flow-history cron fills; a day with no flow is not listed
-    by list_work_dates)
+  - realized_flow_inversion_pct (second pass — the causal rollover exit,
+    simulate_rollover_exit with EXIT_SETTINGS. It waits for
+    net_flow_per_ticker_history, which the fetch-net-flow-history cron fills; a
+    day with no flow is not listed by list_work_dates)
 
 The Vercel enrich cron writes the same rows, so every write here is
 conditional and tagged, and every count is what the database says it wrote.
@@ -48,8 +49,16 @@ The crons write only
 overwrite the tape. The Bot-EOD archive (`trades`) only fills: it writes fires
 nobody has filled, never replaces a value and never sets the marker.
 
-A fire whose matched-side net flow does not exist yet is left untagged until
-it does.
+A fire whose matched-side net flow does not exist yet is left as it is until it
+does.
+
+The flow-inversion pass has its own work set (see INVERSION_WORK_ALL). With
+`--parquet-format fulltape` it redoes every fire below INVERSION_VERSION, the
+ones holding a value of the old rule included, and a fire the tape cannot price
+loses its old value and is tagged. A day whose pass would blank more than
+MAX_LOST_VALUE_SHARE of the values it holds is refused with a LostValuesError
+and nothing of that pass is written; a dry run prints the share and goes on.
+Bot-EOD only fills a fire nobody has valued or tagged.
 
 `--select {pending,empty,all}` (default pending) picks the fires the outcome
 pass works on and, with --all-unenriched, the dates (see OUTCOME_WORK). It
@@ -189,7 +198,14 @@ ARCHIVE_SOURCES = {
 # history. Bumping it is a deliberate backfill: the nightly then re-reads every
 # tape day, newest first, over several nights.
 OUTCOME_VERSION = 1
-INVERSION_VERSION = 1
+# The version of the flow-inversion exit rule, written beside every value or tag
+# of the pass. 1 is the old rule (hindsight peak, minute mid); 2 is the causal
+# rollover exit at the bid. The Full Tape redoes every fire below it, so a bump
+# recomputes history; it is also what the nightly's "fresh day" test counts.
+INVERSION_VERSION = 2
+# The most values a day may lose to a recompute, as a share of the values the
+# day holds. A day above it is refused (LostValuesError), nothing written.
+MAX_LOST_VALUE_SHARE = 0.05
 # The source with the final say over outcomes (the Full Tape).
 TAPE_SOURCE = ARCHIVE_SOURCES['fulltape']
 
@@ -225,7 +241,21 @@ OUTCOME_WORK_ALL = {
     ),
     'bot_eod': '{a}peak_ceiling_pct IS NULL AND {a}outcome_source IS NULL',
 }
-INVERSION_WORK = 'realized_flow_inversion_pct IS NULL AND inversion_source IS NULL'
+# The flow-inversion work, by source. It is also the guard on that source's
+# writes, and it is always ANDed with other tests.
+#   fulltape: every fire below INVERSION_VERSION, valued or not (the
+#             parentheses matter: `a OR b AND c` would pick up every old fire in
+#             the table). The version is written into the text, never passed:
+#             nightly/src/enrich_step.py embeds this text in its own query.
+#   bot_eod:  fill only: a fire with no value and no tag.
+INVERSION_WORK_ALL = {
+    'fulltape': (
+        '({a}inversion_version IS NULL OR {a}inversion_version < {v})'
+    ),
+    'bot_eod': (
+        '{a}realized_flow_inversion_pct IS NULL AND {a}inversion_source IS NULL'
+    ),
+}
 # Rows written per statement: execute_values page size and stamp id chunk.
 WRITE_BATCH = 500
 
@@ -253,6 +283,14 @@ def outcome_work_all(source: str, alias: str = '', version: str = '%s') -> str:
     of its columns and `version` where the tape's gate compares against
     OUTCOME_VERSION. It doubles as that source's write guard."""
     return OUTCOME_WORK_ALL[source].format(a=alias, v=version)
+
+
+def inversion_work_all(source: str, alias: str = '') -> str:
+    """The flow-inversion work for `source`, with `alias` (e.g. 'f.') in front
+    of its columns and INVERSION_VERSION written in. It doubles as that
+    source's write guard. Read at call time, so a changed INVERSION_VERSION is
+    seen."""
+    return INVERSION_WORK_ALL[source].format(a=alias, v=INVERSION_VERSION)
 
 
 def write_guard() -> tuple[str, tuple]:
@@ -365,50 +403,24 @@ def _trail_pp(
 
 
 # ============================================================
-# Flow-inversion exit policy. This is the only implementation: the TypeScript
-# port (api/_lib/flow-inversion.ts) was removed with the Vercel cron's
-# inversion pass, so the nightly tape pass is the sole writer of
-# realized_flow_inversion_pct. The algorithm and frozen constants come from
-# simulate_flow_inversion in ml/experiments/lottery-net-flow-eda/
-# exit_simulation.py. Constants are frozen; do not retune. Tested in
-# scripts/test_enrich_lottery_outcomes.py.
+# The flow-inversion exit: sell at the bid once the flow has rolled over
+#
+# This is the only implementation, and the nightly tape pass is the sole writer
+# of realized_flow_inversion_pct (the TypeScript port and the Vercel cron's
+# inversion pass are gone). The rule reads only the flow minutes that have ended
+# and sells at the bid. Spec: docs/superpowers/specs/
+# 2026-12-09-lottery-exit-fix-design.md, "The new rule". The old rule (a peak
+# found with hindsight, sold at the minute mid) lives on in
+# scripts/lottery_exit_study.py, which still replays it against the values it
+# wrote (INVERSION_VERSION 1). Tested in scripts/test_enrich_lottery_outcomes.py.
+#
+# Every datetime argument is tz-aware; a naive one raises TypeError. Quotes.at
+# is naive UTC datetime64[us]: this section owns the conversion.
 # ============================================================
 
-PEAK_PROMINENCE_RATIO = 0.05
-INVERSION_SLOPE_WINDOW_MIN = 5
-INVERSION_NEG_PERSIST_MIN = 3
 EOD_CT_HOUR = 15
 
 _CT_TZ = ZoneInfo('America/Chicago')
-
-
-def find_prominent_peaks(
-    values: list[float], min_prominence: float
-) -> list[tuple[int, float]]:
-    """Returns [(idx, prominence), ...]. Mirrors scipy.signal.find_peaks
-    for unimodal cumulative-flow signals (no plateau handling)."""
-    out: list[tuple[int, float]] = []
-    n = len(values)
-    for i in range(1, n - 1):
-        v = values[i]
-        if not (v > values[i - 1] and v > values[i + 1]):
-            continue
-        left_min = v
-        for j in range(i - 1, -1, -1):
-            if values[j] >= v:
-                break
-            if values[j] < left_min:
-                left_min = values[j]
-        right_min = v
-        for k in range(i + 1, n):
-            if values[k] >= v:
-                break
-            if values[k] < right_min:
-                right_min = values[k]
-        prominence = v - max(left_min, right_min)
-        if prominence >= min_prominence:
-            out.append((i, prominence))
-    return out
 
 
 def eod_ct_for_trigger(trigger_ts: datetime) -> datetime:
@@ -422,114 +434,6 @@ def eod_ct_for_trigger(trigger_ts: datetime) -> datetime:
     )
     return eod_ct.astimezone(timezone.utc)
 
-
-def _exit_at_or_after(
-    minutes: list[tuple[datetime, float]],
-    target_ts: datetime,
-    entry_price: float,
-    status: str,
-) -> tuple[float | None, datetime | None, str]:
-    for ts, mid in minutes:
-        if ts >= target_ts:
-            return ((mid - entry_price) / entry_price) * 100.0, ts, status
-    if not minutes:
-        return None, None, status
-    last_ts, last_mid = minutes[-1]
-    return (
-        ((last_mid - entry_price) / entry_price) * 100.0,
-        last_ts,
-        f'{status}_eod_fallback',
-    )
-
-
-def simulate_flow_inversion(
-    minutes: list[tuple[datetime, float]],
-    flow: list[tuple[datetime, float]],
-    entry_price: float,
-    trigger_ts: datetime,
-) -> tuple[float | None, datetime | None, str]:
-    """Returns (exitPct, exitTs, status).
-
-    1. Restrict matched-side flow to (trigger_ts, eod_ct] and require >= 5 rows.
-    2. Cumsum the flow series. Reject if the range is <= 0 (no peak possible).
-    3. Find the most-prominent peak with prominence >= 5 % x range.
-    4. From the peak onward, compute the 5-min slope of cumulative flow.
-    5. The first index where slope < 0 for >= 3 consecutive minutes is the
-       inversion timestamp. Fall back to EOD if none is found or the window
-       is too short.
-    6. Exit pct = (mid_at_or_after_inversion - entry_price) / entry_price x 100.
-    """
-    post = [m for m in minutes if m[0] > trigger_ts]
-    if not post:
-        return None, None, 'no_post_trigger_prices'
-
-    eod_ts = eod_ct_for_trigger(trigger_ts)
-    flow_post = [f for f in flow if trigger_ts < f[0] <= eod_ts]
-    if len(flow_post) < 5:
-        return None, None, 'insufficient_flow_data'
-
-    cum: list[float] = []
-    running = 0.0
-    for _, v in flow_post:
-        running += v
-        cum.append(running)
-    rng = max(cum) - min(cum)
-    if rng <= 0:
-        return None, None, 'flat_flow_no_peak'
-
-    peaks = find_prominent_peaks(cum, rng * PEAK_PROMINENCE_RATIO)
-    if not peaks:
-        return None, None, 'no_flow_peak_detected'
-    peak_idx = max(peaks, key=lambda p: p[1])[0]
-
-    flow_after_peak = flow_post[peak_idx:]
-    min_required = INVERSION_SLOPE_WINDOW_MIN + INVERSION_NEG_PERSIST_MIN
-    if len(flow_after_peak) < min_required:
-        return _exit_at_or_after(
-            post, eod_ts, entry_price, 'eod_no_inversion_window'
-        )
-
-    cum_after: list[float] = []
-    running = 0.0
-    for _, v in flow_after_peak:
-        running += v
-        cum_after.append(running)
-
-    neg_streak = 0
-    inversion_idx: int | None = None
-    for i in range(INVERSION_SLOPE_WINDOW_MIN, len(cum_after)):
-        slope = (
-            cum_after[i] - cum_after[i - INVERSION_SLOPE_WINDOW_MIN]
-        ) / INVERSION_SLOPE_WINDOW_MIN
-        if slope < 0:
-            neg_streak += 1
-            if neg_streak >= INVERSION_NEG_PERSIST_MIN:
-                inversion_idx = i
-                break
-        else:
-            neg_streak = 0
-
-    if inversion_idx is None:
-        return _exit_at_or_after(
-            post, eod_ts, entry_price, 'eod_no_inversion_found'
-        )
-
-    inversion_ts = flow_after_peak[inversion_idx][0]
-    return _exit_at_or_after(post, inversion_ts, entry_price, 'inversion')
-
-
-# ============================================================
-# The causal exit: sell at the bid once the flow has rolled over
-#
-# Beside simulate_flow_inversion, which finds its peak with hindsight and
-# sells at the mid. This rule reads only the flow minutes that have ended
-# and sells at the bid. Spec: docs/superpowers/specs/
-# 2026-12-09-lottery-exit-fix-design.md, "The new rule". Tested in
-# scripts/test_enrich_lottery_outcomes.py.
-#
-# Every datetime argument is tz-aware; a naive one raises TypeError. Quotes.at
-# is naive UTC datetime64[us]: this section owns the conversion.
-# ============================================================
 
 # A fire inserted more than this after its trigger was rebuilt from history:
 # nobody saw its alert when it fired.
@@ -818,6 +722,12 @@ class FlowFire:
     trigger_time_ct: pd.Timestamp
     entry_price: float
     fire_date: str  # YYYY-MM-DD
+    # What the rule needs beside the trigger: the entry, the row's insert time
+    # (is_live_fire reads the lag from the trigger) and whether the fire holds a
+    # value now, which the guard counts when a recompute cannot price it.
+    entry_time_ct: pd.Timestamp
+    inserted_at: pd.Timestamp
+    had_value: bool = False
 
 
 def load_env() -> None:
@@ -931,33 +841,6 @@ def load_parquet_chain_index(
     return dict(iter(df.groupby('option_chain_id', sort=False)))
 
 
-def resample_minute_mid(
-    chain_df: pd.DataFrame,
-) -> list[tuple[datetime, float]]:
-    """Per-minute synthetic mid from NBBO bid/ask, size-weighted,
-    skipping rows where either side is 0 (missing quote)."""
-    if 'nbbo_bid' not in chain_df.columns:
-        return []
-    valid = chain_df[
-        (chain_df['nbbo_bid'] > 0) & (chain_df['nbbo_ask'] > 0)
-    ]
-    if valid.empty:
-        return []
-    mid = (valid['nbbo_bid'] + valid['nbbo_ask']) / 2.0
-    sz = valid['size'].astype(float).clip(lower=1.0)
-    weighted = (mid * sz).rename('wm')
-    df = pd.DataFrame({
-        'ts': valid['executed_at'].dt.floor('min'),
-        'wm': weighted.values,
-        'sz': sz.values,
-    })
-    grouped = df.groupby('ts', sort=True).agg(
-        wm_sum=('wm', 'sum'), sz_sum=('sz', 'sum')
-    )
-    grouped['mid'] = grouped['wm_sum'] / grouped['sz_sum']
-    return [(ts.to_pydatetime(), float(m)) for ts, m in grouped['mid'].items()]
-
-
 def load_matched_flow(
     conn, target_date: str, ticker: str, option_type: str
 ) -> list[tuple[datetime, float]]:
@@ -995,17 +878,20 @@ def load_matched_flow(
 
 
 def fetch_flow_unfilled(conn, target_date: str) -> list[FlowFire]:
-    """Fires for the target date with no flow-inversion value and no
-    inversion tag. Independent of the main pass's select — even fires
-    we already marked enriched-with-NULLs for the trail/peak metrics get
-    a flow-inversion attempt here."""
+    """Fires for the target date in SOURCE_TAG's flow-inversion work set (see
+    INVERSION_WORK_ALL): for the Full Tape every fire below INVERSION_VERSION,
+    a value of the old rule included; for Bot-EOD the fires with no value and
+    no tag. Independent of the main pass's select — even fires we already
+    marked enriched-with-NULLs for the trail/peak metrics get a flow-inversion
+    attempt here."""
     cur = conn.cursor()
     cur.execute(
         f"""
         SELECT id, option_chain_id, underlying_symbol, option_type,
-               trigger_time_ct, entry_price, date
+               trigger_time_ct, entry_price, date, entry_time_ct, inserted_at,
+               (realized_flow_inversion_pct IS NOT NULL)
         FROM lottery_finder_fires
-        WHERE date = %s AND {INVERSION_WORK}
+        WHERE date = %s AND {inversion_work_all(SOURCE_TAG)}
         ORDER BY id ASC
         """,
         (target_date,),
@@ -1020,6 +906,9 @@ def fetch_flow_unfilled(conn, target_date: str) -> list[FlowFire]:
             trigger_time_ct=pd.Timestamp(r[4]),
             entry_price=float(r[5]),
             fire_date=r[6].isoformat() if hasattr(r[6], 'isoformat') else str(r[6])[:10],
+            entry_time_ct=pd.Timestamp(r[7]),
+            inserted_at=pd.Timestamp(r[8]),
+            had_value=bool(r[9]),
         )
         for r in rows
     ]
@@ -1028,23 +917,24 @@ def fetch_flow_unfilled(conn, target_date: str) -> list[FlowFire]:
 def update_flow_inversion(
     conn, updates: list[tuple[int, float]], source: str
 ) -> int:
-    """Write (fire id, exit pct) pairs tagged with `source`, only onto rows
-    still without an inversion value or tag. Returns the rows the database
-    says it wrote; fewer than sent means the cron got there first."""
+    """Write (fire id, exit pct) pairs tagged with `source`, only onto rows in
+    that source's flow-inversion work set (inversion_work_all): the Full Tape
+    replaces a value of an older version, Bot-EOD fills a blank. Returns the
+    rows the database says it wrote; fewer than sent means another run got
+    there first."""
     if not updates:
         return 0
     cur = conn.cursor()
     written = execute_values(
         cur,
-        """
+        f"""
         UPDATE lottery_finder_fires AS f
         SET realized_flow_inversion_pct = v.exit_pct,
             inversion_source = v.source,
             inversion_version = v.version
         FROM (VALUES %s) AS v(id, exit_pct, source, version)
         WHERE f.id = v.id
-          AND f.realized_flow_inversion_pct IS NULL
-          AND f.inversion_source IS NULL
+          AND {inversion_work_all(source, 'f.')}
         RETURNING f.id
         """,
         [(*u, source, INVERSION_VERSION) for u in updates],
@@ -1057,23 +947,25 @@ def update_flow_inversion(
 
 
 def stamp_inversion_undefined(conn, fire_ids: list[int], source: str) -> int:
-    """Tag fires whose inversion exit is undefined, leaving the value NULL,
-    so they are not picked again. Counts rows changed: fewer than the ids
-    is normal (the cron got there first)."""
+    """Tag fires whose inversion exit is undefined so they are not picked
+    again, only those in `source`'s work set (inversion_work_all). The Full
+    Tape also blanks the value: a fire it cannot price must not keep the old
+    rule's number. Bot-EOD only tags a fire nobody has valued. Counts rows
+    changed: fewer than the ids is normal (another run got there first)."""
     if not fire_ids:
         return 0
+    blank = 'realized_flow_inversion_pct = NULL, ' if source == TAPE_SOURCE else ''
+    sql = f"""
+        UPDATE lottery_finder_fires
+        SET {blank}inversion_source = %s, inversion_version = %s
+        WHERE id = ANY(%s::bigint[])
+          AND {inversion_work_all(source)}
+        """
     cur = conn.cursor()
     stamped = 0
     for i in range(0, len(fire_ids), WRITE_BATCH):
         cur.execute(
-            """
-            UPDATE lottery_finder_fires
-            SET inversion_source = %s, inversion_version = %s
-            WHERE id = ANY(%s::bigint[])
-              AND realized_flow_inversion_pct IS NULL
-              AND inversion_source IS NULL
-            """,
-            (source, INVERSION_VERSION, fire_ids[i : i + WRITE_BATCH]),
+            sql, (source, INVERSION_VERSION, fire_ids[i : i + WRITE_BATCH])
         )
         stamped += cur.rowcount
     conn.commit()
@@ -1084,8 +976,44 @@ def stamp_inversion_undefined(conn, fire_ids: list[int], source: str) -> int:
 class FlowPassResult:
     written: int = 0
     stamped_undefined: int = 0
-    # Fires left untagged: no net flow exists yet for their ticker and side.
+    # Fires left as they are: no net flow exists yet for their ticker and side.
     input_missing: int = 0
+
+
+class LostValuesError(RuntimeError):
+    """A day's recompute would blank more of the values it holds than
+    MAX_LOST_VALUE_SHARE allows. Nothing of that pass was written."""
+
+
+# What the guard counts: the day's fires that hold a value.
+_VALUED_FIRES_SQL = (
+    'SELECT count(*) FROM lottery_finder_fires '
+    'WHERE date = %s AND realized_flow_inversion_pct IS NOT NULL'
+)
+
+
+def refuse_if_values_lost(
+    conn, target_date: str, lost: int, dry_run: bool
+) -> None:
+    """The guard on a recompute: `lost` fires of the day hold a value and the
+    rule cannot price them. The share is of every value the day holds, not of
+    the fires left to do, so a night finishing a day does not trip it. It is
+    printed whenever any value would go, a dry run included; above
+    MAX_LOST_VALUE_SHARE a real run raises before anything is written."""
+    if not lost:
+        return
+    cur = conn.cursor()
+    cur.execute(_VALUED_FIRES_SQL, (target_date,))
+    # A count under `lost` means the day changed under us; read it as all lost.
+    total = max(cur.fetchone()[0], lost)
+    share = lost / total
+    print(f'[flow-inv] would lose {lost} of {total} values ({share:.1%})')
+    if share > MAX_LOST_VALUE_SHARE and not dry_run:
+        raise LostValuesError(
+            f'{target_date}: the recompute would blank {lost} of {total} '
+            f'values ({share:.1%}), over the {MAX_LOST_VALUE_SHARE:.0%} limit; '
+            'nothing of the flow pass was written'
+        )
 
 
 def run_flow_inversion_pass(
@@ -1095,21 +1023,27 @@ def run_flow_inversion_pass(
     source: str,
     dry_run: bool = False,
 ) -> FlowPassResult:
-    """Fill realized_flow_inversion_pct for `fires` (fetch_flow_unfilled's
-    rows for the date), tagged with `source`.
+    """Compute realized_flow_inversion_pct for `fires` (fetch_flow_unfilled's
+    rows for the date), tagged with `source`, by simulate_rollover_exit with
+    the EXIT_SETTINGS in force when the pass runs.
 
-    - A finite exit is written.
+    - A finite exit is written, replacing a value of an older version the
+      Full Tape finds.
     - Any other outcome (no chain in the tape, an entry price that is not a
-      usable number, no print after the trigger, too little flow, flat flow,
-      no peak, a non-finite exit) is a settled "undefined": the fire is
-      tagged, its value stays NULL, and it is not picked again.
-    - A fire whose (ticker, side) has no net-flow rows at all is left
-      untagged and counted as input_missing: it stays NULL until the flow
-      exists (the chip uses realized_eod_pct for it meanwhile).
+      usable number, no usable quote from the entry to the close, a non-finite
+      exit) is a settled "undefined": the fire is tagged and not picked again.
+      The Full Tape blanks its value too, so a fire it cannot price keeps no
+      number of the old rule.
+    - A fire whose (ticker, side) has no net-flow rows at all is left as it
+      is and counted as input_missing: it keeps any old value and version
+      until the flow exists (the chip uses realized_eod_pct for it
+      meanwhile). It is never counted as a lost value.
+    - Before anything is written, the fires that hold a value and came out
+      undefined go through refuse_if_values_lost (LostValuesError).
 
     With dry_run nothing is written and the counts are what would be.
     """
-    print(f'[flow-inv] fires lacking flow_inversion: {len(fires):,}')
+    print(f'[flow-inv] fires in the flow work set: {len(fires):,}')
     if not fires:
         return FlowPassResult()
 
@@ -1117,8 +1051,8 @@ def run_flow_inversion_pass(
         target_date, {f.option_chain_id for f in fires}, include_nbbo=True
     )
 
-    # Per (option_chain) cache of resampled per-minute mids.
-    minute_cache: dict[str, list[tuple[datetime, float]]] = {}
+    # Per (option_chain) cache of the usable quotes.
+    quotes_cache: dict[str, Quotes] = {}
     # Per (ticker, option_type) cache of matched-side flow.
     flow_cache: dict[tuple[str, str], list[tuple[datetime, float]]] = {}
 
@@ -1135,19 +1069,15 @@ def run_flow_inversion_pass(
             undefined_ids.append(fire.id)
             continue
 
-        # The simulation divides by the entry price. An entry that is not a
-        # usable number is a settled "undefined" like the cases above: it is
-        # decided before the flow lookup, because flow arriving later cannot
-        # fix it (an entry of 0 raised ZeroDivisionError here, and a negative
-        # one wrote a finite nonsense value).
+        # The rule divides by the entry price. An entry that is not a usable
+        # number is a settled "undefined" like the cases above: it is decided
+        # before the flow lookup, because flow arriving later cannot fix it
+        # (an entry of 0 raised ZeroDivisionError here, and a negative one
+        # wrote a finite nonsense value).
         if not usable_entry(fire.entry_price):
             status_counts['bad_entry'] = status_counts.get('bad_entry', 0) + 1
             undefined_ids.append(fire.id)
             continue
-
-        if fire.option_chain_id not in minute_cache:
-            minute_cache[fire.option_chain_id] = resample_minute_mid(chain_df)
-        minutes = minute_cache[fire.option_chain_id]
 
         flow_key = (fire.underlying_symbol, fire.option_type)
         if flow_key not in flow_cache:
@@ -1160,17 +1090,23 @@ def run_flow_inversion_pass(
             input_missing += 1
             continue
 
-        trigger_dt = fire.trigger_time_ct
-        if trigger_dt.tz is None:
-            trigger_dt = trigger_dt.tz_localize('UTC')
-        trigger_dt = trigger_dt.to_pydatetime()
+        if fire.option_chain_id not in quotes_cache:
+            quotes_cache[fire.option_chain_id] = usable_quotes(chain_df)
 
-        exit_pct, _, status = simulate_flow_inversion(
-            minutes, flow, fire.entry_price, trigger_dt
+        # Read at call time, passed on: a default bound in the signature would
+        # freeze the value the module had when it was imported.
+        outcome = simulate_rollover_exit(
+            quotes_cache[fire.option_chain_id],
+            flow,
+            fire.entry_price,
+            _aware(fire.trigger_time_ct),
+            _aware(fire.entry_time_ct),
+            _aware(fire.inserted_at),
+            EXIT_SETTINGS,
         )
-        status_counts[status] = status_counts.get(status, 0) + 1
-        if exit_pct is not None and np.isfinite(exit_pct):
-            updates.append((fire.id, exit_pct))
+        status_counts[outcome.status] = status_counts.get(outcome.status, 0) + 1
+        if outcome.pct is not None and np.isfinite(outcome.pct):
+            updates.append((fire.id, outcome.pct))
         else:
             undefined_ids.append(fire.id)
 
@@ -1180,6 +1116,14 @@ def run_flow_inversion_pass(
     )
     for status, n in sorted(status_counts.items(), key=lambda x: -x[1]):
         print(f'[flow-inv]   {status}: {n}')
+
+    undefined = set(undefined_ids)
+    refuse_if_values_lost(
+        conn,
+        target_date,
+        sum(1 for f in fires if f.had_value and f.id in undefined),
+        dry_run,
+    )
 
     if dry_run:
         written, stamped = len(updates), len(undefined_ids)
@@ -1194,6 +1138,14 @@ def run_flow_inversion_pass(
     return FlowPassResult(
         written=written, stamped_undefined=stamped, input_missing=input_missing
     )
+
+
+def _aware(ts: pd.Timestamp) -> datetime:
+    """A fetched timestamp as the aware datetime the rule takes: a naive one is
+    UTC, as it is everywhere else in this script."""
+    if ts.tz is None:
+        ts = ts.tz_localize('UTC')
+    return ts.to_pydatetime()
 
 
 def usable_entry(entry_price: float) -> bool:
@@ -1557,7 +1509,8 @@ def list_work_dates(
     OUTCOME_WORK and OUTCOME_WORK_ALL; 'all' follows SOURCE_TAG), ascending,
     within [since, through] when given.
 
-    'all' also lists the dates with inversion work, but only where the
+    'all' also lists the dates with inversion work (inversion_work_all for
+    SOURCE_TAG), but only where the
     matched side's net flow exists for the ticker on the same UTC day
     load_matched_flow reads: a date whose only work is inversion for flow
     that has not arrived is not listed until it does.
@@ -1603,7 +1556,7 @@ def list_work_dates(
               FROM (
                 SELECT DISTINCT date, underlying_symbol, option_type
                 FROM lottery_finder_fires
-                WHERE {INVERSION_WORK}{bounds}
+                WHERE {inversion_work_all(SOURCE_TAG)}{bounds}
               ) w
               WHERE EXISTS (SELECT 1
                             FROM net_flow_per_ticker_history n
@@ -1664,9 +1617,9 @@ def enrich_one_date(
 
     A day with work to do whose archive file is missing is skipped: one
     line names it (warn_missing_archive) and nothing is written for it, so
-    its fires keep enriched_at and realized_flow_inversion_pct NULL for a
-    later run with the file in place (a Full Tape backfill, say). Every
-    other failure (DB, unreadable parquet) still raises.
+    its fires keep enriched_at NULL and realized_flow_inversion_pct as it is
+    for a later run with the file in place (a Full Tape backfill, say). Every
+    other failure (DB, unreadable parquet, a LostValuesError) still raises.
     """
     fires = fetch_unenriched(conn, target_date, select)
     print(f'[enrich] {target_date} unenriched fires ({select}): {len(fires):,}')
@@ -1757,10 +1710,10 @@ def enrich_one_date(
         )
         result.fires_written = result.outcomes_written + result.stamped_no_outcome
 
-    # Second pass — flow-inversion. Targets the fires with no inversion
-    # value and no tag, regardless of the main select, so it backfills both
-    # the rows we just enriched AND any historical fires the Vercel cron
-    # missed.
+    # Second pass — flow-inversion. Works SOURCE_TAG's flow-inversion work set
+    # (the Full Tape: every fire below INVERSION_VERSION; Bot-EOD: the fires
+    # nobody has valued or tagged), regardless of the main select, so it
+    # covers both the rows we just enriched and every older fire.
     flow = run_flow_inversion_pass(
         conn, target_date, flow_fires, SOURCE_TAG, dry_run=dry_run
     )

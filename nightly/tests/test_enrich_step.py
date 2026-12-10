@@ -70,8 +70,8 @@ MISSING_MESSAGE = "landed tape missing from the enrich cache"
 
 LotteryResult = enrich_lottery_outcomes.DayResult
 SilentBoomResult = enrich_silent_boom_outcomes.DayResult
-INVERSION_WORK = enrich_lottery_outcomes.INVERSION_WORK
-# A day the old Vercel cron priced before the tape: the flow work set is only what it left.
+# A day the nightly part-finished before the tape (a pass that stopped, or fires added after it):
+# the flow work set is only what it left.
 LEFTOVERS = 430
 
 COUNT_NAMES = {
@@ -882,11 +882,13 @@ def test_a_missing_file_is_not_an_unpriced_pass(
 
 # --- leftover days: the flow pass is judged only where nothing had resolved -----------
 
-# The flow pass's work set is the fires still without an inversion. On a day the old Vercel
-# cron priced first, that is only the cron's leftovers, which the tape correctly prices none
-# of (2026-11-03..05: 244, 322 and 430 fires stamped, none written, and the cap stopped the
-# step with 177 days left). So the pass is judged only on a day whose count of fires outside
-# its work set, taken before it runs, is 0. A leftover day is counted and logged, not failed.
+# The flow pass's work set is every fire below the current inversion version. On a day some
+# earlier pass already redid at that version (a night that stopped part-way, or fires that
+# arrived after it), that is only what the pass left, which the tape may correctly price none of
+# (2026-11-03..05: 244, 322 and 430 fires stamped, none written, and the cap stopped the step
+# with 177 days left). So the pass is judged only on a day whose count of fires outside its
+# work set, taken before it runs, is 0: no fire there is at the current version yet. A
+# leftover day is counted and logged, not failed.
 
 
 def _flow_priced_none(stamped: int = LEFTOVERS) -> LotteryResult:
@@ -1102,8 +1104,11 @@ def test_the_count_runs_on_the_day_connection_before_the_lottery_pass(
 
     # No tape landed tonight, so the setup ran no statement: this is the day's one.
     ((sql, params),) = [c.args for c in night.cursor.execute.call_args_list]
+    # The Full Tape's work set is every fire below INVERSION_VERSION (2), written into the text,
+    # so the complement is the fires already redone by the causal rule.
     assert " ".join(sql.split()) == (
-        f"SELECT count(*) FROM lottery_finder_fires WHERE date = %s AND NOT ({INVERSION_WORK})"
+        "SELECT count(*) FROM lottery_finder_fires WHERE date = %s "
+        "AND NOT ((inversion_version IS NULL OR inversion_version < 2))"
     )
     assert params == (iso,)  # a parameter, never formatted into the SQL
     assert iso not in sql

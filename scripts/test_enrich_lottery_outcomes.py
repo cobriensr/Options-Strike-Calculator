@@ -31,7 +31,6 @@ from enrich_lottery_outcomes import (  # noqa: E402
     cumulative_flow,
     eod_ct_for_trigger,
     exit_from_cumulative,
-    find_prominent_peaks,
     is_live_fire,
     load_parquet_chain_index,
     minutes_to_peak,
@@ -41,7 +40,6 @@ from enrich_lottery_outcomes import (  # noqa: E402
     realized_tier50_hold_eod,
     realized_trail_act30_trail10,
     rollover_minute,
-    simulate_flow_inversion,
     simulate_rollover_exit,
     usable_quotes,
 )
@@ -191,35 +189,6 @@ def test_minutes_to_peak_empty():
 
 
 # ============================================================
-# find_prominent_peaks
-# ============================================================
-
-
-def test_peaks_unimodal():
-    # 0,1,3,7,9,7,5,3,1 — peak at index 4, prominence = 9 - 1 = 8.
-    peaks = find_prominent_peaks([0, 1, 3, 7, 9, 7, 5, 3, 1], 0)
-    assert len(peaks) == 1
-    assert peaks[0][0] == 4
-    assert peaks[0][1] == 8
-
-
-def test_peaks_below_floor():
-    peaks = find_prominent_peaks([1, 2, 1, 1, 1, 1, 1, 2, 1], 5)
-    assert len(peaks) == 0
-
-
-def test_peaks_multiple():
-    peaks = find_prominent_peaks([0, 5, 0, 4, 0], 1)
-    assert len(peaks) == 2
-    assert [p[0] for p in peaks] == [1, 3]
-
-
-def test_peaks_ignores_edges():
-    peaks = find_prominent_peaks([10, 5, 0, 5, 10], 0)
-    assert len(peaks) == 0
-
-
-# ============================================================
 # eod_ct_for_trigger — DST handling
 # ============================================================
 
@@ -236,82 +205,6 @@ def test_eod_cst():
     trigger = datetime(2026, 1, 15, 15, 0, 0, tzinfo=timezone.utc)
     eod = eod_ct_for_trigger(trigger)
     assert eod.isoformat() == '2026-01-15T21:00:00+00:00'
-
-
-# ============================================================
-# simulate_flow_inversion
-# ============================================================
-
-
-TRIGGER = datetime(2026, 5, 2, 15, 0, 0, tzinfo=timezone.utc)
-POST_START = datetime(2026, 5, 2, 15, 1, 0, tzinfo=timezone.utc)
-
-
-def _build_minutes(start, count, fn):
-    return [(start + timedelta(minutes=i), fn(i)) for i in range(count)]
-
-
-def test_flow_inversion_inversion_status():
-    # Mids climb to 1.5 around min 30, fall to 1.2 by 60.
-    minutes = _build_minutes(
-        POST_START, 90,
-        lambda i: 1.0 + 0.5 * (i / 30) if i <= 30 else 1.5 - 0.3 * ((i - 30) / 60),
-    )
-    # Flow positive 100 then -100 — slope inverts persistently after peak.
-    flow = _build_minutes(POST_START, 90, lambda i: 100 if i <= 30 else -100)
-    exit_pct, exit_ts, status = simulate_flow_inversion(
-        minutes, flow, 1.0, TRIGGER
-    )
-    assert status == 'inversion'
-    assert exit_pct is not None
-    assert exit_ts is not None
-
-
-def test_flow_inversion_no_post_trigger():
-    pre = _build_minutes(
-        TRIGGER - timedelta(minutes=60), 30, lambda i: 1.0
-    )
-    flow = _build_minutes(POST_START, 60, lambda i: 100)
-    exit_pct, _, status = simulate_flow_inversion(pre, flow, 1.0, TRIGGER)
-    assert status == 'no_post_trigger_prices'
-    assert exit_pct is None
-
-
-def test_flow_inversion_insufficient_flow():
-    minutes = _build_minutes(POST_START, 30, lambda i: 1.1)
-    flow = _build_minutes(POST_START, 4, lambda i: 100)
-    _, _, status = simulate_flow_inversion(minutes, flow, 1.0, TRIGGER)
-    assert status == 'insufficient_flow_data'
-
-
-def test_flow_inversion_no_peak():
-    # Monotonic flow → cumsum is convex, no prominent peak.
-    minutes = _build_minutes(POST_START, 300, lambda i: 1.0 + 0.001 * i)
-    flow = _build_minutes(POST_START, 300, lambda i: 50)
-    _, _, status = simulate_flow_inversion(minutes, flow, 1.0, TRIGGER)
-    assert status == 'no_flow_peak_detected'
-
-
-def test_flow_inversion_late_peak_fallback():
-    minutes = _build_minutes(
-        POST_START, 300,
-        lambda i: 1.0 + 0.001 * i if i < 250 else 1.25,
-    )
-
-    def flow_fn(i):
-        if i < 100:
-            return 100
-        if i < 110:
-            return -50
-        return 0
-
-    flow = _build_minutes(POST_START, 300, flow_fn)
-    _, _, status = simulate_flow_inversion(minutes, flow, 1.0, TRIGGER)
-    assert status in {
-        'inversion',
-        'eod_no_inversion_window',
-        'eod_no_inversion_found',
-    }
 
 
 # ============================================================

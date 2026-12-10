@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sqlite3
 import sys
 import warnings
@@ -59,7 +60,32 @@ EMPTY = 'enriched_at IS NOT NULL AND peak_ceiling_pct IS NULL AND outcome_source
 ALL = 'peak_ceiling_pct IS NULL AND outcome_source IS NULL'  # bot_eod: fill only
 # fulltape: not examined, or examined by an older pass (%s is OUTCOME_VERSION).
 ALL_TAPE = '(outcome_tape_version IS NULL OR outcome_tape_version < %s)'
-INVERSION_WORK = 'realized_flow_inversion_pct IS NULL AND inversion_source IS NULL'
+# The inversion work, by source, written out: the tape redoes every fire below
+# the current version (the 2 is INVERSION_VERSION, in the text, never a
+# parameter), bot_eod only fills a blank.
+FLOW_WORK_BY_SOURCE = {
+    'fulltape': '(inversion_version IS NULL OR inversion_version < 2)',
+    'bot_eod': 'realized_flow_inversion_pct IS NULL AND inversion_source IS NULL',
+}
+# The tape's stamp for a fire it cannot price: the value goes too, so no value
+# of the old rule survives a tape pass.
+TAPE_INVERSION_STAMP = (
+    'UPDATE lottery_finder_fires SET realized_flow_inversion_pct = NULL, '
+    'inversion_source = %s, inversion_version = %s '
+    'WHERE id = ANY(%s::bigint[]) '
+    'AND (inversion_version IS NULL OR inversion_version < 2)'
+)
+# Bot-EOD's is the old one: tag a fire nobody has filled, nothing else.
+FILL_INVERSION_STAMP = (
+    'UPDATE lottery_finder_fires SET inversion_source = %s, inversion_version = %s '
+    'WHERE id = ANY(%s::bigint[]) '
+    'AND realized_flow_inversion_pct IS NULL AND inversion_source IS NULL'
+)
+# The count the guard reads for a day: the fires that hold a value.
+VALUED_COUNT = (
+    'SELECT count(*) FROM lottery_finder_fires '
+    'WHERE date = %s AND realized_flow_inversion_pct IS NOT NULL'
+)
 # The module default source is bot_eod.
 PREDICATES = {'pending': PENDING, 'empty': EMPTY, 'all': ALL}
 PREDICATES_BY_SOURCE = {
@@ -211,10 +237,20 @@ def fire_row(
 
 
 def flow_fire_row(
-    fire_id: int, chain: str, entry_price: Decimal = Decimal('1.0000')
+    fire_id: int,
+    chain: str,
+    entry_price: Decimal = Decimal('1.0000'),
+    had_value: bool = False,
 ) -> tuple:
+    # fetch_flow_unfilled's columns, in order: the id, the chain, the ticker, the
+    # side, the trigger, the entry price, the date, then what the rule needs
+    # beside the trigger: the entry time, the insert time (43 s after the entry,
+    # the alert's median lag) and whether the fire holds a value now.
     symbol = chain.split('2607')[0]
-    return (fire_id, chain, symbol, 'C', ENTRY, entry_price, date(2026, 7, 22))
+    return (
+        fire_id, chain, symbol, 'C', ENTRY, entry_price, date(2026, 7, 22),
+        ENTRY, ENTRY + timedelta(seconds=43), had_value,
+    )
 
 
 def rising_then_falling_flow() -> list[tuple[datetime, Decimal]]:
@@ -283,12 +319,15 @@ class FakeDb:
         flow: dict[tuple[str, str], list] | None = None,
         work_dates: list[str] | None = None,
         refit_rows: list[tuple] | None = None,
+        day_values: int = 0,
     ) -> None:
         self.fires = fires or []
         self.flow_fires = flow_fires or []
         self.flow = flow or {}
         self.work_dates = work_dates or []
         self.refit_rows = refit_rows or []
+        # What the guard's count of the day's fires holding a value answers.
+        self.day_values = day_values
         self.executed: list[tuple[str, tuple | None]] = []
         self.values_writes: list[ValuesWrite] = []
         # What an UPDATE ... RETURNING hands back, as a function of the rows
@@ -325,6 +364,8 @@ class FakeDb:
         if sql.startswith('SELECT ts, '):
             side = 'C' if 'net_call_prem' in sql.split(' FROM ')[0] else 'P'
             return self.flow.get((params[0], side), [])
+        if sql == VALUED_COUNT:
+            return [(self.day_values,)]
         if 'WHERE date = %s' in sql and (
             'entry_time_ct, entry_price' in sql or 'bucket_ct, entry_price' in sql
         ):
@@ -412,6 +453,10 @@ class FakeDb:
         """The flow pass's per-(ticker, side) net-flow SELECTs."""
         return [sql for sql, _ in self.executed if sql.startswith('SELECT ts, ')]
 
+    def valued_count_reads(self) -> list[tuple | None]:
+        """The parameters of each read of the day's count of fires holding a value."""
+        return [params for sql, params in self.executed if sql == VALUED_COUNT]
+
 
 @pytest.fixture
 def archive(tmp_path: Path) -> Path:
@@ -428,6 +473,16 @@ def archive_globals(monkeypatch: pytest.MonkeyPatch) -> None:
         lottery, 'PARQUET_FILE_PATTERN', lottery.PARQUET_FORMATS['trades']
     )
     monkeypatch.setattr(lottery, 'SOURCE_TAG', lottery.ARCHIVE_SOURCES['trades'])
+
+
+@pytest.fixture(autouse=True)
+def default_exit_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The flow pass reads EXIT_SETTINGS when it runs. The tuned values block
+    the first 30 minutes after the alert, which the 20 minutes of flow and
+    prints these fixtures hold never reach, so the tests that price a fire pin
+    the rule's own defaults (5 minute window, 3 minutes in a row, a 5% drop, no
+    grace). test_the_pass_reads_exit_settings_when_it_runs patches them again."""
+    monkeypatch.setattr(lottery, 'EXIT_SETTINGS', lottery.ExitSettings())
 
 
 @pytest.fixture
@@ -456,7 +511,7 @@ def test_archive_sources_follow_the_check_vocabulary() -> None:
     assert lottery.ARCHIVE_SOURCES == {'trades': 'bot_eod', 'fulltape': 'fulltape'}
     assert set(lottery.ARCHIVE_SOURCES) == set(lottery.PARQUET_FORMATS)
     assert lottery.OUTCOME_VERSION == 1
-    assert lottery.INVERSION_VERSION == 1
+    assert lottery.INVERSION_VERSION == 2
 
 
 def test_configure_archive_sets_dir_pattern_and_tag(
@@ -501,7 +556,7 @@ def test_select_predicates(select: str, source: str, as_source) -> None:
     assert f'WHERE {expected}' in dates_sql
     assert dates_sql.endswith('ORDER BY 1')
     # Only 'all' also looks for inversion work (and the flow that makes it doable).
-    has_inversion = INVERSION_WORK in dates_sql
+    has_inversion = lottery.inversion_work_all(source) in dates_sql
     assert has_inversion is (select == 'all')
     assert ('net_flow_per_ticker_history' in dates_sql) is (select == 'all')
 
@@ -567,10 +622,61 @@ def test_enrich_one_date_selects_what_it_is_told(
     assert f'WHERE date = %s AND {expected} ORDER BY' in db.executed[0][0]
 
 
-def test_flow_unfilled_excludes_tagged_rows() -> None:
+@pytest.mark.parametrize('source', FLOW_WORK_BY_SOURCE)
+def test_the_flow_fetch_follows_the_sources_work_set(source: str, as_source) -> None:
+    as_source(source)
     db = FakeDb()
+
     lottery.fetch_flow_unfilled(db, DAY)
-    assert f'WHERE date = %s AND {INVERSION_WORK} ORDER BY id ASC' in db.executed[-1][0]
+
+    sql, params = db.executed[-1]
+    assert f'WHERE date = %s AND {FLOW_WORK_BY_SOURCE[source]} ORDER BY id ASC' in sql
+    assert lottery.inversion_work_all(source) == FLOW_WORK_BY_SOURCE[source]
+    assert params == (DAY,)
+
+
+def test_the_flow_fetch_reads_what_the_rule_needs() -> None:
+    # The columns come in this order, and none of the fetch's text may contain
+    # `entry_time_ct, entry_price`, which is how the fake tells the outcome fetch
+    # from this one.
+    db = FakeDb(flow_fires=[flow_fire_row(1, TSLA, had_value=True), flow_fire_row(2, QQQ)])
+
+    held, blank = lottery.fetch_flow_unfilled(db, DAY)
+
+    assert (
+        'SELECT id, option_chain_id, underlying_symbol, option_type, trigger_time_ct, '
+        'entry_price, date, entry_time_ct, inserted_at, '
+        '(realized_flow_inversion_pct IS NOT NULL) FROM lottery_finder_fires'
+    ) in db.executed[-1][0]
+    assert 'entry_time_ct, entry_price' not in db.executed[-1][0]
+    assert (held.id, held.option_chain_id, held.underlying_symbol, held.option_type) == (
+        1, TSLA, 'TSLA', 'C'
+    )
+    assert held.trigger_time_ct == pd.Timestamp(ENTRY)
+    assert held.entry_time_ct == pd.Timestamp(ENTRY)
+    assert held.inserted_at == pd.Timestamp(ENTRY + timedelta(seconds=43))
+    assert held.entry_price == 1.0
+    assert held.fire_date == DAY
+    assert held.had_value is True
+    assert blank.had_value is False
+
+
+def test_inversion_work_follows_the_source_and_the_version(monkeypatch) -> None:
+    assert set(lottery.INVERSION_WORK_ALL) == set(lottery.ARCHIVE_SOURCES.values())
+    assert lottery.inversion_work_all('fulltape') == FLOW_WORK_BY_SOURCE['fulltape']
+    assert lottery.inversion_work_all('bot_eod') == FLOW_WORK_BY_SOURCE['bot_eod']
+    assert lottery.inversion_work_all('fulltape', 'f.') == (
+        '(f.inversion_version IS NULL OR f.inversion_version < 2)'
+    )
+    assert lottery.inversion_work_all('bot_eod', 'f.') == (
+        'f.realized_flow_inversion_pct IS NULL AND f.inversion_source IS NULL'
+    )
+    # The version is written into the tape's text from the constant, never passed.
+    monkeypatch.setattr(lottery, 'INVERSION_VERSION', 3)
+    assert lottery.inversion_work_all('fulltape') == (
+        '(inversion_version IS NULL OR inversion_version < 3)'
+    )
+    assert '%s' not in lottery.inversion_work_all('fulltape')
 
 
 def test_list_work_dates_bounds_are_parameters() -> None:
@@ -1141,7 +1247,7 @@ def test_flow_missing_is_left_and_not_selected(fulltape: Path, make_db) -> None:
     sql = db.executed[-1][0]
     assert (
         'SELECT DISTINCT date, underlying_symbol, option_type '
-        f'FROM lottery_finder_fires WHERE {INVERSION_WORK}'
+        f'FROM lottery_finder_fires WHERE {FLOW_WORK_BY_SOURCE["fulltape"]}'
     ) in sql
     assert 'EXISTS (SELECT 1 FROM net_flow_per_ticker_history n' in sql
     assert 'n.ticker = w.underlying_symbol' in sql
@@ -1153,30 +1259,32 @@ def test_flow_missing_is_left_and_not_selected(fulltape: Path, make_db) -> None:
     ) in sql
 
 
-def test_flow_undefined_is_tagged(fulltape: Path, make_db) -> None:
-    # Ten minutes of flow, all zero: flat_flow_no_peak.
+def test_flat_flow_holds_to_the_close(fulltape: Path, make_db) -> None:
+    # Ten minutes of flow, all zero: no rollover, so the fire is held and priced
+    # at the bid of its last quote before 15:00 CT (minute 20: price 2.00, bid
+    # 1.95, +95% on a 1.00 entry). The old rule left such a fire with no value.
     db = make_db(flow_fires=[flow_fire_row(4, QQQ)], flow={('QQQ', 'C'): flat_flow()})
 
     result = lottery.enrich_one_date(db, DAY)
 
-    assert result.flow_stamped_undefined == 1
-    assert result.flow_written == 0
+    assert result.flow_written == 1
+    assert result.flow_stamped_undefined == 0
     assert result.flow_input_missing == 0
-    assert db.flow_writes() == []
-    ((sql, params),) = db.stamps('inversion_source')
-    assert sql == (
-        'UPDATE lottery_finder_fires SET inversion_source = %s, inversion_version = %s '
-        'WHERE id = ANY(%s::bigint[]) '
-        'AND realized_flow_inversion_pct IS NULL AND inversion_source IS NULL'
-    )
-    assert params == ('fulltape', 1, [4])
+    assert db.stamps('inversion_source') == []
+    (write,) = db.flow_writes()
+    (row,) = write.rows
+    assert row[0] == 4
+    assert row[1] == pytest.approx(95.0)
+    assert row[2:] == ('fulltape', 2)
 
 
 def test_flow_with_no_chain_or_no_print_after_the_trigger_is_tagged(
     fulltape: Path, make_db
 ) -> None:
     # NVDA is not in the tape (no_chain); AAPL's only print is before the
-    # trigger (no_post_trigger_prices). Neither needs the flow to exist.
+    # trigger (no usable quote from the entry on). Neither needs the flow to
+    # exist. The stamp blanks the value as well as tagging the fire, so nothing
+    # the old rule wrote can outlive a pass of the tape.
     db = make_db(
         flow_fires=[flow_fire_row(2, AAPL), flow_fire_row(3, NVDA)],
         flow={('AAPL', 'C'): flat_flow()},
@@ -1186,11 +1294,16 @@ def test_flow_with_no_chain_or_no_print_after_the_trigger_is_tagged(
 
     assert result.flow_stamped_undefined == 2
     assert result.flow_input_missing == 0
-    ((_, params),) = db.stamps('inversion_source')
-    assert params == ('fulltape', 1, [2, 3])
+    ((sql, params),) = db.stamps('inversion_source')
+    assert sql == TAPE_INVERSION_STAMP
+    assert params == ('fulltape', 2, [2, 3])
 
 
 def test_flow_value_written_with_tag(fulltape: Path, make_db) -> None:
+    # The flow turns over at minute 9 (its rows are known one minute after their
+    # stamp), the signal comes at minute 16, and that minute's print is 1.80 with
+    # a bid of 1.75: +75% on a 1.00 entry. The old rule's answer was a mid from
+    # a minute earlier.
     db = make_db(
         flow_fires=[flow_fire_row(1, TSLA)],
         flow={('TSLA', 'C'): rising_then_falling_flow()},
@@ -1200,7 +1313,8 @@ def test_flow_value_written_with_tag(fulltape: Path, make_db) -> None:
 
     (write,) = db.flow_writes()
     assert 'WHERE f.id = v.id' in write.sql
-    assert 'f.realized_flow_inversion_pct IS NULL AND f.inversion_source IS NULL' in write.sql
+    assert 'AND (f.inversion_version IS NULL OR f.inversion_version < 2)' in write.sql
+    assert 'f.inversion_source IS NULL' not in write.sql
     assert write.sql.endswith('RETURNING f.id')
     assert 'inversion_source = v.source' in write.sql
     assert 'inversion_version = v.version' in write.sql
@@ -1209,16 +1323,253 @@ def test_flow_value_written_with_tag(fulltape: Path, make_db) -> None:
     (row,) = write.rows
     assert row[0] == 1
     assert row[1] == pytest.approx(75.0)
-    assert row[2:] == ('fulltape', 1)
+    assert row[2:] == ('fulltape', 2)
     assert result.flow_written == 1
     assert result.flow_stamped_undefined == 0
     assert db.stamps('inversion_source') == []
+    assert db.valued_count_reads() == []  # nothing held a value, so nothing could be lost
+
+
+def test_an_old_value_is_replaced(fulltape: Path, make_db) -> None:
+    # The fire holds a value of the old rule (version 1). The tape prices it, so
+    # the write goes through under the same guard and the day's total is never read.
+    db = make_db(
+        flow_fires=[flow_fire_row(1, TSLA, had_value=True)],
+        flow={('TSLA', 'C'): rising_then_falling_flow()},
+    )
+
+    result = lottery.enrich_one_date(db, DAY)
+
+    (write,) = db.flow_writes()
+    assert write.rows == [(1, pytest.approx(75.0), 'fulltape', 2)]
+    assert result.flow_written == 1
+    assert result.flow_stamped_undefined == 0
+    assert db.valued_count_reads() == []
+
+
+def test_an_old_value_the_tape_cannot_price_is_blanked(
+    fulltape: Path, make_db, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1 of the day's 100 values would be lost: under the 5% line, so the pass
+    # goes on, blanks it and tags it, and says so.
+    db = make_db(
+        flow_fires=[flow_fire_row(3, NVDA, had_value=True)],
+        day_values=100,
+    )
+
+    result = lottery.enrich_one_date(db, DAY)
+
+    assert result.flow_written == 0
+    assert result.flow_stamped_undefined == 1
+    ((sql, params),) = db.stamps('inversion_source')
+    assert sql == TAPE_INVERSION_STAMP
+    assert params == ('fulltape', 2, [3])
+    assert db.valued_count_reads() == [(DAY,)]
+    # The count is read before anything is written.
+    sent = [s for s, _ in db.executed]
+    assert sent.index(VALUED_COUNT) < sent.index(TAPE_INVERSION_STAMP)
+    assert '[flow-inv] would lose 1 of 100 values (1.0%)' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ('lost', 'refused'),
+    [pytest.param(6, True, id='6-of-100-is-refused'), pytest.param(5, False, id='5-of-100-passes')],
+)
+def test_a_day_that_would_lose_values_is_refused(
+    lost: int, refused: bool, fulltape: Path, make_db
+) -> None:
+    # Fire 1 is priced; the others hold a value the tape cannot price (no chain).
+    # Of the day's 100 values, more than 5 lost refuses the whole pass: the priced
+    # fire is not written either.
+    db = make_db(
+        flow_fires=[
+            flow_fire_row(1, TSLA),
+            *(flow_fire_row(10 + i, NVDA, had_value=True) for i in range(lost)),
+        ],
+        flow={('TSLA', 'C'): rising_then_falling_flow()},
+        day_values=100,
+    )
+
+    if refused:
+        with pytest.raises(lottery.LostValuesError, match=rf'{DAY}.*{lost} of 100'):
+            lottery.enrich_one_date(db, DAY)
+        assert db.flow_writes() == []
+        assert db.stamps('inversion_source') == []
+        assert db.updates_run() == []
+        assert db.commits == 0
+    else:
+        result = lottery.enrich_one_date(db, DAY)
+        assert result.flow_written == 1
+        assert result.flow_stamped_undefined == 5
+        assert db.stamps('inversion_source')[0][1] == ('fulltape', 2, [10, 11, 12, 13, 14])
+    assert db.valued_count_reads() == [(DAY,)]
+
+
+def test_a_dry_run_of_a_refused_day_says_so_and_does_not_raise(
+    fulltape: Path, make_db, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = make_db(
+        flow_fires=[flow_fire_row(10 + i, NVDA, had_value=True) for i in range(6)],
+        day_values=100,
+    )
+
+    result = lottery.enrich_one_date(db, DAY, dry_run=True)
+
+    assert '[flow-inv] would lose 6 of 100 values (6.0%)' in capsys.readouterr().out
+    assert result.flow_stamped_undefined == 6
+    assert db.values_writes == []
+    assert db.updates_run() == []
+
+
+def test_leftovers_of_a_finished_day_do_not_trip_the_guard(fulltape: Path, make_db) -> None:
+    # A day the nightly has mostly redone: 10 fires are left, every one holding an
+    # old value, and one of them can't be priced. That is 10% of the leftovers
+    # but 0.025% of the 4,000 values the day holds, and the day's is the share
+    # the guard measures.
+    db = make_db(
+        flow_fires=[
+            *(flow_fire_row(i, TSLA, had_value=True) for i in range(1, 10)),
+            flow_fire_row(10, NVDA, had_value=True),
+        ],
+        flow={('TSLA', 'C'): rising_then_falling_flow()},
+        day_values=4000,
+    )
+
+    result = lottery.enrich_one_date(db, DAY)
+
+    assert result.flow_written == 9
+    assert result.flow_stamped_undefined == 1
+    assert db.valued_count_reads() == [(DAY,)]
+
+
+def test_a_fire_with_a_value_and_no_net_flow_keeps_it(fulltape: Path, make_db) -> None:
+    # No net flow yet is "not decided": the old value and its version stay, and
+    # the fire counts as lost to no one.
+    db = make_db(
+        flow_fires=[flow_fire_row(4, QQQ, had_value=True)],
+        flow={('QQQ', 'C'): []},
+    )
+
+    result = lottery.enrich_one_date(db, DAY)
+
+    assert result.flow_input_missing == 1
+    assert db.flow_writes() == []
+    assert db.stamps('inversion_source') == []
+    assert db.valued_count_reads() == []
+
+
+def test_the_pass_reads_exit_settings_when_it_runs(
+    fulltape: Path, make_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same fire and flow as test_flow_value_written_with_tag, which gives +75%
+    # under the defaults. A 30 minute grace, patched in after import, blocks
+    # every signal in 20 minutes of flow, so the fire is held to the close
+    # (minute 20: bid 1.95, +95%). A default frozen into the signature at import
+    # would have ignored the patch.
+    monkeypatch.setattr(lottery, 'EXIT_SETTINGS', lottery.ExitSettings(grace_min=30))
+    db = make_db(
+        flow_fires=[flow_fire_row(1, TSLA)],
+        flow={('TSLA', 'C'): rising_then_falling_flow()},
+    )
+
+    lottery.enrich_one_date(db, DAY)
+
+    (write,) = db.flow_writes()
+    assert write.rows == [(1, pytest.approx(95.0), 'fulltape', 2)]
+
+
+def test_quotes_are_built_once_per_chain(
+    fulltape: Path, make_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = lottery.usable_quotes
+    built: list[int] = []
+
+    def counting(chain_df):
+        built.append(len(chain_df))
+        return real(chain_df)
+
+    monkeypatch.setattr(lottery, 'usable_quotes', counting)
+    db = make_db(
+        flow_fires=[flow_fire_row(1, TSLA), flow_fire_row(2, TSLA), flow_fire_row(3, QQQ)],
+        flow={('TSLA', 'C'): rising_then_falling_flow(), ('QQQ', 'C'): flat_flow()},
+    )
+
+    lottery.enrich_one_date(db, DAY)
+
+    assert len(built) == 2  # TSLA once, QQQ once
+    assert [row[0] for w in db.flow_writes() for row in w.rows] == [1, 2, 3]
+
+
+def test_the_tape_work_set_is_parenthesized(fulltape: Path, make_db) -> None:
+    # The work set is always joined to other tests with AND: without its
+    # parentheses `a OR b AND c` would pick up every old fire in the table. Every
+    # statement that carries it has them, and the version sits in the text, so no
+    # statement takes an extra parameter for it.
+    db = make_db(
+        flow_fires=[flow_fire_row(1, TSLA), flow_fire_row(3, NVDA)],
+        flow={('TSLA', 'C'): rising_then_falling_flow()},
+    )
+    lottery.fetch_flow_unfilled(db, DAY)
+    lottery.list_work_dates(db, 'all', since='2026-06-01', through='2026-06-30')
+    lottery.enrich_one_date(db, DAY)
+
+    statements = [
+        (sql, params)
+        for sql, params in db.executed
+        if 'inversion_version IS NULL' in sql
+    ] + [(w.sql, None) for w in db.flow_writes()]
+    assert len(statements) == 5  # two fetches, the date list, the priced UPDATE, the stamp
+    for sql, _ in statements:
+        found = list(
+            re.finditer(r'(?:f\.)?inversion_version IS NULL OR (?:f\.)?inversion_version < 2', sql)
+        )
+        assert found, sql
+        for m in found:
+            assert sql[m.start() - 1] == '(' and sql[m.end()] == ')', sql
+    params = [p for _, p in statements if p is not None]
+    assert params.count((DAY,)) == 2  # both flow fetches: the day, nothing else
+    # The date list: the outcome gate's version, then the bounds for each half.
+    bounds = ('2026-06-01', '2026-06-30')
+    assert (lottery.OUTCOME_VERSION, *bounds, *bounds) in params
+    assert ('fulltape', 2, [3]) in params  # the stamp: source, version, ids
+
+
+def test_bot_eod_still_only_fills(
+    archive: Path, archive_globals: None, make_db
+) -> None:
+    # Bot-EOD's flow pass is unchanged: its work set, its priced UPDATE and its
+    # stamp read as they did, and a fire it cannot price stays a blank to tag.
+    write_tape(archive, 'trades')
+    lottery.configure_archive(archive, 'trades')
+    db = make_db(
+        flow_fires=[flow_fire_row(1, TSLA), flow_fire_row(3, NVDA)],
+        flow={('TSLA', 'C'): rising_then_falling_flow()},
+    )
+
+    result = lottery.enrich_one_date(db, DAY)
+
+    fetch = next(
+        sql for sql, _ in db.executed if 'trigger_time_ct' in sql and 'inserted_at' in sql
+    )
+    assert f'WHERE date = %s AND {FLOW_WORK_BY_SOURCE["bot_eod"]} ORDER BY id ASC' in fetch
+    assert 'entry_time_ct, inserted_at, (realized_flow_inversion_pct IS NOT NULL)' in fetch
+    (write,) = db.flow_writes()
+    assert 'AND f.realized_flow_inversion_pct IS NULL AND f.inversion_source IS NULL' in write.sql
+    assert 'inversion_version <' not in write.sql
+    assert write.rows == [(1, pytest.approx(75.0), 'bot_eod', 2)]
+    ((sql, params),) = db.stamps('inversion_source')
+    assert sql == FILL_INVERSION_STAMP
+    assert 'realized_flow_inversion_pct = NULL' not in sql
+    assert params == ('bot_eod', 2, [3])
+    assert result.flow_written == 1
+    assert result.flow_stamped_undefined == 1
+    assert db.valued_count_reads() == []
 
 
 def test_flow_unusable_entry_is_tagged_not_written(
     fulltape: Path, make_db, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # simulate_flow_inversion divides by the entry price. An entry of 0 raised
+    # The rule divides by the entry price. An entry of 0 raised
     # ZeroDivisionError after the main pass had committed, so the day aborted at
     # the flow pass on every rerun, and an entry of -1 wrote a finite -275.0 as
     # a value. 1 is fine; 2 has entry 0, 3 entry -1, 4 Infinity. 5 has no chain
@@ -1243,7 +1594,7 @@ def test_flow_unusable_entry_is_tagged_not_written(
     assert [row[0] for row in rows] == [1]
     assert rows[0][1] == pytest.approx(75.0)
     ((_, params),) = db.stamps('inversion_source')
-    assert params == ('fulltape', 1, [2, 3, 4, 5, 6])
+    assert params == ('fulltape', 2, [2, 3, 4, 5, 6])
     assert result.flow_written == 1
     assert result.flow_stamped_undefined == 5
     assert result.flow_input_missing == 0
@@ -1254,10 +1605,9 @@ def test_flow_unusable_entry_is_tagged_not_written(
 
 
 def test_flow_non_finite_exit_is_tagged_not_written(fulltape: Path, make_db) -> None:
-    # A NaN entry (NUMERIC can hold it) must never be written as a "value".
-    # It is refused before the simulation (see the unusable-entry test above);
-    # a non-finite exit from a usable entry is refused after it (see the
-    # infinite-quote test below). Either way the fire is stamped.
+    # A NaN entry (NUMERIC can hold it) must never be written as a "value": it
+    # is refused before the rule runs (see the unusable-entry test above) and the
+    # fire is stamped.
     db = make_db(
         flow_fires=[
             flow_fire_row(1, TSLA, Decimal('NaN')),
@@ -1270,18 +1620,19 @@ def test_flow_non_finite_exit_is_tagged_not_written(fulltape: Path, make_db) -> 
 
     assert [row[0] for w in db.flow_writes() for row in w.rows] == [2]
     ((_, params),) = db.stamps('inversion_source')
-    assert params == ('fulltape', 1, [1])
+    assert params == ('fulltape', 2, [1])
     assert result.flow_written == 1
     assert result.flow_stamped_undefined == 1
 
 
-def test_flow_infinite_quote_exit_is_tagged_not_written(
+def test_flow_infinite_quote_is_skipped(
     archive: Path, archive_globals: None, make_db
 ) -> None:
-    # A usable entry can still give a non-finite exit: the loader keeps a quote
-    # of infinity, and the exit is the minute mid at the inversion (minute 15
-    # for this flow). The entry guard cannot see that, so the check on the exit
-    # is what keeps it from being written.
+    # The loader keeps a quote of infinity (its price is above 0), but a quote
+    # whose ask is not a finite number is not one anybody could sell into: the
+    # rule skips it. The signal for this flow is minute 16, so the fire sells at
+    # the next usable quote, minute 17's bid of 1.80 (+80%), and nothing
+    # non-finite is written.
     rows = []
     for m in range(1, 21):
         price = 1.0 + 0.05 * m
@@ -1292,7 +1643,7 @@ def test_flow_infinite_quote_exit_is_tagged_not_written(
                 'price': price,
                 'canceled': False,
                 'nbbo_bid': price - 0.05,
-                'nbbo_ask': float('inf') if m == 15 else price + 0.05,
+                'nbbo_ask': float('inf') if m == 16 else price + 0.05,
                 'size': 1,
             }
         )
@@ -1305,11 +1656,11 @@ def test_flow_infinite_quote_exit_is_tagged_not_written(
 
     result = lottery.enrich_one_date(db, DAY)
 
-    assert db.flow_writes() == []
-    ((_, params),) = db.stamps('inversion_source')
-    assert params == ('fulltape', 1, [1])
-    assert result.flow_written == 0
-    assert result.flow_stamped_undefined == 1
+    (write,) = db.flow_writes()
+    assert write.rows == [(1, pytest.approx(80.0), 'fulltape', 2)]
+    assert db.stamps('inversion_source') == []
+    assert result.flow_written == 1
+    assert result.flow_stamped_undefined == 0
 
 
 @pytest.mark.parametrize(('side', 'column'), [('C', 'net_call_prem'), ('P', 'net_put_prem')])
@@ -1330,16 +1681,20 @@ def test_matched_flow_window_is_exactly_24_hours(side: str, column: str) -> None
 def test_flow_tag_follows_the_archive(archive: Path, archive_globals: None, make_db) -> None:
     write_tape(archive, 'trades')
     lottery.configure_archive(archive, 'trades')
+    # QQQ's flat flow is held to the close and written; NVDA has no chain.
     db = make_db(
-        flow_fires=[flow_fire_row(1, TSLA), flow_fire_row(4, QQQ)],
+        flow_fires=[flow_fire_row(1, TSLA), flow_fire_row(4, QQQ), flow_fire_row(5, NVDA)],
         flow={('TSLA', 'C'): rising_then_falling_flow(), ('QQQ', 'C'): flat_flow()},
     )
 
     lottery.enrich_one_date(db, DAY)
 
-    assert [row[2:] for w in db.flow_writes() for row in w.rows] == [('bot_eod', 1)]
+    assert [row[2:] for w in db.flow_writes() for row in w.rows] == [
+        ('bot_eod', 2),
+        ('bot_eod', 2),
+    ]
     ((_, params),) = db.stamps('inversion_source')
-    assert params == ('bot_eod', 1, [4])
+    assert params == ('bot_eod', 2, [5])
 
 
 def test_flow_written_count_comes_from_returning(fulltape: Path, make_db) -> None:
@@ -1813,7 +2168,7 @@ def test_main_runs_pending_dates_tagged_by_the_archive(
 
     dates_sql = next(sql for sql, _ in db.executed if sql.startswith('SELECT DISTINCT date::text'))
     assert f'WHERE {PENDING} ORDER BY 1' in dates_sql
-    assert INVERSION_WORK not in dates_sql
+    assert FLOW_WORK_BY_SOURCE['fulltape'] not in dates_sql
     assert [row[-2:] for w in db.outcome_writes() for row in w.rows] == [('fulltape', 1)]
     assert db.outcome_stamps()[0][1] == ('fulltape', 1, 1, 1, [2])
     # WRITE_DB=1 no longer reaches the live ticker stats.

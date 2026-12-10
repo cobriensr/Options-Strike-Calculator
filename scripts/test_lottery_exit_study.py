@@ -1179,6 +1179,102 @@ def test_the_flow_window_is_the_one_load_matched_flow_reads():
 
 # ══ The checks and the tuning ═══════════════════════════════════════════════
 
+# ── The old rule ────────────────────────────────────────────────────────────
+#
+# The hindsight rule the nightly pass wrote until INVERSION_VERSION 2 lives here
+# now (moved from enrich_lottery_outcomes.py): `check` replays it against the
+# stored values and the report prices today's stored values and its exit times.
+
+OLD_TRIGGER = datetime(2026, 5, 2, 15, 0, 0, tzinfo=timezone.utc)
+OLD_POST_START = datetime(2026, 5, 2, 15, 1, 0, tzinfo=timezone.utc)
+
+
+def _old_minutes(start, count, fn):
+    return [(start + timedelta(minutes=i), fn(i)) for i in range(count)]
+
+
+def test_peaks_unimodal():
+    # 0,1,3,7,9,7,5,3,1: peak at index 4, prominence = 9 - 1 = 8.
+    peaks = study.find_prominent_peaks([0, 1, 3, 7, 9, 7, 5, 3, 1], 0)
+    assert len(peaks) == 1
+    assert peaks[0][0] == 4
+    assert peaks[0][1] == 8
+
+
+def test_peaks_below_floor():
+    peaks = study.find_prominent_peaks([1, 2, 1, 1, 1, 1, 1, 2, 1], 5)
+    assert len(peaks) == 0
+
+
+def test_peaks_multiple():
+    peaks = study.find_prominent_peaks([0, 5, 0, 4, 0], 1)
+    assert len(peaks) == 2
+    assert [p[0] for p in peaks] == [1, 3]
+
+
+def test_peaks_ignores_edges():
+    peaks = study.find_prominent_peaks([10, 5, 0, 5, 10], 0)
+    assert len(peaks) == 0
+
+
+def test_flow_inversion_inversion_status():
+    # Mids climb to 1.5 around min 30, fall to 1.2 by 60.
+    minutes = _old_minutes(
+        OLD_POST_START, 90,
+        lambda i: 1.0 + 0.5 * (i / 30) if i <= 30 else 1.5 - 0.3 * ((i - 30) / 60),
+    )
+    # Flow positive 100 then -100: the slope inverts persistently after the peak.
+    flow = _old_minutes(OLD_POST_START, 90, lambda i: 100 if i <= 30 else -100)
+    exit_pct, exit_ts, status = study.simulate_flow_inversion(minutes, flow, 1.0, OLD_TRIGGER)
+    assert status == 'inversion'
+    assert exit_pct is not None
+    assert exit_ts is not None
+
+
+def test_flow_inversion_no_post_trigger():
+    pre = _old_minutes(OLD_TRIGGER - timedelta(minutes=60), 30, lambda i: 1.0)
+    flow = _old_minutes(OLD_POST_START, 60, lambda i: 100)
+    exit_pct, _, status = study.simulate_flow_inversion(pre, flow, 1.0, OLD_TRIGGER)
+    assert status == 'no_post_trigger_prices'
+    assert exit_pct is None
+
+
+def test_flow_inversion_insufficient_flow():
+    minutes = _old_minutes(OLD_POST_START, 30, lambda i: 1.1)
+    flow = _old_minutes(OLD_POST_START, 4, lambda i: 100)
+    _, _, status = study.simulate_flow_inversion(minutes, flow, 1.0, OLD_TRIGGER)
+    assert status == 'insufficient_flow_data'
+
+
+def test_flow_inversion_no_peak():
+    # Monotonic flow: the cumulative sum is convex, so there is no prominent peak.
+    minutes = _old_minutes(OLD_POST_START, 300, lambda i: 1.0 + 0.001 * i)
+    flow = _old_minutes(OLD_POST_START, 300, lambda i: 50)
+    _, _, status = study.simulate_flow_inversion(minutes, flow, 1.0, OLD_TRIGGER)
+    assert status == 'no_flow_peak_detected'
+
+
+def test_flow_inversion_late_peak_fallback():
+    minutes = _old_minutes(
+        OLD_POST_START, 300, lambda i: 1.0 + 0.001 * i if i < 250 else 1.25
+    )
+
+    def flow_fn(i):
+        if i < 100:
+            return 100
+        if i < 110:
+            return -50
+        return 0
+
+    flow = _old_minutes(OLD_POST_START, 300, flow_fn)
+    _, _, status = study.simulate_flow_inversion(minutes, flow, 1.0, OLD_TRIGGER)
+    assert status in {
+        'inversion',
+        'eod_no_inversion_window',
+        'eod_no_inversion_found',
+    }
+
+
 # ── A written study day ─────────────────────────────────────────────────────
 
 SIDES = ('C', 'P')
@@ -1329,7 +1425,7 @@ def random_day(
     one contract per fire with a random-walk quote every minute, a fire every
     seven minutes from 09:00 CT, and every fifth fire rebuilt two hours late.
 
-    With `stored`, each fire carries the value today's rule gives it (tagged
+    With `stored`, each fire carries the value the old rule gives it (tagged
     fulltape version 1 when `tagged`), computed here from the in-memory frames.
     Prices are rounded to four places so the legacy decimal layout is exact.
     `flat_flow` makes every flow zero; the `rising` tickers' flow only climbs."""
@@ -1364,8 +1460,8 @@ def random_day(
         )
         value = None
         if stored:
-            value, _, _ = enrich.simulate_flow_inversion(
-                enrich.resample_minute_mid(prints), flows[(ticker, side)], entry_price, trigger
+            value, _, _ = study.simulate_flow_inversion(
+                study.resample_minute_mid(prints), flows[(ticker, side)], entry_price, trigger
             )
         rows.append(
             fire_row(
@@ -1531,7 +1627,7 @@ def test_prepare_day_holds_what_the_rule_needs(tmp_path):
 
 
 def test_the_flow_file_need_not_be_in_time_order(tmp_path):
-    # Today's rule sums the flow in the order it is given, so the study sorts it.
+    # The old rule sums the flow in the order it is given, so the study sorts it.
     written = random_day(DAY, seed=7, n_fires=6, stored=True)
     shuffled = written.flow.sample(frac=1.0, random_state=1).reset_index(drop=True)
     write_day(tmp_path, DAY, written)
@@ -2491,10 +2587,10 @@ def test_check_passes_on_good_data(checking, capsys):
     assert 'extraction 2026-11-05:' in out
     assert 'extraction 2026-07-13' not in out
     assert 'extraction 2026-09-12' not in out
-    # Today's rule on the old layout (naive times, decimals) gives every stored
+    # The old rule on the old layout (naive times, decimals) gives every stored
     # value back: a misread time would still give values, but not these.
     old = re.search(
-        rf"old layout {OLD_DAY}: (\d+) fires hold a value, (\d+) get one from today's "
+        rf'old layout {OLD_DAY}: (\d+) fires hold a value, (\d+) get one from the old '
         r'rule \(100\.0%\), (\d+) equal it \(100\.0%\)',
         out,
     )
@@ -2583,7 +2679,7 @@ def test_check_does_not_let_a_null_match_a_value(checking, capsys):
 
 
 def test_check_does_not_let_a_value_match_an_undefined_result(checking, capsys):
-    # The fire's chain is not in the tape, so today's rule finds nothing for it.
+    # The fire's chain is not in the tape, so the old rule finds nothing for it.
     def lose_the_chain(fires: pd.DataFrame) -> None:
         row = fires['realized_flow_inversion_pct'].first_valid_index()
         fires.loc[row, 'option_chain_id'] = 'NOT-IN-THE-TAPE'
@@ -2663,7 +2759,7 @@ def test_check_fails_when_a_date_holds_too_few_values(checking, capsys, monkeypa
 
 
 def test_check_counts_values_not_tagged_fires_toward_the_floor(checking, capsys, monkeypatch):
-    # One tagged fire holds no value and today's rule finds none either (its
+    # One tagged fire holds no value and the old rule finds none either (its
     # chain is not in the tape): a match, but not a value.
     def blank_one(fires: pd.DataFrame) -> None:
         fires.loc[0, 'realized_flow_inversion_pct'] = np.nan
@@ -2703,7 +2799,7 @@ def test_check_does_not_pick_a_superseded_date_even_when_it_is_the_only_one(chec
 
 
 def test_check_fails_when_the_old_layout_gives_too_few_values(checking, capsys):
-    # With no NVDA flow, half the day's fires have no input: no value from today's rule.
+    # With no NVDA flow, half the day's fires have no input: no value from the old rule.
     edit_flow(checking, OLD_DAY, lambda flow: flow[flow['ticker'] != 'NVDA'])
 
     assert checking.run() == 1
@@ -3809,7 +3905,7 @@ def test_common_block_uses_the_same_fires():
     wide = wide_frame(
         [
             {'date': '2026-09-08', 'pct': 10.0},
-            {'date': '2026-09-08', 'pct': 30.0, 'stored': None},  # today's rule gave it nothing
+            {'date': '2026-09-08', 'pct': 30.0, 'stored': None},  # the old rule gave it nothing
             {'date': '2026-09-09', 'pct': 20.0},
             {'date': '2026-09-09', 'pct': 40.0, 'hold': None},
             {'date': '2026-09-09', 'pct': 50.0, 'chosen_ask': None},  # the ask lines do not choose
@@ -3894,9 +3990,9 @@ def entry_oracle(written, row) -> dict[str, tuple[float | None, datetime | None]
         t, b = held[-1]
         return (b - row.entry_price) / row.entry_price * 100.0, t
 
-    minutes = enrich.resample_minute_mid(prints)
+    minutes = study.resample_minute_mid(prints)
     flow = written.flows[(row.underlying_symbol, row.option_type)]
-    _, exit_ts, status = enrich.simulate_flow_inversion(
+    _, exit_ts, status = study.simulate_flow_inversion(
         minutes, flow, row.entry_price, row.trigger_time_ct.to_pydatetime()
     )
     return {
@@ -3943,7 +4039,7 @@ def test_a_window_day_prices_every_entry_each_way(tmp_path):
         assert np.isnan(got['chosen_ask_min']) and np.isnan(got['defaults_ask_min'])
         assert got['stored_pct'] == pytest.approx(row.realized_flow_inversion_pct, nan_ok=True)
         # Today's exit time at the bid, holding, selling after 30 minutes, and
-        # the stored value (whose minutes run to today's rule's exit minute).
+        # the stored value (whose minutes run to the old rule's exit minute).
         for name, (pct, at) in entry_oracle(written, row).items():
             assert got[f'{name}_pct'] == pytest.approx(
                 np.nan if pct is None else pct, nan_ok=True

@@ -11,7 +11,7 @@ file holds its subcommands; so far six:
   tape   the prints of the fired contracts, from the Full Tape in R2.
   check  three checks of the pulled data, in R2 and the folder; exit 1 if any
          fails. The flow's minute stamps against the tape (all must be 0
-         minutes out); today's rule against the stored values on three dates;
+         minutes out); the old rule against the stored values on three dates;
          and the old tape layout on 2026-04-15.
   tune   prices the first entry of each contract under all 96 settings of
          GRID over the tune window and picks the best score; one more line
@@ -129,7 +129,7 @@ GRID: tuple[ExitSettings, ...] = tuple(
 # check: the flow's minute stamps against the tape's own premium.
 TS_TICKERS = ('TSLA', 'NVDA', 'AAPL')
 TS_DAYS = ('2026-05-20', '2026-07-15', '2026-10-20')
-# check: today's rule against the stored values of fires tagged fulltape
+# check: the old rule against the stored values of fires tagged fulltape
 # version 1, on the date of each window with the most such values.
 EXTRACTION_WINDOWS = (
     ('2026-07-01', '2026-07-22'),
@@ -616,7 +616,7 @@ def prepare_loaded(
     flows: Mapping[tuple[str, str], FlowSeries],
 ) -> tuple[list[FireInputs], dict[int, str]]:
     """prepare_day's work once the day's prints and flow are loaded: a caller
-    that also needs them (the report runs today's rule on the same prints)
+    that also needs them (the report runs the old rule on the same prints)
     loads them once and hands them in."""
     quotes: dict[str, Quotes] = {}
     inputs: list[FireInputs] = []
@@ -998,7 +998,174 @@ def check_timestamps(con: Any, out_dir: Path) -> list[str]:
     return failures
 
 
-# ── check: today's rule against the stored values ───────────────────────────
+# ── The old rule ─────────────────────────────────────────────────────────────
+#
+# The flow-inversion exit the nightly pass wrote until INVERSION_VERSION 2: a
+# peak found with hindsight over the whole day's flow, sold at the minute mid.
+# It moved here from enrich_lottery_outcomes.py when the causal rule replaced
+# it, because the study still replays it (`check` against the stored values of
+# version 1, the report's old-rule columns) and its numbers must stay
+# reproducible. The constants were frozen when it ran; do not retune them. The
+# algorithm and constants come from simulate_flow_inversion in
+# ml/experiments/lottery-net-flow-eda/exit_simulation.py.
+
+PEAK_PROMINENCE_RATIO = 0.05
+INVERSION_SLOPE_WINDOW_MIN = 5
+INVERSION_NEG_PERSIST_MIN = 3
+
+
+def find_prominent_peaks(
+    values: list[float], min_prominence: float
+) -> list[tuple[int, float]]:
+    """Returns [(idx, prominence), ...]. Mirrors scipy.signal.find_peaks
+    for unimodal cumulative-flow signals (no plateau handling)."""
+    out: list[tuple[int, float]] = []
+    n = len(values)
+    for i in range(1, n - 1):
+        v = values[i]
+        if not (v > values[i - 1] and v > values[i + 1]):
+            continue
+        left_min = v
+        for j in range(i - 1, -1, -1):
+            if values[j] >= v:
+                break
+            if values[j] < left_min:
+                left_min = values[j]
+        right_min = v
+        for k in range(i + 1, n):
+            if values[k] >= v:
+                break
+            if values[k] < right_min:
+                right_min = values[k]
+        prominence = v - max(left_min, right_min)
+        if prominence >= min_prominence:
+            out.append((i, prominence))
+    return out
+
+
+def resample_minute_mid(
+    chain_df: pd.DataFrame,
+) -> list[tuple[datetime, float]]:
+    """Per-minute synthetic mid from NBBO bid/ask, size-weighted,
+    skipping rows where either side is 0 (missing quote)."""
+    if 'nbbo_bid' not in chain_df.columns:
+        return []
+    valid = chain_df[
+        (chain_df['nbbo_bid'] > 0) & (chain_df['nbbo_ask'] > 0)
+    ]
+    if valid.empty:
+        return []
+    mid = (valid['nbbo_bid'] + valid['nbbo_ask']) / 2.0
+    sz = valid['size'].astype(float).clip(lower=1.0)
+    weighted = (mid * sz).rename('wm')
+    df = pd.DataFrame({
+        'ts': valid['executed_at'].dt.floor('min'),
+        'wm': weighted.values,
+        'sz': sz.values,
+    })
+    grouped = df.groupby('ts', sort=True).agg(
+        wm_sum=('wm', 'sum'), sz_sum=('sz', 'sum')
+    )
+    grouped['mid'] = grouped['wm_sum'] / grouped['sz_sum']
+    return [(ts.to_pydatetime(), float(m)) for ts, m in grouped['mid'].items()]
+
+
+def _exit_at_or_after(
+    minutes: list[tuple[datetime, float]],
+    target_ts: datetime,
+    entry_price: float,
+    status: str,
+) -> tuple[float | None, datetime | None, str]:
+    for ts, mid in minutes:
+        if ts >= target_ts:
+            return ((mid - entry_price) / entry_price) * 100.0, ts, status
+    if not minutes:
+        return None, None, status
+    last_ts, last_mid = minutes[-1]
+    return (
+        ((last_mid - entry_price) / entry_price) * 100.0,
+        last_ts,
+        f'{status}_eod_fallback',
+    )
+
+
+def simulate_flow_inversion(
+    minutes: list[tuple[datetime, float]],
+    flow: list[tuple[datetime, float]],
+    entry_price: float,
+    trigger_ts: datetime,
+) -> tuple[float | None, datetime | None, str]:
+    """Returns (exitPct, exitTs, status).
+
+    1. Restrict matched-side flow to (trigger_ts, eod_ct] and require >= 5 rows.
+    2. Cumsum the flow series. Reject if the range is <= 0 (no peak possible).
+    3. Find the most-prominent peak with prominence >= 5 % x range.
+    4. From the peak onward, compute the 5-min slope of cumulative flow.
+    5. The first index where slope < 0 for >= 3 consecutive minutes is the
+       inversion timestamp. Fall back to EOD if none is found or the window
+       is too short.
+    6. Exit pct = (mid_at_or_after_inversion - entry_price) / entry_price x 100.
+    """
+    post = [m for m in minutes if m[0] > trigger_ts]
+    if not post:
+        return None, None, 'no_post_trigger_prices'
+
+    eod_ts = enrich.eod_ct_for_trigger(trigger_ts)
+    flow_post = [f for f in flow if trigger_ts < f[0] <= eod_ts]
+    if len(flow_post) < 5:
+        return None, None, 'insufficient_flow_data'
+
+    cum: list[float] = []
+    running = 0.0
+    for _, v in flow_post:
+        running += v
+        cum.append(running)
+    rng = max(cum) - min(cum)
+    if rng <= 0:
+        return None, None, 'flat_flow_no_peak'
+
+    peaks = find_prominent_peaks(cum, rng * PEAK_PROMINENCE_RATIO)
+    if not peaks:
+        return None, None, 'no_flow_peak_detected'
+    peak_idx = max(peaks, key=lambda p: p[1])[0]
+
+    flow_after_peak = flow_post[peak_idx:]
+    min_required = INVERSION_SLOPE_WINDOW_MIN + INVERSION_NEG_PERSIST_MIN
+    if len(flow_after_peak) < min_required:
+        return _exit_at_or_after(
+            post, eod_ts, entry_price, 'eod_no_inversion_window'
+        )
+
+    cum_after: list[float] = []
+    running = 0.0
+    for _, v in flow_after_peak:
+        running += v
+        cum_after.append(running)
+
+    neg_streak = 0
+    inversion_idx: int | None = None
+    for i in range(INVERSION_SLOPE_WINDOW_MIN, len(cum_after)):
+        slope = (
+            cum_after[i] - cum_after[i - INVERSION_SLOPE_WINDOW_MIN]
+        ) / INVERSION_SLOPE_WINDOW_MIN
+        if slope < 0:
+            neg_streak += 1
+            if neg_streak >= INVERSION_NEG_PERSIST_MIN:
+                inversion_idx = i
+                break
+        else:
+            neg_streak = 0
+
+    if inversion_idx is None:
+        return _exit_at_or_after(
+            post, eod_ts, entry_price, 'eod_no_inversion_found'
+        )
+
+    inversion_ts = flow_after_peak[inversion_idx][0]
+    return _exit_at_or_after(post, inversion_ts, entry_price, 'inversion')
+
+
+# ── check: the old rule against the stored values ───────────────────────────
 
 _SUPERSEDED_DATE = re.compile(r'[\\/](\d{4}-\d{2}-\d{2})-[^\\/]*$')
 
@@ -1046,7 +1213,7 @@ def most_values_date(
 
 
 def stored_matches(stored: pd.Series, today: pd.Series) -> pd.Series:
-    """Whether each stored value agrees with today's result: two numbers
+    """Whether each stored value agrees with the old rule's result: two numbers
     within EXTRACTION_TOLERANCE points, or a NULL beside an undefined result
     (NaN). A NULL beside a number, or a number beside an undefined result,
     does not agree."""
@@ -1058,12 +1225,13 @@ def stored_matches(stored: pd.Series, today: pd.Series) -> pd.Series:
 def _old_rule(
     minutes: dict[str, FlowSeries], chain: pd.DataFrame, flow: FlowSeries, fire: Any
 ) -> tuple[float | None, datetime | None, str]:
-    """Today's rule on one fire that has a chain, a usable entry and net flow,
-    as run_flow_inversion_pass calls it: (pct, exit_ts, status). `minutes`
-    keeps each contract's minute mids, so a contract's fires build them once."""
+    """The old rule on one fire that has a chain, a usable entry and net flow,
+    as run_flow_inversion_pass called it before version 2: (pct, exit_ts,
+    status). `minutes` keeps each contract's minute mids, so a contract's fires
+    build them once."""
     if fire.option_chain_id not in minutes:
-        minutes[fire.option_chain_id] = enrich.resample_minute_mid(chain)
-    return enrich.simulate_flow_inversion(
+        minutes[fire.option_chain_id] = resample_minute_mid(chain)
+    return simulate_flow_inversion(
         minutes[fire.option_chain_id],
         flow,
         float(fire.entry_price),
@@ -1072,9 +1240,10 @@ def _old_rule(
 
 
 def replay_day(out_dir: Path, day: str, fires: pd.DataFrame) -> pd.DataFrame:
-    """Today's rule (simulate_flow_inversion, called as run_flow_inversion_pass
-    calls it) on each of `fires`, against the value each holds: id, stored,
-    today (NaN where undefined), status and match.
+    """The old rule (simulate_flow_inversion, called as run_flow_inversion_pass
+    called it before version 2) on each of `fires`, against the value each
+    holds: id, stored, today (the old rule's result; NaN where undefined),
+    status and match.
 
     A fire the pass would have left untagged for want of net flow
     (`input_missing`) never matches: it could not hold a value of this rule.
@@ -1117,7 +1286,7 @@ def _superseded_pattern() -> str:
 
 
 def check_extraction(con: Any, out_dir: Path) -> list[str]:
-    """Today's rule against the stored values of fires tagged fulltape version
+    """The old rule against the stored values of fires tagged fulltape version
     1, on one date a window (EXTRACTION_WINDOWS): the date with the most such
     values, never one whose tape was landed again since (it has a
     `_superseded/{date}-*` object). Each date needs EXTRACTION_MIN_VALUES values
@@ -1187,7 +1356,7 @@ def check_old_layout(out_dir: Path) -> list[str]:
     """The January to April tape layout (decimal numerics, naive times) on
     OLD_LAYOUT_DAY, whose stored values carry no tag: at least
     OLD_LAYOUT_MIN_SHARE of the fires that hold one must get a value from
-    today's rule. How many of them equal it is printed, not judged."""
+    the old rule. How many of them equal it is printed, not judged."""
     day = OLD_LAYOUT_DAY
     try:
         fires = _read_fires(out_dir, day)
@@ -1209,7 +1378,7 @@ def check_old_layout(out_dir: Path) -> list[str]:
     equal = int(replay['match'].sum())
     print(
         f'old layout {day}: {len(replay)} fires hold a value, {valued} get one '
-        f"from today's rule ({share:.1%}), {equal} equal it ({equal / len(replay):.1%})",
+        f'from the old rule ({share:.1%}), {equal} equal it ({equal / len(replay):.1%})',
         flush=True,
     )
     if share < OLD_LAYOUT_MIN_SHARE:
@@ -1663,7 +1832,7 @@ def report_day(
 
     Every fire is priced under `settings` and written to per_fire/. The first
     entries are priced the other ways too when `window` is 'tune' or 'confirm'
-    (the report's numbers): the defaults, today's rule's exit minute at the bid,
+    (the report's numbers): the defaults, the old rule's exit minute at the bid,
     holding, selling after AFTER_MINUTES, and, in the confirm window, buying at
     the ask. `keep_feed` keeps the day's feed rows. The day's inputs, prints and
     flow are dropped before it returns."""
@@ -1760,7 +1929,7 @@ _NUMBER_COLUMNS = [
 
 
 def common_entries(wide: pd.DataFrame) -> pd.DataFrame:
-    """The entries every method but the ask lines prices: today's rule leaves
+    """The entries every method but the ask lines prices: the old rule leaves
     about 5% of them with no value, so the first table counts different entries
     for different methods and this subset compares them on the same ones."""
     every = np.logical_and.reduce([wide[f'{m}_pct'].notna().to_numpy() for m in _METHODS])

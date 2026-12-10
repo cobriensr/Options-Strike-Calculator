@@ -2,7 +2,8 @@
 
 Each night, after the tape job, it works every day that has outcome work in either table,
 newest first, back to TAPE_START. The work is the shared enrich scripts' `select="all"`
-set for the Full Tape: every fire the tape has not examined at the current OUTCOME_VERSION.
+set for the Full Tape: every fire the tape has not examined at the current OUTCOME_VERSION,
+and for the flow inversion every fire below the current INVERSION_VERSION.
 That makes it both the backstop for a day the closing crons missed and the backfill of the
 history, drained over the nights until no day has work left.
 
@@ -15,8 +16,9 @@ Order matters in two places:
   look at them again. A re-land the ETag probe found is `relanded`, but a day whose object
   was deleted by hand lands as `landed`, so both count. A first land has no markers, so for
   it the clear changes nothing. Only the marker is cleared, so the old outcomes stay until
-  the new tape replaces them. Inversions are not reset: their work set needs the value to be
-  NULL, and clearing values is destructive. If the clear does not run that night (the
+  the new tape replaces them. Inversions are not reset: their work set is every fire below the
+  current INVERSION_VERSION, so a re-landed tape does not redo a fire already at it (a version
+  bump does), and clearing values is destructive. If the clear does not run that night (the
   statement fails, the step is skipped or raises before it, or the run is killed after the
   land) nothing is cleared, and the next night the tape job no longer reports the day, so its
   rows keep the old tape's outcomes until OUTCOME_VERSION is next bumped or someone clears
@@ -51,17 +53,24 @@ and each has its own signal:
   untagged, and is not flagged). A pass counts once it has returned, even if a later pass of
   the day raises.
 
-The flow pass is judged only on a fresh day, one on which no fire had an inversion resolved
-(a value or a tag) before the pass ran. Its work set is the fires still blank, so on a day
-something priced earlier (the old Vercel cron's inversions) it holds only the cron's
-leftovers, fires the cron could not price either, and the tape correctly prices none of them:
-a zero there is expected (2026-11-03..05 stamped 244, 322 and 430 and wrote none, and three
-such days stopped the step with 177 days left). `inversions_resolved` counts the opposite
-set, the fires outside that work set (the ones already priced or tagged), on the day's
-connection before the lottery script runs; when it is not 0 the day is a leftover day, and a
-flow pass that would have been unpriced is counted in `inversion_leftovers_unpriced` and
-logged, nothing more. The two outcome passes are judged on every day, so on a leftover day
-only they can trip.
+The flow pass is judged only on a fresh day, one on which no fire is at the current
+INVERSION_VERSION yet before the pass ran. Its work set is every fire below that version, so a
+day full of the old rule's values (version 1, or an untagged cron value) is fresh: the pass
+redoes the whole day, and one that writes nothing is a break. On a day some earlier pass
+already redid at the current version (a night that stopped part-way, say) the work set is
+only what that pass left, fires it could not price either, and a zero there is expected
+(2026-11-03..05, under the earlier blank-only work set, stamped 244, 322 and 430 and wrote
+none, and three such days stopped the step with 177 days left). `inversions_resolved` counts
+the opposite set, the fires outside that work set (the ones already at the current version),
+on the day's connection before the lottery script runs; when it is not 0 the day is a
+leftover day, and a flow pass that would have been unpriced is counted in
+`inversion_leftovers_unpriced` and logged, nothing more. The two outcome passes are judged on
+every day, so on a leftover day only they can trip.
+
+A day the flow pass refuses because its recompute would blank more than MAX_LOST_VALUE_SHARE
+of the values the day holds raises a LostValuesError out of the lottery script: it counts as
+`days_failed` like any day's exception, the day is refused again every night, and three such
+days stop the step.
 
 The loop stops, leaving the rest as `days_left`, when `days_failed + null_days +
 unpriced_passes` reaches ENRICH_MAX_DAY_FAILURES; each day would cost a download. A total
@@ -104,7 +113,7 @@ from typing import TYPE_CHECKING
 
 import sentry_sdk
 from _tape_reader import FETCH_DEADLINE_SECONDS
-from enrich_lottery_outcomes import INVERSION_WORK
+from enrich_lottery_outcomes import TAPE_SOURCE, inversion_work_all
 from enrich_lottery_outcomes import configure_archive as configure_lottery_archive
 from enrich_lottery_outcomes import enrich_one_date as enrich_lottery_day
 from enrich_lottery_outcomes import list_work_dates as list_lottery_work_dates
@@ -193,11 +202,16 @@ _RESET_MARKERS_SQL = (
 )
 
 
-# The fires of one day outside the flow pass's work set. INVERSION_WORK is the script's own
-# text, so the work set has one definition and this is its exact complement (the script's
-# `fetch_flow_unfilled` filters on the date and INVERSION_WORK alone). A constant, never input.
+# The fires of one day outside the flow pass's work set: the ones already at the current
+# inversion version. The set is the script's own text for the Full Tape (every fire below
+# INVERSION_VERSION, the version written in, so this takes no extra parameter), so it has one
+# definition and this is its exact complement (the script's `fetch_flow_unfilled` filters on
+# the date and that text alone). The text is built here, at import, before the day's
+# `configure_archive` runs, so the source is named, not read from the script's SOURCE_TAG. A
+# constant, never input.
 _INVERSIONS_RESOLVED_SQL = (
-    f"SELECT count(*) FROM lottery_finder_fires WHERE date = %s AND NOT ({INVERSION_WORK})"
+    "SELECT count(*) FROM lottery_finder_fires WHERE date = %s "
+    f"AND NOT ({inversion_work_all(TAPE_SOURCE)})"
 )
 
 
@@ -219,9 +233,9 @@ def reset_tape_markers(conn: connection, days: Sequence[date]) -> int:
 def inversions_resolved(conn: connection, day: str) -> int:
     """The lottery fires of `day` (ISO date) that are not in the flow pass's work set.
 
-    These are the fires with an inversion value or tag already, written by something that ran
-    before. Call it before the day's lottery pass: the pass's own tags would count too. A day
-    where this is not 0 is a leftover day, whose flow work set holds only what that writer
+    These are the fires already at the current inversion version, written by a pass that ran
+    before. Call it before the day's lottery pass: the pass's own writes would count too. A day
+    where this is not 0 is a leftover day, whose flow work set holds only what that pass
     could not price (see the module docstring).
     """
     with conn.cursor() as cursor:
@@ -308,7 +322,7 @@ def _write_day(ctx: StepContext, reader: TapeReader, day: date, tally: dict[str,
     if reader.fetch_day(day, deadline=_fetch_deadline(ctx)) is None:
         raise RuntimeError(_MISSING_FILE)
     with connect_db(ctx.settings) as conn:
-        # Before the lottery pass, whose own tags would otherwise count as resolved.
+        # Before the lottery pass, whose own writes would otherwise count as resolved.
         resolved = inversions_resolved(conn, iso)
         lottery = enrich_lottery_day(conn, iso, select="all")
         _add_counts(tally, lottery, _LOTTERY_COUNTS)
@@ -358,9 +372,9 @@ def _add_lottery_unpriced(tally: dict[str, int], result: LotteryDayResult, resol
     """Add the lottery script's two passes that priced nothing, outcomes and flow.
 
     `resolved` is `inversions_resolved` for the day. The outcome pass is judged on every day.
-    The flow pass counts as unpriced only on a fresh day (`resolved` 0); when something had
-    resolved inversions before it, its work set is that writer's leftovers, a zero is
-    expected, and it is counted apart, outside the failure cap.
+    The flow pass counts as unpriced only on a fresh day (`resolved` 0); when a fire was
+    already at the current version before it, its work set is that earlier pass's leftovers, a
+    zero is expected, and it is counted apart, outside the failure cap.
     """
     tally["unpriced_passes"] += _priced_none(
         result.outcomes_written, result.outcomes_kept + result.stamped_no_outcome

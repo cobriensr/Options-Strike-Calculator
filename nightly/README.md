@@ -404,9 +404,18 @@ step lists every day from `TAPE_START` through the last session that has work in
 either table and works them newest first. So it backs up a day the closing crons
 missed, and it backfills the history: the history drains over the nights until no
 day has work left. Bumping `OUTCOME_VERSION` makes all of it work again, over
-several nights. Lottery Finder's inversion pass keeps its own work set,
-`realized_flow_inversion_pct IS NULL AND inversion_source IS NULL`; a day whose only
-work is inversion is listed once the matched side's net flow exists.
+several nights. Lottery Finder's inversion pass keeps its own work set, every fire
+below `INVERSION_VERSION` (2), a value of the old rule included:
+
+```sql
+(inversion_version IS NULL OR inversion_version < 2)
+```
+
+The 2 is written into the text, never passed as a parameter. A day whose only work is
+inversion is listed once the matched side's net flow exists. Bumping
+`INVERSION_VERSION` makes all of it work again, which is how the causal rule replaced
+the old one: the nightly recomputes every old value, newest day first, over several
+nights.
 
 **What it writes.** For each fire:
 
@@ -421,6 +430,25 @@ work is inversion is listed once the matched side's net flow exists.
   NULL outcomes": the fire was examined and stamped (`stamped_no_outcome`) without
   an outcome. It means tried, not pending.
 
+**What the inversion pass writes.** For each fire in its work set, the causal exit
+(`simulate_rollover_exit` with `EXIT_SETTINGS`):
+
+- The rule prices it: the value replaces whatever the row held, and the row gets
+  `inversion_source = 'fulltape'` and `inversion_version = 2`. A fire whose flow never
+  rolled over is held to 15:00 CT and priced there, so it gets a value too.
+- The rule cannot price it (no chain, an unusable entry price, no usable quote from the
+  entry to the close): the value is set to NULL and the row is tagged `fulltape`, version
+  2. No value of the old rule survives a pass of the tape.
+- Its ticker has no net flow yet: the fire is left as it is, old value and version
+  included, and is picked again once the flow exists. It never counts as a lost value.
+
+The pass refuses a day it would damage. If more than 5% (`MAX_LOST_VALUE_SHARE`) of the
+values the day holds would be blanked, the script raises `LostValuesError`, nothing of
+the inversion pass is written for that day, and the step counts the day in
+`days_failed`. The share is of every value the day holds, not of the fires left in the
+work set, so a night finishing a day does not trip it. A dry run prints
+`[flow-inv] would lose N of M values (P%)` and goes on.
+
 **Provenance columns** (migrations #201 and #202):
 
 | Column                                  | Values                                 | Meaning                                                                                                                                                                       |
@@ -428,7 +456,7 @@ work is inversion is listed once the matched side's net flow exists.
 | `outcome_source`                        | `fulltape`, `bot_eod`, `ws_cron`, NULL | Who wrote the outcomes: a script reading the Full Tape from R2 or a local directory (this step, or a local run), the Bot-EOD script (fills only), the two Vercel enrich crons |
 | `outcome_version`                       | 1, NULL                                | The computation (`OUTCOME_VERSION`); set exactly when the source is                                                                                                           |
 | `outcome_tape_version`                  | 1, NULL                                | The tape pass that examined the row (`OUTCOME_VERSION` when it ran); NULL means the tape has not                                                                              |
-| `inversion_source`, `inversion_version` | `fulltape`, `bot_eod`; 1               | The same for `realized_flow_inversion_pct` (`INVERSION_VERSION`), on `lottery_finder_fires` only                                                                              |
+| `inversion_source`, `inversion_version` | `fulltape`, `bot_eod`; 1, 2            | The same for `realized_flow_inversion_pct` (`INVERSION_VERSION`: 1 the old rule, 2 the causal rule), on `lottery_finder_fires` only                                           |
 
 A NULL source and version mean no writer has tagged the row: it was written before
 the columns existed, or it has no outcome yet. A `ws_cron` source next to a non-NULL
@@ -462,22 +490,25 @@ each catching what the others miss, and each day it goes unseen would cost a dow
   the fires they kept plus the ones they stamped, the inversion pass the fires it
   tagged undefined. Rows tagged, not rows selected, because tagging marks a fire
   examined and locks it out of the work set. A day whose net flow is missing leaves
-  its fires as `inversion_input_missing`, untagged, and is not flagged. A total break
+  its fires as `inversion_input_missing`, as they were, and is not flagged. A total break
   trips all three passes on one fresh day when that day's silent boom pass tagged at
   least 20 alerts, so the step stops after that day, which limits the stamping to one
   day. On a thinner silent boom day only the two lottery passes trip, which makes 2,
   and the stop comes on the next broken day. On a leftover day a total break trips at
   most the two outcome passes, so the stop comes on the next broken day.
 
-The inversion pass is judged only on a **fresh day**, one where no fire had an
-inversion value or tag before the pass ran. Its work set is the fires still blank, so
-on a **leftover day** (something priced it earlier, such as the old Vercel cron's
-inversions) it holds only that writer's leftovers, which the tape correctly prices
-none of. On 2026-11-05 the set was 430 of 14,443 fires, all of them leftovers; it
-stamped 430, wrote none, and that alone failed the step. Before the lottery script
-runs, the step counts the day's fires outside the work set (`inversions_resolved`:
-`NOT (realized_flow_inversion_pct IS NULL AND inversion_source IS NULL)`, on the day's
-own connection). When the count is not 0 the day is a leftover day. An inversion
+The inversion pass is judged only on a **fresh day**, one where no fire was at the
+current `INVERSION_VERSION` before the pass ran. Its work set is every fire below that
+version, so a day full of the old rule's values (version 1, or an untagged cron value)
+is fresh: the pass redoes all of it, and one that writes nothing is a break. On a
+**leftover day** (a pass already redid some of it at the current version, say a night
+that stopped part-way) the set holds only what that pass left, which the tape may
+correctly price none of. On 2026-11-05, under the earlier blank-only work set, the set
+was 430 of 14,443 fires, all of them leftovers; it stamped 430, wrote none, and that
+alone failed the step. Before the lottery script runs, the step counts the day's fires
+outside the work set (`inversions_resolved`:
+`NOT ((inversion_version IS NULL OR inversion_version < 2))`, on the day's own
+connection). When the count is not 0 the day is a leftover day. An inversion
 pass that would have been unpriced is then counted in `inversion_leftovers_unpriced`
 and logged, and the day stays `ok`. It neither fails the step nor counts toward the
 cap. The two outcome passes are judged on every day.
@@ -509,8 +540,8 @@ both tables, in one statement so that both clear or neither does
 (`tape_markers_reset` counts the rows). A first land has no markers, so for it the
 clear changes nothing. Only the marker is cleared: the old outcomes stay until the
 new tape replaces them, where it can price a fire. A re-landed day keeps the old
-tape's inversions, because their work set needs the value to be NULL and clearing
-values is destructive.
+tape's inversions, because their work set is the fires below `INVERSION_VERSION` and a
+fire already at it is not redone; clearing values is destructive.
 
 The clear is lost when it does not run on the night the day lands: the statement
 fails, the step is skipped for its deadline or fails before the statement (an
@@ -537,11 +568,12 @@ is never needed, and inversions are not redone this way, except for a day that c
 back `priced none` (next paragraph). The day must be landed in R2, or it waits.
 
 **A `priced none` day.** The inversion pass tagged the fires it could not price
-`inversion_source = 'fulltape'` and left their value NULL. That tag takes them out of
-the inversion work set (`realized_flow_inversion_pct IS NULL AND inversion_source IS
-NULL`), and the marker reset above does not touch it. After the cause is fixed, clear
-the day's markers as above, then clear those tags. The version goes with the source,
-because migration #201's check allows both NULL or both set:
+`inversion_source = 'fulltape'` and `inversion_version = 2`, with their value NULL.
+That version takes them out of the inversion work set
+(`(inversion_version IS NULL OR inversion_version < 2)`), and the marker reset above
+does not touch it. After the cause is fixed, clear the day's markers as above, then
+clear those tags. The version goes with the source, because migration #201's check
+allows both NULL or both set:
 
 ```sql
 UPDATE lottery_finder_fires SET inversion_source = NULL, inversion_version = NULL
@@ -553,12 +585,24 @@ No value is lost, because the rows it touches have none. It also reopens the fir
 tape had rightly found undefined; the next pass tags them again. The outcome passes
 need nothing more than the marker reset.
 
+**A `LostValuesError` day.** On a day that holds values of the old rule, a pass that
+cannot price more than 5% of them (a changed tape layout or chain id format, a tape
+missing most of its day) does not come back `priced none`: the script refuses the day
+with a `LostValuesError`, writes nothing of the inversion pass, and the step counts it
+in `days_failed` and sends the exception to Sentry. The day is refused again every
+night, and three failed days in one night stop the step, with the rest as `days_left`;
+a refused day takes one of the three each night, so it can keep the step from reaching
+the days behind it. No flag overrides the guard. Find the cause with the exit study's
+report (`scripts/lottery_exit_study.py report`, whose `report.md` lists the values the
+recompute would blank), fix it and let the next night retry. Nothing needs clearing,
+because nothing was written.
+
 Only a fresh day can come back `priced none` from the inversion pass. A leftover day
 logs `ok` with `inversion_leftovers_unpriced=1` and needs none of this: the fires the
 tape cannot price stay tagged undefined, which is right. On such a day a broken tape
 shows through the outcome passes only when the day also has outcome work. A leftover
 day listed for inversion work alone (late net flow) has none, and there a broken tape
-trips nothing: the inversion pass tags the remaining blank fires undefined and the
+trips nothing: the inversion pass tags the fires it cannot price undefined and the
 step stays `ok`. That is the owner's ruling (2026-11-12), taken to stop false alarms
 on the days something else priced first.
 
