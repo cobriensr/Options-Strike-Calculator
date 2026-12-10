@@ -129,6 +129,9 @@ The required loop for any multi-task plan:
 
 Implementer and reviewer briefs carry scope only (goal, files, constraints, acceptance); standing rules live in the `implementer`, `verifier` and `code-reviewer` agent definitions in `.claude/agents/` (local-only), so dispatch to the matching agent and don't repeat them in the brief.
 
+- **Skill templates' reviewers run as `code-reviewer`.** When a skill's template dispatches a reviewer as `general-purpose` (the superpowers subagent-driven-development task reviewer and re-reviewer, and requesting-code-review's reviewer), dispatch it with `subagent_type: code-reviewer`, the template's prompt and the template's model. Why: `general-purpose` can edit the code it reviews; `code-reviewer` can't.
+- **Dispatch a read-only agent without a `name`.** A hook refuses a named one, because a named agent runs as a teammate that the read-only guard may not recognize. Spec: `docs/superpowers/specs/2026-12-09-readonly-agent-guard-design.md`.
+
 This is a standing, non-negotiable preference. Don't second-guess it or offer alternatives.
 
 ### Plan First (Large Changes)

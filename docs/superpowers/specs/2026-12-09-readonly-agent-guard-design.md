@@ -1,7 +1,7 @@
 # Read-only agent guard: reviewers can't change what they review
 
-Status: design, 2026-12-09. Two adversarial reviews (both revise); every author finding is settled
-below. The owner chose option A for the skill templates' reviewers (2026-12-09 ~14:57 CT):
+Status: the lighter version below is built and live, 2026-12-09; the full design is deferred. Two
+adversarial reviews of the full design (both revise); every author finding is settled below. The owner chose option A for the skill templates' reviewers (2026-12-09 ~14:57 CT):
 Decision 9 and Phase 4 were added after the second review, so the code review of the build is their
 first independent read. Owner asked for the work the same day ("go ahead with #1"), after a talk
 about agentic coding practice: the review loop rests on reviewers being independent, and today that
@@ -64,6 +64,26 @@ adds. That covers commands nested in `bash -c`, `eval`, heredoc-fed shells and `
 with globs or variables, `xargs rm` and `find -delete`; interpreter code; `make`, Python tools,
 archives, curl, `mv` sources and editors; and the deferred design's allowlists, so an unlisted
 write subcommand runs.
+
+**As built (2026-12-09), after the code review.** Where this differs from the rules above, this is
+what runs:
+
+- A broken parser, or one that answers `ASK`, turns off only the write-target rule. The git, npm, gh
+  and deploy rules run before the parser is called. Why: `git commit -am x; rm -f .env.$X` made the
+  parser answer `ASK`, so the commit ran.
+- An agent with every tool (no `tools:` line, or `tools: *`) and no `disallowedTools:` line exits in
+  the .sh, before Node.
+- `vercel`, `railway` and `neonctl` are allowed when their only arguments are `--version`, `-v`,
+  `--help`, `-h` or `whoami`. `command -v X` runs nothing, so no rule applies.
+- A write target holding `$` or a backtick is silent; one holding `~` is denied. `nul` counts as a
+  null device. The script of a `sed -i` or `perl -pi -e` isn't a target. A relative target after `cd`
+  is denied, with a message that asks for an absolute path.
+- The npm rule also covers the aliases (`remove`, `rm`, `up`, `upgrade`, `install-test` and others).
+
+Local-only history: `9e87828` (the guard), `46dcfe2` (review fixes), `4e92407` and `1a81284` (the agent
+files and the agents-md skill). Live checks passed in fresh sessions: a `verifier` ran `git status`
+and was denied a file write; a named `verifier` was refused; `code-reviewer` had only `Read`, `Grep`,
+`Glob`, `Bash`, `Skill` and `WebFetch`, could call the last two, and was denied `git commit`.
 
 ## Goal
 
