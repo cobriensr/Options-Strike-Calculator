@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import gc
 import inspect
+import io
 import json
 import re
 import shutil
 import sys
 import weakref
+from contextlib import redirect_stdout
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -2849,3 +2851,1969 @@ def test_stored_matches_a_value_within_a_hundredth_and_a_null_only_an_undefined_
     got = study.stored_matches(stored, today)
 
     assert got.tolist() == [True, False, False, True, False, True]
+
+
+# ══ The report ══════════════════════════════════════════════════════════════
+
+# ── The refit and the list ──────────────────────────────────────────────────
+
+AS_OF = pd.Timestamp('2026-12-09', tz=CT)
+
+
+def aged_fires(rows: list[tuple[str, float, float | None]]) -> pd.DataFrame:
+    """Fires as the refit reads them: (ticker, days before AS_OF, value)."""
+    stamps = [AS_OF - pd.Timedelta(days=days) for _, days, _ in rows]
+    return pd.DataFrame(
+        {
+            'underlying_symbol': pd.Series([t for t, _, _ in rows], dtype='str'),
+            'trigger_time_ct': pd.Series(pd.to_datetime(stamps, utc=True)).astype(
+                'datetime64[us, UTC]'
+            ),
+            'value': pd.Series([np.nan if v is None else v for _, _, v in rows], dtype='float64'),
+        }
+    )
+
+
+def refit_world() -> tuple[pd.DataFrame, dict[str, tuple[int, int, int, int]]]:
+    """Six tickers with hand-counted wins (a win is 50 or more) and the
+    (n21, w21, n90, w90) each must come to."""
+    rows: list[tuple[str, float, float | None]] = []
+    # AAA: nine fires 1-9 days old (six wins), one exactly 21 days old (a win:
+    # 50 itself counts); five older (two wins); one 22 days old (a win, so in the
+    # 90-day window only); one 91 days old and one after as_of, both wins, in
+    # neither.
+    rows += [('AAA', d, 100.0 if d <= 6 else 20.0) for d in range(1, 10)]
+    rows += [('AAA', 21, 50.0)]
+    rows += [('AAA', d, v) for d, v in ((30, 100.0), (35, 100.0), (40, 10.0), (45, 10.0), (50, 10.0))]
+    rows += [('AAA', 22, 100.0), ('AAA', 91, 100.0), ('AAA', -1, 100.0)]
+    # BBB: ten fires 1-10 days old (three wins), one with no value (it fired,
+    # it counts for nothing), one exactly 90 days old (a win, in the 90-day window).
+    rows += [('BBB', d, 100.0 if d <= 3 else 0.0) for d in range(1, 11)]
+    rows += [('BBB', 2, None), ('BBB', 90, 100.0)]
+    # CCC: four wins in the last 21 days (under the floor of ten), then eight
+    # fires 40-47 days old (four wins).
+    rows += [('CCC', d, 100.0) for d in (2, 4, 6, 8)]
+    rows += [('CCC', d, 100.0 if d <= 43 else 0.0) for d in range(40, 48)]
+    # DDD: twelve fires, all wins.
+    rows += [('DDD', d, 100.0) for d in range(1, 13)]
+    # EEE: three wins, under the floor of ten in both windows.
+    rows += [('EEE', d, 100.0) for d in (5, 6, 7)]
+    # FFF: fired only outside the 90 days up to AS_OF.
+    rows += [('FFF', 91, 100.0), ('FFF', -2, 100.0)]
+    counts = {
+        'AAA': (10, 7, 16, 10),
+        'BBB': (10, 3, 11, 4),
+        'CCC': (4, 4, 12, 8),
+        'DDD': (12, 12, 12, 12),
+        'EEE': (3, 3, 3, 3),
+    }
+    return aged_fires(rows), counts
+
+
+def test_refit_quintiles_matches_the_production_refit():
+    fires, counts = refit_world()
+
+    got_counts = study.refit_counts(fires, 'value', AS_OF)
+
+    assert got_counts.columns.tolist() == ['n21', 'w21', 'n90', 'w90']
+    assert {t: tuple(int(v) for v in row) for t, row in got_counts.iterrows()} == counts
+    # FFF has no fire in the window: it is not in the refit at all.
+    assert 'FFF' not in got_counts.index
+
+    blends = {
+        t: enrich.inversion_blend(enrich.wilson_lcb(w21, n21), enrich.wilson_lcb(w90, n90))
+        for t, (n21, w21, n90, w90) in counts.items()
+    }
+    expected = enrich.quintile_cuts(blends)
+    assert set(expected) == {'AAA', 'BBB', 'CCC', 'DDD'}  # EEE is under the floor everywhere
+    assert expected['DDD'] == 5  # twelve wins of twelve ranks on top
+    assert study.refit_quintiles(fires, 'value', AS_OF) == expected
+
+
+def test_refit_quintiles_wants_a_win_at_fifty_and_reads_the_value_it_is_given():
+    fires = aged_fires([('AAA', d, 49.99) for d in range(1, 12)] + [('BBB', d, 50.0) for d in range(1, 12)])
+    fires['other'] = np.where(fires['underlying_symbol'] == 'AAA', 100.0, 0.0)
+
+    assert study.refit_quintiles(fires, 'value', AS_OF) == {'AAA': 1, 'BBB': 5}
+    assert study.refit_quintiles(fires, 'other', AS_OF) == {'AAA': 5, 'BBB': 1}
+
+
+def test_refit_quintiles_of_nothing_is_empty():
+    fires, _ = refit_world()
+
+    assert study.refit_quintiles(fires.iloc[0:0], 'value', AS_OF) == {}
+    assert study.refit_counts(fires.iloc[0:0], 'value', AS_OF).empty
+    assert study.refit_quintiles(fires, 'value', AS_OF - pd.Timedelta(days=400)) == {}
+
+
+def test_a_refit_as_of_an_earlier_day_reads_only_the_fires_before_it():
+    fires, _ = refit_world()
+    earlier = AS_OF - pd.Timedelta(days=10)
+
+    counts = study.refit_counts(fires, 'value', earlier)
+
+    # AAA's nine fires 1-9 days old and the one after AS_OF now lie after `earlier`
+    # and are out. Left, by days before `earlier`: 11 (a win), 12 (a win), 20, 25
+    # (wins), 30, 35, 40 (not), and 81 (a win, the old 91-day fire, now inside).
+    assert [int(v) for v in counts.loc['AAA']] == [3, 3, 8, 5]
+    # FFF's 91-day-old fire is 81 days before `earlier`: it has fired now.
+    assert [int(v) for v in counts.loc['FFF']] == [0, 0, 1, 1]
+    # DDD's fires were 1-12 days old: those 10, 11 and 12 days old are left (the
+    # first is at `earlier` itself, and a fire at as_of is in the window).
+    assert [int(v) for v in counts.loc['DDD']] == [3, 3, 3, 3]
+
+
+@pytest.mark.parametrize(
+    ('quintiles', 'ticker', 'rows', 'state'),
+    [
+        ({'AAA': 1}, 'AAA', {'AAA'}, 'hidden'),
+        ({'AAA': 2}, 'AAA', {'AAA'}, 'hidden'),
+        # No row: the refit never writes one, so the site has no rating to hide it by.
+        ({'AAA': 1}, 'AAA', set(), 'shown (no row)'),
+        ({}, 'AAA', set(), 'shown (no row)'),
+        ({'AAA': 2}, 'AAA', {'BBB'}, 'shown (no row)'),
+        ({'AAA': None}, 'AAA', {'AAA'}, 'shown (no rating)'),
+        ({}, 'AAA', {'AAA'}, 'shown (no rating)'),
+        ({'AAA': np.nan}, 'AAA', {'AAA'}, 'shown (no rating)'),
+        ({'AAA': 3}, 'AAA', {'AAA'}, 'shown'),
+        ({'AAA': 5}, 'AAA', {'AAA'}, 'shown'),
+        ({'AAA': 4}, 'AAA', {'AAA', 'BBB'}, 'shown'),
+    ],
+)
+def test_list_state(quintiles, ticker, rows, state):
+    assert study.list_state(ticker, quintiles, rows) == state
+
+
+def test_a_ticker_with_no_rating_or_no_row_is_never_in_the_hidden_set():
+    quintiles = {'LOW': 1, 'LOW2': 2, 'MID': 3, 'BLANK': None, 'NOROW': 1}
+
+    hidden = study.hidden_set(quintiles, rows={'LOW', 'LOW2', 'MID', 'BLANK'})
+
+    assert hidden == {'LOW', 'LOW2'}
+
+
+def test_a_refit_leaves_a_row_with_no_fire_at_its_frozen_quintile():
+    fires, _ = refit_world()
+    frozen = {'AAA': 5, 'BBB': 3, 'EEE': 4, 'GGG': 1, 'HHH': 2, 'III': None}
+    rows = set(frozen)
+
+    listed = study.refit_list(fires, 'value', AS_OF, frozen, rows)
+
+    ranking = study.refit_quintiles(fires, 'value', AS_OF)
+    # Rows that fired take the refit's answer, whatever they were.
+    assert listed['AAA'] == ranking['AAA']
+    assert listed['BBB'] == ranking['BBB']
+    # EEE fired, but under the floor of ten in both windows: no rating, not its frozen 4.
+    assert 'EEE' in listed and listed['EEE'] is None
+    # Rows with no fire at all in the 90 days are left as they are.
+    assert listed['GGG'] == 1
+    assert listed['HHH'] == 2
+    assert listed['III'] is None
+    # Tickers with no row still take part in the ranking, and are named in it.
+    assert listed['CCC'] == ranking['CCC']
+    assert listed['DDD'] == ranking['DDD']
+    # FFF has no row and no fire in the window: it is not listed.
+    assert 'FFF' not in listed
+    # A frozen quintile with no row behind it is not kept either.
+    assert 'ZZZ' not in study.refit_list(fires, 'value', AS_OF, {**frozen, 'ZZZ': 1}, rows)
+    # So the states read: frozen quintiles 1 and 2 stay hidden, no rating is shown.
+    assert study.hidden_set(listed, rows) >= {'GGG', 'HHH'}
+    assert study.list_state('EEE', listed, rows) == 'shown (no rating)'
+    assert study.list_state('CCC', listed, rows) == 'shown (no row)'
+
+
+def test_a_fire_with_no_value_still_counts_as_the_ticker_having_fired():
+    # Four fires, none with a value: the row is refit to no rating, not left frozen.
+    fires = aged_fires([('AAA', d, None) for d in range(1, 5)])
+
+    listed = study.refit_list(fires, 'value', AS_OF, {'AAA': 1}, {'AAA'})
+
+    assert listed == {'AAA': None}
+
+
+# ── The feed's rows ─────────────────────────────────────────────────────────
+
+
+def feed_fire(fire_id: int, *, ticker='TSLA', strike=400.0, side='C', expiry=DAY, entry=1.0,
+              trigger=None, day=DAY) -> dict:
+    return {
+        'id': fire_id,
+        'date': day,
+        'underlying_symbol': ticker,
+        'strike': strike,
+        'option_type': side,
+        'expiry': expiry,
+        'entry_price': entry,
+        'trigger_time_ct': trigger or ct(day, 10, 0),
+    }
+
+
+def test_feed_rows():
+    fires = pd.DataFrame(
+        [
+            # Two fires of one contract and date: the later one is the row.
+            feed_fire(1, trigger=ct(DAY, 10, 0)),
+            feed_fire(2, trigger=ct(DAY, 11, 0)),
+            # The same contract on another date is its own row.
+            feed_fire(3, day='2026-05-21', expiry=DAY, trigger=ct('2026-05-21', 10, 0)),
+            # Another strike, side, expiry and ticker are each another contract.
+            feed_fire(4, strike=405.0),
+            feed_fire(5, side='P'),
+            feed_fire(6, expiry='2026-05-22'),
+            feed_fire(7, ticker='NVDA'),
+            # An entry of 0.09 is under the feed's floor and is gone; 0.10 stays.
+            feed_fire(8, ticker='AAPL', entry=0.09),
+            feed_fire(9, ticker='SPY', entry=0.10),
+            # The floor comes first: the later fire is under it, so the earlier one is the row.
+            feed_fire(10, ticker='QQQ', entry=0.50, trigger=ct(DAY, 10, 0)),
+            feed_fire(11, ticker='QQQ', entry=0.09, trigger=ct(DAY, 11, 0)),
+            # Two fires at one instant: the larger id is the later.
+            feed_fire(12, ticker='IWM', trigger=ct(DAY, 10, 0)),
+            feed_fire(13, ticker='IWM', trigger=ct(DAY, 10, 0)),
+            # The later trigger wins over the larger id.
+            feed_fire(14, ticker='XLF', trigger=ct(DAY, 11, 0)),
+            feed_fire(15, ticker='XLF', trigger=ct(DAY, 10, 0)),
+        ]
+    )
+
+    got = study.feed_rows(fires)
+
+    assert got['id'].tolist() == [2, 3, 4, 5, 6, 7, 9, 10, 13, 14]
+    assert got.index.tolist() == list(range(10))
+
+
+def test_feed_rows_of_nothing_is_empty():
+    assert study.feed_rows(pd.DataFrame([feed_fire(1)]).iloc[0:0]).empty
+
+
+# ── Does hiding help? ───────────────────────────────────────────────────────
+
+
+def entries_of(rows: list[tuple[str, str, float | None]]) -> pd.DataFrame:
+    """(date, ticker, value) first entries, as the hiding test reads them."""
+    return pd.DataFrame(
+        {
+            'date': pd.Series([r[0] for r in rows], dtype='str'),
+            'underlying_symbol': pd.Series([r[1] for r in rows], dtype='str'),
+            'pct': pd.Series([np.nan if r[2] is None else r[2] for r in rows], dtype='float64'),
+        }
+    )
+
+
+def t_interval(diffs: list[float]) -> tuple[float, float, float]:
+    """The textbook 95% t-interval of a mean (scipy's own), for the oracle."""
+    from scipy import stats
+
+    mean = float(np.mean(diffs))
+    low, high = stats.t.interval(0.95, len(diffs) - 1, loc=mean, scale=stats.sem(diffs))
+    return mean, float(low), float(high)
+
+
+def test_hiding_test_gives_each_month_start_a_row_and_a_pooled_row():
+    # Three month starts, three days each. H1 and H2 are hidden; S1 is shown; N1
+    # has no rating, so it is in nobody's hidden set and is shown.
+    hidden = {'2026-07-01': {'H1', 'H2'}, '2026-08-01': {'H1'}, '2026-09-01': {'H2'}}
+    entries = entries_of(
+        [
+            # July: day diffs -35, -30, -20.
+            ('2026-07-01', 'H1', -10.0), ('2026-07-01', 'H2', -30.0),
+            ('2026-07-01', 'S1', 10.0), ('2026-07-01', 'N1', 20.0),
+            ('2026-07-02', 'H2', -20.0), ('2026-07-02', 'S1', 10.0),
+            ('2026-07-03', 'H1', 0.0),
+            ('2026-07-03', 'S1', 20.0), ('2026-07-03', 'N1', 20.0), ('2026-07-03', 'S1', 20.0),
+            # Left out of July: a day with only hidden entries, a day with only shown
+            # ones, an entry with no value, and days outside 07-01..07-21.
+            ('2026-07-04', 'H1', -50.0),
+            ('2026-07-05', 'S1', 50.0),
+            ('2026-07-06', 'H1', None), ('2026-07-06', 'S1', 5.0),
+            ('2026-06-30', 'H1', -99.0), ('2026-06-30', 'S1', 99.0),
+            ('2026-07-22', 'H1', -99.0), ('2026-07-22', 'S1', 99.0),
+            # August: H1 hidden. Day diffs +10 and +30.
+            ('2026-08-01', 'H1', 10.0), ('2026-08-01', 'S1', 0.0),
+            ('2026-08-02', 'H1', 40.0), ('2026-08-02', 'N1', 10.0),
+            # September: one day.
+            ('2026-09-01', 'H2', -5.0), ('2026-09-01', 'S1', 5.0),
+        ]
+    )
+
+    got = study.hiding_test(entries, hidden)
+
+    assert got.columns.tolist() == [
+        'month_start', 'days', 'hidden_mean', 'shown_mean', 'diff', 'low', 'high', 'verdict',
+    ]
+    assert got['month_start'].tolist() == ['2026-07-01', '2026-08-01', '2026-09-01', 'pooled']
+    july, august, september, pooled = (got.iloc[i] for i in range(4))
+
+    assert july['days'] == 3
+    assert july['hidden_mean'] == pytest.approx(np.mean([-20.0, -20.0, 0.0]))
+    assert july['shown_mean'] == pytest.approx(np.mean([15.0, 10.0, 20.0]))
+    mean, low, high = t_interval([-35.0, -30.0, -20.0])
+    assert july['diff'] == pytest.approx(mean)
+    assert (july['low'], july['high']) == pytest.approx((low, high))
+    assert august['days'] == 2
+    assert august['diff'] == pytest.approx(20.0)
+    mean, low, high = t_interval([10.0, 30.0])
+    assert (august['low'], august['high']) == pytest.approx((low, high))
+    # One differing day: a mean, and no interval.
+    assert september['days'] == 1
+    assert september['diff'] == pytest.approx(-10.0)
+    assert np.isnan(september['low']) and np.isnan(september['high'])
+    # The pooled row holds every differing day of every month: six days.
+    assert pooled['days'] == 6
+    day_diffs = [-35.0, -30.0, -20.0, 10.0, 30.0, -10.0]
+    mean, low, high = t_interval(day_diffs)
+    assert pooled['diff'] == pytest.approx(mean)
+    assert (pooled['low'], pooled['high']) == pytest.approx((low, high))
+    assert pooled['hidden_mean'] - pooled['shown_mean'] == pytest.approx(pooled['diff'])
+    # The verdict is the pooled row's only.
+    assert pooled['verdict'] == "can't tell"
+    assert got['verdict'].iloc[:3].isna().all() or (got['verdict'].iloc[:3] == '').all()
+
+
+def months_of(day_diffs: list[float]) -> tuple[pd.DataFrame, dict[str, set[str]]]:
+    """One month start, one day per value: H hidden at 0, S shown at -value
+    (so the day's hidden-minus-shown is the value)."""
+    rows = []
+    for i, diff in enumerate(day_diffs):
+        day = f'2026-10-{i + 1:02d}'
+        rows += [(day, 'H', 0.0), (day, 'S', -diff)]
+    return entries_of(rows), {'2026-10-01': {'H'}}
+
+
+@pytest.mark.parametrize(
+    ('day_diffs', 'verdict'),
+    [
+        ([-30.0, -28.0, -33.0, -31.0, -29.0, -32.0], 'hiding helps'),  # all below zero: top < 0
+        ([4.0, 9.0, 6.0, 11.0, 5.0, 8.0], 'no'),  # hidden does better
+        ([-12.0, 9.0, -4.0, 6.0, -10.0, 3.0], "can't tell"),  # mean below zero, interval spans it
+    ],
+)
+def test_hiding_test_verdicts(day_diffs, verdict):
+    entries, hidden = months_of(day_diffs)
+
+    got = study.hiding_test(entries, hidden)
+
+    pooled = got.iloc[-1]
+    mean, low, high = t_interval(day_diffs)
+    assert (pooled['diff'], pooled['low'], pooled['high']) == pytest.approx((mean, low, high))
+    assert pooled['verdict'] == verdict
+    if verdict == 'hiding helps':
+        assert high < 0
+    elif verdict == 'no':
+        assert mean >= 0
+    else:
+        assert mean < 0 < high
+
+
+def test_hiding_test_says_no_when_the_mean_difference_is_exactly_zero():
+    entries, hidden = months_of([5.0, -5.0, 5.0, -5.0])
+
+    pooled = study.hiding_test(entries, hidden).iloc[-1]
+
+    assert pooled['diff'] == pytest.approx(0.0)
+    assert pooled['verdict'] == 'no'
+
+
+@pytest.mark.parametrize(
+    'day_diffs', [[], [-8.0], [8.0]], ids=['no_day', 'one_day', 'one_day_the_other_way']
+)
+def test_hiding_test_without_two_differing_days_has_no_interval(day_diffs):
+    entries, hidden = months_of(day_diffs) if day_diffs else (entries_of([]), {'2026-10-01': {'H'}})
+
+    pooled = study.hiding_test(entries, hidden).iloc[-1]
+
+    assert pooled['days'] == len(day_diffs)
+    assert np.isnan(pooled['low']) and np.isnan(pooled['high'])
+    assert pooled['verdict'] == "can't tell"
+    if day_diffs:
+        assert pooled['diff'] == pytest.approx(day_diffs[0])
+    else:
+        assert np.isnan(pooled['diff'])
+
+
+def test_hiding_test_with_no_month_start_still_gives_a_pooled_row():
+    got = study.hiding_test(entries_of([('2026-10-01', 'H', 1.0)]), {})
+
+    assert got['month_start'].tolist() == ['pooled']
+    assert got.iloc[0]['verdict'] == "can't tell"
+
+
+def test_days_with_identical_differences_have_a_zero_width_interval():
+    entries, hidden = months_of([-5.0, -5.0, -5.0])
+
+    pooled = study.hiding_test(entries, hidden).iloc[-1]
+
+    assert (pooled['low'], pooled['high']) == pytest.approx((-5.0, -5.0))
+    assert pooled['verdict'] == 'hiding helps'
+
+
+def test_hiding_test_counts_a_ticker_with_no_rating_as_shown():
+    # N has no rating (and so is not in the hidden set); it is the whole shown side.
+    entries = entries_of(
+        [(f'2026-10-0{d}', 'H', -10.0) for d in range(1, 4)]
+        + [(f'2026-10-0{d}', 'N', 10.0) for d in range(1, 4)]
+    )
+    quintiles = {'H': 1, 'N': None}
+
+    hidden = {'2026-10-01': study.hidden_set(quintiles, rows={'H', 'N'})}
+    got = study.hiding_test(entries, hidden)
+
+    assert got.iloc[-1]['days'] == 3
+    assert got.iloc[-1]['diff'] == pytest.approx(-20.0)
+
+
+def month_days(first: str, count: int) -> list[str]:
+    start = date.fromisoformat(first)
+    return [(start + timedelta(days=i)).isoformat() for i in range(count)]
+
+
+def test_month_start_is_skipped_under_30_sessions():
+    live = month_days('2026-04-02', 30)  # 04-02 .. 05-01, all inside the 90 days before 07-01
+
+    assert study.skip_reason('2026-07-01', live + ['2026-07-02']) is None
+    reason = study.skip_reason('2026-07-01', live[:29] + ['2026-07-02'])
+    assert reason is not None
+    assert reason.startswith('skipped')
+    assert '29' in reason and '30' in reason
+
+
+def test_month_start_counts_only_the_ninety_days_before_it():
+    after = ['2026-07-02']
+    inside = month_days('2026-04-02', 29)  # the 90 days before 07-01 start on 04-02
+    outside = ['2026-04-01', '2026-07-01', '2026-07-05']  # a day too early; the start itself; after it
+
+    assert study.skip_reason('2026-07-01', inside + outside + after) is not None
+    assert study.skip_reason('2026-07-01', inside + ['2026-04-02'] + after) is not None  # one day twice
+    assert study.skip_reason('2026-07-01', inside + ['2026-06-30'] + after) is None  # the day before counts
+
+
+def test_month_start_is_skipped_without_live_fires_in_the_21_days_after_it():
+    live = month_days('2026-04-02', 40)
+
+    reason = study.skip_reason('2026-07-01', live)
+    assert reason is not None and reason.startswith('skipped') and '21' in reason
+    # 07-21 is the last day of the 21 (07-01 .. 07-21); 07-22 is outside.
+    assert study.skip_reason('2026-07-01', [*live, '2026-07-21']) is None
+    assert study.skip_reason('2026-07-01', [*live, '2026-07-22']) is not None
+    assert study.skip_reason('2026-07-01', [*live, '2026-07-01']) is None
+
+
+# ── A sale at the bid, from a signal the flow did not give ──────────────────
+
+
+def hand_inputs(
+    quotes: list[tuple[datetime, float, float]], *, entry_price: float = 0.8, fire_id: int = 1
+) -> study.FireInputs:
+    """A fire with these (time, bid, ask) quotes; the trigger is 10:00 CT and
+    the entry a second later. Its flow is never read by the sale."""
+    trigger = ct(DAY, 10, 0)
+    at = np.array([study._naive_utc(t) for t, _, _ in quotes], dtype='datetime64[us]')
+    return study.FireInputs(
+        id=fire_id,
+        date=DAY,
+        quotes=enrich.Quotes(
+            at, np.array([b for _, b, _ in quotes]), np.array([a for _, _, a in quotes])
+        ),
+        minute0=trigger,
+        cum=np.zeros(3),
+        trigger_ts=trigger,
+        entry_ts=trigger + timedelta(seconds=1),
+        entry_price=entry_price,
+        inserted_at=trigger + timedelta(seconds=5),
+    )
+
+
+QUOTES_AROUND_13_06 = [
+    (ct(DAY, 10, 0, 30), 0.8, 0.9),
+    (ct(DAY, 13, 5, 50), 0.9, 1.0),
+    (ct(DAY, 13, 6, 20), 1.0, 1.4),  # the mid is 1.2
+    (ct(DAY, 13, 8, 0), 1.1, 1.2),
+    (ct(DAY, 14, 58, 0), 0.5, 0.6),
+]
+
+
+def test_todays_exit_at_the_bid():
+    f = hand_inputs(QUOTES_AROUND_13_06)  # entered at 0.80
+
+    sale = study.sale_at_old_exit(f, 'inversion', ct(DAY, 13, 6, 0))
+
+    # The first quote at or after 13:06 is 13:06:20, and its bid is 1.00, a +25%
+    # sale; the mid of that quote (1.20) would have said +50%.
+    assert sale.status == 'sold'
+    assert sale.exit_ts == ct(DAY, 13, 6, 20)
+    assert sale.pct == pytest.approx(25.0)
+    assert sale.signal_ts == ct(DAY, 13, 6, 0)
+
+
+def test_todays_exit_waits_for_a_bid_above_zero():
+    quotes = [
+        (ct(DAY, 10, 0, 30), 0.8, 0.9),
+        (ct(DAY, 13, 6, 20), 0.0, 0.05),  # a zero bid can't be sold into
+        (ct(DAY, 13, 7, 0), 0.0, 0.05),
+        (ct(DAY, 13, 9, 0), 0.04, 0.05),
+        (ct(DAY, 14, 58, 0), 0.5, 0.6),
+    ]
+
+    sale = study.sale_at_old_exit(hand_inputs(quotes), 'inversion', ct(DAY, 13, 6, 0))
+
+    assert (sale.status, sale.exit_ts) == ('sold', ct(DAY, 13, 9, 0))
+    assert sale.pct == pytest.approx((0.04 - 0.8) / 0.8 * 100)
+
+
+@pytest.mark.parametrize(
+    'status',
+    [
+        'eod_no_inversion_found',
+        'eod_no_inversion_window',
+        'inversion_eod_fallback',
+        'flat_flow_no_peak',
+        'no_flow_peak_detected',
+        'insufficient_flow_data',
+        'no_post_trigger_prices',
+    ],
+)
+def test_any_old_status_but_inversion_holds_to_the_close(status):
+    f = hand_inputs(QUOTES_AROUND_13_06)
+
+    # Even when the old rule names an exit time (an eod fallback does), it is not used.
+    sale = study.sale_at_old_exit(f, status, ct(DAY, 13, 6, 0))
+
+    assert sale.status == 'held_no_signal'
+    assert sale.exit_ts == ct(DAY, 14, 58, 0)
+    assert sale.pct == pytest.approx((0.5 - 0.8) / 0.8 * 100)
+
+
+def test_an_old_exit_before_the_entry_sells_no_earlier_than_the_entry():
+    quotes = [
+        (ct(DAY, 9, 59, 30), 5.0, 5.1),  # before the entry at 10:00:01: never sold into
+        (ct(DAY, 10, 0, 30), 0.9, 1.0),
+        (ct(DAY, 14, 58, 0), 0.5, 0.6),
+    ]
+
+    sale = study.sale_at_old_exit(hand_inputs(quotes), 'inversion', ct(DAY, 9, 59, 0))
+
+    assert (sale.status, sale.exit_ts) == ('sold', ct(DAY, 10, 0, 30))
+    assert sale.pct == pytest.approx((0.9 - 0.8) / 0.8 * 100)
+
+
+def test_an_old_exit_with_no_later_quote_holds_at_the_last_bid():
+    f = hand_inputs(QUOTES_AROUND_13_06)
+
+    sale = study.sale_at_old_exit(f, 'inversion', ct(DAY, 14, 59, 0))
+
+    assert sale.status == 'held_no_quote'
+    assert sale.signal_ts == ct(DAY, 14, 59, 0)
+    assert sale.pct == pytest.approx((0.5 - 0.8) / 0.8 * 100)
+    assert sale.exit_ts == ct(DAY, 14, 58, 0)
+
+
+def test_a_sale_has_no_value_without_a_quote_from_the_entry_to_the_close():
+    before_the_entry = [(ct(DAY, 9, 59, 0), 0.8, 0.9)]
+    after_the_close = [(ct(DAY, 15, 0, 1), 0.8, 0.9)]
+
+    for quotes in (before_the_entry, after_the_close):
+        sale = study.sell_from(hand_inputs(quotes), ct(DAY, 11, 0, 0))
+        assert (sale.pct, sale.exit_ts, sale.status) == (None, None, 'no_usable_quote')
+
+
+def test_a_quote_at_the_close_itself_is_usable_and_one_after_it_is_not():
+    quotes = [
+        (ct(DAY, 10, 0, 30), 0.8, 0.9),
+        (ct(DAY, 15, 0, 0), 0.4, 0.5),
+        (ct(DAY, 15, 0, 1), 0.9, 1.0),
+    ]
+
+    sale = study.sell_from(hand_inputs(quotes), None)
+
+    assert sale.exit_ts == ct(DAY, 15, 0, 0)
+    assert sale.pct == pytest.approx((0.4 - 0.8) / 0.8 * 100)
+
+
+def test_holding_to_the_close_at_a_zero_bid_is_a_total_loss():
+    quotes = [(ct(DAY, 10, 0, 30), 0.8, 0.9), (ct(DAY, 14, 58, 0), 0.0, 0.05)]
+
+    sale = study.sell_from(hand_inputs(quotes), None)
+
+    assert (sale.status, sale.pct) == ('held_no_signal', -100.0)
+
+
+def test_a_sale_after_thirty_minutes_starts_at_the_entry_plus_thirty():
+    f = hand_inputs(
+        [
+            (ct(DAY, 10, 20, 0), 0.7, 0.8),
+            (ct(DAY, 10, 30, 0), 0.9, 1.0),  # 29:59 after the entry at 10:00:01: too early
+            (ct(DAY, 10, 30, 1), 1.2, 1.3),  # exactly 30 minutes after
+            (ct(DAY, 11, 0, 0), 1.0, 1.1),
+        ]
+    )
+
+    sale = study.sell_from(f, f.entry_ts + timedelta(minutes=study.AFTER_MINUTES))
+
+    assert study.AFTER_MINUTES == 30
+    assert (sale.status, sale.exit_ts) == ('sold', ct(DAY, 10, 30, 1))
+    assert sale.pct == pytest.approx((1.2 - 0.8) / 0.8 * 100)
+
+
+def test_a_sale_signalled_after_the_close_holds_to_it_and_is_no_signal():
+    f = hand_inputs(QUOTES_AROUND_13_06)
+
+    sale = study.sell_from(f, ct(DAY, 15, 0, 1))
+
+    assert sale.status == 'held_no_signal'  # there is no minute to sell in
+    assert sale.signal_ts is None
+    assert sale.pct == pytest.approx((0.5 - 0.8) / 0.8 * 100)
+
+
+def test_sell_from_is_the_rules_own_sale_for_the_same_signal(tmp_path):
+    written = random_day(
+        DAY, seed=3, n_fires=14, tickers=('TSLA', 'NVDA', 'AAPL'), rising=('AAPL',)
+    )
+    write_day(tmp_path, DAY, written)
+    inputs, _ = study.prepare_day(tmp_path, DAY, written.fires)
+
+    seen = set()
+    for settings in (THE_DEFAULTS, A_WIDE_ONE, A_STRICT_ONE):
+        priced = study.price(inputs, settings)
+        for f, row in zip(inputs, priced.itertuples(), strict=True):
+            signal = None if pd.isna(row.signal_ts) else row.signal_ts.to_pydatetime()
+            got = study.sell_from(f, signal)
+            seen.add(row.status)
+            assert got.status == row.status
+            assert same_instant(row.exit_ts, got.exit_ts)
+            assert (np.isnan(row.pct) and got.pct is None) or got.pct == row.pct
+    assert {'sold', 'held_no_signal'} <= seen
+
+
+# ── The per-fire file and the days that would lose values ───────────────────
+
+
+def small_priced_day(tmp_path) -> SimpleNamespace:
+    """The day of test_prepare_day_names_what_it_leaves_out, priced."""
+    flow_rows = [('TSLA', 'C', ct(DAY, 10, 1) + timedelta(minutes=i), 100.0) for i in range(30)]
+    written = small_day(
+        [
+            fire_row(1, chain='PRICED'),
+            fire_row(2, chain='NOT-IN-THE-TAPE'),
+            fire_row(3, chain='ZERO-ENTRY', entry_price=0.0),
+            fire_row(4, chain='NO-PUT-FLOW', side='P'),
+            fire_row(5, chain='PRICED', trigger=ct(DAY, 10, 5)),
+        ],
+        flow_rows,
+        ['PRICED', 'ZERO-ENTRY', 'NO-PUT-FLOW'],
+    )
+    write_day(tmp_path, DAY, written)
+    inputs, left_out = study.prepare_day(tmp_path, DAY, written.fires)
+    return SimpleNamespace(
+        fires=written.fires, left_out=left_out, priced=study.price(inputs, THE_DEFAULTS)
+    )
+
+
+def test_per_fire_has_every_fire(tmp_path):
+    day = small_priced_day(tmp_path)
+
+    got = study.per_fire_frame(day.fires, day.priced, day.left_out)
+
+    assert got.columns.tolist() == ['id', 'pct', 'status', 'signal_ts', 'exit_ts']
+    assert got['id'].tolist() == [1, 2, 3, 4, 5]
+    assert got['status'].tolist() == [
+        'held_no_signal', 'no_chain', 'bad_entry', 'input_missing', 'held_no_signal'
+    ]
+    # The ones the rule never saw have their reason and no value, and no times.
+    left = got[got['id'].isin([2, 3, 4])]
+    assert left['pct'].isna().all()
+    assert left['signal_ts'].isna().all() and left['exit_ts'].isna().all()
+    assert got.loc[got['id'] == 1, 'pct'].notna().all()
+    assert str(got['signal_ts'].dtype) == 'datetime64[us, UTC]'
+    assert str(got['exit_ts'].dtype) == 'datetime64[us, UTC]'
+    assert got['pct'].dtype == 'float64' and got['id'].dtype == 'int64'
+
+
+def test_per_fire_keeps_the_order_of_the_fires_file(tmp_path):
+    day = small_priced_day(tmp_path)
+    shuffled = day.fires.iloc[[4, 1, 0, 3, 2]].reset_index(drop=True)
+
+    got = study.per_fire_frame(shuffled, day.priced, day.left_out)
+
+    assert got['id'].tolist() == [5, 2, 1, 4, 3]
+
+
+def test_per_fire_of_a_day_with_no_fires_is_an_empty_frame_with_the_columns():
+    empty = fires_frame([fire_row(1)]).iloc[0:0]
+
+    got = study.per_fire_frame(empty, study.price([], THE_DEFAULTS), {})
+
+    assert got.columns.tolist() == ['id', 'pct', 'status', 'signal_ts', 'exit_ts']
+    assert got.empty
+
+
+def test_per_fire_refuses_a_fire_nobody_accounted_for(tmp_path):
+    day = small_priced_day(tmp_path)
+    left_out = {k: v for k, v in day.left_out.items() if k != 2}  # fire 2 vanishes
+
+    with pytest.raises(ValueError, match='2'):
+        study.per_fire_frame(day.fires, day.priced, left_out)
+
+
+def held_and_statuses(*groups: tuple[int, str, bool]) -> tuple[pd.Series, pd.Series]:
+    """(count, status, holds a stored value) groups as the day's two columns."""
+    stored, status = [], []
+    for count, name, holds in groups:
+        stored += [12.5 if holds else np.nan] * count
+        status += [name] * count
+    return pd.Series(stored, dtype='float64'), pd.Series(status, dtype='str')
+
+
+def test_days_that_would_lose_values():
+    refused = held_and_statuses((94, 'sold', True), (6, 'no_chain', True))
+    allowed = held_and_statuses((95, 'sold', True), (5, 'no_usable_quote', True))
+
+    assert study.blanking(*refused) == (100, 6)
+    assert study.blanking(*allowed) == (100, 5)
+    assert study.is_refused(100, 6) is True
+    assert study.is_refused(100, 5) is False  # exactly 5% is allowed
+    assert study.is_refused(0, 0) is False
+    assert study.is_refused(3, 1) is True  # a third of three
+
+
+def test_a_blanked_fire_is_one_of_the_three_undefined_statuses():
+    stored, status = held_and_statuses(
+        (10, 'sold', True), (1, 'no_chain', True), (2, 'bad_entry', True),
+        (3, 'no_usable_quote', True), (4, 'held_no_quote', True), (5, 'held_no_signal', True),
+    )
+
+    assert study.blanking(stored, status) == (25, 6)
+
+
+def test_an_input_missing_fire_counts_as_kept():
+    # It keeps its old value and version: the pass leaves it be.
+    stored, status = held_and_statuses((90, 'sold', True), (10, 'input_missing', True), (5, 'no_chain', True))
+
+    assert study.blanking(stored, status) == (105, 5)
+    assert study.is_refused(*study.blanking(stored, status)) is False
+
+
+def test_a_fire_with_no_value_now_is_not_counted_either_way():
+    stored, status = held_and_statuses((50, 'sold', True), (30, 'no_chain', False), (40, 'sold', False))
+
+    assert study.blanking(stored, status) == (50, 0)
+
+
+# ── The numbers ─────────────────────────────────────────────────────────────
+
+ALL_METHODS = (
+    'chosen', 'defaults', 'stored', 'old_exit', 'hold', 'after_30', 'chosen_ask', 'defaults_ask'
+)
+COMMON_SIX = ('chosen', 'defaults', 'stored', 'old_exit', 'hold', 'after_30')
+
+
+def wide_frame(entries: list[dict]) -> pd.DataFrame:
+    """The numbers' input: a row an entry, and for each method its value, its
+    status and its minutes held. An entry gives each method a value (`pct`) and
+    may override one (`stored=None` for no value, `chosen_status='sold'`...)."""
+    rows = []
+    for i, entry in enumerate(entries, start=1):
+        row = {'id': entry.get('id', i), 'date': entry['date']}
+        for name in ALL_METHODS:
+            pct = entry.get(name, entry['pct'])
+            row[f'{name}_pct'] = np.nan if pct is None else pct
+            row[f'{name}_status'] = entry.get(f'{name}_status', 'sold')
+            row[f'{name}_min'] = entry.get(f'{name}_min', entry.get('minutes', 10.0))
+        rows.append(row)
+    frame = pd.DataFrame(rows)
+    return frame.astype({c: 'float64' for c in frame if c.endswith(('_pct', '_min'))})
+
+
+def test_numbers_rows_say_what_each_column_counts():
+    wide = wide_frame(
+        [
+            {'date': '2026-09-08', 'pct': 10.0, 'minutes': 30.0},
+            {'date': '2026-09-08', 'pct': -20.0, 'minutes': 40.0},
+            {'date': '2026-09-08', 'pct': 60.0, 'minutes': 90.0, 'chosen_status': 'held_no_quote'},
+            {'date': '2026-09-09', 'pct': 80.0, 'minutes': 20.0},
+            {'date': '2026-09-09', 'pct': 0.0, 'minutes': 200.0, 'chosen_status': 'held_no_signal'},
+            {'date': '2026-09-09', 'pct': -50.0, 'minutes': 15.0},
+        ]
+    )
+
+    got = study.numbers_rows(wide, ['chosen']).iloc[0]
+
+    assert got['entries'] == 6
+    assert got['mean'] == pytest.approx(80 / 6)
+    assert got['median'] == pytest.approx(5.0)
+    assert got['win_share'] == pytest.approx(2 / 6)  # 60 and 80; 50 itself would count
+    assert got['minutes'] == pytest.approx(35.0)  # the median of 15 20 30 40 90 200
+    # Signals are the sold and the held-for-want-of-a-quote: 5; one found no later quote.
+    assert got['no_quote_share'] == pytest.approx(1 / 5)
+    day_means = [(10 - 20 + 60) / 3, (80 + 0 - 50) / 3]
+    assert got['day_score'] == pytest.approx(np.mean(day_means) / np.std(day_means, ddof=1))
+    assert got['days'] == 2
+
+
+def test_the_win_share_counts_fifty_itself():
+    wide = wide_frame([{'date': '2026-09-08', 'pct': 50.0}, {'date': '2026-09-08', 'pct': 49.99}])
+
+    assert study.numbers_rows(wide, ['chosen']).iloc[0]['win_share'] == pytest.approx(0.5)
+
+
+def test_methods_without_signals_or_exit_times_leave_those_cells_blank():
+    wide = wide_frame([{'date': '2026-09-08', 'pct': 10.0}, {'date': '2026-09-09', 'pct': 20.0}])
+    wide['chosen_ask_min'] = np.nan  # the ask lines know no sale time
+
+    got = study.numbers_rows(wide, ['stored', 'hold', 'chosen_ask', 'after_30']).set_index('method')
+
+    assert np.isnan(got.loc['stored', 'no_quote_share'])
+    assert np.isnan(got.loc['hold', 'no_quote_share'])
+    assert not np.isnan(got.loc['chosen_ask', 'no_quote_share'])
+    assert np.isnan(got.loc['chosen_ask', 'minutes'])
+    assert got.loc['after_30', 'minutes'] == pytest.approx(10.0)
+
+
+def test_numbers_rows_pass_over_an_entry_a_method_gives_no_value():
+    wide = wide_frame(
+        [
+            {'date': '2026-09-08', 'pct': 10.0},
+            {'date': '2026-09-08', 'pct': 30.0, 'stored': None},
+            {'date': '2026-09-09', 'pct': 20.0},
+        ]
+    )
+
+    rows = study.numbers_rows(wide, ['chosen', 'stored']).set_index('method')
+
+    assert rows.loc['chosen', 'entries'] == 3
+    assert rows.loc['stored', 'entries'] == 2
+    assert rows.loc['stored', 'mean'] == pytest.approx(15.0)
+
+
+def test_numbers_rows_of_a_method_that_prices_nothing_are_blank():
+    wide = wide_frame([{'date': '2026-09-08', 'pct': None}])
+
+    got = study.numbers_rows(wide, ['chosen']).iloc[0]
+
+    assert got['entries'] == 0
+    assert np.isnan(got['mean']) and np.isnan(got['median']) and np.isnan(got['win_share'])
+    assert np.isnan(got['day_score'])
+
+
+def test_common_block_uses_the_same_fires():
+    wide = wide_frame(
+        [
+            {'date': '2026-09-08', 'pct': 10.0},
+            {'date': '2026-09-08', 'pct': 30.0, 'stored': None},  # today's rule gave it nothing
+            {'date': '2026-09-09', 'pct': 20.0},
+            {'date': '2026-09-09', 'pct': 40.0, 'hold': None},
+            {'date': '2026-09-09', 'pct': 50.0, 'chosen_ask': None},  # the ask lines do not choose
+        ]
+    )
+
+    common = study.common_entries(wide)
+    first = study.numbers_rows(wide, COMMON_SIX).set_index('method')
+    second = study.numbers_rows(common, COMMON_SIX).set_index('method')
+
+    assert common['id'].tolist() == [1, 3, 5]
+    # The entry with no stored value is in the first block (for the rules that price it) ...
+    assert first.loc['chosen', 'entries'] == 5
+    assert first.loc['stored', 'entries'] == 4
+    # ... and not in the second, where every method counts the same three.
+    assert set(second['entries']) == {3}
+    assert second.loc['chosen', 'mean'] == pytest.approx(np.mean([10.0, 20.0, 50.0]))
+
+
+def test_common_entries_of_nothing_in_common_is_empty():
+    wide = wide_frame([{'date': '2026-09-08', 'pct': 5.0, 'stored': None}])
+
+    assert study.common_entries(wide).empty
+    assert study.numbers_rows(study.common_entries(wide), COMMON_SIX)['entries'].tolist() == [0] * 6
+
+
+# ── The report's constants ──────────────────────────────────────────────────
+
+
+def test_the_report_constants():
+    assert study.AS_OF == pd.Timestamp('2026-12-09 00:00', tz=CT)
+    assert study.MONTH_STARTS == (
+        '2026-07-01', '2026-08-01', '2026-09-01', '2026-10-01', '2026-11-01', '2026-12-01'
+    )
+    assert study.FEED_SESSIONS == 20
+    assert study.HIDING_MIN_SESSIONS == 30
+    assert (study.HIDING_BEFORE_DAYS, study.HIDING_AFTER_DAYS) == (90, 21)
+    assert study.MAX_BLANKED_SHARE == 0.05
+    assert study.AFTER_MINUTES == 30
+    # The version the recompute writes (spec, "Making history work again").
+    assert study.RECOMPUTE_VERSION == 2
+
+
+def test_the_ask_prices_cover_the_ninety_days_the_list_reads():
+    # The at-the-ask values are priced for the confirm window's days only, and
+    # the list built from them reads the 90 days before AS_OF.
+    ninety_days_before = study.AS_OF - pd.Timedelta(days=90)
+
+    assert ninety_days_before >= pd.Timestamp(study.CONFIRM[0], tz=CT)
+    assert study.AS_OF.date() > date.fromisoformat(study.STUDY_TO)
+
+
+def test_the_feeds_entry_floor_is_the_feeds_own():
+    constants = (Path(__file__).resolve().parent.parent / 'api' / '_lib' / 'constants.ts').read_text(
+        encoding='utf-8'
+    )
+
+    assert f'export const MIN_ALERT_ENTRY_PRICE = {study.MIN_ALERT_ENTRY_PRICE:g};' in constants
+
+
+# ── A day of the report, against an oracle ──────────────────────────────────
+
+
+def entry_oracle(written, row) -> dict[str, tuple[float | None, datetime | None]]:
+    """What one first entry earns each way, from the written prints alone
+    (the bid column), by the spec's words: the bid of the first quote at or
+    after the signal with a bid above zero; else the last bid up to 15:00 CT."""
+    prints = written.prints[written.prints['option_chain_id'] == row.option_chain_id]
+    times = [t.to_pydatetime() for t in prints['executed_at']]
+    bids = prints['nbbo_bid'].tolist()
+    entry_ts = row.entry_time_ct.to_pydatetime()
+    eod = enrich.eod_ct_for_trigger(row.trigger_time_ct.to_pydatetime())
+    held = [(t, b) for t, b in zip(times, bids, strict=True) if entry_ts <= t <= eod]
+
+    def sale(signal: datetime | None) -> tuple[float | None, datetime | None]:
+        if not held:
+            return None, None
+        if signal is not None and signal <= eod:
+            for t, b in held:
+                if t >= signal and b > 0:
+                    return (b - row.entry_price) / row.entry_price * 100.0, t
+        t, b = held[-1]
+        return (b - row.entry_price) / row.entry_price * 100.0, t
+
+    minutes = enrich.resample_minute_mid(prints)
+    flow = written.flows[(row.underlying_symbol, row.option_type)]
+    _, exit_ts, status = enrich.simulate_flow_inversion(
+        minutes, flow, row.entry_price, row.trigger_time_ct.to_pydatetime()
+    )
+    return {
+        'old_exit': sale(exit_ts if status == 'inversion' else None),
+        'hold': sale(None),
+        'after_30': sale(entry_ts + timedelta(minutes=30)),
+    }
+
+
+def test_a_window_day_prices_every_entry_each_way(tmp_path):
+    written = random_day(
+        DAY, seed=3, n_fires=14, tickers=('TSLA', 'NVDA', 'AAPL'), rising=('AAPL',), stored=True
+    )
+    write_day(tmp_path, DAY, written)
+
+    part = study.report_day(tmp_path, DAY, A_WIDE_ONE, 'confirm', keep_feed=False)
+
+    entries = study.first_entries(written.fires)
+    wide = part.wide.set_index('id')
+    assert wide.index.tolist() == entries['id'].tolist()
+    inputs, _ = study.prepare_day(tmp_path, DAY, entries)
+    expected = {
+        'chosen': study.price(inputs, A_WIDE_ONE),
+        'defaults': study.price(inputs, THE_DEFAULTS),
+        'chosen_ask': study.price(inputs, A_WIDE_ONE, at_ask=True),
+        'defaults_ask': study.price(inputs, THE_DEFAULTS, at_ask=True),
+    }
+    seen_old_exit_sold = False
+    for row in entries.itertuples():
+        got = wide.loc[row.id]
+        for name, priced in expected.items():
+            want = priced.set_index('id').loc[row.id]
+            assert got[f'{name}_pct'] == pytest.approx(want['pct'], nan_ok=True), name
+            assert got[f'{name}_status'] == want['status']
+        # Minutes are from the recorded entry to the sale; the ask lines have none.
+        want = expected['chosen'].set_index('id').loc[row.id]
+        assert got['chosen_min'] == pytest.approx(
+            (want['exit_ts'] - row.entry_time_ct).total_seconds() / 60.0
+        )
+        assert np.isnan(got['chosen_ask_min']) and np.isnan(got['defaults_ask_min'])
+        assert got['stored_pct'] == pytest.approx(row.realized_flow_inversion_pct, nan_ok=True)
+        # Today's exit time at the bid, holding, selling after 30 minutes.
+        for name, (pct, at) in entry_oracle(written, row).items():
+            assert got[f'{name}_pct'] == pytest.approx(
+                np.nan if pct is None else pct, nan_ok=True
+            ), name
+            if at is not None:
+                assert got[f'{name}_min'] == pytest.approx(
+                    (at - row.entry_time_ct).total_seconds() / 60.0
+                ), name
+        seen_old_exit_sold |= got['old_exit_status'] == 'sold'
+        assert got['hold_status'] == 'held_no_signal'
+    assert seen_old_exit_sold  # at least one entry sells on today's exit minute
+    assert part.wide['stored_pct'].notna().any()
+
+
+def test_a_window_days_ask_lines_buy_at_the_ask_and_the_others_at_the_recorded_entry(tmp_path):
+    written = random_day(
+        DAY, seed=3, n_fires=14, tickers=('TSLA', 'NVDA', 'AAPL'), rising=('AAPL',), stored=True
+    )
+    # The fixture records each entry at the ask of the first quote; move it below
+    # the ask, so a line that bought at the recorded entry and one that bought at
+    # the ask read differently.
+    written.fires['entry_price'] = written.fires['entry_price'] - 0.03
+    write_day(tmp_path, DAY, written)
+
+    part = study.report_day(tmp_path, DAY, A_WIDE_ONE, 'confirm', keep_feed=False)
+
+    entries = study.first_entries(written.fires)
+    wide = part.wide.set_index('id')
+    inputs, _ = study.prepare_day(tmp_path, DAY, entries)
+    for name, settings in (('chosen', A_WIDE_ONE), ('defaults', THE_DEFAULTS)):
+        at_recorded = study.price(inputs, settings).set_index('id')['pct']
+        at_ask = study.price(inputs, settings, at_ask=True).set_index('id')['pct']
+        ids = entries['id'].tolist()
+        # Guard: the fixture tells the two prices apart on at least one entry.
+        assert not np.allclose(
+            at_recorded.loc[ids].to_numpy(), at_ask.loc[ids].to_numpy(), equal_nan=True
+        )
+        assert wide[name + '_pct'].to_numpy() == pytest.approx(
+            at_recorded.loc[ids].to_numpy(), nan_ok=True
+        )
+        assert wide[name + '_ask_pct'].to_numpy() == pytest.approx(
+            at_ask.loc[ids].to_numpy(), nan_ok=True
+        )
+
+
+def test_a_tune_day_has_no_ask_prices(tmp_path):
+    written = random_day(DAY, seed=4, n_fires=6, stored=True)
+    write_day(tmp_path, DAY, written)
+
+    part = study.report_day(tmp_path, DAY, THE_DEFAULTS, 'tune', keep_feed=False)
+
+    assert not [c for c in part.wide.columns if c.endswith('_ask_pct') or 'ask' in c]
+
+
+def test_a_day_outside_both_windows_has_no_numbers_but_has_every_other_output(tmp_path):
+    written = random_day(DAY, seed=5, n_fires=6, stored=True)
+    write_day(tmp_path, DAY, written)
+
+    part = study.report_day(tmp_path, DAY, THE_DEFAULTS, None, keep_feed=False)
+
+    assert part.wide is None
+    assert len(part.slim) == 6 and part.fires == 6
+    assert study.per_fire_path(tmp_path, DAY).is_file()
+    assert part.live is True
+    assert len(part.entries) == 5  # six fires, one rebuilt: five live contracts
+
+
+def test_a_day_with_no_live_fire_is_not_a_live_day(tmp_path):
+    written = random_day(DAY, seed=5, n_fires=6, stored=True)
+    written.fires['inserted_at'] = written.fires['trigger_time_ct'] + pd.Timedelta(hours=3)
+    write_day(tmp_path, DAY, written)
+
+    part = study.report_day(tmp_path, DAY, THE_DEFAULTS, None, keep_feed=False)
+
+    assert part.live is False
+    assert part.entries.empty
+
+
+def test_a_day_with_no_fires_still_writes_its_per_fire_file(tmp_path):
+    empty = random_day(DAY, seed=5, n_fires=6)
+    empty.fires = empty.fires.iloc[0:0]
+    write_day(tmp_path, DAY, empty)
+
+    part = study.report_day(tmp_path, DAY, THE_DEFAULTS, 'confirm', keep_feed=True)
+
+    assert part.fires == 0 and part.held == 0 and part.blanked == 0
+    assert pd.read_parquet(study.per_fire_path(tmp_path, DAY)).empty
+    assert part.entries.empty and part.slim.empty
+
+
+# ── The whole report ────────────────────────────────────────────────────────
+
+REPORT_TUNE_DAYS = ('2026-05-01', '2026-05-20', '2026-07-22')
+REPORT_SEPTEMBER = (
+    '2026-09-08', '2026-09-09', '2026-09-10', '2026-09-11',
+    '2026-09-14', '2026-09-15', '2026-09-16', '2026-09-17',
+)
+REPORT_OCTOBER = (
+    '2026-10-01', '2026-10-02', '2026-10-05', '2026-10-06', '2026-10-07', '2026-10-08',
+)
+REPORT_DECEMBER = ('2026-12-07', '2026-12-08')
+REPORT_DAYS = REPORT_TUNE_DAYS + REPORT_SEPTEMBER + REPORT_OCTOBER + REPORT_DECEMBER
+REPORT_TICKERS = ('TSLA', 'NVDA', 'AAPL')
+REPORT_MONTH_STARTS = ('2026-09-01', '2026-10-01', '2026-12-01')
+
+
+def report_stats_frame() -> pd.DataFrame:
+    """lottery_ticker_stats as the `neon` command writes it. TSLA is hidden
+    (quintile 2), AAPL has no rating, NVDA has no row; SPY (hidden) and QQQ
+    never fire in this world, so a refit leaves them alone."""
+    return pd.DataFrame(
+        {
+            'ticker': pd.Series(['AAPL', 'QQQ', 'SPY', 'TSLA'], dtype='str'),
+            'inversion_quintile': pd.Series([None, 4, 1, 2], dtype='Int64'),
+            'updated_at': pd.Series(pd.to_datetime(['2026-06-17T11:00:00Z'] * 4)).astype(
+                'datetime64[us, UTC]'
+            ),
+        }
+    )
+
+
+def write_report_reference(out_dir: Path) -> None:
+    study.write_parquet_atomic(report_stats_frame(), out_dir / 'ticker_stats.parquet')
+    study.write_json_atomic(
+        {'version': 'v7', 'tier1_min_score': 16, 'tier2_min_score': 12},
+        out_dir / 'feed_cutoffs.json',
+    )
+
+
+@pytest.fixture(scope='module')
+def report_base(tmp_path_factory):
+    """A study folder with nineteen days, its tune run and the reference files,
+    built once. Tests copy it."""
+    out_dir = tmp_path_factory.mktemp('report-base') / 'out'
+    written = {}
+    for i, day in enumerate(REPORT_DAYS):
+        written[day] = random_day(
+            day, 300 + i, n_fires=12, tickers=REPORT_TICKERS, stored=True, first_id=1 + 100 * i
+        )
+        write_day(out_dir, day, written[day])
+    write_report_reference(out_dir)
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ('PARQUET_DIR', 'PARQUET_FILE_PATTERN', 'SOURCE_TAG'):
+            patch.setattr(enrich, name, getattr(enrich, name))
+        with redirect_stdout(io.StringIO()):
+            assert study.run_tune(out_dir) == 0
+    return SimpleNamespace(out_dir=out_dir, written=written)
+
+
+@pytest.fixture
+def reporting(monkeypatch, tmp_path, report_base):
+    """`main(['report'])` over this test's own copy of the base folder, with no
+    env file and no connection to anything. The month starts and the session
+    floor are the small world's."""
+    helpers = study._load_helpers()
+    refused = mock.Mock(side_effect=AssertionError('report reaches nothing outside the folder'))
+    for name in ('resolve_env_file', 'load_env_local', 'connect_neon', 'fulltape_connection'):
+        monkeypatch.setattr(helpers, name, refused)
+    monkeypatch.setattr(study, 'MONTH_STARTS', REPORT_MONTH_STARTS)
+    monkeypatch.setattr(study, 'HIDING_MIN_SESSIONS', 5)
+    out_dir = tmp_path / 'out'
+    shutil.copytree(report_base.out_dir, out_dir)
+    plumbing = SimpleNamespace(
+        out_dir=out_dir, refused=refused, written=report_base.written, helpers=helpers
+    )
+    plumbing.run = lambda: study.main(['--out-dir', str(out_dir), 'report'])
+    plumbing.text = lambda: (out_dir / 'report.md').read_text(encoding='utf-8')
+    plumbing.list = lambda: pd.read_csv(out_dir / 'list.csv', keep_default_na=False)
+    return plumbing
+
+
+@pytest.fixture(scope='module')
+def reported(report_base, tmp_path_factory):
+    """One passing run, shared by the tests that only read its output."""
+    out_dir = tmp_path_factory.mktemp('reported') / 'out'
+    shutil.copytree(report_base.out_dir, out_dir)
+    out = io.StringIO()
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ('PARQUET_DIR', 'PARQUET_FILE_PATTERN', 'SOURCE_TAG'):
+            patch.setattr(enrich, name, getattr(enrich, name))
+        patch.setattr(study, 'MONTH_STARTS', REPORT_MONTH_STARTS)
+        patch.setattr(study, 'HIDING_MIN_SESSIONS', 5)
+        with redirect_stdout(out):
+            code = study.main(['--out-dir', str(out_dir), 'report'])
+    return SimpleNamespace(
+        out_dir=out_dir,
+        code=code,
+        stdout=out.getvalue(),
+        text=(out_dir / 'report.md').read_text(encoding='utf-8'),
+        list=pd.read_csv(out_dir / 'list.csv', keep_default_na=False),
+        written=report_base.written,
+    )
+
+
+def section(text: str, number: int) -> str:
+    """The text of `## {number}. ...` up to the next `## `."""
+    start = re.search(rf'^## {number}\. .*$', text, flags=re.MULTILINE)
+    assert start is not None, f'no section {number}'
+    after = re.search(r'^## \d+\. ', text[start.end():], flags=re.MULTILINE)
+    return text[start.start(): start.end() + after.start()] if after else text[start.start():]
+
+
+def table_after(text: str, heading: str) -> list[list[str]]:
+    """The cells of each row of the first markdown table after `heading`."""
+    start = text.index(heading)
+    rows = []
+    for line in text[start:].splitlines():
+        if line.startswith('|'):
+            rows.append([cell.strip() for cell in line.strip().strip('|').split('|')])
+        elif rows:
+            break
+    return [r for r in rows if not set(''.join(r)) <= set('-: ')]
+
+
+def test_report_writes_its_three_outputs_and_a_progress_line_a_day(reported):
+    assert reported.code == 0
+    out_dir = reported.out_dir
+    assert (out_dir / 'report.md').is_file() and (out_dir / 'list.csv').is_file()
+    assert sorted(p.stem for p in (out_dir / 'per_fire').glob('*.parquet')) == sorted(REPORT_DAYS)
+    assert not list(out_dir.rglob('*.part'))
+    lines = reported.stdout.splitlines()
+    for day in REPORT_DAYS:
+        assert any(line.startswith(day) and 'fires=' in line for line in lines), day
+
+
+def test_report_sections_come_in_order(reported):
+    headings = re.findall(r'^## (\d)\. (.*)$', reported.text, flags=re.MULTILINE)
+
+    assert [n for n, _ in headings] == ['1', '2', '3', '4', '5']
+    assert [title for _, title in headings] == [
+        'The list',
+        'The feed',
+        'Does hiding help?',
+        'The numbers',
+        'What the recompute would blank',
+    ]
+
+
+def test_report_names_its_settings_and_its_as_of(reported):
+    head = reported.text.split('\n## 1.')[0]
+
+    assert '2026-12-09 00:00 CT' in head
+    choice = json.loads((reported.out_dir / 'choice.json').read_text(encoding='utf-8'))
+    assert f'window {choice["window_min"]}' in head
+    assert 'v7' in head  # the weights the tiers come from
+    assert 'Unusual Whales' in head  # the file says what it holds, and that it stays local
+
+
+def test_per_fire_files_hold_the_chosen_settings_value_of_every_fire(reported):
+    choice = json.loads((reported.out_dir / 'choice.json').read_text(encoding='utf-8'))
+    settings = enrich.ExitSettings(**{k: v for k, v in choice.items() if k != 'score'})
+    for day in (REPORT_TUNE_DAYS[0], REPORT_SEPTEMBER[3], REPORT_DECEMBER[1]):
+        fires = reported.written[day].fires
+        inputs, left_out = study.prepare_day(reported.out_dir, day, fires)
+        want = study.per_fire_frame(fires, study.price(inputs, settings), left_out)
+
+        got = pd.read_parquet(study.per_fire_path(reported.out_dir, day))
+
+        pd.testing.assert_frame_equal(got, want)
+        assert len(got) == len(fires) == 12
+
+
+def test_list_csv_has_a_row_a_ticker_with_the_flips_first(reported):
+    table = reported.list
+
+    assert table['ticker'].is_unique
+    assert set(table['ticker']) == {'AAPL', 'NVDA', 'QQQ', 'SPY', 'TSLA'}
+    assert table.columns.tolist() == [
+        'ticker', 'flips', 'state_now', 'state_refit_stored', 'state_refit_new',
+        'state_refit_new_ask', 'quintile_now', 'quintile_refit_stored', 'quintile_refit_new',
+        'quintile_refit_new_ask', 'fires_stored', 'fires_new',
+    ]
+    flips = table['flips'].astype(str).str.lower().eq('true').tolist()
+    assert flips == sorted(flips, reverse=True)  # the flips first
+    by_ticker = table.set_index('ticker')
+    # Frozen: TSLA hidden (2), AAPL no rating, NVDA no row, SPY hidden (1), QQQ shown (4).
+    assert by_ticker.loc['TSLA', 'state_now'] == 'hidden'
+    assert by_ticker.loc['AAPL', 'state_now'] == 'shown (no rating)'
+    assert by_ticker.loc['NVDA', 'state_now'] == 'shown (no row)'
+    assert by_ticker.loc['SPY', 'state_now'] == 'hidden'
+    assert by_ticker.loc['QQQ', 'state_now'] == 'shown'
+    # SPY and QQQ never fired here: every refit leaves their frozen state alone.
+    for kind in ('refit_stored', 'refit_new', 'refit_new_ask'):
+        assert by_ticker.loc['SPY', f'state_{kind}'] == 'hidden'
+        assert by_ticker.loc['QQQ', f'state_{kind}'] == 'shown'
+        assert by_ticker.loc['NVDA', f'state_{kind}'] == 'shown (no row)'
+    assert (by_ticker.loc[['SPY', 'QQQ'], ['fires_stored', 'fires_new']] == 0).all().all()
+
+
+def test_list_csv_states_are_the_refit_of_the_per_fire_values(reported):
+    # Rebuilt from the files: the stored values from the fires files, the new
+    # rule's from per_fire, 2026-12-09 00:00 CT, the frozen list from the stats.
+    frames = []
+    for day in REPORT_DAYS:
+        fires = reported.written[day].fires.copy()
+        new = pd.read_parquet(study.per_fire_path(reported.out_dir, day)).set_index('id')['pct']
+        fires['stored'] = fires['realized_flow_inversion_pct']
+        fires['new'] = fires['id'].map(new)
+        frames.append(fires[['id', 'underlying_symbol', 'trigger_time_ct', 'stored', 'new']])
+    fires = pd.concat(frames, ignore_index=True)
+    stats = report_stats_frame()
+    rows = set(stats['ticker'])
+    frozen = {t: (None if pd.isna(q) else int(q)) for t, q in zip(stats['ticker'], stats['inversion_quintile'], strict=True)}
+    by_ticker = reported.list.set_index('ticker')
+
+    for column, kind in (('stored', 'refit_stored'), ('new', 'refit_new')):
+        listed = study.refit_list(fires, column, AS_OF, frozen, rows)
+        for ticker in by_ticker.index:
+            assert by_ticker.loc[ticker, f'state_{kind}'] == study.list_state(ticker, listed, rows), (ticker, kind)
+    # Fires with a value in the last 90 days, from the same two columns.
+    window = fires[fires['trigger_time_ct'] >= AS_OF - pd.Timedelta(days=90)]
+    for ticker in ('TSLA', 'NVDA', 'AAPL'):
+        mine = window[window['underlying_symbol'] == ticker]
+        assert by_ticker.loc[ticker, 'fires_stored'] == mine['stored'].notna().sum()
+        assert by_ticker.loc[ticker, 'fires_new'] == mine['new'].notna().sum()
+
+
+def test_the_list_section_has_a_line_under_the_table_saying_what_it_counts(reported):
+    text = section(reported.text, 1)
+
+    assert 'frozen' in text and '2026-06-17' in text
+    assert 'no row' in text
+    assert 'fires with a value' in text.lower()
+    rows = table_after(text, '| ticker')
+    assert [r[0] for r in rows[1:]] == reported.list['ticker'].tolist()
+
+
+def test_the_feed_section_counts_the_last_sessions_under_four_lists(reported):
+    text = section(reported.text, 2)
+
+    assert 'last 19 sessions' in text or 'last 20 sessions' in text
+    rows = table_after(text, '| list')
+    assert [r[0] for r in rows[1:]] == [
+        'frozen (now)',
+        "refit, today's values",
+        'refit, new rule',
+        'refit, new rule, entry at the ask',
+    ]
+    assert 'change sides' in text
+
+
+def test_the_feed_section_reads_only_the_last_sessions(reporting, monkeypatch):
+    monkeypatch.setattr(study, 'FEED_SESSIONS', 5)
+
+    assert reporting.run() == 0
+
+    text = section(reporting.text(), 2)
+    assert 'last 5 sessions (2026-10-06 to 2026-12-08)' in text
+    last_five = sorted(REPORT_DAYS)[-5:]
+    feed = pd.concat([study.feed_rows(reporting.written[d].fires) for d in last_five])
+    frozen_row = next(r for r in table_after(text, '| list') if r[0] == 'frozen (now)')
+    assert frozen_row[1] == f'{len(feed):,}'
+
+
+def test_the_hiding_section_skips_a_month_and_runs_the_others(reported):
+    text = section(reported.text, 3)
+
+    skipped = [line for line in text.splitlines() if '2026-09-01' in line]
+    assert skipped and 'skipped' in skipped[0]
+    assert '2026-10-01' in text and '2026-12-01' in text
+    assert not any('skipped' in line for line in text.splitlines() if '2026-10-01' in line)
+    pooled = [line for line in text.splitlines() if 'pooled' in line.lower() and line.startswith('|')]
+    assert len(pooled) == 1
+    verdict = re.search(r'^Verdict: \*\*(.+?)\*\*', text, flags=re.MULTILINE)
+    assert verdict is not None
+    assert verdict.group(1) in ('hiding helps', 'no', "can't tell")
+
+
+def test_the_list_section_counts_the_tickers_with_no_row(reported):
+    # NVDA fires and has no row in lottery_ticker_stats.
+    text = section(reported.text, 1)
+
+    assert 'Tickers with no row: 1. Under the new rule' in text
+    no_row = reported.list[reported.list['state_refit_new'] == 'shown (no row)']
+    assert no_row['ticker'].tolist() == ['NVDA']
+
+
+FEED_BONUS = {1: -5, 2: -2, 3: 0, 4: 3, 5: 5}  # the feed's inversion bonus by quintile
+
+
+def test_the_feed_numbers_are_the_tiers_of_each_lists_quintiles(reported):
+    # By hand, from the written files: the feed's last fire of each contract a
+    # day; qas is the score (14 on every fire) plus the quintile's bonus; tier 1
+    # from 16, tier 2 from 12; a quintile of 1 or 2 hides the row.
+    sessions = sorted(REPORT_DAYS)[-study.FEED_SESSIONS:]
+    feed = pd.concat([study.feed_rows(reported.written[d].fires) for d in sessions])
+    listing = reported.list.set_index('ticker')
+    table = {r[0]: r for r in table_after(section(reported.text, 2), '| list')[1:]}
+    names = {
+        'frozen (now)': 'now',
+        "refit, today's values": 'refit_stored',
+        'refit, new rule': 'refit_new',
+        'refit, new rule, entry at the ask': 'refit_new_ask',
+    }
+    seen = set()
+    for label, kind in names.items():
+        hidden = tier1 = tier2 = 0
+        for ticker in feed['underlying_symbol']:
+            state = listing.loc[ticker, f'state_{kind}']
+            quintile = listing.loc[ticker, f'quintile_{kind}']
+            rated = None if state == 'shown (no row)' or quintile == '' else int(quintile)
+            if rated in (1, 2):
+                hidden += 1
+                continue
+            qas = 14 + FEED_BONUS.get(rated, 0)
+            tier1 += qas >= 16
+            tier2 += 12 <= qas < 16
+        row = table[label]
+        assert row[1] == f'{len(feed):,}'
+        assert row[2] == f'{hidden:,} ({hidden / len(feed):.1%})'
+        assert row[3] == f'{tier1 / len(sessions):.1f}'
+        assert row[4] == f'{tier2 / len(sessions):.1f}'
+        seen.add((hidden, tier1, tier2))
+    assert len(seen) > 1  # the lists differ on this world, so the check can tell them apart
+
+
+def test_a_ticker_with_no_row_has_no_quintile_in_the_feed():
+    feed = pd.DataFrame(
+        {
+            'id': [1, 2, 3],
+            'date': [DAY] * 3,
+            'underlying_symbol': pd.Series(['ROW', 'NOROW', 'LOW'], dtype='str'),
+            'score': pd.array([14, 14, 14], dtype='Int64'),
+            'direction_gated': [False] * 3,
+        }
+    )
+    rated = {'ROW': 5, 'NOROW': 5, 'LOW': 1}
+    lists = dict.fromkeys(('now', 'stored', 'new', 'new_ask'), rated)
+    slim = study._empty_part(DAY, None, None, 0.0).slim
+
+    lines = study._feed_section(
+        feed, [DAY], lists, {'ROW', 'LOW'}, rated, slim,
+        {'tier1_min_score': 16, 'tier2_min_score': 12},
+    )
+
+    frozen = next(line for line in lines if line.startswith('| frozen'))
+    row = [c.strip() for c in frozen.strip('|').split('|')]
+    # ROW: qas 14 + 5 = 19, tier 1. NOROW has no row, so no bonus: qas 14, tier 2. LOW is hidden.
+    assert row[1:] == ['3', '1 (33.3%)', '1.0', '1.0']
+
+
+def test_a_feed_with_no_rows_says_so():
+    feed = pd.DataFrame(
+        {'id': [], 'date': [], 'underlying_symbol': [], 'score': [], 'direction_gated': []}
+    )
+    slim = study._empty_part(DAY, None, None, 0.0).slim
+
+    lines = study._feed_section(
+        feed, [DAY], {}, set(), {}, slim, {'tier1_min_score': 16, 'tier2_min_score': 12}
+    )
+
+    assert 'No feed rows in the last 1 sessions.' in lines
+
+
+def test_a_tested_month_is_rebuilt_from_the_files(reported):
+    # The new rule's list as of 2026-10-01 00:00 CT, from per_fire and the
+    # fires files; the month's first entries split by it; the table's line.
+    month_start = '2026-10-01'
+    fires = []
+    for day in REPORT_DAYS:
+        frame = reported.written[day].fires.copy()
+        new = pd.read_parquet(study.per_fire_path(reported.out_dir, day)).set_index('id')['pct']
+        frame['new'] = frame['id'].map(new)
+        fires.append(frame)
+    fires = pd.concat(fires, ignore_index=True)
+    stats = report_stats_frame()
+    rows = set(stats['ticker'])
+    frozen = {t: None if pd.isna(q) else int(q) for t, q in zip(stats['ticker'], stats['inversion_quintile'], strict=True)}
+    listed = study.refit_list(fires, 'new', pd.Timestamp(month_start, tz=CT), frozen, rows)
+    hidden = {t for t, q in listed.items() if t in rows and q in (1, 2)}
+    assert hidden  # the world hides someone, or the line would test nothing
+    diffs, hidden_means, shown_means = [], [], []
+    for day in REPORT_OCTOBER:  # every October day is inside the 21 days from the 1st
+        entries = study.first_entries(reported.written[day].fires)
+        new = pd.read_parquet(study.per_fire_path(reported.out_dir, day)).set_index('id')['pct']
+        entries['pct'] = entries['id'].map(new)
+        entries = entries[entries['pct'].notna()]
+        is_hidden = entries['underlying_symbol'].isin(hidden)
+        if is_hidden.any() and not is_hidden.all():
+            hidden_means.append(entries.loc[is_hidden, 'pct'].mean())
+            shown_means.append(entries.loc[~is_hidden, 'pct'].mean())
+            diffs.append(hidden_means[-1] - shown_means[-1])
+    mean, low, high = t_interval(diffs)
+    line = next(
+        r for r in table_after(section(reported.text, 3), '| month start') if r[0] == month_start
+    )
+
+    assert line[1:6] == [
+        str(len(diffs)),
+        f'{np.mean(hidden_means):+.1f}%',
+        f'{np.mean(shown_means):+.1f}%',
+        f'{mean:+.1f}%',
+        f'{low:+.1f}% to {high:+.1f}%',
+    ]
+
+
+def test_the_numbers_section_has_a_table_for_each_window_and_block(reported):
+    text = section(reported.text, 4)
+
+    for heading in (
+        '### Tune window',
+        '### Confirm window',
+    ):
+        assert heading in text
+    assert text.count('Entries every method prices') == 2
+    methods = [
+        'chosen settings',
+        'defaults',
+        "today's stored value",
+        "today's exit times, sold at the bid",
+        'hold to the close',
+        'sell after 30 minutes',
+    ]
+    tune = table_after(text, '### Tune window')
+    assert [r[0] for r in tune[1:]] == methods  # no ask lines in the tune window
+    confirm = table_after(text, '### Confirm window')
+    assert [r[0] for r in confirm[1:]] == [
+        *methods, 'chosen settings, entry at the ask', 'defaults, entry at the ask'
+    ]
+    assert tune[0][1:] == [
+        'entries', 'mean', 'median', 'share at +50% or better', 'median minutes held',
+        'share of signals with no later quote', 'day score',
+    ]
+    assert 'without a value' in text  # what the ask lines leave unpriced
+
+
+def test_the_numbers_for_the_chosen_settings_are_what_tune_scored(reported):
+    # The tune window's day score for the chosen settings is the score tune chose it by.
+    choice = json.loads((reported.out_dir / 'choice.json').read_text(encoding='utf-8'))
+    rows = table_after(section(reported.text, 4), '### Tune window')
+    chosen = next(r for r in rows if r[0] == 'chosen settings')
+
+    assert float(chosen[-1]) == pytest.approx(choice['score'], abs=0.005)
+
+
+def test_the_numbers_for_each_method_in_the_confirm_window_are_recomputed_from_the_files(reported):
+    choice = json.loads((reported.out_dir / 'choice.json').read_text(encoding='utf-8'))
+    chosen = enrich.ExitSettings(**{k: v for k, v in choice.items() if k != 'score'})
+    pct = {'chosen settings': [], 'defaults': [], "today's stored value": []}
+    for day in REPORT_SEPTEMBER + REPORT_OCTOBER + REPORT_DECEMBER:
+        entries = study.first_entries(reported.written[day].fires)
+        inputs, _ = study.prepare_day(reported.out_dir, day, entries)
+        pct['chosen settings'] += study.price(inputs, chosen)['pct'].tolist()
+        pct['defaults'] += study.price(inputs, THE_DEFAULTS)['pct'].tolist()
+        pct["today's stored value"] += entries['realized_flow_inversion_pct'].tolist()
+    rows = {r[0]: r for r in table_after(section(reported.text, 4), '### Confirm window')[1:]}
+
+    for name, values in pct.items():
+        seen = pd.Series(values, dtype='float64').dropna()
+        assert rows[name][1] == f'{len(seen):,}'
+        assert rows[name][2] == f'{seen.mean():+.1f}%'
+        assert rows[name][3] == f'{seen.median():+.1f}%'
+        assert rows[name][4] == f'{(seen >= 50).mean():.1%}'
+
+
+def test_the_blanking_section_has_a_line_a_day(reported):
+    text = section(reported.text, 5)
+
+    lines = [line for line in text.splitlines() if re.match(r'^\| 2026-\d\d-\d\d ', line)]
+    assert sorted(line.split('|')[1].strip() for line in lines) == sorted(REPORT_DAYS)
+    assert 'no day is above 5%' in text.lower() or 'refused' in text.lower()
+
+
+def test_a_day_above_five_percent_comes_first_in_the_blanking_section(reporting):
+    # Three of October 1st's twelve fires have a stored value and no contract in
+    # the tape: a quarter of the day's values would go.
+    day = '2026-10-01'
+    fires = reporting.written[day].fires.copy()
+    held = fires[fires['realized_flow_inversion_pct'].notna()].index[:3]
+    fires.loc[held, 'option_chain_id'] = 'NOT-IN-THE-TAPE'
+    study.write_parquet_atomic(fires, study.fires_path(reporting.out_dir, day))
+
+    assert reporting.run() == 0
+
+    lines = [line for line in section(reporting.text(), 5).splitlines() if re.match(r'^\| 2026-', line)]
+    assert lines[0].split('|')[1].strip() == day
+    assert 'refused' in lines[0]
+    held = int(fires['realized_flow_inversion_pct'].notna().sum())
+    cells = [c.strip() for c in lines[0].strip().strip('|').split('|')]
+    assert cells == [day, f'{held:,}', '3', f'{3 / held:.1%}', 'refused']
+    assert 'refused' not in ''.join(lines[1:])
+    assert [line.split('|')[1].strip() for line in lines[1:]] == sorted(
+        d for d in REPORT_DAYS if d != day
+    )
+
+
+def test_every_per_fire_file_lists_the_fires_a_left_out_reason_covers(reporting):
+    day = '2026-10-02'
+    fires = reporting.written[day].fires.copy()
+    fires.loc[0, 'option_chain_id'] = 'NOT-IN-THE-TAPE'
+    fires.loc[1, 'entry_price'] = 0.0
+    fires.loc[2, 'underlying_symbol'] = 'ZZZ'  # no net flow for it
+    study.write_parquet_atomic(fires, study.fires_path(reporting.out_dir, day))
+
+    assert reporting.run() == 0
+
+    got = pd.read_parquet(study.per_fire_path(reporting.out_dir, day))
+    assert got['id'].tolist() == fires['id'].tolist()
+    assert got['status'].iloc[:3].tolist() == ['no_chain', 'bad_entry', 'input_missing']
+    assert got['pct'].iloc[:3].isna().all()
+    assert got['pct'].iloc[3:].notna().sum() >= 6
+
+
+def test_a_missing_reference_file_stops_the_report_and_names_it(reporting, capsys):
+    for name in ('choice.json', 'ticker_stats.parquet', 'feed_cutoffs.json'):
+        path = reporting.out_dir / name
+        saved = path.read_bytes()
+        path.unlink()
+
+        assert reporting.run() == 1
+
+        err = capsys.readouterr().err
+        assert name in err
+        assert not (reporting.out_dir / 'report.md').exists()
+        path.write_bytes(saved)
+
+
+def test_a_choice_missing_a_setting_stops_the_report_and_names_the_setting(reporting, capsys):
+    path = reporting.out_dir / 'choice.json'
+    choice = json.loads(path.read_text(encoding='utf-8'))
+    del choice['drop_ratio']
+    path.write_text(json.dumps(choice), encoding='utf-8')
+
+    assert reporting.run() == 1
+
+    assert 'drop_ratio' in capsys.readouterr().err
+    assert not (reporting.out_dir / 'report.md').exists()
+
+
+def test_a_choice_from_other_data_stops_the_report(reporting, capsys):
+    # tune scored the chosen settings so; the tune window now scores them otherwise.
+    path = reporting.out_dir / 'choice.json'
+    choice = json.loads(path.read_text(encoding='utf-8'))
+    choice['score'] = choice['score'] + 0.5
+    path.write_text(json.dumps(choice), encoding='utf-8')
+
+    assert reporting.run() == 1
+
+    err = capsys.readouterr().err
+    assert 'run tune again' in err
+    assert not (reporting.out_dir / 'report.md').exists()
+
+
+def test_a_day_it_cannot_read_stops_the_report_and_names_every_such_day(reporting, capsys):
+    (reporting.out_dir / 'report.md').write_text('the report of an earlier run', encoding='utf-8')
+    study.tape_path(reporting.out_dir, '2026-09-10').unlink()
+    study.fires_path(reporting.out_dir, '2026-10-05').write_bytes(b'not parquet: SECRET-TEXT')
+
+    assert reporting.run() == 1
+
+    captured = capsys.readouterr()
+    assert '2026-09-10 FAILED: FileNotFoundError' in captured.err
+    assert '2026-10-05 FAILED: ArrowInvalid' in captured.err
+    assert 'SECRET-TEXT' not in captured.out + captured.err
+    # No new report: a report missing a day would mislead.
+    assert reporting.text() == 'the report of an earlier run'
+    assert not (reporting.out_dir / 'list.csv').exists()
+
+
+def test_report_with_no_fires_files_stops(reporting, tmp_path, capsys):
+    bare = tmp_path / 'bare'
+    bare.mkdir()
+    for name in ('choice.json', 'ticker_stats.parquet', 'feed_cutoffs.json'):
+        shutil.copy(reporting.out_dir / name, bare / name)
+
+    assert study.main(['--out-dir', str(bare), 'report']) == 1
+
+    assert 'no fires file' in capsys.readouterr().err
+    assert not (bare / 'report.md').exists()
+
+
+def test_a_failed_report_write_leaves_no_half_file(reporting, monkeypatch):
+    def half_a_file(self, text, *args, **kwargs):
+        self.write_bytes(b'# half')
+        raise OSError('disk full')
+
+    monkeypatch.setattr(Path, 'write_text', half_a_file)
+
+    with pytest.raises(OSError, match='disk full'):
+        reporting.run()
+
+    assert not list(reporting.out_dir.glob('report.md*'))
+
+
+def test_report_holds_one_days_inputs_at_a_time(reporting, monkeypatch):
+    alive_when_asked: list[int] = []
+    handed_out: list[weakref.ref] = []
+    real = study.prepare_loaded
+
+    def spy(day, fires, chains, flows):
+        gc.collect()
+        alive_when_asked.append(sum(ref() is not None for ref in handed_out))
+        inputs, skipped = real(day, fires, chains, flows)
+        if inputs:
+            handed_out.append(weakref.ref(inputs[0]))
+        return inputs, skipped
+
+    monkeypatch.setattr(study, 'prepare_loaded', spy)
+
+    assert reporting.run() == 0
+
+    assert len(alive_when_asked) == len(REPORT_DAYS)
+    assert set(alive_when_asked) == {0}
+
+
+def test_report_prepares_each_day_once(reporting, monkeypatch):
+    # One preparation serves the per-fire file, the list's ask prices and every
+    # method of the numbers.
+    calls: list[str] = []
+    real = study.prepare_loaded
+
+    def spy(day, fires, chains, flows):
+        calls.append(day)
+        return real(day, fires, chains, flows)
+
+    monkeypatch.setattr(study, 'prepare_loaded', spy)
+
+    assert reporting.run() == 0
+
+    assert sorted(calls) == sorted(REPORT_DAYS)
+
+
+def test_report_is_a_local_command():
+    assert 'report' in study._LOCAL_COMMANDS
+    assert 'report' not in study._COMMANDS
+    assert 'verify' not in study._LOCAL_COMMANDS
+
+
+# ── verify: Neon against the per-fire files ─────────────────────────────────
+
+VERIFY_DAY = '2026-05-20'
+
+
+def expected_rows(rows: list[tuple[int, str, float | None]]) -> pd.DataFrame:
+    """A per-fire file's rows: (id, status, value)."""
+    return pd.DataFrame(
+        {
+            'id': pd.Series([r[0] for r in rows], dtype='int64'),
+            'pct': pd.Series([np.nan if r[2] is None else r[2] for r in rows], dtype='float64'),
+            'status': pd.Series([r[1] for r in rows], dtype='str'),
+            'signal_ts': pd.Series([pd.NaT] * len(rows), dtype='datetime64[us, UTC]'),
+            'exit_ts': pd.Series([pd.NaT] * len(rows), dtype='datetime64[us, UTC]'),
+        }
+    )
+
+
+def neon_state(fire_id: int, value: float | None, source: str | None, version: int | None):
+    """A lottery_finder_fires row as `verify` selects it from Neon (the fake
+    returns the whole row in _FIRES_SQL's order; verify reads four columns)."""
+    row = list(fire(fire_id, 'TSLA', f'C{fire_id}', 'C', day=VERIFY_DAY))
+    row[13] = None if value is None else Decimal(f'{value:.4f}')
+    row[14], row[15] = source, version
+    return tuple(row)
+
+
+@pytest.fixture
+def verifying(monkeypatch, tmp_path):
+    """`main(['verify', ...])` with the connection replaced and the clock at
+    10:00 CT. A day's expected rows and its Neon rows are set with `set_day`."""
+    helpers = study._load_helpers()
+    env_file = tmp_path / 'env.local'
+    db = FakeDb()
+    plumbing = SimpleNamespace(
+        db=db,
+        out_dir=tmp_path / 'out',
+        connect=mock.Mock(side_effect=db.connect),
+        load_env=mock.Mock(),
+        resolve=mock.Mock(return_value=env_file),
+    )
+    monkeypatch.setattr(helpers, 'resolve_env_file', plumbing.resolve)
+    monkeypatch.setattr(helpers, 'load_env_local', plumbing.load_env)
+    monkeypatch.setattr(helpers, 'connect_neon', plumbing.connect)
+    freeze_clock(monkeypatch, datetime(2026, 12, 9, 10, 0, tzinfo=CT))
+
+    def set_day(day: str, expected: list[tuple[int, str, float | None]], neon_rows: list[tuple]):
+        study.write_parquet_atomic(expected_rows(expected), study.per_fire_path(plumbing.out_dir, day))
+        db.fires[day] = neon_rows
+
+    plumbing.set_day = set_day
+    plumbing.run = lambda *days: study.main(
+        ['--out-dir', str(plumbing.out_dir), 'verify', '--dates', *days]
+    )
+    return plumbing
+
+
+# The right states in Neon for each kind of fire, and the wrong ones.
+GOOD_PRICED = [(12.5, 'fulltape', 2), (12.509, 'fulltape', 2), (12.491, 'fulltape', 2)]
+BAD_PRICED = [
+    (12.52, 'fulltape', 2),  # more than 0.01 points away
+    (12.48, 'fulltape', 2),
+    (None, 'fulltape', 2),  # blank where a value belongs
+    (12.5, 'fulltape', 1),  # the old version
+    (12.5, None, None),  # untouched by the recompute
+    (12.5, 'bot_eod', 2),  # another source
+    (12.5, 'fulltape', 3),  # not the recompute's version
+]
+GOOD_UNDEFINED = [(None, 'fulltape', 2)]
+BAD_UNDEFINED = [
+    (12.5, 'fulltape', 2),  # an old-rule value survived
+    (None, 'fulltape', 1),  # not recomputed
+    (None, None, None),
+    (None, 'fulltape', None),
+    (None, 'bot_eod', 2),
+]
+GOOD_MISSING = [(12.5, 'fulltape', 1), (None, None, None), (3.0, 'bot_eod', None), (None, 'fulltape', 1)]
+BAD_MISSING = [(12.5, 'fulltape', 2), (None, 'fulltape', 2)]
+
+VERIFY_KINDS = [
+    pytest.param('sold', 12.5, GOOD_PRICED, BAD_PRICED, id='sold'),
+    pytest.param('held_no_signal', -30.0, [(-30.0, s, v) for _, s, v in GOOD_PRICED],
+                 [(-30.0 if x is not None else None, s, v) for x, s, v in BAD_PRICED[2:]]
+                 + [(-29.0, 'fulltape', 2)], id='held_no_signal'),
+    pytest.param('held_no_quote', 5.0, [(5.0, 'fulltape', 2)], [(5.0, 'fulltape', 1), (None, 'fulltape', 2)],
+                 id='held_no_quote'),
+    pytest.param('no_chain', None, GOOD_UNDEFINED, BAD_UNDEFINED, id='no_chain'),
+    pytest.param('bad_entry', None, GOOD_UNDEFINED, BAD_UNDEFINED, id='bad_entry'),
+    pytest.param('no_usable_quote', None, GOOD_UNDEFINED, BAD_UNDEFINED, id='no_usable_quote'),
+    pytest.param('input_missing', None, GOOD_MISSING, BAD_MISSING, id='input_missing'),
+]
+
+
+@pytest.mark.parametrize(('status', 'value', 'good', 'bad'), VERIFY_KINDS)
+def test_verify_accepts_the_right_state_in_neon(verifying, capsys, status, value, good, bad):
+    for state in good:
+        verifying.set_day(VERIFY_DAY, [(7, status, value)], [neon_state(7, *state)])
+
+        assert verifying.run(VERIFY_DAY) == 0, state
+
+        out = capsys.readouterr().out
+        assert 'MISMATCH' not in out
+        assert f'{VERIFY_DAY} fires=1 ok=1' in out
+
+
+@pytest.mark.parametrize(('status', 'value', 'good', 'bad'), VERIFY_KINDS)
+def test_verify_fails_a_wrong_state_in_neon_and_names_the_fire(
+    verifying, capsys, status, value, good, bad
+):
+    for state in bad:
+        verifying.set_day(VERIFY_DAY, [(7, status, value), (8, 'sold', 1.0)], [
+            neon_state(7, *state), neon_state(8, 1.0, 'fulltape', 2)
+        ])
+
+        assert verifying.run(VERIFY_DAY) == 1, state
+
+        out = capsys.readouterr().out
+        assert f'MISMATCH {VERIFY_DAY} id=7 ({status})' in out, state
+        assert 'id=8' not in out  # the right one is not named
+        assert f'{VERIFY_DAY} fires=2 ok=1 mismatches=1' in out
+
+
+def test_verify_allows_exactly_a_hundredth_off_and_no_more(verifying, capsys):
+    verifying.set_day(VERIFY_DAY, [(7, 'sold', 12.5)], [neon_state(7, 12.5099, 'fulltape', 2)])
+    assert verifying.run(VERIFY_DAY) == 0
+    verifying.set_day(VERIFY_DAY, [(7, 'sold', 12.5)], [neon_state(7, 12.5101, 'fulltape', 2)])
+    assert verifying.run(VERIFY_DAY) == 1
+    assert study.VERIFY_TOLERANCE == 0.01
+
+
+def test_a_fire_inserted_since_the_extract_is_counted_not_failed(verifying, capsys):
+    verifying.set_day(VERIFY_DAY, [(7, 'sold', 12.5)], [
+        neon_state(7, 12.5, 'fulltape', 2), neon_state(99, None, None, None)
+    ])
+
+    assert verifying.run(VERIFY_DAY) == 0
+
+    out = capsys.readouterr().out
+    assert f'{VERIFY_DAY} fires=1 ok=1 new_since_extract=1' in out
+    assert 'MISMATCH' not in out
+
+
+def test_a_fire_neon_no_longer_has_is_a_mismatch(verifying, capsys):
+    verifying.set_day(VERIFY_DAY, [(7, 'sold', 12.5), (8, 'sold', 3.0)], [neon_state(7, 12.5, 'fulltape', 2)])
+
+    assert verifying.run(VERIFY_DAY) == 1
+
+    assert f'MISMATCH {VERIFY_DAY} id=8' in capsys.readouterr().out
+
+
+def test_verify_goes_through_every_date_and_exits_1_on_any_mismatch(verifying, capsys):
+    verifying.set_day('2026-05-20', [(7, 'sold', 12.5)], [neon_state(7, 12.5, 'fulltape', 2)])
+    verifying.set_day('2026-05-21', [(8, 'sold', 12.5)], [neon_state(8, 1.0, 'fulltape', 2)])
+    verifying.set_day('2026-05-22', [(9, 'sold', 12.5)], [neon_state(9, 12.5, 'fulltape', 2)])
+
+    assert verifying.run('2026-05-20', '2026-05-21', '2026-05-22') == 1
+
+    out = capsys.readouterr().out
+    assert '2026-05-20 fires=1 ok=1' in out
+    assert 'MISMATCH 2026-05-21 id=8' in out
+    assert '2026-05-22 fires=1 ok=1' in out
+    assert verifying.db.queries('lottery_finder_fires') == [('2026-05-20',), ('2026-05-21',), ('2026-05-22',)]
+    assert all(conn.closed for conn in verifying.db.connections)
+
+
+def test_verify_reads_and_never_writes(verifying):
+    verifying.set_day(VERIFY_DAY, [(7, 'sold', 12.5)], [neon_state(7, 12.5, 'fulltape', 2)])
+
+    assert verifying.run(VERIFY_DAY) == 0
+
+    # FakeCursor fails any statement that is not a SELECT; and only fires were read.
+    assert [sql for sql, _ in verifying.db.statements if 'FROM lottery_finder_fires' not in sql] == []
+    assert all(sql.lstrip().upper().startswith('SELECT') for sql, _ in verifying.db.statements)
+    assert all('UPDATE' not in sql.upper() and 'INSERT' not in sql.upper() for sql, _ in verifying.db.statements)
+
+
+def test_verify_refuses_overnight(verifying, monkeypatch, capsys):
+    freeze_clock(monkeypatch, datetime(2026, 12, 9, 22, 0, tzinfo=CT))
+    verifying.set_day(VERIFY_DAY, [(7, 'sold', 12.5)], [neon_state(7, 12.5, 'fulltape', 2)])
+
+    assert verifying.run(VERIFY_DAY) == 2
+
+    assert 'Neon sleeps' in capsys.readouterr().err
+    verifying.connect.assert_not_called()
+    verifying.resolve.assert_not_called()
+
+
+def test_verify_stops_when_neon_goes_to_sleep_mid_run(verifying, monkeypatch, capsys):
+    verifying.set_day('2026-05-20', [(7, 'sold', 12.5)], [neon_state(7, 12.5, 'fulltape', 2)])
+    verifying.set_day('2026-05-21', [(8, 'sold', 12.5)], [neon_state(8, 12.5, 'fulltape', 2)])
+    freeze_clock(
+        monkeypatch,
+        datetime(2026, 12, 9, 17, 0, tzinfo=CT),  # main
+        datetime(2026, 12, 9, 17, 59, tzinfo=CT),  # before the first date
+        datetime(2026, 12, 9, 18, 0, tzinfo=CT),  # before the second, and after
+    )
+
+    assert verifying.run('2026-05-20', '2026-05-21') == 2
+
+    assert verifying.db.queries('lottery_finder_fires') == [('2026-05-20',)]
+    assert 'stopped before 2026-05-21' in capsys.readouterr().err
+
+
+def test_verify_names_a_database_error_by_its_class_only(verifying, capsys):
+    verifying.set_day(VERIFY_DAY, [(7, 'sold', 12.5)], [neon_state(7, 12.5, 'fulltape', 2)])
+    verifying.db.errors[VERIFY_DAY] = psycopg2.OperationalError(
+        'connection to postgresql://trader:hunter2@db.example.neon.tech/neondb lost'
+    )
+
+    assert verifying.run(VERIFY_DAY) == 1
+
+    captured = capsys.readouterr()
+    assert f'{VERIFY_DAY} FAILED: OperationalError' in captured.err
+    assert 'hunter2' not in captured.out + captured.err
+    assert 'postgresql://' not in captured.out + captured.err
+    assert all(conn.closed for conn in verifying.db.connections)
+
+
+def test_verify_never_shows_the_connection_text(verifying, capsys):
+    verifying.set_day(VERIFY_DAY, [(7, 'sold', 12.5)], [neon_state(7, 12.5, 'fulltape', 2)])
+    verifying.connect.side_effect = refuses_after_printing_the_dsn
+
+    assert verifying.run(VERIFY_DAY) == 1
+
+    err = assert_nothing_of_the_dsn_was_shown(capsys)
+    assert f'{VERIFY_DAY} FAILED: RuntimeError' in err
+
+
+def test_verify_names_a_date_with_no_per_fire_file(verifying, capsys):
+    assert verifying.run(VERIFY_DAY) == 1
+
+    err = capsys.readouterr().err
+    assert f'{VERIFY_DAY} FAILED: FileNotFoundError' in err
+    assert 'report' in err  # which command writes it
+
+
+def test_verify_wants_dates_and_dates_that_are_dates(verifying, capsys):
+    for argv in (['verify'], ['verify', '--dates'], ['verify', '--dates', '2026-5-20'],
+                 ['verify', '--dates', 'yesterday'], ['verify', '--dates', '2026-13-45'],
+                 ['verify', '--dates', DAY, '2026-02-30'], ['verify', '--dates', '20260520']):
+        with pytest.raises(SystemExit) as stop:
+            study.main(['--out-dir', str(verifying.out_dir), *argv])
+        assert stop.value.code == 2
+    verifying.connect.assert_not_called()
+
+
+def test_verify_without_an_env_file_exits_2(verifying, capsys):
+    verifying.resolve.return_value = None
+
+    assert verifying.run(VERIFY_DAY) == 2
+
+    assert 'pass --env-file' in capsys.readouterr().err
+    verifying.connect.assert_not_called()
+
+
+def test_verify_loads_the_env_file_it_resolved(verifying):
+    verifying.set_day(VERIFY_DAY, [(7, 'sold', 12.5)], [neon_state(7, 12.5, 'fulltape', 2)])
+
+    assert verifying.run(VERIFY_DAY) == 0
+
+    verifying.load_env.assert_called_once_with(verifying.resolve.return_value)
