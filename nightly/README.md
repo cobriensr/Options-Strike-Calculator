@@ -591,6 +591,14 @@ the last session that has no row in `interval_ba_tape_days`, and works them newe
 
 - A day with no tape in R2 yet waits (`days_waiting_tape`, no alert); the step works it
   once the tape lands.
+- A day with no tape that the tape job marked unavailable (UW never posted it; the marker
+  is `fulltape/_unavailable/<day>.json`, and the tape job already sent its own warning
+  when it wrote it) is skipped and counted in `days_unavailable`, with one info line and no
+  alert. It gets no `interval_ba_tape_days` row, so if a tape ever lands for it (the marker
+  deleted and the day re-landed, or a tape put there by hand), the step works it. A tape in
+  R2 wins over a marker. The step lists the markers once, with one request, on a night a day
+  has no tape; if the listing fails it logs the exception class and treats every such day
+  as waiting, and the step does not fail.
 - For a landed day it downloads the tape to `/tmp/nightly/interval-ba`
   (`INTERVAL_BA_CACHE_DIR`, emptied when the step opens its reader, one day on disk at a
   time, each download held to 600 s by `FETCH_DEADLINE_SECONDS`, or to the step's deadline
@@ -721,7 +729,8 @@ days with none.
   longer reports the day, so its marker stays and the day keeps the old tape's
   corrections until someone deletes the marker by hand.
 - **To redo a day by hand**, delete its marker, then the next night's step works it (the
-  day must be landed in R2, or it waits):
+  day must be landed in R2, or it waits, or is skipped if the tape job marked it
+  unavailable):
 
   ```sql
   DELETE FROM interval_ba_tape_days WHERE day = '<day>';
@@ -729,8 +738,9 @@ days with none.
 
 **Counts and logs.** The counts are in the log line `step interval-ba-tape ...` and in the
 `counts` extra of the step alerts: `days_done`, `days_failed`, `days_left`,
-`days_waiting_tape`, `replay_days_written` (day files put and checked; a day whose heal
-then failed counts, since its file is in R2), `inserted`, `flags_changed`, `spot_filled`,
+`days_waiting_tape`, `days_unavailable` (no tape, and the tape job marked the day
+unavailable: skipped, not an alert), `replay_days_written` (day files put and checked; a
+day whose heal then failed counts, since its file is in R2), `inserted`, `flags_changed`, `spot_filled`,
 `root_label_mismatch` and `health_alerts` (days that sent a health alert, below). The log
 has one line per day, `interval-ba <day> <status> <non-zero counts> in <seconds>s`, where
 the status is `failed (<ExceptionClass>)`, else the health phrase, else `ok`. It never
@@ -1615,6 +1625,19 @@ threads (`INTERVAL_BA_DUCKDB_MEMORY`, `INTERVAL_BA_DUCKDB_THREADS`), spilling un
 read 8,000,000,000 bytes on Railway on 2026-11-25 (DuckDB reads `GB` as 10^9 bytes); a
 quarter is 2,000,000,000 bytes, under the 2000MiB cap (2,097,152,000 bytes) the spec sets.
 Re-derive it when the service's memory limit changes.
+
+Measured on Railway on 2026-12-10 (the step's first nights on full sessions):
+
+- **Time.** The step took 25 to 79 s a full session over the first 8 (2026-11-30 through
+  2026-12-09): 27.0, 25.2, 79.2, 40.0, 42.1, 37.0, 32.1 and 36.5 s. The half day
+  2026-11-27 took 26.6 s. The 2 GB / 2-thread cap costs no meaningful time.
+- **Memory during the step.** The container used about 2.0 to 3.0 GB while the step ran
+  (the 2026-12-01 and 2026-12-10 runs, 1-minute samples). DuckDB never spilled enough to
+  matter.
+- **The one to watch is not this step's.** The run's own peak comes earlier, from the tape
+  landing: 6.8 GB at 07:17 UTC on 2026-12-10, and a 7-day maximum of 7.44 GB, against the
+  service's 8 GB limit. That peak belongs to the tape landing, not to this step, which runs
+  well under it.
 
 ## Run it locally once
 

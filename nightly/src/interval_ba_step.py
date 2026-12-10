@@ -17,6 +17,13 @@ The work list:
   or raises before it, or the run is killed after the land) the next night's tape job no longer
   reports the day, and its marker stays until someone deletes it.
 - A day with no tape in R2 yet waits (`days_waiting_tape`). That is not an alert.
+- A day with no tape that the tape job marked unavailable (`fulltape/_unavailable/{day}.json`:
+  UW never posted it, which the tape job decides only on UW's own evidence and warns about when
+  it marks the day) is skipped and counted in `days_unavailable`, with one info line. No tape
+  will land for it, so it would otherwise wait every night for good. It gets no
+  `interval_ba_tape_days` row: if a tape does land (the marker deleted and the day re-landed,
+  or a tape put there by hand), the day is worked. A tape in R2 wins over the marker. The markers are listed once, only on a night a day has no tape; if that listing
+  fails (logged by class alone) every such day waits, as it did before the markers were read.
 - A day whose inserts were held (heal_day's `inserts_held`) keeps the marker heal_day wrote: a
   retry would hold again. Its health alert asks the owner to fix the settings or change the
   constants; deleting the marker then redoes the day.
@@ -61,7 +68,7 @@ a tape with no 0DTE rows, which is a broken tape and never a day with no alerts)
 the rest as `days_left`, after INTERVAL_BA_MAX_DAY_FAILURES failed days or with less than
 INTERVAL_BA_DAY_BUDGET_SECONDS left. Only the setup is not a day's: a failure of its connection,
 the marker delete or read, the reader, the research store or the tape listing propagates to
-`run_steps`.
+`run_steps`; the listing of the unavailable markers alone does not (see above).
 
 Health alerts: the StepResult carries one detail, which a failed day or days left would hide, so
 after each day commits `_report_health` sends at most one Sentry message for that day (level
@@ -109,6 +116,7 @@ from interval_ba_replay import (
     read_covering_settings,
     replay_day,
 )
+from r2_store import R2Store
 from research_store import ResearchStore
 from resources import connect_db, open_reader
 from steps import StepContext, StepResult
@@ -145,6 +153,7 @@ _COUNT_NAMES = (
     "days_failed",
     "days_left",
     "days_waiting_tape",
+    "days_unavailable",  # no tape, and the tape job marked the day unavailable: skipped
     "replay_days_written",  # day files put and verified; a day whose heal then failed counts
     *_DAY_COUNT_NAMES,
     "health_alerts",
@@ -216,15 +225,44 @@ def _heal_days(ctx: StepContext, days: Sequence[date], counts: dict[str, int]) -
     with open_reader(ctx.settings, INTERVAL_BA_CACHE_DIR) as reader:
         store = ResearchStore(ctx.settings)
         landed = reader.landed_days()
+        unavailable = _unavailable_days(ctx, days, landed)
         for position, day in enumerate(days):
             if _must_stop(ctx, counts):
                 counts["days_left"] = len(days) - position
                 return
             if day not in landed:
-                counts["days_waiting_tape"] += 1
-                log.info("interval-ba %s waiting for the tape", day.isoformat())
+                _skip_missing_tape(day, day in unavailable, counts)
                 continue
             _heal_one(ctx, reader, store, day, counts)
+
+
+def _unavailable_days(ctx: StepContext, days: Sequence[date], landed: set[date]) -> set[date]:
+    """The days the tape job marked unavailable in R2, listed only when a day of `days` has no
+    tape; empty otherwise.
+
+    The listing is a read of its own, so a failure of it (the client, the request) is not the
+    step's: it is logged by class alone, and the result is empty, which makes every day with no
+    tape wait, as it did before the markers were read.
+    """
+    if all(day in landed for day in days):
+        return set()
+    try:
+        return R2Store(ctx.settings).unavailable()
+    except Exception as exc:
+        # The class only: botocore's text carries the endpoint URL, which holds the R2 account id.
+        log.warning("interval-ba unavailable-day listing failed (%s)", type(exc).__name__)
+        return set()
+
+
+def _skip_missing_tape(day: date, unavailable: bool, counts: dict[str, int]) -> None:
+    """A day with no tape in R2: skipped, and counted as unavailable (the tape job marked it, no
+    tape will land) or as waiting (it may yet land). Neither is an alert."""
+    if unavailable:
+        counts["days_unavailable"] += 1
+        log.info("interval-ba %s marked unavailable by the tape job, skipped", day.isoformat())
+    else:
+        counts["days_waiting_tape"] += 1
+        log.info("interval-ba %s waiting for the tape", day.isoformat())
 
 
 def _must_stop(ctx: StepContext, counts: dict[str, int]) -> bool:

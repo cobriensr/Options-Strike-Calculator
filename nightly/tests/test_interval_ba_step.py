@@ -36,6 +36,7 @@ import pyarrow.parquet as pq
 import pytest
 import sentry_sdk
 from _tape_reader import FETCH_DEADLINE_SECONDS, TapeReader, TapeReadError
+from botocore.exceptions import EndpointConnectionError
 from moto import mock_aws
 from sentry_sdk.envelope import Envelope
 from sentry_sdk.transport import Transport
@@ -69,6 +70,7 @@ from interval_ba_replay import (
 )
 from monitoring import init_sentry, report_step
 from pipeline import STEPS
+from r2_store import R2Store
 from research_store import ResearchStore
 from steps import StepContext, StepOutcome, run_steps
 from tape_job import DayOutcome
@@ -101,6 +103,7 @@ COUNT_NAMES = {
     "days_failed",
     "days_left",
     "days_waiting_tape",
+    "days_unavailable",
     "replay_days_written",
     "inserted",
     "flags_changed",
@@ -266,9 +269,13 @@ class Night:
     duck: MagicMock
     store_class: MagicMock
     store: MagicMock
+    r2_class: MagicMock
+    r2: MagicMock
     cache_dir: Path
     # The days with an interval_ba_tape_days row.
     markers: set[date] = field(default_factory=set)
+    # The days the tape job marked unavailable in R2 (`R2Store.unavailable`).
+    unavailable_days: set[date] = field(default_factory=set)
     # What heal_day returns, or raises, for a day. Absent: a healthy plan.
     plans: dict[date, DayPlan | BaseException] = field(default_factory=dict)
     # What replay_day returns, or raises, for a day. Absent: _replay_of(day).
@@ -325,6 +332,8 @@ def night(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Night:
 
     store = create_autospec(ResearchStore, instance=True)
     store_class = create_autospec(ResearchStore, return_value=store)
+    r2 = create_autospec(R2Store, instance=True)
+    r2_class = create_autospec(R2Store, return_value=r2)
 
     n = Night(
         events=events,
@@ -343,9 +352,14 @@ def night(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Night:
         duck=duck,
         store_class=store_class,
         store=store,
+        r2_class=r2_class,
+        r2=r2,
         cache_dir=cache_dir,
         markers={BEFORE_WORK},
     )
+    # No event is logged for the listing: tests that compare the whole event sequence run with
+    # days waiting, and the listing is a read the sequence does not model.
+    r2.unavailable.side_effect = lambda: set(n.unavailable_days)
 
     def fake_replay(_con: object, _tape: str, day: date) -> Replay:
         events.append(f"replay {day}")
@@ -409,6 +423,7 @@ def night(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Night:
     monkeypatch.setattr(interval_ba_step, "replay_day", n.replay)
     monkeypatch.setattr(interval_ba_step, "heal_day", n.heal)
     monkeypatch.setattr(interval_ba_step, "ResearchStore", n.store_class)
+    monkeypatch.setattr(interval_ba_step, "R2Store", n.r2_class)
     # The day file is written under the cache directory; open_reader, which makes it, is patched.
     monkeypatch.setattr(interval_ba_step, "INTERVAL_BA_CACHE_DIR", cache_dir)
     monkeypatch.setattr(interval_ba_step.duckdb, "connect", n.duckdb_connect)
@@ -555,6 +570,152 @@ def test_day_without_tape_waits_without_alert(
     assert result.counts["days_left"] == 0
     capture_message.assert_not_called()
     capture_exception.assert_not_called()
+
+
+def test_a_day_uw_marked_unavailable_is_not_waited_on(
+    night: Night,
+    settings: Settings,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+    capture_message: MagicMock,
+    capture_exception: MagicMock,
+) -> None:
+    # The tape job marked the last session unavailable on an earlier night: UW never posted it,
+    # so no tape will land. The step skips it and counts it apart from the days that are early.
+    night.landed(WORK[:4])
+    night.unavailable_days = {WORK[4]}
+
+    with caplog.at_level(logging.INFO, logger="interval_ba_step"):
+        result = interval_ba_step.run(_ctx(settings, clock))
+
+    assert WORK[4] not in [c.args[0] for c in night.reader.fetch_day.call_args_list]
+    assert WORK[4] not in _days(night.events, "heal")
+    # No interval_ba_tape_days row: should a tape ever land for it, the day is worked.
+    assert WORK[4] not in night.markers
+    assert result.status == "ok"
+    assert result.counts["days_unavailable"] == 1
+    assert result.counts["days_waiting_tape"] == 0
+    assert (result.counts["days_done"], result.counts["days_left"]) == (4, 0)
+    # One read of the markers, from the store built for it with the run's settings.
+    night.r2_class.assert_called_once_with(settings)
+    night.r2.unavailable.assert_called_once_with()
+    skipped = [
+        r
+        for r in caplog.records
+        if r.name == "interval_ba_step" and WORK[4].isoformat() in r.getMessage()
+    ]
+    assert [(r.levelno, r.getMessage()) for r in skipped] == [
+        (logging.INFO, f"interval-ba {WORK[4]} marked unavailable by the tape job, skipped")
+    ]
+    # The tape job warned when it marked the day; the step adds no alert of its own.
+    capture_message.assert_not_called()
+    capture_exception.assert_not_called()
+
+
+def test_an_unmarked_day_without_a_tape_still_waits(
+    night: Night,
+    settings: Settings,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+    capture_message: MagicMock,
+    capture_exception: MagicMock,
+) -> None:
+    # A marker for some other day (one the step never works) must not take this day's place.
+    night.landed(WORK[:4])
+    night.unavailable_days = {BEFORE_WORK}
+
+    with caplog.at_level(logging.INFO, logger="interval_ba_step"):
+        result = interval_ba_step.run(_ctx(settings, clock))
+
+    assert WORK[4] not in _days(night.events, "heal")
+    assert result.status == "ok"
+    assert result.counts["days_waiting_tape"] == 1
+    assert result.counts["days_unavailable"] == 0
+    assert result.counts["days_done"] == 4
+    assert f"interval-ba {WORK[4]} waiting for the tape" in caplog.text
+    assert "unavailable" not in caplog.text
+    capture_message.assert_not_called()
+    capture_exception.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["client", "listing"])
+def test_the_unavailable_listing_failing_falls_back_to_waiting(
+    night: Night,
+    settings: Settings,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+    capture_message: MagicMock,
+    capture_exception: MagicMock,
+    stage: str,
+) -> None:
+    # Without the listing the step cannot tell a day UW never posted from one that is only
+    # early, so it does what it did before: the day waits. The read must not fail the step, and
+    # its failure is named by class alone (botocore's text carries the endpoint, which holds the
+    # R2 account id).
+    failure = EndpointConnectionError(endpoint_url="https://acct-1234.r2.cloudflarestorage.com")
+    night.landed(WORK[:4])
+    night.unavailable_days = {WORK[4]}
+    if stage == "client":
+        night.r2_class.side_effect = failure
+    else:
+        night.r2.unavailable.side_effect = failure
+
+    with caplog.at_level(logging.DEBUG):
+        result = interval_ba_step.run(_ctx(settings, clock))
+
+    assert WORK[4] not in _days(night.events, "heal")
+    assert result.status == "ok"
+    assert result.counts["days_waiting_tape"] == 1
+    assert result.counts["days_unavailable"] == 0
+    assert result.counts["days_done"] == 4
+    # Tried once for the night, not once for each day that waits.
+    assert night.r2_class.call_count == 1
+    warnings_ = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "interval_ba_step" and r.levelno >= logging.WARNING
+    ]
+    assert warnings_ == ["interval-ba unavailable-day listing failed (EndpointConnectionError)"]
+    assert f"interval-ba {WORK[4]} waiting for the tape" in caplog.text
+    assert "acct-1234" not in caplog.text
+    capture_message.assert_not_called()
+    capture_exception.assert_not_called()
+
+
+def test_a_day_with_both_a_tape_and_an_unavailable_marker_is_healed(
+    night: Night, settings: Settings, clock: Clock
+) -> None:
+    # The tape job never retries a marked day, so a tape lands beside a marker only if one is put
+    # in R2 by hand. Real data wins: the day is healed, never skipped. WORK[0] has no tape, which
+    # is what makes the step read the markers at all.
+    night.landed(WORK[1:])
+    night.unavailable_days = {WORK[0], WORK[4]}
+
+    result = interval_ba_step.run(_ctx(settings, clock))
+
+    night.r2.unavailable.assert_called_once_with()
+    assert _days(night.events, "heal") == [WORK[4], WORK[3], WORK[2], WORK[1]]
+    assert result.counts["days_done"] == 4
+    assert result.counts["days_unavailable"] == 1  # WORK[0] alone
+    assert result.counts["days_waiting_tape"] == 0
+
+
+def test_the_unavailable_markers_are_read_once_and_only_when_a_day_has_no_tape(
+    night: Night, settings: Settings, clock: Clock
+) -> None:
+    interval_ba_step.run(_ctx(settings, clock))  # every work day has its tape
+    night.r2_class.assert_not_called()
+
+    night.markers.difference_update(WORK)
+    night.landed(WORK[:2])  # three days now have none
+    night.unavailable_days = {WORK[3]}
+
+    result = interval_ba_step.run(_ctx(settings, clock))
+
+    night.r2_class.assert_called_once_with(settings)
+    night.r2.unavailable.assert_called_once_with()
+    assert result.counts["days_unavailable"] == 1
+    assert result.counts["days_waiting_tape"] == 2
 
 
 def test_relanded_day_marker_cleared_and_redone(
