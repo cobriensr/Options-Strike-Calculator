@@ -126,7 +126,7 @@ For the per-folder breakdown of `src/components/` and `src/utils/`, see the fold
                     ┌─── Schwab API (owner or guest; positions owner-only) ──────┐
                     │  /api/quotes → SPY, SPX, VIX, VIX1D, VIX9D, VVIX           │
                     │  /api/intraday → today OHLC + opening range                │
-                    │  /api/yesterday → prior 5 days SPX OHLC                    │
+                    │  /api/yesterday → yesterday's SPX OHLC                      │
                     │  /api/chain → live 0DTE option chain deltas                │
                     │  /api/history → historical 5-min candles                   │
                     │  /api/positions → live SPX 0DTE positions (owner)          │
@@ -199,7 +199,7 @@ SPY + VIX + Time ──→ useCalculation() ──→ results (strikes, premiums
 
 ## Key Design Patterns
 
-- **`useComputedSignals`**: Single hook that computes ALL derived signals (regime zone, DOW multipliers, delta ceilings, range thresholds, opening range, term structure + curve shape including hump detection, directional cluster multipliers with post-2020 weights, 5-day rolling Parkinson RV/IV ratio, price context, events). Feeds display components, Claude analysis context, and database writer from one source of truth. It composes three sub-hooks: `useRegimeClassification`, `useTermStructure` and `useRangeAnalysis`.
+- **`useComputedSignals`**: Single hook that computes ALL derived signals (regime zone, DOW multipliers, delta ceilings, range thresholds, opening range, term structure + curve shape including hump detection, directional cluster multipliers with post-2020 weights, Parkinson RV/IV ratio from yesterday's single-day range (the 5-day rolling estimate in `useRangeAnalysis` is not wired up: `App.tsx` never passes `livePriorDays`), price context, events). Feeds display components, Claude analysis context, and database writer from one source of truth. It composes three sub-hooks: `useRegimeClassification`, `useTermStructure` and `useRangeAnalysis`.
 - **Backtest isolation**: When `historySnapshot` exists, all volatility values (VIX1D, VIX9D, VVIX) come from historical data, never from live quotes. Prevents data contamination.
 - **Fire-and-forget snapshots**: `useSnapshotSave` sends snapshots via fetch with error-caught promises. UI never blocks on DB writes. Deduplication via `savedRef` + DB UNIQUE constraint. Live rows save only from a live-save browser (computers by default, phones and tablets off; a per-browser switch in the panel preferences overrides either way; turning that switch off counts as closing the app for the stall alert).
 - **Awaited analysis saves**: `/api/analyze` streams NDJSON, with keepalive pings while Claude runs. The analysis is saved with `await` before the final line is written and `res.end()` is called, because Vercel ends the function once the response finishes.
@@ -216,7 +216,7 @@ Core endpoints only. As of 2026-10-29, `api/` holds 92 endpoint files outside `_
 | ---------------------------- | ------------------------------------------------------------------- | ------------------------------------------- | --------------------- | ----------------------------------------- |
 | `GET /api/quotes`            | Schwab (`getQuotes`)                                                | Real-time SPY, SPX, VIX, VIX1D, VIX9D, VVIX | 60s                   | 5 min                                     |
 | `GET /api/intraday`          | Schwab (`priceHistory`, 5-min)                                      | Today's OHLC + 30-min opening range         | 2 min                 | 10 min                                    |
-| `GET /api/yesterday`         | Schwab (`priceHistory`, daily)                                      | Prior 5 days SPX OHLC for rolling RV        | 1 hour                | 1 day                                     |
+| `GET /api/yesterday`         | Schwab (`priceHistory`, daily)                                      | Yesterday's SPX OHLC for RV                 | 1 hour                | 1 day                                     |
 | `GET /api/chain`             | Schwab (`chains`, 0DTE)                                             | Live option chain with per-strike deltas    | 30s                   | 5 min                                     |
 | `GET /api/history`           | Schwab (`priceHistory`, 5-min SPX/VIX/VIX1D/VIX9D/VVIX)             | Historical candles for backtesting          | 120s (today/VIX gap)  | 5 min browser + 90 days Redis (past days) |
 | `GET /api/movers`            | Schwab (`movers`)                                                   | Market movers                               | 2 min                 | 10 min                                    |

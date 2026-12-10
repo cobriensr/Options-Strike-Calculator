@@ -152,8 +152,9 @@ The core decision tool. Given today's VIX, entry time, and historical range data
 
 ### Realized vs Implied Volatility
 
-- 5-day rolling Parkinson RV: `rollingParkinsonRV()` averages Parkinson variance across the last 5 completed trading days then takes sqrt — more stable than single-day estimate. Formula per day: `σ² = (1/(4·ln2)) × ln(H/L)²`; annualized via `× 252`
-- RV/IV ratio: Compares rolling RV against today's IV (VIX1D preferred, VIX × 1.15 fallback)
+- Single-day Parkinson RV: `parkinsonRV()` uses yesterday's high and low. `σ² = (1/(4·ln2)) × ln(H/L)²`, annualized via `× 252`. This is what production runs.
+- The 5-day rolling estimate is not wired up. `rollingParkinsonRV()` in `useRangeAnalysis` averages the Parkinson variance across the last 5 completed trading days, then takes the square root, but it runs only when `livePriorDays` holds two or more days, and `App.tsx` never passes `livePriorDays`. `/api/yesterday` already returns a `priorDays` array for it that the client doesn't read.
+- RV/IV ratio: Compares yesterday's single-day RV against today's IV (VIX1D preferred, VIX × 1.15 fallback)
 - Classification: < 0.8 = IV Rich (favorable for selling), 0.8–1.2 = Fair Value, > 1.2 = IV Cheap (unfavorable)
 
 ### Opening Range Check
@@ -626,7 +627,7 @@ As of 2026-10-29:
 3. **Fat-tail kurtosis is stepped, not continuous**: The VIX-dependent kurtosis factor (`getKurtosisFactor(vix)`) uses five discrete VIX bands (put tail 1.8× at VIX < 15 → 4.0× at VIX 30+; call tail 1.2× → 3.0×). Real kurtosis varies continuously and by time of day. A smoothly interpolated kurtosis curve would be more accurate.
 4. **Convex skew exponent is static**: The 1.35 put convexity is empirically reasonable for typical VIX 15-25 days. On extreme fear days (VIX 35+), real put skew can be significantly steeper. The chain endpoint shows actual per-strike IV for comparison.
 5. **Theoretical vs market premiums**: Black-Scholes assumes continuous hedging; real prices include bid/ask spreads
-6. **Parkinson RV estimator**: Uses a 5-day rolling window of daily high-low ranges. Smoother than single-day, but still sensitive to outlier days. A longer window (10-20 days) or GARCH-based estimator could improve stability.
+6. **Parkinson RV estimator**: Production uses yesterday's single high-low range, so one outlier day moves it a lot. A 5-day rolling estimate exists in `useRangeAnalysis` but is not wired up (`App.tsx` never passes `livePriorDays`). Wiring it, a longer window (10-20 days) or a GARCH-based estimator could improve stability.
 7. **Chart analysis limitations**: Claude reads the two Periscope screenshots visually, so per-strike gamma and charm magnitudes are estimates from bar lengths. Flow data (Market Tide, Net Flow, ETF Tide and others) arrives as exact API values. Image quality affects accuracy.
 8. **Backtest limitations**: historical per-strike dealer exposure exists only from when collection began (GEXBot captures and 10-minute Periscope snapshots). Screenshots used in past analyses are point-in-time.
 9. **Database coverage**: VIX1D data available from May 2022 only; earlier outcomes have VIX close but not VIX1D close

@@ -73,7 +73,7 @@ Panels (in [src/components/](../src/components/)) are grouped here by purpose, n
 | `VIXRangeAnalysis`    | Historical range + survival heatmap                               | `src/data/vixRangeStats.ts` (static)                                |
 | `VolatilityCluster`   | Yesterday's range percentile → today's expected range multiplier  | `/api/yesterday` (Schwab) + computed                                |
 | `OpeningRangeCheck`   | First-30-min consumption signal (GREEN / MODERATE / RED)          | `/api/intraday` (Schwab)                                            |
-| `RvIvCard`            | 5-day rolling Parkinson RV / IV ratio                             | `/api/yesterday` (Schwab) + VIX1D                                   |
+| `RvIvCard`            | Yesterday's single-day Parkinson RV / IV ratio                    | `/api/yesterday` (Schwab) + VIX1D                                   |
 | `PreTradeSignals`     | Compact cards — RV/IV, overnight gap, move breadth                | Multiple sources composed                                           |
 | `EventDayWarning`     | FOMC / CPI / NFP / GDP banners + dynamic economic events          | Static calendar + `/api/events` (FRED + Finnhub)                    |
 | `DealerRegimeTile`    | Dealer net-gamma posture                                          | `/api/dealer-regime` (Unusual Whales)                               |

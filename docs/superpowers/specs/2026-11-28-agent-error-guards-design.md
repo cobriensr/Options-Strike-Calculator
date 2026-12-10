@@ -99,7 +99,7 @@ These are comment-only edits with no behavior change, so no test is needed. Wiri
 
 Files: `api/_lib/lottery-finder.ts`, `api/__tests__/lottery-finder.test.ts`, `api/_lib/silent-boom.ts` and `api/__tests__/silent-boom.test.ts`.
 
-The steps below name `detectChainFires`. Do the same for `detectSilentBoomFires`, which has the same optional `priorLastFireMs`; its cron and all three replays already pass it.
+The steps below name `detectChainFires`, whose cooldown is 5 minutes. Do the same for `detectSilentBoomFires`, which has the same optional `priorLastFireMs`; its cron and all three replays already pass it. Its cooldown is 60 minutes (`cooldownBuckets` 12, one bucket 5 minutes), so its seed tests use 60 where step 1 says 5.
 
 1. Tests first. Add direct unit tests of `detectChainFires`'s seed:
    - A `priorLastFireMs` less than 5 minutes before a trigger suppresses that fire.
@@ -241,7 +241,7 @@ Each question has a default, and work proceeds on the default unless the owner o
 
 1. **The `db.ts` facade cycle.** Default: baseline the five files (P5c step 3) and leave the structure alone. The alternative is to extract `getDb` and `withDbRetry` into a leaf module that `db.ts` re-exports, re-pointing the `db.js` mocks of the tests that load a real sibling under that mock. That is its own task.
 2. **The auth cycle.** Default: fix it as in P5a, with no logic change and a security review. The alternative is to baseline it like the `db` group.
-3. **The `.mjs` production writers (owner).** Default: waive them with reasons in P4 and leave them as they are. That waives 71 `.mjs` candidates, 37 of which write production directly, so under the default P4 mostly stops *new* unchecked writers. The alternatives are porting them to TypeScript (the owner's 2026-11-13 preference, but separate, larger work) or `// @ts-check` with `checkJs` as a lighter step.
+3. **The `.mjs` production writers (owner).** Default: waive them with reasons in P4 and leave them as they are. That waives 56 `.mjs` candidates (`scripts/_lib/unchecked-writers-waivers.json` has 57 entries: these 56 and one `.ts`). Of the 56, 40 are candidates on their own text (34 by a write keyword, 6 only by a value import from `api/` or `src/`) and 16 only by importing another candidate. Under the default, P4 mostly stops *new* unchecked writers. The alternatives are porting them to TypeScript (the owner's 2026-11-13 preference, but separate, larger work) or `// @ts-check` with `checkJs` as a lighter step.
 4. **Cancel awareness for live `ws_option_trades`.** Default: no change. Cancels are about 1e-5 of prints, and the tape-based outcome columns already use the tape's flags. The alternative is a nightly step that sets `canceled = TRUE` on the two retained sessions from the tape's canceled ids. That would not help live detection.
 5. **Replay consolidation.** Default: it stays with plan 2026-10-29, phases B5, E1 and E5. This spec doesn't build it.
 
@@ -249,4 +249,4 @@ Each question has a default, and work proceeds on the default unless the owner o
 
 - **T1, test runtime.** The P5c graph build and the P4 scan and `createProgram` run in a `beforeAll` with a 300 s timeout; the test bodies only assert. They take about 1 s idle, but commit `8e3e8c13b` measured the same kind of work going from 0.6 s to 19 s in a loaded gate, past the scripts config's 15 s `testTimeout`.
 - **Waiver reasons** are at least 10 characters.
-- **The cooldown under test** is the detector's existing 5-minute cooldown. The seed tests use it and don't redefine it.
+- **The cooldowns under test** are the detectors' existing ones: 5 minutes for `detectChainFires` (`LOTTERY_SPEC_V4.cooldownMin`) and 60 minutes for `detectSilentBoomFires` (`cooldownBuckets` 12 of 5 minutes each). The seed tests use them and don't redefine them.
