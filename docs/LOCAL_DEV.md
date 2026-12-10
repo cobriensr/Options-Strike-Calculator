@@ -82,7 +82,17 @@ curl -X POST http://localhost:3000/api/journal/migrate \
   -b "sc-owner=$OWNER_SECRET"
 ```
 
-Migrations live in [api/\_lib/db-migrations.ts](../api/_lib/db-migrations.ts). When you add one, update [api/\_\_tests\_\_/db.test.ts](../api/__tests__/db.test.ts) mock counts — see CLAUDE.md §"DB Migrations".
+Migrations live in [api/\_lib/db-migrations.ts](../api/_lib/db-migrations.ts).
+
+### Adding a migration
+
+New tables, columns and indexes go in `MIGRATIONS` in that file, never in `initDb()`. Update the `migrateDb` tests in [api/\_\_tests\_\_/db.test.ts](../api/__tests__/db.test.ts) in the same commit; they fail until they match:
+
+- Add `{ id: N }` to the applied-ids mock.
+- Add `#N: <description>` to the expected-output list.
+- Raise the `mockSql` total by the migration's statement count + 1 (the tracking INSERT).
+- Raise the `mockSql.transaction` total by 1 (each `statements:` migration runs in one `sql.transaction()`).
+- Extend the breakdown comments above both totals. The one above the `mockSql.transaction` total names the top migration id.
 
 ## Tests
 

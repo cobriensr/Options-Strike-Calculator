@@ -1,6 +1,6 @@
 # Agent Conventions
 
-> **All AI coding agents working in this repo (Codex, Cursor, Aider, Gemini CLI, etc.) follow the same conventions as Claude Code.** Read [CLAUDE.md](CLAUDE.md) — it is the single source of truth for project structure, the Get It Right development workflow, code style, env vars, deployment, and the Anthropic integration.
+> **All AI coding agents working in this repo (Codex, Cursor, Aider, Gemini CLI, etc.) follow the same conventions as Claude Code.** Read [CLAUDE.md](CLAUDE.md) — it is the single source of truth for project structure, the Get It Right development workflow, code style and deployment. Env vars are in [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
 
 This file exists so non–Claude Code agents that auto-discover `AGENTS.md` are routed to the canonical doc. Do not duplicate conventions here.
 

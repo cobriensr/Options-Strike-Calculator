@@ -224,7 +224,7 @@ one is missing. There is no `.env` reading and no secrets on the command line.
 | `DATABASE_URL`         | yes      | Neon URL; scheme `postgres://` or `postgresql://`    |
 | `SENTRY_DSN`           | no       | Without it Sentry is off; a malformed one fails boot |
 
-The same variable names are in the repo `CLAUDE.md` env table. The bucket also
+The same variable names are in `docs/ENVIRONMENT.md`. The bucket also
 holds `gexbot-eod/`, written by another job; this service never touches it. The
 research steps add no variable: they write under `research/` in the same bucket and
 read `DATABASE_URL`.
