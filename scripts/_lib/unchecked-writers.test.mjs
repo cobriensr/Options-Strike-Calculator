@@ -123,13 +123,18 @@ function readScriptSources(dir = path.join(ROOT, SCRIPTS_DIR)) {
   return new Map([...files].sort(([a], [b]) => (a < b ? -1 : 1)));
 }
 
-/** Names a write-listed module's import brings in, or null for "all of them". */
+/**
+ * Names a write-listed module's import brings in at runtime, or null for "all
+ * of them". An inline `type` specifier brings in nothing at runtime.
+ */
 function importedNames(clause) {
   const bindings = clause?.namedBindings;
   if (clause?.name || bindings == null || ts.isNamespaceImport(bindings)) {
     return null;
   }
-  return bindings.elements.map((el) => (el.propertyName ?? el.name).text);
+  return bindings.elements
+    .filter((el) => !el.isTypeOnly)
+    .map((el) => (el.propertyName ?? el.name).text);
 }
 
 /** True when the import brings in nothing at runtime. */
@@ -431,6 +436,10 @@ describe('unchecked-writers: the scan (fixtures)', () => {
     ['@vercel/blob put', "import { put } from '@vercel/blob';"],
     ['@vercel/blob del', "import { list, del } from '@vercel/blob';"],
     [
+      '@vercel/blob del beside an inline type put',
+      "import { type put, del } from '@vercel/blob';",
+    ],
+    [
       'a @vercel/blob namespace import',
       "import * as blob from '@vercel/blob';",
     ],
@@ -451,6 +460,18 @@ describe('unchecked-writers: the scan (fixtures)', () => {
     [
       'a type-only @vercel/blob put',
       "import type { put } from '@vercel/blob';",
+    ],
+    [
+      'an inline type @vercel/blob put alone',
+      "import { type put } from '@vercel/blob';",
+    ],
+    [
+      'an inline type @vercel/blob put beside a value list',
+      "import { type put, list } from '@vercel/blob';",
+    ],
+    [
+      'an inline type S3 PutObjectCommand beside a value GetObjectCommand',
+      "import { type PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';",
     ],
   ])('does not flag %s', (_name, source) => {
     expect(scan({ 'scripts/g.ts': source }).size).toBe(0);
@@ -729,7 +750,9 @@ describe('unchecked-writers: the program (a temp tree)', () => {
   }, 300_000);
 
   afterAll(() => {
-    rmSync(dir, { recursive: true, force: true });
+    // dir is unset when mkdtempSync itself threw; removing nothing keeps that
+    // error, not a TypeError from here, as the one the run reports.
+    if (dir != null) rmSync(dir, { recursive: true, force: true });
   });
 
   it('holds an include root and the file it imports, not a file nothing reaches', () => {

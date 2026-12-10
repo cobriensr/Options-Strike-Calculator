@@ -102,7 +102,7 @@
     },
     {
       "file": "scripts/backfill-greek-exposure.mjs",
-      "reason": "legacy .mjs backfill that inserts greek exposure rows and alters its table; port to TypeScript per owner preference 2026-11-13"
+      "reason": "legacy .mjs backfill that inserts greek exposure rows; port to TypeScript per owner preference 2026-11-13"
     },
     {
       "file": "scripts/backfill-greek-flow-etf-0dte.mjs",
