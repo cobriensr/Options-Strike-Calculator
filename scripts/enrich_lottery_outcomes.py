@@ -81,9 +81,9 @@ import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date as DateType, datetime, timezone
+from datetime import date as DateType, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -516,6 +516,260 @@ def simulate_flow_inversion(
 
     inversion_ts = flow_after_peak[inversion_idx][0]
     return _exit_at_or_after(post, inversion_ts, entry_price, 'inversion')
+
+
+# ============================================================
+# The causal exit: sell at the bid once the flow has rolled over
+#
+# Beside simulate_flow_inversion, which finds its peak with hindsight and
+# sells at the mid. This rule reads only the flow minutes that have ended
+# and sells at the bid. Spec: docs/superpowers/specs/
+# 2026-12-09-lottery-exit-fix-design.md, "The new rule". Tested in
+# scripts/test_enrich_lottery_outcomes.py.
+#
+# Every datetime argument is tz-aware; a naive one raises TypeError. Quotes.at
+# is naive UTC datetime64[us]: this section owns the conversion.
+# ============================================================
+
+# A fire inserted more than this after its trigger was rebuilt from history:
+# nobody saw its alert when it fired.
+LIVE_MAX_LAG = timedelta(minutes=30)
+# A zero bid on a print of at least this price is a missing quote, not a bid.
+MISSING_BID_FROM_PRICE = 0.10
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_ONE_US = timedelta(microseconds=1)
+_US_PER_MIN = 60_000_000
+
+
+@dataclass(frozen=True)
+class ExitSettings:
+    """The rule's knobs. The defaults are the spec's table; the study tunes
+    them. window_min and persist_min count minutes, grace_min is minutes
+    after the alert, drop_ratio is a share of the flow's range so far."""
+
+    window_min: int = 5
+    persist_min: int = 3
+    drop_ratio: float = 0.05
+    grace_min: int = 0
+    trigger_is_peak: bool = True
+
+
+EXIT_SETTINGS = ExitSettings()
+
+
+class Quotes(NamedTuple):
+    """One contract's usable quotes, in time order (see usable_quotes)."""
+
+    at: np.ndarray  # datetime64[us], naive UTC, ascending
+    bid: np.ndarray  # float64
+    ask: np.ndarray  # float64
+
+
+class RolloverExit(NamedTuple):
+    pct: float | None  # return from the entry price, in percent
+    exit_ts: datetime | None  # the quote the price came from (UTC)
+    # 'sold': the bid after the signal. 'held_no_signal': no signal, the
+    # last bid to the close. 'held_no_quote': a signal with no sellable
+    # quote after it, the last bid to the close. 'no_usable_quote': none
+    # from the entry to the close, so no value.
+    status: str
+    signal_ts: datetime | None  # the end of the minute that gave the signal (UTC)
+
+
+def _us(ts: datetime) -> int:
+    """Whole microseconds from the UTC epoch to an aware datetime. Naive minus
+    aware raises TypeError, so a naive argument is never read as local time."""
+    return (ts - _EPOCH) // _ONE_US
+
+
+def _utc(us: int) -> datetime:
+    return _EPOCH + timedelta(microseconds=us)
+
+
+def is_live_fire(trigger_ts: datetime, inserted_at: datetime) -> bool:
+    """True when the alert could have been seen as it fired."""
+    return inserted_at - trigger_ts <= LIVE_MAX_LAG
+
+
+def on_screen_at(
+    trigger_ts: datetime, entry_ts: datetime, inserted_at: datetime
+) -> datetime:
+    """The spec's S: when the alert reached the screen. The later of the entry
+    and the row's insert time for a live fire, the entry for a rebuilt one."""
+    if is_live_fire(trigger_ts, inserted_at):
+        return max(entry_ts, inserted_at)
+    return entry_ts
+
+
+def usable_quotes(chain_df: pd.DataFrame) -> Quotes:
+    """The prints of one contract that carry a quote you could sell into.
+
+    `chain_df` is one value of load_parquet_chain_index(..., include_nbbo=True),
+    which has already dropped canceled and zero-price prints. A print is
+    usable when its bid and ask are finite, the ask is above zero and the bid
+    runs from zero up to the ask. A zero bid on a print of
+    MISSING_BID_FROM_PRICE or more is a missing quote and is dropped; a zero
+    bid on a cheaper print is real.
+    """
+    if chain_df.empty:
+        return Quotes(
+            np.empty(0, dtype='datetime64[us]'), np.empty(0), np.empty(0)
+        )
+    at = chain_df['executed_at']
+    if at.dt.tz is None:  # an old tape stores naive UTC
+        at = at.dt.tz_localize('UTC')
+    # Parquet keeps its own unit (us or ns): convert the values, never astype
+    # to int64, which would read the unit's ticks as microseconds.
+    at64 = at.dt.tz_convert('UTC').dt.tz_localize(None).to_numpy('datetime64[us]')
+    bid = chain_df['nbbo_bid'].to_numpy('float64', na_value=np.nan)
+    ask = chain_df['nbbo_ask'].to_numpy('float64', na_value=np.nan)
+    price = chain_df['price'].to_numpy('float64', na_value=np.nan)
+    keep = (
+        np.isfinite(bid)
+        & np.isfinite(ask)
+        & (ask > 0)
+        & (bid >= 0)
+        & (bid <= ask)
+        & ~((bid == 0) & (price >= MISSING_BID_FROM_PRICE))
+    )
+    at64, bid, ask = at64[keep], bid[keep], ask[keep]
+    if (at64[1:] < at64[:-1]).any():  # the loader sorts; a hand-built frame may not
+        order = np.argsort(at64, kind='stable')
+        at64, bid, ask = at64[order], bid[order], ask[order]
+    return Quotes(at64, bid, ask)
+
+
+def cumulative_flow(
+    flow: list[tuple[datetime, float]], trigger_ts: datetime
+) -> tuple[datetime, np.ndarray]:
+    """(minute0, C): minute0 is the first minute starting at or after the
+    trigger; C[0] = 0 is the alert and C[j] the running total of the j minutes
+    from minute0 on. A row stamped m covers m to m + 60 s, so C[j] is known at
+    minute0 + j minutes. The series runs through the row stamped 14:59 CT; a
+    minute with no row counts as zero; the alert's own minute is left out. The
+    flow is net premium of the fire's side, as load_matched_flow returns it."""
+    start = -(-_us(trigger_ts) // _US_PER_MIN) * _US_PER_MIN
+    minutes = max(0, (_us(eod_ct_for_trigger(trigger_ts)) - start) // _US_PER_MIN)
+    per_minute = np.zeros(minutes)
+    if minutes and flow:
+        at = np.fromiter((_us(t) for t, _ in flow), np.int64, len(flow))
+        value = np.fromiter((v for _, v in flow), np.float64, len(flow))
+        slot = (at - start) // _US_PER_MIN
+        inside = (slot >= 0) & (slot < minutes)
+        per_minute = np.bincount(slot[inside], value[inside], minlength=minutes)
+    return _utc(start), np.concatenate(([0.0], np.cumsum(per_minute)))
+
+
+def rollover_minute(
+    cum: np.ndarray, settings: ExitSettings, first_minute: int = 0
+) -> int | None:
+    """The first minute j at which the flow has rolled over, or None.
+
+    At the end of minute j the peak so far is point k, the latest highest point
+    of cum[0..j]. The rule holds when, together:
+      1. for each of the last persist_min minutes q, cum[q] < cum[q - window_min]
+         and q - window_min >= k (sustained, and after the peak);
+      2. cum[k] - cum[j] >= drop_ratio * (max - min of cum[0..j]) (big enough);
+      3. j >= grace_min, and j >= first_minute (the alert is on screen);
+      4. cum[k] > 0 when the trigger does not count as a peak.
+    Vectorized: the study calls it millions of times."""
+    n = len(cum)
+    window, persist = settings.window_min, settings.persist_min
+    idx = np.arange(n)
+    hi = np.maximum.accumulate(cum)
+    lo = np.minimum.accumulate(cum)
+    peak = np.maximum.accumulate(np.where(cum == hi, idx, 0))
+    below = np.zeros(n, dtype=bool)
+    below[window:] = cum[window:] < cum[:-window]  # both empty when n <= window
+    run = idx - np.maximum.accumulate(np.where(below, -1, idx))  # minutes in a row
+    ok = (
+        (run >= persist)
+        & (idx - persist + 1 - window >= peak)
+        & (hi - cum >= settings.drop_ratio * (hi - lo))
+        & (idx >= max(settings.grace_min, first_minute))
+    )
+    if not settings.trigger_is_peak:
+        ok &= hi > 0
+    first = int(ok.argmax())
+    return first if ok[first] else None
+
+
+def _return_pct(price: float, entry_price: float) -> float:
+    return (float(price) - entry_price) / entry_price * 100.0
+
+
+def _quote_ts(at: np.datetime64) -> datetime:
+    return at.astype('datetime64[us]').item().replace(tzinfo=timezone.utc)
+
+
+def exit_from_cumulative(
+    quotes: Quotes,
+    minute0: datetime,
+    cum: np.ndarray,
+    entry_price: float,
+    entry_ts: datetime,
+    on_screen_ts: datetime,
+    eod_ts: datetime,
+    settings: ExitSettings,
+) -> RolloverExit:
+    """The rule on a cumulative-flow series already built by cumulative_flow.
+
+    The study calls this once per setting, so the flow work is not repeated.
+    On a signal: the bid of the first usable quote at or after the end of the
+    signal minute and no later than eod_ts, with a bid above zero (a zero bid
+    can't be sold into, so the seller waits). No signal, or no such quote:
+    hold, at the bid of the last usable quote from entry_ts to eod_ts, where a
+    zero bid is a 100% loss. No usable quote in that stretch: no value.
+    """
+    # The alert cannot be on screen before it is entered: a signal before the
+    # entry would sell something not yet bought.
+    screen_us = max(_us(on_screen_ts), _us(entry_ts))
+    first_minute = max(0, -(-(screen_us - _us(minute0)) // _US_PER_MIN))
+    minute = rollover_minute(cum, settings, first_minute)
+    signal_ts = None if minute is None else _utc(_us(minute0) + minute * _US_PER_MIN)
+
+    at = quotes.at
+    first = int(np.searchsorted(at, np.datetime64(_us(entry_ts), 'us'), side='left'))
+    last = int(np.searchsorted(at, np.datetime64(_us(eod_ts), 'us'), side='right'))
+    if last <= first:
+        return RolloverExit(None, None, 'no_usable_quote', signal_ts)
+
+    status = 'held_no_signal'
+    if signal_ts is not None:
+        start = int(
+            np.searchsorted(at, np.datetime64(_us(signal_ts), 'us'), side='left')
+        )
+        sellable = quotes.bid[start:last] > 0
+        if sellable.any():
+            i = start + int(sellable.argmax())
+            return RolloverExit(
+                _return_pct(quotes.bid[i], entry_price), _quote_ts(at[i]),
+                'sold', signal_ts,
+            )
+        status = 'held_no_quote'
+    i = last - 1
+    return RolloverExit(
+        _return_pct(quotes.bid[i], entry_price), _quote_ts(at[i]), status, signal_ts
+    )
+
+
+def simulate_rollover_exit(
+    quotes: Quotes,
+    flow: list[tuple[datetime, float]],
+    entry_price: float,
+    trigger_ts: datetime,
+    entry_ts: datetime,
+    inserted_at: datetime,
+    settings: ExitSettings = EXIT_SETTINGS,
+) -> RolloverExit:
+    """The new exit for one fire. See exit_from_cumulative for the sale."""
+    minute0, cum = cumulative_flow(flow, trigger_ts)
+    return exit_from_cumulative(
+        quotes, minute0, cum, entry_price, entry_ts,
+        on_screen_at(trigger_ts, entry_ts, inserted_at),
+        eod_ct_for_trigger(trigger_ts), settings,
+    )
 
 
 # ============================================================
