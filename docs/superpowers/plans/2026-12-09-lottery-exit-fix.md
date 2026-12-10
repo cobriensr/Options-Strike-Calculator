@@ -526,7 +526,7 @@ Starts when Task 12 Step 6 passes, unless the owner changed their mind at the ga
 - [ ] **Step 4:** Run the test, then `npm run review`. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(lottery): Refresh the live ticker list every weekday`.
 - [ ] **Step 6 (main session):** before 18:00 CT, `lottery_exit_backup.py export-ticker-stats`; then push.
-- [ ] **Step 7 (main session):** the next morning after 05:00 CT, check `lottery_ticker_stats`: `updated_at` is last night's, and the quintiles match `refit_quintiles` over Neon's version 2 values as of 23:55 UTC the evening before. Leave out the fires of that last session: their values land overnight, after the run. If a ticker differs, check first whether the nightly rewrote an older day. The daily `lottery_ticker_stats stale` warning must stop.
+- [ ] **Step 7 (main session):** the next morning after 05:00 CT, check `lottery_ticker_stats`: `updated_at` is last night's, and the quintiles match the study's `refit_list` (the as-built name of `refit_quintiles`) over Neon's version 2 values as of 23:55 UTC the evening before. Leave out the fires of that last session: their values land overnight, after the run. If a ticker differs, check first whether the nightly rewrote an older day. The daily `lottery_ticker_stats stale` warning must stop.
 - [ ] **Step 8:** Tell the owner which tickers moved.
 
 **Undo:** ask the owner, then set `PROMOTE_TO_LIVE` to false, push, and `restore-ticker-stats --key … --apply`.
