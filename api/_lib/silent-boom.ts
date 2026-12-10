@@ -204,14 +204,15 @@ export interface SilentBoomFire {
  * Returns all qualifying fires (cooldown-filtered). Caller must pass
  * buckets in ascending bucket-time order.
  *
- * `priorLastFireMs` (optional) seeds the cooldown gate from a fire
- * that landed before the current scan window — used by the cron to
- * persist the 60-min cooldown across cron-tick boundaries. Same
+ * `priorLastFireMs` (required; `null` when the chain has no earlier fire)
+ * seeds the cooldown gate from a fire that landed before the current scan
+ * window — used by the cron to persist the 60-min cooldown across cron-tick
+ * boundaries. Required so a caller that omits it doesn't compile. Same
  * pattern as `detectChainFires` in lottery-finder.ts.
  */
 export function detectSilentBoomFires(
   buckets: readonly ChainBucket[],
-  priorLastFireMs: number | null = null,
+  priorLastFireMs: number | null,
 ): SilentBoomFire[] {
   const {
     baselineBuckets,

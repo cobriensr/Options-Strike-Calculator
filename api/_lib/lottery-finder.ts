@@ -455,17 +455,18 @@ export function isCheapCallPm(
  * The function does not re-sort because the cron passes pre-sorted rows
  * straight from a Postgres ORDER BY.
  *
- * `priorLastFireMs` (optional) seeds the cooldown gate from a fire that
- * landed before the current tick window — used by the cron handler to
- * persist the 5-min cooldown across invocations. Without it, a 1-min
- * cron with a 7-min scan window re-qualifies the next available tick
- * each run and emits a duplicate fire with a slightly later timestamp.
+ * `priorLastFireMs` (required; `null` when the chain has no earlier fire)
+ * seeds the cooldown gate from a fire that landed before the current tick
+ * window — used by the cron handler to persist the 5-min cooldown across
+ * invocations. Without a seed, a 1-min cron with a 7-min scan window
+ * re-qualifies the next available tick each run and emits a duplicate fire
+ * with a slightly later timestamp, so a caller that omits it doesn't compile.
  */
 export function detectChainFires(
   ticks: OptionTradeTick[],
   oi: number,
   dte: number,
-  priorLastFireMs: number | null = null,
+  priorLastFireMs: number | null,
 ): LotteryFire[] {
   if (dte > LOTTERY_SPEC_V4.dteMax || oi <= 0) return [];
   if (ticks.length < LOTTERY_SPEC_V4.cntWindowMin) return [];

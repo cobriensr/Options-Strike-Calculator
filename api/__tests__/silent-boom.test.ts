@@ -53,7 +53,7 @@ function fireableSequence(): ChainBucket[] {
 
 describe('detectSilentBoomFires', () => {
   it('emits one fire when all gates are satisfied', () => {
-    const fires = detectSilentBoomFires(fireableSequence());
+    const fires = detectSilentBoomFires(fireableSequence(), null);
     expect(fires).toHaveLength(1);
     const f = fires[0]!;
     expect(f.spikeVolume).toBe(2_000);
@@ -71,7 +71,7 @@ describe('detectSilentBoomFires', () => {
       0,
       SILENT_BOOM_SPEC_V1.baselineBuckets,
     );
-    expect(detectSilentBoomFires(seq)).toHaveLength(0);
+    expect(detectSilentBoomFires(seq, null)).toHaveLength(0);
   });
 
   it('rejects when baseline median exceeds the silence threshold', () => {
@@ -83,7 +83,7 @@ describe('detectSilentBoomFires', () => {
       makeBucket(3, { size: 600 }),
       makeBucket(4, { size: 5_000, askSize: 4_000, bidSize: 1_000 }),
     ];
-    expect(detectSilentBoomFires(seq)).toHaveLength(0);
+    expect(detectSilentBoomFires(seq, null)).toHaveLength(0);
   });
 
   it('rejects when spike volume is below MIN_SPIKE_VOL', () => {
@@ -91,7 +91,7 @@ describe('detectSilentBoomFires', () => {
     seq[4]!.size = SILENT_BOOM_SPEC_V1.minSpikeVol - 1;
     seq[4]!.askSize = 700;
     seq[4]!.bidSize = 200;
-    expect(detectSilentBoomFires(seq)).toHaveLength(0);
+    expect(detectSilentBoomFires(seq, null)).toHaveLength(0);
   });
 
   it('rejects when spike volume is below SPIKE_MULTIPLIER × baseline', () => {
@@ -100,67 +100,67 @@ describe('detectSilentBoomFires', () => {
     seq[4]!.size = 400;
     seq[4]!.askSize = 300;
     seq[4]!.bidSize = 100;
-    expect(detectSilentBoomFires(seq)).toHaveLength(0);
+    expect(detectSilentBoomFires(seq, null)).toHaveLength(0);
   });
 
   it('rejects when ask% is below threshold', () => {
     const seq = fireableSequence();
     seq[4]!.askSize = 1_000; // 50% ask — below 0.7
     seq[4]!.bidSize = 1_000;
-    expect(detectSilentBoomFires(seq)).toHaveLength(0);
+    expect(detectSilentBoomFires(seq, null)).toHaveLength(0);
   });
 
   it('rejects when vol/OI is below threshold', () => {
     const seq = fireableSequence();
     seq[4]!.maxOi = 100_000; // 2000/100000 = 0.02 < 0.25
-    expect(detectSilentBoomFires(seq)).toHaveLength(0);
+    expect(detectSilentBoomFires(seq, null)).toHaveLength(0);
   });
 
   it('rejects when chain OI is below MIN_OI', () => {
     const seq = fireableSequence();
     for (const b of seq) b.maxOi = SILENT_BOOM_SPEC_V1.minOi - 1;
-    expect(detectSilentBoomFires(seq)).toHaveLength(0);
+    expect(detectSilentBoomFires(seq, null)).toHaveLength(0);
   });
 
   it('rejects when both ask and bid sizes are zero (no side classification)', () => {
     const seq = fireableSequence();
     seq[4]!.askSize = 0;
     seq[4]!.bidSize = 0;
-    expect(detectSilentBoomFires(seq)).toHaveLength(0);
+    expect(detectSilentBoomFires(seq, null)).toHaveLength(0);
   });
 
   it('uses vwap as entry when available, falls back to lastPrice', () => {
     const seq = fireableSequence();
     seq[4]!.vwap = 0.25;
     seq[4]!.lastPrice = 0.1;
-    expect(detectSilentBoomFires(seq)[0]!.entryPrice).toBe(0.25);
+    expect(detectSilentBoomFires(seq, null)[0]!.entryPrice).toBe(0.25);
   });
 
   it('falls back to lastPrice when vwap is NaN', () => {
     const seq = fireableSequence();
     seq[4]!.vwap = Number.NaN;
     seq[4]!.lastPrice = 0.07;
-    expect(detectSilentBoomFires(seq)[0]!.entryPrice).toBe(0.07);
+    expect(detectSilentBoomFires(seq, null)[0]!.entryPrice).toBe(0.07);
   });
 
   it('rejects when entry price is non-positive', () => {
     const seq = fireableSequence();
     seq[4]!.vwap = 0;
     seq[4]!.lastPrice = 0;
-    expect(detectSilentBoomFires(seq)).toHaveLength(0);
+    expect(detectSilentBoomFires(seq, null)).toHaveLength(0);
   });
 
   it('rejects when multi-leg share meets or exceeds threshold', () => {
     const seq = fireableSequence();
     // 1400 of 2000 = 0.7 — at the 2026-05-16 retuned floor, gate uses ≥.
     seq[4]!.multiLegSize = 1_400;
-    expect(detectSilentBoomFires(seq)).toHaveLength(0);
+    expect(detectSilentBoomFires(seq, null)).toHaveLength(0);
   });
 
   it('rejects when multi-leg share dominates (100%)', () => {
     const seq = fireableSequence();
     seq[4]!.multiLegSize = 2_000;
-    expect(detectSilentBoomFires(seq)).toHaveLength(0);
+    expect(detectSilentBoomFires(seq, null)).toHaveLength(0);
   });
 
   it('accepts when multi-leg share is below threshold', () => {
@@ -170,7 +170,7 @@ describe('detectSilentBoomFires', () => {
     // been rejected at 0.5; the rerun showed it preserves meaningful
     // signal (mean peak 42%, 11% hit ≥100% peak).
     seq[4]!.multiLegSize = 1_300;
-    const fires = detectSilentBoomFires(seq);
+    const fires = detectSilentBoomFires(seq, null);
     expect(fires).toHaveLength(1);
     expect(fires[0]!.multiLegShare).toBeCloseTo(0.65, 6);
   });
@@ -181,7 +181,7 @@ describe('detectSilentBoomFires', () => {
     // it sits comfortably below 0.7 and a fire should emit.
     const seq = fireableSequence();
     seq[4]!.multiLegSize = 1_000;
-    const fires = detectSilentBoomFires(seq);
+    const fires = detectSilentBoomFires(seq, null);
     expect(fires).toHaveLength(1);
     expect(fires[0]!.multiLegShare).toBeCloseTo(0.5, 6);
   });
@@ -210,7 +210,7 @@ describe('detectSilentBoomFires — cooldown', () => {
         bidSize: 500,
       }),
     );
-    const fires = detectSilentBoomFires(seq);
+    const fires = detectSilentBoomFires(seq, null);
     expect(fires.length).toBeGreaterThanOrEqual(2);
   });
 
@@ -220,7 +220,7 @@ describe('detectSilentBoomFires — cooldown', () => {
       ...fireableSequence(),
       makeBucket(5, { size: 3_000, askSize: 2_500, bidSize: 500 }),
     ];
-    expect(detectSilentBoomFires(seq)).toHaveLength(1);
+    expect(detectSilentBoomFires(seq, null)).toHaveLength(1);
   });
 
   it('honors priorLastFireMs from a prior cron tick', () => {
@@ -229,6 +229,31 @@ describe('detectSilentBoomFires — cooldown', () => {
     const seq = fireableSequence();
     const priorMs = seq[4]!.bucket.getTime() - 60_000;
     expect(detectSilentBoomFires(seq, priorMs)).toHaveLength(0);
+  });
+
+  // The seed is a required argument, so each case passes it by hand. The
+  // cooldown is 12 buckets of 5 minutes (60 minutes), which only the spike
+  // bucket at index 4 can run into.
+  const cooldownMs =
+    SILENT_BOOM_SPEC_V1.cooldownBuckets * SILENT_BOOM_BUCKET_MS;
+
+  it('treats a null seed as no prior fire', () => {
+    const seq = fireableSequence();
+    const fires = detectSilentBoomFires(seq, null);
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.bucketTs).toEqual(seq[4]!.bucket);
+  });
+
+  it('lets the spike through exactly the cooldown after the seeded fire', () => {
+    const seq = fireableSequence();
+    const priorMs = seq[4]!.bucket.getTime() - cooldownMs;
+    expect(detectSilentBoomFires(seq, priorMs)).toHaveLength(1);
+  });
+
+  it('suppresses the spike one millisecond inside the cooldown', () => {
+    const seq = fireableSequence();
+    const priorMs = seq[4]!.bucket.getTime() - cooldownMs + 1;
+    expect(detectSilentBoomFires(seq, priorMs)).toEqual([]);
   });
 });
 
@@ -267,7 +292,9 @@ describe('detectSilentBoomFires — spike-multiplier floor boundary', () => {
     const baseline = 300;
     const floor = spikeMultiplier * Math.max(baseline, 100); // 1500
     // Just below the floor → `cur.size < floor` is TRUE → reject.
-    expect(detectSilentBoomFires(baselineMedian300(floor - 1))).toHaveLength(0);
+    expect(
+      detectSilentBoomFires(baselineMedian300(floor - 1), null),
+    ).toHaveLength(0);
   });
 
   it('accepts a spike exactly AT the multiplier floor (5×baseline)', () => {
@@ -275,7 +302,7 @@ describe('detectSilentBoomFires — spike-multiplier floor boundary', () => {
     const baseline = 300;
     const floor = spikeMultiplier * Math.max(baseline, 100); // 1500
     // At the floor → `cur.size < floor` is FALSE → the gate passes.
-    const fires = detectSilentBoomFires(baselineMedian300(floor));
+    const fires = detectSilentBoomFires(baselineMedian300(floor), null);
     expect(fires).toHaveLength(1);
     expect(fires[0]!.spikeVolume).toBe(floor);
     // spikeRatio = size / max(baseline, 1) = 1500 / 300 = 5.
@@ -300,7 +327,7 @@ describe('detectSilentBoomFires — median (even-length baseline) output', () =>
       makeBucket(3, { size: 30 }),
       makeBucket(4, { size: 2_000, askSize: 1_700, bidSize: 300 }),
     ];
-    const fires = detectSilentBoomFires(seq);
+    const fires = detectSilentBoomFires(seq, null);
     expect(fires).toHaveLength(1);
     // median([10,40,20,30]) = (20 + 30) / 2 = 25.
     expect(fires[0]!.baselineVolume).toBeCloseTo(25, 6);
@@ -318,7 +345,7 @@ describe('detectSilentBoomFires — median (even-length baseline) output', () =>
       makeBucket(3, { size: 60 }),
       makeBucket(4, { size: 1_500, askSize: 1_300, bidSize: 200 }),
     ];
-    const fires = detectSilentBoomFires(seq);
+    const fires = detectSilentBoomFires(seq, null);
     expect(fires).toHaveLength(1);
     expect(fires[0]!.baselineVolume).toBeCloseTo(55, 6);
   });
@@ -346,6 +373,7 @@ describe('detectSilentBoomFires — carried bucket values', () => {
         firstMinShare: 0.4,
         spreadInBucket: 0.05,
       }),
+      null,
     );
     expect(fires).toHaveLength(1);
     const f = fires[0]!;
@@ -363,6 +391,7 @@ describe('detectSilentBoomFires — carried bucket values', () => {
         firstMinShare: Number.NaN,
         spreadInBucket: Number.NaN,
       }),
+      null,
     );
     expect(fires).toHaveLength(1);
     const f = fires[0]!;
@@ -380,6 +409,7 @@ describe('detectSilentBoomFires — carried bucket values', () => {
         firstMinShare: Number.POSITIVE_INFINITY,
         spreadInBucket: Number.NEGATIVE_INFINITY,
       }),
+      null,
     );
     const f = fires[0]!;
     expect(f.underlyingPriceAtSpike).toBeNull();
@@ -396,6 +426,7 @@ describe('detectSilentBoomFires — carried bucket values', () => {
         firstMinShare: Number.NaN,
         spreadInBucket: Number.NaN,
       }),
+      null,
     );
     const f = fires[0]!;
     expect(f.underlyingPriceAtSpike).toBeNull();

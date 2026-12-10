@@ -213,7 +213,7 @@ describe('isCheapCallPm', () => {
 
 describe('detectChainFires', () => {
   it('emits one fire when all V4 gates are satisfied', () => {
-    const fires = detectChainFires(fireableStream(), 1000, 0);
+    const fires = detectChainFires(fireableStream(), 1000, 0, null);
     expect(fires).toHaveLength(1);
     const f = fires[0]!;
     expect(f.alertSeq).toBe(1);
@@ -236,16 +236,16 @@ describe('detectChainFires', () => {
   });
 
   it('returns no fires when DTE > 7', () => {
-    expect(detectChainFires(fireableStream(), 1000, 8)).toHaveLength(0);
+    expect(detectChainFires(fireableStream(), 1000, 8, null)).toHaveLength(0);
   });
 
   it('returns no fires when OI is 0', () => {
-    expect(detectChainFires(fireableStream(), 0, 0)).toHaveLength(0);
+    expect(detectChainFires(fireableStream(), 0, 0, null)).toHaveLength(0);
   });
 
   it('returns no fires when fewer than cntWindowMin ticks exist', () => {
     expect(
-      detectChainFires(fireableStream().slice(0, 4), 1000, 0),
+      detectChainFires(fireableStream().slice(0, 4), 1000, 0, null),
     ).toHaveLength(0);
   });
 
@@ -254,14 +254,14 @@ describe('detectChainFires', () => {
     const ticks = Array.from({ length: 6 }, (_, i) =>
       makeTick(i * 30, { size: 1 }),
     );
-    expect(detectChainFires(ticks, 1000, 0)).toHaveLength(0);
+    expect(detectChainFires(ticks, 1000, 0, null)).toHaveLength(0);
   });
 
   it('returns no fires when ask% is below threshold', () => {
     // Override sides so ask is only 2/6 = 0.33 (< 0.52 askPctMin).
     const sides: ('ask' | 'bid')[] = ['ask', 'ask', 'bid', 'bid', 'bid', 'bid'];
     const ticks = fireableStream().map((t, i) => ({ ...t, side: sides[i]! }));
-    expect(detectChainFires(ticks, 1000, 0)).toHaveLength(0);
+    expect(detectChainFires(ticks, 1000, 0, null)).toHaveLength(0);
   });
 
   it('returns no fires when IV is below threshold', () => {
@@ -269,19 +269,19 @@ describe('detectChainFires', () => {
       ...t,
       impliedVolatility: 0.2,
     }));
-    expect(detectChainFires(ticks, 1000, 0)).toHaveLength(0);
+    expect(detectChainFires(ticks, 1000, 0, null)).toHaveLength(0);
   });
 
   it('returns no fires when |delta| is below threshold', () => {
     const ticks = fireableStream().map((t) => ({ ...t, delta: 0.05 }));
-    expect(detectChainFires(ticks, 1000, 0)).toHaveLength(0);
+    expect(detectChainFires(ticks, 1000, 0, null)).toHaveLength(0);
   });
 
   it('returns no fires when first tick has null underlying price (matches Python iloc[0])', () => {
     const stream = fireableStream();
     const first = stream[0]!;
     const ticks = [{ ...first, underlyingPrice: null }, ...stream.slice(1)];
-    expect(detectChainFires(ticks, 1000, 0)).toHaveLength(0);
+    expect(detectChainFires(ticks, 1000, 0, null)).toHaveLength(0);
   });
 
   it('captures the per-fire trigger-tick spot distinct from spotAtFirst', () => {
@@ -292,7 +292,7 @@ describe('detectChainFires', () => {
     const ticks = stream.map((t, i) =>
       i >= 3 ? { ...t, underlyingPrice: 1175 } : t,
     );
-    const fires = detectChainFires(ticks, 1000, 0);
+    const fires = detectChainFires(ticks, 1000, 0, null);
     expect(fires).toHaveLength(1);
     const f = fires[0]!;
     expect(f.spotAtFirst).toBe(1170);
@@ -308,7 +308,7 @@ describe('detectChainFires', () => {
     const ticks = stream.map((t, i) =>
       i >= 4 ? { ...t, underlyingPrice: null } : t,
     );
-    expect(detectChainFires(ticks, 1000, 0)).toHaveLength(0);
+    expect(detectChainFires(ticks, 1000, 0, null)).toHaveLength(0);
   });
 
   it('skips ticks with null IV from windowed-mean denominator without rejecting the fire', () => {
@@ -318,7 +318,7 @@ describe('detectChainFires', () => {
     const ticks = stream.map((t, i) =>
       i % 2 === 1 ? { ...t, impliedVolatility: null } : t,
     );
-    expect(detectChainFires(ticks, 1000, 0)).toHaveLength(1);
+    expect(detectChainFires(ticks, 1000, 0, null)).toHaveLength(1);
   });
 
   it('window vol/OI gate stops a chain whose OI is so large that both ratios are tiny', () => {
@@ -326,15 +326,15 @@ describe('detectChainFires', () => {
     // well below the 0.10 cum threshold. Window vol/OI is the same 0.015
     // < 0.05, and that gate is checked first, so this input never reaches
     // the cumulative gate (the next test does).
-    expect(detectChainFires(fireableStream(), 10000, 0)).toHaveLength(0);
+    expect(detectChainFires(fireableStream(), 10000, 0, null)).toHaveLength(0);
   });
 
   it('cumulative vol/OI gate stops a chain whose window ratio passes but cumulative ratio does not', () => {
     // OI=2000: the 5-print window holds 130 contracts (0.065 >= 0.05) and
     // the cumulative volume is the same 130 (0.065 < 0.10). Only the
     // cumulative gate rejects. The contrast is the same stream on OI=1000.
-    expect(detectChainFires(fireableStream(), 2000, 0)).toHaveLength(0);
-    expect(detectChainFires(fireableStream(), 1000, 0)).toHaveLength(1);
+    expect(detectChainFires(fireableStream(), 2000, 0, null)).toHaveLength(0);
+    expect(detectChainFires(fireableStream(), 1000, 0, null)).toHaveLength(1);
   });
 
   it.each(['mid', 'no_side'] as const)(
@@ -343,7 +343,7 @@ describe('detectChainFires', () => {
       // abSum is 0, so the ask share is undefined: without the guard it is
       // 0 / 0 = NaN, and NaN < 0.52 is false, which would let a fire through.
       const ticks = fireableStream().map((t) => ({ ...t, side }));
-      expect(detectChainFires(ticks, 1000, 0)).toEqual([]);
+      expect(detectChainFires(ticks, 1000, 0, null)).toEqual([]);
     },
   );
 
@@ -351,7 +351,7 @@ describe('detectChainFires', () => {
     const sides = ['ask', 'ask', 'ask', 'mid', 'mid', 'mid'] as const;
     const ticks = fireableStream().map((t, i) => ({ ...t, side: sides[i]! }));
 
-    const fires = detectChainFires(ticks, 1000, 0);
+    const fires = detectChainFires(ticks, 1000, 0, null);
 
     expect(fires).toHaveLength(1);
     expect(fires[0]!.triggerAskPct).toBe(1);
@@ -365,7 +365,7 @@ describe('detectChainFires', () => {
       i % 2 === 1 ? { ...t, delta: null } : t,
     );
 
-    const fires = detectChainFires(ticks, 1000, 0);
+    const fires = detectChainFires(ticks, 1000, 0, null);
 
     expect(fires).toHaveLength(1);
     expect(fires[0]!.triggerDelta).toBeCloseTo(0.2, 6);
@@ -376,7 +376,7 @@ describe('detectChainFires', () => {
     ['delta', { delta: null }],
   ])('rejects a window in which no print carries %s', (_label, override) => {
     const ticks = fireableStream().map((t) => ({ ...t, ...override }));
-    expect(detectChainFires(ticks, 1000, 0)).toEqual([]);
+    expect(detectChainFires(ticks, 1000, 0, null)).toEqual([]);
   });
 
   it('emits no fire when the entry print has a non-positive price', () => {
@@ -384,7 +384,7 @@ describe('detectChainFires', () => {
     // The trigger at index 4 takes index 5 as its entry; the trigger at
     // index 5 takes itself. Both entries now have a zero price.
     ticks[5] = { ...ticks[5]!, price: 0 };
-    expect(detectChainFires(ticks, 1000, 0)).toEqual([]);
+    expect(detectChainFires(ticks, 1000, 0, null)).toEqual([]);
   });
 });
 
@@ -404,7 +404,7 @@ describe('detectChainFires — cooldown', () => {
       makeTick(480, { size: 30, price: 0.3 }),
       makeTick(500, { size: 30, price: 0.3 }),
     ];
-    const fires = detectChainFires(ticks, 1000, 0);
+    const fires = detectChainFires(ticks, 1000, 0, null);
     expect(fires.length).toBeGreaterThanOrEqual(2);
     expect(fires[0]!.alertSeq).toBe(1);
     expect(fires[1]!.alertSeq).toBe(2);
@@ -426,7 +426,7 @@ describe('detectChainFires — cooldown', () => {
       makeTick(240, { size: 1000 }),
       makeTick(300, { size: 1000 }),
     ];
-    const fires = detectChainFires(ticks, 1_000_000, 0);
+    const fires = detectChainFires(ticks, 1_000_000, 0, null);
     // Below window-vol/OI gate, so no fires either way — but the test
     // exists to document the boundary semantics and lock in `>=` over `>`.
     expect(fires).toHaveLength(0);
@@ -442,7 +442,7 @@ describe('detectChainFires — cooldown', () => {
       makeTick(210, { size: 50, price: 0.5 }),
       makeTick(220, { size: 50, price: 0.5 }),
     ];
-    const fires = detectChainFires(ticks, 1000, 0);
+    const fires = detectChainFires(ticks, 1000, 0, null);
     expect(fires).toHaveLength(1);
   });
 
@@ -461,7 +461,12 @@ describe('detectChainFires — cooldown', () => {
       makeTick(480, { size: 30, price: 0.3, underlyingPrice: 1185 }),
       makeTick(500, { size: 30, price: 0.3, underlyingPrice: 1185 }),
     ];
-    const fires = detectChainFires([...firstBurst, ...secondBurst], 1000, 0);
+    const fires = detectChainFires(
+      [...firstBurst, ...secondBurst],
+      1000,
+      0,
+      null,
+    );
     expect(fires.length).toBeGreaterThanOrEqual(2);
     // First fire's trigger tick has underlyingPrice = 1170.
     expect(fires[0]!.spotAtTrigger).toBe(1170);
@@ -474,12 +479,56 @@ describe('detectChainFires — cooldown', () => {
 });
 
 // ============================================================
+// Detector — priorLastFireMs seed. The cron passes the chain's last stored
+// fire so the cooldown survives from one invocation to the next; the seed is a
+// required argument, so each case here passes it by hand.
+// ============================================================
+
+describe('detectChainFires — priorLastFireMs seed', () => {
+  const cooldownMs = LOTTERY_SPEC_V4.cooldownMin * 60 * 1000;
+  // The fifth print of fireableStream() (offset 120 s) is where an unseeded
+  // run triggers; the sixth, 30 s later, is the next tick that could.
+  const triggerMs = baseDate.getTime() + 120 * 1000;
+  const nextTickMs = triggerMs + 30 * 1000;
+
+  it('treats a null seed as no prior fire', () => {
+    const fires = detectChainFires(fireableStream(), 1000, 0, null);
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.alertSeq).toBe(1);
+    expect(fires[0]!.triggerTimeCt.getTime()).toBe(triggerMs);
+  });
+
+  it('suppresses a trigger less than the cooldown after the seeded fire', () => {
+    // One minute before the trigger: the trigger and the print after it are
+    // both still inside the cooldown, so the stream emits nothing.
+    const priorMs = triggerMs - 60 * 1000;
+    expect(detectChainFires(fireableStream(), 1000, 0, priorMs)).toEqual([]);
+  });
+
+  it('lets a trigger through exactly the cooldown after the seeded fire', () => {
+    const priorMs = triggerMs - cooldownMs;
+    const fires = detectChainFires(fireableStream(), 1000, 0, priorMs);
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.triggerTimeCt.getTime()).toBe(triggerMs);
+  });
+
+  it('gates tick by tick: one millisecond inside the cooldown skips the trigger, not the stream', () => {
+    // The trigger print is 1 ms short of the cooldown, so it is skipped. The
+    // next print is 30 s later, past it, and fires in its place.
+    const priorMs = triggerMs - cooldownMs + 1;
+    const fires = detectChainFires(fireableStream(), 1000, 0, priorMs);
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.triggerTimeCt.getTime()).toBe(nextTickMs);
+  });
+});
+
+// ============================================================
 // enrichFires — derived discriminators
 // ============================================================
 
 describe('enrichFires', () => {
   it('tags first fire with NULL prev-fire fields and reload=false', () => {
-    const fires = detectChainFires(fireableStream(), 1000, 0);
+    const fires = detectChainFires(fireableStream(), 1000, 0, null);
     expect(fires).toHaveLength(1);
     const records = enrichFires(fires, {
       date: '2026-05-01',
@@ -564,7 +613,7 @@ describe('enrichFires', () => {
   });
 
   it('flows spotAtTrigger end-to-end from detectChainFires through enrichFires', () => {
-    const fires = detectChainFires(fireableStream(), 1000, 0);
+    const fires = detectChainFires(fireableStream(), 1000, 0, null);
     const records = enrichFires(fires, {
       date: '2026-05-01',
       optionChainId: 'SNDK260501C01175000',
