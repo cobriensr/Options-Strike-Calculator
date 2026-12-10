@@ -1,6 +1,5 @@
 #!/usr/bin/env python
-"""The lottery exit study: pull its history once, to local Parquet, then check
-it and tune the exit rule on it.
+"""The lottery exit study: pull its history once, to local Parquet, then check it and tune the exit rule on it.
 
 The study tests a new exit rule on every landed session since 2026-01-02. This
 file holds its subcommands; so far four:
@@ -197,23 +196,6 @@ def tape_path(out_dir: Path, date: str) -> Path:
     return out_dir / 'tape' / f'{date}-fulltape.parquet'
 
 
-def tape_todo(out_dir: Path) -> list[str]:
-    """Dates with a fires file and no tape file, ascending.
-
-    Only a final name counts as a file: a `.part` left by a killed run is not a
-    finished day, so its date is still to do.
-    """
-    folder = out_dir / 'fires'
-    if not folder.is_dir():
-        return []
-    dates = sorted(p.stem for p in folder.glob('*.parquet') if _DATE_NAME.match(p.stem))
-    return [
-        d
-        for d in dates
-        if STUDY_FROM <= d <= STUDY_TO and not tape_path(out_dir, d).is_file()
-    ]
-
-
 def fires_dates(out_dir: Path, window: tuple[str, str]) -> list[str]:
     """Dates with a fires file inside `window` (both ends in), ascending."""
     folder = out_dir / 'fires'
@@ -224,6 +206,19 @@ def fires_dates(out_dir: Path, window: tuple[str, str]) -> list[str]:
         for p in folder.glob('*.parquet')
         if _DATE_NAME.match(p.stem) and window[0] <= p.stem <= window[1]
     )
+
+
+def tape_todo(out_dir: Path) -> list[str]:
+    """Dates of the study with a fires file and no tape file, ascending.
+
+    Only a final name counts as a file: a `.part` left by a killed run is not a
+    finished day, so its date is still to do.
+    """
+    return [
+        d
+        for d in fires_dates(out_dir, (STUDY_FROM, STUDY_TO))
+        if not tape_path(out_dir, d).is_file()
+    ]
 
 
 # ── Atomic writes ───────────────────────────────────────────────────────────
@@ -552,10 +547,6 @@ def _naive_utc(moment: datetime) -> np.datetime64:
     return np.datetime64(moment.astimezone(UTC).replace(tzinfo=None), 'us')
 
 
-def _quote_instant(at: np.datetime64) -> datetime:
-    return at.astype('datetime64[us]').item().replace(tzinfo=UTC)
-
-
 def _instants(values: list[datetime | None]) -> pd.Series:
     stamps = pd.to_datetime(pd.Series(values, dtype='object'), utc=True)
     return stamps.astype('datetime64[us, UTC]')
@@ -572,7 +563,7 @@ def _exit_at_the_ask(
     last = int(np.searchsorted(at, _naive_utc(eod), side='right'))
     if entry >= last:
         return enrich.RolloverExit(None, None, 'no_usable_quote', None)
-    quote_ts = _quote_instant(at[entry])
+    quote_ts = enrich._quote_ts(at[entry])
     return enrich.exit_from_cumulative(
         f.quotes, f.minute0, f.cum, float(f.quotes.ask[entry]),
         quote_ts, quote_ts, eod, settings,
@@ -629,7 +620,7 @@ def day_score(pct: pd.Series, day: pd.Series) -> DayScore:
 def run_tune(out_dir: Path) -> int:
     """Price the first entries of every tune-window day under every setting of
     GRID and keep the best score. One day's inputs are in memory at a time; the
-    confirm window is never listed, let alone read."""
+    confirm window is never read."""
     days = fires_dates(out_dir, TUNE)
     if not days:
         print(
@@ -692,7 +683,13 @@ def run_tune(out_dir: Path) -> int:
     notes = dict(left_out)
     if len(days_of_entries) > priced:
         notes['no_usable_quote'] = len(days_of_entries) - priced
-    print(f'tune: days={len(days)} entries={priced:,}', flush=True)
+    # The score counts the days with a priced entry, and that is the number the
+    # spec compares with 55; a day whose entries all go unpriced is not one.
+    scored_days = int(table.loc[0, 'days'])
+    shown_days = f'{scored_days}'
+    if scored_days != len(days):
+        shown_days += f' ({len(days)} with a fires file)'
+    print(f'tune: days={shown_days} entries={priced:,}', flush=True)
     if notes:
         listed = ' '.join(f'{reason}={count}' for reason, count in sorted(notes.items()))
         print(f'left out: {listed}', flush=True)

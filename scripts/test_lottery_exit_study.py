@@ -13,6 +13,7 @@ from __future__ import annotations
 import gc
 import inspect
 import json
+import re
 import shutil
 import sys
 import weakref
@@ -1018,6 +1019,19 @@ def test_main_wants_a_subcommand_the_study_has():
         assert stop.value.code == 2
 
 
+def test_the_help_says_what_the_study_is_in_one_whole_sentence(capsys):
+    # main() takes the docstring's first line as the description, so the
+    # sentence must end on that line.
+    first = (study.__doc__ or '').split('\n')[0]
+    assert first.endswith('.')
+
+    with pytest.raises(SystemExit) as stop:
+        study.main(['--help'])
+
+    assert stop.value.code == 0
+    assert ' '.join(first.split()) in ' '.join(capsys.readouterr().out.split())
+
+
 def test_main_without_an_env_file_exits_2(tape, capsys):
     tape.resolve.return_value = None
 
@@ -1456,18 +1470,57 @@ def test_prepare_day_without_its_files_fails_by_name(tmp_path):
         study.prepare_day(tmp_path, DAY, written.fires)
 
 
-@pytest.mark.parametrize('legacy', [False, True], ids=['current', 'legacy_decimal'])
-def test_prepare_day_reads_the_tape_through_the_production_loader(tmp_path, legacy):
-    written = random_day(DAY, seed=2, n_fires=4)
-    write_day(tmp_path, DAY, written, legacy=legacy)
+def write_tape_layout(out_dir: Path, day: str, prints: pd.DataFrame, layout: str) -> None:
+    """The day's tape file in one of the shapes the archive has held:
+    `us_utc` (today's), `legacy_decimal` (decimal numerics, naive microseconds),
+    `ns_naive` and `ns_utc` (nanosecond times, which pandas 3 keeps as they are)."""
+    path = study.tape_path(out_dir, day)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if layout == 'legacy_decimal':
+        pq.write_table(legacy_prints(prints), path)
+        return
+    stamps = prints['executed_at']
+    if layout == 'us_utc':
+        timed = stamps
+    elif layout == 'ns_utc':
+        timed = stamps.astype('datetime64[ns, UTC]')
+    elif layout == 'ns_naive':
+        timed = stamps.dt.tz_localize(None).astype('datetime64[ns]')
+    else:
+        raise ValueError(layout)
+    pq.write_table(pa.Table.from_pandas(prints.assign(executed_at=timed), preserve_index=False), path)
 
-    inputs, left_out = study.prepare_day(tmp_path, DAY, written.fires)
 
-    assert left_out == {}
-    for f, row in zip(inputs, written.fires.itertuples(), strict=True):
-        mine = written.prints[written.prints['option_chain_id'] == row.option_chain_id]
-        np.testing.assert_allclose(f.quotes.bid, mine['nbbo_bid'].to_numpy())
-        np.testing.assert_allclose(f.quotes.ask, mine['nbbo_ask'].to_numpy())
+TAPE_TIME_LAYOUTS = ('us_utc', 'legacy_decimal', 'ns_naive', 'ns_utc')
+
+
+def test_prepare_day_reads_the_tape_through_the_production_loader(tmp_path):
+    written = random_day(DAY, seed=2, n_fires=8, rising=('NVDA',))
+    results: dict[str, pd.DataFrame] = {}
+    for layout in TAPE_TIME_LAYOUTS:
+        out_dir = tmp_path / layout
+        write_day(out_dir, DAY, written)
+        write_tape_layout(out_dir, DAY, written.prints, layout)
+
+        inputs, left_out = study.prepare_day(out_dir, DAY, written.fires)
+
+        assert left_out == {}, layout
+        for f, row in zip(inputs, written.fires.itertuples(), strict=True):
+            mine = written.prints[written.prints['option_chain_id'] == row.option_chain_id]
+            np.testing.assert_allclose(f.quotes.bid, mine['nbbo_bid'].to_numpy())
+            np.testing.assert_allclose(f.quotes.ask, mine['nbbo_ask'].to_numpy())
+            # The same instants, whatever unit or zone the file kept them in.
+            expected = mine['executed_at'].dt.tz_convert('UTC').dt.tz_localize(None)
+            np.testing.assert_array_equal(f.quotes.at, expected.to_numpy('datetime64[us]'))
+        results[layout] = study.price(inputs, THE_DEFAULTS)
+
+    # The sale is the same too: a unit read as another would sell every
+    # contract at the wrong minute.
+    first = results['us_utc']
+    assert (first['status'] == 'sold').any()  # the comparison has a signal to move
+    assert (first['status'] == 'held_no_signal').any()
+    for layout, priced in results.items():
+        pd.testing.assert_frame_equal(priced, first, obj=layout)
 
 
 # ── price ───────────────────────────────────────────────────────────────────
@@ -1901,6 +1954,21 @@ def test_tune_scores_what_the_days_say(tuning):
         assert row['score'] == pytest.approx(np.mean(daily) / np.std(daily, ddof=1))
 
 
+def test_tune_prints_the_days_it_scored_not_only_the_days_with_a_file(tuning, capsys):
+    add_all(tuning)
+    # One day has no net flow at all, so none of its entries gets a value: the
+    # score has two days, the spec compares that number with 55.
+    quiet_day = TUNE_DAYS[1]
+    study.write_parquet_atomic(
+        tuning.written[quiet_day].flow.iloc[0:0], study.flow_path(tuning.out_dir, quiet_day)
+    )
+
+    assert tuning.run() == 0
+
+    assert set(tuning.table()['days']) == {2}
+    assert 'tune: days=2 (3 with a fires file) entries=16' in capsys.readouterr().out
+
+
 def test_tune_never_reads_the_confirm_window(tuning, monkeypatch):
     add_all(tuning)
     add_all(tuning, OUTSIDE_DAYS, first_seed=50)
@@ -2319,7 +2387,17 @@ def test_check_passes_on_good_data(checking, capsys):
     assert 'extraction 2026-11-05:' in out
     assert 'extraction 2026-07-13' not in out
     assert 'extraction 2026-09-12' not in out
-    assert f'old layout {OLD_DAY}:' in out
+    # Today's rule on the old layout (naive times, decimals) gives every stored
+    # value back: a misread time would still give values, but not these.
+    old = re.search(
+        rf"old layout {OLD_DAY}: (\d+) fires hold a value, (\d+) get one from today's "
+        r'rule \(100\.0%\), (\d+) equal it \(100\.0%\)',
+        out,
+    )
+    assert old is not None
+    held, valued, equal = (int(n) for n in old.groups())
+    assert held == valued == equal
+    assert held > 10  # a hundred percent of something
     assert out.splitlines()[-1] == 'check: ok'
     checking.neon.assert_not_called()
 
