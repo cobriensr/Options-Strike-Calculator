@@ -395,7 +395,7 @@ Check after the first run: the live list matches a fresh computation, and the da
 
 ## Open questions
 
-1. **Owner, at the gate:** recompute? No default. It waits for the numbers. (Switching the list
+1. **Answered, owner, 2026-12-10 ("yes, redo the past results"):** recompute. (Switching the list
    on was answered 2026-12-09: yes.)
 2. **Answered, owner, 2026-12-10 ("use the recorded price"):** returns are measured from the
    recorded entry. Phase 2 goes ahead on this spec as written.
