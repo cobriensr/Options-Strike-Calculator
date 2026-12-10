@@ -111,8 +111,8 @@ Every new feature, endpoint, hook, component, cron or pure utility ships with te
 1. **Implement.** Investigate and learn the existing patterns, write the failing test, then the code.
 2. **Verify.** Run `npm run review` and fix what fails before you report any task finished. Running tests on the files you touched is not enough: type and lint errors from a change often surface in other files. If it still fails after 2 fix attempts, go on to step 3 with the failure details.
 3. **Review.** Launch a `code-reviewer` subagent for fresh eyes. It returns `pass`, `continue` or `refactor`. What the change touches sets the tier:
-   - **None:** single-line config changes, typos, comment edits, and changes that only touch `.md` files, `.json` config or `ml/` scripts.
-   - **Light:** only tests, or at most three other code files that are all frontend. Frontend means under `src/`, except `src/main.tsx`, the service worker, files `api/` compiles (`API_COMPILED_SRC` in `eslint.config.ts`) and trade math (defined under "Owner reads" below). Run the review once, on Sonnet, and fix what it finds. Review again only if it marked an issue `important` or worse.
+   - **None:** single-line config changes, typos, comment edits, and changes that only touch `.md` files, `.json` config or `ml/` scripts. Trade math (defined under "Owner reads" below) always gets the full review, so a scoring script in `ml/` does too.
+   - **Light:** only tests, or at most three other code files that are all frontend. Frontend means under `src/`, except `src/main.tsx`, the service worker, files `api/` compiles (`API_COMPILED_SRC` in `eslint.config.ts`) and trade math. Run the review once, on Sonnet, and fix what it finds. Review again only if it marked an issue `important` or worse.
    - **Full:** everything else, and anything you're unsure about. Review again until it returns `pass`.
 4. **Act.** `pass`: commit. `continue`: apply the feedback, re-verify, and re-review as the tier says; don't start over. `refactor`: a subagent reverts the work without reimplementing it, then restart at step 1 with the feedback. After 3 iterations, commit what you have and say what's unresolved.
 
@@ -120,7 +120,7 @@ Every new feature, endpoint, hook, component, cron or pure utility ships with te
 
 - **Login and tokens:** `api/auth/`, plus `schwab.ts`, `auth-helpers.ts`, `guest-auth.ts` and `secret-*.ts` in `api/_lib/`.
 - **Database migrations:** `api/_lib/db-migrations.ts`.
-- **Trade math:** code that computes a number the owner trades on, such as a strike, premium, Greek, position size, expected move, alert score or exit. Most of it is in `src/utils/`, and in `cone-*`, `es-spx-basis`, `gexbot-expected-move`, `lottery-*`, `silent-boom*`, `takeit-*` and `zero-gamma*` under `api/_lib/`.
+- **Trade math:** code that computes a number the owner trades on, such as a strike, premium, Greek, position size, expected move, alert score or exit. Most of it is in `src/utils/`; in `cone-*`, `es-spx-basis`, `gexbot-expected-move`, `lottery-*`, `silent-boom*`, `takeit-*` and `zero-gamma*` under `api/_lib/`; and in `lottery_*.py` and `takeit/` under `ml/src/`.
 
 A refactor counts. A change only to comments, formatting or tests doesn't. Once the review passes:
 
