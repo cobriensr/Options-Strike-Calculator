@@ -1016,12 +1016,47 @@ describe('readSpots', () => {
 
     const out = await readSpots(dir, 'SPX', DATE);
 
-    expect(out.ok).toBe(false);
-    expect(out.reason).toContain('minute 29000001');
-    expect(out.reason).toContain('price');
+    expect(out).toEqual({ ok: false, reason: 'bad price at minute 29000001' });
   });
 
-  it('fails a file with a price JSON cannot carry as a finite number', async () => {
+  it('refuses a file with a non-numeric price', async () => {
+    // A numeric-looking string is still text: the price must be a number.
+    put(good({ minutes: { 29_000_000: 6401.5, 29_000_001: '6402.25' } }));
+
+    const out = await readSpots(dir, 'SPX', DATE);
+
+    expect(out).toEqual({ ok: false, reason: 'bad price at minute 29000001' });
+  });
+
+  it('refuses a file with a zero price', async () => {
+    // The good minute comes first: the file is refused whole, not trimmed.
+    put(good({ minutes: { 29_000_000: 6401.5, 29_000_001: 0 } }));
+
+    const out = await readSpots(dir, 'SPX', DATE);
+
+    expect(out).toEqual({ ok: false, reason: 'bad price at minute 29000001' });
+  });
+
+  it('refuses a file with a negative zero price', async () => {
+    // JSON.parse('-0') is -0, which is not above 0.
+    put(
+      `{"symbol":"SPX","date":"${DATE}","source":"tape","minutes":{"29000000":6401.5,"29000001":-0}}`,
+    );
+
+    const out = await readSpots(dir, 'SPX', DATE);
+
+    expect(out).toEqual({ ok: false, reason: 'bad price at minute 29000001' });
+  });
+
+  it('refuses a file with a negative price', async () => {
+    put(good({ minutes: { 29_000_000: 6401.5, 29_000_001: -6402.25 } }));
+
+    const out = await readSpots(dir, 'SPX', DATE);
+
+    expect(out).toEqual({ ok: false, reason: 'bad price at minute 29000001' });
+  });
+
+  it('refuses a file with a price JSON cannot carry as a finite number', async () => {
     // JSON.stringify turns NaN and Infinity into null; a hand-written 1e999
     // parses to Infinity.
     put(
@@ -1030,7 +1065,19 @@ describe('readSpots', () => {
 
     const out = await readSpots(dir, 'SPX', DATE);
 
-    expect(out.ok).toBe(false);
-    expect(out.reason).toContain('minute 29000000');
+    expect(out).toEqual({ ok: false, reason: 'bad price at minute 29000000' });
+  });
+
+  it('accepts the smallest positive price', async () => {
+    // The guard is > 0, not >= 1: a tiny positive number is still a price.
+    put(good({ minutes: { 29_000_000: Number.MIN_VALUE } }));
+
+    const out = await readSpots(dir, 'SPX', DATE);
+
+    expect(out).toEqual({
+      ok: true,
+      source: 'tape',
+      minutes: new Map([[29_000_000, Number.MIN_VALUE]]),
+    });
   });
 });

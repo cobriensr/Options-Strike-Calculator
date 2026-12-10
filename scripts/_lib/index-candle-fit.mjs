@@ -76,8 +76,10 @@ function median(values) {
  * Never throws. A file that is missing, unreadable, not JSON, not an object,
  * for another symbol or date, from a source other than `tape` or `parity`,
  * without minutes, or holding a minute key that is not a whole number or a
- * price that is not a finite number is `ok: false`, the reason naming the file
- * and what is wrong. Whether the source suits the symbol is fitRatio's gate.
+ * price that is not a finite number above 0 is `ok: false`, the reason saying
+ * what is wrong (all but a bad price name the file too: `bad price at minute
+ * <key>`). One bad price refuses the whole file. Whether the source suits the
+ * symbol is fitRatio's gate.
  */
 export async function readSpots(dir, symbol, date) {
   const name = `${symbol}-${date}-spots.json`;
@@ -144,11 +146,11 @@ function minutesOf(name, body) {
         reason: `${name} has minute key ${JSON.stringify(key)}, not a whole UTC epoch minute`,
       };
     }
-    if (!Number.isFinite(price)) {
-      return {
-        ok: false,
-        reason: `${name} has no finite price for minute ${key}`,
-      };
+    // A price is a number above 0: a zero, negative or non-numeric one refuses
+    // the whole file, so a refit never fits to a partly bad one. (-0 is not
+    // above 0.) `Number.isFinite` is false for a string or null, uncoerced.
+    if (!(Number.isFinite(price) && price > 0)) {
+      return { ok: false, reason: `bad price at minute ${key}` };
     }
     minutes.set(minute, price);
   }
