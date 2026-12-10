@@ -1,7 +1,7 @@
 # UW Periscope capture
 
-**Date:** 2026-12-07. **Status:** Phase 1 live since 2026-12-08 00:25 CT (As built, below);
-phase 2 not started.
+**Date:** 2026-12-07. **Status:** Phase 1 live since 2026-12-08 00:25 CT, phase 2 since
+2026-12-09 17:21 CT (both under As built, below).
 
 **As built (phase 1, 2026-12-08):**
 - Migration #217 applied to production on 2026-12-07 (`b33c20b66`).
@@ -63,6 +63,32 @@ phase 2 not started.
   - The call/put split can't be derived: a call and a put at one strike have the same
     gamma. At 7205, about +433 calls and −303 puts show only as net +130 and gamma +68.
   - The first study's spec decides both the derivation and whether the split matters.
+
+**As built (phase 2, 2026-12-09):**
+- The code reached main as `a54d24e3d..858304a1f`, with CI green. Railway deployment
+  `3e79d835` booted it at 17:20 CT with the archive off. The four `R2_*` variables were
+  set as references to `nightly`'s with deploys skipped, and deployment `4739319c` turned
+  it on at 17:20:49 CT: `periscope archive on`, 9 of 9 shards connected.
+- The first snapshot after that is stamped 19:16 CT. Its object,
+  `periscope/raw/2026-12-10/SPX/1796865360000-1796858449461_b20e-0.jsonl.gz`, landed at
+  19:17:27 CT, half a second after the snapshot finalized.
+- Checked at 19:24 CT:
+  - each of the 7 snapshots finalized so far, 19:16 to 19:22 CT, has its object;
+  - the newest object, downloaded: 17 lines, 17,289 rows (= `received-rows`, with
+    `repeated-rows` and `invalid-rows` 0), 1.57 MB of JSON in 288 KB, and the ETag is
+    the body's MD5;
+  - no Periscope alert and no other uw-stream issue in Sentry;
+  - `periscope_archive.queued_bytes` 0 on every pipeline-minute line; process RSS 127 MB,
+    up from 115 MB before the first upload.
+- Refinements made in review, recorded in the phase 2 section:
+  - a failed TLS handshake (`SSLError`) is a transient failure;
+  - a snapshot keeps its newest 256 lines (`MAX_ARCHIVE_LINES`);
+  - a third drop kind, `refused`, and a `periscope_archive_dead` alert.
+- UW sent no snapshot between 17:21 and 19:16 CT. The self-heal reconnected Periscope's
+  socket every 15 minutes through that gap, as designed. Any off-hours stale alert (open
+  question 4) has to leave it out.
+- Not measured yet: an in-session object's size, and the retry and drop paths against a
+  real R2 outage.
 
 **Builds on:** `docs/superpowers/specs/uw-periscope-ws-capture-2026-10-29.md` (status
 Plan, never built). That spec's capture phases (P1 migration, P2a plumbing, P2b handler,
@@ -579,7 +605,8 @@ object.
   where a key is written twice, and it can't change what is stored.
 - **Body:** the snapshot's frame payloads in arrival order, one per line, re-serialized
   with orjson (value-identical to what was received, not byte-identical: the router has
-  already parsed them), gzip'd.
+  already parsed them), gzip'd. A snapshot keeps its newest 256 lines, about 15
+  deliveries, so a board UW replays over and over can't grow without bound.
 - **Metadata:** `ticker`, `snapshot-ms`, `total-rows`, `received-rows`, `invalid-rows`,
   `repeated-rows`, `frames`, `complete`, `finalize-reason`, `received-at`, `writer-id`.
 - **Off the event loop:** on finalize, the handler serializes the frames with orjson (a
@@ -590,11 +617,14 @@ object.
   `ContentLength` equals the body length and the ETag equals the body's MD5 (single-part
   put). The snapshot being uploaded stays at the head of the queue until it lands, so an
   R2 outage fills the queue instead of draining it into drops (plan review, 2026-12-09).
-  A transient failure (no response, an HTTP 5xx, 408 or 429) retries with a backoff that
-  doubles to 60 s and no count limit; any other failure (another 4xx, a verify mismatch)
-  retries `ARCHIVE_RETRIES` times, then is dropped and counted. A full queue drops the
-  oldest, the one being retried included, counted. Either drop sends a Sentry warning at
-  most once per 15 minutes per kind. boto3 adds ≈ 30 MB to the process (import and one
+  A transient failure (no response, a failed TLS handshake, an HTTP 5xx, 408 or 429)
+  retries with a backoff that doubles to 60 s and no count limit; any other failure
+  (another 4xx, a verify mismatch) retries `ARCHIVE_RETRIES` times, then is dropped and
+  counted. A full queue drops the oldest, the one being retried included, counted. Either
+  drop, or a snapshot the archive refuses as malformed, sends a Sentry warning at most
+  once per 15 minutes per kind. If the boto3 client can't be built, or the worker loop
+  itself fails, the archive stops for that process and sends one Sentry error
+  (`alert=periscope_archive_dead`). boto3 adds ≈ 30 MB to the process (import and one
   client, tracemalloc 2026-12-09). The archive module turns urllib3's `InsecureRequestWarning`
   into an error with `warnings.simplefilter` (r2-storage TLS rule); that filter applies
   to the whole process. The Sentry SDK's transport also uses urllib3, with verified TLS,

@@ -14,11 +14,11 @@
 
 - Worktree `f:\dev\strike-calculator\.worktrees\periscope-capture`, branch `periscope-capture`, synced to origin/main at `7c296a85c`.
 - Key, write-once: `periscope/raw/{YYYY-MM-DD}/SPX/{snapshot_ms}-{writer_id}-{n}.jsonl.gz`; the date is the **UTC** date of `snapshot_ts`; `writer_id = f"{boot_epoch_ms}_{secrets.token_hex(2)}"` (13 digits, `_`, 4 hex); `n` is the archive's counter, taken at `submit` (= at finalize), starting at 0. Prefix `periscope/` only; never a key under `fulltape/`. Nothing in this plan deletes or overwrites an R2 object, except a retry re-putting its own key with identical bytes.
-- Body: each accepted frame payload re-serialized with `orjson.dumps`, in arrival order, each line ending `\n`, gzip'd once with `gzip.compress(body, compresslevel=6, mtime=0)`. `ContentType="application/gzip"`, no `ContentEncoding`.
+- Body: each accepted frame payload (as built: the snapshot's newest 256, `MAX_ARCHIVE_LINES`) re-serialized with `orjson.dumps`, in arrival order, each line ending `\n`, gzip'd once with `gzip.compress(body, compresslevel=6, mtime=0)`. `ContentType="application/gzip"`, no `ContentEncoding`.
 - Metadata (all values ASCII strings): `ticker`, `snapshot-ms`, `total-rows`, `received-rows`, `invalid-rows`, `repeated-rows`, `frames`, `complete` (`"true"`/`"false"`), `finalize-reason`, `received-at` (ISO 8601 UTC), `writer-id` (added by the archive).
 - Constants in `archive.py`, no env vars (R7): `ARCHIVE_QUEUE_MAX = 20` snapshots (the one being uploaded included), `ARCHIVE_RETRIES = 3`, `_BACKOFF_FIRST_S = 1.0`, `_BACKOFF_CAP_S = 60.0`, `DROP_ALERT_WINDOW_S = 900`, `CONNECT_TIMEOUT_S = 5`, `READ_TIMEOUT_S = 15`, `GZIP_LEVEL = 6`, `R2_VARIABLES = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT_URL", "R2_BUCKET_FULLTAPE")`.
 - **Retries** (spec review, 2026-12-09; the queue is sized for "20 minutes of R2 outage", so an outage must fill it, not drain it into drops). The item being uploaded stays at the head of the queue until it lands. Waits double from `_BACKOFF_FIRST_S` to at most `_BACKOFF_CAP_S`, through the stop event.
-  - **Transient failure** (no response: `EndpointConnectionError`, `ConnectTimeoutError`, `ReadTimeoutError`, `ConnectionClosedError`; or an HTTP 5xx, 408 or 429, or the codes `SlowDown`, `RequestTimeout`, `InternalError`, `ServiceUnavailable`): retried with no count limit, until it lands, `stop()` is called, or a full queue evicts it.
+  - **Transient failure** (no response: `EndpointConnectionError`, `ConnectTimeoutError`, `ReadTimeoutError`, `ConnectionClosedError`, and as built `SSLError`; or an HTTP 5xx, 408 or 429, or the codes `SlowDown`, `RequestTimeout`, `InternalError`, `ServiceUnavailable`): retried with no count limit, until it lands, `stop()` is called, or a full queue evicts it.
   - **Any other failure** (another 4xx such as `AccessDenied` or `NoSuchBucket`, a verify mismatch, an unexpected exception): retried `ARCHIVE_RETRIES` times, then dropped and counted in `upload_drops`.
   - **Overflow:** a `submit` that finds `ARCHIVE_QUEUE_MAX` items evicts the oldest, the head, even mid-upload: it sets that item's `evicted` flag, counts `overflow_drops`, and the worker, checking the flag before each attempt, moves on. A put that lands after its item was evicted still counts as `uploaded`.
 - boto3 client, built inside the worker thread and used by no other thread: `boto3.client("s3", endpoint_url=…, aws_access_key_id=…, aws_secret_access_key=…, region_name="auto", verify=True, config=Config(signature_version="s3v4", connect_timeout=CONNECT_TIMEOUT_S, read_timeout=READ_TIMEOUT_S, retries={"mode": "standard"}, request_checksum_calculation="when_required", response_checksum_validation="when_required"))`. The checksum settings match `api/_lib/r2.ts` (R2 and the SDKs' default checksums). `start()` calls `warnings.simplefilter("error", urllib3.exceptions.InsecureRequestWarning)` (r2-storage TLS rule).
@@ -62,8 +62,8 @@ Queue: a `collections.deque[_Queued]` plus a `threading.Condition`. `submit` app
 
 Drops: an upload drop or an overflow drop logs a WARNING naming the key, and sends `capture_message(…, level="warning", tags={"component": "archive", "alert": "periscope_archive_drop", "kind": "upload" | "overflow"}, context={"key": …, "counts": …})` at most once per `DROP_ALERT_WINDOW_S` per kind. Sentry rule 6476937 matches any `alert` tag starting `periscope_` at every level (checked 2026-12-09), so these warnings email the owner, throttled to one per 30 minutes per issue. Client creation failure: `capture_exception(exc, tags={"component": "archive", "stage": "client"})` once; the archive is dead: what is queued is dropped and counted in `upload_drops` (one WARNING line with the count), and later submits are refused.
 
-- [ ] **Step 1: Dependency.** Edit `requirements.in`, run the uv compile from `uw-stream/`, then install into the main checkout's uw-stream venv, which uv made and which has no pip: `uv pip install --python F:/dev/strike-calculator/uw-stream/.venv/Scripts/python.exe -r requirements-dev.txt` (from `uw-stream/`). That venv is shared with the main checkout; adding boto3 to it is expected. Expected: `requirements.txt` gains `boto3`, `botocore`, `jmespath`, `s3transfer`, `python-dateutil` and `six`, and no other pin changes (check `git diff requirements.txt`).
-- [ ] **Step 2: Write the failing tests** in `tests/test_archive.py`:
+- [x] **Step 1: Dependency.** Edit `requirements.in`, run the uv compile from `uw-stream/`, then install into the main checkout's uw-stream venv, which uv made and which has no pip: `uv pip install --python F:/dev/strike-calculator/uw-stream/.venv/Scripts/python.exe -r requirements-dev.txt` (from `uw-stream/`). That venv is shared with the main checkout; adding boto3 to it is expected. Expected: `requirements.txt` gains `boto3`, `botocore`, `jmespath`, `s3transfer`, `python-dateutil` and `six`, and no other pin changes (check `git diff requirements.txt`).
+- [x] **Step 2: Write the failing tests** in `tests/test_archive.py`:
   - `test_archive_key_uses_the_utc_date`: `archive_key("SPX", ms(2026-12-09 12:00 UTC), "1765280000000_ab12", 0) == "periscope/raw/2026-12-09/SPX/<ms>-1765280000000_ab12-0.jsonl.gz"`, and a snapshot at 18:30 CT on 2026-12-09 lands under `periscope/raw/2026-12-10/`.
   - `test_writer_id_is_boot_ms_and_four_hex`: with `time.time` patched to a fixed value and `secrets.token_hex` patched to return `"ab12"`, `writer_id == f"{fixed_ms}_ab12"`; unpatched, it matches `r"[0-9]{13}_[0-9a-f]{4}"`.
   - `test_each_submit_takes_a_new_n`: two submits of the same `snapshot_ms` return keys ending `-0.jsonl.gz` and `-1.jsonl.gz`.
@@ -84,10 +84,10 @@ Drops: an upload drop or an overflow drop logs a WARNING naming the key, and sen
   - `test_stop_does_not_wait_for_a_put_in_progress`: a put blocked on a `threading.Event`, one more item queued → `stop()` returns 1 in under 0.5 s and logs one `periscope archive stopped` line (`service_log_records` fixture); then set the event and join the thread so it does not leak.
   - `test_submit_after_stop_is_refused`: `stop()` then `submit` → None, `refused == 1`; a second `stop()` returns 0 and logs nothing.
   - `test_queued_bytes_tracks_the_queue`: two queued items of 10 and 20 line bytes → `queued_bytes() == 30`; after an overflow drop it falls by the dropped item's size.
-- [ ] **Step 3:** Run `python -m pytest tests/test_archive.py`. Expected: FAIL (no module `archive`).
-- [ ] **Step 4:** Implement `uw-stream/src/archive.py` to the interfaces above. Module docstring: what it archives, the key layout, why one thread owns the client (r2-storage TLS rule), the drop rules, the spec path.
-- [ ] **Step 5:** Run the three uw-stream gates. Expected: all pass, the whole suite included.
-- [ ] **Step 6: Commit** `requirements.in`, `requirements.txt`, `src/archive.py`, `tests/test_archive.py`: `feat(uw-stream): Add the Periscope R2 archive writer, not yet wired`.
+- [x] **Step 3:** Run `python -m pytest tests/test_archive.py`. Expected: FAIL (no module `archive`).
+- [x] **Step 4:** Implement `uw-stream/src/archive.py` to the interfaces above. Module docstring: what it archives, the key layout, why one thread owns the client (r2-storage TLS rule), the drop rules, the spec path.
+- [x] **Step 5:** Run the three uw-stream gates. Expected: all pass, the whole suite included.
+- [x] **Step 6: Commit** `requirements.in`, `requirements.txt`, `src/archive.py`, `tests/test_archive.py`: `feat(uw-stream): Add the Periscope R2 archive writer, not yet wired`.
 
 Skills: `r2-storage`, `python-packaging`, `test-master`.
 
@@ -115,7 +115,7 @@ Main:
 - `_run` calls it right after `_bind_periscope_reconnect`, before any connector task starts, and passes the result to `_shutdown`.
 - `_shutdown` calls `archive.stop()` (when not None) after the handler drains (step 2) and before step 3, so the snapshots the drain finalizes are counted in its line.
 
-- [ ] **Step 1: Write the failing tests.**
+- [x] **Step 1: Write the failing tests.**
   - `tests/test_config_r2.py::test_r2_variables_are_optional_and_secret`: `Settings()` with none set has blank values; with all four set (monkeypatched env) it reads them, and `repr(settings)` contains neither key value.
   - `tests/test_periscope.py` (bind a recording fake with `submit` returning `f"key-{n}"`):
     - `test_every_finalized_snapshot_is_archived_inside_and_outside_the_window`: a closed snapshot at 03:00 CT → one submit, `lines` equal `tuple(orjson.dumps(p) for p in payloads)`, metadata exactly the ten keys other than `writer-id`, with `complete="true"`, `finalize-reason="closed"`; no Neon write. A stale in-window snapshot → submitted with `complete="false"`, `finalize-reason="stale"`, and still written to Neon.
@@ -134,10 +134,10 @@ Main:
     - `test_start_archive_skips_without_a_periscope_channel`: all set, no Periscope handler → None, not constructed.
     - `test_start_archive_survives_a_start_failure`: the recording class's `start` raises `RuntimeError` → None, one `capture_exception` with `stage="archive_start"`, the handler's `archive` is None.
     - `test_shutdown_stops_the_archive_after_the_drains`: a recorded call order shows every handler `drain` before `archive.stop`; `_shutdown` without `archive` behaves as before.
-- [ ] **Step 2:** Run `python -m pytest tests/test_config_r2.py tests/test_periscope.py tests/test_main.py`. Expected: the new tests FAIL.
-- [ ] **Step 3:** Implement config, handler and main to the interfaces above. Update the handler's module docstring (frames kept as orjson lines for the archive; every finalize archives) and `_shutdown`'s docstring (the archive stop after step 2).
-- [ ] **Step 4:** Run the three uw-stream gates. Expected: all pass, the whole suite included (the shutdown-budget test unchanged).
-- [ ] **Step 5: Commit** the six files: `feat(uw-stream): Archive every finalized Periscope snapshot to R2`.
+- [x] **Step 2:** Run `python -m pytest tests/test_config_r2.py tests/test_periscope.py tests/test_main.py`. Expected: the new tests FAIL.
+- [x] **Step 3:** Implement config, handler and main to the interfaces above. Update the handler's module docstring (frames kept as orjson lines for the archive; every finalize archives) and `_shutdown`'s docstring (the archive stop after step 2).
+- [x] **Step 4:** Run the three uw-stream gates. Expected: all pass, the whole suite included (the shutdown-budget test unchanged).
+- [x] **Step 5: Commit** the six files: `feat(uw-stream): Archive every finalized Periscope snapshot to R2`.
 
 Skills: `unusual-whales-websocket`, `pydantic-models-py`, `r2-storage`, `test-master`.
 
@@ -148,14 +148,14 @@ Skills: `unusual-whales-websocket`, `pydantic-models-py`, `r2-storage`, `test-ma
 - Modify: `CLAUDE.md`: the uw-stream architecture line, after `ws_periscope_snapshots + ws_periscope_expiries (api migration #217)`, adds `, and every finalized snapshot to R2 periscope/raw/`; the four `R2_*` env rows' source cell becomes exactly `R2 (Vercel; Railway nightly, uw-stream; local tape scripts)` (59 characters, the column's width, so Prettier re-pads nothing).
 - Modify: `.env.example`: comments only. The R2 block's header mentions the Periscope archive (uw-stream); the `uw-stream:` line in the Railway block gains `R2_* (optional; Periscope archive)`.
 
-- [ ] **Step 1:** Make the three edits. Run `npx prettier --check CLAUDE.md` from the worktree root. Expected: clean.
-- [ ] **Step 2: Commit** the three files: `docs(uw-stream): Document the Periscope R2 archive and its variables`. If the commit gate asks for a seal because of `.env.example`, run `npm run review` from PowerShell at `F:\dev\strike-calculator\.worktrees\periscope-capture` and commit again.
+- [x] **Step 1:** Make the three edits. Run `npx prettier --check CLAUDE.md` from the worktree root. Expected: clean.
+- [x] **Step 2: Commit** the three files: `docs(uw-stream): Document the Periscope R2 archive and its variables`. If the commit gate asks for a seal because of `.env.example`, run `npm run review` from PowerShell at `F:\dev\strike-calculator\.worktrees\periscope-capture` and commit again.
 
 ### Task 4 (main session): Ship and turn on
 
 Not for a subagent. After 15:00 CT and before 08:30 CT.
 
-- [ ] **Step 1:** Fast-forward main to the branch, push once (both code commits redeploy uw-stream). Watch the Railway deployment to SUCCESS; logs show `periscope archive off: R2 not configured`, every shard connected, Periscope snapshots finalizing, no restarts.
-- [ ] **Step 2:** Checked 2026-12-09: the service is named `nightly` (project Theta-Options), and Railway CLI 5.71.0 takes `railway variable set KEY=VALUE --service uw-stream --skip-deploys`. Set each of uw-stream's four `R2_*` variables to the reference `${{nightly.R2_…}}` (single-quoted so the shell leaves it alone), from the scratch-linked dir; the references hold no secret and nothing prints a value. Then redeploy once.
-- [ ] **Step 3:** Verify: logs show `periscope archive on` and finalized lines with an `archive_key`; no `periscope_archive_*` Sentry events; after 5 minutes, a read-only listing of `periscope/raw/<today UTC>/SPX/` (ml/.venv, one single-threaded client, `grep -c InsecureRequestWarning` = 0) shows about one object a minute; download one, check that it decompresses to `frames` lines whose rows add up to `received-rows` + `repeated-rows` + `invalid-rows`.
-- [ ] **Step 4:** Record "As built" for phase 2 in the spec (commits, deploy ids, first object, sizes); update the local `r2-storage` skill (the `periscope/raw/` prefix and its writer) and the local `unusual-whales-websocket` skill; update memory `periscope-ws-capture`.
+- [x] **Step 1:** Fast-forward main to the branch, push once (both code commits redeploy uw-stream). Watch the Railway deployment to SUCCESS; logs show `periscope archive off: R2 not configured`, every shard connected, Periscope snapshots finalizing, no restarts.
+- [x] **Step 2:** Checked 2026-12-09: the service is named `nightly` (project Theta-Options), and Railway CLI 5.71.0 takes `railway variable set KEY=VALUE --service uw-stream --skip-deploys`. Set each of uw-stream's four `R2_*` variables to the reference `${{nightly.R2_…}}` (single-quoted so the shell leaves it alone), from the scratch-linked dir; the references hold no secret and nothing prints a value. Then redeploy once.
+- [x] **Step 3:** Verify: logs show `periscope archive on` and finalized lines with an `archive_key`; no `periscope_archive_*` Sentry events; a read-only listing of `periscope/raw/<UTC date>/SPX/` (ml/.venv, one single-threaded client, `grep -c InsecureRequestWarning` = 0) shows about one object a minute; download one, check that it decompresses to `frames` lines whose rows add up to `received-rows` + `repeated-rows` + `invalid-rows`. (As built: UW sends no snapshots from about 16:00 to 19:15 CT, so the check waited until 19:24 CT, and from 18:00 CT in winter the folder is the next day's UTC date. A board replayed past the 256-line cap has fewer lines than `frames`.)
+- [x] **Step 4:** Record "As built" for phase 2 in the spec (commits, deploy ids, first object, sizes); update the local `r2-storage` skill (the `periscope/raw/` prefix and its writer) and the local `unusual-whales-websocket` skill; update memory `periscope-ws-capture`.
