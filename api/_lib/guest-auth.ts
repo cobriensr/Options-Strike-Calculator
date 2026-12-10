@@ -22,7 +22,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 
-import { checkBot, isOwner, parseCookies } from './api-helpers.js';
+import { checkBot, isOwner, parseCookies } from './auth-helpers.js';
 import logger from './logger.js';
 
 export const GUEST_COOKIE = 'sc-guest';

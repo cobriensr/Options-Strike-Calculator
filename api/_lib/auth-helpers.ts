@@ -636,18 +636,3 @@ export function setCacheHeaders(
   res.setHeader('Cache-Control', directives.join(', '));
   res.setHeader('Vary', 'Cookie');
 }
-
-// ============================================================
-// GUEST AUTH RE-EXPORTS
-// ============================================================
-
-// Endpoints that accept either owner sessions OR valid guest keys import
-// these helpers via api-helpers (next to their existing rejectIfNotOwner
-// imports) so the rename is a one-symbol swap. Logic lives in guest-auth.ts.
-
-export {
-  rejectIfNotOwnerOrGuest,
-  guardOwnerOrGuestEndpoint,
-  isOwnerOrGuest,
-  isGuest,
-} from './guest-auth.js';
