@@ -397,7 +397,14 @@ Check after the first run: the live list matches a fresh computation, and the da
 
 1. **Owner, at the gate:** recompute? No default. It waits for the numbers. (Switching the list
    on was answered 2026-12-09: yes.)
-2. **Owner, at the gate:** measure returns from the recorded entry, or from the ask once the
-   alert is on screen? Default: the recorded entry.
-3. **Owner, at the gate:** tickers with no row in the frozen list (about 35 of 86) can never be
-   hidden, because the refit only updates existing rows. Default: leave it that way.
+2. **Answered, owner, 2026-12-10 ("use the recorded price"):** returns are measured from the
+   recorded entry. Phase 2 goes ahead on this spec as written.
+3. **Owner, at the gate:** tickers with no row in the frozen list (33 of 84) can never be
+   hidden, because the refit only updates existing rows. Default: leave it that way. The owner
+   was told on 2026-12-10 and didn't object.
+
+**What Phase 1 found (2026-12-10).** "Does hiding help?" came back **no**, so Phase 3 is asked
+again before it runs. Chosen settings: `WINDOW` 5, `PERSIST` 5, `DROP` 30%, `GRACE` 30, trigger
+counts as a peak. In the confirm window they average −2.8% an entry, against −3.3% for the
+defaults and −2.6% for holding to the close: the rule doesn't beat holding. Today's stored value
+averages +10.0% there.
