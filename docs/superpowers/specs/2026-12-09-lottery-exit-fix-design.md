@@ -201,15 +201,18 @@ later quote. These don't affect the choice. If the rule doesn't beat holding to 
 report and the tooltip say so.
 
 **The entry, priced the way a person pays.** In the confirm window only, the same rule with the
-entry at the ask of the first usable quote after `inserted_at`.
+entry at the ask of the first usable quote at or after `S`. The rule then starts from that quote.
+The ticker list is also shown both ways, so the owner can pick the entry price knowing what it
+does to the list.
 
 ### The owner's gate
 
 One message, with the flips first:
 
 1. **The list.** For each ticker: hidden or shown now (frozen 06-17), under a refit with
-   today's rule, and under a refit with the new rule, with its fire counts. The middle column
-   separates "the list was stale" from "the rule was wrong".
+   today's rule, and under a refit with the new rule (from each of the two entry prices), with
+   its fire counts. The refit with today's rule separates "the list was stale" from "the rule
+   was wrong".
 2. **What the feed does.** Rows hidden and tier 1 and 2 counts a day under each list, over the
    last 20 sessions, and how many tickers would change sides on a typical day.
 3. **Does hiding help?** For each month start with at least 30 sessions in the 90 days before
@@ -336,6 +339,7 @@ fills it again.
   its test
 - _Feed text:_ `src/components/LotteryFinder/types.ts` and its test, the comment in
   `LotteryRow.tsx:265`, and the wording in `index.tsx:85` and `:1484`
+- _Backup and undo:_ `scripts/lottery_exit_backup.py` (new) and its test
 
 **Size:** one day, then two nights of watching.
 
@@ -350,8 +354,10 @@ weekday at 23:55 UTC (17:55 CT in winter, 18:55 in summer). `writeLiveTickerStat
 refuses a run that would clear more tickers than it keeps.
 
 **It changes more than tomorrow's feed.** The feed joins each alert to its ticker's current
-quintile, so every refresh re-tiers and re-hides past alerts. It also moves the tier 1 share
-that the weights gate checks.
+quintile, so every refresh can move a past alert to another tier, or bring back one that was
+hidden. Hiding is gentler: a ticker once shown on a day stays shown on that day for a week
+(`lottery_kept_tickers`, `KEPT_RETENTION_DAYS` = 7), so only older alerts can disappear. The
+refresh also moves the tier 1 share that the weights gate checks.
 
 Check after the first run: the live list matches a fresh computation, and the daily
 `lottery_ticker_stats stale` warning stops.
