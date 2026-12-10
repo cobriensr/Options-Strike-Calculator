@@ -3,16 +3,14 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
-  readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ESLint } from 'eslint';
-import ts from 'typescript';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { relativeValueImports, resolveRelative } from './value-imports.mjs';
 
 /**
  * Drift guard for the `.js` extension rule's scope in eslint.config.ts.
@@ -44,66 +42,6 @@ function sourceFiles(dir) {
     }
   }
   return out;
-}
-
-/**
- * Relative specifiers of the file's value imports, re-exports and dynamic
- * `import('…')` calls with a string-literal argument, wherever they sit in
- * the file (an import() usually sits inside a function). `import type`,
- * `export type … from` and type-position `import('…')` types are skipped:
- * they're erased at compile time, so they never reach Node's resolver. A
- * computed specifier can't be resolved statically and is skipped too.
- */
-function relativeValueImports(file) {
-  const source = ts.createSourceFile(
-    file,
-    readFileSync(file, 'utf8'),
-    ts.ScriptTarget.Latest,
-  );
-  const specs = [];
-  const visit = (node) => {
-    let spec;
-    if (ts.isImportDeclaration(node)) {
-      if (node.importClause?.phaseModifier !== ts.SyntaxKind.TypeKeyword)
-        spec = node.moduleSpecifier;
-    } else if (ts.isExportDeclaration(node)) {
-      if (!node.isTypeOnly) spec = node.moduleSpecifier;
-    } else if (
-      ts.isCallExpression(node) &&
-      node.expression.kind === ts.SyntaxKind.ImportKeyword
-    ) {
-      spec = node.arguments[0];
-    }
-    if (
-      spec != null &&
-      ts.isStringLiteralLike(spec) &&
-      spec.text.startsWith('.')
-    ) {
-      specs.push(spec.text);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
-  return specs;
-}
-
-/**
- * The .ts/.tsx file a relative specifier resolves to, or undefined. A `.js`
- * or `.ts` suffix is dropped first (tsconfig.api.json sets
- * allowImportingTsExtensions), then x.ts, x.tsx and x/index.ts are tried.
- */
-function resolveRelative(fromFile, spec) {
-  const base = path.resolve(path.dirname(fromFile), spec);
-  const stem = base.replace(/\.(js|ts)$/, '');
-  return [`${stem}.ts`, `${stem}.tsx`, path.join(base, 'index.ts')].find(
-    (candidate) => {
-      try {
-        return statSync(candidate).isFile();
-      } catch {
-        return false;
-      }
-    },
-  );
 }
 
 /** src/ files reached from `root`/api through value imports, root-relative. */
@@ -227,6 +165,8 @@ describe('eslint-api-src-scope walker (fixtures)', () => {
         'comp.tsx': '',
         'dir/index.ts': '',
         'bar/baz.ts': '',
+        'widget/index.tsx': '',
+        'widget/Panel.tsx': '',
       });
       caller = path.join(root, 'caller.ts');
     });
@@ -245,10 +185,20 @@ describe('eslint-api-src-scope walker (fixtures)', () => {
       ['./dir', 'dir/index.ts'],
       ['./dir/index.js', 'dir/index.ts'],
       ['./bar/baz.js', 'bar/baz.ts'],
+      ['./comp.tsx', 'comp.tsx'],
+      ['./widget', 'widget/index.tsx'],
+      ['./widget/index', 'widget/index.tsx'],
+      ['./widget/index.js', 'widget/index.tsx'],
+      ['./widget/Panel.tsx', 'widget/Panel.tsx'],
       ['./missing.js', undefined],
       ['./dir.js', undefined],
     ])('resolves %s to %s', (spec, expected) => {
       expect(rel(resolveRelative(caller, spec))).toBe(expected);
+    });
+
+    it("resolves '.' from a file in a component folder to the folder's index.tsx", () => {
+      const panel = path.join(root, 'widget/Panel.tsx');
+      expect(rel(resolveRelative(panel, '.'))).toBe('widget/index.tsx');
     });
   });
 
