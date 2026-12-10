@@ -1280,13 +1280,20 @@ day is fresh when its entry equals the fingerprint its tape and fires give now:
 | Family        | Fingerprint                                                                               |
 | ------------- | ----------------------------------------------------------------------------------------- |
 | `chains`      | `{tape ETag}\|v{CHAINS_VERSION}`, or the literal `seed`                                   |
-| `exit-policy` | `{tape ETag}\|v{DERIVE_VERSION}\|{md5}` over the day's enriched fires                     |
+| `exit-policy` | `{tape ETag}\|v{DERIVE_VERSION}\|{md5}` over the ids of the day's enriched fires          |
 | `flow-timing` | `{tape ETag}\|v{DERIVE_VERSION}\|{md5}` over the ids of the day's fires with an inversion |
 
 So a re-landed tape, a new version, or a fire that gains an outcome or an inversion
 makes the day stale, and `research-derive` rebuilds it, newest first. A chains day marked
 `seed` is one seeded from the retired CSV archive: it is never re-derived, whatever
 the tape's ETag does (`seed` is fresh for no other family).
+
+The two fire-family reports download only the days the manifest calls fresh. While a
+`DERIVE_VERSION` bump catches up (a few nights), a report therefore covers the days
+re-derived so far and names the rest as "not derived yet": a day file of the old
+version is never read beside one of the new, and it is overwritten when its day comes up.
+Version 2 of both scripts is the causal exit rule (`simulate_rollover_exit`); `exit-policy`
+v2 also drops the `flow_inv_or_trail50_15` column.
 
 - **A run rewrites the whole manifest.** It reads it at the start and saves it after
   each day it derives, once that day's objects are in R2. A hand edit made while a run
