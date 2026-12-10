@@ -451,6 +451,7 @@ class FakeDb:
         self.flow = flow or {}  # date -> rows
         self.stats = stats or []
         self.errors = errors or {}  # date -> exception raised reading its fires
+        self.flow_errors: dict[str, Exception] = {}  # date -> raised reading its flow
         self.statements: list[tuple[str, object]] = []
         self.connections: list[SimpleNamespace] = []
 
@@ -487,6 +488,8 @@ class FakeCursor:
             self.description, self._rows = FIRE_COLUMNS, list(self.db.fires.get(day, []))
         elif 'FROM net_flow_per_ticker_history' in sql:
             tickers, midnight, _ = params
+            if midnight[:10] in self.db.flow_errors:
+                raise self.db.flow_errors[midnight[:10]]
             rows = self.db.flow.get(midnight[:10], [])
             self.description = FLOW_COLUMNS
             self._rows = [r for r in rows if r[0] in tickers]
@@ -548,6 +551,12 @@ def three_days(neon) -> tuple[str, str, str]:
     for i, day in enumerate(days):
         neon.db.fires[day] = [fire(10 * i + 1, 'TSLA', CHAIN_C, 'C', day=day)]
         neon.db.flow[day] = [('TSLA', minute(1), Decimal('1.00'), Decimal('2.00'))]
+    # The first day is a check day: its pull also reads the check's tickers, and
+    # a day whose flow file lacks one of them is pulled again.
+    neon.db.flow[days[0]] += [
+        ('NVDA', minute(1), Decimal('3.00'), Decimal('4.00')),
+        ('AAPL', minute(1), Decimal('5.00'), Decimal('6.00')),
+    ]
     return days
 
 
@@ -588,7 +597,8 @@ def test_neon_writes_the_fires_the_flow_and_the_reference_files(neon):
         ('TSLA', minute(2), Decimal('NaN'), Decimal('-1500.00')),
         ('TSLA', minute(3), Decimal('Infinity'), None),
         ('TSLA', minute(4), Decimal('1200.00'), Decimal('-1700.00')),
-        ('XYZ', minute(1), Decimal('7.00'), Decimal('8.00')),  # fired by nobody
+        ('NVDA', minute(1), Decimal('300.00'), Decimal('-4.00')),  # a check ticker, fired by nobody
+        ('XYZ', minute(1), Decimal('7.00'), Decimal('8.00')),  # fired by nobody, not checked
     ]
 
     assert neon.run() == 0
@@ -600,9 +610,10 @@ def test_neon_writes_the_fires_the_flow_and_the_reference_files(neon):
     assert dates_in(out / 'flow') == [DAY, '2026-05-21']
     assert neon.db.queries('lottery_finder_fires') == [(DAY,), ('2026-05-21',)]
     # One flow query, for the date that had fires: both sides, the fired tickers
-    # only, from UTC midnight (the window load_matched_flow reads).
+    # and (the date being a check day) the check's own, from UTC midnight (the
+    # window load_matched_flow reads).
     assert neon.db.queries('net_flow_per_ticker_history') == [
-        (['AAPL', 'TSLA'], f'{DAY}T00:00:00Z', f'{DAY}T00:00:00Z')
+        (['AAPL', 'NVDA', 'TSLA'], f'{DAY}T00:00:00Z', f'{DAY}T00:00:00Z')
     ]
     assert all(conn.closed for conn in neon.db.connections)
 
@@ -636,6 +647,8 @@ def test_neon_writes_the_fires_the_flow_and_the_reference_files(neon):
     assert got == [
         ('AAPL', 'C', pd.Timestamp(minute(1)), 100.0),
         ('AAPL', 'P', pd.Timestamp(minute(1)), -5.0),
+        ('NVDA', 'C', pd.Timestamp(minute(1)), 300.0),
+        ('NVDA', 'P', pd.Timestamp(minute(1)), -4.0),
         ('TSLA', 'C', pd.Timestamp(minute(1)), 1000.0),
         ('TSLA', 'C', pd.Timestamp(minute(4)), 1200.0),
         ('TSLA', 'P', pd.Timestamp(minute(1)), -2000.0),
@@ -677,8 +690,96 @@ def test_a_done_date_is_not_pulled_again_but_the_reference_files_are(neon, capsy
 
     assert capsys.readouterr().out.splitlines()[-1] == 'pulled=1 skipped=2 failed=0'
     assert neon.db.queries('lottery_finder_fires') == [(days[1],)]
+    # The check day, whole, is not asked for its flow again: only the cut-off one is.
+    assert neon.db.queries('net_flow_per_ticker_history') == [
+        (['TSLA'], f'{days[1]}T00:00:00Z', f'{days[1]}T00:00:00Z')
+    ]
     assert dates_in(neon.out_dir / 'fires') == list(days)
     assert read(neon.out_dir / 'ticker_stats.parquet')['ticker'].tolist() == ['AAPL']
+
+
+def test_a_check_day_pulled_before_the_check_wanted_its_series_gets_them(
+    neon, monkeypatch, capsys
+):
+    days = three_days(neon)
+    with monkeypatch.context() as patch:
+        # The earlier pull: no check days, so the files hold the fired tickers only.
+        patch.setattr(study, 'TS_DAYS', ())
+        assert neon.run() == 0
+    check_day = days[0]
+    flow_file = study.flow_path(neon.out_dir, check_day)
+    assert set(read(flow_file)['ticker']) == {'TSLA'}
+    fires_before = read(study.fires_path(neon.out_dir, check_day))
+    neon.db.statements.clear()
+    capsys.readouterr()
+
+    assert neon.run() == 0
+
+    out = capsys.readouterr().out
+    assert out.splitlines()[-1] == 'pulled=1 skipped=2 failed=0'
+    assert f'{check_day} flow +4 rows' in out
+    # Only the flow, only for the tickers the file lacks: the fires are not read
+    # again, so a fire inserted since the extract cannot slip past the tape.
+    assert neon.db.queries('lottery_finder_fires') == []
+    assert neon.db.queries('net_flow_per_ticker_history') == [
+        (['AAPL', 'NVDA'], f'{check_day}T00:00:00Z', f'{check_day}T00:00:00Z')
+    ]
+    flow = read(flow_file)
+    assert list(zip(flow['ticker'], flow['option_type'], flow['value'], strict=True)) == [
+        ('AAPL', 'C', 5.0),
+        ('AAPL', 'P', 6.0),
+        ('NVDA', 'C', 3.0),
+        ('NVDA', 'P', 4.0),
+        ('TSLA', 'C', 1.0),
+        ('TSLA', 'P', 2.0),
+    ]
+    assert read(study.fires_path(neon.out_dir, check_day)).equals(fires_before)
+
+    # And once the file holds all three, the next run leaves the day alone.
+    neon.db.statements.clear()
+    assert neon.run() == 0
+    assert neon.db.queries('net_flow_per_ticker_history') == []
+    assert capsys.readouterr().out.splitlines()[-1] == 'pulled=0 skipped=3 failed=0'
+
+
+def test_an_unreadable_flow_file_fails_its_day_and_the_run_goes_on(neon, capsys):
+    days = three_days(neon)
+    assert neon.run() == 0
+    # A check day's file is read to see which tickers it holds.
+    study.flow_path(neon.out_dir, days[0]).write_bytes(b'not a parquet file')
+    capsys.readouterr()
+
+    assert neon.run() == 1
+
+    captured = capsys.readouterr()
+    assert f'{days[0]} FAILED: ' in captured.err
+    assert f'failed dates: {days[0]}' in captured.err
+    assert captured.out.splitlines()[-1] == 'pulled=0 skipped=2 failed=1'
+
+
+def test_a_failed_top_up_is_reported_by_class_and_leaves_the_flow_file_as_it_was(
+    neon, monkeypatch, capsys
+):
+    days = three_days(neon)
+    with monkeypatch.context() as patch:
+        patch.setattr(study, 'TS_DAYS', ())
+        assert neon.run() == 0
+    flow_file = study.flow_path(neon.out_dir, days[0])
+    before = read(flow_file)
+    neon.db.flow_errors[days[0]] = psycopg2.OperationalError(
+        'connection to postgresql://trader:hunter2@db.example.neon.tech/neondb lost'
+    )
+    capsys.readouterr()
+
+    assert neon.run() == 1
+
+    captured = capsys.readouterr()
+    assert f'{days[0]} FAILED: OperationalError' in captured.err
+    assert f'failed dates: {days[0]}' in captured.err
+    assert 'hunter2' not in captured.out + captured.err
+    assert read(flow_file).equals(before)
+    assert all(conn.closed for conn in neon.db.connections)
+    assert captured.out.splitlines()[-1] == 'pulled=0 skipped=2 failed=1'
 
 
 def test_the_fires_file_is_written_last(neon, monkeypatch):
@@ -5032,6 +5133,22 @@ def numbers_pair(chosen_mean, chosen_score, hold_mean, hold_score) -> pd.DataFra
              'and do not beat it on the day score (0.40 against 0.40)',
              'The rule does not beat holding to the close.'],
             ['settings beat holding', 'and beat it'],
+        ),
+        # Ahead by a hair that the printed figures do not show: the line prints
+        # equal figures, so it must not say one beat the other.
+        (
+            (1.04, 0.404, 1.0, 0.40),
+            ['do not beat holding to the close on the mean (+1.0% against +1.0%)',
+             'and do not beat it on the day score (0.40 against 0.40)',
+             'The rule does not beat holding to the close.'],
+            ['settings beat holding', 'and beat it'],
+        ),
+        # Only the day score is a printed tie; the mean is a real win.
+        (
+            (2.0, 0.404, -1.0, 0.40),
+            ['beat holding to the close on the mean (+2.0% against -1.0%)',
+             'and do not beat it on the day score (0.40 against 0.40)'],
+            ['The rule does not beat', 'and beat it'],
         ),
         # No day score to compare: no claim about it.
         (

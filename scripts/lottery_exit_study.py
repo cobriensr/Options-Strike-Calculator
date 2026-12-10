@@ -5,8 +5,9 @@ The study tests a new exit rule on every landed session since 2026-01-02. This
 file holds its subcommands; so far six:
 
   neon   every fire of each landed date, the date's net flow for the fired
-         tickers, all of lottery_ticker_stats and the active feed cutoffs, from
-         Neon (read-only, 05:00 to 18:00 CT only).
+         tickers (and, on the three days of `check`, for its three tickers
+         whether or not they fired), all of lottery_ticker_stats and the active
+         feed cutoffs, from Neon (read-only, 05:00 to 18:00 CT only).
   tape   the prints of the fired contracts, from the Full Tape in R2.
   check  three checks of the pulled data, in R2 and the folder; exit 1 if any
          fails. The flow's minute stamps against the tape (all must be 0
@@ -55,7 +56,9 @@ Every file is written to a `.part` sibling and renamed, so a killed run leaves
 no half-written day under a final name. A date counts as done when its final
 file exists, never a `.part`. For `neon`, a date is done once both its fires
 and its flow file exist, and the fires file is written last, so `tape` can take
-a fires file as proof that the date was pulled whole.
+a fires file as proof that the date was pulled whole. A check day whose flow
+file lacks one of the check's tickers (it was pulled before `check` wanted them)
+gets just that flow added; its fires file is not touched.
 
 The study writes nothing to Neon or R2. A date that fails is named with its
 exception's class and nothing else (a database or R2 error's text can hold a
@@ -407,17 +410,51 @@ def pull_flow(cur: Any, date: str, tickers: Sequence[str]) -> pd.DataFrame:
     )
 
 
+def check_tickers(date: str) -> tuple[str, ...]:
+    """The tickers `check` compares on `date`: TS_TICKERS on a day of TS_DAYS,
+    none on any other. Their flow is pulled whether or not they fired."""
+    return TS_TICKERS if date in TS_DAYS else ()
+
+
 def pull_neon_day(con: Any, date: str, out_dir: Path) -> tuple[int, int]:
     """Write the date's flow, then its fires: `tape` takes a fires file as proof
-    that the date was pulled whole, so it goes last. Returns (fires, flow rows)."""
+    that the date was pulled whole, so it goes last. The flow covers the fired
+    tickers and the check's (check_tickers). Returns (fires, flow rows)."""
     with con.cursor() as cur:
         cur.execute(_FIRES_SQL, (date,))
         fires = frame_from_cursor(cur)
-        tickers = sorted(fires['underlying_symbol'].dropna().unique())
+        tickers = sorted({*fires['underlying_symbol'].dropna(), *check_tickers(date)})
         flow = pull_flow(cur, date, tickers)
     write_parquet_atomic(flow, flow_path(out_dir, date))
     write_parquet_atomic(fires, fires_path(out_dir, date))
     return len(fires), len(flow)
+
+
+def missing_check_series(out_dir: Path, date: str) -> list[str]:
+    """The check tickers of `date` that its flow file holds no row for, sorted.
+    A ticker with no flow at all that day stays missing, so its day is asked
+    again on every run (at most the three check days); `check` fails on that
+    series anyway."""
+    wanted = check_tickers(date)
+    if not wanted:
+        return []
+    have = set(pd.read_parquet(flow_path(out_dir, date), columns=['ticker'])['ticker'])
+    return sorted(t for t in wanted if t not in have)
+
+
+def top_up_flow(con: Any, date: str, out_dir: Path, tickers: Sequence[str]) -> int:
+    """Add the net flow of `tickers` to the date's flow file, for a day pulled
+    before the check wanted them. Only the flow file is rewritten: the fires
+    file stays as it was, so the tape extract still matches it. Returns the
+    rows added."""
+    with con.cursor() as cur:
+        extra = pull_flow(cur, date, tickers)
+    if extra.empty:
+        return 0
+    flow = pd.concat([pd.read_parquet(flow_path(out_dir, date)), extra], ignore_index=True)
+    flow = flow.sort_values(['ticker', 'option_type', 'ts'], kind='stable', ignore_index=True)
+    write_parquet_atomic(flow, flow_path(out_dir, date))
+    return len(extra)
 
 
 def pull_reference(con: Any, out_dir: Path) -> str:
@@ -2094,8 +2131,11 @@ def _numbers_table(rows: pd.DataFrame) -> list[str]:
 def _against_hold(block: pd.DataFrame) -> str:
     """Whether the chosen settings beat holding to the close, on the mean and on
     the day score, from `block` (numbers_rows over the entries every method
-    prices). A tie is not a win. When neither measure is a win, it says the rule
-    does not beat holding to the close."""
+    prices). A tie is not a win, and a tie is judged on the figures as printed:
+    two that print alike (+1.0% and +1.0%) are one, whatever the digits behind
+    them, so the line never says one beat the other beside equal figures. When
+    neither measure is a win, it says the rule does not beat holding to the
+    close."""
     by = block.set_index('method')
     chosen, hold = by.loc['chosen'], by.loc['hold']
     if int(chosen['entries']) == 0:
@@ -2114,7 +2154,7 @@ def _against_hold(block: pd.DataFrame) -> str:
             wins.append(None)
             clauses.append(f'{label} cannot be compared (fewer than two days differ)')
             continue
-        won = bool(ours > theirs)
+        won = bool(ours > theirs) and show(ours) != show(theirs)
         wins.append(won)
         verb = 'beat' if won else 'do not beat'
         target = 'holding to the close' if position == 0 else 'it'
@@ -2457,9 +2497,18 @@ def run_neon(out_dir: Path, env_file: Path) -> int:
     pulled = skipped = 0
     failed: list[str] = []
     for date in dates:
-        if fires_path(out_dir, date).is_file() and flow_path(out_dir, date).is_file():
-            skipped += 1
-            continue
+        pulled_whole = fires_path(out_dir, date).is_file() and flow_path(out_dir, date).is_file()
+        missing: list[str] = []
+        if pulled_whole:
+            try:
+                missing = missing_check_series(out_dir, date)
+            except Exception as exc:
+                failed.append(date)
+                _report_failure(date, exc)
+                continue
+            if not missing:
+                skipped += 1
+                continue
         if not _awake_now():
             print(f'Neon sleeps from 18:00 CT: stopped before {date}', file=sys.stderr)
             _finish(pulled, failed, skipped)
@@ -2468,7 +2517,10 @@ def run_neon(out_dir: Path, env_file: Path) -> int:
         try:
             con = _connect_neon(helpers, env_file)
             try:
-                fires, flow = pull_neon_day(con, date, out_dir)
+                if pulled_whole:
+                    added = top_up_flow(con, date, out_dir, missing)
+                else:
+                    fires, flow = pull_neon_day(con, date, out_dir)
             finally:
                 con.close()
         except Exception as exc:
@@ -2477,7 +2529,13 @@ def run_neon(out_dir: Path, env_file: Path) -> int:
             continue
         pulled += 1
         secs = time.monotonic() - started
-        print(f'{date} fires={fires:,} flow={flow:,} secs={secs:.1f}', flush=True)
+        if pulled_whole:
+            print(
+                f'{date} flow +{added:,} rows for {", ".join(missing)} secs={secs:.1f}',
+                flush=True,
+            )
+        else:
+            print(f'{date} fires={fires:,} flow={flow:,} secs={secs:.1f}', flush=True)
     _finish(pulled, failed, skipped)
     return 1 if failed else 0
 
