@@ -2,6 +2,7 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { z } from 'zod';
 import {
+  BundleSchemaError as BundleSchemaErrorFromSchema,
   TakeitBundleSchema,
   validateBundle,
 } from '../_lib/takeit-bundle-schema.js';
@@ -127,6 +128,29 @@ describe('validateBundle', () => {
     const result = validateBundle(minimalValidBundle);
     expect(result.alert_type).toBe('lottery');
     expect(result.feature_cols).toHaveLength(2);
+  });
+});
+
+// The class is defined in takeit-bundle-schema and re-exported by
+// takeit-score, whose importers (the loader, the detectors) match it with
+// instanceof. One class under both names keeps those checks true.
+describe('BundleSchemaError export', () => {
+  it('is the same class from takeit-score and takeit-bundle-schema', () => {
+    expect(BundleSchemaErrorFromSchema).toBeTypeOf('function');
+    expect(BundleSchemaError).toBe(BundleSchemaErrorFromSchema);
+  });
+
+  it('is an Error named BundleSchemaError, and what validateBundle throws', () => {
+    let thrown: unknown;
+    try {
+      validateBundle(null);
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(BundleSchemaErrorFromSchema);
+    expect(thrown).toBeInstanceOf(BundleSchemaError);
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).name).toBe('BundleSchemaError');
   });
 });
 

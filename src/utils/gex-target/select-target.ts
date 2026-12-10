@@ -27,8 +27,6 @@
  */
 
 import {
-  assignTier,
-  assignWallSide,
   charmScore,
   clarity,
   computeAttractingMomentum,
@@ -36,7 +34,8 @@ import {
   flowConfluence,
   priceConfirm,
   proximity,
-} from './index.js';
+} from './scorers.js';
+import { assignTier, assignWallSide } from './tiers.js';
 import { GEX_TARGET_CONFIG } from './config.js';
 import type {
   PriceMovementContext,

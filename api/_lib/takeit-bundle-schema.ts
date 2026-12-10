@@ -3,7 +3,15 @@
 // time by api/_lib/takeit-bundle-loader.ts BEFORE any row is scored.
 
 import { z } from 'zod';
-import { BundleSchemaError } from './takeit-score.js';
+
+// Defined here, not in takeit-score.ts, so this file doesn't import that one
+// back. takeit-score.ts re-exports it for its existing importers.
+export class BundleSchemaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BundleSchemaError';
+  }
+}
 
 // Per-node arrays other than left_children, which sets the node count.
 const PER_NODE_ARRAYS = [

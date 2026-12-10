@@ -28,7 +28,7 @@
  * CI, where the gitignored bundles are absent.
  */
 
-import { validateBundle } from './takeit-bundle-schema.js';
+import { BundleSchemaError, validateBundle } from './takeit-bundle-schema.js';
 
 const SUPPORTED_XGB_JSON_SCHEMAS: ReadonlySet<string> = new Set(['2.1']);
 
@@ -97,12 +97,9 @@ export const TAKEIT_GATE_EXEMPT_MIN_PROB = 0.7;
 
 /* ───────────────────── Bundle integrity checks ──────────────────── */
 
-export class BundleSchemaError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'BundleSchemaError';
-  }
-}
+// The class is defined in takeit-bundle-schema.ts; it is re-exported here so
+// every importer of this file sees the same class for instanceof checks.
+export { BundleSchemaError };
 
 /**
  * Throws BundleSchemaError if the bundle fails the Zod schema, its XGBoost

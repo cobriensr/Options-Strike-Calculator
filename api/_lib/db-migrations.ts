@@ -8,7 +8,7 @@
  * Consumed by migrateDb() in db.ts.
  */
 
-import { getDb } from './db.js';
+import type { getDb } from './db.js';
 import { LOTTERY_TICKER_STATS_SEED } from './lottery-ticker-stats-seed.js';
 import {
   SEED_LOTTERY_WEIGHTS,
