@@ -78,11 +78,15 @@ Execute implementation plans with `superpowers:subagent-driven-development`. Thi
 
 Implementer and reviewer briefs carry scope only (goal, files, constraints, acceptance); standing rules live in the `implementer`, `verifier` and `code-reviewer` agent definitions in `.claude/agents/` (local-only), so dispatch to the matching agent and don't repeat them in the brief.
 
+- **Cite what you read.** A claim about current code that the work rests on (what a function writes, who calls it) names the file and symbol you read this session, or says `unverified`. Why: two briefs stated what a function writes without opening it.
+- **Back a "nothing else does X" claim with its search:** the pattern and the folders. Why: a recommendation to refuse an endpoint's saves missed its second caller.
+
 ### Plan First (Large Changes)
 
 A change that **spans 3+ files, introduces a new feature end-to-end, or was scoped over several turns** gets a plan doc in `docs/superpowers/specs/` before any code. Why: context compaction can drop the scoping conversation, and the doc survives it. When in doubt, write it.
 
 - **It holds:** the goal in one sentence; numbered phases, each independently shippable; the files to create or modify, by phase; data dependencies (tables, migrations, env vars, APIs); open questions with default picks; thresholds and constants agreed on.
+- **Cite code by symbol** (function, constant, table or file), with a line number only beside one. Why: line numbers drift as code moves.
 - **Skip it** for a bug fix in one file, a refactor inside one module, or a config-only or `.md` change.
 
 **Adversarial review (owner rule).** Every new doc in `docs/superpowers/specs/` or `plans/` gets a hostile read by a fresh agent before the owner sees it, because the author checks it against their own beliefs. Hooks block the end of the turn and the commit until it has one. To skip it, the owner types `waive review <specs/… or plans/….md>` on one line at the start of a prompt.
