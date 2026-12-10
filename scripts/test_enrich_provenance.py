@@ -1249,7 +1249,7 @@ def test_flow_missing_is_left_and_not_selected(fulltape: Path, make_db) -> None:
         'SELECT DISTINCT date, underlying_symbol, option_type '
         f'FROM lottery_finder_fires WHERE {FLOW_WORK_BY_SOURCE["fulltape"]}'
     ) in sql
-    assert 'EXISTS (SELECT 1 FROM net_flow_per_ticker_history n' in sql
+    assert 'CROSS JOIN LATERAL (SELECT 1 FROM net_flow_per_ticker_history n' in sql
     assert 'n.ticker = w.underlying_symbol' in sql
     assert "n.ts >= w.date::timestamp AT TIME ZONE 'UTC'" in sql
     assert "n.ts < (w.date + 1)::timestamp AT TIME ZONE 'UTC'" in sql
@@ -1257,6 +1257,31 @@ def test_flow_missing_is_left_and_not_selected(fulltape: Path, make_db) -> None:
         "CASE WHEN w.option_type = 'C' THEN n.net_call_prem "
         'ELSE n.net_put_prem END IS NOT NULL'
     ) in sql
+
+
+def test_the_flow_half_of_the_date_list_is_a_lateral_probe_with_a_limit(make_db) -> None:
+    # The flow half is a LATERAL subquery that ends in LIMIT 1, never an EXISTS.
+    # Postgres drops a LIMIT inside an EXISTS and then flattens it into a hash
+    # semi join on the ticker alone: with every fire in the work set that hashed
+    # all 7.9M rows of net_flow_per_ticker_history and ran past 100 s on
+    # production, against a 300 s statement limit. A LATERAL that has a LIMIT is
+    # never flattened, so each (date, ticker, side) group costs one index probe.
+    db = make_db()
+
+    lottery.list_work_dates(db, 'all')
+
+    sql = db.executed[-1][0]
+    assert 'EXISTS' not in sql
+    lateral = re.search(r'\) w CROSS JOIN LATERAL \((SELECT 1 FROM .*?)\) has_flow \) d ', sql)
+    assert lateral is not None, sql
+    probe = lateral.group(1)
+    assert probe.endswith(' IS NOT NULL LIMIT 1')
+    # The probe is the whole flow condition: the ticker and the UTC day.
+    assert 'FROM net_flow_per_ticker_history n' in probe
+    assert 'n.ticker = w.underlying_symbol' in probe
+    assert probe.count('n.ts') == 2
+    # One row at most a group, and the outer query is DISTINCT.
+    assert sql.startswith('SELECT DISTINCT date::text FROM (')
 
 
 def test_flat_flow_holds_to_the_close(fulltape: Path, make_db) -> None:
@@ -1666,7 +1691,7 @@ def test_flow_infinite_quote_is_skipped(
 @pytest.mark.parametrize(('side', 'column'), [('C', 'net_call_prem'), ('P', 'net_put_prem')])
 def test_matched_flow_window_is_exactly_24_hours(side: str, column: str) -> None:
     # '1 day' on a timestamptz is a calendar day in the session zone: 23 or 25
-    # hours across a DST change, while list_work_dates' EXISTS is exactly 24.
+    # hours across a DST change, while list_work_dates' flow probe is exactly 24.
     db = FakeDb()
 
     lottery.load_matched_flow(db, DAY, 'TSLA', side)

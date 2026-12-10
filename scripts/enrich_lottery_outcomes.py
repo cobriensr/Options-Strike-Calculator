@@ -1510,10 +1510,11 @@ def list_work_dates(
     within [since, through] when given.
 
     'all' also lists the dates with inversion work (inversion_work_all for
-    SOURCE_TAG), but only where the
-    matched side's net flow exists for the ticker on the same UTC day
-    load_matched_flow reads: a date whose only work is inversion for flow
-    that has not arrived is not listed until it does.
+    SOURCE_TAG), but only where the matched side's net flow exists for the
+    ticker on the same UTC day load_matched_flow reads (probed by a LATERAL
+    subquery with a LIMIT 1, see the comment at the query): a date whose only
+    work is inversion for flow that has not arrived is not listed until it
+    does.
 
     Used by --all-unenriched so post-nightly manual backfills don't get
     stranded when the per-date enrich-one pass in the nightly loop missed
@@ -1544,6 +1545,18 @@ def list_work_dates(
     else:
         # Placeholders in order: the outcome half's work (the tape's version
         # gate), its bounds, then the inversion half's bounds.
+        #
+        # The flow half is a LATERAL probe with a LIMIT 1, not an EXISTS, and
+        # the LIMIT 1 is the point: Postgres drops a LIMIT inside an EXISTS and
+        # then flattens it into a hash semi join on the ticker alone, with the
+        # day range as a join filter. With every fire in the flow work set that
+        # hashes all of net_flow_per_ticker_history (7.9M rows) and compares
+        # each (date, ticker, side) group against about 94,000 of them: over
+        # 100 s on production, against a 300 s statement limit. A LATERAL
+        # subquery that has a LIMIT is never flattened, so each group makes one
+        # index probe (2.5 s, 205 dates). The result is the same: at most one
+        # row a group, and the outer query is DISTINCT. Do not turn it back
+        # into an EXISTS.
         cur.execute(
             f"""
             SELECT DISTINCT date::text
@@ -1558,14 +1571,15 @@ def list_work_dates(
                 FROM lottery_finder_fires
                 WHERE {inversion_work_all(SOURCE_TAG)}{bounds}
               ) w
-              WHERE EXISTS (SELECT 1
-                            FROM net_flow_per_ticker_history n
-                            WHERE n.ticker = w.underlying_symbol
-                              AND n.ts >= w.date::timestamp AT TIME ZONE 'UTC'
-                              AND n.ts < (w.date + 1)::timestamp AT TIME ZONE 'UTC'
-                              AND CASE WHEN w.option_type = 'C'
-                                       THEN n.net_call_prem
-                                       ELSE n.net_put_prem END IS NOT NULL)
+              CROSS JOIN LATERAL (SELECT 1
+                                  FROM net_flow_per_ticker_history n
+                                  WHERE n.ticker = w.underlying_symbol
+                                    AND n.ts >= w.date::timestamp AT TIME ZONE 'UTC'
+                                    AND n.ts < (w.date + 1)::timestamp AT TIME ZONE 'UTC'
+                                    AND CASE WHEN w.option_type = 'C'
+                                             THEN n.net_call_prem
+                                             ELSE n.net_put_prem END IS NOT NULL
+                                  LIMIT 1) has_flow
             ) d
             ORDER BY 1
             """,
