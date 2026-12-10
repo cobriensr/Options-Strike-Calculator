@@ -75,7 +75,7 @@ Every run rewrites the past rows too, so read a trend, and a day-over-day change
 
 Drift signals to watch for over time:
 
-- T2+ Sharpe trending _down_ over multiple weeks → entry filter losing edge, or the exit settings going stale (`scripts/lottery_exit_study.py` re-tests them on the landed sessions)
+- T2+ Sharpe trending _down_ over multiple weeks → entry filter losing edge, or the exit settings going stale
 - Top-3 tickers churning week-to-week → universe drift; the nightly refit builds a shadow candidate (promotion is off, so the live weights do not adapt on their own), worth eyeballing
 - `n_fires_today` collapsing → detector misfire (UW WS down, Vercel cron broken) — investigate
 

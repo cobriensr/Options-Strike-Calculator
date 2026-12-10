@@ -85,7 +85,7 @@ class FlowLoader:
 
 def write_day(directory: Path) -> None:
     """One call chain and one put chain, each priced every minute after the
-    entry with a quote, so both scripts build minute mids for them."""
+    entry with a quote, so the timing script finds usable quotes for both."""
     rows = []
     for chain in (CALL_CHAIN, PUT_CHAIN):
         for m in range(1, 6):
