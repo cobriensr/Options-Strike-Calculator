@@ -227,10 +227,10 @@ describe('import-cycles check (fixtures)', () => {
   });
 
   /**
-   * Writes `files` (relative path → source) under a fresh tree, and returns
-   * the problems the check finds in it. Every tree has an api/ and a src/.
+   * Writes `files` (relative path → source) under a fresh tree and returns its
+   * root. Every tree has an api/ and a src/.
    */
-  function problemsOf(files, baseline = []) {
+  function writeTree(files) {
     treeCount += 1;
     const root = path.join(fixtureDir, `tree-${treeCount}`);
     for (const dir of SOURCE_DIRS)
@@ -240,7 +240,12 @@ describe('import-cycles check (fixtures)', () => {
       mkdirSync(path.dirname(abs), { recursive: true });
       writeFileSync(abs, text);
     }
-    return importProblems(importGraph(root), baseline);
+    return root;
+  }
+
+  /** The problems the check finds in a fresh tree of `files`. */
+  function problemsOf(files, baseline = []) {
+    return importProblems(importGraph(writeTree(files)), baseline);
   }
 
   describe('cycles', () => {
@@ -288,6 +293,18 @@ describe('import-cycles check (fixtures)', () => {
       );
       expect(problems[0]).toContain(
         'one path: src/c/Panel.tsx -> src/c/index.tsx -> src/c/Panel.tsx',
+      );
+    });
+
+    it("reports the index.tsx cycle through '.' even when a sibling file has the folder's name", () => {
+      const problems = problemsOf({
+        'src/Foo.tsx': 'export const Foo = 1;',
+        'src/Foo/Panel.tsx': "import Foo from '.';\nexport const P = Foo;",
+        'src/Foo/index.tsx': "import { P } from './Panel';\nexport default P;",
+      });
+      expect(problems).toHaveLength(1);
+      expect(problems[0]).toContain(
+        'import cycle among 2 files: src/Foo/Panel.tsx, src/Foo/index.tsx',
       );
     });
 
@@ -368,6 +385,60 @@ describe('import-cycles check (fixtures)', () => {
           'src/types.d.ts': "import './missing.js';",
         }),
       ).toEqual([]);
+    });
+  });
+
+  describe('resolveRelative', () => {
+    const FILES = {
+      'src/Foo.tsx': 'export const Foo = 1;',
+      'src/Foo/index.tsx': 'export const Index = 1;',
+      'src/Foo/Panel.tsx': 'export const Panel = 1;',
+      'src/Foo/sub/X.tsx': 'export const X = 1;',
+      'src/Foo/sub/index.ts': 'export const Sub = 1;',
+      'src/Foo/sub.ts': 'export const SubFile = 1;',
+    };
+
+    // TypeScript reads a specifier that is `.` or `..`, or that ends in `/`,
+    // `/.` or `/..`, as a folder: only the folder's index file can answer it,
+    // never a sibling file named after the folder.
+    it.each([
+      ['.', 'src/Foo/Panel.tsx', 'src/Foo/index.tsx'],
+      ['..', 'src/Foo/sub/X.tsx', 'src/Foo/index.tsx'],
+      ['./', 'src/Foo/Panel.tsx', 'src/Foo/index.tsx'],
+      ['./sub/', 'src/Foo/Panel.tsx', 'src/Foo/sub/index.ts'],
+      ['./sub/.', 'src/Foo/Panel.tsx', 'src/Foo/sub/index.ts'],
+      ['../sub/..', 'src/Foo/sub/X.tsx', 'src/Foo/index.tsx'],
+      ['./sub/../', 'src/Foo/Panel.tsx', 'src/Foo/index.tsx'],
+    ])(
+      'reads %j from %s as the folder, so it resolves to %s',
+      (spec, from, expected) => {
+        const root = writeTree(FILES);
+        expect(resolveRelative(path.join(root, from), spec)).toBe(
+          path.join(root, expected),
+        );
+      },
+    );
+
+    it('does not fall back to a sibling file when the folder has no index', () => {
+      const root = writeTree({
+        'src/Foo.tsx': 'export const Foo = 1;',
+        'src/Foo/Panel.tsx': 'export const Panel = 1;',
+      });
+      expect(
+        resolveRelative(path.join(root, 'src/Foo/Panel.tsx'), '.'),
+      ).toBeUndefined();
+    });
+
+    it('still lets a file win over a folder for a name with no trailing dot or slash', () => {
+      const root = writeTree(FILES);
+      const from = path.join(root, 'src/Foo/Panel.tsx');
+      expect(resolveRelative(from, './sub')).toBe(
+        path.join(root, 'src/Foo/sub.ts'),
+      );
+      expect(resolveRelative(from, './sub.js')).toBe(
+        path.join(root, 'src/Foo/sub.ts'),
+      );
+      expect(resolveRelative(from, './Panel')).toBe(from);
     });
   });
 
@@ -495,7 +566,7 @@ describe('the api/ and src/ runtime import graph', () => {
   let graph;
   let problems;
 
-  // Walking about 2,000 files and parsing each takes about 1 s idle, but the
+  // Walking about 940 files and parsing each takes about 1 s idle, but the
   // same kind of work took 19 s in a loaded gate, past the 15 s testTimeout;
   // pay it here, under this hook's own timeout.
   beforeAll(() => {

@@ -57,16 +57,24 @@ export function relativeValueImports(file) {
  * allowImportingTsExtensions), then x.ts, x.tsx, x/index.ts and x/index.tsx
  * are tried. The `index.tsx` form is what the component folders use, so
  * `import X from '.'` in a sibling file resolves to the folder's index.tsx.
+ *
+ * A specifier that is `.` or `..`, or ends in `/`, `/.` or `/..`, names a
+ * folder, and TypeScript tries only the folder's index.ts and index.tsx for it.
+ * So `'.'` from Foo/Panel.tsx resolves to Foo/index.tsx, never to a sibling
+ * Foo.tsx, and to nothing when the folder has no index.
  */
 export function resolveRelative(fromFile, spec) {
   const base = path.resolve(path.dirname(fromFile), spec);
   const stem = base.replace(/\.(js|ts|tsx)$/, '');
-  return [
-    `${stem}.ts`,
-    `${stem}.tsx`,
+  const indexFiles = [
     path.join(base, 'index.ts'),
     path.join(base, 'index.tsx'),
-  ].find((candidate) => {
+  ];
+  const namesFolder = /(^|\/)\.{1,2}$|\/$/.test(spec);
+  const candidates = namesFolder
+    ? indexFiles
+    : [`${stem}.ts`, `${stem}.tsx`, ...indexFiles];
+  return candidates.find((candidate) => {
     try {
       return statSync(candidate).isFile();
     } catch {
