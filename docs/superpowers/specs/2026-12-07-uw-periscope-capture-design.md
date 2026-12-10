@@ -807,8 +807,8 @@ before `WS_CHANNELS` (or uw-stream crash-loops).
 2. Raw R2 objects after phase 3: keep; any delete is an owner decision.
 3. `FRONT_EXPIRY_RANKS` 2 is enough for the first study (it needs 0DTE). R2 holds every
    expiry from phase 2 on; between phase 1 and phase 2 the far expiries are not kept.
-4. **Owner:** off-hours and weekend stale alerts once phase 2 archives around the
-   clock. Default: none; phase 1's alert covers trading days 07:00 to the window's end.
+4. **Answered 2026-12-09: no off-hours or weekend stale alerts** (owner: "leave it off").
+   Phase 1's alert covers trading days 07:00 to the window's end.
 5. **Answered 2026-12-09: the same bucket and the same key as `nightly`** (owner: "none of
    this stuff is sensitive data"). Phase 2 sets uw-stream's four `R2_*` variables as
    reference variables to `nightly`'s copies. Was: R2 credentials for uw-stream. Default:
