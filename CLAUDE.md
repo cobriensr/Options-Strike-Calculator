@@ -78,8 +78,8 @@ Execute implementation plans with `superpowers:subagent-driven-development`. Thi
 
 Implementer and reviewer briefs carry scope only (goal, files, constraints, acceptance); standing rules live in the `implementer`, `verifier` and `code-reviewer` agent definitions in `.claude/agents/` (local-only), so dispatch to the matching agent and don't repeat them in the brief.
 
-- **Cite what you read.** A claim about current code that the work rests on (what a function writes, who calls it) names the file and symbol you read this session, or says `unverified`. Why: two briefs stated what a function writes without opening it.
-- **Back a "nothing else does X" claim with its search:** the pattern and the folders. Why: a recommendation to refuse an endpoint's saves missed its second caller.
+- **Cite what you read.** A claim about current code that the work rests on names the file and symbol you read this session, or says `unverified`. For "nothing else does X", give the search and its folders. Why: two briefs stated what a function writes without opening it.
+- **Settle every claim an implementer calls `unverified` before you push its work.** A hook blocks an `implementer`'s edits until it has listed the claims its task rests on, each with what it opened to check it. `unverified` is for one it can't check, such as a claim about production data.
 - **Have a bug checked before you report it (owner rule).** When you or a subagent finds a bug by reading existing code or data, the `verifier` agent tries to disprove it before you report it to the owner or fix it. If you must mention it sooner, call it `unverified`. A bug shown by a failing test or a logged error needs no check. Why: the main session reported a canceled-trades bug that a spec had already ruled out.
 
 ### Plan First (Large Changes)

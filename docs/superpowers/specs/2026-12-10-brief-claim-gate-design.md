@@ -54,7 +54,7 @@ It reads the agent's own transcript: `subagents/agent-<agent_id>.jsonl` and `.me
 3. Every `ran:` text is at least 4 characters long, and is part of a `Grep` pattern or of a `Bash` or `PowerShell` command in this run.
 4. `none` stands alone.
 
-Only a call that succeeded counts. The evidence starts after the last `| ran:` if the bullet has one, else after the last `|`, so a search with a pipe in it still reads whole. The `ran:` text stops at `, over `. Backticks, a `:142` line number and anything after a space (`x.ts detectChainFires`) are dropped from a file path. A path matches when one ends with the other, at a folder boundary, whatever the slashes or letter case.
+Only a call that succeeded counts. The evidence starts after the last `| ran:` if the bullet has one, else after the last `|`, so a search with a pipe in it still reads whole. The `ran:` text stops at `, over `. Backticks, a `:142` line number and anything after a space (`x.ts detectChainFires`) are dropped from a file path. A path matches when one ends with the other, at a folder boundary, whatever the slashes or letter case. As built, the form is looser still, after a review found honest lists denied over it: `cleanPath` and `ranTexts` in `claim-gate.mjs` say what is stripped.
 
 **Any other `Edit` or `Write`** is allowed when one of these holds, else denied:
 
@@ -73,7 +73,7 @@ A hook can't tell whether the list is complete, or whether `none` or `unverified
 
 ### 4. The written rules shrink to match
 
-- `CLAUDE.md`, "Execution Mode": the bullets that start "Cite what you read" and "Back a "nothing else does X" claim" become one. A claim about current code names the file and symbol you read, or the search you ran and its folders. The `implementer` re-checks it, and a hook blocks its edits until it has. Before you push, settle every claim its report calls `unverified`.
+- `CLAUDE.md`, "Execution Mode": the bullets that start "Cite what you read" and "Back a "nothing else does X" claim" become one: a claim about current code names the file and symbol you read, or the search you ran and its folders. A second bullet names the hook, and says to settle every claim an implementer calls `unverified` before you push its work.
 - `.claude/agents/implementer.md`, "Claims in the brief": replaced by section 1 above, in the implementer's words. "Report" gains the claims list.
 - `.claude/skills/agents-md/SKILL.md`, section 1: the hook joins the PreToolUse row.
 
@@ -81,7 +81,7 @@ A hook can't tell whether the list is complete, or whether `none` or `unverified
 
 - **What the main session says in chat.** `CLAUDE.md` now has a written rule for that: the `verifier` checks a bug before it is reported.
 - **Edits made through the shell.** By a rough count, 4 of 333 past runs made their first change that way. `implementer.md` forbids heredoc edits.
-- **Fix rounds.** Most reach the same implementer by `SendMessage`, about 11 a day, and its first list still counts. (Open question 1.)
+- **Fix rounds.** Most reach the same implementer by `SendMessage`, about 11 a day, and its first list still counts. The owner chose on 2026-12-10 not to ask for a new one.
 - **Other agents that can edit code**, such as `general-purpose` and `build-error-resolver`. `CLAUDE.md` sends implementation work to `implementer`.
 - **A session started inside a `.worktrees/` folder.** It loads no project hooks at all.
 - **Opening a file isn't understanding it.** The hook proves the implementer touched the file, not that it read the right part, or the right copy when two checkouts hold the same path.
@@ -120,14 +120,15 @@ Local-only files in `.claude/` of the main checkout, committed to the local hist
 
 Acceptance, with real dispatches: an unnamed and a named implementer, each told to write a list that names a file it hasn't opened, are denied, see the message, open the file, write the list again and then edit. If the hook can't see the named one, extend `readonly-agent-guard.mjs`'s no-name rule to `implementer`.
 
+**As built (2026-12-10):** live. Both dispatches passed, so the no-name rule stays as it is.
+
 ## Data dependencies
 
 None.
 
 ## Open questions
 
-1. **Fix rounds.** Should an implementer list claims again for each round of fixes? The hook could require a list newer than the last message it was sent. Default: no. The claims in a fix round come from a reviewer who has just read the code.
-2. **Implementers already running when it turns on.** Hooks reload at once, so another session's implementer is denied at its next edit and has to write its list then. Default: accept that. The message says what to do.
+1. **Implementers already running when it turns on.** Hooks reload at once, so another session's implementer is denied at its next edit and has to write its list then. Default: accept that. The message says what to do.
 
 ## Thresholds and constants
 
