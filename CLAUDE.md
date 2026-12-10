@@ -111,10 +111,11 @@ Every new feature, endpoint, hook, component, cron or pure utility ships with te
 1. **Implement.** Investigate and learn the existing patterns, write the failing test, then the code.
 2. **Verify.** Run `npm run review` and fix what fails before you report any task finished. Running tests on the files you touched is not enough: type and lint errors from a change often surface in other files. If it still fails after 2 fix attempts, go on to step 3 with the failure details.
 3. **Review.** Launch a `code-reviewer` subagent for fresh eyes. It returns `pass`, `continue` or `refactor`, and marks each issue `important` or `minor`. What the change touches sets the tier:
-   - **None:** single-line config changes, typos, comment edits, and changes that only touch `.md` files, `.json` config or `ml/` scripts. Trade math (defined under "Owner reads" below) always gets the full review, so a scoring script in `ml/` does too.
-   - **Light:** only tests, or at most three other code files that are all frontend. Frontend means under `src/`, except `src/main.tsx`, the service worker, files `api/` compiles (`API_COMPILED_SRC` in `eslint.config.ts`) and trade math. Run it on Sonnet.
+   - **None:** single-line config changes, typos, comment edits, and changes that only touch `.md` files, `.json` config or `ml/` scripts.
+   - **Light:** only tests, or at most three other code files that are all frontend. Frontend means under `src/`, except `src/main.tsx`, the service worker and files `api/` compiles (`API_COMPILED_SRC` in `eslint.config.ts`). Run it on Sonnet.
    - **Full:** everything else, and anything you're unsure about.
-4. **Act.** `pass`: commit. `continue`: fix every issue and re-verify; don't start over. Review the fixes again only if an issue was `important`; otherwise commit. `refactor`: a subagent reverts the work without reimplementing it, then restart at step 1 with the feedback. After 3 iterations, commit what you have and say what's unresolved.
+   - **Strict:** any change the owner reads (see "Owner reads" below), even one that also fits a tier above, such as a scoring script in `ml/`. Run it on Opus, and review every fix again, on Sonnet, until it returns `pass`.
+4. **Act.** `pass`: commit. `continue`: fix every issue and re-verify; don't start over. Outside the Strict tier, review the fixes again only if an issue was `important`; otherwise commit. `refactor`: a subagent reverts the work without reimplementing it, then restart at step 1 with the feedback. After 3 iterations, commit what you have and say what's unresolved.
 
 **Owner reads (owner rule).** The owner reads three kinds of change before they ship. This is a stop, even inside an approved plan:
 
