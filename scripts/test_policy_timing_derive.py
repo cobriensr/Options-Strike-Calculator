@@ -31,7 +31,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -49,7 +49,7 @@ sys.path.insert(0, str(SCRIPTS))
 import _report_weights as report_weights  # noqa: E402
 import exit_policy_search as policy  # noqa: E402
 import flow_inversion_timing as timing  # noqa: E402
-from enrich_lottery_outcomes import RolloverExit  # noqa: E402
+from enrich_lottery_outcomes import EXIT_SETTINGS, RolloverExit  # noqa: E402
 from lottery_weights import WeightsInvalid  # noqa: E402  (_report_weights put ml/src on sys.path)
 
 DAYS = ('2026-07-23', '2026-07-24')
@@ -483,6 +483,41 @@ def test_timing_values_are_the_hand_computed_ones(tmp_path: Path) -> None:
     # bid 2.01: sold at +101.0%. The leaks stamped 15:53:00 (bid 0.95) must not
     # be the one: they would sell at -5.0%.
     assert rows['id'].tolist() == [1]
+    assert rows['minutes_to_inversion'].tolist() == [53.0]
+    assert rows['realized_pct'].iloc[0] == pytest.approx(101.0, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    'inserted_at',
+    [
+        pytest.param('15:00:43', id='live-fire'),
+        # 60 minutes after the trigger: rebuilt from history, so on screen at the
+        # entry. Only then do the entry and the insert time not stand in for each
+        # other (a live fire is on screen at the later of the two).
+        pytest.param('16:00:00', id='rebuilt-fire'),
+    ],
+)
+def test_timing_derive_gives_the_rule_each_of_the_three_times_in_its_place(
+    tmp_path: Path, inserted_at: str
+) -> None:
+    """Trigger, entry and insert time are the same type and sit side by side in
+    the call. With all three distinct, a swap of any two changes the sale in at
+    least one of the two cases.
+
+    The entry is 30 minutes after the trigger, far enough for that to show: the
+    flow is stamped on whole minutes, so a few seconds of difference would move
+    no signal. With the trigger and the entry swapped, the rule would read the
+    flow from 15:30 and sell at 16:00 (60.0 minutes) instead of 15:53."""
+    fires = make_fires({})
+    fires['entry_time_ct'] = pd.Timestamp(f'{DAYS[0]}T15:30:00Z')
+    fires['inserted_at'] = pd.Timestamp(f'{DAYS[0]}T{inserted_at}Z')
+    archive = write_archive(tmp_path / 'archive', fires)
+
+    rows = timing.derive_day(
+        FlowConn(), date.fromisoformat(DAYS[0]), archive / f'{DAYS[0]}-trades.parquet', fires
+    )
+
+    # The same sale as with the entry at the trigger: signal 15:53:00, bid 2.01.
     assert rows['minutes_to_inversion'].tolist() == [53.0]
     assert rows['realized_pct'].iloc[0] == pytest.approx(101.0, abs=1e-6)
 
@@ -978,6 +1013,32 @@ def test_derived_dir_with_no_derived_day_exits_0_and_writes_no_report(
     assert 'no derived day to read — no report written' in out
     assert 'skipped (not derived yet): 2026-07-23, 2026-07-24' in err
     assert not out_dir.exists() or not any(out_dir.iterdir())
+
+
+@pytest.mark.parametrize('grace', [None, 12, 45], ids=['live-settings', 'grace-12', 'grace-45'])
+def test_timing_report_says_it_counts_sales_and_why_early_buckets_stay_empty(
+    timing_harness: Harness, monkeypatch: pytest.MonkeyPatch, grace: int | None
+) -> None:
+    """The report's own text matches the rule: it counts the fires the rule sold
+    (not ones held to the close), and says the rule's grace is why the buckets
+    before it are empty, with the number read from EXIT_SETTINGS."""
+    if grace is not None:
+        monkeypatch.setattr(timing, 'EXIT_SETTINGS', replace(EXIT_SETTINGS, grace_min=grace))
+    minutes = EXIT_SETTINGS.grace_min if grace is None else grace
+
+    report = timing_harness.report_of(make_fires({}))
+
+    assert (
+        'Dataset: 1 fires the exit rule sold; fires held to the close are left out '
+        '(they have no timing and would skew the distribution toward 15:00).'
+    ) in report
+    assert '## Aggregate (all fires the rule sold)' in report
+    assert (
+        f'The rule does not sell in the first {minutes} minutes after the alert, so '
+        f'the buckets that end by minute {minutes} stay empty.'
+    ) in report.split('## Distribution buckets')[1]
+    for old in ('flow_inversion fired', 'EOD-fallback', 'true inversion'):
+        assert old not in report, old
 
 
 def test_timing_derived_rows_join_fire_attributes(

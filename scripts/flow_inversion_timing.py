@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Per-ticker analysis of time-to-flow-inversion.
+"""Per-ticker analysis of the time to the flow-inversion exit's sale.
 
 Re-runs `simulate_rollover_exit` (the exit rule the enrichment writes its
 flow-inversion values with) against the parquet+flow inputs for every fire
@@ -37,8 +37,8 @@ run, one of which is required:
                       derived yet".
 
 The skipped days are listed at the end. When no day had a file, the run says
-so and exits 0, so `make update` carries on; a run that read days but timed
-no inversion still exits non-zero.
+so and exits 0, so `make update` carries on; a run that read days but found
+no fire the rule sold still exits non-zero.
 
 Usage:
     ml/.venv/Scripts/python scripts/flow_inversion_timing.py --parquet-dir <bot-eod-dir>
@@ -78,6 +78,7 @@ from _report_weights import (  # noqa: E402
     tier_labels,
 )
 from enrich_lottery_outcomes import (  # noqa: E402
+    EXIT_SETTINGS,
     Quotes,
     load_matched_flow,
     simulate_rollover_exit,
@@ -406,14 +407,15 @@ def main(argv: list[str] | None = None) -> None:
 
     lines = ['# Flow-inversion timing analysis\n']
     lines.append(tier_header(version, cutoffs))
-    lines.append(f'Dataset: {len(df):,} fires where flow_inversion fired '
-                 f'(EOD-fallback excluded — those would skew distribution).\n')
+    lines.append(f'Dataset: {len(df):,} fires the exit rule sold; fires held to the '
+                 'close are left out (they have no timing and would skew the '
+                 'distribution toward 15:00).\n')
     if missing:
         lines.append(
             f'{len(missing)} day(s) skipped ({skipped_why}): '
             f'{format_dates(missing)}. Their fires are not timed here.\n'
         )
-    lines.append('## Aggregate (all fires with true inversion)\n')
+    lines.append('## Aggregate (all fires the rule sold)\n')
     lines.append('    ' + fmt_stats(df['minutes_to_inversion']))
 
     lines.append('\n## By mode\n')
@@ -459,6 +461,11 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     lines.append('\n## Distribution buckets (across all fires)\n')
+    grace = EXIT_SETTINGS.grace_min
+    lines.append(
+        f'The rule does not sell in the first {grace} minutes after the alert, so '
+        f'the buckets that end by minute {grace} stay empty.\n'
+    )
     bins = [0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 1000]
     labels = ['0-5', '5-10', '10-15', '15-20', '20-30', '30-45',
               '45-60', '60-90', '90-120', '120-180', '180-240', '240+']
