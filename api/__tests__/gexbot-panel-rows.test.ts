@@ -2,9 +2,13 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { mockGetClosedAnchors, mockSql } = vi.hoisted(() => ({
+const { mockGetClosedAnchors, mockSql, mockWithDbRetry } = vi.hoisted(() => ({
   mockGetClosedAnchors: vi.fn<(table: string) => Promise<unknown>>(),
   mockSql: vi.fn(),
+  // Runs the read as it is; a spy only so a test can see the read went through
+  // the retry wrapper (a transient Neon error becomes a TransientDbError, and
+  // a 503 at the endpoint, only through it).
+  mockWithDbRetry: vi.fn(<T>(fn: () => Promise<T>): Promise<T> => fn()),
 }));
 
 // The anchors reader is the one gexbot-queries name the module imports; its
@@ -15,7 +19,7 @@ vi.mock('../_lib/gexbot-queries.js', () => ({
 
 vi.mock('../_lib/db.js', () => ({
   getDb: vi.fn(() => mockSql),
-  withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
+  withDbRetry: mockWithDbRetry,
 }));
 
 vi.mock('../_lib/logger.js', () => ({
@@ -200,6 +204,8 @@ describe('readPanelRowInBound', () => {
 
       expect(row).toBe(ROW);
       expect(mockSql).toHaveBeenCalledTimes(1);
+      // The read goes through the DB retry, once.
+      expect(mockWithDbRetry).toHaveBeenCalledTimes(1);
       expect(mockSql.mock.calls[0]!.slice(1)).toEqual([
         'SPX',
         category,
@@ -256,6 +262,8 @@ describe('readPanelRowSince', () => {
 
       expect(row).toBe(ROW);
       expect(mockSql).toHaveBeenCalledTimes(1);
+      // The read goes through the DB retry, once.
+      expect(mockWithDbRetry).toHaveBeenCalledTimes(1);
       expect(mockSql.mock.calls[0]!.slice(1)).toEqual([
         'SPX',
         category,

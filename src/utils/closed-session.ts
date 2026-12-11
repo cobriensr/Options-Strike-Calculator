@@ -63,8 +63,9 @@ function sessionCloseMs(etDate: string): number | null {
  * ET so a DST change can't move the window: 08:30 CT is always 09:30 ET.
  * `getMarketCloseHourET` knows holidays (null) and half-days (13), but not
  * weekends, so the weekday is checked here. Holidays outside the years listed
- * in marketHours.ts read as trading days, which errs toward not reloading an
- * update.
+ * in marketHours.ts read as trading days, so this reads as open; for a waiting
+ * update that errs toward not reloading.
+ *
  * Used by `sw-update-policy.ts` (a waiting update is not applied while this is
  * true), `live-session-signal.ts` (its open signal gates on the same window)
  * and `useTimeInputs.ts` (it seeds the calculator's entry time from the clock
