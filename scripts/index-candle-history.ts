@@ -9,6 +9,8 @@
  * (Phases 7-8). Plan: docs/superpowers/plans/2026-12-08-index-candles-history.md.
  *
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h1 --symbol SPX|NDX (--date D | --from D --to D) [--apply]
+ *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h5-days
+ *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h5 --ticker SPY|QQQ (--date D | --from D --to D) [--apply]
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts undo <manifest> [--apply]
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts changed-days [--kinds h1,h2,h4,h5] [--symbol SPX|NDX]
  *
@@ -21,6 +23,20 @@
  * `history-h1`, and writes nothing for a day Schwab's bars do not complete: the
  * day is listed with its missing, untrusted and halt minutes and the run ends
  * with exit 1. Clock times in its output are CT.
+ *
+ * `h5-days` and `h5` (scripts/_lib/etf-candle-refresh.ts) are about SPY and QQQ
+ * bars in `etf_candles_1m` that were stored before their minute closed (the
+ * live crons froze the forming bar). `h5-days` lists those days per ticker and
+ * reads only the database. `h5` replaces, for each day of the range, the
+ * regular-session ETF bars that differ from UW's final one-minute bars with
+ * UW's, adds the ones missing, and gives the matching SPX or NDX rows the final
+ * volume (only `volume` changes there; `source` stays), as writer
+ * `history-h5`. It calls UW, never Schwab, a dry run included. A UW error, a
+ * capped or an empty answer fails that day with nothing written; minutes UW has
+ * no bar for are left as they are and counted. `undo` of an h5 run puts back the
+ * ETF bars, deletes the ETF bars the run inserted, then restores the index
+ * rows. It never changes `inserted_at`, so a refreshed day still shows in
+ * `h5-days`: done means a re-run says "nothing to write".
  *
  * Every write command is a dry run unless --apply is given. With --apply a
  * step writes an exact-window JSONL backup and a manifest (`committed: false`)
@@ -46,11 +62,12 @@
  * WARNING: .env.local points at the PRODUCTION Neon branch. Read the dry run
  * first.
  *
- * Environment: DATABASE_URL, for `h1` and `undo` (it is not read for
- * `changed-days`, which reads the manifests in the folder only). `h1` also
- * reads the Schwab login and the Redis it is kept in (UPSTASH_REDIS_REST_URL,
- * UPSTASH_REDIS_REST_TOKEN, SCHWAB_CLIENT_ID, SCHWAB_CLIENT_SECRET) when a day
- * has no saved file.
+ * Environment: DATABASE_URL, for `h1`, `h5`, `h5-days` and `undo` (it is not
+ * read for `changed-days`, which reads the manifests in the folder only). `h1`
+ * also reads the Schwab login and the Redis it is kept in
+ * (UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN, SCHWAB_CLIENT_ID,
+ * SCHWAB_CLIENT_SECRET) when a day has no saved file. `h5` also needs
+ * UW_API_KEY.
  *
  * Exit codes: 0 done, 1 a day skipped or failed (or DATABASE_URL missing, or
  * the run aborted), 2 bad flags, 3 a guard refused. The code is set on
@@ -67,6 +84,7 @@ import {
   EXIT_OK,
   redact,
 } from './_lib/backfill-cli.mjs';
+import { runH5, runH5Days } from './_lib/etf-candle-refresh.js';
 import { runH1 } from './_lib/index-candle-h1.js';
 import {
   USAGE,
@@ -81,13 +99,14 @@ import {
 } from './_lib/index-candle-history.js';
 
 const databaseUrl = process.env.DATABASE_URL;
-const say = (line: string) => console.log(redact(line, { databaseUrl }));
+const uwKey = process.env.UW_API_KEY;
+const say = (line: string) => console.log(redact(line, { databaseUrl, uwKey }));
 
 /** Print a command's lines: a report on stdout, a refusal on stderr. */
 function print(lines: readonly string[], toStdout: boolean): void {
   for (const line of lines) {
     if (toStdout) say(line);
-    else console.error(redact(line, { databaseUrl }));
+    else console.error(redact(line, { databaseUrl, uwKey }));
   }
 }
 
@@ -106,6 +125,38 @@ async function runH1Command(args: HistoryArgs): Promise<number> {
   });
   // The per-day report of a run that ended with a failed day is output too.
   print(lines, exitCode === EXIT_OK || exitCode === EXIT_FAILED);
+  return exitCode;
+}
+
+async function runH5Command(args: HistoryArgs): Promise<number> {
+  if (!databaseUrl) {
+    console.error('Missing DATABASE_URL (run with --env-file=.env.local)');
+    return EXIT_FAILED;
+  }
+  if (!uwKey) {
+    console.error('Missing UW_API_KEY (run with --env-file=.env.local)');
+    return EXIT_FAILED;
+  }
+  // The parser guarantees a ticker and either --date or the --from/--to pair.
+  const { exitCode, lines } = await runH5(neon(databaseUrl), {
+    ticker: args.ticker as 'SPY' | 'QQQ',
+    from: (args.date ?? args.from) as string,
+    to: (args.date ?? args.to) as string,
+    apply: args.apply,
+    apiKey: uwKey,
+  });
+  // The per-day report of a run that ended with a failed day is output too.
+  print(lines, exitCode === EXIT_OK || exitCode === EXIT_FAILED);
+  return exitCode;
+}
+
+async function runH5DaysCommand(): Promise<number> {
+  if (!databaseUrl) {
+    console.error('Missing DATABASE_URL (run with --env-file=.env.local)');
+    return EXIT_FAILED;
+  }
+  const { exitCode, lines } = await runH5Days(neon(databaseUrl));
+  print(lines, true);
   return exitCode;
 }
 
@@ -143,6 +194,10 @@ async function main(): Promise<number> {
     switch (args.command) {
       case 'h1':
         return await runH1Command(args);
+      case 'h5-days':
+        return await runH5DaysCommand();
+      case 'h5':
+        return await runH5Command(args);
       case 'undo':
         return await runUndoCommand(args);
       case 'changed-days':
@@ -152,7 +207,7 @@ async function main(): Promise<number> {
     console.error(
       redact(
         `${args.command} aborted: ${err instanceof Error ? err.message : String(err)}`,
-        { databaseUrl },
+        { databaseUrl, uwKey },
       ),
     );
     return EXIT_FAILED;

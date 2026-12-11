@@ -26,17 +26,23 @@ import {
   type MockInstance,
 } from 'vitest';
 
-const { neon, runUndo, changedDays, runH1 } = vi.hoisted(() => ({
-  neon: vi.fn(),
-  runUndo: vi.fn(),
-  changedDays: vi.fn(),
-  runH1: vi.fn(),
-}));
+const { neon, runUndo, changedDays, runH1, runH5, runH5Days } = vi.hoisted(
+  () => ({
+    neon: vi.fn(),
+    runUndo: vi.fn(),
+    changedDays: vi.fn(),
+    runH1: vi.fn(),
+    runH5: vi.fn(),
+    runH5Days: vi.fn(),
+  }),
+);
 
 vi.mock('@neondatabase/serverless', () => ({ neon }));
 // The H1 step (its plan, the Schwab fetch and the writes) is in
 // index-candle-h1.test.ts; here only what the CLI hands it and prints.
 vi.mock('./index-candle-h1.js', () => ({ runH1 }));
+// The same for H5 (etf-candle-refresh.test.ts) and its listing of days.
+vi.mock('./etf-candle-refresh.js', () => ({ runH5, runH5Days }));
 // The library imports the retry wrapper, which imports Sentry and Redis
 // clients; the stub keeps them out of every fresh import.
 vi.mock('../../api/_lib/db.js', () => ({
@@ -51,6 +57,7 @@ vi.mock('./index-candle-history.js', async (importOriginal) => ({
 }));
 
 const DATABASE_URL = 'postgres://owner:s3cret@ep-test-1.neon.tech/db';
+const UW_API_KEY = 'uw-key-0123-4567';
 const SQL_HANDLE = Symbol('sql');
 
 const originalArgv = process.argv;
@@ -77,7 +84,16 @@ beforeEach(() => {
     exitCode: 0,
     lines: ['SPX 2026-11-12 (saved file): would write 390 row(s)'],
   });
+  runH5.mockReset().mockResolvedValue({
+    exitCode: 0,
+    lines: ['SPY 2026-10-13: would write 3 ETF bar(s)'],
+  });
+  runH5Days.mockReset().mockResolvedValue({
+    exitCode: 0,
+    lines: ['SPY: 1 day(s) with a bar stored before its minute closed'],
+  });
   process.env.DATABASE_URL = DATABASE_URL;
+  process.env.UW_API_KEY = UW_API_KEY;
   log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
   error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
   exit = vi
@@ -307,6 +323,181 @@ describe('index-candle-history CLI', () => {
 
     const err = error.mock.calls.map((c) => String(c[0])).join('\n');
     expect(err).toContain('h1 aborted: the floor read failed');
+    expect(err).not.toContain('s3cret');
+  });
+
+  it('runs h5 as a dry run for one date: opens the database, hands over the ticker, the day as a one-day range and the UW key, prints the report without either secret', async () => {
+    runH5.mockResolvedValue({
+      exitCode: 0,
+      lines: [
+        `SPY 2026-10-13: would write 3 ETF bar(s) (${DATABASE_URL}, key ${UW_API_KEY})`,
+        'DRY RUN: nothing written. Re-run with --apply to write.',
+      ],
+    });
+
+    expect(await runCli('h5', '--ticker', 'SPY', '--date', '2026-10-13')).toBe(
+      0,
+    );
+
+    expect(neon).toHaveBeenCalledWith(DATABASE_URL);
+    expect(runH5).toHaveBeenCalledWith(SQL_HANDLE, {
+      ticker: 'SPY',
+      from: '2026-10-13',
+      to: '2026-10-13',
+      apply: false,
+      apiKey: UW_API_KEY,
+    });
+    expect(printed(log)).toContain('would write 3 ETF bar(s)');
+    expect(printed(log)).not.toContain('s3cret');
+    expect(printed(log)).not.toContain(UW_API_KEY);
+    expect(error).not.toHaveBeenCalled();
+    expect(exit).not.toHaveBeenCalled();
+  });
+
+  it('passes h5 a --from/--to range and --apply', async () => {
+    expect(
+      await runCli(
+        'h5',
+        '--ticker',
+        'QQQ',
+        '--from',
+        '2026-10-13',
+        '--to',
+        '2026-10-16',
+        '--apply',
+      ),
+    ).toBe(0);
+
+    expect(runH5).toHaveBeenCalledWith(SQL_HANDLE, {
+      ticker: 'QQQ',
+      from: '2026-10-13',
+      to: '2026-10-16',
+      apply: true,
+      apiKey: UW_API_KEY,
+    });
+  });
+
+  it('ends h5 with exit 1 and still prints the per-day report on stdout when a day failed', async () => {
+    runH5.mockResolvedValue({
+      exitCode: 1,
+      lines: [
+        'SPY 2026-10-13: FAILED, nothing written: UW sent no bars for SPY 2026-10-13',
+        'SPY h5 2026-10-13 to 2026-10-13: 1 day(s): 0 would write, 0 unchanged, 1 failed',
+      ],
+    });
+
+    expect(await runCli('h5', '--ticker', 'SPY', '--date', '2026-10-13')).toBe(
+      1,
+    );
+
+    expect(printed(log)).toContain('FAILED, nothing written');
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [3, 'Refusing 2026-12-09: on or after the switch floor 2026-12-09.'],
+    [2, 'no trading day from 2026-10-10 to 2026-10-10.'],
+  ])(
+    'ends h5 with exit %i and the refusal on stderr, nothing on stdout',
+    async (exitCode, line) => {
+      runH5.mockResolvedValue({ exitCode, lines: [line] });
+
+      expect(
+        await runCli(
+          'h5',
+          '--ticker',
+          'SPY',
+          '--date',
+          '2026-10-10',
+          '--apply',
+        ),
+      ).toBe(exitCode);
+
+      expect(error).toHaveBeenCalledWith(line);
+      expect(log).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [['h5', '--ticker', 'SPY'], 'h5 needs --date, or --from and --to'],
+    [['h5', '--date', '2026-10-13'], 'h5 needs --ticker SPY or QQQ'],
+    [['h5', '--ticker', 'SPX', '--date', '2026-10-13'], '--ticker must be'],
+    [['h5-days', '--apply'], 'h5-days does not take --apply'],
+  ])(
+    'exits 2 with the usage for %j, and runs nothing',
+    async (argv, message) => {
+      expect(await runCli(...argv)).toBe(2);
+
+      const err = error.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(err).toContain(message);
+      expect(err).toContain('Usage: node --import tsx');
+      expect(neon).not.toHaveBeenCalled();
+      expect(runH5).not.toHaveBeenCalled();
+      expect(runH5Days).not.toHaveBeenCalled();
+    },
+  );
+
+  it('exits 1 without a database url for h5 and h5-days, naming the variable, and runs nothing', async () => {
+    delete process.env.DATABASE_URL;
+
+    expect(await runCli('h5', '--ticker', 'SPY', '--date', '2026-10-13')).toBe(
+      1,
+    );
+    expect(await runCli('h5-days')).toBe(1);
+
+    expect(error).toHaveBeenCalledTimes(2);
+    for (const call of error.mock.calls) {
+      expect(String(call[0])).toContain('Missing DATABASE_URL');
+    }
+    expect(neon).not.toHaveBeenCalled();
+    expect(runH5).not.toHaveBeenCalled();
+    expect(runH5Days).not.toHaveBeenCalled();
+  });
+
+  it('exits 1 without a UW key for h5, naming the variable, and runs nothing; h5-days does not need it', async () => {
+    delete process.env.UW_API_KEY;
+
+    expect(await runCli('h5', '--ticker', 'SPY', '--date', '2026-10-13')).toBe(
+      1,
+    );
+
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining('Missing UW_API_KEY'),
+    );
+    expect(runH5).not.toHaveBeenCalled();
+
+    expect(await runCli('h5-days')).toBe(0);
+    expect(runH5Days).toHaveBeenCalledWith(SQL_HANDLE);
+  });
+
+  it('exits 1 with "h5 aborted" and the reason, never the password or the UW key, when the run throws', async () => {
+    runH5.mockRejectedValue(
+      new Error(`the floor read failed at ${DATABASE_URL} with ${UW_API_KEY}`),
+    );
+
+    expect(
+      await runCli('h5', '--ticker', 'SPY', '--date', '2026-10-13', '--apply'),
+    ).toBe(1);
+
+    const err = error.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(err).toContain('h5 aborted: the floor read failed');
+    expect(err).not.toContain('s3cret');
+    expect(err).not.toContain(UW_API_KEY);
+  });
+
+  it('lists h5-days on stdout from the database alone, and exits 1 with "h5-days aborted" when the read throws', async () => {
+    expect(await runCli('h5-days')).toBe(0);
+
+    expect(neon).toHaveBeenCalledWith(DATABASE_URL);
+    expect(runH5Days).toHaveBeenCalledWith(SQL_HANDLE);
+    expect(printed(log)).toContain('SPY: 1 day(s) with a bar stored');
+    expect(error).not.toHaveBeenCalled();
+
+    runH5Days.mockRejectedValue(new Error(`read failed at ${DATABASE_URL}`));
+    expect(await runCli('h5-days')).toBe(1);
+
+    const err = error.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(err).toContain('h5-days aborted: read failed');
     expect(err).not.toContain('s3cret');
   });
 
