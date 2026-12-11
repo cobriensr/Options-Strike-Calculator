@@ -2213,6 +2213,25 @@ describe('prepareRefitDay', () => {
     expect(mocks.fetchUwCandles).not.toHaveBeenCalled();
   });
 
+  it('skips a price file with a zero price before it asks UW', async () => {
+    const bars = stageRefit('SPX', SPX_DATE);
+    // One zero among 389 good minutes: the file is refused whole, even though
+    // the median fit would shrug off a single outlier.
+    const minutes = spotMinutes(bars, RATIOS.SPX.fitted);
+    const badKey = Object.keys(minutes)[200];
+    minutes[badKey] = 0;
+    writeSpots('SPX', SPX_DATE, minutes);
+
+    const out = await prepareRefitDay(noQuery(), refitArgs());
+
+    expect(out).toEqual({
+      ok: false,
+      kind: 'other',
+      reason: `bad price at minute ${badKey}`,
+    });
+    expect(mocks.fetchUwCandles).not.toHaveBeenCalled();
+  });
+
   it('skips a price file for another symbol or another source', async () => {
     const bars = stageRefit('SPX', SPX_DATE);
     const minutes = spotMinutes(bars, RATIOS.SPX.fitted);

@@ -77,9 +77,9 @@ function median(values) {
  * for another symbol or date, from a source other than `tape` or `parity`,
  * without minutes, or holding a minute key that is not a whole number or a
  * price that is not a finite number above 0 is `ok: false`, the reason saying
- * what is wrong (all but a bad price name the file too: `bad price at minute
- * <key>`). One bad price refuses the whole file. Whether the source suits the
- * symbol is fitRatio's gate.
+ * what is wrong. Every reason names the file except a bad price, which reads
+ * `bad price at minute <key>`; one bad price refuses the whole file. Whether
+ * the source suits the symbol is fitRatio's gate.
  */
 export async function readSpots(dir, symbol, date) {
   const name = `${symbol}-${date}-spots.json`;
