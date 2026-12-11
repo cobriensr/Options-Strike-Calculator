@@ -35,8 +35,12 @@ export const FIT = Object.freeze({
   levelBound: Object.freeze({ SPX: 2, NDX: 6 }),
 });
 
-/** The price file source each symbol's fit needs. */
-const SOURCE_FOR = { SPX: 'tape', NDX: 'parity' };
+/**
+ * The price file source each symbol's fit needs. Exported for H2
+ * (index-candle-h2.ts), which lists a day's price file as usable only when it
+ * is from its symbol's own source.
+ */
+export const SOURCE_FOR = { SPX: 'tape', NDX: 'parity' };
 
 const SOURCES = new Set(Object.values(SOURCE_FOR));
 

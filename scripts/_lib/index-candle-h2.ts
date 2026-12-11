@@ -61,7 +61,6 @@ import {
 import {
   EXIT_BAD_ARGS,
   EXIT_FAILED,
-  EXIT_GUARD_STOP,
   EXIT_OK,
   UW_REQUESTS_PER_MINUTE,
   createRequestThrottle,
@@ -70,7 +69,7 @@ import { backupDirFromGit } from './backup-dir-from-git.mjs';
 import { loadSchwabCloses, type SchwabHistories } from './candles-backfill.mjs';
 import { ctClock, minuteRuns } from './ct-clock.js';
 import { parseManifest } from './index-candle-backup.mjs';
-import { readSpots, type SpotsSource } from './index-candle-fit.mjs';
+import { SOURCE_FOR, readSpots } from './index-candle-fit.mjs';
 import { H1_FIRST_DAY } from './index-candle-h1.js';
 import {
   HISTORY_FENCE,
@@ -81,6 +80,7 @@ import {
   historyBackupDir,
   historyGuard,
   standingRuns,
+  stoppedResult,
   type CommandResult,
   type StandingRun,
 } from './index-candle-history.js';
@@ -95,16 +95,6 @@ type Sql = NeonQueryFunction<false, false>;
 
 /** This module's folder, where git is asked for the main checkout. */
 const HERE = dirname(fileURLToPath(import.meta.url));
-
-/**
- * The price file source each symbol's fit accepts (`SOURCE_FOR` in
- * index-candle-fit.mjs, which does not export it; `prepareRefitDay` skips a day
- * whose file is from the other one). Keep in step with it.
- */
-const PRICE_SOURCE: Record<StoredSymbol, SpotsSource> = {
-  SPX: 'tape',
-  NDX: 'parity',
-};
 
 const errorText = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
@@ -176,9 +166,10 @@ function isOtherKind(text: string): boolean {
  * those the old live cron wrote, partial days included. Oldest first. A mixed
  * day is listed, with only its live rows counted. `hasSpots` is whether
  * `spotsDir` holds the day's price file in a form `readSpots` accepts and from
- * the symbol's own source (SPX tape, NDX parity: a file of the other source is
- * one `prepareRefitDay` would skip); a missing folder means none. A day H2 has already written stays listed: its rows are
- * still ones no manifest inserted, and a re-run finds it unchanged.
+ * the symbol's own source (`SOURCE_FOR`: SPX tape, NDX parity; a file of the
+ * other source is one `prepareRefitDay` would skip); a missing folder means
+ * none. A day H2 has already written stays listed: its rows are still ones no
+ * manifest inserted, and a re-run finds it unchanged.
  */
 export async function h2Days(
   sql: Sql,
@@ -213,7 +204,7 @@ export async function h2Days(
     days.push({
       date: row.date,
       liveRows: row.live_rows,
-      hasSpots: spots.ok && spots.source === PRICE_SOURCE[symbol],
+      hasSpots: spots.ok && spots.source === SOURCE_FOR[symbol],
     });
   }
   return days;
@@ -597,11 +588,6 @@ function notAnH2Day(symbol: string, date: string): string {
   return `${symbol} ${date} is not a day H2 changes: ${why}`;
 }
 
-const guardStop = (lines: string[]): CommandResult => ({
-  exitCode: EXIT_GUARD_STOP,
-  lines,
-});
-
 /**
  * The `h2` command over one day (`date`) or every day `h2Days` lists (`null`),
  * oldest first. Every day is a dry run unless `apply`. First the clock guards
@@ -609,13 +595,14 @@ const guardStop = (lines: string[]): CommandResult => ({
  * window, before the database, the manifest folder or git is read, so a run in
  * either is exit 3 whatever else is wrong. Then a `date` that is not listed is
  * exit 2 with the reason, and the switch floor is checked against every day: a
- * refusal is exit 3. Schwab's daily history is loaded once for the range. The clock
- * (market hours only: the Schwab window was checked, and nothing is called
- * from it now) and the floor are checked again before each day, a refusal
- * ending the run with exit 3, the days before it kept and the rest listed as
- * not run. One day's skip or failure is listed and the run goes on: exit 1 at
- * the end. Never rejects for a day. A floor read rejected before a day ends the
- * run with exit 1, the lines so far, the reason and the days not run; one
+ * refusal is exit 3. Schwab's daily history is loaded once for the range. The
+ * clock (market hours only: the Schwab window was checked, and nothing is
+ * called from it now) and the floor are checked again before each day, a
+ * refusal ending the run with the days before it kept and the rest listed as
+ * not run: exit 3, or exit 1 when a day before it was skipped or failed
+ * (`stoppedResult`), so the stop does not hide it. One day's skip or failure is
+ * listed and the run goes on: exit 1 at the end. Never rejects for a day. A
+ * floor read rejected before a day ends the run with exit 1, the lines so far, the reason and the days not run; one
  * rejected before the run starts, an unreadable manifest folder, and a git that
  * cannot name the checkout propagate (nothing was done yet; the CLI ends with
  * exit 1). Missing Schwab or Redis settings are exit 1 with nothing run.
@@ -629,7 +616,7 @@ export async function runH2(
   // whatever follows (an unlisted --date, a torn manifest) is exit 3 there. The
   // floor needs the days, so it waits for them.
   const clockRefusal = historyGuard({ fetchesSchwab: true });
-  if (clockRefusal !== null) return guardStop([clockRefusal]);
+  if (clockRefusal !== null) return stoppedResult([clockRefusal]);
 
   const historyDir = historyBackupDir();
   const listed = await h2Days(sql, {
@@ -658,7 +645,7 @@ export async function runH2(
   }
 
   const floorRefusal = checkDates(days, await readSwitchFloor(sql));
-  if (floorRefusal !== null) return guardStop([floorRefusal]);
+  if (floorRefusal !== null) return stoppedResult([floorRefusal]);
 
   const env = readSchwabEnv();
   if (
@@ -712,11 +699,15 @@ export async function runH2(
       };
     }
     if (stop !== null) {
-      return guardStop([
-        ...lines,
-        `Stopped before ${day}: ${stop}`,
-        `Not run: ${days.slice(i).join(', ')}`,
-      ]);
+      // A skipped day makes the end of a full run exit 1 too.
+      return stoppedResult(
+        [
+          ...lines,
+          `Stopped before ${day}: ${stop}`,
+          `Not run: ${days.slice(i).join(', ')}`,
+        ],
+        counts.skipped + counts.failed,
+      );
     }
 
     const result = await runDay({

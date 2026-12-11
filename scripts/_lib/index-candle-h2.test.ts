@@ -1921,6 +1921,36 @@ describe('runH2, the guards', () => {
     ).toBe(true);
   });
 
+  it.each([
+    ['failed', new Error('socket hang up'), 'FAILED, nothing was written'],
+    ['skipped', { kind: 'empty' } as const, 'SKIPPED, rows left as they are'],
+  ])(
+    'ends with exit 1, not 3, when a guard stops the run after a %s day: the stop does not hide it',
+    async (_name, answer, listed) => {
+      await seedLive(DAY);
+      saveSpots('SPX', DAY);
+      setUw('SPX', DAY, { answer });
+      await seedScenario(DAY2);
+      // Floor reads: before the run, before day 1, before day 2.
+      let reads = 0;
+      const moving = wrapped({
+        template: (statement) =>
+          statement.includes('MIN(date)') && ++reads >= 3
+            ? Promise.resolve([{ floor: DAY2 }])
+            : undefined,
+      });
+
+      const out = await runH2(moving, run({ date: null }));
+
+      expect(out.exitCode).toBe(1);
+      expect(text(out)).toContain(`SPX 2026-09-15: ${listed}`);
+      expect(text(out)).toMatch(
+        /Stopped before 2026-09-16: Refusing 2026-09-16/,
+      );
+      expect(text(out)).toContain('Not run: 2026-09-16');
+    },
+  );
+
   it('stops with exit 1 and the lines so far when the floor read before a day is rejected', async () => {
     await seedScenario(DAY);
     await seedScenario(DAY2);

@@ -7,6 +7,9 @@
 /** Where a day's minute prices came from: the tape tool's options tape (SPX) or NDXP put-call parity (NDX). */
 export type SpotsSource = 'tape' | 'parity';
 
+/** The price file source each symbol's fit needs. */
+export const SOURCE_FOR: Readonly<Record<'SPX' | 'NDX', SpotsSource>>;
+
 /**
  * What `readSpots` answers; it never throws. `minutes` maps a UTC epoch minute
  * to the price the tape tool derived for it. `reason` names the file, except
