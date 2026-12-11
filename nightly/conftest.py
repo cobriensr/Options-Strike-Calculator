@@ -79,10 +79,9 @@ else:
     psycopg2._connect = _blocked_connect
 
 
-def _is_loopback(address: object) -> bool:
-    if not isinstance(address, tuple) or not address:
-        return True  # AF_UNIX paths and the like
-    host = address[0]
+def _is_loopback_host(host: object) -> bool:
+    if isinstance(host, bytes):  # getaddrinfo takes bytes; ip_address would read them as packed
+        host = host.decode("ascii", "replace")
     if host in ("localhost", ""):
         return True
     try:
@@ -91,11 +90,22 @@ def _is_loopback(address: object) -> bool:
         return False
 
 
+def _is_loopback(address: object) -> bool:
+    if not isinstance(address, tuple) or not address:
+        return True  # AF_UNIX paths and the like
+    return _is_loopback_host(address[0])
+
+
 @pytest.fixture(autouse=True)
 def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fail loudly on any non-loopback connection: tests use respx and moto only."""
+    """Fail loudly on any non-loopback connection or name lookup: tests use respx and moto only.
+
+    The lookup is guarded too: a client resolves a name before it connects, so one that
+    reaches the resolver would stall in DNS and its own retries before the connect guard saw it.
+    """
     real_connect = socket.socket.connect
     real_connect_ex = socket.socket.connect_ex
+    real_getaddrinfo = socket.getaddrinfo
 
     def _guard(real):
         def wrapper(self, address):
@@ -105,8 +115,15 @@ def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
         return wrapper
 
+    def _guard_lookup(host, *args, **kwargs):
+        # A None host asks for the wildcard or loopback addresses and resolves no name.
+        if host is not None and not _is_loopback_host(host):
+            raise RuntimeError("test attempted a real network connection")
+        return real_getaddrinfo(host, *args, **kwargs)
+
     monkeypatch.setattr(socket.socket, "connect", _guard(real_connect))
     monkeypatch.setattr(socket.socket, "connect_ex", _guard(real_connect_ex))
+    monkeypatch.setattr(socket, "getaddrinfo", _guard_lookup)
 
 
 @pytest.fixture

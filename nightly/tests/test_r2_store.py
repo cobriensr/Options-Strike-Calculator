@@ -243,6 +243,31 @@ def test_network_guard_blocks_real_connections() -> None:
         sock.connect(("93.184.216.34", 443))
 
 
+@pytest.mark.parametrize("host", ["example.invalid", b"example.invalid", "93.184.216.34"])
+def test_network_guard_blocks_a_name_lookup(host: str | bytes) -> None:
+    # A client resolves the name before it connects, so an unpatched one would stall in
+    # DNS and its retries before the connect guard ever saw it. The guard has to answer
+    # at the lookup, and as the same RuntimeError, not as the resolver's gaierror.
+    with pytest.raises(RuntimeError, match="real network connection"):
+        socket.getaddrinfo(host, 443)
+
+
+def test_network_guard_blocks_a_name_lookup_given_by_keyword() -> None:
+    with pytest.raises(RuntimeError, match="real network connection"):
+        socket.getaddrinfo(host="example.invalid", port=443)
+
+
+def test_network_guard_stops_create_connection_at_the_lookup() -> None:
+    # create_connection resolves first and connects second: the lookup is where it stops.
+    with pytest.raises(RuntimeError, match="real network connection"):
+        socket.create_connection(("example.invalid", 443), timeout=1)
+
+
+@pytest.mark.parametrize("host", ["localhost", b"localhost", "127.0.0.1", None])
+def test_network_guard_lets_loopback_resolve(host: str | bytes | None) -> None:
+    assert socket.getaddrinfo(host, 80)
+
+
 def test_supersede_copies_old_object(s3, store: R2Store) -> None:
     _put(s3, tape_key(D1), body=b"old-body", metadata=META)
 
