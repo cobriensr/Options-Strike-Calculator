@@ -12,8 +12,9 @@
  * stepper that swaps the data source to `/api/periscope-exposure` for
  * historical replay (full ~6-month back-catalog from periscope_snapshots).
  *
- * Empty states are explicit: "no SPX spot yet" or "no GEXBot capture
- * for today yet" — never a blank panel.
+ * Empty states are explicit: "no SPX spot yet", "no GEXBot capture for
+ * today yet" (no slots listed) or "no usable GEXBot capture right now"
+ * (slots listed, the newest can't be read) — never a blank panel.
  *
  * After the close the live route holds the last session's map: the section
  * header then carries the shared CLOSED badge ("CLOSED · as of Fri 3:00 PM
@@ -138,10 +139,17 @@ function PeriscopePanelInner({
       </p>
     );
   } else if (view == null) {
-    const message =
-      emptyReason === 'no_spot'
-        ? 'Waiting for SPX spot from index_candles_1m.'
-        : 'No GEXBot capture for today yet. First slot lands around the cash open (8:30 CT).';
+    let message: string;
+    if (emptyReason === 'no_spot') {
+      message = 'Waiting for SPX spot from index_candles_1m.';
+    } else if (emptyReason === 'no_slot' && availableSlots.length > 0) {
+      // Slots are listed, so captures exist today: it is the newest one that
+      // can't be read, and "none yet, the first lands at the open" is false.
+      message = 'No usable GEXBot capture right now.';
+    } else {
+      message =
+        'No GEXBot capture for today yet. First slot lands around the cash open (8:30 CT).';
+    }
     body = (
       <p className="font-mono text-[12px]" style={{ color: theme.textMuted }}>
         {message}

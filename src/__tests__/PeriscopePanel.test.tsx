@@ -231,6 +231,61 @@ describe('PeriscopePanel: states', () => {
     ).toBeInTheDocument();
   });
 
+  // Slots listed means captures exist today, so "none yet, the first lands at
+  // the open" is false: the newest one is what cannot be read.
+  it('says the latest capture is unusable on no_slot once slots are listed', () => {
+    render(
+      <PeriscopePanel
+        {...baseProps}
+        emptyReason="no_slot"
+        availableSlots={['2026-05-08T13:30:00Z', '2026-05-08T13:40:00Z']}
+      />,
+    );
+    expect(
+      screen.getByText('No usable GEXBot capture right now.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/No GEXBot capture for today yet/i)).toBeNull();
+    expect(screen.queryByText(/8:30 CT/)).toBeNull();
+  });
+
+  it('keeps the before-the-open copy on no_slot with no slots listed', () => {
+    render(<PeriscopePanel {...baseProps} emptyReason="no_slot" />);
+    expect(
+      screen.getByText(
+        'No GEXBot capture for today yet. First slot lands around the cash open (8:30 CT).',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/No usable GEXBot capture/)).toBeNull();
+  });
+
+  it('keeps the before-the-open copy when no reason is given, even with slots listed', () => {
+    // Only a no_slot reply says the newest capture can't be read.
+    render(
+      <PeriscopePanel
+        {...baseProps}
+        availableSlots={['2026-05-08T13:30:00Z']}
+      />,
+    );
+    expect(
+      screen.getByText(/No GEXBot capture for today yet/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/No usable GEXBot capture/)).toBeNull();
+  });
+
+  it('keeps the SPX-spot copy on no_spot even with slots listed', () => {
+    render(
+      <PeriscopePanel
+        {...baseProps}
+        emptyReason="no_spot"
+        availableSlots={['2026-05-08T13:30:00Z']}
+      />,
+    );
+    expect(
+      screen.getByText('Waiting for SPX spot from index_candles_1m.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/No usable GEXBot capture/)).toBeNull();
+  });
+
   it('renders the no_spot empty-state copy (distinct from no_slot)', () => {
     render(<PeriscopePanel {...baseProps} emptyReason="no_spot" />);
     expect(
