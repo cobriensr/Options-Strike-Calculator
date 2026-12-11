@@ -31,7 +31,8 @@
  * regular-session ETF bars that differ from UW's final one-minute bars with
  * UW's, adds the ones missing, and gives the matching SPX or NDX rows the final
  * volume (only `volume` changes there; `source` stays), as writer
- * `history-h5`. It calls UW, never Schwab, a dry run included. A UW error, a
+ * `history-h5`. It calls UW, never Schwab, a dry run included, and so refuses
+ * 08:15-15:30 CT on a weekday dry run or not. A UW error, a
  * capped or an empty answer fails that day with nothing written; minutes UW has
  * no bar for are left as they are and counted. `undo` of an h5 run puts back the
  * ETF bars, deletes the ETF bars the run inserted, then restores the index
@@ -52,7 +53,8 @@
  * `changed-days` lists the days with a committed run (an undone day stays on
  * it), then a NOTE line for runs that never committed.
  *
- * Guards, with no flag to lift them: no write 08:15-15:30 CT on a weekday, no
+ * Guards, with no flag to lift them: no write 08:15-15:30 CT on a weekday (an
+ * `h5` dry run is refused then too, for its UW calls), no
  * Schwab call on a weekday 7:00 AM-4:59 PM CT, or 8:00 AM-5:59 PM CT in
  * daylight time (13:00-22:59 UTC: the token is never refreshed while the
  * Schwab crons run), no date on or after the switch floor (the first

@@ -141,6 +141,13 @@ describe('parseHistoryArgs', () => {
     expect(USAGE).toMatch(/inserted_at/);
   });
 
+  it('says in the usage that an h5 dry run refuses the market window too, and why', () => {
+    // The only command whose dry run is refused: it calls UW.
+    expect(USAGE).toMatch(
+      /Calls UW \(no Schwab\), even in a dry run, so it refuses\s+08:15-15:30 CT\s+on a weekday, dry run or not: those calls compete with the live\s+crons/,
+    );
+  });
+
   it.each([
     ['no command', [], /command/],
     [
