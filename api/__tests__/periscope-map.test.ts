@@ -81,15 +81,6 @@ vi.mock('../_lib/periscope-format.js', async (importOriginal) => {
   };
 });
 
-// The decoder is real; it is wrapped only so a test can make it return what
-// the real one never does (a null panel), to pin the guards after the panel
-// loops.
-vi.mock('../_lib/periscope-gexbot.js', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('../_lib/periscope-gexbot.js')>();
-  return { ...actual, decodeStrikes: vi.fn(actual.decodeStrikes) };
-});
-
 // Only `getETDateStr` is stubbed (one fixed date); the closed path needs the
 // real `etWallClockToUtcIso`. A test that needs the real `getETDateStr` swaps
 // it in with `useRealEtDate()`.
@@ -108,10 +99,7 @@ import { setCacheHeaders, isMarketOpen } from '../_lib/api-helpers.js';
 import { setClosedReadCache } from '../_lib/live-read-cache.js';
 import { computePeriscopeView } from '../_lib/periscope-format.js';
 import logger from '../_lib/logger.js';
-import {
-  STALENESS_CUTOFF_MS,
-  decodeStrikes,
-} from '../_lib/periscope-gexbot.js';
+import { STALENESS_CUTOFF_MS } from '../_lib/periscope-gexbot.js';
 import { guardOwnerOrGuestEndpoint } from '../_lib/guest-auth.js';
 import type { ClosedAnchors } from '../_lib/gexbot-queries.js';
 import { etWallClockToUtcIso, getETDateStr } from '../../src/utils/timezone.js';
@@ -248,6 +236,45 @@ function queueNoSpot(capturedAt: Date): void {
     .mockResolvedValueOnce([]); // SPX spot
 }
 
+/** One panel read's result: the newest row, with the given `raw_response`. */
+function capture(capturedAt: Date, rawResponse: unknown): unknown[] {
+  return [{ captured_at: capturedAt, raw_response: rawResponse }];
+}
+
+/**
+ * Queue the slot list and the three latest-panel reads (gamma, charm, vanna),
+ * each with the `raw_response` given for it. Every read after them returns no
+ * rows unless the caller queues one.
+ */
+function queueLatestPanels(
+  capturedAt: Date,
+  rawResponses: readonly [unknown, unknown, unknown],
+): void {
+  mockSql.mockResolvedValueOnce([]); // availableSlots
+  for (const raw of rawResponses) {
+    mockSql.mockResolvedValueOnce(capture(capturedAt, raw));
+  }
+  mockSql.mockResolvedValue([]);
+}
+
+/**
+ * Captures the decoder reads as no strikes. `raw_response` is NOT NULL jsonb,
+ * and JSON `null` satisfies that.
+ */
+const UNREADABLE_CAPTURES: ReadonlyArray<[string, unknown]> = [
+  ['an empty mini_contracts array', { mini_contracts: [] }],
+  ['a JSON null', null],
+  [
+    'rows the decoder drops (too short, or no value)',
+    {
+      mini_contracts: [
+        [7510, 0, 0],
+        [7520, 0, 0, null, []],
+      ],
+    },
+  ],
+];
+
 async function call() {
   const res = mockResponse();
   await handler(
@@ -273,6 +300,12 @@ function anchorsFor(
 ): ClosedAnchors {
   return { sessionDate: SESSION, byTicker: new Map(byTicker) };
 }
+
+/** What a panel whose capture decodes to no strikes is logged as. */
+const NO_STRIKES_MESSAGE =
+  'periscope-map: gexbot row for panel decodes no strikes — returning no_slot';
+const NO_PRIOR_STRIKES_MESSAGE =
+  'periscope-map: prior gexbot slice decodes no strikes — no deltas';
 
 describe('/api/periscope-map', () => {
   it('returns reason:no_slot + empty data when no fresh gexbot row', async () => {
@@ -464,11 +497,10 @@ describe('/api/periscope-map guards the panel loops', () => {
   });
 
   it('answers no_slot when a latest panel decodes to nothing', async () => {
-    // The real decoder always returns an array. This pins the guard after the
-    // latest-panel loop: a panel with no decoded rows is never handed on.
-    vi.mocked(decodeStrikes).mockReturnValueOnce(null as never);
+    // A capture the decoder reads as no strikes is an unreadable panel: the
+    // latest-panel loop ends there, and it is never handed on as an empty map.
     const capturedAt = new Date(Date.now() - 30 * 1000);
-    queueFullResponse(capturedAt);
+    queueLatestPanels(capturedAt, [{ mini_contracts: [] }, PAYLOAD, PAYLOAD]);
     const res = await call();
 
     expect(res._status).toBe(200);
@@ -482,19 +514,16 @@ describe('/api/periscope-map guards the panel loops', () => {
   });
 
   it('serves the latest slice without a prior when a prior panel decodes to nothing', async () => {
-    // Same guard after the prior-panel loop: the prior is dropped, the latest
-    // slice is still served.
-    const actual = await vi.importActual<
-      typeof import('../_lib/periscope-gexbot.js')
-    >('../_lib/periscope-gexbot.js');
-    let calls = 0;
-    vi.mocked(decodeStrikes).mockImplementation((payload) => {
-      calls += 1;
-      // Calls 1-3 decode the latest panels, call 4 is the first prior panel.
-      return calls === 4 ? (null as never) : actual.decodeStrikes(payload);
-    });
+    // The same rule in the prior-panel loop: a prior with an unreadable panel
+    // is no prior, so it is dropped and the latest slice is still served.
     const capturedAt = new Date(Date.now() - 30 * 1000);
-    queueFullResponse(capturedAt, { priorAndCone: true });
+    const priorAt = new Date(capturedAt.getTime() - 12 * 60_000);
+    queueLatestPanels(capturedAt, [PAYLOAD, PAYLOAD, PAYLOAD]);
+    mockSql
+      .mockResolvedValueOnce([{ close: '7515' }]) // SPX spot
+      .mockResolvedValueOnce(capture(priorAt, PAYLOAD)) // gamma prior
+      .mockResolvedValueOnce(capture(priorAt, PAYLOAD)) // charm prior
+      .mockResolvedValueOnce(capture(priorAt, { mini_contracts: [] })); // vanna prior
     const res = await call();
 
     expect(res._status).toBe(200);
@@ -886,6 +915,39 @@ describe('/api/periscope-map after the close', () => {
       expect(mockSql).not.toHaveBeenCalled();
       expect(setClosedReadCache).not.toHaveBeenCalled();
     });
+
+    it('answers a JSON-null newest capture as no_slot, with the closed cache and no Sentry event', async () => {
+      // `raw_response` is NOT NULL jsonb and JSON `null` satisfies it. The
+      // decoder used to throw on it, which was a 500 on the weekend view.
+      queueLatestPanels(new Date(ANCHOR), [null, PAYLOAD, PAYLOAD]);
+      const res = await call();
+
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({
+        marketOpen: false,
+        asOf: null,
+        data: null,
+        reason: 'no_slot',
+        availableSlots: [],
+      });
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        {
+          panel: 'gamma',
+          ticker: 'SPX',
+          bound: { lower: SESSION_MIDNIGHT, upper: ANCHOR },
+        },
+        NO_STRIKES_MESSAGE,
+      );
+      // The slot list and the gamma read: the read ended at the first panel.
+      expect(mockSql).toHaveBeenCalledTimes(2);
+      // The reply is the no-row reply: the closed cache, and no error.
+      expect(setClosedReadCache).toHaveBeenCalledExactlyOnceWith(
+        res,
+        new Date(SATURDAY),
+      );
+      expect(setCacheHeaders).not.toHaveBeenCalled();
+      expect(mockSentryCapture).not.toHaveBeenCalled();
+    });
   });
 });
 
@@ -938,5 +1000,69 @@ describe('/api/periscope-map in the session', () => {
       availableSlots: ['2026-11-23T15:50:00.000Z', '2026-11-23T16:00:00.000Z'],
     });
     expect(setCacheHeaders).toHaveBeenCalledExactlyOnceWith(res, 10, 0);
+  });
+
+  describe('failures surface by name', () => {
+    const NOW = '2026-11-23T16:06:00.000Z';
+    const LATEST_AT = new Date('2026-11-23T16:05:49.000Z');
+
+    it.each(UNREADABLE_CAPTURES)(
+      'answers a newest capture of %s as no_slot, as for a panel with no row',
+      async (_label, raw) => {
+        const now = setNow(NOW);
+        queueLatestPanels(LATEST_AT, [PAYLOAD, raw, PAYLOAD]);
+        const res = await call();
+
+        expect(res._status).toBe(200);
+        expect(res._json).toEqual({
+          marketOpen: true,
+          asOf: null,
+          data: null,
+          reason: 'no_slot',
+          availableSlots: [],
+        });
+        expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+          {
+            panel: 'charm',
+            ticker: 'SPX',
+            stalenessCutoff: new Date(
+              now.getTime() - STALENESS_CUTOFF_MS,
+            ).toISOString(),
+          },
+          NO_STRIKES_MESSAGE,
+        );
+        // The slot list, gamma and charm: the read ended at the bad panel, so
+        // vanna and the spot were never read.
+        expect(mockSql).toHaveBeenCalledTimes(3);
+        // The no-row reply's cache, and no error.
+        expect(setCacheHeaders).toHaveBeenCalledExactlyOnceWith(res, 10, 0);
+        expect(setClosedReadCache).not.toHaveBeenCalled();
+        expect(mockSentryCapture).not.toHaveBeenCalled();
+      },
+    );
+
+    it('serves the view with no prior when a prior panel decodes to no strikes, and says so', async () => {
+      setNow(NOW);
+      const priorAt = new Date(LATEST_AT.getTime() - 12 * 60_000);
+      queueLatestPanels(LATEST_AT, [PAYLOAD, PAYLOAD, PAYLOAD]);
+      mockSql
+        .mockResolvedValueOnce([{ close: '7515' }]) // SPX spot
+        .mockResolvedValueOnce(capture(priorAt, {})); // gamma prior, unreadable
+      const res = await call();
+
+      expect(res._status).toBe(200);
+      const body = res._json as MapBody;
+      expect(body.data).not.toBeNull();
+      expect(body.priorAvailable).toBe(false);
+      expect(body.data!.priorCapturedAt).toBeNull();
+      expect(computePeriscopeView).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ prior: null }),
+      );
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { panel: 'gamma', ticker: 'SPX' },
+        NO_PRIOR_STRIKES_MESSAGE,
+      );
+      expect(mockSentryCapture).not.toHaveBeenCalled();
+    });
   });
 });

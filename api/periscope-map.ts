@@ -28,7 +28,10 @@
  *   4. Decode mini_contracts -> PeriscopeRow[], in GEXBot's own
  *      taker-side sign (never negated: owner decision D1 revised). Not
  *      market-maker positions, unlike the UW-scraper slices that
- *      /api/periscope-exposure still replays from before 2026-05-26
+ *      /api/periscope-exposure still replays from before 2026-05-26.
+ *      A panel whose row decodes to no strikes (JSON null, an empty array,
+ *      every row dropped) is read as no row: `no_slot`, with a warning, and no
+ *      fallback to an older row. For the prior slice it means no prior.
  *   5. Build PeriscopeSlot for latest + prior
  *   6. fetchSpxSpot(session date, capture time) for the spot anchor
  *   7. fetchConeLevels + fetchConeBreaches on the session date (nullable;
@@ -107,7 +110,9 @@ import {
  * `bound` (the closed market's last session, up to the SPX anchor), or the
  * newest within the staleness window when `bound` is null (in session).
  * `date` is the session date the slot is stamped with. Returns null when any
- * panel has no qualifying row.
+ * panel has no qualifying row, or when a panel's row decodes to no strikes (a
+ * capture that cannot be read answers as no capture: no fallback to an older
+ * row, and no zero map).
  *
  * A bounded read has no staleness floor (a closed market's last capture is
  * hours old); its lower bound, ET midnight of the session, is what keeps an
@@ -122,6 +127,8 @@ async function fetchLatestGexbotSlot(
   const stalenessCutoff = new Date(
     Date.now() - STALENESS_CUTOFF_MS,
   ).toISOString();
+  // What each warning below names about the read, so on-call can find it.
+  const readWindow = bound != null ? { bound } : { stalenessCutoff };
 
   const panelRows: Record<PanelName, PeriscopeRow[] | null> = {
     gamma: null,
@@ -139,12 +146,17 @@ async function fetchLatestGexbotSlot(
     if (row === undefined) {
       // Surface which panel had no row so on-call can find the gap fast.
       logger.warn(
-        {
-          panel,
-          ticker: TICKER,
-          ...(bound != null ? { bound } : { stalenessCutoff }),
-        },
+        { panel, ticker: TICKER, ...readWindow },
         'periscope-map: no qualifying gexbot row for panel — returning no_slot',
+      );
+      return null;
+    }
+    const strikes = decodeStrikes(row.raw_response as GexbotStatePayload);
+    if (strikes.length === 0) {
+      // A row that decodes to nothing is no capture, the same as no row.
+      logger.warn(
+        { panel, ticker: TICKER, ...readWindow },
+        'periscope-map: gexbot row for panel decodes no strikes — returning no_slot',
       );
       return null;
     }
@@ -152,7 +164,7 @@ async function fetchLatestGexbotSlot(
     if (latestCapturedAt == null || ts > latestCapturedAt) {
       latestCapturedAt = ts;
     }
-    panelRows[panel] = decodeStrikes(row.raw_response as GexbotStatePayload);
+    panelRows[panel] = strikes;
   }
 
   if (
@@ -177,7 +189,8 @@ async function fetchLatestGexbotSlot(
  * Fetch the most recent gexbot row per panel at-or-before
  * (latest - PRIOR_LOOKBACK_MIN). Used as the "prior slice" for
  * sign-flip detection. Returns null if no qualifying rows exist
- * (e.g. cron just started for the day).
+ * (e.g. cron just started for the day), or if a panel's row decodes to no
+ * strikes: a prior with an unreadable panel is no prior.
  *
  * The window is 10 to 30 minutes before `latestCapturedAt`
  * (PRIOR_LOOKBACK_MIN to PRIOR_LOOKBACK_FLOOR_MIN) and has no ET-midnight lower
@@ -224,11 +237,19 @@ async function fetchPriorGexbotSlot(
 
     if (rows.length === 0) return null;
     const row = rows[0]!;
+    const strikes = decodeStrikes(row.raw_response as GexbotStatePayload);
+    if (strikes.length === 0) {
+      logger.warn(
+        { panel, ticker: TICKER },
+        'periscope-map: prior gexbot slice decodes no strikes — no deltas',
+      );
+      return null;
+    }
     const ts = new Date(row.captured_at);
     if (priorCapturedAt == null || ts > priorCapturedAt) {
       priorCapturedAt = ts;
     }
-    panelRows[panel] = decodeStrikes(row.raw_response as GexbotStatePayload);
+    panelRows[panel] = strikes;
   }
 
   if (

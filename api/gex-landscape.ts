@@ -37,7 +37,10 @@
  *      (`< upper + 1 ms`): `captured_at` is `now()` and keeps microseconds
  *      while the bound travels as a millisecond ISO string.
  *   2. Read the row per panel (gamma_zero / charm_zero / vanna_zero) for SPX.
- *   3. Decode each panel via `decodeStrikesWithHistory()`.
+ *   3. Decode each panel via `decodeStrikesWithHistory()`. A panel whose row
+ *      decodes to no strikes (JSON null, an empty array, every row dropped) is
+ *      read as no row: `no_slot`, with a warning, and no fallback to an older
+ *      row. A scrub's row is read the same way.
  *   4. Join the three panels by strike. Missing scalar values default
  *      to 0 so client arithmetic doesn't have to null-guard; missing
  *      prev values stay null (source-of-truth).
@@ -209,7 +212,9 @@ async function planRead(
  * Fetch one panel's newest capture inside `bound` (a scrub, or the closed
  * market's last session), OR the latest capture under the staleness window
  * when `bound` is null (live, in session). Returns null when no row qualifies
- * (panel stale / cron gap / scrub before the session's first capture).
+ * (panel stale / cron gap / scrub before the session's first capture), or when
+ * the row decodes to no strikes: a capture that cannot be read answers as no
+ * capture (no fallback to an older row, and no zero map).
  */
 async function fetchPanelSlot(
   panel: PanelName,
@@ -241,6 +246,14 @@ async function fetchPanelSlot(
   const decoded = decodeStrikesWithHistory(
     row.raw_response as GexbotStatePayload,
   );
+  if (decoded.length === 0) {
+    // A row that decodes to nothing is no capture, the same as no row.
+    logger.warn(
+      { panel, ticker: TICKER, bound },
+      'gex-landscape: gexbot row for panel decodes no strikes — returning no_slot',
+    );
+    return null;
+  }
   return {
     capturedAt: new Date(row.captured_at),
     rows: decoded,

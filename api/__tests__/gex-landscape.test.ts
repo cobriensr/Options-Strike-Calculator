@@ -222,6 +222,45 @@ function queueNoSpot(capturedAt: Date): void {
     .mockResolvedValueOnce([]); // SPX spot
 }
 
+/**
+ * Queue the minutes read and the three panel reads (gamma, charm, vanna), each
+ * with the `raw_response` given for it. The three panels are read together, so
+ * all three are consumed even when one is unreadable.
+ */
+function queuePanels(
+  capturedAt: Date,
+  rawResponses: readonly [unknown, unknown, unknown],
+): void {
+  mockSql.mockResolvedValueOnce([]); // availableMinutes
+  for (const raw of rawResponses) {
+    mockSql.mockResolvedValueOnce([
+      { captured_at: capturedAt, raw_response: raw },
+    ]);
+  }
+}
+
+/**
+ * Captures the decoder reads as no strikes. `raw_response` is NOT NULL jsonb,
+ * and JSON `null` satisfies that.
+ */
+const UNREADABLE_CAPTURES: ReadonlyArray<[string, unknown]> = [
+  ['an empty mini_contracts array', { mini_contracts: [] }],
+  ['a JSON null', null],
+  [
+    'rows the decoder drops (too short, or no value)',
+    {
+      mini_contracts: [
+        [5950, 0, 0],
+        [5960, 0, 0, null, []],
+      ],
+    },
+  ],
+];
+
+/** What a panel whose capture decodes to no strikes is logged as. */
+const NO_STRIKES_MESSAGE =
+  'gex-landscape: gexbot row for panel decodes no strikes — returning no_slot';
+
 async function call(query: Record<string, string> = {}) {
   const res = mockResponse();
   await handler(
@@ -1020,6 +1059,39 @@ describe('/api/gex-landscape after the close', () => {
       expect(mockSql).not.toHaveBeenCalled();
       expect(setClosedReadCache).not.toHaveBeenCalled();
     });
+
+    it('answers a JSON-null newest capture as no_slot, with the closed cache and no Sentry event', async () => {
+      // `raw_response` is NOT NULL jsonb and JSON `null` satisfies it. The
+      // decoder used to throw on it, which was a 500 on the weekend view.
+      queuePanels(new Date(ANCHOR), [null, CHARM_PAYLOAD, VANNA_PAYLOAD]);
+      const res = await call();
+
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({
+        marketOpen: false,
+        asOf: null,
+        data: null,
+        reason: 'no_slot',
+        availableMinutes: [],
+      });
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        {
+          panel: 'gamma',
+          ticker: 'SPX',
+          bound: { lower: SESSION_MIDNIGHT, upper: ANCHOR },
+        },
+        NO_STRIKES_MESSAGE,
+      );
+      // The minutes and the three panels; the spot is never read.
+      expect(mockSql).toHaveBeenCalledTimes(4);
+      // The reply is the no-row reply: the closed cache, and no error.
+      expect(setClosedReadCache).toHaveBeenCalledExactlyOnceWith(
+        res,
+        new Date(SATURDAY),
+      );
+      expect(setCacheHeaders).not.toHaveBeenCalled();
+      expect(mockSentryCapture).not.toHaveBeenCalled();
+    });
   });
 });
 
@@ -1158,6 +1230,37 @@ describe('/api/gex-landscape ?at= scrub stays inside its own session', () => {
       asOf: slotAt.toISOString(),
     });
   });
+
+  it('answers a scrubbed minute whose capture decodes to no strikes as no_slot, with the scrub cache', async () => {
+    const at = '2026-11-23T14:31:00.000Z';
+    queuePanels(new Date('2026-11-23T14:30:49.000Z'), [
+      { mini_contracts: [] },
+      CHARM_PAYLOAD,
+      VANNA_PAYLOAD,
+    ]);
+    const res = await call({ at });
+
+    expect(res._status).toBe(200);
+    expect(res._json).toEqual({
+      marketOpen: true,
+      asOf: null,
+      data: null,
+      reason: 'no_slot',
+      availableMinutes: [],
+    });
+    expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+      {
+        panel: 'gamma',
+        ticker: 'SPX',
+        bound: { lower: '2026-11-23T05:00:00.000Z', upper: at },
+      },
+      NO_STRIKES_MESSAGE,
+    );
+    // The no-row scrub reply's cache: a past minute does not change.
+    expect(setCacheHeaders).toHaveBeenCalledExactlyOnceWith(res, 300, 60);
+    expect(setClosedReadCache).not.toHaveBeenCalled();
+    expect(mockSentryCapture).not.toHaveBeenCalled();
+  });
 });
 
 describe('/api/gex-landscape in the session', () => {
@@ -1206,5 +1309,39 @@ describe('/api/gex-landscape in the session', () => {
       lastMinuteAgeSec: 360,
     });
     expect(setCacheHeaders).toHaveBeenCalledExactlyOnceWith(res, 10, 0);
+  });
+
+  describe('failures surface by name', () => {
+    it.each(UNREADABLE_CAPTURES)(
+      'answers a newest capture of %s as no_slot, as for a panel with no row',
+      async (_label, raw) => {
+        queuePanels(new Date('2026-11-23T16:05:49.000Z'), [
+          GAMMA_PAYLOAD,
+          raw,
+          VANNA_PAYLOAD,
+        ]);
+        const res = await call();
+
+        expect(res._status).toBe(200);
+        expect(res._json).toEqual({
+          marketOpen: true,
+          asOf: null,
+          data: null,
+          reason: 'no_slot',
+          availableMinutes: [],
+        });
+        // A live read has no bound; the no-row warning logs the same fields.
+        expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+          { panel: 'charm', ticker: 'SPX', bound: null },
+          NO_STRIKES_MESSAGE,
+        );
+        // The minutes and the three panels; the spot is never read.
+        expect(mockSql).toHaveBeenCalledTimes(4);
+        // The no-row reply's cache, and no error.
+        expect(setCacheHeaders).toHaveBeenCalledExactlyOnceWith(res, 10, 0);
+        expect(setClosedReadCache).not.toHaveBeenCalled();
+        expect(mockSentryCapture).not.toHaveBeenCalled();
+      },
+    );
   });
 });
