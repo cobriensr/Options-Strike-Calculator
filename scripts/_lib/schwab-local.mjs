@@ -70,11 +70,19 @@ export function redactBody(body) {
 const BUSY_FIRST_UTC_HOUR = 13;
 const BUSY_LAST_UTC_HOUR = 22;
 
-/** The window as the refusal prints it, built from the two hours above. */
-const hourText = (hour) => String(hour).padStart(2, '0');
-const BUSY_WINDOW_TEXT =
-  `${hourText(BUSY_FIRST_UTC_HOUR)}:00–` +
-  `${hourText(BUSY_LAST_UTC_HOUR)}:59 UTC`;
+/**
+ * The window as the refusal prints it, in Central time (the owner reads every
+ * clock time in CT), built from the two UTC hours above: Central standard time
+ * is UTC-6 and daylight time UTC-5, so the same window is 7:00 AM-4:59 PM CT in
+ * winter and 8:00 AM-5:59 PM CT in summer.
+ */
+const clockText = (hour, minute) =>
+  `${hour % 12 === 0 ? 12 : hour % 12}:${String(minute).padStart(2, '0')} ` +
+  (hour < 12 ? 'AM' : 'PM');
+const centralWindow = (utcOffsetHours) =>
+  `${clockText(BUSY_FIRST_UTC_HOUR - utcOffsetHours, 0)}–` +
+  `${clockText(BUSY_LAST_UTC_HOUR - utcOffsetHours, 59)} CT`;
+const BUSY_WINDOW_TEXT = `${centralWindow(6)} (${centralWindow(5)} in daylight time)`;
 
 /**
  * The refusal to print when a script that refreshes the Schwab token would

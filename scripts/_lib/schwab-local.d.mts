@@ -14,9 +14,10 @@ export class SchwabAuthError extends Error {}
 export function redactBody(body: string): string;
 
 /**
- * The refusal to print on a weekday 13:00-22:59 UTC, else null. `offerFlag`
- * (default true) says whether the text offers --allow-market-hours; a script
- * with no such flag passes false.
+ * The refusal to print on a weekday 13:00-22:59 UTC, else null. The text names
+ * the window in Central time: 7:00 AM-4:59 PM CT, or 8:00 AM-5:59 PM CT in
+ * daylight time. `offerFlag` (default true) says whether the text offers
+ * --allow-market-hours; a script with no such flag passes false.
  */
 export function schwabCronsBusyRefusal(options?: {
   offerFlag?: boolean;

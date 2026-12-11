@@ -77,7 +77,11 @@ describe('schwabCronsBusyRefusal', () => {
     const message = schwabCronsBusyRefusal();
     expect(message !== null).toBe(refused);
     if (refused) {
-      expect(message).toContain('13:00–22:59 UTC');
+      // The window is 13:00-22:59 UTC, said in Central time in both seasons.
+      expect(message).toContain(
+        '7:00 AM–4:59 PM CT (8:00 AM–5:59 PM CT in daylight time)',
+      );
+      expect(message).not.toContain('UTC');
       expect(message).toContain('--allow-market-hours');
     }
   });
@@ -87,7 +91,8 @@ describe('schwabCronsBusyRefusal', () => {
   it('keeps the default refusal text, which offers the flag', () => {
     atTime('2026-11-06T17:30:00Z');
     const text =
-      'Refusing to run on a weekday 13:00–22:59 UTC: the Schwab crons are ' +
+      'Refusing to run on a weekday 7:00 AM–4:59 PM CT (8:00 AM–5:59 PM CT ' +
+      'in daylight time): the Schwab crons are ' +
       'active, and a token refresh here could race theirs. Run outside that ' +
       'window, or pass --allow-market-hours (e.g. on a market holiday, when ' +
       'the crons skip).';
@@ -100,7 +105,8 @@ describe('schwabCronsBusyRefusal', () => {
     atTime('2026-11-06T17:30:00Z');
     const refusal = schwabCronsBusyRefusal({ offerFlag: false });
     expect(refusal).toBe(
-      'Refusing to run on a weekday 13:00–22:59 UTC: the Schwab crons are ' +
+      'Refusing to run on a weekday 7:00 AM–4:59 PM CT (8:00 AM–5:59 PM CT ' +
+        'in daylight time): the Schwab crons are ' +
         'active, and a token refresh here could race theirs. Run outside ' +
         'that window.',
     );

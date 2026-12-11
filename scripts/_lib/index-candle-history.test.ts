@@ -389,14 +389,15 @@ describe('historyGuard', () => {
     expect(historyGuard({ fetchesSchwab: false })).toBeNull();
   });
 
-  it('refuses a Schwab fetch at 13:00-22:59 UTC on a weekday', () => {
+  it('refuses a Schwab fetch at 13:00-22:59 UTC on a weekday, naming the window in CT', () => {
     at('2026-12-09T12:59:00Z');
     expect(historyGuard({ fetchesSchwab: true })).toBeNull();
     // 07:00 CT is before the market-hours window: only the Schwab one applies.
     at('2026-12-09T13:00:00Z');
     expect(historyGuard({ fetchesSchwab: true })).toMatch(
-      /13:00.22:59 UTC.*Schwab crons/,
+      /7:00 AM.4:59 PM CT.*8:00 AM.5:59 PM CT in daylight time.*Schwab crons/,
     );
+    expect(historyGuard({ fetchesSchwab: true })).not.toContain('UTC');
     expect(historyGuard({ fetchesSchwab: false })).toBeNull();
     // 16:59 CT is after it.
     at('2026-12-09T22:59:00Z');
