@@ -289,6 +289,30 @@ function storedReturns(rows: unknown[]) {
   mockSql.mockResolvedValueOnce(rows);
 }
 
+/**
+ * One prior-session read's rows as Neon returns them, newest first: TIMESTAMPTZ
+ * as a Date, NUMERIC as a string. `count` minutes ending at yesterday's last
+ * regular minute, each an ETF close that steps by 0.25 and an index close of
+ * that times `ratio`, so every pair has the ratio `ratio` exactly.
+ */
+function priorSessionRows(count: number, ratio: number) {
+  const lastMs = at(SESSION_MINUTES - 1) - 24 * 60 * MINUTE;
+  return Array.from({ length: count }, (_, k) => {
+    const etfClose = 500 + k * 0.25;
+    return {
+      timestamp: new Date(lastMs - k * MINUTE),
+      index_close: (etfClose * ratio).toFixed(2),
+      etf_close: etfClose.toFixed(2),
+    };
+  });
+}
+
+/** The SQL text and bound values of the `n`th tagged-template query (0 = stored rows). */
+function sqlCall(n: number) {
+  const [strings, ...values] = mockSql.mock.calls[n]!;
+  return { text: (strings as readonly string[]).join('?'), values };
+}
+
 /** One logged row per row written: bulkUpsert counts them as inserted. */
 const loggedRows = (params: unknown[]) =>
   Array.from({ length: Math.floor(params.length / 10) }, () => ({
@@ -1033,6 +1057,249 @@ describe('fetch-spx-candles-1m handler', () => {
       spx: { empty: 15, failed: true },
       ndx: { empty: 15, failed: true },
     });
+  });
+
+  // ── The prior-session ratio (the third and last fallback ratio) ──
+
+  /** The fixed text of the one warning a failed prior-session read raises. */
+  const PRIOR_READ_FAILED =
+    'fetch-spx-candles-1m: prior-session ratio read failed';
+
+  it('seeds the fallback ratio from the prior session when Schwab and /quotes both fail at the open', async () => {
+    // 12-09's outage: Schwab answered 403 to every call, /quotes included, at
+    // the open, so no stored Schwab minute, no quote and no reference exist.
+    const down = schwabFail('SCHWAB_API_403', 403);
+    schwabReturns({ $SPX: down, $NDX: down, quotes: down });
+    storedReturns([]);
+    mockSql
+      .mockResolvedValueOnce(priorSessionRows(30, 11))
+      .mockResolvedValueOnce(priorSessionRows(30, 55));
+
+    const { res, body } = await run();
+
+    // The closed ETF bars times the prior session's median ratio, per symbol.
+    const spx = rowsFor('SPX');
+    expect(spx).toHaveLength(15);
+    spx.forEach((row, i) => {
+      expect(row).toMatchObject({ timestamp: iso(i), source: 'etf_live' });
+      expect(row.close).toBeCloseTo(etfBar('SPY', i).close * 11, 9);
+    });
+    const ndx = rowsFor('NDX');
+    expect(ndx).toHaveLength(15);
+    expect(ndx[0]!.close).toBeCloseTo(etfBar('QQQ', 0).close * 55, 9);
+    expect(res._status).toBe(200);
+    expect(body).toMatchObject({
+      status: 'partial',
+      spx: { ratio: 'prior_session', fallbackWritten: 15, schwabFailed: true },
+      ndx: { ratio: 'prior_session', fallbackWritten: 15, schwabFailed: true },
+    });
+    expect(axiomEvent()).toMatchObject({
+      status: 'partial',
+      spx: { ratio: 'prior_session' },
+      ndx: { ratio: 'prior_session' },
+    });
+
+    // One read per symbol, after the stored-rows read: the symbol's pairs from
+    // the sessions before today, joined to its ETF's bars by bar start.
+    expect(mockSql).toHaveBeenCalledTimes(3);
+    const spxRead = sqlCall(1);
+    expect(spxRead.text).toMatch(/FROM index_candles_1m i/);
+    expect(spxRead.text).toMatch(/JOIN etf_candles_1m e/);
+    expect(spxRead.text).toMatch(/e\.ticker = \?/);
+    expect(spxRead.text).toMatch(/e\.timestamp = i\.timestamp/);
+    expect(spxRead.text).toMatch(/i\.symbol = \?/);
+    expect(spxRead.text).toMatch(/i\.date < \?/);
+    expect(spxRead.text).toMatch(/i\.source = 'schwab'/);
+    expect(spxRead.text).toMatch(/i\.market_time = 'r'/);
+    expect(spxRead.text).toMatch(/ORDER BY i\.timestamp DESC/);
+    expect(spxRead.text).toMatch(/LIMIT \?/);
+    expect(spxRead.values).toEqual(['SPY', 'SPX', TODAY, 30]);
+    expect(sqlCall(2).values).toEqual(['QQQ', 'NDX', TODAY, 30]);
+  });
+
+  it('falls through to the prior session when the quote is stale', async () => {
+    // /quotes answers, but the index traded 31 s ago: no quote ratio.
+    schwabReturns({
+      $SPX: schwabFail('SCHWAB_API_502'),
+      quotes: quotes(NOW_MS - 31_000),
+    });
+    storedReturns([]);
+    mockSql.mockResolvedValueOnce(priorSessionRows(30, 11));
+
+    const { body } = await run();
+
+    expect(rowsFor('SPX')[0]!.close).toBeCloseTo(
+      etfBar('SPY', 0).close * 11,
+      9,
+    );
+    expect(body).toMatchObject({
+      spx: { ratio: 'prior_session', fallbackWritten: 15 },
+    });
+  });
+
+  it('prefers the quote ratio over the prior session', async () => {
+    schwabReturns({
+      $SPX: schwabFail('SCHWAB_API_502'),
+      $NDX: schwabFail('SCHWAB_API_502'),
+    });
+
+    const { body } = await run();
+
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    expect(body).toMatchObject({
+      spx: { ratio: 'quote', fallbackWritten: 15 },
+      ndx: { ratio: 'quote', fallbackWritten: 15 },
+    });
+  });
+
+  it('prefers the reference over the prior session', async () => {
+    // SPX's Schwab call fails with 5 stored trusted Schwab minutes today: the
+    // reference exists, so neither /quotes nor the prior session is asked.
+    storedReturns(storedRows('$SPX', 0, 4));
+    schwabReturns({ $SPX: schwabFail('SCHWAB_API_502') });
+
+    const { body } = await run();
+
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    expect(mockSchwabFetch).not.toHaveBeenCalledWith(
+      expect.stringMatching(/^\/quotes/),
+    );
+    expect(body).toMatchObject({
+      spx: { ratio: 'reference', fallbackWritten: 10 },
+    });
+  });
+
+  it('writes no fallback when the prior session has fewer than 5 pairs', async () => {
+    schwabReturns({
+      $SPX: schwabFail('SCHWAB_API_502'),
+      quotes: schwabFail('SCHWAB_API_503', 503),
+    });
+    storedReturns([]);
+    mockSql.mockResolvedValueOnce(priorSessionRows(4, 11));
+
+    const { res, body } = await run();
+
+    expect(mockSql).toHaveBeenCalledTimes(2);
+    expect(rowsFor('SPX')).toEqual([]);
+    expect(res._status).toBe(200);
+    expect(body).toMatchObject({
+      status: 'partial',
+      spx: { ratio: null, fallbackWritten: 0, empty: 15, failed: true },
+      ndx: { written: 15 },
+    });
+    expect(Sentry.captureMessage).not.toHaveBeenCalledWith(
+      PRIOR_READ_FAILED,
+      expect.anything(),
+    );
+  });
+
+  it('drops prior-session pairs with a bad price and counts the rest', async () => {
+    // 6 rows, 2 with an unusable close: 4 usable pairs, under the minimum.
+    schwabReturns({
+      $SPX: schwabFail('SCHWAB_API_502'),
+      quotes: schwabFail('SCHWAB_API_503', 503),
+    });
+    storedReturns([]);
+    const rows = priorSessionRows(6, 11);
+    rows[1]!.index_close = '0.00';
+    rows[3]!.etf_close = 'NaN';
+    mockSql.mockResolvedValueOnce(rows);
+
+    const { body } = await run();
+
+    expect(rowsFor('SPX')).toEqual([]);
+    expect(body).toMatchObject({ spx: { ratio: null, empty: 15 } });
+  });
+
+  it('keeps the run going when the prior-session read fails', async () => {
+    // SPX: Schwab and /quotes down, and its prior-session read rejects. NDX is
+    // healthy. The run still stores NDX's Schwab bars and reports SPX as it
+    // is: no fallback rows, a failed symbol, a partial run. No exception: a
+    // warning of one fixed text, so an outage is one Sentry issue.
+    const outage = new Error('connection lost');
+    schwabReturns({
+      $SPX: schwabFail('SCHWAB_API_502'),
+      quotes: schwabFail('SCHWAB_API_503', 503),
+    });
+    storedReturns([]);
+    mockSql.mockRejectedValueOnce(outage);
+
+    const { res, body } = await run();
+
+    expect(res._status).toBe(200);
+    expect(body).toMatchObject({
+      status: 'partial',
+      failureCount: 1,
+      spx: { ratio: null, fallbackWritten: 0, empty: 15, failed: true },
+      ndx: { written: 15, failed: false },
+    });
+    expect(body.spx.error).toBeUndefined();
+    expect(rowsFor('SPX')).toEqual([]);
+    expect(rowsFor('NDX')).toHaveLength(15);
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(PRIOR_READ_FAILED, {
+      level: 'warning',
+      extra: { symbol: 'SPX', detail: 'Error: connection lost' },
+    });
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      { err: outage, symbol: 'SPX' },
+      PRIOR_READ_FAILED,
+    );
+    expect(metrics.increment).toHaveBeenCalledWith(
+      'fetch_spx_candles_1m.prior_session_read_failed',
+    );
+    expect(axiomEvent()).toMatchObject({ status: 'partial' });
+  });
+
+  it('reports error, not success, when both prior-session reads fail with nothing else stored', async () => {
+    const down = schwabFail('SCHWAB_API_403', 403);
+    schwabReturns({ $SPX: down, $NDX: down, quotes: down });
+    storedReturns([]);
+    mockSql
+      .mockRejectedValueOnce(new Error('connection lost'))
+      .mockRejectedValueOnce(new Error('statement timeout'));
+
+    const { res, body } = await run();
+
+    // Neither symbol stored a minute: the monitor goes red (500), as for any
+    // total outage, and each symbol's read failure raised the same warning.
+    expect(res._status).toBe(500);
+    expect(body).toMatchObject({
+      status: 'error',
+      spx: { ratio: null, empty: 15, failed: true },
+      ndx: { ratio: null, empty: 15, failed: true },
+    });
+    expect(rowsFor('SPX')).toEqual([]);
+    expect(rowsFor('NDX')).toEqual([]);
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(2);
+    expect(Sentry.captureMessage).toHaveBeenNthCalledWith(
+      1,
+      PRIOR_READ_FAILED,
+      {
+        level: 'warning',
+        extra: { symbol: 'SPX', detail: 'Error: connection lost' },
+      },
+    );
+    expect(Sentry.captureMessage).toHaveBeenNthCalledWith(
+      2,
+      PRIOR_READ_FAILED,
+      {
+        level: 'warning',
+        extra: { symbol: 'NDX', detail: 'Error: statement timeout' },
+      },
+    );
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(axiomEvent()).toMatchObject({ status: 'error' });
+  });
+
+  it('issues no prior-session read when no minute needs a fallback', async () => {
+    // Nothing stored today and Schwab healthy: every minute has a trusted
+    // Schwab bar, so there is no reference, no /quotes call and no read.
+    await run();
+
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    expect(mockSql.mock.calls.flat().join('|')).not.toContain('etf_candles_1m');
   });
 
   // ── Schwab failures ───────────────────────────────────────

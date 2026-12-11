@@ -4,13 +4,24 @@
  * section 3). The live cron writes such a bar only for a minute that has no
  * trusted Schwab bar: the closed ETF (SPY or QQQ) bar times a ratio.
  *
- * Two ratios exist, and no other:
+ * Three ratios exist, and no other, tried in this order:
  *
  *   - `referenceRatio`: the median of stored Schwab close over ETF close across
  *     the session's latest stored Schwab minutes. Schwab's real index against
  *     the ETF, minute for minute.
  *   - `quoteRatio`: one fresh `/quotes` ratio, for the open, when no reference
  *     exists yet. Only a quote traded within 30 s of the run, before the close.
+ *   - `priorSessionRatio`: the same median over the latest stored Schwab
+ *     minutes of the sessions before today, for an outage at the open, when
+ *     there is no reference and `/quotes` gave no ratio either (Schwab is down
+ *     whole). The caller reads the pairs from the database, only on that path.
+ *
+ * The prior-session ratio is the stalest of the three and has one known error.
+ * On the ETF's ex-dividend day the ETF opens lower by the dividend, so the
+ * ratio of the day before reads low by about the dividend yield of one quarter
+ * (about 0.25% for SPY, 15-20 SPX points) until Schwab or `/quotes` comes
+ * back. Those `etf_live` rows are replaced by Schwab's own bars in the nightly
+ * settle.
  *
  * Everything here is pure: no clock, no I/O. The callers pass the time in.
  */
@@ -79,6 +90,55 @@ export function referenceRatio(
     .sort((a, b) => b.ts - a.ts)
     .slice(0, REFERENCE_MINUTES);
   return median(latest.map((m) => m.ratio));
+}
+
+/**
+ * One minute of an earlier session: Schwab's stored close for the index and
+ * the ETF's close for the same bar start (`ts`, epoch ms). Both are as read,
+ * so a value that is not a usable price is dropped, as `referenceRatio` does.
+ */
+export interface PriorSessionPair {
+  ts: number;
+  indexClose: number;
+  etfClose: number;
+}
+
+/**
+ * The prior-session ratio: `referenceRatio` over `pairs`, the stored Schwab
+ * minutes of the sessions before today. The same rule, the same median, the
+ * same limits (the latest 30 pairs by start time, at least 5), so it is one
+ * implementation, not two. Every pair stands for a minute stored with
+ * `source = 'schwab'`, Schwab's own bar, and an earlier session has no run to
+ * judge it against, so none is marked untrusted. NULL when fewer than 5 pairs
+ * hold usable prices.
+ */
+export function priorSessionRatio(
+  pairs: readonly PriorSessionPair[],
+): number | null {
+  const stored = new Map<number, StoredBar>();
+  const etf = new Map<number, EtfBar>();
+  for (const { ts, indexClose, etfClose } of pairs) {
+    // referenceRatio reads only the closes and the source; the other fields
+    // are placeholders and are never read.
+    stored.set(ts, {
+      ts,
+      open: indexClose,
+      high: indexClose,
+      low: indexClose,
+      close: indexClose,
+      volume: 0,
+      source: 'schwab',
+    });
+    etf.set(ts, {
+      ts,
+      open: etfClose,
+      high: etfClose,
+      low: etfClose,
+      close: etfClose,
+      volume: null,
+    });
+  }
+  return referenceRatio(stored, etf, new Set());
 }
 
 /** What one `/quotes` call gave for a symbol and its ETF. */

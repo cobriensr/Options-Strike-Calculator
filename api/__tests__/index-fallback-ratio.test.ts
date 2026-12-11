@@ -2,8 +2,9 @@
 
 /**
  * The fallback ratio (api/_lib/index-fallback-ratio.ts): the reference taken
- * from the stored Schwab minutes, the one-quote ratio for the open, and the
- * `etf_live` bar built from a closed ETF bar and either. All pure.
+ * from the stored Schwab minutes, the one-quote ratio for the open, the
+ * prior-session ratio for an outage at the open, and the `etf_live` bar built
+ * from a closed ETF bar and any of them. All pure.
  *
  * The clock fact used: 2026-11-05 is EST (UTC-5), so the session runs
  * 14:30Z-21:00Z and minute `i` of the session starts at `OPEN + i * MINUTE`.
@@ -23,8 +24,10 @@ import {
   REFERENCE_MIN,
   REFERENCE_MINUTES,
   fallbackBar,
+  priorSessionRatio,
   quoteRatio,
   referenceRatio,
+  type PriorSessionPair,
   type QuoteSnapshot,
 } from '../_lib/index-fallback-ratio.js';
 
@@ -300,6 +303,72 @@ describe('quoteRatio', () => {
 
   it('is null for an empty snapshot', () => {
     expect(quoteRatio({}, NOW, CLOSE)).toBeNull();
+  });
+});
+
+// ── priorSessionRatio ───────────────────────────────────────
+
+describe('priorSessionRatio', () => {
+  /** One prior-session pair: stored Schwab close and ETF close of minute `i`. */
+  const pair = (
+    i: number,
+    indexClose: number,
+    etfClose = 100,
+  ): PriorSessionPair => ({ ts: at(i), indexClose, etfClose });
+
+  it('is the median over the latest 30 pairs, however they arrive', () => {
+    // 40 pairs, newest first as the query returns them. The oldest 10 sit at
+    // ratio 10; pairs 10-38 climb from 11.00 by 0.01 and the newest (39) is an
+    // outlier at 50. The latest 30 are pairs 10-39: the middle pair is 11.14
+    // and 11.15, so the median is 11.145.
+    const pairs: PriorSessionPair[] = [];
+    for (let i = 0; i < 10; i++) pairs.push(pair(i, 1000));
+    for (let i = 10; i < 39; i++) pairs.push(pair(i, 1100 + (i - 10)));
+    pairs.push(pair(39, 5000));
+    expect(priorSessionRatio(pairs.reverse())).toBeCloseTo(11.145, 10);
+  });
+
+  it('takes the same median as referenceRatio over the same minutes', () => {
+    const closes = [1800, 1000, 2000, 1200, 1600, 1400];
+    const pairs = closes.map((close, i) => pair(i, close));
+    expect(priorSessionRatio(pairs)).toBe(
+      reference(closes.map((close, i) => good(i, close))),
+    );
+    expect(priorSessionRatio(pairs)).toBeCloseTo(15, 10);
+  });
+
+  it('needs at least 5 pairs', () => {
+    const closes = [1100, 1100, 1100, 1100, 1100];
+    expect(
+      priorSessionRatio(closes.slice(0, 4).map((c, i) => pair(i, c))),
+    ).toBeNull();
+    expect(priorSessionRatio(closes.map((c, i) => pair(i, c)))).toBeCloseTo(
+      11,
+      10,
+    );
+  });
+
+  it('is null for no pairs', () => {
+    expect(priorSessionRatio([])).toBeNull();
+  });
+
+  // Four good pairs and a bad one are four usable pairs, under the minimum: a
+  // bad value must not stand in for a fifth. With one more good pair there
+  // are five, and the ratio is theirs alone.
+  it.each([
+    ['a NaN index close', pair(10, Number.NaN)],
+    ['a zero index close', pair(10, 0)],
+    ['a negative index close', pair(10, -5)],
+    ['a NaN ETF close', pair(10, 1100, Number.NaN)],
+    ['a zero ETF close', pair(10, 1100, 0)],
+    ['an infinite index close', pair(10, Number.POSITIVE_INFINITY)],
+  ])('drops a pair with %s', (_label, bad) => {
+    const four = [0, 1, 2, 3].map((i) => pair(i, 1100));
+    expect(priorSessionRatio([...four, bad])).toBeNull();
+    expect(priorSessionRatio([...four, bad, pair(11, 1100)])).toBeCloseTo(
+      11,
+      10,
+    );
   });
 });
 
