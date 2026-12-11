@@ -394,6 +394,57 @@ describe('/api/periscope-map', () => {
     expect(body.asOf).toBe(latestAt.toISOString());
   });
 
+  // The panels are three reads, so their captures can differ by a few seconds.
+  // The reply carries the newest, whichever panel it came from: the newest sits
+  // in the middle here, so neither the first nor the last read decides it.
+  it('serves the newest of the three panels’ capture times as asOf and capturedAt', async () => {
+    setNow('2026-05-26T15:00:00.000Z');
+    const gammaAt = new Date('2026-05-26T14:59:10.000Z');
+    const charmAt = new Date('2026-05-26T14:59:40.000Z'); // the newest
+    const vannaAt = new Date('2026-05-26T14:59:25.000Z');
+    mockSql
+      .mockResolvedValueOnce([]) // availableSlots
+      .mockResolvedValueOnce(capture(gammaAt, PAYLOAD))
+      .mockResolvedValueOnce(capture(charmAt, PAYLOAD))
+      .mockResolvedValueOnce(capture(vannaAt, PAYLOAD))
+      .mockResolvedValueOnce([{ close: '7515' }]); // SPX spot
+    mockSql.mockResolvedValue([]);
+
+    const res = await call();
+    const body = res._json as MapBody;
+
+    expect(res._status).toBe(200);
+    expect(body.asOf).toBe(charmAt.toISOString());
+    expect(body.data!.capturedAt).toBe(charmAt.toISOString());
+  });
+
+  it('serves the newest of the three prior panels’ capture times as priorCapturedAt', async () => {
+    setNow('2026-05-26T15:00:00.000Z');
+    const latestAt = new Date('2026-05-26T14:59:40.000Z');
+    const gammaPriorAt = new Date('2026-05-26T14:47:05.000Z');
+    const charmPriorAt = new Date('2026-05-26T14:47:50.000Z'); // the newest
+    const vannaPriorAt = new Date('2026-05-26T14:47:30.000Z');
+    mockSql
+      .mockResolvedValueOnce([]) // availableSlots
+      .mockResolvedValueOnce(capture(latestAt, PAYLOAD))
+      .mockResolvedValueOnce(capture(latestAt, PAYLOAD))
+      .mockResolvedValueOnce(capture(latestAt, PAYLOAD))
+      .mockResolvedValueOnce([{ close: '7515' }]) // SPX spot
+      .mockResolvedValueOnce(capture(gammaPriorAt, PAYLOAD))
+      .mockResolvedValueOnce(capture(charmPriorAt, PAYLOAD))
+      .mockResolvedValueOnce(capture(vannaPriorAt, PAYLOAD));
+    mockSql.mockResolvedValue([]); // no cone
+
+    const res = await call();
+    const body = res._json as MapBody;
+
+    expect(res._status).toBe(200);
+    expect(body.priorAvailable).toBe(true);
+    expect(body.data!.priorCapturedAt).toBe(charmPriorAt.toISOString());
+    // The latest slice's time is untouched by the prior's.
+    expect(body.data!.capturedAt).toBe(latestAt.toISOString());
+  });
+
   it("builds the gamma topology from GEXBot's own taker-side sign (no negation)", async () => {
     const latestAt = new Date(Date.now() - 30 * 1000);
     mockSql
