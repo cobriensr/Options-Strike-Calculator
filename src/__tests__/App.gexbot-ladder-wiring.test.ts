@@ -4,11 +4,15 @@ import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 
 /**
- * Guards App.tsx's half of the GEXBot level ladder (phase 3a). The ladder's
- * four App-supplied inputs each compile with the wrong value, and
+ * Guards App.tsx's half of the GEXBot level ladder (phases 3a and 4c). The
+ * ladder's five App-supplied inputs each compile with the wrong value, and
  * GexbotSection.test.tsx and LevelLadder.test.tsx pass them by prop, so only
  * this test pins what App hands <GexbotSection />:
  *
+ *   - `isOwner` is the open positions' gate with `marketOpen`. The section's
+ *     `marketOpen` is true for a guest too, so without it a guest's ladder
+ *     calls the owner-only positions endpoint every minute, is refused, and
+ *     shows "Open positions unavailable" to someone with no positions.
  *   - `spxSpot` is the ladder's primary spot, the Schwab SPX quote. Drop it and
  *     the ladder silently runs on GEXBot's own spot (its header says so, but
  *     nothing else would notice).
@@ -43,10 +47,33 @@ function gexbotSectionProps(): string {
   return match[1]!;
 }
 
+/**
+ * The dependency names of the `panelMap` memo, which builds the section's
+ * element: the array after the panels' `new Map([...])`, past the section.
+ */
+function panelMapDeps(): string[] {
+  const match = /<GexbotSection\b[\s\S]*?\]\),\s*\[([\s\S]*?)\],?\s*\);/.exec(
+    appCode,
+  );
+  if (!match) throw new Error('Could not locate the panelMap dependencies');
+  return match[1]!.split(',').map((name) => name.trim());
+}
+
 // Each pattern allows any whitespace between tokens: prettier breaks a prop
 // onto its own lines, and then the ternary or `??` across them, as soon as the
 // expression grows past 80 columns.
 describe('App GEXBot level ladder wiring', () => {
+  it('hands the section the strict owner flag, which gates the open positions', () => {
+    expect(gexbotSectionProps()).toMatch(/\bisOwner=\{\s*isOwner\s*\}/);
+  });
+
+  it('rebuilds the panels when the owner flag changes', () => {
+    // The panels sit in a memo: a stale `isOwner` would keep the owner's open
+    // positions on screen (and the endpoint polled) after a switch to a guest.
+    // react-hooks/exhaustive-deps only warns, so the gate would not stop it.
+    expect(panelMapDeps()).toContain('isOwner');
+  });
+
   it("hands the section the live SPX quote's price as its primary spot", () => {
     expect(gexbotSectionProps()).toMatch(
       /\bspxSpot=\{\s*market\.data\.quotes\?\.spx\?\.price\s*\?\?\s*null\s*\}/,
