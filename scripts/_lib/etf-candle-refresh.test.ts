@@ -98,7 +98,12 @@ import type { NeonQueryFunction } from '@neondatabase/serverless';
 
 import { LIVE_WRITER } from '../../api/_lib/index-candles-write.js';
 import { UW_CANDLE_LIMIT } from './candles-backfill.mjs';
-import { upsertEtfBars, type EtfRow } from './etf-candle-rows.js';
+import {
+  etfOf,
+  indexSymbolOf,
+  upsertEtfBars,
+  type EtfRow,
+} from './etf-candle-rows.js';
 import {
   partialDays,
   planEtfDay,
@@ -718,6 +723,18 @@ describe('partialDays', () => {
         'ALTER TABLE etf_candles_1m_gone RENAME TO etf_candles_1m',
       );
     }
+  });
+});
+
+// ── The ETF and its index symbol ───────────────────────────
+
+describe('etfOf and indexSymbolOf', () => {
+  it.each([
+    ['SPX', 'SPY'],
+    ['NDX', 'QQQ'],
+  ] as const)('maps %s to %s and back', (symbol, ticker) => {
+    expect(etfOf(symbol)).toBe(ticker);
+    expect(indexSymbolOf(ticker)).toBe(symbol);
   });
 });
 
@@ -1542,9 +1559,9 @@ describe('runH5, UW answers that fail the day', () => {
       /no regular-session bar for SPY 2026-10-13/,
     ],
     [
-      'a bar the mapper cannot read',
+      'a bar the mapper leaves out',
       { kind: 'ok', rows: [{ ...uwRow(DAY, 0), close: 'abc' }] },
-      /no regular-session bar/,
+      /no regular-session bar for SPY 2026-10-13 \(1 bar\(s\) left out: on another ET day, a repeated minute or malformed\)/,
     ],
     ['a thrown request', new Error('socket hang up'), /socket hang up/],
   ] as const)(
@@ -1579,21 +1596,31 @@ describe('runH5, UW answers that fail the day', () => {
     expect(manifests()).toEqual([]);
   });
 
-  it('says how many UW bars it left out as unreadable', async () => {
+  it('says how many UW bars it left out and the three reasons: another ET day, a repeated minute, malformed', async () => {
     await seedScenario();
     setUw(
       'SPY',
       DAY,
       uwDay(DAY, {
+        // Minute 10's bar is malformed, so the minute has none.
         over: { 10: { close: 'abc' } },
-        extra: uwOutside(DAY),
+        extra: [
+          ...uwOutside(DAY),
+          // A second bar for minute 20.
+          uwRow(DAY, 20),
+          // A bar of the day before.
+          { ...uwRow(DAY, 5), start_time: '2026-10-12T14:00:00.000Z' },
+        ],
       }),
     );
 
     const out = await runH5(sql, RUN);
 
     expect(out.exitCode).toBe(0);
-    expect(text(out)).toContain('left out 1 UW bar(s) it could not read');
+    expect(text(out)).toContain(
+      '  left out 3 UW bar(s): on another ET day, a repeated minute or malformed',
+    );
+    expect(text(out)).not.toMatch(/could not read|unreadable/);
     expect(text(out)).toContain('UW had no bar for 1 of 390 session minute(s)');
   });
 });
@@ -1675,9 +1702,23 @@ describe('runH5, the guards', () => {
     expect(await footprint()).toEqual(left);
   });
 
-  it('does not refuse a dry run in market hours: it writes nothing', async () => {
+  it('refuses a dry run 08:15-15:30 CT on a weekday too: it calls UW, which competes with the live crons for the key', async () => {
     await seedScenario();
     at(WED_MARKET);
+    const left = await footprint();
+
+    const out = await runH5(sql, { ...RUN, apply: false });
+
+    expect(out.exitCode).toBe(3);
+    expect(out.lines).toHaveLength(1);
+    expect(text(out)).toMatch(/08:15.15:30 CT/);
+    expect(text(out)).not.toMatch(/--allow/);
+    expect(mocks.fetchUwCandles).not.toHaveBeenCalled();
+    expect(await footprint()).toEqual(left);
+  });
+
+  it('runs a dry run at the weekend: no market window, no writes', async () => {
+    await seedScenario();
     const left = await footprint();
 
     const out = await runH5(sql, { ...RUN, apply: false });
@@ -1717,6 +1758,34 @@ describe('runH5, the guards', () => {
     expect(mocks.fetchUwCandles).toHaveBeenCalledTimes(1);
     expect(manifests()).toHaveLength(1);
     expect(readManifest(manifests()[0] as string).committed).toBe(true);
+  });
+
+  it('checks the clock again before each day of a dry run too: the UW calls stop when 08:15 CT arrives', async () => {
+    await seedScenario(DAY);
+    await seedScenario(DAY2);
+    at('2026-12-09T13:59:00Z'); // 07:59 CT, Wednesday: before the market window
+    // UW answers the first day and the clock reaches 09:00 CT as it does.
+    mocks.fetchUwCandles.mockImplementationOnce(
+      async (apiKey: string, ticker: string, day: string) => {
+        const answer = await uwAnswer(apiKey, ticker, day);
+        vi.setSystemTime(new Date(WED_MARKET));
+        return answer;
+      },
+    );
+
+    const out = await runH5(sql, {
+      ...RUN,
+      apply: false,
+      from: DAY,
+      to: DAY2,
+    });
+
+    expect(out.exitCode).toBe(3);
+    expect(text(out)).toContain('SPY 2026-10-13: would write 3 ETF bar(s)');
+    expect(text(out)).toMatch(/Stopped before 2026-10-14: .*08:15.15:30 CT/);
+    expect(text(out)).toContain('Not run: 2026-10-14');
+    expect(mocks.fetchUwCandles).toHaveBeenCalledTimes(1);
+    expect(manifests()).toEqual([]);
   });
 
   it('reads the switch floor again before each day: a floor that appears mid-run stops it', async () => {

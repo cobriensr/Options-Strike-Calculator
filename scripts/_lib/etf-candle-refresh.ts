@@ -33,8 +33,11 @@
  * done means a re-run plans 0 upserts (its dry run says "nothing to write").
  *
  * Calls UW (`fetchUwCandles`, throttled like the other backfills), never
- * Schwab, a dry run included. Every clock time this prints is Central time,
- * labelled CT.
+ * Schwab, a dry run included. Those UW calls skip the shared Redis semaphore
+ * and compete with the live crons for the key's concurrency cap, so the
+ * market-hours guard (no run 08:15-15:30 CT on a weekday) applies to a dry run
+ * as much as to `apply`. `h5-days` reads only the database and is not guarded.
+ * Every clock time this prints is Central time, labelled CT.
  */
 
 import { join } from 'node:path';
@@ -44,7 +47,6 @@ import type { NeonQueryFunction } from '@neondatabase/serverless';
 import { sessionWindowIso } from '../../api/_lib/closed-buckets.js';
 import { withDbRetry } from '../../api/_lib/db.js';
 import {
-  INDEX_SYMBOLS,
   ohlcDiffers,
   regularMinutes,
   type StoredSymbol,
@@ -55,7 +57,6 @@ import {
   writeIndexRows,
   type HistoryIndexRow,
 } from '../../api/_lib/index-candles-write.js';
-import { getCTTime } from '../../src/utils/timezone.js';
 import {
   EXIT_BAD_ARGS,
   EXIT_FAILED,
@@ -70,8 +71,10 @@ import {
   fetchUwCandles,
   toEtfRows,
 } from './candles-backfill.mjs';
+import { ctClock } from './ct-clock.js';
 import {
   ETF_BACKUP_SHAPE,
+  indexSymbolOf,
   readEtfBackupRows,
   upsertEtfBars,
   type EtfRow,
@@ -92,14 +95,6 @@ type Sql = NeonQueryFunction<false, false>;
 
 const errorText = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
-
-const pad2 = (n: number): string => String(n).padStart(2, '0');
-
-/** A minute's Central clock time, labelled: `08:30 CT`. */
-function ctClock(ms: number): string {
-  const { hour, minute } = getCTTime(new Date(ms));
-  return `${pad2(hour)}:${pad2(minute)} CT`;
-}
 
 // ── The days with a partial bar ────────────────────────────
 
@@ -279,6 +274,9 @@ async function readIndexRows(
   }));
 }
 
+/** Why `toEtfRows` leaves a UW bar out, in the words the report uses for its count. */
+const DROPPED_BARS = 'on another ET day, a repeated minute or malformed';
+
 /** UW's final bars of a day: the regular session's, and how many of its bars the mapper left out. */
 interface FinalBars {
   bars: EtfRow[];
@@ -322,7 +320,7 @@ async function fetchFinalBars(
   if (bars.length === 0) {
     throw new Error(
       `UW sent no regular-session bar for ${ticker} ${day}` +
-        (dropped > 0 ? ` (${dropped} bar(s) left out as unreadable)` : ''),
+        (dropped > 0 ? ` (${dropped} bar(s) left out: ${DROPPED_BARS})` : ''),
     );
   }
   return { bars, dropped };
@@ -466,7 +464,7 @@ async function runDay(input: DayInput): Promise<DayResult> {
         ]
       : []),
     ...(final.dropped > 0
-      ? [`  left out ${final.dropped} UW bar(s) it could not read`]
+      ? [`  left out ${final.dropped} UW bar(s): ${DROPPED_BARS}`]
       : []),
     ...(plan.handCheck === null ? [] : [plan.handCheck]),
   ];
@@ -585,11 +583,12 @@ const guardStop = (lines: string[]): CommandResult => ({
 /**
  * The `h5` command over the trading days of `from`..`to`, oldest first. Every
  * day is a dry run unless `apply`. Checked before the run and again before each
- * day: with `apply`, the market-hours window (H5 calls no Schwab, so not the
- * Schwab one), and always the switch floor. A refusal ends the run with exit 3,
- * the days before it kept, the rest listed as not run. A range with no trading
- * day is exit 2, before any guard. A dry run calls UW and reads, and is not
- * refused for the clock. One day's failure (a UW error, a capped, empty or
+ * day, dry run or not: the market-hours window (08:15-15:30 CT on a weekday;
+ * H5 calls no Schwab, so not the Schwab one), because every run calls UW and
+ * those calls compete with the live crons for the key's concurrency cap; and
+ * the switch floor. A refusal ends the run with exit 3, the days before it
+ * kept, the rest listed as not run. A range with no trading day is exit 2,
+ * before any guard. One day's failure (a UW error, a capped, empty or
  * regular-session-less answer, a rejected write) is listed and the run goes on:
  * exit 1 at the end. Never rejects for a day. A floor read rejected before a day
  * ends the run with exit 1, the lines so far, the reason and the days not run;
@@ -606,16 +605,14 @@ export async function runH5(
   }
   const { days } = range;
 
+  // The clock guard applies to a dry run too: the day's UW call is the reason
+  // for it, and a dry run makes the same calls.
   const refusal =
-    (apply ? historyGuard({ fetchesSchwab: false }) : null) ??
+    historyGuard({ fetchesSchwab: false }) ??
     checkDates(days, await readSwitchFloor(sql));
   if (refusal !== null) return guardStop([refusal]);
 
-  const symbol = (
-    INDEX_SYMBOLS.find(
-      (s) => s.etf === ticker,
-    ) as (typeof INDEX_SYMBOLS)[number]
-  ).stored;
+  const symbol = indexSymbolOf(ticker);
   const waitForSlot = createRequestThrottle(UW_REQUESTS_PER_MINUTE);
   const lines: string[] = [];
   const counts: Record<DayStatus, number> = {
@@ -631,7 +628,7 @@ export async function runH5(
     let stop: string | null;
     try {
       stop =
-        (apply ? historyGuard({ fetchesSchwab: false }) : null) ??
+        historyGuard({ fetchesSchwab: false }) ??
         checkDates([day], await readSwitchFloor(sql));
     } catch (err) {
       return {

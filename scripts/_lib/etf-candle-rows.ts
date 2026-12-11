@@ -216,9 +216,14 @@ export interface EtfUndoPlan {
   inserted: string[];
 }
 
-/** The ETF that mirrors an index symbol, for a manifest's `symbol`. */
+/** The ETF that mirrors an index symbol, for a manifest's `symbol`: SPX gives SPY, NDX gives QQQ. */
 export const etfOf = (symbol: StoredSymbol): EtfTicker =>
   (INDEX_SYMBOLS.find((s) => s.stored === symbol) as { etf: EtfTicker }).etf;
+
+/** The index symbol an ETF mirrors, the inverse of `etfOf`: SPY gives SPX, QQQ gives NDX. */
+export const indexSymbolOf = (ticker: EtfTicker): StoredSymbol =>
+  (INDEX_SYMBOLS.find((s) => s.etf === ticker) as { stored: StoredSymbol })
+    .stored;
 
 /** A manifest's minute as an instant, or a refusal naming `what` when it is not a time or not on `date` (ET). */
 function minuteOn(value: unknown, what: string, date: string): number {
