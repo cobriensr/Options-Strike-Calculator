@@ -484,6 +484,64 @@ describe('decideLiveWrites: no trusted Schwab bar', () => {
     expect(d.counts).toEqual(counts({ schwabBars: 1, demoted: 1 }));
   });
 
+  it.each([[undefined], [false]])(
+    'demotes a stored untrusted schwab row when keepUntrusted is %s',
+    (keepUntrusted) => {
+      const d = decideLiveWrites(
+        input({
+          schwab: [candle(0)],
+          etf: mapOf([etfBar(0, 55)]),
+          stored: mapOf([storedBar(0)]),
+          untrusted: new Set([at(0)]),
+          ratio: 2,
+          keepUntrusted,
+        }),
+      );
+      expect(stamps(d.demoteRows)).toEqual([iso(0)]);
+      expect(d.counts).toEqual(counts({ schwabBars: 1, demoted: 1 }));
+    },
+  );
+
+  // The prior-session ratio is yesterday's: good enough for a minute Schwab
+  // never delivered, not for replacing a Schwab bar already held.
+  it('keeps a stored untrusted schwab row, even with a ratio and an ETF bar, when keepUntrusted is true', () => {
+    const d = decideLiveWrites(
+      input({
+        schwab: [candle(0)],
+        etf: mapOf([etfBar(0, 55)]),
+        stored: mapOf([storedBar(0)]),
+        untrusted: new Set([at(0)]),
+        ratio: 2,
+        keepUntrusted: true,
+      }),
+    );
+    expect(d.demoteRows).toEqual([]);
+    expect(d.fallbackRows).toEqual([]);
+    expect(d.schwabRows).toEqual([]);
+    expect(d.counts).toEqual(counts({ schwabBars: 1, untrustedKept: 1 }));
+  });
+
+  it('still fills a missing minute and keeps the stored untrusted row when keepUntrusted is true', () => {
+    // Minute 0: stored untrusted schwab row. Minute 1: no bar, no row, an ETF bar.
+    const etf1 = etfBar(1, 77);
+    const d = decideLiveWrites(
+      input({
+        nowMs: nowIn(2),
+        schwab: [candle(0)],
+        etf: mapOf([etfBar(0), etf1]),
+        stored: mapOf([storedBar(0)]),
+        untrusted: new Set([at(0)]),
+        ratio: 2,
+        keepUntrusted: true,
+      }),
+    );
+    expect(d.demoteRows).toEqual([]);
+    expect(d.fallbackRows).toEqual([fallbackBar('SPX', DAY, etf1, 2)]);
+    expect(d.counts).toEqual(
+      counts({ schwabBars: 1, fallbackWritten: 1, untrustedKept: 1 }),
+    );
+  });
+
   it.each([
     ['there is no closed ETF bar', input({ ratio: 2 })],
     ['there is no ratio', input({ etf: mapOf([etfBar(0)]), ratio: null })],
@@ -858,6 +916,34 @@ describe('needsFallback', () => {
     expect(
       needsFallback({ ...input({ etf: mapOf([etfBar(0)]) }), schwab: null }),
     ).toBe(true);
+  });
+
+  describe('with keepUntrusted', () => {
+    const untrustedStored = {
+      schwab: [candle(0)],
+      stored: mapOf([storedBar(0)]),
+      untrusted: new Set([at(0)]),
+    };
+
+    it('is false when only a stored untrusted schwab row would be demoted', () => {
+      expect(
+        needsFallback({
+          ...input({ etf: mapOf([etfBar(0)]) }),
+          ...untrustedStored,
+          keepUntrusted: true,
+        }),
+      ).toBe(false);
+    });
+
+    it('is true when a missing minute needs a fallback beside the untrusted row', () => {
+      expect(
+        needsFallback({
+          ...input({ nowMs: nowIn(2), etf: mapOf([etfBar(0), etfBar(1)]) }),
+          ...untrustedStored,
+          keepUntrusted: true,
+        }),
+      ).toBe(true);
+    });
   });
 
   it('is false when every minute has a trusted bar', () => {

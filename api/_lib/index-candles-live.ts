@@ -60,8 +60,19 @@ export interface LiveSymbolInput {
   stored: ReadonlyMap<number, StoredBar>;
   /** `untrustedMinutes`' answer. */
   untrusted: ReadonlySet<number>;
-  /** A usable `referenceRatio` or `quoteRatio`, or NULL when there is none. */
+  /**
+   * A usable `referenceRatio`, `quoteRatio` or `priorSessionRatio`, or NULL
+   * when there is none.
+   */
   ratio: number | null;
+  /**
+   * True when a stored untrusted Schwab row is never demoted: it counts as
+   * `untrustedKept` whatever the ratio. The cron sets it when the ratio is the
+   * prior session's, which is good enough for a minute Schwab never delivered
+   * but not for replacing a Schwab bar already held. Absent or false: the row
+   * is demoted when a fallback bar can be made.
+   */
+  keepUntrusted?: boolean;
 }
 
 export interface LiveDecision {
@@ -82,7 +93,10 @@ export interface LiveDecision {
     fallbackWritten: number;
     /** `demoteRows.length`. */
     demoted: number;
-    /** Stored untrusted Schwab rows left as they are: no fallback bar could be made. */
+    /**
+     * Stored untrusted Schwab rows left as they are: no fallback bar could be
+     * made, or `keepUntrusted` is set.
+     */
     untrustedKept: number;
     /** Written Schwab rows whose open, high, low or close changed. */
     revised: number;
@@ -164,13 +178,15 @@ export function schwabRow(
  *   - with no trusted Schwab bar, a missing row gets the fallback bar when the
  *     ETF has a closed bar and there is a `ratio`, else it counts `empty`;
  *   - a stored `schwab` row whose minute is untrusted is overwritten with the
- *     fallback bar (a demotion), else it counts `untrustedKept`.
+ *     fallback bar (a demotion), else it counts `untrustedKept`. With
+ *     `keepUntrusted` it is never overwritten: it counts `untrustedKept`.
  *
  * Volume of every row written: the ETF bar's when it is not NULL, else the
  * stored row's, else 0.
  */
 export function decideLiveWrites(input: LiveSymbolInput): LiveDecision {
   const { symbol, day, nowMs, heldBack, etf, stored, untrusted, ratio } = input;
+  const keepUntrusted = input.keepUntrusted === true;
   const bars = new Map((input.schwab ?? []).map((c) => [c.datetime, c]));
   const runMinute = Math.floor(nowMs / MINUTE_MS) * MINUTE_MS;
   const windowStart = runMinute - REWRITE_MINUTES * MINUTE_MS;
@@ -254,7 +270,7 @@ export function decideLiveWrites(input: LiveSymbolInput): LiveDecision {
         counts.fallbackWritten += 1;
       }
     } else if (row.source === 'schwab' && untrusted.has(m)) {
-      const fallback = fallbackFor(etfBar, row);
+      const fallback = keepUntrusted ? null : fallbackFor(etfBar, row);
       if (fallback === null) {
         counts.untrustedKept += 1;
       } else {
@@ -283,7 +299,9 @@ export function decideLiveWrites(input: LiveSymbolInput): LiveDecision {
  * Whether the decision would write a fallback bar or a demotion once it has a
  * ratio: some minute has no trusted Schwab bar and no stored row (or a stored
  * untrusted Schwab row) and the ETF has a closed bar to multiply. The cron
- * asks for a `/quotes` ratio only then, and only when it has no reference.
+ * asks for a `/quotes` ratio only then, and only when it has no reference. It
+ * reads the prior session's ratio only when this is still true with
+ * `keepUntrusted` (a demotion alone does not count: that ratio never demotes).
  *
  * It runs the decision itself with a stand-in ratio, so the answer cannot
  * drift from what `decideLiveWrites` does.

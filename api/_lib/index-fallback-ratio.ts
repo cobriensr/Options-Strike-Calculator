@@ -12,9 +12,11 @@
  *   - `quoteRatio`: one fresh `/quotes` ratio, for the open, when no reference
  *     exists yet. Only a quote traded within 30 s of the run, before the close.
  *   - `priorSessionRatio`: the same median over the latest stored Schwab
- *     minutes of the sessions before today, for an outage at the open, when
- *     there is no reference and `/quotes` gave no ratio either (Schwab is down
- *     whole). The caller reads the pairs from the database, only on that path.
+ *     minutes of the sessions before today, from the last 14 days, for an
+ *     outage at the open, when there is no reference and `/quotes` gave no
+ *     ratio either (Schwab is down whole). The caller reads the pairs from the
+ *     database, only on that path, and never demotes a stored Schwab row with
+ *     it.
  *
  * The prior-session ratio is the stalest of the three and has one known error.
  * On the ETF's ex-dividend day the ETF opens lower by the dividend, so the
@@ -105,7 +107,8 @@ export interface PriorSessionPair {
 
 /**
  * The prior-session ratio: `referenceRatio` over `pairs`, the stored Schwab
- * minutes of the sessions before today. The same rule, the same median, the
+ * minutes of the sessions before today (the caller reads the last 14 days'
+ * and refuses anything older). The same rule, the same median, the
  * same limits (the latest 30 pairs by start time, at least 5), so it is one
  * implementation, not two. Every pair stands for a minute stored with
  * `source = 'schwab'`, Schwab's own bar, and an earlier session has no run to
@@ -177,7 +180,7 @@ export function quoteRatio(
  * The `etf_live` row for ET day `day`: the closed ETF bar `etf` with its four
  * prices times `ratio`, the ETF volume (0 when the ETF has none), and the
  * bar's own start as `timestamp`. The caller guarantees `ratio` is a usable
- * `referenceRatio` or `quoteRatio`.
+ * `referenceRatio`, `quoteRatio` or `priorSessionRatio`.
  */
 export function fallbackBar(
   symbol: StoredSymbol,
