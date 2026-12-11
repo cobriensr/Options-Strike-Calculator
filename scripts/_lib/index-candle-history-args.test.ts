@@ -10,7 +10,17 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { parseHistoryArgs } from './index-candle-history-args.js';
+import { USAGE, parseHistoryArgs } from './index-candle-history-args.js';
+
+describe('USAGE', () => {
+  it('gives every clock time in CT: no UTC window and the Schwab window in both seasons', () => {
+    expect(USAGE).not.toMatch(/UTC/);
+    // Central standard time, then daylight time: the same 13:00-22:59 UTC.
+    expect(USAGE).toContain('7:00 AM-4:59 PM CT');
+    expect(USAGE).toContain('8:00 AM-5:59 PM CT in daylight time');
+    expect(USAGE).toContain('08:15-15:30 CT');
+  });
+});
 
 describe('parseHistoryArgs', () => {
   it('reads undo with its manifest, a dry run unless --apply', () => {

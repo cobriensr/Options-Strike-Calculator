@@ -37,8 +37,9 @@
  * it), then a NOTE line for runs that never committed.
  *
  * Guards, with no flag to lift them: no write 08:15-15:30 CT on a weekday, no
- * Schwab call 13:00-22:59 UTC on a weekday (so the token is never refreshed
- * while the Schwab crons run), no date on or after the switch floor (the first
+ * Schwab call on a weekday 7:00 AM-4:59 PM CT, or 8:00 AM-5:59 PM CT in
+ * daylight time (13:00-22:59 UTC: the token is never refreshed while the
+ * Schwab crons run), no date on or after the switch floor (the first
  * session the live cron wrote), and no date at all while there is no floor.
  * They are checked before a run and again before each day.
  *
