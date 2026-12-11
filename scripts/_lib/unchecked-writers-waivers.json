@@ -6,7 +6,7 @@
     },
     {
       "file": "scripts/_lib/backup-dir-from-git.mjs",
-      "reason": "legacy .mjs helper of the candle repair CLIs, imports the repair helper that writes; port to TypeScript per owner preference 2026-11-13"
+      "reason": "legacy .mjs helper of the candle repair CLIs, imports the backup helper that writes; port to TypeScript per owner preference 2026-11-13"
     },
     {
       "file": "scripts/_lib/candles-backfill.mjs",
@@ -21,8 +21,16 @@
       "reason": "legacy .mjs helper that writes vega_flow_etf and nope_ticks through api/ bulkUpsert; port to TypeScript per owner preference 2026-11-13"
     },
     {
+      "file": "scripts/_lib/index-candle-backup.mjs",
+      "reason": "legacy .mjs helper that deletes and restores index_candles_1m rows for the undo; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
       "file": "scripts/_lib/index-candle-fit.mjs",
       "reason": "legacy .mjs pure helper of the index candle refit, imports src/ market hours; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
+      "file": "scripts/_lib/index-candle-refit.mjs",
+      "reason": "legacy .mjs helper of the index candle refit, imports the repair helper that writes; port to TypeScript per owner preference 2026-11-13"
     },
     {
       "file": "scripts/_lib/index-candle-repair.mjs",

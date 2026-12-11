@@ -3,7 +3,7 @@
  * 2026-11-24-spx-candle-placeholder-repair.md): read a day's minute price
  * file, fit the day's index ÷ ETF ratio to it under the gates, and check a
  * mapped day against Schwab's daily high and low. No I/O but readSpots' one
- * file read; the repair tool (index-candle-repair.mjs) wires these in.
+ * file read; the refit (index-candle-refit.mjs) wires these in.
  *
  *   - readSpots: `<dir>/<SYMBOL>-<date>-spots.json`, as the tape tool's
  *     `--export-spots` writes it;

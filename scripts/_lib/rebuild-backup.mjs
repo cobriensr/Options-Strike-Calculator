@@ -63,7 +63,7 @@ import {
   parseBackupText,
   stampOf,
   writeBackup,
-} from './index-candle-repair.mjs';
+} from './index-candle-backup.mjs';
 
 /** The tables this tool backs up, and the date column that scopes each. */
 export const BACKUP_TABLES = Object.freeze({

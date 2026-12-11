@@ -90,26 +90,30 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 import { toIndexRows } from './candles-backfill.mjs';
 import {
-  LIST_SYMBOLS,
-  REPAIR_LISTS,
-  checkMappedDay,
-  checkRefitDay,
   defaultBackupDir,
-  deleteSelection,
   describeUndo,
-  findRefitManifest,
   mainCheckoutDir,
-  parseRepairArgs,
-  prepareDay,
+  undoRepair,
+} from './index-candle-backup.mjs';
+import {
+  checkRefitDay,
+  findRefitManifest,
   prepareRefitDay,
   processCheckDay,
   processRefitDay,
-  processRepairDay,
   refitDay,
   refitRunSummary,
+} from './index-candle-refit.mjs';
+import {
+  LIST_SYMBOLS,
+  REPAIR_LISTS,
+  checkMappedDay,
+  deleteSelection,
+  parseRepairArgs,
+  prepareDay,
+  processRepairDay,
   repairDay,
   repairGuardRefusal,
-  undoRepair,
 } from './index-candle-repair.mjs';
 
 let pg;

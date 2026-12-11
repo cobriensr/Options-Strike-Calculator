@@ -55,11 +55,11 @@ import {
   retryTransientDb,
 } from './backfill-cli.mjs';
 import {
-  REPAIR_LISTS,
   parseBackupText,
   stampOf,
   writeBackup,
-} from './index-candle-repair.mjs';
+} from './index-candle-backup.mjs';
+import { REPAIR_LISTS } from './index-candle-repair.mjs';
 
 // ── The scope ──────────────────────────────────────────────
 
@@ -323,7 +323,7 @@ function isBackupRow(row) {
 
 /**
  * What this repair's backup rows look like. The JSONL writer, with its read-back
- * check, and the parser are index-candle-repair.mjs's: they take this shape.
+ * check, and the parser are index-candle-backup.mjs's: they take this shape.
  */
 const LOTTERY_BACKUP_ROWS = { isRow: isBackupRow, project: backupRowOf };
 

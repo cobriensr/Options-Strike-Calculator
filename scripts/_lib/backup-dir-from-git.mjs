@@ -1,14 +1,14 @@
 /**
  * The backup folder of the SPX/NDX candle repair CLIs
  * (scripts/repair-index-candle-placeholders.mjs and scripts/rebuild-backup.mjs),
- * found through git. Its own module, not a function of index-candle-repair.mjs
+ * found through git. Its own module, not a function of index-candle-backup.mjs
  * beside defaultBackupDir: that file, and every pglite test that reaches it,
  * stays free of the git runner (and so of the `spawn` test group in
  * vite.config.ts).
  */
 
 import { git } from './git-run.mjs';
-import { defaultBackupDir } from './index-candle-repair.mjs';
+import { defaultBackupDir } from './index-candle-backup.mjs';
 
 /**
  * The main checkout's backup folder (docs/tmp/spx-candle-repair/), found

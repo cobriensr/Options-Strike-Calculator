@@ -8,7 +8,8 @@
  * Spec: docs/superpowers/specs/2026-11-24-spx-candle-placeholder-repair.md.
  * This file is arguments, guards and wiring; every decision (the lists, the
  * delete predicate, the day check, the backup, the undo) is in
- * scripts/_lib/index-candle-repair.mjs, which the test covers.
+ * scripts/_lib/index-candle-repair.mjs, index-candle-refit.mjs and
+ * index-candle-backup.mjs, which the test covers.
  *
  * The lists (exact trading days, no range that touches another day):
  *   spx-repair  SPX 2026-02-25 -> 04-10        replace the x10 placeholders
@@ -152,15 +153,16 @@ import {
 } from './_lib/backfill-cli.mjs';
 import { backupDirFromGit } from './_lib/backup-dir-from-git.mjs';
 import { loadSchwabCloses, ratioLines } from './_lib/candles-backfill.mjs';
+import { describeUndo, undoRepair } from './_lib/index-candle-backup.mjs';
 import {
-  describeUndo,
-  parseRepairArgs,
   processCheckDay,
   processRefitDay,
-  processRepairDay,
   refitRunSummary,
+} from './_lib/index-candle-refit.mjs';
+import {
+  parseRepairArgs,
+  processRepairDay,
   repairGuardRefusal,
-  undoRepair,
 } from './_lib/index-candle-repair.mjs';
 import {
   describeUndoLotterySpots,

@@ -44,12 +44,8 @@ import {
   neonOverPglite,
 } from '../../api/__tests__/pglite-migrations';
 import { EXIT_FAILED, EXIT_OK, marketHoursRefusal } from './backfill-cli.mjs';
-import {
-  REPAIR_LISTS,
-  parseBackupText,
-  parseRepairArgs,
-  undoRepair,
-} from './index-candle-repair.mjs';
+import { parseBackupText, undoRepair } from './index-candle-backup.mjs';
+import { REPAIR_LISTS, parseRepairArgs } from './index-candle-repair.mjs';
 import { schwabCronsBusyRefusal } from './schwab-local.mjs';
 
 const mocks = vi.hoisted(() => ({
@@ -67,7 +63,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 // The run's file-name stamp, pinned when a test asks.
-vi.mock('./index-candle-repair.mjs', async (importOriginal) => {
+vi.mock('./index-candle-backup.mjs', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
