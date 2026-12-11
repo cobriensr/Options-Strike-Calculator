@@ -94,7 +94,8 @@ export interface SettleSessionPlan {
    */
   revisedSchwab: number[];
   /**
-   * Planned minutes stored as `etf_live` or not stored at all: this write
+   * Planned minutes stored as `etf_live` or not stored at all, and with
+   * `nullSource: 'replace'` those stored with a NULL `source` too: this write
    * replaces a fallback bar or fills a gap. A halt minute gets no row, so it is
    * never healed. Empty when incomplete.
    */
@@ -114,11 +115,11 @@ export interface SettleSessionPlan {
  *
  * Complete: one `schwab` row per bar, skipping a minute whose stored row has a
  * NULL `source` (unless `nullSource` is `'replace'`: then it is planned like an
- * `etf_live` row and counted in `healed`). Volume is the ETF bar's when it is not NULL, else the stored
- * row's, else 0. A halt minute plans no row, so a stored row there is left as
- * it is and is not healed. Incomplete: no rows; the report carries what is
- * wrong. `day` must be a trading day: the caller takes it from
- * `settleSessions`.
+ * `etf_live` row and counted in `healed`). Volume is the ETF bar's when it is
+ * not NULL, else the stored row's, else 0. A halt minute plans no row, so a
+ * stored row there is left as it is and is not healed. Incomplete: no rows; the
+ * report carries what is wrong. `day` must be a trading day: the caller takes
+ * it from `settleSessions`.
  */
 export function planSettleSession(
   input: SettleSessionInput,
@@ -198,7 +199,9 @@ export function planSettleSession(
  * `unfilled` counts the closed minutes that were fillable and have no trusted
  * bar: one the run left as it is, for the next evening's settle.
  */
-export function planFillPass(input: SettleSessionInput & { nowMs: number }): {
+export function planFillPass(
+  input: Omit<SettleSessionInput, 'nullSource'> & { nowMs: number },
+): {
   rows: IndexBarRow[];
   filled: number;
   unfilled: number;
