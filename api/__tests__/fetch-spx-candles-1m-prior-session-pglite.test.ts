@@ -84,6 +84,7 @@ vi.mock('../_lib/index-candle-alerts.js', () => ({
 }));
 
 import handler from '../cron/fetch-spx-candles-1m.js';
+import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
 
 // Thursday 2026-12-10, EST: the session opens 14:30Z. The run's clock is
@@ -91,6 +92,11 @@ import { Sentry } from '../_lib/sentry.js';
 const TODAY = '2026-12-10';
 const PRIOR = '2026-12-09';
 const EARLIER = '2026-12-08';
+// The read's window starts 14 days before today: 11-26 is in it, 11-25 is not.
+const DAYS_AGO_14 = '2026-11-26';
+const DAYS_AGO_15 = '2026-11-25';
+const TOO_FEW_PAIRS =
+  'fetch-spx-candles-1m: too few prior-session pairs for a ratio';
 const MIN = 60_000;
 const CLOCK = 15;
 const SESSION_MINUTES = 390;
@@ -336,5 +342,44 @@ describe('fetch-spx-candles-1m prior-session ratio (real SQL)', () => {
     });
     expect(await fallbackRows('SPX')).toEqual([]);
     expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      { symbol: 'SPX', pairs: 4, min: 5 },
+      TOO_FEW_PAIRS,
+    );
+  });
+
+  it('refuses pairs more than 14 days old', async () => {
+    // 4 pairs from 12-09 and 30 from 15 days back (11-25, ratio 5): inside the
+    // 14-day window only the 4 count, under the minimum. A read with no bound
+    // (or a 15-day one) would see 34 pairs and seed from the stale ones.
+    await seedIndex([
+      ...span('SPX', PRIOR, 376, 379, RATIO.SPX, 'schwab'),
+      ...span('SPX', DAYS_AGO_15, 360, 389, 5, 'schwab'),
+    ]);
+    await seedEtf([PRIOR, DAYS_AGO_15], 0, SESSION_MINUTES - 1);
+
+    const { body } = await run();
+
+    expect(body).toMatchObject({ spx: { ratio: null, fallbackWritten: 0 } });
+    expect(await fallbackRows('SPX')).toEqual([]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      { symbol: 'SPX', pairs: 4, min: 5 },
+      TOO_FEW_PAIRS,
+    );
+  });
+
+  it('takes pairs exactly 14 days old', async () => {
+    // The window's first day (11-26) is inside it.
+    await seedIndex(span('SPX', DAYS_AGO_14, 385, 389, RATIO.SPX, 'schwab'));
+    await seedEtf([DAYS_AGO_14], 0, SESSION_MINUTES - 1);
+
+    const { body } = await run();
+
+    expect(body).toMatchObject({
+      spx: { ratio: 'prior_session', fallbackWritten: CLOCK },
+    });
+    const rows = await fallbackRows('SPX');
+    expect(rows).toHaveLength(CLOCK);
+    expect(rows[0]!.close).toBeCloseTo(etfClose('SPY', 0) * RATIO.SPX, 9);
   });
 });

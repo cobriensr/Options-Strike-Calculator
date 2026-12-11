@@ -21,8 +21,11 @@
  * (25 s at most) plus the 30 s budget fit the function's 120 s maxDuration
  * (vercel.json) with room for a normal run's DB calls. The DB calls have no
  * run budget, only withDbRetry's per call (3 attempts of 10 s plus 3 s of
- * backoff, about 33 s each, and a run makes up to 9: the stored-rows read, up
- * to two prior-session reads, and three writes a symbol), so in a Neon outage a
+ * backoff, about 33 s each, and a run makes up to 7 of them: the stored-rows
+ * read and three writes a symbol). The up to two prior-session reads are held
+ * to 2 attempts of 5 s plus 1 s of backoff, about 11 s each: they come at the
+ * one moment the run must still write, and a timed-out attempt is abandoned,
+ * not cancelled. So in a Neon outage a
  * run can outlast the 120 s; then Vercel ends it, the monitor records the
  * timeout, and the next run redoes the day's minutes (every write is
  * idempotent). A run before 09:31 ET, when no regular minute has closed yet,
@@ -53,10 +56,15 @@
  * within 30 s of the run. With neither (Schwab down whole at the open, as on
  * 2026-12-09), and still only when a minute needs a fallback, the third and
  * last ratio is the prior session's: the same median over the latest 30
- * stored Schwab minutes before today, joined to etf_candles_1m, at least 5
- * (`loadPriorSessionRatio`, one read a symbol). It reads low by about one
- * quarter's dividend yield on the ETF's ex-dividend day, until Schwab or
- * /quotes is back; the nightly settle replaces those rows with Schwab's.
+ * stored Schwab minutes before today, from the last 14 days, joined to
+ * etf_candles_1m, at least 5 (`loadPriorSessionRatio`, one read a symbol). It
+ * is read only when a minute with no stored row needs a fallback: a stored
+ * untrusted Schwab row alone does not call for it, and a run on this ratio
+ * never demotes one (`keepUntrusted`), because yesterday's ratio is good
+ * enough for a minute Schwab never delivered, not for replacing a Schwab bar
+ * already held. It reads low by about one quarter's dividend yield on the
+ * ETF's ex-dividend day, until Schwab or /quotes is back; the nightly settle
+ * replaces those rows with Schwab's.
  *
  * Fences. Every write goes through `writeIndexRows` (index-candles-write.ts,
  * shared with the nightly settle), a `bulkUpsert` through the revision log
@@ -155,6 +163,7 @@ import {
   type LiveSymbolInput,
 } from '../_lib/index-candles-live.js';
 import {
+  REFERENCE_MIN,
   REFERENCE_MINUTES,
   priorSessionRatio,
   quoteRatio,
@@ -395,21 +404,27 @@ async function loadStoredRows(
 
 /**
  * The prior-session ratio for one symbol (`priorSessionRatio`): the latest 30
- * stored Schwab minutes before `today`, each with the ETF's close for the same
- * bar start. NULL when fewer than 5 pairs hold usable prices, or when the read
- * fails.
+ * stored Schwab minutes before `today` and within the last 14 days, each with
+ * the ETF's close for the same bar start. NULL when fewer than 5 pairs hold
+ * usable prices, or when the read fails.
  *
  * It is the fallback's last resort and runs only on that path: no reference,
- * no /quotes ratio, a minute that needs a fallback (an outage at the open).
- * One query a symbol, newest first off idx_index_candles_1m_symbol_ts
- * (symbol, "timestamp" DESC), each row joined to its ETF bar by the unique
- * (ticker, timestamp). `date < today` leaves today's own rows to the
- * reference. NUMERIC arrives as a string; `Number` turns it into a price or
- * a value `priorSessionRatio` drops.
+ * no /quotes ratio, a minute with no stored row that needs a fallback (an
+ * outage at the open). One query a symbol, newest first off
+ * idx_index_candles_1m_symbol_ts (symbol, "timestamp" DESC), each row joined
+ * to its ETF bar by the unique (ticker, timestamp). `date < today` leaves
+ * today's own rows to the reference; `date >= today - 14` bounds the scan and
+ * refuses a ratio more than two weeks old. NUMERIC arrives as a string;
+ * `Number` turns it into a price or a value `priorSessionRatio` drops.
  *
  * A failed read never fails the run (the Schwab bars still land): it is
  * counted, logged and raised as one Sentry warning of one fixed text, so an
- * outage is one issue, and the symbol gets no ratio.
+ * outage is one issue, and the symbol gets no ratio. A read that works but
+ * gives under 5 usable pairs is logged, with no Sentry event.
+ *
+ * The read gets one retry and a 5 s attempt (about 11 s at most), not the
+ * stored-rows read's 33 s: it comes at the one moment the run must still
+ * write, and `withDbRetry` abandons a timed-out attempt without cancelling it.
  */
 async function loadPriorSessionRatio(
   sql: ReturnType<typeof getDb>,
@@ -426,13 +441,14 @@ async function loadPriorSessionRatio(
           ON e.ticker = ${cfg.etf} AND e.timestamp = i.timestamp
         WHERE i.symbol = ${cfg.stored}
           AND i.date < ${today}
+          AND i.date >= ${today}::date - 14
           AND i.source = 'schwab'
           AND i.market_time = 'r'
         ORDER BY i.timestamp DESC
         LIMIT ${REFERENCE_MINUTES}
       `,
-      2,
-      INDEX_DB_ATTEMPT_TIMEOUT_MS,
+      1,
+      5_000,
     )) as PriorPairDb[];
   } catch (err) {
     metrics.increment('fetch_spx_candles_1m.prior_session_read_failed');
@@ -452,7 +468,16 @@ async function loadPriorSessionRatio(
     indexClose: Number(r.index_close),
     etfClose: Number(r.etf_close),
   }));
-  return priorSessionRatio(pairs);
+  const ratio = priorSessionRatio(pairs);
+  if (ratio === null) {
+    // The read worked, so this is no Sentry event, but it is not silent: it is
+    // why an outage at the open still stored nothing.
+    logger.warn(
+      { symbol: cfg.stored, pairs: pairs.length, min: REFERENCE_MIN },
+      'fetch-spx-candles-1m: too few prior-session pairs for a ratio',
+    );
+  }
+  return ratio;
 }
 
 /**
@@ -711,10 +736,13 @@ interface RunContext {
 /**
  * The fallback ratio, three in this order and no other: the reference when
  * there is one; else, only when a minute needs a fallback, the shared /quotes
- * answer's ratio; else, still only then, the prior session's (an outage at the
- * open: no stored Schwab minute today, and /quotes failed or is stale). NULL
- * when none gives one. The prior-session read happens only on that last path,
- * never on a normal run.
+ * answer's ratio; else the prior session's (an outage at the open: no stored
+ * Schwab minute today, and /quotes failed or is stale). NULL when none gives
+ * one. The prior-session read happens only on that last path, never on a
+ * normal run, and only when a minute with no stored row still needs a
+ * fallback: the prior session's ratio never demotes a stored Schwab row
+ * (`keepUntrusted`), so a demotion alone is no reason to read it. The /quotes
+ * ratio does demote, as it always has.
  */
 async function fallbackRatio(
   ctx: RunContext,
@@ -737,6 +765,7 @@ async function fallbackRatio(
     report.ratio = 'quote';
     return quote;
   }
+  if (!needsFallback({ ...input, keepUntrusted: true })) return null;
   const prior = await loadPriorSessionRatio(ctx.sql, cfg, ctx.today);
   if (prior !== null) report.ratio = 'prior_session';
   return prior;
@@ -966,7 +995,13 @@ async function ingestSymbol(
     untrusted: untrustedMinutes(closed.bars ?? [], etfBars),
   };
   const ratio = await fallbackRatio(ctx, cfg, input, report);
-  const decision = decideLiveWrites({ ...input, ratio });
+  // The prior session's ratio fills the minutes with no stored row; it never
+  // replaces a Schwab row the run already holds.
+  const decision = decideLiveWrites({
+    ...input,
+    ratio,
+    keepUntrusted: report.ratio === 'prior_session',
+  });
   Object.assign(report, decision.counts, {
     revisedOutsideWindow: decision.revisedOutsideWindow.length,
     streakAllFallback: decision.streakAllFallback,

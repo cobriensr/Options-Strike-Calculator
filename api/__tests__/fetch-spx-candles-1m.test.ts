@@ -14,9 +14,11 @@ const mockSql = Object.assign(vi.fn(), {
   transaction: mockTransaction,
 });
 
+// withDbRetry runs its function once; a spy over that, so one test can read
+// the retries and per-attempt timeout each read and write was given.
 vi.mock('../_lib/db.js', () => ({
   getDb: vi.fn(() => mockSql),
-  withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
+  withDbRetry: vi.fn(<T>(fn: () => Promise<T>): Promise<T> => fn()),
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
@@ -87,6 +89,7 @@ vi.mock('../_lib/schwab-minute-bars.js', async (importOriginal) => {
 });
 
 import handler from '../cron/fetch-spx-candles-1m.js';
+import { withDbRetry } from '../_lib/db.js';
 import { _resetDsnCacheForTest } from '../_lib/cron-instrumentation.js';
 import logger from '../_lib/logger.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
@@ -1065,6 +1068,10 @@ describe('fetch-spx-candles-1m handler', () => {
   const PRIOR_READ_FAILED =
     'fetch-spx-candles-1m: prior-session ratio read failed';
 
+  /** The log line when the read worked but its pairs give no ratio. */
+  const TOO_FEW_PAIRS =
+    'fetch-spx-candles-1m: too few prior-session pairs for a ratio';
+
   it('seeds the fallback ratio from the prior session when Schwab and /quotes both fail at the open', async () => {
     // 12-09's outage: Schwab answered 403 to every call, /quotes included, at
     // the open, so no stored Schwab minute, no quote and no reference exist.
@@ -1109,12 +1116,44 @@ describe('fetch-spx-candles-1m handler', () => {
     expect(spxRead.text).toMatch(/e\.timestamp = i\.timestamp/);
     expect(spxRead.text).toMatch(/i\.symbol = \?/);
     expect(spxRead.text).toMatch(/i\.date < \?/);
+    expect(spxRead.text).toMatch(/i\.date >= \?::date - 14/);
     expect(spxRead.text).toMatch(/i\.source = 'schwab'/);
     expect(spxRead.text).toMatch(/i\.market_time = 'r'/);
     expect(spxRead.text).toMatch(/ORDER BY i\.timestamp DESC/);
     expect(spxRead.text).toMatch(/LIMIT \?/);
-    expect(spxRead.values).toEqual(['SPY', 'SPX', TODAY, 30]);
-    expect(sqlCall(2).values).toEqual(['QQQ', 'NDX', TODAY, 30]);
+    expect(spxRead.values).toEqual(['SPY', 'SPX', TODAY, TODAY, 30]);
+    expect(sqlCall(2).values).toEqual(['QQQ', 'NDX', TODAY, TODAY, 30]);
+    expect(logger.warn).not.toHaveBeenCalledWith(
+      expect.anything(),
+      TOO_FEW_PAIRS,
+    );
+  });
+
+  it('gives each prior-session read one retry and a 5 s attempt, not the 33 s of a write', async () => {
+    // A timed-out attempt is abandoned, not cancelled, and the read comes at
+    // the one moment the run must still write: 2 attempts of 5 s plus 1 s of
+    // backoff at most. The stored-rows read and every write keep 2 retries of
+    // 10 s.
+    const down = schwabFail('SCHWAB_API_403', 403);
+    schwabReturns({ $SPX: down, $NDX: down, quotes: down });
+    storedReturns([]);
+    mockSql
+      .mockResolvedValueOnce(priorSessionRows(30, 11))
+      .mockResolvedValueOnce(priorSessionRows(30, 55));
+
+    await run();
+
+    const budgets = vi
+      .mocked(withDbRetry)
+      .mock.calls.map(([, retries, timeoutMs]) => [retries, timeoutMs]);
+    // One stored-rows read, two prior-session reads, three writes a symbol.
+    expect(budgets).toHaveLength(9);
+    expect(budgets.filter(([r, ms]) => r === 1 && ms === 5_000)).toHaveLength(
+      2,
+    );
+    expect(budgets.filter(([r, ms]) => r === 2 && ms === 10_000)).toHaveLength(
+      7,
+    );
   });
 
   it('falls through to the prior session when the quote is stale', async () => {
@@ -1187,10 +1226,14 @@ describe('fetch-spx-candles-1m handler', () => {
       spx: { ratio: null, fallbackWritten: 0, empty: 15, failed: true },
       ndx: { written: 15 },
     });
-    expect(Sentry.captureMessage).not.toHaveBeenCalledWith(
-      PRIOR_READ_FAILED,
-      expect.anything(),
+    // Not silent: a log line with the symbol and the pairs the read gave. Not
+    // a Sentry event: the read itself worked.
+    expect(logger.warn).toHaveBeenCalledWith(
+      { symbol: 'SPX', pairs: 4, min: 5 },
+      TOO_FEW_PAIRS,
     );
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
   });
 
   it('drops prior-session pairs with a bad price and counts the rest', async () => {
@@ -1209,6 +1252,112 @@ describe('fetch-spx-candles-1m handler', () => {
 
     expect(rowsFor('SPX')).toEqual([]);
     expect(body).toMatchObject({ spx: { ratio: null, empty: 15 } });
+    // The log counts the pairs the read returned, bad ones included.
+    expect(logger.warn).toHaveBeenCalledWith(
+      { symbol: 'SPX', pairs: 6, min: 5 },
+      TOO_FEW_PAIRS,
+    );
+  });
+
+  // ── The prior-session ratio never demotes a stored Schwab row ──
+
+  /** Schwab's SPX answer with minutes 0-2 flat at one price: untrusted while SPY moves. */
+  function frozenOpen(omitMinute?: number) {
+    const answer = pricehistory('$SPX', 0, CLOCK, (i) =>
+      i <= 2 ? { open: 7000, high: 7000, low: 7000, close: 7000 } : {},
+    );
+    if (omitMinute !== undefined) {
+      answer.data.candles = answer.data.candles.filter(
+        (c) => c.datetime !== at(omitMinute),
+      );
+    }
+    return answer;
+  }
+
+  it('reads no prior session when only a stored untrusted Schwab row needs a fallback, and keeps the row', async () => {
+    // Minutes 0-2 are stored Schwab rows that Schwab's answer now shows frozen
+    // (untrusted): a demotion is all the run could do. Every other minute has
+    // a trusted Schwab bar. No reference (the stored rows are untrusted) and
+    // /quotes is down: yesterday's ratio is not worth a read, and it would not
+    // replace a Schwab row anyway.
+    storedReturns(storedRows('$SPX', 0, 2));
+    schwabReturns({
+      $SPX: frozenOpen(),
+      quotes: schwabFail('SCHWAB_API_503', 503),
+    });
+
+    const { body } = await run();
+
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    expect(mockSchwabFetch).toHaveBeenCalledWith(
+      expect.stringMatching(/^\/quotes/),
+    );
+    expect(body).toMatchObject({
+      spx: {
+        ratio: null,
+        demoted: 0,
+        untrustedKept: 3,
+        fallbackWritten: 0,
+        written: 12,
+      },
+    });
+    expect(rowsFor('SPX').map((r) => r.source)).toEqual(
+      Array(12).fill('schwab'),
+    );
+  });
+
+  it('fills a missing minute from the prior session and keeps the stored untrusted rows', async () => {
+    // As above, plus minute 3 with no Schwab bar and no stored row: it needs a
+    // fallback, so the prior session is read. The run decides with that ratio
+    // and keeps the three stored rows, filling only the missing minute.
+    storedReturns(storedRows('$SPX', 0, 2));
+    mockSql.mockResolvedValueOnce(priorSessionRows(30, 11));
+    schwabReturns({
+      $SPX: frozenOpen(3),
+      quotes: schwabFail('SCHWAB_API_503', 503),
+    });
+
+    const { body } = await run();
+
+    expect(mockSql).toHaveBeenCalledTimes(2);
+    const spx = rowsFor('SPX');
+    const fallback = spx.filter((r) => r.source === 'etf_live');
+    expect(fallback).toHaveLength(1);
+    expect(fallback[0]).toMatchObject({ timestamp: iso(3) });
+    expect(fallback[0]!.close).toBeCloseTo(etfBar('SPY', 3).close * 11, 9);
+    // Nothing is written over minutes 0-2: no demotion.
+    expect(spx.map((r) => r.timestamp)).not.toContain(iso(0));
+    expect(spx.map((r) => r.timestamp)).not.toContain(iso(1));
+    expect(spx.map((r) => r.timestamp)).not.toContain(iso(2));
+    expect(body).toMatchObject({
+      spx: {
+        ratio: 'prior_session',
+        demoted: 0,
+        untrustedKept: 3,
+        fallbackWritten: 1,
+        written: 11,
+      },
+    });
+  });
+
+  it('still demotes a stored untrusted Schwab row at the quote ratio', async () => {
+    // The same frozen open with a fresh /quotes answer: the quote ratio is the
+    // live index, so the demotion stands, as before the prior-session ratio.
+    storedReturns(storedRows('$SPX', 0, 2));
+    schwabReturns({ $SPX: frozenOpen() });
+
+    const { body } = await run();
+
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    const demoted = rowsFor('SPX').filter((r) => r.source === 'etf_live');
+    expect(demoted.map((r) => r.timestamp)).toEqual([iso(0), iso(1), iso(2)]);
+    expect(demoted[0]!.close).toBeCloseTo(
+      (etfBar('SPY', 0).close * QUOTE.$SPX) / QUOTE.SPY,
+      9,
+    );
+    expect(body).toMatchObject({
+      spx: { ratio: 'quote', demoted: 3, untrustedKept: 0 },
+    });
   });
 
   it('keeps the run going when the prior-session read fails', async () => {
