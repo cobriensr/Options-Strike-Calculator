@@ -47,3 +47,18 @@ export function redact(
   text: unknown,
   secrets: { uwKey?: string | undefined; databaseUrl?: string | undefined },
 ): string;
+
+/** Rows per INSERT: the batching rule's 500. */
+export const WRITE_BATCH: number;
+
+/** `items` cut into lists of at most `size` (a whole number, at least 1), in order. */
+export function chunk<T>(items: readonly T[], size: number): T[][];
+
+/** UW requests a minute at most for a backfill: the live crons keep the rest of the key's cap. */
+export const UW_REQUESTS_PER_MINUTE: number;
+
+/**
+ * A gate shared by every caller: each await resolves at least 60 s /
+ * `perMinute` after the previous one. Await it before each UW request.
+ */
+export function createRequestThrottle(perMinute: number): () => Promise<void>;
