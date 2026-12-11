@@ -16,7 +16,12 @@
  * to the main checkout's docs/tmp/spx-candle-repair/history/ (gitignored),
  * reads both back, then writes, then rewrites the manifest `committed: true`.
  * `undo <manifest>` puts one run back from its manifest, committed or not. It
- * is a dry run too until --apply comes with it.
+ * is a dry run too until --apply comes with it, and it marks the manifest
+ * `undone: true` when it finishes. Undo newest first: a backup is the whole
+ * day's regular rows, so --apply refuses (exit 3) while a newer run of the same
+ * symbol and day, committed or not, is not undone; a dry run warns and goes on.
+ * `changed-days` lists the days with a committed run (an undone day stays on
+ * it), then a NOTE line for runs that never committed.
  *
  * Guards, with no flag to lift them: no write 08:15-15:30 CT on a weekday, no
  * Schwab call 13:00-22:59 UTC on a weekday (so the token is never refreshed

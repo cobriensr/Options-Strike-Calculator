@@ -62,12 +62,13 @@ beforeEach(() => {
     exitCode: 0,
     lines: ['SPX 2026-11-12: undo of a committed h1 run'],
   });
-  changedDays.mockReset().mockResolvedValue(
-    new Map([
+  changedDays.mockReset().mockResolvedValue({
+    days: new Map([
       ['NDX', new Map([['2026-11-12', ['h1']]])],
       ['SPX', new Map([['2026-11-12', ['h1', 'h4']]])],
     ]),
-  );
+    uncommitted: [],
+  });
   process.env.DATABASE_URL = DATABASE_URL;
   log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
   error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -108,6 +109,9 @@ describe('index-candle-history CLI', () => {
     expect(err).toContain('a command is required');
     expect(err).toContain('unknown flag "--force"');
     expect(err).toContain('Usage: node --import tsx');
+    // The usage states the order the undo enforces.
+    expect(err).toMatch(/Undo newest first/);
+    expect(err).toMatch(/refuses\s+\(exit 3\)/);
     expect(runUndo).not.toHaveBeenCalled();
     expect(neon).not.toHaveBeenCalled();
   });
@@ -191,6 +195,35 @@ describe('index-candle-history CLI', () => {
 
     expect(changedDays).toHaveBeenCalledWith(expect.any(String), ['h4']);
     expect(printed(log)).toBe('SPX 2026-11-12 h1,h4');
+  });
+
+  it('ends the list with a note naming the manifests that never committed, for the symbol asked for', async () => {
+    changedDays.mockResolvedValue({
+      days: new Map([['SPX', new Map([['2026-11-12', ['h1']]])]]),
+      uncommitted: [
+        {
+          file: '/h/a.manifest.json',
+          symbol: 'SPX',
+          date: '2026-11-14',
+          kind: 'h1',
+        },
+        {
+          file: '/h/b.manifest.json',
+          symbol: 'NDX',
+          date: '2026-11-14',
+          kind: 'h1',
+        },
+      ],
+    });
+
+    expect(await runCli('changed-days', '--symbol', 'SPX')).toBe(0);
+
+    expect(printed(log)).toBe(
+      [
+        'SPX 2026-11-12 h1',
+        'NOTE: 1 uncommitted manifest(s): /h/a.manifest.json',
+      ].join('\n'),
+    );
   });
 
   it('exits 1 with "changed-days aborted" when a manifest cannot be read', async () => {

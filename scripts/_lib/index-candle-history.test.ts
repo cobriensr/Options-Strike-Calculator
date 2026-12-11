@@ -153,9 +153,17 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  // The failure fixtures of the tests that make a statement fail.
   await pg.query(
     'ALTER TABLE index_candles_1m DROP CONSTRAINT IF EXISTS reject_volume',
   );
+  await pg.query(
+    'ALTER TABLE index_candles_1m DROP CONSTRAINT IF EXISTS reject_close',
+  );
+  await pg.query(
+    'DROP TRIGGER IF EXISTS reject_history_delete ON index_candles_1m',
+  );
+  await pg.query('DROP FUNCTION IF EXISTS reject_history_delete()');
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -277,17 +285,29 @@ const PLANNED = [0, 1, 2, 3, 4].map(ts);
  * One history day as Tasks 4-8 run it: the backup and manifest, the writes,
  * then (when `commit`) the commit. Returns the manifest's file.
  */
-async function runDay({ commit }: { commit: boolean }): Promise<string> {
+async function runDay({
+  commit,
+  kind = 'h1',
+  fence = HISTORY_FENCE,
+  base = 6000,
+}: {
+  commit: boolean;
+  kind?: 'h1' | 'h2' | 'h4';
+  /** A second run on the same day passes `'TRUE'`, so its write changes the first run's rows. */
+  fence?: string;
+  /** The close of minute 0; minute `i` closes at `base + i`. */
+  base?: number;
+}): Promise<string> {
   const { manifestFile } = await backupIndexDay(sql, {
-    kind: 'h1',
+    kind,
     symbol: SYMBOL,
     date: DAY,
     plannedMinutes: PLANNED,
   });
   await writeIndexRows(
     sql,
-    PLANNED.map((_, i) => bar(i, 6000 + i)),
-    { fence: HISTORY_FENCE, writer: HISTORY_WRITERS.h1 },
+    PLANNED.map((_, i) => bar(i, base + i)),
+    { fence, writer: HISTORY_WRITERS[kind] },
   );
   if (commit) await commitManifest(manifestFile);
   return manifestFile;
@@ -651,18 +671,23 @@ describe('backupIndexDay', () => {
     expect(await revisions(HISTORY_WRITERS.h1)).toEqual([]);
   });
 
-  it('refuses a step field that would overwrite a manifest field', async () => {
-    await expect(
-      backupIndexDay(sql, {
-        kind: 'h2',
-        symbol: SYMBOL,
-        date: DAY,
-        plannedMinutes: PLANNED,
-        extra: { committed: true },
-      }),
-    ).rejects.toThrow(/extra.*committed/);
-    expect(existsSync(historyBackupDir())).toBe(false);
-  });
+  // `undone` too: a run that came with `undone: true` would be invisible to
+  // the newest-first check.
+  it.each(['committed', 'undone'])(
+    'refuses a step field that would set the manifest field %s',
+    async (field) => {
+      await expect(
+        backupIndexDay(sql, {
+          kind: 'h2',
+          symbol: SYMBOL,
+          date: DAY,
+          plannedMinutes: PLANNED,
+          extra: { [field]: true },
+        }),
+      ).rejects.toThrow(new RegExp(`extra.*${field}`));
+      expect(existsSync(historyBackupDir())).toBe(false);
+    },
+  );
 
   it.each([
     ['a date that is not a date', { date: '2026-13-45' }],
@@ -791,6 +816,11 @@ describe('undoHistory', () => {
     ]);
     // The other symbol was never in the run.
     expect((await stored('NDX')).map((r) => r.close)).toEqual([9000]);
+    // The run is marked undone, and is still the committed run it was.
+    expect(readManifest(manifestFile)).toMatchObject({
+      committed: true,
+      undone: true,
+    });
   });
 
   it('undoes an uncommitted run', async () => {
@@ -810,8 +840,8 @@ describe('undoHistory', () => {
       restored: 3,
       removed: 1,
     });
-    // Undo does not commit or otherwise touch the manifest.
-    expect(readManifest(manifestFile)).toEqual(manifest);
+    // Undo marks the manifest undone; it does not commit it.
+    expect(readManifest(manifestFile)).toEqual({ ...manifest, undone: true });
   });
 
   it('leaves the manifest uncommitted when the write is rejected', async () => {
@@ -866,6 +896,105 @@ describe('undoHistory', () => {
     });
     expect(await stored()).toEqual(after);
     expect(await revisions(HISTORY_WRITERS.undo)).toEqual(logged);
+    // A dry run does not mark the run undone.
+    expect(readManifest(manifestFile).undone).toBeUndefined();
+  });
+
+  it('rejects when the restore is rejected: the run stays as it was, unmarked, and a rerun after the cause is gone puts the day back', async () => {
+    await seedScenario();
+    const before = await stored();
+    const manifestFile = await runDay({ commit: true });
+    const afterRun = await stored();
+    // Postgres refuses the restore for the one backed-up row that closed at
+    // 5001, and a rejected statement leaves every row of it as it was.
+    await pg.query(
+      'ALTER TABLE index_candles_1m ADD CONSTRAINT reject_close CHECK (close <> 5001) NOT VALID',
+    );
+
+    await expect(
+      undoHistory(sql, manifestFile, { apply: true }),
+    ).rejects.toThrow(/reject_close/);
+
+    // The restore changed nothing, and the delete never ran: the run's rows
+    // and the minute it inserted are all still there, and nothing is logged.
+    expect(await stored()).toEqual(afterRun);
+    expect(atMinute(await stored(), 4)).toMatchObject({ close: 6004 });
+    expect(await revisions(HISTORY_WRITERS.undo)).toEqual([]);
+    expect(readManifest(manifestFile).undone).toBeUndefined();
+
+    await pg.query('ALTER TABLE index_candles_1m DROP CONSTRAINT reject_close');
+    const report = await undoHistory(sql, manifestFile, { apply: true });
+
+    expect(report).toMatchObject({ restored: 3, removed: 1 });
+    expect(await stored()).toEqual(before);
+    expect(readManifest(manifestFile).undone).toBe(true);
+  });
+
+  it('says what to do when the delete is rejected after the restore: the rows are back, the inserted minute is not removed, run it again', async () => {
+    await seedScenario();
+    const before = await stored();
+    const manifestFile = await runDay({ commit: true });
+    await pg.query(
+      `CREATE FUNCTION reject_history_delete() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'delete_blocked_for_test'; END $$`,
+    );
+    await pg.query(
+      `CREATE TRIGGER reject_history_delete BEFORE DELETE ON index_candles_1m
+         FOR EACH ROW EXECUTE FUNCTION reject_history_delete()`,
+    );
+
+    const error = await undoHistory(sql, manifestFile, { apply: true }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    const { message, cause } = error as Error;
+    expect(message).toContain(manifestFile);
+    expect(message).toMatch(/rows are restored/i);
+    expect(message).toMatch(/inserted minutes are not (yet )?removed/i);
+    expect(message).toMatch(/run the undo again/i);
+    // The database's own error is kept, not replaced.
+    expect(cause).toBeInstanceOf(Error);
+    expect((cause as Error).message).toMatch(/delete_blocked_for_test/);
+    // The restore landed and the delete did not: the first rows are back, the
+    // inserted minute is still there, and the run is not marked undone.
+    const afterFailure = await stored();
+    expect(afterFailure.filter((r) => r.timestamp !== ts(4))).toEqual(before);
+    expect(atMinute(afterFailure, 4)).toMatchObject({ close: 6004 });
+    expect(readManifest(manifestFile).undone).toBeUndefined();
+
+    await pg.query('DROP TRIGGER reject_history_delete ON index_candles_1m');
+    const report = await undoHistory(sql, manifestFile, { apply: true });
+
+    expect(report).toMatchObject({ restored: 0, removed: 1 });
+    expect(await stored()).toEqual(before);
+    expect(readManifest(manifestFile).undone).toBe(true);
+  });
+
+  it('leaves the manifest as it was when marking it undone fails, and says the rows are already back', async () => {
+    await seedScenario();
+    const before = await stored();
+    const manifestFile = await runDay({ commit: true });
+    const committed = readManifest(manifestFile);
+    mocks.failWrite = /\.manifest\.json/;
+
+    const error = await undoHistory(sql, manifestFile, { apply: true }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+
+    expect((error as Error).message).toMatch(/rows are restored/i);
+    expect((error as Error).message).toMatch(/not marked undone/i);
+    expect(((error as Error).cause as Error).message).toMatch(/ENOSPC/);
+    // The database is put back, and the manifest is whole, not torn.
+    expect(await stored()).toEqual(before);
+    expect(readManifest(manifestFile)).toEqual(committed);
+
+    mocks.failWrite = null;
+    const again = await undoHistory(sql, manifestFile, { apply: true });
+    expect(again).toMatchObject({ restored: 0, removed: 0 });
+    expect(readManifest(manifestFile).undone).toBe(true);
   });
 
   it('changes nothing the second time', async () => {
@@ -1050,6 +1179,144 @@ describe('runUndo', () => {
       /manifest kind "h9"/,
     );
   });
+
+  // A manifest's backup is the whole day's regular rows, restored unfenced, so
+  // undoing an older run while a newer one stands would revert the newer one.
+  describe('newest first', () => {
+    /** An H1 run, then an H2 run on the same day, with the guards open. */
+    async function twoRuns({ commitSecond = true } = {}) {
+      await seedScenario();
+      const before = await stored();
+      const h1 = await runDay({ commit: true });
+      const afterH1 = await stored();
+      const h2 = await runDay({
+        commit: commitSecond,
+        kind: 'h2',
+        fence: 'TRUE',
+        base: 7000,
+      });
+      const afterH2 = await stored();
+      await setFloor('2026-12-09');
+      at(SATURDAY);
+      return { before, h1, afterH1, h2, afterH2 };
+    }
+
+    it('refuses to undo H1 while H2 stands, naming H2, and writes nothing; a dry run warns and goes on', async () => {
+      const { h1, h2, afterH2 } = await twoRuns();
+
+      const refused = await runUndo(sql, h1, { apply: true });
+
+      expect(refused.exitCode).toBe(3);
+      expect(refused.lines.join('\n')).toContain(h2);
+      expect(refused.lines.join('\n')).toMatch(/undo these first/i);
+      expect(await stored()).toEqual(afterH2);
+      expect(await revisions(HISTORY_WRITERS.undo)).toEqual([]);
+      expect(readManifest(h1).undone).toBeUndefined();
+
+      const dry = await runUndo(sql, h1, { apply: false });
+
+      expect(dry.exitCode).toBe(0);
+      expect(dry.lines.join('\n')).toMatch(/WARNING/);
+      expect(dry.lines.join('\n')).toContain(h2);
+      expect(dry.lines.join('\n')).toMatch(/DRY RUN/);
+      expect(await stored()).toEqual(afterH2);
+    });
+
+    it('allows H2 first, then H1, and ends at the first "before"', async () => {
+      const { before, h1, afterH1, h2 } = await twoRuns();
+
+      const first = await runUndo(sql, h2, { apply: true });
+
+      expect(first.exitCode).toBe(0);
+      expect(await stored()).toEqual(afterH1);
+      const second = await runUndo(sql, h1, { apply: true });
+      expect(second.exitCode).toBe(0);
+      expect(await stored()).toEqual(before);
+      expect(readManifest(h2)).toMatchObject({ committed: true, undone: true });
+      expect(readManifest(h1)).toMatchObject({ committed: true, undone: true });
+    });
+
+    it('refuses for a newer run that never committed too, since it may have written', async () => {
+      const { h1, h2, afterH2 } = await twoRuns({ commitSecond: false });
+
+      const refused = await runUndo(sql, h1, { apply: true });
+
+      expect(refused.exitCode).toBe(3);
+      expect(refused.lines.join('\n')).toContain(h2);
+      expect(refused.lines.join('\n')).toMatch(/not committed/);
+      expect(await stored()).toEqual(afterH2);
+    });
+
+    it('lists every newer run, newest first', async () => {
+      const manifestFile = await committedRun();
+      await setFloor('2026-12-09');
+      const dir = path.dirname(manifestFile);
+      const mid = writeManifest(dir, 'mid', {
+        date: DAY,
+        marker: '2098-01-01T00:00:00.000000Z',
+      });
+      const last = writeManifest(dir, 'last', {
+        date: DAY,
+        marker: '2099-01-01T00:00:00.000000Z',
+      });
+      at(SATURDAY);
+
+      const refused = await runUndo(sql, manifestFile, { apply: true });
+
+      const text = refused.lines.join('\n');
+      expect(refused.exitCode).toBe(3);
+      expect(text.indexOf(last)).toBeGreaterThan(-1);
+      expect(text.indexOf(last)).toBeLessThan(text.indexOf(mid));
+    });
+
+    it("ignores another day's, another symbol's, an older and an undone newer manifest", async () => {
+      const manifestFile = await committedRun();
+      await setFloor('2026-12-09');
+      const dir = path.dirname(manifestFile);
+      const later = '2099-01-01T00:00:00.000000Z';
+      writeManifest(dir, 'other-day', { date: '2026-12-01', marker: later });
+      writeManifest(dir, 'other-symbol', {
+        symbol: 'NDX',
+        date: DAY,
+        marker: later,
+      });
+      writeManifest(dir, 'older', {
+        date: DAY,
+        marker: '2000-01-01T00:00:00.000000Z',
+      });
+      writeManifest(dir, 'undone', { date: DAY, marker: later, undone: true });
+      at(SATURDAY);
+
+      const out = await runUndo(sql, manifestFile, { apply: true });
+
+      expect(out.exitCode).toBe(0);
+      expect(atMinute(await stored(), 0)).toMatchObject({ close: 5000 });
+    });
+
+    it('lets an undone run be undone again when nothing newer stands, changing nothing', async () => {
+      const manifestFile = await committedRun();
+      await setFloor('2026-12-09');
+      at(SATURDAY);
+      await runUndo(sql, manifestFile, { apply: true });
+      const once = await stored();
+      const text = readFileSync(manifestFile, 'utf8');
+
+      const again = await runUndo(sql, manifestFile, { apply: true });
+
+      expect(again.exitCode).toBe(0);
+      expect(again.lines.join('\n')).toMatch(/restored 0 .*removed 0/);
+      expect(await stored()).toEqual(once);
+      expect(readFileSync(manifestFile, 'utf8')).toBe(text);
+    });
+
+    it('refuses a manifest whose undone flag is not a boolean', async () => {
+      const file = writeManifest(tmp, 'odd', { undone: 'yes' });
+
+      await expect(runUndo(sql, file, { apply: false })).rejects.toThrow(
+        /not a history manifest/,
+      );
+    });
+  });
 });
 
 // ── changedDays ────────────────────────────────────────────
@@ -1064,7 +1331,12 @@ describe('changedDays', () => {
     writeManifest(dir, 'e', { symbol: 'SPX', date: '2026-11-12', kind: 'h1' });
     writeFileSync(path.join(dir, 'a.jsonl'), '{}\n'); // a backup, not a manifest
 
-    const days = await changedDays(dir, ['h1', 'h2', 'h4', 'h5']);
+    const { days, uncommitted } = await changedDays(dir, [
+      'h1',
+      'h2',
+      'h4',
+      'h5',
+    ]);
 
     expect(days).toEqual(
       new Map([
@@ -1078,19 +1350,37 @@ describe('changedDays', () => {
         ],
       ]),
     );
+    expect(uncommitted).toEqual([]);
     // Sorted, not in the order the files were found.
     expect([...days.keys()]).toEqual(['NDX', 'SPX']);
     expect([...days.get('SPX')!.keys()]).toEqual(['2026-11-12', '2026-11-13']);
   });
 
-  it('skips uncommitted manifests', async () => {
+  it('keeps an uncommitted manifest off the days, and returns it for the note', async () => {
     const dir = path.join(tmp, 'history');
-    writeManifest(dir, 'a', { date: '2026-11-12', committed: false });
+    const dead = writeManifest(dir, 'a', {
+      date: '2026-11-12',
+      committed: false,
+    });
     writeManifest(dir, 'b', { date: '2026-11-13', committed: true });
 
-    const days = await changedDays(dir, ['h1']);
+    const { days, uncommitted } = await changedDays(dir, ['h1']);
 
     expect([...days.get('SPX')!.keys()]).toEqual(['2026-11-13']);
+    expect(uncommitted).toEqual([
+      { file: dead, symbol: 'SPX', date: '2026-11-12', kind: 'h1' },
+    ]);
+  });
+
+  it('returns only the uncommitted runs of the kinds asked for, and not one that was undone', async () => {
+    const dir = path.join(tmp, 'history');
+    const asked = writeManifest(dir, 'a', { committed: false, kind: 'h1' });
+    writeManifest(dir, 'b', { committed: false, kind: 'h4' }); // not asked for
+    writeManifest(dir, 'c', { committed: false, kind: 'h1', undone: true }); // put back
+
+    const { uncommitted } = await changedDays(dir, ['h1']);
+
+    expect(uncommitted.map((u) => u.file)).toEqual([asked]);
   });
 
   it('keeps only the kinds asked for', async () => {
@@ -1099,16 +1389,20 @@ describe('changedDays', () => {
     writeManifest(dir, 'b', { date: '2026-11-13', kind: 'classify' });
     writeManifest(dir, 'c', { date: '2026-11-14', kind: 'h4' });
 
-    expect([
-      ...(await changedDays(dir, ['h1', 'h2', 'h4', 'h5'])).get('SPX')!.keys(),
-    ]).toEqual(['2026-11-12', '2026-11-14']);
-    expect(await changedDays(dir, ['h2'])).toEqual(new Map());
+    const all = await changedDays(dir, ['h1', 'h2', 'h4', 'h5']);
+
+    expect([...all.days.get('SPX')!.keys()]).toEqual([
+      '2026-11-12',
+      '2026-11-14',
+    ]);
+    expect((await changedDays(dir, ['h2'])).days).toEqual(new Map());
   });
 
   it('is empty before any run has made the folder', async () => {
-    expect(await changedDays(path.join(tmp, 'nothing-yet'), ['h1'])).toEqual(
-      new Map(),
-    );
+    expect(await changedDays(path.join(tmp, 'nothing-yet'), ['h1'])).toEqual({
+      days: new Map(),
+      uncommitted: [],
+    });
   });
 
   it('throws, naming the file, on a manifest it cannot read', async () => {
@@ -1122,7 +1416,7 @@ describe('changedDays', () => {
     );
   });
 
-  it('lists a run the module itself made, once it is committed', async () => {
+  it('lists a run the module itself made as uncommitted, then as a day once it is committed', async () => {
     const { manifestFile } = await backupIndexDay(sql, {
       kind: 'h4',
       symbol: 'NDX',
@@ -1130,13 +1424,30 @@ describe('changedDays', () => {
       plannedMinutes: PLANNED,
     });
     const dir = historyBackupDir();
-    expect(await changedDays(dir, ['h4'])).toEqual(new Map());
+    expect(await changedDays(dir, ['h4'])).toEqual({
+      days: new Map(),
+      uncommitted: [
+        { file: manifestFile, symbol: 'NDX', date: DAY, kind: 'h4' },
+      ],
+    });
 
     await commitManifest(manifestFile);
 
-    expect(await changedDays(dir, ['h4'])).toEqual(
-      new Map([['NDX', new Map([[DAY, ['h4']]])]]),
-    );
+    expect(await changedDays(dir, ['h4'])).toEqual({
+      days: new Map([['NDX', new Map([[DAY, ['h4']]])]]),
+      uncommitted: [],
+    });
+  });
+
+  it('still lists a day whose run was undone: its outputs may have been rebuilt since', async () => {
+    await seedScenario();
+    const manifestFile = await runDay({ commit: true });
+    await undoHistory(sql, manifestFile, { apply: true });
+    expect(readManifest(manifestFile).undone).toBe(true);
+
+    const { days } = await changedDays(historyBackupDir(), ['h1']);
+
+    expect(days).toEqual(new Map([['SPX', new Map([[DAY, ['h1']]])]]));
   });
 });
 
@@ -1151,9 +1462,15 @@ describe('changedDaysLines', () => {
       ]),
     ],
   ]);
+  const run = (file: string, symbol: string) => ({
+    file,
+    symbol,
+    date: '2026-11-14',
+    kind: 'h1',
+  });
 
   it('prints one line a day, symbol first', () => {
-    expect(changedDaysLines(days, null)).toEqual([
+    expect(changedDaysLines({ days, uncommitted: [] }, null)).toEqual([
       'NDX 2026-11-12 h1',
       'SPX 2026-11-12 h1,h4',
       'SPX 2026-11-13 h2',
@@ -1161,12 +1478,47 @@ describe('changedDaysLines', () => {
   });
 
   it('keeps one symbol', () => {
-    expect(changedDaysLines(days, 'NDX')).toEqual(['NDX 2026-11-12 h1']);
+    expect(changedDaysLines({ days, uncommitted: [] }, 'NDX')).toEqual([
+      'NDX 2026-11-12 h1',
+    ]);
   });
 
   it('says so when no day changed', () => {
-    expect(changedDaysLines(new Map(), null)).toEqual([
-      'no committed history run in the folder',
+    expect(
+      changedDaysLines({ days: new Map(), uncommitted: [] }, null),
+    ).toEqual(['no committed history run in the folder']);
+  });
+
+  it('ends with a note naming the manifests that never committed', () => {
+    const uncommitted = [
+      run('/h/a.manifest.json', 'SPX'),
+      run('/h/b.manifest.json', 'NDX'),
+    ];
+
+    expect(changedDaysLines({ days, uncommitted }, null)).toEqual([
+      'NDX 2026-11-12 h1',
+      'SPX 2026-11-12 h1,h4',
+      'SPX 2026-11-13 h2',
+      'NOTE: 2 uncommitted manifest(s): /h/a.manifest.json, /h/b.manifest.json',
     ]);
+  });
+
+  it("names only the asked symbol's uncommitted manifests, and still says so when no day changed", () => {
+    const uncommitted = [
+      run('/h/a.manifest.json', 'SPX'),
+      run('/h/b.manifest.json', 'NDX'),
+    ];
+
+    expect(changedDaysLines({ days: new Map(), uncommitted }, 'SPX')).toEqual([
+      'no committed history run for SPX',
+      'NOTE: 1 uncommitted manifest(s): /h/a.manifest.json',
+    ]);
+    // None for the asked symbol: no note.
+    expect(
+      changedDaysLines(
+        { days, uncommitted: [run('/h/b.manifest.json', 'NDX')] },
+        'SPX',
+      ),
+    ).toEqual(['SPX 2026-11-12 h1,h4', 'SPX 2026-11-13 h2']);
   });
 });

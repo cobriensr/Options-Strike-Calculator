@@ -182,6 +182,12 @@ export interface HistoryManifest {
   marker: string;
   /** False from the backup until `commitManifest`, after the writes. */
   committed: boolean;
+  /**
+   * True once `undoHistory` has finished an apply (the restore and the delete
+   * both done). Absent until then. `runUndo` does not count an undone manifest
+   * as a newer run that must be undone first.
+   */
+  undone?: boolean;
   /** A step's own fields (`backupIndexDay`'s `extra`). */
   [field: string]: unknown;
 }
@@ -199,6 +205,7 @@ const MANIFEST_FIELDS: ReadonlySet<string> = new Set([
   'insertedMinutes',
   'marker',
   'committed',
+  'undone',
 ]);
 
 const isStringList = (value: unknown): value is string[] =>
@@ -219,7 +226,8 @@ function isHistoryManifest(doc: unknown): doc is HistoryManifest {
     isStringList(m.insertedMinutes) &&
     typeof m.marker === 'string' &&
     m.marker !== '' &&
-    typeof m.committed === 'boolean'
+    typeof m.committed === 'boolean' &&
+    (m.undone === undefined || typeof m.undone === 'boolean')
   );
 }
 
@@ -422,10 +430,22 @@ async function readWindow(
 }
 
 /**
- * Rewrite the manifest `committed: true`, after the step's writes. Written to
- * a temp file and renamed over it, so a write that fails halfway leaves the
- * manifest as it was, not torn (an unreadable manifest cannot be undone).
- * Already committed: nothing to do.
+ * Replace a manifest's file. Written to a temp file and renamed over it, so a
+ * write that fails halfway leaves the manifest as it was, not torn (an
+ * unreadable manifest cannot be undone).
+ */
+async function replaceManifest(
+  manifestFile: string,
+  manifest: HistoryManifest,
+): Promise<void> {
+  const temp = `${manifestFile}.tmp`;
+  await writeFile(temp, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  await rename(temp, manifestFile);
+}
+
+/**
+ * Rewrite the manifest `committed: true`, after the step's writes. Already
+ * committed: nothing to do.
  */
 export async function commitManifest(
   manifestFile: string,
@@ -433,10 +453,15 @@ export async function commitManifest(
   const manifest = await readManifest(manifestFile);
   if (manifest.committed) return manifest;
   const committed = { ...manifest, committed: true };
-  const temp = `${manifestFile}.tmp`;
-  await writeFile(temp, `${JSON.stringify(committed, null, 2)}\n`, 'utf8');
-  await rename(temp, manifestFile);
+  await replaceManifest(manifestFile, committed);
   return committed;
+}
+
+/** Rewrite the manifest `undone: true`, once the undo has restored and deleted. Already undone: nothing to do. */
+async function markUndone(manifestFile: string): Promise<void> {
+  const manifest = await readManifest(manifestFile);
+  if (manifest.undone === true) return;
+  await replaceManifest(manifestFile, { ...manifest, undone: true });
 }
 
 // ── Undo ───────────────────────────────────────────────────
@@ -536,18 +561,26 @@ async function loadBackedUp(
 }
 
 /**
- * Undo a history run from its manifest: put every backed-up row back as it
- * was, `source` (NULL included) and `market_time` too, through `writeIndexRows`
- * unfenced, as writer `history-undo` (so the log shows the undo), then delete
- * the minutes the run inserted. It reads only the files in a dry run (no
- * `apply`). It works the same whether the manifest is committed or not, since a
- * run that died before its commit still wrote. A row already as backed up is
- * left, and a second undo changes nothing. The restore and the delete are two
- * statements, in that order, so a failure between them is finished by running
- * the undo again.
+ * Undo a history run from its manifest: put every backed-up row back with the
+ * values it held, `source` (NULL included) and `market_time` too, through
+ * `writeIndexRows` unfenced, as writer `history-undo` (so the log shows the
+ * undo), then delete the minutes the run inserted, then mark the manifest
+ * `undone: true`. It reads only the files in a dry run (no `apply`). It works
+ * the same whether the manifest is committed or not, since a run that died
+ * before its commit still wrote. A row already as backed up is left, and a
+ * second undo changes nothing. The restore, the delete and the mark are
+ * separate steps, in that order, so a failure between them is finished by
+ * running the undo again; the delete's and the mark's errors say so.
  *
- * Undo runs newest first: a row another run has changed since is put back to
- * this run's backup, not to what the other run found.
+ * What it puts back is the writer's columns only. A row that was deleted
+ * since the run comes back with a new `id` and `created_at` and NULL
+ * `spx_schwab_price` and `ndx_schwab_price`: the backup holds them, but the
+ * restore does not write them. A step that deletes stored rows needs more than
+ * this undo.
+ *
+ * Undo runs newest first. A backup is the whole day's regular rows, restored
+ * unfenced, so undoing an older run while a newer one stands also reverts the
+ * newer one. This function does not check that; `runUndo` does.
  *
  * Refuses a kind it does not know (`h5` and `classify` until their tasks add an
  * undo), and a backup file that does not match its manifest, before any write.
@@ -584,7 +617,24 @@ export async function undoHistory(
     writer: HISTORY_WRITERS.undo,
   });
   report.restored = written.inserted + written.updated;
-  report.removed = await deleteInserted(sql, manifest);
+  try {
+    report.removed = await deleteInserted(sql, manifest);
+  } catch (err) {
+    throw new Error(
+      `undo of ${manifestFile}: the backed-up rows are restored, but the inserted minutes are not yet removed ` +
+        `(${err instanceof Error ? err.message : String(err)}). Run the undo again.`,
+      { cause: err },
+    );
+  }
+  try {
+    await markUndone(manifestFile);
+  } catch (err) {
+    throw new Error(
+      `undo of ${manifestFile}: the rows are restored and the inserted minutes removed, but the manifest is not marked undone ` +
+        `(${err instanceof Error ? err.message : String(err)}). Run the undo again to mark it.`,
+      { cause: err },
+    );
+  }
   return report;
 }
 
@@ -610,30 +660,64 @@ async function deleteInserted(
 
 // ── Changed days ───────────────────────────────────────────
 
+/** A run of the asked kinds that never committed and was not undone: it may have written. */
+export interface UncommittedRun {
+  file: string;
+  symbol: string;
+  date: string;
+  kind: string;
+}
+
+/** What `changedDays` found in the folder. */
+export interface ChangedDays {
+  /** Symbol, then date, then the kinds that ran, sorted: committed runs only. */
+  days: Map<string, Map<string, string[]>>;
+  /** The runs that are not in `days` because they never committed, oldest file name first. */
+  uncommitted: UncommittedRun[];
+}
+
 /**
  * The days a committed run changed: symbol, then date, then the kinds (of
- * `kinds`) that ran, sorted. Read from the committed manifests in `dir`; an
- * uncommitted one is a run that did not finish and is not listed (undo it, or
- * run the step again). An undone run's manifest stays committed, so its day is
- * still listed: a rebuild of an unchanged day costs time, not correctness.
- * Throws, naming the file, on a manifest it cannot read: skipping it would
- * leave a changed day off the list. A folder not made yet lists nothing.
+ * `kinds`) that ran, sorted. Read from the committed manifests in `dir`. An
+ * uncommitted manifest is a run that may have written and died, so its day is
+ * not listed, and it is returned in `uncommitted` instead (undone ones are not:
+ * the undo put them back), for the caller to say so. An undone run's manifest
+ * stays committed, so its day is still listed: its outputs may have been
+ * rebuilt in between, and a rebuild of an unchanged day costs time, not
+ * correctness. Throws, naming the file, on a manifest it cannot read: skipping
+ * it would leave a changed day off the list. A folder not made yet lists
+ * nothing.
  */
 export async function changedDays(
   dir: string,
   kinds: readonly string[],
-): Promise<Map<string, Map<string, string[]>>> {
+): Promise<ChangedDays> {
   let names: string[];
   try {
     names = await readdir(dir);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return new Map();
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { days: new Map(), uncommitted: [] };
+    }
     throw err;
   }
   const found = new Map<string, Map<string, Set<string>>>();
+  const uncommitted: UncommittedRun[] = [];
   for (const name of names.filter((n) => n.endsWith('.manifest.json')).sort()) {
-    const manifest = await readManifest(join(dir, name));
-    if (!manifest.committed || !kinds.includes(manifest.kind)) continue;
+    const file = join(dir, name);
+    const manifest = await readManifest(file);
+    if (!kinds.includes(manifest.kind)) continue;
+    if (!manifest.committed) {
+      if (manifest.undone !== true) {
+        uncommitted.push({
+          file,
+          symbol: manifest.symbol,
+          date: manifest.date,
+          kind: manifest.kind,
+        });
+      }
+      continue;
+    }
     const byDate = found.get(manifest.symbol) ?? new Map<string, Set<string>>();
     const ran = byDate.get(manifest.date) ?? new Set<string>();
     ran.add(manifest.kind);
@@ -642,8 +726,8 @@ export async function changedDays(
   }
   const sorted = <T>(entries: Iterable<[string, T]>): [string, T][] =>
     [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return new Map(
-    sorted(found).map(([symbol, byDate]) => [
+  const days = new Map(
+    sorted(found).map(([symbol, byDate]): [string, Map<string, string[]>] => [
       symbol,
       new Map(
         sorted(byDate).map(([date, ran]): [string, string[]] => [
@@ -653,11 +737,17 @@ export async function changedDays(
       ),
     ]),
   );
+  return { days, uncommitted };
 }
 
-/** One line a changed day, `SPX 2026-11-12 h1,h4`, for one symbol or all. */
+/**
+ * One line a changed day, `SPX 2026-11-12 h1,h4`, for one symbol or all. Then,
+ * when a run of that symbol never committed, a last line naming its manifest,
+ * `NOTE: 1 uncommitted manifest(s): <file>`: its day is not on the list above,
+ * though it may have written.
+ */
 export function changedDaysLines(
-  days: ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>,
+  { days, uncommitted }: ChangedDays,
   symbol: string | null,
 ): string[] {
   const lines = [...days]
@@ -665,12 +755,22 @@ export function changedDaysLines(
     .flatMap(([s, byDate]) =>
       [...byDate].map(([date, ran]) => `${s} ${date} ${ran.join(',')}`),
     );
-  if (lines.length > 0) return lines;
-  return [
-    symbol === null
-      ? 'no committed history run in the folder'
-      : `no committed history run for ${symbol}`,
-  ];
+  if (lines.length === 0) {
+    lines.push(
+      symbol === null
+        ? 'no committed history run in the folder'
+        : `no committed history run for ${symbol}`,
+    );
+  }
+  const unfinished = uncommitted.filter(
+    (run) => symbol === null || run.symbol === symbol,
+  );
+  if (unfinished.length > 0) {
+    lines.push(
+      `NOTE: ${unfinished.length} uncommitted manifest(s): ${unfinished.map((run) => run.file).join(', ')}`,
+    );
+  }
+  return lines;
 }
 
 // ── The commands ───────────────────────────────────────────
@@ -696,26 +796,110 @@ function undoLines(report: UndoReport): string[] {
   return lines;
 }
 
+/** A run of the same symbol and day that stands newer than the one being undone. */
+interface NewerRun {
+  file: string;
+  kind: string;
+  committed: boolean;
+  marker: string;
+}
+
 /**
- * The `undo` command. A write, so with `apply` the guards run first: the
- * market-hours window (it calls no Schwab) and the date check against the
- * switch floor, the manifest's date being the date. A refusal is exit 3. A
- * dry run reads the files only. Throws what `undoHistory` throws (the CLI
- * ends with exit 1).
+ * The runs of `manifest`'s symbol and day that were backed up after it and are
+ * not undone, committed or not, newest first, read from the manifests in the
+ * folder of `manifestFile`. "After" is a later `marker`: the database's clock
+ * when the backup was read, fixed-width ISO, so text order is time order. An
+ * uncommitted run counts, since it may have written. Throws, naming the file,
+ * on a manifest it cannot read: it may be a newer run.
+ */
+async function newerRuns(
+  manifestFile: string,
+  manifest: HistoryManifest,
+): Promise<NewerRun[]> {
+  const dir = dirname(manifestFile);
+  const found: NewerRun[] = [];
+  for (const name of await readdir(dir)) {
+    if (!name.endsWith('.manifest.json')) continue;
+    const file = join(dir, name);
+    const other = await readManifest(file);
+    if (
+      other.symbol === manifest.symbol &&
+      other.date === manifest.date &&
+      other.undone !== true &&
+      other.marker > manifest.marker
+    ) {
+      found.push({
+        file,
+        kind: other.kind,
+        committed: other.committed,
+        marker: other.marker,
+      });
+    }
+  }
+  return found.sort((a, b) => (a.marker < b.marker ? 1 : -1));
+}
+
+/** The text of the newer runs, for a refusal or a dry run's warning. */
+function newerRunLines(
+  lead: string,
+  manifest: HistoryManifest,
+  runs: readonly NewerRun[],
+): string[] {
+  return [
+    `${lead}: ${runs.length} newer run(s) of ${manifest.symbol} ${manifest.date} are not undone. ` +
+      'Undo these first, newest first:',
+    ...runs.map(
+      (run) =>
+        `  ${run.file} (${run.kind}, ${run.committed ? 'committed' : 'not committed'}, backed up ${run.marker})`,
+    ),
+  ];
+}
+
+/**
+ * The `undo` command. A write, so with `apply` the checks run first, each a
+ * refusal with exit 3 and nothing written: the market-hours window (it calls no
+ * Schwab), the date check against the switch floor (the manifest's date being
+ * the date), and the order. A backup is the whole day's regular rows, restored
+ * unfenced, so undoing an older run while a newer one of the same symbol and
+ * day stands would revert the newer one too: it refuses until every newer run,
+ * committed or not, is undone (`undone: true`), and names them newest first.
+ * A dry run reads the files only, and prints the same newer runs as a warning
+ * before it goes on. Throws what `undoHistory` throws (the CLI ends with
+ * exit 1).
  */
 export async function runUndo(
   sql: Sql,
   manifestFile: string,
   { apply }: { apply: boolean },
 ): Promise<CommandResult> {
+  const manifest = await readManifest(manifestFile);
   if (apply) {
-    const { date } = await readManifest(manifestFile);
     const refusal =
       historyGuard({ fetchesSchwab: false }) ??
-      checkDates([date], await readSwitchFloor(sql));
+      checkDates([manifest.date], await readSwitchFloor(sql));
     if (refusal !== null)
       return { exitCode: EXIT_GUARD_STOP, lines: [refusal] };
   }
+  const newer = await newerRuns(manifestFile, manifest);
+  const stand = newer.length > 0;
+  if (apply && stand) {
+    return {
+      exitCode: EXIT_GUARD_STOP,
+      lines: newerRunLines(`Refusing to undo ${manifestFile}`, manifest, newer),
+    };
+  }
   const report = await undoHistory(sql, manifestFile, { apply });
-  return { exitCode: EXIT_OK, lines: undoLines(report) };
+  return {
+    exitCode: EXIT_OK,
+    lines: [
+      ...(stand
+        ? newerRunLines(
+            'WARNING: --apply would refuse this undo',
+            manifest,
+            newer,
+          )
+        : []),
+      ...undoLines(report),
+    ],
+  };
 }
