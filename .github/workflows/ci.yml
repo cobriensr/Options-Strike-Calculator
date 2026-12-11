@@ -141,6 +141,13 @@ jobs:
               - 'api/__tests__/fixtures/lottery-score-parity-alt.json'
               - 'api/_lib/lottery-inversion-bonus.ts'
               - 'api/lottery-finder.ts'
+              # scripts/test_enrich_lottery_outcomes.py (the Scripts tests step)
+              # holds the ticker refit's INVERSION_VERSION to the two Python
+              # copies, and the date in the flow-inversion tooltip to the exit
+              # rule's first day, so an edit to either file must run this job
+              # (api/** and src/** don't start it).
+              - 'api/_lib/lottery-ticker-refit.ts'
+              - 'src/components/LotteryFinder/types.ts'
               - '.github/workflows/ci.yml'
             sidecar:
               - 'sidecar/**'
@@ -173,7 +180,7 @@ jobs:
             # for 2026-04-13, so the list names it. Pytest run from the root loads
             # scripts/conftest.py for the scripts tests, and ml/conftest.py and
             # ml/pyproject.toml for the ml tests. Those tests also read five api
-            # files, so the list names them. Keep this list, that tuple, the
+            # files and one src file, so the list names them. Keep this list, that tuple, the
             # Dockerfile COPY lines and the five root-level steps in the nightly
             # job below in step.
             nightly:
@@ -235,6 +242,10 @@ jobs:
               - 'api/_lib/lottery-inversion-bonus.ts'
               - 'api/_lib/lottery-ticker-refit.ts'
               - 'api/lottery-finder.ts'
+              # scripts/test_enrich_lottery_outcomes.py reads the flow-inversion
+              # tooltip's date out of this src file and holds it to the exit
+              # rule's first day.
+              - 'src/components/LotteryFinder/types.ts'
               # nightly/tests/test_interval_ba_drift.py reads the live Interval B/A
               # rule out of these four uw-stream files, so a uw-stream-only change
               # to one must run this job (uw-stream/** alone starts only uw_stream).
