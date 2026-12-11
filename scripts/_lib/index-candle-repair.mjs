@@ -301,10 +301,11 @@ export async function fetchDayBars({ etf, date, uwKey, waitForSlot }) {
  *   { ok: true, rows, ratio, dropped } | { ok: false, reason, kind }
  * `rows` are index_candles_1m rows (toIndexRows), `ratio` the Schwab
  * index-over-ETF close ratio, `dropped` the bars toIndexRows left out (see
- * DROPPED_BAR_REASONS), `kind` the failure kind of backfill-cli's classifyFailure.
- * Not ok, with the reason, for: no ratio (no Schwab close for the date, or the
- * Schwab call failed), a UW error, an empty answer, an answer at UW's row cap,
- * or a failed checkMappedDay. A database error is not a skipped day: it throws.
+ * DROPPED_BAR_REASONS), `kind` the failure kind of backfill-cli's
+ * classifyFailure. Not ok, with the reason, for: no ratio (no Schwab close for
+ * the date, or the Schwab call failed), a UW error, an empty answer, an answer
+ * at UW's row cap, or a failed checkMappedDay. A database error is not a
+ * skipped day: it throws.
  */
 export async function prepareDay(
   sql,
@@ -699,9 +700,8 @@ export async function repairDay(
  * runDays wants: `fetched` and `stored` (0 on a dry run), with `deleted`,
  * `ratio`, `dropped`, `uncovered` and `manifest`, or `wouldDelete` and
  * `wouldInsert` on a dry run. `dropped` is the UW bars left out (see
- * DROPPED_BAR_REASONS),
- * `uncovered` the stored pre- and post-market minutes no mapped row replaces;
- * runDays prints both on the date's line.
+ * DROPPED_BAR_REASONS), `uncovered` the stored pre- and post-market minutes no
+ * mapped row replaces; runDays prints both on the date's line.
  */
 export async function processRepairDay(
   sql,
