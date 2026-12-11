@@ -34,6 +34,7 @@ Make `index_candles_1m`'s regular-session SPX and NDX bars Schwab's own 1-minute
 7. **12-05, closed bars live too:** the closed-bar rule also applies to the live Periscope lottery finder ("Apply it live too"). This has no effect while the finder is paused on GEXBot data.
 8. **12-07, the opening print:** for a time inside the session's first minute, the price is the first regular bar's open ("Opening print"). It came from the second review's finding 3 (§6).
 9. **12-07, bars seconds after the close:** the live cron waits for the next minute to start, then fetches, so each bar is stored a few seconds after its close instead of 49–57 s ("yeah lets do that"). Added after the second review (§2.0).
+10. **12-10, prior-session fallback ratio:** when there is no reference and /quotes gives no ratio, the fallback uses the prior session's ratio (latest 30 Schwab minutes before today, at least 5). Known error: the ETF's ex-dividend day. It came from 12-09, when Schwab answered 403 to every call from 08:30:48 to 09:07:04 CT, /quotes included, and no SPX or NDX row was stored for 37 minutes (§3).
 
 ## Goals, non-goals, anti-goals
 
@@ -170,13 +171,14 @@ Same schedule, gate, job name and per-symbol isolation. Per run and symbol:
      - a stored Schwab bar is revised outside the rewrite window.
    - **Each alert fires once per symbol, kind and session.** Before sending, the run sets a Redis marker `index-candles:alert:{kind}:{symbol}:{date}` with `SET NX` and a 2-day expiry, and sends only when the set succeeds. A must-reach rule emails every event, so a Sentry fingerprint alone would not stop a per-minute email. If Redis fails, the run sends the alert anyway: a duplicate email is better than a missed one.
    - **The streak** is counted from stored rows, never module state (R1).
-   - **Schwab lapse.** The run keeps writing fallback bars from §3's reference, which needs no Schwab call. At the open, with no reference yet, nothing can be written until Schwab is back.
+   - **Schwab lapse.** The run keeps writing fallback bars from §3's reference, which needs no Schwab call. At the open, with no reference yet, §3's `/quotes` ratio or, failing that, the prior session's ratio seeds the fallback (decision 10); with neither, nothing can be written until Schwab is back.
 
 ### 3. The fallback ratio
 
 It is used only for an `etf_live` bar. The rule was set before the probe and doesn't depend on its result.
 - **The reference** is the median of `stored close ÷ ETF close` over the session's last 30 stored minutes with `source='schwab'` that this run trusts (§2.3). That is Schwab's real index against the ETF, minute for minute. It needs at least 5 such minutes, and it is derived on every run: the index close from the stored rows, the ETF close from this run's UW answer, which holds the whole day.
-- **With no reference yet** (the open), one `/quotes` call gives the ratio. It is used only if the index `tradeTime` is within 30 s of the run and the run is before the close. Otherwise the minute stays empty and is reported.
+- **With no reference yet** (the open), one `/quotes` call gives the ratio. It is used only if the index `tradeTime` is within 30 s of the run and the run is before the close. Otherwise the prior session's ratio applies (next bullet).
+- **With neither** (Schwab down whole at the open, as on 12-09; decision 10), the ratio is the median of stored Schwab close ÷ ETF close over the latest 30 `source='schwab'` regular minutes before today, at least 5, read from `index_candles_1m` joined to `etf_candles_1m`, one read per symbol, only on this path. With fewer than 5 pairs, or a failed read (a warning, never a failed run), the minute stays empty and is reported. Its known error is the ETF's ex-dividend day: the ETF opens lower by the dividend, so the ratio reads low by about one quarter's dividend yield (about 0.25% for SPY, 15–20 SPX points) until Schwab or `/quotes` is back. The nightly settle replaces those rows with Schwab's.
 - No other ratio is used. The old per-run quote ratio is gone.
 
 ### 4. Nightly settle: `settle-index-candles`
