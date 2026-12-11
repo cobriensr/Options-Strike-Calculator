@@ -25,8 +25,10 @@
  * file, from one Schwab call that is saved there first (a dry run makes the
  * call too). It overwrites only rows that are not already `schwab`, as writer
  * `history-h1`, and writes nothing for a day Schwab's bars do not complete: the
- * day is listed with its missing, untrusted and halt minutes and the run ends
- * with exit 1. Clock times in its output are CT.
+ * day is listed with its missing, untrusted and halt minutes, and with the
+ * saved file (every run reads it, a short answer included: deleting it makes
+ * the next run fetch the day again), and the run ends with exit 1. Clock times
+ * in its output are CT.
  *
  * `h2-days` and `h2` (scripts/_lib/index-candle-h2.ts) are about the days before
  * 2026-10-12 whose regular bars the old live cron wrote (rows that no committed
@@ -76,10 +78,11 @@
  * UW's, adds the ones missing, and gives the matching SPX or NDX rows the final
  * volume (only `volume` changes there; `source` stays), as writer
  * `history-h5`. It calls UW, never Schwab, a dry run included, and so refuses
- * 08:15-15:30 CT on a weekday dry run or not. A UW error, a
- * capped or an empty answer fails that day with nothing written; minutes UW has
- * no bar for are left as they are and counted. `undo` of an h5 run puts back the
- * ETF bars, deletes the ETF bars the run inserted, then restores the index
+ * 08:15-15:30 CT on a weekday dry run or not. A UW error, a capped or an empty
+ * answer fails that day with nothing written; minutes UW has no bar for are
+ * left as they are and counted. A UW bar priced 0 or below is left out like a
+ * malformed one: it never replaces a stored bar. `undo` of an h5 run puts back
+ * the ETF bars, deletes the ETF bars the run inserted, then restores the index
  * rows. It never changes `inserted_at`, so a refreshed day still shows in
  * `h5-days`: done means a re-run says "nothing to write".
  *
@@ -119,34 +122,39 @@
  * `h1`, `h2`, `h4`, `h5` and `classify` print each day's lines, and the
  * summary, as it finishes, on stdout whatever the exit code, so a run that is
  * stopped or killed has already shown every day it wrote and its manifest. A
- * guard's refusal, a stop between days and a bad range go to stderr.
+ * guard's refusal, a stop between days and a bad range go to stderr. The
+ * summary of `h2`, `h4` and `classify` says when a write landed fewer rows than
+ * it planned (a row another writer gave a source or made `schwab` since the
+ * day was read is kept as it is).
  *
- * Guards, with no flag to lift them: no write 08:15-15:30 CT on a weekday (an
- * `h2`, `h4` or `h5` dry run is refused then too, for its UW or Schwab calls; a
- * `classify` dry run is not, it calls nobody), no Schwab call on a weekday 7:00
- * AM-4:59 PM CT, or 8:00 AM-5:59 PM CT in daylight time (13:00-22:59 UTC: the
- * token is never refreshed while the Schwab crons run; `h2` and `h4` make their
- * one Schwab call up front, so only their first check is against this window), no date on or after
- * the switch floor (the first session the live cron wrote), and no date at all
- * while there is no floor. They are checked before a run and again before each
- * day.
+ * Guards, with no flag to lift them:
+ * - no write 08:15-15:30 CT on a weekday (an `h2`, `h4` or `h5` dry run is
+ *   refused then too, for its UW or Schwab calls; a `classify` dry run is not,
+ *   it calls nobody);
+ * - no Schwab call on a weekday 7:00 AM-4:59 PM CT, or 8:00 AM-5:59 PM CT in
+ *   daylight time (13:00-22:59 UTC), so the token is never refreshed while the
+ *   Schwab crons run (`h2` and `h4` make their one Schwab call up front, so
+ *   only their first check is against this window);
+ * - no date on or after the switch floor (the first session the live cron
+ *   wrote), and no date at all while there is no floor.
+ * They are checked before a run and again before each day.
  *
  * WARNING: .env.local points at the PRODUCTION Neon branch. Read the dry run
  * first.
  *
  * Environment: DATABASE_URL, for `h1`, `h2`, `h2-days`, `h4`, `h5`, `h5-days`,
  * `classify` and `undo` (it is not read for `changed-days`, which reads the
- * manifests in the folder only). `h1` also reads the Schwab login and the Redis it is kept in
- * (UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN, SCHWAB_CLIENT_ID,
- * SCHWAB_CLIENT_SECRET) when a day has no saved file, and `h2` and `h4` always
- * do. `h2` and `h5` also need UW_API_KEY.
+ * manifests in the folder only). `h1` also reads the Schwab login and the
+ * Redis it is kept in (UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN,
+ * SCHWAB_CLIENT_ID, SCHWAB_CLIENT_SECRET) when a day has no saved file, and
+ * `h2` and `h4` always do. `h2` and `h5` also need UW_API_KEY.
  *
- * Exit codes: 0 done, 1 a day skipped or failed (or DATABASE_URL missing, or
- * the run aborted), 2 bad flags, 3 a guard refused. A guard that stops a run
- * after a day failed or was skipped (h1: incomplete) is 1, not 3, so the stop
- * does not hide the failure (`stoppedResult`). The code is set on
- * `process.exitCode`, never with `process.exit`, so a piped stdout is flushed
- * before the process ends.
+ * Exit codes: 0 done, 1 a day skipped, failed or stranded (or DATABASE_URL
+ * missing, or the run aborted), 2 bad flags, 3 a guard refused. A guard that
+ * stops a run after a day failed, was skipped or was stranded (h1: incomplete)
+ * is 1, not 3, so the stop does not hide it (`stoppedResult`). The code is set
+ * on `process.exitCode`, never with `process.exit`, so a piped stdout is
+ * flushed before the process ends.
  */
 
 import { neon } from '@neondatabase/serverless';
