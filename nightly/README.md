@@ -594,8 +594,18 @@ night, and three failed days in one night stop the step, with the rest as `days_
 a refused day takes one of the three each night, so it can keep the step from reaching
 the days behind it. No flag overrides the guard. Find the cause with the exit study's
 report (`scripts/lottery_exit_study.py report`, whose `report.md` lists the values the
-recompute would blank), fix it and let the next night retry. Nothing needs clearing,
-because nothing was written.
+recompute would blank), fix it and let the next night retry.
+
+Only the inversion pass wrote nothing. The day's outcome pass ran first, committed,
+and set the day's `outcome_tape_version` markers, so if the cause was the tape (its
+layout, its chain ids, a day missing most of its rows), those outcomes were priced or
+stamped from the same bad tape and the markers keep the next night from redoing them.
+Once the tape is fixed, clear the day's markers with the SQL under "Re-trying a day, by
+hand only" above, then let the next night retry. A cause outside the tape, such as a
+fix to the pass itself, needs no clearing. The exception also leaves the day's
+connection block before the Silent Boom pass and the outcome-share check, so both are
+skipped for that day until it passes, and the lottery pass's counts for it are not
+tallied (a pass that raised reports none).
 
 Only a fresh day can come back `priced none` from the inversion pass. A leftover day
 logs `ok` with `inversion_leftovers_unpriced=1` and needs none of this: the fires the

@@ -50,8 +50,9 @@ and each has its own signal:
   unpriced: `unpriced_passes`, counted in (pass, day) units. The lottery outcome pass counts
   what it kept and stamped, the silent boom pass the same, and the lottery flow pass what it
   tagged undefined (a day whose net flow is missing leaves its fires as `flow_input_missing`,
-  untagged, and is not flagged). A pass counts once it has returned, even if a later pass of
-  the day raises.
+  not tagged by this pass, and is not flagged; a fire that an earlier pass tagged keeps that
+  tag, version 1 included). A pass counts once it has returned, even if a later pass of the
+  day raises.
 
 The flow pass is judged only on a fresh day, one on which no fire is at the current
 INVERSION_VERSION yet before the pass ran. Its work set is every fire below that version, so a
@@ -70,7 +71,12 @@ every day, so on a leftover day only they can trip.
 A day the flow pass refuses because its recompute would blank more than MAX_LOST_VALUE_SHARE
 of the values the day holds raises a LostValuesError out of the lottery script: it counts as
 `days_failed` like any day's exception, the day is refused again every night, and three such
-days stop the step.
+days stop the step. Only the flow pass wrote nothing: the day's outcome pass ran first and
+committed, and set the day's `outcome_tape_version` markers. If the cause was the tape,
+those outcomes came from the same bad tape, so once it is fixed the day's markers need
+clearing too (README, "Re-trying a day, by hand only"). The exception also leaves the day's
+connection block before the silent boom pass and the outcome-share query, so on a refused day
+neither runs and the lottery pass's counts are not tallied, until the day passes.
 
 The loop stops, leaving the rest as `days_left`, when `days_failed + null_days +
 unpriced_passes` reaches ENRICH_MAX_DAY_FAILURES; each day would cost a download. A total

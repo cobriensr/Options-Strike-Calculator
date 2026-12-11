@@ -774,8 +774,9 @@ def test_a_day_whose_fires_all_keep_a_feed_value_fails_the_step(
 def test_a_flow_pass_that_only_waits_for_net_flow_is_not_unpriced(
     night: Night, settings: Settings, clock: Clock
 ) -> None:
-    # A day whose net flow is missing leaves its fires as flow_input_missing, untagged: it
-    # selected plenty, wrote nothing and tagged fewer than the floor.
+    # A day whose net flow is missing leaves its fires as flow_input_missing, not tagged by
+    # this pass (an earlier pass's tag stays): it selected plenty, wrote nothing and tagged
+    # fewer than the floor.
     night.work(lottery=[DAYS[1]])
     night.fresh_day(DAYS[1])
     stamped = ENRICH_UNPRICED_FLOOR - 1
@@ -957,8 +958,8 @@ def test_a_leftover_days_flow_pass_is_counted_and_never_fails_the_step(
 def test_a_single_resolved_fire_makes_a_leftover_day(
     night: Night, settings: Settings, clock: Clock
 ) -> None:
-    # The gate is "not 0", not "many": one fire already resolved (a hand-run script's, say)
-    # takes the day off the fresh side, however many others are still blank.
+    # The gate is "not 0", not "many": one fire already at the current version (a hand-run
+    # script's, say) takes the day off the fresh side, however many others are still below it.
     iso = DAYS[1].isoformat()
     night.work(lottery=[DAYS[1]])
     night.leftover_day(DAYS[1], resolved=1)
