@@ -5,8 +5,10 @@
  * leaves alone and why is in scripts/_lib/stale-opening-range.ts.
  *
  * The steps, from the repo root: one date first, then every date. Run the dry
- * run outside 13:00-23:00 UTC on a weekday (it calls /api/history about once a
- * second per snapshot date):
+ * run outside a weekday 7:00 AM-4:59 PM CT, or 8:00 AM-5:59 PM CT in daylight
+ * time (13:00-22:59 UTC, the hours the Schwab crons run). It calls
+ * /api/history about once a second per snapshot date. The script does not
+ * check the clock: the window is the owner's to keep.
  *
  *   npx tsx scripts/repair-stale-opening-range.ts --date 2026-11-16     # dry run, one date: writes a plan file
  *   npx tsx scripts/repair-stale-opening-range.ts --apply --plan docs/tmp/stale-opening-range/dry-run-2026-11-16-<time>.json

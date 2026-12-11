@@ -859,10 +859,12 @@ as not cross-checked. A date whose history cannot be read or is empty, is short
 of candles, or has no usable previous close is skipped whole and reported.
 
 Two steps. First a dry run, the default: it reads every snapshot date in the
-range, fetches /api/history once per date with a pause (run it outside
-13:00-23:00 UTC on a weekday), prints the counts, the skips by reason, how
-many values are fills and how many overwrites, two sample rows per kind and
-the dates whose training_features pick changes, and writes a plan file under
+range, fetches /api/history once per date with a pause (run it outside a
+weekday 7:00 AM-4:59 PM CT, or 8:00 AM-5:59 PM CT in daylight time
+(13:00-22:59 UTC), the hours the Schwab crons run; the script does not check
+the clock), prints the counts, the skips by reason, how many values are fills
+and how many overwrites, two sample rows per kind and the dates whose
+training_features pick changes, and writes a plan file under
 ${UNDO_DIR}/. It writes nothing to the database. A date that is not a trading
 day is skipped before any fetch. Exit 1 if any date's history failed or came
 back empty, or if 5 dates in a row failed the same way (the loop stops, and

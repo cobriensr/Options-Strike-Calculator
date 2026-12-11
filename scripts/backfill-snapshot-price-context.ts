@@ -10,9 +10,11 @@
  * carries the quote's real-time open, high and low, and `--until` refuses a
  * later date.
  *
- * Two steps, from the repo root. Run the dry run outside 13:00-23:00 UTC on a
- * weekday (it calls /api/history about once a second per snapshot date, and
- * reads every snapshot row):
+ * Two steps, from the repo root. Run the dry run outside a weekday 7:00 AM-4:59
+ * PM CT, or 8:00 AM-5:59 PM CT in daylight time (13:00-22:59 UTC, the hours the
+ * Schwab crons run). It calls /api/history about once a second per snapshot
+ * date, and reads every snapshot row. The script does not check the clock: the
+ * window is the owner's to keep.
  *
  *   npx tsx scripts/backfill-snapshot-price-context.ts                          # dry run
  *   npx tsx scripts/backfill-snapshot-price-context.ts --since 2026-05-01       # a range

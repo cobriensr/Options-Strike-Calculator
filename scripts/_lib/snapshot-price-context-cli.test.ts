@@ -325,6 +325,17 @@ describe('backfill-snapshot-price-context CLI', () => {
     expect(runUndo).not.toHaveBeenCalled();
   });
 
+  it("names the dry run's quiet window in Central time first, the Schwab crons' 13:00-22:59 UTC", async () => {
+    expect(await runCli('--help')).toBe(0);
+
+    // The script refuses nothing by the clock: this text is all the window is.
+    const out = printed(log).replaceAll(/\s+/g, ' ');
+    expect(out).toContain(
+      'outside a weekday 7:00 AM-4:59 PM CT, or 8:00 AM-5:59 PM CT in daylight time (13:00-22:59 UTC)',
+    );
+    expect(out).not.toContain('13:00-23:00 UTC');
+  });
+
   it.each([
     [['--apply'], /--apply needs --plan <dry-run file> or --undo-file <file>/],
     [
