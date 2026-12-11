@@ -90,11 +90,14 @@ import {
   historyBackupDir,
   historyGuard,
   runLog,
+  SCHWAB_FENCE_CAUSE,
+  shortOfPlanLines,
   stoppedResult,
   strandedCheck,
   strandedTail,
   type CommandResult,
   type EmitLines,
+  type ShortOfPlan,
 } from './index-candle-history.js';
 import { getSchwabAccessToken, readSchwabEnv } from './schwab-local.mjs';
 
@@ -341,9 +344,20 @@ interface DayResult {
   highs: number;
   lows: number;
   faults: number;
+  /** Rows the plan had that the write did not land (0 unless the day was written). */
+  short: number;
+  /** Rows the plan had on a written day (0 otherwise). */
+  planned: number;
 }
 
-const noCounts = { rows: 0, highs: 0, lows: 0, faults: 0 } as const;
+const noCounts = {
+  rows: 0,
+  highs: 0,
+  lows: 0,
+  faults: 0,
+  short: 0,
+  planned: 0,
+} as const;
 
 /** A schwab daily candle's range, or why the day has none. */
 type Official =
@@ -510,6 +524,9 @@ async function runDay(input: DayInput): Promise<DayResult> {
       highs,
       lows,
       faults,
+      // Nothing is written on a dry run, so nothing falls short of the plan.
+      short: 0,
+      planned: 0,
     };
   }
 
@@ -562,6 +579,8 @@ async function runDay(input: DayInput): Promise<DayResult> {
     highs,
     lows,
     faults,
+    short: changed.length - landed,
+    planned: changed.length,
   };
 }
 
@@ -703,6 +722,7 @@ export async function runH4(
     failed: 0,
   };
   const totals = { rows: 0, highs: 0, lows: 0, faults: 0 };
+  const short: ShortOfPlan = { rows: 0, planned: 0, days: 0 };
   for (const [i, day] of days.entries()) {
     // The floor read can be rejected (a dropped connection): the run stops
     // here with the days already done listed, their manifests included, not
@@ -747,6 +767,11 @@ export async function runH4(
     totals.highs += result.highs;
     totals.lows += result.lows;
     totals.faults += result.faults;
+    short.planned += result.planned;
+    if (result.short > 0) {
+      short.rows += result.short;
+      short.days++;
+    }
     // Printed now, not when the run returns: a run that is killed part-way has
     // already shown every day it finished, manifest included.
     report(result.lines);
@@ -763,6 +788,9 @@ export async function runH4(
     apply
       ? `  rows written: ${totals.rows}; faults: ${totals.faults}`
       : `  rows that would be written: ${totals.rows} (${totals.highs} high(s) and ${totals.lows} low(s) clipped); faults: ${totals.faults}`,
+    // A written day whose write landed fewer rows than it planned is not
+    // passed off as complete: the summary says how far short the run fell.
+    ...shortOfPlanLines(short, SCHWAB_FENCE_CAUSE),
     ...(apply
       ? []
       : ['DRY RUN: nothing written. Re-run with --apply to write.']),

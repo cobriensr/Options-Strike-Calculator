@@ -114,6 +114,8 @@ import {
   historyGuard,
   runLog,
   runUndo,
+  SCHWAB_FENCE_CAUSE,
+  shortOfPlanLines,
   standingRuns,
   strandedLines,
   strandedRuns,
@@ -1735,6 +1737,23 @@ describe('strandedLines', () => {
       '2 runs of this day never committed and were not undone',
     );
     expect(lines.slice(1)).toHaveLength(2);
+  });
+});
+
+describe('shortOfPlanLines', () => {
+  it('says how many rows, of how many planned, in how many days, and why they were kept', () => {
+    expect(
+      shortOfPlanLines({ rows: 5, planned: 780, days: 2 }, SCHWAB_FENCE_CAUSE),
+    ).toEqual([
+      '  short of the plan: 5 of 780 planned row(s), in 2 day(s) (a row another writer made schwab after the day was read is kept as it is)',
+    ]);
+  });
+
+  it.each([
+    ['no day fell short', { rows: 0, planned: 780, days: 0 }],
+    ['nothing was planned', { rows: 0, planned: 0, days: 0 }],
+  ])('says nothing when %s', (_name, short) => {
+    expect(shortOfPlanLines(short, 'any cause')).toEqual([]);
   });
 });
 

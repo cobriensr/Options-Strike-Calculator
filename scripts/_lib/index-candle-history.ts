@@ -134,11 +134,16 @@ export function historyBackupDir(): string {
 // ── The guards ─────────────────────────────────────────────
 
 /**
- * The refusal to print when a run may not start now, or null: no write on a
+ * The refusal to print when a run may not start now, or null: none on a
  * weekday 08:15-15:30 CT (the live crons' hours), and, when the step calls
- * Schwab (`fetchesSchwab`), none on a weekday 13:00-22:59 UTC either, so the
- * token is never refreshed while the Schwab crons run. Both read the clock
- * themselves. There is no flag to lift either, so the texts name none.
+ * Schwab (`fetchesSchwab`), none on a weekday 13:00-22:59 UTC either (7:00 AM-
+ * 4:59 PM CT; 8:00 AM-5:59 PM in daylight time), so the token is never
+ * refreshed while the Schwab crons run. Dry runs use it too: h2, h4 and h5 call
+ * it for a dry run, since a dry run makes the same UW and Schwab calls, so it
+ * guards reads as well as writes; h1, classify and undo call it only to apply
+ * (an h1 dry run that fetches Schwab is held to the Schwab window alone). Both
+ * hours read the clock themselves. There is no flag to lift either, so the
+ * texts name none.
  */
 export function historyGuard({
   fetchesSchwab,
@@ -615,10 +620,15 @@ async function loadBackedUp(
  * undo), then delete the minutes the run inserted, then mark the manifest
  * `undone: true`. It reads only the files in a dry run (no `apply`). It works
  * the same whether the manifest is committed or not, since a run that died
- * before its commit still wrote. A row already as backed up is left, and a
- * second undo changes nothing. The restore, the delete and the mark are
- * separate steps, in that order, so a failure between them is finished by
- * running the undo again; the delete's and the mark's errors say so.
+ * before its commit still wrote. A row already as backed up is left, so a
+ * second undo straight after the first changes nothing. That holds only while
+ * the day is as the first undo left it: the restore is unfenced and the delete
+ * goes by minute, so an undo run again after anything else changed the day (a
+ * later run, another writer) puts the backed-up values over that change and
+ * deletes whatever row now sits on a minute the run inserted. The restore, the
+ * delete and the mark are separate steps, in that order, so a failure between
+ * them is finished by running the undo again; the delete's and the mark's
+ * errors say so.
  *
  * What it puts back is the writer's columns only. A row that was deleted
  * since the run comes back with a new `id` and `created_at` and NULL
@@ -1119,6 +1129,33 @@ export function strandedLines(
 /** The end of a summary line when days were stranded: `, 2 stranded`; nothing when none were. */
 export const strandedTail = (stranded: number): string =>
   stranded > 0 ? `, ${stranded} stranded` : '';
+
+/** How far a run's writes fell short of its plans: rows missing, rows planned (on the days that wrote), days short. */
+export interface ShortOfPlan {
+  rows: number;
+  planned: number;
+  days: number;
+}
+
+/** Why an h2 or h4 write can land fewer rows than it planned: the fence keeps a row that is `schwab` by then. */
+export const SCHWAB_FENCE_CAUSE =
+  'a row another writer made schwab after the day was read is kept as it is';
+
+/**
+ * The summary line for a run whose writes landed fewer rows than they planned,
+ * so the run is not passed off as complete; none when nothing fell short.
+ * `cause` is why a row is kept as it is, in the step's own words.
+ */
+export function shortOfPlanLines(
+  { rows, planned, days }: ShortOfPlan,
+  cause: string,
+): string[] {
+  return rows > 0
+    ? [
+        `  short of the plan: ${rows} of ${planned} planned row(s), in ${days} day(s) (${cause})`,
+      ]
+    : [];
+}
 
 /** What a day that plans nothing to write finds when it looks for a stranded run. */
 export interface StrandedCheck {

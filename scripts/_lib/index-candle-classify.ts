@@ -63,6 +63,7 @@ import {
   historyBackupDir,
   historyGuard,
   runLog,
+  shortOfPlanLines,
   stoppedResult,
   strandedLines,
   strandedRuns,
@@ -510,11 +511,10 @@ export async function runClassify(
     `  rows ${apply ? 'labelled' : 'that would be labelled'}: ${countsText(rowTotals)}`,
     // A labelled day whose write took fewer rows than it planned is not passed
     // off as complete: the summary says how far short the run fell.
-    ...(short.rows > 0
-      ? [
-          `  short of the plan: ${short.rows} of ${sum(rowTotals) + short.rows} planned row(s), in ${short.days} day(s) (a row that got a source after the day was read is kept as it is)`,
-        ]
-      : []),
+    ...shortOfPlanLines(
+      { ...short, planned: sum(rowTotals) + short.rows },
+      'a row that got a source after the day was read is kept as it is',
+    ),
     ...(stranded.days > 0
       ? [
           `  stranded: ${stranded.days} day(s) outside this run's plan hold a run that never committed (named above)`,

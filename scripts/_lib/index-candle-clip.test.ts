@@ -1070,6 +1070,22 @@ describe('runH4 --apply', () => {
     );
     expect(text(out)).toContain('  rows written: 2; faults: 1');
     expect(text(out)).toContain('1 written, 0 unchanged, 0 skipped, 0 failed');
+    // The summary does not pass the day off as complete: it says how far short.
+    expect(out.lines.slice(-3)).toEqual([
+      'SPX h4 2026-09-15 to 2026-09-15: 1 day(s): 1 written, 0 unchanged, 0 skipped, 0 failed',
+      '  rows written: 2; faults: 1',
+      '  short of the plan: 2 of 4 planned row(s), in 1 day(s) (a row another writer made schwab after the day was read is kept as it is)',
+    ]);
+  });
+
+  it('says nothing about a shortfall when every planned row landed, or on a dry run', async () => {
+    await seedDay(DAY, MIXED);
+
+    const dry = await runH4(sql, run({ apply: false }));
+    const applied = await runH4(sql, run());
+
+    expect(text(dry)).not.toContain('short of the plan');
+    expect(text(applied)).not.toContain('short of the plan');
   });
 
   it('clips NDX rows against the $NDX range and leaves SPX alone', async () => {
