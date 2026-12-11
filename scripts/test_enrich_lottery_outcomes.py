@@ -14,7 +14,7 @@ import math
 import random
 import re
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date as date_type, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -801,6 +801,38 @@ def test_the_inversion_version_is_the_same_in_all_three_files():
     assert in_ml is not None, 'ml/src/lottery_scoring.py lost its constant'
     assert int(in_ts.group(1)) == enrich.INVERSION_VERSION
     assert int(in_ml.group(1)) == enrich.INVERSION_VERSION
+
+
+# English month names, spelled out: strftime's names follow the platform locale
+# and its no-padding day flag (%-d) exists on some platforms only.
+_MONTH_NAMES = (
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December',
+)
+
+
+def test_the_tooltips_date_is_the_exit_rules_first_day():
+    # The flow-inversion chip's tooltip tells the owner which alerts keep the old
+    # rule's number: those before the first session the new rule prices. That
+    # date is typed into the TypeScript text and is NEW_RULE_FROM here, two
+    # copies, so moving one without the other must fail.
+    first = date_type.fromisoformat(enrich.NEW_RULE_FROM)
+    expected = f'{_MONTH_NAMES[first.month - 1]} {first.day}, {first.year}'
+    repo = Path(__file__).resolve().parent.parent
+    types_text = (repo / 'src' / 'components' / 'LotteryFinder' / 'types.ts').read_text(
+        encoding='utf-8'
+    )
+    # The tooltip is the double-quoted string after the key (the label map's entry
+    # for the same key is single-quoted), and it holds no double quote of its own.
+    tooltip = re.search(r'realizedFlowInversionPct:\s*"([^"]*)"', types_text)
+    assert tooltip is not None, (
+        'src/components/LotteryFinder/types.ts lost the flow-inversion tooltip'
+    )
+    dated = re.search(
+        r'Alerts before ([A-Z][a-z]+ \d{1,2}, \d{4}) keep the old rule', tooltip.group(1)
+    )
+    assert dated is not None, 'the tooltip no longer says which alerts keep the old rule'
+    assert dated.group(1) == expected
 
 
 if __name__ == '__main__':
