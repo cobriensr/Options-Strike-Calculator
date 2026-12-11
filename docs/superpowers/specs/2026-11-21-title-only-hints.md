@@ -495,7 +495,7 @@ Commits: `perf(periscope): Cache the live Periscope map for 10 seconds, not up t
 - **Badge.** Pass `lastDataAgeMs` and `staleThresholdMs={GEX_STALE_THRESHOLD_MS}` to `ScrubControls`.
 - **Empty-state message.** It changes only while freshness applies and the response is `no_slot`. Format the time with the existing `formatTimeCT` in `src/utils/component-formatters.ts`.
   - If the last `liveTimestamps` entry is at least `GEX_STALE_THRESHOLD_MS` old, it reads `` `Feed stalled: last capture ${formatTimeCT(last)} CT` ``.
-  - Otherwise one GEX panel (charm or vanna) is missing while gamma keeps landing, and it reads `Some GEX panels have no capture in the last 5 minutes`.
+  - Otherwise one GEX panel (charm or vanna) is missing while gamma keeps landing, and it reads `Some GEX panels have no usable capture right now`. (Reworded 2026-12-10 from `… have no capture in the last 5 minutes`: a capture that landed but can't be read is now a gap too.)
   - Every other empty case keeps `No strike data available`: scrubbed, closed, `no_spot`, or no captures today.
 - **Site 96:** the DELAYED badge's hint and corrected title.
 

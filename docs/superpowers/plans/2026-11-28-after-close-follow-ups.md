@@ -224,6 +224,7 @@ Holding the 10:00 AM entry time was dropped; see Decision 1. No task touches `sr
   - The landscape sent Claude a bias worked out from no strikes. It now sends none.
   - Both panels' empty messages now read true when a capture landed but can't be read.
   - `periscope-map.ts` lost two null checks that nothing could reach.
+  - The re-review turned up a third older bug: the landscape's NEW pill was wiped in the instant it appeared, and ANCHOR could land on the wrong strike. The panel handed the Top 5 tracker its strikes one render ahead of their timestamp.
 - **Decision 2's open question is settled:** does a normal capture ever decode to zero strikes at the open? The `populate-periscope-from-gexbot` cron decodes the same captures every 10 minutes in session and warns in Sentry by name. Its only warning group (SENTRY-EMERALD-DESERT-D9) last fired on 2026-09-29, at 8:30:16 AM CT. That event reads "no fresh … row", a capture not landed yet rather than an unreadable one.
 
 ## Landing (controller)
