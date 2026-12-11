@@ -234,6 +234,22 @@ function rerenderLandscape(
   );
 }
 
+/**
+ * The panel with a caller-held `onBiasChange`: re-render a mounted one with
+ * it and a changed `marketOpen` to make the memoized panel read the mocked
+ * hooks again while the callback keeps its identity (App's handler is stable).
+ */
+function biasPanel(
+  marketOpen: boolean,
+  onBiasChange: (summary: string | null, closedAsOf: string | null) => void,
+) {
+  return (
+    <CollapseAllContext.Provider value={collapseSignal}>
+      <GexLandscape marketOpen={marketOpen} onBiasChange={onBiasChange} />
+    </CollapseAllContext.Provider>
+  );
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 describe('GexLandscape', () => {
@@ -1765,7 +1781,7 @@ describe('GexLandscape: a stalled feed', () => {
   const TICK_MS = 15_000;
   const HINT = 'the upstream feed has not sent new data';
   const GENERIC = 'No strike data available';
-  const SOME_PANELS = 'Some GEX panels have no capture in the last 5 minutes';
+  const SOME_PANELS = 'Some GEX panels have no usable capture right now';
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -2298,17 +2314,6 @@ describe('GexLandscape: the bias callback carries the closed capture time', () =
     vi.clearAllMocks();
   });
 
-  function panel(
-    marketOpen: boolean,
-    onBiasChange: (summary: string | null, closedAsOf: string | null) => void,
-  ) {
-    return (
-      <CollapseAllContext.Provider value={collapseSignal}>
-        <GexLandscape marketOpen={marketOpen} onBiasChange={onBiasChange} />
-      </CollapseAllContext.Provider>
-    );
-  }
-
   it("passes the hook's asOf, untouched, with the bias once the market has closed", () => {
     const onBiasChange = vi.fn();
     renderLandscape({ marketOpen: false, asOf: CAPTURED_AT, onBiasChange });
@@ -2351,7 +2356,7 @@ describe('GexLandscape: the bias callback carries the closed capture time', () =
     // identity, so the bias is not recomputed and only the marker can make the
     // panel report again.
     dataMock.mockReturnValue({ ...dataMock(), asOf: CAPTURED_AT });
-    view.rerender(panel(false, onBiasChange));
+    view.rerender(biasPanel(false, onBiasChange));
     expect(onBiasChange).toHaveBeenLastCalledWith(
       expect.any(String),
       CAPTURED_AT,
@@ -2380,6 +2385,90 @@ describe('GexLandscape: the bias callback carries the closed capture time', () =
     fireEvent.click(screen.getByRole('tab', { name: 'All strikes' }));
     expect(onBiasChange).toHaveBeenLastCalledWith(
       expect.any(String),
+      CAPTURED_AT,
+    );
+  });
+});
+
+// ============================================================
+// NO STRIKES, NO BIAS FOR CLAUDE
+//
+// The bias formatter turns zero rows into a verdict ("TOP AT SPOT · LONG γ",
+// net gamma +0, largest strike 0), and the analyze prompt presents the bias to
+// Claude as the live panel's real-time verdict. A panel with no strikes to
+// read (a `no_slot` reply, a capture that can't be read, a window with no
+// strikes in it) has no verdict, so it sends null for both arguments, and the
+// null drops the section from the prompt.
+// ============================================================
+
+describe('GexLandscape: no strikes, no bias for Claude', () => {
+  const CAPTURED_AT = '2026-11-20T21:00:49.000Z';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('sends null for both arguments when the panel has no strikes', () => {
+    const onBiasChange = vi.fn();
+    renderLandscape({ strikes: [], onBiasChange });
+    expect(onBiasChange).toHaveBeenLastCalledWith(null, null);
+    // Never a formatted verdict at any point.
+    expect(onBiasChange.mock.calls.every(([summary]) => summary == null)).toBe(
+      true,
+    );
+  });
+
+  it('sends no closed capture time with it either, after the close', () => {
+    const onBiasChange = vi.fn();
+    renderLandscape({
+      marketOpen: false,
+      asOf: CAPTURED_AT,
+      strikes: [],
+      onBiasChange,
+    });
+    expect(onBiasChange).toHaveBeenLastCalledWith(null, null);
+  });
+
+  it('sends null when every strike is outside the ±50 pt window', () => {
+    const onBiasChange = vi.fn();
+    // Spot is the first strike's price (6880); 7100 is 220 pts away.
+    renderLandscape({
+      strikes: [makeStrike(7100, PRICE, 50_000_000, 1_000_000)],
+      onBiasChange,
+    });
+    expect(screen.getByText('No strike data available')).toBeDefined();
+    expect(onBiasChange).toHaveBeenLastCalledWith(null, null);
+  });
+
+  it('ends on null when a good reply is followed by no strikes (no_slot)', () => {
+    const onBiasChange = vi.fn();
+    const view = renderLandscape({ onBiasChange });
+    expect(onBiasChange).toHaveBeenLastCalledWith(
+      expect.stringContaining('Verdict:'),
+      null,
+    );
+
+    // The hook now holds a no_slot reply: no strikes. Same callback identity
+    // (App's handler is stable); the strikes changing is what makes the panel
+    // report again, and the marketOpen flip is what makes it re-render.
+    mockLandscape({ strikes: [] });
+    view.rerender(biasPanel(false, onBiasChange));
+    expect(onBiasChange).toHaveBeenLastCalledWith(null, null);
+
+    // And the good reply coming back sends the bias again.
+    mockLandscape({});
+    view.rerender(biasPanel(true, onBiasChange));
+    expect(onBiasChange).toHaveBeenLastCalledWith(
+      expect.stringContaining('Verdict:'),
+      null,
+    );
+  });
+
+  it('still sends the formatted bias with its closed time when there are strikes', () => {
+    const onBiasChange = vi.fn();
+    renderLandscape({ marketOpen: false, asOf: CAPTURED_AT, onBiasChange });
+    expect(onBiasChange).toHaveBeenLastCalledWith(
+      expect.stringContaining('Verdict:'),
       CAPTURED_AT,
     );
   });

@@ -126,7 +126,7 @@ export interface GexLandscapeProps {
    * Called whenever the structural bias summary changes; pass to analyze.
    * `closedAsOf` is the ISO capture time of the closed session's landscape
    * (the hook's `asOf`, untouched), or null while the market is open and on a
-   * scrubbed view.
+   * scrubbed view. With no strikes in the window both are null: no bias.
    */
   onBiasChange?: (summary: string | null, closedAsOf: string | null) => void;
 }
@@ -282,7 +282,7 @@ const GexLandscape = memo(function GexLandscape({
     emptyMessage =
       lastDataAgeMs >= GEX_STALE_THRESHOLD_MS
         ? `Feed stalled: last capture ${formatTimeCT(lastCapture)} CT`
-        : 'Some GEX panels have no capture in the last 5 minutes';
+        : 'Some GEX panels have no usable capture right now';
   }
 
   // `scrubLive` resets the scrub pin AND goes back to following today
@@ -409,10 +409,18 @@ const GexLandscape = memo(function GexLandscape({
 
   // Notify parent whenever the structural bias verdict changes so it can be
   // forwarded to the analyze endpoint as part of AnalysisContext. The closed
-  // capture time goes in the same call, so the pair never disagrees.
+  // capture time goes in the same call, so the pair never disagrees. With no
+  // rows there is no verdict to give: the formatter would turn zero rows into
+  // "TOP AT SPOT · LONG γ, net gamma +0", which the prompt presents to Claude
+  // as the live panel's real-time verdict. Null for both drops the section.
+  const hasRows = rows.length > 0;
   useEffect(() => {
+    if (!hasRows) {
+      onBiasChange?.(null, null);
+      return;
+    }
     onBiasChange?.(formatBiasForClaude(bias), closedAsOf);
-  }, [bias, closedAsOf, onBiasChange]);
+  }, [hasRows, bias, closedAsOf, onBiasChange]);
 
   // Arrow/Home/End keyboard nav between tabs (WAI-ARIA APG "Tabs (automatic
   // activation)" pattern). Focus follows the newly selected tab so the
