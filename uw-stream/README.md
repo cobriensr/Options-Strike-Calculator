@@ -481,9 +481,9 @@ the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
   twice and the newest wins). Then `futures_trades` saves its tally, so
   at night the tally is saved once an hour, after the bars, not once a
   minute. It writes even when no print arrives. A tick with nothing held
-  and no unsaved tally makes no database call. At 05:00 CT everything held is due at once, so
-  the last night write is at 05:00, not 05:03, and per-minute writes are
-  back from 05:00.
+  and no unsaved tally makes no database call. At 05:00 CT everything held
+  is due at once, so the last night write is at 05:00, not 05:03, and
+  per-minute writes are back from 05:00.
 - **A failed write.** A transient database error (`db.is_transient_db_error`,
   after the db layer's own retries; but a `ValueError` or `TypeError`, which
   includes asyncpg's client-side `DataError`, is never transient) keeps the
