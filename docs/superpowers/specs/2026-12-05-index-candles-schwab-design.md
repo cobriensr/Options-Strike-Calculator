@@ -1,7 +1,7 @@
 # Index candles on Schwab's real bars
 
 **Status:** approved by the owner 2026-12-07 ("yeah go ahead"). Written 2026-12-05.
-- **As built / released:** Phases 1–4 and decisions 6 and 9 are live. Migration #216 and its backup were applied on 2026-12-07. The live switch and the nightly settle were pushed on 2026-12-08 at 15:07 CT (`f399e90f5..28899052f`), so the first switched session is 2026-12-09. The plan is `docs/superpowers/plans/2026-12-07-index-candles-schwab-live.md`. Phases 5–8 have not started.
+- **As built / released:** Phases 1–4 and decisions 6 and 9 are live. Migration #216 and its backup were applied on 2026-12-07. The live switch and the nightly settle were pushed on 2026-12-08 at 15:07 CT (`f399e90f5..28899052f`), so the first switched session is 2026-12-09. The plan is `docs/superpowers/plans/2026-12-07-index-candles-schwab-live.md`. Phases 5–8 have not started. Decision 10 (the prior-session fallback ratio) was built on `fix/index-candles-schwab` and, after the owner's read and yes on 2026-12-11 (08:04 CT), pushed to `main` as cherry-picks of those commits (`e0d354a29..fc3143cf4`, ~08:06 CT; live on Vercel at 08:28 CT). This branch still holds the original commits, so rebase it onto `main` before it is pushed (git then drops them as already applied). The fallback has not run in production yet: no Schwab outage since.
 - The 12-07 probe passed. Its numbers replace the old **[probe]** marks; see "Probe" below.
 - The first spec review ("revise") is settled in this doc. Its two owner findings became decisions 6 and 7.
 - The second review (12-07, "revise") is settled in this doc. Its owner finding became decision 8.
@@ -34,7 +34,7 @@ Make `index_candles_1m`'s regular-session SPX and NDX bars Schwab's own 1-minute
 7. **12-05, closed bars live too:** the closed-bar rule also applies to the live Periscope lottery finder ("Apply it live too"). This has no effect while the finder is paused on GEXBot data.
 8. **12-07, the opening print:** for a time inside the session's first minute, the price is the first regular bar's open ("Opening print"). It came from the second review's finding 3 (§6).
 9. **12-07, bars seconds after the close:** the live cron waits for the next minute to start, then fetches, so each bar is stored a few seconds after its close instead of 49–57 s ("yeah lets do that"). Added after the second review (§2.0).
-10. **12-10, prior-session fallback ratio:** when there is no reference and /quotes gives no ratio, the fallback uses the prior session's ratio (latest 30 Schwab minutes before today, at least 5). Known error: the ETF's ex-dividend day. It came from 12-09, when Schwab answered 403 to every call from 08:30:48 to 09:07:04 CT, /quotes included, and no SPX or NDX row was stored for 37 minutes (§3).
+10. **12-10, prior-session fallback ratio:** when there is no reference and /quotes gives no ratio, the fallback uses the prior session's ratio (latest 30 Schwab minutes before today and from the last 14 days, at least 5). Known error: the ETF's ex-dividend day. It came from 12-09, when Schwab answered 403 to every call from 08:30:48 to 09:07:04 CT, /quotes included, and no SPX or NDX row was stored for 37 minutes (§3).
 
 ## Goals, non-goals, anti-goals
 

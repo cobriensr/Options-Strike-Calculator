@@ -49,7 +49,7 @@ Then run them, and the rebuilds of what they change, as owner-gated runbooks (sp
 
 ## Global Constraints
 
-- Execute in a new worktree off `origin/main`: `.worktrees/index-candles-history`, branch `fix/index-candles-history`, after Plan 2's tasks are pushed (one implementer stream at a time). Line numbers below are from `6545c8431`.
+- Execute in `.worktrees/index-candles-schwab`, branch `fix/index-candles-schwab` (one implementer stream at a time). The branch began as Plan 2's and carries this plan's tasks and the final fix wave on top, so it is not a fresh worktree off `origin/main`. Line numbers below are from `6545c8431`.
 - **Run commands from that worktree:**
   - `node --import tsx --env-file=F:/dev/strike-calculator/.env.local scripts/index-candle-history.ts <command>`;
   - the old CLI: `node --env-file=F:/dev/strike-calculator/.env.local scripts/repair-index-candle-placeholders.mjs …`.
@@ -61,10 +61,10 @@ Then run them, and the rebuilds of what they change, as owner-gated runbooks (sp
 - **Backups and manifests** go to the main checkout's `docs/tmp/spx-candle-repair/history/` (gitignored: never `git add -f`), found the way `defaultBackupDir` finds it.
 - **Guards, with no override flag:**
   - no write on weekdays 08:15–15:30 CT (`marketHoursRefusal`);
-  - no Schwab call on weekdays 13:00–22:59 UTC (`schwabCronsBusyRefusal`), so the token is never refreshed while the crons run;
+  - no Schwab call on weekdays 13:00–22:59 UTC (`schwabCronsBusyRefusal`: 7:00 AM–4:59 PM CT, or 8:00 AM–5:59 PM in daylight time), so the token is never refreshed while the crons run;
   - no date on or after `readSwitchFloor` (2026-12-09);
   - the guard is checked before the run and again before each day, as `backfill-cli.mjs:521,588` does, so a long run stops at 08:15 CT;
-  - exit codes: 0 ok, 1 a day skipped or failed, 2 bad flags, 3 a guard.
+  - exit codes: 0 ok, 1 a day skipped, failed or stranded (a day whose run died before its commit: see "Every write step"), 2 bad flags, 3 a guard. A guard that stops a run after such a day is still exit 1.
 - **The write order inside a day** is: every backup file, then the manifest (`committed: false`), then the writes, then the commit. A backup that doesn't read back stops the day before any write. A rejected write leaves the manifest uncommitted and the day failed (exit 1).
 - **Revision-log writers:** `'history-h1'`, `'history-h2'`, `'history-h4'`, `'history-h5'`, `'history-undo'`. They are never `LIVE_WRITER`, so the settle's floor doesn't move.
 - **`source` values:** `'schwab'` (H1), `'etf_fit'` (H2 and refit days), `'etf_live'` (kept live rows).
@@ -438,36 +438,46 @@ A pure move, with no behavior change and no new code. It is one commit, so the d
 **Pushes:**
 - Tasks 1–8 touch only `scripts/` and two `api/_lib` modules. Task 3 also touches the settle cron, so push it after 15:00 CT.
 - Task 9 changes a cron, so push it after 15:00 CT and confirm Vercel is Ready before step 7f.
+- The branch also carries decision 10's commits (`4612c7913`, `16e341358`, `a7d8d32e5`: the prior-session fallback ratio in `api/cron/fetch-spx-candles-1m.ts`, `api/_lib/index-fallback-ratio.ts` and `api/_lib/index-candles-live.ts`), which are the owner's read: nothing that contains them is pushed before the owner's yes. That yes came on 2026-12-11 (08:04 CT) and the same changes went to `main` that morning as cherry-picks (`f5104684a`, `f4f4d4a06`, `530d42e65`; the spec's `1602cf22a`; pushed `e0d354a29..fc3143cf4`). So before this branch is pushed, rebase it onto `origin/main`: git then drops the originals as already applied. Check that no commit of decision 10 is left in the range before pushing.
 
 **Every write step:**
 - a dry run;
 - a hand-check of 1–2 rows against the source (Schwab's file, UW's bar, the tape file or the daily bar);
 - the owner's OK;
-- `--apply`;
+- `--apply`, run with a 10-minute timeout or in the background, never the tool's default: a run killed part-way has already printed every day it finished, manifest included, but the day in flight may have written without committing;
+- `changed-days`, run after each `--apply`: if it prints a NOTE, a run never committed. Undo that manifest (`undo <manifest> --apply`) and re-run the day before going on. A re-run that says STRANDED, or exit 1, is the same thing found a second way;
 - a read-back.
 
 **Timing:**
 - No writes on weekdays 08:15–15:30 CT.
-- Schwab-fetching steps (H1 on 12-07 and 12-08, the H4 daily bars, and the H2 level check) and the cone rebuild run only outside weekdays 13:00–22:59 UTC, so after 17:00 CT on weekdays (during CST) or at weekends.
+- Schwab-fetching steps (H1 on 12-07 and 12-08, the H4 daily bars, and the H2 level check) and the cone rebuild run only outside weekdays 13:00–22:59 UTC (7:00 AM–4:59 PM CT, or 8:00 AM–5:59 PM in daylight time), so after 17:00 CT on weekdays (during CST) or at weekends.
+- No Neon SQL from 18:00 to 05:00 CT: Neon sleeps then, and nothing in the CLI stops at 18:00, so the operator does. With the Schwab window, an H2 or H4 run on a weekday in CST starts only 05:00–07:00 or 17:00–18:00 CT (both call Schwab, a dry run included), so `h2 --all` goes on a weekend, in the daytime.
 - A step that stops on a guard or an incomplete day is reported, not forced.
 
 1. **H1** (Task 4), per symbol, `--from 2026-10-12 --to 2026-12-08`.
    - Read back, per day: `r` rows with `source = 'schwab'` = `cashSessionMinutes` minus the listed halt minutes; revisions with `writer = 'history-h1'`.
    - Expect 11-27 at 210.
+   - A day that prints INCOMPLETE and was read from a saved file: the line names the file (every run reads it, a short Schwab answer included). If Schwab sent too few bars, delete the file and re-run; the run then fetches the day again. If the answer is whole and the day is still INCOMPLETE, the gap is Schwab's: report the day.
 2. **H5** (Task 5).
    - `h5-days` confirms the partial range, expected 04-28 → 10-26.
    - Then `h5` per ticker over it.
    - Read back:
-     - a dry run of `h5` over the same days plans 0 upserts (`h5-days` keeps listing them, because `inserted_at` doesn't change);
+     - a dry run of `h5` over the same days plans 0 upserts, and prints each as `nothing to write` (`h5-days` keeps listing them, because `inserted_at` doesn't change);
      - the index volumes equal the ETF volumes on those days.
 3. **H2** (Task 6).
    - `h2-days` per symbol lists the days.
-   - For each day with `hasSpots: false`, first check R2 holds its tape (`scripts/_tape_reader.py` `landed_days()`). Then run `F:/dev/strike-calculator/ml/.venv/Scripts/python.exe -I scripts/verify_index_candle_repair.py --symbol S --date D --export-spots <main checkout>/docs/tmp/spx-candle-repair/spots/`. A date with no tape, or one that exits 2, is listed and keeps its rows.
+   - For each day with `hasSpots: false`, first check R2 holds its tape. `landed_days()` is a method of `TapeReader` (`scripts/_tape_reader.py`) and needs an R2 client, so it is not a command. `scripts/enrich_lottery_outcomes.py` calls it through `landed_dates(reader)` inside `with r2_reader() as reader`, after `load_env()`; this one line does the same for the dates given (run it from the main checkout `F:/dev/strike-calculator`, since `load_env` reads that checkout's `.env.local`; it only lists R2 keys; don't run it from a worktree):
+     `ml/.venv/Scripts/python.exe -I -c "import sys, contextlib; sys.path.insert(0, 'scripts'); import enrich_lottery_outcomes as e; e.load_env(); s = contextlib.ExitStack(); landed = e.landed_dates(s.enter_context(e.r2_reader())); s.close(); print(*[d + (' landed' if d in landed else ' NOT landed') for d in sys.argv[1:]], sep=chr(10))" 2026-09-15 2026-09-16`
+     Then run `F:/dev/strike-calculator/ml/.venv/Scripts/python.exe -I scripts/verify_index_candle_repair.py --symbol S --date D --export-spots <main checkout>/docs/tmp/spx-candle-repair/spots/`. A date with no tape, or one that exits 2, is listed and keeps its rows.
    - Then dry-run `h2 --all`. Every skip is listed with its reason.
    - Hand-check two days' fitted ratios against their tape.
    - Apply per symbol.
+   - After undoing an h1 or h2 day, re-run `classify` for the symbol: the undo puts the day's rows back with a NULL `source`, and H4 skips NULL-source rows.
 4. **Classify** (Task 7), per symbol.
    - The dry run's per-day counts go to the owner before the apply. A day of `etf_live` rows before 2026-02-25, or with rows from a backfill other than 11-06's, means the rules missed a source. It stops for a ruling.
+   - The dry run doesn't show when a NULL-source row was created, so check it with a read-only query per symbol, before the dry run's counts go to the owner. Over 50 rows made in one minute is a bulk write (a backfill) whose source the rules must know; 11-06's is the one expected:
+     `SELECT symbol, date_trunc('minute', created_at) AS made, count(*) AS n FROM index_candles_1m WHERE market_time = 'r' AND source IS NULL AND date < '2026-12-09' GROUP BY symbol, date_trunc('minute', created_at) HAVING count(*) > 50 ORDER BY symbol, made;`
+     (`2026-12-09` is `readSwitchFloor`'s date; read it from the CLI's refusal if it has moved.)
    - Read back: no `r` row before the floor has a NULL `source`.
 5. **H4** (Task 8), `--all` per symbol.
    - Read back: no `etf_fit` minute is outside its daily range except the listed faults.
@@ -482,14 +492,14 @@ A pure move, with no behavior change and no new code. It is one commit, so the d
      - each answer must have `status: 'success'`, `featuresBuilt: 1`, and both `dpKept` and `dpReadFailed` arrays without D. A day in `dpKept` is listed: its candles are short of `cashSessionMinutes`.
    - **b. `day_embeddings`,** for changed days from the first Neon-built row on. The plan's research puts the archive's last row at 04-17 and the first nightly row at 04-20; the spec says "from 04-17 on". Settle it first with a read-only query, `SELECT symbol, MIN(date), MAX(date) FROM day_embeddings GROUP BY symbol`, and start after the last archive (`ES`) row, so no archive row is overwritten:
      - `embed-yesterday?date=D` with `status === 'success'`, then `fetch-day-ohlc?date=D` with `targetDate === D`;
-     - a `skipped` answer is a stop.
+     - a `skipped` answer is a stop. A day short of bars answers `skipped`, so expect a stop on the days H2 refused: leave those days out of the list, or take each to the owner.
    - **c. `flow_regime_0dte_daily`:** `node --import tsx --env-file=… scripts/backfill-regime-0dte.ts --from A --to B`, compare the printed rows, then `--apply`, on changed SPX days.
    - **d. `ws_gamma_setup_fires`,** changed SPX days through 2026-05-26 with fires:
      - back up `ws_gamma_setup_fires` **one date per backup** (`--dates D`). `--null-gamma-returns` checks its backup against that one date's live fires and refuses a backup that covers other dates (`rebuild-backup.mjs:645-697, 860-885`);
      - per date, `scripts/rebuild-backup.mjs --null-gamma-returns --date D --backup-file <that date's backup> --apply`, then `scripts/backfill-gamma-setup-fires.ts --outcomes-only --from D --to D`. It has no `--apply`: it writes unless `--dry-run`;
      - then `--context-only --dry-run --from A --to B` and `--context-only --from A --to B`.
    - **e. `cone_breach_events`:** `scripts/rebuild-cone-breaches.ts --since A --until B --backup-dir <main checkout>/docs/tmp/cone-breach-rebuild`, then one date's plan with `--apply --plan F`, then `--apply --all --plan F`.
-   - **f. `vega_spike_events`:** H5 days with spikes, `enrich-vega-spike-returns?date=D` (Task 9).
+   - **f. `vega_spike_events`:** H5 days with spikes, `enrich-vega-spike-returns?date=D` (Task 9). Each answer must show `skippedNoCandles` 0; otherwise that spike kept its old returns, and the day is listed for the owner.
    - **Kept** (decision 2): gamma fires, live lottery fires and their spots, analyses, `periscope_grades`, `periscope_analyses.realized_*`.
 8. **Close-out:** a short report to the owner covering the days changed per step, the skips and faults, and the manifests' folder. Update the spec's status line.
 
