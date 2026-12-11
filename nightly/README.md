@@ -378,7 +378,10 @@ landed days triggers a re-land on its own.
   same content under a new ETag suggests ETag churn rather than a rewrite.
 - When there were days to probe but none could be compared (every probe failed,
   returned no ETag or was left for lack of probe budget), the run sends one
-  warning, `nightly rewrite check unavailable`, with the day count in `days`.
+  warning, `nightly rewrite check unavailable`, with the day count in `days` and why in
+  `reasons`: each distinct reason once, in the order first met. A reason is a failed
+  probe's kind and detail (a download error) or its class name (any other exception),
+  `probe returned no ETag` or `no probe budget left`.
 - The same night, `enrich-outcomes` clears the outcome markers of every day the
   tape landed, re-landed days included, so the new tape's outcomes replace the old
   ones (see "Enrichment").
@@ -1531,7 +1534,7 @@ Otherwise it is empty. It never changes the grouping.
 | `nightly tape day landed with warnings`         | warning | Landed, but a plausibility check flagged it (row ratio or time window) or cleanup failed.                                                                                                                                                                                                                                                     |
 | `nightly tape day relanded`                     | warning | A day was re-landed after its UW ETag changed. Sent for every re-land, one issue per day; `warnings` lists any flags.                                                                                                                                                                                                                         |
 | `nightly re-land identical content`             | warning | A re-land whose `rows` and `source-bytes` equal the old object's: likely ETag churn, not a rewrite. One issue per day.                                                                                                                                                                                                                        |
-| `nightly rewrite check unavailable`             | warning | No probed day could be compared, so a rewrite would go unseen. `days` is how many were left unchecked.                                                                                                                                                                                                                                        |
+| `nightly rewrite check unavailable`             | warning | No probed day could be compared, so a rewrite would go unseen. `days` is how many were left unchecked; `reasons` says why, each distinct reason once (a failed probe's kind and detail or class name, `probe returned no ETag` or `no probe budget left`).                                                                                    |
 | `nightly step failed`                           | error   | A step finished `failed` without raising. `enrich-outcomes`: a day failed, came back with no outcomes or priced none. `outcome-check`: a recent session has no outcomes. `interval-ba-tape`: a day failed. `lottery-refit` never ends `failed`: it raises (exception row below). Read the alerts below and the run log.                       |
 | `nightly step partial`                          | warning | A step ran out of time with work left for the next night (`days_left` in `counts`). Expected while the history drains; look only if it persists. `lottery-refit`: a promotion was deferred (`promotion_deferred`); the shadow stays and the next night judges it again (the third night in a row also sends `promotion deferred repeatedly`). |
 | `nightly step skipped_deadline`                 | error   | A step started with less than its own reserve left, so it did not run (the later steps still did). The tape or an earlier step overran its share; the next night runs it again.                                                                                                                                                               |

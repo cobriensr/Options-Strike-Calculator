@@ -1136,6 +1136,12 @@ def test_rewritten_days_with_nothing_etagged_probes_nothing(tape: FakeTape) -> N
 
 
 PROBES_SKIPPED = "rewrite check: less than the probe budget left before the run deadline"
+REWRITE_UNCHECKED = "nightly rewrite check unavailable"
+# The fixed phrases the warning's `reasons` use where no TapeDownloadError says why. They are
+# written out here, not imported, so a reworded phrase fails a test instead of passing one.
+NO_ETAG = "probe returned no ETag"
+NO_BUDGET = "no probe budget left"
+TRANSIENT = "transient: storage-503 after 4 attempts"
 
 
 def test_rewritten_days_stops_probing_once_less_than_the_probe_budget_is_left(
@@ -1178,22 +1184,22 @@ def test_no_probe_starts_with_less_than_the_probe_budget_left(
     assert changed == []
     assert tape.probes == []
     assert f"{PROBES_SKIPPED}; 5 day(s) not probed" in caplog.text
-    sentry_messages.assert_called_once_with(REWRITE_UNCHECKED, level="warning", extras={"days": 5})
-
-
-REWRITE_UNCHECKED = "nightly rewrite check unavailable"
+    sentry_messages.assert_called_once_with(
+        REWRITE_UNCHECKED, level="warning", extras={"days": 5, "reasons": [NO_BUDGET]}
+    )
 
 
 @pytest.mark.parametrize(
-    "results",
+    ("results", "reasons"),
     [
-        pytest.param(["error"] * 5, id="every-probe-failed"),
-        pytest.param([None] * 5, id="no-etag-came-back"),
-        pytest.param(["error", None, "error", None, None], id="failed-or-no-etag"),
+        pytest.param(["error"] * 5, [TRANSIENT], id="every-probe-failed"),
+        pytest.param([None] * 5, [NO_ETAG], id="no-etag-came-back"),
+        # Probed newest first, so the no-ETag day is met before the first error.
+        pytest.param(["error", None, "error", None, None], [NO_ETAG, TRANSIENT], id="mixed"),
     ],
 )
 def test_a_rewrite_check_that_compares_nothing_sends_one_warning(
-    tape: FakeTape, sentry_messages, results: list[str | None]
+    tape: FakeTape, sentry_messages, results: list[str | None], reasons: list[str]
 ) -> None:
     days = _JAN[-5:]  # Jan 26-30
     landed = {d: {"source-etag": old_etag(d)} for d in days}
@@ -1204,7 +1210,92 @@ def test_a_rewrite_check_that_compares_nothing_sends_one_warning(
     assert rewritten_days(landed, API_KEY, days[4], deadline=NO_DEADLINE) == []
 
     assert tape.probes == days[::-1]
-    sentry_messages.assert_called_once_with(REWRITE_UNCHECKED, level="warning", extras={"days": 5})
+    # Each distinct reason once, not once a day: five failures give one entry.
+    sentry_messages.assert_called_once_with(
+        REWRITE_UNCHECKED, level="warning", extras={"days": 5, "reasons": reasons}
+    )
+
+
+def test_a_failed_probe_gives_its_kind_and_detail_as_the_reason(
+    tape: FakeTape, sentry_messages
+) -> None:
+    days = _JAN[-5:]
+    landed = {d: {"source-etag": old_etag(d)} for d in days}
+    tape.probe_result = dict.fromkeys(days, TapeDownloadError("auth", days[0], "uw-401 probe"))
+
+    assert rewritten_days(landed, API_KEY, days[4], deadline=NO_DEADLINE) == []
+
+    sentry_messages.assert_called_once_with(
+        REWRITE_UNCHECKED, level="warning", extras={"days": 5, "reasons": ["auth: uw-401 probe"]}
+    )
+
+
+def test_another_exception_gives_its_class_name_and_never_its_text(
+    tape: FakeTape, sentry_messages, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An exception that is not a TapeDownloadError may carry a signed URL, a key or a path in
+    its message: the reason is the class name alone."""
+    days = _JAN[-5:]
+    landed = {d: {"source-etag": old_etag(d)} for d in days}
+    tape.probe_result = {
+        days[4]: RuntimeError(f"boom {URL} {API_KEY}"),
+        days[3]: OSError(28, f"No space left writing {URL}"),
+        days[2]: RuntimeError(f"boom again {URL}"),
+        days[1]: RuntimeError("a different message"),
+        days[0]: RuntimeError(URL),
+    }
+
+    with caplog.at_level(logging.DEBUG, logger="tape_job"):
+        assert rewritten_days(landed, API_KEY, days[4], deadline=NO_DEADLINE) == []
+
+    # RuntimeError is named once however often it was raised, in the order first met.
+    sentry_messages.assert_called_once_with(
+        REWRITE_UNCHECKED,
+        level="warning",
+        extras={"days": 5, "reasons": ["RuntimeError", "OSError"]},
+    )
+    for text in (repr(sentry_messages.call_args), caplog.text):
+        for leaked in (URL, SECRET, "https://", "storage.googleapis.com", API_KEY, "No space left"):
+            assert leaked not in text
+
+
+def test_a_probe_that_returns_no_etag_gives_the_fixed_phrase(
+    tape: FakeTape, sentry_messages
+) -> None:
+    days = _JAN[-5:]
+    landed = {d: {"source-etag": old_etag(d)} for d in days}
+    tape.probe_result = dict.fromkeys(days)
+
+    assert rewritten_days(landed, API_KEY, days[4], deadline=NO_DEADLINE) == []
+
+    sentry_messages.assert_called_once_with(
+        REWRITE_UNCHECKED, level="warning", extras={"days": 5, "reasons": [NO_ETAG]}
+    )
+
+
+def test_a_rewrite_check_cut_short_after_a_failed_probe_names_both_reasons(
+    tape: FakeTape, sentry_messages, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days = _JAN[-5:]
+    landed = {d: {"source-etag": old_etag(d)} for d in days}
+    tape.probe_result = {days[4]: TapeDownloadError("transient", days[4], "storage-503")}
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(tape_job, "monotonic", lambda: clock.now)
+
+    def slow(day: date) -> None:
+        clock.now = 1.0  # the next probe would start short of its budget
+
+    tape.on_probe = slow
+
+    assert rewritten_days(landed, API_KEY, days[4], deadline=float(PROBE_BUDGET_SECONDS)) == []
+
+    assert tape.probes == [days[4]]
+    # In the order first met: the failure, then the budget.
+    sentry_messages.assert_called_once_with(
+        REWRITE_UNCHECKED,
+        level="warning",
+        extras={"days": 5, "reasons": ["transient: storage-503", NO_BUDGET]},
+    )
 
 
 def test_a_rewrite_check_cut_off_by_the_deadline_sends_the_warning(
@@ -1216,7 +1307,9 @@ def test_a_rewrite_check_cut_off_by_the_deadline_sends_the_warning(
     assert rewritten_days(landed, API_KEY, days[4], deadline=-NO_DEADLINE) == []
 
     assert tape.probes == []
-    sentry_messages.assert_called_once_with(REWRITE_UNCHECKED, level="warning", extras={"days": 5})
+    sentry_messages.assert_called_once_with(
+        REWRITE_UNCHECKED, level="warning", extras={"days": 5, "reasons": [NO_BUDGET]}
+    )
 
 
 @pytest.mark.parametrize(

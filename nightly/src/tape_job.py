@@ -16,7 +16,10 @@ follow the same rule, except that a TapeDownloadError's `detail` is logged, sinc
 uw_client builds it to be log-safe.
 
 Days reach Sentry through the caller's `on_outcome` (monitoring.report_outcome). The
-one Sentry call made here is the run's `nightly rewrite check unavailable` warning.
+one Sentry call made here is the run's `nightly rewrite check unavailable` warning. Its
+`reasons` follow the same rule as `detail`, with a TapeDownloadError's `detail` added:
+its kind and detail text, any other exception's class name or a fixed phrase, never
+other exception text or a URL.
 """
 
 from __future__ import annotations
@@ -74,6 +77,9 @@ RELAND_IDENTICAL = "re-land identical content: rows and source-bytes equal the r
 # target, on either side: PLAUSIBLE_MIN_ROW_RATIO was tuned on a 20-day window. Two-sided
 # because a backfill lands newest first, so its days have landed days only after them.
 _BASELINE_DAYS = 20
+# Fixed phrases for the rewrite-check warning's `reasons`, where no TapeDownloadError says why.
+_NO_ETAG = "probe returned no ETag"
+_NO_PROBE_BUDGET = "no probe budget left"
 _SKIPPED_DISK = "free disk below the minimum"
 _SKIPPED_DEADLINE = "less than a day's budget left before the run deadline"
 _DISK_CHECK_FAILED = "disk check failed"
@@ -132,13 +138,19 @@ def rewritten_days(
     left before the run's `deadline` (a `monotonic` time), so a stalled one ends inside
     the watchdog's grace; the remaining days are probed next run, since the newest days
     stay in the window. When there was a day to probe but none could be compared, it
-    sends one Sentry warning, `nightly rewrite check unavailable`, with the day count:
-    a rewrite would otherwise go unseen.
+    sends one Sentry warning, `nightly rewrite check unavailable`, with the day count
+    (`days`) and why the days went unchecked (`reasons`): each distinct reason once, in
+    the order first met. A reason is a failed probe's `_error_text` (a TapeDownloadError's
+    kind and detail, any other exception's class name alone, never its text or a URL),
+    `_NO_ETAG` or `_NO_PROBE_BUDGET`. A rewrite would otherwise go unseen, and without the
+    reasons the warning cannot say what is wrong.
     """
     window = sorted((d for d in landed if d <= last_session), reverse=True)
     etagged = [d for d in window[:REWRITE_RECHECK_DAYS] if landed[d].get("source-etag")]
     changed: list[date] = []
     compared = 0
+    # A dict is the ordered set: each distinct reason once, in the order first met.
+    reasons: dict[str, None] = {}
     for i, day in enumerate(etagged):
         if deadline - monotonic() < PROBE_BUDGET_SECONDS:
             log.warning(
@@ -146,13 +158,17 @@ def rewritten_days(
                 " %d day(s) not probed",
                 len(etagged) - i,
             )
+            reasons[_NO_PROBE_BUDGET] = None
             break
         try:
             etag = probe_source(day, api_key).etag
         except Exception as exc:
-            log.warning("rewrite check %s skipped: probe failed (%s)", day, _error_text(exc))
+            reason = _error_text(exc)
+            reasons[reason] = None
+            log.warning("rewrite check %s skipped: probe failed (%s)", day, reason)
             continue
         if etag is None:
+            reasons[_NO_ETAG] = None
             log.warning("rewrite check %s skipped: probe returned no ETag", day)
             continue
         compared += 1
@@ -161,7 +177,9 @@ def rewritten_days(
     if etagged and compared == 0:
         log.warning("rewrite check unavailable: none of %d day(s) compared", len(etagged))
         sentry_sdk.capture_message(
-            "nightly rewrite check unavailable", level="warning", extras={"days": len(etagged)}
+            "nightly rewrite check unavailable",
+            level="warning",
+            extras={"days": len(etagged), "reasons": list(reasons)},
         )
     return changed
 
@@ -563,8 +581,9 @@ def _remove(work: Path) -> str | None:
 
 
 def _error_text(exc: Exception) -> str:
-    """What a log line may say of `exc`: a TapeDownloadError's kind and detail (log-safe by
-    contract, so the cause of a failed probe shows), any other exception's class name alone."""
+    """What a log line or the rewrite-check warning may say of `exc`: a TapeDownloadError's
+    kind and detail (log-safe by contract, so the cause of a failed probe shows), any other
+    exception's class name alone."""
     if isinstance(exc, TapeDownloadError):
         return f"{exc.kind}: {exc.detail}"
     return type(exc).__name__
