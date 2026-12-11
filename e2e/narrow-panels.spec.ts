@@ -300,6 +300,22 @@ async function expectInsideViewport(card: Locator, width: number) {
   if (box) expect(box.x + box.width).toBeLessThanOrEqual(width + 0.5);
 }
 
+type Box = { x: number; y: number; width: number; height: number };
+
+/**
+ * An element is as wide and as tall as it was, so a text swap rewrapped
+ * nothing. Its position is not compared: a click scrolls it into view.
+ */
+async function expectSameSize(control: Locator, before: Box | null) {
+  const after = await control.boundingBox();
+  expect(before, 'box measured before').not.toBeNull();
+  expect(after, 'box measured after').not.toBeNull();
+  if (before && after) {
+    expect(after.width).toBeCloseTo(before.width, 0);
+    expect(after.height).toBeCloseTo(before.height, 0);
+  }
+}
+
 /** Names every element inside `card` that ends past the card's right edge. */
 async function expectNothingPastRightEdge(card: Locator) {
   const offenders = await card.evaluate((el) => {
@@ -445,6 +461,30 @@ test.describe('The level ladder on a phone', () => {
       await expectTouchTarget(
         ladder.getByRole('button', { name: 'Refresh positions' }),
       );
+
+      // Press it. The CSV answers with the same legs and the same minute, so
+      // nothing on the ladder changes: the button says it checked, and both it
+      // and the header text stay the size they were (no rewrap). The
+      // confirmation holds a screen reader's sr-only copy (absolute), so the
+      // ladder and the page are measured while it shows.
+      const refresh = ladder.getByRole('button');
+      const header = page.getByTestId('level-ladder-header');
+      const buttonBefore = await refresh.boundingBox();
+      const headerBefore = await header.boundingBox();
+      await refresh.click();
+      await expect(refresh).toHaveAccessibleName('Positions checked');
+      await expectSameSize(refresh, buttonBefore);
+      await expectSameSize(header, headerBefore);
+      await expectTouchTarget(refresh);
+      await expectInsideViewport(ladder, width);
+      await expectNothingPastRightEdge(ladder);
+      await expectNoSidewaysScroll(page);
+      // And it goes back by itself, to the same size
+      await expect(refresh).toHaveAccessibleName('Refresh positions', {
+        timeout: 8000,
+      });
+      await expectSameSize(refresh, buttonBefore);
+      await expectSameSize(header, headerBefore);
 
       await expectInsideViewport(ladder, width);
       await expectNothingPastRightEdge(ladder);
