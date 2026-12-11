@@ -1100,3 +1100,46 @@ the text above does not say:
   `button:focus-visible` ring. The header text and the button wrap at 320 px
   (the text takes `min(14rem, 100%)` and the button drops under it), so
   neither widens the card.
+
+## As built, refresh confirmation (2026-12-11)
+
+The owner asked that "Refresh positions" show it worked. With a paperMoney CSV
+the header's time is the upload's and the strikes are usually the same legs,
+so a press changed nothing on screen. Where `useOpenShortStrikes` and
+`LevelLadder` do it:
+
+- **The hook's `refreshed: boolean`.** True for `REFRESH_CONFIRM_MS` (5 s,
+  exported beside `LADDER_POSITIONS_POLL_MS`) after a good answer lands for a
+  read the trader pressed for. `refresh()` alone arms it; the minute poll
+  has a callback of its own, and neither it nor the enable-edge read ever sets
+  it.
+- **A press waits for the newest read, whichever it is.** A poll that
+  overtakes a press aborts the press's read (unchanged), and the poll's good
+  answer confirms the press. An abandoned read never confirms and never ends
+  the wait. Any failed newest read (a status, no response, a body that is not
+  JSON or fails the schema) ends it, so a good poll after a failed press
+  confirms nothing: "Open positions unavailable" already says it failed.
+- **A new press drops the confirmation at once**; its good answer brings it
+  back for a full `REFRESH_CONFIRM_MS`, the old timer cleared. `enabled`
+  turning false (and unmount) drops the wait, the confirmation and its timer.
+- **The button.** While `refreshed` it reads "Positions checked" ("checked",
+  not "updated": a re-read often finds the same legs), then "Refresh
+  positions" again. It is the same node, so keyboard focus stays, and it stays
+  pressable. Both labels sit in one grid cell (`grid`, `place-items-center`),
+  the one not showing `invisible` and `aria-hidden`: the button is always as
+  wide as the longer label, so its box and the header never change between
+  the two. The visible text is the accessible name; no `aria-label`.
+- **A screen reader.** While `refreshed`, the `role="status"` region that
+  already holds the unavailable line also holds an sr-only "Positions
+  checked"; no second live region. The sr-only span is `position: absolute`;
+  no ancestor of the ladder card is an unpositioned scroller (SectionBox,
+  GexbotSection's column, the panel router and App's `main` set no overflow),
+  so it sits at its static position inside the card and can't widen the page.
+  `e2e/narrow-panels.spec.ts` measures the card, the page and the button's box
+  at 375 and 320 px while the confirmation shows.
+- **Gate.** Nothing shows while `isOwner && marketOpen` is false, as for
+  everything else the hook returns.
+- **Left alone.** A poll that fails inside the five seconds after a press
+  leaves the button reading "Positions checked" beside the "Open positions
+  unavailable" line (the rulings end the wait on a failure; they do not drop a
+  confirmation already showing).
