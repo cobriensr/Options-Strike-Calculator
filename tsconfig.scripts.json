@@ -173,6 +173,9 @@
     "scripts/_lib/index-candle-history-args.ts",
     "scripts/_lib/index-candle-history-args.test.ts",
     "scripts/_lib/index-candle-history.test.ts",
-    "scripts/_lib/index-candle-history-cli.test.ts"
+    "scripts/_lib/index-candle-history-cli.test.ts",
+    "scripts/_lib/etf-candle-rows.ts",
+    "scripts/_lib/etf-candle-refresh.ts",
+    "scripts/_lib/etf-candle-refresh.test.ts"
   ]
 }

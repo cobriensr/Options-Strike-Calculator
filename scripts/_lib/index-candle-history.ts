@@ -13,8 +13,9 @@
  *                    the manifest, both read back, before any write.
  *   the commit       `commitManifest`: the manifest rewritten committed.
  *   the undo         `undoHistory`: the backed-up rows put back, the minutes
- *                    the run inserted deleted. It works the same on a manifest
- *                    that never got committed.
+ *                    the run inserted deleted (an h5 run's ETF bars first, in
+ *                    etf_candles_1m, then its index rows). It works the same
+ *                    on a manifest that never got committed.
  *   changed days     `changedDays`: what the rebuilds downstream must redo.
  *
  * The flags and the usage text are in index-candle-history-args.ts.
@@ -59,6 +60,11 @@ import {
   marketHoursRefusal,
 } from './backfill-cli.mjs';
 import { backupDirFromGit } from './backup-dir-from-git.mjs';
+import {
+  deleteEtfMinutes,
+  loadEtfUndoPlan,
+  restoreEtfRows,
+} from './etf-candle-rows.js';
 import { isIsoDate, type HistoryKind } from './index-candle-history-args.js';
 import {
   parseBackupText,
@@ -90,11 +96,11 @@ export const CLIP_FENCE = "index_candles_1m.source = 'etf_fit'";
 
 /**
  * The kinds whose manifest backs up index_candles_1m rows, which the undo puts
- * back through `writeIndexRows`. H5 and the classification add an undo of their
- * own (plan Tasks 5 and 7), so until then they are refused like any unknown
- * kind.
+ * back through `writeIndexRows`. H5's manifest also names an ETF backup, which
+ * the undo restores first (`loadEtfUndoPlan`). The classification adds an undo
+ * of its own (plan Task 7), so until then it is refused like any unknown kind.
  */
-const INDEX_ROW_KINDS: ReadonlySet<string> = new Set(['h1', 'h2', 'h4']);
+const INDEX_ROW_KINDS: ReadonlySet<string> = new Set(['h1', 'h2', 'h4', 'h5']);
 
 const STORED_SYMBOLS: readonly string[] = INDEX_SYMBOLS.map((s) => s.stored);
 const SOURCES: ReadonlySet<string> = new Set<BarSource>([
@@ -482,6 +488,18 @@ export interface UndoReport {
   restored: number;
   /** Rows the undo deleted (0 in a dry run). */
   removed: number;
+  /** An h5 run's ETF side, which the undo does before the index rows; absent for the other kinds. */
+  etf?: {
+    ticker: string;
+    /** Backed-up ETF bars the undo puts back. */
+    backedUp: number;
+    /** Minutes the run inserted into etf_candles_1m, which the undo deletes. */
+    inserted: number;
+    /** ETF bars the undo changed (0 in a dry run). Bars already as backed up are left. */
+    restored: number;
+    /** ETF bars the undo deleted (0 in a dry run). */
+    removed: number;
+  };
 }
 
 function requiredText(row: BackupRow, column: keyof BackupRow): string {
@@ -584,8 +602,17 @@ async function loadBackedUp(
  * older run's undo took away. This function checks neither, so that a retry of
  * an undo that failed part-way works; `runUndo` checks both.
  *
- * Refuses a kind it does not know (`h5` and `classify` until their tasks add an
- * undo), and a backup file that does not match its manifest, before any write.
+ * An h5 run also changed etf_candles_1m, so its undo does that side first: the
+ * backed-up ETF bars put back (`restoreEtfRows`: the five values, never `id`
+ * or `inserted_at`), then the ETF minutes the run inserted deleted, and only
+ * then the index rows as above. Each of the four writes is its own step, so a
+ * failure after the first is finished by running the undo again, and each
+ * error says which steps are done. Both backup files and the manifest's H5
+ * fields (`etfTicker`, `etfBackup`, `etfInsertedMinutes`) are checked before
+ * any write, a dry run included.
+ *
+ * Refuses a kind it does not know (`classify` until its task adds an undo), and
+ * a backup file that does not match its manifest, before any write.
  */
 export async function undoHistory(
   sql: Sql,
@@ -600,6 +627,10 @@ export async function undoHistory(
   }
   const backedUp = await loadBackedUp(manifest, manifestFile);
   const restore = backedUp.map(toHistoryRow);
+  const etfPlan =
+    manifest.kind === 'h5'
+      ? await loadEtfUndoPlan(manifest, manifestFile)
+      : null;
   const report: UndoReport = {
     manifestFile,
     kind: manifest.kind,
@@ -611,13 +642,52 @@ export async function undoHistory(
     inserted: manifest.insertedMinutes.length,
     restored: 0,
     removed: 0,
+    ...(etfPlan === null
+      ? {}
+      : {
+          etf: {
+            ticker: etfPlan.ticker,
+            backedUp: etfPlan.backedUp.length,
+            inserted: etfPlan.inserted.length,
+            restored: 0,
+            removed: 0,
+          },
+        }),
   };
   if (!apply) return report;
 
-  const written = await writeIndexRows(sql, restore, {
-    fence: 'TRUE', // unfenced: the undo puts back whatever the run replaced
-    writer: HISTORY_WRITERS.undo,
-  });
+  if (etfPlan !== null && report.etf !== undefined) {
+    // Nothing is changed yet, so a rejected restore needs no note: it is atomic.
+    const put = await restoreEtfRows(sql, etfPlan.backedUp);
+    report.etf.restored = put.inserted + put.updated;
+    try {
+      report.etf.removed = await deleteEtfMinutes(
+        sql,
+        etfPlan.ticker,
+        etfPlan.inserted,
+      );
+    } catch (err) {
+      throw new Error(
+        `undo of ${manifestFile}: the backed-up ETF bars are restored, but the inserted ETF bars are not yet removed ` +
+          `(${err instanceof Error ? err.message : String(err)}). Run the undo again.`,
+        { cause: err },
+      );
+    }
+  }
+  let written: { inserted: number; updated: number };
+  try {
+    written = await writeIndexRows(sql, restore, {
+      fence: 'TRUE', // unfenced: the undo puts back whatever the run replaced
+      writer: HISTORY_WRITERS.undo,
+    });
+  } catch (err) {
+    if (report.etf === undefined) throw err;
+    throw new Error(
+      `undo of ${manifestFile}: the ETF bars are put back and the inserted ETF bars removed, but the index rows are not yet restored ` +
+        `(${err instanceof Error ? err.message : String(err)}). Run the undo again.`,
+      { cause: err },
+    );
+  }
   report.restored = written.inserted + written.updated;
   try {
     report.removed = await deleteInserted(sql, manifest);
@@ -784,16 +854,30 @@ export interface CommandResult {
 }
 
 function undoLines(report: UndoReport): string[] {
-  const { symbol, date, kind, committed, apply } = report;
+  const { symbol, date, kind, committed, apply, etf } = report;
   const lines = [
     `${symbol} ${date}: undo of a ${committed ? 'committed' : 'not committed'} ${kind} run` +
       (apply ? '' : ' (DRY RUN: nothing written)'),
-    `  restore ${report.backedUp} backed-up rows, delete ${report.inserted} inserted minutes`,
   ];
+  if (etf !== undefined) {
+    lines.push(
+      `  restore ${etf.backedUp} backed-up ${etf.ticker} bar(s), delete ${etf.inserted} inserted ${etf.ticker} bar(s)`,
+    );
+  }
   lines.push(
-    apply
-      ? `  restored ${report.restored} changed rows, removed ${report.removed} inserted minutes`
-      : 'DRY RUN: nothing written. Re-run with --apply to undo.',
+    `  restore ${report.backedUp} backed-up rows, delete ${report.inserted} inserted minutes`,
+  );
+  if (!apply) {
+    lines.push('DRY RUN: nothing written. Re-run with --apply to undo.');
+    return lines;
+  }
+  if (etf !== undefined) {
+    lines.push(
+      `  restored ${etf.restored} changed ${etf.ticker} bar(s), removed ${etf.removed} inserted ${etf.ticker} bar(s)`,
+    );
+  }
+  lines.push(
+    `  restored ${report.restored} changed rows, removed ${report.removed} inserted minutes`,
   );
   return lines;
 }

@@ -1023,7 +1023,7 @@ describe('undoHistory', () => {
     });
     const manifest = readManifest(manifestFile);
     // A kind no task has added yet, and one that is not a kind at all.
-    for (const kind of ['classify', 'h5', 'h9']) {
+    for (const kind of ['classify', 'h9']) {
       writeFileSync(manifestFile, JSON.stringify({ ...manifest, kind }));
       for (const apply of [false, true]) {
         await expect(undoHistory(sql, manifestFile, { apply })).rejects.toThrow(
