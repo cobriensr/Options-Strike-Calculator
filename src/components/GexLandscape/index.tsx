@@ -351,10 +351,15 @@ const GexLandscape = memo(function GexLandscape({
   // early, then see the same strikes under the new minute, find nothing added
   // and clear NEW. `timestamps` is the hook's own, from the response `strikes`
   // came from. A scrub pin is the minute the scrubbed response was asked for.
-  // One gap remains: when the pin changes or ends, the strikes are still the
-  // previous response's until the fetch for the new `at` lands. The tracker
-  // then reads a set it already tracks under the new minute and finds nothing
-  // added, so the mismatch costs nothing.
+  // One gap remains, and the tracker relies on it: when a pin is set, the
+  // strikes are still the live response's until the fetch for `at` lands, so
+  // for that run the pin dates strikes that are not from that minute. The pin
+  // is older than the newest minute, and that older time is what marks the run
+  // as a scrub run: the live NEW and ANCHOR don't show through the scrub. Were
+  // this `timestamps.at(-1)` while a pin is set, the run would look like the
+  // live snapshot already shown and keep them up (a panel test pins it). When
+  // the pin ends, the scrubbed response stays stored until the live one lands;
+  // the tracker knows it by `fromScrub`, not by this time.
   const trackerTimestamp = scrubTimestamp ?? timestamps.at(-1) ?? null;
 
   // Track Top 5 composition across polls so the trader gets a chime on
@@ -362,9 +367,11 @@ const GexLandscape = memo(function GexLandscape({
   // which one just entered. Reset the tracker on date change so a new
   // session starts with a clean slate. `fromScrub` marks strikes fetched for a
   // scrub pin: `isLive` is true as soon as the pin clears, but the strikes are
-  // the scrubbed response's until the live one lands. The chime compares the
-  // live Top 5 with the last live one, so the return from a scrub rings only
-  // for a strike that wasn't in it.
+  // the scrubbed response's until the live one lands. A scrub leaves no trace
+  // on the live pills: back on live, the chime, NEW and ANCHOR are what the
+  // live Top 5 would have shown had the polls paused for the scrub (a strike
+  // that wasn't in the last live Top 5 rings and is NEW; the ANCHOR is the one
+  // held since before the scrub). While scrubbed there is no ANCHOR.
   const { justEntered, oldestStrike } = useTopStrikesTracker({
     topFive,
     timestamp: trackerTimestamp,

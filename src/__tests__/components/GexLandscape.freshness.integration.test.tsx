@@ -18,6 +18,8 @@
  *      commit after the strikes arrive, so the tracker once saw each poll's
  *      new strikes under the previous poll's minute, then again under the new
  *      one: NEW never showed and ANCHOR landed late or on the wrong strike.
+ *   6. A scrub leaves no trace on the live pills: no ANCHOR while scrubbed, and
+ *      back on live the pills a scrub left are what a pause would have left.
  */
 
 import { Profiler } from 'react';
@@ -455,6 +457,16 @@ describe('GexLandscape with the real data hook: the Top 5 pills', () => {
         return Number(label.replaceAll(',', ''));
       });
 
+  /** The strikes the Top 5 table lists, in row order. */
+  const listed = (): number[] =>
+    within(top5Panel())
+      .queryAllByRole('listitem')
+      .map((el) =>
+        Number(
+          (el.querySelector('span')?.textContent ?? '').replaceAll(',', ''),
+        ),
+      );
+
   /**
    * Wait until `minute` has been mirrored into the capture-minute select, which
    * is the panel's last commit for a response, then let React finish. A DOM
@@ -613,10 +625,75 @@ describe('GexLandscape with the real data hook: the Top 5 pills', () => {
     await waitFor(() => expect(pilled('New')).toEqual([6010]), ASYNC);
     expect(screen.getByText('SCRUBBED')).toBeDefined();
     expect(chimes).toBe(1);
-    // The scrubbed strikes are dated with the minute that was asked for, not
-    // the day's newest: 6010 came back at the same minute the strikes held
-    // there were first seen, so none of them is older than the rest.
+    // A scrubbed Top 5 has no ANCHOR: the tracker knows only the minutes it has
+    // seen, so it can't say which strike anchored at a past minute. The test
+    // below pins the run before the scrubbed reply lands.
     expect(pilled('Anchor')).toEqual([]);
+  });
+
+  it('shows no ANCHOR the moment a pin is set, while the scrubbed fetch is still pending', async () => {
+    await loadOnTop5(() => reply(0, GAMMA_A));
+    await pollTo(1, () => reply(1, GAMMA_B));
+    expect(pilled('New')).toEqual([5990]);
+    expect(pilled('Anchor')).toHaveLength(1);
+
+    // The scrubbed fetch never lands: the strikes are still the live ones, and
+    // `trackerTimestamp` is the pin minute, older than the newest. If it were
+    // the newest again, this run would look like the live snapshot already
+    // shown and keep its NEW and ANCHOR up through the scrub.
+    const live = reply(1, GAMMA_B);
+    const fetchSpy = stubFetch((url) =>
+      url.includes('at=')
+        ? new Promise<Response>(() => undefined)
+        : jsonResponse(live),
+    );
+    await waitFor(
+      () => expect(screen.getByLabelText('Previous snapshot')).toBeEnabled(),
+      ASYNC,
+    );
+    fireEvent.click(screen.getByLabelText('Previous snapshot'));
+
+    expect(
+      fetchSpy.mock.calls.some(([input]) => String(input).includes('at=')),
+    ).toBe(true);
+    expect(pilled('Anchor')).toEqual([]);
+    expect(pilled('New')).toEqual([]);
+  });
+
+  it('shows no ANCHOR for a scrubbed Top 5 that lacks it, and the same ANCHOR once live again', async () => {
+    await loadOnTop5(() => reply(0, GAMMA_A));
+    await pollTo(1, () => reply(1, GAMMA_B));
+    const [anchor] = pilled('Anchor');
+    expect(HELD_FROM_A_TO_B).toContain(anchor);
+    expect(chimes).toBe(1);
+
+    // The scrubbed minute is A's Top 5 with the ANCHOR strike's gamma zeroed, so
+    // that strike is not listed there.
+    const live = reply(1, GAMMA_B);
+    const scrubbed = {
+      ...reply(0, { ...GAMMA_A, [anchor!]: 0 }),
+      availableMinutes: live.availableMinutes,
+    };
+    next = (url) => (url.includes('at=') ? scrubbed : live);
+    await waitFor(
+      () => expect(screen.getByLabelText('Previous snapshot')).toBeEnabled(),
+      ASYNC,
+    );
+    fireEvent.click(screen.getByLabelText('Previous snapshot'));
+    await waitFor(() => expect(listed()).not.toContain(anchor), ASYNC);
+    expect(screen.getByText('SCRUBBED')).toBeDefined();
+    expect(pilled('Anchor')).toEqual([]);
+
+    // Back on live, the reply is the same snapshot the owner left: the ANCHOR is
+    // the one held since before the scrub, not a strike re-stamped by it. Wait
+    // on that pill: the run after the pin clears shows none.
+    fireEvent.click(screen.getByLabelText('Resume live'));
+    await waitFor(() => expect(pilled('Anchor')).toEqual([anchor]), ASYNC);
+    await flushReact();
+    expect(screen.queryByText('SCRUBBED')).toBeNull();
+    expect(listed()).toContain(anchor);
+    expect(pilled('New')).toEqual([5990]);
+    expect(chimes).toBe(1);
   });
 
   it('stays silent when a scrub ends on a Top 5 that already rang, then rings once for the next change', async () => {
@@ -692,6 +769,9 @@ describe('GexLandscape with the real data hook: the Top 5 pills', () => {
     await flushReact();
     expect(screen.queryByText('SCRUBBED')).toBeNull();
     expect(chimes).toBe(2);
+    // NEW marks the strike that rang and no other: 5990, also absent from the
+    // scrubbed A, entered before the scrub and already rang.
+    expect(pilled('New')).toEqual([6005]);
   });
 
   it('starts a new baseline at the 8:30 AM CT open after a closed session: no chime, no NEW, no ANCHOR', async () => {

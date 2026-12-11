@@ -12,23 +12,24 @@
  * redirected without the trader staring at the panel.
  *
  * Behavior:
- *   - Records first-seen snapshot timestamp per strike in a ref.
+ *   - Records, for live Top 5s only, the snapshot each strike first entered
+ *     (see "Live runs and scrub runs" below).
  *   - Skips the chime on the first observed snapshot (no baseline to
  *     compare against, otherwise every page load would ding).
  *   - Treats an empty Top 5 as a gap in the data, not a set: a capture that
  *     can't be read or the open before the first capture leaves the tracked
- *     set, the first-seen times and the returned state as they were. When
- *     strikes come back, only a real membership change chimes. A first
- *     snapshot that is empty has no baseline yet, so the first set to follow
- *     is the baseline.
+ *     set, the live pill state, the first-seen times and the returned state
+ *     as they were. When strikes come back, only a real membership change
+ *     chimes. A first snapshot that is empty has no baseline yet, so the first
+ *     set to follow is the baseline.
  *   - Starts a new baseline when the snapshot's ET date differs from the last
- *     tracked snapshot's (for the chime: from the last live Top 5's). After the
- *     close the panel keeps showing the last session's strikes, so a tab left
- *     open overnight tracks yesterday's closing set; today's first capture
- *     must not chime against it, nor let a strike carried over from yesterday
- *     take the ANCHOR ("longest this session"). `resetKey` can't do this: it
- *     rolls at ET midnight, hours before the open, while yesterday's strikes
- *     are still showing.
+ *     live snapshot's (for a scrub run's NEW: from the last tracked
+ *     snapshot's). After the close the panel keeps showing the last session's
+ *     strikes, so a tab left open overnight tracks yesterday's closing set;
+ *     today's first capture must not chime against it, nor let a strike
+ *     carried over from yesterday take the ANCHOR ("longest this session").
+ *     `resetKey` can't do this: it rolls at ET midnight, hours before the open,
+ *     while yesterday's strikes are still showing.
  *   - Honors `muted` and `isLive` — historical scrubbing never chimes.
  *   - Rings on the return from a scrub only for a change the trader hasn't
  *     heard: a strike that wasn't in the last live Top 5. The chime has its
@@ -42,16 +43,15 @@
  *     `isLive` and not `muted`, and then becomes the baseline whether or not it
  *     rang. Without a scrub the baseline is the last tracked Top 5, so
  *     ordinary chimes are unchanged. The check and the store run for every
- *     non-empty Top 5, before the early return for a snapshot already read (a
- *     live response that repeats the scrubbed strikes under the same minute is
- *     one, and may still carry a change from the last live Top 5). An empty
- *     Top 5 leaves the baseline alone, and a `resetKey` change clears it. NEW
- *     and ANCHOR are unaffected: they still mark what differs from the
- *     scrubbed minute, so for that one capture the chime and NEW can disagree.
- *   - Only a new snapshot changes the pills. A re-run with the same strikes
- *     and the same `timestamp` (the user muted the chime, or the panel went
- *     from live to closed) leaves `justEntered` and `oldestStrike` alone, so
- *     NEW stays up until the next snapshot.
+ *     non-empty Top 5, ahead of the pill logic. An empty Top 5 leaves the
+ *     baseline alone, and a `resetKey` change clears it. On a new live
+ *     snapshot NEW is the same set the chime compared, so the two agree.
+ *   - Leaves no trace of a scrub on the live pills. Back on live, NEW and
+ *     ANCHOR are what they would have been had the panel's polls paused for
+ *     the scrub: the panel does not poll while a pin is set, so a strike that
+ *     entered during the scrub is NEW on the return, and one that left and
+ *     came back keeps its first-seen time (and can keep the ANCHOR). See
+ *     "Live runs and scrub runs".
  *   - Resets all state when `resetKey` changes (pass `selectedDate` so
  *     scrubbing to a different day starts fresh).
  *   - Returns `justEntered` (strikes added this tick, for NEW pills) and
@@ -59,13 +59,41 @@
  *     null / empty when the set is still at its session baseline — a
  *     single distinct "oldest" only surfaces once drift has occurred.
  *
+ * Live runs and scrub runs. A live run has `fromScrub` false and a timestamp no
+ * older than the last live run's. Every other run is a scrub run: a scrubbed
+ * response (`fromScrub` true); the run after the pin clears, whose strikes are
+ * still the scrubbed response's (`fromScrub` true, and its timestamp is no
+ * guide: `fromScrub` decides); and the run after a pin is set, whose strikes
+ * are still the live response's (`fromScrub` false) but whose timestamp is the
+ * older pin minute. An empty Top 5 or an unusable timestamp is a gap for both.
+ *   - The live pill state is kept by live runs only: the last live Top 5, its
+ *     time and ET date, the first-seen times, and the NEW set and ANCHOR the
+ *     last live run produced.
+ *   - A live run on a new snapshot (another timestamp or other strikes)
+ *     compares with the last live Top 5 and stores the result. With no last
+ *     live Top 5, or one from another ET date, it is a baseline. A live run on
+ *     the same snapshot as the last live run (a mute, a click out of the live
+ *     view, the return to the minute the owner left) shows the stored NEW (the
+ *     same Set) and ANCHOR.
+ *   - A scrub run never reads or writes the live pill state. It shows NEW
+ *     against the last tracked Top 5, live or scrubbed (the early return for a
+ *     snapshot already read included), and no ANCHOR: the tracker knows only
+ *     the minutes it has seen, so it can't say which strike anchored at a
+ *     past minute.
+ *   - The last tracked Top 5 (what a scrub run compares with) is updated by
+ *     every non-gap run of either kind, the live run on the same snapshot
+ *     included. Otherwise the next pin would compare with a scrubbed minute
+ *     and show a stale NEW.
+ *
  * The caller must hand in a `timestamp` that belongs to the same response as
  * `topFive`. A timestamp that lags the strikes by a render dates a newcomer a
  * poll early, and the re-run once the timestamp catches up finds nothing
- * added and clears NEW. The one exception is a scrub step: when the pin changes
- * or ends, the strikes are the previous response's until the fetch for the new
- * pin lands. That run reads a set already tracked under the new minute, finds
- * nothing added, and costs nothing.
+ * added and clears NEW. The one exception is a pin being set: the strikes are
+ * the live response's until the fetch for the pin lands, and the timestamp is
+ * the pin minute, older than the last live one. That older timestamp is what
+ * makes the run a scrub run, so the live pills don't show through the scrub.
+ * When the pin ends or moves, `fromScrub` marks the scrubbed strikes still
+ * showing.
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -75,16 +103,22 @@ import { getETDateStr } from '../utils/timezone';
 export interface UseTopStrikesTrackerInput {
   /** Current Top 5 (caller computes; order doesn't matter for this hook). */
   topFive: GexStrikeLevel[];
-  /** ISO timestamp of the snapshot `topFive` came from, never an older one. */
+  /**
+   * ISO timestamp of the snapshot `topFive` came from. A live Top 5 is never
+   * dated older than the last live one; the one older timestamp is the pin
+   * minute on the run after a pin is set, while the strikes are still the live
+   * response's. That older timestamp is what marks the run as a scrub run.
+   */
   timestamp: string | null;
   /** False during historical scrub — suppresses the chime. */
   isLive: boolean;
   /**
    * True when `topFive` came from a response fetched for a scrub pin. Not the
    * same as `!isLive`: it stays true after the pin clears, until the live
-   * response lands. Such a Top 5 never chimes and doesn't move the chime's
-   * baseline (the last live Top 5), so the live one after it rings only for a
-   * strike that wasn't in that baseline.
+   * response lands. Such a Top 5 never chimes, doesn't move the chime's
+   * baseline (the last live Top 5) and doesn't touch the live NEW and ANCHOR,
+   * so the live one after it rings only for a strike that wasn't in that
+   * baseline and shows the pills the live Top 5 would have shown with no scrub.
    */
   fromScrub: boolean;
   /** When true, the chime never fires. */
@@ -157,15 +191,106 @@ function hasStrikeNotIn(
   return false;
 }
 
+/** The strikes of `current` that `known` doesn't hold, in `current`'s order. */
+function strikesNotIn(
+  current: ReadonlySet<number>,
+  known: ReadonlySet<number>,
+): Set<number> {
+  const added = new Set<number>();
+  for (const strike of current) {
+    if (!known.has(strike)) added.add(strike);
+  }
+  return added;
+}
+
+/**
+ * Never replace an empty Set with another empty one. A snapshot with a new
+ * timestamp and the same strikes adds nothing, and a new empty Set would
+ * re-render the panel for no change; returning `prev` bails out. This is only a
+ * saved render: what stops a re-run from looping is the early return for a
+ * snapshot already read.
+ */
+function keepEmpty(prev: Set<number>, next: Set<number>): Set<number> {
+  return next.size === 0 && prev.size === 0 ? prev : next;
+}
+
+/**
+ * What the last live run produced and what it was built from. Only live runs
+ * read or write it (see "Live runs and scrub runs" in the header).
+ */
+interface LivePills {
+  strikes: ReadonlySet<number>;
+  snapMs: number;
+  date: string;
+  /** strike → ms of the live snapshot it first entered Top 5 (current ones only). */
+  firstSeen: ReadonlyMap<number, number>;
+  justEntered: Set<number>;
+  oldest: number | null;
+}
+
+/**
+ * The live pills for a live Top 5. The same snapshot as the last live run
+ * (same minute, same strikes) returns `prev` itself, so its NEW is the same
+ * Set. Otherwise it is a baseline (NEW empty, first-seen times restarted) when
+ * there is no last live Top 5 or it is from another ET date; else NEW is the
+ * strikes not in the last live Top 5, strikes that left lose their first-seen
+ * time and newcomers are stamped with this snapshot's. The ANCHOR is the
+ * strike with the strictly earliest first-seen time (the first one in
+ * `strikes`' order on a tie), null when all are equal: no drift yet.
+ */
+function nextLivePills(
+  prev: LivePills | null,
+  strikes: ReadonlySet<number>,
+  snapMs: number,
+  date: string,
+): LivePills {
+  if (
+    prev !== null &&
+    prev.snapMs === snapMs &&
+    sameStrikes(prev.strikes, strikes)
+  ) {
+    return prev;
+  }
+  const known = prev !== null && prev.date === date ? prev : null;
+
+  const firstSeen = new Map<number, number>();
+  let minTs = Infinity;
+  let maxTs = -Infinity;
+  let minStrike: number | null = null;
+  for (const strike of strikes) {
+    const ts = known?.firstSeen.get(strike) ?? snapMs;
+    firstSeen.set(strike, ts);
+    if (ts < minTs) {
+      minTs = ts;
+      minStrike = strike;
+    }
+    if (ts > maxTs) maxTs = ts;
+  }
+
+  return {
+    strikes,
+    snapMs,
+    date,
+    firstSeen,
+    // Skip on baseline so the whole initial Top 5 doesn't flash as NEW.
+    justEntered:
+      known === null ? new Set() : strikesNotIn(strikes, known.strikes),
+    oldest: minTs < maxTs ? minStrike : null,
+  };
+}
+
 export function useTopStrikesTracker(
   input: UseTopStrikesTrackerInput,
 ): UseTopStrikesTrackerReturn {
   const { topFive, timestamp, isLive, fromScrub, muted, resetKey } = input;
 
-  // strike → ms of snapshot it first entered Top 5. Survives re-renders;
-  // pruned as strikes leave the set to keep memory bounded.
-  const firstSeenRef = useRef<Map<number, number>>(new Map());
-  // Previous observed Top 5 strike set; null = no baseline yet.
+  // The live pill state, kept by live runs only: the last live Top 5, its
+  // time and ET date, the first-seen times and the NEW and ANCHOR it produced.
+  // A scrub run never reads or writes it, so a scrub leaves no trace on the
+  // live pills. Null until the first live run.
+  const livePillsRef = useRef<LivePills | null>(null);
+  // The last tracked Top 5 of either kind, live or scrubbed: what a scrub run
+  // compares with. Null = no baseline yet.
   const prevSetRef = useRef<Set<number> | null>(null);
   // ET date of the last snapshot that was tracked (one with strikes); null
   // until there is one.
@@ -187,7 +312,7 @@ export function useTopStrikesTracker(
   // Reset tracking when the scrub date changes so firstSeen for today
   // isn't polluted by yesterday's snapshots (and vice versa).
   useEffect(() => {
-    firstSeenRef.current = new Map();
+    livePillsRef.current = null;
     prevSetRef.current = null;
     trackedTimestampRef.current = null;
     lastLiveRef.current = null;
@@ -212,13 +337,9 @@ export function useTopStrikesTracker(
     // from the same ET date. A scrubbed Top 5 neither rings nor moves that
     // baseline, so on the return from a scrub a strike the owner has already
     // heard stays silent and one that entered meanwhile rings. The check and
-    // the store both run before the early return below: that return compares
-    // with the last tracked Top 5, which can be a scrubbed one. A live response
-    // that repeats the scrubbed strikes under the minute already tracked returns
-    // there, with a change from the last live Top 5 not yet rung, and skipping
-    // the store would ring it again on every re-run (an unmute). The Top 5 is
-    // the baseline from here on, whether or not it rang. The empty Top 5 above
-    // returned without touching it.
+    // the store run for every non-empty Top 5, ahead of the pill logic below.
+    // The Top 5 is the baseline from here on, whether or not it rang. The empty
+    // Top 5 above returned without touching it.
     if (!fromScrub) {
       const lastLive = lastLiveRef.current;
       lastLiveRef.current = { strikes: currentSet, date: snapDate };
@@ -233,78 +354,53 @@ export function useTopStrikesTracker(
       }
     }
 
-    // Only a new snapshot changes the pills. `muted` and `isLive` are in the
-    // dependencies, so a click on mute re-runs this with the snapshot it has
-    // already read: nothing was added, and the NEW pills would be cleared the
-    // moment they showed. The strikes are compared as well as the timestamp,
-    // because a scrub step changes the strikes a beat after it changes the
-    // timestamp, and that second run is a snapshot.
-    const trackedSet = prevSetRef.current;
-    if (
-      trackedSet !== null &&
-      timestamp === trackedTimestampRef.current &&
-      sameStrikes(trackedSet, currentSet)
-    ) {
-      return;
-    }
-
-    // A new ET trading date is a new baseline for the pills, as a `resetKey`
-    // change is.
-    if (snapDate !== trackedDateRef.current) {
-      firstSeenRef.current = new Map();
-      prevSetRef.current = null;
-      trackedDateRef.current = snapDate;
-    }
-
-    // Prune strikes that left — unbounded growth would otherwise retain
-    // every strike ever seen across a multi-hour session.
-    for (const strike of firstSeenRef.current.keys()) {
-      if (!currentSet.has(strike)) firstSeenRef.current.delete(strike);
-    }
-    // Record first-seen for any newcomer (includes the baseline snapshot), and
-    // find the oldest and newest first-seen of the current set in the same pass.
-    // Oldest = strictly min firstSeenAt. Null when all are equal (no drift).
-    let minTs = Infinity;
-    let maxTs = -Infinity;
-    let minStrike: number | null = null;
-    for (const strike of currentSet) {
-      let ts = firstSeenRef.current.get(strike);
-      if (ts === undefined) {
-        ts = snapMs;
-        firstSeenRef.current.set(strike, ts);
+    // A live run: not from a scrub, and no older than the last live run. Only
+    // a live run reads or writes the live pill state. A pin just set is not
+    // one: its strikes are still the live response's, but dated with the pin
+    // minute, which is older than the last live minute (the panel never pins
+    // the newest). Were it a live run it would store that minute, and the
+    // return to the live snapshot would count as a new one with nothing new.
+    // Re-runs on the same snapshot (a mute, leaving the live view, the return
+    // to the minute the owner left) show the stored NEW and ANCHOR. This is
+    // not the scrub run's early return below, which compares with the last
+    // tracked Top 5 and so can swallow the first live Top 5 after a scrub.
+    const livePills = livePillsRef.current;
+    if (!fromScrub && (livePills === null || snapMs >= livePills.snapMs)) {
+      const next = nextLivePills(livePills, currentSet, snapMs, snapDate);
+      livePillsRef.current = next;
+      setJustEntered((prev) => keepEmpty(prev, next.justEntered));
+      setOldestStrike(next.oldest);
+    } else {
+      // A scrub run: NEW against the last tracked Top 5, live or scrubbed, and
+      // no ANCHOR. Only a new snapshot changes NEW. `muted` and `isLive` are
+      // in the dependencies, so a click on mute re-runs this with the snapshot
+      // it has already read: nothing was added, and the NEW pills would be
+      // cleared the moment they showed. The strikes are compared as well as
+      // the timestamp, because a scrub step changes the strikes a beat after
+      // it changes the timestamp, and that second run is a snapshot.
+      const trackedSet = prevSetRef.current;
+      if (
+        trackedSet !== null &&
+        timestamp === trackedTimestampRef.current &&
+        sameStrikes(trackedSet, currentSet)
+      ) {
+        return;
       }
-      if (ts < minTs) {
-        minTs = ts;
-        minStrike = strike;
-      }
-      if (ts > maxTs) maxTs = ts;
-    }
-    const nextOldest = minTs < maxTs ? minStrike : null;
-
-    const prevSet = prevSetRef.current;
-    const isBaseline = prevSet === null;
-
-    // Additions = in current, not in prev. Skip on baseline so the whole
-    // initial Top 5 doesn't flash as NEW.
-    const added = new Set<number>();
-    if (!isBaseline) {
-      for (const strike of currentSet) {
-        if (!prevSet.has(strike)) added.add(strike);
-      }
+      // A new ET trading date is a new baseline, as a `resetKey` change is.
+      const added =
+        trackedSet !== null && snapDate === trackedDateRef.current
+          ? strikesNotIn(currentSet, trackedSet)
+          : new Set<number>();
+      setJustEntered((prev) => keepEmpty(prev, added));
+      setOldestStrike(null);
     }
 
+    // Every non-gap run of either kind updates the last tracked Top 5, a live
+    // run on the same snapshot included: otherwise the next pin would compare
+    // with a scrubbed minute and show a stale NEW.
     prevSetRef.current = currentSet;
     trackedTimestampRef.current = timestamp;
-
-    // Never replace an empty Set with another empty one. A snapshot with a new
-    // timestamp and the same strikes adds nothing, and a new empty Set would
-    // re-render the panel for no change; returning `prev` bails out. This is
-    // only a saved render: what stops a re-run from looping is the early
-    // return above for the snapshot already read.
-    setJustEntered((prev) =>
-      added.size === 0 && prev.size === 0 ? prev : added,
-    );
-    setOldestStrike(nextOldest);
+    trackedDateRef.current = snapDate;
   }, [topFive, timestamp, isLive, fromScrub, muted]);
 
   return { justEntered, oldestStrike };
