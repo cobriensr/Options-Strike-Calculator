@@ -565,4 +565,54 @@ describe('populate-periscope-from-gexbot handler', () => {
 
     expect(res._json).toMatchObject({ status: 'partial', panelsWritten: 1 });
   });
+
+  it('names a JSON-null capture in the reported errors, reports partial, and still writes the other panels', async () => {
+    // raw_response is NOT NULL jsonb, which a JSON `null` satisfies. The
+    // decoder used to throw on it (TypeError), aborting the run with a 500
+    // before the vanna panel was read.
+    const freshTimestamp = new Date(MARKET_TIME.getTime() - 60_000);
+    const samplePayload = {
+      mini_contracts: [[7435, 0, 0, 100, [], 0, null]],
+    };
+    mockSql
+      .mockResolvedValueOnce([
+        { captured_at: freshTimestamp, raw_response: samplePayload },
+      ]) // SELECT gamma_zero
+      .mockResolvedValueOnce([{ strike: 7435 }]) // INSERT gamma
+      .mockResolvedValueOnce([
+        { captured_at: freshTimestamp, raw_response: null },
+      ]) // SELECT charm_zero: a JSON-null capture, so no INSERT
+      .mockResolvedValueOnce([
+        { captured_at: freshTimestamp, raw_response: samplePayload },
+      ]) // SELECT vanna_zero
+      .mockResolvedValueOnce([{ strike: 7435 }]); // INSERT vanna
+
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    const expectedErrors = ['charm_zero: no strikes decoded from payload'];
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      rows: 2,
+      panelsWritten: 2,
+      errors: expectedErrors,
+    });
+    // 3 SELECTs + the gamma and vanna INSERTs; none for the null charm row.
+    expect(mockSql).toHaveBeenCalledTimes(5);
+    expect(mockSentryException).not.toHaveBeenCalled();
+    expect(mockSentryMessage).toHaveBeenCalledTimes(1);
+    expect(mockSentryMessage).toHaveBeenCalledWith(
+      'populate-periscope-from-gexbot: 1 panel(s) failed',
+      expect.objectContaining({
+        level: 'warning',
+        fingerprint: ['populate-periscope-from-gexbot', 'panels-failed'],
+        extra: { errors: expectedErrors },
+      }),
+    );
+  });
 });

@@ -63,6 +63,20 @@ export interface DecodedStrikeWithHistory extends DecodedStrike {
 }
 
 /**
+ * Internal: the `mini_contracts` array of a stored capture, or `null` when
+ * there is none to read. `gexbot_api_capture.raw_response` is a NOT NULL
+ * jsonb column, and JSON `null` (or a string, or an array) satisfies that, so
+ * the payload is typed `unknown` and checked here rather than trusted. An
+ * array payload falls through to the `mini_contracts` check: it has no such
+ * property.
+ */
+function readMiniContracts(payload: unknown): unknown[] | null {
+  if (typeof payload !== 'object' || payload === null) return null;
+  const arr = (payload as GexbotStatePayload).mini_contracts;
+  return Array.isArray(arr) ? arr : null;
+}
+
+/**
  * Internal: a `mini_contracts` row passes the strike/value gates that
  * both decoders share. Returns the parsed strike + value, or `null` if
  * the row is malformed / sparse (caller should `continue`).
@@ -109,10 +123,13 @@ function readPrev(row: unknown[], idx: number): number | null {
  * Rows with non-numeric position-0 or position-3 are dropped — the
  * payload occasionally includes sparse rows for far-OTM strikes with
  * no classified flow.
+ *
+ * Returns `[]` for any payload that is not an object holding a
+ * `mini_contracts` array (see `readMiniContracts`).
  */
-export function decodeStrikes(payload: GexbotStatePayload): DecodedStrike[] {
-  const arr = payload.mini_contracts;
-  if (!Array.isArray(arr)) return [];
+export function decodeStrikes(payload: unknown): DecodedStrike[] {
+  const arr = readMiniContracts(payload);
+  if (arr == null) return [];
   const out: DecodedStrike[] = [];
   for (const row of arr) {
     const parsed = parseRowCore(row);
@@ -130,12 +147,15 @@ export function decodeStrikes(payload: GexbotStatePayload): DecodedStrike[] {
  * Position-4 can be absent, shorter than 3, or contain null / NaN
  * entries — each missing slot maps to `null`. Position-3 staying valid
  * is what keeps the row; we never drop a row purely on missing history.
+ *
+ * Returns `[]` for any payload that is not an object holding a
+ * `mini_contracts` array (see `readMiniContracts`).
  */
 export function decodeStrikesWithHistory(
-  payload: GexbotStatePayload,
+  payload: unknown,
 ): DecodedStrikeWithHistory[] {
-  const arr = payload.mini_contracts;
-  if (!Array.isArray(arr)) return [];
+  const arr = readMiniContracts(payload);
+  if (arr == null) return [];
   const out: DecodedStrikeWithHistory[] = [];
   for (const row of arr) {
     const parsed = parseRowCore(row);

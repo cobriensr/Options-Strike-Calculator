@@ -159,6 +159,28 @@ describe('decodeStrikesWithHistory', () => {
   });
 });
 
+// A `gexbot_api_capture.raw_response` is NOT NULL jsonb, and JSON `null` (or
+// any other non-object value) satisfies that. Both decoders must read such a
+// capture as "no strikes", not throw: a throw is a 500 from the panel
+// endpoints and aborts the Periscope cron's whole run.
+const NON_OBJECT_PAYLOADS: [string, unknown][] = [
+  ['null', null],
+  ['undefined', undefined],
+  ['a string', 'oops'],
+  ['an array', []],
+  ['an empty object', {}],
+  ['a non-array mini_contracts', { mini_contracts: 'oops' }],
+];
+
+describe.each([
+  ['decodeStrikes', decodeStrikes],
+  ['decodeStrikesWithHistory', decodeStrikesWithHistory],
+])('%s on a malformed payload', (_name, decode) => {
+  it.each(NON_OBJECT_PAYLOADS)('returns [] for %s', (_label, payload) => {
+    expect(decode(payload)).toEqual([]);
+  });
+});
+
 describe('decodeStrikeIvs', () => {
   it('lifts call IV (position 1) and put IV (position 2), strike unrounded', () => {
     const payload: GexbotStatePayload = {
