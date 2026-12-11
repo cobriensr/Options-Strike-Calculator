@@ -118,8 +118,8 @@ def old_etag(day: date) -> str:
     return f'"old-{day.isoformat()}"'
 
 
-def gcs_404(day: date) -> TapeDownloadError:
-    return TapeDownloadError("not_posted", day, "gcs-404", origin="gcs")
+def storage_404(day: date) -> TapeDownloadError:
+    return TapeDownloadError("not_posted", day, "storage-404", origin="storage")
 
 
 class FakeTape:
@@ -500,7 +500,7 @@ def _fail_put(store: R2Store, monkeypatch: pytest.MonkeyPatch) -> None:
     [
         pytest.param(
             lambda t, s, mp: t.download_error.update(
-                {LAST: TapeDownloadError("transient", LAST, "gcs-503 after 4 attempts")}
+                {LAST: TapeDownloadError("transient", LAST, "storage-503 after 4 attempts")}
             ),
             "transient",
             id="download",
@@ -546,8 +546,8 @@ def test_put_verify_error_fails_day(s3, store: R2Store, tape: FakeTape) -> None:
 
 
 def test_old_not_posted_marks_unavailable(s3, store: R2Store, tape: FakeTape) -> None:
-    """05-29 with last session 10-28: UW redirected and GCS had no object."""
-    tape.download_error[OLD] = gcs_404(OLD)
+    """05-29 with last session 10-28: UW redirected and its storage had no object."""
+    tape.download_error[OLD] = storage_404(OLD)
 
     outcome = land_day(OLD, store, API_KEY, [], last_session=LAST)
 
@@ -555,14 +555,14 @@ def test_old_not_posted_marks_unavailable(s3, store: R2Store, tape: FakeTape) ->
     assert store.unavailable() == {OLD}
     marker = json.loads(_body(s3, "fulltape/_unavailable/2026-05-29.json"))
     assert marker["date"] == "2026-05-29"
-    assert marker["reason"] == "not_posted: gcs-404"
+    assert marker["reason"] == "not_posted: storage-404"
     assert not (tape.work / "2026-05-29").exists()
 
 
 @pytest.mark.parametrize(
     ("origin", "detail"), [("uw", "not_posted uw"), (None, "not_posted unknown")]
 )
-def test_old_not_posted_not_from_gcs_fails_without_a_marker(
+def test_old_not_posted_not_from_storage_fails_without_a_marker(
     s3, store: R2Store, tape: FakeTape, origin: str | None, detail: str
 ) -> None:
     tape.download_error[OLD] = TapeDownloadError("not_posted", OLD, "uw-404", origin=origin)
@@ -573,7 +573,7 @@ def test_old_not_posted_not_from_gcs_fails_without_a_marker(
     assert store.unavailable() == set()
 
 
-@pytest.mark.parametrize("origin", ["gcs", "uw"])
+@pytest.mark.parametrize("origin", ["storage", "uw"])
 def test_recent_not_posted_is_not_marked_unavailable(
     s3, store: R2Store, tape: FakeTape, origin: str
 ) -> None:
@@ -600,7 +600,7 @@ def test_recent_not_posted_is_not_marked_unavailable(
 def test_not_posted_age_boundary(
     s3, store: R2Store, tape: FakeTape, day: date, status: str
 ) -> None:
-    tape.download_error[day] = gcs_404(day)
+    tape.download_error[day] = storage_404(day)
     outcome = land_day(day, store, API_KEY, [], last_session=LAST)
     assert outcome.status == status
     assert store.unavailable() == ({day} if status == "unavailable" else set())
@@ -738,18 +738,18 @@ def test_live_historic_403_end_to_end(
 def test_other_download_errors_fail_with_kind(
     s3, store: R2Store, tape: FakeTape, kind: str
 ) -> None:
-    tape.download_error[OLD] = TapeDownloadError(kind, OLD, "gcs-500", origin="gcs")
+    tape.download_error[OLD] = TapeDownloadError(kind, OLD, "storage-500", origin="storage")
     outcome = land_day(OLD, store, API_KEY, [], last_session=LAST)
     assert outcome == DayOutcome(OLD, "failed", kind, None, ())
     assert store.unavailable() == set()
 
 
 def test_mark_unavailable_failure_fails_day(s3, store: R2Store, tape: FakeTape) -> None:
-    tape.download_error[OLD] = gcs_404(OLD)
+    tape.download_error[OLD] = storage_404(OLD)
     err = ClientError({"Error": {"Code": "500", "Message": "boom"}}, "PutObject")
     with patch.object(store, "mark_unavailable", autospec=True, side_effect=err) as mark:
         outcome = land_day(OLD, store, API_KEY, [], last_session=LAST)
-    mark.assert_called_once_with(OLD, "not_posted: gcs-404")
+    mark.assert_called_once_with(OLD, "not_posted: storage-404")
     assert outcome == DayOutcome(OLD, "failed", "ClientError", None, (), reason="500")
 
 
@@ -793,7 +793,7 @@ def test_reland_supersedes_right_before_the_put(
     [
         pytest.param(
             lambda t: t.download_error.update(
-                {LAST: TapeDownloadError("transient", LAST, "gcs-503 after 4 attempts")}
+                {LAST: TapeDownloadError("transient", LAST, "storage-503 after 4 attempts")}
             ),
             "transient",
             id="download",
@@ -910,7 +910,7 @@ def test_a_reland_of_identical_content_warns_of_etag_churn(
 @pytest.mark.parametrize(
     "error",
     [
-        pytest.param(gcs_404(OLD), id="old-gcs-404"),
+        pytest.param(storage_404(OLD), id="old-storage-404"),
         pytest.param(
             _outside_window(date(2024, 9, 9), earliest=OLD_BOUNDARY), id="before-an-old-earliest"
         ),
@@ -1106,7 +1106,7 @@ def test_rewritten_days_skips_days_it_cannot_check(
     days = _JAN[-5:]  # Jan 26-30
     landed = {d: {"source-etag": old_etag(d)} for d in days}
     tape.probe_result = {
-        days[4]: TapeDownloadError("transient", days[4], "gcs-503 after 4 attempts"),
+        days[4]: TapeDownloadError("transient", days[4], "storage-503 after 4 attempts"),
         days[3]: RuntimeError(f"boom {URL}"),
         days[2]: None,  # no ETag: nothing to compare
         days[1]: '"rewritten"',
@@ -1117,9 +1117,16 @@ def test_rewritten_days_skips_days_it_cannot_check(
 
     assert changed == [days[1]]
     assert tape.probes == days[::-1]
-    assert "transient" in caplog.text
-    assert "RuntimeError" in caplog.text
+    # A TapeDownloadError says what it found (its detail is log-safe by contract); any other
+    # exception is named by class alone, so its text, a URL here, never reaches the log.
+    assert (
+        f"rewrite check {days[4]} skipped: probe failed (transient: storage-503 after 4 attempts)"
+        in caplog.text
+    )
+    assert f"rewrite check {days[3]} skipped: probe failed (RuntimeError)" in caplog.text
+    assert "boom" not in caplog.text
     assert SECRET not in caplog.text
+    assert "https://" not in caplog.text
 
 
 def test_rewritten_days_with_nothing_etagged_probes_nothing(tape: FakeTape) -> None:
@@ -1191,7 +1198,7 @@ def test_a_rewrite_check_that_compares_nothing_sends_one_warning(
     days = _JAN[-5:]  # Jan 26-30
     landed = {d: {"source-etag": old_etag(d)} for d in days}
     for d, result in zip(days, results, strict=True):
-        error = TapeDownloadError("transient", d, "gcs-503 after 4 attempts")
+        error = TapeDownloadError("transient", d, "storage-503 after 4 attempts")
         tape.probe_result[d] = error if result == "error" else None
 
     assert rewritten_days(landed, API_KEY, days[4], deadline=NO_DEADLINE) == []
@@ -1662,14 +1669,14 @@ def test_stale_day_dir_that_cannot_be_removed_does_not_stop_the_run(
 
 def test_a_run_writes_at_most_two_markers(s3, settings: Settings, tape: FakeTape) -> None:
     # 07:15 UTC Sat 2026-01-31 resolves to the Fri 01-30 session; all three days are
-    # old GCS 404s, which would each be marked.
+    # old storage 404s, which would each be marked.
     now = datetime(2026, 1, 31, 7, 15, tzinfo=UTC)
     gone = [date(2026, 1, 22), date(2026, 1, 21), date(2026, 1, 20)]
     for d in _JAN:
         if d not in gone:
             _seed(s3, d)
     for d in gone:
-        tape.download_error[d] = gcs_404(d)
+        tape.download_error[d] = storage_404(d)
 
     outcomes = _run_tape(settings, now)
 
@@ -1695,7 +1702,7 @@ def test_a_failed_marker_write_does_not_count_toward_the_cap(
         if d not in gone:
             _seed(s3, d)
     for d in gone:
-        tape.download_error[d] = gcs_404(d)
+        tape.download_error[d] = storage_404(d)
     real_mark = R2Store.mark_unavailable
     err = ClientError({"Error": {"Code": "500", "Message": "boom"}}, "PutObject")
 

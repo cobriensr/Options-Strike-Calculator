@@ -31,6 +31,15 @@ GCS_HEADERS = {
     "Last-Modified": "Tue, 28 Oct 2026 05:12:00 GMT",
     "Content-Type": "application/zip",
 }
+# UW's tapes moved to Cloudflare R2 in December 2026. The first label of an R2 host is UW's
+# account id, so every R2 host here carries an invented one, never a real id.
+ACCOUNT = "acct0123456789"
+R2_URL = f"https://{ACCOUNT}.r2.cloudflarestorage.com/uw-full-tape/2026-10-27-fulltape.zip"
+R2_HEADERS = {
+    "ETag": '"r2-etag-1"',
+    "Last-Modified": "Tue, 28 Oct 2026 05:12:00 GMT",
+    "Content-Type": "application/zip",
+}
 HISTORIC_MESSAGE = (
     "Your plan includes 730 trading days of history; your earliest available date is 2024-09-10."
 )
@@ -51,6 +60,11 @@ def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 def _signed(n: int) -> httpx.Response:
     """UW's answer: a 302 to a freshly signed GCS URL (carries its own ETag)."""
     return httpx.Response(302, headers={"Location": f"{GCS_URL}?sig={n}", "ETag": '"uw-etag"'})
+
+
+def _redirect(location: str) -> httpx.Response:
+    """UW's answer when the tape is served from `location`."""
+    return httpx.Response(302, headers={"Location": location})
 
 
 def _uw_route(respx_mock, *responses: httpx.Response):
@@ -115,9 +129,31 @@ def test_success_writes_zip_and_returns_source_info(respx_mock, tmp_path: Path):
     assert gcs_sent["Accept-Encoding"] == "identity"
 
 
-def test_gcs_404_is_not_posted(respx_mock, tmp_path: Path, sleeps: list[float]):
-    uw = _uw_route(respx_mock)
-    respx_mock.get(GCS_URL).mock(
+def test_an_r2_download_writes_the_zip_and_returns_its_identity(respx_mock, tmp_path: Path):
+    uw = _uw_route(respx_mock, _redirect(R2_URL))
+    r2 = respx_mock.get(R2_URL).mock(
+        return_value=httpx.Response(
+            200, headers={**R2_HEADERS, "Content-Length": str(len(ZIP_BODY))}, content=ZIP_BODY
+        )
+    )
+    dest = tmp_path / "day" / "2026-10-27.zip"
+
+    info = download_tape(DAY, dest, API_KEY)
+
+    assert info == SourceInfo(
+        etag='"r2-etag-1"', last_modified="Tue, 28 Oct 2026 05:12:00 GMT", bytes=len(ZIP_BODY)
+    )
+    assert dest.read_bytes() == ZIP_BODY
+    assert "Authorization" not in r2.calls.last.request.headers
+    assert uw.call_count == 1
+
+
+@pytest.mark.parametrize("location", [GCS_URL, R2_URL], ids=["gcs", "r2"])
+def test_a_storage_404_is_not_posted(
+    respx_mock, tmp_path: Path, sleeps: list[float], location: str
+):
+    uw = _uw_route(respx_mock, _redirect(location))
+    respx_mock.get(location).mock(
         return_value=httpx.Response(
             404,
             content=b"<Error><Code>NoSuchKey</Code></Error>",
@@ -129,8 +165,8 @@ def test_gcs_404_is_not_posted(respx_mock, tmp_path: Path, sleeps: list[float]):
     with pytest.raises(TapeDownloadError) as caught:
         download_tape(DAY, dest, API_KEY)
 
-    _assert_message(caught.value, "not_posted", "gcs-404")
-    assert (caught.value.origin, caught.value.earliest) == ("gcs", None)
+    _assert_message(caught.value, "not_posted", "storage-404")
+    assert (caught.value.origin, caught.value.earliest) == ("storage", None)
     assert "NoSuchKey" not in str(caught.value)
     assert uw.call_count == 1
     assert sleeps == []
@@ -274,12 +310,31 @@ def test_other_403s_are_classified_without_retry(
 @pytest.mark.parametrize(
     ("location", "kind", "detail"),
     [
-        (GCS_URL, "unexpected", "gcs-403"),
+        (GCS_URL, "unexpected", "storage-403"),
         # Virtual-hosted GCS is still GCS.
-        ("https://uw-full-tape.storage.googleapis.com/2026-10-27.zip", "unexpected", "gcs-403"),
-        # Not a GCS host: the suffix match needs the dot. UW's classifier sees no
-        # code in the body, so this is the plain-403 `auth` case.
+        (
+            "https://uw-full-tape.storage.googleapis.com/2026-10-27.zip",
+            "unexpected",
+            "storage-403",
+        ),
+        (R2_URL, "unexpected", "storage-403"),
+        # R2's jurisdiction endpoints sit under the same suffix.
+        (
+            f"https://{ACCOUNT}.eu.r2.cloudflarestorage.com/2026-10-27.zip",
+            "unexpected",
+            "storage-403",
+        ),
+        # Not a storage host: the suffix match needs the dot, and the host must end there.
+        # UW's classifier sees no code in the body, so each is the plain-403 `auth` case.
         ("https://evilstorage.googleapis.com/2026-10-27.zip", "auth", "uw-403"),
+        (
+            f"https://{ACCOUNT}.r2.cloudflarestorage.com.evil.example/2026-10-27.zip",
+            "auth",
+            "uw-403",
+        ),
+        ("https://notr2.cloudflarestorage.com/2026-10-27.zip", "auth", "uw-403"),
+        # R2 serves objects from an account's subdomain; the bare suffix is not a bucket host.
+        ("https://r2.cloudflarestorage.com/2026-10-27.zip", "auth", "uw-403"),
     ],
 )
 def test_403_after_redirect_is_tagged_by_host(
@@ -296,6 +351,22 @@ def test_403_after_redirect_is_tagged_by_host(
     _assert_message(caught.value, kind, detail)
     assert caught.value.origin == detail.split("-")[0]
     assert uw.call_count == 1
+    assert sleeps == []
+
+
+def test_an_r2_403_is_not_read_for_uws_codes(respx_mock, tmp_path: Path, sleeps: list[float]):
+    """UW's own 403 can carry the historic-window code, and that code can mark a day
+    unavailable for good. A 403 from R2 is never read for it, whatever its body says."""
+    _uw_route(respx_mock, _redirect(R2_URL))
+    respx_mock.get(R2_URL).mock(
+        return_value=httpx.Response(403, content=LIVE_HISTORIC_BODY.encode())
+    )
+
+    with pytest.raises(TapeDownloadError) as caught:
+        download_tape(DAY, tmp_path / "t.zip", API_KEY)
+
+    _assert_message(caught.value, "unexpected", "storage-403")
+    assert (caught.value.origin, caught.value.earliest) == ("storage", None)
     assert sleeps == []
 
 
@@ -414,7 +485,7 @@ def test_short_body_every_attempt_is_corrupt(respx_mock, tmp_path: Path):
         download_tape(DAY, dest, API_KEY)
 
     _assert_message(
-        caught.value, "corrupt", f"gcs-200 got 5000 of {len(ZIP_BODY)} bytes after 4 attempts"
+        caught.value, "corrupt", f"storage-200 got 5000 of {len(ZIP_BODY)} bytes after 4 attempts"
     )
     _assert_no_files(dest)
 
@@ -482,7 +553,7 @@ def test_encoded_200_is_unexpected_on_first_attempt(
     with pytest.raises(TapeDownloadError) as caught:
         download_tape(DAY, dest, API_KEY)
 
-    _assert_message(caught.value, "unexpected", "gcs-200 content-encoding gzip")
+    _assert_message(caught.value, "unexpected", "storage-200 content-encoding gzip")
     assert uw.call_count == 1
     assert sleeps == []
     _assert_no_files(dest)
@@ -517,7 +588,7 @@ def test_non_zip_200_is_unexpected_without_body(respx_mock, tmp_path: Path, slee
     with pytest.raises(TapeDownloadError) as caught:
         download_tape(DAY, dest, API_KEY)
 
-    _assert_message(caught.value, "unexpected", "gcs-200 non-zip (application/json)")
+    _assert_message(caught.value, "unexpected", "storage-200 non-zip (application/json)")
     message = str(caught.value)
     for fragment in ("SPXW261027C05800000", "12.35", "option_chain_id", '{"data"'):
         assert fragment not in message
@@ -558,7 +629,7 @@ def test_zip_without_content_length_is_unexpected(respx_mock, tmp_path: Path):
     with pytest.raises(TapeDownloadError) as caught:
         download_tape(DAY, dest, API_KEY)
 
-    _assert_message(caught.value, "unexpected", "gcs-200 no content-length")
+    _assert_message(caught.value, "unexpected", "storage-200 no content-length")
     _assert_no_files(dest)
 
 
@@ -752,15 +823,39 @@ def test_probe_source_reads_headers_only(respx_mock):
     assert uw.call_count == 1
 
 
-def test_probe_source_classifies_like_download(respx_mock, sleeps: list[float]):
-    _uw_route(respx_mock)
-    respx_mock.get(GCS_URL).mock(return_value=httpx.Response(404))
+def test_probe_source_accepts_an_r2_200_and_gives_its_etag(respx_mock):
+    consumed: list[int] = []
+
+    def body() -> Iterator[bytes]:
+        consumed.append(1)
+        yield ZIP_BODY
+
+    uw = _uw_route(respx_mock, _redirect(R2_URL))
+    respx_mock.get(R2_URL).mock(
+        return_value=httpx.Response(
+            200, headers={**R2_HEADERS, "Content-Length": "1900000000"}, content=body()
+        )
+    )
+
+    info = probe_source(DAY, API_KEY)
+
+    assert info == SourceInfo(
+        etag='"r2-etag-1"', last_modified="Tue, 28 Oct 2026 05:12:00 GMT", bytes=1_900_000_000
+    )
+    assert consumed == []
+    assert uw.call_count == 1
+
+
+@pytest.mark.parametrize("location", [GCS_URL, R2_URL], ids=["gcs", "r2"])
+def test_probe_source_classifies_like_download(respx_mock, sleeps: list[float], location: str):
+    _uw_route(respx_mock, _redirect(location))
+    respx_mock.get(location).mock(return_value=httpx.Response(404))
 
     with pytest.raises(TapeDownloadError) as caught:
         probe_source(DAY, API_KEY)
 
-    _assert_message(caught.value, "not_posted", "gcs-404")
-    assert caught.value.origin == "gcs"
+    _assert_message(caught.value, "not_posted", "storage-404")
+    assert caught.value.origin == "storage"
     assert sleeps == []
 
 
@@ -778,7 +873,7 @@ def test_probe_source_retries_5xx(respx_mock, sleeps: list[float]):
 
 
 def test_probe_source_on_a_uw_200_is_unexpected(respx_mock, sleeps: list[float]):
-    # Only the signed GCS object's headers identify the tape.
+    # Only the signed storage object's headers identify the tape.
     _uw_route(
         respx_mock,
         httpx.Response(
@@ -789,7 +884,61 @@ def test_probe_source_on_a_uw_200_is_unexpected(respx_mock, sleeps: list[float])
     with pytest.raises(TapeDownloadError) as caught:
         probe_source(DAY, API_KEY)
 
-    _assert_message(caught.value, "unexpected", "uw-200 probe non-gcs")
+    _assert_message(caught.value, "unexpected", "uw-200 probe non-storage host unusualwhales.com")
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("url", "tail"),
+    [
+        pytest.param(
+            f"https://{ACCOUNT}.files.example-cdn.net/2026-10-27.zip",
+            "example-cdn.net",
+            id="unknown-host",
+        ),
+        pytest.param(
+            f"https://{ACCOUNT}.r2.cloudflarestorage.com.evil.example/2026-10-27.zip",
+            "evil.example",
+            id="r2-suffix-then-another-domain",
+        ),
+        pytest.param(
+            "https://notr2.cloudflarestorage.com/2026-10-27.zip",
+            "cloudflarestorage.com",
+            id="r2-without-the-dot",
+        ),
+        pytest.param(
+            "https://r2.cloudflarestorage.com/2026-10-27.zip",
+            "cloudflarestorage.com",
+            id="r2-bare-suffix",
+        ),
+        pytest.param(
+            "https://storage.googleapis.com.evil.example/2026-10-27.zip",
+            "evil.example",
+            id="gcs-suffix-then-another-domain",
+        ),
+        pytest.param(
+            "https://evilstorage.googleapis.com/2026-10-27.zip",
+            "googleapis.com",
+            id="gcs-without-the-dot",
+        ),
+    ],
+)
+def test_probe_source_refuses_a_200_from_a_host_that_is_not_known_storage(
+    respx_mock, sleeps: list[float], url: str, tail: str
+):
+    """The detail names the host's last two labels and nothing before them: the first
+    label of an R2 host is UW's account id, and these errors reach logs."""
+    _uw_route(respx_mock, _redirect(url))
+    respx_mock.get(url).mock(
+        return_value=httpx.Response(200, headers={**R2_HEADERS, "Content-Length": "10"})
+    )
+
+    with pytest.raises(TapeDownloadError) as caught:
+        probe_source(DAY, API_KEY)
+
+    _assert_message(caught.value, "unexpected", f"uw-200 probe non-storage host {tail}")
+    assert ACCOUNT not in str(caught.value)
+    assert ACCOUNT not in repr(caught.value)
     assert sleeps == []
 
 
@@ -805,7 +954,7 @@ def test_probe_source_without_content_length_is_unexpected(respx_mock):
     with pytest.raises(TapeDownloadError) as caught:
         probe_source(DAY, API_KEY)
 
-    _assert_message(caught.value, "unexpected", "gcs-200 no content-length")
+    _assert_message(caught.value, "unexpected", "storage-200 no content-length")
 
 
 def test_error_str_is_kind_day_detail():

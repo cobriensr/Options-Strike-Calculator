@@ -126,10 +126,11 @@ def rewritten_days(
 
     Only the days in that window that carry a non-empty `source-etag` are probed;
     the window never reaches further back for more. A day whose probe fails or
-    returns no ETag can't be compared, so it is skipped with a warning log and
-    checked again next run. A probe starts only with PROBE_BUDGET_SECONDS left before
-    the run's `deadline` (a `monotonic` time), so a stalled one ends inside the
-    watchdog's grace; the remaining days are probed next run, since the newest days
+    returns no ETag can't be compared, so it is skipped with a warning log (a failed
+    probe's log says why: a TapeDownloadError's kind and detail, any other exception's
+    class) and checked again next run. A probe starts only with PROBE_BUDGET_SECONDS
+    left before the run's `deadline` (a `monotonic` time), so a stalled one ends inside
+    the watchdog's grace; the remaining days are probed next run, since the newest days
     stay in the window. When there was a day to probe but none could be compared, it
     sends one Sentry warning, `nightly rewrite check unavailable`, with the day count:
     a rewrite would otherwise go unseen.
@@ -149,7 +150,7 @@ def rewritten_days(
         try:
             etag = probe_source(day, api_key).etag
         except Exception as exc:
-            log.warning("rewrite check %s skipped: probe failed (%s)", day, _error_name(exc))
+            log.warning("rewrite check %s skipped: probe failed (%s)", day, _error_text(exc))
             continue
         if etag is None:
             log.warning("rewrite check %s skipped: probe returned no ETag", day)
@@ -194,7 +195,7 @@ def land_day(
       OUTSIDE_WINDOW_MIN_LOOKBACK_DAYS before `last_session`. A newer boundary is
       `failed` (`outside_window short-window`); no boundary, or a day on or after
       it, is `failed` (`outside_window`). Both are retried next night.
-    - `not_posted` from GCS (UW redirected; no object) at least
+    - `not_posted` from storage (UW redirected to Google or R2; no object) at least
       UNAVAILABLE_AGE_TRADING_DAYS sessions before `last_session`. An old one from UW
       itself is `failed`; a recent one is `not_posted` whatever its origin.
     With `may_mark` False (the run already wrote MAX_MARKERS_PER_RUN markers), a day
@@ -419,9 +420,10 @@ def _download_failed(
         sessions_since = sum(1 for d in trading_days(day, last_session) if d > day)
         if sessions_since < UNAVAILABLE_AGE_TRADING_DAYS:
             return DayOutcome(day, "not_posted", exc.kind)
-        # Documented as UW redirecting to GCS, which has no object. A 404 from UW's
-        # own API isn't that evidence, so it stays loud and is retried.
-        if exc.origin == "gcs":
+        # Documented as UW redirecting to its storage (Google, now R2), which has no
+        # object. A 404 from UW's own API isn't that evidence, so it stays loud and is
+        # retried.
+        if exc.origin == "storage":
             return _mark_unavailable(day, exc, store, may_mark)
         return DayOutcome(day, "failed", f"not_posted {exc.origin or 'unknown'}")
     return DayOutcome(day, "failed", exc.kind)
@@ -560,8 +562,12 @@ def _remove(work: Path) -> str | None:
     return None
 
 
-def _error_name(exc: Exception) -> str:
-    return exc.kind if isinstance(exc, TapeDownloadError) else type(exc).__name__
+def _error_text(exc: Exception) -> str:
+    """What a log line may say of `exc`: a TapeDownloadError's kind and detail (log-safe by
+    contract, so the cause of a failed probe shows), any other exception's class name alone."""
+    if isinstance(exc, TapeDownloadError):
+        return f"{exc.kind}: {exc.detail}"
+    return type(exc).__name__
 
 
 def _raised_at(exc: Exception) -> str:

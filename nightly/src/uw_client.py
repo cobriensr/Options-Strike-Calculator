@@ -13,7 +13,7 @@ Fixes from the 2026-10-28 review of that code:
 - (b4) A non-zip body is sniffed (SNIFF_MAX_BYTES, plus at most one network read)
   and never echoed: errors carry status codes, header values, UW's error code and
   exception class names, never body text.
-- (b5) A 404 from UW or from the GCS redirect target is ``not_posted``, not a skip.
+- (b5) A 404 from UW or from the storage redirect target is ``not_posted``, not a skip.
 - (b7) httpx errors and OSError are caught and typed.
 - The body lands in ``<dest>.part``, its size is checked against Content-Length, and
   only then is it renamed to ``dest``. The ``.part`` file never survives a failure.
@@ -21,9 +21,23 @@ Fixes from the 2026-10-28 review of that code:
   bytes Content-Length counts and the bytes written.
 
 Endpoint behavior (probed 2026-10-28): UW answers 302 to a signed
-storage.googleapis.com URL. An unposted day is 302 then a GCS 404. A day older than
+storage.googleapis.com URL. An unposted day is 302 then a storage 404. A day older than
 the plan's window is a 403 whose JSON ``code`` is ``historic_data_access_missing``.
 httpx drops ``Authorization`` on the cross-origin hop, which is what we want.
+
+UW moved the tape files from Google Cloud Storage to Cloudflare R2 between the 2026-12-05 and
+2026-12-10 runs (probed with header-only requests on 2026-12-10). A day with a tape is still a 302,
+now to ``<account>.r2.cloudflarestorage.com``, then a 200 with an ETag, Last-Modified and
+Content-Length and type ``application/zip``. The first label of that host is UW's account id, so
+no log or error text carries it. A closed day (2026-11-26) and a future day (2026-12-11) are a 422
+from ``api.unusualwhales.com`` itself, with no redirect: its JSON ``msg`` is "Market was not open
+on <day>, cannot generate report for that day" or "Cannot generate report for a trading day which
+is in the future". What R2 answers for a past trading day with no tape is not yet seen; a 404 is
+assumed, as Google's was.
+
+Only a host on the explicit list in ``_where`` is ``storage``: a 404 from it marks a day unavailable
+for good, so a host that is not listed must not get there. A 200 from any other host (UW's own, or
+one UW moves to next) fails the probe with the host's last two labels in its detail.
 """
 
 from __future__ import annotations
@@ -61,8 +75,15 @@ Kind = Literal[
     "timeout",
     "unexpected",
 ]
-# Who sent the failing final response: UW's API, or the GCS host it redirects to.
-Origin = Literal["uw", "gcs"]
+# Who sent the failing final response: UW's API (or any host not listed as storage), or the
+# storage host it redirects to (Cloudflare R2 now, Google Cloud Storage before December 2026).
+Origin = Literal["uw", "storage"]
+# The hosts that count as storage: Google's host and its subdomains, and R2's subdomains (an
+# account's own host, `<account>.r2.cloudflarestorage.com`). Each is matched as a whole
+# dot-separated suffix, so `notr2.cloudflarestorage.com` and an R2 host with another domain
+# after it are not storage.
+_GOOGLE_STORAGE = "storage.googleapis.com"
+_R2_ACCOUNT_SUFFIX = ".r2.cloudflarestorage.com"
 
 
 class TapeDownloadError(Exception):
@@ -132,7 +153,7 @@ def build_headers(api_key: str) -> dict[str, str]:
         "Authorization": f"Bearer {api_key}",
         # The zip comes under an octet-stream-ish type; a narrow Accept draws a 406.
         "Accept": "*/*",
-        # Overrides httpx's default gzip/deflate, and httpx copies it onto the GCS hop.
+        # Overrides httpx's default gzip/deflate, and httpx copies it onto the storage hop.
         "Accept-Encoding": "identity",
         "User-Agent": USER_AGENT,
         "UW-CLIENT-API-ID": "100003",  # UW usage attribution, as the source script sends it
@@ -192,9 +213,10 @@ def download_tape(day: date, dest: Path, api_key: str) -> SourceInfo:
 def probe_source(day: date, api_key: str) -> SourceInfo:
     """Return `day`'s source identity from the response headers, reading no body.
 
-    Only a 200 served by GCS (the signed-URL target) counts: those headers belong
-    to the tape object. A 200 from UW itself is ``unexpected``. Non-200 responses
-    are classified as in download_tape.
+    Only a 200 served by storage (the signed-URL target, Google or R2) counts: those
+    headers belong to the tape object. A 200 from any other host, UW itself included,
+    is ``unexpected``, and its detail names the host's last two labels. Non-200
+    responses are classified as in download_tape.
     """
     return _with_retries(day, lambda: _probe_once(day, api_key))
 
@@ -280,8 +302,9 @@ def _probe_once(day: date, api_key: str) -> SourceInfo:
         if response.status_code != 200:
             # No wall-clock deadline here: only the per-read timeout bounds a 403 sniff.
             raise _classify_failure(response, day, None)
-        if _where(response) != "gcs":
-            raise TapeDownloadError("unexpected", day, "uw-200 probe non-gcs")
+        if _where(response) != "storage":
+            detail = f"uw-200 probe non-storage host {_domain(response)}"
+            raise TapeDownloadError("unexpected", day, detail)
         return _source_info(response, _content_length(response, day))
 
 
@@ -310,9 +333,22 @@ def _check_deadline(day: date, deadline: float, received: int) -> None:
 
 
 def _where(response: httpx.Response) -> Origin:
+    """Who sent `response`: `storage` for a host on the explicit list (_GOOGLE_STORAGE and
+    _R2_ACCOUNT_SUFFIX), `uw` for every other. A 404 from storage can mark a day unavailable
+    for good, so a host the list does not name must not count as storage."""
     host = response.url.host
-    gcs = host == "storage.googleapis.com" or host.endswith(".storage.googleapis.com")
-    return "gcs" if gcs else "uw"
+    storage = (
+        host == _GOOGLE_STORAGE
+        or host.endswith("." + _GOOGLE_STORAGE)
+        or host.endswith(_R2_ACCOUNT_SUFFIX)
+    )
+    return "storage" if storage else "uw"
+
+
+def _domain(response: httpx.Response) -> str:
+    """The last two labels of the response's host, for error text. Never the whole host: the
+    first label of an R2 host is UW's account id, and these errors reach public-repo logs."""
+    return ".".join(response.url.host.split(".")[-2:])
 
 
 def _source_info(response: httpx.Response, size: int) -> SourceInfo:
@@ -356,7 +392,7 @@ def _classify_failure(
         return TapeDownloadError("not_posted", day, tag, origin=where)
     if status == 401:
         return TapeDownloadError("auth", day, tag, origin=where)
-    # Only UW's own 403s carry its codes; a GCS 403 falls through to unexpected.
+    # Only UW's own 403s carry its codes; a storage 403 falls through to unexpected.
     if status == 403 and where == "uw":
         body = _read_head(response.iter_bytes(), day, deadline).decode("utf-8", "replace")
         kind = classify_403(body, response.headers)
