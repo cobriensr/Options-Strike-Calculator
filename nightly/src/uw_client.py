@@ -26,7 +26,7 @@ the plan's window is a 403 whose JSON ``code`` is ``historic_data_access_missing
 httpx drops ``Authorization`` on the cross-origin hop, which is what we want.
 
 UW moved the tape files from Google Cloud Storage to Cloudflare R2 between the 2026-12-05 and
-2026-12-10 runs (probed with header-only requests on 2026-12-10). A day with a tape is still a 302,
+2026-12-08 runs (probed with header-only requests on 2026-12-10). A day with a tape is still a 302,
 now to ``<account>.r2.cloudflarestorage.com``, then a 200 with an ETag, Last-Modified and
 Content-Length and type ``application/zip``. The first label of that host is UW's account id, so
 no log or error text carries it. A closed day (2026-11-26) and a future day (2026-12-11) are a 422
@@ -35,8 +35,8 @@ on <day>, cannot generate report for that day" or "Cannot generate report for a 
 is in the future". What R2 answers for a past trading day with no tape is not yet seen; a 404 is
 assumed, as Google's was.
 
-Only a host on the explicit list in ``_where`` is ``storage``: a 404 from it marks a day unavailable
-for good, so a host that is not listed must not get there. A 200 from any other host (UW's own, or
+Only an https host on the explicit list in ``_where`` is ``storage``: a 404 from it marks a day
+unavailable for good, so a host that is not listed, or is reached over plain http, must not get there. A 200 from any other host (UW's own, or
 one UW moves to next) fails the probe with the host's last two labels in its detail.
 """
 
@@ -78,9 +78,9 @@ Kind = Literal[
 # Who sent the failing final response: UW's API (or any host not listed as storage), or the
 # storage host it redirects to (Cloudflare R2 now, Google Cloud Storage before December 2026).
 Origin = Literal["uw", "storage"]
-# The hosts that count as storage: Google's host and its subdomains, and R2's subdomains (an
-# account's own host, `<account>.r2.cloudflarestorage.com`). Each is matched as a whole
-# dot-separated suffix, so `notr2.cloudflarestorage.com` and an R2 host with another domain
+# The hosts that count as storage, over https only: Google's host and its subdomains, and R2's
+# subdomains (an account's own host, `<account>.r2.cloudflarestorage.com`). Each is matched as a
+# whole dot-separated suffix, so `notr2.cloudflarestorage.com` and an R2 host with another domain
 # after it are not storage.
 _GOOGLE_STORAGE = "storage.googleapis.com"
 _R2_ACCOUNT_SUFFIX = ".r2.cloudflarestorage.com"
@@ -90,7 +90,8 @@ class TapeDownloadError(Exception):
     """A download or probe that did not produce the day's tape.
 
     ``detail`` is built from status codes, header values, parsed dates, UW's error
-    code and exception class names only, so it is safe for logs and Sentry.
+    code and exception class names only, and, for a 200 from a host that is not
+    listed storage, that host's last two labels, so it is safe for logs and Sentry.
     ``origin`` is set when a final HTTP response was classified (None for transport
     and local errors). ``earliest`` is UW's own first available date, parsed from an
     ``outside_window`` answer when its wording allows; None otherwise.
@@ -333,11 +334,12 @@ def _check_deadline(day: date, deadline: float, received: int) -> None:
 
 
 def _where(response: httpx.Response) -> Origin:
-    """Who sent `response`: `storage` for a host on the explicit list (_GOOGLE_STORAGE and
-    _R2_ACCOUNT_SUFFIX), `uw` for every other. A 404 from storage can mark a day unavailable
-    for good, so a host the list does not name must not count as storage."""
+    """Who sent `response`: `storage` for an https host on the explicit list (_GOOGLE_STORAGE
+    and _R2_ACCOUNT_SUFFIX), `uw` for every other. A 404 from storage can mark a day
+    unavailable for good, so a host the list does not name, or one reached over plain http,
+    must not count as storage."""
     host = response.url.host
-    storage = (
+    storage = response.url.scheme == "https" and (
         host == _GOOGLE_STORAGE
         or host.endswith("." + _GOOGLE_STORAGE)
         or host.endswith(_R2_ACCOUNT_SUFFIX)

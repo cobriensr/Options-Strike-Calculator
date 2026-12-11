@@ -317,8 +317,8 @@ while re-landing an already landed day:
   and the day is at least 5 trading days old (`UNAVAILABLE_AGE_TRADING_DAYS`).
   Storage is Cloudflare R2 (`<account>.r2.cloudflarestorage.com`) since December
   2026 and was Google Cloud Storage (`storage.googleapis.com`) before; only those
-  two hosts count, so a 404 from UW's own API, or from any other host, is
-  `failed` and retried. A storage 404 on a younger day is `not_posted`. What R2
+  two hosts over https count, so a 404 from UW's own API, or from any other host,
+  is `failed` and retried. A storage 404 on a younger day is `not_posted`. What R2
   answers for a past day with no tape has not been seen: a 404 is assumed.
 
 A run writes at most 2 markers (`MAX_MARKERS_PER_RUN`). A later day that would
@@ -1735,8 +1735,8 @@ Measured on Railway on 2026-12-10 (the step's first nights on full sessions):
   figure read 1.57 GB, less than those files' 3.6 GB. That is about the Parquet plus the
   process's baseline, so by then the zip's cache was no longer counted: either freed when
   the figure neared the limit at 07:21, or left out of it. Which one is not known. So
-  `/tmp/nightly` is on disk, not in memory. What is still unknown is the process's own peak: cgroup `memory.stat` (`anon`),
-  read at a landing's peak, would show it.
+  `/tmp/nightly` is on disk, not in memory. What is still unknown is the process's own
+  peak: cgroup `memory.stat` (`anon`), read at a landing's peak, would show it.
 - **The two run peaks whose minute is known fall in the tape landing.** The nightly
   container's highest reading for the whole run (its maximum per minute) was 7.74 GB on
   2026-12-04, 7.97 GB on 2026-12-05, 7.20 GB on 2026-12-08, 7.57 GB on 2026-12-09 and

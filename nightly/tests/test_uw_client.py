@@ -173,6 +173,29 @@ def test_a_storage_404_is_not_posted(
     _assert_no_files(dest)
 
 
+@pytest.mark.parametrize(
+    "location",
+    [
+        f"http://{ACCOUNT}.r2.cloudflarestorage.com/uw-full-tape/2026-10-27-fulltape.zip",
+        "http://storage.googleapis.com/uw-full-tape/2026-10-27-fulltape.zip",
+    ],
+    ids=["r2", "gcs"],
+)
+def test_a_404_from_a_storage_host_over_http_is_not_storage(
+    respx_mock, tmp_path: Path, sleeps: list[float], location: str
+):
+    """The origin gates the permanent unavailable marker, so only https counts as storage."""
+    _uw_route(respx_mock, _redirect(location))
+    respx_mock.get(location).mock(return_value=httpx.Response(404))
+
+    with pytest.raises(TapeDownloadError) as caught:
+        download_tape(DAY, tmp_path / "t.zip", API_KEY)
+
+    _assert_message(caught.value, "not_posted", "uw-404")
+    assert caught.value.origin == "uw"
+    assert sleeps == []
+
+
 def test_uw_404_is_not_posted(respx_mock, tmp_path: Path):
     _uw_route(respx_mock, httpx.Response(404, json={"message": "not found"}))
 
@@ -921,6 +944,29 @@ def test_probe_source_on_a_uw_200_is_unexpected(respx_mock, sleeps: list[float])
             "googleapis.com",
             id="gcs-without-the-dot",
         ),
+        # A fully qualified name with the root dot is another host to `endswith`: it fails closed.
+        pytest.param(
+            f"https://{ACCOUNT}.r2.cloudflarestorage.com./2026-10-27.zip",
+            "com.",
+            id="r2-with-a-trailing-dot",
+        ),
+        # Before the `@` is userinfo, not the host: this connects to evil.example.
+        pytest.param(
+            f"https://{ACCOUNT}.r2.cloudflarestorage.com@evil.example/2026-10-27.zip",
+            "evil.example",
+            id="r2-name-as-userinfo",
+        ),
+        # Storage hosts only count over https.
+        pytest.param(
+            f"http://{ACCOUNT}.r2.cloudflarestorage.com/2026-10-27.zip",
+            "cloudflarestorage.com",
+            id="r2-over-http",
+        ),
+        pytest.param(
+            "http://storage.googleapis.com/uw-full-tape/2026-10-27-fulltape.zip",
+            "googleapis.com",
+            id="gcs-over-http",
+        ),
     ],
 )
 def test_probe_source_refuses_a_200_from_a_host_that_is_not_known_storage(
@@ -939,6 +985,36 @@ def test_probe_source_refuses_a_200_from_a_host_that_is_not_known_storage(
     _assert_message(caught.value, "unexpected", f"uw-200 probe non-storage host {tail}")
     assert ACCOUNT not in str(caught.value)
     assert ACCOUNT not in repr(caught.value)
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # Host names are case-insensitive: httpx lower-cases the host before `_where` sees it.
+        pytest.param(
+            f"https://{ACCOUNT.upper()}.R2.CLOUDFLARESTORAGE.COM/2026-10-27.zip",
+            id="r2-upper-case",
+        ),
+        # Before the `@` is userinfo: the host connected to is the R2 one.
+        pytest.param(
+            f"https://evil.example@{ACCOUNT}.r2.cloudflarestorage.com/2026-10-27.zip",
+            id="r2-host-after-userinfo",
+        ),
+    ],
+)
+def test_probe_source_accepts_a_200_from_r2_in_these_host_forms(
+    respx_mock, sleeps: list[float], url: str
+):
+    _uw_route(respx_mock, _redirect(url))
+    respx_mock.get(url).mock(
+        return_value=httpx.Response(200, headers={**R2_HEADERS, "Content-Length": "10"})
+    )
+
+    info = probe_source(DAY, API_KEY)
+
+    assert info.etag == '"r2-etag-1"'
+    assert info.bytes == 10
     assert sleeps == []
 
 
