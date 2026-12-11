@@ -9,7 +9,8 @@ ticker list goes live again (Phase 3). Source: the ML audit of 2026-12-07, findi
 morning: "ship the new exit rule now and don't worry about past results", so Phase 2's
 recompute of the past is not run and earlier alerts keep the old rule's values
 (`NEW_RULE_FROM` in `scripts/enrich_lottery_outcomes.py`). Neither refit counts an old-rule
-value, so both report too little data until about 30 sessions exist.
+value: a ticker gets a rating again at 10 new values in its window, and the weights refit
+rejects its candidates for about 8 sessions (the phase 4 plan's status note says more).
 
 ## Goal
 
