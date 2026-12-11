@@ -42,7 +42,7 @@ export const EXIT_POLICY_TOOLTIPS: Record<ExitPolicy, string> = {
   realizedTier50HoldEodPct:
     'Two-tier exit: sell half at +50%, hold the rest to end-of-session. Middle ground between the trailing stop and the hard exit.',
   realizedFlowInversionPct:
-    'Exit when matched-side ticker net flow slope flips negative for ≥3 consecutive minutes after the post-trigger flow peak. Validated on 47k fires: +9.8pp mean uplift after costs and 5x lottery rate (6.7% vs 1.3% under trail-30/10), at the cost of more small losses (44.4% win rate vs 54.7%). Edge concentrates on call fires × AM/MID time-of-day, with the top 5 trading days carrying ~29% of all winners. Populated only for fires inside the 15-day parquet window — older / very-recent fires show —.',
+    "Sell when the ticker's net flow on your side rolls over: below where it was 5 minutes earlier for 5 minutes in a row, and off its peak by at least 30% of its range so far. Never in the first 30 minutes. Priced at the bid after that minute; with no rollover, held to the close. On 54,844 alerts from September to December 2026 it averaged −2.8%, against −2.6% for holding to the close. So far it has not beaten holding. Fills in the morning after the session.",
 };
 
 export interface LotteryFireTrigger {

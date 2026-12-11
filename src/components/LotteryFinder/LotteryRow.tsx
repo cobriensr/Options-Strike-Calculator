@@ -261,9 +261,12 @@ export const LotteryRow = memo(function LotteryRow({
 }: LotteryRowProps) {
   const realized = fire.outcomes[exitPolicy];
   const peak = fire.outcomes.peakCeilingPct;
-  // Fallback for when the selected exit policy returns null (most often
-  // realizedFlowInversionPct on late-PM 0DTE fires that don't have ≥5min
-  // of post-trigger flow data, or on early/insufficient-window cases).
+  // Fallback for when the selected exit policy returns null. A late alert
+  // no longer leaves realizedFlowInversionPct blank: it gets a value, held to
+  // the close. It is null until the nightly pass fills it (the morning after
+  // the session). It stays null when the contract has no chain in the tape,
+  // an unusable entry price or no usable quote from entry to the close, and
+  // while the ticker has no net-flow rows for the day.
   // We surface realized_eod_pct as a secondary number so the row isn't
   // just an em-dash — the option still expired or got marked-to-close,
   // and the user wants to know what actually happened.
@@ -572,7 +575,7 @@ export const LotteryRow = memo(function LotteryRow({
     fire.gammaAtTrigger != null
       ? `HIGH-Γ bonus +1: trigger-window gamma = ${fire.gammaAtTrigger.toFixed(4)} ≥ 0.025 threshold. Empirical lift: +4.8pp (LF) / +10.7pp (SB) on trail30/10 winrate. SPY + USO are excluded because the signal reverses on those tickers.`
       : 'HIGH-Γ bonus +1: gamma at trigger ≥ 0.025 (non-excluded ticker).';
-  const eodFallbackTooltip = `Selected policy (${EXIT_POLICY_LABELS[exitPolicy]}) returned no exit for this fire. Showing realized end-of-session return as a fallback so the row remains informative. Most common cause: late-PM trigger leaves <5 min of post-trigger flow data for the inversion algorithm to detect.`;
+  const eodFallbackTooltip = `Selected policy (${EXIT_POLICY_LABELS[exitPolicy]}) returned no exit for this fire. Showing realized end-of-session return as a fallback so the row remains informative. For flow-inversion, the value is filled the morning after the session, and stays blank when the ticker has no net-flow rows that day or the contract has no usable quote from entry to the close.`;
 
   return (
     <div

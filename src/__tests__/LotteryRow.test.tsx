@@ -876,6 +876,97 @@ describe('LotteryRow: exit-policy fallback', () => {
     expect(screen.getByText('-12.5%')).toBeInTheDocument();
     expect(screen.getByText(/eod/)).toBeInTheDocument();
   });
+
+  it('does not blame a late alert for a missing flow-inversion value', () => {
+    // A late alert now gets a value, held to the close. The fallback's hint
+    // must name what still leaves the value blank, not the old rule's cause.
+    render(
+      <LotteryRow
+        fire={makeFire({
+          outcomes: {
+            realizedTrail30_10Pct: null,
+            realizedHard30mPct: null,
+            realizedTier50HoldEodPct: null,
+            realizedFlowInversionPct: null,
+            realizedEodPct: -12.5,
+            peakCeilingPct: 5,
+            minutesToPeak: 3,
+            enrichedAt: '2026-05-08T20:00:00Z',
+          },
+        })}
+        exitPolicy="realizedFlowInversionPct"
+        marketOpen={false}
+      />,
+    );
+    const hint = screen.getByTitle(/returned no exit for this fire/);
+    const title = hint.getAttribute('title') ?? '';
+    expect(title).not.toMatch(/late-PM/i);
+    expect(title).not.toContain('<5 min');
+    expect(title).toContain('the morning after the session');
+    expect(title).toContain('no net-flow rows');
+    expect(title).toContain('no usable quote');
+  });
+});
+
+// ============================================================
+// FLOW-INVERSION TOOLTIP — the rollover exit that replaced the hindsight rule
+//
+// The old text sold "+9.8pp uplift" and a "5x lottery rate", both measured on a
+// rule that looked ahead. The text now describes the causal rule and quotes the
+// study's averages, not market data.
+// ============================================================
+
+describe('LotteryRow: flow-inversion tooltip', () => {
+  const tooltip = EXIT_POLICY_TOOLTIPS.realizedFlowInversionPct;
+
+  it("drops the hindsight rule's uplift and lottery-rate figures", () => {
+    expect(tooltip).not.toContain('9.8pp');
+    expect(tooltip).not.toContain('5x');
+    expect(tooltip).not.toContain('47k');
+    expect(tooltip).not.toContain('parquet');
+  });
+
+  it('says what the rule does and how it is priced', () => {
+    expect(tooltip).toContain('rolls over');
+    expect(tooltip).toContain('5 minutes earlier for 5 minutes in a row');
+    expect(tooltip).toContain('30% of its range so far');
+    expect(tooltip).toContain('Never in the first 30 minutes');
+    expect(tooltip).toContain('Priced at the bid after that minute');
+    expect(tooltip).toContain('held to the close');
+    expect(tooltip).toContain('Fills in the morning after the session');
+  });
+
+  it('gives the study averages against holding to the close, and says it has not beaten holding', () => {
+    // The shape, not the numbers: they are the study's, and move with it.
+    expect(tooltip).toMatch(
+      /On [\d,]+ alerts from September to December 2026 it averaged [−-]?\d+\.\d%, against [−-]?\d+\.\d% for holding to the close\./,
+    );
+    expect(tooltip).toContain('So far it has not beaten holding.');
+  });
+
+  it('is the title on the realized figure of a flow-inversion row', () => {
+    render(
+      <LotteryRow
+        fire={makeFire({
+          outcomes: {
+            realizedTrail30_10Pct: null,
+            realizedHard30mPct: null,
+            realizedTier50HoldEodPct: null,
+            realizedFlowInversionPct: 12.5,
+            realizedEodPct: -12.5,
+            peakCeilingPct: 40,
+            minutesToPeak: 3,
+            enrichedAt: '2026-05-08T20:00:00Z',
+          },
+        })}
+        exitPolicy="realizedFlowInversionPct"
+        marketOpen={false}
+      />,
+    );
+    const figure = screen.getByTitle(/held to the close/);
+    expect(figure).toHaveAttribute('title', tooltip);
+    expect(getNodeText(figure)).toBe('+12.5%');
+  });
 });
 
 // ============================================================
