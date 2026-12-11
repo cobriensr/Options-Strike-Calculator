@@ -27,7 +27,14 @@ Order matters in two places:
   rows keep the old tape's outcomes until OUTCOME_VERSION is next bumped or someone clears
   the markers by hand.
 
-A day with no landed tape waits (`days_waiting_tape`). For a landed one the step fetches the
+A day with no landed tape waits (`days_waiting_tape`). A day with no landed tape that the tape
+job marked unavailable (UW never posted it: `fulltape/_unavailable/{day}.json`, which the tape
+job writes only on UW's own evidence and warns about) is skipped instead and counted in
+`days_unavailable`, with one info line and no alert: no tape will land for it, so its work would
+otherwise wait every night for good. A landed tape wins over a marker. The markers are listed
+once, only on a night a day has no tape (`tape_unavailable`, shared with interval-ba-tape); if
+that listing fails (logged by class alone) every such day waits, as it did before the markers
+were read. For a landed day the step fetches the
 tape (before opening a connection, so Neon never idles through a download; the download is
 held to FETCH_DEADLINE_SECONDS, or to the step's deadline if that is nearer, a bound checked
 between reads, so a stalled read can pass it and only the watchdog bounds the run), runs
@@ -142,6 +149,7 @@ from constants import (
 from outcome_check import OUTCOME_TABLES, classify_share, outcome_shares
 from resources import connect_db, open_reader
 from steps import StepContext, StepResult
+from tape_unavailable import unavailable_days
 
 if TYPE_CHECKING:
     from _tape_reader import TapeReader
@@ -188,6 +196,7 @@ _DAY_COUNT_NAMES = (
 _COUNT_NAMES = (
     "days_processed",
     "days_waiting_tape",
+    "days_unavailable",  # no tape, and the tape job marked the day unavailable: skipped
     "days_left",
     "days_failed",
     "tape_markers_reset",
@@ -287,15 +296,26 @@ def _enrich_days(ctx: StepContext, days: Sequence[date], counts: dict[str, int])
     """Work `days` (newest first) until the budget, the failure cap or the work runs out."""
     with open_reader(ctx.settings, ENRICH_CACHE_DIR) as reader:
         landed = reader.landed_days()
+        unavailable = unavailable_days(ctx.settings, days, landed, "enrich")
         for position, day in enumerate(days):
             if _must_stop(ctx, counts):
                 counts["days_left"] = len(days) - position
                 return
             if day not in landed:
-                counts["days_waiting_tape"] += 1
-                log.info("enrich %s waiting for the tape", day.isoformat())
+                _skip_missing_tape(day, day in unavailable, counts)
                 continue
             _enrich_day(ctx, reader, day, counts)
+
+
+def _skip_missing_tape(day: date, unavailable: bool, counts: dict[str, int]) -> None:
+    """A day with no tape in R2: skipped, and counted as unavailable (the tape job marked it, no
+    tape will land) or as waiting (it may yet land). Neither is an alert."""
+    if unavailable:
+        counts["days_unavailable"] += 1
+        log.info("enrich %s marked unavailable by the tape job, skipped", day.isoformat())
+    else:
+        counts["days_waiting_tape"] += 1
+        log.info("enrich %s waiting for the tape", day.isoformat())
 
 
 def _must_stop(ctx: StepContext, counts: dict[str, int]) -> bool:

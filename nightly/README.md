@@ -472,7 +472,15 @@ the columns existed, or it has no outcome yet. A `ws_cron` source next to a non-
 `outcome_tape_version` is a feed value the tape could not price and kept.
 
 **Each night.** A day with work but no landed tape waits (`days_waiting_tape`, no
-alert); the step works it once the tape lands. For a landed day the step downloads
+alert); the step works it once the tape lands. A day with no landed tape that the tape
+job marked unavailable (UW never posted it; the marker is
+`fulltape/_unavailable/<day>.json`, and the tape job already sent its own warning when it
+wrote it) is skipped and counted in `days_unavailable`, with one info line and no alert:
+no tape will land for it, so its work would otherwise wait every night. A landed tape
+wins over a marker. The step lists the markers once, with one request, on a night a day
+has no tape; if the listing fails it logs the exception class and treats every such day
+as waiting, and the step does not fail (`src/tape_unavailable.py`, shared with
+`interval-ba-tape`). For a landed day the step downloads
 its tape to `/tmp/nightly/enrich` (`ENRICH_CACHE_DIR`, emptied when the step opens its
 reader, one day on disk at a time, each download held to 600 s by
 `FETCH_DEADLINE_SECONDS` in `_tape_reader.py`, a bound checked between reads, so a
@@ -529,7 +537,8 @@ judged.
 The step's result is `failed` if a day failed, came back all-NULL or had an unpriced
 pass, else `partial` if days are left, else `ok`. Its counts are in the log line
 `step enrich-outcomes ...` and in the `counts` extra of the step alerts:
-`days_processed`, `days_failed`, `days_waiting_tape`, `days_left`,
+`days_processed`, `days_failed`, `days_waiting_tape`, `days_unavailable` (no tape, and
+the tape job marked the day unavailable: skipped, not an alert), `days_left`,
 `tape_markers_reset` (rows whose marker was cleared), `null_days` and `low_days`
 (these two count (table, day) pairs), `unpriced_passes` ((pass, day) units),
 `inversion_leftovers_unpriced` (inversion passes that wrote nothing and tagged 20

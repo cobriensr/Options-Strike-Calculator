@@ -32,10 +32,12 @@ import psycopg2
 import pytest
 import sentry_sdk
 from _tape_reader import FETCH_DEADLINE_SECONDS, TapeReader, TapeReadError
+from botocore.exceptions import EndpointConnectionError
 
 import enrich_step
 import resources
 import steps
+import tape_unavailable
 from config import Settings, load_settings
 from constants import (
     ENRICH_CACHE_DIR,
@@ -48,6 +50,7 @@ from constants import (
 from monitoring import report_step
 from outcome_check import OUTCOME_TABLES, DayShare, outcome_shares
 from pipeline import STEPS
+from r2_store import R2Store
 from steps import StepContext, StepOutcome, run_steps
 from tape_job import DayOutcome
 
@@ -78,6 +81,7 @@ LEFTOVERS = 430
 COUNT_NAMES = {
     "days_processed",
     "days_waiting_tape",
+    "days_unavailable",
     "days_left",
     "days_failed",
     "null_days",
@@ -162,6 +166,10 @@ class Night:
     enrich_lottery: MagicMock
     enrich_silent_boom: MagicMock
     shares: MagicMock
+    r2_class: MagicMock
+    r2: MagicMock
+    # The days the tape job marked unavailable in R2 (`R2Store.unavailable`).
+    unavailable_days: set[date] = field(default_factory=set)
     # What a script returns, or raises, for one ISO date. Absent: an empty DayResult.
     lottery_results: dict[str, LotteryResult | BaseException] = field(default_factory=dict)
     silent_boom_results: dict[str, SilentBoomResult | BaseException] = field(default_factory=dict)
@@ -232,6 +240,9 @@ def night(monkeypatch: pytest.MonkeyPatch) -> Night:
         events.append("open_reader")
         return reader
 
+    r2 = create_autospec(R2Store, instance=True)
+    r2_class = create_autospec(R2Store, return_value=r2)
+
     n = Night(
         events=events,
         conn=conn,
@@ -260,7 +271,10 @@ def night(monkeypatch: pytest.MonkeyPatch) -> Night:
         enrich_lottery=create_autospec(enrich_lottery_outcomes.enrich_one_date),
         enrich_silent_boom=create_autospec(enrich_silent_boom_outcomes.enrich_one_date),
         shares=create_autospec(outcome_shares),
+        r2_class=r2_class,
+        r2=r2,
     )
+    r2.unavailable.side_effect = lambda: set(n.unavailable_days)
     n.list_lottery.return_value = []
     n.list_silent_boom.return_value = []
 
@@ -307,6 +321,8 @@ def night(monkeypatch: pytest.MonkeyPatch) -> Night:
     monkeypatch.setattr(enrich_step, "enrich_lottery_day", n.enrich_lottery)
     monkeypatch.setattr(enrich_step, "enrich_silent_boom_day", n.enrich_silent_boom)
     monkeypatch.setattr(enrich_step, "outcome_shares", n.shares)
+    # The shared helper builds the client, so it is patched where the helper looks it up.
+    monkeypatch.setattr(tape_unavailable, "R2Store", n.r2_class)
     return n
 
 
@@ -385,6 +401,148 @@ def test_day_not_landed_waits_and_is_untouched(
     assert result.counts["days_processed"] == 1
     assert result.counts["days_left"] == 0
     assert night.connect.call_count == 2  # the setup connection and the one landed day
+
+
+def test_an_enrich_day_uw_marked_unavailable_is_not_waited_on(
+    night: Night,
+    settings: Settings,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+    capture_message: MagicMock,
+    capture_exception: MagicMock,
+) -> None:
+    # The tape job marked DAYS[2] unavailable on an earlier night: UW never posted it, so no tape
+    # will land and its unfilled outcomes would wait for one every night. The step skips it and
+    # counts it apart from the days that are only early.
+    night.work(lottery=[DAYS[1], DAYS[2]], silent_boom=[DAYS[2]])
+    night.landed([DAYS[1]])
+    night.unavailable_days = {DAYS[2]}
+
+    with caplog.at_level(logging.INFO, logger="enrich_step"):
+        result = enrich_step.run(_ctx(settings, clock))
+
+    assert night.reader.fetch_day.call_args_list == [
+        call(DAYS[1], deadline=clock.now + FETCH_DEADLINE_SECONDS)
+    ]
+    assert _isos(night.events, "lottery") == [DAYS[1].isoformat()]
+    assert _isos(night.events, "silent_boom") == [DAYS[1].isoformat()]
+    assert result.status == "ok"
+    assert result.counts["days_unavailable"] == 1
+    assert result.counts["days_waiting_tape"] == 0
+    assert (result.counts["days_processed"], result.counts["days_left"]) == (1, 0)
+    # One read of the markers, from the store built for it with the run's settings.
+    night.r2_class.assert_called_once_with(settings)
+    night.r2.unavailable.assert_called_once_with()
+    skipped = [
+        r
+        for r in caplog.records
+        if r.name == "enrich_step" and DAYS[2].isoformat() in r.getMessage()
+    ]
+    assert [(r.levelno, r.getMessage()) for r in skipped] == [
+        (logging.INFO, f"enrich {DAYS[2]} marked unavailable by the tape job, skipped")
+    ]
+    # The tape job warned when it marked the day; the step adds no alert of its own.
+    capture_message.assert_not_called()
+    capture_exception.assert_not_called()
+
+
+def test_an_unmarked_enrich_day_without_a_tape_still_waits(
+    night: Night,
+    settings: Settings,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+    capture_message: MagicMock,
+    capture_exception: MagicMock,
+) -> None:
+    # A marker for some other day must not take this day's place.
+    night.work(lottery=[DAYS[1], DAYS[2]], silent_boom=[DAYS[2]])
+    night.landed([DAYS[1]])
+    night.unavailable_days = {DAYS[0]}
+
+    with caplog.at_level(logging.INFO, logger="enrich_step"):
+        result = enrich_step.run(_ctx(settings, clock))
+
+    assert _isos(night.events, "lottery") == [DAYS[1].isoformat()]
+    assert result.status == "ok"
+    assert result.counts["days_waiting_tape"] == 1
+    assert result.counts["days_unavailable"] == 0
+    assert result.counts["days_processed"] == 1
+    assert f"enrich {DAYS[2]} waiting for the tape" in caplog.text
+    assert "unavailable" not in caplog.text
+    capture_message.assert_not_called()
+    capture_exception.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["client", "listing"])
+def test_the_enrich_unavailable_listing_failing_falls_back_to_waiting(
+    night: Night,
+    settings: Settings,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+    capture_message: MagicMock,
+    capture_exception: MagicMock,
+    stage: str,
+) -> None:
+    # Without the listing the step cannot tell a day UW never posted from one that is only
+    # early, so it does what it did before: the day waits. The read must not fail the step, and
+    # its failure is named by class alone (botocore's text carries the endpoint, which holds the
+    # R2 account id).
+    failure = EndpointConnectionError(endpoint_url="https://acct-1234.r2.cloudflarestorage.com")
+    night.work(lottery=[DAYS[1], DAYS[2]], silent_boom=[DAYS[2]])
+    night.landed([DAYS[1]])
+    night.unavailable_days = {DAYS[2]}
+    if stage == "client":
+        night.r2_class.side_effect = failure
+    else:
+        night.r2.unavailable.side_effect = failure
+
+    with caplog.at_level(logging.DEBUG):
+        result = enrich_step.run(_ctx(settings, clock))
+
+    assert _isos(night.events, "lottery") == [DAYS[1].isoformat()]
+    assert result.status == "ok"
+    assert result.counts["days_waiting_tape"] == 1
+    assert result.counts["days_unavailable"] == 0
+    assert result.counts["days_processed"] == 1
+    # Tried once for the night, not once for each day that waits.
+    assert night.r2_class.call_count == 1
+    # The one warning of the night, from the shared helper's logger.
+    warnings_ = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings_ == ["enrich unavailable-day listing failed (EndpointConnectionError)"]
+    assert f"enrich {DAYS[2]} waiting for the tape" in caplog.text
+    assert "acct-1234" not in caplog.text
+    capture_message.assert_not_called()
+    capture_exception.assert_not_called()
+
+
+def test_an_enrich_day_with_a_tape_and_a_marker_is_enriched(
+    night: Night, settings: Settings, clock: Clock
+) -> None:
+    # The tape job never retries a marked day, so a tape lands beside a marker only if one is put
+    # in R2 by hand. Real data wins: the day is enriched, never skipped. DAYS[0] has no tape,
+    # which is what makes the step read the markers at all.
+    night.work(lottery=[DAYS[0], DAYS[1], DAYS[2]])
+    night.landed([DAYS[1], DAYS[2]])
+    night.unavailable_days = {DAYS[0], DAYS[2]}
+
+    result = enrich_step.run(_ctx(settings, clock))
+
+    night.r2.unavailable.assert_called_once_with()
+    assert _isos(night.events, "lottery") == [DAYS[2].isoformat(), DAYS[1].isoformat()]
+    assert result.counts["days_processed"] == 2
+    assert result.counts["days_unavailable"] == 1  # DAYS[0] alone
+    assert result.counts["days_waiting_tape"] == 0
+
+
+def test_no_listing_on_a_night_every_enrich_day_has_a_tape(
+    night: Night, settings: Settings, clock: Clock
+) -> None:
+    night.work(lottery=[DAYS[0], DAYS[1], DAYS[2]])  # every DAYS entry is landed by default
+
+    result = enrich_step.run(_ctx(settings, clock))
+
+    assert result.counts["days_processed"] == 3
+    night.r2_class.assert_not_called()
 
 
 def test_deadline_leaves_days_for_the_next_night_as_partial(
@@ -1589,6 +1747,7 @@ def test_each_script_count_maps_to_its_own_step_count(
     assert result.counts == {
         "days_processed": 1,
         "days_waiting_tape": 0,
+        "days_unavailable": 0,
         "days_left": 0,
         "days_failed": 0,
         "null_days": 0,
