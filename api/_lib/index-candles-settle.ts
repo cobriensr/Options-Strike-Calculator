@@ -15,7 +15,8 @@
  * `= 'etf_live'` for the fill pass).
  *
  * A stored row with a NULL `source` (written before migration #216) is never
- * planned: only the history runbooks rewrite those.
+ * planned by the live settle: only the history runbooks rewrite those, and
+ * H1 does it through `nullSource: 'replace'` (`SettleSessionInput`).
  */
 
 import {
@@ -59,6 +60,16 @@ export interface SettleSessionInput {
   etf: ReadonlyMap<number, EtfBar>;
   /** The session's stored regular rows, keyed the same way. */
   stored: ReadonlyMap<number, StoredBar>;
+  /**
+   * What `planSettleSession` does with a stored row whose `source` is NULL
+   * (written before migration #216). `'skip'` (the default) plans no row for
+   * it, so the live settle never touches one. `'replace'` plans it like an
+   * `etf_live` row and counts it in `healed`: the history tool H1
+   * (scripts/_lib/index-candle-h1.ts) settles past sessions that are made of
+   * such rows. `planFillPass` does not read it: the fill pass never touches a
+   * NULL-source row.
+   */
+  nullSource?: 'skip' | 'replace';
 }
 
 export interface SettleSessionPlan {
@@ -102,7 +113,8 @@ export interface SettleSessionPlan {
  * `MAX_HALT_MINUTES` halt minutes: they count as missing.
  *
  * Complete: one `schwab` row per bar, skipping a minute whose stored row has a
- * NULL `source`. Volume is the ETF bar's when it is not NULL, else the stored
+ * NULL `source` (unless `nullSource` is `'replace'`: then it is planned like an
+ * `etf_live` row and counted in `healed`). Volume is the ETF bar's when it is not NULL, else the stored
  * row's, else 0. A halt minute plans no row, so a stored row there is left as
  * it is and is not healed. Incomplete: no rows; the report carries what is
  * wrong. `day` must be a trading day: the caller takes it from
@@ -112,6 +124,7 @@ export function planSettleSession(
   input: SettleSessionInput,
 ): SettleSessionPlan {
   const { symbol, day, etf, stored } = input;
+  const replaceNull = input.nullSource === 'replace';
   const minutes = regularMinutes(day);
   // Only the session's own bars count: a stray bar outside it (flat bars after
   // a half day's close, say) must not add to `zeroBars` or make an untrusted run.
@@ -157,10 +170,14 @@ export function planSettleSession(
     const bar = byMinute.get(m);
     if (bar === undefined) continue; // a halt minute: no bar, no row
     const row = stored.get(m);
-    if (row !== undefined && row.source === null) continue;
+    if (row !== undefined && row.source === null && !replaceNull) continue;
 
     plan.rows.push(schwabRow(symbol, day, bar, volumeFor(etf.get(m), row)));
-    if (row === undefined || row.source === 'etf_live') {
+    if (
+      row === undefined ||
+      row.source === 'etf_live' ||
+      (row.source === null && replaceNull)
+    ) {
       plan.healed.push(m);
     } else if (row.source === 'schwab' && ohlcDiffers(bar, row)) {
       plan.revisedSchwab.push(m);

@@ -434,6 +434,71 @@ describe('planSettleSession', () => {
     expect(fill).toEqual({ rows: [], filled: 0, unfilled: 0 });
   });
 
+  it('still skips NULL-source rows by default', () => {
+    const stored = storedFor(FULL);
+    stored.set(at(20), storedAt(at(20), null, { close: 1 }));
+    stored.set(at(21), storedAt(at(21), null, { close: 1 }));
+
+    const absent = planSettleSession(input({ stored }));
+    const skip = planSettleSession(input({ stored, nullSource: 'skip' }));
+
+    // The option left out and `'skip'` are one plan, and it is today's: the two
+    // NULL-source minutes are not planned and not healed.
+    expect(skip).toEqual(absent);
+    expect(absent.status).toBe('complete');
+    expect(absent.rows).toHaveLength(388);
+    expect(absent.rows.map((r) => r.timestamp)).not.toContain(iso(20));
+    expect(absent.rows.map((r) => r.timestamp)).not.toContain(iso(21));
+    expect(absent.healed).toEqual([]);
+    expect(absent.revisedSchwab).toEqual([]);
+  });
+
+  it('replaces a NULL-source row when nullSource is replace', () => {
+    const stored = storedFor(FULL);
+    // A pre-#216 row whose values differ from Schwab's, and one whose ETF
+    // volume is missing, so the stored volume is what it keeps.
+    stored.set(at(20), storedAt(at(20), null, { close: 1, volume: 5 }));
+    stored.set(at(21), storedAt(at(21), null, { close: 1, volume: 777 }));
+    const etf = etfFor(FULL);
+    etf.set(at(21), etfAt(at(21), null));
+
+    const plan = planSettleSession(
+      input({ stored, etf, nullSource: 'replace' }),
+    );
+
+    expect(plan.status).toBe('complete');
+    expect(plan.rows).toHaveLength(390);
+    const row20 = plan.rows.find((r) => r.timestamp === iso(20));
+    expect(row20).toEqual({
+      symbol: 'SPX',
+      date: DAY,
+      timestamp: iso(20),
+      open: candleAt(at(20)).open,
+      high: candleAt(at(20)).high,
+      low: candleAt(at(20)).low,
+      close: candleAt(at(20)).close,
+      volume: 100, // the ETF bar's
+      market_time: 'r',
+      source: 'schwab',
+    });
+    expect(plan.rows.find((r) => r.timestamp === iso(21))?.volume).toBe(777);
+    // Planned like an etf_live row: healed, never a revised Schwab bar.
+    expect(plan.healed).toEqual([at(20), at(21)]);
+    expect(plan.revisedSchwab).toEqual([]);
+  });
+
+  it('plans the same with replace as with skip when no stored row has a NULL source', () => {
+    const stored = storedFor(FULL);
+    stored.set(at(10), storedAt(at(10), 'schwab', { close: 1 }));
+    stored.set(at(12), storedAt(at(12), 'etf_live', { close: 1 }));
+    stored.delete(at(13));
+    stored.set(at(14), storedAt(at(14), 'etf_fit', { close: 1 }));
+
+    expect(planSettleSession(input({ stored, nullSource: 'replace' }))).toEqual(
+      planSettleSession(input({ stored })),
+    );
+  });
+
   it('keeps the stored volume when the ETF volume is NULL', () => {
     const etf = etfFor(FULL);
     etf.set(at(30), etfAt(at(30), null)); // NULL volume, stored 777
