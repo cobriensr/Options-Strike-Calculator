@@ -89,8 +89,12 @@ import {
   commitManifest,
   historyBackupDir,
   historyGuard,
+  runLog,
   stoppedResult,
+  strandedCheck,
+  strandedTail,
   type CommandResult,
+  type EmitLines,
 } from './index-candle-history.js';
 import { getSchwabAccessToken, readSchwabEnv } from './schwab-local.mjs';
 
@@ -320,7 +324,13 @@ function faultLines(
 
 // ── The command ────────────────────────────────────────────
 
-type DayStatus = 'would-write' | 'written' | 'unchanged' | 'skipped' | 'failed';
+type DayStatus =
+  | 'would-write'
+  | 'written'
+  | 'unchanged'
+  | 'skipped'
+  | 'stranded'
+  | 'failed';
 
 interface DayResult {
   status: DayStatus;
@@ -473,13 +483,17 @@ async function runDay(input: DayInput): Promise<DayResult> {
     planned;
 
   if (changed.length === 0) {
+    // Nothing to clip is also what a day looks like after a run clipped it and
+    // died before its commit: look for that run.
+    const stranded = await strandedCheck('h4', symbol, day, head);
     return {
-      status: 'unchanged',
+      status: stranded.status === 'clear' ? 'unchanged' : stranded.status,
       lines: [
         `${head}: nothing to clip (${planned.fitRows} etf_fit row(s) checked; ` +
           `Schwab's range ${priceText(official.range.low)}-${priceText(official.range.high)}; ` +
           `${faults} fault(s))`,
         ...extra,
+        ...stranded.lines,
       ],
       ...noCounts,
       faults,
@@ -556,6 +570,8 @@ export interface H4Options {
   /** The one ET day to run, `YYYY-MM-DD`; null runs every day `h4Days` lists (`--all`). */
   date: string | null;
   apply: boolean;
+  /** Takes each day's lines as the day finishes, then the summary (see `runLog`). */
+  emit?: EmitLines;
 }
 
 /**
@@ -619,15 +635,24 @@ async function loadOfficialRanges(
  * floor are checked again before each day, a refusal ending the run with the
  * days before it kept and the rest listed as not run: exit 3, or exit 1 when a
  * day before it was skipped or failed (`stoppedResult`). One day's skip or
- * failure is listed and the run goes on: exit 1 at the end. Faults never change
- * the exit code. Never rejects for a day. A floor read rejected before a day
- * ends the run with exit 1, the lines so far, the reason and the days not run;
- * one rejected before the run starts, and a git that cannot name the checkout,
- * propagate (nothing was done yet; the CLI ends with exit 1).
+ * failure is listed and the run goes on: exit 1 at the end. A day with nothing
+ * to clip looks for a stranded run of its own (`strandedCheck`: an h4 manifest
+ * of the day that never committed and was not undone, with no later one): it is
+ * named with the manifest and its undo, counts as bad, and the run ends with
+ * exit 1, dry run or not. Faults never change the exit code. Never rejects for
+ * a day. A floor read rejected before a day ends the run with exit 1, the lines
+ * so far, the reason and the days not run; one rejected before the run starts,
+ * and a git that cannot name the checkout, propagate (nothing was done yet; the
+ * CLI ends with exit 1).
+ *
+ * With `emit`, each day's lines and then the summary are handed to it as soon
+ * as they are final (`runLog`); the returned `lines` hold all of them, and a
+ * refusal, a failure to load Schwab's range or a stop after them (or in their
+ * place), which are not emitted.
  */
 export async function runH4(
   sql: Sql,
-  { symbol, date, apply }: H4Options,
+  { symbol, date, apply, emit }: H4Options,
 ): Promise<CommandResult> {
   // The clock comes first, before the database, git or Schwab is touched.
   const clockRefusal = historyGuard({ fetchesSchwab: true });
@@ -656,13 +681,12 @@ export async function runH4(
   }
   const first = days[0];
   const last = days.at(-1);
+  const { lines, report } = runLog(emit);
   if (first === undefined || last === undefined) {
-    return {
-      exitCode: EXIT_OK,
-      lines: [
-        `${symbol} h4: no etf_fit regular row before the switch floor, nothing to do`,
-      ],
-    };
+    report([
+      `${symbol} h4: no etf_fit regular row before the switch floor, nothing to do`,
+    ]);
+    return { exitCode: EXIT_OK, lines };
   }
 
   const loaded = await loadOfficialRanges(symbol, first, last);
@@ -670,12 +694,12 @@ export async function runH4(
     return { exitCode: EXIT_FAILED, lines: loaded.failure };
   }
 
-  const lines: string[] = [];
   const counts: Record<DayStatus, number> = {
     'would-write': 0,
     written: 0,
     unchanged: 0,
     skipped: 0,
+    stranded: 0,
     failed: 0,
   };
   const totals = { rows: 0, highs: 0, lows: 0, faults: 0 };
@@ -706,7 +730,7 @@ export async function runH4(
           `Stopped before ${day}: ${stop}`,
           `Not run: ${days.slice(i).join(', ')}`,
         ],
-        counts.skipped + counts.failed,
+        counts.skipped + counts.stranded + counts.failed,
       );
     }
 
@@ -723,22 +747,25 @@ export async function runH4(
     totals.highs += result.highs;
     totals.lows += result.lows;
     totals.faults += result.faults;
-    lines.push(...result.lines);
+    // Printed now, not when the run returns: a run that is killed part-way has
+    // already shown every day it finished, manifest included.
+    report(result.lines);
   }
 
-  const bad = counts.skipped + counts.failed;
-  lines.push(
+  const bad = counts.skipped + counts.stranded + counts.failed;
+  report([
     `${symbol} h4 ${first} to ${last}: ${days.length} day(s): ` +
       (apply
         ? `${counts.written} written, ${counts.unchanged} unchanged`
         : `${counts['would-write']} would write, ${counts.unchanged} unchanged`) +
-      `, ${counts.skipped} skipped, ${counts.failed} failed`,
+      `, ${counts.skipped} skipped, ${counts.failed} failed` +
+      strandedTail(counts.stranded),
     apply
       ? `  rows written: ${totals.rows}; faults: ${totals.faults}`
       : `  rows that would be written: ${totals.rows} (${totals.highs} high(s) and ${totals.lows} low(s) clipped); faults: ${totals.faults}`,
-  );
-  if (!apply) {
-    lines.push('DRY RUN: nothing written. Re-run with --apply to write.');
-  }
+    ...(apply
+      ? []
+      : ['DRY RUN: nothing written. Re-run with --apply to write.']),
+  ]);
   return { exitCode: bad > 0 ? EXIT_FAILED : EXIT_OK, lines };
 }

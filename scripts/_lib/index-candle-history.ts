@@ -932,23 +932,32 @@ export interface UncommittedRun {
 
 /** What `changedDays` found in the folder. */
 export interface ChangedDays {
-  /** Symbol, then date, then the kinds that ran, sorted: committed runs only. */
+  /**
+   * Symbol, then date, then the kinds that ran, sorted: the committed runs and
+   * the uncommitted ones that were not undone (a run that died after its write
+   * may have changed the day).
+   */
   days: Map<string, Map<string, string[]>>;
-  /** The runs that are not in `days` because they never committed, oldest file name first. */
+  /**
+   * The uncommitted runs that were not undone, oldest file name first. Their
+   * days are in `days` too; this is for the note that says the run never
+   * finished.
+   */
   uncommitted: UncommittedRun[];
 }
 
 /**
- * The days a committed run changed: symbol, then date, then the kinds (of
- * `kinds`) that ran, sorted. Read from the committed manifests in `dir`. An
- * uncommitted manifest is a run that may have written and died, so its day is
- * not listed, and it is returned in `uncommitted` instead (undone ones are not:
- * the undo put them back), for the caller to say so. An undone run's manifest
- * stays committed, so its day is still listed: its outputs may have been
- * rebuilt in between, and a rebuild of an unchanged day costs time, not
- * correctness. Throws, naming the file, on a manifest it cannot read: skipping
- * it would leave a changed day off the list. A folder not made yet lists
- * nothing.
+ * The days a run changed: symbol, then date, then the kinds (of `kinds`) that
+ * ran, sorted. Read from the manifests in `dir`: every committed one, and every
+ * uncommitted one that was not undone, since a run that died between its write
+ * and its commit changed the day and a rebuild must redo it (a re-run of the
+ * day then plans nothing, so no later manifest would say so). Those uncommitted
+ * runs are also returned in `uncommitted`, for the caller's note. An uncommitted
+ * run that was undone is left out: the undo put the day back. An undone
+ * committed run stays listed: its outputs may have been rebuilt in between, and
+ * a rebuild of an unchanged day costs time, not correctness. Throws, naming the
+ * file, on a manifest it cannot read: skipping it would leave a changed day off
+ * the list. A folder not made yet lists nothing.
  */
 export async function changedDays(
   dir: string,
@@ -959,15 +968,13 @@ export async function changedDays(
   for (const { file, manifest } of await listManifests(dir)) {
     if (!kinds.includes(manifest.kind)) continue;
     if (!manifest.committed) {
-      if (manifest.undone !== true) {
-        uncommitted.push({
-          file,
-          symbol: manifest.symbol,
-          date: manifest.date,
-          kind: manifest.kind,
-        });
-      }
-      continue;
+      if (manifest.undone === true) continue;
+      uncommitted.push({
+        file,
+        symbol: manifest.symbol,
+        date: manifest.date,
+        kind: manifest.kind,
+      });
     }
     const byDate = found.get(manifest.symbol) ?? new Map<string, Set<string>>();
     const ran = byDate.get(manifest.date) ?? new Set<string>();
@@ -1030,11 +1037,134 @@ export async function standingRuns(
     }));
 }
 
+/** A run that may have written and was never committed or undone, and nothing came after it. */
+export interface StrandedRun {
+  file: string;
+  kind: string;
+  symbol: string;
+  date: string;
+  /** The database's clock when its backup was read, the order the undo uses. */
+  marker: string;
+}
+
 /**
- * One line a changed day, `SPX 2026-11-12 h1,h4`, for one symbol or all. Then,
- * when a run of that symbol never committed, a last line naming its manifest,
- * `NOTE: 1 uncommitted manifest(s): <file>`: its day is not on the list above,
- * though it may have written.
+ * The runs of one `kind` on one `symbol` that are stranded: `committed: false`,
+ * not `undone`, and with no later manifest (by `marker`, the order `runUndo`
+ * uses) of the same kind for the same symbol and date, whatever that later one
+ * is. Such a run wrote, or may have, and nothing since has covered the day: a
+ * re-run finds the day as the run left it, plans nothing and reports "nothing
+ * to write". Oldest date first, then oldest run; `date` keeps one day. A run
+ * with a later one is not named: that later run read the day as it stood, so
+ * the day was not finished when it ran. Throws, naming the file, on a manifest
+ * it cannot read, since it may be the run that stranded; a folder not made yet
+ * has none.
+ */
+export async function strandedRuns(
+  dir: string,
+  { kind, symbol, date }: { kind: string; symbol: string; date?: string },
+): Promise<StrandedRun[]> {
+  const mine = (await listManifests(dir)).filter(
+    ({ manifest }) => manifest.kind === kind && manifest.symbol === symbol,
+  );
+  // The last backup of each day: a run before it is not the last word on its day.
+  const last = new Map<string, string>();
+  for (const { manifest } of mine) {
+    const seen = last.get(manifest.date);
+    if (seen === undefined || manifest.marker > seen) {
+      last.set(manifest.date, manifest.marker);
+    }
+  }
+  return mine
+    .filter(
+      ({ manifest }) =>
+        !manifest.committed &&
+        manifest.undone !== true &&
+        manifest.marker >= (last.get(manifest.date) ?? '') &&
+        (date === undefined || manifest.date === date),
+    )
+    .map(({ file, manifest }) => ({
+      file,
+      kind: manifest.kind,
+      symbol: manifest.symbol,
+      date: manifest.date,
+      marker: manifest.marker,
+    }))
+    .sort((a, b) => textOrder(a.date, b.date) || textOrder(a.marker, b.marker));
+}
+
+const textOrder = (a: string, b: string): number =>
+  a < b ? -1 : a > b ? 1 : 0;
+
+/**
+ * The lines that name stranded runs of one day: a headline, then for each its
+ * manifest and the command that undoes it. The undo is `undo <manifest>
+ * --apply`, as a failed day's lines give it, and it works on a manifest that
+ * never committed; the day can be run again after it.
+ */
+export function strandedLines(
+  head: string,
+  runs: readonly StrandedRun[],
+): string[] {
+  const one = runs.length === 1;
+  const count = `${runs.length} runs`;
+  return [
+    `${head}: STRANDED: ${one ? 'a run' : count} of this day never committed and ${one ? 'was' : 'were'} not undone, so ${one ? 'it' : 'they'} may have written`,
+    ...runs.map(
+      (run) =>
+        `  manifest ${run.file} is not committed. Undo the day with: undo ${run.file} --apply`,
+    ),
+  ];
+}
+
+/** The end of a summary line when days were stranded: `, 2 stranded`; nothing when none were. */
+export const strandedTail = (stranded: number): string =>
+  stranded > 0 ? `, ${stranded} stranded` : '';
+
+/** What a day that plans nothing to write finds when it looks for a stranded run. */
+export interface StrandedCheck {
+  status: 'clear' | 'stranded' | 'failed';
+  lines: string[];
+}
+
+/**
+ * The check a day makes when it plans nothing to write: is a run of this
+ * command's `kind` on this `symbol` and `date` stranded (`strandedRuns`)? A day
+ * that does write is not checked, because its new manifest is the later one.
+ * Never rejects: a folder or manifest that cannot be read is a failed check,
+ * with the reason in its line, since the manifest may be the run that stranded.
+ * `head` is the day's own heading, which its lines start with.
+ */
+export async function strandedCheck(
+  kind: string,
+  symbol: string,
+  date: string,
+  head: string,
+): Promise<StrandedCheck> {
+  try {
+    const runs = await strandedRuns(historyBackupDir(), {
+      kind,
+      symbol,
+      date,
+    });
+    return runs.length === 0
+      ? { status: 'clear', lines: [] }
+      : { status: 'stranded', lines: strandedLines(head, runs) };
+  } catch (err) {
+    return {
+      status: 'failed',
+      lines: [
+        `${head}: FAILED, the manifests could not be read to look for a run that never committed: ${err instanceof Error ? err.message : String(err)}`,
+      ],
+    };
+  }
+}
+
+/**
+ * One line a changed day, `SPX 2026-11-12 h1,h4`, for one symbol or all, an
+ * uncommitted run's day among them. Then, when a run of that symbol never
+ * committed, a last line naming its manifest, `NOTE: 1 uncommitted
+ * manifest(s): <file>`: its day is on the list above, but its run never
+ * finished and may have written only part of the day (or all of it).
  */
 export function changedDaysLines(
   { days, uncommitted }: ChangedDays,
@@ -1065,10 +1195,40 @@ export function changedDaysLines(
 
 // ── The commands ───────────────────────────────────────────
 
-/** What a command prints and the exit code it ends with. */
+/**
+ * What a command prints and the exit code it ends with. `lines` is everything
+ * the command printed, in order. A command given an `emit` handed its leading
+ * lines to it as they became final, a finished day at a time and then the
+ * summary (`runLog`); what follows them in `lines` was not emitted. That is a
+ * refusal or a stop, which the caller puts on stderr.
+ */
 export interface CommandResult {
   exitCode: number;
   lines: string[];
+}
+
+/** Takes the lines of a finished day, or the summary of a run, the moment they are final. */
+export type EmitLines = (lines: readonly string[]) => void;
+
+/**
+ * The lines of a run that reports as it goes. `report` adds a finished day's
+ * lines, or the summary, to `lines` and hands them to `emit` at once, so a run
+ * that is killed part-way has already printed every day it finished, with its
+ * manifest. A refusal, a stop or a failure to start is added to the result
+ * without `report`: it is not emitted, and comes after everything that was.
+ */
+export function runLog(emit?: EmitLines): {
+  lines: string[];
+  report: (batch: readonly string[]) => void;
+} {
+  const lines: string[] = [];
+  return {
+    lines,
+    report(batch) {
+      lines.push(...batch);
+      emit?.(batch);
+    },
+  };
 }
 
 /**

@@ -112,8 +112,11 @@ import {
   commitManifest,
   historyBackupDir,
   historyGuard,
+  runLog,
   runUndo,
   standingRuns,
+  strandedLines,
+  strandedRuns,
   undoHistory,
   type HistoryManifest,
 } from './index-candle-history.js';
@@ -1402,7 +1405,7 @@ describe('changedDays', () => {
     expect([...days.get('SPX')!.keys()]).toEqual(['2026-11-12', '2026-11-13']);
   });
 
-  it('keeps an uncommitted manifest off the days, and returns it for the note', async () => {
+  it('lists the day of an uncommitted run that was not undone like any other day, and returns the run for the note', async () => {
     const dir = path.join(tmp, 'history');
     const dead = writeManifest(dir, 'a', {
       date: '2026-11-12',
@@ -1412,10 +1415,24 @@ describe('changedDays', () => {
 
     const { days, uncommitted } = await changedDays(dir, ['h1']);
 
-    expect([...days.get('SPX')!.keys()]).toEqual(['2026-11-13']);
+    // The run may have written before it died: its day is on the list.
+    expect([...days.get('SPX')!.keys()]).toEqual(['2026-11-12', '2026-11-13']);
+    expect(days.get('SPX')!.get('2026-11-12')).toEqual(['h1']);
     expect(uncommitted).toEqual([
       { file: dead, symbol: 'SPX', date: '2026-11-12', kind: 'h1' },
     ]);
+  });
+
+  it('adds the kind of an uncommitted run to a day another run committed', async () => {
+    const dir = path.join(tmp, 'history');
+    writeManifest(dir, 'a', { kind: 'h1' });
+    writeManifest(dir, 'b', { kind: 'h4', committed: false });
+
+    const { days } = await changedDays(dir, ['h1', 'h4']);
+
+    expect(days).toEqual(
+      new Map([['SPX', new Map([['2026-11-12', ['h1', 'h4']]])]]),
+    );
   });
 
   it('returns only the uncommitted runs of the kinds asked for, and not one that was undone', async () => {
@@ -1424,9 +1441,26 @@ describe('changedDays', () => {
     writeManifest(dir, 'b', { committed: false, kind: 'h4' }); // not asked for
     writeManifest(dir, 'c', { committed: false, kind: 'h1', undone: true }); // put back
 
-    const { uncommitted } = await changedDays(dir, ['h1']);
+    const { days, uncommitted } = await changedDays(dir, ['h1']);
 
     expect(uncommitted.map((u) => u.file)).toEqual([asked]);
+    expect(days).toEqual(new Map([['SPX', new Map([['2026-11-12', ['h1']]])]]));
+  });
+
+  it('does not list the day of an uncommitted run that was undone, nor one of a kind not asked for', async () => {
+    const dir = path.join(tmp, 'history');
+    writeManifest(dir, 'a', {
+      date: '2026-11-12',
+      committed: false,
+      undone: true,
+    });
+    writeManifest(dir, 'b', {
+      date: '2026-11-13',
+      committed: false,
+      kind: 'h4',
+    });
+
+    expect((await changedDays(dir, ['h1'])).days).toEqual(new Map());
   });
 
   it('keeps only the kinds asked for', async () => {
@@ -1462,7 +1496,7 @@ describe('changedDays', () => {
     );
   });
 
-  it('lists a run the module itself made as uncommitted, then as a day once it is committed', async () => {
+  it('lists a run the module itself made as a day with a note while it is uncommitted, and with no note once it is committed', async () => {
     const { manifestFile } = await backupIndexDay(sql, {
       kind: 'h4',
       symbol: 'NDX',
@@ -1471,7 +1505,7 @@ describe('changedDays', () => {
     });
     const dir = historyBackupDir();
     expect(await changedDays(dir, ['h4'])).toEqual({
-      days: new Map(),
+      days: new Map([['NDX', new Map([[DAY, ['h4']]])]]),
       uncommitted: [
         { file: manifestFile, symbol: 'NDX', date: DAY, kind: 'h4' },
       ],
@@ -1550,6 +1584,177 @@ describe('standingRuns', () => {
     await expect(standingRuns(dir, ASKED)).rejects.toThrow(
       /torn\.manifest\.json is not valid JSON/,
     );
+  });
+});
+
+// ── strandedRuns ───────────────────────────────────────────
+
+describe('strandedRuns', () => {
+  const ASKED = { kind: 'h1', symbol: 'SPX' } as const;
+  const dir = (): string => path.join(tmp, 'history');
+  // A marker is the database clock when a backup was read: text order is time order.
+  const at = (n: number): string => `2026-12-10T00:00:0${n}.000000Z`;
+
+  it('names a run that never committed, was not undone and has no later run of its kind on the day', async () => {
+    const dead = writeManifest(dir(), 'a', { committed: false, marker: at(1) });
+
+    expect(await strandedRuns(dir(), ASKED)).toEqual([
+      {
+        file: dead,
+        kind: 'h1',
+        symbol: 'SPX',
+        date: '2026-11-12',
+        marker: at(1),
+      },
+    ]);
+  });
+
+  it.each([
+    ['a committed run', { committed: true }],
+    ['an uncommitted run that was undone', { committed: false, undone: true }],
+  ])('does not name %s', async (_name, fields) => {
+    writeManifest(dir(), 'a', fields);
+
+    expect(await strandedRuns(dir(), ASKED)).toEqual([]);
+  });
+
+  it.each([
+    ['a committed run', { committed: true }, []],
+    ['a committed run that was undone', { committed: true, undone: true }, []],
+    // Only the last run of a kind on a day can stand: the later one is named, not the first.
+    ['an uncommitted run', { committed: false }, [2]],
+    [
+      'an uncommitted run that was undone',
+      { committed: false, undone: true },
+      [],
+    ],
+  ])(
+    'does not name a run once a later run of its kind on the day exists: %s',
+    async (_name, later, named) => {
+      writeManifest(dir(), 'a', { committed: false, marker: at(1) });
+      writeManifest(dir(), 'b', { marker: at(2), ...later });
+
+      const stranded = await strandedRuns(dir(), ASKED);
+
+      expect(stranded.map((r) => r.marker)).toEqual(named.map(at));
+    },
+  );
+
+  it('still names a run when the later runs are of another kind, symbol or day, or are older', async () => {
+    const dead = writeManifest(dir(), 'a', { committed: false, marker: at(5) });
+    writeManifest(dir(), 'b', { kind: 'h4', marker: at(6) });
+    writeManifest(dir(), 'c', { symbol: 'NDX', marker: at(7) });
+    writeManifest(dir(), 'd', { date: '2026-11-13', marker: at(8) });
+    writeManifest(dir(), 'e', { marker: at(1) }); // an older committed run
+
+    expect((await strandedRuns(dir(), ASKED)).map((r) => r.file)).toEqual([
+      dead,
+    ]);
+  });
+
+  it('takes the later run by marker, not by file name', async () => {
+    // File "z" sorts last but was backed up first.
+    const early = writeManifest(dir(), 'z', {
+      committed: false,
+      marker: at(1),
+    });
+    writeManifest(dir(), 'a', { committed: true, marker: at(2) });
+    expect(await strandedRuns(dir(), ASKED)).toEqual([]);
+
+    rmSync(early);
+    writeManifest(dir(), 'm', { committed: false, marker: at(3) });
+    expect((await strandedRuns(dir(), ASKED)).map((r) => r.marker)).toEqual([
+      at(3),
+    ]);
+  });
+
+  it('keeps one symbol and kind, one date when asked, and lists oldest day first', async () => {
+    const d13 = writeManifest(dir(), 'a', {
+      committed: false,
+      date: '2026-11-13',
+    });
+    const d12 = writeManifest(dir(), 'b', {
+      committed: false,
+      date: '2026-11-12',
+    });
+    writeManifest(dir(), 'c', { committed: false, symbol: 'NDX' });
+    writeManifest(dir(), 'd', { committed: false, kind: 'h4' });
+
+    expect((await strandedRuns(dir(), ASKED)).map((r) => r.file)).toEqual([
+      d12,
+      d13,
+    ]);
+    expect(
+      (await strandedRuns(dir(), { ...ASKED, date: '2026-11-13' })).map(
+        (r) => r.file,
+      ),
+    ).toEqual([d13]);
+  });
+
+  it('is empty before any run has made the folder', async () => {
+    expect(await strandedRuns(path.join(tmp, 'nothing-yet'), ASKED)).toEqual(
+      [],
+    );
+  });
+
+  it('throws, naming the file, on a manifest it cannot read: it may be the one that stranded', async () => {
+    mkdirSync(dir(), { recursive: true });
+    writeFileSync(path.join(dir(), 'torn.manifest.json'), '{"version":1,');
+
+    await expect(strandedRuns(dir(), ASKED)).rejects.toThrow(
+      /torn\.manifest\.json is not valid JSON/,
+    );
+  });
+});
+
+describe('strandedLines', () => {
+  const run = (file: string) => ({
+    file,
+    kind: 'h1',
+    symbol: 'SPX',
+    date: '2026-11-12',
+    marker: '2026-12-10T00:00:01.000000Z',
+  });
+
+  it('names the manifest and gives its undo command', () => {
+    expect(
+      strandedLines('SPX 2026-11-12 (saved file)', [run('/h/a.manifest.json')]),
+    ).toEqual([
+      'SPX 2026-11-12 (saved file): STRANDED: a run of this day never committed and was not undone, so it may have written',
+      '  manifest /h/a.manifest.json is not committed. Undo the day with: undo /h/a.manifest.json --apply',
+    ]);
+  });
+
+  it('says how many when more than one stands', () => {
+    const lines = strandedLines('SPX 2026-11-12', [
+      run('/h/a.manifest.json'),
+      run('/h/b.manifest.json'),
+    ]);
+
+    expect(lines[0]).toContain(
+      '2 runs of this day never committed and were not undone',
+    );
+    expect(lines.slice(1)).toHaveLength(2);
+  });
+});
+
+describe('runLog', () => {
+  it('keeps every line in order and hands each reported batch to emit as it comes', () => {
+    const emitted: string[][] = [];
+    const log = runLog((batch) => emitted.push([...batch]));
+
+    log.report(['day 1', 'day 1 detail']);
+    expect(emitted).toEqual([['day 1', 'day 1 detail']]);
+    log.report(['summary']);
+
+    expect(log.lines).toEqual(['day 1', 'day 1 detail', 'summary']);
+    expect(emitted).toEqual([['day 1', 'day 1 detail'], ['summary']]);
+  });
+
+  it('works with no emit', () => {
+    const log = runLog();
+    log.report(['a']);
+    expect(log.lines).toEqual(['a']);
   });
 });
 
