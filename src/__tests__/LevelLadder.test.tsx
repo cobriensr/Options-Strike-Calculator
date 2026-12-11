@@ -877,8 +877,8 @@ describe('<LevelLadder> open positions', () => {
 
     it('is announced by a polite status region that is already in the page when the line appears', () => {
       // A live region that mounts together with its text is not reliably
-      // announced, so the region stays for as long as the gate is on and only
-      // the line comes and goes inside it.
+      // announced, so the region stays for as long as the ladder body shows
+      // with the gate on, and only the line comes and goes inside it.
       const good: Partial<UseOpenShortStrikesResult> = {
         strikes: OPEN,
         source: 'schwab',

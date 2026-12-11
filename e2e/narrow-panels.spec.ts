@@ -240,9 +240,9 @@ async function stubLadderApis(page: Page) {
  * body `handleReadonlyFetch` sends (api/positions.ts), with the legs the
  * ladder's hook parses (`putCall`, `strike`, `expiration`, `quantity`) and the
  * fields around them. A short call at 6830 and a short put at 6740, both
- * expiring on the pinned date, sit on the ladder's busiest rows: 6830 holds
- * State major call and 6740 two levels. With the source line, the header
- * becomes its longest.
+ * expiring on the pinned date, each sit on a row that also carries level
+ * chips: 6830 holds State major call and 6740 two levels. With the source
+ * line, the header becomes its longest.
  */
 const CSV_POSITIONS = {
   positions: {

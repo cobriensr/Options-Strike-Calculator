@@ -467,9 +467,11 @@ function LevelLadderInner({
       )}
 
       {/*
-        The live region is in the page for as long as the gate is on, and only
-        the line mounts inside it: a region that appears together with its text
-        is not reliably announced. Empty, it has no box and no border.
+        The live region is in the page for as long as the ladder body shows with
+        the gate on (the waiting, loading and both-views-failed states return
+        earlier), and only the line mounts inside it: a region that appears
+        together with its text is not reliably announced. Empty, it has no box
+        and no border.
       */}
       {showOpen && (
         <div role="status" aria-live="polite" aria-atomic="true">

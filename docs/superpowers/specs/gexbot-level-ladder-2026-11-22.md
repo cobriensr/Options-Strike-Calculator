@@ -1087,8 +1087,10 @@ the text above does not say:
 - **Unavailable line.** Its own line under the levels line, styled like it,
   reading exactly "Open positions unavailable". The strikes from the last
   good answer stay on the ladder. The line sits inside a polite
-  `role="status"` region that is in the page for as long as the gate is on,
-  and only the line mounts and unmounts inside it: a live region that appears
+  `role="status"` region that is in the page for as long as the ladder body
+  shows with the gate on (the waiting, loading and both-views-failed states
+  return earlier), and only the line mounts and unmounts inside it: a live
+  region that appears
   together with its text is not reliably announced, so a screen reader would
   not hear that the legs on screen may be stale. Empty, the region has no box
   and no border (the line carries both).
