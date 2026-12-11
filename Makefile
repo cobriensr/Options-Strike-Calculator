@@ -267,8 +267,8 @@ update: enrich refit
 	@# of the headline metrics for trend charting.
 	@#
 	@# Total runtime ~3-4 min: most of it is `flow_inversion_timing.py`,
-	@# which re-runs the simulate_flow_inversion algorithm against every
-	@# enriched fire to capture inversion timestamps (parquet replay).
+	@# which re-runs the exit rule (simulate_rollover_exit) against every
+	@# enriched fire to capture the sale's timestamp (parquet replay).
 	$(PYTHON) scripts/exit_policy_search.py --parquet-dir "$(PARQUET_DIR)"
 	$(PYTHON) scripts/feature_audit.py
 	$(PYTHON) scripts/flow_inversion_timing.py --parquet-dir "$(PARQUET_DIR)"
