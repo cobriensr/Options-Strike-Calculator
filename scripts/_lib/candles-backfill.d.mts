@@ -10,6 +10,9 @@ import type { Redis } from '@upstash/redis';
 /** UW's cap on /stock/{ticker}/ohlc/{size} rows: an answer this long was cut short. */
 export const UW_CANDLE_LIMIT: number;
 
+/** Why a UW bar is left out of `toEtfRows`' and `toIndexRows`' rows, in the words a report gives for its count. */
+export const DROPPED_BAR_REASONS: string;
+
 /** One bar of UW's /stock/{ticker}/ohlc/1m answer: it always has a `start_time`. */
 export interface UwCandleRow {
   start_time: string;

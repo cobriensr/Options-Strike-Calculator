@@ -1561,7 +1561,7 @@ describe('runH5, UW answers that fail the day', () => {
     [
       'a bar the mapper leaves out',
       { kind: 'ok', rows: [{ ...uwRow(DAY, 0), close: 'abc' }] },
-      /no regular-session bar for SPY 2026-10-13 \(1 bar\(s\) left out: on another ET day, a repeated minute or malformed\)/,
+      /no regular-session bar for SPY 2026-10-13 \(1 bar\(s\) left out: on another ET day, a repeated minute, malformed, or a price of 0 or below\)/,
     ],
     ['a thrown request', new Error('socket hang up'), /socket hang up/],
   ] as const)(
@@ -1596,7 +1596,42 @@ describe('runH5, UW answers that fail the day', () => {
     expect(manifests()).toEqual([]);
   });
 
-  it('says how many UW bars it left out and the three reasons: another ET day, a repeated minute, malformed', async () => {
+  it('leaves a stored bar alone when UW prices its final bar at 0 or below, and says the bar was left out', async () => {
+    await seedScenario();
+    const before = await etfState();
+    setUw(
+      'SPY',
+      DAY,
+      uwDay(DAY, {
+        over: {
+          // Minute 10 is stored as a partial bar: a 0 would overwrite it.
+          10: { open: '0.00', high: '0.00', low: '0.00', close: '0.00' },
+          // A negative price on minute 11, another partial bar.
+          11: { close: '-600.20' },
+        },
+        extra: uwOutside(DAY),
+      }),
+    );
+
+    const out = await runH5(sql, RUN);
+
+    expect(out.exitCode).toBe(0);
+    const after = await etfState();
+    // Minutes 10 and 11 keep what was stored; the other partial bar (200) is final.
+    for (const i of [10, 11]) {
+      expect(after.find((r) => r.i === i)).toEqual(
+        before.find((r) => r.i === i),
+      );
+    }
+    expect(after.find((r) => r.i === 200)?.volume).toBe('1200');
+    expect(text(out)).toContain(
+      '  left out 2 UW bar(s): on another ET day, a repeated minute, malformed, or a price of 0 or below',
+    );
+    expect(text(out)).toContain('UW had no bar for 2 of 390 session minute(s)');
+    expect(text(out)).toContain('wrote 1 ETF bar(s)');
+  });
+
+  it('says how many UW bars it left out and the reasons: another ET day, a repeated minute, malformed, a price of 0 or below', async () => {
     await seedScenario();
     setUw(
       'SPY',
@@ -1618,7 +1653,7 @@ describe('runH5, UW answers that fail the day', () => {
 
     expect(out.exitCode).toBe(0);
     expect(text(out)).toContain(
-      '  left out 3 UW bar(s): on another ET day, a repeated minute or malformed',
+      '  left out 3 UW bar(s): on another ET day, a repeated minute, malformed, or a price of 0 or below',
     );
     expect(text(out)).not.toMatch(/could not read|unreadable/);
     expect(text(out)).toContain('UW had no bar for 1 of 390 session minute(s)');

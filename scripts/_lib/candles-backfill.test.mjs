@@ -926,6 +926,11 @@ describe('toEtfRows', () => {
     ['a missing high', { high: undefined }],
     ['an empty low', { low: '  ' }],
     ['a NaN close', { close: Number.NaN }],
+    // A price of 0 or below is not a price: it would overwrite a good bar.
+    ['a zero open as text', { open: '0.00' }],
+    ['a zero high as a number', { high: 0 }],
+    ['a negative low', { low: '-1.5' }],
+    ['a negative close as a number', { close: -637.3 }],
   ])('drops a bar with %s', (_label, overrides) => {
     const { rows, dropped } = toEtfRows('SPY', D1, [
       bar('2026-08-12T13:30:00Z', overrides),
@@ -1012,6 +1017,9 @@ describe('toIndexRows', () => {
     ['a null volume', { volume: null }],
     ['a fractional volume', { volume: 10.5 }],
     ['a non-numeric price', { close: 'x' }],
+    ['a zero price as text', { open: '0.00' }],
+    ['a zero price as a number', { low: 0 }],
+    ['a negative price', { high: '-637.5' }],
     ['an unparseable start_time', { start_time: 'soon' }],
   ])('drops a bar with %s', (_label, overrides) => {
     const { rows, dropped } = toIndexRows(
@@ -1085,6 +1093,20 @@ describe('regularBars', () => {
       Date.parse('2026-08-12T13:30:00Z'),
       Date.parse('2026-08-12T13:31:00Z'),
     ]);
+  });
+
+  it('leaves out a bar priced at 0 or below, as toIndexRows does, and keeps a bar with a zero volume', () => {
+    const input = [
+      bar('2026-08-12T13:30:00Z'),
+      bar('2026-08-12T13:31:00Z', { open: '0' }),
+      bar('2026-08-12T13:32:00Z', { close: -1 }),
+      bar('2026-08-12T13:33:00Z', { volume: 0 }),
+    ];
+
+    expect(
+      regularBars(input, D1).map(({ ts }) => new Date(ts).toISOString()),
+    ).toEqual(['2026-08-12T13:30:00.000Z', '2026-08-12T13:33:00.000Z']);
+    expect(toIndexRows('SPX', D1, input, 10).dropped).toBe(2);
   });
 
   it('is the regular rows toIndexRows maps, malformed bars, repeated minutes and off-date bars included', () => {

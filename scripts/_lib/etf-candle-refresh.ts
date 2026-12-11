@@ -66,6 +66,7 @@ import {
   selectDates,
 } from './backfill-cli.mjs';
 import {
+  DROPPED_BAR_REASONS,
   UW_CANDLE_LIMIT,
   fetchUwCandles,
   toEtfRows,
@@ -278,9 +279,6 @@ async function readIndexRows(
   }));
 }
 
-/** Why `toEtfRows` leaves a UW bar out, in the words the report uses for its count. */
-const DROPPED_BARS = 'on another ET day, a repeated minute or malformed';
-
 /** UW's final bars of a day: the regular session's, and how many of its bars the mapper left out. */
 interface FinalBars {
   bars: EtfRow[];
@@ -324,7 +322,9 @@ async function fetchFinalBars(
   if (bars.length === 0) {
     throw new Error(
       `UW sent no regular-session bar for ${ticker} ${day}` +
-        (dropped > 0 ? ` (${dropped} bar(s) left out: ${DROPPED_BARS})` : ''),
+        (dropped > 0
+          ? ` (${dropped} bar(s) left out: ${DROPPED_BAR_REASONS})`
+          : ''),
     );
   }
   return { bars, dropped };
@@ -473,7 +473,7 @@ async function runDay(input: DayInput): Promise<DayResult> {
         ]
       : []),
     ...(final.dropped > 0
-      ? [`  left out ${final.dropped} UW bar(s): ${DROPPED_BARS}`]
+      ? [`  left out ${final.dropped} UW bar(s): ${DROPPED_BAR_REASONS}`]
       : []),
     ...(plan.handCheck === null ? [] : [plan.handCheck]),
   ];

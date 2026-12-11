@@ -351,8 +351,17 @@ function isNumeric(value) {
   );
 }
 
+/**
+ * A UW bar price: a number (or numeric text) above 0. A price of 0 or below is
+ * not one: it would overwrite a good stored ETF bar (H5) or be mapped onto the
+ * index (H2, the repair), so the bar is left out like any malformed one.
+ */
+function isBarPrice(value) {
+  return isNumeric(value) && Number(value) > 0;
+}
+
 function hasPrices(bar) {
-  return [bar.open, bar.high, bar.low, bar.close].every(isNumeric);
+  return [bar.open, bar.high, bar.low, bar.close].every(isBarPrice);
 }
 
 /** BIGINT: a whole number the driver can carry. */
@@ -375,11 +384,19 @@ function isIndexBar(bar) {
 }
 
 /**
+ * Why a UW bar is left out, in the words a report gives for its count of them
+ * (the reasons selectBars applies, in the order a reader meets them).
+ */
+export const DROPPED_BAR_REASONS =
+  'on another ET day, a repeated minute, malformed, or a price of 0 or below';
+
+/**
  * The bars to write for ET `date`, oldest first, one per minute: `{ bar, ts }`
- * pairs, plus how many bars were left out. A bar is left out for an
- * unparseable start_time, a start_time on another ET day, prices or a volume
- * `isWellFormed` rejects, or a minute already taken (the first bar of a minute
- * wins, as in the live ETF cron). `fetched` therefore equals kept + dropped.
+ * pairs, plus how many bars were left out (DROPPED_BAR_REASONS). A bar is left
+ * out for an unparseable start_time, a start_time on another ET day, prices
+ * (any of them 0 or below, or not a number) or a volume `isWellFormed`
+ * rejects, or a minute already taken (the first bar of a minute wins, as in
+ * the live ETF cron). `fetched` therefore equals kept + dropped.
  *
  * The live ETF cron (fetch-etf-candles-1m.ts) stores each closed bar it sees
  * (it skips the forming bucket, and etf_candles_1m has no date column);
