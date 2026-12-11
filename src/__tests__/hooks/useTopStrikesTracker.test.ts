@@ -113,7 +113,10 @@ const BASE = [7100, 7110, 7120, 7130, 7140].map((s) => makeStrike(s));
 // leaves justEntered alone").
 const EMPTY_TOP_FIVE: GexStrikeLevel[] = [];
 
-/** One live, unmuted hook input; the default time is Wed 2026-04-22, 2:00 PM ET. */
+/**
+ * One live, unmuted hook input whose strikes came from a live response; the
+ * default time is Wed 2026-04-22, 2:00 PM ET.
+ */
 const tick = (
   topFive: GexStrikeLevel[],
   timestamp = '2026-04-22T18:00:00Z',
@@ -121,6 +124,7 @@ const tick = (
   topFive,
   timestamp,
   isLive: true,
+  fromScrub: false,
   muted: false,
 });
 
@@ -156,6 +160,7 @@ describe('useTopStrikesTracker', () => {
         topFive: BASE,
         timestamp: '2026-04-22T18:00:00Z',
         isLive: true,
+        fromScrub: false,
         muted: false,
       }),
     );
@@ -174,6 +179,7 @@ describe('useTopStrikesTracker', () => {
           topFive: BASE,
           timestamp: '2026-04-22T18:00:00Z',
           isLive: true,
+          fromScrub: false,
           muted: false,
         },
       },
@@ -183,6 +189,7 @@ describe('useTopStrikesTracker', () => {
       topFive: BASE.slice().reverse(), // same set, different order
       timestamp: '2026-04-22T18:01:00Z',
       isLive: true,
+      fromScrub: false,
       muted: false,
     });
 
@@ -200,6 +207,7 @@ describe('useTopStrikesTracker', () => {
           topFive: BASE,
           timestamp: '2026-04-22T18:00:00Z',
           isLive: true,
+          fromScrub: false,
           muted: false,
         },
       },
@@ -210,6 +218,7 @@ describe('useTopStrikesTracker', () => {
       topFive: swapped,
       timestamp: '2026-04-22T18:01:00Z',
       isLive: true,
+      fromScrub: false,
       muted: false,
     });
 
@@ -230,6 +239,7 @@ describe('useTopStrikesTracker', () => {
           topFive: BASE,
           timestamp: '2026-04-22T18:00:00Z',
           isLive: true,
+          fromScrub: false,
           muted: false,
         },
       },
@@ -244,6 +254,7 @@ describe('useTopStrikesTracker', () => {
       topFive: doubleSwap,
       timestamp: '2026-04-22T18:01:00Z',
       isLive: true,
+      fromScrub: false,
       muted: false,
     });
 
@@ -262,6 +273,7 @@ describe('useTopStrikesTracker', () => {
           topFive: BASE,
           timestamp: '2026-04-22T18:00:00Z',
           isLive: true,
+          fromScrub: false,
           muted: true,
         },
       },
@@ -271,6 +283,7 @@ describe('useTopStrikesTracker', () => {
       topFive: [...BASE.slice(0, 4), makeStrike(7150)],
       timestamp: '2026-04-22T18:01:00Z',
       isLive: true,
+      fromScrub: false,
       muted: true,
     });
 
@@ -286,6 +299,7 @@ describe('useTopStrikesTracker', () => {
           topFive: BASE,
           timestamp: '2026-04-22T18:00:00Z',
           isLive: false,
+          fromScrub: false,
           muted: false,
         },
       },
@@ -295,6 +309,7 @@ describe('useTopStrikesTracker', () => {
       topFive: [...BASE.slice(0, 4), makeStrike(7150)],
       timestamp: '2026-04-22T18:01:00Z',
       isLive: false,
+      fromScrub: false,
       muted: false,
     });
 
@@ -310,6 +325,7 @@ describe('useTopStrikesTracker', () => {
           topFive: BASE,
           timestamp: '2026-04-22T18:00:00Z',
           isLive: true,
+          fromScrub: false,
           muted: false,
           resetKey: '2026-04-22',
         },
@@ -320,6 +336,7 @@ describe('useTopStrikesTracker', () => {
       topFive: [...BASE.slice(0, 4), makeStrike(7150)],
       timestamp: '2026-04-21T18:00:00Z',
       isLive: true,
+      fromScrub: false,
       muted: false,
       resetKey: '2026-04-21',
     });
@@ -337,6 +354,7 @@ describe('useTopStrikesTracker', () => {
         topFive: BASE,
         timestamp: null,
         isLive: true,
+        fromScrub: false,
         muted: false,
       }),
     );
@@ -352,6 +370,7 @@ describe('useTopStrikesTracker', () => {
         topFive: EMPTY_TOP_FIVE,
         timestamp: '2026-04-22T18:00:00Z',
         isLive: true,
+        fromScrub: false,
         muted: false,
       }),
     );
@@ -369,6 +388,7 @@ describe('useTopStrikesTracker', () => {
           topFive: BASE, // 7100..7140 at t0
           timestamp: '2026-04-22T18:00:00Z',
           isLive: true,
+          fromScrub: false,
           muted: false,
         },
       },
@@ -379,6 +399,7 @@ describe('useTopStrikesTracker', () => {
       topFive: [...BASE.slice(1), makeStrike(7150)],
       timestamp: '2026-04-22T18:01:00Z',
       isLive: true,
+      fromScrub: false,
       muted: false,
     });
 
@@ -389,6 +410,7 @@ describe('useTopStrikesTracker', () => {
       topFive: BASE,
       timestamp: '2026-04-22T18:02:00Z',
       isLive: true,
+      fromScrub: false,
       muted: false,
     });
 
@@ -583,6 +605,99 @@ describe('useTopStrikesTracker', () => {
     });
   });
 
+  // The return from a scrub. The owner has seen a past minute's Top 5; the
+  // first live Top 5 after it is compared with that minute's and would ring for
+  // a change the owner chose to look away from, so it stays silent. The next
+  // change rings as usual. The tracker has to know which response the strikes
+  // came from (`fromScrub`): when the pin clears, the panel is live at once but
+  // its strikes are still the scrubbed response's until the live fetch lands.
+  describe('the return from a scrub', () => {
+    // Wed 2026-04-22 ET. A is live at 14:01; the owner scrubs back to 13:58.
+    const LIVE_1 = '2026-04-22T18:01:00Z';
+    const SCRUBBED = '2026-04-22T17:58:00Z';
+    // The pin clears at the newest minute, with the scrubbed strikes still up.
+    const LIVE_2 = '2026-04-22T18:02:00Z';
+    const LIVE_3 = '2026-04-22T18:03:00Z';
+    const LIVE_4 = '2026-04-22T18:04:00Z';
+    const LIVE_5 = '2026-04-22T18:05:00Z';
+
+    // Top 5 sets that each differ from the one before by one strike.
+    const A = BASE;
+    const B = [...BASE.slice(0, 4), makeStrike(7150)];
+    const C = [...BASE.slice(0, 4), makeStrike(7160)];
+    const D = [...BASE.slice(0, 4), makeStrike(7170)];
+
+    /** A scrubbed Top 5 on screen: the pin is set, so the panel is not live. */
+    const scrubbed = (topFive: GexStrikeLevel[], timestamp: string) => ({
+      ...tick(topFive, timestamp),
+      isLive: false,
+      fromScrub: true,
+    });
+    /** The pin has cleared: live at once, strikes still the scrubbed response's. */
+    const pinCleared = (topFive: GexStrikeLevel[], timestamp: string) => ({
+      ...tick(topFive, timestamp),
+      fromScrub: true,
+    });
+
+    it('the first live Top 5 after the pin clears is silent, the next change rings once', () => {
+      const { result, rerender } = mount(tick(A, LIVE_1));
+      rerender(scrubbed(B, SCRUBBED));
+      rerender(pinCleared(B, LIVE_2));
+
+      // The live response lands with C, which differs from the scrubbed B.
+      rerender(tick(C, LIVE_3));
+      expect(startSpy).not.toHaveBeenCalled();
+      // The pills are unchanged: NEW still marks what differs from B.
+      expect([...result.current.justEntered]).toEqual([7160]);
+
+      rerender(tick(D, LIVE_4));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect([...result.current.justEntered]).toEqual([7170]);
+    });
+
+    it('a live response that repeats the scrubbed strikes under the same minute still ends the silence', () => {
+      const { rerender } = mount(tick(A, LIVE_1));
+      rerender(scrubbed(B, SCRUBBED));
+      rerender(pinCleared(B, LIVE_2));
+
+      // The live response has B's strikes under the minute already tracked, so
+      // the effect returns early for a snapshot it has read. The scrub flag
+      // must be cleared before that return, or the next real change is silent.
+      rerender(tick(B, LIVE_2));
+      expect(startSpy).not.toHaveBeenCalled();
+
+      rerender(tick(C, LIVE_3));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('an empty live Top 5 after the return leaves the first live Top 5 silent, whenever it comes', () => {
+      const { rerender } = mount(tick(A, LIVE_1));
+      rerender(scrubbed(B, SCRUBBED));
+      rerender(pinCleared(B, LIVE_2));
+
+      // A gap: no strikes this poll. It is not a Top 5, so it clears nothing.
+      rerender(tick(EMPTY_TOP_FIVE, LIVE_3));
+      rerender(tick(C, LIVE_4));
+      expect(startSpy).not.toHaveBeenCalled();
+
+      rerender(tick(D, LIVE_5));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('a scrubbed Top 5 first tracked while live is silent too, and keeps its pills', () => {
+      // The scrubbed response can land in the commit that clears the pin, so
+      // its strikes are first tracked with `isLive` true. B differs from the
+      // live A, so this is a real change from the last tracked Top 5, not a
+      // baseline, and it still must not ring.
+      const { result, rerender } = mount(tick(A, LIVE_1));
+
+      rerender(pinCleared(B, SCRUBBED));
+
+      expect(startSpy).not.toHaveBeenCalled();
+      expect([...result.current.justEntered]).toEqual([7150]);
+    });
+  });
+
   it('chime fires again on each subsequent set change', () => {
     const { rerender } = renderHook(
       (props: Parameters<typeof useTopStrikesTracker>[0]) =>
@@ -592,6 +707,7 @@ describe('useTopStrikesTracker', () => {
           topFive: BASE,
           timestamp: '2026-04-22T18:00:00Z',
           isLive: true,
+          fromScrub: false,
           muted: false,
         },
       },
@@ -601,6 +717,7 @@ describe('useTopStrikesTracker', () => {
       topFive: [...BASE.slice(0, 4), makeStrike(7150)],
       timestamp: '2026-04-22T18:01:00Z',
       isLive: true,
+      fromScrub: false,
       muted: false,
     });
     expect(startSpy).toHaveBeenCalledTimes(1);
@@ -609,6 +726,7 @@ describe('useTopStrikesTracker', () => {
       topFive: [...BASE.slice(0, 3), makeStrike(7150), makeStrike(7160)],
       timestamp: '2026-04-22T18:02:00Z',
       isLive: true,
+      fromScrub: false,
       muted: false,
     });
     expect(startSpy).toHaveBeenCalledTimes(2);

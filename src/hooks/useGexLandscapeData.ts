@@ -137,6 +137,15 @@ export interface UseGexLandscapeDataReturn {
    */
   freshness: GexLandscapeFreshness | null;
   /**
+   * True while the stored response is one fetched with `at` (a scrub), false
+   * with no stored response. Keyed on the response, as `freshness` is, not on
+   * the current `at`: after a scrub ends the scrubbed response stays stored
+   * until the live one lands, and a live fetch that fails leaves it there, so
+   * this stays true through both. A 401 clears the stored response, so it goes
+   * false with no strikes left to track.
+   */
+  fromScrub: boolean;
+  /**
    * The capture time of the live response, from its `asOf`: after the close,
    * the last session's. Null with `at` set (a scrub), for a response fetched
    * with `at`, for one dropped as carried over from a closed session, for a
@@ -574,6 +583,7 @@ export function useGexLandscapeData(
 
   return {
     freshness,
+    fromScrub: stored != null && stored.requestedAt != null,
     asOf: at == null ? view.asOf : null,
     strikes: view.strikes,
     timestamps: view.timestamps,

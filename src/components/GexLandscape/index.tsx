@@ -186,6 +186,7 @@ const GexLandscape = memo(function GexLandscape({
 
   const {
     freshness,
+    fromScrub,
     asOf,
     strikes,
     timestamps,
@@ -359,11 +360,14 @@ const GexLandscape = memo(function GexLandscape({
   // Track Top 5 composition across polls so the trader gets a chime on
   // any set change and can see which strike is the session anchor vs.
   // which one just entered. Reset the tracker on date change so a new
-  // session starts with a clean slate.
+  // session starts with a clean slate. `fromScrub` keeps the chime silent for
+  // the first live Top 5 after a scrub: `isLive` is true as soon as the pin
+  // clears, but the strikes are the scrubbed response's until the live one lands.
   const { justEntered, oldestStrike } = useTopStrikesTracker({
     topFive,
     timestamp: trackerTimestamp,
     isLive,
+    fromScrub,
     muted: top5Muted,
     resetKey: selectedDate,
   });

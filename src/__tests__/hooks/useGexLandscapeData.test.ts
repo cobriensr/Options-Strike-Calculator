@@ -892,6 +892,119 @@ describe('useGexLandscapeData — freshness', () => {
   });
 });
 
+// `fromScrub` says whether the strikes on offer came from a response fetched
+// with `at`. Like `freshness`, it is keyed on the stored response, not on the
+// current `at`: after a scrub ends the scrubbed response stays stored until the
+// live one lands, and the Top 5 tracker must not take it for a live Top 5.
+describe('useGexLandscapeData — fromScrub', () => {
+  const SCRUB_AT = '2026-05-26T18:30:00.000Z';
+  const oneStrike = {
+    spot: 7340,
+    strikes: [makeRow({ strike: 7350, gamma: 5000 })],
+  };
+  const useLandscapeAt = ({ at }: { at: string | null }) =>
+    useGexLandscapeData(true, '2026-05-26', at);
+
+  it('is false before any response and on a live one', async () => {
+    mockFetch(() => jsonResponse(makeResponse({ data: oneStrike })));
+    const { result } = renderHook(() =>
+      useGexLandscapeData(true, '2026-05-26'),
+    );
+    expect(result.current.fromScrub).toBe(false);
+
+    await waitFor(() => expect(result.current.strikes).toHaveLength(1));
+    expect(result.current.fromScrub).toBe(false);
+  });
+
+  it('turns true when the response fetched with at lands, not when at is set', async () => {
+    let releaseScrub: ((r: Response) => void) | undefined;
+    mockFetch((url) =>
+      url.includes('at=')
+        ? new Promise<Response>((resolve) => {
+            releaseScrub = resolve;
+          })
+        : jsonResponse(makeResponse({ data: oneStrike })),
+    );
+    const { result, rerender } = renderHook(useLandscapeAt, {
+      initialProps: { at: null as string | null },
+    });
+    await waitFor(() => expect(result.current.strikes).toHaveLength(1));
+
+    rerender({ at: SCRUB_AT });
+    await waitFor(() => expect(releaseScrub).toBeDefined());
+    // The scrub's read is in flight; the stored response is still the live one.
+    expect(result.current.fromScrub).toBe(false);
+
+    await act(async () => {
+      releaseScrub?.(jsonResponse(makeResponse({ data: oneStrike })));
+    });
+    await waitFor(() => expect(result.current.fromScrub).toBe(true));
+  });
+
+  it('stays true after at clears, until the live response lands', async () => {
+    let releaseLive: ((r: Response) => void) | undefined;
+    mockFetch((url) =>
+      url.includes('at=')
+        ? jsonResponse(makeResponse({ data: oneStrike }))
+        : new Promise<Response>((resolve) => {
+            releaseLive = resolve;
+          }),
+    );
+    const { result, rerender } = renderHook(useLandscapeAt, {
+      initialProps: { at: SCRUB_AT as string | null },
+    });
+    await waitFor(() => expect(result.current.fromScrub).toBe(true));
+
+    rerender({ at: null });
+    await waitFor(() => expect(releaseLive).toBeDefined());
+    // The live read is in flight: the strikes are still the scrubbed ones.
+    expect(result.current.fromScrub).toBe(true);
+    expect(result.current.strikes).toHaveLength(1);
+
+    await act(async () => {
+      releaseLive?.(jsonResponse(makeResponse({ data: oneStrike })));
+    });
+    await waitFor(() => expect(result.current.fromScrub).toBe(false));
+  });
+
+  it('stays true through a live read that fails with a 500, and the error shows', async () => {
+    mockFetch((url) =>
+      url.includes('at=')
+        ? jsonResponse(makeResponse({ data: oneStrike }))
+        : new Response('Server Error', { status: 500 }),
+    );
+    const { result, rerender } = renderHook(useLandscapeAt, {
+      initialProps: { at: SCRUB_AT as string | null },
+    });
+    await waitFor(() => expect(result.current.fromScrub).toBe(true));
+
+    rerender({ at: null });
+    await waitFor(() =>
+      expect(result.current.error).toBe('gex-landscape: HTTP 500'),
+    );
+    // The scrubbed response is still the one stored, so its strikes are held.
+    expect(result.current.fromScrub).toBe(true);
+    expect(result.current.strikes).toHaveLength(1);
+  });
+
+  it('goes false on a 401 live read, which clears the stored response and its strikes', async () => {
+    mockFetch((url) =>
+      url.includes('at=')
+        ? jsonResponse(makeResponse({ data: oneStrike }))
+        : new Response('Unauthorized', { status: 401 }),
+    );
+    const { result, rerender } = renderHook(useLandscapeAt, {
+      initialProps: { at: SCRUB_AT as string | null },
+    });
+    await waitFor(() => expect(result.current.fromScrub).toBe(true));
+
+    rerender({ at: null });
+    await waitFor(() => expect(result.current.strikes).toHaveLength(0));
+    expect(result.current.fromScrub).toBe(false);
+    expect(result.current.error).toBeNull();
+  });
+});
+
 // On `no_slot` there is no capture to measure and `asOf` is null (no capture
 // backs the reply), so the panel needs the last capture minute's age on the
 // SERVER's clock: the body's `lastMinuteAgeSec` (server now minus the last

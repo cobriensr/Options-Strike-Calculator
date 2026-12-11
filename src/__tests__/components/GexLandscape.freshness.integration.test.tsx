@@ -619,6 +619,44 @@ describe('GexLandscape with the real data hook: the Top 5 pills', () => {
     expect(pilled('Anchor')).toEqual([]);
   });
 
+  it('stays silent on the first live Top 5 after a scrub, then rings once for the next change', async () => {
+    await loadOnTop5(() => reply(0, GAMMA_A));
+    await pollTo(1, () => reply(1, GAMMA_B));
+    expect(chimes).toBe(1);
+    expect(pilled('New')).toEqual([5990]);
+
+    // Scrub back one minute to A's Top 5, as in the scrub-step test above.
+    const live = reply(1, GAMMA_B);
+    const scrubbed = {
+      ...reply(0, GAMMA_A),
+      availableMinutes: live.availableMinutes,
+    };
+    next = (url) => (url.includes('at=') ? scrubbed : live);
+    await waitFor(
+      () => expect(screen.getByLabelText('Previous snapshot')).toBeEnabled(),
+      ASYNC,
+    );
+    fireEvent.click(screen.getByLabelText('Previous snapshot'));
+    await waitFor(() => expect(pilled('New')).toEqual([6010]), ASYNC);
+    expect(screen.getByText('SCRUBBED')).toBeDefined();
+    expect(chimes).toBe(1);
+
+    // Return to live: the live reply is the same B the owner already heard
+    // ring before the scrub, which differs from the scrubbed A. Wait on B's
+    // NEW pill, not on the capture minute: the scrub's list already ends at
+    // minute 1, so `settleOn(1)` would return before the live reply lands.
+    fireEvent.click(screen.getByLabelText('Resume live'));
+    await waitFor(() => expect(pilled('New')).toEqual([5990]), ASYNC);
+    await flushReact();
+    expect(screen.queryByText('SCRUBBED')).toBeNull();
+    expect(chimes).toBe(1);
+
+    // The next poll brings a new strike: that rings, once.
+    await pollTo(2, () => reply(2, GAMMA_C));
+    expect(pilled('New')).toEqual([6005]);
+    expect(chimes).toBe(2);
+  });
+
   it('starts a new baseline at the 8:30 AM CT open after a closed session: no chime, no NEW, no ANCHOR', async () => {
     const view = await loadOnTop5(() => reply(0, GAMMA_A));
     await pollTo(1, () => reply(1, GAMMA_B));

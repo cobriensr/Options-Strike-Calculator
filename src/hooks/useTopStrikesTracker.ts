@@ -29,6 +29,19 @@
  *     session"). `resetKey` can't do this: it rolls at ET midnight, hours
  *     before the open, while yesterday's strikes are still showing.
  *   - Honors `muted` and `isLive` — historical scrubbing never chimes.
+ *   - Stays silent on the return from a scrub. `fromScrub` says whether
+ *     `topFive` came from a response fetched for a scrub pin. The data hook
+ *     keeps that response stored after the pin clears, until the live one
+ *     lands, so the flag stays true while `isLive` is already true again. The
+ *     chime needs both the current and the last tracked Top 5 to be live
+ *     ones: the first live Top 5 after a scrub is compared with a minute the
+ *     trader has already seen, and the next change after it rings as usual.
+ *     The flag is recorded for every non-empty Top 5, before the early return
+ *     for a snapshot already read (a live response that repeats the scrubbed
+ *     strikes under the same minute must still end the silence). An empty
+ *     Top 5 leaves it alone, so a gap right after the return doesn't spend
+ *     the silence. NEW and ANCHOR are unaffected: they still mark what
+ *     differs from the scrubbed minute.
  *   - Only a new snapshot changes the pills. A re-run with the same strikes
  *     and the same `timestamp` (the user muted the chime, or the panel went
  *     from live to closed) leaves `justEntered` and `oldestStrike` alone, so
@@ -60,6 +73,12 @@ export interface UseTopStrikesTrackerInput {
   timestamp: string | null;
   /** False during historical scrub — suppresses the chime. */
   isLive: boolean;
+  /**
+   * True when `topFive` came from a response fetched for a scrub pin. Not the
+   * same as `!isLive`: it stays true after the pin clears, until the live
+   * response lands. The first live Top 5 after it doesn't chime.
+   */
+  fromScrub: boolean;
   /** When true, the chime never fires. */
   muted: boolean;
   /** When this value changes, firstSeen / prevSet tracking is cleared. */
@@ -122,7 +141,7 @@ function sameStrikes(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
 export function useTopStrikesTracker(
   input: UseTopStrikesTrackerInput,
 ): UseTopStrikesTrackerReturn {
-  const { topFive, timestamp, isLive, muted, resetKey } = input;
+  const { topFive, timestamp, isLive, fromScrub, muted, resetKey } = input;
 
   // strike → ms of snapshot it first entered Top 5. Survives re-renders;
   // pruned as strikes leave the set to keep memory bounded.
@@ -134,6 +153,8 @@ export function useTopStrikesTracker(
   const trackedDateRef = useRef<string | null>(null);
   // Timestamp of the snapshot `prevSetRef` was read from; null with it.
   const trackedTimestampRef = useRef<string | null>(null);
+  // Whether the last non-empty Top 5 came from a scrub (`fromScrub`).
+  const lastFromScrubRef = useRef(false);
 
   const [justEntered, setJustEntered] = useState<Set<number>>(() => new Set());
   const [oldestStrike, setOldestStrike] = useState<number | null>(null);
@@ -157,6 +178,14 @@ export function useTopStrikesTracker(
     // a set would make the strikes that come back all count as new: the chime,
     // five NEW pills, and every first-seen time restarted (the ANCHOR lost).
     if (topFive.length === 0) return;
+
+    // Which kind of response the last tracked Top 5 came from, then this one's.
+    // Both are settled here, before the early return below: a live response
+    // that repeats the scrubbed strikes under the minute already tracked returns
+    // there, and would leave the flag at "scrub" and silence the next real
+    // change. The empty Top 5 above returned without touching it.
+    const lastFromScrub = lastFromScrubRef.current;
+    lastFromScrubRef.current = fromScrub;
 
     const currentSet = new Set(topFive.map((s) => s.strike));
 
@@ -234,10 +263,10 @@ export function useTopStrikesTracker(
     );
     setOldestStrike(nextOldest);
 
-    if (setChanged && isLive && !muted) {
+    if (setChanged && isLive && !muted && !fromScrub && !lastFromScrub) {
       playTopStrikeChime();
     }
-  }, [topFive, timestamp, isLive, muted]);
+  }, [topFive, timestamp, isLive, fromScrub, muted]);
 
   return { justEntered, oldestStrike };
 }
