@@ -488,11 +488,11 @@ The undo overwrites about a million production values, so it is tested code, not
 
 After the whole-branch review. Steps 1 to 4 between 15:00 and 18:00 CT. The worktree has no `.env.local`, so each command that needs it loads the main checkout's first, in the same shell line and without printing it: `set -a && source /f/dev/strike-calculator/.env.local && set +a && …`.
 
-- [ ] **Step 1: Rebase** on `origin/main`; rerun the tests of every touched file, and `npm run review` if anything JavaScript moved.
-- [ ] **Step 2: Back up.** `lottery_exit_backup.py export-fires`. Expected: the row count, and "verified".
-- [ ] **Step 3: Dry-run two days:** `scripts/enrich_lottery_outcomes.py --r2 --select all --dry-run --date D` for the latest landed session and for 2026-02-10 (old tape layout). Expected: under 5% of values lost on each. For the latest session that the study covers, check two fires by hand from `per_fire`: the signal minute, the quote, the return.
+- [ ] **Step 1: Rebase** on `origin/main`; rerun the tests of every touched file, and `npm run review`.
+- [ ] **Step 2: Back up.** `lottery_exit_backup.py export-fires`. Expected: the row count, and "verified". Then `restore-fires --key …` without `--apply`. Expected: nothing to put back and nothing to blank, so the file matches the table. If the export's own read-back fails, use that dry run as the check: the script refuses to write the same key twice.
+- [ ] **Step 3: Dry-run two days:** `scripts/enrich_lottery_outcomes.py --r2 --select all --dry-run --date D` for the latest landed session and for 2026-02-10 (old tape layout). Expected: under 5% of values lost on each; no "would lose" line at all means none is lost. For the latest session that the study covers, check two fires by hand from `per_fire`: the signal minute, the quote, the return.
 - [ ] **Step 4: Push** (after 15:00 CT, outside 07:15 to 12:30 UTC). Confirm the Vercel and Railway deploys.
-- [ ] **Step 5: Watch two nights** (about 01:15 to 06:30 CT). Expected and harmless: `nightly step partial` for `enrich-outcomes` after night 1, and for `research-derive` for a few nights. Not expected: `failed`, or a `LostValuesError`.
+- [ ] **Step 5: Watch two nights** (about 01:15 to 06:30 CT). A Friday push makes them Saturday's and Tuesday's: the nightly runs Tuesday to Saturday. Expected and harmless: `nightly step partial` for `enrich-outcomes` after night 1, and for `research-derive` for a few nights; the 17:55 CT ticker refit reporting almost no tickers on ship day; a weights notice (`candidate_rejected`, `rejected` or `passed`); old-rule numbers under the new tooltip on days not yet redone. Not expected: `failed`, or a `LostValuesError`.
 - [ ] **Step 6: Verify**, after 05:00 CT: `$STUDY verify --dates 2026-05-20 2026-07-15 2026-10-20` exits 0; `SELECT inversion_version, count(*) FROM lottery_finder_fires GROUP BY 1` leaves version 1 and NULL only on fires whose ticker and side have no net flow that day, or whose day has no landed tape; no new Sentry issue.
 - [ ] **Step 7: Reject the old weight candidates.** `weights_store.decide` only moves a `shadow`, and one built on old values may have reached `passed`, so run `UPDATE lottery_score_versions SET status = 'rejected', decided_at = now(), gate_report = gate_report || '{"rejected_by_hand": "label_changed"}'::jsonb WHERE status IN ('shadow', 'passed') RETURNING version` right after Step 6. Check with a SELECT that no `shadow` or `passed` row is left. Add to `docs/superpowers/plans/2026-11-05-nightly-pipeline-phase4.md`: no version built before that date may be promoted.
 - [ ] **Step 8:** Tick this plan, update the memory, tell the owner.
@@ -500,9 +500,12 @@ After the whole-branch review. Steps 1 to 4 between 15:00 and 18:00 CT. The work
 **Undo.** Ask the owner first. All of it in one 15:00 to 18:00 CT window, so it ends before the 01:15 CT nightly:
 
 1. If Phase 3 is live, revert Task 13's commit: the refit must not rank on restored values at 23:55 UTC.
-2. Revert the Phase 2 commits, newest first, but keep Task 11's: the restore needs the script.
+2. Revert the Phase 2 commits, newest first. They run from `chore(lottery): Set the tested exit settings` to `fix(lottery): Say from when the exit counts its 30 minutes`, plus the later `fix(lottery): Say which alerts the exit's averages cover`. Keep what else came after them, above all Task 11's two commits, because the restore needs the script: `feat(lottery): Back up and restore the flow-inversion values` and `fix(lottery): Keep the undo working after the revert it belongs to`.
 3. Push, and confirm both deploys.
-4. `lottery_exit_backup.py restore-fires --key … --apply`, then, if Phase 3 was live, `restore-ticker-stats --key … --apply`.
+4. `lottery_exit_backup.py restore-fires --key … --apply`, until it exits 0 (it ends by comparing the table with the file). Then, if Phase 3 was live, `restore-ticker-stats --key … --apply`.
+5. Run Step 7's UPDATE again: a weight candidate built since the push learned from the values just undone.
+
+To ship the rule again after an undo, raise `INVERSION_VERSION` (in its three places) and `DERIVE_VERSION` to 3 and read `NEW_RULE_VERSION` in the backup script. At 2, day files left from the first try would pass for fresh.
 
 ---
 
