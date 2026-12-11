@@ -208,7 +208,7 @@ A pure move, with no behavior change and no new code. It is one commit, so the d
     - `it('stops before writing when the backup does not read back')`;
     - `it('leaves the manifest uncommitted when the write is rejected')` (a pglite constraint error);
     - `it('refuses an unknown manifest kind')`.
-  - `changedDays`: `it('lists committed manifests by symbol and date with their kinds')`; `it('skips uncommitted manifests')`.
+  - `changedDays`: `it('lists committed manifests by symbol and date with their kinds')`; `it('lists the day of an uncommitted run that was not undone like any other day, and returns the run for the note')`.
 - [ ] **Step 2: Run:** `npm run test:scripts -- scripts/_lib/index-candle-history.test.ts` and `npx vitest run api/__tests__/index-candles-write-pglite.test.ts api/__tests__/settle-index-candles.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** them. Expected: PASS.
@@ -438,7 +438,8 @@ A pure move, with no behavior change and no new code. It is one commit, so the d
 **Pushes:**
 - Tasks 1–8 touch only `scripts/` and two `api/_lib` modules. Task 3 also touches the settle cron, so push it after 15:00 CT.
 - Task 9 changes a cron, so push it after 15:00 CT and confirm Vercel is Ready before step 7f.
-- The branch also carries decision 10's commits (`4612c7913`, `16e341358`, `a7d8d32e5`: the prior-session fallback ratio in `api/cron/fetch-spx-candles-1m.ts`, `api/_lib/index-fallback-ratio.ts` and `api/_lib/index-candles-live.ts`), which are the owner's read: nothing that contains them is pushed before the owner's yes. That yes came on 2026-12-11 (08:04 CT) and the same changes went to `main` that morning as cherry-picks (`f5104684a`, `f4f4d4a06`, `530d42e65`; the spec's `1602cf22a`; pushed `e0d354a29..fc3143cf4`). So before this branch is pushed, rebase it onto `origin/main`: git then drops the originals as already applied. Check that no commit of decision 10 is left in the range before pushing.
+- The branch carried decision 10's commits (`4612c7913`, `16e341358`, `a7d8d32e5`: the prior-session fallback ratio in `api/cron/fetch-spx-candles-1m.ts`, `api/_lib/index-fallback-ratio.ts` and `api/_lib/index-candles-live.ts`), which were the owner's read. That yes came on 2026-12-11 (08:04 CT) and the same changes went to `main` that morning as cherry-picks (`f5104684a`, `f4f4d4a06`, `530d42e65`; the spec's `1602cf22a`; pushed `e0d354a29..fc3143cf4`). The branch was rebased onto `origin/main` at 13:18 CT on 12-11: git dropped the originals as already applied, and no commit of decision 10 is left in its range. Decision 10 is live.
+- The rest of the branch (Plan 3) is not pushed and goes after 15:00 CT: Task 3 touches the settle cron and Task 9 a cron, so a push to `main` redeploys Vercel.
 
 **Every write step:**
 - a dry run;
