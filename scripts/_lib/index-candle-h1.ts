@@ -61,7 +61,7 @@ import {
   pricehistoryPath,
   type SettleCandle,
 } from '../../api/_lib/schwab-minute-bars.js';
-import { getCTTime, getETTime } from '../../src/utils/timezone.js';
+import { getETTime } from '../../src/utils/timezone.js';
 import {
   EXIT_BAD_ARGS,
   EXIT_FAILED,
@@ -70,6 +70,7 @@ import {
   selectDates,
 } from './backfill-cli.mjs';
 import { backupDirFromGit } from './backup-dir-from-git.mjs';
+import { ctClock, ctTime } from './ct-clock.js';
 import {
   HISTORY_FENCE,
   HISTORY_WRITERS,
@@ -449,15 +450,6 @@ export async function planH1Day(
 }
 
 // ── What the command prints ────────────────────────────────
-
-/** A minute's Central clock time, `08:30`. */
-function ctTime(ms: number): string {
-  const { hour, minute } = getCTTime(new Date(ms));
-  return `${pad2(hour)}:${pad2(minute)}`;
-}
-
-/** A minute's Central clock time, labelled: `08:30 CT`. */
-const ctClock = (ms: number): string => `${ctTime(ms)} CT`;
 
 /** Most runs of minutes a list prints before it says how many more. */
 const MAX_RUNS_SHOWN = 8;
