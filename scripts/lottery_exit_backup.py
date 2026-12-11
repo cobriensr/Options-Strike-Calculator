@@ -46,6 +46,10 @@ its row count and its schema before it opens a connection. Then:
    of every fire still at inversion_version 2 (the new rule's rows that the
    file does not hold), so the old rule fills them again. An id in the file
    that the table no longer holds is counted and printed, not an error.
+4. Last, it reads every fire again and compares it with the file, as in step 1.
+   If anything still differs (a fire to put back, or one still at
+   inversion_version 2, because another writer was running or a row changed
+   after the first read) it says so on stderr and exits 1: run it again.
 
 `restore-ticker-stats` puts back the six `inversion_*` columns and `updated_at`
 of each ticker in the file, in one UPDATE. A ticker the table gained since is
