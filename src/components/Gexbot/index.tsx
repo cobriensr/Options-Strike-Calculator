@@ -12,8 +12,9 @@
  *
  * LevelLadder sits under the two tiles, above StrikeMoverLadder. It takes
  * the spot too, plus the calculator's strike rows (its candidate short
- * strikes) and the quotes' fetch time and session (so a quote that has
- * stopped updating gives way to GEXBot's own spot).
+ * strikes), the quotes' fetch time and session (so a quote that has
+ * stopped updating gives way to GEXBot's own spot) and `isOwner` (the open
+ * positions it shows in place of the candidates are owner-only).
  *
  * The Sibling-Asset Confirmation Bar lives inline in lottery/silent-
  * boom rows, not in this section.
@@ -37,6 +38,8 @@ import { StrikeMoverLadder } from './StrikeMoverLadder';
 
 interface GexbotSectionProps {
   marketOpen: boolean;
+  /** The owner, not a guest; LevelLadder's open positions are owner-only. */
+  isOwner: boolean;
   /**
    * Live SPX spot (Schwab via useMarketData). Forwarded to
    * StrikeMoverLadder and LevelLadder; other children don't use it.
@@ -58,6 +61,7 @@ const SNAPSHOTS_SPEC = { view: 'snapshots-latest' as const };
 
 function GexbotSectionInner({
   marketOpen,
+  isOwner,
   spxSpot,
   allDeltas,
   quotesFetchedAt,
@@ -85,6 +89,7 @@ function GexbotSectionInner({
         </div>
         <LevelLadder
           marketOpen={marketOpen}
+          isOwner={isOwner}
           spxSpot={spxSpot}
           allDeltas={allDeltas}
           quotesFetchedAt={quotesFetchedAt}

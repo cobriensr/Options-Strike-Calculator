@@ -21,6 +21,14 @@ vi.mock('../hooks/useGexbotData', async () => {
   };
 });
 
+// The ladder's open positions hook, mocked at its module boundary: its reads
+// are useOpenShortStrikes.test.tsx's, and an owner with the market open would
+// otherwise make it fetch.
+const mockUseOpenShortStrikes = vi.fn();
+vi.mock('../hooks/useOpenShortStrikes', () => ({
+  useOpenShortStrikes: (...args: unknown[]) => mockUseOpenShortStrikes(...args),
+}));
+
 import { GexbotSection } from '../components/Gexbot';
 import { PeriscopePanel } from '../components/Periscope/PeriscopePanel';
 import { ScrubControls } from '../components/ScrubControls';
@@ -29,18 +37,35 @@ import { makeWinner } from './helpers/makeWinner';
 
 /**
  * The section's props beyond `marketOpen` and `spxSpot` for the tests that
- * don't care about the ladder's inputs: no calculator rows, no quote fetched.
+ * don't care about the ladder's inputs: no calculator rows, no quote fetched,
+ * the owner.
  */
 const LIVE = {
+  isOwner: true,
   allDeltas: null,
   quotesFetchedAt: null,
   session: 'regular',
 } as const;
 const CLOSED = {
+  isOwner: true,
   allDeltas: null,
   quotesFetchedAt: null,
   session: 'closed',
 } as const;
+
+/** What the open positions hook answers with when nothing is held. */
+const NO_POSITIONS = {
+  strikes: [],
+  source: null,
+  fetchTime: null,
+  unavailable: false,
+  refresh: vi.fn(),
+};
+
+beforeEach(() => {
+  mockUseOpenShortStrikes.mockReset();
+  mockUseOpenShortStrikes.mockReturnValue(NO_POSITIONS);
+});
 
 describe('<GexbotSection>', () => {
   beforeEach(() => {
@@ -221,6 +246,7 @@ describe('<GexbotSection> level ladder inputs', () => {
     render(
       <GexbotSection
         marketOpen
+        isOwner
         spxSpot={7588.4}
         allDeltas={DELTAS}
         quotesFetchedAt={NOW - 5_000}
@@ -240,6 +266,7 @@ describe('<GexbotSection> level ladder inputs', () => {
     const { unmount } = render(
       <GexbotSection
         marketOpen
+        isOwner
         spxSpot={7500}
         allDeltas={null}
         quotesFetchedAt={NOW - 120_000}
@@ -254,6 +281,7 @@ describe('<GexbotSection> level ladder inputs', () => {
     render(
       <GexbotSection
         marketOpen
+        isOwner
         spxSpot={7500}
         allDeltas={null}
         quotesFetchedAt={NOW - 120_000}
@@ -263,6 +291,87 @@ describe('<GexbotSection> level ladder inputs', () => {
     expect(screen.getByTestId('level-ladder-header')).toHaveTextContent(
       'spot 7,500.0',
     );
+  });
+
+  it('hands the ladder isOwner: an owner reads the open positions, a guest does not', () => {
+    const { unmount } = render(
+      <GexbotSection
+        marketOpen
+        isOwner
+        spxSpot={7588.4}
+        allDeltas={DELTAS}
+        quotesFetchedAt={NOW - 5_000}
+        session="regular"
+      />,
+    );
+    expect(mockUseOpenShortStrikes).toHaveBeenCalledWith({ enabled: true });
+    expect(mockUseOpenShortStrikes).not.toHaveBeenCalledWith({
+      enabled: false,
+    });
+    unmount();
+    mockUseOpenShortStrikes.mockClear();
+    render(
+      <GexbotSection
+        marketOpen
+        isOwner={false}
+        spxSpot={7588.4}
+        allDeltas={DELTAS}
+        quotesFetchedAt={NOW - 5_000}
+        session="regular"
+      />,
+    );
+    expect(mockUseOpenShortStrikes).toHaveBeenCalledWith({ enabled: false });
+    expect(mockUseOpenShortStrikes).not.toHaveBeenCalledWith({
+      enabled: true,
+    });
+  });
+
+  it("shows the owner's open strikes on the ladder in place of the candidates, and a guest the candidates", () => {
+    mockUseOpenShortStrikes.mockReturnValue({
+      ...NO_POSITIONS,
+      strikes: [{ side: 'call', strike: 7630 }],
+      source: 'paperMoney',
+      fetchTime: '10:15',
+    });
+    const { unmount } = render(
+      <GexbotSection
+        marketOpen
+        isOwner
+        spxSpot={7588.4}
+        allDeltas={DELTAS}
+        quotesFetchedAt={NOW - 5_000}
+        session="regular"
+      />,
+    );
+    expect(screen.getByTestId('level-ladder-row-7630')).toHaveTextContent(
+      'OPEN · SHORT CALL',
+    );
+    expect(screen.queryByText(/CANDIDATE/)).toBeNull();
+    expect(screen.getByTestId('level-ladder-header')).toHaveTextContent(
+      'paperMoney CSV · 10:15 CT',
+    );
+    unmount();
+    // The hook still answers with its held strikes: the ladder ignores them.
+    render(
+      <GexbotSection
+        marketOpen
+        isOwner={false}
+        spxSpot={7588.4}
+        allDeltas={DELTAS}
+        quotesFetchedAt={NOW - 5_000}
+        session="regular"
+      />,
+    );
+    expect(screen.queryByText(/OPEN ·/)).toBeNull();
+    expect(screen.getByTestId('level-ladder-row-7620')).toHaveTextContent(
+      'CANDIDATE · 10Δ CALL',
+    );
+    expect(screen.getByTestId('level-ladder-header')).not.toHaveTextContent(
+      'paperMoney',
+    );
+    expect(
+      screen.queryByRole('button', { name: 'Refresh positions' }),
+    ).toBeNull();
   });
 });
 

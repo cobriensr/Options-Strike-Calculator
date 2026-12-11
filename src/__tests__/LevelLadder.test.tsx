@@ -1,5 +1,6 @@
 import '@testing-library/jest-dom';
 import { act, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -8,6 +9,7 @@ import type {
   GexbotView,
   SnapshotsLatestRow,
 } from '../hooks/useGexbotData';
+import type { UseOpenShortStrikesResult } from '../hooks/useOpenShortStrikes';
 import type { DeltaRow, DeltaRowError } from '../types';
 
 const mockUseGexbotData = vi.fn();
@@ -15,12 +17,22 @@ vi.mock('../hooks/useGexbotData', () => ({
   useGexbotData: (...args: unknown[]) => mockUseGexbotData(...args),
 }));
 
+// The open positions hook is mocked at its module boundary: its own behaviour
+// (reads, the enable edge, held answers) is useOpenShortStrikes.test.tsx's.
+const mockUseOpenShortStrikes = vi.fn();
+vi.mock('../hooks/useOpenShortStrikes', () => ({
+  useOpenShortStrikes: (...args: unknown[]) => mockUseOpenShortStrikes(...args),
+}));
+
 import { LevelLadder } from '../components/Gexbot/LevelLadder';
 import {
   buildLevelLadder,
   candidatesFromDeltas,
 } from '../components/Gexbot/level-ladder/build';
-import type { LadderStrikeIv } from '../components/Gexbot/level-ladder/types';
+import type {
+  LadderStrikeInput,
+  LadderStrikeIv,
+} from '../components/Gexbot/level-ladder/types';
 import { titledGenericsWithoutHint } from './helpers/aria';
 import { dealerClaims } from './helpers/dealer-claims';
 
@@ -143,6 +155,7 @@ function renderLadder(over: Partial<ComponentProps<typeof LevelLadder>> = {}) {
   return render(
     <LevelLadder
       marketOpen
+      isOwner
       spxSpot={SPOT}
       allDeltas={DELTAS}
       quotesFetchedAt={NOW - 5_000}
@@ -169,6 +182,7 @@ function modelLadder(
   snap: SnapshotsLatestRow,
   move: ExpectedMoveRow,
   allDeltas: ReadonlyArray<DeltaRow | DeltaRowError> | null,
+  openShortStrikes: readonly LadderStrikeInput[] = [],
 ) {
   return buildLevelLadder({
     spot: SPOT,
@@ -178,15 +192,34 @@ function modelLadder(
     levelsFailed: false,
     expectedMoveFailed: false,
     candidates: candidatesFromDeltas(allDeltas),
-    openShortStrikes: [],
+    openShortStrikes,
     nowMs: NOW,
     marketOpen: true,
+  });
+}
+
+/**
+ * What the open positions hook answers with: nothing held, unless a test says
+ * otherwise. `refresh` is a fresh spy for each test.
+ */
+let refresh = vi.fn();
+function positions(over: Partial<UseOpenShortStrikesResult> = {}) {
+  mockUseOpenShortStrikes.mockReturnValue({
+    strikes: [],
+    source: null,
+    fetchTime: null,
+    unavailable: false,
+    refresh,
+    ...over,
   });
 }
 
 beforeEach(() => {
   mockUseGexbotData.mockReset();
   answer(ready(snapshot()), ready(expectedMove()));
+  mockUseOpenShortStrikes.mockReset();
+  refresh = vi.fn();
+  positions();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
 });
@@ -551,6 +584,28 @@ describe('<LevelLadder> wording', () => {
     expect(dealerClaims(container.textContent ?? '')).toEqual([]);
   });
 
+  it('makes no dealer claims and titles nothing on a fully populated ladder with open positions', () => {
+    answer(ready(snapshot(ALL_LEVELS)), ready(expectedMove()));
+    positions({
+      strikes: [
+        { side: 'call', strike: 7630 },
+        { side: 'put', strike: 7545 },
+      ],
+      source: 'paperMoney',
+      fetchTime: '10:15',
+      unavailable: true,
+    });
+    const { container } = renderLadder();
+    // The new parts are all on screen, so the guards read them.
+    expect(container.textContent).toContain('OPEN · SHORT CALL');
+    expect(container.textContent).toContain('paperMoney CSV · 10:15 CT');
+    expect(container.textContent).toContain('Open positions unavailable');
+    expect(container.textContent).toContain('Refresh positions');
+    expect(dealerClaims(container.textContent ?? '')).toEqual([]);
+    expect(container.querySelectorAll('[title]')).toHaveLength(0);
+    expect(titledGenericsWithoutHint(container)).toEqual([]);
+  });
+
   it('makes no dealer claims in the no-short-strikes or closed lines', () => {
     const open = renderLadder({ allDeltas: null });
     expect(open.container.textContent).toContain('No short strikes to check.');
@@ -627,6 +682,314 @@ describe('<LevelLadder> short strikes', () => {
     expect(candidate.parentElement).toHaveClass('text-primary');
     const level = within(rowText(7605)).getByText('+16.6 pts');
     expect(level.parentElement).toHaveClass('text-tertiary');
+  });
+});
+
+// ────────────────────────────────────────────────────────────
+// Open positions (phase 4c)
+// ────────────────────────────────────────────────────────────
+
+describe('<LevelLadder> open positions', () => {
+  /** Away from both 10Δ candidates (7,620 and 7,555), so a swap is visible. */
+  const OPEN: LadderStrikeInput[] = [
+    { side: 'call', strike: 7630 },
+    { side: 'put', strike: 7545 },
+  ];
+  const HEADER_BASE =
+    'Level Ladder — SPX 0DTE · spot 7,588.4 · levels 09:45 CT';
+  const UNAVAILABLE = 'Open positions unavailable';
+  const refreshButton = () =>
+    screen.queryByRole('button', { name: 'Refresh positions' });
+
+  it('asks the hook to read only for an owner with the market open', () => {
+    renderLadder();
+    expect(mockUseOpenShortStrikes).toHaveBeenCalledWith({ enabled: true });
+    expect(mockUseOpenShortStrikes).not.toHaveBeenCalledWith({
+      enabled: false,
+    });
+  });
+
+  describe('replace the candidates', () => {
+    beforeEach(() => {
+      positions({ strikes: OPEN, source: 'schwab', fetchTime: '10:31' });
+    });
+
+    it('with an OPEN chip on each open strike and none on the 10Δ strikes', () => {
+      renderLadder();
+      expect(rowText(7630)).toHaveTextContent('OPEN · SHORT CALL');
+      expect(rowText(7545)).toHaveTextContent('OPEN · SHORT PUT');
+      expect(screen.queryByText(/CANDIDATE/)).toBeNull();
+      // The 10Δ strikes lose their chips: untagged rows, the strike alone.
+      expect(rowText(7620).textContent).toBe('7,620');
+      expect(rowText(7555).textContent).toBe('7,555');
+    });
+
+    it("prices each open strike's odds with its pill", () => {
+      renderLadder();
+      const call = rowText(7630);
+      expect(within(call).getByText('CLEAR')).toBeInTheDocument();
+      expect(call).toHaveTextContent('1.81σ · touch 7% · finish beyond 4%');
+      expect(rowText(7545)).toHaveTextContent(
+        '1.89σ · touch 6% · finish beyond 3%',
+      );
+    });
+
+    it("prints the model's result line and summary for the open strikes", () => {
+      renderLadder();
+      const model = modelLadder(snapshot(), expectedMove(), DELTAS, OPEN);
+      const band = screen.getByTestId('level-ladder-result');
+      expect(band).toHaveTextContent(model.result.text);
+      expect(band).toHaveTextContent(
+        'CLEAR Both short strikes are clear. Short call 7,630 is 1.81σ away with a 7% priced chance of a touch. Short put 7,545 is 1.89σ away with 6%.',
+      );
+      expect(band).not.toHaveTextContent(/candidate/i);
+      expect(screen.getByTestId('level-ladder-summary-call').textContent).toBe(
+        model.summary.call,
+      );
+      expect(screen.getByTestId('level-ladder-summary-put').textContent).toBe(
+        model.summary.put,
+      );
+      expect(screen.getByTestId('level-ladder-summary-call')).toHaveTextContent(
+        /^Short call 7,630: 41\.6 pts above spot/,
+      );
+      expect(screen.getByTestId('level-ladder-summary-put')).toHaveTextContent(
+        /^Short put 7,545: 43\.4 pts below spot/,
+      );
+    });
+  });
+
+  describe('header', () => {
+    it('names a paperMoney CSV and the upload minute', () => {
+      positions({ strikes: OPEN, source: 'paperMoney', fetchTime: '10:15' });
+      renderLadder();
+      expect(screen.getByTestId('level-ladder-header')).toHaveTextContent(
+        `${HEADER_BASE} · paperMoney CSV · 10:15 CT`,
+      );
+    });
+
+    it('names Schwab and the read minute', () => {
+      positions({ strikes: OPEN, source: 'schwab', fetchTime: '10:31' });
+      renderLadder();
+      expect(screen.getByTestId('level-ladder-header')).toHaveTextContent(
+        `${HEADER_BASE} · Schwab · 10:31 CT`,
+      );
+    });
+
+    it('names the source of a flat answer, which shows the candidates', () => {
+      positions({ strikes: [], source: 'paperMoney', fetchTime: '10:15' });
+      renderLadder();
+      expect(screen.getByTestId('level-ladder-header')).toHaveTextContent(
+        `${HEADER_BASE} · paperMoney CSV · 10:15 CT`,
+      );
+      expect(rowText(7620)).toHaveTextContent('CANDIDATE · 10Δ CALL');
+    });
+
+    it('prints just the levels time with no good answer held', () => {
+      positions();
+      renderLadder();
+      expect(screen.getByTestId('level-ladder-header').textContent).toBe(
+        HEADER_BASE,
+      );
+    });
+
+    it('follows the spot when the levels time is missing', () => {
+      answer(failed('GEXBot levels down'), ready(expectedMove()));
+      positions({ strikes: OPEN, source: 'schwab', fetchTime: '10:31' });
+      renderLadder();
+      expect(screen.getByTestId('level-ladder-header').textContent).toBe(
+        'Level Ladder — SPX 0DTE · spot 7,588.4 · Schwab · 10:31 CT',
+      );
+    });
+  });
+
+  describe('the unavailable line', () => {
+    it('is its own line, styled as the levels line is', () => {
+      positions({
+        strikes: OPEN,
+        source: 'schwab',
+        fetchTime: '10:31',
+        unavailable: true,
+      });
+      renderLadder();
+      const line = screen.getByTestId('level-ladder-positions-unavailable');
+      expect(line.textContent).toBe(UNAVAILABLE);
+      expect(line).toHaveClass(
+        'text-tertiary',
+        'border-b',
+        'px-3',
+        'py-1.5',
+        'text-[10px]',
+      );
+      // Not inside the header, the result band or the levels line.
+      expect(screen.getByTestId('level-ladder-header')).not.toContainElement(
+        line,
+      );
+      expect(screen.getByTestId('level-ladder-result')).not.toContainElement(
+        line,
+      );
+    });
+
+    it('keeps the held strikes on the ladder', () => {
+      positions({
+        strikes: OPEN,
+        source: 'schwab',
+        fetchTime: '10:31',
+        unavailable: true,
+      });
+      renderLadder();
+      expect(rowText(7630)).toHaveTextContent('OPEN · SHORT CALL');
+      expect(rowText(7545)).toHaveTextContent('OPEN · SHORT PUT');
+      expect(screen.queryByText(/CANDIDATE/)).toBeNull();
+      expect(screen.getByTestId('level-ladder-header')).toHaveTextContent(
+        'Schwab · 10:31 CT',
+      );
+    });
+
+    it('shows the candidates when nothing good is held', () => {
+      positions({ unavailable: true });
+      renderLadder();
+      expect(
+        screen.getByTestId('level-ladder-positions-unavailable'),
+      ).toHaveTextContent(UNAVAILABLE);
+      expect(rowText(7620)).toHaveTextContent('CANDIDATE · 10Δ CALL');
+      expect(rowText(7555)).toHaveTextContent('CANDIDATE · 10Δ PUT');
+      expect(screen.queryByText(/OPEN ·/)).toBeNull();
+    });
+
+    it('shows the candidates when the last good answer had no open legs and a later read failed', () => {
+      positions({
+        strikes: [],
+        source: 'paperMoney',
+        fetchTime: '10:15',
+        unavailable: true,
+      });
+      renderLadder();
+      expect(rowText(7620)).toHaveTextContent('CANDIDATE · 10Δ CALL');
+      expect(rowText(7555)).toHaveTextContent('CANDIDATE · 10Δ PUT');
+      expect(screen.queryByText(/OPEN ·/)).toBeNull();
+      expect(
+        screen.getByTestId('level-ladder-positions-unavailable'),
+      ).toHaveTextContent(UNAVAILABLE);
+      expect(screen.getByTestId('level-ladder-header')).toHaveTextContent(
+        'paperMoney CSV · 10:15 CT',
+      );
+    });
+
+    it('is a polite status, so a screen reader hears that the legs may be stale', () => {
+      positions({ unavailable: true });
+      renderLadder();
+      expect(screen.getByRole('status')).toHaveTextContent(UNAVAILABLE);
+    });
+
+    it('is absent while the latest read is good', () => {
+      positions({ strikes: OPEN, source: 'schwab', fetchTime: '10:31' });
+      renderLadder();
+      expect(
+        screen.queryByTestId('level-ladder-positions-unavailable'),
+      ).toBeNull();
+      expect(screen.queryByText(UNAVAILABLE)).toBeNull();
+    });
+  });
+
+  describe('the refresh button', () => {
+    it('is a real button that reads "Refresh positions" and sits in the header row', () => {
+      renderLadder();
+      const button = screen.getByRole('button', { name: 'Refresh positions' });
+      expect(button.tagName).toBe('BUTTON');
+      expect(button).toHaveAttribute('type', 'button');
+      expect(screen.getByTestId('level-ladder-header').parentElement).toContain(
+        button,
+      );
+    });
+
+    it("calls the hook's refresh once per press", async () => {
+      const user = userEvent.setup();
+      renderLadder();
+      await user.click(
+        screen.getByRole('button', { name: 'Refresh positions' }),
+      );
+      expect(refresh).toHaveBeenCalledTimes(1);
+      await user.click(
+        screen.getByRole('button', { name: 'Refresh positions' }),
+      );
+      expect(refresh).toHaveBeenCalledTimes(2);
+    });
+
+    it('is reachable and pressable from the keyboard', async () => {
+      const user = userEvent.setup();
+      renderLadder();
+      await user.tab();
+      const button = screen.getByRole('button', { name: 'Refresh positions' });
+      expect(button).toHaveFocus();
+      await user.keyboard('{Enter}');
+      expect(refresh).toHaveBeenCalledTimes(1);
+    });
+
+    it('is at least 44 px tall on a phone and compact from sm up, with the page focus ring kept', () => {
+      renderLadder();
+      const button = screen.getByRole('button', { name: 'Refresh positions' });
+      expect(button).toHaveClass('min-h-[44px]', 'sm:min-h-0');
+      // The ring is the page's `button:focus-visible` rule; nothing may strip it.
+      expect(button.className).not.toMatch(/outline-(none|hidden)/);
+    });
+
+    it('is not a titled element, and the panel stays free of title attributes', () => {
+      const { container } = renderLadder();
+      expect(container.querySelectorAll('[title]')).toHaveLength(0);
+    });
+  });
+
+  describe.each([
+    [
+      'a guest',
+      { isOwner: false } satisfies Partial<ComponentProps<typeof LevelLadder>>,
+    ],
+    [
+      'a closed market',
+      { marketOpen: false, session: 'closed' } satisfies Partial<
+        ComponentProps<typeof LevelLadder>
+      >,
+    ],
+  ])('for %s', (_label, over) => {
+    // The hook keeps its last answer while it is disabled, so it still answers
+    // with strikes, a source and a failure here: none of it may show.
+    beforeEach(() => {
+      positions({
+        strikes: OPEN,
+        source: 'schwab',
+        fetchTime: '10:31',
+        unavailable: true,
+      });
+    });
+
+    it('turns the hook off', () => {
+      renderLadder(over);
+      expect(mockUseOpenShortStrikes).toHaveBeenCalledWith({ enabled: false });
+      expect(mockUseOpenShortStrikes).not.toHaveBeenCalledWith({
+        enabled: true,
+      });
+    });
+
+    it('shows the candidates and none of the held strikes', () => {
+      renderLadder(over);
+      expect(rowText(7620)).toHaveTextContent('CANDIDATE · 10Δ CALL');
+      expect(rowText(7555)).toHaveTextContent('CANDIDATE · 10Δ PUT');
+      expect(screen.queryByText(/OPEN ·/)).toBeNull();
+      expect(screen.queryByTestId('level-ladder-row-7630')).toBeNull();
+      expect(screen.queryByTestId('level-ladder-row-7545')).toBeNull();
+    });
+
+    it('shows no source, no time, no unavailable line and no button', () => {
+      renderLadder(over);
+      const header = screen.getByTestId('level-ladder-header');
+      expect(header).not.toHaveTextContent(/Schwab|paperMoney|10:31/);
+      expect(
+        screen.queryByTestId('level-ladder-positions-unavailable'),
+      ).toBeNull();
+      expect(screen.queryByText(UNAVAILABLE)).toBeNull();
+      expect(refreshButton()).toBeNull();
+      expect(screen.queryByRole('button')).toBeNull();
+    });
   });
 });
 

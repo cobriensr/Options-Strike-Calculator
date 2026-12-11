@@ -1327,6 +1327,7 @@ export default function StrikeCalculator() {
             >
               <GexbotSection
                 marketOpen={liveMarketOpen}
+                isOwner={isOwner}
                 spxSpot={market.data.quotes?.spx?.price ?? null}
                 allDeltas={backtestMode ? null : (results?.allDeltas ?? null)}
                 quotesFetchedAt={market.quotesFetchedAt}
@@ -1554,6 +1555,7 @@ export default function StrikeCalculator() {
       historyRefreshKey,
       historySnapshot,
       isAuthenticated,
+      isOwner,
       ivMode,
       liveChain,
       liveMarketOpen,

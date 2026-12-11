@@ -25,8 +25,16 @@
  * move unavailable" over a view that is only slow, and the component cannot
  * suppress a model string.
  *
- * Short strikes are the calculator's 10Δ candidates (`allDeltas`). Open
- * positions are phase 4 (`NO_OPEN_STRIKES`).
+ * Short strikes are the trader's open short legs (`useOpenShortStrikes`) while
+ * any is open, else the calculator's 10Δ candidates (`allDeltas`); the model
+ * makes that choice. One gate, `isOwner && marketOpen`, turns the hook on, and
+ * everything it returns shows only while the gate is true: the strikes (the
+ * model then gets none, so the candidates show), the source and time the
+ * header names, the "Open positions unavailable" line and the "Refresh
+ * positions" button. The hook keeps its last answer while it is disabled, so
+ * this component gates it itself: after the close today's legs have expired,
+ * a guest must never see them, and a tab held through the close then reads as
+ * a fresh load.
  *
  * Spec: docs/superpowers/specs/gexbot-level-ladder-2026-11-22.md
  */
@@ -35,6 +43,10 @@ import { memo, useMemo, type ReactNode } from 'react';
 
 import { useGexbotData } from '../../hooks/useGexbotData';
 import type { MarketSession } from '../../hooks/useMarketData';
+import {
+  useOpenShortStrikes,
+  type OpenPositionsSource,
+} from '../../hooks/useOpenShortStrikes';
 import { useQuoteStaleness } from '../../hooks/useQuoteStaleness';
 import { theme } from '../../themes';
 import type { DeltaRow, DeltaRowError } from '../../types';
@@ -59,6 +71,11 @@ import { useNow } from './session-clock';
 
 interface LevelLadderProps {
   marketOpen: boolean;
+  /**
+   * The signed-in user is the owner, not a guest. The open positions endpoint
+   * is owner-only, so a guest neither reads nor sees them.
+   */
+  isOwner: boolean;
   /** SPX last price from Schwab via useMarketData in App.tsx; null with none. */
   spxSpot: number | null;
   /**
@@ -75,8 +92,14 @@ interface LevelLadderProps {
 const SNAPSHOTS_SPEC = { view: 'snapshots-latest' as const };
 const MOVE_SPEC = { view: 'expected-move' as const };
 
-/** Open short legs come with phase 4; until then only candidates show. */
+/** What the model gets with the open positions gated off: none, so candidates show. */
 const NO_OPEN_STRIKES: readonly LadderStrikeInput[] = [];
+
+/** How the header names where the open strikes were read. */
+const SOURCE_LABEL: Record<OpenPositionsSource, string> = {
+  paperMoney: 'paperMoney CSV',
+  schwab: 'Schwab',
+};
 
 const PILL_COLOR: Record<StrikeStatus, string> = {
   clear: theme.accent,
@@ -280,6 +303,7 @@ function EdgeLine({
 
 function LevelLadderInner({
   marketOpen,
+  isOwner,
   spxSpot,
   allDeltas,
   quotesFetchedAt,
@@ -287,6 +311,10 @@ function LevelLadderInner({
 }: LevelLadderProps) {
   const levelsView = useGexbotData(SNAPSHOTS_SPEC, marketOpen);
   const moveView = useGexbotData(MOVE_SPEC, marketOpen);
+  // One gate for the hook and for everything it returns (see the file header).
+  const showOpen = isOwner && marketOpen;
+  const open = useOpenShortStrikes({ enabled: showOpen });
+  const openStrikes = showOpen ? open.strikes : NO_OPEN_STRIKES;
   const { isStale } = useQuoteStaleness(quotesFetchedAt, session);
   // The clock the model ages the views by. It is re-read every 30 s while the
   // market is open, so levels that stop updating age out without a new poll.
@@ -332,7 +360,7 @@ function LevelLadderInner({
         levelsFailed,
         expectedMoveFailed: moveFailed,
         candidates,
-        openShortStrikes: NO_OPEN_STRIKES,
+        openShortStrikes: openStrikes,
         nowMs,
         marketOpen,
       }),
@@ -343,6 +371,7 @@ function LevelLadderInner({
       levelsFailed,
       moveFailed,
       candidates,
+      openStrikes,
       nowMs,
       marketOpen,
     ],
@@ -382,6 +411,9 @@ function LevelLadderInner({
     `${ladderSpot.label} ${ladder.spotText}`,
   ];
   if (levels.asOfText != null) headerParts.push(`levels ${levels.asOfText}`);
+  if (showOpen && open.source != null && open.fetchTime != null) {
+    headerParts.push(`${SOURCE_LABEL[open.source]} · ${open.fetchTime} CT`);
+  }
 
   return (
     <div
@@ -390,13 +422,23 @@ function LevelLadderInner({
       aria-label="Level Ladder"
       className="rounded-md border border-white/5 bg-white/[0.02]"
     >
-      <div className="flex items-baseline justify-between border-b border-white/5 px-3 py-2">
+      {/* The text and the button wrap, so neither pushes the card wider at 320 px. */}
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-white/5 px-3 py-2">
         <span
           data-testid="level-ladder-header"
-          className="text-tertiary text-[10px] tracking-wide uppercase"
+          className="text-tertiary min-w-[min(14rem,100%)] flex-1 text-[10px] tracking-wide break-words uppercase"
         >
           {headerParts.join(' · ')}
         </span>
+        {showOpen && (
+          <button
+            type="button"
+            onClick={() => open.refresh()}
+            className="border-edge-strong bg-surface-alt text-secondary hover:text-primary ml-auto min-h-[44px] shrink-0 cursor-pointer rounded-md border px-3 font-sans text-[10px] font-medium transition-colors sm:min-h-0 sm:py-0.5"
+          >
+            Refresh positions
+          </button>
+        )}
       </div>
 
       <div
@@ -421,6 +463,16 @@ function LevelLadderInner({
           className="text-tertiary border-b border-white/5 px-3 py-1.5 text-[10px]"
         >
           {levels.line}
+        </div>
+      )}
+
+      {showOpen && open.unavailable && (
+        <div
+          role="status"
+          data-testid="level-ladder-positions-unavailable"
+          className="text-tertiary border-b border-white/5 px-3 py-1.5 text-[10px]"
+        >
+          Open positions unavailable
         </div>
       )}
 
