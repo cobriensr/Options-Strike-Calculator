@@ -1085,11 +1085,16 @@ the text above does not say:
   `fetchTime`. Nothing with no good answer held. A flat CSV (no open legs)
   still names its source while the candidates show.
 - **Unavailable line.** Its own line under the levels line, styled like it,
-  reading exactly "Open positions unavailable", and a polite `role="status"`
-  so a screen reader hears that the legs on screen may be stale. The strikes
-  from the last good answer stay on the ladder.
+  reading exactly "Open positions unavailable". The strikes from the last
+  good answer stay on the ladder. The line sits inside a polite
+  `role="status"` region that is in the page for as long as the gate is on,
+  and only the line mounts and unmounts inside it: a live region that appears
+  together with its text is not reliably announced, so a screen reader would
+  not hear that the legs on screen may be stale. Empty, the region has no box
+  and no border (the line carries both).
 - **Button.** A native `<button type="button">` in the header row, at least
-  44 px tall on a phone and compact from `sm` up. It keeps the page's
+  44 px tall on a phone and compact from `lg` up (a phone in landscape is
+  wider than `sm`, and the repo's other touch targets switch at `lg`). It keeps the page's
   `button:focus-visible` ring. The header text and the button wrap at 320 px
   (the text takes `min(14rem, 100%)` and the button drops under it), so
   neither widens the card.
