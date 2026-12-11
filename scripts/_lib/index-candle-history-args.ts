@@ -112,15 +112,19 @@ export const USAGE = [
   '                               (exit 3), since its backup would overwrite later work; a dry run',
   '                               says so and goes on.',
   '  changed-days [--kinds h1,h2,h4,h5] [--symbol SPX|NDX]',
-  '                               the days a committed run changed, one line a day (an undone',
-  '                               run stays listed). A last line NOTE names runs that never',
-  '                               committed: their days are not listed, but they may have written.',
+  '                               the days a run changed, one line a day (an undone run stays',
+  '                               listed), a run that never committed and was not undone',
+  '                               included: it may have written. A last line NOTE names those',
+  '                               runs. A re-run of such a day (h1, h2, h4, h5, classify) says',
+  '                               STRANDED with the manifest and its undo, and is exit 1.',
   '',
   'Every write command is a dry run unless --apply is given. It refuses 08:15-15:30 CT on a',
   'weekday (h2, h4 and h5 in a dry run too, see above; classify only with --apply), any date on or',
   'after the switch floor, and any date at all with no floor.',
-  'Exit codes: 0 done, 1 a day skipped or failed, 2 bad flags, 3 a guard refused. A guard that',
+  'Exit codes: 0 done, 1 a day skipped, failed or stranded, 2 bad flags, 3 a guard refused. A guard that',
   'stops a run after a day failed or was skipped is exit 1, not 3: the stop does not hide it.',
+  'h1, h2, h4, h5 and classify print each day as it finishes, on stdout; a refusal or a stop goes',
+  'to stderr.',
 ].join('\n');
 
 /** The commands, and the flags each takes (a later task adds its command here). */

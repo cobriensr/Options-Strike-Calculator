@@ -60,10 +60,15 @@ import {
   canonicalMinute,
   checkDates,
   commitManifest,
+  historyBackupDir,
   historyGuard,
+  runLog,
   stoppedResult,
+  strandedLines,
+  strandedRuns,
   type ClassifyFields,
   type CommandResult,
+  type EmitLines,
 } from './index-candle-history.js';
 import { SUMMER_BACKFILL_WINDOW } from './index-candle-refit.mjs';
 
@@ -359,6 +364,35 @@ async function runDay(input: DayInput): Promise<DayResult> {
 export interface ClassifyOptions {
   symbol: StoredSymbol;
   apply: boolean;
+  /** Takes the stranded lines, each day's lines and then the summary as they become final (see `runLog`). */
+  emit?: EmitLines;
+}
+
+/**
+ * The lines for the days outside the run's plan that a classify run left
+ * stranded: one that never committed, was not undone and has no later one. A
+ * day with a NULL-source row is in the plan and gets a new manifest when it
+ * writes, so it is not looked at: the plan holds every day a stranded run did
+ * not finish, and a day it did label has no NULL row left, so it is not in the
+ * plan, which is the day this finds.
+ */
+async function strandedDays(
+  symbol: StoredSymbol,
+  planned: readonly string[],
+): Promise<{ days: number; lines: string[] }> {
+  const runs = (
+    await strandedRuns(historyBackupDir(), { kind: 'classify', symbol })
+  ).filter((r) => !planned.includes(r.date));
+  const dates = [...new Set(runs.map((r) => r.date))];
+  return {
+    days: dates.length,
+    lines: dates.flatMap((date) =>
+      strandedLines(
+        `${symbol} ${date}`,
+        runs.filter((r) => r.date === date),
+      ),
+    ),
+  };
 }
 
 /**
@@ -372,16 +406,26 @@ export interface ClassifyOptions {
  * that is exit 3 as well. One day's failure (a read, a minute that is not on
  * the day, a backup, a rejected write, a commit) is listed and the run goes on:
  * exit 1 at the end. A labelled day whose write took fewer rows than it
- * planned is not a failure, and the summary says how far short it fell. Never
- * rejects for a day. A floor read
+ * planned is not a failure, and the summary says how far short it fell. A
+ * labelled day has no NULL row left, so a run that labelled a day and died
+ * before its commit is not in the plan, and a re-run would see nothing: before
+ * the days, the run names every manifest of this symbol that never committed,
+ * was not undone, has no later one and is on a day outside the plan
+ * (`strandedDays`), with its undo, and the run ends with exit 1, dry run or
+ * not, even when there is no day to label. Never rejects for a day. A floor read
  * rejected before a day ends the run with exit 1, the lines so far, the reason
  * and the days not run; one rejected before the run starts, an unreadable or
  * torn manifest folder and a git that cannot name the checkout propagate
  * (nothing was done yet; the CLI ends with exit 1).
+ *
+ * With `emit`, the stranded lines, each day's lines and then the summary are
+ * handed to it as soon as they are final (`runLog`); the returned `lines` hold
+ * all of them, and a refusal or a stop after them (or in their place), which
+ * are not emitted.
  */
 export async function runClassify(
   sql: Sql,
-  { symbol, apply }: ClassifyOptions,
+  { symbol, apply, emit }: ClassifyOptions,
 ): Promise<CommandResult> {
   const clockRefusal = apply ? historyGuard({ fetchesSchwab: false }) : null;
   if (clockRefusal !== null) return stoppedResult([clockRefusal]);
@@ -391,21 +435,22 @@ export async function runClassify(
   const days = floor === null ? [] : await classifyDays(sql, symbol, floor);
   const floorRefusal = checkDates(days, floor);
   if (floorRefusal !== null) return stoppedResult([floorRefusal]);
+
+  const { lines, report } = runLog(emit);
+  const stranded = await strandedDays(symbol, days);
+  if (stranded.days > 0) report(stranded.lines);
   const first = days[0];
   const last = days.at(-1);
   if (first === undefined || last === undefined) {
-    return {
-      exitCode: EXIT_OK,
-      lines: [
-        `${symbol} classify: no regular row before the switch floor has a NULL source, nothing to do`,
-      ],
-    };
+    report([
+      `${symbol} classify: no regular row before the switch floor has a NULL source, nothing to do`,
+    ]);
+    return { exitCode: stranded.days > 0 ? EXIT_FAILED : EXIT_OK, lines };
   }
 
   const insertedIds = new Set(
     await insertedIdsOf(backupDirFromGit(HERE), symbol),
   );
-  const lines: string[] = [];
   const statuses: Record<DayStatus, number> = {
     'would-label': 0,
     labelled: 0,
@@ -440,7 +485,7 @@ export async function runClassify(
           `Stopped before ${day}: ${stop}`,
           `Not run: ${days.slice(i).join(', ')}`,
         ],
-        statuses.failed,
+        statuses.failed + stranded.days,
       );
     }
 
@@ -451,26 +496,34 @@ export async function runClassify(
       short.rows += result.short;
       short.days++;
     }
-    lines.push(...result.lines);
+    // Printed now, not when the run returns: a run that is killed part-way has
+    // already shown every day it finished, manifest included.
+    report(result.lines);
   }
 
-  lines.push(
+  report([
     `${symbol} classify ${first} to ${last}: ${days.length} day(s): ` +
       (apply
         ? `${statuses.labelled} labelled`
         : `${statuses['would-label']} would label`) +
       `, ${statuses.unchanged} unchanged, ${statuses.failed} failed`,
     `  rows ${apply ? 'labelled' : 'that would be labelled'}: ${countsText(rowTotals)}`,
-  );
-  // A labelled day whose write took fewer rows than it planned is not passed
-  // off as complete: the summary says how far short the run fell.
-  if (short.rows > 0) {
-    lines.push(
-      `  short of the plan: ${short.rows} of ${sum(rowTotals) + short.rows} planned row(s), in ${short.days} day(s) (a row that got a source after the day was read is kept as it is)`,
-    );
-  }
-  if (!apply) {
-    lines.push('DRY RUN: nothing written. Re-run with --apply to write.');
-  }
-  return { exitCode: statuses.failed > 0 ? EXIT_FAILED : EXIT_OK, lines };
+    // A labelled day whose write took fewer rows than it planned is not passed
+    // off as complete: the summary says how far short the run fell.
+    ...(short.rows > 0
+      ? [
+          `  short of the plan: ${short.rows} of ${sum(rowTotals) + short.rows} planned row(s), in ${short.days} day(s) (a row that got a source after the day was read is kept as it is)`,
+        ]
+      : []),
+    ...(stranded.days > 0
+      ? [
+          `  stranded: ${stranded.days} day(s) outside this run's plan hold a run that never committed (named above)`,
+        ]
+      : []),
+    ...(apply
+      ? []
+      : ['DRY RUN: nothing written. Re-run with --apply to write.']),
+  ]);
+  const bad = statuses.failed + stranded.days;
+  return { exitCode: bad > 0 ? EXIT_FAILED : EXIT_OK, lines };
 }

@@ -1127,6 +1127,214 @@ describe('runClassify, failures', () => {
   });
 });
 
+// ── runClassify: a run that never committed ────────────────
+
+describe('runClassify, a run killed before its commit', () => {
+  /** A first run whose labels land and whose commit cannot be written. Returns its manifest's path. */
+  async function strandTheDay(day = DAY): Promise<string> {
+    await seedStored(day, { count: 3 });
+    mocks.failWrite = /\.manifest\.json\.tmp$/;
+    const first = await runClassify(sql, run());
+    mocks.failWrite = null;
+    expect(first.exitCode).toBe(1);
+    return manifestOf(day).file;
+  }
+
+  it.each([true, false])(
+    'names the stranded day and its undo, exit 1, and writes nothing, though no day is left to label (apply %s)',
+    async (apply) => {
+      const file = await strandTheDay();
+      const left = await footprint();
+      const rows = await table();
+      at('2026-12-12T16:05:00Z');
+
+      const out = await runClassify(sql, run({ apply }));
+
+      expect(out.exitCode).toBe(1);
+      expect(text(out)).toContain(
+        'SPX 2026-09-15: STRANDED: a run of this day never committed and was not undone, so it may have written',
+      );
+      expect(text(out)).toContain(
+        `manifest ${file} is not committed. Undo the day with: undo ${file} --apply`,
+      );
+      expect(text(out)).toContain(
+        'SPX classify: no regular row before the switch floor has a NULL source, nothing to do',
+      );
+      expect(await footprint()).toEqual(left);
+      expect(await table()).toEqual(rows);
+    },
+  );
+
+  it('names the stranded day beside the days it labels, ends with exit 1, and still labels them', async () => {
+    const file = await strandTheDay(DAY);
+    await seedStored(DAY2, { count: 2 });
+    at('2026-12-12T16:05:00Z');
+
+    const out = await runClassify(sql, run());
+
+    expect(out.exitCode).toBe(1);
+    expect(text(out)).toContain('SPX 2026-09-15: STRANDED');
+    expect(text(out)).toContain(`undo ${file} --apply`);
+    expect(text(out)).toContain('SPX 2026-09-16: labelled 2 row(s)');
+    expect(text(out)).toContain(
+      'SPX classify 2026-09-16 to 2026-09-16: 1 day(s): 1 labelled, 0 unchanged, 0 failed',
+    );
+    expect(text(out)).toContain(
+      "  stranded: 1 day(s) outside this run's plan hold a run that never committed (named above)",
+    );
+    // The stranded lines come before the days'.
+    expect(text(out).indexOf('STRANDED')).toBeLessThan(
+      text(out).indexOf('SPX 2026-09-16: labelled'),
+    );
+  });
+
+  it('is clean after the manifest is undone, and the day labelled again and committed', async () => {
+    const file = await strandTheDay();
+    expect((await runUndo(sql, file, { apply: true })).exitCode).toBe(0);
+    at('2026-12-12T16:05:00Z');
+
+    const again = await runClassify(sql, run());
+    expect(again.exitCode).toBe(0);
+    expect(text(again)).toContain('SPX 2026-09-15: labelled 3 row(s)');
+    expect(text(again)).not.toContain('STRANDED');
+
+    at('2026-12-12T16:10:00Z');
+    const third = await runClassify(sql, run());
+    expect(third.exitCode).toBe(0);
+    expect(text(third)).toContain('nothing to do');
+    expect(text(third)).not.toContain('STRANDED');
+    expect(manifests()).toHaveLength(2);
+  });
+
+  it('does not call a day stranded when its first run was rejected and a re-run labelled it', async () => {
+    await seedStored(DAY, { count: 3 });
+    await pg.query(
+      `ALTER TABLE index_candles_1m ADD CONSTRAINT reject_label
+       CHECK (source IS DISTINCT FROM 'etf_live') NOT VALID`,
+    );
+    expect((await runClassify(sql, run())).exitCode).toBe(1);
+    await pg.query('ALTER TABLE index_candles_1m DROP CONSTRAINT reject_label');
+    at('2026-12-12T16:05:00Z');
+
+    // The rejected run's manifest never committed, but its day is still to label.
+    const dry = await runClassify(sql, run({ apply: false }));
+    expect(dry.exitCode).toBe(0);
+    expect(text(dry)).not.toContain('STRANDED');
+
+    const second = await runClassify(sql, run());
+    expect(second.exitCode).toBe(0);
+    expect(text(second)).toContain('SPX 2026-09-15: labelled 3 row(s)');
+
+    // The first manifest still never committed, but the second came after it.
+    at('2026-12-12T16:10:00Z');
+    const third = await runClassify(sql, run());
+    expect(third.exitCode).toBe(0);
+    expect(text(third)).not.toContain('STRANDED');
+    expect(manifests()).toHaveLength(2);
+  });
+
+  it('does not call a day stranded for the run of another symbol on it', async () => {
+    await seedStored(DAY, { count: 3, symbol: 'NDX' });
+    mocks.failWrite = /\.manifest\.json\.tmp$/;
+    expect((await runClassify(sql, run({ symbol: 'NDX' }))).exitCode).toBe(1);
+    mocks.failWrite = null;
+    at('2026-12-12T16:05:00Z');
+
+    const spx = await runClassify(sql, run({ symbol: 'SPX' }));
+    expect(spx.exitCode).toBe(0);
+    expect(text(spx)).not.toContain('STRANDED');
+    const ndx = await runClassify(sql, run({ symbol: 'NDX' }));
+    expect(ndx.exitCode).toBe(1);
+    expect(text(ndx)).toContain('NDX 2026-09-15: STRANDED');
+  });
+
+  it('rejects, naming the file, on a history manifest it cannot read: it may be the run that stranded', async () => {
+    await seedStored(DAY, { count: 2 });
+    mkdirSync(historyDir(), { recursive: true });
+    writeFileSync(
+      path.join(historyDir(), 'torn.manifest.json'),
+      '{"version":1,',
+    );
+
+    await expect(runClassify(sql, run())).rejects.toThrow(
+      /torn\.manifest\.json is not valid JSON/,
+    );
+    expect(await sourcesOf([1, 2])).toEqual([null, null]);
+  });
+
+  it('stops with exit 1, not 3, when a guard ends the run and a day was stranded: the stop does not hide it', async () => {
+    const file = await strandTheDay(DAY);
+    await seedStored(DAY2, { count: 2 });
+    at('2026-12-09T12:30:00Z'); // 06:30 CT, Wednesday
+    mocks.onWrite = (f) => {
+      if (/SPX-2026-09-16-classify.*\.manifest\.json\.tmp$/.test(f)) {
+        vi.setSystemTime(new Date(WED_MARKET));
+      }
+    };
+    await seedStored(DAY3, { count: 2 });
+
+    const out = await runClassify(sql, run());
+
+    expect(out.exitCode).toBe(1);
+    expect(text(out)).toContain(`undo ${file} --apply`);
+    expect(text(out)).toMatch(/Stopped before 2026-09-17: .*08:15.15:30 CT/);
+  });
+});
+
+describe('runClassify, printing as it goes', () => {
+  it('hands every line of a finished run to emit once, in the order of the result', async () => {
+    await seedStored(DAY, { count: 2 });
+    await seedStored(DAY2, { count: 2 });
+    const emitted: string[] = [];
+
+    const out = await runClassify(sql, {
+      ...run(),
+      emit: (batch) => emitted.push(...batch),
+    });
+
+    expect(out.exitCode).toBe(0);
+    expect(emitted).toEqual(out.lines);
+  });
+
+  it('emits the nothing-to-do line when no day is left', async () => {
+    const emitted: string[] = [];
+
+    const out = await runClassify(sql, {
+      ...run(),
+      emit: (batch) => emitted.push(...batch),
+    });
+
+    expect(out.exitCode).toBe(0);
+    expect(emitted).toEqual(out.lines);
+    expect(emitted).toHaveLength(1);
+  });
+
+  it('has printed day 1 when a guard stops the run before day 2, and leaves the stop to the result', async () => {
+    await seedStored(DAY, { count: 2 });
+    await seedStored(DAY2, { count: 2 });
+    const emitted: string[] = [];
+    at('2026-12-09T12:30:00Z');
+    mocks.onWrite = (file) => {
+      if (/SPX-2026-09-15-classify.*\.manifest\.json\.tmp$/.test(file)) {
+        vi.setSystemTime(new Date(WED_MARKET));
+      }
+    };
+
+    const out = await runClassify(sql, {
+      ...run(),
+      emit: (batch) => emitted.push(...batch),
+    });
+
+    expect(out.exitCode).toBe(3);
+    expect(emitted.join('\n')).toContain('SPX 2026-09-15: labelled 2 row(s)');
+    expect(out.lines.slice(0, emitted.length)).toEqual(emitted);
+    expect(emitted.join('\n')).not.toContain('Stopped before');
+    expect(out.lines.slice(emitted.length).join('\n')).toContain(
+      'Stopped before 2026-09-16',
+    );
+  });
+});
+
 // ── runClassify: the guards ────────────────────────────────
 
 describe('runClassify, the guards', () => {

@@ -290,6 +290,16 @@ describe('parseHistoryArgs', () => {
     );
   });
 
+  it('says in the usage that a stranded day is exit 1 and that days print on stdout as they finish', () => {
+    expect(USAGE).toMatch(/1 a day skipped, failed or stranded/);
+    expect(USAGE).toMatch(
+      /changed-days[\s\S]*a run that never committed and was not undone\s+included[\s\S]*STRANDED with the manifest and its undo, and is exit 1/,
+    );
+    expect(USAGE).toMatch(
+      /h1, h2, h4, h5 and classify print each day as it finishes, on stdout; a refusal or a stop goes\s+to stderr/,
+    );
+  });
+
   it('keeps classify out of the kinds changed-days lists: it changes no price', () => {
     expect(parseHistoryArgs(['changed-days']).kinds).not.toContain('classify');
     expect(() =>
