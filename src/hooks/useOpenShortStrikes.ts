@@ -33,9 +33,14 @@
  * Any failure keeps the last good answer, including an empty one, and sets
  * `unavailable`: a non-2xx status (a 401 when Schwab is logged out), no
  * response at all, a 200 that is not JSON, or a body that fails the schema
- * (the last two are reported to Sentry once, not once per poll). Held legs
- * whose `expiration` is not today's ET date are dropped on every render, so
- * a held answer never shows another day's legs as open.
+ * (the last two are reported to Sentry once, not once per poll).
+ *
+ * Nothing held from another ET date is shown. The answer carries the ET date
+ * it landed on, and a failure the date it happened on; at every render an
+ * answer or failure from another date reads as nothing held (no strikes, no
+ * source or time, not unavailable), so a tab left open past midnight shows
+ * nothing of the last session until the next enable edge. Within today's
+ * answer, a leg whose `expiration` is not today's ET date is dropped as well.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -48,7 +53,7 @@ import type {
 import { claimReport, summarizeZodIssues } from '../lib/response-guard';
 import { captureUnlessAuth } from '../lib/sentry-helpers';
 import { getErrorMessage } from '../utils/error';
-import { getETDateStr } from '../utils/timezone';
+import { getETToday } from '../utils/timezone';
 import { usePolling } from './usePolling';
 
 /** How often the open positions are read while enabled (owner, 2026-11-26). */
@@ -89,6 +94,8 @@ interface HeldShort {
 
 /** The last good answer since the enable edge. */
 interface HeldAnswer {
+  /** The ET date the answer landed on; another date's answer is not shown. */
+  date: string;
   source: OpenPositionsSource;
   fetchTime: string;
   shorts: HeldShort[];
@@ -97,11 +104,15 @@ interface HeldAnswer {
 interface Held {
   /** Null until a good answer lands after the enable edge. */
   answer: HeldAnswer | null;
-  /** The latest read failed. A good answer replaces it with false. */
-  failed: boolean;
+  /**
+   * The ET date of the latest read's failure; null while the latest read is
+   * good. A good answer replaces it with null, and another date's failure is
+   * not shown.
+   */
+  failedOn: string | null;
 }
 
-const NOTHING_HELD: Held = { answer: null, failed: false };
+const NOTHING_HELD: Held = { answer: null, failedOn: null };
 const NO_STRIKES: readonly LadderStrikeInput[] = [];
 
 export interface UseOpenShortStrikesResult {
@@ -145,10 +156,12 @@ export function useOpenShortStrikes({
     const thisRead = readNo.current;
     const isNewest = () => readNo.current === thisRead;
 
-    const fail = () =>
+    const fail = () => {
+      const failedOn = getETToday();
       setHeld((prev) =>
-        prev.failed ? prev : { answer: prev.answer, failed: true },
+        prev.failedOn === failedOn ? prev : { answer: prev.answer, failedOn },
       );
+    };
     // A bad 2xx body is handled like a failed read; reported once per run of
     // bad answers, not once per poll.
     const rejectBody = (report: Error, detail: Record<string, unknown>) => {
@@ -200,6 +213,7 @@ export function useOpenShortStrikes({
     const { positions, source, fetchTime } = parsed.data;
     setHeld({
       answer: {
+        date: getETToday(),
         source,
         fetchTime,
         shorts: positions.legs
@@ -210,7 +224,7 @@ export function useOpenShortStrikes({
             expiration: l.expiration,
           })),
       },
-      failed: false,
+      failedOn: null,
     });
   }, []);
 
@@ -233,10 +247,12 @@ export function useOpenShortStrikes({
 
   usePolling(refresh, LADDER_POSITIONS_POLL_MS, [enabled]);
 
-  const answer = held.answer;
   // Today's ET date at render, so a held answer carried past midnight stops
-  // showing yesterday's legs without waiting for a new read.
-  const today = getETDateStr(new Date());
+  // showing as yesterday's, stamp and failure included, without waiting for a
+  // new read.
+  const today = getETToday();
+  const answer = held.answer?.date === today ? held.answer : null;
+  const unavailable = held.failedOn === today;
   const strikes = useMemo(
     () =>
       answer == null
@@ -252,9 +268,9 @@ export function useOpenShortStrikes({
       strikes,
       source: answer?.source ?? null,
       fetchTime: answer?.fetchTime ?? null,
-      unavailable: held.failed,
+      unavailable,
       refresh,
     }),
-    [strikes, answer, held.failed, refresh],
+    [strikes, answer, unavailable, refresh],
   );
 }

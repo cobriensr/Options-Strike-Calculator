@@ -239,6 +239,80 @@ describe('useOpenShortStrikes', () => {
       expect(result.current.strikes).toEqual([]);
     });
 
+    it('keeps a leg whose expiration is a datetime on today', async () => {
+      // The server slices Schwab's expirationDate to the date, but a datetime
+      // must still match: a direct compare would drop every leg and the ladder
+      // would show the candidates instead of the open spread.
+      fetchMock.mockResolvedValue(
+        jsonResponse(
+          body([
+            leg('CALL', 7620, -1, `${TODAY}T00:00:00.000+0000`),
+            leg('PUT', 7550, -1, `${YESTERDAY}T00:00:00.000+0000`),
+          ]),
+        ),
+      );
+      const { result } = renderEnabled();
+      await flush();
+      expect(result.current.strikes).toEqual([SHORT_CALL_7620]);
+    });
+
+    it('shows no source or time from an answer that landed on an earlier ET date', async () => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(body([leg('CALL', 7620, -1)], 'schwab', '14:59')),
+      );
+      const { result, rerender } = renderEnabled();
+      await flush();
+      // The market closed, the hook held its answer, and the tab stayed open.
+      rerender({ enabled: false });
+      expect(result.current.source).toBe('schwab');
+      expect(result.current.fetchTime).toBe('14:59');
+
+      vi.setSystemTime(new Date(AFTER_ET_MIDNIGHT));
+      rerender({ enabled: false });
+      expect(result.current.strikes).toEqual([]);
+      expect(result.current.source).toBeNull();
+      expect(result.current.fetchTime).toBeNull();
+    });
+
+    it('does not carry a failure past the ET date it happened on', async () => {
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(body([leg('CALL', 7620, -1)])),
+      );
+      const { result, rerender } = renderEnabled();
+      await flush();
+      fetchMock.mockResolvedValueOnce(jsonResponse({}, 500));
+      await advance(LADDER_POSITIONS_POLL_MS);
+      expect(result.current.unavailable).toBe(true);
+
+      rerender({ enabled: false });
+      vi.setSystemTime(new Date(AFTER_ET_MIDNIGHT));
+      rerender({ enabled: false });
+      expect(result.current.unavailable).toBe(false);
+    });
+
+    it('shows a fresh answer that lands after the ET date moved on', async () => {
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(body([leg('CALL', 7620, -1)])),
+      );
+      const { result, rerender } = renderEnabled();
+      await flush();
+
+      vi.setSystemTime(new Date(AFTER_ET_MIDNIGHT));
+      rerender({ enabled: true });
+      expect(result.current.source).toBeNull();
+
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(
+          body([leg('PUT', 7550, -1, '2026-12-01')], 'schwab', '08:31'),
+        ),
+      );
+      act(() => result.current.refresh());
+      await flush();
+      expect(result.current.strikes).toEqual([SHORT_PUT_7550]);
+      expect(result.current.source).toBe('schwab');
+      expect(result.current.fetchTime).toBe('08:31');
+    });
+
     it('keeps the same strikes array between renders that change nothing', async () => {
       fetchMock.mockResolvedValue(jsonResponse(body([leg('CALL', 7620, -1)])));
       const { result, rerender } = renderEnabled();
