@@ -165,6 +165,10 @@
     "scripts/replay-silent-boom-2026-05-20.ts",
     "scripts/replay-silent-boom-2026-06-10.ts",
     "scripts/analyze-conviction-edge-2026-05-29.ts",
-    "scripts/analyze-conviction-multileg-2026-12-09.ts"
+    "scripts/analyze-conviction-multileg-2026-12-09.ts",
+    "scripts/index-candle-history.ts",
+    "scripts/_lib/index-candle-history.ts",
+    "scripts/_lib/index-candle-history.test.ts",
+    "scripts/_lib/index-candle-history-cli.test.ts"
   ]
 }
