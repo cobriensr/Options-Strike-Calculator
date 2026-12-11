@@ -28,16 +28,16 @@ Order matters in two places:
   the markers by hand.
 
 A day with no landed tape waits (`days_waiting_tape`). A day with no landed tape that the tape
-job marked unavailable (UW never posted it: `fulltape/_unavailable/{day}.json`, which the tape
-job writes only on UW's own evidence and warns about) is skipped instead and counted in
-`days_unavailable`, with one info line and no alert: no tape will land for it, so its work would
-otherwise wait every night for good. A landed tape wins over a marker. The markers are listed
-once, only on a night a day has no tape (`tape_unavailable`, shared with interval-ba-tape); if
-that listing fails (logged by class alone) every such day waits, as it did before the markers
-were read. For a landed day the step fetches the
-tape (before opening a connection, so Neon never idles through a download; the download is
-held to FETCH_DEADLINE_SECONDS, or to the step's deadline if that is nearer, a bound checked
-between reads, so a stalled read can pass it and only the watchdog bounds the run), runs
+job marked unavailable (UW has no tape for it: never posted, or older than the token's window;
+`fulltape/_unavailable/{day}.json`, which the tape job writes only on UW's own evidence and
+warns about) is skipped instead and counted in `days_unavailable`, with one info line and no
+alert: no tape will land for it, so its work would otherwise wait every night for good. A landed
+tape wins over a marker. The markers are listed once, only on a night a day has no tape
+(`tape_unavailable`, shared with interval-ba-tape); if that listing fails (logged by class
+alone) every such day waits, as it did before the markers were read. For a landed day the step
+fetches the tape (before opening a connection, so Neon never idles through a download; the
+download is held to FETCH_DEADLINE_SECONDS, or to the step's deadline if that is nearer, a bound
+checked between reads, so a stalled read can pass it and only the watchdog bounds the run), runs
 both passes on one fresh connection, and counts the (table, day) pairs whose fires all came back
 without an outcome (`null_days`) or mostly so (`low_days`, a count only), and the passes
 that priced nothing (`unpriced_passes`, below). Pass 3, the ticker refit, never runs: the

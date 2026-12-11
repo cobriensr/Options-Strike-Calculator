@@ -473,15 +473,15 @@ the columns existed, or it has no outcome yet. A `ws_cron` source next to a non-
 
 **Each night.** A day with work but no landed tape waits (`days_waiting_tape`, no
 alert); the step works it once the tape lands. A day with no landed tape that the tape
-job marked unavailable (UW never posted it; the marker is
-`fulltape/_unavailable/<day>.json`, and the tape job already sent its own warning when it
-wrote it) is skipped and counted in `days_unavailable`, with one info line and no alert:
-no tape will land for it, so its work would otherwise wait every night. A landed tape
-wins over a marker. The step lists the markers once, with one request, on a night a day
-has no tape; if the listing fails it logs the exception class and treats every such day
-as waiting, and the step does not fail (`src/tape_unavailable.py`, shared with
-`interval-ba-tape`). For a landed day the step downloads
-its tape to `/tmp/nightly/enrich` (`ENRICH_CACHE_DIR`, emptied when the step opens its
+job marked unavailable (UW has no tape for it: never posted, or older than the token's
+window; the marker is `fulltape/_unavailable/<day>.json`, and the tape job already sent
+its own warning when it wrote it) is skipped and counted in `days_unavailable`, with one
+info line and no alert: no tape will land for it, so its work would otherwise wait every
+night. A landed tape wins over a marker. The step lists the markers once, in one listing,
+on a night a day has no tape; if the listing fails it logs the exception class and treats
+every such day as waiting, and the step does not fail (`src/tape_unavailable.py`, shared
+with `interval-ba-tape`). For a landed day the step downloads its tape to
+`/tmp/nightly/enrich` (`ENRICH_CACHE_DIR`, emptied when the step opens its
 reader, one day on disk at a time, each download held to 600 s by
 `FETCH_DEADLINE_SECONDS` in `_tape_reader.py`, a bound checked between reads, so a
 stalled read can pass it), runs both scripts on one fresh Neon connection, and
@@ -668,12 +668,13 @@ the last session that has no row in `interval_ba_tape_days`, and works them newe
 
 - A day with no tape in R2 yet waits (`days_waiting_tape`, no alert); the step works it
   once the tape lands.
-- A day with no tape that the tape job marked unavailable (UW never posted it; the marker
-  is `fulltape/_unavailable/<day>.json`, and the tape job already sent its own warning
-  when it wrote it) is skipped and counted in `days_unavailable`, with one info line and no
+- A day with no tape that the tape job marked unavailable (UW has no tape for it: never
+  posted, or older than the token's window; the marker is
+  `fulltape/_unavailable/<day>.json`, and the tape job already sent its own warning when it
+  wrote it) is skipped and counted in `days_unavailable`, with one info line and no
   alert. It gets no `interval_ba_tape_days` row, so if a tape ever lands for it (the marker
   deleted and the day re-landed, or a tape put there by hand), the step works it. A tape in
-  R2 wins over a marker. The step lists the markers once, with one request, on a night a day
+  R2 wins over a marker. The step lists the markers once, in one listing, on a night a day
   has no tape; if the listing fails it logs the exception class and treats every such day
   as waiting, and the step does not fail.
 - For a landed day it downloads the tape to `/tmp/nightly/interval-ba`
@@ -1719,20 +1720,27 @@ Measured on Railway on 2026-12-10 (the step's first nights on full sessions):
   2026-12-09): 27.0, 25.2, 79.2, 40.0, 42.1, 37.0, 32.1 and 36.5 s. The half day
   2026-11-27 took 26.6 s.
 - **Memory during the step.** Railway's memory figure read about 2.0 to 3.2 GB while the
-  step ran (the 2026-12-01, 2026-12-05 and 2026-12-10 runs, 1-minute samples). That is an
-  upper bound on what the step used, because the figure includes file cache, which Linux
-  gives back before it kills a process. The evidence is 07:20 UTC on 2026-12-05: the
-  service only downloaded the tape, taking in 1.79 GB at about 0.2 cores, and the figure
-  read 1.96 GB. `uw_client._download_once` streams the body straight to disk, so nearly
-  all of that figure was file cache.
-- **The run's highest readings came during the tape landing.** The nightly container's
-  highest reading for the whole run (its maximum per minute) was 7.74 GB on 2026-12-04,
-  7.97 GB on 2026-12-05, 7.20 GB on 2026-12-08, 7.57 GB on 2026-12-09 and 6.77 GB on
-  2026-12-10. The minute is pinned for two of those runs, and both fall in the tape
-  landing, which writes the zip, the CSV and the Parquet to disk: 07:21 UTC on 2026-12-05,
-  landing the 2026-12-04 tape (13.7M rows, 1.36 GB of Parquet), and 07:17 UTC on
-  2026-12-10. Because of the file cache, these readings do not show how close the process
-  is to the service's 8 GB limit. The process's own peak on Railway has not been measured.
+  step ran (the 2026-12-01, 2026-12-05 and 2026-12-10 runs). These are 1-minute readings
+  and the step lasts 25 to 79 s, so the figure is an upper bound at 1-minute resolution on
+  what the step used. It is also an upper bound because the figure includes file cache,
+  which Linux gives back before it kills a process. Two readings on 2026-12-05 back that.
+  At 07:20 UTC the service only downloaded the tape, taking in 1.79 GB at about 0.2 cores,
+  and the figure read 1.96 GB, though `uw_client._download_once` streams the body straight
+  to disk: most of that figure was file cache. At 07:22 and 07:23 UTC it only uploaded.
+  The 2.26 GB zip (by bytes received) and the 1.36 GB Parquet were both still in
+  `/tmp/nightly`, because `land_day` removes the work dir only after the upload, yet the
+  figure read 1.57 GB, less than those files' 3.6 GB. So `/tmp/nightly` is on disk, not in
+  memory. What is still unknown is the process's own peak: cgroup `memory.stat` (`anon`),
+  read at a landing's peak, would show it.
+- **The two run peaks whose minute is known fall in the tape landing.** The nightly
+  container's highest reading for the whole run (its maximum per minute) was 7.74 GB on
+  2026-12-04, 7.97 GB on 2026-12-05, 7.20 GB on 2026-12-08, 7.57 GB on 2026-12-09 and
+  6.77 GB on 2026-12-10. The minute is known for only two of those runs, and both fall in
+  the tape landing, which writes the zip, the CSV and the Parquet to disk: 07:21 UTC on
+  2026-12-05, landing the 2026-12-04 tape (13.7M rows, 1.36 GB of Parquet), and 07:17 UTC
+  on 2026-12-10. Because of the file cache, these readings do not show how close the
+  process is to the service's 8 GB limit. The process's own peak on Railway has not been
+  measured.
 
 ## Run it locally once
 
