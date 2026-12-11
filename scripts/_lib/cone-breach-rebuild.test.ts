@@ -594,6 +594,17 @@ describe('liveWindowRefusal', () => {
     expect(at(iso)).toBeNull();
   });
 
+  it('gives the window in CT as well, in both zones, and the first free hour as 23:00 UTC in each', () => {
+    const text = at('2026-12-01T14:00:00Z');
+
+    expect(text).toContain(
+      '8:00 AM-5:59 PM CT in daylight time, 7:00 AM-4:59 PM CT otherwise',
+    );
+    // 23:00 UTC is 6 PM CDT and 5 PM CST, not 6 PM CT all year.
+    expect(text).toContain('Run after 23:00 UTC (6 PM CDT, 5 PM CST)');
+    expect(text).not.toContain('(6 PM CT)');
+  });
+
   it('says a dry run is not refused, and that nothing was written', () => {
     expect(at('2026-12-01T14:00:00Z')).toContain(
       'A dry run is not refused. Nothing was written.',

@@ -111,7 +111,8 @@ const LIVE_LAST_UTC_HOUR = 22;
 
 /**
  * The refusal to print when a write would start on a weekday from 13:00 to
- * 22:59 UTC, else null. check-cone-breach inserts into `cone_breach_events`
+ * 22:59 UTC (8:00 AM-5:59 PM CT in daylight time, 7:00 AM-4:59 PM CT
+ * otherwise), else null. check-cone-breach inserts into `cone_breach_events`
  * every minute in that window, and a rebuild that deletes and inserts could race
  * it. Holidays are not known here: the guard is the cron's registered hours, not
  * the market's. A dry run writes nothing and is not refused.
@@ -126,7 +127,7 @@ export function liveWindowRefusal(): string | null {
     hour >= LIVE_FIRST_UTC_HOUR &&
     hour <= LIVE_LAST_UTC_HOUR;
   if (!busy) return null;
-  return `Refusing to write on a weekday ${String(LIVE_FIRST_UTC_HOUR).padStart(2, '0')}:00–${String(LIVE_LAST_UTC_HOUR).padStart(2, '0')}:59 UTC: the live check-cone-breach cron inserts into cone_breach_events then, and a rebuild could race it. Run after 23:00 UTC (6 PM CT), or on a weekend. A dry run is not refused. Nothing was written.`;
+  return `Refusing to write on a weekday ${String(LIVE_FIRST_UTC_HOUR).padStart(2, '0')}:00–${String(LIVE_LAST_UTC_HOUR).padStart(2, '0')}:59 UTC: the live check-cone-breach cron inserts into cone_breach_events then, and a rebuild could race it. That window is 8:00 AM-5:59 PM CT in daylight time, 7:00 AM-4:59 PM CT otherwise. Run after 23:00 UTC (6 PM CDT, 5 PM CST), or on a weekend. A dry run is not refused. Nothing was written.`;
 }
 
 // ── Instants and rows ───────────────────────────────────────────────────────
