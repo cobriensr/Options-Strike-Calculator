@@ -1,6 +1,6 @@
 # Neon overnight sleep: hourly futures writes at night
 
-**Status:** design approved by the owner (2026-12-07); implementation plan next
+**Status:** live since 2026-12-09, checked on the first two nights (see "As built")
 **Owner decisions (2026-12-07):** the database should sleep at night; futures may reach Neon in hourly batches overnight (option "a"); build it as approach A below. The 2 CU compute floor stays. A hole left by a night crash is repaired by a morning run (option (b) under "Crash and failed-drain exposure").
 
 ## Goal
@@ -266,3 +266,43 @@ Expected saving: about 14 CU-hours a night × $0.106 ≈ $1.50 a night, about $3
 - Where each language's window helper lives.
 - The metric names.
 - The README wording.
+
+## As built (2026-12-11)
+
+Pushed to main 2026-12-09 at 16:39 CT, in time for that night. Both first nights (Wed 12-09 and Thu 12-10) passed every check except the compute target.
+
+### Commits
+
+| Phase | Commits |
+| --- | --- |
+| 1a, snapshot cron night gate | `70521174c` |
+| 1b, morning repair run | `2881676c4` |
+| 2a, night window, held bars, drain retry | `a9634c601`, `d71a8ee46`, `d413239b6`, `eee1341de` |
+| 2b, held blocks, `/metrics`, README | `d06995f3e` |
+| Review fixes | `75b991723`, `e261f676b`, `c656e9423` |
+
+Both futures handlers extend `NightHoldHandler` (`uw-stream/src/handlers/night_hold.py`). The window helpers are `uw-stream/src/night_window.py` and `api/_lib/futures-night.ts`.
+
+### Compute, 18:00–05:00 CT, in CU-seconds
+
+| Night | Total | Of it, the 23:00 CT hour | Against 12-03 |
+| --- | --- | --- | --- |
+| Before: Thu 12-03, the closest match | 90,206 | 18,206 | - |
+| Wed 12-09 | 36,280 | 11,710 | -60% |
+| Thu 12-10 | 33,102 | 11,518 | -63% |
+
+- **The 30,000 target was missed on both nights.** It left out the retention delete: on Wednesday through Sunday nights (CT) `cleanup-ws-option-trades` removes about 9M rows at 23:05 CT, and autovacuum then keeps Neon up until about 23:35. The ~79,200 baseline left it out too. Monday and Tuesday nights have no delete, so they should land near 26,000; none has been measured yet.
+- **The saving is about $1.60 a night, or $34 a month,** which is what the design expected.
+- **What else wakes Neon at night.** A production deploy wakes it once when it goes Ready, because a headless browser loads the app and `/api/vix-ohlc` reads Neon. Short wakes around 03:00 and 04:00 CT on both nights are unexplained; each costs about 3 cents. Neither is worth a change.
+
+### The other checks, both nights
+
+- **Bars:** no lost hour. ES, NQ and GC have all 660 minutes; the longest gap in any root is 5 minutes (ZN).
+- **Snapshots:** one set in each of the 11 night hours.
+- **Held writes:** every one on time, none retried, none over 2 seconds. No Sentry issue.
+- **Vacuum:** `ws_option_trades` had 0 dead tuples each morning, vacuumed at 23:27 and 23:31 CT. The heavy delete is the 05:05 UTC run alone, so "later than the sweep's last heavy run" means after 23:05 CT in winter.
+- **Morning repair run:** ran at 06:00 CT both days, window "morning", and found nothing to fill.
+
+### Where the code differs from `futures_trades` point 4
+
+A night tally save that fails doesn't always go out at the next :03. A slot is set only when a print arrives, so if none does, the save waits for the next print's slot, the first day flush that completes a minute, or a clean shutdown (`_after_held_write`).
