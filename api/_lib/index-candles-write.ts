@@ -16,7 +16,12 @@ import type { NeonQueryFunction } from '@neondatabase/serverless';
 
 import { bulkUpsert, type LoggedBulkUpsertResult } from './bulk-upsert.js';
 import { withDbRetry } from './db.js';
-import { INDEX_ROW_COLUMNS, type IndexBarRow } from './index-bar-rules.js';
+import { neonDateStr } from './db-date.js';
+import {
+  INDEX_ROW_COLUMNS,
+  type BarSource,
+  type IndexBarRow,
+} from './index-bar-rules.js';
 
 /**
  * The live cron's job name, which is also its revision-log writer. The settle
@@ -40,7 +45,7 @@ const INDEX_UPDATE_COLUMNS = [
   'volume',
   'market_time',
   'source',
-] as const satisfies readonly (keyof IndexBarRow)[];
+] as const satisfies readonly (keyof HistoryIndexRow)[];
 
 /**
  * The fences the two crons pass to `writeIndexRows`: which stored rows a
@@ -64,15 +69,62 @@ export const DEMOTE_FENCE = "index_candles_1m.source = 'schwab'";
 export const INDEX_DB_ATTEMPT_TIMEOUT_MS = 10_000;
 
 /**
+ * The first session the switched live cron wrote, `YYYY-MM-DD`, or NULL when it
+ * has written none: `MIN(date)` of the revision-log rows whose writer is
+ * `LIVE_WRITER`. The log is append-only, so the floor never moves forward once
+ * set. The settle cron reads it to know which sessions are its own, and every
+ * history command refuses a date on or after it (the live cron's rows are not
+ * the history's to rewrite). The read is retried like a write.
+ */
+export async function readSwitchFloor(
+  sql: NeonQueryFunction<false, false>,
+): Promise<string | null> {
+  const rows = (await withDbRetry(
+    () => sql`
+      SELECT MIN(date) AS floor
+      FROM index_candles_1m_revisions
+      WHERE writer = ${LIVE_WRITER}
+    `,
+    2,
+    INDEX_DB_ATTEMPT_TIMEOUT_MS,
+  )) as { floor: Date | string | null }[];
+  // MIN over no rows is one row holding NULL.
+  const floor = rows
+    .map((r) => r.floor)
+    .find((f): f is Date | string => f !== null);
+  return floor === undefined ? null : neonDateStr(floor);
+}
+
+/**
+ * A row `writeIndexRows` accepts: an `IndexBarRow` whose `source` may be NULL
+ * (a row written before migration #216) and whose `market_time` may be any the
+ * table allows. The live crons and the settle still build `IndexBarRow` (a
+ * non-null `source`, `'r'`), which is assignable to this. The history undo and
+ * H5's volume update write a stored row back as it was, so they need the rest.
+ *
+ * Built from `Pick`, not `Omit<IndexBarRow, 'source'>`: `IndexBarRow` extends
+ * `Record<string, unknown>`, and `Omit` over an index signature drops every
+ * known key (`row.open` becomes `unknown`, and `{ source: null }` is accepted
+ * as a whole row).
+ */
+export type HistoryIndexRow = Pick<
+  IndexBarRow,
+  Exclude<(typeof INDEX_ROW_COLUMNS)[number], 'source' | 'market_time'>
+> & {
+  source: BarSource | null;
+  market_time: 'pr' | 'r' | 'po';
+};
+
+/**
  * Upsert `rows` into index_candles_1m through the revision log as `writer`,
  * overwriting only the stored rows that meet `fence` (a constant SQL boolean
- * over `index_candles_1m`: SCHWAB_FENCE, FALLBACK_FENCE or DEMOTE_FENCE).
- * Transient Neon errors are retried (`withDbRetry`); any other rejection
- * propagates. No rows: no query.
+ * over `index_candles_1m`: SCHWAB_FENCE, FALLBACK_FENCE, DEMOTE_FENCE, or
+ * `TRUE` for the history undo). Transient Neon errors are retried
+ * (`withDbRetry`); any other rejection propagates. No rows: no query.
  */
 export function writeIndexRows(
   sql: NeonQueryFunction<false, false>,
-  rows: readonly IndexBarRow[],
+  rows: readonly HistoryIndexRow[],
   { fence, writer }: { fence: string; writer: string },
 ): Promise<LoggedBulkUpsertResult> {
   return withDbRetry(

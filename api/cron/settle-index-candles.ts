@@ -10,8 +10,8 @@
  * holidays.
  *
  * The floor. A run never touches a session before the first one the switched
- * live cron wrote: `MIN(date)` of the revision-log rows whose writer is
- * `LIVE_WRITER` (index-candles-write.ts, the live cron's job name). Earlier
+ * live cron wrote: `readSwitchFloor` (index-candles-write.ts), the `MIN(date)`
+ * of the revision-log rows whose writer is the live cron's job name. Earlier
  * sessions belong to the history runbooks and their backups. With no such row
  * yet the run does nothing.
  *
@@ -108,8 +108,8 @@ import { alertOncePerSession } from '../_lib/index-candle-alerts.js';
 import {
   FALLBACK_FENCE,
   INDEX_DB_ATTEMPT_TIMEOUT_MS,
-  LIVE_WRITER,
   SCHWAB_FENCE,
+  readSwitchFloor,
   writeIndexRows,
 } from '../_lib/index-candles-write.js';
 import { isTradingDay } from '../../src/data/marketHours.js';
@@ -237,28 +237,6 @@ const isoList = (minutes: readonly number[]): string[] =>
   minutes.map((m) => new Date(m).toISOString());
 
 // ── Reads ───────────────────────────────────────────────────
-
-/**
- * The first session the switched live cron wrote, `YYYY-MM-DD`, or NULL when
- * it has written none. The log is append-only, so the floor never moves
- * forward once set.
- */
-async function readFloor(sql: RunInput['sql']): Promise<string | null> {
-  const rows = (await withDbRetry(
-    () => sql`
-      SELECT MIN(date) AS floor
-      FROM index_candles_1m_revisions
-      WHERE writer = ${LIVE_WRITER}
-    `,
-    2,
-    INDEX_DB_ATTEMPT_TIMEOUT_MS,
-  )) as { floor: Date | string | null }[];
-  // MIN over no rows is one row holding NULL.
-  const floor = rows
-    .map((r) => r.floor)
-    .find((f): f is Date | string => f !== null);
-  return floor === undefined ? null : neonDateStr(floor);
-}
 
 /**
  * The stored regular rows of both symbols for `sessions`, keyed by symbol and
@@ -593,7 +571,7 @@ export default withCronInstrumentation(
     const now = new Date(ctx.startTimeMs);
     const sql = getDb();
 
-    const floor = await readFloor(sql);
+    const floor = await readSwitchFloor(sql);
     if (floor === null) {
       return {
         status: 'success',

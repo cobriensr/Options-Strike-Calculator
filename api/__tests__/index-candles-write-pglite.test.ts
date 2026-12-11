@@ -6,7 +6,8 @@
  * migrations #52, #54, #112, #113, #114, #123 and #216 build them, in pglite
  * (real Postgres in WASM). The cron tests mock the driver and see only the
  * statement text; here the statements run, so the fence and the revision log
- * decide what lands.
+ * decide what lands. Also covers `readSwitchFloor`, the read of the first date
+ * the live cron wrote, which the settle cron and the history CLI both use.
  */
 
 import {
@@ -20,7 +21,7 @@ import {
 } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
-import { applyMigration } from './pglite-migrations';
+import { applyMigration, neonOverPglite } from './pglite-migrations';
 
 vi.mock('../_lib/db.js', () => ({
   withDbRetry: vi.fn(<T>(fn: () => Promise<T>): Promise<T> => fn()),
@@ -33,13 +34,17 @@ import {
   INDEX_DB_ATTEMPT_TIMEOUT_MS,
   LIVE_WRITER,
   SCHWAB_FENCE,
+  readSwitchFloor,
   writeIndexRows,
+  type HistoryIndexRow,
 } from '../_lib/index-candles-write.js';
 import type { BarSource, IndexBarRow } from '../_lib/index-bar-rules.js';
 
 let pg: PGlite;
 // The two methods bulkUpsert uses on the neon handle, over pglite.
 let sql: Parameters<typeof writeIndexRows>[0];
+// The tagged template readSwitchFloor uses, over the same pglite.
+let sqlTag: Parameters<typeof readSwitchFloor>[0];
 
 beforeAll(async () => {
   pg = await PGlite.create();
@@ -51,6 +56,7 @@ beforeAll(async () => {
     query: (text: string, params: unknown[] = []) =>
       pg.query(text, params).then((r) => r.rows),
   } as never;
+  sqlTag = neonOverPglite(pg) as never;
 }, 60_000);
 
 afterAll(async () => {
@@ -279,5 +285,86 @@ describe('writeIndexRows over real SQL', () => {
 
     expect(out).toEqual({ rows: 0, inserted: 0, updated: 0, unchanged: 0 });
     expect(await revisions()).toEqual([]);
+  });
+
+  // The history undo puts a row back as it was: a NULL source (written before
+  // #216) and a pre- or post-market market_time, which the live crons never
+  // write. HistoryIndexRow is the row type that allows both.
+  it('writes a row with a NULL source and a non-regular market_time as it was', async () => {
+    await seed(0, 5000, 'schwab');
+    const asItWas: HistoryIndexRow = {
+      ...row(0, 5100),
+      market_time: 'po',
+      source: null,
+    };
+
+    const out = await writeIndexRows(sql, [asItWas], {
+      fence: 'TRUE',
+      writer: 'history-undo',
+    });
+
+    expect(out).toMatchObject({ inserted: 0, updated: 1, unchanged: 0 });
+    expect(await stored(0)).toEqual({ close: 5100, source: null });
+    const { rows } = await pg.query<{ market_time: string }>(
+      `SELECT market_time FROM index_candles_1m WHERE timestamp = $1`,
+      [ts(0)],
+    );
+    expect(rows[0]?.market_time).toBe('po');
+    expect(await revisions()).toEqual([
+      expect.objectContaining({ source: null, writer: 'history-undo' }),
+    ]);
+  });
+});
+
+describe('readSwitchFloor over real SQL', () => {
+  /** A revision-log row: only the writer and the date matter to the floor. */
+  async function logRevision(date: string, writer: string): Promise<void> {
+    await pg.query(
+      `INSERT INTO index_candles_1m_revisions
+         (symbol, date, timestamp, open, high, low, close, volume,
+          market_time, source, writer, is_first)
+       VALUES ('SPX', $1, $2, 1, 1, 1, 1, 1, 'r', 'schwab', $3, true)`,
+      [date, `${date}T14:30:00.000Z`, writer],
+    );
+  }
+
+  it('returns the first date the live cron wrote', async () => {
+    // Other writers' earlier rows do not move the floor, and the later live
+    // rows do not either: it is the live cron's earliest date.
+    await logRevision('2026-12-01', 'seed');
+    await logRevision('2026-12-03', 'settle-index-candles');
+    await logRevision('2026-12-10', LIVE_WRITER);
+    await logRevision('2026-12-09', LIVE_WRITER);
+    await logRevision('2026-12-11', LIVE_WRITER);
+
+    await expect(readSwitchFloor(sqlTag)).resolves.toBe('2026-12-09');
+  });
+
+  it('returns null with no live revisions', async () => {
+    await logRevision('2026-12-01', 'seed');
+    await logRevision('2026-12-03', 'history-h1');
+
+    await expect(readSwitchFloor(sqlTag)).resolves.toBeNull();
+  });
+
+  it('retries through withDbRetry with the index-candle attempt budget', async () => {
+    await readSwitchFloor(sqlTag);
+
+    expect(withDbRetry).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(withDbRetry).mock.calls[0]!.slice(1)).toEqual([
+      2,
+      INDEX_DB_ATTEMPT_TIMEOUT_MS,
+    ]);
+  });
+
+  it('rejects with the query error when the read fails', async () => {
+    await pg.query('ALTER TABLE index_candles_1m_revisions RENAME TO moved');
+    try {
+      await expect(readSwitchFloor(sqlTag)).rejects.toThrow(
+        /index_candles_1m_revisions/,
+      );
+    } finally {
+      await pg.query('ALTER TABLE moved RENAME TO index_candles_1m_revisions');
+    }
   });
 });
