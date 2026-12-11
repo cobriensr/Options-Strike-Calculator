@@ -123,9 +123,9 @@
  * summary, as it finishes, on stdout whatever the exit code, so a run that is
  * stopped or killed has already shown every day it wrote and its manifest. A
  * guard's refusal, a stop between days and a bad range go to stderr. The
- * summary of `h2`, `h4` and `classify` says when a write landed fewer rows than
- * it planned (a row another writer gave a source or made `schwab` since the
- * day was read is kept as it is).
+ * summary of `h1`, `h2`, `h4` and `classify` says when a write landed fewer rows
+ * than it planned (a row another writer made `schwab`, changed or gave a source
+ * since the day was read is kept as it is).
  *
  * Guards, with no flag to lift them:
  * - no write 08:15-15:30 CT on a weekday (an `h2`, `h4` or `h5` dry run is

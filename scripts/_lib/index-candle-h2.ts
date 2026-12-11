@@ -632,13 +632,14 @@ function notAnH2Day(symbol: string, date: string): string {
  * (`stoppedResult`), so the stop does not hide it. One day's skip or failure is
  * listed and the run goes on: exit 1 at the end. A day with nothing to write
  * looks for a stranded run of its own (`strandedCheck`: an h2 manifest of the
- * day that never committed and was not undone, with no later one): it is named
- * with the manifest and its undo, counts as bad, and the run ends with exit 1,
- * dry run or not. Never rejects for a day. A floor read rejected before a day
- * ends the run with exit 1, the lines so far, the reason and the days not run;
- * one rejected before the run starts, an unreadable manifest folder, and a git
- * that cannot name the checkout propagate (nothing was done yet; the CLI ends
- * with exit 1). Missing Schwab or Redis settings are exit 1 with nothing run.
+ * day that never committed and was not undone, with no later one that stands):
+ * it is named with the manifest and its undo, counts as bad, and the run ends
+ * with exit 1, dry run or not. Never rejects for a day. A floor read rejected
+ * before a day ends the run with exit 1, the lines so far, the reason and the
+ * days not run; one rejected before the run starts, an unreadable manifest
+ * folder, and a git that cannot name the checkout propagate (nothing was done
+ * yet; the CLI ends with exit 1). Missing Schwab or Redis settings are exit 1
+ * with nothing run.
  *
  * With `emit`, each day's lines and then the summary are handed to it as soon
  * as they are final (`runLog`); the returned `lines` hold all of them, and a

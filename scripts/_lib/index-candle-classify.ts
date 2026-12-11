@@ -371,11 +371,11 @@ export interface ClassifyOptions {
 
 /**
  * The lines for the days outside the run's plan that a classify run left
- * stranded: one that never committed, was not undone and has no later one. A
- * day with a NULL-source row is in the plan and gets a new manifest when it
- * writes, so it is not looked at: the plan holds every day a stranded run did
- * not finish, and a day it did label has no NULL row left, so it is not in the
- * plan, which is the day this finds.
+ * stranded: one that never committed, was not undone and has no later one that
+ * stands. A day with a NULL-source row is in the plan and gets a new manifest
+ * when it writes, so it is not looked at: the plan holds every day a stranded
+ * run did not finish, and a day it did label has no NULL row left, so it is not
+ * in the plan, which is the day this finds.
  */
 async function strandedDays(
   symbol: StoredSymbol,
@@ -411,7 +411,7 @@ async function strandedDays(
  * labelled day has no NULL row left, so a run that labelled a day and died
  * before its commit is not in the plan, and a re-run would see nothing: before
  * the days, the run names every manifest of this symbol that never committed,
- * was not undone, has no later one and is on a day outside the plan
+ * was not undone, has no later one that stands and is on a day outside the plan
  * (`strandedDays`), with its undo, and the run ends with exit 1, dry run or
  * not, even when there is no day to label. Never rejects for a day. A floor read
  * rejected before a day ends the run with exit 1, the lines so far, the reason
