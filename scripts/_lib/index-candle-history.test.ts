@@ -1293,7 +1293,7 @@ describe('runUndo', () => {
       expect(atMinute(await stored(), 0)).toMatchObject({ close: 5000 });
     });
 
-    it('lets an undone run be undone again when nothing newer stands, changing nothing', async () => {
+    it('refuses to undo a run that was already undone, writing nothing; a dry run says so and goes on', async () => {
       const manifestFile = await committedRun();
       await setFloor('2026-12-09');
       at(SATURDAY);
@@ -1303,10 +1303,55 @@ describe('runUndo', () => {
 
       const again = await runUndo(sql, manifestFile, { apply: true });
 
-      expect(again.exitCode).toBe(0);
-      expect(again.lines.join('\n')).toMatch(/restored 0 .*removed 0/);
+      expect(again.exitCode).toBe(3);
+      expect(again.lines.join('\n')).toMatch(/already undone/);
       expect(await stored()).toEqual(once);
       expect(readFileSync(manifestFile, 'utf8')).toBe(text);
+
+      const dry = await runUndo(sql, manifestFile, { apply: false });
+
+      expect(dry.exitCode).toBe(0);
+      expect(dry.lines.join('\n')).toMatch(/WARNING.*already undone/);
+      expect(dry.lines.join('\n')).toMatch(/DRY RUN/);
+      expect(await stored()).toEqual(once);
+    });
+
+    it("does not bring an older run's output back: A, B, undo B, undo A, then undo B again is refused", async () => {
+      // B's backup is the day as A left it, so undoing B after A is undone
+      // would put A's output back over the first "before".
+      const { before, h1: a, h2: b } = await twoRuns();
+      expect((await runUndo(sql, b, { apply: true })).exitCode).toBe(0);
+      expect((await runUndo(sql, a, { apply: true })).exitCode).toBe(0);
+      expect(await stored()).toEqual(before);
+
+      const again = await runUndo(sql, b, { apply: true });
+
+      expect(again.exitCode).toBe(3);
+      expect(again.lines.join('\n')).toMatch(/already undone/);
+      expect(await stored()).toEqual(before);
+    });
+
+    it('fails closed when a manifest beside it cannot be read: rejects naming the file, with --apply and in a dry run, and writes nothing', async () => {
+      // An unreadable manifest may be a newer run, so the order check cannot
+      // be skipped past it.
+      const manifestFile = await committedRun();
+      await setFloor('2026-12-09');
+      const after = await stored();
+      writeFileSync(
+        path.join(path.dirname(manifestFile), 'x.manifest.json'),
+        '{"version":1,',
+      );
+      at(SATURDAY);
+
+      for (const apply of [true, false]) {
+        await expect(runUndo(sql, manifestFile, { apply })).rejects.toThrow(
+          /x\.manifest\.json is not valid JSON/,
+        );
+      }
+
+      expect(await stored()).toEqual(after);
+      expect(await revisions(HISTORY_WRITERS.undo)).toEqual([]);
+      expect(readManifest(manifestFile).undone).toBeUndefined();
     });
 
     it('refuses a manifest whose undone flag is not a boolean', async () => {

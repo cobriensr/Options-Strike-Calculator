@@ -112,6 +112,8 @@ describe('index-candle-history CLI', () => {
     // The usage states the order the undo enforces.
     expect(err).toMatch(/Undo newest first/);
     expect(err).toMatch(/refuses\s+\(exit 3\)/);
+    // And that an undone run is not undone twice.
+    expect(err).toMatch(/already undone is not undone again/);
     expect(runUndo).not.toHaveBeenCalled();
     expect(neon).not.toHaveBeenCalled();
   });

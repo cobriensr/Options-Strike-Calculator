@@ -20,6 +20,8 @@
  * `undone: true` when it finishes. Undo newest first: a backup is the whole
  * day's regular rows, so --apply refuses (exit 3) while a newer run of the same
  * symbol and day, committed or not, is not undone; a dry run warns and goes on.
+ * A run already undone is not undone again (--apply refuses, exit 3): its backup
+ * would overwrite what the day has had done to it since.
  * `changed-days` lists the days with a committed run (an undone day stays on
  * it), then a NOTE line for runs that never committed.
  *
@@ -65,8 +67,8 @@ const databaseUrl = process.env.DATABASE_URL;
 const say = (line: string) => console.log(redact(line, { databaseUrl }));
 
 async function runChangedDays(args: HistoryArgs): Promise<number> {
-  const days = await changedDays(historyBackupDir(), args.kinds);
-  for (const line of changedDaysLines(days, args.symbol)) say(line);
+  const changed = await changedDays(historyBackupDir(), args.kinds);
+  for (const line of changedDaysLines(changed, args.symbol)) say(line);
   return EXIT_OK;
 }
 

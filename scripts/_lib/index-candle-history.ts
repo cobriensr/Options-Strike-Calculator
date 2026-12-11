@@ -185,7 +185,7 @@ export interface HistoryManifest {
   /**
    * True once `undoHistory` has finished an apply (the restore and the delete
    * both done). Absent until then. `runUndo` does not count an undone manifest
-   * as a newer run that must be undone first.
+   * as a newer run that must be undone first, and refuses to undo it again.
    */
   undone?: boolean;
   /** A step's own fields (`backupIndexDay`'s `extra`). */
@@ -580,7 +580,9 @@ async function loadBackedUp(
  *
  * Undo runs newest first. A backup is the whole day's regular rows, restored
  * unfenced, so undoing an older run while a newer one stands also reverts the
- * newer one. This function does not check that; `runUndo` does.
+ * newer one, and undoing a run that is already undone would bring back what an
+ * older run's undo took away. This function checks neither, so that a retry of
+ * an undo that failed part-way works; `runUndo` checks both.
  *
  * Refuses a kind it does not know (`h5` and `classify` until their tasks add an
  * undo), and a backup file that does not match its manifest, before any write.
@@ -855,17 +857,30 @@ function newerRunLines(
   ];
 }
 
+/** Why a run that is marked undone is not undone again. */
+function alreadyUndoneLine(lead: string, manifestFile: string): string {
+  return (
+    `${lead}: ${manifestFile} was already undone. Its backup is the day as it ` +
+    'stood before that run, so restoring it again would overwrite whatever has ' +
+    'been done to the day since.'
+  );
+}
+
 /**
  * The `undo` command. A write, so with `apply` the checks run first, each a
  * refusal with exit 3 and nothing written: the market-hours window (it calls no
  * Schwab), the date check against the switch floor (the manifest's date being
- * the date), and the order. A backup is the whole day's regular rows, restored
- * unfenced, so undoing an older run while a newer one of the same symbol and
- * day stands would revert the newer one too: it refuses until every newer run,
- * committed or not, is undone (`undone: true`), and names them newest first.
- * A dry run reads the files only, and prints the same newer runs as a warning
- * before it goes on. Throws what `undoHistory` throws (the CLI ends with
- * exit 1).
+ * the date), a run already marked `undone` (its backup is the day as it stood
+ * before that run, so a second restore would put back what an older run's undo
+ * took away: run A, run B, undo B, undo A, undo B again would bring A's output
+ * back; an undo that failed part-way is not marked, so a retry is not one), and
+ * the order. A backup is the whole day's regular rows, restored unfenced, so
+ * undoing an older run while a newer one of the same symbol and day stands
+ * would revert the newer one too: it refuses until every newer run, committed
+ * or not, is undone (`undone: true`), and names them newest first. A dry run
+ * reads the files only, and prints the same already-undone line or newer runs
+ * as a warning before it goes on. Throws what `undoHistory` throws, and on a
+ * manifest in the folder it cannot read (the CLI ends with exit 1).
  */
 export async function runUndo(
   sql: Sql,
@@ -880,6 +895,13 @@ export async function runUndo(
     if (refusal !== null)
       return { exitCode: EXIT_GUARD_STOP, lines: [refusal] };
   }
+  const undone = manifest.undone === true;
+  if (apply && undone) {
+    return {
+      exitCode: EXIT_GUARD_STOP,
+      lines: [alreadyUndoneLine('Refusing to undo', manifestFile)],
+    };
+  }
   const newer = await newerRuns(manifestFile, manifest);
   const stand = newer.length > 0;
   if (apply && stand) {
@@ -892,6 +914,14 @@ export async function runUndo(
   return {
     exitCode: EXIT_OK,
     lines: [
+      ...(undone
+        ? [
+            alreadyUndoneLine(
+              'WARNING: --apply would refuse this undo',
+              manifestFile,
+            ),
+          ]
+        : []),
       ...(stand
         ? newerRunLines(
             'WARNING: --apply would refuse this undo',
