@@ -619,7 +619,7 @@ describe('GexLandscape with the real data hook: the Top 5 pills', () => {
     expect(pilled('Anchor')).toEqual([]);
   });
 
-  it('stays silent on the first live Top 5 after a scrub, then rings once for the next change', async () => {
+  it('stays silent when a scrub ends on a Top 5 that already rang, then rings once for the next change', async () => {
     await loadOnTop5(() => reply(0, GAMMA_A));
     await pollTo(1, () => reply(1, GAMMA_B));
     expect(chimes).toBe(1);
@@ -654,6 +654,45 @@ describe('GexLandscape with the real data hook: the Top 5 pills', () => {
     // The next poll brings a new strike: that rings, once.
     await pollTo(2, () => reply(2, GAMMA_C));
     expect(pilled('New')).toEqual([6005]);
+    expect(chimes).toBe(2);
+  });
+
+  it('rings once on the return from a scrub when the live Top 5 gained a strike meanwhile', async () => {
+    await loadOnTop5(() => reply(0, GAMMA_A));
+    await pollTo(1, () => reply(1, GAMMA_B));
+    expect(chimes).toBe(1);
+
+    // Scrub back one minute to A's Top 5, as in the scrub-step test above.
+    const live = reply(1, GAMMA_B);
+    const scrubbed = {
+      ...reply(0, GAMMA_A),
+      availableMinutes: live.availableMinutes,
+    };
+    next = (url) => (url.includes('at=') ? scrubbed : live);
+    await waitFor(
+      () => expect(screen.getByLabelText('Previous snapshot')).toBeEnabled(),
+      ASYNC,
+    );
+    fireEvent.click(screen.getByLabelText('Previous snapshot'));
+    await waitFor(() => expect(pilled('New')).toEqual([6010]), ASYNC);
+    expect(screen.getByText('SCRUBBED')).toBeDefined();
+    expect(chimes).toBe(1);
+
+    // Meanwhile the live Top 5 moves on to C: 6005 enters, which was not in B,
+    // the last live Top 5 the owner heard.
+    const liveLater = reply(2, GAMMA_C);
+    next = (url) => (url.includes('at=') ? scrubbed : liveLater);
+    act(() => {
+      vi.setSystemTime(Date.parse(minuteAt(2)));
+    });
+
+    // Return to live. Wait on the live Top 5 itself, its NEW pill for 6005:
+    // `settleOn(2)` would return at once, because the scrub's list of minutes
+    // already ends at the newest one.
+    fireEvent.click(screen.getByLabelText('Resume live'));
+    await waitFor(() => expect(pilled('New')).toContain(6005), ASYNC);
+    await flushReact();
+    expect(screen.queryByText('SCRUBBED')).toBeNull();
     expect(chimes).toBe(2);
   });
 

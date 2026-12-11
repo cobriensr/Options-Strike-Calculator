@@ -129,7 +129,7 @@ const tick = (
 });
 
 /** Mount the hook on its first input; `rerender` takes the next one. */
-const mount = (first: ReturnType<typeof tick>) =>
+const mount = (first: Parameters<typeof useTopStrikesTracker>[0]) =>
   renderHook(
     (props: Parameters<typeof useTopStrikesTracker>[0]) =>
       useTopStrikesTracker(props),
@@ -605,23 +605,29 @@ describe('useTopStrikesTracker', () => {
     });
   });
 
-  // The return from a scrub. The owner has seen a past minute's Top 5; the
-  // first live Top 5 after it is compared with that minute's and would ring for
-  // a change the owner chose to look away from, so it stays silent. The next
-  // change rings as usual. The tracker has to know which response the strikes
-  // came from (`fromScrub`): when the pin clears, the panel is live at once but
-  // its strikes are still the scrubbed response's until the live fetch lands.
+  // The return from a scrub. The chime has its own baseline: the last LIVE Top 5
+  // (and its ET date). A live Top 5 rings only for a strike that was not in it,
+  // so a change the owner already heard stays silent on the return and one that
+  // came during the scrub rings. A scrubbed Top 5 neither rings nor moves the
+  // baseline. The tracker has to know which response the strikes came from
+  // (`fromScrub`): when the pin clears, the panel is live at once but its
+  // strikes are still the scrubbed response's until the live fetch lands. The
+  // pills are not part of this: NEW and ANCHOR still compare with the last
+  // tracked Top 5, which can be a scrubbed one.
   describe('the return from a scrub', () => {
     // Wed 2026-04-22 ET. A is live at 14:01; the owner scrubs back to 13:58.
     const LIVE_1 = '2026-04-22T18:01:00Z';
     const SCRUBBED = '2026-04-22T17:58:00Z';
+    // A second scrub step, one minute further back.
+    const SCRUBBED_2 = '2026-04-22T17:57:00Z';
     // The pin clears at the newest minute, with the scrubbed strikes still up.
     const LIVE_2 = '2026-04-22T18:02:00Z';
     const LIVE_3 = '2026-04-22T18:03:00Z';
     const LIVE_4 = '2026-04-22T18:04:00Z';
-    const LIVE_5 = '2026-04-22T18:05:00Z';
+    // Tue 2026-04-21 3:59 PM ET, the last minute of yesterday's session.
+    const YESTERDAY_CLOSE = '2026-04-21T19:59:00Z';
 
-    // Top 5 sets that each differ from the one before by one strike.
+    // Top 5 sets that each differ from A by one strike.
     const A = BASE;
     const B = [...BASE.slice(0, 4), makeStrike(7150)];
     const C = [...BASE.slice(0, 4), makeStrike(7160)];
@@ -639,52 +645,92 @@ describe('useTopStrikesTracker', () => {
       fromScrub: true,
     });
 
-    it('the first live Top 5 after the pin clears is silent, the next change rings once', () => {
+    it('a repeat is silent: the live Top 5 the owner already heard ring is silent on the return, the next change rings', () => {
+      const { rerender } = mount(tick(A, LIVE_1));
+      rerender(tick(B, LIVE_2));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+
+      // The owner scrubs back to A's minute and returns to the same B.
+      rerender(scrubbed(A, SCRUBBED));
+      rerender(pinCleared(A, LIVE_2));
+      rerender(tick(B, LIVE_3));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+
+      rerender(tick(C, LIVE_4));
+      expect(startSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('news rings: a strike that entered during the scrub rings when the live Top 5 lands, and NEW still marks it', () => {
       const { result, rerender } = mount(tick(A, LIVE_1));
       rerender(scrubbed(B, SCRUBBED));
       rerender(pinCleared(B, LIVE_2));
 
-      // The live response lands with C, which differs from the scrubbed B.
+      // The live response lands with C: 7160 was not in the last live Top 5 (A).
       rerender(tick(C, LIVE_3));
-      expect(startSpy).not.toHaveBeenCalled();
-      // The pills are unchanged: NEW still marks what differs from B.
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      // The pills are unchanged: NEW still marks what differs from the scrubbed B.
       expect([...result.current.justEntered]).toEqual([7160]);
 
       rerender(tick(D, LIVE_4));
-      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(startSpy).toHaveBeenCalledTimes(2);
       expect([...result.current.justEntered]).toEqual([7170]);
     });
 
-    it('a live response that repeats the scrubbed strikes under the same minute still ends the silence', () => {
+    it('a live response that repeats the scrubbed strikes under the minute already tracked still rings for the change, once, not again on a mute or an unmute', () => {
       const { rerender } = mount(tick(A, LIVE_1));
       rerender(scrubbed(B, SCRUBBED));
       rerender(pinCleared(B, LIVE_2));
 
-      // The live response has B's strikes under the minute already tracked, so
-      // the effect returns early for a snapshot it has read. The scrub flag
-      // must be cleared before that return, or the next real change is silent.
-      rerender(tick(B, LIVE_2));
-      expect(startSpy).not.toHaveBeenCalled();
+      // The live Top 5 became B too, under the minute the pin-cleared run
+      // already tracked: for the pills it is a snapshot already read, but for
+      // the chime it is a strike (7150) that was not in the last live Top 5.
+      rerender(tick([...B], LIVE_2));
+      expect(startSpy).toHaveBeenCalledTimes(1);
 
-      rerender(tick(C, LIVE_3));
+      // Muting and unmuting re-run it on the same snapshot: the live Top 5 is
+      // the baseline now, whether or not it rang, so nothing rings again.
+      rerender({ ...tick([...B], LIVE_2), muted: true });
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      rerender(tick([...B], LIVE_2));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+
+      rerender(tick([...B], LIVE_3));
       expect(startSpy).toHaveBeenCalledTimes(1);
     });
 
-    it('an empty live Top 5 after the return leaves the first live Top 5 silent, whenever it comes', () => {
+    it('a scrub of several steps leaves the baseline at the last live Top 5', () => {
+      const { rerender } = mount(tick(A, LIVE_1));
+      rerender(scrubbed(B, SCRUBBED));
+      rerender(scrubbed(C, SCRUBBED_2));
+      rerender(pinCleared(C, LIVE_2));
+
+      // Back at A, the live Top 5 the owner left: nothing to ring for.
+      rerender(tick(A, LIVE_3));
+      expect(startSpy).not.toHaveBeenCalled();
+    });
+
+    it('an empty live Top 5 after the return leaves the baseline alone: the same Top 5 after it is silent', () => {
       const { rerender } = mount(tick(A, LIVE_1));
       rerender(scrubbed(B, SCRUBBED));
       rerender(pinCleared(B, LIVE_2));
 
-      // A gap: no strikes this poll. It is not a Top 5, so it clears nothing.
+      // A gap: no strikes this poll. It is not a Top 5, so it is no baseline.
+      rerender(tick(EMPTY_TOP_FIVE, LIVE_3));
+      rerender(tick(A, LIVE_4));
+      expect(startSpy).not.toHaveBeenCalled();
+    });
+
+    it('an empty live Top 5 after the return does not spend the news: a new strike after it rings', () => {
+      const { rerender } = mount(tick(A, LIVE_1));
+      rerender(scrubbed(B, SCRUBBED));
+      rerender(pinCleared(B, LIVE_2));
+
       rerender(tick(EMPTY_TOP_FIVE, LIVE_3));
       rerender(tick(C, LIVE_4));
-      expect(startSpy).not.toHaveBeenCalled();
-
-      rerender(tick(D, LIVE_5));
       expect(startSpy).toHaveBeenCalledTimes(1);
     });
 
-    it('a scrubbed Top 5 first tracked while live is silent too, and keeps its pills', () => {
+    it('a scrubbed Top 5 first tracked while live is silent too, keeps its pills, and does not become the baseline', () => {
       // The scrubbed response can land in the commit that clears the pin, so
       // its strikes are first tracked with `isLive` true. B differs from the
       // live A, so this is a real change from the last tracked Top 5, not a
@@ -692,9 +738,45 @@ describe('useTopStrikesTracker', () => {
       const { result, rerender } = mount(tick(A, LIVE_1));
 
       rerender(pinCleared(B, SCRUBBED));
-
       expect(startSpy).not.toHaveBeenCalled();
       expect([...result.current.justEntered]).toEqual([7150]);
+
+      // The baseline is still A, so the live A is nothing new.
+      rerender(tick(A, LIVE_2));
+      expect(startSpy).not.toHaveBeenCalled();
+    });
+
+    it('a change that landed while muted is the baseline: unmuting does not ring it', () => {
+      const { rerender } = mount(tick(A, LIVE_1));
+      rerender(scrubbed(B, SCRUBBED));
+      rerender(pinCleared(B, LIVE_2));
+
+      rerender({ ...tick(C, LIVE_3), muted: true });
+      rerender(tick([...C], LIVE_3));
+      expect(startSpy).not.toHaveBeenCalled();
+    });
+
+    it('a baseline from yesterday is no baseline: today’s first live Top 5 after a scrub does not ring', () => {
+      // The scrubbed A is today's, so the last tracked snapshot is dated
+      // today; the last live Top 5 is yesterday's, and that is the date the
+      // live B has to match.
+      const { rerender } = mount(tick(A, YESTERDAY_CLOSE));
+      rerender(scrubbed(A, SCRUBBED));
+      rerender(pinCleared(A, LIVE_2));
+
+      rerender(tick(B, LIVE_3));
+      expect(startSpy).not.toHaveBeenCalled();
+
+      // It is a baseline, not a blind spot: today's next change rings.
+      rerender(tick(C, LIVE_4));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('a resetKey change clears the baseline even on the same ET date: the next live Top 5 is a baseline', () => {
+      const { rerender } = mount({ ...tick(A, LIVE_1), resetKey: 'one' });
+
+      rerender({ ...tick(B, LIVE_2), resetKey: 'two' });
+      expect(startSpy).not.toHaveBeenCalled();
     });
   });
 
