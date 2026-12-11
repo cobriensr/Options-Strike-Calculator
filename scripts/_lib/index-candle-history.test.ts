@@ -113,6 +113,7 @@ import {
   historyBackupDir,
   historyGuard,
   runUndo,
+  standingRuns,
   undoHistory,
   type HistoryManifest,
 } from './index-candle-history.js';
@@ -1494,6 +1495,62 @@ describe('changedDays', () => {
     const { days } = await changedDays(historyBackupDir(), ['h1']);
 
     expect(days).toEqual(new Map([['SPX', new Map([[DAY, ['h1']]])]]));
+  });
+});
+
+// ── standingRuns ───────────────────────────────────────────
+
+describe('standingRuns', () => {
+  const ASKED = { kinds: ['h4'], symbol: 'SPX', date: '2026-11-12' } as const;
+
+  it('lists a committed run and an uncommitted one of the symbol, day and kinds asked for', async () => {
+    const dir = path.join(tmp, 'history');
+    const committed = writeManifest(dir, 'a', { kind: 'h4' });
+    const dead = writeManifest(dir, 'b', { kind: 'h4', committed: false });
+
+    expect(await standingRuns(dir, ASKED)).toEqual([
+      { file: committed, kind: 'h4', committed: true },
+      { file: dead, kind: 'h4', committed: false },
+    ]);
+  });
+
+  it('leaves out a run that was undone, committed or not: the undo put the day back', async () => {
+    const dir = path.join(tmp, 'history');
+    writeManifest(dir, 'a', { kind: 'h4', undone: true });
+    writeManifest(dir, 'b', { kind: 'h4', committed: false, undone: true });
+    const standing = writeManifest(dir, 'c', { kind: 'h4' });
+
+    expect((await standingRuns(dir, ASKED)).map((r) => r.file)).toEqual([
+      standing,
+    ]);
+  });
+
+  it('leaves out another symbol, another day and another kind', async () => {
+    const dir = path.join(tmp, 'history');
+    writeManifest(dir, 'a', { kind: 'h4', symbol: 'NDX' });
+    writeManifest(dir, 'b', { kind: 'h4', date: '2026-11-13' });
+    writeManifest(dir, 'c', { kind: 'h1' });
+    const asked = writeManifest(dir, 'd', { kind: 'h4' });
+
+    expect((await standingRuns(dir, ASKED)).map((r) => r.file)).toEqual([
+      asked,
+    ]);
+  });
+
+  it('is empty before any run has made the folder', async () => {
+    expect(await standingRuns(path.join(tmp, 'nothing-yet'), ASKED)).toEqual(
+      [],
+    );
+  });
+
+  it('throws, naming the file, on a manifest it cannot read: it may be a clip', async () => {
+    const dir = path.join(tmp, 'history');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'torn.manifest.json'), '{"version":1,');
+
+    await expect(standingRuns(dir, ASKED)).rejects.toThrow(
+      /torn\.manifest\.json is not valid JSON/,
+    );
   });
 });
 

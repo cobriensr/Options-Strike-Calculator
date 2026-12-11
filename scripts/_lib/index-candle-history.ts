@@ -732,6 +732,29 @@ async function deleteInserted(
 
 // ── Changed days ───────────────────────────────────────────
 
+/**
+ * Every manifest in `dir`, oldest file name first, each read. A folder not made
+ * yet has none. Throws, naming the file, on a manifest it cannot read: a caller
+ * that skipped it could miss a run.
+ */
+async function listManifests(
+  dir: string,
+): Promise<{ file: string; manifest: HistoryManifest }[]> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
+  }
+  const found: { file: string; manifest: HistoryManifest }[] = [];
+  for (const name of names.filter((n) => n.endsWith('.manifest.json')).sort()) {
+    const file = join(dir, name);
+    found.push({ file, manifest: await readManifest(file) });
+  }
+  return found;
+}
+
 /** A run of the asked kinds that never committed and was not undone: it may have written. */
 export interface UncommittedRun {
   file: string;
@@ -764,20 +787,9 @@ export async function changedDays(
   dir: string,
   kinds: readonly string[],
 ): Promise<ChangedDays> {
-  let names: string[];
-  try {
-    names = await readdir(dir);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      return { days: new Map(), uncommitted: [] };
-    }
-    throw err;
-  }
   const found = new Map<string, Map<string, Set<string>>>();
   const uncommitted: UncommittedRun[] = [];
-  for (const name of names.filter((n) => n.endsWith('.manifest.json')).sort()) {
-    const file = join(dir, name);
-    const manifest = await readManifest(file);
+  for (const { file, manifest } of await listManifests(dir)) {
     if (!kinds.includes(manifest.kind)) continue;
     if (!manifest.committed) {
       if (manifest.undone !== true) {
@@ -810,6 +822,45 @@ export async function changedDays(
     ]),
   );
   return { days, uncommitted };
+}
+
+/** A run that stands: not undone, and either committed or one that may have written. */
+export interface StandingRun {
+  file: string;
+  kind: string;
+  committed: boolean;
+}
+
+/**
+ * The runs of `kinds` on one symbol and day that stand: every manifest in `dir`
+ * that is not marked `undone`, committed or not (an uncommitted run may have
+ * written before it died). `changedDays` cannot say this: it keeps an undone
+ * run's day listed, and a step that must not run over another's output (H2 over
+ * H4's clips) needs to know whether that output is still there. Oldest file
+ * name first. Throws, naming the file, on a manifest it cannot read, since it
+ * may be a run that stands; a folder not made yet has none.
+ */
+export async function standingRuns(
+  dir: string,
+  {
+    kinds,
+    symbol,
+    date,
+  }: { kinds: readonly string[]; symbol: string; date: string },
+): Promise<StandingRun[]> {
+  return (await listManifests(dir))
+    .filter(
+      ({ manifest }) =>
+        kinds.includes(manifest.kind) &&
+        manifest.symbol === symbol &&
+        manifest.date === date &&
+        manifest.undone !== true,
+    )
+    .map(({ file, manifest }) => ({
+      file,
+      kind: manifest.kind,
+      committed: manifest.committed,
+    }));
 }
 
 /**

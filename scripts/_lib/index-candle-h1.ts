@@ -70,7 +70,7 @@ import {
   selectDates,
 } from './backfill-cli.mjs';
 import { backupDirFromGit } from './backup-dir-from-git.mjs';
-import { ctClock, ctTime } from './ct-clock.js';
+import { ctClock, minuteRuns } from './ct-clock.js';
 import {
   HISTORY_FENCE,
   HISTORY_WRITERS,
@@ -450,41 +450,6 @@ export async function planH1Day(
 }
 
 // ── What the command prints ────────────────────────────────
-
-/** Most runs of minutes a list prints before it says how many more. */
-const MAX_RUNS_SHOWN = 8;
-
-/**
- * Minutes (epoch ms) as Central time runs: `08:30-14:59 CT (390 min)` for a
- * run of consecutive minutes, `10:15 CT` for a single one, the runs joined by
- * commas. A day Schwab sent nothing for lists as one run, not 390 lines.
- */
-function minuteRuns(minutes: readonly number[]): string {
-  const sorted = [...minutes].sort((a, b) => a - b);
-  const runs: string[] = [];
-  let start = 0;
-  while (start < sorted.length) {
-    let end = start;
-    while (
-      end + 1 < sorted.length &&
-      (sorted[end + 1] as number) - (sorted[end] as number) === 60_000
-    ) {
-      end++;
-    }
-    const first = sorted[start] as number;
-    const last = sorted[end] as number;
-    runs.push(
-      end === start
-        ? ctClock(first)
-        : `${ctTime(first)}-${ctClock(last)} (${end - start + 1} min)`,
-    );
-    start = end + 1;
-  }
-  const shown = runs.slice(0, MAX_RUNS_SHOWN).join(', ');
-  return runs.length > MAX_RUNS_SHOWN
-    ? `${shown} and ${runs.length - MAX_RUNS_SHOWN} more run(s)`
-    : shown;
-}
 
 const priceText = (value: number | null): string =>
   value === null ? 'no row' : String(value);

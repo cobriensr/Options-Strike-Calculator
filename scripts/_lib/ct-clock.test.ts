@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { ctClock, ctTime } from './ct-clock.js';
+import { ctClock, ctTime, minuteRuns } from './ct-clock.js';
 
 const iso = (value: string): number => Date.parse(value);
 
@@ -47,5 +47,39 @@ describe('ctTime and ctClock', () => {
   it('ignores the seconds and the date', () => {
     expect(ctTime(iso('2026-10-13T13:30:59.999Z'))).toBe('08:30');
     expect(ctTime(iso('2025-01-02T14:30:00.000Z'))).toBe('08:30');
+  });
+});
+
+describe('minuteRuns', () => {
+  const OPEN = iso('2026-10-13T13:30:00.000Z'); // 08:30 CT
+  const at = (i: number): number => OPEN + i * 60_000;
+
+  it.each([
+    ['no minute', [], ''],
+    ['one minute', [at(100)], '10:10 CT'],
+    ['a run of two', [at(0), at(1)], '08:30-08:31 CT (2 min)'],
+    [
+      'a whole session as one run',
+      Array.from({ length: 390 }, (_, i) => at(i)),
+      '08:30-14:59 CT (390 min)',
+    ],
+    [
+      'a run and a single minute, in time order whatever the input order',
+      [at(200), at(11), at(10), at(12)],
+      '08:40-08:42 CT (3 min), 11:50 CT',
+    ],
+  ])('writes %s', (_name, minutes, text) => {
+    expect(minuteRuns(minutes)).toBe(text);
+  });
+
+  it('stops at 8 runs and says how many more', () => {
+    // 21 minutes two apart: 21 runs of one.
+    const minutes = Array.from({ length: 21 }, (_, i) => at(i * 2));
+
+    const text = minuteRuns(minutes);
+
+    expect(text.split(', ')).toHaveLength(8);
+    expect(text.startsWith('08:30 CT, 08:32 CT, 08:34 CT')).toBe(true);
+    expect(text.endsWith('08:44 CT and 13 more run(s)')).toBe(true);
   });
 });
