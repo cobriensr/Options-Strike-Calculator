@@ -90,7 +90,6 @@ import {
   historyBackupDir,
   historyGuard,
   runLog,
-  SCHWAB_FENCE_CAUSE,
   shortOfPlanLines,
   stoppedResult,
   strandedCheck,
@@ -566,9 +565,10 @@ async function runDay(input: DayInput): Promise<DayResult> {
   return {
     status: 'written',
     lines: [
-      // What the database says it wrote. A row another writer made `schwab`
-      // after the read is kept by the fence, so the count can fall short of
-      // the plan's: both are shown, and the day is not failed for it.
+      // What the database says it wrote. A row another writer changed after
+      // the read, so that it is no longer `etf_fit`, is kept by the fence, so
+      // the count can fall short of the plan's: both are shown, and the day is
+      // not failed for it.
       `${head}: wrote ${landed} row(s)` +
         (landed === changed.length ? '' : `, the plan had ${changed.length}`) +
         ` (${detail})`,
@@ -656,13 +656,13 @@ async function loadOfficialRanges(
  * day before it was skipped or failed (`stoppedResult`). One day's skip or
  * failure is listed and the run goes on: exit 1 at the end. A day with nothing
  * to clip looks for a stranded run of its own (`strandedCheck`: an h4 manifest
- * of the day that never committed and was not undone, with no later one): it is
- * named with the manifest and its undo, counts as bad, and the run ends with
- * exit 1, dry run or not. Faults never change the exit code. Never rejects for
- * a day. A floor read rejected before a day ends the run with exit 1, the lines
- * so far, the reason and the days not run; one rejected before the run starts,
- * and a git that cannot name the checkout, propagate (nothing was done yet; the
- * CLI ends with exit 1).
+ * of the day that never committed and was not undone, with no later one that
+ * stands): it is named with the manifest and its undo, counts as bad, and the
+ * run ends with exit 1, dry run or not. Faults never change the exit code.
+ * Never rejects for a day. A floor read rejected before a day ends the run with
+ * exit 1, the lines so far, the reason and the days not run; one rejected
+ * before the run starts, and a git that cannot name the checkout, propagate
+ * (nothing was done yet; the CLI ends with exit 1).
  *
  * With `emit`, each day's lines and then the summary are handed to it as soon
  * as they are final (`runLog`); the returned `lines` hold all of them, and a
@@ -789,8 +789,13 @@ export async function runH4(
       ? `  rows written: ${totals.rows}; faults: ${totals.faults}`
       : `  rows that would be written: ${totals.rows} (${totals.highs} high(s) and ${totals.lows} low(s) clipped); faults: ${totals.faults}`,
     // A written day whose write landed fewer rows than it planned is not
-    // passed off as complete: the summary says how far short the run fell.
-    ...shortOfPlanLines(short, SCHWAB_FENCE_CAUSE),
+    // passed off as complete: the summary says how far short the run fell. The
+    // fence (`CLIP_FENCE`) keeps any row that is no longer etf_fit, whatever
+    // the other writer made it, so the cause is not h1's and h2's.
+    ...shortOfPlanLines(
+      short,
+      'a row another writer changed after the day was read, so it is no longer etf_fit, is kept as it is',
+    ),
     ...(apply
       ? []
       : ['DRY RUN: nothing written. Re-run with --apply to write.']),

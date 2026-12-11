@@ -1040,43 +1040,51 @@ describe('runH4 --apply', () => {
     expect(await footprint()).toEqual(left);
   });
 
-  it('counts what the write says it wrote, and the plan as well when they differ, without failing the day', async () => {
-    await seedDay(DAY, MIXED);
-    // Between the read and the write another writer makes minutes 10 and 20
-    // `schwab`: the fence keeps them, so 2 of the 4 planned rows land.
-    let raced = false;
-    const racing = wrapped({
-      query: async (statement) => {
-        if (!raced && statement.includes('INSERT INTO index_candles_1m')) {
-          raced = true;
-          await pg.query(
-            `UPDATE index_candles_1m SET source = 'schwab'
-             WHERE symbol = 'SPX' AND timestamp = ANY($1::timestamptz[])`,
-            [[isoAt(DAY, 10), isoAt(DAY, 20)]],
-          );
-        }
-      },
-    });
+  // The fence keeps any row that is no longer `etf_fit`, whatever the other writer made it.
+  it.each(['schwab', 'etf_live'])(
+    'counts what the write says it wrote, and the plan as well when they differ, without failing the day (a row another writer made %s)',
+    async (made) => {
+      await seedDay(DAY, MIXED);
+      // Between the read and the write another writer changes the source of
+      // minutes 10 and 20: the fence keeps them, so 2 of the 4 planned rows land.
+      let raced = false;
+      const racing = wrapped({
+        query: async (statement) => {
+          if (!raced && statement.includes('INSERT INTO index_candles_1m')) {
+            raced = true;
+            await pg.query(
+              `UPDATE index_candles_1m SET source = $2
+               WHERE symbol = 'SPX' AND timestamp = ANY($1::timestamptz[])`,
+              [[isoAt(DAY, 10), isoAt(DAY, 20)], made],
+            );
+          }
+        },
+      });
 
-    const out = await runH4(racing, run());
+      const out = await runH4(racing, run());
 
-    expect(raced).toBe(true);
-    expect(out.exitCode).toBe(0);
-    expect((await bar(10)).high).toBe(6052.5);
-    expect((await bar(30)).low).toBe(6000);
-    expect(await revisions('history-h4')).toHaveLength(2);
-    expect(text(out)).toContain(
-      'SPX 2026-09-15: wrote 2 row(s), the plan had 4',
-    );
-    expect(text(out)).toContain('  rows written: 2; faults: 1');
-    expect(text(out)).toContain('1 written, 0 unchanged, 0 skipped, 0 failed');
-    // The summary does not pass the day off as complete: it says how far short.
-    expect(out.lines.slice(-3)).toEqual([
-      'SPX h4 2026-09-15 to 2026-09-15: 1 day(s): 1 written, 0 unchanged, 0 skipped, 0 failed',
-      '  rows written: 2; faults: 1',
-      '  short of the plan: 2 of 4 planned row(s), in 1 day(s) (a row another writer made schwab after the day was read is kept as it is)',
-    ]);
-  });
+      expect(raced).toBe(true);
+      expect(out.exitCode).toBe(0);
+      expect((await bar(10)).high).toBe(6052.5);
+      expect((await bar(30)).low).toBe(6000);
+      expect(await revisions('history-h4')).toHaveLength(2);
+      expect(text(out)).toContain(
+        'SPX 2026-09-15: wrote 2 row(s), the plan had 4',
+      );
+      expect(text(out)).toContain('  rows written: 2; faults: 1');
+      expect(text(out)).toContain(
+        '1 written, 0 unchanged, 0 skipped, 0 failed',
+      );
+      // The summary does not pass the day off as complete: it says how far
+      // short, and why in h4's own words (the fence keeps any row that is no
+      // longer etf_fit, not only a schwab one).
+      expect(out.lines.slice(-3)).toEqual([
+        'SPX h4 2026-09-15 to 2026-09-15: 1 day(s): 1 written, 0 unchanged, 0 skipped, 0 failed',
+        '  rows written: 2; faults: 1',
+        '  short of the plan: 2 of 4 planned row(s), in 1 day(s) (a row another writer changed after the day was read, so it is no longer etf_fit, is kept as it is)',
+      ]);
+    },
+  );
 
   it('says nothing about a shortfall when every planned row landed, or on a dry run', async () => {
     await seedDay(DAY, MIXED);
