@@ -169,6 +169,8 @@
     "scripts/index-candle-history.ts",
     "scripts/_lib/index-candle-h1.ts",
     "scripts/_lib/index-candle-h1.test.ts",
+    "scripts/_lib/index-candle-h2.ts",
+    "scripts/_lib/index-candle-h2.test.ts",
     "scripts/_lib/index-candle-history.ts",
     "scripts/_lib/index-candle-history-args.ts",
     "scripts/_lib/index-candle-history-args.test.ts",
