@@ -15,6 +15,19 @@
  *   - Records first-seen snapshot timestamp per strike in a ref.
  *   - Skips the chime on the first observed snapshot (no baseline to
  *     compare against, otherwise every page load would ding).
+ *   - Treats an empty Top 5 as a gap in the data, not a set: a capture that
+ *     can't be read or the open before the first capture leaves the tracked
+ *     set, the first-seen times and the returned state as they were. When
+ *     strikes come back, only a real membership change chimes. A first
+ *     snapshot that is empty has no baseline yet, so the first set to follow
+ *     is the baseline.
+ *   - Starts a new baseline when the snapshot's ET date differs from the last
+ *     tracked snapshot's. After the close the panel keeps showing the last
+ *     session's strikes, so a tab left open overnight tracks yesterday's
+ *     closing set; today's first capture must not chime against it, nor let a
+ *     strike carried over from yesterday take the ANCHOR ("longest this
+ *     session"). `resetKey` can't do this: it rolls at ET midnight, hours
+ *     before the open, while yesterday's strikes are still showing.
  *   - Honors `muted` and `isLive` — historical scrubbing never chimes.
  *   - Resets all state when `resetKey` changes (pass `selectedDate` so
  *     scrubbing to a different day starts fresh).
@@ -26,6 +39,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { GexStrikeLevel } from '../components/GexLandscape/types';
+import { getETDateStr } from '../utils/timezone';
 
 export interface UseTopStrikesTrackerInput {
   /** Current Top 5 (caller computes; order doesn't matter for this hook). */
@@ -94,6 +108,9 @@ export function useTopStrikesTracker(
   const firstSeenRef = useRef<Map<number, number>>(new Map());
   // Previous observed Top 5 strike set; null = no baseline yet.
   const prevSetRef = useRef<Set<number> | null>(null);
+  // ET date of the last snapshot that was tracked (one with strikes); null
+  // until there is one.
+  const trackedDateRef = useRef<string | null>(null);
 
   const [justEntered, setJustEntered] = useState<Set<number>>(() => new Set());
   const [oldestStrike, setOldestStrike] = useState<number | null>(null);
@@ -111,6 +128,19 @@ export function useTopStrikesTracker(
     if (!timestamp) return;
     const snapMs = new Date(timestamp).getTime();
     if (!Number.isFinite(snapMs)) return;
+
+    // No strikes is a gap in the data, not a Top 5 of nothing. Storing it as
+    // a set would make the strikes that come back all count as new: the chime,
+    // five NEW pills, and every first-seen time restarted (the ANCHOR lost).
+    if (topFive.length === 0) return;
+
+    // A new ET trading date is a new baseline, as a `resetKey` change is.
+    const snapDate = getETDateStr(new Date(snapMs));
+    if (snapDate !== trackedDateRef.current) {
+      firstSeenRef.current = new Map();
+      prevSetRef.current = null;
+      trackedDateRef.current = snapDate;
+    }
 
     const currentSet = new Set(topFive.map((s) => s.strike));
 

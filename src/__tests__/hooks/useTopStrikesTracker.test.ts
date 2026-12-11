@@ -113,6 +113,17 @@ const BASE = [7100, 7110, 7120, 7130, 7140].map((s) => makeStrike(s));
 // OOMs. Use this module-scope constant in tests instead.
 const EMPTY_TOP_FIVE: GexStrikeLevel[] = [];
 
+/** One live, unmuted hook input; the default time is Wed 2026-04-22, 2:00 PM ET. */
+const tick = (
+  topFive: GexStrikeLevel[],
+  timestamp = '2026-04-22T18:00:00Z',
+) => ({
+  topFive,
+  timestamp,
+  isLive: true,
+  muted: false,
+});
+
 // ── Lifecycle ─────────────────────────────────────────────
 
 beforeEach(() => {
@@ -383,14 +394,6 @@ describe('useTopStrikesTracker', () => {
   // loops. These cases hand the hook a new array of the same strikes by hand
   // (a one-shot `rerender`), so a broken guard fails them instead of looping.
   describe('an unchanged tick leaves justEntered alone', () => {
-    const t0 = '2026-04-22T18:00:00Z';
-    const tick = (topFive: GexStrikeLevel[], timestamp = t0) => ({
-      topFive,
-      timestamp,
-      isLive: true,
-      muted: false,
-    });
-
     it('keeps the same empty Set when a new array of the same strikes arrives', () => {
       const { result, rerender } = renderHook(
         (props: Parameters<typeof useTopStrikesTracker>[0]) =>
@@ -432,6 +435,110 @@ describe('useTopStrikesTracker', () => {
       // The same set again: the guard must not keep the stale non-empty Set.
       rerender(tick([...swapped], '2026-04-22T18:02:00Z'));
       expect(result.current.justEntered.size).toBe(0);
+    });
+  });
+
+  // A gap: the panel has no strikes for a while (a capture that cannot be read,
+  // the open before the first capture) and then they come back. An empty Top 5
+  // is no set, so the gap must leave what was tracked alone, and a new ET
+  // trading date must start a new baseline even when the panel carried the
+  // last session's strikes up to the gap.
+  describe('a gap in the data (an empty Top 5)', () => {
+    const SWAPPED = [...BASE.slice(0, 4), makeStrike(7150)];
+    // Wed 2026-04-22, 14:00 / 14:01 / 14:02 / 14:03 ET.
+    const T0 = '2026-04-22T18:00:00Z';
+    const T1 = '2026-04-22T18:01:00Z';
+    const T2 = '2026-04-22T18:02:00Z';
+    const T3 = '2026-04-22T18:03:00Z';
+    // Tue 2026-04-21 3:59 PM ET, the last minute of yesterday's session; and
+    // today's first capture, Wed 2026-04-22 9:30 AM ET.
+    const YESTERDAY_CLOSE = '2026-04-21T19:59:00Z';
+    const TODAY_OPEN = '2026-04-22T13:30:00Z';
+
+    const mount = (first: ReturnType<typeof tick>) =>
+      renderHook(
+        (props: Parameters<typeof useTopStrikesTracker>[0]) =>
+          useTopStrikesTracker(props),
+        { initialProps: first },
+      );
+
+    it('set A, a gap, set A again: no chime, no NEW, the ANCHOR and first-seen times are kept', () => {
+      const { result, rerender } = mount(tick(BASE, T0));
+      // One strike swapped gives the set some drift, so there is an ANCHOR.
+      rerender(tick(SWAPPED, T1));
+      const anchor = result.current.oldestStrike;
+      expect([7100, 7110, 7120, 7130]).toContain(anchor);
+      expect(startSpy).toHaveBeenCalledTimes(1);
+
+      rerender(tick(EMPTY_TOP_FIVE, T2));
+
+      // Set A comes back: nothing entered, and the first-seen times survived,
+      // or the ANCHOR would have restarted at this tick.
+      rerender(tick(SWAPPED, T3));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(result.current.justEntered.size).toBe(0);
+      expect(result.current.oldestStrike).toBe(anchor);
+    });
+
+    it('leaves the returned state as it was while the gap lasts', () => {
+      const { result, rerender } = mount(tick(BASE, T0));
+      rerender(tick(SWAPPED, T1));
+      const anchor = result.current.oldestStrike;
+      expect(anchor).not.toBeNull();
+      expect([...result.current.justEntered]).toEqual([7150]);
+
+      rerender(tick(EMPTY_TOP_FIVE, T2));
+      expect([...result.current.justEntered]).toEqual([7150]);
+      expect(result.current.oldestStrike).toBe(anchor);
+    });
+
+    it('set A, a gap, set A with one strike swapped: one chime, only the new strike is NEW', () => {
+      const { result, rerender } = mount(tick(BASE, T0));
+      rerender(tick(EMPTY_TOP_FIVE, T1));
+      expect(startSpy).not.toHaveBeenCalled();
+
+      rerender(tick(SWAPPED, T2));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect([...result.current.justEntered]).toEqual([7150]);
+    });
+
+    it('yesterday’s set, a gap, today’s different set: a new baseline, so no chime, no NEW, no ANCHOR', () => {
+      const { result, rerender } = mount(tick(BASE, YESTERDAY_CLOSE));
+      rerender(tick(EMPTY_TOP_FIVE, TODAY_OPEN));
+
+      // Four strikes are carried over from yesterday: none may take the ANCHOR.
+      rerender(tick(SWAPPED, T0));
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(result.current.justEntered.size).toBe(0);
+      expect(result.current.oldestStrike).toBeNull();
+    });
+
+    it('yesterday’s set, then today’s different set with no gap between: the same new baseline', () => {
+      const { result, rerender } = mount(tick(BASE, YESTERDAY_CLOSE));
+
+      rerender(tick(SWAPPED, TODAY_OPEN));
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(result.current.justEntered.size).toBe(0);
+      expect(result.current.oldestStrike).toBeNull();
+
+      // It is a baseline, not a blind spot: today's next change still counts.
+      rerender(tick([...SWAPPED.slice(0, 4), makeStrike(7160)], T0));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect([...result.current.justEntered]).toEqual([7160]);
+    });
+
+    it('a first snapshot that is empty, then a set: the set is the baseline', () => {
+      const { result, rerender } = mount(tick(EMPTY_TOP_FIVE, T0));
+
+      rerender(tick(BASE, T1));
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(result.current.justEntered.size).toBe(0);
+      expect(result.current.oldestStrike).toBeNull();
+
+      // The baseline took hold: the next change chimes.
+      rerender(tick(SWAPPED, T2));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect([...result.current.justEntered]).toEqual([7150]);
     });
   });
 
