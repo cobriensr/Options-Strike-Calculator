@@ -1718,15 +1718,21 @@ Measured on Railway on 2026-12-10 (the step's first nights on full sessions):
 - **Time.** The step took 25 to 79 s a full session over the first 8 (2026-11-30 through
   2026-12-09): 27.0, 25.2, 79.2, 40.0, 42.1, 37.0, 32.1 and 36.5 s. The half day
   2026-11-27 took 26.6 s.
-- **Memory during the step.** The container used about 2.0 to 3.2 GB while the step ran
-  (the 2026-12-01, 2026-12-05 and 2026-12-10 runs, 1-minute samples).
-- **The one to watch is not this step's: the tape landing.** The nightly container's peak
-  for the whole run (its maximum per minute) was 7.74 GB on 2026-12-04, 7.97 GB on
-  2026-12-05, 7.20 GB on 2026-12-08, 7.57 GB on 2026-12-09 and 6.77 GB on 2026-12-10,
-  against the service's 8 GB limit. The minute is pinned for two of those runs, and both
-  fall in the tape landing: 07:21 UTC on 2026-12-05, landing the 2026-12-04 tape (13.7M
-  rows, 1.36 GB of Parquet), and 07:17 UTC on 2026-12-10. The 7.97 GB peak is close to the
-  limit; it comes from the landing, not from `interval-ba-tape`, which used well under it.
+- **Memory during the step.** Railway's memory figure read about 2.0 to 3.2 GB while the
+  step ran (the 2026-12-01, 2026-12-05 and 2026-12-10 runs, 1-minute samples). That is an
+  upper bound on what the step used, because the figure includes file cache, which Linux
+  gives back before it kills a process. The evidence is 07:20 UTC on 2026-12-05: the
+  service only downloaded the tape, taking in 1.79 GB at about 0.2 cores, and the figure
+  read 1.96 GB. `uw_client._download_once` streams the body straight to disk, so nearly
+  all of that figure was file cache.
+- **The run's highest readings came during the tape landing.** The nightly container's
+  highest reading for the whole run (its maximum per minute) was 7.74 GB on 2026-12-04,
+  7.97 GB on 2026-12-05, 7.20 GB on 2026-12-08, 7.57 GB on 2026-12-09 and 6.77 GB on
+  2026-12-10. The minute is pinned for two of those runs, and both fall in the tape
+  landing, which writes the zip, the CSV and the Parquet to disk: 07:21 UTC on 2026-12-05,
+  landing the 2026-12-04 tape (13.7M rows, 1.36 GB of Parquet), and 07:17 UTC on
+  2026-12-10. Because of the file cache, these readings do not show how close the process
+  is to the service's 8 GB limit. The process's own peak on Railway has not been measured.
 
 ## Run it locally once
 
