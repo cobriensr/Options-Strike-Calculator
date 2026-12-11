@@ -29,8 +29,10 @@ above. The file is the version 1 state, and `restore-fires` blanks every
 version 2 row after it puts the file back, so a file holding one would be wiped
 by its own restore. `restore-fires` refuses such a file for the same reason.
 
-The NUMERIC value travels as text (`::text`), the number's own digits, so a
-restore is exact down to a trailing zero.
+The NUMERIC value travels as text (`::text`), the number's own digits, so the
+rows a restore writes get exactly those digits, trailing zero included. A row
+that already holds the same number (12.30 where the file says 12.3) is left
+alone and keeps the digits it has: the comparison is on the number.
 
 `restore-fires` downloads the object and checks its sha256 against the metadata,
 its row count and its schema before it opens a connection. Then:
@@ -77,7 +79,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -91,7 +93,6 @@ from psycopg2.extensions import cursor as PgCursor
 
 from _cli_paths import load_env_file
 from _pipeline_retry import connect_with_retry
-from enrich_lottery_outcomes import INVERSION_VERSION, WRITE_BATCH
 from strike_exposures_backup import (
     _REQUIRED_ENV,
     _RUN_FAILURES,
@@ -105,8 +106,15 @@ from strike_exposures_backup import (
 
 FIRES_PREFIX = 'backups/lottery-flow-inversion/'
 STATS_PREFIX = 'backups/lottery-ticker-stats/'
-# Raise it when the columns or their types change.
-FORMAT_VERSION = '1'
+# The version the new exit rule writes, and the one this undo blanks. Defined here
+# and not imported from enrich_lottery_outcomes on purpose: the undo reverts that
+# script, so its INVERSION_VERSION is 1 again afterwards, and a restore that took
+# its version from there would refuse a good backup (a file holding version 1
+# rows would count as holding "the new version") and blank the wrong rows.
+# WRITE_BATCH is the same for the same reason; it matches the batch size the
+# enrich script writes with. No test compares either with the enrich script's.
+NEW_RULE_VERSION = 2
+WRITE_BATCH = 500
 # Rows per FETCH from the server-side cursor: a bound on what one read holds
 # (four short columns, about 0.5 MB), and on how long one FETCH runs against
 # the 60 s statement timeout `_read_snapshot` sets. 1.27M fires take about 127.
@@ -141,7 +149,7 @@ FIRES_SCAN_SQL = f'SELECT {_FIRE_COLUMNS} FROM lottery_finder_fires ORDER BY id'
 # The fires the new rule wrote and the file does not hold, read after the put-back.
 NEW_RULE_IDS_SQL = (
     'SELECT id FROM lottery_finder_fires '
-    f'WHERE inversion_version = {INVERSION_VERSION} ORDER BY id'
+    f'WHERE inversion_version = {NEW_RULE_VERSION} ORDER BY id'
 )
 PUT_BACK_SQL = (
     'UPDATE lottery_finder_fires AS f SET '
@@ -155,7 +163,7 @@ PUT_BACK_SQL = (
 BLANK_SQL = (
     'UPDATE lottery_finder_fires SET realized_flow_inversion_pct = NULL, '
     'inversion_source = NULL, inversion_version = NULL '
-    f'WHERE inversion_version = {INVERSION_VERSION} AND id = ANY(%s)'
+    f'WHERE inversion_version = {NEW_RULE_VERSION} AND id = ANY(%s)'
 )
 
 FIRES_SCHEMA = pa.schema(
@@ -233,13 +241,13 @@ class _Backup:
 
 
 def _count_fires(cur: PgCursor) -> int:
-    cur.execute(FIRES_COUNT_SQL, (INVERSION_VERSION,))
+    cur.execute(FIRES_COUNT_SQL, (NEW_RULE_VERSION,))
     rows, newer = cur.fetchone()
     if newer:
         raise BackupError(
-            f'{newer} fire(s) already hold inversion_version {INVERSION_VERSION} or above; '
+            f'{newer} fire(s) already hold inversion_version {NEW_RULE_VERSION} or above; '
             'this file would be the version 1 state, and restore-fires blanks every '
-            f'version {INVERSION_VERSION} row after putting it back, so a file holding one '
+            f'version {NEW_RULE_VERSION} row after putting it back, so a file holding one '
             'would be wiped by its own restore. Nothing was uploaded'
         )
     return rows
@@ -389,10 +397,12 @@ def _verify_upload(
 def export_backup(conn, s3, bucket: str, backup: _Backup, key: str, dry_run: bool) -> None:
     """Write one table to `key` in R2 and check what R2 holds.
 
-    Raises BackupError for a key that exists, for a refusal the table's count
-    makes, and for an object that does not verify (which stays in R2). A dry
-    run reads the count only, prints it with the key, and says whether the key
-    is taken; it fails when a real run would refuse.
+    Raises BackupError for a key that exists (checked at the start and again
+    just before the upload, because the read between them takes minutes), for a
+    table with no rows to back up, for a refusal the table's count makes, and for
+    an object that does not verify (which stays in R2). A dry run reads the count
+    only, prints it with the key, and says whether the key is taken; it fails
+    when a real run would refuse.
     """
     taken = _key_is_taken(s3, bucket, key)
     if taken and not dry_run:
@@ -401,6 +411,13 @@ def export_backup(conn, s3, bucket: str, backup: _Backup, key: str, dry_run: boo
         path = Path(tmp) / 'backup.parquet'
         with _read_snapshot(conn) as cur:
             expected = backup.count(cur)
+            if expected == 0:
+                # An empty file verifies (0 rows, the right sha256), and restoring
+                # one would put nothing back and blank every version 2 fire.
+                raise BackupError(
+                    f'{backup.table} has no rows to back up; an empty file is not a '
+                    'backup. Nothing was uploaded'
+                )
             if dry_run:
                 print(
                     f'{expected} row(s) of {backup.table} would be written to {key} '
@@ -414,18 +431,19 @@ def export_backup(conn, s3, bucket: str, backup: _Backup, key: str, dry_run: boo
             written = _write_parquet(cur, backup, path, expected)
         sha256 = _sha256(path)
         size = path.stat().st_size
+        # The read above took minutes; another run may have written the key since.
+        if _key_is_taken(s3, bucket, key):
+            raise BackupError(
+                f'{key} appeared while the table was being read; a backup is never '
+                'overwritten. Nothing was uploaded'
+            )
         s3.upload_file(
             str(path),
             bucket,
             key,
             ExtraArgs={
-                'Metadata': {
-                    'table': backup.table,
-                    'rows': str(written),
-                    'sha256': sha256,
-                    'exported-at': datetime.now(UTC).isoformat(timespec='seconds'),
-                    'format': FORMAT_VERSION,
-                },
+                # Only what the restore reads back (`_check_file`).
+                'Metadata': {'rows': str(written), 'sha256': sha256},
                 'ContentType': 'application/vnd.apache.parquet',
             },
             Config=_TRANSFER,
@@ -481,21 +499,27 @@ def same_number(a: str | None, b: str | None) -> bool:
 def fires_in_file(table: pa.Table) -> dict[int, tuple]:
     """The file's fires by id, as (pct, source, version).
 
-    Raises BackupError for a file that cannot be restored as it stands: an id
-    twice, a value that is not a number, or a row at the new rule's version or
-    above (the blanking after the put-back would wipe it).
+    Raises BackupError for a file that cannot be restored as it stands: no row
+    (it would put nothing back and blank every version 2 fire), an id twice, a
+    value that is not a number, or a row at the new rule's version or above (the
+    blanking after the put-back would wipe it).
     """
     ids, pcts, sources, versions = (column.to_pylist() for column in table.columns)
+    if not ids:
+        raise BackupError(
+            'the file holds no fires; restoring it would put nothing back and blank '
+            f'every version {NEW_RULE_VERSION} fire'
+        )
     if len(set(ids)) != len(ids):
         raise BackupError('the file holds a fire id twice')
     for pct in pcts:
         if pct is not None:
             _number(pct)
-    newer = sum(1 for version in versions if version is not None and version >= INVERSION_VERSION)
+    newer = sum(1 for version in versions if version is not None and version >= NEW_RULE_VERSION)
     if newer:
         raise BackupError(
-            f'{newer} row(s) in the file are at version {INVERSION_VERSION} or above; it is not '
-            f'a version 1 backup, and restore-fires blanks every version {INVERSION_VERSION} row'
+            f'{newer} row(s) in the file are at version {NEW_RULE_VERSION} or above; it is not '
+            f'a version 1 backup, and restore-fires blanks every version {NEW_RULE_VERSION} row'
         )
     return dict(zip(ids, zip(pcts, sources, versions)))
 
@@ -503,6 +527,8 @@ def fires_in_file(table: pa.Table) -> dict[int, tuple]:
 def stats_in_file(table: pa.Table) -> dict[str, tuple]:
     """The file's tickers by ticker, each a row in STATS_COLUMNS order."""
     rows = list(zip(*(column.to_pylist() for column in table.columns)))
+    if not rows:
+        raise BackupError('the file holds no tickers; there is nothing to put back')
     if len({row[0] for row in rows}) != len(rows):
         raise BackupError('the file holds a ticker twice')
     for row in rows:
@@ -513,6 +539,18 @@ def stats_in_file(table: pa.Table) -> dict[str, tuple]:
     return {row[0]: row for row in rows}
 
 
+@dataclass
+class _Writes:
+    """How many write batches a restore has sent.
+
+    `main` reads it after a failure: a restore that failed before its first
+    write has changed nothing, and one that failed after has, or may have (a
+    drop at COMMIT does not say whether the batch landed).
+    """
+
+    batches: int = 0
+
+
 @dataclass(frozen=True)
 class FiresRestore:
     """What `restore_fires` found, and with `apply` what it wrote.
@@ -520,7 +558,11 @@ class FiresRestore:
     `to_put_back` is the file's rows that differ from the table. `outside` is
     the fires at the new rule's version that the file does not hold, which the
     blanking takes. `put_back` and `blanked` are the rows the statements hit
-    (0 for a dry run).
+    (0 for a dry run). With `apply` the table is read once more after the
+    blanking: `missing` is then counted from that read, and `left_to_put_back`
+    and `left_outside` are what is still different (another writer, or a fire
+    that changed after the first read). A restore with either above 0 did not
+    finish.
     """
 
     file_rows: int
@@ -531,6 +573,8 @@ class FiresRestore:
     outside: int
     put_back: int = 0
     blanked: int = 0
+    left_to_put_back: int = 0
+    left_outside: int = 0
 
 
 def _compare_fires(conn, wanted: dict[int, tuple]) -> tuple[list[tuple], int, int, int]:
@@ -548,7 +592,7 @@ def _compare_fires(conn, wanted: dict[int, tuple]) -> tuple[list[tuple], int, in
                 scanned += 1
                 want = wanted.get(fire_id)
                 if want is None:
-                    if version == INVERSION_VERSION:
+                    if version == NEW_RULE_VERSION:
                         outside += 1
                     continue
                 seen += 1
@@ -557,12 +601,13 @@ def _compare_fires(conn, wanted: dict[int, tuple]) -> tuple[list[tuple], int, in
     return differ, scanned, seen, outside
 
 
-def _put_back(conn, differ: list[tuple]) -> int:
+def _put_back(conn, differ: list[tuple], writes: _Writes) -> int:
     """Put the three columns back, a batch per transaction; return the rows hit."""
     hit = 0
     for number, start in enumerate(range(0, len(differ), WRITE_BATCH), start=1):
         columns = tuple(list(c) for c in zip(*differ[start : start + WRITE_BATCH]))
         with _write_transaction(conn) as cur:
+            writes.batches += 1
             cur.execute(PUT_BACK_SQL, columns)
             hit += cur.rowcount
         if number % PROGRESS_EVERY == 0:
@@ -571,25 +616,29 @@ def _put_back(conn, differ: list[tuple]) -> int:
     return hit
 
 
-def _blank_new_rule(conn) -> int:
+def _blank_new_rule(conn, writes: _Writes) -> int:
     """Blank every fire still at the new version, a batch per transaction."""
     with _read_snapshot(conn) as cur:
         ids = [row[0] for page in _stream(cur, NEW_RULE_IDS_SQL) for row in page]
     blanked = 0
     for start in range(0, len(ids), WRITE_BATCH):
         with _write_transaction(conn) as cur:
+            writes.batches += 1
             cur.execute(BLANK_SQL, (ids[start : start + WRITE_BATCH],))
             blanked += cur.rowcount
     return blanked
 
 
-def restore_fires(conn, wanted: dict[int, tuple], apply: bool) -> FiresRestore:
+def restore_fires(conn, wanted: dict[int, tuple], apply: bool, writes: _Writes) -> FiresRestore:
     """Put the file's fires back, then blank what the new rule wrote outside it.
 
     Without `apply` it only reads and counts. With it: the rows that differ go
     back in batches, each committed on its own, and only after every batch
-    landed are the version 2 rows blanked. An exception stops the run where it
-    is, so a re-run compares again and sends what is left.
+    landed are the version 2 rows blanked. Then every fire is read once more and
+    compared with the file again, so the result says what is still different:
+    another writer may have been live, or a row changed between the first read
+    and its write. An exception stops the run where it is, so a re-run compares
+    again and sends what is left.
     """
     differ, scanned, seen, outside = _compare_fires(conn, wanted)
     result = FiresRestore(
@@ -602,31 +651,60 @@ def restore_fires(conn, wanted: dict[int, tuple], apply: bool) -> FiresRestore:
     )
     if not apply:
         return result
-    put_back = _put_back(conn, differ)
-    blanked = _blank_new_rule(conn)
-    return replace(result, put_back=put_back, blanked=blanked)
+    put_back = _put_back(conn, differ, writes)
+    blanked = _blank_new_rule(conn, writes)
+    left, _, seen_now, left_outside = _compare_fires(conn, wanted)
+    return replace(
+        result,
+        put_back=put_back,
+        blanked=blanked,
+        missing=len(wanted) - seen_now,
+        left_to_put_back=len(left),
+        left_outside=left_outside,
+    )
 
 
 @dataclass(frozen=True)
 class StatsRestore:
+    """What `restore_ticker_stats` found and wrote; `left_to_put_back` is as in FiresRestore."""
+
     file_tickers: int
     equal: int
     to_put_back: int
     missing: int
     put_back: int = 0
+    left_to_put_back: int = 0
 
 
-def restore_ticker_stats(conn, wanted: dict[str, tuple], apply: bool) -> StatsRestore:
-    """Put each file ticker's six inversion columns and updated_at back, in one UPDATE."""
+def _read_stats(conn) -> dict[str, tuple]:
+    """Every ticker's row, by ticker, in one snapshot."""
     with _read_snapshot(conn) as cur:
-        current = {row[0]: row for page in _stream(cur, STATS_SQL) for row in page}
-    present = [t for t in wanted if t in current]
-    differ = [wanted[t] for t in present if not _same_stats(wanted[t], current[t])]
+        return {row[0]: row for page in _stream(cur, STATS_SQL) for row in page}
+
+
+def _stats_differing(wanted: dict[str, tuple], current: dict[str, tuple]) -> list[tuple]:
+    """The file's rows for the tickers that are in the table and differ from it."""
+    return [
+        wanted[t] for t in wanted if t in current and not _same_stats(wanted[t], current[t])
+    ]
+
+
+def restore_ticker_stats(
+    conn, wanted: dict[str, tuple], apply: bool, writes: _Writes
+) -> StatsRestore:
+    """Put each file ticker's six inversion columns and updated_at back, in one UPDATE.
+
+    With `apply` the table is read again afterwards, as in `restore_fires`: the
+    live refit may have written a ticker since the first read.
+    """
+    current = _read_stats(conn)
+    present = sum(1 for t in wanted if t in current)
+    differ = _stats_differing(wanted, current)
     result = StatsRestore(
         file_tickers=len(wanted),
-        equal=len(present) - len(differ),
+        equal=present - len(differ),
         to_put_back=len(differ),
-        missing=len(wanted) - len(present),
+        missing=len(wanted) - present,
     )
     if not apply or not differ:
         return result
@@ -634,9 +712,16 @@ def restore_ticker_stats(conn, wanted: dict[str, tuple], apply: bool) -> StatsRe
         [row[i] for row in differ] for i in (STATS_COLUMNS.index('ticker'), *_STATS_INDEX)
     )
     with _write_transaction(conn) as cur:
+        writes.batches += 1
         cur.execute(STATS_UPDATE_SQL, columns)
         hit = cur.rowcount
-    return replace(result, put_back=hit)
+    after = _read_stats(conn)
+    return replace(
+        result,
+        put_back=hit,
+        missing=len(wanted) - sum(1 for t in wanted if t in after),
+        left_to_put_back=len(_stats_differing(wanted, after)),
+    )
 
 
 def _same_stats(want: tuple, have: tuple) -> bool:
@@ -662,7 +747,7 @@ def _print_fires(key: str, result: FiresRestore, apply: bool) -> None:
         )
         print(f'{result.missing} id(s) in the file are no longer in the table', flush=True)
         print(
-            f'blanked {result.blanked} fire(s) still at inversion_version {INVERSION_VERSION}',
+            f'blanked {result.blanked} fire(s) still at inversion_version {NEW_RULE_VERSION}',
             flush=True,
         )
         return
@@ -671,7 +756,7 @@ def _print_fires(key: str, result: FiresRestore, apply: bool) -> None:
     print(f'would put back {result.to_put_back} fire(s)', flush=True)
     print(f'{result.missing} id(s) in the file are no longer in the table', flush=True)
     print(
-        f'would blank {result.outside} fire(s) at inversion_version {INVERSION_VERSION} '
+        f'would blank {result.outside} fire(s) at inversion_version {NEW_RULE_VERSION} '
         'that the file does not hold',
         flush=True,
     )
@@ -774,21 +859,44 @@ def main(argv: list[str] | None = None) -> int:
     except psycopg2.Error as exc:
         _log_failure('database connection', exc)
         return 1
-    applying = command.startswith('restore') and args.apply
+    writes = _Writes()
+    code = 0
     try:
         if command == 'export-fires':
             export_backup(conn, s3, bucket, _FIRES_BACKUP, fires_key(_today_et()), args.dry_run)
         elif command == 'export-ticker-stats':
             export_backup(conn, s3, bucket, _STATS_BACKUP, stats_key(_today_et()), args.dry_run)
         elif command == 'restore-fires':
-            _print_fires(args.key, restore_fires(conn, wanted, args.apply), args.apply)
+            fires = restore_fires(conn, wanted, args.apply, writes)
+            _print_fires(args.key, fires, args.apply)
+            if fires.left_to_put_back or fires.left_outside:
+                print(
+                    f'{args.key}: the table still differs from the file after the restore: '
+                    f'{fires.left_to_put_back} fire(s) to put back, {fires.left_outside} '
+                    f'fire(s) at inversion_version {NEW_RULE_VERSION} to blank (another '
+                    'writer may be running); re-run --apply',
+                    file=sys.stderr,
+                    flush=True,
+                )
+                code = 1
         else:
-            _print_stats(args.key, restore_ticker_stats(conn, wanted, args.apply), args.apply)
+            stats = restore_ticker_stats(conn, wanted, args.apply, writes)
+            _print_stats(args.key, stats, args.apply)
+            if stats.left_to_put_back:
+                print(
+                    f'{args.key}: the table still differs from the file after the restore: '
+                    f'{stats.left_to_put_back} ticker(s) to put back (the live refit may be '
+                    'running); re-run --apply',
+                    file=sys.stderr,
+                    flush=True,
+                )
+                code = 1
     except _RUN_FAILURES as exc:
         _log_failure(command, exc)
-        if applying:
+        if writes.batches:
             # A drop at COMMIT may or may not have committed the batch in flight, and
-            # the failure line alone does not say so.
+            # the failure line alone does not say so. A failure before the first
+            # write changed nothing, and says nothing about a restart.
             print(
                 'the restore stopped part way; re-running --apply is safe: it compares '
                 'with the table first and sends only what still differs',
@@ -798,7 +906,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         conn.close()
-    return 0
+    return code
 
 
 if __name__ == '__main__':

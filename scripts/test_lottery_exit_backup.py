@@ -24,6 +24,7 @@ export and the restore are tested against each other.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import re
@@ -164,6 +165,8 @@ class FakeCursor:
             self._result = [(len(conn.db.stats),)]
         elif text.startswith('DECLARE '):
             conn.fail('declare')
+            conn.declares += 1
+            conn.fail(f'declare{conn.declares}')
             match = re.fullmatch(r'DECLARE (\w+) NO SCROLL CURSOR FOR (.+)', text)
             assert match, text
             conn.cursors[match.group(1)] = conn.rows_for(match.group(2))
@@ -245,9 +248,10 @@ class FakeConnection:
     """A psycopg2 connection over a FakeDb.
 
     `fail_on` maps an event to the exception its statement raises: 'count',
-    'declare', 'fetch1', 'fetch2', ..., 'update1', 'update2', ... (the
-    put-back statements in order), 'blank1', ..., 'stats_update', 'commit',
-    'rollback'. The event named by `closes_on` also kills the connection, as a
+    'declare' (every cursor), 'declare1', 'declare2', ... (the cursors in
+    order), 'fetch1', 'fetch2', ..., 'update1', 'update2', ... (the put-back
+    statements in order), 'blank1', ..., 'stats_update', 'commit', 'rollback'.
+    The event named by `closes_on` also kills the connection, as a
     dropped link does: the open transaction is lost, `closed` becomes 2, and
     every later statement raises InterfaceError. `before` maps an event to a
     function that runs just before it, to change the table the way another
@@ -273,6 +277,7 @@ class FakeConnection:
         self.statements: list[tuple[str, tuple | None]] = []
         self.cursors: dict[str, list[tuple]] = {}
         self.fetch_sizes: list[int] = []
+        self.declares = 0
         self.puts = 0
         self.blanks = 0
 
@@ -428,7 +433,6 @@ def put_file(s3: FakeS3, key: str, table: pa.Table, **metadata: str) -> bytes:
         'Metadata': {
             'rows': str(table.num_rows),
             'sha256': hashlib.sha256(body).hexdigest(),
-            'format': lob.FORMAT_VERSION,
             **metadata,
         },
     }
@@ -546,8 +550,9 @@ def test_export_fires_writes_a_verified_file(cli, make_conn) -> None:
     assert code == 0, out
     assert 'verified' in out and FIRES_KEY in out
     assert '4 rows' in out  # fire 5 holds nothing and is not in the file
-    # The key was checked, the file uploaded and read back; nothing was deleted.
-    assert [kind for kind, _ in s3.calls] == ['head', 'upload', 'get']
+    # The key was checked at the start and again just before the upload, the file
+    # uploaded and read back; nothing was deleted.
+    assert [kind for kind, _ in s3.calls] == ['head', 'head', 'upload', 'get']
     table = read_object(s3, FIRES_KEY)
     assert table.schema.equals(lob.FIRES_SCHEMA)
     assert table.to_pydict() == {
@@ -560,6 +565,7 @@ def test_export_fires_writes_a_verified_file(cli, make_conn) -> None:
     meta = s3.objects[FIRES_KEY]['Metadata']
     assert meta['rows'] == '4'
     assert meta['sha256'] == hashlib.sha256(s3.objects[FIRES_KEY]['Body']).hexdigest()
+    assert set(meta) == {'rows', 'sha256'}  # only what the restore reads
     # One read-only snapshot that always ends in ROLLBACK, never a write.
     texts = [t for t, _ in conn.statements]
     assert texts[0] == 'BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY'
@@ -668,7 +674,7 @@ def test_export_refuses_when_a_fire_already_holds_the_new_version(
     code, out = cli.run(conn, s3, 'export-fires', *(['--dry-run'] if dry_run else []))
 
     assert code == 1
-    assert f'inversion_version {lob.INVERSION_VERSION} or above' in out and '1 fire(s)' in out
+    assert f'inversion_version {lob.NEW_RULE_VERSION} or above' in out and '1 fire(s)' in out
     assert [kind for kind, _ in s3.calls] == ['head']  # no upload
     assert s3.objects == {}
     assert conn.fetch_sizes == []  # refused before a row was read
@@ -676,7 +682,7 @@ def test_export_refuses_when_a_fire_already_holds_the_new_version(
 
 def test_export_accepts_a_fire_one_version_below_the_new_rule(cli, make_conn) -> None:
     # The refusal is at the new version, not at any version: 1 is what is backed up.
-    s3 = backed_up(cli, make_conn, {1: ('1', 'fulltape', lob.INVERSION_VERSION - 1)})
+    s3 = backed_up(cli, make_conn, {1: ('1', 'fulltape', lob.NEW_RULE_VERSION - 1)})
     assert FIRES_KEY in s3.objects
 
 
@@ -766,6 +772,53 @@ def test_export_fails_when_the_rows_read_are_not_the_rows_counted(cli, make_conn
     assert [kind for kind, _ in s3.calls] == ['head']
 
 
+@pytest.mark.parametrize('dry_run', [False, True])
+@pytest.mark.parametrize('command', ['export-fires', 'export-ticker-stats'])
+def test_export_refuses_a_table_with_no_rows_to_back_up(cli, make_conn, command: str, dry_run: bool) -> None:
+    # An empty file verifies (0 rows, the right sha256), and restoring it would
+    # blank every version 2 fire. It is refused, and a dry run says so.
+    conn, s3 = make_conn(FakeDb({5: (None, None, None)}, {})), FakeS3()
+
+    code, out = cli.run(conn, s3, command, *(['--dry-run'] if dry_run else []))
+
+    assert code == 1
+    assert 'has no rows to back up' in out
+    assert [kind for kind, _ in s3.calls] == ['head']  # no upload
+    assert s3.objects == {}
+    assert conn.fetch_sizes == []
+
+
+def test_export_refuses_when_the_key_appears_while_the_table_is_read(cli, make_conn) -> None:
+    # The first check runs before a read that takes minutes. Another run may
+    # have written the key since; its backup is never overwritten.
+    s3 = FakeS3()
+    other = {'Body': b'the other run', 'Metadata': {}}
+    conn = make_conn(FakeDb(BEFORE), before={'declare': lambda db: s3.objects.__setitem__(FIRES_KEY, other)})
+
+    code, out = cli.run(conn, s3, 'export-fires')
+
+    assert code == 1
+    assert FIRES_KEY in out and 'appeared' in out and 'Nothing was uploaded' in out
+    assert [kind for kind, _ in s3.calls] == ['head', 'head']  # checked again, no upload
+    assert s3.objects[FIRES_KEY] is other
+
+
+def test_an_export_whose_fetch_drops_uploads_nothing(cli, make_conn, monkeypatch) -> None:
+    monkeypatch.setattr(lob, 'FETCH_ROWS', 2)
+    rows = {i: (str(i), 'fulltape', 1) for i in range(1, 6)}
+    drop = psycopg2.OperationalError(f'server closed the connection ({ENV["DATABASE_URL"]})')
+    conn, s3 = make_conn(FakeDb(rows), fail_on={'fetch2': drop}, closes_on='fetch2'), FakeS3()
+
+    code, out = cli.run(conn, s3, 'export-fires')
+
+    assert code == 1
+    assert 'FAILED export-fires: OperationalError' in out
+    assert DSN_SECRET not in out and 'ep-marker' not in out
+    assert conn.fetch_sizes == [2, 2]  # the first page was read, the second was lost
+    assert [kind for kind, _ in s3.calls] == ['head']  # the partial file never goes up
+    assert s3.objects == {}
+
+
 def test_export_ticker_stats(cli, make_conn) -> None:
     db = FakeDb(stats={'AAPL': stats_row('AAPL'), 'TSLA': stats_row('TSLA', inversion_quintile=None, inversion_blend=None)})
     s3 = FakeS3()
@@ -781,6 +834,7 @@ def test_export_ticker_stats(cli, make_conn) -> None:
     assert got['AAPL'] == db.stats['AAPL']  # numerics as text, the timestamp to the microsecond
     assert got['TSLA'][lob.STATS_COLUMNS.index('inversion_quintile')] is None
     assert s3.objects[STATS_KEY]['Metadata']['rows'] == '2'
+    assert set(s3.objects[STATS_KEY]['Metadata']) == {'rows', 'sha256'}
 
 
 def test_export_ticker_stats_selects_every_column_with_numerics_as_text() -> None:
@@ -847,10 +901,27 @@ def test_restore_puts_back_the_three_columns_then_blanks_the_rest(cli, make_conn
 
 def test_the_blanking_names_the_version_the_script_undoes() -> None:
     # The statement and the refusals are about the rule that ships with this
-    # change. If the version moves again, this script has to be read again.
-    assert lob.INVERSION_VERSION == 2
+    # change: version 2. They are literals here on purpose. The script's own
+    # constant is not compared with the enrich script's, because the undo reverts
+    # the enrich script, and a test that tied the two would turn CI red on the
+    # undo's own push.
+    assert lob.NEW_RULE_VERSION == 2
+    assert lob.WRITE_BATCH == 500
     assert 'WHERE inversion_version = 2' in norm(lob.BLANK_SQL)
     assert norm(lob.NEW_RULE_IDS_SQL).endswith('WHERE inversion_version = 2 ORDER BY id')
+
+
+def test_the_script_does_not_import_the_enrich_script() -> None:
+    # After the revert, the enrich script's INVERSION_VERSION is 1 again. A
+    # script that took its version from there would call a good backup bad.
+    tree = ast.parse(Path(lob.__file__).read_text(encoding='utf-8'))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported.add(node.module or '')
+    assert 'enrich_lottery_outcomes' not in imported
 
 
 def test_the_blanking_leaves_a_fire_that_is_no_longer_at_the_new_version(cli, make_conn) -> None:
@@ -878,13 +949,15 @@ def test_each_batch_commits_on_its_own(cli, make_conn, monkeypatch) -> None:
     assert code == 0, out
     assert [p[0] for p in put_backs(conn)] == [[1, 3], [4]]
     shape = [t.split(' ')[0] for t, _ in conn.statements if t.startswith(('BEGIN', 'UPDATE', 'COMMIT', 'ROLLBACK'))]
-    # read snapshot (BEGIN, ROLLBACK), two put-back transactions, the id read, the blanking
+    # read snapshot (BEGIN, ROLLBACK), two put-back transactions, the id read, the
+    # blanking, and the read that checks the table against the file again
     assert shape == [
         'BEGIN', 'ROLLBACK',
         'BEGIN', 'UPDATE', 'COMMIT',
         'BEGIN', 'UPDATE', 'COMMIT',
         'BEGIN', 'ROLLBACK',
         'BEGIN', 'UPDATE', 'COMMIT',
+        'BEGIN', 'ROLLBACK',
     ]
 
 
@@ -949,6 +1022,178 @@ def test_a_rejected_batch_stops_the_restore_before_the_blanking(cli, make_conn) 
     assert 'CheckViolation' in out and CELL_MARKER not in out
     assert conn.blanks == 0
     assert db.fires == AFTER  # the failed batch rolled back
+
+
+def test_an_interrupted_blanking_can_be_run_again(cli, make_conn, monkeypatch) -> None:
+    monkeypatch.setattr(lob, 'WRITE_BATCH', 1)
+    s3 = backed_up(cli, make_conn, {1: ('1', 'fulltape', 1)})
+    new_rule = ('3', 'fulltape', 2)
+    db = FakeDb({1: ('2', 'fulltape', 2), 7: new_rule, 8: new_rule, 9: new_rule})
+    drop = psycopg2.OperationalError(f'server closed the connection ({ENV["DATABASE_URL"]})')
+    first = make_conn(db, fail_on={'blank2': drop}, closes_on='blank2')
+
+    code, out = cli.run(first, s3, 'restore-fires', '--key', FIRES_KEY, '--apply')
+
+    assert code == 1
+    assert 'OperationalError' in out and 're-running --apply is safe' in out
+    assert DSN_SECRET not in out
+    assert db.fires[1] == ('1', 'fulltape', 1)  # the put-back landed before the blanking began
+    # Batch 1 (fire 7) committed, batch 2 (fire 8) was lost, batch 3 never ran.
+    assert first.writes(lob.BLANK_SQL) == [([7],), ([8],)]
+    assert db.fires[7] == (None, None, None)
+    assert db.fires[8] == new_rule and db.fires[9] == new_rule
+
+    second = make_conn(db)
+    code, out = cli.run(second, s3, 'restore-fires', '--key', FIRES_KEY, '--apply')
+
+    assert code == 0, out
+    assert put_backs(second) == []  # fire 1 is already back
+    assert second.writes(lob.BLANK_SQL) == [([8],), ([9],)]  # only what is still at version 2
+    assert db.fires == {1: ('1', 'fulltape', 1), 7: (None,) * 3, 8: (None,) * 3, 9: (None,) * 3}
+
+    third = make_conn(db)
+    code, out = cli.run(third, s3, 'restore-fires', '--key', FIRES_KEY, '--apply')
+
+    assert code == 0, out
+    assert third.updates == []  # nothing differs and nothing is at version 2: no statement
+    assert 'blanked 0' in out
+
+
+@pytest.mark.parametrize(
+    ('another_writer', 'counts'),
+    [
+        # The live pass puts a version 1 value on fire 1 again after the put-back.
+        (lambda db: db.fires.__setitem__(1, ('99', 'fulltape', 1)), '1 fire(s) to put back, 0 fire(s)'),
+        # The nightly pass is still running and writes a version 2 fire.
+        (lambda db: db.fires.__setitem__(10, ('3', 'fulltape', 2)), '0 fire(s) to put back, 1 fire(s)'),
+    ],
+)
+def test_a_restore_that_leaves_a_difference_exits_1_with_the_counts(
+    cli, make_conn, another_writer, counts: str
+) -> None:
+    # Exit 0 means the table matches the file. The third cursor is the check
+    # that reads every fire again after the blanking.
+    s3 = backed_up(cli, make_conn)
+    conn = make_conn(FakeDb(AFTER), before={'declare3': another_writer})
+
+    code, out = cli.run(conn, s3, 'restore-fires', '--key', FIRES_KEY, '--apply')
+
+    assert code == 1
+    assert 'still differs from the file' in out and counts in out
+    assert 're-run --apply' in out
+    assert 'put back 3' in out  # what the run itself did is still reported
+
+
+def test_a_restore_that_matches_the_file_reads_the_table_again_and_exits_0(cli, make_conn) -> None:
+    s3 = backed_up(cli, make_conn)
+    conn = make_conn(FakeDb(AFTER))
+
+    code, out = cli.run(conn, s3, 'restore-fires', '--key', FIRES_KEY, '--apply')
+
+    assert code == 0, out
+    assert conn.declares == 3  # the first comparison, the ids to blank, the check
+    assert 'still differs' not in out
+
+
+def test_a_dry_run_reads_once(cli, make_conn) -> None:
+    s3 = backed_up(cli, make_conn)
+    conn = make_conn(FakeDb(AFTER))
+
+    code, out = cli.run(conn, s3, 'restore-fires', '--key', FIRES_KEY)
+
+    assert code == 0, out
+    assert conn.declares == 1  # nothing was written, so nothing needs checking again
+
+
+def test_a_fire_deleted_before_the_put_back_is_not_a_failure(cli, make_conn) -> None:
+    # Fire 3 was in the file and differed at the first read; it is gone by the
+    # time the UPDATE runs. The table has nothing there to put back, so it
+    # matches the file as far as it can, and the id is counted as gone.
+    s3 = backed_up(cli, make_conn)
+    db = FakeDb(AFTER)
+    conn = make_conn(db, before={'update1': lambda d: d.fires.pop(3)})
+
+    code, out = cli.run(conn, s3, 'restore-fires', '--key', FIRES_KEY, '--apply')
+
+    assert code == 0, out
+    assert 'put back 2' in out
+    assert '1 id(s) in the file are no longer in the table' in out
+    assert 3 not in db.fires
+
+
+@pytest.mark.parametrize('apply', [False, True])
+def test_the_fires_restore_refuses_a_file_with_no_fires(cli, make_conn, apply: bool) -> None:
+    # Restoring it would put nothing back and blank every version 2 fire.
+    s3 = FakeS3()
+    put_file(s3, FIRES_KEY, fires_table({}))
+    db = FakeDb(AFTER)
+
+    code, out = cli.run(make_conn(db), s3, 'restore-fires', '--key', FIRES_KEY, *(['--apply'] if apply else []))
+
+    assert code == 1
+    assert 'holds no fires' in out
+    assert cli.connects == []  # the database was never opened
+    assert db.fires == AFTER
+
+
+@pytest.mark.parametrize('command', ['restore-fires', 'restore-ticker-stats'])
+def test_a_failure_before_any_write_does_not_say_the_restore_stopped_part_way(
+    cli, make_conn, command: str
+) -> None:
+    if command == 'restore-fires':
+        s3, key, db = backed_up(cli, make_conn), FIRES_KEY, FakeDb(AFTER)
+    else:
+        s3, key = FakeS3(), STATS_KEY
+        code, out = cli.run(make_conn(FakeDb(stats={'AAPL': stats_row('AAPL')})), s3, 'export-ticker-stats')
+        assert code == 0, out
+        db = FakeDb(stats={'AAPL': stats_row('AAPL', inversion_quintile=1)})
+    conn = make_conn(db, fail_on={'declare': psycopg2.OperationalError('the link dropped')})
+
+    code, out = cli.run(conn, s3, command, '--key', key, '--apply')
+
+    assert code == 1
+    assert f'FAILED {command}: OperationalError' in out
+    assert 'stopped part way' not in out and 're-running' not in out
+    assert conn.updates == []
+
+
+def test_a_failed_first_blanking_batch_says_the_restore_stopped_part_way(cli, make_conn) -> None:
+    # Nothing to put back: the blanking is the first write, and it counts as one.
+    s3 = backed_up(cli, make_conn, {1: ('1', 'fulltape', 1)})
+    db = FakeDb({1: ('1', 'fulltape', 1), 7: ('3', 'fulltape', 2)})
+    conn = make_conn(db, fail_on={'blank1': psycopg2.OperationalError('the link dropped')})
+
+    code, out = cli.run(conn, s3, 'restore-fires', '--key', FIRES_KEY, '--apply')
+
+    assert code == 1
+    assert put_backs(conn) == []
+    assert 're-running --apply is safe' in out
+
+
+def test_a_failed_ticker_update_says_the_restore_stopped_part_way(cli, make_conn) -> None:
+    s3 = FakeS3()
+    code, out = cli.run(make_conn(FakeDb(stats={'AAPL': stats_row('AAPL')})), s3, 'export-ticker-stats')
+    assert code == 0, out
+    db = FakeDb(stats={'AAPL': stats_row('AAPL', inversion_quintile=1)})
+    conn = make_conn(db, fail_on={'stats_update': psycopg2.OperationalError('the link dropped')})
+
+    code, out = cli.run(conn, s3, 'restore-ticker-stats', '--key', STATS_KEY, '--apply')
+
+    assert code == 1
+    assert 'FAILED restore-ticker-stats: OperationalError' in out
+    assert 're-running --apply is safe' in out
+
+
+def test_a_drop_at_commit_says_the_restore_stopped_part_way(cli, make_conn) -> None:
+    # The batch was sent, and a drop at COMMIT does not say whether it landed.
+    s3 = backed_up(cli, make_conn)
+    drop = psycopg2.OperationalError('server closed the connection')
+    conn = make_conn(FakeDb(AFTER), fail_on={'commit': drop}, closes_on='commit')
+
+    code, out = cli.run(conn, s3, 'restore-fires', '--key', FIRES_KEY, '--apply')
+
+    assert code == 1
+    assert 'the restore stopped part way; re-running --apply is safe' in out
 
 
 def test_the_restore_counts_ids_the_table_no_longer_has(cli, make_conn) -> None:
@@ -1042,7 +1287,7 @@ def test_the_restore_refuses_a_file_holding_the_new_version(cli, make_conn) -> N
     code, out = cli.run(make_conn(db), s3, 'restore-fires', '--key', FIRES_KEY, '--apply')
 
     assert code == 1
-    assert '1 row(s) in the file' in out and f'version {lob.INVERSION_VERSION} or above' in out
+    assert '1 row(s) in the file' in out and f'version {lob.NEW_RULE_VERSION} or above' in out
     assert cli.connects == []  # the database was never opened
     assert db.fires == AFTER
 
@@ -1186,6 +1431,54 @@ def test_ticker_stats_compare_numerics_as_numbers(cli, make_conn) -> None:
     assert code == 0, out
     assert conn.updates == []
     assert 'would put back' not in out and 'put back 0' in out
+
+
+def test_a_ticker_restore_that_leaves_a_difference_exits_1_with_the_count(cli, make_conn) -> None:
+    frozen = {'AAPL': stats_row('AAPL'), 'TSLA': stats_row('TSLA')}
+    s3 = FakeS3()
+    code, out = cli.run(make_conn(FakeDb(stats=frozen)), s3, 'export-ticker-stats')
+    assert code == 0, out
+    live = {'AAPL': stats_row('AAPL', inversion_quintile=2), 'TSLA': stats_row('TSLA', inversion_quintile=5)}
+    db = FakeDb(stats=live)
+    # The live refit writes AAPL again after the put-back; the second cursor is
+    # the check that reads the tickers once more.
+    conn = make_conn(
+        db, before={'declare2': lambda d: d.stats.__setitem__('AAPL', stats_row('AAPL', inversion_quintile=3))}
+    )
+
+    code, out = cli.run(conn, s3, 'restore-ticker-stats', '--key', STATS_KEY, '--apply')
+
+    assert code == 1
+    assert 'still differs from the file' in out and '1 ticker(s) to put back' in out
+    assert 're-run --apply' in out
+    assert 'put back 2' in out
+    assert db.stats['TSLA'] == frozen['TSLA']
+
+
+def test_a_ticker_restore_that_matches_the_file_reads_the_table_again_and_exits_0(cli, make_conn) -> None:
+    frozen = {'AAPL': stats_row('AAPL')}
+    s3 = FakeS3()
+    cli.run(make_conn(FakeDb(stats=frozen)), s3, 'export-ticker-stats')
+    conn = make_conn(FakeDb(stats={'AAPL': stats_row('AAPL', inversion_quintile=2)}))
+
+    code, out = cli.run(conn, s3, 'restore-ticker-stats', '--key', STATS_KEY, '--apply')
+
+    assert code == 0, out
+    assert conn.declares == 2  # the comparison and the check
+    assert 'still differs' not in out
+
+
+@pytest.mark.parametrize('apply', [False, True])
+def test_the_ticker_restore_refuses_a_file_with_no_tickers(cli, make_conn, apply: bool) -> None:
+    s3 = FakeS3()
+    stats_file(s3, STATS_KEY)
+    db = FakeDb(stats={'AAPL': stats_row('AAPL')})
+
+    code, out = cli.run(make_conn(db), s3, 'restore-ticker-stats', '--key', STATS_KEY, *(['--apply'] if apply else []))
+
+    assert code == 1
+    assert 'holds no tickers' in out
+    assert cli.connects == []
 
 
 def test_the_ticker_stats_restore_refuses_a_fires_file(cli, make_conn) -> None:
