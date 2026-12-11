@@ -25,11 +25,11 @@
  * read and three writes a symbol). The up to two prior-session reads are held
  * to 2 attempts of 5 s plus 1 s of backoff, about 11 s each: they come at the
  * one moment the run must still write, and a timed-out attempt is abandoned,
- * not cancelled. So in a Neon outage a
- * run can outlast the 120 s; then Vercel ends it, the monitor records the
- * timeout, and the next run redoes the day's minutes (every write is
- * idempotent). A run before 09:31 ET, when no regular minute has closed yet,
- * returns 'ok' with reason 'before_open' and calls nothing.
+ * not cancelled. So in a Neon outage a run can outlast the 120 s; then Vercel
+ * ends it, the monitor records the timeout, and the next run redoes the day's
+ * minutes (every write is idempotent). A run before 09:31 ET, when no regular
+ * minute has closed yet, returns 'ok' with reason 'before_open' and calls
+ * nothing.
  *
  * What is stored. Regular-session minutes only, 09:30 ET to the minute before
  * the close (13:00 ET on a half day): no pre- or post-market rows, and the
@@ -410,12 +410,15 @@ async function loadStoredRows(
  *
  * It is the fallback's last resort and runs only on that path: no reference,
  * no /quotes ratio, a minute with no stored row that needs a fallback (an
- * outage at the open). One query a symbol, newest first off
- * idx_index_candles_1m_symbol_ts (symbol, "timestamp" DESC), each row joined
- * to its ETF bar by the unique (ticker, timestamp). `date < today` leaves
- * today's own rows to the reference; `date >= today - 14` bounds the scan and
- * refuses a ratio more than two weeks old. NUMERIC arrives as a string;
- * `Number` turns it into a price or a value `priorSessionRatio` drops.
+ * outage at the open). One query a symbol, each row joined to its ETF bar by
+ * the unique (ticker, timestamp). `date < today` leaves today's own rows to the
+ * reference; `date >= today - 14` bounds the scan and refuses a ratio more than
+ * two weeks old. Production's plan (read on 2026-12-11, 2.8 ms) is a bitmap
+ * scan on the unique (symbol, date, "timestamp") key that reads the symbol's
+ * rows of those 14 days and sorts them: not the newest-first walk of
+ * idx_index_candles_1m_symbol_ts (symbol, "timestamp" DESC) the query would
+ * allow. NUMERIC arrives as a string; `Number` turns it into a price or a
+ * value `priorSessionRatio` drops.
  *
  * A failed read never fails the run (the Schwab bars still land): it is
  * counted, logged and raised as one Sentry warning of one fixed text, so an
