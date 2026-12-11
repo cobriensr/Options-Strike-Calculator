@@ -313,10 +313,13 @@ while re-landing an already landed day:
   means the entitlement shrank, not that UW lacks the day: that is `failed`
   with detail `outside_window short-window`. A 403 with no such date, or with an
   old one on or before the day, is `failed` with detail `outside_window`.
-- The tape request is redirected to Google Cloud Storage and GCS returns 404, and
-  the day is at least 5 trading days old (`UNAVAILABLE_AGE_TRADING_DAYS`). A
-  404 from UW's own API is `failed` and retried. A GCS 404 on a younger day is
-  `not_posted`.
+- The tape request is redirected to UW's storage and the storage host returns 404,
+  and the day is at least 5 trading days old (`UNAVAILABLE_AGE_TRADING_DAYS`).
+  Storage is Cloudflare R2 (`<account>.r2.cloudflarestorage.com`) since December
+  2026 and was Google Cloud Storage (`storage.googleapis.com`) before; only those
+  two hosts count, so a 404 from UW's own API, or from any other host, is
+  `failed` and retried. A storage 404 on a younger day is `not_posted`. What R2
+  answers for a past day with no tape has not been seen: a 404 is assumed.
 
 A run writes at most 2 markers (`MAX_MARKERS_PER_RUN`). A later day that would
 be marked is `failed` with detail `marker cap` and retried the next night. Each
@@ -1729,8 +1732,10 @@ Measured on Railway on 2026-12-10 (the step's first nights on full sessions):
   to disk: most of that figure was file cache. At 07:22 and 07:23 UTC it only uploaded.
   The 2.26 GB zip (by bytes received) and the 1.36 GB Parquet were both still in
   `/tmp/nightly`, because `land_day` removes the work dir only after the upload, yet the
-  figure read 1.57 GB, less than those files' 3.6 GB. So `/tmp/nightly` is on disk, not in
-  memory. What is still unknown is the process's own peak: cgroup `memory.stat` (`anon`),
+  figure read 1.57 GB, less than those files' 3.6 GB. That is about the Parquet plus the
+  process's baseline, so by then the zip's cache was no longer counted: either freed when
+  the figure neared the limit at 07:21, or left out of it. Which one is not known. So
+  `/tmp/nightly` is on disk, not in memory. What is still unknown is the process's own peak: cgroup `memory.stat` (`anon`),
   read at a landing's peak, would show it.
 - **The two run peaks whose minute is known fall in the tape landing.** The nightly
   container's highest reading for the whole run (its maximum per minute) was 7.74 GB on
@@ -1738,9 +1743,9 @@ Measured on Railway on 2026-12-10 (the step's first nights on full sessions):
   6.77 GB on 2026-12-10. The minute is known for only two of those runs, and both fall in
   the tape landing, which writes the zip, the CSV and the Parquet to disk: 07:21 UTC on
   2026-12-05, landing the 2026-12-04 tape (13.7M rows, 1.36 GB of Parquet), and 07:17 UTC
-  on 2026-12-10. Because of the file cache, these readings do not show how close the
-  process is to the service's 8 GB limit. The process's own peak on Railway has not been
-  measured.
+  on 2026-12-10. These peak readings include file cache, so they do not show how close
+  the process is to the service's 8 GB limit. The process's own peak on Railway has not
+  been measured.
 
 ## Run it locally once
 

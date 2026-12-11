@@ -2,11 +2,12 @@
 
 A day UW has no tape for (never posted, or older than the token's window) will never land: the
 tape job marks it unavailable in R2 (`fulltape/_unavailable/{day}.json`), only on UW's own
-evidence, and sends its own warning when it does. A step that works the days with no tape yet would count such a day as waiting
-every night for good. `unavailable_days` gives it the marked days, so it can skip and count
-them apart (`days_unavailable`). `enrich-outcomes` and `interval-ba-tape` use it the same way:
-a landed tape always wins over a marker (the step checks `landed` first), the markers are
-listed only when some day has no tape, and a listing that fails changes nothing.
+evidence, and sends its own warning when it does. A step that works the days with no tape yet
+would count such a day as waiting every night for good. `unavailable_days` gives it the marked
+days, so it can skip and count them apart (`days_unavailable`). `enrich-outcomes` and
+`interval-ba-tape` use it the same way: a landed tape always wins over a marker (the step checks
+`landed` first), the markers are listed only when some day has no tape, and a listing that fails
+changes nothing.
 
 Logs carry the exception's class only, never its text.
 """
