@@ -80,6 +80,19 @@ const DATABASE_URL = 'postgres://owner:s3cret@ep-test-1.neon.tech/db';
 const UW_API_KEY = 'uw-key-0123-4567';
 const SQL_HANDLE = Symbol('sql');
 
+/**
+ * What a step that reports as it goes does: hands its first `count` lines
+ * (all of them by default) to the `emit` it was given, one at a time, then
+ * returns every line. A refusal, or a stop after the days that finished, is
+ * not emitted: it is in the result alone.
+ */
+const streams =
+  (exitCode: number, lines: string[], count = lines.length) =>
+  async (_sql: unknown, options: { emit?: (batch: string[]) => void }) => {
+    for (const line of lines.slice(0, count)) options.emit?.([line]);
+    return { exitCode, lines };
+  };
+
 const originalArgv = process.argv;
 const originalEnv = { ...process.env };
 
@@ -100,34 +113,33 @@ beforeEach(() => {
     ]),
     uncommitted: [],
   });
-  runH1.mockReset().mockResolvedValue({
-    exitCode: 0,
-    lines: ['SPX 2026-11-12 (saved file): would write 390 row(s)'],
-  });
-  runH2.mockReset().mockResolvedValue({
-    exitCode: 0,
-    lines: ['SPX 2026-09-15: would write 390 row(s)'],
-  });
+  runH1
+    .mockReset()
+    .mockImplementation(
+      streams(0, ['SPX 2026-11-12 (saved file): would write 390 row(s)']),
+    );
+  runH2
+    .mockReset()
+    .mockImplementation(streams(0, ['SPX 2026-09-15: would write 390 row(s)']));
   runH2Days.mockReset().mockResolvedValue({
     exitCode: 0,
     lines: ['SPX: 1 day(s) before 2026-10-12 hold live regular rows'],
   });
-  runH4.mockReset().mockResolvedValue({
-    exitCode: 0,
-    lines: ['SPX 2026-09-15: would clip 4 row(s)'],
-  });
-  runH5.mockReset().mockResolvedValue({
-    exitCode: 0,
-    lines: ['SPY 2026-10-13: would write 3 ETF bar(s)'],
-  });
+  runH4
+    .mockReset()
+    .mockImplementation(streams(0, ['SPX 2026-09-15: would clip 4 row(s)']));
+  runH5
+    .mockReset()
+    .mockImplementation(
+      streams(0, ['SPY 2026-10-13: would write 3 ETF bar(s)']),
+    );
   runH5Days.mockReset().mockResolvedValue({
     exitCode: 0,
     lines: ['SPY: 1 day(s) with a bar stored before its minute closed'],
   });
-  runClassify.mockReset().mockResolvedValue({
-    exitCode: 0,
-    lines: ['SPX 2026-09-15: would label 5 row(s)'],
-  });
+  runClassify
+    .mockReset()
+    .mockImplementation(streams(0, ['SPX 2026-09-15: would label 5 row(s)']));
   process.env.DATABASE_URL = DATABASE_URL;
   process.env.UW_API_KEY = UW_API_KEY;
   log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -236,13 +248,12 @@ describe('index-candle-history CLI', () => {
   });
 
   it('runs h1 as a dry run for one date: opens the database, hands over the symbol and the day as a one-day range, prints the report', async () => {
-    runH1.mockResolvedValue({
-      exitCode: 0,
-      lines: [
+    runH1.mockImplementation(
+      streams(0, [
         `SPX 2026-11-12 (saved file): would write 390 row(s) (${DATABASE_URL})`,
         'DRY RUN: nothing written. Re-run with --apply to write.',
-      ],
-    });
+      ]),
+    );
 
     expect(await runCli('h1', '--symbol', 'SPX', '--date', '2026-11-12')).toBe(
       0,
@@ -254,6 +265,7 @@ describe('index-candle-history CLI', () => {
       from: '2026-11-12',
       to: '2026-11-12',
       apply: false,
+      emit: expect.any(Function),
     });
     expect(printed(log)).toContain('would write 390 row(s)');
     expect(printed(log)).not.toContain('s3cret');
@@ -280,17 +292,17 @@ describe('index-candle-history CLI', () => {
       from: '2026-10-12',
       to: '2026-10-16',
       apply: true,
+      emit: expect.any(Function),
     });
   });
 
   it('ends h1 with exit 1 and still prints the per-day report on stdout when a day failed or was incomplete', async () => {
-    runH1.mockResolvedValue({
-      exitCode: 1,
-      lines: [
+    runH1.mockImplementation(
+      streams(1, [
         'SPX 2026-11-12 (saved file): INCOMPLETE, nothing written: 3 minute(s) missing',
         'SPX h1 2026-11-12 to 2026-11-12: 1 day(s): 0 would write, 0 unchanged, 1 incomplete, 0 failed',
-      ],
-    });
+      ]),
+    );
 
     expect(await runCli('h1', '--symbol', 'SPX', '--date', '2026-11-12')).toBe(
       1,
@@ -363,13 +375,12 @@ describe('index-candle-history CLI', () => {
   });
 
   it('runs h2 as a dry run for one date: opens the database, hands over the symbol, the day, the spots folder and the UW key, prints the report without either secret', async () => {
-    runH2.mockResolvedValue({
-      exitCode: 0,
-      lines: [
+    runH2.mockImplementation(
+      streams(0, [
         `SPX 2026-09-15: would write 390 row(s) (${DATABASE_URL}, key ${UW_API_KEY})`,
         'DRY RUN: nothing written. Re-run with --apply to write.',
-      ],
-    });
+      ]),
+    );
 
     expect(
       await runCli(
@@ -390,6 +401,7 @@ describe('index-candle-history CLI', () => {
       spotsDir: '/data/spots',
       apply: false,
       apiKey: UW_API_KEY,
+      emit: expect.any(Function),
     });
     expect(printed(log)).toContain('would write 390 row(s)');
     expect(printed(log)).not.toContain('s3cret');
@@ -417,17 +429,17 @@ describe('index-candle-history CLI', () => {
       spotsDir: '/data/spots',
       apply: true,
       apiKey: UW_API_KEY,
+      emit: expect.any(Function),
     });
   });
 
   it('ends h2 with exit 1 and still prints the per-day report on stdout when a day was skipped or failed', async () => {
-    runH2.mockResolvedValue({
-      exitCode: 1,
-      lines: [
+    runH2.mockImplementation(
+      streams(1, [
         'SPX 2026-09-15: SKIPPED, rows left as they are: no price file SPX-2026-09-15-spots.json',
         'SPX h2 2026-09-15 to 2026-09-15: 1 day(s): 0 would write, 0 unchanged, 1 skipped, 0 failed',
-      ],
-    });
+      ]),
+    );
 
     expect(
       await runCli(
@@ -570,13 +582,12 @@ describe('index-candle-history CLI', () => {
 
   it('runs h4 as a dry run for one date: opens the database, hands over the symbol and the day, prints the report without the password, needs no UW key', async () => {
     delete process.env.UW_API_KEY;
-    runH4.mockResolvedValue({
-      exitCode: 0,
-      lines: [
+    runH4.mockImplementation(
+      streams(0, [
         `SPX 2026-09-15: would clip 4 row(s) (${DATABASE_URL})`,
         'DRY RUN: nothing written. Re-run with --apply to write.',
-      ],
-    });
+      ]),
+    );
 
     expect(await runCli('h4', '--symbol', 'SPX', '--date', '2026-09-15')).toBe(
       0,
@@ -587,6 +598,7 @@ describe('index-candle-history CLI', () => {
       symbol: 'SPX',
       date: '2026-09-15',
       apply: false,
+      emit: expect.any(Function),
     });
     expect(printed(log)).toContain('would clip 4 row(s)');
     expect(printed(log)).not.toContain('s3cret');
@@ -601,17 +613,17 @@ describe('index-candle-history CLI', () => {
       symbol: 'NDX',
       date: null,
       apply: true,
+      emit: expect.any(Function),
     });
   });
 
   it('ends h4 with exit 1 and still prints the per-day report on stdout when a day was skipped or failed', async () => {
-    runH4.mockResolvedValue({
-      exitCode: 1,
-      lines: [
+    runH4.mockImplementation(
+      streams(1, [
         'SPX 2026-09-15: SKIPPED, rows left as they are: Schwab sent no $SPX daily candle for 2026-09-15',
         'SPX h4 2026-09-15 to 2026-09-15: 1 day(s): 0 would write, 0 unchanged, 1 skipped, 0 failed',
-      ],
-    });
+      ]),
+    );
 
     expect(await runCli('h4', '--symbol', 'SPX', '--date', '2026-09-15')).toBe(
       1,
@@ -693,13 +705,12 @@ describe('index-candle-history CLI', () => {
   });
 
   it('runs h5 as a dry run for one date: opens the database, hands over the ticker, the day as a one-day range and the UW key, prints the report without either secret', async () => {
-    runH5.mockResolvedValue({
-      exitCode: 0,
-      lines: [
+    runH5.mockImplementation(
+      streams(0, [
         `SPY 2026-10-13: would write 3 ETF bar(s) (${DATABASE_URL}, key ${UW_API_KEY})`,
         'DRY RUN: nothing written. Re-run with --apply to write.',
-      ],
-    });
+      ]),
+    );
 
     expect(await runCli('h5', '--ticker', 'SPY', '--date', '2026-10-13')).toBe(
       0,
@@ -712,6 +723,7 @@ describe('index-candle-history CLI', () => {
       to: '2026-10-13',
       apply: false,
       apiKey: UW_API_KEY,
+      emit: expect.any(Function),
     });
     expect(printed(log)).toContain('would write 3 ETF bar(s)');
     expect(printed(log)).not.toContain('s3cret');
@@ -740,17 +752,17 @@ describe('index-candle-history CLI', () => {
       to: '2026-10-16',
       apply: true,
       apiKey: UW_API_KEY,
+      emit: expect.any(Function),
     });
   });
 
   it('ends h5 with exit 1 and still prints the per-day report on stdout when a day failed', async () => {
-    runH5.mockResolvedValue({
-      exitCode: 1,
-      lines: [
+    runH5.mockImplementation(
+      streams(1, [
         'SPY 2026-10-13: FAILED, nothing written: UW sent no bars for SPY 2026-10-13',
         'SPY h5 2026-10-13 to 2026-10-13: 1 day(s): 0 would write, 0 unchanged, 1 failed',
-      ],
-    });
+      ]),
+    );
 
     expect(await runCli('h5', '--ticker', 'SPY', '--date', '2026-10-13')).toBe(
       1,
@@ -869,13 +881,12 @@ describe('index-candle-history CLI', () => {
 
   it('runs classify as a dry run: opens the database, hands over the symbol, prints the report without the password, needs no UW key', async () => {
     delete process.env.UW_API_KEY;
-    runClassify.mockResolvedValue({
-      exitCode: 0,
-      lines: [
+    runClassify.mockImplementation(
+      streams(0, [
         `SPX 2026-09-15: would label 5 row(s): etf_fit 3, etf_live 2 (${DATABASE_URL})`,
         'DRY RUN: nothing written. Re-run with --apply to write.',
-      ],
-    });
+      ]),
+    );
 
     expect(await runCli('classify', '--symbol', 'SPX')).toBe(0);
 
@@ -883,6 +894,7 @@ describe('index-candle-history CLI', () => {
     expect(runClassify).toHaveBeenCalledWith(SQL_HANDLE, {
       symbol: 'SPX',
       apply: false,
+      emit: expect.any(Function),
     });
     expect(printed(log)).toContain('would label 5 row(s)');
     expect(printed(log)).not.toContain('s3cret');
@@ -896,17 +908,17 @@ describe('index-candle-history CLI', () => {
     expect(runClassify).toHaveBeenCalledWith(SQL_HANDLE, {
       symbol: 'NDX',
       apply: true,
+      emit: expect.any(Function),
     });
   });
 
   it('ends classify with exit 1 and still prints the per-day report on stdout when a day failed', async () => {
-    runClassify.mockResolvedValue({
-      exitCode: 1,
-      lines: [
+    runClassify.mockImplementation(
+      streams(1, [
         'SPX 2026-09-15: FAILED, nothing was written: ENOSPC',
         'SPX classify 2026-09-15 to 2026-09-15: 1 day(s): 0 labelled, 0 unchanged, 1 failed',
-      ],
-    });
+      ]),
+    );
 
     expect(await runCli('classify', '--symbol', 'SPX', '--apply')).toBe(1);
 
@@ -1033,4 +1045,139 @@ describe('index-candle-history CLI', () => {
       expect.stringContaining('changed-days aborted: x.manifest.json'),
     );
   });
+});
+
+describe('index-candle-history CLI, output as a run goes', () => {
+  const STEPS = [
+    ['h1', runH1, ['--symbol', 'SPX', '--date', '2026-11-12', '--apply']],
+    [
+      'h2',
+      runH2,
+      ['--symbol', 'SPX', '--all', '--spots', '/data/spots', '--apply'],
+    ],
+    ['h4', runH4, ['--symbol', 'SPX', '--all', '--apply']],
+    ['h5', runH5, ['--ticker', 'SPY', '--date', '2026-10-13', '--apply']],
+    ['classify', runClassify, ['--symbol', 'SPX', '--apply']],
+  ] as const;
+  const DAY_LINES = [
+    'SPX 2026-11-05: wrote 390 row(s)',
+    '  manifest /h/SPX-2026-11-05.manifest.json',
+  ];
+  const STOP_LINES = [
+    'Stopped before 2026-11-06: Refusing 2026-11-06: on or after the switch floor 2026-11-06.',
+    'Not run: 2026-11-06',
+  ];
+
+  it.each(STEPS)(
+    'puts the days %s finished on stdout and the guard stop on stderr, exit 3',
+    async (command, runner, argv) => {
+      runner.mockImplementation(
+        streams(3, [...DAY_LINES, ...STOP_LINES], DAY_LINES.length),
+      );
+
+      expect(await runCli(command, ...argv)).toBe(3);
+
+      expect(printed(log)).toBe(DAY_LINES.join('\n'));
+      expect(error.mock.calls.map((c) => String(c[0]))).toEqual(STOP_LINES);
+    },
+  );
+
+  it.each(STEPS)(
+    'puts the days %s finished on stdout and the stop on stderr when a failed day makes it exit 1',
+    async (command, runner, argv) => {
+      runner.mockImplementation(
+        streams(1, [...DAY_LINES, ...STOP_LINES], DAY_LINES.length),
+      );
+
+      expect(await runCli(command, ...argv)).toBe(1);
+
+      expect(printed(log)).toBe(DAY_LINES.join('\n'));
+      expect(error.mock.calls.map((c) => String(c[0]))).toEqual(STOP_LINES);
+    },
+  );
+
+  it.each(STEPS)(
+    'puts a refusal %s made before any day on stderr alone, and prints each line once',
+    async (command, runner, argv) => {
+      runner.mockResolvedValue({ exitCode: 3, lines: STOP_LINES });
+
+      expect(await runCli(command, ...argv)).toBe(3);
+
+      expect(log).not.toHaveBeenCalled();
+      expect(error.mock.calls.map((c) => String(c[0]))).toEqual(STOP_LINES);
+    },
+  );
+
+  it.each(STEPS)(
+    'puts a failure %s makes before any day on stderr, not stdout',
+    async (command, runner, argv) => {
+      const failure = [
+        "Cannot load Schwab's daily range: no token",
+        'Nothing was written.',
+      ];
+      runner.mockResolvedValue({ exitCode: 1, lines: failure });
+
+      expect(await runCli(command, ...argv)).toBe(1);
+
+      expect(log).not.toHaveBeenCalled();
+      expect(error.mock.calls.map((c) => String(c[0]))).toEqual(failure);
+    },
+  );
+
+  it.each(STEPS)(
+    'has already printed the day %s finished when the run then throws, and says it aborted on stderr',
+    async (command, runner, argv) => {
+      runner.mockImplementation(
+        async (_sql: unknown, options: { emit?: (b: string[]) => void }) => {
+          options.emit?.(DAY_LINES);
+          throw new Error(`the floor read failed at ${DATABASE_URL}`);
+        },
+      );
+
+      expect(await runCli(command, ...argv)).toBe(1);
+
+      expect(printed(log)).toBe(DAY_LINES.join('\n'));
+      const err = error.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(err).toContain(`${command} aborted: the floor read failed`);
+      expect(err).not.toContain('s3cret');
+    },
+  );
+
+  it.each(STEPS)(
+    'redacts the password and the UW key in a line %s emits and in one it leaves for stderr',
+    async (command, runner, argv) => {
+      runner.mockImplementation(
+        streams(
+          3,
+          [
+            `emitted (${DATABASE_URL}, ${UW_API_KEY})`,
+            `stopped (${DATABASE_URL}, ${UW_API_KEY})`,
+          ],
+          1,
+        ),
+      );
+
+      await runCli(command, ...argv);
+
+      const shown = [
+        printed(log),
+        ...error.mock.calls.map((c) => String(c[0])),
+      ].join('\n');
+      expect(shown).toContain('emitted (');
+      expect(shown).toContain('stopped (');
+      expect(shown).not.toContain('s3cret');
+      expect(shown).not.toContain(UW_API_KEY);
+    },
+  );
+
+  it.each(STEPS)(
+    'gives %s a function to hand its lines to as it goes',
+    async (command, runner, argv) => {
+      await runCli(command, ...argv);
+
+      expect(runner).toHaveBeenCalledTimes(1);
+      const options = runner.mock.calls[0]?.[1] as Record<string, unknown>;
+      expect(typeof options.emit).toBe('function');
+    },
+  );
 });

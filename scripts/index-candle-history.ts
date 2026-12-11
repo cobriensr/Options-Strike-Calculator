@@ -107,7 +107,19 @@
  * A run already undone is not undone again (--apply refuses, exit 3): its backup
  * would overwrite what the day has had done to it since.
  * `changed-days` lists the days with a committed run (an undone day stays on
- * it), then a NOTE line for runs that never committed.
+ * it) and the days of runs that never committed and were not undone (they may
+ * have written), then a NOTE line naming those runs' manifests.
+ *
+ * A re-run of a day that plans nothing to write also looks for such a run, which
+ * a plain "nothing to write" would hide (`h1`, `h2`, `h4`, `h5`, per day;
+ * `classify`, for the days outside its plan): the day is named STRANDED with the
+ * manifest and its `undo` command, and the run is exit 1, dry run or not. After
+ * the undo, run the day again.
+ *
+ * `h1`, `h2`, `h4`, `h5` and `classify` print each day's lines, and the
+ * summary, as it finishes, on stdout whatever the exit code, so a run that is
+ * stopped or killed has already shown every day it wrote and its manifest. A
+ * guard's refusal, a stop between days and a bad range go to stderr.
  *
  * Guards, with no flag to lift them: no write 08:15-15:30 CT on a weekday (an
  * `h2`, `h4` or `h5` dry run is refused then too, for its UW or Schwab calls; a
@@ -161,6 +173,8 @@ import {
   changedDaysLines,
   historyBackupDir,
   runUndo,
+  type CommandResult,
+  type EmitLines,
 } from './_lib/index-candle-history.js';
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -175,6 +189,28 @@ function print(lines: readonly string[], toStdout: boolean): void {
   }
 }
 
+/**
+ * Run a step that reports as it goes (`h1`, `h2`, `h4`, `h5`, `classify`) and
+ * print what it says. Each finished day's lines and the summary reach `emit`
+ * the moment they are final and go to stdout then, whatever the exit code, so a
+ * run that a guard stops, or that dies, has already shown every day it
+ * finished, with its manifest. What the result holds beyond the emitted lines
+ * (a refusal before the run, a stop between days, a failure to start, the
+ * reason a bad range is exit 2) was never emitted and goes to stderr. The
+ * emitted lines are always the start of `lines`, so the rest is what is left.
+ */
+async function runStreaming(
+  run: (emit: EmitLines) => Promise<CommandResult>,
+): Promise<number> {
+  let streamed = 0;
+  const { exitCode, lines } = await run((batch) => {
+    streamed += batch.length;
+    print(batch, true);
+  });
+  print(lines.slice(streamed), false);
+  return exitCode;
+}
+
 async function runH1Command(args: HistoryArgs): Promise<number> {
   if (!databaseUrl) {
     console.error('Missing DATABASE_URL (run with --env-file=.env.local)');
@@ -182,15 +218,15 @@ async function runH1Command(args: HistoryArgs): Promise<number> {
   }
   // The parser guarantees a symbol and either --date or the --from/--to pair.
   const from = (args.date ?? args.from) as string;
-  const { exitCode, lines } = await runH1(neon(databaseUrl), {
-    symbol: args.symbol as StoredSymbol,
-    from,
-    to: (args.date ?? args.to) as string,
-    apply: args.apply,
-  });
-  // The per-day report of a run that ended with a failed day is output too.
-  print(lines, exitCode === EXIT_OK || exitCode === EXIT_FAILED);
-  return exitCode;
+  return runStreaming((emit) =>
+    runH1(neon(databaseUrl), {
+      symbol: args.symbol as StoredSymbol,
+      from,
+      to: (args.date ?? args.to) as string,
+      apply: args.apply,
+      emit,
+    }),
+  );
 }
 
 async function runH2Command(args: HistoryArgs): Promise<number> {
@@ -203,16 +239,16 @@ async function runH2Command(args: HistoryArgs): Promise<number> {
     return EXIT_FAILED;
   }
   // The parser guarantees a symbol, a spots folder, and --date or --all.
-  const { exitCode, lines } = await runH2(neon(databaseUrl), {
-    symbol: args.symbol as StoredSymbol,
-    date: args.all ? null : args.date,
-    spotsDir: args.spots as string,
-    apply: args.apply,
-    apiKey: uwKey,
-  });
-  // The per-day report of a run that ended with a skipped or failed day is output too.
-  print(lines, exitCode === EXIT_OK || exitCode === EXIT_FAILED);
-  return exitCode;
+  return runStreaming((emit) =>
+    runH2(neon(databaseUrl), {
+      symbol: args.symbol as StoredSymbol,
+      date: args.all ? null : args.date,
+      spotsDir: args.spots as string,
+      apply: args.apply,
+      apiKey: uwKey,
+      emit,
+    }),
+  );
 }
 
 async function runH2DaysCommand(args: HistoryArgs): Promise<number> {
@@ -236,14 +272,14 @@ async function runH4Command(args: HistoryArgs): Promise<number> {
   // The parser guarantees a symbol, and --date or --all (never both, so --all
   // leaves the date null). The Schwab settings are read by the run itself,
   // which names what is missing.
-  const { exitCode, lines } = await runH4(neon(databaseUrl), {
-    symbol: args.symbol as StoredSymbol,
-    date: args.date,
-    apply: args.apply,
-  });
-  // The per-day report of a run that ended with a skipped or failed day is output too.
-  print(lines, exitCode === EXIT_OK || exitCode === EXIT_FAILED);
-  return exitCode;
+  return runStreaming((emit) =>
+    runH4(neon(databaseUrl), {
+      symbol: args.symbol as StoredSymbol,
+      date: args.date,
+      apply: args.apply,
+      emit,
+    }),
+  );
 }
 
 async function runH5Command(args: HistoryArgs): Promise<number> {
@@ -256,16 +292,16 @@ async function runH5Command(args: HistoryArgs): Promise<number> {
     return EXIT_FAILED;
   }
   // The parser guarantees a ticker and either --date or the --from/--to pair.
-  const { exitCode, lines } = await runH5(neon(databaseUrl), {
-    ticker: args.ticker as 'SPY' | 'QQQ',
-    from: (args.date ?? args.from) as string,
-    to: (args.date ?? args.to) as string,
-    apply: args.apply,
-    apiKey: uwKey,
-  });
-  // The per-day report of a run that ended with a failed day is output too.
-  print(lines, exitCode === EXIT_OK || exitCode === EXIT_FAILED);
-  return exitCode;
+  return runStreaming((emit) =>
+    runH5(neon(databaseUrl), {
+      ticker: args.ticker as 'SPY' | 'QQQ',
+      from: (args.date ?? args.from) as string,
+      to: (args.date ?? args.to) as string,
+      apply: args.apply,
+      apiKey: uwKey,
+      emit,
+    }),
+  );
 }
 
 async function runH5DaysCommand(): Promise<number> {
@@ -284,13 +320,13 @@ async function runClassifyCommand(args: HistoryArgs): Promise<number> {
     return EXIT_FAILED;
   }
   // The parser guarantees a symbol.
-  const { exitCode, lines } = await runClassify(neon(databaseUrl), {
-    symbol: args.symbol as StoredSymbol,
-    apply: args.apply,
-  });
-  // The per-day report of a run that ended with a failed day is output too.
-  print(lines, exitCode === EXIT_OK || exitCode === EXIT_FAILED);
-  return exitCode;
+  return runStreaming((emit) =>
+    runClassify(neon(databaseUrl), {
+      symbol: args.symbol as StoredSymbol,
+      apply: args.apply,
+      emit,
+    }),
+  );
 }
 
 async function runChangedDays(args: HistoryArgs): Promise<number> {
