@@ -127,8 +127,10 @@ test.describe('Panels on a phone', () => {
  * while the market is open, so it needs a fixture the tests above don't have:
  * quotes, both GEXBot views it reads, and a clock inside a regular session.
  * The abort-everything route keeps every other call failing like an
- * unreachable backend, the section's other tiles included. The dev server
- * counts as an owner (`getAccessMode`), so no cookie is set.
+ * unreachable backend, the section's other tiles included: `/api/positions`
+ * too, so the ladder reads "Open positions unavailable" and keeps its
+ * candidates. The CSV tests answer it instead. The dev server counts as an
+ * owner (`getAccessMode`), so no cookie is set.
  */
 
 /**
@@ -233,6 +235,64 @@ async function stubLadderApis(page: Page) {
   });
 }
 
+/**
+ * `GET /api/positions?readonly=1` answered from today's paperMoney CSV: the
+ * body `handleReadonlyFetch` sends (api/positions.ts), with the legs the
+ * ladder's hook parses (`putCall`, `strike`, `expiration`, `quantity`) and the
+ * fields around them. A short call at 6830 and a short put at 6740, both
+ * expiring on the pinned date, sit on the ladder's busiest rows: 6830 holds
+ * State major call and 6740 two levels. With the source line, the header
+ * becomes its longest.
+ */
+const CSV_POSITIONS = {
+  positions: {
+    summary: 'Short SPX 6830 call and 6740 put expiring today.',
+    legs: [
+      {
+        putCall: 'CALL',
+        symbol: 'SPXW20260624C06830',
+        strike: 6830,
+        expiration: '2026-06-24',
+        quantity: -1,
+        averagePrice: 2.1,
+        marketValue: -180,
+      },
+      {
+        putCall: 'PUT',
+        symbol: 'SPXW20260624P06740',
+        strike: 6740,
+        expiration: '2026-06-24',
+        quantity: -1,
+        averagePrice: 1.9,
+        marketValue: -160,
+      },
+    ],
+    spreads: [],
+    stats: {
+      totalSpreads: 0,
+      callSpreads: 0,
+      putSpreads: 0,
+      netDelta: 0,
+      netTheta: 0,
+      netGamma: 0,
+      totalCredit: 0,
+      currentValue: 0,
+      unrealizedPnl: 0,
+    },
+  },
+  saved: false,
+  fetchTime: '10:15',
+  source: 'paperMoney',
+};
+
+/** A control is laid out and at least 44 px tall: a phone's touch target. */
+async function expectTouchTarget(control: Locator) {
+  await expect(control).toBeVisible();
+  const box = await control.boundingBox();
+  expect(box, 'control laid out').not.toBeNull();
+  if (box) expect(box.height).toBeGreaterThanOrEqual(44);
+}
+
 /** The card's own right edge is inside a viewport `width` px wide. */
 async function expectInsideViewport(card: Locator, width: number) {
   const box = await card.boundingBox();
@@ -261,11 +321,13 @@ test.describe('The level ladder on a phone', () => {
     await page.clock.setFixedTime(new Date(OPEN_SESSION_NOW));
   });
 
-  for (const { width, height, device } of [
+  const PHONES = [
     { width: 375, height: 812, device: 'iPhone X' },
     { width: 320, height: 640, device: 'iPhone SE' },
-  ]) {
-    test(`stays inside its card at ${width}px (${device}) with every level, both candidates and an edge line`, async ({
+  ];
+
+  for (const { width, height, device } of PHONES) {
+    test(`stays inside its card at ${width}px (${device}) with every level, both candidates, an edge line, the unavailable line and the refresh button`, async ({
       page,
     }) => {
       await page.setViewportSize({ width, height });
@@ -321,8 +383,68 @@ test.describe('The level ladder on a phone', () => {
       await expect(edgeBelow).toContainText(
         'Classic major negative · OI 6,700',
       );
+      // /api/positions is aborted here, so the hook reports a failed read: the
+      // line and the button are laid out, the button a 44 px touch target
+      await expect(
+        page.getByTestId('level-ladder-positions-unavailable'),
+      ).toBeVisible();
+      await expectTouchTarget(
+        ladder.getByRole('button', { name: 'Refresh positions' }),
+      );
       // The state above still rests on the calculator's SPX override
       await expect(spxPrice).toHaveValue(spxHeld);
+
+      await expectInsideViewport(ladder, width);
+      await expectNothingPastRightEdge(ladder);
+      await expectNoSidewaysScroll(page);
+    });
+  }
+
+  // The open positions replace the candidates, and the header names the
+  // source: its longest form. The calculator's SPX needs no override here,
+  // because no candidate is shown.
+  for (const { width, height, device } of PHONES) {
+    test(`stays inside its card at ${width}px (${device}) with open positions from a paperMoney CSV`, async ({
+      page,
+    }) => {
+      await page.route('**/api/positions**', (route) =>
+        route.fulfill({ json: CSV_POSITIONS }),
+      );
+      await page.setViewportSize({ width, height });
+      await page.goto('/');
+
+      const ladder = page.getByRole('group', {
+        name: 'Level Ladder',
+        exact: true,
+      });
+      await expect(ladder).toBeVisible({ timeout: 15000 });
+      await expect(page.getByTestId('level-ladder-header')).toContainText(
+        'spot 6,790.0 · levels 09:59 CT · paperMoney CSV · 10:15 CT',
+      );
+
+      // Both open strikes, each on its row with its odds; no candidate left
+      const callRow = ladder
+        .getByRole('listitem')
+        .filter({ hasText: 'OPEN · SHORT CALL' });
+      const putRow = ladder
+        .getByRole('listitem')
+        .filter({ hasText: 'OPEN · SHORT PUT' });
+      await expect(callRow).toBeVisible();
+      await expect(callRow).toContainText('State major call');
+      await expect(putRow).toBeVisible();
+      await expect(putRow).toContainText('State major put');
+      await expect(putRow).toContainText('Classic major negative · volume');
+      await expect(
+        putRow.getByText(/σ · touch .+ · finish beyond /),
+      ).toBeVisible();
+      await expect(ladder.getByText(/CANDIDATE/)).toHaveCount(0);
+      // A good read: the answer is on screen, and no unavailable line
+      await expect(
+        page.getByTestId('level-ladder-positions-unavailable'),
+      ).toHaveCount(0);
+      await expectTouchTarget(
+        ladder.getByRole('button', { name: 'Refresh positions' }),
+      );
 
       await expectInsideViewport(ladder, width);
       await expectNothingPastRightEdge(ladder);

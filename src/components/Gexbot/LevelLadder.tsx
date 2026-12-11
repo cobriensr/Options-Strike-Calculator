@@ -434,7 +434,7 @@ function LevelLadderInner({
           <button
             type="button"
             onClick={() => open.refresh()}
-            className="border-edge-strong bg-surface-alt text-secondary hover:text-primary ml-auto min-h-[44px] shrink-0 cursor-pointer rounded-md border px-3 font-sans text-[10px] font-medium transition-colors sm:min-h-0 sm:py-0.5"
+            className="border-edge-strong bg-surface-alt text-secondary hover:text-primary ml-auto min-h-[44px] shrink-0 cursor-pointer rounded-md border px-3 font-sans text-[10px] font-medium transition-colors lg:min-h-0 lg:py-0.5"
           >
             Refresh positions
           </button>
@@ -466,13 +466,21 @@ function LevelLadderInner({
         </div>
       )}
 
-      {showOpen && open.unavailable && (
-        <div
-          role="status"
-          data-testid="level-ladder-positions-unavailable"
-          className="text-tertiary border-b border-white/5 px-3 py-1.5 text-[10px]"
-        >
-          Open positions unavailable
+      {/*
+        The live region is in the page for as long as the gate is on, and only
+        the line mounts inside it: a region that appears together with its text
+        is not reliably announced. Empty, it has no box and no border.
+      */}
+      {showOpen && (
+        <div role="status" aria-live="polite" aria-atomic="true">
+          {open.unavailable && (
+            <div
+              data-testid="level-ladder-positions-unavailable"
+              className="text-tertiary border-b border-white/5 px-3 py-1.5 text-[10px]"
+            >
+              Open positions unavailable
+            </div>
+          )}
         </div>
       )}
 

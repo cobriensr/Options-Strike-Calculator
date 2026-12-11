@@ -875,10 +875,53 @@ describe('<LevelLadder> open positions', () => {
       );
     });
 
-    it('is a polite status, so a screen reader hears that the legs may be stale', () => {
-      positions({ unavailable: true });
+    it('is announced by a polite status region that is already in the page when the line appears', () => {
+      // A live region that mounts together with its text is not reliably
+      // announced, so the region stays for as long as the gate is on and only
+      // the line comes and goes inside it.
+      const good: Partial<UseOpenShortStrikesResult> = {
+        strikes: OPEN,
+        source: 'schwab',
+        fetchTime: '10:31',
+      };
+      positions(good);
+      const { rerender } = renderLadder();
+      const region = screen.getByRole('status');
+      expect(region).toHaveAttribute('aria-live', 'polite');
+      // Empty it takes no room and draws no border: it carries no styling.
+      expect(region).toBeEmptyDOMElement();
+      expect(region).not.toHaveAttribute('class');
+
+      // The ladder is memoized: a changed prop makes it read the hook again.
+      const again = (quotesFetchedAt: number) => (
+        <LevelLadder
+          marketOpen
+          isOwner
+          spxSpot={SPOT}
+          allDeltas={DELTAS}
+          quotesFetchedAt={quotesFetchedAt}
+          session="regular"
+        />
+      );
+      positions({ ...good, unavailable: true });
+      rerender(again(NOW - 4_000));
+      expect(screen.getByRole('status')).toBe(region);
+      expect(region).toHaveTextContent(UNAVAILABLE);
+      expect(screen.getByTestId('level-ladder-positions-unavailable')).toBe(
+        region.firstElementChild,
+      );
+
+      // And back: a good read empties the same region.
+      positions(good);
+      rerender(again(NOW - 3_000));
+      expect(screen.getByRole('status')).toBe(region);
+      expect(region).toBeEmptyDOMElement();
+    });
+
+    it('keeps the status region while the line is absent, so there is one to announce into', () => {
+      positions({ strikes: OPEN, source: 'schwab', fetchTime: '10:31' });
       renderLadder();
-      expect(screen.getByRole('status')).toHaveTextContent(UNAVAILABLE);
+      expect(screen.getAllByRole('status')).toHaveLength(1);
     });
 
     it('is absent while the latest read is good', () => {
@@ -925,10 +968,12 @@ describe('<LevelLadder> open positions', () => {
       expect(refresh).toHaveBeenCalledTimes(1);
     });
 
-    it('is at least 44 px tall on a phone and compact from sm up, with the page focus ring kept', () => {
+    it('is at least 44 px tall on a phone and compact from lg up, with the page focus ring kept', () => {
       renderLadder();
       const button = screen.getByRole('button', { name: 'Refresh positions' });
-      expect(button).toHaveClass('min-h-[44px]', 'sm:min-h-0');
+      expect(button).toHaveClass('min-h-[44px]', 'lg:min-h-0', 'lg:py-0.5');
+      // A phone in landscape is wider than sm and still wants the touch target.
+      expect(button.className).not.toMatch(/\bsm:min-h-0\b/);
       // The ring is the page's `button:focus-visible` rule; nothing may strip it.
       expect(button.className).not.toMatch(/outline-(none|hidden)/);
     });
@@ -989,6 +1034,8 @@ describe('<LevelLadder> open positions', () => {
       expect(screen.queryByText(UNAVAILABLE)).toBeNull();
       expect(refreshButton()).toBeNull();
       expect(screen.queryByRole('button')).toBeNull();
+      // The status region goes with the gate: no empty live region either.
+      expect(screen.queryByRole('status')).toBeNull();
     });
   });
 });
