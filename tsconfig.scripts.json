@@ -168,6 +168,8 @@
     "scripts/analyze-conviction-multileg-2026-12-09.ts",
     "scripts/index-candle-history.ts",
     "scripts/_lib/index-candle-history.ts",
+    "scripts/_lib/index-candle-history-args.ts",
+    "scripts/_lib/index-candle-history-args.test.ts",
     "scripts/_lib/index-candle-history.test.ts",
     "scripts/_lib/index-candle-history-cli.test.ts"
   ]
