@@ -1095,6 +1095,29 @@ describe('enrich-vega-spike-returns handler', () => {
         .filter((c) => sqlText(c).includes('UPDATE vega_spike_events'))
         .map((c) => c.slice(1));
 
+    it('reads and writes nothing for a ?date= request that cronGuard refuses: the date is no way past the auth check', async () => {
+      mockCronGuard.mockImplementation((_req, res) => {
+        res.status(401).json({ error: 'Unauthorized' });
+        return null;
+      });
+      fakeDb([spySpike(), qqqSpike()], DAY_CANDLES);
+
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          method: 'GET',
+          headers: { authorization: 'Bearer wrongsecret' },
+          query: { date: DAY } as never,
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(401);
+      expect(res._json).toEqual({ error: 'Unauthorized' });
+      expect(mockSql).not.toHaveBeenCalled();
+      expect(allUpdates()).toEqual([]);
+    });
+
     it('re-enriches every spike of a past date', async () => {
       fakeDb([spySpike(), qqqSpike()], DAY_CANDLES);
 

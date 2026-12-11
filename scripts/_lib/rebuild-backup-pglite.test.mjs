@@ -6,7 +6,8 @@
  * that re-check inside the transaction, and the restore. The statements run in
  * pglite (real Postgres in WASM) on tables built by the real migrations
  * (#9 training_features, #10 day_labels, #179 ws_gamma_setup_fires, #189
- * flow_regime_0dte_daily). day_embeddings needs pgvector, which pglite does not
+ * flow_regime_0dte_daily, #93 vega_spike_events, #96 its fwd_return_eod
+ * column). day_embeddings needs pgvector, which pglite does not
  * have, so its `::vector` cast is asserted on the SQL text instead.
  *
  * The client handed to the library is a neon-shaped wrapper over pglite that

@@ -866,6 +866,7 @@ describe('DST: gated crons reach the same ET window in both regimes', () => {
       'evaluate-round-trip', // inline timeCheck
       'wave2-confirmation', // inline timeCheck
       'build-features', // dynamicTimeCheck
+      'enrich-vega-spike-returns', // marketHours: false, dynamicTimeCheck (a ?date= re-run bypasses it)
       'fetch-vol-surface', // marketHours: false
       'archive-gexbot-eod', // marketHours: false
     ]) {
