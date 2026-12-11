@@ -111,6 +111,7 @@ import {
   planH1Day,
   runH1,
 } from './index-candle-h1.js';
+import { changedDays, runUndo } from './index-candle-history.js';
 
 type Sql = NeonQueryFunction<false, false>;
 
@@ -1435,6 +1436,237 @@ describe('runH1, a day that does not go through', () => {
       'FAILED, the day may be partly written: ENOSPC',
     );
     expect(text(out)).toContain('is not committed. Undo the day with: undo');
+  });
+});
+
+// ── A run that never committed ─────────────────────────────
+
+describe('runH1, a run killed before its commit', () => {
+  const RUN = { symbol: 'SPX', from: DAY, to: DAY, apply: true } as const;
+
+  /** A first run whose rows land and whose commit cannot be written: the manifest is left uncommitted. */
+  async function strandTheDay(): Promise<string> {
+    await seedMixedDay();
+    await seedEtf(DAY);
+    saveFile('SPX', DAY, candles(DAY));
+    mocks.failWrite = /\.manifest\.json\.tmp$/;
+    const first = await runH1(sql, RUN);
+    mocks.failWrite = null;
+    expect(first.exitCode).toBe(1);
+    expect(manifests()).toHaveLength(1);
+    expect(readManifest(manifests()[0] as string).committed).toBe(false);
+    return path.join(historyDir(), manifests()[0] as string);
+  }
+
+  it.each([true, false])(
+    'reports the day on a re-run as stranded, with the manifest and its undo, exit 1, and writes nothing else (apply %s)',
+    async (apply) => {
+      const file = await strandTheDay();
+      const rows = await stored();
+      const left = await footprint();
+
+      const out = await runH1(sql, { ...RUN, apply });
+
+      expect(out.exitCode).toBe(1);
+      expect(text(out)).toContain(
+        'SPX 2026-11-05 (saved file): nothing to write',
+      );
+      expect(text(out)).toContain(
+        'SPX 2026-11-05 (saved file): STRANDED: a run of this day never committed and was not undone, so it may have written',
+      );
+      expect(text(out)).toContain(
+        `manifest ${file} is not committed. Undo the day with: undo ${file} --apply`,
+      );
+      expect(text(out)).toContain(
+        '1 day(s): ' +
+          (apply ? '0 written' : '0 would write') +
+          ', 0 unchanged, 0 incomplete, 0 failed, 1 stranded',
+      );
+      expect(await stored()).toEqual(rows);
+      expect(await footprint()).toEqual(left);
+    },
+  );
+
+  it('is clean again after the manifest is undone and the day run again, and a third run says nothing to write', async () => {
+    const file = await strandTheDay();
+
+    const undone = await runUndo(sql, file, { apply: true });
+    expect(undone.exitCode).toBe(0);
+    // A backup's file name carries the clock to the millisecond.
+    at('2026-12-12T16:05:00Z');
+    const again = await runH1(sql, RUN);
+
+    expect(again.exitCode).toBe(0);
+    expect(text(again)).toContain('(saved file): wrote ');
+    expect(text(again)).not.toContain('STRANDED');
+    const third = await runH1(sql, RUN);
+    expect(third.exitCode).toBe(0);
+    expect(text(third)).toContain('nothing to write');
+    expect(text(third)).not.toContain('STRANDED');
+    expect(manifests()).toHaveLength(2);
+  });
+
+  it('does not call the day stranded after a rejected write, a re-run that writes and commits, and a third run', async () => {
+    await seedMixedDay();
+    await seedEtf(DAY);
+    saveFile('SPX', DAY, candles(DAY));
+    await pg.query(
+      'ALTER TABLE index_candles_1m ADD CONSTRAINT reject_close CHECK (close <> 7025) NOT VALID',
+    );
+    const first = await runH1(sql, RUN);
+    expect(first.exitCode).toBe(1);
+    expect(text(first)).toContain('FAILED, the day may be partly written');
+    await pg.query('ALTER TABLE index_candles_1m DROP CONSTRAINT reject_close');
+
+    at('2026-12-12T16:05:00Z'); // a backup's file name carries the clock
+    const second = await runH1(sql, RUN);
+    expect(second.exitCode).toBe(0);
+    expect(text(second)).toContain('(saved file): wrote ');
+
+    const third = await runH1(sql, RUN);
+    // The first manifest never committed, but the second came after it.
+    expect(third.exitCode).toBe(0);
+    expect(text(third)).toContain('nothing to write');
+    expect(text(third)).not.toContain('STRANDED');
+    expect(text(third)).toContain(
+      '1 day(s): 0 written, 1 unchanged, 0 incomplete, 0 failed',
+    );
+    expect(text(third)).not.toContain('stranded');
+    expect(manifests()).toHaveLength(2);
+  });
+
+  it('ends with exit 1, not 3, when a guard stops the run after a stranded day: the stop does not hide it', async () => {
+    const file = await strandTheDay();
+    // Floor reads: before the run, before day 1, before day 2.
+    let reads = 0;
+    const moving = Object.assign(
+      (strings: TemplateStringsArray, ...params: unknown[]) => {
+        if (strings.join('').includes('MIN(date)') && ++reads >= 3) {
+          return Promise.resolve([{ floor: DAY2 }]);
+        }
+        return (sql as unknown as (...a: unknown[]) => unknown)(
+          strings,
+          ...params,
+        );
+      },
+      sql,
+    ) as unknown as Sql;
+
+    const out = await runH1(moving, { ...RUN, to: DAY2, apply: false });
+
+    expect(out.exitCode).toBe(1);
+    expect(text(out)).toContain(`undo ${file} --apply`);
+    expect(text(out)).toMatch(/Stopped before 2026-11-06: Refusing 2026-11-06/);
+  });
+
+  it('lists the stranded day in changed-days, with the note', async () => {
+    const file = await strandTheDay();
+
+    const { days, uncommitted } = await changedDays(historyDir(), ['h1']);
+
+    expect(days).toEqual(new Map([['SPX', new Map([[DAY, ['h1']]])]]));
+    expect(uncommitted).toEqual([
+      { file, symbol: 'SPX', date: DAY, kind: 'h1' },
+    ]);
+  });
+
+  it('fails the day, naming the file, when a manifest cannot be read to look for a stranded run', async () => {
+    await seedEtf(DAY);
+    saveFile('SPX', DAY, candles(DAY));
+    expect((await runH1(sql, RUN)).exitCode).toBe(0);
+    writeFileSync(
+      path.join(historyDir(), 'torn.manifest.json'),
+      '{"version":1,',
+    );
+
+    // Nothing is left to write, and a torn manifest could be the run that stranded.
+    const out = await runH1(sql, { ...RUN, apply: false });
+
+    expect(out.exitCode).toBe(1);
+    expect(text(out)).toContain('FAILED, the manifests could not be read');
+    expect(text(out)).toContain('torn.manifest.json is not valid JSON');
+    expect(text(out)).toContain('0 incomplete, 1 failed');
+  });
+});
+
+describe('runH1, printing as it goes', () => {
+  const RUN = { symbol: 'SPX', from: DAY, to: DAY2, apply: true } as const;
+
+  async function seedTwoDays(): Promise<void> {
+    for (const day of [DAY, DAY2]) {
+      await seedEtf(day);
+      saveFile('SPX', day, candles(day));
+    }
+  }
+
+  it('hands every line of a finished run to emit once, in the order of the result', async () => {
+    await seedTwoDays();
+    const emitted: string[] = [];
+
+    const out = await runH1(sql, {
+      ...RUN,
+      emit: (batch) => emitted.push(...batch),
+    });
+
+    expect(out.exitCode).toBe(0);
+    expect(emitted).toEqual(out.lines);
+    expect(
+      emitted.filter((l) => l.includes('2026-11-05 (saved file)')),
+    ).toHaveLength(1);
+  });
+
+  it('has already printed day 1 when day 2 starts, and leaves the stop to the result', async () => {
+    await seedTwoDays();
+    const emitted: string[] = [];
+    // Floor reads: before the run, before day 1, before day 2. Day 2's is where
+    // the live cron's first day appears, and where this test looks at what was printed.
+    let reads = 0;
+    let printedBeforeDay2: string[] = [];
+    const moving = Object.assign(
+      (strings: TemplateStringsArray, ...params: unknown[]) => {
+        if (strings.join('').includes('MIN(date)') && ++reads === 3) {
+          printedBeforeDay2 = [...emitted];
+          return Promise.resolve([{ floor: '2026-11-06' }]);
+        }
+        return (sql as unknown as (...a: unknown[]) => unknown)(
+          strings,
+          ...params,
+        );
+      },
+      sql,
+    ) as unknown as Sql;
+
+    const out = await runH1(moving, {
+      ...RUN,
+      emit: (batch) => emitted.push(...batch),
+    });
+
+    expect(out.exitCode).toBe(3);
+    expect(printedBeforeDay2.join('\n')).toContain(
+      'SPX 2026-11-05 (saved file): wrote 390 row(s)',
+    );
+    // Same text, same order, each line once: what was printed leads the result.
+    expect(out.lines.slice(0, emitted.length)).toEqual(emitted);
+    // The stop is the result's own, for the caller to put on stderr.
+    expect(emitted.join('\n')).not.toContain('Stopped before');
+    expect(out.lines.slice(emitted.length).join('\n')).toMatch(
+      /Stopped before 2026-11-06: Refusing 2026-11-06[\s\S]*Not run: 2026-11-06/,
+    );
+  });
+
+  it('prints nothing for a refusal before the first day', async () => {
+    const emitted: string[] = [];
+
+    const out = await runH1(sql, {
+      ...RUN,
+      from: '2026-12-08',
+      to: '2026-12-09',
+      emit: (batch) => emitted.push(...batch),
+    });
+
+    expect(out.exitCode).toBe(3);
+    expect(emitted).toEqual([]);
+    expect(text(out)).toContain('Refusing 2026-12-09');
   });
 });
 

@@ -77,8 +77,12 @@ import {
   checkDates,
   commitManifest,
   historyGuard,
+  runLog,
   stoppedResult,
+  strandedCheck,
+  strandedTail,
   type CommandResult,
+  type EmitLines,
 } from './index-candle-history.js';
 import {
   SCHWAB_BASE,
@@ -471,6 +475,7 @@ type DayStatus =
   | 'written'
   | 'unchanged'
   | 'incomplete'
+  | 'stranded'
   | 'failed';
 
 interface DayResult {
@@ -544,9 +549,16 @@ async function runDay(input: DayInput): Promise<DayResult> {
   ];
 
   if (toWrite === 0) {
+    // Nothing to write is also what a day looks like after a run wrote it and
+    // died before its commit: look for that run.
+    const stranded = await strandedCheck('h1', symbol, day, head);
     return {
-      status: 'unchanged',
-      lines: [`${head}: nothing to write (${detail})`, ...extra],
+      status: stranded.status === 'clear' ? 'unchanged' : stranded.status,
+      lines: [
+        `${head}: nothing to write (${detail})`,
+        ...extra,
+        ...stranded.lines,
+      ],
     };
   }
   if (!apply) {
@@ -607,6 +619,8 @@ export interface H1Options {
   from: string;
   to: string;
   apply: boolean;
+  /** Takes each day's lines as the day finishes, then the summary (see `runLog`). */
+  emit?: EmitLines;
 }
 
 /** The trading days of the range, or the reason there are none. */
@@ -638,14 +652,23 @@ function daysOf(
  * refuse it; a day with none is fetched (saved to its file), a dry run
  * included, and refused in that window.
  * One day's failure (a bad file, a failed fetch, an incomplete day, a rejected
- * write) is listed and the run goes on: exit 1 at the end. Never rejects for a
- * day. A floor read rejected before a day ends the run with exit 1, the lines
- * so far, the reason and the days not run; one rejected before the run starts
- * propagates (nothing was done yet, and the CLI ends with exit 1).
+ * write) is listed and the run goes on: exit 1 at the end. A day that plans
+ * nothing to write looks for a stranded run of its own (`strandedCheck`: an h1
+ * manifest of the day that never committed and was not undone, with no later
+ * one): such a day is named with the manifest and its undo, counts as bad, and
+ * the run ends with exit 1, dry run or not. Never rejects for a day. A floor
+ * read rejected before a day ends the run with exit 1, the lines so far, the
+ * reason and the days not run; one rejected before the run starts propagates
+ * (nothing was done yet, and the CLI ends with exit 1).
+ *
+ * With `emit`, each day's lines and then the summary are handed to it as soon
+ * as they are final (`runLog`), so a run that is killed has printed the days it
+ * finished. The returned `lines` hold all of them, and a refusal or a stop
+ * after them.
  */
 export async function runH1(
   sql: Sql,
-  { symbol, from, to, apply }: H1Options,
+  { symbol, from, to, apply, emit }: H1Options,
 ): Promise<CommandResult> {
   const range = daysOf(from, to);
   if ('problem' in range) {
@@ -659,12 +682,13 @@ export async function runH1(
   if (refusal !== null) return stoppedResult([refusal]);
 
   const dir = schwabFilesDir();
-  const lines: string[] = [];
+  const { lines, report } = runLog(emit);
   const counts: Record<DayStatus, number> = {
     'would-write': 0,
     written: 0,
     unchanged: 0,
     incomplete: 0,
+    stranded: 0,
     failed: 0,
   };
   for (const [i, day] of days.entries()) {
@@ -705,7 +729,7 @@ export async function runH1(
           `Stopped before ${day}: ${stop}`,
           `Not run: ${days.slice(i).join(', ')}`,
         ],
-        counts.incomplete + counts.failed,
+        counts.incomplete + counts.stranded + counts.failed,
       );
     }
 
@@ -740,19 +764,22 @@ export async function runH1(
       }
     }
     counts[result.status]++;
-    lines.push(...result.lines);
+    // Printed now, not when the run returns: a run that is killed part-way has
+    // already shown every day it finished, manifest included.
+    report(result.lines);
   }
 
-  const bad = counts.incomplete + counts.failed;
-  lines.push(
+  const bad = counts.incomplete + counts.stranded + counts.failed;
+  report([
     `${symbol} h1 ${days[0]} to ${days.at(-1)}: ${days.length} day(s): ` +
       (apply
         ? `${counts.written} written, ${counts.unchanged} unchanged`
         : `${counts['would-write']} would write, ${counts.unchanged} unchanged`) +
-      `, ${counts.incomplete} incomplete, ${counts.failed} failed`,
-  );
-  if (!apply) {
-    lines.push('DRY RUN: nothing written. Re-run with --apply to write.');
-  }
+      `, ${counts.incomplete} incomplete, ${counts.failed} failed` +
+      strandedTail(counts.stranded),
+    ...(apply
+      ? []
+      : ['DRY RUN: nothing written. Re-run with --apply to write.']),
+  ]);
   return { exitCode: bad > 0 ? EXIT_FAILED : EXIT_OK, lines };
 }
