@@ -105,12 +105,12 @@ function makeStrike(strike: number, netGamma = 1e9): GexStrikeLevel {
 
 const BASE = [7100, 7110, 7120, 7130, 7140].map((s) => makeStrike(s));
 
-// Stable empty array reference for the "empty topFive" test. Passing an
-// inline `[]` from the render callback gives the hook a new array on every
-// render, which its useEffect dep-array treats as a change. The hook now
-// keeps an equal empty Set (see the empty-Set guard tests below), so that no
-// longer loops, but a test that breaks the guard would run away until V8
-// OOMs. Use this module-scope constant in tests instead.
+// One empty Top 5 for the gap cases, so each one reads as "the same gap". It
+// is not needed to stop a loop: an empty Top 5 returns before the hook sets
+// any state, so an inline `[]` (a new array, and a dep change, on every render)
+// cannot re-render the hook either. The bail-out that keeps an equal empty
+// `justEntered` is reached only by a non-empty Top 5 (see "an unchanged tick
+// leaves justEntered alone").
 const EMPTY_TOP_FIVE: GexStrikeLevel[] = [];
 
 /** One live, unmuted hook input; the default time is Wed 2026-04-22, 2:00 PM ET. */
@@ -123,6 +123,14 @@ const tick = (
   isLive: true,
   muted: false,
 });
+
+/** Mount the hook on its first input; `rerender` takes the next one. */
+const mount = (first: ReturnType<typeof tick>) =>
+  renderHook(
+    (props: Parameters<typeof useTopStrikesTracker>[0]) =>
+      useTopStrikesTracker(props),
+    { initialProps: first },
+  );
 
 // ── Lifecycle ─────────────────────────────────────────────
 
@@ -409,18 +417,6 @@ describe('useTopStrikesTracker', () => {
       expect(result.current.justEntered).toBe(first);
     });
 
-    it('keeps the same empty Set for an empty Top 5 given a new array', () => {
-      const { result, rerender } = renderHook(
-        (props: Parameters<typeof useTopStrikesTracker>[0]) =>
-          useTopStrikesTracker(props),
-        { initialProps: tick([]) },
-      );
-      const first = result.current.justEntered;
-
-      rerender(tick([]));
-      expect(result.current.justEntered).toBe(first);
-    });
-
     it('still sets NEW on a swap, then clears it on the next unchanged tick', () => {
       const swapped = [...BASE.slice(0, 4), makeStrike(7150)];
       const { result, rerender } = renderHook(
@@ -435,6 +431,49 @@ describe('useTopStrikesTracker', () => {
       // The same set again: the guard must not keep the stale non-empty Set.
       rerender(tick([...swapped], '2026-04-22T18:02:00Z'));
       expect(result.current.justEntered.size).toBe(0);
+    });
+  });
+
+  // Only a new snapshot changes the pills. `muted` and `isLive` are effect
+  // dependencies, so changing either re-runs the effect with the snapshot it
+  // has already read.
+  describe('only a new snapshot changes the pills', () => {
+    const T0 = '2026-04-22T18:00:00Z';
+    const T1 = '2026-04-22T18:01:00Z';
+    const SWAPPED = [...BASE.slice(0, 4), makeStrike(7150)];
+
+    it.each([
+      ['muting', { muted: true }],
+      ['leaving the live view', { isLive: false }],
+    ])(
+      'keeps NEW and the ANCHOR when %s re-runs it on the same snapshot',
+      (_label, change) => {
+        const { result, rerender } = mount(tick(BASE, T0));
+        rerender(tick(SWAPPED, T1));
+        expect([...result.current.justEntered]).toEqual([7150]);
+        const anchor = result.current.oldestStrike;
+        expect(anchor).not.toBeNull();
+        expect(startSpy).toHaveBeenCalledTimes(1);
+
+        // The strikes arrive in a new array, as a rebuilt `topFive` does.
+        rerender({ ...tick([...SWAPPED], T1), ...change });
+
+        expect([...result.current.justEntered]).toEqual([7150]);
+        expect(result.current.oldestStrike).toBe(anchor);
+        expect(startSpy).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('treats a swap under the same timestamp as a snapshot: NEW and one chime', () => {
+      // A scrub step puts the new minute in place before the strikes of that
+      // minute land, and a feed whose newest minute has not moved can still
+      // change its strikes.
+      const { result, rerender } = mount(tick(BASE, T0));
+
+      rerender(tick(SWAPPED, T0));
+
+      expect([...result.current.justEntered]).toEqual([7150]);
+      expect(startSpy).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -454,13 +493,6 @@ describe('useTopStrikesTracker', () => {
     // today's first capture, Wed 2026-04-22 9:30 AM ET.
     const YESTERDAY_CLOSE = '2026-04-21T19:59:00Z';
     const TODAY_OPEN = '2026-04-22T13:30:00Z';
-
-    const mount = (first: ReturnType<typeof tick>) =>
-      renderHook(
-        (props: Parameters<typeof useTopStrikesTracker>[0]) =>
-          useTopStrikesTracker(props),
-        { initialProps: first },
-      );
 
     it('set A, a gap, set A again: no chime, no NEW, the ANCHOR and first-seen times are kept', () => {
       const { result, rerender } = mount(tick(BASE, T0));
@@ -484,11 +516,15 @@ describe('useTopStrikesTracker', () => {
       const { result, rerender } = mount(tick(BASE, T0));
       rerender(tick(SWAPPED, T1));
       const anchor = result.current.oldestStrike;
+      const entered = result.current.justEntered;
       expect(anchor).not.toBeNull();
-      expect([...result.current.justEntered]).toEqual([7150]);
+      expect([...entered]).toEqual([7150]);
 
-      rerender(tick(EMPTY_TOP_FIVE, T2));
-      expect([...result.current.justEntered]).toEqual([7150]);
+      // A new empty array each tick: no state is set, so the very same Set
+      // comes back.
+      rerender(tick([], T2));
+      rerender(tick([], T3));
+      expect(result.current.justEntered).toBe(entered);
       expect(result.current.oldestStrike).toBe(anchor);
     });
 

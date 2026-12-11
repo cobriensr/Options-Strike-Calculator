@@ -1689,7 +1689,7 @@ describe.each([
   });
 
   // -- Resets that live in children and refs, read through what they show.
-  // Five feeds, one minute apart: the Top 5 changes membership on the third
+  // Five feeds, one minute apart: the Top 5 changes membership on the second
   // (so one strike has been in the set longer than the rest and is marked
   // Anchor), and spot climbs 2 pts a feed (a drift, which the bias summary
   // reports). The panel is re-rendered per feed by flipping marketOpen.
@@ -1697,12 +1697,11 @@ describe.each([
   const FEEDS = 5;
   const feedStrikes = (k: number) => {
     const price = 6880 + 2 * k;
-    // A..D stay; the fifth place is E for the first two feeds and F from the
-    // third on. The tracker stamps a newcomer with the timestamp the panel
-    // still holds in the render the data arrives in (it mirrors the feed one
-    // render late), so the change needs two feeds of history before it to
-    // leave the newcomer later than the rest.
-    const shifted = k >= 2;
+    // A..D stay; the fifth place is E for the first feed and F from the second
+    // on. The tracker dates each feed with the minute list of that same feed,
+    // so the first feed is the baseline and the change on the second already
+    // leaves F later than the rest.
+    const shifted = k >= 1;
     const fifth = shifted ? 10_000_000 : 60_000_000;
     const challenger = shifted ? 65_000_000 : 10_000_000;
     return [
@@ -1746,7 +1745,8 @@ describe.each([
 
     crossMidnight();
 
-    // Anchor, not New: New lags one render, which was already so.
+    // Anchor, not New: the change came on the second feed, and the three after
+    // it cleared NEW, so only the Anchor is left to show the reset.
     expect(screen.queryAllByText('Anchor')).toHaveLength(0);
   });
 

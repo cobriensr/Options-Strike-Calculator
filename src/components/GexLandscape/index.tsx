@@ -343,13 +343,22 @@ const GexLandscape = memo(function GexLandscape({
     [strikes],
   );
 
+  // The capture time the tracker dates `topFive` with. Not `timestamp`: that
+  // comes from `liveTimestamps`, which the mirror effect fills a commit after
+  // `strikes` change, so for one commit a new response's strikes sit beside the
+  // previous response's minute. The tracker would stamp each newcomer a poll
+  // early, then see the same strikes under the new minute, find nothing added
+  // and clear NEW. `timestamps` is the hook's own, from the response `strikes`
+  // came from. A scrub pin is the minute the scrubbed response was asked for.
+  const trackerTimestamp = scrubTimestamp ?? timestamps.at(-1) ?? null;
+
   // Track Top 5 composition across polls so the trader gets a chime on
   // any set change and can see which strike is the session anchor vs.
   // which one just entered. Reset the tracker on date change so a new
   // session starts with a clean slate.
   const { justEntered, oldestStrike } = useTopStrikesTracker({
     topFive,
-    timestamp,
+    timestamp: trackerTimestamp,
     isLive,
     muted: top5Muted,
     resetKey: selectedDate,

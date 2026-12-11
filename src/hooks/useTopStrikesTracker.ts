@@ -29,12 +29,21 @@
  *     session"). `resetKey` can't do this: it rolls at ET midnight, hours
  *     before the open, while yesterday's strikes are still showing.
  *   - Honors `muted` and `isLive` — historical scrubbing never chimes.
+ *   - Only a new snapshot changes the pills. A re-run with the same strikes
+ *     and the same `timestamp` (the user muted the chime, or the panel went
+ *     from live to closed) leaves `justEntered` and `oldestStrike` alone, so
+ *     NEW stays up until the next snapshot.
  *   - Resets all state when `resetKey` changes (pass `selectedDate` so
  *     scrubbing to a different day starts fresh).
  *   - Returns `justEntered` (strikes added this tick, for NEW pills) and
  *     `oldestStrike` (min-firstSeenAt, for the ANCHOR pill). Both are
  *     null / empty when the set is still at its session baseline — a
  *     single distinct "oldest" only surfaces once drift has occurred.
+ *
+ * The caller must hand in a `timestamp` that belongs to the same response as
+ * `topFive`. A timestamp that lags the strikes by a render dates a newcomer a
+ * poll early, and the re-run once the timestamp catches up finds nothing
+ * added and clears NEW.
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -44,7 +53,7 @@ import { getETDateStr } from '../utils/timezone';
 export interface UseTopStrikesTrackerInput {
   /** Current Top 5 (caller computes; order doesn't matter for this hook). */
   topFive: GexStrikeLevel[];
-  /** ISO timestamp of the active snapshot. */
+  /** ISO timestamp of the snapshot `topFive` came from, never an older one. */
   timestamp: string | null;
   /** False during historical scrub — suppresses the chime. */
   isLive: boolean;
@@ -98,6 +107,15 @@ function playTopStrikeChime(): void {
   }
 }
 
+/** True when both sets hold the same strikes. */
+function sameStrikes(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
+  if (a.size !== b.size) return false;
+  for (const strike of b) {
+    if (!a.has(strike)) return false;
+  }
+  return true;
+}
+
 export function useTopStrikesTracker(
   input: UseTopStrikesTrackerInput,
 ): UseTopStrikesTrackerReturn {
@@ -111,6 +129,8 @@ export function useTopStrikesTracker(
   // ET date of the last snapshot that was tracked (one with strikes); null
   // until there is one.
   const trackedDateRef = useRef<string | null>(null);
+  // Timestamp of the snapshot `prevSetRef` was read from; null with it.
+  const trackedTimestampRef = useRef<string | null>(null);
 
   const [justEntered, setJustEntered] = useState<Set<number>>(() => new Set());
   const [oldestStrike, setOldestStrike] = useState<number | null>(null);
@@ -120,6 +140,7 @@ export function useTopStrikesTracker(
   useEffect(() => {
     firstSeenRef.current = new Map();
     prevSetRef.current = null;
+    trackedTimestampRef.current = null;
     setJustEntered(new Set());
     setOldestStrike(null);
   }, [resetKey]);
@@ -134,6 +155,23 @@ export function useTopStrikesTracker(
     // five NEW pills, and every first-seen time restarted (the ANCHOR lost).
     if (topFive.length === 0) return;
 
+    const currentSet = new Set(topFive.map((s) => s.strike));
+
+    // Only a new snapshot changes the pills. `muted` and `isLive` are in the
+    // dependencies, so a click on mute re-runs this with the snapshot it has
+    // already read: nothing was added, and the NEW pills would be cleared the
+    // moment they showed. The strikes are compared as well as the timestamp,
+    // because a scrub step changes the strikes a beat after it changes the
+    // timestamp, and that second run is a snapshot.
+    const trackedSet = prevSetRef.current;
+    if (
+      trackedSet !== null &&
+      timestamp === trackedTimestampRef.current &&
+      sameStrikes(trackedSet, currentSet)
+    ) {
+      return;
+    }
+
     // A new ET trading date is a new baseline, as a `resetKey` change is.
     const snapDate = getETDateStr(new Date(snapMs));
     if (snapDate !== trackedDateRef.current) {
@@ -141,8 +179,6 @@ export function useTopStrikesTracker(
       prevSetRef.current = null;
       trackedDateRef.current = snapDate;
     }
-
-    const currentSet = new Set(topFive.map((s) => s.strike));
 
     // Prune strikes that left — unbounded growth would otherwise retain
     // every strike ever seen across a multi-hour session.
@@ -183,6 +219,7 @@ export function useTopStrikesTracker(
     const setChanged = added.size > 0;
 
     prevSetRef.current = currentSet;
+    trackedTimestampRef.current = timestamp;
 
     // Never replace an empty Set with another empty one: a new reference
     // re-renders the panel, which hands this hook a `topFive` with a new

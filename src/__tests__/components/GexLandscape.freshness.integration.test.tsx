@@ -14,6 +14,10 @@
  *   3. A scrub's age never reads as live, and a session edge refetches.
  *   4. The last session's strikes, held across the open, are gone on the
  *      render of the flip, before the refetch lands.
+ *   5. The Top 5 pills. The panel mirrors the capture minutes into state one
+ *      commit after the strikes arrive, so the tracker once saw each poll's
+ *      new strikes under the previous poll's minute, then again under the new
+ *      one: NEW never showed and ANCHOR landed late or on the wrong strike.
  */
 
 import { Profiler } from 'react';
@@ -26,6 +30,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import GexLandscape from '../../components/GexLandscape';
 import { CollapseAllContext } from '../../components/collapse-context';
@@ -339,5 +344,255 @@ describe('GexLandscape with the real data hook: it settles', () => {
       container.remove();
       env.IS_REACT_ACT_ENVIRONMENT = priorActEnv;
     }
+  });
+});
+
+// The NEW and ANCHOR pills, through the real panel and the real data hook. Poll
+// k is answered at NOW + k minutes, so the clock, the capture time and the
+// minute list move together, as they do live.
+describe('GexLandscape with the real data hook: the Top 5 pills', () => {
+  const minuteAt = (k: number) => new Date(NOW + k * MIN).toISOString();
+  const PILL_STRIKES = [5980, 5985, 5990, 5995, 6000, 6005, 6010, 6015, 6020];
+
+  // |net gamma| by strike. A's Top 5 is 6020, 6015, 5980, 5985, 6010.
+  const GAMMA_A: Record<number, number> = {
+    5980: -3000,
+    5985: -2500,
+    5990: -1000,
+    5995: -500,
+    6000: 400,
+    6005: 900,
+    6010: 2000,
+    6015: 3500,
+    6020: 4500,
+  };
+  // B: 5990 enters with the largest |gamma| of all (ANCHOR ties once went to
+  // the strike first in rank order), and 6010 drops out.
+  const GAMMA_B: Record<number, number> = { ...GAMMA_A, 5990: -5000 };
+  // C: 6005 enters, and 5985 drops out.
+  const GAMMA_C: Record<number, number> = { ...GAMMA_B, 6005: 2600 };
+  // The strikes still in the Top 5 that were there from A on.
+  const HELD_FROM_A_TO_B = [5980, 5985, 6015, 6020];
+  const HELD_FROM_A_TO_C = [5980, 6015, 6020];
+
+  /** A live reply for poll `k` with `gamma` per strike. */
+  function reply(k: number, gamma: Record<number, number>) {
+    return body({
+      asOf: minuteAt(k),
+      availableMinutes: [minuteAt(k - 2), minuteAt(k - 1), minuteAt(k)],
+      data: {
+        spot: 6000,
+        strikes: PILL_STRIKES.map((s) => row(s, gamma[s]!)),
+      },
+    });
+  }
+
+  /** The reply while a panel has no usable capture: no strikes, minutes kept. */
+  function noSlot(k: number) {
+    return {
+      marketOpen: true,
+      asOf: null,
+      data: null,
+      reason: 'no_slot',
+      availableMinutes: [minuteAt(k - 2), minuteAt(k - 1), minuteAt(k)],
+    };
+  }
+
+  let chimes = 0;
+  let next: (url: string) => unknown;
+
+  beforeEach(() => {
+    chimes = 0;
+    window.localStorage.clear();
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    vi.setSystemTime(NOW);
+    // The chime is one `start()` on the oscillator of a fresh AudioContext.
+    class CountingAudioContext {
+      currentTime = 0;
+      destination = {};
+      createOscillator() {
+        return {
+          type: '',
+          connect() {},
+          frequency: { setValueAtTime() {} },
+          start() {
+            chimes += 1;
+          },
+          stop() {},
+        };
+      }
+      createGain() {
+        return { connect() {}, gain: { value: 0 } };
+      }
+    }
+    vi.stubGlobal('AudioContext', CountingAudioContext);
+    stubFetch((url) => jsonResponse(next(url)));
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** The capture-minute select; absent until the first minutes are mirrored. */
+  const mirroredMinute = () =>
+    (screen.queryByRole('combobox') as HTMLSelectElement | null)?.value;
+  const top5Panel = () => screen.getByRole('tabpanel', { name: 'Top 5 GEX' });
+  /** The strikes carrying a pill, read off the Top 5 table. */
+  const pilled = (pill: 'New' | 'Anchor'): number[] =>
+    within(top5Panel())
+      .queryAllByText(pill)
+      .map((el) => {
+        const label =
+          el.closest('[role="listitem"]')?.querySelector('span')?.textContent ??
+          '';
+        return Number(label.replaceAll(',', ''));
+      });
+
+  /**
+   * Wait until poll `k` has been mirrored into the capture-minute select, which
+   * is the panel's last commit for a response, then let React finish. A DOM
+   * property change gives `waitFor` nothing to observe, so this waits on real
+   * timers by hand.
+   */
+  async function settleOn(k: number) {
+    for (let i = 0; i < 500 && mirroredMinute() !== minuteAt(k); i += 1) {
+      await act(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      });
+    }
+    expect(mirroredMinute()).toBe(minuteAt(k));
+    await flushReact();
+  }
+
+  /** Answer poll `k` with `answer`, fire the 60 s poll, and let it settle. */
+  async function pollTo(k: number, answer: () => unknown) {
+    next = answer;
+    act(() => {
+      vi.advanceTimersByTime(MIN);
+    });
+    await settleOn(k);
+  }
+
+  /** Load the first reply and open the Top 5 view. */
+  async function loadOnTop5(
+    first: () => unknown,
+    onBiasChange?: (summary: string | null, closedAsOf: string | null) => void,
+  ) {
+    next = first;
+    render(
+      <CollapseAllContext.Provider value={collapseSignal}>
+        <GexLandscape marketOpen onBiasChange={onBiasChange} />
+      </CollapseAllContext.Provider>,
+    );
+    await screen.findByRole('tab', { name: 'Top 5 GEX' }, ASYNC);
+    await settleOn(0);
+    fireEvent.click(screen.getByRole('tab', { name: 'Top 5 GEX' }));
+  }
+
+  it('shows NEW on the strike that entered and ANCHOR on one held since the start, with one chime', async () => {
+    await loadOnTop5(() => reply(0, GAMMA_A));
+    // The first load is a baseline: no chime, no pills.
+    expect(chimes).toBe(0);
+    expect(pilled('New')).toEqual([]);
+    expect(pilled('Anchor')).toEqual([]);
+
+    await pollTo(1, () => reply(1, GAMMA_B));
+
+    expect(chimes).toBe(1);
+    expect(pilled('New')).toEqual([5990]);
+    const anchors = pilled('Anchor');
+    expect(anchors).toHaveLength(1);
+    expect(HELD_FROM_A_TO_B).toContain(anchors[0]);
+  });
+
+  it('clears NEW on the next new minute with no chime, and the ANCHOR stays', async () => {
+    await loadOnTop5(() => reply(0, GAMMA_A));
+    await pollTo(1, () => reply(1, GAMMA_B));
+    expect(pilled('New')).toEqual([5990]);
+    const anchor = pilled('Anchor');
+
+    await pollTo(2, () => reply(2, GAMMA_B));
+
+    expect(pilled('New')).toEqual([]);
+    expect(chimes).toBe(1);
+    expect(pilled('Anchor')).toEqual(anchor);
+  });
+
+  it('keeps NEW when the alert is muted right after the change', async () => {
+    await loadOnTop5(() => reply(0, GAMMA_A));
+    await pollTo(1, () => reply(1, GAMMA_B));
+    expect(pilled('New')).toEqual([5990]);
+    const anchor = pilled('Anchor');
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Mute Top 5 composition alert' }),
+    );
+    await flushReact();
+
+    // Muting re-runs the tracker with the same strikes and the same minute: a
+    // setting, not a new snapshot, so the pills stay.
+    expect(pilled('New')).toEqual([5990]);
+    expect(pilled('Anchor')).toEqual(anchor);
+    expect(chimes).toBe(1);
+  });
+
+  it('never gives the ANCHOR to a strike that entered later, even one that ranks first', async () => {
+    await loadOnTop5(() => reply(0, GAMMA_A));
+    await pollTo(1, () => reply(1, GAMMA_B));
+    await pollTo(2, () => reply(2, GAMMA_C));
+
+    const anchors = pilled('Anchor');
+    expect(anchors).toHaveLength(1);
+    // 5990 entered at poll 1 and ranks above every strike held since the start.
+    expect(HELD_FROM_A_TO_C).toContain(anchors[0]);
+    expect(pilled('New')).toEqual([6005]);
+    expect(chimes).toBe(2);
+  });
+
+  it('treats a poll with no strikes as a gap: no chime, no NEW, and no bias while it lasts', async () => {
+    const onBiasChange = vi.fn();
+    await loadOnTop5(() => reply(0, GAMMA_A), onBiasChange);
+
+    await pollTo(1, () => noSlot(1));
+    // The panel has no rows, so it sends Claude no bias at all.
+    expect(onBiasChange.mock.calls.at(-1)).toEqual([null, null]);
+
+    await pollTo(2, () => reply(2, GAMMA_A));
+
+    expect(chimes).toBe(0);
+    expect(pilled('New')).toEqual([]);
+    expect(pilled('Anchor')).toEqual([]);
+    expect(onBiasChange.mock.calls.at(-1)?.[0]).not.toBeNull();
+  });
+
+  it('shows the pills for a scrub step without a chime', async () => {
+    await loadOnTop5(() => reply(0, GAMMA_A));
+    await pollTo(1, () => reply(1, GAMMA_B));
+    expect(chimes).toBe(1);
+
+    // Step back one minute: the scrubbed reply is A's Top 5, in which 6010
+    // came back in place of 5990. Like the endpoint's, it lists the day's
+    // minutes up to the newest, not up to the minute it was asked for.
+    const live = reply(1, GAMMA_B);
+    const scrubbed = {
+      ...reply(0, GAMMA_A),
+      availableMinutes: live.availableMinutes,
+    };
+    next = (url) => (url.includes('at=') ? scrubbed : live);
+    await waitFor(
+      () => expect(screen.getByLabelText('Previous snapshot')).toBeEnabled(),
+      ASYNC,
+    );
+    fireEvent.click(screen.getByLabelText('Previous snapshot'));
+
+    await waitFor(() => expect(pilled('New')).toEqual([6010]), ASYNC);
+    expect(screen.getByText('SCRUBBED')).toBeDefined();
+    expect(chimes).toBe(1);
+    // The scrubbed strikes are dated with the minute that was asked for, not
+    // the day's newest: 6010 came back at the same minute the strikes held
+    // there were first seen, so none of them is older than the rest.
+    expect(pilled('Anchor')).toEqual([]);
   });
 });
