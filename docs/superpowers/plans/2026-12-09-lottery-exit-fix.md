@@ -486,6 +486,8 @@ The undo overwrites about a million production values, so it is tested code, not
 
 ### Task 12: Ship day (main session)
 
+> **As built (2026-12-11).** The owner, at 8:04 AM CT: "ship the new exit rule now and don't worry about past results". So the past is not recomputed: `NEW_RULE_FROM` (2026-12-11) in `scripts/enrich_lottery_outcomes.py` keeps the nightly off every earlier fire, and it shipped that morning instead of after 15:00 CT. Steps 2, 3, 6 and 7 are dropped (nothing is overwritten), and Step 5 is one night. The Undo is now steps 2 and 3 of the list below plus reverting `feat(lottery): Apply the new exit rule from December 11 on`; its restore step needs no file, because no earlier value changed. To redo the past after all: make `export-fires` accept a table that already holds version 2 values, run it, then move `NEW_RULE_FROM` back.
+
 After the whole-branch review. Steps 1 to 4 between 15:00 and 18:00 CT. The worktree has no `.env.local`, so each command that needs it loads the main checkout's first, in the same shell line and without printing it: `set -a && source /f/dev/strike-calculator/.env.local && set +a && …`.
 
 - [ ] **Step 1: Rebase** on `origin/main`; rerun the tests of every touched file, and `npm run review`.

@@ -5,6 +5,12 @@ exit rule, bid pricing in the same recompute, and the before-and-after ticker li
 the owner before anything is written. Owner, 2026-12-09 ("yes, turn live updates on too"): the
 ticker list goes live again (Phase 3). Source: the ML audit of 2026-12-07, finding L1.
 
+**As built (2026-12-11).** The new rule ships for alerts from 2026-12-11 on. Owner, that
+morning: "ship the new exit rule now and don't worry about past results", so Phase 2's
+recompute of the past is not run and earlier alerts keep the old rule's values
+(`NEW_RULE_FROM` in `scripts/enrich_lottery_outcomes.py`). Neither refit counts an old-rule
+value, so both report too little data until about 30 sessions exist.
+
 ## Goal
 
 Make `realized_flow_inversion_pct` a return a person could have earned, because ticker

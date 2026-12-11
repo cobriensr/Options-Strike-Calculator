@@ -420,8 +420,10 @@ dated before 2026-12-11 keeps the value it holds, the old rule's or none, for go
 the pass neither reads nor writes it (a day before that date is listed for outcome work
 alone). What would redo the history is moving `NEW_RULE_FROM` earlier. That rewrites
 every old value, and it needs a backup first (`scripts/lottery_exit_backup.py
-export-fires`, which refuses to run once any fire holds `inversion_version` 2, so it
-has to be taken before the first version 2 value is written).
+export-fires`, which refuses once any fire holds `inversion_version` 2, so from
+2026-12-12 on that check has to change first). The one exception to "for good" is by
+hand: a Bot-EOD run (`make enrich`) on an older day fills a fire that has no value and
+no tag, with the new rule's value.
 
 **What it writes.** For each fire:
 

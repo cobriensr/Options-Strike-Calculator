@@ -34,6 +34,8 @@
 
 **Build order (owner, 2026-11-06):** phase 2 (all tasks) → this plan's Tasks 1–22 (through the first shadow runs) → phase 3 (all tasks, built during the 10-session shadow) → this plan's Task 23 (promotion, which needs phase 3 complete). At runtime `pipeline.STEPS` runs the tape, phase 2's `enrich-outcomes` and `outcome-check`, then `lottery-refit` (this plan), then phase 3's `research-derive` and report steps.
 
+**Status (2026-12-11):** the flow-inversion exit rule changed for fires from 2026-12-11 on (`2026-12-09-lottery-exit-fix.md`). The training leaves out every old-rule value, so candidates are rejected as `too_few_train_rows` until about 30 sessions exist. A version trained through 2026-12-10 or earlier learned from the old rule: don't promote it.
+
 ---
 
 ## Facts measured for this plan (read-only, 2026-11-05)
