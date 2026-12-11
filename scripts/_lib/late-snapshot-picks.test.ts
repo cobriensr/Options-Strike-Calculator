@@ -1184,7 +1184,13 @@ describe('the dry run', () => {
   });
 
   it('names, per date, the stored slot, the new pick the cron’s rule takes and no pick', async () => {
+    // The plan file is named for the clock. This instant puts "0.08" in its
+    // path (…T14-45-50.088Z.json), which the report prints, as a real run
+    // does about once in a thousand: nothing below may depend on it.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-11T14:45:50.088Z'));
     const result = await dryRunOf(null);
+    expect(result.planFile).toMatch(/50\.088Z\.json$/);
 
     const [a, b] = result.plan.dates;
     expect(a).toMatchObject({
@@ -1199,7 +1205,11 @@ describe('the dry run', () => {
       stored: [{ id: idOf(B, '10:05 AM CT'), entryTime: '10:05 AM CT' }],
       newPick: null,
     });
-    const text = formatReport(result);
+    // The report without its "Plan file:" line: the path holds the clock, and
+    // what this checks is the report's body, which must print no predicted
+    // completeness (0.08 is the share the rebuild tests below have the cron
+    // compute; the report says only that the cron computes it).
+    const text = formatReport({ ...result, planFile: null });
     expect(text).toContain(
       'no pick (feature_completeness 0: the date leaves training, and the snapshot features stay NULL, except that spx_open may come back from outcomes)',
     );
