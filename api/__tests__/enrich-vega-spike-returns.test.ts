@@ -41,9 +41,19 @@ vi.mock('../../src/utils/timezone.js', async (importOriginal) => {
   };
 });
 
+// The real market-hours gate, spied so a test can open it on a clock the
+// gate refuses (the EoD tests below pin a Saturday).
+vi.mock('../_lib/cron-helpers.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../_lib/cron-helpers.js')>();
+  return { ...actual, isMarketHours: vi.fn(actual.isMarketHours) };
+});
+
 import handler from '../cron/enrich-vega-spike-returns.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 import { reportCronRun } from '../_lib/axiom.js';
+import { isMarketHours } from '../_lib/cron-helpers.js';
+import { _resetDsnCacheForTest } from '../_lib/cron-instrumentation.js';
 import { etWallClockToUtcIso } from '../../src/utils/timezone.js';
 
 // The real offset probe, for the one test that lets its first answer through
@@ -140,32 +150,7 @@ describe('enrich-vega-spike-returns handler', () => {
     expect(mockSql).not.toHaveBeenCalled();
   });
 
-  it('skips when outside market hours (delegated to cronGuard)', async () => {
-    mockCronGuard.mockImplementation((_req, res) => {
-      res.status(200).json({ skipped: true, reason: 'Outside time window' });
-      return null;
-    });
-    const req = AUTHORIZED_REQ();
-    const res = mockResponse();
-    await handler(req, res);
-    expect(res._status).toBe(200);
-    expect(res._json).toMatchObject({ skipped: true });
-    expect(mockSql).not.toHaveBeenCalled();
-  });
-
-  it('skips on weekends (delegated to cronGuard)', async () => {
-    mockCronGuard.mockImplementation((_req, res) => {
-      res.status(200).json({ skipped: true, reason: 'Outside time window' });
-      return null;
-    });
-    const req = AUTHORIZED_REQ();
-    const res = mockResponse();
-    await handler(req, res);
-    expect(res._status).toBe(200);
-    expect(mockSql).not.toHaveBeenCalled();
-  });
-
-  it('passes requireApiKey: false to cronGuard (no UW key needed)', async () => {
+  it('passes requireApiKey: false to cronGuard (no UW key needed), and leaves the time window to the handler', async () => {
     mockSql.mockResolvedValueOnce([]); // pending rows: empty
     const req = AUTHORIZED_REQ();
     const res = mockResponse();
@@ -175,9 +160,138 @@ describe('enrich-vega-spike-returns handler', () => {
       expect.anything(),
       expect.anything(),
       // deferSkipResponse is the wrapper's own flag (skip check-in before
-      // the skip response); requireApiKey is this cron's.
-      { requireApiKey: false, deferSkipResponse: true },
+      // the skip response); requireApiKey is this cron's. marketHours is off
+      // in cronGuard because the handler's own gate lets `?date=` through.
+      { marketHours: false, requireApiKey: false, deferSkipResponse: true },
     );
+  });
+
+  // ── Market-hours gate: the handler's, since a ?date= run bypasses it ──
+
+  /** A GET with the owner's secret and the given query. */
+  const reqWith = (query: Record<string, unknown> = {}) =>
+    mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+      query: query as never,
+    });
+
+  // 2026-04-27 is a Monday in EDT, 2026-01-14 a Wednesday in EST,
+  // 2026-05-25 is Memorial Day, 2026-04-25 a Saturday.
+  it.each([
+    {
+      label: 'EDT 09:24 ET, a minute before the gate opens',
+      at: '2026-04-27T13:24:00Z',
+      runs: false,
+    },
+    {
+      label: 'EDT 09:25 ET, the gate opens',
+      at: '2026-04-27T13:25:00Z',
+      runs: true,
+    },
+    {
+      label: 'EDT 16:05 ET, the last minute of the gate',
+      at: '2026-04-27T20:05:59Z',
+      runs: true,
+    },
+    {
+      label: 'EDT 16:06 ET, past close + 5',
+      at: '2026-04-27T20:06:00Z',
+      runs: false,
+    },
+    { label: 'EST 09:24 ET', at: '2026-01-14T14:24:00Z', runs: false },
+    { label: 'EST 09:25 ET', at: '2026-01-14T14:25:00Z', runs: true },
+    { label: 'a Saturday', at: '2026-04-25T15:00:00Z', runs: false },
+    {
+      label: 'a market holiday (Memorial Day)',
+      at: '2026-05-25T15:00:00Z',
+      runs: false,
+    },
+  ])(
+    'applies the market-hours gate to the scheduled run: $label',
+    async ({ at, runs }) => {
+      vi.setSystemTime(new Date(at));
+      mockSql.mockResolvedValueOnce([]);
+
+      const res = mockResponse();
+      await handler(AUTHORIZED_REQ(), res);
+
+      expect(res._status).toBe(200);
+      if (runs) {
+        expect(res._json).toMatchObject({ status: 'success', pending: 0 });
+        expect(mockSql).toHaveBeenCalledTimes(1);
+      } else {
+        // The 200 skipped answer, with cronGuard's own reason text.
+        expect(res._json).toMatchObject({
+          job: 'enrich-vega-spike-returns',
+          status: 'skipped',
+          skipped: true,
+          reason: 'Outside time window',
+        });
+        expect(mockSql).not.toHaveBeenCalled();
+        expect(reportCronRun).toHaveBeenCalledWith(
+          'enrich-vega-spike-returns',
+          expect.objectContaining({
+            status: 'skipped',
+            message: 'Outside time window',
+          }),
+        );
+      }
+    },
+  );
+
+  it('still lets ?force=1 past the market-hours gate, as cronGuard does', async () => {
+    vi.setSystemTime(new Date('2026-04-25T15:00:00Z')); // a Saturday
+    mockSql.mockResolvedValueOnce([]);
+
+    const res = mockResponse();
+    await handler(reqWith({ force: '1' }), res);
+
+    // The default pending query ran (no date), outside market hours.
+    expect(res._json).toMatchObject({ status: 'success', pending: 0 });
+    expect(sqlText(mockSql.mock.calls[0]!)).toContain('fwd_return_30m IS NULL');
+  });
+
+  describe('the Sentry skip check-in on an out-of-hours run', () => {
+    const originalDsn = process.env.SENTRY_DSN;
+    const fetchMock = vi.fn();
+
+    beforeEach(() => {
+      process.env.SENTRY_DSN = 'https://pubkey@o1.ingest.us.sentry.io/42';
+      _resetDsnCacheForTest();
+      fetchMock.mockReset();
+      fetchMock.mockResolvedValue(new Response(null, { status: 202 }));
+      vi.stubGlobal('fetch', fetchMock);
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      if (originalDsn === undefined) delete process.env.SENTRY_DSN;
+      else process.env.SENTRY_DSN = originalDsn;
+      _resetDsnCacheForTest();
+    });
+
+    it('is sent for the skipped tick: an in_progress then an ok under the job slug', async () => {
+      vi.setSystemTime(new Date('2026-04-27T20:06:00Z')); // 16:06 ET
+
+      const res = mockResponse();
+      await handler(AUTHORIZED_REQ(), res);
+
+      expect(res._json).toMatchObject({ status: 'skipped' });
+      const calls = fetchMock.mock.calls.map(([url, init]) => ({
+        url: url as string,
+        body: JSON.parse((init as { body: string }).body) as {
+          monitor_slug: string;
+          status: string;
+        },
+      }));
+      expect(calls.map((c) => c.body.monitor_slug)).toEqual([
+        'enrich-vega-spike-returns',
+        'enrich-vega-spike-returns',
+      ]);
+      expect(calls[0]!.url).toContain('/cron/enrich-vega-spike-returns/');
+      expect(calls.map((c) => c.body.status)).toEqual(['in_progress', 'ok']);
+    });
   });
 
   // ── No pending rows ─────────────────────────────────────────
@@ -390,15 +504,17 @@ describe('enrich-vega-spike-returns handler', () => {
   // ── EoD bound: the regular-session close ───────────────────
 
   /**
-   * A sql fake for one pending row that applies the cron's own bounds to
-   * `candles`: the exact-minute IN list for the 5/15/30 lookups, and
+   * A sql fake for one pending row (or several, all returned by the read of
+   * the rows to enrich) that applies the cron's own bounds to `candles`: the
+   * exact-minute IN list for the 5/15/30 lookups, and
    * `timestamp >= anchor AND timestamp < close` for the EoD bar. ISO
    * strings in toISOString() form compare in time order.
    */
   function fakeDb(
-    row: ReturnType<typeof pendingRow>,
+    rows: ReturnType<typeof pendingRow> | ReturnType<typeof pendingRow>[],
     candles: Array<{ timestamp: string; close: number }>,
   ) {
+    const found = Array.isArray(rows) ? rows : [rows];
     mockSql.mockImplementation(
       (strings: readonly string[], ...values: unknown[]) => {
         const text = strings.join('?');
@@ -406,7 +522,7 @@ describe('enrich-vega-spike-returns handler', () => {
           return Promise.resolve([]);
         }
         if (text.includes('FROM vega_spike_events')) {
-          return Promise.resolve([row]);
+          return Promise.resolve(found);
         }
         if (text.includes('timestamp IN')) {
           const isos = values.slice(1);
@@ -626,6 +742,9 @@ describe('enrich-vega-spike-returns handler', () => {
       // Today's rows wait out the session in SQL, so they can't crowd
       // newer spikes out of the LIMIT 100 while their EoD isn't due.
       vi.setSystemTime(new Date(now));
+      // The Saturday row is a clock the market-hours gate refuses; this table
+      // is about the re-select bound, so the gate stays out of it.
+      vi.mocked(isMarketHours).mockReturnValue(true);
       mockSql.mockResolvedValueOnce([]);
 
       await handler(AUTHORIZED_REQ(), mockResponse());
@@ -939,6 +1058,291 @@ describe('enrich-vega-spike-returns handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
+  });
+
+  // ── ?date=: redo one past day ──────────────────────────────
+
+  describe('?date= re-run', () => {
+    // GUARD.today is 2026-04-27, so the 24th is the Friday before it.
+    const DAY = '2026-04-24';
+    const SPY_SPIKE = '2026-04-24T15:00:00.000Z'; // 11:00 EDT
+    const QQQ_SPIKE = '2026-04-24T16:30:00.000Z'; // 12:30 EDT
+    // One price series for both spikes (fakeDb ignores the ticker). The
+    // session closed days before the guard's today, so its EoD is due.
+    const DAY_CANDLES = [
+      { timestamp: SPY_SPIKE, close: 100 },
+      { timestamp: '2026-04-24T15:05:00.000Z', close: 100.5 },
+      { timestamp: '2026-04-24T15:15:00.000Z', close: 101 },
+      { timestamp: '2026-04-24T15:30:00.000Z', close: 101.5 },
+      { timestamp: QQQ_SPIKE, close: 102 },
+      { timestamp: '2026-04-24T16:35:00.000Z', close: 102.5 },
+      { timestamp: '2026-04-24T16:45:00.000Z', close: 103 },
+      { timestamp: '2026-04-24T17:00:00.000Z', close: 103.5 },
+      { timestamp: '2026-04-24T19:59:00.000Z', close: 104 }, // the 15:59 ET bar
+    ];
+    const spySpike = () =>
+      pendingRow({ id: 7, ticker: 'SPY', timestamp: SPY_SPIKE });
+    const qqqSpike = () =>
+      pendingRow({ id: 8, ticker: 'QQQ', timestamp: QQQ_SPIKE });
+
+    const SATURDAY = '2026-04-25T15:00:00Z';
+    const BAD_FORMAT =
+      'enrich-vega-spike-returns: invalid date param (expected YYYY-MM-DD)';
+
+    /** The bound values of every UPDATE, in call order: [r5, r15, r30, rEod, id]. */
+    const allUpdates = () =>
+      mockSql.mock.calls
+        .filter((c) => sqlText(c).includes('UPDATE vega_spike_events'))
+        .map((c) => c.slice(1));
+
+    it('re-enriches every spike of a past date', async () => {
+      fakeDb([spySpike(), qqqSpike()], DAY_CANDLES);
+
+      const res = mockResponse();
+      await handler(reqWith({ date: DAY }), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        job: 'enrich-vega-spike-returns',
+        status: 'success',
+        targetDate: DAY,
+        pending: 2,
+        enriched: 2,
+        skippedNoCandles: 0,
+        failed: 0,
+      });
+      // One read of the date's spikes: all of them, whatever their returns
+      // hold now, with no 30-minute, 7-day or row bound.
+      const read = mockSql.mock.calls[0]!;
+      expect(sqlText(read)).toMatch(
+        /FROM vega_spike_events\s+WHERE date = \?\s+ORDER BY id/,
+      );
+      expect(sqlText(read)).not.toMatch(/IS NULL|INTERVAL|LIMIT/);
+      expect(read.slice(1)).toEqual([DAY]);
+      // Both rows rewritten from the bars as they stand now.
+      const [spy, qqq] = allUpdates();
+      expect(allUpdates()).toHaveLength(2);
+      expect(spy![4]).toBe(7);
+      expect(spy!.slice(0, 4)).toEqual([
+        expect.closeTo(0.005, 10),
+        expect.closeTo(0.01, 10),
+        expect.closeTo(0.015, 10),
+        expect.closeTo(0.04, 10),
+      ]);
+      expect(qqq![4]).toBe(8);
+      expect(qqq!.slice(0, 4)).toEqual([
+        expect.closeTo(0.5 / 102, 10),
+        expect.closeTo(1 / 102, 10),
+        expect.closeTo(1.5 / 102, 10),
+        expect.closeTo(2 / 102, 10),
+      ]);
+      expect(metrics.increment).toHaveBeenCalledWith('vega_spike.enriched');
+    });
+
+    it('rejects a date that is today or later', async () => {
+      for (const [date, message] of [
+        [
+          '2026-04-27',
+          'enrich-vega-spike-returns: date 2026-04-27 is not before today (2026-04-27)',
+        ],
+        [
+          '2026-04-28',
+          'enrich-vega-spike-returns: date 2026-04-28 is not before today (2026-04-27)',
+        ],
+      ] as const) {
+        vi.clearAllMocks();
+        const res = mockResponse();
+        await handler(reqWith({ date }), res);
+
+        expect(res._status).toBe(500);
+        expect(res._json).toEqual({ error: message });
+        expect(Sentry.captureException).toHaveBeenCalledOnce();
+        expect(Sentry.captureException).toHaveBeenCalledWith(
+          expect.objectContaining({ name: 'InvalidDateParamError' }),
+        );
+        expect(reportCronRun).toHaveBeenCalledWith(
+          'enrich-vega-spike-returns',
+          expect.objectContaining({ status: 'error' }),
+        );
+        // Refused before any read: no spike is touched.
+        expect(mockSql).not.toHaveBeenCalled();
+      }
+    });
+
+    // A date param of any shape is a re-run: a bad one is refused, and never
+    // read as "no date" (which would run the scheduled query, or skip a run
+    // outside market hours as a 200).
+    const MALFORMED: Array<[string, string | string[]]> = [
+      ['a non-padded date', '2026-4-24'],
+      ['an impossible calendar date', '2026-02-30'],
+      ['garbage', 'yesterday'],
+      ['a timestamp', '2026-04-24T00:00:00Z'],
+      ['an empty string', ''],
+      ['a repeated param', ['2026-04-24', '2026-04-23']],
+      ['an array holding one date', ['2026-04-24']],
+    ];
+    const malformedRuns = MALFORMED.flatMap(
+      ([label, date]): Array<[string, string | string[], string | null]> => [
+        [`${label}, in market hours`, date, null],
+        [`${label}, out of market hours`, date, SATURDAY],
+      ],
+    );
+    it.each(malformedRuns)(
+      'rejects %s with 500 and names the cause, before any read',
+      async (_label, date, clock) => {
+        if (clock != null) vi.setSystemTime(new Date(clock));
+
+        const res = mockResponse();
+        await handler(reqWith({ date }), res);
+
+        expect(res._status).toBe(500);
+        expect(res._json).toEqual({ error: BAD_FORMAT });
+        expect(Sentry.captureException).toHaveBeenCalledOnce();
+        expect(mockSql).not.toHaveBeenCalled();
+      },
+    );
+
+    it('runs outside market hours: the date param bypasses the gate', async () => {
+      vi.setSystemTime(new Date(SATURDAY));
+      fakeDb([spySpike()], DAY_CANDLES);
+
+      const res = mockResponse();
+      await handler(reqWith({ date: DAY }), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'success',
+        targetDate: DAY,
+        enriched: 1,
+      });
+      expect(res._json).not.toHaveProperty('skipped');
+      expect(allUpdates()).toHaveLength(1);
+    });
+
+    it('reports failure when the date read fails', async () => {
+      mockSql.mockRejectedValueOnce(new Error('connection refused'));
+
+      const res = mockResponse();
+      await handler(reqWith({ date: DAY }), res);
+
+      // Not an InvalidDateParamError: the date was valid, so the body is the
+      // generic one, and the run is an error, not an empty success.
+      expect(res._status).toBe(500);
+      expect(res._json).toEqual({
+        job: 'enrich-vega-spike-returns',
+        error: 'Internal error',
+      });
+      expect(Sentry.captureException).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'connection refused' }),
+      );
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'enrich-vega-spike-returns',
+        expect.objectContaining({ status: 'error' }),
+      );
+      expect(mockSql).toHaveBeenCalledTimes(1);
+      // The read that failed was the date's own.
+      expect(sqlText(mockSql.mock.calls[0]!)).toContain('WHERE date =');
+    });
+
+    it('keeps the default pending query without a date', async () => {
+      // No date, or a query that carries other parameters but no date: the
+      // scheduled query, and a result without a targetDate.
+      for (const query of [{}, { foo: 'bar' }]) {
+        vi.clearAllMocks();
+        mockSql.mockResolvedValueOnce([]);
+
+        const res = mockResponse();
+        await handler(reqWith(query), res);
+
+        expect(res._json).toMatchObject({
+          status: 'success',
+          pending: 0,
+          enriched: 0,
+        });
+        expect(res._json).not.toHaveProperty('targetDate');
+        expect(mockSql).toHaveBeenCalledTimes(1);
+        const text = sqlText(mockSql.mock.calls[0]!);
+        expect(text).toContain('fwd_return_30m IS NULL');
+        expect(text).toContain('fwd_return_eod IS NULL');
+        expect(text).toContain("INTERVAL '30 minutes'");
+        expect(text).toContain("INTERVAL '7 days'");
+        expect(text).toContain('ORDER BY timestamp ASC');
+        expect(text).toContain('LIMIT 100');
+        expect(text).not.toContain('WHERE date =');
+      }
+    });
+
+    it('a date with no spikes is a success with zero rows', async () => {
+      mockSql.mockResolvedValueOnce([]);
+
+      const res = mockResponse();
+      await handler(reqWith({ date: DAY }), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'success',
+        targetDate: DAY,
+        pending: 0,
+        enriched: 0,
+        skippedNoCandles: 0,
+        failed: 0,
+      });
+      expect(mockSql).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a spike with no anchor candle as it is, and counts it', async () => {
+      fakeDb(
+        [spySpike(), qqqSpike()],
+        DAY_CANDLES.filter((c) => c.timestamp !== SPY_SPIKE),
+      );
+
+      const res = mockResponse();
+      await handler(reqWith({ date: DAY }), res);
+
+      expect(res._json).toMatchObject({
+        status: 'success',
+        targetDate: DAY,
+        pending: 2,
+        enriched: 1,
+        skippedNoCandles: 1,
+      });
+      expect(allUpdates().map((v) => v.at(-1))).toEqual([8]);
+    });
+
+    it('a spike whose write fails makes the run partial, with the date and one Sentry event', async () => {
+      fakeDb([spySpike(), qqqSpike()], DAY_CANDLES);
+      const inner = mockSql.getMockImplementation()!;
+      mockSql.mockImplementation(
+        (strings: readonly string[], ...values: unknown[]) => {
+          if (
+            strings.join('?').includes('UPDATE vega_spike_events') &&
+            values.at(-1) === 8
+          ) {
+            return Promise.reject(new Error('DB UPDATE failed: row 8'));
+          }
+          return inner(strings, ...values);
+        },
+      );
+
+      const res = mockResponse();
+      await handler(reqWith({ date: DAY }), res);
+
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        targetDate: DAY,
+        pending: 2,
+        enriched: 1,
+        failed: 1,
+      });
+      expect(Sentry.captureException).toHaveBeenCalledOnce();
+      expect(Sentry.captureException).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'DB UPDATE failed: row 8' }),
+        {
+          tags: { cron: 'enrich-vega-spike-returns' },
+          extra: { failed: 1, pending: 2, failedIds: [8] },
+        },
+      );
+    });
   });
 
   // ── Method guard ───────────────────────────────────────────
