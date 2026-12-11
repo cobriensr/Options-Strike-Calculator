@@ -92,8 +92,118 @@ describe('parseHistoryArgs', () => {
     ).toMatchObject({ from: '2026-11-12', to: '2026-11-12' });
   });
 
+  it('reads h5 with its ticker and one date or a pair, a dry run unless --apply', () => {
+    expect(
+      parseHistoryArgs(['h5', '--ticker', 'SPY', '--date', '2026-05-12']),
+    ).toMatchObject({
+      command: 'h5',
+      ticker: 'SPY',
+      symbol: null,
+      date: '2026-05-12',
+      from: null,
+      to: null,
+      apply: false,
+    });
+    expect(
+      parseHistoryArgs([
+        'h5',
+        '--apply',
+        '--ticker',
+        'QQQ',
+        '--from',
+        '2026-04-28',
+        '--to',
+        '2026-05-01',
+      ]),
+    ).toMatchObject({
+      command: 'h5',
+      ticker: 'QQQ',
+      date: null,
+      from: '2026-04-28',
+      to: '2026-05-01',
+      apply: true,
+    });
+  });
+
+  it('reads h5-days with no flag at all', () => {
+    expect(parseHistoryArgs(['h5-days'])).toMatchObject({
+      command: 'h5-days',
+      ticker: null,
+      apply: false,
+    });
+  });
+
+  it('says what each of h5 and h5-days is in the usage', () => {
+    expect(USAGE).toMatch(/h5-days\b/);
+    expect(USAGE).toMatch(
+      /h5 --ticker SPY\|QQQ \(--date D \| --from D --to D\) \[--apply\]/,
+    );
+    expect(USAGE).toMatch(/inserted_at/);
+  });
+
   it.each([
     ['no command', [], /command/],
+    [
+      'h5 with no ticker',
+      ['h5', '--date', '2026-05-12'],
+      /h5 needs --ticker SPY or QQQ/,
+    ],
+    [
+      'h5 with a ticker that is not an ETF',
+      ['h5', '--ticker', 'SPX', '--date', '2026-05-12'],
+      /--ticker must be SPY or QQQ/,
+    ],
+    [
+      'h5 with no date at all',
+      ['h5', '--ticker', 'SPY'],
+      /h5 needs --date, or --from and --to/,
+    ],
+    [
+      'h5 with --date and --from',
+      [
+        'h5',
+        '--ticker',
+        'SPY',
+        '--date',
+        '2026-05-12',
+        '--from',
+        '2026-05-11',
+        '--to',
+        '2026-05-12',
+      ],
+      /--date cannot be used with --from or --to/,
+    ],
+    [
+      'h5 with --from alone',
+      ['h5', '--ticker', 'SPY', '--from', '2026-05-12'],
+      /--from and --to come as a pair/,
+    ],
+    [
+      'h5 with --from after --to',
+      ['h5', '--ticker', 'SPY', '--from', '2026-05-13', '--to', '2026-05-12'],
+      /--from 2026-05-13 is after --to 2026-05-12/,
+    ],
+    [
+      'h5 with a symbol',
+      ['h5', '--ticker', 'SPY', '--symbol', 'SPX', '--date', '2026-05-12'],
+      /h5 does not take --symbol/,
+    ],
+    [
+      'h1 with a ticker',
+      ['h1', '--symbol', 'SPX', '--ticker', 'SPY', '--date', '2026-05-12'],
+      /h1 does not take --ticker/,
+    ],
+    [
+      'h5-days with --apply',
+      ['h5-days', '--apply'],
+      /h5-days does not take --apply/,
+    ],
+    [
+      'h5-days with a ticker',
+      ['h5-days', '--ticker', 'SPY'],
+      /h5-days does not take --ticker/,
+    ],
+    ['h5-days with a positional', ['h5-days', 'x'], /takes no argument/],
     [
       'h1 with no symbol',
       ['h1', '--date', '2026-11-12'],

@@ -40,8 +40,22 @@ export const USAGE = [
   '                               not complete (listed with its missing minutes, exit 1). Clock',
   '                               times print in CT. No Schwab call on a weekday 7:00 AM-4:59 PM CT',
   '                               (8:00 AM-5:59 PM CT in daylight time).',
+  '  h5-days                      H5: the SPY and QQQ days with a one-minute bar stored before its',
+  '                               minute closed (etf_candles_1m.inserted_at), with how many. A day',
+  '                               stays listed after h5 has refreshed it: h5 never touches',
+  '                               inserted_at. Reads only.',
+  '  h5 --ticker SPY|QQQ (--date D | --from D --to D) [--apply]',
+  "                               H5: UW's final one-minute bars of the regular session in place of",
+  '                               the stored ETF bars that differ or are missing, and the final volume',
+  '                               on the matching SPX (SPY) or NDX (QQQ) rows, whatever their source.',
+  '                               Calls UW (no Schwab), even in a dry run. Writes a backup and',
+  '                               manifest first. A day UW fails on, caps or answers empty writes',
+  '                               nothing (listed, exit 1); a minute UW has no bar for is counted.',
+  '                               Done when a re-run plans 0 upserts.',
   '  undo <manifest> [--apply]    put one run back: its backed-up rows restored, the minutes it',
-  '                               inserted deleted. Works on a manifest that never committed.',
+  '                               inserted deleted (an h5 run also puts back the ETF bars and',
+  '                               deletes the ETF bars it inserted). Works on a manifest that never',
+  '                               committed.',
   '                               Undo newest first: it restores the whole day, so --apply refuses',
   '                               (exit 3) while a newer run of the same symbol and day, committed',
   '                               or not, is not undone; a dry run lists those runs and goes on.',
@@ -63,6 +77,11 @@ const COMMANDS = {
   h1: {
     takesManifest: false,
     flags: ['--symbol', '--date', '--from', '--to', '--apply'],
+  },
+  'h5-days': { takesManifest: false, flags: [] },
+  h5: {
+    takesManifest: false,
+    flags: ['--ticker', '--date', '--from', '--to', '--apply'],
   },
   undo: { takesManifest: true, flags: ['--apply'] },
   'changed-days': { takesManifest: false, flags: ['--kinds', '--symbol'] },
@@ -210,23 +229,32 @@ export function parseHistoryArgs(argv: readonly string[]): HistoryArgs {
     spots: value('--spots') ?? null,
     kinds: kinds === undefined ? [...PRICE_KINDS] : kindsFlag(kinds),
   };
-  if (args.command === 'h1') requireH1Flags(args);
+  if (args.command === 'h1') {
+    if (args.symbol === null) throw new Error('h1 needs --symbol SPX or NDX');
+    requireDays('h1', args);
+  }
+  if (args.command === 'h5') {
+    if (args.ticker === null) throw new Error('h5 needs --ticker SPY or QQQ');
+    requireDays('h5', args);
+  }
   return args;
 }
 
 /**
- * What `h1` needs on top of the flags it may take: a symbol, and one way to
- * name the days, `--date` or the pair `--from` and `--to`, never both. Throws
- * a message that names the fault.
+ * What `h1` and `h5` need on top of the flags they may take: one way to name
+ * the days, `--date` or the pair `--from` and `--to`, never both. Throws a
+ * message that names the fault.
  */
-function requireH1Flags({ symbol, date, from, to }: HistoryArgs): void {
-  if (symbol === null) throw new Error('h1 needs --symbol SPX or NDX');
+function requireDays(
+  command: 'h1' | 'h5',
+  { date, from, to }: HistoryArgs,
+): void {
   if (date !== null && (from !== null || to !== null)) {
     throw new Error('--date cannot be used with --from or --to');
   }
   if (date !== null) return;
   if (from === null && to === null) {
-    throw new Error('h1 needs --date, or --from and --to');
+    throw new Error(`${command} needs --date, or --from and --to`);
   }
   if (from === null || to === null) {
     throw new Error('--from and --to come as a pair');
