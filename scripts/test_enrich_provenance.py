@@ -241,15 +241,21 @@ def flow_fire_row(
     chain: str,
     entry_price: Decimal = Decimal('1.0000'),
     had_value: bool = False,
+    trigger: datetime = ENTRY,
+    entry: datetime = ENTRY,
+    inserted_at: datetime | None = None,
 ) -> tuple:
     # fetch_flow_unfilled's columns, in order: the id, the chain, the ticker, the
     # side, the trigger, the entry price, the date, then what the rule needs
     # beside the trigger: the entry time, the insert time (43 s after the entry,
-    # the alert's median lag) and whether the fire holds a value now.
+    # the alert's median lag, unless given) and whether the fire holds a value
+    # now. The three times are all ENTRY unless a test separates them.
     symbol = chain.split('2607')[0]
+    if inserted_at is None:
+        inserted_at = entry + timedelta(seconds=43)
     return (
-        fire_id, chain, symbol, 'C', ENTRY, entry_price, date(2026, 7, 22),
-        ENTRY, ENTRY + timedelta(seconds=43), had_value,
+        fire_id, chain, symbol, 'C', trigger, entry_price, date(2026, 7, 22),
+        entry, inserted_at, had_value,
     )
 
 
@@ -512,6 +518,9 @@ def test_archive_sources_follow_the_check_vocabulary() -> None:
     assert set(lottery.ARCHIVE_SOURCES) == set(lottery.PARQUET_FORMATS)
     assert lottery.OUTCOME_VERSION == 1
     assert lottery.INVERSION_VERSION == 2
+    # The share of a day's values a recompute may blank before it is refused;
+    # the exit study reads it from here (is_refused), so this is the one pin.
+    assert lottery.MAX_LOST_VALUE_SHARE == 0.05
 
 
 def test_configure_archive_sets_dir_pattern_and_tag(
@@ -1467,6 +1476,52 @@ def test_leftovers_of_a_finished_day_do_not_trip_the_guard(fulltape: Path, make_
     assert db.valued_count_reads() == [(DAY,)]
 
 
+@pytest.mark.parametrize(
+    ('day_values', 'lost', 'said'),
+    [
+        pytest.param(0, 2, '2 of 2 values (100.0%)', id='a-count-of-0'),
+        pytest.param(1, 3, '3 of 3 values (100.0%)', id='a-count-under-what-is-lost'),
+    ],
+)
+def test_a_count_under_what_is_lost_is_read_as_all_lost(
+    day_values: int, lost: int, said: str, fulltape: Path, make_db, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The day's count of valued fires can come back under the fires this pass is
+    # about to blank (a value cleared between the two reads, say). The guard
+    # reads that as everything lost: a refusal, never a division by zero.
+    db = make_db(
+        flow_fires=[flow_fire_row(10 + i, NVDA, had_value=True) for i in range(lost)],
+        day_values=day_values,
+    )
+
+    with pytest.raises(lottery.LostValuesError, match=rf'{DAY}.*{re.escape(said)}'):
+        lottery.enrich_one_date(db, DAY)
+
+    assert f'[flow-inv] would lose {said}' in capsys.readouterr().out
+    assert db.stamps('inversion_source') == []
+    assert db.commits == 0
+
+
+def test_a_failing_count_propagates_and_nothing_is_written(fulltape: Path, make_db) -> None:
+    # The guard's read of the day's total is the first statement of the pass that
+    # needs the database after the net flow: if it fails, the error surfaces as
+    # it is and neither the priced fire nor the stamp is written.
+    db = make_db(
+        flow_fires=[flow_fire_row(1, TSLA), flow_fire_row(2, NVDA, had_value=True)],
+        flow={('TSLA', 'C'): rising_then_falling_flow()},
+        day_values=100,
+    )
+    db.fail_when = lambda sql: sql == VALUED_COUNT
+
+    with pytest.raises(psycopg2.OperationalError, match='server closed'):
+        lottery.enrich_one_date(db, DAY)
+
+    assert db.valued_count_reads() == [(DAY,)]  # sent once, never retried
+    assert db.flow_writes() == []
+    assert db.stamps('inversion_source') == []
+    assert db.commits == 0
+
+
 def test_a_fire_with_a_value_and_no_net_flow_keeps_it(fulltape: Path, make_db) -> None:
     # No net flow yet is "not decided": the old value and its version stay, and
     # the fire counts as lost to no one.
@@ -1501,6 +1556,97 @@ def test_the_pass_reads_exit_settings_when_it_runs(
 
     (write,) = db.flow_writes()
     assert write.rows == [(1, pytest.approx(95.0), 'fulltape', 2)]
+
+
+def at_minute(m: float) -> datetime:
+    return ENTRY + timedelta(minutes=m)
+
+
+# What the pass hands the rule as the trigger, the entry and the insert time.
+# Every row is a TSLA fire on rising_then_falling_flow under the default
+# settings, against prints that climb 0.05 a minute from minute 1 (the bid is
+# 0.05 under the print): minute m has bid 0.95 + 0.05 m. Times are minutes from
+# ENTRY. flow_fire_row used to set all three to ENTRY, so swapping any two went
+# unseen. The expected values are worked by hand (see the comments).
+TIMES_REACH_THE_RULE = [
+    # The flow's range turns over at minute 9 and a 3 minute run, 5 minutes behind
+    # the peak, completes at minute 16 (peak + 7): the bid there is 1.75, +75%.
+    # The insert is 43 s after the entry (2m43s after the trigger): a live fire
+    # on screen at minute 2m43s, long before the signal.
+    pytest.param(0, 2, 2 + 43 / 60, 75.0, id='live-with-the-usual-lag'),
+    # Inserted 25 minutes after the trigger: still live (under 30 minutes), so
+    # it reaches the screen at minute 25. The signal cannot come before it, no
+    # quote follows minute 25, so the fire is held to the close: the last bid,
+    # minute 20's 1.95, +95%.
+    pytest.param(0, 2, 25, 95.0, id='live-and-seen-late'),
+    # Inserted 3 hours after the trigger: rebuilt from history, nobody saw the
+    # alert, so the screen time is the entry (minute 2) and the signal stands.
+    pytest.param(0, 2, 180, 75.0, id='rebuilt-from-history'),
+    # Triggered at minute 10, after the flow's peak: the series starts there and
+    # only falls, so its peak is the alert itself (index 0) and a run of 3
+    # minutes 5 behind it completes at index 7: minute 17, bid 1.80, +80%. The
+    # entry (minute 12) and insert (+43 s) are on screen by index 3.
+    pytest.param(10, 12, 12 + 43 / 60, 80.0, id='triggered-after-the-peak'),
+]
+
+
+@pytest.mark.parametrize(('trigger', 'entry', 'inserted', 'expected'), TIMES_REACH_THE_RULE)
+def test_the_trigger_the_entry_and_the_insert_time_reach_the_rule_in_their_places(
+    trigger: float, entry: float, inserted: float, expected: float, fulltape: Path, make_db
+) -> None:
+    db = make_db(
+        flow_fires=[
+            flow_fire_row(
+                1,
+                TSLA,
+                trigger=at_minute(trigger),
+                entry=at_minute(entry),
+                inserted_at=at_minute(inserted),
+            )
+        ],
+        flow={('TSLA', 'C'): rising_then_falling_flow()},
+    )
+
+    lottery.enrich_one_date(db, DAY)
+
+    (write,) = db.flow_writes()
+    assert write.rows == [(1, pytest.approx(expected), 'fulltape', 2)]
+
+
+def test_an_entry_after_the_last_quote_is_not_priced_by_an_earlier_one(
+    archive: Path, archive_globals: None, make_db
+) -> None:
+    # Triggered at minute 0 and entered at minute 3, with the contract's only
+    # quotes at minutes 1 and 2, between the two. Nobody could sell after the
+    # entry, so the fire is unpriced: it is stamped, not priced at minute 2's
+    # bid. A pass that read the trigger as the entry would find the quotes.
+    rows = [
+        {
+            'executed_at': at_minute(m),
+            'option_chain_id': TSLA,
+            'price': 1.0 + 0.05 * m,
+            'canceled': False,
+            'nbbo_bid': 0.95 + 0.05 * m,
+            'nbbo_ask': 1.05 + 0.05 * m,
+            'size': 1,
+        }
+        for m in (1, 2)
+    ]
+    pd.DataFrame(rows).to_parquet(archive / f'{DAY}-fulltape.parquet')
+    lottery.configure_archive(archive, 'fulltape')
+    db = make_db(
+        flow_fires=[
+            flow_fire_row(1, TSLA, trigger=at_minute(0), entry=at_minute(3))
+        ],
+        flow={('TSLA', 'C'): rising_then_falling_flow()},
+    )
+
+    result = lottery.enrich_one_date(db, DAY)
+
+    assert db.flow_writes() == []
+    ((_, params),) = db.stamps('inversion_source')
+    assert params == ('fulltape', 2, [1])
+    assert (result.flow_written, result.flow_stamped_undefined) == (0, 1)
 
 
 def test_quotes_are_built_once_per_chain(
@@ -1996,6 +2142,58 @@ def test_the_writable_column_evaluates_the_guard_the_writes_carry(
     assert {f.id: f.writable for f in fires} == GUARD_WRITABLE[source]
     if source == 'fulltape':
         assert {f.id: f.had_outcome for f in fires} == {1: False, 2: True, 3: False, 4: True, 5: False}
+
+
+# (id, date, realized_flow_inversion_pct, inversion_source, inversion_version):
+# the marks each writer of the flow pass leaves on a fire, on two dates.
+FLOW_WORK_ROWS = [
+    (1, DAY, None, None, None),  # untouched
+    (2, DAY, 40.0, None, None),  # a cron's value, never tagged
+    (3, DAY, 25.0, 'fulltape', 1),  # a value of the old rule
+    (4, DAY, None, 'fulltape', 1),  # the old rule found it undefined
+    (5, DAY, 60.0, 'bot_eod', 1),  # Bot-EOD's value
+    (6, DAY, 30.0, 'fulltape', 2),  # a value of the causal rule
+    (7, DAY, None, 'fulltape', 2),  # undefined under the causal rule
+    # The same marks on another day. Without the tape predicate's parentheses
+    # `date = ? AND version IS NULL OR version < 2` lets rows 8 and 9 through.
+    (8, '2026-07-23', 25.0, 'fulltape', 1),
+    (9, '2026-07-23', None, None, None),
+]
+
+
+def test_the_flow_work_set_selects_the_right_fires_when_it_is_run(
+    as_source, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real SQL: the production fetch (`date = %s AND <work set>`), run on a fire
+    # of each kind, once as each source. The fake cannot evaluate a WHERE.
+    con = sqlite3.connect(':memory:')
+    con.execute(
+        'CREATE TABLE lottery_finder_fires (id INTEGER PRIMARY KEY, date TEXT, '
+        'option_chain_id TEXT, underlying_symbol TEXT, option_type TEXT, '
+        'trigger_time_ct TEXT, entry_price REAL, entry_time_ct TEXT, inserted_at TEXT, '
+        'realized_flow_inversion_pct REAL, inversion_source TEXT, inversion_version INTEGER)'
+    )
+    when = ENTRY.isoformat()
+    con.executemany(
+        'INSERT INTO lottery_finder_fires VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [(i, day, TSLA, 'TSLA', 'C', when, 1.0, when, when, *rest) for i, day, *rest in FLOW_WORK_ROWS],
+    )
+
+    def selected(source: str) -> dict[int, bool]:
+        as_source(source)
+        fires = lottery.fetch_flow_unfilled(SqliteConn(con), DAY)
+        return {f.id: f.had_value for f in fires}
+
+    # The tape redoes everything below the version, a value of any writer
+    # included, and nothing at it or on another day.
+    assert selected('fulltape') == {1: False, 2: True, 3: True, 4: False, 5: True}
+    # Bot-EOD fills only a fire with no value and no tag.
+    assert selected('bot_eod') == {1: False}
+    # A version bump makes the causal rule's rows work again.
+    monkeypatch.setattr(lottery, 'INVERSION_VERSION', 3)
+    assert selected('fulltape') == {
+        1: False, 2: True, 3: True, 4: False, 5: True, 6: True, 7: False
+    }
 
 
 def test_dry_run_counts_only_the_rows_the_write_guard_lets_through(

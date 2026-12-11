@@ -173,11 +173,10 @@ FEED_SESSIONS = 20  # the feed section reads this many of the last sessions
 HIDING_MIN_SESSIONS = 30  # a month start needs this many sessions to build a list
 HIDING_BEFORE_DAYS = 90  # the days a month start's list is built from
 HIDING_AFTER_DAYS = 21  # the days after it that the list is tested on
-# The most values a day may lose, as a share of those it holds: the recompute
-# refuses a day above it (spec, "Making history work again").
-MAX_BLANKED_SHARE = 0.05
+# The refusal share and the version the recompute writes are the enrich script's
+# own (enrich.MAX_LOST_VALUE_SHARE, enrich.INVERSION_VERSION), read from there
+# so this report cannot drift from what production does.
 AFTER_MINUTES = 30  # the "sell after 30 minutes" line
-RECOMPUTE_VERSION = 2  # inversion_version the recompute writes
 # The feed's entry floor, MIN_ALERT_ENTRY_PRICE in api/_lib/constants.ts (a test
 # reads that file). The feed drops a fire with a lower entry before it picks the
 # last fire of each contract.
@@ -1692,9 +1691,11 @@ def blanking(stored: pd.Series, status: pd.Series) -> tuple[int, int]:
 
 
 def is_refused(held: int, blanked: int) -> bool:
-    """Whether the recompute refuses a day: more than MAX_BLANKED_SHARE of the
-    values it holds would go. Exactly that share is allowed."""
-    return blanked > round(held * MAX_BLANKED_SHARE, 9)
+    """Whether the recompute refuses a day: more than enrich.MAX_LOST_VALUE_SHARE
+    of the values it holds would go. Exactly that share is allowed. It is the
+    comparison refuse_if_values_lost makes, so a day this calls refused is one
+    production raises on."""
+    return blanked > 0 and blanked / max(held, blanked) > enrich.MAX_LOST_VALUE_SHARE
 
 
 def _sales(priced: pd.DataFrame) -> dict[int, enrich.RolloverExit]:
@@ -2424,9 +2425,9 @@ def _blanking_section(parts: Sequence[DayPart]) -> list[str]:
         for p in ordered
     ]
     verdict = (
-        f'{len(refused)} day(s) are above {MAX_BLANKED_SHARE:.0%}: the recompute refuses them.'
+        f'{len(refused)} day(s) are above {enrich.MAX_LOST_VALUE_SHARE:.0%}: the recompute refuses them.'
         if refused
-        else f'No day is above {MAX_BLANKED_SHARE:.0%}.'
+        else f'No day is above {enrich.MAX_LOST_VALUE_SHARE:.0%}.'
     )
     return [
         '## 5. What the recompute would blank',
@@ -2434,7 +2435,7 @@ def _blanking_section(parts: Sequence[DayPart]) -> list[str]:
         'The recompute rewrites each day with the new rule. A fire that holds a value now and would '
         'end with none (no contract in the tape, an entry price it cannot divide by, or no usable '
         'quote from the entry to the close) loses it. A fire with no net flow keeps its old value '
-        f'and is not counted as lost. A day that loses more than {MAX_BLANKED_SHARE:.0%} of the '
+        f'and is not counted as lost. A day that loses more than {enrich.MAX_LOST_VALUE_SHARE:.0%} of the '
         'values it holds is refused: production writes nothing for it and raises. Days above that '
         'come first.',
         '',
@@ -2763,18 +2764,18 @@ def _neon_problem(
 ) -> str | None:
     """Why Neon's value, source and version are not what the recompute leaves a
     fire that ends `status`, or None when they are: a priced fire holds its value
-    (within VERIFY_TOLERANCE), the Full Tape's source and RECOMPUTE_VERSION; an
-    undefined one (no_chain, bad_entry, no_usable_quote) a NULL under the same
+    (within VERIFY_TOLERANCE), the Full Tape's source and enrich.INVERSION_VERSION;
+    an undefined one (no_chain, bad_entry, no_usable_quote) a NULL under the same
     source and version; an input_missing fire is not touched, so it stays under
-    RECOMPUTE_VERSION."""
+    an older version."""
     has_version = version is not None and not pd.isna(version)
     if status == 'input_missing':
-        if has_version and version >= RECOMPUTE_VERSION:
+        if has_version and version >= enrich.INVERSION_VERSION:
             return f'a fire with no net flow was recomputed (version {version})'
         return None
     if status not in _PRICED and status not in _UNDEFINED:
         return f'the per-fire file has an unknown status {status!r}'
-    if source != enrich.TAPE_SOURCE or not has_version or version != RECOMPUTE_VERSION:
+    if source != enrich.TAPE_SOURCE or not has_version or version != enrich.INVERSION_VERSION:
         return f'not recomputed (source {source}, version {version if has_version else None})'
     if status in _PRICED:
         if pd.isna(value):

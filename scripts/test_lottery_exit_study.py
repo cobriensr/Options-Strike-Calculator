@@ -3782,6 +3782,40 @@ def test_days_that_would_lose_values():
     assert study.is_refused(3, 1) is True  # a third of three
 
 
+# (fires holding a value, fires that would lose it): both sides of 5%, and
+# sizes where `held * 0.05` is not exact in floating point, an empty day, and
+# a count under the lost (read as all lost, the guard's clamp).
+SHARE_CASES = [
+    (100, 4), (100, 5), (100, 6), (20, 1), (19, 1), (60, 3), (140, 7), (141, 7),
+    (3, 1), (1, 1), (0, 0), (0, 2), (1, 3),
+]
+
+
+@pytest.mark.parametrize(('held', 'lost'), SHARE_CASES)
+def test_the_study_refuses_exactly_the_days_the_guard_refuses(held, lost):
+    # The real guard against the report's column, on the same counts: the
+    # column cannot say 'refused' for a day production lets through, or the
+    # reverse. Its count query is stubbed to answer `held`.
+    conn = mock.MagicMock()
+    conn.cursor.return_value.fetchone.return_value = (held,)
+    try:
+        with redirect_stdout(io.StringIO()):
+            enrich.refuse_if_values_lost(conn, '2026-07-22', lost, dry_run=False)
+        raised = False
+    except enrich.LostValuesError:
+        raised = True
+
+    assert study.is_refused(held, lost) is raised
+
+
+def test_the_refusal_follows_the_guards_share_not_a_copy(monkeypatch):
+    # A changed MAX_LOST_VALUE_SHARE moves the report's column with the guard.
+    assert study.is_refused(100, 10) is True
+    monkeypatch.setattr(enrich, 'MAX_LOST_VALUE_SHARE', 0.25)
+    assert study.is_refused(100, 10) is False
+    assert study.is_refused(100, 26) is True
+
+
 def test_a_blanked_fire_is_one_of_the_three_undefined_statuses():
     stored, status = held_and_statuses(
         (10, 'sold', True), (1, 'no_chain', True), (2, 'bad_entry', True),
@@ -3943,10 +3977,11 @@ def test_the_report_constants():
     assert study.FEED_SESSIONS == 20
     assert study.HIDING_MIN_SESSIONS == 30
     assert (study.HIDING_BEFORE_DAYS, study.HIDING_AFTER_DAYS) == (90, 21)
-    assert study.MAX_BLANKED_SHARE == 0.05
     assert study.AFTER_MINUTES == 30
-    # The version the recompute writes (spec, "Making history work again").
-    assert study.RECOMPUTE_VERSION == 2
+    # The refusal share and the version the recompute writes are the enrich
+    # script's, not copies: the study has no constant of its own to drift.
+    assert not hasattr(study, 'MAX_BLANKED_SHARE')
+    assert not hasattr(study, 'RECOMPUTE_VERSION')
 
 
 def test_the_ask_prices_cover_the_ninety_days_the_list_reads():
