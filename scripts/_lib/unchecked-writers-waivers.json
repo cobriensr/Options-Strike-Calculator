@@ -22,7 +22,7 @@
     },
     {
       "file": "scripts/_lib/index-candle-backup.mjs",
-      "reason": "legacy .mjs helper that deletes and restores index_candles_1m rows for the undo; port to TypeScript per owner preference 2026-11-13"
+      "reason": "legacy .mjs helper that deletes and restores index_candles_1m rows for the repair and its undo; port to TypeScript per owner preference 2026-11-13"
     },
     {
       "file": "scripts/_lib/index-candle-fit.mjs",

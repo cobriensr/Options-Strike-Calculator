@@ -3,9 +3,9 @@
  * placeholder SPX and NDX one-minute rows in index_candles_1m with rows built
  * the owner-approved way (UW's SPY or QQQ final bar times that day's Schwab
  * daily-close ratio), one date and one symbol at a time, with a backup and an
- * undo. The CLI is arguments, guards and wiring; the decisions are here, in
- * index-candle-refit.mjs (the refit) and in index-candle-backup.mjs (the backup,
- * the manifest and the undo).
+ * undo. The CLI is arguments, guards and wiring; the decisions are in this
+ * module, index-candle-refit.mjs (the refit) and index-candle-backup.mjs (the
+ * backup, the manifest and the undo).
  * Spec: docs/superpowers/specs/2026-11-24-spx-candle-placeholder-repair.md
  * (Findings and Decision 2).
  *

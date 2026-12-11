@@ -1,7 +1,8 @@
 // @vitest-environment node
 
 /**
- * REAL-SQL test of the placeholder candle repair (index-candle-repair.mjs):
+ * REAL-SQL test of the placeholder candle repair and its refit and undo
+ * (index-candle-repair.mjs, index-candle-refit.mjs and index-candle-backup.mjs):
  * the delete predicate, the one-transaction replace, the backup and manifest
  * files, the undo, and the day check that runs before any write. The statements
  * run in pglite (real Postgres in WASM) on index_candles_1m built by the real
