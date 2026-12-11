@@ -1597,7 +1597,7 @@ describe('strandedRuns', () => {
   // A marker is the database clock when a backup was read: text order is time order.
   const at = (n: number): string => `2026-12-10T00:00:0${n}.000000Z`;
 
-  it('names a run that never committed, was not undone and has no later run of its kind on the day', async () => {
+  it('names a run that never committed, was not undone and has no later run of its kind on the day that stands', async () => {
     const dead = writeManifest(dir(), 'a', { committed: false, marker: at(1) });
 
     expect(await strandedRuns(dir(), ASKED)).toEqual([
@@ -1621,17 +1621,19 @@ describe('strandedRuns', () => {
   });
 
   it.each([
+    // A later run that stands read the day as the earlier one left it: the earlier one is not the last word.
     ['a committed run', { committed: true }, []],
-    ['a committed run that was undone', { committed: true, undone: true }, []],
     // Only the last run of a kind on a day can stand: the later one is named, not the first.
     ['an uncommitted run', { committed: false }, [2]],
+    // An undone run put its backup back, which is the day as the earlier run left it: that run still stands.
+    ['a committed run that was undone', { committed: true, undone: true }, [1]],
     [
       'an uncommitted run that was undone',
       { committed: false, undone: true },
-      [],
+      [1],
     ],
   ])(
-    'does not name a run once a later run of its kind on the day exists: %s',
+    'once a later run of its kind on the day exists, names the earlier one only if the later one does not stand: %s',
     async (_name, later, named) => {
       writeManifest(dir(), 'a', { committed: false, marker: at(1) });
       writeManifest(dir(), 'b', { marker: at(2), ...later });
@@ -1641,6 +1643,23 @@ describe('strandedRuns', () => {
       expect(stranded.map((r) => r.marker)).toEqual(named.map(at));
     },
   );
+
+  it('looks past every undone run to the last one that stands', async () => {
+    writeManifest(dir(), 'a', { committed: false, marker: at(1) });
+    writeManifest(dir(), 'b', {
+      committed: false,
+      undone: true,
+      marker: at(2),
+    });
+    writeManifest(dir(), 'c', { committed: true, undone: true, marker: at(3) });
+    expect((await strandedRuns(dir(), ASKED)).map((r) => r.marker)).toEqual([
+      at(1),
+    ]);
+
+    // A later run that stands, committed or not, covers the first again.
+    writeManifest(dir(), 'd', { committed: true, marker: at(4) });
+    expect(await strandedRuns(dir(), ASKED)).toEqual([]);
+  });
 
   it('still names a run when the later runs are of another kind, symbol or day, or are older', async () => {
     const dead = writeManifest(dir(), 'a', { committed: false, marker: at(5) });

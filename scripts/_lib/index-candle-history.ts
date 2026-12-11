@@ -1047,7 +1047,7 @@ export async function standingRuns(
     }));
 }
 
-/** A run that may have written and was never committed or undone, and nothing came after it. */
+/** A run that may have written and was never committed or undone, and no later run of its kind stands. */
 export interface StrandedRun {
   file: string;
   kind: string;
@@ -1059,15 +1059,17 @@ export interface StrandedRun {
 
 /**
  * The runs of one `kind` on one `symbol` that are stranded: `committed: false`,
- * not `undone`, and with no later manifest (by `marker`, the order `runUndo`
- * uses) of the same kind for the same symbol and date, whatever that later one
- * is. Such a run wrote, or may have, and nothing since has covered the day: a
- * re-run finds the day as the run left it, plans nothing and reports "nothing
- * to write". Oldest date first, then oldest run; `date` keeps one day. A run
- * with a later one is not named: that later run read the day as it stood, so
- * the day was not finished when it ran. Throws, naming the file, on a manifest
- * it cannot read, since it may be the run that stranded; a folder not made yet
- * has none.
+ * not `undone`, and with no later manifest that stands (by `marker`, the order
+ * `runUndo` uses) of the same kind for the same symbol and date. A later
+ * manifest stands when it is not `undone`, committed or not. Such a run wrote,
+ * or may have, and nothing since has covered the day: a re-run finds the day as
+ * the run left it, plans nothing and reports "nothing to write". Oldest date
+ * first, then oldest run; `date` keeps one day. A run with a later one that
+ * stands is not named: that later run read the day as it stood, so the day was
+ * not finished when it ran. A later run that was undone does not hide it: the
+ * undo put that run's backup back, and the backup is the day as the earlier run
+ * left it. Throws, naming the file, on a manifest it cannot read, since it may
+ * be the run that stranded; a folder not made yet has none.
  */
 export async function strandedRuns(
   dir: string,
@@ -1076,9 +1078,11 @@ export async function strandedRuns(
   const mine = (await listManifests(dir)).filter(
     ({ manifest }) => manifest.kind === kind && manifest.symbol === symbol,
   );
-  // The last backup of each day: a run before it is not the last word on its day.
+  // The last backup of each day that still stands (an undone run's day is
+  // back as before it): a run before it is not the last word on its day.
   const last = new Map<string, string>();
   for (const { manifest } of mine) {
+    if (manifest.undone === true) continue;
     const seen = last.get(manifest.date);
     if (seen === undefined || manifest.marker > seen) {
       last.set(manifest.date, manifest.marker);
@@ -1137,7 +1141,12 @@ export interface ShortOfPlan {
   days: number;
 }
 
-/** Why an h2 or h4 write can land fewer rows than it planned: the fence keeps a row that is `schwab` by then. */
+/**
+ * Why an h1 or h2 write can land fewer rows than it planned: their fence
+ * (`HISTORY_FENCE`) keeps a row that is `schwab` by then. H4's fence
+ * (`CLIP_FENCE`) keeps any row that is no longer `etf_fit`, so h4 has its own
+ * wording.
+ */
 export const SCHWAB_FENCE_CAUSE =
   'a row another writer made schwab after the day was read is kept as it is';
 

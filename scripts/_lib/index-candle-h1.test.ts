@@ -942,6 +942,73 @@ describe('runH1 --apply', () => {
     expect(text(out)).toContain(
       'SPX h1 2026-11-05 to 2026-11-05: 1 day(s): 1 written, 0 unchanged, 0 incomplete, 0 failed',
     );
+    // The summary does not pass the day off as complete: it says how far short.
+    expect(out.lines.slice(-2)).toEqual([
+      'SPX h1 2026-11-05 to 2026-11-05: 1 day(s): 1 written, 0 unchanged, 0 incomplete, 0 failed',
+      '  short of the plan: 5 of 380 planned row(s), in 1 day(s) (a row another writer made schwab after the day was read is kept as it is)',
+    ]);
+  });
+
+  it('adds up the shortfall over the days that have one, and leaves a clean day out of it', async () => {
+    await seedMixedDay();
+    await seedStored(DAY2, { count: 390, source: null });
+    await seedEtf(DAY);
+    await seedEtf(DAY2);
+    saveFile('SPX', DAY, candles(DAY));
+    saveFile('SPX', DAY2, candles(DAY2));
+    // Another writer makes minute 0 of the first day `schwab` as its write
+    // runs: the fence keeps it, so 379 of that day's 380 rows land.
+    let writes = 0;
+    const racing = Object.assign(
+      (strings: TemplateStringsArray, ...params: unknown[]) =>
+        (sql as unknown as (...a: unknown[]) => unknown)(strings, ...params),
+      sql,
+      {
+        query: async (statement: string, params: unknown[]) => {
+          if (statement.includes('INSERT INTO index_candles_1m')) {
+            if (writes++ === 0) {
+              await pg.query(
+                `UPDATE index_candles_1m SET source = 'schwab'
+                 WHERE symbol = 'SPX' AND market_time = 'r' AND timestamp = $1::timestamptz`,
+                [openZ(DAY)],
+              );
+            }
+          }
+          return (
+            sql as unknown as {
+              query: (s: string, p: unknown[]) => Promise<unknown>;
+            }
+          ).query(statement, params);
+        },
+      },
+    ) as unknown as Sql;
+
+    const out = await runH1(racing, { ...RUN, to: DAY2 });
+
+    expect(out.exitCode).toBe(0);
+    expect(text(out)).toContain(
+      'SPX 2026-11-05 (saved file): wrote 379 row(s)',
+    );
+    expect(text(out)).toContain(
+      'SPX 2026-11-06 (saved file): wrote 390 row(s) (',
+    );
+    expect(out.lines.slice(-2)).toEqual([
+      'SPX h1 2026-11-05 to 2026-11-06: 2 day(s): 2 written, 0 unchanged, 0 incomplete, 0 failed',
+      '  short of the plan: 1 of 770 planned row(s), in 1 day(s) (a row another writer made schwab after the day was read is kept as it is)',
+    ]);
+  });
+
+  it('says nothing about a shortfall when every planned row landed, or on a dry run', async () => {
+    await seedMixedDay();
+    await seedEtf(DAY);
+    saveFile('SPX', DAY, candles(DAY));
+
+    const dry = await runH1(sql, { ...RUN, apply: false });
+    const applied = await runH1(sql, RUN);
+
+    expect(text(dry)).not.toContain('short of the plan');
+    expect(text(applied)).not.toContain('short of the plan');
+    expect(text(applied)).toContain('1 written');
   });
 
   it('replaces NULL rows with schwab rows, logged as history-h1', async () => {
@@ -1559,6 +1626,27 @@ describe('runH1, a run killed before its commit', () => {
     expect(text(third)).toContain('nothing to write');
     expect(text(third)).not.toContain('STRANDED');
     expect(manifests()).toHaveLength(2);
+  });
+
+  it('still reports the day when a later run of it was undone: that undo put back the day the stranded run left', async () => {
+    const file = await strandTheDay();
+    const [name] = manifests();
+    writeFileSync(
+      path.join(historyDir(), 'later.manifest.json'),
+      JSON.stringify({
+        ...readManifest(name as string),
+        marker: '9999-01-01T00:00:00.000000Z',
+        committed: true,
+        undone: true,
+      }),
+    );
+
+    const out = await runH1(sql, { ...RUN, apply: false });
+
+    expect(out.exitCode).toBe(1);
+    expect(text(out)).toContain(`undo ${file} --apply`);
+    expect(text(out)).not.toContain('later.manifest.json');
+    expect(text(out)).toContain('0 failed, 1 stranded');
   });
 
   it('does not call the day stranded after a rejected write, a re-run that writes and commits, and a third run', async () => {

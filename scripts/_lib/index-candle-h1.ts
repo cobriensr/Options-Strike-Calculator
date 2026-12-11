@@ -73,16 +73,19 @@ import { ctClock, minuteRuns } from './ct-clock.js';
 import {
   HISTORY_FENCE,
   HISTORY_WRITERS,
+  SCHWAB_FENCE_CAUSE,
   backupIndexDay,
   checkDates,
   commitManifest,
   historyGuard,
   runLog,
+  shortOfPlanLines,
   stoppedResult,
   strandedCheck,
   strandedTail,
   type CommandResult,
   type EmitLines,
+  type ShortOfPlan,
 } from './index-candle-history.js';
 import {
   SCHWAB_BASE,
@@ -481,6 +484,8 @@ type DayStatus =
 interface DayResult {
   status: DayStatus;
   lines: string[];
+  /** On a written day: the rows the plan had to write and the rows the write landed. */
+  rows?: { planned: number; landed: number };
 }
 
 const errorText = (err: unknown): string =>
@@ -618,6 +623,7 @@ async function runDay(input: DayInput): Promise<DayResult> {
       ...extra,
       `  manifest ${manifestFile}`,
     ],
+    rows: { planned: toWrite, landed },
   };
 }
 
@@ -663,14 +669,16 @@ function daysOf(
  * write) is listed and the run goes on: exit 1 at the end. An incomplete day
  * names its saved file (a short answer is saved before it is judged, and every
  * run reads the file) and says deleting it makes the next run fetch the day
- * again. A day that plans
- * nothing to write looks for a stranded run of its own (`strandedCheck`: an h1
- * manifest of the day that never committed and was not undone, with no later
- * one): such a day is named with the manifest and its undo, counts as bad, and
- * the run ends with exit 1, dry run or not. Never rejects for a day. A floor
- * read rejected before a day ends the run with exit 1, the lines so far, the
- * reason and the days not run; one rejected before the run starts propagates
- * (nothing was done yet, and the CLI ends with exit 1).
+ * again. A written day whose write landed fewer rows than it planned (the fence
+ * kept a row another writer had made `schwab` by then) is not failed, but the
+ * summary adds how far short the run fell (`shortOfPlanLines`). A day that
+ * plans nothing to write looks for a stranded run of its own (`strandedCheck`:
+ * an h1 manifest of the day that never committed and was not undone, with no
+ * later one that stands): such a day is named with the manifest and its undo,
+ * counts as bad, and the run ends with exit 1, dry run or not. Never rejects
+ * for a day. A floor read rejected before a day ends the run with exit 1, the
+ * lines so far, the reason and the days not run; one rejected before the run
+ * starts propagates (nothing was done yet, and the CLI ends with exit 1).
  *
  * With `emit`, each day's lines and then the summary are handed to it as soon
  * as they are final (`runLog`), so a run that is killed has printed the days it
@@ -702,6 +710,7 @@ export async function runH1(
     stranded: 0,
     failed: 0,
   };
+  const short: ShortOfPlan = { rows: 0, planned: 0, days: 0 };
   for (const [i, day] of days.entries()) {
     let bars: SettleCandle[] | null = null;
     let loadError: string | null = null;
@@ -776,6 +785,13 @@ export async function runH1(
       }
     }
     counts[result.status]++;
+    if (result.rows !== undefined) {
+      short.planned += result.rows.planned;
+      if (result.rows.landed < result.rows.planned) {
+        short.rows += result.rows.planned - result.rows.landed;
+        short.days++;
+      }
+    }
     // Printed now, not when the run returns: a run that is killed part-way has
     // already shown every day it finished, manifest included.
     report(result.lines);
@@ -789,6 +805,9 @@ export async function runH1(
         : `${counts['would-write']} would write, ${counts.unchanged} unchanged`) +
       `, ${counts.incomplete} incomplete, ${counts.failed} failed` +
       strandedTail(counts.stranded),
+    // A written day whose write landed fewer rows than it planned is not
+    // passed off as complete: the summary says how far short the run fell.
+    ...shortOfPlanLines(short, SCHWAB_FENCE_CAUSE),
     ...(apply
       ? []
       : ['DRY RUN: nothing written. Re-run with --apply to write.']),
