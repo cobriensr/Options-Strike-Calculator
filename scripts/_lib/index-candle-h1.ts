@@ -115,7 +115,7 @@ function configOf(symbol: string): (typeof INDEX_SYMBOLS)[number] {
  * days are. Found through git like the history folder, so a worktree reads and
  * writes the main checkout's. Throws when git cannot name it.
  */
-export function schwabFilesDir(): string {
+function schwabFilesDir(): string {
   return join(backupDirFromGit(HERE), 'schwab-1m');
 }
 
@@ -190,7 +190,8 @@ export async function loadSchwabDay(
  * then are the candles returned. The token is read from the Redis the live
  * crons keep it in, so the caller must have passed `historyGuard` with
  * `fetchesSchwab`. Throws, with nothing saved, on missing settings, a login
- * that has lapsed, a failed or non-JSON answer, and an empty or unusable one.
+ * that has lapsed, a failed or non-JSON answer, and an empty or unusable one
+ * (a malformed candle included, as `loadSchwabDay` refuses it).
  */
 export async function fetchSchwabDay(
   symbol: StoredSymbol,
@@ -247,6 +248,14 @@ export async function fetchSchwabDay(
       );
     }
     throw err;
+  }
+  // A candle the parser dropped could read as a halt minute and the day be
+  // written with a hole, and the file saved below would be refused by
+  // `loadSchwabDay` on the next run: the same refusal, before anything is saved.
+  if (parsed.malformed > 0) {
+    throw new Error(
+      `Schwab pricehistory ${cfg.schwab} ${date} is unusable: ${parsed.malformed} malformed candle(s)`,
+    );
   }
 
   // `parsePriceHistory` took the body as `{ candles: [...] }`, so this is the list.
@@ -591,6 +600,7 @@ async function runDay(input: DayInput): Promise<DayResult> {
   }
 
   let manifestFile: string | null = null;
+  let landed: number;
   try {
     manifestFile = (
       await backupIndexDay(sql, {
@@ -600,10 +610,11 @@ async function runDay(input: DayInput): Promise<DayResult> {
         plannedMinutes: plan.rows.map((r) => r.timestamp),
       })
     ).manifestFile;
-    await writeIndexRows(sql, plan.rows, {
+    const result = await writeIndexRows(sql, plan.rows, {
       fence: HISTORY_FENCE,
       writer: HISTORY_WRITERS.h1,
     });
+    landed = result.inserted + result.updated;
     await commitManifest(manifestFile);
   } catch (err) {
     return {
@@ -621,7 +632,12 @@ async function runDay(input: DayInput): Promise<DayResult> {
   return {
     status: 'written',
     lines: [
-      `${head}: wrote ${toWrite} row(s) (${detail})`,
+      // What the database says it wrote. A row another writer made `schwab`
+      // after the plan is kept by the fence, so the count can fall short of
+      // the plan's: both are shown, and the day is not failed for it.
+      `${head}: wrote ${landed} row(s)` +
+        (landed === toWrite ? '' : `, the plan had ${toWrite}`) +
+        ` (${detail})`,
       ...extra,
       `  manifest ${manifestFile}`,
     ],
@@ -669,7 +685,9 @@ const guardStop = (lines: string[]): CommandResult => ({
  * fetched (saved to its file), a dry run included, and refused in that window.
  * One day's failure (a bad file, a failed fetch, an incomplete day, a rejected
  * write) is listed and the run goes on: exit 1 at the end. Never rejects for a
- * day; a rejection from the floor read propagates (the CLI ends with exit 1).
+ * day. A floor read rejected before a day ends the run with exit 1, the lines
+ * so far, the reason and the days not run; one rejected before the run starts
+ * propagates (nothing was done yet, and the CLI ends with exit 1).
  */
 export async function runH1(
   sql: Sql,
@@ -707,9 +725,24 @@ export async function runH1(
     // looks at the file.
     const fetchesSchwab = loadError === null && bars === null;
 
-    const stop =
-      clockRefusal(apply, fetchesSchwab) ??
-      checkDates([day], await readSwitchFloor(sql));
+    // The floor read can be rejected (a dropped connection): the run stops
+    // here with the days already done listed, their manifests included, not
+    // with a bare abort that loses them.
+    let stop: string | null;
+    try {
+      stop =
+        clockRefusal(apply, fetchesSchwab) ??
+        checkDates([day], await readSwitchFloor(sql));
+    } catch (err) {
+      return {
+        exitCode: EXIT_FAILED,
+        lines: [
+          ...lines,
+          `Stopped before ${day}: could not read the switch floor: ${errorText(err)}`,
+          `Not run: ${days.slice(i).join(', ')}`,
+        ],
+      };
+    }
     if (stop !== null) {
       return guardStop([
         ...lines,

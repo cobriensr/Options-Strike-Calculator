@@ -657,6 +657,21 @@ describe('fetchSchwabDay', () => {
       /no candles list/,
     ],
     [
+      // The loader refuses such a file, so saving it would leave a file the
+      // next run refuses; and a dropped candle can read as a halt minute.
+      'a candle with a missing field',
+      () =>
+        mocks.fetch.mockResolvedValue(
+          ok({
+            candles: [
+              ...candles(DAY, { count: 5 }),
+              { open: 1, high: 2, close: 1 },
+            ],
+          }),
+        ),
+      /Schwab pricehistory \$SPX 2026-11-05 is unusable: 1 malformed candle\(s\)/,
+    ],
+    [
       'a login that has lapsed',
       () =>
         mocks.redisGet.mockResolvedValue({
@@ -882,6 +897,51 @@ describe('planH1Day', () => {
 
 describe('runH1 --apply', () => {
   const RUN = { symbol: 'SPX', from: DAY, to: DAY, apply: true } as const;
+
+  it('prints what was written, and the plan count as well when they differ, without failing the day', async () => {
+    await seedMixedDay();
+    await seedEtf(DAY);
+    saveFile('SPX', DAY, candles(DAY));
+    // Between the plan and the write another writer makes the first 5 minutes
+    // `schwab`: the fence keeps them, so 375 of the 380 planned rows land.
+    let raced = false;
+    const racing = Object.assign(
+      (strings: TemplateStringsArray, ...params: unknown[]) =>
+        (sql as unknown as (...a: unknown[]) => unknown)(strings, ...params),
+      sql,
+      {
+        query: async (statement: string, params: unknown[]) => {
+          if (!raced && statement.includes('INSERT INTO index_candles_1m')) {
+            raced = true;
+            await pg.query(
+              `UPDATE index_candles_1m SET source = 'schwab'
+               WHERE symbol = 'SPX' AND market_time = 'r'
+                 AND timestamp >= $1::timestamptz
+                 AND timestamp < $1::timestamptz + interval '5 minutes'`,
+              [openZ(DAY)],
+            );
+          }
+          return (
+            sql as unknown as {
+              query: (s: string, p: unknown[]) => Promise<unknown>;
+            }
+          ).query(statement, params);
+        },
+      },
+    ) as unknown as Sql;
+
+    const out = await runH1(racing, RUN);
+
+    expect(raced).toBe(true);
+    expect(out.exitCode).toBe(0);
+    expect(await revisions('history-h1')).toHaveLength(375);
+    expect(text(out)).toContain(
+      "SPX 2026-11-05 (saved file): wrote 375 row(s), the plan had 380 (390 planned, 10 already schwab, kept, 10 of those differ from Schwab's file)",
+    );
+    expect(text(out)).toContain(
+      'SPX h1 2026-11-05 to 2026-11-05: 1 day(s): 1 written, 0 unchanged, 0 incomplete, 0 failed',
+    );
+  });
 
   it('replaces NULL rows with schwab rows, logged as history-h1', async () => {
     await seedMixedDay();
@@ -1504,6 +1564,11 @@ describe('runH1, the guards', () => {
 
       expect(out.exitCode).toBe(3);
       expect(text(out)).toMatch(/Schwab crons are active/);
+      // The window in CT (13:00-22:59 UTC), no UTC clock time.
+      expect(text(out)).toContain(
+        '7:00 AM–4:59 PM CT (8:00 AM–5:59 PM CT in daylight time)',
+      );
+      expect(text(out)).not.toContain('UTC');
       expect(text(out)).not.toMatch(/--allow/);
       expect(text(out)).toContain('Stopped before 2026-11-05');
       expect(text(out)).toContain('Not run: 2026-11-05');
@@ -1577,6 +1642,41 @@ describe('runH1, the guards', () => {
       'SPX 2026-11-05 (saved file): wrote 390 row(s)',
     );
     expect(text(out)).toMatch(/Stopped before 2026-11-06: Refusing 2026-11-06/);
+    expect(await stored(DAY2)).toEqual([]);
+  });
+
+  it('stops with exit 1 and the lines so far when the floor read before a day is rejected', async () => {
+    await seedDay();
+    await seedDay(DAY2);
+    // The first two floor reads (before the run, before day 1) answer; the
+    // third (before day 2) is rejected, as a dropped Neon connection would.
+    let reads = 0;
+    const failing = Object.assign(
+      (strings: TemplateStringsArray, ...params: unknown[]) => {
+        if (strings.join('').includes('MIN(date)') && ++reads >= 3) {
+          return Promise.reject(new Error('connection reset'));
+        }
+        return (sql as unknown as (...a: unknown[]) => unknown)(
+          strings,
+          ...params,
+        );
+      },
+      sql,
+    ) as unknown as Sql;
+
+    const out = await runH1(failing, { ...RUN, from: DAY, to: DAY2 });
+
+    // The day already written is reported, manifest path included, so the
+    // operator can undo it; the run says why it stopped and what it did not do.
+    expect(out.exitCode).toBe(1);
+    expect(text(out)).toContain(
+      'SPX 2026-11-05 (saved file): wrote 390 row(s)',
+    );
+    expect(text(out)).toMatch(/ manifest .*\.manifest\.json/);
+    expect(text(out)).toContain(
+      'Stopped before 2026-11-06: could not read the switch floor: connection reset',
+    );
+    expect(text(out)).toContain('Not run: 2026-11-06');
     expect(await stored(DAY2)).toEqual([]);
   });
 });
