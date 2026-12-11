@@ -52,20 +52,16 @@ import {
   INDEX_DB_ATTEMPT_TIMEOUT_MS,
   readSwitchFloor,
 } from '../../api/_lib/index-candles-write.js';
-import {
-  EXIT_FAILED,
-  EXIT_GUARD_STOP,
-  EXIT_OK,
-  WRITE_BATCH,
-  chunk,
-} from './backfill-cli.mjs';
+import { EXIT_FAILED, EXIT_OK, WRITE_BATCH, chunk } from './backfill-cli.mjs';
 import { backupDirFromGit } from './backup-dir-from-git.mjs';
 import { insertedIdsOf } from './index-candle-h2.js';
 import {
   backupIndexDay,
+  canonicalMinute,
   checkDates,
   commitManifest,
   historyGuard,
+  stoppedResult,
   type ClassifyFields,
   type CommandResult,
 } from './index-candle-history.js';
@@ -257,6 +253,8 @@ interface DayResult {
   lines: string[];
   /** Rows per class: the plan in a dry run, what the write returned with `apply`. */
   counts: Counts;
+  /** Rows the day planned that the write did not take (a row given a source after the day was read); 0 unless a day was labelled. */
+  short: number;
 }
 
 interface DayInput {
@@ -271,6 +269,7 @@ const failed = (lines: string[]): DayResult => ({
   status: 'failed',
   lines,
   counts: noCounts(),
+  short: 0,
 });
 
 /** Classify one day and, with `apply`, back it up, label it and commit. Never rejects. */
@@ -281,6 +280,10 @@ async function runDay(input: DayInput): Promise<DayResult> {
   let labelled: Map<number, ClassifiedSource>;
   try {
     rows = await readNullRows(sql, symbol, day);
+    // `backupIndexDay` refuses a minute that is not on the day (it would sit
+    // outside the backup's window). A dry run makes no backup, so it runs the
+    // same check here: it must not plan a day `--apply` then fails.
+    for (const row of rows) canonicalMinute(row.timestamp, day);
     labelled = classifyRows(rows, insertedIds);
   } catch (err) {
     return failed([`${head}: FAILED, nothing was written: ${errorText(err)}`]);
@@ -290,6 +293,7 @@ async function runDay(input: DayInput): Promise<DayResult> {
       status: 'unchanged',
       lines: [`${head}: nothing to label (no regular row with a NULL source)`],
       counts: noCounts(),
+      short: 0,
     };
   }
 
@@ -305,6 +309,7 @@ async function runDay(input: DayInput): Promise<DayResult> {
         `${head}: would label ${rows.length} row(s): ${planText(byClass)}`,
       ],
       counts: planned,
+      short: 0,
     };
   }
 
@@ -347,6 +352,7 @@ async function runDay(input: DayInput): Promise<DayResult> {
       `  manifest ${manifestFile}`,
     ],
     counts: landed,
+    short: rows.length - sum(landed),
   };
 }
 
@@ -355,20 +361,19 @@ export interface ClassifyOptions {
   apply: boolean;
 }
 
-const guardStop = (lines: string[]): CommandResult => ({
-  exitCode: EXIT_GUARD_STOP,
-  lines,
-});
-
 /**
  * The `classify` command over every date before the switch floor that holds a
  * regular row with a NULL `source`, oldest first. Every day is a dry run unless
  * `apply`. Checked before the run and again before each day: the clock (only
  * with `apply`: nothing here calls UW or Schwab) and the switch floor. A
- * refusal ends the run with exit 3, the days before it kept, the rest listed as
- * not run; with no floor there is no date to touch, and that is exit 3 as well.
- * One day's failure (a read, a backup, a rejected write, a commit) is listed
- * and the run goes on: exit 1 at the end. Never rejects for a day. A floor read
+ * refusal ends the run with the days before it kept and the rest listed as not
+ * run: exit 3, or exit 1 when a day before it failed (`stoppedResult`), so the
+ * stop does not hide the failure; with no floor there is no date to touch, and
+ * that is exit 3 as well. One day's failure (a read, a minute that is not on
+ * the day, a backup, a rejected write, a commit) is listed and the run goes on:
+ * exit 1 at the end. A labelled day whose write took fewer rows than it
+ * planned is not a failure, and the summary says how far short it fell. Never
+ * rejects for a day. A floor read
  * rejected before a day ends the run with exit 1, the lines so far, the reason
  * and the days not run; one rejected before the run starts, an unreadable or
  * torn manifest folder and a git that cannot name the checkout propagate
@@ -379,13 +384,13 @@ export async function runClassify(
   { symbol, apply }: ClassifyOptions,
 ): Promise<CommandResult> {
   const clockRefusal = apply ? historyGuard({ fetchesSchwab: false }) : null;
-  if (clockRefusal !== null) return guardStop([clockRefusal]);
+  if (clockRefusal !== null) return stoppedResult([clockRefusal]);
 
   const floor = await readSwitchFloor(sql);
   // No floor means no date is safe to touch: `checkDates` refuses it.
   const days = floor === null ? [] : await classifyDays(sql, symbol, floor);
   const floorRefusal = checkDates(days, floor);
-  if (floorRefusal !== null) return guardStop([floorRefusal]);
+  if (floorRefusal !== null) return stoppedResult([floorRefusal]);
   const first = days[0];
   const last = days.at(-1);
   if (first === undefined || last === undefined) {
@@ -408,6 +413,7 @@ export async function runClassify(
     failed: 0,
   };
   const rowTotals = noCounts();
+  const short = { rows: 0, days: 0 };
   for (const [i, day] of days.entries()) {
     // The floor read can be rejected (a dropped connection): the run stops
     // here with the days already done listed, their manifests included, not
@@ -428,16 +434,23 @@ export async function runClassify(
       };
     }
     if (stop !== null) {
-      return guardStop([
-        ...lines,
-        `Stopped before ${day}: ${stop}`,
-        `Not run: ${days.slice(i).join(', ')}`,
-      ]);
+      return stoppedResult(
+        [
+          ...lines,
+          `Stopped before ${day}: ${stop}`,
+          `Not run: ${days.slice(i).join(', ')}`,
+        ],
+        statuses.failed,
+      );
     }
 
     const result = await runDay({ sql, symbol, day, insertedIds, apply });
     statuses[result.status]++;
     for (const c of CLASSES) rowTotals[c] += result.counts[c];
+    if (result.short > 0) {
+      short.rows += result.short;
+      short.days++;
+    }
     lines.push(...result.lines);
   }
 
@@ -449,6 +462,13 @@ export async function runClassify(
       `, ${statuses.unchanged} unchanged, ${statuses.failed} failed`,
     `  rows ${apply ? 'labelled' : 'that would be labelled'}: ${countsText(rowTotals)}`,
   );
+  // A labelled day whose write took fewer rows than it planned is not passed
+  // off as complete: the summary says how far short the run fell.
+  if (short.rows > 0) {
+    lines.push(
+      `  short of the plan: ${short.rows} of ${sum(rowTotals) + short.rows} planned row(s), in ${short.days} day(s) (a row that got a source after the day was read is kept as it is)`,
+    );
+  }
   if (!apply) {
     lines.push('DRY RUN: nothing written. Re-run with --apply to write.');
   }

@@ -235,6 +235,13 @@ describe('parseHistoryArgs', () => {
     expect(entry).toMatch(/dry run is not refused/);
   });
 
+  it('says in the usage that a guard stopping a run after a failed or skipped day is exit 1, not 3', () => {
+    expect(USAGE).toMatch(/3 a guard refused\./);
+    expect(USAGE).toMatch(
+      /A guard that\s+stops a run after a day failed or was skipped is exit 1, not 3/,
+    );
+  });
+
   it('keeps classify out of the kinds changed-days lists: it changes no price', () => {
     expect(parseHistoryArgs(['changed-days']).kinds).not.toContain('classify');
     expect(() =>

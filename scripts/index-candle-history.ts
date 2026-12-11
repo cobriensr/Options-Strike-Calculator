@@ -91,26 +91,28 @@
  *
  * Guards, with no flag to lift them: no write 08:15-15:30 CT on a weekday (an
  * `h2` or `h5` dry run is refused then too, for its UW calls; a `classify` dry
- * run is not, it calls nobody), no
- * Schwab call on a weekday 7:00 AM-4:59 PM CT, or 8:00 AM-5:59 PM CT in
- * daylight time (13:00-22:59 UTC: the token is never refreshed while the
- * Schwab crons run; `h2` makes its one Schwab call up front, so only its
- * first check is against this window), no date on or after the switch floor
- * (the first session the live cron wrote), and no date at all while there is
- * no floor. They are checked before a run and again before each day.
+ * run is not, it calls nobody), no Schwab call on a weekday 7:00 AM-4:59 PM CT,
+ * or 8:00 AM-5:59 PM CT in daylight time (13:00-22:59 UTC: the token is never
+ * refreshed while the Schwab crons run; `h2` makes its one Schwab call up
+ * front, so only its first check is against this window), no date on or after
+ * the switch floor (the first session the live cron wrote), and no date at all
+ * while there is no floor. They are checked before a run and again before each
+ * day.
  *
  * WARNING: .env.local points at the PRODUCTION Neon branch. Read the dry run
  * first.
  *
  * Environment: DATABASE_URL, for `h1`, `h2`, `h2-days`, `h5`, `h5-days`,
- * `classify` and `undo` (it is not read for `changed-days`, which reads the manifests in the
- * folder only). `h1` also reads the Schwab login and the Redis it is kept in
+ * `classify` and `undo` (it is not read for `changed-days`, which reads the
+ * manifests in the folder only). `h1` also reads the Schwab login and the Redis it is kept in
  * (UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN, SCHWAB_CLIENT_ID,
  * SCHWAB_CLIENT_SECRET) when a day has no saved file, and `h2` always does. `h2`
  * and `h5` also need UW_API_KEY.
  *
  * Exit codes: 0 done, 1 a day skipped or failed (or DATABASE_URL missing, or
- * the run aborted), 2 bad flags, 3 a guard refused. The code is set on
+ * the run aborted), 2 bad flags, 3 a guard refused. A guard that stops a run
+ * after a day failed or was skipped (h1: incomplete) is 1, not 3, so the stop
+ * does not hide the failure (`stoppedResult`). The code is set on
  * `process.exitCode`, never with `process.exit`, so a piped stdout is flushed
  * before the process ends.
  */

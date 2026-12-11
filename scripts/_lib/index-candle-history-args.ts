@@ -103,7 +103,8 @@ export const USAGE = [
   'Every write command is a dry run unless --apply is given. It refuses 08:15-15:30 CT on a',
   'weekday (h2 and h5 in a dry run too, see above; classify only with --apply), any date on or',
   'after the switch floor, and any date at all with no floor.',
-  'Exit codes: 0 done, 1 a day skipped or failed, 2 bad flags, 3 a guard refused.',
+  'Exit codes: 0 done, 1 a day skipped or failed, 2 bad flags, 3 a guard refused. A guard that',
+  'stops a run after a day failed or was skipped is exit 1, not 3: the stop does not hide it.',
 ].join('\n');
 
 /** The commands, and the flags each takes (a later task adds its command here). */

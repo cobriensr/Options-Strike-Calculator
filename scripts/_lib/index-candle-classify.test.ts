@@ -638,7 +638,39 @@ describe('runClassify, what it labels', () => {
     expect(text(out)).toContain(
       'SPX 2026-09-15: labelled 4 row(s): etf_fit 0, etf_live 4, the plan had 5',
     );
-    expect(text(out)).toContain('1 day(s): 1 labelled, 0 unchanged, 0 failed');
+    // The summary does not pass the day off as complete: it says how far short.
+    expect(out.lines.slice(-3)).toEqual([
+      'SPX classify 2026-09-15 to 2026-09-15: 1 day(s): 1 labelled, 0 unchanged, 0 failed',
+      '  rows labelled: etf_fit 0, etf_live 4',
+      '  short of the plan: 1 of 5 planned row(s), in 1 day(s) (a row that got a source after the day was read is kept as it is)',
+    ]);
+  });
+
+  it('adds up the shortfall over the days that have one, and leaves a clean day out of it', async () => {
+    await seedStored(DAY, { count: 3 });
+    await seedStored(DAY2, { count: 2 });
+    await seedStored(DAY3, { count: 4 });
+    let writes = 0;
+    const racing = wrapped({
+      transaction: async () => {
+        // Rows 1 (day one) and 6 (day three) are given a source as each day is written.
+        const id = [1, 0, 6][writes++];
+        if (id) {
+          await pg.query(
+            `UPDATE index_candles_1m SET source = 'schwab' WHERE id = ${id}`,
+          );
+        }
+      },
+    });
+
+    const out = await runClassify(racing, run());
+
+    expect(out.exitCode).toBe(0);
+    expect(out.lines.slice(-3)).toEqual([
+      'SPX classify 2026-09-15 to 2026-09-17: 3 day(s): 3 labelled, 0 unchanged, 0 failed',
+      '  rows labelled: etf_fit 0, etf_live 7',
+      '  short of the plan: 2 of 9 planned row(s), in 2 day(s) (a row that got a source after the day was read is kept as it is)',
+    ]);
   });
 
   it('says a day is unchanged, with no backup and no manifest, when its rows were labelled between the list and the day', async () => {
@@ -1043,6 +1075,33 @@ describe('runClassify, failures', () => {
     expect((await sourcesOf([1, 2, 3])).every((s) => s === null)).toBe(true);
   });
 
+  it('fails that day the same way in a dry run, so it never promises a day --apply fails', async () => {
+    await seedStored(DAY, { count: 2 });
+    await seedStored(DAY, {
+      count: 1,
+      startIso: `${DAY2}T15:00:00.000Z`,
+    });
+    await seedStored(DAY2, { count: 2 }); // ids 4, 5: a good day after it
+
+    const dry = await runClassify(sql, run({ apply: false }));
+    const applied = await runClassify(sql, run());
+
+    const failure =
+      /SPX 2026-09-15: FAILED, nothing was written: planned minute \S+ is not on 2026-09-15 \(ET\)/;
+    expect(dry.exitCode).toBe(1);
+    expect(text(dry)).toMatch(failure);
+    expect(text(dry)).not.toContain('would label 3');
+    expect(text(dry)).toContain(
+      '2 day(s): 1 would label, 0 unchanged, 1 failed',
+    );
+    expect(applied.exitCode).toBe(1);
+    expect(text(applied)).toMatch(failure);
+    // The dry run and --apply name the same fault, and the good day is kept.
+    expect(text(dry).match(failure)?.[0]).toBe(
+      text(applied).match(failure)?.[0],
+    );
+  });
+
   it('rejects, with nothing done, when the repair manifest folder cannot be read', async () => {
     await seedStored(DAY, { count: 2 });
     rmSync(repairDir(), { recursive: true });
@@ -1190,6 +1249,30 @@ describe('runClassify, the guards', () => {
     expect(text(out)).toMatch(/Stopped before 2026-09-16: Refusing 2026-09-16/);
     expect(text(out)).toContain('Not run: 2026-09-16');
     expect(await sourcesOf([3, 4])).toEqual([null, null]);
+  });
+
+  it('ends with exit 1, not 3, when a guard stops the run after a day failed: the stop does not hide the failure', async () => {
+    await seedStored(DAY, { count: 2 });
+    await seedStored(DAY2, { count: 2 });
+    await pg.query(
+      `ALTER TABLE index_candles_1m ADD CONSTRAINT reject_label
+         CHECK (NOT (source = 'etf_live' AND date = '${DAY}'))`,
+    );
+    // Floor reads: before the run, before day 1, before day 2.
+    let reads = 0;
+    const moving = wrapped({
+      template: (statement) =>
+        statement.includes('MIN(date)') && ++reads >= 3
+          ? Promise.resolve([{ floor: DAY2 }])
+          : undefined,
+    });
+
+    const out = await runClassify(moving, run());
+
+    expect(out.exitCode).toBe(1);
+    expect(text(out)).toContain('SPX 2026-09-15: FAILED');
+    expect(text(out)).toMatch(/Stopped before 2026-09-16: Refusing 2026-09-16/);
+    expect(text(out)).toContain('Not run: 2026-09-16');
   });
 
   it('stops with exit 1 and the lines so far when the floor read before a day is rejected', async () => {
@@ -1370,24 +1453,116 @@ describe('undo of a classify run', () => {
     expect(allowed.exitCode).toBe(0);
   });
 
-  it('refuses a manifest that names a row its backup does not hold with a NULL source, before any write, a dry run too', async () => {
+  it('refuses a manifest that names a row its backup does not hold, before any write, a dry run too', async () => {
     await seedStored(DAY, { count: 3 });
-    await seedStored(DAY, { from: 3, count: 1, source: 'schwab' }); // id 4
     await runClassify(sql, run());
     const { name, file } = manifestOf(DAY);
     const manifest = readManifest(name);
     writeFileSync(
       file,
-      JSON.stringify({ ...manifest, etfFitIds: [4], etfLiveIds: [1, 2, 3] }),
+      JSON.stringify({ ...manifest, etfFitIds: [99], etfLiveIds: [1, 2, 3] }),
     );
     const before = await table();
 
     for (const apply of [false, true]) {
       await expect(undoHistory(sql, file, { apply })).rejects.toThrow(
-        /lists row 4 as etf_fit, but its backup holds no row 4 with a NULL source/,
+        /lists row 99 as etf_fit, but its backup holds no row 99/,
       );
     }
     expect(await table()).toEqual(before);
+  });
+
+  it('skips a listed row its backup holds with a source: the run never labelled it, and the row stays as it is', async () => {
+    await seedStored(DAY, { count: 3 });
+    await seedStored(DAY, { from: 3, count: 1, source: 'schwab' }); // id 4
+    await runClassify(sql, run());
+    const { name, file } = manifestOf(DAY);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...readManifest(name),
+        etfFitIds: [4],
+        etfLiveIds: [1, 2, 3],
+      }),
+    );
+
+    const dry = await undoHistory(sql, file, { apply: false });
+    const report = await undoHistory(sql, file, { apply: true });
+
+    expect(dry).toMatchObject({ backedUp: 3, restored: 0 });
+    expect(report).toMatchObject({ backedUp: 3, restored: 3 });
+    expect(await sourcesOf([1, 2, 3, 4])).toEqual([null, null, null, 'schwab']);
+    expect(readManifest(name).undone).toBe(true);
+  });
+
+  it('is not left with a manifest no undo accepts when a row is given a source between the read and the backup', async () => {
+    await seedStored(DAY, { count: 5 });
+    // After the day was read and before the backup read it: another writer's schwab bar.
+    const racing = wrapped({
+      template: (statement) =>
+        statement.includes('AS marker')
+          ? pg
+              .query(
+                `UPDATE index_candles_1m SET source = 'schwab' WHERE id = 2`,
+              )
+              .then(async () => {
+                const { rows } = await pg.query(
+                  `SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS marker`,
+                );
+                return rows;
+              })
+          : undefined,
+    });
+
+    const out = await runClassify(racing, run());
+    const { name, file } = manifestOf(DAY);
+
+    expect(out.exitCode).toBe(0);
+    expect(text(out)).toContain('labelled 4 row(s)');
+    expect(readManifest(name)).toMatchObject({ etfLiveIds: [1, 2, 3, 4, 5] });
+    expect(await sourcesOf([1, 2, 3, 4, 5])).toEqual([
+      'etf_live',
+      'schwab',
+      'etf_live',
+      'etf_live',
+      'etf_live',
+    ]);
+
+    const undone = await undoHistory(sql, file, { apply: true });
+
+    expect(undone).toMatchObject({ backedUp: 4, restored: 4 });
+    expect(await sourcesOf([1, 2, 3, 4, 5])).toEqual([
+      null,
+      'schwab',
+      null,
+      null,
+      null,
+    ]);
+  });
+
+  it('refuses a manifest that lists a row twice even when its backup holds that row with a source, which is skipped once', async () => {
+    await seedStored(DAY, { count: 3 });
+    await seedStored(DAY, { from: 3, count: 1, source: 'schwab' }); // id 4
+    await runClassify(sql, run());
+    const { name, file } = manifestOf(DAY);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...readManifest(name),
+        etfFitIds: [4],
+        etfLiveIds: [4, 1, 2, 3],
+      }),
+    );
+
+    await expect(undoHistory(sql, file, { apply: true })).rejects.toThrow(
+      /lists row 4 twice/,
+    );
+    expect(await sourcesOf([1, 2, 3, 4])).toEqual([
+      'etf_live',
+      'etf_live',
+      'etf_live',
+      'schwab',
+    ]);
   });
 
   it('refuses a manifest that lists a row twice', async () => {
