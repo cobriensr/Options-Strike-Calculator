@@ -375,8 +375,12 @@ describe('GexLandscape with the real data hook: the Top 5 pills', () => {
   const HELD_FROM_A_TO_B = [5980, 5985, 6015, 6020];
   const HELD_FROM_A_TO_C = [5980, 6015, 6020];
 
-  /** A live reply for poll `k` with `gamma` per strike. */
-  function reply(k: number, gamma: Record<number, number>) {
+  /** A live reply for poll `k` with `gamma` per strike; `over` replaces fields. */
+  function reply(
+    k: number,
+    gamma: Record<number, number>,
+    over: Record<string, unknown> = {},
+  ) {
     return body({
       asOf: minuteAt(k),
       availableMinutes: [minuteAt(k - 2), minuteAt(k - 1), minuteAt(k)],
@@ -384,6 +388,7 @@ describe('GexLandscape with the real data hook: the Top 5 pills', () => {
         spot: 6000,
         strikes: PILL_STRIKES.map((s) => row(s, gamma[s]!)),
       },
+      ...over,
     });
   }
 
@@ -451,20 +456,23 @@ describe('GexLandscape with the real data hook: the Top 5 pills', () => {
       });
 
   /**
-   * Wait until poll `k` has been mirrored into the capture-minute select, which
+   * Wait until `minute` has been mirrored into the capture-minute select, which
    * is the panel's last commit for a response, then let React finish. A DOM
    * property change gives `waitFor` nothing to observe, so this waits on real
    * timers by hand.
    */
-  async function settleOn(k: number) {
-    for (let i = 0; i < 500 && mirroredMinute() !== minuteAt(k); i += 1) {
+  async function settleOnMinute(minute: string) {
+    for (let i = 0; i < 500 && mirroredMinute() !== minute; i += 1) {
       await act(async () => {
         await new Promise<void>((resolve) => setTimeout(resolve, 10));
       });
     }
-    expect(mirroredMinute()).toBe(minuteAt(k));
+    expect(mirroredMinute()).toBe(minute);
     await flushReact();
   }
+
+  /** Wait for poll `k`'s response to be mirrored (see `settleOnMinute`). */
+  const settleOn = (k: number) => settleOnMinute(minuteAt(k));
 
   /** Answer poll `k` with `answer`, fire the 60 s poll, and let it settle. */
   async function pollTo(k: number, answer: () => unknown) {
@@ -475,20 +483,35 @@ describe('GexLandscape with the real data hook: the Top 5 pills', () => {
     await settleOn(k);
   }
 
+  const panel = (
+    marketOpen: boolean,
+    onBiasChange?: (summary: string | null, closedAsOf: string | null) => void,
+  ) => (
+    <CollapseAllContext.Provider value={collapseSignal}>
+      <GexLandscape marketOpen={marketOpen} onBiasChange={onBiasChange} />
+    </CollapseAllContext.Provider>
+  );
+
   /** Load the first reply and open the Top 5 view. */
   async function loadOnTop5(
     first: () => unknown,
     onBiasChange?: (summary: string | null, closedAsOf: string | null) => void,
   ) {
     next = first;
-    render(
-      <CollapseAllContext.Provider value={collapseSignal}>
-        <GexLandscape marketOpen onBiasChange={onBiasChange} />
-      </CollapseAllContext.Provider>,
-    );
+    const view = render(panel(true, onBiasChange));
     await screen.findByRole('tab', { name: 'Top 5 GEX' }, ASYNC);
     await settleOn(0);
     fireEvent.click(screen.getByRole('tab', { name: 'Top 5 GEX' }));
+    return view;
+  }
+
+  /** Friday's close: the market is shut and the reply is the session's last. */
+  function closeTheSession(view: ReturnType<typeof render>) {
+    act(() => {
+      vi.setSystemTime(Date.parse('2026-11-20T21:05:00.000Z'));
+    });
+    next = () => reply(1, GAMMA_B, { marketOpen: false, ageSec: 5 * 3_600 });
+    view.rerender(panel(false));
   }
 
   it('shows NEW on the strike that entered and ANCHOR on one held since the start, with one chime', async () => {
@@ -594,5 +617,70 @@ describe('GexLandscape with the real data hook: the Top 5 pills', () => {
     // the day's newest: 6010 came back at the same minute the strikes held
     // there were first seen, so none of them is older than the rest.
     expect(pilled('Anchor')).toEqual([]);
+  });
+
+  it('starts a new baseline at the 8:30 AM CT open after a closed session: no chime, no NEW, no ANCHOR', async () => {
+    const view = await loadOnTop5(() => reply(0, GAMMA_A));
+    await pollTo(1, () => reply(1, GAMMA_B));
+    expect(chimes).toBe(1);
+    expect(pilled('New')).toEqual([5990]);
+
+    // The close changes no snapshot, so it leaves the pills as they were.
+    closeTheSession(view);
+    await flushReact();
+    expect(pilled('New')).toEqual([5990]);
+
+    // Monday's open: the hook drops Friday's response on the render of the
+    // flip, then Monday's first capture lands with a Top 5 that differs from
+    // Friday's close (6005 in, 5985 out). Friday's strikes are not what it is
+    // measured against, so nothing chimes and no strike is NEW or the ANCHOR.
+    const mondayOpen = '2026-11-23T14:30:00.000Z';
+    const mondayNext = '2026-11-23T14:31:00.000Z';
+    act(() => {
+      vi.setSystemTime(Date.parse('2026-11-23T14:31:20.000Z'));
+    });
+    next = () =>
+      reply(0, GAMMA_C, {
+        asOf: mondayNext,
+        availableMinutes: [mondayOpen, mondayNext],
+      });
+    view.rerender(panel(true));
+    await settleOnMinute(mondayNext);
+
+    expect(chimes).toBe(1);
+    expect(pilled('New')).toEqual([]);
+    expect(pilled('Anchor')).toEqual([]);
+  });
+
+  it('keeps no pills across the ET midnight roll while the market is closed', async () => {
+    const view = await loadOnTop5(() => reply(0, GAMMA_A));
+    await pollTo(1, () => reply(1, GAMMA_B));
+    expect(pilled('New')).toEqual([5990]);
+    closeTheSession(view);
+    await flushReact();
+
+    // Saturday 12:01 AM ET. The panel follows the new date, drops its mirrored
+    // minutes and refetches: the closed reply is the same Friday session.
+    act(() => {
+      vi.setSystemTime(Date.parse('2026-11-21T05:01:00.000Z'));
+    });
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(mirroredMinute()).toBeUndefined();
+    await settleOn(1);
+
+    // The roll cleared the tracker, and the refetched session is a baseline.
+    expect(chimes).toBe(1);
+    expect(pilled('New')).toEqual([]);
+    expect(pilled('Anchor')).toEqual([]);
+
+    // A setting changed after the roll re-runs the tracker on that snapshot.
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Mute Top 5 composition alert' }),
+    );
+    await flushReact();
+    expect(chimes).toBe(1);
+    expect(pilled('New')).toEqual([]);
   });
 });

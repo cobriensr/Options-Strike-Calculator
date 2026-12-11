@@ -43,7 +43,10 @@
  * The caller must hand in a `timestamp` that belongs to the same response as
  * `topFive`. A timestamp that lags the strikes by a render dates a newcomer a
  * poll early, and the re-run once the timestamp catches up finds nothing
- * added and clears NEW.
+ * added and clears NEW. The one exception is a scrub step: when the pin changes
+ * or ends, the strikes are the previous response's until the fetch for the new
+ * pin lands. That run reads a set already tracked under the new minute, finds
+ * nothing added, and costs nothing.
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -221,10 +224,11 @@ export function useTopStrikesTracker(
     prevSetRef.current = currentSet;
     trackedTimestampRef.current = timestamp;
 
-    // Never replace an empty Set with another empty one: a new reference
-    // re-renders the panel, which hands this hook a `topFive` with a new
-    // identity if anything upstream rebuilds it, which re-runs this effect.
-    // Returning `prev` bails out, so an unchanged tick costs no render.
+    // Never replace an empty Set with another empty one. A snapshot with a new
+    // timestamp and the same strikes adds nothing, and a new empty Set would
+    // re-render the panel for no change; returning `prev` bails out. This is
+    // only a saved render: what stops a re-run from looping is the early
+    // return above for the snapshot already read.
     setJustEntered((prev) =>
       added.size === 0 && prev.size === 0 ? prev : added,
     );

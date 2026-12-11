@@ -396,11 +396,12 @@ describe('useTopStrikesTracker', () => {
     expect([7110, 7120, 7130, 7140]).toContain(result.current.oldestStrike);
   });
 
-  // The empty-Set guard. An unchanged tick must keep the SAME Set: a new
-  // empty one is a new reference, which re-renders the panel, and a parent
-  // that rebuilds `topFive` each render then re-runs the effect, so the pair
-  // loops. These cases hand the hook a new array of the same strikes by hand
-  // (a one-shot `rerender`), so a broken guard fails them instead of looping.
+  // The empty-Set bail-out. A snapshot with a new timestamp and the same
+  // strikes adds nothing, and must keep the SAME empty Set: a new one is a new
+  // reference, which re-renders the panel for no change. It saves a render; it
+  // does not stop a loop, which the early return for a snapshot already read
+  // does (see "only a new snapshot changes the pills"). These cases hand the
+  // hook a new array of the same strikes by hand (a one-shot `rerender`).
   describe('an unchanged tick leaves justEntered alone', () => {
     it('keeps the same empty Set when a new array of the same strikes arrives', () => {
       const { result, rerender } = renderHook(
@@ -411,8 +412,12 @@ describe('useTopStrikesTracker', () => {
       const first = result.current.justEntered;
       expect(first.size).toBe(0);
 
+      // The same snapshot: the effect returns before it sets any state, so it
+      // does not reach the bail-out.
       rerender(tick([...BASE]));
       expect(result.current.justEntered).toBe(first);
+      // A new timestamp with the same strikes: this is the run that reaches
+      // the bail-out.
       rerender(tick([...BASE].reverse(), '2026-04-22T18:01:00Z'));
       expect(result.current.justEntered).toBe(first);
     });

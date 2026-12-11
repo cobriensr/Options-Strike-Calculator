@@ -350,6 +350,10 @@ const GexLandscape = memo(function GexLandscape({
   // early, then see the same strikes under the new minute, find nothing added
   // and clear NEW. `timestamps` is the hook's own, from the response `strikes`
   // came from. A scrub pin is the minute the scrubbed response was asked for.
+  // One gap remains: when the pin changes or ends, the strikes are still the
+  // previous response's until the fetch for the new `at` lands. The tracker
+  // then reads a set it already tracks under the new minute and finds nothing
+  // added, so the mismatch costs nothing.
   const trackerTimestamp = scrubTimestamp ?? timestamps.at(-1) ?? null;
 
   // Track Top 5 composition across polls so the trader gets a chime on
