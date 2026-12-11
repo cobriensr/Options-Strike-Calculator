@@ -1062,3 +1062,34 @@ does not say:
   used as is, however old. The levels row's spot is not a second fallback, so
   a closed-market tab with no quote and an empty expected-move view reads
   "waiting for SPX spot".
+
+## As built, phase 4c (2026-12-10)
+
+Where the `LevelLadder` component reads "Open positions (phase 4)" in a way
+the text above does not say:
+
+- **One gate, `isOwner && marketOpen`.** `App.tsx` hands `isOwner` to
+  `GexbotSection`, which hands it to `LevelLadder`; both props are required.
+  The gate is the hook's `enabled`, and everything the hook returns shows only
+  while it is true: the open strikes (the model is given none otherwise, so the
+  candidates show), the source and time in the header, the "Open positions
+  unavailable" line and the "Refresh positions" button. Why the component
+  gates the output and not just the request: the hook keeps its last answer
+  while it is disabled. After the close today's 0DTE legs have expired, so
+  "OPEN" chips would be false; a logout or a guest key must drop them; and a
+  tab held through the close then reads the same as a fresh load. The
+  section's `marketOpen` is true for a guest as well, so `isOwner` is what
+  keeps a guest off the owner-only endpoint.
+- **Header.** After the levels time, joined like the other parts: "paperMoney
+  CSV · 10:15 CT" or "Schwab · 10:31 CT", from the hook's `source` and
+  `fetchTime`. Nothing with no good answer held. A flat CSV (no open legs)
+  still names its source while the candidates show.
+- **Unavailable line.** Its own line under the levels line, styled like it,
+  reading exactly "Open positions unavailable", and a polite `role="status"`
+  so a screen reader hears that the legs on screen may be stale. The strikes
+  from the last good answer stay on the ladder.
+- **Button.** A native `<button type="button">` in the header row, at least
+  44 px tall on a phone and compact from `sm` up. It keeps the page's
+  `button:focus-visible` ring. The header text and the button wrap at 320 px
+  (the text takes `min(14rem, 100%)` and the button drops under it), so
+  neither widens the card.
