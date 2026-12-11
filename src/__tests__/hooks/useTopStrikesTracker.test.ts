@@ -645,7 +645,7 @@ describe('useTopStrikesTracker', () => {
       fromScrub: true,
     });
 
-    it('a repeat is silent: the live Top 5 the owner already heard ring is silent on the return, the next change rings', () => {
+    it('a repeat is silent: a live Top 5 the owner already heard ring stays silent on the return, and the next change rings', () => {
       const { rerender } = mount(tick(A, LIVE_1));
       rerender(tick(B, LIVE_2));
       expect(startSpy).toHaveBeenCalledTimes(1);
@@ -753,6 +753,19 @@ describe('useTopStrikesTracker', () => {
 
       rerender({ ...tick(C, LIVE_3), muted: true });
       rerender(tick([...C], LIVE_3));
+      expect(startSpy).not.toHaveBeenCalled();
+    });
+
+    it('a live Top 5 that landed while not live is the baseline too: going live on it does not ring', () => {
+      // `fromScrub` is false, so it is a live response even though `isLive` is
+      // not (the market is shut, say). It cannot ring, but it is what the next
+      // live Top 5 is compared with.
+      const { rerender } = mount(tick(A, LIVE_1));
+
+      rerender({ ...tick(B, LIVE_2), isLive: false });
+      expect(startSpy).not.toHaveBeenCalled();
+
+      rerender(tick([...B], LIVE_2));
       expect(startSpy).not.toHaveBeenCalled();
     });
 

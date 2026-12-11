@@ -686,9 +686,7 @@ describe('GexLandscape with the real data hook: the Top 5 pills', () => {
       vi.setSystemTime(Date.parse(minuteAt(2)));
     });
 
-    // Return to live. Wait on the live Top 5 itself, its NEW pill for 6005:
-    // `settleOn(2)` would return at once, because the scrub's list of minutes
-    // already ends at the newest one.
+    // Return to live. Wait on the live Top 5 itself, its NEW pill for 6005.
     fireEvent.click(screen.getByLabelText('Resume live'));
     await waitFor(() => expect(pilled('New')).toContain(6005), ASYNC);
     await flushReact();
