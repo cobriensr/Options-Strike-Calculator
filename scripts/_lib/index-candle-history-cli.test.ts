@@ -35,6 +35,7 @@ const {
   runH2Days,
   runH5,
   runH5Days,
+  runClassify,
 } = vi.hoisted(() => ({
   neon: vi.fn(),
   runUndo: vi.fn(),
@@ -44,9 +45,13 @@ const {
   runH2Days: vi.fn(),
   runH5: vi.fn(),
   runH5Days: vi.fn(),
+  runClassify: vi.fn(),
 }));
 
 vi.mock('@neondatabase/serverless', () => ({ neon }));
+// The classification (its rule, its writes and its undo) is in
+// index-candle-classify.test.ts; here only what the CLI hands it and prints.
+vi.mock('./index-candle-classify.js', () => ({ runClassify }));
 // The H1 step (its plan, the Schwab fetch and the writes) is in
 // index-candle-h1.test.ts; here only what the CLI hands it and prints.
 vi.mock('./index-candle-h1.js', () => ({ runH1 }));
@@ -110,6 +115,10 @@ beforeEach(() => {
   runH5Days.mockReset().mockResolvedValue({
     exitCode: 0,
     lines: ['SPY: 1 day(s) with a bar stored before its minute closed'],
+  });
+  runClassify.mockReset().mockResolvedValue({
+    exitCode: 0,
+    lines: ['SPX 2026-09-15: would label 5 row(s)'],
   });
   process.env.DATABASE_URL = DATABASE_URL;
   process.env.UW_API_KEY = UW_API_KEY;
@@ -723,6 +732,108 @@ describe('index-candle-history CLI', () => {
 
     const err = error.mock.calls.map((c) => String(c[0])).join('\n');
     expect(err).toContain('h5-days aborted: read failed');
+    expect(err).not.toContain('s3cret');
+  });
+
+  it('runs classify as a dry run: opens the database, hands over the symbol, prints the report without the password, needs no UW key', async () => {
+    delete process.env.UW_API_KEY;
+    runClassify.mockResolvedValue({
+      exitCode: 0,
+      lines: [
+        `SPX 2026-09-15: would label 5 row(s): etf_fit 3, etf_live 2 (${DATABASE_URL})`,
+        'DRY RUN: nothing written. Re-run with --apply to write.',
+      ],
+    });
+
+    expect(await runCli('classify', '--symbol', 'SPX')).toBe(0);
+
+    expect(neon).toHaveBeenCalledWith(DATABASE_URL);
+    expect(runClassify).toHaveBeenCalledWith(SQL_HANDLE, {
+      symbol: 'SPX',
+      apply: false,
+    });
+    expect(printed(log)).toContain('would label 5 row(s)');
+    expect(printed(log)).not.toContain('s3cret');
+    expect(error).not.toHaveBeenCalled();
+    expect(exit).not.toHaveBeenCalled();
+  });
+
+  it('passes classify the symbol and --apply', async () => {
+    expect(await runCli('classify', '--symbol', 'NDX', '--apply')).toBe(0);
+
+    expect(runClassify).toHaveBeenCalledWith(SQL_HANDLE, {
+      symbol: 'NDX',
+      apply: true,
+    });
+  });
+
+  it('ends classify with exit 1 and still prints the per-day report on stdout when a day failed', async () => {
+    runClassify.mockResolvedValue({
+      exitCode: 1,
+      lines: [
+        'SPX 2026-09-15: FAILED, nothing was written: ENOSPC',
+        'SPX classify 2026-09-15 to 2026-09-15: 1 day(s): 0 labelled, 0 unchanged, 1 failed',
+      ],
+    });
+
+    expect(await runCli('classify', '--symbol', 'SPX', '--apply')).toBe(1);
+
+    expect(printed(log)).toContain('FAILED, nothing was written');
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('ends classify with exit 3 and the refusal on stderr, nothing on stdout', async () => {
+    const line = 'Refusing --apply 08:15-15:30 CT on a weekday.';
+    runClassify.mockResolvedValue({ exitCode: 3, lines: [line] });
+
+    expect(await runCli('classify', '--symbol', 'SPX', '--apply')).toBe(3);
+
+    expect(error).toHaveBeenCalledWith(line);
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [['classify'], 'classify needs --symbol SPX or NDX'],
+    [
+      ['classify', '--symbol', 'SPX', '--date', '2026-09-15'],
+      'classify does not take --date',
+    ],
+  ])(
+    'exits 2 with the usage for %j, and runs nothing',
+    async (argv, message) => {
+      expect(await runCli(...argv)).toBe(2);
+
+      const err = error.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(err).toContain(message);
+      expect(err).toContain('Usage: node --import tsx');
+      expect(neon).not.toHaveBeenCalled();
+      expect(runClassify).not.toHaveBeenCalled();
+    },
+  );
+
+  it('exits 1 without a database url for classify, naming the variable, and runs nothing', async () => {
+    delete process.env.DATABASE_URL;
+
+    expect(await runCli('classify', '--symbol', 'SPX')).toBe(1);
+
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining('Missing DATABASE_URL'),
+    );
+    expect(neon).not.toHaveBeenCalled();
+    expect(runClassify).not.toHaveBeenCalled();
+  });
+
+  it('exits 1 with "classify aborted" and the reason, never the password, when the run throws', async () => {
+    runClassify.mockRejectedValue(
+      new Error(`cannot read the repair manifest folder at ${DATABASE_URL}`),
+    );
+
+    expect(await runCli('classify', '--symbol', 'SPX', '--apply')).toBe(1);
+
+    const err = error.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(err).toContain(
+      'classify aborted: cannot read the repair manifest folder',
+    );
     expect(err).not.toContain('s3cret');
   });
 

@@ -72,9 +72,22 @@ export const USAGE = [
   '                               fails on, caps or answers empty writes nothing (listed, exit 1); a',
   '                               minute UW has no bar for is counted. Done when a re-run plans 0',
   '                               upserts.',
+  '  classify --symbol SPX|NDX [--apply]',
+  '                               The rows stored before migration 216 have a NULL source. After h1',
+  '                               and h2 have rewritten the days they cover, this labels the regular',
+  '                               rows still NULL before the switch floor: etf_fit for a row a',
+  '                               committed repair or refit manifest inserted or the 11-06 backfill',
+  '                               wrote, etf_live for every other, so h4 can pick the etf_fit rows.',
+  '                               It changes no price and writes no revision log entry; its backup and',
+  '                               manifest are its record, and undo sets the rows back to NULL. It',
+  '                               calls neither UW nor Schwab, so a dry run is not refused by the',
+  '                               clock. A day with nothing to label gets no backup and no manifest;',
+  '                               a re-run writes nothing. A dry run prints the rows per day and class,',
+  '                               with two sample ids each.',
   '  undo <manifest> [--apply]    put one run back: its backed-up rows restored, the minutes it',
   '                               inserted deleted (an h5 run also puts back the ETF bars and',
-  '                               deletes the ETF bars it inserted). Works on a manifest that never',
+  '                               deletes the ETF bars it inserted; a classify run sets the rows it',
+  '                               labelled back to NULL). Works on a manifest that never',
   '                               committed.',
   '                               Undo newest first: it restores the whole day, so --apply refuses',
   '                               (exit 3) while a newer run of the same symbol and day, committed',
@@ -88,8 +101,8 @@ export const USAGE = [
   '                               committed: their days are not listed, but they may have written.',
   '',
   'Every write command is a dry run unless --apply is given. It refuses 08:15-15:30 CT on a',
-  'weekday (h2 and h5 in a dry run too, see above), any date on or after the switch floor, and any',
-  'date at all with no floor.',
+  'weekday (h2 and h5 in a dry run too, see above; classify only with --apply), any date on or',
+  'after the switch floor, and any date at all with no floor.',
   'Exit codes: 0 done, 1 a day skipped or failed, 2 bad flags, 3 a guard refused.',
 ].join('\n');
 
@@ -109,6 +122,7 @@ const COMMANDS = {
     takesManifest: false,
     flags: ['--ticker', '--date', '--from', '--to', '--apply'],
   },
+  classify: { takesManifest: false, flags: ['--symbol', '--apply'] },
   undo: { takesManifest: true, flags: ['--apply'] },
   'changed-days': { takesManifest: false, flags: ['--kinds', '--symbol'] },
 } as const satisfies Record<
@@ -265,6 +279,9 @@ export function parseHistoryArgs(argv: readonly string[]): HistoryArgs {
   }
   if (args.command === 'h2-days' || args.command === 'h2') {
     requireH2Flags(args.command, args);
+  }
+  if (args.command === 'classify' && args.symbol === null) {
+    throw new Error('classify needs --symbol SPX or NDX');
   }
   return args;
 }

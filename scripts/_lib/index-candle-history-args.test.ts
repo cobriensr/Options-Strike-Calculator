@@ -204,6 +204,45 @@ describe('parseHistoryArgs', () => {
     expect(USAGE).toMatch(/never overwrites a schwab row/);
   });
 
+  it('reads classify with its symbol, a dry run unless --apply', () => {
+    expect(parseHistoryArgs(['classify', '--symbol', 'NDX'])).toMatchObject({
+      command: 'classify',
+      symbol: 'NDX',
+      apply: false,
+      date: null,
+      spots: null,
+    });
+    expect(
+      parseHistoryArgs(['classify', '--apply', '--symbol', 'SPX']),
+    ).toMatchObject({ command: 'classify', symbol: 'SPX', apply: true });
+  });
+
+  it('says in the usage what classify labels, that undo sets it back, and that its dry run is not refused', () => {
+    const entry = USAGE.slice(
+      USAGE.indexOf('  classify --symbol'),
+      USAGE.indexOf('  undo <manifest>'),
+    );
+
+    expect(entry).toMatch(/classify --symbol SPX\|NDX \[--apply\]/);
+    expect(entry).toMatch(/NULL/);
+    expect(entry).toMatch(/etf_fit/);
+    expect(entry).toMatch(/etf_live/);
+    // No price changes and nothing is logged: the manifest is its record.
+    expect(entry).toMatch(/no price/i);
+    expect(entry).toMatch(/revision log/);
+    expect(entry).toMatch(/undo sets the rows back to\s+NULL/);
+    // It calls no UW or Schwab, so a dry run is not refused by the clock.
+    expect(entry).toMatch(/dry run is not refused/);
+  });
+
+  it('keeps classify out of the kinds changed-days lists: it changes no price', () => {
+    expect(parseHistoryArgs(['changed-days']).kinds).not.toContain('classify');
+    expect(() =>
+      parseHistoryArgs(['changed-days', '--kinds', 'classify']),
+    ).toThrow(/--kinds has unknown kind "classify"/);
+    expect(USAGE).toMatch(/changed-days \[--kinds h1,h2,h4,h5\]/);
+  });
+
   it('reads h5-days with no flag at all', () => {
     expect(parseHistoryArgs(['h5-days'])).toMatchObject({
       command: 'h5-days',
@@ -357,6 +396,41 @@ describe('parseHistoryArgs', () => {
       'h1 with --all',
       ['h1', '--symbol', 'SPX', '--date', '2026-11-12', '--all'],
       /h1 does not take --all/,
+    ],
+    [
+      'classify with no symbol',
+      ['classify'],
+      /classify needs --symbol SPX or NDX/,
+    ],
+    [
+      'classify with a symbol that is not stored',
+      ['classify', '--symbol', 'SPY'],
+      /--symbol must be SPX or NDX/,
+    ],
+    [
+      'classify with a date',
+      ['classify', '--symbol', 'SPX', '--date', '2026-09-15'],
+      /classify does not take --date/,
+    ],
+    [
+      'classify with --all',
+      ['classify', '--symbol', 'SPX', '--all'],
+      /classify does not take --all/,
+    ],
+    [
+      'classify with a spots folder',
+      ['classify', '--symbol', 'SPX', '--spots', 's'],
+      /classify does not take --spots/,
+    ],
+    [
+      'classify with kinds',
+      ['classify', '--symbol', 'SPX', '--kinds', 'h1'],
+      /classify does not take --kinds/,
+    ],
+    [
+      'classify with a positional',
+      ['classify', 'x', '--symbol', 'SPX'],
+      /takes no argument/,
     ],
     [
       'h5-days with --apply',

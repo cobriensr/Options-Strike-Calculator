@@ -13,6 +13,7 @@
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h2 --symbol SPX|NDX (--date D | --all) --spots <dir> [--apply]
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h5-days
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h5 --ticker SPY|QQQ (--date D | --from D --to D) [--apply]
+ *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts classify --symbol SPX|NDX [--apply]
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts undo <manifest> [--apply]
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts changed-days [--kinds h1,h2,h4,h5] [--symbol SPX|NDX]
  *
@@ -62,6 +63,18 @@
  * rows. It never changes `inserted_at`, so a refreshed day still shows in
  * `h5-days`: done means a re-run says "nothing to write".
  *
+ * `classify` (scripts/_lib/index-candle-classify.ts) is about the regular rows
+ * stored before migration 216, which have a NULL `source`. After h1 and h2 have
+ * rewritten the days they cover, it labels what is left on the dates before the
+ * switch floor: `etf_fit` for a row a committed repair or refit manifest
+ * inserted or the 11-06 summer backfill wrote, `etf_live` for every other, so
+ * h4 can pick the `etf_fit` rows. It changes no price and is not in the revision
+ * log; its backup and manifest are its record, and `undo` of a classify run sets
+ * the rows it labelled back to NULL (each only while it still holds the class the
+ * run gave it). It calls neither UW nor Schwab, so only --apply is refused in
+ * market hours. A day with nothing to label gets no backup and no manifest, and
+ * a re-run writes nothing. `changed-days` does not list it: no price changed.
+ *
  * Every write command is a dry run unless --apply is given. With --apply a
  * step writes an exact-window JSONL backup and a manifest (`committed: false`)
  * to the main checkout's docs/tmp/spx-candle-repair/history/ (gitignored),
@@ -77,7 +90,8 @@
  * it), then a NOTE line for runs that never committed.
  *
  * Guards, with no flag to lift them: no write 08:15-15:30 CT on a weekday (an
- * `h2` or `h5` dry run is refused then too, for its UW calls), no
+ * `h2` or `h5` dry run is refused then too, for its UW calls; a `classify` dry
+ * run is not, it calls nobody), no
  * Schwab call on a weekday 7:00 AM-4:59 PM CT, or 8:00 AM-5:59 PM CT in
  * daylight time (13:00-22:59 UTC: the token is never refreshed while the
  * Schwab crons run; `h2` makes its one Schwab call up front, so only its
@@ -88,8 +102,8 @@
  * WARNING: .env.local points at the PRODUCTION Neon branch. Read the dry run
  * first.
  *
- * Environment: DATABASE_URL, for `h1`, `h2`, `h2-days`, `h5`, `h5-days` and
- * `undo` (it is not read for `changed-days`, which reads the manifests in the
+ * Environment: DATABASE_URL, for `h1`, `h2`, `h2-days`, `h5`, `h5-days`,
+ * `classify` and `undo` (it is not read for `changed-days`, which reads the manifests in the
  * folder only). `h1` also reads the Schwab login and the Redis it is kept in
  * (UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN, SCHWAB_CLIENT_ID,
  * SCHWAB_CLIENT_SECRET) when a day has no saved file, and `h2` always does. `h2`
@@ -111,6 +125,7 @@ import {
   redact,
 } from './_lib/backfill-cli.mjs';
 import { runH5, runH5Days } from './_lib/etf-candle-refresh.js';
+import { runClassify } from './_lib/index-candle-classify.js';
 import { runH1 } from './_lib/index-candle-h1.js';
 import { runH2, runH2Days } from './_lib/index-candle-h2.js';
 import {
@@ -222,6 +237,21 @@ async function runH5DaysCommand(): Promise<number> {
   return exitCode;
 }
 
+async function runClassifyCommand(args: HistoryArgs): Promise<number> {
+  if (!databaseUrl) {
+    console.error('Missing DATABASE_URL (run with --env-file=.env.local)');
+    return EXIT_FAILED;
+  }
+  // The parser guarantees a symbol.
+  const { exitCode, lines } = await runClassify(neon(databaseUrl), {
+    symbol: args.symbol as StoredSymbol,
+    apply: args.apply,
+  });
+  // The per-day report of a run that ended with a failed day is output too.
+  print(lines, exitCode === EXIT_OK || exitCode === EXIT_FAILED);
+  return exitCode;
+}
+
 async function runChangedDays(args: HistoryArgs): Promise<number> {
   const changed = await changedDays(historyBackupDir(), args.kinds);
   for (const line of changedDaysLines(changed, args.symbol)) say(line);
@@ -264,6 +294,8 @@ async function main(): Promise<number> {
         return await runH5DaysCommand();
       case 'h5':
         return await runH5Command(args);
+      case 'classify':
+        return await runClassifyCommand(args);
       case 'undo':
         return await runUndoCommand(args);
       case 'changed-days':
