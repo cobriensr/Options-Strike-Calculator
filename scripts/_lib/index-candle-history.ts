@@ -15,7 +15,9 @@
  *   the undo         `undoHistory`: the backed-up rows put back, the minutes
  *                    the run inserted deleted (an h5 run's ETF bars first, in
  *                    etf_candles_1m, then its index rows). It works the same
- *                    on a manifest that never got committed.
+ *                    on a manifest that never got committed. A classify run
+ *                    changed no price, only `source`, so its undo sets the
+ *                    rows it labelled back to NULL instead (`undoClassify`).
  *   changed days     `changedDays`: what the rebuilds downstream must redo.
  *
  * The flags and the usage text are in index-candle-history-args.ts.
@@ -57,6 +59,8 @@ import { getETDateStr } from '../../src/utils/timezone.js';
 import {
   EXIT_GUARD_STOP,
   EXIT_OK,
+  WRITE_BATCH,
+  chunk,
   marketHoursRefusal,
 } from './backfill-cli.mjs';
 import { backupDirFromGit } from './backup-dir-from-git.mjs';
@@ -97,8 +101,9 @@ export const CLIP_FENCE = "index_candles_1m.source = 'etf_fit'";
 /**
  * The kinds whose manifest backs up index_candles_1m rows, which the undo puts
  * back through `writeIndexRows`. H5's manifest also names an ETF backup, which
- * the undo restores first (`loadEtfUndoPlan`). The classification adds an undo
- * of its own (plan Task 7), so until then it is refused like any unknown kind.
+ * the undo restores first (`loadEtfUndoPlan`). `classify` is not one: it has
+ * an undo of its own, `undoClassify`, since it writes only `source`, outside
+ * the revision log.
  */
 const INDEX_ROW_KINDS: ReadonlySet<string> = new Set(['h1', 'h2', 'h4', 'h5']);
 
@@ -196,6 +201,17 @@ export interface HistoryManifest {
   undone?: boolean;
   /** A step's own fields (`backupIndexDay`'s `extra`). */
   [field: string]: unknown;
+}
+
+/**
+ * The fields of a classify manifest beyond the common ones (the `extra` of its
+ * `backupIndexDay`): the ids of the rows the run labelled, by the class it gave
+ * them. `undoClassify` reads them: only a row listed here, and still holding
+ * its class, is set back to NULL.
+ */
+export interface ClassifyFields {
+  etfFitIds: number[];
+  etfLiveIds: number[];
 }
 
 const MANIFEST_VERSION = 1;
@@ -480,11 +496,17 @@ export interface UndoReport {
   date: string;
   committed: boolean;
   apply: boolean;
-  /** Backed-up rows the undo puts back. */
+  /**
+   * Backed-up rows the undo puts back. For a classify run: the rows it
+   * labelled, which the backup holds with a NULL source.
+   */
   backedUp: number;
   /** Minutes the run inserted, which the undo deletes. */
   inserted: number;
-  /** Rows the undo changed (0 in a dry run). Rows already as backed up are left. */
+  /**
+   * Rows the undo changed (0 in a dry run). Rows already as backed up are left.
+   * For a classify run: the rows set back to NULL, of `backedUp`.
+   */
   restored: number;
   /** Rows the undo deleted (0 in a dry run). */
   removed: number;
@@ -611,8 +633,11 @@ async function loadBackedUp(
  * fields (`etfTicker`, `etfBackup`, `etfInsertedMinutes`) are checked before
  * any write, a dry run included.
  *
- * Refuses a kind it does not know (`classify` until its task adds an undo), and
- * a backup file that does not match its manifest, before any write.
+ * A classify run is undone by `undoClassify`, which sets the rows it labelled
+ * back to NULL and writes no revision.
+ *
+ * Refuses a kind it does not know, and a backup file that does not match its
+ * manifest, before any write.
  */
 export async function undoHistory(
   sql: Sql,
@@ -620,6 +645,9 @@ export async function undoHistory(
   { apply }: { apply: boolean },
 ): Promise<UndoReport> {
   const manifest = await readManifest(manifestFile);
+  if (manifest.kind === 'classify') {
+    return undoClassify(sql, manifestFile, manifest, { apply });
+  }
   if (!INDEX_ROW_KINDS.has(manifest.kind)) {
     throw new Error(
       `undo does not know the manifest kind "${manifest.kind}" (manifest ${manifestFile})`,
@@ -703,6 +731,134 @@ export async function undoHistory(
   } catch (err) {
     throw new Error(
       `undo of ${manifestFile}: the rows are restored and the inserted minutes removed, but the manifest is not marked undone ` +
+        `(${err instanceof Error ? err.message : String(err)}). Run the undo again to mark it.`,
+      { cause: err },
+    );
+  }
+  return report;
+}
+
+/** A row a classify run labelled, with the class it gave it. */
+interface LabelledRow {
+  id: number;
+  source: 'etf_fit' | 'etf_live';
+}
+
+const isIdList = (value: unknown): value is number[] =>
+  Array.isArray(value) && value.every(Number.isInteger);
+
+/**
+ * The rows a classify manifest says it labelled, each with its class, checked
+ * against the backup: every listed id must be a backed-up row that held a NULL
+ * source (the run only labels those), and none may be listed twice. A manifest
+ * that fails is not read any further: an id taken on trust could set back a row
+ * the run never touched.
+ */
+function labelledRows(
+  manifest: HistoryManifest,
+  backedUp: readonly BackupRow[],
+  manifestFile: string,
+): LabelledRow[] {
+  const nullSource = new Set(
+    backedUp.filter((r) => r.source === null).map((r) => Number(r.id)),
+  );
+  const listed = new Map<number, LabelledRow['source']>();
+  for (const [source, field] of [
+    ['etf_fit', 'etfFitIds'],
+    ['etf_live', 'etfLiveIds'],
+  ] as const) {
+    const ids = manifest[field];
+    if (!isIdList(ids)) {
+      throw new Error(
+        `manifest ${manifestFile} has no ${field} list: a classify manifest names the rows it labelled`,
+      );
+    }
+    for (const id of ids) {
+      if (!nullSource.has(id)) {
+        throw new Error(
+          `manifest ${manifestFile} lists row ${id} as ${source}, but its backup holds no row ${id} with a NULL source`,
+        );
+      }
+      if (listed.has(id)) {
+        throw new Error(`manifest ${manifestFile} lists row ${id} twice`);
+      }
+      listed.set(id, source);
+    }
+  }
+  return [...listed].map(([id, source]) => ({ id, source }));
+}
+
+/**
+ * Set the rows of a classify run back to NULL, each only while it still holds
+ * the class the run gave it (`source = v.source`): a row a later step has given
+ * another source (H1's `schwab`, H2's `etf_fit`) is that step's and stays. In
+ * batches of up to `WRITE_BATCH`, in one transaction, so a rejected batch
+ * leaves every row as it was. Returns how many rows were set back.
+ */
+async function clearSources(
+  sql: Sql,
+  rows: readonly LabelledRow[],
+): Promise<number> {
+  if (rows.length === 0) return 0;
+  const results = (await withDbRetry(
+    () =>
+      sql.transaction(
+        chunk(rows, WRITE_BATCH).map(
+          (batch) => sql`
+            UPDATE index_candles_1m SET source = NULL
+            FROM unnest(
+              ${batch.map((r) => r.id)}::int[],
+              ${batch.map((r) => r.source)}::text[]
+            ) AS v(id, source)
+            WHERE index_candles_1m.id = v.id
+              AND index_candles_1m.source = v.source
+            RETURNING index_candles_1m.id
+          `,
+        ),
+      ),
+    2,
+    INDEX_DB_ATTEMPT_TIMEOUT_MS,
+  )) as unknown[][];
+  return results.reduce((n, result) => n + result.length, 0);
+}
+
+/**
+ * Undo a classify run: the rows its manifest lists set back to a NULL `source`
+ * (`clearSources`), then the manifest marked `undone: true`. A classify run
+ * changes only `source`, and logs nothing, so there is no price to restore and
+ * no minute to delete. The backup and the manifest's id lists are checked
+ * against each other before any write, a dry run included. Like the other
+ * kinds it works on a manifest that never committed, and a rerun after a
+ * failure finishes the job: the rows already back are not touched again, so
+ * the mark's error says to run it again.
+ */
+async function undoClassify(
+  sql: Sql,
+  manifestFile: string,
+  manifest: HistoryManifest,
+  { apply }: { apply: boolean },
+): Promise<UndoReport> {
+  const backedUp = await loadBackedUp(manifest, manifestFile);
+  const labelled = labelledRows(manifest, backedUp, manifestFile);
+  const report: UndoReport = {
+    manifestFile,
+    kind: manifest.kind,
+    symbol: manifest.symbol,
+    date: manifest.date,
+    committed: manifest.committed,
+    apply,
+    backedUp: labelled.length,
+    inserted: 0,
+    restored: 0,
+    removed: 0,
+  };
+  if (!apply) return report;
+  report.restored = await clearSources(sql, labelled);
+  try {
+    await markUndone(manifestFile);
+  } catch (err) {
+    throw new Error(
+      `undo of ${manifestFile}: the sources are set back, but the manifest is not marked undone ` +
         `(${err instanceof Error ? err.message : String(err)}). Run the undo again to mark it.`,
       { cause: err },
     );
@@ -910,6 +1066,20 @@ function undoLines(report: UndoReport): string[] {
     `${symbol} ${date}: undo of a ${committed ? 'committed' : 'not committed'} ${kind} run` +
       (apply ? '' : ' (DRY RUN: nothing written)'),
   ];
+  if (kind === 'classify') {
+    const rows = 'labelled row(s) (backed up with a NULL source) to NULL';
+    if (!apply) {
+      lines.push(
+        `  would set back up to ${report.backedUp} ${rows}, each only while it still holds the class the run gave it`,
+        'DRY RUN: nothing written. Re-run with --apply to undo.',
+      );
+    } else {
+      lines.push(
+        `  set back ${report.restored} of ${report.backedUp} ${rows}; a row that no longer holds the class the run gave it is left`,
+      );
+    }
+    return lines;
+  }
   if (etf !== undefined) {
     lines.push(
       `  restore ${etf.backedUp} backed-up ${etf.ticker} bar(s), delete ${etf.inserted} inserted ${etf.ticker} bar(s)`,

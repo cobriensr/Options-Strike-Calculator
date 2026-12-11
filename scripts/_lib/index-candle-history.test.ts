@@ -1023,14 +1023,13 @@ describe('undoHistory', () => {
       plannedMinutes: PLANNED,
     });
     const manifest = readManifest(manifestFile);
-    // A kind no task has added yet, and one that is not a kind at all.
-    for (const kind of ['classify', 'h9']) {
-      writeFileSync(manifestFile, JSON.stringify({ ...manifest, kind }));
-      for (const apply of [false, true]) {
-        await expect(undoHistory(sql, manifestFile, { apply })).rejects.toThrow(
-          new RegExp(`does not know the manifest kind "${kind}"`),
-        );
-      }
+    // A kind that is not one at all (`classify` has its own undo, tested with
+    // the classification in index-candle-classify.test.ts).
+    writeFileSync(manifestFile, JSON.stringify({ ...manifest, kind: 'h9' }));
+    for (const apply of [false, true]) {
+      await expect(undoHistory(sql, manifestFile, { apply })).rejects.toThrow(
+        /does not know the manifest kind "h9"/,
+      );
     }
     expect(await stored()).toEqual(before);
   });

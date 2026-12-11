@@ -127,9 +127,14 @@ export interface H2Day {
  * theirs and is skipped; a file that is not valid JSON or not a version-1
  * manifest throws, naming it, since skipping it could hide a day H2 would then
  * refit over. A folder that cannot be read throws too: with no manifest read,
- * every day would look live.
+ * every day would look live. The `source` classification
+ * (index-candle-classify.ts) takes its ids from here too, for the same reason:
+ * a manifest it skipped would turn a fitted row into a live one.
  */
-async function insertedIdsOf(dir: string, symbol: string): Promise<number[]> {
+export async function insertedIdsOf(
+  dir: string,
+  symbol: string,
+): Promise<number[]> {
   let names: string[];
   try {
     names = await readdir(dir);
