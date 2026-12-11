@@ -1,8 +1,11 @@
 /**
  * Types for the parts of scripts/_lib/candles-backfill.mjs that a TypeScript
- * script uses (scripts/_lib/etf-candle-refresh.ts). Keep in step with the
- * module; a later step that imports more of it declares that here.
+ * script uses (scripts/_lib/etf-candle-refresh.ts, scripts/_lib/index-candle-
+ * h2.ts). Keep in step with the module; a later step that imports more of it
+ * declares that here.
  */
+
+import type { Redis } from '@upstash/redis';
 
 /** UW's cap on /stock/{ticker}/ohlc/{size} rows: an answer this long was cut short. */
 export const UW_CANDLE_LIMIT: number;
@@ -55,3 +58,45 @@ export function toEtfRows(
   date: string,
   bars: readonly UwCandleRow[],
 ): { rows: EtfCandleRow[]; dropped: number };
+
+/** One Schwab daily candle: the close, and the day's high and low (null when Schwab's were not usable). */
+export interface SchwabDailyCandle {
+  close: number;
+  high: number | null;
+  low: number | null;
+}
+
+/**
+ * Schwab's daily candles of `symbol` from `from` to `to` (ET dates), by ET
+ * date, in one /pricehistory call. Throws on an HTTP error, a network error, a
+ * body that is not a candle list, and a candle that is not on a trading day.
+ */
+export function fetchSchwabDailyCandles(
+  accessToken: string,
+  symbol: string,
+  from: string,
+  to: string,
+): Promise<Map<string, SchwabDailyCandle>>;
+
+/** One Schwab symbol's daily history: its closes and its daily ranges by ET date, or why there is none. */
+export type SchwabHistory =
+  | {
+      closes: Map<string, number>;
+      extremes: Map<string, { high: number; low: number }>;
+    }
+  | { failure: { kind: string; detail: string } };
+
+/** The four histories a ratio needs, by Schwab symbol (`$SPX`, `$NDX`, `SPY`, `QQQ`). */
+export type SchwabHistories = Map<string, SchwabHistory>;
+
+/**
+ * Schwab's daily history for the four symbols, `from` to `to`. It never throws:
+ * a symbol whose call fails, or a token that cannot be had, is that symbol's
+ * `failure`, which surfaces as the failed days that needed it.
+ */
+export function loadSchwabCloses(
+  redis: Redis,
+  credentials: { clientId: string; clientSecret: string },
+  from: string,
+  to: string,
+): Promise<SchwabHistories>;

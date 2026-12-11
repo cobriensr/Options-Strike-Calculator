@@ -34,3 +34,24 @@ export function writeBackup<Row extends object>(
 
 /** 20261125T231500123Z: sortable, no colons (Windows). */
 export function stampOf(now: Date): string;
+
+/**
+ * An index-candle repair or refit manifest (version 1). A repair has no `kind`,
+ * a refit has `kind: 'refit'`. `insertedIds` is the ids the run inserted: a list
+ * once the run committed and learned them, else absent.
+ */
+export interface RepairManifest {
+  version: 1;
+  kind?: string;
+  symbol: 'SPX' | 'NDX';
+  date: string;
+  backup: string;
+  backedUpIds: number[];
+  insertedIds?: number[] | null;
+  marker: string;
+  committed: boolean;
+  [field: string]: unknown;
+}
+
+/** Read a manifest's text; throws, naming `file`, on anything that is not a version-1 repair or refit manifest. */
+export function parseManifest(text: string, file: string): RepairManifest;
