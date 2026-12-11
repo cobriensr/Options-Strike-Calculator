@@ -3129,7 +3129,7 @@ describe('LotteryFinderSection: hover text for screen readers', () => {
     );
   });
 
-  it('says the 14:30 filter hides fires that are mostly held to the close, not coin flips on a signal that cannot fire', () => {
+  it('says the 14:30 filter hides fires that are all held to the close, because the exit never sells in the first 30 minutes after an alert', () => {
     mockUseLotteryFinder.mockReturnValue(
       feedResult({ fires: [aFire()], total: 1 }),
     );
@@ -3138,7 +3138,7 @@ describe('LotteryFinderSection: hover text for screen readers', () => {
       screen.getByRole('button', { name: /hide post-14:30/i }),
     ).toHaveAttribute(
       'title',
-      'Hide fires triggered after 14:30 CT. Little session is left for flow to roll over, so most are simply held to the close. Client-side filter: toolbar counts and pagination still reflect the full DB result.',
+      'Hide fires triggered after 14:30 CT. The flow exit never sells in the first 30 minutes after an alert, so these are all held to the close. Client-side filter: toolbar counts and pagination still reflect the full DB result.',
     );
   });
 

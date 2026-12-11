@@ -79,10 +79,10 @@ const MIN_PREMIUM_K_LS_KEY = 'lotteryFinder.minPremiumK';
 /**
  * Late-PM cutoff (CT minute-of-day). Fires whose triggerTimeCt is at
  * or after this minute are hidden when the filter is on. 14:30 CT —
- * 30 min before regular-session close — chosen because by that point
- * little session is left for the flow to roll over: the flow_inversion
- * exit never sells in its first 30 minutes, so most of these fires are
- * simply held to the close (they still get a value, at the last bid).
+ * 30 min before regular-session close — chosen because the
+ * flow_inversion exit never sells in the first 30 minutes after an
+ * alert, so a fire from 14:30 on has no minute left in which it may
+ * sell: it is held to the close (it still gets a value, at the last bid).
  */
 const LATE_PM_CUTOFF_MIN_OF_DAY = 14 * 60 + 30;
 /**
@@ -1480,7 +1480,7 @@ export function LotteryFinderSection({
           active={hideLatePm}
           activeColor="purple"
           onClick={() => setHideLatePm(!hideLatePm)}
-          title="Hide fires triggered after 14:30 CT. Little session is left for flow to roll over, so most are simply held to the close. Client-side filter: toolbar counts and pagination still reflect the full DB result."
+          title="Hide fires triggered after 14:30 CT. The flow exit never sells in the first 30 minutes after an alert, so these are all held to the close. Client-side filter: toolbar counts and pagination still reflect the full DB result."
           ariaPressed={hideLatePm}
         >
           hide post-14:30

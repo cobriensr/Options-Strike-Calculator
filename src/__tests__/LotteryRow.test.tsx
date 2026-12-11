@@ -930,9 +930,11 @@ describe('LotteryRow: flow-inversion tooltip', () => {
     expect(tooltip).toContain('rolls over');
     expect(tooltip).toContain('5 minutes earlier for 5 minutes in a row');
     expect(tooltip).toContain('30% of its range so far');
-    expect(tooltip).toContain('Never in the first 30 minutes');
-    expect(tooltip).toContain('Priced at the bid after that minute');
-    expect(tooltip).toContain('held to the close');
+    // The 30 minutes run from the alert, not from the session's open.
+    expect(tooltip).toContain(
+      'The sale is priced at the bid just after that minute, and never comes in the first 30 minutes after the alert.',
+    );
+    expect(tooltip).toContain('With no rollover, held to the close.');
     expect(tooltip).toContain('Fills in the morning after the session');
   });
 
