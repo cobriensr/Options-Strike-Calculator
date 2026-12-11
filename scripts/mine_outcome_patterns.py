@@ -49,7 +49,11 @@ from lottery_scoring import SINGLE_LEG_FILTER  # noqa: E402
 from score_components import assign_quintile  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# SQL fetch (the same population as TRAINING_FILTER_SQL in ml/src/lottery_scoring.py)
+# SQL fetch: TRAINING_FILTER_SQL's population (ml/src/lottery_scoring.py) except
+# for its inversion_version test, left out on purpose: this report only reports,
+# nothing acts on it, and until the history is redone it mixes the old and the
+# new exit rule (spec docs/superpowers/specs/2026-12-09-lottery-exit-fix-design.md).
+# The refits and the weights training count only version 2 values.
 # ---------------------------------------------------------------------------
 
 FETCH_QUERY = f"""
