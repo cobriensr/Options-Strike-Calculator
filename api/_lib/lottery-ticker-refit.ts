@@ -9,7 +9,8 @@
  * on identical inputs.
  *
  * The inputs are `realized_flow_inversion_pct` on lottery_finder_fires, a
- * fire "wins" at >= INVERSION_WIN_THRESHOLD %. The quintile drives Q1/Q2
+ * fire "wins" at >= INVERSION_WIN_THRESHOLD %, counting only values of the
+ * current exit rule (INVERSION_VERSION). The quintile drives Q1/Q2
  * suppression (lottery-suppression.ts) and the score bonus
  * (lottery-inversion-bonus.ts).
  *
@@ -24,6 +25,14 @@ type DbNumeric = string | number;
 
 /** realized_flow_inversion_pct >= 50 counts as a win. */
 export const INVERSION_WIN_THRESHOLD = 50;
+/**
+ * The only `inversion_version` the refit learns from: 2 is the causal
+ * rollover exit sold at the bid, 1 the old hindsight rule. The same number is
+ * INVERSION_VERSION in scripts/enrich_lottery_outcomes.py and in
+ * ml/src/lottery_scoring.py; scripts/test_enrich_lottery_outcomes.py fails
+ * when the three differ, so change all of them together.
+ */
+export const INVERSION_VERSION = 2;
 /** A window with fewer resolved fires has no Wilson bound (NULL). */
 export const SAMPLE_SIZE_FLOOR = 10;
 const WILSON_Z = 1.96;
@@ -95,6 +104,10 @@ const isCount = (v: unknown): v is number =>
 /**
  * Window counts over the last 90 days of fires, as the Python refit reads
  * them. A malformed row throws: stats must never be fit on garbage.
+ *
+ * Only values of INVERSION_VERSION count. The test sits in each FILTER and not
+ * in the WHERE on purpose: a ticker whose values are all of the old rule must
+ * still come back, with zero counts, so the refit sees it has no data.
  */
 export async function readTickerWindowCounts(
   sql: Sql,
@@ -104,14 +117,18 @@ export async function readTickerWindowCounts(
       SELECT underlying_symbol AS ticker,
              (count(*) FILTER (
                 WHERE trigger_time_ct >= NOW() - INTERVAL '21 days'
+                  AND inversion_version = ${INVERSION_VERSION}
                   AND realized_flow_inversion_pct IS NOT NULL))::int AS "n21d",
              (count(*) FILTER (
                 WHERE trigger_time_ct >= NOW() - INTERVAL '21 days'
+                  AND inversion_version = ${INVERSION_VERSION}
                   AND realized_flow_inversion_pct >= ${INVERSION_WIN_THRESHOLD}))::int AS "w21d",
              (count(*) FILTER (
-                WHERE realized_flow_inversion_pct IS NOT NULL))::int AS "n90d",
+                WHERE inversion_version = ${INVERSION_VERSION}
+                  AND realized_flow_inversion_pct IS NOT NULL))::int AS "n90d",
              (count(*) FILTER (
-                WHERE realized_flow_inversion_pct >= ${INVERSION_WIN_THRESHOLD}))::int AS "w90d"
+                WHERE inversion_version = ${INVERSION_VERSION}
+                  AND realized_flow_inversion_pct >= ${INVERSION_WIN_THRESHOLD}))::int AS "w90d"
         FROM lottery_finder_fires
        WHERE date >= ((NOW() - INTERVAL '90 days') AT TIME ZONE 'America/New_York')::date
          AND trigger_time_ct >= NOW() - INTERVAL '90 days'

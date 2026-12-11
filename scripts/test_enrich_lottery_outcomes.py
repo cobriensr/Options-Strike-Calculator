@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -729,6 +730,77 @@ def test_quotes_read_the_same_in_every_time_unit(how, tmp_path, monkeypatch):
         usable_quotes(frame), DECLINE, 1.0, T, T, T, ExitSettings(),
     )
     assert res == RolloverExit(pytest.approx(50.0), ct(10, 47), 'sold', ct(10, 47))
+
+
+# --- the refits learn from version 2 only ---------------------------------
+
+
+class _RecordingCursor:
+    def __init__(self, conn: '_RecordingConn') -> None:
+        self.conn = conn
+
+    def __enter__(self) -> '_RecordingCursor':
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+    def execute(self, sql: str, params: tuple | None = None) -> None:
+        self.conn.executed.append((sql, params))
+
+    def fetchall(self) -> list:
+        return []
+
+
+class _RecordingConn:
+    """Just the cursor surface refit_ticker_inversion_stats reads through: it
+    records each statement and hands back no rows."""
+
+    def __init__(self) -> None:
+        self.executed: list[tuple[str, tuple | None]] = []
+
+    def cursor(self) -> _RecordingCursor:
+        return _RecordingCursor(self)
+
+
+def test_the_ticker_refit_counts_only_values_of_the_current_rule():
+    conn = _RecordingConn()
+
+    enrich.refit_ticker_inversion_stats(conn)
+
+    [(sql, params)] = conn.executed
+    flat = ' '.join(sql.split())
+    select, _, after_from = flat.partition(' FROM lottery_finder_fires ')
+    filters = select.split('FILTER (')[1:]
+    assert len(filters) == 4
+    for one in filters:
+        assert 'inversion_version = %s' in one
+    # A WHERE clause would drop a ticker whose values are all the old rule's;
+    # in a FILTER it stays in the result with zero counts.
+    assert 'inversion_version' not in after_from
+    assert flat.count('inversion_version') == 4
+    # n_21d, w_21d, n_90d, w_90d: the version comes first in each FILTER.
+    v, t = enrich.INVERSION_VERSION, enrich.INVERSION_WIN_THRESHOLD
+    assert params == (v, v, t, v, v, t)
+
+
+def test_the_inversion_version_is_the_same_in_all_three_files():
+    # The refit in the TypeScript cron and the training population of the
+    # weights refit each write the number the enrichment tags its values with.
+    # They are three constants, not one, so a bump of one must fail here.
+    repo = Path(__file__).resolve().parent.parent
+    ts_text = (repo / 'api' / '_lib' / 'lottery-ticker-refit.ts').read_text(
+        encoding='utf-8'
+    )
+    py_text = (repo / 'ml' / 'src' / 'lottery_scoring.py').read_text(
+        encoding='utf-8'
+    )
+    in_ts = re.search(r'^export const INVERSION_VERSION = (\d+);', ts_text, re.M)
+    in_ml = re.search(r'^INVERSION_VERSION = (\d+)', py_text, re.M)
+    assert in_ts is not None, 'api/_lib/lottery-ticker-refit.ts lost its constant'
+    assert in_ml is not None, 'ml/src/lottery_scoring.py lost its constant'
+    assert int(in_ts.group(1)) == enrich.INVERSION_VERSION
+    assert int(in_ml.group(1)) == enrich.INVERSION_VERSION
 
 
 if __name__ == '__main__':

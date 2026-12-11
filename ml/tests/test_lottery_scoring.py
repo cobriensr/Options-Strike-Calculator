@@ -590,6 +590,19 @@ def test_training_filter_sql_is_aligned_single_leg_with_an_outcome() -> None:
     assert "inferred_structure" not in sql
 
 
+def test_training_filter_sql_skips_a_value_of_the_old_exit_rule() -> None:
+    sql = " ".join(TRAINING_FILTER_SQL.split())
+    # In parentheses: a bare OR would let every fire with no value through all
+    # the other conditions (aligned, single-leg).
+    assert (
+        f"AND (inversion_version = {ls.INVERSION_VERSION} "
+        "OR realized_flow_inversion_pct IS NULL)"
+    ) in sql
+    # The version is written into the text, so the fetch still binds only the
+    # window (test_fetch_frame_binds_an_explicit_window).
+    assert "%s" not in sql
+
+
 def test_training_columns_are_the_score_columns_and_the_outcome_columns() -> None:
     from lottery_weights import SCORE_COLUMNS
 

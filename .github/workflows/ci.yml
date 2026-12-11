@@ -172,7 +172,7 @@ jobs:
             # also reads the schema of a tracked file, the by-day chains parquet
             # for 2026-04-13, so the list names it. Pytest run from the root loads
             # scripts/conftest.py for the scripts tests, and ml/conftest.py and
-            # ml/pyproject.toml for the ml tests. Those tests also read four api
+            # ml/pyproject.toml for the ml tests. Those tests also read five api
             # files, so the list names them. Keep this list, that tuple, the
             # Dockerfile COPY lines and the five root-level steps in the nightly
             # job below in step.
@@ -228,10 +228,12 @@ jobs:
               # test_lottery_scoring.py, test_backfill_lottery_scores.py, and
               # nightly/tests/test_refit_step.py and test_weights_store.py), the
               # inversion-bonus map and the feed's qasExprText
-              # (test_lottery_refit_gates.py).
+              # (test_lottery_refit_gates.py), and the ticker refit's
+              # INVERSION_VERSION (scripts/test_enrich_lottery_outcomes.py).
               - 'api/__tests__/fixtures/lottery-score-parity.json'
               - 'api/__tests__/fixtures/lottery-score-parity-alt.json'
               - 'api/_lib/lottery-inversion-bonus.ts'
+              - 'api/_lib/lottery-ticker-refit.ts'
               - 'api/lottery-finder.ts'
               # nightly/tests/test_interval_ba_drift.py reads the live Interval B/A
               # rule out of these four uw-stream files, so a uw-stream-only change

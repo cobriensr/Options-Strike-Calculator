@@ -1369,6 +1369,10 @@ def refit_ticker_inversion_stats(
     quintile) from the rolling 21d / 90d window of
     realized_flow_inversion_pct values, and print the counts.
 
+    Only values of the current rule (inversion_version = INVERSION_VERSION)
+    count. The test sits in each FILTER, not the WHERE, so a ticker whose
+    values are all of an older rule still comes back, with zero counts.
+
     Read-only: it never writes lottery_ticker_stats. The live stats come
     from the refit-lottery-ticker-stats cron
     (api/cron/refit-lottery-ticker-stats.ts).
@@ -1385,25 +1389,36 @@ def refit_ticker_inversion_stats(
               underlying_symbol AS ticker,
               COUNT(*) FILTER (
                 WHERE trigger_time_ct >= NOW() - INTERVAL '21 days'
+                  AND inversion_version = %s
                   AND realized_flow_inversion_pct IS NOT NULL
               ) AS n_21d,
               COUNT(*) FILTER (
                 WHERE trigger_time_ct >= NOW() - INTERVAL '21 days'
+                  AND inversion_version = %s
                   AND realized_flow_inversion_pct >= %s
               ) AS w_21d,
               COUNT(*) FILTER (
                 WHERE trigger_time_ct >= NOW() - INTERVAL '90 days'
+                  AND inversion_version = %s
                   AND realized_flow_inversion_pct IS NOT NULL
               ) AS n_90d,
               COUNT(*) FILTER (
                 WHERE trigger_time_ct >= NOW() - INTERVAL '90 days'
+                  AND inversion_version = %s
                   AND realized_flow_inversion_pct >= %s
               ) AS w_90d
             FROM lottery_finder_fires
             WHERE trigger_time_ct >= NOW() - INTERVAL '90 days'
             GROUP BY underlying_symbol
             """,
-            (INVERSION_WIN_THRESHOLD, INVERSION_WIN_THRESHOLD),
+            (
+                INVERSION_VERSION,
+                INVERSION_VERSION,
+                INVERSION_WIN_THRESHOLD,
+                INVERSION_VERSION,
+                INVERSION_VERSION,
+                INVERSION_WIN_THRESHOLD,
+            ),
         )
         rows = cur.fetchall()
 

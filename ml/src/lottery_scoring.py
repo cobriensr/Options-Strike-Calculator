@@ -14,7 +14,8 @@ The training population is defined once (plan D7, docs/superpowers/plans/
     non-null (spec decision 6);
   - ``SINGLE_LEG_FILTER``: the exchange's own trade code marks the anchor print
     as a single-leg trade; multi-leg, stock-tied and unknown rows stay out;
-  - an outcome present.
+  - an outcome present, and no flow-inversion value of an older exit rule (a
+    fire with no value at all is kept: it scores on realized_eod_pct).
 The window is explicit: ``date > start AND date <= end``, with the end the
 session the refit trains through. No query asks the database for the date.
 ``drop_bug_rows`` then drops, in pandas, rows with
@@ -134,9 +135,24 @@ _QUINTILE_FEATURES = (
 # (unknown) rows are excluded on purpose.
 SINGLE_LEG_FILTER = "anchor_leg_kind = 'single'"
 
+# The one version of the flow-inversion exit rule whose values the training
+# learns from: 2 is the causal rollover exit sold at the bid, 1 the old
+# hindsight rule. The same number as INVERSION_VERSION in
+# scripts/enrich_lottery_outcomes.py and in api/_lib/lottery-ticker-refit.ts;
+# scripts/test_enrich_lottery_outcomes.py fails when the three differ, so
+# change all of them together.
+INVERSION_VERSION = 2
+
 # The population as a WHERE-clause body, without a date window. There is no
 # filter on how the inversion was sourced: a row still waiting for its tape
 # inversion falls back to realized_eod_pct through the outcome's COALESCE.
+# There is one on its rule: while history is redone, values of the old rule
+# (version 1, or no version) sit beside the new ones, and the weights must not
+# learn from a return nobody could have earned. Such a row is left out, not
+# scored on its EOD return; only a fire with no value at all falls back. The
+# parentheses matter: without them the OR would let every fire with no value
+# past the other conditions. The version is written into the text, so the
+# fetch binds only the window.
 TRAINING_FILTER_SQL = f"""
     cum_ncp_at_fire IS NOT NULL
     AND cum_npp_at_fire IS NOT NULL
@@ -145,6 +161,7 @@ TRAINING_FILTER_SQL = f"""
         OR (option_type = 'P' AND cum_npp_at_fire > cum_ncp_at_fire)
     )
     AND {SINGLE_LEG_FILTER}
+    AND (inversion_version = {INVERSION_VERSION} OR realized_flow_inversion_pct IS NULL)
     AND COALESCE(realized_flow_inversion_pct, realized_eod_pct) IS NOT NULL
 """
 

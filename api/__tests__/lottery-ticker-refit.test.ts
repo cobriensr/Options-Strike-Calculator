@@ -1,6 +1,15 @@
 // @vitest-environment node
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { PGlite } from '@electric-sql/pglite';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 
 const { mockSql } = vi.hoisted(() => ({ mockSql: vi.fn() }));
 
@@ -9,6 +18,7 @@ vi.mock('../_lib/db.js', () => ({
 }));
 
 import {
+  INVERSION_VERSION,
   INVERSION_WIN_THRESHOLD,
   SAMPLE_SIZE_FLOOR,
   buildShadowReport,
@@ -21,6 +31,7 @@ import {
   writeLiveTickerStats,
   type TickerInversionStats,
 } from '../_lib/lottery-ticker-refit.js';
+import { neonOverPglite } from './pglite-migrations';
 
 type Sql = Parameters<typeof readTickerWindowCounts>[0];
 const sql = mockSql as unknown as Sql;
@@ -250,8 +261,37 @@ describe('readTickerWindowCounts', () => {
     expect(t).toContain("trigger_time_ct >= NOW() - INTERVAL '90 days'");
     expect(t).toContain("trigger_time_ct >= NOW() - INTERVAL '21 days'");
     expect(t).toContain('GROUP BY underlying_symbol');
+  });
+
+  it('keeps the version clause inside each of the four FILTERs, never in the WHERE', async () => {
+    mockSql.mockResolvedValueOnce([]);
+
+    await readTickerWindowCounts(sql);
+
+    const t = text().replaceAll(/\s+/g, ' ');
+    const [select = '', afterFrom = ''] = t.split(' FROM ');
+    const filters = select.split('FILTER (').slice(1);
+    expect(filters).toHaveLength(4);
+    for (const filter of filters)
+      expect(filter).toContain('inversion_version =');
+    // A WHERE clause would drop a ticker whose values are all the old rule's;
+    // in a FILTER it stays in the result with zero counts.
+    expect(afterFrom).not.toContain('inversion_version');
+    expect(t.match(/inversion_version =/g)).toHaveLength(4);
+  });
+
+  it('binds the version beside every window and the win threshold after it, in text order', async () => {
+    mockSql.mockResolvedValueOnce([]);
+
+    await readTickerWindowCounts(sql);
+
+    // n21d, w21d, n90d, w90d: the version comes first in each FILTER.
     expect(mockSql.mock.calls[0]!.slice(1)).toEqual([
+      INVERSION_VERSION,
+      INVERSION_VERSION,
       INVERSION_WIN_THRESHOLD,
+      INVERSION_VERSION,
+      INVERSION_VERSION,
       INVERSION_WIN_THRESHOLD,
     ]);
   });
@@ -277,6 +317,68 @@ describe('readTickerWindowCounts', () => {
     await expect(readTickerWindowCounts(sql)).rejects.toThrow(
       'connection reset',
     );
+  });
+});
+
+describe('readTickerWindowCounts on real SQL (pglite)', () => {
+  let pg: PGlite;
+
+  beforeAll(async () => {
+    pg = new PGlite();
+    // The five columns the query reads, in the real table's types.
+    await pg.query(`
+      CREATE TABLE lottery_finder_fires (
+        underlying_symbol TEXT NOT NULL,
+        date DATE NOT NULL,
+        trigger_time_ct TIMESTAMPTZ NOT NULL,
+        realized_flow_inversion_pct NUMERIC,
+        inversion_version SMALLINT
+      )`);
+    const seed = async (
+      ticker: string,
+      daysAgo: number,
+      pct: number | null,
+      version: number | null,
+    ): Promise<void> => {
+      await pg.query(
+        `INSERT INTO lottery_finder_fires
+           (underlying_symbol, date, trigger_time_ct,
+            realized_flow_inversion_pct, inversion_version)
+         VALUES ($1, (NOW() - $2::int * INTERVAL '1 day')::date,
+                 NOW() - $2::int * INTERVAL '1 day', $3, $4)`,
+        [ticker, daysAgo, pct, version],
+      );
+    };
+    // OLD holds only values of the old rule (version 1, or no version at all).
+    await seed('OLD', 5, 80, 1);
+    await seed('OLD', 5, 80, null);
+    await seed('OLD', 30, 90, 1);
+    // NEW: two version-2 values in 21 days (one win), a third at 40 days (a
+    // win), a version-2 fire with no value, an old-rule value that would be
+    // a win, and a version-2 win outside the 90 days.
+    await seed('NEW', 5, 60, 2);
+    await seed('NEW', 5, 10, 2);
+    await seed('NEW', 40, 70, 2);
+    await seed('NEW', 5, null, 2);
+    await seed('NEW', 5, 95, 1);
+    await seed('NEW', 100, 99, 2);
+  });
+
+  afterAll(async () => {
+    await pg.close();
+  });
+
+  it('counts only version-2 values, and still returns a ticker that has none', async () => {
+    const counts = await readTickerWindowCounts(
+      neonOverPglite(pg) as unknown as Sql,
+    );
+
+    expect(
+      [...counts].sort((a, b) => a.ticker.localeCompare(b.ticker)),
+    ).toEqual([
+      { ticker: 'NEW', n21d: 2, w21d: 1, n90d: 3, w90d: 2 },
+      { ticker: 'OLD', n21d: 0, w21d: 0, n90d: 0, w90d: 0 },
+    ]);
   });
 });
 
