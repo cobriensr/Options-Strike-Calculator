@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   LADDER_POSITIONS_POLL_MS,
+  REFRESH_CONFIRM_MS,
   useOpenShortStrikes,
 } from '../hooks/useOpenShortStrikes';
 import { captureUnlessAuth } from '../lib/sentry-helpers';
@@ -156,6 +157,7 @@ describe('useOpenShortStrikes', () => {
       act(() => result.current.refresh());
       await flush();
       expect(fetchMock).not.toHaveBeenCalled();
+      expect(result.current.refreshed).toBe(false);
     });
 
     it('refresh asks again at once while enabled', async () => {
@@ -739,6 +741,324 @@ describe('useOpenShortStrikes', () => {
       await flush();
       expect(result.current.strikes).toEqual([]);
       expect(result.current.source).toBeNull();
+    });
+  });
+
+  // `refreshed` is the "Positions checked" confirmation: true for
+  // REFRESH_CONFIRM_MS after a good answer lands for a read the trader pressed
+  // "Refresh positions" for, and for nothing else.
+  describe('refreshed', () => {
+    const SAME_LEGS = () =>
+      jsonResponse(body([leg('CALL', 7620, -1)], 'paperMoney', '10:15'));
+    const AFTER_ABORT = () =>
+      new DOMException('The operation was aborted.', 'AbortError');
+
+    /** One short held from the enable-edge read, which has landed. */
+    async function holdOne() {
+      fetchMock.mockResolvedValueOnce(SAME_LEGS());
+      const rendered = renderEnabled();
+      await flush();
+      expect(rendered.result.current.strikes).toEqual([SHORT_CALL_7620]);
+      return rendered;
+    }
+
+    type Hook = { current: { refresh: () => void; refreshed: boolean } };
+    const press = (result: Hook) => act(() => result.current.refresh());
+
+    /** Press, and let a good answer land. */
+    async function pressAndConfirm(result: Hook) {
+      fetchMock.mockResolvedValueOnce(SAME_LEGS());
+      press(result);
+      await flush();
+      expect(result.current.refreshed).toBe(true);
+    }
+
+    it('lasts five seconds', () => {
+      expect(REFRESH_CONFIRM_MS).toBe(5_000);
+    });
+
+    it('is false after the enable-edge read lands', async () => {
+      const { result } = await holdOne();
+      expect(result.current.refreshed).toBe(false);
+    });
+
+    it('is not set by the minute poll alone', async () => {
+      const { result } = await holdOne();
+      fetchMock.mockResolvedValue(SAME_LEGS());
+      await advance(LADDER_POSITIONS_POLL_MS * 3);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(result.current.refreshed).toBe(false);
+    });
+
+    it('is not set by the read at the enable edge after the gate was off', async () => {
+      const { result, rerender } = await holdOne();
+      rerender({ enabled: false });
+      fetchMock.mockResolvedValueOnce(SAME_LEGS());
+      rerender({ enabled: true });
+      await flush();
+      expect(result.current.strikes).toEqual([SHORT_CALL_7620]);
+      expect(result.current.refreshed).toBe(false);
+    });
+
+    it('turns on when the answer to a press lands, not before, and off after five seconds', async () => {
+      const { result } = await holdOne();
+      const answer = pendingFetch();
+      fetchMock.mockReturnValueOnce(answer.promise);
+      press(result);
+      await flush();
+      // The read is still out: nothing to confirm yet.
+      expect(result.current.refreshed).toBe(false);
+
+      // The same legs again, as a CSV re-read usually finds.
+      answer.resolve(SAME_LEGS());
+      await flush();
+      expect(result.current.refreshed).toBe(true);
+
+      await advance(REFRESH_CONFIRM_MS - 1);
+      expect(result.current.refreshed).toBe(true);
+      await advance(1);
+      expect(result.current.refreshed).toBe(false);
+    });
+
+    it('is confirmed by the poll that overtook the press, and the press read is aborted', async () => {
+      const { result } = await holdOne();
+      fetchMock.mockReturnValueOnce(pendingFetch().promise);
+      press(result);
+      await flush();
+      expect(result.current.refreshed).toBe(false);
+
+      fetchMock.mockResolvedValueOnce(SAME_LEGS());
+      await advance(LADDER_POSITIONS_POLL_MS);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(signalOf(1).aborted).toBe(true);
+      expect(result.current.refreshed).toBe(true);
+    });
+
+    it('is not confirmed by an abandoned read that answers late, only by the newest', async () => {
+      const { result } = await holdOne();
+      const pressRead = pendingFetch();
+      const pollRead = pendingFetch();
+      fetchMock
+        .mockReturnValueOnce(pressRead.promise)
+        .mockReturnValueOnce(pollRead.promise);
+      press(result);
+      await flush();
+      await advance(LADDER_POSITIONS_POLL_MS);
+      expect(signalOf(1).aborted).toBe(true);
+
+      // The aborted press read answers well anyway.
+      pressRead.resolve(SAME_LEGS());
+      await flush();
+      expect(result.current.refreshed).toBe(false);
+
+      pollRead.resolve(SAME_LEGS());
+      await flush();
+      expect(result.current.refreshed).toBe(true);
+    });
+
+    it('keeps waiting when the abandoned read ends in an abort, and the newest read confirms', async () => {
+      const { result } = await holdOne();
+      const pressRead = pendingFetch();
+      const pollRead = pendingFetch();
+      fetchMock
+        .mockReturnValueOnce(pressRead.promise)
+        .mockReturnValueOnce(pollRead.promise);
+      press(result);
+      await flush();
+      await advance(LADDER_POSITIONS_POLL_MS);
+
+      pressRead.reject(AFTER_ABORT());
+      await flush();
+      expect(result.current.refreshed).toBe(false);
+      expect(result.current.unavailable).toBe(false);
+
+      pollRead.resolve(SAME_LEGS());
+      await flush();
+      expect(result.current.refreshed).toBe(true);
+    });
+
+    it('is confirmed by the second press when two presses overlap, not by the first', async () => {
+      const { result } = await holdOne();
+      const first = pendingFetch();
+      const second = pendingFetch();
+      fetchMock
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(second.promise);
+      press(result);
+      press(result);
+      await flush();
+      expect(signalOf(1).aborted).toBe(true);
+
+      first.resolve(SAME_LEGS());
+      await flush();
+      expect(result.current.refreshed).toBe(false);
+      second.resolve(SAME_LEGS());
+      await flush();
+      expect(result.current.refreshed).toBe(true);
+    });
+
+    describe('a failed read never confirms', () => {
+      const FAILURES: ReadonlyArray<readonly [string, () => void]> = [
+        ['a 500', () => fetchMock.mockResolvedValueOnce(jsonResponse({}, 500))],
+        [
+          'a 401, Schwab logged out',
+          () => fetchMock.mockResolvedValueOnce(jsonResponse({}, 401)),
+        ],
+        [
+          'no response at all',
+          () => fetchMock.mockRejectedValueOnce(new TypeError('Failed')),
+        ],
+        [
+          'a malformed payload',
+          () =>
+            fetchMock.mockResolvedValueOnce(jsonResponse({ positions: 'bad' })),
+        ],
+        [
+          'a 200 that is not JSON',
+          () =>
+            fetchMock.mockResolvedValueOnce({
+              ok: true,
+              status: 200,
+              json: () => Promise.reject(new SyntaxError('Unexpected token <')),
+            } as Response),
+        ],
+      ];
+
+      it.each(FAILURES)(
+        'a press whose read ends in %s does not confirm, and a good poll after it does not either',
+        async (_name, queueFailure) => {
+          const { result } = await holdOne();
+          queueFailure();
+          press(result);
+          await flush();
+          expect(result.current.unavailable).toBe(true);
+          expect(result.current.refreshed).toBe(false);
+
+          fetchMock.mockResolvedValueOnce(SAME_LEGS());
+          await advance(LADDER_POSITIONS_POLL_MS);
+          expect(fetchMock).toHaveBeenCalledTimes(3);
+          expect(result.current.unavailable).toBe(false);
+          expect(result.current.refreshed).toBe(false);
+        },
+      );
+
+      it('a poll that overtook the press and then failed ends the wait, so a later good poll does not confirm', async () => {
+        const { result } = await holdOne();
+        fetchMock.mockReturnValueOnce(pendingFetch().promise);
+        press(result);
+        await flush();
+
+        fetchMock.mockResolvedValueOnce(jsonResponse({}, 500));
+        await advance(LADDER_POSITIONS_POLL_MS);
+        expect(result.current.unavailable).toBe(true);
+        expect(result.current.refreshed).toBe(false);
+
+        fetchMock.mockResolvedValueOnce(SAME_LEGS());
+        await advance(LADDER_POSITIONS_POLL_MS);
+        expect(result.current.unavailable).toBe(false);
+        expect(result.current.refreshed).toBe(false);
+      });
+    });
+
+    it('a second press inside the five seconds drops it at once, and its answer gives a full five seconds', async () => {
+      const { result } = await holdOne();
+      await pressAndConfirm(result);
+      await advance(3_000);
+      expect(result.current.refreshed).toBe(true);
+
+      const answer = pendingFetch();
+      fetchMock.mockReturnValueOnce(answer.promise);
+      press(result);
+      // At once: before the second read has landed.
+      expect(result.current.refreshed).toBe(false);
+      await flush();
+      expect(result.current.refreshed).toBe(false);
+
+      answer.resolve(SAME_LEGS());
+      await flush();
+      expect(result.current.refreshed).toBe(true);
+
+      // The first press's timer would have fired inside this span.
+      await advance(REFRESH_CONFIRM_MS - 1);
+      expect(result.current.refreshed).toBe(true);
+      await advance(1);
+      expect(result.current.refreshed).toBe(false);
+    });
+
+    it('belongs to its press: the polls after it ran out do not bring it back', async () => {
+      const { result } = await holdOne();
+      await pressAndConfirm(result);
+      await advance(REFRESH_CONFIRM_MS);
+      expect(result.current.refreshed).toBe(false);
+
+      // The next poll lands and its good answer is read, not confirmed.
+      fetchMock.mockResolvedValue(SAME_LEGS());
+      await advance(LADDER_POSITIONS_POLL_MS - REFRESH_CONFIRM_MS);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(result.current.refreshed).toBe(false);
+    });
+
+    it('is confirmed again by a press made after it ran out', async () => {
+      const { result } = await holdOne();
+      await pressAndConfirm(result);
+      await advance(REFRESH_CONFIRM_MS);
+      expect(result.current.refreshed).toBe(false);
+      await pressAndConfirm(result);
+    });
+
+    describe('when the gate turns off', () => {
+      it('drops the wait of a press whose read is out, so its late answer and the next enable-edge read confirm nothing', async () => {
+        const { result, rerender } = await holdOne();
+        const late = pendingFetch();
+        fetchMock.mockReturnValueOnce(late.promise);
+        press(result);
+        await flush();
+
+        rerender({ enabled: false });
+        late.resolve(SAME_LEGS());
+        await flush();
+        expect(result.current.refreshed).toBe(false);
+
+        fetchMock.mockResolvedValueOnce(SAME_LEGS());
+        rerender({ enabled: true });
+        await flush();
+        expect(result.current.strikes).toEqual([SHORT_CALL_7620]);
+        expect(result.current.refreshed).toBe(false);
+      });
+
+      it('drops a confirmation that is showing, at once, and leaves no timer behind', async () => {
+        const { result, rerender } = await holdOne();
+        await pressAndConfirm(result);
+
+        rerender({ enabled: false });
+        expect(result.current.refreshed).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
+
+        // And the enable edge does not bring it back.
+        fetchMock.mockResolvedValueOnce(SAME_LEGS());
+        rerender({ enabled: true });
+        await flush();
+        expect(result.current.refreshed).toBe(false);
+      });
+
+      it('leaves no confirmation timer when the hook unmounts while showing it', async () => {
+        const { result, unmount } = await holdOne();
+        await pressAndConfirm(result);
+        unmount();
+        expect(vi.getTimerCount()).toBe(0);
+      });
+
+      it('arms nothing for a press made while disabled', async () => {
+        const { result, rerender } = renderEnabled(false);
+        act(() => result.current.refresh());
+        await flush();
+
+        fetchMock.mockResolvedValueOnce(SAME_LEGS());
+        rerender({ enabled: true });
+        await flush();
+        expect(result.current.strikes).toEqual([SHORT_CALL_7620]);
+        expect(result.current.refreshed).toBe(false);
+      });
     });
   });
 

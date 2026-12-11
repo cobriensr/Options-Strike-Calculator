@@ -41,6 +41,18 @@
  * source or time, not unavailable), so a tab left open past midnight shows
  * nothing of the last session until the next enable edge. Within today's
  * answer, a leg whose `expiration` is not today's ET date is dropped as well.
+ *
+ * `refreshed` confirms a press. Re-reading a paperMoney CSV usually finds the
+ * same legs under the same upload time, so nothing on screen changes and the
+ * trader can't tell the press worked. It is true for `REFRESH_CONFIRM_MS`
+ * after a good answer lands for a read the trader pressed for. Only
+ * `refresh()` arms it: the minute poll and the enable-edge read never confirm.
+ * A press then waits for the newest read, whichever read that is: a poll that
+ * overtakes it aborts the press's read, and the poll's good answer confirms
+ * the press. A read that was abandoned never confirms and never ends the
+ * wait, and a failed newest read ends it, so a good poll after a failed press
+ * confirms nothing. A new press drops a showing confirmation at once, and
+ * `enabled` turning false drops the wait and the confirmation.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -58,6 +70,9 @@ import { usePolling } from './usePolling';
 
 /** How often the open positions are read while enabled (owner, 2026-11-26). */
 export const LADDER_POSITIONS_POLL_MS = 60_000;
+
+/** How long `refreshed` stays true after a press's read lands (owner, 2026-12-11). */
+export const REFRESH_CONFIRM_MS = 5_000;
 
 const POSITIONS_URL = '/api/positions?readonly=1';
 
@@ -131,6 +146,11 @@ export interface UseOpenShortStrikesResult {
   fetchTime: string | null;
   /** The latest read failed; `strikes` is the last good answer, if any. */
   unavailable: boolean;
+  /**
+   * True for `REFRESH_CONFIRM_MS` after a good answer lands for a `refresh()`
+   * press. The poll and the enable-edge read never set it.
+   */
+  refreshed: boolean;
   /** Read now ("Refresh positions"). Does nothing while not enabled. */
   refresh: () => void;
 }
@@ -141,12 +161,24 @@ export function useOpenShortStrikes({
   enabled: boolean;
 }): UseOpenShortStrikesResult {
   const [held, setHeld] = useState<Held>(NOTHING_HELD);
+  const [refreshed, setRefreshed] = useState(false);
   // Number of the newest read; bumped when a read is abandoned as well, so an
   // answer that still lands for it is ignored.
   const readNo = useRef(0);
   const inFlight = useRef<AbortController | null>(null);
   // Report latch for a body that keeps failing (see claimReport).
   const reported = useRef<string | null>(null);
+  // A press is waiting for the newest read's answer. Armed by `refresh()`
+  // alone; a good newest read confirms it, a failed one ends it.
+  const pressWaiting = useRef(false);
+  const confirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Drops the confirmation now: its timer and the flag.
+  const dropConfirmation = useCallback(() => {
+    if (confirmTimer.current != null) clearTimeout(confirmTimer.current);
+    confirmTimer.current = null;
+    setRefreshed(false);
+  }, []);
 
   const read = useCallback(async () => {
     inFlight.current?.abort();
@@ -156,7 +188,10 @@ export function useOpenShortStrikes({
     const thisRead = readNo.current;
     const isNewest = () => readNo.current === thisRead;
 
+    // Only the newest read gets here (every call follows an `isNewest()`
+    // check), so a failure here is the failure of the read the press waits on.
     const fail = () => {
+      pressWaiting.current = false;
       const failedOn = getETToday();
       setHeld((prev) =>
         prev.failedOn === failedOn ? prev : { answer: prev.answer, failedOn },
@@ -226,10 +261,16 @@ export function useOpenShortStrikes({
       },
       failedOn: null,
     });
-  }, []);
+    if (pressWaiting.current) {
+      pressWaiting.current = false;
+      setRefreshed(true);
+      confirmTimer.current = setTimeout(dropConfirmation, REFRESH_CONFIRM_MS);
+    }
+  }, [dropConfirmation]);
 
   // The enable edge: drop what is held, then read at once. The cleanup (enabled
-  // turning false, unmount) abandons the read in flight.
+  // turning false, unmount) abandons the read in flight and drops the wait and
+  // the confirmation, timer included.
   useEffect(() => {
     if (!enabled) return;
     setHeld(NOTHING_HELD);
@@ -238,14 +279,24 @@ export function useOpenShortStrikes({
       readNo.current += 1;
       inFlight.current?.abort();
       inFlight.current = null;
+      pressWaiting.current = false;
+      dropConfirmation();
     };
-  }, [enabled, read]);
+  }, [enabled, read, dropConfirmation]);
 
   const refresh = useCallback(() => {
-    if (enabled) void read();
-  }, [enabled, read]);
+    if (!enabled) return;
+    pressWaiting.current = true;
+    dropConfirmation();
+    void read();
+  }, [enabled, read, dropConfirmation]);
 
-  usePolling(refresh, LADDER_POSITIONS_POLL_MS, [enabled]);
+  // The poll reads without arming a press: it never confirms by itself.
+  const poll = useCallback(() => {
+    void read();
+  }, [read]);
+
+  usePolling(poll, LADDER_POSITIONS_POLL_MS, [enabled]);
 
   // Today's ET date at render, so a held answer carried past midnight stops
   // showing as yesterday's, stamp and failure included, without waiting for a
@@ -269,8 +320,9 @@ export function useOpenShortStrikes({
       source: answer?.source ?? null,
       fetchTime: answer?.fetchTime ?? null,
       unavailable,
+      refreshed,
       refresh,
     }),
-    [strikes, answer, unavailable, refresh],
+    [strikes, answer, unavailable, refreshed, refresh],
   );
 }
