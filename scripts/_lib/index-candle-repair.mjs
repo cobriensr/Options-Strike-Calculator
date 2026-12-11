@@ -49,6 +49,7 @@ import {
   tradingDaysInRange,
 } from './backfill-cli.mjs';
 import {
+  DROPPED_BAR_REASONS,
   INDEXES,
   UW_CANDLE_LIMIT,
   fetchUwCandles,
@@ -299,8 +300,8 @@ export async function fetchDayBars({ etf, date, uwKey, waitForSlot }) {
  * Fetch, map and check one day, writing nothing:
  *   { ok: true, rows, ratio, dropped } | { ok: false, reason, kind }
  * `rows` are index_candles_1m rows (toIndexRows), `ratio` the Schwab
- * index-over-ETF close ratio, `dropped` the bars toIndexRows left out as
- * malformed, `kind` the failure kind of backfill-cli's classifyFailure.
+ * index-over-ETF close ratio, `dropped` the bars toIndexRows left out (see
+ * DROPPED_BAR_REASONS), `kind` the failure kind of backfill-cli's classifyFailure.
  * Not ok, with the reason, for: no ratio (no Schwab close for the date, or the
  * Schwab call failed), a UW error, an empty answer, an answer at UW's row cap,
  * or a failed checkMappedDay. A database error is not a skipped day: it throws.
@@ -337,10 +338,10 @@ export async function prepareDay(
   return { ok: true, rows, ratio: basis.ratio, dropped };
 }
 
-/** What to add to a failed day's reason when bars were left out as malformed. */
+/** What to add to a failed day's reason when bars were left out (DROPPED_BAR_REASONS). */
 export function droppedNote(dropped) {
   if (dropped <= 0) return '';
-  return ` (${dropped} ${dropped === 1 ? 'bar' : 'bars'} dropped as malformed)`;
+  return ` (${dropped} ${dropped === 1 ? 'bar' : 'bars'} left out: ${DROPPED_BAR_REASONS})`;
 }
 
 /**
@@ -697,7 +698,8 @@ export async function repairDay(
  * against the date and the run ends with exit code 1. Returns the counts
  * runDays wants: `fetched` and `stored` (0 on a dry run), with `deleted`,
  * `ratio`, `dropped`, `uncovered` and `manifest`, or `wouldDelete` and
- * `wouldInsert` on a dry run. `dropped` is the UW bars left out as malformed,
+ * `wouldInsert` on a dry run. `dropped` is the UW bars left out (see
+ * DROPPED_BAR_REASONS),
  * `uncovered` the stored pre- and post-market minutes no mapped row replaces;
  * runDays prints both on the date's line.
  */

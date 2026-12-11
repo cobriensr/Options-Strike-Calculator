@@ -590,7 +590,8 @@ export async function checkRefitDay(sql, { symbol, date, closes, backupDir }) {
  * line, in this order: the close, prior and fitted ratios, the matched
  * minutes, the scatter and `dh`/`dl` (two decimals), then `replaced` and
  * `manifest` after an apply or `wouldReplace` and `wouldInsert` on a dry run,
- * with `dropped` (UW bars left out as malformed) and `uncovered` between.
+ * with `dropped` (UW bars left out, see DROPPED_BAR_REASONS) and `uncovered`
+ * between.
  */
 export async function processRefitDay(
   sql,

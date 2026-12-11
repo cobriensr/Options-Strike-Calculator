@@ -928,7 +928,7 @@ describe('prepareDay', () => {
     },
   );
 
-  it('names the bars it left out as malformed when the day then fails the count', async () => {
+  it('names the bars it left out, and why, when the day then fails the count', async () => {
     await seedSettlement(SPX_DATE, '6500.00');
     const answer = uwBars(SPX_DATE);
     // Index 0-2 are pre-market; 100 and 101 are regular minutes.
@@ -938,7 +938,7 @@ describe('prepareDay', () => {
     expect(one.ok).toBe(false);
     expect(one.reason).toBe(
       '389 regular bars, expected 390 for 2026-03-26 ' +
-        '(1 bar dropped as malformed)',
+        '(1 bar left out: on another ET day, a repeated minute, malformed, or a price of 0 or below)',
     );
 
     answer[101] = { ...answer[101], close: 'n/a' };
@@ -946,7 +946,7 @@ describe('prepareDay', () => {
     const two = await prepareDay(makeSql(), prepareArgs());
     expect(two.reason).toBe(
       '388 regular bars, expected 390 for 2026-03-26 ' +
-        '(2 bars dropped as malformed)',
+        '(2 bars left out: on another ET day, a repeated minute, malformed, or a price of 0 or below)',
     );
   });
 

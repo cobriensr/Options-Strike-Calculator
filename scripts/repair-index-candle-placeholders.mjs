@@ -33,7 +33,8 @@
  * (SPX) or 15 pt of the Schwab $NDX close (NDX), or whose new rows would leave
  * a stored regular minute empty, is skipped untouched with the reason, and the
  * run ends with exit code 1. Each date's line also prints `dropped` (UW bars
- * left out as malformed) and `uncovered` (stored pre- or post-market minutes
+ * left out: on another ET day, a repeated minute, malformed, or priced 0 or
+ * below) and `uncovered` (stored pre- or post-market minutes
  * no new row replaces: they are deleted, not skipped, since the placeholder
  * there held a wrong value anyway).
  *
@@ -88,7 +89,8 @@
  *
  * Schwab: the token record is read from the PRODUCTION Upstash Redis and, when
  * it has run out, refreshed in place with a compare-and-set, so the repair
- * refuses to start on a weekday 13:00-22:59 UTC, when the Schwab crons run.
+ * refuses to start on a weekday 13:00-22:59 UTC (7:00 AM-4:59 PM CT; 8:00
+ * AM-5:59 PM in daylight time), when the Schwab crons run.
  * Like the backfills it also refuses 08:15-15:30 CT and stops taking dates when
  * that window opens mid-run (exit 3). There is no flag to lift either, so the
  * refusals name none. A dry run still calls Schwab and UW.
@@ -296,7 +298,8 @@ async function runRepair() {
   const summary = summarizeRun(run);
   for (const line of formatRunSummary(summary)) say(line);
   say(
-    '(dropped: UW bars left out as malformed. uncovered: stored pre- or ' +
+    '(dropped: UW bars left out (another ET day, a repeated minute, malformed, ' +
+      'or a price of 0 or below). uncovered: stored pre- or ' +
       'post-market minutes no new row replaces; they are deleted. Read both.)',
   );
   if (!apply) {
@@ -407,7 +410,8 @@ async function runRefit() {
     '(closeRatio: Schwab close ratio. priorRatio: what the replaced rows carry, ' +
       'measured. fittedRatio: fitted to the price file. dh, dl: the mapped ' +
       "regular high and low minus Schwab's daily high and low, in points. " +
-      'dropped: UW bars left out as malformed. uncovered: always 0, a refit ' +
+      'dropped: UW bars left out (another ET day, a repeated minute, malformed, ' +
+      'or a price of 0 or below). uncovered: always 0, a refit ' +
       'that would leave a stored minute empty is skipped.)',
   );
   if (!apply) {
