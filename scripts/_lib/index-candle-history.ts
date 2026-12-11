@@ -17,6 +17,8 @@
  *                    that never got committed.
  *   changed days     `changedDays`: what the rebuilds downstream must redo.
  *
+ * The flags and the usage text are in index-candle-history-args.ts.
+ *
  * The order inside a day, which each step keeps (this module gives the
  * pieces, not the order): every backup file, then the manifest
  * (`committed: false`), then the writes through `writeIndexRows`, then
@@ -57,6 +59,7 @@ import {
   marketHoursRefusal,
 } from './backfill-cli.mjs';
 import { backupDirFromGit } from './backup-dir-from-git.mjs';
+import { isIsoDate, type HistoryKind } from './index-candle-history-args.js';
 import {
   parseBackupText,
   stampOf,
@@ -84,12 +87,6 @@ export const HISTORY_FENCE =
 
 /** H4 clips only a fitted row. */
 export const CLIP_FENCE = "index_candles_1m.source = 'etf_fit'";
-
-/** What a manifest's `kind` is for a step. */
-export type HistoryKind = 'h1' | 'h2' | 'h4' | 'h5' | 'classify';
-
-/** The kinds that change a price, which `changed-days` lists by default. */
-const PRICE_KINDS: readonly HistoryKind[] = ['h1', 'h2', 'h4', 'h5'];
 
 /**
  * The kinds whose manifest backs up index_candles_1m rows, which the undo puts
@@ -203,14 +200,6 @@ const MANIFEST_FIELDS: ReadonlySet<string> = new Set([
   'marker',
   'committed',
 ]);
-
-function isIsoDate(value: unknown): value is string {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    return false;
-  }
-  const d = new Date(`${value}T00:00:00Z`);
-  return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(value);
-}
 
 const isStringList = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((v) => typeof v === 'string');
@@ -729,170 +718,4 @@ export async function runUndo(
   }
   const report = await undoHistory(sql, manifestFile, { apply });
   return { exitCode: EXIT_OK, lines: undoLines(report) };
-}
-
-// ── The flags ──────────────────────────────────────────────
-
-export const USAGE = [
-  'Usage: node --import tsx --env-file=<env file> scripts/index-candle-history.ts <command> [flags]',
-  '',
-  'Commands:',
-  '  undo <manifest> [--apply]    put one run back: its backed-up rows restored, the minutes it',
-  '                               inserted deleted. Works on a manifest that never committed.',
-  '  changed-days [--kinds h1,h2,h4,h5] [--symbol SPX|NDX]',
-  '                               the days a committed run changed, one line a day',
-  '',
-  'Every write command is a dry run unless --apply is given. It refuses 08:15-15:30 CT on a',
-  'weekday, any date on or after the switch floor, and any date at all with no floor.',
-  'Exit codes: 0 done, 1 a day skipped or failed, 2 bad flags, 3 a guard refused.',
-].join('\n');
-
-/** The commands, and the flags each takes (a later task adds its command here). */
-const COMMANDS = {
-  undo: { takesManifest: true, flags: ['--apply'] },
-  'changed-days': { takesManifest: false, flags: ['--kinds', '--symbol'] },
-} as const satisfies Record<
-  string,
-  { takesManifest: boolean; flags: readonly string[] }
->;
-
-export type HistoryCommand = keyof typeof COMMANDS;
-
-const BOOLEAN_FLAGS: ReadonlySet<string> = new Set(['--all', '--apply']);
-const VALUE_FLAGS: ReadonlySet<string> = new Set([
-  '--symbol',
-  '--ticker',
-  '--date',
-  '--from',
-  '--to',
-  '--spots',
-  '--kinds',
-]);
-
-export interface HistoryArgs {
-  command: HistoryCommand;
-  /** The `undo` argument. */
-  manifest: string | null;
-  symbol: StoredSymbol | null;
-  ticker: 'SPY' | 'QQQ' | null;
-  date: string | null;
-  from: string | null;
-  to: string | null;
-  all: boolean;
-  apply: boolean;
-  spots: string | null;
-  /** `changed-days`: the kinds to list (every price kind when not given). */
-  kinds: HistoryKind[];
-}
-
-function oneOf<T extends string>(
-  flag: string,
-  value: string,
-  allowed: readonly T[],
-): T {
-  if (!(allowed as readonly string[]).includes(value)) {
-    throw new Error(`${flag} must be ${allowed.join(' or ')}`);
-  }
-  return value as T;
-}
-
-function dateFlag(flag: string, value: string): string {
-  if (!isIsoDate(value)) {
-    throw new Error(`${flag} must be a real YYYY-MM-DD date`);
-  }
-  return value;
-}
-
-function kindsFlag(value: string): HistoryKind[] {
-  return value.split(',').map((kind) => {
-    if (!(PRICE_KINDS as readonly string[]).includes(kind)) {
-      throw new Error(
-        `--kinds has unknown kind ${JSON.stringify(kind)} (one of ${PRICE_KINDS.join(', ')})`,
-      );
-    }
-    return kind as HistoryKind;
-  });
-}
-
-/**
- * The command and flags of `argv` (without node and the script). Throws, with
- * a message that names the fault, on a missing or unknown command, an unknown
- * flag or one the command does not take, a flag given twice or with no value,
- * a value that is not one of the flag's, and a missing or extra argument.
- */
-export function parseHistoryArgs(argv: readonly string[]): HistoryArgs {
-  const [command, ...rest] = argv;
-  if (command === undefined || command.startsWith('--')) {
-    throw new Error(
-      `a command is required (${Object.keys(COMMANDS).join(' or ')})`,
-    );
-  }
-  if (!Object.hasOwn(COMMANDS, command)) {
-    throw new Error(`unknown command "${command}"`);
-  }
-  const spec = COMMANDS[command as HistoryCommand];
-  const positional: string[] = [];
-  const values = new Map<string, string>();
-  const given = new Set<string>();
-  for (let i = 0; i < rest.length; i++) {
-    const arg = rest[i] as string;
-    if (!arg.startsWith('--')) {
-      positional.push(arg);
-      continue;
-    }
-    if (!BOOLEAN_FLAGS.has(arg) && !VALUE_FLAGS.has(arg)) {
-      throw new Error(`unknown flag "${arg}"`);
-    }
-    if (!(spec.flags as readonly string[]).includes(arg)) {
-      throw new Error(`${command} does not take ${arg}`);
-    }
-    if (given.has(arg)) throw new Error(`${arg} given twice`);
-    given.add(arg);
-    if (BOOLEAN_FLAGS.has(arg)) continue;
-    const value = rest[++i];
-    if (value === undefined || value.startsWith('--')) {
-      throw new Error(`${arg} needs a value`);
-    }
-    values.set(arg, value);
-  }
-  if (spec.takesManifest) {
-    if (positional.length === 0) {
-      throw new Error(`${command} needs a manifest file`);
-    }
-    if (positional.length > 1) {
-      throw new Error(
-        `${command} takes one manifest, got ${positional.length}`,
-      );
-    }
-  } else if (positional.length > 0) {
-    throw new Error(
-      `${command} takes no argument, got ${JSON.stringify(positional[0])}`,
-    );
-  }
-  const value = (flag: string) => values.get(flag);
-  const symbol = value('--symbol');
-  const ticker = value('--ticker');
-  const date = value('--date');
-  const from = value('--from');
-  const to = value('--to');
-  const kinds = value('--kinds');
-  return {
-    command: command as HistoryCommand,
-    manifest: positional[0] ?? null,
-    symbol:
-      symbol === undefined
-        ? null
-        : oneOf('--symbol', symbol, ['SPX', 'NDX'] as const),
-    ticker:
-      ticker === undefined
-        ? null
-        : oneOf('--ticker', ticker, ['SPY', 'QQQ'] as const),
-    date: date === undefined ? null : dateFlag('--date', date),
-    from: from === undefined ? null : dateFlag('--from', from),
-    to: to === undefined ? null : dateFlag('--to', to),
-    all: given.has('--all'),
-    apply: given.has('--apply'),
-    spots: value('--spots') ?? null,
-    kinds: kinds === undefined ? [...PRICE_KINDS] : kindsFlag(kinds),
-  };
 }

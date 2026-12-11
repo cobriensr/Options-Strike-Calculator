@@ -2,8 +2,9 @@
  * The index-candle history tools: one subcommand per step that rewrites
  * `index_candles_1m` history (H1, H2, H4, H5 and the `source` classification),
  * and the commands every step shares. This file is arguments, output and the
- * exit code; the backup, the manifest, the undo, the guards and the flags are
- * in scripts/_lib/index-candle-history.ts, which the test covers.
+ * exit code; the backup, the manifest, the undo and the guards are in
+ * scripts/_lib/index-candle-history.ts, the flags in
+ * scripts/_lib/index-candle-history-args.ts, which their tests cover.
  * Spec: docs/superpowers/specs/2026-12-05-index-candles-schwab-design.md
  * (Phases 7-8). Plan: docs/superpowers/plans/2026-12-08-index-candles-history.md.
  *
@@ -45,12 +46,14 @@ import {
 } from './_lib/backfill-cli.mjs';
 import {
   USAGE,
+  parseHistoryArgs,
+  type HistoryArgs,
+} from './_lib/index-candle-history-args.js';
+import {
   changedDays,
   changedDaysLines,
   historyBackupDir,
-  parseHistoryArgs,
   runUndo,
-  type HistoryArgs,
 } from './_lib/index-candle-history.js';
 
 const databaseUrl = process.env.DATABASE_URL;
