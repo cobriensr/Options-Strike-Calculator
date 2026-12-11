@@ -167,6 +167,8 @@
     "scripts/analyze-conviction-edge-2026-05-29.ts",
     "scripts/analyze-conviction-multileg-2026-12-09.ts",
     "scripts/index-candle-history.ts",
+    "scripts/_lib/index-candle-classify.ts",
+    "scripts/_lib/index-candle-classify.test.ts",
     "scripts/_lib/index-candle-h1.ts",
     "scripts/_lib/index-candle-h1.test.ts",
     "scripts/_lib/index-candle-h2.ts",
