@@ -940,6 +940,28 @@ describe('runH2Days', () => {
 // ── runH2: a dry run ───────────────────────────────────────
 
 describe('runH2 dry run', () => {
+  it('says how many UW bars it left out, and why, when a zero-priced pre-market bar leaves the regular day whole', async () => {
+    await seedScenario(DAY);
+    const pre = extendedBars(DAY)[0] as UwBar;
+    // Replace the pre-market bar with one priced 0: the day's 390 regular bars are untouched.
+    setUw('SPX', DAY, {
+      answer: {
+        kind: 'ok',
+        rows: [
+          { ...pre, open: 0, high: 0, low: 0, close: 0 },
+          ...Array.from({ length: 390 }, (_, i) => uwBar('SPX', DAY, i)),
+        ],
+      },
+    });
+
+    const out = await runH2(sql, run({ apply: false }));
+
+    expect(out.exitCode).toBe(0);
+    expect(text(out)).toContain(
+      '  left out 1 UW bar(s): on another ET day, a repeated minute, malformed, or a price of 0 or below',
+    );
+  });
+
   it('prints what it would write and writes nothing, calling UW once a day and Schwab once', async () => {
     await seedScenario(DAY);
     await seedScenario(DAY2);
@@ -1246,6 +1268,54 @@ describe('runH2 --apply', () => {
       'SPX 2026-09-15: wrote 385 row(s), the plan had 390 (390 planned',
     );
     expect(text(out)).toContain('1 written, 0 unchanged, 0 skipped, 0 failed');
+    // The summary does not pass the day off as complete: it says how far short.
+    expect(out.lines.slice(-2)).toEqual([
+      'SPX h2 2026-09-15 to 2026-09-15: 1 day(s): 1 written, 0 unchanged, 0 skipped, 0 failed',
+      '  short of the plan: 5 of 390 planned row(s), in 1 day(s) (a row another writer made schwab after the day was read is kept as it is)',
+    ]);
+  });
+
+  it('adds up the shortfall over the days that have one, and leaves a clean day out of it', async () => {
+    await seedScenario(DAY);
+    await seedScenario(DAY2);
+    // Another writer makes minute 0 of the first day `schwab` as its write runs.
+    let writes = 0;
+    const racing = wrapped({
+      query: async (statement) => {
+        if (statement.includes('INSERT INTO index_candles_1m')) {
+          const day = [DAY, DAY2][writes++];
+          if (day === DAY) {
+            await pg.query(
+              `UPDATE index_candles_1m SET source = 'schwab'
+               WHERE symbol = 'SPX' AND market_time = 'r' AND timestamp = $1::timestamptz`,
+              [openZ(DAY)],
+            );
+          }
+        }
+      },
+    });
+
+    const out = await runH2(racing, run({ date: null }));
+
+    expect(out.exitCode).toBe(0);
+    expect(text(out)).toContain(
+      'SPX 2026-09-15: wrote 389 row(s), the plan had 390',
+    );
+    expect(text(out)).toContain('SPX 2026-09-16: wrote 390 row(s) (');
+    expect(out.lines.slice(-2)).toEqual([
+      'SPX h2 2026-09-15 to 2026-09-16: 2 day(s): 2 written, 0 unchanged, 0 skipped, 0 failed',
+      '  short of the plan: 1 of 780 planned row(s), in 1 day(s) (a row another writer made schwab after the day was read is kept as it is)',
+    ]);
+  });
+
+  it('says nothing about a shortfall when every planned row landed, or on a dry run', async () => {
+    await seedScenario(DAY);
+
+    const dry = await runH2(sql, run({ apply: false }));
+    const applied = await runH2(sql, run());
+
+    expect(text(dry)).not.toContain('short of the plan');
+    expect(text(applied)).not.toContain('short of the plan');
   });
 
   it('lists a stored regular row at a minute the new rows do not cover, and leaves it', async () => {
@@ -1423,10 +1493,33 @@ describe('runH2, the days it skips', () => {
 
     expect(out.exitCode).toBe(1);
     expect(text(out)).toContain(
-      '389 regular bars, expected 390 for 2026-09-15 (1 bar dropped as malformed)',
+      '389 regular bars, expected 390 for 2026-09-15 (1 bar left out: on another ET day, a repeated minute, malformed, or a price of 0 or below)',
     );
     expect(await stored()).toEqual(before);
   });
+
+  it.each([
+    ['a zero price', { open: 0, high: 0, low: 0, close: 0 }],
+    ['one zero price', { low: 0 }],
+    ['a negative price', { close: -600.1 }],
+  ])(
+    'does not map a bar UW prices with %s onto the index: the day is skipped, with the bar named as left out',
+    async (_label, price) => {
+      await seedLive(DAY);
+      saveSpots('SPX', DAY);
+      setUw('SPX', DAY, { over: { 10: price } });
+      const before = await stored();
+
+      const out = await runH2(sql, run());
+
+      expect(out.exitCode).toBe(1);
+      expect(text(out)).toContain(
+        '389 regular bars, expected 390 for 2026-09-15 (1 bar left out:',
+      );
+      expect(await stored()).toEqual(before);
+      expect(manifests()).toEqual([]);
+    },
+  );
 
   it.each([
     [

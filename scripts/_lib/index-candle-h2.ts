@@ -66,7 +66,11 @@ import {
   createRequestThrottle,
 } from './backfill-cli.mjs';
 import { backupDirFromGit } from './backup-dir-from-git.mjs';
-import { loadSchwabCloses, type SchwabHistories } from './candles-backfill.mjs';
+import {
+  DROPPED_BAR_REASONS,
+  loadSchwabCloses,
+  type SchwabHistories,
+} from './candles-backfill.mjs';
 import { ctClock, minuteRuns } from './ct-clock.js';
 import { parseManifest } from './index-candle-backup.mjs';
 import { SOURCE_FOR, readSpots } from './index-candle-fit.mjs';
@@ -80,12 +84,15 @@ import {
   historyBackupDir,
   historyGuard,
   runLog,
+  SCHWAB_FENCE_CAUSE,
+  shortOfPlanLines,
   standingRuns,
   stoppedResult,
   strandedCheck,
   strandedTail,
   type CommandResult,
   type EmitLines,
+  type ShortOfPlan,
   type StandingRun,
 } from './index-candle-history.js';
 import {
@@ -404,6 +411,8 @@ type DayStatus =
 interface DayResult {
   status: DayStatus;
   lines: string[];
+  /** On a written day: the rows the plan had and the rows the write landed. */
+  rows?: { planned: number; landed: number };
 }
 
 interface DayInput {
@@ -477,7 +486,7 @@ async function prepareDay(
       `${fit.source} prices, ${fit.matched} of ${rows.length} minutes matched, ` +
       `dh ${missText(fit.dh)} dl ${missText(fit.dl)}`,
     ...(fit.dropped > 0
-      ? [`  ${fit.dropped} UW bar(s) dropped as malformed`]
+      ? [`  left out ${fit.dropped} UW bar(s): ${DROPPED_BAR_REASONS}`]
       : []),
     handCheckLine(rows, plan),
     ...(uncovered.length > 0
@@ -582,6 +591,7 @@ async function runDay(input: DayInput): Promise<DayResult> {
       ...extra,
       `  manifest ${manifestFile}`,
     ],
+    rows: { planned: changed.length, landed },
   };
 }
 
@@ -706,6 +716,7 @@ export async function runH2(
     stranded: 0,
     failed: 0,
   };
+  const short: ShortOfPlan = { rows: 0, planned: 0, days: 0 };
   for (const [i, day] of days.entries()) {
     // The floor read can be rejected (a dropped connection): the run stops
     // here with the days already done listed, their manifests included, not
@@ -749,6 +760,13 @@ export async function runH2(
       apply,
     });
     counts[result.status]++;
+    if (result.rows !== undefined) {
+      short.planned += result.rows.planned;
+      if (result.rows.landed < result.rows.planned) {
+        short.rows += result.rows.planned - result.rows.landed;
+        short.days++;
+      }
+    }
     // Printed now, not when the run returns: a run that is killed part-way has
     // already shown every day it finished, manifest included.
     report(result.lines);
@@ -762,6 +780,9 @@ export async function runH2(
         : `${counts['would-write']} would write, ${counts.unchanged} unchanged`) +
       `, ${counts.skipped} skipped, ${counts.failed} failed` +
       strandedTail(counts.stranded),
+    // A written day whose write landed fewer rows than it planned is not
+    // passed off as complete: the summary says how far short the run fell.
+    ...shortOfPlanLines(short, SCHWAB_FENCE_CAUSE),
     ...(apply
       ? []
       : ['DRY RUN: nothing written. Re-run with --apply to write.']),
