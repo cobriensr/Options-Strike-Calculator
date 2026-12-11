@@ -1268,6 +1268,61 @@ describe('runH1, a day that does not go through', () => {
     );
   });
 
+  it('names the saved file of an incomplete day and says deleting it makes the next run fetch the day again', async () => {
+    await seedEtf(DAY);
+    saveFile('SPX', DAY, candles(DAY, { without: [100] }));
+
+    const out = await runH1(sql, RUN);
+
+    expect(out.exitCode).toBe(1);
+    expect(text(out)).toContain('(saved file): INCOMPLETE, nothing written');
+    expect(text(out)).toContain(
+      `  Schwab's answer for this day is saved in ${fileOf('SPX', DAY)} and every run reads it. ` +
+        'If Schwab sent too few bars, delete that file: the next run fetches the day again.',
+    );
+  });
+
+  it('names the file a short answer was just saved to, and a re-run after deleting it fetches the day again', async () => {
+    await seedEtf(DAY);
+    mocks.fetch.mockResolvedValue(
+      ok({ candles: candles(DAY, { without: [100] }) }),
+    );
+
+    const first = await runH1(sql, RUN);
+
+    expect(first.exitCode).toBe(1);
+    expect(text(first)).toContain(
+      '(fetched from Schwab and saved): INCOMPLETE, nothing written',
+    );
+    expect(text(first)).toContain(`saved in ${fileOf('SPX', DAY)}`);
+    expect(text(first)).toContain('delete that file');
+    // The file is the short answer: a re-run reads it, and Schwab is not asked again.
+    const again = await runH1(sql, RUN);
+    expect(text(again)).toContain('(saved file): INCOMPLETE, nothing written');
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+
+    // Deleting the file, as the line says, makes the next run fetch the day, now whole.
+    rmSync(fileOf('SPX', DAY));
+    mocks.fetch.mockResolvedValue(ok({ candles: candles(DAY) }));
+    const fixed = await runH1(sql, { ...RUN, apply: false });
+    expect(fixed.exitCode).toBe(0);
+    expect(mocks.fetch).toHaveBeenCalledTimes(2);
+    expect(text(fixed)).toContain(
+      '(fetched from Schwab and saved): would write 390',
+    );
+    expect(text(fixed)).not.toContain('delete that file');
+  });
+
+  it('does not mention the file on a day that is complete', async () => {
+    await seedEtf(DAY);
+    saveFile('SPX', DAY, candles(DAY));
+
+    const out = await runH1(sql, { ...RUN, apply: false });
+
+    expect(out.exitCode).toBe(0);
+    expect(text(out)).not.toContain('delete that file');
+  });
+
   it('lists a day Schwab sent nothing for as one run, not 390 lines', async () => {
     await seedEtf(DAY);
     // Bars on another day only: this day has none in its session.

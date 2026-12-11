@@ -498,12 +498,14 @@ interface DayInput {
   day: string;
   bars: SettleCandle[];
   origin: string;
+  /** The saved file `bars` came from, or was just saved to. */
+  file: string;
   apply: boolean;
 }
 
 /** Plan one day and, with `apply`, back it up, write it and commit. Never rejects. */
 async function runDay(input: DayInput): Promise<DayResult> {
-  const { sql, symbol, day, bars, origin, apply } = input;
+  const { sql, symbol, day, bars, origin, file, apply } = input;
   const head = `${symbol} ${day} (${origin})`;
   let planned: H1DayPlan;
   try {
@@ -530,6 +532,12 @@ async function runDay(input: DayInput): Promise<DayResult> {
     if (plan.haltMinutes.length > 0) {
       lines.push(`  halt minutes: ${minuteRuns(plan.haltMinutes)}`);
     }
+    // fetchSchwabDay saves the answer before it is judged, so a short one stays:
+    // every re-run reads the file and says INCOMPLETE until the file is deleted.
+    lines.push(
+      `  Schwab's answer for this day is saved in ${file} and every run reads it. ` +
+        'If Schwab sent too few bars, delete that file: the next run fetches the day again.',
+    );
     return { status: 'incomplete', lines };
   }
 
@@ -652,7 +660,10 @@ function daysOf(
  * refuse it; a day with none is fetched (saved to its file), a dry run
  * included, and refused in that window.
  * One day's failure (a bad file, a failed fetch, an incomplete day, a rejected
- * write) is listed and the run goes on: exit 1 at the end. A day that plans
+ * write) is listed and the run goes on: exit 1 at the end. An incomplete day
+ * names its saved file (a short answer is saved before it is judged, and every
+ * run reads the file) and says deleting it makes the next run fetch the day
+ * again. A day that plans
  * nothing to write looks for a stranded run of its own (`strandedCheck`: an h1
  * manifest of the day that never committed and was not undone, with no later
  * one): such a day is named with the manifest and its undo, counts as bad, and
@@ -752,6 +763,7 @@ export async function runH1(
           day,
           bars,
           origin,
+          file: join(dir, fileNameOf(symbol, day)),
           apply,
         });
       } catch (err) {
