@@ -130,12 +130,14 @@ async function fetchLatestGexbotSlot(
   // What each warning below names about the read, so on-call can find it.
   const readWindow = bound != null ? { bound } : { stalenessCutoff };
 
-  const panelRows: Record<PanelName, PeriscopeRow[] | null> = {
-    gamma: null,
-    charm: null,
-    vanna: null,
+  // Every path that leaves a panel unread returns inside the loop, so each
+  // panel is filled before the return below; the empty arrays are never read.
+  const panelRows: Record<PanelName, PeriscopeRow[]> = {
+    gamma: [],
+    charm: [],
+    vanna: [],
   };
-  let latestCapturedAt: Date | null = null;
+  let latestCapturedMs = -Infinity;
 
   for (const panel of PANELS) {
     const row =
@@ -160,24 +162,15 @@ async function fetchLatestGexbotSlot(
       );
       return null;
     }
-    const ts = new Date(row.captured_at);
-    if (latestCapturedAt == null || ts > latestCapturedAt) {
-      latestCapturedAt = ts;
-    }
+    latestCapturedMs = Math.max(
+      latestCapturedMs,
+      new Date(row.captured_at).getTime(),
+    );
     panelRows[panel] = strikes;
   }
 
-  if (
-    latestCapturedAt == null ||
-    panelRows.gamma == null ||
-    panelRows.charm == null ||
-    panelRows.vanna == null
-  ) {
-    return null;
-  }
-
   return {
-    capturedAt: latestCapturedAt.toISOString(),
+    capturedAt: new Date(latestCapturedMs).toISOString(),
     expiry: date,
     gamma: panelRows.gamma,
     charm: panelRows.charm,
@@ -212,12 +205,14 @@ async function fetchPriorGexbotSlot(
     latestMs - PRIOR_LOOKBACK_FLOOR_MIN * 60_000,
   ).toISOString();
 
-  const panelRows: Record<PanelName, PeriscopeRow[] | null> = {
-    gamma: null,
-    charm: null,
-    vanna: null,
+  // Every path that leaves a panel unread returns inside the loop, so each
+  // panel is filled before the return below; the empty arrays are never read.
+  const panelRows: Record<PanelName, PeriscopeRow[]> = {
+    gamma: [],
+    charm: [],
+    vanna: [],
   };
-  let priorCapturedAt: Date | null = null;
+  let priorCapturedMs = -Infinity;
 
   for (const panel of PANELS) {
     const category = PANEL_TO_CATEGORY[panel];
@@ -245,24 +240,15 @@ async function fetchPriorGexbotSlot(
       );
       return null;
     }
-    const ts = new Date(row.captured_at);
-    if (priorCapturedAt == null || ts > priorCapturedAt) {
-      priorCapturedAt = ts;
-    }
+    priorCapturedMs = Math.max(
+      priorCapturedMs,
+      new Date(row.captured_at).getTime(),
+    );
     panelRows[panel] = strikes;
   }
 
-  if (
-    priorCapturedAt == null ||
-    panelRows.gamma == null ||
-    panelRows.charm == null ||
-    panelRows.vanna == null
-  ) {
-    return null;
-  }
-
   return {
-    capturedAt: priorCapturedAt.toISOString(),
+    capturedAt: new Date(priorCapturedMs).toISOString(),
     expiry: date,
     gamma: panelRows.gamma,
     charm: panelRows.charm,
