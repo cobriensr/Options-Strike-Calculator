@@ -146,10 +146,11 @@ INVERSION_VERSION = 2
 # The population as a WHERE-clause body, without a date window. There is no
 # filter on how the inversion was sourced: a row still waiting for its tape
 # inversion falls back to realized_eod_pct through the outcome's COALESCE.
-# There is one on its rule: while history is redone, values of the old rule
-# (version 1, or no version) sit beside the new ones, and the weights must not
-# learn from a return nobody could have earned. Such a row is left out, not
-# scored on its EOD return; only a fire with no value at all falls back. The
+# There is one on its rule: the history is not redone (the nightly leaves fires
+# before 2026-12-11 as they are), so values of the old rule (version 1, or no
+# version) sit beside the new ones for good, and the weights must not learn
+# from a return nobody could have earned. Such a row is left out, not scored on
+# its EOD return; only a fire with no value at all falls back. The
 # parentheses matter: without them the OR would let every fire with no value
 # past the other conditions. The version is written into the text, so the
 # fetch binds only the window.

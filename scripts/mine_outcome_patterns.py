@@ -51,8 +51,9 @@ from score_components import assign_quintile  # noqa: E402
 # ---------------------------------------------------------------------------
 # SQL fetch: TRAINING_FILTER_SQL's population (ml/src/lottery_scoring.py) except
 # for its inversion_version test, left out on purpose: this report only reports,
-# nothing acts on it, and until the history is redone it mixes the old and the
-# new exit rule (spec docs/superpowers/specs/2026-12-09-lottery-exit-fix-design.md).
+# nothing acts on it, and it mixes the old and the new exit rule: the history is
+# not redone, so a fire before 2026-12-11 keeps the old rule's value for good
+# (spec docs/superpowers/specs/2026-12-09-lottery-exit-fix-design.md).
 # The refits and the weights training count only version 2 values.
 # ---------------------------------------------------------------------------
 

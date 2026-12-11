@@ -53,12 +53,15 @@ A fire whose matched-side net flow does not exist yet is left as it is until it
 does.
 
 The flow-inversion pass has its own work set (see INVERSION_WORK_ALL). With
-`--parquet-format fulltape` it redoes every fire below INVERSION_VERSION, the
-ones holding a value of the old rule included, and a fire the tape cannot price
-loses its old value and is tagged. A day whose pass would blank more than
-MAX_LOST_VALUE_SHARE of the values it holds is refused with a LostValuesError
-and nothing of that pass is written; a dry run prints the share and goes on.
-Bot-EOD only fills a fire nobody has valued or tagged.
+`--parquet-format fulltape` it works the fires dated NEW_RULE_FROM or later that
+are below INVERSION_VERSION, the ones holding a value of the old rule included,
+and a fire the tape cannot price loses its old value and is tagged. A fire dated
+before NEW_RULE_FROM is never in it: by the owner's decision it keeps the value
+it holds, the old rule's or none, and a version bump does not redo it. A day
+whose pass would blank more than MAX_LOST_VALUE_SHARE of the values it holds is
+refused with a LostValuesError and nothing of that pass is written; a dry run
+prints the share and goes on. Bot-EOD only fills a fire nobody has valued or
+tagged, whatever its date.
 
 `--select {pending,empty,all}` (default pending) picks the fires the outcome
 pass works on and, with --all-unenriched, the dates (see OUTCOME_WORK). It
@@ -200,9 +203,16 @@ ARCHIVE_SOURCES = {
 OUTCOME_VERSION = 1
 # The version of the flow-inversion exit rule, written beside every value or tag
 # of the pass. 1 is the old rule (hindsight peak, minute mid); 2 is the causal
-# rollover exit at the bid. The Full Tape redoes every fire below it, so a bump
-# recomputes history; it is also what the nightly's "fresh day" test counts.
+# rollover exit at the bid. The Full Tape redoes the fires from NEW_RULE_FROM on
+# that are below it, so a bump recomputes those and nothing earlier; it is also
+# what the nightly's "fresh day" test counts.
 INVERSION_VERSION = 2
+# The first session the version 2 rule prices. By the owner's decision older
+# fires keep the value they hold (the old rule's, or none) and are not redone,
+# so a version bump redoes nothing before this date. Clearing this limit is what
+# would redo history, and it needs a backup first (scripts/lottery_exit_backup.py
+# export-fires, which refuses to run once any fire holds version 2).
+NEW_RULE_FROM = '2026-12-11'
 # The most values a day may lose to a recompute, as a share of the values the
 # day holds. A day above it is refused (LostValuesError), nothing written.
 MAX_LOST_VALUE_SHARE = 0.05
@@ -243,14 +253,20 @@ OUTCOME_WORK_ALL = {
 }
 # The flow-inversion work, by source. It is also the guard on that source's
 # writes, and it is always ANDed with other tests.
-#   fulltape: every fire below INVERSION_VERSION, valued or not (the
-#             parentheses matter: `a OR b AND c` would pick up every old fire in
-#             the table). The version is written into the text, never passed:
+#   fulltape: every fire dated NEW_RULE_FROM or later and below INVERSION_VERSION,
+#             valued or not. A fire dated earlier is never work, whatever it
+#             holds. Both pairs of parentheses matter: the inner keeps the OR
+#             from taking in the date test (`a AND b OR c` would pick up every
+#             old fire in the table), the outer keeps the two tests together
+#             where the text is negated or joined to others. The version and the
+#             date are written into the text, never passed:
 #             nightly/src/enrich_step.py embeds this text in its own query.
-#   bot_eod:  fill only: a fire with no value and no tag.
+#   bot_eod:  fill only: a fire with no value and no tag, of any date (the
+#             limit is the Full Tape's; a hand-run Bot-EOD pass is unchanged).
 INVERSION_WORK_ALL = {
     'fulltape': (
-        '({a}inversion_version IS NULL OR {a}inversion_version < {v})'
+        "({a}date >= '{since}' "
+        'AND ({a}inversion_version IS NULL OR {a}inversion_version < {v}))'
     ),
     'bot_eod': (
         '{a}realized_flow_inversion_pct IS NULL AND {a}inversion_source IS NULL'
@@ -287,10 +303,15 @@ def outcome_work_all(source: str, alias: str = '', version: str = '%s') -> str:
 
 def inversion_work_all(source: str, alias: str = '') -> str:
     """The flow-inversion work for `source`, with `alias` (e.g. 'f.') in front
-    of its columns and INVERSION_VERSION written in. It doubles as that
-    source's write guard. Read at call time, so a changed INVERSION_VERSION is
-    seen."""
-    return INVERSION_WORK_ALL[source].format(a=alias, v=INVERSION_VERSION)
+    of its columns and INVERSION_VERSION and NEW_RULE_FROM written in. It
+    doubles as that source's write guard: the Full Tape's writes reach no fire
+    dated before NEW_RULE_FROM. Read at call time, so a changed
+    INVERSION_VERSION or NEW_RULE_FROM is seen. The text has no placeholder
+    and no percent sign, so a statement that carries it takes no parameter
+    for either."""
+    return INVERSION_WORK_ALL[source].format(
+        a=alias, v=INVERSION_VERSION, since=NEW_RULE_FROM
+    )
 
 
 def write_guard() -> tuple[str, tuple]:
@@ -883,9 +904,10 @@ def load_matched_flow(
 def fetch_flow_unfilled(conn, target_date: str) -> list[FlowFire]:
     """Fires for the target date in SOURCE_TAG's flow-inversion work set (see
     INVERSION_WORK_ALL): for the Full Tape every fire below INVERSION_VERSION,
-    a value of the old rule included; for Bot-EOD the fires with no value and
-    no tag. Independent of the main pass's select — even fires we already
-    marked enriched-with-NULLs for the trail/peak metrics get a flow-inversion
+    a value of the old rule included, but none at all when the date is before
+    NEW_RULE_FROM; for Bot-EOD the fires with no value and no tag. Independent
+    of the main pass's select — even fires we already marked
+    enriched-with-NULLs for the trail/peak metrics get a flow-inversion
     attempt here."""
     cur = conn.cursor()
     cur.execute(
@@ -922,9 +944,10 @@ def update_flow_inversion(
 ) -> int:
     """Write (fire id, exit pct) pairs tagged with `source`, only onto rows in
     that source's flow-inversion work set (inversion_work_all): the Full Tape
-    replaces a value of an older version, Bot-EOD fills a blank. Returns the
+    replaces a value of an older version on a fire dated NEW_RULE_FROM or
+    later, and never writes an earlier one; Bot-EOD fills a blank. Returns the
     rows the database says it wrote; fewer than sent means another run got
-    there first."""
+    there first, or an id was dated before NEW_RULE_FROM."""
     if not updates:
         return 0
     cur = conn.cursor()
@@ -953,7 +976,8 @@ def stamp_inversion_undefined(conn, fire_ids: list[int], source: str) -> int:
     """Tag fires whose inversion exit is undefined so they are not picked
     again, only those in `source`'s work set (inversion_work_all). The Full
     Tape also blanks the value: a fire it cannot price must not keep the old
-    rule's number. Bot-EOD only tags a fire nobody has valued. Counts rows
+    rule's number, but it touches no fire dated before NEW_RULE_FROM, whose
+    value stays. Bot-EOD only tags a fire nobody has valued. Counts rows
     changed: fewer than the ids is normal (another run got there first)."""
     if not fire_ids:
         return 0
@@ -1528,11 +1552,12 @@ def list_work_dates(
     within [since, through] when given.
 
     'all' also lists the dates with inversion work (inversion_work_all for
-    SOURCE_TAG), but only where the matched side's net flow exists for the
-    ticker on the same UTC day load_matched_flow reads (probed by a LATERAL
-    subquery with a LIMIT 1, see the comment at the query): a date whose only
-    work is inversion for flow that has not arrived is not listed until it
-    does.
+    SOURCE_TAG; for the Full Tape none before NEW_RULE_FROM, so a date before
+    it is listed for outcome work alone), but only where the matched side's
+    net flow exists for the ticker on the same UTC day load_matched_flow reads
+    (probed by a LATERAL subquery with a LIMIT 1, see the comment at the
+    query): a date whose only work is inversion for flow that has not arrived
+    is not listed until it does.
 
     Used by --all-unenriched so post-nightly manual backfills don't get
     stranded when the per-date enrich-one pass in the nightly loop missed
@@ -1743,9 +1768,11 @@ def enrich_one_date(
         result.fires_written = result.outcomes_written + result.stamped_no_outcome
 
     # Second pass — flow-inversion. Works SOURCE_TAG's flow-inversion work set
-    # (the Full Tape: every fire below INVERSION_VERSION; Bot-EOD: the fires
+    # (the Full Tape: every fire dated NEW_RULE_FROM or later below
+    # INVERSION_VERSION, so none at all on an earlier date; Bot-EOD: the fires
     # nobody has valued or tagged), regardless of the main select, so it
-    # covers both the rows we just enriched and every older fire.
+    # covers both the rows we just enriched and every other fire of the day
+    # in the set.
     flow = run_flow_inversion_pass(
         conn, target_date, flow_fires, SOURCE_TAG, dry_run=dry_run
     )

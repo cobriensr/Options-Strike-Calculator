@@ -15,9 +15,11 @@
  *   - The refit counts only `inversion_version` 2 values, the causal rollover
  *     exit sold at the bid (`readTickerWindowCounts` in
  *     api/_lib/lottery-ticker-refit.ts). Values of the old hindsight rule
- *     (version 1) are left out, so a ticker has counts only for the days the
- *     nightly pass has redone. A ticker with fewer than 10 resolved fires in
- *     a window gets no bound there, and thin inputs clear quintiles and
+ *     (version 1) are left out, and the nightly pass does not redo fires
+ *     before 2026-12-11 (NEW_RULE_FROM in scripts/enrich_lottery_outcomes.py),
+ *     so a ticker has counts only for sessions from that date on. A ticker
+ *     with fewer than 10 resolved fires in a window gets no bound there, and
+ *     thin inputs clear quintiles and
  *     switch suppression off for those tickers. The same happened while
  *     the inputs were empty, from late June until enrichment resumed
  *     (docs/superpowers/specs/lottery-enrichment-starvation-2026-10-02.md).
@@ -28,7 +30,9 @@
  *     inversion_source and its rule in inversion_version.
  *   - It stays a report until the owner decides to switch it on: Phase 3 of
  *     docs/superpowers/plans/2026-12-09-lottery-exit-fix.md, which runs only
- *     after the recompute of Phase 2 is checked.
+ *     after the new rule's values are checked. The owner chose not to redo
+ *     the history (Phase 2's recompute), so those values exist only from
+ *     2026-12-11 on.
  *
  * Where to inspect a run: the cron metadata (Axiom `refit-lottery-ticker-
  * stats` events and the HTTP response) carries the coverage and the diff

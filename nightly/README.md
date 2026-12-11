@@ -405,17 +405,23 @@ either table and works them newest first. So it backs up a day the closing crons
 missed, and it backfills the history: the history drains over the nights until no
 day has work left. Bumping `OUTCOME_VERSION` makes all of it work again, over
 several nights. Lottery Finder's inversion pass keeps its own work set, every fire
-below `INVERSION_VERSION` (2), a value of the old rule included:
+dated `NEW_RULE_FROM` (2026-12-11, the first session the causal rule prices) or later
+that is below `INVERSION_VERSION` (2), a value of the old rule included:
 
 ```sql
-(inversion_version IS NULL OR inversion_version < 2)
+(date >= '2026-12-11' AND (inversion_version IS NULL OR inversion_version < 2))
 ```
 
-The 2 is written into the text, never passed as a parameter. A day whose only work is
-inversion is listed once the matched side's net flow exists. Bumping
-`INVERSION_VERSION` makes all of it work again, which is how the causal rule replaced
-the old one: the nightly recomputes every old value, newest day first, over several
-nights.
+The date and the 2 are written into the text, never passed as parameters. A day whose
+only work is inversion is listed once the matched side's net flow exists. Bumping
+`INVERSION_VERSION` makes the fires from `NEW_RULE_FROM` on work again; it redoes
+nothing before that date. By the owner's decision the history is not recomputed: a fire
+dated before 2026-12-11 keeps the value it holds, the old rule's or none, for good, and
+the pass neither reads nor writes it (a day before that date is listed for outcome work
+alone). What would redo the history is moving `NEW_RULE_FROM` earlier. That rewrites
+every old value, and it needs a backup first (`scripts/lottery_exit_backup.py
+export-fires`, which refuses to run once any fire holds `inversion_version` 2, so it
+has to be taken before the first version 2 value is written).
 
 **What it writes.** For each fire:
 
@@ -438,7 +444,8 @@ nights.
   rolled over is held to 15:00 CT and priced there, so it gets a value too.
 - The rule cannot price it (no chain, an unusable entry price, no usable quote from the
   entry to the close): the value is set to NULL and the row is tagged `fulltape`, version
-  2. No value of the old rule survives a pass of the tape.
+  2. No value of the old rule survives a pass of the tape over a fire in its work set
+  (from `NEW_RULE_FROM` on).
 - Its ticker has no net flow yet: the fire is left as it is, old value and version
   included, and is picked again once the flow exists. It never counts as a lost value.
 
@@ -498,20 +505,24 @@ each catching what the others miss, and each day it goes unseen would cost a dow
   most the two outcome passes, so the stop comes on the next broken day.
 
 The inversion pass is judged only on a **fresh day**, one where no fire was at the
-current `INVERSION_VERSION` before the pass ran. Its work set is every fire below that
-version, so a day full of the old rule's values (version 1, or an untagged cron value)
-is fresh: the pass redoes all of it, and one that writes nothing is a break. On a
-**leftover day** (a pass already redid some of it at the current version, say a night
-that stopped part-way) the set holds only what that pass left, which the tape may
-correctly price none of. On 2026-11-05, under the earlier blank-only work set, the set
-was 430 of 14,443 fires, all of them leftovers; it stamped 430, wrote none, and that
-alone failed the step. Before the lottery script runs, the step counts the day's fires
-outside the work set (`inversions_resolved`:
-`NOT ((inversion_version IS NULL OR inversion_version < 2))`, on the day's own
-connection). When the count is not 0 the day is a leftover day. An inversion
-pass that would have been unpriced is then counted in `inversion_leftovers_unpriced`
-and logged, and the day stays `ok`. It neither fails the step nor counts toward the
-cap. The two outcome passes are judged on every day.
+current `INVERSION_VERSION` before the pass ran. Its work set is every fire of
+`NEW_RULE_FROM` or later that is below that version, so a day from then on full of the
+old rule's values (version 1, or an untagged cron value) is fresh: the pass redoes all
+of it, and one that writes nothing is a break. On a **leftover day** (a pass already
+redid some of it at the current version, say a night that stopped part-way) the set
+holds only what that pass left, which the tape may correctly price none of. On
+2026-11-05, under the earlier blank-only work set, the set was 430 of 14,443 fires, all
+of them leftovers; it stamped 430, wrote none, and that alone failed the step. Before
+the lottery script runs, the step counts the day's fires outside the work set
+(`inversions_resolved`:
+`NOT ((date >= '2026-12-11' AND (inversion_version IS NULL OR inversion_version < 2)))`,
+on the day's own connection). When the count is not 0 the day is a leftover day. An
+inversion pass that would have been unpriced is then counted in
+`inversion_leftovers_unpriced` and logged, and the day stays `ok`. It neither fails the
+step nor counts toward the cap. The two outcome passes are judged on every day. A day
+before `NEW_RULE_FROM` counts every one of its fires as outside the set, so it is always
+a leftover day: its inversion pass has no work, writes and tags nothing, and is never
+judged.
 
 The step's result is `failed` if a day failed, came back all-NULL or had an unpriced
 pass, else `partial` if days are left, else `ok`. Its counts are in the log line
@@ -540,8 +551,9 @@ both tables, in one statement so that both clear or neither does
 (`tape_markers_reset` counts the rows). A first land has no markers, so for it the
 clear changes nothing. Only the marker is cleared: the old outcomes stay until the
 new tape replaces them, where it can price a fire. A re-landed day keeps the old
-tape's inversions, because their work set is the fires below `INVERSION_VERSION` and a
-fire already at it is not redone; clearing values is destructive.
+tape's inversions, because their work set is the fires from `NEW_RULE_FROM` on that are
+below `INVERSION_VERSION` and a fire already at it is not redone; clearing values is
+destructive.
 
 The clear is lost when it does not run on the night the day lands: the statement
 fails, the step is skipped for its deadline or fails before the statement (an
@@ -570,9 +582,9 @@ back `priced none` (next paragraph). The day must be landed in R2, or it waits.
 **A `priced none` day.** The inversion pass tagged the fires it could not price
 `inversion_source = 'fulltape'` and `inversion_version = 2`, with their value NULL.
 That version takes them out of the inversion work set
-(`(inversion_version IS NULL OR inversion_version < 2)`), and the marker reset above
-does not touch it. After the cause is fixed, clear the day's markers as above, then
-clear those tags. The version goes with the source, because migration #201's check
+(`(date >= '2026-12-11' AND (inversion_version IS NULL OR inversion_version < 2))`),
+and the marker reset above does not touch it. After the cause is fixed, clear the
+day's markers as above, then clear those tags. The version goes with the source, because migration #201's check
 allows both NULL or both set:
 
 ```sql
@@ -1561,6 +1573,8 @@ the day's `enrich <day>` line in the run log:
   alerts it trips two, and the stop comes on the next broken day. The inversion pass
   counts only on a fresh day: on a leftover day it logs `ok` with
   `inversion_leftovers_unpriced=1` instead, and a total break trips at most two passes.
+  Every day before 2026-12-11 that has a fire is a leftover day, and its inversion pass
+  has no work.
 - No `enrich <day>` line at all. Either the day had no work left, so an earlier
   night already examined it and priced none of it (treat it as `no outcomes`), or
   the step did not reach the day. Look for `nightly step skipped_deadline`, an

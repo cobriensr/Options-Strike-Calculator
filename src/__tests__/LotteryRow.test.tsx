@@ -938,6 +938,14 @@ describe('LotteryRow: flow-inversion tooltip', () => {
     expect(tooltip).toContain('Fills in the morning after the session');
   });
 
+  it("says that alerts before December 11, 2026 keep the old rule's number, last", () => {
+    // The new rule applies from that session on; older fires were not redone.
+    expect(tooltip).toContain(
+      "Fills in the morning after the session. Alerts before December 11, 2026 keep the old rule's number, which used hindsight.",
+    );
+    expect(tooltip.endsWith('which used hindsight.')).toBe(true);
+  });
+
   it('gives the study averages against holding to the close, and says it has not beaten holding', () => {
     // The shape, not the numbers: they are the study's, and move with it.
     expect(tooltip).toMatch(

@@ -3,9 +3,11 @@
 Each night, after the tape job, it works every day that has outcome work in either table,
 newest first, back to TAPE_START. The work is the shared enrich scripts' `select="all"`
 set for the Full Tape: every fire the tape has not examined at the current OUTCOME_VERSION,
-and for the flow inversion every fire below the current INVERSION_VERSION.
-That makes it both the backstop for a day the closing crons missed and the backfill of the
-history, drained over the nights until no day has work left.
+and for the flow inversion every fire dated NEW_RULE_FROM or later and below the current
+INVERSION_VERSION. That makes it both the backstop for a day the closing crons missed and the
+backfill of the outcome history, drained over the nights until no day has work left. The
+inversion history is not redone: by the owner's decision a fire before NEW_RULE_FROM keeps the
+value it holds, the old rule's or none, whatever INVERSION_VERSION is.
 
 Order matters in two places:
 - Both scripts are configured for the tape before the work days are listed, because
@@ -16,9 +18,10 @@ Order matters in two places:
   look at them again. A re-land the ETag probe found is `relanded`, but a day whose object
   was deleted by hand lands as `landed`, so both count. A first land has no markers, so for
   it the clear changes nothing. Only the marker is cleared, so the old outcomes stay until
-  the new tape replaces them. Inversions are not reset: their work set is every fire below the
-  current INVERSION_VERSION, so a re-landed tape does not redo a fire already at it (a version
-  bump does), and clearing values is destructive. If the clear does not run that night (the
+  the new tape replaces them. Inversions are not reset: their work set is every fire from
+  NEW_RULE_FROM on that is below the current INVERSION_VERSION, so a re-landed tape does not
+  redo a fire already at it (a version bump does, from that date on), and clearing values is
+  destructive. If the clear does not run that night (the
   statement fails, the step is skipped or raises before it, or the run is killed after the
   land) nothing is cleared, and the next night the tape job no longer reports the day, so its
   rows keep the old tape's outcomes until OUTCOME_VERSION is next bumped or someone clears
@@ -55,18 +58,20 @@ and each has its own signal:
   day raises.
 
 The flow pass is judged only on a fresh day, one on which no fire is at the current
-INVERSION_VERSION yet before the pass ran. Its work set is every fire below that version, so a
-day full of the old rule's values (version 1, or an untagged cron value) is fresh: the pass
-redoes the whole day, and one that writes nothing is a break. On a day some earlier pass
-already redid at the current version (a night that stopped part-way, say) the work set is
-only what that pass left, fires it could not price either, and a zero there is expected
-(2026-11-03..05, under the earlier blank-only work set, stamped 244, 322 and 430 and wrote
-none, and three such days stopped the step with 177 days left). `inversions_resolved` counts
-the opposite set, the fires outside that work set (the ones already at the current version),
-on the day's connection before the lottery script runs; when it is not 0 the day is a
-leftover day, and a flow pass that would have been unpriced is counted in
-`inversion_leftovers_unpriced` and logged, nothing more. The two outcome passes are judged on
-every day, so on a leftover day only they can trip.
+INVERSION_VERSION yet before the pass ran. Its work set is every fire of NEW_RULE_FROM or later
+that is below that version, so a day from then on full of the old rule's values (version 1, or an
+untagged cron value) is fresh: the pass redoes the whole day, and one that writes nothing is a
+break. On a day some earlier pass already redid at the current version (a night that stopped
+part-way, say) the work set is only what that pass left, fires it could not price either, and a
+zero there is expected (2026-11-03..05, under the earlier blank-only work set, stamped 244, 322
+and 430 and wrote none, and three such days stopped the step with 177 days left).
+`inversions_resolved` counts the opposite set, the fires outside that work set (the ones already
+at the current version, and every fire of a day before NEW_RULE_FROM), on the day's connection
+before the lottery script runs; when it is not 0 the day is a leftover day, and a flow pass that
+would have been unpriced is counted in `inversion_leftovers_unpriced` and logged, nothing more.
+A day before NEW_RULE_FROM with any fire at all is therefore a leftover day: none of its fires is
+in the work set, its flow pass has nothing to do and prices and tags nothing, and it is never
+judged. The two outcome passes are judged on every day, so on a leftover day only they can trip.
 
 A day the flow pass refuses because its recompute would blank more than MAX_LOST_VALUE_SHARE
 of the values the day holds raises a LostValuesError out of the lottery script: it counts as
@@ -209,12 +214,12 @@ _RESET_MARKERS_SQL = (
 
 
 # The fires of one day outside the flow pass's work set: the ones already at the current
-# inversion version. The set is the script's own text for the Full Tape (every fire below
-# INVERSION_VERSION, the version written in, so this takes no extra parameter), so it has one
-# definition and this is its exact complement (the script's `fetch_flow_unfilled` filters on
-# the date and that text alone). The text is built here, at import, before the day's
-# `configure_archive` runs, so the source is named, not read from the script's SOURCE_TAG. A
-# constant, never input.
+# inversion version, and every fire of a day before NEW_RULE_FROM. The set is the script's own
+# text for the Full Tape (every fire of NEW_RULE_FROM or later below INVERSION_VERSION, the
+# date and the version written in, so this takes no extra parameter), so it has one definition
+# and this is its exact complement (the script's `fetch_flow_unfilled` filters on the date and
+# that text alone). The text is built here, at import, before the day's `configure_archive`
+# runs, so the source is named, not read from the script's SOURCE_TAG. A constant, never input.
 _INVERSIONS_RESOLVED_SQL = (
     "SELECT count(*) FROM lottery_finder_fires WHERE date = %s "
     f"AND NOT ({inversion_work_all(TAPE_SOURCE)})"
@@ -240,9 +245,11 @@ def inversions_resolved(conn: connection, day: str) -> int:
     """The lottery fires of `day` (ISO date) that are not in the flow pass's work set.
 
     These are the fires already at the current inversion version, written by a pass that ran
-    before. Call it before the day's lottery pass: the pass's own writes would count too. A day
+    before, and, for a day before NEW_RULE_FROM, every fire of the day (the pass is not run on
+    them). Call it before the day's lottery pass: the pass's own writes would count too. A day
     where this is not 0 is a leftover day, whose flow work set holds only what that pass
-    could not price (see the module docstring).
+    could not price, or nothing at all when the day is before NEW_RULE_FROM, so its flow pass is
+    never judged (see the module docstring).
     """
     with conn.cursor() as cursor:
         cursor.execute(_INVERSIONS_RESOLVED_SQL, (day,))

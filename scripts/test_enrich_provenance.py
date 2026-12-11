@@ -24,6 +24,7 @@ the Full Tape (the legacy 42-column files with decimal numerics and the new
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -60,20 +61,29 @@ EMPTY = 'enriched_at IS NOT NULL AND peak_ceiling_pct IS NULL AND outcome_source
 ALL = 'peak_ceiling_pct IS NULL AND outcome_source IS NULL'  # bot_eod: fill only
 # fulltape: not examined, or examined by an older pass (%s is OUTCOME_VERSION).
 ALL_TAPE = '(outcome_tape_version IS NULL OR outcome_tape_version < %s)'
-# The inversion work, by source, written out: the tape redoes every fire below
-# the current version (the 2 is INVERSION_VERSION, in the text, never a
-# parameter), bot_eod only fills a blank.
+# The first session the version 2 rule prices (NEW_RULE_FROM, in the text, never
+# a parameter) and the last one before it. By the owner's decision a fire dated
+# before it keeps the value it holds, the old rule's or none, for good.
+NEW_RULE_DAY = '2026-12-11'
+OLD_RULE_DAY = '2026-12-10'
+LATER_DAY = '2026-12-14'
+# The inversion work, by source, written out: the tape redoes every fire of
+# NEW_RULE_FROM or later that is below the current version (the 2 is
+# INVERSION_VERSION, also in the text, never a parameter); bot_eod only fills a
+# blank.
 FLOW_WORK_BY_SOURCE = {
-    'fulltape': '(inversion_version IS NULL OR inversion_version < 2)',
+    'fulltape': (
+        f"(date >= '{NEW_RULE_DAY}' AND (inversion_version IS NULL OR inversion_version < 2))"
+    ),
     'bot_eod': 'realized_flow_inversion_pct IS NULL AND inversion_source IS NULL',
 }
 # The tape's stamp for a fire it cannot price: the value goes too, so no value
-# of the old rule survives a tape pass.
+# of the old rule survives a tape pass over a fire it covers.
 TAPE_INVERSION_STAMP = (
     'UPDATE lottery_finder_fires SET realized_flow_inversion_pct = NULL, '
     'inversion_source = %s, inversion_version = %s '
     'WHERE id = ANY(%s::bigint[]) '
-    'AND (inversion_version IS NULL OR inversion_version < 2)'
+    f"AND (date >= '{NEW_RULE_DAY}' AND (inversion_version IS NULL OR inversion_version < 2))"
 )
 # Bot-EOD's is the old one: tag a fire nobody has filled, nothing else.
 FILL_INVERSION_STAMP = (
@@ -518,6 +528,8 @@ def test_archive_sources_follow_the_check_vocabulary() -> None:
     assert set(lottery.ARCHIVE_SOURCES) == set(lottery.PARQUET_FORMATS)
     assert lottery.OUTCOME_VERSION == 1
     assert lottery.INVERSION_VERSION == 2
+    # The first session the version 2 rule prices: older fires are never redone.
+    assert lottery.NEW_RULE_FROM == NEW_RULE_DAY == '2026-12-11'
     # The share of a day's values a recompute may blank before it is refused;
     # the exit study reads it from here (is_refused), so this is the one pin.
     assert lottery.MAX_LOST_VALUE_SHARE == 0.05
@@ -674,18 +686,31 @@ def test_inversion_work_follows_the_source_and_the_version(monkeypatch) -> None:
     assert set(lottery.INVERSION_WORK_ALL) == set(lottery.ARCHIVE_SOURCES.values())
     assert lottery.inversion_work_all('fulltape') == FLOW_WORK_BY_SOURCE['fulltape']
     assert lottery.inversion_work_all('bot_eod') == FLOW_WORK_BY_SOURCE['bot_eod']
+    # Both pairs of parentheses matter: the outer keeps the date test and the
+    # version test together when the text is ANDed with others, the inner keeps
+    # the OR from taking in the date test.
     assert lottery.inversion_work_all('fulltape', 'f.') == (
-        '(f.inversion_version IS NULL OR f.inversion_version < 2)'
+        "(f.date >= '2026-12-11' AND "
+        '(f.inversion_version IS NULL OR f.inversion_version < 2))'
     )
     assert lottery.inversion_work_all('bot_eod', 'f.') == (
         'f.realized_flow_inversion_pct IS NULL AND f.inversion_source IS NULL'
     )
-    # The version is written into the tape's text from the constant, never passed.
+    # The version and the first day are written into the tape's text from their
+    # constants, never passed, and read when the text is built.
     monkeypatch.setattr(lottery, 'INVERSION_VERSION', 3)
     assert lottery.inversion_work_all('fulltape') == (
-        '(inversion_version IS NULL OR inversion_version < 3)'
+        "(date >= '2026-12-11' AND (inversion_version IS NULL OR inversion_version < 3))"
     )
-    assert '%s' not in lottery.inversion_work_all('fulltape')
+    monkeypatch.setattr(lottery, 'NEW_RULE_FROM', '2027-01-04')
+    assert lottery.inversion_work_all('fulltape') == (
+        "(date >= '2027-01-04' AND (inversion_version IS NULL OR inversion_version < 3))"
+    )
+    # No placeholder and no percent sign: psycopg2 reads either in a statement
+    # it is handed parameters with.
+    for source in lottery.INVERSION_WORK_ALL:
+        assert '%' not in lottery.inversion_work_all(source)
+        assert '%' not in lottery.inversion_work_all(source, 'f.')
 
 
 def test_list_work_dates_bounds_are_parameters() -> None:
@@ -1347,7 +1372,10 @@ def test_flow_value_written_with_tag(fulltape: Path, make_db) -> None:
 
     (write,) = db.flow_writes()
     assert 'WHERE f.id = v.id' in write.sql
-    assert 'AND (f.inversion_version IS NULL OR f.inversion_version < 2)' in write.sql
+    assert (
+        f"AND (f.date >= '{NEW_RULE_DAY}' AND "
+        '(f.inversion_version IS NULL OR f.inversion_version < 2))'
+    ) in write.sql
     assert 'f.inversion_source IS NULL' not in write.sql
     assert write.sql.endswith('RETURNING f.id')
     assert 'inversion_source = v.source' in write.sql
@@ -1691,8 +1719,13 @@ def test_the_tape_work_set_is_parenthesized(fulltape: Path, make_db) -> None:
             re.finditer(r'(?:f\.)?inversion_version IS NULL OR (?:f\.)?inversion_version < 2', sql)
         )
         assert found, sql
+        # The version test's own pair, so the OR does not take in the date test ...
         for m in found:
             assert sql[m.start() - 1] == '(' and sql[m.end()] == ')', sql
+        # ... and the whole work set's pair around the date test and that, so
+        # the statement's other tests cannot take either apart.
+        alias = 'f.' if 'f.inversion_version' in sql else ''
+        assert lottery.inversion_work_all('fulltape', alias) in sql, sql
     params = [p for _, p in statements if p is not None]
     assert params.count((DAY,)) == 2  # both flow fetches: the day, nothing else
     # The date list: the outcome gate's version, then the bounds for each half.
@@ -2140,56 +2173,266 @@ def test_the_writable_column_evaluates_the_guard_the_writes_carry(
         assert {f.id: f.had_outcome for f in fires} == {1: False, 2: True, 3: False, 4: True, 5: False}
 
 
-# (id, date, realized_flow_inversion_pct, inversion_source, inversion_version):
-# the marks each writer of the flow pass leaves on a fire, on two dates.
+class SqliteWriteConn(SqliteConn):
+    """SqliteConn that also takes the two flow writes: an id array becomes a JSON
+    list sqlite can search, and the statement's own rowcount is readable, as
+    psycopg2's is. Nothing to commit."""
+
+    @property
+    def rowcount(self) -> int:
+        return self.cur.rowcount
+
+    def execute(self, sql: str, params: tuple = ()) -> None:
+        sql = sql.replace('= ANY(%s::bigint[])', 'IN (SELECT value FROM json_each(%s))')
+        super().execute(sql, tuple(json.dumps(p) if isinstance(p, list) else p for p in params))
+
+    def commit(self) -> None:
+        pass
+
+
+def sqlite_execute_values(cur, sql, rows, template=None, page_size=100, fetch=False):
+    """psycopg2's execute_values for SqliteWriteConn: the one VALUES list of the
+    priced write becomes a one-row subquery, and the statement runs once a row.
+    The WHERE, with the work set in it, is the production text untouched; sqlite
+    only wants RETURNING without the table's alias."""
+    values = '(VALUES %s) AS v(id, exit_pct, source, version)'
+    returning = 'RETURNING f.id'
+    assert values in sql and returning in sql, sql  # a changed write must fail here
+    one_row = sql.replace(
+        values, '(SELECT ? AS id, ? AS exit_pct, ? AS source, ? AS version) AS v'
+    ).replace(returning, 'RETURNING id')
+    written: list = []
+    for row in rows:
+        cur.execute(one_row, row)
+        written.extend(cur.fetchall())
+    return written if fetch else None
+
+
+# (id, date, realized_flow_inversion_pct, inversion_source, inversion_version,
+# outcome_tape_version): the marks each writer of the flow pass leaves on a
+# fire, the day before the new rule's first session, on it and on a later one.
+# The tape examined every outcome (marker 1), so only the inversion decides.
 FLOW_WORK_ROWS = [
-    (1, DAY, None, None, None),  # untouched
-    (2, DAY, 40.0, None, None),  # a cron's value, never tagged
-    (3, DAY, 25.0, 'fulltape', 1),  # a value of the old rule
-    (4, DAY, None, 'fulltape', 1),  # the old rule found it undefined
-    (5, DAY, 60.0, 'bot_eod', 1),  # Bot-EOD's value
-    (6, DAY, 30.0, 'fulltape', 2),  # a value of the causal rule
-    (7, DAY, None, 'fulltape', 2),  # undefined under the causal rule
+    # Before NEW_RULE_FROM no fire is work, whatever it holds: the old rule's
+    # value, a blank, a value nobody tagged.
+    (21, OLD_RULE_DAY, None, None, None, 1),  # blank, never tagged
+    (22, OLD_RULE_DAY, 40.0, None, None, 1),  # a cron's value, never tagged
+    (23, OLD_RULE_DAY, 25.0, 'fulltape', 1, 1),  # a value of the old rule
+    (24, OLD_RULE_DAY, None, 'fulltape', 1, 1),  # the old rule found it undefined
+    (25, OLD_RULE_DAY, 30.0, 'fulltape', 2, 1),  # a value of the causal rule
+    # From it on, every fire below the version is work.
+    (1, NEW_RULE_DAY, None, None, None, 1),  # untouched
+    (2, NEW_RULE_DAY, 40.0, None, None, 1),  # a cron's value, never tagged
+    (3, NEW_RULE_DAY, 25.0, 'fulltape', 1, 1),  # a value of the old rule
+    (4, NEW_RULE_DAY, None, 'fulltape', 1, 1),  # the old rule found it undefined
+    (5, NEW_RULE_DAY, 60.0, 'bot_eod', 1, 1),  # Bot-EOD's value
+    (6, NEW_RULE_DAY, 30.0, 'fulltape', 2, 1),  # a value of the causal rule
+    (7, NEW_RULE_DAY, None, 'fulltape', 2, 1),  # undefined under the causal rule
     # The same marks on another day. Without the tape predicate's parentheses
-    # `date = ? AND version IS NULL OR version < 2` lets rows 8 and 9 through.
-    (8, '2026-07-23', 25.0, 'fulltape', 1),
-    (9, '2026-07-23', None, None, None),
+    # `date = ? AND date >= .. AND version IS NULL OR version < 2` lets every
+    # fire below the version through, whatever its day: rows 8 and 9 when the
+    # first day is fetched, and rows 21 to 24 as well.
+    (8, LATER_DAY, 25.0, 'fulltape', 1, 1),
+    (9, LATER_DAY, None, None, None, 1),
 ]
 
 
-def test_the_flow_work_set_selects_the_right_fires_when_it_is_run(
-    as_source, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Real SQL: the production fetch (`date = %s AND <work set>`), run on a fire
-    # of each kind, once as each source. The fake cannot evaluate a WHERE.
+@pytest.fixture
+def flow_work_con() -> sqlite3.Connection:
     con = sqlite3.connect(':memory:')
     con.execute(
         'CREATE TABLE lottery_finder_fires (id INTEGER PRIMARY KEY, date TEXT, '
         'option_chain_id TEXT, underlying_symbol TEXT, option_type TEXT, '
         'trigger_time_ct TEXT, entry_price REAL, entry_time_ct TEXT, inserted_at TEXT, '
-        'realized_flow_inversion_pct REAL, inversion_source TEXT, inversion_version INTEGER)'
+        'realized_flow_inversion_pct REAL, inversion_source TEXT, inversion_version INTEGER, '
+        'outcome_tape_version INTEGER)'
     )
     when = ENTRY.isoformat()
     con.executemany(
-        'INSERT INTO lottery_finder_fires VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO lottery_finder_fires VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         [(i, day, TSLA, 'TSLA', 'C', when, 1.0, when, when, *rest) for i, day, *rest in FLOW_WORK_ROWS],
     )
+    return con
 
-    def selected(source: str) -> dict[int, bool]:
+
+def inversion_marks(con: sqlite3.Connection) -> dict[int, tuple]:
+    """Every fire's (value, source, version): what a write or a stamp can change."""
+    return {
+        row[0]: row[1:]
+        for row in con.execute(
+            'SELECT id, realized_flow_inversion_pct, inversion_source, inversion_version '
+            'FROM lottery_finder_fires ORDER BY id'
+        )
+    }
+
+
+def test_the_flow_work_set_selects_the_right_fires_when_it_is_run(
+    flow_work_con, as_source, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real SQL: the production fetch (`date = %s AND <work set>`), run on a fire
+    # of each kind, once as each source. The fake cannot evaluate a WHERE.
+    def selected(source: str, day: str) -> dict[int, bool]:
         as_source(source)
-        fires = lottery.fetch_flow_unfilled(SqliteConn(con), DAY)
+        fires = lottery.fetch_flow_unfilled(SqliteConn(flow_work_con), day)
         return {f.id: f.had_value for f in fires}
 
-    # The tape redoes everything below the version, a value of any writer
-    # included, and nothing at it or on another day.
-    assert selected('fulltape') == {1: False, 2: True, 3: True, 4: False, 5: True}
+    # The tape redoes everything below the version from the first day on, a
+    # value of any writer included, and nothing at it or on another day.
+    assert selected('fulltape', NEW_RULE_DAY) == {1: False, 2: True, 3: True, 4: False, 5: True}
+    assert selected('fulltape', LATER_DAY) == {8: True, 9: False}
+    # The day before it holds five fires of every kind and none is work.
+    assert selected('fulltape', OLD_RULE_DAY) == {}
     # Bot-EOD fills only a fire with no value and no tag.
-    assert selected('bot_eod') == {1: False}
-    # A version bump makes the causal rule's rows work again.
+    assert selected('bot_eod', NEW_RULE_DAY) == {1: False}
+    # A version bump makes the causal rule's rows work again, and still leaves
+    # the days before the first one alone.
     monkeypatch.setattr(lottery, 'INVERSION_VERSION', 3)
-    assert selected('fulltape') == {
+    assert selected('fulltape', NEW_RULE_DAY) == {
         1: False, 2: True, 3: True, 4: False, 5: True, 6: True, 7: False
     }
+    assert selected('fulltape', OLD_RULE_DAY) == {}
+
+
+def test_the_first_day_is_the_constant_read_when_the_work_is_fetched(
+    flow_work_con, as_source, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Clearing the limit is what would redo history: with it one day earlier the
+    # day's fires below the version are work again, so the empty set above is
+    # the limit's doing and not an accident of the rows.
+    as_source('fulltape')
+    monkeypatch.setattr(lottery, 'NEW_RULE_FROM', OLD_RULE_DAY)
+
+    fires = lottery.fetch_flow_unfilled(SqliteConn(flow_work_con), OLD_RULE_DAY)
+
+    assert {f.id: f.had_value for f in fires} == {21: False, 22: True, 23: True, 24: False}
+
+
+def test_a_write_or_a_stamp_aimed_at_a_fire_before_the_first_day_changes_nothing(
+    flow_work_con, as_source, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real SQL: the production priced write and stamp, their guards untouched,
+    # run on a day before the first one. Another run's ids reach them as ever;
+    # the database refuses every one, so nothing counts and nothing changes.
+    as_source('fulltape')
+    monkeypatch.setattr(lottery, 'execute_values', sqlite_execute_values)
+    conn = SqliteWriteConn(flow_work_con)
+    before = inversion_marks(flow_work_con)
+    old_ids = [21, 22, 23, 24, 25]
+
+    assert lottery.update_flow_inversion(conn, [(i, 77.0) for i in old_ids], 'fulltape') == 0
+    assert lottery.stamp_inversion_undefined(conn, old_ids, 'fulltape') == 0
+
+    assert inversion_marks(flow_work_con) == before
+    # The old rule's value, the cron's and the blanks are all as they were.
+    assert before[23] == (25.0, 'fulltape', 1)
+    assert before[22] == (40.0, None, None)
+    assert before[21] == (None, None, None)
+
+    # A version bump does not change that: the same write and stamp, version 3.
+    monkeypatch.setattr(lottery, 'INVERSION_VERSION', 3)
+    assert lottery.update_flow_inversion(conn, [(i, 77.0) for i in old_ids], 'fulltape') == 0
+    assert lottery.stamp_inversion_undefined(conn, old_ids, 'fulltape') == 0
+    assert inversion_marks(flow_work_con) == before
+
+
+def test_a_write_and_a_stamp_land_on_a_fire_from_the_first_day_on_below_the_version(
+    flow_work_con, as_source, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    as_source('fulltape')
+    monkeypatch.setattr(lottery, 'execute_values', sqlite_execute_values)
+    conn = SqliteWriteConn(flow_work_con)
+
+    # Row 1 is blank and untagged, 3 holds the old rule's value, 8 is on a later
+    # day, 6 is already at the version (refused), 25 is before the first day.
+    written = lottery.update_flow_inversion(
+        conn, [(1, 11.0), (3, 12.0), (6, 13.0), (8, 14.0), (25, 15.0)], 'fulltape'
+    )
+
+    assert written == 3
+    marks = inversion_marks(flow_work_con)
+    assert marks[1] == (11.0, 'fulltape', 2)
+    assert marks[3] == (12.0, 'fulltape', 2)
+    assert marks[8] == (14.0, 'fulltape', 2)
+    assert marks[6] == (30.0, 'fulltape', 2)  # the causal rule's own value stays
+    assert marks[25] == (30.0, 'fulltape', 2)  # the day before: untouched
+
+    # The stamp blanks a value a fire cannot be priced on and tags it: row 2 held
+    # a cron's value, 4 the old rule's tag, 9 is on a later day, 6 is at the
+    # version with a value (refused), 22 is before the first day.
+    stamped = lottery.stamp_inversion_undefined(conn, [2, 4, 6, 9, 22], 'fulltape')
+
+    assert stamped == 3
+    marks = inversion_marks(flow_work_con)
+    assert marks[2] == (None, 'fulltape', 2)
+    assert marks[4] == (None, 'fulltape', 2)
+    assert marks[9] == (None, 'fulltape', 2)
+    assert marks[6] == (30.0, 'fulltape', 2)  # the causal rule's own value stays
+    assert marks[22] == (40.0, None, None)  # the day before: its value stays
+
+
+def test_a_version_bump_writes_over_the_causal_rule_but_not_before_the_first_day(
+    flow_work_con, as_source, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    as_source('fulltape')
+    monkeypatch.setattr(lottery, 'execute_values', sqlite_execute_values)
+    monkeypatch.setattr(lottery, 'INVERSION_VERSION', 3)
+    conn = SqliteWriteConn(flow_work_con)
+
+    written = lottery.update_flow_inversion(conn, [(6, 16.0), (25, 17.0)], 'fulltape')
+
+    assert written == 1
+    marks = inversion_marks(flow_work_con)
+    assert marks[6] == (16.0, 'fulltape', 3)
+    assert marks[25] == (30.0, 'fulltape', 2)
+
+
+def work_dates_by_half(con: sqlite3.Connection) -> tuple[set[str], set[str]]:
+    """The dates each half of the production date list picks out, run on `con`:
+    the outcome half and the inversion half of `list_work_dates(..., 'all')` for
+    the Full Tape, cut out of its text and evaluated. The union is the list; the
+    flow probe that gates the inversion half is Postgres-only (LATERAL, AT TIME
+    ZONE) and its text has its own tests."""
+    db = FakeDb()
+    lottery.list_work_dates(db, 'all')
+    sql, params = db.executed[-1]
+    outcome = sql.split('SELECT date FROM lottery_finder_fires WHERE ', 1)[1].split(' UNION ALL')[0]
+    inversion = sql.split(
+        'SELECT DISTINCT date, underlying_symbol, option_type FROM lottery_finder_fires WHERE ', 1
+    )[1].split(') w CROSS JOIN LATERAL')[0]
+    cur = con.cursor()
+    outcome_rows = cur.execute(
+        f'SELECT date FROM lottery_finder_fires WHERE {outcome.replace("%s", "?")}', params
+    ).fetchall()
+    inversion_rows = cur.execute(
+        f'SELECT DISTINCT date, underlying_symbol, option_type FROM lottery_finder_fires '
+        f'WHERE {inversion}'
+    ).fetchall()
+    return {r[0] for r in outcome_rows}, {r[0] for r in inversion_rows}
+
+
+def test_the_date_list_leaves_a_day_before_the_first_one_alone_for_inversion_work(
+    flow_work_con, as_source, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    as_source('fulltape')
+
+    outcome_dates, inversion_dates = work_dates_by_half(flow_work_con)
+
+    # The tape examined every outcome, so only inversion work lists a day, and
+    # the day before the first one has five fires of work and none counts.
+    assert outcome_dates == set()
+    assert inversion_dates == {NEW_RULE_DAY, LATER_DAY}
+    # A version bump lists the first day again for its causal-rule rows and
+    # still not the day before, whose fire at version 2 would be work to redo.
+    monkeypatch.setattr(lottery, 'INVERSION_VERSION', 3)
+    assert work_dates_by_half(flow_work_con) == (set(), {NEW_RULE_DAY, LATER_DAY})
+
+    # Outcome work still lists it: a day before the first one with a fire the
+    # tape has not examined is a work day, for the outcome pass alone.
+    flow_work_con.execute('UPDATE lottery_finder_fires SET outcome_tape_version = NULL WHERE id = 21')
+    outcome_dates, inversion_dates = work_dates_by_half(flow_work_con)
+    assert outcome_dates == {OLD_RULE_DAY}
+    assert OLD_RULE_DAY not in inversion_dates
+    assert outcome_dates | inversion_dates == {OLD_RULE_DAY, NEW_RULE_DAY, LATER_DAY}
 
 
 def test_dry_run_counts_only_the_rows_the_write_guard_lets_through(

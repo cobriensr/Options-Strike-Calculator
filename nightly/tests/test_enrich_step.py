@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -883,13 +884,17 @@ def test_a_missing_file_is_not_an_unpriced_pass(
 
 # --- leftover days: the flow pass is judged only where nothing had resolved -----------
 
-# The flow pass's work set is every fire below the current inversion version. On a day some
-# earlier pass already redid at that version (a night that stopped part-way, or fires that
-# arrived after it), that is only what the pass left, which the tape may correctly price none of
-# (2026-11-03..05: 244, 322 and 430 fires stamped, none written, and the cap stopped the step
-# with 177 days left). So the pass is judged only on a day whose count of fires outside its
-# work set, taken before it runs, is 0: no fire there is at the current version yet. A
-# leftover day is counted and logged, not failed.
+# The flow pass's work set is every fire of NEW_RULE_FROM or later below the current inversion
+# version. On a day some earlier pass already redid at that version (a night that stopped
+# part-way, or fires that arrived after it), that is only what the pass left, which the tape may
+# correctly price none of (2026-11-03..05: 244, 322 and 430 fires stamped, none written, and the
+# cap stopped the step with 177 days left). So the pass is judged only on a day whose count of
+# fires outside its work set, taken before it runs, is 0: no fire there is at the current
+# version yet. A leftover day is counted and logged, not failed. A day before NEW_RULE_FROM has
+# every fire outside the set, so it is a leftover day whose flow pass has no work. These tests
+# patch the scripts at the module boundary and give the count by day (`fresh_day`,
+# `leftover_day`), so their November days stand for the control flow only; the count's own SQL
+# is run on real dates in `test_every_fire_of_a_day_before_the_first_one_counts_as_resolved`.
 
 
 def _flow_priced_none(stamped: int = LEFTOVERS) -> LotteryResult:
@@ -1105,11 +1110,12 @@ def test_the_count_runs_on_the_day_connection_before_the_lottery_pass(
 
     # No tape landed tonight, so the setup ran no statement: this is the day's one.
     ((sql, params),) = [c.args for c in night.cursor.execute.call_args_list]
-    # The Full Tape's work set is every fire below INVERSION_VERSION (2), written into the text,
-    # so the complement is the fires already redone by the causal rule.
+    # The Full Tape's work set is every fire of NEW_RULE_FROM or later below INVERSION_VERSION
+    # (2), both written into the text, so the complement is the fires already at the causal
+    # rule's version and every fire before that day.
     assert " ".join(sql.split()) == (
         "SELECT count(*) FROM lottery_finder_fires WHERE date = %s "
-        "AND NOT ((inversion_version IS NULL OR inversion_version < 2))"
+        "AND NOT ((date >= '2026-12-11' AND (inversion_version IS NULL OR inversion_version < 2)))"
     )
     assert params == (iso,)  # a parameter, never formatted into the SQL
     assert iso not in sql
@@ -1127,6 +1133,61 @@ def test_inversions_resolved_is_the_count_the_query_returns(night: Night) -> Non
 
     assert enrich_step.inversions_resolved(night.conn, DAYS[1].isoformat()) == 7
     assert enrich_step.inversions_resolved(night.conn, DAYS[2].isoformat()) == 0
+
+
+class _SqliteCursor:
+    """The slice of a psycopg2 cursor `inversions_resolved` uses, over stdlib sqlite3."""
+
+    def __init__(self, con: sqlite3.Connection) -> None:
+        self._cursor = con.cursor()
+
+    def __enter__(self) -> _SqliteCursor:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def execute(self, sql: str, params: tuple[str]) -> None:
+        self._cursor.execute(sql.replace("%s", "?"), params)
+
+    def fetchone(self) -> tuple[int]:
+        return self._cursor.fetchone()
+
+
+class _SqliteConn:
+    def __init__(self, con: sqlite3.Connection) -> None:
+        self._con = con
+
+    def cursor(self) -> _SqliteCursor:
+        return _SqliteCursor(self._con)
+
+
+def test_every_fire_of_a_day_before_the_first_one_counts_as_resolved() -> None:
+    # Real SQL: the production count, run on fires of each kind. A day before NEW_RULE_FROM has
+    # no work in the flow pass, so all of its fires are outside the work set: the day is a
+    # leftover day and its flow pass is never judged. From the first day on only the fires
+    # already at the current version are.
+    assert enrich_lottery_outcomes.NEW_RULE_FROM == "2026-12-11"
+    version = enrich_lottery_outcomes.INVERSION_VERSION
+    con = sqlite3.connect(":memory:")
+    con.execute(
+        "CREATE TABLE lottery_finder_fires "
+        "(id INTEGER PRIMARY KEY, date TEXT, inversion_version INTEGER)"
+    )
+    con.executemany(
+        "INSERT INTO lottery_finder_fires (date, inversion_version) VALUES (?, ?)",
+        [
+            *[("2026-12-10", v) for v in (None, 1, version)],  # the day before: all three
+            *[("2026-12-11", v) for v in (None, 1, version, version)],  # work: NULL and 1
+            *[("2026-12-14", v) for v in (None, version)],
+        ],
+    )
+    conn = _SqliteConn(con)
+
+    assert enrich_step.inversions_resolved(conn, "2026-12-10") == 3
+    assert enrich_step.inversions_resolved(conn, "2026-12-11") == 2
+    assert enrich_step.inversions_resolved(conn, "2026-12-14") == 1
+    assert enrich_step.inversions_resolved(conn, "2026-12-15") == 0  # no fires at all
 
 
 def test_a_failing_count_fails_that_day_before_either_pass(

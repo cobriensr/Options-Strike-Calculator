@@ -107,7 +107,11 @@ const isCount = (v: unknown): v is number =>
  *
  * Only values of INVERSION_VERSION count. The test sits in each FILTER and not
  * in the WHERE on purpose: a ticker whose values are all of the old rule must
- * still come back, with zero counts, so the refit sees it has no data.
+ * still come back, with zero counts, so the refit sees it has no data. The
+ * nightly does not redo fires before 2026-12-11, the first session the rule
+ * prices (NEW_RULE_FROM in scripts/enrich_lottery_outcomes.py), so they keep
+ * the old rule's value for good and the counts cover only sessions from that
+ * date on.
  */
 export async function readTickerWindowCounts(
   sql: Sql,

@@ -42,7 +42,7 @@ export const EXIT_POLICY_TOOLTIPS: Record<ExitPolicy, string> = {
   realizedTier50HoldEodPct:
     'Two-tier exit: sell half at +50%, hold the rest to end-of-session. Middle ground between the trailing stop and the hard exit.',
   realizedFlowInversionPct:
-    "Sell when the ticker's net flow on your side rolls over: below where it was 5 minutes earlier for 5 minutes in a row, and off its peak by at least 30% of its range so far. The sale is priced at the bid just after that minute, and never comes in the first 30 minutes after the alert. With no rollover, held to the close. On the first alert of each contract each day, 54,844 in all from September to December 2026, it averaged −2.8%, against −2.6% for holding to the close. So far it has not beaten holding. Fills in the morning after the session.",
+    "Sell when the ticker's net flow on your side rolls over: below where it was 5 minutes earlier for 5 minutes in a row, and off its peak by at least 30% of its range so far. The sale is priced at the bid just after that minute, and never comes in the first 30 minutes after the alert. With no rollover, held to the close. On the first alert of each contract each day, 54,844 in all from September to December 2026, it averaged −2.8%, against −2.6% for holding to the close. So far it has not beaten holding. Fills in the morning after the session. Alerts before December 11, 2026 keep the old rule's number, which used hindsight.",
 };
 
 export interface LotteryFireTrigger {

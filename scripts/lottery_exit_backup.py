@@ -2,9 +2,13 @@
 """Back up, and if need be restore, what the lottery exit fix overwrites.
 
 The nightly pass rewrites `realized_flow_inversion_pct`, `inversion_source` and
-`inversion_version` on about 1.2 million rows of lottery_finder_fires, and the
-live ticker refit rewrites six `inversion_*` columns of lottery_ticker_stats.
-The file this script writes first is the only undo:
+`inversion_version` on the fires of lottery_finder_fires dated NEW_RULE_FROM
+(2026-12-11, in scripts/enrich_lottery_outcomes.py) or later, and the live ticker
+refit rewrites six `inversion_*` columns of lottery_ticker_stats. By the owner's
+decision the pass does not touch the roughly 1.2 million older fires; clearing that
+limit is what would, and `export-fires` has to run before that. It refuses once any
+fire holds version 2 (below), so it has to run before the first version 2 value is
+written. The file this script writes first is the only undo:
 docs/superpowers/specs/2026-12-09-lottery-exit-fix-design.md ("The day it ships").
 
     export-fires          every fire with a value, a source or a version, to
