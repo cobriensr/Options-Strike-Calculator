@@ -1645,6 +1645,49 @@ describe('runH1, the guards', () => {
     expect(await stored(DAY2)).toEqual([]);
   });
 
+  it.each([
+    [
+      'failed',
+      () => saveFile('SPX', DAY, candles(DAY), { symbol: '$NDX' }),
+      'FAILED, nothing written',
+    ],
+    [
+      'incomplete',
+      () => saveFile('SPX', DAY, candles(DAY, { without: [5] })),
+      'INCOMPLETE, nothing written',
+    ],
+  ])(
+    'ends with exit 1, not 3, when a guard stops the run after a %s day: the stop does not hide it',
+    async (_name, spoil, listed) => {
+      await seedDay();
+      await seedDay(DAY2);
+      spoil();
+      // Floor reads: before the run, before day 1, before day 2.
+      let reads = 0;
+      const moving = Object.assign(
+        (strings: TemplateStringsArray, ...params: unknown[]) => {
+          if (strings.join('').includes('MIN(date)') && ++reads >= 3) {
+            return Promise.resolve([{ floor: '2026-11-06' }]);
+          }
+          return (sql as unknown as (...a: unknown[]) => unknown)(
+            strings,
+            ...params,
+          );
+        },
+        sql,
+      ) as unknown as Sql;
+
+      const out = await runH1(moving, { ...RUN, from: DAY, to: DAY2 });
+
+      expect(out.exitCode).toBe(1);
+      expect(text(out)).toContain(listed);
+      expect(text(out)).toMatch(
+        /Stopped before 2026-11-06: Refusing 2026-11-06/,
+      );
+      expect(text(out)).toContain('Not run: 2026-11-06');
+    },
+  );
+
   it('stops with exit 1 and the lines so far when the floor read before a day is rejected', async () => {
     await seedDay();
     await seedDay(DAY2);

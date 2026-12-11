@@ -65,7 +65,6 @@ import { getETTime } from '../../src/utils/timezone.js';
 import {
   EXIT_BAD_ARGS,
   EXIT_FAILED,
-  EXIT_GUARD_STOP,
   EXIT_OK,
   selectDates,
 } from './backfill-cli.mjs';
@@ -78,6 +77,7 @@ import {
   checkDates,
   commitManifest,
   historyGuard,
+  stoppedResult,
   type CommandResult,
 } from './index-candle-history.js';
 import {
@@ -626,20 +626,17 @@ function daysOf(
   }
 }
 
-const guardStop = (lines: string[]): CommandResult => ({
-  exitCode: EXIT_GUARD_STOP,
-  lines,
-});
-
 /**
  * The `h1` command over the trading days of `from`..`to`, oldest first. Every
  * day is a dry run unless `apply`. Checked before the run and again before
  * each day (the clock, with the day's own need of Schwab, and the switch
- * floor): a refusal ends the run with exit 3, the days before it kept, the
- * rest listed as not run. A date before `H1_FIRST_DAY` or a range with no
- * trading day is exit 2, before any guard. A day with a saved file calls no
- * Schwab, so the Schwab-crons window does not refuse it; a day with none is
- * fetched (saved to its file), a dry run included, and refused in that window.
+ * floor): a refusal ends the run with the days before it kept and the rest
+ * listed as not run: exit 3, or exit 1 when a day before it failed or was
+ * incomplete (`stoppedResult`), so the stop does not hide it. A date before
+ * `H1_FIRST_DAY` or a range with no trading day is exit 2, before any guard. A
+ * day with a saved file calls no Schwab, so the Schwab-crons window does not
+ * refuse it; a day with none is fetched (saved to its file), a dry run
+ * included, and refused in that window.
  * One day's failure (a bad file, a failed fetch, an incomplete day, a rejected
  * write) is listed and the run goes on: exit 1 at the end. Never rejects for a
  * day. A floor read rejected before a day ends the run with exit 1, the lines
@@ -659,7 +656,7 @@ export async function runH1(
   const refusal =
     (apply ? historyGuard({ fetchesSchwab: false }) : null) ??
     checkDates(days, await readSwitchFloor(sql));
-  if (refusal !== null) return guardStop([refusal]);
+  if (refusal !== null) return stoppedResult([refusal]);
 
   const dir = schwabFilesDir();
   const lines: string[] = [];
@@ -701,11 +698,15 @@ export async function runH1(
       };
     }
     if (stop !== null) {
-      return guardStop([
-        ...lines,
-        `Stopped before ${day}: ${stop}`,
-        `Not run: ${days.slice(i).join(', ')}`,
-      ]);
+      // An incomplete day makes the end of a full run exit 1 too.
+      return stoppedResult(
+        [
+          ...lines,
+          `Stopped before ${day}: ${stop}`,
+          `Not run: ${days.slice(i).join(', ')}`,
+        ],
+        counts.incomplete + counts.failed,
+      );
     }
 
     let result: DayResult;

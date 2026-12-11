@@ -57,6 +57,7 @@ import {
 } from '../../api/_lib/index-candles-write.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
 import {
+  EXIT_FAILED,
   EXIT_GUARD_STOP,
   EXIT_OK,
   WRITE_BATCH,
@@ -205,9 +206,10 @@ export interface HistoryManifest {
 
 /**
  * The fields of a classify manifest beyond the common ones (the `extra` of its
- * `backupIndexDay`): the ids of the rows the run labelled, by the class it gave
- * them. `undoClassify` reads them: only a row listed here, and still holding
- * its class, is set back to NULL.
+ * `backupIndexDay`): the ids of the rows the run planned to label, by the class
+ * it gave them. `undoClassify` reads them: only a row listed here, backed up
+ * with a NULL source and still holding its class, is set back to NULL (a row
+ * another writer gave a source before the backup is listed but not labelled).
  */
 export interface ClassifyFields {
   etfFitIds: number[];
@@ -322,8 +324,14 @@ export interface BackupSpec {
   extra?: Record<string, unknown>;
 }
 
-/** A planned minute in the form the database and the writers use. */
-function canonicalMinute(value: string, date: string): string {
+/**
+ * A planned minute in the form the database and the writers use. Throws on a
+ * value that is not a time and on a minute that is not on `date` (ET).
+ * `backupIndexDay` runs it on every planned minute; a dry run that would
+ * otherwise reach no backup runs it too, so it never plans a day `--apply`
+ * would refuse (classify does).
+ */
+export function canonicalMinute(value: string, date: string): string {
   const ms = Date.parse(value);
   if (Number.isNaN(ms)) {
     throw new Error(`planned minute ${JSON.stringify(value)} is not a time`);
@@ -749,19 +757,21 @@ const isIdList = (value: unknown): value is number[] =>
 
 /**
  * The rows a classify manifest says it labelled, each with its class, checked
- * against the backup: every listed id must be a backed-up row that held a NULL
- * source (the run only labels those), and none may be listed twice. A manifest
- * that fails is not read any further: an id taken on trust could set back a row
- * the run never touched.
+ * against the backup: every listed id must be a backed-up row, and none may be
+ * listed twice. A listed row the backup holds with a source is left out: the
+ * run lists the rows it planned from its own read, and a row another writer
+ * gave a source after that read but before the backup's is in the backup with
+ * it, which the run's NULL fence never labelled. A manifest that fails is not
+ * read any further: an id taken on trust could set back a row the run never
+ * touched.
  */
 function labelledRows(
   manifest: HistoryManifest,
   backedUp: readonly BackupRow[],
   manifestFile: string,
 ): LabelledRow[] {
-  const nullSource = new Set(
-    backedUp.filter((r) => r.source === null).map((r) => Number(r.id)),
-  );
+  const heldSource = new Map(backedUp.map((r) => [Number(r.id), r.source]));
+  const seen = new Set<number>();
   const listed = new Map<number, LabelledRow['source']>();
   for (const [source, field] of [
     ['etf_fit', 'etfFitIds'],
@@ -774,15 +784,16 @@ function labelledRows(
       );
     }
     for (const id of ids) {
-      if (!nullSource.has(id)) {
+      if (!heldSource.has(id)) {
         throw new Error(
-          `manifest ${manifestFile} lists row ${id} as ${source}, but its backup holds no row ${id} with a NULL source`,
+          `manifest ${manifestFile} lists row ${id} as ${source}, but its backup holds no row ${id}`,
         );
       }
-      if (listed.has(id)) {
+      if (seen.has(id)) {
         throw new Error(`manifest ${manifestFile} lists row ${id} twice`);
       }
-      listed.set(id, source);
+      seen.add(id);
+      if (heldSource.get(id) === null) listed.set(id, source);
     }
   }
   return [...listed].map(([id, source]) => ({ id, source }));
@@ -1058,6 +1069,18 @@ export function changedDaysLines(
 export interface CommandResult {
   exitCode: number;
   lines: string[];
+}
+
+/**
+ * What a guard that ends a run returns: exit 3, or exit 1 when `badDays`, the
+ * days of the run before the stop that failed (and, for a command that counts
+ * them, were skipped or incomplete: each command's own idea of what makes exit 1
+ * at the end of a full run), is above 0. The same precedence as `summarizeRun`
+ * in backfill-cli.mjs: a stop never hides a failure, and 3 is for a run with
+ * nothing wrong so far. A refusal before the first day passes none.
+ */
+export function stoppedResult(lines: string[], badDays = 0): CommandResult {
+  return { exitCode: badDays > 0 ? EXIT_FAILED : EXIT_GUARD_STOP, lines };
 }
 
 function undoLines(report: UndoReport): string[] {

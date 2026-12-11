@@ -60,7 +60,6 @@ import {
 import {
   EXIT_BAD_ARGS,
   EXIT_FAILED,
-  EXIT_GUARD_STOP,
   EXIT_OK,
   UW_REQUESTS_PER_MINUTE,
   createRequestThrottle,
@@ -88,6 +87,7 @@ import {
   commitManifest,
   historyBackupDir,
   historyGuard,
+  stoppedResult,
   type CommandResult,
 } from './index-candle-history.js';
 
@@ -575,25 +575,21 @@ function daysOf(
   }
 }
 
-const guardStop = (lines: string[]): CommandResult => ({
-  exitCode: EXIT_GUARD_STOP,
-  lines,
-});
-
 /**
  * The `h5` command over the trading days of `from`..`to`, oldest first. Every
  * day is a dry run unless `apply`. Checked before the run and again before each
  * day, dry run or not: the market-hours window (08:15-15:30 CT on a weekday;
  * H5 calls no Schwab, so not the Schwab one), because every run calls UW and
  * those calls compete with the live crons for the key's concurrency cap; and
- * the switch floor. A refusal ends the run with exit 3, the days before it
- * kept, the rest listed as not run. A range with no trading day is exit 2,
- * before any guard. One day's failure (a UW error, a capped, empty or
- * regular-session-less answer, a rejected write) is listed and the run goes on:
- * exit 1 at the end. Never rejects for a day. A floor read rejected before a day
- * ends the run with exit 1, the lines so far, the reason and the days not run;
- * one rejected before the run starts propagates (nothing was done yet, and the
- * CLI ends with exit 1).
+ * the switch floor. A refusal ends the run with the days before it kept and
+ * the rest listed as not run: exit 3, or exit 1 when a day before it failed
+ * (`stoppedResult`), so the stop does not hide it. A range with no trading day
+ * is exit 2, before any guard. One day's failure (a UW error, a capped, empty
+ * or regular-session-less answer, a rejected write) is listed and the run goes
+ * on: exit 1 at the end. Never rejects for a day. A floor read rejected before
+ * a day ends the run with exit 1, the lines so far, the reason and the days not
+ * run; one rejected before the run starts propagates (nothing was done yet, and
+ * the CLI ends with exit 1).
  */
 export async function runH5(
   sql: Sql,
@@ -610,7 +606,7 @@ export async function runH5(
   const refusal =
     historyGuard({ fetchesSchwab: false }) ??
     checkDates(days, await readSwitchFloor(sql));
-  if (refusal !== null) return guardStop([refusal]);
+  if (refusal !== null) return stoppedResult([refusal]);
 
   const symbol = indexSymbolOf(ticker);
   const waitForSlot = createRequestThrottle(UW_REQUESTS_PER_MINUTE);
@@ -641,11 +637,14 @@ export async function runH5(
       };
     }
     if (stop !== null) {
-      return guardStop([
-        ...lines,
-        `Stopped before ${day}: ${stop}`,
-        `Not run: ${days.slice(i).join(', ')}`,
-      ]);
+      return stoppedResult(
+        [
+          ...lines,
+          `Stopped before ${day}: ${stop}`,
+          `Not run: ${days.slice(i).join(', ')}`,
+        ],
+        counts.failed,
+      );
     }
 
     let result: DayResult;

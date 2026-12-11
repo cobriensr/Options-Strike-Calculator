@@ -1816,6 +1816,35 @@ describe('runH5, the guards', () => {
     expect(manifests()).toHaveLength(1);
   });
 
+  it('ends with exit 1, not 3, when a guard stops the run after a day failed: the stop does not hide it', async () => {
+    await seedScenario(DAY);
+    await seedScenario(DAY2);
+    mocks.fetchUwCandles.mockRejectedValueOnce(new Error('socket hang up'));
+    // Floor reads: before the run, before day 1, before day 2.
+    let reads = 0;
+    const moving = Object.assign(
+      (strings: TemplateStringsArray, ...params: unknown[]) => {
+        if (strings.join('').includes('MIN(date)') && ++reads >= 3) {
+          return Promise.resolve([{ floor: DAY2 }]);
+        }
+        return (sql as unknown as (...a: unknown[]) => unknown)(
+          strings,
+          ...params,
+        );
+      },
+      sql,
+    ) as unknown as Sql;
+
+    const out = await runH5(moving, { ...RUN, from: DAY, to: DAY2 });
+
+    expect(out.exitCode).toBe(1);
+    expect(text(out)).toContain(
+      'SPY 2026-10-13: FAILED, nothing written: socket hang up',
+    );
+    expect(text(out)).toMatch(/Stopped before 2026-10-14: Refusing 2026-10-14/);
+    expect(text(out)).toContain('Not run: 2026-10-14');
+  });
+
   it('stops with exit 1 and the lines so far when the floor read before a day is rejected', async () => {
     await seedScenario(DAY);
     await seedScenario(DAY2);
