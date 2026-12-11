@@ -40,6 +40,23 @@ export const USAGE = [
   '                               not complete (listed with its missing minutes, exit 1). Clock',
   '                               times print in CT. No Schwab call on a weekday 7:00 AM-4:59 PM CT',
   '                               (8:00 AM-5:59 PM CT in daylight time).',
+  '  h2-days --symbol SPX|NDX --spots <dir>',
+  '                               H2: the days before 2026-10-12 that still hold a regular row the',
+  '                               live cron wrote (one no repair or refit manifest lists and the',
+  '                               11-06 backfill did not write), with how many, and whether <dir>',
+  '                               holds a usable price file for the day. Reads only.',
+  '  h2 --symbol SPX|NDX (--date D | --all) --spots <dir> [--apply]',
+  "                               H2: those days' regular rows rewritten as UW's final ETF bars times",
+  "                               one ratio fitted to the day's price file (source etf_fit, volume the",
+  "                               ETF bar's), as writer history-h2. Pre- and post-market rows stay. A",
+  '                               day that fails a fit gate, the regular-bar count or the level check',
+  '                               is skipped with its reason and its rows are left (listed, exit 1).',
+  '                               It refuses a day that h4 has clipped (a re-run would undo the clip)',
+  "                               and never overwrites a schwab row. Calls UW and Schwab's daily history,",
+  '                               even in a dry run, so it refuses both windows (no run 08:15-15:30 CT',
+  '                               on a weekday, and none in the Schwab window below), dry run or not.',
+  '                               A re-run of a day that is already as it would write it writes',
+  '                               nothing and makes no backup or manifest.',
   '  h5-days                      H5: the SPY and QQQ days with a one-minute bar stored before its',
   '                               minute closed (etf_candles_1m.inserted_at), with how many. A day',
   '                               stays listed after h5 has refreshed it: h5 never touches',
@@ -70,7 +87,7 @@ export const USAGE = [
   '                               committed: their days are not listed, but they may have written.',
   '',
   'Every write command is a dry run unless --apply is given. It refuses 08:15-15:30 CT on a',
-  'weekday (h5 in a dry run too, see above), any date on or after the switch floor, and any',
+  'weekday (h2 and h5 in a dry run too, see above), any date on or after the switch floor, and any',
   'date at all with no floor.',
   'Exit codes: 0 done, 1 a day skipped or failed, 2 bad flags, 3 a guard refused.',
 ].join('\n');
@@ -80,6 +97,11 @@ const COMMANDS = {
   h1: {
     takesManifest: false,
     flags: ['--symbol', '--date', '--from', '--to', '--apply'],
+  },
+  'h2-days': { takesManifest: false, flags: ['--symbol', '--spots'] },
+  h2: {
+    takesManifest: false,
+    flags: ['--symbol', '--date', '--all', '--spots', '--apply'],
   },
   'h5-days': { takesManifest: false, flags: [] },
   h5: {
@@ -240,7 +262,28 @@ export function parseHistoryArgs(argv: readonly string[]): HistoryArgs {
     if (args.ticker === null) throw new Error('h5 needs --ticker SPY or QQQ');
     requireDays('h5', args);
   }
+  if (args.command === 'h2-days' || args.command === 'h2') {
+    requireH2Flags(args.command, args);
+  }
   return args;
+}
+
+/**
+ * What `h2-days` and `h2` need on top of the flags they may take: a symbol and
+ * the folder of price files, and for `h2` one way to name the days, `--date` or
+ * `--all`, never both. Throws a message that names the fault.
+ */
+function requireH2Flags(
+  command: 'h2-days' | 'h2',
+  { symbol, spots, date, all }: HistoryArgs,
+): void {
+  if (symbol === null) throw new Error(`${command} needs --symbol SPX or NDX`);
+  if (spots === null) throw new Error(`${command} needs --spots <dir>`);
+  if (command === 'h2-days') return;
+  if (date !== null && all) {
+    throw new Error('--date cannot be used with --all');
+  }
+  if (date === null && !all) throw new Error('h2 needs --date, or --all');
 }
 
 /**

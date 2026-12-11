@@ -26,21 +26,32 @@ import {
   type MockInstance,
 } from 'vitest';
 
-const { neon, runUndo, changedDays, runH1, runH5, runH5Days } = vi.hoisted(
-  () => ({
-    neon: vi.fn(),
-    runUndo: vi.fn(),
-    changedDays: vi.fn(),
-    runH1: vi.fn(),
-    runH5: vi.fn(),
-    runH5Days: vi.fn(),
-  }),
-);
+const {
+  neon,
+  runUndo,
+  changedDays,
+  runH1,
+  runH2,
+  runH2Days,
+  runH5,
+  runH5Days,
+} = vi.hoisted(() => ({
+  neon: vi.fn(),
+  runUndo: vi.fn(),
+  changedDays: vi.fn(),
+  runH1: vi.fn(),
+  runH2: vi.fn(),
+  runH2Days: vi.fn(),
+  runH5: vi.fn(),
+  runH5Days: vi.fn(),
+}));
 
 vi.mock('@neondatabase/serverless', () => ({ neon }));
 // The H1 step (its plan, the Schwab fetch and the writes) is in
 // index-candle-h1.test.ts; here only what the CLI hands it and prints.
 vi.mock('./index-candle-h1.js', () => ({ runH1 }));
+// The same for H2 (index-candle-h2.test.ts) and its listing of days.
+vi.mock('./index-candle-h2.js', () => ({ runH2, runH2Days }));
 // The same for H5 (etf-candle-refresh.test.ts) and its listing of days.
 vi.mock('./etf-candle-refresh.js', () => ({ runH5, runH5Days }));
 // The library imports the retry wrapper, which imports Sentry and Redis
@@ -83,6 +94,14 @@ beforeEach(() => {
   runH1.mockReset().mockResolvedValue({
     exitCode: 0,
     lines: ['SPX 2026-11-12 (saved file): would write 390 row(s)'],
+  });
+  runH2.mockReset().mockResolvedValue({
+    exitCode: 0,
+    lines: ['SPX 2026-09-15: would write 390 row(s)'],
+  });
+  runH2Days.mockReset().mockResolvedValue({
+    exitCode: 0,
+    lines: ['SPX: 1 day(s) before 2026-10-12 hold live regular rows'],
   });
   runH5.mockReset().mockResolvedValue({
     exitCode: 0,
@@ -324,6 +343,212 @@ describe('index-candle-history CLI', () => {
     const err = error.mock.calls.map((c) => String(c[0])).join('\n');
     expect(err).toContain('h1 aborted: the floor read failed');
     expect(err).not.toContain('s3cret');
+  });
+
+  it('runs h2 as a dry run for one date: opens the database, hands over the symbol, the day, the spots folder and the UW key, prints the report without either secret', async () => {
+    runH2.mockResolvedValue({
+      exitCode: 0,
+      lines: [
+        `SPX 2026-09-15: would write 390 row(s) (${DATABASE_URL}, key ${UW_API_KEY})`,
+        'DRY RUN: nothing written. Re-run with --apply to write.',
+      ],
+    });
+
+    expect(
+      await runCli(
+        'h2',
+        '--symbol',
+        'SPX',
+        '--date',
+        '2026-09-15',
+        '--spots',
+        '/data/spots',
+      ),
+    ).toBe(0);
+
+    expect(neon).toHaveBeenCalledWith(DATABASE_URL);
+    expect(runH2).toHaveBeenCalledWith(SQL_HANDLE, {
+      symbol: 'SPX',
+      date: '2026-09-15',
+      spotsDir: '/data/spots',
+      apply: false,
+      apiKey: UW_API_KEY,
+    });
+    expect(printed(log)).toContain('would write 390 row(s)');
+    expect(printed(log)).not.toContain('s3cret');
+    expect(printed(log)).not.toContain(UW_API_KEY);
+    expect(error).not.toHaveBeenCalled();
+    expect(exit).not.toHaveBeenCalled();
+  });
+
+  it('passes h2 --all as no date, and --apply', async () => {
+    expect(
+      await runCli(
+        'h2',
+        '--symbol',
+        'NDX',
+        '--all',
+        '--spots',
+        '/data/spots',
+        '--apply',
+      ),
+    ).toBe(0);
+
+    expect(runH2).toHaveBeenCalledWith(SQL_HANDLE, {
+      symbol: 'NDX',
+      date: null,
+      spotsDir: '/data/spots',
+      apply: true,
+      apiKey: UW_API_KEY,
+    });
+  });
+
+  it('ends h2 with exit 1 and still prints the per-day report on stdout when a day was skipped or failed', async () => {
+    runH2.mockResolvedValue({
+      exitCode: 1,
+      lines: [
+        'SPX 2026-09-15: SKIPPED, rows left as they are: no price file SPX-2026-09-15-spots.json',
+        'SPX h2 2026-09-15 to 2026-09-15: 1 day(s): 0 would write, 0 unchanged, 1 skipped, 0 failed',
+      ],
+    });
+
+    expect(
+      await runCli(
+        'h2',
+        '--symbol',
+        'SPX',
+        '--date',
+        '2026-09-15',
+        '--spots',
+        '/data/spots',
+      ),
+    ).toBe(1);
+
+    expect(printed(log)).toContain('SKIPPED, rows left as they are');
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [3, 'Refusing 2026-12-09: on or after the switch floor 2026-12-09.'],
+    [
+      2,
+      'SPX 2026-10-12 is not a day H2 changes: H2 covers days before 2026-10-12',
+    ],
+  ])(
+    'ends h2 with exit %i and the refusal on stderr, nothing on stdout',
+    async (exitCode, line) => {
+      runH2.mockResolvedValue({ exitCode, lines: [line] });
+
+      expect(
+        await runCli(
+          'h2',
+          '--symbol',
+          'SPX',
+          '--date',
+          '2026-10-12',
+          '--spots',
+          '/data/spots',
+          '--apply',
+        ),
+      ).toBe(exitCode);
+
+      expect(error).toHaveBeenCalledWith(line);
+      expect(log).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [
+      ['h2', '--symbol', 'SPX', '--spots', '/data/spots'],
+      'h2 needs --date, or --all',
+    ],
+    [['h2', '--symbol', 'SPX', '--all'], 'h2 needs --spots <dir>'],
+    [
+      ['h2-days', '--spots', '/data/spots'],
+      'h2-days needs --symbol SPX or NDX',
+    ],
+    [
+      ['h2-days', '--symbol', 'SPX', '--spots', '/data/spots', '--apply'],
+      'h2-days does not take --apply',
+    ],
+  ])(
+    'exits 2 with the usage for %j, and runs nothing',
+    async (argv, message) => {
+      expect(await runCli(...argv)).toBe(2);
+
+      const err = error.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(err).toContain(message);
+      expect(err).toContain('Usage: node --import tsx');
+      expect(neon).not.toHaveBeenCalled();
+      expect(runH2).not.toHaveBeenCalled();
+      expect(runH2Days).not.toHaveBeenCalled();
+    },
+  );
+
+  it('exits 1 without a database url for h2 and h2-days, naming the variable, and runs nothing', async () => {
+    delete process.env.DATABASE_URL;
+
+    expect(
+      await runCli('h2', '--symbol', 'SPX', '--all', '--spots', '/data/spots'),
+    ).toBe(1);
+    expect(
+      await runCli('h2-days', '--symbol', 'SPX', '--spots', '/data/spots'),
+    ).toBe(1);
+
+    expect(error).toHaveBeenCalledTimes(2);
+    for (const call of error.mock.calls) {
+      expect(String(call[0])).toContain('Missing DATABASE_URL');
+    }
+    expect(neon).not.toHaveBeenCalled();
+    expect(runH2).not.toHaveBeenCalled();
+    expect(runH2Days).not.toHaveBeenCalled();
+  });
+
+  it('exits 1 without a UW key for h2, naming the variable, and runs nothing; h2-days does not need it', async () => {
+    delete process.env.UW_API_KEY;
+
+    expect(
+      await runCli('h2', '--symbol', 'SPX', '--all', '--spots', '/data/spots'),
+    ).toBe(1);
+
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining('Missing UW_API_KEY'),
+    );
+    expect(runH2).not.toHaveBeenCalled();
+
+    expect(
+      await runCli('h2-days', '--symbol', 'SPX', '--spots', '/data/spots'),
+    ).toBe(0);
+    expect(runH2Days).toHaveBeenCalledWith(SQL_HANDLE, {
+      symbol: 'SPX',
+      spotsDir: '/data/spots',
+    });
+    expect(printed(log)).toContain('hold live regular rows');
+  });
+
+  it('exits 1 with "h2 aborted" and the reason, never the password or the UW key, when the run throws', async () => {
+    runH2.mockRejectedValue(
+      new Error(
+        `cannot read the repair manifest folder at ${DATABASE_URL} with ${UW_API_KEY}`,
+      ),
+    );
+
+    expect(
+      await runCli(
+        'h2',
+        '--symbol',
+        'SPX',
+        '--all',
+        '--spots',
+        '/data/spots',
+        '--apply',
+      ),
+    ).toBe(1);
+
+    const err = error.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(err).toContain('h2 aborted: cannot read the repair manifest folder');
+    expect(err).not.toContain('s3cret');
+    expect(err).not.toContain(UW_API_KEY);
   });
 
   it('runs h5 as a dry run for one date: opens the database, hands over the ticker, the day as a one-day range and the UW key, prints the report without either secret', async () => {

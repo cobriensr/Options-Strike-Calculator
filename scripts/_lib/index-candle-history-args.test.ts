@@ -125,6 +125,72 @@ describe('parseHistoryArgs', () => {
     });
   });
 
+  it('reads h2-days with its symbol and spots folder, and nothing else', () => {
+    expect(
+      parseHistoryArgs(['h2-days', '--symbol', 'SPX', '--spots', 'docs/spots']),
+    ).toMatchObject({
+      command: 'h2-days',
+      symbol: 'SPX',
+      spots: 'docs/spots',
+      apply: false,
+      all: false,
+    });
+  });
+
+  it('reads h2 with one date or --all, its spots folder, a dry run unless --apply', () => {
+    expect(
+      parseHistoryArgs([
+        'h2',
+        '--symbol',
+        'NDX',
+        '--date',
+        '2026-07-22',
+        '--spots',
+        's',
+      ]),
+    ).toMatchObject({
+      command: 'h2',
+      symbol: 'NDX',
+      date: '2026-07-22',
+      all: false,
+      spots: 's',
+      apply: false,
+    });
+    expect(
+      parseHistoryArgs([
+        'h2',
+        '--apply',
+        '--all',
+        '--spots',
+        's',
+        '--symbol',
+        'SPX',
+      ]),
+    ).toMatchObject({
+      command: 'h2',
+      symbol: 'SPX',
+      date: null,
+      from: null,
+      to: null,
+      all: true,
+      apply: true,
+    });
+  });
+
+  it('says what each of h2 and h2-days is in the usage, and what H2 refuses', () => {
+    expect(USAGE).toMatch(/h2-days --symbol SPX\|NDX --spots <dir>/);
+    expect(USAGE).toMatch(
+      /h2 --symbol SPX\|NDX \(--date D \| --all\) --spots <dir> \[--apply\]/,
+    );
+    // The H2 guard: both windows, a dry run too, because it calls UW and Schwab.
+    expect(USAGE).toMatch(
+      /Calls UW and Schwab's daily history,\s+even in a dry run, so it refuses both\s+windows/,
+    );
+    // The h4 refusal and the fence.
+    expect(USAGE).toMatch(/refuses a day that h4 has clipped/);
+    expect(USAGE).toMatch(/never overwrites a schwab row/);
+  });
+
   it('reads h5-days with no flag at all', () => {
     expect(parseHistoryArgs(['h5-days'])).toMatchObject({
       command: 'h5-days',
@@ -199,6 +265,85 @@ describe('parseHistoryArgs', () => {
       'h1 with a ticker',
       ['h1', '--symbol', 'SPX', '--ticker', 'SPY', '--date', '2026-05-12'],
       /h1 does not take --ticker/,
+    ],
+    [
+      'h2-days with no symbol',
+      ['h2-days', '--spots', 's'],
+      /h2-days needs --symbol SPX or NDX/,
+    ],
+    [
+      'h2-days with no spots folder',
+      ['h2-days', '--symbol', 'SPX'],
+      /h2-days needs --spots <dir>/,
+    ],
+    [
+      'h2-days with --apply',
+      ['h2-days', '--symbol', 'SPX', '--spots', 's', '--apply'],
+      /h2-days does not take --apply/,
+    ],
+    [
+      'h2-days with a date',
+      ['h2-days', '--symbol', 'SPX', '--spots', 's', '--date', '2026-07-22'],
+      /h2-days does not take --date/,
+    ],
+    [
+      'h2 with no symbol',
+      ['h2', '--all', '--spots', 's'],
+      /h2 needs --symbol SPX or NDX/,
+    ],
+    [
+      'h2 with no spots folder',
+      ['h2', '--symbol', 'SPX', '--all'],
+      /h2 needs --spots <dir>/,
+    ],
+    [
+      'h2 with neither a date nor --all',
+      ['h2', '--symbol', 'SPX', '--spots', 's'],
+      /h2 needs --date, or --all/,
+    ],
+    [
+      'h2 with --date and --all',
+      [
+        'h2',
+        '--symbol',
+        'SPX',
+        '--spots',
+        's',
+        '--date',
+        '2026-07-22',
+        '--all',
+      ],
+      /--date cannot be used with --all/,
+    ],
+    [
+      'h2 with a range',
+      [
+        'h2',
+        '--symbol',
+        'SPX',
+        '--spots',
+        's',
+        '--from',
+        '2026-07-22',
+        '--to',
+        '2026-07-23',
+      ],
+      /h2 does not take --from/,
+    ],
+    [
+      'h2 with a ticker',
+      ['h2', '--symbol', 'SPX', '--ticker', 'SPY', '--spots', 's', '--all'],
+      /h2 does not take --ticker/,
+    ],
+    [
+      'h2 with a spots folder that is a flag',
+      ['h2', '--symbol', 'SPX', '--all', '--spots', '--apply'],
+      /--spots needs a value/,
+    ],
+    [
+      'h1 with --all',
+      ['h1', '--symbol', 'SPX', '--date', '2026-11-12', '--all'],
+      /h1 does not take --all/,
     ],
     [
       'h5-days with --apply',

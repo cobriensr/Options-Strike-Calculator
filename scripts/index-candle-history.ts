@@ -9,6 +9,8 @@
  * (Phases 7-8). Plan: docs/superpowers/plans/2026-12-08-index-candles-history.md.
  *
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h1 --symbol SPX|NDX (--date D | --from D --to D) [--apply]
+ *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h2-days --symbol SPX|NDX --spots <dir>
+ *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h2 --symbol SPX|NDX (--date D | --all) --spots <dir> [--apply]
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h5-days
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h5 --ticker SPY|QQQ (--date D | --from D --to D) [--apply]
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts undo <manifest> [--apply]
@@ -23,6 +25,26 @@
  * `history-h1`, and writes nothing for a day Schwab's bars do not complete: the
  * day is listed with its missing, untrusted and halt minutes and the run ends
  * with exit 1. Clock times in its output are CT.
+ *
+ * `h2-days` and `h2` (scripts/_lib/index-candle-h2.ts) are about the days before
+ * 2026-10-12 whose regular bars the old live cron wrote (rows that no committed
+ * repair or refit manifest in the main checkout's docs/tmp/spx-candle-repair/
+ * inserted, made outside the 11-06 summer backfill's minute). `h2-days` lists
+ * those days with their live rows and whether `--spots <dir>` holds a usable
+ * `<SYMBOL>-<date>-spots.json` price file for each; it reads the database and
+ * the files only. `h2` rewrites each day (or the one `--date`) as UW's final
+ * ETF bars times ONE ratio fitted to that day's price file (SPX: the option-tape
+ * file, NDX: the parity file), `source = 'etf_fit'`, volume the ETF bar's, as
+ * writer `history-h2`. Only regular rows are written; a row that is already
+ * `schwab` is never overwritten, and a day whose rows are already as the fit
+ * makes them writes nothing, not even a backup. A day is skipped, with its rows
+ * left, when an h4 run stands on it, the fit gates fail (matched minutes,
+ * NDX scatter, distance from Schwab's close ratio), the regular-bar count is
+ * not the session's, the level check against Schwab's daily range fails, or UW
+ * sends an error, nothing or a cut-short day; the run goes on and ends with
+ * exit 1. It calls UW and Schwab's daily history (once for the range), a dry
+ * run included, so it is refused in both windows below, dry run or not. Clock
+ * times in its output are CT.
  *
  * `h5-days` and `h5` (scripts/_lib/etf-candle-refresh.ts) are about SPY and QQQ
  * bars in `etf_candles_1m` that were stored before their minute closed (the
@@ -54,22 +76,23 @@
  * it), then a NOTE line for runs that never committed.
  *
  * Guards, with no flag to lift them: no write 08:15-15:30 CT on a weekday (an
- * `h5` dry run is refused then too, for its UW calls), no
+ * `h2` or `h5` dry run is refused then too, for its UW calls), no
  * Schwab call on a weekday 7:00 AM-4:59 PM CT, or 8:00 AM-5:59 PM CT in
  * daylight time (13:00-22:59 UTC: the token is never refreshed while the
- * Schwab crons run), no date on or after the switch floor (the first
- * session the live cron wrote), and no date at all while there is no floor.
- * They are checked before a run and again before each day.
+ * Schwab crons run; `h2` makes its one Schwab call up front, so only its
+ * first check is against this window), no date on or after the switch floor
+ * (the first session the live cron wrote), and no date at all while there is
+ * no floor. They are checked before a run and again before each day.
  *
  * WARNING: .env.local points at the PRODUCTION Neon branch. Read the dry run
  * first.
  *
- * Environment: DATABASE_URL, for `h1`, `h5`, `h5-days` and `undo` (it is not
- * read for `changed-days`, which reads the manifests in the folder only). `h1`
- * also reads the Schwab login and the Redis it is kept in
+ * Environment: DATABASE_URL, for `h1`, `h2`, `h2-days`, `h5`, `h5-days` and
+ * `undo` (it is not read for `changed-days`, which reads the manifests in the
+ * folder only). `h1` also reads the Schwab login and the Redis it is kept in
  * (UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN, SCHWAB_CLIENT_ID,
- * SCHWAB_CLIENT_SECRET) when a day has no saved file. `h5` also needs
- * UW_API_KEY.
+ * SCHWAB_CLIENT_SECRET) when a day has no saved file, and `h2` always does. `h2`
+ * and `h5` also need UW_API_KEY.
  *
  * Exit codes: 0 done, 1 a day skipped or failed (or DATABASE_URL missing, or
  * the run aborted), 2 bad flags, 3 a guard refused. The code is set on
@@ -88,6 +111,7 @@ import {
 } from './_lib/backfill-cli.mjs';
 import { runH5, runH5Days } from './_lib/etf-candle-refresh.js';
 import { runH1 } from './_lib/index-candle-h1.js';
+import { runH2, runH2Days } from './_lib/index-candle-h2.js';
 import {
   USAGE,
   parseHistoryArgs,
@@ -127,6 +151,41 @@ async function runH1Command(args: HistoryArgs): Promise<number> {
   });
   // The per-day report of a run that ended with a failed day is output too.
   print(lines, exitCode === EXIT_OK || exitCode === EXIT_FAILED);
+  return exitCode;
+}
+
+async function runH2Command(args: HistoryArgs): Promise<number> {
+  if (!databaseUrl) {
+    console.error('Missing DATABASE_URL (run with --env-file=.env.local)');
+    return EXIT_FAILED;
+  }
+  if (!uwKey) {
+    console.error('Missing UW_API_KEY (run with --env-file=.env.local)');
+    return EXIT_FAILED;
+  }
+  // The parser guarantees a symbol, a spots folder, and --date or --all.
+  const { exitCode, lines } = await runH2(neon(databaseUrl), {
+    symbol: args.symbol as StoredSymbol,
+    date: args.all ? null : args.date,
+    spotsDir: args.spots as string,
+    apply: args.apply,
+    apiKey: uwKey,
+  });
+  // The per-day report of a run that ended with a skipped or failed day is output too.
+  print(lines, exitCode === EXIT_OK || exitCode === EXIT_FAILED);
+  return exitCode;
+}
+
+async function runH2DaysCommand(args: HistoryArgs): Promise<number> {
+  if (!databaseUrl) {
+    console.error('Missing DATABASE_URL (run with --env-file=.env.local)');
+    return EXIT_FAILED;
+  }
+  const { exitCode, lines } = await runH2Days(neon(databaseUrl), {
+    symbol: args.symbol as StoredSymbol,
+    spotsDir: args.spots as string,
+  });
+  print(lines, true);
   return exitCode;
 }
 
@@ -196,6 +255,10 @@ async function main(): Promise<number> {
     switch (args.command) {
       case 'h1':
         return await runH1Command(args);
+      case 'h2-days':
+        return await runH2DaysCommand(args);
+      case 'h2':
+        return await runH2Command(args);
       case 'h5-days':
         return await runH5DaysCommand();
       case 'h5':
