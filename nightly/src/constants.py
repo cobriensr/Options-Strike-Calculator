@@ -63,12 +63,12 @@ ENRICH_DAY_BUDGET_SECONDS = 900
 ENRICH_MAX_DAY_FAILURES = 3
 # A pass is unpriced when it wrote nothing and tagged at least this many rows. Rows tagged,
 # not rows selected: tagging marks a fire examined and locks it out of the work set. A
-# broken chain id hits every fire, and a lottery day has thousands. Under the causal exit rule a
-# fire with no signal is held to the close and priced, so one ends undefined only with no chain,
-# no usable entry or no usable quote, which is rare: 20 in a row with nothing priced is a break,
-# not luck. A day
-# re-listed for a few leftover fires stays under it; one re-listed for hundreds of them (the
-# inversion pass after another writer priced the rest) is not judged by it.
+# broken chain id hits every fire, and a lottery day has thousands. Under the causal exit rule
+# a fire with no signal is held to the close and priced, so one ends undefined only with no
+# chain, no usable entry or no usable quote, which is rare: 20 in a row with nothing priced is
+# a break, not luck. A day re-listed for a few leftover fires stays under it; one re-listed
+# for hundreds of them (the inversion pass after another writer priced the rest) is not
+# judged by it.
 ENRICH_UNPRICED_FLOOR = 20
 # The interval-ba-tape step (spec 2026-11-24-interval-ba-rebuild-design.md, section 6.6). Its tape
 # days land in a directory of its own, because `open_reader` empties the one it is given; DuckDB

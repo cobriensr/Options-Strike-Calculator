@@ -130,7 +130,7 @@ FILL_STAMP = (
 )
 
 
-def minute(m: int) -> datetime:
+def minute(m: float) -> datetime:
     return ENTRY + timedelta(minutes=m)
 
 
@@ -1558,10 +1558,6 @@ def test_the_pass_reads_exit_settings_when_it_runs(
     assert write.rows == [(1, pytest.approx(95.0), 'fulltape', 2)]
 
 
-def at_minute(m: float) -> datetime:
-    return ENTRY + timedelta(minutes=m)
-
-
 # What the pass hands the rule as the trigger, the entry and the insert time.
 # Every row is a TSLA fire on rising_then_falling_flow under the default
 # settings, against prints that climb 0.05 a minute from minute 1 (the bid is
@@ -1599,9 +1595,9 @@ def test_the_trigger_the_entry_and_the_insert_time_reach_the_rule_in_their_place
             flow_fire_row(
                 1,
                 TSLA,
-                trigger=at_minute(trigger),
-                entry=at_minute(entry),
-                inserted_at=at_minute(inserted),
+                trigger=minute(trigger),
+                entry=minute(entry),
+                inserted_at=minute(inserted),
             )
         ],
         flow={('TSLA', 'C'): rising_then_falling_flow()},
@@ -1622,7 +1618,7 @@ def test_an_entry_after_the_last_quote_is_not_priced_by_an_earlier_one(
     # bid. A pass that read the trigger as the entry would find the quotes.
     rows = [
         {
-            'executed_at': at_minute(m),
+            'executed_at': minute(m),
             'option_chain_id': TSLA,
             'price': 1.0 + 0.05 * m,
             'canceled': False,
@@ -1636,7 +1632,7 @@ def test_an_entry_after_the_last_quote_is_not_priced_by_an_earlier_one(
     lottery.configure_archive(archive, 'fulltape')
     db = make_db(
         flow_fires=[
-            flow_fire_row(1, TSLA, trigger=at_minute(0), entry=at_minute(3))
+            flow_fire_row(1, TSLA, trigger=minute(0), entry=minute(3))
         ],
         flow={('TSLA', 'C'): rising_then_falling_flow()},
     )

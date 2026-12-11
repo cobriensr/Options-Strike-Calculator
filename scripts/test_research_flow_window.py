@@ -4,7 +4,7 @@ enrich_lottery_outcomes.load_matched_flow, not its own copy of the query.
 flow_inversion_timing.py once carried the query inline with
 `+ INTERVAL '1 day'`: a calendar day in the session zone, 23 or 25 hours
 across a DST change, while the enrich script's loader (and its work-date
-EXISTS) count exactly 24. Going through the loader keeps the research on the
+flow probe) count exactly 24. Going through the loader keeps the research on the
 same window the enrichment writes its values from.
 
 The script is driven for one day with Neon faked at the module boundary
