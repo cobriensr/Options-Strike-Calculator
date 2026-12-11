@@ -11,17 +11,24 @@
  * NOT write lottery_ticker_stats, which still drives Q1/Q2 suppression
  * (lottery-suppression.ts) and the inversion score bonus
  * (lottery-inversion-bonus.ts). The live table was frozen on 2026-06-17,
- * when the local nightly stopped. Two reasons to hold:
- *   - The cutoffs and quintiles were tuned on parquet NBBO-mid inversion.
- *     The live realized_flow_inversion_pct used to come from UW's synthetic
- *     per-minute mid, and that parity was never verified. It now comes from
- *     the nightly Full Tape pass, a night after the session, and each row
- *     records its source in inversion_source.
- *   - The inputs were empty from late June until enrichment resumed
- *     (docs/superpowers/specs/lottery-enrichment-starvation-2026-10-02.md),
- *     so an early refit would clear every quintile and switch suppression
- *     off. writeLiveTickerStats refuses any write that would clear more
- *     live quintiles than it keeps or re-fits.
+ * when the local nightly stopped. Why it stays a report:
+ *   - The refit counts only `inversion_version` 2 values, the causal rollover
+ *     exit sold at the bid (`readTickerWindowCounts` in
+ *     api/_lib/lottery-ticker-refit.ts). Values of the old hindsight rule
+ *     (version 1) are left out, so a ticker has counts only for the days the
+ *     nightly pass has redone. A ticker with fewer than 10 resolved fires in
+ *     a window gets no bound there, and thin inputs clear quintiles and
+ *     switch suppression off for those tickers. The same happened while
+ *     the inputs were empty, from late June until enrichment resumed
+ *     (docs/superpowers/specs/lottery-enrichment-starvation-2026-10-02.md).
+ *     writeLiveTickerStats refuses any write that would clear more live
+ *     quintiles than it keeps or re-fits.
+ *   - The values come only from the nightly Full Tape pass, a night after
+ *     the session (see Schedule below). Each row records its source in
+ *     inversion_source and its rule in inversion_version.
+ *   - It stays a report until the owner decides to switch it on: Phase 3 of
+ *     docs/superpowers/plans/2026-12-09-lottery-exit-fix.md, which runs only
+ *     after the recompute of Phase 2 is checked.
  *
  * Where to inspect a run: the cron metadata (Axiom `refit-lottery-ticker-
  * stats` events and the HTTP response) carries the coverage and the diff

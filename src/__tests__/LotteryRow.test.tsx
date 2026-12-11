@@ -941,7 +941,7 @@ describe('LotteryRow: flow-inversion tooltip', () => {
   it('gives the study averages against holding to the close, and says it has not beaten holding', () => {
     // The shape, not the numbers: they are the study's, and move with it.
     expect(tooltip).toMatch(
-      /On [\d,]+ alerts from September to December 2026 it averaged [−-]?\d+\.\d%, against [−-]?\d+\.\d% for holding to the close\./,
+      /On the first alert of each contract each day, [\d,]+ in all from September to December 2026, it averaged [−-]?\d+\.\d%, against [−-]?\d+\.\d% for holding to the close\./,
     );
     expect(tooltip).toContain('So far it has not beaten holding.');
   });
