@@ -1655,6 +1655,203 @@ describe('runH5, a re-run', () => {
   });
 });
 
+// ── runH5: a run that never committed ──────────────────────
+
+describe('runH5, a run killed before its commit', () => {
+  /** A first run whose rows land and whose commit cannot be written. Returns its manifest's path. */
+  async function strandTheDay(): Promise<string> {
+    await seedScenario();
+    mocks.failWrite = /\.manifest\.json\.tmp$/;
+    const first = await runH5(sql, RUN);
+    mocks.failWrite = null;
+    expect(first.exitCode).toBe(1);
+    expect(manifests()).toHaveLength(1);
+    expect(readManifest(manifests()[0] as string).committed).toBe(false);
+    return manifestPath(manifests()[0] as string);
+  }
+
+  it.each([true, false])(
+    'reports the re-run of the day as stranded, with the manifest and its undo, exit 1, and writes nothing (apply %s)',
+    async (apply) => {
+      const file = await strandTheDay();
+      const left = await footprint();
+      at('2026-12-12T16:05:00Z');
+
+      const out = await runH5(sql, { ...RUN, apply });
+
+      expect(out.exitCode).toBe(1);
+      expect(text(out)).toContain('SPY 2026-10-13: nothing to write');
+      expect(text(out)).toContain(
+        'SPY 2026-10-13: STRANDED: a run of this day never committed and was not undone, so it may have written',
+      );
+      expect(text(out)).toContain(
+        `manifest ${file} is not committed. Undo the day with: undo ${file} --apply`,
+      );
+      expect(text(out)).toContain(
+        'SPY h5 2026-10-13 to 2026-10-13: 1 day(s): ' +
+          (apply ? '0 written' : '0 would write') +
+          ', 0 unchanged, 0 failed, 1 stranded',
+      );
+      expect(await footprint()).toEqual(left);
+    },
+  );
+
+  it('is clean after the manifest is undone and the day run again, and a third run says nothing to write', async () => {
+    const file = await strandTheDay();
+    expect((await runUndo(sql, file, { apply: true })).exitCode).toBe(0);
+    at('2026-12-12T16:05:00Z');
+
+    const again = await runH5(sql, RUN);
+    expect(again.exitCode).toBe(0);
+    expect(text(again)).toContain('wrote 3 ETF bar(s)');
+
+    at('2026-12-12T16:10:00Z');
+    const third = await runH5(sql, RUN);
+    expect(third.exitCode).toBe(0);
+    expect(text(third)).toContain('nothing to write');
+    expect(text(third)).not.toContain('STRANDED');
+    expect(manifests()).toHaveLength(2);
+  });
+
+  it('does not call the day stranded after a rejected write, a re-run that writes and commits, and a third run', async () => {
+    await seedScenario();
+    await pg.query(
+      'ALTER TABLE index_candles_1m ADD CONSTRAINT reject_volume CHECK (volume <> 1100) NOT VALID',
+    );
+    expect((await runH5(sql, RUN)).exitCode).toBe(1);
+    await pg.query(
+      'ALTER TABLE index_candles_1m DROP CONSTRAINT reject_volume',
+    );
+
+    at('2026-12-12T16:05:00Z');
+    const second = await runH5(sql, RUN);
+    expect(second.exitCode).toBe(0);
+    expect(text(second)).toContain('SPY 2026-10-13: wrote ');
+
+    at('2026-12-12T16:10:00Z');
+    const third = await runH5(sql, RUN);
+    expect(third.exitCode).toBe(0);
+    expect(text(third)).toContain('nothing to write');
+    expect(text(third)).not.toContain('STRANDED');
+    expect(manifests()).toHaveLength(2);
+  });
+
+  it('ends with exit 1, not 3, when a guard stops the run after a stranded day: the stop does not hide it', async () => {
+    const file = await strandTheDay();
+    await seedScenario(DAY2);
+    // Floor reads: before the run, before day 1, before day 2.
+    let reads = 0;
+    const moving = Object.assign(
+      (strings: TemplateStringsArray, ...params: unknown[]) => {
+        if (strings.join('').includes('MIN(date)') && ++reads >= 3) {
+          return Promise.resolve([{ floor: DAY2 }]);
+        }
+        return (sql as unknown as (...a: unknown[]) => unknown)(
+          strings,
+          ...params,
+        );
+      },
+      sql,
+    ) as unknown as Sql;
+    at('2026-12-12T16:05:00Z');
+
+    const out = await runH5(moving, {
+      ...RUN,
+      from: DAY,
+      to: DAY2,
+      apply: false,
+    });
+
+    expect(out.exitCode).toBe(1);
+    expect(text(out)).toContain(`undo ${file} --apply`);
+    expect(text(out)).toMatch(/Stopped before 2026-10-14: Refusing 2026-10-14/);
+  });
+
+  it('finds the run by the index symbol: a QQQ day is stranded under NDX', async () => {
+    await seedEtf(DAY, { ticker: 'QQQ', partial: [10] });
+    await seedIndex(DAY, { symbol: 'NDX' });
+    setUw('QQQ', DAY, uwDay(DAY, { extra: uwOutside(DAY) }));
+    const qqq = { ...RUN, ticker: 'QQQ' } as const;
+    mocks.failWrite = /\.manifest\.json\.tmp$/;
+    expect((await runH5(sql, qqq)).exitCode).toBe(1);
+    mocks.failWrite = null;
+    expect(readManifest(manifests()[0] as string).symbol).toBe('NDX');
+
+    at('2026-12-12T16:05:00Z');
+    const out = await runH5(sql, qqq);
+
+    expect(out.exitCode).toBe(1);
+    expect(text(out)).toContain('QQQ 2026-10-13: STRANDED');
+    // Another symbol's day is not.
+    await seedEtf(DAY2, { ticker: 'SPY' });
+    setUw('SPY', DAY2, uwDay(DAY2, { extra: uwOutside(DAY2) }));
+    const other = await runH5(sql, { ...RUN, from: DAY2, to: DAY2 });
+    expect(text(other)).not.toContain('STRANDED');
+  });
+
+  it('fails the day, naming the file, when a manifest cannot be read to look for a stranded run', async () => {
+    await seedScenario();
+    expect((await runH5(sql, RUN)).exitCode).toBe(0);
+    writeFileSync(
+      path.join(historyDir(), 'torn.manifest.json'),
+      '{"version":1,',
+    );
+
+    const out = await runH5(sql, RUN);
+
+    expect(out.exitCode).toBe(1);
+    expect(text(out)).toContain('FAILED, the manifests could not be read');
+    expect(text(out)).toContain('torn.manifest.json is not valid JSON');
+    expect(text(out)).toContain('0 unchanged, 1 failed');
+  });
+});
+
+describe('runH5, printing as it goes', () => {
+  it('hands every line of a finished run to emit once, in the order of the result', async () => {
+    await seedScenario(DAY);
+    await seedScenario(DAY2);
+    const emitted: string[] = [];
+
+    const out = await runH5(sql, {
+      ...RUN,
+      from: DAY,
+      to: DAY2,
+      emit: (batch) => emitted.push(...batch),
+    });
+
+    expect(out.exitCode).toBe(0);
+    expect(emitted).toEqual(out.lines);
+  });
+
+  it('has printed day 1 when a guard stops the run before day 2, and leaves the stop to the result', async () => {
+    await seedScenario(DAY);
+    await seedScenario(DAY2);
+    const emitted: string[] = [];
+    at('2026-12-09T13:59:00Z'); // 07:59 CT, Wednesday: before the market window
+    // The first day's commit is its last write: the clock reaches 09:00 CT there.
+    mocks.onWrite = (file) => {
+      if (file.endsWith('.manifest.json.tmp')) {
+        vi.setSystemTime(new Date('2026-12-09T15:00:00Z'));
+      }
+    };
+
+    const out = await runH5(sql, {
+      ...RUN,
+      from: DAY,
+      to: DAY2,
+      emit: (batch) => emitted.push(...batch),
+    });
+
+    expect(out.exitCode).toBe(3);
+    expect(emitted.join('\n')).toContain('SPY 2026-10-13: wrote 3 ETF bar(s)');
+    expect(out.lines.slice(0, emitted.length)).toEqual(emitted);
+    expect(emitted.join('\n')).not.toContain('Stopped before');
+    expect(out.lines.slice(emitted.length).join('\n')).toContain(
+      'Stopped before 2026-10-14',
+    );
+  });
+});
+
 // ── runH5: the guards ──────────────────────────────────────
 
 describe('runH5, the guards', () => {

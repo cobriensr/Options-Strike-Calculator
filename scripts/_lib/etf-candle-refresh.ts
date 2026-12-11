@@ -87,8 +87,12 @@ import {
   commitManifest,
   historyBackupDir,
   historyGuard,
+  runLog,
   stoppedResult,
+  strandedCheck,
+  strandedTail,
   type CommandResult,
+  type EmitLines,
 } from './index-candle-history.js';
 
 type Sql = NeonQueryFunction<false, false>;
@@ -421,7 +425,12 @@ async function planH5Day(
 
 // ── The command ────────────────────────────────────────────
 
-type DayStatus = 'would-write' | 'written' | 'unchanged' | 'failed';
+type DayStatus =
+  | 'would-write'
+  | 'written'
+  | 'unchanged'
+  | 'stranded'
+  | 'failed';
 
 interface DayResult {
   status: DayStatus;
@@ -471,11 +480,16 @@ async function runDay(input: DayInput): Promise<DayResult> {
   const etfCounts = `(${plan.added} added, ${plan.replaced} replaced), ${plan.unchanged} unchanged`;
 
   if (plan.upserts.length === 0 && plan.indexUpdates.length === 0) {
+    // Nothing to write is also what a day looks like after a run wrote it and
+    // died before its commit: look for that run (its manifest names the index
+    // symbol, not the ETF).
+    const stranded = await strandedCheck('h5', symbol, day, head);
     return {
-      status: 'unchanged',
+      status: stranded.status === 'clear' ? 'unchanged' : stranded.status,
       lines: [
         `${head}: nothing to write (${plan.unchanged} ETF bar(s) already final, ${symbol} volumes already match)`,
         ...extra,
+        ...stranded.lines,
       ],
     };
   }
@@ -561,6 +575,8 @@ export interface H5Options {
   apply: boolean;
   /** The UW key, which the CLI reads from `UW_API_KEY`. */
   apiKey: string;
+  /** Takes each day's lines as the day finishes, then the summary (see `runLog`). */
+  emit?: EmitLines;
 }
 
 /** The trading days of the range, or the reason there are none. */
@@ -586,14 +602,22 @@ function daysOf(
  * (`stoppedResult`), so the stop does not hide it. A range with no trading day
  * is exit 2, before any guard. One day's failure (a UW error, a capped, empty
  * or regular-session-less answer, a rejected write) is listed and the run goes
- * on: exit 1 at the end. Never rejects for a day. A floor read rejected before
- * a day ends the run with exit 1, the lines so far, the reason and the days not
- * run; one rejected before the run starts propagates (nothing was done yet, and
- * the CLI ends with exit 1).
+ * on: exit 1 at the end. A day that plans nothing to write looks for a stranded
+ * run of its own (`strandedCheck`: an h5 manifest of the index symbol and day
+ * that never committed and was not undone, with no later one): it is named with
+ * the manifest and its undo, counts as bad, and the run ends with exit 1, dry
+ * run or not. Never rejects for a day. A floor read rejected before a day ends
+ * the run with exit 1, the lines so far, the reason and the days not run; one
+ * rejected before the run starts propagates (nothing was done yet, and the CLI
+ * ends with exit 1).
+ *
+ * With `emit`, each day's lines and then the summary are handed to it as soon
+ * as they are final (`runLog`); the returned `lines` hold all of them, and a
+ * refusal or a stop after them.
  */
 export async function runH5(
   sql: Sql,
-  { ticker, from, to, apply, apiKey }: H5Options,
+  { ticker, from, to, apply, apiKey, emit }: H5Options,
 ): Promise<CommandResult> {
   const range = daysOf(from, to);
   if ('problem' in range) {
@@ -610,11 +634,12 @@ export async function runH5(
 
   const symbol = indexSymbolOf(ticker);
   const waitForSlot = createRequestThrottle(UW_REQUESTS_PER_MINUTE);
-  const lines: string[] = [];
+  const { lines, report } = runLog(emit);
   const counts: Record<DayStatus, number> = {
     'would-write': 0,
     written: 0,
     unchanged: 0,
+    stranded: 0,
     failed: 0,
   };
   for (const [i, day] of days.entries()) {
@@ -643,7 +668,7 @@ export async function runH5(
           `Stopped before ${day}: ${stop}`,
           `Not run: ${days.slice(i).join(', ')}`,
         ],
-        counts.failed,
+        counts.failed + counts.stranded,
       );
     }
 
@@ -658,18 +683,22 @@ export async function runH5(
       };
     }
     counts[result.status]++;
-    lines.push(...result.lines);
+    // Printed now, not when the run returns: a run that is killed part-way has
+    // already shown every day it finished, manifest included.
+    report(result.lines);
   }
 
-  lines.push(
+  report([
     `${ticker} h5 ${days[0]} to ${days.at(-1)}: ${days.length} day(s): ` +
       (apply
         ? `${counts.written} written, ${counts.unchanged} unchanged`
         : `${counts['would-write']} would write, ${counts.unchanged} unchanged`) +
-      `, ${counts.failed} failed`,
-  );
-  if (!apply) {
-    lines.push('DRY RUN: nothing written. Re-run with --apply to write.');
-  }
-  return { exitCode: counts.failed > 0 ? EXIT_FAILED : EXIT_OK, lines };
+      `, ${counts.failed} failed` +
+      strandedTail(counts.stranded),
+    ...(apply
+      ? []
+      : ['DRY RUN: nothing written. Re-run with --apply to write.']),
+  ]);
+  const bad = counts.failed + counts.stranded;
+  return { exitCode: bad > 0 ? EXIT_FAILED : EXIT_OK, lines };
 }

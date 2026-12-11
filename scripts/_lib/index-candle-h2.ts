@@ -79,9 +79,13 @@ import {
   commitManifest,
   historyBackupDir,
   historyGuard,
+  runLog,
   standingRuns,
   stoppedResult,
+  strandedCheck,
+  strandedTail,
   type CommandResult,
+  type EmitLines,
   type StandingRun,
 } from './index-candle-history.js';
 import {
@@ -389,7 +393,13 @@ function clipReason(standing: readonly StandingRun[]): string {
 
 // ── The command ────────────────────────────────────────────
 
-type DayStatus = 'would-write' | 'written' | 'unchanged' | 'skipped' | 'failed';
+type DayStatus =
+  | 'would-write'
+  | 'written'
+  | 'unchanged'
+  | 'skipped'
+  | 'stranded'
+  | 'failed';
 
 interface DayResult {
   status: DayStatus;
@@ -507,9 +517,16 @@ async function runDay(input: DayInput): Promise<DayResult> {
   const { changed, manifestFields, detail, extra } = outcome.prepared;
 
   if (changed.length === 0) {
+    // Nothing to write is also what a day looks like after a run wrote it and
+    // died before its commit: look for that run.
+    const stranded = await strandedCheck('h2', symbol, day, head);
     return {
-      status: 'unchanged',
-      lines: [`${head}: nothing to write (${detail})`, ...extra],
+      status: stranded.status === 'clear' ? 'unchanged' : stranded.status,
+      lines: [
+        `${head}: nothing to write (${detail})`,
+        ...extra,
+        ...stranded.lines,
+      ],
     };
   }
   if (!apply) {
@@ -577,6 +594,8 @@ export interface H2Options {
   apply: boolean;
   /** The UW API key. */
   apiKey: string;
+  /** Takes each day's lines as the day finishes, then the summary (see `runLog`). */
+  emit?: EmitLines;
 }
 
 /** Why `date` is not a day `h2Days` lists. */
@@ -601,15 +620,24 @@ function notAnH2Day(symbol: string, date: string): string {
  * refusal ending the run with the days before it kept and the rest listed as
  * not run: exit 3, or exit 1 when a day before it was skipped or failed
  * (`stoppedResult`), so the stop does not hide it. One day's skip or failure is
- * listed and the run goes on: exit 1 at the end. Never rejects for a day. A
- * floor read rejected before a day ends the run with exit 1, the lines so far, the reason and the days not run; one
- * rejected before the run starts, an unreadable manifest folder, and a git that
- * cannot name the checkout propagate (nothing was done yet; the CLI ends with
- * exit 1). Missing Schwab or Redis settings are exit 1 with nothing run.
+ * listed and the run goes on: exit 1 at the end. A day with nothing to write
+ * looks for a stranded run of its own (`strandedCheck`: an h2 manifest of the
+ * day that never committed and was not undone, with no later one): it is named
+ * with the manifest and its undo, counts as bad, and the run ends with exit 1,
+ * dry run or not. Never rejects for a day. A floor read rejected before a day
+ * ends the run with exit 1, the lines so far, the reason and the days not run;
+ * one rejected before the run starts, an unreadable manifest folder, and a git
+ * that cannot name the checkout propagate (nothing was done yet; the CLI ends
+ * with exit 1). Missing Schwab or Redis settings are exit 1 with nothing run.
+ *
+ * With `emit`, each day's lines and then the summary are handed to it as soon
+ * as they are final (`runLog`); the returned `lines` hold all of them, and a
+ * refusal, a failure to start or a stop after them (or in their place), which
+ * are not emitted.
  */
 export async function runH2(
   sql: Sql,
-  { symbol, date, spotsDir, apply, apiKey }: H2Options,
+  { symbol, date, spotsDir, apply, apiKey, emit }: H2Options,
 ): Promise<CommandResult> {
   // The clock comes first: a run in market hours or the Schwab crons' window is
   // refused before the database, the manifest folder or git is touched, so
@@ -635,13 +663,12 @@ export async function runH2(
   }
   const first = days[0];
   const last = days.at(-1);
+  const { lines, report } = runLog(emit);
   if (first === undefined || last === undefined) {
-    return {
-      exitCode: EXIT_OK,
-      lines: [
-        `${symbol} h2: no day before ${H1_FIRST_DAY} holds a live regular row, nothing to do`,
-      ],
-    };
+    report([
+      `${symbol} h2: no day before ${H1_FIRST_DAY} holds a live regular row, nothing to do`,
+    ]);
+    return { exitCode: EXIT_OK, lines };
   }
 
   const floorRefusal = checkDates(days, await readSwitchFloor(sql));
@@ -671,12 +698,12 @@ export async function runH2(
   );
   const waitForSlot = createRequestThrottle(UW_REQUESTS_PER_MINUTE);
 
-  const lines: string[] = [];
   const counts: Record<DayStatus, number> = {
     'would-write': 0,
     written: 0,
     unchanged: 0,
     skipped: 0,
+    stranded: 0,
     failed: 0,
   };
   for (const [i, day] of days.entries()) {
@@ -706,7 +733,7 @@ export async function runH2(
           `Stopped before ${day}: ${stop}`,
           `Not run: ${days.slice(i).join(', ')}`,
         ],
-        counts.skipped + counts.failed,
+        counts.skipped + counts.stranded + counts.failed,
       );
     }
 
@@ -722,19 +749,22 @@ export async function runH2(
       apply,
     });
     counts[result.status]++;
-    lines.push(...result.lines);
+    // Printed now, not when the run returns: a run that is killed part-way has
+    // already shown every day it finished, manifest included.
+    report(result.lines);
   }
 
-  const bad = counts.skipped + counts.failed;
-  lines.push(
+  const bad = counts.skipped + counts.stranded + counts.failed;
+  report([
     `${symbol} h2 ${first} to ${last}: ${days.length} day(s): ` +
       (apply
         ? `${counts.written} written, ${counts.unchanged} unchanged`
         : `${counts['would-write']} would write, ${counts.unchanged} unchanged`) +
-      `, ${counts.skipped} skipped, ${counts.failed} failed`,
-  );
-  if (!apply) {
-    lines.push('DRY RUN: nothing written. Re-run with --apply to write.');
-  }
+      `, ${counts.skipped} skipped, ${counts.failed} failed` +
+      strandedTail(counts.stranded),
+    ...(apply
+      ? []
+      : ['DRY RUN: nothing written. Re-run with --apply to write.']),
+  ]);
   return { exitCode: bad > 0 ? EXIT_FAILED : EXIT_OK, lines };
 }
