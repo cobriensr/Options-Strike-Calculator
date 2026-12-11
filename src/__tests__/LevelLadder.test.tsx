@@ -165,6 +165,22 @@ function renderLadder(over: Partial<ComponentProps<typeof LevelLadder>> = {}) {
   );
 }
 
+/**
+ * The same ladder as `renderLadder` makes, for `rerender`. The component is
+ * memoized, so a changed `quotesFetchedAt` is what makes it read the hook
+ * again.
+ */
+const ladderElement = (quotesFetchedAt: number) => (
+  <LevelLadder
+    marketOpen
+    isOwner
+    spxSpot={SPOT}
+    allDeltas={DELTAS}
+    quotesFetchedAt={quotesFetchedAt}
+    session="regular"
+  />
+);
+
 /** An ISO stamp `seconds` before the test clock. */
 const secondsAgo = (seconds: number) =>
   new Date(NOW - seconds * 1000).toISOString();
@@ -209,6 +225,7 @@ function positions(over: Partial<UseOpenShortStrikesResult> = {}) {
     source: null,
     fetchTime: null,
     unavailable: false,
+    refreshed: false,
     refresh,
     ...over,
   });
@@ -892,19 +909,8 @@ describe('<LevelLadder> open positions', () => {
       expect(region).toBeEmptyDOMElement();
       expect(region).not.toHaveAttribute('class');
 
-      // The ladder is memoized: a changed prop makes it read the hook again.
-      const again = (quotesFetchedAt: number) => (
-        <LevelLadder
-          marketOpen
-          isOwner
-          spxSpot={SPOT}
-          allDeltas={DELTAS}
-          quotesFetchedAt={quotesFetchedAt}
-          session="regular"
-        />
-      );
       positions({ ...good, unavailable: true });
-      rerender(again(NOW - 4_000));
+      rerender(ladderElement(NOW - 4_000));
       expect(screen.getByRole('status')).toBe(region);
       expect(region).toHaveTextContent(UNAVAILABLE);
       expect(screen.getByTestId('level-ladder-positions-unavailable')).toBe(
@@ -913,7 +919,7 @@ describe('<LevelLadder> open positions', () => {
 
       // And back: a good read empties the same region.
       positions(good);
-      rerender(again(NOW - 3_000));
+      rerender(ladderElement(NOW - 3_000));
       expect(screen.getByRole('status')).toBe(region);
       expect(region).toBeEmptyDOMElement();
     });
@@ -984,6 +990,133 @@ describe('<LevelLadder> open positions', () => {
     });
   });
 
+  // The hook's `refreshed` says the press was read and checked. Re-reading a
+  // CSV usually finds the same legs, so the button is the one place that shows
+  // it.
+  describe('the confirmation after a press', () => {
+    const CHECKED = 'Positions checked';
+    const REFRESH = 'Refresh positions';
+
+    /** The label a sighted user reads: the span that is not aria-hidden. */
+    const visibleLabel = (button: HTMLElement) =>
+      button.querySelector(':scope > span:not([aria-hidden="true"])');
+
+    it('reads "Positions checked" while refreshed, then "Refresh positions" again', () => {
+      positions({ refreshed: true });
+      const { rerender } = renderLadder();
+      const button = screen.getByRole('button', { name: CHECKED });
+      expect(visibleLabel(button)).toHaveTextContent(CHECKED);
+      expect(screen.queryByRole('button', { name: REFRESH })).toBeNull();
+
+      positions({ refreshed: false });
+      rerender(ladderElement(NOW - 4_000));
+      expect(screen.getByRole('button', { name: REFRESH })).toBe(button);
+      expect(visibleLabel(button)).toHaveTextContent(REFRESH);
+      expect(screen.queryByRole('button', { name: CHECKED })).toBeNull();
+    });
+
+    it('is the same button node in both states, so keyboard focus survives the swap', () => {
+      const { rerender } = renderLadder();
+      const button = screen.getByRole('button', { name: REFRESH });
+      button.focus();
+      expect(button).toHaveFocus();
+
+      positions({ refreshed: true });
+      rerender(ladderElement(NOW - 4_000));
+      expect(screen.getByRole('button', { name: CHECKED })).toBe(button);
+      expect(button).toHaveFocus();
+    });
+
+    it('names the button by its visible text, with no aria-label', () => {
+      positions({ refreshed: true });
+      renderLadder();
+      const button = screen.getByRole('button', { name: CHECKED });
+      expect(button).not.toHaveAttribute('aria-label');
+      expect(button).not.toHaveAttribute('aria-labelledby');
+    });
+
+    it('stays pressable while it reads "Positions checked"', async () => {
+      const user = userEvent.setup();
+      positions({ refreshed: true });
+      renderLadder();
+      const button = screen.getByRole('button', { name: CHECKED });
+      expect(button).toBeEnabled();
+      await user.click(button);
+      expect(refresh).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['refreshed', { refreshed: true }],
+      ['not refreshed', { refreshed: false }],
+    ])(
+      'holds both labels in one grid cell when %s, so its size does not change',
+      (_state, over) => {
+        positions(over);
+        renderLadder();
+        const button = screen.getByRole('button', {
+          name: over.refreshed ? CHECKED : REFRESH,
+        });
+        expect(button).toHaveClass('grid');
+        const labels = [...button.querySelectorAll(':scope > span')];
+        expect(labels.map((l) => l.textContent)).toEqual([REFRESH, CHECKED]);
+        for (const label of labels) {
+          expect(label).toHaveClass('col-start-1', 'row-start-1');
+        }
+        // The one that is not showing keeps its width and nothing else: hidden
+        // from the eye and from the accessibility tree.
+        const hidden = labels.filter(
+          (l) => l.getAttribute('aria-hidden') === 'true',
+        );
+        expect(hidden).toHaveLength(1);
+        expect(hidden[0]).toHaveClass('invisible');
+        expect(hidden[0]).toHaveTextContent(over.refreshed ? REFRESH : CHECKED);
+        // And the one that is showing is neither.
+        const showing = labels.filter((l) => !hidden.includes(l));
+        expect(showing).toHaveLength(1);
+        expect(showing[0]).not.toHaveClass('invisible');
+        expect(showing[0]).toHaveTextContent(
+          over.refreshed ? CHECKED : REFRESH,
+        );
+      },
+    );
+
+    describe('for a screen reader', () => {
+      it('puts "Positions checked" in the status region that is already there, not in a second one', () => {
+        const good: Partial<UseOpenShortStrikesResult> = {
+          strikes: OPEN,
+          source: 'paperMoney',
+          fetchTime: '10:15',
+        };
+        positions(good);
+        const { container, rerender } = renderLadder();
+        const region = screen.getByRole('status');
+        expect(region).toBeEmptyDOMElement();
+
+        positions({ ...good, refreshed: true });
+        rerender(ladderElement(NOW - 4_000));
+        expect(screen.getByRole('status')).toBe(region);
+        const text = within(region).getByText(CHECKED);
+        expect(text).toHaveClass('sr-only');
+        // One live region for the whole ladder, so no second announcement.
+        expect(screen.getAllByRole('status')).toHaveLength(1);
+        expect(container.querySelectorAll('[aria-live]')).toHaveLength(1);
+
+        positions(good);
+        rerender(ladderElement(NOW - 3_000));
+        expect(screen.getByRole('status')).toBe(region);
+        expect(region).toBeEmptyDOMElement();
+      });
+
+      it('holds nothing in the region before a press', () => {
+        positions({ strikes: OPEN, source: 'schwab', fetchTime: '10:31' });
+        renderLadder();
+        const region = screen.getByRole('status');
+        expect(region).toBeEmptyDOMElement();
+        expect(within(region).queryByText(CHECKED)).toBeNull();
+      });
+    });
+  });
+
   describe.each([
     [
       'a guest',
@@ -1004,6 +1137,7 @@ describe('<LevelLadder> open positions', () => {
         source: 'schwab',
         fetchTime: '10:31',
         unavailable: true,
+        refreshed: true,
       });
     });
 
@@ -1034,6 +1168,8 @@ describe('<LevelLadder> open positions', () => {
       expect(screen.queryByText(UNAVAILABLE)).toBeNull();
       expect(refreshButton()).toBeNull();
       expect(screen.queryByRole('button')).toBeNull();
+      // The hook still says refreshed, but the confirmation goes with the gate.
+      expect(screen.queryByText('Positions checked')).toBeNull();
       // The status region goes with the gate: no empty live region either.
       expect(screen.queryByRole('status')).toBeNull();
     });

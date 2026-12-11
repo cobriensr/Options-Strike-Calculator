@@ -30,11 +30,17 @@
  * makes that choice. One gate, `isOwner && marketOpen`, turns the hook on, and
  * everything it returns shows only while the gate is true: the strikes (the
  * model then gets none, so the candidates show), the source and time the
- * header names, the "Open positions unavailable" line and the "Refresh
- * positions" button. The hook keeps its last answer while it is disabled, so
- * this component gates it itself: after the close today's legs have expired,
- * a guest must never see them, and a tab held through the close then reads as
- * a fresh load.
+ * header names, the "Open positions unavailable" line, the "Refresh
+ * positions" button and its "Positions checked" confirmation. The hook keeps
+ * its last answer while it is disabled, so this component gates it itself:
+ * after the close today's legs have expired, a guest must never see them, and
+ * a tab held through the close then reads as a fresh load.
+ *
+ * The confirmation: after a press whose read lands, the hook's `refreshed`
+ * swaps the button's text to "Positions checked" for a few seconds (re-reading
+ * a CSV usually finds the same legs, so nothing else on screen changes). The
+ * live region that holds the unavailable line also holds an sr-only copy of
+ * the text, so a screen reader hears it without a second region.
  *
  * Spec: docs/superpowers/specs/gexbot-level-ladder-2026-11-22.md
  */
@@ -100,6 +106,12 @@ const SOURCE_LABEL: Record<OpenPositionsSource, string> = {
   paperMoney: 'paperMoney CSV',
   schwab: 'Schwab',
 };
+
+/** The button's two labels: the resting one and the one the hook's `refreshed` brings. */
+const REFRESH_LABEL = 'Refresh positions';
+const CHECKED_LABEL = 'Positions checked';
+/** Both labels in the button's one grid cell (see the button). */
+const LABEL_CELL = 'col-start-1 row-start-1';
 
 const PILL_COLOR: Record<StrikeStatus, string> = {
   clear: theme.accent,
@@ -434,9 +446,26 @@ function LevelLadderInner({
           <button
             type="button"
             onClick={() => open.refresh()}
-            className="border-edge-strong bg-surface-alt text-secondary hover:text-primary ml-auto min-h-[44px] shrink-0 cursor-pointer rounded-md border px-3 font-sans text-[10px] font-medium transition-colors lg:min-h-0 lg:py-0.5"
+            className="border-edge-strong bg-surface-alt text-secondary hover:text-primary ml-auto grid min-h-[44px] shrink-0 cursor-pointer place-items-center rounded-md border px-3 font-sans text-[10px] font-medium transition-colors lg:min-h-0 lg:py-0.5"
           >
-            Refresh positions
+            {/*
+              Both labels sit in one grid cell, so the button is as wide as the
+              longer and the header never rewraps when the text swaps. The one
+              not showing is invisible and aria-hidden: the visible text is the
+              accessible name.
+            */}
+            <span
+              className={`${LABEL_CELL} ${open.refreshed ? 'invisible' : ''}`}
+              aria-hidden={open.refreshed || undefined}
+            >
+              {REFRESH_LABEL}
+            </span>
+            <span
+              className={`${LABEL_CELL} ${open.refreshed ? '' : 'invisible'}`}
+              aria-hidden={open.refreshed ? undefined : true}
+            >
+              {CHECKED_LABEL}
+            </span>
           </button>
         )}
       </div>
@@ -483,6 +512,8 @@ function LevelLadderInner({
               Open positions unavailable
             </div>
           )}
+          {/* The button's confirmation, for a screen reader: the same region, not a second one. */}
+          {open.refreshed && <span className="sr-only">{CHECKED_LABEL}</span>}
         </div>
       )}
 

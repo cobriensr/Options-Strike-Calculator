@@ -59,6 +59,7 @@ const NO_POSITIONS = {
   source: null,
   fetchTime: null,
   unavailable: false,
+  refreshed: false,
   refresh: vi.fn(),
 };
 
