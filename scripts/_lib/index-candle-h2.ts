@@ -35,8 +35,10 @@
  *
  * Every run, a dry run included, calls UW and Schwab's daily history (once,
  * for the whole range), so it is refused in market hours and in the Schwab
- * crons' window, before anything is asked, and the market-hours guard and the
- * switch floor are checked again before each day. `h2-days` calls neither.
+ * crons' window first of all, before the database or the manifest folder is
+ * read (the switch floor is checked once the days are known), and the
+ * market-hours guard and the floor are checked again before each day. `h2-days`
+ * calls neither.
  *
  * Every clock time this prints is Central time, labelled CT.
  */
@@ -68,7 +70,7 @@ import { backupDirFromGit } from './backup-dir-from-git.mjs';
 import { loadSchwabCloses, type SchwabHistories } from './candles-backfill.mjs';
 import { ctClock, minuteRuns } from './ct-clock.js';
 import { parseManifest } from './index-candle-backup.mjs';
-import { readSpots } from './index-candle-fit.mjs';
+import { readSpots, type SpotsSource } from './index-candle-fit.mjs';
 import { H1_FIRST_DAY } from './index-candle-h1.js';
 import {
   HISTORY_FENCE,
@@ -94,6 +96,16 @@ type Sql = NeonQueryFunction<false, false>;
 /** This module's folder, where git is asked for the main checkout. */
 const HERE = dirname(fileURLToPath(import.meta.url));
 
+/**
+ * The price file source each symbol's fit accepts (`SOURCE_FOR` in
+ * index-candle-fit.mjs, which does not export it; `prepareRefitDay` skips a day
+ * whose file is from the other one). Keep in step with it.
+ */
+const PRICE_SOURCE: Record<StoredSymbol, SpotsSource> = {
+  SPX: 'tape',
+  NDX: 'parity',
+};
+
 const errorText = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
 
@@ -105,7 +117,7 @@ export interface H2Day {
   date: string;
   /** Its regular rows that no repair or refit manifest inserted and the summer backfill did not write. */
   liveRows: number;
-  /** Whether `spotsDir` holds a price file for the day that `readSpots` accepts. */
+  /** Whether `spotsDir` holds a price file for the day that `readSpots` accepts and that is the symbol's own source (SPX tape, NDX parity). */
   hasSpots: boolean;
 }
 
@@ -158,8 +170,9 @@ function isOtherKind(text: string): boolean {
  * backfill's minute (`SUMMER_BACKFILL_WINDOW`, on `created_at`, half-open):
  * those the old live cron wrote, partial days included. Oldest first. A mixed
  * day is listed, with only its live rows counted. `hasSpots` is whether
- * `spotsDir` holds the day's price file in a form `readSpots` accepts; a missing
- * folder means none. A day H2 has already written stays listed: its rows are
+ * `spotsDir` holds the day's price file in a form `readSpots` accepts and from
+ * the symbol's own source (SPX tape, NDX parity: a file of the other source is
+ * one `prepareRefitDay` would skip); a missing folder means none. A day H2 has already written stays listed: its rows are
  * still ones no manifest inserted, and a re-run finds it unchanged.
  */
 export async function h2Days(
@@ -178,7 +191,7 @@ export async function h2Days(
       WHERE symbol = ${symbol}
         AND market_time = 'r'
         AND date < ${H1_FIRST_DAY}::date
-        AND NOT (id = ANY(${ids}::bigint[]))
+        AND NOT (id = ANY(${ids}::int[]))
         AND NOT (
           created_at >= ${SUMMER_BACKFILL_WINDOW.from}::timestamptz
           AND created_at < ${SUMMER_BACKFILL_WINDOW.to}::timestamptz
@@ -191,10 +204,11 @@ export async function h2Days(
   )) as { date: string; live_rows: number }[];
   const days: H2Day[] = [];
   for (const row of rows) {
+    const spots = await readSpots(spotsDir, symbol, row.date);
     days.push({
       date: row.date,
       liveRows: row.live_rows,
-      hasSpots: (await readSpots(spotsDir, symbol, row.date)).ok,
+      hasSpots: spots.ok && spots.source === PRICE_SOURCE[symbol],
     });
   }
   return days;
@@ -585,11 +599,12 @@ const guardStop = (lines: string[]): CommandResult => ({
 
 /**
  * The `h2` command over one day (`date`) or every day `h2Days` lists (`null`),
- * oldest first. Every day is a dry run unless `apply`. A `date` that is not
- * listed is exit 2 with the reason, before any guard. Then, before UW or
- * Schwab is asked (a dry run does both too), the guards: market hours, the
- * Schwab crons' window, and the switch floor against every day: a refusal is
- * exit 3. Schwab's daily history is loaded once for the range. The clock
+ * oldest first. Every day is a dry run unless `apply`. First the clock guards
+ * (a dry run calls UW and Schwab too): market hours and the Schwab crons'
+ * window, before the database, the manifest folder or git is read, so a run in
+ * either is exit 3 whatever else is wrong. Then a `date` that is not listed is
+ * exit 2 with the reason, and the switch floor is checked against every day: a
+ * refusal is exit 3. Schwab's daily history is loaded once for the range. The clock
  * (market hours only: the Schwab window was checked, and nothing is called
  * from it now) and the floor are checked again before each day, a refusal
  * ending the run with exit 3, the days before it kept and the rest listed as
@@ -604,6 +619,13 @@ export async function runH2(
   sql: Sql,
   { symbol, date, spotsDir, apply, apiKey }: H2Options,
 ): Promise<CommandResult> {
+  // The clock comes first: a run in market hours or the Schwab crons' window is
+  // refused before the database, the manifest folder or git is touched, so
+  // whatever follows (an unlisted --date, a torn manifest) is exit 3 there. The
+  // floor needs the days, so it waits for them.
+  const clockRefusal = historyGuard({ fetchesSchwab: true });
+  if (clockRefusal !== null) return guardStop([clockRefusal]);
+
   const historyDir = historyBackupDir();
   const listed = await h2Days(sql, {
     symbol,
@@ -630,10 +652,8 @@ export async function runH2(
     };
   }
 
-  const refusal =
-    historyGuard({ fetchesSchwab: true }) ??
-    checkDates(days, await readSwitchFloor(sql));
-  if (refusal !== null) return guardStop([refusal]);
+  const floorRefusal = checkDates(days, await readSwitchFloor(sql));
+  if (floorRefusal !== null) return guardStop([floorRefusal]);
 
   const env = readSchwabEnv();
   if (

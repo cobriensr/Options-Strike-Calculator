@@ -152,6 +152,8 @@ const SETTINGS = [
 const savedEnv: Partial<Record<(typeof SETTINGS)[number], string>> = {};
 
 const MIN = 60_000;
+/** What the scale test allows `h2Days` over 137,330 manifest ids: a tenth of the 10-second cap. */
+const SCALE_LIMIT_MS = 1_000;
 const DAY = '2026-09-15'; // Tuesday, EDT
 const DAY2 = '2026-09-16'; // Wednesday
 const DAY3 = '2026-09-17'; // Thursday
@@ -833,6 +835,65 @@ describe('h2Days', () => {
       h2Days(sql, { ...ASK(), manifestDir: path.join(tmp, 'nowhere') }),
     ).rejects.toThrow(/nowhere/);
   });
+
+  it('flags a price file of the other symbol source: SPX needs tape, NDX needs parity', async () => {
+    await seedLive(DAY, 'SPX');
+    await seedLive(DAY2, 'SPX');
+    await seedLive(DAY, 'NDX');
+    await seedLive(DAY2, 'NDX');
+    saveSpots('SPX', DAY); // tape, as SPX needs
+    saveSpots('SPX', DAY2, { source: 'parity' });
+    saveSpots('NDX', DAY); // parity, as NDX needs
+    saveSpots('NDX', DAY2, { source: 'tape' });
+
+    expect(await h2Days(sql, ASK())).toEqual([
+      { date: DAY, liveRows: 390, hasSpots: true },
+      { date: DAY2, liveRows: 390, hasSpots: false },
+    ]);
+    expect(await h2Days(sql, { ...ASK(), symbol: 'NDX' })).toEqual([
+      { date: DAY, liveRows: 390, hasSpots: true },
+      { date: DAY2, liveRows: 390, hasSpots: false },
+    ]);
+  });
+
+  it('lists the days at the size of the real manifests: 137,330 inserted ids over 23,400 live rows, without the id scan that outran the 10-second cap', async () => {
+    // The committed manifests hold 137,330 NDX ids and 99,892 SPX ids. Almost
+    // none of them is a row of this table, so every stored row is checked
+    // against every id when the array is a different integer type from `id`
+    // (an int4 column, a bigint[] array: Postgres cannot hash that
+    // comparison). With `::bigint[]` this fixture took about 18 seconds here,
+    // 18 times the limit below; with `::int[]` it takes under 0.1 second.
+    const DAYS = 60;
+    await pg.query(
+      `INSERT INTO index_candles_1m
+           (symbol, date, timestamp, open, high, low, close, volume, market_time, created_at)
+         SELECT 'SPX', '2026-01-05'::date + (g / 390),
+                '2026-01-05T14:30:00Z'::timestamptz + g * interval '1 minute',
+                5000, 5000, 5000, 5000, 7, 'r', '2026-05-03T23:30:00Z'
+         FROM generate_series(0, $1::int - 1) AS g`,
+      [DAYS * 390],
+    );
+    // The first day's rows are the manifest's (ids 1..390); the rest of the
+    // 137,330 ids are ones no row has.
+    const known = Array.from({ length: 390 }, (_, i) => i + 1);
+    const others = Array.from(
+      { length: 137_330 - 390 },
+      (_, i) => 100_000_000 + i,
+    );
+    writeOldManifest('big-refit', {
+      kind: 'refit',
+      insertedIds: [...known, ...others],
+    });
+
+    const started = performance.now();
+    const days = await h2Days(sql, ASK());
+    const elapsedMs = performance.now() - started;
+
+    expect(days).toHaveLength(DAYS - 1);
+    expect(days.every((d) => d.liveRows === 390)).toBe(true);
+    expect(days.map((d) => d.date)).not.toContain('2026-01-05');
+    expect(elapsedMs).toBeLessThan(SCALE_LIMIT_MS);
+  }, 300_000);
 });
 
 // ── runH2Days ──────────────────────────────────────────────
@@ -1729,6 +1790,44 @@ describe('runH2, the guards', () => {
     },
   );
 
+  it.each([
+    ['market hours', WED_MARKET, /Refusing to run 08:15.15:30 CT on a weekday/],
+    ["the Schwab crons' window", WED_SCHWAB_ONLY, /Schwab crons are active/],
+  ])(
+    'refuses in %s before it reads the database, the manifest folder or git: an unlisted day, a torn manifest and --all are exit 3',
+    async (_name, now, refusal) => {
+      await seedLive(DAY);
+      writeFileSync(
+        path.join(repairDir(), 'torn.manifest.json'),
+        '{"version":1,',
+      );
+      at(now);
+      const statements: string[] = [];
+      const watching = wrapped({
+        template: (statement) => {
+          statements.push(statement);
+          return undefined;
+        },
+        query: (statement) => {
+          statements.push(statement);
+        },
+      });
+
+      // DAY is listed but for the torn manifest, H1_FIRST_DAY is not a day H2
+      // covers (exit 2 in a quiet hour) and null is --all (a throw on the torn
+      // manifest in a quiet hour): in the window all three are the refusal.
+      for (const date of [DAY, H1_FIRST_DAY, null]) {
+        const out = await runH2(watching, run({ date }));
+
+        expect(out.exitCode).toBe(3);
+        expect(text(out)).toMatch(refusal);
+      }
+      expect(statements).toEqual([]);
+      expect(mocks.spawnSync).not.toHaveBeenCalled();
+      noCalls();
+    },
+  );
+
   it('runs at 12:59 UTC on a weekday, a minute before the Schwab window opens, outside market hours', async () => {
     await seedScenario(DAY);
     at('2026-12-09T12:59:00Z'); // 06:59 CT
@@ -1864,9 +1963,8 @@ describe('runH2, the guards', () => {
 // ── runH2: which days ──────────────────────────────────────
 
 describe('runH2, which days', () => {
-  it('refuses --date for a day from 2026-10-12 on, with exit 2 and the reason, before any guard or call', async () => {
+  it('refuses --date for a day from 2026-10-12 on, with exit 2 and the reason, before any UW or Schwab call', async () => {
     await seedLive(H1_FIRST_DAY);
-    at(WED_MARKET);
 
     const out = await runH2(sql, run({ date: H1_FIRST_DAY }));
 

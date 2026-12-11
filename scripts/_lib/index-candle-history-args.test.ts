@@ -20,6 +20,19 @@ describe('USAGE', () => {
     expect(USAGE).toContain('8:00 AM-5:59 PM CT in daylight time');
     expect(USAGE).toContain('08:15-15:30 CT');
   });
+
+  it('points the h2 entry at the Schwab window where USAGE states it, above, under h1', () => {
+    const h1 = USAGE.indexOf('  h1 --symbol');
+    const h2 = USAGE.indexOf('  h2 --symbol');
+    const stated = USAGE.indexOf('7:00 AM-4:59 PM CT');
+    const h2Entry = USAGE.slice(h2, USAGE.indexOf('  h5-days'));
+
+    expect(h1).toBeGreaterThanOrEqual(0);
+    expect(stated).toBeGreaterThan(h1);
+    expect(stated).toBeLessThan(h2);
+    expect(h2Entry).toMatch(/Schwab window\s+above/);
+    expect(h2Entry).not.toMatch(/Schwab window\s+below/);
+  });
 });
 
 describe('parseHistoryArgs', () => {

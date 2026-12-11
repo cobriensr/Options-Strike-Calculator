@@ -43,8 +43,9 @@
  * not the session's, the level check against Schwab's daily range fails, or UW
  * sends an error, nothing or a cut-short day; the run goes on and ends with
  * exit 1. It calls UW and Schwab's daily history (once for the range), a dry
- * run included, so it is refused in both windows below, dry run or not. Clock
- * times in its output are CT.
+ * run included, so it is refused in both windows below, dry run or not, before
+ * it reads the database or the folder (an unlisted `--date` in a window is
+ * exit 3, not 2). Clock times in its output are CT.
  *
  * `h5-days` and `h5` (scripts/_lib/etf-candle-refresh.ts) are about SPY and QQQ
  * bars in `etf_candles_1m` that were stored before their minute closed (the
