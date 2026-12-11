@@ -18,7 +18,16 @@ during it:
   not `<= anchor`. `captured_at` keeps microseconds and an anchor travels
   as a millisecond ISO string, so `<=` dropped the anchor row.
 - **Shared bound.** The closed SPX session bound used by `/api/gex-landscape`
-  and `/api/periscope-map` lives in one module, `api/_lib/closed-spx-bound.ts`.
+  and `/api/periscope-map` lives in one module, `api/_lib/gexbot-panel-rows.ts`
+  (`closed-spx-bound.ts` until 2026-12-10). It also holds both panel reads:
+  `readPanelRowInBound` (closed and scrub) and `readPanelRowSince` (live).
+- **Unreadable capture (owner, 2026-11-28).** A capture that decodes to zero
+  strikes is answered as no capture: a warning by name, then the endpoint's
+  `no_slot`. There is no fallback to an older capture. Before, it
+  was served as a good slot with no strikes, and a JSON-null capture was a
+  500. For Periscope's prior slice
+  it means no prior. Plan:
+  `docs/superpowers/plans/2026-11-28-after-close-follow-ups.md`.
 - **Stall age.** A `no_slot` reply carries `lastMinuteAgeSec`, so the
   landscape's in-session stall age stays on the server's clock now that
   `asOf` is null there.
@@ -82,6 +91,10 @@ during it:
   shows the earlier session until its next poll. This predates the build
   and is the same in all three hooks.
 - **The level ladder** on main reads `expected-move` and isn't covered here.
+- **The calculator's entry time (owner, 2026-11-28).** `useAutoFill` keeps
+  moving it to the clock outside the session for anyone with live quotes. It
+  is also the analyze endpoint's data cutoff, so holding it at 10:00 AM CT
+  would cut evening, pre-market and weekend analyses short.
 - **Badge position.** The badge sits in a slightly different spot in each
   header: the landscape's status slot, the right of the Taker Flow header,
   and left of Periscope's slot controls. The owner accepted this on
