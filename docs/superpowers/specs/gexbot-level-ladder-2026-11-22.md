@@ -1119,6 +1119,8 @@ so a press changed nothing on screen. Where `useOpenShortStrikes` and
   the wait. Any failed newest read (a status, no response, a body that is not
   JSON or fails the schema) ends it, so a good poll after a failed press
   confirms nothing: "Open positions unavailable" already says it failed.
+  A good poll inside the five seconds leaves a showing confirmation alone: it
+  neither clears nor extends it.
 - **A new press drops the confirmation at once**; its good answer brings it
   back for a full `REFRESH_CONFIRM_MS`, the old timer cleared. `enabled`
   turning false (and unmount) drops the wait, the confirmation and its timer.
@@ -1135,11 +1137,15 @@ so a press changed nothing on screen. Where `useOpenShortStrikes` and
   no ancestor of the ladder card is an unpositioned scroller (SectionBox,
   GexbotSection's column, the panel router and App's `main` set no overflow),
   so it sits at its static position inside the card and can't widen the page.
-  `e2e/narrow-panels.spec.ts` measures the card, the page and the button's box
-  at 375 and 320 px while the confirmation shows.
+  `e2e/narrow-panels.spec.ts` checks that the status region holds the text,
+  then measures the card, the page and the button's size at 375 and 320 px
+  while the confirmation shows.
 - **Gate.** Nothing shows while `isOwner && marketOpen` is false, as for
   everything else the hook returns.
-- **Left alone.** A poll that fails inside the five seconds after a press
-  leaves the button reading "Positions checked" beside the "Open positions
-  unavailable" line (the rulings end the wait on a failure; they do not drop a
-  confirmation already showing).
+- **A failed read drops a showing confirmation.** A newest read that fails
+  (any of the kinds above) ends the wait and also clears the confirmation and
+  its timer, so a poll that fails inside the five seconds after a press never
+  leaves "Positions checked" (or its sr-only copy, read together with the
+  unavailable line by the `aria-atomic` region) beside "Open positions
+  unavailable". Fix round 1, 2026-12-11: the first build left the
+  confirmation showing in that case.

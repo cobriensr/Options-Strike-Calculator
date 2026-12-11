@@ -773,6 +773,15 @@ describe('useOpenShortStrikes', () => {
       expect(result.current.refreshed).toBe(true);
     }
 
+    /**
+     * Press 2 s before the next minute poll and let the answer land, so the
+     * confirmation outlives that poll by 3 s.
+     */
+    async function pressJustBeforeAPoll(result: Hook) {
+      await advance(LADDER_POSITIONS_POLL_MS - 2_000);
+      await pressAndConfirm(result);
+    }
+
     it('lasts five seconds', () => {
       expect(REFRESH_CONFIRM_MS).toBe(5_000);
     });
@@ -958,6 +967,42 @@ describe('useOpenShortStrikes', () => {
         expect(result.current.unavailable).toBe(false);
         expect(result.current.refreshed).toBe(false);
       });
+
+      // "Open positions unavailable" is on screen from the failed read, so
+      // "Positions checked" must not stay beside it.
+      it.each(FAILURES)(
+        'a poll that ends in %s inside the five seconds drops the confirmation, and leaves no timer of its own',
+        async (_name, queueFailure) => {
+          const { result } = await holdOne();
+          await pressJustBeforeAPoll(result);
+
+          queueFailure();
+          await advance(2_000);
+          expect(fetchMock).toHaveBeenCalledTimes(3);
+          expect(result.current.unavailable).toBe(true);
+          expect(result.current.refreshed).toBe(false);
+          // The poll's own interval is all that is left: the confirmation's
+          // timer is cleared, not left to fire on nothing.
+          expect(vi.getTimerCount()).toBe(1);
+        },
+      );
+    });
+
+    it('is neither cleared nor extended by a good poll that lands inside it', async () => {
+      const { result } = await holdOne();
+      // The answer lands at 58 s, so the confirmation runs out at 63 s.
+      await pressJustBeforeAPoll(result);
+
+      fetchMock.mockResolvedValueOnce(SAME_LEGS());
+      await advance(2_000);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(result.current.refreshed).toBe(true);
+
+      await advance(REFRESH_CONFIRM_MS - 2_000 - 1);
+      expect(result.current.refreshed).toBe(true);
+      // Five seconds after the press's answer, not after the poll's.
+      await advance(1);
+      expect(result.current.refreshed).toBe(false);
     });
 
     it('a second press inside the five seconds drops it at once, and its answer gives a full five seconds', async () => {

@@ -51,8 +51,12 @@
  * overtakes it aborts the press's read, and the poll's good answer confirms
  * the press. A read that was abandoned never confirms and never ends the
  * wait, and a failed newest read ends it, so a good poll after a failed press
- * confirms nothing. A new press drops a showing confirmation at once, and
- * `enabled` turning false drops the wait and the confirmation.
+ * confirms nothing. A failed newest read also drops a confirmation that is
+ * showing (a poll can fail inside the five seconds), so "Positions checked" is
+ * never on screen beside "Open positions unavailable"; a good poll inside the
+ * window neither clears nor extends it. A new press drops a showing
+ * confirmation at once, and `enabled` turning false drops the wait and the
+ * confirmation.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -190,8 +194,11 @@ export function useOpenShortStrikes({
 
     // Only the newest read gets here (every call follows an `isNewest()`
     // check), so a failure here is the failure of the read the press waits on.
+    // It ends the wait and drops a confirmation still showing, so "Positions
+    // checked" is never on screen beside "Open positions unavailable".
     const fail = () => {
       pressWaiting.current = false;
+      dropConfirmation();
       const failedOn = getETToday();
       setHeld((prev) =>
         prev.failedOn === failedOn ? prev : { answer: prev.answer, failedOn },
