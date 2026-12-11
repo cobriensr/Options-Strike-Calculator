@@ -473,6 +473,9 @@ test.describe('The level ladder on a phone', () => {
       const headerBefore = await header.boundingBox();
       await refresh.click();
       await expect(refresh).toHaveAccessibleName('Positions checked');
+      // The ladder's one live region holds the sr-only copy, so the width checks
+      // below measure the page with that absolute element in it
+      await expect(ladder.getByRole('status')).toHaveText('Positions checked');
       await expectSameSize(refresh, buttonBefore);
       await expectSameSize(header, headerBefore);
       await expectTouchTarget(refresh);
