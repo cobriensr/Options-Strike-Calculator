@@ -17,15 +17,15 @@ The work list:
   or raises before it, or the run is killed after the land) the next night's tape job no longer
   reports the day, and its marker stays until someone deletes it.
 - A day with no tape in R2 yet waits (`days_waiting_tape`). That is not an alert.
-- A day with no tape that the tape job marked unavailable (`fulltape/_unavailable/{day}.json`:
-  UW never posted it, which the tape job decides only on UW's own evidence and warns about when
-  it marks the day) is skipped and counted in `days_unavailable`, with one info line. No tape
-  will land for it, so it would otherwise wait every night for good. It gets no
-  `interval_ba_tape_days` row: if a tape does land (the marker deleted and the day re-landed,
-  or a tape put there by hand), the day is worked. A tape in R2 wins over the marker. The
-  markers are listed once, only on a night a day has no tape (`tape_unavailable`, shared with
-  enrich-outcomes); if that listing fails (logged by class alone) every such day waits, as it
-  did before the markers were read.
+- A day with no tape that the tape job marked unavailable (UW has no tape for it: never posted,
+  or older than the token's window; `fulltape/_unavailable/{day}.json`, which the tape job
+  decides only on UW's own evidence and warns about when it marks the day) is skipped and
+  counted in `days_unavailable`, with one info line. No tape will land for it, so it would
+  otherwise wait every night for good. It gets no `interval_ba_tape_days` row: if a tape does
+  land (the marker deleted and the day re-landed, or a tape put there by hand), the day is
+  worked. A tape in R2 wins over the marker. The markers are listed once, only on a night a
+  day has no tape (`tape_unavailable`, shared with enrich-outcomes); if that listing fails
+  (logged by class alone) every such day waits, as it did before the markers were read.
 - A day whose inserts were held (heal_day's `inserts_held`) keeps the marker heal_day wrote: a
   retry would hold again. Its health alert asks the owner to fix the settings or change the
   constants; deleting the marker then redoes the day.

@@ -3,7 +3,7 @@ refit-decision reports.
 
 Nothing that leaves through Sentry may carry market data or a credential (review
 finding b11). The leak paths, and what closes each:
-- Frame locals: uw_client frames hold the signed GCS URL, and tape_convert frames
+- Frame locals: uw_client frames hold the signed storage URL, and tape_convert frames
   hold raw tape bytes. `include_local_variables=False`, and `scrub_event` drops
   `vars` from every frame that still carries them, threads included.
 - Signed URLs: httpx logs every request line at INFO, and the SDK's httpx

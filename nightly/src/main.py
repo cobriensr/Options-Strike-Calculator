@@ -82,7 +82,7 @@ def _main() -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    # httpx logs every request line, signed GCS URL included, at INFO.
+    # httpx logs every request line, signed storage URL included, at INFO.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
     signal.signal(signal.SIGTERM, _on_sigterm)
