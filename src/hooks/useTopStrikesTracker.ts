@@ -207,8 +207,8 @@ function strikesNotIn(
  * Never replace an empty Set with another empty one. A snapshot with a new
  * timestamp and the same strikes adds nothing, and a new empty Set would
  * re-render the panel for no change; returning `prev` bails out. This is only a
- * saved render: what stops a re-run from looping is the early return for a
- * snapshot already read.
+ * saved render: nothing loops without it, since the effect's dependencies never
+ * include the state it sets.
  */
 function keepEmpty(prev: Set<number>, next: Set<number>): Set<number> {
   return next.size === 0 && prev.size === 0 ? prev : next;
@@ -300,7 +300,11 @@ export function useTopStrikesTracker(
   // The chime's own baseline: the last live Top 5 (not a scrubbed one) and the
   // ET date it was tracked under; null until there is one. A live Top 5 rings
   // for a strike that is not in it. `prevSetRef` can't be the baseline, because
-  // it also holds scrubbed Top 5s.
+  // it also holds scrubbed Top 5s. In practice it holds the same strikes and
+  // date as the live pill state (`livePillsRef`), and stays separate because it
+  // is the chime's rule as c6f779136 shipped it, and the pin-set run (whose
+  // strikes are the live ones) stores into it too, while that run never
+  // touches the live pill state.
   const lastLiveRef = useRef<{
     strikes: ReadonlySet<number>;
     date: string;

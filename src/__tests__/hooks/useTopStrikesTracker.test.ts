@@ -821,8 +821,9 @@ describe('useTopStrikesTracker', () => {
   // live pill state; every other run is a scrub run, which never reads or
   // writes it, shows ANCHOR null, and compares NEW with the last tracked Top 5.
   // The rows P1 to P10 are the spec's table
-  // (docs/superpowers/specs/2026-12-11-scrub-return-chime.md); the values its
-  // "today" notes name are the ones the code before the change got wrong.
+  // (docs/superpowers/specs/2026-12-11-scrub-return-chime.md); the comments
+  // that say "before this change" give the values its "today" notes name, which
+  // the code before the live-pill split produced.
   describe('the pills across a scrub', () => {
     // t0 < t0' < t1 < t2 < t3, all on Wed 2026-04-22 ET.
     const T0 = '2026-04-22T17:56:00Z';
@@ -855,7 +856,8 @@ describe('useTopStrikesTracker', () => {
     it('P1: the return shows NEW for the strike that rang and the ANCHOR held since before the scrub', () => {
       const { result } = playP1();
 
-      // Today NEW is {7140} (L minus the scrubbed B) and the ANCHOR 7150.
+      // Before this change NEW was {7140} (L minus the scrubbed B) and the
+      // ANCHOR 7150.
       expect(pills(result)).toEqual({ new: [7150], anchor: 7100 });
       expect(startSpy).toHaveBeenCalledTimes(1);
     });
@@ -865,15 +867,16 @@ describe('useTopStrikesTracker', () => {
       hook.rerender(tick(B, T2));
       hook.rerender(pinSet(B, T0));
       hook.rerender(scrubbed(S0, T0));
-      // NEW as today; today the ANCHOR is 7140, the strike seen longest in the
-      // scrubbed minutes.
+      // NEW as before this change; before it, the ANCHOR was 7140, the strike
+      // seen longest in the scrubbed minutes.
       expect
         .soft(pills(hook.result))
         .toEqual({ new: [7140, 7160], anchor: null });
 
       hook.rerender(pinCleared(S0, T2));
       hook.rerender(tick(B, T2));
-      // Today NEW is {7100, 7150} (B minus the scrubbed S0) and the ANCHOR 7110.
+      // Before this change NEW was {7100, 7150} (B minus the scrubbed S0) and
+      // the ANCHOR 7110.
       expect(pills(hook.result)).toEqual({ new: [7150], anchor: 7100 });
       expect(startSpy).toHaveBeenCalledTimes(1);
     });
@@ -884,8 +887,8 @@ describe('useTopStrikesTracker', () => {
       hook.rerender(scrubbed(B, T0P));
       hook.rerender(pinCleared(B, T2));
       hook.rerender(tick(B, T2));
-      // Today the early return for the minute and strikes the pin-cleared run
-      // tracked leaves NEW empty.
+      // Before this change the early return for the minute and strikes the
+      // pin-cleared run tracked left NEW empty.
       expect.soft(pills(hook.result)).toEqual({ new: [7150], anchor: 7100 });
       const entered = hook.result.current.justEntered;
 
@@ -900,7 +903,7 @@ describe('useTopStrikesTracker', () => {
       rerender(pinCleared(B, T2));
       rerender(tick(A, T2));
 
-      // Today NEW is {7140} (A minus the scrubbed B).
+      // Before this change NEW was {7140} (A minus the scrubbed B).
       expect(pills(result)).toEqual({ new: [], anchor: null });
       expect(startSpy).not.toHaveBeenCalled();
     });
@@ -911,7 +914,7 @@ describe('useTopStrikesTracker', () => {
       rerender(pinCleared(A, T2));
       rerender(tick(B, T3));
 
-      // Today NEW is {7150} (B minus today's scrubbed A).
+      // Before this change NEW was {7150} (B minus today's scrubbed A).
       expect(pills(result)).toEqual({ new: [], anchor: null });
       expect(startSpy).not.toHaveBeenCalled();
     });
@@ -920,7 +923,8 @@ describe('useTopStrikesTracker', () => {
       const { result, rerender } = mount(tick(A, T1));
 
       rerender(scrubbed(B, T0P));
-      // Today the ANCHOR is 7150, stamped at the earliest scrubbed minute.
+      // Before this change the ANCHOR was 7150, stamped at the earliest
+      // scrubbed minute.
       expect.soft(pills(result)).toEqual({ new: [7150], anchor: null });
 
       rerender(scrubbed(S0, T0));
@@ -963,8 +967,8 @@ describe('useTopStrikesTracker', () => {
       rerender(pinCleared(A, T2));
       rerender(tick(A, T2));
 
-      // Today NEW is {7100} (A minus the scrubbed S0), left up by the early
-      // return for a snapshot already read.
+      // Before this change NEW was {7100} (A minus the scrubbed S0), left up by
+      // the early return for a snapshot already read.
       expect([...result.current.justEntered]).toEqual([]);
       expect(startSpy).not.toHaveBeenCalled();
     });
@@ -980,8 +984,9 @@ describe('useTopStrikesTracker', () => {
 
       rerender(pinSet(B, T0));
 
-      // Today NEW is {7100, 7150}: B against the scrubbed S0 the same-snapshot
-      // run did not replace as the last tracked Top 5.
+      // NEW would be {7100, 7150} (B against the scrubbed S0) if the live run on
+      // the same snapshot did not replace the last tracked Top 5. Before this
+      // change NEW was empty here and the ANCHOR 7110.
       expect(pills(result)).toEqual({ new: [], anchor: null });
       expect(startSpy).toHaveBeenCalledTimes(1);
     });
