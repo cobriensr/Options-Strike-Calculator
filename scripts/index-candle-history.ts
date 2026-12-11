@@ -11,6 +11,7 @@
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h1 --symbol SPX|NDX (--date D | --from D --to D) [--apply]
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h2-days --symbol SPX|NDX --spots <dir>
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h2 --symbol SPX|NDX (--date D | --all) --spots <dir> [--apply]
+ *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h4 --symbol SPX|NDX (--date D | --all) [--apply]
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h5-days
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h5 --ticker SPY|QQQ (--date D | --from D --to D) [--apply]
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts classify --symbol SPX|NDX [--apply]
@@ -47,6 +48,25 @@
  * run included, so it is refused in both windows below, dry run or not, before
  * it reads the database or the folder (an unlisted `--date` in a window is
  * exit 3, not 2). Clock times in its output are CT.
+ *
+ * `h4` (scripts/_lib/index-candle-clip.ts) clips the wicks of the `etf_fit` bars,
+ * the pre-switch bars mapped from ETF bars by a fitted ratio, to the day's
+ * official range, Schwab's daily high and low, for each day before the switch
+ * floor that holds such a bar (or the one `--date`). A bar is clipped only when
+ * its open and close are inside the range (0.01 pt to spare), and its wick stops
+ * at its body: `high = min(high, max(day high, open, close))`, `low = max(low,
+ * min(day low, open, close))`. A body outside the range is a fault: listed
+ * (capped per day, totalled in the summary), the bar left whole, the exit code
+ * unchanged. Only `etf_fit` rows change, as writer `history-h4`; a `schwab`,
+ * `etf_live` or NULL-source row never does (so run `classify` first). It makes
+ * ONE Schwab daily-history call for the run's whole date range, a dry run
+ * included, so it is refused in both windows below, before it reads the
+ * database; a failed call or a token that cannot be had is exit 1 with nothing
+ * written, and a day Schwab has no usable high and low for is skipped (exit 1 at
+ * the end). A day with nothing to clip gets no backup and no manifest, so a
+ * re-run writes nothing. The dry run prints, per day, the highs and lows
+ * clipped, Schwab's range, the fault count and two sample bars before and after,
+ * in CT. `undo` and `changed-days` take its manifests as they are.
  *
  * `h5-days` and `h5` (scripts/_lib/etf-candle-refresh.ts) are about SPY and QQQ
  * bars in `etf_candles_1m` that were stored before their minute closed (the
@@ -90,11 +110,11 @@
  * it), then a NOTE line for runs that never committed.
  *
  * Guards, with no flag to lift them: no write 08:15-15:30 CT on a weekday (an
- * `h2` or `h5` dry run is refused then too, for its UW calls; a `classify` dry
- * run is not, it calls nobody), no Schwab call on a weekday 7:00 AM-4:59 PM CT,
- * or 8:00 AM-5:59 PM CT in daylight time (13:00-22:59 UTC: the token is never
- * refreshed while the Schwab crons run; `h2` makes its one Schwab call up
- * front, so only its first check is against this window), no date on or after
+ * `h2`, `h4` or `h5` dry run is refused then too, for its UW or Schwab calls; a
+ * `classify` dry run is not, it calls nobody), no Schwab call on a weekday 7:00
+ * AM-4:59 PM CT, or 8:00 AM-5:59 PM CT in daylight time (13:00-22:59 UTC: the
+ * token is never refreshed while the Schwab crons run; `h2` and `h4` make their
+ * one Schwab call up front, so only their first check is against this window), no date on or after
  * the switch floor (the first session the live cron wrote), and no date at all
  * while there is no floor. They are checked before a run and again before each
  * day.
@@ -102,12 +122,12 @@
  * WARNING: .env.local points at the PRODUCTION Neon branch. Read the dry run
  * first.
  *
- * Environment: DATABASE_URL, for `h1`, `h2`, `h2-days`, `h5`, `h5-days`,
+ * Environment: DATABASE_URL, for `h1`, `h2`, `h2-days`, `h4`, `h5`, `h5-days`,
  * `classify` and `undo` (it is not read for `changed-days`, which reads the
  * manifests in the folder only). `h1` also reads the Schwab login and the Redis it is kept in
  * (UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN, SCHWAB_CLIENT_ID,
- * SCHWAB_CLIENT_SECRET) when a day has no saved file, and `h2` always does. `h2`
- * and `h5` also need UW_API_KEY.
+ * SCHWAB_CLIENT_SECRET) when a day has no saved file, and `h2` and `h4` always
+ * do. `h2` and `h5` also need UW_API_KEY.
  *
  * Exit codes: 0 done, 1 a day skipped or failed (or DATABASE_URL missing, or
  * the run aborted), 2 bad flags, 3 a guard refused. A guard that stops a run
@@ -128,6 +148,7 @@ import {
 } from './_lib/backfill-cli.mjs';
 import { runH5, runH5Days } from './_lib/etf-candle-refresh.js';
 import { runClassify } from './_lib/index-candle-classify.js';
+import { runH4 } from './_lib/index-candle-clip.js';
 import { runH1 } from './_lib/index-candle-h1.js';
 import { runH2, runH2Days } from './_lib/index-candle-h2.js';
 import {
@@ -204,6 +225,24 @@ async function runH2DaysCommand(args: HistoryArgs): Promise<number> {
     spotsDir: args.spots as string,
   });
   print(lines, true);
+  return exitCode;
+}
+
+async function runH4Command(args: HistoryArgs): Promise<number> {
+  if (!databaseUrl) {
+    console.error('Missing DATABASE_URL (run with --env-file=.env.local)');
+    return EXIT_FAILED;
+  }
+  // The parser guarantees a symbol, and --date or --all (never both, so --all
+  // leaves the date null). The Schwab settings are read by the run itself,
+  // which names what is missing.
+  const { exitCode, lines } = await runH4(neon(databaseUrl), {
+    symbol: args.symbol as StoredSymbol,
+    date: args.date,
+    apply: args.apply,
+  });
+  // The per-day report of a run that ended with a skipped or failed day is output too.
+  print(lines, exitCode === EXIT_OK || exitCode === EXIT_FAILED);
   return exitCode;
 }
 
@@ -292,6 +331,8 @@ async function main(): Promise<number> {
         return await runH2DaysCommand(args);
       case 'h2':
         return await runH2Command(args);
+      case 'h4':
+        return await runH4Command(args);
       case 'h5-days':
         return await runH5DaysCommand();
       case 'h5':

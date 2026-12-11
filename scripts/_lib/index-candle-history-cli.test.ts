@@ -33,6 +33,7 @@ const {
   runH1,
   runH2,
   runH2Days,
+  runH4,
   runH5,
   runH5Days,
   runClassify,
@@ -43,6 +44,7 @@ const {
   runH1: vi.fn(),
   runH2: vi.fn(),
   runH2Days: vi.fn(),
+  runH4: vi.fn(),
   runH5: vi.fn(),
   runH5Days: vi.fn(),
   runClassify: vi.fn(),
@@ -52,6 +54,8 @@ vi.mock('@neondatabase/serverless', () => ({ neon }));
 // The classification (its rule, its writes and its undo) is in
 // index-candle-classify.test.ts; here only what the CLI hands it and prints.
 vi.mock('./index-candle-classify.js', () => ({ runClassify }));
+// The same for H4, the clip (index-candle-clip.test.ts).
+vi.mock('./index-candle-clip.js', () => ({ runH4 }));
 // The H1 step (its plan, the Schwab fetch and the writes) is in
 // index-candle-h1.test.ts; here only what the CLI hands it and prints.
 vi.mock('./index-candle-h1.js', () => ({ runH1 }));
@@ -107,6 +111,10 @@ beforeEach(() => {
   runH2Days.mockReset().mockResolvedValue({
     exitCode: 0,
     lines: ['SPX: 1 day(s) before 2026-10-12 hold live regular rows'],
+  });
+  runH4.mockReset().mockResolvedValue({
+    exitCode: 0,
+    lines: ['SPX 2026-09-15: would clip 4 row(s)'],
   });
   runH5.mockReset().mockResolvedValue({
     exitCode: 0,
@@ -558,6 +566,130 @@ describe('index-candle-history CLI', () => {
     expect(err).toContain('h2 aborted: cannot read the repair manifest folder');
     expect(err).not.toContain('s3cret');
     expect(err).not.toContain(UW_API_KEY);
+  });
+
+  it('runs h4 as a dry run for one date: opens the database, hands over the symbol and the day, prints the report without the password, needs no UW key', async () => {
+    delete process.env.UW_API_KEY;
+    runH4.mockResolvedValue({
+      exitCode: 0,
+      lines: [
+        `SPX 2026-09-15: would clip 4 row(s) (${DATABASE_URL})`,
+        'DRY RUN: nothing written. Re-run with --apply to write.',
+      ],
+    });
+
+    expect(await runCli('h4', '--symbol', 'SPX', '--date', '2026-09-15')).toBe(
+      0,
+    );
+
+    expect(neon).toHaveBeenCalledWith(DATABASE_URL);
+    expect(runH4).toHaveBeenCalledWith(SQL_HANDLE, {
+      symbol: 'SPX',
+      date: '2026-09-15',
+      apply: false,
+    });
+    expect(printed(log)).toContain('would clip 4 row(s)');
+    expect(printed(log)).not.toContain('s3cret');
+    expect(error).not.toHaveBeenCalled();
+    expect(exit).not.toHaveBeenCalled();
+  });
+
+  it('passes h4 --all as no date, and --apply', async () => {
+    expect(await runCli('h4', '--symbol', 'NDX', '--all', '--apply')).toBe(0);
+
+    expect(runH4).toHaveBeenCalledWith(SQL_HANDLE, {
+      symbol: 'NDX',
+      date: null,
+      apply: true,
+    });
+  });
+
+  it('ends h4 with exit 1 and still prints the per-day report on stdout when a day was skipped or failed', async () => {
+    runH4.mockResolvedValue({
+      exitCode: 1,
+      lines: [
+        'SPX 2026-09-15: SKIPPED, rows left as they are: Schwab sent no $SPX daily candle for 2026-09-15',
+        'SPX h4 2026-09-15 to 2026-09-15: 1 day(s): 0 would write, 0 unchanged, 1 skipped, 0 failed',
+      ],
+    });
+
+    expect(await runCli('h4', '--symbol', 'SPX', '--date', '2026-09-15')).toBe(
+      1,
+    );
+
+    expect(printed(log)).toContain('SKIPPED, rows left as they are');
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [3, 'Refusing 2026-12-09: on or after the switch floor 2026-12-09.'],
+    [
+      2,
+      'SPX 2026-09-16 is not a day H4 changes: it holds no etf_fit regular row',
+    ],
+  ])(
+    'ends h4 with exit %i and the refusal on stderr, nothing on stdout',
+    async (exitCode, line) => {
+      runH4.mockResolvedValue({ exitCode, lines: [line] });
+
+      expect(
+        await runCli(
+          'h4',
+          '--symbol',
+          'SPX',
+          '--date',
+          '2026-09-16',
+          '--apply',
+        ),
+      ).toBe(exitCode);
+
+      expect(error).toHaveBeenCalledWith(line);
+      expect(log).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [['h4', '--all'], 'h4 needs --symbol SPX or NDX'],
+    [['h4', '--symbol', 'SPX'], 'h4 needs --date, or --all'],
+    [
+      ['h4', '--symbol', 'SPX', '--all', '--spots', '/data/spots'],
+      'h4 does not take --spots',
+    ],
+  ])(
+    'exits 2 with the usage for %j, and runs nothing',
+    async (argv, message) => {
+      expect(await runCli(...argv)).toBe(2);
+
+      const err = error.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(err).toContain(message);
+      expect(err).toContain('Usage: node --import tsx');
+      expect(neon).not.toHaveBeenCalled();
+      expect(runH4).not.toHaveBeenCalled();
+    },
+  );
+
+  it('exits 1 without a database url for h4, naming the variable, and runs nothing', async () => {
+    delete process.env.DATABASE_URL;
+
+    expect(await runCli('h4', '--symbol', 'SPX', '--all')).toBe(1);
+
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining('Missing DATABASE_URL'),
+    );
+    expect(neon).not.toHaveBeenCalled();
+    expect(runH4).not.toHaveBeenCalled();
+  });
+
+  it('exits 1 with "h4 aborted" and the reason, never the password, when the run throws', async () => {
+    runH4.mockRejectedValue(
+      new Error(`the floor read failed at ${DATABASE_URL}`),
+    );
+
+    expect(await runCli('h4', '--symbol', 'SPX', '--all', '--apply')).toBe(1);
+
+    const err = error.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(err).toContain('h4 aborted: the floor read failed');
+    expect(err).not.toContain('s3cret');
   });
 
   it('runs h5 as a dry run for one date: opens the database, hands over the ticker, the day as a one-day range and the UW key, prints the report without either secret', async () => {

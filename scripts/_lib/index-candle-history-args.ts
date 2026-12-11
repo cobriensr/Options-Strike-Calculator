@@ -72,6 +72,22 @@ export const USAGE = [
   '                               fails on, caps or answers empty writes nothing (listed, exit 1); a',
   '                               minute UW has no bar for is counted. Done when a re-run plans 0',
   '                               upserts.',
+  '  h4 --symbol SPX|NDX (--date D | --all) [--apply]',
+  "                               H4: the etf_fit bars' wicks clipped to the day's official range,",
+  "                               Schwab's daily high and low (one Schwab call for the whole run, a",
+  '                               dry run too, so it refuses both windows above: no run 08:15-15:30 CT',
+  '                               on a weekday and none in the Schwab window under h1, before it reads',
+  '                               the database). A bar is clipped only when its open and close are',
+  '                               inside the range (0.01 pt to spare): high = min(high, max(day high,',
+  '                               open, close)), low = max(low, min(day low, open, close)). A body',
+  '                               outside the range is a fault: listed (capped per day, totalled in the',
+  '                               summary), the bar left whole, the exit code unchanged. Only etf_fit',
+  '                               rows are changed, as writer history-h4 (run classify first); a schwab,',
+  '                               etf_live or NULL-source row never is. A day Schwab has no usable range',
+  '                               for is skipped (exit 1). Writes a backup and manifest first; a day',
+  '                               with nothing to clip gets none and a re-run writes nothing. A dry run',
+  "                               prints per day the highs and lows clipped, Schwab's range, the faults",
+  '                               and two sample bars, before and after, in CT.',
   '  classify --symbol SPX|NDX [--apply]',
   '                               The rows stored before migration 216 have a NULL source. After h1',
   '                               and h2 have rewritten the days they cover, this labels the regular',
@@ -101,7 +117,7 @@ export const USAGE = [
   '                               committed: their days are not listed, but they may have written.',
   '',
   'Every write command is a dry run unless --apply is given. It refuses 08:15-15:30 CT on a',
-  'weekday (h2 and h5 in a dry run too, see above; classify only with --apply), any date on or',
+  'weekday (h2, h4 and h5 in a dry run too, see above; classify only with --apply), any date on or',
   'after the switch floor, and any date at all with no floor.',
   'Exit codes: 0 done, 1 a day skipped or failed, 2 bad flags, 3 a guard refused. A guard that',
   'stops a run after a day failed or was skipped is exit 1, not 3: the stop does not hide it.',
@@ -117,6 +133,10 @@ const COMMANDS = {
   h2: {
     takesManifest: false,
     flags: ['--symbol', '--date', '--all', '--spots', '--apply'],
+  },
+  h4: {
+    takesManifest: false,
+    flags: ['--symbol', '--date', '--all', '--apply'],
   },
   'h5-days': { takesManifest: false, flags: [] },
   h5: {
@@ -281,6 +301,10 @@ export function parseHistoryArgs(argv: readonly string[]): HistoryArgs {
   if (args.command === 'h2-days' || args.command === 'h2') {
     requireH2Flags(args.command, args);
   }
+  if (args.command === 'h4') {
+    if (args.symbol === null) throw new Error('h4 needs --symbol SPX or NDX');
+    requireDateOrAll('h4', args);
+  }
   if (args.command === 'classify' && args.symbol === null) {
     throw new Error('classify needs --symbol SPX or NDX');
   }
@@ -292,17 +316,29 @@ export function parseHistoryArgs(argv: readonly string[]): HistoryArgs {
  * the folder of price files, and for `h2` one way to name the days, `--date` or
  * `--all`, never both. Throws a message that names the fault.
  */
-function requireH2Flags(
-  command: 'h2-days' | 'h2',
-  { symbol, spots, date, all }: HistoryArgs,
-): void {
-  if (symbol === null) throw new Error(`${command} needs --symbol SPX or NDX`);
-  if (spots === null) throw new Error(`${command} needs --spots <dir>`);
+function requireH2Flags(command: 'h2-days' | 'h2', args: HistoryArgs): void {
+  if (args.symbol === null) {
+    throw new Error(`${command} needs --symbol SPX or NDX`);
+  }
+  if (args.spots === null) throw new Error(`${command} needs --spots <dir>`);
   if (command === 'h2-days') return;
+  requireDateOrAll('h2', args);
+}
+
+/**
+ * What `h2` and `h4` need on top of the flags they may take: one way to name
+ * the days, `--date` or `--all`, never both. Throws a message that names the
+ * fault.
+ */
+function requireDateOrAll(
+  command: 'h2' | 'h4',
+  { date, all }: HistoryArgs,
+): void {
   if (date !== null && all) {
     throw new Error('--date cannot be used with --all');
   }
-  if (date === null && !all) throw new Error('h2 needs --date, or --all');
+  if (date === null && !all)
+    throw new Error(`${command} needs --date, or --all`);
 }
 
 /**

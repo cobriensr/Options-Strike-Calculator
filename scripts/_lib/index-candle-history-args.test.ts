@@ -204,6 +204,54 @@ describe('parseHistoryArgs', () => {
     expect(USAGE).toMatch(/never overwrites a schwab row/);
   });
 
+  it('reads h4 with its symbol and one date or --all, a dry run unless --apply', () => {
+    expect(
+      parseHistoryArgs(['h4', '--symbol', 'NDX', '--date', '2026-07-22']),
+    ).toMatchObject({
+      command: 'h4',
+      symbol: 'NDX',
+      date: '2026-07-22',
+      all: false,
+      apply: false,
+      spots: null,
+    });
+    expect(
+      parseHistoryArgs(['h4', '--apply', '--all', '--symbol', 'SPX']),
+    ).toMatchObject({
+      command: 'h4',
+      symbol: 'SPX',
+      date: null,
+      all: true,
+      apply: true,
+    });
+  });
+
+  it('says in the usage what h4 clips and with what, that it refuses both windows even in a dry run, and what a fault is', () => {
+    const entry = USAGE.slice(
+      USAGE.indexOf('  h4 --symbol'),
+      USAGE.indexOf('  classify --symbol'),
+    );
+
+    expect(entry).toMatch(
+      /h4 --symbol SPX\|NDX \(--date D \| --all\) \[--apply\]/,
+    );
+    expect(entry).toMatch(/Schwab's daily high and low/);
+    // One Schwab call, so both windows apply to a dry run too.
+    expect(entry).toMatch(/dry run too, so it refuses both windows/);
+    expect(entry).toMatch(/0\.01 pt/);
+    expect(entry).toMatch(/high = min\(high, max\(day high,\s+open, close\)\)/);
+    expect(entry).toMatch(/low = max\(low, min\(day low, open, close\)\)/);
+    // A body outside the range is a fault, which does not change the exit code.
+    expect(entry).toMatch(/fault/);
+    expect(entry).toMatch(/exit code unchanged/);
+    expect(entry).toMatch(/history-h4/);
+    expect(entry).toMatch(/a schwab,\s+etf_live or NULL-source row never is/);
+    expect(entry).toMatch(/a re-run writes nothing/);
+    expect(entry).toMatch(/two sample bars/);
+    // The closing paragraph names h4 among the commands whose dry run is refused.
+    expect(USAGE).toMatch(/h2, h4 and h5 in a dry run too/);
+  });
+
   it('reads classify with its symbol, a dry run unless --apply', () => {
     expect(parseHistoryArgs(['classify', '--symbol', 'NDX'])).toMatchObject({
       command: 'classify',
@@ -403,6 +451,42 @@ describe('parseHistoryArgs', () => {
       'h1 with --all',
       ['h1', '--symbol', 'SPX', '--date', '2026-11-12', '--all'],
       /h1 does not take --all/,
+    ],
+    ['h4 with no symbol', ['h4', '--all'], /h4 needs --symbol SPX or NDX/],
+    [
+      'h4 with a symbol that is not stored',
+      ['h4', '--symbol', 'SPY', '--all'],
+      /--symbol must be SPX or NDX/,
+    ],
+    [
+      'h4 with neither a date nor --all',
+      ['h4', '--symbol', 'SPX'],
+      /h4 needs --date, or --all/,
+    ],
+    [
+      'h4 with --date and --all',
+      ['h4', '--symbol', 'SPX', '--date', '2026-07-22', '--all'],
+      /--date cannot be used with --all/,
+    ],
+    [
+      'h4 with a range',
+      ['h4', '--symbol', 'SPX', '--from', '2026-07-22', '--to', '2026-07-23'],
+      /h4 does not take --from/,
+    ],
+    [
+      'h4 with a spots folder',
+      ['h4', '--symbol', 'SPX', '--all', '--spots', 's'],
+      /h4 does not take --spots/,
+    ],
+    [
+      'h4 with a ticker',
+      ['h4', '--symbol', 'SPX', '--all', '--ticker', 'SPY'],
+      /h4 does not take --ticker/,
+    ],
+    [
+      'h4 with a positional',
+      ['h4', 'x', '--symbol', 'SPX', '--all'],
+      /takes no argument/,
     ],
     [
       'classify with no symbol',
