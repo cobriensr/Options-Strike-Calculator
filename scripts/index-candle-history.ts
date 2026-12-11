@@ -8,8 +8,19 @@
  * Spec: docs/superpowers/specs/2026-12-05-index-candles-schwab-design.md
  * (Phases 7-8). Plan: docs/superpowers/plans/2026-12-08-index-candles-history.md.
  *
+ *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts h1 --symbol SPX|NDX (--date D | --from D --to D) [--apply]
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts undo <manifest> [--apply]
  *   node --import tsx --env-file=.env.local scripts/index-candle-history.ts changed-days [--kinds h1,h2,h4,h5] [--symbol SPX|NDX]
+ *
+ * `h1` (scripts/_lib/index-candle-h1.ts) replaces the stored bars of the
+ * trading days from 2026-10-12 up to the day before the switch floor with
+ * Schwab's own one-minute bars, taken from the saved file of the day in the
+ * main checkout's docs/tmp/spx-candle-repair/schwab-1m/ or, for a day with no
+ * file, from one Schwab call that is saved there first (a dry run makes the
+ * call too). It overwrites only rows that are not already `schwab`, as writer
+ * `history-h1`, and writes nothing for a day Schwab's bars do not complete: the
+ * day is listed with its missing, untrusted and halt minutes and the run ends
+ * with exit 1. Clock times in its output are CT.
  *
  * Every write command is a dry run unless --apply is given. With --apply a
  * step writes an exact-window JSONL backup and a manifest (`committed: false`)
@@ -34,8 +45,11 @@
  * WARNING: .env.local points at the PRODUCTION Neon branch. Read the dry run
  * first.
  *
- * Environment: DATABASE_URL, for `undo` (it is not read for `changed-days`,
- * which reads the manifests in the folder only).
+ * Environment: DATABASE_URL, for `h1` and `undo` (it is not read for
+ * `changed-days`, which reads the manifests in the folder only). `h1` also
+ * reads the Schwab login and the Redis it is kept in (UPSTASH_REDIS_REST_URL,
+ * UPSTASH_REDIS_REST_TOKEN, SCHWAB_CLIENT_ID, SCHWAB_CLIENT_SECRET) when a day
+ * has no saved file.
  *
  * Exit codes: 0 done, 1 a day skipped or failed (or DATABASE_URL missing, or
  * the run aborted), 2 bad flags, 3 a guard refused. The code is set on
@@ -45,12 +59,14 @@
 
 import { neon } from '@neondatabase/serverless';
 
+import type { StoredSymbol } from '../api/_lib/index-bar-rules.js';
 import {
   EXIT_BAD_ARGS,
   EXIT_FAILED,
   EXIT_OK,
   redact,
 } from './_lib/backfill-cli.mjs';
+import { runH1 } from './_lib/index-candle-h1.js';
 import {
   USAGE,
   parseHistoryArgs,
@@ -65,6 +81,32 @@ import {
 
 const databaseUrl = process.env.DATABASE_URL;
 const say = (line: string) => console.log(redact(line, { databaseUrl }));
+
+/** Print a command's lines: a report on stdout, a refusal on stderr. */
+function print(lines: readonly string[], toStdout: boolean): void {
+  for (const line of lines) {
+    if (toStdout) say(line);
+    else console.error(redact(line, { databaseUrl }));
+  }
+}
+
+async function runH1Command(args: HistoryArgs): Promise<number> {
+  if (!databaseUrl) {
+    console.error('Missing DATABASE_URL (run with --env-file=.env.local)');
+    return EXIT_FAILED;
+  }
+  // The parser guarantees a symbol and either --date or the --from/--to pair.
+  const from = (args.date ?? args.from) as string;
+  const { exitCode, lines } = await runH1(neon(databaseUrl), {
+    symbol: args.symbol as StoredSymbol,
+    from,
+    to: (args.date ?? args.to) as string,
+    apply: args.apply,
+  });
+  // The per-day report of a run that ended with a failed day is output too.
+  print(lines, exitCode === EXIT_OK || exitCode === EXIT_FAILED);
+  return exitCode;
+}
 
 async function runChangedDays(args: HistoryArgs): Promise<number> {
   const changed = await changedDays(historyBackupDir(), args.kinds);
@@ -82,11 +124,8 @@ async function runUndoCommand(args: HistoryArgs): Promise<number> {
     args.manifest as string,
     { apply: args.apply },
   );
-  for (const line of lines) {
-    // A refusal is an error line; a report is output.
-    if (exitCode === EXIT_OK) say(line);
-    else console.error(redact(line, { databaseUrl }));
-  }
+  // A refusal is an error line; a report is output.
+  print(lines, exitCode === EXIT_OK);
   return exitCode;
 }
 
@@ -100,9 +139,14 @@ async function main(): Promise<number> {
     return EXIT_BAD_ARGS;
   }
   try {
-    return args.command === 'undo'
-      ? await runUndoCommand(args)
-      : await runChangedDays(args);
+    switch (args.command) {
+      case 'h1':
+        return await runH1Command(args);
+      case 'undo':
+        return await runUndoCommand(args);
+      case 'changed-days':
+        return await runChangedDays(args);
+    }
   } catch (err) {
     console.error(
       redact(

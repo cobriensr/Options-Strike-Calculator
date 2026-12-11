@@ -38,8 +38,117 @@ describe('parseHistoryArgs', () => {
     ).toMatchObject({ kinds: ['h1', 'h4'], symbol: 'NDX' });
   });
 
+  it('reads h1 with its symbol and one date or a pair, a dry run unless --apply', () => {
+    expect(
+      parseHistoryArgs(['h1', '--symbol', 'SPX', '--date', '2026-11-12']),
+    ).toMatchObject({
+      command: 'h1',
+      symbol: 'SPX',
+      date: '2026-11-12',
+      from: null,
+      to: null,
+      apply: false,
+    });
+    expect(
+      parseHistoryArgs([
+        'h1',
+        '--apply',
+        '--symbol',
+        'NDX',
+        '--from',
+        '2026-10-12',
+        '--to',
+        '2026-10-16',
+      ]),
+    ).toMatchObject({
+      command: 'h1',
+      symbol: 'NDX',
+      date: null,
+      from: '2026-10-12',
+      to: '2026-10-16',
+      apply: true,
+    });
+    // One day as a range is fine.
+    expect(
+      parseHistoryArgs([
+        'h1',
+        '--symbol',
+        'SPX',
+        '--from',
+        '2026-11-12',
+        '--to',
+        '2026-11-12',
+      ]),
+    ).toMatchObject({ from: '2026-11-12', to: '2026-11-12' });
+  });
+
   it.each([
     ['no command', [], /command/],
+    [
+      'h1 with no symbol',
+      ['h1', '--date', '2026-11-12'],
+      /h1 needs --symbol SPX or NDX/,
+    ],
+    [
+      'h1 with no date at all',
+      ['h1', '--symbol', 'SPX'],
+      /h1 needs --date, or --from and --to/,
+    ],
+    [
+      'h1 with --date and --from',
+      [
+        'h1',
+        '--symbol',
+        'SPX',
+        '--date',
+        '2026-11-12',
+        '--from',
+        '2026-11-10',
+        '--to',
+        '2026-11-12',
+      ],
+      /--date cannot be used with --from or --to/,
+    ],
+    [
+      'h1 with --date and --to',
+      ['h1', '--symbol', 'SPX', '--date', '2026-11-12', '--to', '2026-11-12'],
+      /--date cannot be used with --from or --to/,
+    ],
+    [
+      'h1 with --from alone',
+      ['h1', '--symbol', 'SPX', '--from', '2026-11-12'],
+      /--from and --to come as a pair/,
+    ],
+    [
+      'h1 with --to alone',
+      ['h1', '--symbol', 'SPX', '--to', '2026-11-12'],
+      /--from and --to come as a pair/,
+    ],
+    [
+      'h1 with --from after --to',
+      ['h1', '--symbol', 'SPX', '--from', '2026-11-13', '--to', '2026-11-12'],
+      /--from 2026-11-13 is after --to 2026-11-12/,
+    ],
+    [
+      'h1 with a date that is not real',
+      ['h1', '--symbol', 'SPX', '--date', '2026-02-30'],
+      /--date must be a real YYYY-MM-DD date/,
+    ],
+    [
+      'h1 with a symbol that is not stored',
+      ['h1', '--symbol', 'SPY', '--date', '2026-11-12'],
+      /--symbol must be SPX or NDX/,
+    ],
+    [
+      'h1 with a flag it does not take',
+      ['h1', '--symbol', 'SPX', '--date', '2026-11-12', '--kinds', 'h1'],
+      /h1 does not take --kinds/,
+    ],
+    [
+      'h1 with a positional',
+      ['h1', 'x', '--symbol', 'SPX', '--date', '2026-11-12'],
+      /takes no argument/,
+    ],
     ['an unknown command', ['frobnicate'], /unknown command "frobnicate"/],
     ['undo with no manifest', ['undo'], /needs a manifest/],
     ['undo with two manifests', ['undo', 'a', 'b'], /one manifest/],

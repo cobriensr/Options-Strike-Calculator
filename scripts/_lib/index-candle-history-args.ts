@@ -30,6 +30,15 @@ export const USAGE = [
   'Usage: node --import tsx --env-file=<env file> scripts/index-candle-history.ts <command> [flags]',
   '',
   'Commands:',
+  '  h1 --symbol SPX|NDX (--date D | --from D --to D) [--apply]',
+  "                               H1: Schwab's own one-minute bars in place of the stored ones, for",
+  '                               trading days from 2026-10-12 up to the day before the switch floor.',
+  '                               A day takes its saved file (docs/tmp/spx-candle-repair/schwab-1m/)',
+  '                               or, with none, one Schwab call (saved there, even in a dry run).',
+  '                               It overwrites only rows that are not already schwab, writes a',
+  '                               backup and manifest first, and writes nothing for a day that is',
+  '                               not complete (listed with its missing minutes, exit 1). Clock',
+  '                               times print in CT. No Schwab call on a weekday 13:00-22:59 UTC.',
   '  undo <manifest> [--apply]    put one run back: its backed-up rows restored, the minutes it',
   '                               inserted deleted. Works on a manifest that never committed.',
   '                               Undo newest first: it restores the whole day, so --apply refuses',
@@ -50,6 +59,10 @@ export const USAGE = [
 
 /** The commands, and the flags each takes (a later task adds its command here). */
 const COMMANDS = {
+  h1: {
+    takesManifest: false,
+    flags: ['--symbol', '--date', '--from', '--to', '--apply'],
+  },
   undo: { takesManifest: true, flags: ['--apply'] },
   'changed-days': { takesManifest: false, flags: ['--kinds', '--symbol'] },
 } as const satisfies Record<
@@ -177,7 +190,7 @@ export function parseHistoryArgs(argv: readonly string[]): HistoryArgs {
   const from = value('--from');
   const to = value('--to');
   const kinds = value('--kinds');
-  return {
+  const args: HistoryArgs = {
     command: command as HistoryCommand,
     manifest: positional[0] ?? null,
     symbol:
@@ -196,4 +209,26 @@ export function parseHistoryArgs(argv: readonly string[]): HistoryArgs {
     spots: value('--spots') ?? null,
     kinds: kinds === undefined ? [...PRICE_KINDS] : kindsFlag(kinds),
   };
+  if (args.command === 'h1') requireH1Flags(args);
+  return args;
+}
+
+/**
+ * What `h1` needs on top of the flags it may take: a symbol, and one way to
+ * name the days, `--date` or the pair `--from` and `--to`, never both. Throws
+ * a message that names the fault.
+ */
+function requireH1Flags({ symbol, date, from, to }: HistoryArgs): void {
+  if (symbol === null) throw new Error('h1 needs --symbol SPX or NDX');
+  if (date !== null && (from !== null || to !== null)) {
+    throw new Error('--date cannot be used with --from or --to');
+  }
+  if (date !== null) return;
+  if (from === null && to === null) {
+    throw new Error('h1 needs --date, or --from and --to');
+  }
+  if (from === null || to === null) {
+    throw new Error('--from and --to come as a pair');
+  }
+  if (from > to) throw new Error(`--from ${from} is after --to ${to}`);
 }
