@@ -378,10 +378,10 @@ landed days triggers a re-land on its own.
   same content under a new ETag suggests ETag churn rather than a rewrite.
 - When there were days to probe but none could be compared (every probe failed,
   returned no ETag or was left for lack of probe budget), the run sends one
-  warning, `nightly rewrite check unavailable`, with the day count in `days` and why in
-  `reasons`: each distinct reason once, in the order first met. A reason is a failed
-  probe's kind and detail (a download error) or its class name (any other exception),
-  `probe returned no ETag` or `no probe budget left`.
+  warning, `nightly rewrite check unavailable`, with the day count in `days` and
+  why in `reasons`: each distinct reason once, in the order first met. A reason is
+  a failed probe's kind and detail (a download error) or its class name (any other
+  exception), `probe returned no ETag` or `no probe budget left`.
 - The same night, `enrich-outcomes` clears the outcome markers of every day the
   tape landed, re-landed days included, so the new tape's outcomes replace the old
   ones (see "Enrichment").

@@ -17,7 +17,7 @@ uw_client builds it to be log-safe.
 
 Days reach Sentry through the caller's `on_outcome` (monitoring.report_outcome). The
 one Sentry call made here is the run's `nightly rewrite check unavailable` warning. Its
-`reasons` follow the same rule as `detail`, with a TapeDownloadError's `detail` added:
+`reasons` follow the same rule as `DayOutcome.detail`, with a TapeDownloadError's `detail` added:
 its kind and detail text, any other exception's class name or a fixed phrase, never
 other exception text or a URL.
 """
