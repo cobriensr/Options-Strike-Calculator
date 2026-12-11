@@ -25,6 +25,12 @@
  *                          UNIQUE (fired_at, signal_type, node_strike)
  *   training_features, day_labels, day_embeddings, flow_regime_0dte_daily
  *                          `date DATE PRIMARY KEY` (#9, #10, #73, #189)
+ *   vega_spike_events      `id BIGSERIAL PRIMARY KEY` (#93), with
+ *                          UNIQUE (ticker, timestamp); scoped by its `date`
+ *                          DATE column. A restore puts back each spike's own
+ *                          id and its fwd_return_* columns (the re-run of
+ *                          api/cron/enrich-vega-spike-returns.ts `?date=`
+ *                          rewrites them)
  * A table whose primary key is not one column is refused.
  *
  * A date in scope is the table's DATE column, or for fired_at (timestamptz)
@@ -72,6 +78,7 @@ export const BACKUP_TABLES = Object.freeze({
   ws_gamma_setup_fires: 'fired_at',
   flow_regime_0dte_daily: 'date',
   day_embeddings: 'date',
+  vega_spike_events: 'date',
 });
 
 const GAMMA_TABLE = 'ws_gamma_setup_fires';

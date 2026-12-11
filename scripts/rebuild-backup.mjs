@@ -10,7 +10,8 @@
  * the pglite test covers.
  *
  * The tables: training_features, day_labels, ws_gamma_setup_fires,
- * flow_regime_0dte_daily and day_embeddings. Nothing else is accepted.
+ * flow_regime_0dte_daily, day_embeddings and vega_spike_events. Nothing else is
+ * accepted.
  *
  * A backup is two files in <main checkout>/docs/tmp/spx-candle-repair/rebuild/:
  * <table>-<first>..<last>-<UTC stamp>.jsonl (every column of every row as text)

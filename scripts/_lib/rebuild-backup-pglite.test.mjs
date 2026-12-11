@@ -175,6 +175,44 @@ async function addFire(overrides = {}) {
   return rows[0].id;
 }
 
+const VEGA = 'vega_spike_events';
+
+let nextSpikeMinute = 0;
+const SPIKE_DEFAULTS = {
+  ticker: 'SPY',
+  date: '2026-03-26',
+  dir_vega_flow: '1250000.5',
+  z_score: '9.8765',
+  vs_prior_max: '2.5',
+  prior_max: '500000.25',
+  baseline_mad: '31000.125',
+  bars_elapsed: 45,
+  confluence: false,
+  fwd_return_5m: '0.000947867298',
+  fwd_return_15m: '-0.0012',
+  fwd_return_30m: '0.00315',
+  fwd_return_eod: '0.0102',
+};
+
+/** Insert one vega spike (a distinct minute of 03-26 by default); returns its id as text. */
+async function addSpike(overrides = {}) {
+  const row = {
+    ...SPIKE_DEFAULTS,
+    timestamp: new Date(
+      Date.UTC(2026, 2, 26, 14, 30) + nextSpikeMinute++ * 60_000,
+    ).toISOString(),
+    ...overrides,
+  };
+  const names = Object.keys(row);
+  const { rows } = await pg.query(
+    `INSERT INTO ${VEGA} (${names.join(', ')})
+     VALUES (${names.map((_, i) => `$${i + 1}`).join(', ')})
+     RETURNING id::text AS id`,
+    Object.values(row),
+  );
+  return rows[0].id;
+}
+
 /** Every row of a table as Postgres writes it, for before/after equality. */
 async function dump(table, orderBy) {
   const { rows } = await pg.query(
@@ -231,7 +269,7 @@ function beforeWriteOnce(marker, act) {
 beforeAll(async () => {
   pg = await PGlite.create();
   await pg.query('CREATE TABLE analyses (id SERIAL PRIMARY KEY)');
-  for (const id of [9, 10, 179, 189]) await applyMigration(pg, id);
+  for (const id of [9, 10, 179, 189, 93, 96]) await applyMigration(pg, id);
 }, 60_000);
 
 afterAll(async () => {
@@ -243,7 +281,7 @@ beforeEach(async () => {
   sql = neonLike(pg, hooks);
   await pg.query(`SET TimeZone = 'UTC'`);
   await pg.query(
-    `TRUNCATE ${GAMMA}, training_features, day_labels, flow_regime_0dte_daily RESTART IDENTITY`,
+    `TRUNCATE ${GAMMA}, training_features, day_labels, flow_regime_0dte_daily, vega_spike_events RESTART IDENTITY`,
   );
   tmp = mkdtempSync(path.join(tmpdir(), 'rebuild-backup-'));
 });
@@ -260,13 +298,14 @@ afterEach(async () => {
 // ── The allowlist ──────────────────────────────────────────
 
 describe('the table allowlist', () => {
-  it('names the five tables and the date column of each', () => {
+  it('names the six tables and the date column of each', () => {
     expect(BACKUP_TABLES).toEqual({
       training_features: 'date',
       day_labels: 'date',
       ws_gamma_setup_fires: 'fired_at',
       flow_regime_0dte_daily: 'date',
       day_embeddings: 'date',
+      vega_spike_events: 'date',
     });
     expect(Object.isFrozen(BACKUP_TABLES)).toBe(true);
   });
@@ -418,6 +457,7 @@ describe('backupRows', () => {
     ['training_features', 'date'],
     ['day_labels', 'date'],
     ['flow_regime_0dte_daily', 'date'],
+    ['vega_spike_events', 'id'],
   ])('reads the key of %s from the primary key: %s', async (table, key) => {
     const result = await backupRows(sql, {
       table,
@@ -425,6 +465,59 @@ describe('backupRows', () => {
       backupDir: tmp,
     });
     expect(manifestOf(result.path).keyColumn).toBe(key);
+  });
+
+  it('backs up vega_spike_events by its DATE column, every column as text, keyed by id', async () => {
+    const spy = await addSpike({ ticker: 'SPY' });
+    // A row whose date column and timestamp disagree (a misdated one): the
+    // DATE column scopes it, as the cron's `WHERE date = D` does, so the backup
+    // holds exactly the rows a re-run of D rewrites.
+    const late = await addSpike({
+      ticker: 'QQQ',
+      timestamp: '2026-03-27T14:30:00Z',
+      fwd_return_30m: null,
+      fwd_return_eod: null,
+    });
+    await addSpike({ date: '2026-03-27', timestamp: '2026-03-26T19:00:00Z' });
+    await addSpike({ date: '2026-03-25' });
+
+    const result = await backupRows(sql, {
+      table: VEGA,
+      dates: ['2026-03-26'],
+      backupDir: tmp,
+    });
+
+    expect(result.rows).toBe(2);
+    const lines = readJsonl(result.path);
+    expect(lines.map((r) => r.id)).toEqual([spy, late]);
+    expect(lines[0]).toMatchObject({
+      ticker: 'SPY',
+      date: '2026-03-26',
+      dir_vega_flow: '1250000.5',
+      bars_elapsed: '45',
+      confluence: 'false',
+      fwd_return_5m: '0.000947867298',
+      fwd_return_15m: '-0.0012',
+      fwd_return_eod: '0.0102',
+    });
+    expect(lines[1]).toMatchObject({
+      ticker: 'QQQ',
+      timestamp: '2026-03-27 14:30:00+00',
+      fwd_return_30m: null,
+      fwd_return_eod: null,
+    });
+    expect(
+      lines.every((row) =>
+        Object.values(row).every((v) => v === null || typeof v === 'string'),
+      ),
+    ).toBe(true);
+    expect(manifestOf(result.path)).toMatchObject({
+      table: VEGA,
+      keyColumn: 'id',
+      dateColumn: 'date',
+      dates: ['2026-03-26'],
+      rowCount: 2,
+    });
   });
 
   it('records an empty scope: an empty file and a manifest that says so', async () => {
@@ -1450,6 +1543,48 @@ describe('restoreRows', () => {
     expect(await dump('flow_regime_0dte_daily', 'date')).toEqual(before);
   });
 
+  it('restores vega_spike_events from its backup: the ids and the returns come back as they were', async () => {
+    const first = await addSpike({ ticker: 'SPY' });
+    await addSpike({
+      ticker: 'QQQ',
+      fwd_return_30m: null,
+      fwd_return_eod: null,
+    });
+    await addSpike({ date: '2026-03-27' }); // outside the backup
+    const before = await dump(VEGA, 'id');
+    const backup = await backupRows(sql, {
+      table: VEGA,
+      dates: ['2026-03-26'],
+      backupDir: tmp,
+    });
+
+    // The redo rewrites the returns of the day's spikes, and a re-detection
+    // deletes one and re-inserts the same (ticker, timestamp) under a new id.
+    await pg.query(
+      `UPDATE ${VEGA} SET fwd_return_5m = 0.5, fwd_return_15m = NULL, fwd_return_eod = 0.7
+       WHERE date = '2026-03-26'`,
+    );
+    const {
+      rows: [{ ts }],
+    } = await pg.query(
+      `SELECT timestamp::text AS ts FROM ${VEGA} WHERE id = $1`,
+      [first],
+    );
+    await pg.query(`DELETE FROM ${VEGA} WHERE id = $1`, [first]);
+    const rebuilt = await addSpike({
+      ticker: 'SPY',
+      timestamp: ts,
+      fwd_return_5m: '0.5',
+    });
+    expect(rebuilt).not.toBe(first);
+
+    const result = await doRestore({ table: VEGA, backupPath: backup.path });
+
+    expect(result).toEqual({ restored: 2, deleted: 2 });
+    // Every column of every row, the ids and the returns included, as backed up.
+    expect(await dump(VEGA, 'id')).toEqual(before);
+  });
+
   it('restores an empty scope by removing what the rebuild created there', async () => {
     const backup = await backupRows(sql, {
       table: 'flow_regime_0dte_daily',
@@ -1998,6 +2133,34 @@ describe('parseRebuildArgs', () => {
     ).toEqual({
       mode: 'restore',
       table: 'day_embeddings',
+      backupFile: FILE,
+      apply: false,
+    });
+  });
+
+  it('takes vega_spike_events for a backup and for a restore', () => {
+    expect(
+      parseRebuildArgs([
+        '--backup',
+        'vega_spike_events',
+        '--dates',
+        '2026-10-12..2026-10-13',
+      ]),
+    ).toEqual({
+      mode: 'backup',
+      table: 'vega_spike_events',
+      dates: ['2026-10-12', '2026-10-13'],
+    });
+    expect(
+      parseRebuildArgs([
+        '--restore',
+        'vega_spike_events',
+        '--backup-file',
+        FILE,
+      ]),
+    ).toEqual({
+      mode: 'restore',
+      table: 'vega_spike_events',
       backupFile: FILE,
       apply: false,
     });
