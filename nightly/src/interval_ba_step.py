@@ -23,8 +23,9 @@ The work list:
   will land for it, so it would otherwise wait every night for good. It gets no
   `interval_ba_tape_days` row: if a tape does land (the marker deleted and the day re-landed,
   or a tape put there by hand), the day is worked. A tape in R2 wins over the marker. The
-  markers are listed once, only on a night a day has no tape; if that listing fails (logged by
-  class alone) every such day waits, as it did before the markers were read.
+  markers are listed once, only on a night a day has no tape (`tape_unavailable`, shared with
+  enrich-outcomes); if that listing fails (logged by class alone) every such day waits, as it
+  did before the markers were read.
 - A day whose inserts were held (heal_day's `inserts_held`) keeps the marker heal_day wrote: a
   retry would hold again. Its health alert asks the owner to fix the settings or change the
   constants; deleting the marker then redoes the day.
@@ -117,10 +118,10 @@ from interval_ba_replay import (
     read_covering_settings,
     replay_day,
 )
-from r2_store import R2Store
 from research_store import ResearchStore
 from resources import connect_db, open_reader
 from steps import StepContext, StepResult
+from tape_unavailable import unavailable_days
 
 if TYPE_CHECKING:
     from _tape_reader import TapeReader
@@ -226,7 +227,7 @@ def _heal_days(ctx: StepContext, days: Sequence[date], counts: dict[str, int]) -
     with open_reader(ctx.settings, INTERVAL_BA_CACHE_DIR) as reader:
         store = ResearchStore(ctx.settings)
         landed = reader.landed_days()
-        unavailable = _unavailable_days(ctx, days, landed)
+        unavailable = unavailable_days(ctx.settings, days, landed, "interval-ba")
         for position, day in enumerate(days):
             if _must_stop(ctx, counts):
                 counts["days_left"] = len(days) - position
@@ -235,31 +236,6 @@ def _heal_days(ctx: StepContext, days: Sequence[date], counts: dict[str, int]) -
                 _skip_missing_tape(day, day in unavailable, counts)
                 continue
             _heal_one(ctx, reader, store, day, counts)
-
-
-def _unavailable_days(ctx: StepContext, days: Sequence[date], landed: set[date]) -> set[date]:
-    """The days the tape job marked unavailable in R2, listed only when a day of `days` has no
-    tape; empty otherwise.
-
-    The listing is a read of its own, so a failure of it (the client, the request) is not the
-    step's: it is logged by class alone, and the result is empty, which makes every day with no
-    tape wait, as it did before the markers were read.
-
-    The client is R2Store's, built by `make_client`: botocore's default timeouts (60 s to connect,
-    60 s to read) and retries, not the reader's 10 s connect timeout. An endpoint that stops
-    answering in the seconds between the reader's listing and this one can hold the call for
-    minutes before the failure is caught, and the days then find less than their budget left: the
-    step ends `partial` with all of them as `days_left`. Accepted: it takes an outage in that
-    window, and the next night starts over.
-    """
-    if all(day in landed for day in days):
-        return set()
-    try:
-        return R2Store(ctx.settings).unavailable()
-    except Exception as exc:
-        # The class only: botocore's text carries the endpoint URL, which holds the R2 account id.
-        log.warning("interval-ba unavailable-day listing failed (%s)", type(exc).__name__)
-        return set()
 
 
 def _skip_missing_tape(day: date, unavailable: bool, counts: dict[str, int]) -> None:

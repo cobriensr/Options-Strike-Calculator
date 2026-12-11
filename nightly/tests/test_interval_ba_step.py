@@ -44,6 +44,7 @@ from sentry_sdk.transport import Transport
 import interval_ba_step
 import resources
 import steps
+import tape_unavailable
 from calendar_nyse import trading_days
 from config import Settings, load_settings
 from constants import (
@@ -423,7 +424,8 @@ def night(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Night:
     monkeypatch.setattr(interval_ba_step, "replay_day", n.replay)
     monkeypatch.setattr(interval_ba_step, "heal_day", n.heal)
     monkeypatch.setattr(interval_ba_step, "ResearchStore", n.store_class)
-    monkeypatch.setattr(interval_ba_step, "R2Store", n.r2_class)
+    # The shared helper builds the client, so it is patched where the helper looks it up.
+    monkeypatch.setattr(tape_unavailable, "R2Store", n.r2_class)
     # The day file is written under the cache directory; open_reader, which makes it, is patched.
     monkeypatch.setattr(interval_ba_step, "INTERVAL_BA_CACHE_DIR", cache_dir)
     monkeypatch.setattr(interval_ba_step.duckdb, "connect", n.duckdb_connect)
@@ -670,11 +672,8 @@ def test_the_unavailable_listing_failing_falls_back_to_waiting(
     assert result.counts["days_done"] == 4
     # Tried once for the night, not once for each day that waits.
     assert night.r2_class.call_count == 1
-    warnings_ = [
-        r.getMessage()
-        for r in caplog.records
-        if r.name == "interval_ba_step" and r.levelno >= logging.WARNING
-    ]
+    # The one warning of the night, from the shared helper's logger.
+    warnings_ = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert warnings_ == ["interval-ba unavailable-day listing failed (EndpointConnectionError)"]
     assert f"interval-ba {WORK[4]} waiting for the tape" in caplog.text
     assert "acct-1234" not in caplog.text
