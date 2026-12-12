@@ -424,8 +424,9 @@ only work is inversion is listed once the matched side's net flow exists. Bumpin
 nothing before that date. By the owner's decision the history is not recomputed: a fire
 dated before 2026-12-11 keeps the value it holds, the old rule's or none, for good, and
 the pass neither reads nor writes it (a day before that date is listed for outcome work
-alone). What would redo the history is moving `NEW_RULE_FROM` earlier. That rewrites
-every old value, and it needs a backup first (`scripts/lottery_exit_backup.py
+alone). What would redo the history is moving `NEW_RULE_FROM` earlier; the copy of it in
+`ml/src/lottery_scoring.py` moves with it, so the weights refit counts the same sessions.
+That rewrites every old value, and it needs a backup first (`scripts/lottery_exit_backup.py
 export-fires`, which refuses once any fire holds `inversion_version` 2, so from
 2026-12-12 on that check has to change first). The one exception to "for good" is by
 hand: a Bot-EOD run (`make enrich`) on an older day fills a fire that has no value and
@@ -961,6 +962,13 @@ or less could therefore tier a fire the gate did not count, and the gate would j
 tiering the feed does not show. A candidate that cannot match the active version's tier
 shares above that floor gets high cutoffs, which typically leave its tier 1 share under
 the band's 1%, so it is rejected at creation for that.
+
+Training and shadow evaluation count only fires dated `NEW_RULE_FROM` (2026-12-11, the
+first session the causal exit rule prices) or later, however far back the 90 days reach:
+the filter `TRAINING_FILTER_SQL` in `ml/src/lottery_scoring.py` holds a copy of that
+date, and `scripts/test_enrich_lottery_outcomes.py` fails when the two differ. So the
+session gate counts new-rule sessions only, and no candidate passes creation before the
+window holds 30 of them. A shadow is judged on new-rule sessions only too.
 
 **Notices.** Six fixed titles, all with the tags `service=nightly`,
 `step=lottery-refit`, `refit` (the kind) and `version`. The extras are aggregates only:

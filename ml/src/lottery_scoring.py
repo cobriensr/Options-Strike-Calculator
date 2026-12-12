@@ -14,8 +14,14 @@ The training population is defined once (plan D7, docs/superpowers/plans/
     non-null (spec decision 6);
   - ``SINGLE_LEG_FILTER``: the exchange's own trade code marks the anchor print
     as a single-leg trade; multi-leg, stock-tied and unknown rows stay out;
-  - an outcome present, and no flow-inversion value of an older exit rule (a
-    fire with no value at all is kept: it scores on realized_eod_pct).
+  - an outcome present, no flow-inversion value of an older exit rule (a fire
+    with no value at all is kept: it scores on realized_eod_pct), and a date of
+    ``NEW_RULE_FROM`` (2026-12-11, the first session of the version 2 exit
+    rule) or later. Without that floor, an older fire with no value would be
+    scored on its end-of-day return and count as a session, so
+    ``MIN_TRAIN_SESSIONS`` would pass on old sessions. With it, the 30-session
+    creation gate counts new-rule sessions only, and a shadow, which reads the
+    same population, is likewise judged on new-rule sessions only.
 The window is explicit: ``date > start AND date <= end``, with the end the
 session the refit trains through. No query asks the database for the date.
 ``drop_bug_rows`` then drops, in pandas, rows with
@@ -143,17 +149,30 @@ SINGLE_LEG_FILTER = "anchor_leg_kind = 'single'"
 # change all of them together.
 INVERSION_VERSION = 2
 
-# The population as a WHERE-clause body, without a date window. There is no
-# filter on how the inversion was sourced: a row still waiting for its tape
-# inversion falls back to realized_eod_pct through the outcome's COALESCE.
-# There is one on its rule: the history is not redone (the nightly leaves fires
-# before 2026-12-11 as they are), so values of the old rule (version 1, or no
-# version) sit beside the new ones for good, and the weights must not learn
-# from a return nobody could have earned. Such a row is left out, not scored on
-# its EOD return; only a fire with no value at all falls back. The
-# parentheses matter: without them the OR would let every fire with no value
-# past the other conditions. The version is written into the text, so the
-# fetch binds only the window.
+# The first session the version 2 exit rule prices: the training and the shadow
+# evaluation count no fire dated before it. The same date as NEW_RULE_FROM in
+# scripts/enrich_lottery_outcomes.py; scripts/test_enrich_lottery_outcomes.py
+# fails when the two differ. They move together, and moving it earlier is the
+# step that redoes the history (nightly/README.md), so it needs the same care.
+NEW_RULE_FROM = "2026-12-11"
+
+# The population as a WHERE-clause body, without the date window the fetch
+# binds. There is no filter on how the inversion was sourced: a row still
+# waiting for its tape inversion falls back to realized_eod_pct through the
+# outcome's COALESCE. There is one on its rule: the history is not redone (the
+# nightly leaves fires before NEW_RULE_FROM as they are), so values of the old
+# rule (version 1, or no version) sit beside the new ones for good, and the
+# weights must not learn from a return nobody could have earned. Such a row is
+# left out, not scored on its EOD return; only a fire with no value at all
+# falls back. The parentheses matter: without them the OR would let every fire
+# with no value past the other conditions.
+# The date floor closes the other half of that fallback. A fire before
+# NEW_RULE_FROM with no value would still be scored on its EOD return, and its
+# session would count toward MIN_TRAIN_SESSIONS, so the 30-session creation gate
+# could pass on sessions the new exit rule never priced. With the floor the gate
+# counts new-rule sessions only, and a shadow, which reads the same population
+# (plan D7), is likewise judged on new-rule sessions only. The version and the
+# date are written into the text, so the fetch binds only the window.
 TRAINING_FILTER_SQL = f"""
     cum_ncp_at_fire IS NOT NULL
     AND cum_npp_at_fire IS NOT NULL
@@ -163,6 +182,7 @@ TRAINING_FILTER_SQL = f"""
     )
     AND {SINGLE_LEG_FILTER}
     AND (inversion_version = {INVERSION_VERSION} OR realized_flow_inversion_pct IS NULL)
+    AND date >= '{NEW_RULE_FROM}'
     AND COALESCE(realized_flow_inversion_pct, realized_eod_pct) IS NOT NULL
 """
 
@@ -203,7 +223,8 @@ def drop_bug_rows(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def fetch_frame(conn: Any, start: date, end: date) -> pd.DataFrame:
-    """The training population with ``date > start AND date <= end``.
+    """The training population with ``date > start AND date <= end``, and no
+    fire dated before ``NEW_RULE_FROM`` whatever ``start`` is.
 
     ``conn`` is a psycopg2 connection; this runs one SELECT. The frame has the
     ``TRAINING_COLUMNS`` as floats (text columns and ``date`` as they come) and

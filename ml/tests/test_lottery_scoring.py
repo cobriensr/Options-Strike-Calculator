@@ -15,9 +15,10 @@ are tested on synthetic frames:
                                            effects
   main                                     a dry run that writes nothing
 
-Every frame is synthetic. Nothing reaches a database: the connection is a fake.
+Every frame is synthetic. Nothing reaches a database: the connection is a fake,
+and the one test that runs the filter SQL runs it on an in-memory DuckDB table.
 The import test and the main tests need scipy and ``utils``, which the nightly
-image does not have; the rest of this file needs only numpy and pandas.
+image does not have; the rest of this file needs only numpy, pandas and duckdb.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
+import duckdb
 import numpy as np
 import pandas as pd
 import pytest
@@ -601,6 +603,56 @@ def test_training_filter_sql_skips_a_value_of_the_old_exit_rule() -> None:
     # The version is written into the text, so the fetch still binds only the
     # window (test_fetch_frame_binds_an_explicit_window).
     assert "%s" not in sql
+
+
+def test_training_filter_sql_floors_the_population_at_new_rule_from() -> None:
+    sql = " ".join(TRAINING_FILTER_SQL.split())
+    assert ls.NEW_RULE_FROM == "2026-12-11"
+    # A literal in the text, never a bind: the fetch still binds only the window.
+    assert f"AND date >= '{ls.NEW_RULE_FROM}'" in sql
+    assert "%s" not in sql
+
+
+def test_training_filter_sql_keeps_a_fire_only_from_new_rule_from() -> None:
+    # The filter's own text, run on a real table. Every row is aligned, single-leg
+    # and has an end-of-day value, so only the date and the inversion value and
+    # version tell them apart.
+    first = date.fromisoformat(ls.NEW_RULE_FROM)
+    before = date.fromordinal(first.toordinal() - 1)
+    after = date.fromordinal(first.toordinal() + 3)
+    current, old = ls.INVERSION_VERSION, ls.INVERSION_VERSION - 1
+    # (id, session, inversion_version, realized_flow_inversion_pct)
+    rows = [
+        # No value, before the floor: dropped. This is the case the floor closes.
+        (1, before, None, None),
+        # No value, on the floor: kept, and scored on its EOD return.
+        (2, first, None, None),
+        # A value of the current rule: kept.
+        (3, first, current, 12.5),
+        # A value of the old rule: dropped.
+        (4, first, old, 12.5),
+        # A value of the current rule, before the floor: dropped by the floor alone.
+        (5, before, current, 12.5),
+        # No value, past the floor: kept. It is a floor, not a single day.
+        (6, after, None, None),
+    ]
+    con = duckdb.connect()
+    con.execute(
+        """
+        CREATE TABLE t (
+            id INTEGER, date DATE, option_type VARCHAR,
+            cum_ncp_at_fire DOUBLE, cum_npp_at_fire DOUBLE, anchor_leg_kind VARCHAR,
+            inversion_version INTEGER, realized_flow_inversion_pct DOUBLE,
+            realized_eod_pct DOUBLE
+        )
+        """
+    )
+    con.executemany(
+        "INSERT INTO t VALUES (?, ?, 'C', 10.0, 5.0, 'single', ?, ?, 4.0)", rows
+    )
+
+    kept = con.execute(f"SELECT id FROM t WHERE {TRAINING_FILTER_SQL} ORDER BY id")
+    assert [i for (i,) in kept.fetchall()] == [2, 3, 6]
 
 
 def test_training_columns_are_the_score_columns_and_the_outcome_columns() -> None:

@@ -803,6 +803,22 @@ def test_the_inversion_version_is_the_same_in_all_three_files():
     assert int(in_ml.group(1)) == enrich.INVERSION_VERSION
 
 
+def test_the_first_new_rule_session_is_the_same_in_the_weights_training():
+    # The weights refit trains on, and judges a shadow on, the fires dated from
+    # this day on, so its 30-session creation gate counts only sessions the new
+    # rule priced. Its copy of the date is a constant of its own, not an import,
+    # so moving one without the other must fail here.
+    repo = Path(__file__).resolve().parent.parent
+    py_text = (repo / 'ml' / 'src' / 'lottery_scoring.py').read_text(
+        encoding='utf-8'
+    )
+    in_ml = re.search(r'^NEW_RULE_FROM = ["\'](\d{4}-\d{2}-\d{2})["\']', py_text, re.M)
+    assert in_ml is not None, (
+        'ml/src/lottery_scoring.py lost its NEW_RULE_FROM = "YYYY-MM-DD" line'
+    )
+    assert in_ml.group(1) == enrich.NEW_RULE_FROM
+
+
 # English month names, spelled out: strftime's names follow the platform locale
 # and its no-padding day flag (%-d) exists on some platforms only.
 _MONTH_NAMES = (

@@ -212,6 +212,10 @@ INVERSION_VERSION = 2
 # so a version bump redoes nothing before this date. Clearing this limit is what
 # would redo history, and it needs a backup first (scripts/lottery_exit_backup.py
 # export-fires, which refuses to run once any fire holds version 2).
+# ml/src/lottery_scoring.py holds a copy of this date, which keeps the weights
+# refit (training and shadow evaluation) to the same sessions: it counts no fire
+# dated before it. The two move together, and test_enrich_lottery_outcomes.py
+# fails when they differ.
 NEW_RULE_FROM = '2026-12-11'
 # The most values a day may lose to a recompute, as a share of the values the
 # day holds. A day above it is refused (LostValuesError), nothing written.
