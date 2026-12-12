@@ -321,19 +321,84 @@ describe('fetchContractDayBars', () => {
     expect(out).toEqual({ kind: 'error', reason: 'malformed_json' });
   });
 
-  it('reports a 200 whose body read fails as a network error and releases the slot', async () => {
+  // undici rejects a body read with `TypeError: terminated` when UW resets the
+  // connection while the 200 streams (Sentry HV, 2026-12-07). It is retried
+  // like the same reset during connect (`fetch failed`).
+  const cutOffBody = (): Response =>
+    ({
+      ok: true,
+      status: 200,
+      text: () =>
+        Promise.reject(
+          new TypeError('terminated', {
+            cause: Object.assign(new Error('read ECONNRESET'), {
+              code: 'ECONNRESET',
+            }),
+          }),
+        ),
+    }) as unknown as Response;
+
+  it('retries a 200 whose body read keeps failing, then reports a network error and releases every slot', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    fetchMock.mockImplementation(() => Promise.resolve(cutOffBody()));
+
+    const pending = fetchContractDayBars('k', 'SPXW260930P07580000', DAY);
+    await vi.runAllTimersAsync();
+
+    expect(await pending).toEqual({
+      kind: 'error',
+      reason: expect.stringMatching(/^network: /),
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3); // 1 + 2 retries
+    expect(mockRelease).toHaveBeenCalledTimes(3);
+    expect(mockRelease).toHaveBeenNthCalledWith(1, 'slot-1');
+    expect(mockRelease).toHaveBeenNthCalledWith(2, 'slot-1');
+    expect(mockRelease).toHaveBeenNthCalledWith(3, 'slot-1');
+  });
+
+  it('names the endpoint template and the cause in the network reason it gives up with', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    fetchMock.mockImplementation(() => Promise.resolve(cutOffBody()));
+
+    const pending = fetchContractDayBars('k', 'SPXW260930P07580000', DAY);
+    await vi.runAllTimersAsync();
+
+    expect(await pending).toEqual({
+      kind: 'error',
+      reason:
+        'network: UW API body read failed (/option-contract/{id}/intraday): terminated',
+    });
+  });
+
+  it('recovers when the first body read is cut off and the retry returns good bars', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    fetchMock
+      .mockResolvedValueOnce(cutOffBody())
+      .mockResolvedValueOnce(response(200, JSON.stringify({ data: ROWS })));
+
+    const pending = fetchContractDayBars('k', 'SPXW260930P07580000', DAY);
+    await vi.runAllTimersAsync();
+
+    expect((await pending).kind).toBe('ok');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(mockAcquireUWSlot).toHaveBeenCalledTimes(2);
+    expect(mockRelease).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a 200 body read that fails with something other than a connection loss', async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       status: 200,
-      text: () => Promise.reject(new TypeError('terminated')),
+      text: () => Promise.reject(new RangeError('Invalid string length')),
     } as unknown as Response);
 
     const out = await fetchContractDayBars('k', 'SPXW260930P07580000', DAY);
 
     expect(out).toEqual({
       kind: 'error',
-      reason: expect.stringMatching(/^network: /),
+      reason: 'network: Invalid string length',
     });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(mockRelease).toHaveBeenCalledWith('slot-1');
   });
 

@@ -33,7 +33,7 @@ import {
 } from './uw-concurrency.js';
 import { acquireUWSlot } from './uw-rate-limit.js';
 import type { UwFetchOutcome } from './uw-result.js';
-import { parseUwHttpStatus, withRetry } from './uw-fetch.js';
+import { parseUwHttpStatus, readUwBody, withRetry } from './uw-fetch.js';
 
 /** UW 403s anonymous client UAs (e.g. Python-urllib); always identify. */
 export const UW_BACKFILL_USER_AGENT = 'strike-calculator-backfill/1.0';
@@ -126,9 +126,10 @@ export function parseIntradayBars(
 
 /**
  * Fetch one contract-day of minute bars. Transient failures (429, 5xx,
- * network) are retried by `withRetry`; whatever still fails comes back as
- * `{ kind: 'error' }` naming the cause — `http_<status>`, `network: …`,
- * `malformed_json`, or a parse reason — never as an empty day.
+ * network, a body cut off mid-stream) are retried by `withRetry`; whatever
+ * still fails comes back as `{ kind: 'error' }` naming the cause —
+ * `http_<status>`, `network: …`, `malformed_json`, or a parse reason — never
+ * as an empty day.
  */
 export async function fetchContractDayBars(
   apiKey: string,
@@ -158,7 +159,9 @@ export async function fetchContractDayBars(
           // `UW API <status>:` is the format withRetry classifies (429/5xx).
           throw new Error(`UW API ${r.status}: ${errText.slice(0, 200)}`);
         }
-        return await r.text();
+        // A body cut off mid-stream becomes a UwBodyReadError, which
+        // withRetry retries like the same reset during connect.
+        return await readUwBody(r.text(), url);
       } finally {
         await releaseConcurrencySlot(slotId);
       }

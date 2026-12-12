@@ -90,7 +90,9 @@ import {
   sendError,
   withRetry,
   uwFetch,
+  UwBodyReadError,
   UwHttpError,
+  parseUwHttpStatus,
   roundTo5Min,
   cronGuard,
   checkDataQuality,
@@ -115,6 +117,20 @@ function makeBotResult(isBot: boolean): Awaited<ReturnType<typeof checkBotId>> {
     isVerifiedBot: false,
     bypassed: false,
   } as Awaited<ReturnType<typeof checkBotId>>;
+}
+
+/**
+ * What undici rejects a response-body read with when the peer resets the
+ * connection while the body streams: `TypeError: terminated`, with the socket
+ * error as its `cause` (Sentry issue HV, 2026-12-07). The message has no
+ * transient token; the same reset during connect reads `fetch failed`.
+ */
+function bodyReadReset(): TypeError {
+  return new TypeError('terminated', {
+    cause: Object.assign(new Error('read ECONNRESET'), {
+      code: 'ECONNRESET',
+    }),
+  });
 }
 
 describe('api-helpers', () => {
@@ -902,6 +918,78 @@ describe('api-helpers', () => {
       expect(fn).toHaveBeenCalledTimes(1);
     });
 
+    // ── A UW body cut off mid-stream (Sentry HV) ──────────────────
+    // `uwFetch` and `fetchContractDayBars` turn undici's `TypeError:
+    // terminated` into a UwBodyReadError, and only that is retried.
+
+    describe('UwBodyReadError (a UW response body cut off mid-stream)', () => {
+      const cutOff = () =>
+        new UwBodyReadError('/stock/{id}/greek-flow', bodyReadReset());
+
+      it('is retried after the 1 s backoff and recovers when attempt 2 succeeds', async () => {
+        vi.useFakeTimers();
+        try {
+          const fn = vi
+            .fn()
+            .mockRejectedValueOnce(cutOff())
+            .mockResolvedValue('recovered');
+          const promise = withRetry(fn, 2);
+          await vi.advanceTimersByTimeAsync(999);
+          expect(fn).toHaveBeenCalledTimes(1);
+          await vi.advanceTimersByTimeAsync(1);
+          await expect(promise).resolves.toBe('recovered');
+          expect(fn).toHaveBeenCalledTimes(2);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it('makes 3 calls (backoff 1 s then 2 s) before rethrowing the same error when it persists', async () => {
+        vi.useFakeTimers();
+        try {
+          const persistent = cutOff();
+          const fn = vi.fn().mockRejectedValue(persistent);
+          const promise = withRetry(fn, 2);
+          const assertion = expect(promise).rejects.toBe(persistent);
+          await vi.advanceTimersByTimeAsync(1000);
+          expect(fn).toHaveBeenCalledTimes(2);
+          await vi.advanceTimersByTimeAsync(1999);
+          expect(fn).toHaveBeenCalledTimes(2);
+          await vi.advanceTimersByTimeAsync(1);
+          await assertion;
+          expect(fn).toHaveBeenCalledTimes(3); // initial + 2 retries
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+    });
+
+    // The safety property behind the typed error above. `withRetry` also
+    // wraps Neon writes in the crons, and @neondatabase/serverless 1.1.0
+    // guards only its `fetch()` call: a connection that drops while a query
+    // result streams back (`await response.json()`) throws this raw
+    // `TypeError: terminated` out of `sql` AFTER the statement ran. Retrying
+    // it would re-run a write that already committed, so a bare `terminated`
+    // must never be classified as transient. Only a UW read, which is
+    // idempotent, is converted to UwBodyReadError.
+    it('does not retry a raw "TypeError: terminated" (a Neon query result cut off after the write ran)', async () => {
+      const fn = vi.fn().mockRejectedValue(bodyReadReset());
+      await expect(withRetry(fn, 2)).rejects.toThrow('terminated');
+      expect(fn).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not retry a SyntaxError from a malformed UW JSON body', async () => {
+      const fn = vi
+        .fn()
+        .mockRejectedValue(
+          new SyntaxError(
+            `Unexpected token '<', "<html><bo"... is not valid JSON`,
+          ),
+        );
+      await expect(withRetry(fn, 2)).rejects.toThrow(SyntaxError);
+      expect(fn).toHaveBeenCalledTimes(1);
+    });
+
     // ── 429 reason differentiation ────────────────────────────
     // UW's "3 concurrent" 429 clears in ~1s as in-flight drains, so a
     // short 250–500ms backoff is right. The "120 in 60 seconds" 429
@@ -1215,6 +1303,122 @@ describe('api-helpers', () => {
         }),
       );
       await expect(uwFetch('key123', '/path')).rejects.toThrow('UW API 500: ');
+    });
+
+    // ── A 200 whose body is cut off mid-stream (Sentry HV) ────────
+
+    describe('a 200 whose body read is cut off', () => {
+      it('throws a UwBodyReadError with the endpoint template, the original as cause, and releases the slot', async () => {
+        mockAcquireConcurrencySlot.mockClear();
+        mockReleaseConcurrencySlot.mockClear();
+        const reset = bodyReadReset();
+        vi.stubGlobal(
+          'fetch',
+          vi.fn().mockResolvedValue({
+            ok: true,
+            json: () => Promise.reject(reset),
+          }),
+        );
+
+        const err = await uwFetch(
+          'key123',
+          '/stock/META/flow-per-strike-intraday?date=2026-12-07',
+        ).catch((e: unknown) => e);
+
+        expect(err).toBeInstanceOf(UwBodyReadError);
+        expect(err).toMatchObject({
+          endpoint: '/stock/{id}/flow-per-strike-intraday',
+          message:
+            'UW API body read failed (/stock/{id}/flow-per-strike-intraday): terminated',
+        });
+        expect((err as Error).cause).toBe(reset);
+        expect(mockAcquireConcurrencySlot).toHaveBeenCalledTimes(1);
+        expect(mockReleaseConcurrencySlot).toHaveBeenCalledWith('test-slot');
+      });
+
+      it('carries no HTTP status, so a caller that branches on one sees a network failure', async () => {
+        vi.stubGlobal(
+          'fetch',
+          vi.fn().mockResolvedValue({
+            ok: true,
+            json: () => Promise.reject(bodyReadReset()),
+          }),
+        );
+
+        const err = (await uwFetch('key123', '/stock/SPX/greek-flow').catch(
+          (e: unknown) => e,
+        )) as Error;
+
+        expect(parseUwHttpStatus(err.message)).toBeNull();
+      });
+
+      it('is retried by withRetry: recovers when the second read is whole', async () => {
+        vi.useFakeTimers();
+        try {
+          vi.stubGlobal(
+            'fetch',
+            vi
+              .fn()
+              .mockResolvedValueOnce({
+                ok: true,
+                json: () => Promise.reject(bodyReadReset()),
+              })
+              .mockResolvedValueOnce({
+                ok: true,
+                json: () => Promise.resolve({ data: [{ a: 1 }] }),
+              }),
+          );
+
+          const promise = withRetry(() => uwFetch('key123', '/stock/SPX/nope'));
+          await vi.advanceTimersByTimeAsync(1000);
+
+          await expect(promise).resolves.toEqual([{ a: 1 }]);
+          expect(fetch).toHaveBeenCalledTimes(2);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      // Each failure that is not undici's connection loss reaches the caller
+      // exactly as it did before: same object, never a UwBodyReadError.
+      it.each([
+        [
+          'a SyntaxError from malformed JSON',
+          () => new SyntaxError('Unexpected token < in JSON at position 0'),
+        ],
+        [
+          'the timeout DOMException',
+          () =>
+            new DOMException(
+              'The operation was aborted due to timeout',
+              'TimeoutError',
+            ),
+        ],
+        [
+          'a TypeError that is not "terminated"',
+          () => new TypeError('Body is unusable: Body has already been read'),
+        ],
+        [
+          'a "terminated" that is not a TypeError',
+          () => new Error('terminated'),
+        ],
+      ])('leaves %s unchanged', async (_name, makeError) => {
+        const original = makeError();
+        vi.stubGlobal(
+          'fetch',
+          vi.fn().mockResolvedValue({
+            ok: true,
+            json: () => Promise.reject(original),
+          }),
+        );
+
+        const err = await uwFetch('key123', '/stock/SPX/nope').catch(
+          (e: unknown) => e,
+        );
+
+        expect(err).toBe(original);
+        expect(err).not.toBeInstanceOf(UwBodyReadError);
+      });
     });
 
     it('uses full URL when path starts with http', async () => {

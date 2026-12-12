@@ -57,6 +57,54 @@ export class UwHttpError extends Error {
   }
 }
 
+/**
+ * A UW response body that was cut off mid-stream: UW (or something on the way)
+ * reset the connection after the headers went out, and undici rejected the
+ * body read with `TypeError: terminated` (cause `read ECONNRESET`, or a
+ * `SocketError` `UND_ERR_SOCKET`). The same reset during connect reads `fetch
+ * failed`, which `classifyRetryDelay` retries by message; `terminated` carries
+ * no such token. `readUwBody` makes this error, and `classifyRetryDelay`
+ * retries it by class.
+ *
+ * The message, `UW API body read failed (<endpoint template>): terminated`,
+ * starts with `UW API` like `UwHttpError`'s but has no status, so
+ * `parseUwHttpStatus` returns `null` for it (a network failure). `cause` is
+ * the original `TypeError`, so Sentry keeps the socket error behind it, and
+ * `name` stays `Error` like `UwHttpError`'s.
+ */
+export class UwBodyReadError extends Error {
+  readonly endpoint: string;
+
+  constructor(endpoint: string, cause: TypeError) {
+    super(`UW API body read failed (${endpoint}): ${cause.message}`, { cause });
+    this.endpoint = endpoint;
+  }
+}
+
+/**
+ * Await a UW response body read (`res.json()`, `res.text()`). When it rejects
+ * with undici's connection loss, a `TypeError` whose message is exactly
+ * `terminated`, throw a `UwBodyReadError` for `path` (a path or full URL, as
+ * `uwEndpointTemplate` takes). Any other rejection, such as a `SyntaxError`
+ * from malformed JSON or the timeout `DOMException`, propagates unchanged.
+ *
+ * Only UW reads go through this. A bare `terminated` is not retryable in
+ * general: see `classifyRetryDelay`.
+ */
+export async function readUwBody<T>(
+  read: Promise<T>,
+  path: string,
+): Promise<T> {
+  try {
+    return await read;
+  } catch (err) {
+    if (err instanceof TypeError && err.message === 'terminated') {
+      throw new UwBodyReadError(uwEndpointTemplate(path), err);
+    }
+    throw err;
+  }
+}
+
 // A fixed part of a UW path is a lowercase word (`greek-flow`, `etf-tide`,
 // `net_prem`); a variable part is a ticker, option symbol, futures contract,
 // expiry or candle size, none of which is all lowercase letters.
@@ -159,7 +207,12 @@ function gexbot429Delay(err: unknown, attempt: number): number | null {
  * fingerprint counts it as concurrency; a test pins that.
  *
  * Network errors and 5xx upstream failures (500/502/503/504) keep the
- * existing exponential `1000 × (attempt + 1)`.
+ * existing exponential `1000 × (attempt + 1)`, and so does a `UwBodyReadError`
+ * (a UW body cut off mid-stream), matched by class. A bare `TypeError:
+ * terminated` is deliberately NOT retried: `withRetry` also wraps Neon writes,
+ * and the Neon driver does not guard the read of a query result, so a
+ * connection that drops while it streams back throws `terminated` after the
+ * write ran. Only a UW read, which is idempotent, is converted (`readUwBody`).
  *
  * GEXBot: a `GEXBot 429` retries with backoff (`gexbot429Delay`), at most
  * twice. It may be the vendor's short-window limit, which may clear within the
@@ -173,6 +226,8 @@ function gexbot429Delay(err: unknown, attempt: number): number | null {
  * through `withRetry`, and it treats a 429 as a quota and stops.
  */
 function classifyRetryDelay(err: unknown, attempt: number): number | null {
+  if (err instanceof UwBodyReadError) return 1000 * (attempt + 1);
+
   const msg = err instanceof Error ? err.message : '';
   // GEXBot failures, checked before the generic branches below (withRetry is
   // shared across UW, GEXBot and others):
@@ -396,8 +451,10 @@ export async function uwFetch<T>(
 
     // Node types `.json()` as Promise<unknown> (was implicit `any` under DOM
     // lib). UW responses are JSON objects; narrow to a record so `.data` and
-    // the extractor see a typed shape (AUD-M34).
-    const body = (await res.json()) as Record<string, unknown>;
+    // the extractor see a typed shape (AUD-M34). A body cut off mid-stream
+    // surfaces as a UwBodyReadError, which `withRetry` retries.
+    const json = await readUwBody(res.json(), path);
+    const body = json as Record<string, unknown>;
     if (extract) return extract(body);
     if (body.data === undefined) {
       logger.warn(
