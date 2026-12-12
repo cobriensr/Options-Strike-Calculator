@@ -1,18 +1,22 @@
 """Unit tests for notify_alert + build_payload.
 
 The HTTP path is mocked at aiohttp.ClientSession.post so no real
-network IO happens.  build_payload is exercised against the alert-row
-shape produced by SPXWIntervalBAHandler._build_alert_row.
+network IO happens, except TestVercelColdStart, which talks to a local
+aiohttp server on 127.0.0.1 to exercise the real client timeout.
+build_payload is exercised against the alert-row shape produced by
+SPXWIntervalBAHandler._build_alert_row.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from aiohttp import web
 
 import notify
 from handlers.interval_ba import _ALERT_COLUMNS
@@ -325,6 +329,100 @@ class TestNotifyAlertHttpPath:
         with patch("aiohttp.ClientSession", side_effect=raise_on_create):
             # Must not raise even on hard network failure.
             await notify_alert({"title": "x", "body": "y"})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("exc", "expected_type"),
+        [
+            # str(TimeoutError()) is "", which is how the 2026-12 cold-start
+            # failures showed up in the Railway log: ``err: ""`` and nothing else.
+            (TimeoutError(), "TimeoutError"),
+            (OSError("connection refused"), "OSError"),
+        ],
+    )
+    async def test_failure_log_names_the_exception_type(
+        self,
+        monkeypatch,
+        service_log_records,
+        exc,
+        expected_type,
+    ):
+        monkeypatch.setattr(
+            "notify.settings.vercel_notify_url",
+            "https://example.com/x",
+        )
+        monkeypatch.setattr(
+            "notify.settings.internal_notify_secret",
+            "s",
+        )
+
+        with (
+            patch("aiohttp.ClientSession", side_effect=exc),
+            patch("notify.capture_exception"),
+        ):
+            await notify_alert({"title": "x", "body": "y"})
+
+        [record] = [r for r in service_log_records if r.getMessage() == "vercel notify call failed"]
+        assert record.err_type == expected_type
+
+
+class TestVercelColdStart:
+    """A cold start of /api/push/notify answers in about 1.8-2.2 s server-side
+    (init alone is ~1.3 s), plus the network. The call is not a failure just
+    because it is slower than a warm one: the server finishes the fan-out
+    either way, so a client that gives up early only logs and pages for a push
+    that was in fact delivered.
+
+    Runs against a real local aiohttp server, so the real ClientSession
+    timeout is what decides. It is the one slow test in this file.
+    """
+
+    # Slower than the 2.2 s worst cold start seen, so a 2 s budget fails it.
+    _COLD_START_RESPONSE_S = 2.5
+
+    @pytest.fixture(autouse=True)
+    def reset_seen(self):
+        notify._SENTRY_SEEN.clear()
+        yield
+        notify._SENTRY_SEEN.clear()
+
+    @pytest.mark.asyncio
+    async def test_response_after_a_cold_start_delay_is_not_a_failure(
+        self,
+        monkeypatch,
+        service_log_records,
+    ):
+        received: list[dict] = []
+
+        async def cold_start_handler(request: web.Request) -> web.Response:
+            received.append(await request.json())
+            await asyncio.sleep(self._COLD_START_RESPONSE_S)
+            return web.json_response({"sent": 3})
+
+        app = web.Application()
+        app.router.add_post("/api/push/notify", cold_start_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        payload = {"title": "SPXW 7360C 71% ASK", "body": "$1.33M premium"}
+        try:
+            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            port = runner.addresses[0][1]
+            monkeypatch.setattr(
+                "notify.settings.vercel_notify_url",
+                f"http://127.0.0.1:{port}/api/push/notify",
+            )
+            monkeypatch.setattr("notify.settings.internal_notify_secret", "s")
+
+            with patch("notify.capture_exception") as mock_capture:
+                await notify_alert(payload)
+        finally:
+            await close_session()
+            await runner.cleanup()
+
+        assert received == [payload]
+        mock_capture.assert_not_called()
+        warnings = [r.getMessage() for r in service_log_records if r.levelno >= logging.WARNING]
+        assert warnings == []
 
 
 class TestSentryThrottle:

@@ -36,10 +36,14 @@ from config import settings
 from logger_setup import log
 from sentry_setup import capture_exception, capture_message
 
-# Total request budget. The push fan-out itself can take 200-500ms;
-# 2 seconds gives plenty of headroom while keeping the daemon
-# responsive to backpressure if Vercel is slow.
-_TIMEOUT_S = 2.0
+# Total request budget. A warm /api/push/notify answers in 400-600 ms, but a
+# Vercel cold start takes ~1.8-2.2 s server-side (init alone ~1.3 s) plus the
+# network, so 2 s gave up on pushes the server then delivered. The call runs
+# in a fire-and-forget task, so a longer budget never blocks the handler.
+# There is deliberately no retry: the server finishes after a client timeout
+# and /api/push/notify has no idempotency claim, so a retry would send the
+# push twice.
+_TIMEOUT_S = 10.0
 
 _SECRET_HEADER = "x-internal-notify-secret"
 
@@ -182,7 +186,12 @@ async def notify_alert(payload: dict[str, Any]) -> None:
         # path that called us already flushed to Postgres successfully.
         log.warning(
             "vercel notify call failed",
-            extra={"err": str(exc), "title": payload.get("title")},
+            extra={
+                "err": str(exc),
+                # str(TimeoutError()) is "", so the type is the only clue.
+                "err_type": type(exc).__name__,
+                "title": payload.get("title"),
+            },
         )
         if _should_report(f"exc:{type(exc).__name__}"):
             capture_exception(
