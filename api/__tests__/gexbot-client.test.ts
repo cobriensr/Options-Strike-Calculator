@@ -16,7 +16,7 @@ import {
   STATE_CATEGORIES,
   STATE_MAXCHANGE_CATEGORIES,
 } from '../_lib/gexbot-client.js';
-import { ResponseBodyCutError } from '../_lib/uw-fetch.js';
+import { ResponseBodyCutError } from '../_lib/response-body-cut.js';
 
 /**
  * What undici rejects a response-body read with when the peer resets the

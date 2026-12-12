@@ -45,7 +45,7 @@
  */
 
 import { metrics } from './sentry.js';
-import { isBodyCutOff, ResponseBodyCutError } from './uw-fetch.js';
+import { isBodyCutOff, ResponseBodyCutError } from './response-body-cut.js';
 
 export const GEXBOT_BASE = 'https://api.gex.bot/v2';
 
