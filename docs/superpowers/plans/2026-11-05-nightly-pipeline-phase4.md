@@ -34,7 +34,7 @@
 
 **Build order (owner, 2026-11-06):** phase 2 (all tasks) → this plan's Tasks 1–22 (through the first shadow runs) → phase 3 (all tasks, built during the 10-session shadow) → this plan's Task 23 (promotion, which needs phase 3 complete). At runtime `pipeline.STEPS` runs the tape, phase 2's `enrich-outcomes` and `outcome-check`, then `lottery-refit` (this plan), then phase 3's `research-derive` and report steps.
 
-**Status (2026-12-11):** the flow-inversion exit rule changed for fires from 2026-12-11 on (`2026-12-09-lottery-exit-fix.md`). The training leaves out every old-rule value but keeps the older fires that hold none (6,764 rows over 63 sessions in the 90 days to 2026-12-10). So `MIN_TRAIN_SESSIONS` passes from the start and only `MIN_TRAIN_ROWS` binds: at about 3,000 rows a session, candidates get built again after about 8 new sessions. Don't promote a version trained through 2026-12-10 or earlier (it learned from the old rule), nor one with fewer than 30 sessions from 2026-12-11 on.
+**Status (2026-12-11):** the flow-inversion exit rule changed for fires from 2026-12-11 on (`2026-12-09-lottery-exit-fix.md`). The training, and the shadow evaluation with it, counts only fires from `NEW_RULE_FROM` (2026-12-11) on: `TRAINING_FILTER_SQL` in `ml/src/lottery_scoring.py` floors the population at that date, so no old-rule value and no older fire with no value enters. So the session gate (`MIN_TRAIN_SESSIONS`) binds, not the row gate, and no candidate passes creation before the window holds 30 new-rule sessions (about 2027-01-26). Don't promote a version trained through 2026-12-10 or earlier (it learned from the old rule), nor one with fewer than 30 sessions from 2026-12-11 on; that last limit is now enforced by the session gate.
 
 ---
 

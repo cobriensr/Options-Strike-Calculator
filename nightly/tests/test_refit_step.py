@@ -370,6 +370,10 @@ class Fires:
         self.feed_calls: list[list[date]] = []
 
     def fetch_frame(self, conn: Any, start: date, end: date) -> pd.DataFrame:
+        # Models the window only, not the NEW_RULE_FROM floor of the real filter. These
+        # fixtures are November sessions that filter now excludes. The floor is tested in
+        # ml/tests/test_lottery_scoring.py, in
+        # test_training_filter_sql_keeps_a_fire_only_from_new_rule_from.
         self.fetch_calls.append((start, end))
         inside = np.array([start < d <= end for d in self.frame["date"]], dtype=bool)
         return self.frame[inside].reset_index(drop=True)

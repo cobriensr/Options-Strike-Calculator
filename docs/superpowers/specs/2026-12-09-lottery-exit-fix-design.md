@@ -10,7 +10,9 @@ morning: "ship the new exit rule now and don't worry about past results", so Pha
 recompute of the past is not run and earlier alerts keep the old rule's values
 (`NEW_RULE_FROM` in `scripts/enrich_lottery_outcomes.py`). Neither refit counts an old-rule
 value: a ticker gets a rating again at 10 new values in its window, and the weights refit
-rejects its candidates for about 8 sessions (the phase 4 plan's status note says more).
+rejects its candidates for about 30 new-rule sessions (about 2027-01-26), because its training
+and shadow evaluation count only fires from `NEW_RULE_FROM` on (the phase 4 plan's status note
+says more).
 
 ## Goal
 
@@ -283,7 +285,9 @@ Neither refit may learn from a version 1 value:
 - `lottery_scoring.py`'s training population adds
   `(inversion_version = 2 OR realized_flow_inversion_pct IS NULL)`. A fire with no value still
   scores on `realized_eod_pct`, which is the owner's rule of 2026-05-22 ("NULL outcome → eod
-  proxy"). Far fewer fires will need it.
+  proxy"). Far fewer fires will need it. As built (2026-12-12): fires dated before 2026-12-11
+  are no longer in the weights population at all, by the `NEW_RULE_FROM` floor in
+  `ml/src/lottery_scoring.py`, so only fires from that date on can fall back.
 
 The constant 2 lives in three places (enrichment script, TypeScript refit,
 `lottery_scoring.py`); a test fails when they differ. The two research reports that read the
