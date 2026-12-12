@@ -10,7 +10,9 @@ SPXWIntervalBAHandler._build_alert_row.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -366,24 +368,51 @@ class TestNotifyAlertHttpPath:
         assert record.err_type == expected_type
 
 
+@contextlib.asynccontextmanager
+async def _local_notify_server(delay_s: float) -> AsyncIterator[tuple[str, list[dict]]]:
+    """A local stand-in for /api/push/notify on 127.0.0.1 (ephemeral port).
+
+    Records each request's JSON body, then answers 200 after ``delay_s``.
+    Yields the endpoint URL and the list of recorded bodies.
+    """
+    received: list[dict] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        received.append(await request.json())
+        await asyncio.sleep(delay_s)
+        return web.json_response({"sent": 3})
+
+    app = web.Application()
+    app.router.add_post("/api/push/notify", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        yield f"http://127.0.0.1:{port}/api/push/notify", received
+    finally:
+        await runner.cleanup()
+
+
 class TestVercelColdStart:
     """A cold start of /api/push/notify answers in about 1.8-2.2 s server-side
     (init alone is ~1.3 s), plus the network. The call is not a failure just
     because it is slower than a warm one: the server finishes the fan-out
     either way, so a client that gives up early only logs and pages for a push
-    that was in fact delivered.
+    that was in fact delivered. The budget must still end a call that hangs.
 
-    Runs against a real local aiohttp server, so the real ClientSession
-    timeout is what decides. It is the one slow test in this file.
+    Both tests run against a real local aiohttp server, so the real
+    ClientSession timeout is what decides. They are the slow tests in this file.
     """
 
     # Slower than the 2.2 s worst cold start seen, so a 2 s budget fails it.
     _COLD_START_RESPONSE_S = 2.5
 
     @pytest.fixture(autouse=True)
-    def reset_seen(self):
+    async def reset_state(self):
         notify._SENTRY_SEEN.clear()
         yield
+        await close_session()
         notify._SENTRY_SEEN.clear()
 
     @pytest.mark.asyncio
@@ -392,37 +421,49 @@ class TestVercelColdStart:
         monkeypatch,
         service_log_records,
     ):
-        received: list[dict] = []
-
-        async def cold_start_handler(request: web.Request) -> web.Response:
-            received.append(await request.json())
-            await asyncio.sleep(self._COLD_START_RESPONSE_S)
-            return web.json_response({"sent": 3})
-
-        app = web.Application()
-        app.router.add_post("/api/push/notify", cold_start_handler)
-        runner = web.AppRunner(app)
-        await runner.setup()
         payload = {"title": "SPXW 7360C 71% ASK", "body": "$1.33M premium"}
-        try:
-            await web.TCPSite(runner, "127.0.0.1", 0).start()
-            port = runner.addresses[0][1]
-            monkeypatch.setattr(
-                "notify.settings.vercel_notify_url",
-                f"http://127.0.0.1:{port}/api/push/notify",
-            )
+        async with _local_notify_server(self._COLD_START_RESPONSE_S) as (url, received):
+            monkeypatch.setattr("notify.settings.vercel_notify_url", url)
             monkeypatch.setattr("notify.settings.internal_notify_secret", "s")
 
             with patch("notify.capture_exception") as mock_capture:
                 await notify_alert(payload)
-        finally:
-            await close_session()
-            await runner.cleanup()
 
         assert received == [payload]
         mock_capture.assert_not_called()
         warnings = [r.getMessage() for r in service_log_records if r.levelno >= logging.WARNING]
         assert warnings == []
+
+    @pytest.mark.asyncio
+    async def test_budget_ends_a_hung_call_and_names_the_timeout(
+        self,
+        monkeypatch,
+        service_log_records,
+    ):
+        """A real aiohttp timeout, not an injected exception: the server takes
+        1 s, the budget is 0.2 s. ``_get_session`` reads ``_TIMEOUT_S`` when it
+        creates the session, and the autouse fixture above leaves none."""
+        monkeypatch.setattr(notify, "_TIMEOUT_S", 0.2)
+        server_delay_s = 1.0
+        payload = {"title": "SPXW 7360C 71% ASK", "body": "$1.33M premium"}
+        async with _local_notify_server(server_delay_s) as (url, received):
+            monkeypatch.setattr("notify.settings.vercel_notify_url", url)
+            monkeypatch.setattr("notify.settings.internal_notify_secret", "s")
+
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            with patch("notify.capture_exception") as mock_capture:
+                await notify_alert(payload)  # must return, not raise
+            elapsed = loop.time() - started
+
+        # The request reached the server, and the client gave up before it answered.
+        assert received == [payload]
+        assert elapsed < server_delay_s
+        mock_capture.assert_called_once()
+        assert isinstance(mock_capture.call_args.args[0], TimeoutError)
+        [record] = [r for r in service_log_records if r.levelno >= logging.WARNING]
+        assert record.getMessage() == "vercel notify call failed"
+        assert record.err_type == "TimeoutError"
 
 
 class TestSentryThrottle:
