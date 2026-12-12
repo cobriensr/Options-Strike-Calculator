@@ -58,38 +58,67 @@ export class UwHttpError extends Error {
 }
 
 /**
- * A UW response body that was cut off mid-stream: UW (or something on the way)
- * reset the connection after the headers went out, and undici rejected the
- * body read with `TypeError: terminated` (cause `read ECONNRESET`, or a
- * `SocketError` `UND_ERR_SOCKET`). The same reset during connect reads `fetch
- * failed`, which `classifyRetryDelay` retries by message; `terminated` carries
- * no such token. `readUwBody` makes this error, and `classifyRetryDelay`
- * retries it by class.
+ * Whether `err` is undici's rejection of a response-body read when the
+ * connection is lost while the body streams: a `TypeError` whose message is
+ * exactly `terminated` (cause `read ECONNRESET`, or a `SocketError`
+ * `UND_ERR_SOCKET`). Any other rejection, such as a `SyntaxError` from
+ * malformed JSON or the timeout `DOMException`, is not it.
+ *
+ * Use it only around a read of an idempotent GET's body, and convert a match
+ * to a `ResponseBodyCutError`: a bare `terminated` is not retryable in general
+ * (see `classifyRetryDelay`). `readUwBody` and `gexbotFetch` do this.
+ */
+export function isBodyCutOff(err: unknown): err is TypeError {
+  return err instanceof TypeError && err.message === 'terminated';
+}
+
+/**
+ * The body of an idempotent GET was cut off mid-stream: the peer reset the
+ * connection after the headers went out, and the body read rejected with
+ * `TypeError: terminated` (`isBodyCutOff`). The same reset during connect
+ * reads `fetch failed`, which `classifyRetryDelay` retries by message;
+ * `terminated` carries no such token, so `classifyRetryDelay` retries this
+ * class instead. Its subclasses are `UwBodyReadError` (`readUwBody`) and
+ * `GexbotBodyReadError` (`gexbotFetch`). Each is thrown only for a read that
+ * is safe to repeat, which is why the check is a class and not a message.
+ *
+ * `cause` is the original `TypeError`, so Sentry keeps the socket error behind
+ * it. `name` stays `Error`: V8 leaves a subclass constructor's frame off the
+ * stack by itself.
+ */
+export abstract class ResponseBodyCutError extends Error {
+  constructor(message: string, cause: TypeError) {
+    super(message, { cause });
+  }
+}
+
+/**
+ * A UW response body that was cut off mid-stream (see `ResponseBodyCutError`).
+ * `readUwBody` makes this error.
  *
  * The message, `UW API body read failed (<endpoint template>): terminated`,
  * starts with `UW API` like `UwHttpError`'s but has no status, so
- * `parseUwHttpStatus` returns `null` for it (a network failure). `cause` is
- * the original `TypeError`, so Sentry keeps the socket error behind it, and
- * `name` stays `Error` like `UwHttpError`'s.
+ * `parseUwHttpStatus` returns `null` for it (a network failure).
  */
-export class UwBodyReadError extends Error {
+export class UwBodyReadError extends ResponseBodyCutError {
   readonly endpoint: string;
 
   constructor(endpoint: string, cause: TypeError) {
-    super(`UW API body read failed (${endpoint}): ${cause.message}`, { cause });
+    super(`UW API body read failed (${endpoint}): ${cause.message}`, cause);
     this.endpoint = endpoint;
   }
 }
 
 /**
  * Await a UW response body read (`res.json()`, `res.text()`). When it rejects
- * with undici's connection loss, a `TypeError` whose message is exactly
- * `terminated`, throw a `UwBodyReadError` for `path` (a path or full URL, as
- * `uwEndpointTemplate` takes). Any other rejection, such as a `SyntaxError`
- * from malformed JSON or the timeout `DOMException`, propagates unchanged.
+ * with undici's connection loss (`isBodyCutOff`), throw a `UwBodyReadError`
+ * for `path` (a path or full URL, as `uwEndpointTemplate` takes). Any other
+ * rejection, such as a `SyntaxError` from malformed JSON or the timeout
+ * `DOMException`, propagates unchanged.
  *
- * Only UW reads go through this. A bare `terminated` is not retryable in
- * general: see `classifyRetryDelay`.
+ * Only UW reads go through this; `gexbotFetch` converts a GEXBot read the same
+ * way. A bare `terminated` is not retryable in general: see
+ * `classifyRetryDelay`.
  */
 export async function readUwBody<T>(
   read: Promise<T>,
@@ -98,7 +127,7 @@ export async function readUwBody<T>(
   try {
     return await read;
   } catch (err) {
-    if (err instanceof TypeError && err.message === 'terminated') {
+    if (isBodyCutOff(err)) {
       throw new UwBodyReadError(uwEndpointTemplate(path), err);
     }
     throw err;
@@ -207,12 +236,13 @@ function gexbot429Delay(err: unknown, attempt: number): number | null {
  * fingerprint counts it as concurrency; a test pins that.
  *
  * Network errors and 5xx upstream failures (500/502/503/504) keep the
- * existing exponential `1000 × (attempt + 1)`, and so does a `UwBodyReadError`
- * (a UW body cut off mid-stream), matched by class. A bare `TypeError:
- * terminated` is deliberately NOT retried: `withRetry` also wraps Neon writes,
- * and the Neon driver does not guard the read of a query result, so a
- * connection that drops while it streams back throws `terminated` after the
- * write ran. Only a UW read, which is idempotent, is converted (`readUwBody`).
+ * existing exponential `1000 × (attempt + 1)`, and so does a
+ * `ResponseBodyCutError` (a UW or GEXBot body cut off mid-stream), matched by
+ * class. A bare `TypeError: terminated` is deliberately NOT retried:
+ * `withRetry` also wraps Neon writes, and the Neon driver does not guard the
+ * read of a query result, so a connection that drops while it streams back
+ * throws `terminated` after the write ran. Only a UW or GEXBot read, which is
+ * idempotent, is converted (`readUwBody`, `gexbotFetch`).
  *
  * GEXBot: a `GEXBot 429` retries with backoff (`gexbot429Delay`), at most
  * twice. It may be the vendor's short-window limit, which may clear within the
@@ -226,7 +256,7 @@ function gexbot429Delay(err: unknown, attempt: number): number | null {
  * through `withRetry`, and it treats a 429 as a quota and stops.
  */
 function classifyRetryDelay(err: unknown, attempt: number): number | null {
-  if (err instanceof UwBodyReadError) return 1000 * (attempt + 1);
+  if (err instanceof ResponseBodyCutError) return 1000 * (attempt + 1);
 
   const msg = err instanceof Error ? err.message : '';
   // GEXBot failures, checked before the generic branches below (withRetry is

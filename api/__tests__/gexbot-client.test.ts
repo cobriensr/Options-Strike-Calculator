@@ -9,12 +9,27 @@ import {
   fetchOrderflow,
   fetchStateMaxchange,
   fetchStatePerStrike,
+  GexbotBodyReadError,
   GexbotHttpError,
   GEXBOT_TICKERS,
   MAXCHANGE_CATEGORIES,
   STATE_CATEGORIES,
   STATE_MAXCHANGE_CATEGORIES,
 } from '../_lib/gexbot-client.js';
+import { ResponseBodyCutError } from '../_lib/uw-fetch.js';
+
+/**
+ * What undici rejects a response-body read with when the peer resets the
+ * connection while the body streams: `TypeError: terminated`, with the socket
+ * error as its `cause`.
+ */
+function bodyReadReset(): TypeError {
+  return new TypeError('terminated', {
+    cause: Object.assign(new Error('read ECONNRESET'), {
+      code: 'ECONNRESET',
+    }),
+  });
+}
 
 describe('gexbot-client', () => {
   beforeEach(() => {
@@ -262,6 +277,108 @@ describe('gexbot-client', () => {
     });
   });
 
+  // ── A 200 whose body is cut off mid-stream ─────────────
+  // undici rejects the body read with `TypeError: terminated`. gexbotFetch
+  // names it (GexbotBodyReadError, a ResponseBodyCutError) so the callers'
+  // `withRetry` retries it; the same reset during connect reads `fetch failed`
+  // and was already retried. Every other body failure is left as it was.
+
+  describe('a 2xx body cut off mid-stream', () => {
+    const stubBodyRead = (read: () => Promise<unknown>) =>
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => ({ ok: true, status: 200, json: read })),
+      );
+
+    it('throws a GexbotBodyReadError naming the route template, not the ticker, with the original as cause', async () => {
+      const original = bodyReadReset();
+      stubBodyRead(async () => {
+        throw original;
+      });
+      const err = await fetchOrderflow('s', 'ES_SPX').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(GexbotBodyReadError);
+      expect(err).toBeInstanceOf(ResponseBodyCutError);
+      const cut = err as GexbotBodyReadError;
+      expect(cut.message).toBe(
+        'GEXBot body read failed (/{ticker}/orderflow/orderflow): terminated',
+      );
+      expect(cut.route).toBe('/{ticker}/orderflow/orderflow');
+      expect(cut.cause).toBe(original);
+    });
+
+    it.each([
+      [
+        'fetchOrderflow',
+        () => fetchOrderflow('s', 'SPX'),
+        '/{ticker}/orderflow/orderflow',
+      ],
+      [
+        'fetchClassicBasic',
+        () => fetchClassicBasic('s', 'SPX', 'gex_zero'),
+        '/{ticker}/classic/gex_zero',
+      ],
+      [
+        'fetchMaxchange',
+        () => fetchMaxchange('s', 'SPX', 'gex_one'),
+        '/{ticker}/classic/gex_one/maxchange',
+      ],
+      [
+        'fetchStateMaxchange',
+        () => fetchStateMaxchange('s', 'SPX', 'gex_full'),
+        '/{ticker}/state/gex_full/maxchange',
+      ],
+      [
+        'fetchStatePerStrike',
+        () => fetchStatePerStrike('s', 'SPX', 'charm_one'),
+        '/{ticker}/state/charm_one',
+      ],
+    ])(
+      '%s converts it, with the ticker left out of the message',
+      async (_name, call, route) => {
+        stubBodyRead(async () => {
+          throw bodyReadReset();
+        });
+        const err = await call().catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(GexbotBodyReadError);
+        const message = (err as Error).message;
+        expect(message).toBe(`GEXBot body read failed (${route}): terminated`);
+        expect(message).not.toContain('SPX');
+      },
+    );
+
+    it('leaves a SyntaxError from a malformed body as it was', async () => {
+      const original = new SyntaxError('Unexpected token < in JSON');
+      stubBodyRead(async () => {
+        throw original;
+      });
+      const err = await fetchOrderflow('s', 'SPX').catch((e: unknown) => e);
+      expect(err).toBe(original);
+      expect(err).not.toBeInstanceOf(ResponseBodyCutError);
+    });
+
+    it('leaves the timeout DOMException as it was', async () => {
+      const original = new DOMException('timed out', 'TimeoutError');
+      stubBodyRead(async () => {
+        throw original;
+      });
+      const err = await fetchOrderflow('s', 'SPX').catch((e: unknown) => e);
+      expect(err).toBe(original);
+    });
+
+    it.each([
+      ['a TypeError that is not "terminated"', () => new TypeError('boom')],
+      ['a "terminated" that is not a TypeError', () => new Error('terminated')],
+    ])('leaves %s as it was', async (_name, make) => {
+      const original = make();
+      stubBodyRead(async () => {
+        throw original;
+      });
+      const err = await fetchOrderflow('s', 'SPX').catch((e: unknown) => e);
+      expect(err).toBe(original);
+      expect(err).not.toBeInstanceOf(ResponseBodyCutError);
+    });
+  });
+
   // ── Failure classification (Sentry fingerprint + tag) ──
 
   describe('classifyGexbotError', () => {
@@ -330,6 +447,20 @@ describe('gexbot-client', () => {
     it('maps an AbortError to timeout', () => {
       const err = new DOMException('aborted', 'AbortError');
       expect(classifyGexbotError(err).statusClass).toBe('timeout');
+    });
+
+    // A body cut that still fails after the retries is filed beside the
+    // `fetch failed` network failures, with no class and no fingerprint of its
+    // own.
+    it('maps a GexbotBodyReadError to other', () => {
+      expect(
+        classifyGexbotError(
+          new GexbotBodyReadError(
+            '/{ticker}/orderflow/orderflow',
+            bodyReadReset(),
+          ),
+        ),
+      ).toEqual({ statusClass: 'other', statusTag: 'other' });
     });
 
     it.each([

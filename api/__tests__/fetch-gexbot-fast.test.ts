@@ -621,6 +621,107 @@ describe('fetch-gexbot-fast handler', () => {
     expect(callsByPath.get('/v2/SPX/orderflow/orderflow')).toBe(2);
   });
 
+  // ── Retry on a body cut off mid-stream ────────────────────
+
+  // undici rejects `res.json()` with `TypeError: terminated` (cause
+  // `read ECONNRESET`) when GEXBot resets the connection after the headers.
+  // gexbotFetch names it, and the leg's `withRetry` retries it.
+  const cutBody = () =>
+    ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new TypeError('terminated', {
+          cause: Object.assign(new Error('read ECONNRESET'), {
+            code: 'ECONNRESET',
+          }),
+        });
+      },
+    }) as unknown as Response;
+
+  it('retries a leg whose first body is cut off mid-stream and reports success without Sentry capture', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(MARKET_TIME);
+    const callsByPath = new Map<string, number>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        const path = new URL(url).pathname;
+        const calls = (callsByPath.get(path) ?? 0) + 1;
+        callsByPath.set(path, calls);
+        if (path === '/v2/SPX/orderflow/orderflow' && calls === 1) {
+          return cutBody();
+        }
+        return happyResponse(url);
+      }),
+    );
+
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    const pending = handler(req, res);
+    // The first-attempt backoff is 1000 × (0 + 1) ms.
+    await vi.advanceTimersByTimeAsync(1500);
+    await pending;
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      rows: STORED_ROWS,
+      failed: 0,
+    });
+    expect(mockSentryCapture).not.toHaveBeenCalled();
+    expect(callsByPath.get('/v2/SPX/orderflow/orderflow')).toBe(2);
+  });
+
+  it('files a body cut that persists through every retry as one `other` failure, naming the route and not the ticker', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(MARKET_TIME);
+    let cutCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.endsWith('/SPX/orderflow/orderflow')) {
+          cutCalls += 1;
+          return cutBody();
+        }
+        return happyResponse(url);
+      }),
+    );
+
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    const pending = handler(req, res);
+    await vi.advanceTimersByTimeAsync(3500);
+    await pending;
+
+    expect(cutCalls).toBe(3);
+    expect(res._json).toMatchObject({ status: 'partial', failed: 1 });
+    expect(mockSentryCapture).toHaveBeenCalledTimes(1);
+    expect(mockSentryCapture).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message:
+          'GEXBot body read failed (/{ticker}/orderflow/orderflow): terminated',
+      }),
+      expect.objectContaining({
+        level: 'error',
+        fingerprint: ['gexbot-fetch-failure', 'fetch-gexbot-fast', 'other'],
+        tags: expect.objectContaining({
+          'gexbot.ticker': 'SPX',
+          'gexbot.endpoint': 'orderflow',
+          'gexbot.status': 'other',
+        }),
+      }),
+    );
+  });
+
   // ── Sentry grouping + failure modes ───────────────────────
 
   it('reports a pre-close timeout to Sentry under the stable gexbot-fetch-failure fingerprint', async () => {

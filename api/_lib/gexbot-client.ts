@@ -45,6 +45,7 @@
  */
 
 import { metrics } from './sentry.js';
+import { isBodyCutOff, ResponseBodyCutError } from './uw-fetch.js';
 
 export const GEXBOT_BASE = 'https://api.gex.bot/v2';
 
@@ -185,6 +186,38 @@ export class GexbotHttpError extends Error {
   }
 }
 
+/**
+ * A route with its ticker segment replaced by `{ticker}`, e.g.
+ * `/SPX/state/gamma_zero` is `/{ticker}/state/gamma_zero`. The ticker is the
+ * first segment; naming the route alone keeps a metric attribute or an error
+ * message to the route list instead of tickers x routes.
+ */
+function gexbotRouteTemplate(path: string): string {
+  return path.replace(/^\/[^/]+/, '/{ticker}');
+}
+
+/**
+ * A GEXBot 2xx response body that was cut off mid-stream (see
+ * `ResponseBodyCutError`): `gexbotFetch` makes this error from undici's
+ * `TypeError: terminated`, and `withRetry` retries it by class. `cause` is the
+ * original `TypeError`.
+ *
+ * The message, `GEXBot body read failed (<route template>): terminated`, has
+ * no status and carries the route with `{ticker}` for the ticker, so Sentry's
+ * cardinality stays the route list. It matches none of the `GEXBot <status>`
+ * patterns `withRetry` and the logs read, and `classifyGexbotError` files it
+ * under `other`, beside the `fetch failed` network failures, with no class or
+ * fingerprint of its own.
+ */
+export class GexbotBodyReadError extends ResponseBodyCutError {
+  readonly route: string;
+
+  constructor(route: string, cause: TypeError) {
+    super(`GEXBot body read failed (${route}): ${cause.message}`, cause);
+    this.route = route;
+  }
+}
+
 const RETRY_AFTER_SECONDS = /^\d+(?:\.\d+)?$/;
 // IMF-fixdate, the one HTTP-date form current servers send (RFC 9110).
 const RETRY_AFTER_HTTP_DATE =
@@ -304,7 +337,9 @@ export function buildAuthHeader(apiKey: string): string {
  * timeout, or network failure. A non-2xx throws `GexbotHttpError`
  * (status + path), so caller logs/Sentry can distinguish 401 (bad
  * token) vs 429 (rate limit) vs 5xx vs network errors. Every 429 is
- * counted here, `Retry-After` kept on the error.
+ * counted here, `Retry-After` kept on the error. A 2xx whose body is cut
+ * off mid-stream (undici's `TypeError: terminated`) throws
+ * `GexbotBodyReadError`, which the callers' `withRetry` retries.
  *
  * We deliberately don't pool or batch here, and the retry is the
  * caller's `withRetry` (both crons wrap every call), not this function's:
@@ -330,9 +365,7 @@ async function gexbotFetch(
       .text()
       .catch((e) => `[parse error: ${(e as Error).message}]`);
     if (res.status === 429) {
-      // The ticker is the first segment; naming the route alone keeps the
-      // attribute to the route list instead of tickers x routes.
-      metrics.gexbotRateLimit(path.replace(/^\/[^/]+/, '/{ticker}'));
+      metrics.gexbotRateLimit(gexbotRouteTemplate(path));
       throw new GexbotHttpError(
         res.status,
         path,
@@ -343,7 +376,18 @@ async function gexbotFetch(
     throw new GexbotHttpError(res.status, path, text);
   }
 
-  const body = (await res.json()) as unknown;
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch (err) {
+    // The connection was reset after the headers: the read is an idempotent
+    // GET's, so name it and let the caller's `withRetry` repeat it. Any other
+    // rejection (malformed JSON, the timeout) propagates as it was.
+    if (isBodyCutOff(err)) {
+      throw new GexbotBodyReadError(gexbotRouteTemplate(path), err);
+    }
+    throw err;
+  }
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
     throw new Error(`GEXBot ${path}: expected object body, got ${typeof body}`);
   }

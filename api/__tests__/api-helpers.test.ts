@@ -103,6 +103,7 @@ import {
 import { z } from 'zod';
 import { getAccessToken } from '../_lib/schwab.js';
 import { reportSecretMismatch } from '../_lib/auth-failure.js';
+import { GexbotBodyReadError } from '../_lib/gexbot-client.js';
 import { metrics } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
 import { checkBotId } from 'botid/server';
@@ -964,14 +965,63 @@ describe('api-helpers', () => {
       });
     });
 
+    // The same class of failure on a GEXBot read: `gexbotFetch` turns the
+    // `terminated` of its OK-path `res.json()` into a GexbotBodyReadError.
+    // Retry is by the shared ResponseBodyCutError base, so it needs no UW text.
+
+    describe('GexbotBodyReadError (a GEXBot response body cut off mid-stream)', () => {
+      const cutOff = () =>
+        new GexbotBodyReadError(
+          '/{ticker}/orderflow/orderflow',
+          bodyReadReset(),
+        );
+
+      it('is retried after the 1 s backoff and recovers when attempt 2 succeeds', async () => {
+        vi.useFakeTimers();
+        try {
+          const fn = vi
+            .fn()
+            .mockRejectedValueOnce(cutOff())
+            .mockResolvedValue('recovered');
+          const promise = withRetry(fn, 2);
+          await vi.advanceTimersByTimeAsync(999);
+          expect(fn).toHaveBeenCalledTimes(1);
+          await vi.advanceTimersByTimeAsync(1);
+          await expect(promise).resolves.toBe('recovered');
+          expect(fn).toHaveBeenCalledTimes(2);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it('makes 3 calls (backoff 1 s then 2 s) before rethrowing the same error when it persists', async () => {
+        vi.useFakeTimers();
+        try {
+          const persistent = cutOff();
+          const fn = vi.fn().mockRejectedValue(persistent);
+          const promise = withRetry(fn, 2);
+          const assertion = expect(promise).rejects.toBe(persistent);
+          await vi.advanceTimersByTimeAsync(1000);
+          expect(fn).toHaveBeenCalledTimes(2);
+          await vi.advanceTimersByTimeAsync(1999);
+          expect(fn).toHaveBeenCalledTimes(2);
+          await vi.advanceTimersByTimeAsync(1);
+          await assertion;
+          expect(fn).toHaveBeenCalledTimes(3); // initial + 2 retries
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+    });
+
     // The safety property behind the typed error above. `withRetry` also
     // wraps Neon writes in the crons, and @neondatabase/serverless 1.1.0
     // guards only its `fetch()` call: a connection that drops while a query
     // result streams back (`await response.json()`) throws this raw
     // `TypeError: terminated` out of `sql` AFTER the statement ran. Retrying
     // it would re-run a write that already committed, so a bare `terminated`
-    // must never be classified as transient. Only a UW read, which is
-    // idempotent, is converted to UwBodyReadError.
+    // must never be classified as transient. Only a UW or GEXBot read, which
+    // is idempotent, is converted to a ResponseBodyCutError.
     it('does not retry a raw "TypeError: terminated" (a Neon query result cut off after the write ran)', async () => {
       const fn = vi.fn().mockRejectedValue(bodyReadReset());
       await expect(withRetry(fn, 2)).rejects.toThrow('terminated');
