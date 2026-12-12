@@ -723,9 +723,11 @@ def lab(tmp_path, monkeypatch):
         s3 = FakeS3([])
         connections: list[dict] = []
         opened: list[str] = []
+        pauses: list[float] = []
 
     Lab.connections = []
     Lab.opened = []
+    Lab.pauses = []
 
     def client(service, **kwargs):
         assert service == "s3"
@@ -743,6 +745,8 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setattr(boto3, "client", client)
     monkeypatch.setattr(r2, "fulltape_connection", connection)
     monkeypatch.setattr(r2, "r2_url", url)
+    # The pause before a read retry is recorded, never slept.
+    monkeypatch.setattr(extract, "sleep", Lab.pauses.append)
     # A Sunday: the hours guard stays out of the way unless a test moves it.
     monkeypatch.setattr(extract, "utc_now", lambda: utc(2026, 3, 8, 15, 0))
     yield Lab
@@ -970,6 +974,120 @@ def test_a_day_that_turns_malformed_loses_its_old_extract(lab):
         extract.load_manifest(lab.data_dir / "manifest.csv")[day]["status"]
         == "malformed"
     )
+
+
+def test_a_malformed_day_whose_manifest_row_is_gone_is_extracted_again(lab):
+    day = "2026-03-09"
+    path = lab.tape_dir / f"{day}-fulltape.parquet"
+    five_hours = timedelta(hours=5)
+    shifted_rows = [
+        dict(r, executed_at=r["executed_at"] + five_hours) for r in good_day(day)
+    ]
+    write_tape(path, shifted_rows, "modern")
+    lab.s3.pages = [[listed(day, "aaa")]]
+    manifest_path = lab.data_dir / "manifest.csv"
+    assert run(lab) == 0
+    manifest = extract.load_manifest(manifest_path)
+    assert manifest[day]["status"] == extract.STATUS_MALFORMED
+
+    # The day has no file to delete, and it stays skipped while its ETag holds.
+    lab.connections.clear()
+    assert run(lab) == 0
+    assert lab.connections == []
+
+    # Deleting its manifest row is what redoes it.
+    del manifest[day]
+    extract.save_manifest(manifest_path, manifest)
+    write_tape(path, good_day(day), "modern")  # same ETag, now a good tape
+    assert run(lab) == 0
+    assert len(lab.connections) == 1
+    assert extract.load_manifest(manifest_path)[day]["status"] == extract.STATUS_OK
+    assert (lab.data_dir / "spxw" / f"{day}.parquet").exists()
+
+
+def test_help_says_a_day_is_redone_by_deleting_its_manifest_row(capsys):
+    with pytest.raises(SystemExit) as err:
+        extract.main(["--help"])
+    assert err.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "delete its row from manifest.csv" in text
+    assert "delete its file" not in text
+
+
+def test_the_listing_pattern_matches_the_key_r2_url_reads(monkeypatch):
+    # One prefix for the listing and for the read: r2.KEY_PREFIX.
+    monkeypatch.setenv("R2_BUCKET_FULLTAPE", "bucket")
+    key = r2.r2_url("2026-03-09").removeprefix("s3://bucket/")
+    assert key.startswith(r2.KEY_PREFIX)
+    assert extract._LANDED_KEY.fullmatch(key)
+
+
+class FlakyConnection:
+    """A real DuckDB connection whose reads of chosen days fail a set number of times."""
+
+    def __init__(self, inner, fails_by_day: dict[str, int]):
+        self.inner = inner
+        self.fails_by_day = fails_by_day
+
+    def execute(self, sql, params=None):
+        for day, left in self.fails_by_day.items():
+            if left > 0 and day in params[0]:
+                self.fails_by_day[day] = left - 1
+                raise duckdb.IOException("HTTP GET error: connection reset by peer")
+        return self.inner.execute(sql, params)
+
+    def close(self):
+        self.inner.close()
+
+
+def flaky_reads(
+    lab, monkeypatch, fails_by_day: dict[str, int]
+) -> list[FlakyConnection]:
+    opened: list[FlakyConnection] = []
+
+    def connection(threads=None, memory_limit=None):
+        lab.connections.append({"threads": threads, "memory_limit": memory_limit})
+        opened.append(FlakyConnection(duckdb.connect(), fails_by_day))
+        return opened[-1]
+
+    monkeypatch.setattr(r2, "fulltape_connection", connection)
+    return opened
+
+
+def test_a_read_that_fails_once_is_retried_after_a_pause(lab, monkeypatch, capsys):
+    two_days(lab)
+    flaky_reads(lab, monkeypatch, {"2026-03-10": 1})
+
+    assert run(lab) == 0
+
+    # Day 1 read once; day 2 read twice. One pause, between its two reads.
+    assert len(lab.connections) == 3
+    assert lab.pauses == [extract.READ_RETRY_PAUSE_SECS]
+    assert 0 < extract.READ_RETRY_PAUSE_SECS <= 10
+    manifest = extract.load_manifest(lab.data_dir / "manifest.csv")
+    assert {d: manifest[d]["status"] for d in manifest} == {
+        "2026-03-09": extract.STATUS_OK,
+        "2026-03-10": extract.STATUS_OK,
+    }
+    assert (lab.data_dir / "spxw" / "2026-03-10.parquet").exists()
+    out = capsys.readouterr().out
+    assert "2026-03-10 read failed (IOException), retrying" in out
+    assert "2026-03-10 ok" in out
+
+
+def test_a_read_that_fails_twice_aborts_with_the_same_error(lab, monkeypatch):
+    two_days(lab)
+    flaky_reads(lab, monkeypatch, {"2026-03-10": 2})
+
+    with pytest.raises(duckdb.IOException, match="connection reset by peer"):
+        run(lab)
+
+    # One retry, not more; the earlier day is kept; the failed day leaves nothing.
+    assert lab.pauses == [extract.READ_RETRY_PAUSE_SECS]
+    assert (lab.data_dir / "spxw" / "2026-03-09.parquet").exists()
+    assert not (lab.data_dir / "spxw" / "2026-03-10.parquet").exists()
+    assert list(extract.load_manifest(lab.data_dir / "manifest.csv")) == ["2026-03-09"]
+    assert not list(lab.data_dir.rglob("*.tmp"))
 
 
 def test_a_failed_read_keeps_earlier_days_and_records_nothing_for_the_failed_one(lab):

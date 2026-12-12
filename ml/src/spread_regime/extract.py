@@ -33,16 +33,23 @@ is flagged `malformed` in the manifest, gets no extract and is never reinterpret
   - its first non-canceled SPXW trade must fall in the 08:30-08:35 CT minutes;
   - its last non-canceled SPXW 0DTE trade must fall in the 14:55-15:01 CT minutes
     (close - 5 min to close + 1 min on an early-close day).
-The bounds are whole minutes, end minute included: 15:01:40 passes, 15:02:00 fails.
+The bounds are whole minutes, end minute included: 15:01:40 passes, 15:02:00 fails
+(08:35:59 and, on an early close at 12:00, 12:01:59 pass too). That is a controller
+ruling: a late report at 15:01:xx must not flag a good day, and a 5-hour shift
+fails either way.
 
 Running it:
   - One day at a time, in one process, on `fulltape_connection(threads=4,
-    memory_limit='6GiB')`. A day takes a few seconds to a minute.
+    memory_limit='6GiB')`. A day takes a few seconds to a minute. A failed R2
+    read is tried once more after a short pause; a second failure aborts the run
+    with the same error, and the days already written stay.
   - Files land through a temp file and a rename, so a killed run leaves no
     truncated extract. `manifest.csv` records each day's R2 ETag, size and row
-    counts. A re-run skips a day whose ETag matches and whose file exists, and
-    re-extracts a day whose ETag moved (nightly re-lands any of the newest five
-    days whose UW copy changed). To redo a day by hand, delete its file.
+    counts. A re-run skips a day whose ETag matches and whose file exists (or
+    that is recorded malformed), and re-extracts a day whose ETag moved (nightly
+    re-lands any of the newest five days whose UW copy changed). To redo a day
+    by hand, delete its row from manifest.csv: that works for a malformed day,
+    which has no file to delete.
   - The trading-hours guard checks the clock before each day it has to extract
     (Mon-Fri, 08:00 up to 15:30 CT) and stops cleanly instead of starting the
     next one. `--force` turns the guard off; it does not re-extract anything.
@@ -65,7 +72,7 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from zoneinfo import ZoneInfo
 
 import boto3
@@ -81,8 +88,11 @@ DEFAULT_DATA_DIR = REPO_ROOT / "ml" / "data" / "spread_regime"
 STUDY_START = "2026-01-02"
 STUDY_END = "2026-12-10"
 
-KEY_PREFIX = "fulltape/"
-_LANDED_KEY = re.compile(r"fulltape/(\d{4}-\d{2}-\d{2})-fulltape\.parquet")
+# Landed-day keys are `<r2.KEY_PREFIX>YYYY-MM-DD-fulltape.parquet`, the same shape
+# `r2.r2_url` reads, so the listing and the read cannot drift apart.
+_LANDED_KEY = re.compile(
+    re.escape(r2.KEY_PREFIX) + r"(\d{4}-\d{2}-\d{2})-fulltape\.parquet"
+)
 R2_ENV_NAMES = (
     "R2_ACCESS_KEY_ID",
     "R2_SECRET_ACCESS_KEY",
@@ -93,6 +103,9 @@ R2_ENV_NAMES = (
 # The owner's CPU rule: one day at a time, on a fixed share of the machine.
 THREADS = 4
 MEMORY_LIMIT = "6GiB"
+# One transient R2 read error must not end a run of over an hour: a failed read
+# is tried once more after this pause (seconds).
+READ_RETRY_PAUSE_SECS = 5
 
 CHICAGO = ZoneInfo("America/Chicago")
 
@@ -232,7 +245,7 @@ def list_tape_days(start: str, end: str) -> list[TapeObject]:
         ),
     )
     pages = client.get_paginator("list_objects_v2").paginate(
-        Bucket=r2._must_env("R2_BUCKET_FULLTAPE"), Prefix=KEY_PREFIX
+        Bucket=r2._must_env("R2_BUCKET_FULLTAPE"), Prefix=r2.KEY_PREFIX
     )
     found: dict[str, TapeObject] = {}
     for page in pages:
@@ -449,14 +462,36 @@ def in_trading_hours(moment: datetime) -> bool:
     return local.weekday() < 5 and GUARD_START <= local.time() < GUARD_END
 
 
+def _read_once(tape: TapeObject) -> pd.DataFrame:
+    con = r2.fulltape_connection(threads=THREADS, memory_limit=MEMORY_LIMIT)
+    try:
+        return read_day(con, r2.r2_url(tape.date))
+    finally:
+        con.close()
+
+
+def _read_with_one_retry(tape: TapeObject) -> pd.DataFrame:
+    """The day's rows from R2; a failed read is tried once more after a pause.
+
+    A second failure raises as the first would have, so the run aborts with the
+    same named error. Only the read is retried: normalizing and checking are
+    deterministic.
+    """
+    try:
+        return _read_once(tape)
+    except Exception as error:
+        _log(
+            f"{tape.date} read failed ({type(error).__name__}), retrying in "
+            f"{READ_RETRY_PAUSE_SECS}s"
+        )
+        sleep(READ_RETRY_PAUSE_SECS)
+    return _read_once(tape)
+
+
 def extract_day(tape: TapeObject, data_dir: Path) -> DayResult:
     """Read, check and write one day. Raises on any read or write failure."""
     started = monotonic()
-    con = r2.fulltape_connection(threads=THREADS, memory_limit=MEMORY_LIMIT)
-    try:
-        raw = read_day(con, r2.r2_url(tape.date))
-    finally:
-        con.close()
+    raw = _read_with_one_retry(tape)
     frame = normalize(raw)
     del raw
 
@@ -587,7 +622,7 @@ def main(argv: list[str] | None = None) -> int:
         "--force",
         action="store_true",
         help="run inside the trading-hours guard (Mon-Fri 08:00-15:30 CT). "
-        "It does not re-extract a day; delete its file for that.",
+        "It does not re-extract a day; to redo one, delete its row from manifest.csv.",
     )
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     args = parser.parse_args(argv)
