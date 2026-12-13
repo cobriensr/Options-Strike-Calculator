@@ -182,7 +182,7 @@ Each phase is committed with its tests and is useful on its own.
 - For each day, read only the columns above for `underlying_symbol = 'SPXW'`, normalize types to double, and convert `executed_at` from UTC to CT wall-clock. Keep all expiries: the spot path uses every SPXW trade, as `scorecard.py` does. Keep rows from 08:30 to 15:05 CT. Keep canceled trades with their `canceled` flag (18–46 SPXW rows a day): readings filter them out when they read, and the old-study port keeps them, as `scorecard.py` did. Write `ml/data/spread_regime/spxw/YYYY-MM-DD.parquet` (`ml/data/` is gitignored).
 - **Time-zone check,** before the time filter, on the converted times:
   - the day's first SPXW trade must fall within 08:30–08:35 CT;
-  - its last SPXW 0DTE trade must fall within 14:55–15:01 CT.
+  - its last busy 0DTE minute, the last minute holding at least 100 non-canceled SPXW 0DTE trades, must fall within 14:55–15:01 CT (close − 5 min to close + 1 min on an early close). As built (2026-12-12): the first full run flagged 12 good days on the plain "last trade" rule. Each had thousands of 0DTE trades at 14:58–14:59, then one to four stray late prints a minute out to 16:55 (05-18). A time-zone shift still fails the busy-minute rule, because it moves the busy minutes too.
 
   A day that fails is flagged malformed and skipped. Nothing reinterprets it.
 - **Check the filter first.** On one day, confirm `'SPXW'` is the right `underlying_symbol` value and that `expiry` equals the trade date for 0DTE.
@@ -277,7 +277,7 @@ Each phase is committed with its tests and is useful on its own.
 | Mostly red | ≤ 1 green, ≥ 4 red of the 5 candles before 11:00 | `REGIME_0DTE`, `countCandles` |
 | IV break | > 1.02 × the 08:30–10:00 per-minute high, first minute in 10:00–12:30 | `REGIME_0DTE`, `ivBreak` |
 | IV series strikes | within ±5 points of spot, 0 < IV < 3 | author (tape approximation) |
-| Time-zone check | first SPXW trade 08:30–08:35; last 0DTE trade 14:55–15:01 | author |
+| Time-zone check | first SPXW trade 08:30–08:35; last busy 0DTE minute (≥ 100 non-canceled trades) 14:55–15:01 | author; busy-minute rule 2026-12-12 |
 | Stop variant | mid debit ≥ 2 × entry credit, per spread | author |
 | FDR | BH, q = 0.10 | author |
 | Bootstrap | stratified moving blocks of 5 days, 10,000 resamples, 90% interval; < 10 days → no interval | author |
