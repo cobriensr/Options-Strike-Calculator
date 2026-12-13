@@ -50,7 +50,10 @@ vi.mock('../_lib/sentry.js', () => ({
 vi.mock('../_lib/logger.js', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
-vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
+vi.mock('@vercel/functions', () => ({
+  waitUntil: vi.fn(),
+  getDeadline: vi.fn(() => undefined),
+}));
 
 import { timingSafeEqual } from 'node:crypto';
 import { bearerMatches } from '../_lib/secret-compare.js';

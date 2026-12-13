@@ -56,6 +56,7 @@ vi.mock('../_lib/axiom.js', () => ({
 // Vercel runtime there is nothing to hold open.
 vi.mock('@vercel/functions', () => ({
   waitUntil: vi.fn(),
+  getDeadline: vi.fn(() => undefined),
 }));
 
 import handler from '../cron/backup-tables.js';
@@ -188,11 +189,15 @@ describe('backup-tables handler', () => {
     process.env = { ...originalEnv };
     process.env.CRON_SECRET = 'test-secret';
     process.env.SENTRY_DSN = TEST_DSN;
+    // After the process.env replacement above. Check-ins go out only in
+    // production.
+    vi.stubEnv('VERCEL_ENV', 'production');
     _resetDsnCacheForTest();
     vi.setSystemTime(BACKUP_TIME);
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     process.env = originalEnv;
     vi.unstubAllGlobals();
     vi.useRealTimers();
