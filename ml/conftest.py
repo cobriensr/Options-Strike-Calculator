@@ -29,8 +29,9 @@ The production stores follow the same design: botocore.client.BaseClient.
 _make_api_call, where every boto3 call to R2 or S3 ends, is replaced by a stub
 with its own message ("tests must not reach a production store"), reads
 included, when botocore imports. DuckDB httpfs and s3fs reach R2 on credentials
-alone, so those are closed at the source: utils.load_env is wrapped to drop the
-store credentials it reads from the repo-root .env FILE.
+alone, so those are closed at the source: utils.load_env and src.utils.load_env
+(two module objects, one file) are wrapped to drop the store credentials they
+read from the repo-root .env FILE.
 ml/tests/test_no_database_guard.py proves each block.
 
 Twin of scripts/conftest.py (the root scripts/test_*.py suite). The guard
@@ -155,12 +156,19 @@ _install_db_block()
 # it, so those credentials are closed at the source: the loader drops the
 # store names. The database names stay in what it returns. The connect call is
 # their block, and a loader that returned no URL would end get_connection in
-# sys.exit before the attempt is recorded. The wrap happens here, at conftest
-# import, so it reaches only a module that is importable by then. ml's is. The
+# sys.exit before the attempt is recorded. The loader has two module paths:
+# `utils` (ml/src on sys.path) and `src.utils` (ml/ on sys.path, which is how
+# ml/src/spread_regime/extract.py gets it: `from src.utils import load_env`).
+# They are two module objects loaded from one file, each with its own
+# load_env, so wrapping one leaves the other open. The wrap happens here, at
+# conftest import, so it reaches only a module that is importable by then, and
+# a consumer that imports the name later binds the wrapper. ml's are. The
 # scripts suite puts ml/src on sys.path later (backfill_lottery_scores does),
-# so there it stays unwrapped. That leaves no R2 hole: utils/r2.py reads
+# so there `utils` stays unwrapped, and `src.utils` is either not found or, with
+# the repo root on sys.path, the React src/utils folder, which has no load_env:
+# the getattr below skips it. That leaves no R2 hole: utils/r2.py reads
 # os.environ, which the fixture below clears.
-_ENV_FILE_LOADERS = (("utils", "load_env"),)
+_ENV_FILE_LOADERS = (("utils", "load_env"), ("src.utils", "load_env"))
 
 
 def _without_store_names(loader):

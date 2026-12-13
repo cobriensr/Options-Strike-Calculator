@@ -12,6 +12,7 @@ Twin of scripts/test_no_database_guard.py (same guard, root scripts suite).
 
 from __future__ import annotations
 
+import importlib
 import os
 import shutil
 import subprocess
@@ -129,18 +130,28 @@ def test_env_names_cover_the_database_and_writable_stores():
 # ── The env file: store credentials never come back through a loader ───────
 
 
-def test_load_env_drops_the_store_credentials_of_the_env_file(monkeypatch, tmp_path):
-    # utils.load_env merges <ML_ROOT>/../.env over os.environ, which the
-    # per-test scrub does not touch. DuckDB httpfs and s3fs would reach R2 on
-    # credentials alone, with no botocore call to block.
-    import utils
-
+def _write_fake_env_file(tmp_path: Path) -> None:
+    """A repo-root .env holding every store name next to two harmless names."""
     lines = [f"{name}=fake-{name.lower()}" for name in _STORE_ENV_NAMES]
     lines += ["HARMLESS=kept", f"DATABASE_URL={DSN}"]
     (tmp_path / ".env").write_text("\n".join(lines) + "\n")
-    monkeypatch.setattr(utils, "ML_ROOT", tmp_path / "ml")
 
-    env = utils.load_env()
+
+@pytest.mark.parametrize("module_name", ["utils", "src.utils"])
+def test_load_env_drops_the_store_credentials_of_the_env_file(
+    module_name, monkeypatch, tmp_path
+):
+    # utils.load_env merges <ML_ROOT>/../.env over os.environ, which the
+    # per-test scrub does not touch. DuckDB httpfs and s3fs would reach R2 on
+    # credentials alone, with no botocore call to block. `utils` and
+    # `src.utils` are two module objects loaded from one file, each with its
+    # own load_env and ML_ROOT: ml/src/spread_regime/extract.py imports the
+    # second, so the guard has to wrap both.
+    module = importlib.import_module(module_name)
+    _write_fake_env_file(tmp_path)
+    monkeypatch.setattr(module, "ML_ROOT", tmp_path / "ml")
+
+    env = module.load_env()
 
     assert [name for name in _STORE_ENV_NAMES if name in env] == []
     # Anything else is still returned. The database URL too: the connect call
@@ -148,6 +159,26 @@ def test_load_env_drops_the_store_credentials_of_the_env_file(monkeypatch, tmp_p
     # sys.exit before the attempt could be recorded.
     assert env["HARMLESS"] == "kept"
     assert env["DATABASE_URL"] == DSN
+
+
+def test_the_loader_the_spread_regime_extractor_calls_is_wrapped(monkeypatch, tmp_path):
+    # extract does `from src.utils import load_env`, which binds the name when
+    # extract is first imported, so the wrap has to be on src.utils by then.
+    # An unwrapped loader would let extract.load_r2_env() copy the .env file's
+    # R2 credentials into os.environ for DuckDB httpfs, which reaches R2
+    # without a botocore call.
+    import src.utils
+    from src.spread_regime import extract
+
+    assert hasattr(extract.load_env, "_without_store_names")
+
+    _write_fake_env_file(tmp_path)
+    monkeypatch.setattr(src.utils, "ML_ROOT", tmp_path / "ml")
+
+    env = extract.load_env()
+
+    assert [name for name in _STORE_ENV_NAMES if name in env] == []
+    assert env["HARMLESS"] == "kept"
 
 
 def test_load_env_drops_a_store_credential_that_came_from_os_environ(monkeypatch):
