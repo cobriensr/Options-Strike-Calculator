@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 import { WS_OPTION_TRADES_RETENTION_DAYS } from '../_lib/constants.js';
 
 const {
@@ -283,7 +288,16 @@ describe('enrich-silent-boom-outcomes', () => {
 
     expect(lockCalls()[0]![1]).toEqual([1]);
     expect(res._json).toMatchObject({ status: 'error', tapeGap: 1 });
-    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    // The cron's one missing-tape warning, plus the wrapper's cron_health
+    // event for the returned error.
+    const calls = mockCaptureMessage.mock.calls;
+    expect(calls.filter((c) => !isCronHealthCall(c))).toHaveLength(1);
+    expect(calls.filter(isCronHealthCall)).toEqual([
+      [
+        'Cron enrich-silent-boom-outcomes returned status error',
+        cronHealthEvent('enrich-silent-boom-outcomes', 'cron-status-error'),
+      ],
+    ]);
     expect(mockCaptureMessage.mock.calls[0]![1]).toMatchObject({
       fingerprint: ['enrich-silent-boom-outcomes', 'missing-tape'],
     });
@@ -336,6 +350,10 @@ describe('enrich-silent-boom-outcomes', () => {
     expect(aggregateCalls()[0]![1][0]).toEqual([2]);
     expect(lockCalls()[0]![1]).toEqual([2]);
     expect(res._json).toMatchObject({ status: 'error', tapeGap: 1 });
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-silent-boom-outcomes returned status error',
+      cronHealthEvent('enrich-silent-boom-outcomes', 'cron-status-error'),
+    );
   });
 
   it('reports an unreadable aggregate to Sentry under its own fingerprint', async () => {
@@ -360,6 +378,10 @@ describe('enrich-silent-boom-outcomes', () => {
 
     expect(res._status).toBe(500);
     expect(lockCalls()).toHaveLength(0);
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-silent-boom-outcomes threw Error',
+      cronHealthEvent('enrich-silent-boom-outcomes', 'cron-exception'),
+    );
   });
 
   it('surfaces a failed outcome UPDATE instead of reporting success', async () => {
@@ -372,6 +394,10 @@ describe('enrich-silent-boom-outcomes', () => {
     const res = await run();
 
     expect(res._status).toBe(500);
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-silent-boom-outcomes threw Error',
+      cronHealthEvent('enrich-silent-boom-outcomes', 'cron-exception'),
+    );
   });
 });
 
@@ -482,6 +508,10 @@ describe('enrich-silent-boom-outcomes: flow repair step', () => {
     expect(vi.mocked(reportCronRun).mock.calls.at(-1)![1]).toMatchObject({
       status: 'error',
     });
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-silent-boom-outcomes threw Error',
+      cronHealthEvent('enrich-silent-boom-outcomes', 'cron-exception'),
+    );
   });
 
   it('still repairs when the outcome pass throws later, from a failed outcome UPDATE', async () => {
@@ -496,6 +526,10 @@ describe('enrich-silent-boom-outcomes: flow repair step', () => {
 
     expect(res._status).toBe(500);
     expect(flowWrites()).toHaveLength(1);
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-silent-boom-outcomes threw Error',
+      cronHealthEvent('enrich-silent-boom-outcomes', 'cron-exception'),
+    );
   });
 
   describe('when the repair itself throws (a bug in it, not a failed read or write)', () => {
@@ -534,6 +568,10 @@ describe('enrich-silent-boom-outcomes: flow repair step', () => {
         status: 'error',
         message: 'neon: timeout',
       });
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        'Cron enrich-silent-boom-outcomes threw Error',
+        cronHealthEvent('enrich-silent-boom-outcomes', 'cron-exception'),
+      );
     });
 
     it('lets the repair error fail the run when the outcome pass was fine, captured once', async () => {
@@ -556,6 +594,10 @@ describe('enrich-silent-boom-outcomes: flow repair step', () => {
         status: 'error',
         message: 'repair bug',
       });
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        'Cron enrich-silent-boom-outcomes threw Error',
+        cronHealthEvent('enrich-silent-boom-outcomes', 'cron-exception'),
+      );
     });
   });
 
@@ -604,6 +646,10 @@ describe('enrich-silent-boom-outcomes: flow repair step', () => {
       status: 'error',
       flowRepair: { written: 1 },
     });
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-silent-boom-outcomes returned status error',
+      cronHealthEvent('enrich-silent-boom-outcomes', 'cron-status-error'),
+    );
   });
 
   it('the residual alarm stays quiet in the first slot and fires once in the last, with a fixed fingerprint', async () => {

@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 import type { AnchorLegs, AnchorRequest } from '../_lib/anchor-legs.js';
 import type { SpreadLeg } from '../../src/types/spread-legs.js';
 import {
@@ -1043,6 +1043,10 @@ describe('detect-lottery-fires handler', () => {
       expect(res._json).toEqual({ error: 'UW_API_KEY not configured' });
       expect(mockSql).not.toHaveBeenCalled();
       expect(mockFetchStockCandles1m).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron detect-lottery-fires could not start: responded 500',
+        cronHealthEvent('detect-lottery-fires', 'cron-guard-failed'),
+      );
     });
 
     it.each([
@@ -1652,6 +1656,10 @@ describe('detect-lottery-fires handler', () => {
         }),
       );
       expect(Sentry.captureException).toHaveBeenCalledWith(writeError);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron detect-lottery-fires threw Error',
+        cronHealthEvent('detect-lottery-fires', 'cron-exception'),
+      );
     });
   });
 
@@ -4178,6 +4186,10 @@ describe('detect-lottery-fires handler', () => {
         },
         TAKEIT_ERROR,
       );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron detect-lottery-fires returned status error',
+        cronHealthEvent('detect-lottery-fires', 'cron-status-error'),
+      );
     });
 
     it('stays success when the Take-It prefetch fails but every fire was already written (no row lost its score)', async () => {
@@ -4295,6 +4307,10 @@ describe('detect-lottery-fires handler', () => {
           takeitPrefetchError: reason,
           takeitPrefetchFailureKind: 'error',
         });
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'Cron detect-lottery-fires returned status error',
+          cronHealthEvent('detect-lottery-fires', 'cron-status-error'),
+        );
       },
     );
 
@@ -4872,6 +4888,10 @@ describe('detect-lottery-fires handler', () => {
         FLOW_FAILED_MSG,
         expect.anything(),
       );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron detect-lottery-fires returned status error',
+        cronHealthEvent('detect-lottery-fires', 'cron-status-error'),
+      );
     });
 
     it('names a genuine flow-series failure that is not an Error by its text, fails the run, and still writes the fire', async () => {
@@ -4932,6 +4952,10 @@ describe('detect-lottery-fires handler', () => {
       expect(mockSentryCaptureMessage).not.toHaveBeenCalledWith(
         FLOW_FAILED_MSG,
         expect.anything(),
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron detect-lottery-fires returned status error',
+        cronHealthEvent('detect-lottery-fires', 'cron-status-error'),
       );
     });
 
@@ -5046,6 +5070,10 @@ describe('detect-lottery-fires handler', () => {
           flowSeriesGenuineFailures: 1,
         },
       });
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron detect-lottery-fires returned status error',
+        cronHealthEvent('detect-lottery-fires', 'cron-status-error'),
+      );
     });
 
     it('reports no setup degradation on a clean run', async () => {
@@ -5646,6 +5674,10 @@ describe('detect-lottery-fires handler', () => {
           expect.anything(),
           SEED_UNNEEDED_WARNING,
         );
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'Cron detect-lottery-fires threw Error',
+          cronHealthEvent('detect-lottery-fires', 'cron-exception'),
+        );
       });
 
       it('does not fail a run in which no chain qualifies, as before the seed started with the scan', async () => {
@@ -5718,6 +5750,10 @@ describe('detect-lottery-fires handler', () => {
             message: sliceError.message,
           }),
         );
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'Cron detect-lottery-fires threw Error',
+          cronHealthEvent('detect-lottery-fires', 'cron-exception'),
+        );
       });
 
       it('fails the run, with a Sentry capture, when one slice rejects, and writes nothing', async () => {
@@ -5747,6 +5783,10 @@ describe('detect-lottery-fires handler', () => {
         for (const route of ['flowSeries', 'insert', 'tierMonitor'] as const) {
           expect(ran).not.toContain(route);
         }
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'Cron detect-lottery-fires threw Error',
+          cronHealthEvent('detect-lottery-fires', 'cron-exception'),
+        );
       });
 
       it('splits a slice Neon refuses as too large, and still detects the fire from the rows of its halves', async () => {
@@ -5810,6 +5850,10 @@ describe('detect-lottery-fires handler', () => {
           expect.objectContaining({
             message: expect.stringMatching(/still too large after 3 splits/),
           }),
+        );
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'Cron detect-lottery-fires threw Error',
+          cronHealthEvent('detect-lottery-fires', 'cron-exception'),
         );
       });
     });

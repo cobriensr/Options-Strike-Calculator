@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockSql = vi.fn().mockResolvedValue([]);
 
@@ -859,6 +859,10 @@ describe('compute-zero-gamma handler', () => {
       reason: 'ladder already stored',
     });
     expect((second._json as Body).failedLegs).toBe(0);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron compute-zero-gamma returned status error',
+      cronHealthEvent('compute-zero-gamma', 'cron-status-error'),
+    );
   });
 
   // ── Per-ticker fault isolation ───────────────────────────
@@ -913,6 +917,10 @@ describe('compute-zero-gamma handler', () => {
       expect(body.perTicker[ticker]).toMatchObject({ stored: false });
       expect(body.perTicker[ticker]!.error).toBeDefined();
     }
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron compute-zero-gamma returned status error',
+      cronHealthEvent('compute-zero-gamma', 'cron-status-error'),
+    );
   });
 
   it('reports status "partial" when some tickers fail and others store', async () => {
@@ -947,6 +955,10 @@ describe('compute-zero-gamma handler', () => {
     expect(body.failedLegs).toBe(TICKERS.length);
     expect(Sentry.captureException).toHaveBeenCalledTimes(TICKERS.length);
     expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron compute-zero-gamma returned status error',
+      cronHealthEvent('compute-zero-gamma', 'cron-status-error'),
+    );
   });
 
   it('is an error when the rows SELECT is rejected', async () => {
@@ -962,6 +974,10 @@ describe('compute-zero-gamma handler', () => {
 
     expect((res._json as Body).status).toBe('error');
     expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron compute-zero-gamma returned status error',
+      cronHealthEvent('compute-zero-gamma', 'cron-status-error'),
+    );
   });
 
   it('reports "skipped", not "success", when every ticker has no snapshot (quiet window)', async () => {

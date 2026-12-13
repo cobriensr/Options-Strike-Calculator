@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 const { mockCapture, mockException, mockReport, mockWarn, mockInfo, eod, zip } =
   vi.hoisted(() => ({
@@ -271,6 +276,10 @@ describe('archive-gexbot-eod', () => {
     expect(r.discard).toHaveBeenCalledTimes(1);
     expect(r.readBody).not.toHaveBeenCalled();
     expect(json.status).toBe('error');
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod returned status error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+    );
   });
 
   it('stores an older served date with no row under that date (catch-up)', async () => {
@@ -317,7 +326,16 @@ describe('archive-gexbot-eod', () => {
     const json = res._json as Json;
     expect(json.failed).toEqual([{ ticker: 'A', reason: 'http_503' }]);
     expect(json.status).toBe('error');
-    expect(mockCapture).toHaveBeenCalledTimes(1);
+    // The cron's one capture-failed error, plus the wrapper's cron_health
+    // event for the returned error.
+    const calls = mockCapture.mock.calls;
+    expect(calls.filter((c) => !isCronHealthCall(c))).toHaveLength(1);
+    expect(calls.filter(isCronHealthCall)).toEqual([
+      [
+        'Cron archive-gexbot-eod returned status error',
+        cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+      ],
+    ]);
     expect(mockCapture).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({
@@ -339,6 +357,10 @@ describe('archive-gexbot-eod', () => {
       { ticker: 'A', reason: 'bad_disposition' },
     ]);
     expect(failureCaptures()).toHaveLength(1);
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod returned status error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+    );
   });
 
   it('fails a truncated body and reports partial', async () => {
@@ -371,6 +393,10 @@ describe('archive-gexbot-eod', () => {
     ]);
     expect(failureCaptures()).toHaveLength(1);
     expect(eod.storeEodReport).not.toHaveBeenCalled();
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod returned status error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+    );
   });
 
   it('fails a ticker when the R2 verify fails', async () => {
@@ -384,6 +410,10 @@ describe('archive-gexbot-eod', () => {
       { ticker: 'A', reason: 'r2_verify_failed' },
     ]);
     expect(failureCaptures()).toHaveLength(1);
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod returned status error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+    );
   });
 
   it('truncates unknown error messages to 120 chars', async () => {
@@ -392,6 +422,10 @@ describe('archive-gexbot-eod', () => {
     const res = await run();
     const reason = (res._json as Json).failed[0].reason as string;
     expect(reason).toBe(`error: ${'x'.repeat(120)}`);
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod returned status error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+    );
   });
 
   it('appends the undici cause code to a generic error reason', async () => {
@@ -403,6 +437,10 @@ describe('archive-gexbot-eod', () => {
     expect((res._json as Json).failed[0].reason).toBe(
       'error: fetch failed (ECONNRESET)',
     );
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod returned status error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+    );
   });
 
   it('ignores a non-string cause code', async () => {
@@ -412,6 +450,10 @@ describe('archive-gexbot-eod', () => {
     );
     const res = await run();
     expect((res._json as Json).failed[0].reason).toBe('error: fetch failed');
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod returned status error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+    );
   });
 
   it('books a thrown non-Error as its string, as a retryable failure', async () => {
@@ -426,6 +468,10 @@ describe('archive-gexbot-eod', () => {
     expect(json.status).toBe('error');
     expect(failureCaptures()).toHaveLength(1);
     expect(vi.getTimerCount()).toBe(0);
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod returned status error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+    );
   });
 
   it('reports error (not success) when the row lookup rejects', async () => {
@@ -439,6 +485,10 @@ describe('archive-gexbot-eod', () => {
       expect.objectContaining({ status: 'error', message: 'connection lost' }),
     );
     expect(eod.requestEodReport).not.toHaveBeenCalled();
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod threw Error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-exception'),
+    );
   });
 
   it('reports error when the ticker list fetch rejects', async () => {
@@ -454,6 +504,10 @@ describe('archive-gexbot-eod', () => {
     );
     expect(eod.listStoredTickers).not.toHaveBeenCalled();
     expect(eod.requestEodReport).not.toHaveBeenCalled();
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod threw Error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-exception'),
+    );
   });
 
   it('fails only that ticker when a lazy served-date lookup rejects', async () => {
@@ -477,6 +531,10 @@ describe('archive-gexbot-eod', () => {
     const res = await run();
     expect(res._status).toBe(500);
     expect(eod.requestEodReport).not.toHaveBeenCalled();
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod threw Error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-exception'),
+    );
   });
 
   it('stores an entryCount of 14 and lists it as a warning', async () => {
@@ -617,6 +675,10 @@ describe('archive-gexbot-eod', () => {
     expect(json.leftover).toEqual([]);
     expect(failureCaptures()).toHaveLength(1);
     expect(vi.getTimerCount()).toBe(0);
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod returned status error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+    );
   });
 
   it('logs every failed ticker with its error', async () => {
@@ -626,6 +688,10 @@ describe('archive-gexbot-eod', () => {
     expect(mockWarn).toHaveBeenCalledWith(
       expect.objectContaining({ ticker: 'A', reason: 'http_503' }),
       'gexbot-eod ticker failed',
+    );
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod returned status error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
     );
   });
 
@@ -641,6 +707,10 @@ describe('archive-gexbot-eod', () => {
     ];
     expect(opts.extra.failed).toHaveLength(100);
     expect(opts.extra.failedCount).toBe(120);
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron archive-gexbot-eod returned status error',
+      cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+    );
   });
 
   describe('automatic retries', () => {
@@ -694,6 +764,10 @@ describe('archive-gexbot-eod', () => {
       expect((times[2] ?? 0) - (times[1] ?? 0)).toBe(45_000);
       expect(failureCaptures()).toHaveLength(1);
       expect(vi.getTimerCount()).toBe(0);
+      expect(mockCapture).toHaveBeenCalledWith(
+        'Cron archive-gexbot-eod returned status error',
+        cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+      );
     });
 
     // The title formats the first two values, so `calls` comes before `make`.
@@ -715,6 +789,10 @@ describe('archive-gexbot-eod', () => {
       expect(eod.requestEodReport).toHaveBeenCalledTimes(calls);
       expect((res._json as Json).failed).toHaveLength(1);
       expect(vi.getTimerCount()).toBe(0);
+      expect(mockCapture).toHaveBeenCalledWith(
+        'Cron archive-gexbot-eod returned status error',
+        cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+      );
     });
 
     it('retries a thrown network error', async () => {
@@ -789,6 +867,10 @@ describe('archive-gexbot-eod', () => {
       ]);
       expect(json.retried).toBe(0);
       expect(vi.getTimerCount()).toBe(0);
+      expect(mockCapture).toHaveBeenCalledWith(
+        'Cron archive-gexbot-eod returned status error',
+        cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+      );
     });
 
     it('puts a ticker in leftover when the retry wait would cross 600 s', async () => {
@@ -1015,6 +1097,10 @@ describe('archive-gexbot-eod', () => {
         expect(json.status).toBe('error');
         expect(failureCaptures()).toHaveLength(1);
         expect(vi.getTimerCount()).toBe(0);
+        expect(mockCapture).toHaveBeenCalledWith(
+          'Cron archive-gexbot-eod returned status error',
+          cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+        );
       },
     );
 
@@ -1144,6 +1230,10 @@ describe('archive-gexbot-eod', () => {
       expect(eod.requestEodReport).toHaveBeenCalledTimes(1);
       expect(failureCaptures()).toHaveLength(1);
       expect(eod.listTickersStoredOnOrBefore).toHaveBeenCalledWith(EXPECTED);
+      expect(mockCapture).toHaveBeenCalledWith(
+        'Cron archive-gexbot-eod returned status error',
+        cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+      );
     });
 
     it('splits one run: the stored-before 404 fails, the never-stored one is noReport', async () => {
@@ -1156,6 +1246,10 @@ describe('archive-gexbot-eod', () => {
       expect(json.status).toBe('error');
       expect(failureCaptures()).toHaveLength(1);
       expect(eod.listTickersStoredOnOrBefore).toHaveBeenCalledTimes(1);
+      expect(mockCapture).toHaveBeenCalledWith(
+        'Cron archive-gexbot-eod returned status error',
+        cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+      );
     });
 
     it.each([400, 403, 410])(
@@ -1171,6 +1265,10 @@ describe('archive-gexbot-eod', () => {
         expect(json.status).toBe('error');
         expect(eod.listTickersStoredOnOrBefore).not.toHaveBeenCalled();
         expect(failureCaptures()).toHaveLength(1);
+        expect(mockCapture).toHaveBeenCalledWith(
+          'Cron archive-gexbot-eod returned status error',
+          cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+        );
       },
     );
 
@@ -1190,6 +1288,10 @@ describe('archive-gexbot-eod', () => {
       expect(mockReport).toHaveBeenCalledWith(
         'archive-gexbot-eod',
         expect.objectContaining({ status: 'error' }),
+      );
+      expect(mockCapture).toHaveBeenCalledWith(
+        'Cron archive-gexbot-eod returned status error',
+        cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
       );
     });
 
@@ -1238,6 +1340,10 @@ describe('archive-gexbot-eod', () => {
       expect(eod.requestEodReport).toHaveBeenCalledTimes(3);
       expect(eod.listTickersStoredOnOrBefore).toHaveBeenCalledTimes(3);
       expect(vi.getTimerCount()).toBe(0);
+      expect(mockCapture).toHaveBeenCalledWith(
+        'Cron archive-gexbot-eod returned status error',
+        cronHealthEvent('archive-gexbot-eod', 'cron-status-error'),
+      );
     });
 
     it('drops a rejected stored-before query so the retry asks again', async () => {

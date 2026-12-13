@@ -75,13 +75,26 @@ const sentry = vi.hoisted(() => {
         current = null;
       }
     },
-    captureMessage: (message: string, level?: string) => {
+    // Sentry takes a severity level or a capture context as the second
+    // argument; the cron wrappers' cron_health events pass a context.
+    captureMessage: (
+      message: string,
+      context?:
+        | string
+        | {
+            level?: string;
+            fingerprint?: string[];
+            tags?: Record<string, string>;
+            extra?: Record<string, unknown>;
+          },
+    ) => {
+      const ctx = typeof context === 'string' ? { level: context } : context;
       events.push({
         message,
-        level: level ?? current?.level,
-        fingerprint: current?.fingerprint,
-        tags: { ...current?.tags },
-        extra: { ...current?.extra },
+        level: ctx?.level ?? current?.level,
+        fingerprint: ctx?.fingerprint ?? current?.fingerprint,
+        tags: { ...current?.tags, ...ctx?.tags },
+        extra: { ...current?.extra, ...ctx?.extra },
       });
     },
     metrics: {
@@ -408,11 +421,26 @@ describe('a cron that ends on an exhausted UW 429', () => {
       'fetch-nope',
       expect.objectContaining({ status: 'success' }),
     );
-    // The warning, plus the cron wrapper's own capture of the thrown error.
-    expect(sentry.events).toHaveLength(1);
+    // The warning, plus the cron wrapper's own capture of the thrown error
+    // and its cron_health event for it.
+    expect(sentry.events).toHaveLength(2);
     expect((sentry.events[0] as SentryEvent).fingerprint).toEqual([
       'uw-rate-limit-exhausted',
     ]);
+    expect(sentry.events[1]).toEqual({
+      message: 'Cron fetch-nope threw Error',
+      level: 'error',
+      fingerprint: ['cron-health', 'fetch-nope'],
+      tags: {
+        component: 'cron_health',
+        'cron.job': 'fetch-nope',
+        'cron.failure': 'cron-exception',
+      },
+      extra: {
+        name: 'Error',
+        message: expect.stringMatching(/^UW API 429:/) as unknown,
+      },
+    });
     expect(sentry.exceptions).toHaveLength(1);
   });
 });

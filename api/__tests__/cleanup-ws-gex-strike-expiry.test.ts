@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { mockRequest, mockResponse } from './helpers';
+import { cronHealthEvent, mockRequest, mockResponse } from './helpers';
 
 const { mockSql, mockQuery } = vi.hoisted(() => {
   const queryFn = vi.fn();
@@ -31,7 +31,12 @@ vi.mock('../_lib/logger.js', () => ({
 vi.mock('../_lib/auth-failure.js', () => ({ reportSecretMismatch: vi.fn() }));
 
 vi.mock('../_lib/sentry.js', () => ({
-  Sentry: { setTag: vi.fn(), captureException: vi.fn() },
+  Sentry: {
+    setTag: vi.fn(),
+    captureException: vi.fn(),
+    captureMessage: vi.fn(),
+  },
+  metrics: { cronDeadlineBudget: vi.fn(), cronDeadlineMissing: vi.fn() },
 }));
 
 vi.mock('../_lib/axiom.js', () => ({
@@ -49,6 +54,15 @@ import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
 
 const JOB = 'cleanup-ws-gex-strike-expiry';
+
+/** The wrapper files one cron_health event for the 500 the handler sends. */
+function expectStatusErrorEvent() {
+  expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+  expect(Sentry.captureMessage).toHaveBeenCalledWith(
+    `Cron ${JOB} responded 500`,
+    cronHealthEvent(JOB, 'cron-status-error'),
+  );
+}
 
 // Friday 12:00 UTC = 8am ET on a DST day. cronGuard derives `today`
 // via getETDateStr(new Date()) which respects ET — so on this clock
@@ -347,6 +361,7 @@ describe('cleanup-ws-gex-strike-expiry handler', () => {
       'cron.job',
       'cleanup-ws-gex-strike-expiry',
     );
+    expectStatusErrorEvent();
   });
 
   // ── Axiom run event (reportCronRun) ─────────────────────────────
@@ -421,6 +436,7 @@ describe('cleanup-ws-gex-strike-expiry handler', () => {
 
       expect(res._status).toBe(500);
       expect(Sentry.captureException).toHaveBeenCalledOnce();
+      expectStatusErrorEvent();
       expect(reportCronRun).toHaveBeenCalledOnce();
       expect(reportCronRun).toHaveBeenCalledWith(JOB, {
         status: 'error',
@@ -518,6 +534,7 @@ describe('cleanup-ws-gex-strike-expiry handler', () => {
       expect(res._status).toBe(500);
       expect(res._json).toMatchObject({ error: 'cleanup failed' });
       expect(Sentry.captureException).toHaveBeenCalledOnce();
+      expectStatusErrorEvent();
       const calls = await checkIns(2);
       expect(calls.map((c) => c.body.status)).toEqual(['in_progress', 'error']);
     });

@@ -19,7 +19,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const { mockSql } = vi.hoisted(() => ({
   mockSql: vi.fn(),
@@ -458,6 +458,10 @@ describe('cron wave2-confirmation', () => {
     expect(logger.error).toHaveBeenCalledWith(
       { err: silentBoomErr },
       'wave2-confirmation: silent-boom scan failed',
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron wave2-confirmation returned status error',
+      cronHealthEvent('wave2-confirmation', 'cron-status-error'),
     );
   });
 

@@ -33,7 +33,30 @@ import handler from '../cron/enrich-periscope-lottery-outcomes.js';
 import { WS_OPTION_TRADES_RETENTION_DAYS } from '../_lib/constants.js';
 import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
+
+const JOB = 'enrich-periscope-lottery-outcomes';
+
+/** The cron's own captureMessage calls, without the wrapper's cron_health event. */
+const ownMessages = () =>
+  vi
+    .mocked(Sentry.captureMessage)
+    .mock.calls.filter((c) => !isCronHealthCall(c));
+
+/** The wrapper's one cron_health event for a failed run. */
+function expectHealthEvent(
+  message: string,
+  kind: 'cron-exception' | 'cron-status-error',
+) {
+  expect(
+    vi.mocked(Sentry.captureMessage).mock.calls.filter(isCronHealthCall),
+  ).toEqual([[message, cronHealthEvent(JOB, kind)]]);
+}
 
 /**
  * Split a tagged-template mockSql call into its template strings and bound
@@ -581,6 +604,10 @@ describe('enrich-periscope-lottery-outcomes cron', () => {
       expect(res._status).toBe(500);
       expect(res._json).not.toMatchObject({ status: 'success' });
       expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron enrich-periscope-lottery-outcomes threw Error',
+        cronHealthEvent('enrich-periscope-lottery-outcomes', 'cron-exception'),
+      );
     });
 
     it('still names an earlier chunk’s tape gap when a later chunk read throws', async () => {
@@ -612,7 +639,8 @@ describe('enrich-periscope-lottery-outcomes cron', () => {
       );
       expect(res._status).toBe(500);
       expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
-      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expect(ownMessages()).toHaveLength(1);
+      expectHealthEvent(`Cron ${JOB} threw Error`, 'cron-exception');
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         expect.stringContaining('no SPXW tape'),
         expect.objectContaining({
@@ -640,6 +668,10 @@ describe('enrich-periscope-lottery-outcomes cron', () => {
     // No third call — the UPDATE that sets outcome_locked = TRUE must never
     // run when the read failed.
     expect(mockSql).toHaveBeenCalledTimes(2);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron enrich-periscope-lottery-outcomes threw Error',
+      cronHealthEvent('enrich-periscope-lottery-outcomes', 'cron-exception'),
+    );
   });
 
   it('surfaces a rejected locking UPDATE as a 500, never as success', async () => {
@@ -658,6 +690,10 @@ describe('enrich-periscope-lottery-outcomes cron', () => {
     expect(res._json).toMatchObject({ error: 'Internal error' });
     expect(res._json).not.toMatchObject({ status: 'success' });
     expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron enrich-periscope-lottery-outcomes threw Error',
+      cronHealthEvent('enrich-periscope-lottery-outcomes', 'cron-exception'),
+    );
   });
 
   describe('unparseable aggregates', () => {
@@ -921,6 +957,13 @@ describe('enrich-periscope-lottery-outcomes cron', () => {
         ),
         expect.anything(),
       );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron enrich-periscope-lottery-outcomes returned status error',
+        cronHealthEvent(
+          'enrich-periscope-lottery-outcomes',
+          'cron-status-error',
+        ),
+      );
     });
 
     it('leaves fires from an outage day unlocked while locking the next day’s fires', async () => {
@@ -955,7 +998,11 @@ describe('enrich-periscope-lottery-outcomes cron', () => {
         updated: 1,
         tapeGap: 3,
       });
-      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expect(ownMessages()).toHaveLength(1);
+      expectHealthEvent(
+        `Cron ${JOB} returned status error`,
+        'cron-status-error',
+      );
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         expect.stringContaining('no SPXW tape'),
         expect.objectContaining({
@@ -999,6 +1046,13 @@ describe('enrich-periscope-lottery-outcomes cron', () => {
           extra: expect.objectContaining({ tapeGapFireIds: [43] }),
         }),
       );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron enrich-periscope-lottery-outcomes returned status error',
+        cronHealthEvent(
+          'enrich-periscope-lottery-outcomes',
+          'cron-status-error',
+        ),
+      );
     });
 
     it('treats a fire missing from the read as a tape gap, never as a total loss', async () => {
@@ -1017,7 +1071,11 @@ describe('enrich-periscope-lottery-outcomes cron', () => {
         updated: 0,
         tapeGap: 1,
       });
-      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expect(ownMessages()).toHaveLength(1);
+      expectHealthEvent(
+        `Cron ${JOB} returned status error`,
+        'cron-status-error',
+      );
     });
   });
 });

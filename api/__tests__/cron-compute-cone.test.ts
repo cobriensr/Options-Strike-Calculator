@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 // ── Mocks ─────────────────────────────────────────────────────
 
@@ -28,7 +33,11 @@ vi.mock('../_lib/sentry.js', () => ({
     captureException: vi.fn(),
     captureMessage: vi.fn(),
   },
-  metrics: { increment: vi.fn() },
+  metrics: {
+    increment: vi.fn(),
+    cronDeadlineBudget: vi.fn(),
+    cronDeadlineMissing: vi.fn(),
+  },
 }));
 
 // The real cronGuard runs (it applies the handler's timeCheck, which the
@@ -51,6 +60,26 @@ import { Sentry } from '../_lib/sentry.js';
 // requires.
 const MARKET_TIME = new Date('2026-05-08T13:32:00.000Z');
 const TODAY = '2026-05-08';
+
+/** The cron's own captureMessage calls, without the wrapper's cron_health event. */
+const ownMessages = () =>
+  vi
+    .mocked(Sentry.captureMessage)
+    .mock.calls.filter((c) => !isCronHealthCall(c));
+
+/** The cron_health events the wrapper filed for this run. */
+const healthEvents = () =>
+  vi.mocked(Sentry.captureMessage).mock.calls.filter(isCronHealthCall);
+
+/** A returned `error` gets one cron_health event from the wrapper. */
+function expectStatusErrorEvent() {
+  expect(healthEvents()).toEqual([
+    [
+      'Cron compute-cone returned status error',
+      cronHealthEvent('compute-cone', 'cron-status-error'),
+    ],
+  ]);
+}
 
 function makeSPXWContract(
   putCall: 'PUT' | 'CALL',
@@ -617,6 +646,10 @@ describe('compute-cone handler', () => {
     await handler(authedReq(), res);
 
     expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron compute-cone returned status error',
+      cronHealthEvent('compute-cone', 'cron-status-error'),
+    );
   });
 
   it('skips quietly when Schwab is logged out (SCHWAB_TOKEN_EXPIRED)', async () => {
@@ -664,9 +697,10 @@ describe('compute-cone handler', () => {
         reason: 'schwab_fetch_failed',
       });
       expect(mockSql).not.toHaveBeenCalled();
-      // schwabFetch captures none of these, and the wrapper captures only
-      // throws, so this message is the run's only Sentry event (R4).
-      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      // schwabFetch captures none of these, so this warning is the cron's one
+      // Sentry event (R4), beside the wrapper's cron_health event.
+      expect(ownMessages()).toHaveLength(1);
+      expectStatusErrorEvent();
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         'compute-cone: Schwab chain fetch failed',
         expect.objectContaining({
@@ -705,6 +739,10 @@ describe('compute-cone handler', () => {
       { status: 502, error },
       'compute-cone: Schwab chain fetch failed',
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron compute-cone returned status error',
+      cronHealthEvent('compute-cone', 'cron-status-error'),
+    );
   });
 
   it('surfaces a failed cone_levels INSERT as a 500 with a captured exception', async () => {
@@ -725,6 +763,12 @@ describe('compute-cone handler', () => {
     expect(res._status).toBe(500);
     expect(res._json).toEqual({ job: 'compute-cone', error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalledWith(insertError);
+    expect(healthEvents()).toEqual([
+      [
+        'Cron compute-cone threw Error',
+        cronHealthEvent('compute-cone', 'cron-exception'),
+      ],
+    ]);
   });
 
   // ── Put-call parity guard: stale chain marks ──────────────
@@ -754,9 +798,10 @@ describe('compute-cone handler', () => {
       parityErrPts: 45.32,
     });
     expect(mockSql).not.toHaveBeenCalled();
-    // The wrapper captures only throws, so this message is the run's Sentry
-    // event (R4).
-    expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+    // This warning is the cron's one Sentry event (R4), beside the wrapper's
+    // cron_health event.
+    expect(ownMessages()).toHaveLength(1);
+    expectStatusErrorEvent();
     expect(Sentry.captureMessage).toHaveBeenCalledWith(
       'compute-cone: chain marks fail put-call parity, no cone written',
       expect.objectContaining({
@@ -809,7 +854,8 @@ describe('compute-cone handler', () => {
       reason: 'stale_chain_marks',
     });
     expect(mockSql).not.toHaveBeenCalled();
-    expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+    expect(ownMessages()).toHaveLength(1);
+    expectStatusErrorEvent();
   });
 
   it('judges parity on the spot it stores, the 2-dp one, as the repair does', async () => {
@@ -837,8 +883,8 @@ describe('compute-cone handler', () => {
   });
 
   // A trading day with no cone must not look green (R4): the wrapper answers a
-  // returned `error` with a red check-in only, so each of these is also the
-  // run's one Sentry event.
+  // returned `error` with a red check-in and one cron_health event, and each
+  // of these warnings is the cron's own one Sentry event.
 
   it.each([
     ['zero', 0],
@@ -867,7 +913,8 @@ describe('compute-cone handler', () => {
         reason: 'invalid_spot',
       });
       expect(mockSql).not.toHaveBeenCalled();
-      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      expect(ownMessages()).toHaveLength(1);
+      expectStatusErrorEvent();
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         'compute-cone: invalid underlying.last, no cone written',
         expect.objectContaining({
@@ -963,7 +1010,8 @@ describe('compute-cone handler', () => {
         spot: 5800,
       });
       expect(mockSql).not.toHaveBeenCalled();
-      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      expect(ownMessages()).toHaveLength(1);
+      expectStatusErrorEvent();
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         'compute-cone: could not extract ATM call+put marks, no cone written',
         expect.objectContaining({

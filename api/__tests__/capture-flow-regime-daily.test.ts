@@ -101,7 +101,7 @@ import {
   slotWindow,
 } from '../_lib/flow-regime-slot-daily.js';
 import { Sentry } from '../_lib/sentry.js';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const ALL_SLOTS = Array.from({ length: 13 }, (_, i) => i);
 const QUORUM = MIN_DAY_SLOT_TRADES;
@@ -473,6 +473,10 @@ describe('capture-flow-regime-daily cron', () => {
     expect(
       (vi.mocked(Sentry.captureException).mock.calls[0]![0] as Error).message,
     ).toBe('capture-flow-regime-daily: 1 slot(s) not filled');
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron capture-flow-regime-daily returned status error',
+      cronHealthEvent('capture-flow-regime-daily', 'cron-status-error'),
+    );
   });
 
   it('R4: a slot aggregation that rejects with a string, not an Error, is still a failed slot', async () => {
@@ -492,6 +496,10 @@ describe('capture-flow-regime-daily cron', () => {
     });
     expect(Sentry.captureException).toHaveBeenCalledOnce();
     expect(vi.mocked(Sentry.captureException).mock.calls[0]![0]).toBe('boom');
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron capture-flow-regime-daily returned status error',
+      cronHealthEvent('capture-flow-regime-daily', 'cron-status-error'),
+    );
   });
 
   it('R4: a rejected upsert is not counted as written and the run reports error', async () => {
@@ -507,6 +515,10 @@ describe('capture-flow-regime-daily cron', () => {
     expect(res._json).toMatchObject({ status: 'error', rows: 0 });
     expect(res._json).not.toMatchObject({ status: 'success' });
     expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron capture-flow-regime-daily returned status error',
+      cronHealthEvent('capture-flow-regime-daily', 'cron-status-error'),
+    );
   });
 
   it('fails the run instead of refilling blindly when the persisted-slot read rejects', async () => {
@@ -518,6 +530,10 @@ describe('capture-flow-regime-daily cron', () => {
     expect(mockQuery).not.toHaveBeenCalled();
     expect(inserts()).toEqual([]);
     expect(Sentry.captureException).toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron capture-flow-regime-daily threw Error',
+      cronHealthEvent('capture-flow-regime-daily', 'cron-exception'),
+    );
   });
 
   it('stops starting new fills past the wall budget and reports the deferred slots', async () => {

@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockSql = vi.fn().mockResolvedValue([]);
 
@@ -224,6 +224,10 @@ describe('fetch-day-ohlc handler', () => {
         expect(mockedReadOhlcPg).not.toHaveBeenCalled();
         expect(mockSql).not.toHaveBeenCalled();
         expect(mockFetch).not.toHaveBeenCalled();
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'Cron fetch-day-ohlc threw InvalidDateParamError',
+          cronHealthEvent('fetch-day-ohlc', 'cron-exception'),
+        );
       },
     );
 
@@ -305,6 +309,10 @@ describe('fetch-day-ohlc handler', () => {
       });
       expect(Sentry.captureException).toHaveBeenCalledWith(
         expect.objectContaining({ message: 'pg down' }),
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron fetch-day-ohlc threw Error',
+        cronHealthEvent('fetch-day-ohlc', 'cron-exception'),
       );
     });
   });
@@ -472,6 +480,10 @@ describe('fetch-day-ohlc handler', () => {
     );
     expect(mockSql).not.toHaveBeenCalled();
     expect(mockFetch).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-day-ohlc threw Error',
+      cronHealthEvent('fetch-day-ohlc', 'cron-exception'),
+    );
   });
 
   it('fails the run when the day_embeddings UPDATE is rejected', async () => {
@@ -489,6 +501,10 @@ describe('fetch-day-ohlc handler', () => {
     expect(reportCronRun).toHaveBeenCalledWith(
       'fetch-day-ohlc',
       expect.objectContaining({ status: 'error' }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-day-ohlc threw Error',
+      cronHealthEvent('fetch-day-ohlc', 'cron-exception'),
     );
   });
 });

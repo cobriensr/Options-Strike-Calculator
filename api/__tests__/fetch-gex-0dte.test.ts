@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockQuery = vi.fn();
@@ -230,6 +230,10 @@ describe('fetch-gex-0dte handler', () => {
     );
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-gex-0dte could not start: responded 500',
+      cronHealthEvent('fetch-gex-0dte', 'cron-guard-failed'),
+    );
   });
 
   // ── Happy path ────────────────────────────────────────────
@@ -370,6 +374,10 @@ describe('fetch-gex-0dte handler', () => {
         '/api/stock/SPX/spot-exposures',
       ]);
       expect(mockQuery).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron fetch-gex-0dte returned status error',
+        cronHealthEvent('fetch-gex-0dte', 'cron-status-error'),
+      );
     },
   );
 
@@ -390,6 +398,10 @@ describe('fetch-gex-0dte handler', () => {
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(mockQuery).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-gex-0dte threw Error',
+      cronHealthEvent('fetch-gex-0dte', 'cron-exception'),
+    );
   });
 
   // ── One rule for every ladder that is not stored (R4) ─────
@@ -594,6 +606,10 @@ describe('fetch-gex-0dte handler', () => {
       }),
     );
     expect(mockQuery).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-gex-0dte threw Error',
+      cronHealthEvent('fetch-gex-0dte', 'cron-exception'),
+    );
   });
 
   it.each(['spot', 'strike'] as const)(
@@ -619,6 +635,10 @@ describe('fetch-gex-0dte handler', () => {
       expect(res._json).toMatchObject({ error: 'Internal error' });
       expect(Sentry.captureException).toHaveBeenCalledWith(parseError);
       expect(mockQuery).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron fetch-gex-0dte threw SyntaxError',
+        cronHealthEvent('fetch-gex-0dte', 'cron-exception'),
+      );
     },
   );
 
@@ -653,6 +673,10 @@ describe('fetch-gex-0dte handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-gex-0dte threw Error',
+      cronHealthEvent('fetch-gex-0dte', 'cron-exception'),
+    );
   });
 
   it('reports an error run, not success, when the strike INSERT fails (R4)', async () => {
@@ -688,6 +712,10 @@ describe('fetch-gex-0dte handler', () => {
     // Deterministic, so withRetry does not repeat it; nothing runs after it.
     expect(mockQuery).toHaveBeenCalledTimes(1);
     expect(mockLoadSnapshotHistory).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-gex-0dte threw Error',
+      cronHealthEvent('fetch-gex-0dte', 'cron-exception'),
+    );
   });
 
   // ── Multi-row INSERT (BE-CRON-005) ────────────────────────

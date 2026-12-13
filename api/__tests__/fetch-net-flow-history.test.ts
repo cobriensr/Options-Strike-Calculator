@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const { mockSql, mockUwFetch, mockCronGuard } = vi.hoisted(() => ({
   mockSql: vi.fn().mockResolvedValue([]),
@@ -201,6 +201,10 @@ describe('fetch-net-flow-history', () => {
       json.tickers,
     );
     expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-net-flow-history returned status error',
+      cronHealthEvent('fetch-net-flow-history', 'cron-status-error'),
+    );
   });
 
   it('reports success, with no failed-ticker message, when every ticker answers', async () => {

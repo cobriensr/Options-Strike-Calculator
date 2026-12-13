@@ -470,6 +470,50 @@ describe('metrics.cronDbTimeout', () => {
 });
 
 // =============================================================
+// metrics.cronDeadlineBudget / metrics.cronDeadlineMissing
+// =============================================================
+//
+// The cron wrappers record how long each production run had before the
+// runtime's deadline. One name per metric for every cron, the job as an
+// attribute (spec 2026-12-12-cron-monitor-trim, Phase 1b step 1).
+
+describe('metrics.cronDeadlineBudget', () => {
+  beforeEach(() => {
+    mockMetrics.distribution.mockClear();
+    mockMetrics.count.mockClear();
+  });
+
+  it('records one cron.deadline_budget_ms distribution with the job as its only attribute', () => {
+    metrics.cronDeadlineBudget('evaluate-round-trip', 59_850);
+
+    expect(mockMetrics.distribution).toHaveBeenCalledTimes(1);
+    expect(mockMetrics.distribution).toHaveBeenCalledWith(
+      'cron.deadline_budget_ms',
+      59_850,
+      { attributes: { job: 'evaluate-round-trip' } },
+    );
+    expect(mockMetrics.count).not.toHaveBeenCalled();
+  });
+});
+
+describe('metrics.cronDeadlineMissing', () => {
+  beforeEach(() => {
+    mockMetrics.distribution.mockClear();
+    mockMetrics.count.mockClear();
+  });
+
+  it('counts one cron.deadline_missing with the job as its only attribute', () => {
+    metrics.cronDeadlineMissing('backup-tables');
+
+    expect(mockMetrics.count).toHaveBeenCalledTimes(1);
+    expect(mockMetrics.count).toHaveBeenCalledWith('cron.deadline_missing', 1, {
+      attributes: { job: 'backup-tables' },
+    });
+    expect(mockMetrics.distribution).not.toHaveBeenCalled();
+  });
+});
+
+// =============================================================
 // metrics.tokenRefresh
 // =============================================================
 

@@ -3,7 +3,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const {
   mockSql,
@@ -68,6 +68,7 @@ vi.mock('../_lib/gexbot-archive-dates.js', async (importOriginal) => ({
 
 import { listUnarchivedDates } from '../_lib/gexbot-archive-dates.js';
 import handler, { config } from '../cron/archive-gexbot.js';
+import { Sentry } from '../_lib/sentry.js';
 
 const mockListUnarchived = vi.mocked(listUnarchivedDates);
 
@@ -224,6 +225,10 @@ describe('archive-gexbot handler', () => {
     const res = mockResponse();
     await handler(req, res);
     expect(res._status).toBe(500);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron archive-gexbot threw Error',
+      cronHealthEvent('archive-gexbot', 'cron-exception'),
+    );
   });
 
   it('archives both tables and writes audit rows on happy path', async () => {
@@ -576,6 +581,10 @@ describe('archive-gexbot handler', () => {
     expect(mockSentryCapture).toHaveBeenCalledTimes(4);
     expect(auditInsertsFor('gexbot_snapshots')).toHaveLength(0);
     expect(auditInsertsFor('gexbot_api_capture')).toHaveLength(0);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron archive-gexbot returned status error',
+      cronHealthEvent('archive-gexbot', 'cron-status-error'),
+    );
   });
 
   it('issues the audit INSERT with ON CONFLICT UPDATE for idempotent re-runs', async () => {
@@ -779,6 +788,10 @@ describe('archive-gexbot handler', () => {
       expect(res._status).toBe(500);
       expect(mockPut).not.toHaveBeenCalled();
       expect(mockListUnarchived).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron archive-gexbot threw Error',
+        cronHealthEvent('archive-gexbot', 'cron-exception'),
+      );
     });
 
     it('returns 500 and never touches Blob when listing pending dates fails', async () => {
@@ -791,6 +804,10 @@ describe('archive-gexbot handler', () => {
       expect(res._status).toBe(500);
       expect(mockPut).not.toHaveBeenCalled();
       expect(mockWriteParquet).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron archive-gexbot threw Error',
+        cronHealthEvent('archive-gexbot', 'cron-exception'),
+      );
     });
 
     it('archives interleaved pending dates in ascending order', async () => {
@@ -882,6 +899,10 @@ describe('archive-gexbot handler', () => {
       expect(res._status).toBe(500);
       expect(mockPut).not.toHaveBeenCalled();
       expect(mockWriteParquet).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron archive-gexbot threw Error',
+        cronHealthEvent('archive-gexbot', 'cron-exception'),
+      );
     });
 
     it('rejects an impossible calendar date before touching the DB', async () => {
@@ -903,6 +924,10 @@ describe('archive-gexbot handler', () => {
       expect(mockSentryCapture).toHaveBeenCalledTimes(1);
       const err = mockSentryCapture.mock.calls[0]?.[0] as Error;
       expect(err.message).toBe('archive-gexbot: invalid date param');
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron archive-gexbot threw Error',
+        cronHealthEvent('archive-gexbot', 'cron-exception'),
+      );
     });
 
     it('rejects a repeated ?date= param instead of falling through to catch-up', async () => {
@@ -922,6 +947,10 @@ describe('archive-gexbot handler', () => {
       expect(res._status).toBe(500);
       expect(mockListUnarchived).not.toHaveBeenCalled();
       expect(mockPut).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron archive-gexbot threw Error',
+        cronHealthEvent('archive-gexbot', 'cron-exception'),
+      );
     });
 
     describe('no path shrinks an existing archive', () => {
@@ -992,6 +1021,10 @@ describe('archive-gexbot handler', () => {
           (c[0] as string[]).join(' ').includes('INSERT INTO'),
         );
         expect(auditWrites).toHaveLength(0);
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'Cron archive-gexbot returned status error',
+          cronHealthEvent('archive-gexbot', 'cron-status-error'),
+        );
       });
 
       it('refuses a shrink on the scheduled path too', async () => {

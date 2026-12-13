@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { cronHealthEvent, mockRequest, mockResponse } from './helpers';
 
 const mockSql = vi.fn();
 
@@ -11,8 +11,16 @@ vi.mock('../_lib/db.js', () => ({
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
-  Sentry: { captureException: vi.fn(), setTag: vi.fn() },
-  metrics: { increment: vi.fn() },
+  Sentry: {
+    captureException: vi.fn(),
+    captureMessage: vi.fn(),
+    setTag: vi.fn(),
+  },
+  metrics: {
+    increment: vi.fn(),
+    cronDeadlineBudget: vi.fn(),
+    cronDeadlineMissing: vi.fn(),
+  },
 }));
 
 vi.mock('../_lib/logger.js', () => ({
@@ -109,6 +117,18 @@ function candleRow(timestamp: string, close: number) {
  */
 function eodCandleResult(close: number | null) {
   return close == null ? [] : [{ close: String(close) }];
+}
+
+/** The wrapper's one cron_health event for a failed run. */
+function expectCronHealth(
+  message: string,
+  kind: 'cron-exception' | 'cron-status-error',
+) {
+  expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+  expect(Sentry.captureMessage).toHaveBeenCalledWith(
+    message,
+    cronHealthEvent('enrich-vega-spike-returns', kind),
+  );
 }
 
 describe('enrich-vega-spike-returns handler', () => {
@@ -928,6 +948,10 @@ describe('enrich-vega-spike-returns handler', () => {
       'enrich-vega-spike-returns',
       expect.objectContaining({ status: 'error', failed: 1 }),
     );
+    expectCronHealth(
+      'Cron enrich-vega-spike-returns returned status error',
+      'cron-status-error',
+    );
   });
 
   it('some pending rows failing → status partial', async () => {
@@ -1017,6 +1041,11 @@ describe('enrich-vega-spike-returns handler', () => {
         extra: { failed: 3, pending: 3, failedIds: [1, 2, 3] },
       },
     );
+    // The wrapper's cron_health event is also one per run.
+    expectCronHealth(
+      'Cron enrich-vega-spike-returns returned status error',
+      'cron-status-error',
+    );
   });
 
   it('a run whose rows are all skipped for a missing anchor reports success', async () => {
@@ -1061,6 +1090,10 @@ describe('enrich-vega-spike-returns handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
+    expectCronHealth(
+      'Cron enrich-vega-spike-returns threw Error',
+      'cron-exception',
+    );
   });
 
   // ── ?date=: redo one past day ──────────────────────────────
@@ -1190,6 +1223,10 @@ describe('enrich-vega-spike-returns handler', () => {
           'enrich-vega-spike-returns',
           expect.objectContaining({ status: 'error' }),
         );
+        expectCronHealth(
+          'Cron enrich-vega-spike-returns threw InvalidDateParamError',
+          'cron-exception',
+        );
         // Refused before any read: no spike is touched.
         expect(mockSql).not.toHaveBeenCalled();
       }
@@ -1224,6 +1261,10 @@ describe('enrich-vega-spike-returns handler', () => {
         expect(res._status).toBe(500);
         expect(res._json).toEqual({ error: BAD_FORMAT });
         expect(Sentry.captureException).toHaveBeenCalledOnce();
+        expectCronHealth(
+          'Cron enrich-vega-spike-returns threw InvalidDateParamError',
+          'cron-exception',
+        );
         expect(mockSql).not.toHaveBeenCalled();
       },
     );
@@ -1264,6 +1305,10 @@ describe('enrich-vega-spike-returns handler', () => {
       expect(reportCronRun).toHaveBeenCalledWith(
         'enrich-vega-spike-returns',
         expect.objectContaining({ status: 'error' }),
+      );
+      expectCronHealth(
+        'Cron enrich-vega-spike-returns threw Error',
+        'cron-exception',
       );
       expect(mockSql).toHaveBeenCalledTimes(1);
       // The read that failed was the date's own.

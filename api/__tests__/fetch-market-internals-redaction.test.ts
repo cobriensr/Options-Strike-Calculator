@@ -17,7 +17,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn().mockResolvedValue([]) as ReturnType<typeof vi.fn> & {
@@ -140,5 +140,9 @@ describe('fetch-market-internals: Schwab error body redaction', () => {
     for (const [err] of captured) {
       expect((err as Error).message).not.toContain(TOKEN);
     }
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-market-internals returned status error',
+      cronHealthEvent('fetch-market-internals', 'cron-status-error'),
+    );
   });
 });

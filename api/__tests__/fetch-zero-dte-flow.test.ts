@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn().mockResolvedValue([]) as ReturnType<typeof vi.fn> & {
@@ -315,6 +315,10 @@ describe('fetch-zero-dte-flow handler', () => {
     const res = await runCron();
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-zero-dte-flow responded 500',
+      cronHealthEvent('fetch-zero-dte-flow', 'cron-status-error'),
+    );
   });
 
   // ── Happy path ────────────────────────────────────────────
@@ -1246,6 +1250,10 @@ describe('fetch-zero-dte-flow handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-zero-dte-flow responded 500',
+      cronHealthEvent('fetch-zero-dte-flow', 'cron-status-error'),
+    );
   });
 
   it('returns 500 when fetch throws (network error)', async () => {
@@ -1260,6 +1268,10 @@ describe('fetch-zero-dte-flow handler', () => {
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-zero-dte-flow responded 500',
+      cronHealthEvent('fetch-zero-dte-flow', 'cron-status-error'),
+    );
   });
 
   it('returns 500 and captures once when a 2xx response does not parse as JSON (R4)', async () => {
@@ -1288,6 +1300,10 @@ describe('fetch-zero-dte-flow handler', () => {
       expect.objectContaining({ status: 'error' }),
     );
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-zero-dte-flow responded 500',
+      cronHealthEvent('fetch-zero-dte-flow', 'cron-status-error'),
+    );
   });
 
   it('returns 500 and captures once when the payload is not a list of ticks', async () => {
@@ -1306,6 +1322,10 @@ describe('fetch-zero-dte-flow handler', () => {
     expect(res._json).toMatchObject({ error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-zero-dte-flow responded 500',
+      cronHealthEvent('fetch-zero-dte-flow', 'cron-status-error'),
+    );
   });
 
   it('a rejected batch upsert is a failed run, captured once and reported as error, never success (R4)', async () => {
@@ -1342,6 +1362,10 @@ describe('fetch-zero-dte-flow handler', () => {
       'fetch-zero-dte-flow',
       expect.objectContaining({ status: 'ok' }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-zero-dte-flow responded 500',
+      cronHealthEvent('fetch-zero-dte-flow', 'cron-status-error'),
+    );
   });
 
   it('a batch upsert rejected with a non-Error is reported by its string, as error', async () => {
@@ -1368,6 +1392,10 @@ describe('fetch-zero-dte-flow handler', () => {
         stage: 'batch_insert',
       }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-zero-dte-flow responded 500',
+      cronHealthEvent('fetch-zero-dte-flow', 'cron-status-error'),
+    );
   });
 
   it('a rejected data quality query is a failed run too', async () => {
@@ -1388,6 +1416,10 @@ describe('fetch-zero-dte-flow handler', () => {
     expect(reportCronRun).toHaveBeenCalledWith(
       'fetch-zero-dte-flow',
       expect.objectContaining({ status: 'error' }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-zero-dte-flow responded 500',
+      cronHealthEvent('fetch-zero-dte-flow', 'cron-status-error'),
     );
   });
 

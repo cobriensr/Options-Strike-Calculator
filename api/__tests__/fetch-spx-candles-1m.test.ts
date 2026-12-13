@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 // The handler issues ONE tagged-template SELECT (today's stored regular rows
 // for both symbols) and writes through the real bulkUpsert, which calls
@@ -27,7 +32,11 @@ vi.mock('../_lib/sentry.js', () => ({
     captureMessage: vi.fn(),
     setTag: vi.fn(),
   },
-  metrics: { increment: vi.fn() },
+  metrics: {
+    increment: vi.fn(),
+    cronDeadlineBudget: vi.fn(),
+    cronDeadlineMissing: vi.fn(),
+  },
 }));
 
 vi.mock('../_lib/logger.js', () => ({
@@ -2423,6 +2432,20 @@ describe('fetch-spx-candles-1m handler', () => {
       }));
     }
 
+    /** The cron_health events withCronCheckin filed for this run. */
+    const healthEvents = () =>
+      vi.mocked(Sentry.captureMessage).mock.calls.filter(isCronHealthCall);
+
+    /** withCronCheckin files one cron_health event for the 500. */
+    function expectStatusErrorEvent() {
+      expect(healthEvents()).toEqual([
+        [
+          `Cron ${JOB} responded 500`,
+          cronHealthEvent(JOB, 'cron-status-error'),
+        ],
+      ]);
+    }
+
     it('checks in under the fetch-spx-candles-1m slug and stays ok on a partial run', async () => {
       uwReturns({ QQQ: new Error('UW API 500: QQQ') });
 
@@ -2432,6 +2455,8 @@ describe('fetch-spx-candles-1m handler', () => {
       expect(calls.map((c) => c.body.monitor_slug)).toEqual([JOB, JOB]);
       expect(calls[0]!.url).toContain(`/cron/${JOB}/`);
       expect(calls.map((c) => c.body.status)).toEqual(['in_progress', 'ok']);
+      // A 200 partial run files no cron_health event.
+      expect(healthEvents()).toEqual([]);
     });
 
     it('sends an error check-in when both symbols store nothing', async () => {
@@ -2445,6 +2470,7 @@ describe('fetch-spx-candles-1m handler', () => {
 
       const calls = await checkIns(2);
       expect(calls.map((c) => c.body.status)).toEqual(['in_progress', 'error']);
+      expectStatusErrorEvent();
     });
 
     it('sends an error check-in when the Schwab fetch throws', async () => {
@@ -2457,6 +2483,7 @@ describe('fetch-spx-candles-1m handler', () => {
       const calls = await checkIns(2);
       expect(calls.map((c) => c.body.status)).toEqual(['in_progress', 'error']);
       expect(Sentry.captureException).toHaveBeenCalledTimes(3);
+      expectStatusErrorEvent();
     });
 
     it('sends an error check-in on a Schwab lapse, with no exception filed', async () => {
@@ -2469,6 +2496,7 @@ describe('fetch-spx-candles-1m handler', () => {
       const calls = await checkIns(2);
       expect(calls.map((c) => c.body.status)).toEqual(['in_progress', 'error']);
       expect(Sentry.captureException).not.toHaveBeenCalled();
+      expectStatusErrorEvent();
     });
   });
 });

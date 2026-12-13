@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 // ── Mocks (module boundary — R3) ──────────────────────────
 
@@ -551,6 +551,10 @@ describe('backfill-futures-gaps handler', () => {
       'backfill-futures-gaps',
       expect.objectContaining({ status: 'error' }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   // ── Dates already decided ─────────────────────────────
@@ -965,6 +969,10 @@ describe('backfill-futures-gaps handler', () => {
       'backfill-futures-gaps',
       expect.objectContaining({ status: 'error' }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a schedule read that fails for one root leaves the other roots to repair → partial', async () => {
@@ -1009,6 +1017,10 @@ describe('backfill-futures-gaps handler', () => {
       expect.anything(),
     );
     expect(insertCalls()).toHaveLength(0);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a capped payload only has to reach the first minute to repair', async () => {
@@ -1067,6 +1079,10 @@ describe('backfill-futures-gaps handler', () => {
       'backfill-futures-gaps',
       expect.objectContaining({ status: 'error' }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a UW rejection that is a string, not an Error, still fails the root by its text', async () => {
@@ -1091,6 +1107,10 @@ describe('backfill-futures-gaps handler', () => {
       }),
     );
     expect(insertCalls()).toHaveLength(0);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('an empty candle payload for a scheduled contract is a failure, not a clean zero-row success', async () => {
@@ -1105,6 +1125,10 @@ describe('backfill-futures-gaps handler', () => {
       expect.anything(),
     );
     expect(insertCalls()).toHaveLength(0);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('an empty candle payload for the second scheduled contract is also a failure', async () => {
@@ -1129,6 +1153,10 @@ describe('backfill-futures-gaps handler', () => {
       expect.anything(),
     );
     expect(insertCalls()).toHaveLength(0);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('skips malformed candles, surfaces them via captureMessage, and still inserts the valid ones', async () => {
@@ -1214,6 +1242,10 @@ describe('backfill-futures-gaps handler', () => {
       expect.anything(),
     );
     expect(insertCalls()).toHaveLength(0);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a non-array candle payload fails the symbol', async () => {
@@ -1228,6 +1260,10 @@ describe('backfill-futures-gaps handler', () => {
       expect.anything(),
     );
     expect(insertCalls()).toHaveLength(0);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a rejected DB insert fails the symbol (status error + Sentry), not success', async () => {
@@ -1245,6 +1281,10 @@ describe('backfill-futures-gaps handler', () => {
       expect.objectContaining({ message: 'numeric field overflow' }),
       expect.anything(),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a rejected gap query → 500 + Sentry, and no UW calls', async () => {
@@ -1256,6 +1296,10 @@ describe('backfill-futures-gaps handler', () => {
     expect(Sentry.captureException).toHaveBeenCalled();
     expect(mockUwFetch).not.toHaveBeenCalled();
     expect(mockRefresh).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps threw Error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-exception'),
+    );
   });
 });
 
@@ -1818,6 +1862,10 @@ describe('backfill-futures-gaps order-flow pass', () => {
       'backfill-futures-gaps',
       expect.objectContaining({ status: 'error' }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a malformed /trades page fails the symbol', async () => {
@@ -1836,6 +1884,10 @@ describe('backfill-futures-gaps order-flow pass', () => {
       expect.anything(),
     );
     expect(updateCalls()).toHaveLength(0);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a rejected flow UPDATE fails the symbol (status error + Sentry), not success', async () => {
@@ -1861,6 +1913,10 @@ describe('backfill-futures-gaps order-flow pass', () => {
       expect.objectContaining({
         tags: expect.objectContaining({ pass: 'flow' }),
       }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
     );
   });
 
@@ -1918,6 +1974,10 @@ describe('backfill-futures-gaps order-flow pass', () => {
         tags: expect.objectContaining({ pass: 'flow' }),
       }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a DB error in the flow pass’s schedule read fails the root: Sentry exception tagged flow, status error, no prints fetched', async () => {
@@ -1938,6 +1998,10 @@ describe('backfill-futures-gaps order-flow pass', () => {
     );
     expect(mockUwFetch).not.toHaveBeenCalled();
     expect(res._json).toMatchObject({ status: 'error' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a schedule read that fails in both passes fails the root in each pass: two exceptions, two failures, status error', async () => {
@@ -1967,6 +2031,10 @@ describe('backfill-futures-gaps order-flow pass', () => {
       status: 'error',
       failures: ['ES: connection terminated', 'ES flow: connection terminated'],
     });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a malformed print withholds its minute and surfaces as a Sentry warning, while the rest of the range is written', async () => {
@@ -2157,6 +2225,10 @@ describe('backfill-futures-gaps order-flow pass', () => {
       failures: ['ES: UW API 502: bad gateway'],
       flowSkippedSymbols: ['ES'],
     });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('lists a skipped root once even when it has several NULL-flow ranges', async () => {
@@ -2180,6 +2252,10 @@ describe('backfill-futures-gaps order-flow pass', () => {
       failures: ['ES: UW API 502: bad gateway'],
       flowSkippedSymbols: ['ES'],
     });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('ignores a NULL-flow range whose symbol is not a futures root', async () => {
@@ -2221,6 +2297,10 @@ describe('backfill-futures-gaps order-flow pass', () => {
       failures: ['ES volume refresh: UW API 502: bad gateway'],
       flowSkippedSymbols: ['ES'],
     });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a volume refresh that fails in the flow pass fails the root there, once, with no schedule read', async () => {
@@ -2244,6 +2324,10 @@ describe('backfill-futures-gaps order-flow pass', () => {
       status: 'error',
       failures: ['ES volume refresh: UW API 502: bad gateway'],
     });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 
   it('a root that fails its volume refresh in the flow pass is not retried for its later ranges, and is not listed as skipped', async () => {
@@ -2267,5 +2351,9 @@ describe('backfill-futures-gaps order-flow pass', () => {
     });
     // Skipped symbols are the ones the OHLC pass already reported.
     expect(res._json).not.toHaveProperty('flowSkippedSymbols');
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backfill-futures-gaps returned status error',
+      cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+    );
   });
 });

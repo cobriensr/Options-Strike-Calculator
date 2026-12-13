@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { cronHealthEvent, mockRequest, mockResponse } from './helpers';
 
 const mockSql = vi.fn().mockResolvedValue([]);
 
@@ -11,7 +11,11 @@ vi.mock('../_lib/db.js', () => ({
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
-  Sentry: { setTag: vi.fn(), captureException: vi.fn() },
+  Sentry: {
+    setTag: vi.fn(),
+    captureException: vi.fn(),
+    captureMessage: vi.fn(),
+  },
 }));
 
 vi.mock('../_lib/logger.js', () => ({
@@ -383,6 +387,12 @@ describe('auto-prefill-premarket handler', () => {
         message: 'connection refused',
       }),
     );
+    // The wrapper's cron_health event for the failed run.
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron auto-prefill-premarket threw Error',
+      cronHealthEvent('auto-prefill-premarket', 'cron-exception'),
+    );
   });
 
   // ── DB error: update fails ────────────────────────────────
@@ -406,6 +416,10 @@ describe('auto-prefill-premarket handler', () => {
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron auto-prefill-premarket threw Error',
+      cronHealthEvent('auto-prefill-premarket', 'cron-exception'),
+    );
   });
 
   // ── Empty result array ────────────────────────────────────

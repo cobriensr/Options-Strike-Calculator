@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 vi.mock('../_lib/postgres-day-summary.js', () => ({
   fetchDaySummaryFromPostgres: vi.fn(),
@@ -323,6 +323,10 @@ describe('embed-yesterday handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledOnce();
     expect(mockedEmbed).not.toHaveBeenCalled();
     expect(mockedUpsert).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron embed-yesterday threw Error',
+      cronHealthEvent('embed-yesterday', 'cron-exception'),
+    );
   });
 
   it('names a Postgres summary read that rejects with a non-Error by its text, and still fails the run', async () => {
@@ -337,6 +341,10 @@ describe('embed-yesterday handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledWith('pg down');
     expect(mockedEmbed).not.toHaveBeenCalled();
     expect(mockedUpsert).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron embed-yesterday threw string',
+      cronHealthEvent('embed-yesterday', 'cron-exception'),
+    );
   });
 
   it('fails the run when the VIX read is rejected, before embedding', async () => {
@@ -350,6 +358,10 @@ describe('embed-yesterday handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledOnce();
     expect(mockedEmbed).not.toHaveBeenCalled();
     expect(mockedUpsert).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron embed-yesterday threw Error',
+      cronHealthEvent('embed-yesterday', 'cron-exception'),
+    );
   });
 
   it('returns 500 on embedding failure and reports to Sentry', async () => {
@@ -364,6 +376,10 @@ describe('embed-yesterday handler', () => {
     // throws an `EmbedYesterdayError` sentinel that the cron-
     // instrumentation wrapper routes through Sentry.captureException.
     expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron embed-yesterday threw EmbedYesterdayError',
+      cronHealthEvent('embed-yesterday', 'cron-exception'),
+    );
   });
 
   it('returns 500 when upsert fails', async () => {
@@ -376,6 +392,10 @@ describe('embed-yesterday handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'upsert_failed' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron embed-yesterday threw EmbedYesterdayError',
+      cronHealthEvent('embed-yesterday', 'cron-exception'),
+    );
   });
 
   // ── VIX regime tag ────────────────────────────────────────────────
@@ -560,6 +580,10 @@ describe('embed-yesterday handler', () => {
         expect(mockedFetchVix).not.toHaveBeenCalled();
         expect(mockedEmbed).not.toHaveBeenCalled();
         expect(mockedUpsert).not.toHaveBeenCalled();
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'Cron embed-yesterday threw InvalidDateParamError',
+          cronHealthEvent('embed-yesterday', 'cron-exception'),
+        );
       },
     );
 
@@ -633,6 +657,10 @@ describe('embed-yesterday handler', () => {
       expect(res._status).toBe(500);
       expect(res._json).toEqual({ date: OVERRIDE, error: 'pg down' });
       expect(Sentry.captureException).toHaveBeenCalledOnce();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron embed-yesterday threw Error',
+        cronHealthEvent('embed-yesterday', 'cron-exception'),
+      );
     });
 
     it('reports the override date when the upsert fails', async () => {
@@ -645,6 +673,10 @@ describe('embed-yesterday handler', () => {
 
       expect(res._status).toBe(500);
       expect(res._json).toEqual({ date: OVERRIDE, error: 'upsert_failed' });
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron embed-yesterday threw EmbedYesterdayError',
+        cronHealthEvent('embed-yesterday', 'cron-exception'),
+      );
     });
 
     it('reports no date for a rejected override, not the prior weekday it never targeted', async () => {
@@ -653,6 +685,10 @@ describe('embed-yesterday handler', () => {
 
       expect(res._status).toBe(500);
       expect(res._json).not.toHaveProperty('date');
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron embed-yesterday threw InvalidDateParamError',
+        cronHealthEvent('embed-yesterday', 'cron-exception'),
+      );
     });
   });
 });

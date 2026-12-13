@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 // ── Mocks ─────────────────────────────────────────────────────
 //
@@ -126,6 +131,24 @@ import type { SchwabErrorCode } from '../_lib/schwab-fetch.js';
 import { Sentry } from '../_lib/sentry.js';
 import { impliedVolatility } from '../../src/utils/black-scholes.js';
 import { getETCloseUtcIso } from '../../src/utils/timezone.js';
+
+/** The cron's own captureMessage calls, without the wrapper's cron_health event. */
+const ownMessages = () =>
+  vi
+    .mocked(Sentry.captureMessage)
+    .mock.calls.filter((c) => !isCronHealthCall(c));
+
+/** A returned `error` gets one cron_health event from the wrapper. */
+function expectStatusErrorEvent() {
+  expect(
+    vi.mocked(Sentry.captureMessage).mock.calls.filter(isCronHealthCall),
+  ).toEqual([
+    [
+      'Cron fetch-strike-iv returned status error',
+      cronHealthEvent('fetch-strike-iv', 'cron-status-error'),
+    ],
+  ]);
+}
 
 // ── Fixtures ──────────────────────────────────────────────────
 
@@ -882,10 +905,12 @@ describe('fetch-strike-iv handler', () => {
       };
       expect(body.status).toBe('error');
       expect(body.results.every((r) => r.reason === 'schwab_error')).toBe(true);
-      // schwab_error legs only log and the wrapper captures only throws, so
-      // one run-level warning naming every failed ticker is the Sentry event.
+      // schwab_error legs only log, so one run-level warning naming every
+      // failed ticker is the cron's Sentry event, beside the wrapper's
+      // cron_health event.
       expect(Sentry.captureException).not.toHaveBeenCalled();
-      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      expect(ownMessages()).toHaveLength(1);
+      expectStatusErrorEvent();
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         'fetch-strike-iv: Schwab chain fetch failed',
         expect.objectContaining({
@@ -927,6 +952,10 @@ describe('fetch-strike-iv handler', () => {
     for (const [fields] of warned) {
       expect((fields as { error: string }).error).toBe(error);
     }
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-iv returned status error',
+      cronHealthEvent('fetch-strike-iv', 'cron-status-error'),
+    );
   });
 
   it('tags a run whose tickers failed with different Schwab codes as mixed', async () => {
@@ -948,8 +977,9 @@ describe('fetch-strike-iv handler', () => {
     await handler(authedReq(), res);
 
     expect((res._json as { status: string }).status).toBe('error');
-    expect(Sentry.captureMessage).toHaveBeenCalledOnce();
-    const [, context] = vi.mocked(Sentry.captureMessage).mock.calls[0]!;
+    expect(ownMessages()).toHaveLength(1);
+    expectStatusErrorEvent();
+    const [, context] = ownMessages()[0]!;
     expect(context).toMatchObject({
       tags: { 'schwab.code': 'mixed' },
       extra: { codes: ['SCHWAB_API_429', 'SCHWAB_API_NETWORK'] },
@@ -1019,7 +1049,8 @@ describe('fetch-strike-iv handler', () => {
       'strike_iv.ticker',
       expect.anything(),
     );
-    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(ownMessages()).toEqual([]);
+    expectStatusErrorEvent();
   });
 
   it('reports error with a capture per ticker, and no run-level warning, when every ticker throws', async () => {
@@ -1035,9 +1066,11 @@ describe('fetch-strike-iv handler', () => {
     };
     expect(body.status).toBe('error');
     expect(body.results.every((r) => r.reason === 'exception')).toBe(true);
-    // Each exception leg is captured in runTicker; nothing to add.
+    // Each exception leg is captured in runTicker; the cron adds nothing, and
+    // the wrapper files its one cron_health event.
     expect(Sentry.captureException).toHaveBeenCalledTimes(body.results.length);
-    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(ownMessages()).toEqual([]);
+    expectStatusErrorEvent();
   });
 
   // ── IV inversion fails → row skipped, cron continues ─────
@@ -1448,11 +1481,12 @@ describe('fetch-strike-iv handler', () => {
       expect(body.status).toBe('error');
       expect(body.totalInserted).toBe(0);
       expect(mockSql.transaction).not.toHaveBeenCalled();
-      // A bad-spot leg only logs and the wrapper answers a returned `error`
-      // with a red check-in only, so the run-level warning is the Sentry
-      // event: one message naming every ticker, none per leg.
+      // A bad-spot leg only logs, so the run-level warning is the cron's
+      // Sentry event: one message naming every ticker, none per leg. The
+      // wrapper adds its one cron_health event.
       expect(Sentry.captureException).not.toHaveBeenCalled();
-      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      expect(ownMessages()).toHaveLength(1);
+      expectStatusErrorEvent();
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         'fetch-strike-iv: chain has no usable spot',
         {
@@ -1488,7 +1522,8 @@ describe('fetch-strike-iv handler', () => {
       const body = res._json as RunBody;
       expect(body.status).toBe('error');
       expect(body.failed).toBe(17);
-      expect(Sentry.captureMessage).toHaveBeenCalledTimes(2);
+      expect(ownMessages()).toHaveLength(2);
+      expectStatusErrorEvent();
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         'fetch-strike-iv: Schwab chain fetch failed',
         expect.objectContaining({

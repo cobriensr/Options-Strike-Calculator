@@ -25,6 +25,7 @@ import {
   beforeEach,
   afterEach,
 } from 'vitest';
+import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { mockRequest, mockResponse } from './helpers';
 import { isCronAuthenticated } from '../_lib/cron-instrumentation.js';
 import type * as CronHelpers from '../_lib/cron-helpers.js';
@@ -72,6 +73,8 @@ vi.mock('../_lib/sentry.js', () => ({
   Sentry: {
     setTag: vi.fn(),
     captureException: vi.fn(),
+    // The wrappers' cron_health events.
+    captureMessage: vi.fn(),
     // Default pass-through so existing tests that don't supply a
     // SCHEDULE_MAP entry behave identically — handler runs unmodified.
     withMonitor: vi.fn(async (...args: unknown[]): Promise<unknown> => {
@@ -81,7 +84,13 @@ vi.mock('../_lib/sentry.js', () => ({
     captureCheckIn: vi.fn(() => 'mock-checkin-id'),
     flush: vi.fn().mockResolvedValue(true),
   },
-  metrics: { increment: vi.fn(), cronDbTimeout: vi.fn() },
+  metrics: {
+    increment: vi.fn(),
+    cronDbTimeout: vi.fn(),
+    // The deadline budget, recorded on every production run.
+    cronDeadlineBudget: vi.fn(),
+    cronDeadlineMissing: vi.fn(),
+  },
 }));
 
 vi.mock('../_lib/cron-schedules.js', () => ({
@@ -138,7 +147,7 @@ import { reportCronRun } from '../_lib/axiom.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 import { withDbRetry } from '../_lib/db.js';
 import logger from '../_lib/logger.js';
-import { waitUntil } from '@vercel/functions';
+import { getDeadline, waitUntil } from '@vercel/functions';
 
 const guardOk = { apiKey: 'KEY', today: '2026-05-02' };
 
@@ -246,6 +255,40 @@ function getCheckInCalls(): Array<{
       headers: initObj?.headers ?? {},
     };
   });
+}
+
+/**
+ * Assert that the run filed exactly one `cron_health` event, and check it by
+ * name: the message, the level, the per-job fingerprint, the three tags and
+ * the `extra`. A failed run files one event whatever went wrong, so a second
+ * call is a bug too.
+ */
+function expectOneCronHealth(
+  job: string,
+  kind: string,
+  level: 'error' | 'warning',
+  message: string,
+  extra: Record<string, unknown>,
+): void {
+  expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+  expect(Sentry.captureMessage).toHaveBeenCalledWith(message, {
+    level,
+    fingerprint: ['cron-health', job],
+    tags: {
+      component: 'cron_health',
+      'cron.job': job,
+      'cron.failure': kind,
+    },
+    extra,
+  });
+}
+
+/** The warning the guarded reporting helper logs when a Sentry call throws. */
+function expectReportingFailureLogged(job: string): void {
+  expect(logger.warn).toHaveBeenCalledWith(
+    expect.objectContaining({ job, err: expect.any(Error) as unknown }),
+    'cron health reporting failed',
+  );
 }
 
 describe('withCronInstrumentation', () => {
@@ -381,7 +424,10 @@ describe('withCronInstrumentation', () => {
 
     expect(handler).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(waitUntil).not.toHaveBeenCalled();
+    // The only hand-off is the SDK flush that ends every authenticated run
+    // (it carries the run's deadline metric); no check-in delivery.
+    expect(waitUntil).toHaveBeenCalledTimes(1);
+    expect(Sentry.flush).toHaveBeenCalledWith(2000);
     // The skip response is still written.
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({ skipped: true });
@@ -489,8 +535,9 @@ describe('withCronInstrumentation', () => {
     );
 
     // The in-flight pair was registered with waitUntil up front, so the
-    // instance stays alive until the 5 s fetch aborts end it.
-    expect(waitUntilCalls).toHaveLength(1);
+    // instance stays alive until the 5 s fetch aborts end it. The second
+    // hand-off is the SDK flush that ends every authenticated run.
+    expect(waitUntilCalls).toHaveLength(2);
     const delivery = waitUntilCalls[0]!;
     expect(await hasSettled(delivery)).toBe(false);
     await vi.advanceTimersByTimeAsync(10_000);
@@ -1188,7 +1235,7 @@ describe('withCronInstrumentation', () => {
     expect(waitUntil).toHaveBeenCalledTimes(1);
   });
 
-  it('intentional skip uses direct-HTTP in_progress+ok (no captureCheckIn / flush dance)', async () => {
+  it('intentional skip uses direct-HTTP in_progress+ok (no captureCheckIn), then flushes the SDK queue', async () => {
     useRealCronGuard();
     const handler = vi.fn();
     const wrapped = withCronInstrumentation('monitored-job', handler, {
@@ -1206,14 +1253,16 @@ describe('withCronInstrumentation', () => {
       status: 'ok',
       duration: 0,
     });
-    // The SDK queue/flush dance is irrelevant on the intentional-skip
-    // path — no SDK-side events are emitted, so we don't expect a flush.
+    // The check-ins never go through the SDK. The SDK queue is still
+    // flushed once, because a skip records the run's deadline metric too
+    // (spec 2026-12-12-cron-monitor-trim, Phase 1b step 1).
     expect(Sentry.captureCheckIn).not.toHaveBeenCalled();
-    expect(Sentry.flush).not.toHaveBeenCalled();
-    // The only waitUntil hand-off is the check-in delivery itself (the
-    // safety net for a delivery that outlives the skip budget); it has
-    // already settled here.
-    expect(waitUntilCalls).toHaveLength(1);
+    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    expect(Sentry.flush).toHaveBeenCalledWith(2000);
+    // Two waitUntil hand-offs: the check-in delivery itself (the safety net
+    // for a delivery that outlives the skip budget), already settled here,
+    // and the flush.
+    expect(waitUntilCalls).toHaveLength(2);
     await expect(waitUntilCalls[0]).resolves.toBeUndefined();
   });
 
@@ -1340,7 +1389,7 @@ describe('withCronInstrumentation', () => {
     expect(res._json).toMatchObject({ status: 'skipped', skipped: true });
   });
 
-  it('does NOT flush or call waitUntil on auth-failure (cronGuard rejects with statusCode !== 200)', async () => {
+  it('does NOT flush or call waitUntil on a 401 auth failure', async () => {
     // No check-in is sent on real auth/config failures — so no flush
     // either. Keeps the missed-checkin signal accurate for genuine
     // outages and avoids waiting on a flush that has nothing to drain.
@@ -1356,23 +1405,39 @@ describe('withCronInstrumentation', () => {
     expect(waitUntil).not.toHaveBeenCalled();
   });
 
-  it('config failure (500, UW_API_KEY missing) does NOT send check-in', async () => {
+  it('config failure (500, UW_API_KEY missing) does NOT send check-in, files cron-guard-failed and flushes', async () => {
     // Real cronGuard with an OPEN window and no UW key: a genuine config
-    // outage, so it must stay a `missed` tick in Sentry.
+    // outage, so it must stay a `missed` tick in Sentry. It now also files
+    // its own cron_health event, and the flush carries it.
     useRealCronGuard();
     const saved = process.env.UW_API_KEY;
     delete process.env.UW_API_KEY;
     try {
-      const wrapped = withCronInstrumentation('monitored-job', vi.fn(), {
+      const handler = vi.fn();
+      const wrapped = withCronInstrumentation('monitored-job', handler, {
         timeCheck: () => true,
       });
       const res = mockResponse();
 
       await wrapped(authedCronReq(), res);
 
+      expect(handler).not.toHaveBeenCalled();
       expect(res._status).toBe(500);
+      expect(res._json).toEqual({ error: 'UW_API_KEY not configured' });
       expect(fetchMock).not.toHaveBeenCalled();
-      expect(waitUntil).not.toHaveBeenCalled();
+      expectOneCronHealth(
+        'monitored-job',
+        'cron-guard-failed',
+        'error',
+        'Cron monitored-job could not start: responded 500',
+        { status: 500 },
+      );
+      expect(Sentry.flush).toHaveBeenCalledTimes(1);
+      expect(Sentry.flush).toHaveBeenCalledWith(2000);
+      expect(waitUntil).toHaveBeenCalledTimes(1);
+      // No run started, so no deadline alarm and no budget metric.
+      expect(getDeadline).not.toHaveBeenCalled();
+      expect(metrics.cronDeadlineMissing).not.toHaveBeenCalled();
     } finally {
       if (saved !== undefined) process.env.UW_API_KEY = saved;
     }
@@ -1475,7 +1540,11 @@ describe('withCronCheckin', () => {
     });
   });
 
-  it('skips Sentry calls entirely when no SCHEDULE_MAP entry exists', async () => {
+  it('an unmapped job sends no check-in but still holds the instance for the SDK flush', async () => {
+    // Inverted in Phase 1b: an authenticated run of a job with no
+    // SCHEDULE_MAP entry used to get no observability at all. Check-ins
+    // still need an entry; the flush (and the cron_health events it
+    // carries) does not.
     const inner = vi.fn(async (_req, res) => {
       res.status(200).json({ ok: true });
     });
@@ -1487,6 +1556,14 @@ describe('withCronCheckin', () => {
     expect(inner).toHaveBeenCalledTimes(1);
     expect(getCheckInCalls()).toHaveLength(0);
     expect(res._status).toBe(200);
+    expect(res._json).toEqual({ ok: true });
+    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    expect(Sentry.flush).toHaveBeenCalledWith(2000);
+    // One hold, released once the flush settles.
+    expect(waitUntilCalls).toHaveLength(1);
+    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+    // A 2xx is not a failure.
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
   });
 
   it('preserves the original response status code (does not mutate)', async () => {
@@ -1986,6 +2063,1085 @@ describe('check-ins go out only when VERCEL_ENV is production', () => {
 
     expect(res._status).toBe(200);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+// ============================================================
+// cron_health events and the deadline alarm (Phase 1b)
+// ============================================================
+//
+// Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1b.
+// Every failed run files exactly one Sentry message, fingerprinted per job
+// and tagged `component: cron_health`, so one alert rule can later stand in
+// for the per-job monitors. The deadline alarm covers a run killed at its
+// time limit, which sends nothing else. None of it may change a cron's
+// response, status or Axiom report.
+
+const ALARM_LEAD_MS = 5_000;
+
+/** A pause the cron's own work takes; runs on the fake clock when faked. */
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+function resetForCronHealth(): void {
+  vi.clearAllMocks();
+  vi.mocked(cronGuard).mockReset();
+  waitUntilCalls.length = 0;
+  fetchMock.mockReset();
+  fetchMock.mockResolvedValue(new Response('', { status: 202 }));
+  vi.stubEnv('SENTRY_DSN', TEST_DSN);
+  vi.stubEnv('CRON_SECRET', TEST_CRON_SECRET);
+  vi.stubEnv('VERCEL_ENV', 'production');
+  _resetDsnCacheForTest();
+}
+
+function teardownCronHealth(): void {
+  // mockReset restores each factory implementation, so a deadline or a
+  // throwing capture set by one test cannot reach the next.
+  vi.mocked(getDeadline).mockReset();
+  vi.mocked(Sentry.captureMessage).mockReset();
+  vi.mocked(Sentry.flush).mockReset().mockResolvedValue(true);
+  vi.unstubAllEnvs();
+  vi.useRealTimers();
+}
+
+/** Make getDeadline report a time limit `ms` from now. */
+function deadlineIn(ms: number): void {
+  vi.mocked(getDeadline).mockReturnValue(new Date(Date.now() + ms));
+}
+
+describe('cron_health events: withCronInstrumentation', () => {
+  beforeEach(resetForCronHealth);
+  afterEach(teardownCronHealth);
+
+  it('a returned status error files cron-status-error with the run message and metadata', async () => {
+    vi.mocked(cronGuard).mockReturnValue(guardOk);
+    const wrapped = withCronInstrumentation('monitored-job', async () => ({
+      status: 'error' as const,
+      message: 'every leg failed',
+      metadata: { failed: 3, total: 3 },
+    }));
+    const res = mockResponse();
+
+    await wrapped(mockRequest(), res);
+
+    expectOneCronHealth(
+      'monitored-job',
+      'cron-status-error',
+      'error',
+      'Cron monitored-job returned status error',
+      { message: 'every leg failed', metadata: { failed: 3, total: 3 } },
+    );
+    // The response and the Axiom report are what they were before.
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      job: 'monitored-job',
+      status: 'error',
+      message: 'every leg failed',
+      failed: 3,
+      total: 3,
+    });
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'monitored-job',
+      expect.objectContaining({ status: 'error', failed: 3, total: 3 }),
+    );
+    // One flush carries the event.
+    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it('a returned status error files for a job with no SCHEDULE_MAP entry too, with no check-in', async () => {
+    vi.mocked(cronGuard).mockReturnValue(guardOk);
+    const wrapped = withCronInstrumentation('not-in-map', async () => ({
+      status: 'error' as const,
+    }));
+
+    await wrapped(mockRequest(), mockResponse());
+
+    expectOneCronHealth(
+      'not-in-map',
+      'cron-status-error',
+      'error',
+      'Cron not-in-map returned status error',
+      { message: undefined, metadata: undefined },
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['success', 'partial', 'skipped'] as const)(
+    'a returned status %s files nothing',
+    async (status) => {
+      vi.mocked(cronGuard).mockReturnValue(guardOk);
+      const wrapped = withCronInstrumentation('monitored-job', async () => ({
+        status,
+      }));
+      const res = mockResponse();
+
+      await wrapped(mockRequest(), res);
+
+      expect(res._status).toBe(200);
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      expect(logger.warn).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['an Error', new Error('handler exploded'), 'Error', 'handler exploded'],
+    ['a TypeError', new TypeError('fetch failed'), 'TypeError', 'fetch failed'],
+    ['a non-Error value', 'plain string', 'string', 'plain string'],
+  ])(
+    'a thrown %s keeps today’s captureException and files cron-exception',
+    async (_label, thrown, name, message) => {
+      vi.mocked(cronGuard).mockReturnValue(guardOk);
+      const wrapped = withCronInstrumentation('monitored-job', () =>
+        Promise.reject(thrown),
+      );
+      const res = mockResponse();
+
+      await wrapped(mockRequest(), res);
+
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(thrown);
+      expectOneCronHealth(
+        'monitored-job',
+        'cron-exception',
+        'error',
+        `Cron monitored-job threw ${name}`,
+        { name, message },
+      );
+      expect(res._status).toBe(500);
+      expect(res._json).toEqual({
+        job: 'monitored-job',
+        error: 'Internal error',
+      });
+      expect(reportCronRun).toHaveBeenCalledWith(
+        'monitored-job',
+        expect.objectContaining({ status: 'error', message }),
+      );
+      expect(logger.warn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('a TransientDbError: warning log, cron.db_timeout and a warning-level cron-db-timeout event, no captureException', async () => {
+    vi.mocked(cronGuard).mockReturnValue(guardOk);
+    const wrapped = withCronInstrumentation('monitored-job', () =>
+      withDbRetry(() => Promise.reject(new Error('db attempt timeout')), 0),
+    );
+    const res = mockResponse();
+
+    await wrapped(mockRequest(), res);
+
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        err: expect.objectContaining({ name: 'TransientDbError' }) as unknown,
+      }),
+      'monitored-job transient db timeout',
+    );
+    expect(metrics.cronDbTimeout).toHaveBeenCalledWith('monitored-job');
+    expectOneCronHealth(
+      'monitored-job',
+      'cron-db-timeout',
+      'warning',
+      'Cron monitored-job hit a database timeout',
+      { name: 'TransientDbError', message: 'db attempt timeout' },
+    );
+    expect(res._status).toBe(500);
+  });
+
+  it('a capture that throws leaves the 500 response alone and logs a warning', async () => {
+    vi.mocked(cronGuard).mockReturnValue(guardOk);
+    vi.mocked(Sentry.captureMessage).mockImplementationOnce(() => {
+      throw new TypeError('Sentry.captureMessage is not a function');
+    });
+    const wrapped = withCronInstrumentation('monitored-job', () =>
+      Promise.reject(new Error('handler exploded')),
+    );
+    const res = mockResponse();
+
+    await wrapped(mockRequest(), res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({
+      job: 'monitored-job',
+      error: 'Internal error',
+    });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expectReportingFailureLogged('monitored-job');
+  });
+
+  it.each([
+    [
+      '401 (wrong bearer)',
+      () =>
+        mockRequest({
+          method: 'GET',
+          headers: { authorization: 'Bearer not-the-secret' },
+        }),
+      { timeCheck: () => true },
+      401,
+    ],
+    [
+      '405 (not a GET)',
+      () =>
+        mockRequest({
+          method: 'POST',
+          headers: { authorization: `Bearer ${TEST_CRON_SECRET}` },
+        }),
+      { timeCheck: () => true },
+      405,
+    ],
+  ])(
+    'cronGuard %s files nothing and flushes nothing',
+    async (_label, makeReq, opts, status) => {
+      vi.mocked(cronGuard).mockImplementation(realCronGuard);
+      const res = mockResponse();
+
+      await withCronInstrumentation(
+        'monitored-job',
+        vi.fn(),
+        opts,
+      )(makeReq(), res);
+
+      expect(res._status).toBe(status);
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      expect(Sentry.flush).not.toHaveBeenCalled();
+      expect(waitUntil).not.toHaveBeenCalled();
+      expect(getDeadline).not.toHaveBeenCalled();
+    },
+  );
+
+  it('an out-of-window skip files nothing, but flushes', async () => {
+    vi.mocked(cronGuard).mockImplementation(realCronGuard);
+    const res = mockResponse();
+
+    await withCronInstrumentation('monitored-job', vi.fn(), {
+      timeCheck: () => false,
+    })(authedCronReq(), res);
+
+    expect(res._json).toEqual({ skipped: true, reason: 'Outside time window' });
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    expect(Sentry.flush).toHaveBeenCalledWith(2000);
+  });
+
+  it('a dynamicTimeCheck skip files nothing, but flushes', async () => {
+    vi.mocked(cronGuard).mockReturnValue(guardOk);
+    const res = mockResponse();
+
+    await withCronInstrumentation('monitored-job', vi.fn(), {
+      dynamicTimeCheck: () => ({ run: false, reason: 'off-regime slot' }),
+    })(mockRequest(), res);
+
+    expect(res._json).toMatchObject({ status: 'skipped', skipped: true });
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+  });
+
+  it('a guard rejection that leaves a status below 500 files nothing', async () => {
+    // The status is the mock response's default 200: nothing was written.
+    vi.mocked(cronGuard).mockReturnValue(null);
+
+    await withCronInstrumentation('monitored-job', vi.fn())(
+      mockRequest(),
+      mockResponse(),
+    );
+
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(Sentry.flush).not.toHaveBeenCalled();
+  });
+});
+
+describe('cron_health events: withCronCheckin', () => {
+  beforeEach(resetForCronHealth);
+  afterEach(teardownCronHealth);
+
+  const respondWith =
+    (status: number) =>
+    async (_req: VercelRequest, res: VercelResponse): Promise<void> => {
+      res.status(status).json({ status });
+    };
+
+  it('a throw: today’s error check-in, a new captureException and a cron-exception event, then the rethrow', async () => {
+    const boom = new Error('inner exploded');
+    const wrapped = withCronCheckin('checkin-job', async () => {
+      throw boom;
+    });
+
+    await expect(wrapped(authedCronReq(), mockResponse())).rejects.toBe(boom);
+
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(boom);
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ err: boom }),
+      'checkin-job error',
+    );
+    expectOneCronHealth(
+      'checkin-job',
+      'cron-exception',
+      'error',
+      'Cron checkin-job threw Error',
+      { name: 'Error', message: 'inner exploded' },
+    );
+    expect(getCheckInCalls().map((c) => c.body.status)).toEqual([
+      'in_progress',
+      'error',
+    ]);
+    // The hold carries the flush, and settles.
+    expect(Sentry.flush).toHaveBeenCalledWith(2000);
+    expect(waitUntilCalls).toHaveLength(1);
+    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+  });
+
+  it('a TransientDbError: warning log, cron.db_timeout and a warning-level cron-db-timeout event, no captureException, then the rethrow', async () => {
+    const wrapped = withCronCheckin('checkin-job', () =>
+      withDbRetry(() => Promise.reject(new Error('fetch failed')), 0),
+    );
+
+    await expect(wrapped(authedCronReq(), mockResponse())).rejects.toThrow(
+      'fetch failed',
+    );
+
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        err: expect.objectContaining({ name: 'TransientDbError' }) as unknown,
+      }),
+      'checkin-job transient db timeout',
+    );
+    expect(metrics.cronDbTimeout).toHaveBeenCalledWith('checkin-job');
+    expectOneCronHealth(
+      'checkin-job',
+      'cron-db-timeout',
+      'warning',
+      'Cron checkin-job hit a database timeout',
+      { name: 'TransientDbError', message: 'fetch failed' },
+    );
+    expect(getCheckInCalls()[1]!.body).toMatchObject({ status: 'error' });
+  });
+
+  it.each([502, 500, 400])(
+    'a %s response files cron-status-error and keeps the response as written',
+    async (status) => {
+      const wrapped = withCronCheckin('checkin-job', respondWith(status));
+      const res = mockResponse();
+
+      await wrapped(authedCronReq(), res);
+
+      expect(res._status).toBe(status);
+      expect(res._json).toEqual({ status });
+      expectOneCronHealth(
+        'checkin-job',
+        'cron-status-error',
+        'error',
+        `Cron checkin-job responded ${status}`,
+        { status },
+      );
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+      await Promise.all(waitUntilCalls);
+      expect(getCheckInCalls()[1]!.body).toMatchObject({ status: 'error' });
+    },
+  );
+
+  it.each([200, 204, 304])('a %s response files nothing', async (status) => {
+    const wrapped = withCronCheckin('checkin-job', respondWith(status));
+
+    await wrapped(authedCronReq(), mockResponse());
+
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it.each(['checkin-job', 'not-in-map-checkin'])(
+    'an unauthenticated request to %s gets nothing at all, even when it answers 500',
+    async (job) => {
+      deadlineIn(60_000);
+      const inner = vi.fn(respondWith(500));
+      const res = mockResponse();
+
+      await withCronCheckin(job, inner)(mockRequest(), res);
+
+      expect(inner).toHaveBeenCalledTimes(1);
+      expect(res._status).toBe(500);
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      expect(Sentry.flush).not.toHaveBeenCalled();
+      expect(waitUntil).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(getDeadline).not.toHaveBeenCalled();
+      expect(metrics.cronDeadlineBudget).not.toHaveBeenCalled();
+    },
+  );
+
+  it('an unmapped job answering 500 is captured, with no check-in', async () => {
+    const wrapped = withCronCheckin('not-in-map-checkin', respondWith(500));
+    const res = mockResponse();
+
+    await wrapped(authedCronReq(), res);
+
+    expect(res._status).toBe(500);
+    expectOneCronHealth(
+      'not-in-map-checkin',
+      'cron-status-error',
+      'error',
+      'Cron not-in-map-checkin responded 500',
+      { status: 500 },
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('an unmapped job that throws is captured and rethrown, with no check-in', async () => {
+    const boom = new Error('inner exploded');
+    const wrapped = withCronCheckin('not-in-map-checkin', async () => {
+      throw boom;
+    });
+
+    await expect(wrapped(authedCronReq(), mockResponse())).rejects.toBe(boom);
+
+    expect(Sentry.captureException).toHaveBeenCalledWith(boom);
+    expectOneCronHealth(
+      'not-in-map-checkin',
+      'cron-exception',
+      'error',
+      'Cron not-in-map-checkin threw Error',
+      { name: 'Error', message: 'inner exploded' },
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+  });
+
+  it('the hold is released only once both the completion check-in and the flush have settled', async () => {
+    let releaseFlush!: () => void;
+    vi.mocked(Sentry.flush).mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          releaseFlush = () => {
+            resolve(true);
+          };
+        }),
+    );
+    const wrapped = withCronCheckin('checkin-job', respondWith(200));
+
+    await wrapped(authedCronReq(), mockResponse());
+
+    expect(Sentry.flush).toHaveBeenCalledWith(2000);
+    expect(waitUntilCalls).toHaveLength(1);
+    const hold = waitUntilCalls[0]!;
+    // The completion POST has landed (the fetch mock answers at once), but
+    // the flush is still draining: the instance must stay alive for it.
+    expect(await hasSettled(hold)).toBe(false);
+    expect(getCheckInCalls()[1]!.body).toMatchObject({ status: 'ok' });
+
+    releaseFlush();
+    await expect(hold).resolves.toBeUndefined();
+  });
+
+  it('a flush that throws synchronously still releases the hold and logs a warning', async () => {
+    vi.mocked(Sentry.flush).mockImplementationOnce(() => {
+      throw new Error('flush exploded');
+    });
+    const wrapped = withCronCheckin('checkin-job', respondWith(200));
+    const res = mockResponse();
+
+    await wrapped(authedCronReq(), res);
+
+    expect(res._status).toBe(200);
+    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+    expectReportingFailureLogged('checkin-job');
+  });
+
+  it('a captureException that throws does not replace the rethrown error', async () => {
+    vi.mocked(Sentry.captureException).mockImplementationOnce(() => {
+      throw new TypeError('Sentry.captureException is not a function');
+    });
+    const boom = new Error('inner exploded');
+    const wrapped = withCronCheckin('checkin-job', async () => {
+      throw boom;
+    });
+
+    await expect(wrapped(authedCronReq(), mockResponse())).rejects.toBe(boom);
+
+    // The cron_health event went out before the throwing capture.
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expectReportingFailureLogged('checkin-job');
+    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+  });
+});
+
+describe('deadline alarm', () => {
+  beforeEach(resetForCronHealth);
+  afterEach(teardownCronHealth);
+
+  interface AlarmWrapper {
+    /** Start one authenticated run of `job`; it succeeds once `work` resolves. */
+    start: (
+      job: string,
+      work: () => Promise<void>,
+    ) => { res: ReturnType<typeof mockResponse>; run: Promise<void> };
+    /** The success body that run answers with. */
+    body: (job: string) => Record<string, unknown>;
+  }
+
+  /** One authenticated run under each wrapper; `work` is the cron's body. */
+  const WRAPPERS: Record<
+    'withCronInstrumentation' | 'withCronCheckin',
+    AlarmWrapper
+  > = {
+    withCronInstrumentation: {
+      start(job, work) {
+        vi.mocked(cronGuard).mockReturnValue(guardOk);
+        const res = mockResponse();
+        const run = withCronInstrumentation(job, async () => {
+          await work();
+          return { status: 'success' as const };
+        })(mockRequest(), res);
+        return { res, run };
+      },
+      body: (job) => ({ job, status: 'success' }),
+    },
+    withCronCheckin: {
+      start(job, work) {
+        const res = mockResponse();
+        const run = withCronCheckin(job, async (_req, r) => {
+          await work();
+          r.status(200).json({ ok: true });
+        })(authedCronReq(), res);
+        return { res, run };
+      },
+      body: () => ({ ok: true }),
+    },
+  };
+  const wrapperNames = Object.keys(WRAPPERS) as Array<keyof typeof WRAPPERS>;
+  const UNMAPPED = {
+    withCronInstrumentation: 'not-in-map',
+    withCronCheckin: 'not-in-map-checkin',
+  };
+  const MAPPED = {
+    withCronInstrumentation: 'monitored-job',
+    withCronCheckin: 'checkin-job',
+  };
+
+  it.each(
+    wrapperNames.flatMap((name) => [
+      [name, MAPPED[name], 'mapped'] as const,
+      [name, UNMAPPED[name], 'unmapped'] as const,
+    ]),
+  )(
+    '%s: an alarm that fires files cron-deadline for %s (%s) and hands a flush to waitUntil',
+    async (name, job, mapping) => {
+      vi.useFakeTimers();
+      deadlineIn(60_000);
+      const { res, run } = WRAPPERS[name].start(job, () => sleep(58_000));
+
+      await vi.advanceTimersByTimeAsync(60_000 - ALARM_LEAD_MS - 1);
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      expect(Sentry.flush).not.toHaveBeenCalled();
+      const handOffsBefore = waitUntilCalls.length;
+
+      await vi.advanceTimersByTimeAsync(1);
+      expectOneCronHealth(
+        job,
+        'cron-deadline',
+        'error',
+        `Cron ${job} was still running 5 s before its time limit`,
+        {},
+      );
+      // The flush is handed off at once: the instance may be killed soon.
+      expect(Sentry.flush).toHaveBeenCalledTimes(1);
+      expect(Sentry.flush).toHaveBeenCalledWith(2000);
+      // The new hand-off is that flush: it settles with the flush's result.
+      expect(waitUntilCalls).toHaveLength(handOffsBefore + 1);
+      await expect(waitUntilCalls.at(-1)).resolves.toBe(true);
+
+      await vi.advanceTimersByTimeAsync(3_000);
+      await run;
+      // The run then finished normally: response unchanged, no second event.
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject(WRAPPERS[name].body(job));
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      if (mapping === 'unmapped') {
+        expect(fetchMock).not.toHaveBeenCalled();
+      } else {
+        expect(getCheckInCalls().map((c) => c.body.status)).toEqual([
+          'in_progress',
+          'ok',
+        ]);
+      }
+    },
+  );
+
+  it.each(wrapperNames)(
+    '%s: an alarm is cleared when the run settles and never fires afterwards',
+    async (name) => {
+      vi.useFakeTimers();
+      deadlineIn(60_000);
+      const { res, run } = WRAPPERS[name].start(MAPPED[name], () =>
+        sleep(1_000),
+      );
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await run;
+      await Promise.all(waitUntilCalls);
+      expect(res._status).toBe(200);
+      // No timer is left behind: the alarm was cleared, not merely late.
+      expect(vi.getTimerCount()).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  // Every exit, not just success, must clear the alarm: an instance that
+  // Fluid Compute keeps alive for other requests would otherwise file a false
+  // cron-deadline for a run that ended long before.
+  const EXITS: Array<{
+    exit: string;
+    events: number;
+    run: () => Promise<unknown>;
+  }> = [
+    {
+      exit: 'withCronInstrumentation out-of-window skip',
+      events: 0,
+      run: () => {
+        vi.mocked(cronGuard).mockImplementation(realCronGuard);
+        return withCronInstrumentation('monitored-job', vi.fn(), {
+          timeCheck: () => false,
+        })(authedCronReq(), mockResponse());
+      },
+    },
+    {
+      exit: 'withCronInstrumentation dynamicTimeCheck skip',
+      events: 0,
+      run: () => {
+        vi.mocked(cronGuard).mockReturnValue(guardOk);
+        return withCronInstrumentation('monitored-job', vi.fn(), {
+          dynamicTimeCheck: () => ({ run: false, reason: 'off-regime slot' }),
+        })(mockRequest(), mockResponse());
+      },
+    },
+    {
+      exit: 'withCronInstrumentation thrown error',
+      events: 1,
+      run: () => {
+        vi.mocked(cronGuard).mockReturnValue(guardOk);
+        return withCronInstrumentation('monitored-job', async () => {
+          throw new Error('handler exploded');
+        })(mockRequest(), mockResponse());
+      },
+    },
+    {
+      exit: 'withCronInstrumentation returned status error',
+      events: 1,
+      run: () => {
+        vi.mocked(cronGuard).mockReturnValue(guardOk);
+        return withCronInstrumentation('monitored-job', async () => ({
+          status: 'error' as const,
+        }))(mockRequest(), mockResponse());
+      },
+    },
+    {
+      exit: 'withCronCheckin throw',
+      events: 1,
+      run: () =>
+        withCronCheckin('checkin-job', async () => {
+          throw new Error('inner exploded');
+        })(authedCronReq(), mockResponse()).catch(() => undefined),
+    },
+  ];
+
+  it.each(EXITS.map((e) => [e.exit, e] as const))(
+    'the %s clears the alarm, which never fires afterwards',
+    async (_exit, { run, events }) => {
+      vi.useFakeTimers();
+      deadlineIn(60_000);
+
+      await run();
+      await Promise.all(waitUntilCalls);
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(events);
+      // No timer is left behind: the alarm was cleared, not merely late.
+      expect(vi.getTimerCount()).toBe(0);
+
+      const handOffs = waitUntilCalls.length;
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(events);
+      expect(waitUntilCalls).toHaveLength(handOffs);
+    },
+  );
+
+  it.each(
+    wrapperNames.flatMap((name) =>
+      (
+        ['getDeadline', 'cronDeadlineBudget', 'cronDeadlineMissing'] as const
+      ).map((failing) => [name, failing] as const),
+    ),
+  )(
+    '%s: a %s that throws leaves the run, the response and the hold alone and logs a warning',
+    async (name, failing) => {
+      const thrown = new TypeError(`${failing} failed`);
+      const fail = (): never => {
+        throw thrown;
+      };
+      if (failing === 'getDeadline') {
+        vi.mocked(getDeadline).mockImplementation(fail);
+      } else {
+        // The budget is recorded only when a deadline exists.
+        if (failing === 'cronDeadlineBudget') deadlineIn(60_000);
+        vi.mocked(metrics[failing]).mockImplementationOnce(fail);
+      }
+      const job = MAPPED[name];
+      const work = vi.fn(async () => undefined);
+      const { res, run } = WRAPPERS[name].start(job, work);
+
+      await run;
+
+      expect(work).toHaveBeenCalledTimes(1);
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject(WRAPPERS[name].body(job));
+      expect(logger.warn).toHaveBeenCalledWith(
+        { err: thrown, job },
+        'cron health reporting failed',
+      );
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      // withCronCheckin's hold is its first hand-off; it must still end.
+      if (name === 'withCronCheckin') {
+        await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+      }
+    },
+  );
+
+  it.each(wrapperNames)(
+    '%s: an alarm whose capture throws leaves the response and status alone and logs a warning',
+    async (name) => {
+      vi.useFakeTimers();
+      deadlineIn(60_000);
+      vi.mocked(Sentry.captureMessage).mockImplementationOnce(() => {
+        throw new TypeError('Sentry.captureMessage is not a function');
+      });
+      const job = MAPPED[name];
+      const { res, run } = WRAPPERS[name].start(job, () => sleep(58_000));
+
+      await vi.advanceTimersByTimeAsync(58_000);
+      await run;
+
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expectReportingFailureLogged(job);
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject(WRAPPERS[name].body(job));
+    },
+  );
+
+  it.each(wrapperNames)(
+    '%s: no alarm when getDeadline returns undefined, and cron.deadline_missing is counted',
+    async (name) => {
+      vi.useFakeTimers();
+      const job = MAPPED[name];
+      const { res, run } = WRAPPERS[name].start(job, () => sleep(10_000));
+
+      await vi.advanceTimersByTimeAsync(1);
+      // Only the cron's own pause is pending: no alarm timer was armed.
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await run;
+
+      expect(res._status).toBe(200);
+      expect(getDeadline).toHaveBeenCalledTimes(1);
+      expect(metrics.cronDeadlineMissing).toHaveBeenCalledTimes(1);
+      expect(metrics.cronDeadlineMissing).toHaveBeenCalledWith(job);
+      expect(metrics.cronDeadlineBudget).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(
+    wrapperNames.flatMap((name) =>
+      [ALARM_LEAD_MS, ALARM_LEAD_MS - 1_000, 0].map(
+        (budgetMs) => [name, budgetMs] as const,
+      ),
+    ),
+  )(
+    '%s: no alarm when the deadline is %i ms away (ALARM_LEAD_MS or less), with the budget still recorded',
+    async (name, budgetMs) => {
+      vi.useFakeTimers();
+      deadlineIn(budgetMs);
+      const job = MAPPED[name];
+      const { res, run } = WRAPPERS[name].start(job, () => sleep(10_000));
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await run;
+
+      expect(res._status).toBe(200);
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      expect(metrics.cronDeadlineBudget).toHaveBeenCalledWith(job, budgetMs);
+      expect(metrics.cronDeadlineMissing).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(wrapperNames)(
+    '%s: a deadline 1 ms past ALARM_LEAD_MS arms the alarm',
+    async (name) => {
+      vi.useFakeTimers();
+      deadlineIn(ALARM_LEAD_MS + 1);
+      const job = MAPPED[name];
+      const { run } = WRAPPERS[name].start(job, () => sleep(10_000));
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await run;
+    },
+  );
+
+  it.each(wrapperNames)(
+    '%s: cron.deadline_budget_ms is recorded with the job attribute when a deadline exists',
+    async (name) => {
+      vi.useFakeTimers();
+      deadlineIn(300_000);
+      const job = MAPPED[name];
+      const { run } = WRAPPERS[name].start(job, () => sleep(1_000));
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await run;
+
+      expect(metrics.cronDeadlineBudget).toHaveBeenCalledTimes(1);
+      expect(metrics.cronDeadlineBudget).toHaveBeenCalledWith(job, 300_000);
+      expect(metrics.cronDeadlineMissing).not.toHaveBeenCalled();
+    },
+  );
+
+  it('withCronCheckin: an arm that lands inside the lead window fires at once, with no negative-timeout warning', async () => {
+    // Only Date is faked, so the alarm's setTimeout is Node's own: a
+    // negative delay would raise TimeoutNegativeWarning.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const emitWarning = vi.spyOn(process, 'emitWarning');
+    try {
+      deadlineIn(8_000);
+      // The in_progress POST takes 4 s, so the arm lands 1 s inside the
+      // 5 s lead window while the 8 s budget is still above it.
+      fetchMock.mockImplementation(async (_url, init) => {
+        if (checkInStatus(init) === 'in_progress') {
+          vi.setSystemTime(Date.now() + 4_000);
+        }
+        return new Response('', { status: 202 });
+      });
+      let finishWork!: () => void;
+      const res = mockResponse();
+      const run = withCronCheckin('checkin-job', async (_req, r) => {
+        await new Promise<void>((resolve) => {
+          finishWork = resolve;
+        });
+        r.status(200).json({ ok: true });
+      })(authedCronReq(), res);
+
+      // A few real milliseconds: enough for a 0 ms timer, not for 1 s.
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      expect(metrics.cronDeadlineBudget).toHaveBeenCalledWith(
+        'checkin-job',
+        8_000,
+      );
+      expectOneCronHealth(
+        'checkin-job',
+        'cron-deadline',
+        'error',
+        'Cron checkin-job was still running 5 s before its time limit',
+        {},
+      );
+
+      finishWork();
+      await run;
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({ ok: true });
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      const warnings = emitWarning.mock.calls.map((args) =>
+        args.map(String).join(' '),
+      );
+      expect(
+        warnings.filter((w) => w.includes('TimeoutNegativeWarning')),
+      ).toEqual([]);
+    } finally {
+      emitWarning.mockRestore();
+    }
+  });
+
+  it.each(wrapperNames)(
+    '%s: a slow in_progress check-in counts against the budget, which runs from the run start',
+    async (name) => {
+      vi.useFakeTimers();
+      const IN_PROGRESS_MS = 3_000;
+      deadlineIn(60_000);
+      fetchMock.mockImplementation(async (_url, init) => {
+        if (checkInStatus(init) === 'in_progress') await sleep(IN_PROGRESS_MS);
+        return new Response('', { status: 202 });
+      });
+      const job = MAPPED[name];
+      const { res, run } = WRAPPERS[name].start(job, () => sleep(58_000));
+
+      await vi.advanceTimersByTimeAsync(IN_PROGRESS_MS);
+      // Deadline minus run start, not minus the end of the POST.
+      expect(metrics.cronDeadlineBudget).toHaveBeenCalledTimes(1);
+      expect(metrics.cronDeadlineBudget).toHaveBeenCalledWith(job, 60_000);
+
+      // The alarm still fires ALARM_LEAD_MS before the deadline itself.
+      await vi.advanceTimersByTimeAsync(
+        60_000 - ALARM_LEAD_MS - IN_PROGRESS_MS - 1,
+      );
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expectOneCronHealth(
+        job,
+        'cron-deadline',
+        'error',
+        `Cron ${job} was still running 5 s before its time limit`,
+        {},
+      );
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      await run;
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject(WRAPPERS[name].body(job));
+    },
+  );
+
+  it.each(
+    wrapperNames.flatMap((name) =>
+      (['preview', 'development', undefined] as const).map(
+        (env) => [name, env] as const,
+      ),
+    ),
+  )(
+    '%s: outside production (VERCEL_ENV %s) there is no alarm and no budget metric',
+    async (name, env) => {
+      vi.useFakeTimers();
+      vi.stubEnv('VERCEL_ENV', env);
+      deadlineIn(60_000);
+      const job = MAPPED[name];
+      const { res, run } = WRAPPERS[name].start(job, () => sleep(58_000));
+
+      await vi.advanceTimersByTimeAsync(58_000);
+      await run;
+
+      expect(res._status).toBe(200);
+      expect(getDeadline).not.toHaveBeenCalled();
+      expect(metrics.cronDeadlineBudget).not.toHaveBeenCalled();
+      expect(metrics.cronDeadlineMissing).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it('withCronInstrumentation: once the alarm has fired, the run’s exception files no second event', async () => {
+    vi.useFakeTimers();
+    vi.mocked(cronGuard).mockReturnValue(guardOk);
+    deadlineIn(60_000);
+    const boom = new Error('killed late');
+    const res = mockResponse();
+    const run = withCronInstrumentation('monitored-job', async () => {
+      await sleep(58_000);
+      throw boom;
+    })(mockRequest(), res);
+
+    await vi.advanceTimersByTimeAsync(58_000);
+    await run;
+
+    expectOneCronHealth(
+      'monitored-job',
+      'cron-deadline',
+      'error',
+      'Cron monitored-job was still running 5 s before its time limit',
+      {},
+    );
+    // Today's handling of the throw is untouched.
+    expect(Sentry.captureException).toHaveBeenCalledWith(boom);
+    expect(res._status).toBe(500);
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'monitored-job',
+      expect.objectContaining({ status: 'error', message: 'killed late' }),
+    );
+  });
+
+  it('withCronInstrumentation: once the alarm has fired, a returned status error files no second event', async () => {
+    vi.useFakeTimers();
+    vi.mocked(cronGuard).mockReturnValue(guardOk);
+    deadlineIn(60_000);
+    const run = withCronInstrumentation('monitored-job', async () => {
+      await sleep(58_000);
+      return { status: 'error' as const };
+    })(mockRequest(), mockResponse());
+
+    await vi.advanceTimersByTimeAsync(58_000);
+    await run;
+
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(Sentry.captureMessage).mock.calls[0]![1]).toMatchObject({
+      tags: { 'cron.failure': 'cron-deadline' },
+    });
+  });
+
+  it('withCronCheckin: once the alarm has fired, neither a 5xx nor a throw files a second event', async () => {
+    vi.useFakeTimers();
+    deadlineIn(60_000);
+    const res = mockResponse();
+    const run = withCronCheckin('checkin-job', async (_req, r) => {
+      await sleep(58_000);
+      r.status(500).json({ error: 'late' });
+    })(authedCronReq(), res);
+
+    await vi.advanceTimersByTimeAsync(58_000);
+    await run;
+
+    expect(res._status).toBe(500);
+    expectOneCronHealth(
+      'checkin-job',
+      'cron-deadline',
+      'error',
+      'Cron checkin-job was still running 5 s before its time limit',
+      {},
+    );
+
+    vi.mocked(Sentry.captureMessage).mockClear();
+    deadlineIn(60_000);
+    const boom = new Error('killed late');
+    const throwing = withCronCheckin('checkin-job', async () => {
+      await sleep(58_000);
+      throw boom;
+    })(authedCronReq(), mockResponse());
+    const settled = expect(throwing).rejects.toBe(boom);
+
+    await vi.advanceTimersByTimeAsync(58_000);
+    await settled;
+
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(boom);
+  });
+
+  it('withCronInstrumentation: an alarm whose capture threw still counts as fired, so the run’s exception files nothing', async () => {
+    vi.useFakeTimers();
+    vi.mocked(cronGuard).mockReturnValue(guardOk);
+    deadlineIn(60_000);
+    vi.mocked(Sentry.captureMessage).mockImplementationOnce(() => {
+      throw new TypeError('Sentry.captureMessage is not a function');
+    });
+    const boom = new Error('killed late');
+    const res = mockResponse();
+    const run = withCronInstrumentation('monitored-job', async () => {
+      await sleep(58_000);
+      throw boom;
+    })(mockRequest(), res);
+
+    await vi.advanceTimersByTimeAsync(58_000);
+    await run;
+
+    // The alarm's one attempt, and no second capture from the end path.
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(Sentry.captureMessage).mock.calls[0]![1]).toMatchObject({
+      tags: { 'cron.failure': 'cron-deadline' },
+    });
+    expectReportingFailureLogged('monitored-job');
+    expect(Sentry.captureException).toHaveBeenCalledWith(boom);
+    expect(res._status).toBe(500);
   });
 });
 

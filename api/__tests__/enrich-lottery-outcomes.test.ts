@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 import {
   KEPT_RETENTION_DAYS,
   WS_OPTION_TRADES_RETENTION_DAYS,
@@ -87,6 +92,21 @@ import {
 } from '../_lib/lottery-weights-seed.js';
 
 const GUARD = { apiKey: 'test-key', today: '2026-10-01' };
+const JOB = 'enrich-lottery-outcomes';
+
+/** The cron's own captureMessage calls, without the wrapper's cron_health event. */
+const ownMessages = () =>
+  mockCaptureMessage.mock.calls.filter((c) => !isCronHealthCall(c));
+
+/** The wrapper's one cron_health event for a failed run. */
+function expectHealthEvent(
+  message: string,
+  kind: 'cron-exception' | 'cron-status-error',
+) {
+  expect(mockCaptureMessage.mock.calls.filter(isCronHealthCall)).toEqual([
+    [message, cronHealthEvent(JOB, kind)],
+  ]);
+}
 
 /** 21:40 UTC on 2026-10-01 (EDT): past the 20:20Z settle instant. */
 const RUN_AT = '2026-10-01T21:40:00Z';
@@ -384,7 +404,8 @@ describe('enrich-lottery-outcomes: tape pass', () => {
       rows: 1,
       tapeGap: 1,
     });
-    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    expect(ownMessages()).toHaveLength(1);
+    expectHealthEvent(`Cron ${JOB} returned status error`, 'cron-status-error');
     expect(mockCaptureMessage.mock.calls[0]![1]).toMatchObject({
       level: 'warning',
       fingerprint: ['enrich-lottery-outcomes', 'missing-tape'],
@@ -541,7 +562,8 @@ describe('enrich-lottery-outcomes: tape pass', () => {
     const res = await run();
 
     expect(res._status).toBe(500);
-    expect(mockCaptureMessage).toHaveBeenCalledTimes(1); // fire 1, chunk 1
+    expect(ownMessages()).toHaveLength(1); // fire 1, chunk 1
+    expectHealthEvent(`Cron ${JOB} threw Error`, 'cron-exception');
     expect(lockCalls()).toHaveLength(1); // chunk 1's healthy fires landed
   });
 
@@ -558,6 +580,10 @@ describe('enrich-lottery-outcomes: tape pass', () => {
     expect(res._json).not.toMatchObject({ status: 'success' });
     expect(mockCaptureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'neon: write timeout' }),
+    );
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-lottery-outcomes threw Error',
+      cronHealthEvent('enrich-lottery-outcomes', 'cron-exception'),
     );
   });
 
@@ -651,6 +677,10 @@ describe('enrich-lottery-outcomes: failure paths and feed gaps', () => {
       fingerprint: ['enrich-lottery-outcomes', 'missing-tape'],
       extra: { tapeGapIds: [1] },
     });
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-lottery-outcomes returned status error',
+      cronHealthEvent('enrich-lottery-outcomes', 'cron-status-error'),
+    );
   });
 
   it('skips and reports a poison fire whose tape read keeps timing out, writing the rest (error)', async () => {
@@ -680,6 +710,10 @@ describe('enrich-lottery-outcomes: failure paths and feed gaps', () => {
         extra: { readFailed: 1, readFailedIds: [2] },
       }),
     );
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-lottery-outcomes returned status error',
+      cronHealthEvent('enrich-lottery-outcomes', 'cron-status-error'),
+    );
   });
 
   it('fails the run (500) when the tape candidate SELECT is rejected', async () => {
@@ -691,6 +725,10 @@ describe('enrich-lottery-outcomes: failure paths and feed gaps', () => {
     expect(lockCalls()).toHaveLength(0);
     expect(mockCaptureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'neon: timeout' }),
+    );
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-lottery-outcomes threw Error',
+      cronHealthEvent('enrich-lottery-outcomes', 'cron-exception'),
     );
   });
 });
@@ -898,6 +936,10 @@ describe('enrich-lottery-outcomes: flow repair step', () => {
       status: 'error',
       flowRepair: { written: 1 },
     });
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-lottery-outcomes returned status error',
+      cronHealthEvent('enrich-lottery-outcomes', 'cron-status-error'),
+    );
   });
 
   it('still repairs when the tape candidate SELECT throws, then fails the run with the tape error', async () => {
@@ -920,6 +962,10 @@ describe('enrich-lottery-outcomes: flow repair step', () => {
     expect(vi.mocked(reportCronRun).mock.calls.at(-1)![1]).toMatchObject({
       status: 'error',
     });
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-lottery-outcomes threw Error',
+      cronHealthEvent('enrich-lottery-outcomes', 'cron-exception'),
+    );
   });
 
   it('still repairs when the tape pass throws later, from a failed outcome UPDATE', async () => {
@@ -934,6 +980,10 @@ describe('enrich-lottery-outcomes: flow repair step', () => {
 
     expect(res._status).toBe(500);
     expect(flowWrites()).toHaveLength(1);
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron enrich-lottery-outcomes threw Error',
+      cronHealthEvent('enrich-lottery-outcomes', 'cron-exception'),
+    );
   });
 
   describe('when the repair itself throws (a bug in it, not a failed read or write)', () => {
@@ -972,6 +1022,10 @@ describe('enrich-lottery-outcomes: flow repair step', () => {
         status: 'error',
         message: 'neon: timeout',
       });
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        'Cron enrich-lottery-outcomes threw Error',
+        cronHealthEvent('enrich-lottery-outcomes', 'cron-exception'),
+      );
     });
 
     it('lets the repair error fail the run when the tape pass was fine, captured once', async () => {
@@ -994,6 +1048,10 @@ describe('enrich-lottery-outcomes: flow repair step', () => {
         status: 'error',
         message: 'repair bug',
       });
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        'Cron enrich-lottery-outcomes threw Error',
+        cronHealthEvent('enrich-lottery-outcomes', 'cron-exception'),
+      );
     });
   });
 

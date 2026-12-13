@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 // fetch-nope now uses bulkUpsert, which calls sql.query() internally
 // rather than the tagged-template form. We keep `mockSql` callable so
@@ -297,6 +297,10 @@ describe('fetch-nope handler', () => {
       'fetch-nope',
       expect.objectContaining({ status: 'success' }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-nope threw Error',
+      cronHealthEvent('fetch-nope', 'cron-exception'),
+    );
   });
 
   // ── Error handling ─────────────────────────────────────────
@@ -316,6 +320,10 @@ describe('fetch-nope handler', () => {
       job: 'fetch-nope',
       error: 'UW 500',
     });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-nope threw Error',
+      cronHealthEvent('fetch-nope', 'cron-exception'),
+    );
   });
 
   it('returns 500 with a non-Error rejection reported by its text, captured raw, and writes nothing', async () => {
@@ -335,6 +343,10 @@ describe('fetch-nope handler', () => {
     expect(reportCronRun).not.toHaveBeenCalledWith(
       'fetch-nope',
       expect.objectContaining({ status: 'success' }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-nope threw string',
+      cronHealthEvent('fetch-nope', 'cron-exception'),
     );
   });
 });

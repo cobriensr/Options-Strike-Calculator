@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { cronHealthEvent, mockRequest, mockResponse } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn().mockResolvedValue([]) as ReturnType<typeof vi.fn> & {
@@ -15,7 +15,11 @@ vi.mock('../_lib/db.js', () => ({
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
-  Sentry: { setTag: vi.fn(), captureException: vi.fn() },
+  Sentry: {
+    setTag: vi.fn(),
+    captureException: vi.fn(),
+    captureMessage: vi.fn(),
+  },
 }));
 
 vi.mock('../_lib/logger.js', () => ({
@@ -41,6 +45,15 @@ import { cronGuard, uwFetch } from '../_lib/api-helpers.js';
 import { Sentry } from '../_lib/sentry.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import logger from '../_lib/logger.js';
+
+/** withCronCheckin files one cron_health event for the 500 the cron sends. */
+function expectStatusErrorEvent() {
+  expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+  expect(Sentry.captureMessage).toHaveBeenCalledWith(
+    'Cron fetch-vol-surface responded 500',
+    cronHealthEvent('fetch-vol-surface', 'cron-status-error'),
+  );
+}
 
 // ── Helpers ───────────────────────────────────────────────
 
@@ -499,6 +512,7 @@ describe('fetch-vol-surface cron handler', () => {
     // Each rejected leg is captured (3 calls), not just one outer capture.
     expect(Sentry.captureException).toHaveBeenCalledWith(err);
     expect(Sentry.captureException).toHaveBeenCalledTimes(3);
+    expectStatusErrorEvent();
   });
 
   it('partial: iv-rank fails but term-structure + realized-vol still store', async () => {
@@ -527,6 +541,8 @@ describe('fetch-vol-surface cron handler', () => {
       realizedVol: true,
     });
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    // A 200 partial run files no cron_health event.
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
   });
 
   it('error, not partial, when term-structure and realized-vol reject and only iv-rank answers: nothing is stored', async () => {
@@ -558,6 +574,7 @@ describe('fetch-vol-surface cron handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledTimes(2);
     expect(Sentry.captureException).toHaveBeenCalledWith(tsError);
     expect(Sentry.captureException).toHaveBeenCalledWith(rvError);
+    expectStatusErrorEvent();
     // Only the already-exists SELECT ran: no transaction, no INSERT.
     expect(mockTransaction).not.toHaveBeenCalled();
     expect(mockSql).toHaveBeenCalledTimes(1);
@@ -575,6 +592,7 @@ describe('fetch-vol-surface cron handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ status: 'error', failureCount: 1 });
+    expectStatusErrorEvent();
   });
 
   it('partial, not error, when realized-vol rejects but term-structure lands', async () => {
@@ -656,6 +674,7 @@ describe('fetch-vol-surface cron handler', () => {
         expect.objectContaining({ err: dbError }),
         'Batch vol_term_structure insert failed',
       );
+      expectStatusErrorEvent();
     });
 
     it('error, not partial, when the INSERT rejects and realized-vol fetch failed too', async () => {
@@ -678,6 +697,7 @@ describe('fetch-vol-surface cron handler', () => {
         realizedVol: false,
       });
       expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+      expectStatusErrorEvent();
     });
 
     it('partial and 200 when the INSERT rejects but realized-vol still lands', async () => {
@@ -746,6 +766,7 @@ describe('fetch-vol-surface cron handler', () => {
 
     expect(res._status).toBe(500);
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expectStatusErrorEvent();
     expect(logger.error).toHaveBeenCalled();
     // The catch also reaches Axiom as an error event (R4), not only Sentry.
     expect(reportCronRun).toHaveBeenCalledTimes(1);
@@ -776,6 +797,7 @@ describe('fetch-vol-surface cron handler', () => {
 
     expect(res._status).toBe(500);
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expectStatusErrorEvent();
     expect(reportCronRun).toHaveBeenCalledTimes(1);
     expect(reportCronRun).toHaveBeenCalledWith(
       'fetch-vol-surface',
@@ -796,6 +818,7 @@ describe('fetch-vol-surface cron handler', () => {
     expect(res._status).toBe(500);
     expect(res._json).toEqual({ error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalledWith('db string');
+    expectStatusErrorEvent();
     expect(reportCronRun).toHaveBeenCalledWith(
       'fetch-vol-surface',
       expect.objectContaining({

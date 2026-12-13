@@ -12,7 +12,12 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 // Three tagged-template reads on mockSql (the floor, the stored rows, the ETF
 // bars), then the real bulkUpsert, which calls `sql.query()` once per symbol
@@ -44,7 +49,11 @@ vi.mock('../_lib/sentry.js', () => ({
     captureException: vi.fn(),
     captureMessage: vi.fn(),
   },
-  metrics: { increment: vi.fn() },
+  metrics: {
+    increment: vi.fn(),
+    cronDeadlineBudget: vi.fn(),
+    cronDeadlineMissing: vi.fn(),
+  },
 }));
 
 vi.mock('../_lib/axiom.js', () => ({ reportCronRun: vi.fn() }));
@@ -80,6 +89,16 @@ const actualMinuteBars = await vi.importActual<
 
 const JOB = 'settle-index-candles';
 const MIN = 60_000;
+
+/** The wrapper's one cron_health event for a failed run. */
+function expectOneHealthEvent(
+  message: string,
+  kind: 'cron-exception' | 'cron-status-error',
+) {
+  expect(
+    vi.mocked(Sentry.captureMessage).mock.calls.filter(isCronHealthCall),
+  ).toEqual([[message, cronHealthEvent(JOB, kind)]]);
+}
 
 // Tuesday 2026-12-08 in EST: 21:10Z is 16:10 ET, after the close. The settle
 // pass takes the 5 sessions before the run's ET date, the fill pass the date.
@@ -1046,6 +1065,10 @@ describe('settle-index-candles', () => {
     });
     expect(body.ndx.failure).toBe('schwab_logged_out');
     expect(Sentry.captureException).not.toHaveBeenCalled();
+    expectOneHealthEvent(
+      `Cron ${JOB} returned status error`,
+      'cron-status-error',
+    );
     expect(mockQuery).not.toHaveBeenCalled();
     expect(reportCronRun).toHaveBeenCalledWith(
       JOB,
@@ -1207,6 +1230,10 @@ describe('settle-index-candles', () => {
     expect(body).toMatchObject({ status: 'error', failureCount: 2 });
     expect(body.reason).toBeUndefined();
     expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+    expectOneHealthEvent(
+      `Cron ${JOB} returned status error`,
+      'cron-status-error',
+    );
   });
 
   // ── Sentry cron check-ins ────────────────────────────────────
@@ -1276,6 +1303,7 @@ describe('settle-index-candles', () => {
       expect(Sentry.captureException).toHaveBeenCalledWith(
         expect.objectContaining({ message: 'neon down' }),
       );
+      expectOneHealthEvent(`Cron ${JOB} threw Error`, 'cron-exception');
       expect(reportCronRun).toHaveBeenCalledWith(
         JOB,
         expect.objectContaining({ status: 'error', message: 'neon down' }),

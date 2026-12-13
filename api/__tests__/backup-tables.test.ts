@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 const { mockSql, mockPut, mockList, mockDel } = vi.hoisted(() => {
   const fn = vi.fn() as ReturnType<typeof vi.fn> & {
@@ -40,6 +45,7 @@ vi.mock('../_lib/sentry.js', () => ({
     captureMessage: vi.fn(),
     flush: vi.fn(),
   },
+  metrics: { cronDeadlineBudget: vi.fn(), cronDeadlineMissing: vi.fn() },
 }));
 
 vi.mock('@vercel/blob', () => ({
@@ -124,6 +130,33 @@ function checkInStatuses(): string[] {
   return fetchMock.mock.calls.map(
     ([, init]) => (JSON.parse(String(init?.body)) as { status: string }).status,
   );
+}
+
+/** The handler's own captureMessage calls, without withCronCheckin's cron_health event. */
+const ownMessages = () =>
+  vi
+    .mocked(Sentry.captureMessage)
+    .mock.calls.filter((c) => !isCronHealthCall(c));
+
+/** withCronCheckin files one cron_health event for the run's 500. */
+function expectStatusErrorEvent(): void {
+  expect(
+    vi.mocked(Sentry.captureMessage).mock.calls.filter(isCronHealthCall),
+  ).toEqual([
+    [
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    ],
+  ]);
+}
+
+/**
+ * A run with errors flushes twice: the handler flushes its own captures before
+ * it answers, and withCronCheckin flushes once more after every authenticated
+ * run.
+ */
+function expectBothFlushes(): void {
+  expect(vi.mocked(Sentry.flush).mock.calls).toEqual([[2000], [2000]]);
 }
 
 // `vi.setSystemTime` without fake timers mocks Date only, as in beforeEach:
@@ -345,7 +378,8 @@ describe('backup-tables handler', () => {
     // raises no incomplete-backup error.
     expect(checkInStatuses()).toEqual(['in_progress', 'ok']);
     expect(Sentry.captureMessage).not.toHaveBeenCalled();
-    expect(Sentry.flush).not.toHaveBeenCalled();
+    // The handler has nothing to flush; only withCronCheckin's own flush runs.
+    expect(vi.mocked(Sentry.flush).mock.calls).toEqual([[2000]]);
     expect(reportCronRun).toHaveBeenCalledWith(
       'backup-tables',
       expect.objectContaining({ status: 'ok', errors: 0 }),
@@ -551,8 +585,9 @@ describe('backup-tables handler', () => {
 
     // An error-level Sentry event names every table that is missing.
     expect(Sentry.setTag).toHaveBeenCalledWith('cron.job', 'backup-tables');
-    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
-    const [message, context] = vi.mocked(Sentry.captureMessage).mock.calls[0]!;
+    expect(ownMessages()).toHaveLength(1);
+    expectStatusErrorEvent();
+    const [message, context] = ownMessages()[0]!;
     expect(context).toMatchObject({
       level: 'error',
       fingerprint: ['backup-tables', 'incomplete'],
@@ -564,8 +599,8 @@ describe('backup-tables handler', () => {
       expect.objectContaining({ skipped: expectedSkipped, unfinished: [] }),
       'Tables not backed up',
     );
-    // withCronCheckin never flushes, so the handler has to.
-    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    // The handler flushes its captures before it answers.
+    expectBothFlushes();
   });
 
   // The next two tests are one pair that pins the budget to 210_000 ms. The
@@ -609,6 +644,10 @@ describe('backup-tables handler', () => {
     expect(mockSql).toHaveBeenCalledTimes(2);
     expect((res._json as { skipped: string[] }).skipped).toEqual(
       TABLE_ORDER.slice(2),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
     );
   });
 
@@ -655,8 +694,9 @@ describe('backup-tables handler', () => {
     );
     expect(checkInStatuses()).toEqual(['in_progress', 'error']);
 
-    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
-    const [message, context] = vi.mocked(Sentry.captureMessage).mock.calls[0]!;
+    expect(ownMessages()).toHaveLength(1);
+    expectStatusErrorEvent();
+    const [message, context] = ownMessages()[0]!;
     expect(context).toMatchObject({ level: 'error' });
     expect(message).toContain(FIRST_TABLE);
     expect(logger.error).toHaveBeenCalledWith(
@@ -703,8 +743,9 @@ describe('backup-tables handler', () => {
       expect.objectContaining({ status: 'partial' }),
     );
     expect(checkInStatuses()).toEqual(['in_progress', 'error']);
-    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
-    const [message, context] = vi.mocked(Sentry.captureMessage).mock.calls[0]!;
+    expect(ownMessages()).toHaveLength(1);
+    expectStatusErrorEvent();
+    const [message, context] = ownMessages()[0]!;
     expect(context).toMatchObject({ level: 'error' });
     expect(message).toContain(FIRST_TABLE);
   }, 60_000);
@@ -742,7 +783,7 @@ describe('backup-tables handler', () => {
     expect(json.unfinished).toBeUndefined();
 
     // Sentry should capture the exception itself, not just a count, and
-    // flush it: withCronCheckin never does.
+    // the handler flushes it before it answers.
     expect(Sentry.setTag).toHaveBeenCalledWith('cron.job', 'backup-tables');
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(
@@ -750,7 +791,7 @@ describe('backup-tables handler', () => {
         message: 'relation "outcomes" does not exist',
       }),
     );
-    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    expectBothFlushes();
 
     // put() should only be called 16 times (not for the failed table)
     expect(mockPut).toHaveBeenCalledTimes(16);
@@ -772,6 +813,10 @@ describe('backup-tables handler', () => {
       expect.objectContaining({ status: 'partial', errors: 1 }),
     );
     expect(checkInStatuses()).toEqual(['in_progress', 'error']);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   it('continues when put() fails for a table', async () => {
@@ -804,7 +849,7 @@ describe('backup-tables handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'Blob upload failed' }),
     );
-    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    expectBothFlushes();
     expect(mockList).not.toHaveBeenCalled();
     expect(mockDel).not.toHaveBeenCalled();
     expect(json.pruneSkipped).toBe(true);
@@ -813,6 +858,10 @@ describe('backup-tables handler', () => {
       expect.objectContaining({ status: 'partial', errors: 1 }),
     );
     expect(checkInStatuses()).toEqual(['in_progress', 'error']);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   it('handles non-Error throws in table export', async () => {
@@ -831,6 +880,10 @@ describe('backup-tables handler', () => {
     const errors = json.errors as string[];
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain('Unknown error');
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   it('reports multiple table failures', async () => {
@@ -851,6 +904,10 @@ describe('backup-tables handler', () => {
     const errors = json.errors as string[];
     expect(errors).toHaveLength(2);
     expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   // ── Blob deadline ─────────────────────────────────────────
@@ -922,11 +979,15 @@ describe('backup-tables handler', () => {
           message: expect.stringMatching(/aborted|did not finish before/),
         }),
       );
-      expect(Sentry.flush).toHaveBeenCalledTimes(1);
+      expectBothFlushes();
       // An incomplete run does not prune.
       expect(mockList).not.toHaveBeenCalled();
       expect(mockDel).not.toHaveBeenCalled();
       expect(checkInStatuses()).toEqual(['in_progress', 'error']);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron backup-tables responded 500',
+        cronHealthEvent('backup-tables', 'cron-status-error'),
+      );
     },
   );
 
@@ -940,6 +1001,10 @@ describe('backup-tables handler', () => {
     const errors = (res._json as { errors: string[] }).errors;
     expect(errors[0]).toContain(`put backups/2027-03-28/${FIRST_TABLE}.jsonl`);
     expect(errors[0]).toContain('did not finish before the run deadline');
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   it('lets a slow put finish when it is inside the Blob deadline', async () => {
@@ -965,6 +1030,10 @@ describe('backup-tables handler', () => {
     );
     const opts = mockPut.mock.calls[0]![2] as { abortSignal: AbortSignal };
     expect(opts.abortSignal.aborted).toBe(false);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   // A table that starts at 209.9 s with Neon paging for another 33 s reaches
@@ -985,11 +1054,15 @@ describe('backup-tables handler', () => {
         message: expect.stringContaining('did not finish before the run'),
       }),
     );
-    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    expectBothFlushes();
     // An incomplete run does not prune.
     expect(mockList).not.toHaveBeenCalled();
     expect(mockDel).not.toHaveBeenCalled();
     expect(checkInStatuses()).toEqual(['in_progress', 'error']);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   it('does not start the prune list once the Blob deadline has passed', async () => {
@@ -1012,6 +1085,10 @@ describe('backup-tables handler', () => {
     expect(errors[0]).toContain('pruning');
     expect(errors[0]).toContain('list backups/');
     expect(errors[0]).toContain('did not finish before the run deadline');
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   it('does not start the prune del once the Blob deadline has passed', async () => {
@@ -1032,6 +1109,10 @@ describe('backup-tables handler', () => {
     expect(errors[0]).toContain('pruning');
     expect(errors[0]).toContain('del 1 blobs');
     expect(errors[0]).toContain('did not finish before the run deadline');
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   // The deadline timer of a call that finishes in time must be cleared: left
@@ -1102,8 +1183,12 @@ describe('backup-tables handler', () => {
           message: expect.stringContaining('did not finish before'),
         }),
       );
-      expect(Sentry.flush).toHaveBeenCalledTimes(1);
+      expectBothFlushes();
       expect(checkInStatuses()).toEqual(['in_progress', 'error']);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron backup-tables responded 500',
+        cronHealthEvent('backup-tables', 'cron-status-error'),
+      );
     },
   );
 
@@ -1180,6 +1265,10 @@ describe('backup-tables handler', () => {
         pruneSkipped: true,
       }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   it('does not prune after a table was cut off mid-table', async () => {
@@ -1197,6 +1286,10 @@ describe('backup-tables handler', () => {
     expect(mockList).not.toHaveBeenCalled();
     expect(mockDel).not.toHaveBeenCalled();
     expect((res._json as Record<string, unknown>).pruneSkipped).toBe(true);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   it('prunes again once a run backs up every table', async () => {
@@ -1324,7 +1417,7 @@ describe('backup-tables handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'Blob list failed' }),
     );
-    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    expectBothFlushes();
     expect(checkInStatuses()).toEqual(['in_progress', 'error']);
 
     // The prune was attempted (all tables backed up), so it was not skipped.
@@ -1335,6 +1428,10 @@ describe('backup-tables handler', () => {
     expect(json.status).toBe('partial');
     expect(json.totalRows).toBeDefined();
     expect(json.pruned).toBe(0);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   // list() worked and found a folder to delete; the delete itself failed.
@@ -1364,11 +1461,15 @@ describe('backup-tables handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'Blob delete failed' }),
     );
-    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    expectBothFlushes();
     expect(checkInStatuses()).toEqual(['in_progress', 'error']);
     expect(reportCronRun).toHaveBeenCalledWith(
       'backup-tables',
       expect.objectContaining({ status: 'partial', errors: 1, pruned: 0 }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
     );
   });
 
@@ -1382,6 +1483,10 @@ describe('backup-tables handler', () => {
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain('pruning');
     expect(errors[0]).toContain('Unknown');
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   // ── Protection floor ─────────────────────────────────────
@@ -1643,6 +1748,10 @@ describe('backup-tables handler', () => {
     expect(errors[0]).toContain('pruning');
     expect(errors[0]).toContain('list backups/ page 2');
     expect(errors[0]).toContain('did not finish before the run deadline');
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   it('reports a rejected second page as a pruning error and deletes nothing', async () => {
@@ -1670,8 +1779,12 @@ describe('backup-tables handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'Blob list page 2 failed' }),
     );
-    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    expectBothFlushes();
     expect(checkInStatuses()).toEqual(['in_progress', 'error']);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   it('treats hasMore without a cursor as an error, not as a complete listing', async () => {
@@ -1690,6 +1803,10 @@ describe('backup-tables handler', () => {
     expect(errors[0]).toContain('pruning');
     expect(errors[0]).toContain('hasMore without a cursor');
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
+    );
   });
 
   // ── Date in backup path ───────────────────────────────────
@@ -1744,6 +1861,10 @@ describe('backup-tables handler', () => {
     expect(reportCronRun).toHaveBeenCalledWith(
       'backup-tables',
       expect.objectContaining({ status: 'error', tables: 0 }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron backup-tables responded 500',
+      cronHealthEvent('backup-tables', 'cron-status-error'),
     );
   });
 });

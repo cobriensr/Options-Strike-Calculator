@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { cronHealthEvent, mockRequest, mockResponse } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn().mockResolvedValue([]) as ReturnType<typeof vi.fn> & {
@@ -15,7 +15,11 @@ vi.mock('../_lib/db.js', () => ({
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
-  Sentry: { captureException: vi.fn(), setTag: vi.fn() },
+  Sentry: {
+    captureException: vi.fn(),
+    setTag: vi.fn(),
+    captureMessage: vi.fn(),
+  },
 }));
 
 vi.mock('../_lib/logger.js', () => ({
@@ -274,6 +278,12 @@ describe('fetch-greek-exposure-strike handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'unique violation' }),
     );
+    // The returned error files the wrapper's cron_health event.
+    expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-exposure-strike returned status error',
+      cronHealthEvent('fetch-greek-exposure-strike', 'cron-status-error'),
+    );
     // The data-quality read still ran after the failed write.
     expect(mockCheckDataQuality).toHaveBeenCalledOnce();
   });
@@ -294,6 +304,10 @@ describe('fetch-greek-exposure-strike handler', () => {
     expect(res._json).toMatchObject({ job: 'fetch-greek-exposure-strike' });
     expect(Sentry.captureException).toHaveBeenCalledOnce();
     expect(Sentry.captureException).toHaveBeenCalledWith(outage);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-exposure-strike threw Error',
+      cronHealthEvent('fetch-greek-exposure-strike', 'cron-exception'),
+    );
     expect(mockTransaction).not.toHaveBeenCalled();
     expect(mockCheckDataQuality).not.toHaveBeenCalled();
   });
@@ -464,5 +478,9 @@ describe('fetch-greek-exposure-strike handler', () => {
       'fetch-greek-exposure-strike',
     );
     expect(logger.error).toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-exposure-strike threw Error',
+      cronHealthEvent('fetch-greek-exposure-strike', 'cron-exception'),
+    );
   });
 });

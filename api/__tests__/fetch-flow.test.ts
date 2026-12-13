@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockSql = vi.fn().mockResolvedValue([]);
 
@@ -17,6 +17,17 @@ vi.mock('../_lib/logger.js', () => ({
     error: vi.fn(),
   },
 }));
+
+// Spy on captureMessage (the wrapper's cron_health event) only; the rest of
+// the Sentry surface stays real.
+const mockCaptureMessage = vi.hoisted(() => vi.fn());
+vi.mock('../_lib/sentry.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../_lib/sentry.js')>();
+  return {
+    ...actual,
+    Sentry: { ...actual.Sentry, captureMessage: mockCaptureMessage },
+  };
+});
 
 import handler from '../cron/fetch-flow.js';
 import logger from '../_lib/logger.js';
@@ -165,6 +176,10 @@ describe('fetch-flow handler', () => {
     await handler(req, res);
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron fetch-flow could not start: responded 500',
+      cronHealthEvent('fetch-flow', 'cron-guard-failed'),
+    );
   });
 
   // ── Happy path ────────────────────────────────────────────
@@ -285,6 +300,10 @@ describe('fetch-flow handler', () => {
       },
     });
     vi.unstubAllGlobals();
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron fetch-flow threw AllSourcesFailedError',
+      cronHealthEvent('fetch-flow', 'cron-exception'),
+    );
   });
 
   it('returns 500 with structured sources when fetch throws (BE-CRON-007)', async () => {
@@ -320,6 +339,10 @@ describe('fetch-flow handler', () => {
     expect(body.sources.marketTide.reason).toContain('Network error');
     expect(body.sources.marketTideOtm.reason).toContain('Network error');
     vi.unstubAllGlobals();
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron fetch-flow threw AllSourcesFailedError',
+      cronHealthEvent('fetch-flow', 'cron-exception'),
+    );
   });
 
   it('returns 500 with structured sources when fetch times out (AbortError) (BE-CRON-007)', async () => {
@@ -351,6 +374,10 @@ describe('fetch-flow handler', () => {
       },
     });
     vi.unstubAllGlobals();
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron fetch-flow threw AllSourcesFailedError',
+      cronHealthEvent('fetch-flow', 'cron-exception'),
+    );
   });
 
   // ── BE-CRON-007: per-source status shape ─────────────────
@@ -514,6 +541,10 @@ describe('fetch-flow handler', () => {
     expect(body.sources.marketTide.reason).toContain('total outage');
     expect(body.sources.marketTideOtm.reason).toContain('total outage');
     vi.unstubAllGlobals();
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron fetch-flow threw AllSourcesFailedError',
+      cronHealthEvent('fetch-flow', 'cron-exception'),
+    );
   });
 
   it('BE-CRON-007 (e): market_tide_otm fetch rejects → marketTideOtm.stage=fetch, marketTide stores, otmRows 0, partial true', async () => {
@@ -593,5 +624,9 @@ describe('fetch-flow handler', () => {
       'fetch-flow error',
     );
     vi.unstubAllGlobals();
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron fetch-flow threw Error',
+      cronHealthEvent('fetch-flow', 'cron-exception'),
+    );
   });
 });

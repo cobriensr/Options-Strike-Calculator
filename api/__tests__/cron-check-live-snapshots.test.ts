@@ -20,7 +20,12 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 const {
   mockSql,
@@ -80,6 +85,16 @@ import handler, {
 
 const JOB = 'check-live-snapshots';
 const MINUTE_MS = 60_000;
+
+/** The wrapper's one cron_health event for a failed run. */
+function expectHealthEvent(
+  message: string,
+  kind: 'cron-exception' | 'cron-status-error',
+) {
+  expect(mockSentry.captureMessage.mock.calls.filter(isCronHealthCall)).toEqual(
+    [[message, cronHealthEvent(JOB, kind)]],
+  );
+}
 const CLAIM_TTL_SEC = 24 * 60 * 60;
 const PUSH_TTL_SEC = 60 * 60;
 const OPEN_APP = 'Open the app signed in as owner.';
@@ -694,7 +709,16 @@ describe('cron check-live-snapshots', () => {
           status: 'error',
           message: `alert not delivered: ${reason}`,
         });
-        expect(mockSentry.captureMessage).toHaveBeenCalledTimes(1);
+        // The cron's own error, plus the wrapper's cron_health event.
+        expect(
+          mockSentry.captureMessage.mock.calls.filter(
+            (c) => !isCronHealthCall(c),
+          ),
+        ).toHaveLength(1);
+        expectHealthEvent(
+          `Cron ${JOB} returned status error`,
+          'cron-status-error',
+        );
         expect(mockSentry.captureMessage).toHaveBeenCalledWith(UNDELIVERED, {
           level: 'error',
           fingerprint: [UNDELIVERED],
@@ -728,6 +752,7 @@ describe('cron check-live-snapshots', () => {
       expect(res._status).toBe(500);
       expect(bodyOf(res)).toEqual({ job: JOB, error: 'Internal error' });
       expect(mockSentry.captureException).toHaveBeenCalledWith(boom);
+      expectHealthEvent(`Cron ${JOB} threw Error`, 'cron-exception');
       expect(mockReportCronRun).toHaveBeenCalledWith(
         JOB,
         expect.objectContaining({
@@ -752,6 +777,10 @@ describe('cron check-live-snapshots', () => {
       expect(res._status).toBe(500);
       expect(mockSentry.captureException).toHaveBeenCalledWith(boom);
       expect(mockSendPush).not.toHaveBeenCalled();
+      expect(mockSentry.captureMessage).toHaveBeenCalledWith(
+        'Cron check-live-snapshots threw Error',
+        cronHealthEvent('check-live-snapshots', 'cron-exception'),
+      );
     });
 
     it('fails the run, not "closed", when the close marker read throws', async () => {
@@ -773,6 +802,10 @@ describe('cron check-live-snapshots', () => {
       );
       expect(mockRedisSet).not.toHaveBeenCalled();
       expect(mockSendPush).not.toHaveBeenCalled();
+      expect(mockSentry.captureMessage).toHaveBeenCalledWith(
+        'Cron check-live-snapshots threw Error',
+        cronHealthEvent('check-live-snapshots', 'cron-exception'),
+      );
     });
 
     it('reports 500 and sends nothing when the DB read rejects', async () => {
@@ -784,6 +817,7 @@ describe('cron check-live-snapshots', () => {
       expect(res._status).toBe(500);
       expect(bodyOf(res)).toEqual({ job: JOB, error: 'Internal error' });
       expect(mockSentry.captureException).toHaveBeenCalledWith(boom);
+      expectHealthEvent(`Cron ${JOB} threw Error`, 'cron-exception');
       expect(mockReportCronRun).toHaveBeenCalledWith(
         JOB,
         expect.objectContaining({
@@ -809,6 +843,10 @@ describe('cron check-live-snapshots', () => {
       expect(mockRedisGet).not.toHaveBeenCalled();
       expect(mockRedisSet).not.toHaveBeenCalled();
       expect(mockSendPush).not.toHaveBeenCalled();
+      expect(mockSentry.captureMessage).toHaveBeenCalledWith(
+        'Cron check-live-snapshots threw Error',
+        cronHealthEvent('check-live-snapshots', 'cron-exception'),
+      );
     });
   });
 });

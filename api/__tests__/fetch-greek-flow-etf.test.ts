@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockSql = vi.fn();
 
@@ -270,6 +270,10 @@ describe('fetch-greek-flow-etf handler', () => {
     await handler(req, res);
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-flow-etf could not start: responded 500',
+      cronHealthEvent('fetch-greek-flow-etf', 'cron-guard-failed'),
+    );
   });
 
   // ── Non-expiry day happy path ─────────────────────────────
@@ -483,6 +487,10 @@ describe('fetch-greek-flow-etf handler', () => {
         QQQ: { all: { inserted: 0, updated: 0, failed: 0 } },
       },
     });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-flow-etf returned status error',
+      cronHealthEvent('fetch-greek-flow-etf', 'cron-status-error'),
+    );
   });
 
   // ── Partial failure isolation (BE-CRON-H4) ───────────────
@@ -679,6 +687,10 @@ describe('fetch-greek-flow-etf handler', () => {
     });
     // No leg produced ticks → no UPSERT writes.
     expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-flow-etf returned status error',
+      cronHealthEvent('fetch-greek-flow-etf', 'cron-status-error'),
+    );
   });
 
   // ── Persistence-based status (#2 / #6) ───────────────────
@@ -721,6 +733,10 @@ describe('fetch-greek-flow-etf handler', () => {
       .mock.calls.map((c) => String((c[0] as Error)?.message));
     expect(messages.some((m) => m.includes('SPY/all'))).toBe(true);
     expect(messages.some((m) => m.includes('QQQ/all'))).toBe(true);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-flow-etf returned status error',
+      cronHealthEvent('fetch-greek-flow-etf', 'cron-status-error'),
+    );
   });
 
   it("partial: one scope persists rows, the other writes zero → status 'partial'", async () => {

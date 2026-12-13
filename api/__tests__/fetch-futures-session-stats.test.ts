@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 // ── Mocks (module boundary — R3) ──────────────────────────
 
@@ -430,7 +435,16 @@ describe('fetch-futures-session-stats handler', () => {
     expect(metrics.increment).toHaveBeenCalledWith(
       'fetch_futures_session_stats.no_settlement',
     );
-    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    // The cron's one warning, plus the wrapper's cron_health event for the
+    // returned error.
+    const calls = vi.mocked(Sentry.captureMessage).mock.calls;
+    expect(calls.filter((c) => !isCronHealthCall(c))).toHaveLength(1);
+    expect(calls.filter(isCronHealthCall)).toEqual([
+      [
+        'Cron fetch-futures-session-stats returned status error',
+        cronHealthEvent('fetch-futures-session-stats', 'cron-status-error'),
+      ],
+    ]);
     expect(reportCronRun).toHaveBeenCalledWith(
       'fetch-futures-session-stats',
       expect.objectContaining({ status: 'error' }),
@@ -469,6 +483,10 @@ describe('fetch-futures-session-stats handler', () => {
       expect.objectContaining({
         tags: expect.objectContaining({ symbol: 'ZN' }),
       }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-futures-session-stats returned status error',
+      cronHealthEvent('fetch-futures-session-stats', 'cron-status-error'),
     );
   });
 
@@ -633,6 +651,10 @@ describe('fetch-futures-session-stats handler', () => {
       'fetch-futures-session-stats',
       expect.objectContaining({ status: 'error' }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-futures-session-stats returned status error',
+      cronHealthEvent('fetch-futures-session-stats', 'cron-status-error'),
+    );
   });
 
   it('a rejected DB upsert → 500 + Sentry exception + error reported, not success', async () => {
@@ -653,6 +675,10 @@ describe('fetch-futures-session-stats handler', () => {
       'fetch-futures-session-stats',
       expect.objectContaining({ status: 'success' }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-futures-session-stats threw Error',
+      cronHealthEvent('fetch-futures-session-stats', 'cron-exception'),
+    );
   });
 
   it('a failed /futures/contracts call → 500 + Sentry, error reported, and no stats calls', async () => {
@@ -670,6 +696,10 @@ describe('fetch-futures-session-stats handler', () => {
     );
     expect(mockUwFetch).toHaveBeenCalledTimes(1);
     expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-futures-session-stats threw Error',
+      cronHealthEvent('fetch-futures-session-stats', 'cron-exception'),
+    );
   });
 
   it('a non-array /futures/contracts payload → 500, error reported', async () => {
@@ -682,6 +712,10 @@ describe('fetch-futures-session-stats handler', () => {
       expect.objectContaining({ message: expect.stringMatching(/non-array/) }),
     );
     expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-futures-session-stats threw Error',
+      cronHealthEvent('fetch-futures-session-stats', 'cron-exception'),
+    );
   });
 
   it('an empty /futures/contracts list → error, one Sentry exception per root, no stats calls and no SQL', async () => {
@@ -704,6 +738,10 @@ describe('fetch-futures-session-stats handler', () => {
     expect(reportCronRun).toHaveBeenCalledWith(
       'fetch-futures-session-stats',
       expect.objectContaining({ status: 'error' }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-futures-session-stats returned status error',
+      cronHealthEvent('fetch-futures-session-stats', 'cron-status-error'),
     );
   });
 });

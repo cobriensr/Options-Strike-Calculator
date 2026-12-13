@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const { mockSql } = vi.hoisted(() => ({
   mockSql: vi.fn().mockResolvedValue([]),
@@ -356,6 +356,10 @@ describe('cleanup-gexbot handler', () => {
               m.includes('gexbot_snapshots') && m.includes('newest_cutoff'),
           ),
         ).toBe(true);
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'Cron cleanup-gexbot threw Error',
+          cronHealthEvent('cleanup-gexbot', 'cron-exception'),
+        );
       },
     );
   });
@@ -481,6 +485,10 @@ describe('cleanup-gexbot handler', () => {
         (m) => m.includes('gexbot_snapshots') && m.includes('gate down'),
       ),
     ).toBe(true);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron cleanup-gexbot threw Error',
+      cronHealthEvent('cleanup-gexbot', 'cron-exception'),
+    );
   });
 
   it('reports partial progress and names the table when a DELETE fails mid-loop', async () => {
@@ -508,6 +516,10 @@ describe('cleanup-gexbot handler', () => {
           m.includes('deleted 10'),
       ),
     ).toBe(true);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron cleanup-gexbot threw Error',
+      cronHealthEvent('cleanup-gexbot', 'cron-exception'),
+    );
   });
 
   it('still reports the stalled gate when the dates SELECT rejects', async () => {
@@ -539,6 +551,10 @@ describe('cleanup-gexbot handler', () => {
       'cleanup-gexbot finished with failures',
     );
     expect(deleteCutoffs()).toEqual(['2026-03-19']);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron cleanup-gexbot threw Error',
+      cronHealthEvent('cleanup-gexbot', 'cron-exception'),
+    );
   });
 
   it('reports a non-Error rejection by its string form and still cleans the other table', async () => {
@@ -576,6 +592,10 @@ describe('cleanup-gexbot handler', () => {
           'cleanup-gexbot failed for gexbot_snapshots (dates down; deleted 0 before failing)',
       }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron cleanup-gexbot threw Error',
+      cronHealthEvent('cleanup-gexbot', 'cron-exception'),
+    );
   });
 
   it('fails with a named error when the dates row is missing', async () => {
@@ -595,6 +615,10 @@ describe('cleanup-gexbot handler', () => {
         (m) => m.includes('gexbot_snapshots') && m.includes('no date row'),
       ),
     ).toBe(true);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron cleanup-gexbot threw Error',
+      cronHealthEvent('cleanup-gexbot', 'cron-exception'),
+    );
   });
 
   it('returns 500 when a DB call throws', async () => {
@@ -602,5 +626,9 @@ describe('cleanup-gexbot handler', () => {
     const res = mockResponse();
     await handler(authedReq(), res);
     expect(res._status).toBe(500);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron cleanup-gexbot threw Error',
+      cronHealthEvent('cleanup-gexbot', 'cron-exception'),
+    );
   });
 });

@@ -3,7 +3,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 const { mockSql, mockSentryCapture, mockSentryMessage } = vi.hoisted(() => ({
   mockSql: vi.fn().mockResolvedValue([]),
@@ -43,6 +48,21 @@ import {
   MAXCHANGE_CATEGORIES,
   STATE_MAXCHANGE_CATEGORIES,
 } from '../_lib/gexbot-client.js';
+
+/**
+ * An all-failed run sends the cron's one suppression summary, plus the
+ * wrapper's one cron_health event for the returned error.
+ */
+function expectSummaryAndHealthEvent() {
+  const calls = mockSentryMessage.mock.calls;
+  expect(calls.filter((c) => !isCronHealthCall(c))).toHaveLength(1);
+  expect(calls.filter(isCronHealthCall)).toEqual([
+    [
+      'Cron fetch-gexbot-fast returned status error',
+      cronHealthEvent('fetch-gexbot-fast', 'cron-status-error'),
+    ],
+  ]);
+}
 
 // Fixed "market hours" date: Tuesday 10:00 AM ET (14:00 UTC during DST)
 const MARKET_TIME = new Date('2026-03-24T14:00:00.000Z');
@@ -265,6 +285,10 @@ describe('fetch-gexbot-fast handler', () => {
     const res = mockResponse();
     await handler(req, res);
     expect(res._status).toBe(500);
+    expect(mockSentryMessage).toHaveBeenCalledWith(
+      'Cron fetch-gexbot-fast threw Error',
+      cronHealthEvent('fetch-gexbot-fast', 'cron-exception'),
+    );
   });
 
   // ── Happy path ────────────────────────────────────────────
@@ -831,7 +855,7 @@ describe('fetch-gexbot-fast handler', () => {
 
     expect(res._json).toMatchObject({ rows: 0, failed: FETCH_TASKS });
     expect(mockSentryCapture).toHaveBeenCalledTimes(10);
-    expect(mockSentryMessage).toHaveBeenCalledTimes(1);
+    expectSummaryAndHealthEvent();
     expect(mockSentryMessage).toHaveBeenCalledWith(
       `fetch-gexbot-fast: ${FETCH_TASKS - 10} additional failures suppressed (cap=10)`,
       expect.objectContaining({
@@ -861,6 +885,10 @@ describe('fetch-gexbot-fast handler', () => {
     await handler(req, res);
 
     expect(res._json).toMatchObject({ status: 'error', failed: FETCH_TASKS });
+    expect(mockSentryMessage).toHaveBeenCalledWith(
+      'Cron fetch-gexbot-fast returned status error',
+      cronHealthEvent('fetch-gexbot-fast', 'cron-status-error'),
+    );
   });
 
   describe('Sentry fingerprint carries the failure status class', () => {
@@ -1059,7 +1087,7 @@ describe('fetch-gexbot-fast handler', () => {
       for (const call of mockSentryCapture.mock.calls) {
         expect(call[1]).toMatchObject({ level: 'warning' });
       }
-      expect(mockSentryMessage).toHaveBeenCalledTimes(1);
+      expectSummaryAndHealthEvent();
     });
 
     it('http-4xx: a 403 is tagged 403', async () => {
@@ -1207,6 +1235,10 @@ describe('fetch-gexbot-fast handler', () => {
       expect(mockSentryCapture).toHaveBeenCalledWith(
         expect.objectContaining({ message: 'neon: capture insert failed' }),
       );
+      expect(mockSentryMessage).toHaveBeenCalledWith(
+        'Cron fetch-gexbot-fast threw Error',
+        cronHealthEvent('fetch-gexbot-fast', 'cron-exception'),
+      );
     });
 
     it('snapshot INSERT fails: the capture INSERT is still attempted and the run surfaces the failure', async () => {
@@ -1226,6 +1258,10 @@ describe('fetch-gexbot-fast handler', () => {
       expect(res._status).toBe(500);
       expect(mockSentryCapture).toHaveBeenCalledWith(
         expect.objectContaining({ message: 'neon: snapshot insert failed' }),
+      );
+      expect(mockSentryMessage).toHaveBeenCalledWith(
+        'Cron fetch-gexbot-fast threw Error',
+        cronHealthEvent('fetch-gexbot-fast', 'cron-exception'),
       );
     });
 
@@ -1253,6 +1289,10 @@ describe('fetch-gexbot-fast handler', () => {
       expect(mockSentryCapture).toHaveBeenCalledWith(
         expect.objectContaining({ message: 'neon: snapshot down' }),
       );
+      expect(mockSentryMessage).toHaveBeenCalledWith(
+        'Cron fetch-gexbot-fast threw Error',
+        cronHealthEvent('fetch-gexbot-fast', 'cron-exception'),
+      );
     });
   });
 
@@ -1269,6 +1309,10 @@ describe('fetch-gexbot-fast handler', () => {
     expect(res._status).toBe(500);
     expect(mockSentryCapture).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'neon: connection terminated' }),
+    );
+    expect(mockSentryMessage).toHaveBeenCalledWith(
+      'Cron fetch-gexbot-fast threw Error',
+      cronHealthEvent('fetch-gexbot-fast', 'cron-exception'),
     );
   });
 });

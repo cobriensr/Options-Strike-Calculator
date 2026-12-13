@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 // ── Mocks (module boundary — R3) ──────────────────────────
 
@@ -553,6 +553,10 @@ describe('repair-futures-blocks handler', () => {
       expect.objectContaining({ status: 'error' }),
     );
     expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron repair-futures-blocks threw Error',
+      cronHealthEvent('repair-futures-blocks', 'cron-exception'),
+    );
   });
 
   it('a non-array page → 500 and error reported', async () => {
@@ -565,6 +569,10 @@ describe('repair-futures-blocks handler', () => {
       expect.objectContaining({ message: expect.stringMatching(/non-array/) }),
     );
     expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron repair-futures-blocks threw Error',
+      cronHealthEvent('repair-futures-blocks', 'cron-exception'),
+    );
   });
 
   it('a page of only invalid rows → 500: a format change, not data', async () => {
@@ -577,6 +585,10 @@ describe('repair-futures-blocks handler', () => {
       expect.objectContaining({ message: expect.stringMatching(/all 2/) }),
     );
     expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron repair-futures-blocks threw Error',
+      cronHealthEvent('repair-futures-blocks', 'cron-exception'),
+    );
   });
 
   it('a rejected upsert → 500 and error reported, never success', async () => {
@@ -593,6 +605,10 @@ describe('repair-futures-blocks handler', () => {
       'repair-futures-blocks',
       expect.objectContaining({ status: 'error' }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron repair-futures-blocks threw Error',
+      cronHealthEvent('repair-futures-blocks', 'cron-exception'),
+    );
   });
 
   it('no blocks at all in three days is an upstream fault, not a quiet market → error status', async () => {
@@ -605,6 +621,10 @@ describe('repair-futures-blocks handler', () => {
     expect(Sentry.captureMessage).toHaveBeenCalledWith(
       expect.stringContaining('no block trades'),
       expect.objectContaining({ level: 'warning' }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron repair-futures-blocks returned status error',
+      cronHealthEvent('repair-futures-blocks', 'cron-status-error'),
     );
   });
 

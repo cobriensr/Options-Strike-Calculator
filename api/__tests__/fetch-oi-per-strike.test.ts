@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 // ── Mocks (before handler import) ──────────────────────────
 
@@ -175,6 +175,10 @@ describe('fetch-oi-per-strike handler', () => {
     await handler(authRequest(), res);
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-oi-per-strike could not start: responded 500',
+      cronHealthEvent('fetch-oi-per-strike', 'cron-guard-failed'),
+    );
   });
 
   // ── Data already exists ─────────────────────────────────
@@ -272,6 +276,10 @@ describe('fetch-oi-per-strike handler', () => {
       'fetch-oi-per-strike',
     );
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-oi-per-strike threw Error',
+      cronHealthEvent('fetch-oi-per-strike', 'cron-exception'),
+    );
   });
 
   // ── String vs numeric values ────────────────────────────
@@ -362,6 +370,10 @@ describe('fetch-oi-per-strike handler', () => {
     });
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(lost);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-oi-per-strike returned status error',
+      cronHealthEvent('fetch-oi-per-strike', 'cron-status-error'),
+    );
   });
 
   // ── Unparseable OI values ───────────────────────────────
@@ -471,5 +483,9 @@ describe('fetch-oi-per-strike handler', () => {
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-oi-per-strike threw Error',
+      cronHealthEvent('fetch-oi-per-strike', 'cron-exception'),
+    );
   });
 });

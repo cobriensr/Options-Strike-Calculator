@@ -5,7 +5,12 @@ import { resolve } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 const { mockSql, mockQuery } = vi.hoisted(() => {
   const queryFn = vi.fn();
@@ -57,6 +62,21 @@ import { SCHEDULE_MAP } from '../_lib/cron-schedules.js';
 const RUN_TIME = new Date('2026-05-18T22:30:00.000Z');
 const TODAY = '2026-05-18';
 const JOB = 'rollup-ws-gex-strike-expiry';
+
+/**
+ * A returned `error` carries the cron's one warning, plus the wrapper's one
+ * cron_health event.
+ */
+function expectOneWarningAndHealthEvent() {
+  const calls = vi.mocked(Sentry.captureMessage).mock.calls;
+  expect(calls.filter((c) => !isCronHealthCall(c))).toHaveLength(1);
+  expect(calls.filter(isCronHealthCall)).toEqual([
+    [
+      `Cron ${JOB} returned status error`,
+      cronHealthEvent(JOB, 'cron-status-error'),
+    ],
+  ]);
+}
 
 function authedReq(query: Record<string, unknown> = {}) {
   return mockRequest({
@@ -282,7 +302,7 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
           'capture was down or the source was already purged',
       });
       expect(insertCalls()).toHaveLength(0);
-      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expectOneWarningAndHealthEvent();
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         `${JOB}: no source rows on a trading day (capture down or source purged)`,
         expect.objectContaining({
@@ -365,6 +385,10 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
         failedTickers: ['SPX', 'SPY'],
       });
       expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron rollup-ws-gex-strike-expiry returned status error',
+        cronHealthEvent('rollup-ws-gex-strike-expiry', 'cron-status-error'),
+      );
     });
 
     it('fails a ticker whose INSERT returns no count row instead of reading it as 0 rows', async () => {
@@ -434,6 +458,10 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
       expect(res._json).toMatchObject({ job: JOB, error: 'Internal error' });
       expect(Sentry.captureException).toHaveBeenCalledOnce();
       expect(insertCalls()).toHaveLength(0);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron rollup-ws-gex-strike-expiry threw Error',
+        cronHealthEvent('rollup-ws-gex-strike-expiry', 'cron-exception'),
+      );
     });
   });
 
@@ -515,7 +543,7 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
         rows: 0,
         deferredTickers: ['SPX', 'SPY'],
       });
-      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expectOneWarningAndHealthEvent();
     });
   });
 
@@ -565,6 +593,10 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
       expect(res._json).toMatchObject({ job: JOB, error: 'Internal error' });
       expect(mockQuery).not.toHaveBeenCalled();
       expect(mockSql).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron rollup-ws-gex-strike-expiry threw Error',
+        cronHealthEvent('rollup-ws-gex-strike-expiry', 'cron-exception'),
+      );
     });
   });
 

@@ -11,7 +11,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const {
   mockRedisGet,
@@ -329,6 +329,10 @@ describe('cron schwab-reauth-reminder', () => {
         }),
       );
       expect(bodyOf(res).status).toBe('error');
+      expect(mockSentry.captureMessage).toHaveBeenCalledWith(
+        'Cron schwab-reauth-reminder returned status error',
+        cronHealthEvent('schwab-reauth-reminder', 'cron-status-error'),
+      );
     });
 
     it('every send failed: releases the claim, captures, reports error', async () => {
@@ -346,6 +350,10 @@ describe('cron schwab-reauth-reminder', () => {
         }),
       );
       expect(bodyOf(res).status).toBe('error');
+      expect(mockSentry.captureMessage).toHaveBeenCalledWith(
+        'Cron schwab-reauth-reminder returned status error',
+        cronHealthEvent('schwab-reauth-reminder', 'cron-status-error'),
+      );
     });
 
     it('every subscription expired (410/404): releases the claim and says so', async () => {
@@ -365,6 +373,10 @@ describe('cron schwab-reauth-reminder', () => {
         }),
       );
       expect(bodyOf(res).status).toBe('error');
+      expect(mockSentry.captureMessage).toHaveBeenCalledWith(
+        'Cron schwab-reauth-reminder returned status error',
+        cronHealthEvent('schwab-reauth-reminder', 'cron-status-error'),
+      );
     });
 
     it('send throws (push_subscriptions read rejected): releases the claim, 500, captured', async () => {
@@ -381,6 +393,10 @@ describe('cron schwab-reauth-reminder', () => {
       );
       expect(mockSentry.captureException).toHaveBeenCalledWith(err);
       expect(res._status).toBe(500);
+      expect(mockSentry.captureMessage).toHaveBeenCalledWith(
+        'Cron schwab-reauth-reminder threw Error',
+        cronHealthEvent('schwab-reauth-reminder', 'cron-exception'),
+      );
     });
 
     it('a failed claim release is captured (the reminder is then not retried)', async () => {
@@ -397,6 +413,10 @@ describe('cron schwab-reauth-reminder', () => {
         expect.stringContaining('claim release failed'),
       );
       expect(bodyOf(res).status).toBe('error');
+      expect(mockSentry.captureMessage).toHaveBeenCalledWith(
+        'Cron schwab-reauth-reminder returned status error',
+        cronHealthEvent('schwab-reauth-reminder', 'cron-status-error'),
+      );
     });
 
     it('Redis down on the status read: no claim, no push, captured, error', async () => {
@@ -411,6 +431,10 @@ describe('cron schwab-reauth-reminder', () => {
         expect.objectContaining({ level: 'warning' }),
       );
       expect(bodyOf(res).status).toBe('error');
+      expect(mockSentry.captureMessage).toHaveBeenCalledWith(
+        'Cron schwab-reauth-reminder returned status error',
+        cronHealthEvent('schwab-reauth-reminder', 'cron-status-error'),
+      );
     });
 
     it('malformed token record: no claim, no push, captured, error', async () => {
@@ -425,6 +449,10 @@ describe('cron schwab-reauth-reminder', () => {
         expect.anything(),
       );
       expect(bodyOf(res).status).toBe('error');
+      expect(mockSentry.captureMessage).toHaveBeenCalledWith(
+        'Cron schwab-reauth-reminder returned status error',
+        cronHealthEvent('schwab-reauth-reminder', 'cron-status-error'),
+      );
     });
 
     it('Redis down on the claim: fails closed (no push), 500, captured', async () => {
@@ -437,6 +465,10 @@ describe('cron schwab-reauth-reminder', () => {
       expect(mockSendPush).not.toHaveBeenCalled();
       expect(mockSentry.captureException).toHaveBeenCalledWith(err);
       expect(res._status).toBe(500);
+      expect(mockSentry.captureMessage).toHaveBeenCalledWith(
+        'Cron schwab-reauth-reminder threw Error',
+        cronHealthEvent('schwab-reauth-reminder', 'cron-exception'),
+      );
     });
   });
 });

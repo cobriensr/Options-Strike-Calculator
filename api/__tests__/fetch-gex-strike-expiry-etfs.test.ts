@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockQuery = vi.fn();
@@ -265,6 +265,10 @@ describe('fetch-gex-strike-expiry-etfs handler', () => {
     );
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-gex-strike-expiry-etfs could not start: responded 500',
+      cronHealthEvent('fetch-gex-strike-expiry-etfs', 'cron-guard-failed'),
+    );
   });
 
   // ── Happy path: all tickers succeed ─────────────────────
@@ -444,6 +448,10 @@ describe('fetch-gex-strike-expiry-etfs handler', () => {
     const body = res._json as { failureCount: number };
     expect(body.failureCount).toBe(3);
     expect(Sentry.captureException).toHaveBeenCalledTimes(3);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-gex-strike-expiry-etfs returned status error',
+      cronHealthEvent('fetch-gex-strike-expiry-etfs', 'cron-status-error'),
+    );
   });
 
   // ── Empty UW response ────────────────────────────────────
@@ -945,6 +953,10 @@ describe('fetch-gex-strike-expiry-etfs handler', () => {
       failureCount: 3,
     });
     expect(Sentry.captureException).toHaveBeenCalledTimes(3);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-gex-strike-expiry-etfs returned status error',
+      cronHealthEvent('fetch-gex-strike-expiry-etfs', 'cron-status-error'),
+    );
   });
 
   // ── Min strike / max strike in UW call ──────────────────

@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 const { mockSql, mockSentryMessage, mockSentryException } = vi.hoisted(() => ({
   mockSql: vi.fn().mockResolvedValue([]),
@@ -182,6 +187,10 @@ describe('populate-periscope-from-gexbot handler', () => {
         fingerprint: ['populate-periscope-from-gexbot', 'panels-failed'],
       }),
     );
+    expect(mockSentryMessage).toHaveBeenCalledWith(
+      'Cron populate-periscope-from-gexbot returned status error',
+      cronHealthEvent('populate-periscope-from-gexbot', 'cron-status-error'),
+    );
   });
 
   it('still warns on an all-panels miss mid-session (11:00 ET)', async () => {
@@ -196,7 +205,16 @@ describe('populate-periscope-from-gexbot handler', () => {
 
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({ status: 'error', panelsWritten: 0 });
-    expect(mockSentryMessage).toHaveBeenCalledTimes(1);
+    // The cron's one warning, plus the wrapper's cron_health event for the
+    // returned error.
+    const calls = mockSentryMessage.mock.calls;
+    expect(calls.filter((c) => !isCronHealthCall(c))).toHaveLength(1);
+    expect(calls.filter(isCronHealthCall)).toEqual([
+      [
+        'Cron populate-periscope-from-gexbot returned status error',
+        cronHealthEvent('populate-periscope-from-gexbot', 'cron-status-error'),
+      ],
+    ]);
     expect(mockSentryMessage).toHaveBeenCalledWith(
       'populate-periscope-from-gexbot: 3 panel(s) failed',
       expect.objectContaining({
@@ -255,6 +273,10 @@ describe('populate-periscope-from-gexbot handler', () => {
     expect(res._status).toBe(500);
     expect(mockSentryException).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'neon: connection terminated' }),
+    );
+    expect(mockSentryMessage).toHaveBeenCalledWith(
+      'Cron populate-periscope-from-gexbot threw Error',
+      cronHealthEvent('populate-periscope-from-gexbot', 'cron-exception'),
     );
   });
 
@@ -471,6 +493,10 @@ describe('populate-periscope-from-gexbot handler', () => {
     expect(mockSentryMessage).toHaveBeenCalledWith(
       'populate-periscope-from-gexbot: 3 panel(s) failed',
       expect.objectContaining({ level: 'warning' }),
+    );
+    expect(mockSentryMessage).toHaveBeenCalledWith(
+      'Cron populate-periscope-from-gexbot returned status error',
+      cronHealthEvent('populate-periscope-from-gexbot', 'cron-status-error'),
     );
   });
 

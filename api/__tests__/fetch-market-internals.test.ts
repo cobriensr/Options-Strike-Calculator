@@ -11,7 +11,12 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn() as ReturnType<typeof vi.fn> & {
@@ -38,7 +43,11 @@ vi.mock('../_lib/sentry.js', () => ({
     captureException: vi.fn(),
     captureMessage: vi.fn(),
   },
-  metrics: { increment: vi.fn() },
+  metrics: {
+    increment: vi.fn(),
+    cronDeadlineBudget: vi.fn(),
+    cronDeadlineMissing: vi.fn(),
+  },
 }));
 
 vi.mock('../_lib/schwab-fetch.js', () => ({
@@ -240,6 +249,17 @@ const messages = () =>
   vi.mocked(Sentry.captureMessage).mock.calls as unknown as Array<
     [string, { level: string; tags: Record<string, string>; extra: unknown }]
   >;
+
+/** The wrapper files one cron_health event for a run that returns error. */
+function expectStatusErrorEvent() {
+  expect(
+    vi.mocked(Sentry.captureMessage).mock.calls.filter(isCronHealthCall),
+  ).toHaveLength(1);
+  expect(Sentry.captureMessage).toHaveBeenCalledWith(
+    'Cron fetch-market-internals returned status error',
+    cronHealthEvent('fetch-market-internals', 'cron-status-error'),
+  );
+}
 
 describe('fetch-market-internals (post-close settle)', () => {
   const originalEnv = process.env;
@@ -822,6 +842,7 @@ describe('fetch-market-internals (post-close settle)', () => {
         'fetch-market-internals',
         expect.objectContaining({ status: 'error' }),
       );
+      expectStatusErrorEvent();
     },
   );
 
@@ -842,8 +863,10 @@ describe('fetch-market-internals (post-close settle)', () => {
     expect(out.results.map((r) => r.failure)).toEqual(
       SYMBOLS.map(() => 'schwab_logged_out'),
     );
-    // A lapsed login is an expected state: the 'error' check-in is the alert.
+    // A lapsed login is an expected state: the 'error' check-in is the alert,
+    // with the wrapper's one cron_health event beside it.
     expect(Sentry.captureException).not.toHaveBeenCalled();
+    expectStatusErrorEvent();
     expect(writes).toEqual([]);
   });
 
@@ -992,6 +1015,7 @@ describe('fetch-market-internals (post-close settle)', () => {
         SYMBOLS.map(() => kind),
       );
       expect(Sentry.captureException).toHaveBeenCalledTimes(4);
+      expectStatusErrorEvent();
       expect(writes).toEqual([]);
     },
   );
@@ -1036,6 +1060,10 @@ describe('fetch-market-internals (post-close settle)', () => {
     expect(vi.mocked(Sentry.captureException).mock.calls[0]![0]).toMatchObject({
       message: 'connection lost',
     });
+    // A partial run files no cron_health event.
+    expect(
+      vi.mocked(Sentry.captureMessage).mock.calls.filter(isCronHealthCall),
+    ).toEqual([]);
   });
 
   it('every write rejected: status error, not success', async () => {
@@ -1049,6 +1077,7 @@ describe('fetch-market-internals (post-close settle)', () => {
       expect.objectContaining({ status: 'error' }),
     );
     expect(Sentry.captureException).toHaveBeenCalledTimes(4);
+    expectStatusErrorEvent();
   });
 
   it('a write failure does not hide a session problem found before it', async () => {
@@ -1068,6 +1097,10 @@ describe('fetch-market-internals (post-close settle)', () => {
         bars: 0,
       }),
     ]);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-market-internals returned status error',
+      cronHealthEvent('fetch-market-internals', 'cron-status-error'),
+    );
   });
 
   // ── The per-symbol quality alert ───────────────────────────
@@ -1151,6 +1184,10 @@ describe('fetch-market-internals (post-close settle)', () => {
     expect(messages().some(([, o]) => o.tags.stage === 'symbol_all_zero')).toBe(
       true,
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-market-internals returned status error',
+      cronHealthEvent('fetch-market-internals', 'cron-status-error'),
+    );
   });
 
   // ── Sentry cron monitor (withCronInstrumentation) ──────────
@@ -1229,6 +1266,7 @@ describe('fetch-market-internals (post-close settle)', () => {
       expect((res._json as Body).status).toBe('error');
       const calls = await checkIns(2);
       expect(calls.map((c) => c.body.status)).toEqual(['in_progress', 'error']);
+      expectStatusErrorEvent();
     });
 
     it('sends no check-in for a request without the cron bearer', async () => {

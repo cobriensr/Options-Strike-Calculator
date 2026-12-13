@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn() as ReturnType<typeof vi.fn> & {
@@ -456,6 +456,10 @@ describe('fetch-flow-alerts handler', () => {
       { err: blip, fetched: 1, insertable: 1 },
       'fetch-flow-alerts batch insert failed',
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-flow-alerts returned status error',
+      cronHealthEvent('fetch-flow-alerts', 'cron-status-error'),
+    );
   });
 
   // ── Upstream failure (R4) ──────────────────────────────────
@@ -478,6 +482,10 @@ describe('fetch-flow-alerts handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledWith(outage);
     expect(mockTransaction).not.toHaveBeenCalled();
     expect(mockTxn).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-flow-alerts threw Error',
+      cronHealthEvent('fetch-flow-alerts', 'cron-exception'),
+    );
   });
 
   // ── The MAX(created_at) read ───────────────────────────────

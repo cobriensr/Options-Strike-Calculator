@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { cronHealthEvent, mockRequest, mockResponse } from './helpers';
 
 // `unsafe` is the Neon client's raw-SQL splice: the snapshot read puts the
 // shared trust columns into its template with it. The stub returns the text,
@@ -489,6 +489,10 @@ describe('build-features handler', () => {
     });
     expect(mockCaptureException).toHaveBeenCalledTimes(2);
     expect(mockCaptureException).toHaveBeenCalledWith(neonDown);
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron build-features returned status error',
+      cronHealthEvent('build-features', 'cron-status-error'),
+    );
   });
 
   it('a run with no dates to process reports success, not error', async () => {
@@ -531,6 +535,10 @@ describe('build-features handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron build-features threw Error',
+      cronHealthEvent('build-features', 'cron-exception'),
+    );
   });
 
   // ── Invalid date filtering ────────────────────────────────
@@ -843,6 +851,10 @@ describe('build-features handler', () => {
     expect(featureUpserts()).toHaveLength(0);
     expect(mockCaptureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'snapshot read failed' }),
+    );
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron build-features returned status error',
+      cronHealthEvent('build-features', 'cron-status-error'),
     );
   });
 
@@ -1331,7 +1343,14 @@ describe('build-features handler', () => {
       expect(mockCaptureException).toHaveBeenCalledWith(
         expect.objectContaining({ message: 'write failed' }),
       );
-      expect(mockCaptureMessage).not.toHaveBeenCalled();
+      // No no-pick warning: the only message is the wrapper's cron_health
+      // event for the returned error.
+      expect(mockCaptureMessage.mock.calls).toEqual([
+        [
+          'Cron build-features returned status error',
+          cronHealthEvent('build-features', 'cron-status-error'),
+        ],
+      ]);
     });
   });
 
@@ -3153,6 +3172,10 @@ describe('build-features handler', () => {
       expect(mockCaptureException).toHaveBeenCalledTimes(2);
       expect(mockCaptureException).toHaveBeenCalledWith(readFailure);
       expect(mockCaptureException).toHaveBeenCalledWith(writeFailure);
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        'Cron build-features returned status error',
+        cronHealthEvent('build-features', 'cron-status-error'),
+      );
     });
 
     it('does not lift an error to partial: a failed read, then a failed labels write, is error', async () => {
@@ -3173,6 +3196,10 @@ describe('build-features handler', () => {
       });
       expect(mockCaptureException).toHaveBeenCalledWith(readFailure);
       expect(mockCaptureException).toHaveBeenCalledWith(labelsFailure);
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        'Cron build-features returned status error',
+        cronHealthEvent('build-features', 'cron-status-error'),
+      );
     });
 
     it('counts a rejected INSERT that carries an overwrite as an error, and captures it', async () => {
@@ -3199,6 +3226,10 @@ describe('build-features handler', () => {
       });
       expect(mockCaptureException).toHaveBeenCalledTimes(1);
       expect(mockCaptureException).toHaveBeenCalledWith(failure);
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        'Cron build-features returned status error',
+        cronHealthEvent('build-features', 'cron-status-error'),
+      );
     });
 
     it('counts a bad overwrite name (a TypeError) as an error, and sends no INSERT', async () => {
@@ -3220,6 +3251,10 @@ describe('build-features handler', () => {
       const [captured] = mockCaptureException.mock.calls[0]!;
       expect(captured).toBeInstanceOf(TypeError);
       expect((captured as TypeError).message).toContain('"not_a_column"');
+      expect(mockCaptureMessage).toHaveBeenCalledWith(
+        'Cron build-features returned status error',
+        cronHealthEvent('build-features', 'cron-status-error'),
+      );
     });
 
     it('lists only the kept dates, and overwrites only the others, over several dates', async () => {

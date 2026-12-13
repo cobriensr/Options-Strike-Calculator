@@ -16,7 +16,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn().mockResolvedValue([]) as ReturnType<typeof vi.fn> & {
@@ -164,6 +164,10 @@ describe('reconcile-zero-dte-greek-flow handler', () => {
     const res = await runCron();
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron reconcile-zero-dte-greek-flow could not start: responded 500',
+      cronHealthEvent('reconcile-zero-dte-greek-flow', 'cron-guard-failed'),
+    );
   });
 
   it.each([
@@ -398,6 +402,10 @@ describe('reconcile-zero-dte-greek-flow handler', () => {
         }),
       }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron reconcile-zero-dte-greek-flow returned status error',
+      cronHealthEvent('reconcile-zero-dte-greek-flow', 'cron-status-error'),
+    );
   });
 
   // ── An empty session after the close is a failed run ──────
@@ -444,6 +452,10 @@ describe('reconcile-zero-dte-greek-flow handler', () => {
       expect(metrics.increment).toHaveBeenCalledWith(
         'reconcile_zero_dte_greek_flow.no_rows_today',
       );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron reconcile-zero-dte-greek-flow returned status error',
+        cronHealthEvent('reconcile-zero-dte-greek-flow', 'cron-status-error'),
+      );
     },
   );
 
@@ -489,6 +501,10 @@ describe('reconcile-zero-dte-greek-flow handler', () => {
       expect.objectContaining({ status: 'error' }),
     );
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron reconcile-zero-dte-greek-flow threw Error',
+      cronHealthEvent('reconcile-zero-dte-greek-flow', 'cron-exception'),
+    );
   });
 
   it('returns 500 and captures the error when fetch throws', async () => {
@@ -502,6 +518,10 @@ describe('reconcile-zero-dte-greek-flow handler', () => {
     expect(reportCronRun).toHaveBeenCalledWith(
       'reconcile-zero-dte-greek-flow',
       expect.objectContaining({ status: 'error', message: 'Network error' }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron reconcile-zero-dte-greek-flow threw Error',
+      cronHealthEvent('reconcile-zero-dte-greek-flow', 'cron-exception'),
     );
   });
 
@@ -529,6 +549,10 @@ describe('reconcile-zero-dte-greek-flow handler', () => {
       expect.objectContaining({ status: 'error' }),
     );
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron reconcile-zero-dte-greek-flow threw SyntaxError',
+      cronHealthEvent('reconcile-zero-dte-greek-flow', 'cron-exception'),
+    );
   });
 
   it.each([
@@ -558,6 +582,10 @@ describe('reconcile-zero-dte-greek-flow handler', () => {
         expect.objectContaining({ status: 'error' }),
       );
       expect(mockTransaction).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron reconcile-zero-dte-greek-flow threw Error',
+        cronHealthEvent('reconcile-zero-dte-greek-flow', 'cron-exception'),
+      );
     },
   );
 
@@ -587,6 +615,10 @@ describe('reconcile-zero-dte-greek-flow handler', () => {
       'reconcile-zero-dte-greek-flow',
       expect.objectContaining({ status: 'success' }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron reconcile-zero-dte-greek-flow threw Error',
+      cronHealthEvent('reconcile-zero-dte-greek-flow', 'cron-exception'),
+    );
   });
 
   it('a rejected data quality query fails the run too', async () => {
@@ -604,6 +636,10 @@ describe('reconcile-zero-dte-greek-flow handler', () => {
         status: 'error',
         message: 'DB connection lost',
       }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron reconcile-zero-dte-greek-flow threw Error',
+      cronHealthEvent('reconcile-zero-dte-greek-flow', 'cron-exception'),
     );
   });
 

@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 // ── Mocks ─────────────────────────────────────────────────────
 
@@ -57,6 +62,37 @@ vi.mock('../_lib/api-helpers.js', () => ({
 
 import handler from '../cron/check-cone-breach.js';
 import { Sentry } from '../_lib/sentry.js';
+
+const JOB = 'check-cone-breach';
+
+/** The cron_health events the wrapper filed for this run. */
+const healthEvents = () =>
+  vi.mocked(Sentry.captureMessage).mock.calls.filter(isCronHealthCall);
+
+/**
+ * A returned `error` carries one cron warning, plus the wrapper's one
+ * cron_health event.
+ */
+function expectOneWarningAndHealthEvent() {
+  expect(
+    vi
+      .mocked(Sentry.captureMessage)
+      .mock.calls.filter((c) => !isCronHealthCall(c)),
+  ).toHaveLength(1);
+  expect(healthEvents()).toEqual([
+    [
+      `Cron ${JOB} returned status error`,
+      cronHealthEvent(JOB, 'cron-status-error'),
+    ],
+  ]);
+}
+
+/** A throw gets one cron_health event from the wrapper. */
+function expectExceptionEvent() {
+  expect(healthEvents()).toEqual([
+    [`Cron ${JOB} threw Error`, cronHealthEvent(JOB, 'cron-exception')],
+  ]);
+}
 
 // ── Fixtures ──────────────────────────────────────────────────
 
@@ -345,6 +381,7 @@ describe('check-cone-breach handler', () => {
       error: 'Internal error',
     });
     expect(Sentry.captureException).toHaveBeenCalledWith(insertError);
+    expectExceptionEvent();
   });
 
   it('surfaces a failed bar SELECT as a 500 with a captured exception', async () => {
@@ -358,6 +395,7 @@ describe('check-cone-breach handler', () => {
     expect(mockSql).toHaveBeenCalledTimes(2);
     expect(res._status).toBe(500);
     expect(Sentry.captureException).toHaveBeenCalledWith(readError);
+    expectExceptionEvent();
   });
 
   // ── Idempotency ───────────────────────────────────────────
@@ -429,7 +467,7 @@ describe('check-cone-breach handler', () => {
     });
     // Exits before the bar read; nothing is written.
     expect(mockSql).toHaveBeenCalledTimes(1);
-    expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+    expectOneWarningAndHealthEvent();
     expect(Sentry.captureMessage).toHaveBeenCalledWith(
       'check-cone-breach: cone bounds unparseable',
       expect.objectContaining({
@@ -462,7 +500,7 @@ describe('check-cone-breach handler', () => {
       });
       // Exits before the bar read; nothing is written.
       expect(mockSql).toHaveBeenCalledTimes(1);
-      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      expectOneWarningAndHealthEvent();
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         'check-cone-breach: cone bounds unparseable',
         expect.objectContaining({
@@ -488,7 +526,7 @@ describe('check-cone-breach handler', () => {
       reason: 'calc_time_unparseable',
     });
     expect(mockSql).toHaveBeenCalledTimes(1);
-    expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+    expectOneWarningAndHealthEvent();
     expect(Sentry.captureMessage).toHaveBeenCalledWith(
       'check-cone-breach: cone calc_time unparseable',
       expect.objectContaining({
@@ -510,7 +548,7 @@ describe('check-cone-breach handler', () => {
       status: 'error',
       reason: 'cone_bounds_unparseable',
     });
-    expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+    expectOneWarningAndHealthEvent();
     // The reason alone would not show which warning went out.
     expect(Sentry.captureMessage).toHaveBeenCalledWith(
       'check-cone-breach: cone bounds unparseable',
@@ -533,7 +571,7 @@ describe('check-cone-breach handler', () => {
     });
     // Cone + bar SELECTs only; no INSERT.
     expect(mockSql).toHaveBeenCalledTimes(2);
-    expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+    expectOneWarningAndHealthEvent();
     expect(Sentry.captureMessage).toHaveBeenCalledWith(
       'check-cone-breach: SPX close unparseable',
       expect.objectContaining({

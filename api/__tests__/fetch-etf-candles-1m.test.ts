@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 // The handler issues ONE tagged-template SELECT (the per-ticker high-water
 // mark) and writes through the real bulkUpsert, which calls `sql.query()`
@@ -279,6 +279,10 @@ describe('fetch-etf-candles-1m handler', () => {
     await handler(req, res);
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-etf-candles-1m could not start: responded 500',
+      cronHealthEvent('fetch-etf-candles-1m', 'cron-guard-failed'),
+    );
   });
 
   // ── Happy path ────────────────────────────────────────────
@@ -362,6 +366,10 @@ describe('fetch-etf-candles-1m handler', () => {
     );
     expect(mockQuery).not.toHaveBeenCalled();
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-etf-candles-1m returned status error',
+      cronHealthEvent('fetch-etf-candles-1m', 'cron-status-error'),
+    );
   });
 
   it('empty UW payload for SPY only → status partial, QQQ still stored', async () => {
@@ -631,6 +639,10 @@ describe('fetch-etf-candles-1m handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledWith(neonDown);
     expect(mockUwFetch).not.toHaveBeenCalled();
     expect(mockQuery).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-etf-candles-1m threw Error',
+      cronHealthEvent('fetch-etf-candles-1m', 'cron-exception'),
+    );
   });
 
   it('SPY insert rejects → status partial, QQQ still stored, one Sentry event', async () => {
@@ -718,6 +730,10 @@ describe('fetch-etf-candles-1m handler', () => {
       .mocked(metrics.increment)
       .mock.calls.filter(([m]) => m === 'fetch_etf_candles_1m.store_error');
     expect(storeErrors).toHaveLength(2);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-etf-candles-1m returned status error',
+      cronHealthEvent('fetch-etf-candles-1m', 'cron-status-error'),
+    );
   });
 
   // ── UW API errors → per-leg isolation (BE-CRON-H4) ────────
@@ -778,6 +794,10 @@ describe('fetch-etf-candles-1m handler', () => {
     );
     expect(mockQuery).not.toHaveBeenCalled();
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-etf-candles-1m returned status error',
+      cronHealthEvent('fetch-etf-candles-1m', 'cron-status-error'),
+    );
   });
 
   // ── Status derivation regression (BE-CRON #8) ─────────────

@@ -14,7 +14,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn().mockResolvedValue([]) as ReturnType<typeof vi.fn> & {
@@ -248,6 +248,10 @@ describe('fetch-greek-flow handler', () => {
     const res = await runCron();
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-flow could not start: responded 500',
+      cronHealthEvent('fetch-greek-flow', 'cron-guard-failed'),
+    );
   });
 
   // ── Happy path and value mapping ──────────────────────────
@@ -1027,6 +1031,10 @@ describe('fetch-greek-flow handler', () => {
       expect.objectContaining({ status: 'error' }),
     );
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-flow threw Error',
+      cronHealthEvent('fetch-greek-flow', 'cron-exception'),
+    );
   });
 
   it('returns 500 and captures the error when fetch throws (network error)', async () => {
@@ -1043,6 +1051,10 @@ describe('fetch-greek-flow handler', () => {
     expect(reportCronRun).toHaveBeenCalledWith(
       'fetch-greek-flow',
       expect.objectContaining({ status: 'error', message: 'Network error' }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-flow threw Error',
+      cronHealthEvent('fetch-greek-flow', 'cron-exception'),
     );
   });
 
@@ -1068,6 +1080,10 @@ describe('fetch-greek-flow handler', () => {
       expect.objectContaining({ status: 'error' }),
     );
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-flow threw SyntaxError',
+      cronHealthEvent('fetch-greek-flow', 'cron-exception'),
+    );
   });
 
   it.each([
@@ -1098,6 +1114,10 @@ describe('fetch-greek-flow handler', () => {
         expect.objectContaining({ status: 'error' }),
       );
       expect(mockTransaction).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron fetch-greek-flow threw Error',
+        cronHealthEvent('fetch-greek-flow', 'cron-exception'),
+      );
     },
   );
 
@@ -1117,6 +1137,10 @@ describe('fetch-greek-flow handler', () => {
       }),
     );
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-flow threw Error',
+      cronHealthEvent('fetch-greek-flow', 'cron-exception'),
+    );
   });
 
   it('a rejected batch upsert is a failed run, captured by name and reported as error, never success (R4)', async () => {
@@ -1156,6 +1180,10 @@ describe('fetch-greek-flow handler', () => {
     expect(metrics.increment).not.toHaveBeenCalledWith(
       'fetch_greek_flow.store_error',
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-flow threw Error',
+      cronHealthEvent('fetch-greek-flow', 'cron-exception'),
+    );
   });
 
   it('a rejected data quality query is a failed run too', async () => {
@@ -1175,6 +1203,10 @@ describe('fetch-greek-flow handler', () => {
         status: 'error',
         message: 'DB connection lost',
       }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-flow threw Error',
+      cronHealthEvent('fetch-greek-flow', 'cron-exception'),
     );
   });
 

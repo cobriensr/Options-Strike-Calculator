@@ -9,7 +9,7 @@ import {
   afterEach,
   type MockInstance,
 } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { cronHealthEvent, mockRequest, mockResponse } from './helpers';
 
 // Use vi.hoisted so mocks are available when vi.mock factories run (hoisted above imports)
 const mockSaveOutcome = vi.hoisted(() => vi.fn());
@@ -868,7 +868,14 @@ describe('fetch-outcomes handler', () => {
       expect(mockCaptureException).toHaveBeenCalledWith(
         expect.objectContaining({ message: 'DB connection lost' }),
       );
-      expect(mockCaptureMessage).not.toHaveBeenCalled();
+      // No $VIX3M warning: the only message is the wrapper's cron_health
+      // event for the throw.
+      expect(mockCaptureMessage.mock.calls).toEqual([
+        [
+          'Cron fetch-outcomes threw Error',
+          cronHealthEvent('fetch-outcomes', 'cron-exception'),
+        ],
+      ]);
     });
   });
 
@@ -1319,6 +1326,10 @@ describe('fetch-outcomes handler', () => {
     expect(res._status).toBe(502);
     expect(res._json).toEqual({ error: 'Schwab API down' });
     expect(mockSaveOutcome).not.toHaveBeenCalled();
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron fetch-outcomes threw UpstreamFetchError',
+      cronHealthEvent('fetch-outcomes', 'cron-exception'),
+    );
   });
 
   it('skips quietly (200, skipped, no capture) when Schwab is logged out', async () => {
@@ -1372,6 +1383,10 @@ describe('fetch-outcomes handler', () => {
     expect(res._status).toBe(502);
     expect(res._json).toEqual({ error: `[${code}] boom` });
     expect(mockCaptureException).toHaveBeenCalledTimes(1);
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron fetch-outcomes threw UpstreamFetchError',
+      cronHealthEvent('fetch-outcomes', 'cron-exception'),
+    );
   });
 
   it('returns 200 with skipped when no candles found for today', async () => {
@@ -1449,6 +1464,10 @@ describe('fetch-outcomes handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron fetch-outcomes threw Error',
+      cronHealthEvent('fetch-outcomes', 'cron-exception'),
+    );
   });
 
   // ── Backfill mode ─────────────────────────────────────────

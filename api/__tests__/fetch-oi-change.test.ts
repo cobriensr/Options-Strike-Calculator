@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { cronHealthEvent, mockRequest, mockResponse } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn().mockResolvedValue([]) as ReturnType<typeof vi.fn> & {
@@ -15,7 +15,11 @@ vi.mock('../_lib/db.js', () => ({
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
-  Sentry: { setTag: vi.fn(), captureException: vi.fn() },
+  Sentry: {
+    setTag: vi.fn(),
+    captureException: vi.fn(),
+    captureMessage: vi.fn(),
+  },
 }));
 
 vi.mock('../_lib/logger.js', () => ({
@@ -426,6 +430,11 @@ describe('fetch-oi-change cron handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledWith(err);
     expect(Sentry.setTag).toHaveBeenCalledWith('cron.job', 'fetch-oi-change');
     expect(logger.error).toHaveBeenCalled();
+    // The wrapper's cron_health event for the failed run.
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-oi-change threw Error',
+      cronHealthEvent('fetch-oi-change', 'cron-exception'),
+    );
   });
 
   it('reports status error, not success, when the insert transaction aborts (stored:0/skipped:all)', async () => {
@@ -452,6 +461,12 @@ describe('fetch-oi-change cron handler', () => {
       expect.objectContaining({ err: expect.any(Error) }),
       'Batch oi_changes insert failed',
     );
+    // The returned error files the wrapper's cron_health event.
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-oi-change returned status error',
+      cronHealthEvent('fetch-oi-change', 'cron-status-error'),
+    );
   });
 
   it('returns 500 on DB read error (existing count check)', async () => {
@@ -463,5 +478,9 @@ describe('fetch-oi-change cron handler', () => {
     expect(res._status).toBe(500);
     expect(Sentry.captureException).toHaveBeenCalled();
     expect(logger.error).toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-oi-change threw Error',
+      cronHealthEvent('fetch-oi-change', 'cron-exception'),
+    );
   });
 });

@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn().mockResolvedValue([]) as ReturnType<typeof vi.fn> & {
@@ -289,6 +289,10 @@ describe('fetch-strike-all handler', () => {
     await handler(cronRequest(), res);
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-all responded 500',
+      cronHealthEvent('fetch-strike-all', 'cron-status-error'),
+    );
   });
 
   // ── Happy path ────────────────────────────────────────────
@@ -442,6 +446,10 @@ describe('fetch-strike-all handler', () => {
       }),
     );
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-all responded 500',
+      cronHealthEvent('fetch-strike-all', 'cron-status-error'),
+    );
   });
 
   it('stores the helper spot as price, not the strike rows own price', async () => {
@@ -667,6 +675,10 @@ describe('fetch-strike-all handler', () => {
       // It never guessed a window from a strike row.
       expect(strikeCalls(fetchMock)).toHaveLength(0);
       expect(mockTransaction).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron fetch-strike-all responded 500',
+        cronHealthEvent('fetch-strike-all', 'cron-status-error'),
+      );
     },
   );
 
@@ -694,6 +706,10 @@ describe('fetch-strike-all handler', () => {
       }),
     );
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-all responded 500',
+      cronHealthEvent('fetch-strike-all', 'cron-status-error'),
+    );
   });
 
   it('returns 500 when fetch throws (network error)', async () => {
@@ -710,6 +726,10 @@ describe('fetch-strike-all handler', () => {
     expect(res._json).toMatchObject({ error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'Network error' }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-all responded 500',
+      cronHealthEvent('fetch-strike-all', 'cron-status-error'),
     );
   });
 
@@ -736,6 +756,10 @@ describe('fetch-strike-all handler', () => {
       expect(res._json).toMatchObject({ error: 'Internal error' });
       expect(Sentry.captureException).toHaveBeenCalledWith(parseError);
       expect(mockTransaction).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron fetch-strike-all responded 500',
+        cronHealthEvent('fetch-strike-all', 'cron-status-error'),
+      );
     },
   );
 
@@ -757,6 +781,10 @@ describe('fetch-strike-all handler', () => {
     );
     // Page 0 alone is never written as if it were the whole ladder.
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-all responded 500',
+      cronHealthEvent('fetch-strike-all', 'cron-status-error'),
+    );
   });
 
   it('is a 500, not a success, when the batch insert is rejected', async () => {
@@ -776,6 +804,10 @@ describe('fetch-strike-all handler', () => {
       'fetch-strike-all',
       expect.objectContaining({ status: 'ok' }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-all responded 500',
+      cronHealthEvent('fetch-strike-all', 'cron-status-error'),
+    );
   });
 
   it('is a 500 naming the payload when no strike row has a parseable time', async () => {
@@ -792,6 +824,10 @@ describe('fetch-strike-all handler', () => {
       }),
     );
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-all responded 500',
+      cronHealthEvent('fetch-strike-all', 'cron-status-error'),
+    );
   });
 
   // ── Data quality check conditional ────────────────────────

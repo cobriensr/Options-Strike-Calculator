@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockSql = vi.fn().mockResolvedValue([]);
 
@@ -231,6 +231,10 @@ describe('fetch-spot-gex handler', () => {
     await handler(req, res);
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-spot-gex could not start: responded 500',
+      cronHealthEvent('fetch-spot-gex', 'cron-guard-failed'),
+    );
   });
 
   // ── Happy path ────────────────────────────────────────────
@@ -386,6 +390,10 @@ describe('fetch-spot-gex handler', () => {
 
     expect(res._status).toBe(500);
     expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-spot-gex threw Error',
+      cronHealthEvent('fetch-spot-gex', 'cron-exception'),
+    );
   });
 
   // ── An empty answer is not a clean run (R4) ────────────────
@@ -485,6 +493,10 @@ describe('fetch-spot-gex handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-spot-gex threw Error',
+      cronHealthEvent('fetch-spot-gex', 'cron-exception'),
+    );
   });
 
   it('returns 500 when API returns 429', async () => {
@@ -507,6 +519,10 @@ describe('fetch-spot-gex handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-spot-gex threw TypeError',
+      cronHealthEvent('fetch-spot-gex', 'cron-exception'),
+    );
   });
 
   it('returns 500 when fetch throws', async () => {
@@ -525,6 +541,10 @@ describe('fetch-spot-gex handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-spot-gex threw Error',
+      cronHealthEvent('fetch-spot-gex', 'cron-exception'),
+    );
   });
 
   it('returns 500 when DB insert throws', async () => {
@@ -543,6 +563,10 @@ describe('fetch-spot-gex handler', () => {
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-spot-gex threw Error',
+      cronHealthEvent('fetch-spot-gex', 'cron-exception'),
+    );
   });
 
   it('returns 500 with the parse error captured when UW answers 2xx but the body is not JSON', async () => {
@@ -563,6 +587,10 @@ describe('fetch-spot-gex handler', () => {
     expect(res._json).toMatchObject({ error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalledWith(parseError);
     expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-spot-gex threw SyntaxError',
+      cronHealthEvent('fetch-spot-gex', 'cron-exception'),
+    );
   });
 
   // ── R-zero (F14): all-zero rows are not stored ─────────────

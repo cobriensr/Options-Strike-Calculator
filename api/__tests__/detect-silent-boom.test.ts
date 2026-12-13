@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 import type { AnchorLegs, AnchorRequest } from '../_lib/anchor-legs.js';
 import type { SpreadLeg } from '../../src/types/spread-legs.js';
 import { MULTI_LEG_TRADE_CODES } from '../_lib/multileg-codes.js';
@@ -1906,6 +1906,10 @@ describe('detect-silent-boom handler', () => {
         anchorLookupFailures: 1,
       });
       expect(anchorFailedCaptures()).toHaveLength(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron detect-silent-boom returned status error',
+        cronHealthEvent('detect-silent-boom', 'cron-status-error'),
+      );
     });
 
     it('fails the run when the alert INSERT rejects, e.g. before migration #197 adds the anchor columns', async () => {
@@ -1936,6 +1940,10 @@ describe('detect-silent-boom handler', () => {
       // The anchor lookup itself succeeded, so nothing is blamed on it.
       expect(mockLookupAnchorLegs).toHaveBeenCalledTimes(1);
       expect(anchorFailedCaptures()).toHaveLength(0);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron detect-silent-boom threw Error',
+        cronHealthEvent('detect-silent-boom', 'cron-exception'),
+      );
     });
   });
 
@@ -2737,6 +2745,10 @@ describe('detect-silent-boom handler', () => {
     // (FIX #2 in cron-instrumentation maps it). Asserted here at the
     // result level — the wrapper mapping is covered in its own suite.
     expect((res._json as { status: string }).status).toBe('error');
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron detect-silent-boom returned status error',
+      cronHealthEvent('detect-silent-boom', 'cron-status-error'),
+    );
   });
 
   it('retains PARTIAL macro data — one series fails transiently while the others succeed (per-query fail-open)', async () => {
@@ -3194,6 +3206,10 @@ describe('detect-silent-boom handler', () => {
         { takeitPrefetchError: broken, takeitPrefetchFailureKind: 'error' },
         TAKEIT_ERROR,
       );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron detect-silent-boom returned status error',
+        cronHealthEvent('detect-silent-boom', 'cron-status-error'),
+      );
     });
 
     it('writes the alert with takeit_prob NULL and reports partial with a counter when the Take-It prefetch fails', async () => {
@@ -3313,6 +3329,10 @@ describe('detect-silent-boom handler', () => {
           takeitPrefetchError: reason,
           takeitPrefetchFailureKind: 'error',
         });
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'Cron detect-silent-boom returned status error',
+          cronHealthEvent('detect-silent-boom', 'cron-status-error'),
+        );
       },
     );
 
@@ -3532,6 +3552,10 @@ describe('detect-silent-boom handler', () => {
           },
         }),
         FLOW_ERROR_MSG,
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron detect-silent-boom returned status error',
+        cronHealthEvent('detect-silent-boom', 'cron-status-error'),
       );
     });
 
@@ -3875,6 +3899,10 @@ describe('detect-silent-boom handler', () => {
         FLOW_FAILED_MSG,
         expect.anything(),
       );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron detect-silent-boom returned status error',
+        cronHealthEvent('detect-silent-boom', 'cron-status-error'),
+      );
     });
 
     it('does not say no query failed when a broken query and a time skip share a run', async () => {
@@ -3931,6 +3959,10 @@ describe('detect-silent-boom handler', () => {
           flowSeriesGenuineFailures: 1,
         },
       });
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron detect-silent-boom returned status error',
+        cronHealthEvent('detect-silent-boom', 'cron-status-error'),
+      );
     });
 
     it('reports no setup degradation on a clean run', async () => {

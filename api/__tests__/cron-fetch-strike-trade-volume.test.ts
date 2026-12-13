@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { cronHealthEvent, mockRequest, mockResponse } from './helpers';
 
 const mockSql = Object.assign(vi.fn().mockResolvedValue([]), {
   transaction: vi.fn(),
@@ -17,7 +17,11 @@ vi.mock('../_lib/logger.js', () => ({
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
-  Sentry: { setTag: vi.fn(), captureException: vi.fn() },
+  Sentry: {
+    setTag: vi.fn(),
+    captureException: vi.fn(),
+    captureMessage: vi.fn(),
+  },
   metrics: { increment: vi.fn() },
 }));
 
@@ -434,6 +438,8 @@ describe('fetch-strike-trade-volume handler', () => {
       expect(body.message).toBe('1 of 17 tickers failed');
       expect(body.totalInserted).toBe(0);
       expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+      // A partial run is not a cron_health failure.
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
     });
 
     it('reports error, not partial, when every ticker rejects, with one capture per ticker', async () => {
@@ -449,6 +455,12 @@ describe('fetch-strike-trade-volume handler', () => {
       // The run is red in Sentry because each failed ticker is captured.
       expect(Sentry.captureException).toHaveBeenCalledTimes(17);
       expect(logger.error).toHaveBeenCalledTimes(17);
+      // The wrapper adds one cron_health event for the returned error.
+      expect(Sentry.captureMessage).toHaveBeenCalledOnce();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron fetch-strike-trade-volume returned status error',
+        cronHealthEvent('fetch-strike-trade-volume', 'cron-status-error'),
+      );
     });
 
     it('stays success, with no message and no capture, when every ticker answers empty', async () => {

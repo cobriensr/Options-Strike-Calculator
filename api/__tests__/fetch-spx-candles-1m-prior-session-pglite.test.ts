@@ -31,7 +31,7 @@ import {
 } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
-import { mockRequest, mockResponse } from './helpers';
+import { cronHealthEvent, mockRequest, mockResponse } from './helpers';
 import { applyMigration, neonOverPglite } from './pglite-migrations';
 
 const holder = vi.hoisted(() => ({ sql: null as unknown }));
@@ -341,7 +341,14 @@ describe('fetch-spx-candles-1m prior-session ratio (real SQL)', () => {
       spx: { ratio: null, fallbackWritten: 0 },
     });
     expect(await fallbackRows('SPX')).toEqual([]);
-    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    // No cron warning: the run stores nothing, so its 500 brings only
+    // withCronCheckin's cron_health event.
+    expect(vi.mocked(Sentry.captureMessage).mock.calls).toEqual([
+      [
+        'Cron fetch-spx-candles-1m responded 500',
+        cronHealthEvent('fetch-spx-candles-1m', 'cron-status-error'),
+      ],
+    ]);
     expect(logger.warn).toHaveBeenCalledWith(
       { symbol: 'SPX', pairs: 4, min: 5 },
       TOO_FEW_PAIRS,
@@ -365,6 +372,10 @@ describe('fetch-spx-candles-1m prior-session ratio (real SQL)', () => {
     expect(logger.warn).toHaveBeenCalledWith(
       { symbol: 'SPX', pairs: 4, min: 5 },
       TOO_FEW_PAIRS,
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-spx-candles-1m responded 500',
+      cronHealthEvent('fetch-spx-candles-1m', 'cron-status-error'),
     );
   });
 

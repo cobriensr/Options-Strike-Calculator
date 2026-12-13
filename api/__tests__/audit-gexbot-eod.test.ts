@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 const { mockCapture, mockException, mockReport, mockError, eod } = vi.hoisted(
   () => ({
@@ -54,6 +59,23 @@ async function run() {
 
 function setTickers(tickers: string[], rejected: string[] = []) {
   eod.fetchEodTickers.mockResolvedValue({ tickers, rejected });
+}
+
+const JOB = 'audit-gexbot-eod';
+
+/** The cron's own captureMessage calls, without the wrapper's cron_health event. */
+const ownMessages = () =>
+  mockCapture.mock.calls.filter((c) => !isCronHealthCall(c));
+
+/** The wrapper's one cron_health event for a failed run. */
+function expectHealthEvent(kind: 'cron-exception' | 'cron-status-error') {
+  const message =
+    kind === 'cron-exception'
+      ? `Cron ${JOB} threw Error`
+      : `Cron ${JOB} returned status error`;
+  expect(mockCapture.mock.calls.filter(isCronHealthCall)).toEqual([
+    [message, cronHealthEvent(JOB, kind)],
+  ]);
 }
 
 describe('audit-gexbot-eod', () => {
@@ -148,7 +170,8 @@ describe('audit-gexbot-eod', () => {
       'audit-gexbot-eod',
       expect.objectContaining({ status: 'error' }),
     );
-    expect(mockCapture).toHaveBeenCalledTimes(1);
+    expect(ownMessages()).toHaveLength(1);
+    expectHealthEvent('cron-status-error');
     expect(mockCapture).toHaveBeenCalledWith(
       `GEXBot EOD reports lost for ${DATE}: 2 tickers (download window closed; automatic retries could not capture them)`,
       {
@@ -168,6 +191,10 @@ describe('audit-gexbot-eod', () => {
     eod.listStoredTickers.mockResolvedValue(new Set(['SPX']));
     const res = await run();
     expect((res._json as Json).missing).toEqual(['Z', 'A', 'NDX']);
+    expect(mockCapture).toHaveBeenCalledWith(
+      'Cron audit-gexbot-eod returned status error',
+      cronHealthEvent('audit-gexbot-eod', 'cron-status-error'),
+    );
   });
 
   it('stays success with rejected tickers reported as information only', async () => {
@@ -193,10 +220,11 @@ describe('audit-gexbot-eod', () => {
     eod.listStoredTickers.mockResolvedValue(new Set(['SPX']));
     const res = await run();
     expect((res._json as Json).status).toBe('error');
-    const fingerprints = mockCapture.mock.calls.map(
+    const fingerprints = ownMessages().map(
       ([, o]) => (o as { fingerprint: string[] }).fingerprint[1],
     );
     expect(fingerprints).toEqual(['rejected-tickers', 'missed-window']);
+    expectHealthEvent('cron-status-error');
   });
 
   it('surfaces a /tickers failure as a thrown error', async () => {
@@ -210,7 +238,8 @@ describe('audit-gexbot-eod', () => {
       'audit-gexbot-eod',
       expect.objectContaining({ status: 'error' }),
     );
-    expect(mockCapture).not.toHaveBeenCalled();
+    expect(ownMessages()).toEqual([]);
+    expectHealthEvent('cron-exception');
   });
 
   it('surfaces a DB rejection as a thrown error', async () => {
@@ -222,6 +251,7 @@ describe('audit-gexbot-eod', () => {
       'audit-gexbot-eod',
       expect.objectContaining({ status: 'error' }),
     );
+    expectHealthEvent('cron-exception');
   });
 
   // Spec Amendment 2: a listed ticker with no stored report on or before the
@@ -231,7 +261,7 @@ describe('audit-gexbot-eod', () => {
     const MISSED_FP = ['gexbot-eod', 'missed-window'];
 
     function fingerprints(): string[] {
-      return mockCapture.mock.calls.map(
+      return ownMessages().map(
         ([, o]) => (o as { fingerprint: string[] }).fingerprint[1] ?? '',
       );
     }
@@ -311,7 +341,8 @@ describe('audit-gexbot-eod', () => {
       expect(body.status).toBe('error');
       expect(body.missing).toEqual(['ROKU']);
       expect(body.newListings).toEqual([]);
-      expect(mockCapture).toHaveBeenCalledTimes(1);
+      expect(ownMessages()).toHaveLength(1);
+      expectHealthEvent('cron-status-error');
       expect(mockCapture).toHaveBeenCalledWith(
         expect.stringContaining('lost'),
         expect.objectContaining({
@@ -333,6 +364,7 @@ describe('audit-gexbot-eod', () => {
       expect(body.newListings).toEqual(['ANT']);
       expect(body.message).toContain('1 tickers');
       expect(fingerprints().sort()).toEqual(['missed-window', 'new-listing']);
+      expectHealthEvent('cron-status-error');
       expect(mockCapture).toHaveBeenCalledWith(
         'GEXBot lists tickers with no captured report yet: ANT',
         expect.objectContaining({ level: 'warning' }),
@@ -360,7 +392,8 @@ describe('audit-gexbot-eod', () => {
           'audit-gexbot-eod',
           expect.objectContaining({ status: 'error' }),
         );
-        expect(mockCapture).not.toHaveBeenCalled();
+        expect(ownMessages()).toEqual([]);
+        expectHealthEvent('cron-exception');
       },
     );
 
@@ -379,7 +412,8 @@ describe('audit-gexbot-eod', () => {
         'audit-gexbot-eod',
         expect.objectContaining({ status: 'error' }),
       );
-      expect(mockCapture).not.toHaveBeenCalled();
+      expect(ownMessages()).toEqual([]);
+      expectHealthEvent('cron-exception');
     });
   });
 });

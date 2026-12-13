@@ -5,8 +5,41 @@
  * Provides mock factories for VercelRequest / VercelResponse.
  */
 
-import { vi } from 'vitest';
+import { expect, vi } from 'vitest';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+
+/** The `cron.failure` tag of a cron wrapper's `cron_health` event. */
+type CronHealthKind =
+  | 'cron-exception'
+  | 'cron-db-timeout'
+  | 'cron-status-error'
+  | 'cron-guard-failed'
+  | 'cron-deadline';
+
+/**
+ * The capture context of the `cron_health` event a cron wrapper files for a
+ * failed run (withCronInstrumentation / withCronCheckin), for
+ * `expect(Sentry.captureMessage).toHaveBeenCalledWith(message, cronHealthEvent(job, kind))`.
+ * It pins the per-job fingerprint, the level (a database timeout is a
+ * warning, every other kind an error) and the three tags by name; `extra` is
+ * whatever the run carried. The exact `extra` of each kind is pinned in
+ * cron-instrumentation.test.ts.
+ * Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1b.
+ */
+export function cronHealthEvent(job: string, kind: CronHealthKind) {
+  return {
+    level: kind === 'cron-db-timeout' ? 'warning' : 'error',
+    fingerprint: ['cron-health', job],
+    tags: { component: 'cron_health', 'cron.job': job, 'cron.failure': kind },
+    extra: expect.any(Object) as unknown,
+  };
+}
+
+/** True for a `captureMessage` call that is a cron wrapper's cron_health event. */
+export function isCronHealthCall(call: readonly unknown[]): boolean {
+  const context = call[1] as { tags?: Record<string, unknown> } | undefined;
+  return context?.tags?.component === 'cron_health';
+}
 
 /**
  * Stub for the Sentry isolation scope handed to `Sentry.withIsolationScope`

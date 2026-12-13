@@ -17,7 +17,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockSql = Object.assign(vi.fn().mockResolvedValue([]), {
   unsafe: vi.fn((text: string) => text),
@@ -32,13 +32,21 @@ vi.mock('../_lib/logger.js', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-// Spy on captureException only; the rest of the Sentry surface stays real.
-const mockCaptureException = vi.hoisted(() => vi.fn());
+// Spy on captureException and captureMessage (the wrapper's cron_health
+// event) only; the rest of the Sentry surface stays real.
+const { mockCaptureException, mockCaptureMessage } = vi.hoisted(() => ({
+  mockCaptureException: vi.fn(),
+  mockCaptureMessage: vi.fn(),
+}));
 vi.mock('../_lib/sentry.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../_lib/sentry.js')>();
   return {
     ...actual,
-    Sentry: { ...actual.Sentry, captureException: mockCaptureException },
+    Sentry: {
+      ...actual.Sentry,
+      captureException: mockCaptureException,
+      captureMessage: mockCaptureMessage,
+    },
   };
 });
 
@@ -420,6 +428,10 @@ describe('build-features: a failed 10:00 CT read', () => {
     });
     expect(featureUpserts()).toHaveLength(0);
     expect(mockCaptureException).toHaveBeenCalledWith(failure);
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron build-features returned status error',
+      cronHealthEvent('build-features', 'cron-status-error'),
+    );
   });
 
   it('is partial, not success, when the previous-day vol_realized read fails, and still writes the date', async () => {
@@ -640,6 +652,10 @@ describe('build-features: a failed 10:00 CT read', () => {
       morningReadFailed: [],
     });
     expect(mockCaptureException).toHaveBeenCalledWith(insertFailure);
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      'Cron build-features returned status error',
+      cronHealthEvent('build-features', 'cron-status-error'),
+    );
   });
 
   it('logs the run summary as a warning, with the count', async () => {

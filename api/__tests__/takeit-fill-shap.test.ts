@@ -1,7 +1,12 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 const mockSql = vi.fn();
 
@@ -127,6 +132,24 @@ function sqlCall(n: number): { text: string; values: unknown[] } {
   return { text: strings.join('?'), values };
 }
 
+/** The cron's own captureMessage calls, without the wrapper's cron_health event. */
+const ownMessages = () =>
+  vi
+    .mocked(Sentry.captureMessage)
+    .mock.calls.filter((c) => !isCronHealthCall(c));
+
+/** A returned `error` gets one cron_health event from the wrapper. */
+function expectStatusErrorEvent() {
+  expect(
+    vi.mocked(Sentry.captureMessage).mock.calls.filter(isCronHealthCall),
+  ).toEqual([
+    [
+      `Cron ${JOB} returned status error`,
+      cronHealthEvent(JOB, 'cron-status-error'),
+    ],
+  ]);
+}
+
 /** The payload the cron handed to reportCronRun (the Axiom event). */
 function reportedRun(): Record<string, unknown> {
   expect(reportCronRun).toHaveBeenCalledTimes(1);
@@ -163,7 +186,8 @@ describe('takeit-fill-shap cron', () => {
         // Nothing is read, called or written without the config.
         expect(mockSql).not.toHaveBeenCalled();
         expect(fetchSpy).not.toHaveBeenCalled();
-        expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+        expect(ownMessages()).toHaveLength(1);
+        expectStatusErrorEvent();
         expect(Sentry.captureMessage).toHaveBeenCalledWith(
           'takeit.shap_fill.config_missing',
           expect.objectContaining({ level: 'error', extra: { missing } }),
@@ -651,7 +675,8 @@ describe('takeit-fill-shap cron', () => {
           },
         });
         expect(mockSql).toHaveBeenCalledTimes(2); // no UPDATE
-        expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+        expect(ownMessages()).toHaveLength(1);
+        expectStatusErrorEvent();
         expect(Sentry.captureMessage).toHaveBeenCalledWith(
           'takeit.shap_fill.sidecar_non_2xx',
           expect.objectContaining({ level: 'error' }),
@@ -687,7 +712,8 @@ describe('takeit-fill-shap cron', () => {
         },
       });
       expect(mockSql).toHaveBeenCalledTimes(2); // nothing written
-      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expect(ownMessages()).toHaveLength(1);
+      expectStatusErrorEvent();
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         'takeit.shap_fill.sidecar_malformed_response',
         expect.objectContaining({ level: 'error' }),
@@ -743,6 +769,7 @@ describe('takeit-fill-shap cron', () => {
           'takeit.shap_fill.sidecar_malformed_response',
           expect.objectContaining({ level: 'error' }),
         );
+        expectStatusErrorEvent();
         expect(reportedRun()).toMatchObject({ status: 'error' });
       },
     );
@@ -868,6 +895,7 @@ describe('takeit-fill-shap cron', () => {
         boom,
         expect.objectContaining({ level: 'error' }),
       );
+      expectStatusErrorEvent();
       expect(reportedRun()).toMatchObject({
         status: 'error',
         message: 'lottery: db_write_failed',
@@ -935,6 +963,10 @@ describe('takeit-fill-shap cron', () => {
         silentboom: { status: 'error', reason: 'db_write_failed', failed: 1 },
       });
       expect(reportedRun()).toMatchObject({ status: 'error', rows: 1 });
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron takeit-fill-shap returned status error',
+        cronHealthEvent('takeit-fill-shap', 'cron-status-error'),
+      );
     });
 
     it('lets a failed SELECT reach the wrapper: 500 + error run + one exception', async () => {
@@ -951,6 +983,10 @@ describe('takeit-fill-shap cron', () => {
         status: 'error',
         message: boom.message,
       });
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron takeit-fill-shap threw Error',
+        cronHealthEvent('takeit-fill-shap', 'cron-exception'),
+      );
     });
   });
 
@@ -973,6 +1009,10 @@ describe('takeit-fill-shap cron', () => {
         silentboom: { status: 'error', reason: 'sidecar_401' },
       });
       expect(reportedRun()).toMatchObject({ status: 'error' });
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron takeit-fill-shap returned status error',
+        cronHealthEvent('takeit-fill-shap', 'cron-status-error'),
+      );
     });
 
     it('success (lottery) + partial (silent boom) -> partial', async () => {

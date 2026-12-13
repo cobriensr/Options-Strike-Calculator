@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn().mockResolvedValue([]) as ReturnType<typeof vi.fn> & {
@@ -224,6 +224,10 @@ describe('fetch-net-flow handler', () => {
     await handler(req, res);
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-net-flow could not start: responded 500',
+      cronHealthEvent('fetch-net-flow', 'cron-guard-failed'),
+    );
   });
 
   // ── Happy path ────────────────────────────────────────────
@@ -538,6 +542,10 @@ describe('fetch-net-flow handler', () => {
       failureCount: 3,
       stored: false,
     });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-net-flow returned status error',
+      cronHealthEvent('fetch-net-flow', 'cron-status-error'),
+    );
   });
 
   it('partial: one source batch INSERT rejects → status partial, tagged capture, not success (R4)', async () => {
@@ -615,6 +623,10 @@ describe('fetch-net-flow handler', () => {
       stored: false,
     });
     expect(Sentry.captureException).toHaveBeenCalledTimes(3);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-net-flow returned status error',
+      cronHealthEvent('fetch-net-flow', 'cron-status-error'),
+    );
   });
 
   it('success: all sources succeed → status success', async () => {

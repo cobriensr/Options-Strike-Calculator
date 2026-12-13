@@ -385,6 +385,28 @@ function cronDbTimeout(job: string) {
 }
 
 /**
+ * Record how long a production cron run had before the runtime's deadline
+ * (`getDeadline()` minus the run's start), from both cron wrappers. One name
+ * for every cron, the job as an attribute, like `cronDbTimeout`. The Phase 1
+ * gate reads it to check that the deadline alarm can arm for every job.
+ * Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1b.
+ */
+function cronDeadlineBudget(job: string, budgetMs: number) {
+  Sentry.metrics.distribution('cron.deadline_budget_ms', budgetMs, {
+    attributes: { job },
+  });
+}
+
+/**
+ * Count a production cron run for which `getDeadline()` returned nothing, so
+ * the deadline alarm could not arm. Zero is the expected value; see
+ * `cronDeadlineBudget`.
+ */
+function cronDeadlineMissing(job: string) {
+  Sentry.metrics.count('cron.deadline_missing', 1, { attributes: { job } });
+}
+
+/**
  * Count one upstream Unusual Whales rate-limit (429) response. A count and
  * nothing else: a 429 that a retry then clears is routine, and a warning per
  * 429 opened one Sentry issue per endpoint (the path was in the message).
@@ -543,6 +565,8 @@ export const metrics = {
   schwabCall,
   rateLimited,
   cronDbTimeout,
+  cronDeadlineBudget,
+  cronDeadlineMissing,
   uwRateLimit,
   uwRateLimitExhausted,
   gexbotRateLimit,

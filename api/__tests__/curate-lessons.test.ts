@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 // ============================================================
 // MOCKS — must be declared before handler import
@@ -206,6 +206,10 @@ describe('GET /api/cron/curate-lessons', () => {
 
     expect(res._status).toBe(405);
     expect(res._json).toEqual({ error: 'GET only' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron curate-lessons responded 405',
+      cronHealthEvent('curate-lessons', 'cron-status-error'),
+    );
   });
 
   // ── No reviews path ────────────────────────────────────────
@@ -883,6 +887,10 @@ describe('GET /api/cron/curate-lessons', () => {
     expect(res._json).toEqual({ error: 'Internal error' });
     expect(Sentry.setTag).toHaveBeenCalledWith('cron.job', 'curate-lessons');
     expect(Sentry.captureException).toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron curate-lessons responded 500',
+      cronHealthEvent('curate-lessons', 'cron-status-error'),
+    );
   });
 
   // ── Markdown code fence stripping ─────────────────────────
@@ -1169,6 +1177,10 @@ describe('GET /api/cron/curate-lessons', () => {
         error: 'Error: Unexpected DB failure',
         durationMs: expect.any(Number),
       });
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron curate-lessons responded 500',
+        cronHealthEvent('curate-lessons', 'cron-status-error'),
+      );
     });
 
     it('closes the NDJSON stream with an error event when the run throws mid-stream', async () => {
@@ -1202,6 +1214,10 @@ describe('GET /api/cron/curate-lessons', () => {
       });
       expect(res.statusCode).toBe(500);
       expect(res._json).toBeNull();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron curate-lessons responded 500',
+        cronHealthEvent('curate-lessons', 'cron-status-error'),
+      );
     });
 
     it('sends no event when the guard rejects the request', async () => {

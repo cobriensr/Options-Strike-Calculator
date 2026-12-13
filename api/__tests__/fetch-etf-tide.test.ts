@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn().mockResolvedValue([]) as ReturnType<typeof vi.fn> & {
@@ -296,6 +296,10 @@ describe('fetch-etf-tide handler', () => {
     const res = await runCron();
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-etf-tide could not start: responded 500',
+      cronHealthEvent('fetch-etf-tide', 'cron-guard-failed'),
+    );
   });
 
   // ── Happy path ────────────────────────────────────────────
@@ -1191,6 +1195,10 @@ describe('fetch-etf-tide handler', () => {
         qqq_etf_tide: { stored: 0 },
       },
     });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-etf-tide returned status error',
+      cronHealthEvent('fetch-etf-tide', 'cron-status-error'),
+    );
   });
 
   it('error: a 2xx response whose JSON does not parse fails both legs by name (R4)', async () => {
@@ -1215,6 +1223,10 @@ describe('fetch-etf-tide handler', () => {
       'fetch_etf_tide.fetch_error',
     );
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-etf-tide returned status error',
+      cronHealthEvent('fetch-etf-tide', 'cron-status-error'),
+    );
   });
 
   it('error: a payload whose data is not a list fails both legs by name, nothing stored (R4)', async () => {
@@ -1230,6 +1242,10 @@ describe('fetch-etf-tide handler', () => {
       'fetch_etf_tide.fetch_error',
     );
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-etf-tide returned status error',
+      cronHealthEvent('fetch-etf-tide', 'cron-status-error'),
+    );
   });
 
   it('partial: one ticker batch upsert rejects → status partial, captured once, not success (R4)', async () => {
@@ -1282,6 +1298,10 @@ describe('fetch-etf-tide handler', () => {
     expect(res._json).toMatchObject({ status: 'error', failureCount: 2 });
     expect(Sentry.captureException).toHaveBeenCalledTimes(2);
     expect(Sentry.captureException).toHaveBeenCalledWith(dbError);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-etf-tide returned status error',
+      cronHealthEvent('fetch-etf-tide', 'cron-status-error'),
+    );
   });
 
   it('success: all tickers succeed → status success', async () => {
@@ -1399,5 +1419,9 @@ describe('fetch-etf-tide handler', () => {
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-etf-tide threw Error',
+      cronHealthEvent('fetch-etf-tide', 'cron-exception'),
+    );
   });
 });

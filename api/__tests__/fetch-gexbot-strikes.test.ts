@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 const { mockSql, mockSentryCapture, mockSentryMessage } = vi.hoisted(() => ({
   mockSql: vi.fn().mockResolvedValue([]),
@@ -37,6 +42,21 @@ vi.mock('../_lib/sentry.js', () => ({
 
 import handler from '../cron/fetch-gexbot-strikes.js';
 import { GEXBOT_TICKERS, STATE_CATEGORIES } from '../_lib/gexbot-client.js';
+
+/**
+ * An all-failed run sends the cron's one suppression summary, plus the
+ * wrapper's one cron_health event for the returned error.
+ */
+function expectSummaryAndHealthEvent() {
+  const calls = mockSentryMessage.mock.calls;
+  expect(calls.filter((c) => !isCronHealthCall(c))).toHaveLength(1);
+  expect(calls.filter(isCronHealthCall)).toEqual([
+    [
+      'Cron fetch-gexbot-strikes returned status error',
+      cronHealthEvent('fetch-gexbot-strikes', 'cron-status-error'),
+    ],
+  ]);
+}
 
 const MARKET_TIME = new Date('2026-03-24T14:00:00.000Z');
 const WEEKEND_TIME = new Date('2026-03-28T14:00:00.000Z');
@@ -152,6 +172,10 @@ describe('fetch-gexbot-strikes handler', () => {
     const res = mockResponse();
     await handler(req, res);
     expect(res._status).toBe(500);
+    expect(mockSentryMessage).toHaveBeenCalledWith(
+      'Cron fetch-gexbot-strikes threw Error',
+      cronHealthEvent('fetch-gexbot-strikes', 'cron-exception'),
+    );
   });
 
   it('stores 128 captures (16 tickers × 8 state categories)', async () => {
@@ -361,7 +385,7 @@ describe('fetch-gexbot-strikes handler', () => {
     // Hard cap on per-tick stack traces, regardless of how many fail.
     expect(mockSentryCapture).toHaveBeenCalledTimes(10);
     // One summary message covering the suppressed remainder.
-    expect(mockSentryMessage).toHaveBeenCalledTimes(1);
+    expectSummaryAndHealthEvent();
     expect(mockSentryMessage).toHaveBeenCalledWith(
       expect.stringContaining(`additional failures suppressed (cap=10)`),
       expect.objectContaining({
@@ -697,7 +721,7 @@ describe('fetch-gexbot-strikes handler', () => {
       for (const call of mockSentryCapture.mock.calls) {
         expect(call[1]).toMatchObject({ level: 'warning' });
       }
-      expect(mockSentryMessage).toHaveBeenCalledTimes(1);
+      expectSummaryAndHealthEvent();
     });
 
     it('http-4xx: a 403 is tagged 403', async () => {
@@ -826,6 +850,10 @@ describe('fetch-gexbot-strikes handler', () => {
     expect(res._status).toBe(500);
     expect(mockSentryCapture).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'neon: connection terminated' }),
+    );
+    expect(mockSentryMessage).toHaveBeenCalledWith(
+      'Cron fetch-gexbot-strikes threw Error',
+      cronHealthEvent('fetch-gexbot-strikes', 'cron-exception'),
     );
   });
 });

@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn().mockResolvedValue([]) as ReturnType<typeof vi.fn> & {
@@ -237,6 +237,10 @@ describe('fetch-greek-exposure handler', () => {
     await handler(req, res);
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-exposure could not start: responded 500',
+      cronHealthEvent('fetch-greek-exposure', 'cron-guard-failed'),
+    );
   });
 
   // ── Happy path ────────────────────────────────────────────
@@ -445,6 +449,10 @@ describe('fetch-greek-exposure handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'All sources failed' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-exposure threw AllSourcesFailedError',
+      cronHealthEvent('fetch-greek-exposure', 'cron-exception'),
+    );
   });
 
   it('returns 200 partial when expiry API fails but aggregate succeeds', async () => {
@@ -493,6 +501,10 @@ describe('fetch-greek-exposure handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'All sources failed' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-exposure threw AllSourcesFailedError',
+      cronHealthEvent('fetch-greek-exposure', 'cron-exception'),
+    );
   });
 
   // ── storeExpiryRows transaction-level failure ────────────
@@ -538,6 +550,10 @@ describe('fetch-greek-exposure handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledOnce();
     expect(Sentry.captureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'constraint violation' }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-exposure returned status error',
+      cronHealthEvent('fetch-greek-exposure', 'cron-status-error'),
     );
   });
 
@@ -601,6 +617,10 @@ describe('fetch-greek-exposure handler', () => {
       error: 'Internal error',
     });
     expect(Sentry.captureException).toHaveBeenCalledWith(qcDown);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-greek-exposure threw Error',
+      cronHealthEvent('fetch-greek-exposure', 'cron-exception'),
+    );
   });
 
   // ── Reverse failure: aggregate fails, expiry succeeds ────

@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 const mockTransaction = vi.fn();
 const mockSql = vi.fn().mockResolvedValue([]) as ReturnType<typeof vi.fn> & {
@@ -351,6 +356,10 @@ describe('fetch-strike-exposure handler', () => {
     await handler(cronRequest(), res);
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-exposure responded 500',
+      cronHealthEvent('fetch-strike-exposure', 'cron-status-error'),
+    );
   });
 
   // ── Happy path ────────────────────────────────────────────
@@ -920,6 +929,10 @@ describe('fetch-strike-exposure handler', () => {
     );
     // The write had already landed; the run is not reported as a clean one.
     expect(reportCronRun).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-exposure responded 500',
+      cronHealthEvent('fetch-strike-exposure', 'cron-status-error'),
+    );
   });
 
   it('answers 500 and captures the throw, with no fetch, when no trading day follows today within ten days', async () => {
@@ -957,6 +970,10 @@ describe('fetch-strike-exposure handler', () => {
     );
     expect(fetchMock).not.toHaveBeenCalled();
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-exposure responded 500',
+      cronHealthEvent('fetch-strike-exposure', 'cron-status-error'),
+    );
   });
 
   it('runs the data-quality SELECT only for a ticker whose primary expiry was fetched', async () => {
@@ -1062,7 +1079,16 @@ describe('fetch-strike-exposure handler', () => {
 
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'All ticker fetches failed' });
-    expect(Sentry.captureMessage).toHaveBeenCalledTimes(3);
+    // One spot warning per ticker, plus withCronCheckin's cron_health event
+    // for the 500.
+    const calls = vi.mocked(Sentry.captureMessage).mock.calls;
+    expect(calls.filter((c) => !isCronHealthCall(c))).toHaveLength(3);
+    expect(calls.filter(isCronHealthCall)).toEqual([
+      [
+        'Cron fetch-strike-exposure responded 500',
+        cronHealthEvent('fetch-strike-exposure', 'cron-status-error'),
+      ],
+    ]);
     expect(strikeCalls(fetchMock)).toHaveLength(0);
     expect(mockTransaction).not.toHaveBeenCalled();
     expect(reportCronRun).toHaveBeenCalledWith(
@@ -1166,6 +1192,10 @@ describe('fetch-strike-exposure handler', () => {
       expect(res._json).toMatchObject({ error: 'All ticker fetches failed' });
       expect(Sentry.captureException).toHaveBeenCalledWith(parseError);
       expect(mockTransaction).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron fetch-strike-exposure responded 500',
+        cronHealthEvent('fetch-strike-exposure', 'cron-status-error'),
+      );
     },
   );
 
@@ -1206,6 +1236,10 @@ describe('fetch-strike-exposure handler', () => {
     // Each ticker's spot failure is captured once, not once per expiry.
     expect(Sentry.captureException).toHaveBeenCalledTimes(3);
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-exposure responded 500',
+      cronHealthEvent('fetch-strike-exposure', 'cron-status-error'),
+    );
   });
 
   it('is a 500 naming the payload when no strike row has a parseable time', async () => {
@@ -1223,6 +1257,10 @@ describe('fetch-strike-exposure handler', () => {
       }),
     );
     expect(mockTransaction).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-exposure responded 500',
+      cronHealthEvent('fetch-strike-exposure', 'cron-status-error'),
+    );
   });
 
   it('is a 500, not a success, when every batch insert is rejected', async () => {
@@ -1242,6 +1280,10 @@ describe('fetch-strike-exposure handler', () => {
     expect(reportCronRun).not.toHaveBeenCalledWith(
       'fetch-strike-exposure',
       expect.objectContaining({ status: 'ok' }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-strike-exposure responded 500',
+      cronHealthEvent('fetch-strike-exposure', 'cron-status-error'),
     );
   });
 

@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const mockSql = vi.fn().mockResolvedValue([]);
 
@@ -710,6 +710,10 @@ describe('monitor-flow-ratio handler', () => {
       'monitor-flow-ratio',
     );
     expect(vi.mocked(logger.error)).toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron monitor-flow-ratio responded 500',
+      cronHealthEvent('monitor-flow-ratio', 'cron-status-error'),
+    );
   });
 
   it('returns 500 with the parse error captured when UW answers 2xx but the body is not JSON', async () => {
@@ -735,6 +739,10 @@ describe('monitor-flow-ratio handler', () => {
     expect(res._json).toMatchObject({ error: 'Internal error' });
     expect(Sentry.captureException).toHaveBeenCalledWith(parseError);
     expect(mockSql).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron monitor-flow-ratio responded 500',
+      cronHealthEvent('monitor-flow-ratio', 'cron-status-error'),
+    );
   });
 
   it('returns 500 when DB throws during storeRatioReading', async () => {
@@ -747,6 +755,10 @@ describe('monitor-flow-ratio handler', () => {
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'Internal error' });
     expect(vi.mocked(Sentry.captureException)).toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron monitor-flow-ratio responded 500',
+      cronHealthEvent('monitor-flow-ratio', 'cron-status-error'),
+    );
   });
 
   // ── Combined alert integration ────────────────────────────

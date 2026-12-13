@@ -63,7 +63,7 @@ vi.mock('../../src/utils/timezone.js', () => ({
 import handler from '../cron/capture-opening-flow-signal.js';
 import { Sentry } from '../_lib/sentry.js';
 import { InvalidTradingDateError } from '../_lib/opening-flow-evaluator.js';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const DATE = '2026-05-19';
 const AS_OF_UTC = '2026-05-19T13:50:00.000Z';
@@ -213,6 +213,10 @@ describe('capture-opening-flow-signal cron', () => {
     expect(mockSql).not.toHaveBeenCalled();
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(failure);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron capture-opening-flow-signal threw Error',
+      cronHealthEvent('capture-opening-flow-signal', 'cron-exception'),
+    );
   });
 
   it('still writes 2 rows on a pre-open day (before_open windowStatus, null per-ticker payloads)', async () => {

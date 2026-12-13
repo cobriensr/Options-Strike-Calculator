@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 // The INSERT loop now uses bulkUpsert, which calls sql.query() internally.
 // The data-quality SELECT still uses the tagged-template `mockSql`. We keep
@@ -213,6 +218,10 @@ describe('fetch-economic-calendar handler', () => {
     await handler(req, res);
     expect(res._status).toBe(500);
     expect(res._json).toMatchObject({ error: 'UW_API_KEY not configured' });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-economic-calendar could not start: responded 500',
+      cronHealthEvent('fetch-economic-calendar', 'cron-guard-failed'),
+    );
   });
 
   // ── Happy path ────────────────────────────────────────────
@@ -551,7 +560,16 @@ describe('fetch-economic-calendar handler', () => {
     });
     expect(mockQuery).not.toHaveBeenCalled();
     expect(mockSql).not.toHaveBeenCalled();
-    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    // The cron's one skip warning, plus the wrapper's cron_health event for
+    // the returned error.
+    const calls = vi.mocked(Sentry.captureMessage).mock.calls;
+    expect(calls.filter((c) => !isCronHealthCall(c))).toHaveLength(1);
+    expect(calls.filter(isCronHealthCall)).toEqual([
+      [
+        'Cron fetch-economic-calendar returned status error',
+        cronHealthEvent('fetch-economic-calendar', 'cron-status-error'),
+      ],
+    ]);
     expect(Sentry.captureMessage).toHaveBeenCalledWith(SKIP_MESSAGE, {
       level: 'warning',
       extra: {
@@ -613,6 +631,10 @@ describe('fetch-economic-calendar handler', () => {
       '/market/economic-calendar',
       null,
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-economic-calendar threw Error',
+      cronHealthEvent('fetch-economic-calendar', 'cron-exception'),
+    );
   });
 
   it('surfaces a DB insert failure as a 500 and sends it to Sentry', async () => {
@@ -629,6 +651,10 @@ describe('fetch-economic-calendar handler', () => {
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'connection lost' }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-economic-calendar threw Error',
+      cronHealthEvent('fetch-economic-calendar', 'cron-exception'),
     );
   });
 
@@ -658,6 +684,10 @@ describe('fetch-economic-calendar handler', () => {
     expect(mockQuery).not.toHaveBeenCalled();
     // A malformed body is not transient: it must not be retried.
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-economic-calendar threw Error',
+      cronHealthEvent('fetch-economic-calendar', 'cron-exception'),
+    );
   });
 
   it('fails the run when the data field is not an array', async () => {
@@ -680,6 +710,10 @@ describe('fetch-economic-calendar handler', () => {
       }),
     );
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-economic-calendar threw Error',
+      cronHealthEvent('fetch-economic-calendar', 'cron-exception'),
+    );
   });
 
   it('fails the run when a 2xx response body is not JSON', async () => {
@@ -703,5 +737,9 @@ describe('fetch-economic-calendar handler', () => {
     );
     expect(mockQuery).not.toHaveBeenCalled();
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-economic-calendar threw SyntaxError',
+      cronHealthEvent('fetch-economic-calendar', 'cron-exception'),
+    );
   });
 });

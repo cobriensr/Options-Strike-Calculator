@@ -1,7 +1,12 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import {
+  cronHealthEvent,
+  isCronHealthCall,
+  mockRequest,
+  mockResponse,
+} from './helpers';
 
 const mockSql = vi.fn().mockResolvedValue([]);
 
@@ -63,6 +68,21 @@ import { getDb } from '../_lib/db.js';
 import { Sentry } from '../_lib/sentry.js';
 
 const MARKET_TIME = new Date('2026-04-03T16:00:00.000Z');
+
+/**
+ * A stale feed raises the cron's one warning, and withCronCheckin files one
+ * cron_health event for the 503.
+ */
+function expectStaleWarningAndHealthEvent() {
+  const calls = vi.mocked(Sentry.captureMessage).mock.calls;
+  expect(calls.filter((c) => !isCronHealthCall(c))).toHaveLength(1);
+  expect(calls.filter(isCronHealthCall)).toEqual([
+    [
+      'Cron fetch-futures-snapshot responded 503',
+      cronHealthEvent('fetch-futures-snapshot', 'cron-status-error'),
+    ],
+  ]);
+}
 
 function makeCronReq() {
   return mockRequest({
@@ -455,7 +475,7 @@ describe('fetch-futures-snapshot handler', () => {
     });
     // The fresh symbol is still written; the stale one is not.
     expect(insertedSymbols()).toEqual(['NQ']);
-    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expectStaleWarningAndHealthEvent();
     const [, ctx] = vi.mocked(Sentry.captureMessage).mock.calls[0]!;
     const extra = (ctx as { extra: Record<string, unknown> }).extra;
     expect(extra.ES).toEqual({
@@ -493,7 +513,7 @@ describe('fetch-futures-snapshot handler', () => {
     expect(json.stored).toBe(1);
     expect(json.symbols.map((s) => s.symbol)).toEqual(['ES']);
     expect(insertedSymbols()).toEqual(['ES']);
-    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expectStaleWarningAndHealthEvent();
     const [, ctx] = vi.mocked(Sentry.captureMessage).mock.calls[0]!;
     expect((ctx as { extra: Record<string, unknown> }).extra.NQ).toEqual({
       kind: 'stale',
@@ -541,6 +561,10 @@ describe('fetch-futures-snapshot handler', () => {
         errorsCount: 1,
       }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-futures-snapshot responded 503',
+      cronHealthEvent('fetch-futures-snapshot', 'cron-status-error'),
+    );
   });
 
   it('does not alert when ES and NQ are both fresh', async () => {
@@ -583,7 +607,7 @@ describe('fetch-futures-snapshot handler', () => {
     });
     expect(insertedSymbols()).toEqual(['CL']);
 
-    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expectStaleWarningAndHealthEvent();
     expect(Sentry.captureMessage).toHaveBeenCalledWith(
       'fetch-futures-snapshot: no fresh ES/NQ bar during the cash session',
       expect.objectContaining({
@@ -618,7 +642,7 @@ describe('fetch-futures-snapshot handler', () => {
     await handler(makeCronReq(), res);
 
     expect(res._status).toBe(503);
-    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expectStaleWarningAndHealthEvent();
     expect(insertedSymbols()).toEqual([]);
   });
 
@@ -713,6 +737,10 @@ describe('fetch-futures-snapshot handler', () => {
         errors: expect.arrayContaining(['ES: connection reset']),
         durationMs: expect.any(Number),
       }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-futures-snapshot responded 500',
+      cronHealthEvent('fetch-futures-snapshot', 'cron-status-error'),
     );
   });
 
@@ -950,6 +978,10 @@ describe('fetch-futures-snapshot handler', () => {
         durationMs: expect.any(Number),
       }),
     );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-futures-snapshot responded 500',
+      cronHealthEvent('fetch-futures-snapshot', 'cron-status-error'),
+    );
   });
 
   it('reports a non-Error upsert rejection by its text as the Axiom message', async () => {
@@ -987,6 +1019,10 @@ describe('fetch-futures-snapshot handler', () => {
         message: 'upsert string',
         error: 'upsert string',
       }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-futures-snapshot responded 500',
+      cronHealthEvent('fetch-futures-snapshot', 'cron-status-error'),
     );
   });
 

@@ -30,7 +30,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 // ── Mocks ─────────────────────────────────────────────────────────
 //
@@ -1773,6 +1773,10 @@ describe('refresh-tracker-contracts handler', () => {
 
       expectRunFailed(res, dbErr);
       expect(alertInserts()).toEqual([]);
+      expect(mockSentryMessage).toHaveBeenCalledWith(
+        'Cron refresh-tracker-contracts threw Error',
+        cronHealthEvent('refresh-tracker-contracts', 'cron-exception'),
+      );
     });
 
     it('reports an error when an alert INSERT rejects', async () => {
@@ -1790,6 +1794,10 @@ describe('refresh-tracker-contracts handler', () => {
       expectRunFailed(res, dbErr);
       // The ticks landed before the alert write failed.
       expect(sqlCalls('INSERT INTO tracker_contract_ticks')).toHaveLength(1);
+      expect(mockSentryMessage).toHaveBeenCalledWith(
+        'Cron refresh-tracker-contracts threw Error',
+        cronHealthEvent('refresh-tracker-contracts', 'cron-exception'),
+      );
     });
 
     it('reports an error when the expiry UPDATE rejects, before any UW call', async () => {
@@ -1803,6 +1811,10 @@ describe('refresh-tracker-contracts handler', () => {
 
       expectRunFailed(res, dbErr);
       expect(mockUwFetch).not.toHaveBeenCalled();
+      expect(mockSentryMessage).toHaveBeenCalledWith(
+        'Cron refresh-tracker-contracts threw Error',
+        cronHealthEvent('refresh-tracker-contracts', 'cron-exception'),
+      );
     });
   });
 });

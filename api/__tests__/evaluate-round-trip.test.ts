@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const { mockSql, mockWithDbRetry } = vi.hoisted(() => ({
   mockSql: vi.fn() as ReturnType<typeof vi.fn>,
@@ -803,6 +803,10 @@ describe('evaluate-round-trip handler', () => {
         'evaluate-round-trip error',
       );
       expect(mockSql).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron evaluate-round-trip threw Error',
+        cronHealthEvent('evaluate-round-trip', 'cron-exception'),
+      );
     });
 
     it('surfaces an aggregation failure and keeps the chunks already written', async () => {
@@ -825,6 +829,10 @@ describe('evaluate-round-trip handler', () => {
       expect(updates()).toEqual([['lottery_finder_fires', idRange(1, 100)]]);
       // Chunk 3 never started.
       expect(aggregatedIds()).toHaveLength(2);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron evaluate-round-trip threw Error',
+        cronHealthEvent('evaluate-round-trip', 'cron-exception'),
+      );
     });
 
     it('surfaces an UPDATE failure and starts no further chunk', async () => {
@@ -839,6 +847,10 @@ describe('evaluate-round-trip handler', () => {
       expect(Sentry.captureException).toHaveBeenCalledWith(err);
       expect(aggregatedIds()).toHaveLength(1);
       expect(updates()).toHaveLength(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron evaluate-round-trip threw Error',
+        cronHealthEvent('evaluate-round-trip', 'cron-exception'),
+      );
     });
   });
 

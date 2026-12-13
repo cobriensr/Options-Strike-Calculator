@@ -491,10 +491,10 @@ export default withCronCheckin('backup-tables', async (req, res) => {
     }
   }
 
-  // withCronCheckin never flushes, so every exception captured above (a table,
-  // a put, the prune) would sit in the SDK queue when the instance freezes.
-  // One flush covers them all; it is after the prune because the prune can add
-  // an error of its own.
+  // Flush before answering, so every exception captured above (a table, a
+  // put, the prune) lands before the response. withCronCheckin also flushes
+  // after the run, under its waitUntil hold. One flush here covers them all;
+  // it is after the prune because the prune can add an error of its own.
   if (errors.length > 0) await Sentry.flush(2000);
 
   const totalRows = Object.values(results).reduce((s, r) => s + r.rows, 0);

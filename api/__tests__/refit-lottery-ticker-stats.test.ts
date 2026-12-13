@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
 
 const { mockSql, mockCronGuard, mockAddBreadcrumb } = vi.hoisted(() => ({
   mockSql: vi.fn(),
@@ -37,6 +37,7 @@ vi.mock('../_lib/api-helpers.js', () => ({
 
 import handler from '../cron/refit-lottery-ticker-stats.js';
 import logger from '../_lib/logger.js';
+import { Sentry } from '../_lib/sentry.js';
 
 type Row = Record<string, unknown>;
 
@@ -154,6 +155,10 @@ describe('refit-lottery-ticker-stats (shadow)', () => {
     const res = await run();
 
     expect(res._status).toBe(500);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron refit-lottery-ticker-stats threw Error',
+      cronHealthEvent('refit-lottery-ticker-stats', 'cron-exception'),
+    );
   });
 
   it('fails the run (500) when the live stats read is rejected', async () => {
@@ -162,6 +167,10 @@ describe('refit-lottery-ticker-stats (shadow)', () => {
     const res = await run();
 
     expect(res._status).toBe(500);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron refit-lottery-ticker-stats threw Error',
+      cronHealthEvent('refit-lottery-ticker-stats', 'cron-exception'),
+    );
   });
 
   it('fails the run (500) instead of fitting on a malformed counts row', async () => {
@@ -171,5 +180,9 @@ describe('refit-lottery-ticker-stats (shadow)', () => {
 
     expect(res._status).toBe(500);
     expect(mockAddBreadcrumb).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron refit-lottery-ticker-stats threw Error',
+      cronHealthEvent('refit-lottery-ticker-stats', 'cron-exception'),
+    );
   });
 });

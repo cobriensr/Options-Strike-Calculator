@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { mockRequest, mockResponse } from './helpers';
+import { cronHealthEvent, mockRequest, mockResponse } from './helpers';
 
 const mockSql = vi.fn();
 
@@ -11,7 +11,11 @@ vi.mock('../_lib/db.js', () => ({
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
-  Sentry: { captureException: vi.fn(), setTag: vi.fn() },
+  Sentry: {
+    captureException: vi.fn(),
+    setTag: vi.fn(),
+    captureMessage: vi.fn(),
+  },
   metrics: { increment: vi.fn() },
 }));
 
@@ -217,6 +221,12 @@ describe('reconcile-greek-flow-etf handler', () => {
       'reconcile-greek-flow-etf',
       expect.objectContaining({ status: 'success' }),
     );
+    // The wrapper's cron_health event for the failed run.
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron reconcile-greek-flow-etf threw Error',
+      cronHealthEvent('reconcile-greek-flow-etf', 'cron-exception'),
+    );
   });
 
   it('lists every scope that failed to write, per-expiry ones included', async () => {
@@ -239,6 +249,10 @@ describe('reconcile-greek-flow-etf handler', () => {
         message:
           'reconcile-greek-flow-etf: store write failed for 2026-04-27 (failed ticks: SPY/all=2, QQQ/all=1, SPY/0dte=1, QQQ/0dte=1)',
       }),
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron reconcile-greek-flow-etf threw Error',
+      cronHealthEvent('reconcile-greek-flow-etf', 'cron-exception'),
     );
   });
 
