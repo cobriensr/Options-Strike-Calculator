@@ -24,14 +24,6 @@ updates:
           - 'prettier-plugin-tailwindcss'
           - 'tailwindcss'
           - '@tailwindcss/*'
-    ignore:
-      # >=3.9.7 pulls @vercel/cli-config >=0.2.6, which inlines zod 4.1.11
-      # where the package.json override can't reach it. Remove together
-      # with the override per the zod note in audit-ci.jsonc. `ignore` also
-      # suppresses security PRs for these versions; audit-ci in CI still
-      # fails on any new moderate-or-higher @vercel/functions advisory.
-      - dependency-name: '@vercel/functions'
-        versions: ['>=3.9.7']
 
   - package-ecosystem: 'pip'
     directory: '/ml'

@@ -56,7 +56,7 @@
     "@upstash/redis": "^1.36.4",
     "@vercel/analytics": "^2.0.1",
     "@vercel/blob": "^2.3.3",
-    "@vercel/functions": "^3.4.4",
+    "@vercel/functions": "^3.13.0",
     "@vercel/speed-insights": "^2.1.0",
     "@vercel/toolbar": "^0.2.2",
     "botid": "^1.5.11",
@@ -78,9 +78,6 @@
     },
     "@vercel/blob": {
       "undici": "^6.29.1"
-    },
-    "@vercel/cli-config": {
-      "zod": "^4.6.6"
     },
     "@vercel/nft": {
       "glob": "^14.0.6"

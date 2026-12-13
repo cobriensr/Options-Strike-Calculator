@@ -119,23 +119,6 @@
     // Remove the entry once `npm view @vercel/toolbar
     // dependencies.@tinyhttp/app` reports a version whose send is >=2.2.6.
 
-    // zod is NOT allowlisted: package.json `overrides` forces
-    // @vercel/cli-config's zod onto `^4.6.6` (GHSA-mrhx-c7xc-m3w5). Every
-    // @vercel/cli-config release through 0.3.3 (checked 2026-10-23)
-    // exact-pins zod 4.1.11, so no parent upgrade fixes it. The override
-    // only lands on cli-config <=0.2.5 (today 0.2.0, via @vercel/functions
-    // 3.6.2 → @vercel/oidc 3.6.0), whose dist/index.js re-exports modules
-    // that require("zod"). cli-config >=0.2.6 (pulled by @vercel/functions
-    // >=3.9.7) inlines zod 4.1.11 into dist/index.js, where no override can
-    // reach it and npm audit cannot see it, so do not bump
-    // @vercel/functions past 3.9.6 (.github/dependabot.yml ignores >=3.9.7).
-    // Reachability: the @vercel/functions package root never loads
-    // @vercel/oidc (only the `@vercel/functions/oidc` subpath does), this
-    // repo imports only `waitUntil` from the root, and cli-config's zod
-    // only parses local Vercel CLI auth/config files. Once
-    // `npm view @vercel/cli-config dependencies.zod` reports >=4.6.6, drop
-    // the override and the Dependabot ignore.
-
     // glob is NOT allowlisted: package.json `overrides` forces glob onto
     // the patched 14.x line (`^14.0.6`) under each of its three users.
     // 14.0.2 fixed GHSA-3g3m-2fjr-6pw4 (an aborted async walk keeps reading
