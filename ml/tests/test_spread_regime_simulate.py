@@ -16,11 +16,14 @@ So the put spread is 6890/6880: mid credit 1.10 - 0.70 = 0.40, natural
 from __future__ import annotations
 
 import math
+import subprocess
+import sys
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from src.spread_regime import extract, manage, simulate
+from src.spread_regime import extract, manage, pricing, simulate
 
 DAY = "2026-03-10"
 SPOT = 7000.0
@@ -634,12 +637,12 @@ def test_condor_fees_are_4_contracts_each_way_and_settlement_has_no_exit_fee():
 # ── Spot alignment ──────────────────────────────────────────────────────────
 
 
-def raw_leg(bid: float, ask: float, delta_q: float, spot_q: float) -> simulate.Leg:
-    return simulate.Leg(7000.0, bid, ask, 1.0, delta_q, spot_q)
+def raw_leg(bid: float, ask: float, delta_q: float, spot_q: float) -> pricing.Leg:
+    return pricing.Leg(7000.0, bid, ask, 1.0, delta_q, spot_q)
 
 
 def test_alignment_moves_bid_and_ask_by_the_same_amount():
-    moved = simulate.align(raw_leg(0.90, 1.10, 0.40, 7000.0), 7002.5)
+    moved = pricing.align(raw_leg(0.90, 1.10, 0.40, 7000.0), 7002.5)
     assert moved.shift == pytest.approx(1.0) and moved.shifted
     assert moved.bid - 0.90 == pytest.approx(1.0)
     assert moved.ask - 1.10 == pytest.approx(1.0)
@@ -647,7 +650,7 @@ def test_alignment_moves_bid_and_ask_by_the_same_amount():
 
 
 def test_alignment_floors_each_side_at_0():
-    moved = simulate.align(raw_leg(0.90, 1.10, -0.10, 7000.0), 7010.0)  # shift -1.0
+    moved = pricing.align(raw_leg(0.90, 1.10, -0.10, 7000.0), 7010.0)  # shift -1.0
     assert moved.shift == pytest.approx(-1.0)
     assert moved.bid == 0.0
     assert moved.ask == pytest.approx(0.10)
@@ -661,7 +664,7 @@ def test_alignment_floors_each_side_at_0():
 def test_alignment_leaves_a_leg_unshifted_without_all_three_inputs(
     delta_q, spot_q, spot
 ):
-    moved = simulate.align(raw_leg(0.90, 1.10, delta_q, spot_q), spot)
+    moved = pricing.align(raw_leg(0.90, 1.10, delta_q, spot_q), spot)
     assert not moved.shifted and moved.shift == 0.0
     assert (moved.bid, moved.ask) == (0.90, 1.10)
 
@@ -671,7 +674,7 @@ def test_alignment_leaves_a_leg_unshifted_without_all_three_inputs(
 )
 def test_alignment_leaves_a_nan_quote_unshifted(bid, ask):
     # max(0.0, nan) is 0.0, so flooring a NaN side would turn it into a real 0.
-    moved = simulate.align(raw_leg(bid, ask, -0.10, 7000.0), 7010.0)
+    moved = pricing.align(raw_leg(bid, ask, -0.10, 7000.0), 7010.0)
     assert not moved.shifted and moved.shift == 0.0
     for got, raw in ((moved.bid, bid), (moved.ask, ask)):
         assert got == raw or (math.isnan(got) and math.isnan(raw))
@@ -730,8 +733,8 @@ def test_an_entry_credit_is_aligned_with_the_same_function():
     row = pick(rows)
     assert not row["skipped"]
     assert row["spot_entry"] == 7010.0
-    short = simulate.align(simulate.Leg(6890.0, 1.00, 1.20, 1.0, -0.10, SPOT), 7010.0)
-    wing = simulate.align(simulate.Leg(6880.0, 0.00, 0.05, 1.0, -0.07, SPOT), 7010.0)
+    short = pricing.align(pricing.Leg(6890.0, 1.00, 1.20, 1.0, -0.10, SPOT), 7010.0)
+    wing = pricing.align(pricing.Leg(6880.0, 0.00, 0.05, 1.0, -0.07, SPOT), 7010.0)
     assert (wing.bid, wing.ask) == (0.0, 0.0)
     assert row["credit_mid"] == pytest.approx(short.mid - wing.mid)
     assert row["credit_mid"] == pytest.approx(0.10)
@@ -1147,3 +1150,50 @@ def test_run_with_no_day_to_simulate_fails(tmp_path, capsys):
     write_inputs(tmp_path, {"2026-11-27": on_day("2026-11-27", good_day())})
     assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 1
     assert "no day to simulate" in capsys.readouterr().out
+
+
+# ── The command line and the import graph, in a fresh interpreter ───────────
+
+ML_DIR = Path(__file__).resolve().parents[1]
+
+
+def run_child(*args: str) -> subprocess.CompletedProcess[str]:
+    """Run a fresh interpreter from ml/, the way the CLI is run."""
+    return subprocess.run(
+        [sys.executable, *args],
+        cwd=ML_DIR,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def test_the_cli_runs_under_python_m(tmp_path):
+    # `python -m` runs simulate as __main__, not under its package name.
+    write_inputs(tmp_path, {DAY: good_day()})
+    done = run_child(
+        "-m", "src.spread_regime.simulate", "run", "--data-dir", str(tmp_path)
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(pd.read_parquet(tmp_path / "trades.parquet")) == 30
+    assert "mid net total, hold_1430 / stop_2x / h3_managed: " in done.stdout
+
+
+def test_pricing_and_manage_never_import_simulate():
+    # The import graph runs one way: simulate -> manage -> pricing.
+    code = (
+        "import sys\n"
+        "def loaded():\n"
+        "    return sorted(m for m in sys.modules if m.startswith('src.spread_regime.'))\n"
+        "import src.spread_regime.pricing\n"
+        "print(loaded())\n"
+        "import src.spread_regime.manage\n"
+        "print(loaded())\n"
+    )
+    done = run_child("-c", code)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines() == [
+        "['src.spread_regime.pricing']",
+        "['src.spread_regime.manage', 'src.spread_regime.pricing']",
+    ]

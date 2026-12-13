@@ -34,7 +34,7 @@ from test_spread_regime_simulate import (
     write_inputs,
 )
 
-from src.spread_regime import manage, simulate
+from src.spread_regime import manage, pricing, simulate
 from src.spread_regime.features import spot_rows
 
 UNALIGNED = {"credit_mid_unaligned", "debit_mid_unaligned", "pnl_net_mid_unaligned"}
@@ -131,13 +131,13 @@ def test_a_leg_with_no_usable_quote_yet_leaves_its_minutes_unmarked():
     )
     spots = spot_rows(frame)
     trades = simulate.quote_context(frame.loc[frame["is_0dte"]], spots)
-    side = simulate.Side(
+    side = pricing.Side(
         "put",
         None,
         short_strike=6890.0,
         long_strike=6880.0,
-        short_px=simulate.Aligned(1.00, 1.20, 0.0, True),
-        long_px=simulate.Aligned(0.60, 0.80, 0.0, True),
+        short_px=pricing.Aligned(1.00, 1.20, 0.0, True),
+        long_px=pricing.Aligned(0.60, 0.80, 0.0, True),
     )
     grid = manage.minute_grid(spots, at("09:00"), at("14:30"))
     path = manage.side_path(manage.usable_quotes(trades), side, grid, "09:00")
@@ -200,8 +200,8 @@ def test_a_leg_quoted_at_an_old_spot_is_marked_at_the_minutes_spot():
         spot_print("10:00:30", 6980.0),
         exit_chain(),
     )
-    short = simulate.align(simulate.Leg(6890.0, 2.00, 2.20, 1.0, -0.30, 6990.0), 6980.0)
-    wing = simulate.align(simulate.Leg(6880.0, 1.20, 1.40, 1.0, -0.20, 6990.0), 6980.0)
+    short = pricing.align(pricing.Leg(6890.0, 2.00, 2.20, 1.0, -0.30, 6990.0), 6980.0)
+    wing = pricing.align(pricing.Leg(6880.0, 1.20, 1.40, 1.0, -0.20, 6990.0), 6980.0)
     assert short.mid - wing.mid == pytest.approx(1.80)
     row = pick(rows)
     assert row["mae_mid"] == pytest.approx((0.40 - (short.mid - wing.mid)) * 100)
@@ -325,8 +325,8 @@ def test_the_stop_triggers_on_the_mid_mark_and_fills_at_that_minutes_aligned_clo
         puts_at("13:00:00", (5.00, 5.20), (0.60, 0.80)),
         exit_chain(),
     )
-    short = simulate.align(simulate.Leg(6890.0, 1.60, 1.80, 0.5, -0.10, SPOT), 6995.0)
-    wing = simulate.align(simulate.Leg(6880.0, 0.70, 0.90, 0.5, -0.07, SPOT), 6995.0)
+    short = pricing.align(pricing.Leg(6890.0, 1.60, 1.80, 0.5, -0.10, SPOT), 6995.0)
+    wing = pricing.align(pricing.Leg(6880.0, 0.70, 0.90, 0.5, -0.07, SPOT), 6995.0)
     debit_mid, debit_nat = short.mid - wing.mid, short.ask - wing.bid
     assert debit_mid == pytest.approx(1.05) and debit_nat == pytest.approx(1.25)
 

@@ -4,8 +4,10 @@ Spec: docs/superpowers/specs/2026-12-11-credit-spread-regime-backtest.md
 ("Marks for MAE and the stop", "MAE", "Comparison exits", "The H3 management
 rule"), with the Task 3b rulings folded into the rules below. simulate.py builds
 the rows; this module follows each traded spread minute by minute after its
-entry, and prices every minute through simulate's own close (`close_legs`, which
-aligns each leg with `align` and clips with `clip_debit`).
+entry, and prices every minute through pricing.py's close (`close_legs`, which
+aligns each leg with `align` and clips with `clip_debit`), the same one the
+14:30 exit uses. Of this package's modules it imports pricing.py only, never
+simulate.py, so the two never import each other.
 
   Minutes     each minute m with entry < m <= 14:30. S_m is the last spot print
               before m:00 (NaN when there is none).
@@ -47,11 +49,19 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-# simulate.py imports this module, and this module prices through simulate's
-# functions. It reads them at call time, so either module can be imported first.
-from src.spread_regime import simulate as sim
-
-NAN = float("nan")
+from src.spread_regime.pricing import (
+    CONTRACT,
+    MINUTE,
+    NAN,
+    POINT_DOLLARS,
+    STALE_MINUTES,
+    Close,
+    Leg,
+    Side,
+    clip_debit,
+    close_legs,
+    is_usable,
+)
 
 STOP_2X = "stop_2x"
 H3_MANAGED = "h3_managed"
@@ -59,9 +69,6 @@ H3_SKIP = "h3_skip"
 
 STOP_MULTIPLE = 2.0  # the stop: a mid debit of 2 x the mid entry credit
 R_KNOWN_AT = "11:00"  # R reads the five candles before 11:00
-
-_CONTRACT = ["option_type", "strike"]
-_MINUTE = np.timedelta64(1, "m")
 
 
 # ── The H3 firing time ──────────────────────────────────────────────────────
@@ -142,8 +149,8 @@ class LegPath:
     spot_q: list[float]
     fresh: np.ndarray  # bool: a quote at most 5 minutes old
 
-    def leg(self, i: int) -> sim.Leg:
-        return sim.Leg(
+    def leg(self, i: int) -> Leg:
+        return Leg(
             self.strike,
             self.bid[i],
             self.ask[i],
@@ -178,7 +185,7 @@ class Quotes:
             return np.where(positions >= 0, values[positions], NAN)
 
         quoted = self.times[np.maximum(positions, 0)]
-        age = np.where(positions >= 0, (minutes - quoted) / _MINUTE, NAN)
+        age = np.where(positions >= 0, (minutes - quoted) / MINUTE, NAN)
         return LegPath(
             strike,
             take(self.bid).tolist(),
@@ -186,15 +193,15 @@ class Quotes:
             age.tolist(),
             take(self.delta_q).tolist(),
             take(self.spot_q).tolist(),
-            age <= sim.STALE_MINUTES,  # NaN (no quote) is not fresh
+            age <= STALE_MINUTES,  # NaN (no quote) is not fresh
         )
 
 
 def usable_quotes(trades: pd.DataFrame) -> Quotes:
     """`Quotes` from `simulate.quote_context`'s frame of the day's 0DTE trades."""
-    good = trades.loc[sim.is_usable(trades["nbbo_bid"], trades["nbbo_ask"])]
+    good = trades.loc[is_usable(trades["nbbo_bid"], trades["nbbo_ask"])]
     return Quotes(
-        good.groupby(_CONTRACT, sort=False).indices,
+        good.groupby(CONTRACT, sort=False).indices,
         good["ct_ts"].to_numpy().astype("datetime64[us]"),
         good["nbbo_bid"].to_numpy(),
         good["nbbo_ask"].to_numpy(),
@@ -215,15 +222,15 @@ class SidePath:
     spot: list[float]  # S_m
     short: LegPath
     long: LegPath
-    marks: list[sim.Close | None]  # the close at each marked minute; None unmarked
+    marks: list[Close | None]  # the close at each marked minute; None unmarked
 
-    def close_at(self, i: int) -> sim.Close:
+    def close_at(self, i: int) -> Close:
         """The close at path minute `i` on the legs' latest usable quotes, however
         old; a leg over 5 minutes old is counted in `stale_legs`."""
-        return sim.close_legs(self.short.leg(i), self.long.leg(i), self.spot[i])
+        return close_legs(self.short.leg(i), self.long.leg(i), self.spot[i])
 
 
-def side_path(quotes: Quotes, side: sim.Side, grid: Grid, entry: str) -> SidePath:
+def side_path(quotes: Quotes, side: Side, grid: Grid, entry: str) -> SidePath:
     """A traded side's marks from its entry ("HH:MM") to 14:30."""
     start = bisect_right(grid.clock, entry)
     minutes = grid.at[start:]
@@ -232,7 +239,7 @@ def side_path(quotes: Quotes, side: sim.Side, grid: Grid, entry: str) -> SidePat
     spot = grid.spot[start:]
     marked = short.fresh & long.fresh
     marks = [
-        sim.close_legs(short.leg(i), long.leg(i), spot[i]) if marked[i] else None
+        close_legs(short.leg(i), long.leg(i), spot[i]) if marked[i] else None
         for i in range(len(minutes))
     ]
     return SidePath(side.credit_mid, grid.clock[start:], spot, short, long, marks)
@@ -247,17 +254,17 @@ class Exit:
 
     end: int  # the path minute it closes at; it is marked through this minute
     clock: str  # that minute, "HH:MM"
-    close: sim.Close
+    close: Close
     stopped: bool = False
 
 
-def hold_exit(path: SidePath, held: sim.Close) -> Exit:
+def hold_exit(path: SidePath, held: Close) -> Exit:
     """The 14:30 exit: `held` is the spread's close in simulate's exit book."""
     end = len(path.clock) - 1
     return Exit(end, path.clock[end], held)
 
 
-def stop_exit(path: SidePath, held: sim.Close) -> Exit:
+def stop_exit(path: SidePath, held: Close) -> Exit:
     """The 2x stop: the first marked minute whose mid debit is >= 2 x the mid
     entry credit, closed at that minute's mark; otherwise the 14:30 exit."""
     trigger = STOP_MULTIPLE * path.credit_mid
@@ -318,8 +325,8 @@ def path_marks(
             shifts += mark.unshifted_legs
         else:
             if whole:
-                debit = sim.clip_debit(debit)[0]
-            lowest = min(lowest, (credit_mid - debit) * sim.POINT_DOLLARS)
+                debit = clip_debit(debit)[0]
+            lowest = min(lowest, (credit_mid - debit) * POINT_DOLLARS)
             marked += 1
             unshifted += shifts
     return Marks(lowest, marked, last + 1 - marked, unshifted)
