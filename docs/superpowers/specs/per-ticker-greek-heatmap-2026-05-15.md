@@ -156,6 +156,7 @@ Each phase is independently shippable + committable. Per-phase loop: implement �
 2. **Weekends / holidays (no 0DTE expiry):** Show empty state with text "0DTE expiry not available — next session: <date>".
 3. **Net flow cumulative computation:** Server-side `SUM(...) OVER (PARTITION BY ticker, date ORDER BY ts)` so the API contract is "cumulative as of latest tick".
 4. **Net flow display:** Three rows — NCP, NPP, Total (NCP + NPP). Total is green when positive, red when negative. No "BULLISH/BEARISH" interpretive chip.
+   - **As built, 2026-12-13 (owner approved; commit cbe9ee823):** Total is NCP − NPP. UW's net call and net put premium are both ask side minus bid side, so put buying makes NPP positive, which is bearish. NCP + NPP counted it as bullish.
 5. **Top-5 strike selection metric:** Net — `|call_gamma_oi + put_gamma_oi|` per strike, sort desc.
 6. **Charm/Vanna sign convention:** `call_charm_oi + put_charm_oi` (net per strike), color by sign.
 7. **Phase order:** Ship Phases 1, 3, 4 first (live UI). Defer Phase 2 (90-day REST backfill) until UI is shipped. ML-readiness comes after the live read works.
