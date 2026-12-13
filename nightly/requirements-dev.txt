@@ -2,7 +2,7 @@
 # The Dockerfile installs only requirements.txt, so none of these ship in the image.
 -r requirements.txt
 pytest>=9.2.0
-pytest-cov>=6
+pytest-cov>=7.1.0
 respx>=0.23.1
 moto[s3]>=5.2.6
 # Capped at the minor: ruff adds/promotes stable rules only in minor releases.
