@@ -237,6 +237,7 @@ Each phase is committed with its tests and is useful on its own.
 ### Phase 3: spread simulation
 
 - **Create** `ml/src/spread_regime/simulate.py`, `ml/tests/test_spread_regime_simulate.py`.
+  As built (2026-12-13): Phase 3 shipped in three modules. `pricing.py` holds the shared constants, `Side`, `align` and the leg pricing. `manage.py` holds the per-minute marks, MAE, the 2× stop and the H3 rule. `simulate.py` holds strike choice, entries, the exits and the CLI. Imports run one way: simulate → manage → pricing. The tests are `test_spread_regime_simulate.py` and `test_spread_regime_manage.py`, with shared tape helpers in `ml/tests/spread_regime_fixtures.py`.
 - For each day, entry time and structure: strike choice, entry fills, the 14:30 exit, settlement, the stop variant, the H3 rule, MAE, skip reasons. Write `ml/data/spread_regime/trades.parquet`, one row per (day, entry, structure, exit policy).
 - **Tests:** synthetic quotes for:
   - mid versus natural credit;
