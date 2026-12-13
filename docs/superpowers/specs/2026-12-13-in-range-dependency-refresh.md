@@ -111,14 +111,24 @@ Post-deploy checks, for code that only runs in production:
   - it loads in a browser with no console errors;
   - a DB-backed endpoint returns 200;
   - `/api/auth/schwab-status` answers;
-  - a BotID-protected request passes.
+  - a BotID-protected request passes;
+  - after 3a, `GET /api/ml/plots` and one `/api/ml/plot-image` return 200. Both read Blob.
 
-  Then check Vercel runtime errors for the new deployment. The tests mock the Neon and Upstash drivers, and BotID runs only on Vercel, so the gate can't see a break in them.
+  Then check Vercel runtime errors for the new deployment. The tests mock the Neon, Upstash and Blob clients, and BotID runs only on Vercel, so the gate can't see a break in them.
 - **After 3c,** confirm that a production Sentry event or cron check-in still arrives. Sentry runs only when `VERCEL_ENV === 'production'`.
 
 If a group fails the gate after two fix attempts, drop the package that breaks it, commit the rest, and report the dropped package. To find the breaking package, install the group one package at a time.
 
 Heads-up for other sessions: after 3i lands, a branch rebased onto `main` picks up prettier 3.10. Its gate may then reformat lines in files that branch edits.
+
+### As built: 3a notes (2026-12-13)
+
+- **Neon 1.2.2 defers URL validation.** `neon(url)` no longer throws on a malformed `DATABASE_URL`; the first query does, and that message carries the whole connection string. To keep the redaction, `getDb` (`api/_lib/db.ts`) now parses the URL with the driver's `parseIntoClientConfig` before calling `neon()`, and a test that runs the real package covers it. The tests mock `neon`, so the gate could not see the change.
+- **zod GHSA-mrhx-c7xc-m3w5 is allowlisted, not overridden.** `@vercel/blob` 2.4.1 and later depend on `@vercel/oidc` 3.x, which pins `@vercel/cli-config` 0.3.1, and cli-config pins `zod` 4.1.11. cli-config's entry bundles that zod, so an `overrides` entry would change only the audit, not the code that runs. The reachability argument is in `audit-ci.jsonc`.
+- **Blob 2.9.0 auth:** every call without a `token:` option first tries Vercel OIDC, and uses OIDC only when `BLOB_STORE_ID` is set. On 2026-12-13 the production env (63 variables, names only) had `BLOB_READ_WRITE_TOKEN` and no `BLOB_STORE_ID`, so our calls keep using the token.
+- **`@dsnp/parquetjs` 1.9.4** declares `engines.node >=24.18.0` and uses `zlib.zstdCompressSync` lazily, for zstd only, which we don't use. Nothing enforces engines here, and CI and local run Node 24.22.
+- **Transitive majors from parquetjs 1.9.4:** it exact-pins `@zenfs/core` 2.3.8, which moves `utilium` from 3.x to 2.x and `memium` from 1.x to 0.x. It also brings in `@xterm/xterm`. All of these sit behind parquetjs's `browser` field; its Node entry, `dist/parquet.js`, loads none of them.
+- **Transitive majors from thrift 0.24.0:** its `ws` moves from 5.x to 8.x. Our code never uses the WebSocket transport.
 
 ## Held back on purpose
 
