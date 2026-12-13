@@ -1085,9 +1085,9 @@ describe('analyze system prompt — the UW deltas rules say what window each sig
     );
   });
 
-  it('takes the ETF tide delta from the first reading since the open, not the earliest of today, and reads put buying as bearish', () => {
+  it('takes the ETF tide delta from the first reading since the open, not the earliest of today, and names both sides of the put sign', () => {
     expect(rules).toContain(
-      'Delta = latest (ncp-npp) minus the first reading since the 08:30 CT open; put buying counts as bearish.',
+      'Delta = latest (ncp-npp) minus the first reading since the 08:30 CT open; put buying (NPP rising) counts as bearish, put selling as bullish.',
     );
     expect(rules).not.toContain('(ncp+npp)');
   });

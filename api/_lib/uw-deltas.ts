@@ -48,7 +48,7 @@
  *      SPXW 0-1 DTE index alerts at ingest. No further filtering
  *      needed at query time — every row is a "whale print".
  *
- *   4. `flow_data` (migration id 6, `fetch-etf-tide.ts`)
+ *   4. `flow_data` (migration id 4, `fetch-etf-tide.ts`)
  *      Columns: date, timestamp, source, ncp, npp, net_volume
  *      Sources include: 'spy_etf_tide', 'qqq_etf_tide'
  *      Shape: 5-minute candles. Each row is cumulative NCP/NPP for

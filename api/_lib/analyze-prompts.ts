@@ -1013,7 +1013,7 @@ Signal definitions:
 - ETF tide divergence: SPY and QQQ "ETF tide" = options flow on the
   ETF's underlying HOLDINGS (not the ETF itself). Delta = latest
   (ncp-npp) minus the first reading since the 08:30 CT open; put
-  buying counts as bearish.
+  buying (NPP rising) counts as bearish, put selling as bullish.
   Classifications:
   - SPY_LEADING_BULL: SPY delta > +$50M AND QQQ delta < -$50M
     (broad-market rally without tech participation). Prefer
