@@ -65,6 +65,15 @@ All times are CT.
 - A leg's delta at minute m is the last **non-null** `delta` before m (about 900–1,200 0DTE rows a day have it NULL).
 - A quote is **stale** when its age is over 5 minutes, and **unusable** when bid > ask or ask ≤ 0.
 - Mid = (bid + ask) / 2.
+- **Spot alignment (owner, 2026-12-13).** Each leg's quote comes from its own last trade, so a spread's two legs can be quoted minutes apart. On a deep in-the-money spread, the SPX move between those two trades lands in the debit almost point for point, so the old rule priced those closes too cheap. Every price used at minute m is therefore moved to one common spot, S_m:
+  - S_m is the last spot print before m:00.
+  - Take q, the trade the leg's quote comes from. Shift both its bid and its ask by d × (S_m − s_q), then floor each at 0.
+  - s_q is q's own `underlying_price` when that is non-null and > 0. Otherwise it is the last spot print at or before q.
+  - d is q's own `delta` when that is non-null. Otherwise it is the contract's last non-null delta at or before q.
+  - With no S_m, no s_q or no d, the leg gets no shift, and the case is counted.
+  - Stale and unusable are still judged on the raw quote, and strikes are still chosen by raw delta.
+  - The shift applies everywhere a leg is priced: entry credits, the 14:30 exit, the per-minute marks, the stop fill and the H3 close. Settlement is intrinsic and needs none.
+  - The amendment came after Phase 3's real-data check, which found the timing error, and it is the owner's decision. The unaligned prices stay in the output as a side column (see Fills and P&L), so the change can be audited.
 
 ### Structures
 
@@ -84,6 +93,8 @@ All times are CT.
 - **Mid (primary; the owner fills near mid, 2026-12-12):** credit = mid(short) − mid(long). Debit to close = mid(short) − mid(long).
 - **Natural (shown alongside, as the cost check):** credit = bid(short) − ask(long); debit to close = ask(short) − bid(long). Mid minus natural is the bid/ask cost: what the result would give back on a day when fills come at the far side.
 - **Clipping, both pricings:** a debit to close is clipped to [0, 10 points]. A 10-wide spread is never worth more than 10, so a limit order at the width fills, and wide quotes on a deep in-the-money pair can't make the loss exceed max risk. Clipped closes are counted.
+  - An iron condor's total debit is also clipped to [0, 10] (ruling, 2026-12-13): only one side can finish in the money, so a 10-wide condor is never worth more than 10. That keeps its loss within its max risk of 1,000 − total credit.
+- **Unaligned side column (owner, 2026-12-13):** the mid credit, mid debit and net P&L are also computed without the spot alignment in Quotes, for the 14:30 exit, on the same traded rows. They are a sensitivity only. Skips, the hypotheses and every headline use the aligned prices.
 - **Exit (primary):** buy back at 14:30, at mid. If a leg is stale at 14:30, use its latest quote, however old, and count it. Far-OTM legs often quote 0.00 / 0.05, which makes this a small cost, not a hole.
 - **Fees:** F = $1.30 per contract each time it is opened or closed (owner, 2026-12-11), applied at entry and at the 14:30 exit (4 contracts each way for a condor). Every table shows gross and net.
 - **Trade P&L** = (credit − debit) × 100 − fees. Also shown as % of max risk.
@@ -282,7 +293,8 @@ Each phase is committed with its tests and is useful on its own.
 | FDR | BH, q = 0.10 | author |
 | Bootstrap | stratified moving blocks of 5 days, 10,000 resamples, 90% interval; < 10 days → no interval | author |
 | Sensitivity | one-sided α = 0.05, 80% power; pooled SD (unpaired), SD of per-day differences (paired) | author |
-| Debit to close | clipped to [0, 10 points], both pricings | author |
+| Debit to close | clipped to [0, 10 points], both pricings; a condor's total too | author; condor total 2026-12-13 |
+| Leg spot alignment | bid and ask shifted by delta × (S_m − the quote trade's spot), floored at 0 | owner, 2026-12-13 |
 | Extraction hours | not 08:00–15:30 CT on any weekday, checked before each day | author |
 
 ## Open questions
