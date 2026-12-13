@@ -106,17 +106,37 @@
     // Remove each entry once `npm view <pkg> dependencies.undici` reports
     // >=6.29.1.
 
-    // zod is NOT allowlisted: package.json `overrides` forces zod onto
-    // `^4.6.6` under @vercel/blob (GHSA-mrhx-c7xc-m3w5: memory exhaustion
-    // validating oversized constrained collections, fixed in 4.6.6). Blob
-    // 2.4.1 and later depend on `@vercel/oidc ^3.6.1`, whose latest 3.x
-    // (3.8.10, checked 2026-12-13) exact-pins @vercel/cli-config 0.3.1, which
-    // exact-pins zod 4.1.11. No parent upgrade fixes it: blob 2.9.0 is the
-    // latest, and @vercel/oidc 4 and later (the line @vercel/functions uses)
-    // are outside blob's range. cli-config only parses the local Vercel CLI
-    // config and auth files with zod, and its zod 4.6 build loads and imports
-    // fine. Remove the entry once `npm view @vercel/blob dependencies` shows
-    // an `@vercel/oidc` range whose latest release resolves zod >=4.6.6.
+    // ── zod under @vercel/blob (never loaded at runtime) ──────────────────
+    // GHSA-mrhx-c7xc-m3w5 (high, published 2026-10-01): zod below 4.6.6 can
+    // exhaust memory while validating an oversized constrained collection.
+    // The one path is @vercel/blob 2.9.0 > @vercel/oidc 3.8.10 >
+    // @vercel/cli-config 0.3.1 > zod 4.1.11, installed at
+    // node_modules/@vercel/blob/node_modules/zod. No fix exists (checked
+    // 2026-12-13):
+    // - Parent upgrade: blob 2.9.0 is the latest, and asks for
+    //   `@vercel/oidc ^3.6.1`. The latest 3.x, 3.8.10, exact-pins cli-config
+    //   0.3.1, which exact-pins zod 4.1.11. @vercel/oidc 4 and later (the line
+    //   @vercel/functions uses, whose cli-config 0.5.0 asks for `zod ^4.6.6`)
+    //   are outside blob's range. npm's own suggested fix is @vercel/blob
+    //   2.4.0, a downgrade.
+    // - Override: it would change only this audit. cli-config's `main` entry,
+    //   dist/index.js (its exports map offers that and `./paths`), bundles its
+    //   own zod, so the installed zod package is never required: loading
+    //   `@vercel/blob`, which loads @vercel/oidc and that entry, pulls in no
+    //   module from any zod directory (checked 2026-12-13 against
+    //   require.cache). An override would swap a package that nothing loads.
+    // Reachability: cli-config only parses the Vercel CLI's own config and
+    // auth files in the local config directory (@vercel/oidc calls
+    // getGlobalPathConfig, tryReadAuthConfig and getLikelyEffectiveCredStorage
+    // on it). Those files exist on a developer's machine after `vercel login`,
+    // not in a Vercel Function, and nothing hands cli-config request data or
+    // any other external input. The advisory needs an oversized collection
+    // in the input being validated.
+    // Remove this entry once `npm view @vercel/blob dependencies` shows an
+    // `@vercel/oidc` range whose latest release resolves zod >=4.6.6, or
+    // `npm ls zod` shows no copy below 4.6.6. audit-ci flags the entry with
+    // "Consider not allowlisting" once it matches nothing.
+    "GHSA-mrhx-c7xc-m3w5", // zod: memory exhaustion on oversized constrained collections (high)
 
     // @tinyhttp/send is NOT allowlisted: package.json `overrides` forces it
     // to 2.2.10 under @vercel/toolbar (GHSA-6j45-w2wp-gg6g, published
