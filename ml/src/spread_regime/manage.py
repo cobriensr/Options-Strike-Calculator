@@ -73,9 +73,10 @@ H3_SKIP = "h3_skip"
 STOP_MULTIPLE = 2.0  # the stop: a mid debit of 2 x the mid entry credit
 R_KNOWN_AT = "11:00"  # R reads the five candles before 11:00
 
-# A zero-padded "HH:MM". The hour needs no range here: `_known_at` also bounds
-# the value at 14:30, and as zero-padded strings compare in clock order.
-_HHMM = re.compile(r"\d\d:[0-5]\d")
+# A zero-padded "HH:MM" in ASCII digits ([0-9], since \d also matches other
+# scripts' digits). The hour needs no range here: `_known_at` also bounds the
+# value at 14:30, and as zero-padded strings compare in clock order.
+_HHMM = re.compile(r"[0-9]{2}:[0-5][0-9]")
 
 
 # ── The H3 firing time ──────────────────────────────────────────────────────

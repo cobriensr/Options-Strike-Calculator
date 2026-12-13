@@ -514,6 +514,11 @@ def test_the_h3_firing_time_is_the_earlier_of_r_and_i(r_fires, i_known_at, expec
         "10:60",
         "14:31",
         "15:00",
+        # Non-ASCII digits (Arabic-Indic 3, 9 and 0), which a bare \d accepts. The
+        # first two sort below 14:30, so only the digit check can reject them.
+        "10:2٣",
+        "0٩:30",
+        "1٠:23",
         10.5,
     ],
 )
