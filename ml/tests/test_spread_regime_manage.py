@@ -1,7 +1,7 @@
 """Tests for src.spread_regime.manage: per-minute marks, MAE, the 2x stop and H3.
 
 Each test runs a synthetic day through `simulate.simulate_day` (the tape helpers
-come from test_spread_regime_simulate.py) or calls one of manage's functions
+come from spread_regime_fixtures.py) or calls one of manage's functions
 directly. Nothing here reaches R2, a database or the network.
 
 The standard put spread (spot 7000) is 6890/6880: 6890 quotes 1.00 / 1.20 and
@@ -19,13 +19,14 @@ import math
 import numpy as np
 import pandas as pd
 import pytest
-from test_spread_regime_simulate import (
+from spread_regime_fixtures import (
     DAY,
     NAN,
     SPOT,
     entry_chain,
     exit_chain,
     good_day,
+    on_day,
     pick,
     run_day,
     spot_print,
@@ -654,9 +655,7 @@ def test_a_run_reads_a_missing_r_as_no_contribution(tmp_path):
     # 03-11 has R missing and no break, so it does not fire.
     days = {
         "2026-03-10": good_day(),
-        "2026-03-11": [
-            {**r, "ct_ts": r["ct_ts"].replace(DAY, "2026-03-11")} for r in good_day()
-        ],
+        "2026-03-11": on_day("2026-03-11", good_day()),
     }
     readings = {
         "2026-03-10": {"r_fires": pd.NA, "i_known_at": "10:23"},
