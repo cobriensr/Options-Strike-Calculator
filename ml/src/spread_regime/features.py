@@ -14,6 +14,8 @@ Run from `ml/`:
     .venv/Scripts/python -m src.spread_regime.features compare-live   # daytime only
 
 Every command takes `--data-dir` (default: the one Phase 1 writes to).
+`validate` skips scorecard days with no built row; `validate --require-all`, run
+after a full build, is the Phase 2 gate on all 106 scorecard days.
 
 The readings follow the live panel's rules (api/_lib/regime-0dte.ts) and are
 point-in-time. Canceled trades are dropped, and spot is `underlying_price` where
@@ -252,16 +254,20 @@ LIVE_COLUMNS = (
     "iv_break",
     "iv_break_at",
 )
+# Built from LIVE_COLUMNS, so the query and the tuple cannot drift apart. gex_open is
+# NUMERIC (a string through psycopg2): cast it so it arrives as a float.
 _LIVE_QUERY = (
-    "SELECT date, gate, gex_open::float8 AS gex_open, mostly_red, mostly_red_at, "
-    "iv_break, iv_break_at "
-    "FROM flow_regime_0dte_daily WHERE date BETWEEN %s AND %s ORDER BY date"
+    "SELECT "
+    + ", ".join(f"{c}::float8 AS {c}" if c == "gex_open" else c for c in LIVE_COLUMNS)
+    + f" FROM {LIVE_TABLE} WHERE date BETWEEN %s AND %s ORDER BY date"
 )
 NEON_SLEEP_FROM_HOUR = 18  # Neon sleeps 18:00-05:00 CT
 NEON_WAKE_HOUR = 5
 
 EXIT_ERROR = 1
 EXIT_NEON_ASLEEP = 3
+
+MAX_LISTED_DAYS = 10  # how many days a log line names before it says "..."
 
 
 def _log(line: str = "") -> None:
@@ -720,6 +726,24 @@ def ensure_vix1d(data_dir: Path) -> dict[str, float]:
     return values
 
 
+def vix_coverage_lines(vix: dict[str, float], days: list[str]) -> list[str]:
+    """What the VIX1D file covers, and the days it has no open for.
+
+    A cached `vix1d.csv` is reused as is, so a file saved before the latest days
+    leaves them without a VIX1D open. Delete the file to download a fresh one.
+    """
+    lines = [f"VIX1D file: {len(vix)} dates, last {max(vix, default='none')}"]
+    absent = [day for day in days if day not in vix]
+    if absent:
+        shown = ", ".join(absent[:MAX_LISTED_DAYS])
+        more = " ..." if len(absent) > MAX_LISTED_DAYS else ""
+        lines.append(
+            f"VIX1D has no open for {len(absent)} built day(s): {shown}{more} "
+            "(delete the file to download a fresh one)"
+        )
+    return lines
+
+
 # ── build ───────────────────────────────────────────────────────────────────
 
 
@@ -746,6 +770,8 @@ def build(data_dir: Path) -> int:
     except (requests.RequestException, ValueError) as error:
         _log(f"VIX1D unavailable: {error}")
         return EXIT_ERROR
+    for line in vix_coverage_lines(vix, ok_days):
+        _log(line)
 
     rows = []
     for day in ok_days:
@@ -948,10 +974,12 @@ def _judge_counts(day, checks, data_dir, report) -> None:
         for b in blocks:
             if b.tie_break:
                 lines.append(
-                    f"  block {b.block}: open {b.open_spot} (first minute mfo "
-                    f"{b.first_mfo}, spread {b.spread_first:.3f}), close {b.close_spot} "
-                    f"(last minute mfo {b.last_mfo}, spread {b.spread_last:.3f}), "
-                    f"|close - open| {abs(b.close_spot - b.open_spot):.3f} <= "
+                    f"  block {b.block}: first print {b.open_spot} (first minute mfo "
+                    f"{b.first_mfo}, spread {b.spread_first:.3f}), last print "
+                    f"{b.close_spot} (last minute mfo {b.last_mfo}, spread "
+                    f"{b.spread_last:.3f}); these are extract order, and DuckDB's "
+                    f"arg_min/arg_max may pick another print of the same minute. "
+                    f"|last - first| {abs(b.close_spot - b.open_spot):.3f} <= "
                     f"max spread {max(b.spread_first, b.spread_last):.3f}, "
                     f"colors possible {sorted(b.colors)}"
                 )
@@ -985,8 +1013,9 @@ def validate(data_dir: Path, scorecard_path: Path, *, require_all: bool = False)
         _log(f"{field:<16}{report.compared[field]:>10}{report.mismatched[field]:>12}")
     _log(f"scorecard days with no built row: {len(report.missing_days)}")
     if report.missing_days:
-        shown = ", ".join(report.missing_days[:10])
-        _log(f"  {shown}{' ...' if len(report.missing_days) > 10 else ''}")
+        shown = ", ".join(report.missing_days[:MAX_LISTED_DAYS])
+        more = " ..." if len(report.missing_days) > MAX_LISTED_DAYS else ""
+        _log(f"  {shown}{more}")
     _log(f"tie-break exceptions: {len(report.exceptions)}")
     for block in report.exceptions:
         _log(block)

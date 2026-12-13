@@ -1110,6 +1110,48 @@ def test_build_writes_one_row_per_ok_day_and_skips_malformed_days(built_dir, cap
     assert out["port_iv_break_up"].dtype == "boolean"
     printed = capsys.readouterr().out
     assert "2026-03-12" in printed and "first trade 13:30:02" in printed
+    # The cached Cboe file ends on 03-10, so the second built day has no VIX1D open.
+    assert "VIX1D file: 2 dates, last 2026-03-10" in printed
+    assert "VIX1D has no open for 1 built day(s): 2026-03-11" in printed
+
+
+def test_vix_coverage_lines_say_when_the_file_covers_every_day():
+    vix = {"2026-03-09": 14.0, "2026-03-10": 15.5}
+
+    assert features.vix_coverage_lines(vix, ["2026-03-09", "2026-03-10"]) == [
+        "VIX1D file: 2 dates, last 2026-03-10"
+    ]
+
+
+def test_vix_coverage_lines_name_the_days_the_file_lacks_and_cap_the_list():
+    vix = {"2026-01-02": 17.0}
+    days = ["2026-01-02", *[f"2026-02-{d:02d}" for d in range(1, 13)]]
+
+    lines = features.vix_coverage_lines(vix, days)
+
+    assert lines[0] == "VIX1D file: 1 dates, last 2026-01-02"
+    # Twelve days lack an open; ten are named and the rest are elided.
+    assert lines[1].startswith("VIX1D has no open for 12 built day(s): 2026-02-01, ")
+    assert "2026-02-10 ... (" in lines[1]
+    assert "2026-02-11" not in lines[1]
+    assert "delete the file" in lines[1]
+
+
+def test_vix_coverage_lines_name_exactly_ten_absent_days_in_full():
+    days = [f"2026-02-{d:02d}" for d in range(1, 11)]
+
+    lines = features.vix_coverage_lines({}, days)
+
+    assert "2026-02-10 (delete the file" in lines[1]
+    assert "..." not in lines[1]
+
+
+def test_vix_coverage_lines_cope_with_an_empty_file():
+    assert features.vix_coverage_lines({}, ["2026-03-10"]) == [
+        "VIX1D file: 0 dates, last none",
+        "VIX1D has no open for 1 built day(s): 2026-03-10 "
+        "(delete the file to download a fresh one)",
+    ]
 
 
 def test_build_prints_the_break_minute_of_a_day_whose_put_iv_breaks(
@@ -1471,19 +1513,23 @@ def test_validate_a_blank_scorecard_count_is_unexplained(validated, capsys):
     assert "a count is missing" in capsys.readouterr().out
 
 
-def test_the_port_resolves_ties_the_same_way_on_every_run():
-    day = tie_day()
+def test_the_port_runs_duckdb_on_one_thread(monkeypatch):
+    # With one thread a tie in arg_min / arg_max resolves the same way on every
+    # run (checked by hand on real days with 1 and 4 threads); repeating the port
+    # here could not tell, so the test pins the setting the port opens DuckDB with.
+    configs = []
+    real_connect = features.duckdb.connect
 
-    counts = {
-        tuple(
-            features.old_study_port(day)[k]
-            for k in ("port_green_pre11", "port_red_pre11")
-        )
-        for _ in range(5)
-    }
+    def spy(*args, **kwargs):
+        configs.append(kwargs.get("config"))
+        return real_connect(*args, **kwargs)
 
-    assert len(counts) == 1
+    monkeypatch.setattr(features.duckdb, "connect", spy)
+
+    features.old_study_port(tie_day())
+
     assert features.DUCKDB_THREADS == 1
+    assert configs == [{"threads": 1}]
 
 
 def test_validate_lists_a_tie_break_exception_day_with_its_evidence(
@@ -1515,6 +1561,11 @@ def test_validate_lists_a_tie_break_exception_day_with_its_evidence(
     assert "tie-break exception" in printed.lower()
     assert DAY in printed
     assert "block 0" in printed and "spread" in printed
+    # The prints are labeled for what they are: first and last in extract order,
+    # not DuckDB's arg_min / arg_max picks.
+    assert "first print 7000.0 (first minute mfo 0, spread 0.400)" in printed
+    assert "last print 7000.2 (last minute mfo 15, spread 0.000)" in printed
+    assert "may pick another print" in printed
     assert "UNEXPLAINED" not in printed
     # The raw per-field count still shows the disagreement.
     assert re.search(r"^green_pre11\s+1\s+1\s*$", printed, re.M)
@@ -1559,6 +1610,32 @@ def test_validate_reports_master_days_with_no_built_row(validated, capsys):
     assert "2026-03-13" in printed
 
     assert run_validate(data_dir, scorecard, "--require-all") == 1
+
+
+def test_validate_names_ten_unbuilt_days_and_elides_the_rest(validated, capsys):
+    data_dir, scorecard, rows, _ = validated
+    extra = [f"2026-04-{d:02d}" for d in range(1, 13)]
+    write_master(scorecard, rows + [{**rows[0], "date": d} for d in extra])
+
+    assert run_validate(data_dir, scorecard) == 0
+
+    printed = capsys.readouterr().out
+    assert "scorecard days with no built row: 12" in printed
+    assert "2026-04-10 ..." in printed
+    assert "2026-04-11" not in printed
+
+
+def test_validate_names_exactly_ten_unbuilt_days_in_full(validated, capsys):
+    data_dir, scorecard, rows, _ = validated
+    extra = [f"2026-04-{d:02d}" for d in range(1, 11)]
+    write_master(scorecard, rows + [{**rows[0], "date": d} for d in extra])
+
+    assert run_validate(data_dir, scorecard) == 0
+
+    printed = capsys.readouterr().out
+    assert "scorecard days with no built row: 10" in printed
+    assert "2026-04-10" in printed
+    assert "..." not in printed
 
 
 def test_validate_fails_when_no_scorecard_day_has_a_built_row(validated, capsys):
@@ -1699,6 +1776,13 @@ def test_compare_live_reads_flow_regime_0dte_daily_read_only_and_closes(
         r"\b(insert|update|delete|drop|alter|create|truncate)\b", lowered
     )
     assert params == ("2026-06-08", "2026-09-09")
+    # The SELECT list is the LIVE_COLUMNS tuple, in order, with NUMERIC gex_open
+    # cast to a float.
+    select_list = lowered.split(" from ")[0].removeprefix("select ")
+    assert [item.strip() for item in select_list.split(",")] == [
+        "gex_open::float8 as gex_open" if name == "gex_open" else name
+        for name in features.LIVE_COLUMNS
+    ]
 
 
 def test_compare_live_closes_the_connection_when_the_query_fails(tmp_path, monkeypatch):
