@@ -52,8 +52,10 @@
  *      Columns: date, timestamp, source, ncp, npp, net_volume
  *      Sources include: 'spy_etf_tide', 'qqq_etf_tide'
  *      Shape: 5-minute candles. Each row is cumulative NCP/NPP for
- *      the ticker's underlying holdings. Use `ncp + npp` as the
- *      "net premium flow" proxy for tide divergence.
+ *      the ticker's underlying holdings. NCP and NPP are both ask-side
+ *      minus bid-side premium, so put buying (NPP rising) is bearish.
+ *      Use `ncp - npp` as the "net premium flow" proxy for tide
+ *      divergence; `ncp + npp` would read put buying as bullish.
  *
  * ── Signal definitions ──
  *
@@ -86,8 +88,9 @@
  *      - null when zero whale alerts since the 08:30 CT cash open.
  *
  *   4. ETF tide divergence (SPY + QQQ)
- *      - spy_delta = latest(ncp+npp) - earliest(ncp+npp) since the
- *                    08:30 CT cash open
+ *      - spy_delta = latest(ncp-npp) - earliest(ncp-npp) since the
+ *                    08:30 CT cash open (a difference: puts bought are
+ *                    bearish)
  *      - qqq_delta = same for QQQ
  *      - SPY_LEADING_BULL   spy > +$X AND qqq < -$X
  *      - QQQ_LEADING_BEAR   qqq < -$Y AND spy >= 0
@@ -541,10 +544,16 @@ interface TideEndpointsRow {
 
 /**
  * Compute SPY + QQQ ETF tide deltas in a single query. For each source,
- * "first_flow" is the earliest (ncp+npp) since the 08:30 CT cash open
+ * "first_flow" is the earliest (ncp-npp) since the 08:30 CT cash open
  * and "last_flow" is the latest up to `now`. The delta measures how
  * institutional flow in the ETF's underlying holdings has shifted
  * across the session.
+ *
+ * The net flow is NCP minus NPP, not their sum. Both are ask-side minus
+ * bid-side premium, so put buying raises NPP and is bearish: under the
+ * sum, heavy put buying pushed the delta up and could classify as
+ * ALIGNED_RISK_ON. The same reading is `compareNcpVsNpp` in
+ * `tape-confirmation.ts` and the NCP-NPP gap in `db-flow.ts`.
  */
 export async function computeEtfTideDivergence(
   now: Date,
@@ -562,7 +571,7 @@ export async function computeEtfTideDivergence(
     WITH ranked AS (
       SELECT
         source,
-        (COALESCE(ncp, 0) + COALESCE(npp, 0))::float8 AS net_flow,
+        (COALESCE(ncp, 0) - COALESCE(npp, 0))::float8 AS net_flow,
         timestamp,
         ROW_NUMBER() OVER (PARTITION BY source ORDER BY timestamp ASC)  AS rn_asc,
         ROW_NUMBER() OVER (PARTITION BY source ORDER BY timestamp DESC) AS rn_desc
