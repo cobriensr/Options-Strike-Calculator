@@ -89,7 +89,8 @@ IS/OOS split belongs to Phase 4.
               different minutes keeps each side's own clip, with no total clip.
   h3_managed  put spreads only, on every day: the hold_1430 row on a day H3 does
               not fire; otherwise closed at the firing time t, or skipped as
-              `h3_skip` when entered at or after t. Fees as hold_1430.
+              `h3_skip` when entered at or after t. Fees as hold_1430. A skipped
+              row closes nothing, so its exit_time stays 14:30.
   Marks       `mae_mid`, `marked_minutes`, `unmarked_minutes` and
               `mark_unshifted_legs` over each hold_1430, stop_2x and h3_managed
               row's own minutes (NaN / 0 on settlement and skipped rows).
@@ -103,7 +104,10 @@ IS/OOS split belongs to Phase 4.
 Every price at a minute goes through pricing's `align`, by way of `close_legs`
 for a close.
 
-Exit codes: 0 ok; 1 a missing or inconsistent input; 2 a bad argument.
+Exit codes: 0 ok; 1 a missing or inconsistent input (no manifest or
+day_features, a day_features column missing, an ok day with no extract or no
+readings row, an `i_known_at` that is not an HH:MM minute by 14:30, or no day
+to simulate), checked before any day is simulated; 2 a bad argument.
 """
 
 from __future__ import annotations
@@ -119,6 +123,7 @@ from time import monotonic
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 from src.spread_regime import manage
 from src.spread_regime.extract import (
@@ -736,13 +741,14 @@ def _h3_row(
 ) -> dict:
     """The put spread under H3. With no firing it is the hold_1430 row; on a
     firing day an entry before t closes at t, and one at or after t is skipped
-    (an entry already skipped keeps its reason)."""
+    (an entry already skipped keeps its reason). A skipped row closes nothing, so
+    it keeps the hold exit_time, 14:30, as 3a's skipped rows do."""
     if fire is None:
         return {**hold, "exit_policy": manage.H3_MANAGED, **_NO_UNALIGNED}
     row = {
         **base,
         "exit_policy": manage.H3_MANAGED,
-        "exit_time": fire.clock,
+        "exit_time": EXIT_CLOCK,
         "h3_fire_time": fire.clock,
         "h3_fire_reason": fire.reason,
     }
@@ -1032,9 +1038,14 @@ def _managed_lines(
 
 def _plan(
     data_dir: Path,
-) -> tuple[list[str], list[SkippedDay], dict[str, dict]] | None:
-    """The days to simulate, the days skipped and the day readings; None (after
-    logging why) when an input is missing or inconsistent."""
+) -> (
+    tuple[list[str], list[SkippedDay], dict[str, dict], dict[str, manage.Fire | None]]
+    | None
+):
+    """The days to simulate, the days skipped, the day readings and each
+    simulated day's H3 firing time; None (after logging why) when an input is
+    missing or inconsistent, which includes a day_features file without one of
+    `DAY_READ_COLUMNS` and an `i_known_at` that `manage.h3_fire` rejects."""
     manifest_path = data_dir / "manifest.csv"
     if not manifest_path.exists():
         _log(f"no manifest at {manifest_path}: run extract first")
@@ -1043,12 +1054,21 @@ def _plan(
     if not features_path.exists():
         _log(f"no {FEATURES_FILE} at {features_path}: run features build first")
         return None
+    present = set(pq.read_schema(features_path).names)
+    missing = [name for name in DAY_READ_COLUMNS if name not in present]
+    if missing:
+        _log(
+            f"{FEATURES_FILE} at {features_path} lacks {', '.join(missing)}: "
+            "run features build"
+        )
+        return None
     manifest = load_manifest(manifest_path)
     readings = pd.read_parquet(features_path, columns=DAY_READ_COLUMNS)
     by_day = {row["date"]: row for row in readings.to_dict("records")}
 
     days: list[str] = []
     skipped: list[SkippedDay] = []
+    fires: dict[str, manage.Fire | None] = {}
     problems: list[str] = []
     for day in sorted(manifest):
         entry = manifest[day]
@@ -1066,9 +1086,15 @@ def _plan(
                 f"{day}: the manifest says ok but {extract_path(data_dir, day)} is missing"
             )
             continue
-        if by_day[day]["early_close"]:
-            detail = f"early close at {by_day[day]['close_ct']} CT"
+        reading = by_day[day]
+        if reading["early_close"]:
+            detail = f"early close at {reading['close_ct']} CT"
             skipped.append(SkippedDay(day, "early_close", detail))
+            continue
+        try:
+            fires[day] = manage.h3_fire(day, reading["r_fires"], reading["i_known_at"])
+        except ValueError as error:
+            problems.append(str(error))
             continue
         days.append(day)
     for problem in problems:
@@ -1078,7 +1104,7 @@ def _plan(
     if not days:
         _log("no day to simulate")
         return None
-    return days, skipped, by_day
+    return days, skipped, by_day, fires
 
 
 def run(data_dir: Path) -> int:
@@ -1086,7 +1112,7 @@ def run(data_dir: Path) -> int:
     plan = _plan(data_dir)
     if plan is None:
         return EXIT_ERROR
-    days, skipped, readings = plan
+    days, skipped, readings, fires = plan
     started = monotonic()
     rows: list[dict] = []
     for day in days:
@@ -1096,7 +1122,7 @@ def run(data_dir: Path) -> int:
             read_day(extract_path(data_dir, day)),
             settle_s=float(reading["settle_s"]),
             close_ct=str(reading["close_ct"]),
-            fire=manage.h3_fire(reading["r_fires"], reading["i_known_at"]),
+            fire=fires[day],
         )
         rows.extend(day_rows)
         _log(_day_line(day, day_rows))

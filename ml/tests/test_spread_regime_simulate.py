@@ -956,6 +956,23 @@ def test_run_without_day_features_fails_and_names_it(tmp_path, capsys):
     assert not (tmp_path / "trades.parquet").exists()
 
 
+@pytest.mark.parametrize(
+    "missing",
+    [("r_fires",), ("i_known_at",), ("settle_s",), ("r_fires", "i_known_at")],
+)
+def test_run_with_day_features_missing_a_column_fails_and_names_it(
+    tmp_path, capsys, missing
+):
+    # A day_features.parquet from before H3, say: a clear exit 1, not a traceback.
+    write_inputs(tmp_path, {DAY: good_day()})
+    path = tmp_path / "day_features.parquet"
+    pd.read_parquet(path).drop(columns=list(missing)).to_parquet(path, index=False)
+    assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert f"day_features.parquet at {path} lacks {', '.join(missing)}" in out
+    assert not (tmp_path / "trades.parquet").exists()
+
+
 def test_run_with_an_ok_day_missing_its_extract_or_readings_fails(tmp_path, capsys):
     write_inputs(tmp_path, {DAY: good_day()})
     extract.extract_path(tmp_path, DAY).unlink()

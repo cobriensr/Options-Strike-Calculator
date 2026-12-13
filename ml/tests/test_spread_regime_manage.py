@@ -15,6 +15,7 @@ A 09:00 entry is marked over the 330 minutes 09:01-14:30.
 from __future__ import annotations
 
 import math
+import re
 
 import numpy as np
 import pandas as pd
@@ -491,18 +492,44 @@ def test_a_stop_that_never_triggers_equals_hold_1430():
         (pd.NA, NAN, None),
         (None, None, None),
         (False, NAN, None),
+        (False, "14:30", ("14:30", "I")),  # the last minute a spread is open
+        (True, "08:45", ("08:45", "I")),  # before every entry: all skip
     ],
 )
 def test_the_h3_firing_time_is_the_earlier_of_r_and_i(r_fires, i_known_at, expected):
-    fire = manage.h3_fire(r_fires, i_known_at)
+    fire = manage.h3_fire(DAY, r_fires, i_known_at)
     assert fire == (None if expected is None else manage.Fire(*expected))
+
+
+@pytest.mark.parametrize(
+    "i_known_at",
+    [
+        "10:5",
+        "9:05",
+        "0:30",  # unpadded, and earlier than 14:30 as a string too
+        "1023",
+        "10:23:00",
+        " 10:23",
+        "25:00",
+        "10:60",
+        "14:31",
+        "15:00",
+        10.5,
+    ],
+)
+def test_an_i_known_at_off_the_minute_grid_is_an_error_naming_the_day(i_known_at):
+    # H3 closes at t on the path minutes "HH:MM" through 14:30, so any other
+    # value would fail there with no word of which day or value it was.
+    message = f"{DAY}: i_known_at {i_known_at!r} is not an HH:MM minute at or before"
+    with pytest.raises(ValueError, match=re.escape(message)):
+        manage.h3_fire(DAY, False, i_known_at)
 
 
 # ── H3 rows ─────────────────────────────────────────────────────────────────
 
 
 def test_r_fires_at_11_and_closes_the_open_put_spreads_on_quotes_before_11():
-    fire = manage.h3_fire(True, NAN)
+    fire = manage.h3_fire(DAY, True, NAN)
     rows = run_day(
         good_day(),
         puts_at("10:59:30", (1.40, 1.60), (0.60, 0.80)),
@@ -536,7 +563,7 @@ def test_i_known_at_1023_closes_the_0900_and_1000_puts_and_skips_1100():
     rows = run_day(
         good_day(),
         puts_at("10:22:00", (1.20, 1.40), (0.60, 0.80)),
-        fire=manage.h3_fire(False, "10:23"),
+        fire=manage.h3_fire(DAY, False, "10:23"),
     )
     for entry, marked in (("09:00", 4 + 5 + 1), ("10:00", 4 + 1)):
         row = pick(rows, entry, policy="h3_managed")
@@ -575,7 +602,7 @@ def test_an_i_break_after_the_last_entry_closes_all_three():
 
 
 def test_an_i_break_in_1059_is_known_at_1100_and_closes_on_quotes_before_1100():
-    fire = manage.h3_fire(pd.NA, "11:00")
+    fire = manage.h3_fire(DAY, pd.NA, "11:00")
     assert fire == manage.Fire("11:00", "I")
     rows = run_day(
         good_day(),
@@ -619,6 +646,20 @@ def test_an_entry_3a_skipped_keeps_its_reason_before_and_after_t():
         row = pick(rows, entry, policy="h3_managed")
         assert row["skipped"] and row["skip_reason"] == "no_short"
         assert row["h3_fire_time"] == "10:23"
+
+
+def test_a_skipped_h3_row_keeps_the_hold_exit_time():
+    # Nothing closes at t on a skipped row, so its exit_time stays 14:30, as on
+    # 3a's skipped rows, while h3_fire_time still says when H3 fired. Only the
+    # spread that closes at t takes t as its exit_time.
+    rows = run_day(good_day(skip=("10:00",)), fire=manage.Fire("10:23", "I"))
+    for entry, reason in (("10:00", "no_short"), ("11:00", "h3_skip")):
+        row = pick(rows, entry, policy="h3_managed")
+        assert row["skipped"] and row["skip_reason"] == reason
+        assert row["exit_time"] == "14:30"
+        assert row["h3_fire_time"] == "10:23"
+    closed = pick(rows, policy="h3_managed")
+    assert closed["exit_time"] == closed["put_exit_time"] == "10:23"
 
 
 def test_with_no_firing_the_h3_row_equals_hold_1430():
@@ -669,6 +710,24 @@ def test_a_run_reads_a_missing_r_as_no_contribution(tmp_path):
     assert h3.loc[("2026-03-10", "11:00"), "skip_reason"] == "h3_skip"
     assert pd.isna(h3.loc[("2026-03-11", "09:00"), "h3_fire_time"])
     assert not h3.loc[("2026-03-11", "11:00"), "skipped"]
+
+
+def test_a_run_with_an_i_known_at_off_the_grid_fails_before_simulating(
+    tmp_path, capsys
+):
+    # 03-11's reading is unpadded. The run checks every day's firing time first,
+    # so it names the day and the value, writes nothing and simulates no day.
+    days = {
+        "2026-03-10": good_day(),
+        "2026-03-11": on_day("2026-03-11", good_day()),
+    }
+    readings = {"2026-03-11": {"r_fires": True, "i_known_at": "10:5"}}
+    write_inputs(tmp_path, days, readings=readings)
+    assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert "2026-03-11: i_known_at '10:5' is not an HH:MM minute at or before" in out
+    assert "entries traded" not in out
+    assert not (tmp_path / "trades.parquet").exists()
 
 
 # ── The summary ─────────────────────────────────────────────────────────────

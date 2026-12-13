@@ -38,11 +38,13 @@ simulate.py, so the two never import each other.
 
 A traded spread's legs always have a usable quote before every minute after its
 entry, because both entry quotes were usable and came before it. t is at most
-12:31 (I breaks in 10:00-12:30, R at 11:00), so it falls before the 14:30 exit.
+12:31 (I breaks in 10:00-12:30, R at 11:00), so it falls before the 14:30 exit;
+`h3_fire` rejects an `i_known_at` that is not an "HH:MM" minute by then.
 """
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_right
 from dataclasses import dataclass
 
@@ -51,6 +53,7 @@ import pandas as pd
 
 from src.spread_regime.pricing import (
     CONTRACT,
+    EXIT_CLOCK,
     MINUTE,
     NAN,
     POINT_DOLLARS,
@@ -70,6 +73,10 @@ H3_SKIP = "h3_skip"
 STOP_MULTIPLE = 2.0  # the stop: a mid debit of 2 x the mid entry credit
 R_KNOWN_AT = "11:00"  # R reads the five candles before 11:00
 
+# A zero-padded "HH:MM". The hour needs no range here: `_known_at` also bounds
+# the value at 14:30, and as zero-padded strings compare in clock order.
+_HHMM = re.compile(r"\d\d:[0-5]\d")
+
 
 # ── The H3 firing time ──────────────────────────────────────────────────────
 
@@ -82,22 +89,37 @@ class Fire:
     reason: str  # "R", "I", or "R+I" when both give the same t
 
 
-def h3_fire(r_fires, i_known_at) -> Fire | None:
-    """The day's H3 firing time from its day_features readings; None when neither fires.
+def h3_fire(day: str, r_fires, i_known_at) -> Fire | None:
+    """`day`'s H3 firing time from its day_features readings; None when neither fires.
 
     R gives 11:00 when `r_fires` is True. A missing R (NA, or None as `to_dict`
     hands it over) gives nothing: R simply does not fire that day. I gives
     `i_known_at` ("HH:MM") when that is not null. t is the earlier of the two.
+
+    Raises ValueError, naming `day` and the value, when `i_known_at` is not a
+    zero-padded "HH:MM" minute at or before 14:30. H3 closes the open put spreads
+    at t on their path minutes, which run "HH:MM" through 14:30, so any other
+    value has no minute to close at.
     """
     found = []
     if not pd.isna(r_fires) and bool(r_fires):
         found.append(("R", R_KNOWN_AT))
     if not pd.isna(i_known_at):
-        found.append(("I", str(i_known_at)))
+        found.append(("I", _known_at(day, i_known_at)))
     if not found:
         return None
     clock = min(known for _, known in found)
     return Fire(clock, "+".join(name for name, known in found if known == clock))
+
+
+def _known_at(day: str, value) -> str:
+    """`value` when it is an "HH:MM" minute at or before 14:30, else ValueError."""
+    if isinstance(value, str) and _HHMM.fullmatch(value) and value <= EXIT_CLOCK:
+        return value
+    raise ValueError(
+        f"{day}: i_known_at {value!r} is not an HH:MM minute at or before "
+        f"{EXIT_CLOCK}, the last minute a spread is open"
+    )
 
 
 # ── Quotes before each minute ───────────────────────────────────────────────
