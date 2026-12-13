@@ -404,7 +404,7 @@ async function isRateLimited(
       .exec();
     const count: unknown = results[0];
     if (typeof count !== 'number') {
-      // E.g. the "Aborted" pseudo-result Upstash fabricates for an
+      // E.g. a null or non-numeric reply Upstash may fabricate for an
       // already-aborted static signal: a limiter failure, not a count.
       logger.warn(
         { count },

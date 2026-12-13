@@ -103,9 +103,9 @@ async function incrWithTtl(
     const results = await pipe.exec();
     const count: unknown = results[0];
     if (typeof count === 'number') return count;
-    // A non-numeric INCR reply (e.g. the `"Aborted"` pseudo-result Upstash
-    // fabricates for an already-aborted static signal) is a limiter failure,
-    // not a count — fail open, but surface it like a thrown Redis error.
+    // A null or non-numeric INCR reply (e.g. one Upstash may fabricate for an
+    // already-aborted static signal) is a limiter failure, not a count — fail
+    // open, but surface it like a thrown Redis error.
     logger.warn({ count, key }, 'uw-rate-limit: malformed INCR reply');
     metrics.increment('uw.rate_limit.redis_error');
     return null;

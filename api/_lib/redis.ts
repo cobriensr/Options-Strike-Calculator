@@ -67,9 +67,10 @@ export const redis = createRedis();
  *   - `signal` is a FUNCTION so Upstash mints a fresh timeout per request.
  *     A shared static signal would stay aborted after the first timeout,
  *     and on an aborted static signal Upstash does not throw: it fabricates
- *     an HTTP 200 reply (`{ result: null }` for the usual Error reason from
- *     1.40.0, `{ result: "Aborted" }` before); with the function form it
- *     rethrows the abort error, which the limiters' catch handles.
+ *     an HTTP 200 reply, a null or non-numeric/non-tuple one (`{ result: null }`
+ *     for the usual Error reason, as in 1.41.1) that the limiters reject as
+ *     malformed; with the function form it rethrows the abort error, which the
+ *     limiters' catch handles.
  *
  * Also used by the VIX term-structure cache (`vix-term-structure.ts`),
  * which sits on the 30 s futures-snapshot poll: a best-effort cache read

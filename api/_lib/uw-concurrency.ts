@@ -164,11 +164,11 @@ export async function acquireConcurrencySlot(): Promise<string> {
       return ''; // fail open
     }
 
-    // Anything but the script's [granted, inUse] pair — null, or the
-    // `{ result: "Aborted" }` reply Upstash fabricates for an already-aborted
-    // static signal — is a limiter failure. Fail open now: destructuring a
-    // non-tuple reads as "not granted" and would spin the saturation loop
-    // (~15 s) before throwing, failing the UW request closed.
+    // Anything but the script's [granted, inUse] pair — null, or a non-tuple
+    // reply Upstash may fabricate for an already-aborted static signal — is a
+    // limiter failure. Fail open now: destructuring a non-tuple reads as "not
+    // granted" and would spin the saturation loop (~15 s) before throwing,
+    // failing the UW request closed.
     if (!Array.isArray(result)) {
       logger.warn({ result }, 'uw-concurrency: malformed EVAL reply');
       metrics.increment('uw.concurrency.redis_error');
