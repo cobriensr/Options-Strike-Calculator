@@ -10,7 +10,7 @@
 
 - One worktree off `origin/main`: `.worktrees/deps-refresh`. Other sessions commit to `main` while this runs, so rebase onto `origin/main` before each push.
 - One implementer at a time (`implementer` agent). The main session reviews and pushes after each phase or group.
-- The gate is `npm run review`. For a Python-only change it runs nothing. In `scripts/_lib/gate-plan.mjs`, the `python` area of `AREA_PATTERNS` is not one of the `SEALED_AREAS`, so the gate reports `nothing to check`, and the pre-commit hook needs no seal for docs or Python paths. With no pytest suite run, Phase 1 gets its evidence another way (below).
+- The gate is `npm run review`. For a Python-only change it runs no check and only writes the seal. In `scripts/_lib/gate-plan.mjs`, the `python` area of `AREA_PATTERNS` is not one of the `SEALED_AREAS`, so the gate reports `nothing to check`. The pre-commit hook doesn't require a seal for docs or Python paths. With no pytest suite run, Phase 1 gets its evidence another way (below).
 - **Cooldown:** a direct target must be at least 7 days old on the day it is installed, matching the 7-day cooldown in `.github/dependabot.yml`. Why: a malicious or broken release is usually pulled within days. If the newest in-range version is younger, take the newest one that is old enough. Transitive versions are whatever the resolver picks. One exception: a version that fixes a listed advisory may be younger than 7 days.
 - **Owner-read files:** if fallout from a bump (type, lint or format errors) forces an edit to a file under CLAUDE.md "Owner reads" (login and tokens, migrations, trade math), that group gets Strict review and the owner-read stop. The alternative is to drop the package from the group and report it.
 
@@ -37,7 +37,7 @@ Method:
 
 **Push:**
 
-- **Today, Sunday:** the market is closed all day, so push any time before 17:00 CT. At 17:00 futures reopen and uw-stream starts writing futures bars; a redeploy drops its websocket for a few seconds.
+- **Today, Sunday:** push between 15:00 and 17:00 CT. The market is closed all day, so the `uw-stream/` and `sidecar/` rule allows any time before 17:00, when futures reopen and uw-stream starts writing futures bars (a redeploy drops its websocket for a few seconds). The branch also changes `nightly/requirements.txt`, a nightly watch path, and CLAUDE.md asks for nightly pushes after 15:00 CT.
 - **If Phase 1 isn't ready by 17:00 CT:** push Monday between 16:00 and 17:00 CT, during the futures halt. That is after the 15:00 CT close and outside nightly's 07:15–12:30 UTC run.
 
 After the push:
@@ -112,7 +112,7 @@ Post-deploy checks, for code that only runs in production:
   - a DB-backed endpoint returns 200;
   - `/api/auth/schwab-status` answers;
   - a BotID-protected request passes.
-  
+
   Then check Vercel runtime errors for the new deployment. The tests mock the Neon and Upstash drivers, and BotID runs only on Vercel, so the gate can't see a break in them.
 - **After 3c,** confirm that a production Sentry event or cron check-in still arrives. Sentry runs only when `VERCEL_ENV === 'production'`.
 
@@ -141,5 +141,5 @@ Heads-up for other sessions: after 3i lands, a branch rebased onto `main` picks 
 
 1. **npm commit size:** groups by area, or one package per commit? Default: the groups above. Each commit costs one full gate run, and the gate lock is shared across sessions. A broken group is split by installing its packages one at a time.
 2. **#330's pandas floor** (`>=2.1.0` → `>=3.1.2`): take it as Dependabot wrote it? Default: yes. The lock is already on pandas 3, and the floor only records that.
-3. **Sunday Railway push (owner):** CLAUDE.md says to push `uw-stream/` and `sidecar/` changes after 15:00 CT. The rule protects a live trading session, and on Sunday there is none. **Decided 2026-12-13 (owner):** push Phase 1 any time before 17:00 CT on Sunday.
+3. **Sunday Railway push (owner):** CLAUDE.md says to push `uw-stream/` and `sidecar/` changes after 15:00 CT. The rule protects a live trading session, and on Sunday there is none. **Decided 2026-12-13 (owner):** push Phase 1 any time before 17:00 CT on Sunday. Because the branch also touches a nightly watch path, which has its own after-15:00 rule, it goes out between 15:00 and 17:00 CT.
 4. **Vercel push hours for Phase 3 (owner):** a React, Vite or Tailwind deploy reaches the screen the owner trades from. CLAUDE.md sets no Vercel hold. **Decided 2026-12-13 (owner):** on trading days, push Phase 3 groups only before 08:30 CT or after 15:00 CT. Weekends are open.
