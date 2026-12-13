@@ -102,9 +102,21 @@
     //   stable across 5→6.
     // - @vercel/blob: a production runtime dependency (backup/archive crons,
     //   api/ml plots, Periscope and Take-It bundle storage) whose own
-    //   `^6.23.0` range (through 2.8.2) still admits 6.23–6.29.0.
+    //   `^6.23.0` range (through 2.9.0) still admits 6.23–6.29.0.
     // Remove each entry once `npm view <pkg> dependencies.undici` reports
     // >=6.29.1.
+
+    // zod is NOT allowlisted: package.json `overrides` forces zod onto
+    // `^4.6.6` under @vercel/blob (GHSA-mrhx-c7xc-m3w5: memory exhaustion
+    // validating oversized constrained collections, fixed in 4.6.6). Blob
+    // 2.4.1 and later depend on `@vercel/oidc ^3.6.1`, whose latest 3.x
+    // (3.8.10, checked 2026-12-13) exact-pins @vercel/cli-config 0.3.1, which
+    // exact-pins zod 4.1.11. No parent upgrade fixes it: blob 2.9.0 is the
+    // latest, and @vercel/oidc 4 and later (the line @vercel/functions uses)
+    // are outside blob's range. cli-config only parses the local Vercel CLI
+    // config and auth files with zod, and its zod 4.6 build loads and imports
+    // fine. Remove the entry once `npm view @vercel/blob dependencies` shows
+    // an `@vercel/oidc` range whose latest release resolves zod >=4.6.6.
 
     // @tinyhttp/send is NOT allowlisted: package.json `overrides` forces it
     // to 2.2.10 under @vercel/toolbar (GHSA-6j45-w2wp-gg6g, published

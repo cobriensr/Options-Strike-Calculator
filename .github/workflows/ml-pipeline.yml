@@ -56,7 +56,7 @@ jobs:
         # (AUD-M35). This step runs with `contents: write` + the prod
         # DATABASE_URL in scope, so an unpinned install is a supply-chain
         # exposure — a malicious newer publish could exfiltrate the token.
-        run: npm install @vercel/blob@2.4.0
+        run: npm install @vercel/blob@2.9.0
 
       - name: Lint & format check
         run: cd ml && make lint
@@ -180,7 +180,7 @@ jobs:
         # Pinned to the exact version in the committed package-lock.json
         # (AUD-M35), so a malicious newer publish cannot land in a job that
         # later uploads with the Blob token.
-        run: npm install @vercel/blob@2.4.0
+        run: npm install @vercel/blob@2.9.0
 
       - name: Build training set from production DB
         run: PYTHONPATH=. python -m ml.src.takeit.build_training_set

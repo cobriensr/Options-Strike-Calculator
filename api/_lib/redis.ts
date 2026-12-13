@@ -61,13 +61,14 @@ export const redis = createRedis();
  * call either answers within 1.5 s (normal latency is single-digit ms) or
  * throws, so the limiter fails open after one attempt:
  *
- *   - `retry: { retries: 0 }` — exactly one fetch. (Note `retry: false`
- *     would still make TWO: Upstash maps it to `attempts: 1` and loops
- *     `i <= attempts`.)
+ *   - `retry: { retries: 0 }` — exactly one fetch. (`retry: false` makes one
+ *     too from @upstash/redis 1.41.1; before that Upstash mapped it to
+ *     `attempts: 1` and looped `i <= attempts`, so it made TWO.)
  *   - `signal` is a FUNCTION so Upstash mints a fresh timeout per request.
  *     A shared static signal would stay aborted after the first timeout,
- *     and on an aborted static signal Upstash fabricates an HTTP 200
- *     `{ result: "Aborted" }` instead of throwing; with the function form it
+ *     and on an aborted static signal Upstash does not throw: it fabricates
+ *     an HTTP 200 reply (`{ result: null }` for the usual Error reason from
+ *     1.40.0, `{ result: "Aborted" }` before); with the function form it
  *     rethrows the abort error, which the limiters' catch handles.
  *
  * Also used by the VIX term-structure cache (`vix-term-structure.ts`),

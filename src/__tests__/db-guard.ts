@@ -227,6 +227,10 @@ export const BLOCKED_BLOB_EXPORTS = [
   'list',
   'presignUrl',
   'put',
+  'putFromUrl',
+  'putImage',
+  'rename',
+  'setTtl',
   'uploadPart',
 ] as const;
 
