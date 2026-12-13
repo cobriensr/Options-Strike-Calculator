@@ -10,7 +10,7 @@
 
 - One worktree off `origin/main`: `.worktrees/deps-refresh`. Other sessions commit to `main` while this runs, so rebase onto `origin/main` before each push.
 - One implementer at a time (`implementer` agent). The main session reviews and pushes after each phase or group.
-- The gate is `npm run review`. For a Python-only change it only seals: in `scripts/_lib/gate-plan.mjs`, the `python` area of `AREA_PATTERNS` is one of the `SEALED_AREAS`. It runs no pytest suite, so Phase 1 gets its evidence another way (below).
+- The gate is `npm run review`. For a Python-only change it runs nothing. In `scripts/_lib/gate-plan.mjs`, the `python` area of `AREA_PATTERNS` is not one of the `SEALED_AREAS`, so the gate reports `nothing to check`, and the pre-commit hook needs no seal for docs or Python paths. With no pytest suite run, Phase 1 gets its evidence another way (below).
 - **Cooldown:** a direct target must be at least 7 days old on the day it is installed, matching the 7-day cooldown in `.github/dependabot.yml`. Why: a malicious or broken release is usually pulled within days. If the newest in-range version is younger, take the newest one that is old enough. Transitive versions are whatever the resolver picks. One exception: a version that fixes a listed advisory may be younger than 7 days.
 - **Owner-read files:** if fallout from a bump (type, lint or format errors) forces an edit to a file under CLAUDE.md "Owner reads" (login and tokens, migrations, trade math), that group gets Strict review and the owner-read stop. The alternative is to drop the package from the group and report it.
 
@@ -33,7 +33,7 @@ Method:
    - **Per-PR diff:** the change applied for each PR has the same lines as that PR's own diff. A difference is allowed only where `main` changed the file after the branch was cut (explain it) or for the uw-stream floor above.
    - **Lock:** in the worktree, from the service folder, re-run the lock's header command in place (`uv pip compile --universal --python-version 3.12 requirements.in -o requirements.txt`). Then `git diff --exit-code -- requirements.txt` must show nothing beyond the PR's change. uv reads the existing lock as its preferences, so a lock that matches its `requirements.in` reproduces itself. Don't compile to a scratch path: uv writes the `-o` path into the header, so the files would never match.
    - **CI:** the PR's own Quality Gate for that service is green (`gh pr checks <n>`). If it isn't, stop.
-3. Run `npm run review` once on the combined tree (it only seals Python), then commit the five subsets by path. Dependabot closes each PR by itself once `main` carries the change.
+3. Run `npm run review` once on the combined tree (for these paths it reports `nothing to check`), then commit the five subsets by path. Dependabot closes each PR by itself once `main` carries the change.
 
 **Push:**
 
