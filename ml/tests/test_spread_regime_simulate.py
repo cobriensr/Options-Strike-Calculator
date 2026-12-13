@@ -584,15 +584,32 @@ def test_a_negative_debit_is_clipped_to_0():
     assert row["clipped_mid"] and row["clipped_nat"]
 
 
-def test_a_condor_clips_each_side_and_sums_them():
-    exit_puts = ((6890.0, 15.0, 16.0), (6880.0, 3.0, 4.0))  # clipped to 10
+def test_a_condor_clips_each_side_and_then_its_total():
+    # The put side clips to 10; with the call side's 0.30 / 0.40 the total is
+    # 10.30 / 10.40, which clips to 10 again.
+    exit_puts = ((6890.0, 15.0, 16.0), (6880.0, 3.0, 4.0))
     row = pick(
         run_day(entry_chain("08:59:00"), exit_chain(puts=exit_puts)),
         structure="condor",
     )
-    assert row["debit_mid"] == pytest.approx(10.0 + 0.30)
-    assert row["debit_nat"] == pytest.approx(10.0 + 0.40)
+    assert row["debit_mid"] == 10.0 and row["debit_nat"] == 10.0
     assert row["clipped_mid"] and row["clipped_nat"]
+    assert row["pnl_net_mid"] == pytest.approx(-row["max_risk_mid"] - row["fees"])
+
+
+def test_a_condor_total_over_10_is_clipped_and_counted_with_no_side_clipped():
+    # Put side 10.05 - 0.30 = 9.75 mid, 10.10 - 0.20 = 9.90 natural: no side clip.
+    # With the call side's 0.30 / 0.40 the totals are 10.05 / 10.30.
+    exit_puts = ((6890.0, 10.0, 10.1), (6880.0, 0.20, 0.40))
+    rows = run_day(entry_chain("08:59:00"), exit_chain(puts=exit_puts))
+    put = pick(rows)
+    assert put["debit_mid"] == pytest.approx(9.75)
+    assert put["debit_nat"] == pytest.approx(9.90)
+    assert not put["clipped_mid"] and not put["clipped_nat"]
+    condor = pick(rows, structure="condor")
+    assert condor["debit_mid"] == 10.0 and condor["debit_nat"] == 10.0
+    assert condor["clipped_mid"] and condor["clipped_nat"]
+    assert condor["debit_mid_unaligned"] == 10.0
 
 
 def test_condor_fees_are_4_contracts_each_way_and_settlement_has_no_exit_fee():
@@ -608,6 +625,225 @@ def test_condor_fees_are_4_contracts_each_way_and_settlement_has_no_exit_fee():
     assert condor["pnl_net_mid"] == pytest.approx((0.80 - 0.45) * 100 - 10.40)
     assert condor["max_risk_mid"] == pytest.approx(1000.0 - 80.0)
     assert condor["max_risk_nat"] == pytest.approx(1000.0 - 40.0)
+
+
+# ── Spot alignment ──────────────────────────────────────────────────────────
+
+
+def raw_leg(bid: float, ask: float, delta_q: float, spot_q: float) -> simulate.Leg:
+    return simulate.Leg(7000.0, bid, ask, 1.0, delta_q, spot_q)
+
+
+def test_alignment_moves_bid_and_ask_by_the_same_amount():
+    moved = simulate.align(raw_leg(0.90, 1.10, 0.40, 7000.0), 7002.5)
+    assert moved.shift == pytest.approx(1.0) and moved.shifted
+    assert moved.bid - 0.90 == pytest.approx(1.0)
+    assert moved.ask - 1.10 == pytest.approx(1.0)
+    assert moved.mid == pytest.approx(2.0)
+
+
+def test_alignment_floors_each_side_at_0():
+    moved = simulate.align(raw_leg(0.90, 1.10, -0.10, 7000.0), 7010.0)  # shift -1.0
+    assert moved.shift == pytest.approx(-1.0)
+    assert moved.bid == 0.0
+    assert moved.ask == pytest.approx(0.10)
+
+
+@pytest.mark.parametrize(
+    ("delta_q", "spot_q", "spot"),
+    [(NAN, 7000.0, 7010.0), (-0.10, NAN, 7010.0), (-0.10, 7000.0, NAN)],
+    ids=["no_delta", "no_quote_spot", "no_minute_spot"],
+)
+def test_alignment_leaves_a_leg_unshifted_without_all_three_inputs(
+    delta_q, spot_q, spot
+):
+    moved = simulate.align(raw_leg(0.90, 1.10, delta_q, spot_q), spot)
+    assert not moved.shifted and moved.shift == 0.0
+    assert (moved.bid, moved.ask) == (0.90, 1.10)
+
+
+def test_a_deep_itm_exit_is_priced_at_one_spot():
+    # The short last traded at 14:27 with spot 6858, the long at 14:29:30 with
+    # spot 6850, and spot at 14:30 is 6850. Unaligned, the 8-point drift between
+    # the two quotes takes about 8 points off the debit. The 14:30:00 print is
+    # not before 14:30, so it is not the exit spot.
+    rows = run_day(
+        entry_chain("08:59:00"),
+        trade("14:27:00", "put", 6890.0, 32.0, 32.4, delta=-0.98, spot=6858.0),
+        trade("14:29:30", "put", 6880.0, 30.0, 30.4, delta=-0.97, spot=6850.0),
+        exit_chain(puts=()),
+        spot_print("14:29:50", 6850.0),
+        spot_print("14:30:00", 6840.0),
+    )
+    row = pick(rows)
+    # Short: 32.0 / 32.4 + 0.98 x 8 = 39.84 / 40.24; long unshifted at 30.0 / 30.4.
+    assert row["debit_mid"] == pytest.approx(40.04 - 30.20)
+    assert not row["clipped_mid"]
+    assert row["debit_nat"] == 10.0 and row["clipped_nat"]  # 40.24 - 30.0, clipped
+    assert row["debit_mid_unaligned"] == pytest.approx(32.20 - 30.20)
+    assert row["credit_mid_unaligned"] == pytest.approx(0.40)
+    assert row["pnl_net_mid"] == pytest.approx((0.40 - 9.84) * 100 - 5.20)
+    assert row["pnl_net_mid_unaligned"] == pytest.approx((0.40 - 2.0) * 100 - 5.20)
+    assert row["exit_large_shift_legs"] == 1
+    assert row["exit_unshifted_legs"] == 0
+
+
+def test_an_entry_credit_is_aligned_with_the_same_function():
+    # Spot moves to 7010 after the 08:59 chain (quoted at 7000). The wing's raw
+    # 0.00 / 0.05 shifts to 0 / 0 and still counts as usable.
+    puts = (*without(ENTRY_PUTS, 6880.0), (6880.0, 0.00, 0.05, -0.07))
+    rows = first_entry(spot_print("08:59:30", 7010.0), puts=puts)
+    row = pick(rows)
+    assert not row["skipped"]
+    assert row["spot_entry"] == 7010.0
+    short = simulate.align(simulate.Leg(6890.0, 1.00, 1.20, 1.0, -0.10, SPOT), 7010.0)
+    wing = simulate.align(simulate.Leg(6880.0, 0.00, 0.05, 1.0, -0.07, SPOT), 7010.0)
+    assert (wing.bid, wing.ask) == (0.0, 0.0)
+    assert row["credit_mid"] == pytest.approx(short.mid - wing.mid)
+    assert row["credit_mid"] == pytest.approx(0.10)
+    assert row["credit_nat"] == pytest.approx(short.bid - wing.ask)
+    assert row["credit_mid_unaligned"] == pytest.approx(1.10 - 0.025)
+    assert row["entry_large_shift_legs"] == 2
+    assert row["entry_unshifted_legs"] == 0
+
+
+def test_a_raw_005_exit_ask_shifted_to_0_is_still_the_usable_exit_quote():
+    # Spot at 14:30 is 7010; both put legs last quoted at 7000. The wing's 14:29
+    # quote is 0.00 / 0.05 raw (usable) and 0 / 0 aligned; it is still the exit
+    # quote, not the 14:00 one.
+    rows = run_day(
+        entry_chain("08:59:00"),
+        trade("14:00:00", "put", 6880.0, 0.10, 0.20),
+        exit_chain(puts=((6890.0, 0.20, 0.30), (6880.0, 0.00, 0.05))),
+        spot_print("14:29:30", 7010.0),
+    )
+    row = pick(rows)
+    assert row["put_long_exit_age_min"] == pytest.approx(1.0)
+    assert row["debit_mid"] == 0.0 and row["debit_nat"] == 0.0
+    assert not row["clipped_mid"]
+    assert row["debit_mid_unaligned"] == pytest.approx(0.25 - 0.025)
+    assert row["exit_large_shift_legs"] == 2
+
+
+def test_a_quote_trade_with_no_delta_uses_the_contracts_last_delta_before_it():
+    # The wing's quote trade (08:59:20) has no delta; its 08:57 trade has -0.07.
+    # Spot is 6998 on that trade and 7000 at 09:00: shift -0.07 x 2 = -0.14.
+    rows = first_entry(
+        trade("08:57:00", "put", 6880.0, 0.60, 0.80, delta=-0.07),
+        trade("08:59:20", "put", 6880.0, 0.60, 0.80, spot=6998.0),
+        spot_print("08:59:40", SPOT),
+        puts=without(ENTRY_PUTS, 6880.0),
+    )
+    row = pick(rows)
+    assert row["credit_mid"] == pytest.approx(1.10 - 0.56)
+    assert row["credit_nat"] == pytest.approx(1.00 - 0.66)
+    assert row["entry_unshifted_legs"] == 0
+    assert row["entry_large_shift_legs"] == 0  # |-0.14| is under 0.5
+
+
+@pytest.mark.parametrize("own_spot", [NAN, 0.0], ids=["null", "zero"])
+def test_a_quote_trade_with_no_spot_uses_the_last_spot_at_or_before_it(own_spot):
+    # A print at the quote trade's own time (6998) counts as "at or before" it;
+    # the earlier one (6996) does not win.
+    rows = first_entry(
+        spot_print("08:59:10", 6996.0),
+        spot_print("08:59:20", 6998.0),
+        trade("08:59:20", "put", 6880.0, 0.60, 0.80, delta=-0.07, spot=own_spot),
+        spot_print("08:59:40", SPOT),
+        puts=without(ENTRY_PUTS, 6880.0),
+    )
+    row = pick(rows)
+    assert row["credit_mid"] == pytest.approx(1.10 - 0.56)
+    assert row["entry_unshifted_legs"] == 0
+    assert row["entry_large_shift_legs"] == 0
+
+
+def test_a_shift_of_exactly_half_a_point_is_not_a_large_shift():
+    # The wing quotes at spot 6998 with delta -0.25; spot is 7000 at 09:00, so
+    # it shifts by exactly -0.25 x 2 = -0.5, which is not more than 0.5.
+    rows = first_entry(
+        trade("08:59:20", "put", 6880.0, 0.60, 0.80, delta=-0.25, spot=6998.0),
+        spot_print("08:59:40", SPOT),
+        puts=without(ENTRY_PUTS, 6880.0),
+    )
+    row = pick(rows)
+    assert row["credit_mid"] == pytest.approx(1.10 - 0.20)
+    assert row["entry_large_shift_legs"] == 0
+
+
+def test_the_unaligned_debit_is_clipped_like_the_aligned_one():
+    # The 14:29 wing quotes above the short (raw mid debit 0.15 - 0.25 = -0.10),
+    # and nothing moves, so both debits clip to 0. The condor shows the side
+    # clip: 0 + the call side's 0.30, not -0.10 + 0.30.
+    rows = first_entry(
+        trade("14:29:30", "put", 6890.0, 0.10, 0.20),
+        trade("14:29:30", "put", 6880.0, 0.20, 0.30),
+    )
+    row = pick(rows)
+    assert row["debit_mid"] == 0.0 and row["clipped_mid"]
+    assert row["debit_mid_unaligned"] == 0.0
+    assert row["pnl_net_mid_unaligned"] == pytest.approx(0.40 * 100 - 5.20)
+    condor = pick(rows, structure="condor")
+    assert condor["debit_mid"] == pytest.approx(0.30)
+    assert condor["debit_mid_unaligned"] == pytest.approx(0.30)
+
+
+def test_the_credit_le_0_skip_reads_the_aligned_credit():
+    # Spot jumps to 7020 after the chain: both put legs align to 0 / 0, so the
+    # aligned mid credit is 0 although the raw one is 0.40.
+    row = pick(first_entry(spot_print("08:59:30", 7020.0)))
+    assert row["skipped"] and row["skip_reason"] == "credit_le_0"
+    assert row["credit_mid"] == 0.0
+
+
+def test_a_leg_with_no_delta_at_all_is_not_shifted_and_is_counted():
+    rows = first_entry(
+        trade("08:59:20", "put", 6880.0, 0.60, 0.80, spot=6998.0),
+        spot_print("08:59:40", SPOT),
+        puts=without(ENTRY_PUTS, 6880.0),
+    )
+    row = pick(rows)
+    assert not row["skipped"]
+    assert row["credit_mid"] == pytest.approx(0.40)
+    assert row["entry_unshifted_legs"] == 1
+    # The exit chain carries no delta either, so the wing is unshifted at 14:30
+    # too; the short falls back to its 08:59 delta and is shifted.
+    assert row["exit_unshifted_legs"] == 1
+    condor = pick(rows, structure="condor")
+    assert condor["entry_unshifted_legs"] == 1
+    assert condor["exit_unshifted_legs"] == 1
+
+
+def test_legs_with_no_spot_at_or_before_their_quote_are_not_shifted():
+    # The whole chain trades with no spot; the first spot print comes after it.
+    rows = run_day(
+        entry_chain("08:59:00", spot=NAN),
+        spot_print("08:59:30", 7010.0),
+        exit_chain(),
+    )
+    row = pick(rows)
+    assert not row["skipped"]
+    assert row["credit_mid"] == pytest.approx(0.40)
+    assert row["entry_unshifted_legs"] == 2
+
+
+def test_unaligned_columns_fill_only_traded_hold_rows():
+    rows = run_day(good_day(skip=("10:00",)))
+    traded = pick(rows, "09:00")
+    assert traded["credit_mid_unaligned"] == pytest.approx(traded["credit_mid"])
+    assert traded["debit_mid_unaligned"] == pytest.approx(traded["debit_mid"])
+    assert traded["pnl_net_mid_unaligned"] == pytest.approx(traded["pnl_net_mid"])
+    condor = pick(rows, "09:00", "condor")
+    assert condor["credit_mid_unaligned"] == pytest.approx(0.80)
+    assert condor["debit_mid_unaligned"] == pytest.approx(0.45)
+    for row in (pick(rows, "09:00", policy="settlement"), pick(rows, "10:00")):
+        for column in (
+            "credit_mid_unaligned",
+            "debit_mid_unaligned",
+            "pnl_net_mid_unaligned",
+        ):
+            assert math.isnan(row[column])
+    assert pick(rows, "09:00", policy="settlement")["exit_unshifted_legs"] == 0
 
 
 # ── Settlement ──────────────────────────────────────────────────────────────
@@ -766,6 +1002,16 @@ def test_run_writes_trades_and_skips_early_close_and_non_ok_days(tmp_path, capsy
     assert "clipped closes at 14:30, mid / natural: put_spread 1 / 1" in out
     assert "exit_stale_legs at 14:30: put_spread 0, call_spread 0, condor 0" in out
     assert "candidates dropped for a delta over 5 minutes old: put 0, call 0" in out
+    assert (
+        "legs not shifted to the spot, entry / exit: put_spread 0 / 0, "
+        "call_spread 0 / 0, condor 0 / 0"
+    ) in out
+    assert "legs shifted more than 0.5 pt, entry / exit: put_spread 0 / 0" in out
+    # 3 x 19.80 on 03-10, and the clipped 09:00 put spread on 03-11 at -965.20.
+    assert (
+        "hold_1430 mid net total, aligned / unaligned: put_spread -905.80 / -905.80"
+        in out
+    )
     assert "  put 09:00: median 110.0, IQR 110.0-110.0 (n=2)" in out
     assert "  call 10:00: median 110.0, IQR 110.0-110.0 (n=1)" in out
     # The summary holds aggregates only: no per-day value after the day lines.

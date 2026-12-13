@@ -27,6 +27,15 @@ trade at exactly 10:00:00 is not before 10:00.
               bid > ask (or either is missing).
   Delta       the last non-null `delta` on those trades before the minute, with
               its own age.
+  Alignment   every price used at minute m is moved to S_m, the minute's spot
+              (`align`, spec "Spot alignment"). For the quote's trade q, bid and
+              ask each move by d x (S_m - s_q) and are floored at 0. s_q is q's
+              underlying_price when > 0, else the last spot print at or before
+              q; d is q's delta, else the contract's last non-null delta at or
+              before q. With no S_m, s_q or d the leg is not shifted, and counted
+              (`entry_unshifted_legs`, `exit_unshifted_legs`); a shift over 0.5
+              points is counted too (`*_large_shift_legs`). Stale, unusable and
+              the strike choice use the raw quote and the raw delta.
   Short       among the strikes below spot (puts) or above it (calls) whose
               quote is neither stale nor unusable and whose delta is at most 5
               minutes old, the one whose delta is closest to -0.10 / +0.10. An
@@ -35,20 +44,25 @@ trade at exactly 10:00:00 is not before 10:00.
               are counted (`put_old_delta_drops`, `call_old_delta_drops`).
   Wing        exactly 10 points farther out: short - 10 (puts), short + 10 (calls).
   Skips       first match wins: no_spot, no_short, no_wing_quote, stale_leg,
-              unusable_quote, credit_le_0 (mid credit <= 0). A condor takes the
-              earliest reason of its two sides, named for the side
+              unusable_quote, credit_le_0 (aligned mid credit <= 0). A condor
+              takes the earliest reason of its two sides, named for the side
               (`put:stale_leg`); on the same reason the put side is named. The
               settlement row of a traded entry with no settlement spot is skipped
               as `no_settlement`.
-  Credit      mid: mid(short) - mid(long); natural: bid(short) - ask(long).
-  hold_1430   each leg closes on its latest usable quote before 14:30:00, however
-              old; a leg over 5 minutes old is counted in `exit_stale_legs`.
-              Debit mid: mid(short) - mid(long); natural: ask(short) - bid(long).
-              Each spread's debit is clipped to [0, 10] under each pricing and
-              flagged; a condor's is the sum of its two clipped sides.
+  Credit      on the aligned quotes: mid: mid(short) - mid(long); natural:
+              bid(short) - ask(long).
+  hold_1430   each leg closes on its latest usable raw quote before 14:30:00,
+              however old, aligned to the spot before 14:30; a leg over 5 minutes
+              old is counted in `exit_stale_legs`. Debit mid: mid(short) -
+              mid(long); natural: ask(short) - bid(long). Each spread's debit is
+              clipped to [0, 10] under each pricing and flagged; a condor's total
+              is clipped to [0, 10] again, and flagged when either clip bites.
+  Unaligned   `credit_mid_unaligned`, `debit_mid_unaligned` and
+              `pnl_net_mid_unaligned`: the same mid prices with no alignment, on
+              traded hold_1430 rows only (NaN elsewhere). A sensitivity column.
   settlement  the intrinsic value at S = `settle_s` (put: max(0, Ks - S) -
               max(0, Kl - S); call: max(0, S - Ks) - max(0, S - Kl)); a condor
-              is the sum of both. No exit fee.
+              is the sum of both. No exit fee, and no alignment.
   Fees        $1.30 a contract each time it is opened or closed: a spread pays
               4 contracts held to 14:30 ($5.20) and 2 to settlement ($2.60); a
               condor twice that.
@@ -56,16 +70,18 @@ trade at exactly 10:00:00 is not before 10:00.
               1,000 - credit x 100 in the same pricing; % of risk = net / max
               risk x 100 (NaN when max risk is not positive).
 
-A skipped row keeps what the search found before the skip (spot, strikes, the
-short's delta, quote ages, and credits where both quotes exist), and its P&L,
-fees and % of risk are 0, so a day's P&L is a plain sum over its rows.
+A skipped row keeps what the search found before the skip: spot, strikes, the
+short's delta, quote ages, the entry shift counts, and real credit values
+wherever both quotes exist (a `credit_le_0` skip, for one). Its P&L, fees and %
+of risk are 0, so a day's P&L is a plain sum over its rows, but a consumer that
+averages credits or anything else must filter on `skipped` first.
 
 Days: only manifest `ok` days, minus early-close days (11-27 closes before the
 14:30 exit). Each skipped day is logged with its reason and gets no rows. The
 IS/OOS split belongs to Phase 4.
 
 Task 3b adds exit policies (the stop, the H3 rule) beside `hold_1430` and
-`settlement`, and per-minute marks.
+`settlement`, and per-minute marks; they price legs through `align` too.
 
 Exit codes: 0 ok; 1 a missing or inconsistent input; 2 a bad argument.
 """
@@ -80,6 +96,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
+import numpy as np
 import pandas as pd
 
 from src.spread_regime.extract import (
@@ -122,6 +139,7 @@ WIDTH = 10.0  # points
 STALE_MINUTES = 5.0  # a quote or delta older than this is stale
 POINT_DOLLARS = 100.0
 FEE_PER_CONTRACT = 1.30  # dollars, per open and per close
+LARGE_SHIFT_POINTS = 0.5  # an alignment shift above this is counted (diagnostic)
 
 PUT = "put"
 CALL = "call"
@@ -177,6 +195,10 @@ TRADE_COLUMNS = [
     "clipped_mid",
     "clipped_nat",
     "exit_stale_legs",
+    "entry_unshifted_legs",
+    "entry_large_shift_legs",
+    "exit_unshifted_legs",
+    "exit_large_shift_legs",
     "exit_time",
     "fees",
     "pnl_gross_mid",
@@ -187,10 +209,21 @@ TRADE_COLUMNS = [
     "max_risk_nat",
     "pnl_pct_risk_mid",
     "pnl_pct_risk_nat",
+    "credit_mid_unaligned",
+    "debit_mid_unaligned",
+    "pnl_net_mid_unaligned",
 ]
 _STR_COLUMNS = ("date", "entry", "structure", "exit_policy", "skip_reason", "exit_time")
 _BOOL_COLUMNS = ("skipped", "clipped_mid", "clipped_nat")
-_INT_COLUMNS = ("put_old_delta_drops", "call_old_delta_drops", "exit_stale_legs")
+_INT_COLUMNS = (
+    "put_old_delta_drops",
+    "call_old_delta_drops",
+    "exit_stale_legs",
+    "entry_unshifted_legs",
+    "entry_large_shift_legs",
+    "exit_unshifted_legs",
+    "exit_large_shift_legs",
+)
 _DTYPES = {
     name: (
         "str"
@@ -241,24 +274,47 @@ def is_usable(bid, ask):
     return (ask > 0) & (bid <= ask)
 
 
-def book_at(trades: pd.DataFrame, at: pd.Timestamp) -> pd.DataFrame:
-    """Each contract's quote and delta before `at`, indexed by (option_type, strike).
+def quote_context(trades: pd.DataFrame, spots: pd.DataFrame) -> pd.DataFrame:
+    """`trades` plus each trade's alignment inputs, `d_q` and `s_q`.
 
-    `trades` holds the day's 0DTE, non-canceled trades in time order. Columns:
-    bid, ask, age (minutes since the quote's trade), delta and delta_age (both
-    NaN when no trade before `at` carried a delta).
+    `trades` holds the day's 0DTE, non-canceled trades and `spots` its spot
+    prints, both in time order. d_q is the trade's own delta, else its contract's
+    last non-null delta at or before it (in tape order). s_q is the trade's own
+    underlying_price when above 0, else the last spot print at or before it.
+    Either is NaN when there is none.
     """
-    before = _before(trades, at)
+    d_q = trades.groupby(_CONTRACT, sort=False)["delta"].ffill()
+    printed = spots["ct_ts"].searchsorted(trades["ct_ts"].to_numpy(), side="right")
+    # Index 0 is "no print yet": a NaN in front of the prices.
+    last_print = np.concatenate([[NAN], spots["underlying_price"].to_numpy()])[printed]
+    own = trades["underlying_price"]
+    return trades.assign(d_q=d_q, s_q=own.where(own > 0, last_print))
+
+
+def _last_quotes(before: pd.DataFrame, at: pd.Timestamp) -> pd.DataFrame:
+    """Each contract's last row of `before`: its quote, age and alignment inputs."""
     last = before.drop_duplicates(_CONTRACT, keep="last")
-    quotes = pd.DataFrame(
+    return pd.DataFrame(
         {
             "option_type": last["option_type"],
             "strike": last["strike"],
             "bid": last["nbbo_bid"],
             "ask": last["nbbo_ask"],
             "age": (at - last["ct_ts"]) / _MINUTE,
+            "d_q": last["d_q"],
+            "s_q": last["s_q"],
         }
     )
+
+
+def book_at(trades: pd.DataFrame, at: pd.Timestamp) -> pd.DataFrame:
+    """Each contract's quote and delta before `at`, indexed by (option_type, strike).
+
+    `trades` is `quote_context`'s frame. Columns: bid, ask, age (minutes since the
+    quote's trade), d_q and s_q (that trade's alignment inputs), and delta and
+    delta_age (both NaN when no trade before `at` carried a delta).
+    """
+    before = _before(trades, at)
     dated = before.loc[before["delta"].notna()].drop_duplicates(_CONTRACT, keep="last")
     deltas = pd.DataFrame(
         {
@@ -268,51 +324,52 @@ def book_at(trades: pd.DataFrame, at: pd.Timestamp) -> pd.DataFrame:
             "delta_age": (at - dated["ct_ts"]) / _MINUTE,
         }
     )
-    book = quotes.merge(deltas, on=_CONTRACT, how="left", validate="1:1")
+    book = _last_quotes(before, at).merge(
+        deltas, on=_CONTRACT, how="left", validate="1:1"
+    )
     return book.set_index(_CONTRACT).sort_index()
 
 
 def exit_book(trades: pd.DataFrame, at: pd.Timestamp) -> pd.DataFrame:
-    """Each contract's latest usable quote before `at`, however old.
+    """Each contract's latest usable raw quote before `at`, however old.
 
-    Indexed by (option_type, strike); columns bid, ask, age. A 0/0 or crossed
-    quote is passed over for the one before it.
+    Indexed by (option_type, strike); columns bid, ask, age, d_q, s_q. A 0/0 or
+    crossed quote is passed over for the one before it.
     """
     before = _before(trades, at)
     good = before.loc[is_usable(before["nbbo_bid"], before["nbbo_ask"])]
-    last = good.drop_duplicates(_CONTRACT, keep="last")
-    return (
-        pd.DataFrame(
-            {
-                "option_type": last["option_type"],
-                "strike": last["strike"],
-                "bid": last["nbbo_bid"],
-                "ask": last["nbbo_ask"],
-                "age": (at - last["ct_ts"]) / _MINUTE,
-            }
-        )
-        .set_index(_CONTRACT)
-        .sort_index()
-    )
+    return _last_quotes(good, at).set_index(_CONTRACT).sort_index()
 
 
-# ── Legs and sides ──────────────────────────────────────────────────────────
+# ── Legs, alignment and sides ───────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
 class Leg:
+    """A leg's raw quote, its age, and the inputs that align it to a spot."""
+
     strike: float
     bid: float
     ask: float
     age: float
+    delta_q: float  # d: the quote trade's delta, or its contract's last before it
+    spot_q: float  # s_q: the quote trade's spot, or the last print before it
+
+    @classmethod
+    def from_row(cls, strike: float, quote: pd.Series) -> Leg:
+        return cls(
+            strike,
+            float(quote["bid"]),
+            float(quote["ask"]),
+            float(quote["age"]),
+            float(quote["d_q"]),
+            float(quote["s_q"]),
+        )
 
     @classmethod
     def from_book(cls, book: pd.DataFrame, kind: str, strike: float) -> Leg:
         """The leg's row of a book. Raises KeyError when the book has none."""
-        quote = book.loc[(kind, strike)]
-        return cls(
-            strike, float(quote["bid"]), float(quote["ask"]), float(quote["age"])
-        )
+        return cls.from_row(strike, book.loc[(kind, strike)])
 
     @property
     def mid(self) -> float:
@@ -328,8 +385,48 @@ class Leg:
 
 
 @dataclass(frozen=True)
+class Aligned:
+    """A leg's quote moved to one spot."""
+
+    bid: float
+    ask: float
+    shift: float  # d x (S_m - s_q), before the floor; 0 when not shifted
+    shifted: bool
+
+    @property
+    def mid(self) -> float:
+        return (self.bid + self.ask) / 2
+
+
+def align(leg: Leg, spot: float) -> Aligned:
+    """The leg's quote moved to `spot` (S_m) by its own delta, each side floored at 0.
+
+    Spec "Spot alignment": bid and ask both move by d x (S_m - s_q). With no S_m,
+    no s_q or no d the quote is returned as it is, with `shifted` False. Stale and
+    unusable are judged on the raw quote, never on this one. Every priced leg
+    goes through here: entry credits and the 14:30 exit now, 3b's marks, stop
+    fill and H3 close later.
+    """
+    if math.isnan(spot) or math.isnan(leg.spot_q) or math.isnan(leg.delta_q):
+        return Aligned(leg.bid, leg.ask, 0.0, False)
+    shift = leg.delta_q * (spot - leg.spot_q)
+    return Aligned(max(0.0, leg.bid + shift), max(0.0, leg.ask + shift), shift, True)
+
+
+def _unshifted(quotes: tuple[Aligned, ...]) -> int:
+    return sum(not quote.shifted for quote in quotes)
+
+
+def _large_shifts(quotes: tuple[Aligned, ...]) -> int:
+    return sum(abs(quote.shift) > LARGE_SHIFT_POINTS for quote in quotes)
+
+
+@dataclass(frozen=True)
 class Side:
-    """One side's entry: the strikes found, the legs' quotes and why it skips."""
+    """One side's entry: the strikes found, the legs' quotes and why it skips.
+
+    `short_px` / `long_px` are the legs aligned to the entry spot.
+    """
 
     kind: str
     reason: str | None
@@ -338,19 +435,40 @@ class Side:
     short_delta: float = NAN
     short: Leg | None = None
     long: Leg | None = None
+    short_px: Aligned | None = None
+    long_px: Aligned | None = None
     old_delta_drops: int = 0
+
+    def _priced(self) -> tuple[Aligned, Aligned] | None:
+        if self.short_px is None or self.long_px is None:
+            return None
+        return self.short_px, self.long_px
 
     @property
     def credit_mid(self) -> float:
+        priced = self._priced()
+        return NAN if priced is None else priced[0].mid - priced[1].mid
+
+    @property
+    def credit_nat(self) -> float:
+        priced = self._priced()
+        return NAN if priced is None else priced[0].bid - priced[1].ask
+
+    @property
+    def credit_mid_unaligned(self) -> float:
         if self.short is None or self.long is None:
             return NAN
         return self.short.mid - self.long.mid
 
     @property
-    def credit_nat(self) -> float:
-        if self.short is None or self.long is None:
-            return NAN
-        return self.short.bid - self.long.ask
+    def unshifted_legs(self) -> int:
+        priced = self._priced()
+        return 0 if priced is None else _unshifted(priced)
+
+    @property
+    def large_shift_legs(self) -> int:
+        priced = self._priced()
+        return 0 if priced is None else _large_shifts(priced)
 
 
 def choose_short(
@@ -381,7 +499,8 @@ def choose_short(
     return candidates.loc[strike], drops
 
 
-def _entry_reason(short: Leg, long: Leg | None) -> str | None:
+def _entry_reason(short: Leg, long: Leg | None, spot: float) -> str | None:
+    """Stale and unusable on the raw quotes; the credit on the aligned ones."""
     if long is None:
         return "no_wing_quote"
     legs = (short, long)
@@ -389,7 +508,7 @@ def _entry_reason(short: Leg, long: Leg | None) -> str | None:
         return "stale_leg"
     if not all(leg.usable for leg in legs):
         return "unusable_quote"
-    if short.mid - long.mid <= 0:
+    if align(short, spot).mid - align(long, spot).mid <= 0:
         return "credit_le_0"
     return None
 
@@ -402,7 +521,7 @@ def price_side(book: pd.DataFrame, spot: float, kind: str) -> Side:
     if row is None:
         return Side(kind, "no_short", old_delta_drops=drops)
     short_strike = float(row.name)
-    short = Leg(short_strike, float(row["bid"]), float(row["ask"]), float(row["age"]))
+    short = Leg.from_row(short_strike, row)
     long_strike = short_strike - WIDTH if kind == PUT else short_strike + WIDTH
     long = (
         Leg.from_book(book, kind, long_strike)
@@ -411,12 +530,14 @@ def price_side(book: pd.DataFrame, spot: float, kind: str) -> Side:
     )
     return Side(
         kind,
-        _entry_reason(short, long),
+        _entry_reason(short, long, spot),
         short_strike=short_strike,
         long_strike=long_strike,
         short_delta=float(row["delta"]),
         short=short,
         long=long,
+        short_px=align(short, spot),
+        long_px=None if long is None else align(long, spot),
         old_delta_drops=drops,
     )
 
@@ -442,13 +563,18 @@ def skip_reason(sides: list[Side]) -> str | None:
 
 @dataclass(frozen=True)
 class Close:
+    """One spread's close: the clipped debits and what the exit quotes looked like."""
+
     debit_mid: float
     debit_nat: float
     clipped_mid: bool
     clipped_nat: bool
-    stale_legs: int
+    stale_legs: int = 0
     short_age: float = NAN
     long_age: float = NAN
+    debit_mid_unaligned: float = NAN
+    unshifted_legs: int = 0
+    large_shift_legs: int = 0
 
 
 def clip_debit(debit: float) -> tuple[float, bool]:
@@ -457,23 +583,28 @@ def clip_debit(debit: float) -> tuple[float, bool]:
     return value, value != debit
 
 
-def close_at_exit(side: Side, book: pd.DataFrame) -> Close:
-    """Buy the spread back on each leg's latest usable quote in `exit_book`.
+def close_at_exit(side: Side, book: pd.DataFrame, spot: float) -> Close:
+    """Buy the spread back on each leg's latest usable quote in `exit_book`,
+    aligned to `spot`, the last spot before the exit.
 
     Every traded leg has one: its entry quote was usable and came before the exit.
     """
     short = Leg.from_book(book, side.kind, side.short_strike)
     long = Leg.from_book(book, side.kind, side.long_strike)
-    debit_mid, clipped_mid = clip_debit(short.mid - long.mid)
-    debit_nat, clipped_nat = clip_debit(short.ask - long.bid)
+    moved = (align(short, spot), align(long, spot))
+    debit_mid, clipped_mid = clip_debit(moved[0].mid - moved[1].mid)
+    debit_nat, clipped_nat = clip_debit(moved[0].ask - moved[1].bid)
     return Close(
         debit_mid,
         debit_nat,
         clipped_mid,
         clipped_nat,
-        sum(leg.stale for leg in (short, long)),
-        short.age,
-        long.age,
+        stale_legs=sum(leg.stale for leg in (short, long)),
+        short_age=short.age,
+        long_age=long.age,
+        debit_mid_unaligned=clip_debit(short.mid - long.mid)[0],
+        unshifted_legs=_unshifted(moved),
+        large_shift_legs=_large_shifts(moved),
     )
 
 
@@ -486,7 +617,7 @@ def intrinsic(kind: str, short_strike: float, long_strike: float, s: float) -> f
 
 def close_at_settlement(side: Side, settle_s: float) -> Close:
     value = intrinsic(side.kind, side.short_strike, side.long_strike, settle_s)
-    return Close(value, value, False, False, 0)
+    return Close(value, value, False, False)
 
 
 def fees(sides: int, exit_policy: str) -> float:
@@ -518,6 +649,13 @@ def _entry_columns(
         "call_old_delta_drops": sides[CALL].old_delta_drops,
         "credit_mid": sum(side.credit_mid for side in used),
         "credit_nat": sum(side.credit_nat for side in used),
+        "entry_unshifted_legs": sum(side.unshifted_legs for side in used),
+        "entry_large_shift_legs": sum(side.large_shift_legs for side in used),
+        "exit_unshifted_legs": 0,
+        "exit_large_shift_legs": 0,
+        "credit_mid_unaligned": NAN,
+        "debit_mid_unaligned": NAN,
+        "pnl_net_mid_unaligned": NAN,
     }
     for kind in SIDES:
         side = sides[kind] if kind in kinds else Side(kind, None)
@@ -556,16 +694,30 @@ def _pct(net: float, max_risk: float) -> float:
     return net / max_risk * 100 if max_risk > 0 else NAN
 
 
-def _priced(row: dict, closes: dict[str, Close], cost: float) -> dict:
+def _total_debit(debits: list[float]) -> tuple[float, bool]:
+    """A structure's debit: the sum of its sides' clipped debits, clipped again
+    (a condor is never worth more than the width: one side at most finishes in)."""
+    return clip_debit(sum(debits))
+
+
+def _priced(row: dict, used: list[Side], closes: dict[str, Close], cost: float) -> dict:
     out = {**row, "skipped": False, "fees": cost}
     for kind, close in closes.items():
         out[f"{kind}_short_exit_age_min"] = close.short_age
         out[f"{kind}_long_exit_age_min"] = close.long_age
-    out["debit_mid"] = sum(close.debit_mid for close in closes.values())
-    out["debit_nat"] = sum(close.debit_nat for close in closes.values())
-    out["clipped_mid"] = any(close.clipped_mid for close in closes.values())
-    out["clipped_nat"] = any(close.clipped_nat for close in closes.values())
+    for pricing in ("mid", "nat"):
+        debit, total_clipped = _total_debit(
+            [getattr(close, f"debit_{pricing}") for close in closes.values()]
+        )
+        out[f"debit_{pricing}"] = debit
+        out[f"clipped_{pricing}"] = total_clipped or any(
+            getattr(close, f"clipped_{pricing}") for close in closes.values()
+        )
     out["exit_stale_legs"] = sum(close.stale_legs for close in closes.values())
+    out["exit_unshifted_legs"] = sum(close.unshifted_legs for close in closes.values())
+    out["exit_large_shift_legs"] = sum(
+        close.large_shift_legs for close in closes.values()
+    )
     for pricing in ("mid", "nat"):
         credit = row[f"credit_{pricing}"]
         gross = (credit - out[f"debit_{pricing}"]) * POINT_DOLLARS
@@ -574,6 +726,13 @@ def _priced(row: dict, closes: dict[str, Close], cost: float) -> dict:
         out[f"pnl_net_{pricing}"] = gross - cost
         out[f"max_risk_{pricing}"] = max_risk
         out[f"pnl_pct_risk_{pricing}"] = _pct(gross - cost, max_risk)
+    if row["exit_policy"] == HOLD_1430:
+        credit = sum(side.credit_mid_unaligned for side in used)
+        unaligned = [close.debit_mid_unaligned for close in closes.values()]
+        debit, _ = _total_debit(unaligned)
+        out["credit_mid_unaligned"] = credit
+        out["debit_mid_unaligned"] = debit
+        out["pnl_net_mid_unaligned"] = (credit - debit) * POINT_DOLLARS - cost
     return out
 
 
@@ -585,9 +744,11 @@ def simulate_day(
     `frame` is the day's extract in time order (`read_day`); `settle_s` and
     `close_ct` are the day's readings from day_features.
     """
-    trades = frame.loc[frame["is_0dte"] & ~frame["canceled"]]
     spots = spot_rows(frame)
-    exits = exit_book(trades, _at(day, EXIT_CLOCK))
+    trades = quote_context(frame.loc[frame["is_0dte"] & ~frame["canceled"]], spots)
+    exit_at = _at(day, EXIT_CLOCK)
+    exits = exit_book(trades, exit_at)
+    exit_spot = spot_at(spots, exit_at)
     rows = []
     for entry in ENTRIES:
         at = _at(day, entry)
@@ -602,8 +763,10 @@ def simulate_day(
             if base["skip_reason"] is not None:
                 rows.append(_skipped(hold))
             else:
-                closes = {side.kind: close_at_exit(side, exits) for side in used}
-                rows.append(_priced(hold, closes, fees(len(used), HOLD_1430)))
+                closes = {
+                    side.kind: close_at_exit(side, exits, exit_spot) for side in used
+                }
+                rows.append(_priced(hold, used, closes, fees(len(used), HOLD_1430)))
 
             settle = {**base, "exit_policy": SETTLEMENT, "exit_time": close_ct}
             if settle["skip_reason"] is None and math.isnan(settle_s):
@@ -614,7 +777,7 @@ def simulate_day(
                 closes = {
                     side.kind: close_at_settlement(side, settle_s) for side in used
                 }
-                rows.append(_priced(settle, closes, fees(len(used), SETTLEMENT)))
+                rows.append(_priced(settle, used, closes, fees(len(used), SETTLEMENT)))
     return rows
 
 
@@ -647,6 +810,14 @@ def _day_line(day: str, rows: list[dict]) -> str:
     return f"{day} entries traded: {traded}"
 
 
+def _pairs(table: pd.DataFrame, first: str, second: str, number: str = "d") -> str:
+    """'structure a / b' for every structure, from two columns of a per-structure sum."""
+    return ", ".join(
+        f"{s} {table.loc[s, first]:{number}} / {table.loc[s, second]:{number}}"
+        for s in STRUCTURES
+    )
+
+
 def summary_lines(trades: pd.DataFrame, skipped_days: list[SkippedDay]) -> list[str]:
     """The run's closing summary: aggregates only, no per-day value."""
     by_reason = Counter(day.key for day in skipped_days)
@@ -670,19 +841,38 @@ def summary_lines(trades: pd.DataFrame, skipped_days: list[SkippedDay]) -> list[
         "settlement rows skipped for no settlement spot: "
         f"{int((settle['skip_reason'] == NO_SETTLEMENT).sum())}"
     )
-    per_structure = hold.groupby("structure", sort=False)
-    clipped = per_structure[["clipped_mid", "clipped_nat"]].sum()
+    sums = hold.groupby("structure", sort=False)[
+        [
+            "clipped_mid",
+            "clipped_nat",
+            "exit_stale_legs",
+            "entry_unshifted_legs",
+            "exit_unshifted_legs",
+            "entry_large_shift_legs",
+            "exit_large_shift_legs",
+            "pnl_net_mid",
+            "pnl_net_mid_unaligned",
+        ]
+    ].sum()
     lines.append(
         "clipped closes at 14:30, mid / natural: "
-        + ", ".join(
-            f"{s} {int(clipped.loc[s, 'clipped_mid'])} / {int(clipped.loc[s, 'clipped_nat'])}"
-            for s in STRUCTURES
-        )
+        + _pairs(sums, "clipped_mid", "clipped_nat")
     )
-    stale = per_structure["exit_stale_legs"].sum()
     lines.append(
         "exit_stale_legs at 14:30: "
-        + ", ".join(f"{s} {int(stale.loc[s])}" for s in STRUCTURES)
+        + ", ".join(f"{s} {int(sums.loc[s, 'exit_stale_legs'])}" for s in STRUCTURES)
+    )
+    lines.append(
+        "legs not shifted to the spot, entry / exit: "
+        + _pairs(sums, "entry_unshifted_legs", "exit_unshifted_legs")
+    )
+    lines.append(
+        f"legs shifted more than {LARGE_SHIFT_POINTS:g} pt, entry / exit: "
+        + _pairs(sums, "entry_large_shift_legs", "exit_large_shift_legs")
+    )
+    lines.append(
+        "hold_1430 mid net total, aligned / unaligned: "
+        + _pairs(sums, "pnl_net_mid", "pnl_net_mid_unaligned", ".2f")
     )
     # The strike search is per entry, so one structure's rows count it once.
     searches = hold.loc[hold["structure"] == "put_spread"]
