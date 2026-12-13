@@ -230,9 +230,12 @@ describe('db.ts', () => {
     }
 
     // `new URL` drops a tab, CR and LF inside a string without a word, so the
-    // driver builds a client from such a URL. The first query then sends the raw
-    // string as a request header, which Node rejects with an error that holds
-    // the whole string, and the driver rethrows it. getDb refuses it first.
+    // driver builds a client from such a URL. On 1.2.2 it rebuilds the URL from
+    // the parsed pieces before it sends it, so no CR, LF or NUL reaches a header
+    // (probed against the installed package); a driver that sent the raw string
+    // would have Node reject the header value with an error that holds the whole
+    // string. getDb refuses such a URL first, as defense in depth. The driver is
+    // mocked here, so these tests pin getDb's own check.
     describe('a URL with a NUL, CR or LF inside', () => {
       const REFUSED = 'DATABASE_URL is not a URL the database driver accepts';
       const WITH_SECRET = 'postgres://owner:s3cret@ep-plan.neon.tech/neondb';
@@ -278,12 +281,17 @@ describe('db.ts', () => {
 
       // `echo "$URL" | vercel env add` leaves a newline after the value, and a
       // refusal here would take production down: it passes, as it always did.
+      // Only getDb's own check is under test: the driver is mocked, so what the
+      // real driver does with a URL that has whitespace at its start is not
+      // asked here. db-real-driver.test.ts asks it: the driver refuses a space
+      // before the scheme and leaks the URL, and refuses two leading whitespace
+      // characters without naming the URL.
       it.each([
         ['one trailing line feed', `${WITH_SECRET}\n`],
         ['a trailing CR LF', `${WITH_SECRET}\r\n`],
         [
-          'spaces and tabs at both ends, and a trailing line feed',
-          ` \t${WITH_SECRET}\t \n`,
+          'spaces and tabs at the end, and a trailing line feed',
+          `${WITH_SECRET}\t \n`,
         ],
       ])('passes %s to neon() unchanged', (_label, url) => {
         process.env.DATABASE_URL = url;
@@ -300,107 +308,69 @@ describe('db.ts', () => {
       });
     });
 
-    describe('when the driver rejects the connection string', () => {
-      // `neon()` re-parses the URL and, on failure, throws a message that ends
-      // with the whole connection string: user and password included. getDb
-      // must not pass that up (the CLI prints it, and in api/ it reaches Sentry).
+    describe('a URL the driver’s first query cannot parse', () => {
+      // Since 1.2.x (installed 1.2.2) `neon()` takes any string and parses
+      // nothing. The first query does, and its error's message ends with the
+      // whole URL: user and password included. getDb runs the same two `new URL` parses first, so a URL that
+      // fails them never reaches an error (the CLI prints what getDb throws, and
+      // in api/ it reaches Sentry). The driver is mocked here, so these tests pin
+      // what getDb does with such a URL; db-real-driver.test.ts runs the real
+      // driver over the same kinds of URL.
       const URL_WITH_SECRET = String.raw`postgres://owner:s3\cret@ep-plan.neon.tech/neondb`;
+      const VALID = 'postgresql://owner:pw@ep-plan.neon.tech/neondb';
 
-      function driverRejects() {
-        vi.mocked(neon).mockImplementation(() => {
-          throw new TypeError(
-            `Database connection string provided to \`neon()\` is not a valid URL. Connection string: ${URL_WITH_SECRET}`,
+      // restoreAllMocks does not clear the call history of a vi.fn().
+      beforeEach(() => {
+        vi.mocked(neon).mockClear();
+      });
+
+      it.each([
+        ['a backslash in the password', URL_WITH_SECRET],
+        [
+          'a port that is not a number',
+          'postgres://owner:s3cret@ep-plan:x/neondb',
+        ],
+        [
+          'no scheme: a path that reads like a socket address',
+          '/owner:s3cret@ep-plan.neon.tech/neondb',
+        ],
+        ['a space before the scheme', ` ${VALID}`],
+      ])(
+        'throws the fixed message with no part of the URL, no cause, and builds no client, for %s',
+        (_label, url) => {
+          process.env.DATABASE_URL = url;
+
+          const failure = failureOf(() => getDb());
+
+          expect(failure.message).toBe(
+            'DATABASE_URL is not a URL the database driver accepts',
           );
-        });
-      }
+          expect('cause' in failure).toBe(false);
+          for (const part of ['owner', 's3', 'cret', 'ep-plan', 'neondb']) {
+            expect(failure.message).not.toContain(part);
+          }
+          expect(neon).not.toHaveBeenCalled();
+        },
+      );
 
-      it('throws a fixed message with no part of the URL in it', () => {
+      it('caches nothing: the next call, with a URL that parses, builds a client', () => {
         process.env.DATABASE_URL = URL_WITH_SECRET;
-        driverRejects();
-
-        const failure = failureOf(() => getDb());
-
-        expect(failure.message).toBe(
+        expect(() => getDb()).toThrow(
           'DATABASE_URL is not a URL the database driver accepts',
         );
-        for (const part of ['owner', 's3', 'cret', 'ep-plan', 'neondb']) {
-          expect(failure.message).not.toContain(part);
-        }
-      });
 
-      it('carries no cause, which would hold the driver’s message and the URL', () => {
-        process.env.DATABASE_URL = URL_WITH_SECRET;
-        driverRejects();
-
-        const failure = failureOf(() => getDb());
-
-        expect(failure.cause).toBeUndefined();
-        expect('cause' in failure).toBe(false);
-      });
-
-      it('caches nothing: the next call builds a client again', () => {
-        process.env.DATABASE_URL = URL_WITH_SECRET;
-        driverRejects();
-        expect(() => getDb()).toThrow();
-
-        // The URL is fixed and the driver accepts it now.
-        vi.mocked(neon).mockReset();
-        vi.mocked(neon).mockReturnValue(mockSql as never);
+        process.env.DATABASE_URL = VALID;
 
         expect(getDb()).toBe(mockSql);
         expect(neon).toHaveBeenCalledTimes(1);
       });
 
-      // Only an error that echoes the URL is replaced. The driver's other
-      // constructor errors say nothing of it, and the test harness's block
-      // (src/__tests__/db-guard.ts) is an error a test must see by name.
-      it.each([
-        [
-          'the driver’s format error, which prints only a generic example',
-          new Error(
-            'Database connection string format for `neon()` should be: postgresql://user:password@host.tld/dbname?option=value',
-          ),
-        ],
-        [
-          'the driver’s no-string error',
-          new Error('No database connection string was provided to `neon()`.'),
-        ],
-        [
-          'an error from the test harness’s database block',
-          new Error(
-            'tests must not connect to a database; this test tried: neon.',
-          ),
-        ],
-      ])('passes %s up as it is, the same error', (_label, thrown) => {
-        process.env.DATABASE_URL =
-          'postgres://owner:pw@ep-plan.neon.tech/neondb';
-        vi.mocked(neon).mockImplementation(() => {
-          throw thrown;
-        });
-
-        expect(failureOf(() => getDb())).toBe(thrown);
-      });
-
-      it('replaces an error that echoes the URL even when it is not an Error object', () => {
-        process.env.DATABASE_URL = URL_WITH_SECRET;
-        vi.mocked(neon).mockImplementation(() => {
-          // A driver could throw a string.
-          throw `bad connection string ${URL_WITH_SECRET}`;
-        });
-
-        expect(failureOf(() => getDb()).message).toBe(
-          'DATABASE_URL is not a URL the database driver accepts',
-        );
-      });
-
       it('leaves a URL the driver accepts alone: it is passed through unchanged', () => {
-        process.env.DATABASE_URL =
-          'postgresql://owner:pw@ep-plan.neon.tech/neondb?sslmode=require';
+        const url = `${VALID}?sslmode=require`;
+        process.env.DATABASE_URL = url;
 
         expect(getDb()).toBe(mockSql);
-        expect(neon).toHaveBeenCalledWith(
-          'postgresql://owner:pw@ep-plan.neon.tech/neondb?sslmode=require',
-        );
+        expect(neon).toHaveBeenCalledExactlyOnceWith(url);
       });
     });
   });

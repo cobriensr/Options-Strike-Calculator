@@ -43,39 +43,63 @@ let _db: NeonQueryFunction<false, false> | null = null;
  */
 const URL_REJECTED = 'DATABASE_URL is not a URL the database driver accepts';
 
+/**
+ * Throws URL_REJECTED unless `url` is one the driver's first query can parse.
+ *
+ * Since @neondatabase/serverless 1.2.x (installed 1.2.2) `neon(url)` takes any
+ * string and parses nothing. The first query runs `hi()` (index.mjs):
+ * `new URL(url).protocol`, then `new URL('http:' + url.slice(protocol.length))`.
+ * When either throws, the error's message ends with the whole connection
+ * string, password included. Callers print or report what getDb throws (a
+ * script's CLI, Sentry in api/), so the same two parses run here, before a
+ * client exists, and a failure maps to a fixed message with no `cause` (which
+ * would hold the same text).
+ *
+ * Two or more leading whitespace characters can pass this check through the
+ * slice offset (the slice runs on the untrimmed string, as in the driver), and
+ * the driver's second check then refuses the string without naming the URL;
+ * the real-driver row for ` \t<url>\t \n` pins that.
+ *
+ * `parseIntoClientConfig` is not used: it is the parser behind Pool and Client,
+ * and it disagrees with `hi()` both ways. It refuses URLs the driver sends
+ * (`sslmode=verify-full&sslrootcert=system` needs an fs call the driver's build
+ * lacks; a database of `neondb%zz` is not valid percent-encoding) and accepts
+ * ones the driver leaks (`/user:pw@host/db`, read as a socket path; a backslash
+ * in the password with a space in the query). Its error also keeps the URL in
+ * an `input` property.
+ *
+ * db-real-driver.test.ts runs the real package over both kinds of URL: it is
+ * the canary if a driver upgrade changes `hi()`.
+ */
+function refuseUnparsableUrl(url: string): void {
+  const scheme = URL.canParse(url) ? new URL(url).protocol : null;
+  if (scheme === null || !URL.canParse(`http:${url.slice(scheme.length)}`)) {
+    throw new Error(URL_REJECTED);
+  }
+}
+
 export function getDb() {
   if (!_db) {
     const url = process.env.DATABASE_URL;
     if (!url) throw new Error('DATABASE_URL not configured');
-    // `new URL` drops a tab, CR and LF inside a string without a word, so the
-    // driver builds a client from a URL that holds one. The first query then
-    // sends the raw string as a request header, Node rejects a header value with
-    // a NUL, CR or LF, and the error it throws holds the whole string. So such a
-    // URL is refused here, before the client exists. Only a tab, LF, CR and space
-    // at the two ends are let go, and nothing more: a trailing newline is what
-    // `echo "$URL" | vercel env add` leaves, and refusing it would take
-    // production down.
+    // Defense in depth. `new URL` drops a tab, CR and LF inside a string without
+    // a word, so a URL that holds one parses and the driver builds a client from
+    // it. On 1.2.2 the driver rebuilds the URL from the parsed pieces before it
+    // sends it, so a CR, LF or NUL inside never reaches a request header (probed
+    // against the installed package). A driver that sent the string as it is
+    // would have Node reject the header value with an error that holds the whole
+    // string, so such a URL is refused here, before the client exists. This is
+    // deliberately stricter than the driver: it refuses a trailing NUL and a
+    // CR, LF or NUL inside the string, which the driver would send. Only a
+    // tab, LF, CR and space at the two ends are let go, and nothing more: a
+    // trailing newline is what `echo "$URL" | vercel env add` leaves, and
+    // refusing it would take production down.
     if (/[\0\r\n]/.test(trimUrlEnds(url))) {
       throw new Error(URL_REJECTED);
     }
-    try {
-      _db = neon(url);
-    } catch (err) {
-      // The driver re-parses the URL, and when it rejects it the message it
-      // throws ends with the whole connection string, password included. Callers
-      // print or report what getDb throws (a script's CLI, Sentry in api/), so
-      // an error that echoes the URL does not pass: a fixed message replaces it,
-      // with no `cause` (which would hold the same text). Any other error goes
-      // up as it is (the driver's other constructor errors name no URL, and a
-      // test's database block must reach the test by name). The other way a URL
-      // reaches an error, a NUL, CR or LF inside it, is refused above. A URL the
-      // driver accepts is untouched, and nothing is cached, so the next call
-      // retries.
-      const message = err instanceof Error ? err.message : String(err);
-      if (!message.includes(url)) throw err;
-      // eslint-disable-next-line preserve-caught-error -- the cause is the text to hide
-      throw new Error(URL_REJECTED);
-    }
+    refuseUnparsableUrl(url);
+    // Nothing is cached before this line, so a refused URL is tried again.
+    _db = neon(url);
   }
   return _db;
 }
