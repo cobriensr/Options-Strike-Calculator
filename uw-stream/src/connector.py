@@ -437,6 +437,10 @@ class Connector:
             ping_interval=_PING_INTERVAL_S,
             ping_timeout=_PING_TIMEOUT_S,
             max_size=2**22,  # 4 MB; option_trades can carry big arrays
+            # UW requires permessage-deflate (HTTP 400 without it from
+            # 2026-12-20). It is the library default; naming it keeps a changed
+            # default from dropping it without a failing test.
+            compression="deflate",
         ) as ws:
             self._ws = ws
             # Stamp the connect time and both socket addresses while the

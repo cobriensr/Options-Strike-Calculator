@@ -284,6 +284,41 @@ async def test_connector_pushes_received_frames_into_queue(monkeypatch) -> None:
     assert drained == fake_frames
 
 
+@pytest.mark.asyncio
+async def test_connect_names_permessage_deflate_outright(monkeypatch) -> None:
+    """UW refuses a handshake with no permessage-deflate offer (HTTP 400) from
+    2026-12-20. The connect call names ``compression="deflate"`` rather than
+    relying on the library's default, so a changed default cannot drop it."""
+    import connector as connector_mod
+
+    connector = Connector(channels=["flow-alerts"], receive_queue=asyncio.Queue(maxsize=10))
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    async def _noop_subscribe(_ws):
+        pass
+
+    class _ConnCtx:
+        async def __aenter__(self):
+            return _AsyncIterableWS([])
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    def _fake_connect(*args, **kwargs):
+        calls.append((args, kwargs))
+        return _ConnCtx()
+
+    monkeypatch.setattr(connector, "_subscribe_all", _noop_subscribe)
+    monkeypatch.setattr(connector_mod.websockets, "connect", _fake_connect)
+
+    await connector._connect_once()
+
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args == (settings.ws_url,)
+    assert kwargs["compression"] == "deflate"
+
+
 # ----------------------------------------------------------------------
 # Phase 3 / M5: defer ws_connected = True until subscribe success
 # ----------------------------------------------------------------------

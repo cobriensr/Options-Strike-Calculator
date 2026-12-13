@@ -562,8 +562,17 @@ class Settings(BaseSettings):
 
     @property
     def ws_url(self) -> str:
-        """Full websocket URL with token query param baked in."""
-        return f"wss://api.unusualwhales.com/socket?token={self.uw_api_key}"
+        """Full websocket URL with token query param baked in.
+
+        ``checkCompression=true`` makes UW's server refuse a handshake that does
+        not offer permessage-deflate. UW refuses those on every connection from
+        2026-12-20 00:00 New York time anyway; enforcing it on our sockets now
+        means a regression in the offer shows up at deploy, not at the cutover.
+        After the cutover it is redundant but harmless. It goes after the token,
+        so ``logger_setup._LOG_TOKEN_PATTERN`` (which stops at ``&``) still
+        scrubs the key.
+        """
+        return f"wss://api.unusualwhales.com/socket?token={self.uw_api_key}&checkCompression=true"
 
 
 settings = Settings()  # type: ignore[call-arg]
