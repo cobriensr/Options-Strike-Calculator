@@ -75,10 +75,38 @@ def trade(
     }
 
 
+# Spelled out here, not read from the module, so a change to the threshold fails
+# test_the_busy_minute_threshold_is_100 instead of quietly moving every fixture.
+BUSY_TRADES = 100
+
+
+def busy_minute(
+    day: str,
+    minute: str,
+    count: int = BUSY_TRADES,
+    *,
+    canceled: bool = False,
+    expiry: str | None = None,
+) -> list[dict]:
+    """`count` SPXW trades inside one CT minute ('14:58'), spread over its seconds."""
+    return [
+        trade(
+            day,
+            f"{minute}:{i % 60:02d}",
+            strike=5000.0 + i,
+            canceled=canceled,
+            expiry=expiry,
+        )
+        for i in range(count)
+    ]
+
+
 def good_day(day: str) -> list[dict]:
     """A day that passes the time-zone check, with one row for every filter.
 
-    SPXW rows read: 8. Kept after the 08:30-15:05 filter: 6, of which 4 are 0DTE.
+    SPXW rows read: 8 plus a busy 14:58 minute of BUSY_TRADES 0DTE trades. Kept
+    after the 08:30-15:05 filter: 6 plus the busy minute. 0DTE among the kept: 4
+    plus the busy minute.
     """
     later = f"{day[:8]}28"  # a later expiry in the same month
     return [
@@ -88,6 +116,7 @@ def good_day(day: str) -> list[dict]:
         trade(day, "10:10:00", canceled=True),
         trade(day, "14:59:58", kind="call", strike=5800.0),
         trade(day, "15:03:00", expiry=later),
+        *busy_minute(day, "14:58"),
         # SPXW rows the session filter drops, and the time-zone check must ignore
         # (a canceled print is not a trade that happened):
         trade(day, "08:29:30", canceled=True),
@@ -96,6 +125,11 @@ def good_day(day: str) -> list[dict]:
         trade(day, "08:20:00", symbol="SPX"),
         trade(day, "15:30:00", symbol="SPY"),
     ]
+
+
+GOOD_DAY_ROWS_READ = 8 + BUSY_TRADES
+GOOD_DAY_ROWS_KEPT = 6 + BUSY_TRADES
+GOOD_DAY_ROWS_0DTE = 4 + BUSY_TRADES
 
 
 def _decimal(value: float | None, scale: int) -> Decimal | None:
@@ -278,51 +312,90 @@ def normalized(day: str, rows: list[dict] | None = None) -> pd.DataFrame:
     return extract.normalize(frame)
 
 
-def shifted(day: str, hours: float, *, first: bool, last: bool) -> pd.DataFrame:
-    """The day with its first and/or last trade moved by some hours."""
+def shifted(day: str, hours: float, *, first: bool, close: bool) -> pd.DataFrame:
+    """The day with its first trade and/or its closing trades moved by some hours.
+
+    `first` moves the one earliest non-canceled trade. `close` moves every trade
+    from 14:00 CT on, so the busy minutes go with it.
+    """
     frame = normalized(day)
-    live = frame.index[~frame["canceled"]]
-    ends = []
+    moved_rows = pd.Series(False, index=frame.index)
     if first:
-        ends.append(frame.loc[live, "executed_at"].idxmin())
-    if last:
-        zero = frame.index[frame["is_0dte"] & ~frame["canceled"]]
-        ends.append(frame.loc[zero, "executed_at"].idxmax())
+        live = frame.index[~frame["canceled"]]
+        moved_rows[frame.loc[live, "executed_at"].idxmin()] = True
+    if close:
+        moved_rows |= frame["ct_ts"].dt.hour >= 14
     moved = frame.copy()
     delta = pd.Timedelta(hours=hours)
-    moved.loc[ends, "executed_at"] += delta
-    moved.loc[ends, "ct_ts"] += delta
+    moved.loc[moved_rows, "executed_at"] += delta
+    moved.loc[moved_rows, "ct_ts"] += delta
     return moved
+
+
+def clock_off(day: str, hours: float) -> pd.DataFrame:
+    """The whole day written `hours` off, as a time-zone mix-up does it."""
+    frame = normalized(day)
+    delta = pd.Timedelta(hours=hours)
+    frame["executed_at"] += delta
+    frame["ct_ts"] += delta
+    return frame
+
+
+def zero_dte_burst(day: str, minute: str, count: int, **kwargs) -> list[dict]:
+    """The first-trade row a day needs, then `count` 0DTE trades in one minute."""
+    return [trade(day, "08:30:05"), *busy_minute(day, minute, count, **kwargs)]
+
+
+def zone_reason(day: str, rows: list[dict]) -> str | None:
+    return extract.check_time_zone(normalized(day, rows), day)
+
+
+def test_the_busy_minute_threshold_is_100():
+    assert extract.BUSY_MINUTE_MIN_TRADES == 100
 
 
 def test_a_good_day_passes_the_time_zone_check():
     assert extract.check_time_zone(normalized("2026-03-09"), "2026-03-09") is None
 
 
+def test_stray_late_prints_do_not_sink_a_good_day():
+    # Busy close minutes, then a few stray prints long after the close.
+    day = "2026-03-09"
+    rows = [
+        trade(day, "08:30:02"),
+        *busy_minute(day, "10:00"),  # an earlier busy minute is no problem
+        *busy_minute(day, "14:58", 250),
+        *busy_minute(day, "14:59", 400),
+        trade(day, "15:04:10"),
+        trade(day, "15:44:30"),
+        trade(day, "16:55:00"),
+    ]
+    assert zone_reason(day, rows) is None
+
+
 @pytest.mark.parametrize("hours", [5, -5])
 def test_a_day_shifted_five_hours_fails_at_both_ends(hours):
-    day = shifted("2026-03-09", hours, first=True, last=True)
-    reason = extract.check_time_zone(day, "2026-03-09")
+    reason = extract.check_time_zone(clock_off("2026-03-09", hours), "2026-03-09")
     assert reason is not None
     assert "first trade" in reason
-    assert "last 0DTE trade" in reason
+    assert "last busy 0DTE minute" in reason
 
 
 @pytest.mark.parametrize("hours", [5, -5])
 def test_a_shifted_first_trade_alone_fails(hours):
-    day = shifted("2026-03-09", hours, first=True, last=False)
+    day = shifted("2026-03-09", hours, first=True, close=False)
     reason = extract.check_time_zone(day, "2026-03-09")
     assert reason is not None
     assert "first trade" in reason
-    assert "last 0DTE trade" not in reason
+    assert "last busy 0DTE minute" not in reason
 
 
 @pytest.mark.parametrize("hours", [5, -5])
-def test_a_shifted_last_trade_alone_fails(hours):
-    day = shifted("2026-03-09", hours, first=False, last=True)
+def test_shifted_busy_minutes_alone_fail(hours):
+    day = shifted("2026-03-09", hours, first=False, close=True)
     reason = extract.check_time_zone(day, "2026-03-09")
     assert reason is not None
-    assert "last 0DTE trade" in reason
+    assert "last busy 0DTE minute" in reason
     assert "first trade" not in reason
 
 
@@ -336,31 +409,142 @@ def test_a_shifted_last_trade_alone_fails(hours):
     ],
 )
 def test_first_trade_window_edges(clock, passes):
-    rows = [trade("2026-03-09", clock), trade("2026-03-09", "14:59:00")]
-    reason = extract.check_time_zone(normalized("2026-03-09", rows), "2026-03-09")
+    day = "2026-03-09"
+    reason = zone_reason(day, [trade(day, clock), *busy_minute(day, "14:58")])
     assert (reason is None) is passes
+    if not passes:
+        assert "first trade" in reason
 
 
 @pytest.mark.parametrize(
-    ("clock", "passes"),
+    ("minute", "passes"),
     [
-        ("14:54:59", False),
-        ("14:55:00", True),
-        ("15:01:59", True),  # the 15:01 minute is inside the window
-        ("15:02:00", False),
+        ("14:54", False),
+        ("14:55", True),
+        ("15:01", True),  # the end minute is inside the window
+        ("15:02", False),
     ],
 )
-def test_last_zero_dte_window_edges(clock, passes):
-    rows = [trade("2026-03-09", "08:30:05"), trade("2026-03-09", clock)]
-    reason = extract.check_time_zone(normalized("2026-03-09", rows), "2026-03-09")
+def test_last_busy_minute_window_edges(minute, passes):
+    day = "2026-03-09"
+    reason = zone_reason(day, zero_dte_burst(day, minute, 100))
     assert (reason is None) is passes
+    if not passes:
+        assert f"last busy 0DTE minute {minute} CT" in reason
+        assert "14:55-15:01" in reason
 
 
-def test_a_later_non_zero_dte_trade_does_not_move_the_last_trade():
-    # The 15:03 and 15:10 rows in good_day expire later, so they are not 0DTE.
-    frame = normalized("2026-03-09")
-    assert frame["ct_ts"].max().time() == time(15, 10)
-    assert extract.check_time_zone(frame, "2026-03-09") is None
+@pytest.mark.parametrize(
+    ("minute", "passes"),
+    [
+        ("11:54", False),
+        ("11:55", True),
+        ("11:59", True),
+        ("12:01", True),  # close 12:00 CT: the 12:01 minute is inside
+        ("12:02", False),
+    ],
+)
+def test_last_busy_minute_window_edges_on_an_early_close(minute, passes):
+    day = "2026-11-27"
+    reason = zone_reason(day, zero_dte_burst(day, minute, 100))
+    assert (reason is None) is passes
+    if not passes:
+        assert f"last busy 0DTE minute {minute} CT" in reason
+        assert "11:55-12:01" in reason
+
+
+def test_a_busy_minute_is_100_trades_not_99():
+    day = "2026-03-09"
+    assert zone_reason(day, zero_dte_burst(day, "14:58", 100)) is None
+    reason = zone_reason(day, zero_dte_burst(day, "14:58", 99))
+    assert reason is not None
+    assert "no busy 0DTE minute" in reason
+    # The reason names the busiest minute and its count.
+    assert "14:58" in reason
+    assert "99" in reason
+
+
+def test_a_minute_of_99_is_skipped_for_the_last_minute_of_100():
+    # 14:58 holds 99 (not busy); 14:50 holds 100. The last busy minute is 14:50.
+    day = "2026-03-09"
+    rows = [*zero_dte_burst(day, "14:58", 99), *busy_minute(day, "14:50")]
+    reason = zone_reason(day, rows)
+    assert reason is not None
+    assert "last busy 0DTE minute 14:50 CT" in reason
+
+
+def test_the_last_busy_minute_is_the_latest_not_the_first():
+    day = "2026-03-09"
+    rows = [*zero_dte_burst(day, "09:15", 100), *busy_minute(day, "14:59")]
+    assert zone_reason(day, rows) is None
+
+
+def test_trades_in_one_wall_clock_minute_make_a_busy_minute_not_a_100_second_span():
+    # 60 trades at the end of 14:58 and 60 at the start of 14:59 sit within a few
+    # seconds of each other, yet no CT minute holds 100.
+    day = "2026-03-09"
+    rows = [trade(day, "08:30:05")]
+    rows += [trade(day, "14:58:59", strike=5000.0 + i) for i in range(60)]
+    rows += [trade(day, "14:59:00", strike=6000.0 + i) for i in range(60)]
+    reason = zone_reason(day, rows)
+    assert reason is not None
+    assert "no busy 0DTE minute" in reason
+
+
+def test_canceled_trades_do_not_count_toward_a_busy_minute():
+    day = "2026-03-09"
+    # 99 real trades and one canceled print: 99 non-canceled, not busy.
+    rows = [*zero_dte_burst(day, "14:58", 99), trade(day, "14:58:30", canceled=True)]
+    reason = zone_reason(day, rows)
+    assert reason is not None
+    assert "no busy 0DTE minute" in reason
+
+
+def test_a_canceled_burst_after_the_close_cannot_move_the_last_busy_minute():
+    day = "2026-03-09"
+    rows = [
+        *zero_dte_burst(day, "14:58", 100),
+        *busy_minute(day, "15:30", 150, canceled=True),
+    ]
+    assert zone_reason(day, rows) is None
+
+
+def test_later_expiry_trades_do_not_make_a_busy_minute():
+    # 60 0DTE and 60 later-expiry trades: 120 SPXW trades, 60 of them 0DTE.
+    day = "2026-03-09"
+    rows = [
+        *zero_dte_burst(day, "14:58", 60),
+        *busy_minute(day, "14:58", 60, expiry="2026-03-13"),
+    ]
+    reason = zone_reason(day, rows)
+    assert reason is not None
+    assert "no busy 0DTE minute" in reason
+
+
+def test_a_day_with_no_busy_minute_fails_and_says_so():
+    day = "2026-03-09"
+    reason = zone_reason(day, [trade(day, "08:30:05"), trade(day, "14:58:00")])
+    assert reason is not None
+    assert "no busy 0DTE minute" in reason
+    assert str(extract.BUSY_MINUTE_MIN_TRADES) in reason
+
+
+def test_a_day_whose_busy_minutes_end_at_1440_fails():
+    day = "2026-03-09"
+    rows = [
+        trade(day, "08:30:05"),
+        *busy_minute(day, "14:39", 300),
+        *busy_minute(day, "14:40", 300),
+        # Sparse trades after, one or a few a minute, some of them in the window.
+        trade(day, "14:56:10"),
+        trade(day, "14:58:20"),
+        trade(day, "15:00:30"),
+    ]
+    reason = zone_reason(day, rows)
+    assert reason is not None
+    assert "last busy 0DTE minute 14:40 CT" in reason
+    assert "14:55-15:01" in reason
+    assert "last 0DTE trade 15:00:30 CT" in reason  # labelled as the last trade
 
 
 def test_a_canceled_print_cannot_fail_the_check():
@@ -383,20 +567,17 @@ def test_a_day_with_only_canceled_trades_fails():
     assert "no non-canceled" in reason
 
 
-def test_an_early_close_day_uses_the_early_window():
-    day = "2026-11-27"  # closes 12:00 CT
-    rows = [trade(day, "08:30:03"), trade(day, "11:59:30")]
-    assert extract.check_time_zone(normalized(day, rows), day) is None
-    # 11:54 is before the 11:55 start; 12:02 is past the 12:01 minute.
-    for clock in ("11:54:59", "12:02:00"):
-        rows = [trade(day, "08:30:03"), trade(day, clock)]
-        assert extract.check_time_zone(normalized(day, rows), day) is not None
-
-
 def test_a_full_day_trade_pattern_fails_on_an_early_close_day():
     day = "2026-11-27"
-    rows = [trade(day, "08:30:03"), trade(day, "14:59:00")]
-    assert extract.check_time_zone(normalized(day, rows), day) is not None
+    reason = zone_reason(day, zero_dte_burst(day, "14:58", 100))
+    assert reason is not None
+    assert "last busy 0DTE minute 14:58 CT" in reason
+
+
+def test_stray_prints_after_an_early_close_do_not_sink_the_day():
+    day = "2026-11-27"
+    rows = [*zero_dte_burst(day, "11:58", 100), trade(day, "12:30:00")]
+    assert zone_reason(day, rows) is None
 
 
 def test_early_close_map_matches_the_app_calendar():
@@ -837,8 +1018,8 @@ def test_run_extracts_both_layouts_and_records_the_manifest(lab, capsys):
         out = pd.read_parquet(spxw / f"{day}.parquet")
         assert list(out.columns) == OUTPUT_COLUMNS
         assert set(out["underlying_symbol"]) == {"SPXW"}  # SPX and SPY are gone
-        assert len(out) == 6
-        assert int(out["is_0dte"].sum()) == 4
+        assert len(out) == GOOD_DAY_ROWS_KEPT
+        assert int(out["is_0dte"].sum()) == GOOD_DAY_ROWS_0DTE
         assert int(out["canceled"].sum()) == 1  # the canceled print is kept, flagged
         assert out["executed_at"].is_monotonic_increasing
         assert out["ct_ts"].min().time() >= time(8, 30)
@@ -854,16 +1035,19 @@ def test_run_extracts_both_layouts_and_records_the_manifest(lab, capsys):
         "date": "2026-03-09",
         "etag": "aaa",
         "size_bytes": "111",
-        "rows_read": "8",
-        "rows": "6",
-        "rows_0dte": "4",
+        "rows_read": str(GOOD_DAY_ROWS_READ),
+        "rows": str(GOOD_DAY_ROWS_KEPT),
+        "rows_0dte": str(GOOD_DAY_ROWS_0DTE),
         "status": "ok",
         "reason": "",
     }
     assert manifest["2026-05-04"]["etag"] == "bbb"
 
     log = capsys.readouterr().out
-    assert re.search(r"2026-03-09 ok rows=6 rows_0dte=4 time_check=pass secs=\d", log)
+    assert (
+        f"2026-03-09 ok rows={GOOD_DAY_ROWS_KEPT} rows_0dte={GOOD_DAY_ROWS_0DTE} "
+        "time_check=pass secs="
+    ) in log
     assert "R2_" not in log
     assert "secret" not in log
 
@@ -921,8 +1105,9 @@ def test_run_flags_a_shifted_day_malformed_and_writes_nothing(lab, capsys):
     manifest = extract.load_manifest(lab.data_dir / "manifest.csv")
     assert manifest[day]["status"] == "malformed"
     assert "first trade" in manifest[day]["reason"]
+    assert "last busy 0DTE minute" in manifest[day]["reason"]
     assert manifest[day]["rows"] == "0"
-    assert manifest[day]["rows_read"] == "8"
+    assert manifest[day]["rows_read"] == str(GOOD_DAY_ROWS_READ)
     out = capsys.readouterr().out
     assert f"{day} MALFORMED" in out
     # The summary lists it, with its reason.
@@ -934,6 +1119,26 @@ def test_run_flags_a_shifted_day_malformed_and_writes_nothing(lab, capsys):
     assert lab.connections == []
 
 
+def test_run_extracts_a_day_with_stray_late_prints(lab):
+    # A busy close, then a few stray 0DTE prints long after it.
+    day = "2026-03-09"
+    strays = [trade(day, "15:04:00"), trade(day, "15:44:00"), trade(day, "16:55:00")]
+    write_tape(
+        lab.tape_dir / f"{day}-fulltape.parquet", [*good_day(day), *strays], "modern"
+    )
+    lab.s3.pages = [[listed(day, "aaa")]]
+
+    assert run(lab) == 0
+
+    row = extract.load_manifest(lab.data_dir / "manifest.csv")[day]
+    assert row["status"] == extract.STATUS_OK
+    assert row["reason"] == ""
+    assert row["rows_read"] == str(GOOD_DAY_ROWS_READ + 3)
+    # The 15:04 print is inside the kept hours; 15:44 and 16:55 are not.
+    assert row["rows"] == str(GOOD_DAY_ROWS_KEPT + 1)
+    assert (lab.data_dir / "spxw" / f"{day}.parquet").exists()
+
+
 def test_the_time_check_runs_before_the_time_filter(lab):
     # The 08:20 print is outside the kept hours. Were the filter to run first it
     # would vanish and the day would pass; the check sees it and flags the day.
@@ -941,7 +1146,7 @@ def test_the_time_check_runs_before_the_time_filter(lab):
     rows = [
         trade(day, "08:20:00"),
         trade(day, "08:31:00"),
-        trade(day, "14:59:00", kind="call"),
+        *busy_minute(day, "14:59"),
     ]
     write_tape(lab.tape_dir / f"{day}-fulltape.parquet", rows, "modern")
     lab.s3.pages = [[listed(day, "aaa")]]

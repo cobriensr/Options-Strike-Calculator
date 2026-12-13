@@ -31,12 +31,19 @@ prints when they read; this file keeps them.
 Time-zone check, on the converted times before the time filter. A day that fails
 is flagged `malformed` in the manifest, gets no extract and is never reinterpreted:
   - its first non-canceled SPXW trade must fall in the 08:30-08:35 CT minutes;
-  - its last non-canceled SPXW 0DTE trade must fall in the 14:55-15:01 CT minutes
-    (close - 5 min to close + 1 min on an early-close day).
-The bounds are whole minutes, end minute included: 15:01:40 passes, 15:02:00 fails
-(08:35:59 and, on an early close at 12:00, 12:01:59 pass too). That is a controller
-ruling: a late report at 15:01:xx must not flag a good day, and a 5-hour shift
-fails either way.
+  - its last busy minute must fall in the 14:55-15:01 CT minutes (close - 5 min
+    to close + 1 min on an early-close day). A busy minute is a CT wall-clock
+    minute holding at least BUSY_MINUTE_MIN_TRADES (100) non-canceled SPXW 0DTE
+    trades; the last busy minute is the latest one. A day with no busy minute
+    fails.
+The bounds are whole minutes, end minute included: a first trade at 08:35:59
+passes and 08:36:00 fails; a last busy minute of 15:01 passes and 15:02 fails (on
+an early close at 12:00 the window is 11:55-12:01). The last busy minute, not the
+last trade, decides the close: the first full run flagged 12 good days on the
+last trade, each with busy close minutes and then a few stray prints a minute long
+after the close. A 5-hour shift moves the busy minutes too, so it still fails. A
+failure's reason names the last busy minute and the window, and gives the last
+0DTE trade time, labelled as such.
 
 Running it:
   - One day at a time, in one process, on `fulltape_connection(threads=4,
@@ -149,6 +156,11 @@ SESSION_END = time(15, 5)
 # Time-zone check windows, CT, whole minutes with the end minute included.
 FIRST_TRADE_WINDOW = (time(8, 30), time(8, 35))
 FULL_DAY_CLOSE_CT = time(15, 0)
+# A CT minute is busy when it holds at least this many non-canceled SPXW 0DTE
+# trades. The close is judged by the day's last busy minute, not its last trade:
+# a few stray 0DTE prints a minute arrive long after the close, while a real
+# clock shift moves the busy minutes too.
+BUSY_MINUTE_MIN_TRADES = 100
 # NYSE early-close days in the study window, as the CT close. A copy of
 # EARLY_CLOSE_DATES in src/data/marketHours.ts (its value is the ET close hour,
 # 13 here, so 12 CT). test_early_close_map_matches_the_app_calendar fails when
@@ -336,6 +348,35 @@ def _in_minutes(stamp: pd.Timestamp, first: time, last: time) -> bool:
     return _span(first) <= clock < _span(last) + timedelta(minutes=1)
 
 
+def _close_problem(zero_dte: pd.DataFrame, trade_date: str) -> str | None:
+    """Why the day's last busy 0DTE minute is off the close, or None when it fits.
+
+    `zero_dte` holds the day's non-canceled SPXW 0DTE trades. A busy minute is a
+    CT wall-clock minute with at least BUSY_MINUTE_MIN_TRADES of them.
+    """
+    if zero_dte.empty:
+        return "no 0DTE SPXW trades"
+    per_minute = zero_dte["ct_ts"].dt.floor("min").value_counts()
+    busy = per_minute[per_minute >= BUSY_MINUTE_MIN_TRADES]
+    if busy.empty:
+        return (
+            f"no busy 0DTE minute: the busiest, {per_minute.idxmax():%H:%M} CT, "
+            f"holds {per_minute.max()} non-canceled 0DTE trades, under "
+            f"{BUSY_MINUTE_MIN_TRADES}"
+        )
+    close = EARLY_CLOSE_CT.get(trade_date, FULL_DAY_CLOSE_CT)
+    start = (datetime.combine(date.min, close) - timedelta(minutes=5)).time()
+    end = (datetime.combine(date.min, close) + timedelta(minutes=1)).time()
+    last_busy = busy.index.max()
+    if _in_minutes(last_busy, start, end):
+        return None
+    return (
+        f"last busy 0DTE minute {last_busy:%H:%M} CT is outside "
+        f"{start:%H:%M}-{end:%H:%M} "
+        f"(last 0DTE trade {zero_dte['ct_ts'].max():%H:%M:%S} CT)"
+    )
+
+
 def check_time_zone(frame: pd.DataFrame, trade_date: str) -> str | None:
     """None when the day's clock is right, else why it is not.
 
@@ -354,19 +395,9 @@ def check_time_zone(frame: pd.DataFrame, trade_date: str) -> str | None:
             f"first trade {first:%H:%M:%S} CT is outside {lo:%H:%M}-{hi:%H:%M}"
         )
 
-    zero_dte = live.loc[live["is_0dte"]]
-    if zero_dte.empty:
-        problems.append("no 0DTE SPXW trades")
-    else:
-        close = EARLY_CLOSE_CT.get(trade_date, FULL_DAY_CLOSE_CT)
-        start = (datetime.combine(date.min, close) - timedelta(minutes=5)).time()
-        end = (datetime.combine(date.min, close) + timedelta(minutes=1)).time()
-        last = zero_dte["ct_ts"].max()
-        if not _in_minutes(last, start, end):
-            problems.append(
-                f"last 0DTE trade {last:%H:%M:%S} CT is outside "
-                f"{start:%H:%M}-{end:%H:%M}"
-            )
+    close_problem = _close_problem(live.loc[live["is_0dte"]], trade_date)
+    if close_problem is not None:
+        problems.append(close_problem)
     return "; ".join(problems) or None
 
 
