@@ -288,9 +288,10 @@ describe('GreekHeatmapSection', () => {
       expect(srHintText(npp)).toBe('net put premium, 17 contracts');
       expect(npp).toHaveAttribute('title', 'Net put premium · 17 contracts');
 
-      const total = valueUnder('Total', '$3.7K');
-      expect(srHintText(total)).toBe('net call premium plus net put premium');
-      expect(total).toHaveAttribute('title', 'NCP + NPP');
+      // Total is NCP minus NPP: 1,716 - 1,990 = -274, so puts lead.
+      const total = valueUnder('Total', '-$274');
+      expect(srHintText(total)).toBe('net call premium minus net put premium');
+      expect(total).toHaveAttribute('title', 'NCP - NPP');
 
       for (const value of [ncp, npp, total]) {
         expect(value).not.toHaveAttribute('aria-label');
@@ -330,10 +331,66 @@ describe('GreekHeatmapSection', () => {
         `Net put premium · ${puts} contracts`,
       );
       // The total is the same sentence whichever way it points.
-      expect(srHintText(valueUnder('Total', '$1.75M'))).toBe(
-        'net call premium plus net put premium',
+      // 2,500,000 - (-750,000) = 3,250,000.
+      expect(srHintText(valueUnder('Total', '$3.25M'))).toBe(
+        'net call premium minus net put premium',
       );
     });
+
+    // Both inputs are ask-side minus bid-side premium, so put buying (NPP
+    // up) is bearish and put selling is bullish: the Total is NCP - NPP.
+    it.each([
+      {
+        case: 'calls lead (put selling)',
+        call: 1_000_000,
+        put: -500_000,
+        shown: '$1.50M',
+        colorClass: 'text-emerald-400',
+      },
+      {
+        case: 'puts lead (put buying)',
+        call: 0,
+        put: 1_000_000,
+        shown: '-$1.00M',
+        colorClass: 'text-rose-400',
+      },
+      {
+        case: 'calls and puts equal',
+        call: 400_000,
+        put: 400_000,
+        shown: '$0',
+        colorClass: 'text-neutral-300',
+      },
+    ])(
+      'colors the Total by the sign of NCP - NPP when $case',
+      ({ call, put, shown, colorClass }) => {
+        mockUseGreekHeatmap.mockReturnValue({
+          data: makeData({
+            netFlow: {
+              cumulativeCallPrem: call,
+              cumulativeCallVol: 10,
+              cumulativePutPrem: put,
+              cumulativePutVol: 10,
+              asOf: '2026-05-15T16:30:01Z',
+            },
+          }),
+          loading: false,
+          error: null,
+          refresh: mockRefresh,
+        });
+        render(<GreekHeatmapSection marketOpen={true} />);
+
+        const total = valueUnder('Total', shown);
+        expect(total).toHaveClass(colorClass);
+        for (const other of [
+          'text-emerald-400',
+          'text-rose-400',
+          'text-neutral-300',
+        ].filter((c) => c !== colorClass)) {
+          expect(total).not.toHaveClass(other);
+        }
+      },
+    );
   });
 
   it('shows a loading message when data is null and loading is true', () => {

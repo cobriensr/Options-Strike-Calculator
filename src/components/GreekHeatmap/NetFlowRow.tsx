@@ -2,10 +2,13 @@
  * Session-cumulative net flow display for the Greek Heatmap.
  *
  * Three rows: NCP (net call premium), NPP (net put premium), Total
- * (NCP + NPP). Total is green when positive (net buying premium across
- * the session), red when negative (net selling). NCP and NPP render
- * neutral — the trader reads the magnitudes themselves rather than
- * relying on a sign-based color cue.
+ * (NCP − NPP). NCP and NPP are both ask-side minus bid-side premium
+ * (bought minus sold), so put buying pushes NPP up and lowers the Total,
+ * while put selling raises it. Call buying and put selling lift the Total;
+ * call selling and put buying pull it down. Total is green when positive
+ * (calls lead, bullish) and red when negative (puts lead, bearish). NCP
+ * and NPP render neutral — the trader reads the magnitudes themselves
+ * rather than relying on a sign-based color cue.
  *
  * Values come from `ws_net_flow_per_ticker` summed at read time (the
  * table stores per-tick deltas, not running totals; see
@@ -32,7 +35,7 @@ export function NetFlowRow({ netFlow }: NetFlowRowProps) {
       </div>
     );
   }
-  const total = netFlow.cumulativeCallPrem + netFlow.cumulativePutPrem;
+  const total = netFlow.cumulativeCallPrem - netFlow.cumulativePutPrem;
   const totalClass =
     total > 0
       ? 'text-emerald-400'
@@ -75,10 +78,10 @@ export function NetFlowRow({ netFlow }: NetFlowRowProps) {
         </span>
         <span
           className={`text-sm font-semibold tabular-nums ${totalClass}`}
-          title="NCP + NPP"
+          title="NCP - NPP"
         >
           {formatPremiumShort(total)}
-          <SrHint>net call premium plus net put premium</SrHint>
+          <SrHint>net call premium minus net put premium</SrHint>
         </span>
       </div>
     </div>
