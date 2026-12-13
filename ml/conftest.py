@@ -161,13 +161,14 @@ _install_db_block()
 # ml/src/spread_regime/extract.py gets it: `from src.utils import load_env`).
 # They are two module objects loaded from one file, each with its own
 # load_env, so wrapping one leaves the other open. The wrap happens here, at
-# conftest import, so it reaches only a module that is importable by then, and
-# a consumer that imports the name later binds the wrapper. ml's are. The
-# scripts suite puts ml/src on sys.path later (backfill_lottery_scores does),
-# so there `utils` stays unwrapped, and `src.utils` is either not found or, with
-# the repo root on sys.path, the React src/utils folder, which has no load_env:
-# the getattr below skips it. That leaves no R2 hole: utils/r2.py reads
-# os.environ, which the fixture below clears.
+# conftest import, so it reaches only a module that is importable by then.
+# ml's loaders are, and a consumer that imports the name later binds the
+# wrapper. The scripts suite puts ml/src on sys.path later
+# (backfill_lottery_scores does), so there `utils` stays unwrapped, and
+# `src.utils` is either not found or, with the repo root on sys.path, the React
+# src/utils folder, which has no load_env: the getattr below skips it. That
+# leaves no R2 hole: utils/r2.py reads os.environ, which the fixture below
+# clears.
 _ENV_FILE_LOADERS = (("utils", "load_env"), ("src.utils", "load_env"))
 
 
