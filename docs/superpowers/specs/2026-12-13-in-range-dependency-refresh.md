@@ -141,5 +141,5 @@ Heads-up for other sessions: after 3i lands, a branch rebased onto `main` picks 
 
 1. **npm commit size:** groups by area, or one package per commit? Default: the groups above. Each commit costs one full gate run, and the gate lock is shared across sessions. A broken group is split by installing its packages one at a time.
 2. **#330's pandas floor** (`>=2.1.0` → `>=3.1.2`): take it as Dependabot wrote it? Default: yes. The lock is already on pandas 3, and the floor only records that.
-3. **Sunday Railway push (owner):** CLAUDE.md says to push `uw-stream/` and `sidecar/` changes after 15:00 CT. The rule protects a live trading session, and on Sunday there is none. Default: push Phase 1 any time before 17:00 CT on Sunday.
-4. **Vercel push hours for Phase 3 (owner):** a React, Vite or Tailwind deploy reaches the screen the owner trades from. CLAUDE.md sets no Vercel hold. Default: on trading days, push Phase 3 groups only before 08:30 CT or after 15:00 CT. Weekends are open.
+3. **Sunday Railway push (owner):** CLAUDE.md says to push `uw-stream/` and `sidecar/` changes after 15:00 CT. The rule protects a live trading session, and on Sunday there is none. **Decided 2026-12-13 (owner):** push Phase 1 any time before 17:00 CT on Sunday.
+4. **Vercel push hours for Phase 3 (owner):** a React, Vite or Tailwind deploy reaches the screen the owner trades from. CLAUDE.md sets no Vercel hold. **Decided 2026-12-13 (owner):** on trading days, push Phase 3 groups only before 08:30 CT or after 15:00 CT. Weekends are open.
