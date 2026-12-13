@@ -348,7 +348,7 @@ def test_r_is_missing_when_a_candle_has_no_spot_print():
 
 
 def test_r_is_missing_when_the_opening_candle_has_no_spot_print():
-    # 2026-12-07's shape: the tape carries no spot until after 09:00.
+    # The shape of one real short morning: no spot in the first candle.
     rows = candle_rows([RED] * 5)[3:]  # the 08:30 candle is gone
 
     out = features.mostly_red(frame(rows))
@@ -2212,6 +2212,24 @@ def test_compare_live_counts_r_agreement_only_on_days_the_tape_has_an_r(
         "2026-06-10",
         "2026-09-08",
     ]
+
+
+def test_compare_live_says_so_plainly_when_no_day_has_a_tape_r(
+    tmp_path, monkeypatch, capsys
+):
+    every_day = tuple(day for day, *_ in TAPE_DAYS)
+    write_tape_features(tmp_path, r_missing=every_day)
+    patch_live(monkeypatch)
+
+    code = features.main(["compare-live", "--data-dir", str(tmp_path)])
+
+    assert code == 0
+    printed = capsys.readouterr().out
+    # One plain line in each of the two sections, not "agree 0 of 0 (nan%)".
+    assert printed.count("R: no day with a tape R reading") == 2
+    assert "R fires vs mostly_red" not in printed
+    assert "agree 0 of 0" not in printed
+    assert "nan%" not in printed
 
 
 def test_live_agreement_skips_the_minute_gap_when_the_live_row_has_no_time():

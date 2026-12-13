@@ -1139,13 +1139,16 @@ def _print_live(merged: pd.DataFrame) -> None:
         m = live_agreement(merged, exclude_outage=exclude)
         _log("")
         _log(f"== {label} ({m['days']} days) ==")
-        r_missing = (
-            f"; {m['r_missing']} day(s) with R missing" if m["r_missing"] else ""
-        )
-        _log(
-            f"R fires vs mostly_red: agree {m['r_agree']} of {m['r_days']} "
-            f"({m['r_rate']:.1%}){r_missing}"
-        )
+        if m["r_days"]:
+            r_missing = (
+                f"; {m['r_missing']} day(s) with R missing" if m["r_missing"] else ""
+            )
+            _log(
+                f"R fires vs mostly_red: agree {m['r_agree']} of {m['r_days']} "
+                f"({m['r_rate']:.1%}){r_missing}"
+            )
+        else:
+            _log("R: no day with a tape R reading")
         _log(
             f"I fires vs iv_break (days the tape's I is not missing): agree "
             f"{m['i_agree']} of {m['i_days']} ({m['i_rate']:.1%})"

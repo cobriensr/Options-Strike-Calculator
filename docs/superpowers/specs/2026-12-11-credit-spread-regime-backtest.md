@@ -116,7 +116,7 @@ All times are CT.
 
 **R, mostly red (known at 11:00; splits the 11:00 entry and drives H3).**
 - **Candles:** the five regular 30-minute candles 08:30–11:00 (floor-aligned, as `countCandles` takes `ctMin < 660`), from SPXW `underlying_price`. A candle's open is its first print and its close is its last.
-- **Fires when:** at most 1 is green and at least 4 are red. As built (2026-12-12): R is missing when fewer than 5 candles hold a spot print (2026-12-07: the tape has no spot before about 09:20).
+- **Fires when:** at most 1 is green and at least 4 are red. As built (2026-12-12): R is missing when fewer than 5 candles hold a spot print (one built day: the tape has no spot for most of its first hour).
 
 **I, put IV break (a break in minute m is known at m+1:00; splits entries after it and drives H3).**
 - **The rule** (`ivBreak` with `IVBREAK_*` in `REGIME_0DTE`): the reference high is the largest per-minute value over minutes 08:30–10:00 inclusive. The break is the first minute in 10:00–12:30 whose value exceeds 1.02 × that.
@@ -205,7 +205,7 @@ Each phase is committed with its tests and is useful on its own.
 - From the extracts, one row per day: S₀, G_raw, G_norm, the old-study port, R, the I fire minute, open/high/low/close, settlement S, the early-close flag, V (from the Cboe file, saved to `ml/data/spread_regime/vix1d.csv`). Write `ml/data/spread_regime/day_features.parquet`.
 - **Validation gate on the 106 days in `master_scorecard.csv`.** The port uses the scorecard's own definitions, with `mfo` = minutes from 08:30, `spot > 0`, canceled trades kept (`scorecard.py` `analyze()`):
   - **open** = mean spot over `mfo` 0–5; **close** = mean over `mfo` 380–392; **hi / lo** = max / min over `mfo` 0–392. They must match within 0.1 point.
-  - **`green_pre11` and `red_pre11`** (6 rounded blocks) must match exactly, with one allowed exception. The scorecard takes each block's open and close with `arg_min(spot, mfo)` / `arg_max(spot, mfo)` on the integer minute, so among the trades in a block's first or last minute DuckDB returns an arbitrary one. A count mismatch is accepted only when it traces to a block whose |close − open| is no bigger than the spread of spot within that block's first or last minute. Each such day is listed. As built (2026-12-12): the exception now accepts a block whose first- and last-minute prints allow more than one color. The |close − open| ≤ spread test was a proxy that rejected 2026-02-02, where blocks 2 and 4 allow any color. The port's half-to-even rounding reaches all 106 days; half-away reaches 104.
+  - **`green_pre11` and `red_pre11`** (6 rounded blocks) must match exactly, with one allowed exception. The scorecard takes each block's open and close with `arg_min(spot, mfo)` / `arg_max(spot, mfo)` on the integer minute, so among the trades in a block's first or last minute DuckDB returns an arbitrary one. A count mismatch is accepted only when it traces to a block whose |close − open| is no bigger than the spread of spot within that block's first or last minute. Each such day is listed. As built (2026-12-12): the exception now accepts a block whose first- and last-minute prints allow more than one color. The |close − open| ≤ spread test was a proxy that rejected one scorecard day whose blocks allow any color. The port's half-to-even rounding reaches all 106 days; half-away reaches 104.
   - **`iv_break_up` and `iv_break_clock`** must match exactly.
   - **The whole-day G** must match `gex_pm1pct_b` within 0.001 after rounding to 3 decimals.
 
