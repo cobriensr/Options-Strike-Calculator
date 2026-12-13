@@ -5,7 +5,7 @@ psycopg2>=2.9.9
 # deliberately, after changing that call.
 sentry-sdk>=2.77.0,<3
 pydantic>=2.7.0
-pydantic-settings>=2.3.0
+pydantic-settings>=2.16.4
 python-dotenv>=1.0.0
 # Pinned to the last 1.x release. DuckDB 2.0.0 (2026-10-21) binds the
 # archive's timestamp[ns, UTC] Parquet column as TIMESTAMPTZ_NS instead of
@@ -32,7 +32,7 @@ pytz>=2024.1
 # the wire format.
 joblib>=1.3.0
 numpy>=1.26.0
-pandas>=2.1.0
+pandas>=3.1.2
 # Pinned to the training version (ml/requirements.txt): the Take-It
 # bundles pickle sklearn estimators (IsotonicRegression calibrators), and
 # unpickling across sklearn versions raises InconsistentVersionWarning and
