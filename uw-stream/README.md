@@ -1579,7 +1579,8 @@ alone (`err` is `null`).
    spread across every colo the sockets use point at the path before Cloudflare,
    which is Railway's network. Compare each colo's share of resets with its share
    of socket time (sum `session_s` by `cf_colo`). With a single colo, step 1 cannot
-   separate the two; use step 2.
+   separate the two. Step 2 covers only resets before 2026-12-13. Since the move,
+   every socket lands at IAD, so for a later reset only step 3 is left.
 2. For each reset, look for a `ws-canary` drop within 2 s either side, by each
    line's own timestamp (uw-stream's `time`, the canary's `ts`), not Railway's log
    timestamp, and compare the two `cf_colo` values. The canary logs the same two
