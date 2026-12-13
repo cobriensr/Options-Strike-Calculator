@@ -1,13 +1,15 @@
-"""Phase 3 of the credit-spread backtest, part 1: price the morning spreads.
+"""Phase 3 of the credit-spread backtest: price the morning spreads.
 
 Spec: docs/superpowers/specs/2026-12-11-credit-spread-regime-backtest.md
-("Definitions" and "Phase 3: spread simulation"). The Task 3a rulings that settle
-the spec's gaps are folded into the rules below.
+("Definitions" and "Phase 3: spread simulation"). The Task 3a and 3b rulings that
+settle the spec's gaps are folded into the rules below and into manage.py, which
+holds the per-minute marks, MAE, the 2x stop and the H3 rule.
 
 Input: Phase 1's extracts (`<data-dir>/spxw/YYYY-MM-DD.parquet`) for the days
 marked `ok` in `<data-dir>/manifest.csv`, and Phase 2's `day_features.parquet`
-(`early_close`, `close_ct`, `settle_s`). Output: `<data-dir>/trades.parquet`, one
-row per (date, entry, structure, exit_policy), columns in `TRADE_COLUMNS`.
+(`early_close`, `close_ct`, `settle_s`, and `r_fires` / `i_known_at` for H3).
+Output: `<data-dir>/trades.parquet`, one row per (date, entry, structure,
+exit_policy), columns in `TRADE_COLUMNS`.
 
 Run from `ml/`:
 
@@ -80,8 +82,24 @@ Days: only manifest `ok` days, minus early-close days (11-27 closes before the
 14:30 exit). Each skipped day is logged with its reason and gets no rows. The
 IS/OOS split belongs to Phase 4.
 
-Task 3b adds exit policies (the stop, the H3 rule) beside `hold_1430` and
-`settlement`, and per-minute marks; they price legs through `align` too.
+  stop_2x     each spread (each side of a condor too) closes at the first marked
+              minute whose mid debit is >= 2 x its mid entry credit, else as
+              hold_1430. Fees as hold_1430. A condor whose sides close at
+              different minutes keeps each side's own clip, with no total clip.
+  h3_managed  put spreads only, on every day: the hold_1430 row on a day H3 does
+              not fire; otherwise closed at the firing time t, or skipped as
+              `h3_skip` when entered at or after t. Fees as hold_1430.
+  Marks       `mae_mid`, `marked_minutes`, `unmarked_minutes` and
+              `mark_unshifted_legs` over each hold_1430, stop_2x and h3_managed
+              row's own minutes (NaN / 0 on settlement and skipped rows).
+              `put_exit_time` / `call_exit_time` and `put_stopped` /
+              `call_stopped` are each side's close on those traded rows;
+              `exit_time` is the last side's. `h3_fire_time` / `h3_fire_reason`
+              are on every h3_managed row (null when H3 does not fire). The
+              `clips_*` columns count the clips by direction: a condor counts each
+              side and its total. manage.py has the rules.
+
+Every price at a minute goes through `align`, by way of `close_legs` for a close.
 
 Exit codes: 0 ok; 1 a missing or inconsistent input; 2 a bad argument.
 """
@@ -92,13 +110,14 @@ import argparse
 import math
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic
 
 import numpy as np
 import pandas as pd
 
+from src.spread_regime import manage
 from src.spread_regime.extract import (
     DEFAULT_DATA_DIR,
     STATUS_OK,
@@ -127,7 +146,14 @@ QUOTE_COLUMNS = (
     "underlying_price",
 )
 # The day_features columns it reads.
-DAY_READ_COLUMNS = ["date", "early_close", "close_ct", "settle_s"]
+DAY_READ_COLUMNS = [
+    "date",
+    "early_close",
+    "close_ct",
+    "settle_s",
+    "r_fires",
+    "i_known_at",
+]
 
 # ── The trade (spec "Thresholds and constants") ─────────────────────────────
 
@@ -151,6 +177,7 @@ STRUCTURES: dict[str, tuple[str, ...]] = {
 }
 HOLD_1430 = "hold_1430"
 SETTLEMENT = "settlement"
+H3_STRUCTURE = "put_spread"  # H3 manages the put side only
 
 SKIP_ORDER = (
     "no_spot",
@@ -212,9 +239,35 @@ TRADE_COLUMNS = [
     "credit_mid_unaligned",
     "debit_mid_unaligned",
     "pnl_net_mid_unaligned",
+    # Task 3b (manage.py): the marks, each side's exit, and H3.
+    "mae_mid",
+    "marked_minutes",
+    "unmarked_minutes",
+    "mark_unshifted_legs",
+    "put_exit_time",
+    "call_exit_time",
+    "put_stopped",
+    "call_stopped",
+    "h3_fire_time",
+    "h3_fire_reason",
+    "clips_below_0_mid",
+    "clips_above_10_mid",
+    "clips_below_0_nat",
+    "clips_above_10_nat",
 ]
-_STR_COLUMNS = ("date", "entry", "structure", "exit_policy", "skip_reason", "exit_time")
-_BOOL_COLUMNS = ("skipped", "clipped_mid", "clipped_nat")
+_STR_COLUMNS = (
+    "date",
+    "entry",
+    "structure",
+    "exit_policy",
+    "skip_reason",
+    "exit_time",
+    "put_exit_time",
+    "call_exit_time",
+    "h3_fire_time",
+    "h3_fire_reason",
+)
+_BOOL_COLUMNS = ("skipped", "clipped_mid", "clipped_nat", "put_stopped", "call_stopped")
 _INT_COLUMNS = (
     "put_old_delta_drops",
     "call_old_delta_drops",
@@ -223,7 +276,19 @@ _INT_COLUMNS = (
     "entry_large_shift_legs",
     "exit_unshifted_legs",
     "exit_large_shift_legs",
+    "marked_minutes",
+    "unmarked_minutes",
+    "mark_unshifted_legs",
+    "clips_below_0_mid",
+    "clips_above_10_mid",
+    "clips_below_0_nat",
+    "clips_above_10_nat",
 )
+_NO_UNALIGNED = {
+    "credit_mid_unaligned": NAN,
+    "debit_mid_unaligned": NAN,
+    "pnl_net_mid_unaligned": NAN,
+}
 _DTYPES = {
     name: (
         "str"
@@ -402,12 +467,14 @@ def align(leg: Leg, spot: float) -> Aligned:
     """The leg's quote moved to `spot` (S_m) by its own delta, each side floored at 0.
 
     Spec "Spot alignment": bid and ask both move by d x (S_m - s_q). With no S_m,
-    no s_q or no d the quote is returned as it is, with `shifted` False. Stale and
-    unusable are judged on the raw quote, never on this one. Every priced leg
-    goes through here: entry credits and the 14:30 exit now, 3b's marks, stop
-    fill and H3 close later.
+    no s_q or no d, or a NaN bid or ask, the quote is returned as it is, with
+    `shifted` False (flooring would turn a NaN side into a real 0, since
+    max(0.0, nan) is 0.0). Stale and unusable are judged on the raw quote, never
+    on this one. Every priced leg goes through here: the entry credits, the 14:30
+    exit, and through `close_legs` manage.py's marks, stop fill and H3 close.
     """
-    if math.isnan(spot) or math.isnan(leg.spot_q) or math.isnan(leg.delta_q):
+    inputs = (spot, leg.spot_q, leg.delta_q, leg.bid, leg.ask)
+    if any(math.isnan(value) for value in inputs):
         return Aligned(leg.bid, leg.ask, 0.0, False)
     shift = leg.delta_q * (spot - leg.spot_q)
     return Aligned(max(0.0, leg.bid + shift), max(0.0, leg.ask + shift), shift, True)
@@ -439,19 +506,19 @@ class Side:
     long_px: Aligned | None = None
     old_delta_drops: int = 0
 
-    def _priced(self) -> tuple[Aligned, Aligned] | None:
+    def _legs_px(self) -> tuple[Aligned, Aligned] | None:
         if self.short_px is None or self.long_px is None:
             return None
         return self.short_px, self.long_px
 
     @property
     def credit_mid(self) -> float:
-        priced = self._priced()
+        priced = self._legs_px()
         return NAN if priced is None else priced[0].mid - priced[1].mid
 
     @property
     def credit_nat(self) -> float:
-        priced = self._priced()
+        priced = self._legs_px()
         return NAN if priced is None else priced[0].bid - priced[1].ask
 
     @property
@@ -462,12 +529,12 @@ class Side:
 
     @property
     def unshifted_legs(self) -> int:
-        priced = self._priced()
+        priced = self._legs_px()
         return 0 if priced is None else _unshifted(priced)
 
     @property
     def large_shift_legs(self) -> int:
-        priced = self._priced()
+        priced = self._legs_px()
         return 0 if priced is None else _large_shifts(priced)
 
 
@@ -499,16 +566,19 @@ def choose_short(
     return candidates.loc[strike], drops
 
 
-def _entry_reason(short: Leg, long: Leg | None, spot: float) -> str | None:
-    """Stale and unusable on the raw quotes; the credit on the aligned ones."""
-    if long is None:
+def _entry_reason(
+    short: Leg, long: Leg | None, short_px: Aligned, long_px: Aligned | None
+) -> str | None:
+    """Stale and unusable on the raw quotes; the credit on the aligned ones
+    (`short_px` / `long_px`, as `price_side` aligned them; None without a wing)."""
+    if long is None or long_px is None:
         return "no_wing_quote"
     legs = (short, long)
     if any(leg.stale for leg in legs):
         return "stale_leg"
     if not all(leg.usable for leg in legs):
         return "unusable_quote"
-    if align(short, spot).mid - align(long, spot).mid <= 0:
+    if short_px.mid - long_px.mid <= 0:
         return "credit_le_0"
     return None
 
@@ -528,16 +598,18 @@ def price_side(book: pd.DataFrame, spot: float, kind: str) -> Side:
         if (kind, long_strike) in book.index
         else None
     )
+    short_px = align(short, spot)
+    long_px = None if long is None else align(long, spot)
     return Side(
         kind,
-        _entry_reason(short, long, spot),
+        _entry_reason(short, long, short_px, long_px),
         short_strike=short_strike,
         long_strike=long_strike,
         short_delta=float(row["delta"]),
         short=short,
         long=long,
-        short_px=align(short, spot),
-        long_px=None if long is None else align(long, spot),
+        short_px=short_px,
+        long_px=long_px,
         old_delta_drops=drops,
     )
 
@@ -589,8 +661,20 @@ def close_at_exit(side: Side, book: pd.DataFrame, spot: float) -> Close:
 
     Every traded leg has one: its entry quote was usable and came before the exit.
     """
-    short = Leg.from_book(book, side.kind, side.short_strike)
-    long = Leg.from_book(book, side.kind, side.long_strike)
+    return close_legs(
+        Leg.from_book(book, side.kind, side.short_strike),
+        Leg.from_book(book, side.kind, side.long_strike),
+        spot,
+    )
+
+
+def close_legs(short: Leg, long: Leg, spot: float) -> Close:
+    """Buy a spread back on these two raw quotes, each aligned to `spot`.
+
+    Debit mid: mid(short) - mid(long); natural: ask(short) - bid(long); each
+    clipped to [0, WIDTH]. A leg over 5 minutes old is counted in `stale_legs`.
+    The 14:30 exit, and manage.py's marks, stop fill and H3 close, all close here.
+    """
     moved = (align(short, spot), align(long, spot))
     debit_mid, clipped_mid = clip_debit(moved[0].mid - moved[1].mid)
     debit_nat, clipped_nat = clip_debit(moved[0].ask - moved[1].bid)
@@ -653,9 +737,17 @@ def _entry_columns(
         "entry_large_shift_legs": sum(side.large_shift_legs for side in used),
         "exit_unshifted_legs": 0,
         "exit_large_shift_legs": 0,
-        "credit_mid_unaligned": NAN,
-        "debit_mid_unaligned": NAN,
-        "pnl_net_mid_unaligned": NAN,
+        **_NO_UNALIGNED,
+        "mae_mid": NAN,
+        "marked_minutes": 0,
+        "unmarked_minutes": 0,
+        "mark_unshifted_legs": 0,
+        "h3_fire_time": None,
+        "h3_fire_reason": None,
+        "clips_below_0_mid": 0,
+        "clips_above_10_mid": 0,
+        "clips_below_0_nat": 0,
+        "clips_above_10_nat": 0,
     }
     for kind in SIDES:
         side = sides[kind] if kind in kinds else Side(kind, None)
@@ -666,6 +758,8 @@ def _entry_columns(
         row[f"{kind}_long_age_min"] = NAN if side.long is None else side.long.age
         row[f"{kind}_short_exit_age_min"] = NAN
         row[f"{kind}_long_exit_age_min"] = NAN
+        row[f"{kind}_exit_time"] = None
+        row[f"{kind}_stopped"] = False
     return row
 
 
@@ -700,19 +794,40 @@ def _total_debit(debits: list[float]) -> tuple[float, bool]:
     return clip_debit(sum(debits))
 
 
-def _priced(row: dict, used: list[Side], closes: dict[str, Close], cost: float) -> dict:
+def _priced(
+    row: dict,
+    used: list[Side],
+    closes: dict[str, Close],
+    cost: float,
+    *,
+    clip_total: bool = True,
+) -> dict:
+    """A traded row from its sides' closes. The summed debit is clipped again
+    unless `clip_total` is off (a condor whose sides closed at different minutes).
+
+    The clip counts: a clipped side sits exactly at 0 or at the width. The sum of
+    clipped sides is never below 0, so the total clip only bites above the width.
+    """
     out = {**row, "skipped": False, "fees": cost}
     for kind, close in closes.items():
         out[f"{kind}_short_exit_age_min"] = close.short_age
         out[f"{kind}_long_exit_age_min"] = close.long_age
     for pricing in ("mid", "nat"):
-        debit, total_clipped = _total_debit(
-            [getattr(close, f"debit_{pricing}") for close in closes.values()]
+        debits = [getattr(close, f"debit_{pricing}") for close in closes.values()]
+        debit, total_clipped = (
+            _total_debit(debits) if clip_total else (sum(debits), False)
         )
+        clipped = [
+            value
+            for value, close in zip(debits, closes.values())
+            if getattr(close, f"clipped_{pricing}")
+        ]
         out[f"debit_{pricing}"] = debit
-        out[f"clipped_{pricing}"] = total_clipped or any(
-            getattr(close, f"clipped_{pricing}") for close in closes.values()
-        )
+        out[f"clipped_{pricing}"] = total_clipped or bool(clipped)
+        out[f"clips_below_0_{pricing}"] = sum(value == 0.0 for value in clipped)
+        out[f"clips_above_10_{pricing}"] = sum(
+            value == WIDTH for value in clipped
+        ) + int(total_clipped)
     out["exit_stale_legs"] = sum(close.stale_legs for close in closes.values())
     out["exit_unshifted_legs"] = sum(close.unshifted_legs for close in closes.values())
     out["exit_large_shift_legs"] = sum(
@@ -736,37 +851,122 @@ def _priced(row: dict, used: list[Side], closes: dict[str, Close], cost: float) 
     return out
 
 
+def _path_row(
+    row: dict,
+    used: list[Side],
+    paths: dict[str, manage.SidePath],
+    exits: dict[str, manage.Exit],
+) -> dict:
+    """A traded row that closes along its minutes (hold_1430, stop_2x or
+    h3_managed): its sides' closes at `exits`, each side's exit time and stop
+    flag, the row's exit time (its last side's), and its marks and MAE."""
+    clocks = {kind: done.clock for kind, done in exits.items()}
+    out = _priced(
+        row,
+        used,
+        {kind: done.close for kind, done in exits.items()},
+        fees(len(used), row["exit_policy"]),
+        clip_total=len(set(clocks.values())) == 1,
+    )
+    out["exit_time"] = max(clocks.values())
+    for kind, done in exits.items():
+        out[f"{kind}_exit_time"] = done.clock
+        out[f"{kind}_stopped"] = done.stopped
+    marks = manage.path_marks(
+        [paths[kind] for kind in exits],
+        list(exits.values()),
+        row["credit_mid"],
+        out["pnl_gross_mid"],
+    )
+    return {**out, **asdict(marks)}
+
+
+def _h3_row(
+    hold: dict,
+    base: dict,
+    used: list[Side],
+    paths: dict[str, manage.SidePath],
+    fire: manage.Fire | None,
+) -> dict:
+    """The put spread under H3. With no firing it is the hold_1430 row; on a
+    firing day an entry before t closes at t, and one at or after t is skipped
+    (an entry already skipped keeps its reason)."""
+    if fire is None:
+        return {**hold, "exit_policy": manage.H3_MANAGED, **_NO_UNALIGNED}
+    row = {
+        **base,
+        "exit_policy": manage.H3_MANAGED,
+        "exit_time": fire.clock,
+        "h3_fire_time": fire.clock,
+        "h3_fire_reason": fire.reason,
+    }
+    if row["skip_reason"] is None and manage.h3_skips(row["entry"], fire):
+        row["skip_reason"] = manage.H3_SKIP
+    if row["skip_reason"] is not None:
+        return _skipped(row)
+    return _path_row(row, used, paths, {PUT: manage.h3_exit(paths[PUT], fire)})
+
+
 def simulate_day(
-    day: str, frame: pd.DataFrame, *, settle_s: float, close_ct: str
+    day: str,
+    frame: pd.DataFrame,
+    *,
+    settle_s: float,
+    close_ct: str,
+    fire: manage.Fire | None,
 ) -> list[dict]:
     """Every (entry, structure, exit_policy) row of one day.
 
     `frame` is the day's extract in time order (`read_day`); `settle_s` and
-    `close_ct` are the day's readings from day_features.
+    `close_ct` are the day's readings from day_features, and `fire` its H3 firing
+    time (`manage.h3_fire`; None on a day H3 does not fire).
     """
     spots = spot_rows(frame)
     trades = quote_context(frame.loc[frame["is_0dte"] & ~frame["canceled"]], spots)
     exit_at = _at(day, EXIT_CLOCK)
     exits = exit_book(trades, exit_at)
     exit_spot = spot_at(spots, exit_at)
+    quotes = manage.usable_quotes(trades)
+    grid = manage.minute_grid(spots, _at(day, ENTRIES[0]), exit_at)
     rows = []
     for entry in ENTRIES:
         at = _at(day, entry)
         spot = spot_at(spots, at)
         book = book_at(trades, at)
         sides = {kind: price_side(book, spot, kind) for kind in SIDES}
+        traded = [side for side in sides.values() if side.reason is None]
+        paths = {
+            side.kind: manage.side_path(quotes, side, grid, entry) for side in traded
+        }
+        held = {side.kind: close_at_exit(side, exits, exit_spot) for side in traded}
         for structure, kinds in STRUCTURES.items():
             base = _entry_columns(day, entry, structure, spot, sides)
             used = [sides[kind] for kind in kinds]
 
             hold = {**base, "exit_policy": HOLD_1430, "exit_time": EXIT_CLOCK}
+            stop = {**base, "exit_policy": manage.STOP_2X, "exit_time": EXIT_CLOCK}
             if base["skip_reason"] is not None:
-                rows.append(_skipped(hold))
+                hold, stop = _skipped(hold), _skipped(stop)
             else:
-                closes = {
-                    side.kind: close_at_exit(side, exits, exit_spot) for side in used
-                }
-                rows.append(_priced(hold, used, closes, fees(len(used), HOLD_1430)))
+                hold = _path_row(
+                    hold,
+                    used,
+                    paths,
+                    {
+                        s.kind: manage.hold_exit(paths[s.kind], held[s.kind])
+                        for s in used
+                    },
+                )
+                stop = _path_row(
+                    stop,
+                    used,
+                    paths,
+                    {
+                        s.kind: manage.stop_exit(paths[s.kind], held[s.kind])
+                        for s in used
+                    },
+                )
+            rows.append(hold)
 
             settle = {**base, "exit_policy": SETTLEMENT, "exit_time": close_ct}
             if settle["skip_reason"] is None and math.isnan(settle_s):
@@ -778,6 +978,10 @@ def simulate_day(
                     side.kind: close_at_settlement(side, settle_s) for side in used
                 }
                 rows.append(_priced(settle, used, closes, fees(len(used), SETTLEMENT)))
+
+            rows.append(stop)
+            if structure == H3_STRUCTURE:
+                rows.append(_h3_row(hold, base, used, paths, fire))
     return rows
 
 
@@ -852,12 +1056,25 @@ def summary_lines(trades: pd.DataFrame, skipped_days: list[SkippedDay]) -> list[
             "exit_large_shift_legs",
             "pnl_net_mid",
             "pnl_net_mid_unaligned",
+            "clips_below_0_mid",
+            "clips_above_10_mid",
+            "clips_below_0_nat",
+            "clips_above_10_nat",
+            "marked_minutes",
+            "unmarked_minutes",
+            "mark_unshifted_legs",
         ]
     ].sum()
     lines.append(
         "clipped closes at 14:30, mid / natural: "
         + _pairs(sums, "clipped_mid", "clipped_nat")
     )
+    for pricing, name in (("mid", "mid"), ("nat", "natural")):
+        lines.append(
+            "clips at 14:30 under hold_1430, below 0 / above 10 (a condor counts "
+            f"each side and its total), {name}: "
+            + _pairs(sums, f"clips_below_0_{pricing}", f"clips_above_10_{pricing}")
+        )
     lines.append(
         "exit_stale_legs at 14:30: "
         + ", ".join(f"{s} {int(sums.loc[s, 'exit_stale_legs'])}" for s in STRUCTURES)
@@ -895,6 +1112,91 @@ def summary_lines(trades: pd.DataFrame, skipped_days: list[SkippedDay]) -> list[
                 f"  {kind} {entry}: median {median:.1f}, IQR {q1:.1f}-{q3:.1f} "
                 f"(n={len(distance)})"
             )
+    return lines + _managed_lines(trades, hold, sums)
+
+
+def _minute_of(clock: str) -> int:
+    hours, minutes = clock.split(":")
+    return int(hours) * 60 + int(minutes)
+
+
+def _clock_of(minute: float) -> str:
+    """A minute of the day as "HH:MM"; a median between two minutes ends in ":30"."""
+    whole = int(minute)
+    return f"{whole // 60:02d}:{whole % 60:02d}" + (":30" if minute != whole else "")
+
+
+def _managed_lines(
+    trades: pd.DataFrame, hold: pd.DataFrame, sums: pd.DataFrame
+) -> list:
+    """The summary's stop_2x, H3 and mark lines (`hold` and `sums` are the
+    hold_1430 rows and their per-structure sums)."""
+    stop = trades.loc[(trades["exit_policy"] == manage.STOP_2X) & ~trades["skipped"]]
+    lines = [
+        "stop_2x, traded entries stopped (a condor when either side stops), and the "
+        "median stop minute of the spreads stopped:"
+    ]
+    for structure, kinds in STRUCTURES.items():
+        for entry in ENTRIES:
+            cell = stop.loc[(stop["structure"] == structure) & (stop["entry"] == entry)]
+            flags = {kind: cell[f"{kind}_stopped"] for kind in kinds}
+            stopped = pd.concat(list(flags.values()), axis=1).any(axis=1)
+            minutes = [
+                _minute_of(clock)
+                for kind in kinds
+                for clock in cell.loc[flags[kind], f"{kind}_exit_time"]
+            ]
+            line = f"  {structure} {entry}: stopped {int(stopped.sum())} of {len(cell)}"
+            if len(kinds) > 1:
+                line += (
+                    " (" + ", ".join(f"{k} {int(flags[k].sum())}" for k in kinds) + ")"
+                )
+            if minutes:
+                line += f", median {_clock_of(float(np.median(minutes)))}"
+            lines.append(line)
+
+    h3 = trades.loc[trades["exit_policy"] == manage.H3_MANAGED]
+    reasons = Counter(h3.drop_duplicates("date")["h3_fire_reason"].dropna())
+    lines.append(
+        f"H3: days fired {sum(reasons.values())} of {h3['date'].nunique()} "
+        f"(R {reasons['R']}, I {reasons['I']}, R+I {reasons['R+I']}); "
+        "put entries skipped by h3_skip "
+        f"{int((h3['skip_reason'] == manage.H3_SKIP).sum())}; put spreads closed "
+        f"early {int((~h3['skipped'] & h3['h3_fire_time'].notna()).sum())}"
+    )
+
+    lines.append(
+        "marked / unmarked minutes under hold_1430: "
+        + _pairs(sums, "marked_minutes", "unmarked_minutes")
+    )
+    lines.append(
+        "leg marks not shifted to the spot under hold_1430: "
+        + ", ".join(
+            f"{s} {int(sums.loc[s, 'mark_unshifted_legs'])}" for s in STRUCTURES
+        )
+    )
+    mae = hold.loc[~hold["skipped"]].groupby("structure")["mae_mid"].median()
+    lines.append(
+        "median mae_mid under hold_1430: "
+        + ", ".join(f"{s} {mae.get(s, NAN):.2f}" for s in STRUCTURES)
+    )
+
+    net = trades.groupby(["structure", "exit_policy"])["pnl_net_mid"].sum()
+    policies = (HOLD_1430, manage.STOP_2X, manage.H3_MANAGED)
+    lines.append(
+        "mid net total, "
+        + " / ".join(policies)
+        + ": "
+        + ", ".join(
+            f"{s} "
+            + " / ".join(
+                f"{net.get((s, policy), 0.0):.2f}"
+                for policy in policies
+                if policy != manage.H3_MANAGED or s == H3_STRUCTURE
+            )
+            for s in STRUCTURES
+        )
+    )
     return lines
 
 
@@ -958,11 +1260,13 @@ def run(data_dir: Path) -> int:
     started = monotonic()
     rows: list[dict] = []
     for day in days:
+        reading = readings[day]
         day_rows = simulate_day(
             day,
             read_day(extract_path(data_dir, day)),
-            settle_s=float(readings[day]["settle_s"]),
-            close_ct=str(readings[day]["close_ct"]),
+            settle_s=float(reading["settle_s"]),
+            close_ct=str(reading["close_ct"]),
+            fire=manage.h3_fire(reading["r_fires"], reading["i_known_at"]),
         )
         rows.extend(day_rows)
         _log(_day_line(day, day_rows))
@@ -995,4 +1299,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # manage.py imports this module by its package name, so run that copy: a
+    # `python -m` run then works on one set of this module's classes, not two.
+    from src.spread_regime import simulate as package_module
+
+    sys.exit(package_module.main())

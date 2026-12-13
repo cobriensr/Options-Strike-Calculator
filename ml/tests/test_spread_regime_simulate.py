@@ -20,7 +20,7 @@ import math
 import pandas as pd
 import pytest
 
-from src.spread_regime import extract, simulate
+from src.spread_regime import extract, manage, simulate
 
 DAY = "2026-03-10"
 SPOT = 7000.0
@@ -126,9 +126,11 @@ def tape(*groups) -> pd.DataFrame:
     return out.sort_values("ct_ts", kind="stable", ignore_index=True)
 
 
-def run_day(*groups, settle_s: float = SPOT, close_ct: str = "15:00") -> list[dict]:
+def run_day(
+    *groups, settle_s: float = SPOT, close_ct: str = "15:00", fire=None
+) -> list[dict]:
     return simulate.simulate_day(
-        DAY, tape(*groups), settle_s=settle_s, close_ct=close_ct
+        DAY, tape(*groups), settle_s=settle_s, close_ct=close_ct, fire=fire
     )
 
 
@@ -167,7 +169,9 @@ def without(legs, strike: float):
 def test_a_standard_day_has_one_row_per_entry_structure_and_policy():
     rows = run_day(good_day())
     keys = {(r["entry"], r["structure"], r["exit_policy"]) for r in rows}
-    assert len(rows) == len(keys) == 3 * 3 * 2
+    # hold_1430, settlement and stop_2x for each structure, plus h3_managed for
+    # the put spread.
+    assert len(rows) == len(keys) == 3 * (3 * 3 + 1)
     assert {r["date"] for r in rows} == {DAY}
     assert all(set(r) == set(simulate.TRADE_COLUMNS) for r in rows)
 
@@ -662,6 +666,36 @@ def test_alignment_leaves_a_leg_unshifted_without_all_three_inputs(
     assert (moved.bid, moved.ask) == (0.90, 1.10)
 
 
+@pytest.mark.parametrize(
+    ("bid", "ask"), [(NAN, 1.10), (0.90, NAN)], ids=["nan_bid", "nan_ask"]
+)
+def test_alignment_leaves_a_nan_quote_unshifted(bid, ask):
+    # max(0.0, nan) is 0.0, so flooring a NaN side would turn it into a real 0.
+    moved = simulate.align(raw_leg(bid, ask, -0.10, 7000.0), 7010.0)
+    assert not moved.shifted and moved.shift == 0.0
+    for got, raw in ((moved.bid, bid), (moved.ask, ask)):
+        assert got == raw or (math.isnan(got) and math.isnan(raw))
+
+
+@pytest.mark.parametrize(
+    ("bid", "ask"), [(NAN, 0.80), (0.60, NAN)], ids=["nan_bid", "nan_ask"]
+)
+def test_a_nan_quoted_wing_on_a_skipped_row_keeps_nan_credits(bid, ask):
+    # Floored, a NaN side would read as 0 and give a real credit. The mid credit
+    # reads both of the wing's sides and stays NaN; the natural credit reads only
+    # its ask, so a NaN bid leaves it at the raw 1.00 - 0.80.
+    rows = first_entry(
+        trade("08:59:00", "put", 6880.0, bid, ask, delta=-0.07),
+        puts=without(ENTRY_PUTS, 6880.0),
+    )
+    row = pick(rows)
+    assert row["skipped"] and row["skip_reason"] == "unusable_quote"
+    assert math.isnan(row["credit_mid"])
+    nat = row["credit_nat"]
+    assert (math.isnan(nat) and math.isnan(ask)) or nat == pytest.approx(1.00 - ask)
+    assert row["entry_unshifted_legs"] == 1
+
+
 def test_a_deep_itm_exit_is_priced_at_one_spot():
     # The short last traded at 14:27 with spot 6858, the long at 14:29:30 with
     # spot 6850, and spot at 14:30 is 6850. Unaligned, the 8-point drift between
@@ -942,8 +976,14 @@ def manifest_row(day: str, status: str = "ok", reason: str = "") -> dict:
     }
 
 
-def write_inputs(data_dir, days: dict[str, list[dict]], *, extra_manifest=()) -> None:
-    """Extracts, a manifest and day_features for `days` (date -> tape rows)."""
+def write_inputs(
+    data_dir, days: dict[str, list[dict]], *, extra_manifest=(), readings=None
+) -> None:
+    """Extracts, a manifest and day_features for `days` (date -> tape rows).
+
+    `readings` maps a date to its `r_fires` and `i_known_at`; a day without one
+    gets R False and no I break, so H3 does not fire.
+    """
     (data_dir / "spxw").mkdir(parents=True)
     entries = {}
     features_rows = []
@@ -951,19 +991,29 @@ def write_inputs(data_dir, days: dict[str, list[dict]], *, extra_manifest=()) ->
         extract.write_atomic(tape(rows), extract.extract_path(data_dir, day))
         entries[day] = manifest_row(day)
         early = day in extract.EARLY_CLOSE_CT
+        reading = (readings or {}).get(day, {})
         features_rows.append(
             {
                 "date": day,
                 "early_close": early,
                 "close_ct": "12:00" if early else "15:00",
                 "settle_s": SPOT,
+                "r_fires": reading.get("r_fires", False),
+                "i_known_at": reading.get("i_known_at"),
             }
         )
     for row in extra_manifest:
         entries[row["date"]] = row
     extract.save_manifest(data_dir / "manifest.csv", entries)
     features = pd.DataFrame(features_rows).astype(
-        {"date": "str", "early_close": bool, "close_ct": "str", "settle_s": "float64"}
+        {
+            "date": "str",
+            "early_close": bool,
+            "close_ct": "str",
+            "settle_s": "float64",
+            "r_fires": "boolean",
+            "i_known_at": "str",
+        }
     )
     features.to_parquet(data_dir / "day_features.parquet", index=False)
 
@@ -991,7 +1041,7 @@ def test_run_writes_trades_and_skips_early_close_and_non_ok_days(tmp_path, capsy
 
     trades = pd.read_parquet(tmp_path / "trades.parquet")
     assert sorted(trades["date"].unique()) == ["2026-03-10", "2026-03-11"]
-    assert len(trades) == 2 * 18
+    assert len(trades) == 2 * 30
     out = capsys.readouterr().out
     assert "2026-11-27 skipped: early close at 12:00 CT" in out
     assert "2026-03-12 skipped: manifest malformed (first trade 09:31)" in out
@@ -1020,9 +1070,16 @@ def test_run_writes_trades_and_skips_early_close_and_non_ok_days(tmp_path, capsy
 
 
 def test_trades_parquet_round_trips_its_columns_and_dtypes(tmp_path):
-    write_inputs(tmp_path, {DAY: good_day(skip=("10:00",))})
+    # The put spreads stop at 11:12 and H3 fires on I at 10:23, so the 3b string
+    # and flag columns hold values as well as nulls.
+    rows = good_day(skip=("10:00",)) + [
+        trade("11:11:30", "put", 6890.0, 1.60, 1.80),
+        trade("11:11:30", "put", 6880.0, 0.70, 0.90),
+    ]
+    reading = {"r_fires": False, "i_known_at": "10:23"}
+    write_inputs(tmp_path, {DAY: rows}, readings={DAY: reading})
     assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 0
-    written = simulate.trades_frame(run_day(good_day(skip=("10:00",))))
+    written = simulate.trades_frame(run_day(rows, fire=manage.Fire("10:23", "I")))
     read = pd.read_parquet(tmp_path / "trades.parquet")
     assert list(read.columns) == list(simulate.TRADE_COLUMNS)
     assert read.dtypes.to_dict() == written.dtypes.to_dict()
@@ -1030,6 +1087,28 @@ def test_trades_parquet_round_trips_its_columns_and_dtypes(tmp_path):
     assert read["exit_stale_legs"].dtype == "int64"
     assert str(read["skip_reason"].dtype) == "str"
     assert read["skip_reason"].isna().sum() == int((~read["skipped"]).sum())
+    for column in ("put_exit_time", "call_exit_time", "h3_fire_time", "h3_fire_reason"):
+        assert str(read[column].dtype) == "str"
+        assert read[column].notna().any() and read[column].isna().any()
+    assert read["put_stopped"].dtype == bool and read["put_stopped"].any()
+    assert read["call_stopped"].dtype == bool
+    for column in (
+        "marked_minutes",
+        "unmarked_minutes",
+        "mark_unshifted_legs",
+        "clips_below_0_mid",
+        "clips_above_10_mid",
+        "clips_below_0_nat",
+        "clips_above_10_nat",
+    ):
+        assert read[column].dtype == "int64"
+    assert read["mae_mid"].dtype == "float64" and read["mae_mid"].notna().any()
+    assert set(read["exit_policy"]) == {
+        "hold_1430",
+        "settlement",
+        "stop_2x",
+        "h3_managed",
+    }
     pd.testing.assert_frame_equal(read, written)
     assert not (tmp_path / "trades.parquet.tmp").exists()
 
