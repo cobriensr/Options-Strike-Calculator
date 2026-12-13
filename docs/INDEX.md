@@ -43,7 +43,6 @@ New to the repo? Read [README.md](../README.md) → [ONBOARDING.md](ONBOARDING.m
 
 - [sidecar/README.md](../sidecar/README.md): Railway service for Take-It SHAP and read-only DuckDB queries over the frozen archive
 - [uw-stream/README.md](../uw-stream/README.md): Railway service consuming the UW websocket into Neon (including `futures_bars`)
-- [scripts/ws-canary/README.md](../scripts/ws-canary/README.md): temporary Railway canary for uw-stream's websocket resets
 - [ml/README.md](../ml/README.md): ML pipeline (structure classification, day-type analysis)
 - [ml/experiments/README.md](../ml/experiments/README.md): experiment JSON naming
 - [e2e/README.md](../e2e/README.md): Playwright suites, conventions, CI
@@ -95,7 +94,7 @@ By rough domain (look for filenames matching the prefix, ignoring a leading date
 - `2026-10-28-nightly-pipeline-automation-design.md`: land every trading day's tape in R2 unattended
 - `2026-10-28-uw-futures-orderflow-design.md`: keep the futures order flow, block trades and session stats UW already sends (design, not built)
 - `2026-10-28-gexbot-eod-capture-design.md`: save GEXBot's end-of-day report for every ticker daily
-- `ws-canary-2026-10-28.md`: find which network hop resets uw-stream's websockets (temporary canary)
+- `ws-canary-2026-10-28.md`: find which network hop resets uw-stream's websockets (temporary canary; the canary was removed on 2026-12-13 without a verdict)
 - `lottery-cron-timeouts-2026-10-28.md`: stop `detect-lottery-fires` timing out and recover the fires it lost
 - `panel-payload-guards-2026-10-28.md`: a malformed API payload degrades one panel, not the whole page
 - `gexbot-refresh-2026-10-28.md`: end-to-end refresh of the GEXBot integration

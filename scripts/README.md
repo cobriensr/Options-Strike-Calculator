@@ -1,8 +1,8 @@
 # scripts/
 
-One-off and recurring scripts that live outside the Vercel function lifecycle: backfills, ad-hoc analyses, ops utilities. About 256 top-level files as of 2026-10-29 (113 `.py`, 71 `.mjs`, 63 `.ts`, plus a few `.sh`, `.mts` and `.sql`), and the `_lib/`, `ops/`, `eod-flow-analysis/` and `ws-canary/` folders.
+One-off and recurring scripts that live outside the Vercel function lifecycle: backfills, ad-hoc analyses, ops utilities. About 256 top-level files as of 2026-10-29 (113 `.py`, 71 `.mjs`, 63 `.ts`, plus a few `.sh`, `.mts` and `.sql`), and the `_lib/`, `ops/` and `eod-flow-analysis/` folders.
 
-Nothing here is a Vercel Function. A few are build and CI tooling (`write-build-info.mjs` in `npm run build`; `check-deps-sync.mjs` in the `prereview`, `prelint` and `pretest*` scripts; `check-build-output.mjs` and `check-coverage-floor.mjs` in `npm run review`; `upload_takeit_bundles.mjs` in the ML workflow), and `ws-canary/` is a temporary Railway service. The rest run from the developer's machine against the production Neon instance (read `.env.local` for credentials). Most assume you've already pulled env vars with `vercel env pull .env.local`, whose `DATABASE_URL` is the production database.
+Nothing here is a Vercel Function. A few are build and CI tooling (`write-build-info.mjs` in `npm run build`; `check-deps-sync.mjs` in the `prereview`, `prelint` and `pretest*` scripts; `check-build-output.mjs` and `check-coverage-floor.mjs` in `npm run review`; `upload_takeit_bundles.mjs` in the ML workflow). The rest run from the developer's machine against the production Neon instance (read `.env.local` for credentials). Most assume you've already pulled env vars with `vercel env pull .env.local`, whose `DATABASE_URL` is the production database.
 
 ## Categories
 
@@ -97,10 +97,6 @@ Neon maintenance: connection diagnostics, killing hung backends, autovacuum tuni
 
 Self-contained pipeline for end-of-day flow stratification. Writes to its own `output/` directory. See [eod-flow-analysis/README.md](eod-flow-analysis/README.md).
 
-### Websocket canary (`ws-canary/`)
-
-A temporary Railway service that holds test websockets to find which network hop resets uw-stream's connections. See [ws-canary/README.md](ws-canary/README.md); it is deleted once the verdict is in.
-
 ### Tooling and operations
 
 - **Build and review**: `write-build-info.mjs` (commit SHA into `api/_lib/build-info.ts` for `/api/version`), `check-deps-sync.mjs` (install check: `node_modules` against `package-lock.json`; the `prereview`, `prelint` and four `pretest*` scripts (`pretest`, `pretest:run`, `pretest:coverage` and `pretest:scripts`) run it before the script itself, and `_lib/deps-sync-global-setup.mjs`, Vitest's `globalSetup`, repeats it for every Vitest run; the "lock is behind the shared install" warning comes from the script itself under every start but the four `pretest*` scripts (`prelint`, `prereview`, a hand run), and from every Vitest run outside the gate (inside it, only when `npm --ignore-scripts` skipped `prereview`), so it shows once), `check-build-output.mjs` (build-output gate), `check-coverage-floor.mjs` (per-file coverage gate), `review-gate.mjs` (commit gate: `npm run review` runs the install check first, as `prereview`, then its `run` subcommand, which takes the machine-wide gate lock, so one gate runs at a time, and runs the `review:steps` chain, which seals the tree it passed; running `node scripts/review-gate.mjs run` directly skips the pre-check, while Vitest's `globalSetup` still checks; `.githooks/pre-commit` blocks a Claude commit of anything else), `prune-merged-worktrees.mjs` (`npm run worktrees:prune`; copies a finished worktree's `.superpowers/` ledger out first, to `docs/tmp/worktree-ledgers/<name>/`, or to `<name>-<UTC timestamp>` when a different copy is there), `format-staged.mjs` (the first step of `.githooks/pre-commit`, on every commit: formats the staged JS and TS in the index, and in the working copy of a file staged whole; never blocks a commit; skips `git commit -- <paths>`). Shared logic lives in `_lib/` (coverage floors, build output, the commit gate, worktree pruning, the git runner those two share, the Vitest shard coverage provider CI's test shards use, trading days, backfill helpers, and the scratch-git fixtures for tests that run real git); its test files run under Vitest with their own config, `vitest.scripts.config.ts` (`npm run test:scripts`, or `npm run test:scripts -- <file>` for one), and not under `vite.config.ts`.
@@ -123,7 +119,7 @@ A temporary Railway service that holds test websockets to find which network hop
 - **Recompute**: `recompute_peak_from_parquet.py`, `recompute_lottery_hold_minutes.py`, `recompute_silent_boom_hold_minutes.py`.
 - **Docs**: `add-spec-status-headers.mjs` (wrote the spec front-matter `status:`).
 - **One-off probes**: 29 `_probe-*.ts` / `_dump-*.ts` files, read-only and throwaway by design.
-- **Python tests**: the `test_*.py` files sit here. The `ml` CI job runs them (`python -m pytest scripts/test_*.py scripts/ws-canary/test_canary.py` from the repo root, so `scripts/conftest.py`'s no-database guard applies); run the same command with `ml/.venv` before a change here.
+- **Python tests**: the `test_*.py` files sit here. The `ml` CI job runs them (`python -m pytest scripts/test_*.py` from the repo root, so `scripts/conftest.py`'s no-database guard applies); run the same command with `ml/.venv` before a change here.
 
 ## When in doubt
 

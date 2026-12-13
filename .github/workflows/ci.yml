@@ -654,10 +654,9 @@ jobs:
       # (scripts/conftest.py), and nothing else in CI runs it.
       # scripts/test_guard_twins.py fails when it drifts from ml/conftest.py.
       # Run from the repo root so scripts/conftest.py loads, not ml/'s. Every
-      # import these tests need is in ml/requirements.txt; the websockets that
-      # scripts/ws-canary/test_canary.py imports arrives through yfinance.
+      # import these tests need is in ml/requirements.txt.
       - name: Scripts tests
-        run: python -m pytest scripts/test_*.py scripts/ws-canary/test_canary.py -q
+        run: python -m pytest scripts/test_*.py -q
 
       - name: Lint & Tests
         run: cd ml && make review

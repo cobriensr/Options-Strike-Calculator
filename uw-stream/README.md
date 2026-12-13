@@ -1531,6 +1531,10 @@ Sentry's logging integration attaches INFO and WARNING log lines, with their
 fields, to the next event as breadcrumbs, so an event can carry a line that has
 `egress_ip` in it.
 
+**Region.** On 2026-12-13 uw-stream moved from Railway us-west2 to
+us-east4-eqdc4a. Its sockets now land at Cloudflare colo IAD, so reset counts
+from that date are a new baseline. The counts above are from before the move.
+
 **What a session records.**
 
 - `cf_ray` and `cf_colo`, from the `CF-RAY` header of the handshake response
@@ -1581,7 +1585,8 @@ alone (`err` is `null`).
    timestamp, and compare the two `cf_colo` values. The canary logs the same two
    fields on its `connect` events and `drop` records. If both dropped in the same
    moment on different colos, what they share is Railway's side. If only the
-   sockets on one colo dropped, it is that colo.
+   sockets on one colo dropped, it is that colo. The canary ran from 2026-10-29
+   until 2026-12-13, so step 2 works only for resets in that window.
 3. Look at `egress_ip` across the `egress trace` lines. A change in it, between
    sessions of one shard or between shards, near a burst of resets, points at
    Railway's network too.
@@ -1652,8 +1657,8 @@ alone (`err` is `null`).
   count covers, so the two cannot differ), and a storm still going when the
   hour ends alerts again. A second incident inside that hour
   is not announced; its drops still log and show in `reconnects_last_hour`. A
-  temporary `ws-canary` Railway service (`scripts/ws-canary/`) is measuring
-  which network hop resets these connections.
+  temporary `ws-canary` Railway service measured which network hop resets these
+  connections, from 2026-10-29. It was removed on 2026-12-13 without a verdict.
 - **What reaches Sentry.** Four sources:
   - the service's explicit captures (`capture_exception`, `capture_message`
     in `src/sentry_setup.py`);

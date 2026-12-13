@@ -34,16 +34,15 @@ It diffs `HEAD` against the last deployed commit. If the only changes are under 
 
 **Headers and rewrites** (`vercel.json`): security headers, including the CSP, on every path except the BotID proxy; `Cache-Control: no-cache, no-store, must-revalidate` on `/sw.js`; two BotID rewrites to Vercel's bot-protection service; and a last SPA fallback that sends every non-`/api/` path with no file extension to `/index.html`.
 
-### Railway (sidecar + uw-stream + nightly + ws-canary)
+### Railway (sidecar + uw-stream + nightly)
 
-Two long-running Railway services, each with its own Dockerfile, `railway.toml` `watchPatterns` and env vars, plus one cron service and one temporary service:
+Two long-running Railway services, each with its own Dockerfile, `railway.toml` `watchPatterns` and env vars, plus one cron service:
 
 - [sidecar/README.md](../sidecar/README.md): Take-It SHAP + frozen archive (Theta and the multileg-classify fallback were removed 2026-10-02)
 - [uw-stream/README.md](../uw-stream/README.md): UW websocket consumer (also the live source of `futures_bars`)
 - [nightly/README.md](../nightly/README.md): a cron service that lands the UW options Full Tape in Cloudflare R2, one Parquet per trading day, then exits. It has no `railway.toml`: its schedule (`15 7 * * 2-6` UTC, Tue–Sat), restart policy (`NEVER`) and watch paths are set on the Railway service. Env: `UW_API_KEY`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT_URL`, `R2_BUCKET_FULLTAPE`, optional `SENTRY_DSN`. Its README is the runbook: alert meanings, markers, re-lands.
-- [scripts/ws-canary/README.md](../scripts/ws-canary/README.md): a temporary canary that holds test websockets from uw-stream's Railway region, to find which network hop resets uw-stream's connections. It is deleted once the verdict is in.
 
-Watch paths: `sidecar/**`, `uw-stream/**`, `/scripts/ws-canary/**`, and for nightly only its image inputs, which include shared files under `scripts/` and `ml/src/` (listed in [nightly/README.md](../nightly/README.md), "Schedule and Railway settings"). Railway doesn't read config-as-code for a new service, so the canary's settings are set on the service and its `railway.toml` only records them. A change under `scripts/` alone redeploys the canary without building Vercel, since the ignore command leaves that folder out.
+Watch paths: `sidecar/**`, `uw-stream/**`, and for nightly only its image inputs, which include shared files under `scripts/` and `ml/src/` (listed in [nightly/README.md](../nightly/README.md), "Schedule and Railway settings").
 
 Hold pushes that touch `uw-stream/` or `sidecar/` until after the 15:00 CT close: a redeploy drops the websocket mid-session and briefly takes down Take-It scoring. Push a change to a nightly watch path after 15:00 CT too, and outside its run window (about 07:15 to 12:30 UTC): a redeploy can stop the run, and a stopped run waits for the next night unless someone runs `railway cron run --service nightly`.
 
@@ -63,7 +62,7 @@ Hold pushes that touch `uw-stream/` or `sidecar/` until after the 15:00 CT close
 
 ## Testing
 
-As of 2026-12-05: **about 25,600 Vitest tests in 848 files** for the app (`src/` and `api/`), plus **about 7,100 Vitest tests in 123 files** under `scripts/_lib/`, which run on their own (`npm run test:scripts`, config `vitest.scripts.config.ts`), and 43 Playwright spec files (three browser projects: CI runs Chromium, the nightly job runs all three). `src/` and `api/` are type-checked in strict mode; of the `scripts/_lib` tests, only the TypeScript ones that `tsconfig.scripts.json` lists are, and the `.mjs` ones are not. Coverage on the 2026-12-05 `npm run test:coverage` run, which covers the app tests only: 96.5% statements / 90.7% branches / 97.6% functions / 97.9% lines. Python, counted on 2026-12-05 as files on disk under each tree's own pytest config: 170 pytest files, which are ml 61 (`ml/tests`, `test_*.py`), the root `scripts/` tests 31 (`scripts/test_*.py` and `scripts/ws-canary/test_canary.py`, run by the ml job from the repo root), sidecar 12 (`sidecar/tests`), uw-stream 41 (`uw-stream/tests`) and nightly 25 (`nightly/tests`). The nightly job also re-runs 21 of those files against its own pins (14 under `scripts/` and 7 under `ml/tests/`, listed in its "Shared image file tests" and "ml module tests" steps); they are counted once.
+As of 2026-12-05: **about 25,600 Vitest tests in 848 files** for the app (`src/` and `api/`), plus **about 7,100 Vitest tests in 123 files** under `scripts/_lib/`, which run on their own (`npm run test:scripts`, config `vitest.scripts.config.ts`), and 43 Playwright spec files (three browser projects: CI runs Chromium, the nightly job runs all three). `src/` and `api/` are type-checked in strict mode; of the `scripts/_lib` tests, only the TypeScript ones that `tsconfig.scripts.json` lists are, and the `.mjs` ones are not. Coverage on the 2026-12-05 `npm run test:coverage` run, which covers the app tests only: 96.5% statements / 90.7% branches / 97.6% functions / 97.9% lines. Python, counted on 2026-12-13 as files on disk under each tree's own pytest config: 180 pytest files, which are ml 64 (`ml/tests`, `test_*.py`), the root `scripts/` tests 32 (`scripts/test_*.py`, run by the ml job from the repo root), sidecar 12 (`sidecar/tests`), uw-stream 46 (`uw-stream/tests`) and nightly 26 (`nightly/tests`). The nightly job also re-runs 21 of those files against its own pins (14 under `scripts/` and 7 under `ml/tests/`, listed in its "Shared image file tests" and "ml module tests" steps); they are counted once.
 
 ### Unit Tests (Vitest)
 
@@ -146,7 +145,7 @@ Every axe scan runs on Chromium only.
 ### ML Tests (pytest)
 
 ```bash
-make -C ml test       # 61 test files in ml/tests/
+make -C ml test       # 64 test files in ml/tests/
 make -C ml test-cov   # same, failing under 70% coverage
 ```
 
@@ -166,10 +165,10 @@ make -C ml test-cov   # same, failing under 70% coverage
 ### Service Tests (pytest)
 
 - **sidecar**: 12 files. `make -C sidecar test-cov`; no coverage gate.
-- **uw-stream**: 41 files. CI runs `ruff check`, `ruff format --check` and `pytest --cov`, with no gate.
-- **nightly**: 25 files. CI runs `ruff check`, `ruff format --check` and `pytest --cov`, with no coverage gate; `pyproject.toml` makes pytest fail on any warning.
+- **uw-stream**: 46 files. CI runs `ruff check`, `ruff format --check` and `pytest --cov`, with no gate.
+- **nightly**: 26 files. CI runs `ruff check`, `ruff format --check` and `pytest --cov`, with no coverage gate; `pyproject.toml` makes pytest fail on any warning.
 
-`make py-test-cov` (root `Makefile`) runs ml, sidecar and uw-stream; nightly runs on its own (`cd nightly && python -m pytest`). `npm run review:python` runs ml and sidecar. Thirty-one more test files sit outside those commands: `scripts/test_*.py` (30) and `scripts/ws-canary/test_canary.py`. CI's ml job runs them from the repo root (`python -m pytest scripts/test_*.py scripts/ws-canary/test_canary.py`), where `scripts/conftest.py` loads.
+`make py-test-cov` (root `Makefile`) runs ml, sidecar and uw-stream; nightly runs on its own (`cd nightly && python -m pytest`). `npm run review:python` runs ml and sidecar. Thirty-two more test files sit outside those commands: `scripts/test_*.py`. CI's ml job runs them from the repo root (`python -m pytest scripts/test_*.py`), where `scripts/conftest.py` loads.
 
 ---
 
@@ -232,7 +231,7 @@ Coverage floors: global 90/80/90/90 (statements/branches/functions/lines); per f
 
 ### Backfill Scripts
 
-About 255 scripts in `scripts/` (plus `_lib/`, `ops/`, `eod-flow-analysis/` and `ws-canary/`): see [scripts/README.md](../scripts/README.md) for the categorical map. The nightly EOD flow pipeline is the root `Makefile` (`make nightly`, `make update`); `make help` lists its targets.
+About 255 scripts in `scripts/` (plus `_lib/`, `ops/` and `eod-flow-analysis/`): see [scripts/README.md](../scripts/README.md) for the categorical map. The nightly EOD flow pipeline is the root `Makefile` (`make nightly`, `make update`); `make help` lists its targets.
 
 ---
 
