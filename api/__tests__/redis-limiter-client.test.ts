@@ -3,12 +3,13 @@
 /**
  * Behavioural tests for `limiterRedis` against the REAL `@upstash/redis`
  * client (NOT mocked). `redis.test.ts` pins the config shape; these pin what
- * that config actually does inside Upstash 1.38's HttpClient, which is the
+ * that config actually does inside Upstash's HttpClient, which is the
  * load-bearing part of the fail-fast fix (Sentry HE):
  *
  *   - `retry: { retries: 0 }` → a transport failure is one fetch, not six.
  *   - `signal` as a function → an aborted request REJECTS, instead of the
- *     fabricated HTTP 200 `{ result: "Aborted" }` a static signal produces.
+ *     fabricated HTTP 200 reply (a null or non-numeric/non-tuple one) that
+ *     Upstash may produce for an already-aborted static signal.
  *
  * Only the network edge (global `fetch`) is stubbed.
  */
@@ -65,7 +66,7 @@ describe('limiterRedis against the real Upstash client', () => {
     );
   });
 
-  it('rejects on an aborted per-request signal instead of resolving "Aborted"', async () => {
+  it('rejects on an aborted per-request signal instead of resolving a fabricated 200 reply', async () => {
     vi.spyOn(AbortSignal, 'timeout').mockImplementation(() =>
       AbortSignal.abort(),
     );

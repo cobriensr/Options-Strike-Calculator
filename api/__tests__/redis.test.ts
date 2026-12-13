@@ -88,7 +88,8 @@ describe('limiterRedis (fail-fast client for the UW limiters)', () => {
 
   it('passes the timeout as a FUNCTION so each request gets a fresh signal', () => {
     // A static signal would be shared by every request and, once aborted,
-    // makes Upstash fabricate a 200 `{ result: "Aborted" }` instead of throwing.
+    // makes Upstash fabricate a 200 reply (a null or non-numeric/non-tuple
+    // one) instead of throwing.
     expect(typeof configOf(limiterRedis).signal).toBe('function');
   });
 

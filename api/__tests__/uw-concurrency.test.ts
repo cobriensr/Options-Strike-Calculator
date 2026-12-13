@@ -246,9 +246,9 @@ describe('uw-concurrency', () => {
   });
 
   it('fails open on a non-tuple EVAL reply instead of treating it as saturation', async () => {
-    // Upstash fabricates `{ result: "Aborted" }` when a STATIC signal is
-    // already aborted. Destructuring that string used to read as
-    // "not granted" and spin the wait loop (~15 s, then throw) — failing
+    // Upstash may fabricate a null or non-tuple reply when a STATIC signal is
+    // already aborted. Destructuring a non-tuple (a string, here) used to read
+    // as "not granted" and spin the wait loop (~15 s, then throw) — failing
     // the UW request CLOSED. Any reply that isn't the Lua [granted, inUse]
     // pair must fail open on the first attempt.
     mockEval.mockResolvedValueOnce('Aborted');

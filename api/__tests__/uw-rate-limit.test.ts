@@ -220,8 +220,8 @@ describe('uw-rate-limit', () => {
   });
 
   it('treats an "Aborted" pseudo-result as a failed call, not a count', async () => {
-    // Upstash fabricates `{ result: "Aborted" }` when a STATIC signal is
-    // already aborted. Whatever the shape, a non-numeric count must fail
+    // Upstash may fabricate a null or non-numeric reply when a STATIC signal
+    // is already aborted. Whatever the shape, a non-numeric count must fail
     // open rather than be compared against the cap.
     mockPipeline.exec.mockResolvedValueOnce(['Aborted', 1]);
 
