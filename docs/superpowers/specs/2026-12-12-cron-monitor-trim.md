@@ -1,5 +1,5 @@
 ---
-status: Approved (owner, 2026-12-12); not yet built
+status: Approved (owner, 2026-12-12); Phase 1a built 2026-12-13 (@vercel/functions 3.13.0; the cli-config zod override and Dependabot ignore removed with it); 1b next
 date: 2026-12-12
 supersedes-in-part: docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md (owner decision 1 and the "entry or exemption" coverage rule)
 ---
