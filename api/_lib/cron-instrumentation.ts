@@ -195,6 +195,13 @@ interface SentryCheckInInput {
  * `fetch()`. Returns the check-in id (either the one passed in or a
  * freshly minted UUID for the initial `in_progress`).
  *
+ * Sends nothing unless `VERCEL_ENV` is `production`, and returns the id
+ * all the same so the caller's lifecycle is unchanged. This is the same
+ * gate as the SDK's own (`enabled` in `sentry.ts`): a preview deployment
+ * or a local `vercel dev` run that has `SENTRY_DSN` set must not check in
+ * for the production monitors. Read at call time, not cached, so a test
+ * can change it between runs.
+ *
  * Always resolves — network errors, DSN parsing failures, and non-2xx
  * responses are swallowed. The caller never gets back a useful
  * "was it delivered?" signal; that's by design (observability paths
@@ -210,6 +217,7 @@ interface SentryCheckInInput {
  */
 async function sentryCheckInDirect(input: SentryCheckInInput): Promise<string> {
   const checkInId = input.checkInId ?? randomUUID();
+  if (process.env.VERCEL_ENV !== 'production') return checkInId;
   const dsn = getDsnParts();
   if (!dsn) return checkInId;
 

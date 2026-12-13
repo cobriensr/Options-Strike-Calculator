@@ -51,6 +51,9 @@ vi.mock('@vercel/functions', () => ({
   waitUntil: vi.fn((p: Promise<unknown>) => {
     waitUntilCalls.push(p);
   }),
+  // The run's termination time; undefined outside the Vercel runtime, which
+  // is what every test here is.
+  getDeadline: vi.fn(() => undefined),
 }));
 
 vi.mock('../_lib/api-helpers.js', () => ({
@@ -254,11 +257,15 @@ describe('withCronInstrumentation', () => {
     fetchMock.mockReset();
     fetchMock.mockResolvedValue(new Response('', { status: 202 }));
     process.env.SENTRY_DSN = TEST_DSN;
+    // Check-ins are sent only in production (see the gate in
+    // sentryCheckInDirect); every test here that asserts one relies on it.
+    vi.stubEnv('VERCEL_ENV', 'production');
     _resetDsnCacheForTest();
   });
 
   afterEach(() => {
     delete process.env.CRON_SECRET;
+    vi.unstubAllEnvs();
     vi.useRealTimers();
   });
 
@@ -1387,10 +1394,14 @@ describe('withCronCheckin', () => {
       CRON_SECRET: 'test-secret',
       SENTRY_DSN: TEST_DSN,
     };
+    // After the wholesale replacement above, so the stub lands on the object
+    // the code under test reads. Check-ins are sent only in production.
+    vi.stubEnv('VERCEL_ENV', 'production');
     _resetDsnCacheForTest();
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     process.env = ORIGINAL_ENV;
   });
 
@@ -1873,6 +1884,108 @@ describe('withCronCheckin', () => {
     } finally {
       globalThis.AbortController = RealAbortController;
     }
+  });
+});
+
+// ============================================================
+// Production gate — check-ins go out only when VERCEL_ENV is 'production'
+// ============================================================
+//
+// The Sentry SDK in sentry.ts is enabled only when
+// `VERCEL_ENV === 'production'`; the direct check-in POST has to match, or a
+// preview deployment or a local `vercel dev` run that has `SENTRY_DSN` set
+// would check in for the production monitors. The gate is `=== 'production'`,
+// not "is set", so the cases below include values that are set but are not
+// production.
+describe('check-ins go out only when VERCEL_ENV is production', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(cronGuard).mockReset();
+    waitUntilCalls.length = 0;
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(new Response('', { status: 202 }));
+    vi.stubEnv('SENTRY_DSN', TEST_DSN);
+    vi.stubEnv('CRON_SECRET', TEST_CRON_SECRET);
+    _resetDsnCacheForTest();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /**
+   * One authenticated run through each path that sends check-ins. Each
+   * returns the response and asserts the cron itself still ran (or was
+   * skipped on purpose), so "no fetch" can't come from a run that never
+   * started.
+   */
+  const RUNS = {
+    'withCronInstrumentation run': async () => {
+      vi.mocked(cronGuard).mockReturnValue(guardOk);
+      const handler = vi.fn(async () => ({ status: 'success' as const }));
+      const res = mockResponse();
+      await withCronInstrumentation('monitored-job', handler)(
+        mockRequest(),
+        res,
+      );
+      expect(handler).toHaveBeenCalledTimes(1);
+      return res;
+    },
+    'withCronInstrumentation skip': async () => {
+      vi.mocked(cronGuard).mockImplementation(realCronGuard);
+      const handler = vi.fn();
+      const res = mockResponse();
+      await withCronInstrumentation('monitored-job', handler, {
+        timeCheck: () => false,
+      })(authedCronReq(), res);
+      expect(handler).not.toHaveBeenCalled();
+      expect(res._json).toMatchObject({ skipped: true });
+      return res;
+    },
+    'withCronCheckin run': async () => {
+      const inner = vi.fn(async (_req, res) => {
+        res.status(200).json({ ok: true });
+      });
+      const res = mockResponse();
+      await withCronCheckin('checkin-job', inner)(authedCronReq(), res);
+      expect(inner).toHaveBeenCalledTimes(1);
+      return res;
+    },
+  };
+  const runNames = Object.keys(RUNS) as Array<keyof typeof RUNS>;
+
+  it.each(runNames)(
+    '%s sends in_progress then ok when VERCEL_ENV is production',
+    async (name) => {
+      vi.stubEnv('VERCEL_ENV', 'production');
+
+      const res = await RUNS[name]();
+
+      expect(res._status).toBe(200);
+      expect(getCheckInCalls().map((c) => c.body.status)).toEqual([
+        'in_progress',
+        'ok',
+      ]);
+    },
+  );
+
+  const NOT_PRODUCTION = [
+    ['unset', undefined],
+    ['preview', 'preview'],
+    ['development', 'development'],
+  ] as const;
+
+  it.each(
+    runNames.flatMap((name) =>
+      NOT_PRODUCTION.map(([label, value]) => [name, label, value] as const),
+    ),
+  )('%s sends nothing when VERCEL_ENV is %s', async (name, _label, value) => {
+    vi.stubEnv('VERCEL_ENV', value);
+
+    const res = await RUNS[name]();
+
+    expect(res._status).toBe(200);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 
