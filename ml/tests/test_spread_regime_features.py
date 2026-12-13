@@ -298,6 +298,7 @@ def test_r_counts_green_and_red_candles(moves, green, red, fires):
 
     assert (out["r_green"], out["r_red"], out["r_fires"]) == (green, red, fires)
     assert isinstance(out["r_fires"], bool)
+    assert out["r_candles"] == 5  # a flat candle is still a candle
 
 
 def test_r_ignores_null_zero_canceled_rows_and_the_1100_print():
@@ -320,17 +321,77 @@ def test_r_ignores_null_zero_canceled_rows_and_the_1100_print():
     out = features.mostly_red(day)
 
     assert (out["r_green"], out["r_red"]) == (0, 5)
+    assert out["r_candles"] == 5  # the 11:00 prints do not make a sixth candle
 
 
-def test_r_reads_every_expiry_and_skips_a_candle_with_no_prints():
+def test_r_reads_every_expiry():
     rows = candle_rows([RED] * 5)
-    rows = rows[:6] + rows[9:]  # candle 2 has no prints at all
-    for r in rows[6:9]:  # candle 3 is built from non-0DTE trades only
+    for r in rows[6:9]:  # candle 2 is built from non-0DTE trades only
         r["is_0dte"] = False
 
     out = features.mostly_red(frame(rows))
 
-    assert (out["r_green"], out["r_red"]) == (0, 4)
+    assert (out["r_green"], out["r_red"], out["r_candles"]) == (0, 5, 5)
+    assert out["r_fires"] is True
+
+
+def test_r_is_missing_when_a_candle_has_no_spot_print():
+    rows = candle_rows([RED] * 5)
+    rows = rows[:6] + rows[9:]  # candle 2 has no prints at all
+
+    out = features.mostly_red(frame(rows))
+
+    # Four red candles would fire R; a candle that was never seen is not a candle
+    # that failed to turn red, so the day has no reading.
+    assert (out["r_green"], out["r_red"], out["r_candles"]) == (0, 4, 4)
+    assert out["r_fires"] is pd.NA
+
+
+def test_r_is_missing_when_the_opening_candle_has_no_spot_print():
+    # 2026-12-07's shape: the tape carries no spot until after 09:00.
+    rows = candle_rows([RED] * 5)[3:]  # the 08:30 candle is gone
+
+    out = features.mostly_red(frame(rows))
+
+    assert (out["r_green"], out["r_red"], out["r_candles"]) == (0, 4, 4)
+    assert out["r_fires"] is pd.NA
+
+
+def test_r_candle_with_only_unusable_spots_does_not_count():
+    rows = candle_rows([RED] * 5)
+    for r, bad in zip(rows[6:9], (NAN, 0.0, 7000.0), strict=True):
+        r["underlying_price"] = bad
+    rows[8]["canceled"] = True  # a canceled print, a null one and a zero one
+
+    out = features.mostly_red(frame(rows))
+
+    assert (out["r_green"], out["r_red"], out["r_candles"]) == (0, 4, 4)
+    assert out["r_fires"] is pd.NA
+
+
+def test_r_does_not_count_a_print_at_1100_as_the_fifth_candle():
+    rows = [*candle_rows([RED] * 4), row("11:05:00", spot=6000.0)]
+
+    out = features.mostly_red(frame(rows))
+
+    assert out["r_candles"] == 4
+    assert out["r_fires"] is pd.NA
+
+
+def test_r_is_missing_on_a_day_with_no_spot_at_all():
+    out = features.mostly_red(frame(row("08:30:05", spot=NAN)))
+
+    assert (out["r_green"], out["r_red"], out["r_candles"]) == (0, 0, 0)
+    assert out["r_fires"] is pd.NA
+
+
+def test_r_a_candle_with_one_print_is_flat_but_still_a_candle():
+    # The 10:30 candle holds one print: first == last, so it is neither green nor red.
+    rows = [*candle_rows([RED] * 4), spot_print(120, 7000.0)]
+
+    out = features.mostly_red(frame(rows))
+
+    assert (out["r_green"], out["r_red"], out["r_candles"]) == (0, 4, 5)
     assert out["r_fires"] is True
 
 
@@ -808,11 +869,11 @@ def test_block_evidence_does_not_flag_a_flat_block_with_no_spread():
     assert first.tie_break is False
 
 
-def test_block_evidence_follows_the_spec_rule_even_when_a_flip_is_possible():
+def test_block_evidence_flags_every_block_whose_prints_allow_two_colors():
     # Block 0: opens {7000.0, 7000.4}, closes {7000.1, 7000.5}; the picks (first
-    # open, last close) give |close - open| = 0.5. A different pick could turn
-    # it red, but 0.5 is bigger than either minute's 0.4 spread, so the spec's
-    # rule does not accept the block as a tie-break.
+    # open, last close) give |close - open| = 0.5, bigger than either minute's
+    # 0.4 spread. A different pick still turns it red (7000.1 < 7000.4), so it is
+    # a tie-break block: the old |close - open| <= spread test left it out.
     path = {m: s for m, s in RED_PATH.items() if m not in (0, 15)}
     day = frame(
         path_rows(path),
@@ -825,9 +886,68 @@ def test_block_evidence_follows_the_spec_rule_even_when_a_flip_is_possible():
     blocks = features.block_evidence(day)
 
     assert blocks[0].colors == {"green", "red"}
-    assert blocks[0].tie_break is False
+    assert blocks[0].tie_break is True
     assert features.counts_explained(blocks, (2, 4)) is True  # the picks
-    assert features.counts_explained(blocks, (1, 5)) is False  # needs the flip
+    assert features.counts_explained(blocks, (1, 5)) is True  # the flip
+
+
+def test_block_evidence_flags_a_flip_the_old_spread_test_rejected():
+    # Block 0's first minute holds 101 then 100.5 (spread 0.5); its last minute
+    # holds 100.6 then 98 (spread 2.6). The extract-order picks are open 101 and
+    # close 98, so |close - open| = 3 is bigger than 2.6 and the old test said no.
+    # Yet the prints allow green (100.6 > 100.5) and red (98 < 101).
+    path = {m: s for m, s in RED_PATH.items() if m not in (0, 15)}
+    day = frame(
+        path_rows(path),
+        spot_print(0, 101.0, sec=10),
+        spot_print(0, 100.5, sec=20),
+        spot_print(15, 100.6, sec=10),
+        spot_print(15, 98.0, sec=20),
+    )
+
+    blocks = features.block_evidence(day)
+
+    first = blocks[0]
+    assert (first.open_spot, first.close_spot) == (101.0, 98.0)
+    assert first.spread_first == pytest.approx(0.5)
+    assert first.spread_last == pytest.approx(2.6)
+    assert abs(first.close_spot - first.open_spot) > max(
+        first.spread_first, first.spread_last
+    )
+    assert first.colors == {"green", "red"}
+    assert first.tie_break is True
+    assert first.color == "red"  # what the picks give
+    # Blocks 1-5 read red, GREEN, red, red, red on RED_PATH; block 0 either way.
+    assert features.counts_explained(blocks, (1, 5)) is True  # block 0 red
+    assert features.counts_explained(blocks, (2, 4)) is True  # block 0 green
+    assert features.counts_explained(blocks, (3, 3)) is False
+    assert features.counts_explained(blocks, (0, 6)) is False
+
+
+@pytest.mark.parametrize(
+    ("opens", "closes", "color"),
+    [
+        # Every close is above every open, though the picks (7010 then 7011) are
+        # only 1 apart, well inside the first minute's 10-point spread.
+        ([7010.0, 7000.0], [7011.0], "green"),
+        ([7000.0, 7010.0], [6989.0, 6990.0], "red"),  # mirror: every close below
+        ([7000.0, 7020.0], [7030.0, 7035.0], "green"),  # wide spreads on both sides
+    ],
+)
+def test_block_evidence_leaves_a_one_color_block_alone_whatever_its_spreads(
+    opens, closes, color
+):
+    path = {m: s for m, s in RED_PATH.items() if m not in (0, 15)}
+    day = frame(
+        path_rows(path),
+        [spot_print(0, price, sec=10 + i) for i, price in enumerate(opens)],
+        [spot_print(15, price, sec=10 + i) for i, price in enumerate(closes)],
+    )
+
+    first = features.block_evidence(day)[0]
+
+    assert first.colors == {color}
+    assert first.tie_break is False
 
 
 @pytest.mark.parametrize(
@@ -996,6 +1116,7 @@ def test_day_row_on_the_red_path_gives_known_values():
     assert out["s0"] == 6999.0  # the last spot before 08:50 is the mfo 16 print
     assert out["g_strikes"] == 0 and math.isnan(out["g_raw"])
     assert (out["r_green"], out["r_red"], out["r_fires"]) == (0, 5, True)
+    assert out["r_candles"] == 5
     assert out["i_missing"] is True
     assert out["settle_s"] == 6960.0  # the last print is mfo 385
     assert math.isnan(out["vix1d_open"])  # build fills it from the Cboe file
@@ -1011,6 +1132,39 @@ def test_day_row_reads_gamma_and_candles_from_one_day():
     assert out["s0"] == 7000.0
     assert out["g_strikes"] == 5
     assert out["g_norm"] == pytest.approx(-1.0 / 11.0)
+
+
+SHORT_DAY = "2026-03-11"
+# The 08:30 candle has no spot print (the tape's spot starts late that morning).
+SHORT_MORNING_PATH = {m: s for m, s in RED_PATH.items() if m >= 30}
+
+
+def short_morning() -> pd.DataFrame:
+    return frame(path_rows(SHORT_MORNING_PATH, day=SHORT_DAY))
+
+
+def test_day_row_on_a_short_morning_has_no_r_reading():
+    out = features.day_row(SHORT_DAY, short_morning())
+
+    assert (out["r_green"], out["r_red"], out["r_candles"]) == (0, 4, 4)
+    assert out["r_fires"] is pd.NA
+
+
+def test_day_frame_keeps_a_missing_r_in_a_nullable_boolean_column():
+    full = features.day_row(DAY, frame(path_rows(RED_PATH)))
+    short = features.day_row(SHORT_DAY, short_morning())
+
+    both = features.day_frame([full, short])
+    only_short = features.day_frame([short])
+
+    assert both["r_fires"].dtype == "boolean"
+    assert both["r_candles"].dtype == "int64"
+    assert both["r_fires"].isna().tolist() == [False, True]
+    assert bool(both.loc[0, "r_fires"]) is True
+    assert both["r_candles"].tolist() == [5, 4]
+    # A frame with no known R at all keeps the same type.
+    assert only_short["r_fires"].dtype == "boolean"
+    assert only_short["r_fires"].isna().all()
 
 
 def test_read_extract_returns_the_rows_in_time_order(tmp_path):
@@ -1105,8 +1259,10 @@ def test_build_writes_one_row_per_ok_day_and_skips_malformed_days(built_dir, cap
     assert by_day.loc[first, "vix1d_open"] == 15.5
     assert math.isnan(by_day.loc[second, "vix1d_open"])  # not in the Cboe file
     assert bool(by_day.loc[first, "r_fires"]) is True
+    assert by_day.loc[first, "r_candles"] == 5
     assert out["g_strikes"].dtype == "int64"
-    assert out["r_fires"].dtype == bool
+    assert out["r_candles"].dtype == "int64"
+    assert out["r_fires"].dtype == "boolean"  # nullable: R can be missing
     assert out["port_iv_break_up"].dtype == "boolean"
     printed = capsys.readouterr().out
     assert "2026-03-12" in printed and "first trade 13:30:02" in printed
@@ -1228,6 +1384,31 @@ def test_build_all_null_columns_round_trip_through_parquet(built_dir):
     assert out["i_known_at"].isna().all()
     assert out["i_missing"].all()
     assert out["port_iv_break_clock"].isna().all()
+
+
+def test_build_marks_r_missing_on_a_short_morning_and_says_so(
+    tmp_path, monkeypatch, capsys
+):
+    write_extract(tmp_path, DAY, frame(path_rows(RED_PATH)))
+    write_extract(tmp_path, SHORT_DAY, short_morning())
+    write_manifest(tmp_path, {DAY: ("ok", ""), SHORT_DAY: ("ok", "")})
+    (tmp_path / "vix1d.csv").write_bytes(b"DATE,OPEN\n03/10/2026,15\n")
+    monkeypatch.setattr(
+        features.requests, "get", lambda *a, **k: pytest.fail("no download")
+    )
+
+    assert features.main(["build", "--data-dir", str(tmp_path)]) == 0
+
+    printed = capsys.readouterr().out
+    day_lines = {line.split()[0]: line for line in printed.splitlines() if "R=" in line}
+    assert "R=0g/5r candles=5 fires=True" in day_lines[DAY]
+    assert "R=0g/4r candles=4 fires=missing" in day_lines[SHORT_DAY]
+    assert "R fires 1, R missing 1, " in printed
+    out = pd.read_parquet(tmp_path / "day_features.parquet")
+    # The file keeps the gap: a nullable boolean, not a False.
+    assert out["r_fires"].dtype == "boolean"
+    assert out["r_fires"].isna().tolist() == [False, True]
+    assert out["r_candles"].tolist() == [5, 4]
 
 
 # ── validate ────────────────────────────────────────────────────────────────
@@ -1566,9 +1747,56 @@ def test_validate_lists_a_tie_break_exception_day_with_its_evidence(
     assert "first print 7000.0 (first minute mfo 0, spread 0.400)" in printed
     assert "last print 7000.2 (last minute mfo 15, spread 0.000)" in printed
     assert "may pick another print" in printed
+    assert "colors possible ['green', 'red']" in printed
     assert "UNEXPLAINED" not in printed
     # The raw per-field count still shows the disagreement.
     assert re.search(r"^green_pre11\s+1\s+1\s*$", printed, re.M)
+
+
+def test_validate_accepts_a_flip_the_old_spread_test_rejected(
+    tmp_path, monkeypatch, capsys
+):
+    # Block 0's prints allow green and red, but the extract-order picks are 3 apart
+    # while the spreads are 0.5 and 2.6, so the old spread test refused the day.
+    path = {m: s for m, s in RED_PATH.items() if m not in (0, 15)}
+    write_extract(
+        tmp_path,
+        DAY,
+        frame(
+            path_rows(path),
+            spot_print(0, 101.0, sec=10),
+            spot_print(0, 100.5, sec=20),
+            spot_print(15, 100.6, sec=10),
+            spot_print(15, 98.0, sec=20),
+        ),
+    )
+    write_manifest(tmp_path, {DAY: ("ok", "")})
+    (tmp_path / "vix1d.csv").write_bytes(b"DATE,OPEN\n03/10/2026,15\n")
+    monkeypatch.setattr(
+        features.requests, "get", lambda *a, **k: pytest.fail("no download")
+    )
+    features.main(["build", "--data-dir", str(tmp_path)])
+    built_row = pd.read_parquet(tmp_path / "day_features.parquet").iloc[0].to_dict()
+    master = master_row(built_row, DAY)
+    # The scorecard's DuckDB took the other pair of prints for block 0.
+    if int(master["green_pre11"]) == 2:
+        master["green_pre11"], master["red_pre11"] = "1", "5"
+    else:
+        master["green_pre11"], master["red_pre11"] = "2", "4"
+    scorecard = tmp_path / "master_scorecard.csv"
+    write_master(scorecard, [master])
+    capsys.readouterr()
+
+    code = run_validate(tmp_path, scorecard)
+
+    printed = capsys.readouterr().out
+    assert code == 0
+    assert "UNEXPLAINED" not in printed
+    assert "tie-break exceptions: 1" in printed
+    assert "first print 101.0 (first minute mfo 0, spread 0.500)" in printed
+    assert "last print 98.0 (last minute mfo 15, spread 2.600)" in printed
+    assert "colors possible ['green', 'red']" in printed
+    assert "max spread" not in printed  # the old test is no longer part of the line
 
 
 def test_validate_needs_the_ports_own_counts_to_be_reachable_too(
@@ -1740,10 +1968,16 @@ LIVE_ROWS = [
 ]
 
 
-def write_tape_features(data_dir: Path) -> None:
-    pd.DataFrame(TAPE_DAYS, columns=TAPE_COLUMNS).to_parquet(
-        data_dir / "day_features.parquet", index=False
-    )
+def tape_frame(r_missing: tuple[str, ...] = ()) -> pd.DataFrame:
+    """TAPE_DAYS as day_features stores them: r_fires nullable, missing on `r_missing`."""
+    tape = pd.DataFrame(TAPE_DAYS, columns=TAPE_COLUMNS)
+    tape["r_fires"] = tape["r_fires"].astype("boolean")
+    tape.loc[tape["date"].isin(r_missing), "r_fires"] = pd.NA
+    return tape
+
+
+def write_tape_features(data_dir: Path, r_missing: tuple[str, ...] = ()) -> None:
+    tape_frame(r_missing).to_parquet(data_dir / "day_features.parquet", index=False)
 
 
 def patch_live(monkeypatch, *, hour_utc: int = 17, rows=LIVE_ROWS):
@@ -1890,11 +2124,10 @@ def test_compare_live_writes_the_csv_flags_the_outage_and_prints_the_rates(
     assert "6 of 7" in printed  # R agreement on all joined days
 
 
-def merged_for_metrics() -> pd.DataFrame:
-    tape = pd.DataFrame(TAPE_DAYS, columns=TAPE_COLUMNS)
+def merged_for_metrics(r_missing: tuple[str, ...] = ()) -> pd.DataFrame:
     live = pd.DataFrame(LIVE_ROWS, columns=LIVE_NAMES)
     live["date"] = live["date"].map(lambda d: d.isoformat())
-    return features.join_live(tape, live)
+    return features.join_live(tape_frame(r_missing), live)
 
 
 def test_live_agreement_rates_on_a_hand_built_set():
@@ -1902,6 +2135,7 @@ def test_live_agreement_rates_on_a_hand_built_set():
 
     # 7 joined days. R: the tape and mostly_red agree on every day but 06-10.
     assert m["days"] == 7
+    assert (m["r_days"], m["r_missing"]) == (7, 0)
     assert (m["r_agree"], m["r_rate"]) == (6, pytest.approx(6 / 7))
     # I, over the 6 days where the tape's I is not missing (09-04 is): they
     # agree on 06-08, 06-09, 06-11, 07-23 and 09-08, and differ on 06-10.
@@ -1935,6 +2169,49 @@ def test_live_agreement_can_leave_the_flagged_days_out():
     assert m["days"] == 5  # 07-23 and 09-04 dropped
     assert m["r_agree"] == 4
     assert m["spearman_n"] == 5
+
+
+def test_live_agreement_leaves_out_the_days_where_the_tapes_r_is_missing():
+    # 06-10 is the one joined day where the tape and mostly_red disagree.
+    m = features.live_agreement(merged_for_metrics(("2026-06-10",)))
+
+    assert m["days"] == 7
+    assert (m["r_days"], m["r_missing"]) == (6, 1)
+    assert (m["r_agree"], m["r_rate"]) == (6, pytest.approx(1.0))
+
+
+def test_live_agreement_with_no_r_reading_at_all_has_no_rate():
+    every_day = tuple(day for day, *_ in TAPE_DAYS)
+
+    m = features.live_agreement(merged_for_metrics(every_day))
+
+    assert (m["r_days"], m["r_missing"], m["r_agree"]) == (0, 7, 0)
+    assert math.isnan(m["r_rate"])
+
+
+def test_compare_live_counts_r_agreement_only_on_days_the_tape_has_an_r(
+    tmp_path, monkeypatch, capsys
+):
+    write_tape_features(tmp_path, r_missing=("2026-06-10", "2026-09-08"))
+    patch_live(monkeypatch)
+
+    code = features.main(["compare-live", "--data-dir", str(tmp_path)])
+
+    assert code == 0
+    printed = capsys.readouterr().out
+    # All 7 joined days: 5 have an R, and the tape agrees with mostly_red on each.
+    assert "R fires vs mostly_red: agree 5 of 5 (100.0%); 2 day(s) with R missing" in (
+        printed
+    )
+    # Flagged days left out: 06-08, 06-09, 06-10, 06-11 and 09-08; two have no R.
+    assert "R fires vs mostly_red: agree 3 of 3 (100.0%); 2 day(s) with R missing" in (
+        printed
+    )
+    out = pd.read_csv(tmp_path / "live_compare.csv")
+    assert out.loc[out["r_fires"].isna(), "date"].tolist() == [
+        "2026-06-10",
+        "2026-09-08",
+    ]
 
 
 def test_live_agreement_skips_the_minute_gap_when_the_live_row_has_no_time():

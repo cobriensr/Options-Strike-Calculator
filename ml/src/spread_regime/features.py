@@ -29,7 +29,10 @@ it is non-null and above 0:
        g_norm = sum of net / sum of |gamma x OI|, in [-1, 1]. Known at 08:50.
   R    The five 30-minute candles 08:30-11:00 (floor-aligned), from every SPXW
        expiry: a candle's open is its first print, its close its last. Fires when
-       at most 1 is green and at least 4 are red. Known at 11:00.
+       at most 1 is green and at least 4 are red. Known at 11:00. Missing (not
+       False) when fewer than 5 candles hold a spot print; `r_candles` is the
+       count of those that do. A candle with one print, or with first == last, is
+       flat but still counts.
   I    A per-minute series of the median IV of 0DTE put trades within 5 points
        of their own spot, 0 < IV < 3, carried forward at most 5 minutes. The
        reference high is the series maximum over minutes 08:30-10:00; the break
@@ -114,6 +117,7 @@ G_RAW_SCALE = 0.01 / 1e9
 R_START_MIN = OPEN_MIN
 R_END_MIN = 660  # 11:00: candles starting at or after it do not count
 R_CANDLE_MIN = 30
+R_CANDLES = (R_END_MIN - R_START_MIN) // R_CANDLE_MIN  # 5: R needs all of them
 R_MAX_GREEN = 1
 R_MIN_RED = 4
 
@@ -141,6 +145,7 @@ DAY_COLUMNS = [
     "g_strikes",
     "r_green",
     "r_red",
+    "r_candles",
     "r_fires",
     "i_ref_hi",
     "i_break_minute",
@@ -167,7 +172,8 @@ _DTYPES = {
     "g_strikes": "int64",
     "r_green": "int64",
     "r_red": "int64",
-    "r_fires": bool,
+    "r_candles": "int64",
+    "r_fires": "boolean",  # missing when a candle has no spot print
     "i_missing": bool,
     "port_green_pre11": "Int64",
     "port_red_pre11": "Int64",
@@ -341,7 +347,13 @@ def gamma_at_open(day: pd.DataFrame, s0: float) -> dict:
 
 
 def mostly_red(day: pd.DataFrame) -> dict:
-    """R: green and red counts of the five 30-minute candles before 11:00."""
+    """R: green and red counts of the 30-minute candles before 11:00, and the verdict.
+
+    `r_candles` counts the candles that hold at least one spot print. A candle with
+    no print was not seen, which is not the same as a candle that failed to turn
+    red, so with fewer than 5 candles `r_fires` is missing (pd.NA), not False.
+    A flat candle (first == last print) still counts as a candle.
+    """
     spots = spot_rows(day)
     minute = _minute_of_day(spots)
     inside = spots.loc[(minute >= R_START_MIN) & (minute < R_END_MIN)]
@@ -349,11 +361,11 @@ def mostly_red(day: pd.DataFrame) -> dict:
     ends = inside.groupby(candle)["underlying_price"].agg(["first", "last"])
     green = int((ends["last"] > ends["first"]).sum())
     red = int((ends["last"] < ends["first"]).sum())
-    return {
-        "r_green": green,
-        "r_red": red,
-        "r_fires": bool(green <= R_MAX_GREEN and red >= R_MIN_RED),
-    }
+    seen = len(ends)
+    fires = (
+        pd.NA if seen < R_CANDLES else bool(green <= R_MAX_GREEN and red >= R_MIN_RED)
+    )
+    return {"r_green": green, "r_red": red, "r_candles": seen, "r_fires": fires}
 
 
 def put_iv_series(day: pd.DataFrame) -> pd.Series:
@@ -550,9 +562,9 @@ class BlockEvidence:
     `arg_max(spot, mfo)` on the integer minute. Among the trades in the block's
     first (last) minute DuckDB returns one of them, unspecified. `colors` is
     every color some such choice gives. The spec accepts a count mismatch only
-    when it traces to a block whose |close - open| is no bigger than the spread
-    of spot within its first or last minute: `tie_break` is that rule, and also
-    requires that a different choice really can change the color.
+    when it traces to a block whose color depends on that choice: `tie_break` is
+    true when the block's first- and last-minute prints allow more than one color.
+    The spreads are evidence for the log, not part of the rule.
     """
 
     block: int
@@ -563,7 +575,10 @@ class BlockEvidence:
     spread_first: float
     spread_last: float
     colors: frozenset[str]
-    tie_break: bool
+
+    @property
+    def tie_break(self) -> bool:
+        return len(self.colors) > 1
 
     @property
     def color(self) -> str:
@@ -590,6 +605,9 @@ def block_evidence(day: pd.DataFrame) -> list[BlockEvidence]:
     """The port's rounded blocks of one day, with their tie-break evidence.
 
     Reads the same rows the port does: SPXW, spot above 0, canceled trades kept.
+    A block's `colors` come from its actual first-minute and last-minute prints:
+    green if some close is above some open, red if some close is below some open,
+    flat if a close equals an open.
     """
     block_of = _block_of_mfo()
     spots = day.loc[
@@ -623,8 +641,6 @@ def block_evidence(day: pd.DataFrame) -> list[BlockEvidence]:
                 spread_first=spread_first,
                 spread_last=spread_last,
                 colors=frozenset(colors),
-                tie_break=len(colors) > 1
-                and abs(closed - opened) <= max(spread_first, spread_last),
             )
         )
     return out
@@ -802,10 +818,11 @@ def _day_line(row: dict) -> str:
         if row["port_green_pre11"] is None
         else (f"{row['port_green_pre11']}g/{row['port_red_pre11']}r")
     )
+    fires = "missing" if _is_missing(row["r_fires"]) else bool(row["r_fires"])
     return (
         f"{row['date']} s0={row['s0']:.1f} g_norm={g} g_strikes={row['g_strikes']} "
-        f"R={row['r_green']}g/{row['r_red']}r fires={row['r_fires']} I={i} "
-        f"port_blocks={port}"
+        f"R={row['r_green']}g/{row['r_red']}r candles={row['r_candles']} "
+        f"fires={fires} I={i} port_blocks={port}"
     )
 
 
@@ -813,6 +830,7 @@ def _build_summary(out: pd.DataFrame) -> str:
     return (
         f"built {len(out)} days: G missing {int(out['g_norm'].isna().sum())}, "
         f"R fires {int(out['r_fires'].sum())}, "
+        f"R missing {int(out['r_fires'].isna().sum())}, "
         f"I missing {int(out['i_missing'].sum())}, "
         f"I fires {int(out['i_break_minute'].notna().sum())}, "
         f"VIX1D missing {int(out['vix1d_open'].isna().sum())}"
@@ -916,8 +934,9 @@ def validate_days(
     """Compare the port with the scorecard on every day both have.
 
     A (green_pre11, red_pre11) mismatch is accepted only as a tie-break exception:
-    both counts must be reachable by recoloring blocks whose color depends on
-    which trade DuckDB picked (`block_evidence`). Anything else is unexplained.
+    both counts must be reachable by recoloring blocks whose first- and last-minute
+    prints allow more than one color, so the color depends on which trade DuckDB
+    picked (`block_evidence`). Anything else is unexplained.
     """
     by_day = built.set_index("date")
     report = ValidationReport(
@@ -978,9 +997,7 @@ def _judge_counts(day, checks, data_dir, report) -> None:
                     f"{b.first_mfo}, spread {b.spread_first:.3f}), last print "
                     f"{b.close_spot} (last minute mfo {b.last_mfo}, spread "
                     f"{b.spread_last:.3f}); these are extract order, and DuckDB's "
-                    f"arg_min/arg_max may pick another print of the same minute. "
-                    f"|last - first| {abs(b.close_spot - b.open_spot):.3f} <= "
-                    f"max spread {max(b.spread_first, b.spread_last):.3f}, "
+                    f"arg_min/arg_max may pick another print of the same minute, "
                     f"colors possible {sorted(b.colors)}"
                 )
         report.exceptions.append("\n".join(lines))
@@ -1070,9 +1087,12 @@ def _minutes(clock) -> float:
 def live_agreement(merged: pd.DataFrame, *, exclude_outage: bool = False) -> dict:
     """How the tape's R, I and G readings line up with the live panel's record."""
     data = merged.loc[~merged["outage"]] if exclude_outage else merged
+    # A day whose tape R is missing has nothing to agree or disagree with.
+    r_data = data.loc[data["r_fires"].notna()]
     r_agree = int(
-        (data["r_fires"].astype(bool) == data["mostly_red"].astype(bool)).sum()
+        (r_data["r_fires"].astype(bool) == r_data["mostly_red"].astype(bool)).sum()
     )
+    r_days = len(r_data)
 
     i_data = data.loc[~data["i_missing"].astype(bool)]
     tape_fired = i_data["i_break_minute"].notna()
@@ -1091,8 +1111,10 @@ def live_agreement(merged: pd.DataFrame, *, exclude_outage: bool = False) -> dic
     i_agree = int((tape_fired == live_fired).sum())
     return {
         "days": days,
+        "r_days": r_days,
+        "r_missing": days - r_days,
         "r_agree": r_agree,
-        "r_rate": r_agree / days if days else NAN,
+        "r_rate": r_agree / r_days if r_days else NAN,
         "i_days": i_days,
         "i_agree": i_agree,
         "i_rate": i_agree / i_days if i_days else NAN,
@@ -1117,9 +1139,12 @@ def _print_live(merged: pd.DataFrame) -> None:
         m = live_agreement(merged, exclude_outage=exclude)
         _log("")
         _log(f"== {label} ({m['days']} days) ==")
+        r_missing = (
+            f"; {m['r_missing']} day(s) with R missing" if m["r_missing"] else ""
+        )
         _log(
-            f"R fires vs mostly_red: agree {m['r_agree']} of {m['days']} "
-            f"({m['r_rate']:.1%})"
+            f"R fires vs mostly_red: agree {m['r_agree']} of {m['r_days']} "
+            f"({m['r_rate']:.1%}){r_missing}"
         )
         _log(
             f"I fires vs iv_break (days the tape's I is not missing): agree "
