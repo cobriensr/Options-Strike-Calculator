@@ -2394,12 +2394,15 @@ describe('fetch-spx-candles-1m handler', () => {
     beforeEach(() => {
       process.env.SENTRY_DSN = 'https://pubkey@o1.ingest.us.sentry.io/42';
       process.env.CRON_SECRET = 'test-secret';
+      // Check-ins go out only in production.
+      vi.stubEnv('VERCEL_ENV', 'production');
       _resetDsnCacheForTest();
       fetchMock.mockResolvedValue(new Response(null, { status: 202 }));
       vi.stubGlobal('fetch', fetchMock);
     });
 
     afterEach(() => {
+      vi.unstubAllEnvs();
       vi.unstubAllGlobals();
       if (originalDsn === undefined) delete process.env.SENTRY_DSN;
       else process.env.SENTRY_DSN = originalDsn;

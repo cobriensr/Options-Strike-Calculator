@@ -258,6 +258,8 @@ describe('enrich-vega-spike-returns handler', () => {
 
     beforeEach(() => {
       process.env.SENTRY_DSN = 'https://pubkey@o1.ingest.us.sentry.io/42';
+      // Check-ins go out only in production.
+      vi.stubEnv('VERCEL_ENV', 'production');
       _resetDsnCacheForTest();
       fetchMock.mockReset();
       fetchMock.mockResolvedValue(new Response(null, { status: 202 }));
@@ -265,6 +267,7 @@ describe('enrich-vega-spike-returns handler', () => {
     });
 
     afterEach(() => {
+      vi.unstubAllEnvs();
       vi.unstubAllGlobals();
       if (originalDsn === undefined) delete process.env.SENTRY_DSN;
       else process.env.SENTRY_DSN = originalDsn;

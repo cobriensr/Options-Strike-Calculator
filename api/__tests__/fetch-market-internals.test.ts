@@ -1166,6 +1166,8 @@ describe('fetch-market-internals (post-close settle)', () => {
       // The outer beforeEach copied process.env, so this DSN is dropped when
       // the outer afterEach restores it.
       process.env.SENTRY_DSN = 'https://pubkey@o1.ingest.us.sentry.io/42';
+      // Check-ins go out only in production.
+      vi.stubEnv('VERCEL_ENV', 'production');
       _resetDsnCacheForTest();
       fetchMock
         .mockReset()
@@ -1174,6 +1176,7 @@ describe('fetch-market-internals (post-close settle)', () => {
     });
 
     afterEach(() => {
+      vi.unstubAllEnvs();
       vi.unstubAllGlobals();
       _resetDsnCacheForTest();
     });

@@ -208,6 +208,8 @@ describe('compute-cone handler', () => {
   it('answers the skipped slot with a paired in_progress → ok check-in', async () => {
     // The off-regime slot must not turn the Sentry monitor red.
     process.env.SENTRY_DSN = 'https://pubkey@o1.ingest.us.sentry.io/42';
+    // Check-ins go out only in production.
+    vi.stubEnv('VERCEL_ENV', 'production');
     _resetDsnCacheForTest();
     const fetchMock = vi.fn<typeof fetch>(
       async () => new Response(null, { status: 202 }),
@@ -234,6 +236,7 @@ describe('compute-cone handler', () => {
       ]);
       expect(bodies[1]!.check_in_id).toBe(bodies[0]!.check_in_id);
     } finally {
+      vi.unstubAllEnvs();
       vi.unstubAllGlobals();
       _resetDsnCacheForTest();
     }
