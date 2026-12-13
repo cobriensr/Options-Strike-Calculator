@@ -46,7 +46,7 @@ pydantic==2.14.4
     #   pydantic-settings
 pydantic-core==2.50.5
     # via pydantic
-pydantic-settings==2.16.3
+pydantic-settings==2.16.4
     # via -r requirements.in
 python-dateutil==2.9.0.post0
     # via botocore
