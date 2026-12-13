@@ -568,9 +568,12 @@ class Settings(BaseSettings):
         not offer permessage-deflate. UW refuses those on every connection from
         2026-12-20 00:00 New York time anyway; enforcing it on our sockets now
         means a regression in the offer shows up at deploy, not at the cutover.
-        After the cutover it is redundant but harmless. It goes after the token,
-        so ``logger_setup._LOG_TOKEN_PATTERN`` (which stops at ``&``) still
-        scrubs the key.
+        After the cutover it is redundant but harmless.
+
+        ``logger_setup._LOG_TOKEN_PATTERN`` matches ``token=`` after either ``?``
+        or ``&`` and stops at ``&``, so the key is scrubbed and the flag
+        survives. The flag sits after the token only to keep the URL shape
+        stable; the exact-URL test pins the order.
         """
         return f"wss://api.unusualwhales.com/socket?token={self.uw_api_key}&checkCompression=true"
 
