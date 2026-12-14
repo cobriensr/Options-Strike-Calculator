@@ -96,9 +96,9 @@ class HandlerMetrics:
 
     ``filtered`` counts payloads a handler discarded before its queue because
     they can never become rows. Like ``dupes_dropped`` it is not backpressure,
-    so it is never part of ``drop_count``. Today only ``gex_strike_expiry``
-    sets it (frames for an expiry other than today's); it stays 0 for every
-    other handler.
+    so it is never part of ``drop_count``. Today ``gex_strike_expiry`` (frames
+    for an expiry other than today's) and ``periscope`` (frames for a ticker
+    outside the captured set) set it; it stays 0 for every other handler.
 
     ``bad_stamps`` counts what a handler dropped because no usable timestamp was
     left: missing, unparseable, before 2000-01-01 or more than 5 minutes ahead of
