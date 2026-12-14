@@ -34,6 +34,8 @@
     "scripts/_lib/anchor-backfill-pglite.test.ts",
     "scripts/_lib/db-host.ts",
     "scripts/_lib/db-host.test.ts",
+    "scripts/_lib/repair-files.ts",
+    "scripts/_lib/repair-files.test.ts",
     "scripts/backfill-economic-event-labels.ts",
     "scripts/_lib/econ-label-backfill.ts",
     "scripts/_lib/econ-label-backfill.test.ts",

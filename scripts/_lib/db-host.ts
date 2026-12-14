@@ -30,9 +30,16 @@
  * of its own (an `@` with no user and no password parsed), so
  * `databaseOf` refuses everything `dbHost` refuses, and `postgres://@host/db`
  * besides: the host for `dbHost`, the sentinel for `databaseOf`, which is the
- * safe way round. This file imports one pure helper (`trimUrlEnds`) and no
- * database client, so a script and its CLI test can take it without one.
+ * safe way round. This file imports one pure helper (`trimUrlEnds`), `resolve`
+ * from `node:path` and no database client, so a script and its CLI test can
+ * take it without one.
+ *
+ * The repair tools' two refusals, `requireSameDatabase` (a plan or backup file
+ * written for another database) and `requireUsableDatabase` (no usable
+ * DATABASE_URL), are at the end, beside the `databaseOf` they wrap.
  */
+
+import { resolve } from 'node:path';
 
 import { trimUrlEnds } from '../../api/_lib/url-ends.js';
 
@@ -104,4 +111,34 @@ export function databaseOf(url: string | undefined): string {
     return NO_DATABASE;
   }
   return `${parsed.hostname}${parsed.pathname}`;
+}
+
+/**
+ * Refuse a file written for another database than DATABASE_URL names, before
+ * any connection. The message carries the name the file recorded and never the
+ * one derived from DATABASE_URL, which no query has confirmed yet. A file that
+ * records no usable name, or a DATABASE_URL that gives none, never matches. The
+ * file is named by its absolute path.
+ */
+export function requireSameDatabase(file: string, recorded: string): void {
+  const where = resolve(file);
+  if (recorded === NO_DATABASE) {
+    throw new Error(
+      `${where} records no usable database name, so it cannot be matched to DATABASE_URL. Nothing was written.`,
+    );
+  }
+  if (databaseOf(process.env.DATABASE_URL) !== recorded) {
+    throw new Error(
+      `${where} was written for the database ${recorded}, and DATABASE_URL names a different database or is not a usable URL. Nothing was written.`,
+    );
+  }
+}
+
+/** Refuse a dry run, before `getDb()`, when DATABASE_URL names no usable database. */
+export function requireUsableDatabase(): void {
+  if (databaseOf(process.env.DATABASE_URL) === NO_DATABASE) {
+    throw new Error(
+      'DATABASE_URL is missing or is not a usable database URL. Nothing was read or written.',
+    );
+  }
 }

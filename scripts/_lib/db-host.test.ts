@@ -9,9 +9,18 @@
  * parsed host is trusted only when it is exactly what follows the last `@`.
  */
 
-import { describe, expect, it } from 'vitest';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
-import { dbHost, readableUrl } from './db-host.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  NO_DATABASE,
+  dbHost,
+  readableUrl,
+  requireSameDatabase,
+  requireUsableDatabase,
+} from './db-host.js';
 
 const UNREADABLE = '(DATABASE_URL not readable)';
 
@@ -215,5 +224,130 @@ describe('readableUrl', () => {
     'https://owner:pw@EP-Plan.Neon.Tech/neondb',
   ])('gives null for %j', (url) => {
     expect(readableUrl(url)).toBeNull();
+  });
+});
+
+/**
+ * The two refusals a repair tool makes before it connects: a file written for
+ * another database, and a run with no usable DATABASE_URL. They read
+ * `process.env.DATABASE_URL`, so each test sets it and the hooks put it back.
+ * Nothing here connects to a database.
+ */
+describe('the database refusals', () => {
+  const URL_OF_THIS = 'postgres://owner:pw-secret@ep-test.neon.tech/neondb';
+  const THIS = 'ep-test.neon.tech/neondb';
+  const OTHER = 'ep-other.neon.tech/neondb';
+  const FILE = join(tmpdir(), 'plans', 'dry-run-all-x.json');
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    saved = process.env.DATABASE_URL;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (saved === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = saved;
+  });
+
+  const refusal = (run: () => void): string => {
+    try {
+      run();
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+    return '';
+  };
+
+  describe('requireSameDatabase', () => {
+    it('passes when the file recorded the database DATABASE_URL names', () => {
+      process.env.DATABASE_URL = URL_OF_THIS;
+
+      expect(() => requireSameDatabase(FILE, THIS)).not.toThrow();
+    });
+
+    it('refuses a file written for another database, naming the file and the recorded name only', () => {
+      process.env.DATABASE_URL = URL_OF_THIS;
+
+      const message = refusal(() => requireSameDatabase(FILE, OTHER));
+
+      expect(message).toBe(
+        `${FILE} was written for the database ${OTHER}, and DATABASE_URL names a different database or is not a usable URL. Nothing was written.`,
+      );
+      expect(message).not.toContain(THIS);
+      expect(message).not.toContain('pw-secret');
+    });
+
+    it('refuses a file that records no usable name, even when DATABASE_URL gives none either', () => {
+      // Two unusable names must not count as a match.
+      delete process.env.DATABASE_URL;
+
+      const message = refusal(() => requireSameDatabase(FILE, NO_DATABASE));
+
+      expect(message).toBe(
+        `${FILE} records no usable database name, so it cannot be matched to DATABASE_URL. Nothing was written.`,
+      );
+    });
+
+    it.each([
+      ['unset', undefined],
+      ['not a URL', 'not a url'],
+      [
+        'a URL whose host parses as the password',
+        'postgres://owner:p@ss/34@h/db',
+      ],
+    ])('refuses when DATABASE_URL is %s', (_label, url) => {
+      if (url === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = url;
+
+      const message = refusal(() => requireSameDatabase(FILE, THIS));
+
+      expect(message).toContain(`was written for the database ${THIS}`);
+      expect(message).not.toContain(url ?? 'unset');
+    });
+
+    it('names a relative file by its absolute path, the working directory being what the run started in', () => {
+      const cwd = join(tmpdir(), 'repair-run');
+      vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+      process.env.DATABASE_URL = URL_OF_THIS;
+      const where = resolve(cwd, 'plans', 'p.json');
+
+      expect(
+        refusal(() => requireSameDatabase('plans/p.json', OTHER)),
+      ).toContain(`${where} was written for the database ${OTHER}`);
+      expect(
+        refusal(() => requireSameDatabase('plans/p.json', NO_DATABASE)),
+      ).toContain(`${where} records no usable database name`);
+    });
+  });
+
+  describe('requireUsableDatabase', () => {
+    it('passes for a URL that names a database', () => {
+      process.env.DATABASE_URL = URL_OF_THIS;
+
+      expect(() => requireUsableDatabase()).not.toThrow();
+    });
+
+    it.each([
+      ['unset', undefined],
+      ['empty', ''],
+      ['not a URL', 'not a url'],
+      [
+        'a URL whose host parses as the password',
+        'postgres://owner:p@ss/34@h/db',
+      ],
+    ])(
+      'refuses when DATABASE_URL is %s, saying nothing was read or written',
+      (_label, url) => {
+        if (url === undefined) delete process.env.DATABASE_URL;
+        else process.env.DATABASE_URL = url;
+
+        const message = refusal(() => requireUsableDatabase());
+
+        expect(message).toBe(
+          'DATABASE_URL is missing or is not a usable database URL. Nothing was read or written.',
+        );
+      },
+    );
   });
 });
