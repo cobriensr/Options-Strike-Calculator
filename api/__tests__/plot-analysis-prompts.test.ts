@@ -778,6 +778,53 @@ describe('plot-analysis-prompts.ts', () => {
             );
           },
         );
+
+        // The live prompt's Rule 8 ranking, weights and the SPX 31% figure were
+        // scored on the sign of NCP alone, so the guidance may not present them
+        // as a result this plot confirms.
+        it('flow_reliability guidance asks whether SPX Net Flow is still an anti-signal on NCP - NPP, and says the live 10% and 31% came from the NCP-alone scoring', () => {
+          const g = tagText(plotBlock('flow_reliability'), 'analysis_guidance');
+
+          expect(g).toContain(
+            'whether SPX Net Flow is still an anti-signal when scored on NCP - NPP',
+          );
+          expect(g).toContain(
+            'the live prompt weights it at 10% and gives it 31% accuracy, and both figures come from the older scoring on the sign of NCP alone',
+          );
+          expect(g).toContain(
+            'a gap between them and this plot can be the change of method, not a change in the market',
+          );
+          expect(g).not.toMatch(/confirmed/i);
+        });
+
+        it('flow_reliability guidance ties the Rule 8 weights to the same NCP-alone scoring', () => {
+          const g = tagText(plotBlock('flow_reliability'), 'analysis_guidance');
+
+          expect(g).toContain(
+            'does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%), which came from the same NCP-alone scoring?',
+          );
+        });
+
+        it('names no Market Tide accuracy figure that the next regeneration will change', () => {
+          for (const name of CAROUSEL_PLOTS) {
+            const block = plotBlock(name);
+
+            expect(tagText(block, 'feature_context'), name).not.toContain(
+              'Market Tide at ~61%',
+            );
+            expect(tagText(block, 'analysis_guidance'), name).not.toContain(
+              'Market Tide at ~61%',
+            );
+          }
+          const g = tagText(
+            plotBlock('nope_direction_by_sign'),
+            'analysis_guidance',
+          );
+          expect(g).toContain(
+            'compare with the Market Tide accuracy the flow_reliability plot shows; if NOPE exceeds this',
+          );
+          expect(g).not.toContain('~61%');
+        });
       });
     });
   });
