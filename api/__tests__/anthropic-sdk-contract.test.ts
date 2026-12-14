@@ -628,4 +628,45 @@ describe('runCachedAnthropicCall error handling over real HTTP', () => {
     // The primary call and the fallback call, and no retry of the fallback.
     expect(requests).toHaveLength(2);
   });
+
+  it('surfaces an SSE error event as a status-less APIError', async () => {
+    const overloaded: Reply = {
+      kind: 'sse',
+      events: [
+        {
+          type: 'error',
+          error: { type: 'overloaded_error', message: 'Overloaded' },
+        },
+      ],
+    };
+    replies.push(overloaded);
+    replies.push(overloaded);
+
+    const err = await call({ fallbackModel: FALLBACK }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    // An HTTP error has a status; this one is built from the stream, so it has
+    // none and carries the event's `type` instead. It is a plain APIError, not
+    // an APIConnectionError, so analyze.ts shows its `type`.
+    expect(err).toBeInstanceOf(Anthropic.APIError);
+    expect(err).not.toBeInstanceOf(Anthropic.APIConnectionError);
+    const apiErr = err as InstanceType<typeof Anthropic.APIError>;
+    expect(apiErr.status).toBeUndefined();
+    expect(apiErr.type).toBe('overloaded_error');
+    // The primary call fell back, and the fallback's SSE error was not retried:
+    // only a cut-off stream earns the retry.
+    expect(requests).toHaveLength(2);
+  });
+});
+
+describe('SDK error class hierarchy', () => {
+  it('makes APIConnectionTimeoutError a subclass of APIConnectionError', () => {
+    // analyze.ts tests the timeout class before the connection class because
+    // of this inheritance. If the SDK drops it, that branch order is moot.
+    expect(Anthropic.APIConnectionTimeoutError.prototype).toBeInstanceOf(
+      Anthropic.APIConnectionError,
+    );
+  });
 });

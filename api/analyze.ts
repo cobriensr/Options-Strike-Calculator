@@ -499,8 +499,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       errorMsg = 'Anthropic rate limit exceeded. Wait a moment and retry.';
     } else if (err instanceof Anthropic.AuthenticationError) {
       errorMsg = 'Anthropic API authentication error. Check API key.';
+    } else if (err instanceof Anthropic.APIConnectionTimeoutError) {
+      // Before the connection branch: it is a subclass of APIConnectionError.
+      errorMsg = 'Anthropic did not respond in time. Please retry.';
+    } else if (err instanceof Anthropic.APIConnectionError) {
+      errorMsg = 'Lost the connection to Anthropic. Please retry.';
     } else if (err instanceof Anthropic.APIError) {
-      errorMsg = `Analysis service error (${err.status}). Please retry.`;
+      // `status` is undefined for an APIError built from an SSE `error` event
+      // (its `type` is then the event's, e.g. `overloaded_error`) and for
+      // APIUserAbortError, which has neither.
+      const detail = err.status ?? err.type;
+      errorMsg =
+        detail == null
+          ? 'Analysis service error. Please retry.'
+          : `Analysis service error (${detail}). Please retry.`;
     }
     res.write(JSON.stringify({ error: errorMsg }) + '\n');
     return res.end();

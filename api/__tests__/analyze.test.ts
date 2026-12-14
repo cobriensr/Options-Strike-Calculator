@@ -133,12 +133,39 @@ const mockStream = vi.fn().mockReturnValue({ finalMessage: mockFinalMessage });
 const anthropicCtorOptions = vi.hoisted(() => [] as unknown[]);
 
 vi.mock('@anthropic-ai/sdk', () => {
+  // Shapes follow the real SDK (1.17.0, see anthropic-sdk-contract.test.ts):
+  // an HTTP error carries a numeric `status`; an `APIError` built from an SSE
+  // `error` event has `status` undefined and `type` from the event body; the
+  // connection classes extend `APIError` with `status` undefined and `type`
+  // null.
   class APIError extends Error {
-    status: number;
-    constructor(status: number, message: string) {
+    status: number | undefined;
+    type: string | null;
+    constructor(
+      status: number | undefined,
+      message: string,
+      type: string | null = null,
+    ) {
       super(message);
       this.status = status;
+      this.type = type;
       this.name = 'APIError';
+    }
+  }
+  class APIConnectionError extends APIError {
+    constructor({
+      message,
+      cause,
+    }: { message?: string; cause?: unknown } = {}) {
+      super(undefined, message ?? 'Connection error.');
+      if (cause) this.cause = cause;
+      this.name = 'APIConnectionError';
+    }
+  }
+  class APIConnectionTimeoutError extends APIConnectionError {
+    constructor() {
+      super({ message: 'Request timed out.' });
+      this.name = 'APIConnectionTimeoutError';
     }
   }
   class BadRequestError extends APIError {
@@ -170,6 +197,8 @@ vi.mock('@anthropic-ai/sdk', () => {
   // so we cannot use module-scope variables. globalThis is always available.
   (globalThis as Record<string, unknown>).__MockErrors = {
     APIError,
+    APIConnectionError,
+    APIConnectionTimeoutError,
     RateLimitError,
     AuthenticationError,
   };
@@ -193,6 +222,8 @@ vi.mock('@anthropic-ai/sdk', () => {
     static readonly PermissionDeniedError = PermissionDeniedError;
     static readonly RateLimitError = RateLimitError;
     static readonly APIError = APIError;
+    static readonly APIConnectionError = APIConnectionError;
+    static readonly APIConnectionTimeoutError = APIConnectionTimeoutError;
   }
 
   return {
@@ -202,13 +233,24 @@ vi.mock('@anthropic-ai/sdk', () => {
     PermissionDeniedError,
     RateLimitError,
     APIError,
+    APIConnectionError,
+    APIConnectionTimeoutError,
   };
 });
 
 import handler from '../analyze.js';
 
 const MockErrors = (globalThis as Record<string, unknown>).__MockErrors as {
-  APIError: new (status: number, message: string) => Error;
+  APIError: new (
+    status: number | undefined,
+    message: string,
+    type?: string | null,
+  ) => Error;
+  APIConnectionError: new (opts?: {
+    message?: string;
+    cause?: unknown;
+  }) => Error;
+  APIConnectionTimeoutError: new () => Error;
   RateLimitError: new (message?: string) => Error;
   AuthenticationError: new (message?: string) => Error;
 };
@@ -781,6 +823,63 @@ describe('POST /api/analyze', () => {
     const json = parseNdjsonResponse(res) as { error: string };
     expect(json.error).toContain('Analysis service error (500)');
     expect(json.error).not.toContain('Internal server error');
+  });
+
+  describe('Anthropic errors that carry no HTTP status', () => {
+    // Each of these is an `Anthropic.APIError` whose `status` is undefined, so
+    // the generic branch used to print "Analysis service error (undefined)".
+    // The primary call and the fallback call both fail, which reaches the
+    // outer catch.
+    async function runWithFailure(err: Error): Promise<string> {
+      mockFinalMessage.mockRejectedValue(err);
+
+      const req = mockRequest({ method: 'POST', body: makeBody() });
+      const res = mockResponse();
+      await handler(req, res);
+
+      expect(mockStream).toHaveBeenCalledTimes(2);
+      // The outer catch reports it with the error alone. The warning capture
+      // of the primary failure carries a second argument, so this names the
+      // outer one.
+      expect(mockSentry.captureException).toHaveBeenCalledWith(err);
+      return (parseNdjsonResponse(res) as { error: string }).error;
+    }
+
+    it('says Anthropic did not respond in time for an APIConnectionTimeoutError', async () => {
+      const message = await runWithFailure(
+        new MockErrors.APIConnectionTimeoutError(),
+      );
+
+      expect(message).toBe('Anthropic did not respond in time. Please retry.');
+    });
+
+    it('says the connection was lost for an APIConnectionError', async () => {
+      const message = await runWithFailure(
+        new MockErrors.APIConnectionError({
+          cause: new TypeError('fetch failed'),
+        }),
+      );
+
+      expect(message).toBe('Lost the connection to Anthropic. Please retry.');
+    });
+
+    it('shows the error type for an SSE error event with no status', async () => {
+      const message = await runWithFailure(
+        new MockErrors.APIError(undefined, 'Overloaded', 'overloaded_error'),
+      );
+
+      expect(message).toBe(
+        'Analysis service error (overloaded_error). Please retry.',
+      );
+    });
+
+    it('drops the parenthetical when there is neither a status nor a type', async () => {
+      const message = await runWithFailure(
+        new MockErrors.APIError(undefined, 'something went wrong'),
+      );
+
+      expect(message).toBe('Analysis service error. Please retry.');
+    });
   });
 
   it('still returns analysis when DB save fails', async () => {
