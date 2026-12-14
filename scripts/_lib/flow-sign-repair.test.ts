@@ -29,7 +29,6 @@ import {
   checkScopeShape,
   comparePlan,
   exitCodeOf,
-  exitCodeOfUndo,
   FLOW_COLUMNS,
   formatApplyReport,
   formatReport,
@@ -51,6 +50,7 @@ import {
   type RepairPlan,
   type Values,
 } from './flow-sign-repair.js';
+import { exitCodeOfUndo } from './repair-files.js';
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 

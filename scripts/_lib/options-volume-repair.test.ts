@@ -25,7 +25,6 @@ import {
   COLUMNS,
   comparePlan,
   exitCodeOf,
-  exitCodeOfUndo,
   formatApplyReport,
   formatReport,
   formatUndoReport,
@@ -38,6 +37,7 @@ import {
   type StoredRow,
   type Values,
 } from './options-volume-repair.js';
+import { exitCodeOfUndo } from './repair-files.js';
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -849,7 +849,7 @@ describe('exit codes', () => {
       1,
     ],
   ])('exitCodeOfUndo: %s', (_label, result, code) => {
-    expect(exitCodeOfUndo({ ...result, database: 'host/db' })).toBe(code);
+    expect(exitCodeOfUndo(result)).toBe(code);
   });
 });
 

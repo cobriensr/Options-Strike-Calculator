@@ -50,7 +50,6 @@ import { resolveEnvFile } from './_lib/anchor-backfill.js';
 import {
   USAGE,
   exitCodeOf,
-  exitCodeOfUndo,
   formatApplyReport,
   formatReport,
   formatUndoReport,
@@ -58,6 +57,7 @@ import {
   runRepair,
   runUndo,
 } from './_lib/options-volume-repair.js';
+import { exitCodeOfUndo } from './_lib/repair-files.js';
 
 async function main(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));
