@@ -294,6 +294,7 @@ class OptionTradesHandler(Handler):
                 # with nothing in the log to show why (as `missing_id` does).
                 extra={"symbol": symbol, **{key: payload.get(key) for key in _EXECUTED_AT_KEYS}},
             )
+            state.handler(self.name).bad_stamps += 1
             return None
 
         price = _to_decimal(payload.get("price"))

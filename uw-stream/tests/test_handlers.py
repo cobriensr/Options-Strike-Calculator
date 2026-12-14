@@ -278,6 +278,82 @@ def test_flow_alert_rejection_log_carries_the_raw_stamps(handler, payload):
     }
 
 
+class TestBadStampCount:
+    """An alert dropped because neither ``executed_at`` nor ``end_time`` is usable adds 1 to
+    ``bad_stamps``. One saved by the ``end_time`` fallback adds 0, and so does any other rejection.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _clean_state(self):
+        from state import state
+
+        state.handlers.clear()
+        yield
+        state.handlers.clear()
+
+    @staticmethod
+    def _bad_stamps() -> int:
+        from state import state
+
+        return state.handler("flow-alerts").bad_stamps
+
+    @pytest.mark.parametrize("bad", _IMPLAUSIBLE_EPOCHS, ids=repr)
+    def test_both_stamps_implausible_adds_one(self, handler, payload, bad):
+        payload["executed_at"] = bad
+        payload["end_time"] = bad
+
+        handler._add_row(payload)  # the path a frame takes
+
+        assert handler._batch == []
+        assert self._bad_stamps() == 1
+
+    def test_both_stamps_absent_adds_one(self, handler, payload):
+        del payload["executed_at"]
+        del payload["end_time"]
+
+        handler._add_row(payload)
+
+        assert self._bad_stamps() == 1
+
+    def test_each_rejected_alert_adds_one(self, handler, payload):
+        del payload["executed_at"]
+        del payload["end_time"]
+        for _ in range(3):
+            handler._add_row(payload)
+
+        assert self._bad_stamps() == 3
+
+    def test_a_good_alert_adds_nothing(self, handler, payload):
+        handler._add_row(payload)
+
+        assert len(handler._batch) == 1
+        assert self._bad_stamps() == 0
+
+    @pytest.mark.parametrize("bad", _IMPLAUSIBLE_EPOCHS, ids=repr)
+    def test_an_alert_saved_by_end_time_adds_nothing(self, handler, payload, bad):
+        payload["executed_at"] = bad  # end_time is still the fixture's good stamp
+
+        handler._add_row(payload)
+
+        assert len(handler._batch) == 1
+        assert self._bad_stamps() == 0
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("option_chain", None), ("option_chain", "NOTANOCC"), ("id", "not-a-uuid")],
+        ids=["no-symbol", "bad-occ", "bad-id"],
+    )
+    def test_an_alert_rejected_for_another_reason_adds_nothing(
+        self, handler, payload, field, value
+    ):
+        payload[field] = value
+
+        handler._add_row(payload)
+
+        assert handler._batch == []
+        assert self._bad_stamps() == 0
+
+
 class TestTypeCoercion:
     @pytest.mark.parametrize(
         "v,expected",

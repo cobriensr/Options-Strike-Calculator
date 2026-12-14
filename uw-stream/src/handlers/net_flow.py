@@ -36,6 +36,7 @@ from typing import Any
 import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
+from state import state
 from utils import timestamps
 
 _TABLE = "ws_net_flow_per_ticker"
@@ -127,6 +128,7 @@ class NetFlowHandler(Handler):
                     **{f"raw_{key}": payload.get(key) for key in _TIME_KEYS},
                 },
             )
+            state.handler(self.name).bad_stamps += 1
             return None
 
         net_call_prem = _to_decimal(payload.get("net_call_prem"))

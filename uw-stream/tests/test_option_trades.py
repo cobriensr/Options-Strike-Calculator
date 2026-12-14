@@ -464,6 +464,97 @@ class TestExecutedAtGuard:
         }
 
 
+class TestBadStampCount:
+    """A trade dropped for want of a usable stamp adds 1 to ``bad_stamps``, under its own handler.
+
+    The count sits beside the ``missing_executed_at`` warning and nowhere else, so
+    every other rejection, and a trade saved by a later alias, adds 0.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _clean_state(self):
+        state.handlers.clear()
+        yield
+        state.handlers.clear()
+
+    @pytest.mark.parametrize("bad", _IMPLAUSIBLE_STAMPS, ids=repr)
+    def test_an_implausible_executed_at_adds_one(self, handler, payload, bad):
+        payload["executed_at"] = bad
+
+        handler._add_row(payload)  # the path a frame takes
+
+        assert handler._batch == []
+        assert state.handler("option_trades").bad_stamps == 1
+
+    def test_an_absent_executed_at_adds_one(self, handler, payload):
+        del payload["executed_at"]
+
+        handler._add_row(payload)
+
+        assert state.handler("option_trades").bad_stamps == 1
+
+    def test_each_rejected_trade_adds_one(self, handler, payload):
+        payload["executed_at"] = 0
+        handler._add_row(payload)
+        handler._add_row(payload)
+        handler._add_row(payload)
+
+        assert state.handler("option_trades").bad_stamps == 3
+
+    def test_a_good_trade_adds_nothing(self, handler, payload):
+        handler._add_row(payload)
+
+        assert len(handler._batch) == 1
+        assert state.handler("option_trades").bad_stamps == 0
+
+    def test_a_trade_saved_by_tape_time_adds_nothing(self, handler, payload):
+        payload["executed_at"] = 0
+        payload["tape_time"] = _FIXTURE_MS + 1_500
+
+        handler._add_row(payload)
+
+        assert len(handler._batch) == 1
+        assert state.handler("option_trades").bad_stamps == 0
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("option_chain", None),  # no OCC symbol
+            ("option_chain", "NOTANOCC"),
+            ("id", "not-a-uuid"),
+            ("price", "0"),
+            ("size", 0),
+        ],
+        ids=["no-symbol", "bad-occ", "bad-id", "zero-price", "zero-size"],
+    )
+    def test_a_trade_rejected_for_another_reason_adds_nothing(self, handler, payload, field, value):
+        payload[field] = value
+
+        handler._add_row(payload)
+
+        assert handler._batch == []
+        assert state.handler("option_trades").bad_stamps == 0
+
+    def test_an_interval_ba_handler_counts_under_its_own_name(self, payload):
+        # Constructed first: each registers a zeroed row, as at boot.
+        shared = OptionTradesHandler()
+        spxw = SPXWIntervalBAHandler()
+        payload["executed_at"] = 0
+
+        spxw._add_row(payload)
+
+        assert spxw.name == "option_trades:SPXW"
+        assert state.handler("option_trades:SPXW").bad_stamps == 1
+        assert state.handler(shared.name).bad_stamps == 0
+
+    def test_an_interval_ba_handler_counts_a_good_trade_as_nothing(self, payload):
+        spxw = SPXWIntervalBAHandler()
+
+        spxw._add_row(payload)
+
+        assert state.handler("option_trades:SPXW").bad_stamps == 0
+
+
 class TestToUuid:
     """ws_trade_id coercion — the table's NOT NULL UNIQUE dedupe key."""
 

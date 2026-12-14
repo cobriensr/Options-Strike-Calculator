@@ -26,6 +26,7 @@ from uuid import UUID
 import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
+from state import state
 from utils import occ_parser, ticker_classify, timestamps
 
 _TABLE = "ws_flow_alerts"
@@ -154,6 +155,7 @@ class FlowAlertsHandler(Handler):
                     "end_time": payload.get("end_time"),
                 },
             )
+            state.handler(self.name).bad_stamps += 1
             return None
 
         return (

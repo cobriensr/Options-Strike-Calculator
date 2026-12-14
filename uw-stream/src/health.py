@@ -229,6 +229,7 @@ async def metrics(request: web.Request) -> web.Response:
                 "dupes_dropped": h.dupes_dropped,
                 "single_copy": h.single_copy,
                 "filtered": h.filtered,
+                "bad_stamps": h.bad_stamps,
                 "flushes": h.flushes,
                 "flush_rows": h.flush_rows,
                 "flush_seconds": round(h.flush_seconds, 3),

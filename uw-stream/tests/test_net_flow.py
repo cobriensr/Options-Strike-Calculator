@@ -19,6 +19,7 @@ import pytest
 import db
 from handlers.net_flow import _COLUMNS, NetFlowHandler
 from logger_setup import JsonFormatter, rate_limited_log
+from state import state
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "net_flow_sample.json"
 
@@ -298,6 +299,67 @@ def test_net_flow_rejection_line_keeps_its_own_time_and_carries_the_raw_stamps(
     assert line["level"] == "warning"
     assert line["msg"] == "net_flow missing or implausible time"
     assert (line["raw_time"], line["raw_tape_time"], line["raw_timestamp"]) == (0, "Infinity", -1)
+
+
+class TestBadStampCount:
+    """A tick dropped for want of a usable stamp adds 1 to ``bad_stamps``; any other rejection adds 0."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_state(self):
+        state.handlers.clear()
+        yield
+        state.handlers.clear()
+
+    @pytest.mark.parametrize("bad", _IMPLAUSIBLE_STAMPS, ids=repr)
+    def test_an_implausible_time_adds_one(self, handler, payload, bad):
+        payload["time"] = bad
+
+        handler._add_row(payload)  # the path a frame takes
+
+        assert handler._batch == []
+        assert state.handler("net_flow").bad_stamps == 1
+
+    def test_an_absent_time_adds_one(self, handler, payload):
+        del payload["time"]
+
+        handler._add_row(payload)
+
+        assert state.handler("net_flow").bad_stamps == 1
+
+    def test_each_rejected_tick_adds_one(self, handler, payload):
+        del payload["time"]
+        for _ in range(3):
+            handler._add_row(payload)
+
+        assert state.handler("net_flow").bad_stamps == 3
+
+    def test_a_good_tick_adds_nothing(self, handler, payload):
+        handler._add_row(payload)
+
+        assert len(handler._batch) == 1
+        assert state.handler("net_flow").bad_stamps == 0
+
+    def test_a_tick_saved_by_tape_time_adds_nothing(self, handler, payload):
+        payload["time"] = 0
+        payload["tape_time"] = 1777662001500
+
+        handler._add_row(payload)
+
+        assert len(handler._batch) == 1
+        assert state.handler("net_flow").bad_stamps == 0
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("ticker", None), ("ticker", ""), ("net_call_prem", "garbage"), ("net_put_vol", None)],
+        ids=["no-ticker", "empty-ticker", "bad-premium", "no-volume"],
+    )
+    def test_a_tick_rejected_for_another_reason_adds_nothing(self, handler, payload, field, value):
+        payload[field] = value
+
+        handler._add_row(payload)
+
+        assert handler._batch == []
+        assert state.handler("net_flow").bad_stamps == 0
 
 
 # --- flushed_through, the write mark: the newest finished stamp, capped at the wall clock ---

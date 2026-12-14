@@ -100,6 +100,21 @@ class HandlerMetrics:
     sets it (frames for an expiry other than today's); it stays 0 for every
     other handler.
 
+    ``bad_stamps`` counts what a handler dropped because no usable timestamp was
+    left: missing, unparseable, before 2000-01-01 or more than 5 minutes ahead of
+    the clock (``utils.timestamps.parse_timestamp``). Like ``filtered`` it is not
+    backpressure, so it is never part of ``drop_count``. The unit is what the
+    handler's ``_transform`` sees, not distinct rows: UW re-delivers each futures
+    print 2-11 times and the dedupe runs after ``_transform``, so one bad print
+    counts 2-11 on ``futures_trades``; every frame of a Periscope snapshot shares
+    one timestamp and a snapshot is about 17 frames, so one bad snapshot counts
+    about 17 on ``periscope``. A flow alert whose ``executed_at`` is bad but whose
+    ``end_time`` is good is saved by that fallback and is not counted. On
+    ``futures_blocks`` only a bad ``executed_at``, ``reported_at`` or ``quote_ts``
+    counts, not a bad ``price`` or ``trade_id``, and an absent one is stored as
+    NULL, not rejected. It is cumulative and stays 0 for a handler that never
+    rejects a stamp.
+
     The flush stats separate a slow Neon write, an exhausted pool and a blocked
     event loop when trades land late. ``flushes``, ``flush_rows`` and
     ``flush_seconds`` are cumulative: ``_safe_flush`` times each ``_flush`` call
@@ -126,6 +141,7 @@ class HandlerMetrics:
     dupes_dropped: int = 0
     single_copy: int = 0
     filtered: int = 0
+    bad_stamps: int = 0
     flushes: int = 0
     flush_rows: int = 0
     flush_seconds: float = 0.0
