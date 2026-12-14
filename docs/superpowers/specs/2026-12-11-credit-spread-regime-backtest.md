@@ -163,6 +163,7 @@ All times are CT.
   - **Unpaired (H1a, H2):** a stratified moving-block bootstrap. Within each group, resample 5-day blocks of that group's days in date order.
   - **Paired (H1b, H3):** form the per-day difference (put − call for H1b; managed − held for H3) and resample 5-day blocks of that one series in date order.
   - A group or paired series with fewer than 10 days gets no interval; it is marked "too few days".
+  - As built (2026-12-13, author ruling): the blocks wrap around, as a circular block bootstrap. Without the wrap, a block starts only at days 1 to n−4, so a group's first and last days land in one block against five for a middle day. On the small deep-negative groups, that pulled an interval's centre far from the mean difference whenever a big day sat at either end. The verdict rule doesn't read the interval.
 - **Sensitivity line** for each OOS comparison: the smallest difference in mean day P&L detectable at one-sided α = 0.05 and 80% power, labeled approximate.
   - **Unpaired:** a two-sample t approximation with the pooled SD of the two groups' day P&L.
   - **Paired:** a one-sample t approximation with the SD of the per-day differences. Under H3 the managed and held P&L share every trade up to the firing time, so this SD is far smaller than either series' own.
