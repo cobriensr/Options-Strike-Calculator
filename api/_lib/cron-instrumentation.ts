@@ -339,7 +339,14 @@ async function flushQuietly(jobName: string, timeoutMs: number): Promise<void> {
  * later, credited by Sentry to the wrong tick. So every check-in is either
  * (a) awaited BEFORE the response is written — the deterministic option,
  * used wherever this file writes the response — or (b) covered by a
- * `waitUntil` registration made BEFORE the response can be written.
+ * `waitUntil` registration made before the response is written, or after it
+ * but in the same synchronous turn. The runtime only learns the response is
+ * finished once this code yields at an `await`, so a registration made
+ * before the next `await` lands first. Only one caller relies on that
+ * second form: `withCronInstrumentation`'s end task, registered in its
+ * `finally` straight after the response write, with no `await` between the
+ * two. No `await` may be added there, and no other work may be handed off
+ * after a response.
  * Callers:
  *   - `startRunHealth` hands over the run's start-state write the moment an
  *     authenticated request arrives, before anything can respond;
@@ -348,8 +355,9 @@ async function flushQuietly(jobName: string, timeoutMs: number): Promise<void> {
  *     both landed (inner owns the response, so (a) is impossible there);
  *   - `withCronInstrumentation` hands over the run's end task (end-state
  *     write, the cron_health event, the flush) the moment the run settles,
- *     then awaits it: the response is written by then, so the hand-off is
- *     what keeps the instance alive for it;
+ *     then awaits it: the response is written by then, in the same
+ *     synchronous turn (rule (b)'s second form), so the hand-off is what
+ *     keeps the instance alive for it;
  *   - `sendIntentionalSkipCheckin` registers its delivery as the tail
  *     guard for a pair that outlives the skip budget;
  *   - the deadline alarm (`startRunHealth`) hands its work (the streak
@@ -521,13 +529,12 @@ async function sendIntentionalSkipCheckin(jobName: string): Promise<void> {
 
 /**
  * How long before the runtime's deadline the alarm fires. Operational knob:
- * it must exceed the alarm's own work (one streak INCR, at most 1.5 s on the
- * fail-fast Redis client, the capture, then ALARM_FLUSH_MS plus the flush's
- * network time), and only a run that finishes in its last ALARM_LEAD_MS
- * raises a false alarm. When that INCR fails, cron-state.ts flushes its
- * `cron.state_failed` count (2 s) before the capture, so on that path the
- * event is captured about 3.5 s in and the alarm's own flush may be cut short
- * by the deadline.
+ * it must exceed the alarm's own work, and only a run that finishes in its
+ * last ALARM_LEAD_MS raises a false alarm. That work is one streak INCR (one
+ * attempt on the fail-fast Redis client, so at most 1.5 s; on a failure
+ * `countCronFailure` only logs and counts, and leaves the flush to the
+ * alarm), the capture, then ALARM_FLUSH_MS (2 s): at most 3.5 s plus the
+ * flush's network time, inside the 5 s lead.
  */
 const ALARM_LEAD_MS = 5_000;
 
@@ -726,7 +733,9 @@ function startRunHealth(jobName: string, writesState: boolean): RunHealth {
   // files the failure the run had already recorded, if any (a run killed
   // inside the lead window would otherwise lose it, since a recorded failure
   // is filed only at the end), else `cron-deadline`. It waits for nothing
-  // else, so it fits inside ALARM_LEAD_MS.
+  // else: the count's one attempt (at most 1.5 s, no flush of its own on a
+  // failure) plus ALARM_FLUSH_MS is at most 3.5 s, inside ALARM_LEAD_MS.
+  // The flush here also carries a failed count's `cron.state_failed`.
   const fireAlarm = (): void => {
     const filed: RecordedFailure = failure ?? {
       kind: 'cron-deadline',
@@ -747,8 +756,11 @@ function startRunHealth(jobName: string, writesState: boolean): RunHealth {
 
   const runEndTask = async (): Promise<void> => {
     if (started) await started;
-    if (alarmWork) {
-      await alarmWork;
+    const fired = alarmWork;
+    if (fired) {
+      // Guarded although the alarm's work never rejects today: a rejection
+      // here would skip the end write and leave the marker behind.
+      await guardedWait(jobName, () => fired);
       await endState(failure ? 'counted' : 'ok');
     } else if (failure) {
       fileFailure(jobName, failure, await endState('failed'));
@@ -1067,13 +1079,17 @@ export interface WithCronInstrumentationOptions {
  *   5. Per-run state (`startRunHealth`). An authenticated request
  *      (`isCronAuthenticated`) writes its start state before anything else,
  *      `cronGuard` included, so a skip, a config failure and a full run each
- *      write one. When the run settles, on every exit, it runs one end task
- *      under `keepAlive`: the end-state write, then the run's `cron_health`
- *      event if it failed, then one flush. The function awaits that task
- *      once its response is written, so its promise settles after the event
- *      is filed; a throw that escapes with no response written is rethrown
- *      at once instead, and the task finishes under `keepAlive`. An
- *      unauthenticated request that `cronGuard` refuses gets none of this.
+ *      write one. When the run settles, on every exit, it runs exactly one
+ *      end task under `keepAlive`: the end-state write, then the run's
+ *      `cron_health` event if it failed, then one flush. The function awaits
+ *      that task once its response is written, so its promise settles after
+ *      the event is filed. A throw that escapes with no response written
+ *      (from `cronGuard`, an option callback, the `in_progress` POST or a
+ *      response write) is reported as a thrown error first
+ *      (`reportThrownError`), so the end counts it as a failure, then
+ *      rethrown at once; the task finishes under `keepAlive`. An
+ *      unauthenticated request that `cronGuard` refuses or throws on gets
+ *      none of this.
  *   6. One `cron_health` event per failed run, monitored job or not: a
  *      thrown error, a returned `status: 'error'`, a `cronGuard` rejection
  *      at 500 or above, or a run still going ALARM_LEAD_MS before its
@@ -1094,69 +1110,74 @@ export function withCronInstrumentation(
     req: VercelRequest,
     res: VercelResponse,
   ): Promise<void> {
+    const entryMs = Date.now();
     // The first thing an authenticated request does is write its start state
     // (the heartbeat the watchdog reads), before cronGuard can skip or refuse
     // it. An unauthenticated one writes nothing.
     const authenticated = isCronAuthenticated(req);
     const health = startRunHealth(jobName, authenticated);
 
-    // Forward only cronGuard's recognized options — narrows the public
-    // option surface and keeps wrapper-only options (errorPayload,
-    // errorStatus, dynamicTimeCheck) out of the guard call. Build the
-    // forwarded object incrementally so undefined keys don't show up in
-    // call assertions.
-    //
-    // `deferSkipResponse: true` makes cronGuard hand the skip back
-    // unwritten, so the skip check-in lands BEFORE the response (see
-    // keepAlive for why the order matters on Vercel).
-    const guardOpts: {
-      marketHours?: boolean;
-      timeCheck?: () => boolean;
-      requireApiKey?: boolean;
-      deferSkipResponse: true;
-    } = { deferSkipResponse: true };
-    if (opts.marketHours !== undefined)
-      guardOpts.marketHours = opts.marketHours;
-    if (opts.timeCheck !== undefined) guardOpts.timeCheck = opts.timeCheck;
-    if (opts.requireApiKey !== undefined)
-      guardOpts.requireApiKey = opts.requireApiKey;
-    const guard = cronGuard(req, res, guardOpts);
-    // Real auth/config failures (4xx/5xx): cronGuard already responded.
-    // NO check-in, so the missed-checkin signal still alerts on genuine
-    // outages. An unauthenticated request (cronGuard's 401, or a 405 without
-    // the bearer) gets nothing more. An authenticated one ends its state
-    // here: a config failure (>= 500; today an unset UW_API_KEY) is a failed
-    // end that files its cron_health event, since no run started that could;
-    // an authenticated 405 is a good end.
-    if (!guard) {
-      if (!authenticated) return;
-      if (res.statusCode >= 500) {
-        health.record(
-          'cron-guard-failed',
-          `Cron ${jobName} could not start: responded ${res.statusCode}`,
-          { status: res.statusCode },
-        );
-      }
-      const ended = health.end();
-      keepAlive(() => ended);
-      await ended;
-      return;
-    }
-
-    // From here the run is authenticated: cronGuard made the same bearer
-    // check (a run whose pre-check disagreed writes no state; see
-    // startRunHealth). Every exit, skips included, clears the deadline alarm
-    // and runs the end task, whose flush carries the run's budget metric and
-    // any capture: buffered metrics are otherwise lost when the instance
-    // freezes.
-    const startTimeMs = Date.now();
-    health.armAlarm(startTimeMs);
+    // Whether this exit closes the run: it does for every exit of an
+    // authenticated request, and of a run cronGuard let through. Only an
+    // unauthenticated request that cronGuard refuses, or throws on, leaves
+    // with no end task, no event and no waitUntil.
+    let ends = authenticated;
     // Every normal exit has written its response, so the end task is awaited
-    // after it. A throw that escapes the try (a throwing option callback, or
-    // a response write that throws) has not: Vercel answers 500 only once
-    // this promise rejects, so it must not wait for the end task.
+    // after it. A throw that escapes this try (cronGuard, a throwing option
+    // callback, the in_progress POST, or a response write that throws) has
+    // not: Vercel answers 500 only once this promise rejects, so it is
+    // reported, then rethrown without waiting for the end task.
     let escaped = false;
     try {
+      // Forward only cronGuard's recognized options — narrows the public
+      // option surface and keeps wrapper-only options (errorPayload,
+      // errorStatus, dynamicTimeCheck) out of the guard call. Build the
+      // forwarded object incrementally so undefined keys don't show up in
+      // call assertions.
+      //
+      // `deferSkipResponse: true` makes cronGuard hand the skip back
+      // unwritten, so the skip check-in lands BEFORE the response (see
+      // keepAlive for why the order matters on Vercel).
+      const guardOpts: {
+        marketHours?: boolean;
+        timeCheck?: () => boolean;
+        requireApiKey?: boolean;
+        deferSkipResponse: true;
+      } = { deferSkipResponse: true };
+      if (opts.marketHours !== undefined)
+        guardOpts.marketHours = opts.marketHours;
+      if (opts.timeCheck !== undefined) guardOpts.timeCheck = opts.timeCheck;
+      if (opts.requireApiKey !== undefined)
+        guardOpts.requireApiKey = opts.requireApiKey;
+      const guard = cronGuard(req, res, guardOpts);
+      // Real auth/config failures (4xx/5xx): cronGuard already responded.
+      // NO check-in, so the missed-checkin signal still alerts on genuine
+      // outages. An unauthenticated request (cronGuard's 401, or a 405
+      // without the bearer) gets nothing more. An authenticated one ends its
+      // state in the finally: a config failure (>= 500; today an unset
+      // UW_API_KEY) is a failed end that files its cron_health event, since
+      // no run started that could; an authenticated 405 is a good end.
+      if (!guard) {
+        if (authenticated && res.statusCode >= 500) {
+          health.record(
+            'cron-guard-failed',
+            `Cron ${jobName} could not start: responded ${res.statusCode}`,
+            { status: res.statusCode },
+          );
+        }
+        return;
+      }
+
+      // From here the run is authenticated: cronGuard made the same bearer
+      // check (a run whose pre-check disagreed writes no state; see
+      // startRunHealth). Every exit, skips included, clears the deadline
+      // alarm and runs the end task, whose flush carries the run's budget
+      // metric and any capture: buffered metrics are otherwise lost when the
+      // instance freezes.
+      ends = true;
+      const startTimeMs = Date.now();
+      health.armAlarm(startTimeMs);
+
       if ('respond' in guard) {
         // Intentional skip (e.g. outside market hours) → satisfy the tick
         // in Sentry first, then write the skip response.
@@ -1296,6 +1317,18 @@ export function withCronInstrumentation(
       } catch (err) {
         const durationMs = Date.now() - startTimeMs;
 
+        // Recorded first, before the error check-in below can wait up to its
+        // 5 s abort: a deadline alarm that fires during that wait then files
+        // this failure (its takeover) instead of cron-deadline. Guarded as a
+        // whole, so a throwing capture costs the run neither its check-in,
+        // its Axiom report nor its 500. A TransientDbError skips only the
+        // exception capture (see reportThrownError): the check-in, the Axiom
+        // report and the response below still say the run failed, because
+        // it did.
+        guardedReport(jobName, () => {
+          reportThrownError(jobName, err, durationMs, health);
+        });
+
         if (monitorConfig && checkInId && !terminalCheckInSent) {
           await sentryCheckInDirect({
             monitorSlug: jobName,
@@ -1304,11 +1337,6 @@ export function withCronInstrumentation(
             duration: durationMs / 1000,
           });
         }
-
-        // A TransientDbError skips only the exception capture (see
-        // reportThrownError): the check-in above, the Axiom report and the
-        // response below still say the run failed, because it did.
-        reportThrownError(jobName, err, durationMs, health);
 
         // reportCronRun never throws — it swallows errors internally — but
         // we still wrap defensively so a downstream rewrite can't break the
@@ -1343,11 +1371,26 @@ export function withCronInstrumentation(
       }
     } catch (err) {
       escaped = true;
+      // A run that is ending reports the escaped throw as a failed run before
+      // it is rethrown: the capture and log it is a bug in a wrapper option
+      // or a response write, so its stack is wanted, and the record makes the
+      // end count it. A failure recorded earlier (the handler's own throw,
+      // before a throwing errorPayload) is kept, since the first record wins.
+      if (ends) {
+        guardedReport(jobName, () => {
+          reportThrownError(jobName, err, Date.now() - entryMs, health);
+        });
+      }
       throw err;
     } finally {
-      const ended = health.end();
-      keepAlive(() => ended);
-      if (!escaped) await ended;
+      if (ends) {
+        // Handed off in the same synchronous turn as the response write that
+        // came before it (see keepAlive's rule (b)): no await may come
+        // between that write and this hand-off.
+        const ended = health.end();
+        keepAlive(() => ended);
+        if (!escaped) await ended;
+      }
     }
   };
 }
@@ -1367,7 +1410,9 @@ export function withCronInstrumentation(
  *   3. For a job with a SCHEDULE_MAP entry, send the `in_progress`
  *      check-in BEFORE the handler so missed-checkin detection fires when
  *      the function never executes. A job with no entry gets no check-ins,
- *      and everything else below.
+ *      and everything else below. A check-in payload that can't be built (a
+ *      bad SCHEDULE_MAP timezone) fails the run before the handler runs: it
+ *      is reported and rethrown as in 5, and the run still ends once.
  *   4. After the handler completes, look at `res.statusCode` to decide
  *      `ok` vs `error`. This is the deliberate trade-off: handlers that
  *      catch their own errors and respond 500 still get an `error`
@@ -1430,13 +1475,29 @@ export function withCronCheckin(
     // flush don't.
     const config = SCHEDULE_MAP[jobName];
     const startMs = Date.now();
-    const checkInId = config
-      ? await sentryCheckInDirect({
-          monitorSlug: jobName,
-          status: 'in_progress',
-          monitorConfig: config,
-        })
-      : null;
+    let checkInId: string | null;
+    try {
+      checkInId = config
+        ? await sentryCheckInDirect({
+            monitorSlug: jobName,
+            status: 'in_progress',
+            monitorConfig: config,
+          })
+        : null;
+    } catch (err) {
+      // sentryCheckInDirect swallows its network errors, but building the
+      // payload can throw (assertValidTimezone, on a bad SCHEDULE_MAP
+      // timezone). inner() has not run and nothing has responded, so this is
+      // a failed run like a throwing inner(): reported, ended once, and
+      // rethrown without waiting for the end task. No hold or alarm exists
+      // yet.
+      guardedReport(jobName, () => {
+        reportThrownError(jobName, err, Date.now() - startMs, health);
+      });
+      const ended = health.end();
+      keepAlive(() => ended);
+      throw err;
+    }
 
     // inner() owns the response and has normally already written it
     // (cronGuard's skip 200 included) by the time it settles, so awaiting
@@ -1447,11 +1508,16 @@ export function withCronCheckin(
     // with a waitUntil placeholder registered BEFORE inner() runs, settled
     // only once the completion POST (mapped jobs) and the run's end task
     // have both landed. Registering up front means nothing depends on when
-    // the runtime notices the response, or on inner() responding last. The
-    // hold ends at most 5 s (the POST's abort) after inner() settles, or
-    // when the end task does; an inner() that never settles holds the
-    // instance until the function's maxDuration, exactly as it would
-    // without us.
+    // the runtime notices the response, or on inner() responding last.
+    //
+    // Once inner() settles, the hold ends when both have: the completion
+    // POST within its 5 s abort, and the end task. The end task's worst case
+    // is an Upstash outage, about 16 s with cron-state.ts's constants (each
+    // command gives up after limiterRedis's 1.5 s): the start write, if it
+    // is still out, takes 3 attempts 250 ms apart (5 s) then its 2 s
+    // failure flush; the end write the same 7 s; then the end task's own
+    // 2 s flush. An inner() that never settles holds the instance until the
+    // function's maxDuration, exactly as it would without us.
     let releaseInstance!: () => void;
     keepAlive(
       () =>

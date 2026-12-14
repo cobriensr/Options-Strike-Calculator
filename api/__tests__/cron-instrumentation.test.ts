@@ -3592,7 +3592,10 @@ describe('per-run state and the cron.alert tag', () => {
         return null;
       });
       // 10:00 to 10:04 fail, and the third opens the incident; 10:41 is good;
-      // a lone failure at 11:00 between good runs; 14:00 starts again from 1.
+      // a lone failure at 11:00 between good runs; 14:00 starts again from 1;
+      // then a good run and three failures open a second incident, which only
+      // a reset streak can do (without the resets the streak would be 8 to 10
+      // there, and file none).
       const runs: Array<[RunEnd, 'open' | 'none' | null]> = [
         ['failed', 'none'],
         ['failed', 'none'],
@@ -3603,6 +3606,10 @@ describe('per-run state and the cron.alert tag', () => {
         ['failed', 'none'],
         ['good', null],
         ['failed', 'none'],
+        ['good', null],
+        ['failed', 'none'],
+        ['failed', 'none'],
+        ['failed', 'open'],
       ];
 
       const alerts: Array<string | null> = [];
@@ -3814,31 +3821,271 @@ describe('per-run state and the cron.alert tag', () => {
     expectOneCronHealth(w.job, e.kind, 'error', e.message, e.extra, 'none');
   });
 
-  it('withCronInstrumentation: a throw that escapes with no response written is not held up by the end task', async () => {
+  // ── A throw that escapes the wrapper's own steps ──
+
+  const ESCAPES: Array<{
+    escape: string;
+    job: string;
+    opts: WithCronInstrumentationOptions;
+    message: string;
+  }> = [
+    {
+      escape: 'a dynamicTimeCheck that throws',
+      job: 'monitored-job',
+      opts: {
+        dynamicTimeCheck: () => {
+          throw new Error('bad query');
+        },
+      },
+      message: 'bad query',
+    },
+    {
+      // assertValidTimezone, outside sentryCheckInDirect's own try.
+      escape: 'an in_progress check-in whose payload cannot be built',
+      job: 'bad-tz-job',
+      opts: {},
+      message: 'America/New_Yrok',
+    },
+  ];
+
+  it.each(ESCAPES.map((e) => [e.escape, e] as const))(
+    'withCronInstrumentation: %s is reported, rethrown at once and ends the run failed',
+    async (_escape, { job, opts, message }) => {
+      const started = deferred<undefined>();
+      vi.mocked(startCronRun).mockReturnValueOnce(started.promise);
+      vi.mocked(endCronRun).mockResolvedValueOnce(6);
+      vi.mocked(cronGuard).mockImplementation(realCronGuard);
+      const handler = vi.fn();
+
+      const run = withCronInstrumentation(job, handler, {
+        timeCheck: () => true,
+        requireApiKey: false,
+        ...opts,
+      })(authedCronReq(), mockResponse());
+
+      // Vercel answers 500 once this rejects, so it rejects at once, while
+      // the end task still waits for the start.
+      expect(await stateOf(run)).toBe('rejected');
+      const err = (await run.catch((e: unknown) => e)) as Error;
+      expect(err.message).toContain(message);
+      expect(handler).not.toHaveBeenCalled();
+      expect(endCronRun).not.toHaveBeenCalled();
+      // Reported before the rethrow: the stack is wanted.
+      expect(Sentry.captureException).toHaveBeenCalledWith(err);
+
+      started.resolve(undefined);
+      await Promise.all(waitUntilCalls);
+      // The end runs once, under waitUntil, and counts the throw, so an open
+      // incident is not reset by it (streak 6 here, past the threshold).
+      expect(endCronRun).toHaveBeenCalledTimes(1);
+      expect(endCronRun).toHaveBeenCalledWith(job, 'failed');
+      expectOneCronHealth(
+        job,
+        'cron-exception',
+        'error',
+        `Cron ${job} threw ${err.name}`,
+        { name: err.name, message: err.message },
+        'none',
+      );
+    },
+  );
+
+  it('withCronInstrumentation: a cronGuard that throws on an authenticated run is reported, rethrown at once and ends the run failed', async () => {
     const started = deferred<undefined>();
     vi.mocked(startCronRun).mockReturnValueOnce(started.promise);
-    vi.mocked(cronGuard).mockImplementation(realCronGuard);
+    const boom = new Error('guard exploded');
+    vi.mocked(cronGuard).mockImplementation(() => {
+      throw boom;
+    });
 
-    const run = withCronInstrumentation('monitored-job', vi.fn(), {
-      timeCheck: () => true,
-      requireApiKey: false,
-      dynamicTimeCheck: () => {
-        throw new Error('bad query');
-      },
-    })(authedCronReq(), mockResponse());
+    const run = withCronInstrumentation('monitored-job', vi.fn())(
+      authedCronReq(),
+      mockResponse(),
+    );
 
-    // Vercel answers 500 once this rejects, so it rejects at once, while the
-    // end task still waits for the start.
     expect(await stateOf(run)).toBe('rejected');
-    await expect(run).rejects.toThrow('bad query');
+    await expect(run).rejects.toBe(boom);
+    expect(startCronRun).toHaveBeenCalledTimes(1);
     expect(endCronRun).not.toHaveBeenCalled();
+    expect(Sentry.captureException).toHaveBeenCalledWith(boom);
 
     started.resolve(undefined);
     await Promise.all(waitUntilCalls);
-    // The end still runs, under waitUntil. The escaped throw records no
-    // failure, as in Phase 1b, so the end is a good one.
     expect(endCronRun).toHaveBeenCalledTimes(1);
-    expect(endCronRun).toHaveBeenCalledWith('monitored-job', 'ok');
+    expect(endCronRun).toHaveBeenCalledWith('monitored-job', 'failed');
+    expectOneCronHealth(
+      'monitored-job',
+      'cron-exception',
+      'error',
+      'Cron monitored-job threw Error',
+      { name: 'Error', message: 'guard exploded' },
+    );
+  });
+
+  it('withCronInstrumentation: a cronGuard that throws on an unauthenticated request writes no state and files nothing', async () => {
+    const boom = new Error('guard exploded');
+    vi.mocked(cronGuard).mockImplementation(() => {
+      throw boom;
+    });
+
+    await expect(
+      withCronInstrumentation('monitored-job', vi.fn())(
+        mockRequest({ method: 'GET' }),
+        mockResponse(),
+      ),
+    ).rejects.toBe(boom);
+    await drain();
+
+    expect(startCronRun).not.toHaveBeenCalled();
+    expect(endCronRun).not.toHaveBeenCalled();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(waitUntil).not.toHaveBeenCalled();
+  });
+
+  it('withCronInstrumentation: an errorPayload that throws after a handler throw files the handler’s event once and rethrows its own error', async () => {
+    vi.mocked(cronGuard).mockImplementation(realCronGuard);
+    const handlerErr = new Error('handler exploded');
+    const payloadErr = new TypeError('payload broke');
+
+    const run = withCronInstrumentation(
+      'monitored-job',
+      async () => {
+        throw handlerErr;
+      },
+      {
+        timeCheck: () => true,
+        requireApiKey: false,
+        errorPayload: () => {
+          throw payloadErr;
+        },
+      },
+    )(authedCronReq(), mockResponse());
+
+    await expect(run).rejects.toBe(payloadErr);
+    await Promise.all(waitUntilCalls);
+
+    // Both are captured; the first record, the handler's, is the event.
+    expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+    expect(Sentry.captureException).toHaveBeenNthCalledWith(1, handlerErr);
+    expect(Sentry.captureException).toHaveBeenNthCalledWith(2, payloadErr);
+    expectOneCronHealth(
+      'monitored-job',
+      'cron-exception',
+      'error',
+      'Cron monitored-job threw Error',
+      { name: 'Error', message: 'handler exploded' },
+    );
+    expect(endCronRun).toHaveBeenCalledTimes(1);
+    expect(endCronRun).toHaveBeenCalledWith('monitored-job', 'failed');
+  });
+
+  it('withCronCheckin: an in_progress check-in whose payload cannot be built is reported, rethrown before the handler runs and ends the run failed', async () => {
+    const inner = vi.fn();
+
+    const err = (await withCronCheckin('bad-tz-job', inner)(
+      authedCronReq(),
+      mockResponse(),
+    ).catch((e: unknown) => e)) as Error;
+    await Promise.all(waitUntilCalls);
+
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toContain('America/New_Yrok');
+    expect(inner).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(Sentry.captureException).toHaveBeenCalledWith(err);
+    expect(endCronRun).toHaveBeenCalledTimes(1);
+    expect(endCronRun).toHaveBeenCalledWith('bad-tz-job', 'failed');
+    expectOneCronHealth(
+      'bad-tz-job',
+      'cron-exception',
+      'error',
+      `Cron bad-tz-job threw ${err.name}`,
+      { name: err.name, message: err.message },
+    );
+    // The start, then the end task; no hold was registered.
+    expect(waitUntilCalls).toHaveLength(2);
+  });
+
+  it('withCronInstrumentation: a handler throw is recorded before its error check-in, so an alarm that fires during that check-in files it', async () => {
+    vi.useFakeTimers();
+    deadlineIn(60_000);
+    vi.mocked(cronGuard).mockImplementation(realCronGuard);
+    vi.mocked(countCronFailure).mockResolvedValueOnce(3);
+    // The error check-in hangs until its 5 s abort: from 52 s to 57 s, across
+    // the alarm at 55 s.
+    fetchMock.mockImplementation((url, init) =>
+      checkInStatus(init) === 'error'
+        ? hangUntilAborted(url, init)
+        : Promise.resolve(new Response('', { status: 202 })),
+    );
+    const res = mockResponse();
+
+    const run = withCronInstrumentation(
+      'monitored-job',
+      async () => {
+        await sleep(52_000);
+        throw new Error('handler exploded');
+      },
+      { timeCheck: () => true, requireApiKey: false },
+    )(authedCronReq(), res);
+    await vi.advanceTimersByTimeAsync(58_000);
+    await settleRun(run);
+
+    expect(countCronFailure).toHaveBeenCalledTimes(1);
+    expectOneCronHealth(
+      'monitored-job',
+      'cron-exception',
+      'error',
+      'Cron monitored-job threw Error',
+      { name: 'Error', message: 'handler exploded' },
+      'open',
+    );
+    expect(endCronRun).toHaveBeenCalledTimes(1);
+    expect(endCronRun).toHaveBeenCalledWith('monitored-job', 'counted');
+    expect(res._status).toBe(500);
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'monitored-job',
+      expect.objectContaining({ status: 'error' }),
+    );
+  });
+
+  it('withCronInstrumentation: a captureException that throws for a handler throw still sends the error check-in, the Axiom report and the 500, and files the event', async () => {
+    vi.mocked(cronGuard).mockImplementation(realCronGuard);
+    vi.mocked(Sentry.captureException).mockImplementationOnce(() => {
+      throw new TypeError('Sentry.captureException is not a function');
+    });
+    const res = mockResponse();
+
+    await withCronInstrumentation(
+      'monitored-job',
+      async () => {
+        throw new Error('handler exploded');
+      },
+      { timeCheck: () => true, requireApiKey: false },
+    )(authedCronReq(), res);
+
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({
+      job: 'monitored-job',
+      error: 'Internal error',
+    });
+    expect(getCheckInCalls().map((c) => c.body.status)).toEqual([
+      'in_progress',
+      'error',
+    ]);
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'monitored-job',
+      expect.objectContaining({ status: 'error' }),
+    );
+    expectOneCronHealth(
+      'monitored-job',
+      'cron-exception',
+      'error',
+      'Cron monitored-job threw Error',
+      { name: 'Error', message: 'handler exploded' },
+    );
+    expectReportingFailureLogged('monitored-job');
   });
 
   it('withCronCheckin: the hold is released only once the end task has settled, and the promise waits for it too', async () => {
@@ -3946,6 +4193,53 @@ describe('per-run state and the cron.alert tag', () => {
       expectOneCronHealth(w.job, e.kind, 'error', e.message, e.extra, 'open');
       expectReportingFailureLogged(w.job);
       expect(endCronRun).toHaveBeenCalledWith(w.job, 'failed');
+    },
+  );
+
+  const COUNT_FAULTS = {
+    'a countCronFailure that rejects': () => {
+      vi.mocked(countCronFailure).mockRejectedValueOnce(
+        new Error('countCronFailure rejected'),
+      );
+    },
+    'a countCronFailure that throws': () => {
+      vi.mocked(countCronFailure).mockImplementationOnce(() => {
+        throw new TypeError('countCronFailure exploded');
+      });
+    },
+  };
+
+  it.each(
+    stateWrapperNames.flatMap((name) =>
+      (Object.keys(COUNT_FAULTS) as Array<keyof typeof COUNT_FAULTS>).map(
+        (fault) => [name, fault] as const,
+      ),
+    ),
+  )(
+    '%s: %s still files the alarm’s cron-deadline open, logs a warning and lets the end run',
+    async (name, fault) => {
+      vi.useFakeTimers();
+      deadlineIn(60_000);
+      COUNT_FAULTS[fault]();
+      const w = STATE_WRAPPERS[name];
+
+      const { res, run } = w.start('good', () => sleep(58_000));
+      await vi.advanceTimersByTimeAsync(58_000);
+      await settleRun(run);
+
+      expect(countCronFailure).toHaveBeenCalledTimes(1);
+      expectOneCronHealth(
+        w.job,
+        'cron-deadline',
+        'error',
+        `Cron ${w.job} was still running 5 s before its time limit`,
+        {},
+        'open',
+      );
+      expectReportingFailureLogged(w.job);
+      expect(endCronRun).toHaveBeenCalledTimes(1);
+      expect(endCronRun).toHaveBeenCalledWith(w.job, 'ok');
+      expect(res._json).toMatchObject(w.body('good'));
     },
   );
 });
