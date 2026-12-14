@@ -34,7 +34,7 @@ from utils import (
     POST_CUT_COLUMNS,
     RETIRED_COLUMNS,
     filter_by_completeness,
-    flow_leans_up,
+    flow_hits,
     load_data,
     save_section_findings,
     section,
@@ -501,31 +501,6 @@ def charm_analysis(df: pd.DataFrame) -> None:
 # ── Analysis 4: Flow Agreement ───────────────────────────────
 
 
-def _flow_hits(df: pd.DataFrame, prefix: str) -> tuple[int, int] | None:
-    """(days the source's T1 call matched the settlement, days scored), or None.
-
-    A day's call is the sign of NCP - NPP (`flow_leans_up`), not of NCP alone:
-    the day is up when call buying beats put buying. A day is scored when it
-    has a call (neither premium missing, and the two not equal) and a
-    settlement direction; every other day is out of the denominator.
-
-    None when the source has no `<prefix>_ncp_t1` column (it is absent, so it
-    is skipped) or fewer than 5 days are scored. A frame that has the NCP
-    column but not the NPP column raises KeyError.
-    """
-    if f"{prefix}_ncp_t1" not in df.columns:
-        return None
-    leans_up = flow_leans_up(df, prefix, "t1")
-    direction = df["settlement_direction"]
-    scored = leans_up.notna() & direction.notna()
-    total = int(scored.sum())
-    if total < 5:
-        return None
-    actual_up = direction[scored] == "UP"
-    correct = int((leans_up[scored].astype(bool) == actual_up).sum())
-    return correct, total
-
-
 def flow_analysis(df: pd.DataFrame) -> None:
     section("4. FLOW SOURCE RELIABILITY")
     print("  Which flow sources actually predict settlement direction?\n")
@@ -546,7 +521,7 @@ def flow_analysis(df: pd.DataFrame) -> None:
 
     source_results = []
     for prefix, label in sources:
-        hits = _flow_hits(has_flow, prefix)
+        hits = flow_hits(has_flow, prefix)
         if hits is None:
             continue
         correct, total = hits
@@ -871,7 +846,7 @@ def key_findings(df: pd.DataFrame) -> None:
         useful = []
         anti = []
         for prefix, label in sources:
-            hits = _flow_hits(has_flow, prefix)
+            hits = flow_hits(has_flow, prefix)
             if hits is None:
                 continue
             correct, total = hits
@@ -918,7 +893,7 @@ def save_findings(df: pd.DataFrame) -> None:
             ("zero_dte", "0DTE Index"),
         ]
         for prefix, label in sources:
-            hits = _flow_hits(has_flow, prefix)
+            hits = flow_hits(has_flow, prefix)
             if hits is None:
                 continue
             correct, total = hits

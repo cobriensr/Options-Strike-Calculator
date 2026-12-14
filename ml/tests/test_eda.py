@@ -449,9 +449,9 @@ class TestFlowAnalysis:
     def test_missing_settlement_direction_raises(self, capsys):
         """Crashes with KeyError when settlement_direction is absent.
 
-        This is a known gap in eda.py: the per-source loop indexes
-        ``has_flow[[col, "settlement_direction"]]`` without checking
-        whether the column exists.
+        This is a known gap in eda.py: once a source's NCP column is present,
+        the scorer (``utils.flow_hits``) indexes ``df["settlement_direction"]``
+        without checking whether the column exists.
         """
         df = _make_eda_df()
         df = df.drop(columns=["settlement_direction"])

@@ -28,6 +28,7 @@ from utils import (
     NO_VIEW_LABEL,
     VOLATILITY_FEATURES,
     filter_by_completeness,
+    flow_hits,
     flow_leans_up,
     get_connection,
     load_data,
@@ -272,6 +273,96 @@ class TestFlowLeansUp:
         flow_leans_up(df, "spx", "t1")
 
         pd.testing.assert_frame_equal(df, before)
+
+
+# ── flow_hits ─────────────────────────────────────────────────
+
+
+def _hits_frame(ncp, npp, direction) -> pd.DataFrame:
+    """_flow_frame plus the day's settlement direction."""
+    df = _flow_frame(ncp, npp)
+    df["settlement_direction"] = direction
+    return df
+
+
+class TestFlowHits:
+    """(days the source's T1 call matched the settlement, days scored).
+
+    eda.py's three reports and visualize.py's flow plots all score through it,
+    so the plot and findings.json share one denominator rule.
+    """
+
+    def test_a_source_with_no_ncp_column_is_none(self):
+        df = _hits_frame([4.0] * 6, [1.0] * 6, ["UP"] * 6)
+
+        assert flow_hits(df.drop(columns=["spx_ncp_t1"]), "spx") is None
+        assert flow_hits(df.drop(columns=["spx_ncp_t1", "spx_npp_t1"]), "spx") is None
+
+    def test_an_absent_source_is_none_before_settlement_direction_is_read(self):
+        assert flow_hits(pd.DataFrame({"x": [1.0, 2.0]}), "spx") is None
+
+    def test_fewer_than_five_scored_days_is_none_whatever_the_row_count(self):
+        # 9 rows, 4 scored: 2 up and right, 2 down and right. The rest have no
+        # call (equal premium, a missing NCP, a missing NPP) or no settlement.
+        ncp = [4.0, 4.0, 4.0, 4.0, 3.0, np.nan, 4.0, 4.0, 5.0]
+        npp = [1.0, 1.0, 9.0, 9.0, 3.0, 1.0, np.nan, 1.0, 5.0]
+        direction = ["UP", "UP", "DOWN", "DOWN", "UP", "UP", "UP", None, "DOWN"]
+
+        assert flow_hits(_hits_frame(ncp, npp, direction), "spx") is None
+
+    def test_five_scored_days_is_enough(self):
+        ncp = [4.0] * 5 + [0.0, np.nan]
+        npp = [1.0] * 5 + [0.0, 1.0]
+        direction = ["UP"] * 7
+
+        assert flow_hits(_hits_frame(ncp, npp, direction), "spx") == (5, 5)
+
+    def test_counts_the_right_calls_over_the_scored_days_only(self):
+        # days 0-2   NCP 4, NPP 1: up, settled UP (right)
+        # days 3-4   NCP 100, NPP 300: down, settled DOWN (right; NCP alone
+        #            would call these up and be wrong)
+        # day 5      NCP 4, NPP 1: up, settled DOWN (wrong)
+        # day 6      NCP 0, NPP 0: no call (the NCP-alone rule called it down,
+        #            right on a DOWN day)
+        # day 7      NCP missing; day 8 NPP missing: no call
+        # day 9      up, but no settlement direction
+        ncp = [4.0] * 3 + [100.0] * 2 + [4.0, 0.0, np.nan, 4.0, 4.0]
+        npp = [1.0] * 3 + [300.0] * 2 + [1.0, 0.0, 1.0, np.nan, 1.0]
+        direction = ["UP"] * 3 + ["DOWN"] * 4 + ["UP", "UP", None]
+
+        hits = flow_hits(_hits_frame(ncp, npp, direction), "spx")
+
+        assert hits == (5, 6)
+        assert all(type(n) is int for n in hits)
+
+    def test_scores_the_t1_columns_only(self):
+        df = _hits_frame([4.0] * 5, [1.0] * 5, ["UP"] * 5)
+        df["spx_ncp_t2"] = -4.0
+        df["spx_npp_t2"] = 1.0
+
+        assert flow_hits(df, "spx") == (5, 5)
+
+    def test_reads_the_prefix_it_is_given(self):
+        df = _hits_frame([4.0] * 5, [1.0] * 5, ["UP"] * 5)
+        df["spy_etf_ncp_t1"] = -4.0
+        df["spy_etf_npp_t1"] = 1.0
+
+        assert flow_hits(df, "spx") == (5, 5)
+        assert flow_hits(df, "spy_etf") == (0, 5)
+
+    def test_an_ncp_column_without_its_npp_column_raises(self):
+        df = _hits_frame([4.0] * 6, [1.0] * 6, ["UP"] * 6).drop(columns=["spx_npp_t1"])
+
+        with pytest.raises(KeyError, match="spx_npp_t1"):
+            flow_hits(df, "spx")
+
+    def test_an_ncp_column_without_settlement_direction_raises(self):
+        df = _hits_frame([4.0] * 6, [1.0] * 6, ["UP"] * 6).drop(
+            columns=["settlement_direction"]
+        )
+
+        with pytest.raises(KeyError, match="settlement_direction"):
+            flow_hits(df, "spx")
 
 
 # ── load_env tests ─────────────────────────────────────────────

@@ -647,8 +647,10 @@ def flow_leans_up(df: pd.DataFrame, prefix: str, checkpoint: str) -> pd.Series:
     exactly 0. A day with <NA> leans neither way, so a caller leaves it out of
     its denominator.
 
-    Stated change: a zero difference used to count as a "down" call, because
-    `ncp > 0` is False at 0. It now counts for neither side.
+    Stated change: a zero NCP used to count as a "down" call (`ncp > 0` is
+    False at 0), and NCP equal to NPP was called on NCP's sign. Equal NCP and
+    NPP now count for neither side, and zero NCP with nonzero NPP is called on
+    NPP's sign.
 
     A missing NCP or NPP column raises KeyError. The frames come from
     `SELECT f.*` on training_features, so a missing column is a bug, not an
@@ -662,6 +664,31 @@ def flow_leans_up(df: pd.DataFrame, prefix: str, checkpoint: str) -> pd.Series:
     npp = df[f"{prefix}_npp_{checkpoint}"].astype(float)
     diff = ncp - npp
     return (diff > 0).astype("boolean").mask(diff.isna() | (diff == 0))
+
+
+def flow_hits(df: pd.DataFrame, prefix: str) -> tuple[int, int] | None:
+    """(days the source's T1 call matched the settlement, days scored), or None.
+
+    A day's call is the sign of NCP - NPP (`flow_leans_up`), not of NCP alone:
+    the day is up when call buying beats put buying. A day is scored when it
+    has a call (neither premium missing, and the two not equal) and a
+    settlement direction; every other day is out of the denominator.
+
+    None when the source has no `<prefix>_ncp_t1` column (it is absent, so it
+    is skipped) or fewer than 5 days are scored. A frame that has the NCP
+    column but not the NPP column raises KeyError.
+    """
+    if f"{prefix}_ncp_t1" not in df.columns:
+        return None
+    leans_up = flow_leans_up(df, prefix, "t1")
+    direction = df["settlement_direction"]
+    scored = leans_up.notna() & direction.notna()
+    total = int(scored.sum())
+    if total < 5:
+        return None
+    actual_up = direction[scored] == "UP"
+    correct = int((leans_up[scored].astype(bool) == actual_up).sum())
+    return correct, total
 
 
 # ── Formatting Helpers ──────────────────────────────────────
