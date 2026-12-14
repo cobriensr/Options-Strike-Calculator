@@ -118,6 +118,12 @@ PORT_DEEP_NEG = -0.15
 SETTLE_GAP_POINTS = 1.0  # spec open question 7: within a point of a short strike
 ALIGN_MOVE_POINTS = 1.0  # alignment sensitivity: rows moving more than this
 MIN_TRACKED_DAYS = 3  # the tracked report shows no values over fewer days
+# The day partitions the tracked report prints P&L by: the G buckets (sections
+# 1, 3 and 6 and the plots), the VIX1D terciles (section 2) and the trailing
+# buckets (section 11). A day in a group of fewer than MIN_TRACKED_DAYS days of
+# any of them is held out of every descriptive table, so no total less the
+# groups shown gives a day's own P&L.
+TRACKED_PARTITIONS = ("bucket", "v_tercile", "trailing_bucket")
 
 # ── Labels ──────────────────────────────────────────────────────────────────
 

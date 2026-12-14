@@ -172,6 +172,59 @@ def test_each_unsimulated_manifest_day_gets_the_reason_that_kept_it_out():
     ]
 
 
+# ── The tracked population ──────────────────────────────────────────────────
+
+
+def partition_frame(rows: list[tuple[str, str, str, str, str]]) -> pd.DataFrame:
+    """A day frame of (date, sample, G bucket, V tercile, trailing bucket)."""
+    columns = ["date", "sample", "bucket", "v_tercile", "trailing_bucket"]
+    return pd.DataFrame(rows, columns=columns).set_index("date")
+
+
+def test_held_out_days_leave_no_group_of_one_or_two_days_in_any_partition():
+    positive, mild = report_rules.POSITIVE, report_rules.MILD
+    missing, left_out = report_rules.MISSING, report_rules.LEFT_OUT
+    oos = [(f"o{i}", "OOS", positive, "low", positive) for i in range(6)]
+    oos += [(f"o{i}", "OOS", mild, "low", mild) for i in (6, 7)]
+    # o8 is the only OOS day in the high tercile: held out, it leaves the mild
+    # bucket two days, so o6 and o7 go too.
+    oos += [("o8", "OOS", mild, "high", mild)]
+    oos += [("o9", "OOS", missing, "low", missing)]  # the 1-day missing-G group
+    # IS: two middle-tercile days go; its three high days stay, though OOS has
+    # one more, since a group is counted within its sample.
+    ins = [(f"i{i}", "IS", positive, "middle", left_out) for i in (0, 1)]
+    ins += [(f"i{i}", "IS", positive, "high", left_out) for i in (2, 3, 4)]
+    days = partition_frame([*oos, *ins])
+    held = report_analysis.held_out_days(days)
+    assert sorted(held) == ["i0", "i1", "o6", "o7", "o8", "o9"]
+    kept = days.drop(held)
+    for column in report_rules.TRACKED_PARTITIONS:
+        sizes = kept.groupby(["sample", column]).size()
+        assert (sizes >= report_rules.MIN_TRACKED_DAYS).all(), column
+
+
+def test_held_out_days_are_none_when_every_group_has_three_days():
+    positive = report_rules.POSITIVE
+    days = partition_frame(
+        [(f"d{i}", "OOS", positive, "low", positive) for i in range(3)]
+    )
+    assert report_analysis.held_out_days(days).empty
+
+
+def test_the_tracked_view_drops_the_held_out_days_everywhere():
+    trades, day_features, manifest = study()
+    analysis = report_analysis.analyze(trades, day_features, manifest)
+    assert MISSING_G_DAY in analysis.held_out
+    view = report_analysis.tracked(analysis)
+    assert set(view.days.index) == set(analysis.days.index) - set(analysis.held_out)
+    assert not view.trades["date"].isin(analysis.held_out).any()
+    assert set(view.trades["date"]) == set(view.days.index)
+    # The tests keep their own days; the view is the same after a second pass.
+    assert view.results == analysis.results
+    again = report_analysis.tracked(view)
+    assert list(again.days.index) == list(view.days.index)
+
+
 # ── Descriptive helpers ─────────────────────────────────────────────────────
 
 

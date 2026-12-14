@@ -5,6 +5,7 @@ and the helpers the descriptive sections share.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 
 import numpy as np
@@ -23,6 +24,7 @@ from src.spread_regime.report_rules import (
     IS_SAMPLE,
     LEFT_OUT,
     MILD,
+    MIN_TRACKED_DAYS,
     MISSING,
     OOS_SAMPLE,
     PATH_POLICIES,
@@ -32,6 +34,7 @@ from src.spread_regime.report_rules import (
     SAMPLES,
     SETTLE_GAP_POINTS,
     TERCILE_PERCENTILES,
+    TRACKED_PARTITIONS,
     TRAILING_DAYS,
     V_HIGH,
     V_LOW,
@@ -143,6 +146,36 @@ class Analysis:
     q: dict[str, float]
     passes: dict[str, bool]
     verdicts: dict[str, str]
+    held_out: pd.Index  # the dates the tracked report's descriptive P&L leaves out
+
+
+def held_out_days(days: pd.DataFrame) -> pd.Index:
+    """The dates the tracked report's descriptive P&L leaves out: each sits, within
+    its sample, in a group of fewer than MIN_TRACKED_DAYS days of one of the
+    TRACKED_PARTITIONS. Otherwise a total over all days, less the groups shown,
+    would give that group's own P&L. Leaving a day out can shrink another
+    group under the floor, so it repeats until no group is."""
+    held = days.index[:0]
+    while True:
+        kept = days.drop(held)
+        small = kept.index[:0]
+        for column in TRACKED_PARTITIONS:
+            size = kept.groupby(["sample", column])[column].transform("size")
+            small = small.union(kept.index[size < MIN_TRACKED_DAYS])
+        if small.empty:
+            return held
+        held = held.union(small)
+
+
+def tracked(analysis: Analysis) -> Analysis:
+    """The analysis over the tracked population: every day and trade but the
+    held-out days. The descriptive tables, the headline, the win rates and the
+    plots read it; the tests keep their own days (`results` is unchanged)."""
+    return dataclasses.replace(
+        analysis,
+        trades=analysis.trades.loc[~analysis.trades["date"].isin(analysis.held_out)],
+        days=analysis.days.drop(analysis.held_out, errors="ignore"),
+    )
 
 
 def analyze(
@@ -197,6 +230,7 @@ def analyze(
         q,
         passes,
         verdicts,
+        held_out_days(days),
     )
 
 
