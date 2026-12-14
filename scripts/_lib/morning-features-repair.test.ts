@@ -55,7 +55,6 @@ import {
   NEW_COLUMNS,
   parseArgs,
   planRepair,
-  scopeLabel,
   storedText,
   USAGE,
   type DatePlan,
@@ -67,6 +66,7 @@ import {
   type Scope,
   type Values,
 } from './morning-features-repair.js';
+import { scopeLabel } from './repair-files.js';
 
 vi.mock('../../api/_lib/dark-pool-query.js', () => ({
   getDarkPoolLevels: vi.fn(),

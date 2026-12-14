@@ -44,7 +44,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 
 import {
   afterAll,
@@ -76,7 +76,6 @@ import {
   COLUMNS,
   WRITE_CHUNK,
   exitCodeOf,
-  exitCodeOfUndo,
   formatApplyReport,
   formatReport,
   formatUndoReport,
@@ -89,6 +88,7 @@ import {
   type RunOptions,
   type Values,
 } from './morning-features-repair.js';
+import { exitCodeOfUndo } from './repair-files.js';
 
 const DATABASE_URL = 'postgres://owner:pw-secret@ep-test.neon.tech/neondb';
 const DATABASE = 'ep-test.neon.tech/neondb';
@@ -1777,6 +1777,139 @@ describe('an undo', () => {
     await expect(runUndo({ file: bogus, apply: true })).rejects.toThrow(
       /is not a backup this script wrote/,
     );
+  });
+});
+
+// ── The paths it prints ─────────────────────────────────────────────────────
+
+describe('the files it names', () => {
+  // `--backup-dir plans` and `--plan plans/<file>`, run from `dir`: the files go
+  // to <dir>/plans, and every report and error says where, not "plans/...".
+  const where = { backupDir: 'plans' };
+  const typedPlan = (file: string): string => join('plans', basename(file));
+
+  it('names its plan and backup files by absolute path, a relative --backup-dir and --plan included', async () => {
+    await seedWorld();
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const { result, planFile } = await dryRun({ ...where, date: D2 });
+      const typed = typedPlan(planFile);
+      const checked = await runRepair(options({ ...where, planFile: typed }));
+      const applied = await runRepair(
+        options({ ...where, apply: true, planFile: typed }),
+      );
+
+      expect(isAbsolute(planFile)).toBe(true);
+      expect(planFile).toBe(join(dir, 'plans', basename(planFile)));
+      expect(readdirSync(join(dir, 'plans'))).toHaveLength(2);
+      expect(formatReport(result)).toContain(`Plan file: ${planFile}`);
+      // The check and the apply name the file they read by its absolute path,
+      // not as it was typed.
+      expect(checked.planFile).toBe(planFile);
+      expect(formatReport(checked)).toContain(`Plan file: ${planFile}`);
+      expect(applied.planFile).toBe(planFile);
+      expect(formatReport(applied)).toContain(`Plan file: ${planFile}`);
+      const backup = applied.backupFile ?? '';
+      expect(isAbsolute(backup)).toBe(true);
+      expect(dirname(backup)).toBe(join(dir, 'plans'));
+      expect(formatApplyReport(applied.applied!)).toContain(
+        `Backup: ${backup}`,
+      );
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
+  it('names a file by absolute path in every refusal, however it was typed', async () => {
+    await seedWorld();
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const every = await dryRun(where);
+      const one = await dryRun({ ...where, date: D2 });
+      const typed = typedPlan(one.planFile);
+
+      await expect(
+        runRepair(
+          options({
+            ...where,
+            apply: true,
+            planFile: typedPlan(every.planFile),
+          }),
+        ),
+      ).rejects.toThrow(`${every.planFile} covers more than one date (all)`);
+
+      // A stored date moves, so the plan is stale.
+      await db.query(
+        `UPDATE training_features SET pcr_max_10ct = 9.9999 WHERE date = '${D2}'`,
+      );
+      await expect(
+        runRepair(options({ ...where, apply: true, planFile: typed })),
+      ).rejects.toThrow(
+        `A fresh plan is not the plan in ${one.planFile}. Nothing was written.`,
+      );
+
+      const bogus = join(dir, 'bogus.json');
+      writeFileSync(bogus, '{"rows":[]}');
+      await expect(
+        runRepair(options({ ...where, planFile: 'bogus.json' })),
+      ).rejects.toThrow(`${bogus} is not a dry-run plan this script wrote`);
+      await expect(
+        runUndo({ file: 'bogus.json', apply: true }),
+      ).rejects.toThrow(`${bogus} is not a backup this script wrote`);
+
+      writeFileSync(
+        one.planFile,
+        JSON.stringify({
+          ...JSON.parse(readFileSync(one.planFile, 'utf8')),
+          database: OTHER_DATABASE,
+        }),
+      );
+      await expect(
+        runRepair(options({ ...where, apply: true, planFile: typed })),
+      ).rejects.toThrow(
+        `${one.planFile} was written for the database ${OTHER_DATABASE}`,
+      );
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
+  it('names the backup and the undo file by absolute path when a write fails, and when an undo is refused', async () => {
+    await seedWorld();
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const { planFile } = await dryRun({ ...where, date: D2 });
+      failWhen = (text) =>
+        /UPDATE training_features/.test(text)
+          ? new Error('connection reset by peer')
+          : null;
+
+      const failure = await runRepair(
+        options({ ...where, apply: true, planFile }),
+      ).catch((err: unknown) => err);
+
+      const name = readdirSync(join(dir, 'plans')).find((f) =>
+        f.startsWith('backup-'),
+      );
+      const backup = join(dir, 'plans', name ?? '');
+      expect((failure as Error).message).toContain(`Backup: ${backup}.`);
+      expect((failure as Error).message).toContain(
+        `--undo-file ${backup} --apply`,
+      );
+      failWhen = null;
+      writeFileSync(
+        backup,
+        JSON.stringify({
+          ...JSON.parse(readFileSync(backup, 'utf8')),
+          database: OTHER_DATABASE,
+        }),
+      );
+      await expect(
+        runUndo({ file: join('plans', name ?? ''), apply: false }),
+      ).rejects.toThrow(`${backup} was written for the database`);
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
   });
 });
 

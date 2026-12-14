@@ -49,7 +49,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 
 import {
   afterAll,
@@ -1801,6 +1801,125 @@ describe('undo', () => {
     await expect(
       runUndo({ file: join(backupDir, 'missing.json'), apply: true }),
     ).rejects.toThrow(/is not a backup this script wrote/);
+  });
+});
+
+// ── The paths it prints ─────────────────────────────────────────────────────
+
+describe('the files it names', () => {
+  // `--backup-dir plans` and `--plan plans/<file>`, run from `backupDir`: the
+  // files go to <backupDir>/plans, and every report and error says where, not
+  // "plans/...".
+  const where = { backupDir: 'plans' };
+  const typedPlan = (file: string | null): string =>
+    join('plans', basename(file ?? ''));
+  const plans = (): string => join(backupDir, 'plans');
+
+  it('names its plan and backup files by absolute path, a relative --backup-dir and --plan included', async () => {
+    vi.spyOn(process, 'cwd').mockReturnValue(backupDir);
+    try {
+      const planned = await dry({ ...where, date: '2026-05-22' });
+      const typed = typedPlan(planned.planFile);
+      const checked = await runRepair(options({ ...where, planFile: typed }));
+      const applied = await runRepair(
+        options({ ...where, apply: true, planFile: typed }),
+      );
+
+      const planFile = planned.planFile ?? '';
+      expect(isAbsolute(planFile)).toBe(true);
+      expect(planFile).toBe(join(plans(), basename(planFile)));
+      expect(readdirSync(plans())).toHaveLength(2);
+      expect(formatReport(planned)).toContain(`Plan file: ${planFile}`);
+      // The check and the apply name the file they read by its absolute path,
+      // not as it was typed.
+      expect(checked.planFile).toBe(planFile);
+      expect(formatReport(checked)).toContain(`Plan file: ${planFile}`);
+      expect(applied.planFile).toBe(planFile);
+      expect(formatReport(applied)).toContain(`Plan file: ${planFile}`);
+      const backup = applied.backupFile ?? '';
+      expect(isAbsolute(backup)).toBe(true);
+      expect(dirname(backup)).toBe(plans());
+      expect(formatReport(applied)).toContain(`Backup: ${backup}`);
+      expect(formatApplyReport(applied.applied!)).toContain(
+        `Backup: ${backup}`,
+      );
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
+  it('names a file by absolute path in every refusal, however it was typed', async () => {
+    vi.spyOn(process, 'cwd').mockReturnValue(backupDir);
+    try {
+      const every = await dry(where);
+      const one = await dry({ ...where, date: '2026-05-22' });
+      const typed = typedPlan(one.planFile);
+
+      await expect(
+        runRepair(
+          options({
+            ...where,
+            apply: true,
+            planFile: typedPlan(every.planFile),
+          }),
+        ),
+      ).rejects.toThrow(`${every.planFile} covers more than one date (all)`);
+
+      // A stored value moves, so the plan is stale.
+      await db.query(`UPDATE market_snapshots SET spx = 7000 WHERE id = 11`);
+      await expect(
+        runRepair(options({ ...where, apply: true, planFile: typed })),
+      ).rejects.toThrow(
+        `A fresh plan is not the plan in ${one.planFile}. Nothing was written.`,
+      );
+
+      const bogus = join(backupDir, 'bogus.json');
+      writeFileSync(bogus, '{"rows":[]}');
+      await expect(
+        runRepair(options({ ...where, planFile: 'bogus.json' })),
+      ).rejects.toThrow(`${bogus} is not a dry-run plan this script wrote`);
+      await expect(
+        runUndo({ file: 'bogus.json', apply: true }),
+      ).rejects.toThrow(`${bogus} is not a backup this script wrote`);
+
+      recordDatabase(one.planFile, 'ep-other.neon.tech/neondb');
+      await expect(
+        runRepair(options({ ...where, apply: true, planFile: typed })),
+      ).rejects.toThrow(
+        `${one.planFile} was written for the database ep-other.neon.tech/neondb`,
+      );
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
+  it('names the backup and the undo file by absolute path when a write fails, and when an undo is refused', async () => {
+    vi.spyOn(process, 'cwd').mockReturnValue(backupDir);
+    try {
+      const planned = await dry({ ...where, date: '2026-05-22' });
+      failWhen = (text) =>
+        /UPDATE training_features/.test(text)
+          ? new Error('connection lost')
+          : null;
+
+      const failure = await failureOf(
+        runRepair(
+          options({ ...where, apply: true, planFile: planned.planFile }),
+        ),
+      );
+
+      const name = readdirSync(plans()).find((f) => f.startsWith('backup-'));
+      const backup = join(plans(), name ?? '');
+      expect(failure.message).toContain(`Backup: ${backup}.`);
+      expect(failure.message).toContain(`--undo-file ${backup} --apply`);
+      failWhen = null;
+      recordDatabase(backup, 'ep-other.neon.tech/neondb');
+      await expect(
+        runUndo({ file: join('plans', name ?? ''), apply: false }),
+      ).rejects.toThrow(`${backup} was written for the database`);
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
   });
 });
 

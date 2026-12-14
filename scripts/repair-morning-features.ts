@@ -52,7 +52,6 @@ import { resolveEnvFile } from './_lib/anchor-backfill.js';
 import {
   USAGE,
   exitCodeOf,
-  exitCodeOfUndo,
   formatApplyReport,
   formatReport,
   formatUndoReport,
@@ -60,6 +59,7 @@ import {
   runRepair,
   runUndo,
 } from './_lib/morning-features-repair.js';
+import { exitCodeOfUndo } from './_lib/repair-files.js';
 
 /** The arguments, or null after an error: its message, then the usage, on stderr. */
 function readArgs(): ReturnType<typeof parseArgs> | null {

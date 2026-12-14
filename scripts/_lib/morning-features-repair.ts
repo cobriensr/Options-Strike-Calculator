@@ -77,8 +77,7 @@
  * `databaseOf` in db-host.ts) until a query on it has succeeded.
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { resolve } from 'node:path';
 import { z } from 'zod';
 
 import {
@@ -117,7 +116,18 @@ import { neonDateStr, neonIso } from '../../api/_lib/db-date.js';
 import { getDb, withDbRetry } from '../../api/_lib/db.js';
 import { priorTradingDay } from '../../src/data/marketHours.js';
 import { ctWallClockToUtcIso } from '../../src/utils/timezone.js';
-import { databaseOf, NO_DATABASE } from './db-host.js';
+import {
+  databaseOf,
+  requireSameDatabase,
+  requireUsableDatabase,
+} from './db-host.js';
+import {
+  DateText,
+  checkDate,
+  readFileAs,
+  scopeLabel,
+  writeNewFile,
+} from './repair-files.js';
 
 /** Where the plan and backup files go, relative to the working directory. */
 export const BACKUP_DIR = 'docs/tmp/morning-features-repair';
@@ -725,13 +735,6 @@ export interface Scope {
   until: string | null;
 }
 
-/** What the file names say about the run's reach: a date, a range or all. */
-export function scopeLabel(scope: Scope): string {
-  if (scope.date != null) return scope.date;
-  if (scope.since == null && scope.until == null) return 'all';
-  return `${scope.since ?? 'first'}..${scope.until ?? 'last'}`;
-}
-
 /**
  * Whether a scope reaches more than one date: not a single date (`--date`, or
  * `--since` and `--until` naming the same one). The scope a dry run was given
@@ -836,23 +839,6 @@ Options:
   --backup-dir <d>   where the plan and the backup go (default ${BACKUP_DIR})
   --env-file <path>  .env.local to load (default: the nearest one up the tree)
   --help, -h         print this and exit`;
-
-const IsoDate = /^\d{4}-\d{2}-\d{2}$/;
-
-function checkDate(flag: string, value: string | undefined): string {
-  if (value == null || value.startsWith('--')) {
-    throw new Error(`${flag} needs a value`);
-  }
-  const parsed = new Date(`${value}T00:00:00Z`);
-  if (
-    !IsoDate.test(value) ||
-    Number.isNaN(parsed.getTime()) ||
-    parsed.toISOString().slice(0, 10) !== value
-  ) {
-    throw new Error(`${flag} must be a real date, YYYY-MM-DD (got "${value}")`);
-  }
-  return value;
-}
 
 export function parseArgs(argv: readonly string[]): CliArgs {
   const args: CliArgs = {
@@ -1586,7 +1572,6 @@ async function commit(
 const ValuesSchema = z.strictObject(
   Object.fromEntries(COLUMNS.map((c) => [c.name, z.string().nullable()])),
 );
-const DateText = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 /** Typed as `Pin`, so a field added to it without one here fails the type-check. */
 const PinSchema: z.ZodType<Pin> = z.strictObject({
   vix: z.string().nullable(),
@@ -1638,75 +1623,6 @@ const BACKUP_NOTE =
   'Backup of the morning-features columns a repair replaced. `--undo-file <this file> --apply` restores them, each date only where it still holds the new values.';
 const PLAN_NOTE =
   "What a dry run would write. `--apply --plan <this file>` plans afresh over this file's scope and writes only if the file was written for this database and every date, the values it holds now, its new values and the inputs they stand on, is the same as here. A plan that covers more than one date also needs `--all`: apply one date first.";
-
-/**
- * A new JSON file, written with `wx`: a file already there is never
- * overwritten (a backup is the only record of an earlier run), and `flush` puts
- * it on disk before anything can need it.
- */
-function writeNewFile(
-  dir: string,
-  prefix: string,
-  scope: string,
-  payload: object,
-  now: Date,
-): string {
-  mkdirSync(dir, { recursive: true });
-  const stamp = now.toISOString().replaceAll(':', '-');
-  const file = join(dir, `${prefix}-${scope}-${stamp}.json`);
-  try {
-    writeFileSync(file, JSON.stringify(payload), { flag: 'wx', flush: true });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(
-        `Refusing to overwrite ${file}. Nothing was written to the database.`,
-        { cause: err },
-      );
-    }
-    throw err;
-  }
-  return file;
-}
-
-/** Read a JSON file this script wrote, or say it is not one. */
-function readFileAs<T>(file: string, schema: z.ZodType<T>, what: string): T {
-  try {
-    return schema.parse(JSON.parse(readFileSync(file, 'utf8')));
-  } catch (err) {
-    const why = err instanceof Error ? err.message : String(err);
-    throw new Error(`${file} is not a ${what} this script wrote: ${why}`, {
-      cause: err,
-    });
-  }
-}
-
-/**
- * Refuse a file written for another database than DATABASE_URL names, before
- * any connection. The message carries the name the file recorded and never the
- * one derived from DATABASE_URL, which no query has confirmed yet. A file that
- * records no usable name, or a DATABASE_URL that gives none, never matches.
- */
-function requireSameDatabase(file: string, recorded: string): void {
-  if (recorded === NO_DATABASE) {
-    throw new Error(
-      `${file} records no usable database name, so it cannot be matched to DATABASE_URL. Nothing was written.`,
-    );
-  }
-  if (databaseOf(process.env.DATABASE_URL) !== recorded) {
-    throw new Error(
-      `${file} was written for the database ${recorded}, and DATABASE_URL names a different database or is not a usable URL. Nothing was written.`,
-    );
-  }
-}
-
-/** Refuse a dry run, before `getDb()`, when DATABASE_URL names no usable database. */
-function requireUsableDatabase(): void {
-  if (databaseOf(process.env.DATABASE_URL) === NO_DATABASE) {
-    throw new Error(
-      'DATABASE_URL is missing or is not a usable database URL. Nothing was read or written.',
-    );
-  }
-}
 
 // ── Run ─────────────────────────────────────────────────────────────────────
 
@@ -1771,12 +1687,15 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
       'Refusing to apply without --plan <dry-run file>: the dry run names what will be written.',
     );
   }
+  // The plan is named by its absolute path in every message and result,
+  // however it was typed.
+  const planPath = opts.planFile == null ? null : resolve(opts.planFile);
   const review =
-    opts.planFile == null
+    planPath == null
       ? null
       : {
-          file: opts.planFile,
-          plan: readFileAs(opts.planFile, PlanSchema, 'dry-run plan'),
+          file: planPath,
+          plan: readFileAs(planPath, PlanSchema, 'dry-run plan'),
         };
   if (review == null) requireUsableDatabase();
   else requireSameDatabase(review.file, review.plan.database);
@@ -1952,13 +1871,6 @@ export async function runUndo(opts: {
       .filter((r) => !moved.has(r.date))
       .map((r) => r.date),
   };
-}
-
-export function exitCodeOfUndo(result: UndoResult): 0 | 1 {
-  return result.apply &&
-    (result.changedSince.length > 0 || result.restored < result.rows)
-    ? 1
-    : 0;
 }
 
 export function formatApplyReport(applied: ApplyResult): string {
