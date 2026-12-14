@@ -107,7 +107,8 @@ def _report_stamps(reported: _Reported, today: date) -> None:
         rejected_that_day = total - record.baseline
         if _stamp_alarm_due(rejected_that_day, record.alarmed):
             # No ``params``: the handler name stays in the message text so each
-            # handler is its own Sentry issue, with its own workflow throttle.
+            # handler is its own Sentry issue (a workflow's action interval applies
+            # per issue).
             capture_message(
                 f"uw-stream {name} rejected timestamps",
                 level="warning",

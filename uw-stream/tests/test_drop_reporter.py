@@ -1,9 +1,12 @@
-"""Tests for the 60 s backpressure drop reporter.
+"""Tests for the 60 s drop reporter: backpressure drops, lost rows and the stamp alarm.
 
 The handler queues and the receive queue count every payload they evict, but
 those counters were only visible on /metrics, so a stalled Neon could shed
 rows for hours with nothing in Sentry. ``run_drop_reporter`` sends the drops
-since its last report, once per queue per interval.
+since its last report, once per queue per interval. The same pass also sends the
+stamp alarm, one email per handler per ET day once its ``bad_stamps`` reach the
+threshold; its tests (the last section) script the ET date with the ``clock``
+fixture, which replaces ``drop_reporter.datetime``.
 
 The loop is ``while True: await asyncio.sleep(...)``. Each test replaces
 asyncio.sleep with a scripted stand-in (the pattern in
@@ -381,14 +384,15 @@ def test_the_alarm_threshold_is_ten_rows_a_day():
 
 async def test_rejections_before_the_first_pass_count_toward_the_boot_day(monkeypatch, clock):
     # The counters start at 0 with the process, so the boot baseline is 0: the 10
-    # rejected before the first pass alarm at that pass, not a pass later.
+    # rejected before the first pass alarm at that pass, not a pass later, and all
+    # 10 are both the day's count and what came in since the (nonexistent) last pass.
     capture = _CaptureSpy()
-    after_first_pass: list[int] = []
+    after_first_pass: list[list[tuple[str, dict]]] = []
     _run_script(
         monkeypatch,
         [
             _rejects("net_flow", 10),
-            lambda _s: after_first_pass.append(len(_stamp_events(capture))),
+            lambda _s: after_first_pass.append(list(_stamp_events(capture))),
         ],
         capture,
     )
@@ -396,7 +400,15 @@ async def test_rejections_before_the_first_pass_count_toward_the_boot_day(monkey
     with pytest.raises(asyncio.CancelledError):
         await run_drop_reporter()
 
-    assert after_first_pass == [1]
+    assert len(after_first_pass) == 1
+    assert [e[1]["context"] for e in after_first_pass[0]] == [
+        {
+            "day": "2026-12-14",
+            "rejected_that_day": 10,
+            "rejected_since_last_pass": 10,
+            "rejected_total": 10,
+        }
+    ]
     assert len(_stamp_events(capture)) == 1
 
 
