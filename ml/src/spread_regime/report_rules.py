@@ -29,9 +29,11 @@ rulings folded in.
               raw p only.
   Effect      the difference in mean day P&L, A - B (paired: the mean of the
               differences), with a 90% percentile interval from 10,000 resamples
-              of 5-day moving blocks in date order (seed 20261211): ceil(n/5)
-              blocks, each starting at any of the first n - 4 days, joined and
-              cut to n. Under 10 days in a group or a paired series: no interval.
+              of 5-day circular blocks in date order (seed 20261211), each group
+              on its own: ceil(n/5) blocks, each starting on any of the n days
+              and wrapping from the last day to the first, joined and cut to n.
+              Every day carries the same weight. Under 10 days in a group or a
+              paired series: no interval.
   Sensitivity the smallest mean difference detectable at one-sided alpha 0.05 and
               80% power: `tt_ind_solve_power` x the pooled SD (unpaired),
               `tt_solve_power` x the SD of the differences (paired). Approximate.

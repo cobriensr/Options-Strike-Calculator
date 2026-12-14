@@ -335,7 +335,7 @@ def _hypotheses(analysis: Analysis) -> list[str]:
         "Hold to 14:30 at mid, net; H3 pairs the managed put spread with the held "
         f"one. OOS is the headline; IS ({IS_SAMPLE.label}) is beside it. Mean "
         "difference = mean(A) − mean(B) in $/day (paired: the mean per-day "
-        f"difference); the interval is a {INTERVAL_PCT:g}% moving-block bootstrap "
+        f"difference); the interval is a {INTERVAL_PCT:g}% circular-block bootstrap "
         f"({RESAMPLES:,} resamples, {BLOCK_DAYS}-day blocks, seed {SEED}). "
         f"BH runs over the four OOS p-values at q = {BH_Q:.2f}; IS shows raw p only.",
         "",
@@ -418,13 +418,13 @@ def _bootstrap_check(analysis: Analysis) -> list[str]:
     """Each interval's resampled centre beside its mean difference."""
     lines = [
         "",
-        "Bootstrap check. A block starts at any of the first n − 4 days of a "
-        "group in date order, so a day among the first or last four sits in fewer "
-        "blocks than a middle day (the first and last day in one start each, a "
-        "middle day in five). A large day near either end of a small group then "
-        "weighs less in the resamples than in the mean, and the interval sits off "
-        "the mean difference. The resampled centre (the mean of the resampled "
-        "differences) shows where that happens:",
+        "Bootstrap check. Each group (or paired series) is resampled on its own, "
+        f"in date order, in {BLOCK_DAYS}-day blocks that may start on any of its "
+        "days; a block that runs past the last day wraps to its first. Every day "
+        f"then sits in {BLOCK_DAYS} possible blocks and carries the same weight in "
+        "the resamples as in the mean, so the resampled centre (the mean of the "
+        "resampled differences) matches the mean difference up to resampling "
+        "noise:",
         "",
     ]
     for key in HYPOTHESES:

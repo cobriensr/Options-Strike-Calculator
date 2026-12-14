@@ -111,7 +111,12 @@ def test_the_tracked_report_names_the_setup_and_every_hypothesis():
         "Worked example",
         "Bootstrap check",
         "centre",
+        "90% circular-block bootstrap",
+        "wraps to its first",
     ):
         assert needed in text, needed
     for key in report_stats.HYPOTHESES:
         assert f"| {key} |" in text, key
+    # The circular blocks weight every day alike: no edge effect to explain.
+    for gone in ("moving-block", "n − 4", "fewer blocks"):
+        assert gone not in text, gone

@@ -36,20 +36,52 @@ def ordered_series(n: int, seed: int = 3) -> pd.Series:
     return series.sample(frac=1.0, random_state=seed)
 
 
-def test_blocks_are_contiguous_runs_of_five_days_in_date_order():
+def test_blocks_are_runs_of_five_days_in_date_order_that_wrap_past_the_end():
     n = 23
     resamples = report_stats.block_resamples(
         ordered_series(n), np.random.default_rng(report_rules.SEED)
     )
     assert resamples.shape == (report_rules.RESAMPLES, n)
     starts = set()
+    wrapped = 0
     for row in resamples[:500]:
         for first in range(0, n, report_rules.BLOCK_DAYS):
             block = row[first : first + report_rules.BLOCK_DAYS]
-            assert np.all(np.diff(block) == 1.0)
-            starts.add(int(block[0]))
-    # A block can start at any of the first n - 4 days, and at no later one.
-    assert starts == set(range(n - report_rules.BLOCK_DAYS + 1))
+            start = int(block[0])
+            # Consecutive days, the last day followed by the first.
+            assert block.tolist() == [(start + k) % n for k in range(len(block))]
+            starts.add(start)
+            wrapped += start + len(block) > n
+    # A block can start on any day, the last four included.
+    assert starts == set(range(n))
+    assert wrapped > 0
+
+
+def test_a_block_starting_near_the_end_wraps_to_the_start_pinned_by_seed():
+    # n = 7: two blocks a resample, cut to 7. These rows follow from
+    # default_rng(20261211).integers(0, 7, size=(10_000, 2)): starts (0, 2),
+    # (6, 1) and (6, 6).
+    resamples = report_stats.block_resamples(
+        ordered_series(7), np.random.default_rng(report_rules.SEED)
+    )
+    assert resamples[:3].tolist() == [
+        [0, 1, 2, 3, 4, 2, 3],
+        [6, 0, 1, 2, 3, 1, 2],
+        [6, 0, 1, 2, 3, 6, 0],
+    ]
+
+
+def test_every_day_has_the_same_expected_weight_in_the_resamples():
+    # Each of the n days should appear RESAMPLES times in all, give or take
+    # noise (about 1% here): the first and last days as often as a middle one.
+    n = 23
+    resamples = report_stats.block_resamples(
+        ordered_series(n), np.random.default_rng(report_rules.SEED)
+    )
+    counts = np.bincount(resamples.astype(int).ravel(), minlength=n)
+    assert counts == pytest.approx(
+        np.full(n, report_rules.RESAMPLES, dtype=float), rel=0.05
+    )
 
 
 def test_the_same_seed_gives_the_same_interval():

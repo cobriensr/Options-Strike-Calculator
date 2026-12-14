@@ -1,4 +1,4 @@
-"""The spread-regime report's statistics: the moving-block bootstrap, the
+"""The spread-regime report's statistics: the circular-block bootstrap, the
 sensitivity line, the four hypotheses' tests, Benjamini-Hochberg and the verdict.
 
 The rules they follow are in report_rules.py.
@@ -42,18 +42,19 @@ from src.spread_regime.simulate import HOLD_1430
 
 
 def block_resamples(series: pd.Series, rng: np.random.Generator) -> np.ndarray:
-    """`RESAMPLES` moving-block resamples of `series` in date (index) order.
+    """`RESAMPLES` circular-block resamples of `series` in date (index) order.
 
-    Each draws ceil(n / 5) blocks of 5 consecutive days, each starting at any of
-    the first n - 4 days, joins them and cuts the result to n. Shape
-    (RESAMPLES, n). Needs n >= 5.
+    Each draws ceil(n / 5) blocks of 5 consecutive days, each starting on any of
+    the n days; a block that runs past the last day wraps to the first. The
+    blocks are joined and cut to n. With the wrap every day sits in five
+    possible blocks, so each carries the same weight. Shape (RESAMPLES, n).
     """
     values = series.sort_index().to_numpy(dtype=float)
     n = len(values)
     blocks = math.ceil(n / BLOCK_DAYS)
-    starts = rng.integers(0, n - BLOCK_DAYS + 1, size=(RESAMPLES, blocks))
-    index = (starts[:, :, None] + np.arange(BLOCK_DAYS)).reshape(RESAMPLES, -1)
-    return values[index[:, :n]]
+    starts = rng.integers(0, n, size=(RESAMPLES, blocks))
+    index = (starts[:, :, None] + np.arange(BLOCK_DAYS)) % n
+    return values[index.reshape(RESAMPLES, -1)[:, :n]]
 
 
 def _interval(means: np.ndarray) -> tuple[float, float]:
