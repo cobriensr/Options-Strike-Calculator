@@ -1,5 +1,5 @@
 ---
-status: Approved (owner, 2026-12-12); Phase 1a built 2026-12-13 (@vercel/functions 3.13.0; the cli-config zod override and Dependabot ignore removed with it); Phase 1b built 2026-12-13 (rule 3176627 filtered first, owner OK); 1c next
+status: Approved (owner, 2026-12-12); Phase 1a built 2026-12-13 (@vercel/functions 3.13.0; the cli-config zod override and Dependabot ignore removed with it); Phase 1b built 2026-12-13 (rule 3176627 filtered first, owner OK); Phase 1c built 2026-12-13 (pushed eeec86899; a preview showed vercel.json loads in a deployed cron; first production runs of both wrappers checked in ok, with cron.state_failed at 0); 1d next (settle open questions 5 and 6 first)
 date: 2026-12-12
 supersedes-in-part: docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md (owner decision 1 and the "entry or exemption" coverage rule)
 ---
