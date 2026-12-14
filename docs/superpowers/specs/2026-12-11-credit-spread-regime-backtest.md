@@ -125,11 +125,11 @@ All times are CT.
 - **mild negative:** in between.
 - The report states how many OOS days fall in each bucket.
 
-**R, mostly red (known at 11:00; splits the 11:00 entry and drives H3).**
+**R, mostly red (known at 11:00; drives H3, where a fire closes the open put spreads at 11:00 and skips the 11:00 put entry; no table of its own).**
 - **Candles:** the five regular 30-minute candles 08:30–11:00 (floor-aligned, as `countCandles` takes `ctMin < 660`), from SPXW `underlying_price`. A candle's open is its first print and its close is its last.
 - **Fires when:** at most 1 is green and at least 4 are red. As built (2026-12-12): R is missing when fewer than 5 candles hold a spot print (one built day: the tape has no spot for most of its first hour).
 
-**I, put IV break (a break in minute m is known at m+1:00; splits entries after it and drives H3).**
+**I, put IV break (a break in minute m is known at m+1:00; drives H3, where a fire closes the open put spreads then and skips the put entries after it; no table of its own).**
 - **The rule** (`ivBreak` with `IVBREAK_*` in `REGIME_0DTE`): the reference high is the largest per-minute value over minutes 08:30–10:00 inclusive. The break is the first minute in 10:00–12:30 whose value exceeds 1.02 × that.
 - **The series** (approximates the live panel, which uses Schwab mid IV from `strike_iv_snapshots`): the value for minute m is the median `implied_volatility` of SPXW 0DTE put trades in [m:00, m+1:00) at strikes within ±5 points of spot, keeping 0 < IV < 3. A minute with no such trade carries the previous value forward for up to 5 minutes; beyond that, those minutes are missing and can't fire.
 - **Missing for the day** when the reference window 08:30–10:00 has no value at all.
