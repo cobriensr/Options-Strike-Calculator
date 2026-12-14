@@ -67,6 +67,11 @@ const ACCOUNT_HASH = fake('account-hash');
 const REFERER_TOKEN = fake('referer-token');
 const FORWARDED_AUTH = fake('forwarded-authorization');
 const QUERY_BYPASS = fake('query-bypass');
+// Query secrets on the loopback request, which reaches the SDK as a real
+// incoming request instead of a hand-built `normalizedRequest`.
+const LOOPBACK_CODE = fake('loopback-code');
+const LOOPBACK_STATE = fake('loopback-state');
+const LOOPBACK_TOKEN = fake('loopback-token');
 const FAKE_SECRETS = [
   OWNER,
   GUEST,
@@ -90,6 +95,9 @@ const FAKE_SECRETS = [
   REFERER_TOKEN,
   FORWARDED_AUTH,
   QUERY_BYPASS,
+  LOOPBACK_CODE,
+  LOOPBACK_STATE,
+  LOOPBACK_TOKEN,
 ];
 
 // A page URL the client sends as its referer, with a secret query parameter.
@@ -144,6 +152,8 @@ const READABLE_ACCOUNT_PATH = '/trader/v1/accounts/[Filtered]/orders';
 const HARMLESS_MARKER = 'harmless-marker-value';
 // The harmless parameter that must stay readable in a redacted URL.
 const READABLE_PARAM = 'from=2026-01-01';
+// The harmless parameter on the loopback request's query.
+const LOOPBACK_READABLE_PARAM = 'date=2026-01-01';
 
 type SentryModule = typeof import('../_lib/sentry.js');
 let Sentry: SentryModule['Sentry'];
@@ -302,8 +312,12 @@ describe('Sentry scrub through the real SDK', () => {
 
   // A real loopback server, so the SDK's own http integration sees a real
   // request. The handler reads the body the way a Vercel handler does
-  // (`req.on('data')`), which is the path the SDK taps to capture it.
-  it('does not capture the incoming request body at the source', async () => {
+  // (`req.on('data')`), which is the path the SDK taps to capture it. The URL
+  // carries credential query parameters, so the same request shows which URL
+  // keys the SDK sets on a real `http.server` span (`url.full`, `http.url`,
+  // `http.target`, `http.query`, and `request.url` / `request.query_string` on
+  // the event) and that the scrub covers each of them.
+  it('keeps the request body and the query credentials of a real incoming request out of the envelopes', async () => {
     sentEnvelopes.length = 0;
 
     let finished: () => void = () => {};
@@ -323,11 +337,14 @@ describe('Sentry scrub through the real SDK', () => {
     });
     try {
       const { port } = server.address() as AddressInfo;
-      const response = await fetch(`http://127.0.0.1:${port}/api/thing`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ key: SOURCE_BODY_KEY }),
-      });
+      const response = await fetch(
+        `http://127.0.0.1:${port}/api/thing?code=${LOOPBACK_CODE}&state=${LOOPBACK_STATE}&token=${LOOPBACK_TOKEN}&${LOOPBACK_READABLE_PARAM}`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ key: SOURCE_BODY_KEY }),
+        },
+      );
       await response.text();
       await responded;
     } finally {
@@ -335,6 +352,16 @@ describe('Sentry scrub through the real SDK', () => {
       await new Promise((resolve) => server.close(resolve));
     }
     await Sentry.flush(2000);
+    // The server span ends after the response is sent, so its transaction can
+    // land after the flush above. Without it the leak check below would pass
+    // with nothing to check.
+    const requestTransactions = () =>
+      sentEnvelopes.filter(
+        (e) => e.includes('"type":"transaction"') && e.includes('/api/thing'),
+      );
+    await vi.waitFor(() => expect(requestTransactions()).toHaveLength(1), {
+      timeout: 2000,
+    });
 
     const errors = sentEnvelopes.filter((e) => e.includes('body probe'));
     expect(errors).toHaveLength(1);
@@ -349,5 +376,11 @@ describe('Sentry scrub through the real SDK', () => {
     expect(event?.request?.data).toBeUndefined();
     expectNoFakeSecret(sentEnvelopes);
     expect(sentEnvelopes.join('\n')).not.toContain('http.request.body.data');
+    // The query credentials are filtered in the transaction's span data and
+    // request and in the error's request, and the harmless parameter stays
+    // readable, so the scrub did not blank the whole query.
+    const scrubbedQuery = `code=[Filtered]&state=[Filtered]&token=[Filtered]&${LOOPBACK_READABLE_PARAM}`;
+    expect(requestTransactions()[0]).toContain(scrubbedQuery);
+    expect(errors[0]).toContain(scrubbedQuery);
   });
 });
