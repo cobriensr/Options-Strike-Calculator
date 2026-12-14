@@ -16,6 +16,10 @@ differ, so an edit to one has to go to the other. A holiday that is in neither
 list reads as a trading day, and the alert would fire once for it: the TS file's
 own test forces a yearly update, and the parity test carries it here.
 
+``session_bounds`` gives the regular session itself for one date, from the same
+two collections: the 09:30 ET open and the close, as UTC instants. It is for the
+rollups that sum a day's ticks, which need to know where a session begins and ends.
+
 Pure: no I/O, no state. A date in both lists counts as closed, as ``isHalfDay``
 treats it in TypeScript.
 """
@@ -23,12 +27,14 @@ treats it in TypeScript.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from types import MappingProxyType
 from zoneinfo import ZoneInfo
 
 _ET = ZoneInfo("America/New_York")
 
+# The regular session opens at this ET time.
+_SESSION_OPEN_ET = time(9, 30)
 # Trades are expected from this ET time on, one minute after the open.
 _WINDOW_OPEN_ET = time(9, 31)
 # The window ends this long before the close.
@@ -112,3 +118,20 @@ def in_trade_window(now_utc: datetime) -> bool:
     close_hour = EARLY_CLOSE_DATES.get(day, _FULL_DAY_CLOSE_HOUR_ET)
     close = et.replace(hour=close_hour, minute=0, second=0, microsecond=0)
     return et.time() >= _WINDOW_OPEN_ET and et < close - _CLOSE_MARGIN
+
+
+def session_bounds(day: date) -> tuple[datetime, datetime] | None:
+    """The regular session of ``day``, an ET calendar date, as (open, close) in UTC.
+
+    The open is 09:30 ET and the close 16:00 ET, or the hour in
+    ``EARLY_CLOSE_DATES`` on a half day. None on a weekend or a date in
+    ``MARKET_CLOSED_DATES``. Both instants are UTC-aware, built from Eastern wall
+    clock times, so daylight saving needs no handling here.
+    """
+    iso = day.isoformat()
+    if day.weekday() >= 5 or iso in MARKET_CLOSED_DATES:
+        return None
+    close_hour = EARLY_CLOSE_DATES.get(iso, _FULL_DAY_CLOSE_HOUR_ET)
+    open_et = datetime.combine(day, _SESSION_OPEN_ET, tzinfo=_ET)
+    close_et = datetime.combine(day, time(close_hour), tzinfo=_ET)
+    return open_et.astimezone(UTC), close_et.astimezone(UTC)

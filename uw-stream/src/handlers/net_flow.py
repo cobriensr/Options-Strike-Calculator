@@ -29,6 +29,7 @@ Reference WS payload (from UW docs):
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -52,6 +53,8 @@ _COLUMNS: list[str] = [
     "net_put_vol",
     "raw_payload",
 ]
+# Where the tick stamp sits in a row; `_flush` reads it for `flushed_through`.
+_TS_INDEX = _COLUMNS.index("ts")
 
 
 class NetFlowHandler(Handler):
@@ -66,6 +69,14 @@ class NetFlowHandler(Handler):
         # handler map, so /metrics and Sentry tags use the family
         # name, not any individual ticker.
         super().__init__(name="net_flow")
+        # The newest tick stamp of any row this handler has offered to the table
+        # (written, or skipped by ON CONFLICT because it was already there). One
+        # value for the whole family, never per ticker, so it stays bounded. It
+        # only moves forward, and only after an insert returns. None until the
+        # first flush; a restart starts it at None again. The rollup scheduler
+        # reads it. The handler writes in arrival order, so a mark at or past a
+        # label's cutoff means the rows that arrived before that one are written.
+        self.flushed_through: datetime | None = None
 
     def _transform(self, payload: dict) -> tuple | None:
         ticker = payload.get("ticker")
@@ -130,12 +141,18 @@ class NetFlowHandler(Handler):
         )
 
     async def _flush(self, rows: list[tuple]) -> int:
-        return await db.bulk_insert_ignore_conflict(
+        written = await db.bulk_insert_ignore_conflict(
             table=_TABLE,
             columns=_COLUMNS,
             rows=rows,
             conflict_cols=_CONFLICT_COLS,
         )
+        # Only after the insert has returned: a flush that raises never gets here.
+        # A row ON CONFLICT skipped counts, since one is already in the table.
+        newest = max((row[_TS_INDEX] for row in rows), default=None)
+        if newest is not None and (self.flushed_through is None or newest > self.flushed_through):
+            self.flushed_through = newest
+        return written
 
 
 # ----------------------------------------------------------------------

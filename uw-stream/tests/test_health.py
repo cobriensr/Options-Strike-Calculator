@@ -678,6 +678,19 @@ def _isolated_channel_handler_state():
     state.handlers.update(saved_handlers)
 
 
+def _net_flow_rows(n: int) -> list[tuple]:
+    """``n`` rows as ``NetFlowHandler._flush`` reads them: full width, with a tick stamp.
+
+    The handler takes each row's ``ts`` for its write mark, so a 1-tuple stand-in
+    would fail the flush with an IndexError. Nothing else in the row matters to the
+    counters these tests check.
+    """
+    from handlers.net_flow import _COLUMNS
+
+    stamp = datetime(2026, 12, 11, 14, 30, tzinfo=UTC)
+    return [tuple(stamp if name == "ts" else None for name in _COLUMNS)] * n
+
+
 async def test_metrics_reports_handler_counters_under_handlers(
     monkeypatch, _restore_metrics_token, _isolated_channel_handler_state
 ):
@@ -704,7 +717,7 @@ async def test_metrics_reports_handler_counters_under_handlers(
     h = NetFlowHandler()
     await h.enqueue({"seq": 1})  # queue_depth 1
     await h.enqueue({"seq": 2})  # queue full → drop_newest → drop_count 1
-    await h._safe_flush([(1,), (2,), (3,)])  # attempted 3, written 2
+    await h._safe_flush(_net_flow_rows(3))  # attempted 3, written 2
 
     async def _neon_down(**_kwargs) -> int:
         raise TimeoutError("command_timeout")
@@ -826,7 +839,7 @@ async def test_metrics_reports_the_flush_stats_and_both_queue_high_waters(
         h.queue.get_nowait()
         h.queue.task_done()
     await h.enqueue({"seq": 99})
-    await h._safe_flush([(1,), (2,)])
+    await h._safe_flush(_net_flow_rows(2))
 
     body = await _read_json(
         await metrics(_StubRequest({"X-Metrics-Token": _TOKEN}))  # type: ignore[arg-type]

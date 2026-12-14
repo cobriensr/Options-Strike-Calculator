@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from zoneinfo import ZoneInfo
@@ -18,7 +18,12 @@ from zoneinfo import ZoneInfo
 import pytest
 
 import market_calendar
-from market_calendar import EARLY_CLOSE_DATES, MARKET_CLOSED_DATES, in_trade_window
+from market_calendar import (
+    EARLY_CLOSE_DATES,
+    MARKET_CLOSED_DATES,
+    in_trade_window,
+    session_bounds,
+)
 
 _ET = ZoneInfo("America/New_York")
 # uw-stream/tests/test_market_calendar.py -> the repo root is two levels up.
@@ -113,6 +118,108 @@ class TestDaylightSaving:
     )
     def test_the_edges_follow_the_offset_in_force(self, utc, expected):
         assert in_trade_window(utc) is expected
+
+
+# --- the session bounds ------------------------------------------------------------
+
+
+def test_session_bounds_full_day():
+    # Friday 2026-12-11, EST (UTC-5): 09:30 ET is 14:30Z and 16:00 ET is 21:00Z.
+    assert session_bounds(date(2026, 12, 11)) == (
+        datetime(2026, 12, 11, 14, 30, tzinfo=UTC),
+        datetime(2026, 12, 11, 21, 0, tzinfo=UTC),
+    )
+
+
+def test_session_bounds_early_close():
+    # Christmas Eve 2026 closes at 13:00 ET, which is 18:00Z; the open is unchanged.
+    assert session_bounds(date(2026, 12, 24)) == (
+        datetime(2026, 12, 24, 14, 30, tzinfo=UTC),
+        datetime(2026, 12, 24, 18, 0, tzinfo=UTC),
+    )
+
+
+@pytest.mark.parametrize(
+    "day",
+    [
+        pytest.param(date(2026, 12, 25), id="holiday"),
+        pytest.param(date(2026, 12, 12), id="saturday"),
+        pytest.param(date(2026, 12, 13), id="sunday"),
+        pytest.param(date(2026, 7, 3), id="observed-holiday-on-a-friday"),
+    ],
+)
+def test_session_bounds_holiday_and_weekend_none(day):
+    assert session_bounds(day) is None
+
+
+@pytest.mark.parametrize(
+    ("day", "open_utc", "close_utc"),
+    [
+        # 2026-03-09, the Monday after the spring-forward: EDT, UTC-4.
+        (
+            date(2026, 3, 9),
+            datetime(2026, 3, 9, 13, 30, tzinfo=UTC),
+            datetime(2026, 3, 9, 20, 0, tzinfo=UTC),
+        ),
+        # 2026-11-02, the Monday after the fall-back: EST, UTC-5.
+        (
+            date(2026, 11, 2),
+            datetime(2026, 11, 2, 14, 30, tzinfo=UTC),
+            datetime(2026, 11, 2, 21, 0, tzinfo=UTC),
+        ),
+        # 2026-11-27, Black Friday: EST, and a 13:00 ET close.
+        (
+            date(2026, 11, 27),
+            datetime(2026, 11, 27, 14, 30, tzinfo=UTC),
+            datetime(2026, 11, 27, 18, 0, tzinfo=UTC),
+        ),
+    ],
+)
+def test_session_bounds_follow_the_offset_in_force_on_that_date(day, open_utc, close_utc):
+    assert session_bounds(day) == (open_utc, close_utc)
+
+
+def test_session_bounds_are_utc_aware():
+    bounds = session_bounds(date(2026, 12, 11))
+
+    assert bounds is not None
+    for instant in bounds:
+        assert instant.utcoffset() == timedelta(0)
+
+
+def test_session_bounds_agree_with_the_trade_window():
+    """The trade window sits inside the bounds: one minute after the open to one before the close."""
+    for day in (date(2026, 12, 11), date(2026, 12, 24), date(2026, 3, 9)):
+        bounds = session_bounds(day)
+        assert bounds is not None
+        open_utc, close_utc = bounds
+
+        assert in_trade_window(open_utc) is False
+        assert in_trade_window(open_utc + timedelta(minutes=1)) is True
+        assert in_trade_window(close_utc - timedelta(minutes=2)) is True
+        assert in_trade_window(close_utc - timedelta(minutes=1)) is False
+
+
+def test_session_bounds_read_the_early_close_table(monkeypatch):
+    # The close hour comes from EARLY_CLOSE_DATES, not a second copy of it.
+    monkeypatch.setattr(
+        market_calendar, "EARLY_CLOSE_DATES", {**EARLY_CLOSE_DATES, "2026-12-11": 12}
+    )
+
+    assert session_bounds(date(2026, 12, 11)) == (
+        datetime(2026, 12, 11, 14, 30, tzinfo=UTC),
+        datetime(2026, 12, 11, 17, 0, tzinfo=UTC),
+    )
+
+
+def test_session_bounds_a_date_in_both_lists_counts_as_closed(monkeypatch):
+    # As ``isHalfDay`` and ``in_trade_window`` treat it: a holiday, never a half day.
+    monkeypatch.setattr(
+        market_calendar, "EARLY_CLOSE_DATES", {**EARLY_CLOSE_DATES, "2026-11-26": 13}
+    )
+
+    assert "2026-11-26" in MARKET_CLOSED_DATES
+    assert session_bounds(date(2026, 11, 26)) is None
 
 
 # --- the data ----------------------------------------------------------------------

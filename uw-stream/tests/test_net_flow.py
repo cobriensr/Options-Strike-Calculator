@@ -1,9 +1,9 @@
-"""Unit tests for NetFlowHandler._transform.
+"""Unit tests for NetFlowHandler: ``_transform`` and the ``flushed_through`` write mark.
 
-DB writes are not exercised here — those are covered by parity-soak
-during the Net Flow rollout. These tests only verify the
-payload-to-row mapping, type coercion, and rejection logic at the
-handler boundary.
+The DB write itself is mocked at the ``db`` module (its real behavior is
+covered by test_db_bulk.py and by parity-soak during the Net Flow rollout).
+These tests verify the payload-to-row mapping, type coercion and rejection
+logic at the handler boundary, and when ``_flush`` moves the write mark.
 """
 
 from __future__ import annotations
@@ -12,10 +12,11 @@ import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+import db
 from handlers.net_flow import _COLUMNS, NetFlowHandler
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "net_flow_sample.json"
@@ -172,3 +173,124 @@ def test_net_flow_naive_iso_time_is_rejected(handler, payload):
 
     kinds = [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
     assert kinds == ["missing_time"]
+
+
+# --- flushed_through: the newest tick stamp the handler has offered to the table ----
+
+_T_NEWEST = datetime(2026, 12, 11, 14, 31, 2, tzinfo=UTC)
+_T_OLDER = datetime(2026, 12, 11, 14, 30, 58, tzinfo=UTC)
+_T_OLDEST = datetime(2026, 12, 11, 14, 30, 0, tzinfo=UTC)
+_T_LATER = datetime(2026, 12, 11, 14, 35, 0, tzinfo=UTC)
+
+
+def _row(ts: datetime, ticker: str = "SPY") -> tuple:
+    """A row in ``_COLUMNS`` order with ``ts`` where the ts column sits."""
+    values: dict[str, object] = {
+        "ticker": ticker,
+        "ts": ts,
+        "net_call_prem": Decimal("1716.00"),
+        "net_call_vol": 6,
+        "net_put_prem": Decimal("1990.00"),
+        "net_put_vol": 17,
+        "raw_payload": {},
+    }
+    assert set(values) == set(_COLUMNS)
+    return tuple(values[name] for name in _COLUMNS)
+
+
+@pytest.fixture
+def insert(monkeypatch) -> AsyncMock:
+    """``db.bulk_insert_ignore_conflict`` mocked at the module boundary: every row written."""
+    mock = AsyncMock(side_effect=lambda **kwargs: len(kwargs["rows"]))
+    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", mock)
+    return mock
+
+
+def test_flushed_through_is_none_before_any_flush(handler):
+    assert handler.flushed_through is None
+
+
+async def test_flushed_through_takes_newest_ts_after_a_successful_flush(handler, insert):
+    # The newest row is first: the mark is the batch maximum, not its last row.
+    rows = [_row(_T_NEWEST), _row(_T_OLDER)]
+
+    written = await handler._flush(rows)
+
+    assert handler.flushed_through == _T_NEWEST
+    assert written == 2  # what the insert returned still goes back to _safe_flush
+    insert.assert_awaited_once()
+    assert insert.await_args.kwargs["rows"] is rows
+
+
+async def test_flushed_through_never_moves_back(handler, insert):
+    await handler._flush([_row(_T_NEWEST)])
+
+    await handler._flush([_row(_T_OLDER), _row(_T_OLDEST, "QQQ")])
+
+    assert handler.flushed_through == _T_NEWEST
+
+
+async def test_flushed_through_moves_forward_on_a_later_flush(handler, insert):
+    await handler._flush([_row(_T_NEWEST)])
+
+    await handler._flush([_row(_T_OLDER), _row(_T_LATER, "QQQ")])
+
+    assert handler.flushed_through == _T_LATER
+
+
+async def test_flushed_through_is_one_value_across_tickers(handler, insert):
+    await handler._flush([_row(_T_OLDER, "SPY"), _row(_T_NEWEST, "QQQ"), _row(_T_OLDEST, "IWM")])
+
+    assert handler.flushed_through == _T_NEWEST
+
+
+async def test_flushed_through_counts_rows_the_insert_skipped_as_conflicts(handler, monkeypatch):
+    # ON CONFLICT DO NOTHING wrote none of them; a row for each is already in the table.
+    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", AsyncMock(return_value=0))
+
+    written = await handler._flush([_row(_T_NEWEST), _row(_T_OLDER)])
+
+    assert written == 0
+    assert handler.flushed_through == _T_NEWEST
+
+
+async def test_flushed_through_is_left_alone_by_an_empty_flush(handler, insert):
+    assert await handler._flush([]) == 0
+    assert handler.flushed_through is None
+
+    await handler._flush([_row(_T_NEWEST)])
+    await handler._flush([])
+
+    assert handler.flushed_through == _T_NEWEST
+
+
+@pytest.mark.parametrize("before", [None, _T_OLDER], ids=["no-mark-yet", "a-mark-already"])
+async def test_flushed_through_unchanged_when_the_flush_raises(
+    handler, insert, monkeypatch, before
+):
+    if before is not None:
+        await handler._flush([_row(before)])
+    assert handler.flushed_through == before
+    monkeypatch.setattr(
+        db, "bulk_insert_ignore_conflict", AsyncMock(side_effect=TimeoutError("command_timeout"))
+    )
+
+    # _flush lets the error out; Handler._safe_flush is what reports it and carries on.
+    with pytest.raises(TimeoutError, match="command_timeout"):
+        await handler._flush([_row(_T_NEWEST), _row(_T_LATER, "QQQ")])
+
+    assert handler.flushed_through == before
+
+
+async def test_flushed_through_is_unchanged_through_safe_flush_when_the_write_fails(
+    handler, monkeypatch
+):
+    monkeypatch.setattr(
+        db, "bulk_insert_ignore_conflict", AsyncMock(side_effect=TimeoutError("command_timeout"))
+    )
+
+    with patch("handlers.base.capture_exception") as capture:
+        await handler._safe_flush([_row(_T_NEWEST)])
+
+    capture.assert_called_once()
+    assert handler.flushed_through is None
