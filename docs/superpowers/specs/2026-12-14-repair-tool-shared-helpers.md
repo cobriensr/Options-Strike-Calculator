@@ -13,6 +13,8 @@ Status: draft, 2026-12-14. Queued during flow-sign Phase 2 (`docs/superpowers/sp
   - how Phase 1 tests a relative folder.
 - One owner finding is now Q3.
 
+> **As built, 2026-12-14.** All phases shipped. Phase 1 is `d2d4b961f` and 2a is `2ac2e3c1c`. 2b is `651b0ff01` (the shared `exitCodeOfUndo` takes a list of any element), `0e7e0dd02` (2b-1), `c953c9c5d` (2b-2) and `b49479330` (2b-3). Q1–Q3 took their defaults. Code review corrected two claims here: `stale-opening-range`'s `scopeLabel` is identical and is now shared, and `snapshot-price-context.ts` has a ninth, differing `exitCodeOfUndo` that stays (Decision 2).
+
 ## Background
 
 Six repair libraries follow one template, `scripts/_lib/options-volume-repair.ts`: a dry run writes a plan file, `--apply --plan F` re-plans and writes only if the plan still holds, and `--undo-file F` restores a backup. Each carries its own copy of these helpers:
@@ -58,7 +60,8 @@ Six repair libraries follow one template, `scripts/_lib/options-volume-repair.ts
    - So do `exitCodeOfUndo` and `scopeLabel` (Q3), typed by the fields they read rather than by any tool's `UndoResult` or `Scope`. TypeScript matches by shape, so each tool's own type still fits.
      - `exitCodeOfUndo` is byte-identical in six libraries: `cone-levels-repair`, `flow-sign-repair`, `morning-features-repair`, `options-volume-repair`, `vix3m-backfill`, `cone-breach-rebuild`.
      - `scopeLabel` is identical in four (`cone-levels-repair`, `flow-sign-repair`, `morning-features-repair`, `options-volume-repair`), and `cone-breach-rebuild` imports `cone-levels`' copy.
-     - The copies that differ (`exitCodeOfUndo` in `late-snapshot-picks` and `stale-opening-range`; `scopeLabel` in `late-snapshot-picks`, `stale-opening-range` and `vix3m-backfill`) stay in their tools.
+     - The copies that differ (`exitCodeOfUndo` in `late-snapshot-picks` and `stale-opening-range`; `scopeLabel` in `late-snapshot-picks` and `vix3m-backfill`) stay in their tools. This spec first listed `stale-opening-range`'s `scopeLabel` as differing too. Its body is identical, so Task B moved it to the shared copy.
+     - `flow-sign-repair`'s `changedSince` is a list of `{ table, date }` rows, not date strings. So the shared `exitCodeOfUndo` takes `changedSince: readonly unknown[]`: it reads only `.length`. Task B widened it in a commit of its own, ahead of 2b-1.
      - `snapshot-price-context.ts`, not one of the eight libraries, has its own `exitCodeOfUndo` too: `apply && restored < rows`, with no `changedSince`. It differs, so it stays. (Found at Task A's code review.)
 3. **Per-tool logic stays per tool.** The tools also share names like `runUndo`, `comparePlan`, `PlanSchema`, `formatReport`, `parseArgs` and `USAGE`, but those differ by tool (each plans different columns). A shared plan/apply/undo framework is out of scope. So is `coversManyDates`, whose copies differ by tool.
 4. **No re-export shim.** `cone-levels-repair.ts` stops exporting the moved helpers. `vix3m-backfill.ts` and `cone-breach-rebuild.ts` import them from their new homes.
