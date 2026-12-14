@@ -11,10 +11,11 @@ rulings folded in.
               as excluded, with its reason.
   Day P&L     per (date, structure, exit_policy) the sum of `pnl_net_mid` over
               the three entries (`pnl_net_nat` for the cost check, `pnl_gross_mid`
-              for gross); a skipped entry carries $0. Every hypothesis reads
-              hold_1430 at mid, net; H3 pairs h3_managed against hold_1430. The
-              hypothesis table's gross mean difference compares the same groups
-              before fees and is not tested.
+              for gross, and `pnl_gross_nat` for the companion's natural gross);
+              a skipped entry carries $0. Every hypothesis reads hold_1430 at
+              mid, net; H3 pairs h3_managed against hold_1430. The hypothesis
+              table's gross mean difference compares the same groups before
+              fees and is not tested.
   % of risk   a trade's `pnl_pct_risk_mid` (net over its max risk), averaged
               over the traded entries; a skip is no trade.
   G bucket    positive: g_norm > 0; deep negative: g_norm <= the cut, the 12th
@@ -212,5 +213,5 @@ DAY_READ_COLUMNS = [
 
 def col(structure: str, policy: str, pricing: str = "mid") -> str:
     """A day-frame column: one structure's day P&L under one policy, at "mid" or
-    "nat" net, or "gross" (mid, before fees)."""
+    "nat" net, or before fees at mid ("gross") or natural ("gross_nat")."""
     return f"{pricing}:{structure}:{policy}"

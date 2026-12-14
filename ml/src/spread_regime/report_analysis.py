@@ -56,9 +56,9 @@ from src.spread_regime.simulate import (
 
 
 def day_pnl(trades: pd.DataFrame) -> pd.DataFrame:
-    """Per (date, structure, exit_policy): the mid and natural net P&L and the
-    mid gross P&L summed over the entries (a skipped entry carries $0), with the
-    entry and traded counts."""
+    """Per (date, structure, exit_policy): the mid and natural P&L, net and
+    gross, summed over the entries (a skipped entry carries $0), with the entry
+    and traded counts."""
     grouped = trades.assign(traded=~trades["skipped"]).groupby(
         ["date", "structure", "exit_policy"], sort=True
     )
@@ -66,6 +66,7 @@ def day_pnl(trades: pd.DataFrame) -> pd.DataFrame:
         pnl_mid=("pnl_net_mid", "sum"),
         pnl_nat=("pnl_net_nat", "sum"),
         pnl_gross=("pnl_gross_mid", "sum"),
+        pnl_gross_nat=("pnl_gross_nat", "sum"),
         entries=("entry", "size"),
         traded=("traded", "sum"),
     )
@@ -201,9 +202,14 @@ def analyze(
 
 def _day_table(trades: pd.DataFrame, day_features: pd.DataFrame) -> pd.DataFrame:
     """One row per simulated date: every structure x policy day P&L (mid and
-    natural net, and mid gross), when H3 fired, and the day's readings."""
+    natural, net and gross), when H3 fired, and the day's readings."""
     pnl = day_pnl(trades)
-    pricings = {"pnl_mid": "mid", "pnl_nat": "nat", "pnl_gross": "gross"}
+    pricings = {
+        "pnl_mid": "mid",
+        "pnl_nat": "nat",
+        "pnl_gross": "gross",
+        "pnl_gross_nat": "gross_nat",
+    }
     wide = pnl.pivot(
         index="date",
         columns=["structure", "exit_policy"],

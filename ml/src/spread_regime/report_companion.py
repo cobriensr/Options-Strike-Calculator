@@ -140,29 +140,34 @@ PNL_COLUMNS = [
 def _day_pnl_table(analysis: Analysis) -> list[str]:
     days = analysis.days
     present = [spec for spec in PNL_COLUMNS if col(*spec) in days.columns]
+    gross = {"mid": "gross", "nat": "gross_nat"}  # each net pricing's twin
+    columns = [
+        name for s, p, q in present for name in (col(s, p, q), col(s, p, gross[q]))
+    ]
     rows = [
         [
             day,
             row["sample"],
             BUCKET_LABELS[row["bucket"]],
-            *[money(row[col(*spec)]) for spec in present],
+            *[money(row[name]) for name in columns],
         ]
         for day, row in days.iterrows()
+    ]
+    labels = [
+        f"{STRUCTURE_LABELS[s]} {POLICY_LABELS[p]}{' natural' if q == 'nat' else ''}"
+        for s, p, q in present
     ]
     headers = [
         "Date",
         "Sample",
         "G bucket",
-        *[
-            f"{STRUCTURE_LABELS[s]} {POLICY_LABELS[p]}{' natural' if q == 'nat' else ''}"
-            for s, p, q in present
-        ],
+        *[f"{label} {kind}" for label in labels for kind in ("net", "gross")],
     ]
     return [
         "## Day P&L",
         "",
-        "Dollars a day, net, the sum of the three entries (a skip is $0); mid "
-        "unless marked natural.",
+        "Dollars a day, the sum of the three entries (a skip is $0), net and "
+        "gross (before fees); mid unless marked natural.",
         "",
         *md_table(headers, rows),
     ]

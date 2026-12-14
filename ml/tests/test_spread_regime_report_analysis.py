@@ -61,6 +61,8 @@ def test_day_pnl_sums_three_entries_with_a_skip_counting_zero_mid_and_natural():
     assert held["pnl_nat"] == pytest.approx(-10.20 - 120.40)
     # Gross at mid: 19.80 + 5.20 fees, the skip's 0, and the row's own -90.
     assert held["pnl_gross"] == pytest.approx(25.0 - 90.0)
+    # Gross at natural: each traded row's natural net plus its 5.20 fees.
+    assert held["pnl_gross_nat"] == pytest.approx(-5.0 - 115.20)
     assert held["entries"] == 3
     assert held["traded"] == 2
     assert out.loc[(DAY, "call_spread", HOLD), "pnl_mid"] == pytest.approx(500.0)
