@@ -319,7 +319,7 @@ Mock `@vercel/functions` at the module boundary (R3).
    1. **The run history.** From 1d, a run's start pushes its `startedAtMs` onto `cron:runs:<job>`, a list kept newest first. This replaces 1c's `cron:hb:<job>`, which nothing reads; its keys age out.
       - The start pipeline (1c's `startCronRun`) becomes `LPUSH`, `LTRIM` to `RUNS_KEPT`, `EXPIRE HEARTBEAT_TTL_S`, and the marker's `SET NX`, still one pipeline.
       - A start write that is retried after its first attempt landed pushes the same value twice, and concurrent or retried starts can land out of order. So the watchdog sorts the history and drops duplicate values before it measures gaps.
-      - **Malformed state.** Upstash's client parses JSON on read (its default), so a stored number may come back as a number or a string; both are accepted. A value of the wrong shape is treated as absent and logged at `warn` with its key (R4): a `cron:runs` entry or a marker that isn't a finite number is skipped, and a `cron:sched` entry that isn't `{ crontabs: string, since: number }` gets a new entry, `since = now`.
+      - **Malformed state.** Upstash's client parses JSON on read (its default), so a stored number may come back as a number or a string; both are accepted. A value of the wrong shape is treated as absent and logged at `warn` with its key (R4): a `cron:runs` entry or a marker that isn't a finite number is skipped, and a `cron:sched` entry that isn't `{ crontabs: string, since: number }`, or whose `since` is later than now, gets a new entry, `since = now` (the entry never expires, so a future `since` would hide the job's misses until it passed; a `since` equal to now is kept).
       - **Which tick a start belongs to:** `previousTick(crontabs, start + TICK_SLOP_MS)`, the latest tick at or before it. The 5 s allows for a function clock slightly behind the scheduler's. A start is always after its tick otherwise, since `startedAtMs` is read after any cold start.
    2. **Gaps and misses.** A gap is a stretch of the job's ticks with no start credited.
       - A **closed gap** lies between two consecutive starts in the history: the ticks strictly between their two ticks.
@@ -391,7 +391,7 @@ Mock `@vercel/functions` at the module boundary (R3).
      - `extra` holds the first and last missed ticks, the start after the gap (or "none yet" for an open gap), `k`, and the key it read (`cron:runs:<job>`), so a reader checks `cron.state_failed` first (1c's "Accepted" list).
    - **For each unfinished run:** `'Cron <job> started at <marker, ISO> and never finished'` (`cron-unfinished`), with fingerprint `['cron-unfinished', <job>]`, the same tags, and the marker's time and key (`cron:running:<job>`) in `extra`.
    - **Separate fingerprints.** A job's misses and unfinished runs get issues of their own, apart from its failed runs (`['cron-health', <job>]`), so the three read as different problems.
-   - **The mass event.** When `MASS_EVENT_THRESHOLD` or more new incidents, misses and unfinished runs counted together, turn up in one run, the watchdog files one event instead of one per job: `'Cron watchdog: <n> jobs did not run or never finished'` (`cron-watchdog-mass`), with the missed jobs and the unfinished runs listed apart in `extra`.
+   - **The mass event.** When `MASS_EVENT_THRESHOLD` or more new incidents, misses and unfinished runs counted together, turn up in one run, the watchdog files one event instead of one per job: `'Cron watchdog: <n> incidents across <j> jobs (missed runs or runs that never finished)'` (`cron-watchdog-mass`), with the missed jobs and the unfinished runs listed apart in `extra`. `<n>` is the misses plus the unfinished runs and `<j>` the distinct jobs among them, since one job can bring two incidents (a closed and an open miss, or a miss and an unfinished run).
      - Fingerprint `['cron-watchdog-mass']`; tags `cron.job` = `cron-watchdog` and `cron.alert` = `open`.
      - That many at once points to Vercel's scheduler, the state store or a shared module, not to separate faults. Unfinished runs count too: an Upstash brownout during the 21:00–23:59 UTC block, where most daily jobs run, can leave many markers whose `DEL`s failed (1c's "Accepted" list).
      - The per-job `cron:missed` and `cron:unfinished` keys are still set, so the next run doesn't re-file those incidents one by one.
@@ -406,7 +406,7 @@ Mock `@vercel/functions` at the module boundary (R3).
 - Once per incident: an open gap reported on one run files nothing on later runs, while it grows and after it closes. The next outage, after a later start, files again. An empty history files under `none`, once.
 - A closed gap whose later start is older than `GAP_LOOKBACK_MS` is not checked.
 - A start 4 s before its tick is credited to that tick; a duplicate start value counts once; a history out of order is sorted first.
-- Malformed state (R4): a non-numeric `cron:runs` entry or marker is skipped with a `warn`; a `cron:sched` entry of the wrong shape gets `since = now`; a number stored as a string and one parsed back as a number read the same.
+- Malformed state (R4): a non-numeric `cron:runs` entry or marker is skipped with a `warn`; a `cron:sched` entry of the wrong shape, or with a `since` later than now, gets `since = now`; a number stored as a string and one parsed back as a number read the same.
 - Outside production the watchdog returns `skipped` and sends no Upstash command.
 - Ticks before `since` don't count, and a schedule change during an outage doesn't re-file it.
 - The unfinished rule for `k` = 2: a stale marker with no later tick past 15 minutes files nothing; with one, it files.
@@ -455,6 +455,7 @@ Mock `@vercel/functions` at the module boundary (R3).
   - **The watchdog's own events.** Each finding the watchdog returns in `metadata`, which reaches Axiom in its `cron-runs` record (one per watchdog run), has its `cron-missed`, `cron-unfinished` or `cron-watchdog-mass` event in Sentry. This matters more than for the wrappers: a watchdog event goes out once per incident, through the same SDK path, and its key is already set, so a lost one is never filed again.
   - The SDK path these events take (`waitUntil(Sentry.flush())`) once delivered only about 70% of check-ins (the `cron-instrumentation.ts` header). Below 99%, deliver `cron_health` events over direct HTTP, as check-ins already are, and re-run the gate.
 - **State writes land.** `cron.state_failed` stays at zero, or each count is explained in this doc.
+- **Watchdog input is clean.** The watchdog's `metadata.malformed` stays at zero, or each count is explained in this doc.
 - **Volume and simulated email.**
   - Record the `cron_health` events per day and the issues they formed, per job, which sizes the error-quota cost.
   - Count the `cron.alert: open` events per day, after the Phase 2 rule's per-issue limit (step 2). That is how many emails the rule would have sent.
@@ -538,12 +539,15 @@ Mock `@vercel/functions` at the module boundary (R3).
 | 1c | `api/_lib/cron-instrumentation.ts`, `api/__tests__/cron-instrumentation.test.ts` | start and end state writes in both wrappers, `cron.alert`, the alarm's count |
 | 1c | `api/__tests__/cron-schedules.test.ts` | import the promoted parser; the threshold-equality test |
 | 1c | `api/__tests__/` tests that stub `VERCEL_ENV=production` | mock `cron-state.js` |
-| 1d | `api/_lib/crontab.ts`, `api/__tests__/crontab.test.ts` | `countTicks` (TDD) |
+| 1d | `api/_lib/crontab.ts`, `api/__tests__/crontab.test.ts` | `countTicks` and `nextTick` (TDD) |
 | 1d | `api/_lib/cron-state.ts`, `api/__tests__/cron-state.test.ts` | `startedAtMs` on `startCronRun` and `countCronFailure`; the run history `cron:runs:<job>` in place of `cron:hb:<job>`; the `cron:alarmed` key; the watchdog's read and dedup helpers |
 | 1d | `api/_lib/cron-instrumentation.ts`, `api/__tests__/cron-instrumentation.test.ts` | one start time passed to both |
 | 1d | `api/_lib/cron-jobs.ts`, `api/__tests__/cron-jobs.test.ts`, `api/__tests__/crontab.test.ts` | `cron-watchdog` in `ALERT_THRESHOLD_OVERRIDES` at 2, and the test that names the overridden jobs exactly; the pinned counts: crontabs 90 → 91 (`crontab.test.ts`), jobs 82 → 83 and thresholds `{ 3: 37, 2: 2, 1: 43 }` → `{ 3: 37, 2: 3, 1: 43 }` (`cron-jobs.test.ts`). These are the counts on 2026-12-13; another session's plan retires 4 crons, and whichever lands second fixes the pins on rebase |
 | 1d | `api/__tests__/cron-schedules.test.ts` | the threshold-equality block's comment, which says 1d exempts `cron-watchdog`; with the override it needs no exemption |
 | 1d | `api/cron/cron-watchdog.ts`, `api/__tests__/cron-watchdog.test.ts` (new) | the watchdog |
+| 1d | `api/_lib/cron-watchdog-rules.ts`, `api/__tests__/cron-watchdog-rules.test.ts` (new) | the watchdog's pure rules (gaps, misses, stale markers, `since`, parsing), split from the handler |
+| 1d | `api/_lib/sentry.ts`, `api/__tests__/sentry.test.ts` | comment-only (name the start history) |
+| 1d | `docs/ARCHITECTURE.md` | `cron-watchdog` in the cron table |
 | 1d | `vercel.json` | the `*/10 * * * *` entry |
 | 1d | `api/_lib/cron-schedules.ts` | the `cron-watchdog` monitor entry |
 | 2 | `api/_lib/cron-schedules.ts` | trim to 10 entries |
