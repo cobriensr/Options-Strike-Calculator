@@ -856,7 +856,7 @@ describe('cron-watchdog: a lost race and the mass event', () => {
     expect(filed()).toHaveLength(1);
     const [message, context] = filed()[0]!;
     expect(message).toBe(
-      'Cron watchdog: 10 jobs did not run or never finished',
+      'Cron watchdog: 10 incidents across 10 jobs (missed runs or runs that never finished)',
     );
     expect(context).toStrictEqual(
       eventContext(WATCHDOG, 'cron-watchdog-mass', ['cron-watchdog-mass'], {
@@ -909,11 +909,35 @@ describe('cron-watchdog: a lost race and the mass event', () => {
     expect(filed()).toHaveLength(1);
     const [message, context] = filed()[0]!;
     expect(message).toBe(
-      'Cron watchdog: 10 jobs did not run or never finished',
+      'Cron watchdog: 10 incidents across 10 jobs (missed runs or runs that never finished)',
     );
     expect(
       (context.extra as { unfinishedRuns: unknown[] }).unfinishedRuns,
     ).toStrictEqual([]);
+  });
+
+  it('counts a job once in the message when it brings two incidents: a miss and an unfinished run', async () => {
+    seedHealthy();
+    // Six misses and four unfinished runs, two of them on jobs that also missed:
+    // 10 incidents on 8 jobs.
+    const missed = DAILY.slice(0, 6);
+    const stuck = DAILY.slice(4, 8);
+    for (const job of missed) neverRan(job);
+    for (const job of stuck) markUnfinished(job);
+
+    const { body } = await run();
+
+    expect(filed()).toHaveLength(1);
+    expect(filed()[0]?.[0]).toBe(
+      'Cron watchdog: 10 incidents across 8 jobs (missed runs or runs that never finished)',
+    );
+    expect(body).toMatchObject({ massEvent: true });
+    const extra = filed()[0]![1].extra as {
+      missedJobs: unknown[];
+      unfinishedRuns: unknown[];
+    };
+    expect(extra.missedJobs).toHaveLength(6);
+    expect(extra.unfinishedRuns).toHaveLength(4);
   });
 
   it('keeps the result under the Axiom meta cap even when every job missed and every daily job is unfinished', async () => {
@@ -1345,6 +1369,54 @@ describe('cron-watchdog: failures', () => {
       );
     },
   );
+
+  it('treats a stored since later than now as malformed: it warns with the key, rewrites the entry to now, counts it and files no event', async () => {
+    seedHealthy();
+    const job = DAILY[0]!;
+    // This job missed a run, and the entry's since sits a day ahead: left as it
+    // is, the watchdog would be blind to the job until then.
+    neverRan(job);
+    put(schedKey(job), {
+      crontabs: crontabsString(cronCrontabs(job)),
+      since: NOW_MS + DAY,
+    });
+
+    const { res, body } = await run();
+
+    expect(res._status).toBe(200);
+    expect(body).toMatchObject({ status: 'success', malformed: 1 });
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      { key: schedKey(job), count: 1 },
+      expect.any(String),
+    );
+    expect(stored(schedKey(job))).toStrictEqual({
+      crontabs: crontabsString(cronCrontabs(job)),
+      since: NOW_MS,
+    });
+    expect(filed()).toStrictEqual([]);
+  });
+
+  it('keeps a stored since equal to now: no warning, the entry is left alone', async () => {
+    seedHealthy();
+    const job = DAILY[0]!;
+    const entry = {
+      crontabs: crontabsString(cronCrontabs(job)),
+      since: NOW_MS,
+    };
+    put(schedKey(job), entry);
+
+    const { body } = await run();
+
+    expect(body).toMatchObject({ status: 'success', malformed: 0 });
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(stored(schedKey(job))).toStrictEqual(entry);
+    // No entry was written for it: its since stands.
+    const written = pipelineOf('write').filter(
+      ([name, key]) => name === 'set' && key === schedKey(job),
+    );
+    expect(written).toStrictEqual([]);
+  });
 
   it('logs nothing when every stored value is well formed', async () => {
     seedHealthy();

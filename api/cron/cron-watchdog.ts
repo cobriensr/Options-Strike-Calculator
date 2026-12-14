@@ -170,13 +170,18 @@ function inspectJob(
   const entry = parseSchedEntry(state.sched);
   if (entry.malformed) unusable(schedKey(job), 'schedule entry');
 
-  const { since, write } = resolveSince({
+  const { since, write, futureSince } = resolveSince({
     job,
     crontabs,
     entry: entry.value,
     storedJobs,
     nowMs,
   });
+  // A `since` later than now would hide the job's misses until it passed, and
+  // the entry never expires: it is replaced, and logged like any bad entry.
+  if (futureSince) {
+    unusable(schedKey(job), 'schedule entry (its since is later than now)');
+  }
   if (write != null) found.entries.push({ job, entry: write });
 
   for (const miss of findMisses({
@@ -243,12 +248,19 @@ function fileUnfinished({ job, markerMs }: UnfinishedRun): void {
   );
 }
 
-/** One event for a burst of incidents: the missed jobs and the unfinished runs, listed apart. */
+/**
+ * One event for a burst of incidents: the missed jobs and the unfinished runs,
+ * listed apart. The message counts incidents and, separately, the distinct jobs
+ * behind them: one job can bring two (a closed and an open miss, or a miss and
+ * an unfinished run).
+ */
 function fileMass(misses: JobMiss[], unfinished: UnfinishedRun[]): void {
+  const incidents = misses.length + unfinished.length;
+  const jobs = new Set([...misses, ...unfinished].map(({ job }) => job)).size;
   fileEvent(
     'cron-watchdog-mass',
     JOB,
-    `Cron watchdog: ${misses.length + unfinished.length} jobs did not run or never finished`,
+    `Cron watchdog: ${incidents} incidents across ${jobs} jobs (missed runs or runs that never finished)`,
     ['cron-watchdog-mass'],
     {
       missedJobs: misses.map(({ job, miss }) => ({
