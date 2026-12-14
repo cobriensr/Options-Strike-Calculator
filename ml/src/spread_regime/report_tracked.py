@@ -9,6 +9,8 @@ group mean, sensitivity, bootstrap or ranks line, nor in a plot.
 
 from __future__ import annotations
 
+import math
+
 import pandas as pd
 
 from src.spread_regime import manage
@@ -48,6 +50,7 @@ from src.spread_regime.report_rules import (
     SAMPLES,
     SEED,
     STRUCTURE_LABELS,
+    TOP_DAYS,
     V_TERCILES,
     ZERO_TOLERANCE,
     Sample,
@@ -55,9 +58,11 @@ from src.spread_regime.report_rules import (
 from src.spread_regime.report_sections import descriptive_sections
 from src.spread_regime.report_stats import (
     HYPOTHESES,
+    Hypothesis,
     Result,
     interval_without_ranks,
     ranks_disagree,
+    typical_sign,
 )
 from src.spread_regime.simulate import (
     FEE_PER_CONTRACT,
@@ -133,43 +138,80 @@ def _plain_language(analysis: Analysis) -> list[str]:
             f"was {_dollars(is_result, is_result.diff)} (p {pvalue(is_result.p)}). "
             f"Verdict: **{analysis.verdicts[key]}**."
         )
-        results = {
-            sample.name: analysis.results[(sample.name, key)] for sample in SAMPLES
-        }
-        split = [
-            f"{name} (p {pvalue(r.p)})"
-            for name, r in results.items()
-            if ranks_disagree(r, hypothesis.claimed_sign)
-        ]
-        if split:
-            line += (
-                " Its mean and its rank test point opposite ways in "
-                + " and ".join(split)
-                + ": a few large days set the mean."
-            )
-        carried = [
-            f"{name} (p {pvalue(r.p)})"
-            for name, r in results.items()
-            if interval_without_ranks(r, hypothesis.claimed_sign)
-        ]
-        if carried:
-            line += (
-                f" Its {INTERVAL_PCT:g}% interval clears 0 on the claimed side in "
-                + " and ".join(carried)
-                + ", but its rank test does not reject: a few large days carry the "
-                "mean, while the typical day doesn't differ."
-            )
+        for sample in SAMPLES:
+            r = analysis.results[(sample.name, key)]
+            if ranks_disagree(r, hypothesis.claimed_sign):
+                line += (
+                    f" In {sample.name} its mean and its rank test point opposite "
+                    f"ways (p {pvalue(r.p)}); {_typical_clause(r, hypothesis)}."
+                )
+            if interval_without_ranks(r, hypothesis.claimed_sign):
+                line += (
+                    f" In {sample.name} its {INTERVAL_PCT:g}% interval clears 0 on "
+                    "the claimed side, but its rank test does not reject (p "
+                    f"{pvalue(r.p)}); {_typical_clause(r, hypothesis)}."
+                )
         lines.append(line)
     lines += [
         "",
         "The verdict reads the sign of each mean difference, as the rule fixes it, "
         "while the tests rank the days. A verdict of not supported on a small "
-        "bucket means too little data as often as no effect: the sensitivity "
+        "bucket means too little data, not proof of no effect: the sensitivity "
         "lines under the hypotheses table say what each sample size could have "
-        "detected.",
+        "detected. Where a mean and its rank test part ways, the descriptive "
+        "figures beside it say how the typical day went; they are not a test.",
         "",
     ]
     return lines
+
+
+def _typical_figures(result: Result, hypothesis: Hypothesis) -> str:
+    """The typical day's descriptive figures, as one clause (no test, no p)."""
+    typical = result.typical
+    if result.paired:
+        share_text = (
+            "n/a" if math.isnan(typical.top_share) else f"{typical.top_share:.1f}%"
+        )
+        return (
+            f"median per-day difference {money(typical.median)}, "
+            f"{hypothesis.a_label} worse on {typical.worse} of {result.n} days, "
+            f"better on {typical.better} and tied on {typical.tied}, and the "
+            f"{TOP_DAYS} largest days by size give {share_text} of the summed "
+            "difference"
+        )
+    return (
+        f"median day {hypothesis.a_label} {money(typical.median_a)}, "
+        f"{hypothesis.b_label} {money(typical.median_b)}"
+    )
+
+
+def _typical_reading(result: Result, hypothesis: Hypothesis) -> str:
+    """Which way the typical day went against the claim, from its computed sign."""
+    sign = typical_sign(result.typical)
+    if sign == 0:
+        return "the typical day doesn't differ"
+    if sign != hypothesis.claimed_sign:
+        return "the typical day goes the other way"
+    if result.p < ALPHA:
+        # Only where the mean runs against the claim and the ranks reject.
+        return "the typical day agrees, and the rank test rejects"
+    return "the typical day agrees, but the rank test can't show it"
+
+
+def _typical_clause(result: Result, hypothesis: Hypothesis) -> str:
+    """For a plain-language line: "descriptive: <figures>, so <reading>"."""
+    if hidden(*result_days(result)):
+        return f"its descriptive figures are {HIDDEN_TEXT}"
+    figures = _typical_figures(result, hypothesis)
+    return f"descriptive: {figures}, so {_typical_reading(result, hypothesis)}"
+
+
+def _typical_sentence(result: Result, hypothesis: Hypothesis) -> str:
+    """For a listed case: "Descriptive: <figures>; <reading>."."""
+    if hidden(*result_days(result)):
+        return f"Its descriptive figures are {HIDDEN_TEXT}."
+    figures = _typical_figures(result, hypothesis)
+    return f"Descriptive: {figures}; {_typical_reading(result, hypothesis)}."
 
 
 def _worked_example(analysis: Analysis) -> list[str]:
@@ -293,8 +335,8 @@ def _setup(analysis: Analysis) -> list[str]:
         ),
         "G buckets: positive is G_norm > 0, deep negative is at or below the cut, "
         "mild negative is in between. A day with no G reading is `missing`: it is "
-        "counted and kept out of every test, H3 included, and out of the "
-        "by-bucket tables.",
+        "counted and kept out of H1a, H1b and H2 and of the by-bucket tables. H3 "
+        "reads only whether R or I fired, so it keeps a missing-G day it fired on.",
         "",
     ]
     rows = []
@@ -493,38 +535,46 @@ def _means_and_ranks(analysis: Analysis) -> list[str]:
     for key, hypothesis in HYPOTHESES.items():
         for sample in SAMPLES:
             r = analysis.results[(sample.name, key)]
+            typical = _typical_sentence(r, hypothesis)
             if ranks_disagree(r, hypothesis.claimed_sign):
                 split.append(
-                    f"{key} {sample.name} (mean difference {_text(r, r.diff)}, "
-                    f"one-sided p {pvalue(r.p)})"
+                    f"- {key} {sample.name}: mean difference {_text(r, r.diff)}, "
+                    f"one-sided p {pvalue(r.p)}. {typical}"
                 )
             if interval_without_ranks(r, hypothesis.claimed_sign):
                 carried.append(
-                    f"{key} {sample.name} ({INTERVAL_PCT:g}% interval "
-                    f"{format_interval(r.interval)}, one-sided p {pvalue(r.p)})"
+                    f"- {key} {sample.name}: {INTERVAL_PCT:g}% interval "
+                    f"{format_interval(r.interval)}, one-sided p {pvalue(r.p)}. "
+                    f"{typical}"
                 )
     if split:
         lines = [
-            "Means and ranks point opposite ways on "
-            + "; ".join(split)
-            + ". There the mean has the claimed sign while the one-sided rank test "
-            "leans the other way (p > 0.5), or the reverse: a few large days set "
-            "the mean, while the rank test weighs every day alike. The verdict "
-            "reads the means' signs, as the rule fixes it.",
+            "Means and ranks point opposite ways on these: the mean has the "
+            "claimed sign while the one-sided rank test leans the other way (p > "
+            "0.5), or the reverse. A mean weighs each day by its size; the rank "
+            "test weighs every day alike.",
+            "",
+            *split,
             "",
         ]
     else:
         lines = ["Every mean difference points the same way as its rank test.", ""]
     if carried:
         lines += [
-            "The interval clears 0 while the ranks do not reject on "
-            + "; ".join(carried)
-            + f". There the whole {INTERVAL_PCT:g}% interval lies on the claimed "
-            f"side of 0, yet the one-sided rank test's p is {ALPHA:.2f} or more: "
-            "the mean is carried by a few large days, while the typical day "
-            "doesn't differ. The interval resamples the mean, which those days "
-            "move; the rank test weighs every day alike. It is not a test, and BH "
-            "and the verdict do not read it.",
+            f"The {INTERVAL_PCT:g}% interval clears 0 on the claimed side while the "
+            f"one-sided rank test does not reject (p {ALPHA:.2f} or more) on these. "
+            "The interval resamples the mean, which the largest days move; the "
+            "rank test weighs every day alike.",
+            "",
+            *carried,
+            "",
+        ]
+    if split or carried:
+        lines += [
+            "The descriptive figures beside each say how the typical day went. "
+            "They are not a test and carry no p-value of their own: BH and the "
+            "verdict, which reads the means' signs as the rule fixes it, do not "
+            "read them.",
             "",
         ]
     return lines

@@ -33,6 +33,7 @@ from src.spread_regime.report_rules import (
     SUGGESTIVE,
     SUPPORTED,
     TAIL_PCT,
+    TOP_DAYS,
     ZERO_TOLERANCE,
     col,
 )
@@ -193,6 +194,29 @@ HYPOTHESES = {
 
 
 @dataclass(frozen=True)
+class Typical:
+    """How the typical day compares, beside a mean difference. Descriptive, not
+    a test: no p-value of its own, since a sign test here would sit outside the
+    BH family."""
+
+    median: float  # paired: the median per-day difference; unpaired: A - B medians
+    median_a: float  # unpaired: group A's median day; NaN when paired
+    median_b: float
+    worse: int  # paired: days A was worse than B; 0 when unpaired
+    better: int
+    tied: int  # within ZERO_TOLERANCE, as Wilcoxon counts its zeros
+    top_share: float  # paired: % of the summed difference from the TOP_DAYS
+    # largest days by size; NaN when unpaired or the sum is 0
+
+
+def typical_sign(typical: Typical) -> int:
+    """The sign of the typical day's difference; 0 within ZERO_TOLERANCE."""
+    if math.isnan(typical.median) or abs(typical.median) <= ZERO_TOLERANCE:
+        return 0
+    return 1 if typical.median > 0 else -1
+
+
+@dataclass(frozen=True)
 class Result:
     key: str
     paired: bool
@@ -208,6 +232,7 @@ class Result:
     centre: float  # the mean of the resampled differences; NaN with no interval
     sd: float  # pooled (unpaired) or of the differences (paired)
     sensitivity: float
+    typical: Typical
 
 
 def mean_or_nan(values: pd.Series) -> float:
@@ -224,7 +249,8 @@ def _summarize(means: np.ndarray | None) -> tuple[tuple[float, float] | None, fl
 def ranks_disagree(result: Result, claimed_sign: int) -> bool:
     """Whether the mean difference and the one-sided rank test point opposite
     ways: the mean has the claimed sign while p > 0.5, or the other sign while
-    p < 0.5. A few large days set a mean; the rank tests weigh every day alike."""
+    p < 0.5. A mean weighs each day by its size, the rank tests weigh every day
+    alike; `Result.typical` says which way the typical day went."""
     if math.isnan(result.p) or math.isnan(result.diff) or result.p == 0.5:
         return False
     return bool(np.sign(result.diff) == claimed_sign) != bool(result.p < 0.5)
@@ -232,9 +258,9 @@ def ranks_disagree(result: Result, claimed_sign: int) -> bool:
 
 def interval_without_ranks(result: Result, claimed_sign: int) -> bool:
     """Whether the 90% interval lies wholly on the claimed side of 0 while the
-    one-sided rank test does not reject (p >= 0.05). Then a few large days carry
-    the mean, which the interval resamples, while the typical day, which the
-    rank test weighs, does not differ."""
+    one-sided rank test does not reject (p >= 0.05). The interval resamples the
+    mean, which large days move; the rank test weighs every day alike. Which
+    way the typical day went is in `Result.typical`, measured, not assumed."""
     if result.interval is None or math.isnan(result.p):
         return False
     low, high = result.interval
@@ -244,10 +270,12 @@ def interval_without_ranks(result: Result, claimed_sign: int) -> bool:
 
 def evaluate(key: str, days: pd.DataFrame) -> Result:
     """One hypothesis on one sample's day frame (one row per date, its G
-    `bucket`, the net and gross day P&L columns and `h3_fired`). Missing-G days
-    never count. The test reads mid, net; the gross difference is beside it."""
+    `bucket`, the net and gross day P&L columns and `h3_fired`). Each
+    hypothesis filters only on the readings it uses: a missing-G day is out of
+    H1a, H1b and H2, and in H3 when H3 fired on it. The test reads mid, net;
+    the gross difference is beside it."""
     hypothesis = HYPOTHESES[key]
-    days = days.loc[days["bucket"] != MISSING].sort_index()
+    days = days.sort_index()
     a, b = _groups(key, days, "mid")
     gross_a, gross_b = _groups(key, days, "gross")
     if hypothesis.paired:
@@ -257,18 +285,21 @@ def evaluate(key: str, days: pd.DataFrame) -> Result:
 
 def _groups(key: str, days: pd.DataFrame, pricing: str) -> tuple[pd.Series, pd.Series]:
     """Group A and group B of one hypothesis, from the day P&L at `pricing`
-    ("mid" net, or "gross"). A paired hypothesis's groups share their dates."""
+    ("mid" net, or "gross"). A paired hypothesis's groups share their dates.
+    The G tests' other group is the other days with a G reading."""
     put = days[col("put_spread", HOLD_1430, pricing)]
+    bucket = days["bucket"]
+    read = bucket != MISSING
     if key == "H1a":
-        deep = days["bucket"] == DEEP
-        return put[deep], put[~deep]
+        deep = bucket == DEEP
+        return put[deep], put[read & ~deep]
     if key == "H1b":
-        deep = days["bucket"] == DEEP
+        deep = bucket == DEEP
         return put[deep], days.loc[deep, col("call_spread", HOLD_1430, pricing)]
     if key == "H2":
         condor = days[col("condor", HOLD_1430, pricing)]
-        positive = days["bucket"] == POSITIVE
-        return condor[positive], condor[~positive]
+        positive = bucket == POSITIVE
+        return condor[positive], condor[read & ~positive]
     fired = days["h3_fired"].astype(bool)
     managed = days.loc[fired, col("put_spread", manage.H3_MANAGED, pricing)]
     return managed, put[fired]
@@ -281,6 +312,7 @@ def _unpaired(
     if len(a) and len(b):
         p = float(stats.mannwhitneyu(a, b, alternative=hypothesis.alternative).pvalue)
     interval, centre = _summarize(unpaired_resamples(a, b))
+    median_a, median_b = float(a.median()), float(b.median())
     return Result(
         hypothesis.key,
         False,
@@ -296,6 +328,7 @@ def _unpaired(
         centre,
         pooled_sd(a, b),
         unpaired_sensitivity(a, b),
+        Typical(median_a - median_b, median_a, median_b, 0, 0, 0, NAN),
     )
 
 
@@ -328,6 +361,23 @@ def _paired(
         centre,
         float(diff.std(ddof=1)) if len(diff) > 1 else NAN,
         paired_sensitivity(diff),
+        _paired_typical(diff, zeros),
+    )
+
+
+def _paired_typical(diff: pd.Series, zeros: int) -> Typical:
+    """The typical day of a paired series whose near-zero differences are 0."""
+    total = float(diff.sum())
+    largest = diff.loc[diff.abs().nlargest(TOP_DAYS).index]
+    share = 100 * float(largest.sum()) / total if abs(total) > ZERO_TOLERANCE else NAN
+    return Typical(
+        float(diff.median()),
+        NAN,
+        NAN,
+        int((diff < 0).sum()),
+        int((diff > 0).sum()),
+        zeros,
+        share,
     )
 
 

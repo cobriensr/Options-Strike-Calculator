@@ -30,6 +30,9 @@ from src.spread_regime import (
     report_stats,
 )
 
+# The typical day of a Result built by hand, where no test reads it.
+TYPICAL = report_stats.Typical(NAN, NAN, NAN, 0, 0, 0, NAN)
+
 # ── The block bootstrap ─────────────────────────────────────────────────────
 
 
@@ -178,7 +181,7 @@ def test_ranks_disagree_when_the_mean_and_the_rank_test_point_apart(
     diff, p, claimed, expected
 ):
     result = report_stats.Result(
-        "H1a", False, 12, 30, 0, NAN, NAN, diff, NAN, p, None, NAN, NAN, NAN
+        "H1a", False, 12, 30, 0, NAN, NAN, diff, NAN, p, None, NAN, NAN, NAN, TYPICAL
     )
     assert report_stats.ranks_disagree(result, claimed) is expected
 
@@ -203,9 +206,52 @@ def test_interval_without_ranks_when_the_interval_clears_zero_but_ranks_do_not(
     interval, p, claimed, expected
 ):
     result = report_stats.Result(
-        "H3", True, 30, 0, 0, NAN, NAN, 50.0, NAN, p, interval, 50.0, NAN, NAN
+        "H3", True, 30, 0, 0, NAN, NAN, 50.0, NAN, p, interval, 50.0, NAN, NAN, TYPICAL
     )
     assert report_stats.interval_without_ranks(result, claimed) is expected
+
+
+# ── The typical day (descriptive) ───────────────────────────────────────────
+
+
+def test_a_paired_hypothesis_reports_the_typical_day_beside_the_mean():
+    # Ten fired days. The 3 largest by size are +500, -400 and +300, so they
+    # give 400 of the summed 615; the 3 most positive would give 1,000.
+    diffs = [500.0, 300.0, -400.0, 200.0, -10.0, -20.0, 0.0, 5.0, 15.0, 25.0]
+    rows = [{"h3_fired": True, PUT: -50.0, PUT_H3: -50.0 + d} for d in diffs]
+    found = report_stats.evaluate("H3", days_frame(rows))
+    typical = found.typical
+    assert typical.median == pytest.approx(10.0)
+    assert (typical.worse, typical.better, typical.tied) == (3, 6, 1)
+    assert typical.tied == found.n_zero
+    assert typical.top_share == pytest.approx(100 * 400 / 615)
+    assert math.isnan(typical.median_a) and math.isnan(typical.median_b)
+    # A difference within the zero tolerance is a tie, as Wilcoxon counts it.
+    rows.append({"h3_fired": True, PUT: 0.1 + 0.2, PUT_H3: 0.3})
+    noisy = report_stats.evaluate("H3", days_frame(rows)).typical
+    assert (noisy.worse, noisy.better, noisy.tied) == (3, 6, 2)
+
+
+def test_an_unpaired_hypothesis_reports_each_groups_median_day():
+    frame = h1a(-300.0)
+    found = report_stats.evaluate("H1a", frame)
+    deep = frame.loc[frame["bucket"] == report_rules.DEEP, PUT]
+    other = frame.loc[frame["bucket"] != report_rules.DEEP, PUT]
+    typical = found.typical
+    assert typical.median_a == pytest.approx(deep.median())
+    assert typical.median_b == pytest.approx(other.median())
+    assert typical.median == pytest.approx(deep.median() - other.median())
+    assert (typical.worse, typical.better, typical.tied) == (0, 0, 0)
+    assert math.isnan(typical.top_share)
+
+
+@pytest.mark.parametrize(
+    ("median", "expected"),
+    [(-92.53, -1), (40.0, 1), (0.0, 0), (1e-10, 0), (NAN, 0)],
+)
+def test_the_typical_days_sign_reads_a_tie_as_no_difference(median, expected):
+    typical = report_stats.Typical(median, NAN, NAN, 0, 0, 0, NAN)
+    assert report_stats.typical_sign(typical) == expected
 
 
 # ── Benjamini-Hochberg ──────────────────────────────────────────────────────
@@ -338,7 +384,9 @@ def test_h1a_and_h2_compare_the_right_groups():
     assert found.diff == pytest.approx(positive.mean() - negative.mean())
 
 
-def test_a_missing_g_day_is_counted_and_kept_out_of_every_test():
+def test_a_missing_g_day_stays_out_of_the_g_tests_but_counts_in_h3():
+    # Each hypothesis filters only on the readings it uses: H1a, H1b and H2 read
+    # the G bucket, while H3 reads only whether R or I fired.
     rows = [{"bucket": report_rules.DEEP, PUT: -10.0 - i, CALL: 5.0} for i in range(12)]
     rows += [
         {"bucket": report_rules.POSITIVE, PUT: 20.0 + i, CONDOR: 9.0} for i in range(12)
@@ -357,7 +405,7 @@ def test_a_missing_g_day_is_counted_and_kept_out_of_every_test():
     }
     frame = days_frame([*rows, extreme])
     without = days_frame(rows)
-    for key in report_stats.HYPOTHESES:
+    for key in ("H1a", "H1b", "H2"):
         found = report_stats.evaluate(key, frame)
         expected = report_stats.evaluate(key, without)
         assert (found.n, found.n_b, found.diff) == (
@@ -365,6 +413,12 @@ def test_a_missing_g_day_is_counted_and_kept_out_of_every_test():
             expected.n_b,
             pytest.approx(expected.diff),
         ), key
+    found = report_stats.evaluate("H3", frame)
+    expected = report_stats.evaluate("H3", without)
+    assert found.n == expected.n + 1
+    # Its managed - held difference of 2,000,000 is in the mean.
+    total = expected.diff * expected.n + 2e6
+    assert found.diff == pytest.approx(total / found.n)
 
 
 # ── H3 pairing ──────────────────────────────────────────────────────────────
@@ -400,6 +454,18 @@ def test_h3_with_every_difference_zero_has_no_p():
     found = report_stats.evaluate("H3", days_frame(rows))
     assert (found.n, found.n_zero) == (12, 12)
     assert math.isnan(found.p)
+    # A summed difference of 0 has no share for the largest days to give.
+    assert found.typical.tied == 12
+    assert math.isnan(found.typical.top_share)
+
+
+def test_a_summed_difference_of_float_noise_has_no_share():
+    # 0.1 + 0.2 - 0.3 sums to about 5.6e-17, not 0: a share over it would be
+    # noise divided by noise.
+    rows = [{"h3_fired": True, PUT: 0.0, PUT_H3: d} for d in (0.1, 0.2, -0.3)]
+    found = report_stats.evaluate("H3", days_frame(rows))
+    assert 0 < abs(found.diff * found.n) <= report_rules.ZERO_TOLERANCE
+    assert math.isnan(found.typical.top_share)
 
 
 # ── Sensitivity ─────────────────────────────────────────────────────────────

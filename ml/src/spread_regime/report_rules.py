@@ -21,7 +21,8 @@ rulings folded in.
   G bucket    positive: g_norm > 0; deep negative: g_norm <= the cut, the 12th
               percentile (numpy `linear`) of the IS days' non-null g_norm, frozen;
               mild negative: in between; missing: g_norm null, counted and kept out
-              of every test, H3 included.
+              of the tests that read G (H1a, H1b, H2). H3 reads only whether R or
+              I fired, so a missing-G day on which it fires counts in H3.
   V tercile   the 1/3 and 2/3 percentiles (`linear`) of IS `vix1d_open`, frozen:
               low <= c1 < middle <= c2 < high; missing with no VIX1D open.
   Tests       H1a Mann-Whitney, less: put-spread day P&L, deep negative against
@@ -39,6 +40,12 @@ rulings folded in.
               and wrapping from the last day to the first, joined and cut to n.
               Every day carries the same weight. Under 10 days in a group or a
               paired series: no interval.
+  Typical day descriptive figures, not a test, shown where a mean and its rank
+              test part ways: paired, the median per-day difference, the days A
+              was worse than, better than and tied with B (a tie within 1e-9),
+              and the share of the summed difference the 3 largest days by size
+              give; unpaired, each group's median day. No p-value: a sign test
+              there would sit outside the BH family.
   Sensitivity the smallest mean difference detectable at one-sided alpha 0.05 and
               80% power: `tt_ind_solve_power` x the pooled SD (unpaired),
               `tt_solve_power` x the SD of the differences (paired). Approximate.
@@ -101,6 +108,9 @@ TAIL_PCT = (100.0 - INTERVAL_PCT) / 2
 ALPHA = 0.05  # one-sided, for the sensitivity line
 POWER = 0.80
 ZERO_TOLERANCE = 1e-9  # dollars: a paired difference this close to 0 is a zero
+# The typical-day descriptives beside a paired test name the share of the summed
+# difference that this many largest days (by size) give.
+TOP_DAYS = 3
 TRAILING_DAYS = 60  # the robustness check's window of prior simulated days
 # The old study's deep-negative cut on its whole-day G (gex_pm1pct_b): the
 # `gex_bin` cut in docs/tmp/crash-autopsy/validate_persist.py, 13 of its 106 days.

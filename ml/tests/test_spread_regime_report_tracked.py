@@ -7,6 +7,7 @@ import dataclasses
 import re
 
 import numpy as np
+import pytest
 from spread_regime_report_fixtures import (
     EARLY_DAY,
     HOLD,
@@ -200,31 +201,132 @@ def test_the_data_quality_section_counts_stale_unshifted_and_dropped_legs():
     ]
 
 
-def test_an_interval_clear_of_zero_whose_ranks_do_not_reject_is_named():
+FIXED_CLAIMS = (
+    "a few large days carry the mean",
+    "carried by a few large days",
+    "a few large days set the mean",
+)
+
+
+@pytest.mark.parametrize(
+    ("median", "reading"),
+    [
+        (-92.53, "the typical day goes the other way"),
+        (40.0, "the typical day agrees, but the rank test can't show it"),
+        (0.0, "the typical day doesn't differ"),
+    ],
+)
+def test_an_interval_clear_of_zero_whose_ranks_do_not_reject_says_how_the_typical_day_went(
+    median, reading
+):
     trades, day_features, manifest = study()
     analysis = report_analysis.analyze(trades, day_features, manifest)
     key = (report_rules.OOS_SAMPLE.name, "H3")
+    found = analysis.results[key]
+    typical = dataclasses.replace(found.typical, median=median, top_share=73.7)
     carried = dataclasses.replace(
-        analysis.results[key], interval=(10.62, 338.55), p=0.412
+        found, interval=(10.62, 338.55), p=0.412, typical=typical
     )
     text = report_tracked.tracked_report(
         dataclasses.replace(analysis, results={**analysis.results, key: carried}),
         "2026-12-13",
     )
-    named = "H3 OOS (90% interval [10.62, 338.55], one-sided p 0.412)"
-    assert named in text
-    assert "carried by a few large days" in text
-    assert "the typical day doesn't differ" in text
+    figures = (
+        f"median per-day difference {report_format.money(median)}, managed worse "
+        f"on {typical.worse} of {found.n} days, better on {typical.better} and tied "
+        f"on {typical.tied}, and the 3 largest days by size give 73.7% of the "
+        "summed difference"
+    )
+    named = next(line for line in text.splitlines() if line.startswith("- H3 OOS:"))
+    assert "90% interval [10.62, 338.55], one-sided p 0.412" in named
+    assert f"Descriptive: {figures}; {reading}." in named
     # The plain-language line says it too, where the owner reads first.
     plain = next(line for line in text.splitlines() if line.startswith("- **H3**"))
-    assert "clears 0 on the claimed side in OOS (p 0.412)" in plain
-    assert "a few large days carry the mean" in plain
+    assert "clears 0 on the claimed side, but its rank test does not reject" in plain
+    assert f"(p 0.412); descriptive: {figures}, so {reading}." in plain
+    for claim in FIXED_CLAIMS:
+        assert claim not in text, claim
+    # Figures beside a test, not a test: no p-value of their own.
+    assert "sign test" not in text
     rejected = dataclasses.replace(carried, p=0.01)
     text = report_tracked.tracked_report(
         dataclasses.replace(analysis, results={**analysis.results, key: rejected}),
         "2026-12-13",
     )
-    assert "H3 OOS (90% interval" not in text
+    assert "- H3 OOS:" not in text
+
+
+def test_a_mean_and_rank_test_that_point_apart_show_each_groups_median_day():
+    trades, day_features, manifest = study()
+    analysis = report_analysis.analyze(trades, day_features, manifest)
+    key = (report_rules.IS_SAMPLE.name, "H1a")
+    found = analysis.results[key]
+    # The mean has the claimed sign (deep days worse) while the ranks lean the
+    # other way, and the median deep day did better than the median other day.
+    typical = dataclasses.replace(found.typical, median_a=12.5, median_b=-7.25)
+    typical = dataclasses.replace(typical, median=12.5 - -7.25)
+    split = dataclasses.replace(found, diff=-300.0, p=0.85, typical=typical)
+    text = report_tracked.tracked_report(
+        dataclasses.replace(analysis, results={**analysis.results, key: split}),
+        "2026-12-13",
+    )
+    named = next(line for line in text.splitlines() if line.startswith("- H1a IS:"))
+    assert "mean difference -300.00, one-sided p 0.850" in named
+    assert (
+        "Descriptive: median day deep negative 12.50, other days -7.25; the typical "
+        "day goes the other way."
+    ) in named
+    plain = next(line for line in text.splitlines() if line.startswith("- **H1a**"))
+    assert (
+        "In IS its mean and its rank test point opposite ways (p 0.850); "
+        "descriptive: median day deep negative 12.50, other days -7.25, so the "
+        "typical day goes the other way."
+    ) in plain
+    for claim in FIXED_CLAIMS:
+        assert claim not in text, claim
+
+
+def test_typical_figures_over_two_days_stay_out_of_the_text():
+    # H1a out of sample on 2 deep days, forced to a split: its medians and
+    # which way its typical day went would be those 2 days' own.
+    trades, day_features, manifest = study()
+    oos = day_features["date"].isin(OOS_DATES) & (day_features["date"] != MISSING_G_DAY)
+    deep_days = OOS_DATES[10:12]
+    g_norm = np.where(day_features["date"].isin(deep_days), -0.9, 0.3)
+    day_features.loc[oos, "g_norm"] = g_norm[oos.to_numpy()]
+    analysis = report_analysis.analyze(trades, day_features, manifest)
+    key = (report_rules.OOS_SAMPLE.name, "H1a")
+    found = analysis.results[key]
+    assert found.n == 2
+    typical = dataclasses.replace(found.typical, median_a=123.45, median=200.0)
+    split = dataclasses.replace(found, diff=-100.0, p=0.9, typical=typical)
+    text = report_tracked.tracked_report(
+        dataclasses.replace(analysis, results={**analysis.results, key: split}),
+        "2026-12-13",
+    )
+    named = next(line for line in text.splitlines() if line.startswith("- H1a OOS:"))
+    assert named.endswith("Its descriptive figures are not shown (under 3 days).")
+    plain = next(line for line in text.splitlines() if line.startswith("- **H1a**"))
+    assert "its descriptive figures are not shown (under 3 days)." in plain
+    assert "123.45" not in text
+    assert "goes the other way" not in named + plain
+
+
+def test_a_typical_day_that_agrees_where_the_ranks_reject_says_so():
+    # The mean runs against the claim, the ranks reject the other way: the
+    # typical day agrees with the claim, and here the rank test does show it.
+    trades, day_features, manifest = study()
+    analysis = report_analysis.analyze(trades, day_features, manifest)
+    key = (report_rules.IS_SAMPLE.name, "H3")
+    found = analysis.results[key]
+    typical = dataclasses.replace(found.typical, median=15.0)
+    split = dataclasses.replace(found, diff=-50.0, p=0.01, typical=typical)
+    text = report_tracked.tracked_report(
+        dataclasses.replace(analysis, results={**analysis.results, key: split}),
+        "2026-12-13",
+    )
+    named = next(line for line in text.splitlines() if line.startswith("- H3 IS:"))
+    assert named.endswith("; the typical day agrees, and the rank test rejects.")
 
 
 def test_the_tracked_report_names_the_setup_and_every_hypothesis():
@@ -246,10 +348,20 @@ def test_the_tracked_report_names_the_setup_and_every_hypothesis():
         "centre",
         "90% circular-block bootstrap",
         "wraps to its first",
+        "too little data, not proof of no effect",
+        "kept out of H1a, H1b and H2",
+        "H3 reads only whether R or I fired",
     ):
         assert needed in text, needed
     for key in report_stats.HYPOTHESES:
         assert f"| {key} |" in text, key
     # The circular blocks weight every day alike: no edge effect to explain.
-    for gone in ("moving-block", "n − 4", "fewer blocks"):
+    # An unmeasured claim and H3's old missing-G filter are gone too.
+    for gone in (
+        "moving-block",
+        "n − 4",
+        "fewer blocks",
+        "as often as no effect",
+        "H3 included",
+    ):
         assert gone not in text, gone
