@@ -1,4 +1,5 @@
-"""Tests for src.spread_regime.simulate: strike choice, fills, exits and P&L.
+"""Tests for src.spread_regime.simulate: strike choice, fills, exits and P&L, and
+for src.spread_regime.simulate_run: the run, its summary and its command line.
 
 Every test runs on a synthetic tape built so the answer is known by hand. Nothing
 here reaches R2, a database or the network: the simulator reads local files only,
@@ -34,7 +35,7 @@ from spread_regime_fixtures import (
     write_inputs,
 )
 
-from src.spread_regime import extract, manage, pricing, simulate
+from src.spread_regime import extract, manage, pricing, simulate, simulate_run
 
 
 def first_entry(*extra, puts=ENTRY_PUTS, calls=ENTRY_CALLS, settle_s=SPOT):
@@ -221,7 +222,7 @@ def test_the_summary_counts_each_entry_search_once():
     )
     # Every structure's row carries the entry's count; the summary takes one.
     assert pick(rows, structure="condor")["put_old_delta_drops"] == 1
-    lines = simulate.summary_lines(simulate.trades_frame(rows), [])
+    lines = simulate_run.summary_lines(simulate.trades_frame(rows), [])
     assert "candidates dropped for a delta over 5 minutes old: put 1, call 0" in lines
 
 
@@ -866,7 +867,7 @@ def test_run_writes_trades_and_skips_early_close_and_non_ok_days(tmp_path, capsy
         days,
         extra_manifest=[manifest_row("2026-03-12", "malformed", "first trade 09:31")],
     )
-    assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 0
+    assert simulate_run.main(["run", "--data-dir", str(tmp_path)]) == 0
 
     trades = pd.read_parquet(tmp_path / "trades.parquet")
     assert sorted(trades["date"].unique()) == ["2026-03-10", "2026-03-11"]
@@ -907,7 +908,7 @@ def test_trades_parquet_round_trips_its_columns_and_dtypes(tmp_path):
     ]
     reading = {"r_fires": False, "i_known_at": "10:23"}
     write_inputs(tmp_path, {DAY: rows}, readings={DAY: reading})
-    assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 0
+    assert simulate_run.main(["run", "--data-dir", str(tmp_path)]) == 0
     written = simulate.trades_frame(run_day(rows, fire=manage.Fire("10:23", "I")))
     read = pd.read_parquet(tmp_path / "trades.parquet")
     assert list(read.columns) == list(simulate.TRADE_COLUMNS)
@@ -943,7 +944,7 @@ def test_trades_parquet_round_trips_its_columns_and_dtypes(tmp_path):
 
 
 def test_run_without_a_manifest_fails_and_names_it(tmp_path, capsys):
-    assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 1
+    assert simulate_run.main(["run", "--data-dir", str(tmp_path)]) == 1
     assert "no manifest" in capsys.readouterr().out
     assert not (tmp_path / "trades.parquet").exists()
 
@@ -951,7 +952,7 @@ def test_run_without_a_manifest_fails_and_names_it(tmp_path, capsys):
 def test_run_without_day_features_fails_and_names_it(tmp_path, capsys):
     write_inputs(tmp_path, {DAY: good_day()})
     (tmp_path / "day_features.parquet").unlink()
-    assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 1
+    assert simulate_run.main(["run", "--data-dir", str(tmp_path)]) == 1
     assert "day_features.parquet" in capsys.readouterr().out
     assert not (tmp_path / "trades.parquet").exists()
 
@@ -967,7 +968,7 @@ def test_run_with_day_features_missing_a_column_fails_and_names_it(
     write_inputs(tmp_path, {DAY: good_day()})
     path = tmp_path / "day_features.parquet"
     pd.read_parquet(path).drop(columns=list(missing)).to_parquet(path, index=False)
-    assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 1
+    assert simulate_run.main(["run", "--data-dir", str(tmp_path)]) == 1
     out = capsys.readouterr().out
     assert f"day_features.parquet at {path} lacks {', '.join(missing)}" in out
     assert not (tmp_path / "trades.parquet").exists()
@@ -976,7 +977,7 @@ def test_run_with_day_features_missing_a_column_fails_and_names_it(
 def test_run_with_an_ok_day_missing_its_extract_or_readings_fails(tmp_path, capsys):
     write_inputs(tmp_path, {DAY: good_day()})
     extract.extract_path(tmp_path, DAY).unlink()
-    assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 1
+    assert simulate_run.main(["run", "--data-dir", str(tmp_path)]) == 1
     assert f"{DAY}: the manifest says ok but" in capsys.readouterr().out
 
     other = tmp_path / "other"
@@ -984,14 +985,14 @@ def test_run_with_an_ok_day_missing_its_extract_or_readings_fails(tmp_path, caps
     write_inputs(other, {DAY: good_day()})
     features = pd.read_parquet(other / "day_features.parquet")
     features.iloc[0:0].to_parquet(other / "day_features.parquet", index=False)
-    assert simulate.main(["run", "--data-dir", str(other)]) == 1
+    assert simulate_run.main(["run", "--data-dir", str(other)]) == 1
     assert f"{DAY}: no row in day_features.parquet" in capsys.readouterr().out
     assert not (other / "trades.parquet").exists()
 
 
 def test_run_with_no_day_to_simulate_fails(tmp_path, capsys):
     write_inputs(tmp_path, {"2026-11-27": on_day("2026-11-27", good_day())})
-    assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 1
+    assert simulate_run.main(["run", "--data-dir", str(tmp_path)]) == 1
     assert "no day to simulate" in capsys.readouterr().out
 
 
@@ -1013,14 +1014,28 @@ def run_child(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_the_cli_runs_under_python_m(tmp_path):
-    # `python -m` runs simulate as __main__, not under its package name.
+    # `python -m` runs simulate_run as __main__, not under its package name.
     write_inputs(tmp_path, {DAY: good_day()})
     done = run_child(
-        "-m", "src.spread_regime.simulate", "run", "--data-dir", str(tmp_path)
+        "-m", "src.spread_regime.simulate_run", "run", "--data-dir", str(tmp_path)
     )
     assert done.returncode == 0, done.stdout + done.stderr
     assert len(pd.read_parquet(tmp_path / "trades.parquet")) == 30
     assert "mid net total, hold_1430 / stop_2x / h3_managed: " in done.stdout
+
+
+def test_simulate_never_imports_its_run():
+    # The run imports the rules, never the reverse: simulate_run -> simulate.
+    code = (
+        "import sys\n"
+        "import src.spread_regime.simulate\n"
+        "print('src.spread_regime.simulate_run' in sys.modules)\n"
+        "import src.spread_regime.simulate_run\n"
+        "print('src.spread_regime.simulate_run' in sys.modules)\n"
+    )
+    done = run_child("-c", code)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines() == ["False", "True"]
 
 
 def test_pricing_and_manage_never_import_simulate():

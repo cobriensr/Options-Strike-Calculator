@@ -36,7 +36,7 @@ from spread_regime_fixtures import (
     write_inputs,
 )
 
-from src.spread_regime import manage, pricing, simulate
+from src.spread_regime import manage, pricing, simulate, simulate_run
 from src.spread_regime.features import spot_rows
 
 UNALIGNED = {"credit_mid_unaligned", "debit_mid_unaligned", "pnl_net_mid_unaligned"}
@@ -708,7 +708,7 @@ def test_a_run_reads_a_missing_r_as_no_contribution(tmp_path):
         "2026-03-11": {"r_fires": pd.NA, "i_known_at": None},
     }
     write_inputs(tmp_path, days, readings=readings)
-    assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 0
+    assert simulate_run.main(["run", "--data-dir", str(tmp_path)]) == 0
     trades = pd.read_parquet(tmp_path / "trades.parquet")
     h3 = trades.loc[trades["exit_policy"] == "h3_managed"].set_index(["date", "entry"])
     assert h3.loc[("2026-03-10", "09:00"), "h3_fire_reason"] == "I"
@@ -728,7 +728,7 @@ def test_a_run_with_an_i_known_at_off_the_grid_fails_before_simulating(
     }
     readings = {"2026-03-11": {"r_fires": True, "i_known_at": "10:5"}}
     write_inputs(tmp_path, days, readings=readings)
-    assert simulate.main(["run", "--data-dir", str(tmp_path)]) == 1
+    assert simulate_run.main(["run", "--data-dir", str(tmp_path)]) == 1
     out = capsys.readouterr().out
     assert "2026-03-11: i_known_at '10:5' is not an HH:MM minute at or before" in out
     assert "entries traded" not in out
@@ -746,7 +746,7 @@ def test_the_summary_counts_stops_h3_marks_and_totals():
         puts_at("11:11:30", (1.60, 1.80), (0.70, 0.90)),
         fire=manage.Fire("10:23", "I"),
     )
-    lines = simulate.summary_lines(simulate.trades_frame(rows), [])
+    lines = simulate_run.summary_lines(simulate.trades_frame(rows), [])
     for entry in simulate.ENTRIES:
         assert f"  put_spread {entry}: stopped 1 of 1, median 11:12" in lines
         assert f"  call_spread {entry}: stopped 0 of 1" in lines
@@ -782,7 +782,7 @@ def test_the_summary_counts_stops_h3_marks_and_totals():
 
 
 def test_the_summary_with_no_stop_and_no_firing():
-    lines = simulate.summary_lines(simulate.trades_frame(run_day(good_day())), [])
+    lines = simulate_run.summary_lines(simulate.trades_frame(run_day(good_day())), [])
     assert "  put_spread 09:00: stopped 0 of 1" in lines
     assert "  condor 09:00: stopped 0 of 1 (put 0, call 0)" in lines
     assert (
@@ -806,7 +806,7 @@ def test_the_summary_takes_medians_and_counts_only_h3_skips():
         pick(rows, policy="stop_2x").update(put_stopped=True, put_exit_time=clock)
         for entry, mae in zip(("09:00", "11:00"), maes, strict=True):
             pick(rows, entry)["mae_mid"] = mae
-    lines = simulate.summary_lines(simulate.trades_frame(first + second), [])
+    lines = simulate_run.summary_lines(simulate.trades_frame(first + second), [])
     assert "  put_spread 09:00: stopped 2 of 2, median 11:12:30" in lines
     assert any(
         line.startswith("median mae_mid under hold_1430: put_spread -25.00, ")
@@ -833,7 +833,7 @@ def test_the_summary_splits_clipped_closes_below_0_and_above_10():
     hold = pick(high, structure="condor")
     assert (hold["clips_below_0_mid"], hold["clips_above_10_mid"]) == (0, 2)
     assert pick(low)["clips_below_0_nat"] == 1
-    lines = simulate.summary_lines(simulate.trades_frame(high + low), [])
+    lines = simulate_run.summary_lines(simulate.trades_frame(high + low), [])
     assert (
         "clips at 14:30 under hold_1430, below 0 / above 10 (a condor counts each "
         "side and its total), mid: put_spread 1 / 1, call_spread 0 / 0, condor 1 / 2"
