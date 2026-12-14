@@ -125,7 +125,7 @@ const TABLE_LOOP_BUDGET_MS = 210_000;
 //          started at 209.99 s that takes 33 s (withDbRetry), after which the
 //          put is refused because the deadline has passed
 //     2 s  Sentry.flush
-//    42 s  reportCronRun: @axiomhq/js 1.6.1 aborts an ingest at 20 s, and
+//    42 s  reportCronRun: @axiomhq/js 1.8.0 aborts an ingest at 20 s, and
 //          fetch-retry waits 1 s and retries at once on the aborted signal,
 //          so 21 s per ingest (fetchClient.js:12-26); the event always carries
 //          `meta`, so a rejected first ingest is followed by a second (axiom.ts)
