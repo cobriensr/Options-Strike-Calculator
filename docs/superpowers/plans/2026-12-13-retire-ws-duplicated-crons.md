@@ -19,7 +19,7 @@
   - its own branch for Tasks 2 and 6.
   - The main session cherry-picks a task's commits onto `main` only inside that task's push window, then pushes at once. Another session's push to `main` would otherwise ship a held uw-stream or cron change mid-session.
 - **The cron-monitor trim's job table.** Each retirement (Tasks 5, 6, 11, 13) also removes the job from that job table and its tests, if the table has landed by then. Check with `git log --oneline -- api/_lib/ | grep -i "1c\|job table"`, and read the trim spec's status line.
-- Owner reads: Tasks 2 and 6 stay on a worktree branch until the owner says yes (spec, "Owner reads and methodology changes"). So does Task 5 Step 2, if it runs: it changes which strikes reach the Battle Map ladder, and with them its concentration label and magnet strike. `api/_lib/zero-gamma-tickers.ts` gets a comment-only edit, which is exempt.
+- Owner reads: Tasks 2 and 6 stay on a worktree branch until the owner says yes (spec, "Owner reads and methodology changes"). Task 5 Step 2 is not held: it changes which strikes reach the Battle Map ladder, and with them its concentration label and magnet strike, and the owner chose on 2026-12-13 to ship it with the rest of Task 5. Its owner notice (below) states the change. `api/_lib/zero-gamma-tickers.ts` gets a comment-only edit, which is exempt.
 - No migration and no new env var. Task 10 changes the value of `WS_CHANNELS` only.
 - No test touches a real database: uw-stream's `conftest.py` blocks asyncpg; api tests use `vi.mock` or pglite.
 - Constants, with the spec's values: `SETTLE_S = 5`, `MAX_WAIT_S = 180`, `STALE_TICK_S = 120`, `BEHIND_S = 600`, `ROLLUP_STUCK_S = 900`, `TRADE_VOLUME_STATEMENT_BAR` = 10 s, `TRADE_VOLUME_ROWS_PER_DAY_ASK` = 500,000, `QUIET_STRIKE_DROP_MAX` = 2%.
@@ -178,9 +178,9 @@ Work in a worktree branch, `worktree-battle-map-spot`, off `origin/main`.
 - Modify, if it has landed: the cron-monitor trim's job table (Global Constraints)
 
 - [ ] **Step 1: Delete and edit as listed.** Then confirm nothing still names the job or the gate: `grep -rn "fetch-gex-strike-expiry-etfs\|isFuturesRthCt" api src uw-stream scripts docs/ARCHITECTURE.md vercel.json` should return no hits. The file lists come from a grep on 2026-12-13, so trust a fresh grep over them.
-- [ ] **Step 2 (only if 0c's quiet-strike share is over 2%): widen the window, as an owner read.** In `getLatestGexPerStrikeWithDeltas`, the latest-row window becomes the session, and the LAG window keeps 35 min.
+- [ ] **Step 2 (only if 0c's quiet-strike share is over 2%): widen the window.** In `getLatestGexPerStrikeWithDeltas`, the latest-row window becomes the session, and the LAG window keeps 35 min.
   - Write the failing pglite test first: `it('keeps a strike whose last row is 50 minutes old')`. Its setup applies the migration that creates `gex_strike_0dte` as well as #111: the `rest_series` CTE reads `gex_strike_0dte` even when it is gated off. Run it, implement, and run it again.
-  - This step goes on its own commit and is held like Task 2 (Global Constraints, owner reads). Steps 1, 3 and 4 can ship without it.
+  - This step ships with the rest of Task 5 (owner's choice, 2026-12-13). Give it its own commit, so it can be reverted alone. Task 5's owner notice says the ladder may now keep strikes whose last update is older than 35 minutes, with 0c's quiet-strike share.
 - [ ] **Step 3: Run the cron and helper tests.** Run `npx vitest run api/__tests__/cron-schedules.test.ts api/__tests__/api-helpers.test.ts`. Expected: PASS.
 - [ ] **Step 4: Verify, review and commit.** Run `npm run review`; review tier Full. Commit `chore(cron): Retire fetch-gex-strike-expiry-etfs; uw-stream writes the same rows`. Push after 15:00 CT.
 - [ ] **Step 5: Delete the Sentry monitor (main session).** Delete `fetch-gex-strike-expiry-etfs` the same evening with `sentry-cli`. If the CLI isn't authorized, ask the owner to delete it in the Sentry UI.
