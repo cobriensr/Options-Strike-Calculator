@@ -90,7 +90,7 @@ Each pass:
 **Failure alarms.** A pass that raises is logged and sends a Sentry event. The loop goes on to the next minute. The net-flow pass also has the two alarms below.
 
 - **Grouping.** Each alarm has its own fixed message template, such as `"rollup pass net_flow failed: %s"`, with the source, date and numbers passed in `params`. `sentry_setup.capture_message` already sends the template and arguments apart, so Sentry groups by template (its docstring). Each alarm type is then one Sentry issue across days, not a new issue per session. No change to `sentry_setup.py` is needed.
-- **Rate limit.** Each alarm fires at most once per (alarm, source, session date). The in-process set of fired keys holds only the current session's keys and is cleared when the session date changes, so it stays bounded (R1).
+- **Rate limit.** Each alarm fires at most once per (alarm, source, session date). The in-process set of fired keys drops keys older than today ET − 3 days, so it stays bounded (R1). It isn't cleared on a session change: the trade-volume passes work on two session dates in the same minute, so clearing on each change would fire the same alarm again.
 
 ### Net flow → `flow_data` (Phases 3 and 4)
 
@@ -120,13 +120,19 @@ The inner join leaves out a label with no ticks, as `HAVING COUNT(*) > 0` would.
   - The rollup reproduces the common case with `$cutoff`. Phase 0a picks `$cutoff` (0 or 60 s) and `$session_start` (ET midnight or 09:30 ET) by fit against the REST rows. Phase 4b fits both again for SPX; SPX may not share SPY's values.
 - **When a label is ready.** Rows land late. `uw-stream/src/pipeline_stats.py` and `docs/superpowers/specs/uw-stream-pipeline-diagnostics-2026-11-13.md` record rows landing 24–44 s late at every :x0 and :x5 minute, which are exactly the label boundaries. Handlers also flush on a 2 s batch, with retries. Since `DO NOTHING` keeps the first value for good, the wall clock alone isn't enough. Label L is ready when either:
   - (a) the ticker's newest stored tick has `ts ≥ L + $cutoff + SETTLE_S`. The net-flow handler flushes in order (`flush_concurrency` defaults to 1 in `uw-stream/src/handlers/base.py`). So if UW sends ticks in `ts` order, a stored tick past the cutoff means every earlier tick has been stored too. Phase 0a measures how often ticks arrive out of `ts` order, which `SETTLE_S` has to cover.
-  - (b) the wall clock has passed `L + $cutoff + MAX_WAIT_S`, **and** the net-flow handler has nothing left to write: its queue is empty with no flush in flight, or its socket is down. This covers a quiet ticker and the close label, after which ticks may stop. The second condition stops (b) from freezing a low value while a backlog is still draining, which is when (a) is late. During an outage (b) writes whatever landed, and the stale alarm has already fired by then.
+  - (b) the wall clock has passed `L + $cutoff + MAX_WAIT_S`, **and** either the net-flow handler has written a row, for any ticker, stamped at or past `L + $cutoff`, or it is past 17:00 CT. This covers a quiet ticker, the close label (after which ticks may stop), and one ticker's socket being down.
+    - The handler keeps that mark in memory: `flushed_through`, the newest `ts` of a row it has written. It writes in arrival order, so a written row past the cutoff means nothing that arrived earlier is still waiting.
+    - The second condition stops (b) from freezing a low value while a backlog is still draining, which is when (a) is late.
+    - It replaces an earlier "handler idle" condition. With 87 tickers on one handler, the queue is almost never empty during the session, so that condition would rarely hold.
+    - After 17:00 CT only the wall clock counts. Any backlog has drained or been lost by then, so a full outage still gets whatever landed before the pass ends at 17:30 CT. The stale alarm has already fired by then.
 - **No look-ahead.** A label's value never includes a tick at or after `L + $cutoff`. A label written late (after a restart) can hold ticks that landed too late for a live pass. That is closer to the truth, and it is the same value the 0a backtest computes.
 - **`created_at` is set, not defaulted.** Each row gets `created_at = L + $cutoff`, the moment its value is complete.
   - The prior-day reader in `formatPriorDayFlowForClaude` (`api/_lib/analyze-context-formatters.ts`) takes `DISTINCT ON (source) … ORDER BY source, created_at DESC`. With a defaulted `created_at`, labels written in one statement would tie, and a label filled late would sort after the close label. Either way the "close" row would be the wrong one.
   - The other `flow_data` readers of `created_at` (grep of `FROM flow_data` across `api/`, `scripts/`, `ml/src/`) are `findMiddayRow`, which reads only `market_tide`, and the same `DISTINCT ON`.
 - **Label range and pass hours.**
   - Labels cover the span the REST rows cover today, measured in 0a. The default is the first regular-session label through the close label, from the trading calendar, so half days end early.
+  - The first label comes from 0a (`NET_FLOW_FIRST_LABEL`). The cron's gate opens at 09:25 ET, so its first run (09:26 ET) also writes any earlier label UW returns, such as 09:25 or pre-open windows.
+  - A label whose window closed before that first run (`L + 5 min ≤ 09:26 ET`) holds the whole window in the REST rows. The rollup writes those labels with a cutoff of `L + 5 min`, in a second statement of the same shape, if 0a confirms it on the REST rows.
   - The net-flow pass runs from the session open until 17:30 CT. After the close it only fills labels that are still missing, so a close label that a restart or a failed statement skipped is written later that evening, at its own `created_at`.
 - **Columns left alone.** `otm_ncp` and `otm_npp` stay NULL, as the cron leaves them. These sources are first-write-wins and are not in `flow_data_revisions` (that migration's description), so the rollup writes no revision rows.
 - **Stale-source alarm.** This replaces the cron's `checkDataQuality`. From `open + STALE_TICK_S` until the close, if a source's newest tick is more than `STALE_TICK_S` old at pass time, the pass sends one Sentry warning per source per session. It starts late so that it doesn't fire at every open, before the first tick has had time to arrive.
@@ -325,7 +331,8 @@ Gate: 0a passes for both.
   - Add `uw-stream/src/rollups.py` with `run_rollups()`, its heartbeat watcher, and the net-flow pass for `SPY → spy_flow` and `QQQ → qqq_flow`, using the `$cutoff`, `$session_start` and label range from 0a.
   - Wire it into `_run`, add the stub to `_stub_pipeline` in `uw-stream/tests/test_main.py`, and add `rollup_last_success` to `/health` and the pipeline-stats minute line.
   - Add `uw-stream/tests/test_rollups.py`, following uw-stream's existing DB test doubles. It covers:
-    - readiness by stream progress, and by `MAX_WAIT_S` only once the handler's queue is empty with no flush in flight;
+    - readiness by stream progress, and by `MAX_WAIT_S` only once the handler has written a row past the cutoff, or after 17:00 CT;
+    - pre-open labels written with the whole window, if 0a confirms them;
     - no tick at or after the cutoff;
     - several labels in one statement, each with `created_at = L + $cutoff`;
     - a late fill after a restart, and a missing close label filled after the close;
@@ -373,7 +380,7 @@ Gate: the 0e `EXPLAIN ANALYZE` is under `TRADE_VOLUME_STATEMENT_BAR`, and the ow
   - Update the docstring of `api/strike-trade-volume.ts` to name the new source and the change in totals, and fix the comments in `api/_lib/uw-rate-limit.ts` and `docs/ARCHITECTURE.md`.
   - The endpoint, its botid entry and `api/__tests__/endpoint-strike-trade-volume.test.ts` stay.
 - **Deploy.** 5a and 5b go out the same evening after 15:00 CT. While the cron still runs, the rollup skips every (date, ticker) it wrote, so the first rollup rows are the next session's.
-- **First-day check.** That evening, compare each label ticker's row count with 0e's (within ±25%), and spot-check one strike's minute against `ws_option_trades` (memory `feedback_spot_check_backfill_output`).
+- **First-day check.** On the first session after the push, from its close + 30 min, compare each label ticker's row count with 0e's (within ±25%), and spot-check one strike's minute against `ws_option_trades` (memory `feedback_spot_check_backfill_output`). The push evening itself has no rollup rows yet: the cron wrote that day, and the pass skips a date that has rows.
   - If the pass failed, the evening retries and the next morning's catch-up still have the session.
   - If the rollup turns out to be wrong, revert 5b. The days in between may be recoverable from REST: the cron's endpoint, `flow-per-strike-intraday`, takes a `date` parameter. Whether UW serves past dates on it is unchecked.
 - Delete the monitor.
