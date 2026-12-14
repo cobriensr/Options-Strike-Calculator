@@ -86,8 +86,12 @@ def _make_eda_df(n: int = 30) -> pd.DataFrame:
         ["NORMAL", "WIDE", "EXTREME"], size=n, p=[0.5, 0.35, 0.15]
     )
 
-    # Flow NCP values -- some positive, some negative
-    def _ncp(rng: np.random.Generator, n: int) -> np.ndarray:
+    # Flow premium values (NCP and NPP) -- some positive, some negative. The
+    # NPP columns draw from their own generator, so adding them moved none of
+    # the values drawn from ``rng``.
+    npp_rng = np.random.default_rng(43)
+
+    def _premium(rng: np.random.Generator, n: int) -> np.ndarray:
         return rng.uniform(-1e6, 1e6, n)
 
     df = pd.DataFrame(
@@ -127,15 +131,22 @@ def _make_eda_df(n: int = 30) -> pd.DataFrame:
             "dte0_net_charm": rng.uniform(-5e7, 5e7, n),
             "dte0_charm_pct": rng.uniform(-1, 1, n),
             "charm_slope": rng.uniform(-1, 1, n),
-            # Flow agreement & NCP sources
+            # Flow agreement & the NCP and NPP of each source
             "flow_agreement_t1": rng.integers(0, 8, n).astype(float),
-            "mt_ncp_t1": _ncp(rng, n),
-            "spx_ncp_t1": _ncp(rng, n),
-            "spy_ncp_t1": _ncp(rng, n),
-            "qqq_ncp_t1": _ncp(rng, n),
-            "spy_etf_ncp_t1": _ncp(rng, n),
-            "qqq_etf_ncp_t1": _ncp(rng, n),
-            "zero_dte_ncp_t1": _ncp(rng, n),
+            "mt_ncp_t1": _premium(rng, n),
+            "spx_ncp_t1": _premium(rng, n),
+            "spy_ncp_t1": _premium(rng, n),
+            "qqq_ncp_t1": _premium(rng, n),
+            "spy_etf_ncp_t1": _premium(rng, n),
+            "qqq_etf_ncp_t1": _premium(rng, n),
+            "zero_dte_ncp_t1": _premium(rng, n),
+            "mt_npp_t1": _premium(npp_rng, n),
+            "spx_npp_t1": _premium(npp_rng, n),
+            "spy_npp_t1": _premium(npp_rng, n),
+            "qqq_npp_t1": _premium(npp_rng, n),
+            "spy_etf_npp_t1": _premium(npp_rng, n),
+            "qqq_etf_npp_t1": _premium(npp_rng, n),
+            "zero_dte_npp_t1": _premium(npp_rng, n),
             # Day metadata
             "day_of_week": [d.weekday() for d in dates],
             "is_friday": [d.weekday() == 4 for d in dates],
@@ -1030,6 +1041,187 @@ class TestSavedEmptyPredictorListsCarryANote:
         eda_section = saved_sections["eda"]
         assert eda_section["top_range_predictors"] == []
         assert eda_section["top_range_predictors_note"] == _not_enough(40)
+
+
+# ── Flow sources are scored on NCP - NPP ──────────────────────
+#
+# A premium source calls the day up when net call premium beats net put
+# premium (NCP - NPP > 0), down when it is below 0. A day with no difference,
+# or with either premium missing, is not scored. flow_analysis, key_findings
+# and save_findings (its flow_reliability) all read it that way.
+
+_FLOW_LABELS = {
+    "mt": "Market Tide",
+    "spx": "SPX Net Flow",
+    "spy": "SPY Net Flow",
+    "qqq": "QQQ Net Flow",
+    "spy_etf": "SPY ETF Tide",
+    "qqq_etf": "QQQ ETF Tide",
+    "zero_dte": "0DTE Index",
+}
+
+
+def _with_flow(ncp, npp, direction, days: int = 10) -> pd.DataFrame:
+    """_make_eda_df with the same T1 NCP, NPP and settlement on every source.
+
+    Each of the three is a list with one entry per day, or one value for all
+    `days` days.
+    """
+    for value in (ncp, npp, direction):
+        if isinstance(value, list):
+            days = len(value)
+    df = _make_eda_df(days)
+    for prefix in _FLOW_LABELS:
+        df[f"{prefix}_ncp_t1"] = ncp
+        df[f"{prefix}_npp_t1"] = npp
+    df["settlement_direction"] = direction
+    return df
+
+
+def _mixed_flow_df() -> pd.DataFrame:
+    """13 days, 8 of them scored, 6 of those called right.
+
+    days 0-5   NCP 4, NPP 1: up, settled UP (right)
+    days 6-7   NCP 4, NPP 9: down, settled UP (wrong)
+    days 8-9   NCP 0, NPP 0: no call (the old NCP > 0 rule called these down,
+               right on a DOWN day)
+    day 10     NCP missing; day 11 NPP missing: no call
+    day 12     up, but no settlement direction: not scored
+    """
+    ncp = [4.0] * 8 + [0.0, 0.0, np.nan, 2.0, 4.0]
+    npp = [1.0] * 6 + [9.0, 9.0, 0.0, 0.0, 1.0, np.nan, 1.0]
+    direction = ["UP"] * 8 + ["DOWN", "DOWN", "UP", "UP", None]
+    return _with_flow(ncp, npp, direction)
+
+
+class TestFlowSourcesScoreNcpMinusNpp:
+    def test_a_put_heavy_day_is_a_right_down_call_in_the_printed_table(self, capsys):
+        # NCP +1M but NPP +3M: calls bought, puts bought three times as hard.
+        # NCP alone calls it up; NCP - NPP calls it down. It settled DOWN.
+        df = _with_flow(1e6, 3e6, "DOWN")
+
+        flow_analysis(df)
+
+        out = capsys.readouterr().out
+        for label in _FLOW_LABELS.values():
+            assert re.search(rf"{label}\s+10/10 \(100%\)", out), label
+
+    def test_a_put_heavy_day_is_a_right_down_call_in_the_saved_counts(
+        self, saved_sections
+    ):
+        df = _with_flow(1e6, 3e6, "DOWN")
+
+        eda.save_findings(df)
+
+        assert saved_sections["eda"]["flow_reliability"] == {
+            label: {"correct": 10, "total": 10, "rate": 1.0}
+            for label in _FLOW_LABELS.values()
+        }
+
+    def test_a_put_heavy_day_is_a_right_down_call_in_the_key_findings(self, capsys):
+        df = _with_flow(1e6, 3e6, "DOWN")
+
+        key_findings(df)
+
+        out = capsys.readouterr().out
+        trust = next(line for line in out.splitlines() if "- Trust:" in line)
+        for label in (
+            "SPX Net Flow",
+            "SPY ETF Tide",
+            "QQQ ETF Tide",
+            "Market Tide",
+            "QQQ Net Flow",
+        ):
+            assert f"{label} (100%)" in trust, label
+
+    def test_a_call_heavy_day_that_settled_down_is_a_wrong_call(self, saved_sections):
+        df = _with_flow(3e6, 1e6, "DOWN")
+
+        eda.save_findings(df)
+
+        reliability = saved_sections["eda"]["flow_reliability"]
+        assert reliability["Market Tide"] == {"correct": 0, "total": 10, "rate": 0.0}
+
+    def test_no_difference_or_a_missing_value_leaves_the_denominator(
+        self, saved_sections, capsys
+    ):
+        df = _mixed_flow_df()
+
+        eda.save_findings(df)
+        flow_analysis(df)
+        key_findings(df)
+
+        reliability = saved_sections["eda"]["flow_reliability"]
+        assert reliability == {
+            label: {"correct": 6, "total": 8, "rate": 0.75}
+            for label in _FLOW_LABELS.values()
+        }
+        out = capsys.readouterr().out
+        assert re.search(r"SPX Net Flow\s+6/8 \(75%\)", out)
+        assert "SPX Net Flow (75%)" in out
+
+    @pytest.mark.parametrize(
+        ("days", "scored"), [(7, 5), (6, 4)], ids=["five-scored", "four-scored"]
+    )
+    def test_the_minimum_of_five_counts_scored_days(
+        self, saved_sections, capsys, days, scored
+    ):
+        # The last two days have no difference, so they are not scored. Six
+        # rows would pass a minimum on rows; four scored days do not pass it.
+        ncp = [4.0] * (days - 2) + [0.0, 0.0]
+        npp = [1.0] * (days - 2) + [0.0, 0.0]
+        df = _with_flow(ncp, npp, "UP")
+
+        eda.save_findings(df)
+        flow_analysis(df)
+        key_findings(df)
+
+        reliability = saved_sections["eda"]["flow_reliability"]
+        out = capsys.readouterr().out
+        if scored >= 5:
+            assert reliability["Market Tide"] == {
+                "correct": scored,
+                "total": scored,
+                "rate": 1.0,
+            }
+            assert "Market Tide" in out
+        else:
+            assert reliability == {}
+            assert "Market Tide" not in out
+            assert "FLOW RELIABILITY" not in out
+
+    @pytest.mark.parametrize(
+        "dropped",
+        [["qqq_etf_ncp_t1"], ["qqq_etf_ncp_t1", "qqq_etf_npp_t1"]],
+        ids=["ncp-only", "ncp-and-npp"],
+    )
+    def test_a_source_with_no_ncp_column_is_skipped(
+        self, saved_sections, capsys, dropped
+    ):
+        df = _with_flow(1e6, 3e6, "DOWN").drop(columns=dropped)
+
+        eda.save_findings(df)
+        flow_analysis(df)
+        key_findings(df)
+
+        reliability = saved_sections["eda"]["flow_reliability"]
+        assert "QQQ ETF Tide" not in reliability
+        assert len(reliability) == 6
+        assert "QQQ ETF Tide" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        "analysis",
+        [flow_analysis, key_findings, eda.save_findings],
+        ids=["flow_analysis", "key_findings", "save_findings"],
+    )
+    def test_an_ncp_column_without_its_npp_column_raises(
+        self, saved_sections, analysis
+    ):
+        # saved_sections stubs the findings write for save_findings.
+        df = _with_flow(1e6, 3e6, "DOWN").drop(columns=["spx_npp_t1"])
+
+        with pytest.raises(KeyError, match="spx_npp_t1"):
+            analysis(df)
 
 
 # ── The review grade is not analysed ──────────────────────────

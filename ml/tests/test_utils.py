@@ -28,6 +28,7 @@ from utils import (
     NO_VIEW_LABEL,
     VOLATILITY_FEATURES,
     filter_by_completeness,
+    flow_leans_up,
     get_connection,
     load_data,
     load_env,
@@ -151,6 +152,126 @@ class TestFilterByCompleteness:
 
         assert len(filter_by_completeness(df, threshold=0.4)) == 2
         assert len(filter_by_completeness(df, threshold=0.95)) == 0
+
+
+# ── flow_leans_up ─────────────────────────────────────────────
+
+
+def _flow_frame(ncp, npp, prefix="spx", checkpoint="t1") -> pd.DataFrame:
+    """One day per (ncp, npp) pair, with the columns a training_features frame has."""
+    return pd.DataFrame(
+        {f"{prefix}_ncp_{checkpoint}": ncp, f"{prefix}_npp_{checkpoint}": npp},
+        index=pd.date_range("2026-01-05", periods=len(ncp), freq="B", name="date"),
+    )
+
+
+class TestFlowLeansUp:
+    """A premium source leans up when NCP - NPP > 0, down when it is < 0.
+
+    NCP is call premium bought at the ask minus sold at the bid, and NPP is the
+    same for puts. The day is bullish when call buying beats put buying.
+    """
+
+    @pytest.mark.parametrize(
+        ("ncp", "npp", "leans_up"),
+        [
+            pytest.param(100.0, 20.0, True, id="calls-bought-harder"),
+            pytest.param(-100.0, 20.0, False, id="calls-sold-puts-bought"),
+            # The reason for the rule: both sides bought, puts three times as hard.
+            pytest.param(100.0, 300.0, False, id="ncp-positive-but-puts-harder"),
+            pytest.param(-50.0, -200.0, True, id="ncp-negative-but-puts-sold-harder"),
+            # Zero NCP used to be a "down" call (ncp > 0 is False). Put selling
+            # with no call premium is a bullish day.
+            pytest.param(0.0, -1.0, True, id="zero-ncp-puts-sold"),
+            pytest.param(0.0, 1.0, False, id="zero-ncp-puts-bought"),
+            pytest.param(5.0, 5.0, None, id="equal-premium-is-no-call"),
+            pytest.param(0.0, 0.0, None, id="zero-both-is-no-call"),
+            pytest.param(np.nan, 5.0, None, id="nan-ncp"),
+            pytest.param(5.0, np.nan, None, id="nan-npp"),
+            pytest.param(np.nan, np.nan, None, id="nan-both"),
+        ],
+    )
+    def test_the_call_for_one_day(self, ncp, npp, leans_up):
+        result = flow_leans_up(_flow_frame([ncp], [npp]), "spx", "t1")
+
+        if leans_up is None:
+            assert result.iloc[0] is pd.NA
+        else:
+            assert not pd.isna(result.iloc[0])
+            assert bool(result.iloc[0]) is leans_up
+
+    def test_returns_the_nullable_boolean_dtype(self):
+        result = flow_leans_up(
+            _flow_frame([1.0, -1.0, np.nan], [0.0, 0.0, 0.0]), "spx", "t1"
+        )
+
+        assert result.dtype == "boolean"
+        assert result.tolist() == [True, False, pd.NA]
+
+    def test_is_boolean_when_every_day_is_missing_and_when_there_are_no_days(self):
+        all_missing = flow_leans_up(_flow_frame([np.nan], [np.nan]), "spx", "t1")
+        no_days = flow_leans_up(_flow_frame([], []), "spx", "t1")
+
+        assert all_missing.dtype == "boolean"
+        assert no_days.dtype == "boolean"
+        assert len(no_days) == 0
+
+    def test_keeps_the_index_of_the_frame(self):
+        df = _flow_frame([1.0, -1.0, 3.0], [0.0, 0.0, 9.0])
+
+        result = flow_leans_up(df, "spx", "t1")
+
+        assert result.index.equals(df.index)
+        assert result.tolist() == [True, False, False]
+
+    def test_reads_the_prefix_and_checkpoint_it_is_given(self):
+        df = _flow_frame([10.0], [1.0], prefix="spy_etf", checkpoint="t2")
+        df["spy_etf_ncp_t1"] = -10.0
+        df["spy_etf_npp_t1"] = 1.0
+        df["spx_ncp_t2"] = -10.0
+        df["spx_npp_t2"] = 1.0
+
+        assert flow_leans_up(df, "spy_etf", "t2").tolist() == [True]
+        assert flow_leans_up(df, "spy_etf", "t1").tolist() == [False]
+        assert flow_leans_up(df, "spx", "t2").tolist() == [False]
+
+    def test_reads_object_columns_with_missing_values(self):
+        """A column of Decimal and None (a Postgres NUMERIC read without float
+        coercion) is a call or a missing day, never an error."""
+        from decimal import Decimal
+
+        df = pd.DataFrame(
+            {
+                "spx_ncp_t1": pd.Series(
+                    [Decimal("5"), None, Decimal("-5")], dtype=object
+                ),
+                "spx_npp_t1": pd.Series(
+                    [Decimal("1"), Decimal("1"), Decimal("-9")], dtype=object
+                ),
+            }
+        )
+
+        assert flow_leans_up(df, "spx", "t1").tolist() == [True, pd.NA, True]
+
+    def test_a_missing_npp_column_raises_key_error(self):
+        df = _flow_frame([1.0, 2.0], [1.0, 2.0]).drop(columns=["spx_npp_t1"])
+
+        with pytest.raises(KeyError, match="spx_npp_t1"):
+            flow_leans_up(df, "spx", "t1")
+
+    def test_a_missing_ncp_column_raises_key_error(self):
+        df = _flow_frame([1.0, 2.0], [1.0, 2.0]).drop(columns=["spx_ncp_t1"])
+
+        with pytest.raises(KeyError, match="spx_ncp_t1"):
+            flow_leans_up(df, "spx", "t1")
+
+    def test_does_not_change_the_frame(self):
+        df = _flow_frame([1.0, np.nan], [0.0, 1.0])
+        before = df.copy()
+
+        flow_leans_up(df, "spx", "t1")
+
+        pd.testing.assert_frame_equal(df, before)
 
 
 # ── load_env tests ─────────────────────────────────────────────

@@ -34,6 +34,7 @@ from utils import (
     POST_CUT_COLUMNS,
     RETIRED_COLUMNS,
     filter_by_completeness,
+    flow_leans_up,
     load_data,
     save_section_findings,
     section,
@@ -500,6 +501,31 @@ def charm_analysis(df: pd.DataFrame) -> None:
 # ── Analysis 4: Flow Agreement ───────────────────────────────
 
 
+def _flow_hits(df: pd.DataFrame, prefix: str) -> tuple[int, int] | None:
+    """(days the source's T1 call matched the settlement, days scored), or None.
+
+    A day's call is the sign of NCP - NPP (`flow_leans_up`), not of NCP alone:
+    the day is up when call buying beats put buying. A day is scored when it
+    has a call (neither premium missing, and the two not equal) and a
+    settlement direction; every other day is out of the denominator.
+
+    None when the source has no `<prefix>_ncp_t1` column (it is absent, so it
+    is skipped) or fewer than 5 days are scored. A frame that has the NCP
+    column but not the NPP column raises KeyError.
+    """
+    if f"{prefix}_ncp_t1" not in df.columns:
+        return None
+    leans_up = flow_leans_up(df, prefix, "t1")
+    direction = df["settlement_direction"]
+    scored = leans_up.notna() & direction.notna()
+    total = int(scored.sum())
+    if total < 5:
+        return None
+    actual_up = direction[scored] == "UP"
+    correct = int((leans_up[scored].astype(bool) == actual_up).sum())
+    return correct, total
+
+
 def flow_analysis(df: pd.DataFrame) -> None:
     section("4. FLOW SOURCE RELIABILITY")
     print("  Which flow sources actually predict settlement direction?\n")
@@ -507,30 +533,23 @@ def flow_analysis(df: pd.DataFrame) -> None:
     has_flow = df[df["flow_agreement_t1"].notna()].copy()
 
     # Per-source reliability (the most actionable table)
+    # (column prefix, label). A source is scored on the sign of NCP - NPP.
     sources = [
-        ("mt_ncp_t1", "Market Tide"),
-        ("spx_ncp_t1", "SPX Net Flow"),
-        ("spy_ncp_t1", "SPY Net Flow"),
-        ("qqq_ncp_t1", "QQQ Net Flow"),
-        ("spy_etf_ncp_t1", "SPY ETF Tide"),
-        ("qqq_etf_ncp_t1", "QQQ ETF Tide"),
-        ("zero_dte_ncp_t1", "0DTE Index"),
+        ("mt", "Market Tide"),
+        ("spx", "SPX Net Flow"),
+        ("spy", "SPY Net Flow"),
+        ("qqq", "QQQ Net Flow"),
+        ("spy_etf", "SPY ETF Tide"),
+        ("qqq_etf", "QQQ ETF Tide"),
+        ("zero_dte", "0DTE Index"),
     ]
 
     source_results = []
-    for col, label in sources:
-        if col not in has_flow.columns:
+    for prefix, label in sources:
+        hits = _flow_hits(has_flow, prefix)
+        if hits is None:
             continue
-        has_both = has_flow[[col, "settlement_direction"]].dropna()
-        if len(has_both) < 5:
-            continue
-
-        ncp = has_both[col].astype(float)
-        direction = has_both["settlement_direction"]
-        predicted_up = ncp > 0
-        actual_up = direction == "UP"
-        correct = (predicted_up == actual_up).sum()
-        total = len(has_both)
+        correct, total = hits
         pct = correct / total
 
         lo, hi = proportion_confint(correct, total, method="wilson")
@@ -841,24 +860,22 @@ def key_findings(df: pd.DataFrame) -> None:
     # Flow reliability summary
     if "settlement_direction" in df.columns:
         has_flow = df[df["settlement_direction"].notna()]
+        # (column prefix, label). A source is scored on the sign of NCP - NPP.
         sources = [
-            ("spx_ncp_t1", "SPX Net Flow"),
-            ("spy_etf_ncp_t1", "SPY ETF Tide"),
-            ("qqq_etf_ncp_t1", "QQQ ETF Tide"),
-            ("mt_ncp_t1", "Market Tide"),
-            ("qqq_ncp_t1", "QQQ Net Flow"),
+            ("spx", "SPX Net Flow"),
+            ("spy_etf", "SPY ETF Tide"),
+            ("qqq_etf", "QQQ ETF Tide"),
+            ("mt", "Market Tide"),
+            ("qqq", "QQQ Net Flow"),
         ]
         useful = []
         anti = []
-        for col, label in sources:
-            if col not in has_flow.columns:
+        for prefix, label in sources:
+            hits = _flow_hits(has_flow, prefix)
+            if hits is None:
                 continue
-            subset = has_flow[[col, "settlement_direction"]].dropna()
-            if len(subset) < 5:
-                continue
-            ncp = subset[col].astype(float)
-            actual_up = subset["settlement_direction"] == "UP"
-            pct = ((ncp > 0) == actual_up).sum() / len(subset)
+            correct, total = hits
+            pct = correct / total
             if pct >= 0.55:
                 useful.append(f"{label} ({pct:.0%})")
             elif pct < 0.40:
@@ -890,25 +907,21 @@ def save_findings(df: pd.DataFrame) -> None:
     flow_rel = {}
     if "settlement_direction" in df.columns:
         has_flow = df[df["settlement_direction"].notna()]
+        # (column prefix, label). A source is scored on the sign of NCP - NPP.
         sources = [
-            ("mt_ncp_t1", "Market Tide"),
-            ("spx_ncp_t1", "SPX Net Flow"),
-            ("spy_ncp_t1", "SPY Net Flow"),
-            ("qqq_ncp_t1", "QQQ Net Flow"),
-            ("spy_etf_ncp_t1", "SPY ETF Tide"),
-            ("qqq_etf_ncp_t1", "QQQ ETF Tide"),
-            ("zero_dte_ncp_t1", "0DTE Index"),
+            ("mt", "Market Tide"),
+            ("spx", "SPX Net Flow"),
+            ("spy", "SPY Net Flow"),
+            ("qqq", "QQQ Net Flow"),
+            ("spy_etf", "SPY ETF Tide"),
+            ("qqq_etf", "QQQ ETF Tide"),
+            ("zero_dte", "0DTE Index"),
         ]
-        for col, label in sources:
-            if col not in has_flow.columns:
+        for prefix, label in sources:
+            hits = _flow_hits(has_flow, prefix)
+            if hits is None:
                 continue
-            subset = has_flow[[col, "settlement_direction"]].dropna()
-            if len(subset) < 5:
-                continue
-            ncp = subset[col].astype(float)
-            actual_up = subset["settlement_direction"] == "UP"
-            correct = int(((ncp > 0) == actual_up).sum())
-            total = len(subset)
+            correct, total = hits
             flow_rel[label] = {
                 "correct": correct,
                 "total": total,

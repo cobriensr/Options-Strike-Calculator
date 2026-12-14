@@ -631,6 +631,39 @@ def validate_dataframe(
         )
 
 
+# ── Flow Direction ──────────────────────────────────────────
+
+
+def flow_leans_up(df: pd.DataFrame, prefix: str, checkpoint: str) -> pd.Series:
+    """Which way a premium flow source leans at a checkpoint, one value per day.
+
+    Reads `<prefix>_ncp_<checkpoint>` and `<prefix>_npp_<checkpoint>`. NCP is
+    net call premium (bought at the ask minus sold at the bid) and NPP is the
+    same for puts, so the source leans up when call buying beats put buying:
+    NCP - NPP > 0, not NCP > 0. NCP +$100M with NPP +$300M is a down day.
+
+    Returns the nullable "boolean" dtype: True when NCP - NPP > 0, False when
+    it is < 0, and <NA> when either value is missing or the difference is
+    exactly 0. A day with <NA> leans neither way, so a caller leaves it out of
+    its denominator.
+
+    Stated change: a zero difference used to count as a "down" call, because
+    `ncp > 0` is False at 0. It now counts for neither side.
+
+    A missing NCP or NPP column raises KeyError. The frames come from
+    `SELECT f.*` on training_features, so a missing column is a bug, not an
+    absent source.
+
+    For premium sources only (market tide, SPX/SPY/QQQ flow, the ETF tides and
+    the 0DTE index). The delta-flow columns hold total and directional delta,
+    whose difference is not a direction.
+    """
+    ncp = df[f"{prefix}_ncp_{checkpoint}"].astype(float)
+    npp = df[f"{prefix}_npp_{checkpoint}"].astype(float)
+    diff = ncp - npp
+    return (diff > 0).astype("boolean").mask(diff.isna() | (diff == 0))
+
+
 # ── Formatting Helpers ──────────────────────────────────────
 
 
