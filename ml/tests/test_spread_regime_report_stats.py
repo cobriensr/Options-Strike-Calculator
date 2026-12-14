@@ -215,8 +215,8 @@ def test_interval_without_ranks_when_the_interval_clears_zero_but_ranks_do_not(
 
 
 def test_a_paired_hypothesis_reports_the_typical_day_beside_the_mean():
-    # Ten fired days. The 3 largest by size are +500, -400 and +300, so they
-    # give 400 of the summed 615; the 3 most positive would give 1,000.
+    # Ten fired days. The 3 largest by size are +500, -400 and +300, so the
+    # other 7 average 215 / 7; without the 3 most positive it would be -55.
     diffs = [500.0, 300.0, -400.0, 200.0, -10.0, -20.0, 0.0, 5.0, 15.0, 25.0]
     rows = [{"h3_fired": True, PUT: -50.0, PUT_H3: -50.0 + d} for d in diffs]
     found = report_stats.evaluate("H3", days_frame(rows))
@@ -224,7 +224,7 @@ def test_a_paired_hypothesis_reports_the_typical_day_beside_the_mean():
     assert typical.median == pytest.approx(10.0)
     assert (typical.worse, typical.better, typical.tied) == (3, 6, 1)
     assert typical.tied == found.n_zero
-    assert typical.top_share == pytest.approx(100 * 400 / 615)
+    assert typical.mean_without_top == pytest.approx(215 / 7)
     assert math.isnan(typical.median_a) and math.isnan(typical.median_b)
     # A difference within the zero tolerance is a tie, as Wilcoxon counts it.
     rows.append({"h3_fired": True, PUT: 0.1 + 0.2, PUT_H3: 0.3})
@@ -242,7 +242,7 @@ def test_an_unpaired_hypothesis_reports_each_groups_median_day():
     assert typical.median_b == pytest.approx(other.median())
     assert typical.median == pytest.approx(deep.median() - other.median())
     assert (typical.worse, typical.better, typical.tied) == (0, 0, 0)
-    assert math.isnan(typical.top_share)
+    assert math.isnan(typical.mean_without_top)
 
 
 @pytest.mark.parametrize(
@@ -454,18 +454,30 @@ def test_h3_with_every_difference_zero_has_no_p():
     found = report_stats.evaluate("H3", days_frame(rows))
     assert (found.n, found.n_zero) == (12, 12)
     assert math.isnan(found.p)
-    # A summed difference of 0 has no share for the largest days to give.
+    # Without its 3 largest days, nine ties still average 0.
     assert found.typical.tied == 12
-    assert math.isnan(found.typical.top_share)
+    assert found.typical.mean_without_top == 0.0
 
 
-def test_a_summed_difference_of_float_noise_has_no_share():
-    # 0.1 + 0.2 - 0.3 sums to about 5.6e-17, not 0: a share over it would be
-    # noise divided by noise.
-    rows = [{"h3_fired": True, PUT: 0.0, PUT_H3: d} for d in (0.1, 0.2, -0.3)]
+@pytest.mark.parametrize(
+    ("diffs", "expected"),
+    [
+        # Nothing is left once the 3 largest are gone.
+        ((0.1, 0.2, -0.3), NAN),
+        # One day is left: its own value. The text hides it (under 3 days).
+        ((10.0, -20.0, 30.0, 1.0), 1.0),
+        # A tie in size at the edge drops the earlier day (-4), as nlargest's
+        # keep="first" does, so the later 4 and the 1 are left.
+        ((6.0, 5.0, -4.0, 4.0, 1.0), 2.5),
+    ],
+)
+def test_the_mean_without_the_largest_days_drops_them_by_size(diffs, expected):
+    rows = [{"h3_fired": True, PUT: 0.0, PUT_H3: d} for d in diffs]
     found = report_stats.evaluate("H3", days_frame(rows))
-    assert 0 < abs(found.diff * found.n) <= report_rules.ZERO_TOLERANCE
-    assert math.isnan(found.typical.top_share)
+    if math.isnan(expected):
+        assert math.isnan(found.typical.mean_without_top)
+    else:
+        assert found.typical.mean_without_top == pytest.approx(expected)
 
 
 # ── Sensitivity ─────────────────────────────────────────────────────────────

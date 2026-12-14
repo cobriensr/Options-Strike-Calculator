@@ -205,8 +205,8 @@ class Typical:
     worse: int  # paired: days A was worse than B; 0 when unpaired
     better: int
     tied: int  # within ZERO_TOLERANCE, as Wilcoxon counts its zeros
-    top_share: float  # paired: % of the summed difference from the TOP_DAYS
-    # largest days by size; NaN when unpaired or the sum is 0
+    mean_without_top: float  # paired: the mean difference once the TOP_DAYS
+    # largest days by size are dropped; NaN when unpaired or none is left
 
 
 def typical_sign(typical: Typical) -> int:
@@ -373,10 +373,10 @@ def _paired(
 
 
 def _paired_typical(diff: pd.Series, zeros: int) -> Typical:
-    """The typical day of a paired series whose near-zero differences are 0."""
-    total = float(diff.sum())
-    largest = diff.loc[diff.abs().nlargest(TOP_DAYS).index]
-    share = 100 * float(largest.sum()) / total if abs(total) > ZERO_TOLERANCE else NAN
+    """The typical day of a paired series whose near-zero differences are 0.
+    The largest days by size go first on a tie, in date order (nlargest's
+    keep="first")."""
+    rest = diff.drop(diff.abs().nlargest(TOP_DAYS).index)
     return Typical(
         float(diff.median()),
         NAN,
@@ -384,7 +384,7 @@ def _paired_typical(diff: pd.Series, zeros: int) -> Typical:
         int((diff < 0).sum()),
         int((diff > 0).sum()),
         zeros,
-        share,
+        mean_or_nan(rest),
     )
 
 

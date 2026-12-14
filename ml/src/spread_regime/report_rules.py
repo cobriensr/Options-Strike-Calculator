@@ -43,9 +43,9 @@ rulings folded in.
   Typical day descriptive figures, not a test, shown where a mean and its rank
               test part ways: paired, the median per-day difference, the days A
               was worse than, better than and tied with B (a tie within 1e-9),
-              and the share of the summed difference the 3 largest days by size
-              give; unpaired, each group's median day. No p-value: a sign test
-              there would sit outside the BH family.
+              and the mean difference without the 3 largest days by size (not
+              shown when under 3 days are left); unpaired, each group's median
+              day. No p-value: a sign test there would sit outside the BH family.
   Sensitivity the smallest mean difference detectable at one-sided alpha 0.05 and
               80% power: `tt_ind_solve_power` x the pooled SD (unpaired),
               `tt_solve_power` x the SD of the differences (paired). Approximate.
@@ -108,8 +108,8 @@ TAIL_PCT = (100.0 - INTERVAL_PCT) / 2
 ALPHA = 0.05  # one-sided, for the sensitivity line
 POWER = 0.80
 ZERO_TOLERANCE = 1e-9  # dollars: a paired difference this close to 0 is a zero
-# The typical-day descriptives beside a paired test name the share of the summed
-# difference that this many largest days (by size) give.
+# The typical-day descriptives beside a paired test give the mean difference
+# without this many largest days (by size).
 TOP_DAYS = 3
 TRAILING_DAYS = 60  # the robustness check's window of prior simulated days
 # The old study's deep-negative cut on its whole-day G (gex_pm1pct_b): the

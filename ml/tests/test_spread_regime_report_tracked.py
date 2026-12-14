@@ -360,7 +360,7 @@ def test_an_interval_clear_of_zero_whose_ranks_do_not_reject_says_how_the_typica
     analysis = report_analysis.analyze(trades, day_features, manifest)
     key = (report_rules.OOS_SAMPLE.name, "H3")
     found = analysis.results[key]
-    typical = dataclasses.replace(found.typical, median=median, top_share=73.7)
+    typical = dataclasses.replace(found.typical, median=median, mean_without_top=47.96)
     carried = dataclasses.replace(
         found, interval=(10.62, 338.55), p=0.412, typical=typical
     )
@@ -368,11 +368,12 @@ def test_an_interval_clear_of_zero_whose_ranks_do_not_reject_says_how_the_typica
         dataclasses.replace(analysis, results={**analysis.results, key: carried}),
         "2026-12-13",
     )
+    assert found.n - 3 >= report_rules.MIN_TRACKED_DAYS
     figures = (
         f"median per-day difference {report_format.money(median)}, managed worse "
         f"on {typical.worse} of {found.n} days, better on {typical.better} and tied "
-        f"on {typical.tied}, and the 3 largest days by size give 73.7% of the "
-        "summed difference"
+        f"on {typical.tied}, and the mean without its 3 largest days by size is "
+        "47.96"
     )
     named = next(line for line in text.splitlines() if line.startswith("- H3 OOS:"))
     assert "90% interval [10.62, 338.55], one-sided p 0.412" in named
@@ -383,6 +384,7 @@ def test_an_interval_clear_of_zero_whose_ranks_do_not_reject_says_how_the_typica
     assert f"(p 0.412); descriptive: {figures}, so {reading}." in plain
     for claim in FIXED_CLAIMS:
         assert claim not in text, claim
+    assert "of the summed difference" not in text
     # Figures beside a test, not a test: no p-value of their own.
     assert "sign test" not in text
     rejected = dataclasses.replace(carried, p=0.01)
@@ -447,6 +449,28 @@ def test_typical_figures_over_two_days_stay_out_of_the_text():
     assert "its descriptive figures are not shown (under 3 days)." in plain
     assert "123.45" not in text
     assert "goes the other way" not in named + plain
+
+
+@pytest.mark.parametrize("pairs", [3, 4, 5])
+def test_a_mean_without_the_largest_days_over_under_three_days_stays_out(pairs):
+    # With 3 to 5 pairs, 0 to 2 days are left once the 3 largest go: that mean
+    # would be one or two days' own, or nothing.
+    trades, day_features, manifest = study()
+    analysis = report_analysis.analyze(trades, day_features, manifest)
+    key = (report_rules.IS_SAMPLE.name, "H3")
+    found = analysis.results[key]
+    typical = dataclasses.replace(found.typical, median=-60.0, mean_without_top=12.34)
+    split = dataclasses.replace(found, n=pairs, diff=50.0, p=0.9, typical=typical)
+    text = report_tracked.tracked_report(
+        dataclasses.replace(analysis, results={**analysis.results, key: split}),
+        "2026-12-13",
+    )
+    named = next(line for line in text.splitlines() if line.startswith("- H3 IS:"))
+    assert (
+        "and the mean without its 3 largest days by size is not shown (under 3 "
+        "days); the typical day goes the other way."
+    ) in named
+    assert "12.34" not in text
 
 
 def test_a_typical_day_that_agrees_where_the_ranks_reject_says_so():

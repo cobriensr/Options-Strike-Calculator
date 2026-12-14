@@ -4,17 +4,16 @@ setup and the hypotheses, then the descriptive sections and the notes.
 Aggregates only: the repo is public. Tracked files carry no dated per-day
 value: the report has no date but the sample bounds and the run date, and no
 per-day P&L or reading; the distribution plot and the cumulative plot both
-show undated per-day P&L. No value rests on a group of fewer than `MIN_TRACKED_DAYS` days: not
-a descriptive cell, a hypothesis's table cell, group mean, sensitivity,
-bootstrap, ranks or typical-day line, nor a plot. The descriptive tables, the
-headline, the win rates and the plots read the tracked population (the days
+show undated per-day P&L. No value rests on a group of fewer than
+`MIN_TRACKED_DAYS` days: not a descriptive cell, a hypothesis's table cell,
+group mean, sensitivity, bootstrap, ranks or typical-day line (the mean without
+the largest days included), nor a plot. The descriptive tables, the headline,
+the win rates and the plots read the tracked population (the days
 `report_analysis.held_out_days` leaves), so no total less the groups shown
 gives a held-out day's P&L; the tests keep their own days.
 """
 
 from __future__ import annotations
-
-import math
 
 import pandas as pd
 
@@ -180,15 +179,16 @@ def _typical_figures(result: Result, hypothesis: Hypothesis) -> str:
     """The typical day's descriptive figures, as one clause (no test, no p)."""
     typical = result.typical
     if result.paired:
-        share_text = (
-            "n/a" if math.isnan(typical.top_share) else f"{typical.top_share:.1f}%"
+        # Under 3 days left, that mean would be one or two days' own, or none.
+        left = result.n - TOP_DAYS
+        without = (
+            HIDDEN_TEXT if left < MIN_TRACKED_DAYS else money(typical.mean_without_top)
         )
         return (
             f"median per-day difference {money(typical.median)}, "
             f"{hypothesis.a_label} worse on {typical.worse} of {result.n} days, "
-            f"better on {typical.better} and tied on {typical.tied}, and the "
-            f"{TOP_DAYS} largest days by size give {share_text} of the summed "
-            "difference"
+            f"better on {typical.better} and tied on {typical.tied}, and the mean "
+            f"without its {TOP_DAYS} largest days by size is {without}"
         )
     return (
         f"median day {hypothesis.a_label} {money(typical.median_a)}, "
