@@ -505,8 +505,8 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
 
 Each table gets its own map, because 0f measures `ws_gex_strike_expiry`'s labels and 0d measures `ws_net_flow_per_ticker`'s, and they need not agree.
 
-- [ ] **Step 1: Decide from the census.** If 0f shows `NDX`/`RUT` rows and no `NDXP`/`RUTW` rows in `ws_gex_strike_expiry`, add `NDXP: 'NDX'` and `RUTW: 'RUT'` to `GEX_STORED_TICKER`, with one test each in `greek-heatmap.test.ts`. If 0f shows the labels are stored as-is, record that in the spec and make no code change.
-- [ ] **Step 2: Apply 0d to every `ws_net_flow_per_ticker` reader.** If 0d shows SPXW ticks stored as `SPX`:
+- [x] **Step 1: Decide from the census.** If 0f shows `NDX`/`RUT` rows and no `NDXP`/`RUTW` rows in `ws_gex_strike_expiry`, add `NDXP: 'NDX'` and `RUTW: 'RUT'` to `GEX_STORED_TICKER`, with one test each in `greek-heatmap.test.ts`. If 0f shows the labels are stored as-is, record that in the spec and make no code change.
+- [x] **Step 2: Apply 0d to every `ws_net_flow_per_ticker` reader.** If 0d shows SPXW ticks stored as `SPX`:
   - add `NET_FLOW_STORED_TICKER: Readonly<Record<string, string>> = { SPXW: 'SPX' }` and `storedNetFlowTicker(ticker)` in a shared module both `api/` and `db-greek-heatmap.ts` import. Don't reuse `GEX_STORED_TICKER`.
   - Apply it in each reader that binds a requested ticker into the table, with a test each. `grep -rln "ws_net_flow_per_ticker" api --include=*.ts` on 2026-12-13 gave:
     - `getGreekHeatmapNetFlow`'s today branch;
@@ -516,4 +516,10 @@ Each table gets its own map, because 0f measures `ws_gex_strike_expiry`'s labels
     - `api/_lib/ticker-flow-snapshot.ts` (`cum_ncp_at_fire` for SPXW fires).
   - Trust a fresh grep over this list.
   - A change that moves a fire's number (`silent-boom-feed.ts`, `ticker-flow-snapshot.ts`) is an owner read: hold it on a branch as in Task 2.
-- [ ] **Step 3: Verify, review and commit.** Run `npm run review`; review tier Full. Commit `fix(gex): Map NDXP and RUTW to their stored websocket labels`, and push.
+- [x] **Step 3: Verify, review and commit.** Run `npm run review`; review tier Full. Commit `fix(gex): Map NDXP and RUTW to their stored websocket labels`, and push.
+- **As built (Task 14, 2026-12-14).** 0f found `NDX` and no `NDXP`, `RUTW` or `RUT` rows in `ws_gex_strike_expiry`, and the same in `strike_exposures`. Ruling 16 widened Step 1 to both heatmap branches:
+  - `GEX_STORED_TICKER` gained `NDXP: 'NDX'` for the today branch;
+  - a separate `STRIKE_EXPOSURES_STORED_TICKER = { NDXP: 'NDX' }` feeds both history queries. SPXW needs none there, because the rollup relabels `SPX` to `SPXW`.
+  - RUTW has no GEX rows under any label, so it gets no entry and stays open.
+  - 0d found `SPXW`, `NDXP` and `RUTW` stored as-is in `ws_net_flow_per_ticker`, and `net_flow_per_ticker_history` holds the same labels, so Step 2 changed nothing.
+  - Commits `031a3349c` (`fix(gex): Read the NDXP heatmap from its stored NDX label`) and `e9eab9bfb` (comment fix from the Full review, which passed with one minor).
