@@ -41,7 +41,8 @@ const DEFAULT_THRESHOLD = 1;
 
 /**
  * Jobs whose threshold differs from the rule above, each with its reason.
- * The reasons are the ones the SCHEDULE_MAP comments give today.
+ * The first two reasons are the ones the SCHEDULE_MAP comments give today; the
+ * watchdog's is the spec's (Phase 1d item 1).
  */
 export const ALERT_THRESHOLD_OVERRIDES: ReadonlyMap<
   string,
@@ -61,6 +62,14 @@ export const ALERT_THRESHOLD_OVERRIDES: ReadonlyMap<
       threshold: 2,
       reason:
         'One lost completion check-in should not page; two in a row page within 30 minutes. A run that reaches no device returns an error and releases its claim, so the next tick errors too.',
+    },
+  ],
+  [
+    'cron-watchdog',
+    {
+      threshold: 2,
+      reason:
+        'Three ticks of */10 span 20 minutes, so the computed threshold is 3. Its monitor opens an incident after 2 failed runs in a row, so its streak alerts at the same count; without the override the monitor would email at 20 minutes and the Phase 2 rule again at 30.',
     },
   ],
 ]);

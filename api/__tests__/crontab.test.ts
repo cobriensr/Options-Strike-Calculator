@@ -437,8 +437,8 @@ describe('every vercel.json crontab', () => {
   const schedules = cfg.crons.map((c) => c.schedule);
   const at = new Date('2026-12-14T15:00:00Z');
 
-  it('has the 90 crontabs the spec counted', () => {
-    expect(schedules).toHaveLength(90);
+  it('has the 91 crontabs the spec counted', () => {
+    expect(schedules).toHaveLength(91);
   });
 
   it.each([...new Set(schedules)])(

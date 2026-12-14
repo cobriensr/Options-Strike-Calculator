@@ -282,6 +282,19 @@ export const SCHEDULE_MAP: Record<string, CronMonitorConfig> = {
     maxRuntime: DEFAULT_MAX_RUNTIME,
     failureIssueThreshold: HIGH_FREQ_FAILURE_THRESHOLD,
   },
+  'cron-watchdog': {
+    // The check on the watchdog itself, and the round-the-clock canary for
+    // Vercel's cron scheduler: if the scheduler stops, the watchdog stops with
+    // it and nothing else would notice. Phase 2 keeps this monitor. Every 10
+    // minutes, every day; a late run is not an alert, two missed in a row (20
+    // minutes) are, which is cronAlertThreshold's override for this job
+    // (cron-jobs.ts). Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md,
+    // Phase 1d item 1.
+    schedule: '*/10 * * * *',
+    checkinMargin: DEFAULT_MARGIN,
+    maxRuntime: DEFAULT_MAX_RUNTIME,
+    failureIssueThreshold: 2,
+  },
   'detect-gamma-setups': {
     // Every minute in the 13-21 UTC window, same cadence and policy as
     // detect-lottery-fires. UTC verbatim is safe: every tick vercel.json

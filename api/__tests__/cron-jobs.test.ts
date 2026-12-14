@@ -76,7 +76,7 @@ describe('cronCrontabs', () => {
       const job = jobOf(path);
       if (job != null) want.set(job, [...(want.get(job) ?? []), schedule]);
     }
-    expect(want.size).toBe(82);
+    expect(want.size).toBe(83);
     for (const [job, schedules] of want) {
       expect(cronCrontabs(job), job).toEqual(schedules);
     }
@@ -84,7 +84,7 @@ describe('cronCrontabs', () => {
 });
 
 describe('cronJobNames', () => {
-  it('covers the 82 jobs in vercel.json, once each, in vercel.json order', () => {
+  it('covers the 83 jobs in vercel.json, once each, in vercel.json order', () => {
     const want = [
       ...new Set(
         vercelCrons.flatMap(({ path }) => {
@@ -94,8 +94,8 @@ describe('cronJobNames', () => {
       ),
     ];
     const names = cronJobNames();
-    expect(names).toHaveLength(82);
-    expect(new Set(names).size).toBe(82);
+    expect(names).toHaveLength(83);
+    expect(new Set(names).size).toBe(83);
     expect(names).toEqual(want);
   });
 
@@ -182,18 +182,25 @@ describe('cronAlertThreshold', () => {
     expect(vi.mocked(span).mock.calls.length).toBe(all);
   });
 
-  it('is 3, 2 or 1 for every job, with the spec counts (37 / 2 / 43)', () => {
+  it('is 2 for cron-watchdog: three */10 ticks span exactly the limit, so the rule alone would give 3', () => {
+    expect(tightestSpan(cronCrontabs('cron-watchdog'), 3)).toBe(
+      STREAK_SPAN_LIMIT_MS,
+    );
+    expect(cronAlertThreshold('cron-watchdog')).toBe(2);
+  });
+
+  it('is 3, 2 or 1 for every job, with the spec counts (37 / 3 / 43)', () => {
     const counts = new Map<number, number>();
     for (const job of cronJobNames()) {
       const threshold = cronAlertThreshold(job);
       counts.set(threshold, (counts.get(threshold) ?? 0) + 1);
     }
-    expect(Object.fromEntries(counts)).toEqual({ 3: 37, 2: 2, 1: 43 });
+    expect(Object.fromEntries(counts)).toEqual({ 3: 37, 2: 3, 1: 43 });
   });
 });
 
 describe('ALERT_THRESHOLD_OVERRIDES', () => {
-  it('names exactly cleanup-ws-option-trades and check-live-snapshots, at 2', () => {
+  it('names exactly cleanup-ws-option-trades, check-live-snapshots and cron-watchdog, at 2', () => {
     expect(
       [...ALERT_THRESHOLD_OVERRIDES].map(([job, { threshold }]) => [
         job,
@@ -202,6 +209,7 @@ describe('ALERT_THRESHOLD_OVERRIDES', () => {
     ).toEqual([
       ['cleanup-ws-option-trades', 2],
       ['check-live-snapshots', 2],
+      ['cron-watchdog', 2],
     ]);
   });
 
