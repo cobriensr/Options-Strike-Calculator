@@ -296,6 +296,16 @@ describe('exitCodeOfUndo', () => {
 
     expect(exitCodeOfUndo(toolResult)).toBe(0);
   });
+
+  it('counts a changed-since list of rows as well as one of dates', () => {
+    // The flow-sign repair names a changed row by its table and date; the
+    // other tools by a date or an id. Only the length matters here.
+    const rows = [{ table: 'day_labels', date: '2026-11-24' }];
+
+    expect(exitCodeOfUndo({ ...undo(), changedSince: rows })).toBe(1);
+    expect(exitCodeOfUndo({ ...undo(), changedSince: [] })).toBe(0);
+    expect(exitCodeOfUndo({ ...undo(), changedSince: [41, 42] })).toBe(1);
+  });
 });
 
 // ── scopeLabel ──────────────────────────────────────────────────────────────

@@ -95,13 +95,15 @@ export function checkDate(flag: string, value: string | undefined): string {
  * Exit status of an undo: 1 for an apply that restored fewer than the file
  * holds or found a row changed since, else 0 (a count without `--apply`
  * restores nothing and is always 0). Typed by the fields it reads, so each
- * tool's own `UndoResult` fits.
+ * tool's own `UndoResult` fits: `changedSince` is a list of dates in most
+ * tools and of tables and dates in the flow-sign repair, and only its length
+ * is read.
  */
 export function exitCodeOfUndo(result: {
   apply: boolean;
   rows: number;
   restored: number;
-  changedSince: readonly string[];
+  changedSince: readonly unknown[];
 }): 0 | 1 {
   return result.apply &&
     (result.changedSince.length > 0 || result.restored < result.rows)
