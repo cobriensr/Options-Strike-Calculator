@@ -807,7 +807,7 @@ describe('plot-analysis-prompts.ts', () => {
 
         // Every Market Tide 61% in this prompt came from the old NCP-alone
         // scoring, and the next regeneration changes it.
-        it('pairs no Market Tide with a 61% figure in any description or guidance, however worded', () => {
+        it('pairs no Market Tide with a 61% figure in any description, guidance or rule of the system prompt, however worded', () => {
           const pairing = /Market Tide.{0,80}61%|61%.{0,80}Market Tide/is;
 
           for (const name of CAROUSEL_PLOTS) {
@@ -819,6 +819,31 @@ describe('plot-analysis-prompts.ts', () => {
               );
             }
           }
+          // The whole text Claude reads, which takes in the analysis rules.
+          expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toMatch(pairing);
+        });
+
+        it('gives the sample-size rule an example that names no source and no figure from the old scoring', () => {
+          const line = PLOT_ANALYSIS_SYSTEM_PROMPT.split('\n').find((l) =>
+            l.startsWith('- Always state sample sizes inline'),
+          );
+
+          expect(line).toBe(
+            '- Always state sample sizes inline: "a source at 58% (k of n days)" not just "a source at 58%", with k and n taken from the data or the plot\'s labels',
+          );
+        });
+
+        // Wilson 95% interval: 6 of 10 is [0.313, 0.832], a half-width of about
+        // 0.26; a half-width of 0.15 is about n=40 (24 of 40: [0.446, 0.737]).
+        it('flow_by_vix guidance gives the Wilson interval at n=10 as about ±26pp, not ±15pp', () => {
+          const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
+
+          expect(g).toContain(
+            'at n=10, a Wilson 95% interval is about ±26pp, so a 6-of-10 (60%) bar has a CI of about [31%, 83%] — flag any bar where the implied CI overlaps 50%',
+          );
+          expect(g).not.toContain('±15pp');
+          expect(g).not.toContain('[46%, 76%]');
+          expect(g).not.toContain('half-width');
         });
 
         it('points to the flow_reliability plot for Market Tide accuracy where a figure stood', () => {
