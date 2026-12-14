@@ -27,8 +27,13 @@ import { getCTDateStr, getCTTime } from '../../src/utils/timezone.js';
 /** First CT hour of the night window: 18:00 CT. */
 export const NIGHT_START_HOUR_CT = 18;
 
-/** The snapshot cron's night window ends at 05:05 CT. */
+/**
+ * The CT hour the night window ends: 05:00 CT. The snapshot cron's own window
+ * runs five minutes longer (see `NIGHT_END_MINUTE_CT`).
+ */
 export const NIGHT_END_HOUR_CT = 5;
+
+/** The snapshot cron's night window ends at this minute past the hour: 05:05 CT. */
 const NIGHT_END_MINUTE_CT = 5;
 
 /** The hourly slot: runs with a CT minute in [5, 10) go on at night. */
