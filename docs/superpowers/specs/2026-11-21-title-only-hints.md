@@ -166,6 +166,8 @@ Exempt here, unchanged and pinned by tests:
 | 66 | `…/SilentBoomRegimeBanner.tsx:101` SPX Gamma sign | `SPX Gamma 🟢` | **H** via `srText`: `dealer gamma sign at the latest alert: green is long gamma (vol-suppressing), red is short gamma (vol-amplifying), white is zero` (as built) |
 | 67 | `…/SilentBoomRegimeBanner.tsx:115` signed metrics | `Market Tide ⬆ +1.2M` | **H** via `srText`. Market Tide: `net call minus net put premium at the latest alert; positive means calls dominate, negative means puts dominate`. 0DTE Flow: `net call minus net put premium at the latest alert` (as built). |
 
+> **Status, 2026-12-14:** the 0DTE Flow srText recorded in rows 47 and 67 (and its title) changed on 2026-12-14 per `2026-12-14-flow-sign-readers.md` Phase 6: the tile now says it is total delta flow minus directionalized delta flow, not premium and not a direction, and shows the number without an arrow or color.
+
 ### Interval B/A (sites 68–76)
 
 Files: `IntervalBAAlertBanner.tsx`, `IntervalBAFeed/IntervalBAFeed.tsx`, `IntervalBAFeed/IntervalBARow.tsx`, plus one new module, `IntervalBAFeed/side-text.ts`, for the CALL/PUT text that both the row and the banner use. A non-component module keeps `react-refresh/only-export-components` quiet.

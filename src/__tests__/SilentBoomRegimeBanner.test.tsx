@@ -190,6 +190,47 @@ describe('SilentBoomRegimeBanner: sign-only format branches', () => {
 });
 
 // ============================================================
+// RegimeMetric: plain format (0DTE Flow). A number, not a direction.
+// ============================================================
+
+describe('SilentBoomRegimeBanner: plain format (0DTE Flow)', () => {
+  it.each([
+    [250, '0DTE Flow +250'],
+    [-250, '0DTE Flow -250'],
+    [-2_500_000, '0DTE Flow -2.5M'],
+    [0, '0DTE Flow +0'],
+  ])('shows %s with no arrow and no up/down color', (value, shown) => {
+    render(
+      <SilentBoomRegimeBanner alerts={[makeAlert({ zeroDteDiff: value })]} />,
+    );
+    const el = screen.getByText(shown);
+    expect(el.textContent).not.toMatch(/[⬆⬇→]/);
+    expect(el.className).toContain('text-neutral-300');
+    expect(el.className).not.toMatch(/green|red/);
+  });
+
+  it.each([
+    [1500, '⬆ +1.5k', 'text-green-300', 250, '+250'],
+    [-1500, '⬇ -1.5k', 'text-red-300', -250, '-250'],
+  ])(
+    'still draws Market Tide (%s) as a direction beside a plain 0DTE Flow',
+    (tide, tideShown, tideClass, flow, flowShown) => {
+      render(
+        <SilentBoomRegimeBanner
+          alerts={[makeAlert({ mktTideDiff: tide, zeroDteDiff: flow })]}
+        />,
+      );
+      expect(screen.getByText(`Market Tide ${tideShown}`).className).toContain(
+        tideClass,
+      );
+      expect(screen.getByText(`0DTE Flow ${flowShown}`).className).not.toMatch(
+        /green|red/,
+      );
+    },
+  );
+});
+
+// ============================================================
 // RegimeMetric: null value (no-data branch)
 // ============================================================
 
@@ -260,14 +301,15 @@ describe('SilentBoomRegimeBanner: hover text for screen readers', () => {
     'no data: alert fired outside the macro window or before the macro tables filled';
   const TIDE_HINT =
     'net call minus net put premium at the latest alert; positive means calls dominate, negative means puts dominate';
-  // The labels already say "0DTE" and "SPX", so the hints leave both out.
-  const ZERO_DTE_HINT = 'net call minus net put premium at the latest alert';
+  // The labels already say "0DTE" and "SPX", so each hint leaves its own out.
+  const ZERO_DTE_HINT =
+    'total delta flow minus directionalized delta flow on SPX at the latest alert; not premium, not a direction';
   const GAMMA_HINT =
     'dealer gamma sign at the latest alert: green is long gamma (vol-suppressing), red is short gamma (vol-amplifying), white is zero';
   const TIDE_TITLE =
     "Market Tide NCP - NPP at the latest alert's spike-bucket time. Positive = net call premium dominant; negative = net put premium dominant. Display-only — not a selection signal.";
   const ZERO_DTE_TITLE =
-    "zero_dte_greek_flow NCP - NPP at the latest alert's spike-bucket time. Same direction signal but limited to 0DTE prints. Display-only.";
+    "Total delta flow minus directionalized delta flow on 0DTE SPX at the latest alert's spike-bucket time. Not premium and not a direction. Display-only.";
   const GAMMA_TITLE =
     "SPX dealer gamma_oi sign at the latest alert's spike-bucket time. 🟢 positive = dealers long gamma (vol-suppressing); 🔴 negative = dealers short gamma (vol-amplifying). Display-only.";
 
@@ -317,9 +359,9 @@ describe('SilentBoomRegimeBanner: hover text for screen readers', () => {
   });
 
   it.each([
-    [250, '⬆ +250'],
-    [-250, '⬇ -250'],
-    [0, '→ +0'],
+    [250, '+250'],
+    [-250, '-250'],
+    [0, '+0'],
   ])('explains 0DTE Flow (%s) and keeps its title', (value, shown) => {
     renderMacro({ zeroDteDiff: value });
     const el = screen.getByText(`0DTE Flow ${shown}`);

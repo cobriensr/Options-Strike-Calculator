@@ -64,9 +64,9 @@ export function LotteryDayBanner({ fires }: LotteryDayBannerProps) {
         <DayMetric
           label="0DTE Flow"
           value={zeroDteDiff}
-          format="signed"
-          tooltip="zero_dte_greek_flow NCP - NPP at the latest fire time. Same direction signal but limited to 0DTE prints. Display-only."
-          srText="net call minus net put premium at the latest fire"
+          format="plain"
+          tooltip="Total delta flow minus directionalized delta flow on 0DTE SPX at the latest fire time. Not premium and not a direction. Display-only."
+          srText="total delta flow minus directionalized delta flow on SPX at the latest fire; not premium, not a direction"
         />
         <DayMetric
           label="SPX Gamma"
@@ -95,7 +95,12 @@ const NO_DATA_HINT =
 interface DayMetricProps {
   label: string;
   value: number | null;
-  format: 'signed' | 'sign-only';
+  /**
+   * `signed` draws an arrow and green or red, for a value that is a direction.
+   * `sign-only` draws a dot for the sign alone. `plain` shows the signed
+   * number in the neutral color, for a value that is not a direction.
+   */
+  format: 'signed' | 'sign-only' | 'plain';
   tooltip: string;
   /** The hover text for a screen reader, in words that don't repeat the label. */
   srText: string;
@@ -118,6 +123,15 @@ function DayMetric({ label, value, format, tooltip, srText }: DayMetricProps) {
     return (
       <span className="font-mono text-neutral-300" title={tooltip}>
         {label} {dot}
+        <SrHint>{srText}</SrHint>
+      </span>
+    );
+  }
+
+  if (format === 'plain') {
+    return (
+      <span className="font-mono text-neutral-300" title={tooltip}>
+        {label} {formatLarge(value)}
         <SrHint>{srText}</SrHint>
       </span>
     );
