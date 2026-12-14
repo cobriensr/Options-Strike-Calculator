@@ -1,18 +1,44 @@
 /**
- * Per-run state for the cron wrappers, kept in Upstash: a heartbeat, a "still
- * running" marker and a failure streak per job. The cron watchdog reads the
- * first two (1d); the wrappers read the streak back through the number
- * `endCronRun` and `countCronFailure` return, and use it to decide which
- * failure opens an incident.
+ * Per-run state for the cron wrappers, kept in Upstash: a short history of
+ * each job's start times, a "still running" marker and a failure streak per
+ * job, and one key for each run the deadline alarm has counted. The cron
+ * watchdog reads the history and the marker (1d); the wrappers read the streak
+ * back through the number `endCronRun` and `countCronFailure` return, and use
+ * it to decide which failure opens an incident.
  *
  * Keys, all `HEARTBEAT_TTL_S` long-lived, so a retired job's keys age out and
  * a live job's never expire between two normal runs:
- *   - `cron:hb:<job>`       the last time Vercel invoked the job;
+ *   - `cron:runs:<job>`     the start times of the job's last `RUNS_KEPT`
+ *                           runs, a list, newest first (the history, below);
  *   - `cron:running:<job>`  when the earliest run since a run of this job
  *                           last ended began (the marker, below);
- *   - `cron:streak:<job>`   failed runs in a row.
- * Values are epoch milliseconds as decimal strings (the two timestamps) and a
- * count. Upstash parses a numeric string back to a number on `GET`.
+ *   - `cron:streak:<job>`   failed runs in a row;
+ *   - `cron:alarmed:<job>:<start ms>`
+ *                           set when the deadline alarm counted the run that
+ *                           began at `<start ms>` (the alarm key, below).
+ * Values are epoch milliseconds as decimal strings (the history and the
+ * marker), a count (the streak) and `1` (the alarm key). Upstash parses a
+ * numeric string back to a number when it reads one.
+ *
+ * One start time names a run. The wrapper reads `Date.now()` once, when the
+ * run starts, and hands that `startedAtMs` to `startCronRun` (the history's
+ * entry and the marker's value) and, if the alarm fires, to `countCronFailure`
+ * (the alarm key's name), so the three agree on which run they mean.
+ *
+ * The history. Each run's start pushes its `startedAtMs` onto the list
+ * (`LPUSH`), trims the list to `RUNS_KEPT` (`LTRIM`) and sets its TTL again
+ * (`EXPIRE`), in one pipeline with the marker's `SET`. A start write that is
+ * retried after its first attempt landed pushes the same value twice, and
+ * starts that overlap or are retried can land out of order, so the list is
+ * not a clean sequence: the watchdog sorts it and reads a repeated value as
+ * one start. It replaces 1c's `cron:hb:<job>`, which nothing read; those keys
+ * age out. Its life (R6):
+ *   - renew: every start pushes, trims and sets the TTL again;
+ *   - fail: a start that gives up leaves no entry, which the watchdog reads
+ *     as a run that did not start: the loud side, and `cron.state_failed`
+ *     names the cause;
+ *   - expire: after `HEARTBEAT_TTL_S` with no start, so a retired job's list
+ *     ages out.
  *
  * The marker. Each run's start sets it with `NX`, and each run's end deletes
  * it, whichever run set it. So it holds the start of the earliest run since
@@ -25,9 +51,25 @@
  *     ends first and deletes it;
  *   - expire: after `HEARTBEAT_TTL_S`, so a retired job's marker ages out.
  * The `DEL` is unfenced on purpose: the spec accepts a dead run that a later
- * run's end clears as not caught (Phase 1d item 3.5, "Not caught"), and its
- * open question 5 takes up, for 1d, which run a marker belongs to when runs
- * overlap and the deadline alarm has already reported one.
+ * run's end clears as not caught (Phase 1d item 3.5, "Not caught"). A run the
+ * alarm already reported is told apart by its alarm key, not by the `DEL`.
+ *
+ * The alarm key. The deadline alarm counts a run that is about to be killed
+ * and files its event, and the run leaves its marker behind. The count also
+ * sets `cron:alarmed:<job>:<start ms>`, named by that run's own start, so the
+ * watchdog can see that a stale marker holding that start is a run the alarm
+ * already reported, and not report it a second time. It is one key per run,
+ * not one per job: the marker holds the earliest start since a run last
+ * ended, so a later run's alarm must not overwrite what an earlier run's said.
+ * Its life (R6):
+ *   - renew: never. A repeat of the same run's count sets the same key again;
+ *   - fail: if the count's pipeline fails there is no key, and the watchdog
+ *     reports the run too, after the alarm did: the loud side, and
+ *     `cron.state_failed` names the cause;
+ *   - expire: after `HEARTBEAT_TTL_S`. It is set at or after the run's start,
+ *     so it outlives the marker it matches, which expires `HEARTBEAT_TTL_S`
+ *     after that start. A key left by a run that then finished ends with its
+ *     TTL, and no later marker can match it.
  *
  * Everything runs on `limiterRedis`, the fail-fast client (one fetch, 1.5 s),
  * and only when `VERCEL_ENV` is `production`, like the check-ins: on Upstash's
@@ -41,13 +83,15 @@
  * functions answer as if the write had failed quietly: `undefined`, or `null`
  * for a streak, which the caller treats as unknown (the loud side).
  *
- * Retries: a write that is safe to repeat (`SET`, `DEL`) gets `STATE_ATTEMPTS`
+ * Retries: a write that is safe to repeat (`SET`, `DEL`, and the start's
+ * `LPUSH`, whose repeat the watchdog reads as one start) gets `STATE_ATTEMPTS`
  * attempts, `STATE_RETRY_MS` apart, so one lost write on a daily job's only
  * run is not read as "did not run". `INCR` is not safe to repeat (a retry
  * after a lost reply would count one run twice), so it gets one attempt.
  *
  * Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1c
- * item 3. The watchdog's read and dedup helpers join this module in 1d.
+ * item 3, and Phase 1d items 3.1 and 3.5 (the history and the alarm key). The
+ * watchdog's read and dedup helpers join this module in 1d.
  */
 
 import logger from './logger.js';
@@ -56,6 +100,14 @@ import { Sentry, metrics } from './sentry.js';
 
 /** Twice the longest gap between ticks (the weekly jobs) plus a day. */
 const HEARTBEAT_TTL_S = 15 * 86_400;
+
+/**
+ * How many start times a job's history keeps. Twice the starts an every-minute
+ * job makes in the watchdog's 30-minute lookback, plus the start before the
+ * oldest gap it checks, so a doubled delivery doesn't push that start off the
+ * list. The watchdog's `LRANGE` reads this many.
+ */
+export const RUNS_KEPT = 64;
 
 /** Attempts for a write that is safe to repeat. */
 const STATE_ATTEMPTS = 3;
@@ -69,9 +121,11 @@ const STATE_FLUSH_MS = 2_000;
 /** Which write gave up: the `op` attribute of `cron.state_failed`. */
 type StateOp = 'start' | 'end-ok' | 'end-failed' | 'end-counted' | 'count';
 
-const heartbeatKey = (job: string) => `cron:hb:${job}`;
+const runsKey = (job: string) => `cron:runs:${job}`;
 const runningKey = (job: string) => `cron:running:${job}`;
 const streakKey = (job: string) => `cron:streak:${job}`;
+const alarmedKey = (job: string, startedAtMs: number) =>
+  `cron:alarmed:${job}:${startedAtMs}`;
 
 function inProduction(): boolean {
   return process.env.VERCEL_ENV === 'production';
@@ -164,22 +218,31 @@ async function deleteKeys(keys: readonly string[]): Promise<void> {
 }
 
 /**
- * Record that Vercel invoked `job` and its module loaded: refresh the
- * heartbeat and set the "still running" marker if there is none. `NX` keeps
+ * Record that Vercel invoked `job` and its module loaded, in one pipeline:
+ * push `startedAtMs`, the start the caller read when the run began, onto the
+ * job's history (newest first, trimmed to `RUNS_KEPT`, TTL set again), and set
+ * the "still running" marker to the same value if there is none. `NX` keeps
  * the earliest start since a run of the job last ended (the module doc gives
- * the marker's meaning and life), so if every run of a job dies, the marker
- * keeps the first one's time. Both writes carry one `Date.now()`, read once, so
- * a retry sends the same value. Resolves `undefined`, whatever happens.
+ * the history's and the marker's meaning and life), so if every run of a job
+ * dies, the marker keeps the first one's time. Every attempt sends the same
+ * value, so a retry after a first attempt that landed pushes it a second time:
+ * the history may hold one start twice, which the watchdog reads as one start.
+ * Resolves `undefined`, whatever happens.
  */
-export async function startCronRun(job: string): Promise<void> {
+export async function startCronRun(
+  job: string,
+  startedAtMs: number,
+): Promise<void> {
   if (!inProduction()) return;
 
-  const now = String(Date.now());
+  const started = String(startedAtMs);
   const sent = await tryUpTo(STATE_ATTEMPTS, async () => {
     await limiterRedis
       .pipeline()
-      .set(heartbeatKey(job), now, { ex: HEARTBEAT_TTL_S })
-      .set(runningKey(job), now, { ex: HEARTBEAT_TTL_S, nx: true })
+      .lpush(runsKey(job), started)
+      .ltrim(runsKey(job), 0, RUNS_KEPT - 1)
+      .expire(runsKey(job), HEARTBEAT_TTL_S)
+      .set(runningKey(job), started, { ex: HEARTBEAT_TTL_S, nx: true })
       .exec();
   });
   if (!sent.ok) await reportStateFailure(job, 'start', sent.err);
@@ -239,11 +302,14 @@ async function endFailedRun(job: string): Promise<number | null> {
 }
 
 /**
- * Count a failed run for the deadline alarm: `INCR` the streak and `EXPIRE`
- * it, one attempt, and resolve the new streak, or `null` if the attempt
- * errors. It leaves the marker alone: the run may still finish, and its own
- * end (`endCronRun(job, 'counted')`) clears it. Always resolves; outside
- * production, with `null`.
+ * Count a failed run for the deadline alarm: `INCR` the streak, `EXPIRE` it
+ * and `SET` the alarm key `cron:alarmed:<job>:<startedAtMs>` (the module doc
+ * says what it is for), in one pipeline and one attempt, and resolve the new
+ * streak, or `null` if the attempt errors. `startedAtMs` is the start the
+ * caller passed `startCronRun` for this run. The streak is the `INCR` reply
+ * alone. It leaves the marker and the history alone: the run may still finish,
+ * and its own end (`endCronRun(job, 'counted')`) clears the marker. Always
+ * resolves; outside production, with `null`.
  *
  * A failed attempt is logged and counted, but not flushed here: its one
  * caller, the deadline alarm, flushes straight after inside the same
@@ -251,7 +317,10 @@ async function endFailedRun(job: string): Promise<number | null> {
  * add 2 s and push the alarm's work past its 5 s lead (`ALARM_LEAD_MS` in
  * cron-instrumentation.ts). A new caller must flush the same way.
  */
-export async function countCronFailure(job: string): Promise<number | null> {
+export async function countCronFailure(
+  job: string,
+  startedAtMs: number,
+): Promise<number | null> {
   if (!inProduction()) return null;
 
   const sent = await tryUpTo(1, async () => {
@@ -259,6 +328,7 @@ export async function countCronFailure(job: string): Promise<number | null> {
       .pipeline()
       .incr(streakKey(job))
       .expire(streakKey(job), HEARTBEAT_TTL_S)
+      .set(alarmedKey(job, startedAtMs), 1, { ex: HEARTBEAT_TTL_S })
       .exec();
     return streakFrom(streak);
   });

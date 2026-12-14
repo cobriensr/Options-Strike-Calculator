@@ -3353,7 +3353,7 @@ describe('per-run state and the cron.alert tag', () => {
       const { run } = start('good');
 
       expect(startCronRun).toHaveBeenCalledTimes(1);
-      expect(startCronRun).toHaveBeenCalledWith(job);
+      expect(startCronRun).toHaveBeenCalledWith(job, expect.any(Number));
       const firstStep = firstStepOrder();
       expect(firstStep).toBeDefined();
       expect(vi.mocked(startCronRun).mock.invocationCallOrder[0]).toBeLessThan(
@@ -3417,7 +3417,10 @@ describe('per-run state and the cron.alert tag', () => {
       expect(handler).not.toHaveBeenCalled();
       expect(res._status).toBe(status);
       expect(startCronRun).toHaveBeenCalledTimes(1);
-      expect(startCronRun).toHaveBeenCalledWith('monitored-job');
+      expect(startCronRun).toHaveBeenCalledWith(
+        'monitored-job',
+        expect.any(Number),
+      );
       // A skip resets the streak, as its ok check-in resets a monitor.
       expect(endCronRun).toHaveBeenCalledTimes(1);
       expect(endCronRun).toHaveBeenCalledWith('monitored-job', 'ok');
@@ -3669,7 +3672,7 @@ describe('per-run state and the cron.alert tag', () => {
       // The alarm fired at 55 s and the run has answered since; the count is
       // still out, so the end has not begun.
       expect(countCronFailure).toHaveBeenCalledTimes(1);
-      expect(countCronFailure).toHaveBeenCalledWith(w.job);
+      expect(countCronFailure).toHaveBeenCalledWith(w.job, expect.any(Number));
       expect(res._json).toMatchObject(w.body('good'));
       expect(endCronRun).not.toHaveBeenCalled();
 
@@ -3677,6 +3680,52 @@ describe('per-run state and the cron.alert tag', () => {
       await settleRun(run);
       expect(endCronRun).toHaveBeenCalledTimes(1);
       expect(endCronRun).toHaveBeenCalledWith(w.job, 'ok');
+    },
+  );
+
+  // ── One start time per run (Phase 1d, item 3.5) ──
+
+  const T0 = Date.parse('2026-12-14T15:00:00Z');
+
+  it.each(stateWrapperNames)(
+    '%s: startCronRun gets the time the run started, read once',
+    async (name) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(T0);
+      const w = STATE_WRAPPERS[name];
+
+      const { run } = w.start('good');
+      // The start write goes out before the wrapper's first await.
+      expect(startCronRun).toHaveBeenCalledTimes(1);
+      expect(startCronRun).toHaveBeenCalledWith(w.job, T0);
+
+      await vi.advanceTimersByTimeAsync(0);
+      await settleRun(run);
+      expect(startCronRun).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(stateWrapperNames)(
+    '%s: when the alarm fires, countCronFailure gets the same start time startCronRun got, not the time it fires',
+    async (name) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(T0);
+      deadlineIn(60_000);
+      const w = STATE_WRAPPERS[name];
+
+      const { run } = w.start('good', () => sleep(58_000));
+      await vi.advanceTimersByTimeAsync(58_000);
+      await settleRun(run);
+
+      expect(startCronRun).toHaveBeenCalledTimes(1);
+      expect(countCronFailure).toHaveBeenCalledTimes(1);
+      const started = vi.mocked(startCronRun).mock.calls[0]?.[1];
+      // The alarm fired at 55 s, so a fresh clock reading would not be T0.
+      expect(started).toBe(T0);
+      expect(vi.mocked(countCronFailure).mock.calls[0]).toStrictEqual([
+        w.job,
+        started,
+      ]);
     },
   );
 

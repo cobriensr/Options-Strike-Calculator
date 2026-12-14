@@ -408,7 +408,7 @@ function cronDeadlineMissing(job: string) {
 
 /**
  * Count a cron state write that gave up after its retries (`cron-state.ts`:
- * the heartbeat and "still running" marker, the failure streak). One name for
+ * the start history and "still running" marker, the failure streak). One name for
  * every cron, with the job and the operation (`start`, `end-ok`,
  * `end-failed`, `end-counted`, `count`) as attributes, like `cronDbTimeout`.
  * Zero is the expected value: a lost write can leave the watchdog with a false

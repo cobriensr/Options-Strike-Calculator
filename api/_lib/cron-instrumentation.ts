@@ -530,8 +530,8 @@ async function sendIntentionalSkipCheckin(jobName: string): Promise<void> {
 // and issue history don't change; the cron_health event is the alert signal.
 //
 // From Phase 1c every authenticated run also keeps per-run state in Upstash
-// (cron-state.ts): a heartbeat and a "still running" marker, written as the
-// request arrives, and a failure streak, updated as the run ends. A failure is
+// (cron-state.ts): a start history and a "still running" marker, written as
+// the request arrives, and a failure streak, updated as the run ends. A failure is
 // recorded where it happens and filed only at the run's end, once the end has
 // returned the new streak, so the event's `cron.alert` tag can say whether
 // this failure opens an incident (Owner decision 5).
@@ -704,8 +704,16 @@ interface RunHealth {
 /**
  * Start one authenticated run's state and failure reporting. When
  * `writesState` is true, the very first thing it does is send the run's
- * start write (`startCronRun`: the heartbeat and the "still running"
+ * start write (`startCronRun`: the start history and the "still running"
  * marker), handed to `keepAlive` so it outlives a fast response.
+ *
+ * It reads `Date.now()` once, as the run's start, and that one value names
+ * the run in both state writes: `startCronRun` pushes it onto the history and
+ * sets the marker to it, and the deadline alarm's `countCronFailure` builds
+ * its `cron:alarmed` key from it, so the watchdog can match a marker to the
+ * alarm that already reported its run. It is a separate reading from the
+ * deadline budget's start (`armAlarm`'s `startMs`), which each wrapper takes
+ * later, once the run is sure to run, and which only measures the budget.
  *
  * `writesState` is the caller's `isCronAuthenticated` answer.
  * `withCronCheckin` calls this only for an authenticated request, so it
@@ -722,8 +730,9 @@ interface RunHealth {
  * itself, and cron-state.ts writes nothing and reports no streak.
  */
 function startRunHealth(jobName: string, writesState: boolean): RunHealth {
+  const startedAtMs = Date.now();
   const started = writesState
-    ? guardedWait(jobName, () => startCronRun(jobName))
+    ? guardedWait(jobName, () => startCronRun(jobName, startedAtMs))
     : undefined;
   if (started) keepAlive(() => started);
 
@@ -758,8 +767,9 @@ function startRunHealth(jobName: string, writesState: boolean): RunHealth {
     };
     const work = (async () => {
       const streak = started
-        ? ((await guardedWait(jobName, () => countCronFailure(jobName))) ??
-          null)
+        ? ((await guardedWait(jobName, () =>
+            countCronFailure(jobName, startedAtMs),
+          )) ?? null)
         : null;
       fileFailure(jobName, filed, streak);
       await flushQuietly(jobName, ALARM_FLUSH_MS);
@@ -1126,8 +1136,8 @@ export function withCronInstrumentation(
   ): Promise<void> {
     const entryMs = Date.now();
     // The first thing an authenticated request does is write its start state
-    // (the heartbeat the watchdog reads), before cronGuard can skip or refuse
-    // it. An unauthenticated one writes nothing.
+    // (the start history the watchdog reads), before cronGuard can skip or
+    // refuse it. An unauthenticated one writes nothing.
     const authenticated = isCronAuthenticated(req);
     const health = startRunHealth(jobName, authenticated);
 
@@ -1419,8 +1429,8 @@ export function withCronInstrumentation(
  *      (`isCronAuthenticated`), run the handler unchanged with no
  *      observability at all, whether or not the job has a SCHEDULE_MAP
  *      entry. Everything below is for authenticated runs.
- *   2. Before anything else, write the run's start state (the heartbeat
- *      and the "still running" marker, `startRunHealth`).
+ *   2. Before anything else, write the run's start state (the start
+ *      history and the "still running" marker, `startRunHealth`).
  *   3. For a job with a SCHEDULE_MAP entry, send the `in_progress`
  *      check-in BEFORE the handler so missed-checkin detection fires when
  *      the function never executes. A job with no entry gets no check-ins,

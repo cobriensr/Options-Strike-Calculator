@@ -1,10 +1,12 @@
 // @vitest-environment node
 
 /**
- * The per-run state the cron wrappers keep in Upstash: a heartbeat, a "still
- * running" marker and a failure streak. Spec:
+ * The per-run state the cron wrappers keep in Upstash: a history of start
+ * times, a "still running" marker and a failure streak, plus the key that
+ * names a run the deadline alarm counted. Spec:
  * docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1c item 3
- * (State store) and the "state module" bullets of its Tests list.
+ * (State store) and the "state module" bullets of its Tests list, and Phase 1d
+ * items 3.1 and 3.5 ("In 1c's modules" in its Tests list).
  *
  * `limiterRedis` is mocked at the module boundary with a pipeline that records
  * each chained command and its arguments, and whose `exec` each test scripts.
@@ -44,6 +46,14 @@ const { mockPipeline, newPipeline, mockExec, pipelines } = vi.hoisted(() => {
       this.commands.push(['expire', ...args]);
       return this;
     }
+    lpush(...args: unknown[]) {
+      this.commands.push(['lpush', ...args]);
+      return this;
+    }
+    ltrim(...args: unknown[]) {
+      this.commands.push(['ltrim', ...args]);
+      return this;
+    }
     exec() {
       return mockExec(this.commands);
     }
@@ -71,6 +81,7 @@ vi.mock('../_lib/sentry.js', () => ({
 vi.mock('../_lib/logger.js', () => ({ default: { warn: mockWarn } }));
 
 import {
+  RUNS_KEPT,
   countCronFailure,
   endCronRun,
   startCronRun,
@@ -78,15 +89,19 @@ import {
 
 const JOB = 'fetch-spx-candles-1m';
 const NOW = new Date('2026-12-14T15:00:00Z');
-const NOW_MS = String(NOW.getTime());
+// The start the wrapper read, 30 s before the clock the code sees, so a write
+// that read the clock again would not match it.
+const STARTED_AT_MS = NOW.getTime() - 30_000;
+const STARTED = String(STARTED_AT_MS);
 const HEARTBEAT_TTL_S = 15 * 86_400;
 const STATE_RETRY_MS = 250;
 const FLUSH_MS = 2_000;
 const FAILURE_MESSAGE = 'cron state write failed';
 
-const HEARTBEAT = `cron:hb:${JOB}`;
+const RUNS = `cron:runs:${JOB}`;
 const RUNNING = `cron:running:${JOB}`;
 const STREAK = `cron:streak:${JOB}`;
+const ALARMED = `cron:alarmed:${JOB}:${STARTED_AT_MS}`;
 
 /** What Redis answers each command with, when a test scripts nothing else. */
 const REPLY: Record<string, unknown> = {
@@ -94,6 +109,8 @@ const REPLY: Record<string, unknown> = {
   del: 1,
   incr: 1,
   expire: 1,
+  lpush: 1,
+  ltrim: 'OK',
 };
 
 /** Let every pending timer run, then wait for the call: for a call that retries. */
@@ -160,7 +177,7 @@ describe.each([['development'], ['preview'], [undefined]])(
     });
 
     it('startCronRun makes no Redis call and resolves undefined', async () => {
-      await expect(startCronRun(JOB)).resolves.toBeUndefined();
+      await expect(startCronRun(JOB, STARTED_AT_MS)).resolves.toBeUndefined();
     });
 
     it.each(['ok', 'failed', 'counted'] as const)(
@@ -171,7 +188,7 @@ describe.each([['development'], ['preview'], [undefined]])(
     );
 
     it('countCronFailure makes no Redis call and resolves null', async () => {
-      await expect(countCronFailure(JOB)).resolves.toBeNull();
+      await expect(countCronFailure(JOB, STARTED_AT_MS)).resolves.toBeNull();
     });
   },
 );
@@ -181,14 +198,16 @@ describe.each([['development'], ['preview'], [undefined]])(
 // =============================================================
 
 describe('startCronRun', () => {
-  it('sends one pipeline: the heartbeat, then the marker with NX, each with the TTL', async () => {
-    await expect(startCronRun(JOB)).resolves.toBeUndefined();
+  it('sends one pipeline: LPUSH, LTRIM, EXPIRE of the history, then the marker with NX, and nothing else', async () => {
+    await expect(startCronRun(JOB, STARTED_AT_MS)).resolves.toBeUndefined();
 
     expect(mockPipeline).toHaveBeenCalledTimes(1);
     expect(pipelines).toStrictEqual([
       [
-        ['set', HEARTBEAT, NOW_MS, { ex: HEARTBEAT_TTL_S }],
-        ['set', RUNNING, NOW_MS, { ex: HEARTBEAT_TTL_S, nx: true }],
+        ['lpush', RUNS, STARTED],
+        ['ltrim', RUNS, 0, 63],
+        ['expire', RUNS, HEARTBEAT_TTL_S],
+        ['set', RUNNING, STARTED, { ex: HEARTBEAT_TTL_S, nx: true }],
       ],
     ]);
     expect(mockWarn).not.toHaveBeenCalled();
@@ -196,18 +215,50 @@ describe('startCronRun', () => {
     expect(mockFlush).not.toHaveBeenCalled();
   });
 
-  it('stores the epoch milliseconds as a decimal string, one value for both keys', async () => {
-    await startCronRun(JOB);
+  it('keeps RUNS_KEPT starts: the LTRIM runs from 0 to RUNS_KEPT - 1', async () => {
+    expect(RUNS_KEPT).toBe(64);
 
-    const [heartbeat, marker] = pipelines[0] ?? [];
-    expect(heartbeat?.[2]).toBe('1797260400000');
-    expect(marker?.[2]).toBe(heartbeat?.[2]);
+    await startCronRun(JOB, STARTED_AT_MS);
+
+    expect(pipelines[0]?.[1]).toStrictEqual(['ltrim', RUNS, 0, RUNS_KEPT - 1]);
+  });
+
+  it('pushes and marks the start it is given, as a decimal string, and never reads the clock for it', async () => {
+    // The clock reads NOW, 30 s after the start the caller names.
+    expect(Date.now()).not.toBe(STARTED_AT_MS);
+
+    await startCronRun(JOB, STARTED_AT_MS);
+
+    const [push, , , marker] = pipelines[0] ?? [];
+    expect(push?.[2]).toBe('1797260370000');
+    expect(marker?.[2]).toBe('1797260370000');
+  });
+
+  it('names the history and the marker by job, so two jobs share nothing', async () => {
+    await startCronRun('other-job', STARTED_AT_MS);
+
+    const [push, trim, expire, marker] = pipelines[0] ?? [];
+    expect(push?.[1]).toBe('cron:runs:other-job');
+    expect(trim?.[1]).toBe('cron:runs:other-job');
+    expect(expire?.[1]).toBe('cron:runs:other-job');
+    expect(marker?.[1]).toBe('cron:running:other-job');
+  });
+
+  it('no longer writes the heartbeat key', async () => {
+    await startCronRun(JOB, STARTED_AT_MS);
+
+    const commands = pipelines.flat();
+    expect(
+      commands.filter(([, key]) => String(key).startsWith('cron:hb')),
+    ).toStrictEqual([]);
+    // The marker's SET is the only one.
+    expect(commands.filter(([name]) => name === 'set')).toHaveLength(1);
   });
 
   it('retries 250 ms after a failed attempt and stops at the first success', async () => {
     failExecs(1);
 
-    const run = startCronRun(JOB);
+    const run = startCronRun(JOB, STARTED_AT_MS);
     await vi.advanceTimersByTimeAsync(STATE_RETRY_MS - 1);
     expect(mockPipeline).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
@@ -221,22 +272,25 @@ describe('startCronRun', () => {
     expect(mockFlush).not.toHaveBeenCalled();
   });
 
-  it("sends the first attempt's value again on a retry, not a fresh clock reading", async () => {
+  it('sends the same commands again on a retry, with the start it was given and not the clock', async () => {
     failExecs(1);
 
-    const run = startCronRun(JOB);
+    const run = startCronRun(JOB, STARTED_AT_MS);
     await vi.advanceTimersByTimeAsync(STATE_RETRY_MS);
     await run;
 
     expect(Date.now()).toBe(NOW.getTime() + STATE_RETRY_MS);
     expect(pipelines).toHaveLength(2);
     expect(pipelines[1]).toStrictEqual(pipelines[0]);
+    // A first attempt that landed and lost its reply is pushed again: the same
+    // value twice, which the watchdog reads as one start.
+    expect(pipelines[1]?.[0]).toStrictEqual(['lpush', RUNS, STARTED]);
   });
 
   it('makes exactly three attempts, 250 ms apart, then logs, counts, flushes and resolves', async () => {
     const errors = failExecs(3);
 
-    const run = startCronRun(JOB);
+    const run = startCronRun(JOB, STARTED_AT_MS);
     await vi.advanceTimersByTimeAsync(STATE_RETRY_MS);
     expect(mockPipeline).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(STATE_RETRY_MS);
@@ -259,7 +313,7 @@ describe('startCronRun', () => {
   it('reports in the order log, count, flush', async () => {
     failExecs(3);
 
-    await settle(startCronRun(JOB));
+    await settle(startCronRun(JOB, STARTED_AT_MS));
 
     const order = [mockWarn, mockStateFailed, mockFlush].map(
       (mock) => mock.mock.invocationCallOrder[0],
@@ -278,7 +332,7 @@ describe('startCronRun', () => {
     );
     let settled = false;
 
-    const run = startCronRun(JOB).then(() => {
+    const run = startCronRun(JOB, STARTED_AT_MS).then(() => {
       settled = true;
     });
     await vi.runAllTimersAsync();
@@ -487,15 +541,16 @@ describe("endCronRun 'failed'", () => {
 // =============================================================
 
 describe('countCronFailure', () => {
-  it('sends INCR and EXPIRE in one pipeline and returns the new streak', async () => {
-    mockExec.mockResolvedValueOnce([7, 1]);
+  it('sends INCR, EXPIRE and the alarmed key in one pipeline and returns the new streak', async () => {
+    mockExec.mockResolvedValueOnce([7, 1, 'OK']);
 
-    await expect(countCronFailure(JOB)).resolves.toBe(7);
+    await expect(countCronFailure(JOB, STARTED_AT_MS)).resolves.toBe(7);
 
     expect(pipelines).toStrictEqual([
       [
         ['incr', STREAK],
         ['expire', STREAK, HEARTBEAT_TTL_S],
+        ['set', ALARMED, 1, { ex: HEARTBEAT_TTL_S }],
       ],
     ]);
     expect(mockWarn).not.toHaveBeenCalled();
@@ -503,10 +558,42 @@ describe('countCronFailure', () => {
     expect(mockFlush).not.toHaveBeenCalled();
   });
 
+  it('names the alarmed key by job and by the run it is given, one key for each run', async () => {
+    await countCronFailure(JOB, STARTED_AT_MS);
+    await countCronFailure(JOB, STARTED_AT_MS + 86_400_000);
+    await countCronFailure('other-job', STARTED_AT_MS);
+
+    const alarmedKeys = pipelines.map(
+      (commands) => commands.find(([name]) => name === 'set')?.[1],
+    );
+    expect(alarmedKeys).toStrictEqual([
+      'cron:alarmed:fetch-spx-candles-1m:1797260370000',
+      'cron:alarmed:fetch-spx-candles-1m:1797346770000',
+      'cron:alarmed:other-job:1797260370000',
+    ]);
+  });
+
+  it('sets the alarmed key without NX, so a repeat of the same run stays one key', async () => {
+    await countCronFailure(JOB, STARTED_AT_MS);
+
+    const alarmed = pipelines[0]?.find(([name]) => name === 'set');
+    expect(alarmed?.[3]).toStrictEqual({ ex: HEARTBEAT_TTL_S });
+  });
+
+  it('leaves the marker and the history alone', async () => {
+    await countCronFailure(JOB, STARTED_AT_MS);
+
+    const touched = (pipelines[0] ?? []).map(([, key]) => String(key));
+    expect(touched.some((key) => key.startsWith('cron:running'))).toBe(false);
+    expect(touched.some((key) => key.startsWith('cron:runs'))).toBe(false);
+  });
+
   it('makes one attempt only, returns null on an error and reports count, leaving the flush to its caller', async () => {
     const [err] = failExecs(1);
 
-    await expect(settle(countCronFailure(JOB))).resolves.toBeNull();
+    await expect(
+      settle(countCronFailure(JOB, STARTED_AT_MS)),
+    ).resolves.toBeNull();
 
     expect(mockPipeline).toHaveBeenCalledTimes(1);
     expect(mockWarn).toHaveBeenCalledWith(
@@ -529,9 +616,11 @@ describe('countCronFailure', () => {
   ])(
     'treats an INCR reply of %s as an unknown streak',
     async (_name, reply) => {
-      mockExec.mockResolvedValueOnce([reply, 1]);
+      mockExec.mockResolvedValueOnce([reply, 1, 'OK']);
 
-      await expect(settle(countCronFailure(JOB))).resolves.toBeNull();
+      await expect(
+        settle(countCronFailure(JOB, STARTED_AT_MS)),
+      ).resolves.toBeNull();
 
       expect(mockPipeline).toHaveBeenCalledTimes(1);
       expect(mockStateFailed).toHaveBeenCalledWith(JOB, 'count');
@@ -556,7 +645,7 @@ describe('never rejects', () => {
   }[] = [
     {
       name: 'startCronRun',
-      call: () => startCronRun(JOB),
+      call: () => startCronRun(JOB, STARTED_AT_MS),
       want: undefined,
       op: 'start',
       pipelineCalls: 3,
@@ -589,7 +678,7 @@ describe('never rejects', () => {
     },
     {
       name: 'countCronFailure',
-      call: () => countCronFailure(JOB),
+      call: () => countCronFailure(JOB, STARTED_AT_MS),
       want: null,
       op: 'count',
       pipelineCalls: 1,
@@ -631,7 +720,9 @@ describe('never rejects', () => {
         throw new Error('metrics broke');
       });
 
-      await expect(settle(startCronRun(JOB))).resolves.toBeUndefined();
+      await expect(
+        settle(startCronRun(JOB, STARTED_AT_MS)),
+      ).resolves.toBeUndefined();
 
       expect(mockWarn).toHaveBeenCalledTimes(1);
       expect(mockFlush).toHaveBeenCalledTimes(1);
@@ -640,7 +731,9 @@ describe('never rejects', () => {
     it('a rejecting flush still resolves', async () => {
       mockFlush.mockRejectedValue(new Error('flush failed'));
 
-      await expect(settle(startCronRun(JOB))).resolves.toBeUndefined();
+      await expect(
+        settle(startCronRun(JOB, STARTED_AT_MS)),
+      ).resolves.toBeUndefined();
 
       expect(mockStateFailed).toHaveBeenCalledTimes(1);
     });
@@ -650,7 +743,9 @@ describe('never rejects', () => {
         throw new Error('logger broke');
       });
 
-      await expect(settle(startCronRun(JOB))).resolves.toBeUndefined();
+      await expect(
+        settle(startCronRun(JOB, STARTED_AT_MS)),
+      ).resolves.toBeUndefined();
 
       expect(mockStateFailed).toHaveBeenCalledTimes(1);
       expect(mockFlush).toHaveBeenCalledTimes(1);
