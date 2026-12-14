@@ -9,7 +9,7 @@ logic at the handler boundary, and when ``_flush`` moves the write mark.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -236,6 +236,71 @@ async def test_flushed_through_moves_forward_on_a_later_flush(handler, insert):
     await handler._flush([_row(_T_OLDER), _row(_T_LATER, "QQQ")])
 
     assert handler.flushed_through == _T_LATER
+
+
+_NOW = datetime(2026, 12, 11, 14, 35, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def wall_clock():
+    """``datetime.now(UTC)`` as ``handlers.net_flow`` reads it, pinned at ``_NOW``.
+
+    The mock's ``now.return_value`` can be reassigned to move the clock.
+    """
+    with patch("handlers.net_flow.datetime") as module_datetime:
+        module_datetime.now.return_value = _NOW
+        yield module_datetime
+
+
+async def test_flushed_through_is_capped_at_the_wall_clock(handler, insert, wall_clock):
+    # parse_timestamp lets a tick through up to 5 minutes ahead; this one is 3.
+    await handler._flush([_row(_NOW + timedelta(minutes=3)), _row(_T_OLDER)])
+
+    assert handler.flushed_through == _NOW
+
+
+async def test_a_later_normal_batch_still_advances_a_capped_mark(handler, insert, wall_clock):
+    await handler._flush([_row(_NOW + timedelta(minutes=3))])
+    assert handler.flushed_through == _NOW
+    wall_clock.now.return_value = _NOW + timedelta(minutes=1)
+    normal = _NOW + timedelta(seconds=30)
+
+    await handler._flush([_row(normal, "QQQ")])
+
+    assert handler.flushed_through == normal
+
+
+async def test_flushed_through_is_not_capped_when_no_row_is_ahead_of_the_clock(
+    handler, insert, wall_clock
+):
+    behind = _NOW - timedelta(seconds=1)
+
+    await handler._flush([_row(behind), _row(_T_OLDER)])
+
+    assert handler.flushed_through == behind
+
+
+async def test_the_cap_never_lowers_the_mark_when_the_clock_steps_back(handler, insert, wall_clock):
+    await handler._flush([_row(_NOW)])
+    wall_clock.now.return_value = _NOW - timedelta(minutes=1)  # an NTP step backwards
+
+    await handler._flush([_row(_NOW + timedelta(minutes=3))])
+
+    assert handler.flushed_through == _NOW
+
+
+async def test_the_cap_reads_the_clock_when_the_insert_returns(handler, wall_clock, monkeypatch):
+    later = _NOW + timedelta(minutes=2)
+
+    async def slow_insert(**kwargs):
+        wall_clock.now.return_value = later  # the clock moves on while the insert runs
+        return len(kwargs["rows"])
+
+    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", slow_insert)
+
+    await handler._flush([_row(_NOW + timedelta(minutes=3))])
+
+    assert handler.flushed_through == later
 
 
 async def test_flushed_through_is_one_value_across_tickers(handler, insert):

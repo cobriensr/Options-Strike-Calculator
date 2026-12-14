@@ -29,7 +29,7 @@ Reference WS payload (from UW docs):
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -69,13 +69,17 @@ class NetFlowHandler(Handler):
         # handler map, so /metrics and Sentry tags use the family
         # name, not any individual ticker.
         super().__init__(name="net_flow")
-        # The newest tick stamp of any row this handler has offered to the table
-        # (written, or skipped by ON CONFLICT because it was already there). One
-        # value for the whole family, never per ticker, so it stays bounded. It
-        # only moves forward, and only after an insert returns. None until the
-        # first flush; a restart starts it at None again. The rollup scheduler
-        # reads it. The handler writes in arrival order, so a mark at or past a
-        # label's cutoff means the rows that arrived before that one are written.
+        # The newest tick stamp among the rows this handler has finished with:
+        # each was written, skipped by ON CONFLICT because the table already held
+        # it, or lost to a failed flush (those are not retried, so the next good
+        # batch moves the mark past them). Batches flush in arrival order, so once
+        # the mark reaches a stamp, nothing that arrived earlier is still waiting.
+        # One value for the whole family, never per ticker, so it stays bounded.
+        # It only moves forward, and only after an insert returns, so a flush that
+        # raises leaves it where it was. It is capped at the wall clock when the
+        # insert returns, because a tick stamped a few minutes ahead (the parser
+        # allows 5) would otherwise pin the mark ahead and claim a catch-up that has
+        # not happened. None until the first flush, and again after a restart.
         self.flushed_through: datetime | None = None
 
     def _transform(self, payload: dict) -> tuple | None:
@@ -150,8 +154,10 @@ class NetFlowHandler(Handler):
         # Only after the insert has returned: a flush that raises never gets here.
         # A row ON CONFLICT skipped counts, since one is already in the table.
         newest = max((row[_TS_INDEX] for row in rows), default=None)
-        if newest is not None and (self.flushed_through is None or newest > self.flushed_through):
-            self.flushed_through = newest
+        if newest is not None:
+            reached = min(newest, datetime.now(UTC))  # see flushed_through in __init__
+            if self.flushed_through is None or reached > self.flushed_through:
+                self.flushed_through = reached
         return written
 
 

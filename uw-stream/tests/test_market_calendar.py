@@ -200,6 +200,42 @@ def test_session_bounds_agree_with_the_trade_window():
         assert in_trade_window(close_utc - timedelta(minutes=1)) is False
 
 
+@pytest.mark.parametrize(
+    "day",
+    [
+        pytest.param(date(2026, 12, 12), id="saturday"),
+        pytest.param(date(2026, 12, 13), id="sunday"),
+        pytest.param(date(2026, 12, 25), id="holiday"),
+        pytest.param(date(2026, 7, 3), id="observed-holiday-on-a-friday"),
+        pytest.param(date(2026, 11, 26), id="in-both-lists"),
+    ],
+)
+def test_the_trade_window_is_shut_all_day_where_session_bounds_is_none(day, monkeypatch):
+    # Thanksgiving is given an early close it never had, so it sits in both lists.
+    monkeypatch.setattr(
+        market_calendar, "EARLY_CLOSE_DATES", {**EARLY_CLOSE_DATES, "2026-11-26": 13}
+    )
+
+    assert session_bounds(day) is None
+    for hour in range(24):
+        for minute in (0, 30):
+            assert in_trade_window(_et(day.year, day.month, day.day, hour, minute)) is False
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(datetime(2026, 12, 25, 10, 0), id="naive"),
+        pytest.param(datetime(2026, 12, 25, 10, 0, tzinfo=UTC), id="aware"),
+    ],
+)
+def test_session_bounds_rejects_a_datetime(value):
+    # A datetime is a date, but its ISO form is a timestamp that misses the holiday
+    # lookup: without the guard, Christmas would get bounds.
+    with pytest.raises(TypeError, match="datetime"):
+        session_bounds(value)
+
+
 def test_session_bounds_read_the_early_close_table(monkeypatch):
     # The close hour comes from EARLY_CLOSE_DATES, not a second copy of it.
     monkeypatch.setattr(

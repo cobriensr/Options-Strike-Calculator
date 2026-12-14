@@ -1,13 +1,18 @@
-"""The window in which option trades must be flowing (pipeline diagnostics, Task 7).
+"""The trading session, and the window in which option trades must be flowing.
 
-``stuck_sockets`` alerts when every copy of a trade feed has gone silent. That is
-only an alarm inside the hours when trades arrive, so it asks ``in_trade_window``.
+``session_bounds`` gives the regular session of one date: the 09:30 ET open and the
+close, as UTC instants, or None on a weekend or a closure. The close is 16:00 ET, or
+13:00 ET on an early-close day. It is the one place the calendar rules live, and it
+is for the rollups that sum a day's ticks, which need to know where a session begins
+and ends.
 
-The window is a trading day (Monday to Friday, not a NYSE closure), from 09:31 ET
-up to, but not including, one minute before the close. The close is 16:00 ET, or
-13:00 ET on an early-close day. Both margins are deliberate: the minute after the
-open lets trading start, and the minute before the close stays clear of the equity
-options' 16:00 close, after which the shard that carries them has no trades.
+``stuck_sockets`` alerts when every copy of a trade feed has gone silent (pipeline
+diagnostics, Task 7). That is only an alarm inside the hours when trades arrive, so
+it asks ``in_trade_window``, which is the session with a margin at each end: from
+one minute after the open (09:31 ET) up to, but not including, one minute before the
+close. Both margins are deliberate: the minute after the open lets trading start, and
+the minute before the close stays clear of the equity options' 16:00 close, after
+which the shard that carries them has no trades.
 
 The two collections are a copy of ``src/data/marketHours.ts`` (the daemon has no
 other calendar and no way to read the TypeScript at runtime).
@@ -15,10 +20,6 @@ other calendar and no way to read the TypeScript at runtime).
 differ, so an edit to one has to go to the other. A holiday that is in neither
 list reads as a trading day, and the alert would fire once for it: the TS file's
 own test forces a yearly update, and the parity test carries it here.
-
-``session_bounds`` gives the regular session itself for one date, from the same
-two collections: the 09:30 ET open and the close, as UTC instants. It is for the
-rollups that sum a day's ticks, which need to know where a session begins and ends.
 
 Pure: no I/O, no state. A date in both lists counts as closed, as ``isHalfDay``
 treats it in TypeScript.
@@ -35,8 +36,8 @@ _ET = ZoneInfo("America/New_York")
 
 # The regular session opens at this ET time.
 _SESSION_OPEN_ET = time(9, 30)
-# Trades are expected from this ET time on, one minute after the open.
-_WINDOW_OPEN_ET = time(9, 31)
+# The trade window starts this long after the open: the minute lets trading start.
+_OPEN_LEAD = timedelta(minutes=1)
 # The window ends this long before the close.
 _CLOSE_MARGIN = timedelta(minutes=1)
 _FULL_DAY_CLOSE_HOUR_ET = 16
@@ -104,30 +105,21 @@ EARLY_CLOSE_DATES: Mapping[str, int] = MappingProxyType(
 )
 
 
-def in_trade_window(now_utc: datetime) -> bool:
-    """Whether ``now_utc`` (a UTC-aware instant) is inside the trade window.
-
-    True on a trading day from 09:31 ET up to, not including, one minute before the
-    close (15:59 ET, or 12:59 ET on an early-close day). The Eastern offset is the
-    one in force on that date, so daylight saving needs no handling here.
-    """
-    et = now_utc.astimezone(_ET)
-    day = et.date().isoformat()
-    if et.weekday() >= 5 or day in MARKET_CLOSED_DATES:
-        return False
-    close_hour = EARLY_CLOSE_DATES.get(day, _FULL_DAY_CLOSE_HOUR_ET)
-    close = et.replace(hour=close_hour, minute=0, second=0, microsecond=0)
-    return et.time() >= _WINDOW_OPEN_ET and et < close - _CLOSE_MARGIN
-
-
 def session_bounds(day: date) -> tuple[datetime, datetime] | None:
     """The regular session of ``day``, an ET calendar date, as (open, close) in UTC.
 
     The open is 09:30 ET and the close 16:00 ET, or the hour in
     ``EARLY_CLOSE_DATES`` on a half day. None on a weekend or a date in
-    ``MARKET_CLOSED_DATES``. Both instants are UTC-aware, built from Eastern wall
-    clock times, so daylight saving needs no handling here.
+    ``MARKET_CLOSED_DATES``; a date in both lists counts as closed. Both instants
+    are UTC-aware, built from Eastern wall clock times, so daylight saving needs no
+    handling here.
+
+    ``day`` must be a plain date: a ``datetime`` raises ``TypeError``. A datetime is
+    a ``date`` too, but its ISO form is a timestamp that misses every table lookup,
+    so a holiday would get bounds. Pass ``.date()`` of the Eastern time.
     """
+    if isinstance(day, datetime):
+        raise TypeError(f"session_bounds takes a date, not a datetime: pass .date() ({day!r})")
     iso = day.isoformat()
     if day.weekday() >= 5 or iso in MARKET_CLOSED_DATES:
         return None
@@ -135,3 +127,19 @@ def session_bounds(day: date) -> tuple[datetime, datetime] | None:
     open_et = datetime.combine(day, _SESSION_OPEN_ET, tzinfo=_ET)
     close_et = datetime.combine(day, time(close_hour), tzinfo=_ET)
     return open_et.astimezone(UTC), close_et.astimezone(UTC)
+
+
+def in_trade_window(now_utc: datetime) -> bool:
+    """Whether ``now_utc`` (a UTC-aware instant) is inside the trade window.
+
+    True on a trading day from one minute after the open (09:31 ET) up to, not
+    including, one minute before the close (15:59 ET, or 12:59 ET on an early-close
+    day). The session itself, and so every calendar rule, comes from
+    ``session_bounds``.
+    """
+    et = now_utc.astimezone(_ET)  # the same instant; the date on it is the Eastern date
+    bounds = session_bounds(et.date())
+    if bounds is None:
+        return False
+    open_utc, close_utc = bounds
+    return open_utc + _OPEN_LEAD <= et < close_utc - _CLOSE_MARGIN

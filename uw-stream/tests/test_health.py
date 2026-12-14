@@ -848,6 +848,8 @@ async def test_metrics_reports_the_flush_stats_and_both_queue_high_waters(
     row = body["handlers"]["net_flow"]
     assert row["queue_depth"] == 1
     assert row["interval_queue_hwm"] == 4
+    assert row["write_count"] == 2  # the flush landed; a failed one would read 0 here
+    assert row["lost_rows"] == 0
     assert row["flushes"] == 1
     assert row["flush_rows"] == 2
     assert row["flush_seconds"] == 0.123
