@@ -17,7 +17,6 @@ import {
   comparePlan,
   deletesOf,
   exitCodeOf,
-  exitCodeOfUndo,
   formatApplyReport,
   formatReport,
   formatUndoReport,
@@ -33,6 +32,7 @@ import {
   type RunResult,
   type UndoResult,
 } from './cone-levels-repair.js';
+import { exitCodeOfUndo } from './repair-files.js';
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 

@@ -22,11 +22,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NO_DATABASE } from './db-host.js';
 import {
   centsOf,
-  checkDate,
   comparePlan,
   downloadCboe,
   exitCodeOf,
-  exitCodeOfUndo,
   exitCodeOfVerify,
   formatApplyReport,
   formatReport,
@@ -48,6 +46,7 @@ import {
   type Scope,
   type UndoResult,
 } from './vix3m-backfill.js';
+import { exitCodeOfUndo } from './repair-files.js';
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -1197,16 +1196,6 @@ describe('parseArgs', () => {
     [['--no-such-flag'], /unknown argument --no-such-flag/],
   ])('rejects %j', (argv, message) => {
     expect(() => parseArgs(argv)).toThrow(message);
-  });
-
-  it('checks a date by calendar, not by shape', () => {
-    expect(checkDate('--date', '2028-02-29')).toBe('2028-02-29');
-    expect(() => checkDate('--date', '2027-02-29')).toThrow(
-      '--date must be a real date',
-    );
-    expect(() => checkDate('--date', undefined)).toThrow(
-      '--date needs a value',
-    );
   });
 
   it('prints the cut-off rule and the one-date-first rule in the usage', () => {

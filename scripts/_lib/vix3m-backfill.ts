@@ -64,9 +64,10 @@
  * on either.
  *
  * The tool prints or writes no name derived from DATABASE_URL (`host/name`, see
- * `databaseOf` in db-host.ts) until a query on it has succeeded. The plan, undo
- * and path helpers are the cone repair's (cone-levels-repair.ts), as in
- * cone-breach-rebuild.ts.
+ * `databaseOf` in db-host.ts) until a query on it has succeeded. The file,
+ * date and database helpers are the repair tools' shared ones (repair-files.ts,
+ * db-host.ts); the statement helpers are the cone repair's
+ * (cone-levels-repair.ts), as in cone-breach-rebuild.ts.
  */
 
 import { readdirSync } from 'node:fs';
@@ -76,20 +77,26 @@ import { z } from 'zod';
 import { parseCboeCsv } from '../../api/cron/refresh-vix1d.js';
 import { getDb, withDbRetry } from '../../api/_lib/db.js';
 import {
-  DateText,
   arrayParams,
   chunksOf,
   commit,
   listLine,
-  readFileAs,
-  requireSameDatabase,
-  requireUsableDatabase,
   wasMoved,
-  writeNewFile,
   type Moved,
   type Stmt,
 } from './cone-levels-repair.js';
-import { databaseOf, NO_DATABASE } from './db-host.js';
+import {
+  databaseOf,
+  NO_DATABASE,
+  requireSameDatabase,
+  requireUsableDatabase,
+} from './db-host.js';
+import {
+  DateText,
+  checkDate,
+  readFileAs,
+  writeNewFile,
+} from './repair-files.js';
 
 type Sql = ReturnType<typeof getDb>;
 
@@ -1043,13 +1050,6 @@ export function exitCodeOf(result: RunResult): 0 | 1 {
     : 0;
 }
 
-export function exitCodeOfUndo(result: UndoResult): 0 | 1 {
-  return result.apply &&
-    (result.changedSince.length > 0 || result.restored < result.rows)
-    ? 1
-    : 0;
-}
-
 /** A mismatch, and a NULL close where Cboe has the row: both are a miss. */
 export const exitCodeOfVerify = (result: VerifyResult): 0 | 1 =>
   result.mismatches.length > 0 || result.nulls.length > 0 ? 1 : 0;
@@ -1136,24 +1136,6 @@ Options:
   --backup-dir <d>   where the plan and the undo file go (default ${BACKUP_DIR})
   --env-file <path>  .env.local to load (default: the nearest one up the tree)
   --help, -h         print this and exit`;
-
-const IsoDate = /^\d{4}-\d{2}-\d{2}$/;
-
-/** A real calendar date, YYYY-MM-DD, or the error that names the flag. */
-export function checkDate(flag: string, value: string | undefined): string {
-  if (value === undefined || value.startsWith('--')) {
-    throw new Error(`${flag} needs a value`);
-  }
-  const parsed = new Date(`${value}T00:00:00Z`);
-  if (
-    !IsoDate.test(value) ||
-    Number.isNaN(parsed.getTime()) ||
-    parsed.toISOString().slice(0, 10) !== value
-  ) {
-    throw new Error(`${flag} must be a real date, YYYY-MM-DD (got "${value}")`);
-  }
-  return value;
-}
 
 function needValue(flag: string, value: string | undefined): string {
   if (value === undefined || value.startsWith('--')) {

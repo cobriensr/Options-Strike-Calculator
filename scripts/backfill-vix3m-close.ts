@@ -60,10 +60,10 @@
 
 import { config } from 'dotenv';
 import { resolveEnvFile } from './_lib/anchor-backfill.js';
+import { exitCodeOfUndo } from './_lib/repair-files.js';
 import {
   USAGE,
   exitCodeOf,
-  exitCodeOfUndo,
   exitCodeOfVerify,
   formatApplyReport,
   formatReport,

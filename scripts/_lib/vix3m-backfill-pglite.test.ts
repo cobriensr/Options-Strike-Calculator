@@ -54,7 +54,6 @@ vi.mock('@neondatabase/serverless', () => ({ neon: () => holder.sql }));
 import { _resetDb, initDb } from '../../api/_lib/db.js';
 import {
   exitCodeOf,
-  exitCodeOfUndo,
   exitCodeOfVerify,
   runBackfill,
   runUndo,
@@ -64,6 +63,7 @@ import {
   type RunOptions,
   type RunResult,
 } from './vix3m-backfill.js';
+import { exitCodeOfUndo } from './repair-files.js';
 
 const DATABASE_URL = 'postgres://owner:pw-secret@ep-test.neon.tech/neondb';
 const DATABASE = 'ep-test.neon.tech/neondb';

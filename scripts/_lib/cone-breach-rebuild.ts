@@ -73,7 +73,6 @@ import {
   EventSchema,
   ScopeSchema,
   arrayParams,
-  checkDate,
   chunksOf,
   commit,
   coversManyDates,
@@ -81,18 +80,23 @@ import {
   listLine,
   readConeRows,
   readEvents,
-  readFileAs,
-  requireSameDatabase,
-  requireUsableDatabase,
-  scopeLabel,
   wasMoved,
-  writeNewFile,
   type ConeRowText,
   type EventRowText,
   type Scope,
   type Stmt,
 } from './cone-levels-repair.js';
-import { databaseOf } from './db-host.js';
+import {
+  databaseOf,
+  requireSameDatabase,
+  requireUsableDatabase,
+} from './db-host.js';
+import {
+  checkDate,
+  readFileAs,
+  scopeLabel,
+  writeNewFile,
+} from './repair-files.js';
 
 type Sql = ReturnType<typeof getDb>;
 
@@ -959,13 +963,6 @@ export function exitCodeOf(result: RunResult): 0 | 1 {
     return 1;
   }
   return a != null && (a.changedSinceRead.length > 0 || a.written < a.planned)
-    ? 1
-    : 0;
-}
-
-export function exitCodeOfUndo(result: UndoResult): 0 | 1 {
-  return result.apply &&
-    (result.changedSince.length > 0 || result.restored < result.rows)
     ? 1
     : 0;
 }

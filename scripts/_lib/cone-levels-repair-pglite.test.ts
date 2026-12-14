@@ -61,7 +61,6 @@ vi.mock('../../api/_lib/db.js', async (importOriginal) => ({
 import { databaseOf } from './db-host.js';
 import {
   exitCodeOf,
-  exitCodeOfUndo,
   formatApplyReport,
   formatReport,
   formatUndoReport,
@@ -69,6 +68,7 @@ import {
   runUndo,
   type RunOptions,
 } from './cone-levels-repair.js';
+import { exitCodeOfUndo } from './repair-files.js';
 
 const DATABASE_URL = 'postgres://owner:pw-secret@ep-test.neon.tech/neondb';
 const DATABASE = 'ep-test.neon.tech/neondb';

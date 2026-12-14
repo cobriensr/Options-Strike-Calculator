@@ -62,7 +62,6 @@ import { resolveEnvFile } from './_lib/anchor-backfill.js';
 import {
   USAGE,
   exitCodeOf,
-  exitCodeOfUndo,
   formatApplyReport,
   formatReport,
   formatUndoReport,
@@ -70,6 +69,7 @@ import {
   runRebuild,
   runUndo,
 } from './_lib/cone-breach-rebuild.js';
+import { exitCodeOfUndo } from './_lib/repair-files.js';
 
 async function main(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));

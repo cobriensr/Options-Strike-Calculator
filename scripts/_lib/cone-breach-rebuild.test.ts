@@ -19,7 +19,6 @@ import {
   changesOf,
   comparePlan,
   exitCodeOf,
-  exitCodeOfUndo,
   formatApplyReport,
   formatReport,
   formatUndoReport,
@@ -37,6 +36,7 @@ import {
   type UndoResult,
 } from './cone-breach-rebuild.js';
 import type { ConeRowText, EventRowText } from './cone-levels-repair.js';
+import { exitCodeOfUndo } from './repair-files.js';
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
