@@ -59,6 +59,7 @@ Six repair libraries follow one template, `scripts/_lib/options-volume-repair.ts
      - `exitCodeOfUndo` is byte-identical in six libraries: `cone-levels-repair`, `flow-sign-repair`, `morning-features-repair`, `options-volume-repair`, `vix3m-backfill`, `cone-breach-rebuild`.
      - `scopeLabel` is identical in four (`cone-levels-repair`, `flow-sign-repair`, `morning-features-repair`, `options-volume-repair`), and `cone-breach-rebuild` imports `cone-levels`' copy.
      - The copies that differ (`exitCodeOfUndo` in `late-snapshot-picks` and `stale-opening-range`; `scopeLabel` in `late-snapshot-picks`, `stale-opening-range` and `vix3m-backfill`) stay in their tools.
+     - `snapshot-price-context.ts`, not one of the eight libraries, has its own `exitCodeOfUndo` too: `apply && restored < rows`, with no `changedSince`. It differs, so it stays. (Found at Task A's code review.)
 3. **Per-tool logic stays per tool.** The tools also share names like `runUndo`, `comparePlan`, `PlanSchema`, `formatReport`, `parseArgs` and `USAGE`, but those differ by tool (each plans different columns). A shared plan/apply/undo framework is out of scope. So is `coversManyDates`, whose copies differ by tool.
 4. **No re-export shim.** `cone-levels-repair.ts` stops exporting the moved helpers. `vix3m-backfill.ts` and `cone-breach-rebuild.ts` import them from their new homes.
 
@@ -124,7 +125,7 @@ Checks for the implementer:
 
 ## Acceptance
 
-- Each helper's name is defined once under `scripts/`: `rg -n "function (writeNewFile|readFileAs|requireSameDatabase|requireUsableDatabase|checkDate)\b" scripts/` finds one definition each. `exitCodeOfUndo` and `scopeLabel` are defined in `repair-files.ts` and, for the differing copies Decision 2 lists, only in those tools. Under the eight libraries and `repair-files.ts`, `rg -n "const (IsoDate|DateText)\b"` finds only the two in `repair-files.ts`. `snapshot-price-context.ts`'s unrelated Zod `IsoDate` is not in that search.
+- Each helper's name is defined once under `scripts/`: `rg -n "function (writeNewFile|readFileAs|requireSameDatabase|requireUsableDatabase|checkDate)\b" scripts/` finds one definition each. `exitCodeOfUndo` and `scopeLabel` are defined in `repair-files.ts` and, for the differing copies Decision 2 lists, only in those tools (`snapshot-price-context.ts`'s `exitCodeOfUndo` among them). Under the eight libraries and `repair-files.ts`, `rg -n "const (IsoDate|DateText)\b"` finds only the two in `repair-files.ts`. `snapshot-price-context.ts`'s unrelated Zod `IsoDate` is not in that search.
 - Every existing suite of the eight libraries passes: unit, `*-pglite`, `*-cli`. The only test edits are:
   - imports of moved names;
   - the `checkDate` cases moved out of `vix3m-backfill.test.ts`;
