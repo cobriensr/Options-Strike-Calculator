@@ -1,14 +1,21 @@
-"""The spread-regime report's three aggregate plots, in ml/plots/spread-regime/.
+"""The spread-regime report's three aggregate plots, in ml/plots/spread-regime/,
+and the dated day curve that sits beside the local companion.
 
-Like the tracked report they are public, so a group of fewer than
-`MIN_TRACKED_DAYS` days is left out: its line, box or bars would draw one or
-two days' own values.
+The three plots are public like the tracked report, so they read its tracked
+days (`report_analysis.tracked`) and carry no dated per-day value: the
+cumulative plot steps each G bucket over its own days, and the distribution
+plot's points are undated per-day P&L. A group of fewer than `MIN_TRACKED_DAYS`
+days is left out: its line, box or bars would draw one or two days' own values.
+
+The day curve steps over every day in date order, so it is as private as the
+companion and is written only where the companion may go.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from pathlib import Path
 
 import matplotlib
 
@@ -20,7 +27,7 @@ import seaborn as sns
 
 from src.spread_regime.extract import REPO_ROOT
 from src.spread_regime.pricing import EXIT_CLOCK
-from src.spread_regime.report_analysis import Analysis
+from src.spread_regime.report_analysis import Analysis, tracked
 from src.spread_regime.report_rules import (
     BUCKET_LABELS,
     CUMULATIVE_PLOT,
@@ -81,20 +88,57 @@ def _style() -> dict:
     }
 
 
-def save(fig: plt.Figure, name: str) -> None:
-    """visualize.py's save(), into this study's plot folder."""
-    PLOT_DIR.mkdir(parents=True, exist_ok=True)
-    path = PLOT_DIR / name
+def save(fig: plt.Figure, path: Path) -> None:
+    """visualize.py's save(), to `path`, making its folder."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     _log(f"  Saved: {path}")
 
 
 def write_plots(analysis: Analysis) -> None:
+    """The three tracked plots, over the tracked days."""
+    days = tracked(analysis).days
     with plt.rc_context(_style()):
-        _plot_cumulative(analysis.days)
-        _plot_distribution(analysis.days)
-        _plot_hold_vs_settlement(analysis.days)
+        _plot_cumulative(days)
+        _plot_distribution(days)
+        _plot_hold_vs_settlement(days)
+
+
+def write_day_curve(analysis: Analysis, path: Path) -> None:
+    """Each sample's cumulative day P&L over every day, in date order, to
+    `path`. It dates each day's P&L: the caller writes it only where the
+    companion may go."""
+    with plt.rc_context(_style()):
+        fig, axes = plt.subplots(
+            2, 3, figsize=(17, 9), sharey="row", constrained_layout=True, squeeze=False
+        )
+        for r, sample in enumerate(SAMPLES):
+            here = _sample_days(analysis.days, sample)
+            dates = pd.to_datetime(here.index)
+            for c, structure in enumerate(STRUCTURES):
+                ax = axes[r, c]
+                pnl = here[col(structure, HOLD_1430)].to_numpy(dtype=float)
+                ax.step(
+                    dates,
+                    np.cumsum(pnl),
+                    where="post",
+                    color=ALL_COLOR,
+                    label=f"all days (n={len(here)})",
+                )
+                ax.axhline(0.0, color="#777", linewidth=0.8)
+                ax.set(
+                    title=f"{sample.name}: {STRUCTURE_LABELS[structure]}",
+                    xlabel="date",
+                    ylabel=f"cumulative day P&L, $ ({EXIT_CLOCK} mid, net)",
+                )
+                ax.tick_params(axis="x", labelrotation=30)
+                ax.legend(fontsize=8, loc="best")
+        fig.suptitle(
+            "Cumulative day P&L over every day, in date order (local only: it "
+            "dates each day)"
+        )
+        save(fig, path)
 
 
 def _sample_days(days: pd.DataFrame, sample: Sample) -> pd.DataFrame:
@@ -120,41 +164,33 @@ def _plot_cumulative(days: pd.DataFrame) -> None:
     )
     for r, sample in enumerate(SAMPLES):
         here = _sample_days(days, sample)
-        x = np.arange(1, len(here) + 1)
         for c, structure in enumerate(STRUCTURES):
             ax = axes[r, c]
-            pnl = here[col(structure, HOLD_1430)].to_numpy(dtype=float)
             for bucket in G_BUCKETS:
-                mask = (here["bucket"] == bucket).to_numpy()
-                if not drawn(int(mask.sum())):
+                pnl = here.loc[
+                    here["bucket"] == bucket, col(structure, HOLD_1430)
+                ].to_numpy(dtype=float)
+                if not drawn(len(pnl)):
                     continue
                 ax.step(
-                    x,
-                    np.cumsum(np.where(mask, pnl, 0.0)),
+                    np.arange(1, len(pnl) + 1),
+                    np.cumsum(pnl),
                     where="post",
                     color=BUCKET_COLORS[bucket],
-                    label=f"{BUCKET_LABELS[bucket]} (n={int(mask.sum())})",
+                    label=f"{BUCKET_LABELS[bucket]} (n={len(pnl)})",
                 )
-            ax.step(
-                x,
-                np.cumsum(pnl),
-                where="post",
-                color=ALL_COLOR,
-                linestyle="--",
-                label=f"all days (n={len(here)})",
-            )
             ax.axhline(0.0, color="#777", linewidth=0.8)
             ax.set(
                 title=f"{sample.name}: {STRUCTURE_LABELS[structure]}",
-                xlabel=f"trading day of the {sample.name} sample",
+                xlabel="day within the bucket, in date order",
                 ylabel=f"cumulative day P&L, $ ({EXIT_CLOCK} mid, net)",
             )
             ax.legend(fontsize=8, loc="best")
     fig.suptitle(
-        "Cumulative day P&L by G bucket (each bucket accumulates on its own days; "
+        "Cumulative day P&L by G bucket (each bucket steps over its own days; "
         f"a bucket under {MIN_TRACKED_DAYS} days is left out)"
     )
-    save(fig, CUMULATIVE_PLOT)
+    save(fig, PLOT_DIR / CUMULATIVE_PLOT)
 
 
 def _plot_distribution(days: pd.DataFrame) -> None:
@@ -202,7 +238,7 @@ def _plot_distribution(days: pd.DataFrame) -> None:
         "Day P&L by G bucket (box: quartiles; line: median; triangle: mean; "
         f"circles: tails; a bucket under {MIN_TRACKED_DAYS} days is left out)"
     )
-    save(fig, DISTRIBUTION_PLOT)
+    save(fig, PLOT_DIR / DISTRIBUTION_PLOT)
 
 
 def _plot_hold_vs_settlement(days: pd.DataFrame) -> None:
@@ -244,4 +280,4 @@ def _plot_hold_vs_settlement(days: pd.DataFrame) -> None:
             )
             ax.legend(fontsize=8, loc="best")
     fig.suptitle(f"Mean day P&L: the {EXIT_CLOCK} exit against settlement, by G bucket")
-    save(fig, SETTLEMENT_PLOT)
+    save(fig, PLOT_DIR / SETTLEMENT_PLOT)

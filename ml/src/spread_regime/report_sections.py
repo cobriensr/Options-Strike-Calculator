@@ -69,13 +69,17 @@ from src.spread_regime.simulate import (
 
 
 def descriptive_sections(analysis: Analysis) -> list[str]:
-    """The tracked report's "Descriptive sections" heading and sections 1-14."""
+    """The tracked report's "Descriptive sections" heading and sections 1-14.
+    `analysis` is the tracked view (`report_analysis.tracked`): the held-out
+    days are already gone."""
     lines = [
         "## Descriptive sections",
         "",
         "Every section below is descriptive, no test. " + WIN_NOTE + " A cell over "
         f"fewer than {MIN_TRACKED_DAYS} days shows its day count only ({HIDDEN}), "
-        "since its values would be one or two days' own.",
+        "since its values would be one or two days' own. Every row, totals "
+        "included, reads the tracked days: the days held out (Setup) are in "
+        "none of them.",
         "",
     ]
     for section in (

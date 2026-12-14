@@ -23,6 +23,7 @@ from src.spread_regime import (
     report_rules,
     report_stats,
     report_tracked,
+    simulate,
 )
 
 # ── The tracked report ──────────────────────────────────────────────────────
@@ -52,6 +53,134 @@ def test_the_tracked_report_carries_no_date_level_string():
     assert all(day in companion for day in OOS_DATES)
 
 
+def _block(text: str, number: int) -> str:
+    """Descriptive section `number`'s text, up to the next section."""
+    return text.split(f"\n### {number}. ")[1].split("\n### ")[0]
+
+
+def _tables(block: str) -> list[list[list[str]]]:
+    """The body rows of each markdown table in `block`, cell by cell."""
+    tables, current = [], []
+    for line in [*block.splitlines(), ""]:
+        if line.startswith("|"):
+            current.append([cell.strip() for cell in line.strip("|").split("|")])
+        elif current:
+            tables.append(current[2:])
+            current = []
+    return tables
+
+
+def test_no_printed_partition_lets_a_held_out_group_be_derived():
+    # study() has one OOS day with no G reading: a G-bucket group of 1 day. A
+    # total over all days less the groups shown would give that day's own P&L.
+    trades, day_features, manifest = study()
+    analysis = report_analysis.analyze(trades, day_features, manifest)
+    text = report_tracked.tracked_report(analysis, "2026-12-13")
+    labels = [report_rules.STRUCTURE_LABELS[s] for s in simulate.STRUCTURES]
+    (by_bucket,) = _tables(_block(text, 3))
+    totals = {}
+    for sample in report_rules.SAMPLES:
+        for label in labels:
+            rows = [r for r in by_bucket if r[0] == sample.name and r[2] == label]
+            total = next(int(r[3]) for r in rows if r[1] == "all days")
+            # All days less the G buckets shown is no day at all.
+            assert total == sum(int(r[3]) for r in rows if r[1] != "all days")
+            totals[(sample.name, label)] = total
+    (by_v,) = _tables(_block(text, 2))
+    trailing = _tables(_block(text, 11))[0]
+    for (sample, label), total in totals.items():
+        v_days = [int(r[3]) for r in by_v if r[0] == sample and r[2] == label]
+        assert sum(v_days) == total, (sample, label)
+        shown = [int(r[3]) for r in trailing if r[0] == sample and r[2] == label]
+        rest = total - sum(shown)  # left-out and missing days, not shown
+        groups = [*v_days, *shown, rest]
+        assert all(n == 0 or n >= report_rules.MIN_TRACKED_DAYS for n in groups)
+    # The headline reads the same days and the same trades.
+    oos = report_rules.OOS_SAMPLE.name
+    stated = re.search(r"Out of sample \(\S+ to \S+, (\d+) days", text)
+    assert int(stated.group(1)) == totals[(oos, "put spread")]
+    (oos_rows,) = _tables(
+        _block(text, 1).split(f"\n{report_rules.IS_SAMPLE.name} (")[0]
+    )
+    for label in labels:
+        headline = next(
+            line for line in text.splitlines() if line.startswith(f"- the {label} ")
+        )
+        day_rows = [r for r in oos_rows if r[0] == label and r[1] == "all three"]
+        assert sum(int(r[3]) for r in day_rows) == totals[(oos, label)]
+        trades_n = sum(int(r[-1].rsplit(" of ", 1)[1]) for r in day_rows)
+        assert f"of its {trades_n} trades" in headline
+    # Within the tracked days, no group of any partition is 1 or 2 days.
+    view = report_analysis.tracked(analysis)
+    for sample in report_rules.SAMPLES:
+        here = view.days.loc[view.days["sample"] == sample.name]
+        for column in ("bucket", "v_tercile", "trailing_bucket"):
+            sizes = here[column].value_counts()
+            assert (sizes >= report_rules.MIN_TRACKED_DAYS).all(), (sample, column)
+
+
+def test_the_setup_says_how_many_days_were_held_out_and_where_they_are():
+    trades, day_features, manifest = study()
+    analysis = report_analysis.analyze(trades, day_features, manifest)
+    text = report_tracked.tracked_report(analysis, "2026-12-13")
+    held = analysis.days.loc[analysis.held_out, "sample"].value_counts()
+    row = next(line for line in text.splitlines() if line.startswith("| Held out"))
+    for sample in report_rules.SAMPLES:
+        n = int(held.get(sample.name, 0))
+        assert re.search(rf"\b{sample.name} {n} day{'' if n == 1 else 's'}[,:]", row)
+    assert "companion" in row
+    oos = report_rules.OOS_SAMPLE.name
+    n_oos = int((analysis.days["sample"] == oos).sum())
+    kept = n_oos - int(held.get(oos, 0))
+    assert f"{kept} days; {n_oos - kept} held out" in text
+    descriptive = text[text.index("## Descriptive sections") :]
+    assert "the days held out (Setup) are in none of them" in descriptive
+    notes = text[text.index("## Notes") :]
+    assert "read the tracked days (Setup)" in notes
+    assert "the distribution plot shows undated per-day P&L" in notes
+
+
+@pytest.mark.parametrize(
+    ("oos", "is_", "said"),
+    [
+        (1, 0, "OOS 1 day, IS 0 days:"),
+        (0, 2, "OOS 0 days, IS 2 days:"),
+        (3, 1, "OOS 3 days, IS 1 day:"),
+    ],
+)
+def test_the_held_out_count_is_singular_for_one_day(oos, is_, said):
+    analysis = report_analysis.analyze(*study())
+    days = analysis.days
+    held = [
+        *days.index[days["sample"] == report_rules.OOS_SAMPLE.name][:oos],
+        *days.index[days["sample"] == report_rules.IS_SAMPLE.name][:is_],
+    ]
+    analysis = dataclasses.replace(analysis, held_out=days.index[days.index.isin(held)])
+    assert report_tracked.held_out_text(analysis).startswith(said)
+
+
+def test_the_worked_example_reads_the_tracked_days():
+    analysis = report_analysis.analyze(*study())
+    text = report_tracked.tracked_report(analysis, "2026-12-13")
+
+    def held_puts(trades):
+        return trades.loc[
+            (trades["sample"] == report_rules.OOS_SAMPLE.name)
+            & (trades["structure"] == "put_spread")
+            & (trades["exit_policy"] == HOLD)
+            & ~trades["skipped"]
+        ]
+
+    kept = held_puts(report_analysis.tracked(analysis).trades)
+    every = held_puts(analysis.trades)
+    # The held-out day traded put spreads, so the two counts differ.
+    assert len(kept) < len(every)
+    example = text[text.index("## Worked example") : text.index("## Setup")]
+    assert f"Of the {len(kept)} put spreads held to" in example
+    mean = report_format.dollars(float(kept["pnl_net_mid"].mean()))
+    assert f"Over all of them the mean trade netted {mean}." in example
+
+
 def test_the_leak_check_would_catch_a_day_in_either_form():
     leaked = "deep days: 2026-07-14 (-120.5), and 07-15 -80.0"
     assert FULL_DATE.findall(leaked) == ["2026-07-14"]
@@ -59,7 +188,7 @@ def test_the_leak_check_would_catch_a_day_in_either_form():
     assert MONTH_DAY.findall("08:30–08:49, 5-day blocks, IQR 10.5–20.0") == []
 
 
-def test_a_descriptive_cell_over_two_days_shows_its_day_count_only():
+def test_a_two_day_group_is_held_out_and_a_two_day_cell_shows_its_count_only():
     trades, day_features, manifest = study()
     oos = day_features["date"].isin(OOS_DATES) & (day_features["date"] != MISSING_G_DAY)
     deep_days = OOS_DATES[10:12]
@@ -71,18 +200,18 @@ def test_a_descriptive_cell_over_two_days_shows_its_day_count_only():
         analysis.days["sample"] == report_rules.OOS_SAMPLE.name
     ]
     assert (oos_days["bucket"] == report_rules.DEEP).sum() == 2
+    assert set(deep_days) <= set(analysis.held_out)
     text = report_tracked.tracked_report(analysis, "2026-12-13")
-    rows = [
-        [cell.strip() for cell in line.strip("|").split("|")]
-        for line in text.splitlines()
-        if line.startswith("|") and "deep negative" in line
-    ]
-    small = [cells for cells in rows if "2" in cells]
-    # Section 1's 12 OOS rows, plus sections 3 and 6.
-    assert len(small) >= 12 + 3 + 3
-    for cells in small:
-        after = " ".join(cells[cells.index("2") + 1 :])
-        assert not re.search(r"\d\.\d", after), cells
+    # The 2 deep days are out of every descriptive table: their rows count 0.
+    (by_bucket,) = _tables(_block(text, 3))
+    deep = [r for r in by_bucket if r[0] == "OOS" and r[1] == "deep negative"]
+    assert len(deep) == 3 and all(r[3] == "0" for r in deep)
+    (oos_rows,) = _tables(_block(text, 1).split("\nIS (")[0])
+    deep = [r for r in oos_rows if r[2] == "deep negative"]
+    assert len(deep) == 12 and all(r[3] == "0" for r in deep)
+    (mae,) = _tables(_block(text, 6))
+    deep = [r for r in mae if r[0] == "OOS" and r[2] == "deep negative"]
+    assert len(deep) == 3 and all(r[3] == "0" for r in deep)
     two_days = report_analysis.Cell(2, 10.5, 10.5, 12.25, 1.5, 5, 6)
     assert report_format.cell_values(two_days) == ["2", "–", "–", "–", "–"]
     assert report_format.cell_values(two_days, risk=True) == ["2", *["–"] * 5]
@@ -149,7 +278,7 @@ def test_every_pnl_table_shows_gross_beside_net_and_some_percent_of_risk():
         assert ("% of risk" in header) is (number in (1, 3, 5)), number
     put = report_analysis.cell(
         report_format.select_rows(
-            analysis.trades,
+            report_analysis.tracked(analysis).trades,
             sample=report_rules.OOS_SAMPLE.name,
             structure="put_spread",
             exit_policy=HOLD,
@@ -179,7 +308,10 @@ def test_the_data_quality_section_counts_stale_unshifted_and_dropped_legs():
         if line.startswith("| OOS |")
     ]
     held = report_format.select_rows(
-        analysis.trades, sample="OOS", structure="put_spread", exit_policy=HOLD
+        report_analysis.tracked(analysis).trades,
+        sample="OOS",
+        structure="put_spread",
+        exit_policy=HOLD,
     )
     traded = held.loc[~held["skipped"]]
     stale = int((traded["exit_stale_legs"] > 0).sum())

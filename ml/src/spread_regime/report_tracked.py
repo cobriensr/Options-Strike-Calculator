@@ -1,10 +1,14 @@
 """The tracked spread-regime report: plain language, the worked example, the
 setup and the hypotheses, then the descriptive sections and the notes.
 
-Aggregates only: the repo is public. No date but the sample bounds and the run
-date, no per-day P&L or reading, and no value over a group of fewer than
-`MIN_TRACKED_DAYS` days: not in a descriptive cell, a hypothesis's table cell,
-group mean, sensitivity, bootstrap or ranks line, nor in a plot.
+Aggregates only: the repo is public. Tracked files carry no dated per-day
+value: no date but the sample bounds and the run date, and no per-day P&L or
+reading. No value rests on a group of fewer than `MIN_TRACKED_DAYS` days: not
+a descriptive cell, a hypothesis's table cell, group mean, sensitivity,
+bootstrap, ranks or typical-day line, nor a plot. The descriptive tables, the
+headline, the win rates and the plots read the tracked population (the days
+`report_analysis.held_out_days` leaves), so no total less the groups shown
+gives a held-out day's P&L; the tests keep their own days.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ from src.spread_regime.report_analysis import (
     Analysis,
     Cell,
     cell,
+    tracked,
 )
 from src.spread_regime.report_format import (
     HIDDEN,
@@ -84,25 +89,29 @@ def tracked_report(analysis: Analysis, run_date: str) -> str:
         "per-day table is in a local companion file that is never committed.",
         "",
     ]
-    lines += _plain_language(analysis)
-    lines += _worked_example(analysis)
+    view = tracked(analysis)
+    lines += _plain_language(analysis, view)
+    lines += _worked_example(view)
     lines += _setup(analysis)
     lines += _hypotheses(analysis)
-    lines += descriptive_sections(analysis)
+    lines += descriptive_sections(view)
     lines += _notes()
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _headline(analysis: Analysis, sample: Sample, structure: str) -> Cell:
+def _headline(view: Analysis, sample: Sample, structure: str) -> Cell:
     rows = select_rows(
-        analysis.trades, sample=sample.name, structure=structure, exit_policy=HOLD_1430
+        view.trades, sample=sample.name, structure=structure, exit_policy=HOLD_1430
     )
     return cell(rows)
 
 
-def _plain_language(analysis: Analysis) -> list[str]:
+def _plain_language(analysis: Analysis, view: Analysis) -> list[str]:
+    """`view` is the tracked population the headline reads; `analysis` has every
+    day, for the hypotheses."""
     oos = OOS_SAMPLE
-    n_oos = int((analysis.days["sample"] == oos.name).sum())
+    n_oos = int((view.days["sample"] == oos.name).sum())
+    n_held = int((analysis.days["sample"] == oos.name).sum()) - n_oos
     lines = [
         "## In plain words",
         "",
@@ -114,12 +123,13 @@ def _plain_language(analysis: Analysis) -> list[str]:
         "its three entries. The question: does the morning gamma reading (G, known "
         "at 08:50) separate the days that paid from the days that gave it back?",
         "",
-        f"Out of sample ({oos.start} to {oos.end}, {n_oos} days), held to "
-        f"{EXIT_CLOCK} at mid (net is after fees, gross before them):",
+        f"Out of sample ({oos.start} to {oos.end}, {n_oos} days; {n_held} held "
+        f"out, see Setup), held to {EXIT_CLOCK} at mid (net is after fees, gross "
+        "before them):",
         "",
     ]
     for structure in STRUCTURES:
-        c = _headline(analysis, oos, structure)
+        c = _headline(view, oos, structure)
         lines.append(
             f"- the {STRUCTURE_LABELS[structure]} averaged {dollars(c.mean)} a day "
             f"net, {dollars(c.gross_mean)} gross (net median {dollars(c.median)}); "
@@ -214,9 +224,9 @@ def _typical_sentence(result: Result, hypothesis: Hypothesis) -> str:
     return f"Descriptive: {figures}; {_typical_reading(result, hypothesis)}."
 
 
-def _worked_example(analysis: Analysis) -> list[str]:
+def _worked_example(view: Analysis) -> list[str]:
     held = select_rows(
-        analysis.trades,
+        view.trades,
         sample=OOS_SAMPLE.name,
         structure="put_spread",
         exit_policy=HOLD_1430,
@@ -313,6 +323,7 @@ def _setup(analysis: Analysis) -> list[str]:
                     for sample in SAMPLES
                 ],
                 ["Excluded", excluded_text(analysis.excluded)],
+                ["Held out of the descriptive P&L", held_out_text(analysis)],
                 [
                     "Deep-negative cut",
                     f"G_norm ≤ {analysis.deep_cut:.4f}, the 12th percentile "
@@ -368,6 +379,23 @@ def _setup(analysis: Analysis) -> list[str]:
         rows,
     )
     return lines
+
+
+def held_out_text(analysis: Analysis) -> str:
+    """How many days per sample the descriptive P&L holds out, and why."""
+    held = analysis.days.loc[analysis.held_out, "sample"].value_counts()
+    counts = ", ".join(
+        f"{sample.name} {n} day{'' if n == 1 else 's'}"
+        for sample in SAMPLES
+        for n in [int(held.get(sample.name, 0))]
+    )
+    return (
+        f"{counts}: each sat in a group of fewer than {MIN_TRACKED_DAYS} days (a G "
+        "bucket, VIX1D tercile or trailing bucket) within its sample, so a total "
+        "over the rest would give its P&L away. The descriptive tables, the "
+        "headline, the win rates and the plots leave them out; the tests keep "
+        "their own days, and the local companion keeps every day"
+    )
 
 
 def excluded_text(excluded: pd.DataFrame) -> str:
@@ -646,9 +674,12 @@ def _notes() -> list[str]:
         "",
         "- Plots, in `ml/plots/spread-regime/`: "
         + ", ".join(f"`{name}`" for name in PLOT_FILES)
-        + ". They draw lines and distributions over days, with no per-day labels, "
-        f"and leave out any group of fewer than {MIN_TRACKED_DAYS} days; a group "
-        "with no days draws no bar.",
+        + ". Like the tables they read the tracked days (Setup) and carry no "
+        "dated per-day value: the cumulative plot steps each G bucket over its "
+        "own days, and the distribution plot shows undated per-day P&L. They "
+        f"leave out any group of fewer than {MIN_TRACKED_DAYS} days, and a group "
+        "with no days draws no bar. The dated curve over every day sits beside "
+        "the local companion, never in git.",
         "- The plots mirror the dark rcParams and `save()` of `ml/src/visualize.py` "
         "rather than import it: from `ml/` its bare `from utils import ...` fails, "
         "and it pulls in that module's database loaders.",
