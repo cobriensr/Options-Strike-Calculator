@@ -100,11 +100,11 @@
  * and only when `VERCEL_ENV` is `production`, like the check-ins: on Upstash's
  * defaults a stalled Upstash would hold every cron instance open for about a
  * minute. No function here rejects or throws, except the watchdog's three
- * helpers below: a state write that gives up logs a warning, counts
- * `cron.state_failed` and flushes, inside the promise it returns, so a caller
- * that hands that promise to `waitUntil` doesn't lose the count with the
- * instance. The other exception is `countCronFailure`, which leaves the flush
- * to its caller, the deadline alarm, so that the alarm's work fits its lead.
+ * helpers below. Every other function, when a write gives up, logs a warning,
+ * counts `cron.state_failed` and flushes, inside the promise it returns, so a
+ * caller that hands that promise to `waitUntil` doesn't lose the count with the
+ * instance; `countCronFailure` is the one that leaves the flush to its caller,
+ * the deadline alarm, so that the alarm's work fits its lead.
  * Outside production nothing is sent and the functions answer as if the write
  * had failed quietly: `undefined`, or `null` for a streak, which the caller
  * treats as unknown (the loud side).
