@@ -19,12 +19,13 @@ FULL_LOTTERY = (
 )
 
 # Production WS_CHANNELS (Railway, checked 2026-10-29, plus futures_blocks, which is
-# in production since 2026-12-07; see README "Channels"). It is the list WITHOUT
-# periscope:SPX, the channel the Periscope tests add.
+# in production since 2026-12-07, plus net_flow:SPX, the channel the 2026-12-14 change
+# joins; see README "Channels"). It is the list WITHOUT periscope:SPX, the channel
+# the Periscope tests add.
 PRODUCTION = (
     "flow-alerts,off_lit_trades,option_trades_lottery,gex_strike_expiry:SPY,"
     "gex_strike_expiry:QQQ,gex_strike_expiry:SPX,gex_strike_expiry:NDX,"
-    "net_flow_lottery,gex_strike_expiry_lottery,futures_trades,futures_blocks"
+    "net_flow_lottery,net_flow:SPX,gex_strike_expiry_lottery,futures_trades,futures_blocks"
 )
 
 
@@ -137,9 +138,9 @@ class TestRedundantOptionTradeShards:
 
     def test_off_gives_todays_six_shards_exactly(self):
         shards = _settings(PRODUCTION).channel_shards
-        assert [len(s) for s in shards] == [45, 45, 45, 43, 45, 41]
+        assert [len(s) for s in shards] == [45, 45, 45, 43, 45, 42]
         # conn0-conn5: option_trades 45 + 41 (+ the 4 globals), gex 45 + 43,
-        # net_flow 45 + 41 (README, Architecture).
+        # net_flow 45 + 42 (README, Architecture).
         families = [{c.split(":", 1)[0] for c in s if ":" in c} for s in shards]
         assert families == [
             {"option_trades"},

@@ -32,21 +32,24 @@ Duplicate channels are dropped, so an explicit `gex_strike_expiry:SPY`
 next to `gex_strike_expiry_lottery` is subscribed once.
 
 **Production (Railway, checked 2026-10-29, `futures_blocks` added
-2026-12-07)** sets `WS_CHANNELS` to `flow-alerts, off_lit_trades,
-option_trades_lottery, gex_strike_expiry:SPY, gex_strike_expiry:QQQ,
-gex_strike_expiry:SPX, gex_strike_expiry:NDX, net_flow_lottery,
+2026-12-07, `net_flow:SPX` added 2026-12-14)** sets `WS_CHANNELS` to
+`flow-alerts, off_lit_trades, option_trades_lottery,
+gex_strike_expiry:SPY, gex_strike_expiry:QQQ, gex_strike_expiry:SPX,
+gex_strike_expiry:NDX, net_flow_lottery, net_flow:SPX,
 gex_strike_expiry_lottery, futures_trades, futures_blocks,
 periscope:SPX`, with `INTERVAL_BA_ENABLED=true` and
-`INTERVAL_BA_TICKERS_CSV=SPY,SPXW,QQQ`. That expands to 265 channels: 86
-`option_trades`, 86 `net_flow`, 88 `gex_strike_expiry` (SPX and NDX are
-not in the Lottery universe), `periscope:SPX` and the four global
-channels. They run on 9 sockets: 7, plus 2 mirror sockets that join the
-86 `option_trades` channels a second time (see Architecture).
+`INTERVAL_BA_TICKERS_CSV=SPY,SPXW,QQQ`. That expands to 266 channels: 86
+`option_trades`, 87 `net_flow` (the 86 Lottery tickers plus `net_flow:SPX`,
+which the universe lacks: it holds SPXW, not SPX), 88 `gex_strike_expiry`
+(SPX and NDX are not in the Lottery universe either), `periscope:SPX` and
+the four global channels. They run on 9 sockets: 7, plus 2 mirror sockets
+that join the 86 `option_trades` channels a second time (see
+Architecture).
 
 `periscope:SPX` goes last in `WS_CHANNELS`, and it is appended there only
 when the Periscope capture is switched on (spec
 `docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md`). Until
-then there is no Periscope socket: 264 channels on 8 sockets, 6 plus 2
+then there is no Periscope socket: 265 channels on 8 sockets, 6 plus 2
 mirrors. Add it only after the handler is deployed (never before: a build
 that does not know the token rejects it at boot).
 
@@ -84,7 +87,7 @@ Single asyncio process:
    | `conn2` | the first 45 `gex_strike_expiry` (SPY, QQQ, SPX, NDX …) | 45    |
    | `conn3` | the other 43 `gex_strike_expiry`                        | 43    |
    | `conn4` | `net_flow:AAOI` … `net_flow:OKLO`                       | 45    |
-   | `conn5` | `net_flow:ORCL` … `net_flow:XOM`                        | 41    |
+   | `conn5` | `net_flow:ORCL` … `net_flow:XOM`, `net_flow:SPX`        | 42    |
    | `conn6` | `periscope:SPX`, alone                                  | 1     |
    | `conn7` | mirror of `conn0`'s `option_trades` channels            | 45    |
    | `conn8` | mirror of `conn1`'s 41 `option_trades` channels         | 41    |
