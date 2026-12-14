@@ -155,7 +155,7 @@ Single asyncio process:
      `last_message_ts`), `handlers` (per handler queue, keyed by
      handler name: `queue_depth`, `drop_count`, `write_attempted`,
      `write_count`, `lost_rows`, `dupes_dropped`, `single_copy`, `filtered`,
-     `flushes`, `flush_rows`, `flush_seconds`, `interval_flush_max_s`,
+     `bad_stamps`, `flushes`, `flush_rows`, `flush_seconds`, `interval_flush_max_s`,
      `interval_batch_max`, `interval_queue_hwm`, `held_rows`, `held_since`,
      `held_retries`; zeroed from boot) and
      `sockets` (per shard, `conn0` to `conn8`: `frames`, `trade_frames`,
@@ -186,6 +186,22 @@ Single asyncio process:
      UW sends on that channel, and queued they filled the 50,000-slot queue
      and evicted today's frames. Like `dupes_dropped` it is not
      backpressure, so it never reaches `drop_count` or the drop reporter.
+     `bad_stamps` counts what a handler dropped because no usable UW
+     timestamp was left: missing, unparseable, before 2000-01-01 or more than
+     5 minutes ahead of the clock (`utils/timestamps.parse_timestamp`). Like
+     `filtered` it is not backpressure, so it is never part of `drop_count`.
+     Its unit is what the handler's `_transform` sees, not distinct rows. UW
+     re-delivers each futures print 2-11 times and the dedupe runs after
+     `_transform`, so `futures_trades` counts one bad print 2-11 times. Every
+     frame of a Periscope snapshot shares one timestamp and a snapshot is
+     about 17 frames, so `periscope` counts frames, and one bad snapshot adds
+     about 17. A flow alert whose `executed_at` is bad but whose `end_time` is
+     good is saved by that fallback and is not counted. `futures_blocks` counts
+     only a bad `executed_at`, `reported_at` or `quote_ts` (not a bad `price`
+     or `trade_id`), and a stamp that is absent there is stored as NULL, not
+     rejected. The counter is cumulative from boot and stays 0 for a handler
+     that never rejects a stamp. The drop reporter alarms on it (see the
+     Rejected timestamps bullet below, after Backpressure).
      The shared handlers are named after their channel family
      (`option_trades`, `net_flow`, `gex_strike_expiry`), so one `handlers`
      row covers that family's per-ticker channels. Exception:
@@ -1661,6 +1677,33 @@ alone (`err` is `null`).
   `lost_rows_total`). A quiet interval sends nothing. On shutdown the task
   sends one last report for the drops since its previous tick. The
   cumulative counters stay on `/metrics`.
+- **Rejected timestamps.** The same `drop_reporter` pass watches `bad_stamps`
+  (see `/metrics`, above), because a rejected row otherwise leaves only a
+  rate-limited warning log line, so a UW change of stamp unit or name would
+  stop a table filling with nothing to show for it. When one handler's count
+  reaches `BAD_STAMP_ALARM_MIN` (10) in an Eastern (`America/New_York`) day,
+  the pass sends one Sentry warning, `uw-stream <handler> rejected
+  timestamps`, tagged `component=stamp_guard` and `handler=<name>`, with the
+  context `day`, `rejected_that_day`, `rejected_since_last_pass` and
+  `rejected_total`. It sends at most one per handler per ET day, so the code
+  holds the email to once a day, and the handler's name is in the message text
+  so each handler is its own Sentry issue. Because of the unit above, 10 is 10
+  odd rows on most handlers, but 1-5 odd prints on `futures_trades` and one odd
+  snapshot on `periscope`. The count for a day starts at the first pass of that
+  day, from the total at that moment. The boot day starts at 0 (the counters
+  start at 0 with the process), so rejections before the first pass count. A pass
+  checks the day it was counting before it starts a new one, so a burst just
+  before ET midnight is reported under the day it happened in, with `day` saying
+  which. The final pass on shutdown checks too. A restart starts the counters
+  at 0 and forgets the day's alarm, so it can send one more for a day that
+  already had its email. Two Sentry workflows, both "every event" with action
+  interval 0 and an email to the owner, are what turn events into mail:
+  - **6507898**, "uw-stream: rejected timestamps (every event)", matches
+    `component=stamp_guard`: these alarms.
+  - **6507899**, "uw-stream: rollup alarms (every event)", matches
+    `component=rollups`: the alarms `rollups.fire_once` sends. It groups by
+    template, so two sources of one alarm share an issue, and a non-zero
+    action interval would swallow the second source's email.
 - **Disconnects.** Each dropped socket logs one line with the shard, the
   exception, both close frames, the underlying cause (with errno), the
   session length, frames received, time since the last frame, both
