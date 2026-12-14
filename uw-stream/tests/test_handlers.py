@@ -16,6 +16,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -23,7 +24,6 @@ import pytest
 from handlers.flow_alerts import (
     _COLUMNS,
     FlowAlertsHandler,
-    _ms_epoch_to_dt,
     _to_bool,
     _to_decimal,
     _to_int,
@@ -101,7 +101,10 @@ class TestTransformRejection:
         assert handler._transform(payload) is None
 
     def test_missing_executed_at_returns_none(self, handler, payload):
+        # `end_time` is the fallback for `created_at`, so it goes too: with
+        # both gone there is nothing to stamp the row with.
         del payload["executed_at"]
+        del payload["end_time"]
         assert handler._transform(payload) is None
 
     def test_missing_id_returns_none(self, handler, payload):
@@ -118,6 +121,118 @@ class TestTransformRejection:
         row = handler._transform(payload)
         idx = {name: i for i, name in enumerate(_COLUMNS)}
         assert isinstance(row[idx["ws_alert_id"]], UUID)
+
+
+# ----------------------------------------------------------------------
+# Timestamp guard: every epoch field goes through utils.timestamps.parse_timestamp
+# ----------------------------------------------------------------------
+
+# What the old helper turned into 1970 (0 in its int, string and float forms, a
+# negative, one ms before 2000-01-01) or crashed on (OverflowError: the two
+# non-finite spellings).
+_IMPLAUSIBLE_EPOCHS = [0, "0", 0.0, -1, 946_684_799_999, float("inf"), "Infinity"]
+
+# The fixture's executed_at and end_time: 2024-09-18T14:36:52.748Z.
+_FIXTURE_TS = datetime(2024, 9, 18, 14, 36, 52, 748000, tzinfo=UTC)
+_COL = {name: i for i, name in enumerate(_COLUMNS)}
+
+
+def _warning_kinds(mock_log) -> list[str | None]:
+    return [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
+
+
+@pytest.mark.parametrize("bad", _IMPLAUSIBLE_EPOCHS, ids=repr)
+def test_flow_alert_implausible_executed_at_falls_back_to_end_time(handler, payload, bad):
+    payload["executed_at"] = bad
+
+    row = handler._transform(payload)
+
+    assert row is not None
+    assert row[_COL["created_at"]] == _FIXTURE_TS
+    assert row[_COL["end_time"]] == _FIXTURE_TS
+
+
+@pytest.mark.parametrize("bad", _IMPLAUSIBLE_EPOCHS, ids=repr)
+def test_flow_alert_implausible_executed_at_and_end_time_is_rejected(handler, payload, bad):
+    payload["executed_at"] = bad
+    payload["end_time"] = bad
+
+    with patch("handlers.flow_alerts.rate_limited_log") as mock_log:
+        assert handler._transform(payload) is None
+
+    assert _warning_kinds(mock_log) == ["missing_executed_at"]
+
+
+@pytest.mark.parametrize("bad", _IMPLAUSIBLE_EPOCHS, ids=repr)
+def test_flow_alert_out_of_window_start_and_end_time_become_null(handler, payload, bad):
+    payload["start_time"] = bad
+    payload["end_time"] = bad
+
+    row = handler._transform(payload)
+
+    assert row is not None
+    assert row[_COL["start_time"]] is None
+    assert row[_COL["end_time"]] is None
+    # executed_at is in the window, so created_at is untouched by its siblings.
+    assert row[_COL["created_at"]] == _FIXTURE_TS
+
+
+def test_flow_alert_created_at_prefers_executed_at_over_end_time(handler, payload):
+    # The fixture's executed_at equals its end_time, which cannot tell the two
+    # apart, so give end_time a later value.
+    payload["end_time"] = 1726670299999
+
+    row = handler._transform(payload)
+
+    assert row[_COL["created_at"]] == _FIXTURE_TS
+    assert row[_COL["end_time"]] == datetime(2024, 9, 18, 14, 38, 19, 999000, tzinfo=UTC)
+
+
+def test_flow_alert_missing_executed_at_falls_back_to_end_time(handler, payload):
+    del payload["executed_at"]
+
+    row = handler._transform(payload)
+
+    assert row is not None
+    assert row[_COL["created_at"]] == _FIXTURE_TS
+
+
+def test_flow_alert_digit_string_epoch_is_accepted(handler, payload):
+    payload["executed_at"] = "1726670212748"
+    del payload["end_time"]
+
+    row = handler._transform(payload)
+
+    assert row[_COL["created_at"]] == _FIXTURE_TS
+
+
+@pytest.mark.parametrize("junk", ["not-a-number", "", None], ids=repr)
+def test_flow_alert_unparseable_executed_at_falls_back_to_end_time(handler, payload, junk):
+    payload["executed_at"] = junk
+
+    row = handler._transform(payload)
+
+    assert row[_COL["created_at"]] == _FIXTURE_TS
+
+
+def test_flow_alert_fractional_string_epoch_is_rejected(handler, payload):
+    # UW sends integer milliseconds. The shared parser reads a string of digits
+    # as epoch ms and anything else as ISO-8601, so a fractional string is
+    # neither: the field is treated as missing, where the old helper truncated
+    # it. Pinned so a change to the parser's contract shows up here.
+    fractional = "1726670327692.5"
+    payload["executed_at"] = fractional
+    payload["start_time"] = fractional
+
+    row = handler._transform(payload)
+
+    assert row[_COL["created_at"]] == _FIXTURE_TS  # fell back to end_time
+    assert row[_COL["start_time"]] is None
+
+    del payload["end_time"]
+    with patch("handlers.flow_alerts.rate_limited_log") as mock_log:
+        assert handler._transform(payload) is None
+    assert _warning_kinds(mock_log) == ["missing_executed_at"]
 
 
 class TestTypeCoercion:
@@ -166,19 +281,6 @@ class TestTypeCoercion:
     )
     def test_to_bool(self, v, expected):
         assert _to_bool(v) == expected
-
-    def test_ms_epoch_to_dt(self):
-        ts = _ms_epoch_to_dt(1726670212748)
-        assert ts == datetime(2024, 9, 18, 14, 36, 52, 748000, tzinfo=UTC)
-
-    def test_ms_epoch_handles_string_input(self):
-        ts = _ms_epoch_to_dt("1726670212748")
-        assert ts == datetime(2024, 9, 18, 14, 36, 52, 748000, tzinfo=UTC)
-
-    def test_ms_epoch_returns_none_on_garbage(self):
-        assert _ms_epoch_to_dt("not-a-number") is None
-        assert _ms_epoch_to_dt(None) is None
-        assert _ms_epoch_to_dt("") is None
 
     @pytest.mark.parametrize(
         "v,expected",

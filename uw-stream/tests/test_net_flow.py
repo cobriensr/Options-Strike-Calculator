@@ -12,6 +12,7 @@ import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -138,3 +139,16 @@ class TestRejection:
     def test_unparseable_numeric_returns_none(self, handler, payload):
         payload["net_call_prem"] = "garbage"
         assert handler._transform(payload) is None
+
+
+# The zero that stands for "unset", a negative, one ms before 2000-01-01, and the
+# non-finite spellings the old helper raised OverflowError on (the last two).
+@pytest.mark.parametrize("bad", [0, "0", -1, 946_684_799_999, float("inf"), "Infinity"], ids=repr)
+def test_net_flow_implausible_time_is_rejected(handler, payload, bad):
+    payload["time"] = bad
+
+    with patch("handlers.net_flow.rate_limited_log") as mock_log:
+        assert handler._transform(payload) is None
+
+    kinds = [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
+    assert kinds == ["missing_time"]

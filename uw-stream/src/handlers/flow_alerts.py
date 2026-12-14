@@ -19,7 +19,6 @@ Side-channel work this handler does NOT do (and shouldn't):
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
@@ -27,7 +26,7 @@ from uuid import UUID
 import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
-from utils import occ_parser, ticker_classify
+from utils import occ_parser, ticker_classify, timestamps
 
 _TABLE = "ws_flow_alerts"
 # Must stay in sync with the unique index in
@@ -131,7 +130,15 @@ class FlowAlertsHandler(Handler):
         # `executed_at`; UW REST historically used a separate `created_at`
         # field but the WS payload only carries `executed_at`. Either way
         # we store one canonical UTC timestamp.
-        created_at = _ms_epoch_to_dt(payload.get("executed_at"))
+        #
+        # Every epoch goes through the shared parser, which returns None for
+        # anything outside [2000-01-01, now + 5 min] and for non-finite values.
+        # A 0 or negative `executed_at` would otherwise land as a 1970 row that
+        # no reader's window ever includes. When `executed_at` is unusable the
+        # alert's `end_time` stands in; with neither, the row is dropped.
+        created_at = timestamps.parse_timestamp(
+            payload.get("executed_at")
+        ) or timestamps.parse_timestamp(payload.get("end_time"))
         if created_at is None:
             rate_limited_log.warning(
                 scope="flow-alerts",
@@ -152,8 +159,8 @@ class FlowAlertsHandler(Handler):
             parsed.strike,
             parsed.option_type,
             created_at,
-            _ms_epoch_to_dt(payload.get("start_time")),
-            _ms_epoch_to_dt(payload.get("end_time")),
+            timestamps.parse_timestamp(payload.get("start_time")),
+            timestamps.parse_timestamp(payload.get("end_time")),
             _to_decimal(payload.get("price")),
             _to_decimal(payload.get("underlying_price")),
             _to_decimal(payload.get("bid")),
@@ -235,16 +242,6 @@ def _to_bool(v: Any) -> bool | None:
     if isinstance(v, (int, float)):
         return bool(v)
     return None
-
-
-def _ms_epoch_to_dt(v: Any) -> datetime | None:
-    if v is None or v == "":
-        return None
-    try:
-        ms = int(Decimal(str(v)))
-    except (InvalidOperation, ValueError):
-        return None
-    return datetime.fromtimestamp(ms / 1000.0, tz=UTC)
 
 
 def _to_uuid(v: Any) -> UUID | None:

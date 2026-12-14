@@ -29,13 +29,13 @@ Reference WS payload (from UW docs):
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
+from utils import timestamps
 
 _TABLE = "ws_net_flow_per_ticker"
 # Natural dedupe key — UW emits at most one tick per (ticker, ms).
@@ -79,8 +79,11 @@ class NetFlowHandler(Handler):
             return None
 
         # WS gives ms-epoch int. UW's docs use `time`; defensive aliases
-        # in case the key drifts.
-        ts = _ms_epoch_to_dt(_first(payload, "time", "tape_time", "timestamp"))
+        # in case the key drifts. The shared parser returns None for a stamp
+        # outside [2000-01-01, now + 5 min] and for non-finite values, so a 0
+        # can't land as a 1970 tick inside a rollup sum and "Infinity" can't
+        # raise.
+        ts = timestamps.parse_timestamp(_first(payload, "time", "tape_time", "timestamp"))
         if ts is None:
             rate_limited_log.warning(
                 scope="net_flow",
@@ -168,13 +171,3 @@ def _to_int(v: Any) -> int | None:
         return int(Decimal(str(v)))
     except (InvalidOperation, ValueError):
         return None
-
-
-def _ms_epoch_to_dt(v: Any) -> datetime | None:
-    if v is None or v == "":
-        return None
-    try:
-        ms = int(Decimal(str(v)))
-    except (InvalidOperation, ValueError):
-        return None
-    return datetime.fromtimestamp(ms / 1000.0, tz=UTC)
