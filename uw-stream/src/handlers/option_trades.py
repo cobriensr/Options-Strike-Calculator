@@ -28,7 +28,6 @@ normalise on the way in. The raw payload is preserved verbatim in
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from operator import itemgetter
 from time import monotonic
@@ -41,7 +40,7 @@ from config import settings
 from handlers.base import Handler
 from logger_setup import log, rate_limited_log
 from state import state
-from utils import occ_parser
+from utils import occ_parser, timestamps
 
 _TABLE = "ws_option_trades"
 # Must stay in sync with the ws_option_trades_trade_id_uq unique index in
@@ -69,6 +68,10 @@ _COLUMNS: list[str] = [
     "canceled",
     "raw_payload",
 ]
+
+# The spellings UW has used for the trade's tape time, in the order they are
+# tried: `_transform` stamps the row from the first one that parses.
+_EXECUTED_AT_KEYS = ("executed_at", "tape_time", "timestamp")
 
 # UW does NOT emit a top-level `side` field on the option_trades
 # channel — the side classification is one of the entries inside the
@@ -267,17 +270,29 @@ class OptionTradesHandler(Handler):
 
         ticker = _first(payload, "underlying_symbol", "ticker", "symbol") or parsed.root
 
-        # WS gives ms-epoch ints. Tape-time names vary across UW
-        # endpoints — accept the common spellings.
-        executed_at = _ms_epoch_to_dt(
-            _first(payload, "executed_at", "tape_time", "timestamp"),
-        )
+        # WS gives ms-epoch ints. Tape-time names vary across UW endpoints, so
+        # each common spelling is parsed in turn and the first that parses wins.
+        # The shared parser returns None for anything outside
+        # [2000-01-01, now + 5 min] and for non-finite values, never raising. A
+        # 0 or negative stamp would otherwise land as a 1970 row, and a far-future
+        # one as a row no cleanup (`executed_at < cutoff`) ever deletes, which the
+        # detectors that read this table with no upper time bound would keep
+        # seeing. Parsing per alias, not the first non-None raw value, keeps an
+        # unusable `executed_at` from hiding a valid `tape_time`; the common case
+        # (UW sends only `executed_at`) is one call.
+        executed_at = None
+        for key in _EXECUTED_AT_KEYS:
+            executed_at = timestamps.parse_timestamp(payload.get(key))
+            if executed_at is not None:
+                break
         if executed_at is None:
             rate_limited_log.warning(
                 scope="option_trades",
                 kind="missing_executed_at",
-                message="option_trades missing executed_at / tape_time",
-                extra={"symbol": symbol},
+                message="option_trades missing or implausible executed_at / tape_time",
+                # The raw values: a units flip would otherwise drop every trade
+                # with nothing in the log to show why (as `missing_id` does).
+                extra={"symbol": symbol, **{key: payload.get(key) for key in _EXECUTED_AT_KEYS}},
             )
             return None
 
@@ -420,16 +435,6 @@ def _to_bool(v: Any) -> bool | None:
     if isinstance(v, (int, float)):
         return bool(v)
     return None
-
-
-def _ms_epoch_to_dt(v: Any) -> datetime | None:
-    if v is None or v == "":
-        return None
-    try:
-        ms = int(Decimal(str(v)))
-    except (InvalidOperation, ValueError):
-        return None
-    return datetime.fromtimestamp(ms / 1000.0, tz=UTC)
 
 
 def _to_uuid(v: Any) -> UUID | None:

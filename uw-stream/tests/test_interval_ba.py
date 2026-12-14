@@ -36,6 +36,8 @@ from handlers.interval_ba import (
     _has_flag,
     _occ_root,
 )
+from utils import timestamps
+from utils.timestamps import MAX_FUTURE_SKEW_MS
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "interval_ba_sample.json"
 
@@ -576,6 +578,53 @@ class TestFilters:
         alert = handler._pending_alerts[0]
         assert alert[_AI["option_type"]] == "P"
         assert alert[_AI["option_chain"]] == "SPXW260512P07350000"
+
+
+# ----------------------------------------------------------------------
+# Rejected stamp: the inherited _transform returns None, so _observe never runs
+# ----------------------------------------------------------------------
+
+
+class TestRejectedStamp:
+    @pytest.fixture
+    def _clock(self, monkeypatch) -> int:
+        """Pin the wall clock the executed_at guard reads; returns it in epoch ms."""
+        now_ms = _BUCKET_ANCHOR_MS + 60_000
+        monkeypatch.setattr(timestamps, "_now_ms", lambda: now_ms)
+        return now_ms
+
+    @pytest.mark.parametrize(
+        ("lead_ms", "stored"),
+        [(MAX_FUTURE_SKEW_MS, True), (MAX_FUTURE_SKEW_MS + 1, False)],
+        ids=["at-the-bound", "one-ms-past-it"],
+    )
+    def test_a_stamp_past_the_future_bound_leaves_no_row_no_tick_and_no_alert(
+        self, handler, base_payload, _clock, lead_ms, stored
+    ):
+        """Same 0DTE contract and the same CT date as its stamp, and a $408K
+        ask print: accepted, it is bucketed and fires. One ms past the bound it
+        is rejected before ``_observe``, so nothing of it reaches the buckets.
+        """
+        p = _payload(base_payload, executed_at_ms=_clock + lead_ms)
+
+        row = handler._transform(p)
+
+        assert (row is not None) is stored
+        assert len(handler._ticks) == int(stored)
+        assert len(handler._pending_alerts) == int(stored)
+
+    @pytest.mark.parametrize(
+        "bad", [0, "0", -1, float("inf"), "Infinity", 4_102_444_800_000], ids=repr
+    )
+    def test_an_implausible_stamp_gives_no_row_and_does_not_raise(
+        self, handler, base_payload, _clock, bad
+    ):
+        p = _payload(base_payload)
+        p["executed_at"] = bad
+
+        assert handler._transform(p) is None
+        assert handler._ticks == {}
+        assert handler._pending_alerts == []
 
 
 # ----------------------------------------------------------------------

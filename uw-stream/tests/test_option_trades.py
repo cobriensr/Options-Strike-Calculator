@@ -12,6 +12,7 @@ import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -22,15 +23,28 @@ from handlers.option_trades import (
     _COLUMNS,
     OptionTradesHandler,
     _derive_side,
-    _ms_epoch_to_dt,
     _to_bool,
     _to_decimal,
     _to_int,
     _to_uuid,
 )
 from state import state
+from utils import timestamps
+from utils.timestamps import MAX_FUTURE_SKEW_MS
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "option_trades_sample.json"
+
+# The fixture's executed_at: 2026-05-01T19:25:00Z.
+_FIXTURE_MS = 1_777_663_500_000
+_FIXTURE_TS = datetime(2026, 5, 1, 19, 25, 0, tzinfo=UTC)
+# The wall clock the executed_at guard sees: five minutes after the fixture's
+# trade, so the future bound is a fixed number and not today's date.
+_NOW_MS = _FIXTURE_MS + 300_000
+
+
+@pytest.fixture(autouse=True)
+def _pinned_clock(monkeypatch):
+    monkeypatch.setattr(timestamps, "_now_ms", lambda: _NOW_MS)
 
 
 @pytest.fixture
@@ -297,28 +311,157 @@ class TestToBool:
         assert _to_bool(value) is expected
 
 
-class TestMsEpochToDt:
-    """ms-epoch → tz-aware datetime coercion for executed_at."""
+# What the old helper turned into a 1970-ish row (0 in its int and string forms,
+# a negative, one ms before 2000-01-01), raised on (OverflowError: the two
+# non-finite spellings) or stored (2100-01-01, a row no cleanup ever deletes).
+_IMPLAUSIBLE_STAMPS = [0, "0", -1, 946_684_799_999, float("inf"), "Infinity", 4_102_444_800_000]
 
-    def test_empty_string_returns_none(self):
-        assert _ms_epoch_to_dt("") is None
 
-    def test_none_returns_none(self):
-        assert _ms_epoch_to_dt(None) is None
+def _warning_kinds(mock_log) -> list[str | None]:
+    return [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
 
-    def test_numeric_string_parses(self):
-        assert _ms_epoch_to_dt("1777663500000") == datetime(
-            2026,
-            5,
-            1,
-            19,
-            25,
-            0,
-            tzinfo=UTC,
-        )
 
-    def test_garbage_string_returns_none(self):
-        assert _ms_epoch_to_dt("not-a-number") is None
+class TestExecutedAtGuard:
+    """executed_at / tape_time / timestamp go through utils.timestamps.parse_timestamp.
+
+    It accepts [2000-01-01, now + 5 min] and returns None for anything else,
+    including non-finite values, so an implausible stamp is rejected through the
+    existing ``missing_executed_at`` log and never raises.
+    """
+
+    @pytest.mark.parametrize("bad", _IMPLAUSIBLE_STAMPS, ids=repr)
+    def test_implausible_stamp_is_rejected_without_raising(self, handler, payload, bad):
+        payload["executed_at"] = bad
+
+        with (
+            patch("handlers.option_trades.rate_limited_log") as mock_log,
+            patch("handlers.base.capture_exception") as mock_capture,
+        ):
+            handler._add_row(payload)  # the path a frame takes; it reports a raise to Sentry
+
+        assert handler._batch == []
+        mock_capture.assert_not_called()
+        assert _warning_kinds(mock_log) == ["missing_executed_at"]
+
+    @pytest.mark.parametrize("bad", _IMPLAUSIBLE_STAMPS, ids=repr)
+    def test_implausible_executed_at_falls_back_to_tape_time(self, handler, payload, col_idx, bad):
+        payload["executed_at"] = bad
+        payload["tape_time"] = _FIXTURE_MS + 1_500
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        assert row[col_idx["executed_at"]] == datetime(2026, 5, 1, 19, 25, 1, 500_000, tzinfo=UTC)
+
+    @pytest.mark.parametrize("junk", ["", "not-a-number", None], ids=repr)
+    def test_unparseable_executed_at_falls_back_to_tape_time(self, handler, payload, col_idx, junk):
+        payload["executed_at"] = junk
+        payload["tape_time"] = _FIXTURE_MS + 1_500
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["executed_at"]] == datetime(2026, 5, 1, 19, 25, 1, 500_000, tzinfo=UTC)
+
+    def test_aliases_are_tried_in_order_until_one_parses(self, handler, payload, col_idx):
+        payload["executed_at"] = 0
+        payload["tape_time"] = "Infinity"
+        payload["timestamp"] = _FIXTURE_MS + 2_000
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["executed_at"]] == datetime(2026, 5, 1, 19, 25, 2, tzinfo=UTC)
+
+    def test_the_first_plausible_alias_wins(self, handler, payload, col_idx):
+        payload["executed_at"] = 0
+        payload["tape_time"] = _FIXTURE_MS + 1_000
+        payload["timestamp"] = _FIXTURE_MS + 2_000
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["executed_at"]] == datetime(2026, 5, 1, 19, 25, 1, tzinfo=UTC)
+
+    def test_a_plausible_executed_at_beats_a_later_tape_time(self, handler, payload, col_idx):
+        payload["tape_time"] = _FIXTURE_MS + 1_000
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["executed_at"]] == _FIXTURE_TS
+
+    @pytest.mark.parametrize("stamp", [_FIXTURE_MS + 123, str(_FIXTURE_MS + 123)], ids=repr)
+    def test_in_window_int_and_digit_string_keep_millisecond_precision(
+        self, handler, payload, col_idx, stamp
+    ):
+        payload["executed_at"] = stamp
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["executed_at"]] == datetime(2026, 5, 1, 19, 25, 0, 123_000, tzinfo=UTC)
+
+    def test_the_future_bound_follows_the_clock(self, handler, payload, col_idx):
+        # Exactly the allowed skew ahead is accepted; one ms more is not. The
+        # bound is the wall clock plus the skew, not a fixed far-future constant.
+        payload["executed_at"] = _NOW_MS + MAX_FUTURE_SKEW_MS
+        row = handler._transform(payload)
+        assert row[col_idx["executed_at"]] == datetime(2026, 5, 1, 19, 35, 0, tzinfo=UTC)
+
+        payload["executed_at"] = _NOW_MS + MAX_FUTURE_SKEW_MS + 1
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+        assert _warning_kinds(mock_log) == ["missing_executed_at"]
+
+    def test_fractional_string_stamp_is_rejected(self, handler, payload):
+        # UW sends integer milliseconds. The shared parser reads a string of
+        # digits as epoch ms and anything else as ISO-8601, so a fractional
+        # string is neither; the old helper truncated it. Pinned so a change to
+        # the parser's contract shows up here.
+        payload["executed_at"] = f"{_FIXTURE_MS}.5"
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+        assert _warning_kinds(mock_log) == ["missing_executed_at"]
+
+    def test_offset_aware_iso_stamp_is_accepted(self, handler, payload, col_idx):
+        # 14:25:00.123 at -05:00 is 19:25:00.123Z. The old helper had no ISO path.
+        payload["executed_at"] = "2026-05-01T14:25:00.123-05:00"
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["executed_at"]] == datetime(2026, 5, 1, 19, 25, 0, 123_000, tzinfo=UTC)
+
+    def test_rejection_log_carries_the_raw_stamps(self, handler, payload):
+        # A units flip rejects every trade; the log line must show what UW sent.
+        # The three values differ so a swapped or dropped one fails.
+        payload["executed_at"] = 0
+        payload["tape_time"] = "Infinity"
+        payload["timestamp"] = -1
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["scope"] == "option_trades"
+        assert call.kwargs["kind"] == "missing_executed_at"
+        assert "missing or implausible" in call.kwargs["message"]
+        assert call.kwargs["extra"] == {
+            "symbol": "SNDK260501C01175000",
+            "executed_at": 0,
+            "tape_time": "Infinity",
+            "timestamp": -1,
+        }
+
+    def test_rejection_log_shows_absent_stamps_as_none(self, handler, payload):
+        del payload["executed_at"]
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["extra"] == {
+            "symbol": "SNDK260501C01175000",
+            "executed_at": None,
+            "tape_time": None,
+            "timestamp": None,
+        }
 
 
 class TestToUuid:
