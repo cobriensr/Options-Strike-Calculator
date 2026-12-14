@@ -67,6 +67,7 @@ import db
 from handlers.night_hold import NightHoldHandler
 from logger_setup import rate_limited_log
 from sentry_setup import capture_message
+from state import state
 from utils import timestamps
 
 _TABLE = "futures_blocks"
@@ -114,11 +115,16 @@ _ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 class _BadFieldError(ValueError):
-    """A frame field that is missing or unusable. Carries the field name."""
+    """A frame field that is missing or unusable. Carries the field name.
 
-    def __init__(self, field: str) -> None:
+    ``stamp`` is True for a stamp ``timestamps.parse_timestamp`` refused (only
+    ``_opt_time`` sets it): those, and no other field, count in ``bad_stamps``.
+    """
+
+    def __init__(self, field: str, *, stamp: bool = False) -> None:
         super().__init__(field)
         self.field = field
+        self.stamp = stamp
 
 
 class FuturesBlocksHandler(NightHoldHandler):
@@ -146,6 +152,8 @@ class FuturesBlocksHandler(NightHoldHandler):
             return _to_row(payload)
         except _BadFieldError as bad:
             self._reject_bad_field(payload, bad.field)
+            if bad.stamp:
+                state.handler(self.name).bad_stamps += 1
             return None
 
     def _reject_bad_field(self, payload: dict, field: str) -> None:
@@ -339,7 +347,7 @@ def _opt_time(p: dict, field: str) -> datetime | None:
         return None
     parsed = timestamps.parse_timestamp(v)
     if parsed is None:
-        raise _BadFieldError(field)
+        raise _BadFieldError(field, stamp=True)
     return parsed
 
 

@@ -1157,6 +1157,88 @@ async def test_implausible_timestamp_rejected(handler, clock, upsert, monkeypatc
 
 
 # ----------------------------------------------------------------------
+# bad_stamps: a frame rejected for its timestamp
+# ----------------------------------------------------------------------
+
+
+def _bad_stamps(handler: PeriscopeHandler) -> int:
+    return state.handler(handler.name).bad_stamps
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [None, "yesterday", 1_726_670_396, True, "2026-12-08T08:30:00", float("inf"), -1],
+    ids=repr,
+)
+async def test_a_frame_with_an_unusable_timestamp_adds_one_bad_stamp(handler, clock, stamp):
+    handler._add_row({**_payload(TS, [_row("2026-12-08", "5200")], 1, False), "timestamp": stamp})
+
+    assert handler._batch == []
+    assert _bad_stamps(handler) == 1
+
+
+async def test_a_frame_with_no_timestamp_adds_one_bad_stamp(handler, clock):
+    payload = _payload(TS, [_row("2026-12-08", "5200")], 1, False)
+    del payload["timestamp"]
+
+    handler._add_row(payload)
+
+    assert _bad_stamps(handler) == 1
+
+
+async def test_a_timestamp_past_the_clock_skew_adds_one_bad_stamp(handler, clock):
+    two_days_ahead = _ms(clock.now + timedelta(days=2))
+
+    handler._add_row(_payload(two_days_ahead, [_row("2026-12-08", "5200")], 1, False))
+
+    assert _bad_stamps(handler) == 1
+
+
+async def test_one_bad_snapshot_counts_once_per_frame(handler, clock):
+    """Every frame of a snapshot shares one timestamp, so a snapshot of 17 frames counts 17."""
+    two_days_ahead = _ms(clock.now + timedelta(days=2))
+    for payload in _delivery(two_days_ahead, _TUESDAY_BOARD, 17):
+        handler._add_row(payload)
+
+    assert handler._batch == []
+    assert _bad_stamps(handler) == 17
+
+
+async def test_a_good_frame_adds_no_bad_stamp(handler, clock):
+    handler._add_row(_payload(TS, [_row("2026-12-08", "5200")], 1, False))
+
+    assert len(handler._batch) == 1
+    assert _bad_stamps(handler) == 0
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"ticker": "VIX"},
+        {"ticker": None},
+        {"total_rows": "36"},
+        {"total_rows": -1},
+        {"has_more": "false"},
+        {"rows": None},
+    ],
+    ids=lambda m: str(m),
+)
+async def test_a_frame_rejected_for_another_field_adds_no_bad_stamp(handler, clock, mutation):
+    handler._add_row({**_payload(TS, [_row("2026-12-08", "5200")], 1, False), **mutation})
+
+    assert handler._batch == []
+    assert _bad_stamps(handler) == 0
+
+
+async def test_an_error_frame_and_a_foreign_ticker_add_no_bad_stamp(handler, clock, sentry):
+    handler._add_row({"error": "periscope is not available on your plan"})
+    await handler.enqueue({**_payload(TS, [], 0, False), "ticker": "$SPX"})
+
+    assert _bad_stamps(handler) == 0
+    assert state.handler(handler.name).filtered == 1
+
+
+# ----------------------------------------------------------------------
 # One snapshot in flight
 # ----------------------------------------------------------------------
 

@@ -331,6 +331,7 @@ class PeriscopeHandler(Handler):
         stamp = timestamps.parse_timestamp(payload.get("timestamp"))
         if stamp is None:
             self._reject_frame("bad_timestamp", "timestamp missing or implausible", payload)
+            state.handler(self.name).bad_stamps += 1
             return None
         total_rows = payload.get("total_rows")
         if (

@@ -378,6 +378,109 @@ class TestTransformRejects:
         assert _rejected_kind(handler, _mleg(strategy_link_id=value)) == "bad_strategy_link_id"
 
 
+class TestBadStampCount:
+    """A frame rejected for a bad ``executed_at``, ``reported_at`` or ``quote_ts`` adds 1 to
+    ``bad_stamps``. An absent stamp is stored as NULL, not rejected, and a frame rejected
+    for any other field adds 0.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _clean_state(self):
+        state.handlers.pop("futures_blocks", None)  # a fresh counters row for each test
+        yield
+        state.handlers.pop("futures_blocks", None)
+
+    @staticmethod
+    def _bad_stamps() -> int:
+        return state.handler("futures_blocks").bad_stamps
+
+    def _reject(self, handler: FuturesBlocksHandler, frame: dict) -> None:
+        """Send the frame down the path a frame takes, with the reports muted."""
+        with patch.object(fb, "rate_limited_log"), patch.object(fb, "capture_message"):
+            handler._add_row(frame)
+        assert handler._batch == []
+
+    @pytest.mark.parametrize("field", ["executed_at", "reported_at", "quote_ts"])
+    @pytest.mark.parametrize(
+        "value",
+        [1789741912, "not-a-time", "2026-09-18T14:31:07", float("nan"), -1, 946_684_799_999],
+        ids=repr,
+    )
+    def test_an_unparseable_or_implausible_stamp_adds_one(self, handler, field, value):
+        self._reject(handler, _fut(**{field: value}))
+
+        assert self._bad_stamps() == 1
+
+    def test_a_far_future_reported_at_adds_one(self, handler):
+        self._reject(handler, _fut(reported_at=_PINNED_NOW_MS + 24 * 3_600_000))
+
+        assert self._bad_stamps() == 1
+
+    def test_a_frame_with_several_bad_stamps_adds_one(self, handler):
+        # It is rejected at the first bad stamp, once.
+        self._reject(handler, _fut(executed_at=0, reported_at=0, quote_ts=0))
+
+        assert self._bad_stamps() == 1
+
+    def test_every_rejected_frame_adds_one_though_sentry_hears_of_the_field_once(self, handler):
+        with patch.object(fb, "rate_limited_log"), patch.object(fb, "capture_message") as capture:
+            for trade_id in (1, 2, 3):
+                handler._add_row(_fut(executed_at=0, trade_id=trade_id))
+
+        assert self._bad_stamps() == 3
+        capture.assert_called_once()
+
+    def test_a_good_frame_adds_nothing(self, handler):
+        handler._add_row(_fut())
+
+        assert len(handler._batch) == 1
+        assert self._bad_stamps() == 0
+
+    @pytest.mark.parametrize("field", ["executed_at", "reported_at", "quote_ts"])
+    @pytest.mark.parametrize("absent", [None, ""], ids=repr)
+    def test_an_absent_stamp_is_stored_not_counted(self, handler, field, absent):
+        handler._add_row(_fut(**{field: absent}))
+
+        assert len(handler._batch) == 1
+        assert handler._batch[0][_C[field]] is None
+        assert self._bad_stamps() == 0
+
+    def test_a_missing_stamp_key_is_stored_not_counted(self, handler):
+        frame = _fut()
+        del frame["quote_ts"]
+
+        handler._add_row(frame)
+
+        assert len(handler._batch) == 1
+        assert self._bad_stamps() == 0
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("price", "NaN"),
+            ("price", "1e10"),
+            ("qty", "abc"),
+            ("quote_bid", "Infinity"),
+            ("trade_id", None),
+            ("trade_id", "1.5"),
+            ("exchange", 7),
+            ("trade_date", "18/09/2026"),
+            ("action", "cancel"),
+            ("legs", "SR3Z6"),
+            ("strategy_link_id", "SR3:GN"),
+        ],
+    )
+    def test_a_frame_rejected_for_another_field_adds_nothing(self, handler, field, value):
+        self._reject(handler, _fut(**{field: value}))
+
+        assert self._bad_stamps() == 0
+
+    def test_an_error_frame_adds_nothing(self, handler):
+        self._reject(handler, {"error": "no futures access"})
+
+        assert self._bad_stamps() == 0
+
+
 class TestSchemaDriftAlert:
     """A rejected field is a likely UW wire-format change. The rate-limited
     warning alone never pages, so the first rejection per field per
