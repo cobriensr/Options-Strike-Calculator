@@ -79,7 +79,11 @@ class NetFlowHandler(Handler):
         # raises leaves it where it was. It is capped at the wall clock when the
         # insert returns, because a tick stamped a few minutes ahead (the parser
         # allows 5) would otherwise pin the mark ahead and claim a catch-up that has
-        # not happened. None until the first flush, and again after a restart.
+        # not happened. The cap uses the clock at flush time, not at arrival, so a
+        # backlog longer than a tick's lead can still leave the mark ahead of what
+        # has arrived. Rows the enqueue drop policies discard at the queue never
+        # reach a flush, so the mark moves past them without counting them. None
+        # until the first flush, and again after a restart.
         self.flushed_through: datetime | None = None
 
     def _transform(self, payload: dict) -> tuple | None:

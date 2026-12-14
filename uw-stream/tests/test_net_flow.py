@@ -175,7 +175,7 @@ def test_net_flow_naive_iso_time_is_rejected(handler, payload):
     assert kinds == ["missing_time"]
 
 
-# --- flushed_through: the newest tick stamp the handler has offered to the table ----
+# --- flushed_through, the write mark: the newest finished stamp, capped at the wall clock ---
 
 _T_NEWEST = datetime(2026, 12, 11, 14, 31, 2, tzinfo=UTC)
 _T_OLDER = datetime(2026, 12, 11, 14, 30, 58, tzinfo=UTC)
