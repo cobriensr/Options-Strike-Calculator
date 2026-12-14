@@ -2,9 +2,10 @@
  * Per-run state for the cron wrappers, kept in Upstash: a short history of
  * each job's start times, a "still running" marker and a failure streak per
  * job, and one key for each run the deadline alarm has counted. The cron
- * watchdog reads the history and the marker (1d); the wrappers read the streak
- * back through the number `endCronRun` and `countCronFailure` return, and use
- * it to decide which failure opens an incident.
+ * watchdog reads the history and the marker (1d), through the helpers at the
+ * end of this module, which also keep the watchdog's own keys; the wrappers
+ * read the streak back through the number `endCronRun` and `countCronFailure`
+ * return, and use it to decide which failure opens an incident.
  *
  * Keys, all `HEARTBEAT_TTL_S` long-lived, so a retired job's keys age out and
  * a live job's never expire between two normal runs:
@@ -73,17 +74,50 @@
  *     that start. A key left by a run that then finished ends with its TTL,
  *     and no later marker can match it.
  *
+ * The watchdog's keys (1d). `cron-watchdog` keeps four more, all written by
+ * its one write pipeline:
+ *   - `cron:sched:<job>`        `{ crontabs, since }`: the job's crontabs and
+ *                               the first tick the watchdog holds it to;
+ *   - `cron:watchdog:jobs`      the list of jobs the last run checked;
+ *   - `cron:missed:<job>:<a>`   a miss the watchdog reported, named by the
+ *                               start just before its gap `<a>` (ms), or by
+ *                               the literal `none` for an empty history;
+ *   - `cron:unfinished:<job>:<m>`  an unfinished run it reported, named by the
+ *                               marker's value `<m>` (ms).
+ * The first two have no TTL: an expired entry would make a job look new, and
+ * a retired job leaves one small key behind, which is accepted. They are
+ * rewritten whenever the watchdog sees a change (the entry) or every run (the
+ * list). The last two are incident keys, `SET key 1 NX EX HEARTBEAT_TTL_S`,
+ * and only the run whose `NX` wins reports the incident. Their life (R6):
+ *   - renew: never. An incident reported again later has a new name, because
+ *     the next outage follows a later start;
+ *   - fail: if the write's reply is lost although its `NX` landed, the
+ *     watchdog files every candidate and rethrows (item 3.7), because a later
+ *     run's `NX` would otherwise fail and the incident would never be filed;
+ *   - expire: after `HEARTBEAT_TTL_S`. No key is ever deleted.
+ *
  * Everything runs on `limiterRedis`, the fail-fast client (one fetch, 1.5 s),
  * and only when `VERCEL_ENV` is `production`, like the check-ins: on Upstash's
  * defaults a stalled Upstash would hold every cron instance open for about a
- * minute. No function here rejects or throws: a state write that gives up logs
- * a warning, counts `cron.state_failed` and flushes, inside the promise it
- * returns, so a caller that hands that promise to `waitUntil` doesn't lose the
- * count with the instance. The one exception is `countCronFailure`, which
- * leaves the flush to its caller, the deadline alarm, so that the alarm's
- * work fits its lead. Outside production nothing is sent and the
- * functions answer as if the write had failed quietly: `undefined`, or `null`
- * for a streak, which the caller treats as unknown (the loud side).
+ * minute. No function here rejects or throws, except the watchdog's three
+ * helpers below: a state write that gives up logs a warning, counts
+ * `cron.state_failed` and flushes, inside the promise it returns, so a caller
+ * that hands that promise to `waitUntil` doesn't lose the count with the
+ * instance. The other exception is `countCronFailure`, which leaves the flush
+ * to its caller, the deadline alarm, so that the alarm's work fits its lead.
+ * Outside production nothing is sent and the functions answer as if the write
+ * had failed quietly: `undefined`, or `null` for a streak, which the caller
+ * treats as unknown (the loud side).
+ *
+ * The watchdog's helpers (`readWatchdogState`, `readKeysPresent`,
+ * `writeWatchdogState`) are the exception to all of that. Each makes one
+ * attempt and throws on any Upstash error, or on a reply that is not the shape
+ * it asked for, and none checks `VERCEL_ENV`: their one caller returns
+ * `skipped` before any call outside production, and answers a throw itself. A
+ * read gets one attempt because the watchdog runs again in 10 minutes and its
+ * own monitor reports two failed runs in a row. The write gets one because a
+ * retry after a first attempt that landed would get `null` from every `NX`,
+ * and the events of those incidents would never be filed.
  *
  * Retries: a write that is safe to repeat (`SET`, `DEL`, and the start's
  * `LPUSH`, whose repeat the watchdog reads as one start) gets `STATE_ATTEMPTS`
@@ -92,13 +126,15 @@
  * after a lost reply would count one run twice), so it gets one attempt.
  *
  * Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1c
- * item 3, and Phase 1d items 3.1 and 3.5 (the history and the alarm key). The
- * watchdog's read and dedup helpers join this module in 1d.
+ * item 3, and Phase 1d items 1, 3.1 and 3.4 to 3.8 (the history, the alarm
+ * key, the watchdog's incident keys, its reads and its one write) and 4 (its
+ * `since` entries and job list).
  */
 
 import logger from './logger.js';
 import { limiterRedis } from './redis.js';
 import { Sentry, metrics } from './sentry.js';
+import type { SchedEntry } from './cron-watchdog-rules.js';
 
 /** Twice the longest gap between ticks (the weekly jobs) plus a day. */
 const HEARTBEAT_TTL_S = 15 * 86_400;
@@ -123,11 +159,21 @@ const STATE_FLUSH_MS = 2_000;
 /** Which write gave up: the `op` attribute of `cron.state_failed`. */
 type StateOp = 'start' | 'end-ok' | 'end-failed' | 'end-counted' | 'count';
 
-const runsKey = (job: string) => `cron:runs:${job}`;
-const runningKey = (job: string) => `cron:running:${job}`;
+// The keys the watchdog reads or names in its events are exported; the
+// wrappers' own streak key stays private.
+export const runsKey = (job: string) => `cron:runs:${job}`;
+export const runningKey = (job: string) => `cron:running:${job}`;
 const streakKey = (job: string) => `cron:streak:${job}`;
-const alarmedKey = (job: string, startedAtMs: number) =>
+export const alarmedKey = (job: string, startedAtMs: number) =>
   `cron:alarmed:${job}:${startedAtMs}`;
+export const schedKey = (job: string) => `cron:sched:${job}`;
+/** The one key holding the list of jobs the last watchdog run checked. */
+export const WATCHDOG_JOBS_KEY = 'cron:watchdog:jobs';
+/** A miss's incident key: `startBeforeMs` is `null` for an empty history. */
+export const missedKey = (job: string, startBeforeMs: number | null) =>
+  `cron:missed:${job}:${startBeforeMs ?? 'none'}`;
+export const unfinishedKey = (job: string, markerMs: number) =>
+  `cron:unfinished:${job}:${markerMs}`;
 
 function inProduction(): boolean {
   return process.env.VERCEL_ENV === 'production';
@@ -338,4 +384,167 @@ export async function countCronFailure(
 
   await noteStateFailure(job, 'count', sent.err);
   return null;
+}
+
+// =============================================================
+// The watchdog's helpers (1d): one attempt each, and they throw
+// =============================================================
+
+/** What a reply was, for an error message. */
+function describeReply(reply: unknown): string {
+  if (Array.isArray(reply)) return `${reply.length} results`;
+  return reply === null ? 'null' : typeof reply;
+}
+
+/** `reply` as a list of exactly `expected` values, or a `TypeError`. */
+function mgetValues(reply: unknown, expected: number): unknown[] {
+  if (!Array.isArray(reply)) {
+    throw new TypeError(
+      `MGET did not reply with a list (got ${describeReply(reply)})`,
+    );
+  }
+  if (reply.length !== expected) {
+    throw new TypeError(
+      `MGET replied with ${reply.length} values, expected ${expected}`,
+    );
+  }
+  return reply;
+}
+
+/** The replies of a pipeline of `expected` commands, or a `TypeError`. */
+function pipelineReplies(
+  pipeline: 'read' | 'write',
+  replies: unknown,
+  expected: number,
+): unknown[] {
+  if (!Array.isArray(replies) || replies.length !== expected) {
+    throw new TypeError(
+      `watchdog ${pipeline} pipeline replied with ${describeReply(replies)}, expected ${expected} results`,
+    );
+  }
+  return replies;
+}
+
+/** What the watchdog's first read found for one job: raw replies, not yet parsed. */
+export interface WatchdogJobState {
+  job: string;
+  /** The `LRANGE` of `cron:runs:<job>`: the job's start times, newest first. */
+  runs: unknown[];
+  /** `cron:running:<job>`, the marker, or `null`. */
+  marker: unknown;
+  /** `cron:sched:<job>`, the entry, or `null`. */
+  sched: unknown;
+}
+
+/** The watchdog's first read. Upstash JSON-parses every reply, so a stored number is a number. */
+export interface WatchdogRead {
+  /** One entry per job asked about, in the order asked. */
+  jobs: WatchdogJobState[];
+  /** `cron:watchdog:jobs`, or `null`. */
+  jobList: unknown;
+}
+
+/**
+ * The watchdog's first read, in one pipeline of one attempt: an `LRANGE` of
+ * each job's history (the newest `RUNS_KEPT` starts), then one `MGET` of every
+ * job's marker and entry and of the job list. Throws on an Upstash error, and
+ * a `TypeError` on a reply that is not that shape: a read that cannot be
+ * trusted must not pass for "no history", which the watchdog would report as a
+ * miss.
+ */
+export async function readWatchdogState(
+  jobs: readonly string[],
+): Promise<WatchdogRead> {
+  const pipeline = limiterRedis.pipeline();
+  for (const job of jobs) pipeline.lrange(runsKey(job), 0, RUNS_KEPT - 1);
+  pipeline.mget([
+    ...jobs.flatMap((job) => [runningKey(job), schedKey(job)]),
+    WATCHDOG_JOBS_KEY,
+  ]);
+  const replies = pipelineReplies(
+    'read',
+    await pipeline.exec<unknown[]>(),
+    jobs.length + 1,
+  );
+
+  const values = mgetValues(replies[jobs.length], jobs.length * 2 + 1);
+  return {
+    jobs: jobs.map((job, i) => {
+      const runs = replies[i];
+      if (!Array.isArray(runs)) {
+        throw new TypeError(
+          `LRANGE ${runsKey(job)} did not reply with a list (got ${describeReply(runs)})`,
+        );
+      }
+      return {
+        job,
+        runs: runs as unknown[],
+        marker: values[i * 2],
+        sched: values[i * 2 + 1],
+      };
+    }),
+    jobList: values[jobs.length * 2],
+  };
+}
+
+/**
+ * The watchdog's second read: one `MGET` of the keys it is given, outside a
+ * pipeline and in one attempt, and whether each is set, in the order given.
+ * Throws on an Upstash error, and a `TypeError` on a reply that is not a list
+ * of one value per key. It sends nothing for no keys, since an `MGET` of none
+ * is an error.
+ */
+export async function readKeysPresent(
+  keys: readonly string[],
+): Promise<boolean[]> {
+  if (keys.length === 0) return [];
+  const values = mgetValues(await limiterRedis.mget([...keys]), keys.length);
+  return values.map((value) => value != null);
+}
+
+/** What the watchdog writes in a run, all in one pipeline. */
+export interface WatchdogWrite {
+  /** The new `cron:sched:<job>` entries, with no TTL. */
+  sched: readonly { job: string; entry: SchedEntry }[];
+  /** The job list, with no TTL, written on every run. */
+  jobs: readonly string[];
+  /** The incident keys to set with `NX` and `HEARTBEAT_TTL_S`. */
+  incidentKeys: readonly string[];
+}
+
+/** The reply of `SET … NX`: `OK` when it set the key, `null` when the key existed. */
+function nxWon(reply: unknown): boolean {
+  if (reply === 'OK') return true;
+  if (reply === null) return false;
+  throw new TypeError(
+    `SET NX did not reply with OK or null (got ${describeReply(reply)})`,
+  );
+}
+
+/**
+ * The watchdog's one write, in one pipeline of one attempt (a retry after a
+ * first attempt that landed would get `null` from every `NX`, so none of those
+ * incidents would be filed): the new entries, the job list, then an `NX` set
+ * for each incident key. Resolves, for each incident key in the order given,
+ * whether its `NX` won, so the caller files only the incidents it set. Throws
+ * on an Upstash error, and a `TypeError` on a reply that is not `OK` or `null`
+ * for an `NX`; the caller treats a throw as an unknown outcome.
+ */
+export async function writeWatchdogState(
+  write: WatchdogWrite,
+): Promise<boolean[]> {
+  const pipeline = limiterRedis.pipeline();
+  for (const { job, entry } of write.sched) pipeline.set(schedKey(job), entry);
+  pipeline.set(WATCHDOG_JOBS_KEY, write.jobs);
+  for (const key of write.incidentKeys) {
+    pipeline.set(key, 1, { ex: HEARTBEAT_TTL_S, nx: true });
+  }
+
+  const before = write.sched.length + 1;
+  const replies = pipelineReplies(
+    'write',
+    await pipeline.exec<unknown[]>(),
+    before + write.incidentKeys.length,
+  );
+  return replies.slice(before).map(nxWon);
 }

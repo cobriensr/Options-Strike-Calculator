@@ -6,7 +6,9 @@
  * names a run the deadline alarm counted. Spec:
  * docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1c item 3
  * (State store) and the "state module" bullets of its Tests list, and Phase 1d
- * items 3.1 and 3.5 ("In 1c's modules" in its Tests list).
+ * items 3.1 and 3.5 ("In 1c's modules" in its Tests list), then the watchdog's
+ * three helpers (items 1, 3.4 to 3.8 and 4): the two reads and the one write
+ * pipeline, which make one attempt each and throw on any Upstash error.
  *
  * `limiterRedis` is mocked at the module boundary with a pipeline that records
  * each chained command and its arguments, and whose `exec` each test scripts.
@@ -18,50 +20,69 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type RecordedCommand = [name: string, ...args: unknown[]];
 
-const { mockPipeline, newPipeline, mockExec, pipelines } = vi.hoisted(() => {
-  /** The commands of every pipeline built, in the order it was built. */
-  const pipelines: RecordedCommand[][] = [];
-  const mockExec = vi.fn<(commands: RecordedCommand[]) => Promise<unknown[]>>();
+const { mockPipeline, newPipeline, mockExec, mockMget, pipelines } = vi.hoisted(
+  () => {
+    /** The commands of every pipeline built, in the order it was built. */
+    const pipelines: RecordedCommand[][] = [];
+    const mockExec =
+      vi.fn<(commands: RecordedCommand[]) => Promise<unknown[]>>();
 
-  // Chained like Upstash's Pipeline: each command is added to the pipeline and
-  // the same pipeline comes back.
-  class FakePipeline {
-    commands: RecordedCommand[] = [];
-    constructor() {
-      pipelines.push(this.commands);
+    // Chained like Upstash's Pipeline: each command is added to the pipeline and
+    // the same pipeline comes back.
+    class FakePipeline {
+      commands: RecordedCommand[] = [];
+      constructor() {
+        pipelines.push(this.commands);
+      }
+      set(...args: unknown[]) {
+        this.commands.push(['set', ...args]);
+        return this;
+      }
+      del(...args: unknown[]) {
+        this.commands.push(['del', ...args]);
+        return this;
+      }
+      incr(...args: unknown[]) {
+        this.commands.push(['incr', ...args]);
+        return this;
+      }
+      expire(...args: unknown[]) {
+        this.commands.push(['expire', ...args]);
+        return this;
+      }
+      lpush(...args: unknown[]) {
+        this.commands.push(['lpush', ...args]);
+        return this;
+      }
+      ltrim(...args: unknown[]) {
+        this.commands.push(['ltrim', ...args]);
+        return this;
+      }
+      lrange(...args: unknown[]) {
+        this.commands.push(['lrange', ...args]);
+        return this;
+      }
+      mget(...args: unknown[]) {
+        this.commands.push(['mget', ...args]);
+        return this;
+      }
+      exec() {
+        return mockExec(this.commands);
+      }
     }
-    set(...args: unknown[]) {
-      this.commands.push(['set', ...args]);
-      return this;
-    }
-    del(...args: unknown[]) {
-      this.commands.push(['del', ...args]);
-      return this;
-    }
-    incr(...args: unknown[]) {
-      this.commands.push(['incr', ...args]);
-      return this;
-    }
-    expire(...args: unknown[]) {
-      this.commands.push(['expire', ...args]);
-      return this;
-    }
-    lpush(...args: unknown[]) {
-      this.commands.push(['lpush', ...args]);
-      return this;
-    }
-    ltrim(...args: unknown[]) {
-      this.commands.push(['ltrim', ...args]);
-      return this;
-    }
-    exec() {
-      return mockExec(this.commands);
-    }
-  }
 
-  const newPipeline = () => new FakePipeline();
-  return { mockPipeline: vi.fn(newPipeline), newPipeline, mockExec, pipelines };
-});
+    const newPipeline = () => new FakePipeline();
+    // The client's own MGET, which the second read sends outside a pipeline.
+    const mockMget = vi.fn<(keys: string[]) => Promise<unknown>>();
+    return {
+      mockPipeline: vi.fn(newPipeline),
+      newPipeline,
+      mockExec,
+      mockMget,
+      pipelines,
+    };
+  },
+);
 
 const { mockFlush, mockStateFailed, mockWarn } = vi.hoisted(() => ({
   mockFlush: vi.fn(),
@@ -70,7 +91,7 @@ const { mockFlush, mockStateFailed, mockWarn } = vi.hoisted(() => ({
 }));
 
 vi.mock('../_lib/redis.js', () => ({
-  limiterRedis: { pipeline: mockPipeline },
+  limiterRedis: { pipeline: mockPipeline, mget: mockMget },
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
@@ -82,9 +103,15 @@ vi.mock('../_lib/logger.js', () => ({ default: { warn: mockWarn } }));
 
 import {
   RUNS_KEPT,
+  WATCHDOG_JOBS_KEY,
   countCronFailure,
   endCronRun,
+  missedKey,
+  readKeysPresent,
+  readWatchdogState,
   startCronRun,
+  unfinishedKey,
+  writeWatchdogState,
 } from '../_lib/cron-state.js';
 
 const JOB = 'fetch-spx-candles-1m';
@@ -147,6 +174,7 @@ beforeEach(() => {
   mockExec.mockImplementation(async (commands) =>
     commands.map(([name]) => REPLY[name]),
   );
+  mockMget.mockReset();
   mockFlush.mockReset();
   mockFlush.mockResolvedValue(true);
   mockStateFailed.mockReset();
@@ -750,5 +778,333 @@ describe('never rejects', () => {
       expect(mockStateFailed).toHaveBeenCalledTimes(1);
       expect(mockFlush).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+// =============================================================
+// The watchdog's helpers (1d)
+// =============================================================
+
+const OTHER_JOB = 'backup-tables';
+const WATCHED = [JOB, OTHER_JOB];
+const SCHED_ENTRY = { crontabs: '* 13-21 * * 1-5', since: 1_797_000_000_000 };
+
+const SCHED = `cron:sched:${JOB}`;
+const OTHER_RUNS = `cron:runs:${OTHER_JOB}`;
+const OTHER_RUNNING = `cron:running:${OTHER_JOB}`;
+const OTHER_SCHED = `cron:sched:${OTHER_JOB}`;
+
+/** A pipeline execution that fails, so the helper under test must throw. */
+function execFails(): Error {
+  const err = new Error('upstash is down');
+  mockExec.mockRejectedValueOnce(err);
+  return err;
+}
+
+/** What a helper that made one attempt leaves behind: no retry, no report. */
+function expectNoRetryAndNoReport(): void {
+  expect(vi.getTimerCount()).toBe(0);
+  expect(mockWarn).not.toHaveBeenCalled();
+  expect(mockStateFailed).not.toHaveBeenCalled();
+  expect(mockFlush).not.toHaveBeenCalled();
+}
+
+describe('the watchdog key builders', () => {
+  it('names a miss by job and by the start before its gap', () => {
+    expect(missedKey(JOB, STARTED_AT_MS)).toBe(
+      `cron:missed:${JOB}:1797260370000`,
+    );
+  });
+
+  it('writes the literal none for a job with an empty history', () => {
+    expect(missedKey(JOB, null)).toBe(`cron:missed:${JOB}:none`);
+  });
+
+  it('names an unfinished run by job and by its marker', () => {
+    expect(unfinishedKey(JOB, STARTED_AT_MS)).toBe(
+      `cron:unfinished:${JOB}:1797260370000`,
+    );
+  });
+
+  it('keeps the job list in one key', () => {
+    expect(WATCHDOG_JOBS_KEY).toBe('cron:watchdog:jobs');
+  });
+});
+
+describe('readWatchdogState', () => {
+  /** Two jobs: an LRANGE each, then one MGET (marker and entry per job, then the list). */
+  function scriptRead(): void {
+    mockExec.mockResolvedValueOnce([
+      [1_797_260_370_000, 1_797_260_310_000],
+      [],
+      [1_797_259_000_000, SCHED_ENTRY, null, null, WATCHED],
+    ]);
+  }
+
+  it('sends one pipeline: an LRANGE per job from 0 to RUNS_KEPT - 1, then one MGET of every marker and entry and the job list', async () => {
+    scriptRead();
+
+    await readWatchdogState(WATCHED);
+
+    expect(mockPipeline).toHaveBeenCalledTimes(1);
+    expect(pipelines).toStrictEqual([
+      [
+        ['lrange', RUNS, 0, RUNS_KEPT - 1],
+        ['lrange', OTHER_RUNS, 0, RUNS_KEPT - 1],
+        [
+          'mget',
+          [RUNNING, SCHED, OTHER_RUNNING, OTHER_SCHED, WATCHDOG_JOBS_KEY],
+        ],
+      ],
+    ]);
+    expect(mockMget).not.toHaveBeenCalled();
+  });
+
+  it('returns each job its own raw replies, and the raw job list', async () => {
+    scriptRead();
+
+    await expect(readWatchdogState(WATCHED)).resolves.toStrictEqual({
+      jobs: [
+        {
+          job: JOB,
+          runs: [1_797_260_370_000, 1_797_260_310_000],
+          marker: 1_797_259_000_000,
+          sched: SCHED_ENTRY,
+        },
+        { job: OTHER_JOB, runs: [], marker: null, sched: null },
+      ],
+      jobList: WATCHED,
+    });
+  });
+
+  it('with no jobs reads only the job list', async () => {
+    mockExec.mockResolvedValueOnce([[null]]);
+
+    await expect(readWatchdogState([])).resolves.toStrictEqual({
+      jobs: [],
+      jobList: null,
+    });
+
+    expect(pipelines).toStrictEqual([[['mget', [WATCHDOG_JOBS_KEY]]]]);
+  });
+
+  it('throws the Upstash error as it is, after one attempt and with no report of its own', async () => {
+    const err = execFails();
+
+    await expect(readWatchdogState(WATCHED)).rejects.toBe(err);
+
+    expect(mockPipeline).toHaveBeenCalledTimes(1);
+    expectNoRetryAndNoReport();
+  });
+
+  it('throws when the pipeline cannot be built', async () => {
+    const err = new Error('Redis client is not configured');
+    mockPipeline.mockImplementation(() => {
+      throw err;
+    });
+
+    await expect(readWatchdogState(WATCHED)).rejects.toBe(err);
+
+    expect(mockPipeline).toHaveBeenCalledTimes(1);
+    expectNoRetryAndNoReport();
+  });
+
+  it.each([
+    ['no replies at all', null, /pipeline replied/],
+    ['one reply too few', [[], []], /pipeline replied/],
+    [
+      'an LRANGE that is not a list',
+      ['x', [], [null, null, null, null, null]],
+      /LRANGE .* did not reply with a list/,
+    ],
+    [
+      'an MGET that is not a list',
+      [[], [], 'x'],
+      /MGET did not reply with a list/,
+    ],
+    [
+      'an MGET with a value missing',
+      [[], [], [null, null, null, null]],
+      /MGET replied with 4 values, expected 5/,
+    ],
+  ])(
+    'throws a TypeError for %s, rather than read it as a state',
+    async (_name, replies, message) => {
+      // `null` is not what Upstash returns; it stands for any non-list reply.
+      mockExec.mockResolvedValueOnce(replies as never);
+
+      const read = readWatchdogState(WATCHED);
+
+      await expect(read).rejects.toBeInstanceOf(TypeError);
+      await expect(read).rejects.toThrow(message);
+    },
+  );
+});
+
+describe('readKeysPresent', () => {
+  const KEYS = [
+    `cron:missed:${JOB}:1`,
+    `cron:alarmed:${JOB}:2`,
+    `cron:unfinished:${JOB}:2`,
+  ];
+
+  it('sends one MGET of the keys it is given, outside a pipeline, and says which are set', async () => {
+    mockMget.mockResolvedValueOnce([1, null, 1]);
+
+    await expect(readKeysPresent(KEYS)).resolves.toStrictEqual([
+      true,
+      false,
+      true,
+    ]);
+
+    expect(mockMget).toHaveBeenCalledTimes(1);
+    expect(mockMget).toHaveBeenCalledWith(KEYS);
+    expect(mockPipeline).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing for no keys, since an MGET of none is an error', async () => {
+    await expect(readKeysPresent([])).resolves.toStrictEqual([]);
+
+    expect(mockMget).not.toHaveBeenCalled();
+    expect(mockPipeline).not.toHaveBeenCalled();
+  });
+
+  it('throws the Upstash error as it is, after one attempt and with no report of its own', async () => {
+    const err = new Error('upstash is down');
+    mockMget.mockRejectedValueOnce(err);
+
+    await expect(readKeysPresent(KEYS)).rejects.toBe(err);
+
+    expect(mockMget).toHaveBeenCalledTimes(1);
+    expectNoRetryAndNoReport();
+  });
+
+  it.each([
+    ['not a list', 'x'],
+    ['a list that is too short', [1, null]],
+    ['a list that is too long', [1, null, 1, 1]],
+  ])('throws a TypeError for a reply that is %s', async (_name, reply) => {
+    mockMget.mockResolvedValueOnce(reply);
+
+    await expect(readKeysPresent(KEYS)).rejects.toBeInstanceOf(TypeError);
+  });
+});
+
+describe('writeWatchdogState', () => {
+  const MISSED = missedKey(JOB, STARTED_AT_MS);
+  const UNFINISHED = unfinishedKey(OTHER_JOB, STARTED_AT_MS);
+
+  it('sends one pipeline: the new entries, the job list, then each incident key with NX and the TTL', async () => {
+    mockExec.mockResolvedValueOnce(['OK', 'OK', 'OK', 'OK']);
+
+    await writeWatchdogState({
+      sched: [{ job: JOB, entry: SCHED_ENTRY }],
+      jobs: WATCHED,
+      incidentKeys: [MISSED, UNFINISHED],
+    });
+
+    expect(mockPipeline).toHaveBeenCalledTimes(1);
+    expect(pipelines).toStrictEqual([
+      [
+        ['set', SCHED, SCHED_ENTRY],
+        ['set', WATCHDOG_JOBS_KEY, WATCHED],
+        ['set', MISSED, 1, { ex: HEARTBEAT_TTL_S, nx: true }],
+        ['set', UNFINISHED, 1, { ex: HEARTBEAT_TTL_S, nx: true }],
+      ],
+    ]);
+  });
+
+  it('gives the entries and the job list no TTL: an expired entry would make a job look new', async () => {
+    mockExec.mockResolvedValueOnce(['OK', 'OK']);
+
+    await writeWatchdogState({
+      sched: [{ job: JOB, entry: SCHED_ENTRY }],
+      jobs: WATCHED,
+      incidentKeys: [],
+    });
+
+    const [entry, list] = pipelines[0] ?? [];
+    // `SET key value`: nothing after the value, so no EX, PX or NX.
+    expect(entry).toHaveLength(3);
+    expect(list).toHaveLength(3);
+  });
+
+  it('writes the job list on every run, even with nothing else to write', async () => {
+    mockExec.mockResolvedValueOnce(['OK']);
+
+    await expect(
+      writeWatchdogState({ sched: [], jobs: WATCHED, incidentKeys: [] }),
+    ).resolves.toStrictEqual([]);
+
+    expect(pipelines).toStrictEqual([[['set', WATCHDOG_JOBS_KEY, WATCHED]]]);
+  });
+
+  it('says which NX sets won: OK is a win and null is an incident another run already set', async () => {
+    mockExec.mockResolvedValueOnce(['OK', 'OK', null, 'OK']);
+
+    await expect(
+      writeWatchdogState({
+        sched: [{ job: JOB, entry: SCHED_ENTRY }],
+        jobs: WATCHED,
+        incidentKeys: [MISSED, UNFINISHED],
+      }),
+    ).resolves.toStrictEqual([false, true]);
+  });
+
+  it('lines the NX replies up with the incident keys however many entries come before them', async () => {
+    mockExec.mockResolvedValueOnce(['OK', 'OK', 'OK', 'OK', null]);
+
+    await expect(
+      writeWatchdogState({
+        sched: [
+          { job: JOB, entry: SCHED_ENTRY },
+          { job: OTHER_JOB, entry: SCHED_ENTRY },
+        ],
+        jobs: WATCHED,
+        incidentKeys: [MISSED, UNFINISHED],
+      }),
+    ).resolves.toStrictEqual([true, false]);
+  });
+
+  it('throws the Upstash error as it is, after one attempt: a retry would get null from every NX that landed', async () => {
+    const err = execFails();
+
+    await expect(
+      writeWatchdogState({
+        sched: [],
+        jobs: WATCHED,
+        incidentKeys: [MISSED],
+      }),
+    ).rejects.toBe(err);
+
+    expect(mockPipeline).toHaveBeenCalledTimes(1);
+    expectNoRetryAndNoReport();
+  });
+
+  it.each([
+    ['1', 1],
+    ['a string that is not OK', 'QUEUED'],
+    ['undefined', undefined],
+  ])(
+    'throws a TypeError for an NX reply of %s, so the caller treats the write as lost',
+    async (_name, reply) => {
+      mockExec.mockResolvedValueOnce(['OK', reply]);
+
+      await expect(
+        writeWatchdogState({
+          sched: [],
+          jobs: WATCHED,
+          incidentKeys: [MISSED],
+        }),
+      ).rejects.toBeInstanceOf(TypeError);
+    },
+  );
+
+  it('throws a TypeError when the replies are not one per command', async () => {
+    mockExec.mockResolvedValueOnce(['OK']);
+
+    await expect(
+      writeWatchdogState({ sched: [], jobs: WATCHED, incidentKeys: [MISSED] }),
+    ).rejects.toBeInstanceOf(TypeError);
   });
 });
