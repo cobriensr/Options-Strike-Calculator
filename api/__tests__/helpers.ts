@@ -21,16 +21,30 @@ type CronHealthKind =
  * failed run (withCronInstrumentation / withCronCheckin), for
  * `expect(Sentry.captureMessage).toHaveBeenCalledWith(message, cronHealthEvent(job, kind))`.
  * It pins the per-job fingerprint, the level (a database timeout is a
- * warning, every other kind an error) and the three tags by name; `extra` is
+ * warning, every other kind an error) and the four tags by name; `extra` is
  * whatever the run carried. The exact `extra` of each kind is pinned in
  * cron-instrumentation.test.ts.
- * Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1b.
+ *
+ * `alert` is the `cron.alert` tag (Phase 1c): `'open'` when the job's failure
+ * streak has just reached its threshold, or when there is no streak (the
+ * state store is off outside production, so a handler test with no
+ * cron-state mock gets `'open'`); `'none'` for every other failure.
+ * Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phases 1b and 1c.
  */
-export function cronHealthEvent(job: string, kind: CronHealthKind) {
+export function cronHealthEvent(
+  job: string,
+  kind: CronHealthKind,
+  alert: 'open' | 'none' = 'open',
+) {
   return {
     level: kind === 'cron-db-timeout' ? 'warning' : 'error',
     fingerprint: ['cron-health', job],
-    tags: { component: 'cron_health', 'cron.job': job, 'cron.failure': kind },
+    tags: {
+      component: 'cron_health',
+      'cron.job': job,
+      'cron.failure': kind,
+      'cron.alert': alert,
+    },
     extra: expect.any(Object) as unknown,
   };
 }

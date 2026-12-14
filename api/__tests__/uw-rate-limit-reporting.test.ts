@@ -422,7 +422,8 @@ describe('a cron that ends on an exhausted UW 429', () => {
       expect.objectContaining({ status: 'success' }),
     );
     // The warning, plus the cron wrapper's own capture of the thrown error
-    // and its cron_health event for it.
+    // and its cron_health event for it. Outside production there is no
+    // failure streak, so the event is tagged to open an alert.
     expect(sentry.events).toHaveLength(2);
     expect((sentry.events[0] as SentryEvent).fingerprint).toEqual([
       'uw-rate-limit-exhausted',
@@ -435,6 +436,7 @@ describe('a cron that ends on an exhausted UW 429', () => {
         component: 'cron_health',
         'cron.job': 'fetch-nope',
         'cron.failure': 'cron-exception',
+        'cron.alert': 'open',
       },
       extra: {
         name: 'Error',

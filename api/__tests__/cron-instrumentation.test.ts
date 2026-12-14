@@ -27,7 +27,10 @@ import {
 } from 'vitest';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { mockRequest, mockResponse } from './helpers';
-import { isCronAuthenticated } from '../_lib/cron-instrumentation.js';
+import {
+  isCronAuthenticated,
+  type WithCronInstrumentationOptions,
+} from '../_lib/cron-instrumentation.js';
 import type * as CronHelpers from '../_lib/cron-helpers.js';
 
 const { waitUntilCalls } = vi.hoisted(() => ({
@@ -135,6 +138,20 @@ vi.mock('../_lib/logger.js', () => ({
   },
 }));
 
+// The per-run state in Upstash (Phase 1c). Every suite here stubs production,
+// where the real module would reach Upstash. Outside production it answers like
+// these defaults: no streak (`null`), the unknown one.
+vi.mock('../_lib/cron-state.js', () => ({
+  startCronRun: vi.fn(async (): Promise<void> => undefined),
+  endCronRun: vi.fn(async (): Promise<number | null> => null),
+  countCronFailure: vi.fn(async (): Promise<number | null> => null),
+}));
+
+// A frequent job's threshold, so a test can put a streak below, at and past it.
+vi.mock('../_lib/cron-jobs.js', () => ({
+  cronAlertThreshold: vi.fn((): number => 3),
+}));
+
 import {
   withCronInstrumentation,
   withCronCheckin,
@@ -147,6 +164,12 @@ import { reportCronRun } from '../_lib/axiom.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 import { withDbRetry } from '../_lib/db.js';
 import logger from '../_lib/logger.js';
+import {
+  countCronFailure,
+  endCronRun,
+  startCronRun,
+} from '../_lib/cron-state.js';
+import { cronAlertThreshold } from '../_lib/cron-jobs.js';
 import { getDeadline, waitUntil } from '@vercel/functions';
 
 const guardOk = { apiKey: 'KEY', today: '2026-05-02' };
@@ -259,9 +282,10 @@ function getCheckInCalls(): Array<{
 
 /**
  * Assert that the run filed exactly one `cron_health` event, and check it by
- * name: the message, the level, the per-job fingerprint, the three tags and
+ * name: the message, the level, the per-job fingerprint, the four tags and
  * the `extra`. A failed run files one event whatever went wrong, so a second
- * call is a bug too.
+ * call is a bug too. `alert` is the `cron.alert` tag (Phase 1c): `open` unless
+ * the test gave the run a streak below or past its threshold.
  */
 function expectOneCronHealth(
   job: string,
@@ -269,6 +293,7 @@ function expectOneCronHealth(
   level: 'error' | 'warning',
   message: string,
   extra: Record<string, unknown>,
+  alert: 'open' | 'none' = 'open',
 ): void {
   expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
   expect(Sentry.captureMessage).toHaveBeenCalledWith(message, {
@@ -278,6 +303,7 @@ function expectOneCronHealth(
       component: 'cron_health',
       'cron.job': job,
       'cron.failure': kind,
+      'cron.alert': alert,
     },
     extra,
   });
@@ -424,9 +450,9 @@ describe('withCronInstrumentation', () => {
 
     expect(handler).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
-    // The only hand-off is the SDK flush that ends every authenticated run
-    // (it carries the run's deadline metric); no check-in delivery.
-    expect(waitUntil).toHaveBeenCalledTimes(1);
+    // The hand-offs are the run's start-state write and its end task, whose
+    // flush carries the run's deadline metric; no check-in delivery.
+    expect(waitUntil).toHaveBeenCalledTimes(2);
     expect(Sentry.flush).toHaveBeenCalledWith(2000);
     // The skip response is still written.
     expect(res._status).toBe(200);
@@ -535,10 +561,11 @@ describe('withCronInstrumentation', () => {
     );
 
     // The in-flight pair was registered with waitUntil up front, so the
-    // instance stays alive until the 5 s fetch aborts end it. The second
-    // hand-off is the SDK flush that ends every authenticated run.
-    expect(waitUntilCalls).toHaveLength(2);
-    const delivery = waitUntilCalls[0]!;
+    // instance stays alive until the 5 s fetch aborts end it. The other
+    // hand-offs are the run's start-state write, first, and its end task,
+    // last, whose flush ends every authenticated run.
+    expect(waitUntilCalls).toHaveLength(3);
+    const delivery = waitUntilCalls[1]!;
     expect(await hasSettled(delivery)).toBe(false);
     await vi.advanceTimersByTimeAsync(10_000);
     await expect(delivery).resolves.toBeUndefined();
@@ -1259,11 +1286,11 @@ describe('withCronInstrumentation', () => {
     expect(Sentry.captureCheckIn).not.toHaveBeenCalled();
     expect(Sentry.flush).toHaveBeenCalledTimes(1);
     expect(Sentry.flush).toHaveBeenCalledWith(2000);
-    // Two waitUntil hand-offs: the check-in delivery itself (the safety net
-    // for a delivery that outlives the skip budget), already settled here,
-    // and the flush.
-    expect(waitUntilCalls).toHaveLength(2);
-    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+    // Three waitUntil hand-offs: the run's start-state write, the check-in
+    // delivery itself (the safety net for a delivery that outlives the skip
+    // budget), already settled here, and the end task with its flush.
+    expect(waitUntilCalls).toHaveLength(3);
+    await expect(waitUntilCalls[1]).resolves.toBeUndefined();
   });
 
   it('live run: the ok completion check-in settles BEFORE res.json', async () => {
@@ -1434,7 +1461,8 @@ describe('withCronInstrumentation', () => {
       );
       expect(Sentry.flush).toHaveBeenCalledTimes(1);
       expect(Sentry.flush).toHaveBeenCalledWith(2000);
-      expect(waitUntil).toHaveBeenCalledTimes(1);
+      // The run's start-state write and its end task, which carries the flush.
+      expect(waitUntil).toHaveBeenCalledTimes(2);
       // No run started, so no deadline alarm and no budget metric.
       expect(getDeadline).not.toHaveBeenCalled();
       expect(metrics.cronDeadlineMissing).not.toHaveBeenCalled();
@@ -1559,9 +1587,10 @@ describe('withCronCheckin', () => {
     expect(res._json).toEqual({ ok: true });
     expect(Sentry.flush).toHaveBeenCalledTimes(1);
     expect(Sentry.flush).toHaveBeenCalledWith(2000);
-    // One hold, released once the flush settles.
-    expect(waitUntilCalls).toHaveLength(1);
-    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+    // The start-state write, then one hold, released once the end task and
+    // its flush settle.
+    expect(waitUntilCalls).toHaveLength(2);
+    await expect(waitUntilCalls[1]).resolves.toBeUndefined();
     // A 2xx is not a failure.
     expect(Sentry.captureMessage).not.toHaveBeenCalled();
   });
@@ -1650,10 +1679,10 @@ describe('withCronCheckin', () => {
     expect(res._status).toBe(200);
     // We did try to hit Sentry — once for in_progress, once for ok.
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    // The waitUntil hold resolves rather than rejecting, so waitUntil
-    // never sees a rejection.
-    expect(waitUntilCalls).toHaveLength(1);
-    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+    // The waitUntil hold (after the start-state write) resolves rather than
+    // rejecting, so waitUntil never sees a rejection.
+    expect(waitUntilCalls).toHaveLength(2);
+    await expect(waitUntilCalls[1]).resolves.toBeUndefined();
   });
 
   it('registers the waitUntil hold BEFORE inner() runs, so post-response work cannot outrun it', async () => {
@@ -1676,13 +1705,14 @@ describe('withCronCheckin', () => {
     await vi.waitFor(() => {
       expect(inner).toHaveBeenCalledTimes(1);
     });
-    expect(holdsWhenInnerStarts).toBe(1);
+    // The start-state write, then the hold.
+    expect(holdsWhenInnerStarts).toBe(2);
     // Response written, handler still working: the hold must be pending.
-    expect(await hasSettled(waitUntilCalls[0]!)).toBe(false);
+    expect(await hasSettled(waitUntilCalls[1]!)).toBe(false);
 
     releasePostResponseWork();
     await run;
-    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+    await expect(waitUntilCalls[1]).resolves.toBeUndefined();
     expect(getCheckInCalls()[1]!.body).toMatchObject({ status: 'ok' });
   });
 
@@ -1708,13 +1738,14 @@ describe('withCronCheckin', () => {
     const wrapped = withCronCheckin('checkin-job', inner);
     const res = mockResponse();
 
-    // Returns without waiting on Sentry.
+    // Returns without waiting on the check-in POST.
     await wrapped(authedReq(), res);
 
     expect(res._status).toBe(200);
     expect(getCheckInCalls()[1]!.body).toMatchObject({ status: 'ok' });
-    expect(waitUntilCalls).toHaveLength(1);
-    const completion = waitUntilCalls[0]!;
+    // The start-state write, then the hold.
+    expect(waitUntilCalls).toHaveLength(2);
+    const completion = waitUntilCalls[1]!;
     expect(await hasSettled(completion)).toBe(false);
 
     releaseCompletion();
@@ -1744,8 +1775,9 @@ describe('withCronCheckin', () => {
       skipped: true,
       reason: 'Outside time window',
     });
-    expect(waitUntilCalls).toHaveLength(1);
-    await waitUntilCalls[0];
+    // The start-state write, then the hold.
+    expect(waitUntilCalls).toHaveLength(2);
+    await waitUntilCalls[1];
     expect(events).toEqual([
       'fetch:start:in_progress',
       'fetch:done:in_progress',
@@ -1765,8 +1797,9 @@ describe('withCronCheckin', () => {
       'inner exploded',
     );
 
-    expect(waitUntilCalls).toHaveLength(1);
-    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+    // The start-state write, then the hold.
+    expect(waitUntilCalls).toHaveLength(2);
+    await expect(waitUntilCalls[1]).resolves.toBeUndefined();
     expect(getCheckInCalls()[1]!.body).toMatchObject({ status: 'error' });
   });
 
@@ -1816,7 +1849,8 @@ describe('withCronCheckin', () => {
       const wrapped = withCronCheckin('checkin-job', inner);
 
       await wrapped(authedReq(), mockResponse());
-      const completion = waitUntilCalls[0]!;
+      // [0] is the start-state write; [1] the hold.
+      const completion = waitUntilCalls[1]!;
       await vi.advanceTimersByTimeAsync(4_999);
       expect(await hasSettled(completion)).toBe(false);
 
@@ -1955,9 +1989,9 @@ describe('withCronCheckin', () => {
       expect(res._status).toBe(200);
       // Only the in_progress check-in reached fetch.
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      // The hold placeholder settles instead of pinning the instance, and
-      // nothing rejects into waitUntil.
-      await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+      // The hold placeholder (after the start-state write) settles instead of
+      // pinning the instance, and nothing rejects into waitUntil.
+      await expect(waitUntilCalls[1]).resolves.toBeUndefined();
     } finally {
       globalThis.AbortController = RealAbortController;
     }
@@ -2103,6 +2137,10 @@ function teardownCronHealth(): void {
   vi.mocked(getDeadline).mockReset();
   vi.mocked(Sentry.captureMessage).mockReset();
   vi.mocked(Sentry.flush).mockReset().mockResolvedValue(true);
+  vi.mocked(startCronRun).mockReset();
+  vi.mocked(endCronRun).mockReset();
+  vi.mocked(countCronFailure).mockReset();
+  vi.mocked(cronAlertThreshold).mockReset();
   vi.unstubAllEnvs();
   vi.useRealTimers();
 }
@@ -2272,46 +2310,28 @@ describe('cron_health events: withCronInstrumentation', () => {
     expectReportingFailureLogged('monitored-job');
   });
 
-  it.each([
-    [
-      '401 (wrong bearer)',
-      () =>
-        mockRequest({
-          method: 'GET',
-          headers: { authorization: 'Bearer not-the-secret' },
-        }),
-      { timeCheck: () => true },
-      401,
-    ],
-    [
-      '405 (not a GET)',
-      () =>
-        mockRequest({
-          method: 'POST',
-          headers: { authorization: `Bearer ${TEST_CRON_SECRET}` },
-        }),
-      { timeCheck: () => true },
-      405,
-    ],
-  ])(
-    'cronGuard %s files nothing and flushes nothing',
-    async (_label, makeReq, opts, status) => {
-      vi.mocked(cronGuard).mockImplementation(realCronGuard);
-      const res = mockResponse();
+  // An authenticated 405 is a good end of the run's state, with a flush and no
+  // event: see "per-run state and the cron.alert tag" below.
+  it('cronGuard 401 (wrong bearer) files nothing and flushes nothing', async () => {
+    vi.mocked(cronGuard).mockImplementation(realCronGuard);
+    const res = mockResponse();
 
-      await withCronInstrumentation(
-        'monitored-job',
-        vi.fn(),
-        opts,
-      )(makeReq(), res);
+    await withCronInstrumentation('monitored-job', vi.fn(), {
+      timeCheck: () => true,
+    })(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer not-the-secret' },
+      }),
+      res,
+    );
 
-      expect(res._status).toBe(status);
-      expect(Sentry.captureMessage).not.toHaveBeenCalled();
-      expect(Sentry.flush).not.toHaveBeenCalled();
-      expect(waitUntil).not.toHaveBeenCalled();
-      expect(getDeadline).not.toHaveBeenCalled();
-    },
-  );
+    expect(res._status).toBe(401);
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(Sentry.flush).not.toHaveBeenCalled();
+    expect(waitUntil).not.toHaveBeenCalled();
+    expect(getDeadline).not.toHaveBeenCalled();
+  });
 
   it('an out-of-window skip files nothing, but flushes', async () => {
     vi.mocked(cronGuard).mockImplementation(realCronGuard);
@@ -2371,6 +2391,10 @@ describe('cron_health events: withCronCheckin', () => {
     });
 
     await expect(wrapped(authedCronReq(), mockResponse())).rejects.toBe(boom);
+    // The rethrow does not wait for the end task, which files the event under
+    // the hold: the start-state write, then the hold.
+    expect(waitUntilCalls).toHaveLength(2);
+    await expect(waitUntilCalls[1]).resolves.toBeUndefined();
 
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(boom);
@@ -2389,10 +2413,8 @@ describe('cron_health events: withCronCheckin', () => {
       'in_progress',
       'error',
     ]);
-    // The hold carries the flush, and settles.
+    // The hold carries the flush.
     expect(Sentry.flush).toHaveBeenCalledWith(2000);
-    expect(waitUntilCalls).toHaveLength(1);
-    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
   });
 
   it('a TransientDbError: warning log, cron.db_timeout and a warning-level cron-db-timeout event, no captureException, then the rethrow', async () => {
@@ -2403,6 +2425,8 @@ describe('cron_health events: withCronCheckin', () => {
     await expect(wrapped(authedCronReq(), mockResponse())).rejects.toThrow(
       'fetch failed',
     );
+    // The end task files the event under the hold.
+    await Promise.all(waitUntilCalls);
 
     expect(Sentry.captureException).not.toHaveBeenCalled();
     expect(logger.warn).toHaveBeenCalledWith(
@@ -2498,6 +2522,8 @@ describe('cron_health events: withCronCheckin', () => {
     });
 
     await expect(wrapped(authedCronReq(), mockResponse())).rejects.toBe(boom);
+    // The end task files the event under the hold ([1], after the start).
+    await expect(waitUntilCalls[1]).resolves.toBeUndefined();
 
     expect(Sentry.captureException).toHaveBeenCalledWith(boom);
     expectOneCronHealth(
@@ -2508,7 +2534,6 @@ describe('cron_health events: withCronCheckin', () => {
       { name: 'Error', message: 'inner exploded' },
     );
     expect(fetchMock).not.toHaveBeenCalled();
-    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
   });
 
   it('the hold is released only once both the completion check-in and the flush have settled', async () => {
@@ -2523,17 +2548,22 @@ describe('cron_health events: withCronCheckin', () => {
     );
     const wrapped = withCronCheckin('checkin-job', respondWith(200));
 
-    await wrapped(authedCronReq(), mockResponse());
-
-    expect(Sentry.flush).toHaveBeenCalledWith(2000);
-    expect(waitUntilCalls).toHaveLength(1);
-    const hold = waitUntilCalls[0]!;
+    // The promise waits for the end task, which ends with the flush, so it
+    // is not awaited until the flush is released.
+    const run = wrapped(authedCronReq(), mockResponse());
+    await vi.waitFor(() => {
+      expect(Sentry.flush).toHaveBeenCalledWith(2000);
+    });
+    // The start-state write, then the hold.
+    expect(waitUntilCalls).toHaveLength(2);
+    const hold = waitUntilCalls[1]!;
     // The completion POST has landed (the fetch mock answers at once), but
     // the flush is still draining: the instance must stay alive for it.
     expect(await hasSettled(hold)).toBe(false);
     expect(getCheckInCalls()[1]!.body).toMatchObject({ status: 'ok' });
 
     releaseFlush();
+    await run;
     await expect(hold).resolves.toBeUndefined();
   });
 
@@ -2547,7 +2577,8 @@ describe('cron_health events: withCronCheckin', () => {
     await wrapped(authedCronReq(), res);
 
     expect(res._status).toBe(200);
-    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+    // [0] is the start-state write; [1] the hold.
+    await expect(waitUntilCalls[1]).resolves.toBeUndefined();
     expectReportingFailureLogged('checkin-job');
   });
 
@@ -2561,11 +2592,13 @@ describe('cron_health events: withCronCheckin', () => {
     });
 
     await expect(wrapped(authedCronReq(), mockResponse())).rejects.toBe(boom);
+    // [0] is the start-state write; [1] the hold, which settles.
+    await expect(waitUntilCalls[1]).resolves.toBeUndefined();
 
-    // The cron_health event went out before the throwing capture.
+    // The failure was recorded before the throwing capture, so the end task
+    // still files its cron_health event.
     expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
     expectReportingFailureLogged('checkin-job');
-    await expect(waitUntilCalls[0]).resolves.toBeUndefined();
   });
 });
 
@@ -2640,6 +2673,10 @@ describe('deadline alarm', () => {
       const handOffsBefore = waitUntilCalls.length;
 
       await vi.advanceTimersByTimeAsync(1);
+      // The alarm's work is handed off at once, because the instance may be
+      // killed soon: the count, the event, then the flush. It never rejects.
+      expect(waitUntilCalls).toHaveLength(handOffsBefore + 1);
+      await expect(waitUntilCalls.at(-1)).resolves.toBeUndefined();
       expectOneCronHealth(
         job,
         'cron-deadline',
@@ -2647,12 +2684,8 @@ describe('deadline alarm', () => {
         `Cron ${job} was still running 5 s before its time limit`,
         {},
       );
-      // The flush is handed off at once: the instance may be killed soon.
       expect(Sentry.flush).toHaveBeenCalledTimes(1);
       expect(Sentry.flush).toHaveBeenCalledWith(2000);
-      // The new hand-off is that flush: it settles with the flush's result.
-      expect(waitUntilCalls).toHaveLength(handOffsBefore + 1);
-      await expect(waitUntilCalls.at(-1)).resolves.toBe(true);
 
       await vi.advanceTimersByTimeAsync(3_000);
       await run;
@@ -2803,9 +2836,10 @@ describe('deadline alarm', () => {
         'cron health reporting failed',
       );
       expect(Sentry.captureMessage).not.toHaveBeenCalled();
-      // withCronCheckin's hold is its first hand-off; it must still end.
+      // withCronCheckin's hold is its second hand-off, after the start-state
+      // write; it must still end.
       if (name === 'withCronCheckin') {
-        await expect(waitUntilCalls[0]).resolves.toBeUndefined();
+        await expect(waitUntilCalls[1]).resolves.toBeUndefined();
       }
     },
   );
@@ -3143,6 +3177,777 @@ describe('deadline alarm', () => {
     expect(Sentry.captureException).toHaveBeenCalledWith(boom);
     expect(res._status).toBe(500);
   });
+});
+
+// ============================================================
+// Per-run state and the cron.alert tag (Phase 1c)
+// ============================================================
+//
+// Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1c item
+// 4 and the "Each wrapper" bullets of its Tests list. An authenticated request
+// writes its start state before anything else, and runs exactly one end task
+// once it settles: `endCronRun` with the run's outcome, then, for a failed run,
+// its cron_health event tagged `cron.alert` from the streak that end returned,
+// then one flush. A deadline alarm counts the run itself, and the run's own end
+// then neither counts it again nor files. cron-state.js and cron-jobs.js are
+// mocked at the module boundary, so every streak here is a mock's, against the
+// mocked threshold of 3.
+
+/** A promise the test settles by hand. */
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+/** Let every pending microtask and callback run. Real timers only. */
+const drain = (): Promise<void> =>
+  new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+
+/** How `p` stands once everything pending has run. Real timers only. */
+async function stateOf(
+  p: Promise<unknown>,
+): Promise<'pending' | 'resolved' | 'rejected'> {
+  let state: 'pending' | 'resolved' | 'rejected' = 'pending';
+  p.then(
+    () => {
+      state = 'resolved';
+    },
+    () => {
+      state = 'rejected';
+    },
+  );
+  await drain();
+  return state;
+}
+
+/** Wait for the run, then for everything it handed to waitUntil. */
+async function settleRun(run: Promise<void>): Promise<void> {
+  await run;
+  await Promise.all(waitUntilCalls);
+}
+
+/** How a test run ends: it answers well, it fails without a throw, or it throws. */
+type RunEnd = 'good' | 'failed' | 'threw';
+
+interface StateWrapper {
+  job: string;
+  /**
+   * Start one authenticated run of `job` that waits for `work`, then ends as
+   * `end` says. `run` never rejects: a withCronCheckin rethrow is caught.
+   */
+  start: (
+    end: RunEnd,
+    work?: () => Promise<void>,
+  ) => { res: ReturnType<typeof mockResponse>; run: Promise<void> };
+  /** The body a good or a failed run answers with. */
+  body: (end: 'good' | 'failed') => Record<string, unknown>;
+  /** The event a failed run and a thrown one file. */
+  events: Record<
+    'failed' | 'threw',
+    { kind: string; message: string; extra: Record<string, unknown> }
+  >;
+  /** When the run's first step after its start was made (call order). */
+  firstStepOrder: () => number | undefined;
+}
+
+const STATE_WRAPPERS: Record<
+  'withCronInstrumentation' | 'withCronCheckin',
+  StateWrapper
+> = {
+  withCronInstrumentation: {
+    job: 'monitored-job',
+    start(end, work = async () => undefined) {
+      vi.mocked(cronGuard).mockImplementation(realCronGuard);
+      const res = mockResponse();
+      const run = withCronInstrumentation(
+        'monitored-job',
+        async () => {
+          await work();
+          if (end === 'threw') throw new Error('handler exploded');
+          return {
+            status:
+              end === 'failed' ? ('error' as const) : ('success' as const),
+          };
+        },
+        { timeCheck: () => true, requireApiKey: false },
+      )(authedCronReq(), res);
+      return { res, run };
+    },
+    body: (end) => ({
+      job: 'monitored-job',
+      status: end === 'failed' ? 'error' : 'success',
+    }),
+    events: {
+      failed: {
+        kind: 'cron-status-error',
+        message: 'Cron monitored-job returned status error',
+        extra: { message: undefined, metadata: undefined },
+      },
+      threw: {
+        kind: 'cron-exception',
+        message: 'Cron monitored-job threw Error',
+        extra: { name: 'Error', message: 'handler exploded' },
+      },
+    },
+    // cronGuard: the start comes before it.
+    firstStepOrder: () => vi.mocked(cronGuard).mock.invocationCallOrder[0],
+  },
+  withCronCheckin: {
+    job: 'checkin-job',
+    start(end, work = async () => undefined) {
+      const res = mockResponse();
+      const run = withCronCheckin('checkin-job', async (_req, r) => {
+        await work();
+        if (end === 'threw') throw new Error('inner exploded');
+        r.status(end === 'failed' ? 500 : 200).json({ end });
+      })(authedCronReq(), res).catch(() => undefined);
+      return { res, run };
+    },
+    body: (end) => ({ end }),
+    events: {
+      failed: {
+        kind: 'cron-status-error',
+        message: 'Cron checkin-job responded 500',
+        extra: { status: 500 },
+      },
+      threw: {
+        kind: 'cron-exception',
+        message: 'Cron checkin-job threw Error',
+        extra: { name: 'Error', message: 'inner exploded' },
+      },
+    },
+    // The in_progress check-in POST: the start comes before it.
+    firstStepOrder: () => fetchMock.mock.invocationCallOrder[0],
+  },
+};
+const stateWrapperNames = Object.keys(STATE_WRAPPERS) as Array<
+  keyof typeof STATE_WRAPPERS
+>;
+
+/** The `cron.alert` tag of the n-th `captureMessage` call, or null if none. */
+function alertTagOf(n: number): string | null {
+  const call = vi.mocked(Sentry.captureMessage).mock.calls[n];
+  if (call == null) return null;
+  const context = call[1] as unknown as { tags: Record<string, string> };
+  return context.tags['cron.alert'] ?? null;
+}
+
+describe('per-run state and the cron.alert tag', () => {
+  beforeEach(resetForCronHealth);
+  afterEach(teardownCronHealth);
+
+  // ── Start ──
+
+  it.each(stateWrapperNames)(
+    '%s: an authenticated run writes its start state before anything else, under waitUntil',
+    async (name) => {
+      const { job, start, firstStepOrder } = STATE_WRAPPERS[name];
+      const started = deferred<undefined>();
+      vi.mocked(startCronRun).mockReturnValueOnce(started.promise);
+
+      const { run } = start('good');
+
+      expect(startCronRun).toHaveBeenCalledTimes(1);
+      expect(startCronRun).toHaveBeenCalledWith(job);
+      const firstStep = firstStepOrder();
+      expect(firstStep).toBeDefined();
+      expect(vi.mocked(startCronRun).mock.invocationCallOrder[0]).toBeLessThan(
+        firstStep!,
+      );
+      // The first hand-off is the start itself, held until the write lands.
+      expect(waitUntilCalls).toHaveLength(1);
+      const handOff = waitUntilCalls[0]!;
+      expect(await hasSettled(handOff)).toBe(false);
+
+      started.resolve(undefined);
+      await settleRun(run);
+      await expect(handOff).resolves.toBeUndefined();
+    },
+  );
+
+  const GOOD_GUARD_ENDS: Array<
+    [string, () => VercelRequest, WithCronInstrumentationOptions, number]
+  > = [
+    [
+      'an out-of-window skip',
+      () => authedCronReq(),
+      { timeCheck: () => false, requireApiKey: false },
+      200,
+    ],
+    [
+      'a dynamicTimeCheck skip',
+      () => authedCronReq(),
+      {
+        timeCheck: () => true,
+        requireApiKey: false,
+        dynamicTimeCheck: () => ({ run: false, reason: 'off-regime slot' }),
+      },
+      200,
+    ],
+    [
+      'a 405 (an authenticated POST)',
+      () =>
+        mockRequest({
+          method: 'POST',
+          headers: { authorization: `Bearer ${TEST_CRON_SECRET}` },
+        }),
+      { timeCheck: () => true, requireApiKey: false },
+      405,
+    ],
+  ];
+
+  it.each(GOOD_GUARD_ENDS)(
+    'withCronInstrumentation: %s writes its start state and ends ok, with no event and one flush',
+    async (_label, makeReq, opts, status) => {
+      vi.mocked(cronGuard).mockImplementation(realCronGuard);
+      const handler = vi.fn();
+      const res = mockResponse();
+
+      await withCronInstrumentation(
+        'monitored-job',
+        handler,
+        opts,
+      )(makeReq(), res);
+
+      expect(handler).not.toHaveBeenCalled();
+      expect(res._status).toBe(status);
+      expect(startCronRun).toHaveBeenCalledTimes(1);
+      expect(startCronRun).toHaveBeenCalledWith('monitored-job');
+      // A skip resets the streak, as its ok check-in resets a monitor.
+      expect(endCronRun).toHaveBeenCalledTimes(1);
+      expect(endCronRun).toHaveBeenCalledWith('monitored-job', 'ok');
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      expect(Sentry.flush).toHaveBeenCalledTimes(1);
+      expect(Sentry.flush).toHaveBeenCalledWith(2000);
+    },
+  );
+
+  it('withCronInstrumentation: a cronGuard 500 writes its start state, ends failed and files cron-guard-failed tagged by the streak', async () => {
+    vi.stubEnv('UW_API_KEY', '');
+    vi.mocked(cronGuard).mockImplementation(realCronGuard);
+    vi.mocked(endCronRun).mockResolvedValueOnce(2);
+    const handler = vi.fn();
+    const res = mockResponse();
+
+    await withCronInstrumentation('monitored-job', handler, {
+      timeCheck: () => true,
+    })(authedCronReq(), res);
+
+    // Asserted straight after the await: the promise waits for the event.
+    expect(handler).not.toHaveBeenCalled();
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'UW_API_KEY not configured' });
+    expect(startCronRun).toHaveBeenCalledTimes(1);
+    expect(endCronRun).toHaveBeenCalledTimes(1);
+    expect(endCronRun).toHaveBeenCalledWith('monitored-job', 'failed');
+    expectOneCronHealth(
+      'monitored-job',
+      'cron-guard-failed',
+      'error',
+      'Cron monitored-job could not start: responded 500',
+      { status: 500 },
+      'none',
+    );
+    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    // No run started: no check-in and no alarm.
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(getDeadline).not.toHaveBeenCalled();
+  });
+
+  it('withCronInstrumentation: an unauthenticated request writes no state and files nothing', async () => {
+    vi.mocked(cronGuard).mockImplementation(realCronGuard);
+    const res = mockResponse();
+
+    await withCronInstrumentation('monitored-job', vi.fn(), {
+      timeCheck: () => true,
+    })(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer not-the-secret' },
+      }),
+      res,
+    );
+    await drain();
+
+    expect(res._status).toBe(401);
+    expect(startCronRun).not.toHaveBeenCalled();
+    expect(endCronRun).not.toHaveBeenCalled();
+    expect(countCronFailure).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(waitUntil).not.toHaveBeenCalled();
+  });
+
+  it('withCronCheckin: an unauthenticated request writes no state and files nothing', async () => {
+    const res = mockResponse();
+
+    await withCronCheckin('checkin-job', async (req, r) => {
+      realCronGuard(req, r);
+    })(mockRequest({ method: 'GET' }), res);
+    await drain();
+
+    expect(res._status).toBe(401);
+    expect(startCronRun).not.toHaveBeenCalled();
+    expect(endCronRun).not.toHaveBeenCalled();
+    expect(countCronFailure).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(waitUntil).not.toHaveBeenCalled();
+  });
+
+  it('withCronInstrumentation: a run that a replaced cronGuard let past a failed bearer check writes no state, and files with an unknown streak', async () => {
+    // Only a test double can do this: in production cronGuard makes the same
+    // bearer check. The run keeps its Phase 1b reporting.
+    vi.mocked(cronGuard).mockReturnValue(guardOk);
+    vi.mocked(endCronRun).mockResolvedValue(2);
+
+    await withCronInstrumentation('monitored-job', async () => ({
+      status: 'error' as const,
+    }))(mockRequest(), mockResponse());
+
+    expect(startCronRun).not.toHaveBeenCalled();
+    expect(endCronRun).not.toHaveBeenCalled();
+    expectOneCronHealth(
+      'monitored-job',
+      'cron-status-error',
+      'error',
+      'Cron monitored-job returned status error',
+      { message: undefined, metadata: undefined },
+      'open',
+    );
+  });
+
+  // ── End ──
+
+  it.each(
+    stateWrapperNames.flatMap((name) =>
+      (['good', 'failed', 'threw'] as const).map((end) => [name, end] as const),
+    ),
+  )('%s: a %s run runs one end task', async (name, end) => {
+    const w = STATE_WRAPPERS[name];
+
+    const { res, run } = w.start(end);
+    await settleRun(run);
+
+    expect(endCronRun).toHaveBeenCalledTimes(1);
+    expect(endCronRun).toHaveBeenCalledWith(
+      w.job,
+      end === 'good' ? 'ok' : 'failed',
+    );
+    expect(countCronFailure).not.toHaveBeenCalled();
+    if (end === 'good') {
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    } else {
+      const e = w.events[end];
+      // The mocked end returns no streak, the unknown one: the loud side.
+      expectOneCronHealth(w.job, e.kind, 'error', e.message, e.extra, 'open');
+    }
+    if (end !== 'threw') expect(res._json).toMatchObject(w.body(end));
+    // The end task's one flush carries the event.
+    expect(Sentry.flush).toHaveBeenCalledTimes(1);
+    expect(Sentry.flush).toHaveBeenCalledWith(2000);
+  });
+
+  it.each(
+    stateWrapperNames.flatMap((name) =>
+      (
+        [
+          [1, 'none'],
+          [2, 'none'],
+          [3, 'open'],
+          [4, 'none'],
+          [null, 'open'],
+        ] as const
+      ).map(([streak, alert]) => [name, streak, alert] as const),
+    ),
+  )(
+    '%s: a failed run whose streak is %s files cron.alert %s (threshold 3)',
+    async (name, streak, alert) => {
+      const w = STATE_WRAPPERS[name];
+      vi.mocked(endCronRun).mockResolvedValueOnce(streak);
+
+      await settleRun(w.start('failed').run);
+
+      expect(cronAlertThreshold).toHaveBeenCalledWith(w.job);
+      const e = w.events.failed;
+      expectOneCronHealth(w.job, e.kind, 'error', e.message, e.extra, alert);
+    },
+  );
+
+  it.each(stateWrapperNames)(
+    '%s: the spec Example: three failures in a row open one incident, and a good run resets the streak',
+    async (name) => {
+      const w = STATE_WRAPPERS[name];
+      // A streak kept the way cron-state keeps it.
+      let streak = 0;
+      vi.mocked(endCronRun).mockImplementation(async (_job, outcome) => {
+        if (outcome === 'failed') {
+          streak += 1;
+          return streak;
+        }
+        if (outcome === 'ok') streak = 0;
+        return null;
+      });
+      // 10:00 to 10:04 fail, and the third opens the incident; 10:41 is good;
+      // a lone failure at 11:00 between good runs; 14:00 starts again from 1.
+      const runs: Array<[RunEnd, 'open' | 'none' | null]> = [
+        ['failed', 'none'],
+        ['failed', 'none'],
+        ['failed', 'open'],
+        ['failed', 'none'],
+        ['failed', 'none'],
+        ['good', null],
+        ['failed', 'none'],
+        ['good', null],
+        ['failed', 'none'],
+      ];
+
+      const alerts: Array<string | null> = [];
+      for (const [end] of runs) {
+        vi.mocked(Sentry.captureMessage).mockClear();
+        waitUntilCalls.length = 0;
+        await settleRun(w.start(end).run);
+        alerts.push(alertTagOf(0));
+      }
+
+      expect(alerts).toEqual(runs.map(([, alert]) => alert));
+      expect(vi.mocked(endCronRun).mock.calls.map(([, o]) => o)).toEqual(
+        runs.map(([end]) => (end === 'good' ? 'ok' : 'failed')),
+      );
+    },
+  );
+
+  // ── Order: the end's DEL never reaches Upstash ahead of a write before it ──
+
+  it.each(stateWrapperNames)(
+    '%s: the end task waits for the start write',
+    async (name) => {
+      const w = STATE_WRAPPERS[name];
+      const started = deferred<undefined>();
+      vi.mocked(startCronRun).mockReturnValueOnce(started.promise);
+
+      const { res, run } = w.start('failed');
+      await vi.waitFor(() => {
+        expect(res._json).toMatchObject(w.body('failed'));
+      });
+      await drain();
+      // Answered, but the start has not landed: no end yet, so no event.
+      expect(endCronRun).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+
+      started.resolve(undefined);
+      await settleRun(run);
+      expect(endCronRun).toHaveBeenCalledTimes(1);
+      expect(endCronRun).toHaveBeenCalledWith(w.job, 'failed');
+      const e = w.events.failed;
+      expectOneCronHealth(w.job, e.kind, 'error', e.message, e.extra);
+    },
+  );
+
+  it.each(stateWrapperNames)(
+    '%s: after the alarm fires, the end task waits for its count, so a good end’s reset lands after the INCR',
+    async (name) => {
+      vi.useFakeTimers();
+      deadlineIn(60_000);
+      const w = STATE_WRAPPERS[name];
+      const counted = deferred<number | null>();
+      vi.mocked(countCronFailure).mockReturnValueOnce(counted.promise);
+
+      const { res, run } = w.start('good', () => sleep(56_000));
+      await vi.advanceTimersByTimeAsync(56_000);
+
+      // The alarm fired at 55 s and the run has answered since; the count is
+      // still out, so the end has not begun.
+      expect(countCronFailure).toHaveBeenCalledTimes(1);
+      expect(countCronFailure).toHaveBeenCalledWith(w.job);
+      expect(res._json).toMatchObject(w.body('good'));
+      expect(endCronRun).not.toHaveBeenCalled();
+
+      counted.resolve(1);
+      await settleRun(run);
+      expect(endCronRun).toHaveBeenCalledTimes(1);
+      expect(endCronRun).toHaveBeenCalledWith(w.job, 'ok');
+    },
+  );
+
+  // ── The deadline alarm counts too ──
+
+  it.each(
+    stateWrapperNames.flatMap((name) =>
+      (
+        [
+          ['good', 'ok'],
+          ['failed', 'counted'],
+          ['threw', 'counted'],
+        ] as const
+      ).map(([end, outcome]) => [name, end, outcome] as const),
+    ),
+  )(
+    '%s: an alarm counts the run once; a %s end then ends %s and files nothing more',
+    async (name, end, outcome) => {
+      vi.useFakeTimers();
+      deadlineIn(60_000);
+      const w = STATE_WRAPPERS[name];
+      vi.mocked(countCronFailure).mockResolvedValueOnce(3);
+
+      const { run } = w.start(end, () => sleep(58_000));
+      await vi.advanceTimersByTimeAsync(58_000);
+      await settleRun(run);
+
+      expect(countCronFailure).toHaveBeenCalledTimes(1);
+      expectOneCronHealth(
+        w.job,
+        'cron-deadline',
+        'error',
+        `Cron ${w.job} was still running 5 s before its time limit`,
+        {},
+        'open',
+      );
+      expect(endCronRun).toHaveBeenCalledTimes(1);
+      expect(endCronRun).toHaveBeenCalledWith(w.job, outcome);
+    },
+  );
+
+  it.each(
+    stateWrapperNames.flatMap((name) =>
+      (
+        [
+          [2, 'none'],
+          [4, 'none'],
+          [null, 'open'],
+        ] as const
+      ).map(([streak, alert]) => [name, streak, alert] as const),
+    ),
+  )(
+    '%s: the alarm tags its event from its own count (streak %s files %s)',
+    async (name, streak, alert) => {
+      vi.useFakeTimers();
+      deadlineIn(60_000);
+      const w = STATE_WRAPPERS[name];
+      vi.mocked(countCronFailure).mockResolvedValueOnce(streak);
+
+      const { run } = w.start('good', () => sleep(58_000));
+      await vi.advanceTimersByTimeAsync(58_000);
+      await settleRun(run);
+
+      expect(cronAlertThreshold).toHaveBeenCalledWith(w.job);
+      expectOneCronHealth(
+        w.job,
+        'cron-deadline',
+        'error',
+        `Cron ${w.job} was still running 5 s before its time limit`,
+        {},
+        alert,
+      );
+    },
+  );
+
+  it('withCronInstrumentation: an alarm that fires after the run recorded its failure files that failure, counted once, and the end is counted', async () => {
+    // withCronCheckin records a failure and ends in one synchronous step, so
+    // its alarm can never fire between the two.
+    vi.useFakeTimers();
+    deadlineIn(60_000);
+    vi.mocked(countCronFailure).mockResolvedValueOnce(3);
+    // The run returns its error at 54 s, then its Axiom report takes 2 s, so
+    // the alarm fires at 55 s, after the failure is recorded and before the end.
+    vi.mocked(reportCronRun).mockImplementationOnce(() => sleep(2_000));
+    vi.mocked(cronGuard).mockImplementation(realCronGuard);
+    const res = mockResponse();
+
+    const run = withCronInstrumentation(
+      'not-in-map',
+      async () => {
+        await sleep(54_000);
+        return {
+          status: 'error' as const,
+          message: 'every leg failed',
+          metadata: { failed: 3, total: 3 },
+        };
+      },
+      { timeCheck: () => true, requireApiKey: false },
+    )(authedCronReq(), res);
+    await vi.advanceTimersByTimeAsync(56_000);
+    await settleRun(run);
+
+    expect(countCronFailure).toHaveBeenCalledTimes(1);
+    expectOneCronHealth(
+      'not-in-map',
+      'cron-status-error',
+      'error',
+      'Cron not-in-map returned status error',
+      { message: 'every leg failed', metadata: { failed: 3, total: 3 } },
+      'open',
+    );
+    expect(endCronRun).toHaveBeenCalledTimes(1);
+    expect(endCronRun).toHaveBeenCalledWith('not-in-map', 'counted');
+    expect(res._json).toMatchObject({
+      job: 'not-in-map',
+      status: 'error',
+      failed: 3,
+      total: 3,
+    });
+  });
+
+  // ── How the end task is held open ──
+
+  it('withCronInstrumentation: its promise settles only once the end task has filed the event', async () => {
+    const w = STATE_WRAPPERS.withCronInstrumentation;
+    const ended = deferred<number | null>();
+    vi.mocked(endCronRun).mockReturnValueOnce(ended.promise);
+
+    const { res, run } = w.start('failed');
+    await vi.waitFor(() => {
+      expect(res._json).toMatchObject(w.body('failed'));
+    });
+    await drain();
+    // Answered, but the end is waiting for its streak.
+    expect(await hasSettled(run)).toBe(false);
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+
+    ended.resolve(2);
+    // No waitUntil drain: the promise itself waits for the event.
+    await run;
+    const e = w.events.failed;
+    expectOneCronHealth(w.job, e.kind, 'error', e.message, e.extra, 'none');
+  });
+
+  it('withCronInstrumentation: a throw that escapes with no response written is not held up by the end task', async () => {
+    const started = deferred<undefined>();
+    vi.mocked(startCronRun).mockReturnValueOnce(started.promise);
+    vi.mocked(cronGuard).mockImplementation(realCronGuard);
+
+    const run = withCronInstrumentation('monitored-job', vi.fn(), {
+      timeCheck: () => true,
+      requireApiKey: false,
+      dynamicTimeCheck: () => {
+        throw new Error('bad query');
+      },
+    })(authedCronReq(), mockResponse());
+
+    // Vercel answers 500 once this rejects, so it rejects at once, while the
+    // end task still waits for the start.
+    expect(await stateOf(run)).toBe('rejected');
+    await expect(run).rejects.toThrow('bad query');
+    expect(endCronRun).not.toHaveBeenCalled();
+
+    started.resolve(undefined);
+    await Promise.all(waitUntilCalls);
+    // The end still runs, under waitUntil. The escaped throw records no
+    // failure, as in Phase 1b, so the end is a good one.
+    expect(endCronRun).toHaveBeenCalledTimes(1);
+    expect(endCronRun).toHaveBeenCalledWith('monitored-job', 'ok');
+  });
+
+  it('withCronCheckin: the hold is released only once the end task has settled, and the promise waits for it too', async () => {
+    const w = STATE_WRAPPERS.withCronCheckin;
+    const ended = deferred<number | null>();
+    vi.mocked(endCronRun).mockReturnValueOnce(ended.promise);
+
+    const { res, run } = w.start('good');
+    await vi.waitFor(() => {
+      expect(getCheckInCalls()).toHaveLength(2);
+    });
+    await drain();
+    expect(res._json).toEqual(w.body('good'));
+    // [0] is the start, [1] the hold.
+    expect(waitUntilCalls).toHaveLength(2);
+    const hold = waitUntilCalls[1]!;
+    // The completion check-in has landed, the end has not.
+    expect(await hasSettled(hold)).toBe(false);
+    expect(await hasSettled(run)).toBe(false);
+
+    ended.resolve(null);
+    await run;
+    await expect(hold).resolves.toBeUndefined();
+    expect(endCronRun).toHaveBeenCalledWith(w.job, 'ok');
+  });
+
+  it('withCronCheckin: a throw is rethrown without waiting for endCronRun, and the end task still ends the run failed', async () => {
+    const ended = deferred<number | null>();
+    vi.mocked(endCronRun).mockReturnValueOnce(ended.promise);
+    const boom = new Error('inner exploded');
+
+    const run = withCronCheckin('checkin-job', async () => {
+      throw boom;
+    })(authedCronReq(), mockResponse());
+
+    expect(await stateOf(run)).toBe('rejected');
+    await expect(run).rejects.toBe(boom);
+    expect(endCronRun).toHaveBeenCalledTimes(1);
+    expect(endCronRun).toHaveBeenCalledWith('checkin-job', 'failed');
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    const hold = waitUntilCalls[1]!;
+    expect(await hasSettled(hold)).toBe(false);
+
+    ended.resolve(1);
+    await expect(hold).resolves.toBeUndefined();
+    expectOneCronHealth(
+      'checkin-job',
+      'cron-exception',
+      'error',
+      'Cron checkin-job threw Error',
+      { name: 'Error', message: 'inner exploded' },
+      'none',
+    );
+  });
+
+  // ── A state or threshold call that fails changes nothing the cron answers ──
+
+  const STATE_FAULTS = {
+    'a startCronRun that throws': () => {
+      vi.mocked(startCronRun).mockImplementationOnce(() => {
+        throw new TypeError('startCronRun exploded');
+      });
+    },
+    'an endCronRun that rejects': () => {
+      vi.mocked(endCronRun).mockRejectedValueOnce(
+        new Error('endCronRun rejected'),
+      );
+    },
+    'a cronAlertThreshold that throws': () => {
+      // Below the threshold of 3, this streak would be `none`.
+      vi.mocked(endCronRun).mockResolvedValueOnce(2);
+      vi.mocked(cronAlertThreshold).mockImplementationOnce(() => {
+        throw new TypeError('no job table');
+      });
+    },
+  };
+
+  it.each(
+    stateWrapperNames.flatMap((name) =>
+      (Object.keys(STATE_FAULTS) as Array<keyof typeof STATE_FAULTS>).map(
+        (fault) => [name, fault] as const,
+      ),
+    ),
+  )(
+    '%s: %s leaves the response, the status and the Axiom report alone, and the event still goes out open',
+    async (name, fault) => {
+      STATE_FAULTS[fault]();
+      const w = STATE_WRAPPERS[name];
+
+      const { res, run } = w.start('failed');
+      await settleRun(run);
+
+      expect(res._json).toMatchObject(w.body('failed'));
+      if (name === 'withCronInstrumentation') {
+        expect(res._status).toBe(200);
+        expect(reportCronRun).toHaveBeenCalledTimes(1);
+        expect(reportCronRun).toHaveBeenCalledWith(
+          w.job,
+          expect.objectContaining({ status: 'error' }),
+        );
+      } else {
+        expect(res._status).toBe(500);
+      }
+      const e = w.events.failed;
+      expectOneCronHealth(w.job, e.kind, 'error', e.message, e.extra, 'open');
+      expectReportingFailureLogged(w.job);
+      expect(endCronRun).toHaveBeenCalledWith(w.job, 'failed');
+    },
+  );
 });
 
 // ============================================================

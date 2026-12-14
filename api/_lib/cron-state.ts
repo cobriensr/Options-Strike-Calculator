@@ -168,7 +168,8 @@ export async function startCronRun(job: string): Promise<void> {
  *     more times, since a marker left behind becomes a false "never finished"
  *     and `DEL` is safe to repeat).
  *
- * The first two retry up to `STATE_ATTEMPTS` times. Always resolves; outside
+ * `'ok'` and `'counted'` retry up to `STATE_ATTEMPTS` times; `'failed'` makes
+ * one attempt, then retries only its `DEL`. Always resolves; outside
  * production, with `null`.
  */
 export async function endCronRun(
