@@ -157,24 +157,29 @@ describe('cronAlertThreshold', () => {
     },
   );
 
-  it('computes a job once and does not compute a job that is not in vercel.json', () => {
+  it('computes a job once and does not compute a job that is not in vercel.json', async () => {
+    // The memo is module state shared across this file, so load a fresh copy
+    // of the module: its memo starts empty, whatever an earlier test asked.
+    vi.resetModules();
+    const fresh = await import('../_lib/cron-jobs.js');
+    const { tightestSpan: span } = await import('../_lib/crontab.js');
     const job = 'fetch-nope';
     const computes = () =>
       vi
-        .mocked(tightestSpan)
-        .mock.calls.filter(([crontabs]) => crontabs === cronCrontabs(job))
+        .mocked(span)
+        .mock.calls.filter(([crontabs]) => crontabs === fresh.cronCrontabs(job))
         .length;
 
-    cronAlertThreshold(job);
+    fresh.cronAlertThreshold(job);
     const afterFirst = computes();
     expect(afterFirst).toBe(1);
-    cronAlertThreshold(job);
+    fresh.cronAlertThreshold(job);
     expect(computes()).toBe(afterFirst);
 
-    const all = vi.mocked(tightestSpan).mock.calls.length;
-    cronAlertThreshold('no-such-job');
-    cronAlertThreshold('no-such-job');
-    expect(vi.mocked(tightestSpan).mock.calls.length).toBe(all);
+    const all = vi.mocked(span).mock.calls.length;
+    fresh.cronAlertThreshold('no-such-job');
+    fresh.cronAlertThreshold('no-such-job');
+    expect(vi.mocked(span).mock.calls.length).toBe(all);
   });
 
   it('is 3, 2 or 1 for every job, with the spec counts (37 / 2 / 43)', () => {
