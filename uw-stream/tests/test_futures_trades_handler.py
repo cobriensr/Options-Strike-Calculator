@@ -3130,6 +3130,81 @@ class TestFutureDatedTimestamps:
         assert front.ensure_calls == [("ES", _D)]
 
 
+_UNUSABLE_EXECUTED_AT = [
+    _PINNED_NOW_MS + 10**11,  # years ahead of the clock
+    0,
+    -1,
+    946_684_799_999,  # one ms before 2000-01-01
+    float("nan"),
+    float("inf"),
+    "garbage",
+    None,
+]
+
+
+@pytest.mark.usefixtures("empty_state")
+class TestBadStampCount:
+    """A print dropped for want of a usable ``executed_at`` adds 1 to ``bad_stamps``.
+
+    The unit is what ``_transform`` sees: UW re-delivers a print 2-11 times and the
+    dedupe runs after ``_transform``, so one bad print counts once per delivery.
+    A print dropped for another reason adds 0.
+    """
+
+    @pytest.mark.parametrize("bad", _UNUSABLE_EXECUTED_AT, ids=repr)
+    def test_an_unusable_executed_at_adds_one(self, handler, bad):
+        handler._add_row(_print(executed_at=bad))  # the path a frame takes
+
+        assert handler._batch == []
+        assert state.handler("futures_trades").bad_stamps == 1
+
+    def test_an_absent_executed_at_adds_one(self, handler):
+        handler._add_row(_without(_print(), "executed_at"))
+
+        assert state.handler("futures_trades").bad_stamps == 1
+
+    def test_one_bad_print_delivered_three_times_adds_three(self, handler):
+        for _ in range(3):
+            handler._add_row(_print(executed_at=0, trade_id=7))
+
+        assert state.handler("futures_trades").bad_stamps == 3
+
+    def test_a_good_print_adds_nothing(self, handler):
+        handler._add_row(_print())
+
+        assert len(handler._batch) == 1
+        assert state.handler("futures_trades").bad_stamps == 0
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            _print(product="NQ"),  # not a target product
+            _print(is_spread=True),
+            _print(is_block=True),
+            _print(sym=None),
+            _print(sym="ESZ2026"),  # separator-free but not an outright
+            _print(sym="ESZ36"),  # a year outside the contract window
+            _print(price="0"),
+            _print(size=0),
+        ],
+        ids=[
+            "not-a-target",
+            "spread",
+            "block",
+            "no-sym",
+            "unrecognized-sym",
+            "contract-out-of-window",
+            "zero-price",
+            "zero-size",
+        ],
+    )
+    def test_a_print_dropped_for_another_reason_adds_nothing(self, handler, payload):
+        handler._add_row(payload)
+
+        assert handler._batch == []
+        assert state.handler("futures_trades").bad_stamps == 0
+
+
 class TestFrontMonthSilentForAMinute:
     """Front month prints nothing in a minute while a back month does.
 

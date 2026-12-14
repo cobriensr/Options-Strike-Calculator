@@ -231,6 +231,74 @@ class TestTimestampGuard:
         assert row[col_idx["ts_minute"]] == datetime(2026, 5, 1, 19, 25, 0, tzinfo=UTC)
 
 
+@pytest.mark.usefixtures("clean_handler_state")
+class TestBadStampCount:
+    """A frame dropped for want of a usable ``timestamp`` adds 1 to ``bad_stamps``.
+
+    Every other rejection (ticker, expiry, strike) adds 0, and so does a frame
+    ``enqueue`` filters for another expiry: that is ``filtered``, not a bad stamp.
+    """
+
+    @pytest.mark.parametrize("bad", _IMPLAUSIBLE_STAMPS, ids=repr)
+    def test_an_implausible_timestamp_adds_one(self, handler, payload, bad):
+        payload["timestamp"] = bad
+
+        handler._add_row(payload)  # the path a frame takes
+
+        assert handler._batch == []
+        assert _metrics().bad_stamps == 1
+
+    def test_an_absent_timestamp_adds_one(self, handler, payload):
+        del payload["timestamp"]
+
+        handler._add_row(payload)
+
+        assert _metrics().bad_stamps == 1
+
+    def test_each_rejected_frame_adds_one(self, handler, payload):
+        del payload["timestamp"]
+        for _ in range(3):
+            handler._add_row(payload)
+
+        assert _metrics().bad_stamps == 3
+
+    def test_a_good_frame_adds_nothing(self, handler, payload):
+        handler._add_row(payload)
+
+        assert len(handler._batch) == 1
+        assert _metrics().bad_stamps == 0
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("ticker", None),
+            ("ticker", ""),
+            ("expiry", None),
+            ("expiry", "not-a-date"),
+            ("expiry", "2026-05-08"),  # a valid date that is not today
+            ("strike", None),
+        ],
+        ids=["no-ticker", "empty-ticker", "no-expiry", "bad-expiry", "not-today", "no-strike"],
+    )
+    def test_a_frame_rejected_for_another_reason_adds_nothing(self, handler, payload, field, value):
+        payload[field] = value
+
+        handler._add_row(payload)
+
+        assert handler._batch == []
+        assert _metrics().bad_stamps == 0
+
+    @pytest.mark.asyncio
+    async def test_a_frame_filtered_before_the_queue_adds_nothing(self, handler, payload):
+        payload["expiry"] = "2026-05-08"
+        del payload["timestamp"]  # its stamp is bad too, but enqueue never reads it
+
+        await handler.enqueue(payload)
+
+        assert _metrics().filtered == 1
+        assert _metrics().bad_stamps == 0
+
+
 class TestEmptyStringNumericQuirk:
     """UW emits ``""`` (empty string) on greek fields that aren't
     computable for the bar — see unusual-whales-websocket skill.

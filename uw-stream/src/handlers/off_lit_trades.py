@@ -58,6 +58,7 @@ from zoneinfo import ZoneInfo
 import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
+from state import state
 from utils import timestamps
 
 _TABLE = "dark_pool_prints"
@@ -159,6 +160,7 @@ class OffLitTradesHandler(Handler):
                 message="off_lit_trades missing, malformed or implausible executed_at",
                 extra={"symbol": symbol, "raw": payload.get("executed_at")},
             )
+            state.handler(self.name).bad_stamps += 1
             return None
 
         # 3. Session-hours filter (08:30-15:00 CT inclusive/exclusive)

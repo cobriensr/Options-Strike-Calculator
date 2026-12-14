@@ -29,6 +29,7 @@ from handlers.off_lit_trades import (
     _to_decimal,
     _to_int,
 )
+from state import state
 from utils import timestamps
 from utils.timestamps import MAX_FUTURE_SKEW_MS
 
@@ -289,6 +290,78 @@ class TestExecutedAtGuard:
         # row): the shared parser reads a string of digits as epoch ms. Pinned so
         # a change to the parser's contract shows up here.
         assert _parse_iso("1776868500000") == datetime(2026, 4, 22, 14, 35, 0, tzinfo=UTC)
+
+
+class TestBadStampCount:
+    """A print dropped for want of a usable ``executed_at`` adds 1 to ``bad_stamps``.
+
+    A print dropped by the symbol, session, ext-hours, contingent or price/size
+    filters adds 0: its stamp parsed.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _clean_state(self):
+        state.handlers.clear()
+        yield
+        state.handlers.clear()
+
+    @pytest.mark.parametrize("bad", [*_IMPLAUSIBLE_ISO, "not-an-iso-string", "", 5], ids=repr)
+    def test_an_unusable_executed_at_adds_one(self, handler, payload, bad):
+        payload["executed_at"] = bad
+
+        handler._add_row(payload)  # the path a frame takes
+
+        assert handler._batch == []
+        assert state.handler("off_lit_trades").bad_stamps == 1
+
+    def test_an_absent_executed_at_adds_one(self, handler, payload):
+        del payload["executed_at"]
+
+        handler._add_row(payload)
+
+        assert state.handler("off_lit_trades").bad_stamps == 1
+
+    def test_each_rejected_print_adds_one(self, handler, payload):
+        payload["executed_at"] = None
+        for _ in range(3):
+            handler._add_row(payload)
+
+        assert state.handler("off_lit_trades").bad_stamps == 3
+
+    def test_a_good_print_adds_nothing(self, handler, payload):
+        handler._add_row(payload)
+
+        assert len(handler._batch) == 1
+        assert state.handler("off_lit_trades").bad_stamps == 0
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("symbol", "AAPL"),
+            ("executed_at", "2026-04-22T12:00:00Z"),  # 07:00 CT, before the session
+            ("executed_at", "2026-04-22T21:00:00Z"),  # 16:00 CT, after it
+            ("ext_hour_sold_codes", "extended_hours_trade"),
+            ("sale_cond_codes", "contingent_trade"),
+            ("price", "0"),
+            ("size", 0),
+        ],
+        ids=[
+            "off-symbol",
+            "pre-session",
+            "post-session",
+            "ext-hours",
+            "contingent",
+            "zero-price",
+            "zero-size",
+        ],
+    )
+    def test_a_print_dropped_for_another_reason_adds_nothing(self, handler, payload, field, value):
+        payload[field] = value
+
+        handler._add_row(payload)
+
+        assert handler._batch == []
+        assert state.handler("off_lit_trades").bad_stamps == 0
 
 
 # ------------------------------------------------------------------

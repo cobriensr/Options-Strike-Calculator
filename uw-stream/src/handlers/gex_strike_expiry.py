@@ -200,6 +200,7 @@ class GexStrikeExpiryHandler(Handler):
                 message="gex_strike_expiry missing or implausible timestamp",
                 extra={"ticker": ticker, "raw_ts": payload.get("timestamp")},
             )
+            state.handler(self.name).bad_stamps += 1
             return None
 
         return (

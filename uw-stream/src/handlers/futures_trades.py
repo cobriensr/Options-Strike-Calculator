@@ -179,6 +179,7 @@ from db import is_transient_db_error
 from handlers.night_hold import NightHoldHandler
 from logger_setup import MALFORMED_PAYLOAD_LOG_INTERVAL_S, log, rate_limited_log
 from sentry_setup import capture_message
+from state import state
 from utils import timestamps
 
 _TABLE = "futures_bars"
@@ -528,6 +529,7 @@ class FuturesTradesHandler(NightHoldHandler):
                     "raw": repr(payload.get("executed_at"))[:80],
                 },
             )
+            state.handler(self.name).bad_stamps += 1
             return None
 
         # 3b. The print's session and its contract's one name. The session is
