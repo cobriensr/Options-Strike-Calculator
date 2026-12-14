@@ -69,6 +69,8 @@ type Reply =
   | { kind: 'sse'; events: SseEvent[] }
   /** Sends `events`, then destroys the socket mid-response. */
   | { kind: 'sse-drop'; events: SseEvent[] }
+  /** Destroys the socket before any status line or header goes out. */
+  | { kind: 'drop-before-response' }
   /** A 200 SSE stream whose one event carries data that is not JSON. */
   | { kind: 'sse-garbage' };
 
@@ -92,6 +94,10 @@ function respond(res: ServerResponse, reply: Reply | undefined): void {
         error: { type: 'api_error', message: 'test server: no queued reply' },
       }),
     );
+    return;
+  }
+  if (reply.kind === 'drop-before-response') {
+    res.destroy();
     return;
   }
   if (reply.kind === 'json') {
@@ -599,5 +605,27 @@ describe('runCachedAnthropicCall error handling over real HTTP', () => {
       FALLBACK,
       FALLBACK,
     ]);
+  });
+
+  it('does not retry the fallback model when its connection drops before any response', async () => {
+    replies.push(errorReply(529, 'overloaded_error'));
+    replies.push({ kind: 'drop-before-response' });
+
+    const err = await call({ fallbackModel: FALLBACK }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    // The shape on 1.17.0: an APIConnectionError with no HTTP status, whose
+    // cause is fetch's `TypeError: fetch failed` (the stream was cut mid-body
+    // in the test above, where the cause is `terminated`).
+    expect(err).toBeInstanceOf(Anthropic.APIConnectionError);
+    expect(err).not.toBeInstanceOf(Anthropic.APIConnectionTimeoutError);
+    const connErr = err as InstanceType<typeof Anthropic.APIConnectionError>;
+    expect(connErr.status).toBeUndefined();
+    expect(connErr.cause).toBeInstanceOf(TypeError);
+    expect((connErr.cause as TypeError).message).toBe('fetch failed');
+    // The primary call and the fallback call, and no retry of the fallback.
+    expect(requests).toHaveLength(2);
   });
 });

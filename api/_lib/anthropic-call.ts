@@ -22,6 +22,7 @@
 import Anthropic, { type ClientOptions } from '@anthropic-ai/sdk';
 import type { MessageParam } from '@anthropic-ai/sdk/resources/messages/messages.js';
 import logger from './logger.js';
+import { isBodyCutOff } from './response-body-cut.js';
 import { Sentry, metrics } from './sentry.js';
 
 /**
@@ -181,14 +182,20 @@ function isClientErrorThatWontRetry(err: unknown): boolean {
 /**
  * True when the streaming connection was dropped mid-response by undici
  * (Node's HTTP client) — e.g. `TypeError: terminated`, `SocketError:
- * other side closed`. These bubble up through the SDK as `Error` with
- * `message === 'terminated'` and a `.cause` that is a `SocketError`.
+ * other side closed`. The SDK surfaces it in one of two shapes:
+ *   - before 1.17.0, as an `AnthropicError` whose message is `terminated`
+ *     and whose `.cause` is undici's `TypeError` (the stream's `#handleError`
+ *     wraps any non-Anthropic error that way), with the `SocketError` one
+ *     level deeper;
+ *   - from 1.17.0, as an `APIConnectionError` ("Connection error.") whose
+ *     `.cause` is undici's `TypeError: terminated` (`isBodyCutOff`).
  * Worth one retry on the same model — the upstream just disconnected.
  */
 function isSocketTerminatedError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (err.message === 'terminated') return true;
   const cause = (err as { cause?: unknown }).cause;
+  if (isBodyCutOff(cause)) return true;
   if (
     cause instanceof Error &&
     (cause.name === 'SocketError' || cause.message === 'other side closed')

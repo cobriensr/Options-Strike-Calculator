@@ -249,6 +249,14 @@ describe('runCachedAnthropicCall', () => {
           cause: new Error('other side closed'),
         }),
       ],
+      // SDK 1.17.0 raises a stream cut mid-response as an APIConnectionError
+      // whose cause is undici's `TypeError: terminated`.
+      [
+        'an APIConnectionError caused by TypeError: terminated',
+        new Anthropic.APIConnectionError({
+          cause: new TypeError('terminated'),
+        }),
+      ],
     ])('retries the fallback model once after %s', async (_name, err) => {
       const { client, stream } = clientFailing(err);
 
@@ -277,6 +285,16 @@ describe('runCachedAnthropicCall', () => {
           cause: 'other side closed',
         }),
       ],
+      [
+        'an APIConnectionError whose request never got a response',
+        new Anthropic.APIConnectionError({
+          cause: new TypeError('fetch failed'),
+        }),
+      ],
+      [
+        'an APIConnectionTimeoutError',
+        new Anthropic.APIConnectionTimeoutError(),
+      ],
     ])('rethrows %s without a second fallback call', async (_name, err) => {
       const { client, stream } = clientFailing(err);
 
@@ -287,6 +305,33 @@ describe('runCachedAnthropicCall', () => {
         expect.anything(),
         'Anthropic fallback stream terminated mid-response — retrying once',
       );
+    });
+
+    it('retries once only: rethrows the second cut without a third fallback call', async () => {
+      const cut = () =>
+        new Anthropic.APIConnectionError({
+          cause: new TypeError('terminated'),
+        });
+      const firstCut = cut();
+      const secondCut = cut();
+      const client = makeClient([
+        () => {
+          throw new Error('Overloaded');
+        },
+        () => {
+          throw firstCut;
+        },
+        () => {
+          throw secondCut;
+        },
+        OK,
+      ]);
+      const stream = vi.spyOn(client.messages, 'stream');
+
+      await expect(run(client)).rejects.toBe(secondCut);
+
+      // The primary call, the fallback, and one retry: never a fourth.
+      expect(stream).toHaveBeenCalledTimes(3);
     });
   });
 

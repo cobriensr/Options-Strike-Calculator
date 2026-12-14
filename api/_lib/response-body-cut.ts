@@ -4,7 +4,9 @@
  * base class the retry check matches (`ResponseBodyCutError`). Two vendors
  * extend it: `UwBodyReadError` (`uw-fetch.ts`, `readUwBody`) and
  * `GexbotBodyReadError` (`gexbot-client.ts`, `gexbotFetch`); `withRetry`
- * (`uw-fetch.ts`, `classifyRetryDelay`) retries on it.
+ * (`uw-fetch.ts`, `classifyRetryDelay`) retries on it. A third consumer uses
+ * the predicate alone: `isSocketTerminatedError` (`anthropic-call.ts`) tests
+ * the `cause` of an SDK `APIConnectionError` with it.
  *
  * A leaf module with no imports: `gexbot-client.ts` extends the class at module
  * load, and importing it from `uw-fetch.ts` would also load `uw-rate-limit.ts`
@@ -21,9 +23,13 @@
  * `UND_ERR_SOCKET`). Any other rejection, such as a `SyntaxError` from
  * malformed JSON or the timeout `DOMException`, is not it.
  *
- * Use it only around a read of an idempotent GET's body, and convert a match
- * to a `ResponseBodyCutError`: a bare `terminated` is not retryable in general
- * (see `classifyRetryDelay`). `readUwBody` and `gexbotFetch` do this.
+ * Use it only where repeating the request is safe. Around a read of an
+ * idempotent GET's body, convert a match to a `ResponseBodyCutError`: a bare
+ * `terminated` is not retryable in general (see `classifyRetryDelay`).
+ * `readUwBody` and `gexbotFetch` do this. `isSocketTerminatedError`
+ * (`anthropic-call.ts`) is the one other consumer: it checks the `cause` of an
+ * SDK `APIConnectionError` and retries a cut streamed generation once. That is
+ * safe because a generation writes nothing.
  */
 export function isBodyCutOff(err: unknown): err is TypeError {
   return err instanceof TypeError && err.message === 'terminated';
