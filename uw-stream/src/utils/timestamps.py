@@ -1,4 +1,9 @@
-"""Epoch-ms / ISO-8601 timestamp parsing shared by the futures handlers.
+"""Epoch-ms / ISO-8601 timestamp parsing shared by the uw-stream handlers.
+
+Callers: the futures_trades, futures_blocks, periscope, flow_alerts and
+net_flow handlers. The first two are the reason it exists and the examples
+below are theirs; flow_alerts and net_flow use it so that an epoch of 0, a
+negative or a non-finite value cannot land as a 1970 row (or raise) there.
 
 UW's futures channels stamp times as epoch MILLISECONDS (int), verified
 against the live ``futures_trades`` feed on 2026-09-08 (1788847011311
