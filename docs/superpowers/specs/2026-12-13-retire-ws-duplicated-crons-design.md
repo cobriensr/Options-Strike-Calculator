@@ -18,14 +18,14 @@ The cron audit of 2026-12-13 found six crons whose data uw-stream already writes
 
 ## Scope
 
-| Cron | Today's schedule (UTC) | This spec |
-|---|---|---|
-| `fetch-gex-strike-expiry-etfs` | every minute, 13–21 | Phase 1: delete |
-| `fetch-flow-alerts` | every minute, 13–21 | Phase 2: delete; its one reader moves to `ws_flow_alerts` |
-| `fetch-net-flow` | `1,6,…,56`, 13–21 | Phase 3: SPY and QQQ move to a uw-stream rollup. Phase 4: SPX moves too if `net_flow:SPX` passes its check; otherwise the cron stays, SPX only |
-| `fetch-strike-trade-volume` | every minute, 13–21 | Phase 5: delete; a uw-stream rollup fills the table after each close |
-| `fetch-strike-exposure` | `3,8,…,58`, 13–21 | Parked |
-| `fetch-gex-0dte` | every minute | Parked |
+| Cron                           | Today's schedule (UTC) | This spec                                                                                                                                      |
+| ------------------------------ | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fetch-gex-strike-expiry-etfs` | every minute, 13–21    | Phase 1: delete                                                                                                                                |
+| `fetch-flow-alerts`            | every minute, 13–21    | Phase 2: delete; its one reader moves to `ws_flow_alerts`                                                                                      |
+| `fetch-net-flow`               | `1,6,…,56`, 13–21      | Phase 3: SPY and QQQ move to a uw-stream rollup. Phase 4: SPX moves too if `net_flow:SPX` passes its check; otherwise the cron stays, SPX only |
+| `fetch-strike-trade-volume`    | every minute, 13–21    | Phase 5: delete; a uw-stream rollup fills the table after each close                                                                           |
+| `fetch-strike-exposure`        | `3,8,…,58`, 13–21      | Parked                                                                                                                                         |
+| `fetch-gex-0dte`               | every minute           | Parked                                                                                                                                         |
 
 **Also in scope (owner, 2026-12-13):** the ticker-label bugs in the websocket table readers. See "Ticker labels in the websocket tables" (Phase 1a).
 
@@ -40,18 +40,18 @@ The cron audit of 2026-12-13 found six crons whose data uw-stream already writes
 
 These were measured with read-only SQL against production on 2026-12-13, for the 12-11 session unless a row says otherwise.
 
-| Check | Result |
-|---|---|
-| `ws_gex_strike_expiry`: who writes SPY, QQQ, NDX rows | 91% of SPY rows, 94% of QQQ and 92% of NDX have the websocket payload shape (key `call_gamma_ask_vol`). The rest have the REST shape (`call_gamma_ask`), written by `fetch-gex-strike-expiry-etfs` |
-| Websocket coverage of the same-day expiry (SPY, QQQ, NDX, SPX) | All 390 regular-session minutes, for each of the four |
-| Strikes per minute in websocket rows (p10 / p50 / p90) | SPX 67 / 118 / 333 of 336; SPY 20 / 46 / 181 of 189; QQQ 26 / 230 / 251 of 255. UW sends only the strikes that changed |
-| Delta in websocket `gex_strike_expiry` frames | `raw_payload` carries the `call_delta_oi` and `put_delta_oi` keys, but the value is 0 on every websocket row (about 400k rows across SPX, SPY, QQQ and NDX). REST-shaped rows have real delta |
-| Ticker label of websocket SPX rows in `ws_gex_strike_expiry` | 99,987 rows labeled `SPX`, none labeled `SPXW` |
-| `flow_alerts` (REST) vs `ws_flow_alerts`, 12-08 to 12-12 | REST 5,152 rows; websocket SPXW 0–1 DTE 5,183. 5,149 (99.9%) of the REST alerts match a websocket alert on the same contract within 120 s. The websocket `created_at` is earlier: median 7.7 s (p10 9.5 s, p90 0.2 s) |
-| `ws_flow_alerts.underlying_price` for SPXW | NULL on all 5,183 rows |
-| `flow_data` net flow vs the websocket running sum | `spy_flow` correlation 0.9946 and `qqq_flow` 0.9980 against the `ws_net_flow_per_ticker` running sum at each label. End-of-day sums agree to within 0.4% (SPY, QQQ) |
-| `spx_flow` vs websocket `net_flow:SPXW` | Correlation 0.0076. End of day: REST −11.46M, websocket +28.23M. They measure different things, and production subscribes no `net_flow:SPX` channel. The `ws_net_flow_per_ticker.ticker` value this query filtered on wasn't recorded; 0d re-checks it |
-| `strike_trade_volume` (REST) vs `ws_option_trades`, SPY | Over the same strikes and sides, REST totals are 24% of the websocket 0DTE volume and 17% of the all-expiry volume (correlation 0.75 and 0.80). REST rows sit 23–45 s into their minute (p10–p90), with at most 2 rows per strike, side and minute |
+| Check                                                          | Result                                                                                                                                                                                                                                                 |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ws_gex_strike_expiry`: who writes SPY, QQQ, NDX rows          | 91% of SPY rows, 94% of QQQ and 92% of NDX have the websocket payload shape (key `call_gamma_ask_vol`). The rest have the REST shape (`call_gamma_ask`), written by `fetch-gex-strike-expiry-etfs`                                                     |
+| Websocket coverage of the same-day expiry (SPY, QQQ, NDX, SPX) | All 390 regular-session minutes, for each of the four                                                                                                                                                                                                  |
+| Strikes per minute in websocket rows (p10 / p50 / p90)         | SPX 67 / 118 / 333 of 336; SPY 20 / 46 / 181 of 189; QQQ 26 / 230 / 251 of 255. UW sends only the strikes that changed                                                                                                                                 |
+| Delta in websocket `gex_strike_expiry` frames                  | `raw_payload` carries the `call_delta_oi` and `put_delta_oi` keys, but the value is 0 on every websocket row (about 400k rows across SPX, SPY, QQQ and NDX). REST-shaped rows have real delta                                                          |
+| Ticker label of websocket SPX rows in `ws_gex_strike_expiry`   | 99,987 rows labeled `SPX`, none labeled `SPXW`                                                                                                                                                                                                         |
+| `flow_alerts` (REST) vs `ws_flow_alerts`, 12-08 to 12-12       | REST 5,152 rows; websocket SPXW 0–1 DTE 5,183. 5,149 (99.9%) of the REST alerts match a websocket alert on the same contract within 120 s. The websocket `created_at` is earlier: median 7.7 s (p10 9.5 s, p90 0.2 s)                                  |
+| `ws_flow_alerts.underlying_price` for SPXW                     | NULL on all 5,183 rows                                                                                                                                                                                                                                 |
+| `flow_data` net flow vs the websocket running sum              | `spy_flow` correlation 0.9946 and `qqq_flow` 0.9980 against the `ws_net_flow_per_ticker` running sum at each label. End-of-day sums agree to within 0.4% (SPY, QQQ)                                                                                    |
+| `spx_flow` vs websocket `net_flow:SPXW`                        | Correlation 0.0076. End of day: REST −11.46M, websocket +28.23M. They measure different things, and production subscribes no `net_flow:SPX` channel. The `ws_net_flow_per_ticker.ticker` value this query filtered on wasn't recorded; 0d re-checks it |
+| `strike_trade_volume` (REST) vs `ws_option_trades`, SPY        | Over the same strikes and sides, REST totals are 24% of the websocket 0DTE volume and 17% of the all-expiry volume (correlation 0.75 and 0.80). REST rows sit 23–45 s into their minute (p10–p90), with at most 2 rows per strike, side and minute     |
 
 The `net_flow` values were already shown to be per-tick deltas, not running totals (migration #121's description; the SQL sums above).
 
@@ -381,52 +381,52 @@ Gate: the 0e `EXPLAIN ANALYZE` is under `TRADE_VOLUME_STATEMENT_BAR`, and the ow
 
 ## Files by phase
 
-| Phase | Create | Modify | Delete |
-|---|---|---|---|
-| 0 | `docs/tmp/retire-ws-crons/*.sql` | this spec (Verification log) | — |
-| 1a | — | `api/_lib/db-gex-strike-expiry.ts` and its tests, `api/_lib/db-greek-heatmap.ts` and its tests, `src/components/StrikeBattleMap/index.tsx` and its test, the `zero-gamma-tickers.ts` header comment | — |
-| 1b | — | `api/_lib/cron-schedules.ts`, `api/__tests__/cron-schedules.test.ts`, `vercel.json`, `api/_lib/cron-helpers.ts`, `api/__tests__/api-helpers.test.ts`, the `cron-helpers-gexbot-live.test.ts` comment, other comments, `docs/ARCHITECTURE.md`; `api/_lib/db-gex-strike-expiry.ts` only if 0c calls for the widened window | `api/cron/fetch-gex-strike-expiry-etfs.ts`, its test |
-| 2a | — | `uw-stream/src/handlers/flow_alerts.py`, `uw-stream/src/handlers/net_flow.py`, their tests | — |
-| 2b | — | `api/_lib/uw-deltas.ts`, `api/__tests__/uw-deltas.test.ts`, `api/_lib/analyze-context.ts` (header text), `api/journal/status.ts`, `api/_lib/cron-schedules.ts`, `vercel.json`, comments | `api/cron/fetch-flow-alerts.ts`, its test |
-| 3a | `uw-stream/src/rollups.py`, `uw-stream/tests/test_rollups.py` | `uw-stream/src/main.py`, `uw-stream/tests/test_main.py`, `uw-stream/src/health.py`, `uw-stream/src/pipeline_stats.py`, `uw-stream/README.md` | — |
-| 3b | — | `api/cron/fetch-net-flow.ts` and its test, `scripts/backfill-netflow.mjs`, `scripts/_lib/flow-data-backfill.mjs` and its test | — |
-| 4a | — | Railway `WS_CHANNELS`, `uw-stream/tests/test_channel_shards.py`, `uw-stream/README.md` | — |
-| 4b | — | `uw-stream/src/rollups.py` and its tests, `scripts/_lib/flow-data-backfill.mjs` and its test, `api/_lib/cron-schedules.ts`, `vercel.json`, docs | `api/cron/fetch-net-flow.ts`, its test |
-| 5a | — | `uw-stream/src/rollups.py` and its tests, `uw-stream/README.md` | — |
-| 5b | — | `api/strike-trade-volume.ts`, `api/_lib/cron-schedules.ts`, `vercel.json`, comments | `api/cron/fetch-strike-trade-volume.ts`, its test |
+| Phase | Create                                                        | Modify                                                                                                                                                                                                                                                                                                                   | Delete                                               |
+| ----- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------- |
+| 0     | `docs/tmp/retire-ws-crons/*.sql`                              | this spec (Verification log)                                                                                                                                                                                                                                                                                             | —                                                    |
+| 1a    | —                                                             | `api/_lib/db-gex-strike-expiry.ts` and its tests, `api/_lib/db-greek-heatmap.ts` and its tests, `src/components/StrikeBattleMap/index.tsx` and its test, the `zero-gamma-tickers.ts` header comment                                                                                                                      | —                                                    |
+| 1b    | —                                                             | `api/_lib/cron-schedules.ts`, `api/__tests__/cron-schedules.test.ts`, `vercel.json`, `api/_lib/cron-helpers.ts`, `api/__tests__/api-helpers.test.ts`, the `cron-helpers-gexbot-live.test.ts` comment, other comments, `docs/ARCHITECTURE.md`; `api/_lib/db-gex-strike-expiry.ts` only if 0c calls for the widened window | `api/cron/fetch-gex-strike-expiry-etfs.ts`, its test |
+| 2a    | —                                                             | `uw-stream/src/handlers/flow_alerts.py`, `uw-stream/src/handlers/net_flow.py`, their tests                                                                                                                                                                                                                               | —                                                    |
+| 2b    | —                                                             | `api/_lib/uw-deltas.ts`, `api/__tests__/uw-deltas.test.ts`, `api/_lib/analyze-context.ts` (header text), `api/journal/status.ts`, `api/_lib/cron-schedules.ts`, `vercel.json`, comments                                                                                                                                  | `api/cron/fetch-flow-alerts.ts`, its test            |
+| 3a    | `uw-stream/src/rollups.py`, `uw-stream/tests/test_rollups.py` | `uw-stream/src/main.py`, `uw-stream/tests/test_main.py`, `uw-stream/src/health.py`, `uw-stream/src/pipeline_stats.py`, `uw-stream/README.md`                                                                                                                                                                             | —                                                    |
+| 3b    | —                                                             | `api/cron/fetch-net-flow.ts` and its test, `scripts/backfill-netflow.mjs`, `scripts/_lib/flow-data-backfill.mjs` and its test                                                                                                                                                                                            | —                                                    |
+| 4a    | —                                                             | Railway `WS_CHANNELS`, `uw-stream/tests/test_channel_shards.py`, `uw-stream/README.md`                                                                                                                                                                                                                                   | —                                                    |
+| 4b    | —                                                             | `uw-stream/src/rollups.py` and its tests, `scripts/_lib/flow-data-backfill.mjs` and its test, `api/_lib/cron-schedules.ts`, `vercel.json`, docs                                                                                                                                                                          | `api/cron/fetch-net-flow.ts`, its test               |
+| 5a    | —                                                             | `uw-stream/src/rollups.py` and its tests, `uw-stream/README.md`                                                                                                                                                                                                                                                          | —                                                    |
+| 5b    | —                                                             | `api/strike-trade-volume.ts`, `api/_lib/cron-schedules.ts`, `vercel.json`, comments                                                                                                                                                                                                                                      | `api/cron/fetch-strike-trade-volume.ts`, its test    |
 
 No phase adds a migration or an env var. Phase 4a changes the value of an existing one.
 
 ## Data dependencies
 
-| Table | Role here | Retention |
-|---|---|---|
-| `ws_gex_strike_expiry` (#111) | Phase 1 readers; already the etfs cron's target | Current session only (`cleanup-ws-gex-strike-expiry`) |
-| `ws_flow_alerts` (#108) | Phase 2 reader's new source | No cleanup job |
-| `ws_net_flow_per_ticker` (#121) | Phase 3/4 rollup input | No cleanup job, so Phase 0a has history |
-| `net_flow_per_ticker_history` | Phase 0a second reference (REST per-minute, SPY, QQQ, SPXW) | — |
-| `ws_option_trades` (#109) | Phase 5 rollup input | `WS_OPTION_TRADES_RETENTION_DAYS` = 2 (until ET midnight 3 calendar days later) |
-| `flow_data` | Phase 3/4 rollup target; readers unchanged | — |
-| `strike_trade_volume` (#87) | Phase 5 rollup target; keys `uniq_strike_trade_volume_key (ticker, strike, side, ts)` and `idx_strike_trade_volume_ticker_ts (ticker, ts DESC)` | None |
-| `flow_alerts` (#59) | Frozen history after Phase 2 | — |
+| Table                           | Role here                                                                                                                                       | Retention                                                                       |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `ws_gex_strike_expiry` (#111)   | Phase 1 readers; already the etfs cron's target                                                                                                 | Current session only (`cleanup-ws-gex-strike-expiry`)                           |
+| `ws_flow_alerts` (#108)         | Phase 2 reader's new source                                                                                                                     | No cleanup job                                                                  |
+| `ws_net_flow_per_ticker` (#121) | Phase 3/4 rollup input                                                                                                                          | No cleanup job, so Phase 0a has history                                         |
+| `net_flow_per_ticker_history`   | Phase 0a second reference (REST per-minute, SPY, QQQ, SPXW)                                                                                     | —                                                                               |
+| `ws_option_trades` (#109)       | Phase 5 rollup input                                                                                                                            | `WS_OPTION_TRADES_RETENTION_DAYS` = 2 (until ET midnight 3 calendar days later) |
+| `flow_data`                     | Phase 3/4 rollup target; readers unchanged                                                                                                      | —                                                                               |
+| `strike_trade_volume` (#87)     | Phase 5 rollup target; keys `uniq_strike_trade_volume_key (ticker, strike, side, ts)` and `idx_strike_trade_volume_ticker_ts (ticker, ts DESC)` | None                                                                            |
+| `flow_alerts` (#59)             | Frozen history after Phase 2                                                                                                                    | —                                                                               |
 
 ## Thresholds and constants
 
-| Name | Value | Used for |
-|---|---|---|
-| Net-flow gate (0a, 4b) | Every session: correlation ≥ 0.99 for ncp and for npp; sign of ncp and sign of ncp − npp agree on ≥ 97% of labels whose REST ncp is at least 1% of that session's largest absolute ncp; the websocket has ≥ 99% of the REST labels | Phases 3 and 4 |
-| Flow-alerts gate (0b) | `classifyWhaleFlow` result equal at ≥ 98% of checkpoints; call and put premium each within 2% at the 15:00 CT checkpoint on every session | Phase 2 |
-| GEX gate (0c) | Websocket rows on ≥ 385 of 390 regular-session minutes for SPY, QQQ and NDX same-day, on each of 3 sessions; median receive lag < 120 s; across the REST/websocket row pairs, correlation ≥ 0.99 for gamma OI and ≥ 0.95 for ask and bid volume | Phase 1b |
-| `QUIET_STRIKE_DROP_MAX` | 2% of minutes | Whether Phase 1b widens the latest-row window |
-| `SETTLE_S` | 5 s past the cutoff, in stream time, unless 0a's out-of-order count needs more | Net-flow readiness (a) |
-| `MAX_WAIT_S` | 180 s past the cutoff, in wall time | Net-flow readiness (b) |
-| `STALE_TICK_S` | 120 s | Net-flow stale alarm, from `open + STALE_TICK_S` to the close |
-| `BEHIND_S` | 600 s (two labels) | Net-flow falling-behind alarm, from the first label's due time to the close |
-| `ROLLUP_STUCK_S` | 900 s | Heartbeat warning for a pass that should be running |
-| `TRADE_VOLUME_STATEMENT_BAR` | 10 s per statement | Phase 5 gate (a third of `command_timeout`) |
-| `TRADE_VOLUME_ROWS_PER_DAY_ASK` | 500,000 | Above it, the owner decides before Phase 5 |
-| First-day trade-volume check | Row count within ±25% of 0e per label ticker | Phase 5 |
-| `$cutoff`, `$session_start` | Picked in 0a | Net-flow rollup |
+| Name                            | Value                                                                                                                                                                                                                                           | Used for                                                                    |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Net-flow gate (0a, 4b)          | Every session: correlation ≥ 0.99 for ncp and for npp; sign of ncp and sign of ncp − npp agree on ≥ 97% of labels whose REST ncp is at least 1% of that session's largest absolute ncp; the websocket has ≥ 99% of the REST labels              | Phases 3 and 4                                                              |
+| Flow-alerts gate (0b)           | `classifyWhaleFlow` result equal at ≥ 98% of checkpoints; call and put premium each within 2% at the 15:00 CT checkpoint on every session                                                                                                       | Phase 2                                                                     |
+| GEX gate (0c)                   | Websocket rows on ≥ 385 of 390 regular-session minutes for SPY, QQQ and NDX same-day, on each of 3 sessions; median receive lag < 120 s; across the REST/websocket row pairs, correlation ≥ 0.99 for gamma OI and ≥ 0.95 for ask and bid volume | Phase 1b                                                                    |
+| `QUIET_STRIKE_DROP_MAX`         | 2% of minutes                                                                                                                                                                                                                                   | Whether Phase 1b widens the latest-row window                               |
+| `SETTLE_S`                      | 5 s past the cutoff, in stream time, unless 0a's out-of-order count needs more                                                                                                                                                                  | Net-flow readiness (a)                                                      |
+| `MAX_WAIT_S`                    | 180 s past the cutoff, in wall time                                                                                                                                                                                                             | Net-flow readiness (b)                                                      |
+| `STALE_TICK_S`                  | 120 s                                                                                                                                                                                                                                           | Net-flow stale alarm, from `open + STALE_TICK_S` to the close               |
+| `BEHIND_S`                      | 600 s (two labels)                                                                                                                                                                                                                              | Net-flow falling-behind alarm, from the first label's due time to the close |
+| `ROLLUP_STUCK_S`                | 900 s                                                                                                                                                                                                                                           | Heartbeat warning for a pass that should be running                         |
+| `TRADE_VOLUME_STATEMENT_BAR`    | 10 s per statement                                                                                                                                                                                                                              | Phase 5 gate (a third of `command_timeout`)                                 |
+| `TRADE_VOLUME_ROWS_PER_DAY_ASK` | 500,000                                                                                                                                                                                                                                         | Above it, the owner decides before Phase 5                                  |
+| First-day trade-volume check    | Row count within ±25% of 0e per label ticker                                                                                                                                                                                                    | Phase 5                                                                     |
+| `$cutoff`, `$session_start`     | Picked in 0a                                                                                                                                                                                                                                    | Net-flow rollup                                                             |
 
 The numeric gates are first picks. If a check misses by a little, it comes back to the owner with the numbers. The threshold is not loosened quietly. If 0a's landing-lag or out-of-order measurements go beyond `SETTLE_S` or `MAX_WAIT_S`, those two are raised in the spec before Phase 3 builds.
 
@@ -507,29 +507,29 @@ These stay on REST until the delta question is settled. What a later spec has to
 
 Claims this spec rests on, and how each was checked.
 
-| Claim | Status |
-|---|---|
-| Websocket delta is 0; REST-shaped rows carry delta | Measured (prod SQL, 2026-12-13) |
-| REST share of `ws_gex_strike_expiry` rows; websocket minute coverage; sparse frames | Measured (prod SQL, 2026-12-13) |
-| `_ms_epoch_to_dt(0)` returns 1970-01-01 and is stored as `created_at`; no test covers it | Confirmed (verifier, with a probe of the function's logic) |
-| `fetch-strike-trade-volume` keeps only the newest bucket per strike and never updates it | Confirmed in code (verifier). Whether UW's newest bucket is still filling: unchecked (UW behavior) |
-| `resolveStoredExpiry` sends NDX to the monthly expiry, which only the etfs cron writes; the uw-stream handler admits only today's expiry | Confirmed (verifier), plus the third-Friday gap |
-| Live `flow_data` label L holds the total through about L+1 min | Confirmed for the steady state (verifier); exceptions in Design |
-| `resolveStoredTicker` SPX → SPXW mismatches stored `SPX` rows | Confirmed: code path (verifier), data (prod SQL, 12-11) |
-| `formatPriorDayFlowForClaude` picks the latest row by `created_at` | Read this session (`DISTINCT ON (source) … ORDER BY source, created_at DESC`); spec review 1 agreed |
-| Rows land 24–44 s late at :x0/:x5 | From `pipeline_stats.py` and the 11-13 diagnostics spec (spec review 1); re-measured in 0a |
-| `strike_trade_volume` has a `(ticker, ts DESC)` index | Read this session (migration #87, `idx_strike_trade_volume_ticker_ts`). Spec review 1 said it had none |
-| `StrikeBattleMap` takes spot from the lowest strike's row, up to 35 min older than the newest | Confirmed in code (verifier, 2026-12-13). Production frequency unmeasured |
-| Only `findMiddayRow` (market_tide only) and the prior-day `DISTINCT ON` read `flow_data.created_at`, so setting it to `L + $cutoff` breaks no reader | Grep of `FROM flow_data` across `api/`, `scripts/`, `ml/src/` (2026-12-13) |
-| `spy_flow`, `qqq_flow`, `spx_flow` are not in `flow_data_revisions` | Read in that migration's description (2026-12-13) |
-| All 17 `STRIKE_IV_TICKERS` are in uw-stream's `_LOTTERY_TICKERS` | Read `uw-stream/src/config.py` (2026-12-13) |
-| `ws_option_trades` has `canceled` and `ws_option_trades_ticker_executed_idx`; the cleanup cutoff is ET midnight of today − N days | Read migration #109 and `CUTOFF_SQL` (2026-12-13) |
-| The net-flow handler flushes in order | `flush_concurrency` defaults to 1 (`uw-stream/src/handlers/base.py`). Whether UW sends ticks in `ts` order: measured in 0a |
-| `isFuturesRthCt`'s only production caller is the etfs cron | Grep across `api/`, `src/`, `scripts/` (2026-12-13) |
-| `sentry_setup.capture_message` groups by template when given `params` | Read its docstring (2026-12-13) |
-| The "UW Deltas" header is built outside the cached system block | Read `api/_lib/analyze-context.ts` (2026-12-13) |
-| `/api/gex-strike-expiry`'s only `src/` caller is `StrikeBattleMap` (SPY, QQQ); the GEX Landscape reads `/api/gex-landscape` | Grep of `src/`, `scripts/`, `ml/src/`, `nightly/`, `sidecar/` (2026-12-13). Corrects an earlier draft |
-| `getGreekHeatmapSnapshot`'s today branch binds the panel ticker unchanged, and the panel offers `SPXW` | Read `api/_lib/db-greek-heatmap.ts` and `api/_lib/validation/greek-heatmap.ts` (2026-12-13); verifier, 2026-12-13 |
-| `net_flow.py` rejects a tick with no parsable `ts` through a rate-limited log | Read `NetFlowHandler._transform` (2026-12-13) |
-| Stored ticker on SPXW flow alerts and on `net_flow:SPXW` ticks; stored labels of the NDXP and RUTW channels | Unchecked until 0b, 0d and 0f |
-| Whether UW accepts `net_flow:SPX`; whether `option_trades:SPXW` carries SPX-root trades | Unchecked until 4a and 0e |
+| Claim                                                                                                                                                | Status                                                                                                                     |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Websocket delta is 0; REST-shaped rows carry delta                                                                                                   | Measured (prod SQL, 2026-12-13)                                                                                            |
+| REST share of `ws_gex_strike_expiry` rows; websocket minute coverage; sparse frames                                                                  | Measured (prod SQL, 2026-12-13)                                                                                            |
+| `_ms_epoch_to_dt(0)` returns 1970-01-01 and is stored as `created_at`; no test covers it                                                             | Confirmed (verifier, with a probe of the function's logic)                                                                 |
+| `fetch-strike-trade-volume` keeps only the newest bucket per strike and never updates it                                                             | Confirmed in code (verifier). Whether UW's newest bucket is still filling: unchecked (UW behavior)                         |
+| `resolveStoredExpiry` sends NDX to the monthly expiry, which only the etfs cron writes; the uw-stream handler admits only today's expiry             | Confirmed (verifier), plus the third-Friday gap                                                                            |
+| Live `flow_data` label L holds the total through about L+1 min                                                                                       | Confirmed for the steady state (verifier); exceptions in Design                                                            |
+| `resolveStoredTicker` SPX → SPXW mismatches stored `SPX` rows                                                                                        | Confirmed: code path (verifier), data (prod SQL, 12-11)                                                                    |
+| `formatPriorDayFlowForClaude` picks the latest row by `created_at`                                                                                   | Read this session (`DISTINCT ON (source) … ORDER BY source, created_at DESC`); spec review 1 agreed                        |
+| Rows land 24–44 s late at :x0/:x5                                                                                                                    | From `pipeline_stats.py` and the 11-13 diagnostics spec (spec review 1); re-measured in 0a                                 |
+| `strike_trade_volume` has a `(ticker, ts DESC)` index                                                                                                | Read this session (migration #87, `idx_strike_trade_volume_ticker_ts`). Spec review 1 said it had none                     |
+| `StrikeBattleMap` takes spot from the lowest strike's row, up to 35 min older than the newest                                                        | Confirmed in code (verifier, 2026-12-13). Production frequency unmeasured                                                  |
+| Only `findMiddayRow` (market_tide only) and the prior-day `DISTINCT ON` read `flow_data.created_at`, so setting it to `L + $cutoff` breaks no reader | Grep of `FROM flow_data` across `api/`, `scripts/`, `ml/src/` (2026-12-13)                                                 |
+| `spy_flow`, `qqq_flow`, `spx_flow` are not in `flow_data_revisions`                                                                                  | Read in that migration's description (2026-12-13)                                                                          |
+| All 17 `STRIKE_IV_TICKERS` are in uw-stream's `_LOTTERY_TICKERS`                                                                                     | Read `uw-stream/src/config.py` (2026-12-13)                                                                                |
+| `ws_option_trades` has `canceled` and `ws_option_trades_ticker_executed_idx`; the cleanup cutoff is ET midnight of today − N days                    | Read migration #109 and `CUTOFF_SQL` (2026-12-13)                                                                          |
+| The net-flow handler flushes in order                                                                                                                | `flush_concurrency` defaults to 1 (`uw-stream/src/handlers/base.py`). Whether UW sends ticks in `ts` order: measured in 0a |
+| `isFuturesRthCt`'s only production caller is the etfs cron                                                                                           | Grep across `api/`, `src/`, `scripts/` (2026-12-13)                                                                        |
+| `sentry_setup.capture_message` groups by template when given `params`                                                                                | Read its docstring (2026-12-13)                                                                                            |
+| The "UW Deltas" header is built outside the cached system block                                                                                      | Read `api/_lib/analyze-context.ts` (2026-12-13)                                                                            |
+| `/api/gex-strike-expiry`'s only `src/` caller is `StrikeBattleMap` (SPY, QQQ); the GEX Landscape reads `/api/gex-landscape`                          | Grep of `src/`, `scripts/`, `ml/src/`, `nightly/`, `sidecar/` (2026-12-13). Corrects an earlier draft                      |
+| `getGreekHeatmapSnapshot`'s today branch binds the panel ticker unchanged, and the panel offers `SPXW`                                               | Read `api/_lib/db-greek-heatmap.ts` and `api/_lib/validation/greek-heatmap.ts` (2026-12-13); verifier, 2026-12-13          |
+| `net_flow.py` rejects a tick with no parsable `ts` through a rate-limited log                                                                        | Read `NetFlowHandler._transform` (2026-12-13)                                                                              |
+| Stored ticker on SPXW flow alerts and on `net_flow:SPXW` ticks; stored labels of the NDXP and RUTW channels                                          | Unchecked until 0b, 0d and 0f                                                                                              |
+| Whether UW accepts `net_flow:SPX`; whether `option_trades:SPXW` carries SPX-root trades                                                              | Unchecked until 4a and 0e                                                                                                  |
