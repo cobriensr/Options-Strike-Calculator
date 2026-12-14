@@ -168,6 +168,10 @@ describe('fetch-greek-flow-etf handler', () => {
     mockSql.mockResolvedValue([{ was_insert: true }]);
   });
 
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   // ── Guard delegation ───────────────────────────────────────
 
   it('exits early without fetching when cronGuard returns null', async () => {
@@ -261,6 +265,9 @@ describe('fetch-greek-flow-etf handler', () => {
   // ── Missing API key ───────────────────────────────────────
 
   it('returns 500 when UW_API_KEY is not set', async () => {
+    // The real cronGuard answers this 500 only after the bearer matches, and
+    // the wrapper files cron-guard-failed only for an authenticated request.
+    vi.stubEnv('CRON_SECRET', 'test-secret');
     mockCronGuard.mockImplementation((_req, res) => {
       res.status(500).json({ error: 'UW_API_KEY not configured' });
       return null;

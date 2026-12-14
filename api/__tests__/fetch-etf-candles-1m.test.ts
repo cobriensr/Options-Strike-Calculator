@@ -176,6 +176,7 @@ describe('fetch-etf-candles-1m handler', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
   });
 
   // ── Guard delegation ───────────────────────────────────────
@@ -270,6 +271,9 @@ describe('fetch-etf-candles-1m handler', () => {
   // ── Missing API key ───────────────────────────────────────
 
   it('returns 500 when UW_API_KEY is not set', async () => {
+    // The real cronGuard answers this 500 only after the bearer matches, and
+    // the wrapper files cron-guard-failed only for an authenticated request.
+    vi.stubEnv('CRON_SECRET', 'test-secret');
     mockCronGuard.mockImplementation((_req, res) => {
       res.status(500).json({ error: 'UW_API_KEY not configured' });
       return null;
