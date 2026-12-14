@@ -152,3 +152,23 @@ def test_net_flow_implausible_time_is_rejected(handler, payload, bad):
 
     kinds = [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
     assert kinds == ["missing_time"]
+
+
+def test_net_flow_offset_aware_iso_time_is_accepted(handler, payload, col_idx):
+    # 14:00:00 at -05:00 is the fixture's 19:00:00Z.
+    payload["time"] = "2026-05-01T14:00:00-05:00"
+
+    row = handler._transform(payload)
+
+    assert row is not None
+    assert row[col_idx["ts"]] == datetime(2026, 5, 1, 19, 0, 0, tzinfo=UTC)
+
+
+def test_net_flow_naive_iso_time_is_rejected(handler, payload):
+    payload["time"] = "2026-05-01T19:00:00"
+
+    with patch("handlers.net_flow.rate_limited_log") as mock_log:
+        assert handler._transform(payload) is None
+
+    kinds = [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
+    assert kinds == ["missing_time"]

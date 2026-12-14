@@ -88,7 +88,7 @@ class NetFlowHandler(Handler):
             rate_limited_log.warning(
                 scope="net_flow",
                 kind="missing_time",
-                message="net_flow missing time / tape_time",
+                message="net_flow missing or implausible time",
                 extra={"ticker": ticker, "sample": str(payload)[:200]},
             )
             return None

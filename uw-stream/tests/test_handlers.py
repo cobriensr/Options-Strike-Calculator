@@ -235,6 +235,49 @@ def test_flow_alert_fractional_string_epoch_is_rejected(handler, payload):
     assert _warning_kinds(mock_log) == ["missing_executed_at"]
 
 
+def test_flow_alert_offset_aware_iso_executed_at_is_accepted(handler, payload):
+    # The parser reads an offset-aware ISO string as that instant. 09:36:52.748
+    # at -05:00 is the fixture's 14:36:52.748Z. end_time is removed so the
+    # fallback cannot produce the same answer.
+    payload["executed_at"] = "2024-09-18T09:36:52.748-05:00"
+    del payload["end_time"]
+
+    row = handler._transform(payload)
+
+    assert row[_COL["created_at"]] == _FIXTURE_TS
+
+
+def test_flow_alert_naive_iso_executed_at_falls_back_to_end_time(handler, payload):
+    # A naive time has no defensible zone, so it counts as missing. end_time
+    # is given a later value: had the naive string been read as UTC,
+    # created_at would be the fixture time, not end_time's.
+    payload["executed_at"] = "2024-09-18T14:36:52.748"
+    payload["end_time"] = 1726670299999
+
+    row = handler._transform(payload)
+
+    assert row[_COL["created_at"]] == datetime(2024, 9, 18, 14, 38, 19, 999000, tzinfo=UTC)
+
+
+def test_flow_alert_rejection_log_carries_the_raw_stamps(handler, payload):
+    # A units flip drops every alert; the log line must show what UW sent. The
+    # two values differ so a swapped pair would fail.
+    payload["executed_at"] = 0
+    payload["end_time"] = "Infinity"
+
+    with patch("handlers.flow_alerts.rate_limited_log") as mock_log:
+        assert handler._transform(payload) is None
+
+    (call,) = mock_log.warning.call_args_list
+    assert call.kwargs["kind"] == "missing_executed_at"
+    assert "implausible" in call.kwargs["message"]
+    assert call.kwargs["extra"] == {
+        "symbol": "DIA241018C00415000",
+        "executed_at": 0,
+        "end_time": "Infinity",
+    }
+
+
 class TestTypeCoercion:
     @pytest.mark.parametrize(
         "v,expected",

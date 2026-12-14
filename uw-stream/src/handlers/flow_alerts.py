@@ -135,7 +135,9 @@ class FlowAlertsHandler(Handler):
         # anything outside [2000-01-01, now + 5 min] and for non-finite values.
         # A 0 or negative `executed_at` would otherwise land as a 1970 row that
         # no reader's window ever includes. When `executed_at` is unusable the
-        # alert's `end_time` stands in; with neither, the row is dropped.
+        # alert's `end_time` stands in (UW documents `executed_at` as "Same as
+        # `end_time`", kept for backwards compatibility, so the fallback is the
+        # same instant, not a guess); with neither, the row is dropped.
         created_at = timestamps.parse_timestamp(
             payload.get("executed_at")
         ) or timestamps.parse_timestamp(payload.get("end_time"))
@@ -143,8 +145,14 @@ class FlowAlertsHandler(Handler):
             rate_limited_log.warning(
                 scope="flow-alerts",
                 kind="missing_executed_at",
-                message="flow-alerts missing executed_at",
-                extra={"symbol": symbol},
+                message="flow-alerts missing or implausible executed_at",
+                # The raw values: a units flip would otherwise drop every alert
+                # with nothing in the log to show why (as `missing_id` does).
+                extra={
+                    "symbol": symbol,
+                    "executed_at": payload.get("executed_at"),
+                    "end_time": payload.get("end_time"),
+                },
             )
             return None
 
