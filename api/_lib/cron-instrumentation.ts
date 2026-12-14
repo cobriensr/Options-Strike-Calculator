@@ -345,14 +345,21 @@ async function flushQuietly(jobName: string, timeoutMs: number): Promise<void> {
  * before the next `await` lands first. Only one caller relies on that
  * second form: `withCronInstrumentation`'s end task, registered in its
  * `finally` straight after the response write, with no `await` between the
- * two. No `await` may be added there, and no other work may be handed off
- * after a response.
+ * two. No `await` may be added there.
+ * Work handed off after a response, in a later turn, is covered only by a
+ * hold registered before that response: `withCronCheckin`'s placeholder,
+ * under which its deadline alarm may hand work off after `inner()` has
+ * responded. Nothing that no earlier hold covers may be handed off after a
+ * response.
  * Callers:
  *   - `startRunHealth` hands over the run's start-state write the moment an
  *     authenticated request arrives, before anything can respond;
  *   - `withCronCheckin` registers a placeholder before `inner()` runs and
  *     settles it once the completion check-in and the run's end task have
  *     both landed (inner owns the response, so (a) is impossible there);
+ *   - `withCronCheckin` hands over the run's end task on its own when the
+ *     `in_progress` POST throws: before `inner()` runs, so before any
+ *     response, and before the placeholder exists;
  *   - `withCronInstrumentation` hands over the run's end task (end-state
  *     write, the cron_health event, the flush) the moment the run settles,
  *     then awaits it: the response is written by then, in the same
@@ -363,7 +370,9 @@ async function flushQuietly(jobName: string, timeoutMs: number): Promise<void> {
  *   - the deadline alarm (`startRunHealth`) hands its work (the streak
  *     count, the event, a flush) over while the run is still going: before
  *     `withCronInstrumentation` writes its response, and inside
- *     `withCronCheckin`'s placeholder hold.
+ *     `withCronCheckin`'s placeholder hold, which covers it even when
+ *     `inner()` has already responded (the hold ends only after the end
+ *     task, which awaits the alarm's work).
  *
  * Takes a thunk so a synchronous throw from the work's creation lands in
  * this try, never in a caller's response path. Rejections are swallowed
@@ -698,11 +707,16 @@ interface RunHealth {
  * start write (`startCronRun`: the heartbeat and the "still running"
  * marker), handed to `keepAlive` so it outlives a fast response.
  *
- * `writesState` is false only for a run that `cronGuard` let through while
- * `isCronAuthenticated` refused it. In production that never happens, since
- * both make the same bearer check, but a replaced `cronGuard` can. Such a run
- * writes no state at all, start or end, and files its events with an unknown
- * streak, as Phase 1b did.
+ * `writesState` is the caller's `isCronAuthenticated` answer.
+ * `withCronCheckin` calls this only for an authenticated request, so it
+ * passes true. `withCronInstrumentation` calls it for every request, so
+ * `writesState` is false for every request that `isCronAuthenticated`
+ * refuses. The real `cronGuard` refuses each of those too (a 405, or a 401
+ * from the same bearer check), or throws, so they leave without reaching
+ * `end` and file nothing. The only one that runs is a request that a
+ * replaced `cronGuard` lets through. Such a run writes no state at all,
+ * start or end, and files its events with an unknown streak, as Phase 1b
+ * did.
  *
  * Filing is not gated on production: outside it the SDK drops the event by
  * itself, and cron-state.ts writes nothing and reports no streak.

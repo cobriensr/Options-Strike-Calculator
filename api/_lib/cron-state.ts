@@ -8,10 +8,26 @@
  * Keys, all `HEARTBEAT_TTL_S` long-lived, so a retired job's keys age out and
  * a live job's never expire between two normal runs:
  *   - `cron:hb:<job>`       the last time Vercel invoked the job;
- *   - `cron:running:<job>`  when the earliest unfinished run began;
+ *   - `cron:running:<job>`  when the earliest run since a run of this job
+ *                           last ended began (the marker, below);
  *   - `cron:streak:<job>`   failed runs in a row.
  * Values are epoch milliseconds as decimal strings (the two timestamps) and a
  * count. Upstash parses a numeric string back to a number on `GET`.
+ *
+ * The marker. Each run's start sets it with `NX`, and each run's end deletes
+ * it, whichever run set it. So it holds the start of the earliest run since
+ * a run of this job last ended, which is not always an unfinished run: a run
+ * still going when an overlapping run ends is no longer marked. Its life
+ * (R6):
+ *   - renew: never. A start that finds a marker leaves its value and TTL;
+ *   - fail: a run that dies leaves the marker in place. The watchdog (1d)
+ *     reports it once it is 15 minutes old, unless another run of the job
+ *     ends first and deletes it;
+ *   - expire: after `HEARTBEAT_TTL_S`, so a retired job's marker ages out.
+ * The `DEL` is unfenced on purpose: the spec accepts a dead run that a later
+ * run's end clears as not caught (Phase 1d item 3.5, "Not caught"), and its
+ * open question 5 takes up, for 1d, which run a marker belongs to when runs
+ * overlap and the deadline alarm has already reported one.
  *
  * Everything runs on `limiterRedis`, the fail-fast client (one fetch, 1.5 s),
  * and only when `VERCEL_ENV` is `production`, like the check-ins: on Upstash's
@@ -150,7 +166,8 @@ async function deleteKeys(keys: readonly string[]): Promise<void> {
 /**
  * Record that Vercel invoked `job` and its module loaded: refresh the
  * heartbeat and set the "still running" marker if there is none. `NX` keeps
- * the earliest unfinished start, so if every run of a job dies, the marker
+ * the earliest start since a run of the job last ended (the module doc gives
+ * the marker's meaning and life), so if every run of a job dies, the marker
  * keeps the first one's time. Both writes carry one `Date.now()`, read once, so
  * a retry sends the same value. Resolves `undefined`, whatever happens.
  */
