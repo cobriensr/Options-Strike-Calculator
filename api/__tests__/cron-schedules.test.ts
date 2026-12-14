@@ -738,15 +738,24 @@ describe('vercel.json crons → SCHEDULE_MAP coverage', () => {
 describe('cron-jobs thresholds → SCHEDULE_MAP failureIssueThreshold', () => {
   // Phase 1c moves the failure-streak rule from the Sentry monitors into
   // cron-jobs.ts. Until Phase 2 removes the monitors, the two must agree for
-  // every job, so the move changes no job's threshold. Phase 1d exempts
-  // cron-watchdog here (computed 3, its own monitor 2). Phase 2 removes this
-  // block together with the entries it reads.
+  // every job, so the move changes no job's threshold. cron-watchdog needs no
+  // exemption: three */10 ticks span exactly the 20-minute limit, so the rule
+  // alone would give 3, but ALERT_THRESHOLD_OVERRIDES pins it at 2 to match its
+  // monitor. Phase 2 removes this block together with the entries it reads.
   it.each(Object.entries(SCHEDULE_MAP))(
     'cronAlertThreshold(%s) equals its monitor failureIssueThreshold',
     (job, entry) => {
       expect(cronAlertThreshold(job)).toBe(entry.failureIssueThreshold ?? 1);
     },
   );
+
+  it('registers cron-watchdog: */10 UTC, a monitor threshold of 2, and the matching override', () => {
+    const entry = SCHEDULE_MAP['cron-watchdog'];
+    expect(entry?.schedule).toBe('*/10 * * * *');
+    expect(entry?.timezone).toBeUndefined();
+    expect(entry?.failureIssueThreshold).toBe(2);
+    expect(cronAlertThreshold('cron-watchdog')).toBe(2);
+  });
 });
 
 describe('DST: gated crons reach the same ET window in both regimes', () => {
