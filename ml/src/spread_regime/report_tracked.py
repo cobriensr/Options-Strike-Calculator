@@ -1,0 +1,526 @@
+"""The tracked spread-regime report: plain language, the worked example, the
+setup and the hypotheses, then the descriptive sections and the notes.
+
+Aggregates only: the repo is public. No date but the sample bounds and the run
+date, no per-day P&L or reading, and no cell over fewer than `MIN_TRACKED_DAYS`
+days.
+"""
+
+from __future__ import annotations
+
+import pandas as pd
+
+from src.spread_regime import manage
+from src.spread_regime.pricing import EXIT_CLOCK, POINT_DOLLARS, WIDTH
+from src.spread_regime.report_analysis import (
+    Analysis,
+    Cell,
+    cell,
+)
+from src.spread_regime.report_format import (
+    dollars,
+    format_interval,
+    md_table,
+    money,
+    pvalue,
+    select_rows,
+    share,
+)
+from src.spread_regime.report_rules import (
+    ALPHA,
+    BH_Q,
+    BLOCK_DAYS,
+    G_BUCKETS,
+    INTERVAL_PCT,
+    IS_SAMPLE,
+    MISSING,
+    OOS_SAMPLE,
+    PLOT_FILES,
+    POWER,
+    RESAMPLES,
+    SAMPLES,
+    SEED,
+    STRUCTURE_LABELS,
+    V_TERCILES,
+    ZERO_TOLERANCE,
+    Sample,
+)
+from src.spread_regime.report_sections import descriptive_sections
+from src.spread_regime.report_stats import (
+    HYPOTHESES,
+    Result,
+    ranks_disagree,
+)
+from src.spread_regime.simulate import (
+    FEE_PER_CONTRACT,
+    HOLD_1430,
+    STRUCTURES,
+)
+
+# ── The tracked report ──────────────────────────────────────────────────────
+
+
+def tracked_report(analysis: Analysis, run_date: str) -> str:
+    """The public report: aggregates only, no date but the bounds and run date."""
+    lines = [
+        f"# Credit-spread backtest by morning regime: report, run {run_date}",
+        "",
+        "Built by `ml/src/spread_regime/report.py` from the Phase 3 trades and the "
+        "Phase 2 day readings, under the credit-spread regime backtest spec in "
+        "`docs/superpowers/specs/`. Aggregates only: the repo is public, so every "
+        "per-day table is in a local companion file that is never committed.",
+        "",
+    ]
+    lines += _plain_language(analysis)
+    lines += _worked_example(analysis)
+    lines += _setup(analysis)
+    lines += _hypotheses(analysis)
+    lines += descriptive_sections(analysis)
+    lines += _notes()
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _headline(analysis: Analysis, sample: Sample, structure: str) -> Cell:
+    rows = select_rows(
+        analysis.trades, sample=sample.name, structure=structure, exit_policy=HOLD_1430
+    )
+    return cell(rows)
+
+
+def _plain_language(analysis: Analysis) -> list[str]:
+    oos = OOS_SAMPLE
+    n_oos = int((analysis.days["sample"] == oos.name).sum())
+    lines = [
+        "## In plain words",
+        "",
+        "Each trading day, three 0DTE SPXW trades were sold at 9:00, 10:00 and "
+        "11:00 CT: a put credit spread with its short leg nearest 10 delta, the "
+        "same on the call side, and the two together as an iron condor, each 10 "
+        f"points wide. Each was bought back at {EXIT_CLOCK} CT at mid, paying "
+        f"${FEE_PER_CONTRACT:.2f} a contract each way. A day's result is the sum of "
+        "its three entries. The question: does the morning gamma reading (G, known "
+        "at 08:50) separate the days that paid from the days that gave it back?",
+        "",
+        f"Out of sample ({oos.start} to {oos.end}, {n_oos} days), held to "
+        f"{EXIT_CLOCK} at mid, net of fees:",
+        "",
+    ]
+    for structure in STRUCTURES:
+        c = _headline(analysis, oos, structure)
+        lines.append(
+            f"- the {STRUCTURE_LABELS[structure]} averaged {dollars(c.mean)} a day "
+            f"(median {dollars(c.median)}); {share(c.wins, c.trades)} of its "
+            f"{c.trades} trades were wins (net ≥ 0)."
+        )
+    lines += ["", "The four regime hypotheses, one-sided, judged out of sample:", ""]
+    for key, hypothesis in HYPOTHESES.items():
+        oos_result = analysis.results[(oos.name, key)]
+        is_result = analysis.results[(IS_SAMPLE.name, key)]
+        line = (
+            f"- **{key}**: {hypothesis.claim}. Out of sample the {hypothesis.effect} "
+            f"was {dollars(oos_result.diff)} (one-sided p {pvalue(oos_result.p)}, "
+            f"BH q {pvalue(analysis.q[key])}); in sample it was "
+            f"{dollars(is_result.diff)} (p {pvalue(is_result.p)}). Verdict: "
+            f"**{analysis.verdicts[key]}**."
+        )
+        split = [
+            f"{sample.name} (p {pvalue(analysis.results[(sample.name, key)].p)})"
+            for sample in SAMPLES
+            if ranks_disagree(
+                analysis.results[(sample.name, key)], hypothesis.claimed_sign
+            )
+        ]
+        if split:
+            line += (
+                " Its mean and its rank test point opposite ways in "
+                + " and ".join(split)
+                + ": a few large days set the mean."
+            )
+        lines.append(line)
+    lines += [
+        "",
+        "The verdict reads the sign of each mean difference, as the rule fixes it, "
+        "while the tests rank the days. A verdict of not supported on a small "
+        "bucket means too little data as often as no effect: the sensitivity "
+        "lines under the hypotheses table say what each sample size could have "
+        "detected.",
+        "",
+    ]
+    return lines
+
+
+def _worked_example(analysis: Analysis) -> list[str]:
+    held = select_rows(
+        analysis.trades,
+        sample=OOS_SAMPLE.name,
+        structure="put_spread",
+        exit_policy=HOLD_1430,
+        skipped=False,
+    )
+    lines = [
+        "## Worked example",
+        "",
+        "Built from out-of-sample aggregates, not from any one day's trade (the "
+        "companion file walks through a real one).",
+        "",
+    ]
+    if held.empty:
+        return [*lines, "No out-of-sample put spread traded.", ""]
+    wins = held.loc[held["pnl_net_mid"] >= 0]
+    losses = held.loc[held["pnl_net_mid"] < 0]
+    credit = float(held["credit_mid"].median())
+    fees = 2 * 2 * FEE_PER_CONTRACT
+    text = (
+        f"The median out-of-sample put spread sold for {credit:.2f} points at mid, "
+        f"{dollars(credit * POINT_DOLLARS)} on a 1-lot. Its two legs, opened and "
+        f"closed at ${FEE_PER_CONTRACT:.2f} a contract, cost {dollars(fees)}. Its "
+        f"risk is the {WIDTH:g}-point width less the credit, "
+        f"{dollars((WIDTH - credit) * POINT_DOLLARS)}. Of the {len(held)} put "
+        f"spreads held to {EXIT_CLOCK}, {share(len(wins), len(held))} were wins."
+    )
+    if len(wins):
+        text += (
+            f" The median winner was bought back for "
+            f"{float(wins['debit_mid'].median()):.2f} points and netted "
+            f"{dollars(float(wins['pnl_net_mid'].median()))}."
+        )
+    if len(losses):
+        text += (
+            " The median loser netted "
+            f"{dollars(float(losses['pnl_net_mid'].median()))}"
+            f" (its 10th percentile {dollars(float(losses['pnl_net_mid'].quantile(0.1)))})."
+        )
+    text += (
+        f" Over all of them the mean trade netted "
+        f"{dollars(float(held['pnl_net_mid'].mean()))}."
+    )
+    return [*lines, text, ""]
+
+
+def _setup(analysis: Analysis) -> list[str]:
+    days = analysis.days
+    low, high = analysis.v_cuts
+    is_g = int(((days["sample"] == IS_SAMPLE.name) & days["g_norm"].notna()).sum())
+    lines = [
+        "## Setup",
+        "",
+        *md_table(
+            ["Item", "Value"],
+            [
+                [
+                    "Win",
+                    "definition 3: a trade's net P&L ≥ 0 at the 14:30 mid exit",
+                ],
+                [
+                    "Exit",
+                    f"buy back at {EXIT_CLOCK} CT at mid (the comparison exits, "
+                    "settlement, the 2x stop and H3, are labeled where they appear)",
+                ],
+                [
+                    "Fills",
+                    "mid is the headline; natural (sell at the bid, buy at the ask) "
+                    "is the cost check",
+                ],
+                [
+                    "Fee",
+                    f"${FEE_PER_CONTRACT:.2f} per contract per open or close: "
+                    f"${4 * FEE_PER_CONTRACT:.2f} a spread and "
+                    f"${8 * FEE_PER_CONTRACT:.2f} a condor held to {EXIT_CLOCK}; "
+                    "no exit fee at settlement",
+                ],
+                ["Day unit", "the sum of the 3 entries; a skipped entry is $0"],
+                *[
+                    [
+                        f"{sample.name} ({sample.label})",
+                        f"{sample.start} to {sample.end}: "
+                        f"{int((days['sample'] == sample.name).sum())} simulated days",
+                    ]
+                    for sample in SAMPLES
+                ],
+                ["Excluded", excluded_text(analysis.excluded)],
+                [
+                    "Deep-negative cut",
+                    f"G_norm ≤ {analysis.deep_cut:.4f}, the 12th percentile "
+                    f"(numpy linear) of the {is_g} IS days with a G reading, frozen",
+                ],
+                [
+                    "VIX1D terciles",
+                    f"open ≤ {low:.2f} / ≤ {high:.2f} / above, from the IS days "
+                    "(numpy linear), frozen",
+                ],
+                [
+                    "Pricing alignment",
+                    "every leg's bid and ask is moved to the spot at the pricing "
+                    "minute by its quote trade's delta x (spot now − spot at that "
+                    "trade), floored at 0 (the owner's ruling); strikes, stale and "
+                    "unusable checks use raw quotes. The unaligned 14:30 P&L is "
+                    "kept as a sensitivity (section 9)",
+                ],
+            ],
+        ),
+        "G buckets: positive is G_norm > 0, deep negative is at or below the cut, "
+        "mild negative is in between. A day with no G reading is `missing`: it is "
+        "counted and kept out of every test, H3 included, and out of the "
+        "by-bucket tables.",
+        "",
+    ]
+    rows = []
+    for sample in SAMPLES:
+        here = days.loc[days["sample"] == sample.name]
+        counts = here["bucket"].value_counts()
+        terciles = here["v_tercile"].value_counts()
+        rows.append(
+            [
+                sample.name,
+                *[str(int(counts.get(b, 0))) for b in (*G_BUCKETS, MISSING)],
+                *[str(int(terciles.get(t, 0))) for t in (*V_TERCILES, MISSING)],
+                str(len(here)),
+            ]
+        )
+    lines += md_table(
+        [
+            "Sample",
+            "G positive",
+            "G mild negative",
+            "G deep negative",
+            "G missing",
+            "V low",
+            "V middle",
+            "V high",
+            "V missing",
+            "Days",
+        ],
+        rows,
+    )
+    return lines
+
+
+def excluded_text(excluded: pd.DataFrame) -> str:
+    if excluded.empty:
+        return "none"
+    counts = excluded.groupby(["sample", "reason"], sort=True).size()
+    return "; ".join(
+        f"{sample}: {reason}, {int(n)} day{'s' if n != 1 else ''}"
+        for (sample, reason), n in counts.items()
+    )
+
+
+def _hypotheses(analysis: Analysis) -> list[str]:
+    oos, is_ = OOS_SAMPLE.name, IS_SAMPLE.name
+    rows = []
+    for key, hypothesis in HYPOTHESES.items():
+        out = analysis.results[(oos, key)]
+        ins = analysis.results[(is_, key)]
+        rows.append(
+            [
+                key,
+                hypothesis.claim,
+                f"{hypothesis.test}, {hypothesis.alternative}",
+                _sizes(out),
+                money(out.diff),
+                format_interval(out.interval),
+                pvalue(out.p),
+                pvalue(analysis.q[key]),
+                "pass" if analysis.passes[key] else "fail",
+                _sizes(ins),
+                money(ins.diff),
+                format_interval(ins.interval),
+                pvalue(ins.p),
+                analysis.verdicts[key],
+            ]
+        )
+    lines = [
+        "## Hypotheses",
+        "",
+        "Hold to 14:30 at mid, net; H3 pairs the managed put spread with the held "
+        f"one. OOS is the headline; IS ({IS_SAMPLE.label}) is beside it. Mean "
+        "difference = mean(A) − mean(B) in $/day (paired: the mean per-day "
+        f"difference); the interval is a {INTERVAL_PCT:g}% moving-block bootstrap "
+        f"({RESAMPLES:,} resamples, {BLOCK_DAYS}-day blocks, seed {SEED}). "
+        f"BH runs over the four OOS p-values at q = {BH_Q:.2f}; IS shows raw p only.",
+        "",
+        *md_table(
+            [
+                "#",
+                "Claim",
+                "Test (one-sided)",
+                "OOS days",
+                "OOS mean diff $/day",
+                "OOS 90% interval",
+                "OOS p",
+                "OOS q (BH)",
+                f"BH q ≤ {BH_Q:.2f}",
+                "IS days",
+                "IS mean diff $/day",
+                "IS 90% interval",
+                "IS p",
+                "Verdict",
+            ],
+            rows,
+        ),
+        "Group means ($/day), A against B:",
+        "",
+    ]
+    for key, hypothesis in HYPOTHESES.items():
+        parts = []
+        for sample in SAMPLES:
+            r = analysis.results[(sample.name, key)]
+            parts.append(
+                f"{sample.name} {hypothesis.a_label} {money(r.mean_a)}, "
+                f"{hypothesis.b_label} {money(r.mean_b)}"
+            )
+        lines.append(f"- {key}: " + "; ".join(parts) + ".")
+    lines += ["", "Sensitivity (approximate), out of sample:", ""]
+    for key in HYPOTHESES:
+        r = analysis.results[(oos, key)]
+        if r.paired:
+            basis = "a one-sample t on the per-day differences, whose SD is"
+            size = f"{r.n} paired days"
+        else:
+            basis = "a two-sample t with the pooled SD of the two groups,"
+            size = f"{r.n} against {r.n_b} days"
+        lines.append(
+            f"- {key}: with {size}, the smallest difference in mean day P&L "
+            f"detectable at one-sided α = {ALPHA:.2f} and {POWER:.0%} power is about "
+            f"{dollars(r.sensitivity)} a day ({basis} {dollars(r.sd)})."
+        )
+    lines += _bootstrap_check(analysis)
+    lines += _means_and_ranks(analysis)
+    lines += [
+        'Wilcoxon drops zero differences (scipy\'s zero_method="wilcox"; a '
+        f"difference within {ZERO_TOLERANCE:g} dollars of 0 counts as zero): "
+        + "; ".join(
+            f"{key} {sample.name} {analysis.results[(sample.name, key)].n_zero} of "
+            f"{analysis.results[(sample.name, key)].n}"
+            for key in HYPOTHESES
+            if HYPOTHESES[key].test.startswith("Wilcoxon")
+            for sample in SAMPLES
+        )
+        + ". Under H3 a day whose put entries all skipped before the fire differs "
+        "by zero.",
+        "",
+        *_h3_fires(analysis),
+        "Verdict rule, fixed before the run: **Supported** passes BH on OOS and "
+        "its OOS and IS mean differences have the same sign; **Suggestive** has the "
+        "same sign on both but does not pass; **Not supported** is anything else. "
+        '"The same sign" is read as the sign the claim predicts: an effect that '
+        "runs against the claim in both samples is not suggestive of it.",
+        "",
+        "The I series that drives H3 is built from trade IVs near spot, not the "
+        "live panel's Schwab mid IVs, and the optional live comparison was not run, "
+        "so H3 tests the tape-built rule, not the panel's.",
+        "",
+    ]
+    return lines
+
+
+def _bootstrap_check(analysis: Analysis) -> list[str]:
+    """Each interval's resampled centre beside its mean difference."""
+    lines = [
+        "",
+        "Bootstrap check. A block starts at any of the first n − 4 days of a "
+        "group in date order, so a day among the first or last four sits in fewer "
+        "blocks than a middle day (the first and last day in one start each, a "
+        "middle day in five). A large day near either end of a small group then "
+        "weighs less in the resamples than in the mean, and the interval sits off "
+        "the mean difference. The resampled centre (the mean of the resampled "
+        "differences) shows where that happens:",
+        "",
+    ]
+    for key in HYPOTHESES:
+        parts = []
+        for sample in SAMPLES:
+            r = analysis.results[(sample.name, key)]
+            centre = "no interval" if r.interval is None else money(r.centre)
+            parts.append(
+                f"{sample.name} mean difference {money(r.diff)}, centre {centre}"
+            )
+        lines.append(f"- {key}: " + "; ".join(parts) + ".")
+    return [*lines, ""]
+
+
+def _means_and_ranks(analysis: Analysis) -> list[str]:
+    """The samples where a mean difference and its rank test point opposite ways."""
+    split = []
+    for key, hypothesis in HYPOTHESES.items():
+        for sample in SAMPLES:
+            r = analysis.results[(sample.name, key)]
+            if ranks_disagree(r, hypothesis.claimed_sign):
+                split.append(
+                    f"{key} {sample.name} (mean difference {money(r.diff)}, "
+                    f"one-sided p {pvalue(r.p)})"
+                )
+    if not split:
+        return ["Every mean difference points the same way as its rank test.", ""]
+    return [
+        "Means and ranks point opposite ways on "
+        + "; ".join(split)
+        + ". There the mean has the claimed sign while the one-sided rank test "
+        "leans the other way (p > 0.5), or the reverse: a few large days set the "
+        "mean, while the rank test weighs every day alike. The verdict reads the "
+        "means' signs, as the rule fixes it.",
+        "",
+    ]
+
+
+def _sizes(result: Result) -> str:
+    if result.paired:
+        return f"{result.n} pairs ({result.n_zero} zero)"
+    return f"{result.n} vs {result.n_b}"
+
+
+def _h3_fires(analysis: Analysis) -> list[str]:
+    rows = []
+    for sample in SAMPLES:
+        days = analysis.days.loc[analysis.days["sample"] == sample.name]
+        reasons = days["h3_fire_reason"].value_counts()
+        h3 = select_rows(
+            analysis.trades, sample=sample.name, exit_policy=manage.H3_MANAGED
+        )
+        closed = int((~h3["skipped"] & h3["h3_fire_time"].notna()).sum())
+        rows.append(
+            [
+                sample.name,
+                str(len(days)),
+                str(int(days["h3_fired"].sum())),
+                *[str(int(reasons.get(r, 0))) for r in ("R", "I", "R+I")],
+                str(int((h3["skip_reason"] == manage.H3_SKIP).sum())),
+                str(closed),
+            ]
+        )
+    return [
+        "H3 fires (descriptive): the firing time is 11:00 for R and the minute "
+        "after an I break.",
+        "",
+        *md_table(
+            [
+                "Sample",
+                "Days",
+                "H3 fired",
+                "R",
+                "I",
+                "R and I at once",
+                "Put entries skipped (h3_skip)",
+                "Put spreads closed early",
+            ],
+            rows,
+        ),
+    ]
+
+
+def _notes() -> list[str]:
+    return [
+        "## Notes",
+        "",
+        "- Plots, in `ml/plots/spread-regime/`: "
+        + ", ".join(f"`{name}`" for name in PLOT_FILES)
+        + ". They draw lines and distributions over days, with no per-day labels.",
+        "- The plots mirror the dark rcParams and `save()` of `ml/src/visualize.py` "
+        "rather than import it: from `ml/` its bare `from utils import ...` fails, "
+        "and it pulls in that module's database loaders.",
+        "- Quotes come from trades, not a quote feed, so a leg's NBBO is only as "
+        "fresh as its last trade; strikes trust the tape's deltas (section 8).",
+        "- One year, mostly one volatility regime; the OOS window is about six "
+        "months. Nothing here covers a 2022-style bear market.",
+        "",
+    ]

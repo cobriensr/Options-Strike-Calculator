@@ -1,0 +1,321 @@
+"""The spread-regime report's statistics: the moving-block bootstrap, the
+sensitivity line, the four hypotheses' tests, Benjamini-Hochberg and the verdict.
+
+The rules they follow are in report_rules.py.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+from statsmodels.stats.multitest import multipletests
+from statsmodels.stats.power import tt_ind_solve_power, tt_solve_power
+
+from src.spread_regime import manage
+from src.spread_regime.pricing import NAN
+from src.spread_regime.report_rules import (
+    ALPHA,
+    BH_Q,
+    BLOCK_DAYS,
+    DEEP,
+    MIN_DAYS,
+    MISSING,
+    NOT_SUPPORTED,
+    POSITIVE,
+    POWER,
+    RESAMPLES,
+    SEED,
+    SUGGESTIVE,
+    SUPPORTED,
+    TAIL_PCT,
+    ZERO_TOLERANCE,
+    col,
+)
+from src.spread_regime.simulate import HOLD_1430
+
+# ── The block bootstrap and the sensitivity line ────────────────────────────
+
+
+def block_resamples(series: pd.Series, rng: np.random.Generator) -> np.ndarray:
+    """`RESAMPLES` moving-block resamples of `series` in date (index) order.
+
+    Each draws ceil(n / 5) blocks of 5 consecutive days, each starting at any of
+    the first n - 4 days, joins them and cuts the result to n. Shape
+    (RESAMPLES, n). Needs n >= 5.
+    """
+    values = series.sort_index().to_numpy(dtype=float)
+    n = len(values)
+    blocks = math.ceil(n / BLOCK_DAYS)
+    starts = rng.integers(0, n - BLOCK_DAYS + 1, size=(RESAMPLES, blocks))
+    index = (starts[:, :, None] + np.arange(BLOCK_DAYS)).reshape(RESAMPLES, -1)
+    return values[index[:, :n]]
+
+
+def _interval(means: np.ndarray) -> tuple[float, float]:
+    low, high = np.percentile(means, [TAIL_PCT, 100.0 - TAIL_PCT])
+    return float(low), float(high)
+
+
+def unpaired_resamples(a: pd.Series, b: pd.Series) -> np.ndarray | None:
+    """The resampled mean(a) - mean(b), each group resampled on its own; None
+    when either group has fewer than 10 days."""
+    if min(len(a), len(b)) < MIN_DAYS:
+        return None
+    rng = np.random.default_rng(SEED)
+    means_a = block_resamples(a, rng).mean(axis=1)
+    means_b = block_resamples(b, rng).mean(axis=1)
+    return means_a - means_b
+
+
+def paired_resamples(diff: pd.Series) -> np.ndarray | None:
+    """The resampled mean of one per-day difference series; None under 10 days."""
+    if len(diff) < MIN_DAYS:
+        return None
+    rng = np.random.default_rng(SEED)
+    return block_resamples(diff, rng).mean(axis=1)
+
+
+def unpaired_interval(a: pd.Series, b: pd.Series) -> tuple[float, float] | None:
+    """The 90% interval of mean(a) - mean(b); None when a group is under 10 days."""
+    means = unpaired_resamples(a, b)
+    return None if means is None else _interval(means)
+
+
+def paired_interval(diff: pd.Series) -> tuple[float, float] | None:
+    """The 90% interval of the mean difference; None under 10 days."""
+    means = paired_resamples(diff)
+    return None if means is None else _interval(means)
+
+
+def pooled_sd(a: pd.Series, b: pd.Series) -> float:
+    n1, n2 = len(a), len(b)
+    if min(n1, n2) < 2:
+        return NAN
+    pooled = ((n1 - 1) * a.var(ddof=1) + (n2 - 1) * b.var(ddof=1)) / (n1 + n2 - 2)
+    return math.sqrt(pooled)
+
+
+def unpaired_sensitivity(a: pd.Series, b: pd.Series) -> float:
+    """The smallest mean difference a two-sample t test would detect (one-sided
+    alpha 0.05, 80% power), in dollars a day; NaN under 2 days in a group."""
+    sd = pooled_sd(a, b)
+    if math.isnan(sd):
+        return NAN
+    d = tt_ind_solve_power(
+        effect_size=None,
+        nobs1=len(a),
+        alpha=ALPHA,
+        power=POWER,
+        ratio=len(b) / len(a),
+        alternative="larger",
+    )
+    return float(d) * sd
+
+
+def paired_sensitivity(diff: pd.Series) -> float:
+    """The same for a one-sample t test on the per-day differences."""
+    if len(diff) < 2:
+        return NAN
+    d = tt_solve_power(
+        effect_size=None, nobs=len(diff), alpha=ALPHA, power=POWER, alternative="larger"
+    )
+    return float(d) * float(diff.std(ddof=1))
+
+
+# ── Hypotheses ──────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Hypothesis:
+    key: str
+    claim: str
+    test: str
+    alternative: str  # scipy's, for the one-sided test of A against B
+    claimed_sign: int  # the sign of mean(A) - mean(B) the claim predicts
+    a_label: str
+    b_label: str
+    effect: str  # what the mean difference measures, in words
+
+
+HYPOTHESES = {
+    "H1a": Hypothesis(
+        "H1a",
+        "Put spreads do worse on deep-negative G days than on the other days",
+        "Mann-Whitney U",
+        "less",
+        -1,
+        "deep negative",
+        "other days",
+        "mean put-spread day P&L on deep-negative days minus the other days'",
+    ),
+    "H1b": Hypothesis(
+        "H1b",
+        "On deep-negative G days, put spreads do worse than call spreads",
+        "Wilcoxon signed-rank",
+        "less",
+        -1,
+        "put spread",
+        "call spread",
+        "mean of put minus call day P&L on deep-negative days",
+    ),
+    "H2": Hypothesis(
+        "H2",
+        "Condors do better on positive-G days than on negative-G days",
+        "Mann-Whitney U",
+        "greater",
+        1,
+        "positive",
+        "negative",
+        "mean condor day P&L on positive days minus negative days'",
+    ),
+    "H3": Hypothesis(
+        "H3",
+        "The H3 management rule beats holding put spreads to 14:30",
+        "Wilcoxon signed-rank",
+        "greater",
+        1,
+        "managed",
+        "held",
+        "mean of managed minus held put-spread day P&L on the days H3 fired",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class Result:
+    key: str
+    paired: bool
+    n: int  # group A's days, or the pairs
+    n_b: int  # group B's days; 0 when paired
+    n_zero: int  # zero differences Wilcoxon drops; 0 when unpaired
+    mean_a: float
+    mean_b: float
+    diff: float  # mean(A) - mean(B); paired: the mean difference
+    p: float
+    interval: tuple[float, float] | None
+    centre: float  # the mean of the resampled differences; NaN with no interval
+    sd: float  # pooled (unpaired) or of the differences (paired)
+    sensitivity: float
+
+
+def mean_or_nan(values: pd.Series) -> float:
+    return float(values.mean()) if len(values) else NAN
+
+
+def _summarize(means: np.ndarray | None) -> tuple[tuple[float, float] | None, float]:
+    """The interval and the centre of a set of resampled differences."""
+    if means is None:
+        return None, NAN
+    return _interval(means), float(means.mean())
+
+
+def ranks_disagree(result: Result, claimed_sign: int) -> bool:
+    """Whether the mean difference and the one-sided rank test point opposite
+    ways: the mean has the claimed sign while p > 0.5, or the other sign while
+    p < 0.5. A few large days set a mean; the rank tests weigh every day alike."""
+    if math.isnan(result.p) or math.isnan(result.diff) or result.p == 0.5:
+        return False
+    return bool(np.sign(result.diff) == claimed_sign) != bool(result.p < 0.5)
+
+
+def evaluate(key: str, days: pd.DataFrame) -> Result:
+    """One hypothesis on one sample's day frame (one row per date, its G
+    `bucket`, the day P&L columns and `h3_fired`). Missing-G days never count."""
+    hypothesis = HYPOTHESES[key]
+    days = days.loc[days["bucket"] != MISSING].sort_index()
+    put = days[col("put_spread", HOLD_1430)]
+    if key == "H1a":
+        deep = days["bucket"] == DEEP
+        return _unpaired(hypothesis, put[deep], put[~deep])
+    if key == "H1b":
+        deep = days["bucket"] == DEEP
+        return _paired(
+            hypothesis, put[deep], days.loc[deep, col("call_spread", HOLD_1430)]
+        )
+    if key == "H2":
+        condor = days[col("condor", HOLD_1430)]
+        positive = days["bucket"] == POSITIVE
+        return _unpaired(hypothesis, condor[positive], condor[~positive])
+    fired = days["h3_fired"].astype(bool)
+    managed = days.loc[fired, col("put_spread", manage.H3_MANAGED)]
+    return _paired(hypothesis, managed, put[fired])
+
+
+def _unpaired(hypothesis: Hypothesis, a: pd.Series, b: pd.Series) -> Result:
+    p = NAN
+    if len(a) and len(b):
+        p = float(stats.mannwhitneyu(a, b, alternative=hypothesis.alternative).pvalue)
+    interval, centre = _summarize(unpaired_resamples(a, b))
+    return Result(
+        hypothesis.key,
+        False,
+        len(a),
+        len(b),
+        0,
+        mean_or_nan(a),
+        mean_or_nan(b),
+        mean_or_nan(a) - mean_or_nan(b),
+        p,
+        interval,
+        centre,
+        pooled_sd(a, b),
+        unpaired_sensitivity(a, b),
+    )
+
+
+def _paired(hypothesis: Hypothesis, a: pd.Series, b: pd.Series) -> Result:
+    diff = a - b
+    diff = diff.mask(diff.abs() <= ZERO_TOLERANCE, 0.0)
+    zeros = int((diff == 0).sum())
+    p = NAN
+    if len(diff) > zeros:
+        p = float(
+            stats.wilcoxon(
+                diff, zero_method="wilcox", alternative=hypothesis.alternative
+            ).pvalue
+        )
+    interval, centre = _summarize(paired_resamples(diff))
+    return Result(
+        hypothesis.key,
+        True,
+        len(diff),
+        0,
+        zeros,
+        mean_or_nan(a),
+        mean_or_nan(b),
+        mean_or_nan(diff),
+        p,
+        interval,
+        centre,
+        float(diff.std(ddof=1)) if len(diff) > 1 else NAN,
+        paired_sensitivity(diff),
+    )
+
+
+def bh(pvalues: Sequence[float]) -> tuple[list[float], list[bool]]:
+    """Benjamini-Hochberg q-values and passes at q = 0.10. A missing p is left
+    out of the family and fails."""
+    p = np.asarray(pvalues, dtype=float)
+    q = np.full(len(p), NAN)
+    passes = [False] * len(p)
+    present = np.flatnonzero(~np.isnan(p))
+    if len(present):
+        reject, adjusted, _, _ = multipletests(p[present], alpha=BH_Q, method="fdr_bh")
+        q[present] = adjusted
+        for position, passed in zip(present, reject):
+            passes[position] = bool(passed)
+    return q.tolist(), passes
+
+
+def verdict(passes: bool, oos_diff: float, is_diff: float, claimed_sign: int) -> str:
+    """The spec's fixed verdict. "Same sign" is read as the sign the claim
+    predicts, on both samples: an effect against the claim on both is not
+    suggestive of it."""
+    if not all(np.sign(diff) == claimed_sign for diff in (oos_diff, is_diff)):
+        return NOT_SUPPORTED
+    return SUPPORTED if passes else SUGGESTIVE
