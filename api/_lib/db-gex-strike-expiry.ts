@@ -12,6 +12,20 @@
  *
  * Ingestion is daemon-owned (uw-stream UPSERTs every WS push); this
  * module is read-only.
+ *
+ * Both readers bind the requested ticker and expiry as is, with no remap.
+ * - Ticker: UW stores the 0DTE SPX chain here as 'SPX', since the
+ *   `gex_strike_expiry:SPX` and `:SPXW` channels both carry payload ticker
+ *   'SPX' and uw-stream keeps it (the spec's production count for
+ *   2026-12-11: 99,987 SPX rows, no SPXW). An SPXW relabel would find no
+ *   rows, and SPX would fall through to the legacy `gex_strike_0dte` table
+ *   at 10-minute cadence.
+ * - Expiry: uw-stream admits only the same-day expiry, so NDX is read on the
+ *   requested date, not its front monthly. The spec's 2026-12-11
+ *   measurement found 466 NDX strikes that day, a Friday but not a third
+ *   one. Its Phase 0c (a Monday-to-Thursday session) and 0f (label census)
+ *   checks are still to confirm this.
+ * Spec: docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md
  */
 
 import { getDb, withDbRetry } from './db.js';
@@ -62,15 +76,6 @@ function cacheTimestamps(key: string, entry: TimestampsCacheEntry): void {
 export function _resetTimestampsCache(): void {
   timestampsCache.clear();
 }
-
-/*
- * Both readers bind the requested ticker and expiry as is. UW stores the
- * 0DTE SPX chain in `ws_gex_strike_expiry` as 'SPX' (the `gex_strike_expiry:SPX`
- * and `:SPXW` channels both carry payload ticker 'SPX'), and uw-stream writes
- * each ticker's same-day expiry, NDX included. Relabelling SPX as SPXW finds
- * no rows, so SPX would fall through to the legacy `gex_strike_0dte` table at
- * 10-minute cadence; sending NDX to its front monthly misses the same-day rows.
- */
 
 export const GEX_STRIKE_EXPIRY_TICKERS = ['SPY', 'QQQ', 'SPX', 'NDX'] as const;
 export type GexStrikeExpiryTicker = (typeof GEX_STRIKE_EXPIRY_TICKERS)[number];

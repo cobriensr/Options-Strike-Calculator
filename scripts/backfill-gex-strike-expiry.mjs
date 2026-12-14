@@ -52,15 +52,21 @@ const TICKERS = (process.env.TICKERS ?? 'SPY,QQQ')
   .map((s) => s.trim());
 
 // Footgun guard — UW stores the 0DTE SPX chain in ws_gex_strike_expiry as
-// 'SPX' (the readers in api/_lib/db-gex-strike-expiry.ts and
-// api/_lib/db-greek-heatmap.ts query that label), and this script writes
-// `ticker` as given, to the UW URL and to the row. Running it with
-// TICKERS=SPXW would write SPXW-labeled rows that no reader can see.
-// Use TICKERS=SPX for SPX 0DTE backfills; UW's REST takes SPX.
+// 'SPX', and the live panel readers query that label: the Greek Heatmap's
+// today view (api/_lib/db-greek-heatmap.ts) and the /api/gex-strike-expiry
+// reader behind the Strike Battle Map (api/_lib/db-gex-strike-expiry.ts).
+// This script writes `ticker` as given, to the UW URL and to the row, so
+// TICKERS=SPXW would write SPXW-labeled rows that no live panel reader can
+// see. (The nightly rollup, api/_lib/rollup-ws-gex-strike-expiry.ts, copies
+// every label in the table, so it would still file them under SPXW in
+// strike_exposures.) Use TICKERS=SPX for SPX 0DTE backfills; UW's REST
+// takes SPX.
 if (TICKERS.includes('SPXW')) {
   console.error(
-    'ERROR: TICKERS=SPXW would write rows no reader can see — the table\n' +
-      "stores the 0DTE SPX chain as 'SPX', and the readers query that label.\n" +
+    'ERROR: TICKERS=SPXW would write rows that no live panel reader can see\n' +
+      "(the Greek Heatmap's today view, the Strike Battle Map): the table\n" +
+      "stores the 0DTE SPX chain as 'SPX', and those readers query that label.\n" +
+      'The nightly rollup would still copy the rows under SPXW.\n' +
       'Use TICKERS=SPX so the rows you backfill are visible to the panels.',
   );
   process.exit(1);
