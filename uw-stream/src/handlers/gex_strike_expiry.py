@@ -28,7 +28,7 @@ subscription so backpressure and batching apply across the universe
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from time import monotonic
 from typing import Any
@@ -38,6 +38,7 @@ import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
 from state import state
+from utils import timestamps
 
 _ET = ZoneInfo("America/New_York")
 
@@ -196,7 +197,7 @@ class GexStrikeExpiryHandler(Handler):
             rate_limited_log.warning(
                 scope="gex_strike_expiry",
                 kind="missing_timestamp",
-                message="gex_strike_expiry missing or unparseable timestamp",
+                message="gex_strike_expiry missing or implausible timestamp",
                 extra={"ticker": ticker, "raw_ts": payload.get("timestamp")},
             )
             return None
@@ -338,12 +339,17 @@ def _ms_epoch_to_minute(v: Any) -> datetime | None:
     UPSERT key meaningful — every push within the same minute collapses
     onto the same row, so the table stores the *latest* value for each
     minute rather than every micro-update.
+
+    The stamp goes through the shared parser first, which returns None for
+    anything outside [2000-01-01, now + 5 min] and for non-finite values, never
+    raising. One far-future ``ts_minute`` would otherwise anchor the live read
+    (``MAX(ts_minute)`` in api/_lib/db-gex-strike-expiry.ts) in the future, so
+    its ``ws_series`` would hold only the bogus rows and the REST fallback, which
+    runs only when ``ws_series`` is empty, would stay off for the rest of the day.
+    A decimal or exponent string ("1777663530000.5", "1e3") is neither an integer
+    millisecond count nor ISO-8601, so it is rejected.
     """
-    if v is None or v == "":
+    parsed = timestamps.parse_timestamp(v)
+    if parsed is None:
         return None
-    try:
-        ms = int(Decimal(str(v)))
-    except (InvalidOperation, ValueError):
-        return None
-    dt = datetime.fromtimestamp(ms / 1000.0, tz=UTC)
-    return dt.replace(second=0, microsecond=0)
+    return parsed.replace(second=0, microsecond=0)

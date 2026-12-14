@@ -26,8 +26,15 @@ from handlers.gex_strike_expiry import (
     _to_decimal,
 )
 from state import state
+from utils import timestamps
+from utils.timestamps import MAX_FUTURE_SKEW_MS
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "gex_strike_expiry_sample.json"
+# The fixture's timestamp: 2026-05-01T19:25:30Z.
+_FIXTURE_MS = 1_777_663_530_000
+# The wall clock the timestamp guard sees: five minutes after the fixture's
+# frame, so the future bound is a fixed number and not today's date.
+_NOW_MS = _FIXTURE_MS + 300_000
 # Fixture's expiry is 2026-05-01 — pin "today" to match so the
 # 0DTE-only filter introduced by the greek-heatmap retention spec
 # (docs/superpowers/specs/greek-heatmap-ws-retention-2026-05-15.md)
@@ -42,6 +49,11 @@ def pin_today_to_fixture(monkeypatch):
     explicitly exercise the today-ET filter (TestExpiryNotTodayFilter)
     override this monkeypatch with their own values."""
     monkeypatch.setattr("handlers.gex_strike_expiry._today_et", lambda: _FIXTURE_EXPIRY)
+
+
+@pytest.fixture(autouse=True)
+def pin_clock_to_fixture(monkeypatch):
+    monkeypatch.setattr(timestamps, "_now_ms", lambda: _NOW_MS)
 
 
 @pytest.fixture
@@ -120,6 +132,103 @@ class TestTransformRejection:
     def test_rejects_missing_timestamp(self, handler, payload):
         del payload["timestamp"]
         assert handler._transform(payload) is None
+
+
+# What the old helper turned into a 1970 minute (0, -1), a 1999 minute (one ms
+# before 2000-01-01), a 2100 minute, or raised on (OverflowError for the two
+# non-finite spellings, OSError for 10^17 ms).
+_IMPLAUSIBLE_STAMPS = [0, -1, 946_684_799_999, 4_102_444_800_000, "Infinity", float("inf"), 10**17]
+
+
+def _warning_kinds(mock_log) -> list[str | None]:
+    return [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
+
+
+class TestTimestampGuard:
+    """``timestamp`` goes through utils.timestamps.parse_timestamp, then is cut to the minute.
+
+    One far-future ``ts_minute`` on a today-expiry row would anchor the live
+    read in api/_lib/db-gex-strike-expiry.ts (``MAX(ts_minute)``) in the
+    future, so its ``ws_series`` would hold only the bogus rows and the REST
+    fallback (which runs only when ``ws_series`` is empty) would stay off.
+    """
+
+    @pytest.mark.parametrize("bad", _IMPLAUSIBLE_STAMPS, ids=repr)
+    def test_implausible_stamp_is_rejected_without_raising(self, handler, payload, bad):
+        payload["timestamp"] = bad
+
+        with (
+            patch("handlers.gex_strike_expiry.rate_limited_log") as mock_log,
+            patch("handlers.base.capture_exception") as mock_capture,
+        ):
+            handler._add_row(payload)  # the path a frame takes; it reports a raise to Sentry
+
+        assert handler._batch == []
+        mock_capture.assert_not_called()
+        assert _warning_kinds(mock_log) == ["missing_timestamp"]
+
+    def test_rejection_log_carries_the_raw_stamp(self, handler, payload):
+        payload["timestamp"] = "Infinity"
+
+        with patch("handlers.gex_strike_expiry.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["scope"] == "gex_strike_expiry"
+        assert call.kwargs["kind"] == "missing_timestamp"
+        assert "missing or implausible" in call.kwargs["message"]
+        assert call.kwargs["extra"] == {"ticker": "SPY", "raw_ts": "Infinity"}
+
+    def test_an_absent_stamp_is_logged_with_none(self, handler, payload):
+        del payload["timestamp"]
+
+        with patch("handlers.gex_strike_expiry.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["kind"] == "missing_timestamp"
+        assert call.kwargs["extra"] == {"ticker": "SPY", "raw_ts": None}
+
+    @pytest.mark.parametrize("stamp", [_FIXTURE_MS + 999, str(_FIXTURE_MS + 999)], ids=repr)
+    def test_in_window_stamp_is_cut_to_its_minute(self, handler, payload, col_idx, stamp):
+        payload["timestamp"] = stamp
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["ts_minute"]] == datetime(2026, 5, 1, 19, 25, 0, tzinfo=UTC)
+
+    def test_the_future_bound_follows_the_clock(self, handler, payload, col_idx):
+        # Exactly the allowed skew ahead is accepted (and cut to its minute); one
+        # ms more is not. The bound is the wall clock plus the skew, not a fixed
+        # far-future constant.
+        payload["timestamp"] = _NOW_MS + MAX_FUTURE_SKEW_MS
+        row = handler._transform(payload)
+        assert row[col_idx["ts_minute"]] == datetime(2026, 5, 1, 19, 35, 0, tzinfo=UTC)
+
+        payload["timestamp"] = _NOW_MS + MAX_FUTURE_SKEW_MS + 1
+        with patch("handlers.gex_strike_expiry.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+        assert _warning_kinds(mock_log) == ["missing_timestamp"]
+
+    @pytest.mark.parametrize("fractional", [f"{_FIXTURE_MS}.5", "1e3"], ids=repr)
+    def test_decimal_and_exponent_strings_are_rejected(self, handler, payload, fractional):
+        # UW sends integer milliseconds. The shared parser reads a string of
+        # digits as epoch ms and anything else as ISO-8601, so these are neither;
+        # the old helper truncated the first and read the second as 1000 ms (a
+        # 1970 minute). Pinned so a change to the parser's contract shows up here.
+        payload["timestamp"] = fractional
+
+        with patch("handlers.gex_strike_expiry.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+        assert _warning_kinds(mock_log) == ["missing_timestamp"]
+
+    def test_offset_aware_iso_stamp_is_accepted(self, handler, payload, col_idx):
+        # 14:25:30 at -05:00 is 19:25:30Z. The old helper had no ISO path.
+        payload["timestamp"] = "2026-05-01T14:25:30-05:00"
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["ts_minute"]] == datetime(2026, 5, 1, 19, 25, 0, tzinfo=UTC)
 
 
 class TestEmptyStringNumericQuirk:
