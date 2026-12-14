@@ -4,6 +4,18 @@
 
 Status: draft, 2026-12-14. Two adversarial reviews; author findings settled in the doc. Owner said "go ahead" on the defaults (00:22 CT); Q5 waits for the dry-run counts, Q7 is new. Worktree `.worktrees/flow-sign`, branch `fix/flow-sign`.
 
+> **As built, 2026-12-14 (05:20 CT): every phase shipped.**
+>
+> - **Phases 1, 3, 4 and 6:** pushed and live; the commits are on `main`.
+> - **Phase 2:** the full dry run through 2026-12-11 found no drift in any column, so Q5 had nothing to decide.
+>   - 156 rows were applied after hand checks of 2026-12-11 and 2026-02-09.
+>   - A dry run afterwards plans nothing to write.
+>   - The 33 dates with no `flow_data` rows were left alone (they store 0).
+> - **Phase 5:** the 12-04 refresh had not run, so its items 14–17 were folded in.
+>   - The findings row, Blob `latest/` (27 PNGs) and `ml_plot_analyses` (27 rows, analyzed once) are refreshed.
+>   - `ml/findings.json` and the plots are in b7326c109, and the presenting guide in 80c7106c2.
+>   - The rescore (both frames, per Q7's default) is in `docs/tmp/flow-sign-rescore-2026-12-14.md`.
+
 ## Background
 
 ### The convention
