@@ -58,6 +58,15 @@ vi.mock('../_lib/axiom.js', () => ({
   reportCronRun: vi.fn(),
 }));
 
+// In production the wrappers write each run's state to Upstash (Phase 1c,
+// docs/superpowers/specs/2026-12-12-cron-monitor-trim.md), and this file
+// stubs production for the check-ins. A null streak tags an event open.
+vi.mock('../_lib/cron-state.js', () => ({
+  startCronRun: vi.fn(async (): Promise<void> => undefined),
+  endCronRun: vi.fn(async (): Promise<number | null> => null),
+  countCronFailure: vi.fn(async (): Promise<number | null> => null),
+}));
+
 import handler from '../cron/fetch-market-internals.js';
 import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
