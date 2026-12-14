@@ -40,8 +40,8 @@ and the run date, no per-day P&L or reading, and no cell over fewer than
 Exit codes: 0 ok; 1 a missing or inconsistent input (no file, a column missing,
 a trade day with no day_features row, a skipped row with P&L, a traded row
 without it), or a companion path inside a git work tree that git does not
-ignore (or a git that cannot say), found before anything is written; 2 a bad
-argument.
+ignore (or a git that cannot say, or cannot be run), found before anything is
+written; 2 a bad argument.
 """
 
 from __future__ import annotations
@@ -207,18 +207,24 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
 def companion_exposure(path: Path) -> str | None:
     """Why git could pick up the companion at `path`, or None when it is safe:
     outside any work tree, or inside one and git-ignored. Git's own ignore
-    rules decide, asked from the nearest folder that exists."""
+    rules decide, asked from the nearest folder that exists. A git that cannot
+    answer, or cannot be run at all (missing, not runnable, or past its
+    timeout), leaves the question open, so that is a reason too."""
     base = path.parent
     while not base.exists() and base != base.parent:
         base = base.parent
-    inside = _git(base, "rev-parse", "--is-inside-work-tree")
-    if inside.returncode != 0:
-        if "not a git repository" in inside.stderr:
+    try:
+        inside = _git(base, "rev-parse", "--is-inside-work-tree")
+        if inside.returncode != 0:
+            if "not a git repository" in inside.stderr:
+                return None
+            return f"git could not say where it is: {inside.stderr.strip()}"
+        if inside.stdout.strip() != "true":
             return None
-        return f"git could not say where it is: {inside.stderr.strip()}"
-    if inside.stdout.strip() != "true":
-        return None
-    ignored = _git(base, "check-ignore", "-q", "--", str(path.relative_to(base)))
+        relative = str(path.relative_to(base))
+        ignored = _git(base, "check-ignore", "-q", "--", relative)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"git could not be run: {error}"
     if ignored.returncode == 0:
         return None
     if ignored.returncode == 1:

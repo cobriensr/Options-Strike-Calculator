@@ -253,15 +253,24 @@ def _real_trade(analysis: Analysis) -> list[str]:
         structure="put_spread",
         exit_policy=SETTLEMENT,
     )
-    settle_net = float(settled["pnl_net_mid"].iloc[0]) if len(settled) else NAN
+    shown = ["pnl_gross_mid", "fees", "pnl_net_mid"]
+    settle = (
+        settled.iloc[0][shown].astype(float)
+        if len(settled)
+        else pd.Series(NAN, index=shown)
+    )
     text = (
         f"On {row['date']} at {row['entry']} CT, with SPX at {row['spot_entry']:.2f}, "
         f"the {row['put_short']:.0f}/{row['put_long']:.0f} put spread sold for "
         f"{row['credit_mid']:.2f} at mid ({row['credit_nat']:.2f} natural), the "
         f"closest credit to the OOS median of {median:.2f}. At {EXIT_CLOCK} it was "
         f"bought back for {row['debit_mid']:.2f} at mid ({row['debit_nat']:.2f} "
-        f"natural). Fees were {dollars(row['fees'])}, so it netted "
-        f"{dollars(row['pnl_net_mid'])} at mid and {dollars(row['pnl_net_nat'])} "
-        f"at natural. Held to settlement it would have netted {dollars(settle_net)}."
+        f"natural). It grossed {dollars(row['pnl_gross_mid'])} at mid and "
+        f"{dollars(row['pnl_gross_nat'])} at natural; fees were "
+        f"{dollars(row['fees'])}, so it netted {dollars(row['pnl_net_mid'])} at "
+        f"mid and {dollars(row['pnl_net_nat'])} at natural. Held to settlement it "
+        f"would have grossed {dollars(settle['pnl_gross_mid'])} and, with no "
+        f"closing fee ({dollars(settle['fees'])} in fees), netted "
+        f"{dollars(settle['pnl_net_mid'])}."
     )
     return [*lines, text, ""]

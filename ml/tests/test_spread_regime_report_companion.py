@@ -3,13 +3,14 @@ per-day tables."""
 
 from __future__ import annotations
 
-from spread_regime_report_fixtures import study
+from spread_regime_report_fixtures import HOLD, study
 
 from src.spread_regime import (
     report_analysis,
     report_companion,
     report_format,
     report_rules,
+    simulate,
 )
 
 PNL_SUMS = ["pnl_net_mid", "pnl_net_nat", "pnl_gross_mid", "pnl_gross_nat"]
@@ -55,3 +56,43 @@ def test_the_day_pnl_table_shows_gross_beside_every_net_column():
     # Fees separate the two in every column, so no column repeats its net.
     for i in range(len(specs)):
         assert any(row[3 + 2 * i] != row[4 + 2 * i] for row in rows), specs[i]
+
+
+def test_the_worked_example_states_gross_beside_net_at_mid_and_natural():
+    trades, day_features, manifest = study()
+    analysis = report_analysis.analyze(trades, day_features, manifest)
+    text = report_companion.companion_report(analysis, "2026-12-13")
+    rows = analysis.trades
+    held = rows[
+        (rows["sample"] == report_rules.OOS_SAMPLE.name)
+        & (rows["structure"] == "put_spread")
+        & (rows["exit_policy"] == HOLD)
+        & ~rows["skipped"]
+    ].sort_values(["date", "entry"])
+    # The example's rule: the credit closest to the OOS median, earliest on a tie.
+    row = held.loc[(held["credit_mid"] - held["credit_mid"].median()).abs().idxmin()]
+    settled = rows[
+        (rows["date"] == row["date"])
+        & (rows["entry"] == row["entry"])
+        & (rows["structure"] == "put_spread")
+        & (rows["exit_policy"] == simulate.SETTLEMENT)
+    ].iloc[0]
+    dollars = report_format.dollars
+    assert f"On {row['date']} at {row['entry']} CT" in text
+    assert (
+        f"It grossed {dollars(row['pnl_gross_mid'])} at mid and "
+        f"{dollars(row['pnl_gross_nat'])} at natural; fees were "
+        f"{dollars(row['fees'])}, so it netted {dollars(row['pnl_net_mid'])} at "
+        f"mid and {dollars(row['pnl_net_nat'])} at natural."
+    ) in text
+    assert (
+        f"Held to settlement it would have grossed "
+        f"{dollars(settled['pnl_gross_mid'])} and, with no closing fee "
+        f"({dollars(settled['fees'])} in fees), netted "
+        f"{dollars(settled['pnl_net_mid'])}."
+    ) in text
+    # Fees separate gross from net, and settlement pays no closing fee, so the
+    # check can tell every figure apart.
+    assert row["pnl_gross_mid"] != row["pnl_net_mid"]
+    assert settled["pnl_gross_mid"] != settled["pnl_net_mid"]
+    assert settled["fees"] < row["fees"]

@@ -298,6 +298,26 @@ def test_run_writes_the_companion_inside_the_git_folder_which_nothing_tracks(
         ([(128, "", "fatal: detected dubious ownership in repository\n")], "dubious"),
         # Inside a work tree, but check-ignore itself fails.
         ([(0, "true\n", ""), (128, "", "fatal: bad pathspec\n")], "bad pathspec"),
+        # No git on the PATH, or one that may not be run.
+        (
+            [FileNotFoundError(2, "No such file or directory", "git")],
+            "git could not be run: [Errno 2] No such file or directory: 'git'",
+        ),
+        (
+            [PermissionError(13, "Permission denied", "git")],
+            "git could not be run: [Errno 13] Permission denied: 'git'",
+        ),
+        # A git that hangs, on either question.
+        (
+            [subprocess.TimeoutExpired(["git", "rev-parse"], 60)],
+            "git could not be run: Command '['git', 'rev-parse']' timed out after "
+            "60 seconds",
+        ),
+        (
+            [(0, "true\n", ""), subprocess.TimeoutExpired(["git", "check-ignore"], 60)],
+            "git could not be run: Command '['git', 'check-ignore']' timed out after "
+            "60 seconds",
+        ),
     ],
 )
 def test_run_refuses_when_git_cannot_say_whether_the_companion_is_ignored(
@@ -311,7 +331,10 @@ def test_run_refuses_when_git_cannot_say_whether_the_companion_is_ignored(
     replies = iter(answers)
 
     def git(args, **_):
-        code, out, err = next(replies)
+        answer = next(replies)
+        if isinstance(answer, Exception):
+            raise answer
+        code, out, err = answer
         return subprocess.CompletedProcess(args, code, out, err)
 
     monkeypatch.setattr(report.subprocess, "run", git)

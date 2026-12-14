@@ -243,6 +243,10 @@ def study(seed: int = 7):
                             **no_exit,
                             "exit_policy": simulate.SETTLEMENT,
                             "pnl_net_mid": settled,
+                            # Held to settlement, no closing trade pays a fee.
+                            "fees": 0.0
+                            if skipped
+                            else simulate.fees(len(sides), simulate.SETTLEMENT),
                         }
                     )
                 )
