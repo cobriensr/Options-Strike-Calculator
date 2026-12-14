@@ -514,6 +514,49 @@ describe('metrics.cronDeadlineMissing', () => {
 });
 
 // =============================================================
+// metrics.cronStateFailed
+// =============================================================
+//
+// A cron state write (heartbeat, "still running" marker, failure streak) that
+// gave up after its retries. One name for every cron, with the job and the
+// operation as attributes (spec 2026-12-12-cron-monitor-trim, Phase 1c step 3).
+
+describe('metrics.cronStateFailed', () => {
+  beforeEach(() => {
+    mockMetrics.count.mockClear();
+    mockMetrics.distribution.mockClear();
+  });
+
+  it('counts one cron.state_failed with the job and the op as its only attributes', () => {
+    metrics.cronStateFailed('fetch-spx-candles-1m', 'start');
+
+    expect(mockMetrics.count).toHaveBeenCalledTimes(1);
+    expect(mockMetrics.count).toHaveBeenCalledWith('cron.state_failed', 1, {
+      attributes: { job: 'fetch-spx-candles-1m', op: 'start' },
+    });
+    expect(mockMetrics.distribution).not.toHaveBeenCalled();
+  });
+
+  it('uses the same metric name for every job and op, keeping each as given', () => {
+    metrics.cronStateFailed('backup-tables', 'end-failed');
+    metrics.cronStateFailed('cron-watchdog', 'count');
+
+    expect(mockMetrics.count.mock.calls).toEqual([
+      [
+        'cron.state_failed',
+        1,
+        { attributes: { job: 'backup-tables', op: 'end-failed' } },
+      ],
+      [
+        'cron.state_failed',
+        1,
+        { attributes: { job: 'cron-watchdog', op: 'count' } },
+      ],
+    ]);
+  });
+});
+
+// =============================================================
 // metrics.tokenRefresh
 // =============================================================
 
