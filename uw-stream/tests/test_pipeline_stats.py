@@ -686,8 +686,30 @@ async def test_the_line_carries_every_documented_field(monkeypatch, fresh, lines
                     },
                 },
                 "memory": _MEMORY,
+                "rollup_last_success": {},
             },
         )
+    ]
+
+
+async def test_minute_line_has_rollup_last_success(monkeypatch, fresh, lines):
+    # Railway's log is where the owner checks that a pass has landed: each pass's last
+    # success as an ISO time, and nothing for a pass that has not yet succeeded.
+    def _rollups(s: State) -> None:
+        s.rollup_last_success["net_flow"] = datetime(2026, 12, 14, 15, 1, 5, tzinfo=UTC)
+        s.rollup_last_success["trade_volume_evening"] = datetime(2026, 12, 11, 22, 30, tzinfo=UTC)
+
+    await _drive_reporter(monkeypatch, fresh, [_rollups, _noop_step])
+
+    assert [extra["rollup_last_success"] for _msg, extra in lines] == [
+        {
+            "net_flow": "2026-12-14T15:01:05+00:00",
+            "trade_volume_evening": "2026-12-11T22:30:00+00:00",
+        },
+        {
+            "net_flow": "2026-12-14T15:01:05+00:00",
+            "trade_volume_evening": "2026-12-11T22:30:00+00:00",
+        },
     ]
 
 
@@ -1279,6 +1301,7 @@ async def test_a_report_that_raises_is_logged_and_the_next_minute_still_reports(
                 }
             },
             "memory": _MEMORY,
+            "rollup_last_success": {},
         }
     ]
     # That line is the one that consumes: the pass after it starts from zero.

@@ -25,7 +25,9 @@ Two loops share one ``_Sampled`` accumulator:
   ``memory`` object: the process's resident set and the container's memory in
   MB (null when unreadable) and the size gauges the handlers registered, each
   read once for the line (see ``memory_stats``). It is a reading, not an
-  interval, so nothing resets and the line carries it every minute.
+  interval, so nothing resets and the line carries it every minute. The last key is
+``rollup_last_success``, when each rollup pass last succeeded (ISO 8601, keyed by pass
+name; ``state.rollup_last_success``). It is a reading too, empty until a pass succeeds.
 
 This task is the only thing that resets an interval field. ``_report`` reads
 them all and builds the line, logs it, and only then moves the baselines and
@@ -238,6 +240,10 @@ def _report(sampled: _Sampled, reported: _Reported, minute_start: datetime) -> N
             "handlers": handlers,
             "sockets": sockets,
             "memory": memory,
+            # A reading, like ``memory``: nothing resets, and every line carries it.
+            "rollup_last_success": {
+                name: ts.isoformat() for name, ts in state.rollup_last_success.items()
+            },
         },
     )
 

@@ -1026,6 +1026,25 @@ async def _metrics_body() -> dict:
     )
 
 
+# ── /metrics shape: rollups ──────────────────────────────────
+
+
+async def test_metrics_body_has_rollups_key(monkeypatch, _restore_metrics_token):
+    """``rollups`` maps each pass to the ISO time of its last success; empty before any."""
+    settings.internal_metrics_token = _TOKEN
+    monkeypatch.setattr(state, "rollup_last_success", {})
+
+    assert (await _metrics_body())["rollups"] == {}
+
+    state.rollup_last_success["net_flow"] = datetime(2026, 12, 14, 15, 1, 5, tzinfo=UTC)
+    state.rollup_last_success["trade_volume_evening"] = datetime(2026, 12, 11, 22, 30, tzinfo=UTC)
+
+    assert (await _metrics_body())["rollups"] == {
+        "net_flow": "2026-12-14T15:01:05+00:00",
+        "trade_volume_evening": "2026-12-11T22:30:00+00:00",
+    }
+
+
 async def test_metrics_reports_memory_in_bytes_with_every_gauge(_restore_metrics_token):
     """``memory`` carries the process and container readings as raw bytes (the
     minute line rounds them to MB) and the gauges that read.

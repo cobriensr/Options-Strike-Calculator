@@ -257,6 +257,9 @@ async def metrics(request: web.Request) -> web.Response:
             }
             for name, s in socket_stats.all_stats().items()
         },
+        # Per rollup pass: the ISO UTC time of its last success. A pass that has not
+        # succeeded since boot is absent, and an empty object means none has.
+        "rollups": {name: _iso(ts) for name, ts in state.rollup_last_success.items()},
         # Read now, not cached from the minute line: the process's resident set and the
         # container's memory in bytes (null where unreadable; the minute line gives MB),
         # and the size of each registered in-memory store. See ``memory_stats``.

@@ -159,8 +159,10 @@ Single asyncio process:
      `interval_batch_max`, `interval_queue_hwm`, `held_rows`, `held_since`,
      `held_retries`; zeroed from boot) and
      `sockets` (per shard, `conn0` to `conn8`: `frames`, `trade_frames`,
-     `silences` and `twin`), and a `memory` object (`rss_bytes`,
-     `cgroup_bytes` and `gauges`, read per request). The six handler
+     `silences` and `twin`), a `memory` object (`rss_bytes`,
+     `cgroup_bytes` and `gauges`, read per request) and a `rollups` object
+     (each rollup pass's last success as an ISO UTC time; empty until one
+     succeeds). The six handler
      fields from `flushes` to `interval_queue_hwm` and `receive_queue_hwm` are
      the flush and high-water numbers, `sockets` the per-socket counters and
      `memory` the memory numbers, explained under Pipeline diagnostics below.
@@ -235,6 +237,18 @@ Single asyncio process:
     asyncio. A single daemon worker thread gzips each finalized Periscope
     snapshot and puts it in R2, so the event loop never waits on R2. Off
     unless the four `R2_*` variables are set. See Periscope R2 archive.
+11. **Rollups** (`src/rollups.py`): a scheduler loop and a heartbeat watch over
+    one list of passes, each a SQL rollup from a `ws_*` table into a legacy
+    table. The list is empty today, so the task runs and does nothing. The
+    scheduler wakes on each UTC minute boundary, or earlier when an active pass
+    asks, and runs every active pass once; a success is recorded in
+    `state.rollup_last_success`, which `/metrics` shows as `rollups` and the
+    pipeline minute line as `rollup_last_success`. The heartbeat sends a Sentry
+    warning when a pass has been active for more than 15 minutes
+    (`ROLLUP_STUCK_S`) without a success. It is silent while no pass is active.
+    Each alarm (`rollup_failed`, `rollup_stuck`, `rollup_loop_failed`) goes out
+    once per ET session. Neither loop can end: a failure is logged and the loop
+    goes on, because the death of a background task exits the service.
 
 ## Schema
 
@@ -914,6 +928,7 @@ label is missing from the sequence.
 | `memory`                         | One object on every line, traffic or not: `rss_mb`, `cgroup_mb` and `gauges`. See Memory numbers, below.                                                                                                     |
 | `rss_mb`, `cgroup_mb`            | In `memory`: the process's resident set and the container's memory, in MB to one decimal. `null` when the file cannot be read, never 0.                                                                      |
 | `gauges`                         | In `memory`: the size of each in-memory store that registers a gauge, by name, as a whole number. A gauge that raised that minute is missing.                                                                |
+| `rollup_last_success`            | One object on every line: each rollup pass's last success as an ISO UTC time, keyed by pass name. Empty until a pass has succeeded since boot. A reading: nothing resets it.                                 |
 
 All seconds are rounded to 3 decimals. Memory is in MB of 1,048,576 bytes.
 
