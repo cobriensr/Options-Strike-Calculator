@@ -247,11 +247,13 @@ Single asyncio process:
     heartbeat sends a Sentry warning when a pass has been active for more than
     15 minutes (`ROLLUP_STUCK_S`) without a success. It is silent while no pass
     is active. Each alarm (`rollup_failed`, `rollup_stuck`,
-    `rollup_loop_failed`) goes out once per ET session. Neither loop can end: a
-    failure is logged (one line a pass a minute, with its traceback) and the
-    loop goes on, because the death of a background task exits the service. A
-    pass whose `is_active` or `next_wake` raises counts as inactive, and the
-    passes after it still run.
+    `rollup_loop_failed`) goes out once per ET session, for each pass (and, for
+    `rollup_loop_failed`, each loop). Neither loop can end: a failure is
+    logged (one line a pass a minute, with its traceback) and the loop goes on,
+    because the death of a background task exits the service. A pass whose
+    `is_active` raises counts as inactive. One whose `next_wake` raises still
+    runs at each minute boundary and is still watched, and only loses its early
+    wake. The passes after either still run.
 
 ## Schema
 

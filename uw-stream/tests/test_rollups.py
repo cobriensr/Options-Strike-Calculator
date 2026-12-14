@@ -193,7 +193,7 @@ def _only(events: list[tuple[str, dict]], template: str) -> list[tuple[str, dict
 
 
 # ----------------------------------------------------------------------
-# fire_once: one event per (alarm, source, session), evicted after three days
+# fire_once: one event per (alarm, source, session), evicted after five days
 # ----------------------------------------------------------------------
 
 
@@ -241,16 +241,16 @@ def test_fire_once_alternating_sessions_fires_once_each(start_clock, events):
     assert len(events) == 2
 
 
-def test_fire_once_evicts_sessions_older_than_three_days(start_clock, events):
+def test_fire_once_evicts_sessions_older_than_five_days(start_clock, events):
     clock = start_clock(_ct(14, 10))
-    oldest_kept = date(2026, 12, 11)  # today (12-14) minus 3 days
+    oldest_kept = date(2026, 12, 9)  # today (12-14) minus 5 days
     fire_once("a", "s", oldest_kept, "t")
-    fire_once("b", "s", date(2026, 12, 14), "t")  # a new key runs the eviction: 12-11 stays
+    fire_once("b", "s", date(2026, 12, 14), "t")  # a new key runs the eviction: 12-09 stays
     assert len(events) == 2
     fire_once("a", "s", oldest_kept, "t")
     assert len(events) == 2
 
-    # A day later 12-11 is four days old. Evicting happens when a new key is added,
+    # A day later 12-09 is six days old. Evicting happens when a new key is added,
     # so it stays until then, and a repeat of it is quiet ...
     clock.now += timedelta(days=1)
     fire_once("a", "s", oldest_kept, "t")
@@ -261,13 +261,28 @@ def test_fire_once_evicts_sessions_older_than_three_days(start_clock, events):
     assert len(events) == 4
 
 
-def test_fire_once_sends_a_session_older_than_three_days_only_once(start_clock, events):
-    # Tuesday 12-15: Friday 12-11 is four days back (a Monday holiday between).
+def test_fire_once_keeps_the_friday_session_on_the_tuesday_after_a_monday_holiday(
+    start_clock, events
+):
+    # Tuesday 12-15: Friday 12-11 is four days back, the D-1 of the trade-volume passes.
+    # A key for today runs the eviction in between, and must not drop it.
     start_clock(_ct(15, 10))
     friday = date(2026, 12, 11)
 
+    fire_once("rollup_failed", "trade_volume", friday, "t")
+    fire_once("rollup_failed", "trade_volume", date(2026, 12, 15), "t")
+    fire_once("rollup_failed", "trade_volume", friday, "t")
+
+    assert len(events) == 2
+
+
+def test_fire_once_sends_a_session_older_than_the_window_only_once(start_clock, events):
+    # Tuesday 12-15: Wednesday 12-09 is six days back, outside the five-day window.
+    start_clock(_ct(15, 10))
+    wednesday = date(2026, 12, 9)
+
     for _ in range(3):
-        fire_once("rollup_failed", "trade_volume", friday, "t")
+        fire_once("rollup_failed", "trade_volume", wednesday, "t")
 
     assert len(events) == 1
 
@@ -280,7 +295,7 @@ def test_fire_once_keeps_the_set_bounded_over_many_sessions(start_clock, events)
         clock.now += timedelta(days=1)
 
     assert len(events) == 40  # a new session each day: every one fires
-    assert len(rollups._fired) <= 4  # today and the three days before it
+    assert len(rollups._fired) <= 6  # today and the five days before it
 
 
 # ----------------------------------------------------------------------
@@ -575,10 +590,11 @@ async def test_scheduler_survives_a_raising_next_wake(
     task = spawn(run_rollups(None))
     await clock.run_for(2 * _MINUTE)
 
-    # One alarm, sent by the scheduler, however many times it is asked.
+    # One alarm, sent by the scheduler, however many times it is asked. It names the pass.
     ((_template, kwargs),) = _only(events, _LOOP_FAILED)
     source, exc = kwargs["params"]
-    assert (source, str(exc)) == ("scheduler", "bad pass")
+    assert (source, str(exc)) == ("scheduler:broken", "bad pass")
+    assert kwargs["tags"]["source"] == "scheduler:broken"
     # Still running, and the pass runs at the minute boundaries without its own wake.
     assert not task.done()
     assert broken.runs == [start + timedelta(minutes=k) for k in range(3)]
@@ -637,9 +653,9 @@ async def test_one_raising_is_active_does_not_stop_the_passes_after_it(
     # ... and the heartbeat still watches it: stuck after the limit.
     ((_template, kwargs),) = _only(events, _STUCK)
     assert kwargs["params"] == ("healthy", ROLLUP_STUCK_S)
-    # Each loop alarms once for the broken one.
+    # Each loop alarms once for the broken one, by name.
     sources = sorted(kw["params"][0] for _t, kw in _only(events, _LOOP_FAILED))
-    assert sources == ["heartbeat", "scheduler"]
+    assert sources == ["heartbeat:broken", "scheduler:broken"]
     assert not task.done()
 
 
@@ -702,6 +718,43 @@ async def test_each_pass_that_raises_is_logged_by_name(
     assert all("ValueError" in r.traceback for r in lines)
 
 
+async def test_two_passes_that_raise_in_one_loop_each_send_an_alarm(
+    monkeypatch, start_clock, fresh, events, spawn
+):
+    # The alarm is once per loop, pass and session. Once per loop alone would let the
+    # first pass to raise hide every later one from Sentry for the rest of the session.
+    clock = start_clock(_MONDAY_10_CT)
+    a = _Probe("a", active=_raises_value_error)
+    b = _Probe("b", active=_raises_value_error)
+    monkeypatch.setattr(rollups, "build_passes", lambda _mark: [a.rollup_pass, b.rollup_pass])
+
+    spawn(run_rollups(None))
+    await clock.run_for(3 * _MINUTE)  # four iterations of each loop, all failing
+
+    sources = sorted(kw["params"][0] for _t, kw in _only(events, _LOOP_FAILED))
+    assert sources == ["heartbeat:a", "heartbeat:b", "scheduler:a", "scheduler:b"]
+    assert sorted(kw["tags"]["source"] for _t, kw in _only(events, _LOOP_FAILED)) == sources
+
+
+async def test_a_pass_whose_next_wake_raises_still_runs_each_minute_and_is_watched(
+    monkeypatch, start_clock, fresh, events, spawn
+):
+    clock = start_clock(_MONDAY_10_CT)
+    broken = _Probe("broken", next_wake=_raises_value_error, fail=RuntimeError("never lands"))
+    monkeypatch.setattr(rollups, "build_passes", lambda _mark: [broken.rollup_pass])
+    start = clock.now
+
+    spawn(run_rollups(None))
+    await clock.run_for(ROLLUP_STUCK_S + 2 * _MINUTE)
+
+    # Only the early wake is lost: the pass is active, so it runs at every boundary ...
+    assert broken.runs == [start + timedelta(minutes=k) for k in range(18)]
+    # ... and the heartbeat, which never asks for a wake, still reports it stuck.
+    ((_template, kwargs),) = _only(events, _STUCK)
+    assert kwargs["params"] == ("broken", ROLLUP_STUCK_S)
+    assert [kw["params"][0] for _t, kw in _only(events, _LOOP_FAILED)] == ["scheduler:broken"]
+
+
 async def test_a_pass_that_raises_in_is_active_loses_its_window_start(
     monkeypatch, start_clock, fresh, events
 ):
@@ -714,7 +767,7 @@ async def test_a_pass_that_raises_in_is_active_loses_its_window_start(
     # Counted as inactive: the entry goes, so a return to the window counts from then.
     assert active_since == {}
     ((_template, kwargs),) = _only(events, _LOOP_FAILED)
-    assert kwargs["params"][0] == "heartbeat"
+    assert kwargs["params"][0] == "heartbeat:broken"
 
 
 async def test_run_rollups_unwinds_on_cancel(monkeypatch, start_clock, fresh, events):
@@ -933,7 +986,7 @@ async def test_heartbeat_survives_a_raising_is_active(
     # One alarm from the heartbeat, though two iterations failed.
     ((_template, kwargs),) = _only(events, _LOOP_FAILED)
     source, exc = kwargs["params"]
-    assert (source, str(exc)) == ("heartbeat", "bad is_active")
+    assert (source, str(exc)) == ("heartbeat:flaky", "bad is_active")
     # It went on to the next minute and then did its job: the pass, active from the
     # third look on and never succeeding, is reported stuck.
     assert not task.done()
@@ -982,7 +1035,7 @@ async def test_run_rollups_survives_a_raising_is_active_in_both_loops(
     await clock.run_for(3 * _MINUTE)
 
     sources = sorted(kwargs["params"][0] for _t, kwargs in _only(events, _LOOP_FAILED))
-    assert sources == ["heartbeat", "scheduler"]
+    assert sources == ["heartbeat:broken", "scheduler:broken"]
     assert not task.done()
 
 

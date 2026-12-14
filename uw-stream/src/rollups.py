@@ -33,11 +33,14 @@ heartbeat saw the pass active, and it looks first at the moment this task starts
 Neither loop may end. ``main`` treats a finished background task as a crash and exits
 uw-stream, and Railway restarts it into the same bug with every websocket feed down. So
 each loop guards its whole iteration, and each pass's ``is_active`` and ``next_wake``
-call on its own: a pass that raises counts as inactive (it asks for no wake) and the
-passes after it still run and are still watched. A failure is logged, sent once as
-``rollup_loop_failed`` (see ``fire_once``), and the loop goes on. Only a cancel ends one.
-The log lines are throttled per pass (``rate_limited_log``): Sentry has the one event,
-and a pass that fails every few seconds must not write a traceback every few seconds.
+call on its own. A pass whose ``is_active`` raises counts as inactive: it does not run
+and the heartbeat drops its window. One whose ``next_wake`` raises still runs at each
+minute boundary and is still watched, and only loses its early wake. The passes after
+either still run and are still watched. A failure is logged, sent once per loop, pass
+and session as ``rollup_loop_failed`` (see ``fire_once``), and the loop goes on. Only a
+cancel ends one. The log lines are throttled per pass (``rate_limited_log``): Sentry
+has the one event, and a pass that fails every few seconds must not write a traceback
+every few seconds.
 """
 
 from __future__ import annotations
@@ -55,14 +58,18 @@ from state import state
 
 # A pass that is active, and has gone longer than this without a success, is stuck.
 ROLLUP_STUCK_S = 900
-# The least the scheduler sleeps between two iterations. A rate cap, not a cadence: the
-# fast cadence a pass asks for is 5 s. It holds a wake that is not ahead of the clock,
-# or only just, to a second, so a pass cannot make the scheduler run it again at once.
+# The nearest a pass can ask the scheduler to wake it: a floor on an asked wake only, so
+# the next UTC minute boundary can still be under a second away. A rate cap, not a
+# cadence (the fast cadence a pass asks for is 5 s). It holds a wake that is not ahead
+# of the clock, or only just, to a second, so a pass cannot make the scheduler run it
+# again at once.
 _MIN_WAKE_S = 1
 # After a scheduler iteration fails, the loop waits this long before the next one.
 _LOOP_RETRY_S = 60
-# ``fire_once`` keeps an alarm for the session it names and this many days after it.
-_FIRED_KEEP_DAYS = 3
+# ``fire_once`` keeps an alarm for the session it names and this many days after it. Five
+# covers the Friday session on the Tuesday after a Monday holiday (four days back), the
+# D-1 the trade-volume passes work on.
+_FIRED_KEEP_DAYS = 5
 
 _ET = ZoneInfo("America/New_York")
 
@@ -116,11 +123,11 @@ def fire_once(alarm: str, source: str, session: date, template: str, *params: ob
     grouping, which follows the template.
 
     The fired set is evicted, not cleared on a session change. A call that adds a key
-    first drops the keys whose session is older than today ET minus three days, so the
-    set holds the last few days of a few alarms and sources, and stays bounded. A key
-    already in the set returns before that, so a session older than the window (the
-    Friday of a Monday holiday) is sent once, not on every call: it stays in the set
-    until the next key is added, and an alarm for it after that is sent once more.
+    first drops the keys whose session is older than today ET minus ``_FIRED_KEEP_DAYS``,
+    so the set holds the last few days of a few alarms and sources, and stays bounded. A
+    key already in the set returns before that, so a session older than the window is
+    sent once, not on every call: it stays in the set until the next key is added, and
+    an alarm for it after that is sent once more.
     """
     key = (alarm, source, session)
     if key in _fired:
@@ -153,21 +160,26 @@ def _report_loop_failure(source: str, exc: Exception, pass_name: str = "") -> No
 
     ``source`` names the loop, ``scheduler`` or ``heartbeat``: each has its own alarm.
     ``pass_name`` is the pass whose ``is_active`` or ``next_wake`` raised, or empty for
-    a failure of the whole iteration. The log line is throttled per loop and pass.
+    a failure of the whole iteration. The log line is throttled per loop and pass, and
+    so is the alarm: it is filed under ``<loop>:<pass>``, so the first pass to raise
+    does not hide the next one from Sentry for the rest of the session. The names come
+    from the pass list, which is small and fixed, so the fired set stays bounded.
     """
+    key = f"{source}:{pass_name}"
     rate_limited_log.warning(
         scope="rollups",
         kind="loop_failed",
         message="rollup loop failed",
         extra={"loop": source, "rollup": pass_name, **_error_fields(exc)},
-        key=f"{source}:{pass_name}",
+        key=key,
     )
+    alarm_source = key if pass_name else source
     fire_once(
         "rollup_loop_failed",
-        source,
+        alarm_source,
         _today_et(datetime.now(UTC)),
         "rollup %s loop failed: %s",
-        source,
+        alarm_source,
         exc,
     )
 
@@ -238,8 +250,8 @@ async def _schedule_once(passes: list[RollupPass]) -> None:
     """Run every active pass once, then sleep to the earliest wake any of them asks for.
 
     The wake is the next UTC minute boundary unless an active pass asks for an earlier
-    one, and no wake is nearer than ``_MIN_WAKE_S``. An inactive pass's ``next_wake`` is
-    not asked.
+    one. An asked wake is never nearer than ``_MIN_WAKE_S``; the boundary has no floor,
+    and can be less than that away. An inactive pass's ``next_wake`` is not asked.
     """
     now = datetime.now(UTC)
     for rollup in [p for p in passes if _is_active(p, now, "scheduler")]:
