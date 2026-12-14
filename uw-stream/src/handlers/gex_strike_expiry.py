@@ -332,7 +332,8 @@ def _to_date(v: Any) -> date | None:
 
 
 def _ms_epoch_to_minute(v: Any) -> datetime | None:
-    """Convert a millisecond-epoch timestamp to a minute-truncated UTC dt.
+    """Convert a millisecond-epoch timestamp, or an offset-aware ISO-8601 string,
+    to a minute-truncated UTC dt.
 
     UW's gex_strike_expiry channel pushes sub-second updates; truncating
     to whole minutes is what makes the (ticker, expiry, strike, ts_minute)
