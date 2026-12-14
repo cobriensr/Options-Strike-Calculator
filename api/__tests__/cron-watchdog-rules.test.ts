@@ -33,6 +33,9 @@ import type { CronMiss } from '../_lib/cron-watchdog-rules.js';
 
 const MINUTE_MS = 60_000;
 
+/** The ECMAScript time-value limit: a time further from the epoch is no valid Date. */
+const DATE_LIMIT_MS = 8.64e15;
+
 /** The jobs the spec's examples name, from vercel.json. */
 const CANDLES = 'fetch-spx-candles-1m'; // every minute, 13-21 UTC, weekdays
 const SILENT_BOOM = 'detect-silent-boom'; // every 5 minutes, 13-21 UTC, weekdays
@@ -900,10 +903,21 @@ describe('parseRunHistory', () => {
     ['null', null],
     ['undefined', undefined],
     ['a boolean', true],
+    ['a time past the latest Date', DATE_LIMIT_MS + 1],
+    ['a time before the earliest Date', -(DATE_LIMIT_MS + 1)],
+    ['1e20', 1e20],
+    ['the text of a time past the latest Date', String(DATE_LIMIT_MS + 1)],
   ])('skips %s and counts it', (_name, bad) => {
     expect(parseRunHistory([A, bad, B])).toEqual({
       starts: [A, B],
       skipped: 1,
+    });
+  });
+
+  it('keeps a time at either edge of the Date range', () => {
+    expect(parseRunHistory([DATE_LIMIT_MS, -DATE_LIMIT_MS, A])).toEqual({
+      starts: [-DATE_LIMIT_MS, A, DATE_LIMIT_MS],
+      skipped: 0,
     });
   });
 
@@ -947,9 +961,19 @@ describe('parseMarker', () => {
     ['an object', { m: M }],
     ['a boolean', false],
     ['an empty string', ''],
+    ['a time past the latest Date', DATE_LIMIT_MS + 1],
+    ['a time before the earliest Date', -(DATE_LIMIT_MS + 1)],
+    ['the text of a time past the latest Date', String(DATE_LIMIT_MS + 1)],
   ])('treats %s as malformed and absent', (_name, raw) => {
     expect(parseMarker(raw)).toEqual({ value: null, malformed: true });
   });
+
+  it.each([DATE_LIMIT_MS, -DATE_LIMIT_MS])(
+    'reads %s, the edge of the Date range',
+    (edge) => {
+      expect(parseMarker(edge)).toEqual({ value: edge, malformed: false });
+    },
+  );
 });
 
 describe('parseSchedEntry', () => {
@@ -971,6 +995,14 @@ describe('parseSchedEntry', () => {
     expect(parsed.value).toStrictEqual(entry);
   });
 
+  it.each([DATE_LIMIT_MS, -DATE_LIMIT_MS])(
+    'reads a `since` of %s, the edge of the Date range',
+    (since) => {
+      const edge = { crontabs: entry.crontabs, since };
+      expect(parseSchedEntry(edge)).toEqual({ value: edge, malformed: false });
+    },
+  );
+
   it.each([null, undefined])(
     'treats %s as no entry, which is not malformed',
     (raw) => {
@@ -986,6 +1018,18 @@ describe('parseSchedEntry', () => {
     [
       'a `since` of Infinity',
       { crontabs: entry.crontabs, since: Number.POSITIVE_INFINITY },
+    ],
+    [
+      'a `since` past the latest Date',
+      { crontabs: entry.crontabs, since: DATE_LIMIT_MS + 1 },
+    ],
+    [
+      'a `since` before the earliest Date',
+      { crontabs: entry.crontabs, since: -(DATE_LIMIT_MS + 1) },
+    ],
+    [
+      'JSON text with a `since` past the latest Date',
+      JSON.stringify({ crontabs: entry.crontabs, since: DATE_LIMIT_MS + 1 }),
     ],
     ['`crontabs` that is a number', { crontabs: 5, since: entry.since }],
     ['`crontabs` that is a list', { crontabs: ['*'], since: entry.since }],

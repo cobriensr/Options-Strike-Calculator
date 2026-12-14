@@ -47,9 +47,9 @@ export interface Parsed<T> {
 }
 
 export interface ParsedHistory {
-  /** Finite start times in ms, oldest first, each value once. */
+  /** Start times in ms, oldest first, each value once. */
   starts: number[];
-  /** How many values were not a finite number and were left out. */
+  /** How many values were not a time within the `Date` range and were left out. */
   skipped: number;
 }
 
@@ -121,10 +121,19 @@ export interface SinceDecision {
  */
 const DECIMAL = /^-?\d+(?:\.\d+)?$/;
 
+/** The ECMAScript time-value limit, in ms: a time further from the epoch is no valid `Date`. */
+const MAX_DATE_MS = 8.64e15;
+
+/** A stored time the evaluator can turn into a `Date`; else it is malformed. */
+const isStoredTime = (value: unknown): value is number =>
+  typeof value === 'number' &&
+  Number.isFinite(value) &&
+  Math.abs(value) <= MAX_DATE_MS;
+
 function parseMs(raw: unknown): number | null {
   const value =
     typeof raw === 'string' && DECIMAL.test(raw) ? Number(raw) : raw;
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  return isStoredTime(value) ? value : null;
 }
 
 /** A stored object, whether Upstash handed back the object or its JSON text. */
@@ -142,7 +151,7 @@ function schedEntryFrom(raw: unknown): SchedEntry | null {
   if (typeof value !== 'object' || value === null) return null;
   const { crontabs, since } = value as Record<string, unknown>;
   if (typeof crontabs !== 'string') return null;
-  if (typeof since !== 'number' || !Number.isFinite(since)) return null;
+  if (!isStoredTime(since)) return null;
   return { crontabs, since };
 }
 
@@ -167,9 +176,10 @@ function readStored<T>(
 
 /**
  * The raw `LRANGE` values of `cron:runs:<job>` (item 3.1), as a sorted list of
- * finite start times, each value once. A value that is not a number or a
- * decimal string of one is left out and counted in `skipped`: the caller logs
- * each at `warn`. Sorting and de-duplicating are needed because a retried
+ * start times, each value once. A value that is not a number or a decimal
+ * string of one, or is further from the epoch than a `Date` can hold
+ * (`MAX_DATE_MS`), is left out and counted in `skipped`: the caller logs each at
+ * `warn`. Sorting and de-duplicating are needed because a retried
  * start pushes its value twice, and concurrent starts land out of order.
  */
 export function parseRunHistory(raw: readonly unknown[]): ParsedHistory {
