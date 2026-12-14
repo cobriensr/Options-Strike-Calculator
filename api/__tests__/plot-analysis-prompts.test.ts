@@ -671,6 +671,114 @@ describe('plot-analysis-prompts.ts', () => {
         expect(block).toContain('"opt_vol_pcr": ("Options PCR (end of day)"');
         expect(block).toContain('End-of-day total: not known at 10:00 CT');
       });
+
+      // The flow plots call a source's side from the sign of NCP - NPP, as
+      // flow_leans_up and flow_hits in ml/src/utils/__init__.py do
+      // (docs/superpowers/specs/2026-12-14-flow-sign-readers.md, phase 4).
+      describe('flow plots score the sign of NCP - NPP, not NCP alone', () => {
+        const RULE =
+          'the sign of NCP - NPP (net call premium minus net put premium)';
+        const NO_CALL =
+          'a day where they are equal, or either is missing, is not scored';
+
+        /** Source code of a plot with each comment wrapped over lines joined. */
+        function source(name: string): string {
+          return tagText(plotBlock(name), 'source_code').replace(
+            /\s*\n\s*#?\s*/g,
+            ' ',
+          );
+        }
+
+        /** The quoted column prefixes of the `("prefix", "Label")` pairs. */
+        function prefixes(code: string): string[] {
+          return [...code.matchAll(/\("([a-z_0-9]+)", "[^"]+"\)/g)].map(
+            (m) => m[1] as string,
+          );
+        }
+
+        it('flow_reliability calls flow_hits once per source prefix and says the rule beside it', () => {
+          const code = source('flow_reliability');
+
+          expect(code).toContain('hits = flow_hits(has_flow, prefix)');
+          expect(prefixes(code).sort()).toEqual(
+            [
+              'mt',
+              'qqq',
+              'qqq_etf',
+              'spx',
+              'spy',
+              'spy_etf',
+              'zero_dte',
+            ].sort(),
+          );
+          expect(code).toContain(RULE);
+          expect(code.toLowerCase()).toContain(NO_CALL);
+          expect(code).toContain('None (source skipped) under 5 scored days');
+          expect(code).not.toContain('ncp > 0');
+        });
+
+        it('flow_by_vix calls flow_leans_up once per source and says the rule beside it', () => {
+          const code = source('flow_by_vix');
+
+          expect(code).toContain(
+            'leans_up[prefix] = flow_leans_up(has_dir, prefix, "t1")',
+          );
+          expect(prefixes(code).sort()).toEqual(
+            ['mt', 'qqq', 'spx', 'spy_etf'].sort(),
+          );
+          expect(code).toContain(RULE);
+          expect(code.toLowerCase()).toContain(NO_CALL);
+          expect(code).toContain('fewer than 3 scored days');
+          expect(code).not.toContain('ncp > 0');
+        });
+
+        it('nope_mt_agreement takes mt_bull from flow_leans_up and says the rule beside it', () => {
+          const code = source('nope_mt_agreement');
+
+          expect(code).toContain(
+            'd = d.assign(mt_bull=flow_leans_up(d, "mt", "t1")).dropna(subset=["mt_bull"])',
+          );
+          expect(code).toContain(RULE);
+          expect(code.toLowerCase()).toContain(NO_CALL);
+          expect(code).toContain('MIN_N_FOR_TEST (10)');
+          expect(code).not.toContain('ncp > 0');
+          expect(code).not.toContain('mt_ncp_t1"] > 0');
+        });
+
+        it('says in plain words that flow_reliability and nope_mt_agreement read NCP - NPP', () => {
+          const reliability = tagText(
+            plotBlock('flow_reliability'),
+            'feature_context',
+          );
+          const agreement = tagText(
+            plotBlock('nope_mt_agreement'),
+            'feature_context',
+          );
+
+          expect(reliability).toContain(RULE);
+          expect(reliability).toContain('when call buying beats put buying');
+          expect(reliability).toContain('fewer than 5 scored days');
+          expect(agreement).toContain(
+            'Market Tide leans bullish when its NCP - NPP at checkpoint T1 is above zero',
+          );
+          expect(agreement).toContain(
+            'a day where the two are equal or either is missing makes no call',
+          );
+          expect(agreement).not.toContain('(mt_ncp_t1)');
+          expect(
+            tagText(plotBlock('nope_mt_agreement'), 'analysis_guidance'),
+          ).not.toContain('Market Tide > 0');
+        });
+
+        it.each(CAROUSEL_PLOTS)(
+          '%s has no description that says "sign of the NCP"',
+          (name) => {
+            expect(tagText(plotBlock(name), 'feature_context')).not.toMatch(
+              /sign of the NCP/i,
+            );
+          },
+        );
+      });
     });
   });
 

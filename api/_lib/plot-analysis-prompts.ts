@@ -152,7 +152,11 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 //   - the correlation heatmap also labels the charm slope, the dark-pool
 //     columns and the IV crush rate (EOD), and iv_open (retired);
 //   - the charm-pattern panels, the stationarity panels for the dark pool and
-//     iv_open, and the dark-pool plot carry the same notes.
+//     iv_open, and the dark-pool plot carry the same notes;
+//   - the three flow plots (flow_reliability, flow_by_vix, nope_mt_agreement)
+//     score a source on the sign of NCP - NPP through flow_hits and
+//     flow_leans_up in ml/src/utils/__init__.py, not on NCP alone
+//     (docs/superpowers/specs/2026-12-14-flow-sign-readers.md, phase 4).
 
 const SRC_CORRELATIONS = `def plot_correlation_heatmap(df: pd.DataFrame) -> None:
     features = [
@@ -236,18 +240,27 @@ const SRC_RANGE_BY_REGIME = `def plot_range_by_regime(df: pd.DataFrame) -> None:
 const SRC_FLOW_RELIABILITY = `def plot_flow_reliability(df: pd.DataFrame) -> None:
     has_flow = df[df["settlement_direction"].notna()].copy()
 
+    # (column prefix, label)
     sources = [
-        ("spy_etf_ncp_t1", "SPY ETF Tide"),
-        ("qqq_etf_ncp_t1", "QQQ ETF Tide"),
-        ("mt_ncp_t1", "Market Tide"),
-        ("qqq_ncp_t1", "QQQ Net Flow"),
-        ("zero_dte_ncp_t1", "0DTE Index"),
-        ("spy_ncp_t1", "SPY Net Flow"),
-        ("spx_ncp_t1", "SPX Net Flow"),
+        ("spy_etf", "SPY ETF Tide"),
+        ("qqq_etf", "QQQ ETF Tide"),
+        ("mt", "Market Tide"),
+        ("qqq", "QQQ Net Flow"),
+        ("zero_dte", "0DTE Index"),
+        ("spy", "SPY Net Flow"),
+        ("spx", "SPX Net Flow"),
     ]
 
     # For each source: compute directional accuracy
-    # correct = ((ncp > 0) == actual_up).sum()
+    for prefix, label in sources:
+        # hits = (correct, scored) at T1, or None. A source's side is the sign
+        # of NCP - NPP (net call premium minus net put premium). A day where
+        # they are equal, or either is missing, is not scored. None (source
+        # skipped) under 5 scored days.
+        hits = flow_hits(has_flow, prefix)
+        if hits is None:
+            continue
+        correct, total = hits
     # Wilson confidence intervals computed per source
     # Significant if CI excludes 0.50
 
@@ -519,9 +532,15 @@ const SRC_PIN_COMPOSITE = String.raw`# Pin composite strategy comparison:
 
 const SRC_FLOW_BY_VIX = `def plot_flow_by_vix(df: pd.DataFrame) -> None:
     # Grouped bar chart: top 4 flow sources by VIX regime
+    top_sources = [("mt", "Mkt Tide"), ("qqq", "QQQ Flow"),
+                   ("spy_etf", "SPY ETF"), ("spx", "SPX Flow")]  # (prefix, label)
+    # Each source's call per day, once: True up, False down, <NA> no call
+    #   leans_up[prefix] = flow_leans_up(has_dir, prefix, "t1")
+    # A source's side is the sign of NCP - NPP (net call premium minus net put
+    # premium). A day where they are equal, or either is missing, is not scored.
     # Each group of bars = one flow source, each bar = one VIX regime bucket
     # Bar colors: one per VIX regime (green <15, blue 15-20, orange 20-25, red 25+), legend titled "VIX Regime"
-    # Skips regime buckets with n < 3
+    # Skips regime buckets with fewer than 3 scored days
     # Skips entirely if VIX is all-null
     # Y-axis: "Accuracy (%)" with 50% dashed reference line
     # X-axis: one group per flow source (Mkt Tide, QQQ Flow, SPY ETF, SPX Flow)
@@ -624,8 +643,13 @@ const SRC_NOPE_DIRECTION_BY_SIGN = `def q1_direction_by_sign(df: pd.DataFrame) -
 
 const SRC_NOPE_MT_AGREEMENT = `def q2_mt_agreement(df: pd.DataFrame) -> dict:
     # Tests whether NOPE + Market Tide agreement beats either alone
+    # mt_bull is True up, False down, <NA> no call. Market Tide's side is the
+    # sign of NCP - NPP (net call premium minus net put premium), mt_ncp_t1 -
+    # mt_npp_t1. A day where they are equal, or either is missing, is not
+    # scored: it is dropped before the MIN_N_FOR_TEST (10) check, so it leaves
+    # n and every group below.
+    d = d.assign(mt_bull=flow_leans_up(d, "mt", "t1")).dropna(subset=["mt_bull"])
     d["nope_bull"] = d["nope_t1"] > 0
-    d["mt_bull"] = d["mt_ncp_t1"] > 0
     d["up_day"] = d["settlement"] > d["day_open"]
 
     agree_bull = d[d["nope_bull"] & d["mt_bull"]]      # both bullish
@@ -791,7 +815,7 @@ ${plotRefBlock(
 ${plotRefBlock(
   'flow_reliability',
   SRC_FLOW_RELIABILITY,
-  'Horizontal bar chart ranking 7 flow data sources by their accuracy at predicting settlement direction (UP vs DOWN). Each bar shows the percentage of days where the sign of the NCP (net call premium) at checkpoint T1 matched the actual settlement direction. Wilson 95% confidence intervals are shown. Sources are colored green (>55%, useful), gray (45-55%, coin flip), or red (<45%, anti-signal). An asterisk (*) marks sources where the CI excludes 50% (statistically significant).',
+  'Horizontal bar chart ranking 7 flow data sources by their accuracy at predicting settlement direction (UP vs DOWN). Each bar shows the percentage of days where the sign of NCP - NPP (net call premium minus net put premium) at checkpoint T1 matched the actual settlement direction: a source leans up when call buying beats put buying. A day where the two are equal or either is missing is not scored, and a source with fewer than 5 scored days is left off. Wilson 95% confidence intervals are shown. Sources are colored green (>55%, useful), gray (45-55%, coin flip), or red (<45%, anti-signal). An asterisk (*) marks sources where the CI excludes 50% (statistically significant).',
   'This is one of the most critical plots for the live trading system. Focus on: (1) which sources are statistically significant — only those with * should be trusted for directional calls, (2) whether SPX Net Flow is confirmed as an anti-signal (the live system already weights it at 10% and notes its 31% accuracy), (3) the ranking order — does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%)? If a low-weighted source is outperforming, the weights should be reconsidered, (4) any source that flipped from useful to anti-signal or vice versa compared to previous runs.',
 )}
 
@@ -938,8 +962,8 @@ ${plotRefBlock(
 ${plotRefBlock(
   'nope_mt_agreement',
   SRC_NOPE_MT_AGREEMENT,
-  'Three-bar chart showing correct prediction rates when NOPE and Market Tide (mt_ncp_t1) agree bullish, agree bearish, or disagree at checkpoint T1. For agree-bullish, correct = up-day rate. For agree-bearish, correct = down-day rate (inverted). For disagree, up-day rate is shown as reference only (no prediction made). Overall up-rate baseline shown as blue dashed line.',
-  'Focus on: (1) whether agreement boosts accuracy — if agree-bull correct rate (say 75%) significantly exceeds both NOPE-alone (~60%) and Market Tide-alone (~61%), the conjunction filter may add real value and would be worth testing as a live-prompt signal; say whether the plot supports that claim, given its sample sizes, (2) the agree-bearish correct rate — this is the harder test since down days are the minority class; a high rate here (>60%) would be especially valuable for CCS selection, (3) the disagree bar — if disagreement up-rate is near 50%, conflicting signals genuinely indicate uncertainty and the system should reduce confidence or sit out, (4) the agree-bull vs agree-bear sample sizes — extreme asymmetry (e.g., 25 agree-bull vs 5 agree-bear) means the bearish agreement rate is unreliable, (5) the operational implication: define the specific conjunction rule ("if NOPE > 0 AND Market Tide > 0, then bullish bias at +X confidence") and the expected P&L impact at 9:1 risk/reward.',
+  'Three-bar chart showing correct prediction rates when NOPE and Market Tide agree bullish, agree bearish, or disagree at checkpoint T1. Market Tide leans bullish when its NCP - NPP at checkpoint T1 is above zero (net call premium minus net put premium, mt_ncp_t1 - mt_npp_t1) and bearish when it is below zero; a day where the two are equal or either is missing makes no call and is left out of every bar. For agree-bullish, correct = up-day rate. For agree-bearish, correct = down-day rate (inverted). For disagree, up-day rate is shown as reference only (no prediction made). Overall up-rate baseline shown as blue dashed line.',
+  'Focus on: (1) whether agreement boosts accuracy — if agree-bull correct rate (say 75%) significantly exceeds both NOPE-alone (~60%) and Market Tide-alone (~61%), the conjunction filter may add real value and would be worth testing as a live-prompt signal; say whether the plot supports that claim, given its sample sizes, (2) the agree-bearish correct rate — this is the harder test since down days are the minority class; a high rate here (>60%) would be especially valuable for CCS selection, (3) the disagree bar — if disagreement up-rate is near 50%, conflicting signals genuinely indicate uncertainty and the system should reduce confidence or sit out, (4) the agree-bull vs agree-bear sample sizes — extreme asymmetry (e.g., 25 agree-bull vs 5 agree-bear) means the bearish agreement rate is unreliable, (5) the operational implication: define the specific conjunction rule ("if NOPE > 0 AND Market Tide NCP - NPP > 0, then bullish bias at +X confidence") and the expected P&L impact at 9:1 risk/reward.',
 )}
 
 ${plotRefBlock(
