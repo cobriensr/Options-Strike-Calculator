@@ -13,6 +13,8 @@ Outputs:
       force-added to git, and the repo is public
   <out-dir>/credit-spread-regime-backtest-<run date>-days.md  every per-day table;
       docs/tmp/ is gitignored and this file is never added
+  <out-dir>/credit-spread-regime-backtest-<run date>-days-cumulative.png  the
+      dated day curve over every day; local only, like the companion
   ml/plots/spread-regime/*.png                                 three aggregate plots
 
 Run from `ml/`:
@@ -30,18 +32,22 @@ Modules, imported one way (each only from those before it):
   report_sections   the tracked report's descriptive sections
   report_tracked    the tracked report
   report_companion  the per-day companion
-  report_plots      the three plots
+  report_plots      the three plots and the local day curve
   report            inputs, consistency checks, `run` and the command line
 
-The tracked report carries no date-level value: no date but the sample bounds
-and the run date, no per-day P&L or reading, and no cell over fewer than
-`MIN_TRACKED_DAYS` days (its values would be one or two days').
+Tracked files (the report and the three plots) carry no dated per-day value: no
+date but the sample bounds and the run date, and no per-day P&L or reading by
+date; the distribution plot shows undated per-day P&L. No cell rests on fewer
+than `MIN_TRACKED_DAYS` days (its values would be one or two days'), and the
+descriptive P&L holds out any day in such a group of a printed partition, so no
+total less the groups shown gives it away.
 
 Exit codes: 0 ok; 1 a missing or inconsistent input (no file, a column missing,
 a trade day with no day_features row, a skipped row with P&L, a traded row
-without it), or a companion path inside a git work tree that git does not
-ignore (or a git that cannot say, or cannot be run), found before anything is
-written; 2 a bad argument.
+without it, a traded hold_1430 row with no settlement row), or a companion or
+day-curve path inside a git work tree that git does not ignore (or a git that
+cannot say, or cannot be run), found before anything is written; 2 a bad
+argument.
 """
 
 from __future__ import annotations
@@ -68,7 +74,7 @@ from src.spread_regime.report_analysis import (
     analyze,
 )
 from src.spread_regime.report_companion import companion_report
-from src.spread_regime.report_plots import write_plots
+from src.spread_regime.report_plots import write_day_curve, write_plots
 from src.spread_regime.report_rules import (
     BUCKET_LABELS,
     DAY_READ_COLUMNS,
@@ -82,7 +88,7 @@ from src.spread_regime.report_tracked import (
     excluded_text,
     tracked_report,
 )
-from src.spread_regime.simulate import TRADES_FILE
+from src.spread_regime.simulate import HOLD_1430, SETTLEMENT, TRADES_FILE
 
 MANIFEST_FILE = "manifest.csv"
 REPORT_STEM = "credit-spread-regime-backtest"
@@ -108,7 +114,7 @@ def load_inputs(data_dir: Path) -> Inputs | None:
     """The three inputs, or None (after logging why) when one is missing or
     inconsistent. Each parquet's schema is read before any of its rows."""
     for name, columns, hint in (
-        (TRADES_FILE, TRADE_READ_COLUMNS, "run simulate"),
+        (TRADES_FILE, TRADE_READ_COLUMNS, "run simulate_run"),
         (FEATURES_FILE, DAY_READ_COLUMNS, "run features build"),
     ):
         path = data_dir / name
@@ -157,6 +163,18 @@ def _inconsistencies(trades: pd.DataFrame, day_features: pd.DataFrame) -> list[s
     if blank.any():
         problems.append(
             f"{TRADES_FILE}: traded rows with a missing P&L: {int(blank.sum())}"
+        )
+    # The companion's worked example reads a traded entry's settlement row.
+    entry = ["date", "entry", "structure"]
+    held = trades.loc[(trades["exit_policy"] == HOLD_1430) & ~trades["skipped"]]
+    settled = trades.loc[trades["exit_policy"] == SETTLEMENT]
+    unsettled = ~pd.MultiIndex.from_frame(held[entry]).isin(
+        pd.MultiIndex.from_frame(settled[entry])
+    )
+    if unsettled.any():
+        problems.append(
+            f"{TRADES_FILE}: traded {HOLD_1430} rows with no {SETTLEMENT} row: "
+            f"{int(unsettled.sum())}: run simulate_run"
         )
     return problems
 
@@ -233,20 +251,22 @@ def companion_exposure(path: Path) -> str | None:
 
 
 def run(data_dir: Path, out_dir: Path) -> int:
-    """Write the tracked report, its companion and the plots. Returns the exit
-    code; an input problem, or a companion git could pick up, stops it before
-    anything is written."""
+    """Write the tracked report, its companion, the plots and the day curve.
+    Returns the exit code; an input problem, or a companion or day curve git
+    could pick up, stops it before anything is written."""
     today = run_date()
     tracked = out_dir / f"{REPORT_STEM}-{today}.md"
     companion = out_dir / f"{REPORT_STEM}-{today}-days.md"
-    exposure = companion_exposure(companion)
-    if exposure is not None:
-        _log(
-            f"{companion}: {exposure}. The per-day companion must never be "
-            "committed: pick an --out-dir git ignores (docs/tmp/) or one outside "
-            "the repo"
-        )
-        return EXIT_ERROR
+    curve = out_dir / f"{REPORT_STEM}-{today}-days-cumulative.png"
+    for private in (companion, curve):
+        exposure = companion_exposure(private)
+        if exposure is not None:
+            _log(
+                f"{private}: {exposure}. The per-day companion and its day curve "
+                "must never be committed: pick an --out-dir git ignores "
+                "(docs/tmp/) or one outside the repo"
+            )
+            return EXIT_ERROR
     inputs = load_inputs(data_dir)
     if inputs is None:
         return EXIT_ERROR
@@ -263,6 +283,8 @@ def run(data_dir: Path, out_dir: Path) -> int:
     _log(f"wrote {tracked}")
     _log(f"wrote {companion} (local only: never add it to git)")
     write_plots(analysis)
+    write_day_curve(analysis, curve)
+    _log(f"wrote {curve} (local only: never add it to git)")
     for line in summary_lines(analysis):
         _log(line)
     return 0

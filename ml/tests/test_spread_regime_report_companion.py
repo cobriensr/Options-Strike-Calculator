@@ -3,6 +3,8 @@ per-day tables."""
 
 from __future__ import annotations
 
+import re
+
 from spread_regime_report_fixtures import HOLD, study
 
 from src.spread_regime import (
@@ -96,3 +98,26 @@ def test_the_worked_example_states_gross_beside_net_at_mid_and_natural():
     assert row["pnl_gross_mid"] != row["pnl_net_mid"]
     assert settled["pnl_gross_mid"] != settled["pnl_net_mid"]
     assert settled["fees"] < row["fees"]
+
+
+def test_the_worked_example_names_a_skipped_settlement_rather_than_print_zeros():
+    trades, day_features, manifest = study()
+    analysis = report_analysis.analyze(trades, day_features, manifest)
+    text = report_companion.companion_report(analysis, "2026-12-13")
+    day, entry = re.search(r"On (\S+) at (\S+) CT", text).groups()
+    # simulate skips the settlement row of a day with no settlement spot.
+    settlement = (
+        (trades["date"] == day)
+        & (trades["entry"] == entry)
+        & (trades["structure"] == "put_spread")
+        & (trades["exit_policy"] == simulate.SETTLEMENT)
+    )
+    assert settlement.sum() == 1
+    trades.loc[settlement, "skipped"] = True
+    trades.loc[settlement, "skip_reason"] = simulate.NO_SETTLEMENT
+    trades.loc[settlement, ["fees", *PNL_SUMS]] = 0.0
+    analysis = report_analysis.analyze(trades, day_features, manifest)
+    text = report_companion.companion_report(analysis, "2026-12-13")
+    assert f"On {day} at {entry} CT" in text
+    assert f"Held to settlement: no settlement ({simulate.NO_SETTLEMENT})." in text
+    assert "Held to settlement it would have grossed" not in text

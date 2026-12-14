@@ -112,8 +112,12 @@ def test_run_writes_both_reports_and_the_three_plots(tmp_path, monkeypatch, caps
     assert report.main(["run", "--data-dir", str(data), "--out-dir", str(out)]) == 0
     tracked = sorted(out.glob("credit-spread-regime-backtest-*[0-9].md"))
     companion = sorted(out.glob("credit-spread-regime-backtest-*-days.md"))
+    curve = sorted(out.glob("credit-spread-regime-backtest-*-days-cumulative.png"))
     assert len(tracked) == 1
     assert len(companion) == 1
+    # The dated day curve sits beside the companion, not with the tracked plots.
+    assert len(curve) == 1
+    assert curve[0].name == companion[0].name.replace(".md", "-cumulative.png")
     assert {path.name for path in plots.iterdir()} == set(report_rules.PLOT_FILES)
     assert "deep-negative cut" in capsys.readouterr().out
 
@@ -229,6 +233,40 @@ def test_run_with_inconsistent_trades_exits_1_and_says_why(
     assert not out.exists()
 
 
+@pytest.mark.parametrize("skipped_hold", [False, True])
+def test_run_refuses_a_traded_entry_with_no_settlement_row(
+    tmp_path, monkeypatch, capsys, skipped_hold
+):
+    # Every traded 14:30 row needs its settlement row: the companion's worked
+    # example reads it. A skipped entry closes nothing, so it needs none.
+    monkeypatch.setattr(report_plots, "PLOT_DIR", tmp_path / "plots")
+    data = tmp_path / "data"
+    write_study(data)
+    path = data / simulate.TRADES_FILE
+    trades = pd.read_parquet(path)
+    hold = trades["exit_policy"] == simulate.HOLD_1430
+    first = trades.loc[hold & (trades["skipped"] == skipped_hold)].iloc[0]
+    settlement = (
+        (trades["date"] == first["date"])
+        & (trades["entry"] == first["entry"])
+        & (trades["structure"] == first["structure"])
+        & (trades["exit_policy"] == simulate.SETTLEMENT)
+    )
+    assert settlement.sum() == 1
+    trades.loc[~settlement].to_parquet(path, index=False)
+    out = tmp_path / "out"
+    code = report.main(["run", "--data-dir", str(data), "--out-dir", str(out)])
+    printed = capsys.readouterr().out
+    said = "traded hold_1430 rows with no settlement row: 1"
+    if skipped_hold:
+        assert code == 0
+        assert said not in printed
+    else:
+        assert code == 1
+        assert said in printed
+        assert not out.exists()
+
+
 # ── Where the companion may land ────────────────────────────────────────────
 
 
@@ -256,6 +294,28 @@ def test_run_refuses_an_out_dir_in_a_work_tree_where_git_would_track_the_compani
     printed = capsys.readouterr().out
     assert "-days.md" in printed
     assert "not git-ignored" in printed
+    assert not out.exists()
+    assert not plots.exists()
+
+
+def test_run_refuses_an_out_dir_where_git_would_track_the_day_curve(
+    tmp_path, monkeypatch, capsys
+):
+    # Git ignores the companion here but not the dated curve beside it, so
+    # nothing is written.
+    data = tmp_path / "data"
+    write_study(data)
+    repo = git_work_tree(tmp_path / "repo", "ignored")
+    (repo / ".gitignore").write_text("*-days.md\n", encoding="utf-8")
+    plots = tmp_path / "plots"
+    monkeypatch.setattr(report_plots, "PLOT_DIR", plots)
+    out = repo / "reports"
+    assert report.main(["run", "--data-dir", str(data), "--out-dir", str(out)]) == 1
+    printed = capsys.readouterr().out
+    assert "-days-cumulative.png: it is inside a git work tree and not git-ignored" in (
+        printed
+    )
+    assert "-days.md:" not in printed
     assert not out.exists()
     assert not plots.exists()
 

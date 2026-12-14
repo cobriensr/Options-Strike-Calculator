@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from src.spread_regime import manage
-from src.spread_regime.pricing import EXIT_CLOCK, NAN
+from src.spread_regime.pricing import EXIT_CLOCK
 from src.spread_regime.report_analysis import (
     Analysis,
     day_masks,
@@ -246,19 +246,14 @@ def _real_trade(analysis: Analysis) -> list[str]:
         return [*lines, "No out-of-sample put spread traded.", ""]
     median = float(held["credit_mid"].median())
     row = held.loc[(held["credit_mid"] - median).abs().idxmin()]
-    settled = select_rows(
+    # report._inconsistencies refuses a traded entry with no settlement row.
+    settle = select_rows(
         trades,
         date=row["date"],
         entry=row["entry"],
         structure="put_spread",
         exit_policy=SETTLEMENT,
-    )
-    shown = ["pnl_gross_mid", "fees", "pnl_net_mid"]
-    settle = (
-        settled.iloc[0][shown].astype(float)
-        if len(settled)
-        else pd.Series(NAN, index=shown)
-    )
+    ).iloc[0]
     text = (
         f"On {row['date']} at {row['entry']} CT, with SPX at {row['spot_entry']:.2f}, "
         f"the {row['put_short']:.0f}/{row['put_long']:.0f} put spread sold for "
@@ -268,9 +263,15 @@ def _real_trade(analysis: Analysis) -> list[str]:
         f"natural). It grossed {dollars(row['pnl_gross_mid'])} at mid and "
         f"{dollars(row['pnl_gross_nat'])} at natural; fees were "
         f"{dollars(row['fees'])}, so it netted {dollars(row['pnl_net_mid'])} at "
-        f"mid and {dollars(row['pnl_net_nat'])} at natural. Held to settlement it "
-        f"would have grossed {dollars(settle['pnl_gross_mid'])} and, with no "
-        f"closing fee ({dollars(settle['fees'])} in fees), netted "
-        f"{dollars(settle['pnl_net_mid'])}."
+        f"mid and {dollars(row['pnl_net_nat'])} at natural."
     )
+    if settle["skipped"]:
+        text += f" Held to settlement: no settlement ({settle['skip_reason']})."
+    else:
+        text += (
+            " Held to settlement it would have grossed "
+            f"{dollars(settle['pnl_gross_mid'])} and, with no closing fee "
+            f"({dollars(settle['fees'])} in fees), netted "
+            f"{dollars(settle['pnl_net_mid'])}."
+        )
     return [*lines, text, ""]
