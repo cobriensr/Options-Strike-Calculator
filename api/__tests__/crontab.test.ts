@@ -4,7 +4,8 @@
  * The crontab evaluator behind the cron watchdog and the failure-streak
  * thresholds. Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md
  * ("Phase 1c", item 1). The two tables from the spec are here row for row,
- * plus the edges the spec leaves to the implementation.
+ * plus the edges the spec leaves to the implementation. `countTicks` is the
+ * Phase 1d addition (item 3.2, last bullet).
  *
  * Dates: 2026-12-06 and 2026-12-13 are Sundays, so 2026-12-14 is a Monday.
  * Crontabs are read in UTC.
@@ -14,6 +15,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
+  countTicks,
   expandField,
   parseCron,
   previousTick,
@@ -481,4 +483,304 @@ describe('every vercel.json crontab', () => {
       }
     },
   );
+});
+
+// =============================================================
+// countTicks
+// =============================================================
+//
+// The number of ticks `t` with `after < t <= upTo`, compared in ms: a tick at
+// the `after` instant is not counted, one at the `upTo` instant is, and
+// neither bound is floored to its minute. The expected numbers in the table
+// are worked by hand; the reference counts below build the same number two
+// other ways.
+
+/** Every tick minute of the crontabs' union that lies in `(after, upTo]`, one minute at a time. */
+function countByMinute(
+  crontabs: readonly string[],
+  after: Date,
+  upTo: Date,
+): number {
+  const parsed = crontabs.map(parseCron);
+  let count = 0;
+  // The first minute start strictly after `after`.
+  let minute = Math.floor(after.getTime() / MINUTE_MS) * MINUTE_MS + MINUTE_MS;
+  for (; minute <= upTo.getTime(); minute += MINUTE_MS) {
+    const at = new Date(minute);
+    if (
+      parsed.some(
+        ({ daysOfWeek, hours, minutes }) =>
+          daysOfWeek.has(at.getUTCDay()) &&
+          hours.has(at.getUTCHours()) &&
+          minutes.has(at.getUTCMinutes()),
+      )
+    ) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/** The same count by walking back from `upTo` with `previousTick`, one tick at a time. */
+function countByWalk(
+  crontabs: readonly string[],
+  after: Date,
+  upTo: Date,
+): number {
+  let count = 0;
+  let tick = previousTick(crontabs, upTo);
+  while (tick != null && tick.getTime() > after.getTime()) {
+    count++;
+    tick = previousTick(crontabs, new Date(tick.getTime() - MINUTE_MS));
+  }
+  return count;
+}
+
+describe('countTicks', () => {
+  it.each([
+    {
+      name: 'inside one hour: the tick at `after` is out, the one at `upTo` is in',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-14T13:00:00Z', // Mon
+      upTo: '2026-12-14T13:30:00Z',
+      want: 6, // 13:05, :10, :15, :20, :25, :30
+    },
+    {
+      name: 'an hour with no tick in it',
+      crontabs: ['30 13,14 * * 1-5'],
+      after: '2026-12-14T13:31:00Z',
+      upTo: '2026-12-14T14:29:00Z',
+      want: 0,
+    },
+    {
+      name: 'across a night: the last tick of one day and the first three of the next',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-14T21:50:00Z', // Mon
+      upTo: '2026-12-15T13:10:00Z', // Tue
+      want: 4, // Mon 21:55, then Tue 13:00, 13:05, 13:10
+    },
+    {
+      name: 'across a weekend',
+      crontabs: ['30 13,14 * * 1-5'],
+      after: '2026-12-11T14:00:00Z', // Fri
+      upTo: '2026-12-14T14:00:00Z', // Mon
+      want: 2, // Fri 14:30, Mon 13:30
+    },
+    {
+      name: 'across the week boundary, Saturday 23:59 into Sunday 00:00',
+      crontabs: ['59 23 * * 6', '0 0 * * 0'],
+      after: '2026-12-12T23:58:00Z', // Sat
+      upTo: '2026-12-13T00:00:00Z', // Sun
+      want: 2,
+    },
+    {
+      name: 'a Sunday 00:00 tick, from Saturday noon',
+      crontabs: ['0 0 * * 0'],
+      after: '2026-12-12T12:00:00Z',
+      upTo: '2026-12-13T00:00:00Z',
+      want: 1,
+    },
+    {
+      name: 'across four whole weeks of a weekly job, the last tick on the upper bound',
+      crontabs: ['0 5 * * 0'],
+      after: '2026-12-13T05:00:00Z', // Sun, a tick
+      upTo: '2027-01-10T05:00:00Z', // Sun, a tick
+      want: 4, // Dec 20, Dec 27, Jan 3, Jan 10
+    },
+    {
+      name: 'across exactly three whole weeks: 540 ticks a week',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-13T00:00:00Z', // Sun
+      upTo: '2027-01-03T00:00:00Z', // Sun, three weeks on
+      want: 1620,
+    },
+    {
+      name: 'whole weeks and the two partial weeks around them',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-14T13:07:00Z', // Mon
+      upTo: '2027-01-06T13:07:00Z', // Wed, three weeks and two days on
+      // 3 x 540, then Mon after 13:07 (106) + Tue (108) + Wed 13:00, 13:05 (2)
+      want: 1836,
+    },
+    {
+      name: 'one whole week of three crontabs on separate minutes',
+      crontabs: POPULATE_PERISCOPE, // 15 + 210 + 30 ticks a week
+      after: '2026-12-13T00:00:00Z',
+      upTo: '2026-12-20T00:00:00Z',
+      want: 255,
+    },
+    {
+      name: 'both bounds exactly on a tick',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-14T13:05:00Z',
+      upTo: '2026-12-14T13:15:00Z',
+      want: 2, // 13:10, 13:15
+    },
+    {
+      name: '`after` mid-minute inside a tick minute: that tick is already past',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-14T13:05:30Z',
+      upTo: '2026-12-14T13:15:00Z',
+      want: 2, // 13:10, 13:15, not 13:05
+    },
+    {
+      name: '`upTo` mid-minute inside a tick minute: that tick is in',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-14T13:05:00Z',
+      upTo: '2026-12-14T13:15:59.999Z',
+      want: 2, // 13:10, 13:15
+    },
+    {
+      name: '`upTo` one millisecond before a tick: not yet',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-14T13:00:00Z',
+      upTo: '2026-12-14T13:04:59.999Z',
+      want: 0,
+    },
+    {
+      name: '`upTo` on a tick, `after` a millisecond before it: just that tick',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-14T13:04:59.999Z',
+      upTo: '2026-12-14T13:05:00.000Z',
+      want: 1,
+    },
+    {
+      name: 'a bound pair inside one tick minute, past its start: nothing',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-14T13:05:00.001Z',
+      upTo: '2026-12-14T13:05:59.999Z',
+      want: 0,
+    },
+    {
+      name: 'a bound pair that spans one tick minute from just before it to just before the next',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-14T13:04:59.999Z',
+      upTo: '2026-12-14T13:05:59.999Z',
+      want: 1,
+    },
+    {
+      name: 'the union of the three fetch-gexbot-fast crontabs',
+      crontabs: GEXBOT_FAST,
+      after: '2026-12-14T20:58:00Z',
+      upTo: '2026-12-14T21:03:00Z',
+      want: 3, // 20:59, 21:00, 21:01
+    },
+    {
+      name: 'a minute two crontabs share counts once',
+      crontabs: ['*/5 13-21 * * 1-5', '0 13 * * 1-5'],
+      after: '2026-12-14T12:59:00Z',
+      upTo: '2026-12-14T13:10:00Z',
+      want: 3, // 13:00, 13:05, 13:10
+    },
+    {
+      name: 'the same crontab twice counts as one',
+      crontabs: ['0 5 * * 0', '0 5 * * 0'],
+      after: '2026-12-06T00:00:00Z',
+      upTo: '2026-12-20T00:00:00Z',
+      want: 2,
+    },
+    {
+      name: 'no crontabs',
+      crontabs: [],
+      after: '2026-12-14T13:00:00Z',
+      upTo: '2026-12-15T13:00:00Z',
+      want: 0,
+    },
+    {
+      name: '`upTo` equal to `after` on a tick: the tick is excluded as `after`',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-14T13:05:00Z',
+      upTo: '2026-12-14T13:05:00Z',
+      want: 0,
+    },
+    {
+      name: '`upTo` before `after`',
+      crontabs: ['*/5 13-21 * * 1-5'],
+      after: '2026-12-14T14:00:00Z',
+      upTo: '2026-12-14T13:00:00Z',
+      want: 0,
+    },
+  ])('$name', ({ crontabs, after, upTo, want }) => {
+    expect(countTicks(crontabs, new Date(after), new Date(upTo))).toBe(want);
+  });
+
+  describe.each([
+    ['every 5 minutes in a weekday window', ['*/5 13-21 * * 1-5']],
+    ['the three fetch-gexbot-fast crontabs', GEXBOT_FAST],
+    ['a Sunday job', ['0 5 * * 0']],
+    [
+      'two seam ticks and a two-hour list',
+      ['59 23 * * 6', '0 0 * * 0', '30 13,14 * * 1-5'],
+    ],
+    ['every minute of every day', ['* * * * *']],
+  ])(
+    'against a count of every minute and a previousTick walk: %s',
+    (_name, crontabs) => {
+      const RANGES: [after: string, upTo: string][] = [
+        ['2026-12-14T13:00:00Z', '2026-12-14T13:30:00Z'],
+        ['2026-12-14T13:07:31.500Z', '2026-12-14T15:42:10.250Z'],
+        ['2026-12-14T21:50:00Z', '2026-12-15T13:10:00Z'],
+        ['2026-12-11T14:00:00Z', '2026-12-14T14:00:00Z'],
+        ['2026-12-12T23:58:30Z', '2026-12-13T00:01:00Z'],
+        ['2026-12-13T00:00:00Z', '2026-12-20T00:00:00Z'],
+        ['2026-12-14T13:07:00Z', '2027-01-06T13:07:00Z'],
+        ['2026-12-06T05:00:00Z', '2026-12-27T05:00:00Z'],
+        ['2026-12-31T23:59:30Z', '2027-01-01T00:00:30Z'],
+        ['2026-12-14T13:05:00.000Z', '2026-12-14T13:05:59.999Z'],
+        ['2026-12-11T12:00:00Z', '2026-12-11T12:00:00Z'],
+        ['2026-12-14T14:00:00Z', '2026-12-14T13:00:00Z'],
+      ];
+
+      it.each(RANGES)('(%s, %s]', (after, upTo) => {
+        const a = new Date(after);
+        const b = new Date(upTo);
+        const want = countByMinute(crontabs, a, b);
+        expect(countTicks(crontabs, a, b)).toBe(want);
+        // A walk of previousTick is slow on a dense schedule, so it takes the
+        // short ranges only.
+        if (b.getTime() - a.getTime() <= 3 * HOUR_MS) {
+          expect(countByWalk(crontabs, a, b)).toBe(want);
+        }
+      });
+    },
+  );
+
+  it('costs the same for a range of weeks as for a range of minutes: 28 million weeks answer at once', () => {
+    // From the earliest date a Date holds, about 540,000 years. A walk of
+    // minutes (2.8e11 of them) could not finish in the test's timeout, so only
+    // a count by whole weeks does. Shifting a window by whole weeks never
+    // changes how many ticks it holds, so the answer is known.
+    const WEEKS = 28_000_000;
+    const after = new Date(-8.64e15);
+    const upTo = new Date(after.getTime() + WEEKS * WEEK_MS);
+    expect(countTicks(['0 5 * * 0'], after, upTo)).toBe(WEEKS);
+    expect(countTicks(['*/5 13-21 * * 1-5'], after, upTo)).toBe(WEEKS * 540);
+  });
+
+  it('does not change the dates it is given', () => {
+    const after = new Date('2026-12-14T13:07:31.500Z');
+    const upTo = new Date('2026-12-15T13:07:31.500Z');
+    countTicks(['*/5 13-21 * * 1-5'], after, upTo);
+    expect(after.toISOString()).toBe('2026-12-14T13:07:31.500Z');
+    expect(upTo.toISOString()).toBe('2026-12-15T13:07:31.500Z');
+  });
+
+  it.each([
+    ['`after`', new Date(Number.NaN), new Date('2026-12-14T13:07:00Z')],
+    ['`upTo`', new Date('2026-12-14T13:07:00Z'), new Date(Number.NaN)],
+  ])('throws a RangeError on an invalid %s', (_name, after, upTo) => {
+    expect(() => countTicks(['0 5 * * 0'], after, upTo)).toThrow(RangeError);
+    // Whatever the list holds, as `previousTick` does.
+    expect(() => countTicks([], after, upTo)).toThrow(RangeError);
+  });
+
+  it('throws on a crontab with a day-of-month', () => {
+    expect(() =>
+      countTicks(
+        ['0 0 1 * *'],
+        new Date('2026-12-14T13:00:00Z'),
+        new Date('2026-12-14T14:00:00Z'),
+      ),
+    ).toThrow(/Invalid crontab/);
+  });
 });

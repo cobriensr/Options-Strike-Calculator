@@ -2,8 +2,8 @@
  * A small crontab evaluator for the `vercel.json` schedules, read in UTC.
  *
  * It serves three callers: the cron-schedules drift test (`parseCron`), the
- * cron watchdog (`previousTick`, 1d) and the failure-streak thresholds in
- * cron-jobs.ts (`tightestSpan`).
+ * cron watchdog (`previousTick` and `countTicks`, 1d) and the failure-streak
+ * thresholds in cron-jobs.ts (`tightestSpan`).
  *
  * Only crontabs that repeat every week are accepted. Day-of-month and month
  * must be `*`, because a schedule that skips weeks (a monthly job) would break
@@ -12,12 +12,22 @@
  * `a-b`, `*\/N`, `a-b/N` and comma lists of those. Day-of-week runs 0-6 with
  * Sunday as 0; names (`MON`) and 7 are rejected.
  *
- * Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1c.
+ * Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1c
+ * (the evaluator) and Phase 1d item 3.2 (`countTicks`).
  */
 
 const MINUTE_MS = 60_000;
 const MINUTES_PER_DAY = 24 * 60;
 const MINUTES_PER_WEEK = 7 * MINUTES_PER_DAY;
+const WEEK_MS = MINUTES_PER_WEEK * MINUTE_MS;
+
+/**
+ * 1970-01-04 00:00 UTC, the first Sunday after the Unix epoch. `countTicks`
+ * lays the endless weekly tick sequence on a grid of whole weeks from here, so
+ * that a week's minutes are numbered as `weekTicks` numbers them (0 = Sunday
+ * 00:00 UTC).
+ */
+const FIRST_SUNDAY_MS = Date.UTC(1970, 0, 4);
 
 /** One comma-separated part: `*`, `N` or `a-b`, then an optional `/step`. */
 const FIELD_PART = /^(?:(\*)|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/;
@@ -158,6 +168,67 @@ export function previousTick(
     previous = tick;
   }
   return new Date(minuteStart.getTime() - (nowInWeek - previous) * MINUTE_MS);
+}
+
+/** How many of the ascending `ticks` are at or before `minute`: a binary search. */
+function ticksAtOrBefore(ticks: readonly number[], minute: number): number {
+  let lo = 0;
+  let hi = ticks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (ticks[mid]! <= minute) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/**
+ * How many ticks of the endless weekly sequence lie at or before `ms`,
+ * counted from `FIRST_SUNDAY_MS`: `ticks.length` for each whole week since,
+ * plus the ticks of the week `ms` falls in that are at or before it. Only
+ * differences of this number mean anything (it is negative before
+ * `FIRST_SUNDAY_MS`).
+ */
+function ticksUpTo(ticks: readonly number[], ms: number): number {
+  const sinceSunday = ms - FIRST_SUNDAY_MS;
+  const weeks = Math.floor(sinceSunday / WEEK_MS);
+  const intoWeekMs = sinceSunday - weeks * WEEK_MS;
+  return (
+    weeks * ticks.length +
+    ticksAtOrBefore(ticks, Math.floor(intoWeekMs / MINUTE_MS))
+  );
+}
+
+/**
+ * The number of ticks of the union of the crontabs in the half-open stretch
+ * `(after, upTo]`: those minutes `t` (a UTC minute start on which any crontab
+ * fires) with `after < t <= upTo`. Both bounds are compared as they are, in
+ * ms, and not floored: with `after` at 08:00:30 a tick at 08:00 is not
+ * counted, and with `upTo` at 08:05:00 a tick at 08:05 is.
+ *
+ * It is 0 for an empty `crontabs` and when `upTo` is not after `after`. It
+ * throws a `RangeError` for an invalid date, as `previousTick` does, and an
+ * `Error` for a crontab the evaluator rejects.
+ *
+ * The cost does not depend on the length of the range. Every crontab repeats
+ * weekly, so the count of ticks up to an instant is whole weeks times the
+ * week's tick count, plus a search in that one week's list (`ticksUpTo`); the
+ * answer is the difference of two such counts, the two partial weeks at the
+ * ends and everything between counted by multiplication.
+ */
+export function countTicks(
+  crontabs: readonly string[],
+  after: Date,
+  upTo: Date,
+): number {
+  const afterMs = after.getTime();
+  const upToMs = upTo.getTime();
+  if (Number.isNaN(afterMs) || Number.isNaN(upToMs)) {
+    throw new RangeError('countTicks: invalid date');
+  }
+  const ticks = weekTicks(crontabs);
+  if (ticks.length === 0 || upToMs <= afterMs) return 0;
+  return ticksUpTo(ticks, upToMs) - ticksUpTo(ticks, afterMs);
 }
 
 /**
