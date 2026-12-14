@@ -402,6 +402,30 @@ describe('tightestSpan', () => {
   });
 });
 
+/** Sunday 00:00 UTC: the start of the week the ticks below are laid on. */
+const SUNDAY = Date.parse('2026-12-13T00:00:00Z');
+const WEEK_MS = 7 * 24 * HOUR_MS;
+
+/**
+ * Every tick of one crontab over the week that starts at SUNDAY, in ms and
+ * ascending. It is built from `parseCron`'s sets, not from `previousTick`, so
+ * it is an independent answer for `previousTick` to be held to.
+ */
+function weekTicksOf(schedule: string): number[] {
+  const { daysOfWeek, hours, minutes } = parseCron(schedule);
+  const ticks: number[] = [];
+  for (const day of daysOfWeek) {
+    for (const hour of hours) {
+      for (const minute of minutes) {
+        ticks.push(
+          SUNDAY + day * 24 * HOUR_MS + hour * HOUR_MS + minute * MINUTE_MS,
+        );
+      }
+    }
+  }
+  return ticks.sort((a, b) => a - b);
+}
+
 describe('every vercel.json crontab', () => {
   const cfg = JSON.parse(
     readFileSync(resolve(process.cwd(), 'vercel.json'), 'utf8'),
@@ -421,10 +445,40 @@ describe('every vercel.json crontab', () => {
       expect(tick).not.toBeNull();
       expect(tick?.getTime()).toBeLessThanOrEqual(at.getTime());
       expect(at.getTime() - (tick?.getTime() ?? 0)).toBeLessThanOrEqual(
-        7 * 24 * HOUR_MS,
+        WEEK_MS,
       );
+
+      // Three ticks of one crontab are distinct minutes, so the span is a
+      // positive whole number of minutes, or null when the week has fewer.
       const span = tightestSpan([schedule], 3);
-      expect(span === null || span >= 2 * MINUTE_MS).toBe(true);
+      if (span != null) {
+        expect(span).toBeGreaterThan(0);
+        expect(span % MINUTE_MS).toBe(0);
+      }
+    },
+  );
+
+  // At a tick, previousTick answers that same minute; one minute earlier it
+  // answers the tick before, which for the week's first tick is last week's
+  // last one. Checked at the first, middle and last tick of every crontab.
+  it.each([...new Set(schedules)])(
+    'previousTick answers a tick of it with that tick: %s',
+    (schedule) => {
+      const ticks = weekTicksOf(schedule);
+      expect(ticks.length).toBeGreaterThan(0);
+      const picked = new Set([
+        0,
+        Math.floor(ticks.length / 2),
+        ticks.length - 1,
+      ]);
+      for (const i of picked) {
+        const tick = ticks[i]!;
+        expect(previousTick([schedule], new Date(tick))?.getTime()).toBe(tick);
+        const before = i === 0 ? ticks.at(-1)! - WEEK_MS : ticks[i - 1]!;
+        expect(
+          previousTick([schedule], new Date(tick - MINUTE_MS))?.getTime(),
+        ).toBe(before);
+      }
     },
   );
 });

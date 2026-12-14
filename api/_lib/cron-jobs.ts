@@ -18,7 +18,11 @@ const CRON_JOB_PATH = /^\/api\/cron\/([^/]+)$/;
 
 /**
  * Three consecutive ticks that span at most this long make a job a frequent
- * one: it runs every 10 minutes or more often.
+ * one. The rule asks whether some 3 consecutive ticks in the week fall within
+ * this long of each other, first to last, so its ticks come at most 10 minutes
+ * apart there on average. It does not need every tick of the week to be that
+ * close: a job that runs every 10 minutes in a trading window and not at all
+ * overnight still counts.
  */
 export const STREAK_SPAN_LIMIT_MS = 20 * 60_000;
 
