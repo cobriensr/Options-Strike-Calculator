@@ -2488,15 +2488,12 @@ describe('the files it names', () => {
 
       expect(failure).toBeInstanceOf(Error);
       const message = (failure as Error).message;
-      expect(message).toContain(`${dateOf(A)}: ${backup} (${backup}.tmp sits`);
+      // The file, its `.tmp` and the folder, each named by its exact absolute
+      // path (`backup` is absolute and sits in `plansDir()`, checked above).
+      expect(isAbsolute(plansDir())).toBe(true);
+      expect(message).toContain(`${dateOf(A)}: ${backup} (`);
+      expect(message).toContain(`(${backup}.tmp sits beside it`);
       expect(message).toContain(`move its backup out of ${plansDir()}.`);
-      // Every path in it, the file, its `.tmp` and the folder, is absolute.
-      const named = message.split(/\s+/).filter((t) => t.includes('plans'));
-      expect(named).toHaveLength(3);
-      for (const token of named) {
-        const path = token.replaceAll('(', '').replace(/\.$/, '');
-        expect(isAbsolute(path), path).toBe(true);
-      }
 
       // An undo given the backup as typed, with the database changed.
       const file = JSON.parse(readFileSync(backup, 'utf8')) as object;
