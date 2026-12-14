@@ -1112,6 +1112,147 @@ describe('cron-watchdog: failures', () => {
     expect(filed()[0]?.[1].tags['cron.failure']).toBe('cron-watchdog-mass');
   });
 
+  describe('when filing an event throws', () => {
+    // By the time an event is filed its NX key is set, so a later run would
+    // never file it again: one throw must not skip the events after it.
+    const err = new Error('the sentry transport is down');
+    const throwOnce = () =>
+      vi.mocked(Sentry.captureMessage).mockImplementationOnce(() => {
+        throw err;
+      });
+
+    /** What the run logged at `error` for an event it could not file. */
+    function filingErrors(): Record<string, unknown>[] {
+      return (
+        vi.mocked(logger.error).mock.calls as unknown as [
+          Record<string, unknown>,
+          string,
+        ][]
+      )
+        .filter(
+          ([, message]) => message === 'cron watchdog: could not file event',
+        )
+        .map(([fields]) => fields);
+    }
+
+    it('still files the next miss, logs the one that threw with its job and key, and ends the run as an error', async () => {
+      seedHealthy();
+      const [a, b] = [DAILY[0]!, DAILY[1]!];
+      neverRan(a);
+      neverRan(b);
+      throwOnce();
+
+      const { res } = await run();
+
+      // The first call threw; the second miss went out after it.
+      expect(
+        filed().map(([, context]) => context.tags['cron.job']),
+      ).toStrictEqual([a, b]);
+      expect(filingErrors()).toStrictEqual([
+        { err, job: a, kind: 'cron-missed', key: missedKey(a, null) },
+      ]);
+      expect(res._status).toBe(500);
+      expect(Sentry.captureException).toHaveBeenCalledWith(err);
+      expect(reportCronRun).toHaveBeenCalledWith(
+        WATCHDOG,
+        expect.objectContaining({ status: 'error' }),
+      );
+      // Both incidents stay on record: neither is filed again by a later run.
+      expect(redis.store.has(missedKey(a, null))).toBe(true);
+      expect(redis.store.has(missedKey(b, null))).toBe(true);
+    });
+
+    it('still files the unfinished runs after a miss that threw', async () => {
+      seedHealthy();
+      const [missed, stuck] = [DAILY[0]!, DAILY[1]!];
+      neverRan(missed);
+      const marker = markUnfinished(stuck);
+      throwOnce();
+
+      const { res } = await run();
+
+      expect(filed().map(([message]) => message)).toStrictEqual([
+        expect.stringContaining(`Cron ${missed} did not run`),
+        `Cron ${stuck} started at ${iso(marker)} and never finished`,
+      ]);
+      expect(res._status).toBe(500);
+    });
+
+    it('still files the next unfinished run, and logs the one that threw with its job and key', async () => {
+      seedHealthy();
+      const [a, b] = [DAILY[0]!, DAILY[1]!];
+      const markerA = markUnfinished(a);
+      markUnfinished(b);
+      throwOnce();
+
+      const { res } = await run();
+
+      expect(
+        filed().map(([, context]) => context.tags['cron.job']),
+      ).toStrictEqual([a, b]);
+      expect(filingErrors()).toStrictEqual([
+        {
+          err,
+          job: a,
+          kind: 'cron-unfinished',
+          key: unfinishedKey(a, markerA),
+        },
+      ]);
+      expect(res._status).toBe(500);
+    });
+
+    it('logs a mass event that threw with the keys of every incident in it, misses and unfinished runs', async () => {
+      seedHealthy();
+      const missed = DAILY.slice(0, 6);
+      const stuck = DAILY.slice(6, 10);
+      for (const job of missed) neverRan(job);
+      const marker = markUnfinished(stuck[0]!);
+      for (const job of stuck.slice(1)) markUnfinished(job);
+      throwOnce();
+
+      const { res } = await run();
+
+      expect(filingErrors()).toStrictEqual([
+        {
+          err,
+          job: WATCHDOG,
+          kind: 'cron-watchdog-mass',
+          keys: [
+            ...missed.map((job) => missedKey(job, null)),
+            ...stuck.map((job) => unfinishedKey(job, marker)),
+          ],
+        },
+      ]);
+      expect(res._status).toBe(500);
+    });
+
+    it('rethrows the write error, not the filing error, when both happen', async () => {
+      seedHealthy();
+      neverRan(DAILY[0]!);
+      const writeErr = new Error('upstash write is down');
+      redis.state.fault = { ...failsOnWrite, err: writeErr, landed: false };
+      throwOnce();
+
+      const { res } = await run();
+
+      expect(res._status).toBe(500);
+      expect(Sentry.captureException).toHaveBeenCalledWith(writeErr);
+      expect(Sentry.captureException).not.toHaveBeenCalledWith(err);
+      // The filing error is still logged: it is not lost behind the write's.
+      expect(filingErrors()).toHaveLength(1);
+    });
+
+    it('answers success with no filing error logged when every event goes out', async () => {
+      seedHealthy();
+      neverRan(DAILY[0]!);
+
+      const { res } = await run();
+
+      expect(res._status).toBe(200);
+      expect(filingErrors()).toStrictEqual([]);
+    });
+  });
+
   it('warns for each malformed value with its key and files no event for it', async () => {
     seedHealthy();
     const [a, b, c] = [DAILY[0]!, DAILY[1]!, DAILY[2]!];
@@ -1144,6 +1285,66 @@ describe('cron-watchdog: failures', () => {
       since: NOW_MS,
     });
   });
+
+  it('treats a history entry of 1e20 as malformed, not as a crash: it warns with the key, files nothing for that job, and still reports another job miss', async () => {
+    seedHealthy();
+    const bad = DAILY[0]!;
+    const missed = DAILY[1]!;
+    // 1e20 is a finite number but no valid Date: the evaluator would throw on it.
+    redis.store.set(runsKey(bad), [
+      String(1e20),
+      ...(redis.store.get(runsKey(bad)) as string[]),
+    ]);
+    neverRan(missed);
+
+    const { res, body } = await run();
+
+    expect(res._status).toBe(200);
+    expect(body).toMatchObject({ status: 'success', malformed: 1 });
+    expect(logger.warn).toHaveBeenCalledWith(
+      { key: runsKey(bad), count: 1 },
+      expect.any(String),
+    );
+    expect(
+      filed().map(([, context]) => context.tags['cron.job']),
+    ).toStrictEqual([missed]);
+    expect(redis.store.has(missedKey(bad, null))).toBe(false);
+  });
+
+  it.each([
+    [
+      'a marker',
+      (job: string) => put(runningKey(job), 1e20),
+      (job: string) => runningKey(job),
+    ],
+    [
+      'a since',
+      (job: string) =>
+        put(schedKey(job), {
+          crontabs: crontabsString(cronCrontabs(job)),
+          since: 1e20,
+        }),
+      (job: string) => schedKey(job),
+    ],
+  ])(
+    'treats %s of 1e20 as malformed, not as a crash: it warns with the key and files nothing',
+    async (_what, plant, keyOf) => {
+      seedHealthy();
+      const bad = DAILY[0]!;
+      plant(bad);
+
+      const { res, body } = await run();
+
+      expect(res._status).toBe(200);
+      expect(body).toMatchObject({ status: 'success', malformed: 1 });
+      expect(filed()).toStrictEqual([]);
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(
+        { key: keyOf(bad), count: 1 },
+        expect.any(String),
+      );
+    },
+  );
 
   it('logs nothing when every stored value is well formed', async () => {
     seedHealthy();

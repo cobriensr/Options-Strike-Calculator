@@ -15,7 +15,8 @@
  *      `cron:unfinished` key;
  *   4. writes everything in one pipeline: the new `since` entries, the job
  *      list and an `NX` set per incident it would report;
- *   5. files an event for each incident whose `NX` won.
+ *   5. files an event for each incident whose `NX` won, each in its own
+ *      try/catch (see below).
  * No write is sent before both reads have finished.
  *
  * An incident is reported once: its key is set with `NX`, and only the run
@@ -23,7 +24,10 @@
  * same outage file nothing more. If the write throws, its `NX` sets may or
  * may not have landed, so the run files every candidate it found, then
  * rethrows: a duplicate event is the loud side, and a lost one would never be
- * filed again (item 3.7).
+ * filed again (item 3.7). The same holds for the filing itself: the `NX` keys
+ * are set before the first event goes out, so an event that throws is logged at
+ * `error` with its job, kind and key, the rest are still filed, and the run
+ * rethrows afterwards (the write's error first, else the first filing error).
  *
  * A run that finds incidents still answers `success`, with them in its
  * metadata: its findings go out as events, and its own monitor and
@@ -116,6 +120,9 @@ interface Findings {
 }
 
 const iso = (ms: number): string => new Date(ms).toISOString();
+
+const toError = (err: unknown): Error =>
+  err instanceof Error ? err : new Error(String(err));
 
 /**
  * What the first read found, judged: each job's `since`, its misses and its
@@ -300,7 +307,7 @@ async function watch(ctx: CronContext): Promise<CronResult> {
       ],
     });
   } catch (err) {
-    writeError = err instanceof Error ? err : new Error(String(err));
+    writeError = toError(err);
   }
 
   // The incidents this run set. With no answer from the write, every
@@ -309,14 +316,65 @@ async function watch(ctx: CronContext): Promise<CronResult> {
   const newMisses = misses.filter((_, i) => isNew(i));
   const newUnfinished = unfinished.filter((_, i) => isNew(misses.length + i));
 
+  // Each event is filed on its own: the `NX` keys are set by now, so a throw
+  // that skipped the incidents after it would lose them for good. A failed
+  // filing is logged and the next one goes ahead.
+  const filingErrors: Error[] = [];
+  const tryFiling = (fields: Record<string, unknown>, file: () => void) => {
+    try {
+      file();
+    } catch (err) {
+      ctx.logger.error(
+        { err, ...fields },
+        'cron watchdog: could not file event',
+      );
+      filingErrors.push(toError(err));
+    }
+  };
+
   const mass = newMisses.length + newUnfinished.length >= MASS_EVENT_THRESHOLD;
   if (mass) {
-    fileMass(newMisses, newUnfinished);
+    tryFiling(
+      {
+        job: JOB,
+        kind: 'cron-watchdog-mass' satisfies WatchdogKind,
+        keys: [
+          ...newMisses.map(({ job, miss }) =>
+            missedKey(job, miss.startBeforeMs),
+          ),
+          ...newUnfinished.map(({ job, markerMs }) =>
+            unfinishedKey(job, markerMs),
+          ),
+        ],
+      },
+      () => fileMass(newMisses, newUnfinished),
+    );
   } else {
-    newMisses.forEach(fileMiss);
-    newUnfinished.forEach(fileUnfinished);
+    for (const { job, k, miss } of newMisses) {
+      tryFiling(
+        {
+          job,
+          kind: 'cron-missed' satisfies WatchdogKind,
+          key: missedKey(job, miss.startBeforeMs),
+        },
+        () => fileMiss({ job, k, miss }),
+      );
+    }
+    for (const { job, markerMs } of newUnfinished) {
+      tryFiling(
+        {
+          job,
+          kind: 'cron-unfinished' satisfies WatchdogKind,
+          key: unfinishedKey(job, markerMs),
+        },
+        () => fileUnfinished({ job, markerMs }),
+      );
+    }
   }
-  if (writeError != null) throw writeError;
+  // The write's error first, else the first filing error: either way the
+  // wrapper reports the run as an error, after every event has been tried.
+  const failure = writeError ?? filingErrors[0];
+  if (failure != null) throw failure;
 
   return {
     status: 'success',
