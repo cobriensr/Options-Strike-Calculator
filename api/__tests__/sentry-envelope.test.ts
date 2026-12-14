@@ -68,10 +68,13 @@ const REFERER_TOKEN = fake('referer-token');
 const FORWARDED_AUTH = fake('forwarded-authorization');
 const QUERY_BYPASS = fake('query-bypass');
 // Query secrets on the loopback request, which reaches the SDK as a real
-// incoming request instead of a hand-built `normalizedRequest`.
+// incoming request instead of a hand-built `normalizedRequest`. Each name is
+// one the SDK leaves raw, so the leak check tests the app's scrub. `token`
+// would not: the SDK filters it itself (`SENSITIVE_KEY_SNIPPETS` in
+// `@sentry/core`), so it stays filtered even with the app's scrub removed.
 const LOOPBACK_CODE = fake('loopback-code');
 const LOOPBACK_STATE = fake('loopback-state');
-const LOOPBACK_TOKEN = fake('loopback-token');
+const LOOPBACK_SIGNATURE = fake('loopback-signature');
 const FAKE_SECRETS = [
   OWNER,
   GUEST,
@@ -97,7 +100,7 @@ const FAKE_SECRETS = [
   QUERY_BYPASS,
   LOOPBACK_CODE,
   LOOPBACK_STATE,
-  LOOPBACK_TOKEN,
+  LOOPBACK_SIGNATURE,
 ];
 
 // A page URL the client sends as its referer, with a secret query parameter.
@@ -338,7 +341,7 @@ describe('Sentry scrub through the real SDK', () => {
     try {
       const { port } = server.address() as AddressInfo;
       const response = await fetch(
-        `http://127.0.0.1:${port}/api/thing?code=${LOOPBACK_CODE}&state=${LOOPBACK_STATE}&token=${LOOPBACK_TOKEN}&${LOOPBACK_READABLE_PARAM}`,
+        `http://127.0.0.1:${port}/api/thing?code=${LOOPBACK_CODE}&state=${LOOPBACK_STATE}&signature=${LOOPBACK_SIGNATURE}&${LOOPBACK_READABLE_PARAM}`,
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -378,8 +381,11 @@ describe('Sentry scrub through the real SDK', () => {
     expect(sentEnvelopes.join('\n')).not.toContain('http.request.body.data');
     // The query credentials are filtered in the transaction's span data and
     // request and in the error's request, and the harmless parameter stays
-    // readable, so the scrub did not blank the whole query.
-    const scrubbedQuery = `code=[Filtered]&state=[Filtered]&token=[Filtered]&${LOOPBACK_READABLE_PARAM}`;
+    // readable, so the scrub did not blank the whole query. The credentials
+    // are `code`, `state` and `signature`, not `token`: the SDK filters
+    // `token` by itself, so a `token` here would pass with the app's scrub
+    // deleted, while `signature` reaches the app's hooks raw.
+    const scrubbedQuery = `code=[Filtered]&state=[Filtered]&signature=[Filtered]&${LOOPBACK_READABLE_PARAM}`;
     expect(requestTransactions()[0]).toContain(scrubbedQuery);
     expect(errors[0]).toContain(scrubbedQuery);
   });
