@@ -7,6 +7,7 @@ meaningful directional and regime signal for 0DTE SPX decisions.
 Questions addressed:
   Q1  Does nope_t1 at 10:00 ET predict settlement direction better than chance?
   Q2  Does NOPE+Market Tide agreement yield a higher win rate than either alone?
+      (Market Tide leans up when NCP - NPP > 0; NOPE leans up when nope_t1 > 0.)
   Q3  Do AM sign flips correlate with intraday range (chop indicator)?
   Q4  Does nope_am_cum_delta correlate with the full-session price move?
   Q5  Does |NOPE| magnitude predict move magnitude (conviction)?
@@ -48,6 +49,7 @@ from utils import (  # noqa: E402
     NOPE_FEATURES,
     POST_CUT_COLUMNS,
     filter_by_completeness,
+    flow_leans_up,
     load_data,
     save_section_findings,
     section,
@@ -233,15 +235,18 @@ def q1_direction_by_sign(df: pd.DataFrame) -> dict:
 
 def q2_mt_agreement(df: pd.DataFrame) -> dict:
     subsection("Q2: NOPE+Market Tide agreement — does it beat either alone?")
-    d = _has_nope_data(df).dropna(
-        subset=["nope_t1", "mt_ncp_t1", "settlement", "day_open"]
-    )
+    d = _has_nope_data(df).dropna(subset=["nope_t1", "settlement", "day_open"])
+    # Market Tide leans bullish when call buying beats put buying: the sign of
+    # mt_ncp_t1 - mt_npp_t1, not of NCP alone. A day where it leans neither way
+    # (either premium missing, or the two equal) makes no call, so it leaves n
+    # and every group below.
+    d = d.assign(mt_bull=flow_leans_up(d, "mt", "t1")).dropna(subset=["mt_bull"])
     if len(d) < MIN_N_FOR_TEST:
         _insufficient("Q2", len(d))
         return {"question": "q2", "status": "insufficient_data", "n": len(d)}
 
+    d["mt_bull"] = d["mt_bull"].astype(bool)
     d["nope_bull"] = d["nope_t1"].astype(float) > 0
-    d["mt_bull"] = d["mt_ncp_t1"].astype(float) > 0
     d["up_day"] = d["settlement"].astype(float) > d["day_open"].astype(float)
 
     agree_bull = d[d["nope_bull"] & d["mt_bull"]]

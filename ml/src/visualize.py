@@ -33,6 +33,8 @@ from utils import (
     POST_CUT_COLUMNS,
     RETIRED_COLUMNS,
     filter_by_completeness,
+    flow_hits,
+    flow_leans_up,
     load_data,
     save_section_findings,
     validate_dataframe,
@@ -372,29 +374,30 @@ def plot_range_by_regime(df: pd.DataFrame) -> None:
 
 
 def plot_flow_reliability(df: pd.DataFrame) -> None:
+    """How often each flow source's T1 call matched the settlement direction.
+
+    A source's call is the sign of NCP - NPP (`flow_hits`), the same count
+    eda.save_findings stores as flow_reliability.
+    """
     has_flow = df[df["settlement_direction"].notna()].copy()
 
+    # (column prefix, label). A source is scored on the sign of NCP - NPP.
     sources = [
-        ("spy_etf_ncp_t1", "SPY ETF Tide"),
-        ("qqq_etf_ncp_t1", "QQQ ETF Tide"),
-        ("mt_ncp_t1", "Market Tide"),
-        ("qqq_ncp_t1", "QQQ Net Flow"),
-        ("zero_dte_ncp_t1", "0DTE Index"),
-        ("spy_ncp_t1", "SPY Net Flow"),
-        ("spx_ncp_t1", "SPX Net Flow"),
+        ("spy_etf", "SPY ETF Tide"),
+        ("qqq_etf", "QQQ ETF Tide"),
+        ("mt", "Market Tide"),
+        ("qqq", "QQQ Net Flow"),
+        ("zero_dte", "0DTE Index"),
+        ("spy", "SPY Net Flow"),
+        ("spx", "SPX Net Flow"),
     ]
 
     results = []
-    for col, label in sources:
-        if col not in has_flow.columns:
+    for prefix, label in sources:
+        hits = flow_hits(has_flow, prefix)
+        if hits is None:
             continue
-        subset = has_flow[[col, "settlement_direction"]].dropna()
-        if len(subset) < 5:
-            continue
-        ncp = subset[col].astype(float)
-        actual_up = subset["settlement_direction"] == "UP"
-        correct = ((ncp > 0) == actual_up).sum()
-        total = len(subset)
+        correct, total = hits
         results.append((label, correct / total, total))
 
     if not results:
@@ -497,15 +500,21 @@ def plot_flow_reliability(df: pd.DataFrame) -> None:
 
 
 def plot_flow_by_vix(df: pd.DataFrame) -> None:
-    """Flow signal reliability broken down by VIX regime bucket."""
+    """Flow signal reliability broken down by VIX regime bucket.
+
+    A source's call is the sign of NCP - NPP at T1 (`flow_leans_up`). A day with
+    no call (either premium missing, or the two equal) is not scored, and a
+    bucket needs at least 3 scored days to draw a bar.
+    """
     if df["vix"].isna().all():
         return
 
+    # (column prefix, label). A source is scored on the sign of NCP - NPP.
     top_sources = [
-        ("mt_ncp_t1", "Mkt Tide"),
-        ("qqq_ncp_t1", "QQQ Flow"),
-        ("spy_etf_ncp_t1", "SPY ETF"),
-        ("spx_ncp_t1", "SPX Flow"),
+        ("mt", "Mkt Tide"),
+        ("qqq", "QQQ Flow"),
+        ("spy_etf", "SPY ETF"),
+        ("spx", "SPX Flow"),
     ]
 
     vix_labels = ["<15", "15-20", "20-25", "25+"]
@@ -523,6 +532,15 @@ def plot_flow_by_vix(df: pd.DataFrame) -> None:
         labels=vix_labels,
     )
 
+    # Each source's call per day, once: True up, False down, <NA> no call. A
+    # source with no NCP column is absent and draws a zero-height bar; an NCP
+    # column without its NPP column raises KeyError.
+    leans_up = {
+        prefix: flow_leans_up(has_dir, prefix, "t1")
+        for prefix, _label in top_sources
+        if f"{prefix}_ncp_t1" in has_dir.columns
+    }
+
     fig, ax = plt.subplots(figsize=(11, 5))
     bar_width = 0.18
 
@@ -532,22 +550,23 @@ def plot_flow_by_vix(df: pd.DataFrame) -> None:
         heights = []
         acc_labels = []
 
-        for s_idx, (col, _label) in enumerate(top_sources):
-            if col not in has_dir.columns:
+        for s_idx, (prefix, _label) in enumerate(top_sources):
+            if prefix not in leans_up:
                 x_positions.append(s_idx + v_idx * bar_width)
                 heights.append(0.0)
                 acc_labels.append(None)
                 continue
 
-            subset = has_dir[(has_dir["vix_bin"] == vix_label) & has_dir[col].notna()]
-            n = len(subset)
+            # has_dir holds only days with a settlement direction, so a scored
+            # day is one in this bucket where the source made a call.
+            scored = (has_dir["vix_bin"] == vix_label) & leans_up[prefix].notna()
+            n = int(scored.sum())
             x_pos = s_idx + v_idx * bar_width
             x_positions.append(x_pos)
 
             if n >= 3:
-                ncp = subset[col].astype(float)
-                actual_up = subset["settlement_direction"] == "UP"
-                acc = ((ncp > 0) == actual_up).mean()
+                actual_up = has_dir.loc[scored, "settlement_direction"] == "UP"
+                acc = (leans_up[prefix].loc[scored].astype(bool) == actual_up).mean()
                 heights.append(acc * 100)
                 acc_labels.append((f"{acc:.0%}", n))
             else:

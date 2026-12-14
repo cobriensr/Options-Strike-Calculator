@@ -39,6 +39,9 @@ def _make_viz_df(n: int = 20) -> pd.DataFrame:
     range_cats = ["NARROW", "NORMAL", "WIDE", "EXTREME"]
     confidences = ["HIGH", "MODERATE", "LOW"]
     settlement_dirs = ["UP", "DOWN"]
+    # The NPP columns come from their own generator, so every other column
+    # keeps the value it had before they were added.
+    npp_rng = np.random.default_rng(43)
 
     return pd.DataFrame(
         {
@@ -63,6 +66,13 @@ def _make_viz_df(n: int = 20) -> pd.DataFrame:
             "spy_etf_ncp_t1": rng.uniform(-5e6, 5e6, n),
             "qqq_etf_ncp_t1": rng.uniform(-5e6, 5e6, n),
             "zero_dte_ncp_t1": rng.uniform(-5e6, 5e6, n),
+            "mt_npp_t1": npp_rng.uniform(-5e6, 5e6, n),
+            "spx_npp_t1": npp_rng.uniform(-5e6, 5e6, n),
+            "spy_npp_t1": npp_rng.uniform(-5e6, 5e6, n),
+            "qqq_npp_t1": npp_rng.uniform(-5e6, 5e6, n),
+            "spy_etf_npp_t1": npp_rng.uniform(-5e6, 5e6, n),
+            "qqq_etf_npp_t1": npp_rng.uniform(-5e6, 5e6, n),
+            "zero_dte_npp_t1": npp_rng.uniform(-5e6, 5e6, n),
             # Outcome columns
             "day_range_pts": rng.uniform(15, 80, n),
             "day_range_pct": rng.uniform(0.3, 1.5, n),
@@ -276,12 +286,19 @@ def saved(monkeypatch):
                 for ax in fig.axes
                 for tick in ax.get_xticklabels() + ax.get_yticklabels()
             ],
+            "yticks": [[t.get_text() for t in ax.get_yticklabels()] for ax in fig.axes],
             "texts": [[t.get_text() for t in ax.texts] for ax in fig.axes],
             "fig_texts": [t.get_text() for t in fig.texts],
-            # What each panel draws: the bars (height, fill), the scatters
-            # (points, fills) and the legend entries.
+            # What each panel draws: the bars (height, fill, and width, which
+            # is the value of a horizontal bar), the scatters (points, fills)
+            # and the legend entries.
             "artists": [
                 {
+                    "widths": [
+                        round(float(p.get_width()), 6)
+                        for p in ax.patches
+                        if hasattr(p, "get_width")
+                    ],
                     "bars": [
                         (
                             round(float(p.get_height()), 6)
@@ -649,6 +666,292 @@ class TestPulledChartsAreGone:
         import visualize
 
         assert not hasattr(visualize, name)
+
+
+# ── Flow sources are scored on NCP - NPP ──────────────────────
+#
+# A premium source calls the day up when net call premium beats net put
+# premium (NCP - NPP > 0) and down when it is below 0. A day with no
+# difference, or with either premium missing, makes no call and leaves the
+# denominator. plot_flow_reliability and plot_flow_by_vix both read it that way.
+
+_FLOW_LABELS = {
+    "mt": "Market Tide",
+    "spx": "SPX Net Flow",
+    "spy": "SPY Net Flow",
+    "qqq": "QQQ Net Flow",
+    "spy_etf": "SPY ETF Tide",
+    "qqq_etf": "QQQ ETF Tide",
+    "zero_dte": "0DTE Index",
+}
+
+
+def _with_flow(ncp, npp, direction, vix=None, days: int = 10) -> pd.DataFrame:
+    """_make_viz_df with the same T1 NCP, NPP and settlement on every source.
+
+    Each argument is a list with one entry per day, or one value for all `days`
+    days. `vix` is left as it was unless it is given.
+    """
+    for value in (ncp, npp, direction, vix):
+        if isinstance(value, list):
+            days = len(value)
+    df = _make_viz_df(days)
+    for prefix in _FLOW_LABELS:
+        df[f"{prefix}_ncp_t1"] = ncp
+        df[f"{prefix}_npp_t1"] = npp
+    df["settlement_direction"] = direction
+    if vix is not None:
+        df["vix"] = vix
+    return df
+
+
+def _mixed_flow_df() -> pd.DataFrame:
+    """13 days, 8 of them scored, 6 of those called right.
+
+    days 0-5   NCP 4, NPP 1: up, settled UP (right)
+    days 6-7   NCP 4, NPP 9: down, settled UP (wrong)
+    days 8-9   NCP 0, NPP 0: no call (the old NCP > 0 rule called these down,
+               right on a DOWN day)
+    day 10     NCP missing; day 11 NPP missing: no call
+    day 12     up, but no settlement direction: not scored
+    """
+    ncp = [4.0] * 8 + [0.0, 0.0, np.nan, 2.0, 4.0]
+    npp = [1.0] * 6 + [9.0, 9.0, 0.0, 0.0, 1.0, np.nan, 1.0]
+    direction = ["UP"] * 8 + ["DOWN", "DOWN", "UP", "UP", None]
+    return _with_flow(ncp, npp, direction)
+
+
+def _reliability_counts(saved) -> dict[str, tuple[int, int]]:
+    """(days called right, days scored) per label, read off flow_reliability.png.
+
+    The bar's width is the rate and the text beside it prints n, so the count
+    is the width times n.
+    """
+    info = saved["flow_reliability.png"]
+    scored = [
+        int(match.group(1))
+        for text in info["texts"][0]
+        if (match := re.search(r"\(n=(\d+)\)", text))
+    ]
+    widths = info["artists"][0]["widths"]
+    return {
+        label: (round(width * n), n)
+        for label, width, n in zip(info["yticks"][0], widths, scored, strict=True)
+    }
+
+
+class TestFlowReliabilityScoresNcpMinusNpp:
+    def test_a_put_heavy_day_is_a_right_down_call(self, saved):
+        from visualize import plot_flow_reliability
+
+        # NCP +1M but NPP +3M: calls bought, puts bought three times as hard.
+        # NCP alone calls it up; NCP - NPP calls it down. It settled DOWN.
+        plot_flow_reliability(_with_flow(1e6, 3e6, "DOWN"))
+
+        assert _reliability_counts(saved) == {
+            label: (10, 10) for label in _FLOW_LABELS.values()
+        }
+
+    def test_a_call_heavy_day_that_settled_down_is_a_wrong_call(self, saved):
+        from visualize import plot_flow_reliability
+
+        plot_flow_reliability(_with_flow(3e6, 1e6, "DOWN"))
+
+        assert _reliability_counts(saved) == {
+            label: (0, 10) for label in _FLOW_LABELS.values()
+        }
+
+    def test_no_difference_or_a_missing_value_leaves_the_denominator(self, saved):
+        from visualize import plot_flow_reliability
+
+        plot_flow_reliability(_mixed_flow_df())
+
+        assert _reliability_counts(saved) == {
+            label: (6, 8) for label in _FLOW_LABELS.values()
+        }
+
+    @pytest.mark.parametrize(
+        ("days", "scored"), [(7, 5), (6, 4)], ids=["five-scored", "four-scored"]
+    )
+    def test_the_minimum_of_five_counts_scored_days(self, tmp_path, days, scored):
+        from visualize import plot_flow_reliability
+
+        # The last two days have no difference, so they are not scored. Six
+        # rows would pass a minimum on rows; four scored days do not pass it.
+        ncp = [4.0] * (days - 2) + [0.0, 0.0]
+        npp = [1.0] * (days - 2) + [0.0, 0.0]
+
+        plot_flow_reliability(_with_flow(ncp, npp, "UP"))
+
+        assert (tmp_path / "flow_reliability.png").exists() == (scored >= 5)
+
+    @pytest.mark.parametrize(
+        "dropped",
+        [["qqq_etf_ncp_t1"], ["qqq_etf_ncp_t1", "qqq_etf_npp_t1"]],
+        ids=["ncp-only", "ncp-and-npp"],
+    )
+    def test_a_source_with_no_ncp_column_is_skipped(self, saved, dropped):
+        from visualize import plot_flow_reliability
+
+        plot_flow_reliability(_with_flow(1e6, 3e6, "DOWN").drop(columns=dropped))
+
+        counts = _reliability_counts(saved)
+        assert "QQQ ETF Tide" not in counts
+        assert len(counts) == 6
+
+    def test_an_ncp_column_without_its_npp_column_raises(self):
+        from visualize import plot_flow_reliability
+
+        df = _with_flow(1e6, 3e6, "DOWN").drop(columns=["spx_npp_t1"])
+
+        with pytest.raises(KeyError, match="spx_npp_t1"):
+            plot_flow_reliability(df)
+
+
+class TestFlowReliabilityChartMatchesTheSavedFindings:
+    """Claude's plot analysis reads flow_reliability.png next to the findings
+    eda.save_findings stores, so the two must count the same days."""
+
+    @staticmethod
+    def _noisy_flow_df(n: int = 60) -> pd.DataFrame:
+        """_make_viz_df with NCP or NPP missing on some days, NCP equal to NPP
+        on others and no settlement direction on a few."""
+        df = _make_viz_df(n)
+        rng = np.random.default_rng(5)
+        for prefix in _FLOW_LABELS:
+            ncp, npp = f"{prefix}_ncp_t1", f"{prefix}_npp_t1"
+            df.loc[rng.random(n) < 0.15, ncp] = np.nan
+            df.loc[rng.random(n) < 0.15, npp] = np.nan
+            tie = rng.random(n) < 0.10
+            df.loc[tie, npp] = df.loc[tie, ncp]
+        df.loc[rng.random(n) < 0.10, "settlement_direction"] = None
+        return df
+
+    def test_the_chart_and_the_saved_flow_reliability_agree(self, saved, monkeypatch):
+        import eda
+        from visualize import plot_flow_reliability
+
+        sections: dict[str, dict] = {}
+        monkeypatch.setattr(
+            eda,
+            "save_section_findings",
+            lambda name, data: sections.update({name: data}),
+        )
+        df = self._noisy_flow_df()
+
+        eda.save_findings(df)
+        plot_flow_reliability(df)
+
+        saved_counts = {
+            label: (entry["correct"], entry["total"])
+            for label, entry in sections["eda"]["flow_reliability"].items()
+        }
+        assert len(saved_counts) == len(_FLOW_LABELS)
+        assert _reliability_counts(saved) == saved_counts
+
+
+_VIX_BUCKETS = ["<15", "15-20", "20-25", "25+"]
+_VIX_SOURCES = ["Mkt Tide", "QQQ Flow", "SPY ETF", "SPX Flow"]
+#: Four days in each VIX bucket.
+_VIX_FOUR_EACH = [12.0] * 4 + [17.0] * 4 + [22.0] * 4 + [30.0] * 4
+
+
+def _vix_heights(saved) -> dict[tuple[str, str], float]:
+    """The bar height (accuracy in %) per (VIX bucket, source) on flow_by_vix.png."""
+    bars = saved["flow_by_vix.png"]["artists"][0]["bars"]
+    cells = [(bucket, source) for bucket in _VIX_BUCKETS for source in _VIX_SOURCES]
+    return dict(zip(cells, [height for height, _fill in bars], strict=True))
+
+
+def _vix_labels(saved) -> list[str]:
+    """The accuracy labels flow_by_vix.png prints, one per scored bar."""
+    return saved["flow_by_vix.png"]["texts"][0]
+
+
+class TestPlotFlowByVix:
+    def test_creates_png(self, tmp_path):
+        from visualize import plot_flow_by_vix
+
+        plot_flow_by_vix(_make_viz_df(40))
+
+        assert (tmp_path / "flow_by_vix.png").exists()
+
+    def test_skips_when_vix_is_all_missing(self, tmp_path):
+        from visualize import plot_flow_by_vix
+
+        df = _make_viz_df(40)
+        df["vix"] = np.nan
+        plot_flow_by_vix(df)
+
+        assert not (tmp_path / "flow_by_vix.png").exists()
+
+    def test_a_put_heavy_day_is_a_right_down_call(self, saved):
+        from visualize import plot_flow_by_vix
+
+        plot_flow_by_vix(_with_flow(1e6, 3e6, "DOWN", vix=_VIX_FOUR_EACH))
+
+        assert set(_vix_heights(saved).values()) == {100.0}
+        assert _vix_labels(saved) == ["100%"] * 16
+
+    def test_no_difference_or_a_missing_value_leaves_the_bucket_count(self, saved):
+        from visualize import plot_flow_by_vix
+
+        # Six days in "<15". Days 0-3 are right up calls, day 4 is a wrong up
+        # call, day 5 has no difference (the old NCP > 0 rule called it down,
+        # right on a DOWN day). Five days are scored and four are right: 80%,
+        # not 5/6 = 83%.
+        ncp = [4.0] * 5 + [0.0]
+        npp = [1.0] * 5 + [0.0]
+        direction = ["UP"] * 4 + ["DOWN", "DOWN"]
+
+        plot_flow_by_vix(_with_flow(ncp, npp, direction, vix=12.0))
+
+        heights = _vix_heights(saved)
+        assert [heights[("<15", source)] for source in _VIX_SOURCES] == [80.0] * 4
+        assert _vix_labels(saved) == ["80%"] * 4
+
+    def test_the_minimum_of_three_counts_scored_days(self, saved):
+        from visualize import plot_flow_by_vix
+
+        # "<15" has four days but two lack NPP, so two are scored: no bar.
+        # "15-20" has three days, all scored: a bar.
+        ncp = [4.0] * 7
+        npp = [1.0, 1.0, np.nan, np.nan, 1.0, 1.0, 1.0]
+        vix = [12.0] * 4 + [17.0] * 3
+
+        plot_flow_by_vix(_with_flow(ncp, npp, "UP", vix=vix))
+
+        heights = _vix_heights(saved)
+        assert [heights[("<15", source)] for source in _VIX_SOURCES] == [0.0] * 4
+        assert [heights[("15-20", source)] for source in _VIX_SOURCES] == [100.0] * 4
+        assert _vix_labels(saved) == ["100%"] * 4
+
+    @pytest.mark.parametrize(
+        "dropped",
+        [["spx_ncp_t1"], ["spx_ncp_t1", "spx_npp_t1"]],
+        ids=["ncp-only", "ncp-and-npp"],
+    )
+    def test_a_source_with_no_ncp_column_draws_a_zero_height_bar(self, saved, dropped):
+        from visualize import plot_flow_by_vix
+
+        df = _with_flow(1e6, 3e6, "DOWN", vix=_VIX_FOUR_EACH).drop(columns=dropped)
+
+        plot_flow_by_vix(df)
+
+        heights = _vix_heights(saved)
+        for (_bucket, source), height in heights.items():
+            assert height == (0.0 if source == "SPX Flow" else 100.0), source
+        assert _vix_labels(saved) == ["100%"] * 12
+
+    def test_an_ncp_column_without_its_npp_column_raises(self):
+        from visualize import plot_flow_by_vix
+
+        df = _with_flow(1e6, 3e6, "DOWN", vix=_VIX_FOUR_EACH).drop(
+            columns=["mt_npp_t1"]
+        )
+
+        with pytest.raises(KeyError, match="mt_npp_t1"):
+            plot_flow_by_vix(df)
 
 
 # ── Data loading keeps only complete days ───────────────────────────

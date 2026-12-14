@@ -182,6 +182,138 @@ def test_q5_returns_bucket_means(plot_dir) -> None:
     assert (plot_dir / "nope_magnitude_vs_move.png").exists()
 
 
+# ── Market Tide leans on NCP - NPP ──────────────────────────
+#
+# Q2 calls the day up when Market Tide's net call premium beats its net put
+# premium (mt_ncp_t1 - mt_npp_t1 > 0), down when it is below 0. A day with no
+# difference, or with either premium missing, makes no call: it is not in n and
+# not in any group.
+
+
+def _q2_frame(ncp, npp, nope_t1, up) -> pd.DataFrame:
+    """One row a day: Market Tide NCP and NPP, NOPE @ T1, and whether it was up.
+
+    Each argument is a list with one entry per day, or one value for all days.
+    """
+    days = 0
+    for value in (ncp, npp, nope_t1, up):
+        if isinstance(value, list):
+            days = len(value)
+    n = days or 12
+
+    def column(value) -> list:
+        return value if isinstance(value, list) else [value] * n
+
+    day_open = 5000.0
+    return pd.DataFrame(
+        {
+            "nope_t1": column(nope_t1),
+            "mt_ncp_t1": column(ncp),
+            "mt_npp_t1": column(npp),
+            "day_open": [day_open] * n,
+            "settlement": [day_open + (10.0 if u else -10.0) for u in column(up)],
+        },
+        index=pd.date_range("2026-03-02", periods=n, freq="B"),
+    )
+
+
+def test_q2_a_put_heavy_down_day_is_a_bearish_market_tide_day() -> None:
+    # NCP +1M but NPP +3M: calls bought, puts bought three times as hard. NCP
+    # alone calls Market Tide bullish; NCP - NPP calls it bearish. With a
+    # bearish NOPE the two agree bearish, and the day settled down.
+    df = _q2_frame(ncp=1e6, npp=3e6, nope_t1=-0.0004, up=False)
+
+    result = q2_mt_agreement(df)
+
+    assert result["n"] == 12
+    assert result["agree_bear_n"] == 12
+    assert result["agree_bull_n"] == 0
+    assert result["disagree_n"] == 0
+    assert result["agree_bear_correct_rate"] == 1.0
+
+
+def test_q2_a_call_heavy_up_day_is_a_bullish_market_tide_day() -> None:
+    df = _q2_frame(ncp=3e6, npp=1e6, nope_t1=0.0004, up=True)
+
+    result = q2_mt_agreement(df)
+
+    assert result["agree_bull_n"] == 12
+    assert result["agree_bull_correct_rate"] == 1.0
+
+
+def test_q2_negative_ncp_with_more_negative_npp_is_bullish() -> None:
+    # NCP -1M and NPP -3M: net call premium is below zero, but net put premium
+    # is further below, so calls lead. NCP alone calls it bearish.
+    df = _q2_frame(ncp=-1e6, npp=-3e6, nope_t1=0.0004, up=True)
+
+    result = q2_mt_agreement(df)
+
+    assert result["agree_bull_n"] == 12
+    assert result["agree_bull_correct_rate"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("ncp", "npp"),
+    [(4e6, 4e6), (np.nan, 1e6), (4e6, np.nan)],
+    ids=["no-difference", "ncp-missing", "npp-missing"],
+)
+def test_q2_a_day_with_no_call_is_in_no_group_and_not_in_n(ncp, npp) -> None:
+    # Fifteen days; the last three have no Market Tide call. The old rule kept
+    # the zero-difference and the NPP-missing days (it read NCP alone).
+    n = 15
+    df = _q2_frame(
+        ncp=[3e6] * (n - 3) + [ncp] * 3,
+        npp=[1e6] * (n - 3) + [npp] * 3,
+        nope_t1=0.0004,
+        up=True,
+    )
+
+    result = q2_mt_agreement(df)
+
+    assert result["n"] == n - 3
+    assert result["agree_bull_n"] == n - 3
+    assert (
+        result["agree_bull_n"] + result["agree_bear_n"] + result["disagree_n"]
+        == result["n"]
+    )
+
+
+def test_q2_days_with_no_call_leave_the_denominator_before_the_minimum() -> None:
+    # Twelve rows would pass the minimum of 10; nine days with a call do not.
+    df = _q2_frame(
+        ncp=[3e6] * 9 + [4e6] * 3,
+        npp=[1e6] * 9 + [4e6] * 3,
+        nope_t1=0.0004,
+        up=True,
+    )
+
+    result = q2_mt_agreement(df)
+
+    assert result["status"] == "insufficient_data"
+    assert result["n"] == 9
+
+
+def test_q2_ten_days_with_a_call_are_enough() -> None:
+    df = _q2_frame(
+        ncp=[3e6] * 10 + [4e6] * 2,
+        npp=[1e6] * 10 + [4e6] * 2,
+        nope_t1=0.0004,
+        up=True,
+    )
+
+    result = q2_mt_agreement(df)
+
+    assert result.get("status") is None
+    assert result["n"] == 10
+
+
+def test_q2_a_missing_npp_column_raises() -> None:
+    df = _make_nope_df(40).drop(columns=["mt_npp_t1"])
+
+    with pytest.raises(KeyError, match="mt_npp_t1"):
+        q2_mt_agreement(df)
+
+
 # ── End-of-day labels ───────────────────────────────────────
 #
 # nope_am_sign_flips and nope_am_cum_delta are aggregates of the 09:30-11:30 ET
