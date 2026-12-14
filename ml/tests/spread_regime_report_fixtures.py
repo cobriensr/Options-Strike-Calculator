@@ -149,6 +149,11 @@ def study(seed: int = 7):
     manifest and day_features that has no trades. One OOS day has no G. The
     data-quality counts come from a generator of their own, so they leave the
     P&L and readings draws as they were.
+
+    OOS g_raw sits on half the IS scale (g_norm, not twice it), so with this
+    seed no OOS day falls under its trailing cut. The missing-G day is then the
+    only day held out of the tracked P&L, and it sits in no hypothesis group:
+    report.run refuses a held-out day that does.
     """
     rng = np.random.default_rng(seed)
     quality = np.random.default_rng(seed + 1)
@@ -165,7 +170,7 @@ def study(seed: int = 7):
                 "early_close": False,
                 "close_ct": "15:00",
                 "s0": 7000.0,
-                "g_raw": g_norm * 2.0,
+                "g_raw": g_norm * (1.0 if day in OOS_DATES else 2.0),
                 "g_norm": g_norm,
                 "vix1d_open": float(rng.uniform(9.0, 30.0)),
                 "port_g_whole_day": g_norm * 1.5 + float(rng.normal(0, 0.05)),

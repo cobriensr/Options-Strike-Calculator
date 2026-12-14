@@ -4,6 +4,7 @@ and the report modules' one-way import graph."""
 from __future__ import annotations
 
 import ast
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -12,7 +13,9 @@ import pandas as pd
 import pytest
 from spread_regime_report_fixtures import (
     IS_DATES,
+    MISSING_G_DAY,
     NAN,
+    OOS_DATES,
     trade_row,
     write_study,
 )
@@ -265,6 +268,71 @@ def test_run_refuses_a_traded_entry_with_no_settlement_row(
         assert code == 1
         assert said in printed
         assert not out.exists()
+
+
+def _hold_out_a_v_day(day_features: pd.DataFrame, calm: pd.Series) -> None:
+    """Every OOS day with a G reading in the middle VIX1D tercile but one calm
+    positive-G day, alone in the high tercile: a 1-day group, held out, that
+    sits in H1a's other days and H2's positive days."""
+    oos = day_features["date"].isin(OOS_DATES) & (day_features["date"] != MISSING_G_DAY)
+    is_days = day_features["date"].isin(IS_DATES)
+    day_features.loc[oos, "vix1d_open"] = day_features.loc[
+        is_days, "vix1d_open"
+    ].median()
+    lone = day_features.index[oos & calm & (day_features["g_norm"] > 0)][0]
+    day_features.loc[lone, "vix1d_open"] = 100.0
+
+
+def _hold_out_an_is_h3_day(day_features: pd.DataFrame, calm: pd.Series) -> None:
+    """One IS day H3 fired on loses its G reading: a 1-day missing group,
+    held out, that only H3 reads."""
+    is_days = day_features["date"].isin(IS_DATES)
+    fired = day_features.index[is_days & ~calm][0]
+    day_features.loc[fired, ["g_norm", "g_raw"]] = NAN
+
+
+def _hold_out_two_deep_days(day_features: pd.DataFrame, calm: pd.Series) -> None:
+    """Out of sample, two calm days deep negative and the rest positive: a
+    2-day deep group, held out, inside H1a, H1b and H2."""
+    oos = day_features["date"].isin(OOS_DATES) & (day_features["date"] != MISSING_G_DAY)
+    day_features.loc[oos, "g_norm"] = 0.3
+    deep = day_features.index[oos & calm][:2]
+    day_features.loc[deep, "g_norm"] = -0.9
+
+
+@pytest.mark.parametrize(
+    ("hold_out", "said"),
+    [
+        (_hold_out_a_v_day, "H1a OOS 1 day, H2 OOS 1 day"),
+        (_hold_out_an_is_h3_day, "H3 IS 1 day"),
+        (_hold_out_two_deep_days, "H1a OOS 2 days, H1b OOS 2 days, H2 OOS 2 days"),
+    ],
+)
+def test_run_refuses_a_held_out_day_inside_a_hypothesis_group(
+    tmp_path, monkeypatch, capsys, hold_out, said
+):
+    # The tracked tables hold the day out, but a hypothesis group's mean beside
+    # them would still carry it, so the run stops before writing anything.
+    data = tmp_path / "data"
+    write_study(data)
+    path = data / features.FEATURES_FILE
+    day_features = pd.read_parquet(path)
+    fired = day_features["r_fires"].astype("boolean").fillna(False).astype(bool)
+    calm = ~fired & day_features["i_known_at"].isna()
+    hold_out(day_features, calm)
+    day_features.to_parquet(path, index=False)
+    plots = tmp_path / "plots"
+    monkeypatch.setattr(report_plots, "PLOT_DIR", plots)
+    out = tmp_path / "out"
+    assert report.main(["run", "--data-dir", str(data), "--out-dir", str(out)]) == 1
+    printed = capsys.readouterr().out
+    assert f"held out of the tracked P&L sit inside hypothesis groups: {said}." in (
+        printed
+    )
+    # Counts and hypotheses only: no date.
+    assert re.findall(r"\d{4}-\d{2}-\d{2}", printed) == []
+    assert not out.exists()
+    assert not plots.exists()
 
 
 # ── Where the companion may land ────────────────────────────────────────────

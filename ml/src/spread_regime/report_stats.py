@@ -283,6 +283,13 @@ def evaluate(key: str, days: pd.DataFrame) -> Result:
     return _unpaired(hypothesis, a, b, mean_or_nan(gross_a) - mean_or_nan(gross_b))
 
 
+def group_dates(key: str, days: pd.DataFrame) -> pd.Index:
+    """The dates in either group of one hypothesis on one sample's day frame:
+    the days whose P&L its printed group means carry."""
+    a, b = _groups(key, days, "mid")
+    return a.index.union(b.index)
+
+
 def _groups(key: str, days: pd.DataFrame, pricing: str) -> tuple[pd.Series, pd.Series]:
     """Group A and group B of one hypothesis, from the day P&L at `pricing`
     ("mid" net, or "gross"). A paired hypothesis's groups share their dates.

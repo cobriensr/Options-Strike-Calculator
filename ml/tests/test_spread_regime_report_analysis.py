@@ -214,7 +214,9 @@ def test_held_out_days_are_none_when_every_group_has_three_days():
 def test_the_tracked_view_drops_the_held_out_days_everywhere():
     trades, day_features, manifest = study()
     analysis = report_analysis.analyze(trades, day_features, manifest)
-    assert MISSING_G_DAY in analysis.held_out
+    # study() holds out its missing-G day and no other: report.run refuses a
+    # held-out day inside a hypothesis group, and every run test reads study().
+    assert list(analysis.held_out) == [MISSING_G_DAY]
     view = report_analysis.tracked(analysis)
     assert set(view.days.index) == set(analysis.days.index) - set(analysis.held_out)
     assert not view.trades["date"].isin(analysis.held_out).any()

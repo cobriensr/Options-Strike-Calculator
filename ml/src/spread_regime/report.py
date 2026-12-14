@@ -44,7 +44,8 @@ total less the groups shown gives it away.
 
 Exit codes: 0 ok; 1 a missing or inconsistent input (no file, a column missing,
 a trade day with no day_features row, a skipped row with P&L, a traded row
-without it, a traded hold_1430 row with no settlement row), or a companion or
+without it, a traded hold_1430 row with no settlement row), a day held out of
+the tracked P&L that sits inside a hypothesis group, or a companion or
 day-curve path inside a git work tree that git does not ignore (or a git that
 cannot say, or cannot be run), found before anything is written; 2 a bad
 argument.
@@ -83,7 +84,7 @@ from src.spread_regime.report_rules import (
     SAMPLES,
     TRADE_READ_COLUMNS,
 )
-from src.spread_regime.report_stats import HYPOTHESES
+from src.spread_regime.report_stats import HYPOTHESES, group_dates
 from src.spread_regime.report_tracked import (
     excluded_text,
     tracked_report,
@@ -207,6 +208,21 @@ def summary_lines(analysis: Analysis) -> list[str]:
     return lines
 
 
+def held_out_in_hypotheses(analysis: Analysis) -> list[str]:
+    """Each hypothesis and sample whose groups hold a day the tracked P&L holds
+    out, as "H1a OOS 1 day": counts only, never a date. The report prints every
+    hypothesis group's day count and, from 3 days, its mean, so a held-out day
+    inside one could be differenced back out of the tables."""
+    found = []
+    for sample in SAMPLES:
+        here = analysis.days.loc[analysis.days["sample"] == sample.name]
+        for key in HYPOTHESES:
+            n = len(analysis.held_out.intersection(group_dates(key, here)))
+            if n:
+                found.append(f"{key} {sample.name} {n} day{'' if n == 1 else 's'}")
+    return found
+
+
 def run_date() -> str:
     """Today's date in Chicago, "YYYY-MM-DD"."""
     return utc_now().astimezone(CHICAGO).date().isoformat()
@@ -274,6 +290,14 @@ def run(data_dir: Path, out_dir: Path) -> int:
         analysis = analyze(inputs.trades, inputs.features, inputs.manifest)
     except ValueError as error:
         _log(str(error))
+        return EXIT_ERROR
+    inside = held_out_in_hypotheses(analysis)
+    if inside:
+        _log(
+            f"days held out of the tracked P&L sit inside hypothesis groups: "
+            f"{', '.join(inside)}. The tables leave them out, but a group's mean "
+            "beside them would still carry their P&L, so nothing is written"
+        )
         return EXIT_ERROR
     out_dir.mkdir(parents=True, exist_ok=True)
     tracked.write_text(tracked_report(analysis, today), encoding="utf-8", newline="\n")
