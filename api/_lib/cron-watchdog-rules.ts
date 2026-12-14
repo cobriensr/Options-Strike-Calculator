@@ -60,9 +60,11 @@ export interface CronMiss {
    * for an empty history, which the caller writes as `none`.
    */
   startBeforeMs: number | null;
-  /** The ticks in the gap, `k` or more. */
+  /** The gap's ticks at or after `since`, `k` or more. */
   missed: number;
+  /** The earliest of those ticks. */
   firstTickMs: number;
+  /** The latest of those ticks. */
   lastTickMs: number;
   /** The start that ended the gap, or `null` for an open gap. */
   startAfterMs: number | null;
@@ -75,7 +77,11 @@ export interface MissInput {
   k: number;
   /** The job's current `since`: ticks earlier than it never count. */
   since: number;
-  /** The parsed history (`parseRunHistory`): sorted, each start once. */
+  /**
+   * The job's start times in ms, in any order: `findMisses` sorts them and
+   * reads a repeated value as one start (item 3.1). `parseRunHistory` leaves
+   * out the values that are not numbers.
+   */
   starts: readonly number[];
   nowMs: number;
 }
@@ -287,15 +293,19 @@ function missIn(input: MissInput, gap: Gap): CronMiss | null {
  *   - Ticks earlier than `since` never count.
  * A miss is named by `startBeforeMs`, the start just before its gap. That does
  * not change as an open gap grows or closes, or when `since` moves, so one
- * outage keeps one name (item 3.4). It returns `[]` for a job with no
- * crontabs, and throws a `RangeError` for a `k` that is not a whole number of
- * at least 1 or for an invalid time.
+ * outage keeps one name (item 3.4). The starts may come in any order, even
+ * with a value twice: they are sorted first, on a copy (item 3.1). A repeated
+ * value needs no removal, because two equal starts have the same tick and a
+ * gap of no ticks between them. It returns `[]` for a job with no crontabs,
+ * and throws a `RangeError` for a `k` that is not a whole number of at least 1
+ * or for an invalid time.
  */
 export function findMisses(input: MissInput): CronMiss[] {
-  const { crontabs, k, since, starts, nowMs } = input;
+  const { crontabs, k, since, nowMs } = input;
   requireK('findMisses', k);
   if (crontabs.length === 0) return [];
 
+  const starts = [...input.starts].sort((a, b) => a - b);
   const ticks = starts.map((start) => tickOf(crontabs, start));
   const lookbackFromMs = nowMs - GAP_LOOKBACK_MS;
   const misses: CronMiss[] = [];
@@ -333,13 +343,17 @@ export function findMisses(input: MissInput): CronMiss[] {
  * has ended since, so each of those ticks had no start, or a start now past
  * every `maxDuration`: with `m`'s run, `k` failures in a row. `since` does not
  * apply: a dead run is real across a schedule change. It throws a `RangeError`
- * for a `k` that is not a whole number of at least 1.
+ * for a `k` that is not a whole number of at least 1, and for a `markerMs` or
+ * `nowMs` that is not finite, as `findMisses` does for an invalid time: bad
+ * input is not answered as "not stale".
  */
 export function isMarkerStale(input: StaleMarkerInput): boolean {
   const { crontabs, k, markerMs, nowMs } = input;
   requireK('isMarkerStale', k);
-  const ageMs = nowMs - markerMs;
-  if (Number.isNaN(ageMs) || ageMs < UNFINISHED_AFTER_MS) return false;
+  if (!Number.isFinite(markerMs) || !Number.isFinite(nowMs)) {
+    throw new RangeError('isMarkerStale: invalid time');
+  }
+  if (nowMs - markerMs < UNFINISHED_AFTER_MS) return false;
   if (k < 2) return true;
 
   const tick = previousTick(crontabs, new Date(markerMs + TICK_SLOP_MS));

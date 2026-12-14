@@ -539,6 +539,53 @@ describe('findMisses: duplicates and order', () => {
     expect(missesFor(CANDLES, scrambled, now)).toHaveLength(1);
   });
 
+  it('sorts the starts itself, and a repeated one changes nothing, without `parseRunHistory`', () => {
+    // The `LRANGE` order is newest first, and a retried start pushes its value
+    // twice: `findMisses` must give the sorted answer for the raw numbers.
+    const newestFirst = [sorted[2]!, sorted[1]!, sorted[0]!];
+    const doubledAndScrambled = [
+      sorted[1]!,
+      sorted[2]!,
+      sorted[1]!,
+      sorted[0]!,
+      sorted[2]!,
+    ];
+    const run = (starts: readonly number[]) =>
+      findMisses({
+        crontabs: cronCrontabs(CANDLES),
+        k: cronAlertThreshold(CANDLES),
+        since: EARLY_SINCE,
+        starts,
+        nowMs: at(now),
+      });
+    const want = run(sorted);
+
+    expect(want).toEqual([
+      {
+        startBeforeMs: at('2026-12-15T13:59:01Z'),
+        missed: 7,
+        firstTickMs: at('2026-12-15T14:00:00Z'),
+        lastTickMs: at('2026-12-15T14:06:00Z'),
+        startAfterMs: at('2026-12-15T14:07:01Z'),
+        open: false,
+      },
+    ]);
+    expect(run(newestFirst)).toEqual(want);
+    expect(run(doubledAndScrambled)).toEqual(want);
+  });
+
+  it('does not reorder the starts it is given', () => {
+    const newestFirst = [sorted[2]!, sorted[1]!, sorted[0]!];
+    findMisses({
+      crontabs: cronCrontabs(CANDLES),
+      k: cronAlertThreshold(CANDLES),
+      since: EARLY_SINCE,
+      starts: newestFirst,
+      nowMs: at(now),
+    });
+    expect(newestFirst).toEqual([sorted[2], sorted[1], sorted[0]]);
+  });
+
   it('reads a start stored as a numeric string like the number', () => {
     const strings = sorted.map(String).reverse();
     expect(missesFor(CANDLES, strings, now)).toEqual(
@@ -765,8 +812,8 @@ describe('isMarkerStale', () => {
   });
 
   it('credits a marker set a few seconds before a tick to that tick', () => {
-    // 15:14:56 is 4 s before the 15:15 tick; the 15:30 tick is the one later
-    // tick, so the 09:50 CT run's view is the same as for a start at 15:15:02.
+    // 15:14:56 is 4 s before the 15:15 tick, so it turns stale at 15:45:00
+    // UTC, as a marker at 15:15:02 does.
     const m = at('2026-12-15T15:14:56Z');
     expect(stale(LIVE_SNAPSHOTS, m, at('2026-12-15T15:44:59.999Z'))).toBe(
       false,
@@ -774,12 +821,24 @@ describe('isMarkerStale', () => {
     expect(stale(LIVE_SNAPSHOTS, m, at('2026-12-15T15:45:00Z'))).toBe(true);
   });
 
-  it.each([SETTLE, LIVE_SNAPSHOTS])(
-    'is not stale for a now of NaN, whatever k is: %s',
-    (job) => {
-      expect(stale(job, at('2026-12-15T15:15:02Z'), Number.NaN)).toBe(false);
-    },
-  );
+  it.each([
+    ['now is NaN', at('2026-12-15T15:15:02Z'), Number.NaN],
+    ['now is Infinity', at('2026-12-15T15:15:02Z'), Number.POSITIVE_INFINITY],
+    ['the marker is NaN', Number.NaN, at('2026-12-15T15:50:03Z')],
+    [
+      'the marker is -Infinity',
+      Number.NEGATIVE_INFINITY,
+      at('2026-12-15T15:50:03Z'),
+    ],
+  ])('throws a RangeError when %s, whatever k is', (_name, markerMs, nowMs) => {
+    // One job with k = 1 and one with k = 2: neither answers "not stale".
+    for (const job of [SETTLE, LIVE_SNAPSHOTS]) {
+      expect(() => stale(job, markerMs, nowMs)).toThrow(RangeError);
+      expect(() => stale(job, markerMs, nowMs)).toThrow(
+        'isMarkerStale: invalid time',
+      );
+    }
+  });
 
   it('is not stale for k = 2 when the job has no ticks', () => {
     expect(
