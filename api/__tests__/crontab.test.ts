@@ -5,7 +5,8 @@
  * thresholds. Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md
  * ("Phase 1c", item 1). The two tables from the spec are here row for row,
  * plus the edges the spec leaves to the implementation. `countTicks` is the
- * Phase 1d addition (item 3.2, last bullet).
+ * Phase 1d addition (item 3.2, last bullet), and `nextTick` is its mirror of
+ * `previousTick`, which the watchdog uses to name the first missed tick.
  *
  * Dates: 2026-12-06 and 2026-12-13 are Sundays, so 2026-12-14 is a Monday.
  * Crontabs are read in UTC.
@@ -17,6 +18,7 @@ import { resolve } from 'node:path';
 import {
   countTicks,
   expandField,
+  nextTick,
   parseCron,
   previousTick,
   tightestSpan,
@@ -781,6 +783,167 @@ describe('countTicks', () => {
         new Date('2026-12-14T13:00:00Z'),
         new Date('2026-12-14T14:00:00Z'),
       ),
+    ).toThrow(/Invalid crontab/);
+  });
+});
+
+// =============================================================
+// nextTick
+// =============================================================
+//
+// The earliest tick strictly after an instant, compared in ms and not floored,
+// as `countTicks` compares its lower bound: a tick at the `after` instant is
+// not the answer, one a millisecond later is. The expected times in the table
+// are worked by hand.
+
+/** The first minute start after `after` on which any crontab fires, found by testing each minute. */
+function nextByMinute(crontabs: readonly string[], after: Date): number | null {
+  const parsed = crontabs.map(parseCron);
+  const first = Math.floor(after.getTime() / MINUTE_MS) * MINUTE_MS + MINUTE_MS;
+  // Every crontab repeats weekly, so a tick is at most a week and a minute on.
+  for (let minute = first; minute <= first + WEEK_MS; minute += MINUTE_MS) {
+    const at = new Date(minute);
+    if (
+      parsed.some(
+        ({ daysOfWeek, hours, minutes }) =>
+          daysOfWeek.has(at.getUTCDay()) &&
+          hours.has(at.getUTCHours()) &&
+          minutes.has(at.getUTCMinutes()),
+      )
+    ) {
+      return minute;
+    }
+  }
+  return null;
+}
+
+describe('nextTick', () => {
+  const EVERY_5 = ['*/5 13-21 * * 1-5'];
+
+  const CASES = [
+    {
+      name: 'mid-window, between ticks',
+      crontabs: EVERY_5,
+      after: '2026-12-14T13:07:00Z', // Mon
+      want: '2026-12-14T13:10:00Z',
+    },
+    {
+      name: 'exactly on a tick: the next one (exclusive)',
+      crontabs: EVERY_5,
+      after: '2026-12-14T13:05:00Z',
+      want: '2026-12-14T13:10:00Z',
+    },
+    {
+      name: 'a millisecond before a tick: that tick',
+      crontabs: EVERY_5,
+      after: '2026-12-14T13:04:59.999Z',
+      want: '2026-12-14T13:05:00Z',
+    },
+    {
+      name: 'inside a tick minute: the tick after it, not the minute itself',
+      crontabs: EVERY_5,
+      after: '2026-12-14T13:05:30Z',
+      want: '2026-12-14T13:10:00Z',
+    },
+    {
+      name: 'after the last tick of the day: the next day first tick',
+      crontabs: EVERY_5,
+      after: '2026-12-14T21:55:00Z', // Mon
+      want: '2026-12-15T13:00:00Z', // Tue
+    },
+    {
+      name: 'after the last tick of the week: Monday of the next week',
+      crontabs: EVERY_5,
+      after: '2026-12-11T21:55:00Z', // Fri
+      want: '2026-12-14T13:00:00Z', // Mon
+    },
+    {
+      name: 'a weekly job exactly on its tick: the same time a week on',
+      crontabs: ['0 5 * * 0'],
+      after: '2026-12-13T05:00:00Z', // Sun
+      want: '2026-12-20T05:00:00Z',
+    },
+    {
+      name: 'a weekly job a minute before its tick: that tick',
+      crontabs: ['0 5 * * 0'],
+      after: '2026-12-13T04:59:00Z',
+      want: '2026-12-13T05:00:00Z',
+    },
+    {
+      name: 'a weekly job from the Saturday before: the next day',
+      crontabs: ['0 5 * * 0'],
+      after: '2026-12-12T12:00:00Z', // Sat
+      want: '2026-12-13T05:00:00Z', // Sun
+    },
+    {
+      name: 'across the week seam: Saturday 23:59 into Sunday 00:00',
+      crontabs: ['59 23 * * 6', '0 0 * * 0'],
+      after: '2026-12-12T23:59:00Z', // Sat
+      want: '2026-12-13T00:00:00Z', // Sun
+    },
+    {
+      name: 'from Sunday 00:00: the Saturday 23:59 tick, nearly a week on',
+      crontabs: ['59 23 * * 6', '0 0 * * 0'],
+      after: '2026-12-13T00:00:00Z', // Sun
+      want: '2026-12-19T23:59:00Z', // Sat
+    },
+    {
+      name: 'the three fetch-gexbot-fast crontabs, from one window into the next',
+      crontabs: GEXBOT_FAST,
+      after: '2026-12-14T13:59:00Z',
+      want: '2026-12-14T14:00:00Z',
+    },
+    {
+      name: 'the three fetch-gexbot-fast crontabs, after the last window',
+      crontabs: GEXBOT_FAST,
+      after: '2026-12-14T21:01:00Z', // Mon
+      want: '2026-12-15T13:30:00Z', // Tue
+    },
+    {
+      name: 'two crontabs that share a minute: that minute once',
+      crontabs: [...EVERY_5, '0 13 * * 1-5'],
+      after: '2026-12-14T12:59:00Z',
+      want: '2026-12-14T13:00:00Z',
+    },
+  ];
+
+  it.each(CASES)('$name', ({ crontabs, after, want }) => {
+    expect(nextTick(crontabs, new Date(after))?.toISOString()).toBe(
+      new Date(want).toISOString(),
+    );
+  });
+
+  it.each(CASES)(
+    'agrees with a minute-by-minute scan and with countTicks: $name',
+    ({ crontabs, after }) => {
+      const from = new Date(after);
+      const next = nextTick(crontabs, from);
+      expect(next?.getTime()).toBe(nextByMinute(crontabs, from));
+      // It is the first tick after `from`: one tick in (from, next], none in
+      // (from, next - 1 ms].
+      expect(countTicks(crontabs, from, next!)).toBe(1);
+      expect(countTicks(crontabs, from, new Date(next!.getTime() - 1))).toBe(0);
+    },
+  );
+
+  it('returns null when there are no crontabs', () => {
+    expect(nextTick([], new Date('2026-12-14T13:07:00Z'))).toBeNull();
+  });
+
+  it('does not change the date it is given', () => {
+    const after = new Date('2026-12-14T13:07:31.500Z');
+    nextTick(EVERY_5, after);
+    expect(after.toISOString()).toBe('2026-12-14T13:07:31.500Z');
+  });
+
+  it('throws a RangeError on an invalid date, whatever the list holds', () => {
+    expect(() => nextTick(EVERY_5, new Date(Number.NaN))).toThrow(RangeError);
+    expect(() => nextTick([], new Date(Number.NaN))).toThrow(RangeError);
+  });
+
+  it('throws on a crontab with a day-of-month', () => {
+    expect(() =>
+      nextTick(['0 0 1 * *'], new Date('2026-12-14T13:07:00Z')),
     ).toThrow(/Invalid crontab/);
   });
 });

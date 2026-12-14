@@ -2,8 +2,8 @@
  * A small crontab evaluator for the `vercel.json` schedules, read in UTC.
  *
  * It serves three callers: the cron-schedules drift test (`parseCron`), the
- * cron watchdog (`previousTick` and `countTicks`, 1d) and the failure-streak
- * thresholds in cron-jobs.ts (`tightestSpan`).
+ * cron watchdog (`previousTick`, `nextTick` and `countTicks`, 1d) and the
+ * failure-streak thresholds in cron-jobs.ts (`tightestSpan`).
  *
  * Only crontabs that repeat every week are accepted. Day-of-month and month
  * must be `*`, because a schedule that skips weeks (a monthly job) would break
@@ -13,7 +13,8 @@
  * Sunday as 0; names (`MON`) and 7 are rejected.
  *
  * Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1c
- * (the evaluator) and Phase 1d item 3.2 (`countTicks`).
+ * (the evaluator) and Phase 1d item 3.2 (`countTicks`; `nextTick` names the
+ * first tick of a gap that `countTicks` counted).
  */
 
 const MINUTE_MS = 60_000;
@@ -168,6 +169,42 @@ export function previousTick(
     previous = tick;
   }
   return new Date(minuteStart.getTime() - (nowInWeek - previous) * MINUTE_MS);
+}
+
+/**
+ * The earliest UTC minute strictly after `after` on which any of the crontabs
+ * fires, or `null` when `crontabs` is empty. `after` is compared as it is, in
+ * ms, and not floored, as `countTicks` compares its `after`: with `after` at
+ * 13:05:00 the tick at 13:05 is not the answer, and at 13:04:59.999 it is. So
+ * `countTicks(crontabs, after, nextTick(crontabs, after))` is 1.
+ *
+ * Every crontab repeats weekly, so a non-empty list always has a tick within
+ * the next 7 days and a minute. It throws a `RangeError` for an invalid date,
+ * as `previousTick` does, whatever the list holds.
+ */
+export function nextTick(
+  crontabs: readonly string[],
+  after: Date,
+): Date | null {
+  const afterMs = after.getTime();
+  if (Number.isNaN(afterMs)) throw new RangeError('nextTick: invalid date');
+  const ticks = weekTicks(crontabs);
+  const firstTick = ticks[0];
+  if (firstTick == null) return null;
+
+  // Ticks are whole minutes, so the first one after `after` is at or after the
+  // minute that follows the one `after` falls in.
+  const fromMs = (Math.floor(afterMs / MINUTE_MS) + 1) * MINUTE_MS;
+  const from = new Date(fromMs);
+  const fromInWeek =
+    from.getUTCDay() * MINUTES_PER_DAY +
+    from.getUTCHours() * 60 +
+    from.getUTCMinutes();
+  // The first tick of the week at or after that minute; with none left this
+  // week, the week's first tick, next week.
+  const next =
+    ticks.find((tick) => tick >= fromInWeek) ?? firstTick + MINUTES_PER_WEEK;
+  return new Date(fromMs + (next - fromInWeek) * MINUTE_MS);
 }
 
 /** How many of the ascending `ticks` are at or before `minute`: a binary search. */
