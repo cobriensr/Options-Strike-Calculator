@@ -503,7 +503,7 @@ describe('countCronFailure', () => {
     expect(mockFlush).not.toHaveBeenCalled();
   });
 
-  it('makes one attempt only, returns null on an error and reports count', async () => {
+  it('makes one attempt only, returns null on an error and reports count, leaving the flush to its caller', async () => {
     const [err] = failExecs(1);
 
     await expect(settle(countCronFailure(JOB))).resolves.toBeNull();
@@ -515,7 +515,10 @@ describe('countCronFailure', () => {
     );
     expect(mockStateFailed).toHaveBeenCalledTimes(1);
     expect(mockStateFailed).toHaveBeenCalledWith(JOB, 'count');
-    expect(mockFlush).toHaveBeenCalledWith(FLUSH_MS);
+    // Its one caller, the deadline alarm, flushes straight after inside the
+    // same waitUntil promise; a flush here would push the alarm's work past
+    // its 5 s lead.
+    expect(mockFlush).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -532,6 +535,7 @@ describe('countCronFailure', () => {
 
       expect(mockPipeline).toHaveBeenCalledTimes(1);
       expect(mockStateFailed).toHaveBeenCalledWith(JOB, 'count');
+      expect(mockFlush).not.toHaveBeenCalled();
     },
   );
 });
@@ -547,6 +551,8 @@ describe('never rejects', () => {
     want: unknown;
     op: string;
     pipelineCalls: number;
+    /** Whether it flushes the failure itself; the alarm flushes for the count. */
+    flushes: boolean;
   }[] = [
     {
       name: 'startCronRun',
@@ -554,6 +560,7 @@ describe('never rejects', () => {
       want: undefined,
       op: 'start',
       pipelineCalls: 3,
+      flushes: true,
     },
     {
       name: "endCronRun 'ok'",
@@ -561,6 +568,7 @@ describe('never rejects', () => {
       want: null,
       op: 'end-ok',
       pipelineCalls: 3,
+      flushes: true,
     },
     {
       name: "endCronRun 'counted'",
@@ -568,6 +576,7 @@ describe('never rejects', () => {
       want: null,
       op: 'end-counted',
       pipelineCalls: 3,
+      flushes: true,
     },
     {
       // The INCR attempt, then the marker's DEL up to twice more.
@@ -576,6 +585,7 @@ describe('never rejects', () => {
       want: null,
       op: 'end-failed',
       pipelineCalls: 3,
+      flushes: true,
     },
     {
       name: 'countCronFailure',
@@ -583,12 +593,13 @@ describe('never rejects', () => {
       want: null,
       op: 'count',
       pipelineCalls: 1,
+      flushes: false,
     },
   ];
 
   it.each(calls)(
     'when $name cannot even build a pipeline, it still resolves and reports',
-    async ({ call, want, op, pipelineCalls }) => {
+    async ({ call, want, op, pipelineCalls, flushes }) => {
       const err = new Error('Redis client is not configured');
       mockPipeline.mockImplementation(() => {
         throw err;
@@ -602,7 +613,11 @@ describe('never rejects', () => {
         FAILURE_MESSAGE,
       );
       expect(mockStateFailed).toHaveBeenCalledWith(JOB, op);
-      expect(mockFlush).toHaveBeenCalledWith(FLUSH_MS);
+      if (flushes) {
+        expect(mockFlush).toHaveBeenCalledWith(FLUSH_MS);
+      } else {
+        expect(mockFlush).not.toHaveBeenCalled();
+      }
     },
   );
 

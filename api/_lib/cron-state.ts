@@ -19,7 +19,9 @@
  * minute. No function here rejects or throws: a state write that gives up logs
  * a warning, counts `cron.state_failed` and flushes, inside the promise it
  * returns, so a caller that hands that promise to `waitUntil` doesn't lose the
- * count with the instance. Outside production nothing is sent and the
+ * count with the instance. The one exception is `countCronFailure`, which
+ * leaves the flush to its caller, the deadline alarm, so that the alarm's
+ * work fits its lead. Outside production nothing is sent and the
  * functions answer as if the write had failed quietly: `undefined`, or `null`
  * for a streak, which the caller treats as unknown (the loud side).
  *
@@ -99,17 +101,29 @@ async function quietly(report: () => unknown): Promise<void> {
 }
 
 /**
- * Report a write that gave up: a warning, the `cron.state_failed` count, then
- * a flush, so the count leaves the instance before it is frozen. Each step is
- * guarded on its own, so a failing one does not skip the next.
+ * Note a write that gave up: a warning and the `cron.state_failed` count, each
+ * guarded on its own, so a failing one does not skip the next. Nothing is
+ * flushed: the caller must flush, or the count can be lost with the instance.
  */
-async function reportStateFailure(
+async function noteStateFailure(
   job: string,
   op: StateOp,
   err: unknown,
 ): Promise<void> {
   await quietly(() => logger.warn({ err, job, op }, 'cron state write failed'));
   await quietly(() => metrics.cronStateFailed(job, op));
+}
+
+/**
+ * Report a write that gave up: `noteStateFailure`, then a flush, so the count
+ * leaves the instance before it is frozen. The flush is guarded too.
+ */
+async function reportStateFailure(
+  job: string,
+  op: StateOp,
+  err: unknown,
+): Promise<void> {
+  await noteStateFailure(job, op, err);
   await quietly(() => Sentry.flush(STATE_FLUSH_MS));
 }
 
@@ -213,6 +227,12 @@ async function endFailedRun(job: string): Promise<number | null> {
  * errors. It leaves the marker alone: the run may still finish, and its own
  * end (`endCronRun(job, 'counted')`) clears it. Always resolves; outside
  * production, with `null`.
+ *
+ * A failed attempt is logged and counted, but not flushed here: its one
+ * caller, the deadline alarm, flushes straight after inside the same
+ * `waitUntil` promise, and that flush carries the count. A flush here would
+ * add 2 s and push the alarm's work past its 5 s lead (`ALARM_LEAD_MS` in
+ * cron-instrumentation.ts). A new caller must flush the same way.
  */
 export async function countCronFailure(job: string): Promise<number | null> {
   if (!inProduction()) return null;
@@ -227,6 +247,6 @@ export async function countCronFailure(job: string): Promise<number | null> {
   });
   if (sent.ok) return sent.value;
 
-  await reportStateFailure(job, 'count', sent.err);
+  await noteStateFailure(job, 'count', sent.err);
   return null;
 }
