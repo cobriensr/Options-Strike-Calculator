@@ -20,7 +20,7 @@ Measure what 0DTE SPXW credit spreads and iron condors, sold at fixed morning ti
 
   If those hold, a credit seller should size down on negative-gamma days and drop the put side when the morning flags fire.
 - **A verifier confirmed (2026-12-11) that the old study's readings aren't the live panel's rules.**
-  - **Gamma used the whole session.** `scorecard.py` `analyze()` builds its gamma reading in the `gx` CTE from `avg(gamma)` over every trade of the session, so it was not knowable at the open. On a test day the whole-day reading was 0.301 against 0.185 from the open window alone.
+  - **Gamma used the whole session.** `scorecard.py` `analyze()` builds its gamma reading in the `gx` CTE from `avg(gamma)` over every trade of the session, so it was not knowable at the open. On a test day the whole-day reading differed materially from the open-window reading.
   - **"Mostly red" used 6 uneven blocks.** The `(mfo/30)::int` cast in DuckDB rounds a float, so the study's candles are 6 uneven blocks before 11:00, not 5 regular 30-minute candles.
   - **The IV-break buckets are shifted.** Its 15-minute buckets run 7.5 minutes off the quarter hour (break clocks 10:08, 10:23, …).
   - **The live panel differs on both.** `REGIME_0DTE`, `countCandles` and `ivBreak` in `api/_lib/regime-0dte.ts` use 5 regular candles and a per-minute nearest-ATM put IV.
@@ -56,7 +56,7 @@ All times are CT.
 
 - **"At minute m"** means using trades with `executed_at` before m:00.
 - **A per-minute value labeled m** (the I series) covers trades in [m:00, m+1:00), so it is **known at m+1:00**, not at m.
-- **Spot** is `underlying_price` from rows where it is non-null and > 0. On 01-02, 522 SPXW rows in the 08:30 minute have it NULL.
+- **Spot** is `underlying_price` from rows where it is non-null and > 0. On at least one day, hundreds of SPXW rows in the 08:30 minute have it NULL.
 - **Canceled trades** are excluded from every reading in this study. The old-study port keeps them, because `scorecard.py` did.
 
 ### Quotes
@@ -310,7 +310,7 @@ Each phase is committed with its tests and is useful on its own.
 6. **(author, settled)** I is built from trade IVs near spot, not Schwab mid IVs. That is the closest series the tape holds. The optional Neon comparison reports how often it agrees with the live panel.
 7. **(author, settled)** Settlement uses the tape's last SPX print before 15:00. SPXW PM settlement is the official close. The optional Neon check against `outcomes.settlement` measures the gap. It matters only for spreads that finish within a point of a short strike, which the report counts.
 8. **(owner, default taken 2026-12-12)** The repo is public, so the tracked report carries only aggregates; per-day values from UW data stay in a local file, as Phase 4 describes. The plots follow the public ML carousel's precedent (aggregate tests and plots).
-9. **(owner, answered 2026-12-12)** "I usually fill near mid." Mid is the headline; natural is shown alongside as the cost check. On the probe days natural entry credit ran about 20% below mid (12-10: the 7135/7125 put spread quoted 0.60 natural against 0.75 mid).
+9. **(owner, answered 2026-12-12)** "I usually fill near mid." Mid is the headline; natural is shown alongside as the cost check. On the probe days natural entry credit ran about 20% below mid.
 
 ## Non-goals
 
@@ -321,7 +321,7 @@ Each phase is committed with its tests and is useful on its own.
 ## Risks
 
 - **Small buckets.** Deep-negative days are about 12% of IS days; the OOS count may differ, and the report states it. The sensitivity lines say what that n can and cannot rule out. A "not supported" verdict on about 15 days means too little data, not proof of no effect.
-- **Quotes come from trades, not a quote feed.** A leg's NBBO is only as fresh as its last trade. Review probes on 01-02 and 12-10 found the 10-delta shorts and their wings quoted under 0.2 minutes old at each entry, with the oldest leg 5 minutes old at 14:30. The stale-quote counts in the report show where that fails.
+- **Quotes come from trades, not a quote feed.** A leg's NBBO is only as fresh as its last trade. Review probes on two days found the 10-delta shorts and their wings freshly quoted at each entry, with the oldest leg a few minutes old at 14:30. The stale-quote counts in the report show where that fails.
 - **The I series is an approximation.** Trade-level IVs near spot are noisier than Schwab mid IVs, which may make I fire more often than the live panel. The optional live comparison measures this. A large disagreement makes H3 a test of a tape rule, not of the panel; the report says which.
 - **UW's greeks.** Strike choice trusts the tape's `delta`. A bad delta picks the wrong strike, not a wrong price; the short-strike distance distribution is the check.
 - **One year, mostly one volatility regime.** The OOS window is about six months. Nothing here covers a 2022-style bear market.
