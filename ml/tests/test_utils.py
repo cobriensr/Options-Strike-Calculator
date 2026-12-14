@@ -288,8 +288,8 @@ def _hits_frame(ncp, npp, direction) -> pd.DataFrame:
 class TestFlowHits:
     """(days the source's T1 call matched the settlement, days scored).
 
-    eda.py's three reports and visualize.py's flow plots all score through it,
-    so the plot and findings.json share one denominator rule.
+    eda.py's three reports and `plot_flow_reliability` score through it, so
+    the chart and findings.json share one denominator rule.
     """
 
     def test_a_source_with_no_ncp_column_is_none(self):
