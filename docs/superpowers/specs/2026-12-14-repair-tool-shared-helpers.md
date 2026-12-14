@@ -2,7 +2,7 @@
 
 **Goal:** the production repair tools in `scripts/_lib/` share one copy of their file-safety, database-identity and date-checking helpers instead of six near-identical copies, so a fix to one reaches all.
 
-Status: draft, 2026-12-14. Queued during flow-sign Phase 2 (`docs/superpowers/specs/2026-12-14-flow-sign-readers.md`). Its review found the night-window constants duplicated, and these helpers are the same kind of copy. Two adversarial reviews.
+Status: shipped, 2026-12-14 (see the As-built note below). Queued during flow-sign Phase 2 (`docs/superpowers/specs/2026-12-14-flow-sign-readers.md`). Its review found the night-window constants duplicated, and these helpers are the same kind of copy. Two adversarial reviews.
 
 - The first raised six author findings, settled here: the acceptance search, `tsconfig.scripts.json`, call-site paths, `vix3m-backfill`'s `checkDate` tests, the import lists, and the identical per-type helpers.
 - The second raised five author findings, also settled:
@@ -13,7 +13,7 @@ Status: draft, 2026-12-14. Queued during flow-sign Phase 2 (`docs/superpowers/sp
   - how Phase 1 tests a relative folder.
 - One owner finding is now Q3.
 
-> **As built, 2026-12-14.** All phases shipped. Phase 1 is `d2d4b961f` and 2a is `2ac2e3c1c`. 2b is `651b0ff01` (the shared `exitCodeOfUndo` takes a list of any element), `0e7e0dd02` (2b-1), `c953c9c5d` (2b-2) and `b49479330` (2b-3). Q1–Q3 took their defaults. Code review corrected two claims here: `stale-opening-range`'s `scopeLabel` is identical and is now shared, and `snapshot-price-context.ts` has a ninth, differing `exitCodeOfUndo` that stays (Decision 2).
+> **As built, 2026-12-14.** All phases shipped. Phase 1 is `d2d4b961f` and 2a is `2ac2e3c1c`. 2b is `651b0ff01` (the shared `exitCodeOfUndo` takes a list of any element), `0e7e0dd02` (2b-1), `c953c9c5d` (2b-2) and `b49479330` (2b-3), with one test tightened after review in `2071b6069`. The final whole-branch review led to follow-up commits: `coversManyDates` shared (Decision 3), guard tests for the two tools that keep their own `exitCodeOfUndo`, a relative-path test for `vix3m-backfill`, the printed `--undo-file` path quoted in every tool, and `stale-opening-range`'s test-only `databaseOf` re-export removed. Q1–Q3 took their defaults. Code review corrected two claims here: `stale-opening-range`'s `scopeLabel` is identical and is now shared, and `snapshot-price-context.ts` has a ninth, differing `exitCodeOfUndo` that stays (Decision 2).
 
 ## Background
 
@@ -63,7 +63,7 @@ Six repair libraries follow one template, `scripts/_lib/options-volume-repair.ts
      - The copies that differ (`exitCodeOfUndo` in `late-snapshot-picks` and `stale-opening-range`; `scopeLabel` in `late-snapshot-picks` and `vix3m-backfill`) stay in their tools. This spec first listed `stale-opening-range`'s `scopeLabel` as differing too. Its body is identical, so Task B moved it to the shared copy.
      - `flow-sign-repair`'s `changedSince` is a list of `{ table, date }` rows, not date strings. So the shared `exitCodeOfUndo` takes `changedSince: readonly unknown[]`: it reads only `.length`. Task B widened it in a commit of its own, ahead of 2b-1.
      - `snapshot-price-context.ts`, not one of the eight libraries, has its own `exitCodeOfUndo` too: `apply && restored < rows`, with no `changedSince`. It differs, so it stays. (Found at Task A's code review.)
-3. **Per-tool logic stays per tool.** The tools also share names like `runUndo`, `comparePlan`, `PlanSchema`, `formatReport`, `parseArgs` and `USAGE`, but those differ by tool (each plans different columns). A shared plan/apply/undo framework is out of scope. So is `coversManyDates`, whose copies differ by tool.
+3. **Per-tool logic stays per tool.** The tools also share names like `runUndo`, `comparePlan`, `PlanSchema`, `formatReport`, `parseArgs` and `USAGE`, but those differ by tool (each plans different columns). A shared plan/apply/undo framework is out of scope. This spec first left out `coversManyDates` too, on the claim that its copies differ by tool. The final review found the rule identical in five libraries (`cone-levels-repair`, `options-volume-repair` and `morning-features-repair` byte for byte; `stale-opening-range` behind a `{ scope }` wrapper; `flow-sign-repair` as `!isSingleDate(scope)`), so it is shared too. `vix3m-backfill`'s (`date === null`) and `late-snapshot-picks`' `checkApplyScope` differ and stay.
 4. **No re-export shim.** `cone-levels-repair.ts` stops exporting the moved helpers. `vix3m-backfill.ts` and `cone-breach-rebuild.ts` import them from their new homes.
 
 ## Phases
@@ -128,7 +128,7 @@ Checks for the implementer:
 
 ## Acceptance
 
-- Each helper's name is defined once under `scripts/`: `rg -n "function (writeNewFile|readFileAs|requireSameDatabase|requireUsableDatabase|checkDate)\b" scripts/` finds one definition each. `exitCodeOfUndo` and `scopeLabel` are defined in `repair-files.ts` and, for the differing copies Decision 2 lists, only in those tools (`snapshot-price-context.ts`'s `exitCodeOfUndo` among them). Under the eight libraries and `repair-files.ts`, `rg -n "const (IsoDate|DateText)\b"` finds only the two in `repair-files.ts`. `snapshot-price-context.ts`'s unrelated Zod `IsoDate` is not in that search.
+- Each helper's name is defined once under `scripts/`: `rg -n "function (writeNewFile|readFileAs|requireSameDatabase|requireUsableDatabase|checkDate)\b" scripts/` finds one definition each. `coversManyDates` is defined in `repair-files.ts` and only otherwise in `vix3m-backfill.ts`, whose rule differs. `exitCodeOfUndo` and `scopeLabel` are defined in `repair-files.ts` and, for the differing copies Decision 2 lists, only in those tools (`snapshot-price-context.ts`'s `exitCodeOfUndo` among them). Under the eight libraries and `repair-files.ts`, `rg -n "const (IsoDate|DateText)\b"` finds only the two in `repair-files.ts`. `snapshot-price-context.ts`'s unrelated Zod `IsoDate` is not in that search.
 - Every existing suite of the eight libraries passes: unit, `*-pglite`, `*-cli`. The only test edits are:
   - imports of moved names;
   - the `checkDate` cases moved out of `vix3m-backfill.test.ts`;
