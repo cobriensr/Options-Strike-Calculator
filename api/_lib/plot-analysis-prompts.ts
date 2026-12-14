@@ -127,11 +127,16 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // nope_eda.py and pin_analysis.py), and nothing checks them
 // against those files. When a plot changes there, change its block here too, or
 // the analysis reads code that no longer produced the picture.
-// Last synced for the pulled grade outputs (2026-12-04, docs/superpowers/specs/
-// 2026-12-04-ml-pull-hindsight-grade-outputs-design.md), on top of the retired
-// outputs (task 15 of the morning-features plan, 2026-12-04), the 10:00 CT
-// features (tasks 9 to 11, 2026-12-02) and the options-volume sync (phase 3a/3b,
+// Last synced for the flow-sign readers (2026-12-14, docs/superpowers/specs/
+// 2026-12-14-flow-sign-readers.md), on top of the pulled grade outputs
+// (2026-12-04, docs/superpowers/specs/
+// 2026-12-04-ml-pull-hindsight-grade-outputs-design.md), the retired outputs
+// (task 15 of the morning-features plan, 2026-12-04), the 10:00 CT features
+// (tasks 9 to 11, 2026-12-02) and the options-volume sync (phase 3a/3b,
 // 2026-11-26):
+//   - the three flow plots (flow_reliability, flow_by_vix, nope_mt_agreement)
+//     score a source on the sign of NCP - NPP through flow_hits and
+//     flow_leans_up in ml/src/utils/__init__.py, not on NCP alone;
 //   - the review grade reaches no chart. Eight charts built on it are gone
 //     (the six visualize charts, the backtest equity curve and the P&L
 //     distribution), with their blocks and findings sections; the five charts
@@ -152,11 +157,7 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 //   - the correlation heatmap also labels the charm slope, the dark-pool
 //     columns and the IV crush rate (EOD), and iv_open (retired);
 //   - the charm-pattern panels, the stationarity panels for the dark pool and
-//     iv_open, and the dark-pool plot carry the same notes;
-//   - the three flow plots (flow_reliability, flow_by_vix, nope_mt_agreement)
-//     score a source on the sign of NCP - NPP through flow_hits and
-//     flow_leans_up in ml/src/utils/__init__.py, not on NCP alone
-//     (docs/superpowers/specs/2026-12-14-flow-sign-readers.md, phase 4).
+//     iv_open, and the dark-pool plot carry the same notes.
 
 const SRC_CORRELATIONS = `def plot_correlation_heatmap(df: pd.DataFrame) -> None:
     features = [
@@ -538,6 +539,7 @@ const SRC_FLOW_BY_VIX = `def plot_flow_by_vix(df: pd.DataFrame) -> None:
     #   leans_up[prefix] = flow_leans_up(has_dir, prefix, "t1")
     # A source's side is the sign of NCP - NPP (net call premium minus net put
     # premium). A day where they are equal, or either is missing, is not scored.
+    # A bucket needs at least 3 scored days to draw a bar.
     # Each group of bars = one flow source, each bar = one VIX regime bucket
     # Bar colors: one per VIX regime (green <15, blue 15-20, orange 20-25, red 25+), legend titled "VIX Regime"
     # Skips regime buckets with fewer than 3 scored days
@@ -816,7 +818,7 @@ ${plotRefBlock(
   'flow_reliability',
   SRC_FLOW_RELIABILITY,
   'Horizontal bar chart ranking 7 flow data sources by their accuracy at predicting settlement direction (UP vs DOWN). Each bar shows the percentage of days where the sign of NCP - NPP (net call premium minus net put premium) at checkpoint T1 matched the actual settlement direction: a source leans up when call buying beats put buying. A day where the two are equal or either is missing is not scored, and a source with fewer than 5 scored days is left off. Wilson 95% confidence intervals are shown. Sources are colored green (>55%, useful), gray (45-55%, coin flip), or red (<45%, anti-signal). An asterisk (*) marks sources where the CI excludes 50% (statistically significant).',
-  'This is one of the most critical plots for the live trading system. Focus on: (1) which sources are statistically significant — only those with * should be trusted for directional calls, (2) whether SPX Net Flow is still an anti-signal when scored on NCP - NPP; the live prompt weights it at 10% and gives it 31% accuracy, and both figures come from the older scoring on the sign of NCP alone, so a gap between them and this plot can be the change of method, not a change in the market, (3) the ranking order — does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%), which came from the same NCP-alone scoring? If a low-weighted source is outperforming, the weights should be reconsidered, (4) any source that flipped from useful to anti-signal or vice versa compared to previous runs; runs before this change scored the sign of NCP alone, so a flip against those runs may be the method change.',
+  'This is one of the most critical plots for the live trading system. Focus on: (1) which sources are statistically significant — only those with * should be trusted for directional calls, (2) whether SPX Net Flow is still an anti-signal when scored on NCP - NPP; the live prompt weights it at 10% and gives it 31% accuracy, and both figures come from the older scoring on the sign of NCP alone, so a gap between them and this plot can be the change of method or of sample, not a change in the market, (3) the ranking order — does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%), which came from the same NCP-alone scoring? If a low-weighted source is outperforming, the weights should be reconsidered, (4) any source that flipped from useful to anti-signal or vice versa compared to previous runs; runs before this change scored the sign of NCP alone, so a flip against those runs may be the method change.',
 )}
 
 ${plotRefBlock(
@@ -907,7 +909,7 @@ ${plotRefBlock(
   'flow_by_vix',
   SRC_FLOW_BY_VIX,
   "Grouped bar chart comparing the top 4 flow sources' direction accuracy across VIX regime buckets. Each flow source is a group of 4 bars, one per VIX regime (the legend, titled VIX Regime, gives the colors). This reveals whether flow signals degrade in elevated volatility — for example, whether Market Tide accuracy drops in some VIX regime, which would justify down-weighting flow signals in high-vol sessions. The 50% dashed reference line marks coin-flip accuracy.",
-  'Focus on: (1) which flow sources are most regime-stable — a source whose accuracy stays above 55% across all VIX buckets is a reliable all-weather signal vs one that is only useful in calm conditions; name the sources in both categories, (2) whether any source actually improves accuracy in elevated VIX (potentially anti-correlated with vol) — this would be a contrarian signal worth elevating in the live prompt during high-VIX sessions, (3) whether the 15-20 VIX bucket (most common regime) shows meaningful differentiation between sources — if accuracy ranges from 45-70% in that bucket, the spread validates the source ranking system, (4) CRITICAL sample size: the total days are split across 3-4 VIX buckets, so each bucket holds only a fraction of dataset.total_days, and the plot prints no n per bar; at n=10, a Wilson 95% interval is about ±26pp, so a 6-of-10 (60%) bar has a CI of about [31%, 83%] — flag any bar where the implied CI overlaps 50%, (5) whether the flow reliability ranking from the flow_reliability plot holds within each VIX bucket — if Market Tide is ranked #1 overall but drops to #3 in elevated VIX, say whether the plot supports ranking the sources differently by VIX bucket, without assuming the live prompt ranking is right.',
+  'Focus on: (1) which flow sources are most regime-stable — a source whose accuracy stays above 55% across all VIX buckets is a reliable all-weather signal vs one that is only useful in calm conditions; name the sources in both categories, (2) whether any source actually improves accuracy in elevated VIX (potentially anti-correlated with vol) — this would be a contrarian signal worth elevating in the live prompt during high-VIX sessions, (3) whether the 15-20 VIX bucket (most common regime) shows meaningful differentiation between sources — if accuracy ranges from 45-70% in that bucket, the spread validates the source ranking system, (4) CRITICAL sample size: the total days are split across 3-4 VIX buckets, so each bucket holds only a fraction of dataset.total_days, and the plot prints no n per bar; at n=10 a Wilson 95% interval is about 50pp wide, so a 7-of-10 (70%) bar has a CI of about [40%, 89%] — flag any bar where the implied CI overlaps 50%, (5) whether the flow reliability ranking from the flow_reliability plot holds within each VIX bucket — if Market Tide is ranked #1 overall but drops to #3 in elevated VIX, say whether the plot supports ranking the sources differently by VIX bucket, without assuming the live prompt ranking is right.',
 )}
 
 ${plotRefBlock(

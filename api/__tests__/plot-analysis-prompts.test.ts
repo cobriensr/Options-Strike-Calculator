@@ -729,6 +729,9 @@ describe('plot-analysis-prompts.ts', () => {
           expect(code).toContain(RULE);
           expect(code.toLowerCase()).toContain(NO_CALL);
           expect(code).toContain('fewer than 3 scored days');
+          expect(code).toContain(
+            'is not scored. A bucket needs at least 3 scored days to draw a bar.',
+          );
           expect(code).not.toContain('ncp > 0');
         });
 
@@ -792,7 +795,7 @@ describe('plot-analysis-prompts.ts', () => {
             'the live prompt weights it at 10% and gives it 31% accuracy, and both figures come from the older scoring on the sign of NCP alone',
           );
           expect(g).toContain(
-            'a gap between them and this plot can be the change of method, not a change in the market',
+            'a gap between them and this plot can be the change of method or of sample, not a change in the market',
           );
           expect(g).not.toMatch(/confirmed/i);
         });
@@ -833,17 +836,25 @@ describe('plot-analysis-prompts.ts', () => {
           );
         });
 
-        // Wilson 95% interval: 6 of 10 is [0.313, 0.832], a half-width of about
-        // 0.26; a half-width of 0.15 is about n=40 (24 of 40: [0.446, 0.737]).
-        it('flow_by_vix guidance gives the Wilson interval at n=10 as about ±26pp, not ±15pp', () => {
+        // Wilson 95% interval: 7 of 10 is [0.397, 0.892], 0.495 wide. It is not
+        // centred on 70%, so it is given as a width, not as "+/-". (6 of 10 is
+        // [0.313, 0.832]; a half-width of 0.15 is about n=40, 24 of 40:
+        // [0.446, 0.737].)
+        it('flow_by_vix guidance gives the Wilson interval at n=10 as about 50pp wide, with the 7-of-10 interval', () => {
           const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
 
           expect(g).toContain(
-            'at n=10, a Wilson 95% interval is about ±26pp, so a 6-of-10 (60%) bar has a CI of about [31%, 83%] — flag any bar where the implied CI overlaps 50%',
+            'at n=10 a Wilson 95% interval is about 50pp wide, so a 7-of-10 (70%) bar has a CI of about [40%, 89%] — flag any bar where the implied CI overlaps 50%',
           );
-          expect(g).not.toContain('±15pp');
-          expect(g).not.toContain('[46%, 76%]');
-          expect(g).not.toContain('half-width');
+          for (const old of [
+            '±15pp',
+            '[46%, 76%]',
+            '±26pp',
+            '[31%, 83%]',
+            'half-width',
+          ]) {
+            expect(g, old).not.toContain(old);
+          }
         });
 
         it('points to the flow_reliability plot for Market Tide accuracy where a figure stood', () => {
