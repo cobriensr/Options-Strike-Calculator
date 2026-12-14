@@ -120,10 +120,11 @@ class NetFlowHandler(Handler):
                 message="net_flow missing or implausible time",
                 # The raw values: a units flip would otherwise drop every tick
                 # with nothing in the log to show why (as `missing_ticker` does).
+                # `raw_`-prefixed: the JSON line has a `time` of its own.
                 extra={
                     "ticker": ticker,
                     "sample": str(payload)[:200],
-                    **{key: payload.get(key) for key in _TIME_KEYS},
+                    **{f"raw_{key}": payload.get(key) for key in _TIME_KEYS},
                 },
             )
             return None

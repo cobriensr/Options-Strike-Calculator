@@ -75,6 +75,15 @@ _RESERVED_LOGRECORD_ATTRS = frozenset(
 )
 
 
+# The keys the formatter writes itself. An `extra` of the same name goes out as
+# ``extra_<name>`` instead of replacing the line's own value: a caller that
+# named a key ``time`` (net_flow's rejection log did, for the raw tick stamp)
+# would otherwise have put its value where the wall clock belongs. ``msg`` is
+# listed for completeness; logging itself refuses an extra of that name.
+_FORMATTER_FIELDS = frozenset({"level", "time", "service", "msg", "exc"})
+_EXTRA_COLLISION_PREFIX = "extra_"
+
+
 class JsonFormatter(logging.Formatter):
     """One JSON object per log line, compatible with Railway log drains."""
 
@@ -88,10 +97,12 @@ class JsonFormatter(logging.Formatter):
             "msg": scrub_log_tokens(record.getMessage()),
         }
         # Forward any structured `extra` fields, scrubbing tokens out of
-        # string values (a caller could attach the WS URL as context).
+        # string values (a caller could attach the WS URL as context). One
+        # named like a field above is kept, under a prefixed key.
         for key, value in record.__dict__.items():
             if key not in _RESERVED_LOGRECORD_ATTRS and not key.startswith("_"):
-                entry[key] = scrub_log_tokens(value) if isinstance(value, str) else value
+                name = _EXTRA_COLLISION_PREFIX + key if key in _FORMATTER_FIELDS else key
+                entry[name] = scrub_log_tokens(value) if isinstance(value, str) else value
         if record.exc_info:
             entry["exc"] = scrub_log_tokens(self.formatException(record.exc_info))
         # Final belt-and-braces: a non-string extra (dict/list) could still

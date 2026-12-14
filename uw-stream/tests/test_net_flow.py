@@ -18,6 +18,7 @@ import pytest
 
 import db
 from handlers.net_flow import _COLUMNS, NetFlowHandler
+from logger_setup import JsonFormatter, rate_limited_log
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "net_flow_sample.json"
 
@@ -144,7 +145,10 @@ class TestRejection:
 
 # The zero that stands for "unset", a negative, one ms before 2000-01-01, and the
 # non-finite spellings the old helper raised OverflowError on (the last two).
-@pytest.mark.parametrize("bad", [0, "0", -1, 946_684_799_999, float("inf"), "Infinity"], ids=repr)
+_IMPLAUSIBLE_STAMPS = [0, "0", -1, 946_684_799_999, float("inf"), "Infinity"]
+
+
+@pytest.mark.parametrize("bad", _IMPLAUSIBLE_STAMPS, ids=repr)
 def test_net_flow_implausible_time_is_rejected(handler, payload, bad):
     payload["time"] = bad
 
@@ -177,7 +181,6 @@ def test_net_flow_naive_iso_time_is_rejected(handler, payload):
 
 # --- each alias is parsed in turn: an unusable `time` must not hide a valid `tape_time` ---
 
-_IMPLAUSIBLE_STAMPS = [0, "0", -1, 946_684_799_999, float("inf"), "Infinity"]
 # The fixture's `time`: 2026-05-01T19:00:00Z.
 _FIXTURE_TS = datetime(2026, 5, 1, 19, 0, 0, tzinfo=UTC)
 
@@ -246,12 +249,14 @@ def test_net_flow_rejection_log_carries_the_raw_alias_values(handler, payload):
     assert call.kwargs["scope"] == "net_flow"
     assert call.kwargs["kind"] == "missing_time"
     assert call.kwargs["message"] == "net_flow missing or implausible time"
+    # `raw_`-prefixed: the JSON log line already has its own `time`, and a
+    # key of that name must not stand in for it (see the real-formatter test below).
     assert call.kwargs["extra"] == {
         "ticker": "TSLA",
         "sample": str(payload)[:200],
-        "time": 0,
-        "tape_time": "Infinity",
-        "timestamp": -1,
+        "raw_time": 0,
+        "raw_tape_time": "Infinity",
+        "raw_timestamp": -1,
     }
 
 
@@ -265,10 +270,34 @@ def test_net_flow_rejection_log_shows_absent_aliases_as_none(handler, payload):
     assert call.kwargs["extra"] == {
         "ticker": "TSLA",
         "sample": str(payload)[:200],
-        "time": None,
-        "tape_time": None,
-        "timestamp": None,
+        "raw_time": None,
+        "raw_tape_time": None,
+        "raw_timestamp": None,
     }
+
+
+def test_net_flow_rejection_line_keeps_its_own_time_and_carries_the_raw_stamps(
+    handler, payload, monkeypatch, service_log_records
+):
+    # The other log tests here mock `rate_limited_log`, so they cannot see what the
+    # JSON line looks like. This one runs the real throttled logger and the real
+    # formatter: the line's own `time` is the wall clock, and the raw stamps sit
+    # under their own keys.
+    # A fresh throttle window, so the log call is the head line and not a suppressed one.
+    monkeypatch.setattr(rate_limited_log, "_state", {})
+    payload["time"] = 0
+    payload["tape_time"] = "Infinity"
+    payload["timestamp"] = -1
+
+    assert handler._transform(payload) is None
+
+    (record,) = [r for r in service_log_records if getattr(r, "kind", None) == "missing_time"]
+    line = json.loads(JsonFormatter().format(record))
+    assert line["time"] != 0
+    assert datetime.fromisoformat(line["time"]).tzinfo is not None
+    assert line["level"] == "warning"
+    assert line["msg"] == "net_flow missing or implausible time"
+    assert (line["raw_time"], line["raw_tape_time"], line["raw_timestamp"]) == (0, "Infinity", -1)
 
 
 # --- flushed_through, the write mark: the newest finished stamp, capped at the wall clock ---

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json as _json
 import logging as _logging
+from datetime import datetime
 from unittest.mock import patch
 
 import pytest
@@ -612,3 +613,63 @@ def test_formatter_scrubs_token_in_exception_text() -> None:
     entry = _format(record)
     assert "SUPER_SECRET_KEY" not in entry["exc"]
     assert "token=REDACTED" in entry["exc"]
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# An `extra` must not replace one of the line's own fields.
+#
+# The formatter writes `level`, `time`, `service` and `msg` (and `exc` when the
+# record has an exception), then copies every `extra` over them. A caller that
+# named a key `time` (net_flow's rejection log did, for the raw tick stamp) got
+# `"time": 0` on the line in place of the wall clock. A colliding extra now goes
+# out under an `extra_` prefix and the formatter's own value stays.
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def _record_with_extra(extra: dict, *, exc_info=None) -> _logging.LogRecord:
+    """The record ``log.info("a message", extra=extra)`` makes, built the way logging builds it."""
+    return _logging.getLogger("extra-collision").makeRecord(
+        "extra-collision", _logging.INFO, __file__, 1, "a message", (), exc_info, extra=extra
+    )
+
+
+def test_formatter_keeps_its_own_fields_when_an_extra_has_the_same_name() -> None:
+    entry = _format(
+        _record_with_extra(
+            {"time": 0, "level": "x", "service": "other", "exc": "not a traceback", "kind": "k"}
+        )
+    )
+
+    assert datetime.fromisoformat(entry["time"]).tzinfo is not None  # the wall clock, not 0
+    assert entry["level"] == "info"
+    assert entry["service"] == "uw-stream"
+    assert entry["msg"] == "a message"
+    assert "exc" not in entry  # no exception on this record: the field is not there to overwrite
+    assert entry["extra_time"] == 0
+    assert entry["extra_level"] == "x"
+    assert entry["extra_service"] == "other"
+    assert entry["extra_exc"] == "not a traceback"
+    # An extra with any other name is forwarded as it always was.
+    assert entry["kind"] == "k"
+
+
+def test_formatter_keeps_the_traceback_when_an_extra_is_named_exc() -> None:
+    try:
+        raise RuntimeError("boom")
+    except RuntimeError:
+        import sys
+
+        record = _record_with_extra({"exc": "the extra"}, exc_info=sys.exc_info())
+
+    entry = _format(record)
+
+    assert "RuntimeError: boom" in entry["exc"]
+    assert entry["extra_exc"] == "the extra"
+
+
+def test_formatter_does_not_prefix_an_extra_that_does_not_collide() -> None:
+    entry = _format(_record_with_extra({"raw_time": 0, "timestamp": 5}))
+
+    assert entry["raw_time"] == 0
+    assert entry["timestamp"] == 5
+    assert not any(key.startswith("extra_") for key in entry)
