@@ -358,6 +358,96 @@ describe('StrikeBattleMap', () => {
 });
 
 // ============================================================
+// SPOT COMES FROM THE NEWEST ROW
+//
+// Websocket strikes update at different times, so one payload mixes rows from
+// several minutes. The API returns them strike-ascending, which puts the
+// lowest strike first, often the stalest. Spot is the price on the newest
+// priced row, not the first.
+// ============================================================
+
+describe('StrikeBattleMap spot', () => {
+  function spyHeader(rows: GexStrikeExpiryRow[]): string {
+    mockHook.mockReturnValue({
+      data: {
+        SPY: makeResponse('SPY', rows),
+        QQQ: null,
+        SPX: null,
+        NDX: null,
+      },
+      loading: false,
+      error: null,
+      errors: { SPY: null, QQQ: null, SPX: null, NDX: null },
+      refresh: vi.fn(),
+    });
+    render(<StrikeBattleMap marketOpen={true} />);
+    return screen.getByTestId('battle-map-ticker-SPY').textContent ?? '';
+  }
+
+  function spyRow(
+    strike: number,
+    ts_minute: string,
+    price: number | null,
+  ): GexStrikeExpiryRow {
+    return makeRow({ ticker: 'SPY', strike, ts_minute, price });
+  }
+
+  it('takes spot from the row with the newest ts_minute', () => {
+    // Strike-ascending, as the API returns them. The lowest strike is 20
+    // minutes older than the newest row and carries 700.10. The newest row
+    // sits mid-list, so first-row, last-row and highest-price picks all fail.
+    const header = spyHeader([
+      spyRow(698, '2026-05-04T19:10:00Z', 700.1),
+      spyRow(699, '2026-05-04T19:25:00Z', 701.5),
+      spyRow(700, '2026-05-04T19:25:00Z', 701.5),
+      spyRow(701, '2026-05-04T19:25:00Z', 701.5),
+      spyRow(702, '2026-05-04T19:30:00Z', 702.4),
+      spyRow(703, '2026-05-04T19:25:00Z', 701.5),
+      spyRow(704, '2026-05-04T19:25:00Z', 701.5),
+      spyRow(705, '2026-05-04T19:25:00Z', 701.5),
+      spyRow(706, '2026-05-04T19:20:00Z', 703.8),
+    ]);
+    expect(header).toContain('spot 702.40');
+  });
+
+  it('skips a newer row that has no price', () => {
+    const header = spyHeader([
+      spyRow(700, '2026-05-04T19:10:00Z', 700.1),
+      spyRow(701, '2026-05-04T19:20:00Z', 701.2),
+      spyRow(702, '2026-05-04T19:30:00Z', null),
+    ]);
+    expect(header).toContain('spot 701.20');
+  });
+
+  it('keeps the first row in order when two rows share the newest ts_minute', () => {
+    const header = spyHeader([
+      spyRow(700, '2026-05-04T19:30:00Z', 701),
+      spyRow(701, '2026-05-04T19:30:00Z', 702),
+      spyRow(702, '2026-05-04T19:10:00Z', 703),
+    ]);
+    expect(header).toContain('spot 701.00');
+  });
+
+  it('compares ts_minute as a time, not as a string', () => {
+    // 14:31-05:00 is 19:31Z, one minute newer than the second row. As strings
+    // "T14" sorts before "T19", which would pick the second row's 700.10.
+    const header = spyHeader([
+      spyRow(700, '2026-05-04T14:31:00-05:00', 702.4),
+      spyRow(701, '2026-05-04T19:30:00Z', 700.1),
+    ]);
+    expect(header).toContain('spot 702.40');
+  });
+
+  it('never lets an unparseable ts_minute beat a parseable one', () => {
+    const header = spyHeader([
+      spyRow(700, 'not-a-time', 700.1),
+      spyRow(701, '2026-05-04T19:30:00Z', 702.4),
+    ]);
+    expect(header).toContain('spot 702.40');
+  });
+});
+
+// ============================================================
 // ET MIDNIGHT WHILE THE APP IS OPEN
 //
 // The panel follows today unless the owner picked another date. It is

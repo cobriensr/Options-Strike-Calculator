@@ -371,6 +371,30 @@ interface TickerView {
   asOf: string | null;
 }
 
+/**
+ * The row with a price and the greatest `ts_minute`, or null when none has a
+ * price. `ts_minute` is compared as a time, not as a string: the API sends
+ * fixed-width UTC ISO, but the client does not check that. A `ts_minute` that
+ * does not parse counts as the oldest. Rows tied on time keep the first one in
+ * the order given.
+ */
+function newestPricedRow(
+  rows: readonly GexStrikeExpiryRow[],
+): GexStrikeExpiryRow | null {
+  let newest: GexStrikeExpiryRow | null = null;
+  let newestMs = Number.NEGATIVE_INFINITY;
+  for (const row of rows) {
+    if (row.price == null) continue;
+    const parsed = Date.parse(row.ts_minute);
+    const ms = Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+    if (newest === null || ms > newestMs) {
+      newest = row;
+      newestMs = ms;
+    }
+  }
+  return newest;
+}
+
 function buildTickerView(
   payload: GexStrikeExpiryResponse | null,
   strikeCount: StrikeCount,
@@ -378,9 +402,10 @@ function buildTickerView(
   if (payload == null) return null;
   const all = payload.rows;
   if (all.length === 0) return null;
-  // Spot price proxy — UW writes the underlying price into every row;
-  // pick whichever non-null value the latest row carries.
-  const spot = all.find((r) => r.price != null)?.price ?? null;
+  // Spot price proxy — UW writes the underlying price into every row, but
+  // strikes update at different times and the rows arrive strike-ascending,
+  // so the first one can be the stalest. Take it from the newest priced row.
+  const spot = newestPricedRow(all)?.price ?? null;
   if (spot == null || !Number.isFinite(spot)) return null;
 
   // strikeCount is the total visible strikes (calls + puts), split evenly.
