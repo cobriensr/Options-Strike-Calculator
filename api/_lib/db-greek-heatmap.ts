@@ -95,6 +95,20 @@ type NetFlowRow = {
 const TOP_STRIKE_LIMIT = 5;
 const CHAIN_STRIKE_WINDOW = 50; // ± strikes around ATM (100 total).
 
+/**
+ * Panel ticker → the label `ws_gex_strike_expiry` stores it under, where the
+ * two differ. UW's payload ticker for the 0DTE SPX chain is `SPX` on both the
+ * `gex_strike_expiry:SPX` and `:SPXW` channels, and uw-stream keeps it. The
+ * archive (`strike_exposures`) relabels those rows `SPXW` on copy, so the
+ * history branch needs no map. Only for `ws_gex_strike_expiry`: the net-flow
+ * table's labels are measured separately.
+ */
+const GEX_STORED_TICKER: Readonly<Record<string, string>> = { SPXW: 'SPX' };
+
+function storedGexTicker(ticker: string): string {
+  return GEX_STORED_TICKER[ticker] ?? ticker;
+}
+
 export async function getGreekHeatmapSnapshot(
   ticker: string,
   expiry: string,
@@ -113,13 +127,9 @@ export async function getGreekHeatmapSnapshot(
   // we normalize to the same intermediate row type and the downstream
   // top-N / chain-windowing / regime math stays unchanged.
   //
-  // NOTE: `ws_gex_strike_expiry` holds SPXW rows for the 0DTE chain
-  // (not SPX). The Greek Heatmap is gated by the lottery universe
-  // (api/_lib/validation/greek-heatmap.ts) which allows SPXW only,
-  // so this code path can't currently be hit with ticker='SPX'. If
-  // SPX is ever added to the universe, also apply the SPX→SPXW
-  // alias from `db-gex-strike-expiry.ts::resolveStoredTicker` here,
-  // or queries will silently return zero rows.
+  // `ws_gex_strike_expiry` stores the 0DTE SPX chain as 'SPX', not the
+  // panel's 'SPXW' (see GEX_STORED_TICKER); `strike_exposures` keeps 'SPXW'.
+  const gexTicker = storedGexTicker(ticker);
   // withDbRetry covers transient Neon HTTP failures (fetch failed,
   // ECONNRESET, socket hang up). The frontend polls this endpoint
   // every 30s; one unretried blip cascades into Sentry as
@@ -140,7 +150,7 @@ export async function getGreekHeatmapSnapshot(
           call_vanna_oi,
           put_vanna_oi
         FROM ws_gex_strike_expiry
-        WHERE ticker = ${ticker}
+        WHERE ticker = ${gexTicker}
           AND expiry = ${expiry}::date
           AND (${atCutoff}::timestamptz IS NULL
                OR ts_minute <= ${atCutoff}::timestamptz)
@@ -181,7 +191,7 @@ export async function getGreekHeatmapSnapshot(
           MAX(ts_minute)::text AS last,
           COUNT(DISTINCT ts_minute)::int AS distinct_count
         FROM ws_gex_strike_expiry
-        WHERE ticker = ${ticker}
+        WHERE ticker = ${gexTicker}
           AND expiry = ${expiry}::date
       `
         : db`

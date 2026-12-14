@@ -543,13 +543,11 @@ describe('GET /api/gex-strike-expiry', () => {
     });
   });
 
-  it('aliases SPX → SPXW for ws_gex_strike_expiry lookups', async () => {
-    // The uw-stream daemon subscribes to gex_strike_expiry:SPXW (the
-    // weekly 0DTE chain), not SPX, so the WS table holds SPXW rows.
-    // Without the alias, the timestamps query would find zero SPX
-    // rows and fall through to the legacy gex_strike_0dte 10-min
-    // cron table, hiding the minute-resolution cadence from the
-    // picker. Verifies the alias threads through both SQL calls.
+  it('reads SPX under its stored label SPX', async () => {
+    // UW stores the 0DTE SPX chain in ws_gex_strike_expiry as 'SPX', on
+    // both the :SPX and :SPXW channels, so the reader binds the requested
+    // ticker as is. An alias to 'SPXW' would find zero rows and drop the
+    // timestamps query into the legacy gex_strike_0dte 10-min table.
     mockSql
       .mockResolvedValueOnce([fakeRow(5650, '2026-05-03T19:30:00Z', 'SPX')])
       .mockResolvedValueOnce([{ ts_minute: '2026-05-03T19:30:00Z' }]);
@@ -561,20 +559,38 @@ describe('GET /api/gex-strike-expiry', () => {
     await handler(req, res);
 
     expect(res._status).toBe(200);
-    // Both SQL calls (rows + timestamps) should carry 'SPXW' as a
-    // bound parameter for the ws_gex_strike_expiry lookup. The literal
-    // 'SPX' still appears in the rest_series CTE inline (legacy
-    // table's hard-coded gate) but only the parameter array tells us
-    // whether the WS query was aliased.
-    // Both SQL calls (rows + timestamps) should carry 'SPXW' as a
-    // bound parameter for the ws_gex_strike_expiry lookup. Asserting
-    // per-call (not `some`) guards against a regression where one of
-    // the two helpers gets reverted to `${ticker}` while the other
-    // still aliases — a looser test would silently pass.
-    const wsParamsByCall = mockSql.mock.calls.map((call) => call.slice(1));
-    expect(wsParamsByCall).toHaveLength(2);
-    expect(wsParamsByCall[0]).toContain('SPXW');
-    expect(wsParamsByCall[1]).toContain('SPXW');
+    // Both SQL calls (rows + timestamps) bind 'SPX' and never 'SPXW'.
+    // The literal 'SPX' also appears in the rest_series CTE's gate, so the
+    // absence of 'SPXW' is what shows the WS lookup is not aliased.
+    // Asserting per call (not `some`) catches one helper drifting while the
+    // other stays right.
+    const paramsByCall = mockSql.mock.calls.map((call) => call.slice(1));
+    expect(paramsByCall).toHaveLength(2);
+    for (const params of paramsByCall) {
+      expect(params).toContain('SPX');
+      expect(params).not.toContain('SPXW');
+    }
+  });
+
+  it('reads NDX on the requested expiry, not the front monthly', async () => {
+    // 2026-12-11 is a Friday that is not the third one; the front NDX
+    // monthly from it is 2026-12-18. uw-stream writes NDX's same-day
+    // expiry, so the reader must bind the requested date.
+    mockSql.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+    const req = mockRequest({
+      method: 'GET',
+      query: { ticker: 'NDX', expiry: '2026-12-11' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(200);
+    const paramsByCall = mockSql.mock.calls.map((call) => call.slice(1));
+    expect(paramsByCall).toHaveLength(2);
+    for (const params of paramsByCall) {
+      expect(params).toContain('2026-12-11');
+      expect(params).not.toContain('2026-12-18');
+    }
   });
 
   it('returns empty rows for SPY with no WS data (REST CTE gated by ticker)', async () => {

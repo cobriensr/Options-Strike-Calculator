@@ -737,6 +737,88 @@ describe('greek-heatmap endpoint', () => {
     });
   });
 
+  // UW stores the 0DTE SPX chain in ws_gex_strike_expiry under 'SPX' (both
+  // the :SPX and :SPXW channels carry payload ticker 'SPX'), while the panel
+  // asks for 'SPXW'. The archive table strike_exposures holds the same rows
+  // under 'SPXW' (rollup-ws-gex-strike-expiry relabels on copy), so only the
+  // today branch swaps the label.
+  describe('ws_gex_strike_expiry ticker label', () => {
+    function callsAgainst(table: string): {
+      text: string;
+      values: unknown[];
+    }[] {
+      return mockSql.mock.calls
+        .map((call) => call as [TemplateStringsArray, ...unknown[]])
+        .filter(([strings]) => strings.join('?').includes(`FROM ${table}`))
+        .map(([strings, ...values]) => ({ text: strings.join('$'), values }));
+    }
+
+    it('reads SPXW today from ws_gex_strike_expiry under the stored label SPX', async () => {
+      mockSql.mockResolvedValue([]);
+      const req = mockRequest({ method: 'GET', query: { ticker: 'SPXW' } });
+      await handler(req, mockResponse());
+
+      const calls = callsAgainst('ws_gex_strike_expiry');
+      // Per-strike query, then the intraday-range probe.
+      expect(calls).toHaveLength(2);
+      expect(calls[0]!.text).toMatch(/DISTINCT ON \(strike\)/);
+      expect(calls[1]!.text).toMatch(/COUNT\(DISTINCT ts_minute\)/);
+      for (const { values } of calls) {
+        expect(values[0]).toBe('SPX');
+        expect(values).not.toContain('SPXW');
+      }
+      // The net-flow read is a different table and keeps the panel label.
+      expect(callsAgainst('ws_net_flow_per_ticker')[0]!.values[0]).toBe('SPXW');
+    });
+
+    it('keeps SPXW for the strike_exposures history branch', async () => {
+      mockSql.mockResolvedValue([]);
+      const date = new Date(Date.now() - 5 * 86_400_000)
+        .toISOString()
+        .slice(0, 10);
+      const req = mockRequest({
+        method: 'GET',
+        query: { ticker: 'SPXW', date },
+      });
+      await handler(req, mockResponse());
+
+      expect(callsAgainst('ws_gex_strike_expiry')).toHaveLength(0);
+      const calls = callsAgainst('strike_exposures');
+      expect(calls).toHaveLength(2);
+      for (const { values } of calls) {
+        expect(values[0]).toBe('SPXW');
+        expect(values).not.toContain('SPX');
+      }
+    });
+
+    it('applies the SPX label when scrubbing today with at', async () => {
+      mockSql.mockResolvedValue([]);
+      const at = '2026-05-15T15:00:00.000Z';
+      const req = mockRequest({
+        method: 'GET',
+        query: { ticker: 'SPXW', at },
+      });
+      await handler(req, mockResponse());
+
+      const perStrike = callsAgainst('ws_gex_strike_expiry')[0]!;
+      expect(perStrike.text).toMatch(/DISTINCT ON \(strike\)/);
+      expect(perStrike.values[0]).toBe('SPX');
+      // The scrub cutoff is bound too, so this is the `at` form of the query.
+      expect(perStrike.values).toContain(at);
+      expect(perStrike.values).not.toContain('SPXW');
+    });
+
+    it('passes a ticker with no stored-label entry through unchanged', async () => {
+      mockSql.mockResolvedValue([]);
+      const req = mockRequest({ method: 'GET', query: { ticker: 'SPY' } });
+      await handler(req, mockResponse());
+
+      const calls = callsAgainst('ws_gex_strike_expiry');
+      expect(calls).toHaveLength(2);
+      for (const { values } of calls) expect(values[0]).toBe('SPY');
+    });
+  });
+
   it('degrades to 503 + Retry-After on a transient db timeout (no Sentry)', async () => {
     mockSql.mockRejectedValue(new Error('db attempt timeout'));
 
