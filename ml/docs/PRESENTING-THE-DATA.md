@@ -111,9 +111,11 @@ The **Charm + GEX interaction** table is especially valuable. It shows which com
 **How to read it:**
 
 ```text
-  QQQ Net Flow         19/32 (59%)  CI [42%-75%]  USEFUL (ns)
-  SPY Net Flow          8/32 (25%)  CI [12%-43%]  ANTI-SIGNAL *
+  Market Tide          14/22 (64%)  CI [43%-80%]  USEFUL (ns)
+  SPX Net Flow          9/22 (41%)  CI [23%-61%]  CONTRARIAN (ns)
 ```
+
+These two lines are from the 2026-12-14 run. Each source's call is the sign of NCP − NPP at 10:00 ET (09:00 CT), scored against the settlement direction on the 22 labeled days. On those days no source's interval excludes 50%. Runs before 2026-12-14 read NCP alone; their SPY Net Flow "25% anti-signal" does not survive the NCP − NPP reading (it scores 50%).
 
 - **USEFUL \*** = the confidence interval is entirely above 50%. Statistically significant signal.
 - **ANTI-SIGNAL \*** = the CI is entirely below 50%. The source is reliably wrong -- fade it.
@@ -244,7 +246,7 @@ Run: `make visualize` or `python3 visualize.py`
 
 **The footer** summarizes which sources to trust and which to fade, with a note that `*` marks statistical significance.
 
-**Action:** Sort your pre-analysis flow review to check high-accuracy sources first. If SPY Net Flow is an anti-signal, invert its reading or ignore it entirely.
+**Action:** Sort your pre-analysis flow review to check high-accuracy sources first. If a source is marked `ANTI-SIGNAL *`, invert its reading or ignore it entirely.
 
 #### 4. gex_vs_range.png -- GEX Regime and Outcomes
 
@@ -361,7 +363,7 @@ When sharing these results with another trader, follow this structure:
 
 **1. The Headline (30 seconds)**
 
-> "We've analyzed 30+ days of 0DTE trading data. Negative GEX days run wider than positive ones, and SPX Net Flow is anti-predictive -- we should ignore or fade it."
+> "We've analyzed 150+ days of 0DTE trading data. Negative GEX days run wider than positive ones. No single flow source yet calls the settlement direction better than chance on the labeled days."
 
 **2. What's Working (1 minute)**
 
@@ -369,7 +371,7 @@ When sharing these results with another trader, follow this structure:
 
 **3. What's Not Working (1 minute)**
 
-> Show `flow_reliability.png`. Point to SPY Net Flow at 25% with `*` -- statistically significant anti-signal.
+> Show `flow_reliability.png`. Point to the bars at or below 50%, and to the error bars that cross the 50% line: in the 2026-12-14 run every source's interval crosses it, so none is a proven signal or anti-signal yet.
 
 **4. What We Don't Know Yet (1 minute)**
 
@@ -377,7 +379,7 @@ When sharing these results with another trader, follow this structure:
 
 **5. Recommended Actions (1.5 minutes)**
 
-> "Three changes: (1) Stop using SPY Net Flow for directional reads. (2) Widen strikes when GEX is negative. (3) Re-run at 50+ days before changing anything else."
+> "Three changes: (1) Don't take a directional read from one flow source until its interval clears 50%. (2) Widen strikes when GEX is negative. (3) Re-run at 50+ labeled days before changing anything else."
 
 ### The Written Report
 
