@@ -16,7 +16,8 @@ import asyncio
 import contextlib
 import os
 import signal
-from collections.abc import Awaitable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime
 from uuid import uuid4
 
 import aiohttp
@@ -33,10 +34,12 @@ from connector import Connector
 from db import close_pool, init_pool
 from drop_reporter import run_drop_reporter
 from handlers.base import DRAIN_DEADLINE_S, Handler
+from handlers.net_flow import NetFlowHandler
 from handlers.periscope import PeriscopeHandler
 from health import run_server
 from logger_setup import log
 from pipeline_stats import run_pipeline_stats
+from rollups import run_rollups
 from router import Router
 from sentry_setup import capture_exception, capture_message, init_sentry
 from state import state
@@ -155,6 +158,20 @@ def _build_handlers(channels: list[str]) -> dict[str, Handler]:
         selected[ch] = instances[handler_cls]
         state.channel(ch).subscribed = False
     return selected
+
+
+def _net_flow_mark(handlers: dict[str, Handler]) -> Callable[[], datetime | None] | None:
+    """How far the net-flow handler has written, as a callable; None if no ``net_flow:`` channel.
+
+    ``handlers`` is keyed by channel (``net_flow:SPY``, ...), never by family, so the
+    handler is found by type. Every ``net_flow:`` channel shares one instance. The
+    callable reads ``flushed_through`` each time it is called: the live value, not one
+    taken at boot.
+    """
+    net_flow = next((h for h in handlers.values() if isinstance(h, NetFlowHandler)), None)
+    if net_flow is None:
+        return None
+    return lambda: net_flow.flushed_through
 
 
 def _bind_periscope_reconnect(
@@ -428,6 +445,7 @@ async def _run() -> None:
             asyncio.create_task(run_subscription_watchdog(), name="subscription_watchdog"),
             asyncio.create_task(run_drop_reporter(), name="drop_reporter"),
             asyncio.create_task(run_pipeline_stats(), name="pipeline_stats"),
+            asyncio.create_task(run_rollups(_net_flow_mark(handlers)), name="rollups"),
             stuck_watchdog,
         ]
         # Spawn one drain task per UNIQUE handler instance — many channels
@@ -668,8 +686,8 @@ async def _shutdown(
        drained batch's ``schedule_notify`` tasks) before the loop tears
        down, then close the shared HTTP session.
     4. Cancel the remaining background tasks (handler drain loops, health
-       server, subscription watchdog, drop reporter, pipeline stats, signal
-       waiter, lease renewal).
+       server, subscription watchdog, drop reporter, pipeline stats, rollups,
+       signal waiter, lease renewal).
 
     Railway SIGKILLs us ``drainingSeconds`` after SIGTERM, so every step runs
     inside its bound from ``_SHUTDOWN_STEP_TIMEOUTS_S`` (the handler drains

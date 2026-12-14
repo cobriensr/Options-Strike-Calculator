@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,7 @@ import socket_stats
 import ws_lease
 from archive import ArchiveConfig
 from handlers.base import Handler
+from handlers.net_flow import NetFlowHandler
 from handlers.periscope import PeriscopeHandler
 
 # The longest a test lets ``main._run`` take. A run ends when the test sends SIGTERM and
@@ -187,8 +189,8 @@ def _stub_pipeline(monkeypatch) -> None:
     Every test that drives ``main._run`` past the lease step starts from this,
     and overrides only what it needs. The lease is off, so the only things that
     can wake _run are the stop Event and a background task finishing. The
-    pipeline stats task and the stuck-socket watchdog are stubbed like the other
-    background tasks, and the socket registry and twin map are swapped for empty
+    pipeline stats task, the rollups task and the stuck-socket watchdog are
+    stubbed like the other background tasks, and the socket registry and twin map are swapped for empty
     ones so ``_run``'s ``configure`` call leaves no ``conn{i}`` entries behind in
     the module for a later test. ``_pipeline_leak_guard`` fails a test that skips
     it.
@@ -232,17 +234,18 @@ def _stub_pipeline(monkeypatch) -> None:
     monkeypatch.setattr(main, "run_server", _forever_bg)
     monkeypatch.setattr(main, "run_subscription_watchdog", _forever_bg)
     monkeypatch.setattr(main, "run_pipeline_stats", _forever_bg)
+    monkeypatch.setattr(main, "run_rollups", lambda *_a, **_k: _forever_bg())
     monkeypatch.setattr(main, "run_stuck_socket_watchdog", _forever_watchdog)
 
 
 @pytest.fixture(autouse=True)
 def _pipeline_leak_guard(monkeypatch):
-    """Fail any test in this module that runs the real pipeline-stats task or
-    stuck-socket watchdog, or fills the socket registry or twin map.
+    """Fail any test in this module that runs the real pipeline-stats task,
+    rollups task or stuck-socket watchdog, or fills the socket registry or twin map.
 
     A test that drives ``main._run`` past the lease step reaches
-    ``socket_stats.configure`` and starts ``run_pipeline_stats`` and
-    ``run_stuck_socket_watchdog``; without ``_stub_pipeline`` it leaves
+    ``socket_stats.configure`` and starts ``run_pipeline_stats``, ``run_rollups``
+    and ``run_stuck_socket_watchdog``; without ``_stub_pipeline`` it leaves
     ``conn{i}`` entries in the module for every later test. Each test starts
     with a fresh, empty registry and twin map and watched tasks, so nothing it
     does reaches the real ones, and a test that skips ``_stub_pipeline`` leaves
@@ -253,13 +256,19 @@ def _pipeline_leak_guard(monkeypatch):
     registry: dict = {}
     twins: dict = {}
     real_stats = main.run_pipeline_stats
+    real_rollups = main.run_rollups
     real_watchdog = main.run_stuck_socket_watchdog
     stats_started: list[str] = []
+    rollups_started: list[str] = []
     watchdog_started: list[str] = []
 
     async def _tracking_stats() -> None:
         stats_started.append("run_pipeline_stats")
         await real_stats()
+
+    async def _tracking_rollups(net_flow_mark) -> None:
+        rollups_started.append("run_rollups")
+        await real_rollups(net_flow_mark)
 
     async def _tracking_watchdog(connectors) -> None:
         watchdog_started.append("run_stuck_socket_watchdog")
@@ -268,9 +277,11 @@ def _pipeline_leak_guard(monkeypatch):
     monkeypatch.setattr(socket_stats, "_registry", registry)
     monkeypatch.setattr(socket_stats, "_twins", twins)
     monkeypatch.setattr(main, "run_pipeline_stats", _tracking_stats)
+    monkeypatch.setattr(main, "run_rollups", _tracking_rollups)
     monkeypatch.setattr(main, "run_stuck_socket_watchdog", _tracking_watchdog)
     yield
     assert stats_started == [], "the test started the real run_pipeline_stats: use _stub_pipeline"
+    assert rollups_started == [], "the test started the real run_rollups: use _stub_pipeline"
     assert watchdog_started == [], (
         "the test started the real run_stuck_socket_watchdog: use _stub_pipeline"
     )
@@ -1409,6 +1420,7 @@ async def test_a_stubbed_run_neither_runs_the_real_stats_task_nor_fills_the_real
     _reset_notify_state, monkeypatch
 ):
     real_stats_task = main.run_pipeline_stats
+    real_rollups = main.run_rollups
     real_watchdog = main.run_stuck_socket_watchdog
     # Start from empty module dicts, so anything ``_run`` leaves in them shows.
     real_registry: dict = {}
@@ -1421,6 +1433,7 @@ async def test_a_stubbed_run_neither_runs_the_real_stats_task_nor_fills_the_real
     await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
 
     assert main.run_pipeline_stats is not real_stats_task
+    assert main.run_rollups is not real_rollups
     assert main.run_stuck_socket_watchdog is not real_watchdog
     # ``_run`` did register its shards, in the stand-in the stub put in place.
     assert list(socket_stats._registry)
@@ -1507,6 +1520,104 @@ async def test_run_exits_nonzero_when_drop_reporter_dies(_reset_notify_state, mo
     assert [(str(e), kw["tags"]["task"]) for e, kw in captured] == [
         ("reporter boom", "drop_reporter")
     ]
+
+
+# --- rollups wiring ------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_run_starts_rollups_and_shutdown_cancels_it(_reset_notify_state, monkeypatch):
+    _stub_pipeline(monkeypatch)
+    events: list[str] = []
+
+    async def _recording_rollups(_mark) -> None:
+        events.append("started")
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            events.append("cancelled")
+            raise
+
+    monkeypatch.setattr(main, "run_rollups", _recording_rollups)
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert events == ["started", "cancelled"]
+
+
+@pytest.mark.asyncio
+async def test_rollups_task_crash_exits_like_other_background_tasks(
+    _reset_notify_state, monkeypatch
+):
+    # Same AUD-H1 handling as the drop reporter: a Sentry event tagged with the task
+    # name, then exit 1, so Railway restarts a container whose rollups have died.
+    _stub_pipeline(monkeypatch)
+
+    async def _crashing_rollups(_mark) -> None:
+        raise RuntimeError("rollups boom")
+
+    monkeypatch.setattr(main, "run_rollups", _crashing_rollups)
+    captured: list[tuple[BaseException, dict]] = []
+    monkeypatch.setattr(main, "capture_exception", lambda exc, **kw: captured.append((exc, kw)))
+
+    with pytest.raises(SystemExit) as exc_info:
+        await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert exc_info.value.code == 1
+    assert [(str(e), kw["tags"]["task"]) for e, kw in captured] == [("rollups boom", "rollups")]
+
+
+@pytest.mark.asyncio
+async def test_rollups_gets_the_net_flow_mark_when_net_flow_is_joined(
+    _reset_notify_state, _isolated_channel_handler_state, monkeypatch
+):
+    _stub_pipeline(monkeypatch)
+    net_flow = NetFlowHandler()
+    # Handlers are keyed by channel, and every net_flow:<TICKER> shares one instance.
+    handlers = {
+        "flow-alerts": _QuietHandler(name="other"),
+        "net_flow:SPY": net_flow,
+        "net_flow:QQQ": net_flow,
+    }
+    monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
+    received: list = []
+
+    async def _recording_rollups(mark) -> None:
+        received.append(mark)
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(main, "run_rollups", _recording_rollups)
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    (mark,) = received
+    assert mark() is None
+    stamp = datetime(2026, 12, 14, 15, 0, tzinfo=UTC)
+    net_flow.flushed_through = stamp
+    assert mark() == stamp  # the live attribute, not a value read at boot
+
+
+@pytest.mark.asyncio
+async def test_rollups_gets_no_net_flow_mark_when_net_flow_is_not_joined(
+    _reset_notify_state, monkeypatch
+):
+    _stub_pipeline(monkeypatch)
+    handlers = {"flow-alerts": _QuietHandler(name="other")}
+    monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
+    received: list = []
+
+    async def _recording_rollups(mark) -> None:
+        received.append(mark)
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(main, "run_rollups", _recording_rollups)
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert received == [None]
 
 
 # --- shutdown order: drop reporter, lease renewal, lease release in _run -----
