@@ -66,10 +66,12 @@
  *   - fail: if the count's pipeline fails there is no key, and the watchdog
  *     reports the run too, after the alarm did: the loud side, and
  *     `cron.state_failed` names the cause;
- *   - expire: after `HEARTBEAT_TTL_S`. It is set at or after the run's start,
- *     so it outlives the marker it matches, which expires `HEARTBEAT_TTL_S`
- *     after that start. A key left by a run that then finished ends with its
- *     TTL, and no later marker can match it.
+ *   - expire: after `HEARTBEAT_TTL_S`. It is set when the alarm fires, 5 s
+ *     before the run's deadline, which is well after the start write landed
+ *     (that write gives up within about 5 s). Only for that reason does it
+ *     outlive the marker it matches, which expires `HEARTBEAT_TTL_S` after
+ *     that start. A key left by a run that then finished ends with its TTL,
+ *     and no later marker can match it.
  *
  * Everything runs on `limiterRedis`, the fail-fast client (one fetch, 1.5 s),
  * and only when `VERCEL_ENV` is `production`, like the check-ins: on Upstash's

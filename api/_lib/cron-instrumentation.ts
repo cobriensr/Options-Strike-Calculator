@@ -531,9 +531,9 @@ async function sendIntentionalSkipCheckin(jobName: string): Promise<void> {
 //
 // From Phase 1c every authenticated run also keeps per-run state in Upstash
 // (cron-state.ts): a start history and a "still running" marker, written as
-// the request arrives, and a failure streak, updated as the run ends. A failure is
-// recorded where it happens and filed only at the run's end, once the end has
-// returned the new streak, so the event's `cron.alert` tag can say whether
+// the request arrives, and a failure streak, updated as the run ends. A failure
+// is recorded where it happens and filed only at the run's end, once the end
+// has returned the new streak, so the event's `cron.alert` tag can say whether
 // this failure opens an incident (Owner decision 5).
 
 /**

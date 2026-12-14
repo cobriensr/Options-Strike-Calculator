@@ -517,8 +517,8 @@ describe('metrics.cronDeadlineMissing', () => {
 // metrics.cronStateFailed
 // =============================================================
 //
-// A cron state write (heartbeat, "still running" marker, failure streak) that
-// gave up after its retries. One name for every cron, with the job and the
+// A cron state write (start history, "still running" marker, failure streak)
+// that gave up after its retries. One name for every cron, with the job and the
 // operation as attributes (spec 2026-12-12-cron-monitor-trim, Phase 1c step 3).
 
 describe('metrics.cronStateFailed', () => {
