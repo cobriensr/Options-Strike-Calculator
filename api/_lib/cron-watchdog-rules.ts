@@ -108,6 +108,12 @@ export interface SinceDecision {
   since: number;
   /** The new entry to write, or `null` when the stored one stands. */
   write: SchedEntry | null;
+  /**
+   * The stored entry's `since` is later than `nowMs`: a value that cannot be
+   * real (corruption, or a clock gone backwards). It is replaced like any
+   * other bad entry, and the caller logs it as malformed (item 3.1).
+   */
+  futureSince: boolean;
 }
 
 // =============================================================
@@ -235,15 +241,25 @@ export function crontabsString(crontabs: readonly string[]): string {
  * the stored job list (a new job, or one back after a rollback or re-add). Any
  * other job keeps its stored `since`: it stays exempt from its earlier ticks on
  * every later run, and a deploy never forgives a tick of a known job.
+ *
+ * A stored `since` later than `nowMs` is not kept, whatever else matches: the
+ * entry never expires, so a future `since` would hide the job's misses until it
+ * passed. It gets the new entry, and `futureSince` tells the caller to log it
+ * as malformed. A `since` equal to `nowMs` is kept.
  */
 export function resolveSince(input: SinceInput): SinceDecision {
   const { job, crontabs, entry, storedJobs, nowMs } = input;
   const current = crontabsString(crontabs);
   const known = storedJobs?.includes(job) === true;
-  if (entry != null && entry.crontabs === current && known) {
-    return { since: entry.since, write: null };
+  const futureSince = entry != null && entry.since > nowMs;
+  if (entry != null && !futureSince && entry.crontabs === current && known) {
+    return { since: entry.since, write: null, futureSince };
   }
-  return { since: nowMs, write: { crontabs: current, since: nowMs } };
+  return {
+    since: nowMs,
+    write: { crontabs: current, since: nowMs },
+    futureSince,
+  };
 }
 
 // =============================================================

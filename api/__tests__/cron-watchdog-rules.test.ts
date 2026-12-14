@@ -230,7 +230,11 @@ describe('findMisses: the examples of the spec', () => {
       storedJobs: [SETTLE],
       nowMs: at('2026-12-16T21:20:03Z'),
     });
-    expect(decision).toEqual({ since: stored.since, write: null });
+    expect(decision).toEqual({
+      since: stored.since,
+      write: null,
+      futureSince: false,
+    });
 
     const history = [at('2026-12-15T21:10:02Z')]; // Tuesday's run; no run on Wednesday
     const misses = missesFor(
@@ -1116,7 +1120,7 @@ describe('resolveSince', () => {
         storedJobs: ['other', SILENT_BOOM],
         nowMs: NOW,
       }),
-    ).toEqual({ since: OLD, write: null });
+    ).toEqual({ since: OLD, write: null, futureSince: false });
   });
 
   it("is unchanged when only the order of the job's crontabs differs", () => {
@@ -1129,8 +1133,15 @@ describe('resolveSince', () => {
         storedJobs: [GEXBOT_FAST],
         nowMs: NOW,
       }),
-    ).toEqual({ since: OLD, write: null });
+    ).toEqual({ since: OLD, write: null, futureSince: false });
   });
+
+  // A new entry for a reason other than a future `since`.
+  const NEW_ENTRY = {
+    since: NOW,
+    write: { crontabs: current, since: NOW },
+    futureSince: false,
+  };
 
   it('gives a job with no entry a new one, `since` = now', () => {
     expect(
@@ -1141,7 +1152,7 @@ describe('resolveSince', () => {
         storedJobs: [SILENT_BOOM],
         nowMs: NOW,
       }),
-    ).toEqual({ since: NOW, write: { crontabs: current, since: NOW } });
+    ).toEqual(NEW_ENTRY);
   });
 
   it('gives a job whose crontabs changed a new entry', () => {
@@ -1153,7 +1164,7 @@ describe('resolveSince', () => {
         storedJobs: [SILENT_BOOM],
         nowMs: NOW,
       }),
-    ).toEqual({ since: NOW, write: { crontabs: current, since: NOW } });
+    ).toEqual(NEW_ENTRY);
   });
 
   it('gives a job missing from the stored list a new entry, even with a current one', () => {
@@ -1165,7 +1176,7 @@ describe('resolveSince', () => {
         storedJobs: ['other'],
         nowMs: NOW,
       }),
-    ).toEqual({ since: NOW, write: { crontabs: current, since: NOW } });
+    ).toEqual(NEW_ENTRY);
   });
 
   it('gives every job a new entry when there is no stored list: the first run', () => {
@@ -1177,7 +1188,7 @@ describe('resolveSince', () => {
         storedJobs: null,
         nowMs: NOW,
       }),
-    ).toEqual({ since: NOW, write: { crontabs: current, since: NOW } });
+    ).toEqual(NEW_ENTRY);
   });
 
   it('gives a job in an empty stored list a new entry', () => {
@@ -1190,5 +1201,77 @@ describe('resolveSince', () => {
         nowMs: NOW,
       }),
     ).toMatchObject({ since: NOW });
+  });
+
+  describe('a stored `since` later than now', () => {
+    // `cron:sched` has no TTL: a `since` in the future (a corrupt value, or a
+    // clock gone backwards) would hide the job's misses until it passed.
+    const withSince = (since: number) =>
+      resolveSince({
+        job: SILENT_BOOM,
+        crontabs,
+        entry: { crontabs: current, since },
+        storedJobs: [SILENT_BOOM],
+        nowMs: NOW,
+      });
+
+    it('is replaced by a new entry, `since` = now, and flagged', () => {
+      expect(withSince(NOW + 1)).toEqual({
+        since: NOW,
+        write: { crontabs: current, since: NOW },
+        futureSince: true,
+      });
+    });
+
+    it('is flagged however far ahead it is', () => {
+      expect(withSince(NOW + 30 * 86_400_000)).toMatchObject({
+        since: NOW,
+        futureSince: true,
+      });
+    });
+
+    it('is kept when it is exactly now', () => {
+      expect(withSince(NOW)).toEqual({
+        since: NOW,
+        write: null,
+        futureSince: false,
+      });
+    });
+
+    it('is kept one ms before now', () => {
+      expect(withSince(NOW - 1)).toEqual({
+        since: NOW - 1,
+        write: null,
+        futureSince: false,
+      });
+    });
+
+    it('is flagged when the crontabs also changed: both reasons give the one new entry', () => {
+      expect(
+        resolveSince({
+          job: SILENT_BOOM,
+          crontabs,
+          entry: { crontabs: '*/10 13-21 * * 1-5', since: NOW + 1 },
+          storedJobs: [SILENT_BOOM],
+          nowMs: NOW,
+        }),
+      ).toEqual({
+        since: NOW,
+        write: { crontabs: current, since: NOW },
+        futureSince: true,
+      });
+    });
+
+    it('is not flagged for a job with no entry', () => {
+      expect(
+        resolveSince({
+          job: SILENT_BOOM,
+          crontabs,
+          entry: null,
+          storedJobs: [SILENT_BOOM],
+          nowMs: NOW,
+        }).futureSince,
+      ).toBe(false);
+    });
   });
 });
