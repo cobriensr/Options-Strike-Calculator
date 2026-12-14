@@ -51,16 +51,17 @@ const TICKERS = (process.env.TICKERS ?? 'SPY,QQQ')
   .split(',')
   .map((s) => s.trim());
 
-// Footgun guard — the GEX Landscape's WS reader aliases SPX → SPXW
-// (api/_lib/db-gex-strike-expiry.ts::resolveStoredTicker) because
-// uw-stream subscribes to gex_strike_expiry:SPXW, not :SPX. Running
-// this script with TICKERS=SPX would write SPX-labeled rows that the
-// panel can no longer read. Use TICKERS=SPXW for SPX 0DTE backfills.
-if (TICKERS.includes('SPX')) {
+// Footgun guard — UW stores the 0DTE SPX chain in ws_gex_strike_expiry as
+// 'SPX' (the readers in api/_lib/db-gex-strike-expiry.ts and
+// api/_lib/db-greek-heatmap.ts query that label), and this script writes
+// `ticker` as given, to the UW URL and to the row. Running it with
+// TICKERS=SPXW would write SPXW-labeled rows that no reader can see.
+// Use TICKERS=SPX for SPX 0DTE backfills; UW's REST takes SPX.
+if (TICKERS.includes('SPXW')) {
   console.error(
-    'ERROR: TICKERS=SPX is a footgun for the GEX Landscape — the WS reader\n' +
-      'aliases SPX → SPXW (see resolveStoredTicker). Use TICKERS=SPXW so the\n' +
-      'rows you backfill are visible to the panel.',
+    'ERROR: TICKERS=SPXW would write rows no reader can see — the table\n' +
+      "stores the 0DTE SPX chain as 'SPX', and the readers query that label.\n" +
+      'Use TICKERS=SPX so the rows you backfill are visible to the panels.',
   );
   process.exit(1);
 }

@@ -13,8 +13,10 @@
  * in the ATM window — `loadLatestSnapshot` consistently rejected the
  * snapshot and the Dealer Regime tile rendered "no data" for NDX nearly
  * every session. NDX remains in the `ZeroGammaTicker` type because
- * `getPrimaryExpiry('NDX', ...)` is still called by `db-gex-strike-expiry`
- * and `fetch-gex-strike-expiry-etfs` (Strike Battle Map path).
+ * `getPrimaryExpiry('NDX', ...)` is still called by
+ * `fetch-gex-strike-expiry-etfs` (Strike Battle Map path). `db-gex-strike-expiry`
+ * stopped calling it: the websocket writes NDX's same-day expiry, so that
+ * reader binds the requested date.
  *
  * See docs/superpowers/specs/cross-asset-zero-gamma-2026-04-28.md.
  */

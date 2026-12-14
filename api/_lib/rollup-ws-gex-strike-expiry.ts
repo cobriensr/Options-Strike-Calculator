@@ -49,8 +49,10 @@
  * dailies, including 0DTE, live on the SPXW symbol). The Greek
  * Heatmap dropdown only allows SPXW, and the lottery REST backfill
  * writes SPXW. We remap on copy so `strike_exposures` is uniformly
- * SPXW-labeled and the heatmap query path doesn't need a read-side
- * alias. Mirrors `resolveStoredTicker` in `db-gex-strike-expiry.ts`.
+ * SPXW-labeled and the heatmap's history branch needs no read-side
+ * alias. The heatmap's today branch reads `ws_gex_strike_expiry` itself,
+ * where the label is still `SPX`, and maps SPXW → SPX there
+ * (`GEX_STORED_TICKER` in `db-greek-heatmap.ts`).
  * SPX is copied first because it feeds that SPXW heatmap.
  */
 
