@@ -805,25 +805,57 @@ describe('plot-analysis-prompts.ts', () => {
           );
         });
 
-        it('names no Market Tide accuracy figure that the next regeneration will change', () => {
+        // Every Market Tide 61% in this prompt came from the old NCP-alone
+        // scoring, and the next regeneration changes it.
+        it('pairs no Market Tide with a 61% figure in any description or guidance, however worded', () => {
+          const pairing = /Market Tide.{0,80}61%|61%.{0,80}Market Tide/is;
+
           for (const name of CAROUSEL_PLOTS) {
             const block = plotBlock(name);
 
-            expect(tagText(block, 'feature_context'), name).not.toContain(
-              'Market Tide at ~61%',
-            );
-            expect(tagText(block, 'analysis_guidance'), name).not.toContain(
-              'Market Tide at ~61%',
-            );
+            for (const tag of ['feature_context', 'analysis_guidance']) {
+              expect(tagText(block, tag), `${name} ${tag}`).not.toMatch(
+                pairing,
+              );
+            }
           }
-          const g = tagText(
+        });
+
+        it('points to the flow_reliability plot for Market Tide accuracy where a figure stood', () => {
+          const nopeSign = tagText(
             plotBlock('nope_direction_by_sign'),
             'analysis_guidance',
           );
-          expect(g).toContain(
+          const agreement = tagText(
+            plotBlock('nope_mt_agreement'),
+            'analysis_guidance',
+          );
+
+          expect(nopeSign).toContain(
             'compare with the Market Tide accuracy the flow_reliability plot shows; if NOPE exceeds this',
           );
-          expect(g).not.toContain('~61%');
+          expect(nopeSign).not.toContain('~61%');
+          expect(agreement).toContain(
+            'NOPE-alone (~60%) and Market Tide-alone (its accuracy as the flow_reliability plot shows it)',
+          );
+          expect(agreement).not.toContain('~61%');
+        });
+
+        it('flow_by_vix asks whether Market Tide accuracy drops in some VIX regime, with no figure', () => {
+          const context = tagText(plotBlock('flow_by_vix'), 'feature_context');
+
+          expect(context).toContain(
+            'whether Market Tide accuracy drops in some VIX regime, which would justify down-weighting flow signals in high-vol sessions',
+          );
+          expect(context).not.toContain('15-20 VIX to near-50%');
+        });
+
+        it('flow_reliability guidance says a flip against earlier runs may be the method change', () => {
+          const g = tagText(plotBlock('flow_reliability'), 'analysis_guidance');
+
+          expect(g).toContain(
+            'compared to previous runs; runs before this change scored the sign of NCP alone, so a flip against those runs may be the method change',
+          );
         });
       });
     });
