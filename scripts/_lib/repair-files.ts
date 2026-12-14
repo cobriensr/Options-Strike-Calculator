@@ -94,10 +94,17 @@ export function checkDate(flag: string, value: string | undefined): string {
 /**
  * Exit status of an undo: 1 for an apply that restored fewer than the file
  * holds or found a row changed since, else 0 (a count without `--apply`
- * restores nothing and is always 0). Typed by the fields it reads, so each
- * tool's own `UndoResult` fits: `changedSince` is a list of dates in most
- * tools and of tables and dates in the flow-sign repair, and only its length
- * is read.
+ * restores nothing and is always 0). Typed by the fields it reads, so the
+ * `UndoResult` of a tool that follows this rule fits: `changedSince` is a list
+ * of dates in most tools and of tables and dates in the flow-sign repair, and
+ * only its length is read.
+ *
+ * Two tools keep their own `exitCodeOfUndo`, because their rule differs. The
+ * stale opening range also fails when a features row was not restored. The late
+ * snapshot picks fails on a backup that could not be closed (`closeError`) and
+ * not on `restored < rows`, since rows already restored count as fine. Their
+ * result types fit this signature too, so a wrong import would type-check; the
+ * CLI tests of both fail on it.
  */
 export function exitCodeOfUndo(result: {
   apply: boolean;
@@ -111,7 +118,7 @@ export function exitCodeOfUndo(result: {
     : 0;
 }
 
-/** The reach of a run, as the tools whose scope names it by these three fields hold it. */
+/** The reach of a run, as the tools whose scope has date, since and until hold it. */
 interface RunScope {
   date: string | null;
   since: string | null;
@@ -120,7 +127,9 @@ interface RunScope {
 
 /**
  * What the file names say about the run's reach: a date, a range or all.
- * Typed by the fields it reads, so each tool's own `Scope` fits.
+ * Typed by the fields it reads, so the tools whose scope has date, since and
+ * until fit. The late snapshot picks (a date or a `--by-hand` list) and the
+ * vix3m backfill (a date or a `through` date) keep their own.
  */
 export function scopeLabel(scope: RunScope): string {
   if (scope.date != null) return scope.date;
@@ -133,7 +142,9 @@ export function scopeLabel(scope: RunScope): string {
  * (`--date`, or `--since` and `--until` naming the same one). This is the scope
  * the dry run was given and its plan file records, not the dates that happened
  * to need a write: a dry run with no arguments is an all-dates plan even when
- * one date has repairs. An apply of such a plan needs `--all`.
+ * one date has repairs. An apply of such a plan needs `--all`. The late
+ * snapshot picks and the vix3m backfill keep their own rule, since their
+ * scopes have no since or until.
  */
 export function coversManyDates(scope: RunScope): boolean {
   if (scope.date != null) return false;

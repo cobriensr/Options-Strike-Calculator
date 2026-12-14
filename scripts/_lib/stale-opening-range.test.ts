@@ -22,8 +22,8 @@ import { describe, expect, it } from 'vitest';
 
 import { parseEntryTimeMinutes } from '../../src/utils/entry-time.js';
 import type { SlotCandle } from '../../src/utils/snapshot-slot.js';
+import { databaseOf } from './db-host.js';
 import {
-  databaseOf,
   formatApplyReport,
   formatReport,
   parseArgs,

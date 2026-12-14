@@ -176,7 +176,7 @@ const printed = (spy: MockInstance<typeof console.log>): string =>
   spy.mock.calls.map((call) => String(call[0])).join('\n');
 
 describe('repair-stale-opening-range CLI', () => {
-  // Each case imports the CLI afresh. Keep this file to 9 CLI imports or fewer:
+  // Each case imports the CLI afresh. Keep this file to 10 CLI imports or fewer:
   // past 10 fresh imports in one file Node warns about a listener leak.
 
   it('is a dry run with no arguments: needs no APP_URL or OWNER_SECRET of its own, prints the database host and the plan file, never a credential', async () => {
@@ -319,6 +319,17 @@ describe('repair-stale-opening-range CLI', () => {
     expect(out).toContain('5');
     expect(out).toContain(`Database: ${DATABASE}`);
     expect(out).not.toContain('History origin');
+  });
+
+  it('exits 1 for an undo that restored every row but left a features row, which is this tool’s own rule', async () => {
+    // The shared exitCodeOfUndo reads 0 here: every row restored, none changed
+    // since. The exit code must come from this tool's own `exitCodeOfUndo`, which
+    // also fails on a features row that was not restored.
+    runUndo.mockResolvedValue({ ...UNDO_RESULT, featuresRestored: 0 });
+
+    expect(await runCli('--undo-file', BACKUP_FILE, '--apply')).toBe(1);
+
+    expect(printed(log)).toContain('Features rows restored: 0 of 1');
   });
 
   it('prints the usage for --help, and exits 0 without loading env or running', async () => {

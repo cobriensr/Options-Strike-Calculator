@@ -140,9 +140,10 @@ const printed = (spy: MockInstance<typeof console.log>): string =>
   spy.mock.calls.map((call) => String(call[0])).join('\n');
 
 describe('repair-late-snapshot-picks CLI', () => {
-  // Each case imports the CLI afresh. This file is at its ceiling of 10 CLI
-  // imports (past 10 fresh imports in one file Node warns about a listener
-  // leak, from the 11th): fold the next case into an existing one.
+  // Each case imports the CLI afresh. This file runs 11 CLI imports. The usual
+  // ceiling is 10 (past 10 fresh imports in one file Node can warn about a
+  // listener leak); a run of this file shows no warning at 11, but fold the next
+  // case into an existing one rather than add a 12th.
 
   it('is a dry run by default, forwarding --date, --backup-dir and --env-file: loads the env file, prints the database name and the report, never a credential, and sets exitCode instead of calling process.exit', async () => {
     expect(
@@ -294,6 +295,20 @@ describe('repair-late-snapshot-picks CLI', () => {
     expect(out.indexOf('Restored 1 of 21 rows')).toBeLessThan(
       out.indexOf('could not be marked finished'),
     );
+  });
+
+  it('exits 0 for an undo that restored 2 of 21 rows because the other 19 already held their backup, which is this tool’s own rule', async () => {
+    // The shared exitCodeOfUndo reads 1 here (restored < rows). Rows already
+    // restored count as fine; this tool fails only on a row changed since or a
+    // backup that could not be closed (`closeError`). The default result is 2
+    // restored, 19 already, nothing changed, no `closeError`.
+    expect(await runCli('--undo-file', BACKUP_FILE, '--apply')).toBe(0);
+
+    expect(runUndo).toHaveBeenCalledWith({ file: BACKUP_FILE, apply: true });
+    expect(printed(log)).toContain(
+      'Restored 2 of 21 rows (19 already held their backed-up values).',
+    );
+    expect(error).not.toHaveBeenCalled();
   });
 
   it('prints the usage for --help, and exits 0 without loading env or running', async () => {

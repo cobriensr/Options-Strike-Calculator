@@ -1245,10 +1245,6 @@ const BACKUP_NOTE =
 const PLAN_NOTE =
   'What a dry run would write. `--apply --plan <this file>` plans afresh and writes only if every row, the values it holds now and its new values are the same as here, and the file was written for this database. A plan that covers more than one date also needs `--all`: apply one date first.';
 
-// `databaseOf` lives in ./db-host.ts, which the repair tools share. Re-exported,
-// so this tool's tests and importers are unchanged.
-export { databaseOf };
-
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 export interface RunOptions {
