@@ -48,7 +48,6 @@ import {
   checkApplyScope,
   comparePlan,
   COLUMNS,
-  coversManyDates,
   decimalText,
   exitCodeOf,
   formatReport,
@@ -66,7 +65,6 @@ import {
   type Scope,
   type Values,
 } from './morning-features-repair.js';
-import { scopeLabel } from './repair-files.js';
 
 vi.mock('../../api/_lib/dark-pool-query.js', () => ({
   getDarkPoolLevels: vi.fn(),
@@ -1526,31 +1524,6 @@ describe('formatReport', () => {
     });
 
     expect(text).toMatch(/incomplete.*\(15\).*and 3 more/is);
-  });
-});
-
-describe('scopeLabel and coversManyDates', () => {
-  it('names a date, a range or all', () => {
-    expect(scopeLabel({ date: D, since: null, until: null })).toBe(D);
-    expect(scopeLabel({ date: null, since: null, until: null })).toBe('all');
-    expect(scopeLabel({ date: null, since: '2026-11-01', until: null })).toBe(
-      '2026-11-01..last',
-    );
-    expect(scopeLabel({ date: null, since: null, until: '2026-11-30' })).toBe(
-      'first..2026-11-30',
-    );
-  });
-
-  it('covers one date for --date, or a --since and --until that name the same one', () => {
-    expect(coversManyDates({ date: D, since: null, until: null })).toBe(false);
-    expect(coversManyDates({ date: null, since: D, until: D })).toBe(false);
-    expect(coversManyDates({ date: null, since: D, until: '2026-11-26' })).toBe(
-      true,
-    );
-    expect(coversManyDates({ date: null, since: D, until: null })).toBe(true);
-    expect(coversManyDates({ date: null, since: null, until: null })).toBe(
-      true,
-    );
   });
 });
 

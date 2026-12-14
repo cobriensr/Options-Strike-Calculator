@@ -24,6 +24,7 @@ import { z } from 'zod';
 import {
   DateText,
   checkDate,
+  coversManyDates,
   exitCodeOfUndo,
   readFileAs,
   scopeLabel,
@@ -340,5 +341,46 @@ describe('scopeLabel', () => {
     ],
   ])('names %s', (_label, scope, label) => {
     expect(scopeLabel(scope)).toBe(label);
+  });
+});
+
+// ── coversManyDates ─────────────────────────────────────────────────────────
+
+describe('coversManyDates', () => {
+  it.each([
+    ['one --date', { date: '2026-11-24', since: null, until: null }, false],
+    [
+      'a --since and --until that name the same date',
+      { date: null, since: '2026-11-24', until: '2026-11-24' },
+      false,
+    ],
+    [
+      'a --date that wins over a range',
+      { date: '2026-11-24', since: '2026-11-01', until: '2026-11-30' },
+      false,
+    ],
+    [
+      'a --date next to a --since and --until that name another date',
+      { date: '2026-11-24', since: '2026-11-25', until: '2026-11-25' },
+      false,
+    ],
+    [
+      'a --since and --until that name two dates',
+      { date: null, since: '2026-11-24', until: '2026-11-26' },
+      true,
+    ],
+    [
+      'a --since with no --until',
+      { date: null, since: '2026-11-24', until: null },
+      true,
+    ],
+    [
+      'an --until with no --since',
+      { date: null, since: null, until: '2026-11-24' },
+      true,
+    ],
+    ['every date', { date: null, since: null, until: null }, true],
+  ])('for %s', (_label, scope, many) => {
+    expect(coversManyDates(scope)).toBe(many);
   });
 });

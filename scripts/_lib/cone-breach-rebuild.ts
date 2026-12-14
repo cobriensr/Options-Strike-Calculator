@@ -75,7 +75,6 @@ import {
   arrayParams,
   chunksOf,
   commit,
-  coversManyDates,
   insertEventsStatement,
   listLine,
   readConeRows,
@@ -93,6 +92,7 @@ import {
 } from './db-host.js';
 import {
   checkDate,
+  coversManyDates,
   readFileAs,
   scopeLabel,
   writeNewFile,

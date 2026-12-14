@@ -111,16 +111,31 @@ export function exitCodeOfUndo(result: {
     : 0;
 }
 
+/** The reach of a run, as the tools whose scope names it by these three fields hold it. */
+interface RunScope {
+  date: string | null;
+  since: string | null;
+  until: string | null;
+}
+
 /**
  * What the file names say about the run's reach: a date, a range or all.
  * Typed by the fields it reads, so each tool's own `Scope` fits.
  */
-export function scopeLabel(scope: {
-  date: string | null;
-  since: string | null;
-  until: string | null;
-}): string {
+export function scopeLabel(scope: RunScope): string {
   if (scope.date != null) return scope.date;
   if (scope.since == null && scope.until == null) return 'all';
   return `${scope.since ?? 'first'}..${scope.until ?? 'last'}`;
+}
+
+/**
+ * Whether a plan reaches more than one date: its scope is not a single date
+ * (`--date`, or `--since` and `--until` naming the same one). This is the scope
+ * the dry run was given and its plan file records, not the dates that happened
+ * to need a write: a dry run with no arguments is an all-dates plan even when
+ * one date has repairs. An apply of such a plan needs `--all`.
+ */
+export function coversManyDates(scope: RunScope): boolean {
+  if (scope.date != null) return false;
+  return !(scope.since != null && scope.since === scope.until);
 }

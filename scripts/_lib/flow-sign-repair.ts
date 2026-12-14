@@ -113,6 +113,7 @@ import {
 import {
   DateText,
   checkDate,
+  coversManyDates,
   readFileAs,
   scopeLabel,
   writeNewFile,
@@ -703,13 +704,6 @@ export interface Scope {
   until: string | null;
 }
 
-/** Whether a scope is one date: `--date`, or `--since` and `--until` naming it. */
-function isSingleDate(scope: Scope): boolean {
-  return (
-    scope.date != null || (scope.since != null && scope.since === scope.until)
-  );
-}
-
 /**
  * The shape rules of a scope, which need no clock: a run over more than one
  * date needs `--until` (the last session before phase 1's deploy), and `--since`
@@ -721,7 +715,7 @@ export function checkScopeShape(scope: Scope): void {
       `--since ${scope.since} is after --until ${scope.until}. Nothing was read or written.`,
     );
   }
-  if (!isSingleDate(scope) && scope.until == null) {
+  if (coversManyDates(scope) && scope.until == null) {
     throw new Error(
       'A run over more than one date needs --until, set to the last session before the build switched to NCP - NPP (phase 1 of the flow-sign spec). A date built after that already holds the new rule, and comparing it with the old rule would read as a sign-rule change. Nothing was read or written.',
     );
@@ -1129,15 +1123,6 @@ function planSummary(plan: RepairPlan): string {
     (c) => c.kind === 'drift' && !c.written,
   ).length;
   return `Planned ${rows.length} rows to write (${byTable('training_features')} training_features, ${byTable('day_labels')} day_labels) over ${plan.dates.length} dates: ${count('sign-rule')} sign-rule columns, ${count('drift') - driftHeld} drift columns written, ${driftHeld} held, ${count('skipped')} skipped.`;
-}
-
-/**
- * Whether a plan reaches more than one date: its scope is not a single date
- * (`--date`, or `--since` and `--until` naming the same one). This is the scope
- * the dry run was given, not the dates that happened to need a write.
- */
-function coversManyDates(scope: Scope): boolean {
-  return !isSingleDate(scope);
 }
 
 /**

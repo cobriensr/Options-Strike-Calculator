@@ -124,6 +124,7 @@ import {
 import {
   DateText,
   checkDate,
+  coversManyDates,
   readFileAs,
   scopeLabel,
   writeNewFile,
@@ -733,16 +734,6 @@ export interface Scope {
   date: string | null;
   since: string | null;
   until: string | null;
-}
-
-/**
- * Whether a scope reaches more than one date: not a single date (`--date`, or
- * `--since` and `--until` naming the same one). The scope a dry run was given
- * and its plan file records, not the dates that happened to need a write.
- */
-export function coversManyDates(scope: Scope): boolean {
-  if (scope.date != null) return false;
-  return !(scope.since != null && scope.since === scope.until);
 }
 
 /**

@@ -160,6 +160,7 @@ import {
 import {
   DateText,
   checkDate,
+  coversManyDates,
   readFileAs,
   scopeLabel,
   writeNewFile,
@@ -1244,18 +1245,6 @@ const BACKUP_NOTE =
 const PLAN_NOTE =
   'What a dry run would write. `--apply --plan <this file>` plans afresh and writes only if every row, the values it holds now and its new values are the same as here, and the file was written for this database. A plan that covers more than one date also needs `--all`: apply one date first.';
 
-/**
- * Whether a plan reaches more than one date: its scope is not a single date
- * (`--date`, or `--since` and `--until` naming the same one). This is the scope
- * the dry run was given, not the dates that happened to need a write: a dry
- * run with no arguments is an all-dates plan even when one date has repairs.
- */
-function coversManyDates(plan: Pick<PlanFile, 'scope'>): boolean {
-  const { date, since, until } = plan.scope;
-  if (date != null) return false;
-  return !(since != null && since === until);
-}
-
 // `databaseOf` lives in ./db-host.ts, which the repair tools share. Re-exported,
 // so this tool's tests and importers are unchanged.
 export { databaseOf };
@@ -1501,7 +1490,7 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
     opts.apply &&
     reviewed != null &&
     !opts.all &&
-    coversManyDates(reviewed)
+    coversManyDates(reviewed.scope)
   ) {
     throw new Error(
       `${reviewedFile} covers more than one date (${scopeLabel(reviewed.scope)}). Apply one date first: dry-run with --date <date> and apply that plan. To apply every date in this plan, add --all. Nothing was written.`,

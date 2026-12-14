@@ -70,6 +70,7 @@ import {
 import {
   DateText,
   checkDate,
+  coversManyDates,
   readFileAs,
   scopeLabel,
   writeNewFile,
@@ -743,16 +744,6 @@ const BACKUP_NOTE =
   'Backup of the cone_levels rows (and cone_breach_events) a repair replaced or deleted. `--undo-file <this file> --apply` puts them back: each bound only where the row still holds the repaired values, and each deleted row and event with its original id and timestamps.';
 const PLAN_NOTE =
   'What a dry run would write. `--apply --plan <this file>` plans afresh and writes only if the file was written for this database and every date, the values it holds now and its new values, is the same as here. A plan that covers more than one date also needs `--all`: apply one date first.';
-
-/**
- * Whether a plan reaches more than one date: its scope is not a single date
- * (`--date`, or `--since` and `--until` naming the same one). This is the scope
- * the dry run was given, not the dates that happened to need a write.
- */
-export function coversManyDates(scope: Scope): boolean {
-  if (scope.date != null) return false;
-  return !(scope.since != null && scope.since === scope.until);
-}
 
 // ── Run ─────────────────────────────────────────────────────────────────────
 
