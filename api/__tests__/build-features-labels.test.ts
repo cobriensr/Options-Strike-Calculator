@@ -28,6 +28,7 @@ vi.mock('../_lib/logger.js', () => ({
 
 import {
   extractLabelsForDate,
+  labelCompleteness,
   upsertLabels,
 } from '../_lib/build-features-labels.js';
 import type { FeatureRow } from '../_lib/build-features-types.js';
@@ -181,16 +182,23 @@ describe('extractLabelsForDate', () => {
       },
     ]); // outcomes
     mockSql.mockResolvedValueOnce([
-      // Bullish (ncp > 0) flow at the 630 ET checkpoint from an agreement source.
-      { timestamp: FLOW_TS_1030_ET, source: 'market_tide', ncp: '1.5' },
+      // Bullish (ncp - npp > 0) flow at the 630 ET checkpoint from an agreement source.
+      {
+        timestamp: FLOW_TS_1030_ET,
+        source: 'market_tide',
+        ncp: '1.5',
+        npp: '0.5',
+      },
     ]); // flow_data
 
     const out = await extractLabelsForDate(DATE);
     const l = out as FeatureRow;
     expect(l.settlement_direction).toBe('UP'); // 5000 > 4950
     expect(l.range_category).toBe('WIDE'); // 70 pts
-    // bullishCount(1) > bearishCount(0) → flowDirection 'UP' === settlement 'UP'.
+    // bullish(1) > bearish(0) → flow direction 'UP' === settlement 'UP'.
     expect(l.flow_was_directional).toBe(true);
+    // settlement_direction, range_category and flow_was_directional: 3 of 9.
+    expect(l.label_completeness).toBe(0.33);
   });
 
   it('derives DOWN settlement and bearish flow that disagrees with settlement', async () => {
@@ -207,14 +215,140 @@ describe('extractLabelsForDate', () => {
       },
     ]); // outcomes
     mockSql.mockResolvedValueOnce([
-      // Bearish flow (ncp < 0) while settlement is DOWN → they AGREE → true.
-      { timestamp: FLOW_TS_1030_ET, source: 'spx_flow', ncp: '-2.0' },
+      // Bearish flow (ncp - npp < 0) while settlement is DOWN → they AGREE → true.
+      {
+        timestamp: FLOW_TS_1030_ET,
+        source: 'spx_flow',
+        ncp: '-2.0',
+        npp: '-0.5',
+      },
     ]); // flow_data
 
     const l = (await extractLabelsForDate(DATE)) as FeatureRow;
     expect(l.settlement_direction).toBe('DOWN');
     expect(l.range_category).toBe('NARROW');
-    // bearishCount(1) > bullishCount(0) → 'DOWN' === settlement 'DOWN'.
+    // bearish(1) > bullish(0) → 'DOWN' === settlement 'DOWN'.
+    expect(l.flow_was_directional).toBe(true);
+  });
+
+  it('scores flow on NCP - NPP: positive NCPs with larger NPPs on a settlement-down day agree', async () => {
+    mockSql.mockResolvedValueOnce([
+      { id: 6, full_response: { review: {}, chartConfidence: {} } },
+    ]); // reviews
+    mockSql.mockResolvedValueOnce([
+      {
+        settlement: '4900',
+        day_open: '5000',
+        day_high: '5005',
+        day_low: '4880',
+        day_range_pts: '25',
+      },
+    ]); // outcomes
+    mockSql.mockResolvedValueOnce([
+      // Every NCP is positive, which read as three bullish sources and a
+      // false label on a down day. Each NPP is larger, so puts were bought
+      // harder: NCP - NPP is negative and the side is bearish.
+      {
+        timestamp: FLOW_TS_1030_ET,
+        source: 'market_tide',
+        ncp: '500',
+        npp: '900',
+      },
+      {
+        timestamp: FLOW_TS_1030_ET,
+        source: 'spx_flow',
+        ncp: '300',
+        npp: '400',
+      },
+      {
+        timestamp: FLOW_TS_1030_ET,
+        source: 'spy_flow',
+        ncp: '200',
+        npp: '300',
+      },
+    ]); // flow_data
+
+    const l = (await extractLabelsForDate(DATE)) as FeatureRow;
+    expect(l.settlement_direction).toBe('DOWN');
+    expect(l.flow_was_directional).toBe(true);
+  });
+
+  it('reads npp from flow_data, one query for the date', async () => {
+    mockSql.mockResolvedValueOnce([
+      { id: 6, full_response: { review: {}, chartConfidence: {} } },
+    ]); // reviews
+    mockSql.mockResolvedValueOnce([
+      {
+        settlement: '4900',
+        day_open: '5000',
+        day_high: '5005',
+        day_low: '4880',
+        day_range_pts: '25',
+      },
+    ]); // outcomes
+    mockSql.mockResolvedValueOnce([]); // flow_data
+
+    await extractLabelsForDate(DATE);
+
+    expect(mockSql).toHaveBeenCalledTimes(3);
+    const strings = mockSql.mock.calls[2]![0] as TemplateStringsArray;
+    expect(strings.join('')).toMatch(
+      /SELECT\s+timestamp,\s*source,\s*ncp,\s*npp\s+FROM flow_data/,
+    );
+    expect(mockSql.mock.calls[2]!.slice(1)).toEqual([DATE]);
+  });
+
+  it('leaves a premium source with a null npp out of the label', async () => {
+    mockSql.mockResolvedValueOnce([
+      { id: 8, full_response: { review: {}, chartConfidence: {} } },
+    ]); // reviews
+    mockSql.mockResolvedValueOnce([
+      {
+        settlement: '5005',
+        day_open: '5000',
+        day_high: '5010',
+        day_low: '4990',
+        day_range_pts: '20',
+      },
+    ]); // outcomes
+    mockSql.mockResolvedValueOnce([
+      // Counted as bullish while the query never selected npp.
+      {
+        timestamp: FLOW_TS_1030_ET,
+        source: 'market_tide',
+        ncp: '5',
+        npp: null,
+      },
+    ]); // flow_data
+
+    const l = (await extractLabelsForDate(DATE)) as FeatureRow;
+    expect(l.settlement_direction).toBe('UP');
+    expect(l.flow_was_directional).toBeNull();
+  });
+
+  it('counts zero_dte_greek_flow on its NCP when its NPP is null', async () => {
+    mockSql.mockResolvedValueOnce([
+      { id: 9, full_response: { review: {}, chartConfidence: {} } },
+    ]); // reviews
+    mockSql.mockResolvedValueOnce([
+      {
+        settlement: '5005',
+        day_open: '5000',
+        day_high: '5010',
+        day_low: '4990',
+        day_range_pts: '20',
+      },
+    ]); // outcomes
+    mockSql.mockResolvedValueOnce([
+      {
+        timestamp: FLOW_TS_1030_ET,
+        source: 'zero_dte_greek_flow',
+        ncp: '40',
+        npp: null,
+      },
+    ]); // flow_data
+
+    const l = (await extractLabelsForDate(DATE)) as FeatureRow;
     expect(l.flow_was_directional).toBe(true);
   });
 
@@ -276,20 +410,86 @@ describe('extractLabelsForDate', () => {
         timestamp: FLOW_TS_1030_ET,
         source: 'not_an_agreement_source',
         ncp: '3',
+        npp: '0',
       },
-      // Agreement source but ncp null → `ncp == null` continue branch (line 115).
-      { timestamp: FLOW_TS_1030_ET, source: 'spy_flow', ncp: null },
-      // Agreement source with ncp exactly 0 → neither bullish nor bearish
-      // (covers the implicit no-op branch of the ncp>0 / ncp<0 conditional).
-      { timestamp: FLOW_TS_1030_ET, source: 'qqq_etf_tide', ncp: '0' },
-      // Agreement source but timestamp far from 630 ET → findNearestCandle null
-      // (line 112 `if (!candle) continue`).
-      { timestamp: '2026-03-24T18:00:00.000Z', source: 'qqq_flow', ncp: '5' },
+      // Agreement source but ncp null → left out.
+      { timestamp: FLOW_TS_1030_ET, source: 'spy_flow', ncp: null, npp: '1' },
+      // Agreement source with ncp - npp exactly 0 → neither bullish nor bearish.
+      {
+        timestamp: FLOW_TS_1030_ET,
+        source: 'qqq_etf_tide',
+        ncp: '4',
+        npp: '4',
+      },
+      // Agreement source but timestamp far from 630 ET → findNearestCandle null.
+      {
+        timestamp: '2026-03-24T18:00:00.000Z',
+        source: 'qqq_flow',
+        ncp: '5',
+        npp: '0',
+      },
     ]); // flow_data
 
     const l = (await extractLabelsForDate(DATE)) as FeatureRow;
     // bullishCount == bearishCount == 0 → flowDirection null → label null.
     expect(l.flow_was_directional).toBeNull();
+  });
+});
+
+describe('labelCompleteness', () => {
+  const ALL_NINE: FeatureRow = {
+    structure_correct: true,
+    charm_diverged: true,
+    naive_charm_signal: 'BULLISH',
+    spx_flow_signal: 'BEARISH',
+    market_tide_signal: 'NEUTRAL',
+    gex_signal: 'POSITIVE',
+    settlement_direction: 'UP',
+    range_category: 'WIDE',
+    flow_was_directional: false,
+  };
+
+  it('is 1 with all nine label keys set, and a false value counts as set', () => {
+    expect(labelCompleteness(ALL_NINE)).toBe(1);
+  });
+
+  it('is 0 with no label key set', () => {
+    expect(labelCompleteness({})).toBe(0);
+    expect(labelCompleteness({ date: DATE, analysis_id: 1 })).toBe(0);
+  });
+
+  it.each([
+    [1, 0.11],
+    [2, 0.22],
+    [3, 0.33],
+    [6, 0.67],
+    [8, 0.89],
+  ])('rounds %i of 9 to %f', (set, want) => {
+    const keys = Object.keys(ALL_NINE).slice(0, set);
+    const labels: FeatureRow = {};
+    for (const k of keys) labels[k] = ALL_NINE[k] ?? null;
+
+    expect(labelCompleteness(labels)).toBe(want);
+  });
+
+  it('leaves a null key out', () => {
+    expect(labelCompleteness({ ...ALL_NINE, flow_was_directional: null })).toBe(
+      0.89,
+    );
+  });
+
+  it('counts only the nine keys, not the other label columns', () => {
+    expect(
+      labelCompleteness({
+        date: DATE,
+        analysis_id: 1,
+        recommended_structure: 'IRON_CONDOR',
+        confidence: 'HIGH',
+        suggested_delta: 8,
+        spy_flow_signal: 'BULLISH',
+        label_completeness: 1,
+      }),
+    ).toBe(0);
   });
 });
 

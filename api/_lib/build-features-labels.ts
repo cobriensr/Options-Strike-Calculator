@@ -11,13 +11,33 @@
 import { getDb } from './db.js';
 import { Sentry } from './sentry.js';
 import logger from './logger.js';
-import {
-  AGREEMENT_SOURCES,
-  num,
-  findNearestCandle,
-  type FeatureRow,
-  type FlowRow,
-} from './build-features-types.js';
+import { flowWasDirectional } from './build-features-flow.js';
+import type { FeatureRow, FlowRow } from './build-features-types.js';
+
+/**
+ * The nine label columns `label_completeness` counts: its value is the share
+ * of them that are set. Not every label column is here (`spy_flow_signal`,
+ * `recommended_structure`, `confidence` and `suggested_delta` are not).
+ */
+const LABEL_COMPLETENESS_KEYS = [
+  'structure_correct',
+  'charm_diverged',
+  'naive_charm_signal',
+  'spx_flow_signal',
+  'market_tide_signal',
+  'gex_signal',
+  'settlement_direction',
+  'range_category',
+  'flow_was_directional',
+];
+
+/** The share of the nine completeness keys that are set, rounded to 2 places. */
+export function labelCompleteness(labels: FeatureRow): number {
+  const nonNull = LABEL_COMPLETENESS_KEYS.filter(
+    (k) => labels[k] != null,
+  ).length;
+  return Math.round((nonNull / LABEL_COMPLETENESS_KEYS.length) * 100) / 100;
+}
 
 // ── Label extraction from review analyses ──────────────────────
 
@@ -84,8 +104,9 @@ export async function extractLabelsForDate(
     const dayOpen = Number(o.day_open);
     const rangePts = Number(o.day_range_pts);
 
-    labels.settlement_direction =
+    const settlementDirection =
       settlement > dayOpen ? 'UP' : settlement < dayOpen ? 'DOWN' : 'FLAT';
+    labels.settlement_direction = settlementDirection;
 
     labels.range_category =
       rangePts < 30
@@ -96,55 +117,23 @@ export async function extractLabelsForDate(
             ? 'WIDE'
             : 'EXTREME';
 
-    // Flow was directional? Compare majority flow at T2 vs settlement direction
-    const flowRows = await sql`
-      SELECT timestamp, source, ncp
+    // Flow was directional? Compare the majority side at 630 ET (NCP - NPP per
+    // source, see flowSide) vs the settlement direction.
+    const flowRows = (await sql`
+      SELECT timestamp, source, ncp, npp
       FROM flow_data
       WHERE date = ${dateStr}
       ORDER BY timestamp ASC
-    `;
+    `) as FlowRow[];
 
-    const allFlowT2 = flowRows as FlowRow[];
-    let bullishCount = 0;
-    let bearishCount = 0;
-
-    for (const source of AGREEMENT_SOURCES) {
-      const sourceRows = allFlowT2.filter((r) => r.source === source);
-      const candle = findNearestCandle(sourceRows, 630, dateStr);
-      if (!candle) continue;
-      const ncp = num(candle.ncp);
-      if (ncp == null) continue;
-      if (ncp > 0) bullishCount++;
-      else if (ncp < 0) bearishCount++;
-    }
-
-    const flowDirection =
-      bullishCount > bearishCount
-        ? 'UP'
-        : bearishCount > bullishCount
-          ? 'DOWN'
-          : null;
-    labels.flow_was_directional =
-      flowDirection != null
-        ? flowDirection === labels.settlement_direction
-        : null;
+    labels.flow_was_directional = flowWasDirectional(
+      flowRows,
+      dateStr,
+      settlementDirection,
+    );
   }
 
-  // Compute label completeness
-  const labelKeys = [
-    'structure_correct',
-    'charm_diverged',
-    'naive_charm_signal',
-    'spx_flow_signal',
-    'market_tide_signal',
-    'gex_signal',
-    'settlement_direction',
-    'range_category',
-    'flow_was_directional',
-  ];
-  const nonNull = labelKeys.filter((k) => labels[k] != null).length;
-  labels.label_completeness =
-    Math.round((nonNull / labelKeys.length) * 100) / 100;
+  labels.label_completeness = labelCompleteness(labels);
 
   return labels;
 }

@@ -133,6 +133,25 @@ function featureUpsertValue(column: string): unknown {
 }
 
 /**
+ * The value the day_labels INSERT binds for `column`, by the same rule as
+ * featureUpsertValue: the index comes from the INSERT's own column list.
+ */
+function labelUpsertValue(column: string): unknown {
+  const call = mockSql.mock.calls.find(
+    (c) => Array.isArray(c[0]) && sqlText(c).includes('INSERT INTO day_labels'),
+  );
+  expect(call).toBeDefined();
+  const list = /INSERT INTO day_labels\s*\(([^)]*)\)/.exec(sqlText(call!))![1]!;
+  const index = list
+    .split(',')
+    .map((c) => c.trim())
+    .indexOf(column);
+  expect(index).toBeGreaterThanOrEqual(0);
+  // call[0] is the strings array, so value n sits at call[n + 1].
+  return call![index + 1];
+}
+
+/**
  * Answer the date's market_snapshots query with `rows`, and the outcomes
  * `day_open` fallback with `dayOpen` (no row when null); every other query
  * resolves to []. Keyed on the SQL text so it does not depend on call order.
@@ -2038,9 +2057,24 @@ describe('build-features handler', () => {
 
     // Call 28 (extractLabelsForDate): SELECT from flow_data (for flow_was_directional)
     mockSql.mockResolvedValueOnce([
-      { timestamp: ts(14, 30), source: 'market_tide', ncp: '500000' },
-      { timestamp: ts(14, 30), source: 'spx_flow', ncp: '300000' },
-      { timestamp: ts(14, 30), source: 'spy_flow', ncp: '200000' },
+      {
+        timestamp: ts(14, 30),
+        source: 'market_tide',
+        ncp: '500000',
+        npp: '100000',
+      },
+      {
+        timestamp: ts(14, 30),
+        source: 'spx_flow',
+        ncp: '300000',
+        npp: '100000',
+      },
+      {
+        timestamp: ts(14, 30),
+        source: 'spy_flow',
+        ncp: '200000',
+        npp: '100000',
+      },
     ]);
 
     // Call 29: upsertLabels INSERT
@@ -2061,6 +2095,9 @@ describe('build-features handler', () => {
       labelsExtracted: 1,
       errors: 0,
     });
+    // All three sources are bullish by NCP - NPP and the day settled UP.
+    expect(labelUpsertValue('settlement_direction')).toBe('UP');
+    expect(labelUpsertValue('flow_was_directional')).toBe(true);
   });
 
   it('handles review with already-parsed full_response object', async () => {
@@ -2588,17 +2625,39 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 28: flow_data — majority of AGREEMENT_SOURCES have positive ncp → bullish
+    // Call 28: flow_data — the majority of AGREEMENT_SOURCES is bullish by
+    // NCP - NPP: 7 bullish (market_tide, market_tide_otm, spx_flow, spy_flow,
+    // qqq_flow, zero_dte_index, zero_dte_greek_flow) against 2 bearish
+    // (spy_etf_tide, qqq_etf_tide). Four of the seven (market_tide,
+    // market_tide_otm, spy_flow, zero_dte_index) have a NEGATIVE ncp with a
+    // more negative npp, so NCP alone would count 5 bearish against 4 bullish:
+    // DOWN, a false label on this UP day.
     mockSql.mockResolvedValueOnce([
-      { timestamp: t2, source: 'market_tide', ncp: '500000' },
-      { timestamp: t2, source: 'market_tide_otm', ncp: '300000' },
-      { timestamp: t2, source: 'spx_flow', ncp: '400000' },
-      { timestamp: t2, source: 'spy_flow', ncp: '200000' },
-      { timestamp: t2, source: 'qqq_flow', ncp: '100000' },
-      { timestamp: t2, source: 'spy_etf_tide', ncp: '-50000' },
-      { timestamp: t2, source: 'qqq_etf_tide', ncp: '80000' },
-      { timestamp: t2, source: 'zero_dte_index', ncp: '300000' },
-      { timestamp: t2, source: 'zero_dte_greek_flow', ncp: '150000' },
+      { timestamp: t2, source: 'market_tide', ncp: '-500000', npp: '-900000' },
+      {
+        timestamp: t2,
+        source: 'market_tide_otm',
+        ncp: '-300000',
+        npp: '-400000',
+      },
+      { timestamp: t2, source: 'spx_flow', ncp: '400000', npp: '100000' },
+      { timestamp: t2, source: 'spy_flow', ncp: '-200000', npp: '-500000' },
+      { timestamp: t2, source: 'qqq_flow', ncp: '100000', npp: '-100000' },
+      { timestamp: t2, source: 'spy_etf_tide', ncp: '-50000', npp: '20000' },
+      { timestamp: t2, source: 'qqq_etf_tide', ncp: '80000', npp: '300000' },
+      {
+        timestamp: t2,
+        source: 'zero_dte_index',
+        ncp: '-300000',
+        npp: '-350000',
+      },
+      // The delta source is read on its ncp alone.
+      {
+        timestamp: t2,
+        source: 'zero_dte_greek_flow',
+        ncp: '150000',
+        npp: '50000',
+      },
     ]);
 
     // Call 29: upsertLabels
@@ -2614,6 +2673,8 @@ describe('build-features handler', () => {
 
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({ labelsExtracted: 1 });
+    expect(labelUpsertValue('settlement_direction')).toBe('UP');
+    expect(labelUpsertValue('flow_was_directional')).toBe(true);
   });
 
   it('computes flow_was_directional=null when bullish/bearish counts are tied', async () => {
@@ -2651,17 +2712,30 @@ describe('build-features handler', () => {
     ]);
 
     // Call 28: flow_data — equal bullish and bearish counts → tie → null direction
-    // 4 positive, 4 negative, 1 zero (ignored) → tie
+    // By NCP - NPP: 4 bullish (market_tide, market_tide_otm, spx_flow,
+    // zero_dte_index), 4 bearish (spy_flow, qqq_flow, spy_etf_tide,
+    // qqq_etf_tide), and the delta source at a zero ncp (neither side).
+    // NCP alone would count 5 bullish against 3 bearish: UP, a true label here.
     mockSql.mockResolvedValueOnce([
-      { timestamp: t2, source: 'market_tide', ncp: '500000' },
-      { timestamp: t2, source: 'market_tide_otm', ncp: '-300000' },
-      { timestamp: t2, source: 'spx_flow', ncp: '400000' },
-      { timestamp: t2, source: 'spy_flow', ncp: '-200000' },
-      { timestamp: t2, source: 'qqq_flow', ncp: '100000' },
-      { timestamp: t2, source: 'spy_etf_tide', ncp: '-150000' },
-      { timestamp: t2, source: 'qqq_etf_tide', ncp: '80000' },
-      { timestamp: t2, source: 'zero_dte_index', ncp: '-300000' },
-      { timestamp: t2, source: 'zero_dte_greek_flow', ncp: '0' },
+      { timestamp: t2, source: 'market_tide', ncp: '500000', npp: '100000' },
+      {
+        timestamp: t2,
+        source: 'market_tide_otm',
+        ncp: '-300000',
+        npp: '-500000',
+      },
+      { timestamp: t2, source: 'spx_flow', ncp: '400000', npp: '100000' },
+      { timestamp: t2, source: 'spy_flow', ncp: '-200000', npp: '100000' },
+      { timestamp: t2, source: 'qqq_flow', ncp: '100000', npp: '400000' },
+      { timestamp: t2, source: 'spy_etf_tide', ncp: '-150000', npp: '-50000' },
+      { timestamp: t2, source: 'qqq_etf_tide', ncp: '80000', npp: '200000' },
+      {
+        timestamp: t2,
+        source: 'zero_dte_index',
+        ncp: '300000',
+        npp: '-100000',
+      },
+      { timestamp: t2, source: 'zero_dte_greek_flow', ncp: '0', npp: '60000' },
     ]);
 
     // Call 29: upsertLabels
@@ -2677,6 +2751,8 @@ describe('build-features handler', () => {
 
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({ labelsExtracted: 1 });
+    expect(labelUpsertValue('settlement_direction')).toBe('UP');
+    expect(labelUpsertValue('flow_was_directional')).toBeNull();
   });
 
   it('computes flow_was_directional=false when bearish flow contradicts UP settlement', async () => {
@@ -2713,17 +2789,31 @@ describe('build-features handler', () => {
       },
     ]);
 
-    // Call 28: flow_data — majority bearish (DOWN flow) but settlement is UP → disagreement
+    // Call 28: flow_data — majority bearish by NCP - NPP (7 bearish against 2
+    // bullish) but settlement is UP → disagreement. Four of the seven have a
+    // POSITIVE ncp with a larger npp (market_tide, market_tide_otm, spy_flow,
+    // zero_dte_index), so NCP alone would count 6 bullish against 3 bearish:
+    // UP, a true label.
     mockSql.mockResolvedValueOnce([
-      { timestamp: t2, source: 'market_tide', ncp: '-500000' },
-      { timestamp: t2, source: 'market_tide_otm', ncp: '-300000' },
-      { timestamp: t2, source: 'spx_flow', ncp: '-400000' },
-      { timestamp: t2, source: 'spy_flow', ncp: '-200000' },
-      { timestamp: t2, source: 'qqq_flow', ncp: '-100000' },
-      { timestamp: t2, source: 'spy_etf_tide', ncp: '50000' },
-      { timestamp: t2, source: 'qqq_etf_tide', ncp: '-80000' },
-      { timestamp: t2, source: 'zero_dte_index', ncp: '-300000' },
-      { timestamp: t2, source: 'zero_dte_greek_flow', ncp: '-150000' },
+      { timestamp: t2, source: 'market_tide', ncp: '500000', npp: '900000' },
+      {
+        timestamp: t2,
+        source: 'market_tide_otm',
+        ncp: '300000',
+        npp: '600000',
+      },
+      { timestamp: t2, source: 'spx_flow', ncp: '-400000', npp: '-100000' },
+      { timestamp: t2, source: 'spy_flow', ncp: '200000', npp: '250000' },
+      { timestamp: t2, source: 'qqq_flow', ncp: '-100000', npp: '50000' },
+      { timestamp: t2, source: 'spy_etf_tide', ncp: '50000', npp: '-20000' },
+      { timestamp: t2, source: 'qqq_etf_tide', ncp: '80000', npp: '-10000' },
+      { timestamp: t2, source: 'zero_dte_index', ncp: '300000', npp: '400000' },
+      {
+        timestamp: t2,
+        source: 'zero_dte_greek_flow',
+        ncp: '-150000',
+        npp: '-50000',
+      },
     ]);
 
     // Call 29: upsertLabels
@@ -2739,6 +2829,8 @@ describe('build-features handler', () => {
 
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({ labelsExtracted: 1 });
+    expect(labelUpsertValue('settlement_direction')).toBe('UP');
+    expect(labelUpsertValue('flow_was_directional')).toBe(false);
   });
 
   // ── Dark-pool overwrite signal ────────────────────────────
