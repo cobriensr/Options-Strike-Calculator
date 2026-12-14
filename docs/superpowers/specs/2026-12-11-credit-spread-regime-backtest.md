@@ -262,7 +262,8 @@ Each phase is committed with its tests and is useful on its own.
 
 ### Phase 4: analysis and report
 
-- **Create** `ml/src/spread_regime/report.py`, `ml/tests/test_spread_regime_report.py`. The test covers the day aggregation, the stratified block bootstrap (including the "too few days" case) and BH on a small fixed input.
+- **Create** `ml/src/spread_regime/report.py`, `ml/tests/test_spread_regime_report.py`.
+  As built (2026-12-13): the report is split into modules along its sections: `report_rules.py` (constants and columns), `report_stats.py` (the tests, the bootstrap, BH and the verdict), `report_analysis.py`, `report_format.py`, `report_sections.py`, `report_tracked.py`, `report_companion.py` and `report_plots.py`. `report.py` keeps the inputs, the consistency checks and the CLI. The tests mirror the split, with shared fixtures in `ml/tests/spread_regime_report_fixtures.py`. The test covers the day aggregation, the stratified block bootstrap (including the "too few days" case) and BH on a small fixed input.
 - Output the tests and tables above, in two files (the repo is public, and per-day values computed from UW data are closer to market data than to research; open question 8):
   - **The report,** aggregates only: `docs/tmp/credit-spread-regime-backtest-<run date>.md`, force-added so it is tracked.
   - **A local companion** with every per-day table (day readings, day lists, per-day P&L): `docs/tmp/credit-spread-regime-backtest-<run date>-days.md`, never force-added, so it stays gitignored.
@@ -293,7 +294,7 @@ Each phase is committed with its tests and is useful on its own.
 | Time-zone check | first SPXW trade 08:30–08:35; last busy 0DTE minute (≥ 100 non-canceled trades) 14:55–15:01 | author; busy-minute rule 2026-12-12 |
 | Stop variant | mid debit ≥ 2 × entry credit, per spread | author |
 | FDR | BH, q = 0.10 | author |
-| Bootstrap | stratified moving blocks of 5 days, 10,000 resamples, 90% interval; < 10 days → no interval | author |
+| Bootstrap | stratified circular moving blocks of 5 days, 10,000 resamples, 90% interval; < 10 days → no interval | author |
 | Sensitivity | one-sided α = 0.05, 80% power; pooled SD (unpaired), SD of per-day differences (paired) | author |
 | Debit to close | clipped to [0, 10 points], both pricings; a condor's total too | author; condor total 2026-12-13 |
 | Leg spot alignment | bid and ask shifted by delta × (S_m − the quote trade's spot), floored at 0 | owner, 2026-12-13 |
