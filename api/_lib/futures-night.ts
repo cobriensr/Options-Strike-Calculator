@@ -15,16 +15,20 @@
  * `uw-stream/tests/test_night_window.py` reads the start hour from this file by
  * regex, so keep the `NIGHT_START_HOUR_CT = <n>` form.
  *
+ * `scripts/_lib/flow-sign-repair.ts` imports the two hour constants for its
+ * overnight guard, which refuses a run while Neon sleeps (hour only, not the
+ * 05:05 end of this cron's window).
+ *
  * Imported by `api/`, so every relative import keeps its `.js` extension.
  */
 
 import { getCTDateStr, getCTTime } from '../../src/utils/timezone.js';
 
 /** First CT hour of the night window: 18:00 CT. */
-const NIGHT_START_HOUR_CT = 18;
+export const NIGHT_START_HOUR_CT = 18;
 
 /** The snapshot cron's night window ends at 05:05 CT. */
-const NIGHT_END_HOUR_CT = 5;
+export const NIGHT_END_HOUR_CT = 5;
 const NIGHT_END_MINUTE_CT = 5;
 
 /** The hourly slot: runs with a CT minute in [5, 10) go on at night. */

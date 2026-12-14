@@ -14,7 +14,7 @@
  *   npx tsx scripts/repair-flow-sign.ts --date 2026-12-01                      # dry run, one date: writes a plan file
  *   npx tsx scripts/repair-flow-sign.ts --apply --plan docs/tmp/flow-sign-repair/dry-run-2026-12-01-<time>.json
  *   npx tsx scripts/repair-flow-sign.ts --until 2026-12-11                     # dry run, every date: writes a plan file
- *   npx tsx scripts/repair-flow-sign.ts --apply --all --plan docs/tmp/flow-sign-repair/dry-run-all-<time>.json
+ *   npx tsx scripts/repair-flow-sign.ts --apply --all --plan docs/tmp/flow-sign-repair/dry-run-first..2026-12-11-<time>.json
  *   npx tsx scripts/repair-flow-sign.ts --undo-file docs/tmp/flow-sign-repair/backup-<scope>-<time>.json --apply
  *
  * The dry run READS the database DATABASE_URL points at (production, in

@@ -57,8 +57,9 @@
  * restates the session at 16:05 CT).
  *
  * The overnight guard. The tool refuses to run from 18:00 to 05:00 CT, when Neon
- * sleeps and a query would wake it (`neon_asleep` in
- * ml/src/spread_regime/features.py). `neonAsleep` takes the instant; the runs read
+ * sleeps and a query would wake it (the hours are `NIGHT_START_HOUR_CT` and
+ * `NIGHT_END_HOUR_CT` in api/_lib/futures-night.ts, mirrored by
+ * uw-stream/src/night_window.py). `neonAsleep` takes the instant; the runs read
  * the clock once.
  *
  * The run. A dry run is the default: it reads the database and writes a plan
@@ -100,6 +101,10 @@ import {
   type FlowRow,
 } from '../../api/_lib/build-features-types.js';
 import { getDb, withDbRetry } from '../../api/_lib/db.js';
+import {
+  NIGHT_END_HOUR_CT,
+  NIGHT_START_HOUR_CT,
+} from '../../api/_lib/futures-night.js';
 import { getCTTime, getETDateStr } from '../../src/utils/timezone.js';
 import { databaseOf, NO_DATABASE } from './db-host.js';
 
@@ -728,17 +733,15 @@ export function checkScopeDates(scope: Scope, today: string): void {
   }
 }
 
-/** Neon sleeps from this CT hour until the wake hour. */
-const NEON_SLEEP_FROM_HOUR = 18;
-const NEON_WAKE_HOUR = 5;
-
 /**
  * Whether it is 18:00 to 05:00 in Chicago at `instant`, when Neon sleeps and a
- * query would wake it. Mirrors `neon_asleep` in ml/src/spread_regime/features.py.
+ * query would wake it. The hours are the ones `api/_lib/futures-night.ts` and
+ * `uw-stream/src/night_window.py` share, and the check is by hour alone: the
+ * snapshot cron's 05:05 end in `futures-night.ts` is that cron's own.
  */
 export function neonAsleep(instant: Date): boolean {
   const { hour } = getCTTime(instant);
-  return hour >= NEON_SLEEP_FROM_HOUR || hour < NEON_WAKE_HOUR;
+  return hour >= NIGHT_START_HOUR_CT || hour < NIGHT_END_HOUR_CT;
 }
 
 function refuseOvernight(now: Date): void {
@@ -796,9 +799,11 @@ async function readStored(
 }
 
 /**
- * One date's `flow_data` rows for the agreement sources, as the build reads
- * them (ncp and npp as the text the column holds, the instant as ISO text in
- * UTC), ordered by source and timestamp.
+ * One date's `flow_data` rows for the agreement sources, ordered by source and
+ * timestamp. What is the same as in the build: `ncp` and `npp` are the NUMERIC
+ * text the driver returns, and the timestamp is the same instant to the
+ * millisecond. The build gets a `Date` from the driver and this reads an ISO
+ * string in UTC, and `findNearestCandle` reads both through `new Date(...)`.
  */
 async function readFlowRows(sql: Sql, date: string): Promise<FlowRow[]> {
   const rows = (await withDbRetry(() =>
