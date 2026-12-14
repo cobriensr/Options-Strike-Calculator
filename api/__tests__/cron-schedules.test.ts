@@ -39,6 +39,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { SCHEDULE_MAP } from '../_lib/cron-schedules.js';
 import { assertValidTimezone } from '../_lib/cron-instrumentation.js';
+import { cronAlertThreshold } from '../_lib/cron-jobs.js';
+import { expandField, parseCron } from '../_lib/crontab.js';
+import type { ParsedCron } from '../_lib/crontab.js';
 import { MARKET_MINUTES } from '../_lib/constants.js';
 import {
   FINAL_LAG_MS,
@@ -126,61 +129,6 @@ function wrappedJobNames(src: string): string[] {
     }
   }
   return names;
-}
-
-interface ParsedCron {
-  minute: string;
-  /** Hour field expanded to an explicit, gap-aware set of hours. */
-  hours: Set<number>;
-  /** Minutes-within-the-hour the schedule fires (step + list expanded). */
-  minutes: Set<number>;
-  rest: string;
-}
-
-/**
- * Expand one crontab field (minute or hour) into the explicit set of
- * values it matches over [lo, hi]. Handles `*`, `*\/N` steps, `a-b`
- * ranges (with optional `/N` step), comma lists, and single values —
- * combinations thereof. Crucially, this preserves GAPS (e.g. `13,15,17`
- * expands to {13,15,17}, not {13..17}), which is what lets the
- * cross-check catch a comma-list/step hour field that a min/max-bounds
- * parser would silently flatten.
- */
-function expandField(field: string, lo: number, hi: number): Set<number> {
-  const out = new Set<number>();
-  for (const part of field.split(',')) {
-    const [rangePart, stepPart] = part.split('/');
-    const step = stepPart ? Number.parseInt(stepPart, 10) : 1;
-    let rLo = lo;
-    let rHi = hi;
-    if (rangePart && rangePart !== '*') {
-      const range = /^(\d+)-(\d+)$/.exec(rangePart);
-      if (range?.[1] && range[2]) {
-        rLo = Number.parseInt(range[1], 10);
-        rHi = Number.parseInt(range[2], 10);
-      } else {
-        // Single value (possibly with a step, e.g. `5/10` — rare but valid).
-        rLo = Number.parseInt(rangePart, 10);
-        rHi = stepPart ? hi : rLo;
-      }
-    }
-    for (let v = rLo; v <= rHi; v += step) out.add(v);
-  }
-  return out;
-}
-
-/** Parse a 5-field crontab into explicit minute/hour sets + the dow tail. */
-function parseCron(crontab: string): ParsedCron {
-  const fields = crontab.trim().split(/\s+/);
-  const minute = fields[0] ?? '';
-  const hour = fields[1] ?? '*';
-  const rest = fields.slice(2);
-  return {
-    minute,
-    hours: expandField(hour, 0, 23),
-    minutes: expandField(minute, 0, 59),
-    rest: rest.join(' '),
-  };
 }
 
 /** isMarketHours() gate open boundary, in ET minutes-of-day: 09:25 (buffer). */
@@ -785,6 +733,20 @@ describe('vercel.json crons → SCHEDULE_MAP coverage', () => {
   ])('wrappedJobNames reads %s', (_case, src, want) => {
     expect(wrappedJobNames(src)).toEqual(want);
   });
+});
+
+describe('cron-jobs thresholds → SCHEDULE_MAP failureIssueThreshold', () => {
+  // Phase 1c moves the failure-streak rule from the Sentry monitors into
+  // cron-jobs.ts. Until Phase 2 removes the monitors, the two must agree for
+  // every job, so the move changes no job's threshold. Phase 1d exempts
+  // cron-watchdog here (computed 3, its own monitor 2). Phase 2 removes this
+  // block together with the entries it reads.
+  it.each(Object.entries(SCHEDULE_MAP))(
+    'cronAlertThreshold(%s) equals its monitor failureIssueThreshold',
+    (job, entry) => {
+      expect(cronAlertThreshold(job)).toBe(entry.failureIssueThreshold ?? 1);
+    },
+  );
 });
 
 describe('DST: gated crons reach the same ET window in both regimes', () => {
