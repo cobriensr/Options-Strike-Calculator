@@ -137,7 +137,12 @@ def test_the_setup_says_how_many_days_were_held_out_and_where_they_are():
     assert "the days held out (Setup) are in none of them" in descriptive
     notes = text[text.index("## Notes") :]
     assert "read the tracked days (Setup)" in notes
-    assert "the distribution plot shows undated per-day P&L" in notes
+    # Each cumulative step is one day's P&L too, undated like a box's point.
+    assert (
+        "The distribution plot and the cumulative plot both show undated per-day "
+        "P&L" in notes
+    )
+    assert "the distribution plot shows undated" not in notes
 
 
 @pytest.mark.parametrize(

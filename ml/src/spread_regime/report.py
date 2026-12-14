@@ -37,10 +37,10 @@ Modules, imported one way (each only from those before it):
 
 Tracked files (the report and the three plots) carry no dated per-day value: no
 date but the sample bounds and the run date, and no per-day P&L or reading by
-date; the distribution plot shows undated per-day P&L. No cell rests on fewer
-than `MIN_TRACKED_DAYS` days (its values would be one or two days'), and the
-descriptive P&L holds out any day in such a group of a printed partition, so no
-total less the groups shown gives it away.
+date; the distribution plot and the cumulative plot both show undated per-day
+P&L. No cell rests on fewer than `MIN_TRACKED_DAYS` days (its values would be
+one or two days'), and the descriptive P&L holds out any day in such a group of
+a printed partition, so no total less the groups shown gives it away.
 
 Exit codes: 0 ok; 1 a missing or inconsistent input (no file, a column missing,
 a trade day with no day_features row, a skipped row with P&L, a traded row

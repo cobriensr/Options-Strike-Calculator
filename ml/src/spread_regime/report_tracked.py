@@ -2,8 +2,9 @@
 setup and the hypotheses, then the descriptive sections and the notes.
 
 Aggregates only: the repo is public. Tracked files carry no dated per-day
-value: no date but the sample bounds and the run date, and no per-day P&L or
-reading. No value rests on a group of fewer than `MIN_TRACKED_DAYS` days: not
+value: the report has no date but the sample bounds and the run date, and no
+per-day P&L or reading; the distribution plot and the cumulative plot both
+show undated per-day P&L. No value rests on a group of fewer than `MIN_TRACKED_DAYS` days: not
 a descriptive cell, a hypothesis's table cell, group mean, sensitivity,
 bootstrap, ranks or typical-day line, nor a plot. The descriptive tables, the
 headline, the win rates and the plots read the tracked population (the days
@@ -675,9 +676,10 @@ def _notes() -> list[str]:
         "- Plots, in `ml/plots/spread-regime/`: "
         + ", ".join(f"`{name}`" for name in PLOT_FILES)
         + ". Like the tables they read the tracked days (Setup) and carry no "
-        "dated per-day value: the cumulative plot steps each G bucket over its "
-        "own days, and the distribution plot shows undated per-day P&L. They "
-        f"leave out any group of fewer than {MIN_TRACKED_DAYS} days, and a group "
+        "dated per-day value. The distribution plot and the cumulative plot "
+        "both show undated per-day P&L: the distribution plot as its points, "
+        "and the cumulative plot as each G bucket's steps over its own days. "
+        f"They leave out any group of fewer than {MIN_TRACKED_DAYS} days, and a group "
         "with no days draws no bar. The dated curve over every day sits beside "
         "the local companion, never in git.",
         "- The plots mirror the dark rcParams and `save()` of `ml/src/visualize.py` "

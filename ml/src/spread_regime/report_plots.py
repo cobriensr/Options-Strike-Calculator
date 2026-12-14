@@ -2,10 +2,11 @@
 and the dated day curve that sits beside the local companion.
 
 The three plots are public like the tracked report, so they read its tracked
-days (`report_analysis.tracked`) and carry no dated per-day value: the
-cumulative plot steps each G bucket over its own days, and the distribution
-plot's points are undated per-day P&L. A group of fewer than `MIN_TRACKED_DAYS`
-days is left out: its line, box or bars would draw one or two days' own values.
+days (`report_analysis.tracked`) and carry no dated per-day value. The
+distribution plot and the cumulative plot both show undated per-day P&L: the
+distribution plot as its points, and the cumulative plot as each G bucket's
+steps over its own days. A group of fewer than `MIN_TRACKED_DAYS` days is left
+out: its line, box or bars would draw one or two days' own values.
 
 The day curve steps over every day in date order, so it is as private as the
 companion and is written only where the companion may go.
