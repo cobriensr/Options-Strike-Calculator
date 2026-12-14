@@ -169,6 +169,10 @@ class State:
     # (an interval field, like HandlerMetrics.interval_*). The router raises it
     # where it sets the depth above.
     receive_queue_hwm: int = 0
+    # When each rollup pass last succeeded, keyed by pass name (UTC-aware). Written by
+    # ``rollups``, read by /metrics and the pipeline minute line, so neither imports it.
+    # One key per pass, a closed set built at boot, so it stays bounded.
+    rollup_last_success: dict[str, datetime] = field(default_factory=dict)
 
     @property
     def ws_connected(self) -> bool:
