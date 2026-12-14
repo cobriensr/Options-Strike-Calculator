@@ -1,11 +1,11 @@
 {
-  "generated_at": "2026-12-05T03:33:54+00:00",
+  "generated_at": "2026-12-14T11:06:20+00:00",
   "dataset": {
-    "total_days": 150,
+    "total_days": 156,
     "labeled_days": 22,
     "date_range": [
       "2026-02-11",
-      "2026-12-03"
+      "2026-12-11"
     ]
   },
   "health": {
@@ -39,39 +39,39 @@
   "eda": {
     "flow_reliability": {
       "Market Tide": {
-        "correct": 11,
+        "correct": 14,
         "total": 22,
-        "rate": 0.5
+        "rate": 0.636
       },
       "SPX Net Flow": {
-        "correct": 6,
-        "total": 22,
-        "rate": 0.273
-      },
-      "SPY Net Flow": {
         "correct": 9,
         "total": 22,
         "rate": 0.409
       },
-      "QQQ Net Flow": {
-        "correct": 15,
-        "total": 22,
-        "rate": 0.682
-      },
-      "SPY ETF Tide": {
+      "SPY Net Flow": {
         "correct": 11,
         "total": 22,
+        "rate": 0.5
+      },
+      "QQQ Net Flow": {
+        "correct": 11,
+        "total": 22,
+        "rate": 0.5
+      },
+      "SPY ETF Tide": {
+        "correct": 10,
+        "total": 20,
         "rate": 0.5
       },
       "QQQ ETF Tide": {
-        "correct": 11,
-        "total": 22,
+        "correct": 10,
+        "total": 20,
         "rate": 0.5
       },
       "0DTE Index": {
-        "correct": 9,
+        "correct": 7,
         "total": 18,
-        "rate": 0.5
+        "rate": 0.389
       }
     },
     "top_range_predictors": [
@@ -189,12 +189,12 @@
       {
         "name": "cone_consumption",
         "generated": true,
-        "file_size_kb": 48.1
+        "file_size_kb": 48.2
       },
       {
         "name": "correlations",
         "generated": true,
-        "file_size_kb": 356.1
+        "file_size_kb": 357.7
       },
       {
         "name": "cross_section_eda_summary_2026-05-15",
@@ -204,12 +204,12 @@
       {
         "name": "dark_pool_vs_range",
         "generated": true,
-        "file_size_kb": 108.2
+        "file_size_kb": 107.5
       },
       {
         "name": "day_of_week",
         "generated": true,
-        "file_size_kb": 66.6
+        "file_size_kb": 68.0
       },
       {
         "name": "fire-count-ticker-confound-2026-06-08",
@@ -219,7 +219,7 @@
       {
         "name": "flow_by_vix",
         "generated": true,
-        "file_size_kb": 57.5
+        "file_size_kb": 59.5
       },
       {
         "name": "flow_q1_distributions",
@@ -249,12 +249,12 @@
       {
         "name": "flow_reliability",
         "generated": true,
-        "file_size_kb": 92.6
+        "file_size_kb": 88.7
       },
       {
         "name": "gex_vs_range",
         "generated": true,
-        "file_size_kb": 109.0
+        "file_size_kb": 109.7
       },
       {
         "name": "h1_etf_alignment_lf_2026-05-15",
@@ -414,17 +414,17 @@
       {
         "name": "prev_day_transition",
         "generated": true,
-        "file_size_kb": 183.2
+        "file_size_kb": 196.0
       },
       {
         "name": "range_by_regime",
         "generated": true,
-        "file_size_kb": 133.7
+        "file_size_kb": 147.7
       },
       {
         "name": "stationarity",
         "generated": true,
-        "file_size_kb": 705.7
+        "file_size_kb": 710.8
       },
       {
         "name": "takeit_phase1_class_balance",
@@ -484,7 +484,7 @@
       {
         "name": "timeline",
         "generated": true,
-        "file_size_kb": 252.6
+        "file_size_kb": 294.0
       },
       {
         "name": "tod_fire_position_heatmap_2026-06-08",
@@ -667,8 +667,8 @@
     }
   },
   "nope_eda": {
-    "n_rows_total": 150,
-    "n_rows_with_nope": 141,
+    "n_rows_total": 156,
+    "n_rows_with_nope": 147,
     "features": [
       {
         "feature": "nope_t1"
@@ -700,53 +700,53 @@
     "results": {
       "q1": {
         "question": "q1_direction_by_sign",
-        "n": 141,
-        "baseline_up_rate": 0.5460992907801419,
-        "positive_nope_up_rate": 0.6746987951807228,
-        "negative_nope_up_rate": 0.3620689655172414,
-        "p_value": 0.0003026819047485731
+        "n": 147,
+        "baseline_up_rate": 0.54421768707483,
+        "positive_nope_up_rate": 0.6823529411764706,
+        "negative_nope_up_rate": 0.3548387096774194,
+        "p_value": 0.00010720540660707081
       },
       "q2": {
         "question": "q2_mt_agreement",
-        "n": 141,
-        "agree_bull_correct_rate": 0.7068965517241379,
-        "agree_bear_correct_rate": 0.6388888888888888,
-        "disagree_up_rate": 0.48936170212765956,
-        "agree_bull_n": 58,
-        "agree_bear_n": 36,
-        "disagree_n": 47
+        "n": 147,
+        "agree_bull_correct_rate": 0.7368421052631579,
+        "agree_bear_correct_rate": 0.6842105263157895,
+        "disagree_up_rate": 0.5,
+        "agree_bull_n": 57,
+        "agree_bear_n": 38,
+        "disagree_n": 52
       },
       "q3": {
         "question": "q3_flips_vs_range",
-        "n": 141,
-        "spearman_rho": -0.1806280185132288,
-        "p_value": 0.032080258178140406,
+        "n": 147,
+        "spearman_rho": -0.1791994699910934,
+        "p_value": 0.02987516910987615,
         "timing": "end of day (research)"
       },
       "q4": {
         "question": "q4_cumdelta_vs_move",
-        "n": 141,
-        "pearson_r": -0.22438987231175844,
-        "p_value": 0.007473722302492537,
+        "n": 147,
+        "pearson_r": 0.024325642799537237,
+        "p_value": 0.7699362913836562,
         "timing": "end of day (research)"
       },
       "q5": {
         "question": "q5_magnitude_vs_move",
-        "n": 141,
-        "spearman_rho": 0.15086920551959226,
-        "p_value": 0.07413787168222515,
+        "n": 147,
+        "spearman_rho": 0.14325584558243096,
+        "p_value": 0.08345228274440623,
         "bucket_means": {
           "low |NOPE|": {
-            "mean_abs_move": 34.185744680851066,
-            "n": 47
+            "mean_abs_move": 36.70204081632653,
+            "n": 49
           },
           "mid |NOPE|": {
-            "mean_abs_move": 33.763829787234044,
-            "n": 47
+            "mean_abs_move": 33.46224489795919,
+            "n": 49
           },
           "high |NOPE|": {
-            "mean_abs_move": 46.14808510638298,
-            "n": 47
+            "mean_abs_move": 45.81775510204082,
+            "n": 49
           }
         }
       }
