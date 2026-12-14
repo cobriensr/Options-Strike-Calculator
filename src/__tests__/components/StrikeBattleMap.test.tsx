@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, render, screen, fireEvent } from '@testing-library/react';
+import { act, render, screen, fireEvent, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { StrikeBattleMap } from '../../components/StrikeBattleMap';
 import type {
@@ -367,7 +367,7 @@ describe('StrikeBattleMap', () => {
 // ============================================================
 
 describe('StrikeBattleMap spot', () => {
-  function spyHeader(rows: GexStrikeExpiryRow[]): string {
+  function renderSpy(rows: GexStrikeExpiryRow[]): HTMLElement {
     mockHook.mockReturnValue({
       data: {
         SPY: makeResponse('SPY', rows),
@@ -381,7 +381,11 @@ describe('StrikeBattleMap spot', () => {
       refresh: vi.fn(),
     });
     render(<StrikeBattleMap marketOpen={true} />);
-    return screen.getByTestId('battle-map-ticker-SPY').textContent ?? '';
+    return screen.getByTestId('battle-map-ticker-SPY');
+  }
+
+  function spyHeader(rows: GexStrikeExpiryRow[]): string {
+    return renderSpy(rows).textContent ?? '';
   }
 
   function spyRow(
@@ -396,7 +400,7 @@ describe('StrikeBattleMap spot', () => {
     // Strike-ascending, as the API returns them. The lowest strike is 20
     // minutes older than the newest row and carries 700.10. The newest row
     // sits mid-list, so first-row, last-row and highest-price picks all fail.
-    const header = spyHeader([
+    const block = renderSpy([
       spyRow(698, '2026-05-04T19:10:00Z', 700.1),
       spyRow(699, '2026-05-04T19:25:00Z', 701.5),
       spyRow(700, '2026-05-04T19:25:00Z', 701.5),
@@ -407,7 +411,19 @@ describe('StrikeBattleMap spot', () => {
       spyRow(705, '2026-05-04T19:25:00Z', 701.5),
       spyRow(706, '2026-05-04T19:20:00Z', 703.8),
     ]);
-    expect(header).toContain('spot 702.40');
+    expect(block.textContent).toContain('spot 702.40');
+
+    // The same spot cuts the ladder: the five strikes below 702.40, nearest
+    // first, then the strikes above it, nearest first (only four exist). Spot
+    // 700.10 would give 700, 699, 698, then 701 to 705.
+    const ladder = within(block)
+      .getAllByTestId(/^strike-row-/)
+      .map((row) => row.dataset.testid);
+    expect(ladder).toEqual(
+      [702, 701, 700, 699, 698, 703, 704, 705, 706].map(
+        (strike) => `strike-row-${strike}`,
+      ),
+    );
   });
 
   it('skips a newer row that has no price', () => {
@@ -444,6 +460,14 @@ describe('StrikeBattleMap spot', () => {
       spyRow(701, '2026-05-04T19:30:00Z', 702.4),
     ]);
     expect(header).toContain('spot 702.40');
+  });
+
+  it('falls back to the first priced row when no ts_minute parses', () => {
+    const header = spyHeader([
+      spyRow(700, 'not-a-time', 700.1),
+      spyRow(701, 'not-a-time', 702.4),
+    ]);
+    expect(header).toContain('spot 700.10');
   });
 });
 
