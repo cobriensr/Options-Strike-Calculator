@@ -46,7 +46,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 
 import {
   afterAll,
@@ -2367,6 +2367,178 @@ describe('an apply that was stopped between the blank and its end', () => {
     );
     for (const secret of [CRON_SECRET, APP_URL, 'pw-secret']) {
       expect(text).not.toContain(secret);
+    }
+  });
+});
+
+// ── The paths it prints ─────────────────────────────────────────────────────
+
+describe('the files it names', () => {
+  // `--backup-dir plans` and `--plan plans/<file>`, run from `dir`: the files go
+  // to <dir>/plans, and every report and error says where, not "plans/...".
+  const where = { backupDir: 'plans' };
+  const typedPlan = (file: string | null): string =>
+    join('plans', basename(file ?? ''));
+  const plansDir = (): string => join(dir, 'plans');
+  const dryOf = (extra: Partial<RunOptions> = {}): Promise<RunResult> =>
+    runRepair(opts({ ...where, ...extra }));
+  /**
+   * An apply stopped after its blank, as `stopped` leaves one (its restore made
+   * to fail), with its backup in the relative --backup-dir. Returns the backup.
+   */
+  const stoppedHere = async ({
+    rebuilt,
+  }: {
+    rebuilt: boolean;
+  }): Promise<string> => {
+    const dry = await dryOf({ date: dateOf(A) });
+    cron.rebuilds = rebuilt;
+    cron.answer = () => json({ ...SUCCESS, status: 'error', featuresBuilt: 0 });
+    failWhen = (text) =>
+      /jsonb_populate_record/.test(text) ? new Error('the process died') : null;
+    const result = await dryOf({ apply: true, planFile: dry.planFile });
+    failWhen = null;
+    return result.applied?.dates[0]?.backupFile ?? '';
+  };
+
+  it('names its plan and backup files by absolute path, a relative --backup-dir and --plan included', async () => {
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const dry = await dryOf({ date: dateOf(A) });
+      const typed = typedPlan(dry.planFile);
+      const checked = await dryOf({ planFile: typed });
+      const applied = await dryOf({ apply: true, planFile: typed });
+
+      const planFile = dry.planFile ?? '';
+      expect(isAbsolute(planFile)).toBe(true);
+      expect(planFile).toBe(join(plansDir(), basename(planFile)));
+      expect(formatReport(dry)).toContain(`Plan file: ${planFile}`);
+      // The check and the apply name the file they read by its absolute path,
+      // not as it was typed.
+      expect(checked.planFile).toBe(planFile);
+      expect(formatReport(checked)).toContain(`Plan file: ${planFile}`);
+      expect(applied.planFile).toBe(planFile);
+      expect(formatReport(applied)).toContain(`Plan file: ${planFile}`);
+      const backup = applied.applied?.dates[0]?.backupFile ?? '';
+      expect(isAbsolute(backup)).toBe(true);
+      expect(dirname(backup)).toBe(plansDir());
+      expect(readdirSync(plansDir()).sort()).toEqual(
+        [basename(planFile), basename(backup)].sort(),
+      );
+      expect(formatApplyReport(applied.applied!)).toContain(
+        `Backup: ${backup}`,
+      );
+      expect(stderrLines.join('')).toContain(`backup written: ${backup}`);
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
+  it('names a file by absolute path in every refusal, however it was typed', async () => {
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const every = await dryOf();
+      const one = await dryOf({ date: dateOf(A) });
+      const typed = typedPlan(one.planFile);
+
+      await expect(
+        dryOf({ apply: true, planFile: typedPlan(every.planFile) }),
+      ).rejects.toThrow(`${every.planFile} covers every date.`);
+
+      // A stored value moves, so the plan is stale.
+      await db.query(
+        `UPDATE training_features SET vix9d = 17.25 WHERE date = $1::date`,
+        [dateOf(A)],
+      );
+      await expect(dryOf({ apply: true, planFile: typed })).rejects.toThrow(
+        `A fresh plan is not the plan in ${one.planFile}. Nothing was written.`,
+      );
+
+      const bogus = join(dir, 'bogus.json');
+      writeFileSync(bogus, '{"rows":[]}');
+      await expect(dryOf({ planFile: 'bogus.json' })).rejects.toThrow(
+        `${bogus} is not a dry-run plan this script wrote`,
+      );
+      await expect(
+        runUndo({ file: 'bogus.json', apply: true }),
+      ).rejects.toThrow(`${bogus} is not a backup this script wrote`);
+
+      process.env.DATABASE_URL = OTHER_DATABASE_URL;
+      await expect(dryOf({ apply: true, planFile: typed })).rejects.toThrow(
+        `${one.planFile} was written for the database ${DATABASE}`,
+      );
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
+  it('names the folder and the files of an unfinished apply by absolute path in the refusal that follows it, and the undo file in an undo that is refused', async () => {
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const backup = await stoppedHere({ rebuilt: false });
+      expect(isAbsolute(backup)).toBe(true);
+      expect(dirname(backup)).toBe(plansDir());
+      // The `.tmp` that a run stopped between its two steps leaves.
+      writeFileSync(`${backup}.tmp`, 'a finished record');
+
+      const failure = await dryOf().then(
+        () => null,
+        (err: unknown) => err,
+      );
+
+      expect(failure).toBeInstanceOf(Error);
+      const message = (failure as Error).message;
+      expect(message).toContain(`${dateOf(A)}: ${backup} (${backup}.tmp sits`);
+      expect(message).toContain(`move its backup out of ${plansDir()}.`);
+      // Every path in it, the file, its `.tmp` and the folder, is absolute.
+      const named = message.split(/\s+/).filter((t) => t.includes('plans'));
+      expect(named).toHaveLength(3);
+      for (const token of named) {
+        const path = token.replaceAll('(', '').replace(/\.$/, '');
+        expect(isAbsolute(path), path).toBe(true);
+      }
+
+      // An undo given the backup as typed, with the database changed.
+      const file = JSON.parse(readFileSync(backup, 'utf8')) as object;
+      writeFileSync(
+        backup,
+        JSON.stringify({ ...file, database: 'ep-other.neon.tech/neondb' }),
+      );
+      await expect(
+        runUndo({ file: typedPlan(backup), apply: false }),
+      ).rejects.toThrow(`${backup} was written for the database`);
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
+  it('names the backup by absolute path when an undo typed relative is refused for a row rebuilt since', async () => {
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const backup = await stoppedHere({ rebuilt: true });
+
+      await expect(
+        runUndo({ file: typedPlan(backup), apply: true }),
+      ).rejects.toThrow(`${backup}: the row of ${dateOf(A)} holds neither`);
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
+  it('restores a backup typed relative and closes it where it lives, not where the shell started', async () => {
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const before = await images();
+      const backup = await stoppedHere({ rebuilt: false });
+
+      const undone = await runUndo({ file: typedPlan(backup), apply: true });
+
+      expect(undone.restored).toBe(1);
+      expect(undone.closeError).toBeNull();
+      expect(await images()).toEqual(before);
+      expect(readJson(backup)).toMatchObject({ applied: { rows: [] } });
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
     }
   });
 });

@@ -122,14 +122,8 @@
  * `databaseOf` in db-host.ts) until a query on it has succeeded.
  */
 
-import {
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -144,7 +138,17 @@ import {
   SNAPSHOT_TRUST_COLUMNS_SQL,
   type SnapshotTrustRow,
 } from '../../api/cron/build-features.js';
-import { databaseOf, NO_DATABASE } from './db-host.js';
+import {
+  databaseOf,
+  requireSameDatabase,
+  requireUsableDatabase,
+} from './db-host.js';
+import {
+  checkDate,
+  DateText,
+  readFileAs,
+  writeNewFile,
+} from './repair-files.js';
 
 /** Where the plan and backup files go, relative to the working directory. */
 export const BACKUP_DIR = 'docs/tmp/late-snapshot-picks';
@@ -670,21 +674,6 @@ Options:
   --env-file <path>  .env.local to load (default: the nearest one up the tree)
   --help, -h         print this and exit`;
 
-function checkDate(flag: string, value: string | undefined): string {
-  if (value == null || value.startsWith('--')) {
-    throw new Error(`${flag} needs a value`);
-  }
-  const parsed = new Date(`${value}T00:00:00Z`);
-  if (
-    !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
-    Number.isNaN(parsed.getTime()) ||
-    parsed.toISOString().slice(0, 10) !== value
-  ) {
-    throw new Error(`${flag} must be a real date, YYYY-MM-DD (got "${value}")`);
-  }
-  return value;
-}
-
 /** A comma-separated list of real dates: at least one, none twice, oldest first. */
 function checkDates(flag: string, value: string | undefined): string[] {
   if (value == null || value.startsWith('--')) {
@@ -1053,7 +1042,6 @@ async function readPlan(sql: Sql, scope: Scope): Promise<RepairPlan> {
 
 // ── Files ───────────────────────────────────────────────────────────────────
 
-const DateText = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const Md5 = z.string().regex(/^[0-9a-f]{32}$/);
 const PickRefSchema = z.strictObject({
   id: z.number().int(),
@@ -1117,35 +1105,6 @@ const PLAN_NOTE_BY_HAND =
   'What a --by-hand dry run planned for the dates the owner named. `--apply --plan <this file>` plans afresh over those dates, refuses unless each is still "check by hand", and writes only the dates listed here, and only if each is still as read. A plan of more than one date also needs `--all`: apply one date first.';
 
 /**
- * A new JSON file, written with `wx`: a file already there is never
- * overwritten (a backup is the only record of an earlier run), and `flush` puts
- * it on disk before anything can need it.
- */
-function writeNewFile(
-  dir: string,
-  prefix: string,
-  scope: string,
-  payload: object,
-  now: Date,
-): string {
-  mkdirSync(dir, { recursive: true });
-  const stamp = now.toISOString().replaceAll(':', '-');
-  const file = join(dir, `${prefix}-${scope}-${stamp}.json`);
-  try {
-    writeFileSync(file, JSON.stringify(payload), { flag: 'wx', flush: true });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(
-        `Refusing to overwrite ${file}. Nothing was written to the database.`,
-        { cause: err },
-      );
-    }
-    throw err;
-  }
-  return file;
-}
-
-/**
  * A rename onto a file that a virus scanner, an indexer or an editor holds open
  * fails on Windows with one of these until the lock lets go.
  */
@@ -1193,46 +1152,6 @@ async function closeBackup(file: string, backup: Backup): Promise<void> {
     ...backup,
     applied: { at: new Date().toISOString(), rows: [] },
   });
-}
-
-/** Read a JSON file this script wrote, or say it is not one. */
-function readFileAs<T>(file: string, schema: z.ZodType<T>, what: string): T {
-  try {
-    return schema.parse(JSON.parse(readFileSync(file, 'utf8')));
-  } catch (err) {
-    const why = err instanceof Error ? err.message : String(err);
-    throw new Error(`${file} is not a ${what} this script wrote: ${why}`, {
-      cause: err,
-    });
-  }
-}
-
-/**
- * Refuse a file written for another database than DATABASE_URL names, before
- * any connection. The message carries the name the file recorded and never the
- * one derived from DATABASE_URL, which no query has confirmed yet. A file that
- * records no usable name, or a DATABASE_URL that gives none, never matches.
- */
-function requireSameDatabase(file: string, recorded: string): void {
-  if (recorded === NO_DATABASE) {
-    throw new Error(
-      `${file} records no usable database name, so it cannot be matched to DATABASE_URL. Nothing was written.`,
-    );
-  }
-  if (databaseOf(process.env.DATABASE_URL) !== recorded) {
-    throw new Error(
-      `${file} was written for the database ${recorded}, and DATABASE_URL names a different database or is not a usable URL. Nothing was written.`,
-    );
-  }
-}
-
-/** Refuse a dry run, before `getDb()`, when DATABASE_URL names no usable database. */
-function requireUsableDatabase(): void {
-  if (databaseOf(process.env.DATABASE_URL) === NO_DATABASE) {
-    throw new Error(
-      'DATABASE_URL is missing or is not a usable database URL. Nothing was read or written.',
-    );
-  }
 }
 
 // ── The cron call ───────────────────────────────────────────────────────────
@@ -2116,12 +2035,16 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
       'Refusing to apply without --plan <dry-run file>: the dry run names what will be written.',
     );
   }
+  // Absolute from here on, so a message, a returned `planFile` and the folder
+  // `findUnfinished` reads all name the same place, wherever the run started.
+  const backupDir = resolve(opts.backupDir);
+  const planPath = opts.planFile == null ? null : resolve(opts.planFile);
   const review =
-    opts.planFile == null
+    planPath == null
       ? null
       : {
-          file: opts.planFile,
-          plan: readFileAs(opts.planFile, PlanFileSchema, 'dry-run plan'),
+          file: planPath,
+          plan: readFileAs(planPath, PlanFileSchema, 'dry-run plan'),
         };
   // The cron's address and bearer are checked first: a run that cannot rebuild
   // must not blank a date.
@@ -2139,11 +2062,11 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
   // skip it.
   const unfinished = await findUnfinished(
     sql,
-    opts.backupDir,
+    backupDir,
     databaseOf(process.env.DATABASE_URL),
   );
   if (unfinished.length > 0) {
-    throw new Error(unfinishedMessage(unfinished, opts.backupDir));
+    throw new Error(unfinishedMessage(unfinished, backupDir));
   }
   const plan = await readPlan(sql, scope);
   // Queries on this URL have succeeded (the reads): from here its name may be
@@ -2166,7 +2089,7 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
         ? await applyPlan(
             sql,
             plan.dates.filter((d) => fileDates.has(d.date)),
-            { backupDir: opts.backupDir, database, target },
+            { backupDir, database, target },
           )
         : null;
     return {
@@ -2180,7 +2103,7 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
   }
 
   const planFile = writeNewFile(
-    opts.backupDir,
+    backupDir,
     'dry-run',
     scopeLabel(scope),
     {
@@ -2257,8 +2180,10 @@ export async function runUndo(opts: {
   file: string;
   apply: boolean;
 }): Promise<UndoResult> {
-  const parsed = readFileAs(opts.file, BackupSchema, 'backup');
-  requireSameDatabase(opts.file, parsed.database);
+  // Absolute, so the messages below name a file that opens from anywhere.
+  const file = resolve(opts.file);
+  const parsed = readFileAs(file, BackupSchema, 'backup');
+  requireSameDatabase(file, parsed.database);
   const base = {
     apply: opts.apply,
     rows: parsed.rows.length,
@@ -2292,7 +2217,7 @@ export async function runUndo(opts: {
   const afterOf = new Map(parsed.applied?.rows.map((r) => [r.date, r.md5]));
   const blank =
     parsed.applied == null
-      ? await requireBlankTarget(sql, opts.file, parsed, current)
+      ? await requireBlankTarget(sql, file, parsed, current)
       : null;
   let already = 0;
   const changedSince: string[] = [];
@@ -2336,7 +2261,7 @@ export async function runUndo(opts: {
   // counts and never throws them away.
   const closeError =
     parsed.applied == null && changedSince.length === 0
-      ? await tryCloseBackup(opts.file, parsed)
+      ? await tryCloseBackup(file, parsed)
       : null;
   return {
     ...base,
