@@ -54,6 +54,10 @@
  * where the label is still `SPX`, and maps SPXW → SPX there
  * (`GEX_STORED_TICKER` in `db-greek-heatmap.ts`).
  * SPX is copied first because it feeds that SPXW heatmap.
+ *
+ * NDX is not remapped: the NDXP channel's rows land here as `NDX`, so the
+ * heatmap's history branch reads NDXP under `NDX`
+ * (`STRIKE_EXPOSURES_STORED_TICKER` in `db-greek-heatmap.ts`).
  */
 
 import type { NeonQueryFunction } from '@neondatabase/serverless';

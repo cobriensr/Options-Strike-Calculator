@@ -98,15 +98,36 @@ const CHAIN_STRIKE_WINDOW = 50; // ± strikes around ATM (100 total).
 /**
  * Panel ticker → the label `ws_gex_strike_expiry` stores it under, where the
  * two differ. UW's payload ticker for the 0DTE SPX chain is `SPX` on both the
- * `gex_strike_expiry:SPX` and `:SPXW` channels, and uw-stream keeps it. The
- * archive (`strike_exposures`) relabels those rows `SPXW` on copy, so the
- * history branch needs no map. Only for `ws_gex_strike_expiry`: the net-flow
- * table's labels are measured separately.
+ * `gex_strike_expiry:SPX` and `:SPXW` channels, and uw-stream keeps it; the
+ * `NDXP` channel's payload ticker is `NDX`. Only for `ws_gex_strike_expiry`:
+ * the archive has its own map below, and the net-flow table's labels are
+ * measured separately.
+ *
+ * RUTW has no entry: measured 2026-12-14, `ws_gex_strike_expiry` and
+ * `strike_exposures` held no rows for it under `RUTW` or `RUT`.
  */
-const GEX_STORED_TICKER: Readonly<Record<string, string>> = { SPXW: 'SPX' };
+const GEX_STORED_TICKER: Readonly<Record<string, string>> = {
+  SPXW: 'SPX',
+  NDXP: 'NDX',
+};
 
 function storedGexTicker(ticker: string): string {
   return GEX_STORED_TICKER[ticker] ?? ticker;
+}
+
+/**
+ * Panel ticker → the label `strike_exposures` (the archive the history branch
+ * reads) stores it under, where the two differ. It is not the live table's
+ * map: the rollup (`rollup-ws-gex-strike-expiry.ts`) relabels `SPX` as `SPXW`
+ * on copy, so SPXW needs no entry here, but it leaves `NDX` as `NDX`, so
+ * NDXP does. Only for `strike_exposures`.
+ */
+const STRIKE_EXPOSURES_STORED_TICKER: Readonly<Record<string, string>> = {
+  NDXP: 'NDX',
+};
+
+function storedStrikeExposuresTicker(ticker: string): string {
+  return STRIKE_EXPOSURES_STORED_TICKER[ticker] ?? ticker;
 }
 
 export async function getGreekHeatmapSnapshot(
@@ -127,9 +148,12 @@ export async function getGreekHeatmapSnapshot(
   // we normalize to the same intermediate row type and the downstream
   // top-N / chain-windowing / regime math stays unchanged.
   //
-  // `ws_gex_strike_expiry` stores the 0DTE SPX chain as 'SPX', not the
-  // panel's 'SPXW' (see GEX_STORED_TICKER); `strike_exposures` keeps 'SPXW'.
+  // Each table stores some panel tickers under another label: the live table
+  // holds the 0DTE SPX chain as 'SPX' (panel 'SPXW') and the NDXP chain as
+  // 'NDX'; the archive keeps 'SPXW' but also holds NDXP as 'NDX'. A separate
+  // map per table: GEX_STORED_TICKER and STRIKE_EXPOSURES_STORED_TICKER.
   const gexTicker = storedGexTicker(ticker);
+  const archiveTicker = storedStrikeExposuresTicker(ticker);
   // withDbRetry covers transient Neon HTTP failures (fetch failed,
   // ECONNRESET, socket hang up). The frontend polls this endpoint
   // every 30s; one unretried blip cascades into Sentry as
@@ -168,7 +192,7 @@ export async function getGreekHeatmapSnapshot(
             call_vanna_oi,
             put_vanna_oi
           FROM strike_exposures
-          WHERE ticker = ${ticker}
+          WHERE ticker = ${archiveTicker}
             AND expiry = ${expiry}::date
             AND (${atCutoff}::timestamptz IS NULL
                  OR timestamp <= ${atCutoff}::timestamptz)
@@ -200,7 +224,7 @@ export async function getGreekHeatmapSnapshot(
             MAX(timestamp)::text AS last,
             COUNT(DISTINCT timestamp)::int AS distinct_count
           FROM strike_exposures
-          WHERE ticker = ${ticker}
+          WHERE ticker = ${archiveTicker}
             AND expiry = ${expiry}::date
         `,
     2,

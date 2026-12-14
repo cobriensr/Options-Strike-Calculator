@@ -741,7 +741,8 @@ describe('greek-heatmap endpoint', () => {
   // the :SPX and :SPXW channels carry payload ticker 'SPX'), while the panel
   // asks for 'SPXW'. The archive table strike_exposures holds the same rows
   // under 'SPXW' (rollup-ws-gex-strike-expiry relabels on copy), so only the
-  // today branch swaps the label.
+  // today branch swaps the label for SPXW. NDXP is the other way: both tables
+  // hold it as 'NDX', so both branches swap it.
   describe('ws_gex_strike_expiry ticker label', () => {
     function callsAgainst(table: string): {
       text: string;
@@ -817,6 +818,80 @@ describe('greek-heatmap endpoint', () => {
       expect(calls).toHaveLength(2);
       for (const { values } of calls) expect(values[0]).toBe('SPY');
     });
+
+    // The NDXP channel's payload ticker is 'NDX', so both the live table and
+    // the archive hold the chain under 'NDX' (measured 2026-12-14; the rollup
+    // relabels only SPX). Unlike SPXW, the archive needs the swap too.
+    it('reads NDXP today from ws_gex_strike_expiry under the stored label NDX', async () => {
+      mockSql.mockResolvedValue([]);
+      const req = mockRequest({ method: 'GET', query: { ticker: 'NDXP' } });
+      await handler(req, mockResponse());
+
+      const calls = callsAgainst('ws_gex_strike_expiry');
+      expect(calls).toHaveLength(2);
+      expect(calls[0]!.text).toMatch(/DISTINCT ON \(strike\)/);
+      expect(calls[1]!.text).toMatch(/COUNT\(DISTINCT ts_minute\)/);
+      for (const { values } of calls) {
+        expect(values[0]).toBe('NDX');
+        expect(values).not.toContain('NDXP');
+      }
+      // The net-flow table stores NDXP under its own label.
+      expect(callsAgainst('ws_net_flow_per_ticker')[0]!.values[0]).toBe('NDXP');
+    });
+
+    it('reads NDXP history from strike_exposures under the stored label NDX', async () => {
+      mockSql.mockResolvedValue([]);
+      const date = new Date(Date.now() - 5 * 86_400_000)
+        .toISOString()
+        .slice(0, 10);
+      const req = mockRequest({
+        method: 'GET',
+        query: { ticker: 'NDXP', date },
+      });
+      await handler(req, mockResponse());
+
+      expect(callsAgainst('ws_gex_strike_expiry')).toHaveLength(0);
+      const calls = callsAgainst('strike_exposures');
+      // Per-strike query, then the intraday-range probe.
+      expect(calls).toHaveLength(2);
+      expect(calls[0]!.text).toMatch(/DISTINCT ON \(strike\)/);
+      expect(calls[1]!.text).toMatch(/COUNT\(DISTINCT timestamp\)/);
+      for (const { values } of calls) {
+        expect(values[0]).toBe('NDX');
+        expect(values).not.toContain('NDXP');
+        // The panel's date stays the bound expiry.
+        expect(values).toContain(date);
+      }
+    });
+
+    // RUTW was measured 2026-12-14 with no rows under 'RUTW' or 'RUT' in
+    // either table, so it has no map entry and binds as asked.
+    it.each([
+      ['today', 'ws_gex_strike_expiry', undefined],
+      [
+        'history',
+        'strike_exposures',
+        new Date(Date.now() - 5 * 86_400_000).toISOString().slice(0, 10),
+      ],
+    ])(
+      'passes RUTW through unchanged on the %s branch (%s)',
+      async (_branch, table, date) => {
+        mockSql.mockResolvedValue([]);
+        const req = mockRequest({
+          method: 'GET',
+          query:
+            date === undefined ? { ticker: 'RUTW' } : { ticker: 'RUTW', date },
+        });
+        await handler(req, mockResponse());
+
+        const calls = callsAgainst(table);
+        expect(calls).toHaveLength(2);
+        for (const { values } of calls) {
+          expect(values[0]).toBe('RUTW');
+          expect(values).not.toContain('RUT');
+        }
+      },
+    );
   });
 
   it('degrades to 503 + Retry-After on a transient db timeout (no Sentry)', async () => {
