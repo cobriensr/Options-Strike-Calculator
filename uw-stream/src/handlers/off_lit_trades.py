@@ -58,6 +58,7 @@ from zoneinfo import ZoneInfo
 import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
+from utils import timestamps
 
 _TABLE = "dark_pool_prints"
 
@@ -155,7 +156,7 @@ class OffLitTradesHandler(Handler):
             rate_limited_log.warning(
                 scope="off_lit_trades",
                 kind="missing_executed_at",
-                message="off_lit_trades missing or malformed executed_at",
+                message="off_lit_trades missing, malformed or implausible executed_at",
                 extra={"symbol": symbol, "raw": payload.get("executed_at")},
             )
             return None
@@ -256,25 +257,19 @@ def _parse_iso(v: Any) -> datetime | None:
     """Parse an ISO-8601 timestamp from UW. Always returns UTC-aware.
 
     UW emits ``executed_at`` as ``"2024-09-22T14:30:00Z"`` (the trailing
-    Z marks UTC). Python's ``fromisoformat`` accepts both ``Z`` and
-    ``+00:00`` suffixes since 3.11; the daemon's runtime is >= 3.11
-    per pyproject.toml. Defensive parse: anything not ISO-shaped
-    returns None and the row is dropped.
+    Z marks UTC). The channel sends a string, so anything else is
+    rejected here. The string goes through the shared parser, which reads
+    ``Z`` and numeric offsets, returns None for a naive time (no zone to
+    trust) and, because a row's session date and conflict key come from this
+    stamp, for anything outside [2000-01-01, now + 5 min]: a 1970 or 2100 print
+    whose CT time of day fell inside the session used to be stored, and a year-1
+    or year-9999 stamp with an offset raised OverflowError at ``astimezone``.
+    It also reads a string of digits as epoch milliseconds. Defensive parse:
+    anything else returns None and the row is dropped.
     """
-    if not isinstance(v, str) or not v:
+    if not isinstance(v, str):
         return None
-    try:
-        # Some UW endpoints emit Z; fromisoformat accepts it directly
-        # in Python 3.11+, which the daemon requires.
-        dt = datetime.fromisoformat(v)
-    except ValueError:
-        return None
-    # Defensive: if the parsed datetime is naive (no tzinfo), assume UTC
-    # since the wire format is always Zulu. A ZeroDivisionError waiting
-    # to happen if we ever silently treat a naive ts as local time.
-    if dt.tzinfo is None:
-        return None
-    return dt
+    return timestamps.parse_timestamp(v)
 
 
 def _parse_date(v: Any) -> date | None:

@@ -55,6 +55,9 @@ _COLUMNS: list[str] = [
 ]
 # Where the tick stamp sits in a row; `_flush` reads it for `flushed_through`.
 _TS_INDEX = _COLUMNS.index("ts")
+# The spellings UW has used for the tick's time, in the order they are tried:
+# `_transform` stamps the row from the first one that parses.
+_TIME_KEYS = ("time", "tape_time", "timestamp")
 
 
 class NetFlowHandler(Handler):
@@ -98,17 +101,30 @@ class NetFlowHandler(Handler):
             return None
 
         # WS gives ms-epoch int. UW's docs use `time`; defensive aliases
-        # in case the key drifts. The shared parser returns None for a stamp
-        # outside [2000-01-01, now + 5 min] and for non-finite values, so a 0
-        # can't land as a 1970 tick inside a rollup sum and "Infinity" can't
-        # raise.
-        ts = timestamps.parse_timestamp(_first(payload, "time", "tape_time", "timestamp"))
+        # in case the key drifts, each parsed in turn so the first that parses
+        # wins. The shared parser returns None for a stamp outside
+        # [2000-01-01, now + 5 min] and for non-finite values, so a 0 can't land
+        # as a 1970 tick inside a rollup sum and "Infinity" can't raise. Parsing
+        # per alias, not the first non-None raw value, keeps an unusable `time`
+        # from hiding a valid `tape_time`; the common case (UW sends only `time`)
+        # is one call.
+        ts = None
+        for key in _TIME_KEYS:
+            ts = timestamps.parse_timestamp(payload.get(key))
+            if ts is not None:
+                break
         if ts is None:
             rate_limited_log.warning(
                 scope="net_flow",
                 kind="missing_time",
                 message="net_flow missing or implausible time",
-                extra={"ticker": ticker, "sample": str(payload)[:200]},
+                # The raw values: a units flip would otherwise drop every tick
+                # with nothing in the log to show why (as `missing_ticker` does).
+                extra={
+                    "ticker": ticker,
+                    "sample": str(payload)[:200],
+                    **{key: payload.get(key) for key in _TIME_KEYS},
+                },
             )
             return None
 
@@ -171,15 +187,6 @@ class NetFlowHandler(Handler):
 # trivial enough that the duplication beats a shared module both files
 # would have to import.
 # ----------------------------------------------------------------------
-
-
-def _first(payload: dict, *keys: str) -> Any:
-    """Return the first non-None value among the given keys."""
-    for k in keys:
-        v = payload.get(k)
-        if v is not None:
-            return v
-    return None
 
 
 def _to_decimal(v: Any) -> Decimal | None:

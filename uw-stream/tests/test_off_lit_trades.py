@@ -12,9 +12,10 @@ docs/superpowers/specs/uw-cron-to-websocket-migration-2026-05-02.md.
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -28,10 +29,23 @@ from handlers.off_lit_trades import (
     _to_decimal,
     _to_int,
 )
+from utils import timestamps
+from utils.timestamps import MAX_FUTURE_SKEW_MS
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "off_lit_trades_sample.json"
 
 _CT = ZoneInfo("America/Chicago")
+
+# The wall clock the executed_at guard sees: 22:00Z on the fixture's day (after
+# every stamp the cases below use), so the future bound is a fixed number and not
+# today's date.
+_NOW = datetime(2026, 4, 22, 22, 0, 0, tzinfo=UTC)
+_NOW_MS = int(_NOW.timestamp() * 1000)
+
+
+@pytest.fixture(autouse=True)
+def _pinned_clock(monkeypatch):
+    monkeypatch.setattr(timestamps, "_now_ms", lambda: _NOW_MS)
 
 
 @pytest.fixture
@@ -194,6 +208,87 @@ class TestFilterDrops:
     def test_drops_missing_price(self, handler, payload):
         payload["price"] = None
         assert handler._transform(payload) is None
+
+
+# ------------------------------------------------------------------
+# Timestamp guard: executed_at goes through utils.timestamps.parse_timestamp
+# ------------------------------------------------------------------
+
+# Each one has a CT time of day inside the 08:30-15:00 session, so the old
+# helper stored the first two (a 1970 and a 2100 row), and raised OverflowError
+# on the last two (year 1 and year 9999 with an offset, at astimezone).
+_IMPLAUSIBLE_ISO = [
+    "1970-01-01T15:00:00Z",
+    "2100-01-01T15:00:00Z",
+    "0001-01-01T00:00:00+05:00",
+    "9999-12-31T23:59:59-05:00",
+]
+
+
+def _warning_kinds(mock_log) -> list[str | None]:
+    return [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
+
+
+class TestExecutedAtGuard:
+    @pytest.mark.parametrize("bad", _IMPLAUSIBLE_ISO, ids=repr)
+    def test_implausible_stamp_is_rejected_without_raising(self, handler, payload, bad):
+        payload["executed_at"] = bad
+
+        with (
+            patch("handlers.off_lit_trades.rate_limited_log") as mock_log,
+            patch("handlers.base.capture_exception") as mock_capture,
+        ):
+            handler._add_row(payload)  # the path a frame takes; it reports a raise to Sentry
+
+        assert handler._batch == []
+        mock_capture.assert_not_called()
+        assert _warning_kinds(mock_log) == ["missing_executed_at"]
+
+    @pytest.mark.parametrize("bad", _IMPLAUSIBLE_ISO, ids=repr)
+    def test_parse_iso_rejects_an_implausible_stamp_without_raising(self, bad):
+        assert _parse_iso(bad) is None
+
+    def test_rejection_log_carries_the_raw_stamp(self, handler, payload):
+        payload["executed_at"] = "2100-01-01T15:00:00Z"
+
+        with patch("handlers.off_lit_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["scope"] == "off_lit_trades"
+        assert call.kwargs["kind"] == "missing_executed_at"
+        assert "implausible" in call.kwargs["message"]
+        assert call.kwargs["extra"] == {"symbol": "SPY", "raw": "2100-01-01T15:00:00Z"}
+
+    def test_the_future_bound_follows_the_clock(self):
+        # Exactly the allowed skew ahead is accepted; one ms more is not. The
+        # bound is the wall clock plus the skew, not a fixed far-future constant.
+        at_bound = _NOW + timedelta(milliseconds=MAX_FUTURE_SKEW_MS)
+        assert _parse_iso(at_bound.isoformat()) == at_bound
+        assert _parse_iso((at_bound + timedelta(milliseconds=1)).isoformat()) is None
+
+    def test_one_ms_before_2000_is_rejected_and_2000_is_not(self):
+        assert _parse_iso("1999-12-31T23:59:59.999Z") is None
+        assert _parse_iso("2000-01-01T00:00:00Z") == datetime(2000, 1, 1, tzinfo=UTC)
+
+    def test_a_non_string_stamp_is_still_rejected(self, handler, payload):
+        # The channel sends ISO strings. The shared parser would read an int as
+        # epoch ms, but this handler's contract stays "a string, or nothing".
+        assert _parse_iso(1_776_868_500_000) is None
+        payload["executed_at"] = 1_776_868_500_000
+        assert handler._transform(payload) is None
+
+    def test_offset_stamp_comes_back_in_utc(self):
+        # 09:35:00 at -05:00 is 14:35:00Z; the instant is what the row key uses.
+        ts = _parse_iso("2026-04-22T09:35:00-05:00")
+        assert ts == datetime(2026, 4, 22, 14, 35, 0, tzinfo=UTC)
+        assert ts.utcoffset() == timedelta(0)
+
+    def test_digit_string_stamp_is_read_as_epoch_ms(self):
+        # A change from the old parse (a digit string was not ISO and dropped the
+        # row): the shared parser reads a string of digits as epoch ms. Pinned so
+        # a change to the parser's contract shows up here.
+        assert _parse_iso("1776868500000") == datetime(2026, 4, 22, 14, 35, 0, tzinfo=UTC)
 
 
 # ------------------------------------------------------------------

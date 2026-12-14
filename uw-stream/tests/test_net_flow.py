@@ -175,6 +175,102 @@ def test_net_flow_naive_iso_time_is_rejected(handler, payload):
     assert kinds == ["missing_time"]
 
 
+# --- each alias is parsed in turn: an unusable `time` must not hide a valid `tape_time` ---
+
+_IMPLAUSIBLE_STAMPS = [0, "0", -1, 946_684_799_999, float("inf"), "Infinity"]
+# The fixture's `time`: 2026-05-01T19:00:00Z.
+_FIXTURE_TS = datetime(2026, 5, 1, 19, 0, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("bad", _IMPLAUSIBLE_STAMPS, ids=repr)
+def test_net_flow_implausible_time_falls_back_to_tape_time(handler, payload, col_idx, bad):
+    payload["time"] = bad
+    payload["tape_time"] = 1777662001500
+
+    row = handler._transform(payload)
+
+    assert row is not None
+    assert row[col_idx["ts"]] == datetime(2026, 5, 1, 19, 0, 1, 500_000, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("junk", ["", "not-a-number", None], ids=repr)
+def test_net_flow_unparseable_time_falls_back_to_tape_time(handler, payload, col_idx, junk):
+    payload["time"] = junk
+    payload["tape_time"] = 1777662001500
+
+    row = handler._transform(payload)
+
+    assert row[col_idx["ts"]] == datetime(2026, 5, 1, 19, 0, 1, 500_000, tzinfo=UTC)
+
+
+def test_net_flow_aliases_are_tried_in_order_until_one_parses(handler, payload, col_idx):
+    payload["time"] = 0
+    payload["tape_time"] = "Infinity"
+    payload["timestamp"] = 1777662002000
+
+    row = handler._transform(payload)
+
+    assert row[col_idx["ts"]] == datetime(2026, 5, 1, 19, 0, 2, tzinfo=UTC)
+
+
+def test_net_flow_first_plausible_alias_wins(handler, payload, col_idx):
+    payload["time"] = 0
+    payload["tape_time"] = 1777662001000
+    payload["timestamp"] = 1777662002000
+
+    row = handler._transform(payload)
+
+    assert row[col_idx["ts"]] == datetime(2026, 5, 1, 19, 0, 1, tzinfo=UTC)
+
+
+def test_net_flow_plausible_time_beats_later_aliases(handler, payload, col_idx):
+    payload["tape_time"] = 1777662001000
+    payload["timestamp"] = 1777662002000
+
+    row = handler._transform(payload)
+
+    assert row[col_idx["ts"]] == _FIXTURE_TS
+
+
+def test_net_flow_rejection_log_carries_the_raw_alias_values(handler, payload):
+    # A units flip rejects every tick; the log line must show what UW sent. The
+    # three values differ so a swapped or dropped one fails.
+    payload["time"] = 0
+    payload["tape_time"] = "Infinity"
+    payload["timestamp"] = -1
+
+    with patch("handlers.net_flow.rate_limited_log") as mock_log:
+        assert handler._transform(payload) is None
+
+    (call,) = mock_log.warning.call_args_list
+    assert call.kwargs["scope"] == "net_flow"
+    assert call.kwargs["kind"] == "missing_time"
+    assert call.kwargs["message"] == "net_flow missing or implausible time"
+    assert call.kwargs["extra"] == {
+        "ticker": "TSLA",
+        "sample": str(payload)[:200],
+        "time": 0,
+        "tape_time": "Infinity",
+        "timestamp": -1,
+    }
+
+
+def test_net_flow_rejection_log_shows_absent_aliases_as_none(handler, payload):
+    del payload["time"]
+
+    with patch("handlers.net_flow.rate_limited_log") as mock_log:
+        assert handler._transform(payload) is None
+
+    (call,) = mock_log.warning.call_args_list
+    assert call.kwargs["extra"] == {
+        "ticker": "TSLA",
+        "sample": str(payload)[:200],
+        "time": None,
+        "tape_time": None,
+        "timestamp": None,
+    }
+
+
 # --- flushed_through, the write mark: the newest finished stamp, capped at the wall clock ---
 
 _T_NEWEST = datetime(2026, 12, 11, 14, 31, 2, tzinfo=UTC)

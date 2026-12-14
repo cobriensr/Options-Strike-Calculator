@@ -619,12 +619,15 @@ class TestRejectedStamp:
     def test_an_implausible_stamp_gives_no_row_and_does_not_raise(
         self, handler, base_payload, _clock, bad
     ):
+        # Only the return value tests the guard here. None of these stamps falls
+        # on the contract's CT date (2026-05-12), so ``_observe`` would return at
+        # its 0DTE filter even if one got through, and a check of ``_ticks`` or
+        # ``_pending_alerts`` could not fail. The test above, whose stamp does fall
+        # on that date, is the one that shows nothing is observed.
         p = _payload(base_payload)
         p["executed_at"] = bad
 
         assert handler._transform(p) is None
-        assert handler._ticks == {}
-        assert handler._pending_alerts == []
 
 
 # ----------------------------------------------------------------------
