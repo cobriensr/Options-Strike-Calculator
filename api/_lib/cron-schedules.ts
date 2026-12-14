@@ -286,10 +286,11 @@ export const SCHEDULE_MAP: Record<string, CronMonitorConfig> = {
     // The check on the watchdog itself, and the round-the-clock canary for
     // Vercel's cron scheduler: if the scheduler stops, the watchdog stops with
     // it and nothing else would notice. Phase 2 keeps this monitor. Every 10
-    // minutes, every day; a late run is not an alert, two missed in a row (20
-    // minutes) are, which is cronAlertThreshold's override for this job
-    // (cron-jobs.ts). Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md,
-    // Phase 1d item 1.
+    // minutes, every day; a late run is not an alert, two failed runs in a row
+    // are (failureIssueThreshold 2). The ALERT_THRESHOLD_OVERRIDES entry for
+    // cron-watchdog in cron-jobs.ts sets this job's streak threshold to 2, so
+    // the streak rule agrees with this monitor. Spec:
+    // docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1d item 1.
     schedule: '*/10 * * * *',
     checkinMargin: DEFAULT_MARGIN,
     maxRuntime: DEFAULT_MAX_RUNTIME,

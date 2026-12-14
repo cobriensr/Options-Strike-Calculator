@@ -558,6 +558,7 @@ Schedules are UTC, with the ET time in EDT. Jobs that must land at a fixed ET ti
 | `curate-lessons`              | Sat 03:00                                        | Weekly lessons curation pipeline                                                                                     |
 | `backup-tables`               | Sun 05:00                                        | Database backup to Vercel Blob                                                                                       |
 | `health`                      | Mon–Fri 13:25 (9:25 AM)                          | Postgres + Redis + Schwab token check                                                                                |
+| `cron-watchdog`               | Every 10 minutes, all day                        | Reports jobs that did not run and runs that never finished, from the run records the wrappers keep in Redis → Sentry |
 
 **Other jobs, by group (examples):**
 
@@ -570,7 +571,7 @@ Schedules are UTC, with the ET time in EDT. Jobs that must land at a fixed ET ti
 | Gamma / cone          | `compute-zero-gamma`, `compute-cone`, `check-cone-breach`, `detect-gamma-setups`, `backfill-gamma-setup-outcomes`, `check-gamma-setup-drift`                                                                  |
 | Flow regime / signals | `capture-flow-regime`, `capture-opening-flow-signal`, `capture-regime-0dte`, `monitor-vega-spike`, `enrich-vega-spike-returns`, `refresh-tracker-contracts`                                                   |
 | uw-stream upkeep      | `cleanup-ws-option-trades`, `cleanup-ws-gex-strike-expiry`, `rollup-ws-gex-strike-expiry`, `reconcile-greek-flow-etf`                                                                                         |
-| Housekeeping          | `embed-yesterday`, `schwab-reauth-reminder`, `audit-migration-drift`, `backup-tables`, `curate-periscope-lessons`                                                                                             |
+| Housekeeping          | `embed-yesterday`, `schwab-reauth-reminder`, `audit-migration-drift`, `backup-tables`, `curate-periscope-lessons`, `cron-watchdog`                                                                            |
 
 ### ML Pipeline (Python)
 
