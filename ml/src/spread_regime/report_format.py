@@ -16,6 +16,7 @@ from src.spread_regime.report_rules import (
     V_LOW,
     V_MIDDLE,
 )
+from src.spread_regime.report_stats import Result
 
 # ── Formatting ──────────────────────────────────────────────────────────────
 
@@ -56,16 +57,58 @@ def md_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> list[str]
     return [*lines, ""]
 
 
+def percent(value: float) -> str:
+    return "n/a" if pd.isna(value) else f"{value:.2f}%"
+
+
+def count(value: int) -> str:
+    return f"{int(value):,}"
+
+
 def win_text(c: Cell) -> str:
     return f"{share(c.wins, c.trades)} of {c.trades}"
 
 
-def cell_values(c: Cell) -> list[str]:
-    """Days, mean, median and win rate; a cell over fewer than 3 days shows its
-    day count only, since its values would be one or two days'."""
-    if 0 < c.days < MIN_TRACKED_DAYS:
-        return [str(c.days), "–", "–", "–"]
-    return [str(c.days), money(c.mean), money(c.median), win_text(c)]
+# ── Too few days ────────────────────────────────────────────────────────────
+
+HIDDEN = "–"  # a table cell over too few days
+HIDDEN_TEXT = f"not shown (under {MIN_TRACKED_DAYS} days)"  # the same, in a line
+
+
+def hidden(*days: int) -> bool:
+    """Whether a value over groups of these day counts stays out of the tracked
+    report: any group of 1 or 2 days, whose values would be those days' own."""
+    return any(0 < n < MIN_TRACKED_DAYS for n in days)
+
+
+def result_days(result: Result) -> tuple[int, ...]:
+    """The day counts a hypothesis result's values rest on: its pairs, or both
+    of its groups."""
+    return (result.n,) if result.paired else (result.n, result.n_b)
+
+
+def cell_values(c: Cell, *, risk: bool = False) -> list[str]:
+    """Days, net mean and median, gross mean, the net % of risk (with `risk`)
+    and the win rate; a cell over fewer than 3 days shows its day count only."""
+    values = [money(c.mean), money(c.median), money(c.gross_mean)]
+    if risk:
+        values.append(percent(c.risk_pct))
+    values.append(win_text(c))
+    if hidden(c.days):
+        values = [HIDDEN] * len(values)
+    return [str(c.days), *values]
+
+
+def day_headers(*, risk: bool = False) -> list[str]:
+    """The headers over `cell_values`."""
+    return [
+        "Days",
+        "Net mean $/day",
+        "Net median $/day",
+        "Gross mean $/day",
+        *([f"Net {RISK_HEADER}"] if risk else []),
+        "Win (definition 3)",
+    ]
 
 
 def select_rows(trades: pd.DataFrame, **match) -> pd.DataFrame:
@@ -88,9 +131,11 @@ def v_label(tercile: str, cuts: tuple[float, float]) -> str:
     }[tercile]
 
 
-DAY_HEADERS = ["Days", "Mean $/day", "Median $/day", "Win (definition 3)"]
+RISK_HEADER = "% of risk/trade"  # of the net P&L, at mid
 WIN_NOTE = (
     "Win is definition 3: a trade's net P&L ≥ 0 at the 14:30 mid exit, over the "
     "traded entries. Mean and median are of the day P&L (the sum of the day's "
-    "three entries, a skipped entry counting $0)."
+    "three entries, a skipped entry counting $0), net of fees unless headed "
+    "gross; gross is before fees. % of risk is the traded entries' mean net P&L "
+    "as a percentage of each trade's max risk (1,000 − credit × 100)."
 )

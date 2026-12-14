@@ -39,12 +39,15 @@ and the run date, no per-day P&L or reading, and no cell over fewer than
 
 Exit codes: 0 ok; 1 a missing or inconsistent input (no file, a column missing,
 a trade day with no day_features row, a skipped row with P&L, a traded row
-without it), found before anything is written; 2 a bad argument.
+without it), or a companion path inside a git work tree that git does not
+ignore (or a git that cannot say), found before anything is written; 2 a bad
+argument.
 """
 
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -143,7 +146,7 @@ def _inconsistencies(trades: pd.DataFrame, day_features: pd.DataFrame) -> list[s
             f"{TRADES_FILE}: trade days with no {FEATURES_FILE} row: {len(orphans)} "
             f"(first {orphans[0]}): run features build"
         )
-    pnl = trades[["pnl_net_mid", "pnl_net_nat"]]
+    pnl = trades[["pnl_net_mid", "pnl_net_nat", "pnl_gross_mid", "pnl_gross_nat"]]
     stray = trades["skipped"] & (pnl != 0).any(axis=1)
     if stray.any():
         problems.append(
@@ -191,9 +194,53 @@ def run_date() -> str:
     return utc_now().astimezone(CHICAGO).date().isoformat()
 
 
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def companion_exposure(path: Path) -> str | None:
+    """Why git could pick up the companion at `path`, or None when it is safe:
+    outside any work tree, or inside one and git-ignored. Git's own ignore
+    rules decide, asked from the nearest folder that exists."""
+    base = path.parent
+    while not base.exists() and base != base.parent:
+        base = base.parent
+    inside = _git(base, "rev-parse", "--is-inside-work-tree")
+    if inside.returncode != 0:
+        if "not a git repository" in inside.stderr:
+            return None
+        return f"git could not say where it is: {inside.stderr.strip()}"
+    if inside.stdout.strip() != "true":
+        return None
+    ignored = _git(base, "check-ignore", "-q", "--", str(path.relative_to(base)))
+    if ignored.returncode == 0:
+        return None
+    if ignored.returncode == 1:
+        return "it is inside a git work tree and not git-ignored"
+    return f"git could not check it: {ignored.stderr.strip()}"
+
+
 def run(data_dir: Path, out_dir: Path) -> int:
     """Write the tracked report, its companion and the plots. Returns the exit
-    code; an input problem stops it before anything is written."""
+    code; an input problem, or a companion git could pick up, stops it before
+    anything is written."""
+    today = run_date()
+    tracked = out_dir / f"{REPORT_STEM}-{today}.md"
+    companion = out_dir / f"{REPORT_STEM}-{today}-days.md"
+    exposure = companion_exposure(companion)
+    if exposure is not None:
+        _log(
+            f"{companion}: {exposure}. The per-day companion must never be "
+            "committed: pick an --out-dir git ignores (docs/tmp/) or one outside "
+            "the repo"
+        )
+        return EXIT_ERROR
     inputs = load_inputs(data_dir)
     if inputs is None:
         return EXIT_ERROR
@@ -202,10 +249,7 @@ def run(data_dir: Path, out_dir: Path) -> int:
     except ValueError as error:
         _log(str(error))
         return EXIT_ERROR
-    today = run_date()
     out_dir.mkdir(parents=True, exist_ok=True)
-    tracked = out_dir / f"{REPORT_STEM}-{today}.md"
-    companion = out_dir / f"{REPORT_STEM}-{today}-days.md"
     tracked.write_text(tracked_report(analysis, today), encoding="utf-8", newline="\n")
     companion.write_text(
         companion_report(analysis, today), encoding="utf-8", newline="\n"

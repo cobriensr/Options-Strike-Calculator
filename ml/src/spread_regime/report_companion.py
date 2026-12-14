@@ -11,6 +11,7 @@ from src.spread_regime import manage
 from src.spread_regime.pricing import EXIT_CLOCK, NAN
 from src.spread_regime.report_analysis import (
     Analysis,
+    day_masks,
     settlement_gap,
 )
 from src.spread_regime.report_format import (
@@ -21,8 +22,6 @@ from src.spread_regime.report_format import (
 )
 from src.spread_regime.report_rules import (
     BUCKET_LABELS,
-    DEEP,
-    G_BUCKETS,
     MISSING,
     OOS_SAMPLE,
     POLICY_LABELS,
@@ -174,22 +173,17 @@ def _day_lists(analysis: Analysis) -> list[str]:
     lines = ["## Day lists", ""]
     for sample in SAMPLES:
         here = days.loc[days["sample"] == sample.name]
-        port_deep = here["port_g_whole_day"] <= PORT_DEEP_NEG
-        g_deep = here["bucket"] == DEEP
-        both = here["g_raw"].notna() & here["port_g_whole_day"].notna()
-        disagree = both & (np.sign(here["g_raw"]) != np.sign(here["port_g_whole_day"]))
-        covered = here.loc[
-            here["bucket"].isin(G_BUCKETS) & here["trailing_bucket"].isin(G_BUCKETS)
-        ]
-        changed = covered.loc[covered["bucket"] != covered["trailing_bucket"]]
+        masks = day_masks(here)
+        changed = here.loc[masks.changed]
         lines += [
             f"### {sample.name}",
             "",
-            f"- G_norm deep negative: {_dates(here.index[g_deep])}",
+            f"- G_norm deep negative: {_dates(here.index[masks.g_deep])}",
             f"- Whole-day G deep (≤ {PORT_DEEP_NEG:g}): "
-            f"{_dates(here.index[port_deep])}",
-            f"- Both: {_dates(here.index[g_deep & port_deep])}",
-            f"- G_raw and whole-day G of opposite sign: {_dates(here.index[disagree])}",
+            f"{_dates(here.index[masks.port_deep])}",
+            f"- Both: {_dates(here.index[masks.g_deep & masks.port_deep])}",
+            "- G_raw and whole-day G of opposite sign: "
+            f"{_dates(here.index[masks.disagree])}",
             f"- G missing: {_dates(here.index[here['bucket'] == MISSING])}",
             "- Bucket changed under the trailing cut: "
             + (

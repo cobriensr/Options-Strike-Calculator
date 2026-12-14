@@ -1,6 +1,14 @@
-"""The spread-regime report's three aggregate plots, in ml/plots/spread-regime/."""
+"""The spread-regime report's three aggregate plots, in ml/plots/spread-regime/.
+
+Like the tracked report they are public, so a group of fewer than
+`MIN_TRACKED_DAYS` days is left out: its line, box or bars would draw one or
+two days' own values.
+"""
 
 from __future__ import annotations
+
+import math
+from collections.abc import Sequence
 
 import matplotlib
 
@@ -15,12 +23,15 @@ from src.spread_regime.pricing import EXIT_CLOCK
 from src.spread_regime.report_analysis import Analysis
 from src.spread_regime.report_rules import (
     BUCKET_LABELS,
+    CUMULATIVE_PLOT,
     DEEP,
+    DISTRIBUTION_PLOT,
     G_BUCKETS,
     MILD,
-    PLOT_FILES,
+    MIN_TRACKED_DAYS,
     POSITIVE,
     SAMPLES,
+    SETTLEMENT_PLOT,
     STRUCTURE_LABELS,
     Sample,
     col,
@@ -90,6 +101,19 @@ def _sample_days(days: pd.DataFrame, sample: Sample) -> pd.DataFrame:
     return days.loc[days["sample"] == sample.name].sort_index()
 
 
+def drawn(days: int) -> bool:
+    """Whether a group of `days` days is drawn: from 3 days up."""
+    return days >= MIN_TRACKED_DAYS
+
+
+def bars_drawn(means: Sequence[float], days: Sequence[int]) -> np.ndarray:
+    """Which bars to draw: a group with a mean, over enough days. An empty
+    group has no mean, and draws no bar rather than one at 0."""
+    return np.array(
+        [drawn(n) and not math.isnan(mean) for mean, n in zip(means, days)], dtype=bool
+    )
+
+
 def _plot_cumulative(days: pd.DataFrame) -> None:
     fig, axes = plt.subplots(
         2, 3, figsize=(17, 9), sharey="row", constrained_layout=True, squeeze=False
@@ -102,6 +126,8 @@ def _plot_cumulative(days: pd.DataFrame) -> None:
             pnl = here[col(structure, HOLD_1430)].to_numpy(dtype=float)
             for bucket in G_BUCKETS:
                 mask = (here["bucket"] == bucket).to_numpy()
+                if not drawn(int(mask.sum())):
+                    continue
                 ax.step(
                     x,
                     np.cumsum(np.where(mask, pnl, 0.0)),
@@ -125,9 +151,10 @@ def _plot_cumulative(days: pd.DataFrame) -> None:
             )
             ax.legend(fontsize=8, loc="best")
     fig.suptitle(
-        "Cumulative day P&L by G bucket (each bucket accumulates on its own days)"
+        "Cumulative day P&L by G bucket (each bucket accumulates on its own days; "
+        f"a bucket under {MIN_TRACKED_DAYS} days is left out)"
     )
-    save(fig, PLOT_FILES[0])
+    save(fig, CUMULATIVE_PLOT)
 
 
 def _plot_distribution(days: pd.DataFrame) -> None:
@@ -142,7 +169,9 @@ def _plot_distribution(days: pd.DataFrame) -> None:
                 (bucket, here.loc[here["bucket"] == bucket, col(structure, HOLD_1430)])
                 for bucket in G_BUCKETS
             ]
-            groups = [(bucket, values) for bucket, values in groups if len(values)]
+            groups = [
+                (bucket, values) for bucket, values in groups if drawn(len(values))
+            ]
             if groups:
                 box = ax.boxplot(
                     [values.to_numpy(dtype=float) for _, values in groups],
@@ -171,9 +200,9 @@ def _plot_distribution(days: pd.DataFrame) -> None:
             )
     fig.suptitle(
         "Day P&L by G bucket (box: quartiles; line: median; triangle: mean; "
-        "circles: tails)"
+        f"circles: tails; a bucket under {MIN_TRACKED_DAYS} days is left out)"
     )
-    save(fig, PLOT_FILES[1])
+    save(fig, DISTRIBUTION_PLOT)
 
 
 def _plot_hold_vs_settlement(days: pd.DataFrame) -> None:
@@ -186,27 +215,27 @@ def _plot_hold_vs_settlement(days: pd.DataFrame) -> None:
         here = _sample_days(days, sample)
         for c, structure in enumerate(STRUCTURES):
             ax = axes[r, c]
-            hold, settle, labels = [], [], []
+            hold, settle, labels, sizes = [], [], [], []
             for bucket in groups:
                 rows = here if bucket is None else here.loc[here["bucket"] == bucket]
                 hold.append(mean_or_nan(rows[col(structure, HOLD_1430)]))
                 settle.append(mean_or_nan(rows[col(structure, SETTLEMENT)]))
+                sizes.append(len(rows))
                 name = "all days" if bucket is None else BUCKET_LABELS[bucket]
-                labels.append(f"{name}\nn={len(rows)}")
-            ax.bar(
-                x - 0.2,
-                np.nan_to_num(hold),
-                0.4,
-                color=HOLD_COLOR,
-                label=f"{EXIT_CLOCK} exit (mid, net)",
-            )
-            ax.bar(
-                x + 0.2,
-                np.nan_to_num(settle),
-                0.4,
-                color=SETTLE_COLOR,
-                label="settlement (intrinsic, no exit fee)",
-            )
+                shown = "" if drawn(len(rows)) else " (not drawn)"
+                labels.append(f"{name}\nn={len(rows)}{shown}")
+            for offset, means, color, label in (
+                (-0.2, hold, HOLD_COLOR, f"{EXIT_CLOCK} exit (mid, net)"),
+                (0.2, settle, SETTLE_COLOR, "settlement (intrinsic, no exit fee)"),
+            ):
+                keep = bars_drawn(means, sizes)
+                ax.bar(
+                    x[keep] + offset,
+                    np.asarray(means)[keep],
+                    0.4,
+                    color=color,
+                    label=label,
+                )
             ax.axhline(0.0, color="#777", linewidth=0.8)
             ax.set_xticks(x, labels)
             ax.set(
@@ -215,4 +244,4 @@ def _plot_hold_vs_settlement(days: pd.DataFrame) -> None:
             )
             ax.legend(fontsize=8, loc="best")
     fig.suptitle(f"Mean day P&L: the {EXIT_CLOCK} exit against settlement, by G bucket")
-    save(fig, PLOT_FILES[2])
+    save(fig, SETTLEMENT_PLOT)

@@ -12,10 +12,14 @@ import pytest
 from scipy import stats
 from spread_regime_report_fixtures import (
     CALL,
+    CALL_GROSS,
     CONDOR,
+    CONDOR_GROSS,
     NAN,
     PUT,
+    PUT_GROSS,
     PUT_H3,
+    PUT_H3_GROSS,
     days_frame,
 )
 from statsmodels.stats.power import tt_ind_solve_power, tt_solve_power
@@ -174,9 +178,34 @@ def test_ranks_disagree_when_the_mean_and_the_rank_test_point_apart(
     diff, p, claimed, expected
 ):
     result = report_stats.Result(
-        "H1a", False, 12, 30, 0, NAN, NAN, diff, p, None, NAN, NAN, NAN
+        "H1a", False, 12, 30, 0, NAN, NAN, diff, NAN, p, None, NAN, NAN, NAN
     )
     assert report_stats.ranks_disagree(result, claimed) is expected
+
+
+@pytest.mark.parametrize(
+    ("interval", "p", "claimed", "expected"),
+    [
+        ((10.0, 300.0), 0.41, 1, True),  # clear of 0 on the claimed side
+        ((10.0, 300.0), 0.05, 1, True),  # p of 0.05 does not reject
+        ((10.0, 300.0), 0.049, 1, False),  # the ranks reject too: they agree
+        ((-5.0, 300.0), 0.41, 1, False),  # the interval spans 0
+        ((0.0, 300.0), 0.41, 1, False),  # touching 0 is not clear of it
+        ((10.0, 300.0), 0.41, -1, False),  # clear of 0 on the other side
+        ((-300.0, -10.0), 0.41, -1, True),
+        ((-300.0, 0.0), 0.41, -1, False),
+        ((-300.0, -10.0), 0.41, 1, False),
+        (None, 0.41, 1, False),  # under 10 days: no interval
+        ((10.0, 300.0), NAN, 1, False),  # no rank test
+    ],
+)
+def test_interval_without_ranks_when_the_interval_clears_zero_but_ranks_do_not(
+    interval, p, claimed, expected
+):
+    result = report_stats.Result(
+        "H3", True, 30, 0, 0, NAN, NAN, 50.0, NAN, p, interval, 50.0, NAN, NAN
+    )
+    assert report_stats.interval_without_ranks(result, claimed) is expected
 
 
 # ── Benjamini-Hochberg ──────────────────────────────────────────────────────
@@ -260,6 +289,34 @@ def test_the_directions_are_the_briefs():
     }
     signs = {key: h.claimed_sign for key, h in report_stats.HYPOTHESES.items()}
     assert signs == {"H1a": -1, "H1b": -1, "H2": 1, "H3": 1}
+
+
+def test_the_gross_difference_compares_the_same_groups_before_fees():
+    # Each gross column is its net one plus a fee that differs by group, so a
+    # gross difference built from the wrong groups or the net columns shows.
+    frame = h1a(-300.0)
+    deep = frame["bucket"] == report_rules.DEEP
+    frame[PUT_GROSS] = frame[PUT] + np.where(deep, 15.6, 5.2)
+    found = report_stats.evaluate("H1a", frame)
+    assert found.gross_diff == pytest.approx(found.diff + 15.6 - 5.2)
+
+    frame = h1b(-100.0, 40.0)
+    frame[PUT_GROSS] = frame[PUT] + 15.6
+    frame[CALL_GROSS] = frame[CALL] + 5.2
+    found = report_stats.evaluate("H1b", frame)
+    assert found.gross_diff == pytest.approx(found.diff + 10.4)
+
+    frame = h2(100.0, -100.0)
+    positive = frame["bucket"] == report_rules.POSITIVE
+    frame[CONDOR_GROSS] = frame[CONDOR] + np.where(positive, 10.4, 0.0)
+    found = report_stats.evaluate("H2", frame)
+    assert found.gross_diff == pytest.approx(found.diff + 10.4)
+
+    frame = h3(20.0)
+    frame[PUT_GROSS] = frame[PUT] + 15.6
+    frame[PUT_H3_GROSS] = frame[PUT_H3] + 5.2
+    found = report_stats.evaluate("H3", frame)
+    assert found.gross_diff == pytest.approx(found.diff - 10.4)
 
 
 def test_h1a_and_h2_compare_the_right_groups():

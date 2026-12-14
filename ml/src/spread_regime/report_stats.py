@@ -141,6 +141,7 @@ class Hypothesis:
     a_label: str
     b_label: str
     effect: str  # what the mean difference measures, in words
+    paired: bool  # A and B on the same dates (Wilcoxon), or two groups of days
 
 
 HYPOTHESES = {
@@ -153,6 +154,7 @@ HYPOTHESES = {
         "deep negative",
         "other days",
         "mean put-spread day P&L on deep-negative days minus the other days'",
+        False,
     ),
     "H1b": Hypothesis(
         "H1b",
@@ -163,6 +165,7 @@ HYPOTHESES = {
         "put spread",
         "call spread",
         "mean of put minus call day P&L on deep-negative days",
+        True,
     ),
     "H2": Hypothesis(
         "H2",
@@ -173,6 +176,7 @@ HYPOTHESES = {
         "positive",
         "negative",
         "mean condor day P&L on positive days minus negative days'",
+        False,
     ),
     "H3": Hypothesis(
         "H3",
@@ -183,6 +187,7 @@ HYPOTHESES = {
         "managed",
         "held",
         "mean of managed minus held put-spread day P&L on the days H3 fired",
+        True,
     ),
 }
 
@@ -197,6 +202,7 @@ class Result:
     mean_a: float
     mean_b: float
     diff: float  # mean(A) - mean(B); paired: the mean difference
+    gross_diff: float  # the same on the gross day P&L, before fees; untested
     p: float
     interval: tuple[float, float] | None
     centre: float  # the mean of the resampled differences; NaN with no interval
@@ -224,30 +230,53 @@ def ranks_disagree(result: Result, claimed_sign: int) -> bool:
     return bool(np.sign(result.diff) == claimed_sign) != bool(result.p < 0.5)
 
 
+def interval_without_ranks(result: Result, claimed_sign: int) -> bool:
+    """Whether the 90% interval lies wholly on the claimed side of 0 while the
+    one-sided rank test does not reject (p >= 0.05). Then a few large days carry
+    the mean, which the interval resamples, while the typical day, which the
+    rank test weighs, does not differ."""
+    if result.interval is None or math.isnan(result.p):
+        return False
+    low, high = result.interval
+    clear = low > 0 if claimed_sign > 0 else high < 0
+    return clear and result.p >= ALPHA
+
+
 def evaluate(key: str, days: pd.DataFrame) -> Result:
     """One hypothesis on one sample's day frame (one row per date, its G
-    `bucket`, the day P&L columns and `h3_fired`). Missing-G days never count."""
+    `bucket`, the net and gross day P&L columns and `h3_fired`). Missing-G days
+    never count. The test reads mid, net; the gross difference is beside it."""
     hypothesis = HYPOTHESES[key]
     days = days.loc[days["bucket"] != MISSING].sort_index()
-    put = days[col("put_spread", HOLD_1430)]
+    a, b = _groups(key, days, "mid")
+    gross_a, gross_b = _groups(key, days, "gross")
+    if hypothesis.paired:
+        return _paired(hypothesis, a, b, mean_or_nan(gross_a - gross_b))
+    return _unpaired(hypothesis, a, b, mean_or_nan(gross_a) - mean_or_nan(gross_b))
+
+
+def _groups(key: str, days: pd.DataFrame, pricing: str) -> tuple[pd.Series, pd.Series]:
+    """Group A and group B of one hypothesis, from the day P&L at `pricing`
+    ("mid" net, or "gross"). A paired hypothesis's groups share their dates."""
+    put = days[col("put_spread", HOLD_1430, pricing)]
     if key == "H1a":
         deep = days["bucket"] == DEEP
-        return _unpaired(hypothesis, put[deep], put[~deep])
+        return put[deep], put[~deep]
     if key == "H1b":
         deep = days["bucket"] == DEEP
-        return _paired(
-            hypothesis, put[deep], days.loc[deep, col("call_spread", HOLD_1430)]
-        )
+        return put[deep], days.loc[deep, col("call_spread", HOLD_1430, pricing)]
     if key == "H2":
-        condor = days[col("condor", HOLD_1430)]
+        condor = days[col("condor", HOLD_1430, pricing)]
         positive = days["bucket"] == POSITIVE
-        return _unpaired(hypothesis, condor[positive], condor[~positive])
+        return condor[positive], condor[~positive]
     fired = days["h3_fired"].astype(bool)
-    managed = days.loc[fired, col("put_spread", manage.H3_MANAGED)]
-    return _paired(hypothesis, managed, put[fired])
+    managed = days.loc[fired, col("put_spread", manage.H3_MANAGED, pricing)]
+    return managed, put[fired]
 
 
-def _unpaired(hypothesis: Hypothesis, a: pd.Series, b: pd.Series) -> Result:
+def _unpaired(
+    hypothesis: Hypothesis, a: pd.Series, b: pd.Series, gross_diff: float
+) -> Result:
     p = NAN
     if len(a) and len(b):
         p = float(stats.mannwhitneyu(a, b, alternative=hypothesis.alternative).pvalue)
@@ -261,6 +290,7 @@ def _unpaired(hypothesis: Hypothesis, a: pd.Series, b: pd.Series) -> Result:
         mean_or_nan(a),
         mean_or_nan(b),
         mean_or_nan(a) - mean_or_nan(b),
+        gross_diff,
         p,
         interval,
         centre,
@@ -269,7 +299,9 @@ def _unpaired(hypothesis: Hypothesis, a: pd.Series, b: pd.Series) -> Result:
     )
 
 
-def _paired(hypothesis: Hypothesis, a: pd.Series, b: pd.Series) -> Result:
+def _paired(
+    hypothesis: Hypothesis, a: pd.Series, b: pd.Series, gross_diff: float
+) -> Result:
     diff = a - b
     diff = diff.mask(diff.abs() <= ZERO_TOLERANCE, 0.0)
     zeros = int((diff == 0).sum())
@@ -290,6 +322,7 @@ def _paired(hypothesis: Hypothesis, a: pd.Series, b: pd.Series) -> Result:
         mean_or_nan(a),
         mean_or_nan(b),
         mean_or_nan(diff),
+        gross_diff,
         p,
         interval,
         centre,

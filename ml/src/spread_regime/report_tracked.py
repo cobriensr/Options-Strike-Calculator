@@ -2,8 +2,9 @@
 setup and the hypotheses, then the descriptive sections and the notes.
 
 Aggregates only: the repo is public. No date but the sample bounds and the run
-date, no per-day P&L or reading, and no cell over fewer than `MIN_TRACKED_DAYS`
-days.
+date, no per-day P&L or reading, and no value over a group of fewer than
+`MIN_TRACKED_DAYS` days: not in a descriptive cell, a hypothesis's table cell,
+group mean, sensitivity, bootstrap or ranks line, nor in a plot.
 """
 
 from __future__ import annotations
@@ -18,11 +19,16 @@ from src.spread_regime.report_analysis import (
     cell,
 )
 from src.spread_regime.report_format import (
+    HIDDEN,
+    HIDDEN_TEXT,
     dollars,
     format_interval,
+    hidden,
     md_table,
     money,
+    percent,
     pvalue,
+    result_days,
     select_rows,
     share,
 )
@@ -33,6 +39,7 @@ from src.spread_regime.report_rules import (
     G_BUCKETS,
     INTERVAL_PCT,
     IS_SAMPLE,
+    MIN_TRACKED_DAYS,
     MISSING,
     OOS_SAMPLE,
     PLOT_FILES,
@@ -49,6 +56,7 @@ from src.spread_regime.report_sections import descriptive_sections
 from src.spread_regime.report_stats import (
     HYPOTHESES,
     Result,
+    interval_without_ranks,
     ranks_disagree,
 )
 from src.spread_regime.simulate import (
@@ -102,15 +110,17 @@ def _plain_language(analysis: Analysis) -> list[str]:
         "at 08:50) separate the days that paid from the days that gave it back?",
         "",
         f"Out of sample ({oos.start} to {oos.end}, {n_oos} days), held to "
-        f"{EXIT_CLOCK} at mid, net of fees:",
+        f"{EXIT_CLOCK} at mid (net is after fees, gross before them):",
         "",
     ]
     for structure in STRUCTURES:
         c = _headline(analysis, oos, structure)
         lines.append(
             f"- the {STRUCTURE_LABELS[structure]} averaged {dollars(c.mean)} a day "
-            f"(median {dollars(c.median)}); {share(c.wins, c.trades)} of its "
-            f"{c.trades} trades were wins (net ≥ 0)."
+            f"net, {dollars(c.gross_mean)} gross (net median {dollars(c.median)}); "
+            f"its mean trade netted {percent(c.risk_pct)} of its max risk, and "
+            f"{share(c.wins, c.trades)} of its {c.trades} trades were wins "
+            "(net ≥ 0)."
         )
     lines += ["", "The four regime hypotheses, one-sided, judged out of sample:", ""]
     for key, hypothesis in HYPOTHESES.items():
@@ -118,23 +128,36 @@ def _plain_language(analysis: Analysis) -> list[str]:
         is_result = analysis.results[(IS_SAMPLE.name, key)]
         line = (
             f"- **{key}**: {hypothesis.claim}. Out of sample the {hypothesis.effect} "
-            f"was {dollars(oos_result.diff)} (one-sided p {pvalue(oos_result.p)}, "
-            f"BH q {pvalue(analysis.q[key])}); in sample it was "
-            f"{dollars(is_result.diff)} (p {pvalue(is_result.p)}). Verdict: "
-            f"**{analysis.verdicts[key]}**."
+            f"was {_dollars(oos_result, oos_result.diff)} net (one-sided p "
+            f"{pvalue(oos_result.p)}, BH q {pvalue(analysis.q[key])}); in sample it "
+            f"was {_dollars(is_result, is_result.diff)} (p {pvalue(is_result.p)}). "
+            f"Verdict: **{analysis.verdicts[key]}**."
         )
+        results = {
+            sample.name: analysis.results[(sample.name, key)] for sample in SAMPLES
+        }
         split = [
-            f"{sample.name} (p {pvalue(analysis.results[(sample.name, key)].p)})"
-            for sample in SAMPLES
-            if ranks_disagree(
-                analysis.results[(sample.name, key)], hypothesis.claimed_sign
-            )
+            f"{name} (p {pvalue(r.p)})"
+            for name, r in results.items()
+            if ranks_disagree(r, hypothesis.claimed_sign)
         ]
         if split:
             line += (
                 " Its mean and its rank test point opposite ways in "
                 + " and ".join(split)
                 + ": a few large days set the mean."
+            )
+        carried = [
+            f"{name} (p {pvalue(r.p)})"
+            for name, r in results.items()
+            if interval_without_ranks(r, hypothesis.claimed_sign)
+        ]
+        if carried:
+            line += (
+                f" Its {INTERVAL_PCT:g}% interval clears 0 on the claimed side in "
+                + " and ".join(carried)
+                + ", but its rank test does not reject: a few large days carry the "
+                "mean, while the typical day doesn't differ."
             )
         lines.append(line)
     lines += [
@@ -228,6 +251,16 @@ def _setup(analysis: Analysis) -> list[str]:
                     f"${8 * FEE_PER_CONTRACT:.2f} a condor held to {EXIT_CLOCK}; "
                     "no exit fee at settlement",
                 ],
+                [
+                    "Gross and net",
+                    "gross = (credit − debit) × 100; net = gross − fees. The tests "
+                    "and the verdicts read net; the tables show gross beside it",
+                ],
+                [
+                    "% of max risk",
+                    "a trade's net P&L over its max risk, 1,000 − credit × 100 at "
+                    "mid, averaged over the traded entries",
+                ],
                 ["Day unit", "the sum of the 3 entries; a skipped entry is $0"],
                 *[
                     [
@@ -317,13 +350,15 @@ def _hypotheses(analysis: Analysis) -> list[str]:
                 hypothesis.claim,
                 f"{hypothesis.test}, {hypothesis.alternative}",
                 _sizes(out),
-                money(out.diff),
+                _money(out, out.diff),
+                _money(out, out.gross_diff),
                 format_interval(out.interval),
                 pvalue(out.p),
                 pvalue(analysis.q[key]),
                 "pass" if analysis.passes[key] else "fail",
                 _sizes(ins),
-                money(ins.diff),
+                _money(ins, ins.diff),
+                _money(ins, ins.gross_diff),
                 format_interval(ins.interval),
                 pvalue(ins.p),
                 analysis.verdicts[key],
@@ -337,7 +372,10 @@ def _hypotheses(analysis: Analysis) -> list[str]:
         "difference = mean(A) − mean(B) in $/day (paired: the mean per-day "
         f"difference); the interval is a {INTERVAL_PCT:g}% circular-block bootstrap "
         f"({RESAMPLES:,} resamples, {BLOCK_DAYS}-day blocks, seed {SEED}). "
-        f"BH runs over the four OOS p-values at q = {BH_Q:.2f}; IS shows raw p only.",
+        f"BH runs over the four OOS p-values at q = {BH_Q:.2f}; IS shows raw p only. "
+        "The gross columns are the same difference before fees, untested: the "
+        "tests, the intervals and the verdicts read net. A value over a group of "
+        f"fewer than {MIN_TRACKED_DAYS} days shows as {HIDDEN}.",
         "",
         *md_table(
             [
@@ -345,29 +383,34 @@ def _hypotheses(analysis: Analysis) -> list[str]:
                 "Claim",
                 "Test (one-sided)",
                 "OOS days",
-                "OOS mean diff $/day",
+                "OOS net mean diff $/day",
+                "OOS gross mean diff $/day (untested)",
                 "OOS 90% interval",
                 "OOS p",
                 "OOS q (BH)",
                 f"BH q ≤ {BH_Q:.2f}",
                 "IS days",
-                "IS mean diff $/day",
+                "IS net mean diff $/day",
+                "IS gross mean diff $/day (untested)",
                 "IS 90% interval",
                 "IS p",
                 "Verdict",
             ],
             rows,
         ),
-        "Group means ($/day), A against B:",
+        "Group means ($/day, net), A against B:",
         "",
     ]
     for key, hypothesis in HYPOTHESES.items():
         parts = []
         for sample in SAMPLES:
             r = analysis.results[(sample.name, key)]
+            n_b = r.n if r.paired else r.n_b
+            mean_a = HIDDEN_TEXT if hidden(r.n) else money(r.mean_a)
+            mean_b = HIDDEN_TEXT if hidden(n_b) else money(r.mean_b)
             parts.append(
-                f"{sample.name} {hypothesis.a_label} {money(r.mean_a)}, "
-                f"{hypothesis.b_label} {money(r.mean_b)}"
+                f"{sample.name} {hypothesis.a_label} {mean_a}, "
+                f"{hypothesis.b_label} {mean_b}"
             )
         lines.append(f"- {key}: " + "; ".join(parts) + ".")
     lines += ["", "Sensitivity (approximate), out of sample:", ""]
@@ -379,6 +422,9 @@ def _hypotheses(analysis: Analysis) -> list[str]:
         else:
             basis = "a two-sample t with the pooled SD of the two groups,"
             size = f"{r.n} against {r.n_b} days"
+        if hidden(*result_days(r)):
+            lines.append(f"- {key}: with {size}, {HIDDEN_TEXT}.")
+            continue
         lines.append(
             f"- {key}: with {size}, the smallest difference in mean day P&L "
             f"detectable at one-sided α = {ALPHA:.2f} and {POWER:.0%} power is about "
@@ -392,8 +438,8 @@ def _hypotheses(analysis: Analysis) -> list[str]:
         + "; ".join(
             f"{key} {sample.name} {analysis.results[(sample.name, key)].n_zero} of "
             f"{analysis.results[(sample.name, key)].n}"
-            for key in HYPOTHESES
-            if HYPOTHESES[key].test.startswith("Wilcoxon")
+            for key, hypothesis in HYPOTHESES.items()
+            if hypothesis.paired
             for sample in SAMPLES
         )
         + ". Under H3 a day whose put entries all skipped before the fire differs "
@@ -433,40 +479,76 @@ def _bootstrap_check(analysis: Analysis) -> list[str]:
             r = analysis.results[(sample.name, key)]
             centre = "no interval" if r.interval is None else money(r.centre)
             parts.append(
-                f"{sample.name} mean difference {money(r.diff)}, centre {centre}"
+                f"{sample.name} mean difference {_text(r, r.diff)}, centre {centre}"
             )
         lines.append(f"- {key}: " + "; ".join(parts) + ".")
     return [*lines, ""]
 
 
 def _means_and_ranks(analysis: Analysis) -> list[str]:
-    """The samples where a mean difference and its rank test point opposite ways."""
-    split = []
+    """Where a mean difference and its rank test part ways: they point opposite
+    ways, or the interval clears 0 on the claimed side while the ranks do not
+    reject."""
+    split, carried = [], []
     for key, hypothesis in HYPOTHESES.items():
         for sample in SAMPLES:
             r = analysis.results[(sample.name, key)]
             if ranks_disagree(r, hypothesis.claimed_sign):
                 split.append(
-                    f"{key} {sample.name} (mean difference {money(r.diff)}, "
+                    f"{key} {sample.name} (mean difference {_text(r, r.diff)}, "
                     f"one-sided p {pvalue(r.p)})"
                 )
-    if not split:
-        return ["Every mean difference points the same way as its rank test.", ""]
-    return [
-        "Means and ranks point opposite ways on "
-        + "; ".join(split)
-        + ". There the mean has the claimed sign while the one-sided rank test "
-        "leans the other way (p > 0.5), or the reverse: a few large days set the "
-        "mean, while the rank test weighs every day alike. The verdict reads the "
-        "means' signs, as the rule fixes it.",
-        "",
-    ]
+            if interval_without_ranks(r, hypothesis.claimed_sign):
+                carried.append(
+                    f"{key} {sample.name} ({INTERVAL_PCT:g}% interval "
+                    f"{format_interval(r.interval)}, one-sided p {pvalue(r.p)})"
+                )
+    if split:
+        lines = [
+            "Means and ranks point opposite ways on "
+            + "; ".join(split)
+            + ". There the mean has the claimed sign while the one-sided rank test "
+            "leans the other way (p > 0.5), or the reverse: a few large days set "
+            "the mean, while the rank test weighs every day alike. The verdict "
+            "reads the means' signs, as the rule fixes it.",
+            "",
+        ]
+    else:
+        lines = ["Every mean difference points the same way as its rank test.", ""]
+    if carried:
+        lines += [
+            "The interval clears 0 while the ranks do not reject on "
+            + "; ".join(carried)
+            + f". There the whole {INTERVAL_PCT:g}% interval lies on the claimed "
+            f"side of 0, yet the one-sided rank test's p is {ALPHA:.2f} or more: "
+            "the mean is carried by a few large days, while the typical day "
+            "doesn't differ. The interval resamples the mean, which those days "
+            "move; the rank test weighs every day alike. It is not a test, and BH "
+            "and the verdict do not read it.",
+            "",
+        ]
+    return lines
 
 
 def _sizes(result: Result) -> str:
     if result.paired:
         return f"{result.n} pairs ({result.n_zero} zero)"
     return f"{result.n} vs {result.n_b}"
+
+
+def _money(result: Result, value: float) -> str:
+    """A table cell for one of `result`'s values, hidden over too few days."""
+    return HIDDEN if hidden(*result_days(result)) else money(value)
+
+
+def _text(result: Result, value: float) -> str:
+    """The same in a line of text, as a number."""
+    return HIDDEN_TEXT if hidden(*result_days(result)) else money(value)
+
+
+def _dollars(result: Result, value: float) -> str:
+    """The same in a line of text, in dollars."""
+    return HIDDEN_TEXT if hidden(*result_days(result)) else dollars(value)
 
 
 def _h3_fires(analysis: Analysis) -> list[str]:
@@ -514,7 +596,9 @@ def _notes() -> list[str]:
         "",
         "- Plots, in `ml/plots/spread-regime/`: "
         + ", ".join(f"`{name}`" for name in PLOT_FILES)
-        + ". They draw lines and distributions over days, with no per-day labels.",
+        + ". They draw lines and distributions over days, with no per-day labels, "
+        f"and leave out any group of fewer than {MIN_TRACKED_DAYS} days; a group "
+        "with no days draws no bar.",
         "- The plots mirror the dark rcParams and `save()` of `ml/src/visualize.py` "
         "rather than import it: from `ml/` its bare `from utils import ...` fails, "
         "and it pulls in that module's database loaders.",

@@ -10,9 +10,13 @@ rulings folded in.
               was simulated; a manifest day in a range with no trades is listed
               as excluded, with its reason.
   Day P&L     per (date, structure, exit_policy) the sum of `pnl_net_mid` over
-              the three entries (`pnl_net_nat` for the cost check); a skipped
-              entry carries $0. Every hypothesis reads hold_1430 at mid, net; H3
-              pairs h3_managed against hold_1430.
+              the three entries (`pnl_net_nat` for the cost check, `pnl_gross_mid`
+              for gross); a skipped entry carries $0. Every hypothesis reads
+              hold_1430 at mid, net; H3 pairs h3_managed against hold_1430. The
+              hypothesis table's gross mean difference compares the same groups
+              before fees and is not tested.
+  % of risk   a trade's `pnl_pct_risk_mid` (net over its max risk), averaged
+              over the traded entries; a skip is no trade.
   G bucket    positive: g_norm > 0; deep negative: g_norm <= the cut, the 12th
               percentile (numpy `linear`) of the IS days' non-null g_norm, frozen;
               mild negative: in between; missing: g_norm null, counted and kept out
@@ -56,11 +60,10 @@ from src.spread_regime.simulate import (
 )
 
 # The three plots: report_plots.py writes them, the tracked notes name them.
-PLOT_FILES = (
-    "cumulative-day-pnl-by-g-bucket.png",
-    "day-pnl-distribution-by-g-bucket.png",
-    "hold-1430-vs-settlement.png",
-)
+CUMULATIVE_PLOT = "cumulative-day-pnl-by-g-bucket.png"
+DISTRIBUTION_PLOT = "day-pnl-distribution-by-g-bucket.png"
+SETTLEMENT_PLOT = "hold-1430-vs-settlement.png"
+PLOT_FILES = (CUMULATIVE_PLOT, DISTRIBUTION_PLOT, SETTLEMENT_PLOT)
 
 # ── Samples ─────────────────────────────────────────────────────────────────
 
@@ -162,8 +165,12 @@ TRADE_READ_COLUMNS = [
     "debit_mid",
     "debit_nat",
     "fees",
+    "pnl_gross_mid",
+    "pnl_gross_nat",
     "pnl_net_mid",
     "pnl_net_nat",
+    "pnl_pct_risk_mid",
+    "pnl_pct_risk_nat",
     "pnl_net_mid_unaligned",
     "mae_mid",
     "clipped_mid",
@@ -176,6 +183,17 @@ TRADE_READ_COLUMNS = [
     "call_stopped",
     "h3_fire_time",
     "h3_fire_reason",
+    # The data-quality counts (section 14).
+    "exit_stale_legs",
+    "entry_unshifted_legs",
+    "exit_unshifted_legs",
+    "entry_large_shift_legs",
+    "exit_large_shift_legs",
+    "marked_minutes",
+    "unmarked_minutes",
+    "mark_unshifted_legs",
+    "put_old_delta_drops",
+    "call_old_delta_drops",
 ]
 DAY_READ_COLUMNS = [
     "date",
@@ -193,5 +211,6 @@ DAY_READ_COLUMNS = [
 
 
 def col(structure: str, policy: str, pricing: str = "mid") -> str:
-    """A day-frame column: one structure's day P&L under one policy and pricing."""
+    """A day-frame column: one structure's day P&L under one policy, at "mid" or
+    "nat" net, or "gross" (mid, before fees)."""
     return f"{pricing}:{structure}:{policy}"

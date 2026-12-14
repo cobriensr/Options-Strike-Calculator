@@ -1,4 +1,4 @@
-"""The tracked spread-regime report's descriptive sections 1-13 (no tests).
+"""The tracked spread-regime report's descriptive sections 1-14 (no tests).
 
 Aggregates only, like the rest of the tracked report.
 """
@@ -8,19 +8,32 @@ from __future__ import annotations
 import pandas as pd
 
 from src.spread_regime import manage
-from src.spread_regime.pricing import EXIT_CLOCK, POINT_DOLLARS, WIDTH
+from src.spread_regime.pricing import (
+    EXIT_CLOCK,
+    LARGE_SHIFT_POINTS,
+    POINT_DOLLARS,
+    STALE_MINUTES,
+    WIDTH,
+)
 from src.spread_regime.report_analysis import (
     Analysis,
     alignment_summary,
     cell,
+    day_masks,
+    entry_quality,
+    exit_quality,
     port_summary,
     settlement_gap,
 )
 from src.spread_regime.report_format import (
-    DAY_HEADERS,
+    HIDDEN,
+    RISK_HEADER,
     WIN_NOTE,
     cell_values,
+    count,
+    day_headers,
     dollars,
+    hidden,
     md_table,
     money,
     select_rows,
@@ -56,13 +69,13 @@ from src.spread_regime.simulate import (
 
 
 def descriptive_sections(analysis: Analysis) -> list[str]:
-    """The tracked report's "Descriptive sections" heading and sections 1-13."""
+    """The tracked report's "Descriptive sections" heading and sections 1-14."""
     lines = [
         "## Descriptive sections",
         "",
         "Every section below is descriptive, no test. " + WIN_NOTE + " A cell over "
-        f"fewer than {MIN_TRACKED_DAYS} days shows its day count only (–), since its "
-        "values would be one or two days' own.",
+        f"fewer than {MIN_TRACKED_DAYS} days shows its day count only ({HIDDEN}), "
+        "since its values would be one or two days' own.",
         "",
     ]
     for section in (
@@ -79,6 +92,7 @@ def descriptive_sections(analysis: Analysis) -> list[str]:
         _trailing,
         _port,
         _settlement_gap,
+        _data_quality,
     ):
         lines += section(analysis)
     return lines
@@ -93,7 +107,7 @@ def _by_entry_and_bucket(analysis: Analysis) -> list[str]:
     lines = _section(
         1,
         "Each structure × entry time × G bucket",
-        f'Held to {EXIT_CLOCK} at mid, net. "All three" is the day P&L.',
+        f'Held to {EXIT_CLOCK} at mid. "All three" is the day P&L.',
     )
     for sample in SAMPLES:
         rows = []
@@ -104,16 +118,18 @@ def _by_entry_and_bucket(analysis: Analysis) -> list[str]:
                     match = {"structure": structure, "bucket": bucket}
                     if entry is not None:
                         match["entry"] = entry
+                    c = cell(select_rows(here, **match))
                     rows.append(
                         [
                             STRUCTURE_LABELS[structure],
                             entry or "all three",
                             BUCKET_LABELS[bucket],
-                            *cell_values(cell(select_rows(here, **match))),
+                            *cell_values(c, risk=True),
                         ]
                     )
         lines += [f"{sample.name} ({sample.start} to {sample.end}):", ""]
-        lines += md_table(["Structure", "Entry", "G bucket", *DAY_HEADERS], rows)
+        headers = ["Structure", "Entry", "G bucket", *day_headers(risk=True)]
+        lines += md_table(headers, rows)
     return lines
 
 
@@ -123,7 +139,7 @@ def _by_v_tercile(analysis: Analysis) -> list[str]:
         2,
         "VIX1D open terciles",
         f"Cuts from the IS days, frozen: {low:.2f} and {high:.2f}. Day P&L held "
-        f"to {EXIT_CLOCK} at mid, net.",
+        f"to {EXIT_CLOCK} at mid.",
     )
     rows = []
     for sample in SAMPLES:
@@ -141,7 +157,7 @@ def _by_v_tercile(analysis: Analysis) -> list[str]:
                         *cell_values(c),
                     ]
                 )
-    return lines + md_table(["Sample", "VIX1D open", "Structure", *DAY_HEADERS], rows)
+    return lines + md_table(["Sample", "VIX1D open", "Structure", *day_headers()], rows)
 
 
 def _hold_vs_settlement(analysis: Analysis) -> list[str]:
@@ -162,7 +178,8 @@ def _hold_vs_settlement(analysis: Analysis) -> list[str]:
                     match["bucket"] = bucket
                 hold = cell(select_rows(here, exit_policy=HOLD_1430, **match))
                 settle = cell(select_rows(here, exit_policy=SETTLEMENT, **match))
-                values = cell_values(hold) + cell_values(settle)[1:]
+                values = cell_values(hold, risk=True)
+                values += cell_values(settle, risk=True)[1:]
                 shown = hold.days >= MIN_TRACKED_DAYS
                 rows.append(
                     [
@@ -170,7 +187,7 @@ def _hold_vs_settlement(analysis: Analysis) -> list[str]:
                         BUCKET_LABELS[bucket] if bucket else "all days",
                         STRUCTURE_LABELS[structure],
                         *values,
-                        money(settle.mean - hold.mean) if shown else "–",
+                        money(settle.mean - hold.mean) if shown else HIDDEN,
                     ]
                 )
     headers = [
@@ -178,13 +195,17 @@ def _hold_vs_settlement(analysis: Analysis) -> list[str]:
         "G bucket",
         "Structure",
         "Days",
-        "14:30 mean",
-        "14:30 median",
-        "14:30 win (def. 3)",
-        "Settlement mean",
-        "Settlement median",
+        f"{EXIT_CLOCK} net mean",
+        f"{EXIT_CLOCK} net median",
+        f"{EXIT_CLOCK} gross mean",
+        f"{EXIT_CLOCK} net {RISK_HEADER}",
+        f"{EXIT_CLOCK} win (def. 3)",
+        "Settlement net mean",
+        "Settlement net median",
+        "Settlement gross mean",
+        f"Settlement net {RISK_HEADER}",
         "Settlement net ≥ 0",
-        "Settlement − 14:30 mean",
+        f"Settlement − {EXIT_CLOCK} net mean",
     ]
     return lines + md_table(headers, rows)
 
@@ -223,11 +244,13 @@ def _stop_vs_hold(analysis: Analysis) -> list[str]:
         "Sample",
         "Structure",
         "Days",
-        "14:30 mean",
-        "14:30 median",
-        "14:30 win (def. 3)",
-        "Stop mean",
-        "Stop median",
+        f"{EXIT_CLOCK} net mean",
+        f"{EXIT_CLOCK} net median",
+        f"{EXIT_CLOCK} gross mean",
+        f"{EXIT_CLOCK} win (def. 3)",
+        "Stop net mean",
+        "Stop net median",
+        "Stop gross mean",
         "Stop net ≥ 0",
         "Stopped",
     ]
@@ -239,8 +262,9 @@ def _cost(analysis: Analysis) -> list[str]:
         5,
         "Mid against natural fills, and the headline at natural",
         "Natural sells at the bid and buys at the ask on both ends. Mid − natural "
-        "is the bid/ask cost a day would give back with fills at the far side. "
-        "The natural win column is net ≥ 0 at natural, not definition 3.",
+        "is the bid/ask cost a day would give back with fills at the far side; "
+        "both fills pay the same fees, so it is the same gross or net. The "
+        "natural win column is net ≥ 0 at natural, not definition 3.",
     )
     rows = []
     for sample in SAMPLES:
@@ -248,7 +272,7 @@ def _cost(analysis: Analysis) -> list[str]:
         for structure in STRUCTURES:
             rows_s = select_rows(here, structure=structure)
             mid = cell(rows_s)
-            nat = cell(rows_s, "pnl_net_nat")
+            nat = cell(rows_s, "nat")
             traded = rows_s.loc[~rows_s["skipped"]]
             per_trade = mean_or_nan(traded["pnl_net_mid"] - traded["pnl_net_nat"])
             shown = mid.days >= MIN_TRACKED_DAYS
@@ -256,21 +280,24 @@ def _cost(analysis: Analysis) -> list[str]:
                 [
                     sample.name,
                     STRUCTURE_LABELS[structure],
-                    *cell_values(mid),
+                    *cell_values(mid, risk=True),
                     *cell_values(nat)[1:],
-                    money(mid.mean - nat.mean) if shown else "–",
-                    money(per_trade) if shown else "–",
+                    money(mid.mean - nat.mean) if shown else HIDDEN,
+                    money(per_trade) if shown else HIDDEN,
                 ]
             )
     headers = [
         "Sample",
         "Structure",
         "Days",
-        "Mid mean",
-        "Mid median",
+        "Mid net mean",
+        "Mid net median",
+        "Mid gross mean",
+        f"Mid net {RISK_HEADER}",
         "Mid win (def. 3)",
-        "Natural mean",
-        "Natural median",
+        "Natural net mean",
+        "Natural net median",
+        "Natural gross mean",
         "Natural net ≥ 0",
         "Cost $/day",
         "Cost $/trade",
@@ -296,8 +323,8 @@ def _mae(analysis: Analysis) -> list[str]:
                 mae = cell_rows["mae_mid"].dropna()
                 c = cell(cell_rows)
                 days_n = cell_rows["date"].nunique()
-                if 0 < days_n < MIN_TRACKED_DAYS or mae.empty:
-                    values = ["–", "–", "–", "–"]
+                if hidden(days_n) or mae.empty:
+                    values = [HIDDEN] * 4
                 else:
                     values = [
                         money(float(mae.mean())),
@@ -431,7 +458,9 @@ def _alignment(analysis: Analysis) -> list[str]:
                     STRUCTURE_LABELS[structure],
                     str(int(s["trades"])),
                     money(s["total_aligned"]),
+                    money(s["total_aligned_gross"]),
                     money(s["total_unaligned"]),
+                    money(s["total_unaligned_gross"]),
                     money(s["mean_aligned"]),
                     money(s["mean_unaligned"]),
                     money(s["mean_move"]),
@@ -442,10 +471,12 @@ def _alignment(analysis: Analysis) -> list[str]:
         "Sample",
         "Structure",
         "Trades",
-        "Total aligned $",
-        "Total unaligned $",
-        "Mean aligned $/trade",
-        "Mean unaligned $/trade",
+        "Total aligned net $",
+        "Total aligned gross $",
+        "Total unaligned net $",
+        "Total unaligned gross $",
+        "Mean aligned net $/trade",
+        "Mean unaligned net $/trade",
         "Mean aligned − unaligned",
         f"Moving > {ALIGN_MOVE_POINTS:g} pt",
     ]
@@ -514,7 +545,7 @@ def _trailing(analysis: Analysis) -> list[str]:
         + ", ".join(f"{s.name} {int(by_sample.get(s.name, 0))}" for s in SAMPLES)
         + "). Median cut over the days it covers: "
         + (f"{float(covered.median()):.4f}" if len(covered) else "n/a")
-        + f". Day P&L held to {EXIT_CLOCK} at mid, net.",
+        + f". Day P&L held to {EXIT_CLOCK} at mid.",
     )
     rows = []
     for sample in SAMPLES:
@@ -532,15 +563,15 @@ def _trailing(analysis: Analysis) -> list[str]:
                         *cell_values(c),
                     ]
                 )
-    lines += md_table(["Sample", "Trailing bucket", "Structure", *DAY_HEADERS], rows)
+    headers = ["Sample", "Trailing bucket", "Structure", *day_headers()]
+    lines += md_table(headers, rows)
     rows = []
     for sample in SAMPLES:
         here = days.loc[(days["sample"] == sample.name) & ~left_out]
         table = pd.crosstab(here["bucket"], here["trailing_bucket"])
-        compared = here.loc[
-            here["bucket"].isin(G_BUCKETS) & here["trailing_bucket"].isin(G_BUCKETS)
-        ]
-        changed = int((compared["bucket"] != compared["trailing_bucket"]).sum())
+        masks = day_masks(here)
+        compared = int(masks.compared.sum())
+        changed = int(masks.changed.sum())
         for bucket in (*G_BUCKETS, MISSING):
             if bucket not in table.index:
                 continue
@@ -554,9 +585,7 @@ def _trailing(analysis: Analysis) -> list[str]:
                     ],
                 ]
             )
-        rows.append(
-            [sample.name, f"changed: {changed} of {len(compared)}", "", "", "", ""]
-        )
+        rows.append([sample.name, f"changed: {changed} of {compared}", "", "", "", ""])
     lines += [
         "G_norm bucket (rows) against the trailing bucket (columns), over the days "
         "the trailing cut covers:",
@@ -646,3 +675,106 @@ def _settlement_gap(analysis: Analysis) -> list[str]:
         "Share",
     ]
     return lines + md_table(headers, rows)
+
+
+def _data_quality(analysis: Analysis) -> list[str]:
+    lines = _section(
+        14,
+        "Data-quality counts",
+        "Where the quotes from trades fall short, in counts and rates. A stale "
+        f"exit leg's latest usable quote before the exit is over {STALE_MINUTES:g} "
+        "minutes old; it closes on it anyway. An unshifted leg is one the spot "
+        "alignment could not move (no spot, trade spot or delta); a large shift "
+        f"moves a leg's quote more than {LARGE_SHIFT_POINTS:g} point. A minute with "
+        "a stale quote on an open side is unmarked, so the MAE and the stop skip "
+        "it. Each row count is of rows with at least one such leg.",
+    )
+    exits = exit_quality(analysis.trades)
+    rows = []
+    for sample in SAMPLES:
+        for policy in PATH_POLICIES:
+            for structure in STRUCTURES:
+                key = (sample.name, policy, structure)
+                if key not in exits.index:
+                    continue
+                q = exits.loc[key]
+                minutes = q["marked_minutes"] + q["unmarked_minutes"]
+                rows.append(
+                    [
+                        sample.name,
+                        POLICY_LABELS[policy],
+                        STRUCTURE_LABELS[structure],
+                        count(q["rows"]),
+                        *[
+                            _rate(q[name], q["rows"])
+                            for name in ("stale", "exit_unshifted", "exit_large_shift")
+                        ],
+                        count(q["marked_minutes"]),
+                        count(q["unmarked_minutes"]),
+                        share(q["unmarked_minutes"], minutes),
+                        count(q["mark_unshifted_legs"]),
+                    ]
+                )
+    lines += [
+        "Exits and marks, over the traded rows of the policies that close on quotes:",
+        "",
+        *md_table(
+            [
+                "Sample",
+                "Policy",
+                "Structure",
+                "Traded rows",
+                "Stale exit leg",
+                "Exit leg unshifted",
+                f"Exit shift > {LARGE_SHIFT_POINTS:g} pt",
+                "Marked minutes",
+                "Unmarked minutes",
+                "Unmarked share",
+                "Unshifted legs in marks",
+            ],
+            rows,
+        ),
+    ]
+    entries = entry_quality(analysis.trades)
+    rows = []
+    for sample in SAMPLES:
+        for structure in STRUCTURES:
+            if (sample.name, structure) not in entries.index:
+                continue
+            q = entries.loc[(sample.name, structure)]
+            rows.append(
+                [
+                    sample.name,
+                    STRUCTURE_LABELS[structure],
+                    count(q["entries"]),
+                    count(q["traded"]),
+                    _rate(q["entry_unshifted"], q["entries"]),
+                    _rate(q["entry_large_shift"], q["entries"]),
+                    _rate(q["drop_entries"], q["entries"]),
+                    count(q["strikes_dropped"]),
+                ]
+            )
+    lines += [
+        "Entries, each once, traded or skipped. An old-delta drop is a strike the "
+        f"short search passed over only because its delta was over {STALE_MINUTES:g} "
+        "minutes old, counted on the structure's own sides (both for a condor):",
+        "",
+        *md_table(
+            [
+                "Sample",
+                "Structure",
+                "Entries",
+                "Traded",
+                "Entry leg unshifted",
+                f"Entry shift > {LARGE_SHIFT_POINTS:g} pt",
+                "Entries with an old-delta drop",
+                "Strikes dropped",
+            ],
+            rows,
+        ),
+    ]
+    return lines
+
+
+def _rate(part: int, whole: int) -> str:
+    return f"{count(part)} ({share(part, whole)})"

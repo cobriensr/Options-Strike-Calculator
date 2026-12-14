@@ -17,6 +17,7 @@ import pandas as pd
 from spread_regime_fixtures import manifest_row
 
 from src.spread_regime import extract, features, manage, report_rules, simulate
+from src.spread_regime import pricing as pricing_rules
 
 NAN = float("nan")
 HOLD = simulate.HOLD_1430
@@ -24,6 +25,10 @@ PUT = report_rules.col("put_spread", HOLD)
 CALL = report_rules.col("call_spread", HOLD)
 CONDOR = report_rules.col("condor", HOLD)
 PUT_H3 = report_rules.col("put_spread", manage.H3_MANAGED)
+PUT_GROSS = report_rules.col("put_spread", HOLD, "gross")
+CALL_GROSS = report_rules.col("call_spread", HOLD, "gross")
+CONDOR_GROSS = report_rules.col("condor", HOLD, "gross")
+PUT_H3_GROSS = report_rules.col("put_spread", manage.H3_MANAGED, "gross")
 
 # A day inside OOS that is not one of the sample bounds.
 DAY = "2026-07-14"
@@ -33,7 +38,12 @@ DAY = "2026-07-14"
 
 
 def trade_row(**overrides) -> dict:
-    """One trades.parquet row with the columns the report reads."""
+    """One trades.parquet row with the columns the report reads.
+
+    Unless given, the gross and % of risk columns follow the row's net P&L,
+    fees and credits the way simulate derives them (gross = net + fees, risk
+    = (10 - credit) x 100), and are 0 on a skipped row.
+    """
     row = {
         "date": DAY,
         "entry": "09:00",
@@ -65,8 +75,28 @@ def trade_row(**overrides) -> dict:
         "call_stopped": False,
         "h3_fire_time": None,
         "h3_fire_reason": None,
+        "exit_stale_legs": 0,
+        "entry_unshifted_legs": 0,
+        "exit_unshifted_legs": 0,
+        "entry_large_shift_legs": 0,
+        "exit_large_shift_legs": 0,
+        "marked_minutes": 0,
+        "unmarked_minutes": 0,
+        "mark_unshifted_legs": 0,
+        "put_old_delta_drops": 0,
+        "call_old_delta_drops": 0,
     }
     row.update(overrides)
+    for pricing in ("mid", "nat"):
+        net = row[f"pnl_net_{pricing}"]
+        risk = (pricing_rules.WIDTH - row[f"credit_{pricing}"]) * 100
+        derived = {
+            f"pnl_gross_{pricing}": net + row["fees"],
+            f"pnl_pct_risk_{pricing}": net / risk * 100,
+        }
+        for name, value in derived.items():
+            if name not in overrides:
+                row[name] = 0.0 if row["skipped"] else value
     return row
 
 
@@ -86,13 +116,18 @@ def trades_frame(rows: list[dict]) -> pd.DataFrame:
 
 
 def days_frame(rows: list[dict], start: str = "2026-06-09") -> pd.DataFrame:
-    """The per-day frame `report_stats.evaluate` reads, one row per business day."""
+    """The per-day frame `report_stats.evaluate` reads, one row per business day:
+    the net day P&L columns and their gross twins (0 unless a row sets them)."""
     base = {
         "bucket": report_rules.POSITIVE,
         PUT: 0.0,
         CALL: 0.0,
         CONDOR: 0.0,
         PUT_H3: 0.0,
+        PUT_GROSS: 0.0,
+        CALL_GROSS: 0.0,
+        CONDOR_GROSS: 0.0,
+        PUT_H3_GROSS: 0.0,
         "h3_fired": False,
     }
     dates = pd.bdate_range(start, periods=len(rows)).strftime("%Y-%m-%d")
@@ -111,9 +146,12 @@ def study(seed: int = 7):
     """A small whole study: (trades, day_features, manifest) frames.
 
     40 IS and 40 OOS days, none on a sample bound, plus an early-close day in the
-    manifest and day_features that has no trades. One OOS day has no G.
+    manifest and day_features that has no trades. One OOS day has no G. The
+    data-quality counts come from a generator of their own, so they leave the
+    P&L and readings draws as they were.
     """
     rng = np.random.default_rng(seed)
+    quality = np.random.default_rng(seed + 1)
     days = IS_DATES + OOS_DATES
     readings = []
     trades = []
@@ -142,6 +180,12 @@ def study(seed: int = 7):
         if i_known_at is not None:
             fire = ("10:31", "I")
         for entry in simulate.ENTRIES:
+            # The side searches run once an entry: every structure's row
+            # carries both sides' drops, as simulate writes them.
+            drops = {
+                "put_old_delta_drops": int(quality.random() < 0.3),
+                "call_old_delta_drops": int(quality.random() < 0.2),
+            }
             for structure in simulate.STRUCTURES:
                 base = float(rng.normal(15, 90))
                 skipped = bool(rng.random() < 0.05)
@@ -161,7 +205,25 @@ def study(seed: int = 7):
                     "pnl_net_mid": pnl,
                     "pnl_net_nat": 0.0 if skipped else base - 18.0,
                     "mae_mid": NAN if skipped else min(base, 0.0) - 30.0,
+                    "entry_unshifted_legs": int(quality.random() < 0.05),
+                    "entry_large_shift_legs": int(quality.random() < 0.1),
+                    **drops,
                 }
+                unmarked = int(quality.integers(0, 4))
+                path = (
+                    {}
+                    if skipped
+                    else {
+                        "exit_stale_legs": int(quality.random() < 0.1) * len(sides),
+                        "exit_unshifted_legs": int(quality.random() < 0.05),
+                        "exit_large_shift_legs": int(quality.random() < 0.1),
+                        "marked_minutes": 300 - unmarked,
+                        "unmarked_minutes": unmarked,
+                        "mark_unshifted_legs": int(quality.integers(0, 3)),
+                    }
+                )
+                common = {**common, **path}
+                no_exit = dict.fromkeys(path, 0)  # a row that closes no quote
                 trades.append(
                     trade_row(
                         **common,
@@ -178,6 +240,7 @@ def study(seed: int = 7):
                     trade_row(
                         **{
                             **common,
+                            **no_exit,
                             "exit_policy": simulate.SETTLEMENT,
                             "pnl_net_mid": settled,
                         }
@@ -206,6 +269,7 @@ def study(seed: int = 7):
                             skip_reason=manage.H3_SKIP,
                             pnl_net_mid=0.0,
                             pnl_net_nat=0.0,
+                            **no_exit,
                         )
                     elif not skipped:
                         h3.update(pnl_net_mid=base + 12.0)

@@ -140,6 +140,8 @@ def test_run_with_a_missing_input_file_exits_1_and_names_it(
     [
         (simulate.TRADES_FILE, ["pnl_net_mid"]),
         (simulate.TRADES_FILE, ["h3_fire_time", "mae_mid"]),
+        (simulate.TRADES_FILE, ["exit_stale_legs", "pnl_gross_mid"]),
+        (simulate.TRADES_FILE, ["pnl_pct_risk_mid", "call_old_delta_drops"]),
         (features.FEATURES_FILE, ["g_norm"]),
     ],
 )
@@ -211,3 +213,110 @@ def test_run_with_inconsistent_trades_exits_1_and_says_why(
     assert report.main(["run", "--data-dir", str(third), "--out-dir", str(out)]) == 1
     assert "traded rows with a missing P&L: 1" in capsys.readouterr().out
     assert not out.exists()
+
+    # The gross day P&L is a plain sum too, so its columns are held to the same.
+    gross = tmp_path / "gross"
+    write_study(gross)
+    path = gross / simulate.TRADES_FILE
+    trades = pd.read_parquet(path)
+    trades.loc[trades.index[trades["skipped"]][0], "pnl_gross_nat"] = 3.0
+    trades.loc[trades.index[~trades["skipped"]][0], "pnl_gross_mid"] = NAN
+    trades.to_parquet(path, index=False)
+    assert report.main(["run", "--data-dir", str(gross), "--out-dir", str(out)]) == 1
+    printed = capsys.readouterr().out
+    assert "skipped rows with a non-zero P&L: 1" in printed
+    assert "traded rows with a missing P&L: 1" in printed
+    assert not out.exists()
+
+
+# ── Where the companion may land ────────────────────────────────────────────
+
+
+def git_work_tree(root: Path, ignored: str) -> Path:
+    """A real git work tree at `root` whose .gitignore ignores `ignored`/."""
+    root.mkdir()
+    subprocess.run(
+        ["git", "init", "-q", str(root)], check=True, capture_output=True, timeout=60
+    )
+    (root / ".gitignore").write_text(f"{ignored}/\n", encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("place", ["open", "open/deeper"])
+def test_run_refuses_an_out_dir_in_a_work_tree_where_git_would_track_the_companion(
+    tmp_path, monkeypatch, capsys, place
+):
+    data = tmp_path / "data"
+    write_study(data)
+    repo = git_work_tree(tmp_path / "repo", "ignored")
+    plots = tmp_path / "plots"
+    monkeypatch.setattr(report_plots, "PLOT_DIR", plots)
+    out = repo / place
+    assert report.main(["run", "--data-dir", str(data), "--out-dir", str(out)]) == 1
+    printed = capsys.readouterr().out
+    assert "-days.md" in printed
+    assert "not git-ignored" in printed
+    assert not out.exists()
+    assert not plots.exists()
+
+
+@pytest.mark.parametrize(
+    ("place", "made"), [("ignored", False), ("ignored/deeper", True)]
+)
+def test_run_writes_the_companion_where_git_ignores_it(
+    tmp_path, monkeypatch, place, made
+):
+    # Git is asked from the nearest folder that exists: the work tree's root,
+    # or the ignored folder itself once it is there.
+    data = tmp_path / "data"
+    write_study(data)
+    repo = git_work_tree(tmp_path / "repo", "ignored")
+    if made:
+        (repo / "ignored").mkdir()
+    monkeypatch.setattr(report_plots, "PLOT_DIR", tmp_path / "plots")
+    out = repo / place
+    assert report.main(["run", "--data-dir", str(data), "--out-dir", str(out)]) == 0
+    assert len(list(out.glob("credit-spread-regime-backtest-*-days.md"))) == 1
+
+
+def test_run_writes_the_companion_inside_the_git_folder_which_nothing_tracks(
+    tmp_path, monkeypatch
+):
+    data = tmp_path / "data"
+    write_study(data)
+    repo = git_work_tree(tmp_path / "repo", "ignored")
+    monkeypatch.setattr(report_plots, "PLOT_DIR", tmp_path / "plots")
+    out = repo / ".git" / "reports"
+    assert report.main(["run", "--data-dir", str(data), "--out-dir", str(out)]) == 0
+    assert len(list(out.glob("credit-spread-regime-backtest-*-days.md"))) == 1
+
+
+@pytest.mark.parametrize(
+    ("answers", "said"),
+    [
+        # rev-parse fails for a reason other than "not a git repository".
+        ([(128, "", "fatal: detected dubious ownership in repository\n")], "dubious"),
+        # Inside a work tree, but check-ignore itself fails.
+        ([(0, "true\n", ""), (128, "", "fatal: bad pathspec\n")], "bad pathspec"),
+    ],
+)
+def test_run_refuses_when_git_cannot_say_whether_the_companion_is_ignored(
+    tmp_path, monkeypatch, capsys, answers, said
+):
+    # A git that cannot answer leaves the question open, so nothing is written.
+    data = tmp_path / "data"
+    write_study(data)
+    plots = tmp_path / "plots"
+    monkeypatch.setattr(report_plots, "PLOT_DIR", plots)
+    replies = iter(answers)
+
+    def git(args, **_):
+        code, out, err = next(replies)
+        return subprocess.CompletedProcess(args, code, out, err)
+
+    monkeypatch.setattr(report.subprocess, "run", git)
+    out = tmp_path / "out"
+    assert report.main(["run", "--data-dir", str(data), "--out-dir", str(out)]) == 1
+    assert said in capsys.readouterr().out
+    assert not out.exists()
+    assert not plots.exists()
