@@ -1628,7 +1628,7 @@ async function applyPlans(
         .map((f) => f.date)
         .filter((d) => !featuresMoved.has(d));
       throw new Error(
-        `${why}. The apply did not complete: wrote ${moved.size} of ${rows.length} planned rows (each date is one transaction, and ${date}'s was rolled back); training_features not copied for ${notCopied.join(', ') || 'no date'}. Backup: ${backupFile}. To undo what was written: npx tsx scripts/repair-stale-opening-range.ts --undo-file ${backupFile} --apply`,
+        `${why}. The apply did not complete: wrote ${moved.size} of ${rows.length} planned rows (each date is one transaction, and ${date}'s was rolled back); training_features not copied for ${notCopied.join(', ') || 'no date'}. Backup: ${backupFile}. To undo what was written: npx tsx scripts/repair-stale-opening-range.ts --undo-file "${backupFile}" --apply`,
         { cause: err },
       );
     }

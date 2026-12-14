@@ -894,7 +894,7 @@ export function formatApplyReport(applied: ApplyResult): string {
         .reverse()
         .map(
           (f) =>
-            `npx tsx scripts/repair-late-snapshot-picks.ts --undo-file ${f} --apply`,
+            `npx tsx scripts/repair-late-snapshot-picks.ts --undo-file "${f}" --apply`,
         )
         .join('; ')}`,
     );

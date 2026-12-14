@@ -1474,7 +1474,7 @@ describe('one transaction a date', () => {
     const [name] = backups();
     expect(failure.message).toContain(`Backup: ${join(backupDir, name ?? '')}`);
     expect(failure.message).toContain(
-      `npx tsx scripts/repair-stale-opening-range.ts --undo-file ${join(backupDir, name ?? '')} --apply`,
+      `npx tsx scripts/repair-stale-opening-range.ts --undo-file "${join(backupDir, name ?? '')}" --apply`,
     );
     // The rows were written in the same transaction, and are back.
     expect(await dump()).toEqual(stored);
@@ -1911,7 +1911,7 @@ describe('the files it names', () => {
       const name = readdirSync(plans()).find((f) => f.startsWith('backup-'));
       const backup = join(plans(), name ?? '');
       expect(failure.message).toContain(`Backup: ${backup}.`);
-      expect(failure.message).toContain(`--undo-file ${backup} --apply`);
+      expect(failure.message).toContain(`--undo-file "${backup}" --apply`);
       failWhen = null;
       recordDatabase(backup, 'ep-other.neon.tech/neondb');
       await expect(

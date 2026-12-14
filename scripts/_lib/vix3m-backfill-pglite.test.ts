@@ -31,7 +31,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 
 import {
   afterAll,
@@ -55,6 +55,8 @@ import { _resetDb, initDb } from '../../api/_lib/db.js';
 import {
   exitCodeOf,
   exitCodeOfVerify,
+  formatApplyReport,
+  formatReport,
   runBackfill,
   runUndo,
   runVerify,
@@ -479,6 +481,115 @@ describe('one date first, then every date', () => {
         all: true,
       }),
     ).rejects.toThrow(/is not a dry-run plan this script wrote/);
+  });
+});
+
+// ── The files it names ──────────────────────────────────────────────────────
+
+describe('the files it names', () => {
+  // `--backup-dir plans` and `--plan plans/<file>`, run from `dir`: the files go
+  // to <dir>/plans, and every report and error says where, not "plans/...".
+  const plansDir = (): string => join(dir, 'plans');
+  const typedPlan = (file: string | null): string =>
+    join('plans', basename(file ?? ''));
+
+  it('names its plan and undo files by absolute path, a relative --backup-dir and --plan included', async () => {
+    await seed();
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const dry = await run({ backupDir: 'plans', date: '2026-11-24' });
+      const typed = typedPlan(dry.planFile);
+      const checked = await run({ backupDir: 'plans', planFile: typed });
+      const applied = await run({
+        backupDir: 'plans',
+        apply: true,
+        planFile: typed,
+      });
+
+      const planFile = dry.planFile ?? '';
+      expect(isAbsolute(planFile)).toBe(true);
+      expect(planFile).toBe(join(plansDir(), basename(planFile)));
+      expect(formatReport(dry)).toContain(`Plan file: ${planFile}`);
+      // The check and the apply name the file they read by its absolute path,
+      // not as it was typed.
+      expect(checked.planFile).toBe(planFile);
+      expect(formatReport(checked)).toContain(`Plan file: ${planFile}`);
+      expect(applied.planFile).toBe(planFile);
+      const undo = applied.applied?.undoFile ?? '';
+      expect(isAbsolute(undo)).toBe(true);
+      expect(dirname(undo)).toBe(plansDir());
+      expect(readdirSync(plansDir()).sort()).toEqual(
+        [basename(planFile), basename(undo)].sort(),
+      );
+      expect(formatApplyReport(applied.applied!)).toContain(
+        `Undo file: ${undo}`,
+      );
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
+  it('names a file by absolute path in every refusal, however it was typed', async () => {
+    await seed();
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const all = await run({ backupDir: 'plans' });
+      const typed = typedPlan(all.planFile);
+      const planFile = all.planFile ?? '';
+
+      // A plan over every date, applied without --all.
+      await expect(
+        run({ backupDir: 'plans', apply: true, planFile: typed }),
+      ).rejects.toThrow(`${planFile} covers every date through ${THROUGH}.`);
+
+      // A plan the database no longer matches.
+      await db.query(
+        "UPDATE outcomes SET vix_close = 26.37 WHERE date = '2026-11-24'",
+      );
+      await expect(
+        run({ backupDir: 'plans', apply: true, planFile: typed, all: true }),
+      ).rejects.toThrow(
+        `A fresh plan is not the plan in ${planFile}. Nothing was written.`,
+      );
+
+      // A file that is not a plan, and one written for another database.
+      await expect(
+        run({ backupDir: 'plans', planFile: 'bogus.json' }),
+      ).rejects.toThrow(
+        `${join(dir, 'bogus.json')} is not a dry-run plan this script wrote`,
+      );
+      process.env.DATABASE_URL = OTHER_URL;
+      await expect(
+        run({ backupDir: 'plans', planFile: typed }),
+      ).rejects.toThrow(`${planFile} was written for the database ${DATABASE}`);
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
+  });
+
+  it('names the folder it read undo files from by absolute path when a close no undo file records blocks the apply', async () => {
+    await seed([
+      ['2026-11-23', '24.80'],
+      ['2026-11-24', '26.36', '25.47'],
+      ['2026-11-25', '28.29'],
+    ]);
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const dry = await run({ backupDir: 'plans', through: '2026-11-25' });
+
+      await expect(
+        run({
+          backupDir: 'plans',
+          apply: true,
+          planFile: typedPlan(dry.planFile),
+          all: true,
+        }),
+      ).rejects.toThrow(
+        `0 undo files of this database were read from ${plansDir()}, and every run needs the same --backup-dir.`,
+      );
+    } finally {
+      vi.mocked(process.cwd).mockRestore();
+    }
   });
 });
 

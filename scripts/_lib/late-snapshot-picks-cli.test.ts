@@ -223,7 +223,7 @@ describe('repair-late-snapshot-picks CLI', () => {
     expect(out).toContain('2026-09-14: done.');
     expect(out).toContain('vix: 18.50 -> 18.00');
     expect(out).toContain(`Backup: ${BACKUP_FILE}`);
-    expect(out).toContain(`--undo-file ${BACKUP_FILE} --apply`);
+    expect(out).toContain(`--undo-file "${BACKUP_FILE}" --apply`);
     for (const secret of ['s3cret', 'cron-bearer-value']) {
       expect(out).not.toContain(secret);
     }

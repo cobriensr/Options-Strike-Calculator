@@ -541,8 +541,8 @@ describe('parseArgs, exit codes and reports', () => {
     expect(text).toContain('NOT RESTORED');
     expect(text).toContain('vix: 18.50 -> 18.00');
     expect(text).toContain('Not run, the run stopped: 2026-09-20');
-    expect(text.indexOf('b-16.json --apply')).toBeLessThan(
-      text.indexOf('b-14.json --apply'),
+    expect(text.indexOf('--undo-file "b-16.json" --apply')).toBeLessThan(
+      text.indexOf('--undo-file "b-14.json" --apply'),
     );
   });
 
@@ -2830,7 +2830,7 @@ describe('a step before the first write', () => {
     const text = formatApplyReport(result.applied!);
     expect(text).toContain(`${dateOf(B)}: refused. read refused`);
     expect(text).toContain(
-      `--undo-file ${result.applied!.dates[0]!.backupFile} --apply`,
+      `--undo-file "${result.applied!.dates[0]!.backupFile}" --apply`,
     );
   });
 
@@ -4111,7 +4111,7 @@ describe('the apply of a by-hand plan of several dates', () => {
     // Each date has its own backup and an undo command.
     expect(backupFiles()).toHaveLength(2);
     expect(formatApplyReport(result.applied!)).toContain(
-      `--undo-file ${result.applied!.dates[1]!.backupFile!} --apply`,
+      `--undo-file "${result.applied!.dates[1]!.backupFile!}" --apply`,
     );
   });
 

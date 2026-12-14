@@ -1491,7 +1491,7 @@ describe('the files it names', () => {
       const backup = join(dir, 'plans', name ?? '');
       expect((failure as Error).message).toContain(`Backup: ${backup}.`);
       expect((failure as Error).message).toContain(
-        `--undo-file ${backup} --apply`,
+        `--undo-file "${backup}" --apply`,
       );
       failWhen = null;
       writeFileSync(

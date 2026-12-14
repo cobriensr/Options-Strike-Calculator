@@ -904,7 +904,7 @@ async function applyPlan(
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `${why}. The apply did not complete: the ${rows.length} planned dates are written in one transaction, so none of them was written by it. Backup: ${backupFile}. If a dry run shows otherwise, undo with: npx tsx scripts/repair-options-volume.ts --undo-file ${backupFile} --apply`,
+      `${why}. The apply did not complete: the ${rows.length} planned dates are written in one transaction, so none of them was written by it. Backup: ${backupFile}. If a dry run shows otherwise, undo with: npx tsx scripts/repair-options-volume.ts --undo-file "${backupFile}" --apply`,
       { cause: err },
     );
   }
