@@ -128,6 +128,15 @@ def test_the_setup_says_how_many_days_were_held_out_and_where_they_are():
     for sample in report_rules.SAMPLES:
         n = int(held.get(sample.name, 0))
         assert re.search(rf"\b{sample.name} {n} day{'' if n == 1 else 's'}[,:]", row)
+    # True for a day held out by the cascade too, and says the A1 check holds.
+    assert (
+        "each sat in a group of fewer than 3 days (a G bucket, VIX1D tercile or "
+        "trailing bucket) within its sample, or in one that fell under 3 once "
+        "other days were held out, so a total over the rest would give its P&L "
+        "away. None sits in a hypothesis group: the run refuses if one does."
+    ) in row
+    # The old wording, true only for a day held out on the first pass, is gone.
+    assert "within its sample, so a total" not in row
     assert "companion" in row
     oos = report_rules.OOS_SAMPLE.name
     n_oos = int((analysis.days["sample"] == oos).sum())

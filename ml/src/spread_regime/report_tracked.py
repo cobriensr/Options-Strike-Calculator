@@ -383,7 +383,13 @@ def _setup(analysis: Analysis) -> list[str]:
 
 
 def held_out_text(analysis: Analysis) -> str:
-    """How many days per sample the descriptive P&L holds out, and why."""
+    """How many days per sample the descriptive P&L holds out, and why.
+
+    The reason covers both ways a day is held out: its group was small from the
+    start, or it fell small once other days were held out. It also says that no
+    held-out day sits in a hypothesis group, which the run checks before it
+    writes anything.
+    """
     held = analysis.days.loc[analysis.held_out, "sample"].value_counts()
     counts = ", ".join(
         f"{sample.name} {n} day{'' if n == 1 else 's'}"
@@ -392,8 +398,10 @@ def held_out_text(analysis: Analysis) -> str:
     )
     return (
         f"{counts}: each sat in a group of fewer than {MIN_TRACKED_DAYS} days (a G "
-        "bucket, VIX1D tercile or trailing bucket) within its sample, so a total "
-        "over the rest would give its P&L away. The descriptive tables, the "
+        "bucket, VIX1D tercile or trailing bucket) within its sample, or in one "
+        f"that fell under {MIN_TRACKED_DAYS} once other days were held out, so a "
+        "total over the rest would give its P&L away. None sits in a hypothesis "
+        "group: the run refuses if one does. The descriptive tables, the "
         "headline, the win rates and the plots leave them out; the tests keep "
         "their own days, and the local companion keeps every day"
     )
