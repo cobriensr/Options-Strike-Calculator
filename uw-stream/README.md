@@ -240,15 +240,18 @@ Single asyncio process:
 11. **Rollups** (`src/rollups.py`): a scheduler loop and a heartbeat watch over
     one list of passes, each a SQL rollup from a `ws_*` table into a legacy
     table. The list is empty today, so the task runs and does nothing. The
-    scheduler wakes on each UTC minute boundary, or earlier when an active pass
-    asks, and runs every active pass once; a success is recorded in
-    `state.rollup_last_success`, which `/metrics` shows as `rollups` and the
-    pipeline minute line as `rollup_last_success`. The heartbeat sends a Sentry
-    warning when a pass has been active for more than 15 minutes
-    (`ROLLUP_STUCK_S`) without a success. It is silent while no pass is active.
-    Each alarm (`rollup_failed`, `rollup_stuck`, `rollup_loop_failed`) goes out
-    once per ET session. Neither loop can end: a failure is logged and the loop
-    goes on, because the death of a background task exits the service.
+    scheduler wakes on each UTC minute boundary, or earlier (never sooner than
+    a second) when an active pass asks, and runs every active pass once; a
+    success is recorded in `state.rollup_last_success`, which `/metrics` shows
+    as `rollups` and the pipeline minute line as `rollup_last_success`. The
+    heartbeat sends a Sentry warning when a pass has been active for more than
+    15 minutes (`ROLLUP_STUCK_S`) without a success. It is silent while no pass
+    is active. Each alarm (`rollup_failed`, `rollup_stuck`,
+    `rollup_loop_failed`) goes out once per ET session. Neither loop can end: a
+    failure is logged (one line a pass a minute, with its traceback) and the
+    loop goes on, because the death of a background task exits the service. A
+    pass whose `is_active` or `next_wake` raises counts as inactive, and the
+    passes after it still run.
 
 ## Schema
 

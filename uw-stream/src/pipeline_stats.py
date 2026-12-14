@@ -21,13 +21,14 @@ Two loops share one ``_Sampled`` accumulator:
   keep (``interval_*``, ``State.receive_queue_hwm``) since the last line. Per
   shard it gives the frame counts, the widest gap between trade frames and the
   silences the connector's ``SocketStats`` counted in the minute
-  (``interval_*``, see ``socket_stats``), under ``sockets``. Last comes the
+  (``interval_*``, see ``socket_stats``), under ``sockets``. Then comes the
   ``memory`` object: the process's resident set and the container's memory in
   MB (null when unreadable) and the size gauges the handlers registered, each
   read once for the line (see ``memory_stats``). It is a reading, not an
-  interval, so nothing resets and the line carries it every minute. The last key is
-``rollup_last_success``, when each rollup pass last succeeded (ISO 8601, keyed by pass
-name; ``state.rollup_last_success``). It is a reading too, empty until a pass succeeds.
+  interval, so nothing resets and the line carries it every minute. Last is
+  ``rollup_last_success``, when each rollup pass last succeeded (ISO 8601, keyed
+  by pass name; ``state.rollup_last_success``). It is a reading too, empty until
+  a pass succeeds.
 
 This task is the only thing that resets an interval field. ``_report`` reads
 them all and builds the line, logs it, and only then moves the baselines and

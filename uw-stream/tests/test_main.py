@@ -190,10 +190,10 @@ def _stub_pipeline(monkeypatch) -> None:
     and overrides only what it needs. The lease is off, so the only things that
     can wake _run are the stop Event and a background task finishing. The
     pipeline stats task, the rollups task and the stuck-socket watchdog are
-    stubbed like the other background tasks, and the socket registry and twin map are swapped for empty
-    ones so ``_run``'s ``configure`` call leaves no ``conn{i}`` entries behind in
-    the module for a later test. ``_pipeline_leak_guard`` fails a test that skips
-    it.
+    stubbed like the other background tasks, and the socket registry and twin map
+    are swapped for empty ones so ``_run``'s ``configure`` call leaves no
+    ``conn{i}`` entries behind in the module for a later test.
+    ``_pipeline_leak_guard`` fails a test that skips it.
     """
     monkeypatch.setattr(main, "init_sentry", lambda: None)
     monkeypatch.setattr(socket_stats, "_registry", {})

@@ -16,8 +16,12 @@ The scheduler wakes on each UTC minute boundary, or earlier when an active pass 
 (``next_wake``), and runs every active pass once. It sleeps the remainder after an
 early wake, the way ``pipeline_stats._run_reporter`` does: asyncio's timers run on the
 monotonic clock and the deadline is wall clock, so a sleep can end a hair before it.
-A run that succeeds sets ``state.rollup_last_success[name]``, which ``/metrics`` and
-the pipeline minute line read without importing this module.
+An asked wake is floored at ``_MIN_WAKE_S`` ahead, not dropped when it is not ahead:
+the clock moves between the check and the sleep, so a wake a few microseconds ahead is
+already behind it, and a loop whose passes do not suspend would then never yield. Every
+iteration also ends in ``asyncio.sleep(0)``, so no sequence of early returns can hold
+the event loop. A run that succeeds sets ``state.rollup_last_success[name]``, which
+``/metrics`` and the pipeline minute line read without importing this module.
 
 The heartbeat looks once a minute. A pass that has been active for more than
 ``ROLLUP_STUCK_S`` and has no success within that long is stuck, and the heartbeat
@@ -28,24 +32,33 @@ heartbeat saw the pass active, and it looks first at the moment this task starts
 
 Neither loop may end. ``main`` treats a finished background task as a crash and exits
 uw-stream, and Railway restarts it into the same bug with every websocket feed down. So
-each loop guards its whole iteration: a failure is logged, sent once as
+each loop guards its whole iteration, and each pass's ``is_active`` and ``next_wake``
+call on its own: a pass that raises counts as inactive (it asks for no wake) and the
+passes after it still run and are still watched. A failure is logged, sent once as
 ``rollup_loop_failed`` (see ``fire_once``), and the loop goes on. Only a cancel ends one.
+The log lines are throttled per pass (``rate_limited_log``): Sentry has the one event,
+and a pass that fails every few seconds must not write a traceback every few seconds.
 """
 
 from __future__ import annotations
 
 import asyncio
+import traceback
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from logger_setup import log
+from logger_setup import log, rate_limited_log
 from sentry_setup import capture_message
 from state import state
 
 # A pass that is active, and has gone longer than this without a success, is stuck.
 ROLLUP_STUCK_S = 900
+# The least the scheduler sleeps between two iterations. A rate cap, not a cadence: the
+# fast cadence a pass asks for is 5 s. It holds a wake that is not ahead of the clock,
+# or only just, to a second, so a pass cannot make the scheduler run it again at once.
+_MIN_WAKE_S = 1
 # After a scheduler iteration fails, the loop waits this long before the next one.
 _LOOP_RETRY_S = 60
 # ``fire_once`` keeps an alarm for the session it names and this many days after it.
@@ -53,9 +66,9 @@ _FIRED_KEEP_DAYS = 3
 
 _ET = ZoneInfo("America/New_York")
 
-# (alarm, source, session) of every alarm ``fire_once`` has sent. Evicted on every call,
-# not cleared on a session change: the trade-volume passes work on D and D-1 in the same
-# minute, and clearing on change would send the alarm again at every call.
+# (alarm, source, session) of every alarm ``fire_once`` has sent. Evicted when a key is
+# added, not cleared on a session change: the trade-volume passes work on D and D-1 in
+# the same minute, and clearing on change would send the alarm again at every call.
 _fired: set[tuple[str, str, date]] = set()
 
 
@@ -77,8 +90,8 @@ def build_passes(net_flow_mark: Callable[[], datetime | None] | None) -> list[Ro
     """The passes this process runs. Empty for now.
 
     The net-flow pass is built as a closure over ``net_flow_mark``, and only when it is
-    not None (no ``net_flow:`` channel is joined). The trade-volume passes are always
-    built. ``run_rollups`` calls this once.
+    not None (None means no ``net_flow:`` channel is joined). The trade-volume passes
+    are always built. ``run_rollups`` calls this once.
     """
     return []
 
@@ -99,28 +112,55 @@ def fire_once(alarm: str, source: str, session: date, template: str, *params: ob
     ``template`` is a ``%``-style message and ``params`` its arguments, sent apart so
     Sentry groups every event of one template into one issue, whatever the arguments.
 
-    The fired set is evicted, not cleared on a session change. Each call first drops
-    the keys whose session is older than today ET minus three days, so the set holds
-    the last few days of a few alarms and sources, and stays bounded.
+    The event carries tags for routing (``alert``, ``source``); they do not change the
+    grouping, which follows the template.
+
+    The fired set is evicted, not cleared on a session change. A call that adds a key
+    first drops the keys whose session is older than today ET minus three days, so the
+    set holds the last few days of a few alarms and sources, and stays bounded. A key
+    already in the set returns before that, so a session older than the window (the
+    Friday of a Monday holiday) is sent once, not on every call: it stays in the set
+    until the next key is added, and an alarm for it after that is sent once more.
     """
-    oldest_kept = _today_et(datetime.now(UTC)) - timedelta(days=_FIRED_KEEP_DAYS)
-    _fired.difference_update({key for key in _fired if key[2] < oldest_kept})
     key = (alarm, source, session)
     if key in _fired:
         return
+    oldest_kept = _today_et(datetime.now(UTC)) - timedelta(days=_FIRED_KEEP_DAYS)
+    _fired.difference_update({k for k in _fired if k[2] < oldest_kept})
     _fired.add(key)
-    capture_message(template, level="warning", params=params)
+    capture_message(
+        template,
+        level="warning",
+        tags={"component": "rollups", "alert": alarm, "source": source},
+        params=params,
+    )
 
 
-def _report_loop_failure(source: str, exc: Exception) -> None:
-    """Log a loop iteration that raised, and send ``rollup_loop_failed`` once per session.
+def _error_fields(exc: Exception) -> dict[str, str]:
+    """What a failure log line carries about ``exc``: its type, its text and its traceback.
+
+    The throttled logger takes ``extra`` and no ``exc_info``, so the traceback is text.
+    """
+    return {
+        "err_type": type(exc).__name__,
+        "err": str(exc),
+        "traceback": "".join(traceback.format_exception(exc)),
+    }
+
+
+def _report_loop_failure(source: str, exc: Exception, pass_name: str = "") -> None:
+    """Log a loop failure, and send ``rollup_loop_failed`` once per session.
 
     ``source`` names the loop, ``scheduler`` or ``heartbeat``: each has its own alarm.
+    ``pass_name`` is the pass whose ``is_active`` or ``next_wake`` raised, or empty for
+    a failure of the whole iteration. The log line is throttled per loop and pass.
     """
-    log.error(
-        "rollup loop iteration failed",
-        extra={"loop": source, "err_type": type(exc).__name__, "err": str(exc)},
-        exc_info=exc,
+    rate_limited_log.warning(
+        scope="rollups",
+        kind="loop_failed",
+        message="rollup loop failed",
+        extra={"loop": source, "rollup": pass_name, **_error_fields(exc)},
+        key=f"{source}:{pass_name}",
     )
     fire_once(
         "rollup_loop_failed",
@@ -148,10 +188,12 @@ async def _run_pass(rollup: RollupPass, now: datetime) -> None:
     try:
         await rollup.run(now)
     except Exception as exc:
-        log.error(
-            "rollup pass failed",
-            extra={"rollup": rollup.name, "err_type": type(exc).__name__, "err": str(exc)},
-            exc_info=exc,
+        rate_limited_log.warning(
+            scope="rollups",
+            kind="pass_failed",
+            message="rollup pass failed",
+            extra={"rollup": rollup.name, **_error_fields(exc)},
+            key=rollup.name,
         )
         fire_once(
             "rollup_failed",
@@ -165,28 +207,67 @@ async def _run_pass(rollup: RollupPass, now: datetime) -> None:
     state.rollup_last_success[rollup.name] = now
 
 
+def _is_active(rollup: RollupPass, now: datetime, source: str) -> bool:
+    """Whether ``rollup`` is active at ``now``; a raise counts as inactive and is reported.
+
+    ``source`` is the loop asking. One pass's bug must not keep the passes after it from
+    running, or from being watched.
+    """
+    try:
+        return rollup.is_active(now)
+    except Exception as exc:
+        _report_loop_failure(source, exc, rollup.name)
+        return False
+
+
+def _asked_wake(rollup: RollupPass, now: datetime) -> datetime | None:
+    """The wake ``rollup`` asks for, at least ``_MIN_WAKE_S`` after ``now``; None if it raises.
+
+    The floor is applied, not a filter: a wake not ahead of the clock still means the
+    pass wants to run again soon. A pass whose ``next_wake`` raises (or returns what
+    cannot be compared with a time) asks for nothing, and the other passes' wakes count.
+    """
+    try:
+        return max(rollup.next_wake(now), now + timedelta(seconds=_MIN_WAKE_S))
+    except Exception as exc:
+        _report_loop_failure("scheduler", exc, rollup.name)
+        return None
+
+
 async def _schedule_once(passes: list[RollupPass]) -> None:
     """Run every active pass once, then sleep to the earliest wake any of them asks for.
 
     The wake is the next UTC minute boundary unless an active pass asks for an earlier
-    one. A wake not after the clock is dropped: sleeping zero would run the passes again
-    and again, so such a pass is run at the next boundary like one that asked for none.
+    one, and no wake is nearer than ``_MIN_WAKE_S``. An inactive pass's ``next_wake`` is
+    not asked.
     """
     now = datetime.now(UTC)
-    for rollup in [p for p in passes if p.is_active(now)]:
+    for rollup in [p for p in passes if _is_active(p, now, "scheduler")]:
         await _run_pass(rollup, now)
     now = datetime.now(UTC)  # a pass can take a while
-    asked = [p.next_wake(now) for p in passes if p.is_active(now)]
-    await _sleep_until(min([_next_minute(now), *(wake for wake in asked if wake > now)]))
+    wakes = [_next_minute(now)]
+    for rollup in passes:
+        if not _is_active(rollup, now, "scheduler"):
+            continue
+        wake = _asked_wake(rollup, now)
+        if wake is not None:
+            wakes.append(wake)
+    await _sleep_until(min(wakes))
 
 
 async def _scheduler_loop(passes: list[RollupPass]) -> None:
     """Run ``_schedule_once`` forever; an iteration that raises is reported and retried.
 
     The guard is ``except Exception``, so a cancel still ends the loop. A pass's own
-    failure is handled inside ``_run_pass``; this catches what is outside it, such as
-    a raising ``is_active`` or ``next_wake``. The retry waits ``_LOOP_RETRY_S``, so a bug
-    that raises every time costs a log line a minute, not a spin.
+    failure is handled inside ``_run_pass``, and a raising ``is_active`` or ``next_wake``
+    inside ``_is_active`` and ``_asked_wake``; this catches what is outside them. The
+    retry waits ``_LOOP_RETRY_S``, so a bug that raises every time costs a log line a
+    minute, not a spin.
+
+    Each iteration ends in ``asyncio.sleep(0)``. An iteration can return without ever
+    awaiting (a pass that does not suspend, and a wake the clock has already passed by
+    the time the loop sleeps), and the loop must not hold the event loop however that
+    goes: the websocket feeds share it.
     """
     while True:
         try:
@@ -194,6 +275,7 @@ async def _scheduler_loop(passes: list[RollupPass]) -> None:
         except Exception as exc:
             _report_loop_failure("scheduler", exc)
             await asyncio.sleep(_LOOP_RETRY_S)
+        await asyncio.sleep(0)
 
 
 def _check_stuck(
@@ -213,7 +295,7 @@ def _check_stuck(
     """
     limit = timedelta(seconds=ROLLUP_STUCK_S)
     for rollup in passes:
-        if not rollup.is_active(now):
+        if not _is_active(rollup, now, "heartbeat"):  # a raise counts as inactive too
             active_since.pop(rollup.name, None)
             continue
         since = active_since.setdefault(rollup.name, now)
