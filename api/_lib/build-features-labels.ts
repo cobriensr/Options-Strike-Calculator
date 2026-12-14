@@ -6,7 +6,8 @@
  * Scope: pulls structured labels out of the latest `review` analysis for
  * a date, derives outcome-driven labels (settlement direction, range
  * category, flow-vs-settlement agreement), then upserts the result into
- * `day_labels`. Behaviour unchanged — handler used to own this verbatim.
+ * `day_labels`. The flow-vs-settlement label comes from `flowWasDirectional`
+ * (build-features-flow.ts), each source's side per `flowSide`.
  */
 import { getDb } from './db.js';
 import { Sentry } from './sentry.js';
@@ -117,8 +118,8 @@ export async function extractLabelsForDate(
             ? 'WIDE'
             : 'EXTREME';
 
-    // Flow was directional? Compare the majority side at 630 ET (NCP - NPP per
-    // source, see flowSide) vs the settlement direction.
+    // Flow was directional? Compare the majority side at 630 ET (each source's
+    // side per flowSide) vs the settlement direction.
     const flowRows = (await sql`
       SELECT timestamp, source, ncp, npp
       FROM flow_data

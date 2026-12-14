@@ -126,8 +126,12 @@ export function computeETFDivergence(
   return netSide != null && etfSide != null && netSide !== etfSide;
 }
 
-/** The label's checkpoint, in minutes after midnight ET: 10:30 ET (09:30 CT), t2. */
-const LABEL_CHECKPOINT_MINUTES = 630;
+/**
+ * The label's checkpoint, in minutes after midnight ET: 10:30 ET (09:30 CT),
+ * the t2 entry of CHECKPOINTS. `CHECKPOINTS` is a fixed tuple, so the index is
+ * checked: it cannot be undefined under noUncheckedIndexedAccess.
+ */
+const LABEL_CHECKPOINT_MINUTES = CHECKPOINTS[1].minutes;
 
 /**
  * Did the majority side of the agreement sources at the label's checkpoint

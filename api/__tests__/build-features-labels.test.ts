@@ -431,7 +431,7 @@ describe('extractLabelsForDate', () => {
     ]); // flow_data
 
     const l = (await extractLabelsForDate(DATE)) as FeatureRow;
-    // bullishCount == bearishCount == 0 → flowDirection null → label null.
+    // no source has a side → tie at 0/0 → label null
     expect(l.flow_was_directional).toBeNull();
   });
 });
