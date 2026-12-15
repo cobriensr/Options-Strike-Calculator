@@ -782,29 +782,32 @@ describe('plot-analysis-prompts.ts', () => {
           },
         );
 
-        // The live prompt's Rule 8 ranking, weights and the SPX 31% figure were
-        // scored on the sign of NCP alone, so the guidance may not present them
-        // as a result this plot confirms.
-        it('flow_reliability guidance asks whether SPX Net Flow is still an anti-signal on NCP - NPP, and says the live 10% and 31% came from the NCP-alone scoring', () => {
+        // The live prompt's SPX 40% figure is the December rescore (NCP - NPP,
+        // 156 days, settlement against the open), while this plot scores only the
+        // labeled days, so the guidance may not present the figure as a result
+        // this plot confirms.
+        it('flow_reliability guidance asks whether SPX Net Flow is still an anti-signal on NCP - NPP, and says the live 40% is the 156-day rescore', () => {
           const g = tagText(plotBlock('flow_reliability'), 'analysis_guidance');
 
           expect(g).toContain(
             'whether SPX Net Flow is still an anti-signal when scored on NCP - NPP',
           );
           expect(g).toContain(
-            'the live prompt weights it at 10% and gives it 31% accuracy, and both figures come from the older scoring on the sign of NCP alone',
+            'the live prompt gives it 40% accuracy, rescored on NCP - NPP over 156 days of settlement against the open',
           );
           expect(g).toContain(
-            'a gap between them and this plot can be the change of method or of sample, not a change in the market',
+            'while this plot scores only the labeled days, so a gap between them can be the sample, not a change in the market',
           );
           expect(g).not.toMatch(/confirmed/i);
         });
 
+        // The Rule 8 weights were not rescored: the live prompt kept them from
+        // the older NCP-alone scoring.
         it('flow_reliability guidance ties the Rule 8 weights to the same NCP-alone scoring', () => {
           const g = tagText(plotBlock('flow_reliability'), 'analysis_guidance');
 
           expect(g).toContain(
-            'does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%), which came from the same NCP-alone scoring?',
+            'does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%)? Those weights came from the older NCP-alone scoring and were kept when the accuracy figures were rescored.',
           );
         });
 

@@ -837,10 +837,11 @@ const HIERARCHY_LINES = [
   '- Max pain: only predictive in the final 2 hours when combined with gamma wall alignment. In isolation it has near-zero predictive power.',
 ];
 
-// The :1144 directional check is NOT changed by the range-risk work: the owner
-// approved dropping "7/9" from the two entry gates only.
+// The directional check's rule (Market Tide plus 2 of 3) is unchanged by the
+// range-risk work: the owner approved dropping "7/9" from the two entry gates
+// only. Its figures were rescored on 2026-12-14 (Rule 8, 156 days).
 const DIRECTIONAL_CHECK_LINE =
-  '2. Directional flow agreement from ML-validated sources: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — ML validation across 36 sessions shows it predicts settlement direction only 31% of the time (anti-signal). The reliable directional sources are QQQ Net Flow (61%), Market Tide (61%), SPY ETF Tide (59%), QQQ ETF Tide (59%). This weighting applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.';
+  '2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) scored above the 56% that always calling up would have; QQQ Net Flow scored 56%, and the ETF Tides were scored on too few days to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.';
 
 describe('analyze system prompt — the IV Spike Alert is gone', () => {
   it('has no IV Spike Alert paragraph and none of its figures', () => {
@@ -998,10 +999,149 @@ describe('analyze system prompt — the two entry gates no longer ask for 7/9 fl
     expect(PROMPT).not.toContain('HIGH confidence + ');
   });
 
-  it('leaves the directional check exactly as it was', () => {
+  it("keeps the directional check's rule, with the rescored figures", () => {
     // Not approved for change: it still asks for Market Tide plus 2 of 3.
     expect(PROMPT).toContain(DIRECTIONAL_CHECK_LINE);
   });
+});
+
+// Rule 8 as rescored on 2026-12-14: 156 trading days, each source's side the
+// sign of NCP - NPP at 9:00 AM CT, against settlement versus the open.
+const RULE8_HEADING = 'RULE 8: Flow Signal Weighting (Data-Informed)';
+const RULE8_FRAME =
+  'Directional accuracy, rescored in December 2026 on 156 trading days (February–December 2026): each source\'s side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its open. SPX settled up on 56% of those days, so a source that called "up" every day would have scored 56%; compare each figure with that, not with 50%. The 56% is a yardstick for these figures, not a lean for today\'s direction. The figures cover all VIX levels together; none is split by VIX.';
+const RULE8_SOURCE_LINES = [
+  '- Market Tide: 62% (95% interval 54–69%) — the only source scored on all 156 days that beat 56%, though its interval still reaches below it',
+  '- QQQ Net Flow: 56% (48–63%) — no better than always calling up',
+  '- SPY Net Flow: 56% (48–63%) — no better than always calling up; do not use for direction',
+  '- SPY ETF Tide: 56% (41–69%) and QQQ ETF Tide: 62% (48–75%), scored on only 45 of the 156 days — too few days to judge',
+  '- 0DTE Index: 49% (35–63%), scored on only 43 of the 156 days — too few days to judge; do not use for direction',
+  '- SPX Net Flow: 40% (33–48%) — ANTI-SIGNAL: wrong on direction more often than right',
+];
+const RULE8_WEIGHTING_HIERARCHY =
+  'Weighting hierarchy for structure selection:';
+
+describe('analyze system prompt — the flow accuracy figures are the December rescore', () => {
+  const lines = PROMPT.split('\n');
+
+  it.each([
+    '31%',
+    '47%',
+    '59%',
+    '61%',
+    '36 labeled',
+    '36 sessions',
+    'highest directional accuracy',
+    'consistently reliable',
+    'almost always right',
+    'almost always more reliable',
+    'strongest pair',
+    'ML-validated',
+  ])('has no "%s"', (stale) => {
+    expect(PROMPT).not.toContain(stale);
+  });
+
+  it('opens Rule 8 with the rescore frame, on its own line', () => {
+    expect(lines).toContain(RULE8_FRAME);
+  });
+
+  it.each(RULE8_SOURCE_LINES)('lists %s', (line) => {
+    expect(lines).toContain(line);
+  });
+
+  it('keeps the frame and the six source lines between the Rule 8 heading and the weighting hierarchy', () => {
+    expect(PROMPT).toContain(
+      [
+        RULE8_HEADING,
+        RULE8_FRAME,
+        ...RULE8_SOURCE_LINES,
+        RULE8_WEIGHTING_HIERARCHY,
+      ].join('\n'),
+    );
+  });
+
+  it('keeps the weights, in the opening line and in the five weighting items', () => {
+    expect(PROMPT).toContain(
+      'Apply Rule 8 weighting (Market Tide 30%, QQQ Net Flow 25%, ETF Tide 20%, SPY 15%, SPX 10%).',
+    );
+    expect(lines).toContain(
+      '1. Market Tide (30%) — broad market context; the best directional record of the sources scored on all 156 days',
+    );
+    expect(lines).toContain('2. QQQ Net Flow (25%)');
+    expect(lines).toContain(
+      '3. SPY/QQQ ETF Tide (20%) — hedging-filtered signal, supplements primary flow',
+    );
+    expect(lines).toContain(
+      '4. SPY Net Flow (15%) — confirms/contradicts primary signals',
+    );
+    expect(lines).toContain(
+      '5. SPX Net Flow (10%) — KNOWN ANTI-SIGNAL for direction at VIX < 25. Do not let SPX Net Flow override a consensus from Market Tide + QQQ + ETF Tide.',
+    );
+  });
+
+  it('keeps the instructions the rescore does not change', () => {
+    expect(PROMPT).toContain(
+      'When Market Tide and QQQ Net Flow agree: HIGH confidence in the flow direction.',
+    );
+    expect(PROMPT).toContain(
+      'Increase SPX weight to 35% and reduce Market Tide to 25% when VIX > 25.',
+    );
+    expect(PROMPT).toContain(
+      'ETF Tide data is part of the primary flow hierarchy (Rule 8, 20% weight).',
+    );
+  });
+
+  it.each([
+    [
+      'the SPX Net Flow section',
+      'Rescored on 156 trading days (see Rule 8), SPX Net Flow called the settlement direction only 40% of the time (95% interval 33–48%, below even a coin flip: an anti-signal).',
+    ],
+    [
+      'the Market Tide against SPX comparison',
+      '- Market Tide has the better directional record (62% vs 40%; see Rule 8).',
+    ],
+    [
+      'the SPY flow description',
+      'SPY flow scored 56% for direction, no better than always calling up (Rule 8).',
+    ],
+    [
+      'the delta flow section',
+      'SPX Net Flow is a known anti-signal for direction at VIX < 25 (40% accuracy; see Rule 8).',
+    ],
+    [
+      'Rule 10, first paragraph',
+      'SPX Net Flow is an anti-signal for settlement direction at VIX < 25 (40% accuracy across 156 days; see Rule 8).',
+    ],
+    [
+      'Rule 10, consensus bullet',
+      '- Do not let the positive SPX NCP prevent a directional CCS recommendation when Market Tide + QQQ + ETF Tide agree on direction. SPX calls the settlement direction only 40% of the time (Rule 8).',
+    ],
+    [
+      'Rule 10, two-signal partial divergence',
+      'SPX is already weighted at 10% and has 40% directional accuracy (Rule 8) — even partial disagreement from the other sources should override it. Flag as MODERATE confidence and note which sources are confirming.',
+    ],
+    [
+      'the ETF Tide divergence section',
+      "(Rule 8, 20% weight). Their directional accuracy can't be judged yet: they were scored on only 45 of 156 days (Rule 8). Use them as a core signal alongside Market Tide and QQQ Net Flow, not just a tiebreaker.",
+    ],
+    [
+      'the directionalOpportunity recommendation format',
+      '- Direction (LONG CALL vs LONG PUT) based on the criterion 2 flow sources + gamma acceleration',
+    ],
+    [
+      'the directionalOpportunity review-mode note',
+      '[which criterion 2 sources confirmed, which negative gamma zone provided acceleration]',
+    ],
+    [
+      'the output schema example',
+      '"entryTiming": "Now — criterion 2 flow sources aligned for 2+ hours with no reversal signals",',
+    ],
+  ])(
+    'states the rescored figure or the named source set in %s',
+    (_where, text) => {
+      expect(PROMPT).toContain(text);
+    },
+  );
 });
 
 describe('analyze system prompt — the calibration block states what the 52 labeled days support', () => {
