@@ -72,7 +72,7 @@ function makeNetPremTick(overrides: Record<string, unknown> = {}) {
   };
 }
 
-/** Stubs global fetch so all 3 ticker calls return the same data */
+/** Stubs global fetch so every UW call returns the same data */
 function stubFetchWith(data: unknown[], ok = true) {
   vi.stubGlobal(
     'fetch',
@@ -232,7 +232,7 @@ describe('fetch-net-flow handler', () => {
 
   // ── Happy path ────────────────────────────────────────────
 
-  it('fetches all 3 tickers and stores results', async () => {
+  it('fetches only SPX and stores spx_flow', async () => {
     process.env.UW_API_KEY = 'uwkey';
     const tick = makeNetPremTick();
     stubFetchWith([tick]);
@@ -245,35 +245,28 @@ describe('fetch-net-flow handler', () => {
     await handler(req, res);
 
     expect(res._status).toBe(200);
-    expect(res._json).toMatchObject({ stored: true });
+    expect(res._json).toMatchObject({ status: 'success', stored: true });
 
-    // 3 fetch calls — one per ticker (SPX, SPY, QQQ)
-    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(3);
+    // One UW call, for SPX. SPY and QQQ net flow come from the uw-stream
+    // rollup, so the cron must not fetch or write them.
+    const urls = vi.mocked(globalThis.fetch).mock.calls.map((c) => c[0]);
+    expect(urls).toEqual([
+      'https://api.unusualwhales.com/api/stock/SPX/net-prem-ticks',
+    ]);
 
-    // INSERTs now batch through sql.transaction — one transaction per ticker.
-    expect(mockTransaction).toHaveBeenCalledTimes(3);
-    // Direct sql calls are only the 3 data-quality SELECTs.
-    expect(mockSql).toHaveBeenCalledTimes(3);
-  });
-
-  it('includes all 3 sources in results', async () => {
-    process.env.UW_API_KEY = 'uwkey';
-    const tick = makeNetPremTick();
-    stubFetchWith([tick]);
-
-    const req = mockRequest({
-      method: 'GET',
-      headers: { authorization: 'Bearer test-secret' },
-    });
-    const res = mockResponse();
-    await handler(req, res);
+    // One batched INSERT transaction, every statement for spx_flow.
+    expect(mockTransaction).toHaveBeenCalledTimes(1);
+    expect(txnInsertValues).toHaveLength(1);
+    expect(txnInsertValues[0]![2]).toBe('spx_flow');
+    // The one direct sql call is the data-quality SELECT, for spx_flow.
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    expect(mockSql.mock.calls[0]).toContain('spx_flow');
 
     const { results } = res._json as {
       results: Record<string, { stored: number }>;
     };
+    expect(Object.keys(results)).toEqual(['spx_flow']);
     expect(results.spx_flow).toMatchObject({ stored: 1 });
-    expect(results.spy_flow).toMatchObject({ stored: 1 });
-    expect(results.qqq_flow).toMatchObject({ stored: 1 });
   });
 
   it('returns stored: false for empty API responses', async () => {
@@ -292,10 +285,9 @@ describe('fetch-net-flow handler', () => {
       results: Record<string, { stored: number }>;
     };
     expect(results.spx_flow).toMatchObject({ stored: 0 });
-    expect(results.spy_flow).toMatchObject({ stored: 0 });
-    expect(results.qqq_flow).toMatchObject({ stored: 0 });
-    // No inserts, only 3 data-quality SELECTs
-    expect(mockSql).toHaveBeenCalledTimes(3);
+    // No inserts, only the one data-quality SELECT
+    expect(mockTransaction).not.toHaveBeenCalled();
+    expect(mockSql).toHaveBeenCalledTimes(1);
   });
 
   it('returns stored: false when API response has no data field', async () => {
@@ -356,9 +348,9 @@ describe('fetch-net-flow handler', () => {
     expect(res._status).toBe(200);
     // Both ticks fall in the 14:00 window, so the stored candle should have
     // cumulated values: ncp = 100000+200000 = 300000, npp = -50000+-100000 = -150000
-    // One transaction per ticker (3) + 3 data-quality SELECTs.
-    expect(mockTransaction).toHaveBeenCalledTimes(3);
-    expect(mockSql).toHaveBeenCalledTimes(3);
+    // One transaction (SPX only) + 1 data-quality SELECT.
+    expect(mockTransaction).toHaveBeenCalledTimes(1);
+    expect(mockSql).toHaveBeenCalledTimes(1);
 
     // Check the first INSERT (captured from inside the transaction) has the
     // cumulated ncp value. Bound values: date, timestamp, source, ncp, npp, netVolume
@@ -398,37 +390,28 @@ describe('fetch-net-flow handler', () => {
     const res = mockResponse();
     await handler(req, res);
 
-    // Two 5-min windows (14:00, 14:05): storeAllCandles batches 2 candles
-    // per ticker in one transaction → 3 transactions (one per ticker),
-    // each issuing 2 INSERTs (6 total) + 3 data-quality SELECTs.
-    expect(mockTransaction).toHaveBeenCalledTimes(3);
-    expect(txnInsertValues).toHaveLength(6);
-    expect(mockSql).toHaveBeenCalledTimes(3);
+    // Two 5-min windows (14:00, 14:05): storeAllCandles batches the 2 candles
+    // in one transaction issuing 2 INSERTs + 1 data-quality SELECT.
+    expect(mockTransaction).toHaveBeenCalledTimes(1);
+    expect(txnInsertValues).toHaveLength(2);
+    expect(mockSql).toHaveBeenCalledTimes(1);
   });
 
   // ── Error handling ────────────────────────────────────────
 
-  it('handles individual ticker API failures gracefully', async () => {
+  it('error: UW answers 500 → status error, not success, captured with the leg tags', async () => {
     // The mocked 500 is retried by withRetry (1 s + 2 s backoff). Fake
     // setTimeout so the retries don't burn wall time; Date is faked too so
     // the market-hours clock can be re-pinned on the fake clock.
     vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] });
     vi.setSystemTime(MARKET_TIME);
     process.env.UW_API_KEY = 'uwkey';
-
-    // First call succeeds, second/third fail
-    let callCount = 0;
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockImplementation(async () => {
-        callCount++;
-        if (callCount === 1) {
-          return {
-            ok: true,
-            json: async () => ({ data: [makeNetPremTick()] }),
-          };
-        }
-        return { ok: false, status: 500, text: async () => 'Server error' };
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 500,
+        text: async () => 'Server error',
       }),
     );
 
@@ -441,93 +424,34 @@ describe('fetch-net-flow handler', () => {
     await vi.advanceTimersByTimeAsync(6_000);
     await run;
 
-    // Should still return 200 — per-ticker errors are caught
-    expect(res._status).toBe(200);
-    expect(res._json).toMatchObject({ stored: true });
-  });
-
-  it('handles fetch throwing for a ticker without crashing', async () => {
-    process.env.UW_API_KEY = 'uwkey';
-
-    let callCount = 0;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockImplementation(async () => {
-        callCount++;
-        if (callCount === 1) {
-          return {
-            ok: true,
-            json: async () => ({ data: [makeNetPremTick()] }),
-          };
-        }
-        throw new Error('Parse error');
-      }),
-    );
-
-    const req = mockRequest({
-      method: 'GET',
-      headers: { authorization: 'Bearer test-secret' },
-    });
-    const res = mockResponse();
-    await handler(req, res);
-
-    // Should still return 200 with partial results
-    expect(res._status).toBe(200);
-  });
-
-  // ── Status demotion on partial / total failure (BE-CRON-H4) ─
-
-  it('partial: one source fails → status partial, healthy sources still stored', async () => {
-    // The mocked 500 is retried by withRetry (1 s + 2 s backoff). Fake
-    // setTimeout so the retries don't burn wall time; Date is faked too so
-    // the market-hours clock can be re-pinned on the fake clock.
-    vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] });
-    vi.setSystemTime(MARKET_TIME);
-    process.env.UW_API_KEY = 'uwkey';
-    // SPX succeeds; SPY and QQQ fetches fail.
-    let callCount = 0;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockImplementation(async () => {
-        callCount++;
-        if (callCount === 1) {
-          return {
-            ok: true,
-            json: async () => ({ data: [makeNetPremTick()] }),
-          };
-        }
-        return { ok: false, status: 500, text: async () => 'Server error' };
-      }),
-    );
-
-    const req = mockRequest({
-      method: 'GET',
-      headers: { authorization: 'Bearer test-secret' },
-    });
-    const res = mockResponse();
-    const run = handler(req, res);
-    await vi.advanceTimersByTimeAsync(6_000);
-    await run;
-
+    // The cron still answers 200, but its status says the run failed.
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({
-      status: 'partial',
-      failureCount: 2,
-      // `stored` is true because at least one source landed.
-      stored: true,
+      status: 'error',
+      failureCount: 1,
+      stored: false,
+      results: { spx_flow: { stored: 0 } },
     });
-    const { results } = res._json as {
-      results: Record<string, { stored: number }>;
-    };
-    // The healthy SPX leg's data survived the SPY/QQQ rejections.
-    expect(results.spx_flow).toMatchObject({ stored: 1 });
-    expect(results.spy_flow).toMatchObject({ stored: 0 });
-    expect(results.qqq_flow).toMatchObject({ stored: 0 });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      expect.any(Error),
+      expect.objectContaining({
+        tags: expect.objectContaining({
+          cron: 'fetch-net-flow',
+          ticker: 'SPX',
+          source: 'spx_flow',
+        }),
+      }),
+    );
+    // Retries exhausted: the first try plus two retries.
+    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(3);
+    expect(mockTransaction).not.toHaveBeenCalled();
   });
 
-  it('error: all sources fail → status error and stored:false (not unconditional success)', async () => {
+  it('error: fetch throwing → status error, not success, logged and captured by name', async () => {
     process.env.UW_API_KEY = 'uwkey';
-    stubFetchWith([], false); // all 3 fetches return non-ok (429)
+    const fetchError = new Error('Parse error');
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(fetchError));
 
     const req = mockRequest({
       method: 'GET',
@@ -539,34 +463,31 @@ describe('fetch-net-flow handler', () => {
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({
       status: 'error',
-      failureCount: 3,
+      failureCount: 1,
       stored: false,
     });
-    expect(Sentry.captureMessage).toHaveBeenCalledWith(
-      'Cron fetch-net-flow returned status error',
-      cronHealthEvent('fetch-net-flow', 'cron-status-error'),
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      fetchError,
+      expect.objectContaining({
+        tags: expect.objectContaining({
+          cron: 'fetch-net-flow',
+          source: 'spx_flow',
+        }),
+      }),
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: fetchError, source: 'spx_flow' }),
+      'Failed to fetch net flow',
     );
   });
 
-  it('partial: one source batch INSERT rejects → status partial, tagged capture, not success (R4)', async () => {
-    process.env.UW_API_KEY = 'uwkey';
-    stubFetchWith([makeNetPremTick()]);
+  // ── Status on failure (BE-CRON-H4) ─────────────────────────
+  //
+  // With one source a run is either whole or failed: `partial` cannot happen.
 
-    // Reject the batch INSERT for one source only. The txn stub records the
-    // bound values so the failing leg is chosen by its `source`, not by call
-    // order (the three sources run one after another).
-    const dbError = new Error('connection lost');
-    mockTransaction.mockImplementation(
-      async (fn: (txn: (...args: unknown[]) => unknown) => unknown[]) => {
-        const bound: unknown[][] = [];
-        const queries = fn((_strings: unknown, ...values: unknown[]) => {
-          bound.push(values);
-          return {};
-        });
-        if (bound.some((values) => values.includes('spx_flow'))) throw dbError;
-        return queries.map(() => [{ id: 1 }]);
-      },
-    );
+  it('error: UW answers 429 → status error and stored:false (not unconditional success)', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    stubFetchWith([], false); // the fetch returns non-ok (429)
 
     const req = mockRequest({
       method: 'GET',
@@ -577,15 +498,35 @@ describe('fetch-net-flow handler', () => {
 
     expect(res._status).toBe(200);
     expect(res._json).toMatchObject({
-      status: 'partial',
+      status: 'error',
       failureCount: 1,
-      // SPY and QQQ still landed, so something was stored.
-      stored: true,
-      results: {
-        spx_flow: { stored: 0 },
-        spy_flow: { stored: 1 },
-        qqq_flow: { stored: 1 },
-      },
+      stored: false,
+    });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-net-flow returned status error',
+      cronHealthEvent('fetch-net-flow', 'cron-status-error'),
+    );
+  });
+
+  it('error: the batch INSERT rejects → status error and stored:false, tagged capture, not success (R4)', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    stubFetchWith([makeNetPremTick()]);
+    const dbError = new Error('connection lost');
+    mockTransaction.mockRejectedValue(dbError);
+
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'error',
+      failureCount: 1,
+      stored: false,
+      results: { spx_flow: { stored: 0 } },
     });
     // One capture for the one failed write, carrying the leg's tags.
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
@@ -602,34 +543,13 @@ describe('fetch-net-flow handler', () => {
       expect.objectContaining({ err: dbError, source: 'spx_flow' }),
       'Failed to fetch net flow',
     );
-  });
-
-  it('error: every source batch INSERT rejects → status error and stored:false (R4)', async () => {
-    process.env.UW_API_KEY = 'uwkey';
-    stubFetchWith([makeNetPremTick()]);
-    mockTransaction.mockRejectedValue(new Error('connection lost'));
-
-    const req = mockRequest({
-      method: 'GET',
-      headers: { authorization: 'Bearer test-secret' },
-    });
-    const res = mockResponse();
-    await handler(req, res);
-
-    expect(res._status).toBe(200);
-    expect(res._json).toMatchObject({
-      status: 'error',
-      failureCount: 3,
-      stored: false,
-    });
-    expect(Sentry.captureException).toHaveBeenCalledTimes(3);
     expect(Sentry.captureMessage).toHaveBeenCalledWith(
       'Cron fetch-net-flow returned status error',
       cronHealthEvent('fetch-net-flow', 'cron-status-error'),
     );
   });
 
-  it('success: all sources succeed → status success', async () => {
+  it('success: the one source succeeds → status success', async () => {
     process.env.UW_API_KEY = 'uwkey';
     stubFetchWith([makeNetPremTick()]);
 
@@ -650,7 +570,7 @@ describe('fetch-net-flow handler', () => {
 
   // ── Fetch URL verification ────────────────────────────────
 
-  it('calls the correct UW API endpoints per ticker', async () => {
+  it('calls the SPX UW API endpoint and no other', async () => {
     process.env.UW_API_KEY = 'uwkey';
     stubFetchWith([]);
 
@@ -664,15 +584,9 @@ describe('fetch-net-flow handler', () => {
     const fetchMock = vi.mocked(globalThis.fetch);
     const urls = fetchMock.mock.calls.map((c) => c[0] as string);
 
-    expect(urls).toContain(
+    expect(urls).toEqual([
       'https://api.unusualwhales.com/api/stock/SPX/net-prem-ticks',
-    );
-    expect(urls).toContain(
-      'https://api.unusualwhales.com/api/stock/SPY/net-prem-ticks',
-    );
-    expect(urls).toContain(
-      'https://api.unusualwhales.com/api/stock/QQQ/net-prem-ticks',
-    );
+    ]);
   });
 
   it('passes the API key as Bearer token', async () => {
@@ -792,8 +706,6 @@ describe('fetch-net-flow handler', () => {
       results: Record<string, { stored: number; skipped: number }>;
     };
     expect(results.spx_flow).toMatchObject({ stored: 0, skipped: 1 });
-    expect(results.spy_flow).toMatchObject({ stored: 0, skipped: 1 });
-    expect(results.qqq_flow).toMatchObject({ stored: 0, skipped: 1 });
   });
 
   // ── Sampling boundary conditions ─────────────────────────
@@ -829,10 +741,10 @@ describe('fetch-net-flow handler', () => {
     await handler(req, res);
 
     expect(res._status).toBe(200);
-    // All 3 ticks → same 14:00 window → 1 candle per ticker
-    // 3 transactions (one per ticker) + 3 quality checks
-    expect(mockTransaction).toHaveBeenCalledTimes(3);
-    expect(mockSql).toHaveBeenCalledTimes(3);
+    // All 3 ticks → same 14:00 window → 1 candle
+    // 1 transaction + 1 quality check
+    expect(mockTransaction).toHaveBeenCalledTimes(1);
+    expect(mockSql).toHaveBeenCalledTimes(1);
 
     // The stored candle should have the cumulated value of all 3 ticks
     const callValues = txnInsertValues[0]!;
@@ -869,10 +781,9 @@ describe('fetch-net-flow handler', () => {
     const res = mockResponse();
     await handler(req, res);
 
-    // 3 windows × 3 tickers = 9 INSERTs batched across 3 transactions
-    // (one per ticker) + 3 data-quality SELECTs.
-    expect(mockTransaction).toHaveBeenCalledTimes(3);
-    expect(txnInsertValues).toHaveLength(9);
-    expect(mockSql).toHaveBeenCalledTimes(3);
+    // 3 windows = 3 INSERTs batched in 1 transaction + 1 data-quality SELECT.
+    expect(mockTransaction).toHaveBeenCalledTimes(1);
+    expect(txnInsertValues).toHaveLength(3);
+    expect(mockSql).toHaveBeenCalledTimes(1);
   });
 });

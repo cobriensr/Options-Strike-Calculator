@@ -62,8 +62,8 @@ This document outlines planned ML applications as sufficient labeled data is acc
 | Market Tide (all-in)       | `flow_data`        | `fetch-flow`            | 5 min       | NCP, NPP, net_volume                          |
 | Market Tide (OTM)          | `flow_data`        | `fetch-flow`            | 5 min       | NCP, NPP, net_volume                          |
 | SPX Net Flow               | `flow_data`        | `fetch-net-flow`        | 5 min       | NCP, NPP, net_volume                          |
-| SPY Net Flow               | `flow_data`        | `fetch-net-flow`        | 5 min       | NCP, NPP, net_volume                          |
-| QQQ Net Flow               | `flow_data`        | `fetch-net-flow`        | 5 min       | NCP, NPP, net_volume                          |
+| SPY Net Flow               | `flow_data`        | `uw-stream` rollup      | 5 min       | NCP, NPP, net_volume                          |
+| QQQ Net Flow               | `flow_data`        | `uw-stream` rollup      | 5 min       | NCP, NPP, net_volume                          |
 | SPY ETF Tide               | `flow_data`        | `fetch-etf-tide`        | 5 min       | NCP, NPP, net_volume                          |
 | QQQ ETF Tide               | `flow_data`        | `fetch-etf-tide`        | 5 min       | NCP, NPP, net_volume                          |
 | 0DTE Index Flow            | `flow_data`        | `fetch-zero-dte-flow`   | 5 min       | NCP, NPP, net_volume                          |

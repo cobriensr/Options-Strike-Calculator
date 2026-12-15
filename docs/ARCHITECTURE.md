@@ -509,7 +509,8 @@ Every handler in `api/cron/` checks `CRON_SECRET` (with `bearerMatches`). Most r
 | Cron                    | Source         | Target Table       | Data                           |
 | ----------------------- | -------------- | ------------------ | ------------------------------ |
 | `fetch-flow`            | Unusual Whales | `flow_data`        | Market Tide (all-in + OTM)     |
-| `fetch-net-flow`        | Unusual Whales | `flow_data`        | SPX, SPY, QQQ net flow         |
+| `fetch-net-flow`        | Unusual Whales | `flow_data`        | SPX net flow                   |
+| `uw-stream` rollup      | Unusual Whales | `flow_data`        | SPY, QQQ net flow (websocket)  |
 | `fetch-etf-tide`        | Unusual Whales | `flow_data`        | SPY, QQQ ETF fund flow         |
 | `fetch-zero-dte-flow`   | Unusual Whales | `flow_data`        | 0DTE-specific flow             |
 | `fetch-greek-flow`      | Unusual Whales | `flow_data`        | SPX 0DTE delta + vega flow     |

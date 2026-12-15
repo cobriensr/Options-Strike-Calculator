@@ -1,17 +1,23 @@
 /**
  * GET /api/cron/fetch-net-flow
  *
- * Fetches net premium ticks from Unusual Whales API for SPX, SPY, and QQQ.
+ * Fetches net premium ticks from Unusual Whales API for SPX.
  * Designed to run every 5 minutes during market hours via Vercel Cron.
+ *
+ * SPY and QQQ are no longer fetched here: the uw-stream net-flow rollup
+ * (uw-stream/src/rollups.py) writes 'spy_flow' and 'qqq_flow' from the
+ * websocket's net_flow channel. The REST backfill stops refetching them on
+ * and after the same date (WS_ROLLUP_CUTOVER in
+ * scripts/_lib/flow-data-backfill.mjs).
  *
  * IMPORTANT: The UW net-prem-ticks API returns per-minute INCREMENTAL data.
  * This endpoint cumulates the ticks and samples at 5-minute intervals to
  * produce the same NCP/NPP values visible on the Net Flow charts.
  *
- * Stores in the same flow_data table as Market Tide with source names:
- *   'spx_flow', 'spy_flow', 'qqq_flow'
+ * Stores in the same flow_data table as Market Tide with source name:
+ *   'spx_flow'
  *
- * Total API calls per invocation: 3 (one per ticker)
+ * Total API calls per invocation: 1 (SPX)
  *
  * Environment: UW_API_KEY, CRON_SECRET (for Vercel cron auth)
  */
@@ -33,8 +39,6 @@ import {
 
 const TICKERS: Array<{ ticker: string; source: string }> = [
   { ticker: 'SPX', source: 'spx_flow' },
-  { ticker: 'SPY', source: 'spy_flow' },
-  { ticker: 'QQQ', source: 'qqq_flow' },
 ];
 
 // ── Types ───────────────────────────────────────────────────
@@ -181,12 +185,13 @@ export default withCronInstrumentation(
     > = {};
 
     // Count per-source failures so the handler can demote its status when
-    // some (partial) or all (error) sources fail. Without this the cron
-    // returned `success` unconditionally — a full UW outage looked like a
-    // healthy zero-row run and the Sentry monitor stayed green (BE-CRON-H4).
+    // a source fails. Without this the cron returned `success`
+    // unconditionally — a full UW outage looked like a healthy zero-row run
+    // and the Sentry monitor stayed green (BE-CRON-H4). With one source the
+    // status is `success` or `error`; `partial` needs a second source.
     let failureCount = 0;
 
-    // Fetch all tickers sequentially to respect UW concurrency limit
+    // Fetch the tickers sequentially to respect UW concurrency limit
     for (const { ticker, source } of TICKERS) {
       try {
         const candles = await withRetry(() => fetchNetFlow(apiKey, ticker));
@@ -196,9 +201,9 @@ export default withCronInstrumentation(
         failureCount += 1;
         logger.warn({ err, ticker, source }, 'Failed to fetch net flow');
         // Surface to Sentry — the prior version only logger.warned and
-        // returned a zero-candle tuple, so a 3-ticker UW outage looked
-        // like a successful run with three flat flow lines. Net flow
-        // feeds Claude analyze context; silent zeros = bad decisions.
+        // returned a zero-candle tuple, so a UW outage looked like a
+        // successful run with flat flow lines. Net flow feeds Claude
+        // analyze context; silent zeros = bad decisions.
         Sentry.captureException(err, {
           tags: { cron: 'fetch-net-flow', ticker, source },
         });
@@ -227,7 +232,8 @@ export default withCronInstrumentation(
 
     // Status demotion via the shared helper: all sources failed → 'error',
     // some failed → 'partial', none → 'success'. The source count is derived
-    // from the TICKERS list, not a literal, so 'error' tracks the list size.
+    // from the TICKERS list, not a literal, so 'error' tracks the list size
+    // (with one source, a failure is 'error' and 'partial' cannot occur).
     const status = deriveCronStatus(failureCount, TICKERS.length);
     // `allFailed` still drives the `stored` metadata flag below.
     const allFailed = status === 'error';
