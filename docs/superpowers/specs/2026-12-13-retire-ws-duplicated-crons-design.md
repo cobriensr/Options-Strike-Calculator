@@ -118,6 +118,7 @@ The inner join leaves out a label with no ticks, as `HAVING COUNT(*) > 0` would.
   - Two exceptions. If the L+1 run fails, the L+6 run writes L with the whole window. `cronGuard`'s default market-hours gate runs from 09:25 ET to 5 minutes after the close, so the cron writes a close label, and that label keeps only its first minute.
   - Whether UW's `net-prem-ticks` includes the minute in progress is UW behavior and is unchecked.
   - The rollup reproduces the common case with `$cutoff`. Phase 0a picks `$cutoff` (0 or 60 s) and `$session_start` (ET midnight or 09:30 ET) by fit against the REST rows. Phase 4b fits both again for SPX; SPX may not share SPY's values.
+  - Picked on 2026-12-14: `$session_start` = ET midnight, and `$cutoff` = 90 s. The fit's minimum was 90 s, outside the 0/60 s pair, matching the cron's `created_at` of L + 89.5 s. At 60 s one gate missed. The owner chose 90 s (Phase 0 results).
 - **When a label is ready.** Rows land late. `uw-stream/src/pipeline_stats.py` and `docs/superpowers/specs/uw-stream-pipeline-diagnostics-2026-11-13.md` record rows landing 24–44 s late at every :x0 and :x5 minute, which are exactly the label boundaries. Handlers also flush on a 2 s batch, with retries. Since `DO NOTHING` keeps the first value for good, the wall clock alone isn't enough. Label L is ready when either:
   - (a) the ticker's newest stored tick has `ts ≥ L + $cutoff + SETTLE_S`. The net-flow handler flushes in order (`flush_concurrency` defaults to 1 in `uw-stream/src/handlers/base.py`). So if UW sends ticks in `ts` order, a stored tick past the cutoff means every earlier tick has been stored too. Phase 0a measures how often ticks arrive out of `ts` order, which `SETTLE_S` has to cover.
   - (b) the wall clock has passed `L + $cutoff + MAX_WAIT_S`, **and** either the net-flow handler has written a row, for any ticker, stamped at or past `L + $cutoff`, or it is past 17:00 CT. This covers a quiet ticker, the close label (after which ticks may stop), and one ticker's socket being down.
@@ -564,7 +565,7 @@ Day 1 ran on 2026-12-14. The full result files are in `docs/tmp/retire-ws-crons/
 
 Open after day 1:
 
-- The 0a cutoff, 60 s or 90 s (owner, before Task 8).
+- ~~The 0a cutoff, 60 s or 90 s.~~ Settled 2026-12-14: the owner chose 90 s.
 - Whether Phase 5 runs one statement over all 17 labels instead of one per label, given the sequential scans (before Task 12).
 - The QQQ put correlation goes to the owner with sessions 2 and 3's numbers if it still misses. NDX needs an exemption from the pairing test.
 - RUTW GEX: no rows under any label; cause unknown.

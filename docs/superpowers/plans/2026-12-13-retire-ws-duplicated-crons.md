@@ -332,7 +332,7 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
 - Consumes: `session_bounds` and `NetFlowHandler.flushed_through` (Task 7a), the `net_flow_mark` callable (Task 7b), `db.fetch(label, sql, *args)` and `db.execute(label, sql, *args)`.
 - Produces:
   - `NET_FLOW_SOURCES: dict[str, str] = {"SPY": "spy_flow", "QQQ": "qqq_flow"}`; Task 11 adds `"SPX": "spx_flow"`.
-  - `NET_FLOW_CUTOFF: timedelta` and `NET_FLOW_SESSION_START: Literal["et_midnight", "rth_open"]`, with values from 0a.
+  - `NET_FLOW_CUTOFF: timedelta` and `NET_FLOW_SESSION_START: Literal["et_midnight", "rth_open"]`, with values from 0a: `NET_FLOW_CUTOFF = timedelta(seconds=90)` (the owner's pick on 2026-12-14; see the spec's Phase 0 results) and `NET_FLOW_SESSION_START = "et_midnight"`.
   - `NET_FLOW_FIRST_LABEL: time` (ET), from 0a. `NET_FLOW_FIRST_LIVE_RUN = time(9, 26)` (ET), the cron's first run.
   - `NET_FLOW_FINAL_SWEEP_CT = time(17, 0)`: from then on, rule (b) needs only the wall clock.
   - `NET_FLOW_INSERT_SQL`: the spec's statement with params `$1 date, $2 labels timestamptz[], $3 source, $4 ticker, $5 session_start, $6 cutoff interval`.
