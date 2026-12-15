@@ -410,9 +410,11 @@ function cronDeadlineMissing(job: string) {
  * Count a cron state write that gave up after its retries (`cron-state.ts`: the
  * start history and "still running" marker, the failure streak). One name for
  * every cron, with the job and the operation (`start`, `end-ok`, `end-failed`,
- * `end-counted`, `count`) as attributes, like `cronDbTimeout`. Zero is the
- * expected value: a lost write can leave the watchdog with a false "did not
- * run" or "never finished", so the Phase 1 gate reads this first.
+ * `end-counted`, `count`, `part`) as attributes, like `cronDbTimeout`. Zero is
+ * the expected value: a lost write can leave the watchdog with a false "did not
+ * run" or "never finished", so the Phase 1 gate reads this first. `part` is the
+ * per-part streak (`endCronPart`), which the cron watchdog does not read, so a
+ * lost `part` write can't mislead the watchdog, unlike the others.
  * Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1c.
  */
 function cronStateFailed(job: string, op: string) {

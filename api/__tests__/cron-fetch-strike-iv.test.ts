@@ -2315,6 +2315,27 @@ describe('fetch-strike-iv handler', () => {
           reason: 'empty_chain',
         },
         {
+          // Near the close far 0DTE strikes can lose their bids. Today's leg
+          // has contracts, but none passes the filters: an empty leg, in
+          // neither `noContractExpiries` nor `failedExpiries`, so today is
+          // present and the Friday legs' rows make the run good.
+          name: "rows, and today's expiry having contracts that every filter drops",
+          answer: ({ fromDate }) =>
+            fromDate === TODAY
+              ? {
+                  ok: true,
+                  data: makeChain('$SPX', 7100, {
+                    expiry: fromDate,
+                    putStrikes: [5000],
+                    contractRoot: 'SPXW',
+                    bid: 20,
+                    ask: 24,
+                  }),
+                }
+              : undefined,
+          outcome: 'ok',
+        },
+        {
           name: 'a leg that throws (exception)',
           answer: ({ fromDate }) => {
             if (fromDate === '2026-05-01') throw new Error('socket hang up');
@@ -2334,6 +2355,8 @@ describe('fetch-strike-iv handler', () => {
 
           expect(resultOf(body, 'SPXW')?.reason).toBe(reason);
           expect(partCalls()).toEqual(expectedCalls(outcome, 'ok', 'ok'));
+          // Every failed case here is a first failure (the mock answers 1).
+          expect(alerts()).toEqual([]);
         },
       );
 

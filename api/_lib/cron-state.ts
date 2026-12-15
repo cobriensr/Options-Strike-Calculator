@@ -100,7 +100,7 @@
  *     day's alert has already gone out;
  *   - expire: `PART_STREAK_TTL_S` after the day's last failure. The next
  *     trading day's key has another name, so the TTL only sweeps up: a key
- *     written at 16:05 ET lives to 16:05 ET two days later, and nothing reads
+ *     written at 16:00 ET lives to 16:00 ET two days later, and nothing reads
  *     it after its own day.
  *
  * The watchdog's keys (1d). `cron-watchdog` keeps four more, all written by

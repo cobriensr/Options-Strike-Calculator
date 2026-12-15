@@ -77,10 +77,10 @@
  * the job's incident threshold (`cronAlertThreshold`, 3) files one error-level
  * Sentry event. The date is in the fingerprint, so a ticker's first incident
  * each bad day opens a new issue and sends one email. A run is failed when the
- * ticker failed on any expiry, stored nothing, or stored rows but not today's
- * expiry; it is good when it stored rows, failed on no expiry and today's
- * expiry is there. A logged-out ticker, and any run outside regular hours,
- * report nothing. Spec:
+ * ticker failed on any expiry, stored nothing, or stored rows while today's
+ * expiry answered with no contracts; it is good when it stored rows, failed on
+ * no expiry and today's expiry is there. A logged-out ticker, and any run
+ * outside regular hours, report nothing. Spec:
  * docs/superpowers/specs/2026-12-15-strike-iv-index-ticker-alert.md.
  *
  * Cron cadence: `* 13-21 * * 1-5` — every minute during market hours.
@@ -610,7 +610,8 @@ interface TickerResult {
    * filters), `schwab_logged_out`, `schwab_error`, `bad_spot` (a chain with
    * contracts carried no usable spot), `leg_time_budget` (an index ticker
    * stopped asking for expiries because its time budget ran out, and no leg
-   * had failed) or `exception`. All but the first two count as failed.
+   * had failed) or `exception`. All but the first two count as failed for the
+   * run's status.
    *
    * A cash-index ticker is fetched one expiry at a time, so it can fail on
    * some expiries and still store the rest: then `reason` is the first failed
@@ -630,8 +631,9 @@ interface TickerResult {
   failedExpiries?: string[];
   /**
    * Cash-index tickers only, and only when there are any: the expiries whose
-   * request answered with a chain that lists no contract, in order. Not
-   * failures. The streak (`trackIndexTickers`) reads whether today is one.
+   * request answered with a chain that lists no contract, in order. Not failed
+   * legs (they are not in `failedExpiries`); today being one fails the index
+   * streak (`indexOutcome`).
    */
   noContractExpiries?: string[];
 }
@@ -701,7 +703,7 @@ async function fetchLeg(
   const perExpiry = isCashIndexWeekly(ticker);
 
   // A cash-index request names one expiry. Schwab answers a date with no
-  // expiry (a holiday Friday, a day with no 0DTE) with a chain that holds no
+  // expiry (a holiday Friday) with a chain that holds no
   // contracts, whatever its `underlying` block says: an empty leg, never a
   // bad spot. Every other ticker keeps the check below on any chain.
   if (perExpiry && !hasContracts(chain)) return { kind: 'no_contracts' };
@@ -905,10 +907,13 @@ const JOB = 'fetch-strike-iv';
  * and `failedExpiries` is empty or absent) and today's expiry is not one that
  * answered with no contracts. Today is always among the kept expiries, so
  * "today's expiry is there" is exactly "not in `noContractExpiries` and not in
- * `failedExpiries`". Every other result is failed: any failure reason,
- * `empty_chain` of either kind (no contracts at all, or contracts the filters
- * dropped: during regular hours no IV landed in both cases), or rows stored
- * without today's expiry.
+ * `failedExpiries`". A today leg whose contracts all fall to the filters is
+ * in neither list (it is an empty leg, not a failed one or one with no
+ * contracts), so it counts as present: near the close far strikes can lose
+ * their bids. Every other result is failed: any failure reason, `empty_chain`
+ * of either kind (no contracts at all, or contracts the filters dropped on
+ * every expiry: during regular hours no IV landed in both cases), or rows
+ * stored while today's expiry answered with no contracts.
  *
  * The `reason` and `failedExpiries` tests overlap today, because a failure on
  * any expiry sets both. Each stays, so a result that carries one without the
@@ -960,8 +965,8 @@ function fileIndexTickerAlert(
   streak: number | null,
   today: string,
 ): void {
-  // A failed run with no reason is one that stored rows but not today's
-  // expiry, or one whose INSERT stored nothing.
+  // A failed run with no reason is one that stored rows while today's expiry
+  // answered with no contracts, or one whose INSERT stored nothing.
   const reason =
     r.reason ??
     (r.rowsInserted > 0 ? 'today_expiry_missing' : 'no_rows_stored');

@@ -229,7 +229,7 @@ describe.each([['development'], ['preview'], [undefined]])(
     });
 
     it.each(['ok', 'failed'] as const)(
-      'endCronPart(%s) makes no Redis call and resolves null, the unknown streak',
+      'endCronPart(%s) makes no Redis call and resolves null',
       async (outcome) => {
         await expect(
           endCronPart(PART_JOB, PART, DAY, outcome),
@@ -701,7 +701,7 @@ describe("endCronPart 'failed'", () => {
     await expect(endCronPart(PART_JOB, PART, DAY, 'failed')).resolves.toBe(1);
   });
 
-  it('expires the key after two days, not the fifteen of the wrappers own keys', async () => {
+  it("expires the key after two days, not the fifteen of the wrappers' own keys", async () => {
     await endCronPart(PART_JOB, PART, DAY, 'failed');
 
     const expire = pipelines[0]?.find(([name]) => name === 'expire');
