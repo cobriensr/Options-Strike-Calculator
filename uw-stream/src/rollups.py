@@ -2,9 +2,9 @@
 
 ``run_rollups`` runs a scheduler loop and a heartbeat watch over one list of
 ``RollupPass`` objects, built once at start by ``build_passes``. A pass that is off
-is in neither loop, so the heartbeat cannot alarm on it. The list is empty today:
-the net-flow pass and the two trade-volume passes arrive in later tasks, so this task
-runs and does nothing.
+is in neither loop, so the heartbeat cannot alarm on it. Today the list holds the
+net-flow pass (see "Net flow into flow_data" at the end of this module), and only when
+a ``net_flow:`` channel is joined; the two trade-volume passes arrive in a later task.
 
 A pass is three callables and a name. ``is_active(now)`` says whether the pass has a
 window open, ``run(now)`` does one pass of its work, and ``next_wake(now)`` asks for a
@@ -49,10 +49,13 @@ import asyncio
 import traceback
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Literal
 from zoneinfo import ZoneInfo
 
+import db
 from logger_setup import log, rate_limited_log
+from market_calendar import session_bounds
 from sentry_setup import capture_message
 from state import state
 
@@ -72,6 +75,7 @@ _LOOP_RETRY_S = 60
 _FIRED_KEEP_DAYS = 5
 
 _ET = ZoneInfo("America/New_York")
+_CT = ZoneInfo("America/Chicago")
 
 # (alarm, source, session) of every alarm ``fire_once`` has sent. Evicted when a key is
 # added, not cleared on a session change: the trade-volume passes work on D and D-1 in
@@ -94,13 +98,24 @@ class RollupPass:
 
 
 def build_passes(net_flow_mark: Callable[[], datetime | None] | None) -> list[RollupPass]:
-    """The passes this process runs. Empty for now.
+    """The passes this process runs: the net-flow pass, when a mark is given.
 
-    The net-flow pass is built as a closure over ``net_flow_mark``, and only when it is
-    not None (None means no ``net_flow:`` channel is joined). The trade-volume passes
-    are always built. ``run_rollups`` calls this once.
+    The net-flow pass reads ``net_flow_mark`` (None means no ``net_flow:`` channel is
+    joined, and then it is left out). The trade-volume passes will always be built.
+    ``run_rollups`` calls this once.
     """
-    return []
+    passes: list[RollupPass] = []
+    if net_flow_mark is not None:
+        net_flow = _NetFlowPass(net_flow_mark)
+        passes.append(
+            RollupPass(
+                name="net_flow",
+                is_active=net_flow.is_active,
+                run=net_flow.run,
+                next_wake=net_flow.next_wake,
+            )
+        )
+    return passes
 
 
 def _today_et(now: datetime) -> date:
@@ -357,3 +372,414 @@ async def run_rollups(net_flow_mark: Callable[[], datetime | None] | None) -> No
     async with asyncio.TaskGroup() as group:
         group.create_task(_scheduler_loop(passes), name="rollups:scheduler")
         group.create_task(_heartbeat_watch(passes), name="rollups:heartbeat")
+
+
+# ----------------------------------------------------------------------
+# Net flow into flow_data
+#
+# The REST cron ``fetch-net-flow`` wrote one ``flow_data`` row per 5-minute label for
+# SPY and QQQ: the running total of the day's ticks as of about a minute and a half past
+# the label. This pass writes the same rows from the websocket's ticks in
+# ``ws_net_flow_per_ticker``, so the cron can stop. Spec: "Net flow -> flow_data" in
+# docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md.
+# ----------------------------------------------------------------------
+
+# The ``ws_net_flow_per_ticker`` ticker each ``flow_data`` source is summed from. The
+# SPX source joins this map in Phase 4.
+NET_FLOW_SOURCES: dict[str, str] = {"SPY": "spy_flow", "QQQ": "qqq_flow"}
+# A label's value sums the ticks stamped before label + this. Phase 0a fit it to the REST
+# rows, where it is the cron's own write time (``created_at`` is label + 89.5 s), and the
+# owner chose it over 60 s on 2026-12-14 (the spec's Phase 0 results).
+NET_FLOW_CUTOFF = timedelta(seconds=90)
+# Where the running total starts. Also 0a's fit: ET midnight, not the 09:30 open.
+NET_FLOW_SESSION_START: Literal["et_midnight", "rth_open"] = "et_midnight"
+# The first label of a session, ET: the first REST row is 06:30 CT on every session (0a).
+NET_FLOW_FIRST_LABEL = time(7, 30)
+# The cron's first run, ET. A label whose whole window closed by then holds the whole
+# window in the REST rows (0a: ``label + 300 s`` reproduces them exactly), so it is
+# written with a cutoff of one label step, not ``NET_FLOW_CUTOFF``.
+NET_FLOW_FIRST_LIVE_RUN = time(9, 26)
+# From this time (CT) a label is ready on the wall clock alone: any backlog has drained
+# or been lost by then, and a full outage still gets what landed.
+NET_FLOW_FINAL_SWEEP_CT = time(17, 0)
+# The pass runs from the session open until this time (CT).
+NET_FLOW_PASS_END_CT = time(17, 30)
+
+# How far past a label's cutoff the ticker's newest stored tick must be (stream time).
+SETTLE_S = 5
+# How long past a label's cutoff the wall clock must be before the mark can ready it.
+MAX_WAIT_S = 180
+# A tick older than this, from the open to the close, is a stale source.
+STALE_TICK_S = 120
+# A newest written label more than this behind the latest due label is a falling-behind source.
+BEHIND_S = 600
+
+_LABEL_STEP = timedelta(minutes=5)
+# While a due label waits to be ready, the pass asks the scheduler to wake it this often.
+_NET_FLOW_WAKE_S = 5
+# What ``next_wake`` asks for when nothing waits: later than any minute boundary.
+_NO_EARLY_WAKE = timedelta(days=1)
+
+# The labels already in ``flow_data`` for one (date, source). ``idx_flow_data_date_source_ts``
+# (date, source, timestamp) serves it.
+NET_FLOW_PRESENT_SQL = """
+SELECT f.timestamp AS label
+FROM flow_data f
+WHERE f.date = $1::date AND f.source = $2::text
+"""
+
+# The newest stored tick of one ticker. The covering unique index
+# ``ws_net_flow_per_ticker_cov_uq`` (ticker, ts) serves it with a backward index scan.
+NET_FLOW_NEWEST_TICK_SQL = """
+SELECT t.ts AS newest
+FROM ws_net_flow_per_ticker t
+WHERE t.ticker = $1::text
+ORDER BY t.ts DESC
+LIMIT 1
+"""
+
+# One statement writes every ready missing label of one (source, cutoff): $1 the session
+# date, $2 the labels, $3 the ``flow_data`` source, $4 the ticker, $5 the session start,
+# $6 the cutoff. A tick at label + cutoff belongs to the next label (strict ``<``).
+# ``created_at`` is the moment the value is complete, not a default: labels written in one
+# statement would tie on NOW(), and the prior-day reader takes the newest ``created_at``.
+# An inner join leaves out a label with no tick at all. The conflict target is the
+# table's unique key, ``UNIQUE(date, timestamp, source)`` from migration #4.
+NET_FLOW_INSERT_SQL = """
+INSERT INTO flow_data (date, timestamp, source, ncp, npp, net_volume, created_at)
+SELECT $1::date, l.label, $3::text,
+       SUM(t.net_call_prem), SUM(t.net_put_prem), SUM(t.net_call_vol + t.net_put_vol),
+       l.label + $6::interval
+FROM unnest($2::timestamptz[]) AS l(label)
+JOIN ws_net_flow_per_ticker t
+  ON t.ticker = $4::text
+ AND t.ts >= $5::timestamptz
+ AND t.ts < l.label + $6::interval
+GROUP BY l.label
+ON CONFLICT (date, timestamp, source) DO NOTHING
+"""
+
+
+def _label_grid(day: date) -> list[tuple[datetime, timedelta]]:
+    """Every (label, cutoff) of ``day``'s session, due or not; empty on a closed day.
+
+    From ``NET_FLOW_FIRST_LABEL`` through the close label, every five minutes, so a
+    half day ends at its early close. A label whose window had closed by
+    ``NET_FLOW_FIRST_LIVE_RUN`` has a cutoff of one label step (a whole window); every
+    other label has ``NET_FLOW_CUTOFF``.
+    """
+    bounds = session_bounds(day)
+    if bounds is None:
+        return []
+    close = bounds[1]
+    first_live_run = datetime.combine(day, NET_FLOW_FIRST_LIVE_RUN, tzinfo=_ET)
+    grid: list[tuple[datetime, timedelta]] = []
+    label = datetime.combine(day, NET_FLOW_FIRST_LABEL, tzinfo=_ET).astimezone(UTC)
+    while label <= close:
+        whole_window = label + _LABEL_STEP <= first_live_run
+        grid.append((label, _LABEL_STEP if whole_window else NET_FLOW_CUTOFF))
+        label += _LABEL_STEP
+    return grid
+
+
+def due_labels(day: date, now: datetime) -> list[tuple[datetime, timedelta]]:
+    """The (label, cutoff) pairs of ``day`` whose cutoff has passed at ``now``.
+
+    ``day`` is the ET session date. A label is due once ``label + cutoff <= now``; whether
+    it is ready to be written is ``ready``'s question.
+    """
+    return [(label, cutoff) for label, cutoff in _label_grid(day) if label + cutoff <= now]
+
+
+def ready(
+    label: datetime,
+    cutoff: timedelta,
+    newest_tick: datetime | None,
+    now: datetime,
+    mark: datetime | None,
+) -> bool:
+    """Whether every tick of ``label``'s window has been stored, so its value can be frozen.
+
+    The insert keeps the first value for good, so a label written early stays wrong.
+    Either:
+
+    - (a) the ticker's newest stored tick is ``SETTLE_S`` past the cutoff. The handler
+      stores in order, so a stored tick past the cutoff means the earlier ones are
+      stored too; or
+    - (b) the wall clock is ``MAX_WAIT_S`` past the cutoff, and the net-flow handler has
+      written a row stamped at or past the cutoff (``mark``), or it is past
+      ``NET_FLOW_FINAL_SWEEP_CT``. That covers a quiet ticker and the close label. The mark
+      stops (b) from freezing a value while a backlog is still draining.
+
+    ``mark`` is None until the handler's first flush, and after a restart: that is no
+    mark, never a satisfied one.
+    """
+    boundary = label + cutoff
+    if newest_tick is not None and newest_tick >= boundary + timedelta(seconds=SETTLE_S):
+        return True
+    if now < boundary + timedelta(seconds=MAX_WAIT_S):
+        return False
+    return (mark is not None and mark >= boundary) or now >= _final_sweep(label)
+
+
+def _final_sweep(label: datetime) -> datetime:
+    """17:00 CT on ``label``'s CT date: from then on the wall clock alone readies a label."""
+    return datetime.combine(label.astimezone(_CT).date(), NET_FLOW_FINAL_SWEEP_CT, tzinfo=_CT)
+
+
+def _session_start(day: date, open_utc: datetime) -> datetime:
+    """Where ``day``'s running total starts, as a UTC instant."""
+    if NET_FLOW_SESSION_START == "rth_open":
+        return open_utc
+    return datetime.combine(day, time.min, tzinfo=_ET).astimezone(UTC)
+
+
+async def _read_present(source: str, day: date) -> set[datetime]:
+    rows = await db.fetch("rollups:net_flow_present", NET_FLOW_PRESENT_SQL, day, source)
+    return {row["label"] for row in rows}
+
+
+async def _read_newest_tick(ticker: str) -> datetime | None:
+    rows = await db.fetch("rollups:net_flow_newest_tick", NET_FLOW_NEWEST_TICK_SQL, ticker)
+    return rows[0]["newest"] if rows else None
+
+
+class _NetFlowPass:
+    """The net-flow pass: state, the three ``RollupPass`` callables, and the alarms.
+
+    ``run`` rolls each source in turn: it reads the labels present and the ticker's
+    newest tick, writes every ready missing label (one statement per cutoff), and
+    judges the two alarms. A source with an error does not stop the next one: the first
+    error is raised once every source has had its turn, so the heartbeat and the
+    once-per-session alarm see a failed pass.
+
+    Three pieces of in-process state, each keyed by session date and evicted when the
+    date is before today ET (R1):
+
+    - ``_done``: (source, date) with every label resolved, the close label included. The
+      pass makes no more db calls for it that session, so it does not wake Neon every 5 s
+      until 17:30 CT.
+    - ``_empty``: (source, date, label) that was ready and wrote no row. No tick lies in
+      its window and no replay will bring one, so it is not tried again.
+    - ``_present``: the labels in ``flow_data`` as of the source's last read. With
+      ``_empty`` it tells ``next_wake`` which due labels still wait, with no db call.
+    """
+
+    def __init__(self, mark: Callable[[], datetime | None]) -> None:
+        self._mark = mark
+        self._done: set[tuple[str, date]] = set()
+        self._empty: set[tuple[str, date, datetime]] = set()
+        self._present: dict[tuple[str, date], set[datetime]] = {}
+
+    def is_active(self, now: datetime) -> bool:
+        """A trading day, from the session open until ``NET_FLOW_PASS_END_CT``."""
+        day = _today_et(now)
+        bounds = session_bounds(day)
+        if bounds is None:
+            return False
+        end = datetime.combine(day, NET_FLOW_PASS_END_CT, tzinfo=_CT)
+        return bounds[0] <= now < end
+
+    def next_wake(self, now: datetime) -> datetime:
+        """Five seconds on while a due label waits; else the next label's cutoff.
+
+        A due label that is not yet resolved (written, or marked empty) waits to become
+        ready, and the pass looks again every ``_NET_FLOW_WAKE_S``, so a label is written
+        within seconds of being ready. Otherwise it wakes at the earliest cutoff still
+        ahead, when a label comes due. A source with every label resolved asks for nothing.
+        """
+        day = _today_et(now)
+        grid = _label_grid(day)
+        soonest = now + _NO_EARLY_WAKE
+        for source in NET_FLOW_SOURCES.values():
+            resolved = self._resolved(source, day)
+            for label, cutoff in grid:
+                if label in resolved:
+                    continue
+                if label + cutoff <= now:
+                    return now + timedelta(seconds=_NET_FLOW_WAKE_S)
+                soonest = min(soonest, label + cutoff)
+                break  # the labels are in time order: the rest come later
+        return soonest
+
+    async def run(self, now: datetime) -> None:
+        """Roll every source that is not done; raise the first error, after all have run."""
+        day = _today_et(now)
+        self._evict(day)
+        bounds = session_bounds(day)
+        if bounds is None:
+            return
+        errors: list[Exception] = []
+        for ticker, source in NET_FLOW_SOURCES.items():
+            if (source, day) in self._done:
+                continue
+            try:
+                await self._roll(ticker, source, day, now, bounds)
+            except Exception as exc:
+                rate_limited_log.warning(
+                    scope="rollups",
+                    kind="net_flow_source_failed",
+                    message="net-flow rollup failed for a source",
+                    extra={"source": source, **_error_fields(exc)},
+                    key=source,
+                )
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+
+    def _empties(self, source: str, day: date) -> set[datetime]:
+        return {label for s, d, label in self._empty if s == source and d == day}
+
+    def _resolved(self, source: str, day: date) -> set[datetime]:
+        """The labels of (source, day) that need no more attention: written or empty."""
+        return self._present.get((source, day), set()) | self._empties(source, day)
+
+    def _evict(self, today: date) -> None:
+        """Drop state for sessions before ``today`` ET, so each set stays a day or two long."""
+        self._done = {key for key in self._done if key[1] >= today}
+        self._empty = {key for key in self._empty if key[1] >= today}
+        self._present = {key: v for key, v in self._present.items() if key[1] >= today}
+
+    async def _roll(
+        self,
+        ticker: str,
+        source: str,
+        day: date,
+        now: datetime,
+        bounds: tuple[datetime, datetime],
+    ) -> None:
+        """One source, one run: read, write what is ready, then judge the alarms.
+
+        ``now`` is the scheduler's wake time, taken before the reads. That only holds a
+        label back: a clock that is a little old never readies one early.
+        """
+        grid = _label_grid(day)
+        present = await _read_present(source, day)
+        newest = await _read_newest_tick(ticker)
+        mark = self._mark()
+        resolved = present | self._empties(source, day)
+
+        ready_missing = [
+            (label, cutoff)
+            for label, cutoff in grid
+            if label + cutoff <= now
+            and label not in resolved
+            and ready(label, cutoff, newest, now, mark)
+        ]
+        if ready_missing:
+            await self._write(ticker, source, day, bounds[0], ready_missing)
+            present = await self._note_outcome(source, day, [label for label, _c in ready_missing])
+        self._present[(source, day)] = present
+
+        resolved = self._resolved(source, day)
+        # Done: the close label is resolved, and so is every label before it. The close
+        # label alone would not do: the REST cron on the cutover evening can leave it
+        # present beside a gap that is not yet ready.
+        if all(label in resolved for label, _cutoff in grid):
+            self._done.add((source, day))
+        self._judge(source, day, now, bounds, grid, newest, resolved)
+
+    async def _write(
+        self,
+        ticker: str,
+        source: str,
+        day: date,
+        open_utc: datetime,
+        labels: list[tuple[datetime, timedelta]],
+    ) -> None:
+        """One INSERT per cutoff among ``labels``: at most two, a whole window and 90 s."""
+        by_cutoff: dict[timedelta, list[datetime]] = {}
+        for label, cutoff in labels:
+            by_cutoff.setdefault(cutoff, []).append(label)
+        start = _session_start(day, open_utc)
+        for cutoff, group in by_cutoff.items():
+            await db.execute(
+                "rollups:net_flow_insert",
+                NET_FLOW_INSERT_SQL,
+                day,
+                group,
+                source,
+                ticker,
+                start,
+                cutoff,
+            )
+
+    async def _note_outcome(
+        self, source: str, day: date, attempted: list[datetime]
+    ) -> set[datetime]:
+        """Read the labels present after a write, and mark each attempted one still absent.
+
+        A statement can write fewer rows than labels it was given: a label with no tick
+        in its window gets none (and no replay will bring one), and a label the other
+        daemon generation of a deploy handoff wrote first is skipped by ``DO NOTHING``.
+        The read tells the two apart, so only the first kind is marked empty. Returns the
+        labels present.
+        """
+        present = await _read_present(source, day)
+        empty = [label for label in attempted if label not in present]
+        self._empty.update((source, day, label) for label in empty)
+        log.info(
+            "rollups: net flow rolled",
+            extra={
+                "source": source,
+                "date": day.isoformat(),
+                "labels": len(attempted),
+                "written": len(attempted) - len(empty),
+                "empty": len(empty),
+                "first_label": attempted[0].isoformat(),
+                "last_label": attempted[-1].isoformat(),
+            },
+        )
+        return present
+
+    def _judge(
+        self,
+        source: str,
+        day: date,
+        now: datetime,
+        bounds: tuple[datetime, datetime],
+        grid: list[tuple[datetime, timedelta]],
+        newest: datetime | None,
+        resolved: set[datetime],
+    ) -> None:
+        """The stale-source and falling-behind alarms, each once per source and session.
+
+        Both stop at the close. The stale alarm starts ``STALE_TICK_S`` after the open,
+        so it does not fire at every open before the first tick has had time to arrive.
+        The falling-behind alarm starts once the first label is due for it (its cutoff
+        plus ``MAX_WAIT_S``), and compares the newest resolved label (written or marked
+        empty) with the latest label whose own cutoff plus ``MAX_WAIT_S`` has passed.
+        With nothing resolved yet, the newest resolved label counts as the one before the
+        first label, so a first label before the open does not alarm on a pass that has
+        only just begun.
+        """
+        open_utc, close_utc = bounds
+        if now >= close_utc:
+            return
+        stale_limit = timedelta(seconds=STALE_TICK_S)
+        if now >= open_utc + stale_limit and (newest is None or now - newest > stale_limit):
+            fire_once(
+                "net_flow_stale",
+                source,
+                day,
+                "net-flow source %s is stale: newest tick %s, over %d s old",
+                source,
+                "none" if newest is None else newest.isoformat(),
+                STALE_TICK_S,
+            )
+        wait = timedelta(seconds=MAX_WAIT_S)
+        first_label, first_cutoff = grid[0]
+        if now < first_label + first_cutoff + wait:
+            return
+        should_be_written = max(label for label, cutoff in grid if label + cutoff + wait <= now)
+        newest_resolved = max(resolved, default=first_label - _LABEL_STEP)
+        if should_be_written - newest_resolved > timedelta(seconds=BEHIND_S):
+            fire_once(
+                "net_flow_behind",
+                source,
+                day,
+                "net-flow source %s is falling behind: newest label %s, but %s should be written",
+                source,
+                newest_resolved.isoformat(),
+                should_be_written.isoformat(),
+            )

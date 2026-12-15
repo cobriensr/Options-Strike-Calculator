@@ -258,7 +258,8 @@ Single asyncio process:
     unless the four `R2_*` variables are set. See Periscope R2 archive.
 11. **Rollups** (`src/rollups.py`): a scheduler loop and a heartbeat watch over
     one list of passes, each a SQL rollup from a `ws_*` table into a legacy
-    table. The list is empty today, so the task runs and does nothing. The
+    table. The list holds the net-flow pass (see Rollups, below) when a
+    `net_flow:` channel is joined, and nothing else yet. The
     scheduler wakes on each UTC minute boundary, or earlier (never sooner than
     a second) when an active pass asks, and runs every active pass once; a
     success is recorded in `state.rollup_last_success`, which `/metrics` shows
@@ -747,6 +748,82 @@ the logs, look for the `periscope archive on` line after the deploy and an
 ```bash
 railway logs -s uw-stream --filter '"periscope archive"' --json
 ```
+
+### Rollups
+
+`src/rollups.py` fills legacy tables from the `ws_*` tables, so a REST cron can
+stop. Each write is one `INSERT … SELECT … ON CONFLICT … DO NOTHING` on the
+target's existing unique key: during a deploy handoff two daemon generations can
+run a pass at once, and the second writes nothing. A pass runs only inside its
+own hours, so Neon is not woken between 18:00 and 05:00 CT. Spec:
+`docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md`. The
+scheduler, the heartbeat and the three generic alarms are described in
+Architecture, item 11. Today there is one pass.
+
+**Net flow into `flow_data` (pass `net_flow`, SPY and QQQ).** It writes the rows
+the REST cron `fetch-net-flow` wrote, from the websocket ticks in
+`ws_net_flow_per_ticker`. It exists only when a `net_flow:` channel is joined:
+without one, `build_passes` leaves it out and the service logs
+`rollups: no net_flow channel is joined, so the net-flow pass is off` once.
+
+- **The rows.** `spy_flow` (from ticker `SPY`) and `qqq_flow` (`QQQ`), one row per
+  5-minute label L, from 07:30 ET (06:30 CT, `NET_FLOW_FIRST_LABEL`: where the
+  REST rows begin) through the close label (16:00 ET, 13:00 ET on an early close).
+  `ncp` and `npp` are the sums of `net_call_prem` and `net_put_prem` over the
+  ticks stamped from ET midnight (`NET_FLOW_SESSION_START`) up to but not
+  including `L + NET_FLOW_CUTOFF` (90 s: the owner's pick on 2026-12-14, the cron's
+  own write time). `net_volume` is the sum of call and put volume. A tick stamped
+  exactly at `L + 90 s` belongs to the next label. `created_at` is `L + 90 s`, not
+  a default, so that labels written together keep their order for the prior-day
+  reader (`DISTINCT ON (source) … ORDER BY created_at DESC`). `otm_ncp` and
+  `otm_npp` stay NULL, as the cron leaves them.
+- **Pre-open labels.** A label whose whole window closed by 09:26 ET, the cron's
+  first run (`NET_FLOW_FIRST_LIVE_RUN`), holds the whole window in the REST rows,
+  so it is written with a 5-minute cutoff. The label's own statement carries its
+  own `$6`: a run can write two statements for one source, never more.
+- **The key.** `flow_data` has `UNIQUE (date, timestamp, source)` (migration #4);
+  the statement's `ON CONFLICT` names it. No migration and no new setting.
+- **Hours.** Trading days, from the 09:30 ET open until 17:30 CT. The first run
+  writes every label already ready, pre-open ones included. After the close it
+  fills any label still missing, such as a close label a restart skipped.
+- **When a label is ready.** The insert keeps its first value for good, so a label
+  waits until its ticks are in. It is ready when either (a) the ticker's newest
+  stored tick is `SETTLE_S` (5 s) past `L + cutoff`, or (b) the wall clock is
+  `MAX_WAIT_S` (180 s) past it and the net-flow handler has written a row, for any
+  ticker, stamped at or past `L + cutoff` (`NetFlowHandler.flushed_through`), or
+  it is past 17:00 CT. The mark is None after a restart until the handler's first
+  flush, and None is never counted as reached.
+- **What a run does, per source.** (1) Reads the labels already in `flow_data` for
+  the date and the ticker's newest tick. (2) Writes the ready missing labels, one
+  statement per cutoff, then reads the labels again: a ready label with still no
+  row has no tick in its window and no replay will bring one, so it is marked
+  empty and not tried again. A label the other generation wrote first is not
+  empty. (3) Judges the alarms. A source is done once every label, the close label
+  included, is written or marked empty, and the pass makes no more database calls
+  for it that session.
+  After a restart the first run reads what exists and fills what is missing, in one
+  statement per cutoff however many labels that is.
+- **Wakes.** Every UTC minute, and every 5 s from a label's cutoff until it is
+  written or marked empty, so a ready label lands within seconds.
+- **Alarms.** Each goes out once per source and ET session, and none after the
+  close. They are Sentry warnings through `fire_once`, so `component=rollups`
+  routes them to the owner's email (rule 6507899).
+  - `net_flow_stale`: from 09:32 ET (open + `STALE_TICK_S`, 120 s), the source's
+    newest tick is more than 120 s old, or there is none.
+  - `net_flow_behind`: from the moment the first label is due (its cutoff plus
+    `MAX_WAIT_S`), the newest resolved label (written or marked empty) is more
+    than `BEHIND_S` (600 s) older than the latest label whose cutoff plus
+    `MAX_WAIT_S` has passed. With nothing resolved yet, the newest resolved label
+    counts as the one before `NET_FLOW_FIRST_LABEL`.
+  - A source whose statement raises does not stop the other source. The first
+    error is raised after both have run, so `rollup_failed` and the heartbeat see
+    it.
+- **Logs.** One INFO line, `rollups: net flow rolled`, per write: the source, the
+  date, how many labels were tried, written and empty, and the first and last
+  label.
+- **Not covered.** The newest-tick read and the mark trust a tick's stamp. The
+  handler accepts a stamp up to 5 minutes ahead of the clock, so one such tick can
+  make rule (a) true early. A label written early keeps its value (`DO NOTHING`).
 
 ## Environment
 
@@ -1548,7 +1625,10 @@ comment in `marketHours.ts` says so.
   The minute line's per-socket frame counts and the subscription watchdog are
   what there is. The Periscope socket (`conn6`) is not covered by this watchdog
   either, but its handler watches it: a stale-feed alert, and a forced reconnect
-  when no snapshot has closed for 5 minutes.
+  when no snapshot has closed for 5 minutes. One exception on `conn2` to `conn5`:
+  the rollups net-flow pass alarms when the `net_flow` ticks of SPY or QQQ go
+  stale during the session (`net_flow_stale`, see Rollups). No other ticker is
+  watched.
 - A feed that stops outside the trade window.
 - A holiday that is in neither calendar. The window reads it as a trading day,
   so the alert fires once per trade group (two events with twins), with
