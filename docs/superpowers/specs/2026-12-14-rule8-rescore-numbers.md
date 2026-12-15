@@ -17,15 +17,15 @@ The flow-sign spec fixed the readers so that a UW premium source's side is the s
 - **Up-day rate:** SPX settled up on 56% of the 156 days, so a source that called "up" every day would have scored 56%. Each figure is compared with that, not with 50%.
 - **Where it lives:** the local report `docs/tmp/flow-sign-rescore-2026-12-14.md` in the main checkout (`F:/dev/strike-calculator`). It is git-ignored and holds aggregates only. A second copy sits in the `flow-sign` worktree's `docs/tmp/`.
 
-| Source | Prompt today (36 days, April, NCP alone) | Rescore (156 days, NCP − NPP) |
-|---|---|---|
-| Market Tide | 61% | 96/156 = 62% [54–69] |
-| QQQ Net Flow | 61%, "highest directional accuracy" | 87/156 = 56% [48–63] |
-| SPY Net Flow | 47% | 87/156 = 56% [48–63] |
-| SPY ETF Tide | 59% | 25/45 = 56% [41–69] |
-| QQQ ETF Tide | 59% | 28/45 = 62% [48–75] |
-| 0DTE Index | 50% | 21/43 = 49% [35–63] |
-| SPX Net Flow | 31%, anti-signal | 63/156 = 40% [33–48], the same under both rules |
+| Source       | Prompt today (36 days, April, NCP alone) | Rescore (156 days, NCP − NPP)                   |
+| ------------ | ---------------------------------------- | ----------------------------------------------- |
+| Market Tide  | 61%                                      | 96/156 = 62% [54–69]                            |
+| QQQ Net Flow | 61%, "highest directional accuracy"      | 87/156 = 56% [48–63]                            |
+| SPY Net Flow | 47%                                      | 87/156 = 56% [48–63]                            |
+| SPY ETF Tide | 59%                                      | 25/45 = 56% [41–69]                             |
+| QQQ ETF Tide | 59%                                      | 28/45 = 62% [48–75]                             |
+| 0DTE Index   | 50%                                      | 21/43 = 49% [35–63]                             |
+| SPX Net Flow | 31%, anti-signal                         | 63/156 = 40% [33–48], the same under both rules |
 
 - **ETF Tides:** they score on only 45 days. On 111 days both NCP and NPP are stored as zero (memory `flow-data-live-bugs`, F15), and the fixed rule makes no call on those days.
 - **VIX:** the rescore does not split by VIX. It loads from Neon, which was asleep when this spec was written.
@@ -59,9 +59,11 @@ Every edit is a substring replacement in a template literal. Line numbers are as
 **E1. SPX Net Flow section (~154)**
 
 Old:
+
 > IMPORTANT — SPX Net Flow directional accuracy: Backtesting across 36 labeled days shows SPX Net Flow predicts settlement direction only 31% of the time (statistically significant anti-signal).
 
 New:
+
 > IMPORTANT — SPX Net Flow directional accuracy: Rescored on 156 trading days (see Rule 8), SPX Net Flow called the settlement direction only 40% of the time (95% interval 33–48%, below even a coin flip: an anti-signal).
 
 The sentence after it ("This is because SPX options are heavily institutional …") is unchanged.
@@ -69,9 +71,11 @@ The sentence after it ("This is because SPX options are heavily institutional �
 **E2. Same section (~157)**
 
 Old:
+
 > - Market Tide is almost always more reliable for direction (61% vs 31%).
 
 New:
+
 > - Market Tide has the better directional record (62% vs 40%; see Rule 8).
 
 The sentence after it ("Trust Market Tide over SPX in the default regime (VIX < 25).") is unchanged.
@@ -79,17 +83,21 @@ The sentence after it ("Trust Market Tide over SPX in the default regime (VIX < 
 **E3. Same section (~162)**
 
 Old:
+
 > SPY flow is closer to a coin flip (47%) for direction.
 
 New:
+
 > SPY flow scored 56% for direction, no better than always calling up (Rule 8).
 
 **E4. Delta flow section (~202)**
 
 Old:
+
 > SPX Net Flow is a known anti-signal for direction at VIX < 25 (31% accuracy).
 
 New:
+
 > SPX Net Flow is a known anti-signal for direction at VIX < 25 (40% accuracy; see Rule 8).
 
 **E5. Rule 8 (~664–677)**
@@ -97,6 +105,7 @@ New:
 Replace everything from `Backtested directional accuracy across 36 labeled trading days` through the line `- SPX Net Flow: 31% accurate (ANTI-SIGNAL — systematically wrong on direction)` with:
 
 > Directional accuracy, rescored in December 2026 on 156 trading days (February–December 2026): each source's side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its open. SPX settled up on 56% of those days, so a source that called "up" every day would have scored 56%; compare each figure with that, not with 50%. The 56% is a yardstick for these figures, not a lean for today's direction. The figures cover all VIX levels together; none is split by VIX.
+>
 > - Market Tide: 62% (95% interval 54–69%) — the only source scored on all 156 days that beat 56%, though its interval still reaches below it
 > - QQQ Net Flow: 56% (48–63%) — no better than always calling up
 > - SPY Net Flow: 56% (48–63%) — no better than always calling up; do not use for direction
@@ -105,6 +114,7 @@ Replace everything from `Backtested directional accuracy across 36 labeled tradi
 > - SPX Net Flow: 40% (33–48%) — ANTI-SIGNAL: wrong on direction more often than right
 
 In the weighting list that follows:
+
 - `1. Market Tide (30%) — broad market context, consistently reliable` becomes `1. Market Tide (30%) — broad market context; the best directional record of the sources scored on all 156 days`.
 - `2. QQQ Net Flow (25%) — highest directional accuracy` becomes `2. QQQ Net Flow (25%)`.
 - In item 5, delete the sentence `When SPX Net Flow contradicts the other sources, the other sources are almost always right. ` and keep the sentences around it.
@@ -114,25 +124,31 @@ The four `When …` lines after the list are unchanged (Q4).
 **E6. Rule 10 (~699)**
 
 Old:
+
 > SPX Net Flow is a confirmed anti-signal for settlement direction at VIX < 25 (31% accuracy across 36 labeled days).
 
 New:
+
 > SPX Net Flow is an anti-signal for settlement direction at VIX < 25 (40% accuracy across 156 days; see Rule 8).
 
 **E7. Rule 10 (~702)**
 
 Old:
+
 > The consensus sources are right ~61% of the time; SPX is right ~31% of the time.
 
 New:
+
 > SPX calls the settlement direction only 40% of the time (Rule 8).
 
 **E8. Rule 10, two-signal partial divergence (~709)**
 
 Old:
+
 > SPX is already weighted at 10% and has 31% directional accuracy — even partial disagreement from more reliable sources should override it. Flag as MODERATE confidence and note which sources are confirming — Market Tide + QQQ is the strongest pair (61% + 61%), Market Tide + SPY is weaker (61% + 47%).
 
 New:
+
 > SPX is already weighted at 10% and has 40% directional accuracy (Rule 8) — even partial disagreement from the other sources should override it. Flag as MODERATE confidence and note which sources are confirming.
 
 ### `api/_lib/analyze-prompts.ts`, `SYSTEM_PROMPT_PART2`
@@ -140,17 +156,21 @@ New:
 **E9. ETF Tide divergence (~1129)**
 
 Old:
+
 > Both SPY and QQQ ETF Tide have 59% directional accuracy — use them as a core signal alongside Market Tide and QQQ Net Flow, not just a tiebreaker.
 
 New:
+
 > Their directional accuracy can't be judged yet: they were scored on only 45 of 156 days (Rule 8). Use them as a core signal alongside Market Tide and QQQ Net Flow, not just a tiebreaker.
 
 **E10. directionalOpportunity criterion 2 (~1163)**
 
 Old:
+
 > 2. Directional flow agreement from ML-validated sources: … NOTE: For directional conviction, do NOT rely on SPX Net Flow — ML validation across 36 sessions shows it predicts settlement direction only 31% of the time (anti-signal). The reliable directional sources are QQQ Net Flow (61%), Market Tide (61%), SPY ETF Tide (59%), QQQ ETF Tide (59%).
 
 New (the `…` part, "Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence.", is unchanged):
+
 > 2. Directional flow agreement: … NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) scored above the 56% that always calling up would have; QQQ Net Flow scored 56%, and the ETF Tides were scored on too few days to judge (Rule 8).
 
 The sentence after it changes one word. "This weighting applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged." becomes "This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged." The figure list that "This weighting" pointed back to is gone; the sentence still says that criterion 2's choice of sources doesn't change Rule 8.
@@ -158,25 +178,31 @@ The sentence after it changes one word. "This weighting applies ONLY to directio
 **E12. directionalOpportunity, recommendation format (~1170)**
 
 Old:
+
 > - Direction (LONG CALL vs LONG PUT) based on ML-validated flow sources + gamma acceleration
 
 New:
+
 > - Direction (LONG CALL vs LONG PUT) based on the criterion 2 flow sources + gamma acceleration
 
 **E13. directionalOpportunity, review-mode note (~1177)**
 
 Old:
+
 > [which ML-validated sources confirmed,
 
 New:
+
 > [which criterion 2 sources confirmed,
 
 **E14. Output schema example (~1398)**
 
 Old:
+
 > "entryTiming": "Now — ML-validated flow sources aligned for 2+ hours with no reversal signals",
 
 New:
+
 > "entryTiming": "Now — criterion 2 flow sources aligned for 2+ hours with no reversal signals",
 
 "Criterion 2" is the numbered item E10 edits, in the list "Populate directionalOpportunity ONLY when ALL of the following are met"; E13's own sentence already says "all 4 criteria above".
@@ -188,9 +214,11 @@ New:
 **E11**
 
 Old:
+
 > (2) whether SPX Net Flow is still an anti-signal when scored on NCP - NPP; the live prompt weights it at 10% and gives it 31% accuracy, and both figures come from the older scoring on the sign of NCP alone, so a gap between them and this plot can be the change of method or of sample, not a change in the market, (3) the ranking order — does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%), which came from the same NCP-alone scoring? If a low-weighted source is outperforming, the weights should be reconsidered,
 
 New:
+
 > (2) whether SPX Net Flow is still an anti-signal when scored on NCP - NPP; the live prompt gives it 40% accuracy, rescored on NCP - NPP over 156 days of settlement against the open, while this plot scores only the labeled days, so a gap between them can be the sample, not a change in the market, (3) the ranking order — does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%)? Those weights came from the older NCP-alone scoring and were kept when the accuracy figures were rescored. If a low-weighted source is outperforming, the weights should be reconsidered,
 
 Item (4) is unchanged. "Only the labeled days" holds: `plot_flow_reliability` in `ml/src/visualize.py` keeps the rows with a `settlement_direction`, which comes from the `day_labels` join in `load_data_viz`.
@@ -230,18 +258,19 @@ Item (4) is unchanged. "Only the labeled days" holds: `plot_flow_reliability` in
 
 The examples are escaped JSON on lines 133 (`ENTRY_RAW`), 139 (`MIDDAY_RAW`) and 145 (`REVIEW_RAW`). Each cut below is plain text with no quote or backslash in it, so a substring replacement is safe. The `"signal"` and `"confidence"` of each note stay.
 
-| Cut | Example | Note | Old | New |
-|---|---|---|---|---|
-| C1 | entry | `qqqNetFlow` | ` QQQ has 61% directional accuracy — highest-tier reliable source confirming bearish.` | (nothing) |
-| C2 | midday | `qqqNetFlow` | ` 61% directional accuracy — second-strongest reliable source.` | (nothing) |
-| C3 | midday | `spyNetFlow` | ` SPY-specific flow is a coin flip (47% accuracy).` | (nothing) |
-| C4 | review | `spxNetFlow` | `Classic anti-signal confirmed again (31% directional accuracy).` | `Classic anti-signal confirmed again.` |
-| C5 | entry | `reasoning` | `Bearish flow consensus across 4 reliable sources (` | `Bearish flow consensus across 4 sources (` |
-| C6 | entry | an `observations` item | `Four reliable sources (Market Tide, QQQ, SPY ETF Tide, QQQ ETF Tide) all confirm bearish.` | `Four sources (Market Tide, QQQ, SPY ETF Tide, QQQ ETF Tide) all confirm bearish.` |
+| Cut | Example | Note                   | Old                                                                                         | New                                                                                |
+| --- | ------- | ---------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| C1  | entry   | `qqqNetFlow`           | ` QQQ has 61% directional accuracy — highest-tier reliable source confirming bearish.`      | (nothing)                                                                          |
+| C2  | midday  | `qqqNetFlow`           | ` 61% directional accuracy — second-strongest reliable source.`                             | (nothing)                                                                          |
+| C3  | midday  | `spyNetFlow`           | ` SPY-specific flow is a coin flip (47% accuracy).`                                         | (nothing)                                                                          |
+| C4  | review  | `spxNetFlow`           | `Classic anti-signal confirmed again (31% directional accuracy).`                           | `Classic anti-signal confirmed again.`                                             |
+| C5  | entry   | `reasoning`            | `Bearish flow consensus across 4 reliable sources (`                                        | `Bearish flow consensus across 4 sources (`                                        |
+| C6  | entry   | an `observations` item | `Four reliable sources (Market Tide, QQQ, SPY ETF Tide, QQQ ETF Tide) all confirm bearish.` | `Four sources (Market Tide, QQQ, SPY ETF Tide, QQQ ETF Tide) all confirm bearish.` |
 
 C5 and C6 cut a reliability label from QQQ and the ETF Tides, which Rule 8 now calls no better than always calling up and too few days to judge. The example is the text the model copies most closely.
 
 After the cuts the notes read:
+
 - C1: "… sustained for 85 minutes with zero reversals."
 - C2: "… Monotonically bearish since open. Confirms bearish thesis."
 - C3: "… Tiny magnitudes, near-zero signal. Neither confirms nor contradicts."
@@ -259,12 +288,12 @@ A new `describe('calibration examples — no pre-rescore flow accuracy figures (
 - `it.each(MODES)`: the example matches neither `/\d+% (directional )?accuracy/` nor `/reliable sources?\b/i`, and contains no `coin flip`. The second pattern covers C1, C2, C5 and C6.
 - `it.each` over the four cut notes: each keeps its signal and confidence, read through `rendered(mode).chartConfidence`. The values were read from the file at `8d0fd6eaa`:
 
-| Mode | Note | signal | confidence |
-|---|---|---|---|
-| entry | `qqqNetFlow` | CONFIRMS | HIGH |
-| midday | `qqqNetFlow` | CONFIRMS | HIGH |
-| midday | `spyNetFlow` | NEUTRAL | LOW |
-| review | `spxNetFlow` | BEARISH | HIGH |
+| Mode   | Note         | signal   | confidence |
+| ------ | ------------ | -------- | ---------- |
+| entry  | `qqqNetFlow` | CONFIRMS | HIGH       |
+| midday | `qqqNetFlow` | CONFIRMS | HIGH       |
+| midday | `spyNetFlow` | NEUTRAL  | LOW        |
+| review | `spxNetFlow` | BEARISH  | HIGH       |
 
 The existing 16-key parse check in the 2026-12-07 block still covers each example's shape.
 
@@ -273,17 +302,21 @@ The existing 16-key parse check in the 2026-12-07 block still covers each exampl
 **W1 (~125)**
 
 Old:
+
 > The prompt cites backtested directional accuracy across 36 labeled trading days (as of April 2026): QQQ Net Flow 61%, Market Tide 61%, SPY and QQQ ETF Tide 59%, 0DTE Index 50%, SPY Net Flow 47%, SPX Net Flow 31% (an anti-signal at VIX < 25).
 
 New:
+
 > The prompt cites directional accuracy rescored in December 2026 on 156 trading days: each source's side at 9:00 AM CT (net call premium minus net put premium) against SPX's settlement versus its open. SPX settled up on 56% of those days, so 56% is the bar (a yardstick for the figures, not a lean for the day). Market Tide 62%; QQQ Net Flow and SPY Net Flow 56%; SPX Net Flow 40% (an anti-signal). The ETF Tides (56%, 62%) and the 0DTE Index (49%) were scored on only 43–45 days, too few to judge. The figures aren't split by VIX.
 
 **W2 (~141)**
 
 Old:
+
 > (MODERATE confidence if only two agree; Market Tide + QQQ is the strongest pair)
 
 New:
+
 > (MODERATE confidence if only two agree)
 
 The "Market Tide and QQQ agreeing = HIGH confidence" sentence at ~127 describes an instruction that stays (Decision 3) and is unchanged.
@@ -317,6 +350,7 @@ No migration, env var, endpoint or data change.
   - "Use [the ETF Tides] as a core signal", right after E9 says their accuracy can't be judged.
 
   **Leave all three as they are**, because the approved scope keeps every instruction. Changing any of them changes how the model rates confidence, and that belongs to the owner's rework.
+
 - **Q5.** The worked examples: **cut the four clauses and the two labels** (Decision 5). The alternative is to write the new figures into them. That reads more naturally, but the examples would quote numbers their sessions never had.
 - **Q6 (owner).** The figures read each source at 9:00 AM CT but score it on settlement against the 8:30 open. So part of a source's "accuracy" can be the 8:30–9:00 move it has already seen. A trader entering at 9:00 needs settlement against the 9:00 price, and on that frame Market Tide's 62% may shrink. The April figures used the same frame, so this isn't new; but the prompt now states the frame as evidence. **Ship the figures with the frame stated as it is** (E5 already says "against whether SPX settled above or below its open"). Rescore against the 9:00 price as a follow-up, together with the VIX split, while Neon is awake. If that moves a figure, update Rule 8 then.
 
