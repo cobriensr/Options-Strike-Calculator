@@ -55,8 +55,9 @@
 | `schwab_logged_out` | no call, so the streak is unchanged |
 | any result outside regular hours | no call, so the streak is unchanged |
 
+- **A today leg whose strikes all fall to the filters counts as present.** Near the close, far 0DTE strikes can lose their bids, so counting it would email for nothing. A Schwab payload change empties every leg, which row 2 catches (author's call, 2026-12-15).
 - The calls run together. Each has its own `.catch(() => null)`, so one rejected call can't discard the others' results. A rejected `'failed'` call counts as an unknown streak.
-- They are awaited before the handler returns. That adds up to 3 calls per run. In the worst case, an `'ok'` `DEL` retries up to `STATE_ATTEMPTS`, and a failed write adds `reportStateFailure`'s 2 s flush. That is about 3.5 s on top of a full Schwab hang's ~279 s, still under the 295 s alarm.
+- They are awaited before the handler returns. That adds up to 3 calls per run. In the worst case, an `'ok'` `DEL` retries up to `STATE_ATTEMPTS`, and a failed write adds `reportStateFailure`'s 2 s flush. `limiterRedis` gives each Upstash call 1.5 s (`AbortSignal.timeout` in `api/_lib/redis.ts`), so the worst `'ok'` `DEL` is 3 × 1.5 s + 2 × 0.25 s + the 2 s flush, about 7 s. The calls run together, so a run costs at most about 279 + 7 = 286 s, still under the 295 s alarm.
 - They happen after the all-logged-out early return. When that return fires, every result is `schwab_logged_out`, so there is nothing to count.
 - **How often it should fire.** Measured over the 5 normal trading days 12-09 to 12-15, from 09:30 to 16:00 ET in `strike_iv_snapshots`:
   - each index ticker missed 5 to 16 single minutes a day;
