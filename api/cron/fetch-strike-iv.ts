@@ -36,7 +36,9 @@
  *
  * Cron cadence: `* 13-21 * * 1-5` — every minute during market hours.
  * Volume budget: 17 tickers × 1 request/min = 1,020 Schwab requests/hour,
- * still well under the per-app rate limit.
+ * still well under the per-app rate limit. A chain fetch that answers 429 is
+ * retried once after a 1–2 s jittered wait (`fetchChain`), so a bad minute
+ * adds at most one extra request per ticker.
  *
  * Environment: CRON_SECRET (no UW API key — pure Schwab + Neon).
  */
@@ -324,6 +326,10 @@ function matchesRoot(
   return root === ticker;
 }
 
+/** The wait before the one 429 retry is uniform over 1000-2000 ms. */
+const RETRY_429_MIN_MS = 1000;
+const RETRY_429_SPREAD_MS = 1000;
+
 async function fetchChain(
   ticker: StrikeIVTicker,
   fromDate: string,
@@ -336,7 +342,22 @@ async function fetchChain(
     `/chains?symbol=${symbol}&contractType=ALL&includeUnderlyingQuote=true` +
     `&strategy=SINGLE&range=ALL` +
     `&fromDate=${fromDate}&toDate=${toDate}&strikeCount=500`;
-  const result = await schwabFetch<SchwabChainResponse>(path);
+  let result = await schwabFetch<SchwabChainResponse>(path);
+  // The first wave of chain calls bursts early in the minute and draws Schwab
+  // 429s. schwabFetch returns a 429 at once (it retries only 5xx and network
+  // errors), so ask once more after a short jittered wait. One retry, 429
+  // only, and the wait sits inside this ticker's leg: the others carry on
+  // under the concurrency cap. The retry's result, whatever it is, replaces
+  // the first.
+  if (!result.ok && result.status === 429) {
+    const delayMs = RETRY_429_MIN_MS + Math.random() * RETRY_429_SPREAD_MS;
+    logger.warn(
+      { ticker, error: result.error, delayMs },
+      'fetch-strike-iv: Schwab 429 on chain fetch, retrying once',
+    );
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    result = await schwabFetch<SchwabChainResponse>(path);
+  }
   if (!result.ok && result.code !== 'SCHWAB_TOKEN_EXPIRED') {
     // result.error embeds the Schwab body, which schwabFetch already masked
     // and capped; pino has no redact config, so that is what keeps a token

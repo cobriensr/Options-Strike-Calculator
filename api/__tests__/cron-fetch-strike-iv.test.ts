@@ -466,6 +466,7 @@ interface RunBody {
     rowsInserted: number;
     skipped: boolean;
     reason?: string;
+    code?: string;
   }>;
 }
 
@@ -502,6 +503,96 @@ const BAD_SPOT_WARN =
 /** `side:strike` for each inserted row, sorted. */
 function sideStrikes(rows: InsertedRow[]): string[] {
   return rows.map((r) => `${r.side}:${r.strike}`).sort();
+}
+
+type SchwabResult = Awaited<ReturnType<typeof schwabFetch>>;
+
+function schwabFailure(
+  status: number,
+  code: SchwabErrorCode,
+): Extract<SchwabResult, { ok: false }> {
+  return {
+    ok: false,
+    status,
+    code,
+    error: `[${code}] Schwab API error (${status}): upstream said no`,
+  };
+}
+
+/** The Schwab symbol a chain request path asked for. */
+function symbolOf(path: string): string | null {
+  return new URL(path, 'https://schwab.test').searchParams.get('symbol');
+}
+
+/** The schwabFetch calls made for one Schwab symbol, in order. */
+function callsFor(symbol: string) {
+  return vi
+    .mocked(schwabFetch)
+    .mock.calls.filter(([p]) => symbolOf(p) === symbol);
+}
+
+/** The cron's 'chain fetch failed' warns, one per ticker whose final result failed. */
+function failedWarns() {
+  return vi
+    .mocked(logger.warn)
+    .mock.calls.filter(
+      ([, msg]) => msg === 'fetch-strike-iv: Schwab chain fetch failed',
+    );
+}
+
+/** The cron's 'retrying' warns, one per 429 it chose to retry. */
+function retryWarns() {
+  return vi
+    .mocked(logger.warn)
+    .mock.calls.filter(
+      ([, msg]) =>
+        msg === 'fetch-strike-iv: Schwab 429 on chain fetch, retrying once',
+    );
+}
+
+/**
+ * Answer every chain request by its path: SPY takes its results from
+ * `spyResults` in order, every other ticker gets its quiet strike-less chain.
+ * A queue consumed in call order can't do this: while SPY waits to retry, the
+ * other legs keep calling schwabFetch.
+ */
+function answerByPath(spyResults: SchwabResult[]) {
+  const queue = [...spyResults];
+  vi.mocked(schwabFetch).mockImplementation(async (path) => {
+    const symbol = symbolOf(path);
+    if (symbol === 'SPY') {
+      const next = queue.shift();
+      if (next === undefined) throw new Error('SPY fetched more than queued');
+      return next;
+    }
+    const quiet = QUIET_CHAINS.find(
+      ([, chainSymbol]) => chainSymbol === symbol,
+    );
+    if (quiet === undefined) throw new Error(`unexpected symbol ${symbol}`);
+    const [, chainSymbol, spot, root] = quiet;
+    return {
+      ok: true,
+      data: makeChain(chainSymbol, spot, { contractRoot: root }),
+    };
+  });
+}
+
+/** SPY's chain with the two control strikes: 2 rows once it is written. */
+function spyOk(): SchwabResult {
+  return { ok: true, data: spyControlChain() };
+}
+
+/**
+ * Run the cron to the end. The timers are fake, so the handler would hang on
+ * a retry wait; 2000 ms is past the longest wait it may pick.
+ */
+async function runPastRetryWait() {
+  const res = mockResponse();
+  const run = handler(authedReq(), res);
+  await vi.advanceTimersByTimeAsync(2000);
+  await run;
+  const body = res._json as RunBody;
+  return { body, spy: body.results.find((r) => r.ticker === 'SPY')! };
 }
 
 // ── Tests ─────────────────────────────────────────────────────
@@ -959,12 +1050,14 @@ describe('fetch-strike-iv handler', () => {
   });
 
   it('tags a run whose tickers failed with different Schwab codes as mixed', async () => {
+    // Not a 429: the cron retries a 429 once, so a 429 first answer would be
+    // followed by the 504 below instead of staying SPY's final result.
     vi.mocked(schwabFetch)
       .mockResolvedValueOnce({
         ok: false,
-        status: 429,
-        error: '[SCHWAB_API_429] Rate limited',
-        code: 'SCHWAB_API_429',
+        status: 401,
+        error: '[SCHWAB_API_REJECTED] Schwab API error (401)',
+        code: 'SCHWAB_API_REJECTED',
       })
       .mockResolvedValue({
         ok: false,
@@ -982,7 +1075,197 @@ describe('fetch-strike-iv handler', () => {
     const [, context] = ownMessages()[0]!;
     expect(context).toMatchObject({
       tags: { 'schwab.code': 'mixed' },
-      extra: { codes: ['SCHWAB_API_429', 'SCHWAB_API_NETWORK'] },
+      extra: { codes: ['SCHWAB_API_REJECTED', 'SCHWAB_API_NETWORK'] },
+    });
+  });
+
+  // ── A 429 on the chain fetch is retried once ────────────────
+
+  describe('429 retry', () => {
+    beforeEach(() => {
+      // Midpoint of the 1000-2000 ms wait: 1500 ms.
+      vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    });
+
+    afterEach(() => {
+      vi.mocked(Math.random).mockRestore();
+    });
+
+    it('writes the ticker rows when the retry succeeds, with no failure logged', async () => {
+      const rows = captureInserts();
+      answerByPath([schwabFailure(429, 'SCHWAB_API_429'), spyOk()]);
+
+      const { body, spy } = await runPastRetryWait();
+
+      expect(callsFor('SPY')).toHaveLength(2);
+      expect(callsFor('SPY')[1]).toEqual(callsFor('SPY')[0]);
+      expect(spy).toMatchObject({ rowsInserted: 2, skipped: false });
+      expect(spy.reason).toBeUndefined();
+      expect(sideStrikes(rows)).toEqual(['call:715', 'put:705']);
+      expect(body).toMatchObject({ status: 'success', failed: 0 });
+      expect(failedWarns()).toHaveLength(0);
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+    });
+
+    it('logs one retry warn naming the ticker, with the 429 error as schwabFetch gave it', async () => {
+      const first = schwabFailure(429, 'SCHWAB_API_429');
+      answerByPath([first, spyOk()]);
+
+      await runPastRetryWait();
+
+      expect(retryWarns()).toEqual([
+        [
+          {
+            ticker: 'SPY',
+            error: first.error,
+            delayMs: 1500,
+          },
+          'fetch-strike-iv: Schwab 429 on chain fetch, retrying once',
+        ],
+      ]);
+    });
+
+    it('fails the ticker like a single 429 when the retry answers 429 again', async () => {
+      const second = schwabFailure(429, 'SCHWAB_API_429');
+      answerByPath([schwabFailure(429, 'SCHWAB_API_429'), second]);
+
+      const { body, spy } = await runPastRetryWait();
+
+      expect(callsFor('SPY')).toHaveLength(2);
+      expect(spy).toMatchObject({
+        rowsInserted: 0,
+        skipped: true,
+        reason: 'schwab_error',
+        code: 'SCHWAB_API_429',
+      });
+      expect(body).toMatchObject({ status: 'error', failed: 1 });
+      expect(retryWarns()).toHaveLength(1);
+      expect(failedWarns()).toEqual([
+        [
+          {
+            ticker: 'SPY',
+            status: 429,
+            error: second.error,
+          },
+          'fetch-strike-iv: Schwab chain fetch failed',
+        ],
+      ]);
+      expect(ownMessages()).toHaveLength(1);
+      expect(ownMessages()[0]![1]).toMatchObject({
+        tags: { 'schwab.code': 'SCHWAB_API_429' },
+        extra: { codes: ['SCHWAB_API_429'], tickers: ['SPY'] },
+      });
+      expectStatusErrorEvent();
+    });
+
+    it("fails the ticker with the retry's status when the retry answers 502", async () => {
+      const second = schwabFailure(502, 'SCHWAB_API_502');
+      answerByPath([schwabFailure(429, 'SCHWAB_API_429'), second]);
+
+      const { body, spy } = await runPastRetryWait();
+
+      expect(callsFor('SPY')).toHaveLength(2);
+      expect(spy).toMatchObject({
+        reason: 'schwab_error',
+        code: 'SCHWAB_API_502',
+      });
+      expect(body).toMatchObject({ status: 'error', failed: 1 });
+      expect(failedWarns()).toHaveLength(1);
+      expect(failedWarns()[0]![0]).toEqual({
+        ticker: 'SPY',
+        status: 502,
+        error: second.error,
+      });
+    });
+
+    it('treats a logged-out answer to the retry as logged out, with no failure logged', async () => {
+      answerByPath([
+        schwabFailure(429, 'SCHWAB_API_429'),
+        schwabFailure(401, 'SCHWAB_TOKEN_EXPIRED'),
+      ]);
+
+      const { spy } = await runPastRetryWait();
+
+      expect(callsFor('SPY')).toHaveLength(2);
+      expect(spy).toMatchObject({ reason: 'schwab_logged_out' });
+      expect(retryWarns()).toHaveLength(1);
+      expect(failedWarns()).toHaveLength(0);
+    });
+
+    it.each([
+      ['a 502', 502, 'SCHWAB_API_502'],
+      ['a 400', 502, 'SCHWAB_API_400'],
+      ['a rejected token', 401, 'SCHWAB_API_REJECTED'],
+      ['a network failure', 504, 'SCHWAB_API_NETWORK'],
+      ['a token error', 500, 'SCHWAB_TOKEN_ERROR'],
+      ['an unreadable body', 502, 'SCHWAB_API_BAD_BODY'],
+    ] as const)('does not retry %s', async (_label, status, code) => {
+      answerByPath([schwabFailure(status, code)]);
+
+      const { spy } = await runPastRetryWait();
+
+      expect(callsFor('SPY')).toHaveLength(1);
+      expect(spy).toMatchObject({ reason: 'schwab_error', code });
+      expect(retryWarns()).toHaveLength(0);
+      expect(failedWarns()).toHaveLength(1);
+    });
+
+    it('does not retry a logged-out answer', async () => {
+      answerByPath([schwabFailure(401, 'SCHWAB_TOKEN_EXPIRED')]);
+
+      const { spy } = await runPastRetryWait();
+
+      expect(callsFor('SPY')).toHaveLength(1);
+      expect(spy).toMatchObject({ reason: 'schwab_logged_out' });
+      expect(retryWarns()).toHaveLength(0);
+      expect(failedWarns()).toHaveLength(0);
+    });
+
+    it('does not retry a successful answer', async () => {
+      answerByPath([spyOk()]);
+
+      const { body } = await runPastRetryWait();
+
+      expect(callsFor('SPY')).toHaveLength(1);
+      expect(body).toMatchObject({ status: 'success', failed: 0 });
+      expect(retryWarns()).toHaveLength(0);
+    });
+
+    it.each([
+      // [Math.random(), still waiting at (ms), retried by (ms)]
+      [0, 999, 1000],
+      [0.5, 1499, 1500],
+      [0.9999, 1998, 2000],
+    ] as const)(
+      'waits 1000-2000 ms before the retry (random %s)',
+      async (random, waitingAt, retriedBy) => {
+        vi.mocked(Math.random).mockReturnValue(random);
+        answerByPath([schwabFailure(429, 'SCHWAB_API_429'), spyOk()]);
+
+        const res = mockResponse();
+        const run = handler(authedReq(), res);
+        await vi.advanceTimersByTimeAsync(waitingAt);
+        expect(callsFor('SPY')).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(retriedBy - waitingAt);
+        expect(callsFor('SPY')).toHaveLength(2);
+        await run;
+      },
+    );
+
+    it('lets every other ticker run while one waits to retry', async () => {
+      answerByPath([schwabFailure(429, 'SCHWAB_API_429'), spyOk()]);
+
+      const res = mockResponse();
+      const run = handler(authedReq(), res);
+      await vi.advanceTimersByTimeAsync(0);
+      // 17 tickers: SPY once, asleep, and the other 16 already answered.
+      expect(vi.mocked(schwabFetch)).toHaveBeenCalledTimes(17);
+      expect(callsFor('SPY')).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(2000);
+      await run;
+      expect(vi.mocked(schwabFetch)).toHaveBeenCalledTimes(18);
     });
   });
 
