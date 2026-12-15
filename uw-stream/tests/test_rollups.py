@@ -1080,6 +1080,7 @@ _CUTOFF = timedelta(seconds=90)  # the owner's pick, 2026-12-14
 _WHOLE = timedelta(minutes=5)  # a pre-open label's whole window
 _STALE = "net-flow source %s is stale: newest tick %s, over %d s old"
 _BEHIND = "net-flow source %s is falling behind: newest label %s, but %s should be written"
+_GAP = "net-flow source %s has a row for label %s but none for the later label %s"
 
 
 def _et(hour: int, minute: int = 0, second: int = 0, *, day: date = _DAY) -> datetime:
@@ -1176,6 +1177,18 @@ def flow_db(monkeypatch) -> _FlowDb:
     monkeypatch.setattr(rollups.db, "fetch", fake.fetch)
     monkeypatch.setattr(rollups.db, "execute", fake.execute)
     return fake
+
+
+@pytest.fixture
+def failure_logs(monkeypatch) -> list[dict]:
+    """Every throttled warning the module logs, as its keyword arguments.
+
+    The project logger sets ``propagate=False``, so ``caplog`` never sees it; the throttle
+    is replaced on its own instance, so no window hides a second line.
+    """
+    out: list[dict] = []
+    monkeypatch.setattr(rollups.rate_limited_log, "warning", lambda **kw: out.append(kw))
+    return out
 
 
 def _net_flow(mark: Callable[[], datetime | None] = lambda: None) -> RollupPass:
@@ -1555,6 +1568,19 @@ async def test_next_wake_does_not_spin_on_labels_marked_empty(start_clock, flow_
     assert net_flow.next_wake(_et(9, 50)) == _et(9, 51, 30)
 
 
+async def test_next_wake_at_a_labels_cutoff_is_the_5s_wake(start_clock, flow_db):
+    start_clock(_et(10, 1, 20))
+    _stream(flow_db, _et(7, 0), _et(10, 1, 20))
+    net_flow = _net_flow()
+
+    await net_flow.run(_et(10, 1, 20))  # every label through 09:55 is written
+
+    assert net_flow.next_wake(_et(10, 1, 20)) == _et(10, 1, 30)  # the 10:00 label's cutoff
+    assert net_flow.next_wake(_et(10, 1, 29)) == _et(10, 1, 30)
+    # At the cutoff the label is due, and waits to be ready.
+    assert net_flow.next_wake(_et(10, 1, 30)) == _et(10, 1, 35)
+
+
 async def test_a_label_another_writer_filled_meanwhile_is_not_marked_empty(start_clock, flow_db):
     start_clock(_et(10, 3))
     flow_db.ticks["SPY"] = _ticks(_et(7, 0), _et(10, 3))
@@ -1580,6 +1606,119 @@ async def test_one_source_failing_does_not_stop_the_other(start_clock, flow_db):
         await _net_flow().run(_et(10, 3))
 
     assert _et(10, 0) in flow_db.rows[("qqq_flow", _DAY)]  # QQQ still rolled
+
+
+@pytest.mark.parametrize(("failing", "other"), [("spy_flow", "qqq_flow"), ("qqq_flow", "spy_flow")])
+async def test_a_failing_net_flow_write_is_reported_by_name_through_the_scheduler(
+    start_clock, fresh, events, spawn, flow_db, failure_logs, failing, other
+):
+    clock = start_clock(_et(10, 3))
+    _stream(flow_db, _et(7, 0), _et(10, 3))
+    flow_db.fail_writes[failing] = RuntimeError("insert broke")
+    fresh.rollup_last_success["net_flow"] = _et(9, 55)  # the last good run
+
+    spawn(run_rollups(lambda: None))
+    await clock.run_for(10)  # the runs at 10:03:00, 10:03:05 and 10:03:10, each failing
+
+    # The pass is reported failed, once, under its own name; it is not counted a success.
+    (failed,) = _only(events, _FAILED)
+    assert failed[1]["tags"] == {
+        "component": "rollups",
+        "alert": "rollup_failed",
+        "source": "net_flow",
+    }
+    assert failed[1]["params"][0] == "net_flow"
+    assert str(failed[1]["params"][1]) == "insert broke"
+    assert len(events) == 1
+    assert fresh.rollup_last_success["net_flow"] == _et(9, 55)
+    # The other source is rolled in the same run; the failing one has no rows.
+    assert _et(10, 0) in flow_db.rows[(other, _DAY)]
+    assert flow_db.rows.get((failing, _DAY), set()) == set()
+    # The failing source is named in its own log line, each run, ahead of the pass failure.
+    source_failed = [kw for kw in failure_logs if kw["kind"] == "net_flow_source_failed"]
+    assert len(source_failed) == 3
+    assert {kw["key"] for kw in source_failed} == {failing}
+    assert {kw["extra"]["source"] for kw in source_failed} == {failing}
+    assert {kw["extra"]["err"] for kw in source_failed} == {"insert broke"}
+    assert {kw["key"] for kw in failure_logs if kw["kind"] == "pass_failed"} == {"net_flow"}
+
+
+async def test_a_tick_stamped_ahead_of_the_clock_does_not_ready_a_label(start_clock, flow_db):
+    # 10:01:31: the 10:00 label's cutoff (10:01:30) has just passed, and the stream is at
+    # 10:01:20. One tick is stamped 3.5 minutes ahead (the handler accepts up to 5). Were
+    # the newest tick trusted as stored, it would be well past the cutoff and the label
+    # would be frozen early.
+    start_clock(_et(10, 1, 31))
+    _stream(flow_db, _et(7, 0), _et(10, 1, 20))
+    for ticker, source in rollups.NET_FLOW_SOURCES.items():
+        flow_db.ticks[ticker].append(_et(10, 5))
+        flow_db.rows[(source, _DAY)] = _labels_through(_et(10, 0))  # through 09:55
+    net_flow = _net_flow()
+
+    await net_flow.run(_et(10, 1, 31))
+
+    assert flow_db.writes == []
+
+    # By the clock the label is 5 s past its cutoff at 10:01:35: the tick counts as then.
+    await net_flow.run(_et(10, 1, 35))
+
+    assert {args[2] for args in flow_db.writes} == {"spy_flow", "qqq_flow"}
+    assert _et(10, 0) in flow_db.rows[("spy_flow", _DAY)]
+
+
+@pytest.mark.parametrize(
+    ("broken", "first_written", "first_hole"),
+    [
+        (_WHOLE, _et(7, 30), _et(7, 35)),
+        (_CUTOFF, _et(9, 25), _et(9, 30)),
+    ],
+    ids=["the whole-window statement", "the 90 s statement"],
+)
+async def test_a_label_left_empty_after_a_written_one_in_a_statement_raises_the_gap_alarm(
+    monkeypatch, start_clock, flow_db, events, broken, first_written, first_hole
+):
+    # A later label's window holds an earlier one's ticks, so a statement that writes one
+    # label and leaves a later label of its own group empty is wrong. Each source runs two
+    # statements (the whole windows, then the 90 s labels); one of them is broken here.
+    start_clock(_et(10, 3))
+    _stream(flow_db, _et(7, 0), _et(10, 3))
+    honest = flow_db.execute
+
+    async def _one_statement_writes_only_its_first_label(*args):
+        _label, _sql, day, labels, source, _ticker, _start, cutoff = args
+        if cutoff != broken:
+            return await honest(*args)
+        flow_db.rows.setdefault((source, day), set()).add(min(labels))
+        return "INSERT 0 1"
+
+    monkeypatch.setattr(rollups.db, "execute", _one_statement_writes_only_its_first_label)
+
+    await _net_flow().run(_et(10, 3))
+
+    gaps = _only(events, _GAP)
+    assert len(gaps) == 2  # one alarm per source
+    assert {kw["tags"]["source"] for _t, kw in gaps} == {"spy_flow", "qqq_flow"}
+    assert {kw["tags"]["alert"] for _t, kw in gaps} == {"net_flow_gap"}
+    assert _event_for(gaps, "spy_flow")["params"] == (
+        "spy_flow",
+        first_written.isoformat(),
+        first_hole.isoformat(),
+    )
+
+
+async def test_labels_empty_before_the_first_written_one_raise_no_gap_alarm(
+    start_clock, flow_db, events
+):
+    # The stream joined late: every label before 09:35 holds no tick. That is the normal
+    # empty label, and it comes before the written ones.
+    start_clock(_et(10, 3))
+    _stream(flow_db, _et(9, 31, 40), _et(10, 3))
+
+    await _net_flow().run(_et(10, 3))
+
+    assert _et(9, 30) not in flow_db.rows[("spy_flow", _DAY)]
+    assert _et(9, 35) in flow_db.rows[("spy_flow", _DAY)]
+    assert events == []
 
 
 @pytest.mark.parametrize("session_start", ["et_midnight", "rth_open"])

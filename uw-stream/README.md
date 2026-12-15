@@ -792,22 +792,25 @@ without one, `build_passes` leaves it out and the service logs
   `MAX_WAIT_S` (180 s) past it and the net-flow handler has written a row, for any
   ticker, stamped at or past `L + cutoff` (`NetFlowHandler.flushed_through`), or
   it is past 17:00 CT. The mark is None after a restart until the handler's first
-  flush, and None is never counted as reached.
+  flush, and None is never counted as reached. The newest tick is capped at the
+  pass's own clock when it is read (`min(newest, now)`), the way the handler caps
+  the mark, so a tick stamped ahead of the clock cannot ready a label early.
 - **What a run does, per source.** (1) Reads the labels already in `flow_data` for
   the date and the ticker's newest tick. (2) Writes the ready missing labels, one
   statement per cutoff, then reads the labels again: a ready label with still no
   row has no tick in its window and no replay will bring one, so it is marked
   empty and not tried again. A label the other generation wrote first is not
-  empty. (3) Judges the alarms. A source is done once every label, the close label
+  empty. An empty label after a written one in the same statement raises
+  `net_flow_gap`. (3) Judges the alarms. A source is done once every label, the close label
   included, is written or marked empty, and the pass makes no more database calls
   for it that session.
   After a restart the first run reads what exists and fills what is missing, in one
   statement per cutoff however many labels that is.
 - **Wakes.** Every UTC minute, and every 5 s from a label's cutoff until it is
   written or marked empty, so a ready label lands within seconds.
-- **Alarms.** Each goes out once per source and ET session, and none after the
-  close. They are Sentry warnings through `fire_once`, so `component=rollups`
-  routes them to the owner's email (rule 6507899).
+- **Alarms.** Each goes out once per source and ET session. They are Sentry
+  warnings through `fire_once`, so `component=rollups` routes them to the owner's
+  email (workflow 6507899). The stale and behind alarms stop at the close.
   - `net_flow_stale`: from 09:32 ET (open + `STALE_TICK_S`, 120 s), the source's
     newest tick is more than 120 s old, or there is none.
   - `net_flow_behind`: from the moment the first label is due (its cutoff plus
@@ -815,15 +818,24 @@ without one, `build_passes` leaves it out and the service logs
     than `BEHIND_S` (600 s) older than the latest label whose cutoff plus
     `MAX_WAIT_S` has passed. With nothing resolved yet, the newest resolved label
     counts as the one before `NET_FLOW_FIRST_LABEL`.
+  - `net_flow_gap`: one statement wrote a label and left a later label of its own
+    cutoff group empty. Every label sums the ticks from the same session start, so a
+    later label's window holds the earlier one's: that pattern means the statement
+    itself is wrong, and the rows it wrote with it. Labels empty before the first
+    written one are the normal case (a stream that joined late) and do not alarm.
   - A source whose statement raises does not stop the other source. The first
     error is raised after both have run, so `rollup_failed` and the heartbeat see
     it.
 - **Logs.** One INFO line, `rollups: net flow rolled`, per write: the source, the
   date, how many labels were tried, written and empty, and the first and last
   label.
-- **Not covered.** The newest-tick read and the mark trust a tick's stamp. The
-  handler accepts a stamp up to 5 minutes ahead of the clock, so one such tick can
-  make rule (a) true early. A label written early keeps its value (`DO NOTHING`).
+- **Not covered.** A statement that writes nothing for every label of a group
+  (a wrong bound, say) looks the same as a quiet ticker, and `net_flow_gap` cannot
+  see it. The read-only run of the insert's `SELECT` against production before the
+  cron stops, and the first sessions' compare with the REST rows, cover it. The
+  gap alarm can in theory fire falsely when the other daemon generation of a deploy
+  handoff writes the earlier label from a tick this statement's snapshot did not
+  yet hold.
 
 ## Environment
 
