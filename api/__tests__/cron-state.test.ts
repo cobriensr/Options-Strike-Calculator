@@ -105,6 +105,7 @@ import {
   RUNS_KEPT,
   WATCHDOG_JOBS_KEY,
   countCronFailure,
+  endCronPart,
   endCronRun,
   missedKey,
   readKeysPresent,
@@ -129,6 +130,14 @@ const RUNS = `cron:runs:${JOB}`;
 const RUNNING = `cron:running:${JOB}`;
 const STREAK = `cron:streak:${JOB}`;
 const ALARMED = `cron:alarmed:${JOB}:${STARTED_AT_MS}`;
+
+// A part's streak (`endCronPart`): one key per job, part and trading day, kept
+// two days, not the 15 of the other keys.
+const PART_JOB = 'fetch-strike-iv';
+const PART = 'SPXW';
+const DAY = '2026-12-14';
+const PART_STREAK_TTL_S = 2 * 86_400;
+const PART_STREAK = `cron:part-streak:${PART_JOB}:${PART}:${DAY}`;
 
 /** What Redis answers each command with, when a test scripts nothing else. */
 const REPLY: Record<string, unknown> = {
@@ -218,6 +227,15 @@ describe.each([['development'], ['preview'], [undefined]])(
     it('countCronFailure makes no Redis call and resolves null', async () => {
       await expect(countCronFailure(JOB, STARTED_AT_MS)).resolves.toBeNull();
     });
+
+    it.each(['ok', 'failed'] as const)(
+      'endCronPart(%s) makes no Redis call and resolves null, the unknown streak',
+      async (outcome) => {
+        await expect(
+          endCronPart(PART_JOB, PART, DAY, outcome),
+        ).resolves.toBeNull();
+      },
+    );
   },
 );
 
@@ -658,6 +676,158 @@ describe('countCronFailure', () => {
 });
 
 // =============================================================
+// endCronPart: a part's failure streak, one key per trading day
+// =============================================================
+
+describe("endCronPart 'failed'", () => {
+  it('sends INCR and EXPIRE of the day key in one pipeline and returns the new streak', async () => {
+    mockExec.mockResolvedValueOnce([3, 1]);
+
+    await expect(endCronPart(PART_JOB, PART, DAY, 'failed')).resolves.toBe(3);
+
+    expect(pipelines).toStrictEqual([
+      [
+        ['incr', PART_STREAK],
+        ['expire', PART_STREAK, PART_STREAK_TTL_S],
+      ],
+    ]);
+    expect(mockWarn).not.toHaveBeenCalled();
+    expect(mockStateFailed).not.toHaveBeenCalled();
+    expect(mockFlush).not.toHaveBeenCalled();
+  });
+
+  it('starts the streak at 1 when the key is new', async () => {
+    // The default Redis reply to an INCR is 1.
+    await expect(endCronPart(PART_JOB, PART, DAY, 'failed')).resolves.toBe(1);
+  });
+
+  it('expires the key after two days, not the fifteen of the wrappers own keys', async () => {
+    await endCronPart(PART_JOB, PART, DAY, 'failed');
+
+    const expire = pipelines[0]?.find(([name]) => name === 'expire');
+    expect(expire?.[2]).toBe(172_800);
+    expect(expire?.[2]).not.toBe(HEARTBEAT_TTL_S);
+  });
+
+  it('names the key by job, part and day, so two days use two keys', async () => {
+    await endCronPart(PART_JOB, PART, '2026-12-14', 'failed');
+    await endCronPart(PART_JOB, PART, '2026-12-15', 'failed');
+    await endCronPart(PART_JOB, 'NDXP', '2026-12-15', 'failed');
+    await endCronPart('other-job', PART, '2026-12-15', 'failed');
+
+    const keys = pipelines.map(
+      (commands) => commands.find(([name]) => name === 'incr')?.[1],
+    );
+    expect(keys).toStrictEqual([
+      'cron:part-streak:fetch-strike-iv:SPXW:2026-12-14',
+      'cron:part-streak:fetch-strike-iv:SPXW:2026-12-15',
+      'cron:part-streak:fetch-strike-iv:NDXP:2026-12-15',
+      'cron:part-streak:other-job:SPXW:2026-12-15',
+    ]);
+  });
+
+  it('leaves the wrapper keys alone', async () => {
+    await endCronPart(PART_JOB, PART, DAY, 'failed');
+
+    const touched = (pipelines[0] ?? []).map(([, key]) => String(key));
+    expect(touched.every((key) => key.startsWith('cron:part-streak:'))).toBe(
+      true,
+    );
+  });
+
+  it('makes one attempt only, returns null on an error, reports part and flushes', async () => {
+    const [err] = failExecs(1);
+
+    await expect(
+      settle(endCronPart(PART_JOB, PART, DAY, 'failed')),
+    ).resolves.toBeNull();
+
+    // The INCR is never retried: a retry after a lost reply would count one
+    // run twice.
+    expect(mockPipeline).toHaveBeenCalledTimes(1);
+    expect(incrPipelines()).toHaveLength(1);
+    expect(mockWarn).toHaveBeenCalledWith(
+      { err, job: PART_JOB, op: 'part' },
+      FAILURE_MESSAGE,
+    );
+    expect(mockStateFailed).toHaveBeenCalledTimes(1);
+    expect(mockStateFailed).toHaveBeenCalledWith(PART_JOB, 'part');
+    expect(mockFlush).toHaveBeenCalledWith(FLUSH_MS);
+  });
+
+  it.each([
+    ['text', 'x'],
+    ['null', null],
+    ['undefined', undefined],
+    ['a fraction', 1.5],
+    ['zero', 0],
+  ])(
+    'treats an INCR reply of %s as an unknown streak',
+    async (_name, reply) => {
+      mockExec.mockResolvedValueOnce([reply, 1]);
+
+      await expect(
+        settle(endCronPart(PART_JOB, PART, DAY, 'failed')),
+      ).resolves.toBeNull();
+
+      expect(mockPipeline).toHaveBeenCalledTimes(1);
+      expect(mockStateFailed).toHaveBeenCalledTimes(1);
+      expect(mockStateFailed).toHaveBeenCalledWith(PART_JOB, 'part');
+      expect(mockFlush).toHaveBeenCalledWith(FLUSH_MS);
+    },
+  );
+});
+
+describe("endCronPart 'ok'", () => {
+  it('sends one DEL of the day key, and touches no other key', async () => {
+    await expect(endCronPart(PART_JOB, PART, DAY, 'ok')).resolves.toBeNull();
+
+    expect(pipelines).toStrictEqual([[['del', PART_STREAK]]]);
+    expect(mockWarn).not.toHaveBeenCalled();
+    expect(mockStateFailed).not.toHaveBeenCalled();
+    expect(mockFlush).not.toHaveBeenCalled();
+  });
+
+  it('resolves null whatever the DEL replies, since a good run has no streak', async () => {
+    mockExec.mockResolvedValueOnce([5]);
+
+    await expect(endCronPart(PART_JOB, PART, DAY, 'ok')).resolves.toBeNull();
+  });
+
+  it('retries 250 ms after a failed attempt and stops at the first success', async () => {
+    failExecs(1);
+
+    const run = endCronPart(PART_JOB, PART, DAY, 'ok');
+    await vi.advanceTimersByTimeAsync(STATE_RETRY_MS - 1);
+    expect(mockPipeline).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockPipeline).toHaveBeenCalledTimes(2);
+    await expect(run).resolves.toBeNull();
+
+    expect(pipelines[1]).toStrictEqual(pipelines[0]);
+    expect(mockStateFailed).not.toHaveBeenCalled();
+  });
+
+  it('makes exactly three attempts, then reports part and resolves null', async () => {
+    const errors = failExecs(3);
+
+    await expect(
+      settle(endCronPart(PART_JOB, PART, DAY, 'ok')),
+    ).resolves.toBeNull();
+
+    expect(mockPipeline).toHaveBeenCalledTimes(3);
+    expect(mockWarn).toHaveBeenCalledTimes(1);
+    expect(mockWarn).toHaveBeenCalledWith(
+      { err: errors[2], job: PART_JOB, op: 'part' },
+      FAILURE_MESSAGE,
+    );
+    expect(mockStateFailed).toHaveBeenCalledTimes(1);
+    expect(mockStateFailed).toHaveBeenCalledWith(PART_JOB, 'part');
+    expect(mockFlush).toHaveBeenCalledWith(FLUSH_MS);
+  });
+});
+
+// =============================================================
 // Never rejects
 // =============================================================
 
@@ -711,6 +881,23 @@ describe('never rejects', () => {
       op: 'count',
       pipelineCalls: 1,
       flushes: false,
+    },
+    {
+      // One attempt: the INCR is never retried.
+      name: "endCronPart 'failed'",
+      call: () => endCronPart(JOB, PART, DAY, 'failed'),
+      want: null,
+      op: 'part',
+      pipelineCalls: 1,
+      flushes: true,
+    },
+    {
+      name: "endCronPart 'ok'",
+      call: () => endCronPart(JOB, PART, DAY, 'ok'),
+      want: null,
+      op: 'part',
+      pipelineCalls: 3,
+      flushes: true,
     },
   ];
 

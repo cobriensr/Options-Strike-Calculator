@@ -109,6 +109,15 @@ vi.mock('../_lib/api-helpers.js', () => ({
   }),
 }));
 
+// The cron-state module stays real (the wrapper's own start and end writes
+// run, and return at once outside production); only `endCronPart`, the
+// index-ticker streak the cron adds, is replaced. Its default answer is set in
+// the outer beforeEach, because vi.resetAllMocks() clears it there.
+vi.mock('../_lib/cron-state.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../_lib/cron-state.js')>();
+  return { ...actual, endCronPart: vi.fn() };
+});
+
 // Two pure helpers wrapped so a test can feed the cron a value the real
 // function never returns. Each defaults to the real function (R3: module
 // boundary, nothing added to production code).
@@ -126,6 +135,8 @@ vi.mock('../../src/utils/black-scholes.js', async (importOriginal) => {
 
 import handler from '../cron/fetch-strike-iv.js';
 import { cronGuard, schwabFetch } from '../_lib/api-helpers.js';
+import { cronAlertThreshold } from '../_lib/cron-jobs.js';
+import { endCronPart } from '../_lib/cron-state.js';
 import logger from '../_lib/logger.js';
 import type { SchwabErrorCode } from '../_lib/schwab-fetch.js';
 import { Sentry } from '../_lib/sentry.js';
@@ -661,6 +672,10 @@ function spyOk(): SchwabResult {
   return { ok: true, data: spyControlChain() };
 }
 
+/** Answer `result` once `ms` of fake time have passed. */
+const after = (ms: number, result: SchwabResult) =>
+  new Promise<SchwabResult>((resolve) => setTimeout(() => resolve(result), ms));
+
 /**
  * Run the cron to the end. The timers are fake, so the handler would hang on
  * a retry wait; 2000 ms is past the longest wait it may pick. A test whose
@@ -686,6 +701,12 @@ describe('fetch-strike-iv handler', () => {
     vi.setSystemTime(MARKET_TIME);
     process.env = { ...originalEnv };
     process.env.CRON_SECRET = 'test-secret';
+
+    // A first failure, which never alerts. The quiet NDXP and RUTW fixtures
+    // are strike-less chains, so nearly every test here makes `'failed'`
+    // calls, and a `null` default would file the "count unavailable" alert in
+    // all of them.
+    vi.mocked(endCronPart).mockResolvedValue(1);
 
     // Default: transaction() returns the mapped promises resolved with
     // one "inserted" row id each. Individual tests override as needed.
@@ -1728,10 +1749,12 @@ describe('fetch-strike-iv handler', () => {
 
         expect(askedFor('$SPX')).toEqual(MONDAY_EXPIRIES);
         expect(rows).toHaveLength(6);
+        // Recorded for the streak (today is not the empty one), not a failure.
         expect(spxwResult(body)).toEqual({
           ticker: 'SPXW',
           rowsInserted: 6,
           skipped: false,
+          noContractExpiries: ['2026-05-01'],
         });
         expect(body).toMatchObject({ status: 'success', failed: 0 });
         expect(failedWarns()).toHaveLength(0);
@@ -1757,6 +1780,7 @@ describe('fetch-strike-iv handler', () => {
           rowsInserted: 0,
           skipped: true,
           reason: 'empty_chain',
+          noContractExpiries: MONDAY_EXPIRIES,
         });
         expect(body).toMatchObject({ status: 'success', failed: 0 });
         expect(mockSql.transaction).not.toHaveBeenCalled();
@@ -1899,6 +1923,7 @@ describe('fetch-strike-iv handler', () => {
         reason: 'schwab_error',
         code: 'SCHWAB_API_502',
         failedExpiries: ['2026-04-27', '2026-05-01'],
+        noContractExpiries: ['2026-05-08', '2026-05-15'],
       });
     });
 
@@ -1961,12 +1986,6 @@ describe('fetch-strike-iv handler', () => {
     describe("time budget for a ticker's legs", () => {
       const BUDGET_WARN =
         'fetch-strike-iv: leg time budget spent — skipping the remaining expiries';
-
-      /** Answer `result` once `ms` of fake time have passed. */
-      const after = (ms: number, result: SchwabResult) =>
-        new Promise<SchwabResult>((resolve) =>
-          setTimeout(() => resolve(result), ms),
-        );
 
       const budgetWarns = () =>
         vi
@@ -2114,6 +2133,708 @@ describe('fetch-strike-iv handler', () => {
           failedExpiries: MONDAY_EXPIRIES,
         });
         expect(budgetWarns()).toHaveLength(1);
+      });
+    });
+  });
+
+  // ── Index-ticker failure streak and alert ───────────────────
+  //
+  // SPXW, NDXP and RUTW each report a good or a failed run to `endCronPart`,
+  // during regular hours only. A failed run whose streak reaches the job's
+  // incident threshold files one Sentry event. `endCronPart` is the mocked
+  // cron-state function (see the top of this file), so each streak below is
+  // what the test makes it answer. A run with 2 of 3 index tickers healthy is
+  // `partial`, which the wrapper files nothing for: the gap this alert closes.
+  // Spec: docs/superpowers/specs/2026-12-15-strike-iv-index-ticker-alert.md.
+  describe('index-ticker failure streak and alert', () => {
+    const JOB = 'fetch-strike-iv';
+    const TODAY = '2026-04-27';
+    // Monday 10:30 ET: regular hours, so today plus the next 3 Fridays.
+    const MONDAY_TIME = new Date('2026-04-27T14:30:00.000Z');
+    const EXPIRIES = ['2026-04-27', '2026-05-01', '2026-05-08', '2026-05-15'];
+
+    type Answer = (
+      request: ChainRequest,
+    ) => SchwabResult | Promise<SchwabResult> | undefined;
+
+    /** A cash-index chain that lists no contract at all. */
+    const EMPTY_LEG: SchwabResult = {
+      ok: true,
+      data: {
+        symbol: '$SPX',
+        status: 'SUCCESS',
+        underlying: { symbol: '$SPX', last: 7100, close: 7090 },
+        callExpDateMap: {},
+        putExpDateMap: {},
+      },
+    };
+    const BAD_GATEWAY = schwabFailure(502, 'SCHWAB_API_502');
+
+    beforeEach(() => {
+      vi.setSystemTime(MONDAY_TIME);
+    });
+
+    /** A leg with rows for each cash-index symbol; anything else gets no answer. */
+    function healthyLeg({ symbol, fromDate }: ChainRequest) {
+      if (symbol === '$SPX') return spxwLeg(fromDate);
+      if (symbol === '$NDX')
+        return indexLeg('$NDX', 'NDXP', fromDate, 22500, 200);
+      if (symbol === '$RUT')
+        return indexLeg('$RUT', 'RUTW', fromDate, 2400, 20);
+      return undefined;
+    }
+
+    /** `answer` for one Schwab symbol only; every other request gets no answer. */
+    const onSymbol =
+      (symbol: string, answer: Answer): Answer =>
+      (request) =>
+        request.symbol === symbol ? answer(request) : undefined;
+
+    /**
+     * Answer every chain request: `override` first, a healthy leg for a cash
+     * index it leaves alone, and the quiet chain for everything else.
+     */
+    function answerIndexes(override: Answer = () => undefined) {
+      answerChains((request) => override(request) ?? healthyLeg(request));
+    }
+
+    /** An SPXW leg whose chain has contracts and no usable spot. */
+    function noSpotLeg(expiry: string): SchwabResult {
+      const leg = spxwLeg(expiry);
+      return leg.ok
+        ? { ok: true, data: withLast(leg.data as Chain, undefined) }
+        : leg;
+    }
+
+    /** Run the cron to its end and return its response body. */
+    async function run(advanceMs = 2000): Promise<RunBody> {
+      return (await runPastRetryWait(advanceMs)).body;
+    }
+
+    const partCalls = () => vi.mocked(endCronPart).mock.calls;
+
+    /** The calls for SPXW, NDXP and RUTW, in that order; `null` is no call. */
+    const expectedCalls = (...outcomes: ('ok' | 'failed' | null)[]) =>
+      ['SPXW', 'NDXP', 'RUTW'].flatMap((ticker, i) => {
+        const outcome = outcomes[i];
+        return outcome == null ? [] : [[JOB, ticker, TODAY, outcome]];
+      });
+
+    const resultOf = (body: RunBody, ticker: string) =>
+      body.results.find((r) => r.ticker === ticker);
+
+    interface AlertContext {
+      level: string;
+      fingerprint: string[];
+      tags: Record<string, string>;
+      extra: Record<string, unknown>;
+    }
+
+    /** This alert's captureMessage calls: title and context. */
+    const alerts = () =>
+      ownMessages()
+        .map(
+          ([title, context]) =>
+            [title, context] as unknown as [string, AlertContext],
+        )
+        .filter(
+          ([, context]) =>
+            context.tags['cron.anomaly'] === 'index-ticker-failed',
+        );
+
+    /** What `endCronPart` answers: `streak` for `part`'s failed run, 1 for any other failed run, null for a good one. */
+    function streakFor(part: string, streak: number | null) {
+      vi.mocked(endCronPart).mockImplementation(
+        async (_job, calledPart, _day, outcome) => {
+          if (outcome === 'ok') return null;
+          return calledPart === part ? streak : 1;
+        },
+      );
+    }
+
+    describe('what each index ticker reports', () => {
+      const SPXW_CASES: {
+        name: string;
+        answer: Answer;
+        outcome: 'ok' | 'failed';
+        reason?: string;
+      }[] = [
+        {
+          name: 'rows from every expiry',
+          answer: () => undefined,
+          outcome: 'ok',
+        },
+        {
+          // Not a failure: a Friday can have no listing (a holiday Friday), and
+          // today's expiry is the one that is expected every trading day.
+          name: 'rows with only a Friday expiry having no contracts',
+          answer: ({ fromDate }) =>
+            fromDate === '2026-05-08' ? EMPTY_LEG : undefined,
+          outcome: 'ok',
+        },
+        {
+          name: 'rows, and a failed Friday expiry (schwab_error)',
+          answer: ({ fromDate }) =>
+            fromDate === '2026-05-15' ? BAD_GATEWAY : undefined,
+          outcome: 'failed',
+          reason: 'schwab_error',
+        },
+        {
+          name: 'rows, and an expiry with no usable spot (bad_spot)',
+          answer: ({ fromDate }) =>
+            fromDate === '2026-05-01' ? noSpotLeg(fromDate) : undefined,
+          outcome: 'failed',
+          reason: 'bad_spot',
+        },
+        {
+          name: "rows, and today's expiry having no contracts",
+          answer: ({ fromDate }) =>
+            fromDate === TODAY ? EMPTY_LEG : undefined,
+          outcome: 'failed',
+        },
+        {
+          name: 'no contracts on any expiry (empty_chain)',
+          answer: () => EMPTY_LEG,
+          outcome: 'failed',
+          reason: 'empty_chain',
+        },
+        {
+          // A payload that stops matching `matchesRoot` would look like this.
+          name: 'contracts that every filter drops (empty_chain)',
+          answer: ({ fromDate }) => ({
+            ok: true,
+            data: makeChain('$SPX', 7100, {
+              expiry: fromDate,
+              putStrikes: [5000],
+              contractRoot: 'SPXW',
+              bid: 20,
+              ask: 24,
+            }),
+          }),
+          outcome: 'failed',
+          reason: 'empty_chain',
+        },
+        {
+          name: 'a leg that throws (exception)',
+          answer: ({ fromDate }) => {
+            if (fromDate === '2026-05-01') throw new Error('socket hang up');
+            return undefined;
+          },
+          outcome: 'failed',
+          reason: 'exception',
+        },
+      ];
+
+      it.each(SPXW_CASES)(
+        'reports SPXW $outcome for $name, one call for each index ticker with today',
+        async ({ answer, outcome, reason }) => {
+          answerIndexes(onSymbol('$SPX', answer));
+
+          const body = await run();
+
+          expect(resultOf(body, 'SPXW')?.reason).toBe(reason);
+          expect(partCalls()).toEqual(expectedCalls(outcome, 'ok', 'ok'));
+        },
+      );
+
+      it('reports a ticker that stopped on its time budget failed, though its rows were stored', async () => {
+        // 25 s a leg: after 3 legs 75 s have passed, so leg 4 is not asked.
+        answerIndexes(
+          onSymbol('$SPX', ({ fromDate }) => after(25_000, spxwLeg(fromDate))),
+        );
+
+        const body = await run(100_000);
+
+        expect(resultOf(body, 'SPXW')).toMatchObject({
+          reason: 'leg_time_budget',
+          rowsInserted: 6,
+        });
+        expect(partCalls()).toEqual(expectedCalls('failed', 'ok', 'ok'));
+      });
+
+      it('reports NDXP and RUTW under their own names', async () => {
+        answerIndexes(onSymbol('$NDX', () => BAD_GATEWAY));
+        await run();
+        expect(partCalls()).toEqual(expectedCalls('ok', 'failed', 'ok'));
+
+        vi.mocked(endCronPart).mockClear();
+        answerIndexes(onSymbol('$RUT', () => BAD_GATEWAY));
+        await run();
+        expect(partCalls()).toEqual(expectedCalls('ok', 'ok', 'failed'));
+      });
+
+      it('reports a ticker whose INSERT stored nothing as failed', async () => {
+        // ON CONFLICT DO NOTHING for every row: the candidates were there, no
+        // row came back, and the result carries no failure reason.
+        mockSql.transaction.mockImplementation(
+          async (cb: (txn: unknown) => Promise<unknown>[]) =>
+            Promise.all(cb(vi.fn().mockResolvedValue([]))),
+        );
+        answerIndexes();
+
+        const body = await run();
+
+        expect(resultOf(body, 'SPXW')).toMatchObject({
+          rowsInserted: 0,
+          skipped: false,
+        });
+        expect(resultOf(body, 'SPXW')?.reason).toBeUndefined();
+        expect(partCalls()).toEqual(
+          expectedCalls('failed', 'failed', 'failed'),
+        );
+      });
+
+      it('makes no call for a ticker that is logged out, though its first expiry stored rows', async () => {
+        answerIndexes(
+          onSymbol('$SPX', ({ fromDate }) =>
+            fromDate === '2026-05-01'
+              ? schwabFailure(401, 'SCHWAB_TOKEN_EXPIRED')
+              : undefined,
+          ),
+        );
+
+        const body = await run();
+
+        expect(resultOf(body, 'SPXW')).toMatchObject({
+          reason: 'schwab_logged_out',
+          rowsInserted: 2,
+        });
+        expect(partCalls()).toEqual(expectedCalls(null, 'ok', 'ok'));
+      });
+
+      it('makes no call when every ticker is logged out', async () => {
+        answerChains(() => schwabFailure(401, 'SCHWAB_TOKEN_EXPIRED'));
+
+        const res = mockResponse();
+        await handler(authedReq(), res);
+
+        expect(res._json).toMatchObject({ status: 'skipped' });
+        expect(partCalls()).toEqual([]);
+        expect(alerts()).toEqual([]);
+      });
+
+      it('makes no call for the 14 stock and ETF tickers, whatever they report', async () => {
+        answerIndexes(
+          onSymbol('SPY', () => schwabFailure(500, 'SCHWAB_API_500')),
+        );
+
+        const body = await run();
+
+        expect(resultOf(body, 'SPY')).toMatchObject({ reason: 'schwab_error' });
+        expect(partCalls()).toEqual(expectedCalls('ok', 'ok', 'ok'));
+      });
+
+      it("passes the handler's own today, not a date it works out itself", async () => {
+        vi.mocked(cronGuard).mockImplementationOnce(() => ({
+          apiKey: '',
+          today: '2026-04-28',
+        }));
+        answerIndexes();
+
+        await run();
+
+        expect(partCalls()).toEqual([
+          [JOB, 'SPXW', '2026-04-28', 'ok'],
+          [JOB, 'NDXP', '2026-04-28', 'ok'],
+          [JOB, 'RUTW', '2026-04-28', 'ok'],
+        ]);
+      });
+    });
+
+    describe('only during regular hours', () => {
+      // The cron's own gate runs from 09:25 ET to 5 minutes after the close;
+      // the streak counts from the 09:30 ET open to the close, inclusive.
+      it.each([
+        {
+          label: '09:25 ET, where the cron gate opens',
+          at: '2026-04-27T13:25:00.000Z',
+          calls: 0,
+        },
+        {
+          label: '09:29 ET, a minute before the open',
+          at: '2026-04-27T13:29:00.000Z',
+          calls: 0,
+        },
+        {
+          label: '09:30 ET, the open',
+          at: '2026-04-27T13:30:00.000Z',
+          calls: 3,
+        },
+        {
+          label: '16:00 ET, the close',
+          at: '2026-04-27T20:00:00.000Z',
+          calls: 3,
+        },
+        {
+          label: '16:01 ET, a minute after the close',
+          at: '2026-04-27T20:01:00.000Z',
+          calls: 0,
+        },
+        {
+          label: '16:05 ET, where the cron gate closes',
+          at: '2026-04-27T20:05:00.000Z',
+          calls: 0,
+        },
+        // 2026-11-27 closes at 13:00 ET.
+        {
+          label: '12:59 ET on a half day',
+          at: '2026-11-27T17:59:00.000Z',
+          calls: 3,
+        },
+        {
+          label: '13:01 ET on a half day, after its close',
+          at: '2026-11-27T18:01:00.000Z',
+          calls: 0,
+        },
+      ])('at $label makes $calls calls', async ({ at, calls }) => {
+        vi.setSystemTime(new Date(at));
+        answerIndexes();
+
+        await run();
+
+        expect(partCalls()).toHaveLength(calls);
+        expect(alerts()).toEqual([]);
+      });
+
+      it('makes no call outside the window even when every index ticker failed', async () => {
+        vi.setSystemTime(new Date('2026-04-27T13:27:00.000Z'));
+        streakFor('SPXW', 3);
+        answerChains(() => BAD_GATEWAY);
+
+        await run();
+
+        expect(partCalls()).toEqual([]);
+        expect(alerts()).toEqual([]);
+      });
+    });
+
+    describe('the alert', () => {
+      it('files one error event when a failed ticker reaches the job threshold, named by ticker and day', async () => {
+        // The job's own incident count, which this alert reuses.
+        expect(cronAlertThreshold(JOB)).toBe(3);
+        streakFor('SPXW', 3);
+        answerIndexes(onSymbol('$SPX', () => BAD_GATEWAY));
+
+        const body = await run();
+
+        // The outage this exists for: 1 of 3 tickers with work failed, so the
+        // run is partial and the wrapper files nothing of its own.
+        expect(body).toMatchObject({ status: 'partial', failed: 1 });
+        expect(ownMessages()).toHaveLength(1);
+        expect(alerts()).toEqual([
+          [
+            'fetch-strike-iv: SPXW failed 3 runs in a row',
+            {
+              level: 'error',
+              fingerprint: [JOB, 'index-ticker-failed', 'SPXW', TODAY],
+              tags: {
+                'cron.anomaly': 'index-ticker-failed',
+                'strike_iv.ticker': 'SPXW',
+                'strike_iv.reason': 'schwab_error',
+              },
+              extra: {
+                streak: 3,
+                code: 'SCHWAB_API_502',
+                failedExpiries: EXPIRIES,
+                rowsInserted: 0,
+              },
+            },
+          ],
+        ]);
+      });
+
+      it('does not tag the event as a cron_health event, which the owner rule skips', async () => {
+        streakFor('SPXW', 3);
+        answerIndexes(onSymbol('$SPX', () => BAD_GATEWAY));
+
+        await run();
+
+        expect(alerts()[0]?.[1].tags).not.toHaveProperty('component');
+      });
+
+      it('names the ticker that failed', async () => {
+        streakFor('RUTW', 3);
+        answerIndexes(onSymbol('$RUT', () => EMPTY_LEG));
+
+        await run();
+
+        expect(alerts()).toEqual([
+          [
+            'fetch-strike-iv: RUTW failed 3 runs in a row',
+            expect.objectContaining({
+              fingerprint: [JOB, 'index-ticker-failed', 'RUTW', TODAY],
+              tags: expect.objectContaining({
+                'strike_iv.ticker': 'RUTW',
+                'strike_iv.reason': 'empty_chain',
+              }),
+            }),
+          ],
+        ]);
+      });
+
+      it('files one event for each ticker at the threshold, each with its own fingerprint', async () => {
+        vi.mocked(endCronPart).mockImplementation(
+          async (_job, _part, _day, outcome) => (outcome === 'ok' ? null : 3),
+        );
+        answerChains(() => BAD_GATEWAY);
+
+        await run();
+
+        expect(alerts().map(([, context]) => context.fingerprint)).toEqual([
+          [JOB, 'index-ticker-failed', 'SPXW', TODAY],
+          [JOB, 'index-ticker-failed', 'NDXP', TODAY],
+          [JOB, 'index-ticker-failed', 'RUTW', TODAY],
+        ]);
+      });
+
+      it('says "partly failed" when some expiries were stored', async () => {
+        streakFor('SPXW', 3);
+        answerIndexes(
+          onSymbol('$SPX', ({ fromDate }) =>
+            fromDate === '2026-05-08' ? BAD_GATEWAY : undefined,
+          ),
+        );
+
+        await run();
+
+        expect(alerts()).toEqual([
+          [
+            'fetch-strike-iv: SPXW partly failed 3 runs in a row (some expiries stored)',
+            expect.objectContaining({
+              tags: expect.objectContaining({
+                'strike_iv.reason': 'schwab_error',
+              }),
+              extra: {
+                streak: 3,
+                code: 'SCHWAB_API_502',
+                failedExpiries: ['2026-05-08'],
+                rowsInserted: 6,
+              },
+            }),
+          ],
+        ]);
+      });
+
+      it('adds "today\'s expiry missing" and tags today_expiry_missing when rows were stored and only today had no contracts', async () => {
+        streakFor('SPXW', 3);
+        answerIndexes(
+          onSymbol('$SPX', ({ fromDate }) =>
+            fromDate === TODAY ? EMPTY_LEG : undefined,
+          ),
+        );
+
+        await run();
+
+        expect(alerts()).toEqual([
+          [
+            "fetch-strike-iv: SPXW partly failed 3 runs in a row (some expiries stored), today's expiry missing",
+            {
+              level: 'error',
+              fingerprint: [JOB, 'index-ticker-failed', 'SPXW', TODAY],
+              tags: {
+                'cron.anomaly': 'index-ticker-failed',
+                'strike_iv.ticker': 'SPXW',
+                'strike_iv.reason': 'today_expiry_missing',
+              },
+              extra: { streak: 3, rowsInserted: 6 },
+            },
+          ],
+        ]);
+      });
+
+      it('adds "today\'s expiry missing" too when today\'s own leg failed, and keeps that failure as the reason', async () => {
+        streakFor('SPXW', 3);
+        answerIndexes(
+          onSymbol('$SPX', ({ fromDate }) =>
+            fromDate === TODAY ? BAD_GATEWAY : undefined,
+          ),
+        );
+
+        await run();
+
+        expect(alerts()).toEqual([
+          [
+            "fetch-strike-iv: SPXW partly failed 3 runs in a row (some expiries stored), today's expiry missing",
+            expect.objectContaining({
+              tags: expect.objectContaining({
+                'strike_iv.reason': 'schwab_error',
+              }),
+            }),
+          ],
+        ]);
+      });
+
+      it('does not add the suffix when only a later expiry is missing', async () => {
+        streakFor('SPXW', 3);
+        answerIndexes(
+          onSymbol('$SPX', ({ fromDate }) =>
+            fromDate === '2026-05-15' ? BAD_GATEWAY : undefined,
+          ),
+        );
+
+        await run();
+
+        expect(alerts().map(([title]) => title)).toEqual([
+          'fetch-strike-iv: SPXW partly failed 3 runs in a row (some expiries stored)',
+        ]);
+      });
+
+      it.each([1, 2, 4, 5])('files nothing at streak %i', async (streak) => {
+        streakFor('SPXW', streak);
+        answerIndexes(onSymbol('$SPX', () => BAD_GATEWAY));
+
+        const body = await run();
+
+        expect(body).toMatchObject({ status: 'partial', failed: 1 });
+        expect(partCalls()).toEqual(expectedCalls('failed', 'ok', 'ok'));
+        expect(alerts()).toEqual([]);
+        expect(ownMessages()).toEqual([]);
+      });
+
+      it('files a "count unavailable" event when a failed run has no streak', async () => {
+        streakFor('SPXW', null);
+        answerIndexes(onSymbol('$SPX', () => BAD_GATEWAY));
+
+        await run();
+
+        expect(alerts()).toEqual([
+          [
+            'fetch-strike-iv: SPXW failing (failure count unavailable)',
+            {
+              level: 'error',
+              fingerprint: [JOB, 'index-ticker-failed', 'SPXW', TODAY],
+              tags: {
+                'cron.anomaly': 'index-ticker-failed',
+                'strike_iv.ticker': 'SPXW',
+                'strike_iv.reason': 'schwab_error',
+              },
+              extra: {
+                streak: null,
+                code: 'SCHWAB_API_502',
+                failedExpiries: EXPIRIES,
+                rowsInserted: 0,
+              },
+            },
+          ],
+        ]);
+      });
+
+      it('files nothing when a good run has no streak to report', async () => {
+        // `endCronPart('ok')` always resolves null, the same value as an
+        // unknown streak, so only a failed run may alert on it.
+        vi.mocked(endCronPart).mockResolvedValue(null);
+        answerIndexes();
+
+        await run();
+
+        expect(partCalls()).toEqual(expectedCalls('ok', 'ok', 'ok'));
+        expect(alerts()).toEqual([]);
+        expect(ownMessages()).toEqual([]);
+      });
+
+      it('tags a failed run that stored no rows and carries no reason as no_rows_stored', async () => {
+        mockSql.transaction.mockImplementation(
+          async (cb: (txn: unknown) => Promise<unknown>[]) =>
+            Promise.all(cb(vi.fn().mockResolvedValue([]))),
+        );
+        streakFor('SPXW', 3);
+        answerIndexes();
+
+        await run();
+
+        expect(alerts()).toEqual([
+          [
+            'fetch-strike-iv: SPXW failed 3 runs in a row',
+            expect.objectContaining({
+              tags: expect.objectContaining({
+                'strike_iv.reason': 'no_rows_stored',
+              }),
+              extra: { streak: 3, rowsInserted: 0 },
+            }),
+          ],
+        ]);
+      });
+
+      it('leaves the run, its status and its response as they were when one call rejects, and still alerts for another ticker (R4)', async () => {
+        const boom = new Error('upstash is down');
+        vi.mocked(endCronPart).mockImplementation(
+          async (_job, part, _day, outcome) => {
+            if (part === 'SPXW') throw boom;
+            return outcome === 'failed' ? 3 : null;
+          },
+        );
+        // SPXW and RUTW are healthy; NDXP is down.
+        answerIndexes(onSymbol('$NDX', () => BAD_GATEWAY));
+
+        const res = mockResponse();
+        const running = handler(authedReq(), res);
+        await vi.advanceTimersByTimeAsync(2000);
+        await running;
+
+        const body = res._json as RunBody;
+        expect(res._status).toBe(200);
+        expect(body).toMatchObject({ status: 'partial', failed: 1 });
+        expect(resultOf(body, 'SPXW')).toEqual({
+          ticker: 'SPXW',
+          rowsInserted: 8,
+          skipped: false,
+        });
+        expect(alerts().map(([title]) => title)).toEqual([
+          'fetch-strike-iv: NDXP failed 3 runs in a row',
+        ]);
+        // Surfaced by name, not swallowed.
+        expect(logger.warn).toHaveBeenCalledWith(
+          { err: boom, ticker: 'SPXW' },
+          'fetch-strike-iv: index-ticker streak write rejected',
+        );
+        expect(Sentry.captureException).not.toHaveBeenCalled();
+      });
+
+      it('treats a rejected failed call as an unknown streak and alerts', async () => {
+        vi.mocked(endCronPart).mockImplementation(
+          async (_job, part, _day, outcome) => {
+            if (part === 'SPXW' && outcome === 'failed') {
+              throw new Error('upstash is down');
+            }
+            return 1;
+          },
+        );
+        answerIndexes(onSymbol('$SPX', () => BAD_GATEWAY));
+
+        await run();
+
+        expect(alerts().map(([title]) => title)).toEqual([
+          'fetch-strike-iv: SPXW failing (failure count unavailable)',
+        ]);
+      });
+
+      it('starts every call together and waits for all of them before it returns', async () => {
+        const releases: ((streak: number | null) => void)[] = [];
+        vi.mocked(endCronPart).mockImplementation(
+          () =>
+            new Promise((resolve) => {
+              releases.push(resolve);
+            }),
+        );
+        answerIndexes();
+        let finished = false;
+
+        const running = handler(authedReq(), mockResponse()).then(() => {
+          finished = true;
+        });
+        // None has answered, and all three have been sent.
+        await vi.waitFor(() => expect(partCalls()).toHaveLength(3));
+        expect(finished).toBe(false);
+
+        // One answer is not enough.
+        releases[0]?.(null);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(finished).toBe(false);
+
+        releases[1]?.(null);
+        releases[2]?.(null);
+        await running;
+        expect(finished).toBe(true);
       });
     });
   });

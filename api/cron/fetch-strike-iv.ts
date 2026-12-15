@@ -38,11 +38,13 @@
  *
  * Fault tolerance: a Schwab auth or fetch failure for one ticker must NOT
  * block the others. Each ticker runs independently and its errors are
- * captured to Sentry but not rethrown to the handler. NDXP in particular
- * may legitimately have no 0DTE listed on some sessions — logged as
- * `empty_chain`, not an error. An index expiry that answers with no
- * contracts (no 0DTE, or a holiday Friday) is an empty leg, never a failure;
- * if every expiry of an index comes back that way, the result is still
+ * captured to Sentry but not rethrown to the handler. An index expiry that
+ * answers with no contracts is an empty leg, never a failure of the run: a
+ * holiday Friday can legitimately have none. Today's expiry is different.
+ * SPX, NDX and RUT each list one every trading day (checked against
+ * `strike_iv_snapshots` on 2026-12-15, for 11-10 to 12-15), so no contracts
+ * for today during regular hours means the data did not come back. If every
+ * expiry of an index comes back that way, the result is still
  * `empty_chain`, but logged at warn, since an index lists an expiry every
  * trading day and so Schwab sent nothing during market hours.
  * An index expiry that fails does not stop the others: the rows the other
@@ -65,6 +67,21 @@
  * expected until a manual re-auth) on every ticker the run is `skipped`.
  * An `error` run with Schwab-failed tickers sends one fingerprinted Sentry
  * warning listing them (those legs only log; `exception` legs capture).
+ *
+ * Index-ticker alert: a run with 2 of 17 tickers failing is `partial`, and the
+ * wrapper files nothing for `partial`, so SPXW or NDXP lost its strike IV for
+ * weeks unseen (11-10 to 12-08, Schwab's 502 "Body buffer overflow"). So during
+ * regular hours (`isPastCashOpen`: 09:30 ET to the close) each of SPXW, NDXP
+ * and RUTW reports its run to `endCronPart` (cron-state.ts), a failed-runs-in-
+ * a-row count per ticker and trading day, and a failed run whose count reaches
+ * the job's incident threshold (`cronAlertThreshold`, 3) files one error-level
+ * Sentry event. The date is in the fingerprint, so a ticker's first incident
+ * each bad day opens a new issue and sends one email. A run is failed when the
+ * ticker failed on any expiry, stored nothing, or stored rows but not today's
+ * expiry; it is good when it stored rows, failed on no expiry and today's
+ * expiry is there. A logged-out ticker, and any run outside regular hours,
+ * report nothing. Spec:
+ * docs/superpowers/specs/2026-12-15-strike-iv-index-ticker-alert.md.
  *
  * Cron cadence: `* 13-21 * * 1-5` — every minute during market hours.
  * Volume budget: the 14 single-window tickers make 1 request/min each and the
@@ -103,11 +120,14 @@ import {
 import { impliedVolatility } from '../../src/utils/black-scholes.js';
 import { getETCloseUtcIso } from '../../src/utils/timezone.js';
 import { Sentry } from '../_lib/sentry.js';
+import { isPastCashOpen } from '../_lib/cron-helpers.js';
 import {
   deriveCronStatus,
   withCronInstrumentation,
   type CronResult,
 } from '../_lib/cron-instrumentation.js';
+import { cronAlertThreshold } from '../_lib/cron-jobs.js';
+import { endCronPart } from '../_lib/cron-state.js';
 
 // ── Inline helpers (formerly in api/_lib/strike-iv-detection.ts) ─────
 //
@@ -608,6 +628,12 @@ interface TickerResult {
    * time budget ran out.
    */
   failedExpiries?: string[];
+  /**
+   * Cash-index tickers only, and only when there are any: the expiries whose
+   * request answered with a chain that lists no contract, in order. Not
+   * failures. The streak (`trackIndexTickers`) reads whether today is one.
+   */
+  noContractExpiries?: string[];
 }
 
 /** One chain request: an expiry for a cash-index ticker, else the whole window. */
@@ -746,7 +772,7 @@ async function runTicker(
     let firstFailure: LegFailure | undefined;
     let loggedOut = false;
     let budgetSpent = false;
-    let noContractsLegs = 0;
+    const noContractExpiries: string[] = [];
     let spot: number | undefined;
     const startedAtMs = Date.now();
     for (const [index, leg] of legs.entries()) {
@@ -772,7 +798,7 @@ async function runTicker(
         continue;
       }
       if (outcome.kind === 'no_contracts') {
-        noContractsLegs += 1;
+        noContractExpiries.push(leg.fromDate);
         continue;
       }
       spot ??= outcome.spot;
@@ -812,7 +838,12 @@ async function runTicker(
     // What the ticker stored, whatever else it reports: a failed or logged-out
     // expiry must not hide the rows the other expiries wrote, and must not
     // let the ticker count as clean.
-    const stored = { ticker, rowsInserted, skipped: !written };
+    const stored = {
+      ticker,
+      rowsInserted,
+      skipped: !written,
+      ...(noContractExpiries.length > 0 ? { noContractExpiries } : {}),
+    };
     if (loggedOut) return { ...stored, reason: 'schwab_logged_out' };
     if (firstFailure) {
       return {
@@ -830,7 +861,7 @@ async function runTicker(
       return { ...stored, reason: 'leg_time_budget', failedExpiries };
     }
     if (!written) {
-      if (noContractsLegs === legs.length) {
+      if (noContractExpiries.length === legs.length) {
         // An index lists an expiry every trading day, so no contract on any
         // of them during market hours means Schwab sent nothing. The result
         // stays `empty_chain` (nothing was stored and no request failed),
@@ -859,6 +890,139 @@ async function runTicker(
       skipped: true,
       reason: 'exception',
     };
+  }
+}
+
+// ── Index-ticker failure streak and alert ───────────────────
+
+const JOB = 'fetch-strike-iv';
+
+/**
+ * How an index ticker's run goes into its streak: `'ok'`, `'failed'`, or
+ * `null` for a logged-out ticker, which says nothing about the data.
+ *
+ * It is good only if it stored rows, no expiry failed (the `reason` is unset,
+ * and `failedExpiries` is empty or absent) and today's expiry is not one that
+ * answered with no contracts. Today is always among the kept expiries, so
+ * "today's expiry is there" is exactly "not in `noContractExpiries` and not in
+ * `failedExpiries`". Every other result is failed: any failure reason,
+ * `empty_chain` of either kind (no contracts at all, or contracts the filters
+ * dropped: during regular hours no IV landed in both cases), or rows stored
+ * without today's expiry.
+ *
+ * The `reason` and `failedExpiries` tests overlap today, because a failure on
+ * any expiry sets both. Each stays, so a result that carries one without the
+ * other can't pass as good.
+ */
+function indexOutcome(r: TickerResult, today: string): 'ok' | 'failed' | null {
+  if (r.reason === 'schwab_logged_out') return null;
+  const clean =
+    r.rowsInserted > 0 &&
+    r.reason == null &&
+    (r.failedExpiries?.length ?? 0) === 0 &&
+    r.noContractExpiries?.includes(today) !== true;
+  return clean ? 'ok' : 'failed';
+}
+
+/** True when today's expiry came back with no contracts or failed to load. */
+function todayMissing(r: TickerResult, today: string): boolean {
+  return (
+    r.noContractExpiries?.includes(today) === true ||
+    r.failedExpiries?.includes(today) === true
+  );
+}
+
+function indexAlertTitle(
+  r: TickerResult,
+  streak: number | null,
+  today: string,
+): string {
+  if (streak == null) {
+    return `${JOB}: ${r.ticker} failing (failure count unavailable)`;
+  }
+  if (r.rowsInserted === 0) {
+    return `${JOB}: ${r.ticker} failed ${streak} runs in a row`;
+  }
+  const suffix = todayMissing(r, today) ? ", today's expiry missing" : '';
+  return `${JOB}: ${r.ticker} partly failed ${streak} runs in a row (some expiries stored)${suffix}`;
+}
+
+/**
+ * File the event for an index ticker whose failed runs in a row reached the
+ * job's threshold, or whose count is unknown (`streak` null, the loud side).
+ * No `component` tag: the owner's high-priority issue rule skips events
+ * tagged `component: cron_health`, and this one is meant to pass it. The day
+ * is in the fingerprint, so each bad day is its own issue and sends one email
+ * per ticker; later incidents that day add events to it without one.
+ */
+function fileIndexTickerAlert(
+  r: TickerResult,
+  streak: number | null,
+  today: string,
+): void {
+  // A failed run with no reason is one that stored rows but not today's
+  // expiry, or one whose INSERT stored nothing.
+  const reason =
+    r.reason ??
+    (r.rowsInserted > 0 ? 'today_expiry_missing' : 'no_rows_stored');
+  Sentry.captureMessage(indexAlertTitle(r, streak, today), {
+    level: 'error',
+    fingerprint: [JOB, 'index-ticker-failed', r.ticker, today],
+    tags: {
+      'cron.anomaly': 'index-ticker-failed',
+      'strike_iv.ticker': r.ticker,
+      'strike_iv.reason': reason,
+    },
+    extra: {
+      streak,
+      code: r.code,
+      failedExpiries: r.failedExpiries,
+      rowsInserted: r.rowsInserted,
+    },
+  });
+}
+
+/**
+ * During regular hours, report each cash-index ticker's run to its streak for
+ * `today` and file an event for each failed run that reaches the threshold.
+ *
+ * The calls go out together and are awaited before this returns. Each has its
+ * own catch, so one rejected call can't lose the others' answers; a rejected
+ * `'failed'` call is an unknown streak and alerts. (`endCronPart` itself never
+ * rejects.) An `'ok'` call also resolves `null`, which is not a streak, so
+ * only a failed run may alert on it.
+ */
+async function trackIndexTickers(
+  results: TickerResult[],
+  today: string,
+): Promise<void> {
+  // Before the open the quotes can be zero and a spot missing, and after the
+  // close today's expiry has expired: neither says anything about the data.
+  if (!isPastCashOpen()) return;
+
+  const reports = results.flatMap((r) => {
+    const outcome = isCashIndexWeekly(r.ticker) ? indexOutcome(r, today) : null;
+    return outcome == null ? [] : [{ r, outcome }];
+  });
+  const streaks = await Promise.all(
+    reports.map(({ r, outcome }) =>
+      endCronPart(JOB, r.ticker, today, outcome).catch((err: unknown) => {
+        logger.warn(
+          { err, ticker: r.ticker },
+          'fetch-strike-iv: index-ticker streak write rejected',
+        );
+        return null;
+      }),
+    ),
+  );
+
+  const threshold = cronAlertThreshold(JOB);
+  for (const [i, { r, outcome }] of reports.entries()) {
+    if (outcome !== 'failed') continue;
+    const streak = streaks[i] ?? null;
+    if (streak == null || streak === threshold) {
+      fileIndexTickerAlert(r, streak, today);
+    }
   }
 }
 
@@ -918,7 +1082,8 @@ export default withCronInstrumentation(
     // `cron_health` event for a run that returns `status: 'error'`, and files
     // nothing for `partial`. So a lone `schwab_error`, `bad_spot` or
     // `leg_time_budget` ticker among healthy ones (status `partial`) leaves
-    // only its warn in the logs; a follow-up is planned to close that gap. A
+    // only its warn in the logs, except SPXW, NDXP and RUTW, whose failed
+    // runs in a row are counted and alerted on below (`trackIndexTickers`). A
     // run that failed outright also gets one Sentry message per cause below
     // naming those tickers, not one per ticker per minute. A mixed run sends
     // both. A `leg_time_budget` ticker (legs that answered, only slowly) has
@@ -955,6 +1120,10 @@ export default withCronInstrumentation(
         },
       });
     }
+
+    // After the all-logged-out return above, where every result is
+    // `schwab_logged_out` and there is nothing to count.
+    await trackIndexTickers(results, today);
 
     return {
       status,

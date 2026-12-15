@@ -5,10 +5,13 @@
  * watchdog reads the history and the marker (1d), through the helpers at the
  * end of this module, which also keep the watchdog's own keys; the wrappers
  * read the streak back through the number `endCronRun` and `countCronFailure`
- * return, and use it to decide which failure opens an incident.
+ * return, and use it to decide which failure opens an incident. A job that
+ * reports on parts of its own run (a ticker, say) also keeps one failure
+ * streak per part and trading day, through `endCronPart`.
  *
  * Keys, all `HEARTBEAT_TTL_S` long-lived, so a retired job's keys age out and
- * a live job's never expire between two normal runs:
+ * a live job's never expire between two normal runs, except the part streak,
+ * which lives `PART_STREAK_TTL_S` (the part streak, below):
  *   - `cron:runs:<job>`     the start times of the job's last `RUNS_KEPT`
  *                           runs, a list, newest first (the history, below);
  *   - `cron:running:<job>`  when the earliest run since a run of this job
@@ -16,9 +19,12 @@
  *   - `cron:streak:<job>`   failed runs in a row;
  *   - `cron:alarmed:<job>:<start ms>`
  *                           set when the deadline alarm counted the run that
- *                           began at `<start ms>` (the alarm key, below).
+ *                           began at `<start ms>` (the alarm key, below);
+ *   - `cron:part-streak:<job>:<part>:<day>`
+ *                           failed runs in a row of one part of the job, on
+ *                           one trading day (the part streak, below).
  * Values are epoch milliseconds as decimal strings (the history and the
- * marker), a count (the streak) and `1` (the alarm key). Upstash parses a
+ * marker), a count (the streaks) and `1` (the alarm key). Upstash parses a
  * numeric string back to a number when it reads one.
  *
  * One start time names a run. The wrapper reads `Date.now()` once, when the
@@ -74,6 +80,29 @@
  *     that start. A key left by a run that then finished ends with its TTL,
  *     and no later marker can match it.
  *
+ * The part streak. A run can succeed as a whole while one part of it fails
+ * (`fetch-strike-iv` with 2 of 17 tickers down is `partial`, and the wrapper
+ * files nothing for that), so a job that wants to hear about a part counts the
+ * part's failed runs itself, through `endCronPart(job, part, day, outcome)`. The
+ * `day` is the run's trading date, `YYYY-MM-DD`, and is part of the key: a
+ * streak that ran across days would reach its threshold once in an outage that
+ * lasts several days, and a streak of 2 left at Friday's close would turn
+ * Monday's first failure into an alert. Each trading day starts its own streak
+ * at 0. Its life (R6):
+ *   - renew: every failed run `INCR`s the key and sets its TTL again, in one
+ *     pipeline. A new trading day starts a new key. A good run `DEL`s the key,
+ *     so the next failure starts the day's streak again;
+ *   - fail: a failed `INCR` (one attempt, never repeated) gives an unknown
+ *     streak, which the caller treats as the loud side and alerts on. A failed
+ *     `DEL` (`STATE_ATTEMPTS` attempts) leaves the day's streak in place:
+ *     below the caller's threshold the next failure alerts early, at or above
+ *     it later failures that day climb past it and stay quiet, because that
+ *     day's alert has already gone out;
+ *   - expire: `PART_STREAK_TTL_S` after the day's last failure. The next
+ *     trading day's key has another name, so the TTL only sweeps up: a key
+ *     written at 16:05 ET lives to 16:05 ET two days later, and nothing reads
+ *     it after its own day.
+ *
  * The watchdog's keys (1d). `cron-watchdog` keeps four more, all written by
  * its one write pipeline:
  *   - `cron:sched:<job>`        `{ crontabs, since }`: the job's crontabs and
@@ -128,7 +157,8 @@
  * Spec: docs/superpowers/specs/2026-12-12-cron-monitor-trim.md, Phase 1c
  * item 3, and Phase 1d items 1, 3.1 and 3.4 to 3.8 (the history, the alarm
  * key, the watchdog's incident keys, its reads and its one write) and 4 (its
- * `since` entries and job list).
+ * `since` entries and job list); the part streak:
+ * docs/superpowers/specs/2026-12-15-strike-iv-index-ticker-alert.md, Design 1.
  */
 
 import logger from './logger.js';
@@ -138,6 +168,13 @@ import type { SchedEntry } from './cron-watchdog-rules.js';
 
 /** Twice the longest gap between ticks (the weekly jobs) plus a day. */
 const HEARTBEAT_TTL_S = 15 * 86_400;
+
+/**
+ * How long a part's streak key lives after its last failure: 2 days. Long
+ * enough to outlive its trading day, short enough that one key per part and
+ * day doesn't pile up (the part streak, in the module doc).
+ */
+const PART_STREAK_TTL_S = 2 * 86_400;
 
 /**
  * How many start times a job's history keeps. Twice the starts an every-minute
@@ -157,13 +194,21 @@ const STATE_RETRY_MS = 250;
 const STATE_FLUSH_MS = 2_000;
 
 /** Which write gave up: the `op` attribute of `cron.state_failed`. */
-type StateOp = 'start' | 'end-ok' | 'end-failed' | 'end-counted' | 'count';
+type StateOp =
+  | 'start'
+  | 'end-ok'
+  | 'end-failed'
+  | 'end-counted'
+  | 'count'
+  | 'part';
 
 // The keys the watchdog reads or names in its events are exported; the
 // wrappers' own streak key stays private.
 export const runsKey = (job: string) => `cron:runs:${job}`;
 export const runningKey = (job: string) => `cron:running:${job}`;
 const streakKey = (job: string) => `cron:streak:${job}`;
+const partStreakKey = (job: string, part: string, day: string) =>
+  `cron:part-streak:${job}:${part}:${day}`;
 export const alarmedKey = (job: string, startedAtMs: number) =>
   `cron:alarmed:${job}:${startedAtMs}`;
 export const schedKey = (job: string) => `cron:sched:${job}`;
@@ -383,6 +428,53 @@ export async function countCronFailure(
   if (sent.ok) return sent.value;
 
   await noteStateFailure(job, 'count', sent.err);
+  return null;
+}
+
+/**
+ * Close one part of a run, for a job that counts a part's failed runs in a
+ * row (the part streak, in the module doc). `part` is the part's name (a
+ * ticker) and `day` the run's trading date, `YYYY-MM-DD`: each day has its own
+ * streak. `outcome` says how the part ended:
+ *   - `'failed'`: `INCR` the day's streak and `EXPIRE` it (`PART_STREAK_TTL_S`),
+ *     in one pipeline and one attempt, and resolve the new streak, or `null`,
+ *     an unknown streak, if the attempt errors. `INCR` is never retried.
+ *   - `'ok'`: `DEL` the day's streak, up to `STATE_ATTEMPTS` attempts, so the
+ *     next failure starts a new streak. Resolves `null`, which is not an
+ *     unknown streak here: a good part has none, and its caller does not read
+ *     it.
+ *
+ * A write that gives up is logged, counted as `cron.state_failed` with op
+ * `part` and flushed, inside the promise it returns, like `endCronRun`'s. It
+ * touches neither the run's marker nor its history. Always resolves; outside
+ * production, with `null`.
+ */
+export async function endCronPart(
+  job: string,
+  part: string,
+  day: string,
+  outcome: 'ok' | 'failed',
+): Promise<number | null> {
+  if (!inProduction()) return null;
+
+  const key = partStreakKey(job, part, day);
+  if (outcome === 'ok') {
+    const deleted = await tryUpTo(STATE_ATTEMPTS, () => deleteKeys([key]));
+    if (!deleted.ok) await reportStateFailure(job, 'part', deleted.err);
+    return null;
+  }
+
+  const counted = await tryUpTo(1, async () => {
+    const [streak] = await limiterRedis
+      .pipeline()
+      .incr(key)
+      .expire(key, PART_STREAK_TTL_S)
+      .exec();
+    return streakFrom(streak);
+  });
+  if (counted.ok) return counted.value;
+
+  await reportStateFailure(job, 'part', counted.err);
   return null;
 }
 
