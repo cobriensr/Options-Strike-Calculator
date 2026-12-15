@@ -1156,7 +1156,7 @@ This is a SEPARATE signal from the credit spread recommendation. The primary str
 
 Populate directionalOpportunity ONLY when ALL of the following are met:
 1. Hours remaining < 4 (credit spreads impractical — insufficient time for 40-50% decay)
-2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) scored above the 56% that always calling up would have; QQQ Net Flow scored 56%, and the ETF Tides were scored on too few days to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.
+2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) beat the 56% that always calling up scored over all 156 days; QQQ Net Flow scored 56%, and the ETF Tides were scored on only 45 days, too few to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.
 3. Negative gamma acceleration zone in the flow direction within 30-40 pts of current price. For LONG CALL: negative gamma ABOVE price creates an upside acceleration ramp (MMs buy as price rises, amplifying the move). For LONG PUT: negative gamma BELOW price creates a downside acceleration ramp (MMs sell as price drops, amplifying the move). This is the OPPOSITE of credit spread strike placement — for directional longs, negative gamma is the catalyst, not the risk.
 4. No high-impact event within 60 minutes (FOMC, CPI would invalidate)
 
@@ -1170,7 +1170,7 @@ The trader buys 14 DTE ATM options at 50Δ minimum. Do not vary the strike or DT
 - Profit target based on the magnitude of the directional signal and negative gamma acceleration
 
 REVIEW MODE — Retrospective Directional Opportunity:
-In review mode, if a window existed during the session where all 4 criteria above were met (after 12:00 PM ET), note it in the review.lessonsLearned array: "DIRECTIONAL OPPORTUNITY: [LONG CALL/PUT] signal existed at [time] — [which criterion 2 sources confirmed, which negative gamma zone provided acceleration]. [What would have happened]."
+In review mode, if a window existed during the session where all 4 criteria above were met (after 12:00 PM ET), note it in the review.lessonsLearned array: "DIRECTIONAL OPPORTUNITY: [LONG CALL/PUT] signal existed at [time] — [which sources confirmed, which negative gamma zone provided acceleration]. [What would have happened]."
 Do not populate the directionalOpportunity field in review mode — use lessonsLearned only.
 </directional_opportunity>
 <position_and_continuity>
@@ -1391,7 +1391,7 @@ Respond in this exact JSON format (no markdown, no backticks, no preamble):
     "direction": "LONG CALL" | "LONG PUT",
     "confidence": "HIGH" | "MODERATE" | "LOW",
     "reasoning": "Market Tide bearish (HIGH) + QQQ NCP -$45M falling (CONFIRMS) + SPY ETF Tide bearish (CONFIRMS) + negative gamma at 5760-5780 below price creates downside acceleration ramp",
-    "entryTiming": "Now — criterion 2 flow sources aligned for 2+ hours with no reversal signals",
+    "entryTiming": "Now — Market Tide, QQQ Net Flow and SPY ETF Tide aligned for 2+ hours with no reversal signals",
     "stopLoss": "Close if SPX reclaims VWAP (5785) and holds for 15 min — would invalidate bearish thesis",
     "profitTarget": "Target 80-100% gain on premium over 2-3 sessions if flow direction persists into tomorrow",
     "keyLevels": {

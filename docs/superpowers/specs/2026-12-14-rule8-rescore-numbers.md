@@ -39,7 +39,7 @@ The flow-sign spec fixed the readers so that a UW premium source's side is the s
    - "consistently reliable";
    - "consensus … ~61%";
    - the pair ranking "(61% + 61%)" and "Market Tide + QQQ is the strongest pair";
-   - "ML-validated", in all four places it appears. Each place now names the set it meant: criterion 2's sources (E10, E12–E14). It doesn't say "the Rule 8 sources", because Rule 8 includes SPX Net Flow, which criterion 2 says not to rely on.
+   - "ML-validated", in all four places it appears. Each place now points at the set it meant, criterion 2's sources: E10 and E13 drop the word, E12 says "criterion 2", and E14 names the sources. None says "the Rule 8 sources", because Rule 8 includes SPX Net Flow, which criterion 2 says not to rely on.
 2. **Each figure is compared with 56%, in plain words.** "No better than always calling up" is the comparison. The prompt doesn't claim that a source "adds no direction", because one constant call over one sample doesn't show that. Rule 8 also says the 56% is a yardstick for the figures, not a lean for today's direction: the prompt has never stated an up-day rate before, and a model weighing PCS against CCS on mixed flow could read it as one.
 3. **Unchanged:**
    - the weights (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%), including the copy in the opening `Apply Rule 8 weighting (…)` line;
@@ -171,7 +171,9 @@ Old:
 
 New (the `…` part, "Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence.", is unchanged):
 
-> 2. Directional flow agreement: … NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) scored above the 56% that always calling up would have; QQQ Net Flow scored 56%, and the ETF Tides were scored on too few days to judge (Rule 8).
+> 2. Directional flow agreement: … NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) beat the 56% that always calling up scored over all 156 days; QQQ Net Flow scored 56%, and the ETF Tides were scored on only 45 days, too few to judge (Rule 8).
+
+(Rev 4: the first wording said "only Market Tide (62%) scored above the 56%". That was false, because the check also names QQQ ETF Tide, which Rule 8 prints at 62% on 45 days. Both Phase 1 reviews caught it.)
 
 The sentence after it changes one word. "This weighting applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged." becomes "This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged." The figure list that "This weighting" pointed back to is gone; the sentence still says that criterion 2's choice of sources doesn't change Rule 8.
 
@@ -193,7 +195,7 @@ Old:
 
 New:
 
-> [which criterion 2 sources confirmed,
+> [which sources confirmed,
 
 **E14. Output schema example (~1398)**
 
@@ -203,9 +205,11 @@ Old:
 
 New:
 
-> "entryTiming": "Now — criterion 2 flow sources aligned for 2+ hours with no reversal signals",
+> "entryTiming": "Now — Market Tide, QQQ Net Flow and SPY ETF Tide aligned for 2+ hours with no reversal signals",
 
-"Criterion 2" is the numbered item E10 edits, in the list "Populate directionalOpportunity ONLY when ALL of the following are met"; E13's own sentence already says "all 4 criteria above".
+"Criterion 2" in E12 is the numbered item E10 edits, in the list "Populate directionalOpportunity ONLY when ALL of the following are met". E13 and E14 are text the model writes out. E13's goes into the stored lessons, and E14's is an example value the model copies almost word for word. So neither uses the prompt-internal "criterion 2" (rev 4). E14 names the three sources the example's own `reasoning` line names.
+
+Ruling (rev 4): E8 keeps "the other sources". The prompt review said this widens the set of confirming sources to SPY and the 0DTE Index. The old text already counted SPY: it ranked "Market Tide + SPY" as a weaker pair. Under both the old and new figures, every other source scored above SPX. Narrowing E8 to Market Tide, QQQ and ETF Tide would change an instruction (Decision 3).
 
 (There is no E11 in this file; E11 is the plot prompt below.)
 
@@ -343,13 +347,15 @@ No migration, env var, endpoint or data change.
 
 - **Q1.** The SPX "at VIX < 25" qualifiers keep a figure measured over all VIX levels. **Keep them, with Rule 8 saying the figures aren't split by VIX.** A VIX split of the rescore is a follow-up, run while Neon is awake. The alternative is to drop "at VIX < 25" from E4 and E6, the two new sentences that put it next to 40%.
 - **Q2.** The stored `flow_reliability` plot analysis, written this morning, says Rule 8's 31% came from NCP-alone scoring. After this ships that is out of date. **Leave it until analyze-plots next runs.** The alternative is to re-run analyze-plots now, at about $2–5.
-- **Q3.** E10 drops "ML-validated", and E12–E14 replace it with "criterion 2". **Name the set**: the ML findings no longer validate any of these sources. "The Rule 8 sources" was considered and rejected, because it would pull SPX Net Flow (35% weight and Rule 10's override at VIX 25+) into the direction of a directional long.
-- **Q4 (owner).** Three kept instructions now sit uneasily beside the new numbers:
+- **Q3.** E10 and E13 drop "ML-validated", E12 replaces it with "criterion 2", and E14 names the sources. **Name the set**: the ML findings no longer validate any of these sources. "The Rule 8 sources" was considered and rejected, because it would pull SPX Net Flow (35% weight and Rule 10's override at VIX 25+) into the direction of a directional long.
+- **Q4 (owner).** These kept instructions now sit uneasily beside the new numbers:
   - "When Market Tide and QQQ Net Flow agree: HIGH confidence in the flow direction." QQQ scored 56%, no better than always calling up.
   - SPY and QQQ Net Flow scored the same, 87 of 156 days (56%, 48–63%). Yet SPY keeps "do not use for direction" at 15%, while QQQ stays at 25%, is a primary signal whose absence caps confidence (~1119), and sets direction in criterion 2.
   - "Use [the ETF Tides] as a core signal", right after E9 says their accuracy can't be judged.
+  - The directional-long check (criterion 2) still requires Market Tide plus 2 of QQQ Net Flow and the two ETF Tides. But its own note (E10) now says QQQ is at the baseline and the ETF Tides can't be judged. Its reason now undercuts its rule, and the model may leave `directionalOpportunity` null more often. The same tension sits in the unchanged "Fall back to Market Tide + QQQ + ETF Tide consensus" (~163) and in QQQ's "PRIMARY API signal" (~1118).
+  - Older than this change: SPX Net Flow is listed among the "Primary signals for structure selection" (~1307), and the output schema calls it "the primary flow signal" (~1352). Both contradict "anti-signal" whatever Q7 finds.
 
-  **Leave all three as they are**, because the approved scope keeps every instruction. Changing any of them changes how the model rates confidence, and that belongs to the owner's rework.
+  **Leave all of these as they are**, because the approved scope keeps every instruction. Changing any of them changes how the model rates confidence, and that belongs to the owner's rework.
 
 - **Q5.** The worked examples: **cut the four clauses and the two labels** (Decision 5). The alternative is to write the new figures into them. That reads more naturally, but the examples would quote numbers their sessions never had.
 - **Q6 (owner).** The figures read each source at 9:00 AM CT but score it on settlement against the 8:30 open. So part of a source's "accuracy" can be the 8:30–9:00 move it has already seen. A trader entering at 9:00 needs settlement against the 9:00 price, and on that frame Market Tide's 62% may shrink. The April figures used the same frame, so this isn't new; but the prompt now states the frame as evidence. **Ship the figures with the frame stated as it is** (E5 already says "against whether SPX settled above or below its open"). Rescore against the 9:00 price as a follow-up, together with the VIX split, while Neon is awake. If that moves a figure, update Rule 8 then.

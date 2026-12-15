@@ -841,7 +841,7 @@ const HIERARCHY_LINES = [
 // range-risk work: the owner approved dropping "7/9" from the two entry gates
 // only. Its figures were rescored on 2026-12-14 (Rule 8, 156 days).
 const DIRECTIONAL_CHECK_LINE =
-  '2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) scored above the 56% that always calling up would have; QQQ Net Flow scored 56%, and the ETF Tides were scored on too few days to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.';
+  '2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) beat the 56% that always calling up scored over all 156 days; QQQ Net Flow scored 56%, and the ETF Tides were scored on only 45 days, too few to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.';
 
 describe('analyze system prompt — the IV Spike Alert is gone', () => {
   it('has no IV Spike Alert paragraph and none of its figures', () => {
@@ -1024,6 +1024,7 @@ const RULE8_WEIGHTING_HIERARCHY =
 describe('analyze system prompt — the flow accuracy figures are the December rescore', () => {
   const lines = PROMPT.split('\n');
 
+  // The April NCP-alone figures and the claims the 2026-12-14 rescore retired.
   it.each([
     '31%',
     '47%',
@@ -1037,7 +1038,7 @@ describe('analyze system prompt — the flow accuracy figures are the December r
     'almost always more reliable',
     'strongest pair',
     'ML-validated',
-  ])('has no "%s"', (stale) => {
+  ])('has no pre-rescore claim "%s"', (stale) => {
     expect(PROMPT).not.toContain(stale);
   });
 
@@ -1130,11 +1131,11 @@ describe('analyze system prompt — the flow accuracy figures are the December r
     ],
     [
       'the directionalOpportunity review-mode note',
-      '[which criterion 2 sources confirmed, which negative gamma zone provided acceleration]',
+      '[which sources confirmed, which negative gamma zone provided acceleration]',
     ],
     [
       'the output schema example',
-      '"entryTiming": "Now — criterion 2 flow sources aligned for 2+ hours with no reversal signals",',
+      '"entryTiming": "Now — Market Tide, QQQ Net Flow and SPY ETF Tide aligned for 2+ hours with no reversal signals",',
     ],
   ])(
     'states the rescored figure or the named source set in %s',

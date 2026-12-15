@@ -803,7 +803,7 @@ describe('plot-analysis-prompts.ts', () => {
 
         // The Rule 8 weights were not rescored: the live prompt kept them from
         // the older NCP-alone scoring.
-        it('flow_reliability guidance ties the Rule 8 weights to the same NCP-alone scoring', () => {
+        it('flow_reliability guidance says the Rule 8 weights came from the older NCP-alone scoring and were kept', () => {
           const g = tagText(plotBlock('flow_reliability'), 'analysis_guidance');
 
           expect(g).toContain(
