@@ -137,6 +137,31 @@ describe('GET /api/journal/status', () => {
     ).toBeUndefined();
   });
 
+  it('allowlists ws_flow_alerts beside its REST predecessor flow_alerts', async () => {
+    // The whale-flow signal reads ws_flow_alerts; flow_alerts keeps the retired
+    // cron's history.
+    process.env.DATABASE_URL = 'postgres://test';
+    const now = new Date().toISOString();
+    const mockSql = vi
+      .fn()
+      .mockResolvedValueOnce([{ now }])
+      .mockResolvedValueOnce([
+        { name: 'flow_alerts', count: 41 },
+        { name: 'ws_flow_alerts', count: 5200 },
+      ])
+      .mockResolvedValueOnce([{ latest: 18 }]);
+    vi.mocked(getDb).mockReturnValue(mockSql as never);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._status).toBe(200);
+    expect((res._json as { tables: unknown }).tables).toEqual({
+      flow_alerts: 41,
+      ws_flow_alerts: 5200,
+    });
+  });
+
   it('no longer allowlists the dropped TRACE tables', async () => {
     // trace_predictions was dropped in migration #69 and trace_live_analyses
     // in #128. Were either recreated by hand, it must not reach a guest.

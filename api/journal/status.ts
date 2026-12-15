@@ -24,6 +24,7 @@ const DIAGNOSTIC_TABLE_ALLOWLIST = new Set<string>([
   'economic_events',
   'etf_candles_1m',
   'flow_alerts',
+  'ws_flow_alerts',
   'futures_bars',
   'gex_strike_0dte',
   'gex_target_features',
