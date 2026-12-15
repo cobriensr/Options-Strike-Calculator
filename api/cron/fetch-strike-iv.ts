@@ -17,9 +17,16 @@
  *      desired weekly root after the fetch. Those three are asked for one
  *      expiry at a time, one request after another: the cash indices list an
  *      expiry every trading day, so one window over all the kept expiries came
- *      back as every daily in it, and Schwab's gateway answered 502 "Body
- *      buffer overflow" once the window held 13 or more trading days. Every
- *      other ticker takes one window, today to the last kept Friday.
+ *      back as every daily in it, and Schwab's gateway answers 502 "Body
+ *      buffer overflow" when the response is too big. The limit is in bytes,
+ *      not in trading days. Measured on 2026-12-14 over the 12-15 to 01-01
+ *      window: $SPX 9.6 MB, $NDX 8.7 MB, $RUT 5.3 MB, and the failures
+ *      matched windows of about 10.5 MB and up. Every other ticker takes one
+ *      window, today to the last kept Friday, because an ETF stays far under
+ *      that: the same night, over a 17-trading-day window, QQQ came to 5.4 MB,
+ *      SPY 5.0 MB and IWM 2.6 MB. A single-day request for a date with no
+ *      listed expiry (12-25) answers HTTP 200 with no contracts, about 850
+ *      bytes.
  *   2. Filter to OTM ±3% of spot.
  *   3. Filter to per-ticker min OI (see minOiFor).
  *   4. Recompute IV from bid/ask/mid price via Black-Scholes — Schwab's
@@ -33,9 +40,20 @@
  * captured to Sentry but not rethrown to the handler. NDXP in particular
  * may legitimately have no 0DTE listed on some sessions — logged as
  * `empty_chain`, not an error. An index expiry that answers with no
- * contracts (no 0DTE, or a holiday Friday) is an empty leg, never a failure.
+ * contracts (no 0DTE, or a holiday Friday) is an empty leg, never a failure;
+ * if every expiry of an index comes back that way, the result is still
+ * `empty_chain`, but logged at warn, since an index lists an expiry every
+ * trading day and so Schwab sent nothing during market hours.
  * An index expiry that fails does not stop the others: the rows the other
  * expiries produced are still written, and the ticker counts as failed.
+ * Two things do stop a ticker's later expiries. A logged-out answer, since
+ * every later request would fail the same way. And the time budget: once more
+ * than LEG_TIME_BUDGET_MS have passed since the ticker's first request began,
+ * it starts no more, so a hung Schwab cannot hold the run past the function
+ * limit; the expiries it did not ask for are listed as failed, and the ticker
+ * is `leg_time_budget` unless a leg failed first (that leg's reason wins).
+ * One thing fails the whole ticker instead: a thrown error on any expiry
+ * (`exception`, no rows written for it, even from expiries that answered).
  *
  * Run status: `deriveCronStatus` over the tickers that had work (empty
  * chains excluded) — every one failing is `error` (red check-in), some
@@ -566,18 +584,25 @@ interface TickerResult {
   /**
    * Why the ticker is not clean: `empty_chain` (no strike passed the
    * filters), `schwab_logged_out`, `schwab_error`, `bad_spot` (a chain with
-   * contracts carried no usable spot) or `exception`. All but the first two
-   * count as failed.
+   * contracts carried no usable spot), `leg_time_budget` (an index ticker
+   * stopped asking for expiries because its time budget ran out, and no leg
+   * had failed) or `exception`. All but the first two count as failed.
    *
    * A cash-index ticker is fetched one expiry at a time, so it can fail on
    * some expiries and still store the rest: then `reason` is the first failed
-   * expiry's (a logged-out answer wins over any failure), `rowsInserted`
-   * counts what the other expiries stored and `skipped` is false.
+   * expiry's (a logged-out answer wins over any failure; a failed expiry wins
+   * over `leg_time_budget`), `rowsInserted` counts what the other expiries
+   * stored and `skipped` is false. `exception` is the one reason that
+   * stores nothing for such a ticker: a throw on any expiry drops the rest.
    */
   reason?: string;
   /** schwabFetch's failure code, on `schwab_error` tickers only. */
   code?: SchwabErrorCode;
-  /** Cash-index tickers only: the expiries whose request failed, in order. */
+  /**
+   * Cash-index tickers only: the expiries that did not produce a chain, in
+   * order. A request that failed, plus every expiry not asked for once the
+   * time budget ran out.
+   */
   failedExpiries?: string[];
 }
 
@@ -595,9 +620,27 @@ type LegFailure =
 
 type LegOutcome =
   | { kind: 'rows'; rows: SnapshotRow[]; spot: number }
+  /** A chain with contracts whose strikes all fell to the filters. */
   | { kind: 'empty'; spot?: number }
+  /** A cash-index expiry whose chain listed no contract at all. */
+  | { kind: 'no_contracts' }
   | { kind: 'logged_out' }
   | LegFailure;
+
+/**
+ * How long a cash-index ticker may go on starting requests, counted from the
+ * start of its first one. Checked before each request after the first, with
+ * "more than" this many ms: a ticker's legs run one after another, and a
+ * request that hangs costs about 93 s (schwabFetch makes 3 attempts of 30 s,
+ * TIMEOUTS.SCHWAB_API, plus back-off), so 4 of them could outlast the 300 s
+ * function and the 295 s deadline alarm and lose the rows of every index
+ * ticker whose early legs had answered. A normal request takes 0.3-2.5 s, so
+ * a leg that timed out always trips this budget, and so does a slow 5xx; a
+ * timeout or reset (`SCHWAB_API_NETWORK`) needs no case of its own. The last
+ * request starts at most this late and may itself hang, so a ticker spends at
+ * most about 60 s + 93 s = 153 s.
+ */
+const LEG_TIME_BUDGET_MS = 60_000;
 
 /** True when either side of the chain lists at least one contract. */
 function hasContracts(chain: SchwabChainResponse): boolean {
@@ -626,7 +669,7 @@ async function fetchLeg(
   // expiry (a holiday Friday, a day with no 0DTE) with a chain that holds no
   // contracts, whatever its `underlying` block says: an empty leg, never a
   // bad spot. Every other ticker keeps the check below on any chain.
-  if (perExpiry && !hasContracts(chain)) return { kind: 'empty' };
+  if (perExpiry && !hasContracts(chain)) return { kind: 'no_contracts' };
 
   // Every IV and OTM bound below is a function of the spot. A chain
   // without one (no `underlying` block, a zero or non-finite last) is a
@@ -683,14 +726,32 @@ async function runTicker(
     // One request after another within the ticker, never in parallel: a
     // ticker holds one mapWithConcurrency slot and one Schwab request at a
     // time. A failed leg does not stop the rest, so the rows the others
-    // produce are still written; a logged-out answer does, since every later
-    // leg would fail the same way.
+    // produce are still written. Two things stop the rest: a logged-out
+    // answer, since every later leg would fail the same way, and the time
+    // budget (LEG_TIME_BUDGET_MS, from the start of the first leg), whose
+    // unasked expiries are listed as failed. A thrown error is neither: it
+    // leaves this loop for the catch below, which fails the whole ticker with
+    // no rows written, whatever the earlier legs returned.
     const legRows: SnapshotRow[][] = [];
     const failedExpiries: string[] = [];
     let firstFailure: LegFailure | undefined;
     let loggedOut = false;
+    let budgetSpent = false;
+    let noContractsLegs = 0;
     let spot: number | undefined;
-    for (const leg of legs) {
+    const startedAtMs = Date.now();
+    for (const [index, leg] of legs.entries()) {
+      const elapsedMs = Date.now() - startedAtMs;
+      if (index > 0 && elapsedMs > LEG_TIME_BUDGET_MS) {
+        const skippedExpiries = legs.slice(index).map((l) => l.fromDate);
+        failedExpiries.push(...skippedExpiries);
+        budgetSpent = true;
+        logger.warn(
+          { ticker, elapsedMs, skippedExpiries },
+          'fetch-strike-iv: leg time budget spent — skipping the remaining expiries',
+        );
+        break;
+      }
       const outcome = await fetchLeg(ticker, leg, nowMs);
       if (outcome.kind === 'logged_out') {
         loggedOut = true;
@@ -699,6 +760,10 @@ async function runTicker(
       if (outcome.kind === 'failed') {
         firstFailure ??= outcome;
         failedExpiries.push(leg.fromDate);
+        continue;
+      }
+      if (outcome.kind === 'no_contracts') {
+        noContractsLegs += 1;
         continue;
       }
       spot ??= outcome.spot;
@@ -750,11 +815,27 @@ async function runTicker(
         ...(perExpiry ? { failedExpiries } : {}),
       };
     }
+    // Only an index ticker has more than one leg, so this is the budget of
+    // an index ticker none of whose requests failed.
+    if (budgetSpent) {
+      return { ...stored, reason: 'leg_time_budget', failedExpiries };
+    }
     if (!written) {
-      logger.info(
-        { ticker, expiries, spot },
-        'fetch-strike-iv: no rows after filter',
-      );
+      if (noContractsLegs === legs.length) {
+        // An index lists an expiry every trading day, so no contract on any
+        // of them during market hours means Schwab sent nothing. The result
+        // stays `empty_chain` (nothing was stored and no request failed),
+        // but it is not routine, so it is a warn.
+        logger.warn(
+          { ticker, expiries },
+          'fetch-strike-iv: cash-index chain had no contracts on any kept expiry',
+        );
+      } else {
+        logger.info(
+          { ticker, expiries, spot },
+          'fetch-strike-iv: no rows after filter',
+        );
+      }
       return { ...stored, reason: 'empty_chain' };
     }
     return stored;
@@ -801,7 +882,9 @@ export default withCronInstrumentation(
       return {
         status: 'skipped',
         message: 'Schwab logged out — re-auth at /api/auth/init',
-        metadata: { reason: 'schwab_logged_out' },
+        // An index ticker can store rows from its early legs before a later
+        // leg answers logged out, so the total is not always 0.
+        metadata: { reason: 'schwab_logged_out', totalInserted },
       };
     }
 
@@ -814,16 +897,18 @@ export default withCronInstrumentation(
       (r) =>
         r.reason === 'schwab_error' ||
         r.reason === 'exception' ||
-        r.reason === 'bad_spot',
+        r.reason === 'bad_spot' ||
+        r.reason === 'leg_time_budget',
     ).length;
     const status = deriveCronStatus(failed, attempted.length);
 
-    // An `exception` leg is captured in runTicker; a `schwab_error` or
-    // `bad_spot` leg only logs (schwabFetch captures no non-2xx or network
-    // failure), and the wrapper answers a returned `error` with a red
-    // check-in only. So a run that failed outright gets one Sentry event per
-    // cause naming those tickers, not one per ticker per minute. A mixed run
-    // sends both.
+    // An `exception` leg is captured in runTicker; a `schwab_error`,
+    // `bad_spot` or `leg_time_budget` leg only logs (schwabFetch captures no
+    // non-2xx or network failure), and the wrapper answers a returned `error`
+    // with a red check-in only. So a run that failed outright gets one Sentry
+    // event per cause naming those tickers, not one per ticker per minute. A
+    // mixed run sends both. A `leg_time_budget` ticker (legs that answered,
+    // only slowly) has no run-level event: its warn is in the logs.
     const schwabErrors = attempted.filter((r) => r.reason === 'schwab_error');
     if (status === 'error' && schwabErrors.length > 0) {
       const codes = [...new Set(schwabErrors.map((r) => r.code))];

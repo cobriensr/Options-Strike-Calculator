@@ -663,12 +663,13 @@ function spyOk(): SchwabResult {
 
 /**
  * Run the cron to the end. The timers are fake, so the handler would hang on
- * a retry wait; 2000 ms is past the longest wait it may pick.
+ * a retry wait; 2000 ms is past the longest wait it may pick. A test whose
+ * legs answer after a delay passes the clock time those answers need.
  */
-async function runPastRetryWait() {
+async function runPastRetryWait(advanceMs = 2000) {
   const res = mockResponse();
   const run = handler(authedReq(), res);
-  await vi.advanceTimersByTimeAsync(2000);
+  await vi.advanceTimersByTimeAsync(advanceMs);
   await run;
   const body = res._json as RunBody;
   return { body, spy: body.results.find((r) => r.ticker === 'SPY')! };
@@ -1046,6 +1047,7 @@ describe('fetch-strike-iv handler', () => {
       job: 'fetch-strike-iv',
       status: 'skipped',
       reason: 'schwab_logged_out',
+      totalInserted: 0,
     });
     expect(Sentry.captureException).not.toHaveBeenCalled();
     expect(mockSql.transaction).not.toHaveBeenCalled();
@@ -1682,6 +1684,10 @@ describe('fetch-strike-iv handler', () => {
       expect(body).toMatchObject({ status: 'success', failed: 0 });
     });
 
+    const NO_CONTRACTS_WARN =
+      'fetch-strike-iv: cash-index chain had no contracts on any kept expiry';
+    const NO_ROWS_INFO = 'fetch-strike-iv: no rows after filter';
+
     const NO_CONTRACTS = [
       ['no maps and no underlying', { symbol: '$SPX', status: 'FAILED' }],
       [
@@ -1757,8 +1763,55 @@ describe('fetch-strike-iv handler', () => {
           expect.anything(),
           expect.stringContaining('no usable spot'),
         );
+        // SPX lists an expiry every trading day, so no contracts on all of
+        // them during market hours means Schwab sent nothing: a warn, though
+        // the run stays a success.
+        expect(logger.warn).toHaveBeenCalledWith(
+          { ticker: 'SPXW', expiries: MONDAY_EXPIRIES },
+          NO_CONTRACTS_WARN,
+        );
+        expect(logger.info).not.toHaveBeenCalledWith(
+          expect.objectContaining({ ticker: 'SPXW' }),
+          NO_ROWS_INFO,
+        );
       },
     );
+
+    it('keeps the info log when the legs had contracts and the filters dropped them all', async () => {
+      // A far-OTM put is a contract, so the legs are not "no contracts": the
+      // ticker is quiet because of the band, which is routine, not a warn.
+      answerChains(({ symbol, fromDate }) =>
+        symbol === '$SPX'
+          ? {
+              ok: true,
+              data: makeChain('$SPX', 7100, {
+                expiry: fromDate,
+                putStrikes: [5000],
+                contractRoot: 'SPXW',
+                bid: 20,
+                ask: 24,
+              }),
+            }
+          : undefined,
+      );
+
+      const { body } = await runPastRetryWait();
+
+      expect(spxwResult(body)).toEqual({
+        ticker: 'SPXW',
+        rowsInserted: 0,
+        skipped: true,
+        reason: 'empty_chain',
+      });
+      expect(logger.info).toHaveBeenCalledWith(
+        { ticker: 'SPXW', expiries: MONDAY_EXPIRIES, spot: 7100 },
+        NO_ROWS_INFO,
+      );
+      expect(logger.warn).not.toHaveBeenCalledWith(
+        expect.objectContaining({ ticker: 'SPXW' }),
+        NO_CONTRACTS_WARN,
+      );
+    });
 
     it('counts a leg with contracts and no usable spot as failed, and writes the other legs', async () => {
       const rows = captureInserts();
@@ -1845,6 +1898,221 @@ describe('fetch-strike-iv handler', () => {
         reason: 'schwab_error',
         code: 'SCHWAB_API_502',
         failedExpiries: ['2026-04-27', '2026-05-01'],
+      });
+    });
+
+    it('counts the rows an earlier leg stored when every ticker ends up logged out', async () => {
+      // SPXW's first leg stores 2 rows, then its second answers logged out;
+      // every other ticker is logged out at once. All 17 results are
+      // `schwab_logged_out`, so the run is skipped, but it still stored rows.
+      const rows = captureInserts();
+      answerChains(({ symbol, fromDate }) =>
+        symbol === '$SPX' && fromDate === '2026-04-27'
+          ? spxwLeg(fromDate)
+          : schwabFailure(401, 'SCHWAB_TOKEN_EXPIRED'),
+      );
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(rows).toHaveLength(2);
+      expect(mockSql.transaction).toHaveBeenCalledTimes(1);
+      expect(res._json).toMatchObject({
+        status: 'skipped',
+        reason: 'schwab_logged_out',
+        totalInserted: 2,
+      });
+    });
+
+    it('fails the whole ticker with no rows when a leg throws, and asks for no later expiry', async () => {
+      // Leg 1 produced rows, leg 2 rejects: the throw is not a failed leg, so
+      // nothing is written for the ticker.
+      const rows = captureInserts();
+      const boom = new Error('socket hang up');
+      answerChains(({ symbol, fromDate }) => {
+        if (symbol !== '$SPX') return undefined;
+        if (fromDate === '2026-05-01') throw boom;
+        return spxwLeg(fromDate);
+      });
+
+      const { body } = await runPastRetryWait();
+
+      expect(askedFor('$SPX')).toEqual(['2026-04-27', '2026-05-01']);
+      expect(spxwResult(body)).toEqual({
+        ticker: 'SPXW',
+        rowsInserted: 0,
+        skipped: true,
+        reason: 'exception',
+      });
+      expect(rows).toHaveLength(0);
+      expect(mockSql.transaction).not.toHaveBeenCalled();
+      expect(body).toMatchObject({ status: 'error', failed: 1 });
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(boom, {
+        tags: { 'strike_iv.ticker': 'SPXW' },
+      });
+    });
+
+    // A hung request costs about 93 s inside schwabFetch (three 30 s attempts
+    // plus back-off), and a ticker's legs run one after another, so four of
+    // them could outlast the 300 s function. A ticker stops starting legs
+    // once 60 s have passed since its first one began.
+    describe("time budget for a ticker's legs", () => {
+      const BUDGET_WARN =
+        'fetch-strike-iv: leg time budget spent — skipping the remaining expiries';
+
+      /** Answer `result` once `ms` of fake time have passed. */
+      const after = (ms: number, result: SchwabResult) =>
+        new Promise<SchwabResult>((resolve) =>
+          setTimeout(() => resolve(result), ms),
+        );
+
+      const budgetWarns = () =>
+        vi
+          .mocked(logger.warn)
+          .mock.calls.filter(([, msg]) => msg === BUDGET_WARN);
+
+      it('stops after a leg that timed out, keeps the earlier rows and lists every unasked expiry', async () => {
+        const rows = captureInserts();
+        answerChains(({ symbol, fromDate }) => {
+          if (symbol !== '$SPX') return undefined;
+          return fromDate === '2026-05-01'
+            ? after(93_000, schwabFailure(504, 'SCHWAB_API_NETWORK'))
+            : spxwLeg(fromDate);
+        });
+
+        const { body } = await runPastRetryWait(100_000);
+
+        // Legs 3 and 4 are never requested; leg 1's rows are written.
+        expect(askedFor('$SPX')).toEqual(['2026-04-27', '2026-05-01']);
+        expect(rows.map((r) => r.expiry)).toEqual(['2026-04-27', '2026-04-27']);
+        // The failed leg's reason and code win over the budget's.
+        expect(spxwResult(body)).toEqual({
+          ticker: 'SPXW',
+          rowsInserted: 2,
+          skipped: false,
+          reason: 'schwab_error',
+          code: 'SCHWAB_API_NETWORK',
+          failedExpiries: ['2026-05-01', '2026-05-08', '2026-05-15'],
+        });
+        expect(body).toMatchObject({ status: 'error', failed: 1 });
+        expect(budgetWarns()).toEqual([
+          [
+            {
+              ticker: 'SPXW',
+              elapsedMs: 93_000,
+              skippedExpiries: ['2026-05-08', '2026-05-15'],
+            },
+            BUDGET_WARN,
+          ],
+        ]);
+      });
+
+      it('stops after 3 slow legs that all succeeded, and reports the ticker failed on the budget', async () => {
+        const rows = captureInserts();
+        answerChains(({ symbol, fromDate }) =>
+          symbol === '$SPX' ? after(25_000, spxwLeg(fromDate)) : undefined,
+        );
+
+        const { body } = await runPastRetryWait(100_000);
+
+        // 25 s each: after 3 legs 75 s have passed, which is over 60 s, so leg
+        // 4 is not requested. Each leg alone was well inside the budget, so
+        // the clock runs from the ticker's first leg, not the latest one.
+        expect(askedFor('$SPX')).toEqual(MONDAY_EXPIRIES.slice(0, 3));
+        expect(rows.map((r) => r.expiry)).toEqual([
+          '2026-04-27',
+          '2026-04-27',
+          '2026-05-01',
+          '2026-05-01',
+          '2026-05-08',
+          '2026-05-08',
+        ]);
+        expect(spxwResult(body)).toEqual({
+          ticker: 'SPXW',
+          rowsInserted: 6,
+          skipped: false,
+          reason: 'leg_time_budget',
+          failedExpiries: ['2026-05-15'],
+        });
+        // Not `success`: the ticker is missing an expiry, so it counts failed.
+        expect(body).toMatchObject({ status: 'error', failed: 1 });
+        expect(budgetWarns()).toEqual([
+          [
+            {
+              ticker: 'SPXW',
+              elapsedMs: 75_000,
+              skippedExpiries: ['2026-05-15'],
+            },
+            BUDGET_WARN,
+          ],
+        ]);
+        expect(failedWarns()).toHaveLength(0);
+      });
+
+      it('runs all 4 legs when each answers in about a second', async () => {
+        const rows = captureInserts();
+        answerChains(({ symbol, fromDate }) =>
+          symbol === '$SPX' ? after(1000, spxwLeg(fromDate)) : undefined,
+        );
+
+        const { body } = await runPastRetryWait(10_000);
+
+        expect(askedFor('$SPX')).toEqual(MONDAY_EXPIRIES);
+        expect(rows).toHaveLength(8);
+        expect(spxwResult(body)).toEqual({
+          ticker: 'SPXW',
+          rowsInserted: 8,
+          skipped: false,
+        });
+        expect(body).toMatchObject({ status: 'success', failed: 0 });
+        expect(budgetWarns()).toHaveLength(0);
+      });
+
+      it('still starts a leg when exactly 60 s have passed', async () => {
+        // 3 legs of 20 s: the clock reads exactly 60 s before leg 4, and the
+        // rule is "more than 60 s".
+        answerChains(({ symbol, fromDate }) =>
+          symbol === '$SPX' ? after(20_000, spxwLeg(fromDate)) : undefined,
+        );
+
+        const { body } = await runPastRetryWait(100_000);
+
+        expect(askedFor('$SPX')).toEqual(MONDAY_EXPIRIES);
+        expect(spxwResult(body)).toEqual({
+          ticker: 'SPXW',
+          rowsInserted: 8,
+          skipped: false,
+        });
+        expect(budgetWarns()).toHaveLength(0);
+      });
+
+      it('does not slow the other tickers when one ticker spends its budget', async () => {
+        const rows = captureInserts();
+        answerChains(({ symbol, fromDate }) =>
+          symbol === '$NDX'
+            ? after(93_000, schwabFailure(504, 'SCHWAB_API_NETWORK'))
+            : symbol === '$SPX'
+              ? spxwLeg(fromDate)
+              : undefined,
+        );
+
+        const { body } = await runPastRetryWait(100_000);
+
+        // NDXP's first leg times out and spends its budget; SPXW (its own
+        // clock) still asks for all 4 expiries and writes them.
+        expect(askedFor('$NDX')).toEqual(['2026-04-27']);
+        expect(askedFor('$SPX')).toEqual(MONDAY_EXPIRIES);
+        expect(rows.filter((r) => r.ticker === 'SPXW')).toHaveLength(8);
+        expect(body.results.find((r) => r.ticker === 'NDXP')).toEqual({
+          ticker: 'NDXP',
+          rowsInserted: 0,
+          skipped: true,
+          reason: 'schwab_error',
+          code: 'SCHWAB_API_NETWORK',
+          failedExpiries: MONDAY_EXPIRIES,
+        });
+        expect(budgetWarns()).toHaveLength(1);
       });
     });
   });
