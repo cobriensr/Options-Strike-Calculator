@@ -353,7 +353,16 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
     3. judge the alarms.
   - The falling-behind alarm compares the newest resolved label (present or marked empty) against the latest label whose `L + cutoff + MAX_WAIT_S` has passed. With nothing resolved yet, the newest resolved label counts as `NET_FLOW_FIRST_LABEL` − 5 min. So a pre-open `NET_FLOW_FIRST_LABEL` doesn't fire the alarm at every open, before the first run's write.
 
-- [ ] **Step 1: Write the failing tests.** Fake `db.fetch` and `db.execute` with `monkeypatch`, recording the SQL and args.
+- **As built (Task 8, 2026-12-15).** Commits `b4b6cb2e7` and `729031c37`, on main as `bf9ecf248` and `d7008ffef`, pushed 17:03 CT 2026-12-15. Where `uw-stream/src/rollups.py` differs from the bullets above:
+  - `NET_FLOW_FIRST_LABEL = 07:30 ET`, because 0a found the first REST label at 06:30 CT every session. The pre-open REST rows hold whole windows, so the 5-minute cutoff path applies to them.
+  - A source is done once every grid label is resolved (written or marked empty), not once its close label is present. With the close-label rule, a cutover-evening gap earlier in the session would never be filled. The review judged it correct and safe.
+  - Rule (a) caps the newest tick at the pass's own clock, `min(newest, now)` in Python, as the handler caps its mark (Ruling 19). A tick stamped up to 5 minutes ahead no longer readies a label early, and with the cap every ready label is also due.
+  - `due_labels` is the live path: `_roll` builds its candidates from it and `next_wake` asks it which labels are due.
+  - A third alarm, `net_flow_gap`, goes through `fire_once` once per source and session (Ruling 20). Within one statement a later label's cumulative window holds the earlier label's ticks, so an empty label after a written one means the statement is wrong. A statement that writes nothing looks like a quiet ticker and doesn't raise it.
+  - Before and after a write, the pass reads which labels are present. A label another writer stored first is skipped, not marked empty. On the push evening the pass found all 103 SPY and QQQ labels the cron had written, wrote nothing, and recorded `net_flow` in `rollup_last_success` at 17:04 CT.
+  - Checked against production before the push (read-only, 2026-12-15): the SELECT body for four SPY labels against the REST rows. 10:00, 12:00 and 14:55 CT were within 0.02–0.5%, net volume was equal and `created_at` was within 0.3 s. 08:30 CT carries the opening-burst gap 0a measured. A 103-label late fill ran in 404 ms on an index-only scan.
+
+- [x] **Step 1: Write the failing tests.** Fake `db.fetch` and `db.execute` with `monkeypatch`, recording the SQL and args.
   - `test_label_ready_by_stream_progress`.
   - `test_label_ready_by_max_wait_once_the_writer_is_past_the_cutoff`, plus `test_not_ready_by_max_wait_while_the_mark_is_behind` (a backlog).
   - `test_final_sweep_ignores_the_mark_after_1700_ct`.
@@ -374,10 +383,10 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
   - `test_half_day_labels_end_at_early_close` (Review Focus 1).
   - `test_no_pass_on_holiday_or_after_1730_ct`.
   - `test_next_wake_every_5s_while_a_label_waits`.
-- [ ] **Step 2: Run the tests and confirm they fail.** Run `pytest tests/test_rollups.py -q`. Expected: FAIL.
-- [ ] **Step 3: Implement** the pass, and add `RollupPass("net_flow", …)` to what `build_passes` returns when `net_flow_mark` isn't None. It is active on trading days from the open until 17:30 CT. The builder chooses its inner queries: the newest tick per ticker, and the labels already present for (date, source), both served by existing indexes.
-- [ ] **Step 4: Run the tests and confirm they pass.** Run the full `pytest`. Expected: PASS.
-- [ ] **Step 5: Verify, review and commit.** Run the gate plus ruff; review tier Full. Commit `feat(uw-stream): Roll websocket net flow into flow_data for SPY and QQQ`. Push it after 15:06 CT on Task 9's evening, ahead of Task 9 (Global Constraints, "A REST writer is cut only once its replacement is live").
+- [x] **Step 2: Run the tests and confirm they fail.** Run `pytest tests/test_rollups.py -q`. Expected: FAIL.
+- [x] **Step 3: Implement** the pass, and add `RollupPass("net_flow", …)` to what `build_passes` returns when `net_flow_mark` isn't None. It is active on trading days from the open until 17:30 CT. The builder chooses its inner queries: the newest tick per ticker, and the labels already present for (date, source), both served by existing indexes.
+- [x] **Step 4: Run the tests and confirm they pass.** Run the full `pytest`. Expected: PASS.
+- [x] **Step 5: Verify, review and commit.** Run the gate plus ruff; review tier Full. Commit `feat(uw-stream): Roll websocket net flow into flow_data for SPY and QQQ`. Push it after 15:06 CT on Task 9's evening, ahead of Task 9 (Global Constraints, "A REST writer is cut only once its replacement is live").
 
 ### Task 9: Cut `fetch-net-flow` to SPX; fence the backfill (Phase 3b; gate: 0a passes)
 
@@ -393,14 +402,22 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
 
 - Produces: `export const WS_ROLLUP_CUTOVER = Object.freeze({ spy_flow: '<first session after the push>', qqq_flow: '<same>' })`. Task 11 adds `spx_flow`.
 
-- [ ] **Step 1: Write the failing tests.**
+- **As built (Task 9, 2026-12-15).** Commits `854d97550`, `7445f62eb` and fix `19285cb01`, on main as `f8482ff82`, `2b851d5c3` and `2484fdadd`, pushed about 17:31 CT 2026-12-15 after Task 8's checks.
+  - `WS_ROLLUP_CUTOVER` is `'2026-12-16'` for `spy_flow` and `qqq_flow` (Ruling 21).
+  - The fence sits in `processFlowDay`, not `ingestItem`. A fenced item is left out before the fan-out, logged, and counted only in `fenced`, so a failed SPX fetch on a fenced day reads "1 of 1 tickers failed".
+  - The cron's all-zero `checkDataQuality` no longer covers `spy_flow` and `qqq_flow`. The spec replaces it with the rollup's stale-source alarm.
+  - The `uw-stream` rollup row in `docs/ARCHITECTURE.md` sits in the live-ingest table, not the cron table.
+  - Ruling 22: the cron still treats an empty SPX payload in market hours as a clean success, with no metric. That behavior predates this task, and Task 11 deletes the cron if SPX passes.
+  - Task 11 note: once `spx_flow` is fenced, a post-cutover backfill day fetches nothing, and the shared summary lists it as an empty day. Give an all-fenced day its own message.
+
+- [x] **Step 1: Write the failing tests.**
   - `it('skips spy_flow and qqq_flow on and after the cutover, and still writes spx_flow')`: a run over the cutover date makes no UW request for SPY or QQQ on that date, and logs the skip.
   - `it('backfills spy_flow before the cutover')`.
   - In `fetch-net-flow.test.ts`: `it('fetches only SPX and stores spx_flow')`.
-- [ ] **Step 2: Run the tests and confirm they fail.** Run `npm run test:scripts -- scripts/_lib/flow-data-backfill.test.mjs` and `npx vitest run api/__tests__/fetch-net-flow.test.ts`. Expected: FAIL.
-- [ ] **Step 3: Implement** to the interface above.
-- [ ] **Step 4: Run the tests and confirm they pass.** Same commands. Expected: PASS.
-- [ ] **Step 5: Verify, review and commit.**
+- [x] **Step 2: Run the tests and confirm they fail.** Run `npm run test:scripts -- scripts/_lib/flow-data-backfill.test.mjs` and `npx vitest run api/__tests__/fetch-net-flow.test.ts`. Expected: FAIL.
+- [x] **Step 3: Implement** to the interface above.
+- [x] **Step 4: Run the tests and confirm they pass.** Same commands. Expected: PASS.
+- [x] **Step 5: Verify, review and commit.**
   - Run `npm run review`; review tier Full. Commit `feat(net-flow): Hand SPY and QQQ flow_data to the uw-stream rollup`.
   - Push order, the same evening (Global Constraints, "A REST writer is cut only once its replacement is live"):
     1. After 15:06 CT, cherry-pick and push Task 8. That lets the cron's 15:01 CT close-label run land first.
