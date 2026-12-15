@@ -2,7 +2,7 @@
 
 **Goal:** the analyze prompt, its worked examples and the trading-workflow guide stop quoting the April flow-accuracy figures, which were scored on the sign of NCP alone, and state the December 2026 rescore instead. Claims the rescore contradicts are removed. The rule logic and the weights don't change.
 
-Status: draft rev 3, 2026-12-14. Two adversarial reviews (the cap); the author findings of both are settled below. Q4 and Q6 wait on the owner.
+Status: draft rev 3, 2026-12-14. Two adversarial reviews (the cap); the author findings of both are settled below. Q4 and Q6 wait on the owner; Q7 waits on a data check at 05:13 CT on 2026-12-15. Phase 1 is committed on the branch (`dee70b3bf`) and under review.
 
 - **Scope:** the owner chose it on 2026-12-14 from three options: "numbers plus the false claims, weights untouched". The fuller rework of the prompt stays with the owner (memory `analyze-prompt-owner-rework`).
 - **Frame:** the owner approved the 156-day frame for these numbers after seeing it beside the 22-day labeled frame. That settles Q7 of the flow-sign spec (`2026-12-14-flow-sign-readers.md`), which left that choice to the owner.
@@ -353,6 +353,7 @@ No migration, env var, endpoint or data change.
 
 - **Q5.** The worked examples: **cut the four clauses and the two labels** (Decision 5). The alternative is to write the new figures into them. That reads more naturally, but the examples would quote numbers their sessions never had.
 - **Q6 (owner).** The figures read each source at 9:00 AM CT but score it on settlement against the 8:30 open. So part of a source's "accuracy" can be the 8:30–9:00 move it has already seen. A trader entering at 9:00 needs settlement against the 9:00 price, and on that frame Market Tide's 62% may shrink. The April figures used the same frame, so this isn't new; but the prompt now states the frame as evidence. **Ship the figures with the frame stated as it is** (E5 already says "against whether SPX settled above or below its open"). Rescore against the 9:00 price as a follow-up, together with the VIX split, while Neon is awake. If that moves a figure, update Rule 8 then.
+- **Q7 (owner asked for this check, 2026-12-14 evening).** Is SPX Net Flow's 40% below the bar set by its own lean mix? A call with no information, from a source that calls "up" on a share u of days, scores u × 56% + (1 − u) × 44%. If SPX leans down on most mornings, its bar is near 44%, not 50%, and 40% may be no real anti-signal. A read-only script (`lean_check.py` in the session scratchpad) runs at 05:13 CT on 2026-12-15, once Neon wakes, for all seven sources: each one's bar, its hits against the bar, and Fisher's exact test on call × outcome with BH correction. If SPX's 40% isn't clearly below its bar, the "anti-signal" wording in E1, E4–E7 and E10 changes before anything ships. The owner sees the result and the wording first.
 
 ## Out of scope
 
