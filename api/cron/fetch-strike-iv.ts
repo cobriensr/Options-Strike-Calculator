@@ -9,10 +9,17 @@
  * detection + context capture on top).
  *
  * Per ticker, per run:
- *   1. Fetch the Schwab option chain for today → next 2 Fridays.
- *      SPXW/NDXP are not separately queryable; the cron queries `$SPX`
- *      and `$NDX` respectively and filters contract symbols to the
- *      desired weekly root after the fetch.
+ *   1. Fetch the Schwab option chain for the expiries we keep: today plus
+ *      the next 3 Fridays (a Friday "today" counts as the first of them, so
+ *      a Friday keeps 3 expiries and any other weekday 4).
+ *      SPXW/NDXP/RUTW are not separately queryable; the cron queries `$SPX`,
+ *      `$NDX` and `$RUT` respectively and filters contract symbols to the
+ *      desired weekly root after the fetch. Those three are asked for one
+ *      expiry at a time, one request after another: the cash indices list an
+ *      expiry every trading day, so one window over all the kept expiries came
+ *      back as every daily in it, and Schwab's gateway answered 502 "Body
+ *      buffer overflow" once the window held 13 or more trading days. Every
+ *      other ticker takes one window, today to the last kept Friday.
  *   2. Filter to OTM ±3% of spot.
  *   3. Filter to per-ticker min OI (see minOiFor).
  *   4. Recompute IV from bid/ask/mid price via Black-Scholes — Schwab's
@@ -25,7 +32,10 @@
  * block the others. Each ticker runs independently and its errors are
  * captured to Sentry but not rethrown to the handler. NDXP in particular
  * may legitimately have no 0DTE listed on some sessions — logged as
- * `empty_chain`, not an error.
+ * `empty_chain`, not an error. An index expiry that answers with no
+ * contracts (no 0DTE, or a holiday Friday) is an empty leg, never a failure.
+ * An index expiry that fails does not stop the others: the rows the other
+ * expiries produced are still written, and the ticker counts as failed.
  *
  * Run status: `deriveCronStatus` over the tickers that had work (empty
  * chains excluded) — every one failing is `error` (red check-in), some
@@ -35,10 +45,12 @@
  * warning listing them (those legs only log; `exception` legs capture).
  *
  * Cron cadence: `* 13-21 * * 1-5` — every minute during market hours.
- * Volume budget: 17 tickers × 1 request/min = 1,020 Schwab requests/hour,
- * still well under the per-app rate limit. A chain fetch that answers 429 is
- * retried once after a 1–2 s jittered wait (`fetchChain`), so a bad minute
- * adds at most one extra request per ticker.
+ * Volume budget: the 14 single-window tickers make 1 request/min each and the
+ * 3 index tickers one per kept expiry, so 23 requests/min on a Friday (3
+ * each) and 26 on Mon–Thu (4 each, 12 instead of 3), 1,380 to 1,560 an
+ * hour before retries, still well under the per-app rate limit. A chain
+ * fetch that answers 429 is retried once after a 1–2 s jittered wait
+ * (`fetchChain`), so a bad minute adds at most one extra request per fetch.
  *
  * Environment: CRON_SECRET (no UW API key — pure Schwab + Neon).
  */
@@ -141,8 +153,8 @@ interface SchwabChainResponse {
 
 /**
  * Given an ISO date string (YYYY-MM-DD), return the next N Fridays
- * (including today if today IS a Friday). Used to bound the Schwab
- * chain fetch to 0DTE + 2 near-dated Friday expiries.
+ * (including today if today IS a Friday). `buildExpirySet` asks for 3 of
+ * them, which bounds the expiries we keep.
  */
 function nextFridays(fromDate: string, count: number): string[] {
   const [y, m, d] = fromDate.split('-').map(Number);
@@ -161,9 +173,9 @@ function nextFridays(fromDate: string, count: number): string[] {
 
 /**
  * Build the sorted, deduped list of expiries we snapshot for: today (0DTE)
- * followed by the next 2 Fridays after today. If today IS a Friday, today
- * doubles as the first "next Friday" so we end up with exactly [today,
- * next Friday, Friday-after-that].
+ * plus the next 3 Fridays. If today IS a Friday, today doubles as the first
+ * of those Fridays, so a Friday gives exactly [today, next Friday,
+ * Friday-after-that] and any other weekday gives 4 dates.
  */
 function buildExpirySet(today: string): string[] {
   const fridays = nextFridays(today, 3);
@@ -302,6 +314,15 @@ function otmRangePctFor(ticker: StrikeIVTicker): number {
 }
 
 /**
+ * The cash-index weeklies, which share their parent's `$SPX` / `$NDX` /
+ * `$RUT` chain. That chain lists an expiry every trading day, so these three
+ * are fetched one expiry at a time (see `runTicker`).
+ */
+function isCashIndexWeekly(ticker: StrikeIVTicker): boolean {
+  return ticker === 'SPXW' || ticker === 'NDXP' || ticker === 'RUTW';
+}
+
+/**
  * OSI-root filter. SPXW/NDXP chains come back under the parent `$SPX` /
  * `$NDX` fetch mixed with the monthly (SPX / NDX) contracts; we only want
  * the weekly root. A Schwab OSI symbol is `<ROOT-padded-to-6><YYMMDD><C|P><strike-pad>`,
@@ -318,7 +339,7 @@ function matchesRoot(
   // SPXW/NDXP/RUTW share their parent symbol's chain ($SPX/$NDX/$RUT) and
   // need OSI-root filtering to drop monthlies (which would conflict with
   // weeklies on third-Friday expiries via the unique key).
-  if (ticker !== 'SPXW' && ticker !== 'NDXP' && ticker !== 'RUTW') return true;
+  if (!isCashIndexWeekly(ticker)) return true;
   if (!contractSymbol) return false;
   // OSI root lives before the first whitespace block; fall back to the
   // first non-digit/non-space run for exotic formatting.
@@ -353,7 +374,7 @@ async function fetchChain(
   if (!result.ok && result.status === 429) {
     const delayMs = RETRY_429_MIN_MS + Math.random() * RETRY_429_SPREAD_MS;
     logger.warn(
-      { ticker, error: result.error, delayMs },
+      { ticker, fromDate, toDate, error: result.error, delayMs },
       'fetch-strike-iv: Schwab 429 on chain fetch, retrying once',
     );
     await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -367,6 +388,8 @@ async function fetchChain(
     logger.warn(
       {
         ticker,
+        fromDate,
+        toDate,
         status: result.status,
         error: result.error,
       },
@@ -536,16 +559,99 @@ async function insertRows(
 
 interface TickerResult {
   ticker: StrikeIVTicker;
+  /** Rows the INSERT stored for this ticker. */
   rowsInserted: number;
+  /** True when the ticker stored nothing: it had no rows to insert. */
   skipped: boolean;
   /**
-   * Why the leg wrote nothing: `empty_chain` (no strike passed the filters),
-   * `schwab_logged_out`, `schwab_error`, `bad_spot` (the chain carried no
-   * usable spot) or `exception`. All but the first two count as failed.
+   * Why the ticker is not clean: `empty_chain` (no strike passed the
+   * filters), `schwab_logged_out`, `schwab_error`, `bad_spot` (a chain with
+   * contracts carried no usable spot) or `exception`. All but the first two
+   * count as failed.
+   *
+   * A cash-index ticker is fetched one expiry at a time, so it can fail on
+   * some expiries and still store the rest: then `reason` is the first failed
+   * expiry's (a logged-out answer wins over any failure), `rowsInserted`
+   * counts what the other expiries stored and `skipped` is false.
    */
   reason?: string;
-  /** schwabFetch's failure code, on `schwab_error` legs only. */
+  /** schwabFetch's failure code, on `schwab_error` tickers only. */
   code?: SchwabErrorCode;
+  /** Cash-index tickers only: the expiries whose request failed, in order. */
+  failedExpiries?: string[];
+}
+
+/** One chain request: an expiry for a cash-index ticker, else the whole window. */
+interface Leg {
+  fromDate: string;
+  toDate: string;
+  /** The expiries a row from this leg's chain may carry. */
+  allowed: Set<string>;
+}
+
+type LegFailure =
+  | { kind: 'failed'; reason: 'schwab_error'; code: SchwabErrorCode }
+  | { kind: 'failed'; reason: 'bad_spot' };
+
+type LegOutcome =
+  | { kind: 'rows'; rows: SnapshotRow[]; spot: number }
+  | { kind: 'empty'; spot?: number }
+  | { kind: 'logged_out' }
+  | LegFailure;
+
+/** True when either side of the chain lists at least one contract. */
+function hasContracts(chain: SchwabChainResponse): boolean {
+  return [chain.callExpDateMap, chain.putExpDateMap].some((map) =>
+    Object.values(map ?? {}).some((strikes) =>
+      Object.values(strikes).some((contracts) => contracts.length > 0),
+    ),
+  );
+}
+
+/** Fetch one leg's chain and turn it into rows, or say why it gave none. */
+async function fetchLeg(
+  ticker: StrikeIVTicker,
+  leg: Leg,
+  nowMs: number,
+): Promise<LegOutcome> {
+  const result = await fetchChain(ticker, leg.fromDate, leg.toDate);
+  if (!result.ok) {
+    if (result.code === 'SCHWAB_TOKEN_EXPIRED') return { kind: 'logged_out' };
+    return { kind: 'failed', reason: 'schwab_error', code: result.code };
+  }
+  const chain = result.data;
+  const perExpiry = isCashIndexWeekly(ticker);
+
+  // A cash-index request names one expiry. Schwab answers a date with no
+  // expiry (a holiday Friday, a day with no 0DTE) with a chain that holds no
+  // contracts, whatever its `underlying` block says: an empty leg, never a
+  // bad spot. Every other ticker keeps the check below on any chain.
+  if (perExpiry && !hasContracts(chain)) return { kind: 'empty' };
+
+  // Every IV and OTM bound below is a function of the spot. A chain
+  // without one (no `underlying` block, a zero or non-finite last) is a
+  // failed leg, not an empty one: counting it as `empty_chain` would
+  // report a clean run for a ticker we never snapshotted.
+  const spot = chain.underlying?.last;
+  if (!Number.isFinite(spot) || spot <= 0) {
+    if (perExpiry) {
+      logger.warn(
+        { ticker, expiry: leg.fromDate, spot: spot ?? null },
+        'fetch-strike-iv: chain has no usable spot — skipping expiry',
+      );
+    } else {
+      logger.warn(
+        { ticker, spot: spot ?? null },
+        'fetch-strike-iv: chain has no usable spot — skipping ticker',
+      );
+    }
+    return { kind: 'failed', reason: 'bad_spot' };
+  }
+
+  const rows = extractRows(chain, spot, ticker, leg.allowed, nowMs);
+  return rows.length === 0
+    ? { kind: 'empty', spot }
+    : { kind: 'rows', rows, spot };
 }
 
 async function runTicker(
@@ -556,58 +662,50 @@ async function runTicker(
 ): Promise<TickerResult> {
   try {
     const expiries = buildExpirySet(today);
-    const allowed = new Set(expiries);
-    // Inclusive bounds for the Schwab call.
-    const fromDate = expiries[0]!;
-    const toDate = expiries.at(-1)!;
+    const perExpiry = isCashIndexWeekly(ticker);
+    // A cash-index ticker asks for each kept expiry on its own. Every other
+    // ticker takes one window with inclusive bounds, today to the last kept
+    // Friday.
+    const legs: Leg[] = perExpiry
+      ? expiries.map((expiry) => ({
+          fromDate: expiry,
+          toDate: expiry,
+          allowed: new Set([expiry]),
+        }))
+      : [
+          {
+            fromDate: expiries[0]!,
+            toDate: expiries.at(-1)!,
+            allowed: new Set(expiries),
+          },
+        ];
 
-    const result = await fetchChain(ticker, fromDate, toDate);
-    if (!result.ok) {
-      if (result.code === 'SCHWAB_TOKEN_EXPIRED') {
-        return {
-          ticker,
-          rowsInserted: 0,
-          skipped: true,
-          reason: 'schwab_logged_out',
-        };
+    // One request after another within the ticker, never in parallel: a
+    // ticker holds one mapWithConcurrency slot and one Schwab request at a
+    // time. A failed leg does not stop the rest, so the rows the others
+    // produce are still written; a logged-out answer does, since every later
+    // leg would fail the same way.
+    const legRows: SnapshotRow[][] = [];
+    const failedExpiries: string[] = [];
+    let firstFailure: LegFailure | undefined;
+    let loggedOut = false;
+    let spot: number | undefined;
+    for (const leg of legs) {
+      const outcome = await fetchLeg(ticker, leg, nowMs);
+      if (outcome.kind === 'logged_out') {
+        loggedOut = true;
+        break;
       }
-      return {
-        ticker,
-        rowsInserted: 0,
-        skipped: true,
-        reason: 'schwab_error',
-        code: result.code,
-      };
-    }
-    const chain = result.data;
-
-    // Every IV and OTM bound below is a function of the spot. A chain
-    // without one (no `underlying` block, a zero or non-finite last) is a
-    // failed leg, not an empty one: counting it as `empty_chain` would
-    // report a clean run for a ticker we never snapshotted.
-    const spot = chain.underlying?.last;
-    if (!Number.isFinite(spot) || spot <= 0) {
-      logger.warn(
-        { ticker, spot: spot ?? null },
-        'fetch-strike-iv: chain has no usable spot — skipping ticker',
-      );
-      return { ticker, rowsInserted: 0, skipped: true, reason: 'bad_spot' };
+      if (outcome.kind === 'failed') {
+        firstFailure ??= outcome;
+        failedExpiries.push(leg.fromDate);
+        continue;
+      }
+      spot ??= outcome.spot;
+      if (outcome.kind === 'rows') legRows.push(outcome.rows);
     }
 
-    const rows = extractRows(chain, spot, ticker, allowed, nowMs);
-    if (rows.length === 0) {
-      logger.info(
-        { ticker, expiries, spot },
-        'fetch-strike-iv: no rows after filter',
-      );
-      return {
-        ticker,
-        rowsInserted: 0,
-        skipped: true,
-        reason: 'empty_chain',
-      };
-    }
-
+    const rows = legRows.flat();
     const rowsInserted = await insertRows(sql, rows);
 
     // ── Detection retired ─────────────────────────────────────
@@ -623,18 +721,43 @@ async function runTicker(
     // (docs/superpowers/specs/lottery-finder-2026-05-02.md). This cron
     // is now ingestion-only; downstream signal detection happens in
     // the lottery-finder cron against the lottery_finder_fires table.
-    logger.info(
-      {
-        ticker,
-        spot,
-        expiries,
-        rowsInserted,
-        candidateRows: rows.length,
-      },
-      'strike_iv_snapshots written',
-    );
+    const written = rows.length > 0;
+    if (written) {
+      logger.info(
+        {
+          ticker,
+          spot,
+          expiries,
+          rowsInserted,
+          candidateRows: rows.length,
+        },
+        'strike_iv_snapshots written',
+      );
+    }
 
-    return { ticker, rowsInserted, skipped: false };
+    // What the ticker stored, whatever else it reports: a failed or logged-out
+    // expiry must not hide the rows the other expiries wrote, and must not
+    // let the ticker count as clean.
+    const stored = { ticker, rowsInserted, skipped: !written };
+    if (loggedOut) return { ...stored, reason: 'schwab_logged_out' };
+    if (firstFailure) {
+      return {
+        ...stored,
+        reason: firstFailure.reason,
+        ...(firstFailure.reason === 'schwab_error'
+          ? { code: firstFailure.code }
+          : {}),
+        ...(perExpiry ? { failedExpiries } : {}),
+      };
+    }
+    if (!written) {
+      logger.info(
+        { ticker, expiries, spot },
+        'fetch-strike-iv: no rows after filter',
+      );
+      return { ...stored, reason: 'empty_chain' };
+    }
+    return stored;
   } catch (err) {
     // Tag the event, not the scope: tickers run in parallel, so a scope tag
     // set here would leak onto another leg's event or the run-level message.
