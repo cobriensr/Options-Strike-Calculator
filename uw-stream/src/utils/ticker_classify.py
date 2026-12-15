@@ -6,9 +6,11 @@ does NOT include `issue_type` in the payload, so we recover it here
 via a hardcoded lookup.
 
 The classification matches what UW's REST API would return for these
-tickers — confirmed against the existing cron at
-`api/cron/fetch-flow-alerts.ts` which filters `issue_types[]=Index`
-for SPXW.
+tickers — confirmed against the REST cron that this channel replaced
+(`fetch-flow-alerts`, retired in December 2026), which filtered
+`issue_types[]=Index` for SPXW. Nothing filters on the computed
+`issue_type`: it is `Index` for both SPX and SPXW, so the whale-flow reader
+in `api/_lib/uw-deltas.ts` filters on `ticker` instead.
 
 Anything not in the known sets falls through to "Common Stock". This
 is the right default for the long tail of single-name tickers — UW's

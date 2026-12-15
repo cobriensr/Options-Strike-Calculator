@@ -339,9 +339,11 @@ aggregate), `dark_pool_prints`, `interval_ba_alerts`,
 `interval_ba_live_settings`, `ws_periscope_snapshots` and
 `ws_periscope_expiries` have no `raw_payload`.
 
-The cron-fed `flow_alerts` table (`api/cron/fetch-flow-alerts.ts`) is
-**not touched**. Both still run, and `api/_lib/uw-deltas.ts` still reads
-`flow_alerts`.
+The REST-fed `flow_alerts` table is **not touched**. Its cron
+(`fetch-flow-alerts`) is retired, so the table holds history only, and
+`api/_lib/uw-deltas.ts` (the analyze prompt's whale-flow signal) reads
+`ws_flow_alerts`: `ticker = 'SPXW'`, `expiry` from the ET date through the
+ET date + 1 day, `option_type` `C` or `P`.
 
 ### Futures bars
 
