@@ -4,7 +4,15 @@
  * Backfill of flow_data's Net Flow (cumulative net call and put premium and
  * net volume): source spx_flow, spy_flow and qqq_flow, from Unusual Whales
  * /stock/{SPX,SPY,QQQ}/net-prem-ticks?date=, for a range of finished ET trading
- * days. Three UW requests a day.
+ * days. Three UW requests a day before the uw-stream rollup cutover, one (SPX)
+ * on and after it.
+ *
+ * The uw-stream rollup writes spy_flow and qqq_flow from websocket ticks from
+ * WS_ROLLUP_CUTOVER (scripts/_lib/flow-data-backfill.mjs) on, and the live
+ * fetch-net-flow cron fetches SPX only. For a date on or after it this script
+ * makes no UW request for SPY or QQQ and writes no row for them: it logs
+ * "skip <source> <date>" and the day's summary line shows `fenced 2`. Dates before it
+ * are backfilled as always.
  *
  * Mirrors api/cron/fetch-net-flow.ts: UW sends the change for each minute; the
  * ticks are added up in time order (they are sorted first, UW does not promise
@@ -29,7 +37,7 @@
  * Which days: --from and --to are required, inclusive, NYSE trading days from
  * src/data/marketHours.ts (holidays skipped). --to must be before today (ET):
  * the live cron fills today. There is no lookback default, no positional N and
- * no ticker list any more (to fill one ticker, run all three: the writes are
+ * no ticker list any more (to fill one ticker, run all of them: the writes are
  * DO NOTHING).
  *
  * UW: at most UW_REQUESTS_PER_MINUTE (300) requests a minute, one retry

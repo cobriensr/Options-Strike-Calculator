@@ -32,6 +32,7 @@ import {
   toEtfTideRows,
   toMarketTideRows,
   toNetFlowRows,
+  WS_ROLLUP_CUTOVER,
 } from './flow-data-backfill.mjs';
 import { CHILD_TEST_TIMEOUT, spawnChild } from './spawn-timeout.fixtures.mjs';
 
@@ -1103,6 +1104,173 @@ describe('processFlowDay: a net-flow total that leaves its column', () => {
       'spy_flow',
       'qqq_flow',
     ]);
+    expect(summarizeRun(run).exitCode).toBe(1);
+  });
+});
+
+// ── The uw-stream rollup cutover ───────────────────────────
+
+describe('the uw-stream rollup cutover fence', () => {
+  const netFlow = CASES.find((c) => c.name === 'net flow');
+  const etf = CASES.find((c) => c.name === 'ETF tide');
+  // The tests follow the constant, so moving the date is a one-line edit.
+  const CUTOVER = WS_ROLLUP_CUTOVER.spy_flow;
+  const shiftDay = (date, days) =>
+    new Date(Date.parse(`${date}T12:00:00Z`) + days * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+  const BEFORE = shiftDay(CUTOVER, -1);
+  const AFTER = shiftDay(CUTOVER, 1);
+  const netFlowUrl = (ticker, date) =>
+    `https://api.unusualwhales.com/api/stock/${ticker}/net-prem-ticks?date=${date}`;
+  const worker =
+    (spec, sql, extra = {}) =>
+    (date) =>
+      processFlowDay(
+        date,
+        {
+          apiKey: 'uw-key-for-tests',
+          sql,
+          dryRun: false,
+          waitForSlot: noWait,
+          ...extra,
+        },
+        spec,
+      );
+  let log;
+
+  beforeEach(() => {
+    // A day well after every date used here, so all of them are finished.
+    atTime(shiftDay(CUTOVER, 10) + 'T08:00:00Z', ['Date', 'setTimeout']);
+    log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    log.mockRestore();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const logged = () => log.mock.calls.map(([line]) => String(line));
+
+  it('names the two rollup sources, frozen, and leaves spx_flow to the REST path', () => {
+    expect(Object.keys(WS_ROLLUP_CUTOVER).sort()).toEqual([
+      'qqq_flow',
+      'spy_flow',
+    ]);
+    expect(WS_ROLLUP_CUTOVER.qqq_flow).toBe(WS_ROLLUP_CUTOVER.spy_flow);
+    expect(CUTOVER).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(Object.isFrozen(WS_ROLLUP_CUTOVER)).toBe(true);
+  });
+
+  it('skips spy_flow and qqq_flow on and after the cutover, and still writes spx_flow', async () => {
+    const fetchMock = stubFetch(netFlow, (_item, date) =>
+      netFlow.answer(3, date),
+    );
+    const sql = fakeSql();
+
+    const run = await runWorker([CUTOVER, AFTER], worker(NET_FLOW, sql));
+
+    // No UW request for SPY or QQQ on either date: SPX only, once a day.
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      netFlowUrl('SPX', CUTOVER),
+      netFlowUrl('SPX', AFTER),
+    ]);
+    // One write a day, for spx_flow.
+    expect(sql.query.mock.calls.map(([, v]) => [v[0], v[2]])).toEqual([
+      [CUTOVER, 'spx_flow'],
+      [AFTER, 'spx_flow'],
+    ]);
+    expect(run.days.map((d) => d.ok)).toEqual([true, true]);
+    // Both skipped items are counted, so the summary shows the skip.
+    expect(run.days[0].value).toEqual({
+      fetched: 3,
+      stored: 3,
+      kept: 3,
+      dropped: 0,
+      emptyItems: 0,
+      fenced: 2,
+    });
+    expect(summarizeRun(run).exitCode).toBe(0);
+    // The skip is logged, naming the source and the date.
+    for (const date of [CUTOVER, AFTER]) {
+      for (const source of ['spy_flow', 'qqq_flow']) {
+        expect(
+          logged().some((l) => l.includes(source) && l.includes(date)),
+        ).toBe(true);
+      }
+    }
+    expect(logged().some((l) => l.includes('spx_flow'))).toBe(false);
+  });
+
+  it('backfills spy_flow before the cutover', async () => {
+    const fetchMock = stubFetch(netFlow, (_item, date) =>
+      netFlow.answer(3, date),
+    );
+    const sql = fakeSql();
+
+    const run = await runWorker([BEFORE], worker(NET_FLOW, sql));
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      netFlowUrl('SPX', BEFORE),
+      netFlowUrl('SPY', BEFORE),
+      netFlowUrl('QQQ', BEFORE),
+    ]);
+    expect(sql.query.mock.calls.map(([, v]) => v[2])).toEqual([
+      'spx_flow',
+      'spy_flow',
+      'qqq_flow',
+    ]);
+    expect(run.days[0].ok).toBe(true);
+    expect(run.days[0].value).not.toHaveProperty('fenced');
+    expect(logged()).toEqual([]);
+  });
+
+  it('skips on a dry run too: no UW request for SPY or QQQ after the cutover', async () => {
+    const fetchMock = stubFetch(netFlow, (_item, date) =>
+      netFlow.answer(3, date),
+    );
+
+    const run = await runWorker(
+      [CUTOVER],
+      worker(NET_FLOW, null, { dryRun: true }),
+    );
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      netFlowUrl('SPX', CUTOVER),
+    ]);
+    expect(run.days[0].value).toMatchObject({ kept: 3, stored: 0, fenced: 2 });
+  });
+
+  it('does not fence a source outside the map: ETF tide still fetches SPY and QQQ after the cutover', async () => {
+    const fetchMock = stubFetch(etf, (_item, date) => etf.answer(2, date));
+    const sql = fakeSql();
+
+    const run = await runWorker([CUTOVER], worker(ETF_TIDE, sql));
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(
+      etf.urls.map((url) => url.replace('2026-08-12', CUTOVER)),
+    );
+    expect(sql.query.mock.calls.map(([, v]) => v[2])).toEqual([
+      'spy_etf_tide',
+      'qqq_etf_tide',
+    ]);
+    expect(run.days[0].value).not.toHaveProperty('fenced');
+    expect(logged()).toEqual([]);
+  });
+
+  it('still fails the day when the one fetched ticker fails: skipped tickers do not read as success', async () => {
+    const fetchMock = stubFetch(netFlow, () =>
+      jsonResponse({}, { ok: false, status: 404 }),
+    );
+    const sql = fakeSql();
+
+    const run = await runWorker([CUTOVER], worker(NET_FLOW, sql));
+
+    expect(run.days[0].ok).toBe(false);
+    expect(run.days[0].failure.kind).toBe('uw_http_404');
+    expect(run.days[0].failure.detail).toContain('first (SPX)');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sql.query).not.toHaveBeenCalled();
     expect(summarizeRun(run).exitCode).toBe(1);
   });
 });
