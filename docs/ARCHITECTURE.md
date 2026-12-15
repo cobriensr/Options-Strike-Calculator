@@ -528,7 +528,7 @@ Every handler in `api/cron/` checks `CRON_SECRET` (with `bearerMatches`). Most r
 | `fetch-etf-candles-1m`         | Unusual Whales | `etf_candles_1m`       | SPY, QQQ candles                   |
 | `fetch-greek-flow-etf`         | Unusual Whales | `vega_flow_etf`        | SPY, QQQ delta + vega flow         |
 | `fetch-nope`                   | Unusual Whales | `nope_ticks`           | SPY NOPE                           |
-| `fetch-strike-iv`              | Unusual Whales | `strike_iv_snapshots`  | Per-strike implied volatility      |
+| `fetch-strike-iv`              | Schwab         | `strike_iv_snapshots`  | Per-strike implied volatility      |
 | `fetch-strike-trade-volume`    | Unusual Whales | `strike_trade_volume`  | Per-strike tape-side volume        |
 | `fetch-flow-alerts`            | Unusual Whales | `flow_alerts`          | 0–1 DTE SPXW flow alerts           |
 | `monitor-flow-ratio`           | Unusual Whales | `flow_ratio_monitor`   | Put/call flow ratio dynamics       |

@@ -346,9 +346,10 @@ async function fetchChain(
   // The first wave of chain calls bursts early in the minute and draws Schwab
   // 429s. schwabFetch returns a 429 at once (it retries only 5xx and network
   // errors), so ask once more after a short jittered wait. One retry, 429
-  // only, and the wait sits inside this ticker's leg: the others carry on
-  // under the concurrency cap. The retry's result, whatever it is, replaces
-  // the first.
+  // only. The wait holds this ticker's mapWithConcurrency slot, so the other
+  // slots keep going, and the jitter staggers the retries instead of
+  // sending them back as one burst. The retry's result, whatever it is,
+  // replaces the first.
   if (!result.ok && result.status === 429) {
     const delayMs = RETRY_429_MIN_MS + Math.random() * RETRY_429_SPREAD_MS;
     logger.warn(

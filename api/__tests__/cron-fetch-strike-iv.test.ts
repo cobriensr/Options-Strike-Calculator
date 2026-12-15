@@ -552,17 +552,19 @@ function retryWarns() {
 
 /**
  * Answer every chain request by its path: SPY takes its results from
- * `spyResults` in order, every other ticker gets its quiet strike-less chain.
- * A queue consumed in call order can't do this: while SPY waits to retry, the
- * other legs keep calling schwabFetch.
+ * `spyResults` in order (an Error entry makes that call reject), every other
+ * ticker gets its quiet strike-less chain. A queue consumed in call order
+ * can't do this: while SPY waits to retry, the other legs keep calling
+ * schwabFetch.
  */
-function answerByPath(spyResults: SchwabResult[]) {
+function answerByPath(spyResults: (SchwabResult | Error)[]) {
   const queue = [...spyResults];
   vi.mocked(schwabFetch).mockImplementation(async (path) => {
     const symbol = symbolOf(path);
     if (symbol === 'SPY') {
       const next = queue.shift();
       if (next === undefined) throw new Error('SPY fetched more than queued');
+      if (next instanceof Error) throw next;
       return next;
     }
     const quiet = QUIET_CHAINS.find(
@@ -1189,6 +1191,27 @@ describe('fetch-strike-iv handler', () => {
 
       expect(callsFor('SPY')).toHaveLength(2);
       expect(spy).toMatchObject({ reason: 'schwab_logged_out' });
+      expect(retryWarns()).toHaveLength(1);
+      expect(failedWarns()).toHaveLength(0);
+    });
+
+    it('captures the ticker as an exception when the retry itself rejects', async () => {
+      const boom = new Error('socket hang up');
+      answerByPath([schwabFailure(429, 'SCHWAB_API_429'), boom]);
+
+      const { body, spy } = await runPastRetryWait();
+
+      expect(callsFor('SPY')).toHaveLength(2);
+      expect(spy).toMatchObject({
+        rowsInserted: 0,
+        skipped: true,
+        reason: 'exception',
+      });
+      expect(body).toMatchObject({ status: 'error', failed: 1 });
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(boom, {
+        tags: { 'strike_iv.ticker': 'SPY' },
+      });
       expect(retryWarns()).toHaveLength(1);
       expect(failedWarns()).toHaveLength(0);
     });
