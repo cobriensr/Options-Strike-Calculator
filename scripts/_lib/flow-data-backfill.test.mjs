@@ -1258,7 +1258,7 @@ describe('the uw-stream rollup cutover fence', () => {
     expect(logged()).toEqual([]);
   });
 
-  it('still fails the day when the one fetched ticker fails: skipped tickers do not read as success', async () => {
+  it('still fails the day when the one fetched ticker fails: skipped tickers do not read as success, and are not counted as tickers', async () => {
     const fetchMock = stubFetch(netFlow, () =>
       jsonResponse({}, { ok: false, status: 404 }),
     );
@@ -1268,10 +1268,80 @@ describe('the uw-stream rollup cutover fence', () => {
 
     expect(run.days[0].ok).toBe(false);
     expect(run.days[0].failure.kind).toBe('uw_http_404');
-    expect(run.days[0].failure.detail).toContain('first (SPX)');
+    // Only SPX was attempted, so the message counts one ticker, not three.
+    expect(run.days[0].failure.detail).toContain(
+      '1 of 1 tickers failed; first (SPX)',
+    );
+    expect(run.days[0].failure.detail).not.toContain('of 3');
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(sql.query).not.toHaveBeenCalled();
     expect(summarizeRun(run).exitCode).toBe(1);
+    // The skips are still logged for the failed day.
+    expect(
+      logged().filter((l) => l.includes('skip') && l.includes(CUTOVER)),
+    ).toHaveLength(2);
+  });
+
+  describe('the printed summary of a run across the cutover', () => {
+    const savedArgv = process.argv;
+    const savedExitCode = process.exitCode;
+    const FROM = shiftDay(CUTOVER, -7);
+    const TO = shiftDay(CUTOVER, 3);
+    const DATE_AT_START = /^ {2}(\d{4}-\d{2}-\d{2}) {2}fetched/;
+
+    let exit;
+
+    beforeEach(() => {
+      vi.stubEnv('UW_API_KEY', 'uw-key-for-tests');
+      // A bad flag must fail the test, not end the test worker.
+      exit = vi.spyOn(process, 'exit').mockImplementation((code) => {
+        throw new Error(`exit ${code}`);
+      });
+    });
+    afterEach(() => {
+      exit.mockRestore();
+      process.argv = savedArgv;
+      process.exitCode = savedExitCode;
+      vi.unstubAllEnvs();
+    });
+
+    it('shows fenced 2 on each day on or after the cutover, and lists as partly empty only days before it, of all three tickers', async () => {
+      // SPY has no rows on the days before the cutover; after it, SPY is
+      // never asked.
+      stubFetch(netFlow, (item, date) =>
+        item === 'SPY' && date < CUTOVER ? [] : netFlow.answer(3, date),
+      );
+      process.argv = [
+        'node',
+        'script.mjs',
+        ...['--from', FROM, '--to', TO, '--allow-market-hours', '--dry-run'],
+      ];
+
+      // The UW request throttle sleeps on the fake clock; let it run.
+      const pending = runFlowScript(NET_FLOW);
+      await vi.advanceTimersByTimeAsync(300_000);
+      await pending;
+
+      expect(process.exitCode).toBe(0);
+      const dayLines = logged().flatMap((line) => {
+        const match = DATE_AT_START.exec(line);
+        return match ? [{ date: match[1], line }] : [];
+      });
+      const before = dayLines.filter((d) => d.date < CUTOVER);
+      const onOrAfter = dayLines.filter((d) => d.date >= CUTOVER);
+      expect(before.length).toBeGreaterThan(0);
+      expect(onOrAfter.length).toBeGreaterThan(0);
+      for (const { line } of before) expect(line).not.toContain('fenced');
+      for (const { line } of onOrAfter) expect(line).toContain('fenced 2');
+      // The hint names only days before the cutover, where all three tickers
+      // were asked; a fenced day (one ticker asked) can never be partly empty.
+      const hint = logged().find((l) => l.startsWith('partly empty days'));
+      expect(hint).toContain('some of the 3 tickers');
+      const listed = hint
+        .slice(hint.indexOf('): '))
+        .match(/\d{4}-\d{2}-\d{2}/g);
+      expect(listed).toEqual(before.map((d) => d.date));
+    });
   });
 });
 

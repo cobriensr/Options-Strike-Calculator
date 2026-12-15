@@ -27,8 +27,9 @@
  *
  * NET_FLOW and the uw-stream rollup: the rollup writes spy_flow and qqq_flow
  * from websocket ticks on and after WS_ROLLUP_CUTOVER, so for such a date
- * ingestItem skips those two items (a log line, no UW request, counted as
- * `fenced`) and only SPX is fetched. Earlier dates are backfilled as before.
+ * processFlowDay leaves those two items out (a log line, no UW request,
+ * counted as `fenced`) and only SPX is fetched. Earlier dates are backfilled
+ * as before.
  *
  * ETF_TIDE: do not run it for spy_etf_tide or qqq_etf_tide, on any day, until
  * toEtfTideRows adopts the window-END label (spec P2.1,
@@ -440,13 +441,14 @@ export const NET_FLOW = {
  * backfill must not refetch the source: it would put a second writer's rows
  * beside the rollup's, or ahead of them (DO NOTHING keeps whichever lands
  * first). Before it the REST rows are the only ones, so the backfill still
- * fills them. `ingestItem` skips an item whose source has a date here and
- * whose backfill date is on or after it. Task 11 of
+ * fills them. `processFlowDay` leaves out an item whose source has a date
+ * here and whose backfill date is on or after it. Task 11 of
  * docs/superpowers/plans/2026-12-13-retire-ws-duplicated-crons.md adds
  * spx_flow.
  */
 export const WS_ROLLUP_CUTOVER = Object.freeze({
-  // 2026-12-16 is the first session after the planned push on the evening of 2026-12-15.
+  // 2026-12-16 is the first session after the planned push on the evening
+  // of 2026-12-15.
   spy_flow: '2026-12-16',
   qqq_flow: '2026-12-16',
 });
@@ -516,22 +518,6 @@ function targetOf(spec) {
 }
 
 async function ingestItem(item, date, spec, ctx) {
-  const source = spec.sourceOf(item);
-  const cutover = WS_ROLLUP_CUTOVER[source];
-  if (cutover != null && date >= cutover) {
-    // Before any UW request: the rollup owns this source from `cutover` on.
-    console.log(
-      `  skip ${source} ${date}: the uw-stream rollup writes it from ${cutover}`,
-    );
-    return {
-      fetched: 0,
-      stored: 0,
-      kept: 0,
-      dropped: 0,
-      emptyItems: 0,
-      fenced: 1,
-    };
-  }
   const outcome = await fetchUwDayRows(spec.urlFor(item, date), ctx.apiKey, {
     rowField: spec.rowField,
     rowLabel: spec.rowLabel,
@@ -540,6 +526,7 @@ async function ingestItem(item, date, spec, ctx) {
   });
   if (outcome.kind === 'error') return outcome;
   const uwRows = outcome.kind === 'ok' ? outcome.rows : [];
+  const source = spec.sourceOf(item);
   const { rows, dropped } = spec.toRows(date, source, uwRows);
   assertUsable(uwRows, rows, source, date);
   const stored = await storeRows(ctx.sql, targetOf(spec), rows, ctx);
@@ -561,7 +548,10 @@ async function ingestItem(item, date, spec, ctx) {
  * left out as unusable (net flow: also the ticks whose premium counted as 0),
  * `emptyItems` how many items UW sent no rows for, and, only on a day with
  * one, `fenced` how many items the uw-stream rollup cutover skipped
- * (WS_ROLLUP_CUTOVER; they add 0 to every other count). One item failing doesn't
+ * (WS_ROLLUP_CUTOVER). A fenced item is left out before the fan-out: it is
+ * logged and counted in `fenced` only, adds nothing to the other counts, and
+ * is not one of the items a failure message counts ("1 of 1 tickers failed"
+ * on a day where only SPX was fetched). One item failing doesn't
  * stop the others; the day then fails with the first failure's kind
  * (runDayItems), and a DB error is a `db` failure, never a warning. An item
  * whose rows are all unusable for the day, or all zero (assertUsable), fails
@@ -574,10 +564,28 @@ async function ingestItem(item, date, spec, ctx) {
  * and SPY has no rows. It is not a failure (a wholly empty day isn't either);
  * summarizeItemRun lists the dates.
  */
-export function processFlowDay(date, ctx, spec) {
-  return runDayItems(spec.items, (item) => ingestItem(item, date, spec, ctx), {
-    label: spec.itemLabel,
-  });
+export async function processFlowDay(date, ctx, spec) {
+  const attempted = [];
+  let fenced = 0;
+  for (const item of spec.items) {
+    const source = spec.sourceOf(item);
+    const cutover = WS_ROLLUP_CUTOVER[source];
+    if (cutover != null && date >= cutover) {
+      // No UW request and no write: the rollup owns this source from `cutover`.
+      console.log(
+        `  skip ${source} ${date}: the uw-stream rollup writes it from ${cutover}`,
+      );
+      fenced++;
+    } else {
+      attempted.push(item);
+    }
+  }
+  const totals = await runDayItems(
+    attempted,
+    (item) => ingestItem(item, date, spec, ctx),
+    { label: spec.itemLabel },
+  );
+  return fenced === 0 ? totals : { ...totals, fenced };
 }
 
 // ── Script runner ──────────────────────────────────────────

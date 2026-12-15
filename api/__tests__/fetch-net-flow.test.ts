@@ -481,6 +481,56 @@ describe('fetch-net-flow handler', () => {
     );
   });
 
+  it('error: a 2xx whose body is not JSON → status error, not success, logged and captured by name', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    const parseError = new SyntaxError('Unexpected token < in JSON');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw parseError;
+        },
+      }),
+    );
+
+    const req = mockRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer test-secret' },
+    });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'error',
+      failureCount: 1,
+      stored: false,
+      results: { spx_flow: { stored: 0 } },
+    });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      parseError,
+      expect.objectContaining({
+        tags: expect.objectContaining({
+          cron: 'fetch-net-flow',
+          ticker: 'SPX',
+          source: 'spx_flow',
+        }),
+      }),
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: parseError, source: 'spx_flow' }),
+      'Failed to fetch net flow',
+    );
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'Cron fetch-net-flow returned status error',
+      cronHealthEvent('fetch-net-flow', 'cron-status-error'),
+    );
+    expect(mockTransaction).not.toHaveBeenCalled();
+  });
+
   // ── Status on failure (BE-CRON-H4) ─────────────────────────
   //
   // With one source a run is either whole or failed: `partial` cannot happen.

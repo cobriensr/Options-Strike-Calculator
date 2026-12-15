@@ -11,8 +11,9 @@
  * WS_ROLLUP_CUTOVER (scripts/_lib/flow-data-backfill.mjs) on, and the live
  * fetch-net-flow cron fetches SPX only. For a date on or after it this script
  * makes no UW request for SPY or QQQ and writes no row for them: it logs
- * "skip <source> <date>" and the day's summary line shows `fenced 2`. Dates before it
- * are backfilled as always.
+ * "skip <source> <date>" and the day's summary line shows `fenced 2`. A
+ * failure that day counts only the ticker fetched ("1 of 1 tickers failed").
+ * Dates before it are backfilled as always.
  *
  * Mirrors api/cron/fetch-net-flow.ts: UW sends the change for each minute; the
  * ticks are added up in time order (they are sorted first, UW does not promise

@@ -485,6 +485,7 @@ As of 2026-10-29: 200 numbered migrations and about 90 live tables.
 | `ws_flow_alerts`      | UW flow alerts                            | uw-stream `flow-alerts`               | Per alert   |
 | `ws_option_trades`    | Option trades for the Lottery universe    | uw-stream `option_trades:<T>`         | Per trade   |
 | `futures_bars`        | ES/NQ/RTY/CL/GC/ZN 1-min bars             | uw-stream `futures_trades`            | 1-minute    |
+| `flow_data`           | Net flow for SPY and QQQ                  | uw-stream `net_flow:<T>` rollup       | 5-minute    |
 | `index_candles_1m`    | SPX + NDX 1-min candles (SPY/QQQ × ratio) | `fetch-spx-candles-1m` cron           | 1-minute    |
 | `gexbot_snapshots`    | GEXBot scalar snapshots                   | `fetch-gexbot-fast` cron              | 1-minute    |
 | `periscope_snapshots` | Periscope-style MM GEX by strike          | `populate-periscope-from-gexbot` cron | 10-minute   |
@@ -502,7 +503,7 @@ As of 2026-10-29: 200 numbered migrations and about 90 live tables.
 
 As of 2026-10-29: 79 cron handlers in `api/cron/` plus `/api/health`, on 87 schedules in `vercel.json` (some jobs have more than one).
 
-Every handler in `api/cron/` checks `CRON_SECRET` (with `bearerMatches`). Most run during market hours (13–21 UTC, Mon–Fri). Dark pool data no longer comes from a cron: uw-stream's `off_lit_trades` handler writes `dark_pool_prints` over the websocket.
+Every handler in `api/cron/` checks `CRON_SECRET` (with `bearerMatches`). Most run during market hours (13–21 UTC, Mon–Fri). Dark pool data no longer comes from a cron: uw-stream's `off_lit_trades` handler writes `dark_pool_prints` over the websocket. SPY and QQQ net flow (`spy_flow`, `qqq_flow` in `flow_data`) no longer come from a cron either: from the 2026-12-16 session the uw-stream net-flow rollup writes them from the websocket's `net_flow` channel, and `fetch-net-flow` fetches SPX only.
 
 **Every 5 minutes (market hours):**
 
@@ -510,7 +511,6 @@ Every handler in `api/cron/` checks `CRON_SECRET` (with `bearerMatches`). Most r
 | ----------------------- | -------------- | ------------------ | ------------------------------ |
 | `fetch-flow`            | Unusual Whales | `flow_data`        | Market Tide (all-in + OTM)     |
 | `fetch-net-flow`        | Unusual Whales | `flow_data`        | SPX net flow                   |
-| `uw-stream` rollup      | Unusual Whales | `flow_data`        | SPY, QQQ net flow (websocket)  |
 | `fetch-etf-tide`        | Unusual Whales | `flow_data`        | SPY, QQQ ETF fund flow         |
 | `fetch-zero-dte-flow`   | Unusual Whales | `flow_data`        | 0DTE-specific flow             |
 | `fetch-greek-flow`      | Unusual Whales | `flow_data`        | SPX 0DTE delta + vega flow     |
