@@ -41,12 +41,16 @@
  *      `greek_exposure` table UPSERTs a single daily row and is
  *      therefore unsuitable).
  *
- *   3. `flow_alerts` (migration id 59, `fetch-flow-alerts.ts`)
- *      Columns include: created_at, type ('call'|'put'),
+ *   3. `ws_flow_alerts` (migration id 108, uw-stream `flow-alerts` handler)
+ *      Columns include: created_at, option_type ('C'|'P'),
  *                       total_premium, ticker, expiry, strike
- *      Shape: one row per UW RepeatedHits alert. Already filtered to
- *      SPXW 0-1 DTE index alerts at ingest. No further filtering
- *      needed at query time — every row is a "whale print".
+ *      Shape: one row per UW flow alert, for every ticker and every
+ *      expiry the websocket carries. The query does the filtering the
+ *      retired REST `fetch-flow-alerts` cron's request used to do at
+ *      ingest: the SPXW ticker label and expiry from the ET date through
+ *      the ET date + 1 calendar day (see `computeWhaleFlowPositioning`).
+ *      The earlier `flow_alerts` table (migration id 59) holds that cron's
+ *      history and is no longer read.
  *
  *   4. `flow_data` (migration id 4, `fetch-etf-tide.ts`)
  *      Columns: date, timestamp, source, ncp, npp, net_volume
@@ -78,8 +82,8 @@
  *      - null when either bound missing or |open| == 0.
  *
  *   3. Whale flow net positioning
- *      - sum premium since today's cash open where type='call' (calls)
- *      - sum premium since today's cash open where type='put'  (puts)
+ *      - sum premium since today's cash open where option_type='C' (calls)
+ *      - sum premium since today's cash open where option_type='P' (puts)
  *      - net  = calls - puts
  *      - ratio = (calls - puts) / (calls + puts) ∈ [-1, +1]
  *      - AGGRESSIVE_CALL_BIAS ratio > 0.4 AND total > $5M
@@ -146,6 +150,18 @@ const MIN_BAR_COUNT_FOR_ZSCORE = 10;
 
 /** GEX intraday delta classification thresholds. */
 const GEX_INTRADAY_STRENGTHEN_PCT = 0.2; // 20% move in same direction
+
+/**
+ * The `ticker` the uw-stream `flow-alerts` handler stores on a row of the
+ * SPXW chain (`payload.ticker`, else the OCC root). The SPX-root monthly and
+ * quarterly chains are stored as `SPX` and stay out of the whale signal, as
+ * the retired REST cron's `ticker_symbol=SPXW` request left them out.
+ * Measured in production on 2026-12-14: 16,454 SPXW-chain rows (2026-12-01
+ * to 12-14) and 776 `SPX` rows. A wrong label sums to 0 and the signal goes
+ * null with no error, so `uw-deltas-whale-flow-pglite.test.ts` pins it
+ * against real SQL.
+ */
+export const SPXW_ALERT_TICKER = 'SPXW';
 
 /** Whale flow classification thresholds. */
 const WHALE_NET_RATIO_AGGRESSIVE = 0.4;
@@ -468,9 +484,19 @@ interface WhaleAggRow {
 }
 
 /**
- * Sum call + put flow-alert premium since the 08:30 CT cash open.
- * Ingest-time filtering in fetch-flow-alerts already scopes to SPXW
- * 0-1 DTE index alerts, so any row present is a genuine whale print.
+ * Sum call + put flow-alert premium since the 08:30 CT cash open, from the
+ * websocket's `ws_flow_alerts`. That table holds every ticker and every
+ * expiry, so the query scopes it to what the retired REST cron's request
+ * asked UW for (SPXW, 0 to 1 DTE):
+ *
+ *   - `ticker = SPXW_ALERT_TICKER`;
+ *   - `expiry` from the ET date through the ET date + 1 calendar day, plain
+ *     calendar arithmetic with no market calendar. On a Friday the upper
+ *     bound is Saturday, so only Friday expiries count and a Monday expiry
+ *     does not.
+ *
+ * `ws_flow_alerts_ticker_created_idx (ticker, created_at DESC)` serves the
+ * ticker and the window.
  *
  * The window runs from the cash open (`rthOpenIsoFor`) to `now`: the
  * `created_at` upper bound tied to `now` keeps a backfill or replay from
@@ -487,12 +513,14 @@ export async function computeWhaleFlowPositioning(
 
   const rows = (await sql`
     SELECT
-      COALESCE(SUM(total_premium) FILTER (WHERE type = 'call'), 0) AS call_premium,
-      COALESCE(SUM(total_premium) FILTER (WHERE type = 'put'), 0)  AS put_premium
-    FROM flow_alerts
-    WHERE created_at >= ${rthOpenIso}
+      COALESCE(SUM(total_premium) FILTER (WHERE option_type = 'C'), 0) AS call_premium,
+      COALESCE(SUM(total_premium) FILTER (WHERE option_type = 'P'), 0) AS put_premium
+    FROM ws_flow_alerts
+    WHERE ticker = ${SPXW_ALERT_TICKER}
+      AND created_at >= ${rthOpenIso}
       AND created_at <= ${nowIso}
       AND expiry >= ${etDate}
+      AND expiry <= ${etDate}::date + 1
   `) as WhaleAggRow[];
 
   if (rows.length === 0) return null;

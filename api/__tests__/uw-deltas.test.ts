@@ -40,6 +40,7 @@ import {
   computeWhaleFlowPositioning,
   formatUwDeltasForClaude,
   populationStd,
+  SPXW_ALERT_TICKER,
 } from '../_lib/uw-deltas.js';
 
 /**
@@ -59,7 +60,7 @@ function classify(strings: TemplateStringsArray): QueryKind {
   const joined = strings.join('');
   if (joined.includes('FROM dark_pool_prints')) return 'dark_pool_velocity';
   if (joined.includes('FROM spot_exposures')) return 'gex_intraday';
-  if (joined.includes('FROM flow_alerts')) return 'whale_flow';
+  if (joined.includes('FROM ws_flow_alerts')) return 'whale_flow';
   if (joined.includes('FROM flow_data')) return 'etf_tide';
   throw new Error(`Unrecognized SQL call: ${joined.slice(0, 120)}`);
 }
@@ -389,6 +390,22 @@ describe('computeWhaleFlowPositioning', () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('sums call and put premium from ws_flow_alerts by option_type C/P', async () => {
+    mockSql.mockResolvedValueOnce([
+      { call_premium: '10000000', put_premium: '2000000' },
+    ]);
+
+    await computeWhaleFlowPositioning(FIXED_NOW);
+
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    const [strings, ...values] = mockSql.mock.calls[0]!;
+    const text = strings.join('?');
+    expect(text).toContain('FROM ws_flow_alerts');
+    expect(text).toContain("option_type = 'C'");
+    expect(text).toContain("option_type = 'P'");
+    expect(values).toContain(SPXW_ALERT_TICKER);
   });
 
   it('returns AGGRESSIVE_CALL_BIAS when ratio > 0.4 and total > $5M', async () => {
@@ -841,9 +858,13 @@ describe('the cash-open anchor of the GEX, whale flow and ETF tide windows', () 
       name: 'whale flow positioning',
       run: computeWhaleFlowPositioning,
       kind: 'whale_flow',
+      // The ET date binds twice: the lower expiry bound, then the upper one
+      // (`<etDate>::date + 1`).
       bound: (etDate: string, now: Date, open: string) => [
+        SPXW_ALERT_TICKER,
         open,
         now.toISOString(),
+        etDate,
         etDate,
       ],
     },
@@ -909,7 +930,7 @@ describe('the cash-open anchor of the GEX, whale flow and ETF tide windows', () 
   });
 
   // A database that holds rows stamped before the open, as spot_exposures,
-  // flow_alerts and flow_data do (the first SPX row of a day is about 05:37
+  // ws_flow_alerts and flow_data do (the first SPX row of a day is about 05:37
   // CT), and that applies each query's own predicates: the bound anchor as the
   // lower bound, and no row later than `now` (a table holds no future).
   // 13:35 and 13:50 UTC are 07:35 and 07:50 CT: before the winter open, after
@@ -953,23 +974,31 @@ describe('the cash-open anchor of the GEX, whale flow and ETF tide windows', () 
   function installWhaleTable(now: Date) {
     const table = asOf(
       [
-        { created_at: PRE_OPEN_A, type: 'call', total_premium: 8_000_000 },
-        { created_at: OPEN_A, type: 'put', total_premium: 6_000_000 },
-        { created_at: OPEN_B, type: 'call', total_premium: 1_000_000 },
+        { created_at: PRE_OPEN_A, option_type: 'C', total_premium: 8_000_000 },
+        { created_at: OPEN_A, option_type: 'P', total_premium: 6_000_000 },
+        { created_at: OPEN_B, option_type: 'C', total_premium: 1_000_000 },
       ],
       'created_at',
       now,
     );
+    // Reads the SQL values by position: the ticker, the open, `now`, then the
+    // two expiry bounds. A swapped open and `now` empties the window, so the
+    // test below that expects the sum fails.
     mockSql.mockImplementation(
-      async (_strings: TemplateStringsArray, open: string, nowIso: string) => {
+      async (
+        _strings: TemplateStringsArray,
+        _ticker: string,
+        open: string,
+        nowIso: string,
+      ) => {
         const window = table.filter(
           (r) => r.created_at >= open && r.created_at <= nowIso,
         );
-        const sum = (type: string) =>
+        const sum = (optionType: string) =>
           window
-            .filter((r) => r.type === type)
+            .filter((r) => r.option_type === optionType)
             .reduce((total, r) => total + r.total_premium, 0);
-        return [{ call_premium: sum('call'), put_premium: sum('put') }];
+        return [{ call_premium: sum('C'), put_premium: sum('P') }];
       },
     );
   }
