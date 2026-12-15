@@ -503,7 +503,7 @@ As of 2026-10-29: 200 numbered migrations and about 90 live tables.
 
 As of 2026-10-29: 79 cron handlers in `api/cron/` plus `/api/health`, on 87 schedules in `vercel.json` (some jobs have more than one).
 
-Every handler in `api/cron/` checks `CRON_SECRET` (with `bearerMatches`). Most run during market hours (13–21 UTC, Mon–Fri). Dark pool data no longer comes from a cron: uw-stream's `off_lit_trades` handler writes `dark_pool_prints` over the websocket. SPY and QQQ net flow (`spy_flow`, `qqq_flow` in `flow_data`) no longer come from a cron either: from the 2026-12-16 session the uw-stream net-flow rollup writes them from the websocket's `net_flow` channel, and `fetch-net-flow` fetches SPX only.
+Every handler in `api/cron/` checks `CRON_SECRET` (with `bearerMatches`). Most run during market hours (13–21 UTC, Mon–Fri). Dark pool data no longer comes from a cron: uw-stream's `off_lit_trades` handler writes `dark_pool_prints` over the websocket. Neither do flow alerts: uw-stream's `flow-alerts` handler writes `ws_flow_alerts`, which the analyze prompt's whale-flow signal reads (SPXW, expiry from the ET date through the ET date + 1 day). The `flow_alerts` table is history from the retired `fetch-flow-alerts` cron. SPY and QQQ net flow (`spy_flow`, `qqq_flow` in `flow_data`) no longer come from a cron either: from the 2026-12-16 session the uw-stream net-flow rollup writes them from the websocket's `net_flow` channel, and `fetch-net-flow` fetches SPX only.
 
 **Every 5 minutes (market hours):**
 
@@ -531,7 +531,6 @@ Every handler in `api/cron/` checks `CRON_SECRET` (with `bearerMatches`). Most r
 | `fetch-nope`                   | Unusual Whales | `nope_ticks`           | SPY NOPE                           |
 | `fetch-strike-iv`              | Schwab         | `strike_iv_snapshots`  | Per-strike implied volatility      |
 | `fetch-strike-trade-volume`    | Unusual Whales | `strike_trade_volume`  | Per-strike tape-side volume        |
-| `fetch-flow-alerts`            | Unusual Whales | `flow_alerts`          | 0–1 DTE SPXW flow alerts           |
 | `monitor-flow-ratio`           | Unusual Whales | `flow_ratio_monitor`   | Put/call flow ratio dynamics       |
 
 **Post-close and daily:**

@@ -1,10 +1,14 @@
 /**
  * Pure derivation logic for UW flow-alert rows.
  *
- * Extracted so that both the live cron (`api/cron/fetch-flow-alerts.ts`)
- * and the 30-day backfill (`scripts/backfill-flow-alerts.mjs`) compute the
- * same denormalized fields. Keep side-effect-free: no DB, no fetch, no
- * `Date.now()` — only the input `UwFlowAlert` drives the output.
+ * Extracted so that both the live cron and the 30-day backfill
+ * (`scripts/backfill-flow-alerts.mjs`) computed the same denormalized
+ * fields. The cron (`api/cron/fetch-flow-alerts.ts`) is retired: the
+ * whale-flow signal now reads `ws_flow_alerts`, which uw-stream's
+ * `flow-alerts` handler fills. The `flow_alerts` table it wrote stays as
+ * history, and the backfill script and `periscope-lottery-outcome.ts` still
+ * use this module. Keep side-effect-free: no DB, no fetch, no `Date.now()`
+ * — only the input `UwFlowAlert` drives the output.
  */
 
 // ── Types ────────────────────────────────────────────────────

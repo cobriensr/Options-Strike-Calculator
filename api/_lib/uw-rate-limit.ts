@@ -39,7 +39,8 @@ import logger from './logger.js';
  * History:
  *   - 100 → 115 on 2026-05-19, sized as headroom under UW's then-real
  *     120/min ceiling. Every-minute crons (fetch-strike-trade-volume,
- *     fetch-greek-flow-etf, fetch-nope, fetch-flow-alerts,
+ *     fetch-greek-flow-etf, fetch-nope, fetch-flow-alerts (retired
+ *     2026-12, now the uw-stream `flow-alerts` channel),
  *     enrich-lottery-outcomes) plus on-demand lottery-finder reads were
  *     burning ~95-110 calls/min at peak and tripping the self-cap ~15x/day.
  *   - 115 → 2000 on 2026-09-07. **UW lifted the 120/min cap on 2026-08-13**
