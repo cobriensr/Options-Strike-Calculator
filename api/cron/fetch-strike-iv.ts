@@ -20,13 +20,14 @@
  *      back as every daily in it, and Schwab's gateway answers 502 "Body
  *      buffer overflow" when the response is too big. The limit is in bytes,
  *      not in trading days. Measured on 2026-12-14 over the 12-15 to 01-01
- *      window: $SPX 9.6 MB, $NDX 8.7 MB, $RUT 5.3 MB, and the failures
- *      matched windows of about 10.5 MB and up. Every other ticker takes one
- *      window, today to the last kept Friday, because an ETF stays far under
- *      that: the same night, over a 17-trading-day window, QQQ came to 5.4 MB,
- *      SPY 5.0 MB and IWM 2.6 MB. A single-day request for a date with no
- *      listed expiry (12-25) answers HTTP 200 with no contracts, about 850
- *      bytes.
+ *      window (12 trading days): $SPX 9.6 MB, $NDX 8.7 MB, $RUT 5.3 MB. The
+ *      502s came on windows of 13 to 15 trading days, so the limit is an
+ *      estimate, roughly 10 to 12 MB, not a measured figure. Every other
+ *      ticker takes one window, today to the last kept Friday, because an ETF
+ *      stays far under that: the same night, over a 17-trading-day window,
+ *      QQQ came to 5.4 MB, SPY 5.0 MB and IWM 2.6 MB. A single-day request
+ *      for a date with no listed expiry (12-25) answers HTTP 200 with no
+ *      contracts, about 850 bytes.
  *   2. Filter to OTM ±3% of spot.
  *   3. Filter to per-ticker min OI (see minOiFor).
  *   4. Recompute IV from bid/ask/mid price via Black-Scholes — Schwab's
@@ -49,9 +50,12 @@
  * Two things do stop a ticker's later expiries. A logged-out answer, since
  * every later request would fail the same way. And the time budget: once more
  * than LEG_TIME_BUDGET_MS have passed since the ticker's first request began,
- * it starts no more, so a hung Schwab cannot hold the run past the function
- * limit; the expiries it did not ask for are listed as failed, and the ticker
- * is `leg_time_budget` unless a leg failed first (that leg's reason wins).
+ * it starts no more. That bounds one ticker (to about 153 s), not the run: a
+ * full Schwab hang still takes the run about 279 s, as it did before the
+ * per-expiry fetch (17 tickers over 8 slots, 3 rounds of one ~93 s hung
+ * request), under the 295 s deadline alarm. The expiries it did not ask for
+ * are listed as failed, and the ticker is `leg_time_budget` unless a leg
+ * failed first (that leg's reason wins).
  * One thing fails the whole ticker instead: a thrown error on any expiry
  * (`exception`, no rows written for it, even from expiries that answered).
  *
@@ -636,9 +640,14 @@ type LegOutcome =
  * function and the 295 s deadline alarm and lose the rows of every index
  * ticker whose early legs had answered. A normal request takes 0.3-2.5 s, so
  * a leg that timed out always trips this budget, and so does a slow 5xx; a
- * timeout or reset (`SCHWAB_API_NETWORK`) needs no case of its own. The last
- * request starts at most this late and may itself hang, so a ticker spends at
- * most about 60 s + 93 s = 153 s.
+ * timeout or reset (`SCHWAB_API_NETWORK`) needs no case of its own.
+ *
+ * It bounds one ticker, not the run. The last request starts at most this
+ * late and may itself hang, so a ticker spends at most about 60 s + 93 s =
+ * 153 s. The run is bounded by the slots: tickers share
+ * STRIKE_IV_TICKER_CONCURRENCY (8), so if every request hangs, each of the 17
+ * tickers spends one ~93 s request and skips the rest, which is 3 rounds, about
+ * 279 s, as before the per-expiry fetch, under the 295 s alarm.
  */
 const LEG_TIME_BUDGET_MS = 60_000;
 
@@ -904,11 +913,16 @@ export default withCronInstrumentation(
 
     // An `exception` leg is captured in runTicker; a `schwab_error`,
     // `bad_spot` or `leg_time_budget` leg only logs (schwabFetch captures no
-    // non-2xx or network failure), and the wrapper answers a returned `error`
-    // with a red check-in only. So a run that failed outright gets one Sentry
-    // event per cause naming those tickers, not one per ticker per minute. A
-    // mixed run sends both. A `leg_time_budget` ticker (legs that answered,
-    // only slowly) has no run-level event: its warn is in the logs.
+    // non-2xx or network failure). What the run files depends on its status.
+    // withCronInstrumentation records `cron-status-error` and files one
+    // `cron_health` event for a run that returns `status: 'error'`, and files
+    // nothing for `partial`. So a lone `schwab_error`, `bad_spot` or
+    // `leg_time_budget` ticker among healthy ones (status `partial`) leaves
+    // only its warn in the logs; a follow-up is planned to close that gap. A
+    // run that failed outright also gets one Sentry message per cause below
+    // naming those tickers, not one per ticker per minute. A mixed run sends
+    // both. A `leg_time_budget` ticker (legs that answered, only slowly) has
+    // no message of its own, even in a run that failed outright.
     const schwabErrors = attempted.filter((r) => r.reason === 'schwab_error');
     if (status === 'error' && schwabErrors.length > 0) {
       const codes = [...new Set(schwabErrors.map((r) => r.code))];

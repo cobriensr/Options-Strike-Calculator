@@ -1382,8 +1382,9 @@ describe('fetch-strike-iv handler', () => {
   //
   // SPX and NDX list an expiry every trading day, so one window over today
   // and the next 3 Fridays came back as every daily in it, and Schwab's
-  // gateway answered 502 "Body buffer overflow" once the window held 13 or
-  // more trading days. SPXW, NDXP and RUTW now ask once per kept expiry.
+  // gateway answered 502 "Body buffer overflow" once the response grew past
+  // about 10 MB (13 or more trading days of SPX). SPXW, NDXP and RUTW now ask
+  // once per kept expiry.
 
   describe('cash-index chains, one expiry per request', () => {
     // Monday 2026-04-27: today plus the next 3 Fridays.
