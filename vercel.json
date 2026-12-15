@@ -166,10 +166,6 @@
       "schedule": "* 13-21 * * 1-5"
     },
     {
-      "path": "/api/cron/fetch-flow-alerts",
-      "schedule": "* 13-21 * * 1-5"
-    },
-    {
       "path": "/api/cron/detect-lottery-fires",
       "schedule": "* 13-21 * * 1-5"
     },
